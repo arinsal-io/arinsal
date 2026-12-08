@@ -58,10 +58,13 @@ pub(crate) fn send_error_to_logger_str(gleader: Term, text: &str) {
     do_send_to_logger(Term::atom(atoms::ERROR), gleader, text);
 }
 
-/// Port of utils.c `erts_send_error_to_logger_nogl`: no group leader.
-pub(crate) fn send_error_to_logger_nogl(text: &str) {
+/// `erts_send_error_to_logger_nogl`: no group leader.
+// Port of erts/emulator/beam/utils.c (erts_send_error_to_logger_nogl), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "Rust" fn erts_send_error_to_logger_nogl(text: &str) {
     send_error_to_logger_str(Term::NIL, text);
 }
+const _: arinsal_external::ErtsSendErrorToLoggerNoglFn = erts_send_error_to_logger_nogl;
 
 /// Port of utils.c `erts_send_error_term_to_logger` (`do_send_term_to_logger`): `format` is
 /// the dsprintf buffer, `args` a list on the caller's live heap.

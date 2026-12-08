@@ -25,7 +25,11 @@ extern "C" fn report_stack_limit(_arg: *mut c_void) -> *mut c_void {
 fn created_thread_has_a_limit_inside_its_stack() {
     arinsal_alloc::ethread::erts_thr_init(&arinsal_alloc::ethread::ErtsThrInitData::default());
     arinsal_alloc::typed::configure(1, 0).unwrap();
-    arinsal_alloc::ethread::erts_thr_late_init(0, 1);
+    arinsal_alloc::ethread::erts_thr_late_init(&arinsal_alloc::ethread::ErtsThrLateInitData {
+        mem: None,
+        reader_groups: 0,
+        main_threads: 1,
+    });
     let opts = EthrThrOpts {
         detached: true,
         suggested_stack_size: 128,

@@ -19,9 +19,9 @@ use rustix::thread::futex;
 
 use super::{
     BC_FLG_NOT_BLOCKING, INTRNL, LFLG_NO_LEADER, MANAGED_OF, ManagedThread, Misc, Slot, TPD,
-    ThrPrgrData, ThrProgress, UNMANAGED_BLOCKING, UNMANAGED_TPD, UNMANAGED_WAKEUP_BM_BITS,
-    UnmanagedRefc, UnmanagedRegistration, UnmanagedTpd, UnmanagedWakeupData, VAL_WAITING,
-    WAKEUP_DATA_SIZE, WakeupData,
+    ThrPrgrData, ThrProgress, UNMANAGED_WAKEUP_BM_BITS, UnmanagedRefc, UnmanagedRegistration,
+    UnmanagedWakeupData, WAKEUP_DATA_SIZE, WakeupData, perhaps_thr_prgr_data,
+    return_tmp_thr_prgr_data,
 };
 
 type Callback = unsafe fn(*mut c_void);
@@ -183,6 +183,7 @@ impl Internal {
                     lflgs: AtomicU32::new(LFLG_NO_LEADER),
                     block_count: AtomicU32::new(BC_FLG_NOT_BLOCKING | managed_count),
                     blocker_event: AtomicPtr::new(ptr::null_mut()),
+                    unmanaged_blockers: AtomicPtr::new(ptr::null_mut()),
                     pref_wakeup_used: AtomicU32::new(0),
                     managed_count: AtomicU32::new(0),
                     managed_id: AtomicU32::new(schedulers),
@@ -339,6 +340,7 @@ pub unsafe fn register_managed_thread(
     pref_wakeup: bool,
     deep_sleeper: bool,
 ) -> ManagedThread {
+    let is_blocking = carry_tmp_thr_prgr_data();
     let misc = progress.intrnl.misc();
     let id = if pref_wakeup && misc.pref_wakeup_used.swap(1, Ordering::Relaxed) == 0 {
         0
@@ -348,28 +350,10 @@ pub unsafe fn register_managed_thread(
         misc.managed_id.fetch_add(1, Ordering::Relaxed) as usize + 1
     };
     assert!(id < progress.managed_no(), "too many managed threads");
-    let managed = ManagedThread(Rc::new(RefCell::new(ThrPrgrData {
-        progress: Arc::clone(progress),
-        id,
-        deep_sleeper,
-        is_blocking: UNMANAGED_BLOCKING.replace(0),
-        leader: false,
-        active: true,
-        confirmed: 0,
-        leader_current: VAL_WAITING,
-        leader_next: 0,
-        chk_next_ix: 0,
-        // erl_thr_progress.c (init_wakeup_request_array): no slot matches its index.
-        wakeup_request: std::array::from_fn(|ix| (ix as u64).wrapping_sub(1)),
-        leader_umrefc_waiting: -1,
-        leader_umrefc_current: 0,
-    })));
-    TPD.with(|tpd| {
-        assert!(
-            tpd.borrow_mut().replace(managed.clone()).is_none(),
-            "managed thread registered twice"
-        );
-    });
+    let mut tpd = ThrPrgrData::new(Arc::clone(progress), id, true, is_blocking, false);
+    tpd.deep_sleeper = deep_sleeper;
+    let managed = ManagedThread(Rc::new(RefCell::new(tpd)));
+    TPD.with(|tpd| *tpd.borrow_mut() = Some(managed.clone()));
     MANAGED_OF.with(|of| of.set(Arc::as_ptr(progress) as usize));
     misc.lflgs.fetch_add(1, Ordering::Relaxed);
 
@@ -402,6 +386,19 @@ pub unsafe fn register_managed_thread(
     managed
 }
 
+/// The `is_blocking` of a temporary tpd a registering thread blocked with, which it returns;
+/// a registered tpd means a double registration.
+// Port of erl_thr_progress.c:519-529,581-590 (erts_thr_progress_register_*_thread), OTP-29.1.1.
+fn carry_tmp_thr_prgr_data() -> u32 {
+    let Some(tpd) = perhaps_thr_prgr_data() else {
+        return 0;
+    };
+    let tpd = tpd.0.borrow();
+    assert!(tpd.is_temporary, "Double register of thread");
+    return_tmp_thr_prgr_data(&tpd);
+    tpd.is_blocking
+}
+
 /// Register a managed thread without scheduler data in the process thread-progress domain.
 ///
 /// # Safety
@@ -427,21 +424,15 @@ pub unsafe fn register_unmanaged_thread(
     progress: &Arc<ThrProgress>,
     callbacks: ErtsThrPrgrCallbacks,
 ) -> UnmanagedRegistration {
-    assert!(TPD.with(|tpd| tpd.borrow().is_none()));
-    assert!(UNMANAGED_TPD.with(|tpd| tpd.borrow().is_none()));
+    let is_blocking = carry_tmp_thr_prgr_data();
     let id = progress
         .intrnl
         .misc()
         .unmanaged_next
         .fetch_add(1, Ordering::Relaxed) as usize;
     let slot = progress.intrnl.header().unmanaged.callback(id);
-    UNMANAGED_TPD.with(|tpd| {
-        *tpd.borrow_mut() = Some(UnmanagedTpd {
-            progress: Arc::clone(progress),
-            id,
-            wakeup_request: std::array::from_fn(|ix| (ix as u64).wrapping_sub(1)),
-        });
-    });
+    let tpd = ThrPrgrData::new(Arc::clone(progress), id, false, is_blocking, false);
+    TPD.with(|key| *key.borrow_mut() = Some(ManagedThread(Rc::new(RefCell::new(tpd)))));
     debug_assert!(callbacks.wakeup.is_some());
     // SAFETY: Unmanaged IDs are assigned once. Only the owning thread can publish a
     // request for this slot, after the copy.
@@ -670,9 +661,12 @@ impl DarwinEvent {
         }
     }
 
-    /// Port of `ethr_event_reset__`, erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.
+    /// Port of `ethr_event_reset__`, erts/include/internal/pthread/ethr_event.h, OTP-29.1.1:
+    /// `ethr_atomic32_set(OFF)` then `ETHR_MEMORY_BARRIER`, so a load after the reset is not
+    /// reordered before it.
     pub fn reset(&self) {
-        self.state.store(EVENT_OFF, Ordering::SeqCst);
+        self.state.store(EVENT_OFF, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 
     /// Port of `ethr_event_set__`, erts/include/internal/pthread/ethr_event.h, OTP-29.1.1.

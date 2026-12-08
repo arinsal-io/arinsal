@@ -58,6 +58,14 @@ run(Case) ->
         header -> header();
         mcast -> mcast();
         mcast6 -> mcast6();
+        fakeaddr -> fakeaddr();
+        faddr -> faddr();
+        addrs -> addrs();
+        ignorefd -> ignorefd();
+        ifctl -> ifctl();
+        getifaddrs -> getifaddrs();
+        udpsend -> udpsend();
+        udpcaller -> udpcaller();
         local -> local();
         inet6 -> inet6();
         errors -> errors();
@@ -490,6 +498,212 @@ wait_workers(Workers, Timeout) ->
         {'DOWN', Ref, process, _Pid, Reason} -> {worker_failed, Reason}
     after Timeout -> timeout
     end.
+
+%% inet_ctl INET_REQ_SETPEER / SETNAME (fake addresses), PEER / NAME, and the options
+%% inet_set_opts / inet_fill_opts take for one protocol on the other.
+fakeaddr() ->
+    {ok, L} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]),
+    {ok, P} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, P, []),
+    {ok, U} = gen_udp:open(0, [{ip, {127,0,0,1}}]),
+    R = [prim_inet:setpeername(C, {{127,0,0,9}, 4242}),
+         inet:peername(C),
+         prim_inet:setsockname(C, {{127,0,0,8}, 4343}),
+         inet:sockname(C),
+         prim_inet:setpeername(C, undefined),
+         element(1, inet:peername(C)),
+         prim_inet:setsockname(U, {{127,0,0,7}, 1}),
+         inet:sockname(U),
+         inet:peername(U),
+         prim_inet:setpeername(U, {{127,0,0,6}, 2}),
+         inet:peername(U),
+         inet:getopts(C, [high_watermark, read_packets, show_econnreset, nodelay]),
+         inet:getopts(C, [line_delimiter]),
+         element(1, inet:getopts(U, [high_watermark, read_packets, show_econnreset, recbuf])),
+         inet:setopts(U, [{nodelay, true}, {high_watermark, 5}]),
+         inet:setopts(C, [{read_packets, 3}])],
+    [gen_tcp:close(S) || S <- [C, L]],
+    gen_udp:close(U),
+    R.
+
+%% inet_set_faddress / inet_set_address: the INET_AF_ANY / INET_AF_LOOPBACK tags on IPv4
+%% and IPv6 (bind, connect, setpeer, send) and AF_UNIX path limits.
+faddr() ->
+    {ok, R} = gen_udp:open(0, [{ip, {127,0,0,1}}, {active, false}]),
+    {ok, RP} = inet:port(R),
+    {ok, R6} = gen_udp:open(0, [inet6, {ip, {0,0,0,0,0,0,0,1}}, {active, false}]),
+    {ok, RP6} = inet:port(R6),
+    {ok, B4} = prim_inet:open(udp, inet, dgram),
+    {ok, B6} = prim_inet:open(udp, inet6, dgram),
+    {ok, L} = prim_inet:open(udp, local, dgram),
+    Abstract = [0 | lists:duplicate(107, $q)],
+    Res = [ctl(B4, 6, [4, 0, 0]) =/= error, element(1, inet:sockname(B4)),
+           element(1, element(2, inet:sockname(B4))),
+           ctl(B6, 6, [4, 0, 0]) =/= error, element(1, element(2, inet:sockname(B6))),
+           ctl(B4, 3, [0, 0, 0, 0, 4, RP bsr 8, RP band 255]),
+           inet:peername(B4) =:= {ok, {{127,0,0,1}, RP}},
+           ctl(B6, 3, [0, 0, 0, 0, 4, RP6 bsr 8, RP6 band 255]),
+           element(1, element(2, inet:peername(B6))),
+           udp_send_raw(B4, [4, RP bsr 8, RP band 255, 0, 0, 0, 0, $x]),
+           udp_send_raw(B6, [4, RP6 bsr 8, RP6 band 255, 0, 0, 0, 0, $y]),
+           element(3, element(2, gen_udp:recv(R, 0, 1000))),
+           element(3, element(2, gen_udp:recv(R6, 0, 1000))),
+           ctl(B4, 20, [3, 0, 7]), inet:peername(B4),
+           ctl(B6, 20, [3, 0, 8]), inet:peername(B6),
+           ctl(B4, 20, [4, 0, 9]), inet:peername(B4),
+           ctl(B4, 20, [9, 0, 9]), ctl(B4, 20, [1, 0]), ctl(B6, 20, [2, 0, 1 | lists:duplicate(16, 0)]),
+           ctl(L, 20, [4, 0, 9]), ctl(L, 20, [5]), ctl(L, 20, [5, 3, $a]),
+           ctl(L, 6, [5, 200 | lists:duplicate(200, $a)]),
+           ctl(L, 6, [5, 108 | lists:duplicate(108, $a)]),
+           ctl(L, 6, [5, 108 | Abstract]), inet:sockname(L)],
+    [gen_udp:close(S) || S <- [R, R6, B4, B6, L]],
+    Res.
+
+%% inet_ctl INET_REQ_GETLADDRS / GETPADDRS (reply_inet_addrs over sock_name / sock_peer).
+addrs() ->
+    Magic = 16#03f1a300,
+    {ok, L} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]),
+    {ok, P} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, P, []),
+    {ok, A} = gen_tcp:accept(L),
+    {ok, U} = gen_udp:open(0, [{ip, {127,0,0,1}}]),
+    {ok, U6} = gen_udp:open(0, [inet6, {ip, {0,0,0,0,0,0,0,1}}]),
+    R = [inet:socknames(C) =:= {ok, [element(2, inet:sockname(C))]},
+         inet:peernames(C) =:= {ok, [{{127,0,0,1}, P}]},
+         inet:socknames(L) =:= {ok, [{{127,0,0,1}, P}]},
+         inet:socknames(A) =:= inet:peernames(C),
+         inet:peernames(L),
+         inet:peernames(U),
+         element(1, inet:socknames(U)),
+         [Port6 || {ok, [{{0,0,0,0,0,0,0,1}, Port6}]} <- [inet:socknames(U6)]] =/= [],
+         erlang:port_control(C, 29 + Magic, []),
+         erlang:port_control(C, 30 + Magic, [1,2,3]),
+         prim_inet:setsockname(C, {{127,0,0,8}, 4343}),
+         inet:socknames(C) =:= {ok, [element(2, inet:peername(A))]},
+         prim_inet:setsockname(C, {local, <<>>}),
+         inet:sockname(C)],
+    gen_tcp:close(C),
+    Closed = [inet:socknames(C), inet:peernames(C)],
+    [gen_tcp:close(S) || S <- [A, L]],
+    gen_udp:close(U),
+    gen_udp:close(U6),
+    R ++ Closed.
+
+%% inet_ctl INET_REQ_IGNOREFD: INET_IGNORE_* in tcp recv / send / desc_close.
+ignorefd() ->
+    Magic = 16#03f1a300,
+    {ok, L} = gen_tcp:listen(0, [{ip, {127,0,0,1}}, binary, {active, false}]),
+    {ok, P} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, P, [binary, {active, false}]),
+    {ok, A} = gen_tcp:accept(L),
+    {ok, U} = gen_udp:open(0, [{ip, {127,0,0,1}}]),
+    R1 = [prim_inet:ignorefd(L, true), prim_inet:ignorefd(U, true),
+          prim_inet:ignorefd(C, false), erlang:port_control(C, 28 + Magic, [7]),
+          prim_inet:ignorefd(C, true), prim_inet:ignorefd(C, true)],
+    %% Ignored: a send queues, a passive recv waits.
+    ok = gen_tcp:send(A, <<"ping">>),
+    timer:sleep(50),
+    R2 = [gen_tcp:send(C, <<"pong">>), gen_tcp:recv(C, 0, 100), gen_tcp:recv(A, 0, 100)],
+    Self = self(),
+    spawn(fun() -> Self ! {got, gen_tcp:recv(C, 0, 2000)} end),
+    timer:sleep(50),
+    R3 = [prim_inet:ignorefd(C, false), receive {got, G} -> G after 3000 -> none end,
+          gen_tcp:recv(A, 0, 1000), prim_inet:ignorefd(C, false)],
+    %% Active socket ignored, then resumed: the data arrives as a message.
+    ok = inet:setopts(C, [{active, true}]),
+    ok = prim_inet:ignorefd(C, true),
+    ok = gen_tcp:send(A, <<"act">>),
+    R4 = [receive {tcp, C, D} -> D after 200 -> none end],
+    ok = prim_inet:ignorefd(C, false),
+    R5 = [receive {tcp, C, D2} -> D2 after 2000 -> none end],
+    %% Close while ignored: inet_stop_select closes the socket at once.
+    ok = prim_inet:ignorefd(C, true),
+    R6 = [gen_tcp:close(C), gen_tcp:recv(A, 0, 1000)],
+    [gen_tcp:close(S) || S <- [A, L]],
+    gen_udp:close(U),
+    R1 ++ R2 ++ R3 ++ R4 ++ R5 ++ R6.
+
+ctl(S, Cmd, Args) -> erlang:port_control(S, Cmd + 16#03f1a300, Args).
+
+%% inet_ctl INET_REQ_IFGET / IFSET / GETIFLIST: ioctls on the port's socket.
+ifctl() ->
+    {ok, U} = gen_udp:open(0, [{ip, {127,0,0,1}}]),
+    Opts = [addr, broadaddr, dstaddr, mtu, netmask, flags, hwaddr],
+    R = [[prim_inet:ifget(U, N, Opts) || N <- ["lo", "nosuchif0"]],
+         prim_inet:getiflist(U) =:= inet:getiflist(),
+         ctl(U, 22, []), ctl(U, 22, [5, $l]), ctl(U, 22, [2, $l, $o, 99]),
+         ctl(U, 22, [2, $l, $o, 4]), ctl(U, 22, [2, $l, $o, 6]),
+         %% ioctl results are ignored: an unknown interface is ok.
+         prim_inet:ifset(U, "nosuchif0", [{addr, {10,9,8,7}}, {flags, [up, broadcast]},
+                                          {mtu, 1400}, {netmask, {255,0,0,0}},
+                                          {broadaddr, {10,255,255,255}},
+                                          {dstaddr, {10,1,1,1}},
+                                          {hwaddr, [1,2,3,4,5,6]}]),
+         prim_inet:ifset(U, "lo", [{flags, [up]}]),
+         ctl(U, 23, []), ctl(U, 23, [5, $l]), ctl(U, 23, [2, $l, $o, 1, 9]),
+         ctl(U, 23, [2, $l, $o, 99]), ctl(U, 23, [2, $l, $o, 1, 1, 10]),
+         ctl(U, 23, [2, $l, $o, 4, 0]), ctl(U, 23, [2, $l, $o, 7, 0, 9, 1]),
+         ctl(U, 23, [2, $l, $o, 6, 0, 0])],
+    gen_udp:close(U),
+    R.
+
+%% inet_ctl_getifaddrs: the raw reply (names, flags, addresses, link addresses) on a
+%% udp and a tcp port, and prim_inet's decoding of it.
+getifaddrs() ->
+    {ok, U} = gen_udp:open(0, [{ip, {127,0,0,1}}]),
+    {ok, L} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]),
+    R = [ctl(U, 25, []) =:= ctl(L, 25, []),
+         ctl(U, 25, []),
+         prim_inet:getifaddrs(U),
+         ctl(U, 25, [1, 2, 3]) =:= ctl(U, 25, [])],
+    gen_udp:close(U),
+    gen_tcp:close(L),
+    R.
+
+udp_send_raw(U, Bytes) ->
+    Ref = make_ref(),
+    Tag = term_to_binary(Ref, [local]),
+    true = erlang:port_command(U, [<<(byte_size(Tag)):16>>, Tag | Bytes]),
+    receive {inet_reply, U, R, Ref} -> R after 2000 -> timeout end.
+
+%% packet_inet_command: inet_set_faddress's reason, the ancillary data checks and
+%% compile_ancillary_data's SIZEOF_ANCILLARY_DATA room.
+udpsend() ->
+    {ok, U} = gen_udp:open(0, [{ip, {127,0,0,1}}, {active, false}]),
+    {ok, R} = gen_udp:open(0, [{ip, {127,0,0,1}}, {active, false}]),
+    {ok, RP} = inet:port(R),
+    Addr = [1, RP bsr 8, RP band 255, 127, 0, 0, 1],
+    Res = [udp_send_raw(U, []), udp_send_raw(U, [9, 0, 0]), udp_send_raw(U, [1, 0, 1, 127]),
+           udp_send_raw(U, [5, 3, $a]),
+           udp_send_raw(U, Addr ++ [0, 0, 0]),
+           udp_send_raw(U, Addr ++ [0, 0, 0, 9]),
+           udp_send_raw(U, Addr ++ [0, 0, 0, 0, $a]),
+           udp_send_raw(U, Addr ++ [0, 0, 0, 5, 9, 0, 0, 0, 64, $b]),
+           udp_send_raw(U, Addr ++ [0, 0, 0, 10, 9, 0, 0, 0, 64, 46, 0, 0, 0, 9, $c]),
+           udp_send_raw(U, Addr ++ [0, 0, 0, 15, 9, 0, 0, 0, 64, 46, 0, 0, 0, 9,
+                                    9, 0, 0, 0, 1, $d]),
+           udp_send_raw(U, Addr ++ [0, 0, 0, 5, 99, 0, 0, 0, 0, $e]),
+           udp_send_raw(U, Addr ++ [0, 0, 0, 3, 46, 0, 0, $f]),
+           [Data || {ok, {_, _, Data}} <- [gen_udp:recv(R, 0, 500) || _ <- [1, 2, 3]]],
+           gen_udp:recv(R, 0, 100)],
+    gen_udp:close(U),
+    gen_udp:close(R),
+    Res.
+
+%% packet_inet_command's init_caller: a caller tag longer than the data fails the port
+%% (driver_failure_posix EINVAL); a well-formed one gets its reply tagged.
+udpcaller() ->
+    Self = self(),
+    Pid = spawn(fun() ->
+        process_flag(trap_exit, true),
+        {ok, V} = gen_udp:open(0, [{ip, {127,0,0,1}}]),
+        Ok = udp_send_raw(V, [1, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, $z]),
+        true = erlang:port_command(V, [0, 5, 1]),
+        Exit = receive {'EXIT', V, Reason} -> Reason after 2000 -> timeout end,
+        Short = (catch erlang:port_command(V, [0])),
+        Self ! {self(), [Ok, Exit, element(1, Short)]}
+    end),
+    receive {Pid, R} -> R after 5000 -> timeout end.
 "#
 }
 
@@ -528,6 +742,14 @@ fn gen_udp_matches_erts() {
         "header",
         "mcast",
         "mcast6",
+        "fakeaddr",
+        "faddr",
+        "addrs",
+        "ignorefd",
+        "ifctl",
+        "getifaddrs",
+        "udpsend",
+        "udpcaller",
         "local",
         "inet6",
         "errors",

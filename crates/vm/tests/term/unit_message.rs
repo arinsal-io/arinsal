@@ -144,16 +144,19 @@ fn a_dist_altact_signal_keeps_its_words_and_message_data_in_its_fragment() {
 }
 
 /// An `ErtsDistExternal` of the encoded `bytes`, its decoded size not yet known.
-fn dist_ext(bytes: &[u8]) -> arinsal_term::dist_ext::DistExtCopy<'static> {
-    arinsal_term::dist_ext::DistExtCopy {
-        data: arinsal_term::dist_ext::ErtsDistExternalData::new(bytes, None).frag(),
-        flags: 0,
-        connection_id: 0,
-        heap_size: -1,
-        dep: None,
-        validation: None,
-        attab: &[],
-    }
+fn dist_ext(bytes: &'static [u8]) -> arinsal_term::dist_ext::DistExtCopy<'static> {
+    use arinsal_term::dist_ext::{ErtsDistExternal, ErtsDistExternalData};
+    // The copy borrows `attab` of its source for as long as the test's message lives.
+    let ede_data = Box::leak(Box::new(ErtsDistExternalData::new(bytes, None)));
+    let edep = Box::leak(Box::new(ErtsDistExternal::new(
+        None,
+        None,
+        ede_data,
+        0,
+        0,
+        Default::default(),
+    )));
+    arinsal_external::external_dist::erts_make_dist_ext_copy(edep)
 }
 
 #[test]
@@ -207,7 +210,7 @@ fn a_gen_exit_signal_keeps_its_data_and_token_after_the_used_words() {
         // `ErtsSeqTokenExitSignalData`, then the dist ext of a reason from another node.
         let data_words = ExitSignalData::words(tag);
         assert_eq!(data_words, 4 + usize::from(with_token));
-        let words = 3 + data_words + arinsal_term::dist_ext::dist_ext_words(0, 0).unwrap();
+        let words = 3 + data_words + arinsal_term::dist_ext::dist_ext_words(0, 1).unwrap();
         let mut node = OwnedSignal::<V>::new_gen_exit(tag, words);
         let mut heap = node.heap_fragment().unwrap();
         let token = TermBuilder::new(&mut heap)
@@ -241,7 +244,7 @@ fn a_gen_exit_signal_keeps_its_data_and_token_after_the_used_words() {
     }
     // erts_proc_sig_cleanup_non_msg_signal: an undecoded reason's dist ext goes with it.
     let tag = sigtag::make_tag(sigtag::OP_EXIT, sigtag::TYPE_GEN_EXIT, sigtag::ALTACT_TOKEN);
-    let words = ExitSignalData::words(tag) + arinsal_term::dist_ext::dist_ext_words(0, 0).unwrap();
+    let words = ExitSignalData::words(tag) + arinsal_term::dist_ext::dist_ext_words(0, 1).unwrap();
     let mut node = OwnedSignal::<V>::new_gen_exit(tag, words);
     let mut heap = node.heap_fragment().unwrap();
     heap.set_exit_signal_data(

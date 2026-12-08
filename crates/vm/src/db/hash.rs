@@ -2887,8 +2887,8 @@ mod concurrent_tests {
         // The test thread is no scheduler, so it allocates on instance 0; the scheduler
         // instances are owned by their live threads and cannot be read from here.
         let short_lived_bytes = || {
-            let info = arinsal_alloc::typed::allocator_info("sl_alloc", 0).unwrap();
-            info.mbcs.blocks_size + info.sbcs.blocks_size
+            let info = arinsal_alloc::typed::allocator_info("sl_alloc", 0, false).unwrap();
+            info.mbcs.blocks_size() + info.sbcs.blocks_size()
         };
         let short_lived_before = short_lived_bytes();
         assert!(!add_fixed_deletion(&storage.fixdel, &counters, 0, || 1, 1,));

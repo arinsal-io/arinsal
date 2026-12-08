@@ -7,11 +7,12 @@
 //! wait in its driver queue until the socket takes them; the forker's SigChld replies are its
 //! input, handed to the spawn port they name as an asynchronous control.
 
-use std::os::fd::{IntoRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::os::fd::IntoRawFd;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use crate::drv::{NativeDriver, Port, SELECT_READ, SELECT_USE, SELECT_WRITE};
+use crate::drv::{DrvData, DrvPortPtr, ErlDrvEntry, Port, SELECT_READ, SELECT_USE, SELECT_WRITE};
+use std::ffi::{c_char, c_uint, c_void};
 
 use super::sys;
 use crate::VmError;
@@ -25,37 +26,28 @@ const FORKER_DRV_CONTROL_MAGIC_NUMBER: u32 = 0x050a_7800;
 
 /// `forker_driver_entry`, set up as `forker_driver` by `erts_init_io`.
 // Port of erts/emulator/sys/unix/sys_drivers.c:284-309 (forker_driver_entry), OTP-29.1.1.
-pub(crate) static FORKER_DRIVER_ENTRY: crate::drv::NativeEntry = crate::drv::NativeEntry {
-    name: "spawn_forker",
-    flags: 0,
-    init: None,
-    driver: &Forker,
+pub(crate) static FORKER_DRIVER_ENTRY: ErlDrvEntry = ErlDrvEntry {
+    start: Some(forker_start),
+    stop: Some(forker_stop),
+    ready_input: Some(forker_ready_input),
+    ready_output: Some(forker_ready_output),
+    driver_name: c"spawn_forker".as_ptr(),
+    control: Some(forker_control),
+    stop_select: Some(forker_stop_select),
+    ..ErlDrvEntry::EMPTY
 };
 
-/// The forker port's driver data: `forker_fd` and the `first_call` of forker_control.
-struct ForkerData {
-    fd: RawFd,
-    first_call: AtomicBool,
-}
+// Port of erts/emulator/sys/unix/sys_drivers.c (static int forker_fd), OTP-29.1.1.
+static FORKER_FD: AtomicI32 = AtomicI32::new(-1);
+// Port of erts/emulator/sys/unix/sys_drivers.c:1805 (forker_control: static int first_call),
+// OTP-29.1.1.
+static FIRST_CALL: AtomicBool = AtomicBool::new(true);
 
 /// Port of sys_drivers.c:170 (erl_sys_late_init): open the forker port, `forker_start`
 /// starting `erl_child_setup`. The node's first port, so its id is zero.
 pub(crate) fn open_forker() -> Result<(), VmError> {
-    let id =
-        crate::port::open_sys_driver_port(crate::drv::io::forker_driver(), "forker", |port| {
-            // Port of sys_drivers.c:1589 (forker_start).
-            // erts never waits for erl_child_setup: it exits on end of file of its socket when
-            // the node's OS process ends.
-            let fd = crate::child_setup::start()
-                .map_err(|error| VmError::Load(format!("cannot start erl_child_setup: {error}")))?
-                .into_raw_fd();
-            sys::set_nonblocking(fd);
-            port.start_native(Arc::new(ForkerData {
-                fd,
-                first_call: AtomicBool::new(true),
-            }));
-            Ok(())
-        })?;
+    let id = crate::port::open_sys_driver_port(crate::drv::io::forker_driver(), "forker")
+        .map_err(|error| VmError::Load(format!("cannot start erl_child_setup: {error}")))?;
     FORKER_PORT
         .set(id)
         .map_err(|_| VmError::Unsupported("forker port already open".into()))
@@ -101,96 +93,114 @@ fn forker_sigchld(port_id: Option<arinsal_term::Term>, error: i32) {
     });
 }
 
-struct Forker;
+// Port of sys_drivers.c:1589 (forker_start). erts never waits for erl_child_setup: it exits
+// on end of file of its socket when the node's OS process ends.
+// The driver data is the port itself (`return (ErlDrvData)port_num`).
+extern "C" fn forker_start(port: DrvPortPtr, _name: *mut c_char, _opts: *mut c_void) -> DrvData {
+    let fd = match crate::child_setup::start() {
+        Ok(fd) => fd.into_raw_fd(),
+        Err(_) => return crate::drv::ERL_DRV_ERROR_GENERAL,
+    };
+    FORKER_FD.store(fd, Ordering::Relaxed);
+    sys::set_nonblocking(fd);
+    port
+}
 
-impl NativeDriver for Forker {
-    // Port of sys_drivers.c:1697 (forker_stop): nothing; the port was closed by the user.
-    fn stop(&self, _port: &Port) {}
+// Port of sys_drivers.c:1697 (forker_stop): the port was closed by the user; nothing to free.
+extern "C" fn forker_stop(_data: DrvData) {}
 
-    // Port of sys_drivers.c:1728 (forker_ready_input), without FORKER_PROTO_START_ACK.
-    fn ready_input(&self, port: &Port, fd: i32) {
-        if port.native_data::<ForkerData>().is_none() {
-            return;
+// Port of sys_drivers.c:1728 (forker_ready_input), without FORKER_PROTO_START_ACK.
+extern "C" fn forker_ready_input(_data: DrvData, event: *mut c_void) {
+    let fd = crate::drv::event_fd(event);
+    let mut proto = [0u8; FORKER_FRAME_LEN];
+    match sys::read(fd, &mut proto) {
+        Err(errno) if errno == libc::EAGAIN || errno == libc::EINTR => {}
+        Err(errno) => crate::natives::node::erts_exit_dump(&format!(
+            "Failed to read from erl_child_setup: {errno}"
+        )),
+        Ok(0) => crate::natives::node::erts_exit_dump("erl_child_setup closed"),
+        Ok(_) => {
+            if let Some(SigChld { port_id, status }) = crate::child_setup::parse_sigchld(&proto) {
+                forker_sigchld(port_id, status);
+            }
         }
+    }
+}
+
+// Port of sys_drivers.c:1768 (forker_ready_output), without FORKER_PROTO_START_ACK.
+extern "C" fn forker_ready_output(data: DrvData, event: *mut c_void) {
+    let port = crate::drv::drvport2port(data);
+    let fd = crate::drv::event_fd(event);
+    let mut loops = 10;
+    while port.sizeq() > 0 && {
+        loops -= 1;
+        loops > 0
+    } {
         let mut proto = [0u8; FORKER_FRAME_LEN];
-        match sys::read(fd, &mut proto) {
-            Err(errno) if errno == libc::EAGAIN || errno == libc::EINTR => {}
-            Err(errno) => crate::natives::node::erts_exit_dump(&format!(
-                "Failed to read from erl_child_setup: {errno}"
-            )),
-            Ok(0) => crate::natives::node::erts_exit_dump("erl_child_setup closed"),
-            Ok(_) => {
-                if let Some(SigChld { port_id, status }) = crate::child_setup::parse_sigchld(&proto)
-                {
-                    forker_sigchld(port_id, status);
-                }
-            }
-        }
-    }
-
-    // Port of sys_drivers.c:1768 (forker_ready_output), without FORKER_PROTO_START_ACK.
-    fn ready_output(&self, port: &Port, fd: i32) {
-        if port.native_data::<ForkerData>().is_none() {
-            return;
-        }
-        let mut loops = 10;
-        while port.sizeq() > 0 && {
-            loops -= 1;
-            loops > 0
-        } {
-            let mut proto = [0u8; FORKER_FRAME_LEN];
-            port.peek_head(&mut proto);
-            if let Err(errno) = sys::uds_write(fd, &proto, &crate::child_setup::start_fds(&proto)) {
-                if errno == libc::EAGAIN || errno == libc::EINTR {
-                    return;
-                } else if errno == libc::EMFILE {
-                    forker_sigchld(crate::child_setup::start_port_id(&proto), errno);
-                    if forker_deq(port, &proto) == 0 {
-                        port.select(fd, SELECT_WRITE, false);
-                    }
-                    return;
-                }
-                crate::natives::node::erts_exit_dump(&format!(
-                    "Failed to write to erl_child_setup: {errno}"
-                ));
-            }
-            if forker_deq(port, &proto) == 0 {
-                port.select(fd, SELECT_WRITE, false);
-            }
-        }
-    }
-
-    // Port of sys_drivers.c:1802 (forker_control).
-    fn control(&self, port: &Port, command: u32, buf: &[u8]) -> Option<crate::drv::ControlReply> {
-        if command != FORKER_DRV_CONTROL_MAGIC_NUMBER {
-            return None;
-        }
-        let data = port.native_data::<ForkerData>()?;
-        let proto: [u8; FORKER_FRAME_LEN] = buf.try_into().ok()?;
-        let done = Some(crate::drv::ControlReply::List(Vec::new().into()));
-        if data.first_call.swap(false, Ordering::AcqRel) {
-            // Do driver_select here when schedulers and their pollsets have started.
-            port.select(data.fd, SELECT_READ | SELECT_USE, true);
-        }
-        port.enq(&proto);
-        if port.sizeq() > FORKER_FRAME_LEN {
-            return done;
-        }
-        if let Err(errno) = sys::uds_write(data.fd, &proto, &crate::child_setup::start_fds(&proto))
-        {
+        port.peek_head(&mut proto);
+        if let Err(errno) = sys::uds_write(fd, &proto, &crate::child_setup::start_fds(&proto)) {
             if errno == libc::EAGAIN || errno == libc::EINTR {
-                port.select(data.fd, SELECT_WRITE | SELECT_USE, true);
-                return done;
+                return;
             } else if errno == libc::EMFILE {
                 forker_sigchld(crate::child_setup::start_port_id(&proto), errno);
-                forker_deq(port, &proto);
-                return done;
+                if forker_deq(port, &proto) == 0 {
+                    port.select(fd, SELECT_WRITE, false);
+                }
+                return;
             }
             crate::natives::node::erts_exit_dump(&format!(
                 "Failed to write to erl_child_setup: {errno}"
             ));
         }
-        forker_deq(port, &proto);
-        done
+        if forker_deq(port, &proto) == 0 {
+            port.select(fd, SELECT_WRITE, false);
+        }
     }
+}
+
+// Port of sys_drivers.c:1802 (forker_control).
+extern "C" fn forker_control(
+    data: DrvData,
+    command: c_uint,
+    buf: *mut c_char,
+    len: usize,
+    _rbuf: *mut *mut c_char,
+    _rsize: usize,
+) -> isize {
+    if command != FORKER_DRV_CONTROL_MAGIC_NUMBER {
+        return -1;
+    }
+    let port = crate::drv::drvport2port(data);
+    let forker_fd = FORKER_FD.load(Ordering::Relaxed);
+    let Ok(proto) = <[u8; FORKER_FRAME_LEN]>::try_from(crate::drv::control_bytes(buf, len)) else {
+        return -1;
+    };
+    if FIRST_CALL.swap(false, Ordering::Relaxed) {
+        // Do driver_select here when schedulers and their pollsets have started.
+        port.select(forker_fd, SELECT_READ | SELECT_USE, true);
+    }
+    port.enq(&proto);
+    if port.sizeq() > FORKER_FRAME_LEN {
+        return 0;
+    }
+    if let Err(errno) = sys::uds_write(forker_fd, &proto, &crate::child_setup::start_fds(&proto)) {
+        if errno == libc::EAGAIN || errno == libc::EINTR {
+            port.select(forker_fd, SELECT_WRITE | SELECT_USE, true);
+            return 0;
+        } else if errno == libc::EMFILE {
+            forker_sigchld(crate::child_setup::start_port_id(&proto), errno);
+            forker_deq(port, &proto);
+            return 0;
+        }
+        crate::natives::node::erts_exit_dump(&format!(
+            "Failed to write to erl_child_setup: {errno}"
+        ));
+    }
+    forker_deq(port, &proto);
+    0
+}
+
+// Port of sys_drivers.c:1495 (stop_select).
+extern "C" fn forker_stop_select(event: *mut c_void, _reserved: *mut c_void) {
+    sys::close(crate::drv::event_fd(event));
 }

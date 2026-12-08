@@ -7,6 +7,7 @@ use std::ffi::c_int;
 use std::ptr;
 
 use crate::drv::{ErlDrvBinary, ErlIOVec, SMALL_WRITE_VEC, SysIOVec, binary};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
 
 /// Non-empty byte segments of an `ErlIOVec` in order (`0..ev.vsize`).
 // Port of erts/emulator/beam/erl_trace.c:2171 (trace_port_receive am_commandv), OTP-29.1.1.
@@ -146,4 +147,44 @@ pub(crate) fn with_dist_iovec<R>(
         };
         f(&mut ev)
     }
+}
+
+/// `desc = ALLOC(sizeof(T))` in a driver's `start` (inet_drv.c inet_start: `driver_alloc`;
+/// sys_drivers.c create_driver_data: `erts_alloc(ERTS_ALC_T_DRV_TAB)`): the descriptor in
+/// memory of type `ty`; its address is the `ErlDrvData` the driver returns. NULL when the
+/// allocation fails.
+pub(crate) fn drv_data_alloc<T>(ty: ErtsAlcType, value: T) -> crate::drv::DrvData {
+    const {
+        assert!(
+            std::mem::align_of::<T>() <= 8,
+            "erts_alloc aligns to a word"
+        );
+    }
+    let Ok(block) = erts_alloc_fnf(ty, std::mem::size_of::<T>().max(1)) else {
+        return ptr::null_mut();
+    };
+    let ptr = block.as_ptr().cast::<T>();
+    // SAFETY: `ptr` is a fresh, word-aligned block of `size_of::<T>()` bytes.
+    unsafe { ptr.write(value) };
+    ptr.cast()
+}
+
+/// `(T *) drv_data` in a driver callback: the descriptor `start` allocated. Callbacks of
+/// one port run one at a time under the port lock; a callback that ends the port
+/// (`driver_failure_*` runs `stop` nested) does not touch the descriptor afterwards, as C
+/// does not after `FREE(desc)`.
+pub(crate) fn drv_data_mut<'a, T>(data: crate::drv::DrvData) -> &'a mut T {
+    // SAFETY: `data` is the live descriptor [`drv_data_alloc`] returned to `start`, freed only
+    // by the port's `stop` (`drv_data_free`); the port lock serializes its callbacks.
+    unsafe { &mut *data.cast::<T>() }
+}
+
+/// `FREE(desc)` in `stop`: drop the descriptor and give its memory back.
+pub(crate) fn drv_data_free<T>(ty: ErtsAlcType, data: crate::drv::DrvData) {
+    let Some(block) = ptr::NonNull::new(data.cast::<T>()) else {
+        return;
+    };
+    // SAFETY: `data` came from [`drv_data_alloc::<T>`] with `ty` and `stop` runs once per port.
+    unsafe { block.as_ptr().drop_in_place() };
+    erts_free(ty, block.cast());
 }

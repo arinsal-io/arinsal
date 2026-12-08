@@ -8,8 +8,8 @@ use std::sync::atomic::Ordering;
 /// Block bytes of `ll_alloc` instance 0, the instance of the test thread, which is not a
 /// scheduler (`erlang:system_info({allocator, ll_alloc})` per instance).
 fn ll_alloc_blocks_size() -> usize {
-    let info = allocator_info("ll_alloc", 0).unwrap();
-    info.mbcs.blocks_size + info.sbcs.blocks_size
+    let info = allocator_info("ll_alloc", 0, false).unwrap();
+    info.mbcs.blocks_size() + info.sbcs.blocks_size()
 }
 
 /// `ll_alloc` block bytes a table creation added: the one `erts_alloc_permanent_cache_aligned`

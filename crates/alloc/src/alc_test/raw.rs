@@ -2,7 +2,8 @@
 //! The raw addresses of `erts_alc_test`: the `char **` of `START_ALC` and the `ethr_mutex`,
 //! `ethr_cond` and `ethr_tid` blocks the C test drivers hold.
 //!
-//! Port of erts/emulator/beam/erl_alloc.c (erts_alc_test ops 0xf03, 0xf08-0xf12), OTP-29.1.1.
+//! Port of erts/emulator/beam/erl_alloc.c (erts_alc_test ops 0xf03, 0xf08-0xf12, 0xf17),
+//! OTP-29.1.1.
 
 use crate::ethread::{EthrCond, EthrMutex, ThrFunc};
 use std::ffi::{CStr, c_char, c_void};
@@ -25,6 +26,24 @@ pub(super) fn c_argv(argv: usize) -> Vec<&'static CStr> {
         args.push(unsafe { CStr::from_ptr(arg) });
     }
     args
+}
+
+/// `*(void **) addr` of op 0xf17 as a `creating_mbc`/`destroying_mbc` callback (NULL is none).
+pub(super) fn read_mbc_hook(addr: usize) -> Option<crate::alloc_util::MbcHook> {
+    // SAFETY: the caller passes a `void **` holding NULL or a `void (*)(Allctr_t *, Carrier_t *)`
+    // (allocator_test.h `SET_TEST_MBC_USER_HEADER`), whose ABI is `extern "C" fn(usize, usize)`.
+    unsafe {
+        let ptr = std::ptr::with_exposed_provenance::<*const c_void>(addr).read();
+        (!ptr.is_null())
+            .then(|| std::mem::transmute::<*const c_void, crate::alloc_util::MbcHook>(ptr))
+    }
+}
+
+/// `*(void **) addr = hook` of op 0xf17.
+pub(super) fn write_mbc_hook(addr: usize, hook: Option<crate::alloc_util::MbcHook>) {
+    let ptr = hook.map_or(std::ptr::null(), |hook| hook as *const c_void);
+    // SAFETY: `addr` is the caller's `void **` in-out argument (see `read_mbc_hook`).
+    unsafe { std::ptr::with_exposed_provenance_mut::<*const c_void>(addr).write(ptr) }
 }
 
 fn mutex(addr: usize) -> Pin<&'static EthrMutex> {

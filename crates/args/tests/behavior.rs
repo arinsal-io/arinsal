@@ -33,11 +33,11 @@ fn attached_values_parse_as_separate_ones() {
         (&["erl", "+Wi"], &["erl", "+W", "i"]),
         (&["erl", "+R27"], &["erl", "+R", "27"]),
     ] {
-        let attached_launch = parse(attached, &environment());
+        let attached_launch = parse(attached, &environment(), &cpus());
         assert!(attached_launch.is_ok(), "{attached:?}: {attached_launch:?}");
         assert_eq!(
             attached_launch.unwrap().emulator,
-            parse(separate, &environment()).unwrap().emulator,
+            parse(separate, &environment(), &cpus()).unwrap().emulator,
             "{attached:?}"
         );
     }
@@ -86,7 +86,7 @@ fn typed_emulator_flags_and_launch_metadata() {
         "PORT",
         "4321",
     ];
-    let launch = parse(&argv, &environment()).unwrap();
+    let launch = parse(&argv, &environment(), &cpus()).unwrap();
     assert_eq!(launch.emulator.async_threads, Some(4));
     assert_eq!(
         launch.emulator.schedulers,
@@ -128,7 +128,12 @@ fn source_order_and_plain_arguments() {
     env.insert("ERL_AFLAGS".into(), "-mark a -extra aflag".into());
     env.insert("ERL_FLAGS".into(), "-mark flags -extra zed".into());
     env.insert("ERL_ZFLAGS".into(), "-mark zflags".into());
-    let launch = parse(&["erl", "-mark", "cli", "-extra", "one", "two"], &env).unwrap();
+    let launch = parse(
+        &["erl", "-mark", "cli", "-extra", "one", "two"],
+        &env,
+        &cpus(),
+    )
+    .unwrap();
     let marks = launch.init.get_argument("mark").unwrap();
     assert_eq!(
         marks.iter().map(|v| v[0].as_str()).collect::<Vec<_>>(),
@@ -141,37 +146,40 @@ fn source_order_and_plain_arguments() {
 fn rejects_unknown_and_invalid_emulator_options() {
     let env = environment();
     assert!(matches!(
-        parse(&["erl", "+unknown"], &env),
+        parse(&["erl", "+unknown"], &env, &cpus()),
         Err(ArgsError::UnknownEmulatorFlag(_))
     ));
     assert!(matches!(
-        parse(&["erl", "+#", "1"], &env),
+        parse(&["erl", "+#", "1"], &env, &cpus()),
         Err(ArgsError::UnknownEmulatorFlag(_))
     ));
-    // erl 29.1.1: erlexec passes unknown +M tokens to erl_alloc.c::handle_args, which prints
-    // `bad "M" parameter` and usage.
+    // erl 29.1.1: erlexec passes unknown +M tokens on as `-M...` for erl_alloc.c::handle_args,
+    // which reports them when the emulator starts (crates/erl_main/tests/flags.rs).
+    assert_eq!(
+        parse(&["erl", "+Mfoo", "1"], &env, &cpus())
+            .unwrap()
+            .emulator
+            .alloc_argv,
+        ["-Mfoo"]
+    );
     assert!(matches!(
-        parse(&["erl", "+Mfoo", "1"], &env),
-        Err(ArgsError::ErlDiagnostic(message)) if message.starts_with("bad \"M\" parameter")
-    ));
-    assert!(matches!(
-        parse(&["erl", "+JPunknown", "true"], &env),
+        parse(&["erl", "+JPunknown", "true"], &env, &cpus()),
         Err(ArgsError::UnknownEmulatorFlag(_))
     ));
     assert!(matches!(
-        parse(&["erl", "+P", "1"], &env),
+        parse(&["erl", "+P", "1"], &env, &cpus()),
         Err(ArgsError::InvalidValue { .. })
     ));
     assert!(matches!(
-        parse(&["erl", "+t", "1"], &env),
+        parse(&["erl", "+t", "1"], &env, &cpus()),
         Err(ArgsError::InvalidValue { .. })
     ));
     assert!(matches!(
-        parse(&["erl", "+S"], &env),
+        parse(&["erl", "+S"], &env, &cpus()),
         Err(ArgsError::ErlDiagnostic(message)) if message.starts_with("Missing argument(s) for '+S'.")
     ));
     assert!(matches!(
-        parse(&["erl", "-make"], &env),
+        parse(&["erl", "-make"], &env, &cpus()),
         Err(ArgsError::UnsupportedOption(_))
     ));
 }
@@ -180,19 +188,19 @@ fn rejects_unknown_and_invalid_emulator_options() {
 fn jd_dump_is_a_typed_emulator_flag() {
     let env = environment();
     assert!(
-        parse(&["erl", "+JDdump", "true"], &env)
+        parse(&["erl", "+JDdump", "true"], &env, &cpus())
             .unwrap()
             .emulator
             .jit_asm_dump
     );
     assert!(
-        !parse(&["erl", "+JDdump", "false"], &env)
+        !parse(&["erl", "+JDdump", "false"], &env, &cpus())
             .unwrap()
             .emulator
             .jit_asm_dump
     );
     assert!(matches!(
-        parse(&["erl", "+JDdump", "invalid"], &env),
+        parse(&["erl", "+JDdump", "invalid"], &env, &cpus()),
         Err(ArgsError::ErlDiagnostic(message)) if message.starts_with("bad +JDdump flag invalid")
     ));
 }
@@ -205,6 +213,7 @@ fn accepted_ignored_flags_are_reported() {
             "+fnu", "+ec", "+B", "i", "+L", "+v",
         ],
         &environment(),
+        &cpus(),
     )
     .unwrap();
     // `+fnu` is implemented (erts_set_user_requested_filename_encoding), not ignored.
@@ -226,9 +235,9 @@ fn accepted_ignored_flags_are_reported() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn scheduler_bind_types_other_than_unbound_are_not_supported() {
-    assert!(parse(&["erl", "+sbt", "u"], &environment()).is_ok());
+    assert!(parse(&["erl", "+sbt", "u"], &environment(), &cpus()).is_ok());
     assert!(matches!(
-        parse(&["erl", "+sbt", "db"], &environment()),
+        parse(&["erl", "+sbt", "db"], &environment(), &cpus()),
         Err(ArgsError::ErlDiagnostic(message))
             if message.starts_with("setting scheduler bind type 'db' failed: not supported\r\n")
     ));
@@ -268,6 +277,7 @@ fn scheduler_flags_are_parsed_into_runtime_options() {
             "80",
         ],
         &environment(),
+        &cpus(),
     )
     .unwrap();
     let options = launch.emulator.scheduler;
@@ -303,7 +313,7 @@ fn scheduler_stack_size_outside_erts_bounds_is_rejected() {
         ("+sssdcpu", "9000", "dirty CPU scheduler"),
         ("+sssdio", "x", "dirty IO scheduler"),
     ] {
-        let error = parse(&["erl", flag, value], &environment()).unwrap_err();
+        let error = parse(&["erl", flag, value], &environment(), &cpus()).unwrap_err();
         let text = error.to_string();
         assert!(
             text.contains(&format!("bad stack size for {scheduler} threads {value}")),
@@ -313,28 +323,26 @@ fn scheduler_stack_size_outside_erts_bounds_is_rejected() {
 }
 
 #[test]
-fn alloc_a4_allocator_switches_are_retained_after_validation() {
+fn alloc_a4_allocator_switches_pass_to_the_emulator_as_erlexec_splits_them() {
     let launch = parse(
         &[
-            "erl", "+MDmmbcs", "64", "+MMsco", "true", "+Mea", "max", "+Mlpm", "all",
+            "erl", "+MDmmbcs", "64", "+MMsco", "maybe", "+Mea", "max", "+Mlpm", "all",
         ],
         &environment(),
+        &cpus(),
     )
     .unwrap();
-    assert_eq!(launch.emulator.allocator_options.len(), 4);
-    assert_eq!(launch.emulator.allocator_options[0].name, "+MDmmbcs");
+    // The values are checked by erl_alloc.c handle_args in the emulator, not by erlexec.
     assert_eq!(
-        launch.emulator.allocator_options[0].value.as_deref(),
-        Some("64")
+        launch.emulator.alloc_argv,
+        [
+            "-MDmmbcs", "64", "-MMsco", "maybe", "-Mea", "max", "-Mlpm", "all"
+        ]
     );
-    assert!(matches!(
-        parse(&["erl", "+MMsco", "maybe"], &environment()),
-        Err(ArgsError::ErlDiagnostic(_))
-    ));
 }
 
 #[test]
-fn alloc_enable_and_lpm_flags_parse_attached_and_separate_forms() {
+fn alloc_enable_and_lpm_flags_keep_attached_and_separate_forms() {
     let env = environment();
     let launch = parse(
         &[
@@ -342,16 +350,9 @@ fn alloc_enable_and_lpm_flags_parse_attached_and_separate_forms() {
             "+Meamin",
             "+Mea",
             "max",
-            "+Mear9c",
-            "+Mear10b",
-            "+Mear11b",
             "+MEefalse",
             "+MEe",
             "true",
-            "+Muefalse",
-            "+Mue",
-            "true",
-            "+MZetrue",
             "+Mlpmno",
             "+Mlpm",
             "all",
@@ -359,68 +360,36 @@ fn alloc_enable_and_lpm_flags_parse_attached_and_separate_forms() {
             "+Muycs",
             "512",
             "+Mummc10",
-            "+Musactrue",
-            "+Mumadtnfalse",
         ],
         &env,
+        &cpus(),
     )
     .unwrap();
-    let pairs: Vec<(&str, Option<&str>)> = launch
-        .emulator
-        .allocator_options
-        .iter()
-        .map(|flag| (flag.name.as_str(), flag.value.as_deref()))
-        .collect();
     assert_eq!(
-        pairs,
+        launch.emulator.alloc_argv,
         [
-            ("+Mea", Some("min")),
-            ("+Mea", Some("max")),
-            ("+Mea", Some("r9c")),
-            ("+Mea", Some("r10b")),
-            ("+Mea", Some("r11b")),
-            ("+MEe", Some("false")),
-            ("+MEe", Some("true")),
-            ("+Mue", Some("false")),
-            ("+Mue", Some("true")),
-            ("+MZe", Some("true")),
-            ("+Mlpm", Some("no")),
-            ("+Mlpm", Some("all")),
-            ("+Muycs", Some("1024")),
-            ("+Muycs", Some("512")),
-            ("+Mummc", Some("10")),
-            ("+Musac", Some("true")),
-            ("+Mumadtn", Some("false")),
+            "-Meamin",
+            "-Mea",
+            "max",
+            "-MEefalse",
+            "-MEe",
+            "true",
+            "-Mlpmno",
+            "-Mlpm",
+            "all",
+            "-Muycs1024",
+            "-Muycs",
+            "512",
+            "-Mummc10",
         ]
     );
-
-    // Invalid +Mea / +M<S>e / +Mlpm forms match erl_alloc.c diagnostics.
-    for (argv, expected_prefix) in [
-        (&["erl", "+Meaconfig"][..], "bad \"Mea\" parameter"),
-        (&["erl", "+Mea", "config"][..], "bad \"Mea\" parameter"),
-        (&["erl", "+Mear11"][..], "bad \"Mea\" parameter"),
-        (&["erl", "+Mea", "r11"][..], "bad \"Mea\" parameter"),
-        (&["erl", "+Mee", "false"][..], "bad \"M\" parameter"),
-        (&["erl", "+MTe", "false"][..], "bad \"MTe\" value: false"),
-        (&["erl", "+MTefalse"][..], "bad \"MTe\" value: false"),
-        (&["erl", "+MIe", "false"][..], "bad \"MIe\" value: false"),
-        (&["erl", "+MIefalse"][..], "bad \"MIe\" value: false"),
-        (&["erl", "+Mlpm", "bogus"][..], "bad \"Mlpm\" value: bogus"),
-        (&["erl", "+Mlpmbogus"][..], "bad \"Mlpm\" value: bogus"),
-    ] {
-        let error = parse(argv, &env).unwrap_err();
-        assert!(
-            matches!(&error, ArgsError::ErlDiagnostic(message) if message.starts_with(expected_prefix)),
-            "argv={argv:?} got {error:?}, expected prefix {expected_prefix:?}"
-        );
-    }
 }
 
 #[test]
 fn erlexec_root_override_and_optional_time_correction() {
     let mut env = environment();
     env.insert("ERL_ROOTDIR".into(), "/otp/override".into());
-    let launch = parse(&["erl", "+c", "-flag", "value"], &env).unwrap();
+    let launch = parse(&["erl", "+c", "-flag", "value"], &env, &cpus()).unwrap();
     assert_eq!(launch.root_dir, "/otp/override");
     assert_eq!(
         launch.bin_dir,
@@ -440,6 +409,7 @@ fn code_path_follows_init_grouping() {
             "erl", "-pa", "a", "b", "-pz", "c", "-pa", "d", "-mode", "embedded", "-path", "only",
         ],
         &environment(),
+        &cpus(),
     )
     .unwrap();
     let path = launch.init.code_path();
@@ -465,6 +435,7 @@ fn first_node_name_and_boot_script_win() {
             "start_sasl",
         ],
         &environment(),
+        &cpus(),
     )
     .unwrap();
     assert_eq!(launch.sname.as_deref(), Some("first"));
@@ -478,6 +449,7 @@ fn dirty_cpu_zero_is_accepted_and_not_applied_as_a_warning() {
             "erl", "+SDcpu", "0", "+sbwt", "none", "+MBas", "aobf", "+hms", "233", "+A", "0",
         ],
         &environment(),
+        &cpus(),
     )
     .unwrap();
     assert_eq!(launch.emulator.dirty_cpu_schedulers.unwrap().total, 0);
@@ -488,7 +460,7 @@ fn dirty_cpu_zero_is_accepted_and_not_applied_as_a_warning() {
 
 #[test]
 fn detached_adds_noshell_and_noinput() {
-    let launch = parse(&["erl", "-detached"], &environment()).unwrap();
+    let launch = parse(&["erl", "-detached"], &environment(), &cpus()).unwrap();
     assert!(launch.detached);
     assert!(launch.noshell);
     assert!(launch.init.get_argument("noinput").is_some());
@@ -502,6 +474,8 @@ fn emulator_acceptance_matches_otp_for_representative_flags() {
         );
         return;
     }
+    // `+M` switches are checked by the emulator (erl_alloc.c handle_args), not by the
+    // launcher: crates/erl_main/tests/flags.rs compares those diagnostics with erl.
     let cases: &[&[&str]] = &[
         &["+A", "1"],
         &["+K", "true"],
@@ -524,7 +498,6 @@ fn emulator_acceptance_matches_otp_for_representative_flags() {
         &["+S", "4:4"],
         &["+Q", "100000"],
         &["+#", "1"],
-        &["+Mfoo", "1"],
         &["+JPunknown", "true"],
         &["+sunknown", "1"],
         &["+bad"],
@@ -534,7 +507,7 @@ fn emulator_acceptance_matches_otp_for_representative_flags() {
     for options in cases {
         let mut argv = vec!["erl"];
         argv.extend_from_slice(options);
-        let parsed = parse(&argv, &environment());
+        let parsed = parse(&argv, &environment(), &cpus());
         let actual = Command::new("erl")
             .args(["-noshell", "-eval", "halt()."])
             .args(*options)
@@ -561,60 +534,86 @@ fn parses_jpperf_flags() {
     };
     let env = environment();
 
-    let default = parse(&["erl"], &env).unwrap();
+    let default = parse(&["erl"], &env, &cpus()).unwrap();
     assert_eq!(default.emulator.jit_perf_support, BEAMASM_PERF_DISABLED);
 
-    let fp = parse(&["erl", "+JPperf", "fp"], &env).unwrap();
+    let fp = parse(&["erl", "+JPperf", "fp"], &env, &cpus()).unwrap();
     assert_eq!(fp.emulator.jit_perf_support, BEAMASM_PERF_FP);
 
-    let map_no_fp = parse(&["erl", "+JPperf", "map", "+JPperf", "no_fp"], &env).unwrap();
+    let map_no_fp = parse(
+        &["erl", "+JPperf", "map", "+JPperf", "no_fp"],
+        &env,
+        &cpus(),
+    )
+    .unwrap();
     assert_eq!(map_no_fp.emulator.jit_perf_support, BEAMASM_PERF_MAP);
 
-    let dump = parse(&["erl", "+JPperf", "dump"], &env).unwrap();
+    let dump = parse(&["erl", "+JPperf", "dump"], &env, &cpus()).unwrap();
     assert_eq!(dump.emulator.jit_perf_support, BEAMASM_PERF_DUMP);
 
-    let on_off = parse(&["erl", "+JPperf", "true", "+JPperf", "false"], &env).unwrap();
+    let on_off = parse(
+        &["erl", "+JPperf", "true", "+JPperf", "false"],
+        &env,
+        &cpus(),
+    )
+    .unwrap();
     assert_eq!(on_off.emulator.jit_perf_support, BEAMASM_PERF_DISABLED);
 
-    let enabled = parse(&["erl", "+JPperf", "true"], &env).unwrap();
+    let enabled = parse(&["erl", "+JPperf", "true"], &env, &cpus()).unwrap();
     assert_eq!(enabled.emulator.jit_perf_support, BEAMASM_PERF_ENABLED);
 
-    let bad = parse(&["erl", "+JPperf", "bogus"], &env);
+    let bad = parse(&["erl", "+JPperf", "bogus"], &env, &cpus());
     assert!(matches!(bad, Err(ArgsError::ErlDiagnostic(ref m)) if m.contains("bad +JPperf")));
 
-    let dir = parse(&["erl", "+JPperfdirectory", "/var/tmp"], &env).unwrap();
+    let dir = parse(&["erl", "+JPperfdirectory", "/var/tmp"], &env, &cpus()).unwrap();
     assert_eq!(dir.emulator.jit_perf_directory.as_deref(), Some("/var/tmp"));
     assert!(dir.emulator.ignored.is_empty());
 
     assert!(!default.emulator.jit_single_map);
-    let single_on = parse(&["erl", "+JMsingle", "true"], &env).unwrap();
+    let single_on = parse(&["erl", "+JMsingle", "true"], &env, &cpus()).unwrap();
     assert!(single_on.emulator.jit_single_map);
-    let single_inline = parse(&["erl", "+JMsingletrue"], &env).unwrap();
+    let single_inline = parse(&["erl", "+JMsingletrue"], &env, &cpus()).unwrap();
     assert!(single_inline.emulator.jit_single_map);
-    let single_off = parse(&["erl", "+JMsingle", "true", "+JMsingle", "false"], &env).unwrap();
+    let single_off = parse(
+        &["erl", "+JMsingle", "true", "+JMsingle", "false"],
+        &env,
+        &cpus(),
+    )
+    .unwrap();
     assert!(!single_off.emulator.jit_single_map);
-    let bad_single = parse(&["erl", "+JMsingle", "bogus"], &env);
+    let bad_single = parse(&["erl", "+JMsingle", "bogus"], &env, &cpus());
     assert!(
         matches!(bad_single, Err(ArgsError::ErlDiagnostic(ref m)) if m.contains("bad +JMsingle"))
     );
-    let bad_jm = parse(&["erl", "+JMfoo"], &env);
+    let bad_jm = parse(&["erl", "+JMfoo"], &env, &cpus());
     assert!(matches!(bad_jm, Err(ArgsError::ErlDiagnostic(ref m)) if m.contains("bad +JM")));
 }
 
 #[test]
 fn scheduler_polling_flag_is_a_boolean() {
-    let launch = parse(&["erl", "+IOs", "false"], &environment()).unwrap();
+    let launch = parse(&["erl", "+IOs", "false"], &environment(), &cpus()).unwrap();
     assert_eq!(launch.emulator.scheduler_polling, Some(false));
-    let launch = parse(&["erl", "+IOs", "true"], &environment()).unwrap();
+    let launch = parse(&["erl", "+IOs", "true"], &environment(), &cpus()).unwrap();
     assert_eq!(launch.emulator.scheduler_polling, Some(true));
-    let launch = parse(&["erl"], &environment()).unwrap();
+    let launch = parse(&["erl"], &environment(), &cpus()).unwrap();
     assert_eq!(launch.emulator.scheduler_polling, None);
-    let error = parse(&["erl", "+IOs", "maybe"], &environment()).unwrap_err();
+    let error = parse(&["erl", "+IOs", "maybe"], &environment(), &cpus()).unwrap_err();
     assert!(
         error
             .to_string()
             .contains("bad +IOs boolean argument: maybe")
     );
+}
+
+/// The counts `erts_pre_early_init_cpu_topology` gives `erl_start` on this machine.
+fn cpus() -> arinsal_args::EarlyCpuCounts {
+    let cpuinfo = arinsal_alloc::cpuinfo::ErtsCpuInfo::erts_cpu_info_create();
+    arinsal_args::EarlyCpuCounts {
+        ncpu: cpuinfo.erts_get_cpu_configured(),
+        ncpuonln: cpuinfo.erts_get_cpu_online(),
+        ncpuavail: cpuinfo.erts_get_cpu_available(),
+        ncpuquota: cpuinfo.erts_get_cpu_quota(),
+    }
 }
 
 /// erlexec starts `"$BINDIR/epmd" -daemon` for a distributed node unless `-start_epmd false`
@@ -643,19 +642,23 @@ fn distributed_nodes_start_epmd_as_erlexec_does() {
             ],
             Some(default),
         ),
-        (&["erl", "-sname", "a", "-no_epmd"], None),
+        (
+            &["erl", "-sname", "a", "-no_epmd", "-proto_dist", "my"],
+            None,
+        ),
         (
             &["erl", "-sname", "a", "-epmd", "my_epmd -daemon"],
             Some("my_epmd -daemon"),
         ),
         (&["erl", "-epmd", "my_epmd -daemon"], None),
     ] {
-        let launch = parse(argv, &environment()).unwrap();
+        let launch = parse(argv, &environment(), &cpus()).unwrap();
         assert_eq!(launch.epmd_daemon.as_deref(), expected, "{argv:?}");
     }
     let launch = parse(
         &["erl", "-sname", "a", "-start_epmd", "false", "-epmd", "x"],
         &environment(),
+        &cpus(),
     )
     .unwrap();
     assert_eq!(
@@ -666,7 +669,35 @@ fn distributed_nodes_start_epmd_as_erlexec_does() {
         Some(vec!["false".to_owned()])
     );
     assert_eq!(launch.init.get_argument("epmd"), None);
-    let error = parse(&["erl", "-start_epmd", "maybe"], &environment()).unwrap_err();
+    for argv in [
+        &["erl", "-no_epmd"][..],
+        &["erl", "-sname", "a", "-no_epmd"],
+    ] {
+        assert_eq!(
+            parse(argv, &environment(), &cpus())
+                .unwrap_err()
+                .exit_report(),
+            (
+                1,
+                "erlexec: Missing -proto_dist option, expected when using -no_epmd.\n".to_owned()
+            ),
+            "{argv:?}"
+        );
+    }
+    let launch = parse(
+        &["erl", "-no_epmd", "-proto_dist", "my"],
+        &environment(),
+        &cpus(),
+    )
+    .unwrap();
+    assert_eq!(
+        launch
+            .init
+            .get_argument("proto_dist")
+            .map(|values| values.concat()),
+        Some(vec!["my".to_owned()])
+    );
+    let error = parse(&["erl", "-start_epmd", "maybe"], &environment(), &cpus()).unwrap_err();
     assert!(
         error
             .exit_report()

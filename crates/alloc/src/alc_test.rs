@@ -8,8 +8,12 @@ mod raw;
 
 use crate::alloc_util::{
     AllocUtil, AllocUtilOptions, Allocation, Strategy, erts_alcu_test, erts_aoffalc_test,
+    erts_bfalc_test, erts_gfalc_test,
 };
 use crate::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
+
+/// `ERTS_ALC_A_TEST` as an index of [`crate::typed::ALLOCATOR_NAMES`].
+const TEST_ALLOC_IX: usize = crate::typed::ALLOCATOR_NAMES.len() - 1;
 
 /// `ERTS_ALC_TEST_ABORT`: `erts_exit(ERTS_ABORT_EXIT, "%s:%d: Internal error\n")`.
 fn alc_test_abort() -> ! {
@@ -72,25 +76,76 @@ fn start_alc(argv: &[&str]) -> usize {
     spec.options = AllocUtilOptions::default();
     let mut i = 0;
     while i < argv.len() {
-        let Some(switch) = argv[i].strip_prefix("-t") else {
+        if !argv[i].starts_with("-t") {
             return 0;
-        };
-        let value = argv.get(i + 1).copied().unwrap_or("");
-        crate::typed::apply_allocator_start_option(&mut spec, switch, value, 'Z', 60);
-        i += 2;
+        }
+        crate::handle_args::handle_au_arg(&mut spec, 2, argv, &mut i, false);
+        i += 1;
     }
-    let mut allocator =
-        AllocUtil::new_for_instance(spec.strategy, spec.options, "test_alloc", 0, true, None);
+    let storage = test_alloc(std::mem::size_of::<crate::raw::Allctr>());
+    let mut allocator = AllocUtil::new_for_instance(
+        &mut spec.strategy,
+        spec.options,
+        "test_alloc",
+        0,
+        true,
+        None,
+        storage,
+    );
     allocator
         .initialize_main_carrier()
         .unwrap_or_else(|_| alc_test_abort());
     allocator.into_raw()
 }
 
-/// Op `0xf04` (`STOP_ALC`): `erts_alcu_stop` and the release of the `Allctr_t`.
+/// Op `0xf04` (`STOP_ALC`): `erts_alcu_stop`, then `erts_free(ERTS_ALC_T_TEST, allctr)`.
 fn stop_alc(allctr: usize) {
-    let mut allocator = AllocUtil::from_raw(allctr);
-    allocator.stop();
+    AllocUtil::from_raw(allctr).stop();
+    crate::raw::allctr_drop_at(allctr);
+    test_free(allctr);
+}
+
+/// The callback as the `void *` erts compares.
+fn hook_addr(hook: Option<crate::alloc_util::MbcHook>) -> usize {
+    hook.map_or(0, |hook| hook as usize)
+}
+
+/// Op `0xf17` (`SET_TEST_MBC_USER_HEADER`): every instance of `test_alloc` gets `UNIT_CEILING(a1)`
+/// more carrier header and the callbacks at `*a2` / `*a3`, which take back the previous ones;
+/// the result is the previous `mbc_header_size`, the offset of the user header. `-1` when the
+/// instances differ or one has a carrier already.
+fn set_test_mbc_user_header(a1: usize, a2: usize, a3: usize) -> usize {
+    let extra_hdr_sz = a1.next_multiple_of(crate::alloc_util::UNIT_SZ);
+    let ts = crate::raw::allocator_entry(TEST_ALLOC_IX)
+        .expect("erts_alc_test 0xf17: test_alloc is enabled (+Mte true)");
+    let allctr0 = crate::raw::allctr_state(ts.allctr(0));
+    let (offset, orig_creating_mbc, orig_destroying_mbc) = (
+        allctr0.mbc_header_size,
+        allctr0.creating_mbc,
+        allctr0.destroying_mbc,
+    );
+    let new_creating_mbc = raw::read_mbc_hook(a2);
+    let new_destroying_mbc = raw::read_mbc_hook(a3);
+    for i in 0..ts.instance_count() {
+        let ap = crate::raw::allctr_state(ts.allctr(i));
+        if ap.mbc_header_size != offset
+            || hook_addr(ap.creating_mbc) != hook_addr(orig_creating_mbc)
+            || hook_addr(ap.destroying_mbc) != hook_addr(orig_destroying_mbc)
+            || ap.mbc_list.first != 0
+        {
+            return usize::MAX;
+        }
+    }
+    for i in 0..ts.instance_count() {
+        crate::raw::with_allctr_state(ts.allctr(i), |ap| {
+            ap.mbc_header_size += extra_hdr_sz;
+            ap.creating_mbc = new_creating_mbc;
+            ap.destroying_mbc = new_destroying_mbc;
+        });
+    }
+    raw::write_mbc_hook(a2, orig_creating_mbc);
+    raw::write_mbc_hook(a3, orig_destroying_mbc);
+    offset
 }
 
 /// `erts_alc_test(op, a1, a2, a3)`: the test operations of erl_alloc.c and, by `op >> 8`, of
@@ -100,6 +155,9 @@ fn stop_alc(allctr: usize) {
 pub fn erts_alc_test(op: usize, a1: usize, a2: usize, a3: usize) -> usize {
     match op >> 8 {
         0x0 => erts_alcu_test(op, a1, a2),
+        0x1 => erts_gfalc_test(op, a1, a2),
+        0x2 => erts_bfalc_test(op, a1, a2),
+        0x4 => crate::mseg::erts_mseg_test(op, a1, a2, a3),
         0x5 => erts_aoffalc_test(op, a1, a2),
         0xf => match op {
             0xf00 => alcu_alloc(a1, a2),
@@ -186,9 +244,11 @@ pub fn erts_alc_test(op: usize, a1: usize, a2: usize, a3: usize) -> usize {
                 a2,
             )
             .expose_provenance(),
-            // `SET_TEST_MBC_USER_HEADER` and `GET_TEST_MBC_SIZE` need the `creating_mbc` /
-            // `destroying_mbc` hooks and `largest_mbc_size` of `Allctr_t`, not ported.
-            0xf17 | 0xf18 => panic!("erts_alc_test: op {op:#x} is not supported"),
+            0xf17 => set_test_mbc_user_header(a1, a2, a3),
+            // `GET_TEST_MBC_SIZE`: `erts_allctr_thr_spec[ERTS_ALC_A_TEST].allctr[0]`.
+            0xf18 => crate::raw::allocator_entry(TEST_ALLOC_IX)
+                .expect("erts_alc_test 0xf18: test_alloc is enabled (+Mte true)")
+                .largest_mbc_size(0),
             _ => 0,
         },
         _ => panic!("erts_alc_test: op {op:#x} is not supported"),

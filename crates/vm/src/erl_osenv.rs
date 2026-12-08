@@ -98,8 +98,9 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             // erl_init.c (early_init): erts_thr_init and erts_thr_late_init precede
             // erl_sys_args.
+            let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
             crate::boot::early_init(1, 1).expect("early_init");
-            crate::boot::early_init_thread_topology(1);
+            crate::boot::early_init_thread_topology(1, pre);
             erts_sys_env_init(&[]);
             let value = get(KEY.as_bytes()).expect("startup imported the duplicate key");
             println!("OSENV_VALUE={}", String::from_utf8(value).unwrap());

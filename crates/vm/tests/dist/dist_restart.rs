@@ -160,3 +160,47 @@ fn demonitor_of_name_monitor_without_connection_matches_erl() {
     assert_eq!(expected.trim(), "dm={false,false,noconnection}");
     assert_eq!(run(&arinsal_binary(), &expression("a")), expected);
 }
+
+/// A connection port killed while `ERTS_PORT_TASK_DIST_CMD` tasks and suspended busy senders
+/// are queued (dist.c erts_dist_command exits the port when the entry is exiting; the
+/// port's `ERTS_PTS_FLG_EXIT`, set by erl_port_task.c erts_port_task_free_port, ends the
+/// write loop and drops the taken buffers): the node goes down with reason `disconnect`,
+/// every sender resumes, and the node can connect again.
+#[test]
+fn disconnect_with_queued_dist_output_matches_erl() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let expression = |tag: &str| {
+        format!(
+            "P=fun(T) -> io:format(\"~p~n\",[T]) end, \
+             {{ok,_}}=net_kernel:start(['pe_a{tag}{unique}@localhost',shortnames]), \
+             {{ok,Peer,B}}=peer:start(#{{name=>pe_b{tag}{unique}, host=>\"localhost\", \
+               connection=>standard_io, exec=>os:find_executable(\"erl\"), \
+               args=>[\"-setcookie\",atom_to_list(erlang:get_cookie()), \
+                      \"-kernel\",\"inet_dist_use_interface\",\"{{127,0,0,1}}\"]}}), \
+             pong=net_adm:ping(B), \
+             ok=net_kernel:monitor_nodes(true,#{{nodedown_reason=>true}}), \
+             Sink=erpc:call(B,erlang,spawn,[timer,sleep,[infinity]]), \
+             Big=binary:copy(<<1>>,1 bsl 20), Self=self(), \
+             Ss=[spawn(fun() -> [Sink ! {{I,Big}} || I <- lists:seq(1,100)], Self ! {{done,self()}} end) \
+                 || _ <- lists:seq(1,4)], \
+             timer:sleep(20), \
+             P({{disconnect,erlang:disconnect_node(B)}}), \
+             P({{down,receive {{nodedown,B,I}} -> I after 10000 -> none end}}), \
+             P({{senders,[receive {{done,S}} -> ok after 20000 -> stuck end || S <- Ss]}}), \
+             P({{ping,net_adm:ping(B)}}), \
+             P({{call,erpc:call(B,erlang,node,[]) =:= B}}), \
+             peer:stop(Peer), halt()."
+        )
+    };
+    let expected = run(std::path::Path::new("erl"), &expression("e"));
+    assert_eq!(
+        normalize(&expected),
+        "{disconnect,true}\n{down,#{nodedown_reason => disconnect}}\n{senders,[ok,ok,ok,ok]}\n{ping,pong}\n{call,true}"
+    );
+    assert_eq!(
+        normalize(&run(&arinsal_binary(), &expression("a"))),
+        normalize(&expected)
+    );
+}

@@ -157,10 +157,6 @@ impl PortMtx {
 // OTP-29.1.1.
 pub(crate) struct PortLocked<T> {
     value: UnsafeCell<T>,
-    /// The access of a running callback lent to a callback it runs nested on the same port
-    /// (`driver_exit` → `terminate_port` → `stop`, `flush`), as C hands both the same
-    /// `prt->drv_data` pointer. Null when nothing is lent.
-    lent: std::sync::atomic::AtomicPtr<T>,
     /// Debug check that a protected access is not nested in another access of the field.
     #[cfg(debug_assertions)]
     borrowed: std::sync::atomic::AtomicBool,
@@ -179,7 +175,6 @@ impl<T> PortLocked<T> {
     pub(crate) fn new(value: T) -> Self {
         Self {
             value: UnsafeCell::new(value),
-            lent: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             #[cfg(debug_assertions)]
             borrowed: std::sync::atomic::AtomicBool::new(false),
         }
@@ -205,16 +200,6 @@ impl<T> PortLocked<T> {
 
     fn borrow_lc(&self, locked: bool) -> PortLockedMut<'_, T> {
         debug_assert!(locked, "port field accessed without its lock");
-        let lent = self
-            .lent
-            .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::Relaxed);
-        if !lent.is_null() {
-            return PortLockedMut {
-                field: self,
-                ptr: lent,
-                lent: true,
-            };
-        }
         #[cfg(debug_assertions)]
         assert!(
             !self
@@ -223,31 +208,11 @@ impl<T> PortLocked<T> {
             "nested access of a port-locked field"
         );
         PortLockedMut {
+            #[cfg(debug_assertions)]
             field: self,
             ptr: self.value.get(),
-            lent: false,
+            _field: std::marker::PhantomData,
         }
-    }
-
-    /// Run `f` (a call that re-enters the port's own callbacks, as `driver_exit` runs `stop`)
-    /// with `access`, the running callback's access of this field, lent to the nested
-    /// callbacks: C callbacks share one `drv_data` pointer, and the caller does not touch the
-    /// data while `f` runs.
-    pub(crate) fn lend<R>(&self, access: &mut T, f: impl FnOnce() -> R) -> R {
-        let ptr: *mut T = access;
-        debug_assert!(
-            std::ptr::eq(ptr, self.value.get()),
-            "lent access of another field"
-        );
-        let prev = self.lent.swap(ptr, std::sync::atomic::Ordering::Relaxed);
-        let r = f();
-        self.lent.store(prev, std::sync::atomic::Ordering::Relaxed);
-        r
-    }
-
-    /// The field with no other access possible (the owner is being freed).
-    pub(crate) fn get_mut(&mut self) -> &mut T {
-        self.value.get_mut()
     }
 
     /// The field's address, for a reader that erts lets read it without the lock (an async
@@ -259,10 +224,10 @@ impl<T> PortLocked<T> {
 
 /// An access of a [`PortLocked`] field; the port lock is held while it lives.
 pub(crate) struct PortLockedMut<'a, T> {
+    #[cfg(debug_assertions)]
     field: &'a PortLocked<T>,
-    /// The field, or the access a running callback lent ([`PortLocked::lend`]).
     ptr: *mut T,
-    lent: bool,
+    _field: std::marker::PhantomData<&'a PortLocked<T>>,
 }
 
 impl<T> std::ops::Deref for PortLockedMut<'_, T> {
@@ -270,8 +235,7 @@ impl<T> std::ops::Deref for PortLockedMut<'_, T> {
 
     fn deref(&self) -> &T {
         // SAFETY: the port lock serializes all accesses of this field and this is its only
-        // access (checked in debug builds); a lent pointer is derived from the lending
-        // callback's `&mut`, which is not used until this access is dropped.
+        // access (checked in debug builds).
         unsafe { &*self.ptr }
     }
 }
@@ -285,13 +249,6 @@ impl<T> std::ops::DerefMut for PortLockedMut<'_, T> {
 
 impl<T> Drop for PortLockedMut<'_, T> {
     fn drop(&mut self) {
-        if self.lent {
-            // Give the lent access back for the next nested callback of the same `lend`.
-            self.field
-                .lent
-                .store(self.ptr, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
         #[cfg(debug_assertions)]
         self.field
             .borrowed

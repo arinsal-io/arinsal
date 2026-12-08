@@ -201,11 +201,47 @@ struct SchedulerArgs {
     given: bool,
 }
 
+/// The logical processor counts `erts_pre_early_init_cpu_topology` gives `erl_start`
+/// (`ncpu`, `ncpuonln`, `ncpuavail`, `ncpuquota`); each is `-ENOTSUP` when unknown.
+// Port of erts/emulator/beam/erl_init.c (early_init: ncpu, ncpuonln, ncpuavail, ncpuquota),
+// OTP-29.1.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EarlyCpuCounts {
+    /// `ncpu`: configured logical processors.
+    pub ncpu: i32,
+    /// `ncpuonln`: online logical processors.
+    pub ncpuonln: i32,
+    /// `ncpuavail`: processors in the affinity set.
+    pub ncpuavail: i32,
+    /// `ncpuquota`: the cgroup CPU quota.
+    pub ncpuquota: i32,
+}
+
+impl EarlyCpuCounts {
+    /// `(no_schedulers, no_schedulers_online)` before any `+S`/`+SP`.
+    // Port of erts/emulator/beam/erl_init.c:848-860 (early_init), OTP-29.1.1.
+    pub fn no_schedulers(&self) -> (usize, usize) {
+        let no_schedulers = if self.ncpu > 0 { self.ncpu } else { 1 };
+        let no_schedulers_online = if self.ncpuavail > 0 {
+            if self.ncpuquota > 0 {
+                self.ncpuquota.min(self.ncpuavail)
+            } else {
+                self.ncpuavail
+            }
+        } else if self.ncpuonln > 0 {
+            self.ncpuonln
+        } else {
+            no_schedulers
+        };
+        (no_schedulers as usize, no_schedulers_online as usize)
+    }
+}
+
 impl SchedulerArgs {
-    fn new() -> Self {
-        let (cpus, online) = arinsal_alloc::cpuinfo::default_schedulers();
-        let no_schedulers = i32::try_from(cpus).unwrap_or(i32::MAX);
-        let no_schedulers_online = i32::try_from(online).unwrap_or(i32::MAX);
+    fn new(cpus: &EarlyCpuCounts) -> Self {
+        let (no_schedulers, no_schedulers_online) = cpus.no_schedulers();
+        let no_schedulers = i32::try_from(no_schedulers).unwrap_or(i32::MAX);
+        let no_schedulers_online = i32::try_from(no_schedulers_online).unwrap_or(i32::MAX);
         Self {
             no_schedulers,
             no_schedulers_online,
@@ -323,36 +359,6 @@ pub struct IgnoredFlag {
     pub value: Option<String>,
 }
 
-/// Startup allocator switches made available to `system_info/1` in this process.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ActiveAllocatorOptions {
-    /// Normal scheduler count selected by `+S`, if specified.
-    pub schedulers: Option<i32>,
-    /// Dirty allocator instance count selected by `+Mdai`, if specified.
-    pub dirty_instances: Option<usize>,
-    /// Valid allocator flags in original order.
-    pub flags: Vec<IgnoredFlag>,
-}
-
-static ACTIVE_ALLOCATOR_OPTIONS: OnceLock<Mutex<ActiveAllocatorOptions>> = OnceLock::new();
-
-/// Record the allocator startup options for the VM's information calls.
-pub fn configure_allocator_options(options: ActiveAllocatorOptions) {
-    *ACTIVE_ALLOCATOR_OPTIONS
-        .get_or_init(|| Mutex::new(ActiveAllocatorOptions::default()))
-        .lock()
-        .expect("allocator options lock poisoned") = options;
-}
-
-/// Return the active allocator startup options.
-pub fn active_allocator_options() -> ActiveAllocatorOptions {
-    ACTIVE_ALLOCATOR_OPTIONS
-        .get_or_init(|| Mutex::new(ActiveAllocatorOptions::default()))
-        .lock()
-        .expect("allocator options lock poisoned")
-        .clone()
-}
-
 /// `BEAMASM_PERF_DUMP`: `+JPperf dump`.
 // Port of erts/emulator/beam/jit/beam_asm.h:41-50 (enum beamasm_perf_flags), OTP-29.1.1.
 pub const BEAMASM_PERF_DUMP: u32 = 1 << 0;
@@ -391,6 +397,8 @@ pub struct EmulatorFlags {
     pub decentralized_counter_groups_limit: Option<usize>,
     /// `+rg`: maximum number of reader groups.
     pub reader_groups_limit: Option<usize>,
+    /// `skip_read_topology`: `+sct` was given.
+    pub skip_read_topology: bool,
     /// `+zebwt`: ETS mutex busy wait threshold.
     pub ets_busy_wait_threshold: Option<String>,
     /// `+SDcpu`.
@@ -460,8 +468,10 @@ pub struct EmulatorFlags {
     pub core_pools: Vec<CorePool>,
     /// Recognised options whose implementation belongs to later stages.
     pub ignored: Vec<IgnoredFlag>,
-    /// Validated OTP allocator switches, retained in command-line order.
-    pub allocator_options: Vec<IgnoredFlag>,
+    /// The `+M` switches as erlexec hands them to the emulator (`-M<switch>`, then the value
+    /// when it is a separate argument), in command-line order. `erts_alloc_init` parses and
+    /// checks them (erl_alloc.c `handle_args`).
+    pub alloc_argv: Vec<String>,
 }
 
 /// `+zdntgc` value, as `node_tab_delete_delay` in seconds or `ERTS_NODE_TAB_DELAY_GC_INFINITY`.
@@ -678,26 +688,6 @@ impl ArgsError {
 // Port of erts/etc/common/erlexec.c:1282 (usage_aux), OTP-29.1.1.
 const ERL_USAGE: &str = "Usage: erl [-version] [-sname NAME | -name NAME] [-noshell] [-noinput] [-env VAR VALUE] [-compile file ...] [-make] [-man [manopts] MANPAGE] [-x] [-emu_args] [-start_epmd BOOLEAN] [-emu_type TYPE] [-emu_flavor FLAVOR] [-args_file FILENAME] [+A THREADS] [+a SIZE] [+B[c|d|i]] [+c [BOOLEAN]] [+C MODE] [+dcg DECENTRALIZED_COUNTER_GROUPS_LIMIT] [+h HEAP_SIZE_OPTION] [+J[Pperf|Msingle] JIT_OPTION] [+M<SUBSWITCH> <ARGUMENT>] [+P MAX_PROCS] [+Q MAX_PORTS] [+r] [+rg READER_GROUPS_LIMIT] [+s<SUBSWITCH> SCHEDULER_OPTION] [+S NO_SCHEDULERS:NO_SCHEDULERS_ONLINE] [+SP PERCENTAGE_SCHEDULERS:PERCENTAGE_SCHEDULERS_ONLINE] [+T LEVEL] [+V] [+v] [+W<i|w|e>] [+z MISC_OPTION] [args ...]";
 
-// Port of erts/emulator/beam/erl_alloc.c:1324 (handle_au_arg "as"), OTP-29.1.1.
-const MBAS_ALGS: &[&str] = &[
-    "bf",
-    "aobf",
-    "gf",
-    "af",
-    "aoff",
-    "aoffcbf",
-    "aoffcaobf",
-    "ageffcaoff",
-    "ageffcbf",
-    "ageffcaobf",
-];
-
-const OTP_29_USAGE: &str = include_str!("otp_29_1_1_usage.txt");
-
-fn allocator_diagnostic(message: String) -> ArgsError {
-    ArgsError::ErlDiagnostic(format!("{message}\r\n{OTP_29_USAGE}"))
-}
-
 // Port of erts/etc/common/erlexec.c:55-126 (plusM_au_allocs, plusM_au_alloc_switches,
 // plusM_other_switches) and :1007-1025, OTP-29.1.1.
 fn plus_m_takes_separate_value(rest: &str) -> bool {
@@ -717,383 +707,15 @@ fn plus_m_takes_separate_value(rest: &str) -> bool {
             && ALLOC_SWITCHES.contains(&&rest[1..])
 }
 
-// Port of erts/emulator/beam/erl_alloc.c:1088-1554 (handle_au_arg) and
-// :1556-1858 (handle_args), OTP-29.1.1.
-fn parse_allocator_flag<'a>(
-    token: &'a str,
-    separate_value: Option<&'a str>,
-) -> Result<(String, String), ArgsError> {
-    let param = &token[1..];
-    let rest = token.strip_prefix("+M").unwrap_or("");
-    let bad_param = |end: usize| {
-        allocator_diagnostic(format!(
-            "bad \"{}\" parameter",
-            &param[..end.min(param.len())]
-        ))
-    };
-    let bad_value = |end: usize, value: &str| {
-        allocator_diagnostic(format!(
-            "bad \"{}\" value: {value}",
-            &param[..end.min(param.len())]
-        ))
-    };
-    let resolve_value = |inline: &'a str, end: usize| -> Result<&'a str, ArgsError> {
-        if !inline.is_empty() {
-            Ok(inline)
-        } else {
-            let val = separate_value.unwrap_or("");
-            if val == "--" {
-                Err(bad_value(end, ""))
-            } else {
-                Ok(val)
-            }
-        }
-    };
-    let check_bool = |inline: &'a str, end: usize| -> Result<&'a str, ArgsError> {
-        let value = resolve_value(inline, end)?;
-        if matches!(value, "true" | "false") {
-            Ok(value)
-        } else {
-            Err(bad_value(end, value))
-        }
-    };
-    let check_amount = |inline: &'a str, end: usize| -> Result<&'a str, ArgsError> {
-        let value = resolve_value(inline, end)?;
-        if allocator_signed_prefix(value).is_some_and(|number| number >= 0) {
-            Ok(value)
-        } else {
-            Err(bad_value(end, value))
-        }
-    };
-    let check_kb = |inline: &'a str, end: usize| -> Result<&'a str, ArgsError> {
-        let value = resolve_value(inline, end)?;
-        let max_kb = (usize::MAX / 1024) + 1;
-        if allocator_signed_prefix(value)
-            .is_some_and(|number| number >= 0 && (number as usize) <= max_kb)
-        {
-            Ok(value)
-        } else {
-            Err(bad_value(end, value))
-        }
-    };
-    let check_mb = |inline: &'a str, end: usize| -> Result<&'a str, ArgsError> {
-        let value = resolve_value(inline, end)?;
-        let max_mb = (usize::MAX / (1024 * 1024)) + 1;
-        if allocator_signed_prefix(value)
-            .is_some_and(|number| number >= 0 && (number as usize) <= max_mb)
-        {
-            Ok(value)
-        } else {
-            Err(bad_value(end, value))
-        }
-    };
-    let handle_au = |allocator: char,
-                     sub_param: &'a str,
-                     u_switch: bool|
-     -> Result<(String, String), ArgsError> {
-        let disable_allowed = !matches!(allocator, 'T' | 'I');
-        let thr_spec_allowed = allocator != 'I';
-        let migration_allowed = !matches!(allocator, 'T' | 'I');
-        let prefix_len = 2; // "M<S>"
-        let canonical =
-            |switch: &str, value: &str| (format!("+M{allocator}{switch}"), value.to_owned());
-
-        match sub_param.as_bytes().first().copied() {
-            Some(b'a') => {
-                if sub_param.starts_with("ac") {
-                    if !migration_allowed && !u_switch {
-                        return Err(bad_param(prefix_len));
-                    }
-                    if let Some(inline) = sub_param.strip_prefix("acul") {
-                        let end = prefix_len + 4;
-                        let value = resolve_value(inline, end)?;
-                        if value == "de"
-                            || allocator_signed_prefix(value)
-                                .is_some_and(|n| (0..=100).contains(&n))
-                        {
-                            Ok(canonical("acul", value))
-                        } else {
-                            Err(bad_value(end, value))
-                        }
-                    } else if let Some(inline) = sub_param.strip_prefix("acnl") {
-                        Ok(canonical("acnl", check_amount(inline, prefix_len + 4)?))
-                    } else if let Some(inline) = sub_param.strip_prefix("acfml") {
-                        Ok(canonical("acfml", check_amount(inline, prefix_len + 5)?))
-                    } else if let Some(inline) = sub_param.strip_prefix("acful") {
-                        let end = prefix_len + 5;
-                        let value = resolve_value(inline, end)?;
-                        if value == "de"
-                            || allocator_signed_prefix(value)
-                                .is_some_and(|n| (0..=100).contains(&n))
-                        {
-                            Ok(canonical("acful", value))
-                        } else {
-                            Err(bad_value(end, value))
-                        }
-                    } else {
-                        Err(bad_param(prefix_len))
-                    }
-                } else if let Some(inline) = sub_param.strip_prefix("asbcst") {
-                    Ok(canonical("asbcst", check_kb(inline, prefix_len + 6)?))
-                } else if let Some(inline) = sub_param.strip_prefix("as") {
-                    // erl_alloc.c:1378 passes `sub_param + 1` ("M<S>a") to bad_value.
-                    let value = resolve_value(inline, prefix_len + 2)?;
-                    if MBAS_ALGS.contains(&value) || allocator == 'Z' && value == "chaosff" {
-                        Ok(canonical("as", value))
-                    } else {
-                        Err(bad_value(prefix_len + 1, value))
-                    }
-                } else if let Some(inline) = sub_param.strip_prefix("atags") {
-                    let end = prefix_len + 5;
-                    let value = resolve_value(inline, end)?;
-                    if matches!(value, "true" | "false" | "code") {
-                        Ok(canonical("atags", value))
-                    } else {
-                        Err(allocator_diagnostic(format!(
-                            "bad \"atags\" value: {value}"
-                        )))
-                    }
-                } else {
-                    Err(bad_param(prefix_len))
-                }
-            }
-            Some(b'c') => {
-                if let Some(inline) = sub_param.strip_prefix("cp") {
-                    if !migration_allowed && !u_switch {
-                        return Err(bad_param(prefix_len));
-                    }
-                    let end = prefix_len + 2;
-                    let value = resolve_value(inline, end)?;
-                    if matches!(
-                        value,
-                        "B" | "D" | "E" | "F" | "H" | "L" | "R" | "S" | "@" | ":"
-                    ) {
-                        Ok(canonical("cp", value))
-                    } else {
-                        Err(bad_value(end, value))
-                    }
-                } else {
-                    Err(bad_param(prefix_len))
-                }
-            }
-            Some(b'e') => {
-                let end = prefix_len + 1;
-                let value = check_bool(&sub_param[1..], end)?;
-                if !disable_allowed && value == "false" && !u_switch {
-                    return Err(bad_value(end, "false"));
-                }
-                Ok(canonical("e", value))
-            }
-            Some(b'l') => {
-                if let Some(inline) = sub_param.strip_prefix("lmbcs") {
-                    Ok(canonical("lmbcs", check_kb(inline, prefix_len + 5)?))
-                } else {
-                    Err(bad_param(prefix_len))
-                }
-            }
-            Some(b'm') => {
-                if let Some(inline) = sub_param.strip_prefix("mbcgs") {
-                    Ok(canonical("mbcgs", check_amount(inline, prefix_len + 5)?))
-                } else if let Some(inline) = sub_param.strip_prefix("mbsd") {
-                    Ok(canonical("mbsd", check_amount(inline, prefix_len + 4)?))
-                } else if let Some(inline) = sub_param.strip_prefix("mmbcs") {
-                    Ok(canonical("mmbcs", check_kb(inline, prefix_len + 5)?))
-                } else if let Some(inline) = sub_param.strip_prefix("mmmbc") {
-                    Ok(canonical("mmmbc", check_amount(inline, prefix_len + 5)?))
-                } else if let Some(inline) = sub_param.strip_prefix("mmsbc") {
-                    Ok(canonical("mmsbc", check_amount(inline, prefix_len + 5)?))
-                } else {
-                    Err(bad_param(prefix_len))
-                }
-            }
-            Some(b'r') => {
-                if let Some(inline) = sub_param.strip_prefix("rsbcmt") {
-                    Ok(canonical("rsbcmt", check_amount(inline, prefix_len + 6)?))
-                } else if let Some(inline) = sub_param.strip_prefix("rsbcst") {
-                    Ok(canonical("rsbcst", check_amount(inline, prefix_len + 6)?))
-                } else if let Some(inline) = sub_param.strip_prefix("rmbcmt") {
-                    Ok(canonical("rmbcmt", check_amount(inline, prefix_len + 6)?))
-                } else if let Some(inline) = sub_param.strip_prefix("ramv") {
-                    Ok(canonical("ramv", check_bool(inline, prefix_len + 4)?))
-                } else {
-                    Err(bad_param(prefix_len))
-                }
-            }
-            Some(b's') => {
-                if let Some(inline) = sub_param.strip_prefix("sbct") {
-                    Ok(canonical("sbct", check_kb(inline, prefix_len + 4)?))
-                } else if let Some(inline) = sub_param.strip_prefix("smbcs") {
-                    Ok(canonical("smbcs", check_kb(inline, prefix_len + 5)?))
-                } else {
-                    Err(bad_param(prefix_len))
-                }
-            }
-            Some(b't') => {
-                let end = prefix_len + 1;
-                let value = check_bool(&sub_param[1..], end)?;
-                if !thr_spec_allowed && value == "true" && !u_switch {
-                    return Err(bad_value(end, "true"));
-                }
-                Ok(canonical("t", value))
-            }
-            _ => Err(bad_param(prefix_len)),
-        }
-    };
-
-    match rest.as_bytes().first().copied() {
-        Some(c @ (b'B' | b'D' | b'E' | b'F' | b'H' | b'L' | b'R' | b'S' | b'T' | b'Z')) => {
-            handle_au(c as char, &rest[1..], false)
-        }
-        Some(b'I') => {
-            if let Some(inline) = rest[1..].strip_prefix("scs") {
-                Ok(("+MIscs".to_owned(), check_mb(inline, 5)?.to_owned()))
-            } else {
-                handle_au('I', &rest[1..], false)
-            }
-        }
-        Some(b'M') => {
-            let sub = &rest[1..];
-            if let Some(inline) = sub.strip_prefix("amcbf") {
-                Ok(("+MMamcbf".to_owned(), check_kb(inline, 7)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("rmcbf") {
-                Ok(("+MMrmcbf".to_owned(), check_amount(inline, 7)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("mcs") {
-                Ok(("+MMmcs".to_owned(), check_amount(inline, 5)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("scs") {
-                Ok(("+MMscs".to_owned(), check_mb(inline, 5)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("sco") {
-                Ok(("+MMsco".to_owned(), check_bool(inline, 5)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("scrpm") {
-                Ok(("+MMscrpm".to_owned(), check_bool(inline, 7)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("scrfsd") {
-                Ok(("+MMscrfsd".to_owned(), check_amount(inline, 8)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("lp") {
-                let value = resolve_value(inline, 4)?;
-                if matches!(value, "on" | "off") {
-                    Ok(("+MMlp".to_owned(), value.to_owned()))
-                } else {
-                    Err(bad_value(4, value))
-                }
-            } else {
-                Err(bad_param(2))
-            }
-        }
-        Some(b'Y') => {
-            let sub = &rest[1..];
-            if let Some(inline) = sub.strip_prefix("tt") {
-                let value = resolve_value(inline, 4)?;
-                if allocator_signed_prefix(value)
-                    .is_some_and(|n| n >= 0 && n <= i64::from(i32::MAX / 1024))
-                {
-                    Ok(("+MYtt".to_owned(), value.to_owned()))
-                } else {
-                    Err(bad_value(4, value))
-                }
-            } else if let Some(inline) = sub.strip_prefix("tp") {
-                let value = resolve_value(inline, 4)?;
-                if allocator_signed_prefix(value)
-                    .is_some_and(|n| n >= 0 && n <= i64::from(i32::MAX / 1024))
-                {
-                    Ok(("+MYtp".to_owned(), value.to_owned()))
-                } else {
-                    Err(bad_value(4, value))
-                }
-            } else if let Some(inline) = sub.strip_prefix('m') {
-                let value = resolve_value(inline, 3)?;
-                Ok(("+MYm".to_owned(), value.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix('e') {
-                let value = resolve_value(inline, 3)?;
-                if value == "true" {
-                    Ok(("+MYe".to_owned(), value.to_owned()))
-                } else {
-                    Err(bad_value(3, value))
-                }
-            } else {
-                Err(bad_param(2))
-            }
-        }
-        Some(b'e') => {
-            if let Some(inline) = rest[1..].strip_prefix('a') {
-                let value = resolve_value(inline, 3)?;
-                if matches!(value, "min" | "max" | "r9c" | "r10b" | "r11b") {
-                    Ok(("+Mea".to_owned(), value.to_owned()))
-                } else {
-                    Err(bad_param(3))
-                }
-            } else {
-                Err(bad_param(1))
-            }
-        }
-        Some(b'l') => {
-            if let Some(inline) = rest[1..].strip_prefix("pm") {
-                let value = resolve_value(inline, 4)?;
-                if matches!(value, "all" | "no") {
-                    Ok(("+Mlpm".to_owned(), value.to_owned()))
-                } else {
-                    Err(bad_value(4, value))
-                }
-            } else {
-                Err(bad_param(2))
-            }
-        }
-        Some(b'd') => {
-            if let Some(inline) = rest[1..].strip_prefix("ai") {
-                let value = resolve_value(inline, 4)?;
-                if value == "max" || allocator_signed_prefix(value).is_some_and(|n| n >= 0) {
-                    Ok(("+Mdai".to_owned(), value.to_owned()))
-                } else {
-                    Err(bad_value(4, value))
-                }
-            } else {
-                Err(bad_param(2))
-            }
-        }
-        Some(b'u') => {
-            let sub = &rest[1..];
-            if let Some(inline) = sub.strip_prefix("ycs") {
-                Ok(("+Muycs".to_owned(), check_kb(inline, 5)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("mmc") {
-                Ok(("+Mummc".to_owned(), check_amount(inline, 5)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("sac") {
-                Ok(("+Musac".to_owned(), check_bool(inline, 5)?.to_owned()))
-            } else if let Some(inline) = sub.strip_prefix("madtn") {
-                Ok(("+Mumadtn".to_owned(), check_bool(inline, 7)?.to_owned()))
-            } else {
-                handle_au('u', sub, true)
-            }
-        }
-        _ => Err(bad_param(1)),
-    }
-}
-
-fn allocator_signed_prefix(value: &str) -> Option<i64> {
-    let value = value.trim_start();
-    let (negative, digits) = if let Some(rest) = value.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, value.strip_prefix('+').unwrap_or(value))
-    };
-    let digits = digits
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .collect::<Vec<_>>();
-    if digits.is_empty() {
-        return None;
-    }
-    let magnitude = digits.iter().try_fold(0_i128, |number, digit| {
-        number
-            .checked_mul(10)?
-            .checked_add(i128::from(digit - b'0'))
-    })?;
-    let signed = if negative { -magnitude } else { magnitude };
-    i64::try_from(signed).ok()
-}
-
 /// Parse launcher `argv` (including `argv[0]`) using only the supplied environment.
 ///
 /// Port of `erts/etc/common/erlexec.c` (`initial_argv_massage` and the main
 /// option loop) and `erts/preloaded/src/init.erl` (`parse_boot_args`), OTP-29.1.1.
-pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsError> {
+pub fn parse<S: AsRef<str>>(
+    argv: &[S],
+    env: &impl Env,
+    cpus: &EarlyCpuCounts,
+) -> Result<Launch, ArgsError> {
     let argv: Vec<&str> = argv.iter().map(AsRef::as_ref).collect();
     // An installed Arinsal release is self-contained. Only the explicit
     // Arinsal override may take precedence over its adjacent OTP bundle.
@@ -1154,7 +776,7 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
     args.extend(ending_start);
 
     let mut emulator = EmulatorFlags::default();
-    let mut scheduler_args = SchedulerArgs::new();
+    let mut scheduler_args = SchedulerArgs::new(cpus);
     let mut set_env = BTreeMap::new();
     let mut init_tokens = Vec::new();
     if let Some(home) = env.get("HOME") {
@@ -1170,8 +792,11 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
     let mut emu_type: Option<String> = None;
     let mut emu_flavor: Option<String> = None;
     let mut saw_emulator_selector = false;
-    // Port of erts/etc/common/erlexec.c:428-434 (isdistributed, start_epmd, epmd_prog), OTP-29.1.1.
+    // Port of erts/etc/common/erlexec.c:428-434 (isdistributed, no_epmd, proto_dist, start_epmd,
+    // epmd_prog), OTP-29.1.1.
     let mut is_distributed = false;
+    let mut no_epmd = false;
+    let mut proto_dist = false;
     let mut start_epmd = true;
     let mut epmd_prog: Option<String> = None;
     while i < args.len() {
@@ -1265,7 +890,17 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
         }
         if token == "-no_epmd" {
             // Port of erts/etc/common/erlexec.c:792 (-no_epmd), OTP-29.1.1.
+            no_epmd = true;
             start_epmd = false;
+        }
+        if token == "-proto_dist" {
+            // Port of erts/etc/common/erlexec.c:801 (-proto_dist), OTP-29.1.1.
+            let value = require_erl_value(&args, i, token)?;
+            proto_dist = true;
+            init_tokens.push(token.clone());
+            init_tokens.push(value);
+            i += 2;
+            continue;
         }
         if token == "-detached" {
             init_tokens.extend(["-detached".into(), "-noshell".into(), "-noinput".into()]);
@@ -1288,6 +923,13 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
         }
         init_tokens.push(token.clone());
         i += 1;
+    }
+    // Port of erts/etc/common/erlexec.c:1121, OTP-29.1.1: inet_tcp, the default distribution
+    // protocol, needs epmd.
+    if no_epmd && !proto_dist {
+        return Err(ArgsError::ErlDiagnostic(
+            "erlexec: Missing -proto_dist option, expected when using -no_epmd.\n".into(),
+        ));
     }
     if saw_emulator_selector {
         // Port of erts/etc/common/erlexec.c:350 (add_extra_suffixes) and
@@ -2164,12 +1806,13 @@ fn parse_emulator_flag(
                 };
                 *slot = Some(arg == "true");
             }
-            if name.starts_with("+M") {
-                let (canonical_name, canonical_value) = parse_allocator_flag(name, v.as_deref())?;
-                out.allocator_options.push(IgnoredFlag {
-                    name: canonical_name,
-                    value: Some(canonical_value),
-                });
+            if let Some(switch) = name.strip_prefix('+')
+                && switch.starts_with('M')
+            {
+                // Port of erts/etc/common/erlexec.c (main, case 'M'), OTP-29.1.1: `+M...`
+                // becomes `-M...` with its separate value after it.
+                out.alloc_argv.push(format!("-{switch}"));
+                out.alloc_argv.extend(v.iter().cloned());
             }
             if name == "+Bi" {
                 // Port of erts/emulator/beam/erl_init.c (erl_start, case 'B'), OTP-29.1.1.
@@ -2226,6 +1869,10 @@ fn parse_emulator_flag(
                         )));
                     }
                 });
+            } else if name == "+sct" {
+                // Port of erts/emulator/beam/erl_init.c (early_init, case 's', "ct"): a
+                // user topology skips reading the detected one.
+                out.skip_read_topology = true;
             }
             if name != "+A" && name != "+pc" && !name.starts_with("+fn") {
                 out.ignored.push(IgnoredFlag {
@@ -2638,5 +2285,5 @@ pub fn atoi(text: &str) -> i64 {
 }
 
 fn scheduler_diagnostic(message: String) -> ArgsError {
-    ArgsError::ErlDiagnostic(format!("{message}\r\n{OTP_29_USAGE}"))
+    ArgsError::ErlDiagnostic(format!("{message}\r\n{}", arinsal_alloc::usage::ERTS_USAGE))
 }

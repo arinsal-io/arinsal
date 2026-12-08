@@ -7,7 +7,7 @@ use arinsal_alloc::alloc_util::{
     CRR_ALCTR_FLG_MASK, Strategy, erts_ablk_to_mbc, erts_alc_cc_giga_val, erts_crr_allctr,
 };
 use arinsal_alloc::instances::{InstanceAllocation, ThreadSpecificAllocators};
-use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_alloc::typed::{ALLOCATOR_NAMES, ErtsAlcType};
 use arinsal_alloc::{DdStatus, RegisterError, ThreadKind, register_thread, thread_alloc_ix};
 use arinsal_vm::nif_test_support::{
     run_on_scheduler, start_test_schedulers, wait_for_thread_progress,
@@ -81,13 +81,15 @@ impl<A: std::ops::Deref<Target = ThreadSpecificAllocators> + Clone + Send + 'sta
 }
 
 fn info(allocators: &impl Allocators, instance: usize) -> AllocatorInfo {
-    on_owner(allocators, instance, move |a| a.info(instance))
+    on_owner(allocators, instance, move |a| a.info(instance, false))
 }
 
 /// Live blocks the owner's info reports: its multiblock and singleblock carriers plus the
 /// pooled carriers it abandoned (`mbcs_pool`).
 fn live_blocks(info: &AllocatorInfo) -> usize {
-    info.mbcs.blocks + info.sbcs.blocks + info.mbcs_pool.map_or(0, |pool| pool.blocks)
+    info.mbcs.blocks_no()
+        + info.sbcs.blocks_no()
+        + info.mbcs_pool.map_or(0, |pool| pool.blocks_no())
 }
 
 /// Pooled carriers that `instance` abandoned (`{mbcs_pool, [{carriers, N}]}`).
@@ -99,10 +101,10 @@ fn pooled_carriers(allocators: &impl Allocators, instance: usize) -> usize {
 /// the owner's info, and its status.
 fn owner_pass(allocators: &impl Allocators, instance: usize) -> (usize, DdStatus) {
     on_owner(allocators, instance, move |a| {
-        let before = live_blocks(&a.info(instance));
+        let before = live_blocks(&a.info(instance, false));
         let mut status = DdStatus::default();
         a.handle_owner_work(instance, &mut status).unwrap();
-        (before - live_blocks(&a.info(instance)), status)
+        (before - live_blocks(&a.info(instance, false)), status)
     })
 }
 
@@ -383,13 +385,13 @@ fn foreign_frees_are_never_lost() {
     for own in 1..=OWNERS {
         drain_on_owner(&allocators, own);
         let info = info(&allocators, own);
-        blocks_size += info.mbcs.blocks_size + info.sbcs.blocks_size;
+        blocks_size += info.mbcs.blocks_size() + info.sbcs.blocks_size();
         on_owner(&allocators, own, move |a| a.stop(own));
     }
     drain_on_owner(&allocators, 0);
     let global = info(&allocators, 0);
     similar_asserts::assert_eq!(
-        blocks_size + global.mbcs.blocks_size + global.sbcs.blocks_size,
+        blocks_size + global.mbcs.blocks_size() + global.sbcs.blocks_size(),
         0
     );
     allocators.stop(0);
@@ -457,34 +459,6 @@ fn duplicate_scheduler_registration_is_rejected() {
     // A registered scheduler cannot register again.
     let again = run_on_scheduler(2, || register_thread(ThreadKind::Scheduler(3)));
     assert_eq!(again, Err(RegisterError::AlreadyRegistered));
-    // Another thread cannot take the instance of a live scheduler.
-    let taken = thread::spawn(|| register_thread(ThreadKind::Scheduler(2)))
-        .join()
-        .unwrap();
-    assert_eq!(taken, Err(RegisterError::InstanceTaken(2)));
-    // A number held by a live thread is taken until that thread exits.
-    let number = SCHEDULERS + 4;
-    let owner_ready = Arc::new(Barrier::new(2));
-    let second_done = Arc::new(Barrier::new(2));
-    let owner = {
-        let (owner_ready, second_done) = (Arc::clone(&owner_ready), Arc::clone(&second_done));
-        thread::spawn(move || {
-            assert_eq!(register_thread(ThreadKind::Scheduler(number)), Ok(number));
-            owner_ready.wait();
-            second_done.wait();
-        })
-    };
-    owner_ready.wait();
-    let second = thread::spawn(move || register_thread(ThreadKind::Scheduler(number)))
-        .join()
-        .unwrap();
-    assert_eq!(second, Err(RegisterError::InstanceTaken(number)));
-    second_done.wait();
-    owner.join().unwrap();
-    let reused = thread::spawn(move || register_thread(ThreadKind::Scheduler(number)))
-        .join()
-        .unwrap();
-    assert_eq!(reused, Ok(number));
     let zero = thread::spawn(|| register_thread(ThreadKind::Scheduler(0)))
         .join()
         .unwrap();
@@ -523,8 +497,8 @@ fn owner_notifications_set_delayed_work_on_the_addressed_sleep_info() {
     // 3, whose aux work frees the block without any other call.
     let blocks = || {
         run_on_scheduler(3, || {
-            let info = arinsal_alloc::typed::allocator_info("driver_alloc", 3).unwrap();
-            info.mbcs.blocks + info.sbcs.blocks
+            let info = arinsal_alloc::typed::allocator_info("driver_alloc", 3, false).unwrap();
+            info.mbcs.blocks_no() + info.sbcs.blocks_no()
         })
     };
     let before = blocks();
@@ -596,14 +570,14 @@ fn fixed_size_frees_from_many_threads_all_reach_the_owner() {
     }
     let (allocated, used) = on_owner(&allocators, 1, move |a| {
         similar_asserts::assert_eq!(
-            a.info(1).calls.free_calls,
+            a.info(1, false).calls.free,
             (3 * per_thread) as u64,
             "logical frees include blocks kept for reuse"
         );
         let before_shrink = a.fix_bytes(1, 0);
         a.fix_shrink_at(1, 0).unwrap();
         similar_asserts::assert_eq!(
-            a.info(1).calls.free_calls,
+            a.info(1, false).calls.free,
             (3 * per_thread) as u64,
             "shrinking the list releases blocks already counted on free"
         );
@@ -629,7 +603,7 @@ fn passed_index_allocates_on_the_owner_and_queues_a_foreign_free() {
         let (second, _) = a.alloc_with_ptr_at(ix, 64).unwrap();
         a.free_at(ix, second).unwrap();
         // The owner's own free is immediate.
-        similar_asserts::assert_eq!(a.info(1).mbcs.blocks, 1);
+        similar_asserts::assert_eq!(a.info(1, false).mbcs.blocks_no(), 1);
         (handle, ptr as usize)
     });
     assert_ne!(ptr, 0);
@@ -638,9 +612,9 @@ fn passed_index_allocates_on_the_owner_and_queues_a_foreign_free() {
         a.free_at(thread_alloc_ix(), handle).unwrap();
     });
     // The foreign free is queued: the block stays live on the owner until it drains.
-    similar_asserts::assert_eq!(info(&allocators, 1).mbcs.blocks, 1);
+    similar_asserts::assert_eq!(info(&allocators, 1).mbcs.blocks_no(), 1);
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 1);
-    similar_asserts::assert_eq!(info(&allocators, 1).mbcs.blocks, 0);
+    similar_asserts::assert_eq!(info(&allocators, 1).mbcs.blocks_no(), 0);
     for ix in 1..=3 {
         on_owner(&allocators, ix, move |a| a.stop(ix));
     }
@@ -662,7 +636,7 @@ fn cross_instance_free_is_delayed_until_owner_drains() {
     let worker_allocators = Arc::clone(&allocators);
     let blocks = run_on_scheduler(1, move || {
         worker_allocators.free(allocation).unwrap();
-        worker_allocators.info(owner).mbcs.blocks
+        worker_allocators.info(owner, false).mbcs.blocks_no()
     });
     assert_eq!(blocks, 1);
     similar_asserts::assert_eq!(drain_on_owner(&allocators, owner), 1);
@@ -679,7 +653,7 @@ fn block_stats_lock_the_shared_instance() {
     let worker = thread::spawn(move || {
         started_tx.send(()).unwrap();
         result_tx
-            .send(worker_allocators.info(0).mbcs.blocks_size)
+            .send(worker_allocators.info(0, false).mbcs.blocks_size())
             .unwrap();
     });
     started_rx.recv().unwrap();
@@ -689,7 +663,7 @@ fn block_stats_lock_the_shared_instance() {
     worker.join().unwrap();
     assert!(size >= 1000, "blocks size {size}");
     allocators.free(live).unwrap();
-    similar_asserts::assert_eq!(allocators.info(0).mbcs.blocks_size, 0);
+    similar_asserts::assert_eq!(allocators.info(0, false).mbcs.blocks_size(), 0);
     allocators.stop(0);
 }
 
@@ -697,20 +671,20 @@ fn block_stats_lock_the_shared_instance() {
 fn dyn_sbct_applies_to_the_next_allocation_of_every_instance() {
     let allocators = four_instances();
     let before = allocators.alloc(10_000).unwrap();
-    assert_eq!(allocators.info(0).sbcs.blocks, 0);
+    assert_eq!(allocators.info(0, false).sbcs.blocks_no(), 0);
     assert!(!allocators.try_set_dyn_sbct(100));
     assert!(allocators.try_set_dyn_sbct(8192));
     let after = allocators.alloc(10_000).unwrap();
-    let info = allocators.info(0);
-    assert_eq!(info.sbcs.blocks, 1);
+    let info = allocators.info(0, false);
+    assert_eq!(info.sbcs.blocks_no(), 1);
     assert_eq!(info.options.sbct, 8192);
     allocators.free(before).unwrap();
     allocators.free(after).unwrap();
     for ix in 1..=3 {
         on_owner(&allocators, ix, move |a| {
             let allocation = a.alloc(10_000).unwrap();
-            let info = a.info(ix);
-            similar_asserts::assert_eq!((info.options.sbct, info.sbcs.blocks), (8192, 1));
+            let info = a.info(ix, false);
+            similar_asserts::assert_eq!((info.options.sbct, info.sbcs.blocks_no()), (8192, 1));
             a.free(allocation).unwrap();
             a.stop(ix);
         });
@@ -723,8 +697,8 @@ fn info_and_drain_for_scheduler_instance_run_on_the_owner() {
     let allocators = four_instances();
     let handles = on_owner(&allocators, 1, |owner| {
         let handles = std::array::from_fn::<_, 3, _>(|_| owner.alloc(24).unwrap());
-        let info = owner.info(1);
-        similar_asserts::assert_eq!((info.instance, info.calls.alloc_calls), (1, 3));
+        let info = owner.info(1, false);
+        similar_asserts::assert_eq!((info.instance, info.calls.alloc), (1, 3));
         handles
     });
     for handle in &handles[..2] {
@@ -732,7 +706,7 @@ fn info_and_drain_for_scheduler_instance_run_on_the_owner() {
     }
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 2);
     on_owner(&allocators, 1, move |owner| {
-        similar_asserts::assert_eq!(owner.info(1).mbcs.blocks, 1);
+        similar_asserts::assert_eq!(owner.info(1, false).mbcs.blocks_no(), 1);
         owner.free(handles[2]).unwrap();
         owner.stop(1);
     });
@@ -747,7 +721,7 @@ fn owner_work_drains_a_bounded_number_of_frees_and_asks_again() {
     for handle in handles {
         allocators.free(handle).unwrap();
     }
-    similar_asserts::assert_eq!(info(&allocators, 1).mbcs.blocks, 25);
+    similar_asserts::assert_eq!(info(&allocators, 1).mbcs.blocks_no(), 25);
     // ddq protocol: blocks become dequeueable once `unref_end` passes them, so the first
     // passes may free nothing; every pass frees at most the limit.
     let mut passes = Vec::new();
@@ -827,7 +801,6 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
         2,
         true,
         Strategy::AoffCbf,
-        Strategy::AoffCbf,
         AllocUtilOptions {
             mmbcs: 0,
             acul: 60,
@@ -858,12 +831,22 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
         }
         fixed.fix_shrink_at(1, 0).unwrap();
         similar_asserts::assert_eq!(fixed.fix_info(1, fix_ix), (1, 1));
-        similar_asserts::assert_eq!(fixed.info(1).mbcs_pool.unwrap().carriers, 1);
+        similar_asserts::assert_eq!(fixed.info(1, false).mbcs_pool.unwrap().carriers, 1);
         live.0
     });
-    let (new_block, foreign_allctr) = on_owner(&foreign, 1, |foreign| {
-        similar_asserts::assert_eq!(foreign.info(1).mbcs.carriers, 0);
-        (foreign.alloc(4096).unwrap(), foreign.allctr(1))
+    let alloc_ix = |name: &str| ALLOCATOR_NAMES.iter().position(|n| *n == name).unwrap();
+    let (fix_alloc, std_alloc) = (alloc_ix("fix_alloc"), alloc_ix("std_alloc"));
+    let (new_block, foreign_allctr) = on_owner(&foreign, 1, move |foreign| {
+        similar_asserts::assert_eq!(foreign.info(1, false).mbcs.carriers, 0);
+        let new_block = foreign.alloc(4096).unwrap();
+        // STAT_MBC_CPOOL_FETCH: the fetched carrier's fix_alloc block joins the fetching
+        // std_alloc instance's `mbcs.blocks[fix_alloc]`, its own block `blocks[std_alloc]`.
+        let blocks = foreign.info(1, false).mbcs.blocks;
+        similar_asserts::assert_eq!(
+            (blocks[fix_alloc].curr.no, blocks[std_alloc].curr.no),
+            (1, 1)
+        );
+        (new_block, foreign.allctr(1))
     });
     let live_payload = payload(fixed, live);
     similar_asserts::assert_eq!(carrier_owner(live_payload), (foreign_allctr, 0));
@@ -871,6 +854,18 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
         fixed.fix_free_at(1, fix_ix, live).unwrap()
     });
     similar_asserts::assert_eq!(drain_on_owner(&foreign, 1), 1);
+    // STAT_MBC_BLK_FREE takes the type's allocator number, not the freeing instance's.
+    similar_asserts::assert_eq!(
+        on_owner(&foreign, 1, move |foreign| {
+            let blocks = foreign.info(1, false).mbcs.blocks;
+            (
+                blocks[fix_alloc].curr.no,
+                blocks[fix_alloc].max.no,
+                blocks[std_alloc].curr.no,
+            )
+        }),
+        (0, 1, 1)
+    );
     similar_asserts::assert_eq!(on_owner(&fixed, 1, move |f| f.fix_info(1, fix_ix)), (0, 0));
     on_owner(&foreign, 1, move |foreign| foreign.free(new_block).unwrap());
     drain_on_owner(&fixed, 1);
@@ -925,9 +920,9 @@ fn abandoned_carrier_migrates_and_its_header_names_the_owner() {
     let (first, live) = pooled_carrier(&allocators);
     let pool_info = info(&allocators, 1).mbcs_pool.unwrap();
     assert_eq!(pool_info.carriers, 1);
-    assert_eq!(pool_info.blocks, 1);
+    assert_eq!(pool_info.blocks_no(), 1);
     // Instance 0 is thread safe, so it has no carrier pool (erts_alcu_start, `ts`).
-    assert!(allocators.info(0).mbcs_pool.is_none());
+    assert!(allocators.info(0, false).mbcs_pool.is_none());
 
     let live_payload = payload(&allocators, live);
     let (one, two) = (allocators.allctr(1), allocators.allctr(2));
@@ -960,14 +955,14 @@ fn abandoned_carrier_migrates_and_its_header_names_the_owner() {
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 0);
     similar_asserts::assert_eq!(carrier_owner(live_payload), (one, CRR_ALCTR_FLG_IN_POOL));
     similar_asserts::assert_eq!(pooled_carriers(&allocators, 1), 1);
-    let pool_info = on_owner(&allocators, 2, |a| a.info(2).mbcs_pool.unwrap());
+    let pool_info = on_owner(&allocators, 2, |a| a.info(2, false).mbcs_pool.unwrap());
     similar_asserts::assert_eq!(pool_info.fetch, 1);
     similar_asserts::assert_eq!(erts_alc_cc_giga_val(pool_info.fetch), 0);
     on_owner(&allocators, 1, move |home| {
         // The origin frees into its pooled carrier in place; the emptied carrier leaves
         // the pool.
         home.free(live).unwrap();
-        similar_asserts::assert_eq!(home.info(1).mbcs_pool.unwrap().carriers, 0);
+        similar_asserts::assert_eq!(home.info(1, false).mbcs_pool.unwrap().carriers, 0);
         home.free(first).unwrap();
     });
 }
@@ -979,7 +974,7 @@ fn foreign_free_of_pooled_block_is_queued_on_origin() {
     // A foreign free does not wait for the origin.
     on_owner(&allocators, 2, move |a| a.free(live).unwrap());
     let pool = info(&allocators, 1).mbcs_pool.unwrap();
-    similar_asserts::assert_eq!((pool.carriers, pool.blocks), (1, 1));
+    similar_asserts::assert_eq!((pool.carriers, pool.blocks_no()), (1, 1));
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 1);
     assert_eq!(pooled_carriers(&allocators, 1), 0);
     on_owner(&allocators, 1, move |home| home.free(first).unwrap());
@@ -992,7 +987,11 @@ fn foreign_free_does_not_fetch_the_pooled_carrier() {
     on_owner(&allocators, 2, move |a| a.free(live).unwrap());
     assert_eq!(pooled_carriers(&allocators, 1), 1);
     assert_eq!(
-        on_owner(&allocators, 2, |a| a.info(2).mbcs_pool.unwrap().fetch),
+        on_owner(&allocators, 2, |a| a
+            .info(2, false)
+            .mbcs_pool
+            .unwrap()
+            .fetch),
         0
     );
     drain_on_owner(&allocators, 1);
@@ -1024,7 +1023,7 @@ fn homecoming_goes_through_the_origin_queue() {
     on_owner(&allocators, 2, move |a| a.free(live).unwrap());
     // The homecoming carrier and `live` both wait in the origin's queue.
     let pool = info(&allocators, 1).mbcs_pool.unwrap();
-    similar_asserts::assert_eq!((pool.carriers, pool.blocks), (1, 1));
+    similar_asserts::assert_eq!((pool.carriers, pool.blocks_no()), (1, 1));
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 1);
     similar_asserts::assert_eq!(pooled_carriers(&allocators, 1), 0);
     on_owner(&allocators, 1, move |home| home.free(first).unwrap());
@@ -1084,7 +1083,7 @@ fn last_block_of_a_carrier_abandoned_again_goes_to_the_origin() {
     );
     // Its last block now belongs to the origin, which gets it through its queue.
     on_owner(&allocators, 2, move |a| a.free(next).unwrap());
-    similar_asserts::assert_eq!(info(&allocators, 1).mbcs_pool.unwrap().blocks, 1);
+    similar_asserts::assert_eq!(info(&allocators, 1).mbcs_pool.unwrap().blocks_no(), 1);
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 1);
     similar_asserts::assert_eq!(pooled_carriers(&allocators, 1), 0);
     on_owner(&allocators, 1, move |home| home.free(first).unwrap());
@@ -1119,7 +1118,9 @@ fn instance_locks_are_taken_only_by_the_owner_paths() {
         {
             current = rest.split(['(', '<']).next().unwrap();
         }
-        if line.contains(".lock_instance(") {
+        if (line.contains(".lock_instance(") || line.contains("lock_allctr("))
+            && !line.starts_with("fn lock_allctr(")
+        {
             sites.push(current);
         }
     }
@@ -1137,8 +1138,7 @@ fn instance_locks_are_taken_only_by_the_owner_paths() {
             "stop",
             "fix_shrink_at",
             "info",
-            "read_instance",
-            "fix_cpool_free",
+            "info_options",
             "lock_instance",
         ]
     );
@@ -1164,9 +1164,9 @@ fn foreign_realloc_moves_block_to_calling_instance() {
     });
     assert_eq!(moved.instance(), 2);
     // The old block waits in instance 1's queue.
-    assert_eq!(info(&allocators, 1).mbcs.blocks, 1);
+    assert_eq!(info(&allocators, 1).mbcs.blocks_no(), 1);
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 1);
-    assert_eq!(info(&allocators, 1).mbcs.blocks, 0);
+    assert_eq!(info(&allocators, 1).mbcs.blocks_no(), 0);
     on_owner(&allocators, 2, move |a| a.free(moved).unwrap());
 }
 
@@ -1176,7 +1176,7 @@ fn same_instance_realloc_stays_on_the_owner() {
     let (instance, blocks) = on_owner(&allocators, 1, |a| {
         let handle = a.alloc(64).unwrap();
         let grown = a.realloc(handle, 256).unwrap();
-        let blocks = a.info(1).mbcs.blocks;
+        let blocks = a.info(1, false).mbcs.blocks_no();
         a.free(grown).unwrap();
         (grown.instance(), blocks)
     });

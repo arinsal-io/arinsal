@@ -560,6 +560,9 @@ fn halt_flush_timeout_callback(_arg: usize) {
 // Port of erts/emulator/beam/erl_init.c (erts_exit_vv with ERTS_DUMP_EXIT), OTP-29.1.1.
 pub(crate) fn erts_exit_dump(text: &(impl AsRef<[u8]> + ?Sized)) -> ! {
     let text = text.as_ref();
+    // erl_crash_dump_v → erts_sys_prepare_crash_dump → prepare_crash_dump (sys.c:519):
+    // close all viable sockets via emergency close callbacks.
+    crate::drv::io::erts_emergency_close_ports();
     let dump_path =
         write_halt_crash_dump(text).unwrap_or_else(|_| std::path::PathBuf::from("erl_crash.dump"));
     let mut stderr = std::io::stderr().lock();

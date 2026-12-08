@@ -32,6 +32,20 @@ pub(crate) fn writev2(fd: RawFd, first: &[u8], second: &[u8]) -> Result<usize, i
     .map_err(|errno| errno.raw_os_error())
 }
 
+/// `writev(fd, iov, vsize)` over the segments of an `ErlIOVec` (at most `N`).
+pub(crate) fn writev_iov<const N: usize>(fd: RawFd, iov: &[libc::iovec]) -> Result<usize, i32> {
+    let fd = borrow(fd).ok_or(libc::EBADF)?;
+    let mut bufs = [std::io::IoSlice::new(&[]); N];
+    let count = iov.len().min(N);
+    for (buf, seg) in bufs.iter_mut().zip(&iov[..count]) {
+        *buf = std::io::IoSlice::new(crate::drv::mem::slice(
+            seg.iov_base.cast_const().cast::<u8>(),
+            seg.iov_len,
+        ));
+    }
+    rustix::io::writev(fd, &bufs[..count]).map_err(|errno| errno.raw_os_error())
+}
+
 pub(crate) fn set_blocking(fd: RawFd) {
     if let Some(fd) = borrow(fd)
         && let Ok(flags) = rustix::fs::fcntl_getfl(fd)

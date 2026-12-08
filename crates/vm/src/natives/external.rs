@@ -15,13 +15,13 @@ use crate::natives::bif::{
 };
 use crate::natives::erl_iolist::gc_enable;
 use crate::natives::external_dec::{B2tContext, B2tState};
-use crate::natives::external_dist::{
-    ERTS_DIST_EXT_ATOM_TRANS_TAB, ErtsDistExternal, ErtsDistExternalData,
-};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_external::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
 use arinsal_external::{
     EncodeError, TERM_TO_BINARY_LOOP_FACTOR, TtbContext, TtbContextStorage, TtbStep,
+};
+use arinsal_term::dist_ext::{
+    ERTS_DIST_EXT_ATOM_TRANS_TAB, ErtsDistExternal, ErtsDistExternalData,
 };
 use arinsal_term::raw::BinRef;
 use arinsal_term::{HeapReservation, MagicBin, Term, TermBuilder, TermError, atoms};
@@ -776,14 +776,16 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
     if bytes.is_empty() {
         return bif_badarg(c_p);
     }
+    let mut ede_data = ErtsDistExternalData::new(bytes, None);
     let mut ede = ErtsDistExternal::new(
         None,
-        ErtsDistExternalData::new(bytes, None),
+        None,
+        &mut ede_data,
         ERTS_DIST_EXT_ATOM_TRANS_TAB,
         0,
         attab,
     );
-    let hsz = erts_decode_dist_ext_size(&mut ede, true);
+    let hsz = erts_decode_dist_ext_size(&mut ede, true, true);
     if hsz < 0 {
         return bif_badarg(c_p);
     }

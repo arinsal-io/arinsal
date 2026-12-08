@@ -1146,16 +1146,13 @@ fn start_dyn_driver(
     open_driver_port(p, driver, name, io, || Ok(None))
 }
 
-/// Port of erts/emulator/beam/io.c:542 (erts_open_driver) once the port id is taken;
-/// `spawn` is what `spawn_start` set up before the driver data exists.
 /// `erts_open_driver(driver, make_internal_pid(0), name, ...)` of a port the runtime opens
 /// for itself (sys_drivers.c:170 erl_sys_late_init opens the forker this way): no process
-/// opened it, so nothing links to it and `start` is the driver's own `attach`. The port id.
+/// opened it, so nothing links to it. The port id.
 // Port of erts/emulator/beam/io.c:542 (erts_open_driver), OTP-29.1.1.
 pub(crate) fn open_sys_driver_port(
     driver: crate::drv::io::DriverPtr,
     name: &str,
-    start: impl FnOnce(&crate::drv::Port) -> Result<(), VmError>,
 ) -> Result<Term, VmError> {
     // `opts.parallelism = erts_port_parallelism`.
     let parallelism = arinsal_args::active_scheduler_options()
@@ -1173,11 +1170,9 @@ pub(crate) fn open_sys_driver_port(
             .ok_or_else(|| VmError::Load(format!("cannot open the {name} port: system_limit")))?;
         drv_port.create_port_state();
         crate::trace::port_opened(drv_port);
-        let started = start(drv_port).and_then(|()| {
-            drv_port
-                .start(packed_pid(Pid::from_data(0)))
-                .map_err(|error| VmError::Load(format!("cannot open the {name} port: {error:?}")))
-        });
+        let started = drv_port
+            .start(packed_pid(Pid::from_data(0)), std::ptr::null_mut())
+            .map_err(|error| VmError::Load(format!("cannot open the {name} port: {error:?}")));
         started.map(|()| port_id).inspect_err(|_| {
             drv_port.cleanup_failed_start();
             release_port_name(&handle);
@@ -1240,21 +1235,14 @@ fn open_driver_port(
                 ],
             );
         }
-        let started = start().and_then(|sys| {
-            if driver.is_native() {
-                if let Some(start) = &sys {
-                    start.attach(&handle);
-                } else if driver.name_bytes() == b"udp_inet" {
-                    crate::inet_udp::attach(&handle);
-                } else if matches!(driver.name_bytes(), b"tcp_inet" | b"tcp_inet6") {
-                    crate::inet_drv::attach(&handle);
-                }
-            }
-            drv_port.start(packed_pid(caller))?;
-            Ok(sys)
+        let started = start().and_then(|mut opts| {
+            drv_port.start(
+                packed_pid(caller),
+                std::ptr::from_mut(&mut opts).cast::<std::ffi::c_void>(),
+            )
         });
-        let sys = match started {
-            Ok(sys) => sys,
+        match started {
+            Ok(()) => {}
             Err(error) => {
                 drv_port.cleanup_failed_start();
                 crate::ddll::port_closed(&driver);
@@ -1295,9 +1283,6 @@ fn open_driver_port(
             // Port of erts/emulator/beam/erl_bif_port.c (erts_internal_open_port_2,
             // erts_msgq_set_save_end): the opener now must receive the `{Ref, Result}`.
             set_save_end(p);
-        }
-        if let Some(start) = sys {
-            start.begin(drv_port);
         }
         if let Some(reference) = reference {
             // Port of erts/emulator/beam/erl_bif_port.c:102: the opener gets a
@@ -2059,16 +2044,24 @@ pub(crate) fn erts_deliver_port_exit(
     } else {
         reason
     };
-    if !handle.is_alive()
-        || (drop_normal
-            && reason == Term::atom(arinsal_term::atoms::NORMAL)
-            && Term::from(handle.owner_pid()) != from
-            && id != from)
+    let state = handle.port_state();
+    if state & (crate::drv::SFLGS_DEAD | crate::drv::SFLG_EXITING | crate::drv::SFLG_CLOSING) != 0 {
+        return false;
+    }
+    if reason == Term::atom(arinsal_term::atoms::NORMAL)
+        && from != Term::from(handle.owner_pid())
+        && from != id
+        && drop_normal
     {
         return false;
     }
     let drv = handle;
-    drv.enter_exiting_state(send_closed);
+    let mut set_state_flags = crate::drv::SFLG_EXITING;
+    if send_closed {
+        set_state_flags |= crate::drv::SFLG_SEND_CLOSED;
+    }
+    drv.erts_port_task_sched_enter_exiting_state();
+    drv.port_state_read_bor_mb(set_state_flags);
     crate::trace::emit_port_event_scoped(
         handle,
         crate::trace::PORTS,
@@ -2396,7 +2389,7 @@ pub(crate) fn nif_port_command(port: Term, from: Pid, data: Term) -> bool {
             if drv_sig::output_async(from, handle, data).is_some() {
                 return true;
             }
-            crate::utils::send_error_to_logger_nogl(&format!(
+            crate::utils::erts_send_error_to_logger_nogl(&format!(
                 "Bad value on output port '{}'\n",
                 handle.port_name()
             ));

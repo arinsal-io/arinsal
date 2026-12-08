@@ -5,9 +5,7 @@
 //! `erts_make_dist_ext_copy` placement, `erts_dist_ext_frag`, `erts_free_dist_ext_copy`),
 //! OTP-29.1.1. All `unsafe` for the descriptor in its buffer lives here.
 
-use crate::dist_ext::{
-    B2tValidation, ErtsAtomTranslationTable, ErtsDistExternal, ErtsDistExternalData,
-};
+use crate::dist_ext::{ErtsAtomTranslationTable, ErtsDistExternal, ErtsDistExternalData};
 use crate::message::{HeapFragment, MessageData, NodeFragment};
 use crate::{Atom, DistEntryHead};
 use std::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
@@ -34,6 +32,25 @@ pub(crate) fn data_ext<'d>(extp: *const u8, ext_endp: *const u8) -> &'d [u8] {
     // buffer its lifetime borrows, or the Binary its counted `binp` keeps; the caller ties the
     // result to a borrow of that data.
     unsafe { std::slice::from_raw_parts(extp, ext_endp.offset_from_unsigned(extp)) }
+}
+
+/// `edep->data[0..n]` of an `ErtsDistExternal`.
+pub(crate) fn data_array<'d, 'a>(
+    data: NonNull<[ErtsDistExternalData<'a>]>,
+) -> &'d [ErtsDistExternalData<'a>] {
+    // SAFETY: `data` is the caller's `ede_data` a stack `ErtsDistExternal` borrows for `'a`, or
+    // the initialized `data[]` slots after the `attab` of a copy (`ExternalHeader::place`),
+    // freed only with it; the caller ties the result to a borrow of the descriptor.
+    unsafe { data.as_ref() }
+}
+
+/// `edep->data[0..n]` of an exclusively borrowed `ErtsDistExternal`.
+pub(crate) fn data_array_mut<'d, 'a>(
+    data: NonNull<[ErtsDistExternalData<'a>]>,
+) -> &'d mut [ErtsDistExternalData<'a>] {
+    // SAFETY: as `data_array`; the caller ties the result to an exclusive borrow of the
+    // descriptor, the only path to its `data[]`.
+    unsafe { &mut *data.as_ptr() }
 }
 
 /// `edep->dep` of an `ErtsDistExternal`.
@@ -78,125 +95,103 @@ impl Drop for DistEntryRef {
     }
 }
 
-/// The continuation entries of `ErtsDistExternal.data`, reserved after its header.
-/// Only the received entries own binaries.
-struct DistFragments {
-    data: NonNull<Option<ErtsDistExternalData<'static>>>,
-    count: usize,
-}
-
-impl DistFragments {
-    // Port of erts/emulator/beam/external.c (erts_dist_ext_frag), OTP-29.1.1.
-    fn set(&mut self, frag_id: u64, data: ErtsDistExternalData<'_>) -> bool {
-        let Some(index) = usize::try_from(frag_id)
-            .ok()
-            .and_then(|id| self.count.checked_sub(id))
-            .filter(|&index| index < self.count)
-        else {
-            return false;
-        };
-        let data = data.into_frag();
-        // SAFETY: this is an initialized slot in the unique fragment tail.
-        unsafe { *self.data.as_ptr().add(index) = Some(data) };
-        true
-    }
-
-    fn clear(&mut self) {
-        let count = std::mem::take(&mut self.count);
-        // SAFETY: all count entries in the unique tail were initialized before publication.
-        unsafe {
-            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.data.as_ptr(), count));
-        }
-    }
-}
-
-impl Deref for DistFragments {
-    type Target = [Option<ErtsDistExternalData<'static>>];
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: all entries are initialized, and the owner keeps them live.
-        unsafe { std::slice::from_raw_parts(self.data.as_ptr(), self.count) }
-    }
-}
-
-impl Drop for DistFragments {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
-
 /// What `erts_make_dist_ext_copy` writes into its destination: the fields of the copy, with
 /// the counted `dep` and the data whose Binary the copy owns, and `attab` truncated to
 /// `attab.size`.
 pub struct DistExtCopy<'a> {
-    pub dep: Option<DistEntryRef>,
-    pub data: ErtsDistExternalData<'static>,
-    pub flags: u32,
-    pub connection_id: u32,
-    pub heap_size: isize,
-    pub validation: Option<B2tValidation>,
-    pub attab: &'a [Atom],
+    dep: Option<DistEntryRef>,
+    data: ErtsDistExternalData<'static>,
+    flags: u32,
+    connection_id: u32,
+    heap_size: isize,
+    pub(crate) attab: &'a [Atom],
 }
 
-/// `ErtsDistExternal` with its `data[]` continuations, as `erts_get_dist_ext` finds it in a
-/// heap fragment: `attab` holds only `attab.size` atoms, the continuations follow them.
+impl<'a> DistExtCopy<'a> {
+    /// `erts_make_dist_ext_copy(edep, new_edep)`: `sys_memcpy` of the fields, `heap_size`
+    /// included since the copy holds the same bytes; the copy takes a reference on `dep`
+    /// (`erts_ref_dist_entry`) and its data keeps the bytes (`erts_dist_ext_frag`).
+    // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy), OTP-29.1.1.
+    pub fn new(edep: &'a ErtsDistExternal<'_>) -> Self {
+        Self {
+            dep: edep.dep().map(DistEntryRef::retain),
+            data: edep.data().frag(),
+            flags: edep.flags(),
+            connection_id: edep.connection_id,
+            heap_size: edep.heap_size(),
+            attab: edep.attab.atoms(),
+        }
+    }
+
+    /// `erts_dist_ext_size(edep)` of the descriptor copied: the words its destination
+    /// reserves.
+    // Port of erts/emulator/beam/external.c (erts_dist_ext_size), OTP-29.1.1.
+    pub fn words(&self) -> Option<usize> {
+        dist_ext_words(self.attab.len(), self.data.frag_id)
+    }
+}
+
+/// A copy of `ErtsDistExternal` as `erts_get_dist_ext` finds it in a heap fragment: `attab`
+/// holds only `attab.size` atoms, and its `data[]` slots follow them, 8-byte aligned.
 #[repr(C)]
 pub struct ExternalHeader<A: ?Sized = [MaybeUninit<Atom>]> {
-    fragments: DistFragments,
     edep: ErtsDistExternal<'static, A>,
 }
 
 impl<A: ?Sized> Drop for ExternalHeader<A> {
-    /// `erts_free_dist_ext_copy`: `erts_deref_dist_entry(edep->dep)`; the data releases its
-    /// `binp`.
+    /// `erts_free_dist_ext_copy`: `erts_deref_dist_entry(edep->dep)` and
+    /// `erts_bin_release(edep->data[i].binp)` of every slot holding one.
     // Port of erts/emulator/beam/external.c (erts_free_dist_ext_copy), OTP-29.1.1.
     fn drop(&mut self) {
         if let Some(dep) = self.edep.dep {
             crate::raw::deref_dist_entry(dep.as_ptr() as usize);
         }
+        // SAFETY: the copy owns its initialized `data[]` slots, dropped once here.
+        unsafe { ptr::drop_in_place(self.edep.data.as_ptr()) };
     }
 }
 
 impl ExternalHeader {
     /// `erts_make_dist_ext_copy(edep, destination)`: write the copy `copy` into the
-    /// uninitialized area at `destination`, `attab` truncated to its size, followed by
-    /// `continuations` empty `data[]` slots.
+    /// uninitialized area at `destination`, `attab` truncated to its size, followed by its
+    /// `data[]`: `data[0].frag_id` slots zeroed, then `data[0]` stored
+    /// (`erts_dist_ext_frag`).
     ///
     /// # Safety
-    /// `destination` is the aligned, uninitialized start of
-    /// [`dist_ext_words`]`(copy.attab.len(), continuations)` words inside a heap fragment that
-    /// then owns the descriptor.
+    /// `destination` is the aligned, uninitialized start of [`DistExtCopy::words`] words
+    /// inside a heap fragment that then owns the descriptor.
     // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy, dist_ext_size),
     // OTP-29.1.1.
     pub unsafe fn place(
         destination: NonNull<u64>,
-        continuations: usize,
         copy: DistExtCopy<'_>,
     ) -> NonNull<ExternalHeader> {
         let size = copy.attab.len();
+        let slots = usize::try_from(copy.data.frag_id).expect("a reserved data[] size");
+        assert!(slots >= 1, "a copy has data[0]");
         let tail = destination
             .as_ptr()
             .wrapping_byte_add(dist_ext_prefix_bytes(size))
-            .cast::<Option<ErtsDistExternalData<'static>>>();
+            .cast::<ErtsDistExternalData<'static>>();
         let header = ptr::slice_from_raw_parts_mut(destination.as_ptr().cast::<Atom>(), size)
             as *mut ExternalHeader;
         // SAFETY: the caller guarantees the destination, sized for `size` atoms and the
-        // reserved continuation slots; every field is written once before publication.
+        // `slots` `data[]` slots; every field is written once before publication.
         unsafe {
-            for index in 0..continuations {
-                tail.add(index).write(None);
+            tail.write(copy.data);
+            for index in 1..slots {
+                tail.add(index).write(ErtsDistExternalData::zeroed());
             }
-            ptr::addr_of_mut!((*header).fragments).write(DistFragments {
-                data: NonNull::new_unchecked(tail),
-                count: continuations,
-            });
             let edep = ptr::addr_of_mut!((*header).edep);
             ptr::addr_of_mut!((*edep).dep).write(copy.dep.map(DistEntryRef::into_head));
-            ptr::addr_of_mut!((*edep).data).write(copy.data);
+            ptr::addr_of_mut!((*edep).data).write(NonNull::new_unchecked(
+                ptr::slice_from_raw_parts_mut(tail, slots),
+            ));
+            ptr::addr_of_mut!((*edep).data_owner).write(std::marker::PhantomData);
             ptr::addr_of_mut!((*edep).flags).write(copy.flags);
             ptr::addr_of_mut!((*edep).connection_id).write(copy.connection_id);
             ptr::addr_of_mut!((*edep).heap_size).write(copy.heap_size);
-            ptr::addr_of_mut!((*edep).validation).write(copy.validation);
+            ptr::addr_of_mut!((*edep).mld).write(None);
             let attab = ptr::addr_of_mut!((*edep).attab);
             ptr::addr_of_mut!((*attab).size).write(size as u32);
             ptr::addr_of_mut!((*attab).atom)
@@ -218,16 +213,28 @@ impl ExternalHeader {
         NonNull::new(header).expect("derived from a non-null pointer")
     }
 
-    /// `erts_dist_ext_frag`: store continuation `frag_id`; `false` for an id out of range.
-    pub fn set_fragment(&mut self, frag_id: u64, data: ErtsDistExternalData<'_>) -> bool {
-        self.fragments.set(frag_id, data)
-    }
-
-    /// Join and release the stored input binaries at the receiver's payload size pass.
-    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
-    pub fn join_payload_fragments(&mut self) {
-        self.edep.join_payload_fragments(&self.fragments);
-        self.fragments.clear();
+    /// `erts_dist_ext_frag(ede_datap, edep)`: store the continuation `ede_datap` at
+    /// `data[data[0].frag_id - ede_datap->frag_id]`, over the same bytes (`binp` counted
+    /// again, or a new Binary for a NULL `binp`). `false` for a `frag_id` outside the slots:
+    /// erts writes there unchecked.
+    // Port of erts/emulator/beam/external.c (erts_dist_ext_frag), OTP-29.1.1.
+    pub fn erts_dist_ext_frag(&mut self, ede_datap: &ErtsDistExternalData<'_>) -> bool {
+        let data = data_array_mut(self.edep.data);
+        let Some(index) = data[0]
+            .frag_id
+            .checked_sub(ede_datap.frag_id)
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|&index| index < data.len())
+        else {
+            return false;
+        };
+        // `heap_size` sizes the bytes of `data[0]` (the control message of a sequence); only
+        // a store over `data[0]` changes them.
+        if index == 0 {
+            self.edep.heap_size = -1;
+        }
+        data[index] = ede_datap.frag();
+        true
     }
 }
 
@@ -264,8 +271,7 @@ fn dist_ext_ptr_at(header: NonNull<HeapFragment>, skip: usize) -> NonNull<u64> {
 }
 
 /// `erts_make_dist_ext_copy(edep, erts_get_dist_ext(hfrag))`: write `copy` after the used
-/// words of the fragment at `header`, which reserved [`dist_ext_words`]`(attab size, 0)`
-/// words for it. The fragment's owner then owns the descriptor and frees it with
+/// words of the fragment at `header`, which reserved [`DistExtCopy::words`] for it. The fragment's owner then owns the descriptor and frees it with
 /// [`free_dist_ext_copy`].
 // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy), OTP-29.1.1.
 pub(crate) fn place_dist_ext(header: NonNull<HeapFragment>, copy: DistExtCopy<'_>) {
@@ -278,14 +284,14 @@ pub(crate) fn place_dist_ext_at(header: NonNull<HeapFragment>, skip: usize, copy
     let raw = header.as_ptr();
     let free =
         crate::raw::message_fragment_alloc_size(raw) - crate::raw::message_fragment_used_size(raw);
-    let words = dist_ext_words(copy.attab.len(), 0).expect("descriptor size");
+    let words = copy.words().expect("descriptor size");
     assert!(
         free >= skip + words,
         "the fragment reserves the descriptor's words"
     );
     // SAFETY: the reserved words after `used_size + skip` are uninitialized and inside the
     // fragment.
-    unsafe { ExternalHeader::place(dist_ext_ptr_at(header, skip), 0, copy) };
+    unsafe { ExternalHeader::place(dist_ext_ptr_at(header, skip), copy) };
 }
 
 /// `erts_get_dist_ext(hfrag)` of an undecoded message's data.
@@ -328,7 +334,7 @@ pub(crate) fn free_dist_ext_copy_at(header: NonNull<HeapFragment>, skip: usize) 
     };
 }
 
-/// `dist_ext_size` plus the 8-byte alignment of `data[]`: the bytes before the continuations
+/// `dist_ext_size` plus the 8-byte alignment of `data[]`: the bytes before the `data[]` slots
 /// of a copy whose `attab` holds `attab_size` atoms.
 // Port of erts/emulator/beam/external.c (dist_ext_size), OTP-29.1.1.
 fn dist_ext_prefix_bytes(attab_size: usize) -> usize {
@@ -336,14 +342,16 @@ fn dist_ext_prefix_bytes(attab_size: usize) -> usize {
 }
 
 /// `erts_dist_ext_size`: words of the descriptor whose `attab` holds `attab_size` atoms, with
-/// `continuations` `data[]` slots.
+/// `frag_id` `data[]` slots. `None` for a size that cannot be reserved, and for
+/// `frag_id == 0`: `erts_make_dist_ext_copy` always writes `data[0]`.
 // Port of erts/emulator/beam/external.c (erts_dist_ext_size), OTP-29.1.1.
-pub fn dist_ext_words(attab_size: usize, continuations: usize) -> Option<usize> {
-    if attab_size > crate::dist_ext::ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES {
+pub fn dist_ext_words(attab_size: usize, frag_id: u64) -> Option<usize> {
+    if attab_size > crate::dist_ext::ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES || frag_id == 0 {
         return None;
     }
-    continuations
-        .checked_mul(size_of::<Option<ErtsDistExternalData<'static>>>())
+    usize::try_from(frag_id)
+        .ok()?
+        .checked_mul(size_of::<ErtsDistExternalData<'static>>())
         .and_then(|size| size.checked_add(dist_ext_prefix_bytes(attab_size)))
         .map(|size| size.div_ceil(size_of::<u64>()))
 }
@@ -392,13 +400,6 @@ impl DistExtFragment {
     // Port of erts/emulator/beam/dist.c (erts_net_message, filler), OTP-29.1.1.
     pub fn close_control_area(&mut self, used: usize) {
         self.fragment.write_heap_filler(used);
-    }
-
-    /// Join and release the stored input binaries at the receiver's payload size pass.
-    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
-    pub fn join_payload_fragments(&mut self) {
-        // SAFETY: the owner keeps the initialized external header and its tail live and unique.
-        unsafe { self.edep.as_mut() }.join_payload_fragments();
     }
 
     /// `mp->data.heap_frag = hfrag` of `erts_queue_dist_message` for a fragmented message:

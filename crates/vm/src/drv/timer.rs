@@ -89,10 +89,7 @@ impl Port {
         if !self.live() {
             return REDS_TIMEOUT;
         }
-        if let Some(native) = &self.driver.native {
-            crate::port::io::trace_timeout(self);
-            native.timeout(self);
-        } else if let Some(callback) = self.driver.callbacks.timeout {
+        if let Some(callback) = self.driver.callbacks.timeout {
             crate::port::io::trace_timeout(self);
             call1(callback, self.data());
         }

@@ -15,8 +15,7 @@ use arinsal_term::{Atom, Term, global_atoms};
 use crate::raw::Ep;
 use crate::{EncodeError, TtbContext, raw};
 
-/// `ERTS_ATOM_CACHE_SIZE`.
-pub const ERTS_ATOM_CACHE_SIZE: usize = 2048;
+pub use arinsal_term::ERTS_ATOM_CACHE_SIZE;
 /// `ERTS_USE_ATOM_CACHE_SIZE`: the slots `atom2cix` maps to.
 const ERTS_USE_ATOM_CACHE_SIZE: u32 = 2039;
 /// `ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES`.
@@ -25,7 +24,7 @@ const ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES: usize = 255;
 pub const ERTS_DIST_FRAGMENT_SIZE: usize = 64 * 1024;
 
 pub const DFLAG_DIST_HDR_ATOM_CACHE: u64 = 0x2000;
-const DFLAG_FRAGMENTS: u64 = 0x80_0000;
+pub const DFLAG_FRAGMENTS: u64 = 0x80_0000;
 
 const VERSION_MAGIC: u8 = 131;
 const DIST_HEADER: u8 = 68;
@@ -39,26 +38,7 @@ fn atom2cix(atom: Atom) -> usize {
     (atom.0 % ERTS_USE_ATOM_CACHE_SIZE) as usize
 }
 
-/// `ErtsAtomCache` (dist.h): the output half, `out_arr`, of a connection's atom cache.
-#[derive(Clone, Debug)]
-pub struct ErtsAtomCache {
-    out_arr: Box<[Option<Atom>]>,
-}
-
-impl Default for ErtsAtomCache {
-    fn default() -> Self {
-        Self {
-            out_arr: vec![None; ERTS_ATOM_CACHE_SIZE].into_boxed_slice(),
-        }
-    }
-}
-
-impl ErtsAtomCache {
-    /// `out_arr[cix]`.
-    pub fn out(&self, cix: usize) -> Option<Atom> {
-        self.out_arr.get(cix).copied().flatten()
-    }
-}
+pub use arinsal_term::ErtsAtomCache;
 
 /// `ErtsAtomCacheMap`: the atoms of one signal that go through the connection's atom cache,
 /// collected by the size pass and turned into `ATOM_CACHE_REF`s by the encode pass. The size
@@ -1020,7 +1000,7 @@ pub fn erts_encode_ext_dist_header_finalize(
             let cix = u16::from_be_bytes([instr[0], instr[1]]) as usize;
             let atom = Atom(u32::from_be_bytes([instr[2], instr[3], instr[4], instr[5]]));
             wire_len += 1;
-            if cache.out_arr[cix] != Some(atom) {
+            if cache.out(cix) != Some(atom) {
                 let len = table.text(atom).map_or(0, str::len);
                 wire_len += if long_atoms { 2 } else { 1 } + len;
             }
@@ -1036,9 +1016,9 @@ pub fn erts_encode_ext_dist_header_finalize(
             let instr = &instr_buf[6 * iix..6 * iix + 6];
             let cix = u16::from_be_bytes([instr[0], instr[1]]) as usize;
             let atom = Atom(u32::from_be_bytes([instr[2], instr[3], instr[4], instr[5]]));
-            let new = cache.out_arr[cix] != Some(atom);
+            let new = cache.out(cix) != Some(atom);
             if new {
-                cache.out_arr[cix] = Some(atom);
+                cache.set_out(cix, atom);
                 let name = table.text(atom).unwrap_or_default();
                 ep -= name.len();
                 wire[ep..ep + name.len()].copy_from_slice(name.as_bytes());

@@ -899,6 +899,7 @@ impl ObufBin {
 unsafe extern "Rust" {
     pub(crate) safe fn erts_kill_dist_connection(dep: &arinsal_term::DistEntryHead, conn_id: u32);
     pub(crate) safe fn erts_send_warning_to_logger_nogl(text: &str);
+    pub(crate) safe fn erts_send_error_to_logger_nogl(text: &str);
 }
 
 /// Signature of `erts_kill_dist_connection` (dist.h).
@@ -907,4 +908,8 @@ pub type ErtsKillDistConnectionFn = fn(&arinsal_term::DistEntryHead, u32);
 pub type ErtsSendWarningToLoggerNoglFn = fn(&str);
 
 const _: ErtsKillDistConnectionFn = erts_kill_dist_connection;
+/// Signature of `erts_send_error_to_logger_nogl` (global.h).
+pub type ErtsSendErrorToLoggerNoglFn = fn(&str);
+
 const _: ErtsSendWarningToLoggerNoglFn = erts_send_warning_to_logger_nogl;
+const _: ErtsSendErrorToLoggerNoglFn = erts_send_error_to_logger_nogl;

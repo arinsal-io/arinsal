@@ -577,6 +577,9 @@ pub(crate) fn control(
     bytes: smallvec::SmallVec<[u8; 256]>,
 ) -> Term {
     let sched_flags = drv.sched_flags();
+    if sched_flags & PTS_FLG_EXIT != 0 {
+        return Term::atom(arinsal_term::atoms::BADARG);
+    }
     if sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
         match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "control") {
             Ok(imm) => {
@@ -1245,7 +1248,7 @@ pub(super) fn bad_port_signal(
 // Port of erts/emulator/beam/io.c (badsig_received), OTP-29.1.1.
 fn badsig_received(port: &Port, flags: u32) {
     if flags & SIG_BAD_OUTPUT != 0 {
-        crate::utils::send_error_to_logger_nogl(&format!(
+        crate::utils::erts_send_error_to_logger_nogl(&format!(
             "Bad value on output port '{}'\n",
             port.port_name()
         ));

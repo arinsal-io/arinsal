@@ -277,7 +277,7 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
         nomem_slogan,
     };
 
-    erts_alloc_init(2, 0, 0, &[("+Mea", Some("min")), ("+Mlpm", Some("no"))]).unwrap();
+    erts_alloc_init(2, 0, &["-Mea", "min", "-Mlpm", "no"]).unwrap();
     assert!(!lock_all_physical_memory());
     assert!(allocator_is_enabled("sys_alloc"));
     assert!(allocator_is_enabled("temp_alloc"));
@@ -373,17 +373,7 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
 fn erts_alloc_init_respects_flag_order_for_enable_and_disable() {
     use arinsal_alloc::typed::{allocator_is_enabled, erts_alloc_init, instance_count};
 
-    erts_alloc_init(
-        2,
-        0,
-        0,
-        &[
-            ("+Mea", Some("min")),
-            ("+MEe", Some("true")),
-            ("+MZe", Some("true")),
-        ],
-    )
-    .unwrap();
+    erts_alloc_init(2, 0, &["-Mea", "min", "-MEe", "true", "-MZe", "true"]).unwrap();
     assert!(allocator_is_enabled("temp_alloc"));
     assert!(allocator_is_enabled("literal_alloc"));
     assert!(allocator_is_enabled("ets_alloc"));
@@ -547,12 +537,12 @@ fn binary_header_is_the_allocator_payload() {
         let allocators = allocator_for(ErtsAlcType::BINARY).unwrap();
         let blocks = |info: &arinsal_alloc::alloc_util::AllocatorInfo| {
             (
-                info.mbcs.blocks + info.sbcs.blocks,
-                info.mbcs.blocks_size + info.sbcs.blocks_size,
+                info.mbcs.blocks_no() + info.sbcs.blocks_no(),
+                info.mbcs.blocks_size() + info.sbcs.blocks_size(),
             )
         };
         for (flags, size) in [(0, 40), (BIN_FLAG_DRV, 40)] {
-            let (count, bytes) = blocks(&allocators.info(1));
+            let (count, bytes) = blocks(&allocators.info(1, false));
             let block = BinaryBlock::new(size, flags, size);
             let header = block.header_ptr();
             assert_eq!(header as usize % 8, 0);
@@ -563,7 +553,7 @@ fn binary_header_is_the_allocator_payload() {
             assert_eq!(word(3), size as u64);
             assert_eq!(block.bytes().as_ptr() as usize - header as usize, 32);
             // The one block allocated is at least the header and the bytes.
-            let (now_count, now_bytes) = blocks(&allocators.info(1));
+            let (now_count, now_bytes) = blocks(&allocators.info(1, false));
             assert_eq!(now_count, count + 1);
             assert!(now_bytes - bytes >= 32 + size);
         }
@@ -587,8 +577,8 @@ fn dd_blocks(ix: usize) -> Vec<usize> {
     DD_TYPES
         .iter()
         .map(|&ty| {
-            let info = allocator_for(ty).unwrap().info(ix);
-            info.mbcs.blocks + info.sbcs.blocks
+            let info = allocator_for(ty).unwrap().info(ix, false);
+            info.mbcs.blocks_no() + info.sbcs.blocks_no()
         })
         .collect()
 }
@@ -672,8 +662,8 @@ fn erts_free_returns_tmp_blocks_to_the_current_instance() {
         let ix = thread_alloc_ix();
         let allocators = allocator_for(ty).unwrap();
         let blocks_size = || {
-            let info = allocators.info(ix);
-            info.mbcs.blocks_size + info.sbcs.blocks_size
+            let info = allocators.info(ix, false);
+            info.mbcs.blocks_size() + info.sbcs.blocks_size()
         };
         let bytes = blocks_size();
         for size in [160, 1024 * 1024] {
@@ -691,11 +681,11 @@ fn binary_alloc_reuses_a_block_freed_on_its_scheduler() {
         let ty = ErtsAlcType::BINARY;
         let allocators = allocator_for(ty).unwrap();
         let bytes = BinaryBlock::HEADER_WORDS * size_of::<u64>() + 1024;
-        let before = allocators.info(1).mbcs.blocks;
+        let before = allocators.info(1, false).mbcs.blocks_no();
         let first = erts_alloc_fnf(ty, bytes).unwrap();
         erts_free(ty, first);
         // Freed on its own instance at once, nothing queued.
-        assert_eq!(allocators.info(1).mbcs.blocks, before);
+        assert_eq!(allocators.info(1, false).mbcs.blocks_no(), before);
         let second = erts_alloc_fnf(ty, bytes).unwrap();
         assert_eq!(second, first);
         erts_free(ty, second);

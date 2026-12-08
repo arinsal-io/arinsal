@@ -1076,8 +1076,7 @@ fn send_gen_exit_signal(
         reason_words
     } else {
         if let Some(crate::dist::DistInput::Stack(_, edep)) = &dist_ext {
-            words += arinsal_term::dist_ext::dist_ext_words(edep.attab.size(), 0)
-                .expect("descriptor size");
+            words += arinsal_term::dist_ext::erts_dist_ext_size(edep).expect("descriptor size");
         }
         0
     };

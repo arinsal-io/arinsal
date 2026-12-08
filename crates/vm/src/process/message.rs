@@ -579,16 +579,15 @@ fn decode_dist_ext_buffer<R>(
     wrap: impl FnOnce(&mut MessageHeapBuilder<'_>, Term) -> R,
 ) -> Option<(Term, R, arinsal_term::message::NodeFragment)> {
     use arinsal_external::external_dist::{erts_decode_dist_ext, erts_decode_dist_ext_size};
-    let need = if edep.heap_size >= 0 {
-        edep.heap_size
+    let need = if edep.heap_size() >= 0 {
+        edep.heap_size()
     } else {
-        edep.join_payload_fragments();
-        let need = erts_decode_dist_ext_size(edep, true);
+        // Also `edep->heap_size = need` (`ErtsDistExternal::set_heap_size`).
+        let need = erts_decode_dist_ext_size(edep, true, true);
         if need < 0 {
             // bad signal; remove it...
             return None;
         }
-        edep.heap_size = need;
         need
     } as usize;
     let hfrag = arinsal_term::message::NodeFragment::new_message_buffer(need + extra);

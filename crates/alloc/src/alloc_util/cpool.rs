@@ -77,13 +77,15 @@ const _: () = {
 /// Any thread that inserts or deletes such a carrier updates them, as erts updates
 /// `orig_allctr->cpool.stat`.
 #[derive(Default)]
-#[repr(align(64))]
 pub(crate) struct CpoolStat {
-    blocks_size: AtomicUsize,
-    no_blocks: AtomicUsize,
+    blocks_size: [AtomicUsize; ALLOCATOR_COUNT],
+    no_blocks: [AtomicUsize; ALLOCATOR_COUNT],
     carriers_size: AtomicUsize,
     no_carriers: AtomicUsize,
 }
+
+/// `ERTS_ALC_CPOOL_MAX_FAILED_STAT_READS` (erl_alloc_util.c).
+const ERTS_ALC_CPOOL_MAX_FAILED_STAT_READS: usize = 3;
 
 /// The carrier pool sentinel of the lock-free carrier list.
 ///
@@ -112,7 +114,7 @@ pub(crate) static FIRSTFIT_CARRIER_POOLS: [CarrierPool; ERTS_ALC_NO_CPOOLS] =
 
 /// The sentinel loop of every pool, as the first part of `erts_alcu_init` writes it.
 // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_init), OTP-29.1.1.
-pub(crate) fn erts_alcu_init_cpools() {
+pub(super) fn erts_alcu_init_cpools() {
     for pool in &FIRSTFIT_CARRIER_POOLS {
         let me = pool.sentinel_ref().addr();
         pool.sentinel.next.store(me, Ordering::Relaxed);
@@ -145,16 +147,17 @@ impl CarrierPool {
 }
 
 impl CpoolStat {
-    /// `cpool_read_stat` of this instance: `(no_carriers, carriers_size, no_blocks,
-    /// blocks_size)`.
-    pub(crate) fn read_stat(&self) -> (usize, usize, usize, usize) {
+    /// `cpool_read_stat(allctr, alloc_no, ...)` of this instance: `(no_carriers, carriers_size,
+    /// no_blocks[ix], blocks_size[ix])` for the allocator number `block_ix`.
+    // Port of erts/emulator/beam/erl_alloc_util.c (cpool_read_stat), OTP-29.1.1.
+    pub(crate) fn read_stat(&self, block_ix: usize) -> (usize, usize, usize, usize) {
         let mut previous = (0, 0, 0, 0);
-        for _ in 0..=3 {
+        for _ in 0..=ERTS_ALC_CPOOL_MAX_FAILED_STAT_READS {
             let current = (
                 self.no_carriers.load(Ordering::Relaxed),
                 self.carriers_size.load(Ordering::Relaxed),
-                self.no_blocks.load(Ordering::Relaxed),
-                self.blocks_size.load(Ordering::Relaxed),
+                self.no_blocks[block_ix].load(Ordering::Relaxed),
+                self.blocks_size[block_ix].load(Ordering::Relaxed),
             );
             if current == previous {
                 break;
@@ -570,11 +573,11 @@ pub(crate) fn get_used_allctr_cpool(
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (dealloc_block), OTP-29.1.1.
-fn account_fixed_dealloc(fix: &mut crate::instances::FixList, flags: u32) {
+fn account_fixed_dealloc(fix: &crate::instances::FixList, flags: u32) {
     if flags & crate::instances::FIX_SHRINK == 0 {
-        fix.used = fix.used.wrapping_sub(1);
+        fix.used.sub(1);
     }
-    fix.allocated = fix.allocated.wrapping_sub(1);
+    fix.allocated.sub(1);
 }
 
 impl AllctrState {
@@ -599,9 +602,11 @@ impl AllctrState {
     fn cpool_insert(&self, crr: CarrierRef) {
         let pool = self.pool();
         let stat = crate::raw::allctr_cpool_stat(crr.orig_allctr());
-        let (blocks, blocks_size) = crr.blocks_stat();
-        stat.blocks_size.fetch_add(blocks_size, Ordering::Relaxed);
-        stat.no_blocks.fetch_add(blocks, Ordering::Relaxed);
+        for ix in 0..ALLOCATOR_COUNT {
+            let (blocks, blocks_size) = crr.blocks_stat_ix(ix);
+            stat.blocks_size[ix].fetch_add(blocks_size, Ordering::Relaxed);
+            stat.no_blocks[ix].fetch_add(blocks, Ordering::Relaxed);
+        }
         stat.carriers_size.fetch_add(crr.size(), Ordering::Relaxed);
         stat.no_carriers.fetch_add(1, Ordering::Relaxed);
         debug_assert!(
@@ -619,9 +624,11 @@ impl AllctrState {
         debug_assert_eq!(crr.orig_allctr(), prev_allctr);
         cpool_unlink(crr.cpd());
         let stat = crate::raw::allctr_cpool_stat(prev_allctr);
-        let (blocks, blocks_size) = crr.blocks_stat();
-        stat.blocks_size.fetch_sub(blocks_size, Ordering::Relaxed);
-        stat.no_blocks.fetch_sub(blocks, Ordering::Relaxed);
+        for ix in 0..ALLOCATOR_COUNT {
+            let (blocks, blocks_size) = crr.blocks_stat_ix(ix);
+            stat.blocks_size[ix].fetch_sub(blocks_size, Ordering::Relaxed);
+            stat.no_blocks[ix].fetch_sub(blocks, Ordering::Relaxed);
+        }
         stat.carriers_size.fetch_sub(crr.size(), Ordering::Relaxed);
         stat.no_carriers.fetch_sub(1, Ordering::Release);
     }
@@ -668,10 +675,10 @@ impl AllctrState {
 
     /// The pool half of stat_cpool_mbc_blk_free: a block freed into a BUSY pooled carrier
     /// leaves its origin's pool statistics.
-    pub(super) fn cpool_blk_free(&mut self, crr: CarrierRef, size: usize) {
+    pub(super) fn cpool_blk_free(&mut self, crr: CarrierRef, alloc_ix: usize, size: usize) {
         let stat = crate::raw::allctr_cpool_stat(crr.orig_allctr());
-        stat.no_blocks.fetch_sub(1, Ordering::Relaxed);
-        stat.blocks_size.fetch_sub(size, Ordering::Relaxed);
+        stat.no_blocks[alloc_ix].fetch_sub(1, Ordering::Relaxed);
+        stat.blocks_size[alloc_ix].fetch_sub(size, Ordering::Relaxed);
     }
 
     /// `erts_atomic_read_nob(&allctr->cpool.stat.no_carriers)`.
@@ -700,7 +707,8 @@ impl AllctrState {
         debug_assert_eq!(crr.orig_allctr(), self.owner_address());
         let node = crr.pooled_node();
         let size = self.tn::<true>(node).size();
-        self.insert_tree_node::<true>(&self.pooled_tree, node, size, true, false);
+        let ageff = self.strategy.is_ageff();
+        self.insert_tree_node::<true>(&self.pooled_tree, node, size, true, ageff, false);
     }
 
     /// Port of aoff_remove_pooled_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1.
@@ -792,19 +800,12 @@ impl AllctrState {
             .store(self.aoff_largest_fblk_in_mbc(crr), Ordering::Relaxed);
         let size = crr.size();
         let mseg = crr.is_mseg();
-        let (blocks, blocks_size) = crr.blocks_stat();
-        self.class_stats[0].blocks.current -= blocks;
-        self.set_blocks_size(false, self.blocks_size_current(false) - blocks_size);
-        self.carrier_removed(false, mseg, size);
-        self.stats.carriers -= 1;
-        self.stats.carriers_size -= size;
-        if mseg {
-            self.stats.mseg_carriers -= 1;
-            self.stats.mseg_carriers_size -= size;
-        } else {
-            self.stats.sys_alloc_carriers -= 1;
-            self.stats.sys_alloc_carriers_size -= size;
+        // Port of STAT_MBC_CPOOL_ABANDON's block half, erl_alloc_util.c, OTP-29.1.1.
+        for ix in 0..ALLOCATOR_COUNT {
+            let (blocks, blocks_size) = crr.blocks_stat_ix(ix);
+            self.stat_blk_free_1(false, ix, blocks, blocks_size);
         }
+        self.carrier_removed(false, mseg, size);
         // `remove_mbc` before `unlink_carrier` (erts: the reverse): the debug link checks of
         // the carrier tree accept only nodes of listed carriers.
         self.aoff_remove_mbc(crr);
@@ -1029,7 +1030,7 @@ impl AllctrState {
         allocation: Allocation,
         allocation_type: crate::typed::ErtsAlcType,
         flags: u32,
-        fix: Option<&mut crate::instances::FixList>,
+        fix: Option<&crate::instances::FixList>,
     ) -> Result<bool, AllocError> {
         let header = WordView::new(allocation.id() as *mut u64, 1)
             .atomic_load(0, Ordering::Relaxed)

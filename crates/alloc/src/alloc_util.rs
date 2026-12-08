@@ -6,17 +6,16 @@ use crate::raw::{CarrierRef, MapError, NODE_WORDS, NodeRef, RawRegion, WordView,
 use std::cell::Cell;
 use std::collections::HashSet as StdHashSet;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 mod alcu_test;
 mod cpool;
 
-use crate::ddq::{DdStatus, DdTail};
-pub use alcu_test::{erts_alcu_test, erts_aoffalc_test};
+use crate::ddq::{DdHead, DdTail};
+pub use alcu_test::{erts_alcu_test, erts_aoffalc_test, erts_bfalc_test, erts_gfalc_test};
 pub use cpool::CarrierPool;
 pub(crate) use cpool::{CpoolStat, get_used_allctr_cpool, homecoming_carrier};
-pub(crate) use cpool::{ERTS_ALC_COMMON_CPOOL_IX, ERTS_ALC_TEST_CPOOL_IX, erts_alcu_init_cpools};
+pub(crate) use cpool::{ERTS_ALC_COMMON_CPOOL_IX, ERTS_ALC_TEST_CPOOL_IX};
 use cpool::{carrier_list_link, carrier_list_relink, carrier_list_unlink};
 
 /// Multiplicative hasher for the integer keys of the allocator model; SipHash dominated the hot path.
@@ -46,7 +45,9 @@ impl Hasher for FastHasher {
 pub(crate) type HashSet<K> = StdHashSet<K, BuildHasherDefault<FastHasher>>;
 
 const WORD: usize = std::mem::size_of::<usize>();
-const ALIGN: usize = 8;
+const ALIGN: usize = UNIT_SZ;
+/// `UNIT_SZ` (erl_alloc_util.h): `sizeof(Unit_t)`, the block size granule.
+pub(crate) const UNIT_SZ: usize = 8;
 /// Allocated block header size (`ABLK_HDR_SZ = offsetof(Block_t, u)` = 8 B on 64-bit).
 /// Port of erts/emulator/beam/erl_alloc_util.c:202 (`ABLK_HDR_SZ`), OTP-29.1.1.
 pub(crate) const BLOCK_HEADER: usize = WORD;
@@ -297,6 +298,80 @@ const BLOCK_FLAGS: usize = CARRIER_FLAGS | HIGH_BIT;
 /// Port of erts/emulator/beam/erl_alloc_util.h:331-358 and erl_alloc_util.c:255, OTP-29.1.1.
 const SACRR_UNIT_SHIFT: u32 = crate::raw::ERTS_MMAP_SUPERALIGNED_BITS;
 const SACRR_UNIT_SZ: usize = 1usize << SACRR_UNIT_SHIFT;
+
+/// `AlcUInit_t` (erl_alloc_util.h): the `+Mu` switches that `erts_alcu_init` reads.
+// Port of erts/emulator/beam/erl_alloc_util.h (AlcUInit_t, ERTS_DEFAULT_ALCU_INIT),
+// OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AlcUInit {
+    /// `ycs`: sys_alloc carrier size (`+Muycs`).
+    pub ycs: usize,
+    /// `mmc`: max mseg carriers (`+Mummc`).
+    pub mmc: usize,
+    /// `sac`: sys_alloc carriers allowed (`+Musac`).
+    pub sac: bool,
+    /// `madtn`: discard free pages with `MADV_DONTNEED` instead of `MADV_FREE` (`+Mumadtn`).
+    pub madtn: bool,
+}
+
+impl Default for AlcUInit {
+    fn default() -> Self {
+        Self {
+            ycs: 1024 * 1024,
+            mmc: usize::MAX,
+            sac: true,
+            madtn: false,
+        }
+    }
+}
+
+/// erl_alloc_util.c `sys_alloc_carrier_size`, `max_mseg_carriers` and
+/// `allow_sys_alloc_carriers`: file statics written once by `erts_alcu_init`.
+static SYS_ALLOC_CARRIER_SIZE: AtomicUsize = AtomicUsize::new(1024 * 1024);
+static MAX_MSEG_CARRIERS: AtomicUsize = AtomicUsize::new(usize::MAX);
+static ALLOW_SYS_ALLOC_CARRIERS: AtomicBool = AtomicBool::new(true);
+/// `erts_madvise_discard_advice` (erl_alloc_util.c).
+static ERTS_MADVISE_DISCARD_ADVICE: AtomicI32 = AtomicI32::new(libc::MADV_FREE);
+
+/// Links the carrier pool sentinels and stores the `+Mu` settings.
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_init), OTP-29.1.1.
+pub(crate) fn erts_alcu_init(init: &AlcUInit) {
+    cpool::erts_alcu_init_cpools();
+    MAX_MSEG_CARRIERS.store(init.mmc, Ordering::Relaxed);
+    SYS_ALLOC_CARRIER_SIZE.store(sacrr_unit_ceiling(init.ycs), Ordering::Relaxed);
+    ALLOW_SYS_ALLOC_CARRIERS.store(init.sac, Ordering::Relaxed);
+    ERTS_MADVISE_DISCARD_ADVICE.store(
+        if init.madtn {
+            libc::MADV_DONTNEED
+        } else {
+            libc::MADV_FREE
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// `sys_alloc_carrier_size`, `max_mseg_carriers` and `allow_sys_alloc_carriers`, as
+/// `erts_alcu_au_info_options` reports them.
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_au_info_options), OTP-29.1.1.
+pub fn erts_alcu_au_info_options() -> AlcUInit {
+    AlcUInit {
+        ycs: SYS_ALLOC_CARRIER_SIZE.load(Ordering::Relaxed),
+        mmc: MAX_MSEG_CARRIERS.load(Ordering::Relaxed),
+        sac: ALLOW_SYS_ALLOC_CARRIERS.load(Ordering::Relaxed),
+        madtn: ERTS_MADVISE_DISCARD_ADVICE.load(Ordering::Relaxed) == libc::MADV_DONTNEED,
+    }
+}
+
+/// `ERTS_SACRR_UNIT_CEILING`.
+fn sacrr_unit_ceiling(x: usize) -> usize {
+    x.saturating_add(SACRR_UNIT_SZ - 1) & !(SACRR_UNIT_SZ - 1)
+}
+
+/// `SYS_ALLOC_CARRIER_CEILING`: `x` rounded up to `sys_alloc_carrier_size`.
+// Port of erts/emulator/beam/erl_alloc_util.c (SYS_ALLOC_CARRIER_CEILING), OTP-29.1.1.
+fn sys_alloc_carrier_ceiling(x: usize) -> Result<usize, AllocError> {
+    align_to_unit(x, SYS_ALLOC_CARRIER_SIZE.load(Ordering::Relaxed))
+}
 const SACRR_UNIT_MASK: usize = !0usize << SACRR_UNIT_SHIFT;
 const MBC_ABLK_OFFSET_BITS: u32 = 23;
 const MBC_ABLK_OFFSET_SHIFT: u32 = usize::BITS - 1 - MBC_ABLK_OFFSET_BITS;
@@ -304,6 +379,10 @@ const MBC_ABLK_OFFSET_MASK: usize = ((1usize << MBC_ABLK_OFFSET_BITS) - 1) << MB
 pub(crate) const MBC_ABLK_SZ_MASK: usize = !MBC_ABLK_OFFSET_MASK & !BLOCK_FLAGS;
 const MBC_FBLK_SZ_MASK: usize = !BLOCK_FLAGS;
 pub(crate) const SBC_BLK_SZ_MASK: usize = !BLOCK_FLAGS;
+/// `allctr->min_mbc_size`: `MIN_MBC_SZ` of every strategy (afit, gofit, bf, aoff).
+// Port of erts/emulator/beam/erl_bestfit_alloc.c (MIN_MBC_SZ, erts_bfalc_start), OTP-29.1.1.
+const MIN_MBC_SZ: usize = 16 * 1024;
+
 const MBC_SZ_MAX_LIMIT: usize = ((1usize << MBC_ABLK_OFFSET_BITS) - 1) << SACRR_UNIT_SHIFT;
 const CPOOL_MAX_DISABLE_ABANDON: i32 = 1000;
 
@@ -606,6 +685,15 @@ pub enum Strategy {
     AoffCbf,
     /// Address ordered first fit within address ordered best fit carrier ordering.
     AoffCaobf,
+    /// `ageffcaoff`: carriers ordered by age (`FF_AGEFF`), blocks address ordered first fit.
+    AgeffCaoff,
+    /// `ageffcbf`: carriers ordered by age, blocks best fit.
+    AgeffCbf,
+    /// `ageffcaobf`: carriers ordered by age, blocks address ordered best fit.
+    AgeffCaobf,
+    /// `chaosff` (`test_alloc` only): `erts_aoffalc_start` picks the carrier and block orders
+    /// of each instance from its index (`FF_CHAOS`); no started instance runs it.
+    ChaosFf,
     /// Segregated bucket search with bounded search depth.
     GoodFit,
     /// Largest-fit-first free-list policy used for short-lived allocations.
@@ -641,6 +729,8 @@ pub struct AllocUtilOptions {
     pub acfml: usize,
     /// Allocation origin tag mode (`0` = off, `1` = `true`, `2` = `code`; `Allctr_t.atags`).
     pub atags: u8,
+    /// `ramv`: realloc always moves the block (`erts_alcu_realloc_mv_*`).
+    pub ramv: bool,
 }
 
 impl Default for AllocUtilOptions {
@@ -664,6 +754,127 @@ impl Default for AllocUtilOptions {
             acfml: 0,
             cpool: None,
             atags: 0,
+            ramv: false,
+        }
+    }
+}
+
+/// The options `info_options` (erl_alloc_util.c) reports of one instance: the `Allctr_t`
+/// fields `erts_alcu_start` set, and what the strategy's `allctr->info_options` adds.
+// Port of erts/emulator/beam/erl_alloc_util.c (info_options), erl_goodfit_alloc.c,
+// erl_bestfit_alloc.c, erl_afit_alloc.c and erl_ao_firstfit_alloc.c (info_options), OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AlcuInfoOptions {
+    /// `allctr->t != 0`.
+    pub t: bool,
+    pub ramv: bool,
+    /// `allctr->atags != 0`.
+    pub atags: bool,
+    /// `allctr->sbc_threshold`.
+    pub sbct: usize,
+    /// `allctr->mseg_opt.abs_shrink_th`.
+    pub asbcst: usize,
+    /// `allctr->mseg_opt.rel_shrink_th`.
+    pub rsbcst: usize,
+    /// `allctr->sbc_move_threshold`.
+    pub rsbcmt: usize,
+    /// `allctr->mbc_move_threshold`.
+    pub rmbcmt: usize,
+    /// `allctr->main_carrier_size`.
+    pub mmbcs: usize,
+    /// `allctr->max_mseg_sbcs`.
+    pub mmsbc: usize,
+    /// `allctr->max_mseg_mbcs`.
+    pub mmmbc: usize,
+    /// `allctr->largest_mbc_size`.
+    pub lmbcs: usize,
+    /// `allctr->smallest_mbc_size`.
+    pub smbcs: usize,
+    /// `allctr->mbc_growth_stages`.
+    pub mbcgs: usize,
+    /// `allctr->cpool.util_limit`.
+    pub acul: usize,
+    /// `allctr->cpool.free_util_limit`.
+    pub acful: usize,
+    /// `allctr->cpool.in_pool_limit`.
+    pub acnl: usize,
+    /// `allctr->cpool.fblk_min_limit`.
+    pub acfml: usize,
+    /// `allctr->cpool.carrier_pool` as its `+M<S>cp` character; `None` is `undefined`.
+    pub cp: Option<char>,
+    /// `as` of the strategy's `info_options`.
+    pub strategy: Strategy,
+    /// `GFAllctr_t.max_blk_search`, which only goodfit reports (`mbsd`).
+    pub mbsd: Option<usize>,
+}
+
+impl Strategy {
+    /// `astrat == ERTS_ALC_S_FIRSTFIT`: an aoff or ageff flavor, which can migrate carriers
+    /// (`strategy_support_carrier_migration`, erl_alloc.c).
+    pub fn is_firstfit(self) -> bool {
+        matches!(
+            self,
+            Strategy::Aoff
+                | Strategy::AoffCbf
+                | Strategy::AoffCaobf
+                | Strategy::AgeffCaoff
+                | Strategy::AgeffCbf
+                | Strategy::AgeffCaobf
+                | Strategy::ChaosFf
+        )
+    }
+
+    /// `AOFFAllctr_t.crr_order == FF_AGEFF`: the carrier trees are ordered by birth time.
+    fn is_ageff(self) -> bool {
+        matches!(
+            self,
+            Strategy::AgeffCaoff | Strategy::AgeffCbf | Strategy::AgeffCaobf
+        )
+    }
+
+    /// The aoff flavor with the same block order (`AOFFAllctr_t.blk_order`).
+    pub(crate) fn blk_flavor(self) -> Strategy {
+        match self {
+            Strategy::AgeffCaoff => Strategy::Aoff,
+            Strategy::AgeffCbf => Strategy::AoffCbf,
+            Strategy::AgeffCaobf => Strategy::AoffCaobf,
+            other => other,
+        }
+    }
+
+    /// The flavor instance `ix` runs: `FF_CHAOS` picks the block order from
+    /// `{FF_AOFF, FF_AOBF, FF_BF}` and the carrier order from `{FF_AGEFF, FF_AOFF}` by `ix`.
+    // Port of erts/emulator/beam/erl_ao_firstfit_alloc.c (erts_aoffalc_start), OTP-29.1.1.
+    pub(crate) fn aoffalc_start(self, ix: usize) -> Strategy {
+        if self != Strategy::ChaosFf {
+            return self;
+        }
+        match (ix.is_multiple_of(2), ix % 3) {
+            (true, 0) => Strategy::AgeffCaoff,
+            (true, 1) => Strategy::AgeffCaobf,
+            (true, _) => Strategy::AgeffCbf,
+            (false, 0) => Strategy::Aoff,
+            (false, 1) => Strategy::AoffCaobf,
+            (false, _) => Strategy::AoffCbf,
+        }
+    }
+
+    /// The `as` atom the strategy's `info_options` reports.
+    // Port of erl_bestfit_alloc.c, erl_goodfit_alloc.c, erl_afit_alloc.c and
+    // erl_ao_firstfit_alloc.c (info_options), OTP-29.1.1.
+    pub fn as_name(self) -> &'static str {
+        match self {
+            Strategy::BestFit => "bf",
+            Strategy::AddressOrderBestFit => "aobf",
+            Strategy::Aoff => "aoff",
+            Strategy::AoffCbf => "aoffcbf",
+            Strategy::AoffCaobf => "aoffcaobf",
+            Strategy::AgeffCaoff => "ageffcaoff",
+            Strategy::AgeffCbf => "ageffcbf",
+            Strategy::AgeffCaobf => "ageffcaobf",
+            Strategy::ChaosFf => "chaosff",
+            Strategy::GoodFit => "gf",
+            Strategy::Afit => "af",
         }
     }
 }
@@ -741,66 +952,44 @@ pub(crate) fn dec_cc(cc: &mut CallCounter) {
     *cc = cc.wrapping_sub(1);
 }
 
-/// Current and peak allocated block and carrier counters.
+/// `AllctrSize_t` (erl_alloc_util.h): carrier and block bytes of one instance.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(C)]
-pub struct AllocStats {
-    pub alloc_calls: CallCounter,
-    pub free_calls: CallCounter,
-    pub realloc_calls: CallCounter,
+pub struct AllctrSize {
     pub carriers: usize,
-    pub carriers_size: usize,
-    pub max_carriers: usize,
-    pub max_carriers_size: usize,
-    pub mseg_carriers: usize,
-    pub sys_alloc_carriers: usize,
-    pub mseg_carriers_size: usize,
-    pub sys_alloc_carriers_size: usize,
-    pub max_mseg_carriers: usize,
-    pub max_sys_alloc_carriers: usize,
-    pub max_mseg_carriers_size: usize,
-    pub max_sys_alloc_carriers_size: usize,
-    pub mseg_alloc_calls: CallCounter,
-    pub mseg_dealloc_calls: CallCounter,
-    pub sys_alloc_calls: CallCounter,
-    pub sys_free_calls: CallCounter,
-    pub mseg_realloc_calls: CallCounter,
-    pub sys_realloc_calls: CallCounter,
-    pub max_ever_carriers: usize,
-    pub max_ever_carriers_size: usize,
-    pub max_ever_mseg_carriers: usize,
-    pub max_ever_sys_alloc_carriers: usize,
-    pub max_ever_mseg_carriers_size: usize,
-    pub max_ever_sys_alloc_carriers_size: usize,
+    pub blocks: usize,
+}
+
+/// `StatValues_t` (erl_alloc_util.h): a count and a byte size.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StatValues {
+    pub no: usize,
+    pub size: usize,
+}
+
+/// `BlockStats_t` (erl_alloc_util.h): the blocks of one allocator type in one carrier class.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BlockStats {
+    pub curr: StatValues,
+    pub max: StatValues,
+    pub max_ever: StatValues,
 }
 
 /// Current carrier and allocated-block totals for one carrier class.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AllocatorClassInfo {
-    pub blocks: usize,
-    pub blocks_size: usize,
+    /// `CarriersStats_t.blocks[ERTS_ALC_A_COUNT]`, indexed by allocator number (the
+    /// [`crate::typed::ALLOCATOR_NAMES`] index): blocks of every type in this class.
+    pub blocks: [BlockStats; ALLOCATOR_COUNT],
     pub carriers: usize,
     pub carriers_size: usize,
     pub mseg_alloc_carriers: usize,
     pub sys_alloc_carriers: usize,
     pub mseg_alloc_carriers_size: usize,
     pub sys_alloc_carriers_size: usize,
-    pub blocks_max: usize,
-    pub blocks_size_max: usize,
-    pub blocks_max_ever: usize,
-    pub blocks_size_max_ever: usize,
     pub carriers_max: usize,
     pub carriers_size_max: usize,
     pub carriers_max_ever: usize,
     pub carriers_size_max_ever: usize,
-    pub mseg_alloc_carriers_max: usize,
-    pub mseg_alloc_carriers_size_max: usize,
-    pub mseg_alloc_carriers_max_ever: usize,
-    pub mseg_alloc_carriers_size_max_ever: usize,
-    pub sys_alloc_carriers_max: usize,
-    pub sys_alloc_carriers_size_max: usize,
-    pub sys_alloc_carriers_max_ever: usize,
-    pub sys_alloc_carriers_size_max_ever: usize,
 }
 
 /// Rust data form of the alloc_util `system_info({allocator, A})` sections.
@@ -810,11 +999,11 @@ pub struct AllocatorInfo {
     pub version: (&'static str, &'static str),
     pub allocation_type: &'static str,
     pub strategy: Strategy,
-    pub options: AllocUtilOptions,
+    pub options: AlcuInfoOptions,
     pub mbcs: AllocatorClassInfo,
     pub sbcs: AllocatorClassInfo,
-    pub calls: AllocStats,
-    pub call_counts: AllocatorCallCounts,
+    /// `allctr->calls`.
+    pub calls: AllocatorCallCounts,
     /// Shared carrier pool counters, present when `cp`/`acul` enable pooling.
     pub mbcs_pool: Option<CarrierPoolStats>,
 }
@@ -824,8 +1013,10 @@ pub struct AllocatorInfo {
 pub struct CarrierPoolStats {
     pub carriers: usize,
     pub carriers_size: usize,
-    pub blocks: usize,
-    pub blocks_size: usize,
+    /// `cpool.stat.no_blocks[ERTS_ALC_A_COUNT]`, by allocator number.
+    pub blocks: [usize; ALLOCATOR_COUNT],
+    /// `cpool.stat.blocks_size[ERTS_ALC_A_COUNT]`, by allocator number.
+    pub blocks_size: [usize; ALLOCATOR_COUNT],
     pub entrance_removed: CallCounter,
     pub skip_race: CallCounter,
     pub skip_homecoming: CallCounter,
@@ -837,6 +1028,30 @@ pub struct CarrierPoolStats {
     pub fail_pend_dealloc: CallCounter,
     pub fail_shared: CallCounter,
     pub fail_pooled: CallCounter,
+}
+
+impl CarrierPoolStats {
+    /// Pooled blocks of every allocator type.
+    pub fn blocks_no(&self) -> usize {
+        self.blocks.iter().sum()
+    }
+
+    /// Bytes of pooled blocks of every allocator type.
+    pub fn blocks_size(&self) -> usize {
+        self.blocks_size.iter().sum()
+    }
+}
+
+impl AllocatorClassInfo {
+    /// Current blocks of every allocator type in this class.
+    pub fn blocks_no(&self) -> usize {
+        self.blocks.iter().map(|b| b.curr.no).sum()
+    }
+
+    /// Current bytes of blocks of every allocator type in this class.
+    pub fn blocks_size(&self) -> usize {
+        self.blocks.iter().map(|b| b.curr.size).sum()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1017,21 +1232,15 @@ impl CarrierRef {
         self.load(self.start() + CPOOL_TOTAL_BLOCKS_SIZE_BYTE)
     }
 
-    /// Total allocated block count and size across all allocator slots in `crr->cpool.blocks`
-    /// and `crr->cpool.blocks_size`.
-    // Port of erts/emulator/beam/erl_alloc_util.c:668-690,3343-3348,3532-3551, OTP-29.1.1.
+    /// `crr->cpool.blocks[ix]` and `crr->cpool.blocks_size[ix]`.
     #[inline(always)]
-    fn blocks_stat(self) -> (usize, usize) {
+    fn blocks_stat_ix(self, ix: usize) -> (usize, usize) {
         let start = self.start();
-        let mut count = 0usize;
-        let mut size = 0usize;
-        for ix in 0..ALLOCATOR_COUNT {
-            let off = ix * WORD;
-            count += self.load(start + CPOOL_BLOCKS_BYTE + off);
-            size += self.load(start + CPOOL_BLOCKS_SIZE_BYTE + off);
-        }
-        debug_assert_eq!(size, self.blocks_size());
-        (count, size)
+        let off = ix * WORD;
+        (
+            self.load(start + CPOOL_BLOCKS_BYTE + off),
+            self.load(start + CPOOL_BLOCKS_SIZE_BYTE + off),
+        )
     }
 
     /// Port of STAT_MBC_BLK_ALLOC's carrier half, erl_alloc_util.c:726-737, OTP-29.1.1.
@@ -1169,8 +1378,8 @@ fn percent_limit(size: usize, percent: usize) -> usize {
 /// `CarrierList_t`, erl_alloc_util.h, OTP-29.1.1: a doubly linked list of carriers through
 /// their `crr->next` / `crr->prev` header words; 0 is NULL.
 #[derive(Clone, Copy, Default)]
-struct CarrierList {
-    first: usize,
+pub(crate) struct CarrierList {
+    pub(crate) first: usize,
     last: usize,
 }
 
@@ -1185,26 +1394,224 @@ fn carrier_region(crr: CarrierRef) -> RawRegion {
     unsafe { RawRegion::from_raw_parts(crr.start(), crr.size()) }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct ValueSeries {
-    current: usize,
-    max: usize,
-    max_ever: usize,
+/// A word of `Allctr_t` that a foreign thread may read racily while the owner updates it,
+/// as `erts_alcu_foreign_size` and `erts_memory` read scheduler instances without a lock.
+/// The owner reads and writes it with relaxed loads and stores, the plain word accesses of erts.
+#[derive(Debug, Default)]
+pub(crate) struct StatWord(AtomicUsize);
+
+impl StatWord {
+    #[inline(always)]
+    pub(crate) fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set(&self, value: usize) {
+        self.0.store(value, Ordering::Relaxed);
+    }
+
+    /// `word += n` on the owner: a load and a store, no atomic read-modify-write.
+    #[inline(always)]
+    pub(crate) fn add(&self, n: usize) {
+        self.set(self.get().wrapping_add(n));
+    }
+
+    /// `word -= n` on the owner.
+    #[inline(always)]
+    pub(crate) fn sub(&self, n: usize) {
+        self.set(self.get().wrapping_sub(n));
+    }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct ClassStats {
-    blocks: ValueSeries,
-    /// Current and peak `blocks[ix].curr.size` values of `Allctr_t::mbcs` / `sbcs`.
-    blocks_size: ValueSeries,
-    carriers: ValueSeries,
-    carriers_size: ValueSeries,
-    mseg_carriers: ValueSeries,
-    mseg_carriers_size: ValueSeries,
-    sys_carriers: ValueSeries,
-    sys_carriers_size: ValueSeries,
+/// `StatValues_t` of [`CarriersStats`].
+#[derive(Debug, Default)]
+pub(crate) struct StatWords {
+    no: StatWord,
+    size: StatWord,
 }
 
+impl StatWords {
+    fn load(&self) -> StatValues {
+        StatValues {
+            no: self.no.get(),
+            size: self.size.get(),
+        }
+    }
+}
+
+/// `BlockStats_t` of [`CarriersStats`].
+#[derive(Debug, Default)]
+struct BlockStatWords {
+    curr: StatWords,
+    max: StatWords,
+    max_ever: StatWords,
+}
+
+/// `ERTS_CRR_ALLOC_MSEG` and `ERTS_CRR_ALLOC_SYS`: the index of `CarriersStats_t.carriers`.
+const ERTS_CRR_ALLOC_MSEG: usize = 0;
+const ERTS_CRR_ALLOC_SYS: usize = 1;
+
+/// `CarriersStats_t` (erl_alloc_util.h): `allctr->mbcs` or `allctr->sbcs`. It is held by the
+/// `Allctr_t` outside the owner's state, so `erts_alcu_foreign_size` reads it while the owner
+/// runs.
+// Port of erts/emulator/beam/erl_alloc_util.h (CarriersStats_t), OTP-29.1.1.
+#[derive(Debug, Default)]
+pub(crate) struct CarriersStats {
+    carriers: [StatWords; 2],
+    max: StatWords,
+    max_ever: StatWords,
+    blocks: [BlockStatWords; ALLOCATOR_COUNT],
+}
+
+impl CarriersStats {
+    /// The carrier count and bytes of both carrier kinds.
+    fn curr(&self) -> StatValues {
+        let mut sum = StatValues::default();
+        for crr in &self.carriers {
+            sum.no += crr.no.get();
+            sum.size += crr.size.get();
+        }
+        sum
+    }
+
+    /// Port of STAT_CRR_UPDATED_1 (erl_alloc_util.c), OTP-29.1.1.
+    #[inline(always)]
+    /// `reset_max_values`: the `max` of the blocks and of the carriers become their current
+    /// values.
+    // Port of erts/emulator/beam/erl_alloc_util.c (reset_max_values), OTP-29.1.1.
+    fn reset_max_values(&self) {
+        for bstats in &self.blocks {
+            bstats.max.no.set(bstats.curr.no.get());
+            bstats.max.size.set(bstats.curr.size.get());
+        }
+        let curr = self.curr();
+        self.max.no.set(curr.no);
+        self.max.size.set(curr.size);
+    }
+
+    fn stat_crr_updated_1(&self) {
+        let curr = self.curr();
+        if self.max.no.get() < curr.no {
+            self.max.no.set(curr.no);
+        }
+        if self.max.size.get() < curr.size {
+            self.max.size.set(curr.size);
+        }
+    }
+
+    /// Port of STAT_CRR_ALLOC_1 (erl_alloc_util.c), OTP-29.1.1.
+    #[inline(always)]
+    fn stat_crr_alloc_1(&self, kind: usize, size: usize) {
+        let crr = &self.carriers[kind];
+        crr.no.set(crr.no.get() + 1);
+        crr.size.set(crr.size.get() + size);
+        self.stat_crr_updated_1();
+    }
+
+    /// Port of STAT_CRR_FREE_1 (erl_alloc_util.c), OTP-29.1.1.
+    #[inline(always)]
+    fn stat_crr_free_1(&self, kind: usize, size: usize) {
+        let crr = &self.carriers[kind];
+        debug_assert!(crr.no.get() >= 1 && crr.size.get() >= size);
+        crr.no.set(crr.no.get() - 1);
+        crr.size.set(crr.size.get() - size);
+        self.stat_crr_updated_1();
+    }
+
+    /// Port of STAT_BLK_ALLOC_1 and STAT_BLK_UPDATED_1 (erl_alloc_util.c), OTP-29.1.1.
+    #[inline(always)]
+    fn stat_blk_alloc_1(&self, alloc_ix: usize, count: usize, size: usize) {
+        let bstats = &self.blocks[alloc_ix];
+        let (no, sz) = (bstats.curr.no.get() + count, bstats.curr.size.get() + size);
+        bstats.curr.no.set(no);
+        bstats.curr.size.set(sz);
+        Self::stat_blk_updated_1(bstats, no, sz);
+    }
+
+    /// Port of STAT_BLK_FREE_1 and STAT_BLK_UPDATED_1 (erl_alloc_util.c), OTP-29.1.1.
+    #[inline(always)]
+    fn stat_blk_free_1(&self, alloc_ix: usize, count: usize, size: usize) {
+        let bstats = &self.blocks[alloc_ix];
+        let (no, sz) = (bstats.curr.no.get(), bstats.curr.size.get());
+        debug_assert!(no >= count && sz >= size);
+        let (no, sz) = (no - count, sz - size);
+        bstats.curr.no.set(no);
+        bstats.curr.size.set(sz);
+        Self::stat_blk_updated_1(bstats, no, sz);
+    }
+
+    #[inline(always)]
+    fn stat_blk_updated_1(bstats: &BlockStatWords, no: usize, size: usize) {
+        if bstats.max.no.get() < no {
+            bstats.max.no.set(no);
+        }
+        if bstats.max.size.get() < size {
+            bstats.max.size.set(size);
+        }
+    }
+
+    /// `blocks[ix].curr` of allocator number `alloc_ix`.
+    #[inline(always)]
+    fn blocks_curr(&self, alloc_ix: usize) -> StatValues {
+        self.blocks[alloc_ix].curr.load()
+    }
+
+    /// The carrier bytes of both kinds, as `erts_alcu_foreign_size` sums them.
+    #[inline(always)]
+    pub(crate) fn carriers_size(&self) -> usize {
+        self.carriers[ERTS_CRR_ALLOC_MSEG].size.get() + self.carriers[ERTS_CRR_ALLOC_SYS].size.get()
+    }
+
+    /// `blocks[alloc_ix].curr.size`, read racily by `erts_alcu_foreign_size`.
+    #[inline(always)]
+    pub(crate) fn blocks_curr_size(&self, alloc_ix: usize) -> usize {
+        self.blocks[alloc_ix].curr.size.get()
+    }
+
+    /// Port of update_max_ever_values (erl_alloc_util.c), OTP-29.1.1.
+    fn update_max_ever_values(&self) {
+        for bstats in &self.blocks {
+            if bstats.max_ever.no.get() < bstats.max.no.get() {
+                bstats.max_ever.no.set(bstats.max.no.get());
+            }
+            if bstats.max_ever.size.get() < bstats.max.size.get() {
+                bstats.max_ever.size.set(bstats.max.size.get());
+            }
+        }
+        if self.max_ever.no.get() < self.max.no.get() {
+            self.max_ever.no.set(self.max.no.get());
+        }
+        if self.max_ever.size.get() < self.max.size.get() {
+            self.max_ever.size.set(self.max.size.get());
+        }
+    }
+
+    /// The `info_carriers` view of these statistics.
+    // Port of erts/emulator/beam/erl_alloc_util.c (info_carriers), OTP-29.1.1.
+    fn info(&self) -> AllocatorClassInfo {
+        let curr = self.curr();
+        AllocatorClassInfo {
+            blocks: std::array::from_fn(|ix| BlockStats {
+                curr: self.blocks[ix].curr.load(),
+                max: self.blocks[ix].max.load(),
+                max_ever: self.blocks[ix].max_ever.load(),
+            }),
+            carriers: curr.no,
+            carriers_size: curr.size,
+            mseg_alloc_carriers: self.carriers[ERTS_CRR_ALLOC_MSEG].no.get(),
+            sys_alloc_carriers: self.carriers[ERTS_CRR_ALLOC_SYS].no.get(),
+            mseg_alloc_carriers_size: self.carriers[ERTS_CRR_ALLOC_MSEG].size.get(),
+            sys_alloc_carriers_size: self.carriers[ERTS_CRR_ALLOC_SYS].size.get(),
+            carriers_max: self.max.no.get(),
+            carriers_size_max: self.max.size.get(),
+            carriers_max_ever: self.max_ever.no.get(),
+            carriers_size_max_ever: self.max_ever.size.get(),
+        }
+    }
+}
+
+/// `Allctr_t.calls` (erl_alloc_util.h): the `CallCounter_t` of each operation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AllocatorCallCounts {
     pub alloc: CallCounter,
@@ -1247,9 +1654,9 @@ enum FreeListId {
     Afit,
 }
 
-/// One exclusive owner of a stable alloc_util instance.
+/// One exclusive owner of a stable alloc_util instance: the `Allctr_t *` over its storage.
 pub struct AllocUtil {
-    allctr: Arc<crate::raw::Allctr>,
+    allctr: &'static crate::raw::Allctr,
     access: AllctrAccess,
 }
 
@@ -1268,6 +1675,9 @@ impl std::ops::Deref for AllocUtil {
 /// Port of `erts/emulator/beam/erl_alloc_util.c` allocator state, OTP-29.1.1.
 #[repr(C)]
 pub struct AllctrState {
+    /// `allctr->dd.q.head`: the dequeue side of the delayed-dealloc queue, only touched by the
+    /// owner. It follows the padded `dd.q.tail` in the `Allctr_t`.
+    pub(crate) ddq_head: DdHead,
     get_free_block: GetFreeBlock,
     link_free_block: UpdateFreeBlock,
     unlink_free_block: fn(&mut AllctrState, usize),
@@ -1291,30 +1701,69 @@ pub struct AllctrState {
     abandon_limit: usize,
     /// `allctr->main_carrier`: the address of the main multiblock carrier, 0 before it exists.
     main_carrier: usize,
+    /// `allctr->mbc_header_size`: the strategy's carrier header (`sizeof(Carrier_t)` or
+    /// `sizeof(AOFF_Carrier_t)`) unit-ceiled past the first block header; `erts_alc_test` op
+    /// `0xf17` grows it by a user header.
+    pub(crate) mbc_header_size: usize,
+    /// `allctr->creating_mbc`: called with the `Allctr_t *` and the `Carrier_t *` once a new
+    /// multiblock carrier is linked.
+    pub(crate) creating_mbc: Option<MbcHook>,
+    /// `allctr->destroying_mbc`: called before a multiblock carrier is released.
+    pub(crate) destroying_mbc: Option<MbcHook>,
+    /// `GFAllctr_t.last_aux_mbc_start` / `last_aux_mbc_end`: the last carrier that is not the
+    /// main one, whose blocks `search_bucket` takes last.
+    last_aux_mbc_start: usize,
+    last_aux_mbc_end: usize,
     /// `mbc_root` of `AOFFAllctr_t` (erl_ao_firstfit_alloc.h) and `BFAllctr_t`
     /// (erl_bestfit_alloc.h): the free-block tree root; 0 is empty.
     pub free_root: Cell<usize>,
     aoff_carrier_root: Cell<usize>,
     /// `allctr->mbc_list` and `allctr->sbc_list`: every carrier of the instance, linked through
     /// its header.
-    mbc_list: CarrierList,
+    pub(crate) mbc_list: CarrierList,
     sbc_list: CarrierList,
     options: AllocUtilOptions,
-    stats: AllocStats,
-    class_stats: [ClassStats; 2],
+    /// `allctr->calls`.
+    calls: AllocatorCallCounts,
     allocation_type: &'static str,
     /// Zero-based index into `ALLOCATOR_NAMES` (`allctr->alloc_no - ERTS_ALC_A_TEMPORARY`).
     alloc_ix: usize,
     /// Bucket list heads (`buckets` in erl_goodfit_alloc.c); 0 is an empty bucket.
     goodfit_heads: Vec<usize>,
-    /// Bit per non-empty goodfit bucket, like `bucket_mask` in erl_goodfit_alloc.c.
-    goodfit_mask: [u64; 4],
+    /// `GFAllctr_t.bucket_mask`: a bit per non-empty bucket.
+    pub(crate) bucket_mask: BucketMask,
     /// `bkt_intrvl_d` of erl_goodfit_alloc.c, derived from `sbct`.
     goodfit_interval_d: usize,
     /// `AFAllctr_t.free_list` (erl_afit_alloc.h); 0 is empty.
     pub afit_head: usize,
     mseg_opt: MsegOptions,
     mseg_mmapper: Option<&'static crate::mmap::MemMapper>,
+    /// `allctr->t`: `init->tspec`, non-zero on every instance of a thread-specific allocator.
+    t: bool,
+    /// `allctr->fix_shrink_scheduled`: the aux work timeout runs the fix shrink of this
+    /// instance.
+    pub(crate) fix_shrink_scheduled: bool,
+}
+
+/// The carriers of the `Allctr_t *` at `owner` and the blocks of allocator number `alloc_ix` in
+/// them, the pooled carriers it created included. A thread-safe instance is read under its
+/// mutex; a scheduler instance is read racily while its owner runs, as erts reads it.
+// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_foreign_size), OTP-29.1.1.
+pub(crate) fn erts_alcu_foreign_size(owner: usize, alloc_ix: usize) -> AllctrSize {
+    let _lock =
+        crate::raw::allctr_thread_safe(owner).then(|| crate::raw::allctr_mutex(owner).lock());
+    let mut size = AllctrSize::default();
+    for sbc in [false, true] {
+        let cs = crate::raw::allctr_cstats(owner, sbc);
+        size.carriers += cs.carriers_size();
+        size.blocks += cs.blocks_curr_size(alloc_ix);
+    }
+    if crate::raw::allctr_cpool_enabled(owner) {
+        let (_, csz, _, bsz) = crate::raw::allctr_cpool_stat(owner).read_stat(alloc_ix);
+        size.carriers += csz;
+        size.blocks += bsz;
+    }
+    size
 }
 
 impl AllocUtil {
@@ -1332,51 +1781,68 @@ impl AllocUtil {
         options: AllocUtilOptions,
         allocation_type: &'static str,
     ) -> Self {
-        Self::new_for_instance(strategy, options, allocation_type, 0, false, None)
+        let storage = crate::raw::allctr_states_alloc(1, allocation_type);
+        Self::new_for_instance(
+            &mut { strategy },
+            options,
+            allocation_type,
+            0,
+            false,
+            None,
+            storage,
+        )
     }
 
+    /// `erts_alcu_start(allctr, init)` on the `Allctr_t` storage at `storage`.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_start), OTP-29.1.1.
     pub(crate) fn new_for_instance(
-        strategy: Strategy,
+        strategy: &mut Strategy,
         options: AllocUtilOptions,
         allocation_type: &'static str,
         instance_index: usize,
         thread_safe: bool,
         cpool: Option<&'static CarrierPool>,
+        storage: usize,
     ) -> Self {
-        let allctr = Arc::new(crate::raw::Allctr::new(
-            instance_index,
-            thread_safe,
-            options.sbct,
-            if strategy == Strategy::GoodFit {
-                gfalc_try_set_dyn_sbct
-            } else {
-                try_set_dyn_sbct
-            },
-            AllctrState::new(strategy, options, allocation_type, cpool),
-        ));
-        allctr.tail.init();
-        Arc::as_ptr(&allctr).expose_provenance();
-        Self {
+        // erts_aoffalc_start writes the orders FF_CHAOS resolved to back into `aoffinit`, so
+        // the instances started after this one run the same flavor.
+        *strategy = strategy.aoffalc_start(instance_index);
+        let strategy = *strategy;
+        let allctr = crate::raw::allctr_init_at(
+            storage,
+            crate::raw::Allctr::new(
+                instance_index,
+                thread_safe,
+                options.sbct,
+                if strategy == Strategy::GoodFit {
+                    gfalc_try_set_dyn_sbct
+                } else {
+                    try_set_dyn_sbct
+                },
+                &options,
+                AllctrState::new(strategy, options, allocation_type, cpool),
+            ),
+        );
+        let mut allocator = Self {
             allctr,
             access: AllctrAccess(()),
-        }
+        };
+        crate::ddq::init_dd_queue(&allctr.tail, &mut allocator.state_mut().ddq_head);
+        allocator
     }
 
     /// Hands the instance over as its `Allctr_t *` (`erts_alc_test` op `0xf03`).
     pub(crate) fn into_raw(self) -> usize {
-        std::sync::Arc::into_raw(self.allctr).expose_provenance()
+        std::ptr::from_ref(self.allctr).expose_provenance()
     }
 
-    /// Takes back an instance [`AllocUtil::into_raw`] handed over (`erts_alc_test` op `0xf04`).
+    /// The owner handle of the `Allctr_t *` at `owner`: an instance [`AllocUtil::into_raw`]
+    /// handed over (`erts_alc_test` op `0xf04`), or a `tspec->allctr[ix]` its user takes.
     pub(crate) fn from_raw(owner: usize) -> Self {
         Self {
-            allctr: crate::raw::allctr_from_raw(owner),
+            allctr: crate::raw::allctr(owner),
             access: AllctrAccess(()),
         }
-    }
-
-    pub(crate) fn dd_tail(&self) -> &DdTail {
-        &self.allctr.tail
     }
 
     pub(crate) fn state_mut(&mut self) -> &mut AllctrState {
@@ -1443,15 +1909,24 @@ impl AllocUtil {
         self.state_mut().initialize_main_carrier()
     }
 
-    // Port of erl_alloc_util.c (erts_alcu_start: mseg_opt.sched_spec), OTP-29.1.1.
-    pub(crate) fn set_mseg_scheduler_specific(&mut self, scheduler_specific: bool) {
-        self.state_mut().mseg_opt.scheduler_specific = scheduler_specific;
+    /// `allctr->t = init->tspec` and, for a thread-specific instance, `mseg_opt.sched_spec`.
+    // Port of erl_alloc_util.c (erts_alcu_start: t, mseg_opt.sched_spec), OTP-29.1.1.
+    pub(crate) fn set_tspec(&mut self, tspec: bool) {
+        let state = self.state_mut();
+        state.t = tspec;
+        state.mseg_opt.scheduler_specific = tspec;
     }
 
     /// Stop a standalone allocator on its owning thread.
     // Port of erl_alloc_util.c (erts_alcu_stop), OTP-29.1.1.
     pub fn stop(&mut self) {
         self.state_mut().stop();
+    }
+
+    /// `allctr->ramv`.
+    #[inline(always)]
+    pub(crate) fn ramv(&self) -> bool {
+        self.allctr.state().options.ramv
     }
 
     /// `allctr->atags`: `0` = off, `1` = `true`, `2` = `code`.
@@ -1499,64 +1974,6 @@ impl AllocUtil {
             visit,
         )
     }
-
-    #[inline]
-    pub(crate) fn alloc_blk(&mut self, size: usize) -> Result<usize, AllocError> {
-        self.state_mut().alloc_blk(size)
-    }
-
-    #[inline]
-    pub(crate) fn free_block(
-        &mut self,
-        allocation: Allocation,
-        busy: &mut Option<CarrierRef>,
-    ) -> Result<(), AllocError> {
-        self.state_mut().free_block(allocation, busy)
-    }
-
-    #[inline]
-    pub(crate) fn free_block_for_type(
-        &mut self,
-        allocation: Allocation,
-        allocation_type: crate::typed::ErtsAlcType,
-        busy: &mut Option<CarrierRef>,
-    ) -> Result<(), AllocError> {
-        self.state_mut()
-            .free_block_for_type(allocation, allocation_type, busy)
-    }
-
-    #[inline]
-    pub(crate) fn inc_free_calls(&mut self) {
-        self.state_mut().inc_free_calls();
-    }
-
-    #[inline]
-    pub(crate) fn dec_free_calls(&mut self) {
-        self.state_mut().dec_free_calls();
-    }
-
-    pub(crate) fn clear_busy_pool_carrier(&mut self, busy: Option<CarrierRef>) {
-        self.state_mut().clear_busy_pool_carrier(busy);
-    }
-
-    pub(crate) fn handle_homecoming(&mut self, carrier: usize) {
-        self.state_mut().handle_homecoming(carrier);
-    }
-
-    pub(crate) fn check_pending_dealloc_carrier(&mut self, status: Option<&mut DdStatus>) {
-        self.state_mut().check_pending_dealloc_carrier(status);
-    }
-
-    pub(crate) fn dealloc_block(
-        &mut self,
-        allocation: Allocation,
-        allocation_type: crate::typed::ErtsAlcType,
-        flags: u32,
-        fix: Option<&mut crate::instances::FixList>,
-    ) -> Result<bool, AllocError> {
-        self.state_mut()
-            .dealloc_block(allocation, allocation_type, flags, fix)
-    }
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_try_set_dyn_param, adjust_sbct), OTP-29.1.1.
@@ -1582,17 +1999,21 @@ impl AllctrState {
         crate::raw::Allctr::from_state(self)
     }
 
+    /// `allctr->ix`.
     #[inline(always)]
-    fn instance_index(&self) -> usize {
+    pub(crate) fn instance_index(&self) -> usize {
         crate::raw::allctr_delayed(self.owner_address()).0
     }
 
-    fn mbc_header_size(&self) -> usize {
-        if is_aoff(self.strategy) {
-            AOFF_MBC_HEADER
-        } else {
-            MBC_HEADER
-        }
+    /// `&allctr->dd.q.tail`, the enqueue side other threads share.
+    #[inline(always)]
+    pub(crate) fn dd_tail(&self) -> &'static DdTail {
+        crate::raw::allctr_delayed(self.owner_address()).1
+    }
+
+    #[inline(always)]
+    pub(crate) fn mbc_header_size(&self) -> usize {
+        self.mbc_header_size
     }
 
     fn new(
@@ -1616,7 +2037,11 @@ impl AllctrState {
             options.acfml = 0;
             options.cpool = None;
         }
+        // Port of erts_alcu_start, erl_alloc_util.c, OTP-29.1.1: `mseg_opt.abs_shrink_th` is
+        // capped so that the percent arithmetic on it cannot overflow.
+        options.asbcst = options.asbcst.min(usize::MAX / 100);
         Self {
+            ddq_head: DdHead::default(),
             // Port of erts_aoffalc_start, erl_ao_firstfit_alloc.c, OTP-29.1.1.
             get_free_block: if is_aoff(strategy) {
                 Self::aoff_get_free_block
@@ -1640,6 +2065,8 @@ impl AllctrState {
                 .iter()
                 .position(|&name| name == allocation_type)
                 .unwrap_or(ALLOCATOR_COUNT - 1),
+            // Port of erts_alcu_start, erl_alloc_util.c, OTP-29.1.1 (64-bit: no
+            // MBC_SZ_MAX_LIMIT cap).
             abandon: enabled,
             // Port of erts_alcu_start, erl_alloc_util.c, OTP-29.1.1: the invasive tests use
             // the test pool whether or not the pool is enabled for `test_alloc`.
@@ -1656,18 +2083,45 @@ impl AllctrState {
             mbc_list: CarrierList::default(),
             sbc_list: CarrierList::default(),
             main_carrier: 0,
+            // Port of erts_gfalc_start, erts_bfalc_start, erts_afalc_start, erts_aoffalc_start
+            // (`mbc_header_size`, `creating_mbc`, `destroying_mbc`) and erts_alcu_start
+            // (`UNIT_CEILING(mbc_header_size + ABLK_HDR_SZ) - ABLK_HDR_SZ`), OTP-29.1.1.
+            mbc_header_size: align_const(
+                if is_aoff(strategy) {
+                    AOFF_MBC_HEADER
+                } else {
+                    MBC_HEADER
+                } + BLOCK_HEADER,
+            ) - BLOCK_HEADER,
+            creating_mbc: match strategy {
+                Strategy::GoodFit => Some(update_last_aux_mbc),
+                Strategy::Aoff
+                | Strategy::AoffCbf
+                | Strategy::AoffCaobf
+                | Strategy::AgeffCaoff
+                | Strategy::AgeffCbf
+                | Strategy::AgeffCaobf => Some(aoff_creating_mbc),
+                Strategy::BestFit | Strategy::AddressOrderBestFit | Strategy::Afit => None,
+                Strategy::ChaosFf => unreachable!("erts_aoffalc_start resolves FF_CHAOS"),
+            },
+            // `aoff_destroying_mbc` is a DEBUG-build check only.
+            destroying_mbc: (strategy == Strategy::GoodFit)
+                .then_some(update_last_aux_mbc as MbcHook),
+            last_aux_mbc_start: 0,
+            last_aux_mbc_end: 0,
             free_root: Cell::new(0),
             aoff_carrier_root: Cell::new(0),
-            goodfit_heads: vec![0; 256],
-            goodfit_mask: [0; 4],
+            goodfit_heads: vec![0; NO_OF_BKTS],
+            bucket_mask: BucketMask::default(),
             goodfit_interval_d: goodfit_interval_d(options.sbct),
             afit_head: 0,
-            stats: AllocStats::default(),
-            class_stats: [ClassStats::default(); 2],
+            calls: AllocatorCallCounts::default(),
             mseg_opt: MsegOptions::default(),
             // Port of set_default_literal_alloc_opts and erts_alcu_start,
             // erl_alloc.c and erl_alloc_util.c, OTP-29.1.1.
             mseg_mmapper: (allocation_type == "literal_alloc").then(crate::mmap::literal_mapper),
+            t: false,
+            fix_shrink_scheduled: false,
         }
     }
 
@@ -1678,17 +2132,23 @@ impl AllctrState {
     pub(crate) fn initialize_main_carrier(&mut self) -> Result<(), AllocError> {
         if self.options.mmbcs != 0 {
             self.cpool_alloc_block();
-            let crr = self.add_mbc(0)?;
+            let crr = self.add_mbc(0, true)?;
             let first = crr.first_blk(self.mbc_header_size());
             self.link_free_in(crr, first, crr.load(first) & MBC_FBLK_SZ_MASK);
         }
         Ok(())
     }
 
-    /// `blocks[ix].curr.size` of the SBC (`sbc`) or MBC class.
+    /// `blocks[allctr->alloc_no].curr.size` of the SBC (`sbc`) or MBC class.
     #[inline(always)]
     fn blocks_size_current(&self, sbc: bool) -> usize {
-        self.class_stats[usize::from(sbc)].blocks_size.current
+        self.cstats(sbc).blocks_curr_size(self.alloc_ix)
+    }
+
+    /// `allctr->mbcs` (`sbc == false`) or `allctr->sbcs`.
+    #[inline(always)]
+    fn cstats(&self, sbc: bool) -> &'static CarriersStats {
+        crate::raw::allctr_cstats(self.owner_address(), sbc)
     }
 
     #[inline(always)]
@@ -1696,16 +2156,34 @@ impl AllctrState {
         crate::raw::allctr_sbct(self.owner_address())
     }
 
-    /// Bytes in allocated blocks: `mbcs.blocks` plus `sbcs.blocks` current size of `Allctr_t`
-    /// (erl_alloc_util.h `CarriersStats_t`).
-    #[inline(always)]
-    pub fn blocks_size(&self) -> usize {
-        self.blocks_size_current(false) + self.blocks_size_current(true)
+    /// [`Self::foreign_size`] of the instance's own allocator number.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_current_size), OTP-29.1.1.
+    #[inline]
+    pub fn current_size(&self) -> AllctrSize {
+        erts_alcu_foreign_size(self.owner_address(), self.alloc_ix)
     }
 
-    /// Number of allocated blocks, multiblock and single-block carriers together.
+    /// The allocator name the instance was started as.
+    #[inline]
+    pub(crate) fn allocation_type(&self) -> &'static str {
+        self.allocation_type
+    }
+
+    /// `allctr->alloc_no` as an index of [`crate::typed::ALLOCATOR_NAMES`].
+    #[inline(always)]
+    pub fn alloc_ix(&self) -> usize {
+        self.alloc_ix
+    }
+
+    /// Number of allocated blocks of every type, multiblock and single-block carriers together.
     pub fn block_count(&self) -> usize {
-        self.class_stats[0].blocks.current + self.class_stats[1].blocks.current
+        [false, true]
+            .into_iter()
+            .flat_map(|sbc| {
+                let cs = self.cstats(sbc);
+                (0..ALLOCATOR_COUNT).map(move |ix| cs.blocks_curr(ix).no)
+            })
+            .sum()
     }
 
     /// Allocates a payload of `size` bytes.
@@ -1729,7 +2207,7 @@ impl AllctrState {
 
     #[inline(always)]
     pub(crate) fn inc_alloc_calls(&mut self) {
-        inc_cc(&mut self.stats.alloc_calls);
+        inc_cc(&mut self.calls.alloc);
     }
 
     /// Allocates a block from its carrier after the logical allocation has been counted.
@@ -1831,7 +2309,7 @@ impl AllctrState {
                 Ok((blk, self.fblk_to_mbc(blk)))
             };
         }
-        let crr = self.add_mbc(block_size)?;
+        let crr = self.add_mbc(block_size, false)?;
         Ok((crr.first_blk(self.mbc_header_size()), crr))
     }
 
@@ -1848,13 +2326,13 @@ impl AllctrState {
     // Port of erl_alloc_util.c (do_erts_alcu_free, handle_delayed_dealloc,
     // handle_delayed_fix_dealloc, dealloc_block), OTP-29.1.1.
     #[inline(always)]
-    fn inc_free_calls(&mut self) {
-        inc_cc(&mut self.stats.free_calls);
+    pub(crate) fn inc_free_calls(&mut self) {
+        inc_cc(&mut self.calls.free);
     }
 
     #[inline(always)]
-    fn dec_free_calls(&mut self) {
-        dec_cc(&mut self.stats.free_calls);
+    pub(crate) fn dec_free_calls(&mut self) {
+        dec_cc(&mut self.calls.free);
     }
 
     /// [`AllocUtil::free`] for a block whose carrier the caller may have claimed with BUSY
@@ -1908,18 +2386,24 @@ impl AllctrState {
         let crr = self.crr(ablk_to_mbc(blk, header));
         debug_assert!(blk >= crr.start() + self.mbc_header_size() && crr.holds(blk));
         let busy_carrier = busy.is_some();
-        self.stat_cpool_mbc_blk_free(crr, busy_carrier, size);
+        self.stat_cpool_mbc_blk_free(crr, free_alloc_ix, busy_carrier, size);
         self.mbc_free(crr, blk, free_alloc_ix, busy_carrier.then_some(busy))
     }
 
     /// Port of stat_cpool_mbc_blk_free, erl_alloc_util.c, OTP-29.1.1: a block of a BUSY pooled
     /// carrier leaves the pool statistics of its origin, any other the instance's.
     #[inline(always)]
-    fn stat_cpool_mbc_blk_free(&mut self, crr: CarrierRef, busy: bool, size: usize) {
+    fn stat_cpool_mbc_blk_free(
+        &mut self,
+        crr: CarrierRef,
+        alloc_ix: usize,
+        busy: bool,
+        size: usize,
+    ) {
         if !busy {
-            self.block_removed(false, size);
+            self.stat_blk_free_1(false, alloc_ix, 1, size);
         } else {
-            self.cpool_blk_free(crr, size);
+            self.cpool_blk_free(crr, alloc_ix, size);
         }
     }
 
@@ -2649,7 +3133,7 @@ impl AllctrState {
                     .advise_range(
                         discard_start - base,
                         discard_end - discard_start,
-                        libc::MADV_FREE,
+                        ERTS_MADVISE_DISCARD_ADVICE.load(Ordering::Relaxed),
                     )
                     .map_err(AllocError::mapped)?;
             }
@@ -2662,22 +3146,11 @@ impl AllctrState {
     fn stat_mbc_cpool_fetch(&mut self, crr: CarrierRef) {
         let size = crr.size();
         let mseg = crr.is_mseg();
-        self.stats.carriers += 1;
-        self.stats.carriers_size += size;
         self.carrier_added(false, mseg, size);
-        if mseg {
-            self.stats.mseg_carriers += 1;
-            self.stats.mseg_carriers_size += size;
-        } else {
-            self.stats.sys_alloc_carriers += 1;
-            self.stats.sys_alloc_carriers_size += size;
+        for ix in 0..ALLOCATOR_COUNT {
+            let (blocks, blocks_size) = crr.blocks_stat_ix(ix);
+            self.stat_blk_alloc_1(false, ix, blocks, blocks_size);
         }
-        let (blocks, blocks_size) = crr.blocks_stat();
-        let class = &mut self.class_stats[0];
-        class.blocks.current += blocks;
-        Self::update_series(&mut class.blocks);
-        self.set_blocks_size(false, self.blocks_size_current(false) + blocks_size);
-        self.update_carrier_peak();
     }
 
     /// Port of STAT_MBC_FREE with unlink_carrier and remove_mbc, the non-pooled half of
@@ -2689,15 +3162,6 @@ impl AllctrState {
         }
         self.unlink_carrier(false, crr);
         self.carrier_removed(false, mseg, size);
-        self.stats.carriers -= 1;
-        self.stats.carriers_size -= size;
-        if mseg {
-            self.stats.mseg_carriers -= 1;
-            self.stats.mseg_carriers_size -= size;
-        } else {
-            self.stats.sys_alloc_carriers -= 1;
-            self.stats.sys_alloc_carriers_size -= size;
-        }
     }
 
     /// Resizes a block in the branch order of `do_erts_alcu_realloc`, then returns the resized
@@ -2709,7 +3173,7 @@ impl AllctrState {
         size: usize,
         busy: &mut Option<CarrierRef>,
     ) -> Result<Allocation, AllocError> {
-        inc_cc(&mut self.stats.realloc_calls);
+        inc_cc(&mut self.calls.realloc);
         let blk = allocation.id as usize;
         let header = WordView::new(blk as *mut u64, 1)
             .read_word(0)
@@ -2813,7 +3277,7 @@ impl AllctrState {
             size.min(old_block_size - BLOCK_HEADER),
         );
         let busy_carrier = busy.is_some();
-        self.stat_cpool_mbc_blk_free(crr, busy_carrier, old_block_size);
+        self.stat_cpool_mbc_blk_free(crr, self.alloc_ix, busy_carrier, old_block_size);
         self.mbc_free(crr, blk, self.alloc_ix, busy_carrier.then_some(busy))?;
         Ok(Allocation {
             id: new_blk as u64,
@@ -2850,7 +3314,7 @@ impl AllctrState {
                 new_blk,
                 size.min(old_block_size - BLOCK_HEADER),
             );
-            self.stat_cpool_mbc_blk_free(crr, true, old_block_size);
+            self.stat_cpool_mbc_blk_free(crr, self.alloc_ix, true, old_block_size);
             self.mbc_free(crr, blk, self.alloc_ix, Some(busy))?;
             return Ok(new_blk);
         }
@@ -3128,49 +3592,49 @@ impl AllctrState {
         Ok(previous)
     }
 
-    /// Reads current and peak allocator counters.
-    pub fn stats(&self) -> AllocStats {
-        self.stats
+    /// The options of this instance as `system_info(allocator)` reports them.
+    // Port of erts/emulator/beam/erl_alloc_util.c (info_options), OTP-29.1.1.
+    pub fn info_options(&self) -> AlcuInfoOptions {
+        let opts = &self.options;
+        let allctr = crate::raw::allctr(self.owner_address());
+        AlcuInfoOptions {
+            t: self.t,
+            ramv: opts.ramv,
+            atags: opts.atags != 0,
+            sbct: self.sbct(),
+            asbcst: opts.asbcst,
+            rsbcst: opts.rsbcst,
+            rsbcmt: opts.rsbcmt,
+            rmbcmt: opts.rmbcmt,
+            mmbcs: opts.mmbcs,
+            mmsbc: opts.mmsbc,
+            mmmbc: opts.mmmbc,
+            lmbcs: allctr.largest_mbc_size,
+            smbcs: allctr.smallest_mbc_size,
+            mbcgs: allctr.mbc_growth_stages,
+            acul: opts.acul,
+            acful: opts.acful,
+            acnl: opts.acnl,
+            acfml: opts.acfml,
+            cp: opts.cpool,
+            strategy: self.strategy,
+            mbsd: (self.strategy == Strategy::GoodFit).then_some(opts.max_bucket_search),
+        }
     }
 
-    /// Returns current MBC/SBC state and per-instance call counters.
-    pub fn info(&self) -> AllocatorInfo {
-        let mut mbcs = AllocatorClassInfo::default();
-        let mut sbcs = AllocatorClassInfo::default();
-        for crr in self.all_carriers() {
-            let class = if crr.is_sbc() { &mut sbcs } else { &mut mbcs };
-            class.carriers += 1;
-            class.carriers_size += crr.size();
-            if crr.is_mseg() {
-                class.mseg_alloc_carriers += 1;
-                class.mseg_alloc_carriers_size += crr.size();
-            } else {
-                class.sys_alloc_carriers += 1;
-                class.sys_alloc_carriers_size += crr.size();
-            }
-        }
-        for (info, stats, sbc) in [
-            (&mut mbcs, self.class_stats[0], false),
-            (&mut sbcs, self.class_stats[1], true),
-        ] {
-            info.blocks = stats.blocks.current;
-            info.blocks_size = self.blocks_size_current(sbc);
-            info.blocks_max = stats.blocks.max;
-            info.blocks_size_max = stats.blocks_size.max;
-            info.blocks_max_ever = stats.blocks.max_ever;
-            info.blocks_size_max_ever = stats.blocks_size.max_ever;
-            info.carriers_max = stats.carriers.max;
-            info.carriers_size_max = stats.carriers_size.max;
-            info.carriers_max_ever = stats.carriers.max_ever;
-            info.carriers_size_max_ever = stats.carriers_size.max_ever;
-            info.mseg_alloc_carriers_max = stats.mseg_carriers.max;
-            info.mseg_alloc_carriers_size_max = stats.mseg_carriers_size.max;
-            info.mseg_alloc_carriers_max_ever = stats.mseg_carriers.max_ever;
-            info.mseg_alloc_carriers_size_max_ever = stats.mseg_carriers_size.max_ever;
-            info.sys_alloc_carriers_max = stats.sys_carriers.max;
-            info.sys_alloc_carriers_size_max = stats.sys_carriers_size.max;
-            info.sys_alloc_carriers_max_ever = stats.sys_carriers.max_ever;
-            info.sys_alloc_carriers_size_max_ever = stats.sys_carriers_size.max_ever;
+    /// Returns current MBC/SBC state and per-instance call counters. `begin_max_period`
+    /// starts a new `max` period once they are read, as a `system_info({allocator, A})` reply
+    /// does.
+    pub fn info(&self, begin_max_period: bool) -> AllocatorInfo {
+        // Port of erts_alcu_info (erl_alloc_util.c), OTP-29.1.1: update_max_ever_values, then
+        // info_carriers on each class, then reset_max_values when a max period begins.
+        let (mbc_stats, sbc_stats) = (self.cstats(false), self.cstats(true));
+        mbc_stats.update_max_ever_values();
+        sbc_stats.update_max_ever_values();
+        let (mbcs, sbcs) = (mbc_stats.info(), sbc_stats.info());
+        if begin_max_period {
+            mbc_stats.reset_max_values();
+            sbc_stats.reset_max_values();
         }
         AllocatorInfo {
             instance: self.instance_index(),
@@ -3186,29 +3650,22 @@ impl AllctrState {
             ),
             allocation_type: self.allocation_type,
             strategy: self.strategy,
-            options: AllocUtilOptions {
-                sbct: self.sbct(),
-                ..self.options
-            },
+            options: self.info_options(),
             mbcs,
             sbcs,
-            calls: self.stats,
-            call_counts: AllocatorCallCounts {
-                alloc: self.stats.alloc_calls,
-                free: self.stats.free_calls,
-                realloc: self.stats.realloc_calls,
-                mseg_alloc: self.stats.mseg_alloc_calls,
-                mseg_dealloc: self.stats.mseg_dealloc_calls,
-                mseg_realloc: self.stats.mseg_realloc_calls,
-                sys_alloc: self.stats.sys_alloc_calls,
-                sys_free: self.stats.sys_free_calls,
-                sys_realloc: self.stats.sys_realloc_calls,
-            },
+            calls: self.calls,
             // Port of info_cpool, erl_alloc_util.c, OTP-29.1.1: only an instance with the pool
             // enabled reports it, with its own statistics and call counters.
             mbcs_pool: self.cpool_enabled().then(|| {
-                let (carriers, carriers_size, blocks, blocks_size) =
-                    crate::raw::allctr_cpool_stat(self.owner_address()).read_stat();
+                let stat = crate::raw::allctr_cpool_stat(self.owner_address());
+                let (carriers, carriers_size, _, _) = stat.read_stat(self.alloc_ix);
+                let mut blocks = [0; ALLOCATOR_COUNT];
+                let mut blocks_size = [0; ALLOCATOR_COUNT];
+                for ix in 0..ALLOCATOR_COUNT {
+                    let (_, _, nob, bsz) = stat.read_stat(ix);
+                    blocks[ix] = nob;
+                    blocks_size[ix] = bsz;
+                }
                 CarrierPoolStats {
                     carriers,
                     carriers_size,
@@ -3328,20 +3785,23 @@ impl AllctrState {
             }
             if !sbc
                 && (carrier_bytes != c.blocks_size()
-                    || (carrier_blocks, carrier_bytes) != c.blocks_stat())
+                    || (0..ALLOCATOR_COUNT)
+                        .map(|ix| c.blocks_stat_ix(ix))
+                        .fold((0, 0), |(n, b), (cn, cb)| (n + cn, b + cb))
+                        != (carrier_blocks, carrier_bytes))
             {
                 return Err(AllocError::Corrupt);
             }
         }
-        if self.abandon_limit
-            != percent_limit(self.class_stats[0].carriers_size.current, self.options.acul)
-        {
+        if self.abandon_limit != percent_limit(self.cstats(false).curr().size, self.options.acul) {
             return Err(AllocError::Corrupt);
         }
         if free != self.tree_free_blocks()?
             || (0..2).any(|class| {
-                count[class] != self.class_stats[class].blocks.current
-                    || bytes[class] != self.blocks_size_current(class == 1)
+                let cs = self.cstats(class == 1);
+                let curr = (0..ALLOCATOR_COUNT).map(|ix| cs.blocks_curr(ix));
+                count[class] != curr.clone().map(|b| b.no).sum::<usize>()
+                    || bytes[class] != curr.map(|b| b.size).sum::<usize>()
             })
         {
             return Err(AllocError::Corrupt);
@@ -3402,7 +3862,8 @@ impl AllctrState {
         }
         let node_carrier = self.is_aoff_carrier_node(node);
         let has_tree_flag = self.node_word(node, TREE_FLAGS_WORD)? as u32 & TREE_NODE as u32 != 0;
-        let expected_tree_flag = self.strategy == Strategy::AoffCbf && !carrier_tree;
+        let blk_flavor = self.strategy.blk_flavor();
+        let expected_tree_flag = blk_flavor == Strategy::AoffCbf && !carrier_tree;
         if node_carrier != carrier_tree
             || self.node_word(node, TREE_PARENT_WORD)? != parent
             || has_tree_flag != expected_tree_flag
@@ -3410,9 +3871,12 @@ impl AllctrState {
             return Err(AllocError::Corrupt);
         }
         let size = self.tree_node_size(node)?;
-        let key = if carrier_tree || self.strategy == Strategy::Aoff {
+        // cmp_blocks: an FF_AGEFF carrier tree is ordered by birth time, then address.
+        let key = if carrier_tree && self.strategy.is_ageff() {
+            (self.node_word(node, BF_NEXT_WORD)?, node)
+        } else if carrier_tree || blk_flavor == Strategy::Aoff {
             (0, node)
-        } else if self.strategy == Strategy::AoffCbf {
+        } else if blk_flavor == Strategy::AoffCbf {
             (size, 0)
         } else {
             (size, node)
@@ -3457,7 +3921,7 @@ impl AllctrState {
         let region = carrier_region(crr);
         let (resized, (new_base, new_carrier_size)) = if let Some(mapper) = self.mseg_mmapper {
             // Port of erts_alcu_mmapper_mseg_realloc, erl_alloc_util.c, OTP-29.1.1.
-            inc_cc(&mut self.stats.mseg_realloc_calls);
+            inc_cc(&mut self.calls.mseg_realloc);
             let mut region = region;
             let resized = mapper
                 .resize(&mut region, requested_size, false)
@@ -3468,7 +3932,7 @@ impl AllctrState {
             }
             (resized, parts)
         } else if is_mseg {
-            inc_cc(&mut self.stats.mseg_realloc_calls);
+            inc_cc(&mut self.calls.mseg_realloc);
             let mut segment = Segment::from_region(region, SegmentFlags::PageAligned);
             let mseg_size = align_to_unit(requested_size, SACRR_UNIT_SZ.max(page_size()))?;
             let resized = with_mseg_opt(self.mseg_opt, |ma| {
@@ -3490,7 +3954,7 @@ impl AllctrState {
             }
             (resized, parts)
         } else {
-            inc_cc(&mut self.stats.sys_realloc_calls);
+            inc_cc(&mut self.calls.sys_realloc);
             let mut region = region;
             let resized = region
                 .resize_preserving(requested_size, page_size())
@@ -3508,17 +3972,8 @@ impl AllctrState {
         self.relink_resized_carrier(true, old_base, old_prev, old_next, new_crr);
         let new_offset = new_base + SBC_HEADER;
         self.block_resized(true, old_block_size, new_block_size);
-        self.stats.carriers_size = self.stats.carriers_size - old_carrier_size + new_carrier_size;
         self.carrier_resized(true, is_mseg, old_carrier_size, new_carrier_size);
-        if is_mseg {
-            self.stats.mseg_carriers_size =
-                self.stats.mseg_carriers_size - old_carrier_size + new_carrier_size;
-        } else {
-            self.stats.sys_alloc_carriers_size =
-                self.stats.sys_alloc_carriers_size - old_carrier_size + new_carrier_size;
-        }
         new_crr.store(new_offset, new_block_size | SBC_BLK_HDR_FLG);
-        self.update_carrier_peak();
         Ok(new_offset)
     }
 
@@ -3533,36 +3988,13 @@ impl AllctrState {
     ) -> Result<usize, AllocError> {
         let (old_mseg, old_carrier_size) = (old_crr.is_mseg(), old_crr.size());
         self.carrier_removed(true, old_mseg, old_carrier_size);
-        self.stats.carriers -= 1;
-        self.stats.carriers_size -= old_carrier_size;
-        if old_mseg {
-            self.stats.mseg_carriers -= 1;
-            self.stats.mseg_carriers_size -= old_carrier_size;
-        } else {
-            self.stats.sys_alloc_carriers -= 1;
-            self.stats.sys_alloc_carriers_size -= old_carrier_size;
-        }
 
-        let replacement = self.add_sbc_with_allocation(
-            new_block_size,
-            !force_sys_alloc,
-            force_sys_alloc,
-            !force_sys_alloc,
-        );
+        let replacement =
+            self.add_sbc_with_allocation(new_block_size, force_sys_alloc, !force_sys_alloc);
         let new_blk = match replacement {
             Ok(new_blk) => new_blk,
             Err(error) => {
                 self.carrier_added(true, old_mseg, old_carrier_size);
-                self.stats.carriers += 1;
-                self.stats.carriers_size += old_carrier_size;
-                if old_mseg {
-                    self.stats.mseg_carriers += 1;
-                    self.stats.mseg_carriers_size += old_carrier_size;
-                } else {
-                    self.stats.sys_alloc_carriers += 1;
-                    self.stats.sys_alloc_carriers_size += old_carrier_size;
-                }
-                self.update_carrier_peak();
                 return Err(error);
             }
         };
@@ -3576,14 +4008,12 @@ impl AllctrState {
         );
         self.block_resized(true, old_block_size, new_block_size);
         self.unlink_and_release_carrier(old_crr);
-        self.update_carrier_peak();
         Ok(new_blk)
     }
 
     /// Port of create_carrier's SBC branch, erl_alloc_util.c, OTP-29.1.1.
     fn add_sbc(&mut self, size: usize) -> Result<usize, AllocError> {
-        let may_use_mseg = self.stats.mseg_carriers < self.options.mmsbc;
-        self.add_sbc_with_allocation(size, may_use_mseg, false, false)
+        self.add_sbc_with_allocation(size, false, false)
     }
 
     /// Creates an SBC carrier with create_carrier's force-source flags.
@@ -3591,19 +4021,13 @@ impl AllctrState {
     fn add_sbc_with_allocation(
         &mut self,
         size: usize,
-        may_use_mseg: bool,
         force_sys_alloc: bool,
         force_mseg_alloc: bool,
     ) -> Result<usize, AllocError> {
         let total = align_up(SBC_HEADER + size)?;
         self.cpool_alloc_block();
-        let (memory, mseg) = self.allocate_carrier(
-            total,
-            may_use_mseg,
-            SegmentFlags::PageAligned,
-            force_sys_alloc,
-            force_mseg_alloc,
-        )?;
+        let (memory, mseg) =
+            self.allocate_carrier(true, total, total, false, force_sys_alloc, force_mseg_alloc)?;
         let (base, total) = memory.into_raw_parts();
         let flags = SBC | if mseg { MSEG_CARRIER } else { 0 };
         let crr = set_carrier_hdr(base, total, flags, self.owner_address());
@@ -3611,54 +4035,48 @@ impl AllctrState {
         // Port of SET_SBC_BLK_HDR, erl_alloc_util.c, OTP-29.1.1.
         crr.store(start, size | SBC_BLK_HDR_FLG);
         self.link_carrier(true, crr);
-        self.stats.carriers += 1;
-        self.stats.carriers_size += total;
         self.carrier_added(true, mseg, total);
-        if mseg {
-            self.stats.mseg_carriers += 1;
-            self.stats.mseg_carriers_size += total;
-        } else {
-            self.stats.sys_alloc_carriers += 1;
-            self.stats.sys_alloc_carriers_size += total;
-        }
-        self.update_carrier_peak();
         Ok(start)
     }
 
-    /// Port of create_carrier's MBC branch, erl_alloc_util.c, OTP-29.1.1: the carrier header,
-    /// `link_carrier(&allctr->mbc_list)`, `creating_mbc` and the one free block.
-    fn add_mbc(&mut self, needed: usize) -> Result<CarrierRef, AllocError> {
-        let mbc_count = self.class_stats[0].carriers.current;
-        let is_main = mbc_count == 0;
-        let mut size = if is_main {
-            self.options.mmbcs.max(self.mbc_header_size() + needed)
+    /// The size of the next multiblock carrier: it grows from `smallest_mbc_size` to
+    /// `largest_mbc_size` over `mbc_growth_stages` carriers, the main carrier not counted.
+    // Port of erts/emulator/beam/erl_alloc_util.c (get_next_mbc_size), OTP-29.1.1.
+    fn get_next_mbc_size(&self) -> usize {
+        let allctr = crate::raw::allctr(self.owner_address());
+        let cs = self.cstats(false).curr().no - usize::from(self.main_carrier != 0);
+        let size = if cs >= allctr.mbc_growth_stages {
+            allctr.largest_mbc_size
         } else {
-            let completed_stages = mbc_count - 1;
-            if completed_stages >= self.options.mbcgs {
-                self.options.lmbcs
-            } else {
-                self.options.smbcs.saturating_add(
-                    self.options
-                        .lmbcs
-                        .saturating_sub(self.options.smbcs)
-                        .saturating_mul(completed_stages)
-                        / self.options.mbcgs.max(1),
-                )
-            }
-            .max(self.mbc_header_size() + needed)
+            cs * (allctr.largest_mbc_size - allctr.smallest_mbc_size) / allctr.mbc_growth_stages
+                + allctr.smallest_mbc_size
         };
-        size = size.max(self.mbc_header_size() + needed);
-        size = align_up(size)?;
-        if size > MBC_SZ_MAX_LIMIT {
+        size.max(MIN_MBC_SZ)
+    }
+
+    /// Port of create_carrier's MBC branch, erl_alloc_util.c, OTP-29.1.1: the carrier header,
+    /// `link_carrier(&allctr->mbc_list)`, `creating_mbc` and the one free block. `is_main` is
+    /// `CFLG_MAIN_CARRIER`, which only `erts_alcu_start` passes: the carrier is
+    /// `main_carrier_size` raised to `min_mbc_size`.
+    fn add_mbc(&mut self, needed: usize, is_main: bool) -> Result<CarrierRef, AllocError> {
+        // Port of create_carrier, erl_alloc_util.c, OTP-29.1.1: the main carrier is
+        // `main_carrier_size` raised to `min_mbc_size` on either source
+        // (`CFLG_FORCE_SYS_ALLOC|CFLG_FORCE_SIZE`); another carrier is `get_next_mbc_size` from
+        // mseg and `MAX(MBC_HEADER_SIZE + blk_sz, smallest_mbc_size)` from sys_alloc.
+        let blk = align_up(self.mbc_header_size() + needed)?;
+        let (mseg_size, bcrr_sz) = if is_main {
+            debug_assert_eq!(self.main_carrier, 0);
+            let size = align_up(self.options.mmbcs.max(MIN_MBC_SZ))?;
+            (size, size)
+        } else {
+            let smallest = crate::raw::allctr(self.owner_address()).smallest_mbc_size;
+            (self.get_next_mbc_size().max(blk), blk.max(smallest))
+        };
+        if mseg_size > MBC_SZ_MAX_LIMIT {
             return Err(AllocError::Overflow);
         }
-        let (memory, mseg) = self.allocate_carrier(
-            size,
-            !is_main && self.stats.mseg_carriers < self.options.mmmbc,
-            SegmentFlags::PowerOfTwo,
-            false,
-            false,
-        )?;
+        let (memory, mseg) =
+            self.allocate_carrier(false, mseg_size, bcrr_sz, is_main, is_main, false)?;
         if memory.len() > MBC_SZ_MAX_LIMIT {
             return Err(AllocError::Overflow);
         }
@@ -3679,20 +4097,10 @@ impl AllctrState {
         }
         self.cpool_init_carrier_data(crr);
         self.link_carrier(false, crr);
-        if is_aoff(self.strategy) {
-            self.aoff_creating_mbc(crr);
+        if let Some(creating_mbc) = self.creating_mbc {
+            creating_mbc(self.owner_address(), crr.start());
         }
-        self.stats.carriers += 1;
-        self.stats.carriers_size += size;
         self.carrier_added(false, mseg, size);
-        if mseg {
-            self.stats.mseg_carriers += 1;
-            self.stats.mseg_carriers_size += size;
-        } else {
-            self.stats.sys_alloc_carriers += 1;
-            self.stats.sys_alloc_carriers_size += size;
-        }
-        self.update_carrier_peak();
         Ok(crr)
     }
 
@@ -3719,10 +4127,13 @@ impl AllctrState {
 
     /// Port of dealloc_mbc / dealloc_carrier, erl_alloc_util.c, OTP-29.1.1.
     fn dealloc_mbc(&mut self, crr: CarrierRef) {
+        if let Some(destroying_mbc) = self.destroying_mbc {
+            destroying_mbc(self.owner_address(), crr.start());
+        }
         if crr.is_mseg() {
-            inc_cc(&mut self.stats.mseg_dealloc_calls);
+            inc_cc(&mut self.calls.mseg_dealloc);
         } else {
-            inc_cc(&mut self.stats.sys_free_calls);
+            inc_cc(&mut self.calls.sys_free);
         }
         self.release_carrier(crr);
     }
@@ -3783,47 +4194,91 @@ impl AllctrState {
         }
     }
 
+    /// The memory of a new carrier and whether it came from mseg: `mseg_size` bytes from mseg,
+    /// or `bcrr_sz` rounded up to `sys_alloc_carrier_size` (to the unit when `force_size`) from
+    /// sys_alloc, in create_carrier's order with its fallback between the two.
+    // Port of erts/emulator/beam/erl_alloc_util.c (create_carrier: try_mseg, try_sys_alloc),
+    // OTP-29.1.1.
     fn allocate_carrier(
         &mut self,
-        size: usize,
-        may_use_mseg: bool,
-        mseg_flags: SegmentFlags,
-        force_sys_alloc: bool,
-        force_mseg_alloc: bool,
+        sbc: bool,
+        mseg_size: usize,
+        bcrr_sz: usize,
+        force_size: bool,
+        mut force_sys_alloc: bool,
+        mut force_mseg_alloc: bool,
     ) -> Result<(CarrierMemory, bool), AllocError> {
+        let mseg_flags = if sbc {
+            SegmentFlags::PageAligned
+        } else {
+            SegmentFlags::PowerOfTwo
+        };
         if let Some(mapper) = self.mseg_mmapper {
             // Port of erts_alcu_mmapper_mseg_alloc, erl_alloc_util.c, OTP-29.1.1.
-            inc_cc(&mut self.stats.mseg_alloc_calls);
+            inc_cc(&mut self.calls.mseg_alloc);
             return mapper
-                .map(size, mseg_flags == SegmentFlags::PowerOfTwo, true)
+                .map(mseg_size, mseg_flags == SegmentFlags::PowerOfTwo, true)
                 .map(|region| (CarrierMemory::Mapped(region), true))
                 .map_err(AllocError::mapped);
         }
-        debug_assert!(!(force_sys_alloc && force_mseg_alloc));
-        if force_mseg_alloc || (may_use_mseg && !force_sys_alloc) {
-            inc_cc(&mut self.stats.mseg_alloc_calls);
-            if let Ok(segment) = with_mseg_opt(self.mseg_opt, |ma| ma.alloc(size, mseg_flags)) {
-                return Ok((CarrierMemory::Segmented(segment), true));
-            }
-            if force_mseg_alloc {
-                return Err(AllocError::NoSpace);
-            }
+        if !ALLOW_SYS_ALLOC_CARRIERS.load(Ordering::Relaxed) {
+            force_mseg_alloc = true;
+            force_sys_alloc = false;
         }
-        inc_cc(&mut self.stats.sys_alloc_calls);
-        let mapped = if mseg_flags == SegmentFlags::PowerOfTwo {
-            RawRegion::map_aligned(size, SACRR_UNIT_SZ.max(page_size()))
-        } else {
-            RawRegion::map(size)
-        };
-        match mapped {
-            Ok(region) => Ok((CarrierMemory::Mapped(region), false)),
-            Err(sys_error) if !force_sys_alloc && !force_mseg_alloc && !may_use_mseg => {
-                inc_cc(&mut self.stats.mseg_alloc_calls);
-                with_mseg_opt(self.mseg_opt, |ma| ma.alloc(size, mseg_flags))
-                    .map(|segment| (CarrierMemory::Segmented(segment), true))
-                    .map_err(|_| AllocError::mapped(sys_error))
+        debug_assert!(!(force_sys_alloc && force_mseg_alloc));
+        let cs = self.cstats(sbc);
+        let mut try_mseg = !force_sys_alloc
+            && (force_mseg_alloc
+                || (cs.carriers[ERTS_CRR_ALLOC_MSEG].no.get()
+                    < if sbc {
+                        self.options.mmsbc
+                    } else {
+                        self.options.mmmbc
+                    }
+                    && crate::mseg::erts_mseg_no(self.mseg_opt)
+                        < MAX_MSEG_CARRIERS.load(Ordering::Relaxed)));
+        let (mut tried_mseg, mut tried_sys) = (false, false);
+        loop {
+            if try_mseg {
+                inc_cc(&mut self.calls.mseg_alloc);
+                if let Ok(segment) =
+                    with_mseg_opt(self.mseg_opt, |ma| ma.alloc(mseg_size, mseg_flags))
+                {
+                    return Ok((CarrierMemory::Segmented(segment), true));
+                }
+                tried_mseg = true;
+                if tried_sys || force_mseg_alloc {
+                    return Err(AllocError::NoSpace);
+                }
             }
-            Err(error) => Err(AllocError::mapped(error)),
+            let unit = align_up(bcrr_sz)?;
+            let crr_sz = if force_size {
+                unit
+            } else {
+                sys_alloc_carrier_ceiling(bcrr_sz)?
+            };
+            let map = |size| {
+                if sbc {
+                    RawRegion::map(size)
+                } else {
+                    RawRegion::map_aligned(size, SACRR_UNIT_SZ.max(page_size()))
+                }
+            };
+            inc_cc(&mut self.calls.sys_alloc);
+            let mut mapped = map(crr_sz);
+            if mapped.is_err() && crr_sz > unit {
+                mapped = map(unit);
+            }
+            match mapped {
+                Ok(region) => return Ok((CarrierMemory::Mapped(region), false)),
+                Err(error) => {
+                    tried_sys = true;
+                    if tried_mseg || force_sys_alloc {
+                        return Err(AllocError::mapped(error));
+                    }
+                    try_mseg = true;
+                }
+            }
         }
     }
     /// Writes a block header of carrier `crr` (encoding the superaligned carrier offset for
@@ -4024,7 +4479,13 @@ impl AllctrState {
         let blk_order = aoff_blk_order(self.strategy);
         crr.store(crr.start() + AOFF_BLK_ORDER_WORD * WORD, blk_order);
         crr.aoff_root().set(0);
-        self.insert_tree_node::<true>(&self.aoff_carrier_root, node, 0, true, false);
+        // The birth time is set whatever the carrier order: the carrier may migrate to an
+        // instance that orders by it.
+        let bt = get_birth_time();
+        self.tn::<true>(node).set_next(bt);
+        self.tn::<true>(crr.pooled_node()).set_next(bt);
+        let ageff = self.strategy.is_ageff();
+        self.insert_tree_node::<true>(&self.aoff_carrier_root, node, 0, true, ageff, false);
     }
 
     /// `allctr->add_mbc(allctr, crr)`: set only by the aoff strategies (the others leave it
@@ -4056,7 +4517,8 @@ impl AllctrState {
                 root => self.tn::<true>(root).max(),
             }
         );
-        self.insert_tree_node::<true>(&self.aoff_carrier_root, node, size, true, false);
+        let ageff = self.strategy.is_ageff();
+        self.insert_tree_node::<true>(&self.aoff_carrier_root, node, size, true, ageff, false);
     }
 
     /// Port of aoff_remove_mbc, erl_ao_firstfit_alloc.c, OTP-29.1.1: only the carrier node
@@ -4164,15 +4626,15 @@ impl AllctrState {
     /// Port of aoff_link_free_block, erl_ao_firstfit_alloc.c, OTP-29.1.1.
     fn aoff_link_free_block(&mut self, crr: CarrierRef, node: usize, size: usize) {
         let order = crr.load(crr.start() + AOFF_BLK_ORDER_WORD * WORD);
-        self.insert_tree_node::<true>(crr.aoff_root(), node, size, order == 1, order == 3);
+        self.insert_tree_node::<true>(crr.aoff_root(), node, size, order == 1, false, order == 3);
         self.aoff_raise_carrier_max(crr, size);
     }
 
     fn link_non_aoff_free_block(&mut self, _crr: CarrierRef, node: usize, size: usize) {
         if self.strategy == Strategy::GoodFit {
             let bucket = goodfit_bucket(size, self.goodfit_interval_d);
+            self.bucket_mask.set(bucket);
             self.list_push_front(FreeListId::Bucket(bucket), node);
-            self.goodfit_mask[bucket / 64] |= 1 << (bucket % 64);
             return;
         }
         if self.strategy == Strategy::Afit {
@@ -4189,6 +4651,7 @@ impl AllctrState {
             node,
             size,
             false,
+            false,
             self.strategy == Strategy::BestFit,
         );
     }
@@ -4203,6 +4666,7 @@ impl AllctrState {
         node: usize,
         size: usize,
         by_address: bool,
+        ageff: bool,
         bestfit: bool,
     ) {
         let blk = self.tn::<A>(node);
@@ -4235,7 +4699,10 @@ impl AllctrState {
                     x.set_next(node);
                     return;
                 }
-                let go_left = if by_address {
+                let go_left = if ageff {
+                    // cmp_blocks (FF_AGEFF): birth time in `u.birth_time`, then address.
+                    (blk.next() as i64, node) < (x.next() as i64, x.key())
+                } else if by_address {
                     node < x.key()
                 } else {
                     (size, node) < (x_size, x.key())
@@ -4263,21 +4730,61 @@ impl AllctrState {
         }
     }
 
-    /// First non-empty goodfit bucket at or above `from`, via `bucket_mask` like erl_goodfit_alloc.c.
-    #[inline]
-    fn next_goodfit_bucket(&self, from: usize) -> Option<usize> {
-        let mut word = from / 64;
-        if word >= self.goodfit_mask.len() {
-            return None;
+    /// `search_bucket`: the best block of bucket `ix` for `size` among the first
+    /// `max_blk_search`, the ones in the last auxiliary carrier taken last; 0 if none fits.
+    // Port of erts/emulator/beam/erl_goodfit_alloc.c (search_bucket), OTP-29.1.1.
+    fn gf_search_bucket(&self, ix: usize, size: usize) -> usize {
+        let mut blk = self.goodfit_heads[ix];
+        if blk == 0 {
+            return 0;
         }
-        let mut bits = self.goodfit_mask[word] & (!0u64 << (from % 64));
-        loop {
-            if bits != 0 {
-                return Some(word * 64 + bits.trailing_zeros() as usize);
+        let min_sz = bkt_min_sz(self.goodfit_interval_d, ix).max(size);
+        let max_blk_search = self.options.max_bucket_search.max(1);
+        let (mut cand, mut cand_sz, mut cand_on_lambc) = (0, 0, false);
+        let mut i = 0;
+        while blk != 0 && i < max_blk_search {
+            let blk_sz = self.fblk_size(blk);
+            let blk_on_lambc = blk < self.last_aux_mbc_end && self.last_aux_mbc_start <= blk;
+            if blk_sz == min_sz && !blk_on_lambc {
+                return blk;
             }
-            word += 1;
-            bits = *self.goodfit_mask.get(word)?;
+            if blk_sz >= min_sz
+                && (cand == 0
+                    || (!blk_on_lambc && (cand_on_lambc || blk_sz < cand_sz))
+                    || (blk_on_lambc && cand_on_lambc && blk_sz < cand_sz))
+            {
+                cand_sz = blk_sz;
+                cand = blk;
+                cand_on_lambc = blk_on_lambc;
+            }
+            blk = self.list_word(blk, LIST_NEXT_WORD);
+            i += 1;
         }
+        cand
+    }
+
+    /// The bucket search of goodfit's `get_free_block`: 0 if no block fits.
+    // Port of erts/emulator/beam/erl_goodfit_alloc.c (get_free_block), OTP-29.1.1.
+    fn gf_find_free_block(&self, size: usize) -> usize {
+        let unsafe_bi = goodfit_bucket(size, self.goodfit_interval_d);
+        let Some(mut min_bi) = self.bucket_mask.find_bucket(unsafe_bi) else {
+            return 0;
+        };
+        if min_bi == unsafe_bi {
+            let blk = self.gf_search_bucket(min_bi, size);
+            if blk != 0 {
+                return blk;
+            }
+            if min_bi >= NO_OF_BKTS - 1 {
+                return 0;
+            }
+            let Some(next) = self.bucket_mask.find_bucket(min_bi + 1) else {
+                return 0;
+            };
+            min_bi = next;
+        }
+        // Every block of a bucket above `unsafe_bi` fits.
+        self.gf_search_bucket(min_bi, size)
     }
 
     /// The free block a request of `need` bytes takes in a non-AOFF strategy.
@@ -4295,29 +4802,8 @@ impl AllctrState {
             return Some(head);
         }
         if self.strategy == Strategy::GoodFit {
-            let first_bucket = goodfit_bucket(need, self.goodfit_interval_d);
-            let mut next_bucket = first_bucket;
-            while let Some(bucket) = self.next_goodfit_bucket(next_bucket) {
-                next_bucket = bucket + 1;
-                let mut best = None;
-                let mut node = self.goodfit_heads[bucket];
-                let mut searched = 0;
-                while node != 0 && searched < self.options.max_bucket_search.max(1) {
-                    let size = self.fblk_size(node);
-                    if size >= need && best.is_none_or(|(_, best_size)| size < best_size) {
-                        best = Some((node, size));
-                        if size == need {
-                            break;
-                        }
-                    }
-                    searched += 1;
-                    node = self.list_word(node, LIST_NEXT_WORD);
-                }
-                if let Some((node, _)) = best {
-                    return Some(node);
-                }
-            }
-            return None;
+            let blk = self.gf_find_free_block(need);
+            return (blk != 0).then_some(blk);
         }
         let mut current = self.free_root.get();
         let mut best = 0;
@@ -4361,7 +4847,7 @@ impl AllctrState {
                 Strategy::Afit => false,
                 Strategy::GoodFit | Strategy::BestFit => candidate_size <= free_size,
                 Strategy::AddressOrderBestFit => (candidate_size, candidate) < (free_size, free),
-                Strategy::Aoff | Strategy::AoffCbf | Strategy::AoffCaobf => unreachable!(),
+                _ => unreachable!(),
             };
             if candidate_wins {
                 return 0;
@@ -4449,7 +4935,7 @@ impl AllctrState {
             let index = goodfit_bucket(size, self.goodfit_interval_d);
             self.list_remove(FreeListId::Bucket(index), node);
             if self.goodfit_heads[index] == 0 {
-                self.goodfit_mask[index / 64] &= !(1 << (index % 64));
+                self.bucket_mask.unset(index);
             }
             return;
         }
@@ -4846,11 +5332,14 @@ impl AllctrState {
             if block.allocated
                 || allocator.node_word(node, TREE_PARENT_WORD)? != parent
                 || (allocator.node_word(node, TREE_FLAGS_WORD)? & TREE_NODE != 0)
-                    != matches!(allocator.strategy, Strategy::BestFit | Strategy::AoffCbf)
+                    != matches!(
+                        allocator.strategy.blk_flavor(),
+                        Strategy::BestFit | Strategy::AoffCbf
+                    )
             {
                 return Err(AllocError::Corrupt);
             }
-            let key = match allocator.strategy {
+            let key = match allocator.strategy.blk_flavor() {
                 Strategy::Aoff => (0, node),
                 Strategy::AoffCbf => (block.size, 0),
                 _ => (block.size, node),
@@ -4864,7 +5353,10 @@ impl AllctrState {
             if red && (allocator.is_red(left)? || allocator.is_red(right)?) {
                 return Err(AllocError::Corrupt);
             }
-            if matches!(allocator.strategy, Strategy::BestFit | Strategy::AoffCbf) {
+            if matches!(
+                allocator.strategy.blk_flavor(),
+                Strategy::BestFit | Strategy::AoffCbf
+            ) {
                 let mut list = allocator.node_word(node, BF_NEXT_WORD)?;
                 let mut previous = node;
                 while list != 0 {
@@ -4953,15 +5445,6 @@ impl AllctrState {
     fn remove_carrier(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
         let (sbc, mseg, size) = (crr.is_sbc(), crr.is_mseg(), crr.size());
         self.carrier_removed(sbc, mseg, size);
-        self.stats.carriers -= 1;
-        self.stats.carriers_size -= size;
-        if mseg {
-            self.stats.mseg_carriers -= 1;
-            self.stats.mseg_carriers_size -= size;
-        } else {
-            self.stats.sys_alloc_carriers -= 1;
-            self.stats.sys_alloc_carriers_size -= size;
-        }
         self.unlink_and_release_carrier(crr);
         Ok(())
     }
@@ -4976,98 +5459,54 @@ impl AllctrState {
         self.unlink_carrier(sbc, crr);
         self.release_carrier(crr);
         if mseg {
-            inc_cc(&mut self.stats.mseg_dealloc_calls);
+            inc_cc(&mut self.calls.mseg_dealloc);
         } else {
-            inc_cc(&mut self.stats.sys_free_calls);
+            inc_cc(&mut self.calls.sys_free);
         }
     }
-    fn update_carrier_peak(&mut self) {
-        self.stats.max_carriers = self.stats.max_carriers.max(self.stats.carriers);
-        self.stats.max_carriers_size = self.stats.max_carriers_size.max(self.stats.carriers_size);
-        self.stats.max_mseg_carriers = self.stats.max_mseg_carriers.max(self.stats.mseg_carriers);
-        self.stats.max_sys_alloc_carriers = self
-            .stats
-            .max_sys_alloc_carriers
-            .max(self.stats.sys_alloc_carriers);
-        self.stats.max_mseg_carriers_size = self
-            .stats
-            .max_mseg_carriers_size
-            .max(self.stats.mseg_carriers_size);
-        self.stats.max_sys_alloc_carriers_size = self
-            .stats
-            .max_sys_alloc_carriers_size
-            .max(self.stats.sys_alloc_carriers_size);
-        self.stats.max_ever_carriers = self.stats.max_ever_carriers.max(self.stats.max_carriers);
-        self.stats.max_ever_carriers_size = self
-            .stats
-            .max_ever_carriers_size
-            .max(self.stats.max_carriers_size);
-        self.stats.max_ever_mseg_carriers = self
-            .stats
-            .max_ever_mseg_carriers
-            .max(self.stats.mseg_carriers);
-        self.stats.max_ever_sys_alloc_carriers = self
-            .stats
-            .max_ever_sys_alloc_carriers
-            .max(self.stats.sys_alloc_carriers);
-        self.stats.max_ever_mseg_carriers_size = self
-            .stats
-            .max_ever_mseg_carriers_size
-            .max(self.stats.mseg_carriers_size);
-        self.stats.max_ever_sys_alloc_carriers_size = self
-            .stats
-            .max_ever_sys_alloc_carriers_size
-            .max(self.stats.sys_alloc_carriers_size);
+    /// Port of STAT_BLK_ALLOC_1 (erl_alloc_util.c, OTP-29.1.1).
+    #[inline(always)]
+    fn stat_blk_alloc_1(&self, sbc: bool, alloc_ix: usize, count: usize, size: usize) {
+        self.cstats(sbc).stat_blk_alloc_1(alloc_ix, count, size);
     }
-    #[inline]
-    fn update_series(series: &mut ValueSeries) {
-        if series.current > series.max {
-            series.max = series.current;
-            series.max_ever = series.max_ever.max(series.max);
+
+    /// Port of STAT_BLK_FREE_1 (erl_alloc_util.c, OTP-29.1.1).
+    #[inline(always)]
+    fn stat_blk_free_1(&self, sbc: bool, alloc_ix: usize, count: usize, size: usize) {
+        self.cstats(sbc).stat_blk_free_1(alloc_ix, count, size);
+    }
+
+    /// A block of this instance's allocator number: `STAT_BLK_ALLOC_1(cstats, allctr->alloc_no,
+    /// 1, size)`.
+    #[inline(always)]
+    fn block_added(&self, sbc: bool, size: usize) {
+        self.stat_blk_alloc_1(sbc, self.alloc_ix, 1, size);
+    }
+    #[inline(always)]
+    fn block_removed(&self, sbc: bool, size: usize) {
+        self.stat_blk_free_1(sbc, self.alloc_ix, 1, size);
+    }
+    /// A block resized in place: the STAT_*_BLK_FREE then STAT_*_BLK_ALLOC of erts' realloc.
+    fn block_resized(&self, sbc: bool, old_size: usize, new_size: usize) {
+        self.stat_blk_free_1(sbc, self.alloc_ix, 1, old_size);
+        self.stat_blk_alloc_1(sbc, self.alloc_ix, 1, new_size);
+    }
+
+    /// `ERTS_CRR_ALLOC_MSEG` or `ERTS_CRR_ALLOC_SYS`.
+    #[inline(always)]
+    fn crr_kind(mseg: bool) -> usize {
+        if mseg {
+            ERTS_CRR_ALLOC_MSEG
+        } else {
+            ERTS_CRR_ALLOC_SYS
         }
     }
-    /// Sets `blocks[ix].curr.size` and its peaks.
-    ///
-    /// Port of STAT_BLK_ALLOC_1 / STAT_BLK_FREE_1 (erl_alloc_util.c, OTP-29.1.1).
-    #[inline(always)]
-    fn set_blocks_size(&mut self, sbc: bool, current: usize) {
-        let peak = &mut self.class_stats[usize::from(sbc)].blocks_size;
-        peak.current = current;
-        if current > peak.max {
-            peak.max = current;
-            peak.max_ever = peak.max_ever.max(current);
-        }
-    }
-    #[inline(always)]
-    fn block_added(&mut self, sbc: bool, size: usize) {
-        let class = &mut self.class_stats[usize::from(sbc)];
-        class.blocks.current += 1;
-        Self::update_series(&mut class.blocks);
-        self.set_blocks_size(sbc, self.blocks_size_current(sbc) + size);
-    }
-    #[inline(always)]
-    fn block_removed(&mut self, sbc: bool, size: usize) {
-        self.class_stats[usize::from(sbc)].blocks.current -= 1;
-        self.set_blocks_size(sbc, self.blocks_size_current(sbc) - size);
-    }
-    fn block_resized(&mut self, sbc: bool, old_size: usize, new_size: usize) {
-        self.set_blocks_size(sbc, self.blocks_size_current(sbc) - old_size + new_size);
-    }
+
+    /// Port of STAT_MSEG_MBC_ALLOC / STAT_SYS_ALLOC_MBC_ALLOC and the carrier half of
+    /// STAT_MSEG_SBC_ALLOC / STAT_SYS_ALLOC_SBC_ALLOC (erl_alloc_util.c), OTP-29.1.1.
     fn carrier_added(&mut self, sbc: bool, mseg: bool, size: usize) {
-        let class = &mut self.class_stats[usize::from(sbc)];
-        class.carriers.current += 1;
-        class.carriers_size.current += size;
-        Self::update_series(&mut class.carriers);
-        Self::update_series(&mut class.carriers_size);
-        let (count, bytes) = if mseg {
-            (&mut class.mseg_carriers, &mut class.mseg_carriers_size)
-        } else {
-            (&mut class.sys_carriers, &mut class.sys_carriers_size)
-        };
-        count.current += 1;
-        bytes.current += size;
-        Self::update_series(count);
-        Self::update_series(bytes);
+        self.cstats(sbc)
+            .stat_crr_alloc_1(Self::crr_kind(mseg), size);
         if !sbc {
             self.set_new_allctr_abandon_limit();
         }
@@ -5076,35 +5515,24 @@ impl AllctrState {
     /// Port of set_new_allctr_abandon_limit, erl_alloc_util.c, OTP-29.1.1.
     #[inline(always)]
     fn set_new_allctr_abandon_limit(&mut self) {
-        self.abandon_limit =
-            percent_limit(self.class_stats[0].carriers_size.current, self.options.acul);
+        self.abandon_limit = percent_limit(self.cstats(false).curr().size, self.options.acul);
     }
+
+    /// Port of STAT_MBC_FREE and the carrier half of STAT_MSEG_SBC_FREE /
+    /// STAT_SYS_ALLOC_SBC_FREE (erl_alloc_util.c), OTP-29.1.1.
     fn carrier_removed(&mut self, sbc: bool, mseg: bool, size: usize) {
-        let class = &mut self.class_stats[usize::from(sbc)];
-        class.carriers.current -= 1;
-        class.carriers_size.current -= size;
-        let (count, bytes) = if mseg {
-            (&mut class.mseg_carriers, &mut class.mseg_carriers_size)
-        } else {
-            (&mut class.sys_carriers, &mut class.sys_carriers_size)
-        };
-        count.current -= 1;
-        bytes.current -= size;
+        self.cstats(sbc).stat_crr_free_1(Self::crr_kind(mseg), size);
         if !sbc {
             self.set_new_allctr_abandon_limit();
         }
     }
-    fn carrier_resized(&mut self, sbc: bool, mseg: bool, old_size: usize, new_size: usize) {
-        let class = &mut self.class_stats[usize::from(sbc)];
-        class.carriers_size.current = class.carriers_size.current - old_size + new_size;
-        Self::update_series(&mut class.carriers_size);
-        let bytes = if mseg {
-            &mut class.mseg_carriers_size
-        } else {
-            &mut class.sys_carriers_size
-        };
-        bytes.current = bytes.current - old_size + new_size;
-        Self::update_series(bytes);
+
+    /// The carrier half of the STAT_*_SBC_FREE then STAT_*_SBC_ALLOC pair of an SBC resized in
+    /// place (erl_alloc_util.c, resize_carrier), OTP-29.1.1.
+    fn carrier_resized(&self, sbc: bool, mseg: bool, old_size: usize, new_size: usize) {
+        let cs = self.cstats(sbc);
+        cs.stat_crr_free_1(Self::crr_kind(mseg), old_size);
+        cs.stat_crr_alloc_1(Self::crr_kind(mseg), new_size);
     }
 }
 
@@ -5157,19 +5585,23 @@ impl std::error::Error for AllocError {}
 /// erl_ao_firstfit_alloc.c:190 (`sizeof(AOFF_RBTree_t)`), OTP-29.1.1.
 fn min_block_size(strategy: Strategy) -> usize {
     let node_size = match strategy {
-        Strategy::BestFit | Strategy::Aoff | Strategy::AoffCbf | Strategy::AoffCaobf => {
-            BF_NODE_SIZE
-        }
         Strategy::AddressOrderBestFit => RB_NODE_SIZE,
         Strategy::GoodFit | Strategy::Afit => LIST_NODE_SIZE,
+        _ => BF_NODE_SIZE,
     };
     align_const(node_size + FOOTER)
 }
-
 /// `blk_order` (`enum AOFFSortOrder`: FF_AOFF 1, FF_AOBF 2, FF_BF 3) an aoff strategy starts
 /// with. Port of erts_aoffalc_start, erl_ao_firstfit_alloc.c, OTP-29.1.1.
+/// `get_birth_time`: the OS monotonic time a new aoff carrier is stamped with.
+// Port of erts/emulator/beam/erl_ao_firstfit_alloc.c (get_birth_time), OTP-29.1.1.
+#[inline]
+fn get_birth_time() -> usize {
+    arinsal_erts_process::raw::sys_time::erts_os_monotonic_time() as usize
+}
+
 fn aoff_blk_order(strategy: Strategy) -> usize {
-    match strategy {
+    match strategy.blk_flavor() {
         Strategy::AoffCaobf => 2,
         Strategy::AoffCbf => 3,
         _ => 1,
@@ -5177,10 +5609,7 @@ fn aoff_blk_order(strategy: Strategy) -> usize {
 }
 
 fn is_aoff(strategy: Strategy) -> bool {
-    matches!(
-        strategy,
-        Strategy::Aoff | Strategy::AoffCbf | Strategy::AoffCaobf
-    )
+    strategy.is_firstfit()
 }
 
 /// Returns OTP goodfit's four linear bucket regions' bucket index.
@@ -5215,8 +5644,106 @@ fn goodfit_interval_d(sbct: usize) -> usize {
     }
 }
 
+/// `NO_OF_BKTS` (erl_goodfit_alloc.c): `1 << NO_OF_BKT_IX_BITS`.
+pub(crate) const NO_OF_BKTS: usize = 256;
+/// `SUB_MASK_IX_SHIFT` (erl_goodfit_alloc.c, 64-bit `UWord`).
+const SUB_MASK_IX_SHIFT: usize = 6;
+/// `MAX_SUB_MASK_IX` (erl_goodfit_alloc.c).
+const MAX_SUB_MASK_IX: usize = (NO_OF_BKTS >> SUB_MASK_IX_SHIFT) - 1;
+
+/// `BucketMask_t`: `main` has bit `i` set when `sub[i]` has any bucket bit set.
+// Port of erts/emulator/beam/erl_goodfit_alloc.h (BucketMask_t), OTP-29.1.1.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BucketMask {
+    main: usize,
+    sub: [usize; MAX_SUB_MASK_IX + 1],
+}
+
+impl BucketMask {
+    /// `SET_BKT_MASK_IX`.
+    #[inline(always)]
+    fn set(&mut self, ix: usize) {
+        let smix = ix >> SUB_MASK_IX_SHIFT;
+        self.main |= 1 << smix;
+        self.sub[smix] |= 1 << (ix & ((1 << SUB_MASK_IX_SHIFT) - 1));
+    }
+
+    /// `UNSET_BKT_MASK_IX`.
+    #[inline(always)]
+    fn unset(&mut self, ix: usize) {
+        let smix = ix >> SUB_MASK_IX_SHIFT;
+        self.sub[smix] &= !(1 << (ix & ((1 << SUB_MASK_IX_SHIFT) - 1)));
+        if self.sub[smix] == 0 {
+            self.main &= !(1 << smix);
+        }
+    }
+
+    /// `find_bucket`: the first non-empty bucket at or above `min_index`. `GET_MIN_BIT`'s
+    /// binary search for the lowest set bit is the bit's trailing-zero count.
+    // Port of erts/emulator/beam/erl_goodfit_alloc.c (find_bucket), OTP-29.1.1.
+    pub(crate) fn find_bucket(&self, min_index: usize) -> Option<usize> {
+        let mut sub_mask_ix = min_index >> SUB_MASK_IX_SHIFT;
+        if sub_mask_ix > MAX_SUB_MASK_IX || self.main & (!0usize << sub_mask_ix) == 0 {
+            return None;
+        }
+        let mut sub_bkt_ix = min_index & ((1 << SUB_MASK_IX_SHIFT) - 1);
+        if self.main & (1 << sub_mask_ix) == 0
+            || self.sub[sub_mask_ix] & (!0usize << sub_bkt_ix) == 0
+        {
+            sub_mask_ix += 1;
+            sub_bkt_ix = 0;
+            if sub_mask_ix > MAX_SUB_MASK_IX || self.main & (!0usize << sub_mask_ix) == 0 {
+                return None;
+            }
+            sub_mask_ix = (self.main & (!0usize << sub_mask_ix)).trailing_zeros() as usize;
+        }
+        let bits = self.sub[sub_mask_ix] & (!0usize << sub_bkt_ix);
+        Some((sub_mask_ix << SUB_MASK_IX_SHIFT) | bits.trailing_zeros() as usize)
+    }
+}
+
+/// `BKT_MIN_SZ_`: the smallest block size of bucket `ix`.
+// Port of erts/emulator/beam/erl_goodfit_alloc.c (BKT_MIN_SZ_), OTP-29.1.1.
+pub(crate) fn bkt_min_sz(interval_d: usize, ix: usize) -> usize {
+    if ix < GF_QUARTER {
+        ix * GF_A + GF_MIN_BLOCK
+    } else if ix < 2 * GF_QUARTER {
+        (ix - GF_QUARTER) * GF_B + GF_MIN_B
+    } else if ix < 3 * GF_QUARTER {
+        (ix - 2 * GF_QUARTER) * GF_C + GF_MIN_C
+    } else {
+        (ix - 3 * GF_QUARTER) * interval_d + GF_MIN_D
+    }
+}
+
+/// `allctr->creating_mbc` / `allctr->destroying_mbc`: `void (*)(Allctr_t *, Carrier_t *)`.
+pub(crate) type MbcHook = extern "C" fn(usize, usize);
+
+/// `update_last_aux_mbc`, goodfit's `creating_mbc` and `destroying_mbc`.
+// Port of erts/emulator/beam/erl_goodfit_alloc.c (update_last_aux_mbc), OTP-29.1.1.
+extern "C" fn update_last_aux_mbc(allctr: usize, _mbc: usize) {
+    crate::raw::with_allctr_state(allctr, |state| {
+        let last = state.mbc_list.last;
+        if state.last_aux_mbc_start != last {
+            if last != 0 && state.main_carrier != last {
+                state.last_aux_mbc_start = last;
+                state.last_aux_mbc_end = last + AllctrState::crr_unlinked(last).size();
+            } else {
+                state.last_aux_mbc_start = 0;
+                state.last_aux_mbc_end = 0;
+            }
+        }
+    });
+}
+
+/// `aoff_creating_mbc`, the aoff strategies' `creating_mbc`.
+// Port of erts/emulator/beam/erl_ao_firstfit_alloc.c (aoff_creating_mbc), OTP-29.1.1.
+extern "C" fn aoff_creating_mbc(allctr: usize, crr: usize) {
+    crate::raw::with_allctr_carrier(allctr, crr, |state, crr| state.aoff_creating_mbc(crr));
+}
+
 #[inline(always)]
-fn goodfit_bucket(size: usize, interval_d: usize) -> usize {
+pub(crate) fn goodfit_bucket(size: usize, interval_d: usize) -> usize {
     let max_d = GF_MIN_D.saturating_add(GF_QUARTER.saturating_mul(interval_d) - 1);
     if size <= GF_MAX_A {
         (size.saturating_sub(GF_MIN_BLOCK)) / GF_A

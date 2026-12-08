@@ -1378,9 +1378,9 @@ live() ->
         scheduler.erts_schedule_misc_aux_work(1, move || {
             crate::erts_get_scheduler_data(|esdp| {
                 let alloc_calls = |name| {
-                    arinsal_alloc::typed::allocator_info(name, esdp.no())
+                    arinsal_alloc::typed::allocator_info(name, esdp.no(), false)
                         .unwrap()
-                        .call_counts
+                        .calls
                         .alloc
                 };
                 let before = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));

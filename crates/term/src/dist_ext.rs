@@ -8,10 +8,12 @@
 //! decoder's (`arinsal_external::external_dist`); this module is the data the message layer
 //! frees (`erts_cleanup_messages`).
 
+use crate::monitor_link::MonLnkDist;
 use crate::{Atom, DistEntryHead, OwnedBinaryRef, RefcBinary};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 pub use crate::raw::dist_ext::{
     DistEntryRef, DistExtCopy, DistExtFragment, ExternalHeader, dist_ext_words,
@@ -167,19 +169,36 @@ impl<'a> ErtsDistExternalData<'a> {
         }
     }
 
-    /// [`Self::frag`] of data that is not used again: its counted `binp` moves into the copy.
-    pub fn into_frag(self) -> ErtsDistExternalData<'static> {
-        match self.binp {
-            Some(binp) => ErtsDistExternalData {
-                seq_id: self.seq_id,
-                frag_id: self.frag_id,
-                extp: self.extp,
-                ext_endp: self.ext_endp,
-                binp: Some(binp),
-                input: PhantomData,
-            },
-            None => self.frag(),
+    /// A zeroed `ErtsDistExternalData` (`sys_memzero` of the `data[]` slots of a copy):
+    /// no bytes and a NULL `binp`.
+    // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy: sys_memzero), OTP-29.1.1.
+    pub const fn zeroed() -> Self {
+        Self {
+            seq_id: 0,
+            frag_id: 0,
+            extp: NonNull::<u8>::dangling().as_ptr(),
+            ext_endp: NonNull::<u8>::dangling().as_ptr(),
+            binp: None,
+            input: PhantomData,
         }
+    }
+
+    /// `extp = bin->orig_bytes`, `ext_endp = extp + size`, `binp = bin`: the data now lies in
+    /// `bin`, the previous `binp` released.
+    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
+    pub fn set_binary(&mut self, bin: OwnedBinaryRef) {
+        let size = bin.view().len().unwrap_or(0);
+        self.extp = bin.payload_ptr();
+        self.ext_endp = self.extp.wrapping_add(size);
+        self.binp = Some(bin);
+    }
+
+    /// `erts_bin_release(binp)`, `binp = extp = ext_endp = NULL`.
+    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
+    pub fn release(&mut self) {
+        self.binp = None;
+        self.extp = NonNull::<u8>::dangling().as_ptr();
+        self.ext_endp = self.extp;
     }
 }
 
@@ -229,14 +248,22 @@ impl B2tValidation {
 pub struct ErtsDistExternal<'a, A: ?Sized = [MaybeUninit<Atom>]> {
     /// `dep`: the `DistEntry *` the signal arrived on, NULL for `erts_debug_dist_ext_to_term`.
     pub(crate) dep: Option<NonNull<DistEntryHead>>,
-    pub data: ErtsDistExternalData<'a>,
-    pub flags: u32,
+    /// `mld`: `dep->mld` of the connection when `erts_prepare_dist_ext` ran. A copy does not
+    /// carry it: erts copies the pointer, but only the stack `ede` of `erts_net_message`
+    /// reads it.
+    pub mld: Option<Arc<MonLnkDist>>,
+    /// `data`: `data[0]` holds the bytes not yet decoded; a copy of a fragmented signal's
+    /// first fragment has `data[0].frag_id` slots, the continuations stored at
+    /// `data[data[0].frag_id - frag_id]` (`erts_dist_ext_frag`). A stack `ErtsDistExternal`
+    /// points at the caller's one `ede_data`.
+    pub(crate) data: NonNull<[ErtsDistExternalData<'a>]>,
+    pub(crate) data_owner: PhantomData<&'a mut [ErtsDistExternalData<'a>]>,
+    pub(crate) flags: u32,
     pub connection_id: u32,
-    /// `heap_size`: the decoded size in words, `-1` until `erts_decode_dist_ext_size` ran.
-    pub heap_size: isize,
-    /// The bytes the `decoded_size` pass of `erts_decode_dist_ext_size` accepted; written and
-    /// read only by the decode of `arinsal_external::external_dist`.
-    pub validation: Option<B2tValidation>,
+    /// `heap_size`: the decoded size in words of the term at `extp`, `-1` until
+    /// `erts_decode_dist_ext_size` accepted it. `dec_term` reads only bytes it accepted, so
+    /// every change of `data` sets it back to `-1`.
+    pub(crate) heap_size: isize,
     /// `attab`.
     pub attab: ErtsAtomTranslationTable<A>,
 }
@@ -246,30 +273,32 @@ pub type ErtsDistExternalStack<'a> =
     ErtsDistExternal<'a, [MaybeUninit<Atom>; ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES]>;
 
 impl<'a> ErtsDistExternalStack<'a> {
-    /// A stack `ErtsDistExternal` over `data` received on `dep`: `heap_size = -1`, not yet
-    /// sized.
+    /// A stack `ErtsDistExternal` over the caller's `ede_data` (`ede.data = &ede_data`)
+    /// received on `dep`: `heap_size = -1`, not yet sized.
     // Port of erts/emulator/beam/external.c (erts_prepare_dist_ext, erts_debug_dist_ext_to_term:
     // the `edep` fields), OTP-29.1.1.
     pub fn new(
         dep: Option<&'a DistEntryHead>,
-        data: ErtsDistExternalData<'a>,
+        mld: Option<Arc<MonLnkDist>>,
+        data: &'a mut ErtsDistExternalData<'a>,
         flags: u32,
         connection_id: u32,
         attab: ErtsAtomTranslationTable<[MaybeUninit<Atom>; ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES]>,
     ) -> Self {
         Self {
             dep: dep.map(NonNull::from),
-            data,
+            mld,
+            data: NonNull::from(std::slice::from_mut(data)),
+            data_owner: PhantomData,
             flags,
             connection_id,
             heap_size: -1,
-            validation: None,
             attab,
         }
     }
 }
 
-impl<A: ?Sized> ErtsDistExternal<'_, A> {
+impl<'a, A: ?Sized> ErtsDistExternal<'a, A> {
     /// `edep->dep`: borrowed by a stack `ErtsDistExternal`, counted by a copy.
     pub fn dep(&self) -> Option<&DistEntryHead> {
         self.dep.map(crate::raw::dist_ext::dep_head)
@@ -277,7 +306,63 @@ impl<A: ?Sized> ErtsDistExternal<'_, A> {
 
     /// The bytes not yet decoded (`extp`..`ext_endp`).
     pub fn ext(&self) -> &[u8] {
-        self.data.ext()
+        self.data().ext()
+    }
+
+    /// `edep->data[0]`.
+    pub fn data(&self) -> &ErtsDistExternalData<'a> {
+        &self.data_array()[0]
+    }
+
+    /// `edep->data[]`: one slot for a stack `ErtsDistExternal`, `data[0].frag_id` of the
+    /// first fragment for a copy.
+    pub fn data_array(&self) -> &[ErtsDistExternalData<'a>] {
+        crate::raw::dist_ext::data_array(self.data)
+    }
+
+    /// `edep->data[]` to change: the term is sized again (`heap_size = -1`).
+    pub fn data_array_mut(&mut self) -> &mut [ErtsDistExternalData<'a>] {
+        self.heap_size = -1;
+        crate::raw::dist_ext::data_array_mut(self.data)
+    }
+
+    /// `edep->flags`.
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// `edep->heap_size`.
+    pub fn heap_size(&self) -> isize {
+        self.heap_size
+    }
+
+    /// `edep->heap_size = words` after the `decoded_size` pass of `erts_decode_dist_ext_size`
+    /// accepted the term bytes (`accepted`).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist:
+    // `edep->heap_size = need`), OTP-29.1.1.
+    pub fn set_heap_size(&mut self, words: usize, accepted: B2tValidation) {
+        let (_, bytes) = self
+            .term_bytes()
+            .expect("the size pass accepted the term bytes");
+        assert!(
+            accepted.covers(bytes),
+            "the size pass accepted the term bytes"
+        );
+        self.heap_size = words as isize;
+    }
+
+    /// The term bytes when `erts_decode_dist_ext_size` accepted them (`heap_size >= 0`), for
+    /// `dec_term`.
+    pub fn sized_term_bytes(&self) -> Option<(usize, &[u8])> {
+        if self.heap_size < 0 {
+            return None;
+        }
+        self.term_bytes()
+    }
+
+    /// `edep->data->extp += n` past the decoded term.
+    pub fn advance(&mut self, n: usize) {
+        self.data_array_mut()[0].advance(n);
     }
 
     /// The term bytes after the optional `VERSION_MAGIC`: with `ERTS_DIST_EXT_DFLAG_HDR` the
@@ -291,31 +376,11 @@ impl<A: ?Sized> ErtsDistExternal<'_, A> {
             (first == VERSION_MAGIC).then_some((1, &ext[1..]))
         }
     }
+}
 
-    /// Join the completed fragments into one Binary, releasing theirs, once the receiver
-    /// sizes the payload.
-    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
-    pub fn join_payload_fragments(&mut self, fragments: &[Option<ErtsDistExternalData<'static>>]) {
-        if fragments.is_empty() {
-            return;
-        }
-        let parts: Vec<&[u8]> = std::iter::once(self.data.ext())
-            .chain(fragments.iter().map(|data| {
-                data.as_ref()
-                    .expect("completed distribution sequence")
-                    .ext()
-            }))
-            .collect();
-        let binp = new_binary(&parts);
-        let size = binp.view().len().unwrap_or(0);
-        let extp = binp.payload_ptr();
-        self.data = ErtsDistExternalData {
-            seq_id: self.data.seq_id,
-            frag_id: self.data.frag_id,
-            extp,
-            ext_endp: extp.wrapping_add(size),
-            binp: Some(binp),
-            input: PhantomData,
-        };
-    }
+/// `erts_dist_ext_size(edep)`: words of a copy of `edep`, its `attab` truncated to its size and
+/// `data[0].frag_id` `data[]` slots.
+// Port of erts/emulator/beam/external.c (erts_dist_ext_size), OTP-29.1.1.
+pub fn erts_dist_ext_size<A: ?Sized>(edep: &ErtsDistExternal<'_, A>) -> Option<usize> {
+    dist_ext_words(edep.attab.size as usize, edep.data().frag_id)
 }

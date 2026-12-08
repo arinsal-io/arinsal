@@ -198,7 +198,7 @@ impl Port {
         }
     }
 
-    /// `driver_pdl_create` for a native driver.
+    /// `driver_pdl_create`.
     pub(crate) fn pdl_create(&self) -> Option<threads::PdlRef> {
         self.driver_pdl_create().map(threads::PdlRef::new)
     }
@@ -338,7 +338,7 @@ impl Port {
     /// `process_exit` callback, `1` when the process does not exist (or is not
     /// a pid), else `0` with the monitor in `monitor`.
     pub(crate) fn monitor_process(&self, process: usize, monitor: &mut ErlDrvMonitor) -> c_int {
-        if self.driver.callbacks.process_exit.is_none() && self.driver.native.is_none() {
+        if self.driver.callbacks.process_exit.is_none() {
             return -1;
         }
         // erts_proc_sig_send_monitor fails for anything but an existing process.
@@ -382,15 +382,11 @@ impl Port {
         if !self.live() || crate::port::io::monitored_process(self, monitor).is_none() {
             return;
         }
-        if let Some(native) = &self.driver.native {
-            native.process_exit(self, monitor);
-        } else {
-            let Some(callback) = self.driver.callbacks.process_exit else {
-                return;
-            };
-            let mut drv_monitor = ErlDrvMonitor::new(monitor);
-            callback(self.data(), &mut drv_monitor);
-        }
+        let Some(callback) = self.driver.callbacks.process_exit else {
+            return;
+        };
+        let mut drv_monitor = ErlDrvMonitor::new(monitor);
+        callback(self.data(), &mut drv_monitor);
         // remove monitor *after* callback
         crate::port::io::remove_monitor(self, monitor);
         self.driver_callback_epilogue();

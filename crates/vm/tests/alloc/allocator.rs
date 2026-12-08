@@ -1,5 +1,6 @@
 //! Tests of `arinsal_alloc::allocator`.
 
+use arinsal_alloc::alloc_util::Strategy;
 use arinsal_alloc::allocator::{ALLOC_UTIL_ALLOCATORS, defaults, instance_count};
 use std::process::Command;
 
@@ -45,17 +46,8 @@ fn alloc_a4_instance_counts_match_otp() {
     );
 }
 
-fn strategy_atom(strategy: arinsal_alloc::alloc_util::Strategy) -> &'static str {
-    use arinsal_alloc::alloc_util::Strategy::*;
-    match strategy {
-        BestFit => "bf",
-        AddressOrderBestFit => "aobf",
-        Aoff => "aoff",
-        AoffCbf => "aoffcbf",
-        AoffCaobf => "aoffcaobf",
-        GoodFit => "gf",
-        Afit => "af",
-    }
+fn strategy_atom(strategy: Strategy) -> &'static str {
+    strategy.as_name()
 }
 
 /// Every instance runs the strategy erts reports in its `as` option.
@@ -90,8 +82,13 @@ fn instance_strategies_match_erl() {
     for spec in defaults(schedulers) {
         let names = (0..instance_count(&spec, schedulers, 0))
             .map(|instance| {
-                if spec.thread_specific && instance == 0 {
-                    strategy_atom(spec.global_strategy)
+                // start_au_allocator: the thread-safe instances of the thread-specific
+                // temp_alloc cannot run afit.
+                if spec.name == "temp_alloc"
+                    && spec.strategy == Strategy::Afit
+                    && (instance == 0 || instance > schedulers)
+                {
+                    strategy_atom(Strategy::GoodFit)
                 } else {
                     strategy_atom(spec.strategy)
                 }

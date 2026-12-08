@@ -16,7 +16,8 @@
 
 use std::ffi::c_void;
 use std::pin::Pin;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU16, AtomicU32};
 
 use crate::{EthrEvent, WaitResult};
@@ -120,6 +121,25 @@ pub fn tse_store(link: &AtomicPtr<EthrTsEvent>, event: Option<&'static EthrTsEve
     );
 }
 
+/// Link `event` in front of the list `head` (`event->next = head; head = event`, as a CAS
+/// loop): any thread may push, and [`tse_take`] only takes the whole list.
+pub fn tse_push(head: &AtomicPtr<EthrTsEvent>, event: &'static EthrTsEvent) {
+    let event_ptr = std::ptr::from_ref(event).cast_mut();
+    let mut first = head.load(Relaxed);
+    loop {
+        event.next.store(first, Relaxed);
+        match head.compare_exchange_weak(first, event_ptr, SeqCst, Relaxed) {
+            Ok(_) => return,
+            Err(current) => first = current,
+        }
+    }
+}
+
+/// Take the whole list `head` (its first event; the rest is linked through `next`).
+pub fn tse_take(head: &AtomicPtr<EthrTsEvent>) -> Option<&'static EthrTsEvent> {
+    raw::tse_from_ptr(head.swap(std::ptr::null_mut(), SeqCst))
+}
+
 // Port of erts/lib_src/common/ethr_aux.c (ts_ev_alloc_lock, free_ts_ev, used_events),
 // OTP-29.1.1.
 static TS_EV_ALLOC_LOCK: EthrMutex = EthrMutex::new();
@@ -128,6 +148,54 @@ static USED_EVENTS: AtomicI64 = AtomicI64::new(0);
 
 fn ts_ev_alloc_lock() -> EthrMutexGuard<'static> {
     Pin::static_ref(&TS_EV_ALLOC_LOCK).lock()
+}
+
+/// `ethr_memory_allocator` (ethread.h): the functions ethread takes its memory from.
+///
+/// erts' `realloc` and `free` members are absent: the ethread code that uses `ethr_mem__` here,
+/// `ts_event_pool`, never frees or reallocates its blocks (ethr_aux.c), and erts_alloc here
+/// reallocates only with the old size, which `realloc(void *, size_t)` lacks.
+#[derive(Clone, Copy)]
+pub struct EthrMemoryAllocator {
+    /// `void *(*alloc)(size_t)`: null on failure.
+    pub alloc: fn(usize) -> *mut c_void,
+}
+
+/// `ethr_memory_allocators` (ethread.h): `std`, the one ethread's ts events use.
+///
+/// erts' `sl` and `ll` members are absent: their only users, the rwmutex reader arrays of
+/// ethr_mutex.c, live in `arinsal_alloc` and call `erts_alloc(ERTS_ALC_T_ETHR_SL / _LL)`
+/// directly, what erl_init.c's `ethr_sl_alloc` / `ethr_ll_alloc` hooks do.
+#[derive(Clone, Copy)]
+pub struct EthrMemoryAllocators {
+    /// `ethr_mem__.std`.
+    pub std: EthrMemoryAllocator,
+}
+
+/// `ethr_mem__` as `ethr_late_init_common__` defaults it: `malloc`.
+const ETHR_MEM_DEFAULT: EthrMemoryAllocators = EthrMemoryAllocators {
+    std: EthrMemoryAllocator {
+        alloc: raw::ethr_std_malloc,
+    },
+};
+
+// Port of erts/lib_src/common/ethr_aux.c (ethr_mem__), OTP-29.1.1: set once by
+// `ethr_late_init_common__`.
+static ETHR_MEM: OnceLock<EthrMemoryAllocators> = OnceLock::new();
+
+/// `ethr_mem__`: the late-init allocators, or the `malloc` defaults before late init.
+fn ethr_mem__() -> &'static EthrMemoryAllocators {
+    ETHR_MEM.get().unwrap_or(&ETHR_MEM_DEFAULT)
+}
+
+/// The `ethr_mem__ = lid->mem` step of `ethr_late_init_common__`, then the ts event pool
+/// (`init_ts_event_alloc`), which takes its first block from the installed `std` allocator.
+// Port of erts/lib_src/common/ethr_aux.c (ethr_late_init_common__), OTP-29.1.1.
+pub fn ethr_late_init_ts_events(mem: Option<EthrMemoryAllocators>) {
+    if let Some(mem) = mem {
+        assert!(ETHR_MEM.set(mem).is_ok(), "ethr_late_init called twice");
+    }
+    init_ts_event_alloc();
 }
 
 /// Create the free list; called from `ethr_late_init_common__`.

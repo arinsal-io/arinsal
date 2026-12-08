@@ -155,7 +155,7 @@ pub(super) fn erts_dsig_send_exit_tt(
 /// incarnation of this node or a dead process gets a `noproc` exit back.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_LINK), OTP-29.1.1.
 pub(super) fn incoming_link(
-    mld: &crate::natives::external_dist::EdepMld,
+    mld: &std::sync::Arc<crate::monitor_link::MonLnkDist>,
     remote: Term,
     to: Term,
 ) -> Option<()> {

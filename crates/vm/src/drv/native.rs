@@ -1,122 +1,77 @@
-//! Drivers written in Rust: the callbacks of an `ErlDrvEntry` as a trait.
-//!
-//! The inet drivers of erts are linked-in drivers (erts/emulator/drivers/common/inet_drv.c)
-//! that run on the generic port machinery: port tasks, the port lock, `driver_select`,
-//! port timers, `driver_set_busy_port`. A [`NativeDriver`] takes the place of the C entry
-//! so such a driver runs on exactly that machinery without a C ABI in between. The
-//! driver's state is the port's native data ([`Port::native_data`]) instead of an
-//! `ErlDrvData` pointer.
+//! The `erl_driver.h` API as the linked-in drivers written in Rust call it (inet_drv,
+//! sys_drivers): methods on the port their `ErlDrvPort` names, called from the driver's own
+//! `ErlDrvEntry` callbacks with the port lock held.
 //! Port of erts/emulator/beam/io.c, OTP-29.1.1.
 
-use std::any::Any;
 use std::ffi::c_void;
-use std::sync::Arc;
 
 use crate::drv::PortRef;
-use crate::drv::{ControlReply, Driver, Port};
+use crate::drv::{Driver, DrvData, DrvPortPtr, Port};
 use crate::drv::{SysIOVec, mem};
 use arinsal_drv::erl_io_queue::ErtsIOQueue;
 
-/// The callbacks of a native driver. Every method runs with the port lock held, like
-/// the C callbacks of `erts_driver_t`.
-pub trait NativeDriver: Send + Sync + 'static {
-    /// `start`: initialize the driver data while the new port is locked.
-    fn start(&self, _port: &Port, _command: &str) -> Result<usize, crate::drv::StartError> {
-        Ok(0)
-    }
-
-    /// Whether this driver supplies `outputv` in its `ErlDrvEntry`.
-    ///
-    /// Port of erts/emulator/beam/io.c:7554 (`init_driver`), OTP-29.1.1.
-    fn has_outputv(&self) -> bool {
-        false
-    }
-    /// `stop`: the port terminates.
-    fn stop(&self, _port: &Port) {}
-    /// `ready_async(drv_data, async_data)`: a job of [`Port::driver_async`] finished.
-    /// The callback owns and releases `async_data`; `async_free` releases it when delivery
-    /// cannot reach this callback.
-    fn ready_async(&self, _port: &Port, _async_data: *mut c_void) {}
-    /// `flush`: the port closes with data left in its driver queue (io.c:3653 flush_port).
-    fn flush(&self, _port: &Port) {}
-    /// `output` with the flattened command data.
-    fn output(&self, _port: &Port, _data: &[u8]) {}
-    /// `outputv` with an `ErlIOVec` (`ev.iov[0]` reserved for driver header, `ev.binv` holding
-    /// the owning `ErlDrvBinary*`s). The default flattens it for `output`.
-    fn outputv(&self, port: &Port, ev: &mut crate::drv::ErlIOVec) {
-        let mut data = Vec::with_capacity(ev.size);
-        for seg in mem::iovec_segments(ev) {
-            data.extend_from_slice(seg);
-        }
-        self.output(port, &data);
-    }
-    /// `control`; `None` is `badarg`.
-    fn control(&self, _port: &Port, _command: u32, _data: &[u8]) -> Option<ControlReply> {
-        None
-    }
-    /// `ready_input` for descriptor `fd`.
-    fn ready_input(&self, _port: &Port, _fd: i32) {}
-    /// `ready_output` for descriptor `fd`.
-    fn ready_output(&self, _port: &Port, _fd: i32) {}
-    /// `timeout`: the port timer expired.
-    fn timeout(&self, _port: &Port) {}
-    /// `stop_select`: nothing selects `fd` any more and the driver may close it.
-    fn stop_select(&self, _fd: i32) {}
-    /// `process_exit`: the process behind `monitor` exited.
-    fn process_exit(&self, _port: &Port, _monitor: u64) {}
-}
-
-/// A linked-in driver entry written in Rust: the name, flags and `init` of an
-/// `ErlDrvEntry`, with the callbacks as a [`NativeDriver`]. Like a C entry it is a static
-/// that `init_driver` reads and `remove_driver_entry` matches by address.
-pub struct NativeEntry {
-    /// `driver_name`.
-    pub name: &'static str,
-    /// `driver_flags`.
-    pub flags: i32,
-    /// `init`, run once the driver is listed; nonzero fails `erts_add_driver_entry`.
-    pub init: Option<fn() -> i32>,
-    /// The callbacks.
-    pub driver: &'static dyn NativeDriver,
-}
-
 impl Driver {
-    /// Whether this is a [`NativeDriver`] (it has no `ErlDrvEntry`).
-    pub fn is_native(&self) -> bool {
-        self.native.is_some()
-    }
-
     /// Whether this driver has an `outputv` callback, as `erts_driver_t.outputv`.
     pub fn has_outputv(&self) -> bool {
-        self.native
-            .as_ref()
-            .map_or(self.callbacks.outputv.is_some(), |native| {
-                native.has_outputv()
-            })
+        self.callbacks.outputv.is_some()
     }
 }
 
 impl Port {
-    /// Install `data` as the native driver state; no `start` callback runs (the VM built
-    /// the state while creating the port).
-    pub fn start_native(&self, data: Arc<dyn Any + Send + Sync>) {
-        let psd = self
-            .psd
-            .get_or_init(|| Box::new(super::PortSpecificData::new()));
-        let _ = psd.native_data.set(data);
-    }
-
-    /// The driver state set by [`Port::start_native`].
-    pub fn native_data<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        let psd = self.psd.get()?;
-        Arc::clone(psd.native_data.get()?).downcast::<T>().ok()
-    }
-
     /// `erts_port_inc_refc(prt)`: a counted reference to this port, for holders that keep
     /// it beyond the callback (`driver_select`, timers).
     pub fn arc(&self) -> PortRef {
         crate::drv::ports::raw::inc_refc(self)
     }
+}
+
+/// `ERTS_ErlDrvPort2Port(port)` from a callback of the port's own driver: the caller holds
+/// the port lock, so the port outlives the callback.
+// Port of erts/emulator/beam/erl_port.h (ERTS_ErlDrvPort2Port), OTP-29.1.1.
+pub(crate) fn drvport2port<'a>(port: DrvPortPtr) -> &'a Port {
+    mem::deref(port.cast::<Port>().cast_const()).expect("a driver callback names its port")
+}
+
+/// The bytes of an `output` callback's buffer.
+pub(crate) fn output_bytes<'a>(buf: *mut std::ffi::c_char, len: usize) -> &'a [u8] {
+    mem::slice(buf.cast::<u8>().cast_const(), len)
+}
+
+/// The `ErlIOVec` of an `outputv` callback.
+pub(crate) fn outputv_ev<'a>(ev: *mut crate::drv::ErlIOVec) -> &'a mut crate::drv::ErlIOVec {
+    mem::deref_mut(ev).expect("outputv passes an ErlIOVec")
+}
+
+/// The command data of a `control` callback.
+pub(crate) fn control_bytes<'a>(buf: *mut std::ffi::c_char, len: usize) -> &'a [u8] {
+    mem::slice(buf.cast::<u8>().cast_const(), len)
+}
+
+/// The reply of a `control` callback: into `*rbuf` when it fits in `rsize` bytes, else into a
+/// `driver_alloc`ed buffer that replaces `*rbuf`. The reply length.
+// Port of erts/emulator/drivers/common/inet_drv.c (ctl_reply), OTP-29.1.1.
+pub(crate) fn ctl_reply(reply: &[u8], rbuf: *mut *mut std::ffi::c_char, rsize: usize) -> isize {
+    let Some(slot) = mem::deref_mut(rbuf) else {
+        return -1;
+    };
+    let len = reply.len();
+    let dst = if slot.is_null() || rsize < len {
+        let buf = crate::drv::binary::alloc(len.max(1)).cast::<std::ffi::c_char>();
+        if buf.is_null() {
+            return -1;
+        }
+        *slot = buf;
+        buf
+    } else {
+        *slot
+    };
+    mem::slice_mut(dst.cast::<u8>(), len).copy_from_slice(reply);
+    len as isize
+}
+
+/// The descriptor behind an `ErlDrvEvent` of `ready_input`/`ready_output`/`stop_select`.
+pub(crate) fn event_fd(event: *mut c_void) -> i32 {
+    crate::drv::task::fd_of(event)
 }
 
 /// `ERL_DRV_READ`.
@@ -173,7 +128,7 @@ impl Port {
     }
 }
 
-/// The driver API of a native driver that erts drivers reach through `erl_driver.h`. Every
+/// The driver API that drivers reach through `erl_driver.h`. Every
 /// call is made from a driver callback, with the port lock held.
 impl Port {
     /// `driver_output(port, buf, len)` (io.c:6427).
@@ -320,9 +275,10 @@ impl Port {
         self.os_pid.store(pid, std::sync::atomic::Ordering::Release);
     }
 
-    /// `erl_drv_init_ack(port, drv_data)` with a started driver (io.c:2927).
-    pub fn init_ack_opened(&self) {
-        self.init_ack(0);
+    /// `erl_drv_init_ack(port, drv_data)` with a started driver (io.c:2927): `drv_data`
+    /// becomes the port's driver data.
+    pub(crate) fn init_ack_opened(&self, drv_data: DrvData) {
+        self.init_ack(drv_data as isize);
     }
 
     /// `erl_drv_init_ack(port, ERL_DRV_ERROR_ERRNO)` with `errno` (io.c:2927).

@@ -15,7 +15,7 @@
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 pub mod ethread;
 /// Thread-event and later-operation pointer primitives.
@@ -166,12 +166,6 @@ struct UnmanagedWakeupData<'a> {
     low: &'a [AtomicU32],
 }
 
-struct UnmanagedTpd {
-    progress: Arc<ThrProgress>,
-    id: usize,
-    wakeup_request: [u64; WAKEUP_DATA_SIZE],
-}
-
 /// `ethr_event`: the platform event a thread sleeps on.
 // Port of erts/include/internal/pthread/ethr_event.h (ethr_event), OTP-29.1.1.
 #[derive(Debug)]
@@ -275,9 +269,6 @@ impl EthrEvent {
 /// The confirmation, callback, and wakeup tables in `ErtsThrPrgrInternalData`.
 pub struct ThrProgress {
     intrnl: raw::Internal,
-    /// The blocker's event (`blocker_event`) and the wait of unmanaged threads for an
-    /// unblock.
-    event: (Mutex<()>, Condvar),
 }
 
 /// The fields of `ErtsThrPrgrMiscData` share one cache line.
@@ -286,6 +277,9 @@ struct Misc {
     lflgs: AtomicU32,
     block_count: AtomicU32,
     blocker_event: AtomicPtr<ethread::ErtsTse>,
+    /// Unmanaged threads waiting in [`block_thread`] for an unblock, linked through
+    /// `tse->next`.
+    unmanaged_blockers: AtomicPtr<ethread::ErtsTse>,
     pref_wakeup_used: AtomicU32,
     managed_count: AtomicU32,
     managed_id: AtomicU32,
@@ -365,7 +359,12 @@ pub fn current_value() -> u64 {
 // Port of erts/emulator/beam/erl_thr_progress.h:245-260, OTP-29.1.1.
 #[inline]
 pub fn later_value() -> u64 {
-    let confirmed = TPD.with_borrow(|tpd| tpd.as_ref().map(|managed| managed.0.borrow().confirmed));
+    let confirmed = TPD.with_borrow(|tpd| {
+        tpd.as_ref()
+            .map(|tpd| tpd.0.borrow())
+            .filter(|tpd| tpd.is_managed)
+            .map(|tpd| tpd.confirmed)
+    });
     let value = match confirmed {
         Some(confirmed) => {
             fence(Ordering::SeqCst);
@@ -390,13 +389,18 @@ pub fn is_managed_thread() -> bool {
     MANAGED_OF.with(Cell::get) != 0
 }
 
-/// Per thread data of a managed thread (erts `ErtsThrPrgrData`).
+/// Per thread data (erts `ErtsThrPrgrData`) of a managed, a registered unmanaged, or a
+/// temporary thread; the fields past `wakeup_request` are used by managed threads only.
+// Port of erts/emulator/beam/erl_thr_progress.h (ErtsThrPrgrData), OTP-29.1.1.
 struct ThrPrgrData {
     progress: Arc<ThrProgress>,
+    /// The managed or unmanaged id; unused for a temporary tpd (erts `-1`).
     id: usize,
+    is_managed: bool,
+    is_blocking: u32,
+    is_temporary: bool,
     /// `tpd->is_deep_sleeper`: poll threads wake scheduler 1 when entering a wait.
     deep_sleeper: bool,
-    is_blocking: u32,
     leader: bool,
     active: bool,
     confirmed: u64,
@@ -472,12 +476,9 @@ impl AuxWorkLater {
 }
 
 thread_local! {
-    /// erts `erts_thr_prgr_data_key__`.
+    /// erts `erts_thr_prgr_data_key__`: the tpd of a managed, a registered unmanaged, or a
+    /// temporary thread.
     static TPD: RefCell<Option<ManagedThread>> = const { RefCell::new(None) };
-    /// `intrnl->unmanaged.callbacks` entry of the registered thread.
-    static UNMANAGED_TPD: RefCell<Option<UnmanagedTpd>> = const { RefCell::new(None) };
-    /// Block nesting of an unmanaged thread (erts temporary `ErtsThrPrgrData`).
-    static UNMANAGED_BLOCKING: Cell<u32> = const { Cell::new(0) };
     /// The thread progress this thread is a managed thread of, compared by address only
     /// (erts_thr_progress_is_managed_thread).
     static MANAGED_OF: Cell<usize> = const { Cell::new(0) };
@@ -522,7 +523,6 @@ impl ThrProgress {
     fn new_with_counts(schedulers: usize, managed: usize, unmanaged: usize) -> Self {
         Self {
             intrnl: raw::Internal::new(schedulers, managed, unmanaged),
-            event: (Mutex::new(()), Condvar::new()),
         }
     }
 
@@ -538,11 +538,6 @@ impl ThrProgress {
     // Port of erl_thr_progress.c:276 (wakeup_unmanaged), OTP-29.1.1.
     fn wakeup_unmanaged(&self, id: usize) {
         self.intrnl.wakeup_unmanaged(id);
-    }
-
-    fn notify_event(&self) {
-        let _guard = self.event.0.lock().unwrap();
-        self.event.1.notify_all();
     }
 
     // Port of erl_thr_progress.c:361 (block_count_dec), OTP-29.1.1.
@@ -640,6 +635,9 @@ impl ThrProgress {
 // Port of erl_thr_progress.c:1308 (block_thread), OTP-29.1.1: callbacks belong to the thread
 // (`cbp = &intrnl->managed.callbacks[tpd->id]`).
 fn block_thread(tpd: &mut ThrPrgrData) -> u32 {
+    if !tpd.is_managed {
+        return block_unmanaged_thread(&tpd.progress);
+    }
     let progress = Arc::clone(&tpd.progress);
     let cbp = progress.intrnl.managed_callbacks(tpd.id);
     let mut lflgs;
@@ -662,6 +660,50 @@ fn block_thread(tpd: &mut ThrPrgrData) -> u32 {
     erts_code_ix_finalize_wait();
     cbp.finalize_wait();
     lflgs
+}
+
+/// `block_thread` of a thread that is not managed: it has no `managed.callbacks` slot (erts
+/// indexes `managed.callbacks[tpd->id]` with the unmanaged or temporary `-1` id there) and is
+/// not counted in `block_count`, so it does not touch the count and sleeps on its own tse
+/// until the unblock clears `LFLG_BLOCK` and wakes it.
+// Port of erl_thr_progress.c:1308 (block_thread) for `!tpd->is_managed`; the waiter link and
+// wait loop are those of erl_process_lock.c (enqueue_waiter, wait_for_locks), OTP-29.1.1.
+fn block_unmanaged_thread(progress: &ThrProgress) -> u32 {
+    let misc = progress.intrnl.misc();
+    let tse = ethread::erts_tse_fetch();
+    let lflgs = loop {
+        tse.uflgs.store(1, Ordering::Relaxed);
+        ethread::tse_push(&misc.unmanaged_blockers, tse);
+        // The unblocker clears `LFLG_BLOCK` and then takes the list: either it sees this tse
+        // or this load sees the flag clear, and the waiter wakes the list itself.
+        if misc.lflgs.load(Ordering::SeqCst) & LFLG_BLOCK == 0 {
+            wakeup_unmanaged_blockers(progress);
+        }
+        loop {
+            ethread::erts_tse_reset(tse);
+            if tse.uflgs.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            ethread::erts_tse_wait(tse);
+        }
+        let lflgs = misc.lflgs.load(Ordering::Relaxed);
+        if lflgs & LFLG_BLOCK == 0 {
+            break lflgs;
+        }
+    };
+    ethread::erts_tse_return(tse);
+    lflgs
+}
+
+/// Wake every unmanaged thread waiting in [`block_unmanaged_thread`].
+fn wakeup_unmanaged_blockers(progress: &ThrProgress) {
+    let mut next = ethread::tse_take(&progress.intrnl.misc().unmanaged_blockers);
+    while let Some(tse) = next {
+        // Read the link first: once woken the waiter may link its tse again.
+        next = tse.next();
+        tse.uflgs.store(0, Ordering::Release);
+        ethread::erts_tse_set(tse);
+    }
 }
 
 /// `outstanding_blocking_code_barriers` (code_ix.c).
@@ -917,7 +959,7 @@ fn request_wakeup_managed(tpd: &mut ThrPrgrData, mut value: u64) {
 }
 
 // Port of erl_thr_progress.c:1172 (request_wakeup_unmanaged), OTP-29.1.1.
-fn request_wakeup_unmanaged(tpd: &mut UnmanagedTpd, value: u64) {
+fn request_wakeup_unmanaged(tpd: &mut ThrPrgrData, value: u64) {
     let progress = Arc::clone(&tpd.progress);
     if progress.has_reached_wakeup(value) {
         progress.wakeup_unmanaged(tpd.id);
@@ -947,54 +989,36 @@ fn request_wakeup_unmanaged(tpd: &mut UnmanagedTpd, value: u64) {
 /// `value`.
 // Port of erts/emulator/beam/erl_thr_progress.c:1214 (erts_thr_progress_wakeup), OTP-29.1.1.
 pub fn erts_thr_progress_wakeup(value: u64) {
-    if let Some(managed) = TPD.with(|tpd| tpd.borrow().clone()) {
-        request_wakeup_managed(&mut managed.0.borrow_mut(), value);
-        return;
-    }
-    UNMANAGED_TPD.with(|tpd| {
-        request_wakeup_unmanaged(
-            tpd.borrow_mut()
-                .as_mut()
-                .expect("erts_thr_progress_wakeup on a registered thread"),
-            value,
-        );
+    with_tpd(|tpd| {
+        let tpd = tpd.expect("erts_thr_progress_wakeup on a registered thread");
+        debug_assert!(!tpd.is_temporary);
+        if tpd.is_managed {
+            request_wakeup_managed(tpd, value);
+        } else {
+            request_wakeup_unmanaged(tpd, value);
+        }
     });
 }
 
 // Port of erl_thr_progress.c:1337 (thr_progress_block), OTP-29.1.1.
-fn thr_progress_block(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
+fn thr_progress_block(tpd: &mut ThrPrgrData, wait: bool) -> u32 {
+    let progress = Arc::clone(&tpd.progress);
     let misc = progress.intrnl.misc();
-    let managed = tpd.is_some();
-    match tpd {
-        Some(tpd) => {
-            tpd.is_blocking += 1;
-            if tpd.is_blocking > 1 {
-                return;
-            }
-            while misc.lflgs.fetch_or(LFLG_BLOCK, Ordering::Relaxed) & LFLG_BLOCK != 0 {
-                block_thread(tpd);
-            }
-        }
-        None => {
-            let nested = UNMANAGED_BLOCKING.get();
-            UNMANAGED_BLOCKING.set(nested + 1);
-            if nested != 0 {
-                return;
-            }
-            while misc.lflgs.fetch_or(LFLG_BLOCK, Ordering::Relaxed) & LFLG_BLOCK != 0 {
-                // Another thread blocks: wait for its unblock like a blocked thread.
-                let mut guard = progress.event.0.lock().unwrap();
-                while misc.lflgs.load(Ordering::Acquire) & LFLG_BLOCK != 0 {
-                    guard = progress.event.1.wait(guard).unwrap();
-                }
-            }
-        }
+    tpd.is_blocking += 1;
+    if tpd.is_blocking > 1 {
+        return 0;
     }
-    // Port of erl_thr_progress.c:1361-1377: `erts_tse_fetch`, publish `blocker_event`, wait.
-    let event = ethread::erts_tse_fetch();
-    ethread::erts_tse_reset(event);
-    raw::blocker_event_store(&misc.blocker_event, event);
-    if managed {
+    while misc.lflgs.fetch_or(LFLG_BLOCK, Ordering::Relaxed) & LFLG_BLOCK != 0 {
+        block_thread(tpd);
+    }
+    debug_assert!(raw::blocker_event_load(&misc.blocker_event).is_none());
+    let event = wait.then(|| {
+        let event = ethread::erts_tse_fetch();
+        ethread::erts_tse_reset(event);
+        raw::blocker_event_store(&misc.blocker_event, event);
+        event
+    });
+    if tpd.is_managed {
         misc.block_count.fetch_sub(1, Ordering::Relaxed);
     }
     let mut bc = misc
@@ -1002,48 +1026,51 @@ fn thr_progress_block(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
         .fetch_and(!BC_FLG_NOT_BLOCKING, MB_WRITE_ORDER)
         & !BC_FLG_NOT_BLOCKING;
     mb_after_write();
-    while bc != 0 {
-        ethread::erts_tse_wait(event);
-        ethread::erts_tse_reset(event);
-        bc = misc.block_count.load(Ordering::Acquire);
+    if let Some(event) = event {
+        while bc != 0 {
+            ethread::erts_tse_wait(event);
+            ethread::erts_tse_reset(event);
+            bc = misc.block_count.load(Ordering::Acquire);
+        }
     }
+    // The tse returns in erts_thr_progress_unblock.
+    bc
 }
 
 // Port of erl_thr_progress.c:1441 (erts_thr_progress_unblock), OTP-29.1.1.
-fn thr_progress_unblock(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
+fn thr_progress_unblock(tpd: &mut ThrPrgrData) {
+    debug_assert!(tpd.is_blocking != 0);
+    tpd.is_blocking -= 1;
+    if tpd.is_blocking != 0 {
+        return;
+    }
+    let progress = Arc::clone(&tpd.progress);
     let misc = progress.intrnl.misc();
     let size = progress.managed_no();
-    let (mut id, break_id, wakeup) = match tpd {
-        Some(tpd) => {
-            tpd.is_blocking -= 1;
-            if tpd.is_blocking != 0 {
-                return;
-            }
-            let break_id = tpd.id;
-            let id = if break_id + 1 >= size {
-                0
-            } else {
-                break_id + 1
-            };
-            misc.block_count.fetch_add(1, Ordering::Relaxed);
-            (id, break_id, id != break_id)
+    let mut wakeup = true;
+    let (mut id, break_id) = if !tpd.is_managed {
+        let id = if tpd.is_temporary { 0 } else { tpd.id % size };
+        (id, id)
+    } else {
+        let break_id = tpd.id;
+        let id = if break_id + 1 >= size {
+            0
+        } else {
+            break_id + 1
+        };
+        if id == break_id {
+            wakeup = false;
         }
-        None => {
-            let nested = UNMANAGED_BLOCKING.get() - 1;
-            UNMANAGED_BLOCKING.set(nested);
-            if nested != 0 {
-                return;
-            }
-            (0, 0, size != 0)
-        }
+        misc.block_count.fetch_add(1, Ordering::Relaxed);
+        (id, break_id)
     };
-    let event = raw::blocker_event_take(&misc.blocker_event);
+    let event = raw::blocker_event_take(&misc.blocker_event)
+        .expect("erts_thr_progress_unblock: blocker_event set by the block");
     misc.block_count
         .fetch_or(BC_FLG_NOT_BLOCKING, Ordering::Release);
     misc.lflgs.fetch_and(!LFLG_BLOCK, MB_WRITE_ORDER);
     mb_after_write();
-    // Unmanaged threads waiting to take `LFLG_BLOCK` wait on this event.
-    progress.notify_event();
+    wakeup_unmanaged_blockers(&progress);
     if wakeup {
         loop {
             if progress.intrnl.confirmations()[id]
@@ -1062,16 +1089,82 @@ fn thr_progress_unblock(progress: &ThrProgress, tpd: Option<&mut ThrPrgrData>) {
             }
         }
     }
-    if let Some(event) = event {
-        ethread::erts_tse_return(event);
+    return_tmp_thr_prgr_data(tpd);
+    ethread::erts_tse_return(event);
+}
+
+/// `perhaps_thr_prgr_data(NULL)`: the tpd in `erts_thr_prgr_data_key__`, if any.
+// Port of erl_thr_progress.c:290 (perhaps_thr_prgr_data), OTP-29.1.1.
+fn perhaps_thr_prgr_data() -> Option<ManagedThread> {
+    TPD.with(|tpd| tpd.borrow().clone())
+}
+
+/// `tmp_thr_prgr_data(NULL)`: the calling thread's tpd, or a temporary one set in the key.
+// Port of erl_thr_progress.c:307,320 (init_tmp_thr_prgr_data, tmp_thr_prgr_data), OTP-29.1.1.
+fn tmp_thr_prgr_data(progress: &Arc<ThrProgress>) -> ManagedThread {
+    if let Some(tpd) = perhaps_thr_prgr_data() {
+        return tpd;
+    }
+    let tpd = ManagedThread(std::rc::Rc::new(RefCell::new(ThrPrgrData::new(
+        Arc::clone(progress),
+        usize::MAX,
+        false,
+        0,
+        true,
+    ))));
+    TPD.with(|key| *key.borrow_mut() = Some(tpd.clone()));
+    tpd
+}
+
+/// Clear a temporary tpd from `erts_thr_prgr_data_key__`; it is freed with its last handle.
+// Port of erl_thr_progress.c:347 (return_tmp_thr_prgr_data), OTP-29.1.1.
+fn return_tmp_thr_prgr_data(tpd: &ThrPrgrData) {
+    if tpd.is_temporary {
+        TPD.with(|key| key.borrow_mut().take());
     }
 }
 
 fn with_tpd<R>(body: impl FnOnce(Option<&mut ThrPrgrData>) -> R) -> R {
-    let Some(tpd) = TPD.with(|tpd| tpd.borrow().clone()) else {
+    let Some(tpd) = perhaps_thr_prgr_data() else {
         return body(None);
     };
     body(Some(&mut tpd.0.borrow_mut()))
+}
+
+/// [`with_tpd`] for code that runs on managed threads only: other threads see `None`.
+fn with_managed_tpd<R>(body: impl FnOnce(Option<&mut ThrPrgrData>) -> R) -> R {
+    with_tpd(|tpd| body(tpd.filter(|tpd| tpd.is_managed)))
+}
+
+impl ThrPrgrData {
+    /// A tpd as `erts_thr_progress_register_{managed,unmanaged}_thread` and
+    /// `init_tmp_thr_prgr_data` initialize it (erl_thr_progress.c, OTP-29.1.1).
+    fn new(
+        progress: Arc<ThrProgress>,
+        id: usize,
+        is_managed: bool,
+        is_blocking: u32,
+        is_temporary: bool,
+    ) -> Self {
+        Self {
+            progress,
+            id,
+            is_managed,
+            is_blocking,
+            is_temporary,
+            deep_sleeper: false,
+            leader: false,
+            active: true,
+            confirmed: 0,
+            leader_current: VAL_WAITING,
+            leader_next: 0,
+            chk_next_ix: 0,
+            // erl_thr_progress.c (init_wakeup_request_array): no slot matches its index.
+            wakeup_request: std::array::from_fn(|ix| (ix as u64).wrapping_sub(1)),
+            leader_umrefc_waiting: -1,
+            leader_umrefc_current: 0,
+        }
+    }
 }
 
 /// The thread progress data of a managed thread, shared by its thread-specific key and the
@@ -1102,7 +1195,7 @@ impl ManagedThread {
 // Port of erl_trace.c (sys_msg_dispatcher_func -> erts_thr_progress_update,
 // erts_thr_progress_leader_update), OTP-29.1.1.
 pub fn erts_thr_progress_update() {
-    with_tpd(|tpd| {
+    with_managed_tpd(|tpd| {
         let tpd = tpd.expect("registered managed thread");
         if update(tpd) {
             leader_update(tpd);
@@ -1113,7 +1206,7 @@ pub fn erts_thr_progress_update() {
 /// Set the calling managed thread's active state.
 // Port of erl_thr_progress.c:952 (erts_thr_progress_active), OTP-29.1.1.
 pub fn erts_thr_progress_active(active: bool) {
-    with_tpd(|tpd| {
+    with_managed_tpd(|tpd| {
         let tpd = tpd.expect("registered managed thread");
         debug_assert_ne!(tpd.active, active);
         set_active(tpd, active);
@@ -1123,13 +1216,13 @@ pub fn erts_thr_progress_active(active: bool) {
 /// Mark the calling managed thread as waiting for thread progress.
 // Port of erl_thr_progress.c:884 (erts_thr_progress_prepare_wait), OTP-29.1.1.
 pub fn erts_thr_progress_prepare_wait() {
-    with_tpd(|tpd| prepare_wait(tpd.expect("registered managed thread")));
+    with_managed_tpd(|tpd| prepare_wait(tpd.expect("registered managed thread")));
 }
 
 /// Finalize the calling managed thread's wait for thread progress.
 // Port of erl_thr_progress.c:913 (erts_thr_progress_finalize_wait), OTP-29.1.1.
 pub fn erts_thr_progress_finalize_wait() {
-    with_tpd(|tpd| finalize_wait(tpd.expect("registered managed thread")));
+    with_managed_tpd(|tpd| finalize_wait(tpd.expect("registered managed thread")));
 }
 
 /// The calling thread's registration with the runtime's thread-progress domain.
@@ -1160,9 +1253,12 @@ pub fn erts_thr_progress_unmanaged_delay() -> UnmanagedDelay<'static> {
 impl Drop for UnmanagedRegistration {
     fn drop(&mut self) {
         self.progress.intrnl.clear_unmanaged_callback_arg(self.id);
-        UNMANAGED_TPD.with(|tpd| {
+        TPD.with(|tpd| {
             let mut tpd = tpd.borrow_mut();
-            if tpd.as_ref().is_some_and(|tpd| tpd.id == self.id) {
+            if tpd.as_ref().is_some_and(|tpd| {
+                let tpd = tpd.0.borrow();
+                !tpd.is_managed && !tpd.is_temporary && tpd.id == self.id
+            }) {
                 tpd.take();
             }
         });
@@ -1310,7 +1406,7 @@ pub fn handle_thr_prgr_later_op(
 // Port of erl_process.c:3576-3579 (scheduler_wait: erts_thr_progress_active(0) and
 // erts_thr_progress_prepare_wait), OTP-29.1.1.
 pub fn scheduler_prepare_wait() {
-    with_tpd(|tpd| {
+    with_managed_tpd(|tpd| {
         if let Some(tpd) = tpd {
             if tpd.active {
                 set_active(tpd, false);
@@ -1324,7 +1420,7 @@ pub fn scheduler_prepare_wait() {
 // Port of erl_process.c:3611,3660 (scheduler_wait: erts_thr_progress_finalize_wait and
 // erts_thr_progress_active(1)), OTP-29.1.1.
 pub fn scheduler_finalize_wait() {
-    with_tpd(|tpd| {
+    with_managed_tpd(|tpd| {
         if let Some(tpd) = tpd {
             finalize_wait(tpd);
             if !tpd.active {
@@ -1336,20 +1432,20 @@ pub fn scheduler_finalize_wait() {
 
 /// Block thread progress: return once every other managed thread is waiting or blocked.
 // Port of erl_thr_progress.c:1386 (erts_thr_progress_block), OTP-29.1.1.
-pub fn block(progress: &ThrProgress) {
-    with_tpd(|tpd| {
-        let tpd = tpd.filter(|tpd| std::ptr::eq(Arc::as_ptr(&tpd.progress), progress));
-        thr_progress_block(progress, tpd);
-    });
+pub fn block(progress: &Arc<ThrProgress>) {
+    let tpd = tmp_thr_prgr_data(progress);
+    let mut tpd = tpd.0.borrow_mut();
+    debug_assert!(Arc::ptr_eq(&tpd.progress, progress));
+    thr_progress_block(&mut tpd, true);
 }
 
 /// Release a [`block`].
 // Port of erl_thr_progress.c:1441 (erts_thr_progress_unblock), OTP-29.1.1.
-pub fn unblock(progress: &ThrProgress) {
-    with_tpd(|tpd| {
-        let tpd = tpd.filter(|tpd| std::ptr::eq(Arc::as_ptr(&tpd.progress), progress));
-        thr_progress_unblock(progress, tpd);
-    });
+pub fn unblock(progress: &Arc<ThrProgress>) {
+    let tpd = perhaps_thr_prgr_data().expect("erts_thr_progress_unblock after a block");
+    let mut tpd = tpd.0.borrow_mut();
+    debug_assert!(Arc::ptr_eq(&tpd.progress, progress));
+    thr_progress_unblock(&mut tpd);
 }
 
 /// Block thread progress from a runtime thread using the process-wide progress state.
@@ -1447,7 +1543,7 @@ pub fn enqueue_later_op(
     lop: *mut ErtsThrPrgrLaterOp,
 ) -> u64 {
     // erts: `ASSERT(esdp && !ERTS_SCHEDULER_IS_DIRTY(esdp))`; only a managed thread has data.
-    let confirmed = with_tpd(|tpd| {
+    let confirmed = with_managed_tpd(|tpd| {
         tpd.expect("enqueue_later_op on a normal scheduler")
             .confirmed
     });
@@ -1462,13 +1558,13 @@ pub fn enqueue_later_op(
 /// `haw_thr_prgr_wakeup(awdp, val)` of the calling normal scheduler.
 // Port of erts/emulator/beam/erl_process.c (haw_thr_prgr_wakeup), OTP-29.1.1.
 pub fn erts_haw_thr_prgr_wakeup(awdp: &mut AuxWorkLater, val: u64) {
-    with_tpd(|tpd| haw_thr_prgr_wakeup(tpd.expect("managed thread"), awdp, val));
+    with_managed_tpd(|tpd| haw_thr_prgr_wakeup(tpd.expect("managed thread"), awdp, val));
 }
 
 /// `haw_thr_prgr_later_cleanup_op_wakeup(awdp, val, size)` of the calling normal scheduler.
 // Port of erts/emulator/beam/erl_process.c (haw_thr_prgr_later_cleanup_op_wakeup), OTP-29.1.1.
 pub fn erts_haw_thr_prgr_later_cleanup_op_wakeup(awdp: &mut AuxWorkLater, val: u64, size: usize) {
-    with_tpd(|tpd| {
+    with_managed_tpd(|tpd| {
         haw_thr_prgr_later_cleanup_op_wakeup(tpd.expect("managed thread"), awdp, val, size);
     });
 }
@@ -1504,7 +1600,7 @@ pub fn thread_progress_wait<R>(wait: impl FnOnce() -> R) -> R {
     // thread and a waking thread is not missed, then prepares to wait. Skipping the
     // deactivation leaves ERTS_THR_PRGR_LFLG_ACTIVE_MASK set, nobody becomes the leader,
     // and a later operation queued by a thread that went idle never runs.
-    let managed = with_tpd(|tpd| {
+    let managed = with_managed_tpd(|tpd| {
         tpd.map(|tpd| {
             let was_active = tpd.active;
             if was_active {
@@ -1516,7 +1612,7 @@ pub fn thread_progress_wait<R>(wait: impl FnOnce() -> R) -> R {
     });
     let result = wait();
     if let Some(was_active) = managed {
-        with_tpd(|tpd| {
+        with_managed_tpd(|tpd| {
             if let Some(tpd) = tpd {
                 finalize_wait(tpd);
                 if was_active && !tpd.active {
@@ -2111,9 +2207,7 @@ mod tests {
         let progress = Arc::new(ThrProgress::new_with_counts(1, 1, 1));
         let woke = Box::leak(Box::new(AtomicBool::new(false)));
         let registration = register_unmanaged_probe(&progress, woke);
-        UNMANAGED_TPD.with(|tpd| {
-            request_wakeup_unmanaged(tpd.borrow_mut().as_mut().unwrap(), 2);
-        });
+        with_tpd(|tpd| request_wakeup_unmanaged(tpd.unwrap(), 2));
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let managed = register_managed_thread(&progress, 0);
@@ -2133,9 +2227,7 @@ mod tests {
         let progress = Arc::new(ThrProgress::new_with_counts(1, 1, 1));
         let woke = Box::leak(Box::new(AtomicBool::new(false)));
         let registration = register_unmanaged_probe(&progress, woke);
-        UNMANAGED_TPD.with(|tpd| {
-            request_wakeup_unmanaged(tpd.borrow_mut().as_mut().unwrap(), 2);
-        });
+        with_tpd(|tpd| request_wakeup_unmanaged(tpd.unwrap(), 2));
         UNREGISTERED_WAKEUP.store(false, Ordering::Relaxed);
         drop(registration);
 
@@ -2176,6 +2268,46 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             assert!(passes.load(Ordering::SeqCst) <= frozen + 2);
             unblock(&progress);
+            stop.store(true, Ordering::SeqCst);
+        });
+    }
+
+    /// Unmanaged threads with a temporary tpd (`tmp_thr_prgr_data`) that find another block
+    /// in place wait in `block_thread` until its unblock, so only one blocks at a time, and
+    /// the temporary tpd leaves the key with the unblock (`return_tmp_thr_prgr_data`).
+    #[test]
+    fn unmanaged_blockers_take_turns() {
+        crate::ethread::ethr_ts_event_key_create();
+        let progress = progress(1);
+        let stop = AtomicBool::new(false);
+        let inside = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let managed = register_managed_thread(&progress, 0);
+                while !stop.load(Ordering::SeqCst) {
+                    scheduler_progress(&managed);
+                }
+                scheduler_prepare_wait();
+                unregister_managed_thread();
+            });
+            let blockers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..200 {
+                            block(&progress);
+                            assert!(erts_thr_progress_is_blocking());
+                            similar_asserts::assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0);
+                            std::thread::yield_now();
+                            inside.fetch_sub(1, Ordering::SeqCst);
+                            unblock(&progress);
+                            assert!(perhaps_thr_prgr_data().is_none());
+                        }
+                    })
+                })
+                .collect();
+            for blocker in blockers {
+                blocker.join().unwrap();
+            }
             stop.store(true, Ordering::SeqCst);
         });
     }

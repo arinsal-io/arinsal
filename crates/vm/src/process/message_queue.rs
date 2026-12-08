@@ -301,15 +301,15 @@ pub(crate) fn erts_msg_attached_data_size_aux(message: &mut MessageWords) -> usi
         0
     };
     let external = this.dist_ext_mut().expect("external term");
-    if external.heap_size < 0 {
-        external.join_payload_fragments();
-        external.heap_size =
-            arinsal_external::external_dist::erts_decode_dist_ext_size(external, true);
+    if external.heap_size() < 0 {
+        // `edep->heap_size = sz`: the size pass stores an accepted size itself
+        // (`ErtsDistExternal::set_heap_size`) and leaves `-1` otherwise.
+        arinsal_external::external_dist::erts_decode_dist_ext_size(external, true, true);
     }
-    if external.heap_size < 0 {
+    if external.heap_size() < 0 {
         return 0;
     }
-    external.heap_size as usize + token_words
+    external.heap_size() as usize + token_words
 }
 
 #[cfg(test)]

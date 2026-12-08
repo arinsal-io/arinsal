@@ -23,7 +23,9 @@ use arinsal_term::raw::{
 pub use external_dec_term::ErtsActiveExportEntryFn;
 use raw::Ep;
 pub use raw::erts_encode_ext_ets;
-pub use raw::{ErtsKillDistConnectionFn, ErtsSendWarningToLoggerNoglFn};
+pub use raw::{
+    ErtsKillDistConnectionFn, ErtsSendErrorToLoggerNoglFn, ErtsSendWarningToLoggerNoglFn,
+};
 
 use arinsal_term::erl_term::{TagValDef, tag_val_def};
 use arinsal_term::{

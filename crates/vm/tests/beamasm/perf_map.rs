@@ -35,7 +35,8 @@ fn boot_with_flags(extra: &[&str]) -> arinsal_vm::Vm {
     let mut argv: Vec<String> = vec!["arinsal".into()];
     argv.extend(extra.iter().map(|flag| (*flag).to_owned()));
     argv.extend(["-noshell".into(), "-noinput".into()]);
-    let launch = arinsal_args::parse(&argv, &env)
+    let pre = arinsal_vm::boot::erts_pre_early_init_cpu_topology();
+    let launch = arinsal_args::parse(&argv, &env, &pre.cpus)
         .unwrap_or_else(|error| panic!("parse flags {extra:?}: {error:?}"));
     let initial_env = [
         ("ROOTDIR".into(), launch.root_dir.clone()),
@@ -45,8 +46,9 @@ fn boot_with_flags(extra: &[&str]) -> arinsal_vm::Vm {
         ("PATH".into(), launch.path.clone()),
     ];
     arinsal_args::configure_emulator_flags(launch.emulator.clone());
-    let workers = arinsal_vm::boot::workers_from_emulator_flags(&launch.emulator);
+    let workers = arinsal_vm::boot::workers_from_emulator_flags(&launch.emulator, &pre.cpus);
     arinsal_vm::boot::erl_start(
+        pre,
         Path::new(&launch.root_dir),
         &launch.boot_args,
         workers,

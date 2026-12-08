@@ -184,21 +184,41 @@ pub(crate) fn write_block_alloc_tag(payload: *mut u64, tag: crate::alloc_util::A
 
 /// Stable storage for `Allctr_t`. Foreign frees share its enqueue side while the owner
 /// exclusively accesses the allocator state.
+///
+/// Word aligned: the cache-line placement comes from the storage, as in erts. The real instances
+/// live in the cache-aligned `ErtsAllocatorState_t` array [`allctr_states_alloc`] gives out, the
+/// `erts_alc_test` ones in a plain `erts_alloc(ERTS_ALC_T_TEST)` block; `dd.q.tail` is first and
+/// padded to whole cache lines ([`DdTail`]).
 // Port of erl_alloc_util.h (Allctr_t) and erl_alloc_util.c (get_used_allctr), OTP-29.1.1.
-#[repr(C, align(128))]
+#[repr(C)]
 pub(crate) struct Allctr {
+    pub(crate) tail: DdTail,
+    /// Everything only the owner touches, `dd.q.head` first, right after the padded tail as in
+    /// `ErtsAllctrDDQueue_t`.
+    state: UnsafeCell<AllctrState>,
     pub(crate) ix: usize,
     /// `allctr->thread_safe`: users other than the owner take `mutex` (`ts` of
     /// `erts_alcu_start`).
     pub(crate) thread_safe: bool,
-    /// `allctr->mutex`, taken around every operation on a thread-safe instance.
-    pub(crate) mutex: parking_lot::Mutex<()>,
-    pub(crate) tail: DdTail,
+    /// `allctr->mutex` (`erts_mtx_t`), taken around every operation on a thread-safe instance.
+    mutex: crate::ethread::ErtsMtx,
     pub(crate) cpool_stat: CpoolStat,
     /// `allctr->try_set_dyn_param` and `allctr->sbc_threshold` are shared with the BIF.
     try_set_dyn_sbct: fn(&AtomicUsize, usize) -> bool,
     sbc_threshold: AtomicUsize,
-    state: UnsafeCell<AllctrState>,
+    /// `ERTS_ALC_IS_CPOOL_ENABLED(allctr)`, fixed at start.
+    cpool_enabled: bool,
+    /// `allctr->largest_mbc_size` (`MAX(lmbcs, smbcs)`), `allctr->smallest_mbc_size`
+    /// (`smbcs`) and `allctr->mbc_growth_stages` (`MAX(1, mbcgs)`), fixed at start.
+    pub(crate) largest_mbc_size: usize,
+    pub(crate) smallest_mbc_size: usize,
+    pub(crate) mbc_growth_stages: usize,
+    /// `allctr->mbcs` and `allctr->sbcs`, indexed by `sbc`: the owner updates them, and
+    /// `erts_alcu_foreign_size` reads them racily.
+    cstats: [crate::alloc_util::CarriersStats; 2],
+    /// `allctr->fix`: the `ErtsAlcFixList_t` array, empty (erts' null) unless this is a
+    /// `fix_alloc` instance.
+    fix: Box<[crate::instances::FixList]>,
 }
 
 // SAFETY: AllocUtil is the only owner of state access. Foreign threads share only the
@@ -211,16 +231,23 @@ impl Allctr {
         thread_safe: bool,
         sbc_threshold: usize,
         try_set_dyn_sbct: fn(&AtomicUsize, usize) -> bool,
+        options: &crate::alloc_util::AllocUtilOptions,
         state: AllctrState,
     ) -> Self {
         Self {
             ix,
             thread_safe,
-            mutex: parking_lot::Mutex::new(()),
+            mutex: crate::ethread::ErtsMtx::new(),
             tail: DdTail::new(),
             cpool_stat: CpoolStat::default(),
             try_set_dyn_sbct,
             sbc_threshold: AtomicUsize::new(sbc_threshold),
+            cpool_enabled: state.cpool_enabled(),
+            largest_mbc_size: options.lmbcs.max(options.smbcs),
+            smallest_mbc_size: options.smbcs,
+            mbc_growth_stages: options.mbcgs.max(1),
+            cstats: Default::default(),
+            fix: crate::instances::fix_lists(state.allocation_type()),
             state: UnsafeCell::new(state),
         }
     }
@@ -280,6 +307,20 @@ pub(crate) fn with_allctr_carrier<R>(
     f(state, crr)
 }
 
+/// The owner-only fields of the `Allctr_t *` at `owner`, changed in place without a lock, as an
+/// `allctr->creating_mbc`/`destroying_mbc` callback and `erts_alc_test` op `0xf17` change them:
+/// the callback runs inside an operation of the instance, which does not touch its state across
+/// the call, and op `0xf17` runs while no thread uses the test allocator.
+pub(crate) fn with_allctr_state<R>(
+    owner: usize,
+    f: impl FnOnce(&mut crate::alloc_util::AllctrState) -> R,
+) -> R {
+    // SAFETY: no other reference to the instance's state is used for the duration of the call
+    // (the contract above): an operation calling a callback passes its own `Allctr_t *` and
+    // resumes only after the callback returns.
+    f(unsafe { &mut *carrier_allctr(owner).state.get() })
+}
+
 /// Runs `f` on the state of the `Allctr_t *` at `owner` under `allctr->mutex` when the
 /// instance is thread safe, as `erts_alcu_alloc_ts` and its siblings do.
 pub(crate) fn with_allctr_ts<R>(
@@ -287,18 +328,61 @@ pub(crate) fn with_allctr_ts<R>(
     f: impl FnOnce(&mut crate::alloc_util::AllctrState) -> R,
 ) -> R {
     let allctr = carrier_allctr(owner);
-    let _lock = allctr.thread_safe.then(|| allctr.mutex.lock());
+    let _lock = allctr
+        .thread_safe
+        .then(|| std::pin::Pin::static_ref(&allctr.mutex).lock());
     // SAFETY: a thread-safe instance is only touched under its mutex, held above; any other
     // instance is touched only by its owner, the caller.
     f(unsafe { &mut *allctr.state.get() })
 }
 
-/// The `Allctr_t` that [`std::sync::Arc::into_raw`] gave the address `owner` of, as
-/// `erts_alc_test` op `0xf04` takes back the allocator op `0xf03` started.
-pub(crate) fn allctr_from_raw(owner: usize) -> std::sync::Arc<Allctr> {
-    // SAFETY: `owner` came from `Arc::into_raw` of an `Allctr` (op 0xf03), and op 0xf04 is
-    // its one release.
-    unsafe { std::sync::Arc::from_raw(std::ptr::with_exposed_provenance::<Allctr>(owner)) }
+/// `ERTS_ALC_CACHE_LINE_ALIGN_SIZE(sizeof(Allctr_t))`: the stride of the `ErtsAllocatorState_t`
+/// array of erl_alloc.c, whose union members pad each strategy's state to whole cache lines.
+// Port of erts/emulator/beam/erl_alloc.c (ErtsAllocatorState_t), OTP-29.1.1.
+pub(crate) const ALLCTR_STATE_SIZE: usize =
+    crate::typed::erts_alc_cache_line_align_size(size_of::<Allctr>());
+
+// `erts_alloc` payloads are word aligned; op 0xf03 places an `Allctr_t` in one.
+const _: () = assert!(align_of::<Allctr>() <= size_of::<usize>());
+
+/// The `ErtsAllocatorState_t` storage of `count` instances, as `start_au_allocator` takes it:
+/// one `erts_sys_alloc` block rounded up to a cache line, never freed. Instance `i` lives at
+/// `base + i * ALLCTR_STATE_SIZE`.
+// Port of erts/emulator/beam/erl_alloc.c (start_au_allocator), OTP-29.1.1.
+pub(crate) fn allctr_states_alloc(count: usize, name_prefix: &str) -> usize {
+    use crate::typed::ERTS_CACHE_LINE_SIZE;
+    let states = erts_sys_alloc(count * ALLCTR_STATE_SIZE + ERTS_CACHE_LINE_SIZE - 1);
+    if states.is_null() {
+        eprintln!("Failed to allocate allocator states for {name_prefix}alloc");
+        std::process::abort();
+    }
+    let addr = states.expose_provenance();
+    if addr & (ERTS_CACHE_LINE_SIZE - 1) != 0 {
+        (addr & !(ERTS_CACHE_LINE_SIZE - 1)) + ERTS_CACHE_LINE_SIZE
+    } else {
+        addr
+    }
+}
+
+/// Writes `allctr` into the `Allctr_t` storage at `at` (an [`allctr_states_alloc`] slot or an
+/// `erts_alloc` block of at least `size_of::<Allctr>()` bytes) and returns it there, where it
+/// stays: carrier owner words and the delayed-dealloc marker name that address.
+pub(crate) fn allctr_init_at(at: usize, allctr: Allctr) -> &'static Allctr {
+    let ptr = std::ptr::with_exposed_provenance_mut::<Allctr>(at);
+    assert!(ptr.is_aligned() && !ptr.is_null());
+    // SAFETY: `at` is aligned (checked) writable storage of `size_of::<Allctr>()` bytes the
+    // caller hands over: it is not freed while the instance is in use ([`allctr_drop_at`]).
+    unsafe {
+        ptr.write(allctr);
+        &*ptr
+    }
+}
+
+/// Drops the `Allctr_t` at `owner` in place, before op `0xf04` frees its `erts_alloc` block.
+pub(crate) fn allctr_drop_at(owner: usize) {
+    // SAFETY: `owner` holds an `Allctr` [`allctr_init_at`] wrote (op 0xf03), stopped and no
+    // longer referenced; op 0xf04 is its one release.
+    unsafe { std::ptr::with_exposed_provenance_mut::<Allctr>(owner).drop_in_place() }
 }
 
 /// `allctr->thread_safe` of the `Allctr_t *` at `owner`.
@@ -309,14 +393,38 @@ pub(crate) fn allctr_thread_safe(owner: usize) -> bool {
 
 /// `allctr->mutex` of the `Allctr_t *` at `owner`.
 #[inline(always)]
-pub(crate) fn allctr_mutex(owner: usize) -> &'static parking_lot::Mutex<()> {
-    &carrier_allctr(owner).mutex
+pub(crate) fn allctr_mutex(owner: usize) -> std::pin::Pin<&'static crate::ethread::ErtsMtx> {
+    std::pin::Pin::static_ref(&carrier_allctr(owner).mutex)
 }
 
 /// Statistics held at `allctr->cpool.stat`.
 #[inline(always)]
 pub(crate) fn allctr_cpool_stat(owner: usize) -> &'static CpoolStat {
     &carrier_allctr(owner).cpool_stat
+}
+
+/// `allctr->mbcs` (`sbc == false`) or `allctr->sbcs` of the `Allctr_t *` at `owner`.
+#[inline(always)]
+pub(crate) fn allctr_cstats(owner: usize, sbc: bool) -> &'static crate::alloc_util::CarriersStats {
+    &carrier_allctr(owner).cstats[usize::from(sbc)]
+}
+
+/// `allctr->fix` of the `Allctr_t *` at `owner`.
+#[inline(always)]
+pub(crate) fn allctr_fix(owner: usize) -> &'static [crate::instances::FixList] {
+    &carrier_allctr(owner).fix
+}
+
+/// `ERTS_ALC_IS_CPOOL_ENABLED` of the `Allctr_t *` at `owner`.
+#[inline(always)]
+pub(crate) fn allctr_cpool_enabled(owner: usize) -> bool {
+    carrier_allctr(owner).cpool_enabled
+}
+
+/// The `Allctr_t` fields fixed at start, for the owner and foreign readers alike.
+#[inline(always)]
+pub(crate) fn allctr(owner: usize) -> &'static Allctr {
+    carrier_allctr(owner)
 }
 
 /// Read `allctr->sbc_threshold` as an allocator operation observes it.

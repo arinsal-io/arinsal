@@ -49,7 +49,6 @@ mod erl_unicode_normalize;
 pub(crate) mod erts_debug;
 pub(crate) mod external;
 pub(crate) mod external_dec;
-pub(crate) mod external_dist;
 pub(crate) mod misc;
 pub(crate) mod register;
 pub(crate) mod sys;

@@ -1,0 +1,236 @@
+//! Raw access to the `struct dist_entry_` fields below the runtime: the `rwmtx`-protected
+//! cells, the entry allocation that keeps `DistEntryHead` first in its entry, and the cast
+//! from `edep->dep` back to that entry.
+//!
+//! Port of erts/emulator/beam/erl_node_tables.h (`struct dist_entry_`: `rwmtx` and the fields
+//! it protects), erl_node_tables.c (`dist_table_alloc`) and dist.h (`erts_de_rlock`,
+//! `erts_de_rwlock`), OTP-29.1.1. All `unsafe` for those fields lives here.
+
+use crate::node_table::{DistEntryHead, DistEntryRw, ErtsDistCache};
+use crate::{Atom, MagicBin, MagicPayload};
+use arinsal_alloc::ethread::{EthrRwMutexReadGuard, EthrRwMutexWriteGuard};
+use arinsal_alloc::typed::ErtsAlcType;
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::ptr::NonNull;
+
+/// A `struct dist_entry_` field behind one of its locks. The fields `rwmtx` protects live in
+/// cells guarded by it, as does what `qlock` protects. Inside them, a field erts writes while
+/// holding only `erts_de_rlock(dep)` has its own cell: the connection has one controller
+/// (`dep->cid`: `opts`, `tmp_out_queue`, `finalized_out_queue`, the cache's `out_arr`) and one
+/// input handler (`sequences`, the cache's `in_arr`), and each touches only its own fields
+/// ([`DeOwned::with`]). Every other writer holds `erts_de_rwlock(dep)`.
+// Port of erts/emulator/beam/erl_node_tables.h (struct dist_entry_: rwmtx, qlock) and the
+// fields dist.c (dist_ctrl_set_opt_3, dist_ctrl_get_data_1, erts_dist_command,
+// erts_net_message) and external.c (erts_prepare_dist_ext) write under `erts_de_rlock`,
+// OTP-29.1.1.
+pub struct DeOwned<T>(UnsafeCell<T>);
+
+// SAFETY: a shared `DeOwned` is reached only through its lock's guards or, for a field with a
+// single owner, through `with` by that owner (type doc).
+unsafe impl<T: Send> Sync for DeOwned<T> {}
+
+impl<T> DeOwned<T> {
+    /// A cell holding `value`.
+    pub const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    /// The field under `erts_de_rwlock(dep)`.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+
+    /// The field under `erts_de_rlock(dep)`, used by its owner: the connection's controller or
+    /// its input handler.
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        // SAFETY: erts' ownership rule for this field (type doc) makes the caller the only
+        // thread touching it while it holds the read lock; writers hold the write lock, which
+        // excludes the caller. The closure scope keeps the borrow from escaping.
+        f(unsafe { &mut *self.0.get() })
+    }
+
+    /// The cell's address, for a raw place projection of one of its fields.
+    pub const fn as_ptr(&self) -> *mut T {
+        self.0.get()
+    }
+
+    /// The cell's value for as long as `held`, the exclusive guard of its lock, lives.
+    ///
+    /// # Safety
+    /// `held` is the write or mutex guard of the lock that protects this cell.
+    pub unsafe fn locked_exclusive<'a, G>(&'a self, held: G) -> Exclusive<'a, G, T> {
+        // SAFETY: the caller's contract: `held` excludes every other access for `'a`.
+        let data = unsafe { &mut *self.0.get() };
+        Exclusive { _held: held, data }
+    }
+}
+
+impl<T: Default> Default for DeOwned<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T> std::fmt::Debug for DeOwned<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeOwned(..)")
+    }
+}
+
+/// A locked cell's value under an exclusive guard.
+pub struct Exclusive<'a, G, T> {
+    _held: G,
+    data: &'a mut T,
+}
+
+impl<G, T> Deref for Exclusive<'_, G, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.data
+    }
+}
+
+impl<G, T> DerefMut for Exclusive<'_, G, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.data
+    }
+}
+
+/// `dep` with `erts_de_rlock(dep)` held: the fields external.c reads, and `rest`, the
+/// runtime's other fields under `dep->rwmtx`.
+pub struct DeReadLock<'a, T = ()> {
+    _held: EthrRwMutexReadGuard<'a>,
+    rw: &'a DistEntryRw,
+    /// The runtime's fields of `struct dist_entry_` under `dep->rwmtx`.
+    pub rest: &'a T,
+}
+
+/// `dep` with `erts_de_rwlock(dep)` held.
+pub struct DeWriteLock<'a, T = ()> {
+    _held: EthrRwMutexWriteGuard<'a>,
+    rw: &'a mut DistEntryRw,
+    /// The runtime's fields of `struct dist_entry_` under `dep->rwmtx`.
+    pub rest: &'a mut T,
+}
+
+impl<T> Deref for DeReadLock<'_, T> {
+    type Target = DistEntryRw;
+
+    fn deref(&self) -> &DistEntryRw {
+        self.rw
+    }
+}
+
+impl<T> Deref for DeWriteLock<'_, T> {
+    type Target = DistEntryRw;
+
+    fn deref(&self) -> &DistEntryRw {
+        self.rw
+    }
+}
+
+impl<T> DerefMut for DeWriteLock<'_, T> {
+    fn deref_mut(&mut self) -> &mut DistEntryRw {
+        self.rw
+    }
+}
+
+/// A lock field of an entry, pinned where the entry lives.
+fn pinned<T>(lock: &T) -> Pin<&T> {
+    // SAFETY: every `DistEntryHead` is built by [`alloc_dist_entry`] inside its entry, the
+    // inline payload of a magic binary that never moves, so neither do its lock fields.
+    unsafe { Pin::new_unchecked(lock) }
+}
+
+/// The runtime's `struct dist_entry_`: a `#[repr(C)]` type whose first field is the
+/// [`DistEntryHead`] [`alloc_dist_entry`] hands its constructor.
+///
+/// # Safety
+/// The implementor is `#[repr(C)]` with the head at offset 0, it is the only implementor, and
+/// its constructor stores the head it receives in that field.
+pub unsafe trait DistEntryOuter: MagicPayload {}
+
+/// `dist_table_alloc`: a new `ERTS_ALC_T_DIST_ENTRY` magic binary with `refc = -1` holding
+/// the entry `build` makes around the head for `sysname`, an idle entry whose connection id
+/// is `connection_id`.
+// Port of erts/emulator/beam/erl_node_tables.c (dist_table_alloc), OTP-29.1.1.
+pub fn alloc_dist_entry<R: DistEntryOuter>(
+    sysname: Atom,
+    connection_id: u32,
+    refn: [u32; 3],
+    build: impl FnOnce(DistEntryHead) -> R,
+) -> NonNull<R> {
+    let entry = build(DistEntryHead::new(sysname, connection_id));
+    MagicBin::create_table_owned(ErtsAlcType::DIST_ENTRY, entry, refn, -1)
+}
+
+impl DistEntryHead {
+    /// The entry around this head: `edep->dep` as the runtime's `DistEntry *`.
+    pub fn outer<R: DistEntryOuter>(&self) -> &R {
+        // SAFETY: a head exists only inside the entry `alloc_dist_entry` built around it, at
+        // offset 0 of the single `DistEntryOuter` type; the borrow of the head borrows it.
+        unsafe { &*std::ptr::from_ref(self).cast::<R>() }
+    }
+
+    /// `erts_de_rlock(dep)` for external.c, which reads only [`DistEntryRw`].
+    // Port of erts/emulator/beam/dist.h (erts_de_rlock), OTP-29.1.1.
+    pub fn rlock(&self) -> DeReadLock<'_> {
+        static NO_REST: DeOwned<()> = DeOwned::new(());
+        // SAFETY: `()` has no state to protect.
+        unsafe { self.rlock_with(&NO_REST) }
+    }
+
+    /// `erts_de_rlock(dep)` with the runtime's fields `rest`.
+    ///
+    /// # Safety
+    /// `rest` is the cell of this entry's fields that `dep->rwmtx` protects.
+    // Port of erts/emulator/beam/dist.h (erts_de_rlock), OTP-29.1.1.
+    pub unsafe fn rlock_with<'a, T>(&'a self, rest: &'a DeOwned<T>) -> DeReadLock<'a, T> {
+        let held = pinned(&self.rwmtx).read();
+        // SAFETY: the read lock of `dep->rwmtx` protects both cells (caller's contract for
+        // `rest`) and excludes every writer for `'a`.
+        let (rw, rest) = unsafe { (&*self.rw.0.get(), &*rest.0.get()) };
+        DeReadLock {
+            _held: held,
+            rw,
+            rest,
+        }
+    }
+
+    /// `erts_de_rwlock(dep)` with the runtime's fields `rest`.
+    ///
+    /// # Safety
+    /// `rest` is the cell of this entry's fields that `dep->rwmtx` protects.
+    // Port of erts/emulator/beam/dist.h (erts_de_rwlock), OTP-29.1.1.
+    pub unsafe fn rwlock_with<'a, T>(&'a self, rest: &'a DeOwned<T>) -> DeWriteLock<'a, T> {
+        let held = pinned(&self.rwmtx).write();
+        // SAFETY: the write lock of `dep->rwmtx` protects both cells (caller's contract for
+        // `rest`) and excludes every other access for `'a`.
+        let (rw, rest) = unsafe { (&mut *self.rw.0.get(), &mut *rest.0.get()) };
+        DeWriteLock {
+            _held: held,
+            rw,
+            rest,
+        }
+    }
+
+    /// `dep->cache` as `erts_dist_command` reads it: without `dep->rwmtx`, under the lock of
+    /// the controlling port.
+    ///
+    /// # Safety
+    /// The caller holds the lock of the port controlling this entry. `dep->cache` changes only
+    /// under the write lock at connection setup and teardown, which for a port controller run
+    /// with the port locked (`setnode_3`, `erts_do_net_exits`), so the port lock excludes
+    /// those writers.
+    // Port of erts/emulator/beam/dist.c (erts_dist_command:
+    // erts_encode_ext_dist_header_finalize(ob, dep, ...)), OTP-29.1.1.
+    pub unsafe fn port_controller_cache(&self) -> Option<&ErtsDistCache> {
+        let rw = self.rw.0.get();
+        // SAFETY: only `cache` is read, through a raw place projection; the caller's port lock
+        // excludes its writers.
+        unsafe { (*std::ptr::addr_of!((*rw).cache)).as_deref() }
+    }
+}

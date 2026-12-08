@@ -5,7 +5,7 @@ use super::{DistInput, ErtsConMonLnkSeqCleanup, ErtsDistExternal, ErtsDistExtern
 use crate::erl_rbtree::raw::{Links, Rbt, YieldState};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_external::external_dist::erts_make_dist_ext_copy;
-use arinsal_term::dist_ext::{DistExtFragment, ExternalHeader, dist_ext_words};
+use arinsal_term::dist_ext::{DistExtFragment, ExternalHeader, erts_dist_ext_size};
 use arinsal_term::message::{
     HFRAG_MEM_OFFSET, NodeFragment, from_message_buffer, into_message_buffer,
 };
@@ -80,15 +80,12 @@ impl DistSeqTree {
     // Port of erts/emulator/beam/dist.c (erts_net_message, ERTS_PREP_DIST_EXT_FRAG), OTP-29.1.1.
     pub(crate) fn start<'dep>(
         &mut self,
-        seq_id: u64,
-        frag_id: u64,
         ctl_len: usize,
         edep: &ErtsDistExternal<'dep>,
     ) -> Option<Option<DistInput<'dep>>> {
+        let (seq_id, frag_id) = (edep.data().seq_id, edep.data().frag_id);
         let used = ctl_len.max(NODE_WORDS);
-        let continuations = usize::try_from(frag_id - 1).ok()?;
-        let words = dist_ext_words(edep.attab.size(), continuations)
-            .and_then(|extra| used.checked_add(extra))?;
+        let words = erts_dist_ext_size(edep).and_then(|extra| used.checked_add(extra))?;
         let mut hfrag = NodeFragment::new_message_buffer(words);
         hfrag.set_head_used(used);
         let node: NodePtr = into_message_buffer(hfrag).as_ptr().cast();
@@ -104,9 +101,9 @@ impl DistSeqTree {
             free_message_buffer(node);
             return None;
         }
-        let edep = erts_make_dist_ext_copy(edep);
-        // SAFETY: the buffer reserves the descriptor and its continuations after the control.
-        unsafe { ExternalHeader::place(ext_thin(node), continuations, edep) };
+        let copy = erts_make_dist_ext_copy(edep);
+        // SAFETY: the buffer reserves the descriptor and its `data[]` after the control.
+        unsafe { ExternalHeader::place(ext_thin(node), copy) };
         // SAFETY: this controller is the sole writer under the entry lock and has initialized cnt.
         unsafe {
             if frag_id > 1 {
@@ -114,18 +111,21 @@ impl DistSeqTree {
                 return Some(None);
             }
         }
-        self.finish_fragment(seq_id, frag_id, None)
+        // The first fragment in the sequence was also the last fragment.
+        self.finish_fragment(edep.data(), false)
     }
 
-    /// Find and append a continuation by sequence id, deleting the tree node on completion.
+    /// Find the sequence of `ede_data` (`ede.data`), store it when it is a continuation
+    /// (`frag_cont`, `erts_dist_ext_frag`), check the order, and delete the tree node on
+    /// completion.
     // Port of erts/emulator/beam/dist.c (erts_net_message, ERTS_PREP_DIST_EXT_FRAG_CONT),
     // OTP-29.1.1.
     pub(crate) fn finish_fragment<'dep>(
         &mut self,
-        seq_id: u64,
-        frag_id: u64,
-        data: Option<ErtsDistExternalData>,
+        ede_data: &ErtsDistExternalData<'_>,
+        frag_cont: bool,
     ) -> Option<Option<DistInput<'dep>>> {
+        let (seq_id, frag_id) = (ede_data.seq_id, ede_data.frag_id);
         // SAFETY: the entry lock keeps every linked, initialized node live.
         let node = unsafe { self.0.lookup(|x| seq_id.cmp(&(*x).seq_id)) };
         if node.is_null() {
@@ -133,9 +133,7 @@ impl DistSeqTree {
         }
         // SAFETY: lookup found a live node, and the entry lock grants exclusive access.
         unsafe {
-            if let Some(data) = data
-                && !(*ext(node).as_ptr()).set_fragment(frag_id, data)
-            {
+            if frag_cont && !(*ext(node).as_ptr()).erts_dist_ext_frag(ede_data) {
                 return None;
             }
             if (*node).cnt as u64 != frag_id {

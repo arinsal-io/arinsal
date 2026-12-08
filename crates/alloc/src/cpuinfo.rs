@@ -1,10 +1,12 @@
-//! Logical processor counts and cgroup CPU quota.
+//! `erts_cpu_info_t`: logical processor counts, the process affinity set, the cgroup CPU quota
+//! and the detected topology.
 //!
-//! Port of erts/lib_src/common/erl_misc_utils.c (erts_cpu_info_update, read_cpu_quota,
-//! get_cgroup_path), OTP-29.1.1. `std::thread::available_parallelism` is not used because it
-//! folds the quota into the affinity count, while erts keeps the four numbers apart.
-
-use std::sync::{OnceLock, RwLock};
+//! Port of erts/lib_src/common/erl_misc_utils.c (erts_cpu_info_t, erts_cpu_info_create,
+//! erts_cpu_info_update, erts_get_cpu_*, erts_is_cpu_available, erts_bind_to_cpu,
+//! erts_unbind_from_cpu, read_topology, read_cpu_quota, get_cgroup_path), OTP-29.1.1.
+//! `std::thread::available_parallelism` is not used because it folds the quota into the
+//! affinity count, while erts keeps the four numbers apart. Each owner holds its own instance,
+//! as erts does (erl_cpu_topology.c `static cpuinfo`, ethr_aux.c `ethr_cpu_info__`).
 
 /// One row from `erts_cpu_topology_t`, in the order used by ERTS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,32 +25,220 @@ pub struct CpuTopologyEntry {
     pub logical: i32,
 }
 
-/// Detected hardware topology, sorted like `erts_get_cpu_topology` returns it.
-// Port of erts/lib_src/common/erl_misc_utils.c (erts_get_cpu_topology), OTP-29.1.1.
-pub fn cpu_topology() -> &'static [CpuTopologyEntry] {
-    static TOPOLOGY: OnceLock<Vec<CpuTopologyEntry>> = OnceLock::new();
-    TOPOLOGY.get_or_init(read_cpu_topology)
+/// `struct erts_cpu_info_t_`.
+// Port of erts/lib_src/common/erl_misc_utils.c (struct erts_cpu_info_t_), OTP-29.1.1.
+#[derive(Clone, Debug)]
+pub struct ErtsCpuInfo {
+    configured: i32,
+    online: i32,
+    available: i32,
+    quota: i32,
+    /// `topology` / `topology_size`.
+    topology: Vec<CpuTopologyEntry>,
+    /// `cpuset`: the process affinity mask (ERTS_HAVE_MISC_UTIL_AFFINITY_MASK__).
+    #[cfg(target_os = "linux")]
+    cpuset: rustix::thread::CpuSet,
 }
 
-// Port of erts/lib_src/common/erl_misc_utils.c (erts_cpu_info_update), OTP-29.1.1.
-fn read_cpu_topology() -> Vec<CpuTopologyEntry> {
-    #[cfg(target_os = "linux")]
-    {
-        read_linux_cpu_topology()
+/// `EINVAL` of the `erts_*_cpu` functions.
+#[cfg(target_os = "linux")]
+const EINVAL: i32 = 22;
+/// `ENOTSUP`, the platform value erts returns negated when a count is unknown.
+#[cfg(target_os = "linux")]
+const ENOTSUP: i32 = 95;
+#[cfg(not(target_os = "linux"))]
+const ENOTSUP: i32 = 45;
+
+impl ErtsCpuInfo {
+    /// `erts_cpu_info_create()`: every count starts at -1 and is read without the topology.
+    // Port of erts/lib_src/common/erl_misc_utils.c (erts_cpu_info_create), OTP-29.1.1.
+    pub fn erts_cpu_info_create() -> Self {
+        let mut cpuinfo = Self {
+            configured: -1,
+            online: -1,
+            available: -1,
+            quota: -1,
+            topology: Vec::new(),
+            #[cfg(target_os = "linux")]
+            cpuset: rustix::thread::CpuSet::new(),
+        };
+        cpuinfo.erts_cpu_info_update(true);
+        cpuinfo
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Vec::new()
+
+    /// `erts_cpu_info_update(cpuinfo, skip_read_topology)`: re-reads the counts, the affinity
+    /// set, the quota and (unless skipped) the topology; returns whether anything changed.
+    // Port of erts/lib_src/common/erl_misc_utils.c (erts_cpu_info_update), OTP-29.1.1.
+    pub fn erts_cpu_info_update(&mut self, skip_read_topology: bool) -> bool {
+        let mut changed = false;
+        let (configured, online) = configured_and_online();
+        let configured = i32::try_from(configured).unwrap_or(i32::MAX);
+        let mut online = i32::try_from(online).unwrap_or(i32::MAX);
+        if online > configured {
+            online = configured;
+        }
+        if self.configured != configured {
+            changed = true;
+        }
+        if self.online != online {
+            changed = true;
+        }
+        let mut available = 0;
+        #[cfg(target_os = "linux")]
+        if let Ok(cpuset) = rustix::thread::sched_getaffinity(None) {
+            if !changed && cpuset != self.cpuset {
+                changed = true;
+            }
+            if !changed {
+                available = self.available;
+            } else {
+                self.cpuset = cpuset;
+                available = i32::try_from(cpuset.count()).unwrap_or(i32::MAX);
+            }
+        }
+        if available > online || available == 0 {
+            // Zero "shouldn't happen"; erts then uses the online count.
+            available = online;
+        }
+        if self.available != available {
+            changed = true;
+        }
+        let quota = i32::try_from(read_cpu_quota(online.max(0) as usize)).unwrap_or(i32::MAX);
+        if self.quota != quota {
+            changed = true;
+        }
+        self.configured = configured;
+        self.online = online;
+        self.available = available;
+        self.quota = quota;
+        let topology = if skip_read_topology {
+            Vec::new()
+        } else {
+            read_topology(self)
+        };
+        if topology != self.topology {
+            changed = true;
+            self.topology = topology;
+        }
+        changed
+    }
+
+    /// `erts_get_cpu_configured`: the count, or `-ENOTSUP` when unknown.
+    pub fn erts_get_cpu_configured(&self) -> i32 {
+        if self.configured <= 0 {
+            -ENOTSUP
+        } else {
+            self.configured
+        }
+    }
+
+    /// `erts_get_cpu_online`.
+    pub fn erts_get_cpu_online(&self) -> i32 {
+        if self.online <= 0 {
+            -ENOTSUP
+        } else {
+            self.online
+        }
+    }
+
+    /// `erts_get_cpu_available`.
+    pub fn erts_get_cpu_available(&self) -> i32 {
+        if self.available <= 0 {
+            -ENOTSUP
+        } else {
+            self.available
+        }
+    }
+
+    /// `erts_get_cpu_quota`.
+    pub fn erts_get_cpu_quota(&self) -> i32 {
+        if self.quota <= 0 {
+            -ENOTSUP
+        } else {
+            self.quota
+        }
+    }
+
+    /// `erts_is_cpu_available(cpuinfo, id)`: `id` is in the affinity set. Without an affinity
+    /// mask (macOS) erts answers 0.
+    // Port of erts/lib_src/common/erl_misc_utils.c (erts_is_cpu_available), OTP-29.1.1.
+    pub fn erts_is_cpu_available(&self, id: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            usize::try_from(id)
+                .ok()
+                .filter(|&id| id < rustix::thread::CpuSet::MAX_CPU)
+                .is_some_and(|id| self.cpuset.is_set(id))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    /// `erts_get_cpu_topology(cpuinfo, ...)`: the topology read by the last update.
+    pub fn erts_get_cpu_topology(&self) -> &[CpuTopologyEntry] {
+        &self.topology
+    }
+
+    /// `erts_bind_to_cpu(cpuinfo, cpu)`: binds the calling thread to `cpu`. Returns 0 or a
+    /// negated errno; a negative `cpu` probes support (`-EINVAL` when binding is supported).
+    // Port of erts/lib_src/common/erl_misc_utils.c (erts_bind_to_cpu), OTP-29.1.1.
+    pub fn erts_bind_to_cpu(&self, cpu: i32) -> i32 {
+        #[cfg(target_os = "linux")]
+        {
+            if cpu < 0 || !self.erts_is_cpu_available(cpu) {
+                return -EINVAL;
+            }
+            let mut bind_set = rustix::thread::CpuSet::new();
+            bind_set.set(cpu as usize);
+            set_thr_affinity(&bind_set)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cpu;
+            -ENOTSUP
+        }
+    }
+
+    /// `erts_unbind_from_cpu(cpuinfo)`: gives the calling thread the process affinity set.
+    // Port of erts/lib_src/common/erl_misc_utils.c (erts_unbind_from_cpu), OTP-29.1.1.
+    pub fn erts_unbind_from_cpu(&self) -> i32 {
+        #[cfg(target_os = "linux")]
+        {
+            set_thr_affinity(&self.cpuset)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            -ENOTSUP
+        }
+    }
+}
+
+/// `ERTS_MU_SET_THR_AFFINITY__`: `sched_setaffinity(0, ...)` on the calling thread.
+#[cfg(target_os = "linux")]
+fn set_thr_affinity(set: &rustix::thread::CpuSet) -> i32 {
+    match rustix::thread::sched_setaffinity(None, set) {
+        Ok(()) => 0,
+        Err(errno) => -errno.raw_os_error(),
     }
 }
 
 // Port of erts/lib_src/common/erl_misc_utils.c (read_topology), OTP-29.1.1.
+#[cfg(not(target_os = "linux"))]
+fn read_topology(_cpuinfo: &ErtsCpuInfo) -> Vec<CpuTopologyEntry> {
+    Vec::new()
+}
+
+// Port of erts/lib_src/common/erl_misc_utils.c (read_topology), OTP-29.1.1.
 #[cfg(target_os = "linux")]
-fn read_linux_cpu_topology() -> Vec<CpuTopologyEntry> {
-    let info = cpu_info();
-    if info.configured == 0 {
+fn read_topology(cpuinfo: &ErtsCpuInfo) -> Vec<CpuTopologyEntry> {
+    if cpuinfo.configured < 1 {
         return Vec::new();
     }
+    let configured = cpuinfo.configured as usize;
+    let online = cpuinfo.online.max(0) as usize;
     let node_root = std::fs::canonicalize("/sys/devices/system/node").ok();
     let node_dirs = node_root.as_ref().and_then(|root| {
         let mut dirs = std::fs::read_dir(root)
@@ -102,12 +292,12 @@ fn read_linux_cpu_topology() -> Vec<CpuTopologyEntry> {
                 thread: 0,
                 logical,
             });
-            if entries.len() > info.configured {
+            if entries.len() > configured {
                 return Vec::new();
             }
         }
     }
-    if entries.len() < info.online || entries.is_empty() {
+    if entries.len() < online || entries.is_empty() {
         return Vec::new();
     }
 
@@ -164,13 +354,6 @@ pub fn topology_cpu_key(entry: &CpuTopologyEntry) -> (i32, i32, i32, i32, i32, i
         entry.thread,
         entry.logical,
     )
-}
-
-/// Sort topology records using OTP's scheduler bind order.
-// Port of erts/emulator/beam/erl_cpu_topology.c (cpu_bind_order_sort,
-// make_cpudata_id_seq), OTP-29.1.1.
-pub fn cpu_bind_ordered_topology(order: &str) -> Option<Vec<CpuTopologyEntry>> {
-    cpu_bind_ordered_entries(cpu_topology(), order)
 }
 
 /// Sort a defined topology using OTP's scheduler bind order.
@@ -353,42 +536,6 @@ fn make_topology_id_seq(entries: &mut [CpuTopologyEntry], no_node: bool) {
     }
 }
 
-/// Processor counts as erts reports them through `erts_get_logical_processors`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CpuInfo {
-    /// Configured logical processors (`_SC_NPROCESSORS_CONF`); 0 when unknown.
-    pub configured: usize,
-    /// Online logical processors (`_SC_NPROCESSORS_ONLN`, capped by `configured`).
-    pub online: usize,
-    /// Processors in the process affinity mask, capped by `online`.
-    pub available: usize,
-    /// CPU quota of the cgroup, in whole processors (never above `online`); 0 when unknown.
-    pub quota: usize,
-}
-
-/// The latest processor counts, initialized at first use and refreshed by [`update_cpu_info`].
-pub fn cpu_info() -> CpuInfo {
-    *CPU_INFO
-        .get_or_init(|| RwLock::new(read_cpu_info()))
-        .read()
-        .expect("CPU info lock poisoned")
-}
-
-static CPU_INFO: OnceLock<RwLock<CpuInfo>> = OnceLock::new();
-
-/// Re-read CPU properties and report whether the cached values changed.
-// Port of erts/lib_src/common/erl_misc_utils.c (erts_cpu_info_update), OTP-29.1.1.
-pub fn update_cpu_info() -> bool {
-    let mut current = CPU_INFO
-        .get_or_init(|| RwLock::new(read_cpu_info()))
-        .write()
-        .expect("CPU info lock poisoned");
-    let updated = read_cpu_info();
-    let changed = *current != updated;
-    *current = updated;
-    changed
-}
-
 /// Highest file descriptor count the poller supports.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_init, max_fds), OTP-29.1.1:
 // `sysconf(_SC_OPEN_MAX)` is the soft `RLIMIT_NOFILE`.
@@ -399,42 +546,6 @@ pub fn poll_max_fds() -> usize {
         .current
         .and_then(|limit| usize::try_from(limit).ok())
         .unwrap_or(24_576)
-}
-
-/// Default `(schedulers, schedulers_online)` before any `+S` flag.
-// Port of erts/emulator/beam/erl_init.c (erl_start: no_schedulers, no_schedulers_online),
-// OTP-29.1.1.
-pub fn default_schedulers() -> (usize, usize) {
-    let info = cpu_info();
-    let total = info.configured.max(1);
-    let online = if info.available > 0 {
-        if info.quota > 0 {
-            info.quota.min(info.available)
-        } else {
-            info.available
-        }
-    } else if info.online > 0 {
-        info.online
-    } else {
-        total
-    };
-    (total, online)
-}
-
-fn read_cpu_info() -> CpuInfo {
-    let (configured, online) = configured_and_online();
-    let mut available = affinity_count();
-    // Capped by the online count; zero ("shouldn't happen") also falls back to it.
-    if available > online || available == 0 {
-        available = online;
-    }
-    let quota = read_cpu_quota(online);
-    CpuInfo {
-        configured,
-        online,
-        available,
-        quota,
-    }
 }
 
 /// `(_SC_NPROCESSORS_CONF, _SC_NPROCESSORS_ONLN)`; glibc reads the same sysfs data.
@@ -508,38 +619,6 @@ fn configured_and_online() -> (usize, usize) {
 fn configured_and_online() -> (usize, usize) {
     let count = std::thread::available_parallelism().map_or(1, usize::from);
     (count, count)
-}
-
-/// Processors in the affinity mask of this process; 0 where the platform has none (macOS).
-#[cfg(target_os = "linux")]
-fn affinity_count() -> usize {
-    available_cpu_ids().len()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn affinity_count() -> usize {
-    0
-}
-
-/// CPU ids in the process affinity mask captured during CPU info initialization.
-#[cfg(target_os = "linux")]
-pub fn available_cpu_ids() -> &'static [usize] {
-    static IDS: OnceLock<Vec<usize>> = OnceLock::new();
-    IDS.get_or_init(|| {
-        rustix::thread::sched_getaffinity(None)
-            .map(|set| {
-                (0..rustix::thread::CpuSet::MAX_CPU)
-                    .filter(|cpu| set.is_set(*cpu))
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-}
-
-/// CPU ids are unavailable on platforms without a process affinity mask.
-#[cfg(not(target_os = "linux"))]
-pub fn available_cpu_ids() -> &'static [usize] {
-    &[]
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -483,7 +483,7 @@ fn bad_fd_in_pollset(state: &mut FdState, fd: i32) -> (Option<ErtsResource>, Cle
     } else {
         format!("Bad fd in erts_poll()! fd={fd}\n")
     };
-    crate::utils::send_error_to_logger_nogl(&text);
+    crate::utils::erts_send_error_to_logger_nogl(&text);
     // "unmap entry" (erl_check_io.c:2365: `deselect(state, 0)`).
     let released = deselect(state, fd, 0);
     let cleanup = state.check_fd_cleanup();
@@ -666,7 +666,7 @@ fn report_stale_port(owner: &Port, mode: c_int) {
     };
     let name = owner.command_name();
     let name = if name.is_empty() { "<unknown>" } else { name };
-    crate::utils::send_error_to_logger_nogl(&format!(
+    crate::utils::erts_send_error_to_logger_nogl(&format!(
         "#Port<0.{}>: {name}: {kind} driver gone away without deselecting!\n",
         owner.number()
     ));
@@ -683,7 +683,7 @@ fn report_stale_id(id: Term, mode: c_int) {
             READ => "Input",
             _ => "",
         };
-        crate::utils::send_error_to_logger_nogl(&format!(
+        crate::utils::erts_send_error_to_logger_nogl(&format!(
             "#Port<0.{}>: <unknown>: {kind} driver gone away without deselecting!\n",
             crate::port::internal_port_data(id)
         ));
@@ -745,7 +745,7 @@ fn steal_drv(state: &mut FdState, fd: i32, port: &Port, mode: c_int, on: bool) {
     if deselect_mode != 0 {
         let _ = deselect(state, fd, deselect_mode);
     }
-    crate::utils::send_error_to_logger_nogl(&text);
+    crate::utils::erts_send_error_to_logger_nogl(&text);
 }
 
 /// `steal` text for an `ERTS_EV_TYPE_NIF` victim (erl_check_io.c:1638).
@@ -784,7 +784,7 @@ fn steal_from_nif(
         drv_select_op_prefix(port, fd, mode, on)
     );
     let released = deselect(state, fd, 0);
-    crate::utils::send_error_to_logger_nogl(&text);
+    crate::utils::erts_send_error_to_logger_nogl(&text);
     released
 }
 
@@ -803,7 +803,7 @@ fn steal_nif_from_nif(
         nif_victim_text(&state.sel)
     );
     let released = deselect(state, fd, 0);
-    crate::utils::send_error_to_logger_nogl(&text);
+    crate::utils::erts_send_error_to_logger_nogl(&text);
     released
 }
 
@@ -840,7 +840,7 @@ fn steal_drv_for_nif(state: &mut FdState, fd: i32, mode: c_int, resource: ErtsRe
     if deselect_mode != 0 {
         let _ = deselect(state, fd, deselect_mode);
     }
-    crate::utils::send_error_to_logger_nogl(&text);
+    crate::utils::erts_send_error_to_logger_nogl(&text);
 }
 
 /// Port of erl_check_io.c:1766 (steal_pending_stop_use). Returns any cancelled driver
@@ -867,7 +867,7 @@ fn steal_pending_stop_use(
     if cancel {
         let drv = state.sel.take_stop_driver();
         let drv_name = drv.map_or("<unknown>".to_owned(), |d| d.name().into_owned());
-        crate::utils::send_error_to_logger_nogl(&format!(
+        crate::utils::erts_send_error_to_logger_nogl(&format!(
             "{op_prefix}called before stop_select was called for driver '{drv_name}'\n"
         ));
         state.sel.ty = EventStateType::None;
@@ -876,7 +876,9 @@ fn steal_pending_stop_use(
         state.last_select_pid = Term::NIL;
         drv
     } else {
-        crate::utils::send_error_to_logger_nogl(&format!("{op_prefix}ignored repeated call\n"));
+        crate::utils::erts_send_error_to_logger_nogl(&format!(
+            "{op_prefix}ignored repeated call\n"
+        ));
         None
     }
 }
@@ -901,7 +903,7 @@ fn steal_pending_stop_nif(
         let (module, name) = previous
             .expect("a stop selection holds its resource")
             .type_atoms();
-        crate::utils::send_error_to_logger_nogl(&format!(
+        crate::utils::erts_send_error_to_logger_nogl(&format!(
             "{op_prefix}called before stop was called for NIF resource {module}:{name}
 "
         ));
@@ -911,7 +913,9 @@ fn steal_pending_stop_nif(
         state.last_select_pid = Term::NIL;
         stopped
     } else {
-        crate::utils::send_error_to_logger_nogl(&format!("{op_prefix}ignored repeated call\n"));
+        crate::utils::erts_send_error_to_logger_nogl(&format!(
+            "{op_prefix}ignored repeated call\n"
+        ));
         None
     }
 }
@@ -936,7 +940,7 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mut mode: c_int, on: bool) -> 
         Err(error) => {
             // Port of erl_check_io.c (drv_select_large_fd_error), OTP-29.1.1.
             if fd > 0 {
-                crate::utils::send_error_to_logger_nogl(&format!(
+                crate::utils::erts_send_error_to_logger_nogl(&format!(
                     "{}failed: {error}\n",
                     drv_select_op_prefix(port, fd, mode, on)
                 ));
@@ -1198,7 +1202,7 @@ pub(crate) fn nif_select(
         Err(error) => {
             // Port of erl_check_io.c (nif_select_large_fd_error), OTP-29.1.1.
             if fd > 0 {
-                crate::utils::send_error_to_logger_nogl(&format!(
+                crate::utils::erts_send_error_to_logger_nogl(&format!(
                     "{}failed: {error}\n",
                     nif_select_op_prefix(fd, mode, resource),
                 ));
@@ -1740,13 +1744,9 @@ pub(crate) fn stale_io_task(port: &Port, fd: i32, dir: usize) {
 
 /// Invoke `drv_ptr->stop_select(fd, NULL)` (io.c:7541 when the driver has no callback).
 pub(crate) fn call_driver_stop_select(driver: &Driver, fd: i32) {
-    if let Some(native) = &driver.native {
-        native.stop_select(fd);
-        return;
-    }
     match driver.callbacks.stop_select {
         Some(callback) => call2(callback, event_of(fd), std::ptr::null_mut()),
-        None => crate::utils::send_error_to_logger_nogl(&format!(
+        None => crate::utils::erts_send_error_to_logger_nogl(&format!(
             "Driver does not implement stop_select callback (event={fd}, private=0x0)!\n"
         )),
     }
@@ -1764,14 +1764,6 @@ impl Port {
     /// callbacks of io.c:7517 (no_ready_input_callback/no_ready_output_callback).
     /// The port task executor already holds the port lock and claimed the task.
     pub(crate) fn run_io(&self, dir: usize, fd: i32) {
-        if let Some(native) = &self.driver.native {
-            if dir == 0 {
-                native.ready_input(self, fd);
-            } else {
-                native.ready_output(self, fd);
-            }
-            return;
-        }
         let callback = if dir == 0 {
             self.driver.callbacks.ready_input
         } else {
@@ -1787,7 +1779,7 @@ impl Port {
                 } else {
                     ("Output", "ready_output()", WRITE)
                 };
-                crate::utils::send_error_to_logger_nogl(&format!(
+                crate::utils::erts_send_error_to_logger_nogl(&format!(
                     "#Port<0.{}>: {kind} driver '{}' {}does not implement the {callback} callback!\n",
                     self.number(),
                     self.driver.name(),

@@ -13,7 +13,12 @@ use super::{
 };
 
 // Port of ram_file_drv.c (rfile_start): store the new file in Port.drv_data.
-pub(crate) extern "C" fn rfile_start(port: DrvPortPtr, _command: *mut c_char) -> DrvData {
+// The third argument is the `SysDriverOpts*` erts passes every `start` (`ERL_SYS_DRV`).
+pub(crate) extern "C" fn rfile_start(
+    port: DrvPortPtr,
+    _command: *mut c_char,
+    _opts: *mut std::ffi::c_void,
+) -> DrvData {
     mem::new_handle(RamFile {
         port,
         flags: 0,

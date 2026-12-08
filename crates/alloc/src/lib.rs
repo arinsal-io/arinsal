@@ -9,6 +9,7 @@ pub(crate) mod ddq;
 pub mod ethr;
 /// Ethread mutexes and their erts wrappers.
 pub mod ethread;
+pub(crate) mod handle_args;
 pub mod hash;
 pub mod instances;
 pub mod magic_ref;
@@ -20,6 +21,7 @@ pub mod raw;
 pub mod sspa;
 pub mod typed;
 pub mod types;
+pub mod usage;
 
 pub use alloc_util::{
     ALLOCATOR_COUNT, AM_SYSTEM_ATOM_INDEX, AlcuAtag, BLOCKSCAN_REDUCTIONS, BlockscanOp,

@@ -98,11 +98,39 @@ fn missing_name_and_emulator_type_match_erl() {
 #[test]
 fn alloc_a4_bad_allocator_flags_match_otp_cli() {
     let otp_root = root();
+    // erl_alloc.c handle_args / handle_au_arg diagnostics, printed by erts_alloc_init.
     for args in [
         vec!["+MMsco", "maybe"],
         vec!["+Mea", "unknown"],
         vec!["+MEsbct", "-1"],
         vec!["+MDfoo", "1"],
+        vec!["+Mfoo", "1"],
+        vec!["+MBas", "no"],
+        vec!["+MBasno"],
+        vec!["+MTe", "false"],
+        vec!["+MTefalse"],
+        vec!["+MIe", "false"],
+        vec!["+MIt", "true"],
+        vec!["+Mlpm", "maybe"],
+        vec!["+Mlpmbogus"],
+        vec!["+Meaconfig"],
+        vec!["+Mear11"],
+        vec!["+Mee", "false"],
+        vec!["+MBatags", "maybe"],
+        vec!["+MBacul", "101"],
+        vec!["+MBcp", "X"],
+        vec!["+MTcp", "B"],
+        vec!["+MZas", "chaosff", "+MBas", "chaosff"],
+        vec!["+MMlp", "maybe"],
+        vec!["+MMscs", "-1"],
+        vec!["+MYtt", "abc"],
+        vec!["+MYe", "false"],
+        vec!["+Mdai", "-1"],
+        vec!["+Muycs", "x"],
+        vec!["+Musac", "1"],
+        vec!["+Mufoo", "1"],
+        vec!["+Mutfoo"],
+        vec!["+MSsbct", "--"],
     ] {
         let expected = quiet(Command::new("erl").args(&args)).output().unwrap();
         let actual = quiet(

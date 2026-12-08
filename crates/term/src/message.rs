@@ -843,8 +843,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         edep: crate::dist_ext::DistExtCopy<'_>,
     ) -> Self {
         let token_sz = crate::size_object(token);
-        let dist_ext_sz =
-            crate::dist_ext::dist_ext_words(edep.attab.len(), 0).expect("descriptor size");
+        let dist_ext_sz = edep.words().expect("descriptor size");
         let alloc = token_sz + dist_ext_sz;
         let block = Self::alloc_node(message_node_layout(alloc), false);
         crate::raw::node_write_prefix(block, Term::NIL.word() as usize, alloc);
@@ -1261,8 +1260,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         let extra_hsz = terms.len();
         let sizes: Vec<usize> = terms.iter().map(|&term| crate::size_object(term)).collect();
         let usz = extra_hsz + sizes.iter().sum::<usize>();
-        let alloc =
-            usz + crate::dist_ext::dist_ext_words(edep.attab.len(), 0).expect("descriptor size");
+        let alloc = usz + edep.words().expect("descriptor size");
         let block = Self::alloc_node(message_node_layout(alloc), false);
         crate::raw::node_write_prefix(block, tag, alloc);
         crate::raw::node_set_from(block, node);

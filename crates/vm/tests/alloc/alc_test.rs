@@ -11,6 +11,11 @@ type ErtsAlcTestFn = extern "C" fn(usize, usize, usize, usize) -> usize;
 /// `erts_alc_test`, resolved by name from the running image as a NIF library resolves it.
 fn alc_test() -> ErtsAlcTestFn {
     start_test_schedulers(1);
+    erts_alc_test_symbol()
+}
+
+/// The `erts_alc_test` symbol of the running image.
+fn erts_alc_test_symbol() -> ErtsAlcTestFn {
     let name = CString::new("erts_alc_test").unwrap();
     // SAFETY: dlsym on the global namespace with a NUL-terminated name.
     let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
@@ -170,4 +175,331 @@ fn ethread_ops_create_join_and_wait() {
     let p = t(0xf16, p, 4096, 0);
     assert_ne!(p, 0);
     t(0xf15, p, 0, 0);
+}
+
+/// `GET_TEST_MBC_SIZE` (op 0xf18) is `largest_mbc_size` of test_alloc's instance 0:
+/// `MAX(lmbcs, smbcs)` as erts_alcu_start sets it.
+#[test]
+fn get_test_mbc_size_is_the_largest_mbc_size() {
+    arinsal_alloc::typed::erts_alloc_init(
+        1,
+        0,
+        &["-MZe", "true", "-MZlmbcs", "512", "-MZsmbcs", "1024"],
+    )
+    .unwrap();
+    let t = erts_alc_test_symbol();
+    assert_eq!(t(0xf18, 0, 0, 0), 1024 * 1024);
+}
+
+/// bucket_index.c: walking block sizes upwards from `MIN_BLK_SZ`, goodfit's `BKT_IX` (0x100)
+/// steps one bucket at a time, each change lands on that bucket's `BKT_MIN_SZ` (0x101), and
+/// all `NO_OF_BKTS` (0x102) buckets are met, for the default and three `sbct` values.
+#[test]
+fn gfalc_bucket_index_steps_through_every_bucket() {
+    let t = alc_test();
+    let name = CString::new("bkt_ix_").unwrap();
+    let no_of_bkts = t(0x102, 0, 0, 0);
+    assert_eq!(no_of_bkts, 256);
+    for sbct in [1usize, 0, 1024, 10240] {
+        let sbct_arg = sbct.to_string();
+        let argv: &[&str] = if sbct == 0 {
+            &["-tas", "gf"]
+        } else {
+            &["-tas", "gf", "-tsbct", &sbct_arg]
+        };
+        let a = start_alc(t, &name, argv);
+        assert_ne!(a, 0);
+        let max_cont_test_sz = (2 * sbct * 1024).max(1_000_000);
+        let mut sz = t(0x017, a, 0, 0);
+        let mut prev_bi = usize::MAX;
+        let mut no_changes = 0;
+        while sz < (1 << 31) - 1 {
+            let bi = t(0x100, a, sz, 0);
+            if prev_bi != bi {
+                assert_eq!(prev_bi.wrapping_add(1), bi, "sbct {sbct}, size {sz}");
+                assert_eq!(t(0x101, a, bi, 0), sz, "BKT_MIN_SZ, sbct {sbct}");
+                no_changes += 1;
+            }
+            prev_bi = bi;
+            sz += if sz < max_cont_test_sz {
+                1
+            } else {
+                100_000_000
+            };
+        }
+        assert_eq!(no_changes, no_of_bkts, "sbct {sbct}");
+        t(STOP_ALC, a, 0, 0);
+    }
+}
+
+/// bucket_mask.c: freeing the one block of a bucket sets that bucket's bit, so `FIND_BKT`
+/// (0x103) from it finds it; allocating it again clears the bit; an empty mask is `-1`.
+// Port of erts/emulator/test/alloc_SUITE_data/bucket_mask.c (testcase_run), OTP-29.1.1.
+#[test]
+fn gfalc_find_bucket_follows_the_bucket_mask() {
+    const SBCT: usize = 512 * 1024;
+    let t = alc_test();
+    let find_bkt = |a, i| t(0x103, a, i, 0) as i32;
+    let sbct = (SBCT / 1024) * 1024;
+    let ablk_hdr_sz = t(0x016, 0, 0, 0);
+    let no_bkts = t(0x102, 0, 0, 0);
+    let sbct_arg = format!("-tsbct{}", sbct / 1024);
+
+    let name = CString::new("bkt_mask_1_").unwrap();
+    let a = start_alc(t, &name, &["-tasgf", "-tmmbcs0", &sbct_arg]);
+    assert_ne!(a, 0);
+    let min_blk_sz = t(0x017, a, 0, 0);
+    let mut smbcs = (no_bkts * size_of::<usize>() + min_blk_sz) + min_blk_sz;
+    let mut bi_tests = no_bkts;
+    for i in 0..no_bkts {
+        let sz = t(0x101, a, i, 0);
+        if sz >= sbct {
+            bi_tests = i;
+            break;
+        }
+        smbcs += sz + min_blk_sz;
+    }
+    t(STOP_ALC, a, 0, 0);
+    smbcs /= 1024;
+    smbcs += 1;
+    let smbcs_arg = format!("-tsmbcs{smbcs}");
+
+    let name = CString::new("bkt_mask_2_").unwrap();
+    let a = start_alc(t, &name, &["-tasgf", "-tmmbcs0", &sbct_arg, &smbcs_arg]);
+    assert_ne!(a, 0);
+    let blk_array = t(ALLOC, a, no_bkts * size_of::<usize>(), 0);
+    assert_ne!(blk_array, 0);
+    let mut blk = Vec::new();
+    let mut fences = Vec::new();
+    for i in 0..bi_tests {
+        let sz = t(0x101, a, i, 0);
+        blk.push(t(ALLOC, a, sz - ablk_hdr_sz, 0));
+        fences.push(t(ALLOC, a, size_of::<usize>(), 0));
+        assert!(blk[i] != 0 && fences[i] != 0);
+    }
+    let mut link = *fences.last().unwrap();
+    let mut pads = Vec::new();
+    loop {
+        // The last allocated block is followed by the carrier's last, free, block.
+        let tmp = t(0x018, t(0x005, link, 0, 0), 0, 0);
+        assert_ne!(t(0x004, tmp, 0, 0), 0, "IS_LAST_BLK");
+        let mut sz = t(0x000, tmp, 0, 0);
+        let residue = if sz >= sbct {
+            let residue = sz - (sbct - min_blk_sz);
+            sz = sbct - min_blk_sz;
+            residue
+        } else {
+            0
+        };
+        link = t(ALLOC, a, sz - ablk_hdr_sz, 0);
+        assert_ne!(link, 0);
+        pads.push(link);
+        if residue == 0 {
+            break;
+        }
+    }
+    assert!(find_bkt(a, 0) < 0, "FIND_BKT on an empty mask");
+    for (i, b) in blk.iter_mut().enumerate() {
+        let sz = t(0x101, a, i, 0);
+        t(FREE, a, *b, 0);
+        assert_eq!(
+            find_bkt(a, i),
+            i as i32,
+            "bucket {i} after its block is freed"
+        );
+        *b = t(ALLOC, a, sz - ablk_hdr_sz, 0);
+        assert_ne!(
+            find_bkt(a, i),
+            i as i32,
+            "bucket {i} after its block is taken again"
+        );
+    }
+    for p in blk.into_iter().chain(fences) {
+        t(FREE, a, p, 0);
+    }
+    t(FREE, a, blk_array, 0);
+    assert_eq!(
+        find_bkt(a, 0),
+        no_bkts as i32 - 1,
+        "the freed carrier space"
+    );
+    for p in pads.into_iter().rev() {
+        t(FREE, a, p, 0);
+    }
+    assert!(find_bkt(a, 0) < 0, "FIND_BKT after the pads are freed");
+    t(STOP_ALC, a, 0, 0);
+}
+
+/// rbtree.c: the free-block tree of a bestfit / aobf `START_ALC` allocator, walked through
+/// `erts_bfalc_test` (0x2xx): a black root, consistent parent links, no red node with a red
+/// child, and bestfit's same-size lists hanging off tree nodes with their back links.
+#[test]
+fn bfalc_tree_is_a_red_black_tree() {
+    let t = alc_test();
+    for (strategy, aobf) in [("bf", 0), ("aobf", 1)] {
+        let name = CString::new(format!("rbtree_{strategy}_")).unwrap();
+        let a = start_alc(t, &name, &["-tas", strategy, "-tmmbcs", "1024"]);
+        assert_ne!(a, 0);
+        assert_eq!(t(0x200, a, 0, 0), aobf, "IS_AOBF");
+        assert_eq!(t(0x20a, a, 0, 0), 1 - aobf, "IS_BF");
+        assert_eq!(t(0x208, a, 0, 0), 1, "IS_BF_ALGO");
+        let blocks: Vec<usize> = (0..400)
+            .map(|i| t(ALLOC, a, 16 + (i % 7) * 40, 0))
+            .collect();
+        for b in blocks.iter().step_by(2) {
+            t(FREE, a, *b, 0);
+        }
+        let root = t(0x201, a, 0, 0);
+        assert_ne!(root, 0);
+        assert_eq!(t(0x202, root, 0, 0), 0, "root parent");
+        assert_eq!(t(0x206, root, 0, 0), 1, "IS_BLACK root");
+        let mut stack = vec![root];
+        let mut nodes = 0;
+        while let Some(node) = stack.pop() {
+            nodes += 1;
+            // Only `bf_link_free_block` sets `TREE_NODE_FLG`.
+            assert_eq!(t(0x207, node, 0, 0), 1 - aobf, "IS_TREE_NODE");
+            for child in [t(0x203, node, 0, 0), t(0x204, node, 0, 0)] {
+                if child != 0 {
+                    assert_eq!(t(0x202, child, 0, 0), node, "child's parent");
+                    assert!(t(0x206, node, 0, 0) == 1 || t(0x206, child, 0, 0) == 1);
+                    stack.push(child);
+                }
+            }
+            if aobf == 0 {
+                let mut prev = node;
+                let mut elem = t(0x205, node, 0, 0);
+                while elem != 0 {
+                    assert_eq!(t(0x207, elem, 0, 0), 0, "a list element is no tree node");
+                    assert_eq!(t(0x20b, elem, 0, 0), prev, "BF_LIST_PREV");
+                    prev = elem;
+                    elem = t(0x205, elem, 0, 0);
+                }
+            }
+        }
+        assert!(nodes > 0);
+        for b in blocks.iter().skip(1).step_by(2) {
+            t(FREE, a, *b, 0);
+        }
+        t(STOP_ALC, a, 0, 0);
+    }
+}
+
+/// mseg_clear_cache.c: segments from `MSEG_ALLOC` (0x401) count in `MSEG_NO` (0x405); the freed
+/// half goes to the cache (`MSEG_CACHE_SIZE`, 0x406), which `MSEG_CLEAR_CACHE` (0x404) empties.
+#[test]
+fn mseg_clear_cache_empties_the_segment_cache() {
+    const MAX_SEGS: usize = 10;
+    let t = alc_test();
+    assert_eq!(t(0x400, 0, 0, 0), 1, "HAVE_MSEG");
+    let mut seg = [(0usize, 0usize); MAX_SEGS];
+    for s in &mut seg {
+        s.1 = 1 << 18;
+        s.0 = t(0x401, std::ptr::from_mut(&mut s.1) as usize, 0, 0);
+        assert_ne!(s.0, 0);
+        assert!(s.1 >= 1 << 18);
+    }
+    assert!(t(0x405, 0, 0, 0) >= MAX_SEGS, "MSEG_NO");
+    for s in seg[MAX_SEGS / 2..].iter_mut().rev() {
+        t(0x402, s.0, s.1, 0);
+        *s = (0, 0);
+    }
+    assert!(t(0x405, 0, 0, 0) >= MAX_SEGS / 2, "MSEG_NO");
+    assert!(t(0x406, 0, 0, 0) > 0, "MSEG_CACHE_SIZE");
+    t(0x404, 0, 0, 0);
+    assert_eq!(
+        t(0x406, 0, 0, 0),
+        0,
+        "MSEG_CACHE_SIZE after MSEG_CLEAR_CACHE"
+    );
+    for s in &seg[..MAX_SEGS / 2] {
+        t(0x402, s.0, s.1, 0);
+    }
+}
+
+type MbcHook = extern "C" fn(usize, usize);
+
+static CREATED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static ORIG_CREATING_MBC: std::sync::Mutex<Option<MbcHook>> = std::sync::Mutex::new(None);
+
+/// migration.c `my_creating_mbc`: the original callback, then the test's own bookkeeping.
+extern "C" fn my_creating_mbc(allctr: usize, crr: usize) {
+    if let Some(orig) = *ORIG_CREATING_MBC.lock().unwrap() {
+        orig(allctr, crr);
+    }
+    CREATED.lock().unwrap().push(crr);
+}
+
+extern "C" fn my_destroying_mbc(_allctr: usize, _crr: usize) {}
+
+/// migration.c: `SET_TEST_MBC_USER_HEADER` (0xf17) on test_alloc swaps in the test's carrier
+/// callbacks, hands back aoff's own (`aoff_creating_mbc`, no `destroying_mbc` outside DEBUG)
+/// and returns the old header size: a new carrier's first block starts past the user header.
+/// Once a carrier exists the op refuses with `-1`.
+#[test]
+fn set_test_mbc_user_header_hooks_test_alloc_carriers() {
+    arinsal_alloc::typed::erts_alloc_init(1, 0, &["-MZe", "true"]).unwrap();
+    let t = erts_alc_test_symbol();
+    const USER_HDR: usize = 20;
+    let mut creating: Option<MbcHook> = Some(my_creating_mbc);
+    let mut destroying: Option<MbcHook> = Some(my_destroying_mbc);
+    let offset = t(
+        0xf17,
+        USER_HDR,
+        std::ptr::from_mut(&mut creating) as usize,
+        std::ptr::from_mut(&mut destroying) as usize,
+    );
+    assert_ne!(offset, usize::MAX);
+    assert!(creating.is_some(), "aoff_creating_mbc handed back");
+    assert!(
+        destroying.is_none(),
+        "aoff has no destroying_mbc outside DEBUG"
+    );
+    *ORIG_CREATING_MBC.lock().unwrap() = creating;
+    let p = t(0xf14, 100, 0, 0);
+    assert_ne!(p, 0);
+    let blk = t(0x025, p, 0, 0);
+    let crr = t(0x01c, blk, 0, 0);
+    assert_eq!(CREATED.lock().unwrap().as_slice(), &[crr]);
+    assert_eq!(
+        blk,
+        crr + offset + USER_HDR.next_multiple_of(8),
+        "MBC_TO_FIRST_BLK"
+    );
+    let mut again: Option<MbcHook> = None;
+    let mut again_d: Option<MbcHook> = None;
+    assert_eq!(
+        t(
+            0xf17,
+            0,
+            std::ptr::from_mut(&mut again) as usize,
+            std::ptr::from_mut(&mut again_d) as usize,
+        ),
+        usize::MAX,
+        "a carrier exists"
+    );
+    t(0xf15, p, 0, 0);
+}
+
+/// `+MZramv` selects `erts_alcu_realloc_mv_*` (erl_alloc.c set_au_allocator, handle_au_arg):
+/// a shrinking realloc that fits in place moves the block only with `ramv`.
+fn ramv_realloc_moves(ramv: &str) -> bool {
+    arinsal_alloc::typed::erts_alloc_init(1, 0, &["-MZe", "true", "-MZramv", ramv]).unwrap();
+    let t = erts_alc_test_symbol();
+    let p = t(0xf14, 256, 0, 0);
+    assert_ne!(p, 0);
+    let q = t(0xf16, p, 128, 0);
+    assert_ne!(q, 0);
+    t(0xf15, q, 0, 0);
+    q != p
+}
+
+#[test]
+fn ramv_true_realloc_always_moves() {
+    assert!(ramv_realloc_moves("true"));
+}
+
+#[test]
+fn ramv_false_realloc_shrinks_in_place() {
+    assert!(!ramv_realloc_moves("false"));
 }

@@ -463,6 +463,68 @@ fn dist_fragment_sequences_interleave_and_cleanup_matches_otp() {
     assert!(arinsal.contains(expected), "{arinsal}");
 }
 
+/// A corrupted payload (with and without an atom translation table), a corrupted
+/// distribution header and a packet without `VERSION_MAGIC` from a process controller log the
+/// warning and error texts of external.c (`bad_dist_ext`, `erts_prepare_dist_ext`) and take the
+/// connection down, as on `erl`. The local node name and the channel number (the atom index of
+/// the peer's name) differ between the runtimes and are masked.
+#[test]
+fn dist_corrupted_input_logs_and_kills_connection_like_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        N = baddist_controller@localhost,
+        Flags = element(2, erts_internal:get_dflags()) bor 1,
+        Parent = self(),
+        ok = logger:add_primary_filter(capture_bad_dist_ext,
+            {fun(#{level := Level, msg := {F, A}}, To) ->
+                    Text = try lists:flatten(io_lib:format(F, A)) catch _:_ -> "" end,
+                    case string:find(Text, "channel") of
+                        nomatch -> ignore;
+                        _ -> To ! {logged, Level, Text}, stop
+                    end;
+                (_, _) -> ignore end, Parent}),
+        <<131,Control/binary>> = term_to_binary({2,'',Parent}),
+        ok = net_kernel:monitor_nodes(true),
+        Run = fun(Packet) ->
+            C = spawn(fun() ->
+                _ = erts_internal:new_connection(N),
+                D = erlang:setnode(N,self(),{Flags,1}),
+                ok = erlang:dist_ctrl_input_handler(D,self()),
+                ok = erlang:dist_ctrl_put_data(D, Packet),
+                receive stop -> ok end
+            end),
+            receive {nodeup,N} -> ok after 10000 -> exit(no_nodeup) end,
+            receive Unexpected when not is_tuple(Unexpected) -> exit({decoded, Unexpected})
+            after 1000 -> ok end,
+            receive {nodedown,N} -> ok after 10000 -> exit(no_nodedown) end,
+            C ! stop,
+            {Level, Text} = receive {logged, L, T} -> {L, T} after 10000 -> exit(no_log) end,
+            Masked = lists:flatten(string:replace(Text, atom_to_list(node()), "LOCAL", all)),
+            Out = re:replace(Masked, "channel [0-9]+", "channel CHANNEL", [{return, list}]),
+            io:format("DIST_MIXED_OK ~p ~p~n", [Level, Out])
+        end,
+        Run(<<131,68,0,Control/binary,104,2,97>>),
+        Run(<<131,68,2,16#88,0,5,3,"foo",6,4,"bar1",Control/binary,104,3,82,0,82,1,107>>),
+        Run(<<131,68,2,16#88>>),
+        Run(<<130,68,0,Control/binary,97,1>>)
+    "#;
+    let lines = |output: &str| -> Vec<String> {
+        output
+            .lines()
+            .filter(|line| line.starts_with("DIST_MIXED_OK "))
+            .map(str::to_owned)
+            .collect()
+    };
+    let otp = lines(&otp_eval("baddist_cookie", expression));
+    assert_eq!(otp.len(), 4, "{otp:?}");
+    let arinsal = lines(&arinsal_eval(
+        "baddist_cookie",
+        &short_hostname(),
+        expression,
+    ));
+    similar_asserts::assert_eq!(arinsal, otp);
+}
+
 /// A message larger than the distribution buffer is sent as fragments. The sender parks in
 /// `dsend_continue_trap/1` while the queue is busy (dist.c erts_dsig_send,
 /// ERTS_DSIG_SEND_CONTINUE): the peer receives the data intact, another process keeps

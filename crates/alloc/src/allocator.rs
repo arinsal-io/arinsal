@@ -7,14 +7,14 @@ use crate::alloc_util::{AllocUtilOptions, Strategy};
 pub(crate) const ERTS_ALC_A_TEMPORARY: usize = 2;
 const ERTS_ALC_A_SHORT_LIVED: usize = 3;
 const ERTS_ALC_A_STANDARD: usize = 4;
-const ERTS_ALC_A_LONG_LIVED: usize = 5;
-const ERTS_ALC_A_EHEAP: usize = 6;
+pub(crate) const ERTS_ALC_A_LONG_LIVED: usize = 5;
+pub(crate) const ERTS_ALC_A_EHEAP: usize = 6;
 const ERTS_ALC_A_ETS: usize = 7;
 pub(crate) const ERTS_ALC_A_FIXED_SIZE: usize = 8;
 const ERTS_ALC_A_LITERAL: usize = 9;
 const ERTS_ALC_A_BINARY: usize = 10;
 const ERTS_ALC_A_DRIVER: usize = 11;
-const ERTS_ALC_A_TEST: usize = 12;
+pub(crate) const ERTS_ALC_A_TEST: usize = 12;
 
 /// Default options for one OTP allocator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,17 +29,31 @@ pub struct AllocatorSpec {
     pub enabled: bool,
     /// Whether the allocator owns scheduler-local instances.
     pub thread_specific: bool,
-    /// Strategy used by allocator operations.
+    /// `astrat`: the strategy of the instances; `start_au_allocator` gives the thread-safe
+    /// instances of a thread-specific afit allocator goodfit.
     pub strategy: Strategy,
-    /// Strategy of the shared instance 0 (used by dirty and auxiliary threads); erts gives
-    /// `temp_alloc` goodfit there and the scheduler instances afit.
-    pub global_strategy: Strategy,
-    /// Strategy atom exposed through the `as` option.
-    pub strategy_name: &'static str,
     /// Allocation origin tags mode: `0` = off, `1` = `true`, `2` = `code` (`AllctrInit_t.atags`).
     pub atags: u8,
     /// Allocator carrier settings.
     pub options: AllocUtilOptions,
+    /// `default_`: the sizes no `+M` switch set, which `adjust_tpref` may shrink.
+    pub default_: AuDefaults,
+    /// `disable_allowed`: `+M<S>e false` is accepted.
+    pub disable_allowed: bool,
+    /// `thr_spec_allowed`: `+M<S>t true` is accepted.
+    pub thr_spec_allowed: bool,
+    /// `carrier_migration_allowed`: the `+M<S>ac*` and `+M<S>cp` switches apply.
+    pub carrier_migration_allowed: bool,
+}
+
+/// `struct au_init.default_` (erl_alloc.c): whether `mmbcs`, `lmbcs`, `smbcs` and `mmmbc`
+/// still have their default values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuDefaults {
+    pub mmbcs: bool,
+    pub lmbcs: bool,
+    pub smbcs: bool,
+    pub mmmbc: bool,
 }
 
 /// Names returned by OTP's `system_info(alloc_util_allocators)`.
@@ -90,10 +104,18 @@ pub(crate) fn initial_specs() -> [AllocatorSpec; 11] {
             enabled: true,
             thread_specific: true,
             strategy,
-            global_strategy: strategy,
-            strategy_name: strategy_name(strategy),
             atags,
             options,
+            // ERTS_AU_INIT__
+            default_: AuDefaults {
+                mmbcs: true,
+                lmbcs: true,
+                smbcs: true,
+                mmmbc: true,
+            },
+            disable_allowed: true,
+            thr_spec_allowed: true,
+            carrier_migration_allowed: true,
         }
     };
 
@@ -107,10 +129,10 @@ pub(crate) fn initial_specs() -> [AllocatorSpec; 11] {
         None,
         0,
     );
-    // Port of erts/emulator/beam/erl_alloc.c (temp_alloc init): afit per scheduler, goodfit global.
-    temp.global_strategy = Strategy::GoodFit;
     temp.options.rsbcst = 90;
     temp.options.rmbcmt = 100;
+    temp.disable_allowed = false;
+    temp.carrier_migration_allowed = false;
 
     let mut sl = make(
         ERTS_ALC_A_SHORT_LIVED,
@@ -198,6 +220,9 @@ pub(crate) fn initial_specs() -> [AllocatorSpec; 11] {
         0,
     );
     literal.thread_specific = false;
+    literal.disable_allowed = false;
+    literal.thr_spec_allowed = false;
+    literal.carrier_migration_allowed = false;
     literal.options.sbct = usize::MAX;
     literal.options.asbcst = 0;
     literal.options.rsbcst = 0;
@@ -248,41 +273,67 @@ pub(crate) fn initial_specs() -> [AllocatorSpec; 11] {
 }
 
 impl AllocatorSpec {
-    // Port of erl_alloc.c (adjust_carrier_migration_support, adjust_tpref), OTP-29.1.1.
+    /// The adjustments `erts_alloc_init` makes once `handle_args` has run.
+    // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
     pub(crate) fn adjust(&mut self, schedulers: usize) {
-        if self.alloc_no != ERTS_ALC_A_TEST && self.options.acul != 0 {
+        match self.alloc_no {
+            ERTS_ALC_A_TEMPORARY => {
+                self.options.acul = 0;
+                self.options.acful = 0;
+                // Only temp_alloc uses the thread specific interface; afit is refused only
+                // when it does not.
+                if !self.thread_specific {
+                    self.refuse_af_strategy();
+                }
+            }
+            ERTS_ALC_A_TEST => {
+                self.adjust_tpref(schedulers);
+                self.refuse_af_strategy();
+            }
+            _ => {
+                self.adjust_carrier_migration_support();
+                self.adjust_tpref(schedulers);
+                self.refuse_af_strategy();
+            }
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_alloc.c (adjust_carrier_migration_support), OTP-29.1.1.
+    fn adjust_carrier_migration_support(&mut self) {
+        if self.options.acul != 0 {
+            // Need thread preferred.
             self.thread_specific = true;
-            if !matches!(
-                self.strategy,
-                Strategy::Aoff | Strategy::AoffCbf | Strategy::AoffCaobf
-            ) {
+            // A strategy that cannot migrate carriers defaults to aoffcbf.
+            if !self.strategy.is_firstfit() {
                 self.strategy = Strategy::AoffCbf;
             }
         }
-        if self.alloc_no != ERTS_ALC_A_TEST {
-            self.options.acful = self.options.acful.min(self.options.acul);
+        if self.options.acful > self.options.acul {
+            self.options.acful = self.options.acul;
         }
-        if self.alloc_no != ERTS_ALC_A_TEMPORARY {
-            self.global_strategy = self.strategy;
-            if self.thread_specific {
-                self.options.mmbcs /= schedulers.clamp(1, 4);
-                self.options.lmbcs /= schedulers.clamp(1, 2);
-                self.options.smbcs /= schedulers.clamp(1, 4);
+    }
+
+    // Port of erts/emulator/beam/erl_alloc.c (adjust_tpref), OTP-29.1.1.
+    fn adjust_tpref(&mut self, schedulers: usize) {
+        if self.thread_specific {
+            let no_sched = schedulers.max(1);
+            if self.default_.mmbcs {
+                self.options.mmbcs /= no_sched.min(4);
+            }
+            if self.default_.lmbcs {
+                self.options.lmbcs /= no_sched.min(2);
+            }
+            if self.default_.smbcs {
+                self.options.smbcs /= no_sched.min(4);
             }
         }
-        self.strategy_name = strategy_name(self.strategy);
     }
-}
 
-fn strategy_name(strategy: Strategy) -> &'static str {
-    match strategy {
-        Strategy::BestFit => "bf",
-        Strategy::AddressOrderBestFit => "aobf",
-        Strategy::Aoff => "aoff",
-        Strategy::AoffCbf => "aoffcbf",
-        Strategy::AoffCaobf => "aoffcaobf",
-        Strategy::GoodFit => "gf",
-        Strategy::Afit => "af",
+    // Port of erts/emulator/beam/erl_alloc.c (refuse_af_strategy), OTP-29.1.1.
+    fn refuse_af_strategy(&mut self) {
+        if self.strategy == Strategy::Afit {
+            self.strategy = Strategy::GoodFit;
+        }
     }
 }
 

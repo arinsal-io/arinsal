@@ -16,33 +16,66 @@ mod raw;
 pub(crate) use raw::TopologyReadGuard;
 pub(crate) use raw::{read_topology, write_topology};
 
-// Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology), OTP-29.1.1.
-pub(crate) fn max_main_threads(no_schedulers: usize) -> usize {
-    let configured = arinsal_alloc::cpuinfo::cpu_info().configured;
-    if configured == 0 {
-        no_schedulers
-    } else {
-        configured.min(no_schedulers)
+pub(crate) use raw::topology_counts;
+
+/// `ERTS_MAX_READER_GROUPS` (erl_cpu_topology.c).
+const ERTS_MAX_READER_GROUPS: usize = 64;
+
+/// What `erts_pre_early_init_cpu_topology` gives `early_init`: the created `cpuinfo`, which
+/// `erts_early_init_cpu_topology` takes over, the group limits, and the logical processor
+/// counts.
+pub struct ErtsPreEarlyCpuTopology {
+    /// `cpuinfo`, until `erts_early_init_cpu_topology` stores it in [`CpuTopologyData`].
+    pub(crate) cpuinfo: arinsal_alloc::cpuinfo::ErtsCpuInfo,
+    /// `*max_dcg_p`.
+    pub max_decentralized_counter_groups: usize,
+    /// `*max_rg_p`.
+    pub max_reader_groups: usize,
+    /// `*conf_p`, `*onln_p`, `*avail_p`, `*quota_p`.
+    pub cpus: arinsal_args::EarlyCpuCounts,
+}
+
+/// Creates `cpuinfo` and reads the logical processor counts, before the emulator arguments.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_pre_early_init_cpu_topology,
+// get_logical_processors), OTP-29.1.1.
+pub fn erts_pre_early_init_cpu_topology() -> ErtsPreEarlyCpuTopology {
+    let cpuinfo = arinsal_alloc::cpuinfo::ErtsCpuInfo::erts_cpu_info_create();
+    let cpus = get_logical_processors(&cpuinfo);
+    ErtsPreEarlyCpuTopology {
+        cpuinfo,
+        max_decentralized_counter_groups: crate::db::flxctr::MAX_FLXCTR_GROUPS,
+        max_reader_groups: ERTS_MAX_READER_GROUPS,
+        cpus,
     }
 }
 
-// Port of erts/emulator/beam/erl_cpu_topology.c (erts_pre_early_init_cpu_topology and
-// erts_early_init_cpu_topology), OTP-29.1.1.
-pub(crate) fn reader_groups(no_schedulers: usize) -> usize {
-    const ERTS_MAX_READER_GROUPS: usize = 64;
-    let limit = arinsal_args::active_emulator_flags()
-        .reader_groups_limit
-        .unwrap_or(ERTS_MAX_READER_GROUPS);
-    let groups = max_main_threads(no_schedulers).min(limit);
-    if groups <= 1 { 0 } else { groups }
+// Port of erts/emulator/beam/erl_cpu_topology.c (get_logical_processors), OTP-29.1.1.
+fn get_logical_processors(
+    cpuinfo: &arinsal_alloc::cpuinfo::ErtsCpuInfo,
+) -> arinsal_args::EarlyCpuCounts {
+    arinsal_args::EarlyCpuCounts {
+        ncpu: cpuinfo.erts_get_cpu_configured(),
+        ncpuonln: cpuinfo.erts_get_cpu_online(),
+        ncpuavail: cpuinfo.erts_get_cpu_available(),
+        ncpuquota: cpuinfo.erts_get_cpu_quota(),
+    }
 }
 
-// Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology), OTP-29.1.1.
-pub(crate) fn decentralized_counter_groups(no_schedulers: usize) -> usize {
-    let limit = arinsal_args::active_emulator_flags()
-        .decentralized_counter_groups_limit
-        .unwrap_or(crate::db::flxctr::MAX_FLXCTR_GROUPS);
-    max_main_threads(no_schedulers).max(1).min(limit)
+/// `erts_get_logical_processors`: the counts under the read lock of `cpuinfo_rwmtx`.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_logical_processors), OTP-29.1.1.
+pub(crate) fn erts_get_logical_processors() -> arinsal_args::EarlyCpuCounts {
+    get_logical_processors(&read_topology().cpuinfo)
+}
+
+/// `max_main_threads`, `reader_groups` and `decentralized_counter_groups`: the statics
+/// `erts_early_init_cpu_topology` sets once.
+// Port of erts/emulator/beam/erl_cpu_topology.c (max_main_threads, reader_groups,
+// decentralized_counter_groups), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EarlyTopologyCounts {
+    pub(crate) max_main_threads: usize,
+    pub(crate) reader_groups: usize,
+    pub(crate) decentralized_counter_groups: usize,
 }
 
 /// `erts_cpu_groups_map_t.array`, with empty buckets marked by logical CPU -1.
@@ -136,6 +169,7 @@ pub(crate) fn erts_debug_reader_groups_map(p: &mut crate::CP<'_>, groups: i64) -
             groups as usize,
             data.user_cpudata.as_deref(),
             &data.system_cpudata,
+            &data.cpuinfo,
             true,
         )
     };
@@ -163,6 +197,8 @@ pub(crate) struct ErtsCpuRelation {
 
 /// The static state of erl_cpu_topology.c that `cpuinfo_rwmtx` protects.
 pub(crate) struct CpuTopologyData {
+    /// `static erts_cpu_info_t *cpuinfo`.
+    pub(crate) cpuinfo: arinsal_alloc::cpuinfo::ErtsCpuInfo,
     user_cpudata: Option<Vec<CpuTopologyEntry>>,
     system_cpudata: Vec<CpuTopologyEntry>,
     cpu_bind_order: CpuBindOrder,
@@ -229,24 +265,89 @@ impl CpuBindOrder {
     }
 }
 
-/// Captures the detected topology and startup bind order before creating the scheduler data.
+/// Updates `cpuinfo` (reading the topology unless `+sct`/`+srct` skip it), captures the
+/// detected topology and startup bind order, and sets the main thread and group counts.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology,
 // erts_init_scheduler_bind_type), OTP-29.1.1.
-pub(crate) fn erts_early_init_cpu_topology() {
+pub(crate) fn erts_early_init_cpu_topology(
+    mut cpuinfo: arinsal_alloc::cpuinfo::ErtsCpuInfo,
+    no_schedulers: usize,
+    max_reader_groups: usize,
+    max_decentralized_counter_groups: usize,
+    skip_read_topology: bool,
+) -> EarlyTopologyCounts {
+    cpuinfo.erts_cpu_info_update(skip_read_topology);
+    let mut system_cpudata = cpuinfo.erts_get_cpu_topology().to_vec();
+    if system_cpudata.is_empty() || !verify_topology(&mut system_cpudata) {
+        system_cpudata = Vec::new();
+    }
+    let configured = cpuinfo.erts_get_cpu_configured();
+    let max_main_threads = match usize::try_from(configured) {
+        Ok(configured) if configured <= no_schedulers => configured,
+        _ => no_schedulers,
+    };
+    let mut decentralized_counter_groups = max_main_threads;
+    if decentralized_counter_groups <= 1 || max_decentralized_counter_groups <= 1 {
+        decentralized_counter_groups = 1;
+    }
+    decentralized_counter_groups =
+        decentralized_counter_groups.min(max_decentralized_counter_groups);
+    let mut reader_groups = max_main_threads;
+    if reader_groups <= 1 || max_reader_groups <= 1 {
+        reader_groups = 0;
+    }
+    reader_groups = reader_groups.min(max_reader_groups);
+    let counts = EarlyTopologyCounts {
+        max_main_threads,
+        reader_groups,
+        decentralized_counter_groups,
+    };
     let bind_order = arinsal_args::active_scheduler_options()
         .0
         .bind_type
         .as_deref()
         .and_then(CpuBindOrder::from_config)
         .unwrap_or(CpuBindOrder::None);
-    raw::init_topology_data(CpuTopologyData {
-        user_cpudata: None,
-        system_cpudata: arinsal_alloc::cpuinfo::cpu_topology().to_vec(),
-        cpu_bind_order: bind_order,
-        scheduler2cpu_map: Vec::new(),
-        reader_groups_map: CpuGroupsMap::default(),
-        decentralized_counter_groups_map: CpuGroupsMap::default(),
-    });
+    raw::init_topology_data(
+        counts,
+        CpuTopologyData {
+            cpuinfo,
+            user_cpudata: None,
+            system_cpudata,
+            cpu_bind_order: bind_order,
+            scheduler2cpu_map: Vec::new(),
+            reader_groups_map: CpuGroupsMap::default(),
+            decentralized_counter_groups_map: CpuGroupsMap::default(),
+        },
+    );
+    counts
+}
+
+/// `erts_update_cpu_info`: re-reads `cpuinfo`; on a change replaces the detected topology,
+/// rebuilds the CPU groups maps and rebinds the schedulers.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_update_cpu_info), OTP-29.1.1.
+pub(crate) fn erts_update_cpu_info() -> bool {
+    let mut data = write_topology();
+    let changed = data.cpuinfo.erts_cpu_info_update(false);
+    if !changed {
+        return false;
+    }
+    let mut system_cpudata = data.cpuinfo.erts_get_cpu_topology().to_vec();
+    if !system_cpudata.is_empty() && !verify_topology(&mut system_cpudata) {
+        system_cpudata = Vec::new();
+    }
+    data.system_cpudata = system_cpudata;
+    update_cpu_groups_maps(&mut data);
+    let scheduler = crate::erl_process::erts_scheduler_if_started();
+    if let Some(scheduler) = scheduler {
+        let bindings = scheduler_bindings(&data, scheduler.worker_count());
+        write_schedulers_bind_change(&mut data, &bindings);
+    }
+    drop(data);
+    if let Some(scheduler) = scheduler {
+        scheduler.erts_sched_notify_check_cpu_bind();
+    }
+    true
 }
 
 /// Applies the startup `+sbt` bind order to the scheduler threads, which the scheduler
@@ -258,17 +359,20 @@ pub(crate) fn erts_init_cpu_topology(scheduler: &crate::Scheduler) -> Result<(),
     raw::init_cpuinfo_rwmtx();
     let mut data = write_topology();
     data.scheduler2cpu_map = vec![ErtsCpuRelation::default(); scheduler.worker_count()];
+    let counts = topology_counts();
     data.reader_groups_map = make_cpu_groups_map(
-        reader_groups(scheduler.worker_count()),
+        counts.reader_groups,
         data.user_cpudata.as_deref(),
         &data.system_cpudata,
+        &data.cpuinfo,
         false,
     )
     .ok_or_else(|| VmError::Unsupported("invalid cpu topology".into()))?;
     data.decentralized_counter_groups_map = make_cpu_groups_map(
-        crate::db::flxctr::decentralized_counter_groups(),
+        counts.decentralized_counter_groups,
         data.user_cpudata.as_deref(),
         &data.system_cpudata,
+        &data.cpuinfo,
         false,
     )
     .ok_or_else(|| VmError::Unsupported("invalid cpu topology".into()))?;
@@ -477,18 +581,21 @@ pub(crate) fn set_cpu_topology(p: &mut crate::CP<'_>, value: Term) -> Term {
         }
         Some(entries)
     };
+    let counts = topology_counts();
     let Some(reader_groups_map) = make_cpu_groups_map(
-        reader_groups(scheduler.worker_count()),
+        counts.reader_groups,
         new.as_deref(),
         &data.system_cpudata,
+        &data.cpuinfo,
         false,
     ) else {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     let Some(decentralized_counter_groups_map) = make_cpu_groups_map(
-        crate::db::flxctr::decentralized_counter_groups(),
+        counts.decentralized_counter_groups,
         new.as_deref(),
         &data.system_cpudata,
+        &data.cpuinfo,
         false,
     ) else {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
@@ -549,6 +656,30 @@ pub(crate) fn bind_schedulers(p: &mut crate::CP<'_>, value: Term) -> Term {
     }
 }
 
+/// Rebuilds every CPU groups map from the current topology under the write lock.
+// Port of erts/emulator/beam/erl_cpu_topology.c (update_cpu_groups_maps), OTP-29.1.1.
+fn update_cpu_groups_maps(data: &mut CpuTopologyData) {
+    let counts = topology_counts();
+    if let Some(map) = make_cpu_groups_map(
+        counts.reader_groups,
+        data.user_cpudata.as_deref(),
+        &data.system_cpudata,
+        &data.cpuinfo,
+        false,
+    ) {
+        data.reader_groups_map = map;
+    }
+    if let Some(map) = make_cpu_groups_map(
+        counts.decentralized_counter_groups,
+        data.user_cpudata.as_deref(),
+        &data.system_cpudata,
+        &data.cpuinfo,
+        false,
+    ) {
+        data.decentralized_counter_groups_map = map;
+    }
+}
+
 fn scheduler_bindings(data: &CpuTopologyData, workers: usize) -> Vec<Option<usize>> {
     scheduler_bindings_for_order(data, data.cpu_bind_order, workers)
         .expect("stored cpu_bind_order and topology produce a scheduler map")
@@ -564,6 +695,7 @@ fn make_cpu_groups_map(
     groups: usize,
     user_cpudata: Option<&[CpuTopologyEntry]>,
     system_cpudata: &[CpuTopologyEntry],
+    cpuinfo: &arinsal_alloc::cpuinfo::ErtsCpuInfo,
     test: bool,
 ) -> Option<CpuGroupsMap> {
     if groups == 0 {
@@ -577,18 +709,7 @@ fn make_cpu_groups_map(
         .expect("no_spread is a CPU bind order");
     let rows = sorted
         .into_iter()
-        .filter(|entry| {
-            #[cfg(target_os = "linux")]
-            {
-                test || arinsal_alloc::cpuinfo::available_cpu_ids()
-                    .contains(&(entry.logical as usize))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (entry, test);
-                true
-            }
-        })
+        .filter(|entry| test || cpuinfo.erts_is_cpu_available(entry.logical))
         .map(|entry| AvailableCpu {
             level: [
                 entry.node,
@@ -762,14 +883,9 @@ fn scheduler_bindings_for_order(
     }
     let entries = data.user_cpudata.as_deref().unwrap_or(&data.system_cpudata);
     let sorted = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(entries, order.sort_name())?;
-    let available = arinsal_alloc::cpuinfo::available_cpu_ids();
     let cpus = sorted
         .into_iter()
-        .filter(|entry| {
-            usize::try_from(entry.logical)
-                .ok()
-                .is_some_and(|cpu| available.contains(&cpu))
-        })
+        .filter(|entry| data.cpuinfo.erts_is_cpu_available(entry.logical))
         .map(|entry| Some(entry.logical as usize))
         .collect::<Vec<_>>();
     if cpus.is_empty() {

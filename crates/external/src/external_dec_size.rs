@@ -49,6 +49,12 @@ impl<'a> ValidatedBytes<'a> {
 }
 
 impl<'a> ValidatedBytes<'a> {
+    /// The term bytes of an `ErtsDistExternal` whose `heap_size` the size pass set
+    /// (`ErtsDistExternal::sized_term_bytes`).
+    pub(crate) fn sized(bytes: &'a [u8]) -> Self {
+        Self(bytes, false)
+    }
+
     /// `bytes`, when the size pass accepted exactly them.
     pub fn of(validation: Option<B2tValidation>, bytes: &'a [u8]) -> Option<Self> {
         validation?.covers(bytes).then_some(Self(bytes, false))

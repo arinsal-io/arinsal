@@ -11,14 +11,18 @@
 //! An `ExternalThing` holds the address of its `ErlNode` in its node word and one counted
 //! reference on it; the reference is released when the thing's off-heap list is swept.
 
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexOptions, EthrRwMutexType};
 
 use arinsal_alloc::typed::ErtsAlcType;
 
 use crate::index_table::{
     Hash, HashBucket, HashEntry, HashFunctions, HashValue, alloc_entry, free_entry, init_entry,
 };
+use crate::monitor_link::MonLnkDist;
+use crate::raw::node_table::DeOwned;
 use crate::{Atom, Term, atoms};
 
 /// `ErlNode` (erl_node_tables.h).
@@ -76,26 +80,150 @@ impl ErlNode {
 /// `ERST_INTERNAL_CHANNEL_NO` (erl_node_tables.h).
 pub const ERST_INTERNAL_CHANNEL_NO: u32 = 0;
 
+/// `ERTS_DE_STATE_*` (erl_node_tables.h): the connection lifecycle of a `DistEntry`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnState {
+    Idle,
+    Pending,
+    Connected,
+    Exiting,
+}
+
+/// `ERTS_ATOM_CACHE_SIZE` (external.h).
+pub const ERTS_ATOM_CACHE_SIZE: usize = 2048;
+
+/// The output half, `out_arr`, of a connection's atom cache (dist.h `ErtsAtomCache`), owned
+/// by the controller.
+#[derive(Clone, Debug)]
+pub struct ErtsAtomCache {
+    out_arr: Box<[Option<Atom>]>,
+}
+
+impl Default for ErtsAtomCache {
+    fn default() -> Self {
+        Self {
+            out_arr: vec![None; ERTS_ATOM_CACHE_SIZE].into_boxed_slice(),
+        }
+    }
+}
+
+impl ErtsAtomCache {
+    /// `out_arr[cix]`.
+    pub fn out(&self, cix: usize) -> Option<Atom> {
+        self.out_arr.get(cix).copied().flatten()
+    }
+
+    /// `out_arr[cix] = atom`.
+    pub fn set_out(&mut self, cix: usize, atom: Atom) {
+        self.out_arr[cix] = Some(atom);
+    }
+}
+
+/// `dep->cache` (dist.h `struct cache`): both halves of a connection's atom cache.
+#[derive(Debug)]
+pub struct ErtsDistCache {
+    /// `in_arr`: the atoms the peer cached, `THE_NON_VALUE` in an unused slot; owned by the
+    /// input handler.
+    pub in_arr: DeOwned<[Term; ERTS_ATOM_CACHE_SIZE]>,
+    /// `out_arr`, owned by the controller.
+    pub out_arr: DeOwned<ErtsAtomCache>,
+}
+
+impl Default for ErtsDistCache {
+    /// `create_cache`: every `in_arr` slot `THE_NON_VALUE`, every `out_arr` slot unused.
+    // Port of erts/emulator/beam/dist.c (create_cache), OTP-29.1.1.
+    fn default() -> Self {
+        Self {
+            in_arr: DeOwned::new([Term::NON_VALUE; ERTS_ATOM_CACHE_SIZE]),
+            out_arr: DeOwned::default(),
+        }
+    }
+}
+
+/// The fields of `struct dist_entry_` that `dep->rwmtx` protects and external.c reads
+/// (`erts_prepare_dist_ext`).
+// Port of erts/emulator/beam/erl_node_tables.h (struct dist_entry_: state, dflags, mld,
+// cache), OTP-29.1.1.
+#[derive(Debug)]
+pub struct DistEntryRw {
+    /// `dep->state`.
+    pub state: ConnState,
+    /// `dep->dflags`: 0 when idle, the pending flags while pending, the negotiated flags
+    /// while connected.
+    pub dflags: u64,
+    /// `dep->mld`: the links and monitors of the current (pending or up) connection.
+    pub mld: Option<Arc<MonLnkDist>>,
+    /// `dep->cache`: the atom cache, created at setup when the connection uses
+    /// `DFLAG_DIST_HDR_ATOM_CACHE`.
+    pub cache: Option<Box<ErtsDistCache>>,
+}
+
+impl DistEntryRw {
+    /// An idle entry's fields.
+    const fn idle() -> Self {
+        Self {
+            state: ConnState::Idle,
+            dflags: 0,
+            mld: None,
+            cache: None,
+        }
+    }
+
+    /// `dep->cache ? &dep->cache->out_arr : NULL`, used by the controller under
+    /// `erts_de_rlock`.
+    pub fn with_out_cache<R>(&self, f: impl FnOnce(Option<&mut ErtsAtomCache>) -> R) -> R {
+        match self.cache.as_deref() {
+            Some(cache) => cache.out_arr.with(|out_arr| f(Some(out_arr))),
+            None => f(None),
+        }
+    }
+
+    /// `dep->cache ? dep->cache->in_arr : NULL`, used by the input handler under
+    /// `erts_de_rlock`.
+    pub fn with_in_cache<R>(
+        &self,
+        f: impl FnOnce(Option<&mut [Term; ERTS_ATOM_CACHE_SIZE]>) -> R,
+    ) -> R {
+        match self.cache.as_deref() {
+            Some(cache) => cache.in_arr.with(|in_arr| f(Some(in_arr))),
+            None => f(None),
+        }
+    }
+}
+
 /// The leading fields of `struct dist_entry_` (erl_node_tables.h): `hash_bucket`, first as the
-/// hash table requires, and `sysname`. The runtime's `#[repr(C)] DistEntry` starts with it, so
-/// a `&DistEntryHead` is the `DistEntry *` that external.c holds in `ErtsDistExternal.dep`.
+/// hash table requires, `sysname`, `rwmtx`, `connection_id` and the fields `rwmtx` protects
+/// that external.c reads. The runtime's `#[repr(C)] DistEntry` starts with it
+/// ([`crate::raw::node_table::alloc_dist_entry`]), so a `&DistEntryHead` is the `DistEntry *`
+/// external.c holds in `ErtsDistExternal.dep`.
 #[repr(C)]
 pub struct DistEntryHead {
     hash_bucket: HashBucket,
     /// `dep->sysname`: atom identity is the key of `erts_dist_table`.
     pub sysname: Atom,
+    /// `dep->rwmtx`: a frequent-read `erts_rwmtx_t`.
+    pub(crate) rwmtx: ErtsRwMtx,
+    /// `dep->connection_id`, masked to 24 bits (`ERTS_DIST_CON_ID_MASK`). Written by
+    /// `erts_set_dist_entry_pending` with `rwmtx` and the dist table write lock held, read
+    /// under either (nodes/1 reads it under the table lock only).
+    connection_id: AtomicU32,
+    /// The fields `rwmtx` protects that external.c reads.
+    pub(crate) rw: DeOwned<DistEntryRw>,
 }
 
 impl DistEntryHead {
-    /// The head of a new entry for `sysname`.
-    ///
-    /// # Safety
-    /// The head becomes the first field of the runtime's `#[repr(C)] DistEntry`: every
-    /// `&DistEntryHead` is read back as that entry.
-    pub const unsafe fn new(sysname: Atom) -> Self {
+    /// The head of a new idle entry for `sysname` with connection id `connection_id`, built
+    /// only inside its entry by `alloc_dist_entry`.
+    pub(crate) fn new(sysname: Atom, connection_id: u32) -> Self {
         Self {
             hash_bucket: HashBucket::new(),
             sysname,
+            rwmtx: ErtsRwMtx::with_options(EthrRwMutexOptions {
+                kind: EthrRwMutexType::FrequentRead,
+                ..Default::default()
+            }),
+            connection_id: AtomicU32::new(connection_id),
+            rw: DeOwned::new(DistEntryRw::idle()),
         }
     }
 
@@ -113,6 +241,16 @@ impl DistEntryHead {
         } else {
             self.sysname.0
         }
+    }
+
+    /// `dep->connection_id`, read under the entry lock or the dist table lock.
+    pub fn connection_id(&self) -> u32 {
+        self.connection_id.load(Ordering::Relaxed)
+    }
+
+    /// `dep->connection_id = connection_id` with the entry lock and the table write lock held.
+    pub fn set_connection_id(&self, connection_id: u32) {
+        self.connection_id.store(connection_id, Ordering::Relaxed);
     }
 }
 

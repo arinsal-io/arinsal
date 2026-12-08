@@ -1,9 +1,5 @@
 # Cases that pass in the baseline but fail on some CI runs: `--check` reports them and does
 # not fail on them. One `app:suite:case` per line, then the reason.
 
-# The peer node started with +IOt 2 (+IOp 2) for the polling groups dies on CI runners.
-erts:driver:driver_select_use  polling-group peer dies (noconnection) on CI
-erts:driver:lots_of_used_fds_on_boot  polling-group peer dies (noconnection) on CI
-
 # Times out on the slower CI runners.
 kernel:gen_tcp_misc:send_timeout_active  no_answer_from_tc_supervisor on CI

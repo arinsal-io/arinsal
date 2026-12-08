@@ -25,10 +25,11 @@ pub use arinsal_thr_progress::ethread::{
     ETHR_TS_EV_INITED as INITED, ETHR_TS_EV_MAIN_THR as MAIN_THR, ETHR_TS_EV_TMP as TMP, EthrMutex,
     EthrMutexGuard, EthrTsEvent as TsEvent, ethr_mutex_destroy, ethr_no_used_tse,
 };
+pub use arinsal_thr_progress::ethread::{EthrMemoryAllocator, EthrMemoryAllocators};
 use arinsal_thr_progress::ethread::{
-    ethr_get_ts_event, ethr_get_tse__, ethr_leave_ts_event, ethr_lookup_ts_event__,
-    ethr_peek_ts_event, ethr_ts_event_key_create, ethr_unpeek_ts_event, ethr_use_ts_event,
-    init_ts_event_alloc, tse_load as event_load, tse_store as event_store,
+    ethr_get_ts_event, ethr_get_tse__, ethr_late_init_ts_events, ethr_leave_ts_event,
+    ethr_lookup_ts_event__, ethr_peek_ts_event, ethr_ts_event_key_create, ethr_unpeek_ts_event,
+    ethr_use_ts_event, tse_load as event_load, tse_store as event_store,
 };
 
 const W: u32 = 1 << 31;
@@ -162,13 +163,35 @@ pub fn ethr_init(id: Option<&EthrInitData>) {
             "ethr_init called twice"
         );
     }
-    let cpu_conf = crate::cpuinfo::cpu_info().configured;
+    // ethr_aux.c (ethr_init_common__): `ethr_cpu_info__ = erts_cpu_info_create()`; only
+    // ethr_init reads it on unix.
+    let cpu_conf = crate::cpuinfo::ErtsCpuInfo::erts_cpu_info_create().erts_get_cpu_configured();
     assert!(NO_SPIN.set(cpu_conf == 1).is_ok(), "ethr_init called twice");
     ethr_ts_event_key_create();
 }
 
-/// Set up the event pool and lock defaults from the topology computed at boot.
-pub fn ethr_late_init(reader_groups: u16, main_threads: u16) {
+/// `ethr_late_init_data` (ethread.h): the memory allocators ethread takes its memory from
+/// (`None`: `malloc` / `free`) and the topology computed at boot.
+#[derive(Clone, Copy)]
+pub struct EthrLateInitData {
+    /// `mem`.
+    pub mem: Option<EthrMemoryAllocators>,
+    /// `reader_groups`.
+    pub reader_groups: u16,
+    /// `main_threads`.
+    pub main_threads: u16,
+}
+
+/// Install the memory allocators, then set up the event pool and lock defaults from the
+/// topology computed at boot.
+// Port of erts/lib_src/pthread/ethread.c (ethr_late_init) and common/ethr_aux.c
+// (ethr_late_init_common__), OTP-29.1.1.
+pub fn ethr_late_init(id: &EthrLateInitData) {
+    let EthrLateInitData {
+        mem,
+        reader_groups,
+        main_threads,
+    } = *id;
     assert!(
         NO_SPIN.get().is_some(),
         "ethr_init must precede ethr_late_init"
@@ -182,7 +205,7 @@ pub fn ethr_late_init(reader_groups: u16, main_threads: u16) {
         }
     };
     RWMTX_CONFIG.get_or_init(|| {
-        init_ts_event_alloc();
+        ethr_late_init_ts_events(mem);
         ethr_lookup_ts_event__(false)
             .iflgs
             .fetch_or(ETHREAD, Relaxed);

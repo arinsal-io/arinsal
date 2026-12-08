@@ -2,7 +2,7 @@
 //! OTP-29.1.1.
 
 use crate::instances::thread_alloc_ix;
-use crate::mseg::{CacheConfig, MsegAllocator};
+use crate::mseg::{ErtsMsegInit, MsegAllocator};
 use std::cell::UnsafeCell;
 use std::sync::OnceLock;
 
@@ -20,13 +20,9 @@ unsafe impl Sync for AlignedMsegAllocator {}
 static ALIGNED_MSEG_ALLCTR: OnceLock<Box<[AlignedMsegAllocator]>> = OnceLock::new();
 
 // Port of erts/emulator/sys/common/erl_mseg.c (erts_mseg_init), OTP-29.1.1.
-pub(crate) fn erts_mseg_init(
-    schedulers: usize,
-    dirty: usize,
-    config: CacheConfig,
-    flags: &[(&str, Option<&str>)],
-) {
-    crate::mmap::erts_mmap_init(flags);
+pub(crate) fn erts_mseg_init(schedulers: usize, dirty: usize, init: &ErtsMsegInit) {
+    crate::mmap::erts_mmap_init(init.dflt_mmap, init.literal_mmap);
+    let config = init.cache;
     let instances = (0..=schedulers + dirty)
         .map(|ix| AlignedMsegAllocator {
             allocator: UnsafeCell::new(MsegAllocator::new(ix, config)),

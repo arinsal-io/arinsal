@@ -127,9 +127,10 @@ pub use magic::{magic_handle, magic_handle_owner};
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
 pub use node_table::{
-    DistEntryHead, ERL_NODE_SYSNAME_OFFSET, ERST_INTERNAL_CHANNEL_NO, ErlNode, Node,
-    erts_this_node_addr, find_node_refc, node_table_entries, node_table_len, set_this_node,
-    this_node, this_node_dist_entry_addr,
+    ConnState, DistEntryHead, DistEntryRw, ERL_NODE_SYSNAME_OFFSET, ERST_INTERNAL_CHANNEL_NO,
+    ERTS_ATOM_CACHE_SIZE, ErlNode, ErtsAtomCache, ErtsDistCache, Node, erts_this_node_addr,
+    find_node_refc, node_table_entries, node_table_len, set_this_node, this_node,
+    this_node_dist_entry_addr,
 };
 pub use node_table::{node_tab_delete_delay, set_node_tab_delete_delay};
 pub use ops::{

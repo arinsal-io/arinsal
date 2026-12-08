@@ -1271,26 +1271,6 @@ fn erts_is_scheduler_bound(esdp: &ErtsSchedulerData) -> bool {
     esdp.cpu_id.get().is_some_and(|cpu| cpu.is_some())
 }
 
-/// `erts_unbind_from_cpu(cpuinfo)`: give the calling thread the CPU set the runtime started
-/// with. Returns zero or a negated errno.
-// Port of erts/lib_src/common/erl_misc_utils.c (erts_unbind_from_cpu), OTP-29.1.1.
-#[cfg(target_os = "linux")]
-fn erts_unbind_from_cpu() -> i32 {
-    match CPUINFO_AFFINITY.get().and_then(Option::as_ref) {
-        Some(inherited) => match rustix::thread::sched_setaffinity(None, inherited) {
-            Ok(()) => 0,
-            Err(errno) => -errno.raw_os_error(),
-        },
-        None => -libc::EINVAL,
-    }
-}
-
-/// Without thread affinity there is no binding to undo.
-#[cfg(not(target_os = "linux"))]
-fn erts_unbind_from_cpu() -> i32 {
-    -libc::ENOTSUP
-}
-
 /// Whether a thread created now must unbind itself: the creator is a bound scheduler.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_sched_bind_atthrcreate_prepare),
 // OTP-29.1.1.
@@ -1303,8 +1283,9 @@ pub(crate) fn erts_sched_bind_atthrcreate_prepare() -> bool {
 // OTP-29.1.1.
 pub(crate) fn erts_sched_bind_atthrcreate_child(unbind: bool) -> i32 {
     if unbind {
-        let _cpuinfo = crate::natives::erl_cpu_topology::read_topology();
-        erts_unbind_from_cpu()
+        crate::natives::erl_cpu_topology::read_topology()
+            .cpuinfo
+            .erts_unbind_from_cpu()
     } else {
         0
     }
@@ -1320,7 +1301,7 @@ pub struct AtForkBinding {
     #[cfg(target_os = "linux")]
     unbind: bool,
     #[cfg(target_os = "linux")]
-    _cpuinfo_lock: Option<crate::natives::erl_cpu_topology::TopologyReadGuard>,
+    cpuinfo_lock: Option<crate::natives::erl_cpu_topology::TopologyReadGuard>,
 }
 
 /// Prepare a fork by holding `cpuinfo_rwmtx` when the calling scheduler is CPU-bound.
@@ -1332,7 +1313,7 @@ pub fn erts_sched_bind_atfork_prepare() -> AtForkBinding {
         let lock = unbind.then(crate::natives::erl_cpu_topology::read_topology);
         AtForkBinding {
             unbind,
-            _cpuinfo_lock: lock,
+            cpuinfo_lock: lock,
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1346,8 +1327,10 @@ pub fn erts_sched_bind_atfork_prepare() -> AtForkBinding {
 // Port of erts/emulator/beam/erl_cpu_topology.c:822-830 (erts_sched_bind_atfork_child), OTP-29.1.1.
 pub fn erts_sched_bind_atfork_child(binding: &AtForkBinding) {
     #[cfg(target_os = "linux")]
-    if binding.unbind {
-        erts_unbind_from_cpu();
+    if binding.unbind
+        && let Some(cpuinfo) = &binding.cpuinfo_lock
+    {
+        cpuinfo.cpuinfo.erts_unbind_from_cpu();
     }
     #[cfg(not(target_os = "linux"))]
     let _ = binding;
@@ -1496,29 +1479,6 @@ pub struct Config {
 // Port of erts/emulator/beam/erl_init.c (ERTS_DEFAULT_SCHED_STACK_SIZE,
 // ERTS_DEFAULT_DCPU_SCHED_STACK_SIZE, ERTS_DEFAULT_DIO_SCHED_STACK_SIZE), OTP-29.1.1.
 pub const ERTS_DEFAULT_SCHED_STACK_SIZES: [usize; 3] = [128, 40, 40];
-
-impl Default for Config {
-    fn default() -> Self {
-        let available = arinsal_alloc::cpuinfo::default_schedulers().0;
-        Self {
-            workers: available.max(1),
-            max_processes: 1_048_576,
-            reductions: 4_000,
-            dirty_cpu_schedulers: available.max(1),
-            dirty_io_schedulers: 10,
-            // Port of erts/emulator/beam/erl_init.c:803 (erts_sched_compact_load), OTP-29.1.1.
-            compact_load: true,
-            utilization_balancing: false,
-            busy_wait_thresholds: [None, None, None],
-            wakeup_thresholds: [None, None, None],
-            legacy_wakeup: false,
-            forced_wakeup_interval: None,
-            port_parallelism: None,
-            scheduler_bind_type: None,
-            sched_thread_stack_sizes: ERTS_DEFAULT_SCHED_STACK_SIZES,
-        }
-    }
-}
 
 /// Recoverable scheduler operation error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2225,13 +2185,14 @@ pub(crate) fn erts_proc() -> &'static ErtsPTab {
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_init_process), OTP-29.1.1.
-pub(crate) fn erts_init_process(capacity: u32, no_schedulers: usize) {
+pub(crate) fn erts_init_process(ncpu: i32, capacity: u32, no_schedulers: usize) {
     assert!(capacity > 0 && capacity <= PID_LIMIT);
     // ethr_mutex_lib_late_init's reader groups (erts_thr_late_init), not the scheduler count.
-    arinsal_term::set_reader_groups(crate::natives::erl_cpu_topology::reader_groups(
-        no_schedulers,
-    ));
-    let ncpu = std::thread::available_parallelism().ok().map(usize::from);
+    arinsal_term::set_reader_groups(
+        crate::natives::erl_cpu_topology::topology_counts().reader_groups,
+    );
+    // erts_init_proc_lock(ncpu): a non-positive count (-ENOTSUP) is "unknown".
+    let ncpu = usize::try_from(ncpu).ok().filter(|&ncpu| ncpu > 0);
     process_lock::flags::erts_init_proc_lock(ncpu, no_schedulers);
     assert!(ERTS_PROC.set(ErtsPTab::init_table(capacity)).is_ok());
 }
@@ -8699,12 +8660,11 @@ impl Scheduler {
         online: usize,
         dirty_cpu_online: usize,
     ) -> &'static Self {
-        let no_schedulers = config.workers.max(1);
         // Port of erts/emulator/beam/erl_cpu_topology.c:1705-1708 (erts_init_cpu_topology:
         // `max_main_threads = erts_get_cpu_configured(cpuinfo)`, at most `no_schedulers`),
         // OTP-29.1.1.
         MAX_MAIN_THREADS.store(
-            crate::natives::erl_cpu_topology::max_main_threads(no_schedulers),
+            crate::natives::erl_cpu_topology::topology_counts().max_main_threads,
             Ordering::Relaxed,
         );
         let scheduler = Self::build(config, online, dirty_cpu_online);
@@ -9714,8 +9674,7 @@ mod dirty_state_tests {
     /// enqueue_process to dequeue_process (erl_process.c:3951-4030).
     #[test]
     fn run_queue_lengths_count_every_entry() {
-        let config = Config::default();
-        let scheduler = crate::boot::test_scheduler_unstarted(config.workers);
+        let scheduler = crate::boot::test_scheduler_unstarted(1);
         let child = scheduler.spawn_unscheduled_handle(Priority::Low).unwrap();
         let pid = child.pid();
         let process = scheduler.erts_proc_lookup_ref(pid).unwrap();
@@ -11246,9 +11205,6 @@ pub(super) fn worker_loop(esdp: &'static ErtsSchedulerData) {
     // Port of erts/emulator/beam/erl_process.c (sched_thread_func: erts_sched_init_time_sup
     // creates the timer wheel and the timer service on the scheduler thread), OTP-29.1.1.
     erts_sched_init_time_sup(esdp);
-    // Read the start affinity before this scheduler binds itself (erts_cpu_info_update).
-    #[cfg(target_os = "linux")]
-    CPUINFO_AFFINITY.get_or_init(|| rustix::thread::sched_getaffinity(None).ok());
     if id == 0 {
         erts_aux_work_timeout_late_init(esdp);
     }
@@ -11382,13 +11338,6 @@ fn sched_cpu_bind_main_status(no: usize, on: bool) {
     }
 }
 
-/// `cpuinfo->affinity`: the CPU set the runtime was started with, read before any scheduler
-/// binds itself; unbinding a scheduler restores it.
-// Port of erts/emulator/beam/erl_cpu_topology.c (`static erts_cpu_info_t *cpuinfo`,
-// erts_cpu_info_update), OTP-29.1.1.
-#[cfg(target_os = "linux")]
-static CPUINFO_AFFINITY: OnceLock<Option<rustix::thread::CpuSet>> = OnceLock::new();
-
 /// The `ERTS_RUNQ_FLG_CHK_CPU_BIND` test of `continue_check_activities_to_run`: clears the flag
 /// and runs [`erts_sched_check_cpu_bind`] when it is set.
 // Port of erts/emulator/beam/erl_process.c:9841-9854 (continue_check_activities_to_run),
@@ -11471,36 +11420,47 @@ fn bind_to_requested_cpu(
     None
 }
 
+/// The bind/unbind half of `erts_sched_check_cpu_bind`, under the write lock of
+/// `cpuinfo_rwmtx`.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_sched_check_cpu_bind), OTP-29.1.1.
 #[cfg(target_os = "linux")]
 fn apply_cpu_binding(
     esdp: &ErtsSchedulerData,
     data: &mut crate::natives::erl_cpu_topology::CpuTopologyData,
-    requested: Option<usize>,
+    cpu_id: Option<usize>,
 ) {
-    let id = esdp.worker.expect("a normal scheduler has its number");
-    let target = requested;
-    if esdp.cpu_id.get() == Some(target) {
-        return;
+    let ix = esdp.no() - 1;
+    let mut unbind = cpu_id.is_none();
+    if let Some(cpu) = cpu_id
+        && Some(cpu) != data.scheduler2cpu_map[ix].bound_id
+    {
+        let res = data.cpuinfo.erts_bind_to_cpu(cpu as i32);
+        if res == 0 {
+            esdp.cpu_id.set(Some(Some(cpu)));
+            data.scheduler2cpu_map[ix].bound_id = Some(cpu);
+        } else {
+            crate::utils::erts_send_error_to_logger_nogl(&format!(
+                "Scheduler {} failed to bind to cpu {cpu}: {}\n",
+                esdp.no(),
+                arinsal_drv::errno_id(-res)
+            ));
+            unbind = data.scheduler2cpu_map[ix].bound_id.is_some();
+        }
     }
-    let Some(inherited) = CPUINFO_AFFINITY
-        .get_or_init(|| rustix::thread::sched_getaffinity(None).ok())
-        .as_ref()
-    else {
-        return;
-    };
-    let mut mask = rustix::thread::CpuSet::new();
-    match target {
-        Some(cpu) if cpu < rustix::thread::CpuSet::MAX_CPU => mask.set(cpu),
-        Some(_) => return,
-        None => mask = *inherited,
-    }
-    if rustix::thread::sched_setaffinity(None, &mask).is_ok() {
-        data.scheduler2cpu_map[id].bound_id = target;
-        esdp.cpu_id.set(Some(target));
-    } else if target.is_some() && rustix::thread::sched_setaffinity(None, inherited).is_ok() {
-        data.scheduler2cpu_map[id].bound_id = None;
-        esdp.cpu_id.set(Some(None));
+    if unbind {
+        // Get rid of old binding.
+        let res = data.cpuinfo.erts_unbind_from_cpu();
+        if res == 0 {
+            esdp.cpu_id.set(Some(None));
+            data.scheduler2cpu_map[ix].bound_id = None;
+        } else if res != -libc::ENOTSUP {
+            crate::utils::erts_send_error_to_logger_nogl(&format!(
+                "Scheduler {} failed to unbind from cpu {}: {}\n",
+                esdp.no(),
+                cpu_id.map_or(-1, |cpu| cpu as i64),
+                arinsal_drv::errno_id(-res)
+            ));
+        }
     }
 }
 

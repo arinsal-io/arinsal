@@ -1769,7 +1769,19 @@ mod tests {
         let _scheduler = crate::Scheduler::build(
             crate::Config {
                 workers: 4,
-                ..crate::Config::default()
+                max_processes: 1_048_576,
+                reductions: 4_000,
+                dirty_cpu_schedulers: 4,
+                dirty_io_schedulers: 10,
+                compact_load: true,
+                utilization_balancing: false,
+                busy_wait_thresholds: [None, None, None],
+                wakeup_thresholds: [None, None, None],
+                legacy_wakeup: false,
+                forced_wakeup_interval: None,
+                port_parallelism: None,
+                scheduler_bind_type: None,
+                sched_thread_stack_sizes: crate::erl_process::ERTS_DEFAULT_SCHED_STACK_SIZES,
             },
             2,
             1,

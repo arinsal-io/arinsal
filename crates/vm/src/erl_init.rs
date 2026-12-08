@@ -252,6 +252,7 @@ fn set_filename_and_printable_flags(flags: &arinsal_args::EmulatorFlags) {
 // Port of erts/emulator/beam/erl_init.c:248 (erl_init), OTP-29.1.1.
 pub(crate) fn erl_init(
     root: std::path::PathBuf,
+    ncpu: i32,
     workers: usize,
     scheduler_counts: (usize, usize, usize, usize),
     debugger_support: bool,
@@ -295,11 +296,11 @@ pub(crate) fn erl_init(
     crate::boot::erl_init_atoms()?;
     // os_info_init, init_dist.
     crate::boot::erl_init_global_literals();
-    crate::natives::erl_cpu_topology::erts_early_init_cpu_topology();
     // Port of erl_init.c:262 (erts_bif_unique_init), OTP-29.1.1: its init_magic_ref_tables;
     // the reference counters of init_reference are `crate::unique`'s.
     arinsal_alloc::magic_ref::init_magic_ref_tables(workers);
     crate::erl_process::erts_init_process(
+        ncpu,
         arinsal_term::ptab::process_table_layout().max(),
         workers.max(1),
     );

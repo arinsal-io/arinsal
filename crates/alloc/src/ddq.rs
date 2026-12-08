@@ -28,16 +28,54 @@ struct DdBlock {
 }
 
 /// The enqueue side of the queue (`ErtsDDTail_t`), written by every thread that frees a block of
-/// the instance. Aligned apart from the head like the cache-line aligned union in erts.
-#[repr(C, align(128))]
-pub(crate) struct DdTail {
+/// the instance.
+#[repr(C)]
+pub(crate) struct ErtsDDTail {
     marker: DdBlock,
     last: AtomicUsize,
     um_refc: [AtomicUsize; 2],
     um_refc_ix: AtomicU32,
 }
 
+/// `ErtsAllctrDDQueue_t.tail`: the `data`/`align__` union that pads [`ErtsDDTail`] to whole
+/// cache lines, so the owner-only head that follows it in `Allctr_t` starts on the next line
+/// once `Allctr_t` itself sits at a cache-line aligned address. Size-only padding: the type is
+/// word aligned, as `Allctr_t` is when `erts_alc_test` places it in a plain `erts_alloc` block.
+// Port of erts/emulator/beam/erl_alloc_util.h (ErtsAllctrDDQueue_t.tail), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct DdTail {
+    data: ErtsDDTail,
+    align__: [u8; DD_TAIL_PAD],
+}
+
+/// `ERTS_ALC_CACHE_LINE_ALIGN_SIZE(sizeof(ErtsDDTail_t)) - sizeof(ErtsDDTail_t)`.
+const DD_TAIL_PAD: usize =
+    crate::typed::erts_alc_cache_line_align_size(size_of::<ErtsDDTail>()) - size_of::<ErtsDDTail>();
+
+const _: () = assert!(size_of::<DdTail>().is_multiple_of(crate::typed::ERTS_CACHE_LINE_SIZE));
+
+impl std::ops::Deref for DdTail {
+    type Target = ErtsDDTail;
+
+    #[inline(always)]
+    fn deref(&self) -> &ErtsDDTail {
+        &self.data
+    }
+}
+
+impl DdTail {
+    pub(crate) fn new() -> Self {
+        Self {
+            data: ErtsDDTail::new(),
+            align__: [0; DD_TAIL_PAD],
+        }
+    }
+}
+
 /// The dequeue side (`ErtsAllctrDDQueue_t.head`), owned by whoever holds the instance.
+///
+/// The default value is the zeroed head of an `Allctr_t` before `init_dd_queue`.
+#[derive(Default)]
 pub(crate) struct DdHead {
     first: usize,
     unref_end: usize,
@@ -72,8 +110,8 @@ impl DdStatus {
     }
 }
 
-impl DdTail {
-    pub(crate) fn new() -> Self {
+impl ErtsDDTail {
+    fn new() -> Self {
         Self {
             marker: DdBlock {
                 next: AtomicUsize::new(NULL),
@@ -196,9 +234,16 @@ impl DdTail {
     }
 }
 
+/// Port of `init_dd_queue` (erl_alloc_util.c), OTP-29.1.1: both halves of `allctr->dd.q`, once
+/// the `Allctr_t` is in place.
+pub(crate) fn init_dd_queue(tail: &DdTail, head: &mut DdHead) {
+    tail.init();
+    *head = DdHead::new(tail);
+}
+
 impl DdHead {
     /// Port of `init_dd_queue` (head half) for the queue whose tail is `tail`.
-    pub(crate) fn new(tail: &DdTail) -> Self {
+    fn new(tail: &DdTail) -> Self {
         let marker = tail.marker_address();
         Self {
             first: marker,

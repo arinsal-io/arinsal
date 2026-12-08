@@ -94,7 +94,7 @@ pub(crate) fn pdl_is_locked(handle: *mut PortDataLock) -> bool {
     }
 }
 
-/// A port data lock a native driver created (`dd->blocking->pdl`), as `ErlDrvPDL`.
+/// A port data lock a linked-in driver created (`dd->blocking->pdl`), as `ErlDrvPDL`.
 #[derive(Clone, Copy)]
 pub(crate) struct PdlRef(*mut PortDataLock);
 

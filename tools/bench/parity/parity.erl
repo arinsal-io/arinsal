@@ -56,6 +56,7 @@ iters(Op) ->
         ping_list_100 -> 50000; selective_recv_10 -> 50000; send_after_cancel -> 50000;
         gen_server_call -> 50000; io_format_small -> 50000; bignum_mul -> 200000;
         code_load -> 500;
+        gen_tcp_send_recv -> 100000;
         _ -> 300000
     end.
 
@@ -181,10 +182,18 @@ setup(Op) ->
         fun_info_arity -> fun(X) -> X end;
         erlang_send2 -> spawn(fun sink/0);
         code_load -> load_mod();
+        %% Loopback passive TCP pair (not in ops/0: A/B only): inet_drv tcp_inet output/recv path.
+        gen_tcp_send_recv ->
+            {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+            {ok, Port} = inet:port(L),
+            {ok, C} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}, {nodelay, true}]),
+            {ok, S} = gen_tcp:accept(L),
+            {C, S, L};
         gen_server_call -> {ok, P} = gen_server:start(?MODULE, [], []), P;
         _ -> L100
     end.
 
+teardown(gen_tcp_send_recv, {C, S, L}) -> gen_tcp:close(C), gen_tcp:close(S), gen_tcp:close(L);
 teardown(Op, St) when is_pid(St), Op =/= process_info_msgq -> exit(St, kill);
 teardown(_Op, St) when is_reference(St) -> ok;
 teardown(_Op, St) ->
@@ -282,6 +291,8 @@ op(raise3, _) -> try erlang:raise(error, x, []) catch _:_ -> ok end;
 %% Send one message to a benchmark-owned sink process.
 op(erlang_send2, P) -> erlang:send(P, msg);
 %% Purge the old instance, then load a 40-function module again (prepare + finish).
+op(gen_tcp_send_recv, {C, S, _}) ->
+    ok = gen_tcp:send(C, <<0:512>>), {ok, <<0:512>>} = gen_tcp:recv(S, 64);
 op(code_load, {M, Bin}) ->
     _ = erlang:check_old_code(M) andalso erlang:purge_module(M),
     ok = erlang:finish_loading([erlang:prepare_loading(M, Bin)]);

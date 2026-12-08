@@ -228,7 +228,8 @@ pub(crate) fn node_booted_with(init_args: &[String]) -> std::sync::MutexGuard<'s
         argv.extend(
             eval_carrier::eval_carrier_args(std::path::Path::new(carrier)).expect("eval carrier"),
         );
-        let launch = arinsal_args::parse(&argv, &env)
+        let pre = arinsal_vm::boot::erts_pre_early_init_cpu_topology();
+        let launch = arinsal_args::parse(&argv, &env, &pre.cpus)
             .unwrap_or_else(|error| panic!("test node arguments: {error:?}"));
         let initial_env = [
             ("ROOTDIR".into(), launch.root_dir.clone()),
@@ -238,9 +239,10 @@ pub(crate) fn node_booted_with(init_args: &[String]) -> std::sync::MutexGuard<'s
             ("PATH".into(), launch.path.clone()),
         ];
         arinsal_args::configure_emulator_flags(launch.emulator.clone());
-        let workers = arinsal_vm::boot::workers_from_emulator_flags(&launch.emulator);
+        let workers = arinsal_vm::boot::workers_from_emulator_flags(&launch.emulator, &pre.cpus);
         let mut vm = Vm::new(
             arinsal_vm::boot::erl_start(
+                pre,
                 std::path::Path::new(&launch.root_dir),
                 &launch.boot_args,
                 workers,

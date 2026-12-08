@@ -492,7 +492,6 @@ fn system_info_result(p: &mut crate::CP<'_>, key: &str) -> Term {
 }
 
 fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Term {
-    let info = arinsal_alloc::cpuinfo::cpu_info();
     match key {
         "otp_release" => string(heap, env!("ARINSAL_OTP_RELEASE")),
         "version" => string(heap, env!("ARINSAL_ERTS_VERSION")),
@@ -537,9 +536,21 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Term
         }
         "c_compiler_used" => c_compiler_used(heap),
         "context_reductions" => integer(heap, 4000),
-        "logical_processors" => integer(heap, info.configured as u64),
-        "logical_processors_available" => integer(heap, info.available as u64),
-        "logical_processors_online" => integer(heap, info.online as u64),
+        // Port of erts/emulator/beam/erl_bif_info.c:3190-3216 (logical_processors*:
+        // erts_get_logical_processors; `unknown` unless positive), OTP-29.1.1.
+        "logical_processors" | "logical_processors_available" | "logical_processors_online" => {
+            let cpus = crate::natives::erl_cpu_topology::erts_get_logical_processors();
+            let no = match key {
+                "logical_processors" => cpus.ncpu,
+                "logical_processors_available" => cpus.ncpuavail,
+                _ => cpus.ncpuonln,
+            };
+            if no > 0 {
+                integer(heap, no as u64)
+            } else {
+                atom("unknown")
+            }
+        }
         // Port of erts/emulator/beam/erl_bif_info.c:2876 and
         // erts/emulator/beam/erl_init.c:1354, OTP-29.1.1.
         "outstanding_system_requests_limit" => integer(

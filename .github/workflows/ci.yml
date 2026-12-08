@@ -130,7 +130,7 @@ jobs:
       - run: cargo nextest run -p arinsal_beamasm -p arinsal_beamjit --profile gate
 
   otp-suites:
-    name: OTP suites (${{ matrix.shard }}/3)
+    name: OTP suites (${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04-arm
     needs: image
     container:
@@ -142,7 +142,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -154,15 +154,20 @@ jobs:
           key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo build --release -p arinsal_erl_main -p arinsal_vm --bin arinsal --bin erl_child_setup
       # Runs the suites in tools/otp_suites/gate.txt on Arinsal and fails when a case
-      # that tools/otp_suites/baseline records as passing no longer passes.
+      # that tools/otp_suites/baseline records as passing no longer passes. A case gets
+      # at least 60 s: CI runners are slower than the machine that recorded the baseline.
       - run: >-
-          python3 tools/otp_suites/run_suite.py gate --check
-          --shard ${{ matrix.shard }}/3 --arinsal target/release/arinsal
+          python3 tools/otp_suites/run_suite.py gate --check --case-floor 60
+          --shard ${{ matrix.shard }}/4 --arinsal target/release/arinsal
+          --keep-logs tmp/otp_logs
+      # Per-case results, plus the Common Test logs of each run that had failing cases.
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: otp-suite-cases-${{ matrix.shard }}
-          path: tmp/otp_cases
+          name: otp-suite-logs-${{ matrix.shard }}
+          path: |
+            tmp/otp_cases
+            tmp/otp_logs
 
   vm:
     name: VM tests (${{ matrix.partition }}/4)

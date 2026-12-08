@@ -1,7 +1,7 @@
 //! Typed ERTS allocations with pointer-stable ownership.
 // Port of erts/emulator/beam/erl_alloc.c and erl_alloc.h, OTP-29.1.1.
 
-use crate::alloc_util::{AllocError, CarrierPool, Strategy};
+use crate::alloc_util::{AllocError, CarrierPool};
 use crate::instances::{InstanceAllocation, NOT_FIX, ThreadSpecificAllocators};
 use crate::raw::WordView;
 use std::io::Write;
@@ -140,6 +140,8 @@ impl ErtsAlcType {
     pub const PORT: Self = Self::named("PORT");
     /// Driver-owned allocations (`ERTS_ALC_T_DRV`).
     pub const DRV: Self = Self::named("DRV");
+    /// Driver data of the sys drivers (`ERTS_ALC_T_DRV_TAB`, sys_drivers.c create_driver_data).
+    pub const DRV_TAB: Self = Self::named("DRV_TAB");
     /// Port I/O queue arrays (`ERTS_ALC_T_IOQ`).
     pub const IOQ: Self = Self::named("IOQ");
     /// NIF-owned allocations, `enif_alloc` and NIF I/O queues (`ERTS_ALC_T_NIF`).
@@ -1894,24 +1896,30 @@ pub struct AlreadyConfigured;
 
 /// Starts the emulator allocators with default allocator options.
 ///
-/// `schedulers` is the configured `+S` total and `dirty_instances` the `+Mdai` count.
+/// `schedulers` is the configured `+S` total and `dirty_instances` the `+Mdai` count, which is
+/// also taken as the dirty CPU scheduler count.
 pub fn configure(schedulers: usize, dirty_instances: usize) -> Result<(), AlreadyConfigured> {
-    erts_alloc_init(schedulers, dirty_instances, dirty_instances, &[])
+    let dai = dirty_instances.to_string();
+    erts_alloc_init(schedulers, dirty_instances, &["-Mdai", &dai])
 }
 
-/// Initializes alloc_util instances with startup allocator switches.
+/// Initializes alloc_util instances from the emulator's `-M` arguments.
 ///
-/// Port of `erts_alloc_init` in `erl_alloc.c`, OTP-29.1.1: `+M` values are applied to each
-/// allocator's init options before its instances are started by `erts_alcu_start`.
+/// Port of `erts_alloc_init(argc, argv, eaiop)` in `erl_alloc.c`, OTP-29.1.1: `handle_args`
+/// applies `argv` to each allocator's init options (a bad switch or value prints its
+/// diagnostic and the usage and exits) before its instances are started by `erts_alcu_start`.
+/// `argv` holds the emulator arguments as erlexec passes them (`-M<switch>` with the value
+/// attached or in the next argument).
 pub fn erts_alloc_init(
     schedulers: usize,
     dirty_cpu_schedulers: usize,
-    dirty_instances: usize,
-    flags: &[(&str, Option<&str>)],
+    argv: &[&str],
 ) -> Result<(), AlreadyConfigured> {
+    let mut init = crate::handle_args::ErtsAlcHndlArgsInit::new();
+    crate::handle_args::handle_args(argv, &mut init, dirty_cpu_schedulers);
     let config = InstanceConfig {
         schedulers: schedulers.max(1),
-        dirty_instances,
+        dirty_instances: init.dirty_alloc_insts,
     };
     CONFIG.set(config).map_err(|_| AlreadyConfigured)?;
     // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
@@ -1923,7 +1931,7 @@ pub fn erts_alloc_init(
     // `erts_no_dirty_alloc_instances` before `set_au_allocator` starts instances.
     // Publish both counts first so each allocator marks only normal scheduler instances as
     // owner-only; dirty instances use their configured thread-safe allocation path.
-    start_allocators(config, flags);
+    start_allocators(config, init);
     Ok(())
 }
 
@@ -1943,241 +1951,6 @@ pub fn dirty_alloc_instances() -> usize {
         .unwrap_or(0)
 }
 
-struct ParsedAllocArgs {
-    specs: [crate::allocator::AllocatorSpec; ALLOCATOR_NAMES.len()],
-    lock_all_physical_memory: bool,
-    trim_threshold: i32,
-    top_pad: i32,
-}
-
-// Port of erts/emulator/beam/erl_alloc.c:1556-1858 (`handle_args`), OTP-29.1.1.
-fn parse_alloc_args(schedulers: usize, flags: &[(&str, Option<&str>)]) -> ParsedAllocArgs {
-    let mut specs = crate::allocator::initial_specs();
-    let abandon_defaults = specs.map(|spec| spec.options.acul);
-    let mut lock_all_physical_memory = false;
-    let mut trim_threshold = crate::raw::ERTS_DEFAULT_TRIM_THRESHOLD;
-    let mut top_pad = crate::raw::ERTS_DEFAULT_TOP_PAD;
-
-    for &(name, value) in flags {
-        let (Some(value), Some(rest)) = (value, name.strip_prefix("+M")) else {
-            continue;
-        };
-        if rest == "ea" {
-            match value {
-                "min" => {
-                    for (index, spec) in specs.iter_mut().enumerate() {
-                        if !matches!(ALLOCATOR_CHARS[index], 'T' | 'I' | 'Z') {
-                            spec.enabled = false;
-                        }
-                    }
-                }
-                "max" => {
-                    for (index, spec) in specs.iter_mut().enumerate() {
-                        if !matches!(ALLOCATOR_CHARS[index], 'T' | 'I' | 'Z') {
-                            spec.enabled = true;
-                        }
-                    }
-                }
-                "r9c" | "r10b" | "r11b" => {
-                    let defaults = crate::allocator::initial_specs();
-                    for (index, spec) in specs.iter_mut().enumerate() {
-                        let ch = ALLOCATOR_CHARS[index];
-                        if !matches!(ch, 'I' | 'Z') {
-                            *spec = defaults[index];
-                        }
-                        if ch == 'R' || (value == "r9c" && matches!(ch, 'S' | 'D' | 'B' | 'E')) {
-                            spec.enabled = false;
-                        }
-                        if !matches!(ch, 'T' | 'I' | 'Z') {
-                            spec.thread_specific = false;
-                            spec.options.acul = 0;
-                            spec.options.acful = 0;
-                            spec.options.lmbcs = 5 * 1024 * 1024;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if rest == "lpm" {
-            lock_all_physical_memory = value == "all";
-            continue;
-        }
-        if rest == "Ytt" {
-            if let Some(kb) = parse_signed_i32_kb(value) {
-                trim_threshold = kb;
-            }
-            continue;
-        }
-        if rest == "Ytp" {
-            if let Some(kb) = parse_signed_i32_kb(value) {
-                top_pad = kb;
-            }
-            continue;
-        }
-        let Some((prefix, switch)) = rest.split_at_checked(1) else {
-            continue;
-        };
-        for (index, spec) in specs.iter_mut().enumerate() {
-            let alloc_char = ALLOCATOR_CHARS[index];
-            if prefix.starts_with(alloc_char)
-                || (prefix == "u" && !matches!(alloc_char, 'T' | 'I' | 'Z'))
-            {
-                apply_allocator_start_option(
-                    spec,
-                    switch,
-                    value,
-                    alloc_char,
-                    abandon_defaults[index],
-                );
-            }
-        }
-    }
-    for spec in &mut specs {
-        spec.adjust(schedulers);
-    }
-    ParsedAllocArgs {
-        specs,
-        lock_all_physical_memory,
-        trim_threshold,
-        top_pad,
-    }
-}
-
-fn parse_signed_i32_kb(value: &str) -> Option<i32> {
-    let digits = value
-        .trim_start()
-        .trim_start_matches('+')
-        .split(|c: char| !c.is_ascii_digit())
-        .next()?;
-    let kb: i32 = digits.parse().ok()?;
-    if !(0..=i32::MAX / 1024).contains(&kb) {
-        return None;
-    }
-    Some(kb * 1024)
-}
-
-const ALLOCATOR_CHARS: [char; ALLOCATOR_NAMES.len()] =
-    ['T', 'S', 'D', 'L', 'H', 'E', 'F', 'I', 'B', 'R', 'Z'];
-
-// Port of erl_alloc.c (handle_au_arg), OTP-29.1.1.
-pub(crate) fn apply_allocator_start_option(
-    spec: &mut crate::allocator::AllocatorSpec,
-    switch: &str,
-    value: &str,
-    alloc_char: char,
-    default_acul: usize,
-) {
-    let util = &mut spec.options;
-    let amount = || {
-        value
-            .trim_start()
-            .trim_start_matches('+')
-            .split(|c: char| !c.is_ascii_digit())
-            .next()?
-            .parse()
-            .ok()
-    };
-    match switch {
-        "sbct" => {
-            if let Some(sbct) = parse_sbct_kilobytes(value) {
-                util.sbct = sbct;
-            }
-        }
-        "atags" => {
-            let mode = match value {
-                "false" => 0,
-                "code" => {
-                    crate::alloc_util::set_code_atags_enabled();
-                    2
-                }
-                _ => 1,
-            };
-            spec.atags = mode;
-            util.atags = mode;
-        }
-        "e" if !matches!(alloc_char, 'T' | 'I') => spec.enabled = value == "true",
-        "t" if alloc_char != 'I' => {
-            spec.thread_specific = value == "true";
-            if !spec.thread_specific {
-                util.acul = 0;
-                util.acful = 0;
-            }
-        }
-        "acul" if util.cpool.is_some() => {
-            util.acul = if value == "de" {
-                default_acul
-            } else {
-                amount().unwrap_or(util.acul)
-            };
-        }
-        "acful" if util.cpool.is_some() => {
-            util.acful = if value == "de" {
-                default_acul - 20
-            } else {
-                amount().unwrap_or(util.acful)
-            };
-        }
-        "acnl" if util.cpool.is_some() => util.acnl = amount().unwrap_or(util.acnl),
-        "acfml" if util.cpool.is_some() => util.acfml = amount().unwrap_or(util.acfml),
-        // erl_alloc.c (handle_au_arg) sets the strategy whatever the pool setting.
-        "as" => {
-            let strategy = match value {
-                "bf" => Strategy::BestFit,
-                "aobf" => Strategy::AddressOrderBestFit,
-                "gf" | "af" => Strategy::GoodFit,
-                "aoff" => Strategy::Aoff,
-                "aoffcbf" => Strategy::AoffCbf,
-                "aoffcaobf" => Strategy::AoffCaobf,
-                _ => return,
-            };
-            spec.strategy = strategy;
-            if !matches!(
-                strategy,
-                Strategy::Aoff | Strategy::AoffCbf | Strategy::AoffCaobf
-            ) {
-                util.acul = 0;
-                util.acful = 0;
-            }
-        }
-        _ => {}
-    }
-}
-
-// Port of `get_kb_value` and `kb_to_bytes`, erl_alloc.c, OTP-29.1.1.
-fn parse_sbct_kilobytes(value: &str) -> Option<usize> {
-    let value = value.trim_start();
-    let (negative, digits) = if let Some(digits) = value.strip_prefix('-') {
-        (true, digits)
-    } else {
-        (false, value.strip_prefix('+').unwrap_or(value))
-    };
-    let digits = digits
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .collect::<Vec<_>>();
-    if digits.is_empty() {
-        return None;
-    }
-    let kilobytes = digits.iter().try_fold(0usize, |number, digit| {
-        number
-            .checked_mul(10)?
-            .checked_add(usize::from(digit - b'0'))
-    })?;
-    if negative && kilobytes != 0 {
-        return None;
-    }
-    let max = usize::MAX / 1024 + 1;
-    if kilobytes > max {
-        None
-    } else if kilobytes == max {
-        Some(usize::MAX)
-    } else {
-        kilobytes.checked_mul(1024)
-    }
-}
-
 /// Number of instances of the allocator `name`, `None` for an unknown or absent allocator.
 pub fn instance_count(name: &str) -> Option<usize> {
     allocator_by_name(name).map(ThreadSpecificAllocators::instance_count)
@@ -2188,29 +1961,13 @@ fn allocator_by_name(name: &str) -> Option<&'static ThreadSpecificAllocators> {
     crate::raw::allocator_entry(index).ok()
 }
 
-// Port of erl_alloc.c (erts_alloc_init), OTP-29.1.1.
-fn init_mseg(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
-    let mut cache = crate::mseg::CacheConfig::default();
-    for &(flag, value) in flags {
-        let Some(value) = value.and_then(|value| value.parse::<usize>().ok()) else {
-            continue;
-        };
-        match flag {
-            "+MMamcbf" => cache.absolute_bad_fit = value.saturating_mul(1024),
-            "+MMrmcbf" => cache.relative_bad_fit = value,
-            "+MMmcs" => cache.max_cache_size = value,
-            _ => {}
-        }
-    }
-    crate::mseg::erts_mseg_init(config.schedulers, config.dirty_instances, cache, flags);
-}
-
 // Port of erl_alloc.c:680-842 (`erts_alloc_init`, `set_au_allocator`, `start_au_allocator`),
 // OTP-29.1.1.
-fn start_allocators(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
-    let parsed = parse_alloc_args(config.schedulers, flags);
-    crate::raw::set_lock_all_physical_memory(parsed.lock_all_physical_memory);
-    if parsed.lock_all_physical_memory
+fn start_allocators(config: InstanceConfig, mut init: crate::handle_args::ErtsAlcHndlArgsInit) {
+    for au in &mut init.au {
+        au.adjust(config.schedulers);
+    }
+    if crate::raw::lock_all_physical_memory()
         && let Err((err, errstr)) = crate::raw::mlockall_physical_memory()
     {
         let mut stderr = std::io::stderr().lock();
@@ -2222,7 +1979,7 @@ fn start_allocators(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
         let _ = stderr.flush();
         std::process::exit(1);
     }
-    init_mseg(config, flags);
+    crate::mseg::erts_mseg_init(config.schedulers, config.dirty_instances, &init.mseg);
     // Reset `erts_allctrs_info` and mark `sys_alloc` enabled (erl_alloc.c:759-773).
     for alloc_no in 0..=crate::raw::ERTS_ALC_A_MAX {
         crate::raw::set_allocator_info(alloc_no, crate::raw::ErtsAllocatorInfo::default());
@@ -2235,9 +1992,9 @@ fn start_allocators(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
             thr_spec: 0,
         },
     );
-    crate::raw::apply_sys_alloc_opts(parsed.trim_threshold, parsed.top_pad);
-    crate::alloc_util::erts_alcu_init_cpools();
-    for spec in parsed.specs {
+    crate::raw::apply_sys_alloc_opts(init.trim_threshold, init.top_pad);
+    crate::alloc_util::erts_alcu_init(&init.alloc_util);
+    for spec in init.au {
         if !spec.enabled {
             // Port of erl_alloc.c:885-894 (`set_au_allocator` disabled branch):
             // `af->{alloc,realloc,free} = erts_sys_*`, `ai->alloc_util = 0`, `ai->enabled = 0`.
@@ -2269,14 +2026,16 @@ fn start_allocators(config: InstanceConfig, flags: &[(&str, Option<&str>)]) {
             '@' => crate::alloc_util::ERTS_ALC_COMMON_CPOOL_IX,
             _ => {
                 crate::allocator::ERTS_ALC_A_TEMPORARY
-                    + ALLOCATOR_CHARS.iter().position(|&name| name == cp).unwrap()
+                    + crate::handle_args::ALLOCATOR_CHARS
+                        .iter()
+                        .position(|&name| char::from(name) == cp)
+                        .unwrap()
             }
         });
         let allocators = ThreadSpecificAllocators::new_with_pool(
             count,
             spec.thread_specific,
             spec.strategy,
-            spec.global_strategy,
             spec.options,
             spec.name,
             CarrierPool::of(cp),
@@ -2486,9 +2245,25 @@ pub fn scheduler_instances(name: &str) -> Option<usize> {
 ///
 /// Port of the data `erts_alcu_info` and `erts_alcu_sz_info` report, OTP-29.1.1; gathered on the
 /// instance's owner.
-pub fn allocator_info(name: &str, instance: usize) -> Option<crate::alloc_util::AllocatorInfo> {
+pub fn allocator_info(
+    name: &str,
+    instance: usize,
+    begin_max_period: bool,
+) -> Option<crate::alloc_util::AllocatorInfo> {
     let allocators = allocator_by_name(name)?;
-    (instance < allocators.instance_count()).then(|| allocators.info(instance))
+    (instance < allocators.instance_count()).then(|| allocators.info(instance, begin_max_period))
+}
+
+/// The options of the alloc_util allocator `name` as `erts_allocator_options` reports them:
+/// `erts_alcu_info_options` of `erts_allctr_thr_spec[a].allctr[0]` or of `erts_allctrs_info[a].extra`.
+/// `None` when the allocator is disabled or not an alloc_util one.
+// Port of erts/emulator/beam/erl_alloc.c (erts_allocator_options), OTP-29.1.1.
+pub fn erts_alcu_info_options(name: &str) -> Option<crate::alloc_util::AlcuInfoOptions> {
+    let info = allocator_info_entry(name)?;
+    if !(info.enabled && info.alloc_util) {
+        return None;
+    }
+    Some(allocator_by_name(name)?.info_options(0))
 }
 
 /// Yielding carrier blockscan state for one `(allocator, aux_work_tid)` instance.
@@ -2613,7 +2388,35 @@ impl BlockscanState {
 /// Current allocated block bytes of the allocator `name` over all its instances
 /// (`alcu_size` of erl_alloc.c).
 pub fn allocator_blocks_bytes(name: &str) -> Option<u64> {
-    allocator_by_name(name).map(|allocators| allocators.current_blocks_size() as u64)
+    let alloc_ix = ALLOCATOR_NAMES.iter().position(|known| *known == name)?;
+    crate::raw::allocator_entry(alloc_ix).ok()?;
+    Some(alcu_size(alloc_ix) as u64)
+}
+
+/// Bytes of blocks of allocator number `alloc_ix`. Thread-specific allocators migrate
+/// carriers across types, so every thread-specific allocator is visited for the blocks of
+/// `alloc_ix` it holds.
+// Port of erts/emulator/beam/erl_alloc.c (alcu_size), OTP-29.1.1.
+fn alcu_size(alloc_ix: usize) -> usize {
+    let Ok(own) = crate::raw::allocator_entry(alloc_ix) else {
+        return 0;
+    };
+    if !own.thr_spec() {
+        return own.alcu_blocks_size(alloc_ix);
+    }
+    // erts visits `ERTS_ALC_A_MIN <= ai < ERTS_ALC_A_MAX`: test_alloc, the last, is skipped.
+    (0..ALLOCATOR_NAMES.len() - 1)
+        .filter_map(|ai| crate::raw::allocator_entry(ai).ok())
+        .filter(|allocators| allocators.thr_spec())
+        .map(|allocators| allocators.alcu_blocks_size(alloc_ix))
+        .sum()
+}
+
+/// [`alcu_size`] of the allocator serving `allocation_type`.
+fn alcu_size_of(allocation_type: ErtsAlcType) -> u64 {
+    allocation_type
+        .allocator_index()
+        .map_or(0, |alloc_ix| alcu_size(alloc_ix) as u64)
 }
 
 /// Blocks of the fixed-size type `allocation_type` in use and allocated on `instance`.
@@ -2782,6 +2585,12 @@ pub fn erts_alloc_fnf_at(
 
 /// Assumed cache line size (`ERTS_CACHE_LINE_SIZE`, `erl_alloc.h:242`).
 pub const ERTS_CACHE_LINE_SIZE: usize = 64;
+
+/// `ERTS_ALC_CACHE_LINE_ALIGN_SIZE(SZ)`: `size` rounded up to whole cache lines.
+// Port of erts/emulator/beam/erl_alloc.h (ERTS_ALC_CACHE_LINE_ALIGN_SIZE), OTP-29.1.1.
+pub const fn erts_alc_cache_line_align_size(size: usize) -> usize {
+    ((size - 1) / ERTS_CACHE_LINE_SIZE + 1) * ERTS_CACHE_LINE_SIZE
+}
 
 /// Permanent aligned block from `allocation_type`'s allocator; never freed.
 // Port of erts/emulator/beam/erl_alloc.c:3073 (erts_alloc_permanent_aligned), OTP-29.1.1.
@@ -3176,21 +2985,18 @@ pub fn handle_owner_work(instance: usize) -> crate::DdStatus {
 pub fn process_allocation_bytes() -> u64 {
     [ErtsAlcType::HEAP, ErtsAlcType::PROC]
         .into_iter()
-        .filter_map(|allocation_type| allocator_for(allocation_type).ok())
-        .map(|allocators| allocators.current_blocks_size() as u64)
+        .map(alcu_size_of)
         .sum()
 }
 
 /// Current allocated bytes belonging to the erts `BINARY` allocation type.
 // Port of erts/emulator/beam/erl_alloc.c:2124 (alcu_size), OTP-29.1.1.
 pub fn binary_allocation_bytes() -> u64 {
-    allocator_for(ErtsAlcType::BINARY)
-        .map_or(0, |allocators| allocators.current_blocks_size() as u64)
+    alcu_size_of(ErtsAlcType::BINARY)
 }
 
 /// Current allocated bytes belonging to the erts `ets_alloc` allocator (`ERTS_ALC_A_ETS`).
 // Port of erts/emulator/beam/erl_alloc.c:2509 (alcu_size(ERTS_ALC_A_ETS)), OTP-29.1.1.
 pub fn ets_allocation_bytes() -> u64 {
-    allocator_for(ErtsAlcType::DB_TERM)
-        .map_or(0, |allocators| allocators.current_blocks_size() as u64)
+    alcu_size_of(ErtsAlcType::DB_TERM)
 }

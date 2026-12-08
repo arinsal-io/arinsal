@@ -34,6 +34,17 @@ fn bf_and_aobf_allocate_and_coalesce() {
         assert_eq!(a.block_count(), 0);
     }
 }
+/// The carriers of both classes in `allctr->mbcs` and `allctr->sbcs`: all of them, the mseg
+/// ones and the sys_alloc ones.
+fn carriers(a: &AllocUtil) -> (usize, usize, usize) {
+    let info = a.info(false);
+    (
+        info.mbcs.carriers + info.sbcs.carriers,
+        info.mbcs.mseg_alloc_carriers + info.sbcs.mseg_alloc_carriers,
+        info.mbcs.sys_alloc_carriers + info.sbcs.sys_alloc_carriers,
+    )
+}
+
 #[test]
 fn sbc_threshold_uses_runtime_option() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
@@ -43,10 +54,10 @@ fn sbc_threshold_uses_runtime_option() {
     };
     let mut a = AllocUtil::new(Strategy::BestFit, o);
     let x = a.alloc(128).unwrap();
-    assert_eq!(a.stats().mseg_carriers + a.stats().sys_alloc_carriers, 1);
+    assert_eq!(carriers(&a).0, 1);
     a.validate().unwrap();
     a.free(x).unwrap();
-    assert_eq!(a.stats().carriers, 0);
+    assert_eq!(carriers(&a).0, 0);
 
     let options = AllocUtilOptions {
         sbct: 128,
@@ -55,7 +66,7 @@ fn sbc_threshold_uses_runtime_option() {
     };
     let mut fallback = AllocUtil::new(Strategy::BestFit, options);
     let block = fallback.alloc(128).unwrap();
-    assert_eq!(fallback.stats().sys_alloc_carriers, 1);
+    assert_eq!(carriers(&fallback).2, 1);
     fallback.free(block).unwrap();
 }
 #[test]
@@ -70,9 +81,9 @@ fn sbc_realloc_obeys_shrink_move_threshold_and_updates_calls() {
     let mut allocator = AllocUtil::new(Strategy::BestFit, options);
     let block = allocator.alloc(600).unwrap();
     let resized = allocator.realloc(block, 300).unwrap();
-    assert_eq!(allocator.stats().sys_realloc_calls, 1);
-    assert_eq!(allocator.info().sbcs.blocks, 1);
-    assert_eq!(allocator.info().mbcs.blocks, 0);
+    assert_eq!(allocator.info(false).calls.sys_realloc, 1);
+    assert_eq!(allocator.info(false).sbcs.blocks_no(), 1);
+    assert_eq!(allocator.info(false).mbcs.blocks_no(), 0);
     allocator.validate().unwrap();
     allocator.free(resized).unwrap();
 }
@@ -91,7 +102,7 @@ fn sbc_mseg_realloc_preserves_payload_and_accounts_resize() {
     let mut bytes = [0; 2];
     allocator.read(resized, 0, &mut bytes).unwrap();
     assert_eq!(bytes, [0x5a, 0xa5]);
-    assert_eq!(allocator.stats().mseg_realloc_calls, 1);
+    assert_eq!(allocator.info(false).calls.mseg_realloc, 1);
     allocator.validate().unwrap();
     allocator.free(resized).unwrap();
 }
@@ -114,8 +125,8 @@ fn rmbcmt_controls_mbc_shrink_moves() {
     allocator.free(hole).unwrap();
     let smaller = allocator.realloc(large, 16).unwrap();
     assert_ne!(smaller.id(), old_offset);
-    assert_eq!(allocator.stats().alloc_calls, 3);
-    assert_eq!(allocator.stats().free_calls, 1);
+    assert_eq!(allocator.info(false).calls.alloc, 3);
+    assert_eq!(allocator.info(false).calls.free, 1);
     allocator.validate().unwrap();
 }
 #[test]
@@ -130,14 +141,16 @@ fn mbc_main_carrier_uses_sys_alloc_then_mseg_limit_applies() {
         ..Default::default()
     };
     let mut allocator = AllocUtil::new(Strategy::BestFit, options);
+    // erts_alcu_start: the main carrier (CFLG_MAIN_CARRIER) exists before the first alloc.
+    allocator.initialize_main_carrier().unwrap();
     let first = allocator.alloc(13_000).unwrap();
-    similar_asserts::assert_eq!(allocator.stats().sys_alloc_carriers, 1);
+    similar_asserts::assert_eq!(carriers(&allocator).2, 1);
     let second = allocator.alloc(13_000).unwrap();
-    similar_asserts::assert_eq!(allocator.stats().mseg_carriers, 1);
+    similar_asserts::assert_eq!(carriers(&allocator).1, 1);
     let third = allocator.alloc(4000).unwrap();
-    similar_asserts::assert_eq!(allocator.stats().mseg_carriers, 1);
-    similar_asserts::assert_eq!(allocator.stats().sys_alloc_carriers, 2);
-    assert!(allocator.stats().mseg_alloc_calls >= 1);
+    similar_asserts::assert_eq!(carriers(&allocator).1, 1);
+    similar_asserts::assert_eq!(carriers(&allocator).2, 2);
+    assert!(allocator.info(false).calls.mseg_alloc >= 1);
     allocator.validate().unwrap();
     allocator.free(first).unwrap();
     allocator.free(second).unwrap();
@@ -150,8 +163,10 @@ fn mbc_main_carrier_uses_sys_alloc_then_mseg_limit_applies() {
     let mut limited = AllocUtil::new(Strategy::BestFit, limited_options);
     let first = limited.alloc(13_000).unwrap();
     let second = limited.alloc(13_000).unwrap();
-    assert_eq!(limited.stats().mseg_carriers, 0);
-    assert_eq!(limited.stats().sys_alloc_carriers, 2);
+    assert_eq!(carriers(&limited).1, 0);
+    // create_carrier rounds a sys_alloc MBC up to `sys_alloc_carrier_size` (`+Muycs`, 1 MiB by
+    // default; SYS_ALLOC_CARRIER_CEILING), so the second block fits in the first carrier.
+    assert_eq!(carriers(&limited).2, 1);
     limited.free(first).unwrap();
     limited.free(second).unwrap();
 }
@@ -207,10 +222,10 @@ fn literal_allocator_returns_empty_carriers_to_the_reserved_range() {
     let second = allocator.alloc(600 * 1024).unwrap();
     let second_ptr = allocator.allocation_ptr(second).unwrap() as usize;
     assert!(second_ptr >= start && second_ptr < end);
-    similar_asserts::assert_eq!(allocator.stats().carriers, 2);
+    similar_asserts::assert_eq!(carriers(&allocator).0, 2);
 
     allocator.free(second).unwrap();
-    similar_asserts::assert_eq!(allocator.stats().carriers, 1);
+    similar_asserts::assert_eq!(carriers(&allocator).0, 1);
     let reused = allocator.alloc(600 * 1024).unwrap();
     similar_asserts::assert_eq!(
         allocator.allocation_ptr(reused).unwrap() as usize,
@@ -244,7 +259,7 @@ fn afit_selects_the_largest_block_at_the_free_list_head() {
     assert_eq!(allocator.afit_head, large_offset);
     let reused = allocator.alloc(512).unwrap();
     assert_eq!(reused.id() as usize, large_offset);
-    assert_eq!(allocator.info().mbcs.carriers, 1);
+    assert_eq!(allocator.info(false).mbcs.carriers, 1);
     allocator.validate().unwrap();
 }
 
@@ -298,24 +313,39 @@ fn info_reports_mbc_sbc_and_per_instance_calls() {
         ..Default::default()
     };
     let mut allocator = AllocUtil::new(Strategy::BestFit, options);
+    // erts_alcu_start: the main carrier (CFLG_MAIN_CARRIER) exists before the first alloc.
+    allocator.initialize_main_carrier().unwrap();
     let mbc_block = allocator.alloc(32).unwrap();
     let sbc_block = allocator.alloc(512).unwrap();
-    let info = allocator.info();
-    assert_eq!(info.mbcs.blocks, 1);
-    assert_eq!(info.sbcs.blocks, 1);
+    let info = allocator.info(false);
+    assert_eq!(info.mbcs.blocks_no(), 1);
+    assert_eq!(info.sbcs.blocks_no(), 1);
     assert_eq!(info.mbcs.carriers, 1);
     assert_eq!(info.sbcs.carriers, 1);
-    assert_eq!(info.calls.alloc_calls, 2);
+    assert_eq!(info.calls.alloc, 2);
     allocator.free(mbc_block).unwrap();
     allocator.free(sbc_block).unwrap();
-    let info = allocator.info();
+    let info = allocator.info(false);
     // The main carrier survives being emptied (erl_alloc_util.c:2791).
     assert_eq!(info.mbcs.carriers, 1);
     assert_eq!(info.sbcs.carriers, 0);
-    assert_eq!(info.calls.free_calls, 2);
-    assert_eq!(info.mbcs.blocks_max, 1);
-    assert_eq!(info.mbcs.blocks_max_ever, 1);
-    assert_eq!(info.call_counts.free, 2);
+    assert_eq!(info.calls.free, 2);
+    let own = info.mbcs.blocks[allocator.alloc_ix()];
+    assert_eq!((own.curr.no, own.max.no, own.max_ever.no), (0, 1, 1));
+    assert_eq!(info.calls.free, 2);
+    // erts_alcu_info with `begin_max_period` reports the period's max, then reset_max_values
+    // starts a new period at the current values; max_ever stays.
+    let info = allocator.info(true);
+    assert_eq!(info.mbcs.blocks[allocator.alloc_ix()].max.no, 1);
+    assert_eq!(info.sbcs.carriers_max, 1);
+    let info = allocator.info(false);
+    let own = info.mbcs.blocks[allocator.alloc_ix()];
+    assert_eq!((own.curr.no, own.max.no, own.max_ever.no), (0, 0, 1));
+    assert_eq!(
+        (info.sbcs.carriers_max, info.sbcs.carriers_max_ever),
+        (0, 1)
+    );
+    assert_eq!(info.mbcs.carriers_max, 1);
 }
 
 #[test]
@@ -587,9 +617,9 @@ erlang:halt(0).";
         .map(|words| {
             let payload_bytes = words * std::mem::size_of::<usize>();
             let mut alloc = AllocUtil::new(Strategy::AoffCbf, AllocUtilOptions::default());
-            let before = alloc.blocks_size();
+            let before = alloc.current_size().blocks;
             let handle = alloc.alloc(payload_bytes).unwrap();
-            let delta = alloc.blocks_size() - before;
+            let delta = alloc.current_size().blocks - before;
             alloc.free(handle).unwrap();
             delta
         })

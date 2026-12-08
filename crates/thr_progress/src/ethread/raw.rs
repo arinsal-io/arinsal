@@ -4,7 +4,7 @@
 // erts/lib_src/pthread/ethread.c (ethr_ts_event_key__, ethr_set_tse__, ethr_get_tse__),
 // OTP-29.1.1.
 
-use std::alloc::{Layout, alloc, handle_alloc_error};
+use std::alloc::{Layout, handle_alloc_error};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::marker::{PhantomData, PhantomPinned};
@@ -124,20 +124,27 @@ pub(super) fn tse_from_ptr(event: *mut EthrTsEvent) -> Option<&'static EthrTsEve
 }
 
 /// Allocate a pool block of `size` cache-aligned events linked through `next`, returning the
-/// first and the last.
-// Port of erts/lib_src/common/ethr_aux.c (ts_event_pool), OTP-29.1.1. erts takes the block
-// from `ethr_mem__.std` (ERTS_ALC_T_ETHR_STD once late-initialized); this crate sits below the
-// allocators and takes it from the process allocator, as the rest of erl_thr_progress here.
+/// first and the last. The block comes from `ethr_mem__.std` (`ERTS_ALC_T_ETHR_STD` once
+/// `erts_thr_late_init` installed erl_init.c's `ethr_std_alloc`) and is never freed.
+// Port of erts/lib_src/common/ethr_aux.c (ts_event_pool), OTP-29.1.1.
 pub(super) fn ts_event_pool(size: usize) -> (&'static EthrTsEvent, &'static EthrTsEvent) {
     debug_assert!(size > 0);
-    let layout = Layout::array::<AlignedTsEvent>(size).unwrap();
-    // SAFETY: `layout` has a nonzero size; the block is written before any link is published
-    // and is never freed, so the slots are `'static`.
+    let bytes = size_of::<AlignedTsEvent>() * size + ETHR_CACHE_LINE_SIZE - 1;
+    // `ethr_mem__.std.alloc` is erl_init.c's `ethr_std_alloc` or `malloc`: null or a block of
+    // at least `bytes` bytes.
+    let block = (super::ethr_mem__().std.alloc)(bytes);
+    if block.is_null() {
+        handle_alloc_error(Layout::array::<AlignedTsEvent>(size).unwrap());
+    }
+    // `ETHR_CACHE_LINE_ALIGN`: the `ETHR_CACHE_LINE_SIZE - 1` extra bytes hold the shift.
+    let atsev = block
+        .cast::<u8>()
+        .wrapping_add(block.cast::<u8>().align_offset(ETHR_CACHE_LINE_SIZE))
+        .cast::<AlignedTsEvent>();
+    // SAFETY: `atsev` is cache-line aligned and `size` events fit the block after the shift;
+    // the block is written before any link is published and is never freed, so the slots
+    // are `'static`.
     unsafe {
-        let atsev = alloc(layout).cast::<AlignedTsEvent>();
-        if atsev.is_null() {
-            handle_alloc_error(layout);
-        }
         for i in 0..size {
             atsev.add(i).write(AlignedTsEvent(EthrTsEvent::new()));
         }
@@ -149,6 +156,15 @@ pub(super) fn ts_event_pool(size: usize) -> (&'static EthrTsEvent, &'static Ethr
         }
         (&(*atsev).0, &(*atsev.add(size - 1)).0)
     }
+}
+
+/// `ETHR_CACHE_LINE_SIZE` (ethread.h).
+const ETHR_CACHE_LINE_SIZE: usize = 64;
+
+/// `malloc`: the `ethr_mem__.std.alloc` default (ethr_late_init_common__).
+pub(super) fn ethr_std_malloc(size: usize) -> *mut c_void {
+    // SAFETY: `malloc` accepts any size and returns null or a fresh block.
+    unsafe { libc::malloc(size) }
 }
 
 // Port of erts/lib_src/pthread/ethread.c (ethr_ts_event_key__), OTP-29.1.1.

@@ -638,3 +638,96 @@ fn no_aux_probe(runtime: &str, flags: &[&str]) -> Option<String> {
     }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
+
+/// `erts_allocator_options` and the `options` section of every instance, as the `+M` switches
+/// left them.
+const ALLOC_OPTIONS_SOURCE: &str = r#"-module(alloc_options).
+    -export([run/0]).
+    run() ->
+        {_, _, Features, Settings} = erlang:system_info(allocator),
+        {Features, Settings,
+         [{A, [{Ix, proplists:get_value(options, I)} || {instance, Ix, I} <- Infos]}
+          || A <- erlang:system_info(alloc_util_allocators),
+             Infos <- [erlang:system_info({allocator, A})], is_list(Infos)]}."#;
+
+fn allocator_options_differential(flags: &[&str]) {
+    let reference = RefErl::start_with_erl_args(flags).expect("start OTP reference node");
+    let beam = reference
+        .compile_named("alloc_options", ALLOC_OPTIONS_SOURCE, &[])
+        .unwrap();
+    reference.load("alloc_options", &beam).unwrap();
+    let expected = reference.call("alloc_options", "run", &[]);
+    assert!(matches!(expected, CallResult::Ok(_)), "{expected:?}");
+    let actual = crate::common::peer_eval(flags, &[&beam], "alloc_options:run()");
+    assert_eq!(expected, CallResult::Ok(actual));
+}
+
+#[test]
+fn system_info_allocator_options_match_erts() {
+    allocator_options_differential(&["+S", "2:2"]);
+}
+
+#[test]
+fn system_info_allocator_options_follow_switches_like_erts() {
+    allocator_options_differential(&[
+        "+S",
+        "4:4",
+        "+MEmmbcs",
+        "64",
+        "+MBlmbcs",
+        "1000",
+        "+MTas",
+        "bf",
+        "+MHas",
+        "af",
+        "+MZe",
+        "true",
+        "+MEmmmbc",
+        "5",
+        "+MEasbcst",
+        "18014398509481984",
+        "+MBatags",
+        "code",
+        "+MTramv",
+        "true",
+        "+MSmbsd",
+        "7",
+        "+MDt",
+        "false",
+        "+MEcp",
+        "@",
+        "+MBacul",
+        "30",
+        "+MBacnl",
+        "5",
+        "+MRe",
+        "false",
+        "+MLas",
+        "gf",
+        "+MFas",
+        "aoffcaobf",
+    ]);
+}
+
+#[test]
+fn system_info_allocator_options_after_mea_match_erts() {
+    allocator_options_differential(&["+S", "2:2", "+Mea", "max", "+MIas", "bf"]);
+}
+
+#[test]
+fn system_info_allocator_options_ageff_and_chaosff_match_erts() {
+    allocator_options_differential(&[
+        "+S",
+        "4:4",
+        "+MZe",
+        "true",
+        "+MZas",
+        "chaosff",
+        "+MEas",
+        "ageffcaoff",
+        "+MBas",
+        "ageffcaobf",
+        "+MHas",
+        "ageffcbf",
+    ]);
+}

@@ -47,22 +47,26 @@ pub struct SupercarrierInfo {
     pub free_segs: [usize; 6],
 }
 
-struct MmapInit {
-    scs: usize,
-    sco: bool,
-    scrpm: bool,
-    scrfsd: usize,
-    lp: bool,
+/// `ErtsMMapInit`: the start options of one mapper.
+// Port of erts/emulator/sys/common/erl_mmap.h (ErtsMMapInit, ERTS_MMAP_INIT_DEFAULT_INITER,
+// ERTS_MMAP_INIT_LITERAL_INITER), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MmapInit {
+    pub(crate) scs: usize,
+    pub(crate) sco: bool,
+    pub(crate) scrpm: bool,
+    pub(crate) scrfsd: usize,
+    pub(crate) lp: bool,
 }
 
-const DEFAULT_INIT: MmapInit = MmapInit {
+pub(crate) const DEFAULT_INIT: MmapInit = MmapInit {
     scs: 0,
     sco: true,
     scrpm: true,
     scrfsd: 1 << 16,
     lp: false,
 };
-const LITERAL_INIT: MmapInit = MmapInit {
+pub(crate) const LITERAL_INIT: MmapInit = MmapInit {
     scs: 1024 * 1024 * 1024,
     sco: true,
     scrpm: false,
@@ -104,25 +108,9 @@ pub fn literals_range() -> (usize, usize) {
     )
 }
 
-// Port of erl_alloc.c (handle_args) and erl_mseg.c (erts_mseg_init), OTP-29.1.1.
-pub(crate) fn erts_mmap_init(flags: &[(&str, Option<&str>)]) {
-    let mut default = DEFAULT_INIT;
-    let mut literal = LITERAL_INIT;
-    for &(option, value) in flags {
-        let Some(value) = value else { continue };
-        match option {
-            "+MMscs" => default.scs = megabytes(value),
-            "+MIscs" => literal.scs = megabytes(value),
-            "+MMsco" => default.sco = value == "true",
-            "+MMscrpm" => default.scrpm = value == "true",
-            "+MMscrfsd" => default.scrfsd = parse_amount(value),
-            "+MMlp" => {
-                default.lp = value == "on";
-                literal.lp = default.lp;
-            }
-            _ => {}
-        }
-    }
+// Port of erts/emulator/sys/common/erl_mseg.c (erts_mseg_init: erts_mmap_init of
+// erts_dflt_mmapper and erts_literal_mmapper), OTP-29.1.1.
+pub(crate) fn erts_mmap_init(default: MmapInit, literal: MmapInit) {
     for (mapper, init) in [(default_mapper(), default), (literal_mapper(), literal)] {
         if init.scs != 0 {
             let supercarrier = Supercarrier::init(init).expect("failed to create supercarrier");
@@ -133,29 +121,6 @@ pub(crate) fn erts_mmap_init(flags: &[(&str, Option<&str>)]) {
                 ERTS_LITERALS_SIZE.store(size, Relaxed);
             }
         }
-    }
-}
-
-fn parse_amount(value: &str) -> usize {
-    let value = value.trim_start().trim_start_matches(['+', '-']);
-    value
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .expect("numeric prefix")
-        .parse()
-        .expect("validated allocator option")
-}
-
-// Port of get_mb_value, erl_alloc.c, OTP-29.1.1.
-fn megabytes(value: &str) -> usize {
-    const MB: usize = 1024 * 1024;
-    let amount = parse_amount(value);
-    if amount == usize::MAX / MB + 1 {
-        usize::MAX
-    } else {
-        amount
-            .checked_mul(MB)
-            .expect("supercarrier size exceeds address space")
     }
 }
 

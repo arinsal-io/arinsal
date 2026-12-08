@@ -41,7 +41,7 @@ fn watched_process(watched: Term) -> Option<(Option<Pid>, Term)> {
 /// process; a process that is not there gets a `noproc` `DOP_MONITOR_P_EXIT` back.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_MONITOR_P), OTP-29.1.1.
 pub(super) fn incoming_monitor(
-    mld: &crate::natives::external_dist::EdepMld,
+    mld: &std::sync::Arc<crate::monitor_link::MonLnkDist>,
     remote: Term,
     watched: Term,
     reference: Term,
@@ -103,7 +103,7 @@ pub(super) fn incoming_monitor(
 /// of this node is ignored, a name takes the origin half out of `mld->orig_name_monitors`.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_DEMONITOR_P), OTP-29.1.1.
 pub(super) fn incoming_demonitor(
-    mld: &crate::natives::external_dist::EdepMld,
+    mld: &std::sync::Arc<crate::monitor_link::MonLnkDist>,
     remote: Term,
     watched: Term,
     reference: Term,

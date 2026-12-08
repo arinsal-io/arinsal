@@ -855,14 +855,12 @@ impl Port {
         })
     }
 
-    /// Port of io.c:3885 (erts_deliver_port_exit), under the port lock.
-    pub fn enter_exiting_state(&self, send_closed: bool) {
-        let mut state = crate::drv::SFLG_EXITING;
-        if send_closed {
-            state |= crate::drv::SFLG_SEND_CLOSED;
-        }
+    /// `erts_port_task_sched_enter_exiting_state(&prt->sched)`: operations on the port are
+    /// scheduled from now on; `ERTS_PTS_FLG_EXIT` follows in `erts_port_task_free_port`.
+    // Port of erts/emulator/beam/erl_port_task.h (erts_port_task_sched_enter_exiting_state),
+    // OTP-29.1.1.
+    pub(crate) fn erts_port_task_sched_enter_exiting_state(&self) {
         self.sched.or(PTS_FLG_EXITING);
-        self.state.fetch_or(state, Ordering::AcqRel);
     }
 
     /// Port of erts/emulator/beam/erl_port_task.c:1643 (erts_port_task_free_port): the

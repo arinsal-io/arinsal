@@ -898,7 +898,7 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
             Some(Term::atom(arinsal_term::atoms::TRUE))
         }
         Some("update_cpu_info") => Some(crate::atom_cache::put(
-            if arinsal_alloc::cpuinfo::update_cpu_info() {
+            if crate::natives::erl_cpu_topology::erts_update_cpu_info() {
                 "changed"
             } else {
                 "unchanged"
@@ -927,7 +927,7 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
         Some("check_io") => Some(check_io_info(p)),
         // Port of erts/emulator/beam/erl_bif_info.c:3222 (system_info_1 cpu_quota), OTP-29.1.1.
         Some("cpu_quota") => {
-            let quota = arinsal_alloc::cpuinfo::cpu_info().quota;
+            let quota = crate::natives::erl_cpu_topology::erts_get_logical_processors().ncpuquota;
             Some(if quota > 0 {
                 non_neg(p, quota as u64)
             } else {
@@ -1324,59 +1324,16 @@ pub(crate) fn reset_system_logger() {
 
 // Port of erts/emulator/beam/erl_trace.c (erts_get_system_logger, erts_set_system_logger), OTP-29.1.1.
 
-// Port of erts/emulator/beam/erl_alloc.c:1708-1840 (handle_args), OTP-29.1.1.
-fn allocator_global_settings(
-    flags: &[arinsal_args::IgnoredFlag],
-) -> (i64, i64, i64, &'static str, i64, u64, bool) {
-    let (mut amcbf, mut rmcbf, mut mcs) = (4 * 1024 * 1024, 20, 10);
-    let (mut lock_memory, mut ycs, mut mmc, mut sac) = ("no", 1024 * 1024, u64::MAX, true);
-    for flag in flags {
-        let Some(value) = flag.value.as_deref() else {
-            continue;
-        };
-        let Some(amount) = parse_flag_integer(value) else {
-            match flag.name.as_str() {
-                "+Mlpm" => lock_memory = if value == "all" { "all" } else { "no" },
-                "+Musac" => sac = value == "true",
-                _ => {}
-            }
-            continue;
-        };
-        match flag.name.as_str() {
-            "+MMamcbf" => amcbf = amount.saturating_mul(1024).min(i64::MAX as u64) as i64,
-            "+MMrmcbf" => rmcbf = amount.min(i64::MAX as u64) as i64,
-            "+MMmcs" => mcs = amount.min(i64::MAX as u64) as i64,
-            "+Muycs" => ycs = amount.saturating_mul(1024).min(i64::MAX as u64) as i64,
-            "+Mummc" => mmc = amount,
-            _ => {}
-        }
-    }
-    (amcbf, rmcbf, mcs, lock_memory, ycs, mmc, sac)
-}
-
-// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init, handle_au_arg), OTP-29.1.1.
-fn allocator_reply_spec(
-    name: &str,
-    configured: &arinsal_args::ActiveAllocatorOptions,
-) -> Option<AllocatorSystemInfo> {
-    let schedulers = configured
-        .schedulers
-        .and_then(|count| usize::try_from(count).ok())
-        .filter(|count| *count > 0)
-        .unwrap_or_else(|| arinsal_alloc::cpuinfo::default_schedulers().0);
-    let mut spec = default_allocator(name, schedulers)?;
-    apply_allocator_overrides(&mut spec, name, &configured.flags, schedulers);
-    Some(spec)
-}
-
 // Port of erts/emulator/beam/erl_alloc.c:2903 (erts_allocator_options),
 // erts/emulator/beam/erl_alloc_util.c (erts_alcu_info_options, erts_alcu_au_info_options),
 // erts/emulator/sys/common/erl_mseg.c (erts_mseg_info_options) and
 // erts/emulator/sys/common/erl_mmap.c (erts_mmap_info_options), OTP-29.1.1.
 fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
     alloc_atoms::note_allocator_catalog();
-    let active = arinsal_args::active_allocator_options();
-    let (amcbf, rmcbf, mcs, _lock_memory, ycs, mmc, sac) = allocator_global_settings(&active.flags);
+    // Port of erl_alloc_util.c (erts_alcu_au_info_options), OTP-29.1.1: the values
+    // erts_alcu_init stored.
+    let alcu = arinsal_alloc::alloc_util::erts_alcu_au_info_options();
+    let (ycs, mmc, sac) = (alcu.ycs as i64, alcu.mmc as u64, alcu.sac);
     let lock_memory = if arinsal_alloc::typed::lock_all_physical_memory() {
         "all"
     } else {
@@ -1384,55 +1341,24 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
     };
     let stat = arinsal_alloc::sys_alloc_stat();
     let mmap_opts = arinsal_alloc::mmap::default_mapper().info_options();
-    let schedulers = active
-        .schedulers
-        .and_then(|count| usize::try_from(count).ok())
-        .filter(|count| *count > 0)
-        .unwrap_or_else(|| arinsal_alloc::cpuinfo::default_schedulers().0);
-
-    const ALLOC_UTIL_NAMES: [&str; 10] = [
-        "temp_alloc",
-        "sl_alloc",
-        "std_alloc",
-        "ll_alloc",
-        "eheap_alloc",
-        "ets_alloc",
-        "fix_alloc",
-        "literal_alloc",
-        "binary_alloc",
-        "driver_alloc",
-    ];
-    let mut util_specs = Vec::with_capacity(ALLOC_UTIL_NAMES.len());
-    let mut use_mseg = false;
-    for name in ALLOC_UTIL_NAMES {
-        if let Some(mut spec) = default_allocator(name, schedulers) {
-            apply_allocator_overrides(&mut spec, name, &active.flags, schedulers);
-            spec.enabled = arinsal_alloc::typed::allocator_is_enabled(name);
-            if spec.enabled {
-                use_mseg = true;
-            }
-            util_specs.push((name, spec));
-        }
-    }
-    let mut test = default_allocator("test_alloc", schedulers).unwrap();
-    apply_allocator_overrides(&mut test, "test_alloc", &active.flags, schedulers);
-    test.enabled = arinsal_alloc::typed::allocator_is_enabled("test_alloc");
-    if test.enabled {
-        use_mseg = true;
-    }
+    // erts_allctrs_info[a].enabled, then erts_alcu_info_options of the instance a reports.
+    let allocators = arinsal_alloc::ALLOCATOR_NAMES
+        .iter()
+        .map(|&name| (name, arinsal_alloc::typed::erts_alcu_info_options(name)))
+        .collect::<Vec<_>>();
+    let use_mseg = allocators.iter().any(|(_, opts)| opts.is_some());
+    // Port of erl_mseg.c (erts_mseg_info_options), OTP-29.1.1.
+    let mseg = use_mseg.then(|| arinsal_alloc::mseg::erts_mseg_info(0).config);
 
     // Port of erts/emulator/beam/erl_alloc.c:3010-3027 (`features`), OTP-29.1.1.
-    let mut names = Vec::with_capacity(15);
+    let mut names = Vec::with_capacity(allocators.len() + 4);
     if arinsal_alloc::typed::allocator_is_enabled("sys_alloc") {
         names.push("sys_alloc");
     }
-    for (name, spec) in &util_specs {
-        if spec.enabled {
+    for (name, opts) in &allocators {
+        if opts.is_some() {
             names.push(*name);
         }
-    }
-    if test.enabled {
-        names.push("test_alloc");
     }
     if use_mseg {
         names.push("mseg_alloc");
@@ -1447,25 +1373,18 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         hsz += 4 + sint_words(major) + sint_words(minor);
     }
     hsz += 2 * names.len(); // features list
-    // settings list entries: sys_alloc + util_specs + test_alloc + [mseg_alloc] + alloc_util
-    // + erts_mmap + lock_physical_memory
-    let settings_count = 5 + usize::from(use_mseg) + util_specs.len();
-    hsz += 5 * settings_count;
+    // settings: sys_alloc, the alloc_util allocators, [mseg_alloc], alloc_util, erts_mmap,
+    // lock_physical_memory
+    hsz += 5 * (4 + usize::from(use_mseg) + allocators.len());
     hsz += sys_alloc_options_size(&stat);
-    for (_, spec) in &util_specs {
-        hsz += if spec.enabled {
-            allocator_options_size(spec, true, None)
-        } else {
-            5 // [{e, false}]
-        };
+    for (_, opts) in &allocators {
+        hsz += opts.as_ref().map_or(5, allocator_options_size); // [{e, false}]
     }
-    hsz += if test.enabled {
-        allocator_options_size(&test, true, None)
-    } else {
-        5 // [{e, false}]
-    };
-    if use_mseg {
-        hsz += 15 + sint_words(amcbf) + sint_words(rmcbf) + sint_words(mcs); // mseg_alloc
+    if let Some(cfg) = &mseg {
+        hsz += 15
+            + uint_words(cfg.absolute_bad_fit as u64)
+            + uint_words(cfg.relative_bad_fit as u64)
+            + uint_words(cfg.max_cache_size as u64);
     }
     hsz += 15 + uint_words(mmc) + sint_words(ycs); // alloc_util
     hsz += mmap_options_size(&mmap_opts);
@@ -1495,59 +1414,32 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         au_term,
         settings,
     );
-    if use_mseg {
-        let mseg_term = {
-            let mut list = Term::NIL;
-            let mcs_term = builder.int_from_i64(mcs);
-            list = bld_kv_cons(&mut builder, crate::atom_cache::put("mcs"), mcs_term, list);
-            let rmcbf_term = builder.int_from_i64(rmcbf);
-            list = bld_kv_cons(
-                &mut builder,
-                crate::atom_cache::put("rmcbf"),
-                rmcbf_term,
-                list,
-            );
-            let amcbf_term = builder.int_from_i64(amcbf);
-            bld_kv_cons(
-                &mut builder,
-                crate::atom_cache::put("amcbf"),
-                amcbf_term,
-                list,
-            )
-        };
+    if let Some(cfg) = &mseg {
+        let mut list = Term::NIL;
+        for (key, value) in [
+            ("mcs", cfg.max_cache_size),
+            ("rmcbf", cfg.relative_bad_fit),
+            ("amcbf", cfg.absolute_bad_fit),
+        ] {
+            let v = builder.int_from_u64(value as u64);
+            list = bld_kv_cons(&mut builder, crate::atom_cache::put(key), v, list);
+        }
         settings = bld_kv_cons(
             &mut builder,
             crate::atom_cache::put("mseg_alloc"),
-            mseg_term,
+            list,
             settings,
         );
     }
-    let test_term = if test.enabled {
-        bld_allocator_options(&mut builder, &test, true, None)
-    } else {
-        bld_kv_cons(
-            &mut builder,
-            crate::atom_cache::put("e"),
-            Term::atom(arinsal_term::atoms::FALSE),
-            Term::NIL,
-        )
-    };
-    settings = bld_kv_cons(
-        &mut builder,
-        crate::atom_cache::put("test_alloc"),
-        test_term,
-        settings,
-    );
-    for (name, spec) in util_specs.iter().rev() {
-        let opts = if spec.enabled {
-            bld_allocator_options(&mut builder, spec, true, None)
-        } else {
-            bld_kv_cons(
+    for (name, opts) in allocators.iter().rev() {
+        let opts = match opts {
+            Some(opts) => bld_allocator_options(&mut builder, opts),
+            None => bld_kv_cons(
                 &mut builder,
                 crate::atom_cache::put("e"),
                 Term::atom(arinsal_term::atoms::FALSE),
                 Term::NIL,
-            )
+            ),
         };
         settings = bld_kv_cons(&mut builder, crate::atom_cache::put(name), opts, settings);
     }
@@ -1668,122 +1560,85 @@ fn bld_mmap_options<H: HeapAlloc + ?Sized>(
     bld_kv_cons(builder, crate::atom_cache::put("scs"), scs, list)
 }
 
-// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_info_options), OTP-29.1.1.
-fn allocator_options_size(
-    spec: &AllocatorSystemInfo,
-    global: bool,
-    pool_options: Option<&arinsal_alloc::alloc_util::AllocUtilOptions>,
-) -> usize {
-    let mut hsz = 21 * 5; // 20 base entries + `as`
-    if spec.atags > 1 {
-        hsz += uint_words(spec.atags);
+// Port of erts/emulator/beam/erl_alloc_util.c (info_options), OTP-29.1.1.
+fn allocator_options_size(opts: &arinsal_alloc::alloc_util::AlcuInfoOptions) -> usize {
+    // e, t, atags, ramv, cp and as, then the 15 integer options and goodfit's mbsd.
+    let mut hsz = 21 * 5;
+    for value in [
+        opts.sbct,
+        opts.asbcst,
+        opts.rsbcst,
+        opts.rsbcmt,
+        opts.rmbcmt,
+        opts.mmbcs,
+        opts.mmmbc,
+        opts.mmsbc,
+        opts.lmbcs,
+        opts.smbcs,
+        opts.mbcgs,
+        opts.acful,
+        opts.acul,
+        opts.acnl,
+        opts.acfml,
+    ] {
+        hsz += uint_words(value as u64);
     }
-    hsz += uint_words(spec.sbct)
-        + uint_words(spec.asbcst)
-        + uint_words(spec.rsbcst)
-        + uint_words(spec.rsbcmt)
-        + uint_words(spec.rmbcmt)
-        + uint_words(spec.mmbcs)
-        + uint_words(spec.mmmbc)
-        + uint_words(spec.mmsbc)
-        + uint_words(spec.lmbcs)
-        + uint_words(spec.smbcs);
-    if let Some(opts) = pool_options {
-        hsz += uint_words(opts.acful as u64)
-            + uint_words(opts.acul as u64)
-            + uint_words(opts.acnl as u64)
-            + uint_words(opts.acfml as u64);
-    }
-    if let Some(mbsd) = spec.mbsd
-        && (global || spec.shared_profile)
-    {
-        hsz += 5 + uint_words(mbsd);
+    if let Some(mbsd) = opts.mbsd {
+        hsz += 5 + uint_words(mbsd as u64);
     }
     hsz
 }
 
+// Port of erts/emulator/beam/erl_alloc_util.c (info_options), OTP-29.1.1.
 fn bld_allocator_options<H: HeapAlloc + ?Sized>(
     builder: &mut TermBuilder<'_, H>,
-    spec: &AllocatorSystemInfo,
-    global: bool,
-    pool_options: Option<&arinsal_alloc::alloc_util::AllocUtilOptions>,
+    opts: &arinsal_alloc::alloc_util::AlcuInfoOptions,
 ) -> Term {
+    // The strategy's `allctr->info_options` comes last.
     let mut list = Term::NIL;
-    let strategy = if global || spec.shared_profile {
-        spec.global_strategy
-    } else {
-        spec.strategy
-    };
     list = bld_kv_cons(
         builder,
         crate::atom_cache::put("as"),
-        crate::atom_cache::put(strategy),
+        crate::atom_cache::put(opts.strategy.as_name()),
         list,
     );
-    if let Some(mbsd) = spec.mbsd
-        && (global || spec.shared_profile)
-    {
-        let v = builder.int_from_u64(mbsd);
+    if let Some(mbsd) = opts.mbsd {
+        let v = builder.int_from_u64(mbsd as u64);
         list = bld_kv_cons(builder, crate::atom_cache::put("mbsd"), v, list);
     }
     let mut cp_buf = [0u8; 4];
-    let cp_term = pool_options.and_then(|opts| opts.cpool).map_or_else(
+    let cp_term = opts.cp.map_or_else(
         || Term::atom(arinsal_term::atoms::UNDEFINED),
         |cp| crate::atom_cache::put(cp.encode_utf8(&mut cp_buf)),
     );
     list = bld_kv_cons(builder, crate::atom_cache::put("cp"), cp_term, list);
     for (key, value) in [
-        ("acfml", pool_options.map_or(0, |opts| opts.acfml as u64)),
-        ("acnl", pool_options.map_or(0, |opts| opts.acnl as u64)),
-        ("acul", pool_options.map_or(0, |opts| opts.acul as u64)),
-        ("acful", pool_options.map_or(0, |opts| opts.acful as u64)),
+        ("acfml", opts.acfml),
+        ("acnl", opts.acnl),
+        ("acul", opts.acul),
+        ("acful", opts.acful),
+        ("mbcgs", opts.mbcgs),
+        ("smbcs", opts.smbcs),
+        ("lmbcs", opts.lmbcs),
+        ("mmsbc", opts.mmsbc),
+        ("mmmbc", opts.mmmbc),
+        ("mmbcs", opts.mmbcs),
+        ("rmbcmt", opts.rmbcmt),
+        ("rsbcmt", opts.rsbcmt),
+        ("rsbcst", opts.rsbcst),
+        ("asbcst", opts.asbcst),
+        ("sbct", opts.sbct),
     ] {
-        let v = builder.int_from_u64(value);
+        let v = builder.int_from_u64(value as u64);
         list = bld_kv_cons(builder, crate::atom_cache::put(key), v, list);
     }
-    list = bld_kv_cons(
-        builder,
-        crate::atom_cache::put("mbcgs"),
-        Term::make_small(10),
-        list,
-    );
-    for (key, value) in [
-        ("smbcs", spec.smbcs),
-        ("lmbcs", spec.lmbcs),
-        ("mmsbc", spec.mmsbc),
-        ("mmmbc", spec.mmmbc),
-        ("mmbcs", spec.mmbcs),
-        ("rmbcmt", spec.rmbcmt),
-        ("rsbcmt", spec.rsbcmt),
-        ("rsbcst", spec.rsbcst),
-        ("asbcst", spec.asbcst),
-        ("sbct", spec.sbct),
-    ] {
-        let v = builder.int_from_u64(value);
-        list = bld_kv_cons(builder, crate::atom_cache::put(key), v, list);
+    for (key, value) in [("ramv", opts.ramv), ("atags", opts.atags), ("t", opts.t)] {
+        list = bld_kv_cons(builder, crate::atom_cache::put(key), bool_atom(value), list);
     }
-    list = bld_kv_cons(
-        builder,
-        crate::atom_cache::put("ramv"),
-        Term::atom(arinsal_term::atoms::FALSE),
-        list,
-    );
-    let atags = if spec.atags > 1 {
-        builder.int_from_u64(spec.atags)
-    } else {
-        bool_atom(spec.atags == 1)
-    };
-    list = bld_kv_cons(builder, crate::atom_cache::put("atags"), atags, list);
-    list = bld_kv_cons(
-        builder,
-        crate::atom_cache::put("t"),
-        bool_atom(spec.thread_specific),
-        list,
-    );
     bld_kv_cons(
         builder,
         crate::atom_cache::put("e"),
-        bool_atom(spec.enabled),
+        Term::atom(arinsal_term::atoms::TRUE),
         list,
     )
 }
@@ -1795,404 +1650,6 @@ fn allocator_glibc_version() -> Option<(i64, i64)> {
     let major = option_env!("ARINSAL_GLIBC_MAJOR")?.parse::<i64>().ok()?;
     let minor = option_env!("ARINSAL_GLIBC_MINOR")?.parse::<i64>().ok()?;
     Some((major, minor))
-}
-
-#[derive(Clone, Copy)]
-struct AllocatorSystemInfo {
-    enabled: bool,
-    thread_specific: bool,
-    scheduler_divisor: u64,
-    shared_profile: bool,
-    base_mmbcs: u64,
-    base_lmbcs: u64,
-    base_smbcs: u64,
-    mmbcs_explicit: bool,
-    lmbcs_explicit: bool,
-    smbcs_explicit: bool,
-    atags: u64,
-    ramv: bool,
-    strategy: &'static str,
-    global_strategy: &'static str,
-    sbct: u64,
-    asbcst: u64,
-    rsbcst: u64,
-    rsbcmt: u64,
-    rmbcmt: u64,
-    mmbcs: u64,
-    mmmbc: u64,
-    mmsbc: u64,
-    lmbcs: u64,
-    smbcs: u64,
-    mbcgs: u64,
-    mbsd: Option<u64>,
-}
-
-// Port of erts/emulator/beam/erl_alloc.c:221-425 (default allocator initializers), OTP-29.1.1.
-fn default_allocator(name: &str, schedulers: usize) -> Option<AllocatorSystemInfo> {
-    let mbc = (128 * 1024 / schedulers.clamp(1, 4)) as u64;
-    let lbc = 10 * 1024 * 1024 / schedulers.clamp(1, 2) as u64;
-    let sbc = (1024 * 1024 / schedulers.clamp(1, 4)) as u64;
-    let mut value = AllocatorSystemInfo {
-        enabled: true,
-        thread_specific: true,
-        scheduler_divisor: schedulers.clamp(1, 4) as u64,
-        shared_profile: false,
-        base_mmbcs: 0,
-        base_lmbcs: 0,
-        base_smbcs: 0,
-        mmbcs_explicit: false,
-        lmbcs_explicit: false,
-        smbcs_explicit: false,
-        atags: 0,
-        ramv: false,
-        strategy: "aoffcbf",
-        global_strategy: "aoffcbf",
-        sbct: 512 * 1024,
-        asbcst: 4_145_152,
-        rsbcst: 20,
-        rsbcmt: 80,
-        rmbcmt: 50,
-        mmbcs: mbc,
-        mmmbc: u64::MAX,
-        mmsbc: 256,
-        lmbcs: lbc,
-        smbcs: sbc,
-        mbcgs: 10,
-        mbsd: None,
-    };
-    match name {
-        "temp_alloc" => {
-            value.strategy = "af";
-            value.global_strategy = "gf";
-            value.rsbcst = 90;
-            value.rmbcmt = 100;
-            value.mmbcs = 128 * 1024;
-            value.lmbcs = 10 * 1024 * 1024;
-            value.smbcs = 1024 * 1024;
-            value.mbsd = Some(3);
-        }
-        "sl_alloc" => {
-            value.rsbcst = 80;
-            value.rmbcmt = 50;
-        }
-        "std_alloc" | "ets_alloc" | "fix_alloc" => {}
-        "ll_alloc" => {
-            value.sbct = u64::MAX;
-            value.asbcst = 0;
-            value.rsbcst = 0;
-            value.rsbcmt = 0;
-            value.rmbcmt = 0;
-            value.mmbcs = 2 * 1024 * 1024 / schedulers.clamp(1, 4) as u64;
-            value.mmsbc = 0;
-        }
-        "eheap_alloc" => {
-            value.rsbcst = 50;
-            value.mmbcs = 512 * 1024 / schedulers.clamp(1, 4) as u64;
-        }
-        "literal_alloc" => {
-            value.thread_specific = false;
-            value.strategy = "aobf";
-            value.global_strategy = "aobf";
-            value.sbct = u64::MAX;
-            value.asbcst = 0;
-            value.rsbcst = 0;
-            value.rsbcmt = 0;
-            value.rmbcmt = 0;
-            value.mmbcs = 1024 * 1024;
-            value.mmsbc = 0;
-            value.lmbcs = 10 * 1024 * 1024;
-            value.smbcs = 1024 * 1024;
-        }
-        "binary_alloc" | "driver_alloc" => {
-            value.atags = 1;
-            value.rsbcst = 20;
-            value.rmbcmt = 50;
-        }
-        "test_alloc" => {
-            value.enabled = false;
-            value.atags = 1;
-            value.strategy = "aoffcbf";
-            value.global_strategy = "aoffcbf";
-            value.sbct = 16 * 1024;
-            value.mmbcs = 0;
-            value.lmbcs = value.sbct / schedulers.clamp(1, 2) as u64;
-            value.smbcs = value.sbct / schedulers.clamp(1, 4) as u64;
-            value.rsbcst = 20;
-            value.rsbcmt = 80;
-            value.rmbcmt = 50;
-        }
-        _ => return None,
-    }
-    value.base_mmbcs = value.mmbcs;
-    value.base_lmbcs = value.lmbcs;
-    value.base_smbcs = value.smbcs;
-    Some(value)
-}
-
-// Port of erts/emulator/beam/erl_alloc.c:1283-1554 (handle_au_arg), OTP-29.1.1.
-fn apply_allocator_overrides(
-    spec: &mut AllocatorSystemInfo,
-    name: &str,
-    flags: &[arinsal_args::IgnoredFlag],
-    schedulers: usize,
-) {
-    for flag in flags {
-        let Some(value) = flag.value.as_deref() else {
-            continue;
-        };
-        let Some(rest) = flag.name.strip_prefix("+M") else {
-            continue;
-        };
-        if rest == "ea" {
-            match value {
-                "min" | "max" => {
-                    if matches!(
-                        name,
-                        "binary_alloc"
-                            | "std_alloc"
-                            | "ets_alloc"
-                            | "eheap_alloc"
-                            | "ll_alloc"
-                            | "driver_alloc"
-                            | "fix_alloc"
-                            | "sl_alloc"
-                    ) {
-                        spec.enabled = value == "max";
-                    }
-                }
-                "r9c" | "r10b" | "r11b" => apply_allocator_preset(spec, name, value, schedulers),
-                _ => {}
-            }
-            continue;
-        }
-        let applies = if rest.starts_with('u') {
-            matches!(
-                name,
-                "binary_alloc"
-                    | "std_alloc"
-                    | "ets_alloc"
-                    | "eheap_alloc"
-                    | "ll_alloc"
-                    | "driver_alloc"
-                    | "fix_alloc"
-                    | "sl_alloc"
-            )
-        } else {
-            rest.chars().next().is_some_and(|prefix| match prefix {
-                'T' => name == "temp_alloc",
-                'S' => name == "sl_alloc",
-                'D' => name == "std_alloc",
-                'L' => name == "ll_alloc",
-                'H' => name == "eheap_alloc",
-                'E' => name == "ets_alloc",
-                'F' => name == "fix_alloc",
-                'I' => name == "literal_alloc",
-                'B' => name == "binary_alloc",
-                'R' => name == "driver_alloc",
-                'Z' => name == "test_alloc",
-                _ => false,
-            })
-        };
-        if !applies {
-            continue;
-        }
-        let switch = &rest[1..];
-        match switch {
-            "e" => spec.enabled = value == "true",
-            "t" => {
-                let was_thread_specific = spec.thread_specific;
-                spec.thread_specific = value == "true";
-                if value == "false" && was_thread_specific {
-                    if matches!(
-                        name,
-                        "sl_alloc"
-                            | "std_alloc"
-                            | "ll_alloc"
-                            | "eheap_alloc"
-                            | "ets_alloc"
-                            | "fix_alloc"
-                            | "binary_alloc"
-                            | "driver_alloc"
-                    ) {
-                        if !spec.mmbcs_explicit {
-                            spec.mmbcs = spec.mmbcs.saturating_mul(spec.scheduler_divisor);
-                        }
-                        if !spec.lmbcs_explicit {
-                            spec.lmbcs = 10 * 1024 * 1024;
-                        }
-                        if !spec.smbcs_explicit {
-                            spec.smbcs = 1024 * 1024;
-                        }
-                        spec.global_strategy = "gf";
-                        spec.mbsd = Some(3);
-                        spec.shared_profile = true;
-                    }
-                } else if value == "true" && !was_thread_specific && spec.shared_profile {
-                    if !spec.mmbcs_explicit {
-                        spec.mmbcs = spec.base_mmbcs;
-                    }
-                    if !spec.lmbcs_explicit {
-                        spec.lmbcs = spec.base_lmbcs;
-                    }
-                    if !spec.smbcs_explicit {
-                        spec.smbcs = spec.base_smbcs;
-                    }
-                }
-            }
-            "ramv" => spec.ramv = value == "true",
-            "atags" => {
-                spec.atags = match value {
-                    "true" => 1,
-                    "code" => 2,
-                    _ => 0,
-                }
-            }
-            "sbct" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.sbct = number.saturating_mul(1024)
-                }
-            }
-            "asbcst" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.asbcst = number.saturating_mul(1024)
-                }
-            }
-            "rsbcst" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.rsbcst = number.min(100)
-                }
-            }
-            "rsbcmt" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.rsbcmt = number.min(100)
-                }
-            }
-            "rmbcmt" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.rmbcmt = number.min(100)
-                }
-            }
-            "mmbcs" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.mmbcs = number.saturating_mul(1024);
-                    spec.mmbcs_explicit = true;
-                }
-            }
-            "mmmbc" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.mmmbc = number
-                }
-            }
-            "mmsbc" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.mmsbc = number
-                }
-            }
-            "lmbcs" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.lmbcs = number.saturating_mul(1024);
-                    spec.lmbcs_explicit = true;
-                }
-            }
-            "smbcs" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.smbcs = number.saturating_mul(1024);
-                    spec.smbcs_explicit = true;
-                }
-            }
-            "mbcgs" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.mbcgs = number
-                }
-            }
-            "mbsd" => {
-                if let Some(number) = parse_flag_integer(value) {
-                    spec.mbsd = Some(number.max(1))
-                }
-            }
-            "as" => {
-                let strategy = match value {
-                    "bf" => "bf",
-                    "aobf" => "aobf",
-                    "gf" => "gf",
-                    "af" => "af",
-                    "aoff" => "aoff",
-                    "aoffcbf" => "aoffcbf",
-                    "aoffcaobf" => "aoffcaobf",
-                    "ageffcaoff" => "ageffcaoff",
-                    "ageffcbf" => "ageffcbf",
-                    "ageffcaobf" => "ageffcaobf",
-                    "chaosff" if name == "test_alloc" => "chaosff",
-                    _ => spec.strategy,
-                };
-                spec.strategy = strategy;
-                spec.global_strategy = strategy;
-            }
-            _ => {}
-        }
-    }
-}
-
-// Port of erts/emulator/beam/erl_alloc.c:1749-1772 (handle_args +Mea), OTP-29.1.1.
-fn apply_allocator_preset(
-    spec: &mut AllocatorSystemInfo,
-    name: &str,
-    preset: &str,
-    schedulers: usize,
-) {
-    if !matches!(
-        name,
-        "binary_alloc"
-            | "std_alloc"
-            | "ets_alloc"
-            | "eheap_alloc"
-            | "ll_alloc"
-            | "driver_alloc"
-            | "fix_alloc"
-            | "sl_alloc"
-            | "temp_alloc"
-    ) {
-        return;
-    }
-    let default_name = if name == "fix_alloc" {
-        "driver_alloc"
-    } else {
-        name
-    };
-    if let Some(defaults) = default_allocator(default_name, schedulers) {
-        *spec = defaults;
-    }
-    if name != "temp_alloc" {
-        spec.thread_specific = false;
-        spec.ramv = false;
-        spec.mmbcs = spec.mmbcs.saturating_mul(spec.scheduler_divisor);
-        spec.lmbcs = 5 * 1024 * 1024;
-        spec.shared_profile = true;
-    }
-    if name == "driver_alloc"
-        || preset == "r9c"
-            && matches!(
-                name,
-                "sl_alloc" | "std_alloc" | "binary_alloc" | "ets_alloc"
-            )
-    {
-        spec.enabled = false;
-    }
-}
-
-fn parse_flag_integer(value: &str) -> Option<u64> {
-    let value = value.trim_start();
-    let value = value.strip_prefix('+').unwrap_or(value);
-    let digits = value
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .collect::<Vec<_>>();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.iter().try_fold(0_u64, |number, digit| {
-        number.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
-    })
 }
 
 fn dist_ctrl_info(p: &mut crate::CP<'_>) -> Term {

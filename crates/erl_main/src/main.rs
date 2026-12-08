@@ -133,7 +133,9 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
     if args.iter().any(|arg| arg == "-emu_args") {
         eprintln!("arinsal: ignoring -emu_args");
     }
-    let launch = match parse(&argv, &LaunchEnv(environment)) {
+    // erl_init.c (early_init): erts_pre_early_init_cpu_topology before the argument loop.
+    let pre = arinsal_vm::boot::erts_pre_early_init_cpu_topology();
+    let launch = match parse(&argv, &LaunchEnv(environment), &pre.cpus) {
         Ok(launch) => launch,
         Err(error) => {
             let (status, text) = error.exit_report();
@@ -152,7 +154,7 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
     ];
     emu_args.extend(launch.boot_args.iter().cloned());
     arinsal_args::configure_emu_args(emu_args);
-    let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
+    let (cpus, cpus_online) = pre.cpus.no_schedulers();
     let workers =
         arinsal_args::resolve_scheduler_count_online(launch.emulator.schedulers, cpus, cpus_online)
             .map_or(cpus, |(total, _)| total);
@@ -210,6 +212,7 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
     // erl_main.c: `erl_start(argc, argv)` on the main thread, which ends in
     // `erts_sys_main_thread` and never returns; the node ends through `erts_exit`.
     let Err(error) = arinsal_vm::boot::run_with_debugger_flags(
+        pre,
         &root,
         &launch.boot_args,
         workers,

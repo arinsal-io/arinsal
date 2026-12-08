@@ -2,37 +2,18 @@
 //!
 //! Port of `erts/emulator/drivers/common/ram_file_drv.c`, OTP-29.1.1.
 
-use crate::drv::{DrvPortPtr, ErlDrvEntry, layout};
+use crate::drv::{DrvPortPtr, ErlDrvEntry};
 
 pub(super) mod raw;
 
 /// `ram_file_driver_entry`, listed from `driver_tab` by `erts_init_io`.
 // Port of erts/emulator/drivers/common/ram_file_drv.c:106-130, OTP-29.1.1.
-pub(crate) const RAM_FILE_DRIVER_ENTRY: ErlDrvEntry = ErlDrvEntry {
-    init: None,
+pub(crate) static RAM_FILE_DRIVER_ENTRY: ErlDrvEntry = ErlDrvEntry {
     start: Some(raw::rfile_start),
     stop: Some(raw::rfile_stop),
     output: Some(raw::rfile_command),
-    ready_input: None,
-    ready_output: None,
     driver_name: c"ram_file_drv".as_ptr(),
-    finish: None,
-    handle: std::ptr::null_mut(),
-    control: None,
-    timeout: None,
-    outputv: None,
-    ready_async: None,
-    flush: None,
-    call: None,
-    unused_event_callback: None,
-    extended_marker: layout::ERL_DRV_EXTENDED_MARKER as i32,
-    major_version: layout::ERL_DRV_EXTENDED_MAJOR_VERSION as i32,
-    minor_version: layout::ERL_DRV_EXTENDED_MINOR_VERSION as i32,
-    driver_flags: 0,
-    handle2: std::ptr::null_mut(),
-    process_exit: None,
-    stop_select: None,
-    emergency_close: None,
+    ..ErlDrvEntry::EMPTY
 };
 
 const RAM_FILE_OPEN: u8 = 1;

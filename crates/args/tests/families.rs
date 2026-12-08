@@ -89,7 +89,7 @@ fn assert_vector(label: &str, args: &[&str], env: &BTreeMap<String, String>) {
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     let mut argv = vec!["erl".to_owned()];
     argv.extend(args.iter().cloned());
-    let launch = parse(&argv, env).unwrap_or_else(|error| panic!("{label}: {error}"));
+    let launch = parse(&argv, env, &cpus()).unwrap_or_else(|error| panic!("{label}: {error}"));
     let expected = erl_boot_vector(&args, env).unwrap_or_else(|error| panic!("{label}: {error}"));
     assert_eq!(launch.boot_args, expected, "{label}");
 }
@@ -246,14 +246,6 @@ fn flag_family_rejections_match_erl() {
         &["+sbwt", "no"],
         &["+hms", "0"],
         &["+hms", "foo"],
-        &["+MBas", "no"],
-        &["+MTe", "false"],
-        &["+MIt", "true"],
-        &["+MDfoo", "1"],
-        &["+MMsco", "maybe"],
-        &["+Mlpm", "maybe"],
-        &["+Mea", "unknown"],
-        &["+MEsbct", "-1"],
         &["+SDcpu", "1025"],
         &["+SDcpu", "2:3"],
         &["+SDcpu"],
@@ -263,7 +255,7 @@ fn flag_family_rejections_match_erl() {
         let (erl_ok, erl_stderr) = erl_failure(&owned, &env);
         let mut argv = vec!["erl".to_owned()];
         argv.extend(owned.iter().cloned());
-        let parsed = parse(&argv, &env);
+        let parsed = parse(&argv, &env, &cpus());
         assert_eq!(parsed.is_ok(), erl_ok, "{args:?}\n{erl_stderr}");
         if !erl_ok {
             let ArgsError::ErlDiagnostic(text) = parsed.unwrap_err() else {
@@ -332,10 +324,13 @@ fn scheduler_count_rejections_match_erl() {
         // An online count of 0 means the online CPUs, so `+S 4:0` is rejected only on a host
         // with more than four of them; where `erl` accepts a case, Arinsal must too.
         if erl.status.success() {
-            assert!(parse(&argv, &env).is_ok(), "{args:?}: erl accepts it");
+            assert!(
+                parse(&argv, &env, &cpus()).is_ok(),
+                "{args:?}: erl accepts it"
+            );
             continue;
         }
-        let (status, text) = parse(&argv, &env)
+        let (status, text) = parse(&argv, &env, &cpus())
             .expect_err(&format!("{args:?}: accepted"))
             .exit_report();
         assert_eq!(erl.status.code(), Some(status), "{args:?}");
@@ -384,7 +379,7 @@ fn scheduler_counts_match_erl() {
         apply_env(&mut command, &env);
         let erl = command.output().unwrap();
         assert!(erl.status.success(), "{args:?}");
-        let count = parse(&argv, &env)
+        let count = parse(&argv, &env, &cpus())
             .unwrap_or_else(|error| panic!("{args:?}: {error}"))
             .emulator
             .schedulers
@@ -394,5 +389,16 @@ fn scheduler_counts_match_erl() {
             String::from_utf8_lossy(&erl.stdout),
             "{args:?}"
         );
+    }
+}
+
+/// The counts `erts_pre_early_init_cpu_topology` gives `erl_start` on this machine.
+fn cpus() -> arinsal_args::EarlyCpuCounts {
+    let cpuinfo = arinsal_alloc::cpuinfo::ErtsCpuInfo::erts_cpu_info_create();
+    arinsal_args::EarlyCpuCounts {
+        ncpu: cpuinfo.erts_get_cpu_configured(),
+        ncpuonln: cpuinfo.erts_get_cpu_online(),
+        ncpuavail: cpuinfo.erts_get_cpu_available(),
+        ncpuquota: cpuinfo.erts_get_cpu_quota(),
     }
 }

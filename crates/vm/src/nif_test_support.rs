@@ -50,8 +50,10 @@ pub(crate) fn erl_init_test_scheduler(workers: usize) -> &'static crate::Schedul
     static SCHEDULER: OnceLock<&'static crate::Scheduler> = OnceLock::new();
     SCHEDULER.get_or_init(|| {
         let root = otp_root();
+        let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
+        let ncpu = pre.cpus.ncpu;
+        let (cpus, cpus_online) = pre.cpus.no_schedulers();
         crate::boot::early_init(workers, 1).expect("early_init");
-        let (cpus, cpus_online) = arinsal_alloc::cpuinfo::default_schedulers();
         let counts = crate::boot::scheduler_counts_from(
             workers,
             cpus,
@@ -64,7 +66,7 @@ pub(crate) fn erl_init_test_scheduler(workers: usize) -> &'static crate::Schedul
                 .scheduler_polling
                 .unwrap_or(true),
         );
-        crate::boot::early_init_thread_topology(workers);
+        crate::boot::early_init_thread_topology(workers, pre);
         crate::erl_osenv::erts_sys_env_init(&[
             ("ROOTDIR".into(), root.display().to_string()),
             ("BINDIR".into(), bindir().display().to_string()),
@@ -72,7 +74,8 @@ pub(crate) fn erl_init_test_scheduler(workers: usize) -> &'static crate::Schedul
             ("PROGNAME".into(), "erl".into()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ]);
-        let vm = crate::erl_init::erl_init(root, workers, counts, false, false).expect("erl_init");
+        let vm =
+            crate::erl_init::erl_init(root, ncpu, workers, counts, false, false).expect("erl_init");
         // The node's tables live as long as the OS process, as erts never frees them.
         Box::leak(Box::new(vm));
         crate::erl_process::erts_scheduler()

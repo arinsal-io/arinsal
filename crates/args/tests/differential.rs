@@ -197,7 +197,7 @@ fn differential_300_launches() {
                     }
                     let mut parser_argv = vec!["erl".to_string()];
                     parser_argv.extend(argv.iter().cloned());
-                    let ours = parse(&parser_argv, &env)
+                    let ours = parse(&parser_argv, &env, &cpus())
                         .unwrap_or_else(|err| panic!("case {count}: {err}; {argv:?}"));
                     let expected = erl_output(&argv, &env);
                     assert_eq!(
@@ -345,11 +345,22 @@ fn differential_edge_cases() {
         argv.extend(args);
         let mut parser_argv = vec!["erl".to_string()];
         parser_argv.extend(argv.iter().cloned());
-        let ours = parse(&parser_argv, &env).unwrap();
+        let ours = parse(&parser_argv, &env, &cpus()).unwrap();
         let expected = erl_output(&argv, &env);
         assert_eq!(ours.init, expected, "edge case {index}: {argv:?}");
     }
     fs::remove_file(outer).unwrap();
     fs::remove_file(nested).unwrap();
     fs::remove_dir(directory).unwrap();
+}
+
+/// The counts `erts_pre_early_init_cpu_topology` gives `erl_start` on this machine.
+fn cpus() -> arinsal_args::EarlyCpuCounts {
+    let cpuinfo = arinsal_alloc::cpuinfo::ErtsCpuInfo::erts_cpu_info_create();
+    arinsal_args::EarlyCpuCounts {
+        ncpu: cpuinfo.erts_get_cpu_configured(),
+        ncpuonln: cpuinfo.erts_get_cpu_online(),
+        ncpuavail: cpuinfo.erts_get_cpu_available(),
+        ncpuquota: cpuinfo.erts_get_cpu_quota(),
+    }
 }

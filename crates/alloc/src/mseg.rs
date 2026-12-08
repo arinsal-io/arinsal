@@ -38,6 +38,13 @@ pub fn erts_mseg_alloc_opt(
     with_mseg_opt(opts, |ma| ma.alloc(size, flags))
 }
 
+/// `erts_mseg_no` (erl_mseg.h): the segments currently allocated by the instance `opts`
+/// selects.
+// Port of erl_mseg.c (erts_mseg_no), OTP-29.1.1.
+pub(crate) fn erts_mseg_no(opts: MsegOptions) -> usize {
+    with_mseg_opt(opts, |ma| ma.status.segments_current)
+}
+
 /// `erts_mseg_dealloc_opt` (erl_mseg.h): cache or unmap a segment of the instance `opts` selects.
 // Port of erl_mseg.c (erts_mseg_dealloc_opt), OTP-29.1.1.
 pub fn erts_mseg_dealloc_opt(segment: Segment, opts: MsegOptions) {
@@ -50,6 +57,69 @@ pub fn erts_mseg_dealloc_opt(segment: Segment, opts: MsegOptions) {
 pub fn erts_mseg_clear_cache() {
     with_mseg_allocator(thread_alloc_ix(), MsegAllocator::clear_cache);
     with_mseg_allocator(0, MsegAllocator::clear_cache);
+}
+
+/// `*size_p` of an `erts_mseg_test` op (`UWord *`).
+fn size_word(size_p: usize) -> crate::raw::WordView {
+    crate::raw::WordView::new(size_p as *mut u64, 1)
+}
+
+/// The mapping `erts_mseg_test` op `0x401`/`0x403` handed out, back as its segment.
+fn test_segment(seg: usize, size: usize) -> Segment {
+    Segment::from_region(
+        crate::raw::mmap::carrier_region(seg, size),
+        SegmentFlags::PageAligned,
+    )
+}
+
+/// A segment handed out to an `erts_mseg_test` caller as its address.
+fn test_segment_address(segment: Segment) -> usize {
+    segment.into_region().into_raw_parts().0
+}
+
+/// `erts_mseg_test(op, a1, a2, a3)`: the segment ops of `allocator_test.h` on
+/// `erts_mseg_default_opt` (instance 0), `a1`/`a3` being `UWord *` sizes the op updates.
+// Port of erts/emulator/sys/common/erl_mseg.c (erts_mseg_test), OTP-29.1.1.
+pub fn erts_mseg_test(op: usize, a1: usize, a2: usize, a3: usize) -> usize {
+    let opt = MsegOptions::default();
+    match op {
+        0x400 => 1,
+        0x401 => {
+            let size = size_word(a1).read_word(0).expect("size_p") as usize;
+            match erts_mseg_alloc_opt(size, SegmentFlags::PageAligned, opt) {
+                Ok(segment) => {
+                    size_word(a1).write_word(0, segment.len() as u64);
+                    test_segment_address(segment)
+                }
+                Err(_) => 0,
+            }
+        }
+        0x402 => {
+            erts_mseg_dealloc_opt(test_segment(a1, a2), opt);
+            0
+        }
+        0x403 => {
+            let new_size = size_word(a3).read_word(0).expect("new_size_p") as usize;
+            let old = (a1 != 0).then(|| test_segment(a1, a2));
+            match with_mseg_opt(opt, |ma| {
+                ma.realloc(old, new_size, SegmentFlags::PageAligned, opt)
+            }) {
+                Ok(Some(segment)) => {
+                    size_word(a3).write_word(0, segment.len() as u64);
+                    test_segment_address(segment)
+                }
+                Ok(None) | Err(_) => 0,
+            }
+        }
+        0x404 => {
+            erts_mseg_clear_cache();
+            0
+        }
+        0x405 => erts_mseg_no(opt),
+        // `tot_cache_size(ERTS_MSEG_ALLCTR_IX(0))` under its lock.
+        0x406 => with_mseg_allocator(0, |ma| ma.status.cached_segments),
+        _ => panic!("erts_mseg_test: op {op:#x} is not supported"),
+    }
 }
 
 /// Enables cache checks for the allocator of the initializing thread.
@@ -118,6 +188,27 @@ impl Default for MsegOptions {
             absolute_shrink_threshold: 0,
             relative_shrink_threshold: 0,
             scheduler_specific: false,
+        }
+    }
+}
+
+/// `ErtsMsegInit_t`: the cache limits (`amcbf`, `rmcbf`, `mcs`) and the start options of the
+/// default and literal mappers.
+// Port of erts/emulator/sys/common/erl_mseg.h (ErtsMsegInit_t,
+// ERTS_MSEG_INIT_DEFAULT_INITIALIZER), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ErtsMsegInit {
+    pub(crate) cache: CacheConfig,
+    pub(crate) dflt_mmap: crate::mmap::MmapInit,
+    pub(crate) literal_mmap: crate::mmap::MmapInit,
+}
+
+impl Default for ErtsMsegInit {
+    fn default() -> Self {
+        Self {
+            cache: CacheConfig::default(),
+            dflt_mmap: crate::mmap::DEFAULT_INIT,
+            literal_mmap: crate::mmap::LITERAL_INIT,
         }
     }
 }

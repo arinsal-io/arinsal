@@ -169,16 +169,13 @@ struct ErtsStaticDriver {
 /// ram_file_drv` and no static driver libraries.
 // Port of erts/emulator/utils/make_driver_tab (driver_tab.c), OTP-29.1.1.
 fn driver_tab() -> [ErtsStaticDriver; 2] {
-    // A reference to the constant entry is promoted to a static, as the C entry is one.
-    let ram_file: &'static crate::drv::ErlDrvEntry =
-        &crate::drv::ram_file_drv::RAM_FILE_DRIVER_ENTRY;
     [
         ErtsStaticDriver {
-            de: DriverEntry::Native(&crate::inet_drv::INET_DRIVER_ENTRY),
+            de: &crate::inet_drv::INET_DRIVER_ENTRY,
             taint: false,
         },
         ErtsStaticDriver {
-            de: DriverEntry::C(ram_file),
+            de: &crate::drv::ram_file_drv::RAM_FILE_DRIVER_ENTRY,
             taint: false,
         },
     ]
@@ -219,11 +216,10 @@ pub(crate) fn init_static_drivers() {
                 &crate::spawn_drv::forker::FORKER_DRIVER_ENTRY,
             ),
         ] {
-            let (driver, init) =
-                Driver::init_driver(DriverEntry::Native(de), None).expect("static driver entry");
+            let (driver, init) = Driver::init_driver(de, None).expect("static driver entry");
             slot.set(DriverPtr::alloc(driver));
             if let Some(init) = init {
-                init.call();
+                call_c_init(init);
             }
         }
         for dp in driver_tab() {
@@ -250,7 +246,7 @@ pub(crate) fn erts_add_driver_entry(
     list.insert(dp);
     // `init` may remove this entry (inet_init removes the dummy inet driver), so `dp` is
     // read again only when `init` failed.
-    let err = init.map_or(0, |init| init.call());
+    let err = init.map_or(0, call_c_init);
     if taint {
         crate::ddll::add_taint(
             arinsal_term::global_atoms()
@@ -277,7 +273,7 @@ pub(crate) fn add_driver_entry(de: DriverEntry) {
 /// dynamically loaded driver.
 // Port of erts/emulator/beam/io.c (remove_driver_entry), OTP-29.1.1.
 pub(crate) fn remove_driver_entry(de: DriverEntry) -> i32 {
-    let entry = de.addr();
+    let entry = de as usize;
     raw::with_driver_entry_lock(|list| {
         let Some(dp) = list.find(|driver| driver.entry_addr() == entry) else {
             return 0;
@@ -323,7 +319,7 @@ impl DriverListWrite {
         state.flags = 0;
         state.status = Status::Ok;
 
-        if erts_add_driver_entry(self, DriverEntry::C(entry), Some(handle), true) != 0 {
+        if erts_add_driver_entry(self, entry, Some(handle), true) != 0 {
             let state = self.state_mut(handle);
             state.full_path = None;
             state.library = 0;
@@ -357,15 +353,18 @@ pub(crate) fn async_ready(p: &crate::drv::Port, data: *mut std::ffi::c_void) -> 
     use arinsal_erts_process::MsaccState;
     use arinsal_erts_process::msacc::erts_msacc_push_and_set_state;
     let mut need_free = true;
-    if let Some(native) = &p.driver.native {
-        let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
-        native.ready_async(p, data);
-        need_free = false;
-    } else if let Some(ready_async) = p.driver.callbacks.ready_async {
+    if let Some(ready_async) = p.driver.callbacks.ready_async {
         let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
         crate::drv::task::call2(ready_async, p.data(), data);
         need_free = false;
     }
     p.driver_callback_epilogue();
     need_free
+}
+
+/// Close every viable socket through its driver's `emergency_close` before a crash dump is
+/// written (the epmd sockets above all).
+// Port of erts/emulator/beam/io.c:7785 (erts_emergency_close_ports), OTP-29.1.1.
+pub(crate) fn erts_emergency_close_ports() {
+    crate::port::erts_port().for_each(|port| port.emergency_close());
 }

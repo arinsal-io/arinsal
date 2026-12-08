@@ -453,7 +453,10 @@ fn assert_same(function: &str) {
 }
 
 fn assert_same_with_default_schedulers(function: &str) {
-    let schedulers = arinsal_alloc::cpuinfo::default_schedulers().0.max(1);
+    let schedulers = arinsal_vm::boot::erts_pre_early_init_cpu_topology()
+        .cpus
+        .no_schedulers()
+        .0;
     let schedulers_arg = schedulers.to_string();
     let Ok(reference) = RefErl::start_with_erl_args(&["+S", &schedulers_arg]) else {
         eprintln!("erl unavailable; skipping ETS direct-path differential {function}");
@@ -470,7 +473,10 @@ fn assert_same_with_reference(function: &str, reference: &RefErl) {
     let expected = reference.call("ets_direct_diff", function, &[]);
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
-    let schedulers = arinsal_alloc::cpuinfo::default_schedulers().0.max(1);
+    let schedulers = arinsal_vm::boot::erts_pre_early_init_cpu_topology()
+        .cpus
+        .no_schedulers()
+        .0;
     let actual = vm
         .eval_scheduled("ets_direct_diff", function, &[], schedulers)
         .unwrap_or_else(|error| panic!("{function}: {error}"));

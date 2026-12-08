@@ -1,15 +1,18 @@
 //! The test operations of the alloc_util allocators, called by allocator tests with raw block,
 //! carrier and `Allctr_t *` addresses as alloc_SUITE's `allocator_test.h` calls them.
-//! Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_test) and
+//! Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_test),
+//! erts/emulator/beam/erl_goodfit_alloc.c (erts_gfalc_test),
+//! erts/emulator/beam/erl_bestfit_alloc.c (erts_bfalc_test) and
 //! erts/emulator/beam/erl_ao_firstfit_alloc.c (erts_aoffalc_test), OTP-29.1.1.
 
 use super::cpool::CarrierPool;
 use super::{
     ALIGN, AOFF_FLAGS_WORD, AOFF_LEFT_WORD, AOFF_PARENT_WORD, AOFF_RIGHT_WORD, AOFF_ROOT_BYTE,
     AllctrState, BF_NEXT_WORD, BLOCK_HEADER, CRR_NEXT_BYTE, CRR_PREV_BYTE, FREE, LAST,
-    MBC_ABLK_OFFSET_MASK, MBC_ABLK_SZ_MASK, MBC_FBLK_SZ_MASK, MBC_HEADER, MSEG_CARRIER, PREV_FREE,
-    RED, SACRR_UNIT_MASK, SBC, SBC_BLK_HDR_FLG, SBC_HEADER, TREE_NODE, WORD, ablk_to_mbc,
-    aoff_blk_order, blk_to_sbc, min_block_size, set_carrier_hdr,
+    MBC_ABLK_OFFSET_MASK, MBC_ABLK_SZ_MASK, MBC_FBLK_SZ_MASK, MBC_HEADER, MSEG_CARRIER, NO_OF_BKTS,
+    PREV_FREE, RED, SACRR_UNIT_MASK, SBC, SBC_BLK_HDR_FLG, SBC_HEADER, Strategy, TREE_FLAGS_WORD,
+    TREE_LEFT_WORD, TREE_NODE, TREE_PARENT_WORD, TREE_RIGHT_WORD, WORD, ablk_to_mbc,
+    aoff_blk_order, bkt_min_sz, blk_to_sbc, goodfit_bucket, min_block_size, set_carrier_hdr,
 };
 use crate::raw::{WordView, allctr_state, with_allctr_carrier};
 
@@ -157,5 +160,44 @@ pub fn erts_aoffalc_test(op: usize, a1: usize, a2: usize) -> usize {
         // `AOFF_LIST_PREV`: list elements keep the previous element in `parent`.
         0x50b => word(a1, AOFF_PARENT_WORD),
         _ => panic!("erts_aoffalc_test: op {op:#x} is not supported"),
+    }
+}
+
+/// `erts_gfalc_test(op, a1, a2)`: `a1` is a goodfit `Allctr_t *`. `find_bucket`'s `-1` is
+/// `(UWord) -1`.
+// Port of erts/emulator/beam/erl_goodfit_alloc.c (erts_gfalc_test), OTP-29.1.1.
+pub fn erts_gfalc_test(op: usize, a1: usize, a2: usize) -> usize {
+    match op {
+        0x100 => goodfit_bucket(a2, allctr_state(a1).goodfit_interval_d),
+        0x101 => bkt_min_sz(allctr_state(a1).goodfit_interval_d, a2),
+        0x102 => NO_OF_BKTS,
+        0x103 => allctr_state(a1)
+            .bucket_mask
+            .find_bucket(a2)
+            .unwrap_or(usize::MAX),
+        _ => panic!("erts_gfalc_test: op {op:#x} is not supported"),
+    }
+}
+
+/// `erts_bfalc_test(op, a1, a2)`: `a1` is a bestfit `Allctr_t *` or an `RBTree_t *`; a list
+/// element (`RBTreeList_t`) keeps its previous element in `parent`.
+// Port of erts/emulator/beam/erl_bestfit_alloc.c (erts_bfalc_test), OTP-29.1.1.
+pub fn erts_bfalc_test(op: usize, a1: usize, a2: usize) -> usize {
+    let _ = a2;
+    let address_order = |a: usize| allctr_state(a).strategy == Strategy::AddressOrderBestFit;
+    match op {
+        0x200 => usize::from(address_order(a1)),
+        0x201 => allctr_state(a1).free_root.get(),
+        0x202 => word(a1, TREE_PARENT_WORD),
+        0x203 => word(a1, TREE_LEFT_WORD),
+        0x204 => word(a1, TREE_RIGHT_WORD),
+        0x205 => word(a1, BF_NEXT_WORD),
+        0x206 => usize::from(word(a1, TREE_FLAGS_WORD) & RED == 0),
+        0x207 => word(a1, TREE_FLAGS_WORD) & TREE_NODE,
+        // IS_BF_ALGO.
+        0x208 => 1,
+        0x20a => usize::from(!address_order(a1)),
+        0x20b => word(a1, TREE_PARENT_WORD),
+        _ => panic!("erts_bfalc_test: op {op:#x} is not supported"),
     }
 }

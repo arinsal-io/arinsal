@@ -628,6 +628,7 @@ pub(crate) fn export_get_or_make_stub(
 
 pub(crate) mod copy;
 pub(crate) mod dist_ext;
+pub mod node_table;
 pub use copy::{
     BlockHeap, cleanup_off_heap, cleanup_off_heap_comp, copy_ets_element_into, copy_struct_at,
     for_each_off_heap_binary, for_each_off_heap_binary_comp,
