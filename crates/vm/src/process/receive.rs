@@ -106,7 +106,7 @@ impl crate::CP<'_> {
             }
             node_type::MONITOR_PORT => {
                 let port = origin.view().other();
-                crate::port::demonitor_port(pid, port, origin);
+                crate::port::demonitor_port(self, port, origin);
             }
             node_type::MONITOR_DIST_PROC => {
                 crate::dist::demonitor_remote(pid, origin);

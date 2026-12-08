@@ -654,10 +654,9 @@ fn check_kernel_io(
             Err(error) => {
                 let errno = error.raw_os_error().expect("poll errno");
                 let reason = crate::drv::errno_id(errno);
-                crate::drv::utils::send_error_to_logger_nogl(
-                    None,
-                    &format!("erts_poll_wait() failed: {reason} ({errno})\n"),
-                );
+                crate::utils::send_error_to_logger_nogl(&format!(
+                    "erts_poll_wait() failed: {reason} ({errno})\n"
+                ));
                 return;
             }
         }

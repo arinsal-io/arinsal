@@ -279,6 +279,27 @@ impl Drop for OwnerRefs {
     }
 }
 
+/// `resource_type_list` (erl_nif.c): every created type, newest first. erts reads and links it
+/// without a lock: `open_resource_type`, `prepare_opened_rt` and `erts_unload_nif` run only
+/// while the code modification permission is held (`ERTS_LC_ASSERT(erts_has_code_mod_permission())`).
+// Port of erts/emulator/beam/erl_nif.c:2504 (resource_type_list), OTP-29.1.1.
+struct ResourceTypeList(std::cell::UnsafeCell<Vec<Arc<crate::resources::ResourceType>>>);
+
+// SAFETY: every access holds the code modification permission, which serializes them.
+unsafe impl Sync for ResourceTypeList {}
+
+static RESOURCE_TYPE_LIST: ResourceTypeList =
+    ResourceTypeList(std::cell::UnsafeCell::new(Vec::new()));
+
+/// Run `f` on `resource_type_list`. The caller holds the code modification permission (the
+/// load of a NIF library or the purge of its module).
+pub(crate) fn with_resource_type_list<R>(
+    f: impl FnOnce(&mut Vec<Arc<crate::resources::ResourceType>>) -> R,
+) -> R {
+    // SAFETY: the code modification permission the caller holds makes this the only access.
+    f(unsafe { &mut *RESOURCE_TYPE_LIST.0.get() })
+}
+
 /// `erts_refc_inc(&type->refc, 2)` on the `ErlNifResourceType*` a NIF passes in: the pointer
 /// is the type's address, as `Arc::as_ptr` handed it out when the type was opened.
 pub(crate) fn type_ref<T>(address: *const T) -> Arc<T> {

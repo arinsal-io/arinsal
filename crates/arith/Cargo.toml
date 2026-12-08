@@ -13,10 +13,3 @@ workspace = true
 arinsal_alloc = { path = "../alloc" }
 arinsal_etf.workspace = true
 arinsal_term.workspace = true
-
-[dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
-arinsal_etf.workspace = true
-arinsal_difftest.workspace = true
-proptest.workspace = true
-similar-asserts = "2"

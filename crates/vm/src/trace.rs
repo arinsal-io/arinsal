@@ -1510,14 +1510,14 @@ pub(crate) fn new_process_tracing(session: u64) -> (u64, ErtsTracer) {
 /// before the exit continues, so no event is delivered to them from the exit path.
 // Port of erts/emulator/beam/erl_trace.c:3746 (delete_unalive_trace_refs), called from
 // erl_process.c:14433 (erts_continue_exit_process), OTP-29.1.1.
-pub(crate) fn delete_unalive_refs(refs: &mut TracerRefs) {
-    refs.retain(|tracer_ref| tracer_ref.session.is_alive());
-}
-
-/// `delete_all_trace_refs` of the exiting process.
-// Port of erts/emulator/beam/erl_trace.c:3774 (delete_all_trace_refs), OTP-29.1.1.
-pub(crate) fn clear(c_p: &crate::Process) {
-    c_p.change_own_tracee(F_SENSITIVE, TracerRefs::clear);
+pub(crate) fn delete_unalive_refs(refs: &mut TracerRefs) -> i32 {
+    let mut reds = 0;
+    refs.retain(|tracer_ref| {
+        let alive = tracer_ref.session.is_alive();
+        reds += if alive { 1 } else { 11 };
+        alive
+    });
+    reds
 }
 
 /// `MATCH_SET_RETURN_TO_TRACE`: set by `erts_call_trace`, not by the match program.
@@ -2767,7 +2767,7 @@ pub extern "C" fn erts_call_trace_return(
 /// Send a sequential trace event with no current Erlang process.
 // Port of erts/emulator/beam/erl_trace.c:1023 (seq_trace_output_generic), OTP-29.1.1.
 pub(crate) fn send_seq_trace(
-    tracee: &crate::Process,
+    tracee: Option<&crate::Process>,
     tracer: Term,
     flags: u64,
     label: Term,
@@ -2775,7 +2775,7 @@ pub(crate) fn send_seq_trace(
 ) {
     send_to_tracer_nif_raw(
         None,
-        Some(tracee),
+        tracee,
         tracer,
         flags,
         label,

@@ -16,7 +16,6 @@ arinsal_zlib_sys.workspace = true
 zstd-sys = { version = "=2.1.0", default-features = false, features = ["experimental"] }
 
 [dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
 arinsal_difftest.workspace = true
 arinsal_etf.workspace = true
 arinsal_vm = { path = "../vm" }

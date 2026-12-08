@@ -152,11 +152,6 @@ pub(crate) fn unlink_connected(port: &crate::drv::Port) {
     }
 }
 
-// Port of erts/emulator/beam/utils.c (erts_send_error_to_logger_nogl), OTP-29.1.1.
-pub(crate) fn log_error(_port: &crate::drv::Port, text: &str) {
-    crate::utils::send_error_to_logger_nogl(None, text);
-}
-
 pub(crate) fn ddll_reference(port: &crate::drv::Port) {
     crate::ddll::reference_referenced(port.driver());
 }

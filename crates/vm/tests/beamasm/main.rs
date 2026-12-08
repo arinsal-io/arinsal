@@ -9,6 +9,10 @@ mod asm_corpus;
 #[cfg(target_arch = "x86_64")]
 #[path = "asm_corpus_x86.rs"]
 mod asm_corpus;
+#[cfg(target_arch = "aarch64")]
+mod beamasm_catch_table;
+#[cfg(target_arch = "aarch64")]
+mod beamasm_ctrl;
 mod beamasm_kernels;
 #[cfg(target_arch = "aarch64")]
 mod beamjit_native;

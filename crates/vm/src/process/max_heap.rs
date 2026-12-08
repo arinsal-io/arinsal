@@ -162,5 +162,5 @@ fn report_max_heap(c_p: &mut CP<'_>, limit: MaxHeap, used: u64, gc_info: Term) {
         stacktrace,
     ]);
     let args = TermBuilder::new(&mut heap).list_from_iter(args);
-    crate::utils::send_error_term_to_logger(self_pid, group_leader, &format, args);
+    crate::utils::send_error_term_to_logger(group_leader, &format, args);
 }

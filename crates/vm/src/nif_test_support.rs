@@ -117,6 +117,15 @@ pub fn run_on_normal_scheduler<R: Send + 'static>(f: impl FnOnce() -> R + Send +
     result.recv_timeout(Duration::from_secs(60)).unwrap()
 }
 
+/// Wait until scheduler 1 has run the thread-progress later ops queued on it before this call,
+/// as `erts_debug:set_internal_state(wait, thread_progress)` waits for a later op of its own.
+// Port of erts/emulator/beam/erl_process.c:2475 (later_thr_debug_wait_completed), OTP-29.1.1.
+pub fn wait_for_thread_progress() {
+    let (done, reached) = mpsc::channel::<()>();
+    run_on_normal_scheduler(move || raw::schedule_thread_progress_wait(done));
+    reached.recv_timeout(Duration::from_secs(60)).unwrap();
+}
+
 /// Wait until scheduler 1 processes the aux work already queued by the test thread.
 pub fn wait_for_nif_test_aux_work() {
     let (reached, processed) = mpsc::channel::<()>();

@@ -21,7 +21,6 @@ socket2 = { version = "0.6.0", features = ["all"] }
 
 [dev-dependencies]
 arinsal_etf.workspace = true
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
 arinsal_difftest.workspace = true
 arinsal_vm = { path = "../vm" }
 similar-asserts = "2"

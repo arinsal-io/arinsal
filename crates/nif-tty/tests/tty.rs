@@ -7,7 +7,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arinsal_etf::{OwnedTerm as O, decode};
-use arinsal_term::{ProcessHeap, to_owned};
 use similar_asserts::assert_eq;
 
 static TERM_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -22,10 +21,40 @@ fn tuple(a: O, b: O) -> O {
 fn call(name: &str, args: &[O]) -> Result<O, common::Badarg> {
     common::call(name, args)
 }
-fn tty_from_fds(input: i32, output: i32) -> O {
-    let _ = common::library();
-    let mut heap = ProcessHeap::with_words(2048);
-    to_owned(arinsal_nif_tty::create_with_fds(&mut heap, input, output).unwrap()).unwrap()
+/// Standard input and output replaced by other descriptors; restored on drop.
+struct StdFds {
+    saved: [OwnedFd; 2],
+}
+impl StdFds {
+    /// `dup2(input, 0)` and `dup2(output, 1)`. nextest runs each test in its own process.
+    fn replace(input: i32, output: i32) -> Self {
+        let saved = [0, 1].map(|fd| {
+            // SAFETY: dup creates a fresh descriptor owned by the guard.
+            let copy = unsafe { libc::dup(fd) };
+            assert!(copy >= 0);
+            // SAFETY: `copy` is a new descriptor owned by nobody else.
+            unsafe { OwnedFd::from_raw_fd(copy) }
+        });
+        // SAFETY: dup2 replaces the process's fd 0/1 with open descriptors.
+        assert!(unsafe { libc::dup2(input, 0) } == 0 && unsafe { libc::dup2(output, 1) } == 1);
+        Self { saved }
+    }
+}
+impl Drop for StdFds {
+    fn drop(&mut self) {
+        for (fd, saved) in [0, 1].iter().zip(&self.saved) {
+            // SAFETY: restores the saved descriptor onto fd 0/1.
+            unsafe { libc::dup2(saved.as_raw_fd(), *fd) };
+        }
+    }
+}
+/// `prim_tty:tty_create(stdout)` over the replaced standard descriptors.
+fn tty_create() -> O {
+    let O::Tuple(ref items) = call("tty_create", &[atom("stdout")]).unwrap() else {
+        panic!("tty_create/1 result")
+    };
+    assert_eq!(items[0], atom("ok"));
+    items[1].clone()
 }
 fn pty() -> (OwnedFd, OwnedFd) {
     let (mut master, mut slave) = (-1, -1);
@@ -78,15 +107,15 @@ fn registry_matches_otp_nifs() {
         assert!(common::has(name, arity), "{name}/{arity}");
     }
     assert!(!common::has("tty_create", 0));
-    assert!(arinsal_nif_tty::has("isatty", 1));
-    assert!(!arinsal_nif_tty::has("isatty", 0));
+    assert!(!common::has("isatty", 0));
 }
 
 #[test]
 fn pty_io_modes_geometry_and_selection() {
     let (master, slave) = pty();
     let original = attrs(slave.as_raw_fd());
-    let tty = tty_from_fds(slave.as_raw_fd(), slave.as_raw_fd());
+    let std_fds = StdFds::replace(slave.as_raw_fd(), slave.as_raw_fd());
+    let tty = tty_create();
     let opts = |input| O::Map(vec![(atom("input"), atom(input))]);
     assert_eq!(
         call("tty_init", &[tty.clone(), opts("raw")]).unwrap(),
@@ -162,6 +191,7 @@ fn pty_io_modes_geometry_and_selection() {
         attrs(slave.as_raw_fd()).c_lflag & (libc::ICANON | libc::ECHO),
         original.c_lflag & (libc::ICANON | libc::ECHO)
     );
+    drop(std_fds);
 }
 
 #[test]
@@ -200,7 +230,8 @@ fn write_finishes_after_partial_nonblocking_writes() {
     // SAFETY: the pipe fd remains open and flags are from F_GETFL.
     let status = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
     assert_eq!(status, 0);
-    let tty = tty_from_fds(read.as_raw_fd(), write.as_raw_fd());
+    let std_fds = StdFds::replace(read.as_raw_fd(), write.as_raw_fd());
+    let tty = tty_create();
     let bytes = vec![0x5a; 256 * 1024];
     let expected_len = bytes.len();
     let reader = std::thread::spawn(move || {
@@ -223,7 +254,7 @@ fn write_finishes_after_partial_nonblocking_writes() {
         atom("ok")
     );
     assert_eq!(reader.join().unwrap(), bytes);
-    let _ = tty;
+    drop(std_fds);
 }
 
 #[derive(Clone, Copy)]

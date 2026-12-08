@@ -2,6 +2,10 @@
 // Port of erts/emulator/beam/erl_process.c (init_scheduler_data, erts_init_scheduling),
 // OTP-29.1.1.
 
+// The erts functions the unit-tested code reaches are the VM's.
+#[cfg(test)]
+use arinsal_vm as _;
+
 pub mod aux_work_tmo;
 pub mod erl_poll;
 pub mod msacc;

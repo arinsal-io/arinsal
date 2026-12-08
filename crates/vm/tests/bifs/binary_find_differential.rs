@@ -89,3 +89,74 @@ run() ->
     let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }
+
+/// Option-list and pattern edge cases of erl_bif_binary.c: improper option tails (accepted by
+/// `parse_match_opts_list`/`parse_split_opts_list`), bignum and negative scopes, unaligned
+/// sub-binary subjects and patterns, mismatched `{bm|ac, Ref}` tags, overlapping
+/// Aho-Corasick patterns, single splits with `trim`/`trim_all`, and first matches far into a
+/// large subject (search-phase traps of `match/2,3` and `split/2,3`).
+#[test]
+fn binary_find_option_and_pattern_edges_match_otp() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r#"
+-module(binary_find_edges_differential).
+-export([run/0]).
+f(F) -> try F() catch C:R -> {C, R} end.
+reds(F) ->
+    erlang:garbage_collect(),
+    erlang:yield(),
+    {reductions, B} = process_info(self(), reductions),
+    R = f(F),
+    {reductions, A} = process_info(self(), reductions),
+    {A - B, R}.
+unaligned(B) -> <<_:3, U/binary>> = <<0:3, B/binary>>, U.
+run() ->
+    process_flag(min_heap_size, 4000000),
+    S = <<"he said she sells sea shells;; by the sea, shore,">>,
+    U = unaligned(S),
+    BM = binary:compile_pattern(<<"se">>),
+    AC = binary:compile_pattern([<<"he">>, <<"she">>, <<"hers">>, <<"s">>]),
+    Pats = [<<"se">>, unaligned(<<"se">>), [<<"he">>, <<"she">>, <<"hers">>, <<"s">>],
+            [<<"sea">>, unaligned(<<"ea">>), <<"a">>], [<<",">>, <<";">>], <<";">>, BM, AC,
+            {bm, element(2, AC)}, {ac, element(2, BM)}, {bm, make_ref()}, {xx, element(2, BM)},
+            {bm}, [<<"a">> | <<"b">>], [<<1:4>>]],
+    Opts = [[{scope, {0, 10}} | foo], [global | foo], [trim | bar], [{scope, {1 bsl 64, 1}}],
+            [{scope, {1 bsl 63, -1}}], [{scope, {49, -49}}], [{scope, {0, 1 bsl 63}}],
+            [{scope, {3, -4}}], [{scope, {5, 0}}], [global, trim], [global, trim_all], [trim],
+            [trim_all], [global, {scope, {11, 30}}, trim_all], [{scope, {0, 49}}, global, trim],
+            [{scope, 3}], [{scope, {a, 1}}], [{other, {0, 1}}], [{scope, {0, 1}, x}], foo],
+    Calls = [fun(Sub, P, O) -> binary:match(Sub, P, O) end,
+             fun(Sub, P, O) -> binary:matches(Sub, P, O) end,
+             fun(Sub, P, O) -> binary:split(Sub, P, O) end],
+    Edges = [reds(fun() -> C(Sub, P, O) end) || Sub <- [S, U], P <- Pats, O <- Opts, C <- Calls],
+    Splits = [binary:split(Sub, P, O)
+              || Sub <- [<<",a,,b,">>, <<",">>, <<",,">>, <<"a,">>, <<",a">>, <<>>],
+                 P <- [<<",">>, [<<",">>, <<"a">>]],
+                 O <- [[], [trim], [trim_all], [global], [global, trim], [global, trim_all]]],
+    Big = binary:copy(<<"abcdefghij">>, 300000),
+    BigEnd = <<Big/binary, "needle", Big/binary, "needle">>,
+    Far = [reds(fun() -> C() end)
+           || C <- [fun() -> binary:match(BigEnd, <<"needle">>) end,
+                    fun() -> binary:match(BigEnd, [<<"needle">>, <<"nee">>, <<"zz">>]) end,
+                    fun() -> binary:split(BigEnd, <<"needle">>) end,
+                    fun() -> binary:split(BigEnd, [<<"needle">>, <<"q">>], [trim]) end,
+                    fun() -> binary:matches(BigEnd, [<<"needle">>, <<"eed">>]) end,
+                    fun() -> binary:split(BigEnd, <<"needle">>, [global, trim_all]) end,
+                    fun() -> binary:match(unaligned(BigEnd), <<"needle">>,
+                                          [{scope, {byte_size(BigEnd), -3000000}}]) end,
+                    fun() -> binary:match(Big, <<"x">>) end,
+                    fun() -> binary:match(Big, <<"jab">>) end]],
+    Compile = [f(fun() -> element(1, binary:compile_pattern(P)) end)
+               || P <- [[<<"a">>], [<<"a">>, <<"a">>], unaligned(<<"ab">>), [<<>>, <<"a">>],
+                        [<<"a">> | x], <<1:7>>, 42]],
+    {erlang:phash2(Edges), Splits, Far, Compile}.
+"#;
+    let module = "binary_find_edges_differential";
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm.eval_scheduled(module, "run", &[], 1).unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}

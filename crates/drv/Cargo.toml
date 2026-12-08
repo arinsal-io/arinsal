@@ -21,5 +21,5 @@ libc = "0.2.175"
 cc = "1.4.7"
 
 [dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
+arinsal_vm = { path = "../vm" }
 similar-asserts = "2"

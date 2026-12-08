@@ -9,8 +9,11 @@
 //! monitor by name), the target half in the monitored process' monitor tree, and both share
 //! the external watcher, the remote reference and the connection.
 
-use super::elink::{connection_of_handle, exit_payload_flag, send_on_connection};
-use super::{CtlHeap, local_pid_term};
+use super::elink::{connection_of_handle, dsig_prepare_no_proc};
+use super::{
+    DsigPrep, DsigSendRes, DspLock, ErtsDSigSendContext, dsig_send_ctl, erts_dsig_prepare,
+    erts_dsig_send, local_pid_term,
+};
 use crate::monitor_link::{Monitor, node_flag, node_type};
 use crate::proc_create::{DistOrigin, ProcessMonitor};
 use crate::{Pid, Signal, plain_event_node};
@@ -81,14 +84,18 @@ pub(super) fn incoming_monitor(
             ProcessMonitor::release_both(origin, target);
         }
     }
-    send_m_exit(
-        mld.nodename,
-        connection_id,
-        watched,
-        remote,
-        reference,
-        Term::atom(arinsal_term::atoms::NOPROC),
-    );
+    let mut ctx = ErtsDSigSendContext::default();
+    if dsig_prepare_no_proc(&mut ctx, mld.nodename, connection_id, false) {
+        let code = erts_dsig_send_m_exit(
+            &mut ctx,
+            None,
+            remote,
+            watched,
+            reference,
+            Term::atom(arinsal_term::atoms::NOPROC),
+        );
+        debug_assert_eq!(code, DsigSendRes::Ok);
+    }
     Some(())
 }
 
@@ -142,29 +149,65 @@ pub(super) fn incoming_demonitor(
     Some(())
 }
 
-/// `erts_dsig_send_m_exit(ctx, watcher, watched, ref, reason)` on connection `connection_id`.
+/// `DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME` (dist.h).
+const DFLAG_DIST_MONITOR_BOTH: u64 = 0x08 | 0x20;
+
+/// `erts_dsig_send_m_exit`: `DOP_PAYLOAD_MONITOR_P_EXIT` with the reason as payload when the
+/// peer takes it, else `DOP_MONITOR_P_EXIT`; nothing to a receiver without
+/// `DOP_MONITOR_P_EXIT`.
 // Port of erts/emulator/beam/dist.c (erts_dsig_send_m_exit), OTP-29.1.1.
-fn send_m_exit(
-    nodename: u32,
-    connection_id: u32,
-    watched: Term,
+pub(super) fn erts_dsig_send_m_exit(
+    ctx: &mut ErtsDSigSendContext,
+    c_p: Option<&mut crate::CP<'_>>,
     watcher: Term,
+    watched: Term,
     reference: Term,
     reason: Term,
-) {
-    let mut ctl = CtlHeap::new();
-    let (control, payload) = if exit_payload_flag(nodename) {
-        (
-            ctl.control(28, &[watched, watcher, reference]),
-            Some(reason),
-        )
+) -> DsigSendRes {
+    if !ctx.dflags & DFLAG_DIST_MONITOR_BOTH != 0 {
+        return DsigSendRes::Ok;
+    }
+    if ctx.dflags & crate::node_tables::DFLAG_EXIT_PAYLOAD != 0 {
+        ctx.set_ctl(28, &[watched, watcher, reference]);
+        ctx.set_msg(Some(reason));
     } else {
-        (
-            ctl.control(21, &[watched, watcher, reference, reason]),
-            None,
-        )
-    };
-    send_on_connection(nodename, connection_id, control, payload);
+        ctx.set_ctl(21, &[watched, watcher, reference, reason]);
+        ctx.set_msg(None);
+    }
+    erts_dsig_send(ctx, c_p)
+}
+
+/// `erts_dsig_send_monitor`: `DOP_MONITOR_P`; nothing to a receiver without it, which reduces
+/// the monitor to one of the connection.
+// Port of erts/emulator/beam/dist.c (erts_dsig_send_monitor), OTP-29.1.1.
+pub(crate) fn erts_dsig_send_monitor(
+    ctx: &mut ErtsDSigSendContext,
+    c_p: Option<&mut crate::CP<'_>>,
+    watcher: Term,
+    watched: Term,
+    reference: Term,
+) -> DsigSendRes {
+    if !ctx.dflags & DFLAG_DIST_MONITOR_BOTH != 0 {
+        return DsigSendRes::Ok;
+    }
+    ctx.set_ctl(19, &[watcher, watched, reference]);
+    dsig_send_ctl(ctx, c_p)
+}
+
+/// `erts_dsig_send_demonitor`: `DOP_DEMONITOR_P`; nothing to a receiver without it.
+// Port of erts/emulator/beam/dist.c (erts_dsig_send_demonitor), OTP-29.1.1.
+pub(super) fn erts_dsig_send_demonitor(
+    ctx: &mut ErtsDSigSendContext,
+    c_p: Option<&mut crate::CP<'_>>,
+    watcher: Term,
+    watched: Term,
+    reference: Term,
+) -> DsigSendRes {
+    if !ctx.dflags & DFLAG_DIST_MONITOR_BOTH != 0 {
+        return DsigSendRes::Ok;
+    }
+    ctx.set_ctl(20, &[watcher, watched, reference]);
+    dsig_send_ctl(ctx, c_p)
 }
 
 /// The target `ERTS_MON_TYPE_DIST_PROC` case of erts_proc_exit_handle_monitor: the local
@@ -182,14 +225,23 @@ pub(crate) fn proc_exit_handle_target(local: Pid, monitor: ProcessMonitor, reaso
         Some(name) => global_atoms().intern(name).map_or(Term::NIL, Term::atom),
         None => local_pid_term(local),
     };
-    send_m_exit(
+    let mut ctx = ErtsDSigSendContext::default();
+    if dsig_prepare_no_proc(
+        &mut ctx,
         origin.dist().nodename,
         origin.dist().connection_id,
-        watched,
-        origin.watcher(),
-        origin.reference_term(),
-        reason,
-    );
+        true,
+    ) {
+        let code = erts_dsig_send_m_exit(
+            &mut ctx,
+            None,
+            origin.watcher(),
+            watched,
+            origin.reference_term(),
+            reason,
+        );
+        debug_assert_eq!(code, DsigSendRes::Ok);
+    }
     let dist = origin.dist().clone();
     match dist.monitor_delete_other(&monitor) {
         Some(origin) => ProcessMonitor::release_both(origin, monitor),
@@ -210,9 +262,6 @@ pub(crate) fn proc_exit_handle_dist_monitor(
     reds: i32,
     pectxt: &mut super::ProcExitDistYield<'_>,
 ) -> i32 {
-    // dist.h: DFLAG_DIST_MONITOR, DFLAG_DIST_MONITOR_NAME.
-    const DFLAG_DIST_MONITOR: u64 = 0x08;
-    const DFLAG_DIST_MONITOR_NAME: u64 = 0x20;
     let view = monitor.view();
     let info = view.info();
     let origin = info
@@ -230,31 +279,30 @@ pub(crate) fn proc_exit_handle_dist_monitor(
     let reference = origin.reference_term();
     let dist = origin.dist().clone();
     let mut reds_consumed = 0;
-    if let Some(dep) = super::monitor_dist_entry(watcher)
-        && let super::DsigPrepare::Connected {
-            connection_id,
-            dflags,
-            ..
-        } = super::dsig_prepare(p, &dep, true, true)
-        && connection_id == dist.connection_id
-        // erts_dsig_send_m_exit: a receiver without DOP_MONITOR_P_EXIT gets nothing.
-        && dflags & (DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME)
-            == DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME
-    {
-        let mut ctl = CtlHeap::new();
-        let (control, payload) = if dflags & crate::node_tables::DFLAG_EXIT_PAYLOAD != 0 {
-            (
-                ctl.control(28, &[watched, watcher, reference]),
-                Some(reason),
-            )
-        } else {
-            (
-                ctl.control(21, &[watched, watcher, reference, reason]),
-                None,
-            )
-        };
-        reds_consumed =
-            super::proc_exit_dist_send(p, &dep, connection_id, control, payload, reds, pectxt);
+    if let Some(dep) = super::monitor_dist_entry(watcher) {
+        let mut ctx = ErtsDSigSendContext::default();
+        let (code, _) = erts_dsig_prepare(
+            &mut ctx,
+            &dep,
+            Some(&mut *p),
+            DspLock::NoLock,
+            false,
+            false,
+            true,
+        );
+        ctx.reds = i64::from(reds) * super::dsig::TERM_TO_BINARY_LOOP_FACTOR;
+        if matches!(code, DsigPrep::Connected | DsigPrep::Pending)
+            && ctx.connection_id == dist.connection_id
+        {
+            // erl_process.c:13600-13606: the watcher and the reference are copied to c_p's
+            // heap (erts_factory_proc_init), as the monitor is released while the send may
+            // continue.
+            let watcher = super::copy_to_proc_heap(p, watcher);
+            let reference = super::copy_to_proc_heap(p, reference);
+            let send_p = Some(&mut *p);
+            let code = erts_dsig_send_m_exit(&mut ctx, send_p, watcher, watched, reference, reason);
+            reds_consumed = super::proc_exit_dist_send_result(p, &mut ctx, code, reds, pectxt);
+        }
     }
     match dist.monitor_delete_other(&monitor) {
         Some(origin) => ProcessMonitor::release_both(origin, monitor),
@@ -432,19 +480,22 @@ pub(crate) fn demonitor_remote(watcher: Pid, origin: ProcessMonitor) {
     let view = origin.view();
     let info = view.info();
     if let Some(target) = info.dist_target() {
-        let mut ctl = CtlHeap::new();
-        let fields = [
-            local_pid_term(watcher),
-            watched_remote(target),
-            target.reference_term(),
-        ];
-        let control = ctl.control(20, &fields);
-        send_on_connection(
+        let mut ctx = ErtsDSigSendContext::default();
+        if dsig_prepare_no_proc(
+            &mut ctx,
             target.dist().nodename,
             target.dist().connection_id,
-            control,
-            None,
-        );
+            true,
+        ) {
+            let code = erts_dsig_send_demonitor(
+                &mut ctx,
+                None,
+                local_pid_term(watcher),
+                watched_remote(target),
+                target.reference_term(),
+            );
+            debug_assert_eq!(code, DsigSendRes::Ok);
+        }
     }
     match target_half {
         Some(target) => ProcessMonitor::release_both(origin, target),

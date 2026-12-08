@@ -10,8 +10,9 @@ mod raw;
 #[cfg(test)]
 mod tests;
 
+// The erts functions the unit-tested code reaches are the VM's.
 #[cfg(test)]
-use arinsal_term_test_symbols as _;
+use arinsal_vm as _;
 
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};

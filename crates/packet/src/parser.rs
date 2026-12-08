@@ -38,76 +38,66 @@ impl Default for PacketOptions {
     }
 }
 
-/// Parsed result, with the unconsumed suffix borrowing the input.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PacketResult<'a> {
-    Ok { packet: Packet<'a>, rest: &'a [u8] },
-    More(Option<usize>),
-    Error,
-}
-
 /// HTTP parsing state retained between packets on a stream.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PacketState {
     http_headers: bool,
 }
 
-/// A framed packet body or a decoded protocol event.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Packet<'a> {
-    Bytes(&'a [u8]),
-    Http(HttpPacket),
-    SslTls {
-        content_type: u8,
-        major: u8,
-        minor: u8,
-        data: Vec<u8>,
-    },
+/// `http_atom_t`: a known method or header name; `index` is its bit position.
+// Port of erts/emulator/beam/packet_parser.h (http_atom_t), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub struct HttpAtom {
+    pub name: &'static str,
+    pub index: usize,
 }
 
-/// URI form recognized by the OTP HTTP parser.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HttpUri {
+/// `PacketHttpURI.type`.
+// Port of erts/emulator/beam/packet_parser.h (PacketHttpURI), OTP-29.1.1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UriType {
     Star,
-    String(Vec<u8>),
-    AbsPath(Vec<u8>),
-    Scheme {
-        scheme: Vec<u8>,
-        rest: Vec<u8>,
-    },
-    Absolute {
-        scheme: &'static str,
-        host: Vec<u8>,
-        port: Option<i32>,
-        path: Vec<u8>,
-    },
+    String,
+    AbsPath,
+    Scheme,
+    Http,
+    Https,
 }
 
-/// One HTTP start line, header line, or end of headers.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HttpPacket {
-    Request {
-        method: Vec<u8>,
-        known_method: bool,
-        uri: HttpUri,
+/// `PacketHttpURI`: the parts of a request URI as slices of the packet.
+// Port of erts/emulator/beam/packet_parser.h (PacketHttpURI), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub struct PacketHttpUri<'a> {
+    pub ty: UriType,
+    pub s1: &'a [u8],
+    pub s2: &'a [u8],
+    /// 0 is `undefined`.
+    pub port: i32,
+}
+
+/// `PacketCallbacks`: what `packet_parse` reports a parsed HTTP or SSL/TLS packet to. Every
+/// slice is either part of the packet or (a canonical header name) a parser-local buffer.
+// Port of erts/emulator/beam/packet_parser.h (PacketCallbacks), OTP-29.1.1.
+pub trait PacketCallbacks {
+    fn http_response(&mut self, major: i32, minor: i32, status: i32, phrase: &[u8]) -> i32;
+    fn http_request(
+        &mut self,
+        meth: Option<&HttpAtom>,
+        meth_str: &[u8],
+        uri: &PacketHttpUri<'_>,
         major: i32,
         minor: i32,
-    },
-    Response {
-        major: i32,
-        minor: i32,
-        status: i32,
-        phrase: Vec<u8>,
-    },
-    Header {
-        index: usize,
-        known_name: Option<&'static str>,
-        name: Vec<u8>,
-        original_name: Vec<u8>,
-        value: Vec<u8>,
-    },
-    Eoh,
-    Error(Vec<u8>),
+    ) -> i32;
+    fn http_eoh(&mut self) -> i32;
+    fn http_header(
+        &mut self,
+        name: Option<&HttpAtom>,
+        name_str: &[u8],
+        oname: &[u8],
+        value: &[u8],
+    ) -> i32;
+    fn http_error(&mut self, buf: &[u8]) -> i32;
+    fn ssl_tls(&mut self, ty: u32, major: u32, minor: u32, data: &[u8], prefix: &[u8]) -> i32;
 }
 
 /// Canonical HTTP names in the exact OTP bit index order.
@@ -170,72 +160,81 @@ const HTTP_METHODS: &[&[u8]] = &[
     b"OPTIONS", b"GET", b"HEAD", b"POST", b"PUT", b"DELETE", b"TRACE",
 ];
 
-/// Decode one packet from a byte slice, preserving any remaining bytes.
-pub fn parse<'a>(ty: PacketType, bytes: &'a [u8], opts: PacketOptions) -> PacketResult<'a> {
-    parse_with_state(ty, bytes, opts, &mut PacketState::default())
-}
-
-/// Decode one packet while retaining HTTP request/header state for the next call.
-pub fn parse_with_state<'a>(
+/// `packet_get_length`: the total length of the packet at the start of `bytes` (`> 0`, which
+/// may exceed `bytes.len()`), 0 when the length is unknown yet, `< 0` for an invalid header.
+// Port of erts/emulator/beam/packet_parser.c:248 (packet_get_length), OTP-29.1.1.
+pub fn packet_get_length(
     ty: PacketType,
-    bytes: &'a [u8],
+    bytes: &[u8],
     opts: PacketOptions,
     state: &mut PacketState,
-) -> PacketResult<'a> {
+) -> isize {
     if matches!(ty, PacketType::Httph | PacketType::HttphBin) {
         state.http_headers = true;
     }
-    let len = match packet_length(ty, bytes, opts, state.http_headers) {
-        Ok(Some(n)) if n <= bytes.len() => n,
-        Ok(value) => return PacketResult::More(value),
-        Err(()) => return PacketResult::Error,
-    };
-    let frame = &bytes[..len];
-    let body = match ty {
+    match packet_length(ty, bytes, opts, state.http_headers) {
+        Ok(Some(n)) => n as isize,
+        Ok(None) => 0,
+        Err(()) => -1,
+    }
+}
+
+/// `packet_get_body`: the body of the `frame` `packet_get_length` delimited.
+// Port of erts/emulator/beam/packet_parser.h (packet_get_body), OTP-29.1.1.
+pub fn packet_get_body(ty: PacketType, frame: &[u8]) -> &[u8] {
+    match ty {
         PacketType::Length1 => &frame[1..],
         PacketType::Length2 => &frame[2..],
         PacketType::Length4 => &frame[4..],
-        PacketType::Fcgi => &frame[..len - frame[6] as usize],
+        PacketType::Fcgi => &frame[..frame.len() - frame[6] as usize],
         _ => frame,
-    };
-    let packet = match ty {
+    }
+}
+
+/// `packet_parse`: 1 when `pcb` received the parsed packet, 0 for a type without parsing,
+/// -1 on error.
+// Port of erts/emulator/beam/packet_parser.h (packet_parse), OTP-29.1.1.
+pub fn packet_parse(
+    ty: PacketType,
+    frame: &[u8],
+    state: &mut PacketState,
+    pcb: &mut impl PacketCallbacks,
+) -> i32 {
+    match ty {
         PacketType::Http | PacketType::Httph | PacketType::HttpBin | PacketType::HttphBin => {
-            let http = parse_http(frame, state.http_headers);
-            match http {
-                HttpPacket::Request { .. } | HttpPacket::Response { .. } => {
-                    state.http_headers = true;
-                }
-                HttpPacket::Eoh => state.http_headers = false,
-                _ => {}
+            if packet_parse_http(frame, state, pcb) < 0 {
+                pcb.http_error(frame);
             }
-            Packet::Http(http)
+            1
         }
-        PacketType::SslTls => {
-            if frame[0] & 0x80 != 0 && frame[2] == 1 {
-                let mut data = vec![1, 0, 0, 0];
-                let n = (len - 3) as u32;
-                data[1..4].copy_from_slice(&n.to_be_bytes()[1..]);
-                data.extend_from_slice(&frame[3..]);
-                Packet::SslTls {
-                    content_type: 22,
-                    major: frame[3],
-                    minor: frame[4],
-                    data,
-                }
-            } else {
-                Packet::SslTls {
-                    content_type: frame[0],
-                    major: frame[1],
-                    minor: frame[2],
-                    data: frame[5..].to_vec(),
-                }
-            }
-        }
-        _ => Packet::Bytes(body),
-    };
-    PacketResult::Ok {
-        packet,
-        rest: &bytes[len..],
+        PacketType::SslTls => packet_parse_ssl(frame, pcb),
+        _ => 0,
+    }
+}
+
+/// `packet_parse_ssl`.
+// Port of erts/emulator/beam/packet_parser.c:864 (packet_parse_ssl), OTP-29.1.1.
+fn packet_parse_ssl(frame: &[u8], pcb: &mut impl PacketCallbacks) -> i32 {
+    if frame[0] & 0x80 != 0 && frame[2] == 1 {
+        // An ssl-v2 client hello: <<1:8,Length:24,Data/binary>>.
+        let n = (frame.len() - 3) as u32;
+        let mut prefix = [1, 0, 0, 0];
+        prefix[1..4].copy_from_slice(&n.to_be_bytes()[1..]);
+        pcb.ssl_tls(
+            22,
+            u32::from(frame[3]),
+            u32::from(frame[4]),
+            &frame[3..],
+            &prefix,
+        )
+    } else {
+        pcb.ssl_tls(
+            u32::from(frame[0]),
+            u32::from(frame[1]),
+            u32::from(frame[2]),
+            &frame[5..],
+            &[],
+        )
     }
 }
 
@@ -455,106 +454,111 @@ fn spaces(bytes: &[u8], pos: &mut usize) -> bool {
     *pos > start
 }
 
-// Port of erts/emulator/beam/packet_parser.c:645 (packet_parse_http), OTP-29.1.1.
-fn parse_http(frame: &[u8], header: bool) -> HttpPacket {
+/// `packet_parse_http`: -1 when the line is malformed.
+// Port of erts/emulator/beam/packet_parser.c:662 (packet_parse_http), OTP-29.1.1.
+fn packet_parse_http(frame: &[u8], state: &mut PacketState, pcb: &mut impl PacketCallbacks) -> i32 {
     let mut line = frame;
     if line.len() >= 2 && line[line.len() - 2] == b'\r' {
         line = &line[..line.len() - 2];
     } else if line.last() == Some(&b'\n') {
         line = &line[..line.len() - 1];
     }
-    let parsed = if header {
-        parse_header(line)
+    if state.http_headers {
+        parse_header(line, state, pcb)
     } else if line.starts_with(b"HTTP/") {
-        parse_response(line)
+        parse_response(line, state, pcb)
     } else {
-        parse_request(line)
-    };
-    parsed.unwrap_or_else(|| HttpPacket::Error(frame.to_vec()))
+        parse_request(line, state, pcb)
+    }
 }
 
-fn parse_response(line: &[u8]) -> Option<HttpPacket> {
+fn parse_response(line: &[u8], state: &mut PacketState, pcb: &mut impl PacketCallbacks) -> i32 {
     let mut pos = 5;
-    let major = number(line, &mut pos)?;
+    let Some(major) = number(line, &mut pos) else {
+        return -1;
+    };
     if line.get(pos) != Some(&b'.') {
-        return None;
+        return -1;
     }
     pos += 1;
-    let minor = number(line, &mut pos)?;
+    let Some(minor) = number(line, &mut pos) else {
+        return -1;
+    };
     if !spaces(line, &mut pos) {
-        return None;
+        return -1;
     }
     let status = number(line, &mut pos).unwrap_or(0);
     if !spaces(line, &mut pos) && pos < line.len() {
-        return None;
+        return -1;
     }
-    Some(HttpPacket::Response {
-        major,
-        minor,
-        status,
-        phrase: line[pos..].to_vec(),
-    })
+    state.http_headers = true;
+    pcb.http_response(major, minor, status, &line[pos..])
 }
 
-fn parse_request(line: &[u8]) -> Option<HttpPacket> {
+fn parse_request(line: &[u8], state: &mut PacketState, pcb: &mut impl PacketCallbacks) -> i32 {
     let mut pos = 0;
     while pos < line.len() && !special(line[pos]) {
         pos += 1;
     }
     if pos == 0 || pos == line.len() || !space(line[pos]) {
-        return None;
+        return -1;
     }
-    let method = line[..pos].to_vec();
-    let known_method = HTTP_METHODS.contains(&method.as_slice());
+    let method = &line[..pos];
+    let meth = HTTP_METHODS
+        .iter()
+        .position(|known| *known == method)
+        .map(|index| HttpAtom {
+            name: std::str::from_utf8(HTTP_METHODS[index]).expect("ASCII method"),
+            index,
+        });
     spaces(line, &mut pos);
     let uri_start = pos;
     while pos < line.len() && !space(line[pos]) {
         pos += 1;
     }
     if pos == uri_start {
-        return None;
+        return -1;
     }
-    let uri = parse_uri(&line[uri_start..pos]);
+    let uri = &line[uri_start..pos];
     spaces(line, &mut pos);
     if pos == line.len() {
-        return Some(HttpPacket::Request {
-            method,
-            known_method,
-            uri,
-            major: 0,
-            minor: 9,
-        });
+        state.http_headers = true;
+        return pcb.http_request(meth.as_ref(), method, &http_parse_uri(uri), 0, 9);
     }
     if line.len() - pos < 8 || !line[pos..].starts_with(b"HTTP/") {
-        return None;
+        return -1;
     }
     pos += 5;
-    let major = number(line, &mut pos)?;
+    let Some(major) = number(line, &mut pos) else {
+        return -1;
+    };
     if line.get(pos) != Some(&b'.') {
-        return None;
+        return -1;
     }
     pos += 1;
-    let minor = number(line, &mut pos)?;
-    Some(HttpPacket::Request {
-        method,
-        known_method,
-        uri,
-        major,
-        minor,
-    })
+    let Some(minor) = number(line, &mut pos) else {
+        return -1;
+    };
+    state.http_headers = true;
+    pcb.http_request(meth.as_ref(), method, &http_parse_uri(uri), major, minor)
 }
 
-fn parse_header(line: &[u8]) -> Option<HttpPacket> {
+/// `HTTP_MAX_NAME_LEN`.
+const HTTP_MAX_NAME_LEN: usize = 50;
+
+fn parse_header(line: &[u8], state: &mut PacketState, pcb: &mut impl PacketCallbacks) -> i32 {
     if line.is_empty() {
-        return Some(HttpPacket::Eoh);
+        // End of headers: reset the state for the next request.
+        state.http_headers = false;
+        return pcb.http_eoh();
     }
     let mut pos = 0;
-    let mut canonical = Vec::new();
+    let mut name_buf = [0_u8; HTTP_MAX_NAME_LEN];
     let mut upper = true;
     while pos < line.len() && !special(line[pos]) {
-        if canonical.len() < 50 {
+        if pos < HTTP_MAX_NAME_LEN {
             let c = line[pos];
-            let c = if upper {
+            name_buf[pos] = if upper {
                 upper = false;
                 c.to_ascii_uppercase()
             } else if c.is_ascii_uppercase() {
@@ -565,67 +569,72 @@ fn parse_header(line: &[u8]) -> Option<HttpPacket> {
                 }
                 c
             };
-            canonical.push(c);
         }
         pos += 1;
     }
     if line.get(pos) != Some(&b':') {
-        return None;
+        return -1;
     }
-    let original_name = line[..pos].to_vec();
-    let name = if pos > 50 {
-        original_name.clone()
+    let name_len = pos;
+    let (name_str, name) = if name_len <= HTTP_MAX_NAME_LEN {
+        let canonical = &name_buf[..name_len];
+        let name = HTTP_HEADERS
+            .iter()
+            .position(|known| known.as_bytes() == canonical)
+            .map(|index| HttpAtom {
+                name: HTTP_HEADERS[index],
+                index,
+            });
+        (canonical, name)
     } else {
-        canonical
+        // The original name, without case adjustments.
+        (&line[..name_len], None)
     };
-    let (index, known_name) = HTTP_HEADERS
-        .iter()
-        .enumerate()
-        .find(|(_, s)| s.as_bytes() == name.as_slice())
-        .map_or((0, None), |(i, s)| (i + 1, Some(*s)));
     pos += 1;
     spaces(line, &mut pos);
-    Some(HttpPacket::Header {
-        index,
-        known_name,
-        name,
-        original_name,
-        value: line[pos..].to_vec(),
-    })
+    pcb.http_header(name.as_ref(), name_str, &line[..name_len], &line[pos..])
 }
 
 // Port of erts/emulator/beam/packet_parser.c:512 (http_parse_uri), OTP-29.1.1.
-fn parse_uri(uri: &[u8]) -> HttpUri {
+fn http_parse_uri(uri: &[u8]) -> PacketHttpUri<'_> {
+    let only = |ty, s1| PacketHttpUri {
+        ty,
+        s1,
+        s2: &[],
+        port: 0,
+    };
     if uri == b"*" {
-        return HttpUri::Star;
+        return only(UriType::Star, &[]);
     }
     if uri.len() <= 1 || uri[0] == b'/' {
-        return HttpUri::AbsPath(uri.to_vec());
+        return only(UriType::AbsPath, uri);
     }
     if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case(b"http://") {
-        return absolute_uri("http", &uri[7..]);
+        return http_parse_absolute_uri(UriType::Http, &uri[7..]);
     }
     if uri.len() >= 8 && uri[..8].eq_ignore_ascii_case(b"https://") {
-        return absolute_uri("https", &uri[8..]);
+        return http_parse_absolute_uri(UriType::Https, &uri[8..]);
     }
     if let Some(colon) = uri.iter().position(|b| *b == b':') {
-        HttpUri::Scheme {
-            scheme: uri[..colon].to_vec(),
-            rest: uri[colon + 1..].to_vec(),
+        PacketHttpUri {
+            ty: UriType::Scheme,
+            s1: &uri[..colon],
+            s2: &uri[colon + 1..],
+            port: 0,
         }
     } else {
-        HttpUri::String(uri.to_vec())
+        only(UriType::String, uri)
     }
 }
 
 // Port of erts/emulator/beam/packet_parser.c:478 (http_parse_absoluteURI), OTP-29.1.1.
-fn absolute_uri(scheme: &'static str, uri: &[u8]) -> HttpUri {
+fn http_parse_absolute_uri(ty: UriType, uri: &[u8]) -> PacketHttpUri<'_> {
     let host_end = uri.iter().position(|b| *b == b'/').unwrap_or(uri.len());
     let authority = &uri[..host_end];
-    let path = if host_end == uri.len() {
-        b"/".to_vec()
+    let path: &[u8] = if host_end == uri.len() {
+        b"/"
     } else {
-        uri[host_end..].to_vec()
+        &uri[host_end..]
     };
     let mut host_end = authority.len();
     let mut port = None;
@@ -646,11 +655,11 @@ fn absolute_uri(scheme: &'static str, uri: &[u8]) -> HttpUri {
             port = parse_port(&authority[colon + 1..]);
         }
     }
-    HttpUri::Absolute {
-        scheme,
-        host: authority[..host_end].to_vec(),
-        port,
-        path,
+    PacketHttpUri {
+        ty,
+        s1: &authority[..host_end],
+        s2: path,
+        port: port.unwrap_or(0),
     }
 }
 

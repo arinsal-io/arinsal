@@ -553,7 +553,7 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(bool, bool)
         node_type::MONITOR_PORT => {
             let port = mon.view().other();
             if port.is_port() {
-                crate::port::demonitor_port(me, port, mon);
+                crate::port::demonitor_port(p, port, mon);
             }
         }
         node_type::MONITOR_DIST_PORT => drop(mon),
@@ -649,18 +649,27 @@ fn group_leader_2(p: &mut crate::CP<'_>, leader: Term, target: Term) -> Term {
         if dep.is_this() {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
-        use crate::dist::{DistSendResult, DsigPrepare};
-        let prepared = crate::dist::dsig_prepare(p, &dep, true, true);
-        match prepared {
-            DsigPrepare::NotAlive | DsigPrepare::NotConnected => {}
-            DsigPrepare::Connected { connection_id, .. } => {
-                if let DistSendResult::Yield =
-                    crate::dist::dsig_send_group_leader(p, &dep, connection_id, leader, target)
-                {
+        use crate::dist::{DsigPrep, DsigSendRes, DspLock, ErtsDSigSendContext};
+        let mut ctx = ErtsDSigSendContext::default();
+        let (code, _) = crate::dist::erts_dsig_prepare(
+            &mut ctx,
+            &dep,
+            Some(&mut *p),
+            DspLock::NoLock,
+            false,
+            true,
+            true,
+        );
+        match code {
+            DsigPrep::NotAlive | DsigPrep::NotConnected => {}
+            DsigPrep::Pending | DsigPrep::Connected => {
+                // erts_dsig_send_group_leader: {DOP_GROUP_LEADER, Leader, Remote}.
+                ctx.set_ctl(7, &[leader, target]);
+                if crate::dist::dsig_send_ctl(&mut ctx, Some(&mut *p)) == DsigSendRes::Yield {
                     return erts_bif_prep_yield_return(p, Term::atom(atoms::TRUE));
                 }
             }
-            DsigPrepare::WouldSuspend => unreachable!("group_leader allows suspension"),
+            DsigPrep::WouldSuspend => unreachable!("group_leader allows suspension"),
         }
         return Term::atom(atoms::TRUE);
     }
@@ -901,8 +910,16 @@ pub(crate) extern "C" fn send_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64)
 fn erl_send(c_p: *mut ProcessHeader, reg: *mut u64) -> u64 {
     let [to, msg] = crate::bif_table::bif_args::<2>(reg);
     let mut refp = Term::NIL;
-    let mut ctxp = None;
-    let result = do_send(c_p, to, msg, SendOptions::default(), &mut refp, &mut ctxp);
+    let mut ctxp = Term::NIL;
+    let result = do_send(
+        c_p,
+        to,
+        msg,
+        msg,
+        SendOptions::default(),
+        &mut refp,
+        &mut ctxp,
+    );
     let p = &mut crate::CP::bif_p(c_p);
     if result >= 0 {
         return send_return(p, msg).word();
@@ -918,12 +935,7 @@ fn erl_send(c_p: *mut ProcessHeader, reg: *mut u64) -> u64 {
         SEND_SYSTEM_LIMIT => bif_system_limit(c_p),
         SEND_USER_ERROR => bif_error(c_p, arinsal_term::exc::EXC_ERROR),
         SEND_INTERNAL_ERROR => bif_error(c_p, arinsal_term::exc::EXC_INTERNAL_ERROR),
-        SEND_YIELD_CONTINUE => send_yield_continue(
-            p,
-            ctxp.expect("SEND_YIELD_CONTINUE carries its dist context"),
-            msg,
-        )
-        .word(),
+        SEND_YIELD_CONTINUE => send_yield_continue(p, ctxp).word(),
         _ => unreachable!("invalid send result code {result}"),
     }
 }
@@ -933,17 +945,10 @@ fn erl_send(c_p: *mut ProcessHeader, reg: *mut u64) -> u64 {
 // Port of erts/emulator/beam/bif.c (erl_send, send_3: SEND_YIELD_CONTINUE), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn send_yield_continue(
-    p: &mut crate::CP<'_>,
-    mut ctx: crate::dist::DsigSendContext,
-    return_term: Term,
-) -> Term {
+fn send_yield_continue(p: &mut crate::CP<'_>, ctx: Term) -> Term {
     // Port of erts/emulator/beam/bif.c:2789,2898 (BUMP_ALL_REDS), OTP-29.1.1.
     bump_all_reds(p);
-    p.set_gc_enabled(false);
-    ctx.set_return_term(return_term);
-    let state = crate::dist::erts_dsend_export_trap_context(p, ctx);
-    erts_bif_prep_trap_ret(p, crate::bif_traps::dsend_continue_export(), &[state])
+    erts_bif_prep_trap_ret(p, crate::bif_traps::dsend_continue_export(), &[ctx])
 }
 
 /// `erts_internal:dsend_continue_trap/1`, the hidden trap export a fragmented distributed send
@@ -957,45 +962,40 @@ pub(crate) extern "C" fn dsend_continue_trap_1(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [context] = bif_args::<1>(reg);
-    let Some(sender) = p.process().self_pid() else {
-        return bif_badarg(c_p);
-    };
     let outcome = context
-        .with_magic_payload_mut::<crate::bif_traps::TrapContext<crate::dist::DsigSendContext>, _>(
+        .with_magic_payload_mut::<crate::bif_traps::TrapContext<crate::dist::ErtsDSigSendContext>, _>(
             |ctx| {
                 let ctx = &mut ctx.0;
-                let result = crate::dist::dsend_continue(p, ctx, sender);
-                Some((result, ctx.return_term()))
+                let result = crate::dist::dsend_continue(p, ctx);
+                (result, ctx.return_term, ctx.no_suspend)
             },
-        )
-        .flatten();
-    let Some((result, return_term)) = outcome else {
+        );
+    let Some((result, return_term, no_suspend)) = outcome else {
         p.set_gc_enabled(true);
         return bif_badarg(c_p);
     };
     match result {
-        crate::dist::DsendContinue::Done => {
+        crate::dist::DsigSendRes::Ok => {
             p.set_gc_enabled(true);
             return_term.word()
         }
-        crate::dist::DsendContinue::Yield { no_suspend: true } => {
+        crate::dist::DsigSendRes::Yield if no_suspend => {
             p.set_gc_enabled(true);
             Term::atom(atoms::NOSUSPEND).word()
         }
-        crate::dist::DsendContinue::Yield { no_suspend: false } => {
+        crate::dist::DsigSendRes::Yield => {
             // ERTS_BIF_YIELD_RETURN(BIF_P, ctx->return_term).
             p.set_gc_enabled(true);
             erts_bif_prep_yield_return(p, return_term).word()
         }
-        crate::dist::DsendContinue::TooLarge => {
+        crate::dist::DsigSendRes::TooLarge => {
             // ERTS_DSIG_SEND_TOO_LRG: erts_set_gc_state(BIF_P, 1); BIF_ERROR(SYSTEM_LIMIT).
             p.set_gc_enabled(true);
             bif_system_limit(c_p)
         }
-        crate::dist::DsendContinue::Continue => {
+        crate::dist::DsigSendRes::Continue => {
             // Port of erts/emulator/beam/bif.c:2830 (BUMP_ALL_REDS), OTP-29.1.1.
             bump_all_reds(p);
-            p.set_gc_enabled(false);
             bif_trap_export(p, crate::bif_traps::dsend_continue_export(), &[context])
         }
     }
@@ -1063,9 +1063,10 @@ fn do_send(
     header: *mut ProcessHeader,
     to: Term,
     msg: Term,
+    return_term: Term,
     opts: SendOptions,
     refp: &mut Term,
-    ctxp: &mut Option<crate::dist::DsigSendContext>,
+    ctxp: &mut Term,
 ) -> isize {
     use crate::{node_tables, register::RegId, trace};
 
@@ -1112,7 +1113,7 @@ fn do_send(
             discard_old_incarnation(p.process(), sender, to, msg);
             return 0;
         }
-        return remote_send(p, &dep, to, to, msg, opts, ctxp);
+        return remote_send(p, &dep, to, to, msg, return_term, opts, ctxp);
     }
 
     // Both registered-name forms use erts_whereis_name_to_id. A local tuple records its
@@ -1142,7 +1143,7 @@ fn do_send(
             let dep = node_tables::find_dist_entry(node);
             if !dep.as_ref().is_some_and(node_tables::DistEntryRef::is_this) {
                 let dep = dep.unwrap_or_else(|| node_tables::find_or_insert_dist_entry(node));
-                return remote_send(p, &dep, Term::atom(name), to, msg, opts, ctxp);
+                return remote_send(p, &dep, Term::atom(name), to, msg, return_term, opts, ctxp);
             }
             if trace::is_c_p_traced_fl(p.process(), trace::SEND) {
                 trace::trace_send(p.as_ptr(), to, msg);
@@ -1293,62 +1294,57 @@ fn remote_send(
     remote: Term,
     full_to: Term,
     msg: Term,
+    return_term: Term,
     opts: SendOptions,
-    ctxp: &mut Option<crate::dist::DsigSendContext>,
+    ctxp: &mut Term,
 ) -> isize {
-    use crate::dist::{DistSendResult, DsigPrepare, dsig_prepare, erts_dsig_send_msg};
-    let result = (|| {
-        let (connection_id, dflags) = match dsig_prepare(p, dep, !opts.noconnect, !opts.nosuspend) {
-            DsigPrepare::Connected {
-                connection_id,
-                connected,
-                dflags,
-                ..
-            } => {
-                if connected
-                    && dflags & crate::node_tables::DFLAG_ALIAS == 0
-                    && remote.classify() == TermKind::Ref
-                {
-                    return DistSendResult::Queued;
-                }
-                (connection_id, dflags)
-            }
-            DsigPrepare::NotAlive | DsigPrepare::NotConnected => {
-                return DistSendResult::NotConnected;
-            }
-            DsigPrepare::WouldSuspend => return DistSendResult::WouldSuspend,
-        };
-        erts_dsig_send_msg(
-            p,
-            dep,
-            connection_id,
-            dflags,
-            remote,
-            full_to,
-            msg,
-            !opts.nosuspend,
-            opts.priority,
-        )
-    })();
-    match result {
-        DistSendResult::Queued => {
-            if crate::trace::is_c_p_traced_fl(p.process(), crate::trace::SEND) {
-                crate::trace::trace_send(p.as_ptr(), full_to, msg);
-            }
-            if crate::trace::saves_calls(p.process().psd()) {
-                crate::trace::save_call(p, crate::trace::SavedCall::Send);
-            }
+    use crate::dist::{DsigPrep, DsigSendRes, DspLock, ErtsDSigSendContext};
+    let mut ctx = ErtsDSigSendContext::default();
+    let (code, _) = crate::dist::erts_dsig_prepare(
+        &mut ctx,
+        dep,
+        Some(&mut *p),
+        DspLock::NoLock,
+        opts.nosuspend,
+        false,
+        !opts.noconnect,
+    );
+    ctx.return_term = return_term;
+    let res = match code {
+        DsigPrep::NotAlive | DsigPrep::NotConnected => SEND_NOCONNECT,
+        DsigPrep::WouldSuspend => SEND_YIELD,
+        // The receiver does not support alias, so the alias is obviously not present at the
+        // receiver: drop it.
+        DsigPrep::Connected
+            if ctx.dflags & crate::node_tables::DFLAG_ALIAS == 0
+                && remote.classify() == TermKind::Ref =>
+        {
             0
         }
-        DistSendResult::Continue(send_ctx) => {
-            *ctxp = Some(send_ctx);
-            SEND_YIELD_CONTINUE
+        DsigPrep::Connected | DsigPrep::Pending => {
+            // The reductions have been bumped on the process by erts_dsig_send_msg.
+            match crate::dist::erts_dsig_send_msg(&mut ctx, p, remote, full_to, msg, opts.priority)
+            {
+                DsigSendRes::Yield => SEND_YIELD_RETURN,
+                DsigSendRes::Continue => {
+                    p.set_gc_enabled(false);
+                    *ctxp = crate::dist::erts_dsend_export_trap_context(p, &mut ctx);
+                    SEND_YIELD_CONTINUE
+                }
+                DsigSendRes::TooLarge => SEND_SYSTEM_LIMIT,
+                DsigSendRes::Ok => 0,
+            }
         }
-        DistSendResult::Yield => SEND_YIELD_RETURN,
-        DistSendResult::NotConnected => SEND_NOCONNECT,
-        DistSendResult::WouldSuspend => SEND_YIELD,
-        DistSendResult::TooLarge => SEND_SYSTEM_LIMIT,
+    };
+    if res >= 0 {
+        if crate::trace::is_c_p_traced_fl(p.process(), crate::trace::SEND) {
+            crate::trace::trace_send(p.as_ptr(), full_to, msg);
+        }
+        if crate::trace::saves_calls(p.process().psd()) {
+            crate::trace::save_call(p, crate::trace::SavedCall::Send);
+        }
     }
+    res
 }
 
 // Port of erts/emulator/beam/bif.c (do_send, old-incarnation logging), OTP-29.1.1.
@@ -1360,11 +1356,11 @@ fn discard_old_incarnation(process: &Process, sender: Pid, to: Term, msg: Term) 
         | arinsal_term::Identity::Port { creation, .. } => creation,
     };
     let mut text = b"Discarding message ".to_vec();
-    arinsal_term::printf_term::erts_printf_t(&mut text, msg, i32::MAX);
+    arinsal_arith::printf_term::erts_printf_t(&mut text, msg, i32::MAX);
     text.extend_from_slice(b" from ");
-    arinsal_term::printf_term::erts_printf_t(&mut text, sender.to_term().unwrap(), i32::MAX);
+    arinsal_arith::printf_term::erts_printf_t(&mut text, sender.to_term().unwrap(), i32::MAX);
     text.extend_from_slice(b" to ");
-    arinsal_term::printf_term::erts_printf_t(&mut text, to, i32::MAX);
+    arinsal_arith::printf_term::erts_printf_t(&mut text, to, i32::MAX);
     text.extend_from_slice(
         format!(
             " in an old incarnation ({creation}) of this node ({})\n",
@@ -1373,7 +1369,6 @@ fn discard_old_incarnation(process: &Process, sender: Pid, to: Term, msg: Term) 
         .as_bytes(),
     );
     crate::utils::send_error_to_logger_str(
-        sender,
         process.heap.abi.group_leader,
         &String::from_utf8_lossy(&text),
     );
@@ -1389,8 +1384,8 @@ pub(crate) extern "C" fn send_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64)
     };
     let ok = Term::atom(atoms::OK);
     let mut refp = Term::NIL;
-    let mut ctxp = None;
-    let code = do_send(c_p, to, msg, opts, &mut refp, &mut ctxp);
+    let mut ctxp = Term::NIL;
+    let code = do_send(c_p, to, msg, ok, opts, &mut refp, &mut ctxp);
     let p = &mut crate::CP::bif_p(c_p);
     if code >= 0 {
         return send_return(p, ok).word();
@@ -1411,12 +1406,7 @@ pub(crate) extern "C" fn send_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64)
         SEND_SYSTEM_LIMIT => bif_system_limit(c_p),
         SEND_USER_ERROR => bif_error(c_p, arinsal_term::exc::EXC_ERROR),
         SEND_INTERNAL_ERROR => bif_error(c_p, arinsal_term::exc::EXC_INTERNAL_ERROR),
-        SEND_YIELD_CONTINUE => send_yield_continue(
-            p,
-            ctxp.expect("SEND_YIELD_CONTINUE carries its dist context"),
-            ok,
-        )
-        .word(),
+        SEND_YIELD_CONTINUE => send_yield_continue(p, ctxp).word(),
         _ => unreachable!("invalid send result code {code}"),
     }
 }
@@ -1574,7 +1564,7 @@ fn link_opt(p: &mut crate::CP<'_>, other: Term, opts: Term) -> Term {
         if !send {
             return ok;
         }
-        let linked = live && crate::port::link(other, me);
+        let linked = live && crate::port::link(p, other, me);
         if !linked {
             // ERTS_PORT_OP_BADARG: erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc,
             // NIL). `sender` is NULL (no MAYBE_SELF_SIGS); `from` is the port, which hashes
@@ -1847,23 +1837,7 @@ fn send_exit_signal_bif(
         return ok;
     }
     match external(id, true, false) {
-        External::Remote(node) => {
-            use crate::dist::DistSendResult;
-            let result = crate::dist::exit2_remote(p, &node, id, reason, prio);
-            let value = Term::atom(atoms::TRUE);
-            match result {
-                DistSendResult::Queued | DistSendResult::NotConnected => value,
-                DistSendResult::Yield => erts_bif_prep_yield_return(p, value),
-                DistSendResult::Continue(ctx) => send_yield_continue(p, ctx, value),
-                DistSendResult::TooLarge => {
-                    p.set_gc_enabled(true);
-                    erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT)
-                }
-                DistSendResult::WouldSuspend => {
-                    erts_bif_prep_error(p, arinsal_term::exc::EXC_INTERNAL_ERROR)
-                }
-            }
-        }
+        External::Remote(node) => crate::dist::exit2_remote(p, &node, id, reason, prio),
         External::ThisNode => ok,
         // is_external_port: an old incarnation of this node is `true`, another node `badarg`.
         External::No => match external(id, false, true) {

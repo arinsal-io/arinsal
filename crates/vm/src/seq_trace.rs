@@ -268,14 +268,8 @@ pub(crate) fn clear_all(esdp: &crate::ErtsSchedulerData) {
 /// `LOCAL_HEAP_SIZE` of `seq_trace_output_generic`.
 const LOCAL_HEAP_SIZE: usize = 64;
 
-/// `seq_trace_output(token, msg, type, receiver, process)`: when the token asks for events of
-/// `kind`, the system sequential tracer gets
-/// `{seq_trace, Label, {Type, {Lastcnt, Serial}, Sender, Receiver, Msg} [, Timestamp]}`.
-///
-/// The two tuples are built in a temporary heap on the stack that refers to `msg` and the token
-/// in place, never on the process heap: the receive event is emitted inside remove_message,
-/// after a test_heap reserved space. The tracer module copies what it sends.
-// Port of erts/emulator/beam/erl_trace.c (seq_trace_output_generic), OTP-29.1.1.
+/// `seq_trace_output(token, msg, type, receiver, process)`: an event of `process`.
+// Port of erts/emulator/beam/erl_trace.c (seq_trace_output), OTP-29.1.1.
 pub(crate) fn seq_trace_output(
     token: Term,
     msg: Term,
@@ -283,11 +277,45 @@ pub(crate) fn seq_trace_output(
     receiver: Term,
     process: &Process,
 ) {
+    seq_trace_output_generic(token, msg, kind, receiver, Some(process), Term::NIL);
+}
+
+/// `seq_trace_output_exit(token, msg, type, receiver, exitfrom)`: the event of an exit signal
+/// from `exitfrom`, whose message is `{'EXIT', ExitFrom, Reason}`.
+// Port of erts/emulator/beam/erl_trace.c (seq_trace_output_exit), OTP-29.1.1.
+pub(crate) fn seq_trace_output_exit(
+    token: Term,
+    msg: Term,
+    kind: u64,
+    receiver: Term,
+    exitfrom: Term,
+) {
+    seq_trace_output_generic(token, msg, kind, receiver, None, exitfrom);
+}
+
+/// When the token asks for events of `kind`, the system sequential tracer gets
+/// `{seq_trace, Label, {Type, {Lastcnt, Serial}, Sender, Receiver, Msg} [, Timestamp]}`.
+///
+/// The tuples are built in a temporary heap on the stack that refers to `msg` and the token
+/// in place, never on the process heap: the receive event is emitted inside remove_message,
+/// after a test_heap reserved space. The tracer module copies what it sends.
+// Port of erts/emulator/beam/erl_trace.c (seq_trace_output_generic), OTP-29.1.1.
+fn seq_trace_output_generic(
+    token: Term,
+    msg: Term,
+    kind: u64,
+    receiver: Term,
+    process: Option<&Process>,
+    exitfrom: Term,
+) {
     let seq_tracer = crate::erl_trace::erts_get_system_seq_tracer();
     if token == Term::NIL
-        || process.erts_trace_flags() & crate::F_SENSITIVE != 0
+        || process.is_some_and(|p| p.erts_trace_flags() & crate::F_SENSITIVE != 0)
         || seq_tracer == Term::NIL
-        || !wants_seq_trace(seq_tracer, process.pid().into())
+        || !wants_seq_trace(
+            seq_tracer,
+            process.map_or(Term::atom(atoms::UNDEFINED), |p| p.pid().into()),
+        )
     {
         return;
     }
@@ -305,6 +333,12 @@ pub(crate) fn seq_trace_output(
     let mut factory = TemporaryHeapFactory::tmp_init(&mut local_heap, ErtsAlcType::TMP);
     let mut hp = TermBuilder::new(&mut factory);
     let lastcnt_serial = hp.tuple2(t_elem(token, T_LASTCNT), t_elem(token, T_SERIAL));
+    let msg = if exitfrom == Term::NIL {
+        msg
+    } else {
+        hp.tuple(&[Term::atom(atoms::EXIT_2), exitfrom, msg])
+            .expect("a 3-tuple fits the local heap")
+    };
     let mess = hp
         .tuple(&[
             type_atom,

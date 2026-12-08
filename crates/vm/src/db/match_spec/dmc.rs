@@ -154,7 +154,7 @@ fn replace_first(text: &[u8], pattern: &[u8], with: &[u8]) -> Vec<u8> {
 fn term_message(prefix: &str, term: Term, suffix: &str) -> Vec<u8> {
     let mut text = prefix.as_bytes().to_vec();
     // `%T` without precision: the default print budget; the buffer only truncates.
-    arinsal_term::printf_term::erts_printf_t(&mut text, term, -1);
+    arinsal_arith::printf_term::erts_printf_t(&mut text, term, -1);
     text.extend_from_slice(suffix.as_bytes());
     text.truncate(DMC_ERR_STR_LEN - 1);
     text

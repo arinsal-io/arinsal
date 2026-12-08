@@ -896,17 +896,19 @@ fn parse_decompressed_literals(beam: &mut BeamFile, data: &[u8]) -> Result<(), R
         let (term_size, body) = erts_decode_ext_size(ext_data).ok_or(ReadError("size"))?;
         if term_size > 0 {
             let mut factory = arinsal_term::HeapFragsFactory::new_literal_fragment(term_size);
-            let value = erts_decode_ext(&mut HeapReservation::new(&mut factory, term_size), body)
-                .ok_or(ReadError("literal"))?;
+            let (value, _) =
+                erts_decode_ext(&mut HeapReservation::new(&mut factory, term_size), body, 0)
+                    .ok_or(ReadError("literal"))?;
             beam.set_static_literal(i, factory.close(), value);
         } else {
             // erts_decode_ext may return global literals (export funs, the empty tuple), which
             // belong to everyone and are not copied into a fragment.
             let mut factory = arinsal_term::DummyHeapFactory;
             let null = std::ptr::null_mut();
-            let value = erts_decode_ext(
+            let (value, _) = erts_decode_ext(
                 &mut HeapReservation::static_init(&mut factory, null, null),
                 body,
+                0,
             )
             .ok_or(ReadError("literal"))?;
             beam.set_static_literal(i, arinsal_term::LiteralFragments::NULL, value);

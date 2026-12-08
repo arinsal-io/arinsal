@@ -398,6 +398,24 @@ pub fn tuple4_at(hp: *mut u64, a: Term, b: Term, c: Term, d: Term) -> Term {
     Term::from_ptr(hp, 2)
 }
 
+/// `TUPLEn(hp, ...)` of any arity on caller-owned words (such as `ctx->ctl_heap` of a
+/// distribution send context): the arity header, then the elements.
+// Port of erts/emulator/beam/erl_term.h (`TUPLE2` .. `TUPLE8`), OTP-29.1.1.
+pub fn tuple_in(hp: &mut [u64], elements: &[Term]) -> Term {
+    assert!(hp.len() > elements.len(), "TUPLEn overruns its words");
+    hp[0] = ((elements.len() as u64) << 6) | ARITY;
+    for (slot, element) in hp[1..].iter_mut().zip(elements) {
+        *slot = element.bits();
+    }
+    make_tuple(hp)
+}
+
+/// `make_tuple(hp)`: the tuple a [`tuple_in`] built in `hp`.
+// Port of erts/emulator/beam/erl_term.h (make_tuple), OTP-29.1.1.
+pub fn make_tuple(hp: &[u64]) -> Term {
+    Term::from_ptr(hp.as_ptr().cast_mut(), 2)
+}
+
 /// `MAP1(hp, key, value)` with its two-word key tuple after the flatmap.
 // Port of erts/emulator/beam/erl_term.h (MAP1), OTP-29.1.1.
 #[inline(always)]

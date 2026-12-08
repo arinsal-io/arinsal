@@ -42,7 +42,7 @@ fn info_fields(result: CallResult) -> (i64, i64) {
 
 #[test]
 fn get_is_lock_free_under_concurrent_put() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     let key = Term::small(9001).unwrap();
@@ -85,7 +85,7 @@ fn get_is_lock_free_under_concurrent_put() {
 
 #[test]
 fn erase_keeps_old_value_alive_for_readers() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     let key = Term::small(41).unwrap();
@@ -118,7 +118,7 @@ fn erase_keeps_old_value_alive_for_readers() {
 /// until it is gone (erts_block_release_literal_area, dirty_nif_SUITE:literal_area).
 #[test]
 fn a_blocker_holds_the_release_of_the_active_area() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     let mut heap = VecHeap::new();
@@ -156,7 +156,7 @@ fn a_blocker_holds_the_release_of_the_active_area() {
 
 #[test]
 fn counters_are_per_scheduler_and_resume_at_the_waiting_scheduler() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new_with_schedulers(2);
     store.retire_module_area(VecHeap::new().move_literals(std::iter::empty()));
     similar_asserts::assert_eq!(
@@ -178,7 +178,7 @@ fn counters_are_per_scheduler_and_resume_at_the_waiting_scheduler() {
 
 #[test]
 fn queued_area_is_published_while_an_old_blocker_waits() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     store.retire_module_area(VecHeap::new().move_literals(std::iter::empty()));
     similar_asserts::assert_eq!(
@@ -210,7 +210,7 @@ fn queued_area_is_published_while_an_old_blocker_waits() {
 
 #[test]
 fn info_matches_erl() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
     let store = Store::new();
     let mut updater = Updater::new(&store);
@@ -237,7 +237,7 @@ fn info_matches_erl() {
 
 #[test]
 fn get_default_vs_erl() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
     let store = Store::new();
     let key = Term::small(93).unwrap();
@@ -256,7 +256,7 @@ fn get_default_vs_erl() {
 
 #[test]
 fn put_same_value_is_noop_like_erl() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let reference = RefErl::start().expect("OTP 29.1.1 erl is required");
     let store = Store::new();
     let mut updater = Updater::new(&store);
@@ -285,7 +285,7 @@ fn put_same_value_is_noop_like_erl() {
 
 #[test]
 fn release_get_10k_entries_reports_ns_per_op() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     for index in 0..10_000 {
@@ -312,7 +312,7 @@ fn release_get_10k_entries_reports_ns_per_op() {
 
 #[test]
 fn the_collector_activates_queued_areas_in_order_and_releases_on_the_next_switch() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     let key = Term::small(2).unwrap();
@@ -365,7 +365,7 @@ fn the_collector_activates_queued_areas_in_order_and_releases_on_the_next_switch
 
 #[test]
 fn immediate_values_need_no_collection() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     let key = Term::small(1).unwrap();
@@ -378,7 +378,7 @@ fn immediate_values_need_no_collection() {
 
 #[test]
 fn retired_storage_drops_after_the_switch_and_thread_progress() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     let key = Term::small(1).unwrap();

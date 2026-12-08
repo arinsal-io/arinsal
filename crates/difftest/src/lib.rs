@@ -2,8 +2,9 @@
 
 #![deny(unsafe_code)]
 
+// The erts functions the unit-tested code reaches are the VM's.
 #[cfg(test)]
-use arinsal_term_test_symbols as _;
+use arinsal_vm as _;
 
 pub use arinsal_test_child as child;
 mod codec;

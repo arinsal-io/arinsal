@@ -1043,7 +1043,7 @@ pub(crate) fn retain_exports() {
 #[unsafe(no_mangle)]
 pub extern "C" fn arinsal_nif_format_term(t: Term, precision: c_int) -> *mut c_char {
     let mut bytes = Vec::new();
-    arinsal_term::printf_term::erts_printf_t(&mut bytes, t, precision);
+    arinsal_arith::printf_term::erts_printf_t(&mut bytes, t, precision);
     std::ffi::CString::new(bytes).map_or(ptr::null_mut(), std::ffi::CString::into_raw)
 }
 /// Release a `%T` formatted string returned to the C shim.

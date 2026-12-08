@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn freed_operations_are_reused_in_free_list_order() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let mut alloc = BeamOpAllocator::default();
         let first = alloc.new_op();
         let second = alloc.new_op();
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn a_block_holds_32_operations() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let mut alloc = BeamOpAllocator::default();
         let ids: Vec<OpId> = (0..33).map(|_| alloc.new_op()).collect();
         assert_eq!(ids.len(), 33);
@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     fn arguments_beyond_the_default_buffer_are_kept_apart() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let mut alloc = BeamOpAllocator::default();
         let id = alloc.new_op();
         let op = alloc.op_mut(id);
@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn the_byte_reader_equals_the_decoded_instruction_stream() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let Ok(output) = std::process::Command::new("erl")
             .args([
                 "-noshell",

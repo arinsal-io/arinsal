@@ -38,7 +38,7 @@ the sole observable handle, matching the compiler's private append contract.
 
 ## Validation and performance
 
-`cargo test -p arinsal_bits` compares 100,000 deterministic pseudo-random
+`cargo test -p arinsal_vm --test bits` compares 100,000 deterministic pseudo-random
 constructions and 100,000 matches to OTP, plus widths 1..128, endianness,
 floats, UTF, bignums, binary slices, and error cases.
 

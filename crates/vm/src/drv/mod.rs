@@ -38,7 +38,6 @@ pub mod sched_stat;
 mod select;
 mod task;
 mod timer;
-pub mod utils;
 
 pub(crate) use asyncq::erts_async_max_threads;
 pub use asyncq::{

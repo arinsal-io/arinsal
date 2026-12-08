@@ -545,10 +545,10 @@ pub(super) fn db_print_hash(out: &mut Vec<u8>, show: bool, tb: &TableReadGuard<'
                 }
                 if compressed {
                     out.extend_from_slice(b"key=");
-                    arinsal_term::printf_term::erts_printf_t(out, node.key(keypos), -1);
+                    arinsal_arith::printf_term::erts_printf_t(out, node.key(keypos), -1);
                 } else {
                     let obj = crate::db::raw::hash_table::uncompressed_dbterm_tuple(node);
-                    arinsal_term::printf_term::erts_printf_t(out, obj, -1);
+                    arinsal_arith::printf_term::erts_printf_t(out, obj, -1);
                 }
                 list = node.prefix.next.as_deref();
                 if list.is_some() {

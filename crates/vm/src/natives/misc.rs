@@ -209,6 +209,13 @@ pub(crate) fn profile_runnable_procs() -> bool {
     PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_RUNNABLE_PROCS != 0
 }
 
+/// Whether `exclusive` is set (`erts_system_profile_flags.exclusive`): the process making an
+/// immediate port call is profiled inactive around it.
+// Port of erts/emulator/beam/erl_process.h (`ErtsSystemProfileFlags.exclusive`), OTP-29.1.1.
+pub(crate) fn profile_exclusive() -> bool {
+    PROFILE_FLAGS.load(Ordering::Relaxed) & PROFILE_EXCLUSIVE != 0
+}
+
 /// Emit the runnable-process profile event of process `id` to the system profiler, from any
 /// thread: the message is built in a heap fragment of its own, never on the process' heap.
 /// `current` and `i` are `p->current` and `p->i` read without the main lock; `delay` keeps the

@@ -243,6 +243,88 @@ fn misc_bifs_system_profile_emits_runnable_port_events_match_erts() {
 }
 
 #[test]
+fn misc_bifs_system_profile_options_and_badarg_match_erts() {
+    let _guard = PROFILE_TEST_LOCK.lock().unwrap();
+    compare_peer(
+        r#"-module(misc_bifs_profile_opts). -export([run/0]).
+        run() ->
+            Self = self(),
+            Dead = spawn(fun() -> ok end),
+            Ref = monitor(process, Dead),
+            receive {'DOWN', Ref, _, _, _} -> ok end,
+            Try = fun(P, L) ->
+                      try erlang:system_profile(P, L) catch C:R -> {C, R} end
+                  end,
+            Bad = [Try(Self, [bogus]), Try(Self, exclusive), Try(Self, [exclusive | tail]),
+                   Try(Dead, [exclusive]), Try(make_ref(), [exclusive]),
+                   Try(Self, [1]), Try(undefined, bogus)],
+            A = erlang:system_profile(Self, [exclusive]),
+            B = erlang:system_profile(Self, [runnable_procs, exclusive, monotonic_timestamp]),
+            C = erlang:system_profile(Self, [scheduler, runnable_ports, exclusive,
+                                            runnable_procs, strict_monotonic_timestamp]),
+            Get = erlang:system_profile(),
+            D = erlang:system_profile(Self, []),
+            E = erlang:system_profile(undefined, [exclusive]),
+            flush(),
+            N = fun({P, L}) when P =:= Self -> {self, L}; (X) -> X end,
+            {Bad, [N(X) || X <- [A, B, C, Get, D, E, erlang:system_profile()]]}.
+        flush() -> receive {profile, _, _, _, _} -> flush();
+                           {profile, _, _, _, _, _} -> flush() after 0 -> ok end."#,
+        "misc_bifs_profile_opts",
+        "run",
+    );
+}
+
+#[test]
+fn misc_bifs_system_profile_exclusive_port_calls_match_erts() {
+    let _guard = PROFILE_TEST_LOCK.lock().unwrap();
+    compare_peer(
+        r#"-module(misc_bifs_profile_excl). -export([run/0]).
+        run() ->
+            [once(Opts) || Opts <- [[runnable_procs, exclusive],
+                                    [runnable_procs, runnable_ports, exclusive],
+                                    [runnable_procs],
+                                    [exclusive]]].
+        once(Opts) ->
+            Self = self(),
+            Port = open_port({spawn, "sleep 5"}, [binary]),
+            W = spawn(fun() -> receive go -> ok end,
+                               true = port_command(Port, <<"x">>),
+                               true = erlang:port_command(Port, [<<"y">>], [nosuspend]),
+                               {id, _} = erlang:port_info(Port, id),
+                               true = erlang:port_connect(Port, self()),
+                               true = link(Port),
+                               true = unlink(Port),
+                               Self ! done,
+                               receive stop -> ok end,
+                               port_close(Port),
+                               Self ! closed,
+                               receive stop -> ok end end),
+            true = erlang:port_connect(Port, W),
+            true = unlink(Port),
+            timer:sleep(20),
+            _ = erlang:system_profile(Self, Opts),
+            W ! go,
+            receive done -> ok end,
+            W ! stop,
+            receive closed -> ok end,
+            timer:sleep(20),
+            _ = erlang:system_profile(undefined, []),
+            Events = drain(W, Port, []),
+            W ! stop,
+            Events.
+        drain(W, P, Acc) ->
+            receive {profile, X, S, Where, _} when X =:= W; X =:= P ->
+                        Who = if X =:= W -> proc; true -> port end,
+                        drain(W, P, [{Who, S, Where} | Acc])
+            after 100 -> lists:reverse(Acc)
+            end."#,
+        "misc_bifs_profile_excl",
+        "run",
+    );
+}
+
+#[test]
 fn misc_bifs_string_list_to_float_prefix_and_errors_match_erts() {
     compare(
         r#"-module(misc_bifs_float). -export([run/0]).
@@ -404,6 +486,34 @@ fn misc_bifs_decode_packet_errors_options_and_more_match_erts() {
              t(fun() -> erlang:decode_packet(4, <<7:4, 0:4, 0:24, 3:8, "abc">>, []) end)].
         t(F) -> try F() catch C:R -> {C, R} end."#,
         "misc_bifs_packet_err",
+        "run",
+    );
+}
+
+/// `http_bld_string`: an `http_bin` string inside the packet is a sub binary of the argument;
+/// a canonicalized header name or the `"/"` of an absolute URI without a path is a new binary.
+#[test]
+fn misc_bifs_decode_packet_http_bin_strings_reference_the_argument() {
+    compare(
+        r#"-module(misc_bifs_packet_http_ref). -export([run/0]).
+        run() ->
+            Pad = binary:copy(<<"v">>, 100),
+            Req = <<"FOO http://Host:8080 HTTP/1.1\r\n", Pad/binary>>,
+            {ok, {http_request, M, {absoluteURI, http, H, Port, P}, V}, _} =
+                erlang:decode_packet(http_bin, Req, []),
+            Hdr = <<"x-custom-hEADER: ", Pad/binary, "\r\n\r\n">>,
+            {ok, {http_header, 0, N, On, Val}, _} = erlang:decode_packet(httph_bin, Hdr, []),
+            Long = <<(binary:copy(<<"y">>, 60))/binary, ": ", Pad/binary, "\r\n\r\n">>,
+            {ok, {http_header, 0, LN, _, _}, _} = erlang:decode_packet(httph_bin, Long, []),
+            Bad = <<"bad line without colon", Pad/binary, "\r\n\r\n">>,
+            {ok, {http_error, E}, _} = erlang:decode_packet(httph_bin, Bad, []),
+            Rs = fun binary:referenced_byte_size/1,
+            {M, H, Port, P, V, N, On, byte_size(Val),
+             [Rs(X) || X <- [M, H, P, N, On, Val, LN, E]],
+             erlang:decode_packet(http, <<"GET /x?y HTTP/1.0\r\n">>, []),
+             erlang:decode_packet(httph, <<"Content-Length: 5\r\n\r\n">>, []),
+             erlang:decode_packet(http, <<"HTTP/1.1 200 OK\r\n">>, [])}."#,
+        "misc_bifs_packet_http_ref",
         "run",
     );
 }

@@ -12,13 +12,13 @@ workspace = true
 [dependencies]
 arinsal_nif.workspace = true
 arinsal_term.workspace = true
-arinsal_etf.workspace = true
-nix = { version = "0.29.0", features = ["fs"] }
+arinsal_drv.workspace = true
 libc = "0.2.175"
-rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [dev-dependencies]
+arinsal_etf.workspace = true
 arinsal_difftest.workspace = true
 arinsal_vm = { path = "../vm" }
+rustix = { version = "1.1.5", features = ["process"] }
 similar-asserts = "2"
 tempfile = "3.27.0"

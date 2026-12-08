@@ -73,19 +73,28 @@ fn essio_sendfile_start(
     if st.sendfile_handle().is_some() {
         return esock_make_error_invalid(env, A::state);
     }
-    // `enif_dynamic_resource_call(env, prim_file, efile, fRef, &dc_dup)`: the
-    // prim_file_nif dup dyncall.
-    let Some(file) = arinsal_nif_file::handle_fd(f_ref) else {
+    // Get a dup:ed file handle from prim_file_nif through a NIF dyncall.
+    let mut dc_dup = arinsal_nif_file::PrimFileNifDyncallDup {
+        op: arinsal_nif_file::PRIM_FILE_NIF_DYNCALL_DUP,
+        result: libc::EINVAL, // should not be needed
+        handle: -1,
+    };
+    // Request the handle
+    if raw::enif_dynamic_resource_call_dup(
+        env,
+        atom(A::prim_file),
+        atom(A::efile),
+        f_ref,
+        &mut dc_dup,
+    ) != 0
+    {
         let reason = mk_tuple(env, &[atom(A::invalid), atom(A::efile)]);
         return essio_sendfile_error(env, h, st, sock_ref, reason);
-    };
-    let dup = raw::dup(file);
-    if dup < 0 {
-        let err = io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EINVAL);
-        return essio_sendfile_errno(env, h, st, sock_ref, err);
     }
+    if dc_dup.result != 0 {
+        return essio_sendfile_errno(env, h, st, sock_ref, dc_dup.result);
+    }
+    let dup = dc_dup.handle;
     st.set_sendfile_handle(Some(dup));
     let counters = st.sendfile_counters();
     counters.tries += 1;

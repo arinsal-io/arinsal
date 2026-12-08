@@ -1,119 +1,115 @@
 //! Port of erts/emulator/beam/erl_bif_binary.c (BMData, ACTrie, ACNode, create_bmdata,
-//! create_acdata, ac_add_one_pattern, ac_compute_failure_functions), OTP-29.1.1.
+//! create_acdata, ac_add_one_pattern, ac_compute_failure_functions, and the
+//! `ERTS_MAGIC_BIN_DATA` reads of `ctx->pat_bin` and `ctx_bin`), OTP-29.1.1.
 
-use super::{ALPHABET_SIZE, suffixes, with_binary_input};
-use arinsal_term::{MAGIC_BIN_DATA_OFFSET, MagicBin, MagicRef, Term, TermError};
+use super::{ALPHABET_SIZE, BinaryFindContext, compute_badshifts, compute_goodshifts};
+use arinsal_term::{MAGIC_BIN_DATA_OFFSET, MagicBin, MagicPayload, MagicRef, Term};
 use std::mem::size_of;
-use std::ptr::NonNull;
 
-/// BMData: the needle and shift tables follow this header in the magic binary.
+/// BMData: the needle and the shift tables follow this header in the magic binary.
 #[repr(C)]
 pub(super) struct BoyerMoore {
+    /// `x`.
     needle: usize,
-    pub(super) width: usize,
+    /// `len`.
+    pub(super) len: usize,
+    /// `badshift`.
     bad_shift: usize,
+    /// `goodshift`.
     good_shift: usize,
 }
 
 arinsal_term::magic_payload!(BoyerMoore => cleanup_my_data_bm);
 
 impl BoyerMoore {
-    /// Allocate the aligned needle and, for longer needles, both shift tables.
+    /// `create_bmdata`: `BM_SIZE_SINGLE()` or `BM_SIZE_MULTI(len)` bytes, the needle copied,
+    /// then `compute_badshifts` and `compute_goodshifts` for a needle longer than one byte.
     // Port of erts/emulator/beam/erl_bif_binary.c (create_bmdata), OTP-29.1.1.
-    pub(super) fn create(pattern: &[u8]) -> Result<MagicBin, TermError> {
-        let width = pattern.len();
-        if width == 0 {
-            return Err(TermError::BadArg);
-        }
-        let needle_bytes = width
-            .checked_next_multiple_of(8)
-            .ok_or(TermError::SystemLimit)?;
-        let shifts = if width > 1 { width + ALPHABET_SIZE } else { 0 };
-        let trailing = shifts
-            .checked_mul(size_of::<usize>())
-            .and_then(|bytes| bytes.checked_add(needle_bytes))
-            .ok_or(TermError::SystemLimit)?;
-        let (bin, head, needle) = allocate(
+    pub(super) fn create(x: &[u8]) -> MagicBin {
+        let len = x.len();
+        let needle_bytes = len.next_multiple_of(8);
+        let shifts = if len > 1 { len + ALPHABET_SIZE } else { 0 };
+        let (bin, head, data) = allocate(
             Self {
                 needle: 0,
-                width,
+                len,
                 bad_shift: 0,
                 good_shift: 0,
             },
-            trailing,
-        )?;
-        // SAFETY: allocation is still private. The needle and shift tables are disjoint,
-        // correctly aligned ranges in its tail. The header's pointers are set before publish.
-        unsafe {
-            needle.copy_from_nonoverlapping(pattern.as_ptr(), width);
-            (*head).needle = needle as usize;
-            if width > 1 {
-                let good = needle.add(needle_bytes).cast::<usize>();
-                let bad = good.add(width);
+            needle_bytes + shifts * size_of::<isize>(),
+        );
+        // SAFETY: the allocation is still private. The needle and the shift tables are
+        // disjoint, aligned ranges in its tail; the header's pointers are set before publish.
+        let (needle, tables) = unsafe {
+            data.copy_from_nonoverlapping(x.as_ptr(), len);
+            (*head).needle = data as usize;
+            if len > 1 {
+                let good = data.add(needle_bytes).cast::<isize>();
+                let bad = good.add(len);
                 (*head).good_shift = good as usize;
                 (*head).bad_shift = bad as usize;
-                for i in 0..ALPHABET_SIZE {
-                    bad.add(i).write(width);
-                }
-                let bad = std::slice::from_raw_parts_mut(bad, ALPHABET_SIZE);
-                for (i, &byte) in pattern[..width - 1].iter().enumerate() {
-                    bad[byte as usize] = width - i - 1;
-                }
-                let suffixes = suffixes(pattern)?;
-                for i in 0..width {
-                    good.add(i).write(width);
-                }
-                let good = std::slice::from_raw_parts_mut(good, width);
-                let mut j = 0;
-                for i in (-1_isize..width as isize).rev() {
-                    if i == -1 || suffixes[i as usize] == i + 1 {
-                        while j < width as isize - 1 - i {
-                            if good[j as usize] == width {
-                                good[j as usize] = (width as isize - 1 - i) as usize;
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                for i in 0..width - 1 {
-                    good[width - 1 - suffixes[i] as usize] = width - 1 - i;
-                }
+                (
+                    std::slice::from_raw_parts(data, len),
+                    Some((
+                        std::slice::from_raw_parts_mut(good, len),
+                        std::slice::from_raw_parts_mut(bad, ALPHABET_SIZE),
+                    )),
+                )
+            } else {
+                (std::slice::from_raw_parts(data, len), None)
             }
+        };
+        if let Some((goodshift, badshift)) = tables {
+            compute_badshifts(needle, badshift);
+            compute_goodshifts(needle, goodshift);
         }
-        Ok(bin)
+        bin
     }
 
-    pub(super) fn pattern_byte(&self, index: usize) -> u8 {
-        // SAFETY: the live magic binary owns the needle; the search indexes it below width.
-        unsafe { *(self.needle as *const u8).add(index) }
-    }
-
-    pub(super) fn good_shift(&self, index: usize) -> usize {
-        // SAFETY: the multi-byte search indexes the inline good-shift table below width.
-        unsafe { *(self.good_shift as *const usize).add(index) }
-    }
-
-    pub(super) fn bad_shift(&self, index: usize) -> usize {
-        // SAFETY: the multi-byte search indexes the inline bad-shift table by a byte.
-        unsafe { *(self.bad_shift as *const usize).add(index) }
+    /// `bmd->x`, `bmd->goodshift` and `bmd->badshift` (both empty for a one-byte needle,
+    /// which the search never shifts by).
+    #[inline(always)]
+    pub(super) fn tables(&self) -> (&[u8], &[isize], &[isize]) {
+        let (good, bad, shifts) = if self.len > 1 {
+            (self.good_shift, self.bad_shift, self.len)
+        } else {
+            let dangling = std::ptr::NonNull::<isize>::dangling().as_ptr() as usize;
+            (dangling, dangling, 0)
+        };
+        // SAFETY: the live magic binary owns the needle and, for a longer needle, both tables,
+        // which `create` filled before publishing it; an empty table has a dangling address.
+        unsafe {
+            (
+                std::slice::from_raw_parts(self.needle as *const u8, self.len),
+                std::slice::from_raw_parts(good as *const isize, shifts),
+                std::slice::from_raw_parts(bad as *const isize, shifts.min(1) * ALPHABET_SIZE),
+            )
+        }
     }
 }
 
-/// ACTrie: nodes follow the header in the same magic binary, with edges between them.
+/// ACTrie: the nodes follow the header in the same magic binary, with edges between them.
 #[repr(C)]
 pub(super) struct AhoCorasick {
+    /// `counter`.
     counter: u32,
-    root: Option<NodePtr>,
+    /// `root`.
+    root: NodePtr,
 }
 
 arinsal_term::magic_payload!(AhoCorasick => cleanup_my_data_ac);
 
+/// ACNode.
 #[repr(C)]
 struct Node {
+    /// `d`.
     depth: u32,
+    /// `final`.
     final_pattern: i32,
-    failure: Option<NodePtr>,
-    edges: [Option<NodePtr>; ALPHABET_SIZE],
+    /// `h`, null until `ac_compute_failure_functions`.
+    failure: NodePtr,
+    /// `g`.
+    edges: [NodePtr; ALPHABET_SIZE],
 }
 
 const _: () = {
@@ -122,149 +118,160 @@ const _: () = {
     assert!(size_of::<Node>() == 2064);
 };
 
-impl Node {
-    fn new(depth: u32, failure: Option<NodePtr>) -> Self {
-        Self {
-            depth,
-            final_pattern: 0,
-            failure,
-            edges: [None; ALPHABET_SIZE],
-        }
-    }
-}
-
-/// An ACNode pointer into a live compiled pattern.
+/// An `ACNode *` into a live compiled pattern; 0 is `NULL`.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct NodePtr(NonNull<Node>);
-
-// SAFETY: the compiler alone writes the nodes, before publishing the magic binary.
-unsafe impl Send for NodePtr {}
-// SAFETY: all searches read the immutable nodes protected by the owning magic binary.
-unsafe impl Sync for NodePtr {}
+pub(super) struct NodePtr(usize);
 
 impl NodePtr {
-    fn node(&self) -> &Node {
-        // SAFETY: a search holds the pattern binary live while following these links.
-        unsafe { self.0.as_ref() }
+    /// `NULL`.
+    pub(super) const NULL: Self = Self(0);
+
+    #[inline(always)]
+    fn node(self) -> &'static Node {
+        debug_assert!(self != Self::NULL);
+        // SAFETY: a non-null node pointer is only read while a search holds the pattern binary
+        // live (`ctx->pat_bin`); the compiler alone wrote the nodes, before publishing it.
+        unsafe { &*(self.0 as *const Node) }
     }
 
+    /// `q->d`.
+    #[inline(always)]
     pub(super) fn depth(self) -> usize {
         self.node().depth as usize
     }
 
+    /// `q->final`.
+    #[inline(always)]
     pub(super) fn final_pattern(self) -> i32 {
         self.node().final_pattern
     }
 
-    pub(super) fn edge(self, byte: u8) -> Option<Self> {
-        self.node().edges[byte as usize]
+    /// `q->g[c]`, `None` for `NULL`.
+    #[inline(always)]
+    pub(super) fn edge(self, c: u8) -> Option<Self> {
+        let g = self.node().edges[c as usize];
+        (g != Self::NULL).then_some(g)
     }
 
+    /// `q->h`.
+    #[inline(always)]
     pub(super) fn failure(self) -> Self {
-        self.node().failure.expect("compiled AC failure link")
+        self.node().failure
     }
 }
 
 impl AhoCorasick {
-    /// Construct the trie in the magic binary, then build failure links breadth first.
-    // Port of erts/emulator/beam/erl_bif_binary.c (create_acdata, ac_add_one_pattern,
-    // ac_compute_failure_functions), OTP-29.1.1.
-    pub(super) fn create(
-        characters: usize,
-        patterns: impl Iterator<Item = Term>,
-    ) -> Result<MagicBin, TermError> {
-        let trailing = characters
-            .checked_add(1)
-            .and_then(|nodes| nodes.checked_mul(size_of::<Node>()))
-            .ok_or(TermError::SystemLimit)?;
-        let (bin, head, nodes) = allocate(
+    /// `create_acdata(&my, characters, &qbuff, &bin)`, `ac_add_one_pattern` for each binary of
+    /// `patterns`, then `ac_compute_failure_functions`.
+    // Port of erts/emulator/beam/erl_bif_binary.c (do_binary_match_compile, create_acdata,
+    // ac_add_one_pattern, ac_compute_failure_functions), OTP-29.1.1.
+    pub(super) fn create(characters: usize, patterns: Term) -> MagicBin {
+        let (bin, act, nodes) = allocate(
             Self {
                 counter: 0,
-                root: None,
+                root: NodePtr::NULL,
             },
-            trailing,
-        )?;
-        let mut queue = Vec::new();
-        queue
-            .try_reserve_exact(characters)
-            .map_err(|_| TermError::SystemLimit)?;
-        // SAFETY: this binary is private until compilation ends. The root and each new
-        // node occupy a distinct aligned slot, and there is at most one new node per
-        // input byte. Every edge and failure pointer targets an initialized node.
+            (characters + 1) * size_of::<Node>(),
+        );
+        let mut qbuff = Vec::with_capacity(characters);
+        // SAFETY: this binary is private until compilation ends. The root and each new node
+        // (at most one per input byte) occupy distinct aligned slots of its tail, written
+        // before any edge or failure pointer names them.
         unsafe {
             let nodes = nodes.cast::<Node>();
-            nodes.write(Node::new(0, None));
-            let root = NodePtr(NonNull::new_unchecked(nodes));
-            (*head).root = Some(root);
+            nodes.write(Node {
+                depth: 0,
+                final_pattern: 0,
+                failure: NodePtr::NULL,
+                edges: [NodePtr::NULL; ALPHABET_SIZE],
+            });
+            let root = NodePtr(nodes as usize);
+            (*act).root = root;
             let mut next = nodes.add(1);
-            for pattern in patterns {
-                with_binary_input(pattern, |bytes| {
-                    (*head).counter += 1;
-                    let mut node = nodes;
-                    for (i, &byte) in bytes.iter().enumerate() {
-                        let edge = &mut (*node).edges[byte as usize];
-                        if let Some(child) = *edge {
-                            node = child.0.as_ptr();
+            // ac_add_one_pattern
+            let mut t = patterns;
+            while let Ok(cell) = arinsal_term::raw::Cons::try_from(t) {
+                let (b, tail) = cell.pair();
+                t = tail;
+                arinsal_term::erl_bits::with_aligned_bytes(b, |x| {
+                    // Always increase the counter, even for a duplicate.
+                    (*act).counter += 1;
+                    let n = (*act).counter;
+                    let mut acn = nodes;
+                    for (i, &c) in x.iter().enumerate() {
+                        let g = (*acn).edges[c as usize];
+                        if g != NodePtr::NULL {
+                            acn = g.0 as *mut Node;
                         } else {
-                            next.write(Node::new((i + 1) as u32, Some(root)));
-                            *edge = Some(NodePtr(NonNull::new_unchecked(next)));
-                            node = next;
+                            next.write(Node {
+                                depth: (i + 1) as u32,
+                                final_pattern: 0,
+                                failure: root,
+                                edges: [NodePtr::NULL; ALPHABET_SIZE],
+                            });
+                            (*acn).edges[c as usize] = NodePtr(next as usize);
+                            acn = next;
                             next = next.add(1);
                         }
                     }
-                    if (*node).final_pattern == 0 {
-                        (*node).final_pattern = (*head).counter as i32;
+                    if (*acn).final_pattern == 0 {
+                        (*acn).final_pattern = n as i32;
                     }
-                    Ok(())
-                })?;
+                })
+                .expect("ASSERT(bytes)");
             }
-            queue.extend((*nodes).edges.iter().flatten().copied());
-            let mut read = 0;
-            while read < queue.len() {
-                let parent = queue[read].0.as_ptr();
-                read += 1;
+            // ac_compute_failure_functions
+            for i in 0..ALPHABET_SIZE {
+                let g = (*nodes).edges[i];
+                if g != NodePtr::NULL {
+                    (*(g.0 as *mut Node)).failure = root;
+                    qbuff.push(g);
+                }
+            }
+            let mut qh = 0;
+            while qh < qbuff.len() {
+                let parent = qbuff[qh].0 as *const Node;
+                qh += 1;
                 for i in 0..ALPHABET_SIZE {
-                    let Some(child) = (*parent).edges[i] else {
+                    let child = (*parent).edges[i];
+                    if child == NodePtr::NULL {
                         continue;
-                    };
-                    queue.push(child);
-                    let child = child.0.as_ptr();
-                    let mut failure = (*parent).failure;
-                    while let Some(node) = failure {
-                        if (*node.0.as_ptr()).edges[i].is_some() {
-                            break;
-                        }
-                        failure = (*node.0.as_ptr()).failure;
                     }
-                    if let Some(node) = failure {
-                        let target = (*node.0.as_ptr()).edges[i].expect("failure transition");
-                        (*child).failure = Some(target);
-                        if (*child).final_pattern == 0 && (*target.0.as_ptr()).final_pattern != 0 {
+                    qbuff.push(child);
+                    let child = child.0 as *mut Node;
+                    let mut r = (*parent).failure;
+                    while r != NodePtr::NULL && (*(r.0 as *const Node)).edges[i] == NodePtr::NULL {
+                        r = (*(r.0 as *const Node)).failure;
+                    }
+                    if r == NodePtr::NULL {
+                        let g = (*nodes).edges[i];
+                        (*child).failure = if g == NodePtr::NULL { root } else { g };
+                    } else {
+                        (*child).failure = (*(r.0 as *const Node)).edges[i];
+                        if (*child).final_pattern == 0
+                            && (*((*child).failure.0 as *const Node)).final_pattern != 0
+                        {
                             (*child).final_pattern = -1;
                         }
-                    } else {
-                        (*child).failure = Some((*nodes).edges[i].unwrap_or(root));
                     }
                 }
             }
-            (*nodes).failure = Some(root);
+            (*nodes).failure = root;
         }
-        Ok(bin)
+        bin
     }
 
+    /// `act->root`.
     pub(super) fn root(&self) -> NodePtr {
-        self.root.expect("compiled AC root")
+        self.root
     }
 }
 
-fn allocate<T: arinsal_term::MagicPayload>(
-    header: T,
-    trailing: usize,
-) -> Result<(MagicBin, *mut T, *mut u8), TermError> {
-    let orig_size = (MAGIC_BIN_DATA_OFFSET + size_of::<T>())
-        .checked_add(trailing)
-        .ok_or(TermError::SystemLimit)?;
+/// `erts_create_magic_binary(datasize, destructor)` and `init_my_allocator`: the header `T`
+/// at `ERTS_MAGIC_BIN_DATA`, then `trailing` bytes for `my_alloc`.
+fn allocate<T: MagicPayload>(header: T, trailing: usize) -> (MagicBin, *mut T, *mut u8) {
+    let orig_size = MAGIC_BIN_DATA_OFFSET + size_of::<T>() + trailing;
     let bin = MagicBin::with_uninit_trailing_and_refn(
         header,
         trailing,
@@ -276,13 +283,93 @@ fn allocate<T: arinsal_term::MagicPayload>(
     // SAFETY: both headers are naturally 8-byte aligned and end at the start of the
     // trailing region. The caller has sole access until it publishes the binary.
     let head = unsafe { data.cast::<T>().sub(1) };
-    Ok((bin, head, data))
+    (bin, head, data)
 }
 
-/// Borrow the compiled binary through a live BIF argument or a trap's register term.
+/// `erts_magic_ref2bin(term)` of an internal magic reference held in a live BIF argument or
+/// trap register.
 // Port of erts/emulator/beam/erl_bif_binary.c (maybe_binary_match_compile, binary_find_trap),
 // OTP-29.1.1.
 pub(super) fn magic_ref<'a>(term: Term) -> Option<&'a MagicRef> {
     // SAFETY: the BIF keeps the magic reference on its live process heap during the borrow.
     unsafe { term.magic_ref() }
+}
+
+/// `ERTS_MAGIC_BIN_DATA(ctx->pat_bin)`: the `BMData` or `ACTrie` of the pattern binary at
+/// address `pat_bin`, if it holds a `T`.
+///
+/// Contract: `pat_bin` is a live magic binary for the call: either the `{bm|ac, Ref}` argument
+/// or trap argument 3 holds it, or the BIF still holds the count `do_binary_match_compile`
+/// created.
+// Port of erts/emulator/beam/erl_binary.h (ERTS_MAGIC_BIN_DATA), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn pat_bin_data<'a, T: MagicPayload>(pat_bin: usize) -> Option<&'a T> {
+    // SAFETY: the contract above.
+    unsafe { &*(pat_bin as *const MagicRef) }.downcast_ref::<T>()
+}
+
+/// The count of a pattern binary `do_binary_match_compile` created, taken back from the
+/// `Binary *pat_bin` address the BIF held it as: for `erts_mk_magic_ref` in
+/// `bf_context_export` or for `erts_bin_free` in `binary_match`/`binary_split`.
+///
+/// Contract: `pat_bin` came from [`pat_bin_give`] of that binary in this BIF call and is taken
+/// back at most once.
+// Port of erts/emulator/beam/erl_bif_binary.c (bf_context_export, binary_match), OTP-29.1.1.
+pub(super) fn pat_bin_take(pat_bin: usize) -> MagicBin {
+    assert!(pat_bin != 0, "pat_bin != NULL");
+    // SAFETY: the contract above; the count moves back into exactly one owner.
+    unsafe { MagicBin::from_raw_held(pat_bin as *const MagicRef) }
+}
+
+/// `*binp = bin` of `do_binary_match_compile`: the creation count of a new pattern binary,
+/// held from here on as the bare `Binary *` address until [`pat_bin_take`].
+pub(super) fn pat_bin_give(bin: MagicBin) -> usize {
+    let pat_bin = MagicBin::as_ptr(&bin) as usize;
+    std::mem::forget(bin);
+    pat_bin
+}
+
+/// `ERTS_MAGIC_BIN_DATA(ctx_bin)` of the trap term `bf_context_export` made.
+///
+/// Contract: `trap_term` is the live magic reference of a `BinaryFindContext` in this
+/// process's registers or heap; the returned context is the only reference to it while used.
+// Port of erts/emulator/beam/erl_binary.h (ERTS_MAGIC_BIN_DATA), OTP-29.1.1.
+pub(super) fn bf_context_data<'a>(trap_term: Term) -> &'a mut BinaryFindContext {
+    let ctx = trap_term
+        .with_magic_payload_mut(|ctx: &mut BinaryFindContext| std::ptr::from_mut(ctx))
+        .expect("ERTS_MAGIC_BIN_DESTRUCTOR(ctx_bin) == bf_context_destructor");
+    // SAFETY: the contract above; the payload lives inline in the binary the term holds.
+    unsafe { &mut *ctx }
+}
+
+/// The `len` bytes at `bytes`: `ERTS_GET_BITSTRING`'s `base` plus a byte offset, read as erts
+/// reads `base[i]`.
+///
+/// Contract: the range lies inside the storage of a bitstring the running BIF holds as an
+/// argument (or keeps in a trap argument); the storage stays live and is not written by
+/// anyone else while the slice is used.
+// Port of erts/emulator/beam/erl_bits.h (ERTS_GET_BITSTRING: `base`), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn bitstring_bytes<'a>(bytes: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 {
+        return &[];
+    }
+    // SAFETY: the contract above.
+    unsafe { std::slice::from_raw_parts(bytes, len) }
+}
+
+/// The `len` bytes at `bytes` of a bitstring this BIF allocated (`erts_new_binary` /
+/// `erts_new_bitstring`'s `to_base`) or owns unshared (`binary_copy_trap`'s target).
+///
+/// Contract: the range lies inside the payload of a bitstring created by this BIF call or a
+/// previous call of its trap, not yet visible to any other process; nothing else reads or
+/// writes it while the slice is used.
+// Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring: `*data`), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn bitstring_bytes_mut<'a>(bytes: usize, len: usize) -> &'a mut [u8] {
+    if len == 0 {
+        return &mut [];
+    }
+    // SAFETY: the contract above.
+    unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, len) }
 }

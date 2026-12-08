@@ -898,6 +898,36 @@ unsafe extern "C" {
     ) -> c_int;
     #[link_name = "enif_send"]
     fn c_enif_send(env: *mut c_void, pid: *const Term, msg_env: *mut c_void, msg: Term) -> c_int;
+    #[link_name = "enif_dynamic_resource_call"]
+    fn c_enif_dynamic_resource_call(
+        env: *mut c_void,
+        module: Term,
+        name: Term,
+        rsrc: Term,
+        call_data: *mut c_void,
+    ) -> c_int;
+}
+
+/// `enif_dynamic_resource_call(env, prim_file, efile, f_ref, &dc_dup)` for the prim_file
+/// dup dyncall; non-zero when `f_ref` is no `prim_file:efile` resource.
+pub(crate) fn enif_dynamic_resource_call_dup(
+    env: *mut ErlNifEnv,
+    module: Term,
+    name: Term,
+    f_ref: Term,
+    dc_dup: &mut arinsal_nif_file::PrimFileNifDyncallDup,
+) -> c_int {
+    // SAFETY: the VM exports the OTP C ABI symbol; `dc_dup` is a live, exclusive
+    // `struct prim_file_nif_dyncall_dup` for the call.
+    unsafe {
+        c_enif_dynamic_resource_call(
+            env.cast(),
+            module,
+            name,
+            f_ref,
+            std::ptr::from_mut(dc_dup).cast(),
+        )
+    }
 }
 
 /// `enif_select_x(env, fd, mode, descP, pid, msg, NULL)`; `pid` `None` is `NULL`.

@@ -1,19 +1,16 @@
-//! The NIF ABI boundary of `prim_tty`: the argument vector, the `tty` resource payload,
-//! libc/ncurses calls and new binaries. Every raw access of the library is here.
+//! The raw side of the `prim_tty` NIF library: the `TTYResource` payload, the NIF ABI
+//! (argument vector, callback data, binaries, `enif_select`), the termcap library and the
+//! libc calls of prim_tty_nif.c. Every `unsafe` of the crate is here; the callers see a safe
+//! API.
 // Port of the C-ABI side of erts/emulator/nifs/common/prim_tty_nif.c, OTP-29.1.1.
 
+use std::cell::UnsafeCell;
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
-use std::io;
-use std::os::fd::RawFd;
-use std::ptr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
+use std::ops::{Deref, DerefMut};
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use arinsal_nif::{
-    ERL_NIF_IOQ_NORMAL, ErlNifEnv, ErlNifIOQueue, ErlNifIOVec, SysIOVec, enif_inspect_iovec,
-    enif_ioq_create, enif_ioq_deq, enif_ioq_destroy, enif_ioq_enqv, enif_ioq_peek,
-    enif_is_identical,
-};
+use arinsal_nif::{ErlNifBinary, ErlNifEnv, ErlNifIOVec, ErlNifMutex, SysIOVec};
 use arinsal_term::Term;
 
 unsafe extern "C" {
@@ -28,17 +25,18 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// Register or cancel a descriptor in the emulator's `enif_select_x` table.
+/// `enif_select(env, event, mode, obj, pid, ref)`.
 pub(crate) fn enif_select(
     env: *mut ErlNifEnv,
     event: c_int,
-    flags: c_int,
-    obj: *mut c_void,
+    mode: c_int,
+    obj: Tty,
     pid: *const Term,
     msg: Term,
 ) -> c_int {
-    // SAFETY: the VM exports the OTP C ABI symbol and the NIF API pointer arguments are live.
-    unsafe { c_enif_select(env.cast(), event, flags, obj, pid, msg) }
+    // SAFETY: the VM exports the OTP C ABI symbol; `obj` is a live `tty` resource and `pid`
+    // is null or a live `ErlNifPid`.
+    unsafe { c_enif_select(env.cast(), event, mode, obj.as_obj(), pid, msg) }
 }
 
 /// `enum TTYState`.
@@ -55,53 +53,110 @@ pub(crate) enum TtyState {
 // Port of erts/emulator/nifs/common/prim_tty_nif.c:98-118, OTP-29.1.1.
 #[repr(C)]
 pub(crate) struct TtyResource {
-    pub(crate) ofd: i32,
-    pub(crate) ifd: i32,
-    pub(crate) self_pid: Term,
+    /// stdout
+    pub(crate) ofd: c_int,
+    /// stdin
+    pub(crate) ifd: c_int,
+    pub(crate) self_: Term,
     pub(crate) reader: Term,
+    /// if the tty is initialized
     pub(crate) tty: TtyState,
     pub(crate) tty_smode: libc::termios,
     pub(crate) tty_rmode: libc::termios,
 }
 
-/// `saved_term`.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c:775, OTP-29.1.1.
-static SAVED_TERM: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+/// `TTYResource *tty`: a pointer to the payload of a live `tty` resource.
+#[derive(Clone, Copy)]
+pub(crate) struct Tty(NonNull<TtyResource>);
 
-/// `library_refc`.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c:883, OTP-29.1.1.
-pub(crate) static LIBRARY_REFC: AtomicIsize = AtomicIsize::new(0);
-
-/// `tputs_mutex`.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c:885, OTP-29.1.1.
-static TPUTS: Mutex<()> = Mutex::new(());
-
-#[link(name = "ncurses")]
-unsafe extern "C" {
-    #[link_name = "setupterm"]
-    fn c_setupterm(term: *const c_char, fd: c_int, err: *mut c_int) -> c_int;
-    fn tgetnum(cap: *const c_char) -> c_int;
-    fn tgetflag(cap: *const c_char) -> c_int;
-    fn tigetstr(cap: *const c_char) -> *mut c_char;
-    fn tparm(cap: *const c_char, ...) -> *mut c_char;
-    fn tputs(cap: *const c_char, affcnt: c_int, putc: extern "C" fn(c_int) -> c_int) -> c_int;
-    fn del_curterm(term: *mut c_void) -> c_int;
-    static mut cur_term: *mut c_void;
-    static boolnames: *const c_char;
-    static boolcodes: *const c_char;
-    static boolfnames: *const c_char;
-    static numnames: *const c_char;
-    static numcodes: *const c_char;
-    static numfnames: *const c_char;
-    static strnames: *const c_char;
-    static strcodes: *const c_char;
-    static strfnames: *const c_char;
+impl Tty {
+    fn as_obj(self) -> *mut c_void {
+        self.0.as_ptr().cast()
+    }
 }
 
-unsafe extern "C" {
-    fn wcwidth(wc: libc::wchar_t) -> c_int;
-    fn wcswidth(wcs: *const libc::wchar_t, n: libc::size_t) -> c_int;
-    fn isprint(c: c_int) -> c_int;
+impl Deref for Tty {
+    type Target = TtyResource;
+    fn deref(&self) -> &TtyResource {
+        // SAFETY: a `Tty` is made only from a `tty` resource payload written by
+        // `alloc_tty`; the resource is kept by the term the NIF got or by the callback's
+        // caller.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl DerefMut for Tty {
+    fn deref_mut(&mut self) -> &mut TtyResource {
+        // SAFETY: as for `deref`. erts writes the fields through the same unsynchronized
+        // pointer: `prim_tty` calls the NIFs on a handle from its owning process and its
+        // reader in turn, and the callbacks run after those processes are gone.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+/// `enif_alloc_resource(tty_rt, sizeof(TTYResource))` and `memset(tty, 0, sizeof(*tty))`.
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:990-992 (tty_create_nif), OTP-29.1.1.
+pub(crate) fn alloc_tty(tty_rt: *mut c_void) -> Tty {
+    let tty =
+        arinsal_nif::enif_alloc_resource(tty_rt, size_of::<TtyResource>()).cast::<TtyResource>();
+    let tty = NonNull::new(tty).expect("enif_alloc_resource");
+    assert!(tty.is_aligned());
+    // SAFETY: the resource has `size_of::<TtyResource>()` aligned, unused bytes at `tty`;
+    // an all-zero `TTYResource` is valid (`unavailable`, fd 0, zero termios, zero terms
+    // that `enif_set_pid_undefined` overwrites).
+    unsafe { tty.as_ptr().write_bytes(0, 1) };
+    Tty(tty)
+}
+
+/// `enif_get_resource(env, term, tty_rt, (void **)&tty)`.
+pub(crate) fn get_tty(env: *mut ErlNifEnv, term: Term, tty_rt: *mut c_void) -> Option<Tty> {
+    let mut obj = ptr::null_mut();
+    if arinsal_nif::enif_get_resource(env, term, tty_rt, &mut obj) == 0 {
+        return None;
+    }
+    NonNull::new(obj.cast()).map(Tty)
+}
+
+/// The `void *obj` of a `tty` resource callback.
+pub(crate) fn callback_tty(obj: *mut c_void) -> Tty {
+    Tty(NonNull::new(obj.cast()).expect("tty resource callback object"))
+}
+
+/// The `ErlNifPid *pid` of a down callback.
+pub(crate) fn callback_pid(pid: *mut c_void) -> Term {
+    // SAFETY: erts passes the `ErlNifPid *` of the monitored process, live for the call.
+    unsafe { *pid.cast::<Term>() }
+}
+
+/// `enif_make_resource(env, tty)`.
+pub(crate) fn make_resource(env: *mut ErlNifEnv, tty: Tty) -> Term {
+    arinsal_nif::enif_make_resource(env, tty.as_obj())
+}
+
+/// `enif_release_resource(tty)`.
+pub(crate) fn release_resource(tty: Tty) {
+    arinsal_nif::enif_release_resource(tty.as_obj())
+}
+
+/// `enif_monitor_process(env, tty, pid, NULL)`.
+pub(crate) fn monitor_process(env: *mut ErlNifEnv, tty: Tty, pid: &Term) -> c_int {
+    arinsal_nif::enif_monitor_process(env, tty.as_obj(), pid, ptr::null_mut())
+}
+
+/// A `static ERL_NIF_TERM atom_*` slot set in `init`.
+pub(crate) struct StaticTerm(AtomicU64);
+
+impl StaticTerm {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+    pub(crate) fn set(&self, term: Term) {
+        self.0.store(term.word(), Ordering::Relaxed)
+    }
+    pub(crate) fn get(&self) -> Term {
+        // SAFETY: the slot holds an atom, an immediate that needs no heap.
+        unsafe { Term::from_raw_bits(self.0.load(Ordering::Relaxed)) }
+    }
 }
 
 /// `argv[0..argc]` of a NIF call.
@@ -116,552 +171,402 @@ pub(crate) fn args<'a>(argc: c_int, argv: *const Term) -> &'a [Term] {
     unsafe { std::slice::from_raw_parts(argv, len) }
 }
 
-/// A new `tty` resource with `ifd`/`ofd`, as a term of `env`.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c:988-1071 (tty_create_nif), OTP-29.1.1.
-pub(crate) fn new_tty(env: *mut ErlNifEnv, kind: *mut c_void, ifd: i32, ofd: i32) -> Option<Term> {
-    let data = alloc_tty(kind)?;
-    let mut rmode = zero_termios();
-    // SAFETY: `rmode` is writable termios storage and `ofd` is an open descriptor.
-    let ready = unsafe { libc::tcgetattr(ofd, &mut rmode) } >= 0;
-    let mut self_pid = Term::NIL;
-    let mut reader = Term::NIL;
-    arinsal_nif::enif_set_pid_undefined(&mut self_pid);
-    arinsal_nif::enif_set_pid_undefined(&mut reader);
-    let payload = TtyResource {
-        ofd,
-        ifd,
-        self_pid,
-        reader,
-        tty: if ready {
-            TtyState::Disabled
-        } else {
-            TtyState::Unavailable
-        },
-        tty_smode: rmode,
-        tty_rmode: rmode,
-    };
-    // SAFETY: the resource has `size_of::<TtyResource>()` aligned, unused bytes at `data`.
-    unsafe { data.write(payload) };
-    let term = arinsal_nif::enif_make_resource(env, data.cast());
-    arinsal_nif::enif_release_resource(data.cast());
-    Some(term)
-}
-
-fn alloc_tty(kind: *mut c_void) -> Option<*mut TtyResource> {
-    let data =
-        arinsal_nif::enif_alloc_resource(kind, size_of::<TtyResource>()).cast::<TtyResource>();
-    if data.is_null() || !data.is_aligned() {
-        return None;
-    }
-    Some(data)
-}
-
-fn zero_termios() -> libc::termios {
-    // SAFETY: a zeroed termios is the memset(0) erts does before tcgetattr.
-    unsafe { std::mem::zeroed() }
-}
-
-/// The `tty` payload of `term`, when it is a resource of type `kind`.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c (enif_get_resource of tty_rt), OTP-29.1.1.
-pub(crate) fn tty<'a>(kind: *mut c_void, term: Term) -> Option<&'a TtyResource> {
-    let mut data = ptr::null_mut();
-    if arinsal_nif::enif_get_resource(ptr::null_mut(), term, kind, &mut data) == 0 {
-        return None;
-    }
-    // SAFETY: a resource of the `tty` type holds a `TtyResource` written by `new_tty`.
-    unsafe { data.cast::<TtyResource>().as_ref() }
-}
-
-/// Mutable `tty` payload of `term`.
-pub(crate) fn tty_mut<'a>(kind: *mut c_void, term: Term) -> Option<&'a mut TtyResource> {
-    let mut data = ptr::null_mut();
-    if arinsal_nif::enif_get_resource(ptr::null_mut(), term, kind, &mut data) == 0 {
-        return None;
-    }
-    // SAFETY: a resource of the `tty` type holds a `TtyResource` written by `new_tty`.
-    unsafe { data.cast::<TtyResource>().as_mut() }
-}
-
-/// Resource data pointer of `term` for `enif_select` / `enif_monitor_process`.
-pub(crate) fn tty_ptr(kind: *mut c_void, term: Term) -> Option<*mut TtyResource> {
-    let mut data = ptr::null_mut();
-    if arinsal_nif::enif_get_resource(ptr::null_mut(), term, kind, &mut data) == 0 {
-        return None;
-    }
-    Some(data.cast())
-}
-
-/// `tty_select_stop`: close a selected event that is not stdin.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c:1247-1253, OTP-29.1.1.
-pub(crate) extern "C" fn tty_select_stop(
-    _env: *mut ErlNifEnv,
-    _obj: *mut c_void,
-    event: c_int,
-    _is_direct_call: c_int,
-) {
-    if event != 0 {
-        // SAFETY: `event` is the fd `enif_select` registered; erts closes it when it is not 0.
-        unsafe {
-            libc::close(event);
-        }
-    }
-}
-
-/// `tty_monitor_down`.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c:1235-1245, OTP-29.1.1.
-pub(crate) extern "C" fn tty_monitor_down(
-    env: *mut ErlNifEnv,
-    obj: *mut c_void,
-    pid: *mut c_void,
-    _mon: *mut c_void,
-) {
-    if obj.is_null() {
-        return;
-    }
-    // SAFETY: the down callback receives the `TtyResource` written by `new_tty`.
-    let tty = unsafe { &mut *obj.cast::<TtyResource>() };
-    let pid = if pid.is_null() {
-        Term::NIL
-    } else {
-        // SAFETY: erts passes `ErlNifPid*` which is a live term through the callback.
-        unsafe { *pid.cast::<Term>() }
-    };
-    if pid == tty.self_pid {
-        // SAFETY: `ifd` is the input fd of this resource; `tty_rmode` came from tcgetattr.
-        unsafe {
-            libc::tcsetattr(tty.ifd, libc::TCSANOW, &tty.tty_rmode);
-        }
-    }
-    if pid == tty.reader {
-        enif_select(
-            env,
-            tty.ifd,
-            arinsal_nif::ERL_NIF_SELECT_STOP,
-            obj,
-            ptr::null(),
-            arinsal_nif::enif_make_atom(env, c"undefined".as_ptr()),
-        );
-    }
-}
-
-/// A new binary of `env` holding `bytes`.
-pub(crate) fn make_binary(env: *mut ErlNifEnv, bytes: &[u8]) -> Option<Term> {
-    let mut term = Term::NIL;
-    let data = arinsal_nif::enif_make_new_binary(env, bytes.len(), &mut term);
-    if data.is_null() {
-        return None;
-    }
-    // SAFETY: enif_make_new_binary returned `bytes.len()` writable bytes at `data`.
-    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
-    Some(term)
-}
-
 /// `*priv_data = value` in a load or upgrade callback.
 pub(crate) fn put_priv(priv_data: *mut *mut c_void, value: *mut c_void) {
-    if !priv_data.is_null() {
-        // SAFETY: the emulator passes a writable `void **priv_data` to the callback.
-        unsafe { priv_data.write(value) }
-    }
+    // SAFETY: the emulator passes a writable `void **priv_data` to the callback.
+    unsafe { priv_data.write(value) }
 }
 
 /// `*priv_data` in an upgrade callback.
 pub(crate) fn get_priv(priv_data: *mut *mut c_void) -> *mut c_void {
-    if priv_data.is_null() {
-        return ptr::null_mut();
-    }
     // SAFETY: the emulator passes a readable `void **priv_data` to the callback.
     unsafe { priv_data.read() }
 }
 
-/// Duplicate `fd` with `FD_CLOEXEC`.
-pub(crate) fn duplicate(fd: RawFd) -> io::Result<i32> {
-    // SAFETY: dup creates a fresh descriptor; mark it close-on-exec before it can
-    // be published to another thread or inherited by a concurrently spawned port.
-    let copy = unsafe {
-        let copy = libc::dup(fd);
-        if copy >= 0 && libc::fcntl(copy, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
-            let error = io::Error::last_os_error();
-            libc::close(copy);
-            return Err(error);
-        }
-        copy
-    };
-    if copy < 0 {
-        return Err(io::Error::last_os_error());
+/// The bytes of an inspected binary (`bin->data[0..bin->size]`).
+pub(crate) fn binary_bytes(bin: &ErlNifBinary) -> &[u8] {
+    if bin.size == 0 {
+        return &[];
     }
-    Ok(copy)
+    // SAFETY: an allocated or inspected ErlNifBinary has `size` readable bytes at `data`.
+    unsafe { std::slice::from_raw_parts(bin.data, bin.size) }
 }
 
-/// `isatty(fd)` as erts: true, false (ENOTTY/EINVAL), or ebadf.
-pub(crate) fn isatty(fd: i32) -> Result<bool, ()> {
-    // SAFETY: isatty only examines the descriptor.
-    if unsafe { libc::isatty(fd) } != 0 {
-        return Ok(true);
+/// A new binary of `env` holding `bytes`: `enif_make_new_binary` and `memcpy`.
+pub(crate) fn make_new_binary(env: *mut ErlNifEnv, bytes: &[u8]) -> Term {
+    let mut term = Term::NIL;
+    let data = arinsal_nif::enif_make_new_binary(env, bytes.len(), &mut term);
+    if !bytes.is_empty() {
+        // SAFETY: enif_make_new_binary returned `bytes.len()` writable bytes at `data`.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
     }
-    match io::Error::last_os_error().raw_os_error() {
-        Some(libc::EINVAL | libc::ENOTTY) => Ok(false),
-        _ => Err(()),
-    }
+    term
 }
 
-/// Last errno.
-pub(crate) fn last_errno() -> i32 {
-    io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EINVAL)
+/// `errno`.
+pub(crate) fn errno() -> c_int {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-/// Byte-wise compare of two termios values (`sys_memcmp` in tty_init_nif).
-pub(crate) fn termios_eq(a: &libc::termios, b: &libc::termios) -> bool {
-    // SAFETY: both values are fully initialized termios structs.
+/// `isatty(fd)`.
+pub(crate) fn isatty(fd: c_int) -> c_int {
+    // SAFETY: isatty only examines the descriptor number.
+    unsafe { libc::isatty(fd) }
+}
+
+/// `tcgetattr(fd, mode)`.
+pub(crate) fn tcgetattr(fd: c_int, mode: &mut libc::termios) -> c_int {
+    // SAFETY: `mode` is writable termios storage.
+    unsafe { libc::tcgetattr(fd, mode) }
+}
+
+/// `tcsetattr(fd, TCSANOW, mode)`.
+pub(crate) fn tcsetattr(fd: c_int, mode: &libc::termios) -> c_int {
+    // SAFETY: `mode` is an initialized termios.
+    unsafe { libc::tcsetattr(fd, libc::TCSANOW, mode) }
+}
+
+/// `sys_memcmp(a, b, sizeof(struct termios)) != 0`.
+pub(crate) fn termios_differ(a: &libc::termios, b: &libc::termios) -> bool {
+    // SAFETY: both are initialized termios values of the same size.
     unsafe {
-        std::slice::from_raw_parts(
-            std::ptr::from_ref(a).cast::<u8>(),
+        libc::memcmp(
+            ptr::from_ref(a).cast(),
+            ptr::from_ref(b).cast(),
             size_of::<libc::termios>(),
-        ) == std::slice::from_raw_parts(
-            std::ptr::from_ref(b).cast::<u8>(),
-            size_of::<libc::termios>(),
+        ) != 0
+    }
+}
+
+/// `ioctl(fd, TIOCGWINSZ, ws)`.
+pub(crate) fn ioctl_tiocgwinsz(fd: c_int, ws: &mut libc::winsize) -> c_int {
+    // SAFETY: TIOCGWINSZ writes one `struct winsize` to the provided storage.
+    unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, ptr::from_mut(ws)) }
+}
+
+/// `poll(fds, 1, 0)`.
+pub(crate) fn poll(fds: &mut libc::pollfd) -> c_int {
+    // SAFETY: `fds` is one initialized pollfd.
+    unsafe { libc::poll(fds, 1, 0) }
+}
+
+/// `read(fd, bin->data, bin->size)` into a binary from `enif_alloc_binary`.
+pub(crate) fn read(fd: c_int, bin: &mut ErlNifBinary) -> isize {
+    // SAFETY: a binary from enif_alloc_binary owns `size` writable bytes at `data`.
+    unsafe { libc::read(fd, bin.data.cast(), bin.size) }
+}
+
+/// `writev(fd, iov, iovcnt)`.
+pub(crate) fn writev(fd: c_int, iov: *const SysIOVec, iovcnt: c_int) -> isize {
+    const {
+        assert!(size_of::<SysIOVec>() == size_of::<libc::iovec>());
+        assert!(align_of::<SysIOVec>() == align_of::<libc::iovec>());
+    }
+    // SAFETY: `iov` holds `iovcnt` entries from enif_inspect_iovec or enif_ioq_peek, each
+    // pointing at readable bytes kept by the argument or the queue; SysIOVec is the iovec ABI.
+    unsafe { libc::writev(fd, iov.cast(), iovcnt) }
+}
+
+/// `iovec->iov`, `iovec->size`, `iovec->iovcnt` after `enif_inspect_iovec`.
+pub(crate) fn iovec_fields(iovec: *const ErlNifIOVec) -> (*mut SysIOVec, usize, c_int) {
+    // SAFETY: enif_inspect_iovec succeeded, so `iovec` points to the filled inline or
+    // environment vector.
+    unsafe { ((*iovec).iov, (*iovec).size, (*iovec).iovcnt) }
+}
+
+/// `close(fd)`.
+pub(crate) fn close(fd: c_int) -> c_int {
+    // SAFETY: `fd` is the event the resource selected on; erts closes it in the stop callback.
+    unsafe { libc::close(fd) }
+}
+
+unsafe extern "C" {
+    fn wcwidth(wc: libc::wchar_t) -> c_int;
+    fn wcswidth(wcs: *const libc::wchar_t, n: libc::size_t) -> c_int;
+}
+
+/// `isprint(c)`.
+pub(crate) fn isprint(c: c_int) -> c_int {
+    // SAFETY: isprint takes any int; erts passes `(char)i`.
+    unsafe { libc::isprint(c) }
+}
+
+/// `wcwidth(wc)`.
+pub(crate) fn wc_width(wc: libc::wchar_t) -> c_int {
+    // SAFETY: wcwidth takes any wchar_t value.
+    unsafe { wcwidth(wc) }
+}
+
+/// `wcswidth((wchar_t*)bin.data, bin.size / sizeof(wchar_t))`.
+pub(crate) fn wcs_width(bin: &ErlNifBinary) -> c_int {
+    // SAFETY: the binary has `size` readable bytes at `data`, so `size / sizeof(wchar_t)`
+    // characters; erts casts `bin.data` the same way.
+    unsafe {
+        wcswidth(
+            bin.data.cast::<libc::wchar_t>(),
+            bin.size / size_of::<libc::wchar_t>(),
         )
     }
 }
 
-/// Apply the raw (non-canonical, no-echo) flags erts sets when `input => raw`.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c:1108-1127, OTP-29.1.1.
-pub(crate) fn apply_raw(mode: &mut libc::termios) {
-    mode.c_iflag &= !(libc::ISTRIP | libc::ICRNL);
-    mode.c_lflag &= !(libc::ICANON | libc::ECHO);
-    mode.c_oflag &= !libc::OPOST;
-    mode.c_cc[libc::VMIN] = 1;
-    mode.c_cc[libc::VTIME] = 0;
-    #[cfg(target_os = "macos")]
-    {
-        mode.c_cc[libc::VDSUSP] = 0;
-    }
-}
-
-/// `tcsetattr(ofd, TCSANOW, mode)`.
-pub(crate) fn tcsetattr(ofd: i32, mode: &libc::termios) -> io::Result<()> {
-    // SAFETY: `ofd` is the resource's output fd and `mode` is a valid termios.
-    if unsafe { libc::tcsetattr(ofd, libc::TCSANOW, mode) } < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-/// `TIOCGWINSZ` on `fd`.
-pub(crate) fn window_size(fd: i32) -> Option<(u16, u16)> {
-    let mut ws = libc::winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: ioctl writes the provided winsize on success.
-    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } < 0 {
-        None
-    } else {
-        Some((ws.ws_col, ws.ws_row))
-    }
-}
-
-/// `poll(fd, POLLHUP, 0)` for `tty_is_open`.
-pub(crate) fn poll_hup(fd: i32) -> io::Result<Option<bool>> {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLHUP,
-        revents: 0,
-    };
-    // SAFETY: pfd is initialized and poll uses one entry.
-    let result = unsafe { libc::poll(&mut pfd, 1, 0) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if result == 0 {
-        return Ok(Some(true));
-    }
-    if pfd.revents & libc::POLLHUP != 0 {
-        return Ok(Some(false));
-    }
-    Ok(None)
-}
-
-/// Result of `tty_write_nif`.
-pub(crate) enum WriteOutcome {
-    Ok,
-    Badarg,
-    Errno(i32),
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const MAXIOV: usize = 1024;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-const MAXIOV: usize = 16;
-
-/// `tty_write_nif`: `enif_inspect_iovec` then `writev`, with `enif_ioq_*` on a partial write.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c:354-427, OTP-29.1.1.
-pub(crate) fn write_iodata(env: *mut ErlNifEnv, ofd: i32, mut head: Term) -> WriteOutcome {
-    let mut storage = std::mem::MaybeUninit::<ErlNifIOVec>::uninit();
-    let mut iovec = storage.as_mut_ptr();
-    while enif_is_identical(head, Term::NIL) == 0 {
-        let mut tail = Term::NIL;
-        if enif_inspect_iovec(env, MAXIOV, head, &mut tail, &mut iovec) == 0 {
-            return WriteOutcome::Badarg;
-        }
-        head = tail;
-        // SAFETY: `enif_inspect_iovec` filled `iovec`.
-        let (mut iov, mut size, mut iovcnt) =
-            unsafe { ((*iovec).iov, (*iovec).size, (*iovec).iovcnt) };
-        let mut q: *mut ErlNifIOQueue = ptr::null_mut();
-        loop {
-            let res = writev_retry(ofd, iov, iovcnt);
-            if res < 0 {
-                if !q.is_null() {
-                    enif_ioq_destroy(q);
-                }
-                return WriteOutcome::Errno(last_errno());
-            }
-            let written = res as usize;
-            if written != size && q.is_null() {
-                q = enif_ioq_create(ERL_NIF_IOQ_NORMAL);
-                enif_ioq_enqv(q, iovec, 0);
-            }
-            if q.is_null() {
-                break;
-            }
-            let mut remaining = 0usize;
-            enif_ioq_deq(q, written, &mut remaining);
-            size = remaining;
-            if size == 0 {
-                enif_ioq_destroy(q);
-                break;
-            }
-            iov = enif_ioq_peek(q, &mut iovcnt);
-        }
-    }
-    WriteOutcome::Ok
-}
-
-/// `writev` retrying `EINTR`/`EAGAIN`.
-// Port of erts/emulator/nifs/common/prim_tty_nif.c:376-380, OTP-29.1.1.
-fn writev_retry(fd: i32, iov: *mut SysIOVec, iovcnt: c_int) -> isize {
-    loop {
-        // SAFETY: `iov` holds `iovcnt` live `SysIOVec` entries with the same layout as `iovec`.
-        let n = unsafe { libc::writev(fd, iov.cast(), iovcnt) };
-        if n < 0 {
-            let err = last_errno();
-            if err == libc::EINTR || err == libc::EAGAIN {
-                continue;
-            }
-        }
-        return n;
-    }
-}
-
-/// `read(fd, buf)`.
-pub(crate) fn read_fd(fd: i32, buf: &mut [u8]) -> io::Result<usize> {
-    // SAFETY: `buf` is writable and `fd` remains open during the call.
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
-    }
-}
-
-/// `isprint((char)i)`.
-pub(crate) fn is_print(i: i32) -> bool {
-    // SAFETY: libc isprint accepts a C int; this cast matches OTP's `(char)i`.
-    unsafe { isprint(i as i8 as i32) != 0 }
-}
-
-/// `wcwidth((wchar_t)i)`.
-pub(crate) fn wide_width(i: i32) -> i32 {
-    // SAFETY: wchar_t is a signed integer wide enough for the Unicode scalar.
-    unsafe { wcwidth(i as libc::wchar_t) }
-}
-
-/// `wcswidth` of native-endian `wchar_t` units in `bytes`.
-pub(crate) fn wide_widths(bytes: &[u8]) -> i32 {
-    let chars = bytes
-        .as_chunks::<{ std::mem::size_of::<libc::wchar_t>() }>()
-        .0
-        .iter()
-        .map(|chunk| libc::wchar_t::from_ne_bytes(*chunk))
-        .collect::<Vec<_>>();
-    // SAFETY: chars is a valid contiguous wchar_t array for the supplied count.
-    unsafe { wcswidth(chars.as_ptr(), chars.len()) }
-}
-
-/// `setlocale(LC_CTYPE, "")` then whether `nl_langinfo(CODESET)` is UTF-8.
-pub(crate) fn locale_is_utf8() -> bool {
-    // SAFETY: C string is static; setlocale returns a process-owned string.
-    let locale = unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) };
-    if locale.is_null() {
+/// `setlocale(LC_CTYPE, "")` is not NULL and `nl_langinfo(CODESET)` is `"UTF-8"`.
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:763-768 (setlocale_nif), OTP-29.1.1.
+pub(crate) fn setlocale_codeset_is_utf8() -> bool {
+    // SAFETY: the locale name is a static C string.
+    let l = unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) };
+    if l.is_null() {
         return false;
     }
-    // SAFETY: nl_langinfo(CODESET) returns a process-owned NUL-terminated string.
-    unsafe { CStr::from_ptr(libc::nl_langinfo(libc::CODESET)) }.to_bytes() == b"UTF-8"
+    // SAFETY: nl_langinfo(CODESET) returns a NUL-terminated string owned by libc.
+    let codeset = unsafe { CStr::from_ptr(libc::nl_langinfo(libc::CODESET)) };
+    codeset == c"UTF-8"
 }
 
-/// `setupterm(NULL, -1, &err)`.
-pub(crate) fn setupterm() -> io::Result<()> {
-    let _lock = TPUTS.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut err = 0;
-    // SAFETY: null asks ncurses to use TERM; `err` is writable.
-    let status = unsafe { c_setupterm(ptr::null(), -1, &mut err) };
-    if status < 0 {
-        return Err(io::Error::last_os_error());
+// erts' configure links the first of "tinfo ncurses curses termcap termlib" that has
+// `tgetent` (erts/configure.ac:1239-1242): libtinfo on Linux, libncurses on macOS.
+#[cfg_attr(target_os = "linux", link(name = "tinfo"))]
+#[cfg_attr(not(target_os = "linux"), link(name = "ncurses"))]
+unsafe extern "C" {
+    fn setupterm(term: *const c_char, fildes: c_int, errret: *mut c_int) -> c_int;
+    fn del_curterm(oterm: *mut c_void) -> c_int;
+    fn tgetnum(id: *const c_char) -> c_int;
+    fn tgetflag(id: *const c_char) -> c_int;
+    fn tigetstr(capname: *const c_char) -> *mut c_char;
+    fn tparm(str: *const c_char, ...) -> *mut c_char;
+    fn tputs(str: *const c_char, affcnt: c_int, putc: extern "C" fn(c_int) -> c_int) -> c_int;
+    static cur_term: *mut c_void;
+    static boolnames: [*const c_char; 0];
+    static boolcodes: [*const c_char; 0];
+    static boolfnames: [*const c_char; 0];
+    static numnames: [*const c_char; 0];
+    static numcodes: [*const c_char; 0];
+    static numfnames: [*const c_char; 0];
+    static strnames: [*const c_char; 0];
+    static strcodes: [*const c_char; 0];
+    static strfnames: [*const c_char; 0];
+}
+
+/// `static TERMINAL *saved_term`.
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:775, OTP-29.1.1.
+static SAVED_TERM: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+/// `setupterm(NULL, -1, &errret) < 0`, then `saved_term` replaced by `cur_term`.
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:777-796 (tty_setupterm_nif), OTP-29.1.1.
+pub(crate) fn tty_setupterm() -> bool {
+    let mut errret = 0;
+    // SAFETY: NULL asks for $TERM; `errret` is writable.
+    if unsafe { setupterm(ptr::null(), -1, &mut errret) } < 0 {
+        return false;
     }
-    let saved = SAVED_TERM.swap(ptr::null_mut(), Ordering::AcqRel);
+    let saved = SAVED_TERM.load(Ordering::Relaxed);
     if !saved.is_null() {
-        // SAFETY: the previous successful setupterm supplied this ncurses terminal.
+        // SAFETY: `saved_term` is the `cur_term` of an earlier successful setupterm.
         unsafe { del_curterm(saved) };
     }
-    // SAFETY: setupterm succeeded while TPUTS serializes all ncurses calls.
-    SAVED_TERM.store(unsafe { cur_term }, Ordering::Release);
-    Ok(())
+    // SAFETY: setupterm succeeded and set `cur_term`.
+    SAVED_TERM.store(unsafe { cur_term }, Ordering::Relaxed);
+    true
 }
 
-/// Drop `saved_term` when the last library reference unloads.
-pub(crate) fn unload_terminfo() {
-    let saved = SAVED_TERM.swap(ptr::null_mut(), Ordering::AcqRel);
+/// `del_curterm(saved_term); saved_term = NULL` when the last library instance unloads.
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:1289-1292 (unload), OTP-29.1.1.
+pub(crate) fn del_saved_term() {
+    let saved = SAVED_TERM.swap(ptr::null_mut(), Ordering::Relaxed);
     if !saved.is_null() {
-        // SAFETY: saved_term is a cur_term from a successful setupterm.
+        // SAFETY: `saved_term` is the `cur_term` of an earlier successful setupterm.
         unsafe { del_curterm(saved) };
     }
 }
 
-fn cap_cstr(bytes: &[u8]) -> Option<std::ffi::CString> {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    std::ffi::CString::new(&bytes[..end]).ok()
+/// `tgetnum((char*)CAP.data)`.
+pub(crate) fn tget_num(cap: &ErlNifBinary) -> c_int {
+    // SAFETY: as erts, the capability binary is NUL-terminated by its only caller
+    // (prim_tty:tigetnum/1 passes `[Char,0]`).
+    unsafe { tgetnum(cap.data.cast()) }
 }
 
-/// `tgetnum`.
-pub(crate) fn tget_num(bytes: &[u8]) -> Option<i32> {
-    let cap = cap_cstr(bytes)?;
-    let _lock = TPUTS.lock().unwrap_or_else(|poison| poison.into_inner());
-    // SAFETY: cap is NUL-terminated and ncurses global state is serialized.
-    Some(unsafe { tgetnum(cap.as_ptr()) })
+/// `tgetflag((char*)CAP.data)`.
+pub(crate) fn tget_flag(cap: &ErlNifBinary) -> c_int {
+    // SAFETY: as erts, prim_tty:tigetflag/1 passes the NUL-terminated `[Char,0]`.
+    unsafe { tgetflag(cap.data.cast()) }
 }
 
-/// `tgetflag`.
-pub(crate) fn tget_flag(bytes: &[u8]) -> Option<bool> {
-    let cap = cap_cstr(bytes)?;
-    let _lock = TPUTS.lock().unwrap_or_else(|poison| poison.into_inner());
-    // SAFETY: cap is NUL-terminated and ncurses global state is serialized.
-    Some(unsafe { tgetflag(cap.as_ptr()) } != 0)
+/// Result of `tigetstr`.
+pub(crate) enum Tigetstr<'a> {
+    /// `NULL`: not supported by the terminal.
+    Absent,
+    /// `(char*)-1`: invalid capability.
+    Invalid,
+    Str(&'a [u8]),
 }
 
-/// `tigetstr`: `Ok(None)` is not supported (`false`), `Err(())` is badarg (`(char*)-1`).
-pub(crate) fn tiget_str(bytes: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    let cap = cap_cstr(bytes).ok_or(())?;
-    let _lock = TPUTS.lock().unwrap_or_else(|poison| poison.into_inner());
-    // SAFETY: cap is NUL-terminated; returned string is owned by ncurses while locked.
-    let p = unsafe { tigetstr(cap.as_ptr()) };
-    if p.is_null() {
-        return Ok(None);
+/// `tigetstr((char*)CAP.data)`.
+pub(crate) fn tiget_str<'a>(cap: &ErlNifBinary) -> Tigetstr<'a> {
+    // SAFETY: as erts, prim_tty:tigetstr/1 passes the NUL-terminated `[Char,0]`.
+    let str = unsafe { tigetstr(cap.data.cast()) };
+    if str.is_null() {
+        return Tigetstr::Absent;
     }
-    if p as isize == -1 {
-        return Err(());
+    if str as isize == -1 {
+        return Tigetstr::Invalid;
     }
-    // SAFETY: ncurses returns a NUL-terminated capability string.
-    Ok(Some(unsafe { CStr::from_ptr(p) }.to_bytes().to_vec()))
+    // SAFETY: tigetstr returns a NUL-terminated string of the loaded terminal entry.
+    Tigetstr::Str(unsafe { CStr::from_ptr(str) }.to_bytes())
 }
 
-thread_local! {
-    static TPUTS_BYTES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+/// One of the `boolnames`/`numnames`/`strnames` table triples.
+#[derive(Clone, Copy)]
+pub(crate) enum CapTable {
+    Bool,
+    Num,
+    Str,
 }
 
-extern "C" fn collect_putc(c: c_int) -> c_int {
-    TPUTS_BYTES.with(|out| out.borrow_mut().push(c as u8));
-    0
-}
-
-/// `tparm`/`tputs` of `cap` with `params` (at most 9).
-pub(crate) fn tputs_bytes(cap: &[u8], params: &[i64]) -> io::Result<Vec<u8>> {
-    let cap = cap_cstr(cap).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let mut slots = [0 as c_long; 9];
-    for (slot, value) in params.iter().take(9).enumerate() {
-        slots[slot] = *value as c_long;
-    }
-    let _lock = TPUTS.lock().unwrap_or_else(|poison| poison.into_inner());
-    TPUTS_BYTES.with(|out| out.borrow_mut().clear());
-    let ent = if params.is_empty() {
-        cap.as_ptr()
-    } else {
-        // SAFETY: cap is NUL-terminated and all nine portable tparm arguments are supplied.
-        unsafe {
-            tparm(
-                cap.as_ptr(),
-                slots[0],
-                slots[1],
-                slots[2],
-                slots[3],
-                slots[4],
-                slots[5],
-                slots[6],
-                slots[7],
-                slots[8],
-            )
-        }
-    };
-    if ent.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: ent points to a NUL-terminated ncurses capability; callback appends into TLS.
-    unsafe { tputs(ent, 1, collect_putc) };
-    Ok(TPUTS_BYTES.with(|out| out.borrow().clone()))
-}
-
-fn cstr_bytes(p: *const c_char) -> Option<Vec<u8>> {
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: entries in ncurses name arrays are NUL-terminated strings.
-    Some(unsafe { CStr::from_ptr(p) }.to_bytes().to_vec())
-}
-
-type CapRow = (Vec<u8>, Vec<u8>, Vec<u8>);
-
-fn walk_cap_table(
-    names: *const *const c_char,
-    codes: *const *const c_char,
-    full: *const *const c_char,
-) -> Vec<CapRow> {
-    let mut rows = Vec::new();
-    for i in 0..1024 {
-        // SAFETY: ncurses exports three null-terminated arrays of equal length.
-        let (name, code, fullname) = unsafe { (*names.add(i), *codes.add(i), *full.add(i)) };
-        let (Some(name), Some(code), Some(fullname)) =
-            (cstr_bytes(name), cstr_bytes(code), cstr_bytes(fullname))
-        else {
-            break;
-        };
-        rows.push((name, code, fullname));
-    }
-    rows.reverse();
-    rows
-}
-
-/// Capability metadata tables for `tinfo_nif`.
-pub(crate) fn tinfo_tables() -> [Vec<CapRow>; 3] {
-    let _lock = TPUTS.lock().unwrap_or_else(|poison| poison.into_inner());
-    [
-        walk_cap_table(
+/// `names[i]`, `codes[i]`, `fnames[i]` of `table` while all three are set.
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:808 (tty_tinfo_make_map loop), OTP-29.1.1.
+pub(crate) fn cap_table_entry(table: CapTable, i: usize) -> Option<[*const c_char; 3]> {
+    let (names, codes, fnames) = match table {
+        CapTable::Bool => (
             ptr::addr_of!(boolnames),
             ptr::addr_of!(boolcodes),
             ptr::addr_of!(boolfnames),
         ),
-        walk_cap_table(
+        CapTable::Num => (
             ptr::addr_of!(numnames),
             ptr::addr_of!(numcodes),
             ptr::addr_of!(numfnames),
         ),
-        walk_cap_table(
+        CapTable::Str => (
             ptr::addr_of!(strnames),
             ptr::addr_of!(strcodes),
             ptr::addr_of!(strfnames),
         ),
-    ]
+    };
+    // SAFETY: the termcap library exports NULL-terminated name arrays of equal length; the
+    // loop stops at the first NULL, so `i` is never past an array's terminator.
+    let row = unsafe {
+        [
+            *names.cast::<*const c_char>().add(i),
+            *codes.cast::<*const c_char>().add(i),
+            *fnames.cast::<*const c_char>().add(i),
+        ]
+    };
+    row.iter().all(|p| !p.is_null()).then_some(row)
+}
+
+/// `static ErlNifMutex *tputs_mutex`.
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:883 (tputs_mutex), OTP-29.1.1.
+pub(crate) static TPUTS_MUTEX: AtomicPtr<ErlNifMutex> = AtomicPtr::new(ptr::null_mut());
+
+const STATIC_TPUTS_BUFFER_SIZE: usize = 1024;
+
+/// `tputs_buffer_index`, `tputs_buffer_size`, `static_tputs_buffer` and `tputs_buffer`.
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:884-892, OTP-29.1.1.
+struct TputsBuffer {
+    index: usize,
+    size: usize,
+    static_buffer: [u8; STATIC_TPUTS_BUFFER_SIZE],
+    buffer: *mut u8,
+}
+
+struct TputsState(UnsafeCell<TputsBuffer>);
+
+// SAFETY: the state is only touched with `tputs_mutex` held (tty_tputs).
+unsafe impl Sync for TputsState {}
+
+static TPUTS_STATE: TputsState = TputsState(UnsafeCell::new(TputsBuffer {
+    index: 0,
+    size: 0,
+    static_buffer: [0; STATIC_TPUTS_BUFFER_SIZE],
+    buffer: ptr::null_mut(),
+}));
+
+/// `static_tputs_buffer`.
+fn static_tputs_buffer() -> *mut u8 {
+    // SAFETY: a place projection of the static state; no reference is created.
+    unsafe { (&raw mut (*TPUTS_STATE.0.get()).static_buffer).cast() }
+}
+
+/// `tty_puts_putc`: append one byte, doubling the buffer when it is full.
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:898-918 (tty_puts_putc), OTP-29.1.1.
+extern "C" fn tty_puts_putc(c: c_int) -> c_int {
+    let static_buffer = static_tputs_buffer();
+    // SAFETY: tputs calls this only from tty_tputs, with `tputs_mutex` held and no other
+    // borrow of the state live.
+    let b = unsafe { &mut *TPUTS_STATE.0.get() };
+    if b.index == b.size {
+        if b.buffer == static_buffer {
+            b.buffer = arinsal_nif::enif_alloc(b.size * 2).cast();
+            // SAFETY: the new buffer has `size * 2` bytes; the static one `size` bytes.
+            unsafe { ptr::copy_nonoverlapping(static_buffer, b.buffer, b.size) };
+        } else {
+            b.buffer = arinsal_nif::enif_realloc(b.buffer.cast(), b.size * 2).cast();
+        }
+        b.size *= 2;
+    }
+    // SAFETY: `index < size` and the buffer holds `size` bytes.
+    unsafe { b.buffer.add(b.index).write(c as u8) };
+    b.index += 1;
+    0
+}
+
+/// `tparm` (when there are parameters) and `tputs` of `cap` into a new binary of `env`, with
+/// `tputs_mutex` held. `None` when `tparm` fails (errno is set).
+// Port of erts/emulator/nifs/common/prim_tty_nif.c:947-981 (tty_tputs_nif), OTP-29.1.1.
+pub(crate) fn tty_tputs(
+    env: *mut ErlNifEnv,
+    cap: &ErlNifBinary,
+    params: &[c_long; 9],
+    slot: usize,
+) -> Option<Term> {
+    let tputs_mutex = TPUTS_MUTEX.load(Ordering::Relaxed);
+    // Neither tparm nor tputs are thread safe..
+    arinsal_nif::enif_mutex_lock(tputs_mutex);
+    let ent = if slot != 0 {
+        // SAFETY: as erts, prim_tty:tputs/2 passes a NUL-terminated capability; tparm is
+        // called with nine arguments as portable code must.
+        let ent = unsafe {
+            tparm(
+                cap.data.cast(),
+                params[0],
+                params[1],
+                params[2],
+                params[3],
+                params[4],
+                params[5],
+                params[6],
+                params[7],
+                params[8],
+            )
+        };
+        if ent.is_null() {
+            arinsal_nif::enif_mutex_unlock(tputs_mutex);
+            return None;
+        }
+        ent
+    } else {
+        cap.data.cast::<c_char>()
+    };
+    let static_buffer = static_tputs_buffer();
+    {
+        // SAFETY: `tputs_mutex` is held; the borrow ends before tputs calls back.
+        let b = unsafe { &mut *TPUTS_STATE.0.get() };
+        b.index = 0;
+        b.size = STATIC_TPUTS_BUFFER_SIZE;
+        b.buffer = static_buffer;
+    }
+    // SAFETY: `ent` is a NUL-terminated capability string; tputs only fails if it is NULL,
+    // which it cannot be. The callback touches the state under the same mutex.
+    let _ = unsafe { tputs(ent, 1, tty_puts_putc) };
+    // SAFETY: `tputs_mutex` is still held; the callback has returned.
+    let b = unsafe { &*TPUTS_STATE.0.get() };
+    // SAFETY: the buffer holds `index` bytes written by the callback.
+    let ret = make_new_binary(env, unsafe {
+        std::slice::from_raw_parts(b.buffer, b.index)
+    });
+    if b.buffer != static_buffer {
+        arinsal_nif::enif_free(b.buffer.cast());
+    }
+    arinsal_nif::enif_mutex_unlock(tputs_mutex);
+    Some(ret)
 }

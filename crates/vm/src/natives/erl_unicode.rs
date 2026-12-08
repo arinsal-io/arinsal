@@ -9,6 +9,11 @@
 mod raw;
 
 use crate::Process;
+use crate::erl_sys_common_misc::{
+    ERL_FILENAME_LATIN1, ERL_FILENAME_UTF8, ERL_FILENAME_UTF8_MAC, ERL_FILENAME_WARNING_ERROR,
+    ERL_FILENAME_WARNING_IGNORE, ERL_PRINTABLE_CHARACTERS_UNICODE, erts_get_filename_warning_type,
+    erts_get_native_filename_encoding, erts_get_printable_characters,
+};
 use crate::natives::bif::bif_badarg;
 use crate::natives::bif::bif_trap_export;
 use crate::natives::bif::bump_all_reds;
@@ -1495,46 +1500,6 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
 
 // ---- filename conversion --------------------------------------------------------------------
 
-/// How the OS names files, as `erts_get_native_filename_encoding` reports it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FilenameEncoding {
-    Latin1,
-    Utf8,
-    /// UTF-8 with the decomposed forms macOS stores; names are recomposed on the way in.
-    Utf8Mac,
-}
-
-/// Whether the environment's locale uses a UTF-8 codeset, as the runtime found out at boot
-/// (`erts_init_sys_common_misc`); set once by the VM, which owns the libc locale calls.
-static LOCALE_UTF8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// Record the locale's codeset; later calls are ignored.
-pub(crate) fn set_locale_utf8(utf8: bool) {
-    let _ = LOCALE_UTF8.set(utf8);
-}
-
-/// Port of erts/emulator/sys/common/erl_sys_common_misc.c (erts_init_sys_common_misc),
-/// OTP-29.1.1. The `+fn` flags that override the locale are not honoured. Without a boot
-/// (unit tests) the locale environment variables decide, as erts' `PRIMITIVE_UTF8_CHECK`.
-fn filename_encoding() -> FilenameEncoding {
-    // macOS, Windows and Android default the user-requested encoding to UTF-8.
-    if cfg!(target_os = "macos") {
-        return FilenameEncoding::Utf8Mac;
-    }
-    let utf8 = LOCALE_UTF8.get().copied().unwrap_or_else(|| {
-        ["LC_ALL", "LC_CTYPE", "LANG"]
-            .iter()
-            .filter_map(|name| std::env::var(name).ok())
-            .find(|value| !value.is_empty())
-            .is_some_and(|value| value.contains("UTF-8"))
-    });
-    if utf8 {
-        FilenameEncoding::Utf8
-    } else {
-        FilenameEncoding::Latin1
-    }
-}
-
 fn valid_cp(cp: u32) -> bool {
     cp <= 0x10ffff && !(0xd800..=0xdfff).contains(&cp)
 }
@@ -1542,7 +1507,7 @@ fn valid_cp(cp: u32) -> bool {
 /// `erts_native_filename_need` and the copy of `erts_convert_filename_to_native`: the bytes of a
 /// name given as a (deep) list of code points; `None` when it is not a valid name.
 // Port of erts/emulator/beam/erl_unicode.c (erts_native_filename_need), OTP-29.1.1.
-fn filename_list_bytes(root: Term, encoding: FilenameEncoding) -> Option<Vec<u8>> {
+fn filename_list_bytes(root: Term, encoding: i32) -> Option<Vec<u8>> {
     if root != Term::NIL && Cons::try_from(root).is_err() {
         return None;
     }
@@ -1569,16 +1534,18 @@ fn filename_list_bytes(root: Term, encoding: FilenameEncoding) -> Option<Vec<u8>
             if cp == 0 || !valid_cp(cp) {
                 return None;
             }
-            if encoding == FilenameEncoding::Latin1 {
-                result.push(u8::try_from(cp).ok()?);
-            } else {
-                let mut buffer = [0; 4];
-                result.extend_from_slice(
-                    char::from_u32(cp)
-                        .expect("a valid code point")
-                        .encode_utf8(&mut buffer)
-                        .as_bytes(),
-                );
+            match encoding {
+                ERL_FILENAME_LATIN1 => result.push(u8::try_from(cp).ok()?),
+                ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => {
+                    let mut buffer = [0; 4];
+                    result.extend_from_slice(
+                        char::from_u32(cp)
+                            .expect("a valid code point")
+                            .encode_utf8(&mut buffer)
+                            .as_bytes(),
+                    );
+                }
+                _ => return None,
             }
             current = tail;
         }
@@ -1592,7 +1559,7 @@ fn filename_list_bytes(root: Term, encoding: FilenameEncoding) -> Option<Vec<u8>
 // Port of erts/emulator/beam/erl_unicode.c:2222,2400 (erts_native_filename_need,
 // erts_native_filename_put), OTP-29.1.1.
 pub(crate) fn native_filename_bytes(name: Term) -> Option<Vec<u8>> {
-    filename_list_bytes(name, filename_encoding())
+    filename_list_bytes(name, erts_get_native_filename_encoding())
 }
 
 /// `erts_native_filename_need` and `erts_native_filename_put` of an atom: its name in the native
@@ -1605,12 +1572,13 @@ pub(crate) fn native_atom_bytes(atom: arinsal_term::Atom) -> Option<Vec<u8>> {
     if text.contains('\0') {
         return None;
     }
-    if filename_encoding() == FilenameEncoding::Latin1 {
-        text.chars()
+    match erts_get_native_filename_encoding() {
+        ERL_FILENAME_LATIN1 => text
+            .chars()
             .map(|c| u8::try_from(u32::from(c)).ok())
-            .collect()
-    } else {
-        Some(text.as_bytes().to_vec())
+            .collect(),
+        ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => Some(text.as_bytes().to_vec()),
+        _ => None,
     }
 }
 
@@ -1619,11 +1587,14 @@ pub(crate) fn native_atom_bytes(atom: arinsal_term::Atom) -> Option<Vec<u8>> {
 /// one code point per byte, as under latin1.
 // Port of erts/emulator/beam/erl_unicode.c:2164 (erts_convert_native_to_filename), OTP-29.1.1.
 pub(crate) fn convert_native_to_filename(p: &mut crate::CP<'_>, bytes: &[u8]) -> Term {
-    let points: Vec<u32> = match (filename_encoding(), std::str::from_utf8(bytes)) {
-        (FilenameEncoding::Utf8Mac, Ok(text)) => {
+    let points: Vec<u32> = match (
+        erts_get_native_filename_encoding(),
+        std::str::from_utf8(bytes),
+    ) {
+        (ERL_FILENAME_UTF8_MAC, Ok(text)) => {
             super::erl_unicode_normalize::do_utf8_to_list_normalize(text.as_bytes())
         }
-        (FilenameEncoding::Utf8, Ok(text)) => text.chars().map(|c| c as u32).collect(),
+        (ERL_FILENAME_UTF8, Ok(text)) => text.chars().map(|c| c as u32).collect(),
         _ => bytes.iter().map(|&b| u32::from(b)).collect(),
     };
     codepoint_list(p, &points)
@@ -1654,7 +1625,7 @@ pub(crate) extern "C" fn prim_file_internal_name2native_1(
             _ => return bif_badarg(c_p),
         }
     } else {
-        match filename_list_bytes(name, filename_encoding()) {
+        match filename_list_bytes(name, erts_get_native_filename_encoding()) {
             Some(bytes) => bytes,
             None => return bif_badarg(c_p),
         }
@@ -1680,24 +1651,28 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
     if data.is_empty() {
         return crate::native_hooks::raw(Term::NIL);
     }
-    let encoding = filename_encoding();
-    if encoding == FilenameEncoding::Latin1 {
-        let points: Vec<u32> = data.iter().map(|&b| u32::from(b)).collect();
-        let list = codepoint_list(p, &points);
-        return crate::native_hooks::raw(list);
+    let encoding = erts_get_native_filename_encoding();
+    match encoding {
+        ERL_FILENAME_LATIN1 => {
+            let points: Vec<u32> = data.iter().map(|&b| u32::from(b)).collect();
+            let list = codepoint_list(p, &points);
+            return crate::native_hooks::raw(list);
+        }
+        ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => {}
+        _ => return crate::native_hooks::raw(name),
     }
     let Ok(text) = std::str::from_utf8(&data) else {
-        let warning = Term::atom(
-            arinsal_term::global_atoms()
-                .intern("warning")
-                .expect("the warning atom"),
-        );
+        let warn_type = match erts_get_filename_warning_type() {
+            ERL_FILENAME_WARNING_IGNORE => atoms::IGNORE,
+            ERL_FILENAME_WARNING_ERROR => atoms::ERROR,
+            _ => atoms::WARNING,
+        };
         let result = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
-            .tuple(&[Term::atom(atoms::ERROR), warning])
+            .tuple(&[Term::atom(atoms::ERROR), Term::atom(warn_type)])
             .expect("HAlloc");
         return crate::native_hooks::raw(result);
     };
-    let points: Vec<u32> = if encoding == FilenameEncoding::Utf8Mac {
+    let points: Vec<u32> = if encoding == ERL_FILENAME_UTF8_MAC {
         super::erl_unicode_normalize::do_utf8_to_list_normalize(text.as_bytes())
     } else {
         text.chars().map(|c| c as u32).collect()
@@ -1738,8 +1713,12 @@ pub(crate) extern "C" fn prim_file_is_translatable_1(
         return bif_badarg(c_p);
     };
     let translatable = data.is_empty()
-        || filename_encoding() == FilenameEncoding::Latin1
-        || std::str::from_utf8(&data).is_ok();
+        || match erts_get_native_filename_encoding() {
+            // If the encoding is latin1, the pathname is always translatable.
+            ERL_FILENAME_LATIN1 => true,
+            ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => std::str::from_utf8(&data).is_ok(),
+            _ => false,
+        };
     crate::native_hooks::raw(Term::atom(if translatable {
         atoms::TRUE
     } else {
@@ -1754,18 +1733,25 @@ pub(crate) extern "C" fn file_native_name_encoding_0(
     _reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    crate::native_hooks::raw(Term::atom(match filename_encoding() {
-        FilenameEncoding::Latin1 => atoms::LATIN1,
-        FilenameEncoding::Utf8 | FilenameEncoding::Utf8Mac => atoms::UTF8,
+    crate::native_hooks::raw(Term::atom(match erts_get_native_filename_encoding() {
+        ERL_FILENAME_LATIN1 => atoms::LATIN1,
+        ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => atoms::UTF8,
+        _ => atoms::UNDEFINED,
     }))
 }
 
-/// `io:printable_range/0`: the OTP 29.1.1 default without the `+pc` emulator flag.
+/// `io:printable_range/0`: the `+pc` range.
 // Port of erts/emulator/beam/erl_unicode.c (io_printable_range_0), OTP-29.1.1.
 pub(crate) extern "C" fn io_printable_range_0(
     _c_p: *mut ProcessHeader,
     _reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    crate::native_hooks::raw(Term::atom(atoms::LATIN1))
+    crate::native_hooks::raw(Term::atom(
+        if erts_get_printable_characters() == ERL_PRINTABLE_CHARACTERS_UNICODE {
+            atoms::UNICODE
+        } else {
+            atoms::LATIN1
+        },
+    ))
 }

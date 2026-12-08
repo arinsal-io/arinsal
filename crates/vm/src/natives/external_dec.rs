@@ -71,7 +71,7 @@ impl<'a> ErtsBinary2TermState<'a> {
         let body = self.plain.as_ref().map_or(self.body, ExtTermData::bytes);
         let validated = ValidatedBytes::of(Some(self.validation), body)?;
         let mut reserved = arinsal_term::HeapReservation::with_extra(heap, self.words, 200);
-        erts_decode_ext(&mut reserved, validated)
+        erts_decode_ext(&mut reserved, validated, 0).map(|(term, _)| term)
     }
 }
 

@@ -29,4 +29,3 @@ arinsal_erts_process = { path = "../erts_process" }
 arinsal_beamops = { path = "../beamops" }
 
 [dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }

@@ -177,52 +177,99 @@ pub enum ImmFail {
     InvalidSchedFlags(u32),
 }
 
-/// An immediate driver call in progress (`try_imm_drv_call` .. `finalize_imm_drv_call`).
+/// An immediate driver call in progress (`try_imm_drv_call` .. `finalize_imm_drv_call`), the
+/// `ErtsTryImmDrvCallState` of io.c. [`ImmCall::finalize`] ends it; dropping it unfinalized
+/// (only on a call without `c_p`) runs the port half of `finalize_imm_drv_call`.
+#[must_use = "finalize_imm_drv_call ends the call"]
 pub struct ImmCall<'a> {
     port: &'a Port,
     _guard: crate::drv::ports::raw::PortLockGuard<'a>,
     where_: &'static str,
-    reds_before: i32,
-    /// Whether `try_imm_drv_call` published `esdp->current_port`.
-    set_current_port: bool,
+    /// `sp->reds_left_in`.
+    reds_left_in: i32,
+    /// `sp->c_p != NULL`: the caller's MAIN is released and `esdp->current_port` is this port.
+    with_c_p: bool,
+    finalized: bool,
     /// Scheduling flags read when the call started.
     pub sched_flags: u32,
 }
 
 impl Drop for ImmCall<'_> {
     fn drop(&mut self) {
-        // Port of erts/emulator/beam/io.c:1022-1055 (finalize_imm_drv_call), OTP-29.1.1.
-        let reds = self.port.driver_callback_epilogue();
-        if reds != 0 {
-            self.port.reds.fetch_add(reds, Ordering::Relaxed);
-        }
-        let act = self
-            .port
-            .sched
-            .flags
-            .fetch_and(!PTS_FLG_EXEC_IMM, Ordering::AcqRel);
-        if act & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
-            crate::port::io::profile_runnable_port(self.port, false);
-        }
-        crate::port::io::trace_sched_port(self.port, false, Some(self.where_));
-        if self.set_current_port {
-            crate::erts_get_scheduler_data(|esdp| {
-                debug_assert_eq!(esdp.current_port.get(), self.port.as_port_head());
-                esdp.current_port.set(std::ptr::null());
-            });
+        if !self.finalized {
+            debug_assert!(
+                !self.with_c_p,
+                "an immediate call with c_p ends in finalize"
+            );
+            self.finalize_port();
         }
     }
 }
 
 impl ImmCall<'_> {
-    /// Reductions added by the driver callback during this immediate call.
+    /// The port half of `finalize_imm_drv_call`, under the port lock: `prt->reds` plus the
+    /// driver callback epilogue, EXEC_IMM cleared under the port sched lock when
+    /// `runnable_ports` is profiled, then port trace out and profile inactive.
     // Port of erts/emulator/beam/io.c:1022-1055 (finalize_imm_drv_call), OTP-29.1.1.
-    pub fn reductions_used(&self) -> u32 {
-        self.port
-            .reds
-            .load(Ordering::Acquire)
-            .saturating_sub(self.reds_before)
-            .max(0) as u32
+    fn finalize_port(&mut self) -> i32 {
+        self.finalized = true;
+        let prt = self.port;
+        let reds = prt.reds.load(Ordering::Relaxed) + prt.driver_callback_epilogue();
+        let prof_runnable_ports = crate::natives::misc::profile_ports_enabled();
+        let sched = prof_runnable_ports.then(|| prt.sched.queues());
+        let act = prt
+            .sched
+            .flags
+            .fetch_and(!PTS_FLG_EXEC_IMM, Ordering::AcqRel);
+        debug_assert!(act & PTS_FLG_EXEC_IMM != 0);
+        crate::port::io::trace_sched_port(prt, false, Some(self.where_));
+        if prof_runnable_ports && act & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
+            crate::port::io::profile_runnable_port(prt, false);
+        }
+        drop(sched);
+        reds
+    }
+
+    /// `finalize_imm_drv_call(sp)`: the port is released, then `c_p` (the one given to
+    /// [`Port::try_imm_call`]) gets MAIN back, is charged what the driver and the epilogue
+    /// used beyond `CONTEXT_REDS - reds_left_in`, traces its `in` and, under exclusive
+    /// `runnable_procs` profiling, goes `active` again.
+    // Port of erts/emulator/beam/io.c:1022-1080 (finalize_imm_drv_call), OTP-29.1.1.
+    pub fn finalize(mut self, c_p: Option<&mut crate::CP<'_>>) {
+        debug_assert_eq!(self.with_c_p, c_p.is_some());
+        let reds = self.finalize_port();
+        let reds_left_in = self.reds_left_in;
+        let port = self.port.as_port_head();
+        // erts_port_release(prt).
+        drop(self);
+        if let Some(c_p) = c_p {
+            crate::erts_get_scheduler_data(|esdp| {
+                debug_assert_eq!(esdp.current_port.get(), port);
+                esdp.current_port.set(std::ptr::null());
+            });
+            c_p.process().erts_proc_lock_main();
+            let bump_reds = reds - (CONTEXT_REDS - reds_left_in);
+            if bump_reds != 0 {
+                debug_assert!(bump_reds > 0);
+                crate::natives::bif::bump_reds(c_p, bump_reds);
+            }
+            trace_imm_drv_call_proc(c_p, arinsal_term::atoms::IN, true);
+        }
+    }
+}
+
+/// The `trace_sched` and exclusive `profile_runnable_proc` of the process that makes an
+/// immediate driver call: `out`/`inactive` before it releases MAIN, `in`/`active` after it
+/// relocks MAIN. No status lock is needed: only this thread can send such messages for `c_p`
+/// until it is scheduled out.
+// Port of erts/emulator/beam/io.c:976-990 (try_imm_drv_call) and :1064-1077
+// (finalize_imm_drv_call), OTP-29.1.1.
+fn trace_imm_drv_call_proc(c_p: &crate::CP<'_>, what: arinsal_term::Atom, active: bool) {
+    if crate::trace::is_traced_word(c_p.process().erts_trace_flags(), crate::trace::SCHED_PROCS) {
+        crate::trace::trace_sched(c_p.proc_ptr(), crate::trace::SCHED_PROCS, what);
+    }
+    if crate::natives::misc::profile_runnable_procs() && crate::natives::misc::profile_exclusive() {
+        c_p.process().profile_runnable_proc(active);
     }
 }
 
@@ -619,6 +666,8 @@ impl Port {
     // queue unless it is queued or executing already.
     fn activate(&self, mut act: u32) {
         let add = PTS_FLG_HAVE_TASKS;
+        let prof_runnable_ports = crate::natives::misc::profile_ports_enabled();
+        let sched = prof_runnable_ports.then(|| self.sched.queues());
         loop {
             if act & add == add && act & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) != 0 {
                 return;
@@ -646,9 +695,10 @@ impl Port {
                 }
             }
         }
-        if act & PTS_FLG_EXEC_IMM == 0 {
+        if prof_runnable_ports && act & PTS_FLG_EXEC_IMM == 0 {
             crate::port::io::profile_runnable_port(self, true);
         }
+        drop(sched);
         crate::port::erts_port_task_schedule(self);
     }
 
@@ -728,13 +778,16 @@ impl Port {
     /// Port of erts/emulator/beam/io.c:923 (try_imm_drv_call): lock the port for a driver
     /// call on the caller's thread. `invalid_state` rejects port states. `invalid_flags`
     /// forces schedule on the selected task flags, and `asynchronous` adds `PARALLELISM`.
+    /// With `c_p`, the caller traces its `out` (and goes `inactive` under exclusive
+    /// `runnable_procs` profiling), the call starts on its reductions left and its MAIN is
+    /// released until [`ImmCall::finalize`]; without, on `CONTEXT_REDS / 10`.
     pub fn try_imm_call(
         &self,
+        c_p: Option<&mut crate::CP<'_>>,
         invalid_state: u32,
         invalid_flags: u32,
         asynchronous: bool,
         where_: &'static str,
-        reductions_left: u32,
     ) -> Result<ImmCall<'_>, ImmFail> {
         let mut invalid = PTS_FLGS_FORCE_SCHEDULE_OP | invalid_flags;
         if asynchronous {
@@ -750,6 +803,8 @@ impl Port {
         if !self.valid_state(invalid_state) {
             return Err(ImmFail::InvalidPort);
         }
+        let prof_runnable_ports = crate::natives::misc::profile_ports_enabled();
+        let sched = prof_runnable_ports.then(|| self.sched.queues());
         let mut act = self.sched.flags();
         loop {
             if act & invalid != 0 {
@@ -765,24 +820,37 @@ impl Port {
                 Err(current) => act = current,
             }
         }
-        if act & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
+        let with_c_p = c_p.is_some();
+        let reds_left_in = match c_p {
+            None => CONTEXT_REDS / 10,
+            Some(c_p) => {
+                trace_imm_drv_call_proc(c_p, arinsal_term::atoms::OUT, false);
+                // `ERTS_BIF_REDS_LEFT(c_p)`.
+                let reds_left_in = crate::natives::erl_bif_lists::bif_reds_left(c_p) as i32;
+                c_p.process().erts_proc_unlock_main();
+                // Port of erts/emulator/beam/io.c:995-996 (`try_imm_drv_call`), OTP-29.1.1.
+                crate::erts_get_scheduler_data(|esdp| {
+                    debug_assert!(esdp.current_port.get().is_null());
+                    esdp.current_port.set(self.as_port_head());
+                });
+                reds_left_in
+            }
+        };
+        debug_assert!((0..=CONTEXT_REDS).contains(&reds_left_in));
+        self.reds
+            .store(CONTEXT_REDS - reds_left_in, Ordering::Relaxed);
+        if prof_runnable_ports && act & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0 {
             crate::port::io::profile_runnable_port(self, true);
         }
-        let reds_before = CONTEXT_REDS.saturating_sub(reductions_left as i32);
-        self.reds.store(reds_before, Ordering::Release);
         crate::port::io::trace_sched_port(self, true, Some(where_));
-        // Port of erts/emulator/beam/io.c:995-996 (`try_imm_drv_call`), OTP-29.1.1.
-        let set_current_port = crate::erts_get_scheduler_data(|esdp| {
-            debug_assert!(esdp.current_port.get().is_null());
-            esdp.current_port.set(self.as_port_head());
-        })
-        .is_some();
+        drop(sched);
         Ok(ImmCall {
             port: self,
             _guard: guard,
             where_,
-            reds_before,
-            set_current_port,
+            reds_left_in,
+            with_c_p,
+            finalized: false,
             sched_flags: act,
         })
     }
@@ -990,6 +1058,8 @@ fn finalize_exec(port: &Port) -> bool {
     if act & PTS_FLG_CHK_UNSET_BUSY_PORT_Q != 0 {
         act = port.check_unset_busy_port_q(act);
     }
+    let prof_runnable_ports = crate::natives::misc::profile_ports_enabled();
+    let sched = prof_runnable_ports.then(|| port.sched.queues());
     loop {
         let mut new = act & !PTS_FLG_EXEC;
         if act & PTS_FLG_HAVE_TASKS != 0 {
@@ -1005,9 +1075,10 @@ fn finalize_exec(port: &Port) -> bool {
         }
     }
     crate::port::io::trace_sched_port(port, false, None);
-    if act & (PTS_FLG_EXEC_IMM | PTS_FLG_HAVE_TASKS) == 0 {
+    if prof_runnable_ports && act & (PTS_FLG_EXEC_IMM | PTS_FLG_HAVE_TASKS) == 0 {
         crate::port::io::profile_runnable_port(port, false);
     }
+    drop(sched);
     act & PTS_FLG_HAVE_TASKS != 0
 }
 

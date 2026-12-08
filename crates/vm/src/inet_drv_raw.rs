@@ -60,3 +60,22 @@ pub(crate) fn close_eintr(fd: RawFd) {
         }
     }
 }
+
+/// `get_bufstk`: the calling thread's inet buffer stack, stored under `key` in the driver
+/// thread-specific data and allocated on first use; `f` runs with it.
+// Port of erts/emulator/drivers/common/inet_drv.c:2048 (get_bufstk), OTP-29.1.1.
+pub(crate) fn with_bufstk<T: Default, R>(
+    key: arinsal_drv::erl_drv_thread::ErlDrvTSDKey,
+    f: impl FnOnce(&mut T) -> R,
+) -> R {
+    use arinsal_drv::erl_drv_thread::{erl_drv_tsd_get, erl_drv_tsd_set};
+    let mut bs = erl_drv_tsd_get(key).cast::<T>();
+    if bs.is_null() {
+        bs = Box::into_raw(Box::<T>::default());
+        erl_drv_tsd_set(key, bs.cast());
+    }
+    // SAFETY: the pointer under `key` is this thread's own stack, set above from a `Box<T>`
+    // and never freed (erts keeps it for the thread's life); only this thread reads it, and
+    // `f` cannot reach `with_bufstk` again, so the borrow is exclusive.
+    f(unsafe { &mut *bs })
+}

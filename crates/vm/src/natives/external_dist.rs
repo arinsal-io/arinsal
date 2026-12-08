@@ -184,8 +184,7 @@ mod tests {
 
     #[test]
     fn queued_dist_external_retains_entry_until_decode_or_discard() {
-        crate::boot::test_init_atoms();
-        crate::node_tables::erts_init_node_tables();
+        crate::nif_test_support::start_nif_test_scheduler();
         crate::node_tables::test_node_tab_delayed_delete(0);
         let sysname = arinsal_term::global_atoms()
             .intern("queued_dist_external@localhost")
@@ -207,17 +206,18 @@ mod tests {
                     true
                 ));
                 assert_eq!(msg.message_words_mut().term, Term::small(7).unwrap());
+                crate::nif_test_support::wait_for_thread_progress();
                 assert!(crate::node_tables::find_dist_entry(sysname).is_none());
             }
             drop(msg);
+            crate::nif_test_support::wait_for_thread_progress();
             assert!(crate::node_tables::find_dist_entry(sysname).is_none());
         }
     }
 
     #[test]
     fn fragmented_dist_payload_is_joined_after_control_decode() {
-        crate::boot::test_init_atoms();
-        crate::node_tables::erts_init_node_tables();
+        crate::nif_test_support::start_nif_test_scheduler();
         crate::node_tables::test_node_tab_delayed_delete(0);
         let sysname = arinsal_term::global_atoms()
             .intern("fragmented_dist_external@localhost")
@@ -254,6 +254,7 @@ mod tests {
             arinsal_etf::OwnedTerm::Binary(vec![11, 12, 13, 14, 15])
         );
         drop(external);
+        crate::nif_test_support::wait_for_thread_progress();
         assert!(crate::node_tables::find_dist_entry(sysname).is_none());
     }
 

@@ -695,11 +695,7 @@ fn create_child(
         // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1:
         // alloc_process logs this before setting SYSTEM_LIMIT when the process table is full.
         Err(crate::SpawnInitError::Table(_)) => {
-            crate::utils::send_error_to_logger_str(
-                parent_pid,
-                group_leader,
-                "Too many processes\n",
-            );
+            crate::utils::send_error_to_logger_str(group_leader, "Too many processes\n");
             return Err(CreateError::SystemLimit);
         }
     };

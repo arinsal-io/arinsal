@@ -1,7 +1,9 @@
 //! Independent environments, time, and ETF.
 use crate::raw::{cstr, deref, deref_mut, slice};
 use crate::{ErlNifBinary, ErlNifEnv, put, terms};
-use arinsal_term::{Term, TermBuilder, from_owned};
+use arinsal_external::external_dec_size::erts_decode_ext_size;
+use arinsal_external::external_dec_term::{ERTS_DIST_EXT_BTT_SAFE, erts_decode_ext};
+use arinsal_term::{DummyHeapFactory, HeapReservation, Term, TermBuilder};
 use std::ffi::{c_char, c_int, c_uint};
 use std::hint::black_box;
 use std::ptr;
@@ -58,6 +60,8 @@ pub extern "C" fn enif_term_to_binary(
     unsafe { ptr::copy_nonoverlapping(encoded.as_ptr(), (*out).data, encoded.len()) };
     1
 }
+/// Decode the external term at `data` into the environment's heap.
+// Port of erts/emulator/beam/erl_nif.c (enif_binary_to_term), OTP-29.1.1.
 #[inline(never)]
 pub extern "C" fn enif_binary_to_term(
     e: *mut ErlNifEnv,
@@ -66,62 +70,56 @@ pub extern "C" fn enif_binary_to_term(
     out: *mut Term,
     opts: c_uint,
 ) -> usize {
-    if data.is_null() || out.is_null() || !matches!(opts, 0 | 0x20000000) {
-        return 0;
+    // ERL_NIF_BIN2TERM_SAFE (erl_nif.h).
+    const ERL_NIF_BIN2TERM_SAFE: c_uint = 0x2000_0000;
+    let flags = match opts {
+        0 => 0,
+        ERL_NIF_BIN2TERM_SAFE => ERTS_DIST_EXT_BTT_SAFE,
+        _ => return 0,
     };
+    if data.is_null() || out.is_null() {
+        return 0;
+    }
     // SAFETY: The NIF caller or VM hook retains this storage for the callback.
     let bytes = slice(data, len);
-    let Ok((owned, consumed)) = arinsal_etf::decode_prefix(bytes) else {
+    let Some((size, body)) = erts_decode_ext_size(bytes) else {
         return 0;
     };
-    // ERL_NIF_BIN2TERM_SAFE: a term that would create an atom fails (binary_to_term/2 [safe]).
-    if opts == 0x2000_0000 && has_new_atom(&owned) {
-        return 0;
-    }
     // SAFETY: The NIF caller or VM hook retains this storage for the callback.
     let env = deref_mut(e);
-    let Ok(decoded) = from_owned(&owned, &mut env.heap) else {
+    let decoded = if size > 0 {
+        // `flush_env`, `erts_factory_proc_prealloc_init`; `dec_term` failing runs
+        // `erts_factory_undo`.
+        env.heap.flush_env();
+        let proc = env.heap.proc_mut();
+        let mark = proc.factory_mark();
+        let mut factory = HeapReservation::new(&mut *proc, size);
+        let decoded = erts_decode_ext(&mut factory, body, flags);
+        if decoded.is_some() {
+            // `erts_factory_close`.
+            factory.finish();
+        } else {
+            drop(factory);
+            proc.factory_undo(mark);
+        }
+        env.heap.cache_env();
+        decoded
+    } else {
+        // `erts_factory_dummy_init`: the term is an immediate or a global literal.
+        let mut dummy = DummyHeapFactory;
+        let null = ptr::null_mut();
+        erts_decode_ext(
+            &mut HeapReservation::static_init(&mut dummy, null, null),
+            body,
+            flags,
+        )
+    };
+    let Some((term, ep)) = decoded else {
         return 0;
     };
-    put(out, decoded);
-    consumed
-}
-
-/// Whether decoding `term` would create an atom (or a node name).
-fn has_new_atom(term: &arinsal_etf::OwnedTerm) -> bool {
-    use arinsal_etf::OwnedTerm as T;
-    let new = |name: &str| arinsal_term::global_atoms().get(name).is_none();
-    match term {
-        T::Atom(name) => new(name),
-        T::List { elems, tail } => elems.iter().any(has_new_atom) || has_new_atom(tail),
-        T::Tuple(items) => items.iter().any(has_new_atom),
-        T::Map(pairs) => pairs
-            .iter()
-            .any(|(k, v)| has_new_atom(k) || has_new_atom(v)),
-        T::Pid { node, .. } | T::Port { node, .. } | T::Ref { node, .. } => new(node),
-        T::Export {
-            module, function, ..
-        } => new(module) || new(function),
-        T::Fun {
-            module,
-            pid,
-            free_vars,
-            ..
-        } => new(module) || has_new_atom(pid) || free_vars.iter().any(has_new_atom),
-        T::Record {
-            module,
-            name,
-            fields,
-            ..
-        } => {
-            new(module)
-                || new(name)
-                || fields
-                    .iter()
-                    .any(|(field, value)| new(field) || has_new_atom(value))
-        }
-        _ => false,
-    }
+    put(out, term);
+    // `bp - data`: the version byte and the term.
+    1 + ep
 }
 
 #[inline(never)]

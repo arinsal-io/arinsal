@@ -25,4 +25,4 @@ proptest.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
+arinsal_vm = { path = "../vm" }

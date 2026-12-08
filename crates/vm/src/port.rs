@@ -1367,11 +1367,6 @@ fn port_table_layout(limit: Option<arinsal_args::Limit>) -> PtabLayout {
     PtabLayout::new(size.clamp(ERTS_MIN_PORTS, ERTS_MAX_PORTS) as u32)
 }
 
-/// `erts_send_error_to_logger_nogl`.
-pub(crate) fn log_error_for(text: &str) {
-    crate::utils::send_error_to_logger_nogl(None, text);
-}
-
 fn erl_launcher(name: &str, executable: bool) -> bool {
     let program = if executable {
         name
@@ -2247,9 +2242,9 @@ fn link_opener(p: &mut crate::CP<'_>, id: Term) {
 ///
 /// Port of erts/emulator/beam/bif.c (link_1 for a port): the calling process updates
 /// its own link tree first, then the port gets the signal.
-pub(crate) fn link(id: Term, pid: Pid) -> bool {
+pub(crate) fn link(p: &mut crate::CP<'_>, id: Term, pid: Pid) -> bool {
     erts_port()
-        .lookup_raw(id, |handle| drv_sig::link(handle, pid))
+        .lookup_raw(id, |handle| drv_sig::link(p, handle, pid))
         .unwrap_or(false)
 }
 
@@ -2376,12 +2371,12 @@ fn port_unlink_ack(handle: &Port, operation: UnlinkOp) {
 /// Port of erts/emulator/beam/bif.c:504-510 and io.c:2850 (`erts_port_demonitor`),
 /// OTP-29.1.1.
 pub(crate) fn demonitor_port(
-    caller: Pid,
+    p: &mut crate::CP<'_>,
     port_id: Term,
     origin: crate::proc_create::ProcessMonitor,
 ) {
     erts_port().lookup(port_id, crate::drv::SFLGS_DEAD, |handle| {
-        drv_sig::demonitor(handle, handle, caller, origin);
+        drv_sig::demonitor(p, handle, handle, origin);
     });
 }
 
@@ -2396,10 +2391,10 @@ pub(crate) fn nif_port_command(port: Term, from: Pid, data: Term) -> bool {
             if drv_sig::output_async(from, handle, data).is_some() {
                 return true;
             }
-            crate::utils::send_error_to_logger_nogl(
-                None,
-                &format!("Bad value on output port '{}'\n", handle.port_name()),
-            );
+            crate::utils::send_error_to_logger_nogl(&format!(
+                "Bad value on output port '{}'\n",
+                handle.port_name()
+            ));
             false
         })
         .unwrap_or(false)

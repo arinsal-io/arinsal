@@ -368,7 +368,7 @@ fn terminate_proc(p: &mut crate::CP<'_>, mut value: Term) {
             "Error in process ~p with exit value:~n~p~n"
         };
         args = arinsal_term::raw::cons_at(p.heap_mut().alloc_halloc(2), Term::from(pid), args);
-        crate::utils::send_error_term_to_logger(pid, p.heap().abi.group_leader, format, args);
+        crate::utils::send_error_term_to_logger(p.heap().abi.group_leader, format, args);
     }
     // No live registers.
     p.heap_mut().abi.arity = 0;

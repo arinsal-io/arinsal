@@ -14,7 +14,7 @@ fn arg(ty: u8, val: u64) -> BeamOpArg {
 
 /// The loader state of `lists` after `beam_load_prepare_emit`.
 fn lists_stp() -> Option<LoaderState> {
-    crate::init_test_runtime();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let output = std::process::Command::new("erl")
         .args([
             "-noshell",
@@ -51,7 +51,7 @@ fn pairs(values: &[(u64, u64)]) -> Vec<BeamOpArg> {
 
 #[test]
 fn am_constants_are_the_atom_table_indexes() {
-    crate::init_test_runtime();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     assert_eq!(am("all"), u64::from(atoms::ALL.0));
     assert_eq!(am("erlang"), u64::from(atoms::ERLANG.0));
     assert_eq!(am("no_fail"), u64::from(atoms::NO_FAIL.0));

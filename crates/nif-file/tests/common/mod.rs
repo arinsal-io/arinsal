@@ -21,7 +21,8 @@ pub fn library() -> &'static NifLibrary {
         let image =
             arinsal_nif::static_nif_image(arinsal_nif_file::prim_file_nif_init(), "prim_file")
                 .unwrap();
-        let library = image.commit(Term::NIL).unwrap();
+        // prim_file:on_load passes the erts_prim_file pid as load_info (prim_file.erl:121).
+        let library = image.commit(Term::pid_from_pixdata(0)).unwrap();
         library.commit_standalone_types();
         library
     })

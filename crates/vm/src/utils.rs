@@ -1,12 +1,34 @@
 //! Logger messaging of the emulator.
 //!
 //! Port of erts/emulator/beam/utils.c (`do_allocate_logger_message`, `do_send_logger_message`,
-//! `do_send_to_logger`, `do_send_term_to_logger`, `erts_send_*_to_logger*`) and of
-//! erl_trace.c (`erts_queue_error_logger_message`), OTP-29.1.1.
+//! `do_send_to_logger`, `do_send_term_to_logger`, `erts_send_*_to_logger*`), OTP-29.1.1.
+//! The sender of every event is `erts_get_current_pid()`: callers do not name one.
 
-use crate::Pid;
-use crate::drv::utils::{do_send_logger_message, do_send_to_logger};
-use arinsal_term::{Term, atoms};
+use crate::erl_trace::erts_queue_error_logger_message;
+use arinsal_erts_process::sched_random::erts_sched_local_random;
+use arinsal_term::message::{MessageHeap, MessageHeapBlock};
+use arinsal_term::{ProcessHeap, Term, TermBuilder, TermError, atoms};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// `erts_error_logger_warnings` as the letter of `+W` that selects it.
+// Port of erts/emulator/beam/erl_init.c:122 and :1352, OTP-29.1.1.
+static ERTS_ERROR_LOGGER_WARNINGS: AtomicU8 = AtomicU8::new(b'w');
+
+/// Store the `+W` flag at startup.
+// Port of erts/emulator/beam/erl_init.c:2350-2366 (erl_start, case 'W'), OTP-29.1.1.
+pub(crate) fn set_error_logger_warnings(letter: u8) {
+    ERTS_ERROR_LOGGER_WARNINGS.store(letter, Ordering::Relaxed);
+}
+
+/// The level warnings are logged with.
+// Port of erts/emulator/beam/erl_init.c:122 (erts_error_logger_warnings), OTP-29.1.1.
+pub(crate) fn erts_error_logger_warnings() -> Term {
+    match ERTS_ERROR_LOGGER_WARNINGS.load(Ordering::Relaxed) {
+        b'i' => Term::atom(atoms::INFO),
+        b'e' => Term::atom(atoms::ERROR),
+        _ => Term::atom(atoms::WARNING),
+    }
+}
 
 /// Exact equality of two terms. Non-zero means equal.
 // Port of erts/emulator/beam/utils.c:1125 (eq), OTP-29.1.1.
@@ -17,32 +39,94 @@ pub extern "C" fn eq(a: u64, b: u64) -> i32 {
     i32::from(arinsal_term::exact_eq(left, right))
 }
 
-/// Port of utils.c `erts_send_warning_to_logger_str`
-/// (`do_send_to_logger` with `erts_error_logger_warnings`, `warning` by default).
-pub(crate) fn send_warning_to_logger_str(from: Pid, gleader: Term, text: &str) {
-    do_send_to_logger(from.to_term(), gleader, Term::atom(atoms::WARNING), text);
+/// Port of utils.c `erts_send_warning_to_logger_str`.
+pub(crate) fn send_warning_to_logger_str(gleader: Term, text: &str) {
+    do_send_to_logger(erts_error_logger_warnings(), gleader, text);
 }
 
 /// Port of utils.c `erts_send_error_to_logger_str` with the caller's group leader.
-pub(crate) fn send_error_to_logger_str(from: Pid, gleader: Term, text: &str) {
-    do_send_to_logger(from.to_term(), gleader, Term::atom(atoms::ERROR), text);
+pub(crate) fn send_error_to_logger_str(gleader: Term, text: &str) {
+    do_send_to_logger(Term::atom(atoms::ERROR), gleader, text);
 }
 
-/// Port of utils.c `erts_send_error_to_logger_nogl`: no group leader; `from` is
-/// `erts_get_current_pid()`, `None` when a port or the scheduler runs it.
-pub(crate) fn send_error_to_logger_nogl(from: Option<Pid>, text: &str) {
-    crate::drv::utils::send_error_to_logger_nogl(from.and_then(Pid::to_term), text);
+/// Port of utils.c `erts_send_error_to_logger_nogl`: no group leader.
+pub(crate) fn send_error_to_logger_nogl(text: &str) {
+    send_error_to_logger_str(Term::NIL, text);
 }
 
 /// Port of utils.c `erts_send_error_term_to_logger` (`do_send_term_to_logger`): `format` is
 /// the dsprintf buffer, `args` a list on the caller's live heap.
-pub(crate) fn send_error_term_to_logger(from: Pid, gleader: Term, format: &str, args: Term) {
-    do_send_logger_message(
-        from.to_term(),
-        gleader,
-        Term::atom(atoms::ERROR),
-        format,
-        |_| args,
+pub(crate) fn send_error_term_to_logger(gleader: Term, format: &str, args: Term) {
+    do_send_logger_message(Term::atom(atoms::ERROR), gleader, format, |_| args);
+}
+
+/// `do_send_to_logger`: use format `~s~n` and the text as its single argument.
+// Port of erts/emulator/beam/utils.c (do_send_to_logger), OTP-29.1.1.
+fn do_send_to_logger(tag: Term, gleader: Term, text: &str) {
+    do_send_logger_message(tag, gleader, "~s~n", |builder| {
+        let text = builder.string_to_list(text);
+        builder.list_from_iter([text])
+    });
+}
+
+/// Build the logger event and append it with the destination read at enqueue time.
+// Port of erts/emulator/beam/utils.c (do_allocate_logger_message, do_send_logger_message),
+// OTP-29.1.1.
+fn do_send_logger_message(
+    tag: Term,
+    gleader: Term,
+    format: &str,
+    args: impl FnOnce(&mut TermBuilder<ProcessHeap>) -> Term,
+) {
+    let from = crate::erl_process::erts_get_current_pid();
+    // `ts = ERTS_MONOTONIC_TO_USEC(erts_os_system_time())` (utils.c:792).
+    let ts: i64 = crate::erl_time_sup::erts_os_system_time() / 1_000;
+    let mut heap = ProcessHeap::with_words(format.len() * 2 + 512);
+    let event = (|| {
+        let mut builder = TermBuilder::new(&mut heap);
+        let format = builder.string_to_list(format);
+        let args = args(&mut builder);
+        let time = Term::small(ts).ok_or(TermError::SystemLimit)?;
+        let el_tag = if tag == Term::atom(atoms::INFO) {
+            Term::atom(atoms::INFO_MSG)
+        } else if tag == Term::atom(atoms::WARNING) {
+            Term::atom(atoms::WARNING_MSG)
+        } else {
+            Term::atom(atoms::ERROR)
+        };
+        let mut random = || erts_sched_local_random(0);
+        let md = builder.flatmap_from_pairs_with_random(
+            &[
+                (Term::atom(atoms::EMULATOR), Term::atom(atoms::TRUE)),
+                (Term::atom(atoms::TAG), el_tag),
+            ],
+            &mut random,
+        )?;
+        let mut pairs = vec![(Term::atom(atoms::ERROR_LOGGER), md)];
+        if gleader != Term::NIL {
+            // `ERTS_MAKE_AM("gl")`.
+            let gl = arinsal_term::global_atoms()
+                .intern("gl")
+                .expect("logger atom");
+            pairs.push((Term::atom(gl), gleader));
+        }
+        if let Some(pid) = from {
+            pairs.push((Term::atom(atoms::PID), pid));
+        }
+        pairs.push((Term::atom(atoms::TIME), time));
+        let md = builder.flatmap_from_pairs_with_random(&pairs, &mut random)?;
+        builder.tuple(&[Term::atom(atoms::LOG), tag, format, args, md])
+    })();
+    let Ok(term) = event else {
+        return;
+    };
+    let literals = arinsal_term::copy_literal_areas();
+    let words = arinsal_term::size_object_litopt(term, &literals);
+    let mut message_heap = MessageHeapBlock::with_words(words);
+    let term = arinsal_term::copy_struct_litopt(term, &mut message_heap, words, &literals);
+    erts_queue_error_logger_message(
+        from.unwrap_or(Term::NIL),
+        (term, Some(MessageHeap::Heap(message_heap))),
     );
 }
 

@@ -500,6 +500,53 @@ fn dist_mixed_fragmented_send_sender_killed_while_parked() {
     assert!(arinsal_output.contains(expected), "{arinsal_output}");
 }
 
+/// The exit signals of the exit continuation carry the exiting process's sequential trace token
+/// (erl_process.c erts_proc_exit_handle_dist_link and proc_exit_handle_pend_spawn_monitors:
+/// `erts_dsig_send_exit_tt(..., SEQ_TRACE_TOKEN(c_p))`): the sender's system tracer gets the
+/// `{'EXIT', From, Reason}` send event, and a linked peer process receives the token.
+#[test]
+fn dist_exit_signals_carry_the_seq_trace_token_like_otp() {
+    const SCRIPT: &str = r#"
+        N = NODE, pong = net_adm:ping(N), Me = self(),
+        Tracer = spawn(fun() -> (fun Loop() ->
+            receive
+                {seq_trace, Label, {send, _, From, To, {'EXIT', From2, Reason}}} ->
+                    Me ! {traced, Label, From =:= From2, node(To) =:= N, Reason}, Loop();
+                _ -> Loop()
+            end end)() end),
+        seq_trace:set_system_tracer(Tracer),
+        Remote = spawn(N, erlang, apply, [fun() ->
+            process_flag(trap_exit, true), Me ! {ready, self()},
+            receive {'EXIT', _, R} ->
+                Token = seq_trace:get_token(label), seq_trace:set_token([]), Me ! {got, R, Token}
+            end end, []]),
+        receive {ready, Remote} -> ok after 10000 -> exit(no_ready) end,
+        Arm = fun() -> seq_trace:set_token(label, 17), seq_trace:set_token(send, true) end,
+        Linked = spawn(fun() -> link(Remote), Me ! linked, receive die -> Arm(), exit(linked_boom) end end),
+        receive linked -> ok after 10000 -> exit(no_link) end,
+        Linked ! die,
+        Got = receive {got, R1, T1} -> {R1, T1} after 10000 -> no_exit end,
+        LinkEvent = receive {traced, _, _, _, linked_boom} = E1 -> E1 after 10000 -> no_event end,
+        spawn(fun() -> Arm(), spawn_request(N, timer, sleep, [infinity], [link]), exit(pending_boom) end),
+        SpawnEvent = receive {traced, _, _, _, pending_boom} = E2 -> E2 after 10000 -> no_event end,
+        seq_trace:set_system_tracer(false),
+        io:format("DIST_MIXED_OK ~w~n", [{Got, LinkEvent, SpawnEvent}])
+    "#;
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let script = SCRIPT.replace("NODE", &node_literal(&node));
+    let result = |output: String| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK"))
+            .expect("the script prints its result")
+            .to_owned()
+    };
+    let otp = result(otp_eval(&cookie, &script));
+    let arinsal = result(arinsal_eval(&cookie, &host, &script));
+    assert_eq!(arinsal, otp);
+}
+
 /// A process with remote links and remote watchers exits with a large, non-immediate reason
 /// on a 1 KB distribution buffer. The exit signals are sent from the exit continuation's
 /// DIST_LINKS and DIST_MONITORS phases (erl_process.c erts_continue_exit_process,
@@ -537,6 +584,53 @@ fn dist_mixed_exit_large_reason_dist_links_and_monitors() {
     assert!(otp_output.contains(expected), "{otp_output}");
     let arinsal_output = arinsal_eval_with_dist_buffer(&cookie, &host, &expression, Some("1"));
     assert!(arinsal_output.contains(expected), "{arinsal_output}");
+}
+
+/// The yields of an exit with a non-immediate reason through the distribution phases of
+/// erts_continue_exit_process (ERTS_CONTINUE_EXIT_DIST_LINKS and _DIST_MONITORS): each phase
+/// runs on the exit's budget, charged what each erts_dsig_send used, and yields where it
+/// ends. `out_exiting` trace events count the yields, on `erl` and on Arinsal, against the
+/// same OTP peer. Pending spawns are not counted: which spawn replies are still in transit
+/// when the exit starts depends on timing, on `erl` as well.
+#[test]
+fn dist_exit_phase_yields_match_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Self=self(), ",
+            "Yields=fun(Setup) -> ",
+            "P=spawn(fun() -> Setup(), Self ! ready, receive go -> exit({{shutdown,dist_exit}}) end end), ",
+            "receive ready -> ok end, 1=erlang:trace(P,true,[running,exiting]), ",
+            "MRef=monitor(process,P), P ! go, receive {{'DOWN',MRef,_,_,_}} -> ok end, ",
+            "TRef=erlang:trace_delivered(P), receive {{trace_delivered,P,TRef}} -> ok end, ",
+            "Count=fun C(K) -> receive {{trace,P,out_exiting,_}} -> C(K+1); ",
+            "{{trace,P,out_exited,_}} -> K; {{trace,P,_,_}} -> C(K) end end, ",
+            "Count(0) end, ",
+            "Links=fun(K) -> fun() -> [spawn_link(N,fun() -> receive stop -> ok end end) ",
+            "|| _ <- lists:seq(1,K)] end end, ",
+            "Monitors=fun(K) -> fun() -> Me=self(), ",
+            "[spawn(N,fun() -> monitor(process,Me), Me ! monitoring, ",
+            "receive {{'DOWN',_,_,_,_}} -> ok end end) || _ <- lists:seq(1,K)], ",
+            "[receive monitoring -> ok end || _ <- lists:seq(1,K)] end end, ",
+            "R=[{{links,[Yields(Links(K)) || K <- [10,1000,4000]]}}, ",
+            "{{monitors,[Yields(Monitors(K)) || K <- [10,1000,4000]]}}], ",
+            "io:format(\"DIST_MIXED_OK exit_yields ~w~n\", [R])"
+        ),
+        n = n
+    );
+    let otp_output = otp_eval(&cookie, &expression);
+    let line = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK exit_yields"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no result line: {output}"))
+    };
+    let expected = line(&otp_output);
+    let arinsal_output = arinsal_eval(&cookie, &host, &expression);
+    similar_asserts::assert_eq!(expected, line(&arinsal_output));
 }
 
 #[test]

@@ -21,6 +21,7 @@ use std::cell::Cell;
 
 // Port of erts/emulator/beam/erl_port.h:362-381 (ERTS_PORT_REDS_*), OTP-29.1.1.
 const CONTEXT_REDS: i32 = 4000;
+const REDS_CMD_OUTPUTV: i32 = CONTEXT_REDS / 100;
 const REDS_CMD_OUTPUT: i32 = CONTEXT_REDS / 100;
 const REDS_EXIT: i32 = CONTEXT_REDS / 100;
 const REDS_CONNECT: i32 = CONTEXT_REDS / 200;
@@ -237,15 +238,6 @@ fn caller_data(pid: Pid) -> u64 {
     packed_pid(pid)
 }
 
-// Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
-// finalize_imm_drv_call), OTP-29.1.1.
-// The caller (`c_p`) traces its own `out`/`in` around the immediate call (trace_sched).
-fn trace_immediate_process(p: &mut crate::CP<'_>, what: arinsal_term::Atom) {
-    if crate::trace::is_traced_word(p.process().erts_trace_flags(), crate::trace::SCHED_PROCS) {
-        crate::trace::trace_sched(p.proc_ptr(), crate::trace::SCHED_PROCS, what);
-    }
-}
-
 /// Port of erts/emulator/beam/io.c:1468 (call_driver_output): the bang form checks the
 /// connected process first.
 fn call_driver_output(
@@ -444,30 +436,21 @@ pub(crate) fn output(
             let Some(mut buf) = OutputvBuf::build(data) else {
                 return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
             };
-            let reductions_left = u32::try_from(p.heap().abi.fcalls.max(0)).unwrap_or(0);
             match drv.try_imm_call(
+                Some(p),
                 SFLGS_INVALID_LOOKUP,
                 invalid_flags,
                 asynchronous,
                 "command",
-                reductions_left,
             ) {
                 Ok(imm) => {
-                    // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
-                    // finalize_imm_drv_call), OTP-29.1.1.
-                    trace_immediate_process(p, arinsal_term::atoms::OUT);
                     buf.with_ev_mut(|ev| {
                         call_driver_outputv(handle, drv, flags.bang, Some(caller), from, ev);
                     });
-                    let reductions_used = imm.reductions_used();
-                    drop(imm);
-                    trace_immediate_process(p, arinsal_term::atoms::IN);
+                    imm.finalize(Some(p));
                     drop(buf);
-                    // BUMP_REDS on FCALLS; the slice folds it (`fold_fcalls`).
-                    crate::natives::bif::bump_reds(
-                        p,
-                        i32::try_from(reductions_used).unwrap_or(i32::MAX),
-                    );
+                    // io.c:1906-1907: `BUMP_REDS(c_p, ERTS_PORT_REDS_CMD_OUTPUTV)`.
+                    crate::natives::bif::bump_reds(p, REDS_CMD_OUTPUTV);
                     return PortOp::Done;
                 }
                 Err(ImmFail::InvalidPort) => return PortOp::Dropped,
@@ -527,18 +510,14 @@ pub(crate) fn output(
         let Some(mut buf) = OutputBuf::build_try_call(data) else {
             return bad_port_signal(p, handle, drv, flags.bang, true, want_ref);
         };
-        let reductions_left = u32::try_from(p.heap().abi.fcalls.max(0)).unwrap_or(0);
         match drv.try_imm_call(
+            Some(p),
             SFLGS_INVALID_LOOKUP,
             invalid_flags,
             asynchronous,
             "command",
-            reductions_left,
         ) {
             Ok(imm) => {
-                // Port of erts/emulator/beam/io.c:1005-1055 (try_imm_drv_call and
-                // finalize_imm_drv_call), OTP-29.1.1.
-                trace_immediate_process(p, arinsal_term::atoms::OUT);
                 call_driver_output(
                     handle,
                     drv,
@@ -547,15 +526,10 @@ pub(crate) fn output(
                     from,
                     buf.as_slice_mut(),
                 );
-                let reductions_used = imm.reductions_used();
-                drop(imm);
-                trace_immediate_process(p, arinsal_term::atoms::IN);
+                imm.finalize(Some(p));
                 drop(buf);
-                // BUMP_REDS on FCALLS; the slice folds it (`fold_fcalls`).
-                crate::natives::bif::bump_reds(
-                    p,
-                    i32::try_from(reductions_used).unwrap_or(i32::MAX),
-                );
+                // io.c:2070-2071: `BUMP_REDS(c_p, ERTS_PORT_REDS_CMD_OUTPUT)`.
+                crate::natives::bif::bump_reds(p, REDS_CMD_OUTPUT);
                 return PortOp::Done;
             }
             Err(ImmFail::InvalidPort) => return PortOp::Dropped,
@@ -604,16 +578,10 @@ pub(crate) fn control(
 ) -> Term {
     let sched_flags = drv.sched_flags();
     if sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
-        match drv.try_imm_call(
-            SFLGS_INVALID_LOOKUP,
-            0,
-            false,
-            "control",
-            (CONTEXT_REDS / 10) as u32,
-        ) {
+        match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "control") {
             Ok(imm) => {
                 let reply = call_driver_control(drv, caller, op, &bytes);
-                drop(imm);
+                imm.finalize(Some(p));
                 let Some(reply) = reply else {
                     return Term::atom(arinsal_term::atoms::BADARG);
                 };
@@ -795,23 +763,17 @@ pub(super) fn call(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, op: u32, da
     };
     let caller = p.process().self_pid().expect("a port caller has a pid");
     if flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
-        match drv.try_imm_call(
-            SFLGS_INVALID_LOOKUP,
-            0,
-            false,
-            "call",
-            p.heap().abi.fcalls.max(0) as u32,
-        ) {
+        match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "call") {
             Ok(imm) => {
                 let result = call_driver_call(handle, drv, caller, op, &bytes);
-                drop(imm);
+                imm.finalize(Some(p));
                 let result = result.as_deref().and_then(|bytes| {
                     let (words, body) = erts_decode_ext_size(bytes)?;
                     // `erts_factory_proc_prealloc_init(&factory, c_p, hsz)` ... close.
                     let mark = p.heap_mut().factory_mark();
                     let term = {
                         let mut factory = HeapReservation::new(p.heap_mut(), words + 3);
-                        erts_decode_ext(&mut factory, body).map(|term| {
+                        erts_decode_ext(&mut factory, body, 0).map(|(term, _)| {
                             TermBuilder::new(&mut factory)
                                 .tuple2(Term::atom(arinsal_term::atoms::OK), term)
                         })
@@ -901,7 +863,7 @@ fn decode_port_call_result(
     words: usize,
     body: arinsal_external::external_dec_size::ValidatedBytes<'_>,
 ) -> Option<Term> {
-    let term = erts_decode_ext(&mut HeapReservation::new(&mut *heap, words), body)?;
+    let (term, _) = erts_decode_ext(&mut HeapReservation::new(&mut *heap, words), body, 0)?;
     // `erts_produce_heap(&factory, 3, ERTS_QUEUE_PORT_SCHED_OP_REPLY_SIZE)`.
     let mut tuple = HeapReservation::with_extra(heap, 3, REPLY_WORDS);
     Some(TermBuilder::new(&mut tuple).tuple2(Term::atom(arinsal_term::atoms::OK), term))
@@ -910,37 +872,45 @@ fn decode_port_call_result(
 // Port of erts/emulator/beam/io.c:4872 (erts_port_info) and :4826 (port_sig_info), OTP-29.1.1.
 pub(super) fn info(p: &mut crate::CP<'_>, handle: &Port, item: Option<Term>) -> Term {
     let drv = handle;
-    let reductions_left = p.heap().abi.fcalls.max(0) as u32;
-    match drv.try_imm_call(SFLGS_INVALID_LOOKUP, 0, false, "info", reductions_left) {
+    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "info") {
         Ok(imm) => {
             let registered_name = handle.registered_atom();
             let mut words = 0;
-            let Some(value) = make_port_info_term::<MessageHeapBuilder<'_>>(
+            let sized = make_port_info_term::<MessageHeapBuilder<'_>>(
                 None,
                 &mut words,
                 handle,
                 item,
                 registered_name,
-            ) else {
+            );
+            // `make_port_info_term(&hp_start, &hp, &hsz, &bp, prt, item)` builds in a heap
+            // fragment while the port is locked; the copy to c_p comes after the finalize.
+            let mut fragment = (sized.is_some() && words != 0)
+                .then(|| arinsal_term::message::NodeFragment::new_message_buffer(words));
+            let value = match (sized, fragment.as_mut()) {
+                (None, _) => None,
+                (Some(value), None) => Some((value, 0)),
+                (Some(_), Some(fragment)) => {
+                    let mut fragment_heap = fragment.fragment_mut();
+                    fragment_heap
+                        .build_message_heap(|heap| {
+                            make_port_info_term(Some(heap), &mut 0, handle, item, registered_name)
+                        })
+                        .map(|value| (value, fragment_heap.used()))
+                }
+            };
+            imm.finalize(Some(p));
+            let Some((value, used)) = value else {
                 return Term::atom(arinsal_term::atoms::BADARG);
             };
-            let result = if words == 0 {
-                drop(imm);
+            let result = if used == 0 {
                 value
             } else {
-                let mut fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
-                let mut fragment_heap = fragment.fragment_mut();
-                let Some(value) = fragment_heap.build_message_heap(|heap| {
-                    make_port_info_term(Some(heap), &mut 0, handle, item, registered_name)
-                }) else {
-                    return Term::atom(arinsal_term::atoms::BADARG);
-                };
-                let used = fragment_heap.used();
-                drop(imm);
                 MessageHeapBuilder::with_process_heap(p.heap_mut(), used, |heap| {
                     arinsal_term::copy_struct(value, heap, used)
                 })
             };
+            drop(fragment);
             crate::natives::bif::bump_reds(p, REDS_INFO);
             return result;
         }
@@ -1067,16 +1037,10 @@ pub(crate) fn exit(
     reason: Term,
     want_ref: bool,
 ) -> PortOp {
-    match drv.try_imm_call(
-        SFLGS_INVALID_LOOKUP,
-        0,
-        !want_ref,
-        "close",
-        (CONTEXT_REDS / 10) as u32,
-    ) {
+    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, !want_ref, "close") {
         Ok(imm) => {
             let done = deliver_exit(handle, bang, from, reason, false, true);
-            drop(imm);
+            imm.finalize(Some(p));
             if done {
                 crate::natives::bif::bump_reds(p, REDS_EXIT);
             }
@@ -1172,16 +1136,10 @@ pub(crate) fn connect(
     want_ref: bool,
 ) -> PortOp {
     let caller = p.process().self_pid().expect("a port caller has a pid");
-    match drv.try_imm_call(
-        SFLGS_INVALID_LOOKUP,
-        0,
-        !want_ref,
-        "connect",
-        (CONTEXT_REDS / 10) as u32,
-    ) {
+    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, !want_ref, "connect") {
         Ok(imm) => {
             let done = set_port_connected(handle, bang, from, to);
-            drop(imm);
+            imm.finalize(Some(p));
             if done {
                 crate::natives::bif::bump_reds(p, REDS_CONNECT);
                 return PortOp::Done;
@@ -1262,18 +1220,10 @@ pub(super) fn bad_port_signal(
 ) -> PortOp {
     let caller = p.process().self_pid().expect("port operation has a caller");
     let flags = (if bang { SIG_BANG } else { 0 }) | (if bad_output { SIG_BAD_OUTPUT } else { 0 });
-    match drv.try_imm_call(
-        SFLGS_INVALID_LOOKUP,
-        0,
-        !want_ref,
-        "command",
-        (CONTEXT_REDS / 10) as u32,
-    ) {
+    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, !want_ref, "command") {
         Ok(imm) => {
-            // io.c (try_imm_drv_call) leaves c_p current while the port lock is held.
-            // utils.c (do_allocate_logger_message) uses its pid even for no-gl reports.
-            badsig_received(handle, flags, Some(caller));
-            drop(imm);
+            badsig_received(handle, flags);
+            imm.finalize(Some(p));
             crate::natives::bif::bump_reds(p, REDS_BADSIG);
             return PortOp::Badarg;
         }
@@ -1293,12 +1243,12 @@ pub(super) fn bad_port_signal(
 }
 
 // Port of erts/emulator/beam/io.c (badsig_received), OTP-29.1.1.
-fn badsig_received(port: &Port, flags: u32, current_pid: Option<Pid>) {
+fn badsig_received(port: &Port, flags: u32) {
     if flags & SIG_BAD_OUTPUT != 0 {
-        crate::utils::send_error_to_logger_nogl(
-            current_pid,
-            &format!("Bad value on output port '{}'\n", port.port_name()),
-        );
+        crate::utils::send_error_to_logger_nogl(&format!(
+            "Bad value on output port '{}'\n",
+            port.port_name()
+        ));
     }
     if flags & SIG_BANG != 0 {
         send_badsig(port, port.id());
@@ -1308,11 +1258,7 @@ fn badsig_received(port: &Port, flags: u32, current_pid: Option<Pid>) {
 // Port of erts/emulator/beam/io.c (port_badsig), OTP-29.1.1.
 fn port_badsig(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     if op == SigOp::Exec && state & SFLGS_INVALID_LOOKUP == 0 {
-        badsig_received(
-            port.expect("executing bad signal has a port"),
-            data.flags,
-            None,
-        );
+        badsig_received(port.expect("executing bad signal has a port"), data.flags);
     }
     data.reply_atom(port, atoms::BADARG);
     REDS_BADSIG
@@ -1320,18 +1266,14 @@ fn port_badsig(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -
 
 /// Port of erts/emulator/beam/io.c (erts_port_link), OTP-29.1.1.
 /// Returns `false` when the port is gone (`ERTS_PORT_OP_BADARG`).
-pub(crate) fn link(port: &Port, pid: Pid) -> bool {
+pub(crate) fn link(p: &mut crate::CP<'_>, port: &Port, pid: Pid) -> bool {
     let link = crate::proc_create::port_peer_link(pid);
-    match port.try_imm_call(
-        SFLGS_INVALID_LOOKUP,
-        0,
-        true,
-        "link",
-        (CONTEXT_REDS / 10) as u32,
-    ) {
+    match port.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, "link") {
         Ok(imm) => {
             port_link_signal(port, pid, link);
-            drop(imm);
+            imm.finalize(Some(p));
+            // io.c:2713: `BUMP_REDS(c_p, ERTS_PORT_REDS_LINK)`.
+            crate::natives::bif::bump_reds(p, REDS_LINK);
         }
         Err(ImmFail::InvalidPort) => return false,
         Err(_) => schedule(
@@ -1390,11 +1332,10 @@ pub(super) fn unlink(
     operation: UnlinkOp,
 ) -> Option<Term> {
     let synchronous = super::ERTS_PORT_SYNCHRONOUS_OPS.load(Ordering::Relaxed);
-    let reductions_left = p.heap().abi.fcalls.max(0) as u32;
-    match drv.try_imm_call(SFLGS_DEAD, 0, !synchronous, "unlink", reductions_left) {
+    match drv.try_imm_call(Some(p), SFLGS_DEAD, 0, !synchronous, "unlink") {
         Ok(imm) => {
             port_unlink(handle, operation);
-            drop(imm);
+            imm.finalize(Some(p));
             crate::natives::bif::bump_reds(p, REDS_UNLINK);
             return None;
         }
@@ -1440,11 +1381,10 @@ fn port_sig_unlink(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigDa
 /// Complete a port-originated unlink, immediately or from the port task queue.
 // Port of erts/emulator/beam/io.c (erts_port_unlink_ack, port_sig_unlink_ack), OTP-29.1.1.
 pub(super) fn unlink_ack(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, operation: UnlinkOp) {
-    let reductions_left = p.heap().abi.fcalls.max(0) as u32;
-    match drv.try_imm_call(SFLGS_DEAD, 0, true, "unlink", reductions_left) {
+    match drv.try_imm_call(Some(p), SFLGS_DEAD, 0, true, "unlink") {
         Ok(imm) => {
             port_unlink_ack(handle, operation);
-            drop(imm);
+            imm.finalize(Some(p));
             crate::natives::bif::bump_reds(p, REDS_UNLINK_ACK);
         }
         Err(ImmFail::InvalidPort) => drop(operation),
@@ -1484,12 +1424,11 @@ pub(crate) fn monitor(
     port: &Port,
     target: crate::proc_create::ProcessMonitor,
 ) -> Result<(), crate::proc_create::ProcessMonitor> {
-    let reductions = p.heap().abi.fcalls.max(0) as u32;
-    match port.try_imm_call(SFLGS_INVALID_LOOKUP, 0, true, "monitor", reductions) {
+    match port.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, "monitor") {
         Ok(imm) => {
             port.lt_monitors
                 .with(port, |monitors| monitors.insert(target));
-            drop(imm);
+            imm.finalize(Some(p));
             crate::natives::bif::bump_reds(p, REDS_MONITOR);
         }
         Err(ImmFail::InvalidPort) => return Err(target),
@@ -1536,14 +1475,24 @@ fn port_sig_monitor(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigDa
 /// (`port_sig_demonitor`), OTP-29.1.1. The origin monitor is already gone; this
 /// deletes the target half on the port, or drops it when the signal is aborted.
 pub(crate) fn demonitor(
+    p: &mut crate::CP<'_>,
     handle: &Port,
     drv: &Port,
-    caller: Pid,
     origin: crate::proc_create::ProcessMonitor,
 ) {
-    if demonitor_now(handle, drv, &origin) {
-        return;
+    match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, "demonitor") {
+        Ok(imm) => {
+            let _ = handle
+                .lt_monitors
+                .with(handle, |monitors| monitors.remove_target_of(&origin));
+            imm.finalize(Some(p));
+            crate::natives::bif::bump_reds(p, REDS_DEMONITOR);
+            return;
+        }
+        Err(ImmFail::InvalidPort) => return,
+        Err(_) => {}
     }
+    let caller = p.pid();
     schedule(
         drv,
         caller,
@@ -1570,32 +1519,6 @@ fn port_sig_demonitor(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSi
     }
     REDS_DEMONITOR
 }
-/// `erts_port_demonitor` when the port is free (`try_imm_drv_call`): `false` when the signal
-/// has to be scheduled as a port task.
-pub(crate) fn demonitor_now(
-    handle: &Port,
-    drv: &Port,
-    origin: &crate::proc_create::ProcessMonitor,
-) -> bool {
-    match drv.try_imm_call(
-        SFLGS_INVALID_LOOKUP,
-        0,
-        true,
-        "demonitor",
-        (CONTEXT_REDS / 10) as u32,
-    ) {
-        Ok(imm) => {
-            let _ = handle
-                .lt_monitors
-                .with(handle, |monitors| monitors.remove_target_of(origin));
-            drop(imm);
-            true
-        }
-        Err(ImmFail::InvalidPort) => true,
-        Err(_) => false,
-    }
-}
-
 /// `trace_port(prt, am_getting_linked | am_getting_unlinked, Pid, F_TRACE_PORTS)`.
 fn trace_link(id: Term, pid: Pid, what: arinsal_term::Atom) {
     if let Some(pid_term) = pid.to_term() {

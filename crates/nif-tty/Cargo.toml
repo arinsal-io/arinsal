@@ -12,11 +12,11 @@ workspace = true
 [dependencies]
 arinsal_nif.workspace = true
 arinsal_term.workspace = true
-arinsal_etf.workspace = true
+arinsal_drv.workspace = true
 libc = "0.2.175"
 
 [dev-dependencies]
+arinsal_etf.workspace = true
 arinsal_difftest.workspace = true
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
 arinsal_vm = { path = "../vm" }
 similar-asserts = "2"

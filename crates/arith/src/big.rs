@@ -403,6 +403,19 @@ pub fn erts_big_to_binary_bytes(term: Term, base: usize, buf: &mut [u8]) -> usiz
     raw::erts_big_to_binary_bytes(term, base, buf)
 }
 
+/// `erts_big_to_string(x, base, buf, buf_sz)`: writes the characters of bignum `x` at the end
+/// of `buf` (at least `big_integer_estimate(x, base) + 1` bytes) and returns them; erts also
+/// stores a terminating NUL in the last byte.
+// Port of erts/emulator/beam/big.c:3317-3324 (erts_big_to_string), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+pub fn erts_big_to_string(term: Term, base: usize, buf: &mut [u8]) -> &[u8] {
+    let (text, nul) = buf.split_at_mut(buf.len() - 1);
+    nul[0] = 0;
+    let n = raw::erts_big_to_binary_bytes(term, base, text);
+    &text[text.len() - n..]
+}
+
 /// `big_integer_estimate(x, base)` of a bignum `x`: its maximum character count in `base`.
 // Port of erts/emulator/beam/big.c:2589-2597 (big_integer_estimate), OTP-29.1.1.
 pub fn big_integer_estimate(term: Term, base: usize) -> usize {

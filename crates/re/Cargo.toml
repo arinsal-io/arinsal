@@ -18,8 +18,3 @@ arinsal_etf.workspace = true
 
 [build-dependencies]
 cc = "1.2.38"
-
-[dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
-arinsal_difftest.workspace = true
-similar-asserts = "2"

@@ -712,12 +712,12 @@ impl Process {
     pub(crate) fn begin_exit(
         &self,
         esdp: &ErtsSchedulerData,
-        delete_unalive_refs: impl FnOnce(),
+        detach: impl FnOnce(),
         detach_dist_entry: impl FnOnce(),
     ) {
         let mut held = ProcLocksHeld::new(self);
         held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
-        delete_unalive_refs();
+        detach();
         {
             let _rq = esdp.runq().lock();
             debug_assert!(
@@ -728,6 +728,10 @@ impl Process {
             crate::erts_ptab_delete_element(self.pid());
         }
         self.proc_state().fetch_or(psflg::FREE, Ordering::Release);
+        // `p->rcount = 0` (erl_process.c, ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER): a suspend
+        // taken before the exit must not outlive a later resume of a pending-spawn wait. Done
+        // here, where STATUS, which guards `rcount`, is already held.
+        *self.rcount_mut(held.status.as_mut().expect("STATUS held")) = 0;
         detach_dist_entry();
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
     }

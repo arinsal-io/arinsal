@@ -397,22 +397,29 @@ pub fn dec_term<H: HeapAlloc + ?Sized>(
     dec_term_body(fac, validated, ep, objp, None, flags, &mut reds)
 }
 
-/// `erts_decode_ext(factory, &ext, 0)` on a body `erts_decode_ext_size` validated: the term
-/// built on `heap`, `None` (`THE_NON_VALUE`) when `dec_term` fails.
+/// `ERTS_DIST_EXT_BTT_SAFE`: `dec_term` rejects atoms and exports that do not exist yet.
+// Port of erts/emulator/beam/external.h:134, OTP-29.1.1.
+pub const ERTS_DIST_EXT_BTT_SAFE: u32 = 0x4;
+
+/// `erts_decode_ext(factory, &ext, flags)` on a body `erts_decode_ext_size` validated: the
+/// term built on `heap` and the body bytes `dec_term` consumed (`*ext = ep`), `None`
+/// (`THE_NON_VALUE`) when `dec_term` fails. `flags` is 0 or `ERTS_DIST_EXT_BTT_SAFE`.
 // Port of erts/emulator/beam/external.c:1313 (erts_decode_ext), OTP-29.1.1.
 pub fn erts_decode_ext<H: HeapAlloc + ?Sized>(
     heap: &mut HeapReservation<'_, H>,
     body: ValidatedBytes<'_>,
-) -> Option<Term> {
+    flags: u32,
+) -> Option<(Term, usize)> {
+    debug_assert_eq!(flags & !ERTS_DIST_EXT_BTT_SAFE, 0);
     let mut result = 0;
     let mut flags = DecFlags {
-        safe: false,
+        safe: flags & ERTS_DIST_EXT_BTT_SAFE != 0,
         internal_nc: false,
         attab: None,
         binp: None,
     };
-    dec_term(heap, body, 0, WordPtr::from_word(&mut result), &mut flags).ok()??;
-    Some(term_from_bits(result))
+    let ep = dec_term(heap, body, 0, WordPtr::from_word(&mut result), &mut flags).ok()??;
+    Some((term_from_bits(result), ep))
 }
 
 /// The rare tags of `dec_term`, outlined so the hot loop keeps its cursor, `hp`, `next` and
@@ -1303,7 +1310,7 @@ mod tests {
     /// past the term.
     #[test]
     fn erts_decode_ext_size_rejects_what_erts_rejects() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         use crate::external_dec_size::erts_decode_ext_size;
         for bad in [
             &[][..],
@@ -1332,7 +1339,7 @@ mod tests {
     /// literal) decodes on the dummy factory. Both re-encode to the bytes `erl` produced.
     #[test]
     fn literal_entries_decode_into_the_literal_fragment() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         use crate::external_dec_size::erts_decode_ext_size;
         // term_to_binary({a, [1,2|b], #{k => <<"x">>}, 1 bsl 70, 1.5, "str", fun lists:map/2})
         let rich: &[u8] = &[
@@ -1344,7 +1351,8 @@ mod tests {
         let (words, body) = erts_decode_ext_size(rich).unwrap();
         assert!(words > 0);
         let mut factory = arinsal_term::HeapFragsFactory::new_literal_fragment(words);
-        let value = erts_decode_ext(&mut HeapReservation::new(&mut factory, words), body).unwrap();
+        let (value, _) =
+            erts_decode_ext(&mut HeapReservation::new(&mut factory, words), body, 0).unwrap();
         assert_eq!(crate::encode_term_to_binary(value).unwrap(), rich);
         assert_eq!(factory.close().used_frag_sz(), words);
 
@@ -1356,9 +1364,10 @@ mod tests {
         assert_eq!(words, 0);
         let mut dummy = arinsal_term::DummyHeapFactory;
         let null = std::ptr::null_mut();
-        let value = erts_decode_ext(
+        let (value, _) = erts_decode_ext(
             &mut HeapReservation::static_init(&mut dummy, null, null),
             body,
+            0,
         )
         .unwrap();
         assert_eq!(crate::encode_term_to_binary(value).unwrap(), export);
@@ -1366,7 +1375,7 @@ mod tests {
 
     #[test]
     fn binary_to_term_producer_undoes_failed_resumed_factory() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let mut bytes = vec![104, 2, 109, 0, 0, 4, 0];
         bytes.extend([7; 1024]);
         bytes.extend([116, 0, 0, 0, 2, 97, 1, 97, 2, 97, 1, 97, 3]);
@@ -1425,7 +1434,7 @@ mod tests {
 
     #[test]
     fn dec_term_decodes_immediate_on_zero_word_heap() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let bytes = [97_u8, 42];
         let mut size = B2tSizeState::default();
         let mut reds = i64::MAX;
@@ -1456,7 +1465,7 @@ mod tests {
 
     #[test]
     fn dec_term_writes_floats_and_bignums_on_single_reservation() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         // Tuple of: NEW_FLOAT_EXT(-3.5), SMALL_BIG_EXT(0 with leading zero),
         // SMALL_BIG_EXT(MIN_SMALL), SMALL_BIG_EXT(MAX_SMALL + 1), SMALL_BIG_EXT(-(1 << 100)).
         let mut bytes = vec![104, 5];
@@ -1520,7 +1529,7 @@ mod tests {
 
     #[test]
     fn dec_term_writes_external_identities_records_and_refc_bins_via_hp() {
-        crate::init_test_runtime();
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         // Tuple of 10 elements covering:
         // 0: NEW_PID_EXT (external), 1: V4_PORT_EXT (external),
         // 2..6: NEWER_REFERENCE_EXT (external with 1, 2, 3, 4, 5 words),

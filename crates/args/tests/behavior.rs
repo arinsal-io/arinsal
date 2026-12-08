@@ -207,9 +207,11 @@ fn accepted_ignored_flags_are_reported() {
         &environment(),
     )
     .unwrap();
-    assert_eq!(launch.emulator.ignored.len(), 8);
-    assert_eq!(launch.emulator.ignored[5].value.as_deref(), Some("i"));
-    assert_eq!(launch.emulator.warnings().len(), 7);
+    // `+fnu` is implemented (erts_set_user_requested_filename_encoding), not ignored.
+    assert_eq!(launch.emulator.filename_encoding.as_deref(), Some("u"));
+    assert_eq!(launch.emulator.ignored.len(), 7);
+    assert_eq!(launch.emulator.ignored[4].value.as_deref(), Some("i"));
+    assert_eq!(launch.emulator.warnings().len(), 6);
     assert!(
         launch
             .emulator

@@ -243,6 +243,58 @@ impl Process {
         unsafe { &mut *NativeAbi::rcount_ptr(self.native_abi_ptr()) }
     }
 
+    /// `p->rcount = 0` of the exiting process in ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER,
+    /// written with MAIN only, as erts does: the process is FREE and out of the process table,
+    /// so no `erts_suspend` of another process reaches it any more.
+    // Port of erts/emulator/beam/erl_process.c:14531 (erts_continue_exit_process,
+    // `p->rcount = 0`), OTP-29.1.1.
+    pub(crate) fn erts_exit_clear_rcount(&self) {
+        debug_assert!(self.proc_state().load(Ordering::Acquire) & crate::psflg::FREE != 0);
+        // SAFETY: the process is FREE: erts_pid2proc no longer finds it, so only the exiting
+        // process's own thread, which holds MAIN, writes `rcount`, and a self-suspend of the
+        // pending-spawn phase comes after this write on the same thread.
+        unsafe { *NativeAbi::rcount_ptr(self.native_abi_ptr()) = 0 };
+    }
+
+    /// `if (p->common.tracee.first_ref) reds -= delete_unalive_trace_refs(&p->common)` of
+    /// ERTS_CONTINUE_EXIT_FREE, under all process locks: the summary flags are left as they are.
+    // Port of erts/emulator/beam/erl_process.c:14432 (erts_continue_exit_process) and
+    // erl_trace.c:3746 (delete_unalive_trace_refs), OTP-29.1.1.
+    pub(crate) fn erts_exit_delete_unalive_trace_refs(&self) -> i32 {
+        #[cfg(debug_assertions)]
+        assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCKS_ALL));
+        // The caller holds every process lock, which excludes all readers and writers.
+        self.write_tracee(|refs| {
+            if refs.is_empty() {
+                0
+            } else {
+                crate::trace::delete_unalive_refs(refs)
+            }
+        })
+    }
+
+    /// `delete_all_trace_refs(&p->common)` of ERTS_CONTINUE_EXIT_DONE, with MAIN only: the
+    /// process is FREE and out of the process table, and every tracee reader holds a lock of
+    /// a process it found there or MAIN of this one. The summary flags are left as they are.
+    // Port of erts/emulator/beam/erl_process.c:14789 (erts_continue_exit_process) and
+    // erl_trace.c:3774 (delete_all_trace_refs), OTP-29.1.1.
+    pub(crate) fn erts_exit_delete_all_trace_refs(&self) {
+        debug_assert!(self.proc_state().load(Ordering::Acquire) & crate::psflg::FREE != 0);
+        #[cfg(debug_assertions)]
+        assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
+        // MAIN excludes the MAIN readers and no other reader finds the FREE process.
+        self.write_tracee(|refs| refs.clear());
+    }
+
+    /// Structural write of `p->common.tracee.first_ref`. Callers hold every process lock, or,
+    /// at the end of an exit, MAIN of a FREE process (`delete_all_trace_refs`); they check
+    /// that with the lock checker, and `write` does not reenter tracee access.
+    fn write_tracee<R>(&self, write: impl FnOnce(&mut crate::ErtsTracerRefs) -> R) -> R {
+        // SAFETY: by the callers' lock condition no other thread reads or writes the list
+        // until `write` returns, and `write` takes no other borrow of it.
+        unsafe { self.tracee().write(write) }
+    }
+
     #[inline(always)]
     pub(super) fn native_abi_ptr(&self) -> *const NativeAbi {
         std::ptr::from_ref(self)
@@ -1273,10 +1325,10 @@ impl Process {
         assert!(self.lc_owns(
             crate::process_lock::ERTS_PROC_LOCK_MAIN | crate::process_lock::ERTS_PROC_LOCK_TRACE
         ));
-        // SAFETY: the caller holds ALL, including TRACE. Reentering a tracee writer would
-        // have to take those locks again. The callback has exclusive access to the list.
-        unsafe {
-            self.tracee().write(|refs| {
+        // The caller holds ALL, including TRACE. Reentering a tracee writer would have to
+        // take those locks again. The callback has exclusive access to the list.
+        {
+            self.write_tracee(|refs| {
                 let result = change(refs);
                 let sensitive = self.trace_flags_word().load(Ordering::Relaxed) & sensitive;
                 refs.retain(|reference| reference.flags() != u64::from(sensitive));
@@ -1302,9 +1354,9 @@ impl Process {
         assert!(self.lc_owns(
             crate::process_lock::ERTS_PROC_LOCK_MAIN | crate::process_lock::ERTS_PROC_LOCK_TRACE
         ));
-        // SAFETY: the caller holds ALL and the callback does not reenter tracee access.
-        unsafe {
-            self.tracee().write(|refs| {
+        // The caller holds ALL and the callback does not reenter tracee access.
+        {
+            self.write_tracee(|refs| {
                 let mut flags = 0;
                 for reference in refs.iter() {
                     reference.set_mark(sensitive, on);

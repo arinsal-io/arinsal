@@ -4777,7 +4777,7 @@ impl Process {
     /// `profile_runnable_proc(p, status)` of `process`: reads `p->current` and `p->i` without
     /// the main lock, as the callers hold at most `ERTS_PROC_LOCK_STATUS`.
     // Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc), OTP-29.1.1.
-    fn profile_runnable_proc(&self, active: bool) {
+    pub(crate) fn profile_runnable_proc(&self, active: bool) {
         let delay = erts_thr_progress_unmanaged_delay();
         let exiting = self.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0;
         let (current, i) = proc_ref::raw::code_location(self);
@@ -6219,6 +6219,10 @@ pub struct ErtsSchedulerData {
     pub(crate) dirty_nif_halt_info: AtomicU32,
     /// `erts_no_schedulers`, as each scheduler reads it.
     pub worker_count: usize,
+    /// `esdp->atom_cache_map`: the atom cache map of the signal being encoded on this scheduler
+    /// (`erts_get_atom_cache_map`).
+    // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.atom_cache_map), OTP-29.1.1.
+    pub(crate) atom_cache_map: arinsal_external::dist::ErtsAtomCacheMap,
     /// `sched_get_busy_wait_params(esdp)->tse`: the spin count `scheduler_wait` spins before
     /// it sleeps.
     ssi_spin_count: u32,
@@ -6762,6 +6766,19 @@ impl Process {
         drop(slot);
         drop(unused_qs);
     }
+}
+
+/// `erts_get_current_pid()`: the id of the process in `esdp->current_process`, else in
+/// `esdp->free_process`, of the calling thread's scheduler; `None` (`THE_NON_VALUE`) while it
+/// runs a port or nothing, and off a scheduler.
+// Port of erts/emulator/beam/erl_process.h (erts_get_current_process, erts_get_current_pid),
+// OTP-29.1.1.
+pub(crate) fn erts_get_current_pid() -> Option<Term> {
+    sched_data_key::erts_get_scheduler_data(|esdp| {
+        let process = esdp.current_process().or_else(|| esdp.free_process())?;
+        process.self_pid().and_then(Pid::to_term)
+    })
+    .flatten()
 }
 
 /// Take a reference to the process the scheduler is executing.
@@ -11192,6 +11209,8 @@ fn build_normal_scheduler_data(
         current_port: Cell::new(std::ptr::null()),
         ref_unique: unique::SchedRefUnique::new_normal(id as u32 + 1),
         worker_count: workers,
+        // init_scheduler_data: erts_init_atom_cache_map(&esdp->atom_cache_map).
+        atom_cache_map: arinsal_external::dist::ErtsAtomCacheMap::default(),
         virtual_reds: Cell::new(0),
         rand_state: Cell::new(0),
         nif_select_fds: [const { Cell::new(-1) }; 5],
@@ -11620,6 +11639,8 @@ fn build_dirty_scheduler_data(
         current_port: Cell::new(std::ptr::null()),
         ref_unique: unique::SchedRefUnique::new_dirty(thr_id),
         worker_count: workers,
+        // init_scheduler_data: erts_init_atom_cache_map(&esdp->atom_cache_map).
+        atom_cache_map: arinsal_external::dist::ErtsAtomCacheMap::default(),
         virtual_reds: Cell::new(0),
         rand_state: Cell::new(0),
         nif_select_fds: [const { Cell::new(-1) }; 5],

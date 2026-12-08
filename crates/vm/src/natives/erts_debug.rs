@@ -2220,12 +2220,12 @@ pub(crate) fn internal_state_set(
             // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_set_internal_state_2,
             // available_internal_state), OTP-29.1.1: "Process %T [on node %T ]enabled ...".
             let mut text = b"Process ".to_vec();
-            arinsal_term::printf_term::erts_printf_t(&mut text, pid, -1);
+            arinsal_arith::printf_term::erts_printf_t(&mut text, pid, -1);
             text.push(b' ');
             if crate::node_tables::is_alive() {
                 let (sysname, _) = crate::node_tables::this_node();
                 text.extend_from_slice(b"on node ");
-                arinsal_term::printf_term::erts_printf_t(
+                arinsal_arith::printf_term::erts_printf_t(
                     &mut text,
                     crate::atom_cache::put(sysname),
                     -1,
@@ -2237,7 +2237,7 @@ pub(crate) fn internal_state_set(
         );
             let text = String::from_utf8_lossy(&text);
             let group_leader = p.heap().abi.group_leader;
-            crate::utils::send_warning_to_logger_str(p.process().pid(), group_leader, &text);
+            crate::utils::send_warning_to_logger_str(group_leader, &text);
         }
         return Term::atom(if previous {
             arinsal_term::atoms::TRUE
@@ -2538,7 +2538,7 @@ pub(crate) fn internal_state_set(
         // `erts_exit(ERTS_ABORT_EXIT, "%T\n", BIF_ARG_2)`.
         Some("abort") => {
             let mut text = Vec::new();
-            arinsal_term::printf_term::erts_printf_t(&mut text, value, -1);
+            arinsal_arith::printf_term::erts_printf_t(&mut text, value, -1);
             eprintln!("{}", String::from_utf8_lossy(&text));
             std::process::abort();
         }
@@ -2546,7 +2546,7 @@ pub(crate) fn internal_state_set(
         // `erts_exit(ERTS_DUMP_EXIT, "%T", bif_arg_2)`.
         Some("broken_halt") => {
             let mut text = Vec::new();
-            arinsal_term::printf_term::erts_printf_t(&mut text, value, -1);
+            arinsal_arith::printf_term::erts_printf_t(&mut text, value, -1);
             eprintln!("{}", String::from_utf8_lossy(&text));
             std::process::exit(1);
         }

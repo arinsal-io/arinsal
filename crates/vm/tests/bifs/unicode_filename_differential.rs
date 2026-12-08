@@ -48,3 +48,52 @@ run() ->
         .unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }
+
+/// `+fn` and `+pc` (erl_init.c -fn/-pc into erl_sys_common_misc.c): the native file name
+/// encoding, the warning type of an undecodable name and the printable range, as `erl` with
+/// the same flags and locale reports them.
+#[test]
+fn filename_and_printable_flags_match_otp() {
+    use arinsal_difftest::child::CommandExt as _;
+    let arinsal =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
+    assert!(arinsal.is_file(), "build target/debug/arinsal first");
+    let eval = "io:format(\"~w~n\", [{file:native_name_encoding(), io:printable_range(), \
+                prim_file:internal_native2name(<<255>>), prim_file:is_translatable(<<255>>), \
+                try prim_file:internal_name2native([256]) catch C:R -> {C, R} end}]), halt().";
+    let flag_sets: &[&[&str]] = &[
+        &[],
+        &["+fnl"],
+        &["+fnu"],
+        &["+fnue"],
+        &["+fnui"],
+        &["+fna"],
+        &["+fnai"],
+        &["+pc", "unicode"],
+        &["+pc", "latin1"],
+    ];
+    for locale in ["C", "C.UTF-8"] {
+        for flags in flag_sets {
+            let run = |program: &std::path::Path| {
+                let output = std::process::Command::new(program)
+                    .args(*flags)
+                    .args(["-noshell", "-eval", eval])
+                    .env("LC_ALL", locale)
+                    .output_polled()
+                    .expect("spawn");
+                assert!(
+                    output.status.success(),
+                    "{} {flags:?} failed: {}",
+                    program.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            };
+            assert_eq!(
+                run(std::path::Path::new("erl")),
+                run(&arinsal),
+                "LC_ALL={locale} {flags:?}"
+            );
+        }
+    }
+}

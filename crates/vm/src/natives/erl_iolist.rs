@@ -17,7 +17,7 @@ use crate::natives::erl_iolist_generic::{
 };
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::raw::{BinRef, Cons};
+use arinsal_term::raw::Cons;
 use arinsal_term::{MagicBin, Term, TermBuilder};
 
 static IOLIST_SIZE_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
@@ -326,8 +326,8 @@ fn list_to_bitstring_bif(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
-    if iolist_to_binary && let Ok(view) = BinRef::try_from(arg) {
-        return if view.bit_len() % 8 == 0 {
+    if iolist_to_binary && let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(arg) {
+        return if size % 8 == 0 {
             crate::native_hooks::raw(arg)
         } else {
             crate::natives::bif::bif_badarg(c_p)
@@ -354,9 +354,9 @@ fn list_to_bitstring_bif(
     };
     // Check for the `[bitstring()]` case.
     let (head, tail) = cons.pair();
-    if let Ok(view) = BinRef::try_from(head)
+    if let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(head)
         && tail == Term::NIL
-        && view.bit_len() % unit == 0
+        && size % unit == 0
     {
         return crate::native_hooks::raw(head);
     }
@@ -496,33 +496,32 @@ pub(crate) extern "C" fn iolist_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u6
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     let badarg = || crate::natives::bif::bif_badarg(c_p);
-    // `[]`, `Bin` and `[Bin]` need no traversal.
-    let single = if arg == Term::NIL {
+    if arg == Term::NIL {
         return crate::native_hooks::raw(Term::NIL);
-    } else if let Ok(view) = BinRef::try_from(arg) {
-        (view.bit_len(), arg, false)
-    } else if let Ok(cons) = Cons::try_from(arg) {
-        let (head, tail) = cons.pair();
-        match BinRef::try_from(head) {
-            Ok(view) if tail == Term::NIL => (view.bit_len(), head, true),
-            _ => (0, Term::NIL, false),
-        }
-    } else {
-        return badarg();
-    };
-    if single.1 != Term::NIL {
-        let (bits, bin, listed) = single;
-        if bits % 8 != 0 {
+    }
+    let Ok(cons) = Cons::try_from(arg) else {
+        let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(arg) else {
             return badarg();
+        };
+        if size % 8 != 0 {
+            return badarg();
+        } else if size > 0 {
+            let cell = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).list_from_iter([arg]);
+            return crate::native_hooks::raw(cell);
         }
-        if bits == 0 {
-            return crate::native_hooks::raw(Term::NIL);
-        }
-        if listed {
+        return crate::native_hooks::raw(Term::NIL);
+    };
+    // Check for the `[bitstring()]` case.
+    let (head, tail) = cons.pair();
+    if tail == Term::NIL
+        && let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(head)
+    {
+        if size % 8 != 0 {
+            return badarg();
+        } else if size > 0 {
             return crate::native_hooks::raw(arg);
         }
-        let cell = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).list_from_iter([bin]);
-        return crate::native_hooks::raw(cell);
+        return crate::native_hooks::raw(Term::NIL);
     }
     let mut state = VecState {
         copy: CopyState::new(arg),

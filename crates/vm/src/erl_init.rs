@@ -212,6 +212,40 @@ pub(crate) fn erts_is_initialized() -> bool {
     ERTS_INITIALIZED.load(Ordering::Acquire)
 }
 
+/// The `+fn` and `+pc` switches of `erl_start`'s argument loop, applied before `erl_init`
+/// reads them in `erts_init_sys_common_misc` and `io:printable_range/0`.
+// Port of erts/emulator/beam/erl_init.c:1370-1383, 1405-1468 (erl_start: -pc, -fn), OTP-29.1.1.
+fn set_filename_and_printable_flags(flags: &arinsal_args::EmulatorFlags) {
+    use crate::erl_sys_common_misc as misc;
+    if let Some(unicode) = flags.printable_unicode {
+        misc::erts_set_printable_characters(if unicode {
+            misc::ERL_PRINTABLE_CHARACTERS_UNICODE
+        } else {
+            misc::ERL_PRINTABLE_CHARACTERS_LATIN1
+        });
+    }
+    let Some(arg) = flags.filename_encoding.as_deref() else {
+        return;
+    };
+    let mut chars = arg.chars();
+    let encoding = match chars.next() {
+        Some('u') => misc::ERL_FILENAME_UTF8,
+        Some('l') => misc::ERL_FILENAME_LATIN1,
+        Some('a') => misc::ERL_FILENAME_UNKNOWN,
+        _ => unreachable!("arinsal_args admits only +fnu, +fnl and +fna"),
+    };
+    // `+fnl` takes no warning type: erl_init.c passes the default.
+    let warning = match (encoding, chars.next()) {
+        (misc::ERL_FILENAME_LATIN1, _) | (_, None | Some('w')) => {
+            misc::ERL_FILENAME_WARNING_WARNING
+        }
+        (_, Some('i')) => misc::ERL_FILENAME_WARNING_IGNORE,
+        (_, Some('e')) => misc::ERL_FILENAME_WARNING_ERROR,
+        _ => unreachable!("arinsal_args admits only the w, i and e warning types"),
+    };
+    misc::erts_set_user_requested_filename_encoding(encoding, warning);
+}
+
 /// `erl_init` (erl_init.c): initialises the runtime system in one ordered sequence on the
 /// main thread, before any module is loaded and before any scheduler thread exists. Returns
 /// the `Vm` handle that loads code.
@@ -235,6 +269,7 @@ pub(crate) fn erl_init(
     // OTP-29.1.1.
     arinsal_beamops::ERTS_JIT_ASM_DUMP.store(flags.jit_asm_dump, Ordering::Relaxed);
     init_modified_timing(flags.modified_timing_level);
+    set_filename_and_printable_flags(&flags);
     crate::erl_process::init_default_spo_flags(&flags);
     // Port of erts/emulator/beam/erl_init.c:264 (erts_init_time -> erts_init_time_sup),
     // OTP-29.1.1. `erts_init_sys_time_sup` ran earlier in `early_init`.
@@ -249,6 +284,8 @@ pub(crate) fn erl_init(
     };
     let time_correction = flags.time_correction.unwrap_or(true);
     crate::erl_time_sup::erts_init_time_sup(time_correction, time_warp_mode);
+    // Port of erts/emulator/beam/erl_init.c:265 (erts_init_sys_common_misc), OTP-29.1.1.
+    crate::erl_sys_common_misc::erts_init_sys_common_misc();
     // Port of erts/emulator/beam/erl_init.c:260, 285 (init_global_literals, init_atom_table),
     // OTP-29.1.1.
     arinsal_term::init_global_literals();

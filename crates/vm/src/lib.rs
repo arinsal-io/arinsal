@@ -48,6 +48,7 @@ mod erl_nfunc_sched;
 mod erl_osenv;
 #[doc(hidden)]
 pub mod erl_process;
+mod erl_sys_common_misc;
 pub(crate) use erl_process::*;
 mod erl_rbtree;
 use arinsal_erts_process::erl_poll;

@@ -1055,7 +1055,6 @@ fn trace(
     }
     // Port of erts/emulator/beam/erl_bif_trace.c:1172 (already_traced), OTP-29.1.1.
     crate::utils::send_error_to_logger_str(
-        caller,
         process.heap.abi.group_leader,
         "** can only have one tracer per process\n",
     );

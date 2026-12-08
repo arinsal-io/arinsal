@@ -1115,7 +1115,7 @@ pub(crate) extern "C" fn error_logger_warning_map_0(
     _reg: *mut u64,
     _i: u64,
 ) -> u64 {
-    crate::native_hooks::raw(Term::atom(atoms::WARNING))
+    crate::native_hooks::raw(crate::utils::erts_error_logger_warnings())
 }
 
 /// `erts_debug:get_internal_state/1`.

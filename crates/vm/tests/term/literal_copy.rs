@@ -1,0 +1,134 @@
+//! Literal-aware copying keeps literal-area references (copy.c litopt semantics).
+
+use arinsal_term::{
+    LiteralArea, LiteralAreas, Term, TermBuilder, VecHeap, copy_shared, copy_term,
+    copy_term_litopt, size_object, size_object_litopt, size_shared,
+};
+
+fn small(n: i64) -> Term {
+    Term::small(n).unwrap()
+}
+
+/// A literal `{[1,2], 1.5}` plus a heap term `{Lit, [Lit | Lit]}` that references it.
+fn fixture(area: &mut LiteralArea, heap: &mut VecHeap) -> (Term, Term) {
+    let literal = {
+        let mut builder = area.builder();
+        let list = builder.list_from_slice(&[small(1), small(2)]);
+        let float = builder.float(1.5);
+        builder.tuple(&[list, float]).unwrap()
+    };
+    let mut builder = TermBuilder::new(heap);
+    let improper = builder.cons(literal, literal);
+    let outer = builder.tuple(&[literal, improper]).unwrap();
+    (literal, outer)
+}
+
+fn element(tuple: Term, index: usize) -> Term {
+    // SAFETY: the fixtures only pass live tuples owned by a heap in scope.
+    unsafe { tuple.tuple_ref() }
+        .unwrap()
+        .get(index - 1)
+        .unwrap()
+}
+
+fn cons(cell: Term) -> (Term, Term) {
+    // SAFETY: the fixtures only pass live cons cells owned by a heap in scope.
+    unsafe { cell.cons_ref() }.unwrap()
+}
+
+#[test]
+fn litopt_copy_keeps_literal_references() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mut area = LiteralArea::new();
+    let mut source = VecHeap::new();
+    let (literal, outer) = fixture(&mut area, &mut source);
+    assert!(literal.is_literal());
+    let literals = LiteralAreas::empty();
+    // Only the outer 3-word tuple and the 2-word cons are copied.
+    similar_asserts::assert_eq!(size_object_litopt(outer, &literals), 5);
+    similar_asserts::assert_eq!(size_object_litopt(literal, &literals), 0);
+    let mut target = VecHeap::new();
+    let copy = copy_term_litopt(outer, &mut target, &literals);
+    assert_ne!(copy, outer);
+    similar_asserts::assert_eq!(element(copy, 1), literal);
+    similar_asserts::assert_eq!(cons(element(copy, 2)), (literal, literal));
+    // A plain copy duplicates every literal occurrence (`size_object` without litopt).
+    similar_asserts::assert_eq!(size_object(outer), 5 + 3 * size_object(literal));
+    let mut full_heap = VecHeap::new();
+    let full = copy_term(outer, &mut full_heap);
+    assert_ne!(element(full, 1), literal);
+    // size_shared counts the heap part once and ignores literals.
+    similar_asserts::assert_eq!(size_shared(outer), 5);
+    similar_asserts::assert_eq!(size_shared(literal), 0);
+}
+
+#[test]
+fn purge_area_literals_are_copied() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mut area = LiteralArea::new();
+    let mut source = VecHeap::new();
+    let (literal, outer) = fixture(&mut area, &mut source);
+    let ranges = area.pointer_ranges();
+    let literals = LiteralAreas::from_purge_range(ranges.first().copied());
+    similar_asserts::assert_eq!(size_object_litopt(outer, &literals), size_object(outer));
+    let mut target = VecHeap::new();
+    let copy = copy_term_litopt(outer, &mut target, &literals);
+    assert!(!element(copy, 1).is_literal());
+    similar_asserts::assert_eq!(element(copy, 1) == literal, false);
+    // A fresh snapshot shares the area again.
+    similar_asserts::assert_eq!(size_object_litopt(outer, &LiteralAreas::empty()), 5);
+}
+
+#[test]
+fn copy_shared_honours_copy_literals() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mut area = LiteralArea::new();
+    let mut source = VecHeap::new();
+    let (literal, outer) = fixture(&mut area, &mut source);
+    let mut shared_heap = VecHeap::new();
+    let literals = LiteralAreas::empty();
+    let shared = copy_shared(outer, &mut shared_heap, false, &literals);
+    similar_asserts::assert_eq!(element(shared, 1), literal);
+    let mut copied_heap = VecHeap::new();
+    let copied = copy_shared(outer, &mut copied_heap, true, &literals);
+    let inner = element(copied, 1);
+    assert!(!inner.is_literal());
+    // As in erts, copied literals are not shared: each occurrence gets its own copy.
+    let (head, tail) = cons(element(copied, 2));
+    assert!(head != inner && tail != inner && head != tail);
+    similar_asserts::assert_eq!(size_shared(copied), 5 + 3 * size_object(literal));
+}
+
+#[test]
+fn literal_membership_uses_reserved_range_after_drop() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mut area = LiteralArea::with_capacity_words(8);
+    let literal = area.builder().tuple(&[small(1)]).unwrap();
+    assert!(literal.is_literal());
+    let address = literal.tagged_word() & !7;
+    drop(area);
+    assert!(LiteralAreas::empty().is_literal(address));
+}
+
+#[test]
+fn literal_collection_forwards_aliases_into_the_old_heap() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    use arinsal_term::{GcRootSet, ProcessHeap, erts_next_heap_size};
+    let mut fragments = VecHeap::with_initial_chunk_words(4);
+    let mut builder = TermBuilder::new(&mut fragments);
+    let shared = builder.list_from_slice(&[small(1), small(2)]);
+    let first = builder.tuple(&[shared, small(3)]).unwrap();
+    let second = builder.tuple(&[shared, small(4)]).unwrap();
+    let mut literal_roots = [first, second];
+    let area = fragments.move_literals(literal_roots.iter_mut());
+    let mut heap = ProcessHeap::with_words(64);
+    let mut roots = GcRootSet::new();
+    roots.push(&mut literal_roots);
+    heap.garbage_collect_literals(&area, erts_next_heap_size(area.used_words(), 0), &mut roots);
+    drop((roots, area));
+    let [first, second] = literal_roots;
+    assert!(heap.owns_term(first) && heap.owns_term(second));
+    similar_asserts::assert_eq!(element(first, 1), element(second, 1));
+    similar_asserts::assert_eq!(heap.used_words(), 0);
+    similar_asserts::assert_eq!(heap.old_used_words(), 10);
+}

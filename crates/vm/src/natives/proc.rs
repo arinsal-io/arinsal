@@ -2050,13 +2050,13 @@ fn print_function_from_pc(text: &mut Vec<u8>, pc: usize) {
     use std::io::Write as _;
 
     if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(pc) {
-        arinsal_term::printf_term::erts_printf_t(
+        arinsal_arith::printf_term::erts_printf_t(
             text,
             crate::native_hooks::from_raw(mfa.module),
             -1,
         );
         text.push(b':');
-        arinsal_term::printf_term::erts_printf_t(
+        arinsal_arith::printf_term::erts_printf_t(
             text,
             crate::native_hooks::from_raw(mfa.function),
             -1,
@@ -2120,7 +2120,7 @@ pub(crate) fn backtrace_with(process: &Process) -> Vec<u8> {
         let _ = writeln!(text, "arity = {}", process.heap.abi.arity);
         for &arg in process.arg_reg() {
             text.extend_from_slice(b"   ");
-            arinsal_term::printf_term::erts_printf_t(&mut text, arg, i32::MAX);
+            arinsal_arith::printf_term::erts_printf_t(&mut text, arg, i32::MAX);
             text.push(b'\n');
         }
     }

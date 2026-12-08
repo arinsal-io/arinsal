@@ -131,9 +131,12 @@ impl ErtsResource {
         self.0.get() as *mut c_void
     }
 
-    /// `rt->module:rt->name`.
-    fn type_name(self) -> String {
-        arinsal_nif::resource_type_name(self.0.get())
+    /// `rt->module` and `rt->name`, printed with `%T`.
+    fn type_atoms(self) -> (String, String) {
+        let (module, name) =
+            arinsal_nif::resource_type_atoms(self.0.get()).expect("a selected resource is live");
+        let text = |t| String::from_utf8_lossy(&crate::natives::sys::printf_t(t, -1)).into_owned();
+        (text(module), text(name))
     }
 
     fn keep(self) {
@@ -147,13 +150,6 @@ impl ErtsResource {
     /// `erts_resource_stop(resource, fd, is_direct_call)`.
     pub(crate) fn stop(self, fd: i32, direct: bool) {
         arinsal_nif::resource_stop_data(self.0.get(), fd, direct);
-    }
-}
-
-/// `erts_send_error_to_logger_nogl` for the NIF select paths.
-fn nif_log_error(text: &str) {
-    if crate::erl_init::erts_is_initialized() {
-        crate::port::log_error_for(text);
     }
 }
 
@@ -461,7 +457,9 @@ fn bad_fd_in_pollset(state: &mut FdState, fd: i32) -> (Option<ErtsResource>, Cle
         if state.sel.ty == EventStateType::Nif
             && let Some(resource) = state.sel.stop_resource()
         {
-            text.push_str(&format!("resource={}\n", resource.type_name()));
+            // Port of erts/emulator/sys/common/erl_check_io.c:2328 (print_nif_fd).
+            let (module, name) = resource.type_atoms();
+            text.push_str(&format!("resource={{{module},{name}}}\n"));
         } else if let Some(id) = port {
             let (pid_str, driver, name) = port_text(id);
             text.push_str(&format!("port={pid_str}, driver={driver}, name={name}\n"));
@@ -485,13 +483,7 @@ fn bad_fd_in_pollset(state: &mut FdState, fd: i32) -> (Option<ErtsResource>, Cle
     } else {
         format!("Bad fd in erts_poll()! fd={fd}\n")
     };
-    if state.sel.ty == EventStateType::Nif {
-        nif_log_error(&text);
-    } else if let Some(id) = inport.or(outport) {
-        let _ = crate::port::erts_port().lookup_raw(id, |port| {
-            crate::port::io::log_error(port, &text);
-        });
-    }
+    crate::utils::send_error_to_logger_nogl(&text);
     // "unmap entry" (erl_check_io.c:2365: `deselect(state, 0)`).
     let released = deselect(state, fd, 0);
     let cleanup = state.check_fd_cleanup();
@@ -657,10 +649,10 @@ fn drv_select_op_prefix(port: &Port, fd: i32, mode: c_int, on: bool) -> String {
 }
 
 fn nif_select_op_prefix(fd: i32, mode: c_int, resource: ErtsResource) -> String {
+    let (module, name) = resource.type_atoms();
     format!(
-        "enif_select(_, {fd},{}, {}) ",
-        nif_mode_text(mode),
-        resource.type_name()
+        "enif_select(_, {fd},{}, {module}:{name}) ",
+        nif_mode_text(mode)
     )
 }
 
@@ -674,13 +666,10 @@ fn report_stale_port(owner: &Port, mode: c_int) {
     };
     let name = owner.command_name();
     let name = if name.is_empty() { "<unknown>" } else { name };
-    crate::port::io::log_error(
-        owner,
-        &format!(
-            "#Port<0.{}>: {name}: {kind} driver gone away without deselecting!\n",
-            owner.number()
-        ),
-    );
+    crate::utils::send_error_to_logger_nogl(&format!(
+        "#Port<0.{}>: {name}: {kind} driver gone away without deselecting!\n",
+        owner.number()
+    ));
 }
 
 fn report_stale_id(id: Term, mode: c_int) {
@@ -694,7 +683,7 @@ fn report_stale_id(id: Term, mode: c_int) {
             READ => "Input",
             _ => "",
         };
-        crate::port::log_error_for(&format!(
+        crate::utils::send_error_to_logger_nogl(&format!(
             "#Port<0.{}>: <unknown>: {kind} driver gone away without deselecting!\n",
             crate::port::internal_port_data(id)
         ));
@@ -756,7 +745,7 @@ fn steal_drv(state: &mut FdState, fd: i32, port: &Port, mode: c_int, on: bool) {
     if deselect_mode != 0 {
         let _ = deselect(state, fd, deselect_mode);
     }
-    crate::port::io::log_error(port, &text);
+    crate::utils::send_error_to_logger_nogl(&text);
 }
 
 /// `steal` text for an `ERTS_EV_TYPE_NIF` victim (erl_check_io.c:1638).
@@ -764,7 +753,8 @@ fn nif_victim_text(state: &FdSel) -> String {
     let Some(resource) = state.stop_resource() else {
         return "no one\n".into();
     };
-    let mut text = format!("resource {}", resource.type_name());
+    let (module, name) = resource.type_atoms();
+    let mut text = format!("resource {module}:{name}");
     let mut with = "with";
     if let Some(nif) = &state.nif {
         for (event, label) in nif.events.iter().zip(["in-pid", "out-pid", "err-pid"]) {
@@ -794,7 +784,7 @@ fn steal_from_nif(
         drv_select_op_prefix(port, fd, mode, on)
     );
     let released = deselect(state, fd, 0);
-    crate::port::io::log_error(port, &text);
+    crate::utils::send_error_to_logger_nogl(&text);
     released
 }
 
@@ -813,7 +803,7 @@ fn steal_nif_from_nif(
         nif_victim_text(&state.sel)
     );
     let released = deselect(state, fd, 0);
-    nif_log_error(&text);
+    crate::utils::send_error_to_logger_nogl(&text);
     released
 }
 
@@ -850,7 +840,7 @@ fn steal_drv_for_nif(state: &mut FdState, fd: i32, mode: c_int, resource: ErtsRe
     if deselect_mode != 0 {
         let _ = deselect(state, fd, deselect_mode);
     }
-    nif_log_error(&text);
+    crate::utils::send_error_to_logger_nogl(&text);
 }
 
 /// Port of erl_check_io.c:1766 (steal_pending_stop_use). Returns any cancelled driver
@@ -877,7 +867,7 @@ fn steal_pending_stop_use(
     if cancel {
         let drv = state.sel.take_stop_driver();
         let drv_name = drv.map_or("<unknown>".to_owned(), |d| d.name().into_owned());
-        nif_log_error(&format!(
+        crate::utils::send_error_to_logger_nogl(&format!(
             "{op_prefix}called before stop_select was called for driver '{drv_name}'\n"
         ));
         state.sel.ty = EventStateType::None;
@@ -886,7 +876,7 @@ fn steal_pending_stop_use(
         state.last_select_pid = Term::NIL;
         drv
     } else {
-        nif_log_error(&format!("{op_prefix}ignored repeated call\n"));
+        crate::utils::send_error_to_logger_nogl(&format!("{op_prefix}ignored repeated call\n"));
         None
     }
 }
@@ -908,9 +898,12 @@ fn steal_pending_stop_nif(
     let cancel = on || ((mode & USE_NO_CALLBACK) == USE && resource != previous);
     if cancel {
         let stopped = state.sel.take_stop_resource();
-        let type_name = stopped.map_or_else(String::new, ErtsResource::type_name);
-        nif_log_error(&format!(
-            "{op_prefix}called before stop was called for NIF resource {type_name}\n"
+        let (module, name) = previous
+            .expect("a stop selection holds its resource")
+            .type_atoms();
+        crate::utils::send_error_to_logger_nogl(&format!(
+            "{op_prefix}called before stop was called for NIF resource {module}:{name}
+"
         ));
         state.sel.ty = EventStateType::None;
         state.flags = 0;
@@ -918,7 +911,7 @@ fn steal_pending_stop_nif(
         state.last_select_pid = Term::NIL;
         stopped
     } else {
-        nif_log_error(&format!("{op_prefix}ignored repeated call\n"));
+        crate::utils::send_error_to_logger_nogl(&format!("{op_prefix}ignored repeated call\n"));
         None
     }
 }
@@ -943,13 +936,10 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mut mode: c_int, on: bool) -> 
         Err(error) => {
             // Port of erl_check_io.c (drv_select_large_fd_error), OTP-29.1.1.
             if fd > 0 {
-                crate::port::io::log_error(
-                    port,
-                    &format!(
-                        "{}failed: {error}\n",
-                        drv_select_op_prefix(port, fd, mode, on)
-                    ),
-                );
+                crate::utils::send_error_to_logger_nogl(&format!(
+                    "{}failed: {error}\n",
+                    drv_select_op_prefix(port, fd, mode, on)
+                ));
             }
             return -1;
         }
@@ -1208,7 +1198,7 @@ pub(crate) fn nif_select(
         Err(error) => {
             // Port of erl_check_io.c (nif_select_large_fd_error), OTP-29.1.1.
             if fd > 0 {
-                nif_log_error(&format!(
+                crate::utils::send_error_to_logger_nogl(&format!(
                     "{}failed: {error}\n",
                     nif_select_op_prefix(fd, mode, resource),
                 ));
@@ -1756,10 +1746,9 @@ pub(crate) fn call_driver_stop_select(driver: &Driver, fd: i32) {
     }
     match driver.callbacks.stop_select {
         Some(callback) => call2(callback, event_of(fd), std::ptr::null_mut()),
-        None => crate::drv::utils::send_error_to_logger_nogl(
-            None,
-            &format!("Driver does not implement stop_select callback (event={fd}, private=0x0)!\n"),
-        ),
+        None => crate::utils::send_error_to_logger_nogl(&format!(
+            "Driver does not implement stop_select callback (event={fd}, private=0x0)!\n"
+        )),
     }
 }
 
@@ -1798,22 +1787,19 @@ impl Port {
                 } else {
                     ("Output", "ready_output()", WRITE)
                 };
-                crate::port::io::log_error(
-                    self,
-                    &format!(
-                        "#Port<0.{}>: {kind} driver '{}' {}does not implement the {callback} callback!\n",
-                        self.number(),
-                        self.driver.name(),
-                        {
-                            let name = self.command_name();
-                            if name == self.driver.name() || name.is_empty() {
-                                String::new()
-                            } else {
-                                format!("({name}) ")
-                            }
-                        },
-                    ),
-                );
+                crate::utils::send_error_to_logger_nogl(&format!(
+                    "#Port<0.{}>: {kind} driver '{}' {}does not implement the {callback} callback!\n",
+                    self.number(),
+                    self.driver.name(),
+                    {
+                        let name = self.command_name();
+                        if name == self.driver.name() || name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("({name}) ")
+                        }
+                    },
+                ));
                 driver_select(self, fd, bit | USE_NO_CALLBACK, false);
             }
         }

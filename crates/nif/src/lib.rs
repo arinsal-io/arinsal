@@ -1,8 +1,6 @@
 //! OTP 29.1.1 native function ABI hosted in the Arinsal executable.
 //! Port of erts/emulator/beam/erl_nif.c and erts/emulator/beam/erl_nif.h.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
 
 mod binref;
 mod extras;
@@ -18,7 +16,7 @@ mod thread;
 pub use terms::{
     enif_alloc, enif_alloc_binary, enif_compare, enif_consume_timeslice, enif_free, enif_get_int,
     enif_get_int64, enif_get_list_cell, enif_get_list_length, enif_get_local_pid,
-    enif_get_local_port, enif_get_map_size, enif_get_map_value, enif_get_string,
+    enif_get_local_port, enif_get_long, enif_get_map_size, enif_get_map_value, enif_get_string,
     enif_get_string_length, enif_get_tuple, enif_get_uint, enif_get_uint64,
     enif_has_pending_exception, enif_inspect_binary, enif_inspect_iolist_as_binary, enif_is_atom,
     enif_is_binary, enif_is_empty_list, enif_is_exception, enif_is_identical, enif_is_list,
@@ -26,9 +24,10 @@ pub use terms::{
     enif_make_atom_len, enif_make_badarg, enif_make_binary, enif_make_copy, enif_make_double,
     enif_make_existing_atom, enif_make_int, enif_make_int64, enif_make_list_cell,
     enif_make_list_from_array, enif_make_map_from_arrays, enif_make_map_put, enif_make_new_binary,
-    enif_make_ref, enif_make_string_len, enif_make_sub_binary, enif_make_tuple_from_array,
-    enif_make_uint, enif_make_uint64, enif_make_ulong, enif_raise_exception, enif_realloc_binary,
-    enif_release_binary, enif_set_pid_undefined,
+    enif_make_ref, enif_make_string, enif_make_string_len, enif_make_sub_binary,
+    enif_make_tuple_from_array, enif_make_uint, enif_make_uint64, enif_make_ulong,
+    enif_raise_exception, enif_realloc, enif_realloc_binary, enif_release_binary,
+    enif_set_pid_undefined,
 };
 pub use thread::{
     ErlNifCond, ErlNifMutex, ErlNifRWLock, ErlNifTSDKey, ErlNifThreadOpts, ErlNifTid,
@@ -68,7 +67,7 @@ pub use resources::{
     enif_keep_resource, enif_make_resource, enif_open_resource_type, enif_open_resource_type_x,
     enif_release_resource, enif_sizeof_resource, erts_nif_call_tab_lock, resource_data_for_type,
     resource_down, resource_magic_orig_size, resource_stop, resource_stop_data, resource_term,
-    resource_type_name,
+    resource_type_atoms,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -873,6 +872,13 @@ impl ErtsModuleNif {
     // Port of erts/emulator/beam/erl_nif.c:5345-5366 (erts_unload_nif), OTP-29.1.1.
     pub fn unload_resource_types(&self) {
         resources::unload_types(self);
+    }
+    /// `make_atom(env->mod_nif->mod->module)`: the atom of the module this library is loaded
+    /// for.
+    pub(crate) fn module_atom(&self) -> Term {
+        Term::atom(arinsal_term::Atom(
+            self.head.module_atom.load(Ordering::Relaxed),
+        ))
     }
     /// Module name exported by this NIF library.
     pub fn module_name(&self) -> &str {

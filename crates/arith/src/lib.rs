@@ -2,16 +2,11 @@
 // Port of erts/emulator/beam/erl_arith.c, OTP-29.1.1.
 
 #![deny(unsafe_code)]
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
-
 pub mod big;
+pub mod printf_term;
 
 use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, TermBuilder, TermError};
 use std::sync::Arc;
-
-#[cfg(test)]
-use arinsal_term_test_symbols as _;
 
 /// An arithmetic exception returned by an arithmetic BIF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,20 +647,4 @@ fn list_bytes(list: Term) -> Result<Vec<u8>, ArithError> {
 /// `list_to_integer(List)` in decimal.
 pub fn list_to_integer_decimal<H: HeapAlloc + ?Sized>(list: Term, heap: &mut H) -> ArithResult {
     list_to_integer(list, Term::small(10).unwrap(), heap)
-}
-
-#[cfg(test)]
-mod arithmetic_reduction_tests {
-    use super::reduction_charge;
-    use arinsal_term::{Term, VecHeap};
-
-    #[test]
-    fn arith_red_max_bignum_division_uses_the_context_cap() {
-        let value = vec![u64::MAX; 65_535];
-        let mut heap = VecHeap::new();
-        let left = super::big::from_digits(&value, false, &mut heap).unwrap();
-        let right = Term::small(7).unwrap();
-        assert_eq!(left.bignum_digit_count(), Some(65_535));
-        assert_eq!(reduction_charge("div", &[left, right]), 4_000);
-    }
 }

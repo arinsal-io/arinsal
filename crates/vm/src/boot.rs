@@ -65,9 +65,10 @@ pub fn erl_start(
     );
     let (_, dirty_cpu_workers, _, _) = counts;
     early_init(workers, dirty_cpu_workers)?;
-    // Port of erts/emulator/sys/common/erl_sys_common_misc.c (erts_init_sys_common_misc):
-    // the locale is read once at boot and decides the native file name encoding.
-    crate::natives::erl_unicode::set_locale_utf8(arinsal_nif_tty::locale_is_utf8());
+    // Port of erts/emulator/beam/erl_init.c:2350-2366 (`+W`), OTP-29.1.1.
+    if let Some(letter) = arinsal_args::active_emulator_flags().warning_map {
+        crate::utils::set_error_logger_warnings(letter);
+    }
     // Port of erl_init.c:138 and :2223 (`+t` into `erts_atom_table_size`), OTP-29.1.1.
     // Read before `erl_init_atoms`, which publishes the process-wide table.
     if let Some(limit) = arinsal_args::active_emulator_flags().atom_limit {

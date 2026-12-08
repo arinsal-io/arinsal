@@ -5,10 +5,8 @@ pub(crate) mod raw;
 
 use crate::Pid;
 use arinsal_etf::AtomCache;
-use arinsal_external::EncodeError;
 use arinsal_external::dist::{
-    DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, DsigEncode, DsigEncodeResult, ErtsAtomCache,
-    ErtsAtomCacheMap, ErtsDistOutputBuf,
+    DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, ErtsAtomCache, ErtsDistOutputBuf,
 };
 use arinsal_term::{Atom, HashBucket, HashEntry, HashFunctions, HashValue, Term};
 use std::collections::VecDeque;
@@ -240,9 +238,6 @@ pub(crate) struct DistState {
     pub(crate) flushing_output: bool,
     pub(crate) incoming_cache: AtomCache,
     pub(crate) outgoing_cache: ErtsAtomCache,
-    /// The atom cache map reused by every signal encoded for this connection; erts keeps it
-    /// per scheduler (`erts_get_atom_cache_map`).
-    pub(crate) acmp: ErtsAtomCacheMap,
     pub(crate) get_size: bool,
     pub(crate) notify: bool,
     pub(crate) read: u64,
@@ -267,7 +262,6 @@ impl DistState {
             flushing_output: false,
             incoming_cache: AtomCache::new(),
             outgoing_cache: ErtsAtomCache::default(),
-            acmp: ErtsAtomCacheMap::default(),
             get_size: false,
             notify: false,
             read: 0,
@@ -278,19 +272,6 @@ impl DistState {
             suspended: Default::default(),
             flags,
         }
-    }
-}
-
-/// Run a `no_trap` encode to `ERTS_DSIG_SEND_PHASE_SEND`.
-pub(crate) fn encode_no_trap(
-    enc: &mut DsigEncode,
-    acmp: Option<&ErtsAtomCacheMap>,
-) -> Result<Vec<ErtsDistOutputBuf>, EncodeError> {
-    let mut reds = i64::MAX / 2;
-    match enc.step(acmp, &mut reds, true)? {
-        DsigEncodeResult::Send => Ok(enc.take_obufs()),
-        DsigEncodeResult::TooLarge => Err(EncodeError::SystemLimit),
-        DsigEncodeResult::Continue => unreachable!("a no_trap encode runs to the end"),
     }
 }
 
@@ -310,20 +291,6 @@ impl NodeEntry {
             .filter(|state| state.handle != 0)
             .map_or(DFLAG_PENDING_DFLAGS, |state| state.flags)
     }
-}
-
-/// Encode a signal toward a pending connection (dist.c erts_dsig_send with
-/// `DFLAG_PENDING_CONNECT`): one output buffer with the hopeful header. `from` is
-/// `ctx->from`.
-pub(crate) fn encode_pending(
-    control: Term,
-    message: Option<Term>,
-    from: u64,
-) -> Result<ErtsDistOutputBuf, EncodeError> {
-    let mut enc = DsigEncode::new(control, message, DFLAG_PENDING_DFLAGS, from);
-    let mut obufs = encode_no_trap(&mut enc, None)?;
-    debug_assert_eq!(obufs.len(), 1);
-    Ok(obufs.pop().expect("a pending signal is one buffer"))
 }
 
 // Port of erts/emulator/beam/dist.c:6698 (ERTS_NODES_MON_OPT_*), OTP-29.1.1.
@@ -601,25 +568,19 @@ fn dist_table_entries() -> Vec<(Atom, DistEntryRef)> {
 // Port of erts/emulator/beam/erl_node_tables.c:429 (schedule_delete_dist_entry) and
 // erl_node_tables.h:253 (erts_schedule_delete_dist_entry), OTP-29.1.1.
 pub(crate) fn erts_schedule_delete_dist_entry(dep: *mut DistEntry) {
-    if crate::erl_process::erts_scheduler_if_started().is_some() {
-        let normal = crate::erl_process::sched_data_key::erts_get_scheduler_data(|esdp| {
-            !esdp.sched_type.is_dirty()
-        }) == Some(true);
-        if normal {
-            let lop = raw::with_dist_entry(dep, |entry| entry.later_op.as_list_node());
-            crate::erts_schedule_thr_prgr_later_op(start_timer_delete_dist_entry, dep.cast(), lop);
-        } else {
-            // erl_node_tables.c:441-454: aux work cannot run on a dirty scheduler; jump to
-            // scheduler 1, which is always online.
-            let addr = dep.expose_provenance();
-            crate::erl_process::misc_aux_work::schedule_owned(1, move || {
-                erts_schedule_delete_dist_entry(std::ptr::with_exposed_provenance_mut(addr));
-            });
-        }
+    let normal = crate::erl_process::sched_data_key::erts_get_scheduler_data(|esdp| {
+        !esdp.sched_type.is_dirty()
+    }) == Some(true);
+    if normal {
+        let lop = raw::with_dist_entry(dep, |entry| entry.later_op.as_list_node());
+        crate::erts_schedule_thr_prgr_later_op(start_timer_delete_dist_entry, dep.cast(), lop);
     } else {
-        // Unit tests without a booted scheduler runtime have no other managed threads or
-        // aux-work queues, so thread progress is already satisfied.
-        start_timer_delete_dist_entry(dep.cast());
+        // erl_node_tables.c:441-454: aux work cannot run on a dirty scheduler; jump to
+        // scheduler 1, which is always online.
+        let addr = dep.expose_provenance();
+        crate::erl_process::misc_aux_work::schedule_owned(1, move || {
+            erts_schedule_delete_dist_entry(std::ptr::with_exposed_provenance_mut(addr));
+        });
     }
 }
 
@@ -695,11 +656,11 @@ fn report_gc_active_dist_entry(sysname: Atom, state: ConnState) {
         ConnState::Idle => "idle",
     };
     let mut buf = b"Garbage collecting distribution entry for node ".to_vec();
-    arinsal_term::printf_term::erts_printf_t(&mut buf, Term::atom(sysname), -1);
+    arinsal_arith::printf_term::erts_printf_t(&mut buf, Term::atom(sysname), -1);
     buf.extend_from_slice(b" in state: ");
     buf.extend_from_slice(state_str.as_bytes());
     let text = String::from_utf8_lossy(&buf);
-    crate::utils::send_error_to_logger_nogl(None, &text);
+    crate::utils::send_error_to_logger_nogl(&text);
 }
 
 /// `erts_is_alive`: set by `setnode/2` and `set_node_not_alive` under the thread-progress block.
@@ -738,10 +699,9 @@ pub(crate) fn dec_no_nodes() {
     if NO_NODES.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
-    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
-        return;
-    };
-    let ix = scheduler.current_run_queue() + 1;
+    let ix = crate::erl_process::sched_data_key::erts_get_scheduler_id();
+    debug_assert_ne!(ix, 0, "dec_no_nodes runs on a normal scheduler");
+    let scheduler = crate::erl_process::erts_scheduler();
     scheduler.erts_schedule_misc_aux_work(ix, move || set_node_not_alive(scheduler));
 }
 
@@ -1205,13 +1165,25 @@ mod tests {
         find_dist_entry, is_node_name, new_connection, prepare_try_delete_dist_entry,
         set_this_node, test_node_tab_delayed_delete,
     };
+    use crate::nif_test_support::{
+        run_on_normal_scheduler, start_nif_test_scheduler, wait_for_thread_progress,
+    };
     use arinsal_term::Atom;
     use similar_asserts::assert_eq;
 
+    /// The booted test runtime (erl_init's `erts_init_node_tables`, then scheduler threads) with
+    /// `node_tab_delayed_delete` set as `erts_debug:set_internal_state/2` sets it.
     fn setup(milliseconds: i64) {
-        crate::boot::test_init_atoms();
-        super::erts_init_node_tables();
+        start_nif_test_scheduler();
         test_node_tab_delayed_delete(milliseconds);
+    }
+
+    /// `prepare_try_delete_dist_entry` runs on a normal scheduler, from a later op or timer.
+    fn prepare_try_delete_on_scheduler(dep: *mut super::DistEntry) {
+        let addr = dep.expose_provenance();
+        run_on_normal_scheduler(move || {
+            prepare_try_delete_dist_entry(std::ptr::with_exposed_provenance_mut(addr));
+        });
     }
 
     fn atom(name: &str) -> Atom {
@@ -1245,6 +1217,7 @@ mod tests {
         assert_eq!(entry("test@localhost").lock().creation, 4);
         set_this_node(arinsal_term::atoms::NONAME, 0);
         assert_eq!(super::this_node(), ("nonode@nohost", 0));
+        wait_for_thread_progress();
         assert!(find_dist_entry(test_atom).is_none());
     }
 
@@ -1323,6 +1296,7 @@ mod tests {
         let raw_dep = dep.address();
         // Drop with delay = -1: refc reaches 0, entry remains pending deletion.
         drop(dep);
+        wait_for_thread_progress();
         assert_eq!(
             super::raw::with_dist_entry(raw_dep, super::raw::de_refc_read),
             0
@@ -1334,15 +1308,17 @@ mod tests {
         assert_eq!(super::raw::de_refc_read(&revived), 2);
 
         // Simulated delayed callback sees refc == 2, decrements pending delete -> 1, keeps entry.
-        prepare_try_delete_dist_entry(raw_dep);
+        prepare_try_delete_on_scheduler(raw_dep);
         assert_eq!(super::raw::de_refc_read(&revived), 1);
 
         // Drop revived ref with delay = -1 -> refc back to 0, then revive & drop before callback:
         // refc is 1 (pending delete still owns its extra count).
         drop(revived);
+        wait_for_thread_progress();
         let raced = find_dist_entry(peer).expect("entry stays until erased");
         assert_eq!(super::raw::de_refc_read(&raced), 2);
         drop(raced);
+        wait_for_thread_progress();
         assert_eq!(
             super::raw::with_dist_entry(raw_dep, super::raw::de_refc_read),
             1
@@ -1351,7 +1327,8 @@ mod tests {
         // Switch delay to 0: prepare_try_delete_dist_entry decrements 1 -> 0 and reschedules,
         // which reaches try_delete_dist_entry (0 -> -1) and erases the entry.
         test_node_tab_delayed_delete(0);
-        prepare_try_delete_dist_entry(raw_dep);
+        prepare_try_delete_on_scheduler(raw_dep);
+        wait_for_thread_progress();
         assert!(find_dist_entry(peer).is_none());
     }
 
@@ -1390,6 +1367,7 @@ mod tests {
 
         // Dropping the heap releases the dhandle magic ref -> pending delete erases entry.
         drop(heap);
+        wait_for_thread_progress();
         assert!(find_dist_entry(peer).is_none());
     }
 

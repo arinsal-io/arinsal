@@ -2102,6 +2102,34 @@ pub fn erts_get_bitstring_ref(term: Term) -> Option<BitstringRef> {
     }
 }
 
+/// `(br->val)->orig_size`: the allocated size of the `Binary` a `BinRef` from
+/// [`erts_get_bitstring_ref`] refers to.
+///
+/// Contract: `br` is the non-null `br` of a live bitstring's [`BitstringRef`].
+// Port of erts/emulator/beam/erl_bif_binary.c (binary_referenced_byte_size_1) and
+// erl_binary.h (BinRef.val, Binary.orig_size), OTP-29.1.1.
+pub fn erts_bin_ref_orig_size(br: *const u64) -> usize {
+    let val = load(br as usize + size_of::<u64>()) as usize;
+    load(val + 3 * size_of::<u64>()) as usize
+}
+
+/// `*bigp = make_pos_bignum_header(num_parts); make_big(bigp)` on `1 + num_parts` words the
+/// caller reserved with `HAlloc(p, BIG_NEED_SIZE(num_parts))`, with every digit zeroed before
+/// `fill` stores the magnitude.
+///
+/// Contract: `hp` is the address of `1 + num_parts` words of the running process's heap.
+// Port of erts/emulator/beam/big.h (make_pos_bignum_header, BIG_DIGIT), OTP-29.1.1.
+pub fn make_pos_bignum_at(hp: *mut u64, num_parts: usize, fill: impl FnOnce(&mut [u64])) -> Term {
+    store(hp as usize, ((num_parts as u64) << 6) | crate::POS_BIG);
+    for index in 1..=num_parts {
+        store(hp as usize + index * size_of::<u64>(), 0);
+    }
+    let term = Term::from_ptr(hp, 2);
+    term.with_bignum_digits_mut(fill)
+        .expect("a fresh positive bignum");
+    term
+}
+
 /// `erts_build_sub_bitstring(&hp, 0, NULL, base, offset, size)` for `size <=
 /// ERL_ONHEAP_BITS_LIMIT`: `HEAP_BITSTRING(hp, base, offset, size)` from a base pointer.
 ///

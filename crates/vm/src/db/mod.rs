@@ -1184,7 +1184,7 @@ impl TableReadGuard<'_> {
     // Port of erts/emulator/beam/erl_db.c (print_table), OTP-29.1.1.
     fn print_table(&self, common: &DbTableCommon, out: &mut Vec<u8>, show: bool) {
         use std::io::Write;
-        let print = arinsal_term::printf_term::erts_printf_t;
+        let print = arinsal_arith::printf_term::erts_printf_t;
         let mut hf = VecHeap::new();
         let tid = if self.db_table().is_named() {
             Term::atom(common.the_name())

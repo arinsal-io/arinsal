@@ -41,12 +41,8 @@ name = "arinsal_arith"
 version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
- "arinsal_difftest",
  "arinsal_etf",
  "arinsal_term",
- "arinsal_term_test_symbols",
- "proptest",
- "similar-asserts",
 ]
 
 [[package]]
@@ -88,7 +84,6 @@ dependencies = [
  "arinsal_etf",
  "arinsal_spec",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_x64",
  "smallvec",
  "thiserror",
@@ -105,8 +100,8 @@ dependencies = [
  "arinsal_external",
  "arinsal_spec",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_test_child",
+ "arinsal_vm",
  "flate2",
  "similar-asserts",
  "smallvec",
@@ -117,14 +112,8 @@ name = "arinsal_bits"
 version = "0.0.0"
 dependencies = [
  "arinsal_arith",
- "arinsal_difftest",
  "arinsal_etf",
  "arinsal_term",
- "arinsal_term_test_symbols",
- "num-bigint",
- "num-traits",
- "proptest",
- "similar-asserts",
 ]
 
 [[package]]
@@ -135,8 +124,8 @@ dependencies = [
  "arinsal_arith",
  "arinsal_etf",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_test_child",
+ "arinsal_vm",
  "libc",
  "proptest",
  "thiserror",
@@ -150,8 +139,8 @@ dependencies = [
  "arinsal_erts_process",
  "arinsal_etf",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_thr_progress",
+ "arinsal_vm",
  "cc",
  "libc",
  "similar-asserts",
@@ -192,6 +181,7 @@ name = "arinsal_erts_process"
 version = "0.0.0"
 dependencies = [
  "arinsal_thr_progress",
+ "arinsal_vm",
  "libc",
  "rustix",
  "similar-asserts",
@@ -215,7 +205,7 @@ dependencies = [
  "arinsal_erts_process",
  "arinsal_maps",
  "arinsal_term",
- "arinsal_term_test_symbols",
+ "arinsal_vm",
  "flate2",
  "rustix",
  "similar-asserts",
@@ -236,13 +226,8 @@ name = "arinsal_maps"
 version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
- "arinsal_difftest",
  "arinsal_erts_process",
- "arinsal_etf",
  "arinsal_term",
- "arinsal_term_test_symbols",
- "proptest",
- "similar-asserts",
  "smallvec",
 ]
 
@@ -251,14 +236,13 @@ name = "arinsal_nif"
 version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
+ "arinsal_arith",
  "arinsal_difftest",
  "arinsal_drv",
  "arinsal_erts_process",
- "arinsal_etf",
  "arinsal_external",
  "arinsal_maps",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_vm",
  "cc",
  "libc",
@@ -284,12 +268,12 @@ name = "arinsal_nif_file"
 version = "0.0.0"
 dependencies = [
  "arinsal_difftest",
+ "arinsal_drv",
  "arinsal_etf",
  "arinsal_nif",
  "arinsal_term",
  "arinsal_vm",
  "libc",
- "nix",
  "rustix",
  "similar-asserts",
  "tempfile",
@@ -306,7 +290,6 @@ dependencies = [
  "arinsal_nif",
  "arinsal_nif_file",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_vm",
  "libc",
  "rustix",
@@ -320,7 +303,6 @@ version = "0.0.0"
 dependencies = [
  "arinsal_nif",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_vm",
  "similar-asserts",
 ]
@@ -330,10 +312,10 @@ name = "arinsal_nif_tty"
 version = "0.0.0"
 dependencies = [
  "arinsal_difftest",
+ "arinsal_drv",
  "arinsal_etf",
  "arinsal_nif",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_vm",
  "libc",
  "similar-asserts",
@@ -347,7 +329,6 @@ dependencies = [
  "arinsal_etf",
  "arinsal_nif",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_vm",
  "arinsal_zlib_sys",
  "similar-asserts",
@@ -358,10 +339,7 @@ dependencies = [
 name = "arinsal_packet"
 version = "0.0.0"
 dependencies = [
- "arinsal_difftest",
- "arinsal_etf",
  "arinsal_term",
- "arinsal_term_test_symbols",
 ]
 
 [[package]]
@@ -373,8 +351,8 @@ dependencies = [
  "arinsal_etf",
  "arinsal_maps",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "arinsal_thr_progress",
+ "arinsal_vm",
  "similar-asserts",
 ]
 
@@ -383,13 +361,10 @@ name = "arinsal_re"
 version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
- "arinsal_difftest",
  "arinsal_erts_process",
  "arinsal_etf",
  "arinsal_term",
- "arinsal_term_test_symbols",
  "cc",
- "similar-asserts",
 ]
 
 [[package]]
@@ -414,14 +389,6 @@ dependencies = [
  "proptest",
  "similar-asserts",
  "smallvec",
-]
-
-[[package]]
-name = "arinsal_term_test_symbols"
-version = "0.0.0"
-dependencies = [
- "arinsal_erts_process",
- "arinsal_term",
 ]
 
 [[package]]
@@ -469,6 +436,7 @@ dependencies = [
  "arinsal_re",
  "arinsal_spec",
  "arinsal_term",
+ "arinsal_test_child",
  "arinsal_thr_progress",
  "arinsal_x64",
  "arinsal_zlib_sys",

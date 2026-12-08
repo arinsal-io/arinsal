@@ -466,6 +466,12 @@ pub(crate) struct ExitCont {
     pub(crate) dist_state: arinsal_term::Term,
     /// `pectxt.yield`: a dist exit handler forced the exit to yield.
     pub(crate) dist_yield: bool,
+    /// `trap_state->yield_state` of `DIST_PEND_SPAWN_MONITORS`: the walk of the detached
+    /// `pend_spawn_monitors`, `None` until the phase starts it.
+    pub(crate) pend_spawn_monitors_walk: Option<crate::monitor_link::TreeDrain<ProcessMonitor>>,
+    /// `pectxt.wait_pend_spawn_monitor`: the monitor whose spawn reply the suspended exit
+    /// waits for.
+    pub(crate) wait_pend_spawn_monitor: Option<ProcessMonitor>,
 }
 
 impl ExitCont {
@@ -483,6 +489,8 @@ impl ExitCont {
             && self.dist_monitors.is_empty()
             && self.dist_links_walk.is_none()
             && self.dist_monitors_walk.is_none()
+            && self.pend_spawn_monitors_walk.is_none()
+            && self.wait_pend_spawn_monitor.is_none()
     }
 }
 

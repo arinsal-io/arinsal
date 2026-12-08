@@ -1,6 +1,6 @@
 //! C resource headers and magic reference ownership.
 use crate::Library;
-use crate::raw::{cstr, deref, deref_mut};
+use crate::raw::{deref, deref_mut};
 use crate::{
     DownFn, DtorFn, DyncallFn, ErlNifEnv, ErlNifResourceTypeInit, ErtsModuleNif, NifMessageEnv,
     StopFn, put, terms,
@@ -12,7 +12,7 @@ use std::hint::black_box;
 use std::mem::size_of;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 /// The `dynlib_refc` of the owning library. A type with callbacks holds one reference, so the
 /// library is not closed (`unload` does not run) while a resource of such a type is alive.
@@ -87,7 +87,7 @@ impl TypeCallbacks {
 /// `Arc` count plays `refc`: the type list (while the owner is loaded) and every live
 /// resource hold one reference; the last one released frees the type. An `ErlNifResourceType*`
 /// is the address of this struct.
-struct ResourceType {
+pub(crate) struct ResourceType {
     /// `fn`: what resources call; the takeover wrappers while an upgrade commits.
     fn_: TypeCallbacks,
     /// `fn_real`: the callbacks of the library that owns the type.
@@ -97,6 +97,10 @@ struct ResourceType {
     /// The counts `type->owner` stands for (`lib->refc`, `lib->dynlib_refc`), released by
     /// `steal_resource_type`.
     owner_refs: crate::raw::OwnerRefs,
+    /// `module`: the atom of the module that created the type.
+    module: Term,
+    /// `name`: the atom of the type's name.
+    name: Term,
 }
 impl Drop for ResourceType {
     // Port of erts/emulator/beam/erl_nif.c:3022-3029 (nif_resource_dtor), 5359-5363.
@@ -114,7 +118,6 @@ fn type_ref(address: *mut c_void) -> Arc<ResourceType> {
 pub(crate) struct OpenedType {
     op: c_int,
     ty: Arc<ResourceType>,
-    key: String,
     callbacks: ErlNifResourceTypeInit,
     library: Option<Arc<Library>>,
 }
@@ -230,11 +233,8 @@ pub(crate) fn prepare_opened_rt(
             ty.fn_real.set(&entry.callbacks);
             // Port of erts/emulator/beam/erl_nif.c:2814-2820: CREATE inserts at the head of
             // `resource_type_list`. Two types may share a name (`zstd_nif.c` registers both
-            // dict types as "ZstdCompressDict"); a map keyed by name would drop one.
-            types()
-                .lock()
-                .unwrap()
-                .insert(0, (entry.key.clone(), Arc::clone(ty)));
+            // dict types as "ZstdCompressDict"); `find_resource_type` returns the newer one.
+            crate::raw::with_resource_type_list(|list| list.insert(0, Arc::clone(ty)));
         } else {
             steal_resource_type(ty);
             // Prepare for atomic change of callbacks with lock-wrappers.
@@ -272,20 +272,18 @@ pub(crate) fn cleanup_opened_rt(opened: Vec<OpenedType>) {
 /// Port of erts/emulator/beam/erl_nif.c:5345-5366 (erts_unload_nif): the purged library's
 /// types leave the type list; those without resources are freed.
 pub(crate) fn unload_types(owner: &ErtsModuleNif) {
-    let removed: Vec<Arc<ResourceType>> = {
-        let mut table = types().lock().unwrap();
+    let removed: Vec<Arc<ResourceType>> = crate::raw::with_resource_type_list(|list| {
         let mut i = 0;
         let mut removed = Vec::new();
-        while i < table.len() {
-            let owned = ptr::eq(table[i].1.owner.load(Ordering::Relaxed), owner);
-            if owned {
-                removed.push(table.remove(i).1);
+        while i < list.len() {
+            if ptr::eq(list[i].owner.load(Ordering::Relaxed), owner) {
+                removed.push(list.remove(i));
             } else {
                 i += 1;
             }
         }
         removed
-    };
+    });
     // The list reference goes away; a type without resources is freed here.
     drop(removed);
 }
@@ -413,19 +411,12 @@ pub fn resource_stop(reference: Term, event: i32, direct: bool) -> bool {
 pub fn resource_term(data: *mut c_void, heap: &mut impl arinsal_term::HeapAlloc) -> Option<Term> {
     crate::raw::with_resource(data, |bin| TermBuilder::new(heap).magic_ref(bin.clone()))
 }
-/// `Module:Name` of the type of the resource at `data`.
-pub fn resource_type_name(data: usize) -> String {
+/// `rt->module` and `rt->name` of the type of the resource at `data`.
+pub fn resource_type_atoms(data: usize) -> Option<(Term, Term)> {
     crate::raw::with_resource(data as *mut c_void, |bin| {
         let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
-        types()
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, candidate)| Arc::ptr_eq(candidate, &resource.kind))
-            .map(|(name, _)| name.clone())
-            .unwrap_or_default()
+        (resource.kind.module, resource.kind.name)
     })
-    .unwrap_or_default()
 }
 /// Port of erts/emulator/beam/erl_nif.c:1318 (erts_resource_stop) for the resource at
 /// `data`; `false` when its type has no stop callback.
@@ -454,52 +445,34 @@ fn erts_resource_stop(bin: &MagicBin, event: i32, direct: bool) -> bool {
     };
     true
 }
-/// `resource_type_list` (erl_nif.c): CREATE links every type, including two with the same
-/// name. `find_resource_type` walks from the head and returns the first match.
-type ResourceTypeList = Vec<(String, Arc<ResourceType>)>;
-static TYPES: OnceLock<Mutex<ResourceTypeList>> = OnceLock::new();
-fn types() -> &'static Mutex<ResourceTypeList> {
-    TYPES.get_or_init(|| Mutex::new(Vec::new()))
+/// Port of erts/emulator/beam/erl_nif.c:2506 (find_resource_type), OTP-29.1.1: the first type
+/// from the head of `resource_type_list` with this module and name atom. The caller holds the
+/// code modification permission.
+fn find_resource_type(module: Term, name: Term) -> Option<Arc<ResourceType>> {
+    crate::raw::with_resource_type_list(|list| {
+        list.iter()
+            .find(|ty| ty.module == module && ty.name == name)
+            .cloned()
+    })
 }
-fn name(p: *const c_char) -> Option<String> {
-    if p.is_null() {
-        None
-    } else {
-        Some(
-            // SAFETY: The resource allocation and callback remain live during this access.
-            cstr(p).to_string_lossy().into_owned(),
-        )
-    }
-}
-
+/// Port of erts/emulator/beam/erl_nif.c (enif_open_resource_type), OTP-29.1.1: `module_str`
+/// is unused, the module is the one being loaded.
 #[inline(never)]
 pub extern "C" fn enif_open_resource_type(
     e: *mut ErlNifEnv,
-    module: *const c_char,
+    _module: *const c_char,
     kind: *const c_char,
     dtor: Option<DtorFn>,
     flags: c_int,
     tried: *mut c_int,
 ) -> *mut c_void {
-    let Some(kind_name) = name(kind) else {
-        return ptr::null_mut();
-    };
-    let _ = module;
-    if e.is_null() {
-        return ptr::null_mut();
-    }
-    // Port of erts/emulator/beam/erl_nif.c:2713 (open_resource_type: name_am = enif_make_atom).
-    let _ = terms::enif_make_atom(e, kind);
-    // SAFETY: the NIF load callback receives a live environment.
-    let env = deref(e);
-    let module = env.module_nif().map_or("", ErtsModuleNif::module_name);
-    let key = format!("{module}:{kind_name}");
     let init = ErlNifResourceTypeInit {
         dtor,
         ..ErlNifResourceTypeInit::default()
     };
-    open_type(e, kind, &key, &init, flags, tried)
+    open_resource_type(e, kind, &init, flags, tried, 1)
 }
+/// Port of erts/emulator/beam/erl_nif.c (enif_open_resource_type_x), OTP-29.1.1.
 #[inline(never)]
 pub extern "C" fn enif_open_resource_type_x(
     e: *mut ErlNifEnv,
@@ -508,37 +481,13 @@ pub extern "C" fn enif_open_resource_type_x(
     flags: c_int,
     tried: *mut c_int,
 ) -> *mut c_void {
-    let (Some(kind_name), Some(init)) = (
-        name(kind),
-        // SAFETY: The resource allocation and callback remain live during this access.
-        unsafe { init.as_ref() },
-    ) else {
+    // SAFETY: the caller passes its initialized `{dtor, stop, down}` callbacks.
+    let Some(init) = (unsafe { init.as_ref() }) else {
         return ptr::null_mut();
     };
-    if e.is_null() {
-        return ptr::null_mut();
-    }
-    // Port of erts/emulator/beam/erl_nif.c:2713 (open_resource_type: name_am = enif_make_atom).
-    let _ = terms::enif_make_atom(e, kind);
-    // SAFETY: the NIF load callback receives a live environment.
-    let env = deref(e);
-    let module = env.module_nif().map_or("", ErtsModuleNif::module_name);
-    let init = ErlNifResourceTypeInit {
-        dtor: init.dtor,
-        stop: init.stop,
-        down: init.down,
-        members: 3,
-        dyncall: None,
-    };
-    open_type(
-        e,
-        kind,
-        &format!("{module}:{kind_name}"),
-        &init,
-        flags,
-        tried,
-    )
+    open_resource_type(e, kind, init, flags, tried, 3)
 }
+/// Port of erts/emulator/beam/erl_nif.c (enif_init_resource_type), OTP-29.1.1.
 #[inline(never)]
 pub extern "C" fn enif_init_resource_type(
     e: *mut ErlNifEnv,
@@ -547,100 +496,80 @@ pub extern "C" fn enif_init_resource_type(
     flags: c_int,
     tried: *mut c_int,
 ) -> *mut c_void {
-    let (Some(kind_name), Some(init)) = (
-        name(kind),
-        // SAFETY: the caller provides the initialized callback members.
-        unsafe { init.as_ref() },
-    ) else {
+    // SAFETY: the caller provides the initialized callback members.
+    let Some(init) = (unsafe { init.as_ref() }) else {
         return ptr::null_mut();
     };
-    if e.is_null() || !(0..=4).contains(&init.members) {
+    if !(0..=4).contains(&init.members) {
         return ptr::null_mut();
     }
-    // Port of erts/emulator/beam/erl_nif.c:2713 (open_resource_type: name_am = enif_make_atom).
-    let _ = terms::enif_make_atom(e, kind);
-    // SAFETY: the NIF load callback receives a live environment.
-    let env = deref(e);
-    let module = env.module_nif().map_or("", ErtsModuleNif::module_name);
-    let callbacks = ErlNifResourceTypeInit {
-        dtor: if init.members >= 1 { init.dtor } else { None },
-        stop: if init.members >= 2 { init.stop } else { None },
-        down: if init.members >= 3 { init.down } else { None },
-        members: init.members,
-        dyncall: if init.members >= 4 {
-            init.dyncall
-        } else {
-            None
-        },
-    };
-    open_type(
-        e,
-        kind,
-        &format!("{module}:{kind_name}"),
-        &callbacks,
-        flags,
-        tried,
-    )
+    open_resource_type(e, kind, init, flags, tried, init.members)
 }
-/// Port of erts/emulator/beam/erl_nif.c:2697 (open_resource_type), OTP-29.1.1: `tried`
-/// always receives the operation that was attempted (`flags` when nothing matched).
-fn open_type(
+/// Port of erts/emulator/beam/erl_nif.c:2697 (open_resource_type), OTP-29.1.1: only a loading
+/// library opens types; the type is found by its module and name atoms, created or taken over,
+/// and recorded in the library's `opened_rt_list` until the load commits. `tried` always
+/// receives the operation that was attempted (`flags` when nothing matched).
+fn open_resource_type(
     e: *mut ErlNifEnv,
     name_str: *const c_char,
-    key: &str,
     init: &ErlNifResourceTypeInit,
     flags: c_int,
     tried: *mut c_int,
+    init_members: c_int,
 ) -> *mut c_void {
-    // SAFETY: callers checked the load environment pointer.
-    let loading = deref(e)
-        .module_nif()
-        .is_some_and(|lib| crate::raw::option_flags(lib) & crate::ERTS_MOD_NIF_FLG_LOADING != 0);
-    // Port of erts/emulator/beam/erl_nif.c:2712-2713: `name_am = enif_make_atom(env, name_str)`
-    // only while the NIF is loading.
-    if loading {
-        let _ = terms::enif_make_atom(e, name_str);
-    }
-    let env = deref_mut(e);
-    let (op, address) = open_type_op(env, key, init, flags);
+    let (op, address) = if e.is_null() || name_str.is_null() {
+        (flags, ptr::null_mut())
+    } else {
+        open_resource_type_op(e, name_str, init, flags, init_members)
+    };
     if !tried.is_null() {
         put(tried, op)
     }
     address
 }
-fn open_type_op(
-    env: &mut ErlNifEnv,
-    key: &str,
+fn open_resource_type_op(
+    e: *mut ErlNifEnv,
+    name_str: *const c_char,
     init: &ErlNifResourceTypeInit,
     flags: c_int,
+    init_members: c_int,
 ) -> (c_int, *mut c_void) {
-    let Some(owner) = env.module_nif() else {
+    let Some(owner) = deref(e).module_nif() else {
         return (flags, ptr::null_mut());
     };
     if crate::raw::option_flags(owner) & crate::ERTS_MOD_NIF_FLG_LOADING == 0 {
         return (flags, ptr::null_mut());
     }
-    let library = owner.library.lock().unwrap().clone();
-    let found = types()
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(candidate, _)| candidate == key)
-        .map(|(_, ty)| Arc::clone(ty));
-    let (op, ty) = match found {
-        None if flags & 1 != 0 => {
+    let module_am = owner.module_atom();
+    let name_am = terms::enif_make_atom(e, name_str);
+    let (op, ty) = match find_resource_type(module_am, name_am) {
+        None if flags & ERL_NIF_RT_CREATE != 0 => {
             let ty = Arc::new(ResourceType {
                 fn_: TypeCallbacks::default(),
                 fn_real: TypeCallbacks::default(),
                 owner: AtomicPtr::new(ptr::null_mut()),
                 owner_refs: crate::raw::OwnerRefs::default(),
+                module: module_am,
+                name: name_am,
             });
-            (1, ty)
+            (ERL_NIF_RT_CREATE, ty)
         }
-        Some(ty) if flags & 2 != 0 => (2, ty),
+        Some(ty) if flags & ERL_NIF_RT_TAKEOVER != 0 => (ERL_NIF_RT_TAKEOVER, ty),
         _ => return (flags, ptr::null_mut()),
     };
-    let mut callbacks = *init;
+    let mut callbacks = ErlNifResourceTypeInit::default();
+    if init_members >= 4 {
+        callbacks.dyncall = init.dyncall;
+    }
+    if init_members >= 3 {
+        callbacks.down = init.down;
+    }
+    if init_members >= 2 {
+        callbacks.stop = init.stop;
+    }
+    if init_members >= 1 {
+        callbacks.dtor = init.dtor;
+    }
     if callbacks.dtor.is_none()
         && (callbacks.down.is_some() || callbacks.stop.is_some() || callbacks.dyncall.is_some())
     {
@@ -648,15 +577,18 @@ fn open_type_op(
         callbacks.dtor = Some(resource_dtor_nop);
     }
     let address = type_address(&ty);
+    let library = owner.library.lock().unwrap().clone();
     owner.opened_rt_list.lock().unwrap().push(OpenedType {
         op,
         ty,
-        key: key.to_owned(),
         callbacks,
         library,
     });
     (op, address)
 }
+/// `ERL_NIF_RT_CREATE` and `ERL_NIF_RT_TAKEOVER` (erl_nif.h).
+const ERL_NIF_RT_CREATE: c_int = 1;
+const ERL_NIF_RT_TAKEOVER: c_int = 2;
 /// Port of erts/emulator/beam/erl_nif.c (enif_alloc_resource), OTP-29.1.1: one magic binary
 /// holds the `ErtsResource` head, the user data and the monitors; the caller owns the first
 /// count until `enif_release_resource`.
@@ -738,45 +670,33 @@ pub extern "C" fn enif_get_resource(
     };
     1
 }
+/// Port of erts/emulator/beam/erl_nif.c (enif_dynamic_resource_call), OTP-29.1.1: the type is
+/// the resource's own (`resource->type`); it must carry the given module and name atoms and a
+/// `dyncall` callback.
 #[inline(never)]
 pub extern "C" fn enif_dynamic_resource_call(
     e: *mut ErlNifEnv,
-    module: Term,
-    name: Term,
-    reference: Term,
+    rt_module_atom: Term,
+    rt_name_atom: Term,
+    resource_term: Term,
     call_data: *mut c_void,
 ) -> c_int {
-    let Some(module) =
-        arinsal_term::global_atoms().text(module.as_atom().unwrap_or(arinsal_term::Atom(u32::MAX)))
-    else {
+    // SAFETY: the term's heap is live through the callback.
+    let Some(mbin) = (unsafe { resource_term.magic_ref() }) else {
         return 1;
     };
-    let Some(name) =
-        arinsal_term::global_atoms().text(name.as_atom().unwrap_or(arinsal_term::Atom(u32::MAX)))
-    else {
+    let Some(resource) = mbin.downcast_ref::<Resource>() else {
         return 1;
     };
-    let key = format!("{module}:{name}");
-    let Some(kind) = types()
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(candidate, _)| candidate == &key)
-        .map(|(_, ty)| Arc::clone(ty))
-    else {
+    let rt = &resource.kind;
+    if rt.module != rt_module_atom || rt.name != rt_name_atom {
         return 1;
-    };
-    let mut object = ptr::null_mut();
-    if enif_get_resource(e, reference, type_address(&kind), &mut object) == 0 {
-        return 1;
-    };
-    if let Some(f) = kind.fn_.dyncall() {
-        // SAFETY: a registered callback and its resource are live during this invocation.
-        unsafe { f(e, object, call_data) };
-        0
-    } else {
-        1
     }
+    let Some(dyncall) = rt.fn_.dyncall() else {
+        return 1;
+    };
+    crate::raw::call_dyncall(dyncall, e, resource_data(mbin).cast(), call_data);
+    0
 }
 pub(crate) fn retain_exports() {
     let exports: &[usize] = &[

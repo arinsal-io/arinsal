@@ -1209,6 +1209,8 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
             dist_monitors_walk: None,
             dist_state: arinsal_term::Term::NIL,
             dist_yield: false,
+            pend_spawn_monitors_walk: None,
+            wait_pend_spawn_monitor: None,
         })),
     };
     state.reason = reason;
@@ -1224,6 +1226,8 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
         // SAFETY: exit is complete and MAIN remains held.
         unsafe { exit_done(c_p, esdp) };
     } else {
+        // `trap_state->pectxt.yield = 0`.
+        state.dist_yield = false;
         let past_free = state.phase >= ExitPhase::Free;
         if let Some(initial) = static_state {
             let saved = ContinueExitTrap::new(std::mem::ManuallyDrop::into_inner(initial));
@@ -1239,7 +1243,12 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
 }
 
 // Port of erts/emulator/beam/erl_process.c:14405-14486 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
-fn exit_free(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData, state: &mut ExitCont) {
+fn exit_free(
+    c_p: *mut Process,
+    esdp: &crate::process::ErtsSchedulerData,
+    state: &mut ExitCont,
+    reds: &mut i32,
+) {
     let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
     if process_flags_word(c_p) & arinsal_term::pflags::F_USING_DDLL != 0 {
         crate::ddll::proc_dead(crate::erl_process::erts_scheduler(), &process);
@@ -1248,20 +1257,15 @@ fn exit_free(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData, state:
     if process.registered_atom().is_some() {
         crate::register::erts_unregister_name(Some(&process), None, None);
     }
-    // SAFETY: MAIN covers detaching these collections before process table deletion.
-    unsafe {
-        state.links = (*Process::links_at(c_p)).drain();
-        state.monitors = (*Process::monitors_at(c_p)).drain();
-        state.lt_monitors = (*Process::lt_monitors_at(c_p)).drain();
-    }
     process.begin_exit(
         esdp,
         || {
-            if process.erts_trace_flags() != 0 {
-                process.change_tracee_locked(
-                    crate::trace::F_SENSITIVE,
-                    crate::trace::delete_unalive_refs,
-                );
+            *reds -= process.erts_exit_delete_unalive_trace_refs();
+            // SAFETY: every process lock is held and the table deletion comes after this.
+            unsafe {
+                state.links = (*Process::links_at(c_p)).drain();
+                state.monitors = (*Process::monitors_at(c_p)).drain();
+                state.lt_monitors = (*Process::lt_monitors_at(c_p)).drain();
             }
         },
         || {
@@ -1277,6 +1281,7 @@ fn exit_free(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData, state:
             }
         },
     );
+    *reds -= 50;
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_set_gc_state), OTP-29.1.1.
@@ -1310,114 +1315,103 @@ pub(crate) fn erts_move_delayed_gc_tasks_if_any(c_p: *mut Process) {
 }
 
 // Port of erts/emulator/beam/erl_process.c:14398,14487 (exit calls to cleanup_sys_tasks).
-fn exit_cleanup_sys_tasks(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData) -> bool {
+// Returns false when `*reds` ran out and the exit yields.
+fn exit_cleanup_sys_tasks(
+    c_p: *mut Process,
+    esdp: &crate::process::ErtsSchedulerData,
+    reds: &mut i32,
+) -> bool {
     let state = crate::CP::bif_p(c_p.cast())
         .proc_ptr()
         .proc_state()
         .load(Ordering::Acquire);
-    // SAFETY: MAIN covers the dirty tasks and fcalls; no reference spans task execution.
-    unsafe {
-        if state & crate::psflg::SYS_TASKS == 0 && (*c_p).heap.abi.dirty_sys_tasks.is_null() {
-            return true;
-        }
-        let in_reds = (*c_p).heap.abi.fcalls.max(0);
-        let reds = crate::signals::cleanup_sys_tasks(c_p, esdp, in_reds);
-        crate::natives::bif::bump_reds(&mut crate::CP::bif_p(c_p.cast()), (in_reds - reds).max(0));
-        reds > 0
+    // SAFETY: MAIN covers the dirty tasks.
+    if state & crate::psflg::SYS_TASKS == 0 && unsafe { (*c_p).heap.abi.dirty_sys_tasks.is_null() }
+    {
+        return true;
     }
+    *reds = crate::signals::cleanup_sys_tasks(c_p, esdp, *reds);
+    *reds > 0
 }
 
+/// The phases from `state.phase` on, within one reductions budget. Returns false to yield.
+/// The phases subtract from the budget only; `p->fcalls` is consumed by what a callee
+/// charges to the process itself and by `BUMP_ALL_REDS` at the yield.
 // Port of erts/emulator/beam/erl_process.c:14270-14830 (erts_continue_exit_process), OTP-29.1.1.
 unsafe fn continue_exit(
     c_p: *mut Process,
     esdp: &crate::process::ErtsSchedulerData,
     state: &mut ExitCont,
 ) -> bool {
-    use crate::natives::bif::bump_reds;
-
     // SAFETY: MAIN covers FCALLS, PSD and the fields visited by the exit callbacks.
     // EXITING was published under the minor locks before this continuation began.
     // Each phase's process-field references end before calling the next phase.
     unsafe {
         let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
-        if matches!(
-            state.phase,
-            ExitPhase::Timers
-                | ExitPhase::BlockedMultiScheduling
-                | ExitPhase::BlockedNormalMultiScheduling
-                | ExitPhase::UsingDb
-        ) {
-            let initial = (*c_p).heap.abi.fcalls.max(0) as isize;
-            let mut reds = initial;
-            // erl_process.c:14300 (ERTS_CONTINUE_EXIT_TIMERS).
-            if state.phase == ExitPhase::Timers {
-                if !process.continue_exit_timers(esdp, &mut reds, &mut state.timer_yield_state) {
-                    bump_reds(
-                        &mut crate::CP::bif_p(c_p.cast()),
-                        (initial - reds).clamp(0, i32::MAX as isize) as i32,
-                    );
+        // `Sint reds = ERTS_BIF_REDS_LEFT(p)`.
+        let mut reds = (*c_p).heap.abi.fcalls.max(0);
+        // erl_process.c:14300 (ERTS_CONTINUE_EXIT_TIMERS).
+        if state.phase == ExitPhase::Timers {
+            let mut timer_reds = reds as isize;
+            if !process.continue_exit_timers(esdp, &mut timer_reds, &mut state.timer_yield_state) {
+                return false;
+            }
+            reds = timer_reds as i32;
+            if (*c_p)
+                .heap
+                .has_flag(arinsal_term::pflags::F_SCHDLR_ONLN_WAITQ)
+            {
+                crate::abort_sched_onln_chng_waitq(&mut crate::CP::bif_p(c_p.cast()), esdp);
+                reds -= 100;
+            }
+            state.phase = ExitPhase::BlockedMultiScheduling;
+            if reds <= 0 {
+                return false;
+            }
+        }
+        // erl_process.c:14317 (ERTS_CONTINUE_EXIT_BLCKD_MSHED).
+        if state.phase == ExitPhase::BlockedMultiScheduling {
+            if crate::natives::sys::release_multi_scheduling_blocks(
+                &mut crate::CP::bif_p(c_p.cast()),
+                esdp,
+                false,
+            ) {
+                reds -= 100;
+            }
+            state.phase = ExitPhase::BlockedNormalMultiScheduling;
+            if reds <= 0 {
+                return false;
+            }
+        }
+        // erl_process.c:14338 (ERTS_CONTINUE_EXIT_BLCKD_NMSHED).
+        if state.phase == ExitPhase::BlockedNormalMultiScheduling {
+            if crate::natives::sys::release_multi_scheduling_blocks(
+                &mut crate::CP::bif_p(c_p.cast()),
+                esdp,
+                true,
+            ) {
+                reds -= 100;
+            }
+            state.phase = ExitPhase::UsingDb;
+            if reds <= 0 {
+                return false;
+            }
+        }
+        // erl_process.c:14359 (ERTS_CONTINUE_EXIT_USING_DB): erts_db_process_exiting works
+        // on the process's reductions, not on `reds`.
+        if state.phase == ExitPhase::UsingDb {
+            if (*c_p).heap.has_flag(arinsal_term::pflags::F_USING_DB) {
+                if !Process::exit_ets(
+                    &mut crate::CP::bif_p(c_p.cast()),
+                    &*crate::Process::psd_at(c_p),
+                    esdp,
+                    &mut state.free_table,
+                ) {
                     return false;
                 }
-                if (*c_p)
+                (*c_p)
                     .heap
-                    .has_flag(arinsal_term::pflags::F_SCHDLR_ONLN_WAITQ)
-                {
-                    crate::abort_sched_onln_chng_waitq(&mut crate::CP::bif_p(c_p.cast()), esdp);
-                    reds -= 100;
-                }
-                state.phase = ExitPhase::BlockedMultiScheduling;
-            }
-            if reds > 0 && state.phase == ExitPhase::BlockedMultiScheduling {
-                if crate::natives::sys::release_multi_scheduling_blocks(
-                    &mut crate::CP::bif_p(c_p.cast()),
-                    esdp,
-                    false,
-                ) {
-                    reds -= 100;
-                }
-                state.phase = ExitPhase::BlockedNormalMultiScheduling;
-            }
-            if reds > 0 && state.phase == ExitPhase::BlockedNormalMultiScheduling {
-                if crate::natives::sys::release_multi_scheduling_blocks(
-                    &mut crate::CP::bif_p(c_p.cast()),
-                    esdp,
-                    true,
-                ) {
-                    reds -= 100;
-                }
-                state.phase = ExitPhase::UsingDb;
-            }
-            if reds <= 0 {
-                bump_reds(
-                    &mut crate::CP::bif_p(c_p.cast()),
-                    (initial - reds).clamp(0, i32::MAX as isize) as i32,
-                );
-                return false;
-            }
-            // erl_process.c:14359 (ERTS_CONTINUE_EXIT_USING_DB).
-            let done = if (*c_p).heap.has_flag(arinsal_term::pflags::F_USING_DB) {
-                let done = Process::exit_ets(
-                    &*crate::Process::psd_at(c_p),
-                    process,
-                    esdp,
-                    &mut reds,
-                    &mut state.free_table,
-                );
-                if done {
-                    (*c_p)
-                        .heap
-                        .set_flag(arinsal_term::pflags::F_USING_DB, false);
-                }
-                done
-            } else {
-                true
-            };
-            bump_reds(
-                &mut crate::CP::bif_p(c_p.cast()),
-                (initial - reds).clamp(0, i32::MAX as isize) as i32,
-            );
-            if !done {
-                return false;
+                    .set_flag(arinsal_term::pflags::F_USING_DB, false);
             }
             state.phase = ExitPhase::CleanSysTasks;
         }
@@ -1427,19 +1421,19 @@ unsafe fn continue_exit(
                 state.block_rla_ref = crate::natives::code::erts_block_release_literal_area();
             }
             erts_set_gc_state_enable(c_p);
-            if !exit_cleanup_sys_tasks(c_p, esdp) {
+            if !exit_cleanup_sys_tasks(c_p, esdp, &mut reds) {
                 return false;
             }
             state.phase = ExitPhase::Free;
         }
         // erl_process.c:14406 (ERTS_CONTINUE_EXIT_FREE), which never yields.
         if state.phase == ExitPhase::Free {
-            exit_free(c_p, esdp, state);
+            exit_free(c_p, esdp, state, &mut reds);
             state.phase = ExitPhase::CleanSysTasksAfter;
         }
         // erl_process.c:14480 (ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER).
         if state.phase == ExitPhase::CleanSysTasksAfter {
-            if !exit_cleanup_sys_tasks(c_p, esdp) {
+            if !exit_cleanup_sys_tasks(c_p, esdp, &mut reds) {
                 return false;
             }
             if let Some(dep) = state.dep.take() {
@@ -1457,6 +1451,7 @@ unsafe fn continue_exit(
                 );
             }
             (*c_p).heap.set_gc_enabled(false);
+            process.erts_exit_clear_rcount();
             if (*c_p)
                 .heap
                 .has_flag(arinsal_term::pflags::F_FRAGMENTED_SEND)
@@ -1465,64 +1460,32 @@ unsafe fn continue_exit(
             }
             fetch_exit_signals(&mut crate::CP::bif_p(c_p.cast()));
             state.phase = ExitPhase::Links;
-            if (*c_p).heap.abi.fcalls <= 0 {
+            if reds <= 0 {
                 return false;
             }
         }
-        // erl_process.c:14540-14587 (ERTS_CONTINUE_EXIT_LINKS, _MONITORS, _LT_MONITORS): each
-        // tree or list is deleted a reductions budget at a time, its drain kept as the
-        // yield state.
+        // erl_process.c:14540-14587 (ERTS_CONTINUE_EXIT_LINKS, _MONITORS, _LT_MONITORS).
         if matches!(
             state.phase,
             ExitPhase::Links | ExitPhase::Monitors | ExitPhase::LtMonitors
         ) {
-            let mut reds = (*c_p).heap.abi.fcalls.max(0);
-            let initial = reds;
-            let done = Process::exit_links_and_monitors(c_p, state, &mut reds);
-            bump_reds(&mut crate::CP::bif_p(c_p.cast()), (initial - reds).max(0));
-            if !done {
+            if !Process::exit_links_and_monitors(c_p, state, &mut reds) {
                 return false;
             }
             state.phase = ExitPhase::HandleProcSig;
         }
         // erl_process.c:14589 (ERTS_CONTINUE_EXIT_HANDLE_PROC_SIG).
         if state.phase == ExitPhase::HandleProcSig {
-            let mut reds = (*c_p).heap.abi.fcalls.max(0);
-            if !crate::process::sig_queue::raw::erts_proc_sig_handle_exit(
-                c_p, esdp, &mut reds, state,
-            ) {
+            let mut r = reds;
+            if !crate::process::sig_queue::raw::erts_proc_sig_handle_exit(c_p, esdp, &mut r, state)
+            {
                 return false;
             }
-            bump_reds(&mut crate::CP::bif_p(c_p.cast()), reds.max(0));
+            reds -= r;
             state.phase = ExitPhase::DistSend;
         }
-        // erl_process.c:14600-14672 (ERTS_CONTINUE_EXIT_DIST_SEND, _DIST_LINKS,
-        // _DIST_MONITORS).
-        if matches!(
-            state.phase,
-            ExitPhase::DistSend | ExitPhase::DistLinks | ExitPhase::DistMonitors
-        ) && !crate::CP::bif_p(c_p.cast()).exit_dist_phases(state)
-        {
-            return false;
-        }
-        // erl_process.c:14674-14697 (ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS).
-        if !state.pend_spawn_monitors.is_empty()
-            && matches!(
-                crate::dist::pend_spawn_exit(
-                    process.pid(),
-                    state.reason,
-                    Some(&mut || {
-                        process.erts_suspend();
-                        crate::SuspendedProcess::retain(&process, esdp)
-                    }),
-                    &mut state.pend_spawn_monitors,
-                ),
-                crate::dist::PendSpawnExit::Wait
-            )
-        {
-            return false;
-        }
-        true
+        // erl_process.c:14600-14697 (ERTS_CONTINUE_EXIT_DIST_SEND .. _DIST_PEND_SPAWN_MONITORS).
+        crate::CP::bif_p(c_p.cast()).exit_dist_phases(esdp, state, &mut reds)
     }
 }
 
@@ -1544,9 +1507,7 @@ unsafe fn exit_done(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData)
             );
         }
         tracee.flush_trace_messages(esdp);
-        if tracee.erts_trace_flags() != 0 {
-            crate::trace::clear(&tracee);
-        }
+        tracee.erts_exit_delete_all_trace_refs();
         if (*c_p).heap.abi.flags & F_DELAYED_DEL_PROC == 0 {
             delete_process(c_p);
         }
@@ -1559,6 +1520,9 @@ fn yield_exit(c_p: *mut Process) {
     // SAFETY: MAIN covers the instruction pointer and FCALLS.
     unsafe {
         (*c_p).heap.abi.i = crate::beam_jit_main::beam_continue_exit();
+        // erl_process.c:14822-14825: the yield takes STATUS and releases it with every lock
+        // but MAIN.
+        drop(crate::CP::bif_p(c_p.cast()).proc_ptr().lock_status());
         // Port of erts/emulator/beam/erl_process.c:14832 (BUMP_ALL_REDS), OTP-29.1.1.
         crate::natives::bif::bump_all_reds(&mut crate::CP::bif_p(c_p.cast()));
     }

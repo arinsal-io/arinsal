@@ -88,7 +88,7 @@ impl Term {
     /// Numbers of a local magic reference, read through its magic binary like
     /// erts `internal_magic_ref_numbers` reads `mb->refn`.
     // Port of erts/emulator/beam/erl_term.h:1083-1087 (internal_magic_thing_ref_numbers), OTP-29.1.1.
-    pub(crate) fn magic_ref_numbers(self) -> Option<[u32; 3]> {
+    pub fn magic_ref_numbers(self) -> Option<[u32; 3]> {
         // SAFETY: the magic binary is retained by the off-heap list of the term's heap.
         unsafe { self.magic_ref() }?.ref_numbers().into()
     }

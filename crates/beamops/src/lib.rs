@@ -4,8 +4,9 @@
 //! hands each specific instruction to `beam_load_emit_op` is in `arinsal_beamjit`.
 
 #![deny(unsafe_code)]
+// The erts functions the unit-tested code reaches are the VM's.
 #[cfg(test)]
-use arinsal_term_test_symbols as _;
+use arinsal_vm as _;
 
 mod beam_file;
 mod beam_op;
@@ -33,14 +34,6 @@ mod transform_helpers;
 
 #[cfg(test)]
 mod transform_helpers_tests;
-
-#[cfg(test)]
-pub(crate) fn init_test_runtime() {
-    arinsal_difftest::start_test_allocators();
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
-    arinsal_beam::beamfile_init();
-}
 
 /// The opcode tables of the erts build, as text (for comparison with a real erts's tables).
 #[doc(hidden)]

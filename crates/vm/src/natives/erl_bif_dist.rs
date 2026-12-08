@@ -4,7 +4,7 @@
 //! `(c_p, reg, I)` ABI used by `bif_table[].f`.
 
 use crate::Process;
-use crate::dist::{DistSendResult, DsendContinue, DsigSendContext};
+use crate::dist::{DsigPrep, DsigSendRes, DspLock, ErtsDSigSendContext};
 use crate::monitor_link::node_flag;
 use crate::natives::bif::{erts_bif_prep_trap, erts_bif_prep_yield_return};
 use arinsal_beamasm::ProcessHeader;
@@ -282,32 +282,42 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
     };
     let no_error_msg = monitor_oflags & node_flag::SPAWN_NO_EMSG != 0;
 
-    let (connection_id, mld, connected, dflags) =
-        match crate::dist::dsig_prepare(p, &dep, true, true) {
-            crate::dist::DsigPrepare::Connected {
-                connection_id,
-                mld,
-                connected,
-                dflags,
-            } => (connection_id, mld, connected, dflags),
-            crate::dist::DsigPrepare::NotAlive | crate::dist::DsigPrepare::NotConnected => {
-                send_spawn_error(
-                    p,
-                    tag,
-                    reference,
-                    Term::atom(atoms::NOCONNECTION),
-                    no_error_msg,
-                );
+    // erts_dsig_prepare(&ctx, dep, BIF_P, ERTS_PROC_LOCK_MAIN, ERTS_DSP_RLOCK, 0, 0, 1).
+    let mut ctx = ErtsDSigSendContext::default();
+    let (code, entry) = crate::dist::erts_dsig_prepare(
+        &mut ctx,
+        &dep,
+        Some(&mut *p),
+        DspLock::RLock,
+        false,
+        false,
+        true,
+    );
+    let mld = match (code, entry) {
+        (DsigPrep::Connected | DsigPrep::Pending, Some(entry)) => {
+            if code == DsigPrep::Connected && entry.dflags() & crate::node_tables::DFLAG_SPAWN == 0
+            {
+                drop(entry);
+                send_spawn_error(p, tag, reference, Term::atom(atoms::NOTSUP), no_error_msg);
                 return result;
             }
-            crate::dist::DsigPrepare::WouldSuspend => {
-                unreachable!("spawn request allows suspension")
-            }
-        };
-    if connected && dflags & crate::node_tables::DFLAG_SPAWN == 0 {
-        send_spawn_error(p, tag, reference, Term::atom(atoms::NOTSUP), no_error_msg);
-        return result;
-    }
+            entry
+                .mld
+                .clone()
+                .expect("a connected or pending entry has its mld")
+        }
+        (DsigPrep::NotAlive | DsigPrep::NotConnected, _) => {
+            send_spawn_error(
+                p,
+                tag,
+                reference,
+                Term::atom(atoms::NOCONNECTION),
+                no_error_msg,
+            );
+            return result;
+        }
+        _ => unreachable!("spawn request allows suspension"),
+    };
 
     // Port of erts/emulator/beam/dist.c:6100-6110 (erts_internal_dist_spawn_request_4), OTP-29.1.1.
     let mfna = {
@@ -343,8 +353,9 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
         p.prio_item_added(crate::receive::PrioItemType::Monitor);
     }
 
+    ctx.reds =
+        i64::from(p.process().heap.abi.fcalls.max(0)) * crate::dist::TERM_TO_BINARY_LOOP_FACTOR;
     // Port of erts/emulator/beam/dist.c:1843-1878 (dsig_send_spawn_request), OTP-29.1.1.
-    let mut ctl = crate::dist::CtlHeap::new();
     let fields = [
         reference,
         crate::dist::local_pid_term(me),
@@ -352,32 +363,23 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
         mfna,
         opts,
     ];
-    let control = ctl.control(29, &fields);
-    let sent = crate::dist::queue_outgoing_with_options(
-        p,
-        &dep,
-        connection_id,
-        control,
-        Some(alist),
-        true,
-        true,
-    );
-    match sent {
-        DistSendResult::Queued | DistSendResult::NotConnected => {}
-        DistSendResult::Yield => {
+    ctx.set_ctl(29, &fields);
+    ctx.set_msg(Some(alist));
+    match crate::dist::erts_dsig_send(&mut ctx, Some(&mut *p)) {
+        DsigSendRes::Ok => {}
+        DsigSendRes::Yield => {
             return erts_bif_prep_yield_return(p, result);
         }
-        DistSendResult::Continue(ctx) => {
+        DsigSendRes::Continue => {
             p.set_gc_enabled(false);
-            let state = crate::dist::erts_dsend_export_trap_context(p, ctx);
+            let state = crate::dist::erts_dsend_export_trap_context(p, &mut ctx);
             // Port of erts/emulator/beam/dist.c:6149 (BUMP_ALL_REDS), OTP-29.1.1.
             crate::natives::bif::bump_all_reds(p);
             let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
             erts_bif_prep_trap(p, regs, spawn_request_yield_export(), &[state, result, tag]);
             return Term::NON_VALUE;
         }
-        DistSendResult::WouldSuspend => unreachable!("spawn request allows suspension"),
-        DistSendResult::TooLarge => {
+        DsigSendRes::TooLarge => {
             delete_pending_spawn_monitor(p, reference);
             send_spawn_error(
                 p,
@@ -395,32 +397,28 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
 extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [state, result, tag] = crate::bif_table::bif_args::<3>(reg);
-    let sender = p
-        .process()
-        .self_pid()
-        .expect("distributed spawn runs as a process");
     let outcome = state
-        .with_magic_payload_mut::<crate::bif_traps::TrapContext<DsigSendContext>, _>(|ctx| {
-            crate::dist::dsend_continue(p, &mut ctx.0, sender)
+        .with_magic_payload_mut::<crate::bif_traps::TrapContext<ErtsDSigSendContext>, _>(|ctx| {
+            crate::dist::dsend_continue(p, &mut ctx.0)
         })
         .expect("distributed spawn continuation carries its send context");
     match outcome {
-        DsendContinue::Done => {
+        DsigSendRes::Ok => {
             p.set_gc_enabled(true);
             result.word()
         }
-        DsendContinue::Yield { .. } => {
+        DsigSendRes::Yield => {
             p.set_gc_enabled(true);
             erts_bif_prep_yield_return(p, result).word()
         }
-        DsendContinue::Continue => {
+        DsigSendRes::Continue => {
             // Port of erts/emulator/beam/dist.c:5784 (BUMP_ALL_REDS), OTP-29.1.1.
             crate::natives::bif::bump_all_reds(p);
             let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
             erts_bif_prep_trap(p, regs, spawn_request_yield_export(), &[state, result, tag]);
             Term::NON_VALUE.word()
         }
-        DsendContinue::TooLarge => {
+        DsigSendRes::TooLarge => {
             p.set_gc_enabled(true);
             let reference = tuple_pair(result).map_or(result, |(reference, _)| reference);
             delete_pending_spawn_monitor(p, reference);

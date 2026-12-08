@@ -25,4 +25,5 @@ mod port_tasks;
 mod port_trace_differential;
 mod ports_compat;
 mod prim_file_dirty;
+mod prim_file_handles;
 mod ram_file_compat;

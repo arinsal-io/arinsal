@@ -741,7 +741,7 @@ fn display(term: Term) -> Term {
 // (erts_dsprintf), OTP-29.1.1.
 pub(crate) fn printf_t(term: Term, precision: i32) -> Vec<u8> {
     let mut out = Vec::new();
-    arinsal_term::printf_term::erts_printf_t(&mut out, term, precision);
+    arinsal_arith::printf_term::erts_printf_t(&mut out, term, precision);
     out
 }
 
@@ -2763,11 +2763,8 @@ fn cpu_groups_map_info(p: &mut crate::CP<'_>) -> Term {
 // Port of erts/emulator/beam/bif.c (system_flag_2: `erts_send_warning_to_logger_str` with
 // the caller's group leader), OTP-29.1.1.
 fn send_deprecation_warning(p: &mut crate::CP<'_>, text: &str) {
-    let Some(pid) = p.process().self_pid() else {
-        return;
-    };
     let group_leader = p.heap().abi.group_leader;
-    crate::utils::send_warning_to_logger_str(pid, group_leader, text);
+    crate::utils::send_warning_to_logger_str(group_leader, text);
 }
 
 fn warn_deprecated_scheduler_bind(p: &mut crate::CP<'_>) {

@@ -536,12 +536,15 @@ pub(crate) fn module_info(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                 let result = {
                     let mut heap = ProcessHeapHandle(p.heap_mut());
                     let mut reserved = HeapReservation::new(&mut heap, size_on_heap);
-                    let result =
-                        arinsal_external::external_dec_term::erts_decode_ext(&mut reserved, body);
+                    let result = arinsal_external::external_dec_term::erts_decode_ext(
+                        &mut reserved,
+                        body,
+                        0,
+                    );
                     if result.is_some() {
                         reserved.finish();
                     }
-                    result
+                    result.map(|(term, _)| term)
                 };
                 result.unwrap_or_else(|| erts_bif_prep_error(p, EXC_BADARG))
             }
@@ -633,15 +636,12 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
 
 // Port of erts/emulator/beam/beam_load.c:372-414 (beam_load_report_error), OTP-29.1.1.
 fn report_beam_load_error(p: &Process, module: &str, reason: BeamLoadReason) {
-    let Some(pid) = p.self_pid() else {
-        return;
-    };
     let group_leader = p.heap.abi.group_leader;
     let text = format!(
         "beam/beam_load.c({}): Error loading module {}:\n  {}\n",
         reason.line, module, reason.text
     );
-    crate::utils::send_error_to_logger_str(pid, group_leader, &text);
+    crate::utils::send_error_to_logger_str(group_leader, &text);
 }
 
 struct BeamLoadReason {
@@ -1031,16 +1031,11 @@ fn delete(p: &mut crate::CP<'_>, module_term: Term, name: &str) -> Term {
             // The logger call may create export stubs: the staging area is aborted first, so
             // they go to the active tables.
             staging.abort();
-            let pid = p.process().self_pid().expect("delete_module has a caller");
             let group_leader = p.heap().abi.group_leader;
             let mut text = b"Module ".to_vec();
-            arinsal_term::printf_term::erts_printf_t(&mut text, module_term, -1);
+            arinsal_arith::printf_term::erts_printf_t(&mut text, module_term, -1);
             text.extend_from_slice(b" must be purged before deleting\n");
-            crate::utils::send_error_to_logger_str(
-                pid,
-                group_leader,
-                &String::from_utf8_lossy(&text),
-            );
+            crate::utils::send_error_to_logger_str(group_leader, &String::from_utf8_lossy(&text));
             return erts_bif_prep_error(p, EXC_BADARG);
         }
         None => (false, Term::atom(atoms::UNDEFINED)),

@@ -14,13 +14,13 @@ use crate::process::{Message, MessageNode};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_drv::erl_io_queue::ErtsIOQueue;
 use arinsal_packet::{
-    HttpPacket, HttpUri, Packet, PacketOptions, PacketResult, PacketState, PacketType,
-    parse_with_state,
+    HttpAtom, PacketCallbacks, PacketHttpUri, PacketOptions, PacketState, PacketType, UriType,
+    packet_get_body, packet_get_length, packet_parse,
 };
-use arinsal_term::{HeapAlloc, Term, TermBuilder, global_atoms};
+use arinsal_term::{HeapAlloc, Term, TermBuilder};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::ops::Range;
+
 #[cfg(target_os = "linux")]
 use std::os::fd::IntoRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -57,6 +57,7 @@ const REQ_GETIFADDRS: i64 = 25;
 const REQ_ACCEPT: i64 = 26;
 const REQ_LISTEN: i64 = 27;
 const TCP_REQ_RECV: i64 = 42;
+const TCP_REQ_UNRECV: i64 = 43;
 const TCP_REQ_SHUTDOWN: i64 = 44;
 const TCP_REQ_SENDFILE: i64 = 45;
 
@@ -144,10 +145,6 @@ const F_CON: u32 = 0x0010;
 const F_ACC: u32 = 0x0020;
 const F_BUSY: u32 = 0x0080;
 
-fn atom_dyn(name: &str) -> Term {
-    Term::atom(global_atoms().intern(name).expect("inet atom"))
-}
-
 /// The atoms the inet driver sends, put into the atom table once.
 // Port of erts/emulator/drivers/common/inet_drv.c (the static `am_*` driver terms that
 // `inet_init` sets with INIT_ATOM), OTP-29.1.1.
@@ -217,6 +214,15 @@ impl crate::drv::NativeDriver for Inet {}
 
 // Port of erts/emulator/drivers/common/inet_drv.c:4597-4689 (inet_init), OTP-29.1.1.
 fn inet_init() -> i32 {
+    let mut key = -1;
+    if arinsal_drv::erl_drv_thread::erl_drv_tsd_key_create(
+        c"inet_buffer_stack_key".as_ptr().cast_mut(),
+        &mut key,
+    ) != 0
+    {
+        return -1;
+    }
+    BUFFER_STACK_KEY.store(key, Ordering::Relaxed);
     crate::drv::io::add_driver_entry(crate::drv::DriverEntry::Native(&TCP_INET_DRIVER_ENTRY));
     crate::drv::io::add_driver_entry(crate::drv::DriverEntry::Native(
         &crate::inet_udp::UDP_INET_DRIVER_ENTRY,
@@ -382,6 +388,7 @@ fn tcp_inet_stop(sock: &Arc<Sock>) {
         }
         inner.take_fd(sock.port().as_deref());
         inner.phase = Phase::Closed;
+        tcp_clear_input(&mut inner);
         // Port of inet_drv.c (tcp_inet_stop, tcp_clear_output): a sender blocked on the
         // queue is released by the port's exit, not by a reply.
         inner
@@ -675,6 +682,7 @@ fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> ControlByte
     let mut sendfile_end: Option<SendfileEnd> = None;
     let mut setopts_action = SetoptsAction::None;
     let mut emit_passive = false;
+    let mut recv_start: Option<(usize, u32)> = None;
     let reply: ControlBytes = {
         let mut inner = sock.inner.lock();
         match cmd {
@@ -730,7 +738,8 @@ fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> ControlByte
             REQ_SUBSCRIBE => subscribe(&mut inner, caller, data).into(),
             REQ_GETTYPE => gettype(&inner).into(),
             REQ_GETSTATUS => getstatus(&inner).into(),
-            TCP_REQ_RECV => recv_req(&mut inner, caller, data).into(),
+            TCP_REQ_RECV => recv_req(&mut inner, caller, data, &mut recv_start).into(),
+            TCP_REQ_UNRECV => unrecv_req(&mut inner, data),
             TCP_REQ_SHUTDOWN => shutdown_sock(&mut inner, data).into(),
             TCP_REQ_SENDFILE => sendfile_req(
                 sock,
@@ -752,6 +761,9 @@ fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> ControlByte
     if cmd == REQ_CLOSE {
         send_empty_out_q_msgs(sock);
     }
+    if cmd == TCP_REQ_UNRECV && active_is(&sock.inner.lock().active) {
+        satisfy(sock);
+    }
     if cmd == REQ_SETOPTS {
         match setopts_action {
             SetoptsAction::None => {}
@@ -761,19 +773,17 @@ fn dispatch(sock: &Arc<Sock>, caller: Pid, cmd: i64, data: &[u8]) -> ControlByte
                 sock_select(sock);
             }
             SetoptsAction::Recv => {
-                let eof = pull(sock);
-                satisfy(sock);
-                if let Some(error) = eof {
-                    on_eof(sock, error);
+                // Port of inet_drv.c:11146 (setopts → tcp_recv(desc, 0)).
+                if let Err(fail) = tcp_recv_sock(sock, 0) {
+                    recv_failed(sock, fail);
                 }
                 sock_select(sock);
             }
         }
         // A socket already closed (EOF, send error) reports it once it turns active.
         deliver_pending_close(sock);
-    } else if cmd == TCP_REQ_RECV {
-        try_io(sock, false);
-        sock_select(sock);
+    } else if let Some((n, timeout)) = recv_start {
+        tcp_inet_recv(sock, n, timeout);
     } else if cmd == REQ_CONNECT {
         // Port of inet_drv.c:12098-12114 (INET_REQ_CONNECT): `sock_select(FD_CONNECT)` right
         // after connect() returns EINPROGRESS, so the completion event is reported ahead of
@@ -2413,9 +2423,16 @@ fn sockaddr_body(storage: &libc::sockaddr_storage) -> Option<Vec<u8>> {
     }
 }
 
-fn recv_req(inner: &mut Inner, caller: Pid, data: &[u8]) -> Vec<u8> {
+/// `TCP_REQ_RECV` up to `enq_async`; `start` gets the length and timeout `tcp_recv` then runs
+/// with (`tcp_inet_recv`).
+fn recv_req(
+    inner: &mut Inner,
+    caller: Pid,
+    data: &[u8],
+    start: &mut Option<(usize, u32)>,
+) -> Vec<u8> {
     // Port of inet_drv.c:12268 (TCP_REQ_RECV), OTP-29.1.1.
-    if inner.peer_closed && !buffered_deliverable(inner, data) {
+    if inner.peer_closed {
         return err_bytes(close_atom(inner));
     }
     if inner.phase != Phase::Connected {
@@ -2439,41 +2456,14 @@ fn recv_req(inner: &mut Inner, caller: Pid, data: &[u8]) -> Vec<u8> {
     inner.recv = Some(Recv {
         caller,
         aref,
-        length: length as u32,
         deadline: deadline(timeout),
     });
     inner
         .pending
         .get_or_insert_with(Default::default)
         .push((caller, aref));
-    if timeout == 0 {
-        inner.recv_timeout_if_empty = true;
-    }
+    *start = Some((length as usize, timeout));
     ok_bytes(&aref.to_be_bytes())
-}
-
-fn has_buffered_packet(inner: &Inner) -> bool {
-    if rbuf_len(inner) == 0 {
-        false
-    } else if inner.htype == 0 {
-        true
-    } else {
-        tcp_packet_complete(inner)
-    }
-}
-
-/// After EOF a receive still succeeds from input read before it (tcp_recv drains the buffer
-/// before it reads the socket again).
-fn buffered_deliverable(inner: &Inner, data: &[u8]) -> bool {
-    if rbuf_len(inner) == 0 || active_is(&inner.active) || data.len() != 8 {
-        return false;
-    }
-    let length = i32::from_be_bytes(data[4..8].try_into().unwrap());
-    if inner.htype == 0 {
-        usize::try_from(length).is_ok_and(|n| rbuf_len(inner) >= n.max(1))
-    } else {
-        tcp_packet_complete(inner)
-    }
 }
 
 fn shutdown_sock(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
@@ -3096,7 +3086,6 @@ fn demonitor_waiter(port: Option<&Port>, waiter: &Waiter) {
 struct Recv {
     caller: Pid,
     aref: u16,
-    length: u32,
     deadline: Option<Instant>,
 }
 
@@ -3188,9 +3177,9 @@ struct Inner {
     linger_secs: i32,
     backlog: i32,
     op_ref: u16,
-    /// The input buffer (`i_buf`, `i_ptr_start`, `i_ptr`): allocated by the first receive, null
-    /// before, as in erts.
-    rx: Option<Box<RxBuf>>,
+    /// The input buffer fields of `tcp_descriptor`, boxed so the socket record stays in its
+    /// allocator size class (`RefcBinary` is four words where erts keeps one pointer).
+    inp: Box<TcpInput>,
     sendq: SendQueue,
     // Boxed on purpose: the pointer is 8 bytes where an empty `Vec` is 24.
     #[allow(clippy::box_collection)]
@@ -3221,7 +3210,6 @@ struct Inner {
     /// Read or send observed ECONNRESET (or show_econnreset mapped EPIPE).
     reset: bool,
     closed_sent: bool,
-    recv_timeout_if_empty: bool,
     http: PacketState,
     recv_cnt: u32,
     send_cnt: u32,
@@ -3234,40 +3222,25 @@ struct Inner {
     send_oct: u64,
 }
 
-/// The input buffer of a socket: a plain vector, or a reference-counted binary (`i_buf`) when
-/// the packet is delivered as a sub-binary of it, in which case the bytes live there and `buf`
-/// is empty.
-// Port of inet_drv.c (`i_buf`, `i_ptr_start`, `i_ptr`, `i_bufsz`), OTP-29.1.1.
+/// `tcp_descriptor`'s input buffer: `i_buf`, `i_ptr_start`, `i_ptr`, `i_remain`, `i_bufsz`.
+// Port of erts/emulator/drivers/common/inet_drv.c (tcp_descriptor), OTP-29.1.1.
 #[derive(Default)]
-struct RxBuf {
-    buf: Vec<u8>,
-    bin: Option<arinsal_term::RefcBinary>,
-    start: usize,
-    end: usize,
+struct TcpInput {
+    /// `i_buf`: the input buffer, a driver binary `tcp_recv` allocates and `tcp_clear_input`
+    /// frees (`None` is NULL).
+    i_buf: Option<arinsal_term::RefcBinary>,
+    /// `i_ptr_start`: offset in `i_buf` of the first byte not delivered yet.
+    i_ptr_start: usize,
+    /// `i_ptr`: offset in `i_buf` where the next read goes.
+    i_ptr: usize,
+    /// `i_remain`: bytes still to read of a packet whose length is known; 0 when unknown.
+    i_remain: usize,
+    /// `i_bufsz`: the "virtual" size of `i_buf` (`tcp_recv` sets it at allocation,
+    /// `tcp_expand_buffer` grows it), 0 without a buffer.
+    i_bufsz: usize,
 }
 
 impl Inner {
-    fn rx_start(&self) -> usize {
-        self.rx.as_ref().map_or(0, |rx| rx.start)
-    }
-
-    fn rx_end(&self) -> usize {
-        self.rx.as_ref().map_or(0, |rx| rx.end)
-    }
-
-    fn rx_bin(&self) -> Option<&arinsal_term::RefcBinary> {
-        self.rx.as_ref()?.bin.as_ref()
-    }
-
-    fn rx_buf(&self) -> &[u8] {
-        self.rx.as_ref().map_or(&[], |rx| rx.buf.as_slice())
-    }
-
-    /// The input buffer, allocated first when the socket has none.
-    fn rx_mut(&mut self) -> &mut RxBuf {
-        self.rx.get_or_insert_with(Default::default)
-    }
-
     // Port of erts/emulator/drivers/common/inet_drv.c:11473 (tcp_desc_close), OTP-29.1.1.
     fn take_fd(&mut self, port: Option<&Port>) -> Option<SockFd> {
         let fd = self.fd.take()?;
@@ -3327,7 +3300,7 @@ impl Default for Inner {
             linger_secs: 0,
             backlog: 5,
             op_ref: 0,
-            rx: None,
+            inp: Box::default(),
             sendq: SendQueue::default(),
             empty_out_q_subs: None,
             sendfile: None,
@@ -3343,7 +3316,6 @@ impl Default for Inner {
             shutdown_wr_done: false,
             reset: false,
             closed_sent: false,
-            recv_timeout_if_empty: false,
             http: PacketState::default(),
             recv_cnt: 0,
             send_cnt: 0,
@@ -3928,19 +3900,10 @@ enum Out {
         aref: u16,
         port: Term,
     },
-    AsyncData {
-        caller: Pid,
-        aref: u16,
-        bytes: Vec<u8>,
-    },
     InetReply {
         caller: Pid,
         ids: [u32; 3],
         error: Option<&'static str>,
-    },
-    Tcp {
-        owner: Pid,
-        bytes: Vec<u8>,
     },
     TcpMessage {
         to: Pid,
@@ -3955,17 +3918,6 @@ enum Out {
     },
     TcpPassive {
         owner: Pid,
-    },
-    Http {
-        owner: Pid,
-        packet: HttpPacket,
-        binary: bool,
-    },
-    AsyncHttp {
-        caller: Pid,
-        aref: u16,
-        packet: HttpPacket,
-        binary: bool,
     },
     PortData {
         owner: Pid,
@@ -3982,12 +3934,9 @@ enum Out {
 
 fn output_list_len(sock: &Sock, out: &Out) -> usize {
     match out {
-        Out::AsyncData { bytes, .. } | Out::Tcp { bytes, .. } | Out::PortData { bytes, .. } => {
+        Out::PortData { bytes, .. } => {
             let inner = sock.inner.lock();
             output_list_len_from_options(bytes.len(), inner.binary, inner.header)
-        }
-        Out::Http { packet, binary, .. } | Out::AsyncHttp { packet, binary, .. } => {
-            http_list_len(packet, *binary)
         }
         _ => 0,
     }
@@ -4003,44 +3952,6 @@ fn output_list_len_from_options(bytes_len: usize, binary: bool, header: i32) -> 
         bytes_len
     } else {
         header
-    }
-}
-
-fn http_list_len(packet: &HttpPacket, binary: bool) -> usize {
-    if binary {
-        return 0;
-    }
-    match packet {
-        HttpPacket::Request {
-            method,
-            known_method,
-            uri,
-            ..
-        } => {
-            let method_len = if *known_method { 0 } else { method.len() };
-            method_len + http_uri_list_len(uri)
-        }
-        HttpPacket::Response { phrase, .. } => phrase.len(),
-        HttpPacket::Header {
-            known_name,
-            name,
-            original_name,
-            value,
-            ..
-        } => {
-            (if known_name.is_none() { name.len() } else { 0 }) + original_name.len() + value.len()
-        }
-        HttpPacket::Error(line) => line.len(),
-        HttpPacket::Eoh => 0,
-    }
-}
-
-fn http_uri_list_len(uri: &HttpUri) -> usize {
-    match uri {
-        HttpUri::Star => 0,
-        HttpUri::String(bytes) | HttpUri::AbsPath(bytes) => bytes.len(),
-        HttpUri::Scheme { scheme, rest } => scheme.len() + rest.len(),
-        HttpUri::Absolute { host, path, .. } => host.len() + path.len(),
     }
 }
 
@@ -4108,39 +4019,28 @@ fn output_message(sock: &Sock, out: Out) -> Option<(Pid, MessageNode)> {
     let port = sock.id;
     // The hot shapes are built in the node's own heap fragment, sized exactly as
     // driver_deliver_term sizes its term specification (io.c erts_factory_message_create).
-    match &out {
-        Out::Tcp { owner, bytes } => {
-            let (binary, header) = {
-                let inner = sock.inner.lock();
-                (inner.binary, inner.header)
-            };
-            if let Some(node) = tcp_node(*owner, port, bytes, None, binary, header) {
-                return Some((*owner, node));
-            }
+    if let Out::InetReply {
+        caller,
+        ids,
+        error: None,
+    } = &out
+    {
+        // {inet_reply, Port, ok, Ref}: a 5-word tuple and a 3-word reference.
+        let node = Message::node_built(8, |heap| {
+            let tag = TermBuilder::new(heap).local_ref(*ids);
+            TermBuilder::new(heap)
+                .tuple(&[
+                    crate::inet_drv::am().inet_reply,
+                    port,
+                    Term::atom(arinsal_term::atoms::OK),
+                    tag,
+                ])
+                .ok()
+                .map(|term| (*caller, term))
+        });
+        if node.is_some() {
+            return node;
         }
-        Out::InetReply {
-            caller,
-            ids,
-            error: None,
-        } => {
-            // {inet_reply, Port, ok, Ref}: a 5-word tuple and a 3-word reference.
-            let node = Message::node_built(8, |heap| {
-                let tag = TermBuilder::new(heap).local_ref(*ids);
-                TermBuilder::new(heap)
-                    .tuple(&[
-                        crate::inet_drv::am().inet_reply,
-                        port,
-                        Term::atom(arinsal_term::atoms::OK),
-                        tag,
-                    ])
-                    .ok()
-                    .map(|term| (*caller, term))
-            });
-            if node.is_some() {
-                return node;
-            }
-        }
-        _ => {}
     }
     // Port of inet_drv.c:3987-4005 (tcp_message uses LOAD_STRING sized to the
     // complete packet), OTP-29.1.1. List-mode packets need two heap words per byte.
@@ -4184,21 +4084,6 @@ fn output_message(sock: &Sock, out: Out) -> Option<(Pid, MessageNode)> {
                 message_async(heap, port, *aref, status).map(|term| (*caller, term))
             })
         }
-        Out::AsyncData {
-            caller,
-            aref,
-            bytes,
-        } => {
-            let data = data_term(sock, heap, bytes);
-            let status = data.and_then(|data| {
-                TermBuilder::new(heap)
-                    .tuple(&[Term::atom(arinsal_term::atoms::OK), data])
-                    .ok()
-            });
-            status.and_then(|status| {
-                message_async(heap, port, *aref, status).map(|term| (*caller, term))
-            })
-        }
         Out::InetReply { caller, ids, error } => {
             let status = if let Some(reason) = error {
                 error_tuple(heap, reason)
@@ -4212,16 +4097,6 @@ fn output_message(sock: &Sock, out: Out) -> Option<(Pid, MessageNode)> {
                     .ok()
                     .map(|term| (*caller, term))
             })
-        }
-        Out::Tcp { owner, bytes } => {
-            // Port of inet_drv.c:3987 (tcp_message), OTP-29.1.1.
-            data_term(sock, heap, bytes)
-                .and_then(|data| {
-                    TermBuilder::new(heap)
-                        .tuple(&[crate::inet_drv::am().tcp, port, data])
-                        .ok()
-                })
-                .map(|term| (*owner, term))
         }
         Out::TcpMessage { .. } => unreachable!("TCP message was already dispatched"),
         Out::TcpClosed { owner } => TermBuilder::new(heap)
@@ -4240,24 +4115,6 @@ fn output_message(sock: &Sock, out: Out) -> Option<(Pid, MessageNode)> {
             .tuple(&[crate::inet_drv::am().tcp_passive, port])
             .ok()
             .map(|term| (*owner, term)),
-        Out::Http {
-            owner,
-            packet,
-            binary,
-        } => http_message(heap, port, packet, *binary).map(|term| (*owner, term)),
-        Out::AsyncHttp {
-            caller,
-            aref,
-            packet,
-            binary,
-        } => http_value(heap, packet, *binary)
-            .and_then(|value| {
-                TermBuilder::new(heap)
-                    .tuple(&[Term::atom(arinsal_term::atoms::OK), value])
-                    .ok()
-            })
-            .and_then(|status| message_async(heap, port, *aref, status))
-            .map(|term| (*caller, term)),
         Out::PortData { owner, bytes } => data_term(sock, heap, bytes)
             .and_then(|data| {
                 TermBuilder::new(heap)
@@ -4320,162 +4177,6 @@ fn error_tuple(heap: &mut (impl HeapAlloc + ?Sized), reason: &'static str) -> Op
         .ok()
 }
 
-fn http_message(
-    heap: &mut (impl HeapAlloc + ?Sized),
-    port: Term,
-    packet: &HttpPacket,
-    binary: bool,
-) -> Option<Term> {
-    // Port of inet_drv.c:2832 ({http, S, HttpTerm}), OTP-29.1.1.
-    let value = http_value(heap, packet, binary)?;
-    TermBuilder::new(heap)
-        .tuple(&[Term::atom(arinsal_term::atoms::HTTP), port, value])
-        .ok()
-}
-
-fn http_value(
-    heap: &mut (impl HeapAlloc + ?Sized),
-    packet: &HttpPacket,
-    binary: bool,
-) -> Option<Term> {
-    // Port of inet_drv.c:2811 (http_*_inetdrv), OTP-29.1.1.
-    match packet {
-        HttpPacket::Eoh => Some(Term::atom(arinsal_term::atoms::HTTP_EOH)),
-        HttpPacket::Error(line) => {
-            let text = bytes_term(heap, line, binary)?;
-            TermBuilder::new(heap)
-                .tuple(&[Term::atom(arinsal_term::atoms::HTTP_ERROR), text])
-                .ok()
-        }
-        HttpPacket::Response {
-            major,
-            minor,
-            status,
-            phrase,
-        } => {
-            let version = TermBuilder::new(heap)
-                .tuple(&[
-                    Term::small(i64::from(*major)).unwrap(),
-                    Term::small(i64::from(*minor)).unwrap(),
-                ])
-                .ok()?;
-            let phrase = bytes_term(heap, phrase, binary)?;
-            TermBuilder::new(heap)
-                .tuple(&[
-                    Term::atom(arinsal_term::atoms::HTTP_RESPONSE),
-                    version,
-                    Term::small(i64::from(*status)).unwrap(),
-                    phrase,
-                ])
-                .ok()
-        }
-        HttpPacket::Request {
-            method,
-            known_method,
-            uri,
-            major,
-            minor,
-        } => {
-            let method = if *known_method {
-                atom_dyn(std::str::from_utf8(method).unwrap_or("GET"))
-            } else {
-                bytes_term(heap, method, binary)?
-            };
-            let uri = uri_term(heap, uri, binary)?;
-            let version = TermBuilder::new(heap)
-                .tuple(&[
-                    Term::small(i64::from(*major)).unwrap(),
-                    Term::small(i64::from(*minor)).unwrap(),
-                ])
-                .ok()?;
-            TermBuilder::new(heap)
-                .tuple(&[
-                    Term::atom(arinsal_term::atoms::HTTP_REQUEST),
-                    method,
-                    uri,
-                    version,
-                ])
-                .ok()
-        }
-        HttpPacket::Header {
-            index,
-            known_name,
-            name,
-            original_name,
-            value,
-        } => {
-            let name = if let Some(known) = known_name {
-                crate::atom_cache::put(known)
-            } else {
-                bytes_term(heap, name, binary)?
-            };
-            let original = bytes_term(heap, original_name, binary)?;
-            let value = bytes_term(heap, value, binary)?;
-            TermBuilder::new(heap)
-                .tuple(&[
-                    Term::atom(arinsal_term::atoms::HTTP_HEADER),
-                    Term::small(*index as i64).unwrap(),
-                    name,
-                    original,
-                    value,
-                ])
-                .ok()
-        }
-    }
-}
-
-fn uri_term(heap: &mut (impl HeapAlloc + ?Sized), uri: &HttpUri, binary: bool) -> Option<Term> {
-    // Port of inet_drv.c http_load_uri, OTP-29.1.1.
-    match uri {
-        HttpUri::Star => Some(Term::atom(arinsal_term::atoms::TIMES)),
-        HttpUri::String(s) => bytes_term(heap, s, binary),
-        HttpUri::AbsPath(s) => {
-            let path = bytes_term(heap, s, binary)?;
-            TermBuilder::new(heap)
-                .tuple(&[Term::atom(arinsal_term::atoms::ABS_PATH), path])
-                .ok()
-        }
-        HttpUri::Scheme { scheme, rest } => {
-            let scheme = bytes_term(heap, scheme, binary)?;
-            let rest = bytes_term(heap, rest, binary)?;
-            TermBuilder::new(heap)
-                .tuple(&[Term::atom(arinsal_term::atoms::SCHEME), scheme, rest])
-                .ok()
-        }
-        HttpUri::Absolute {
-            scheme,
-            host,
-            port,
-            path,
-        } => {
-            let host = bytes_term(heap, host, binary)?;
-            let path = bytes_term(heap, path, binary)?;
-            let port = match port {
-                Some(p) => Term::small(i64::from(*p)).unwrap(),
-                None => Term::atom(arinsal_term::atoms::UNDEFINED),
-            };
-            TermBuilder::new(heap)
-                .tuple(&[
-                    Term::atom(arinsal_term::atoms::ABSOLUTEURI),
-                    crate::atom_cache::put(scheme),
-                    host,
-                    port,
-                    path,
-                ])
-                .ok()
-        }
-    }
-}
-
-fn bytes_term(heap: &mut (impl HeapAlloc + ?Sized), bytes: &[u8], binary: bool) -> Option<Term> {
-    let mut builder = TermBuilder::new(heap);
-    if binary {
-        Some(builder.binary(bytes))
-    } else {
-        Some(builder.bytes_to_list(bytes))
-    }
-}
-
 fn data_term(sock: &Sock, heap: &mut (impl HeapAlloc + ?Sized), bytes: &[u8]) -> Option<Term> {
     let (binary, hsz) = {
         let inner = sock.inner.lock();
@@ -4492,9 +4193,19 @@ fn data_words(len: usize, binary: bool, header: i32) -> usize {
     if !binary || hsz > len {
         return 2 * len;
     }
-    let rest = len - hsz;
-    // A heap binary is two words and the payload; a larger one is a BinRef and a SubBits.
-    2 * hsz + if rest <= 64 { 2 + rest.div_ceil(8) } else { 8 }
+    2 * hsz + drv_binary_words(len - hsz)
+}
+
+/// Words of an `ERL_DRV_BINARY` / `ERL_DRV_BUF2BINARY` of `len` bytes: a heap binary is two
+/// words and the payload; a larger one is a BinRef and a SubBits.
+// Port of erts/emulator/beam/io.c (driver_deliver_term: heap_bits_size / ERL_REFC_BITS_SIZE),
+// OTP-29.1.1.
+fn drv_binary_words(len: usize) -> usize {
+    if len <= crate::drv::ERL_ONHEAP_BINARY_LIMIT {
+        2 + len.div_ceil(8)
+    } else {
+        8
+    }
 }
 
 /// `{tcp, Port, Data}` built in its own message node.
@@ -4561,15 +4272,19 @@ fn try_io(sock: &Arc<Sock>, writable_ready: bool) {
         // The blocked sender's reply goes out when the queue drains (tcp_inet_output), ahead
         // of whatever the input side finds.
     }
-    satisfy(sock);
-    let eof = pull(sock);
-    // `pull` flushes the output queue too: a sender released by that goes before the close.
+    // Port of inet_drv.c:13461 (tcp_inet_input: accept on a listening socket, else
+    // tcp_recv(desc, 0)).
+    if sock.inner.lock().phase == Phase::Listening {
+        pull_accept(sock);
+    }
+    let result = tcp_recv_sock(sock, 0);
+    // `tcp_recv_sock` flushes the output queue too: a sender released by that goes before
+    // the close.
     if sock.inner.lock().sendfile.is_none() {
         send_empty_out_q_msgs(sock);
     }
-    satisfy(sock);
-    if let Some(error) = eof {
-        on_eof(sock, error);
+    if let Err(fail) = result {
+        recv_failed(sock, fail);
     }
     let connect_done = {
         let mut inner = sock.inner.lock();
@@ -4581,29 +4296,6 @@ fn try_io(sock: &Arc<Sock>, writable_ready: bool) {
     };
     if let Some(out) = connect_done {
         emit(sock, out);
-    }
-    // A zero timeout is "try once" (inet_drv.c TCP_REQ_RECV timeout == 0).
-    let timed_out = {
-        let mut inner = sock.inner.lock();
-        if inner.recv_timeout_if_empty && inner.recv.is_some() {
-            let recv = inner.recv.take().unwrap();
-            inner.recv_timeout_if_empty = false;
-            drop_pending(&mut inner, recv.caller, recv.aref);
-            Some((recv.caller, recv.aref))
-        } else {
-            inner.recv_timeout_if_empty = false;
-            None
-        }
-    };
-    if let Some((caller, aref)) = timed_out {
-        emit(
-            sock,
-            Out::AsyncError {
-                caller,
-                aref,
-                reason: "timeout",
-            },
-        );
     }
     // Passive EOF is remembered; `{active, true}` must still emit `{tcp_closed,S}`.
     deliver_pending_close(sock);
@@ -4676,11 +4368,6 @@ fn deliver_pending_close(sock: &Arc<Sock>) {
         if !inner.peer_closed || inner.closed_sent || !active_is(&inner.active) {
             return;
         }
-        // EOF is only seen once the input before it was consumed (tcp_recv delivers the
-        // buffer first), so `tcp_closed` waits behind buffered packets.
-        if has_buffered_packet(&inner) {
-            return;
-        }
         inner.closed_sent = true;
         // TCP_ADDF_DELAYED_ECONNRESET: the reset that closed the passive socket is reported
         // once, as `{tcp_error, S, econnreset}` ahead of `tcp_closed`.
@@ -4706,113 +4393,254 @@ fn deliver_pending_close(sock: &Arc<Sock>) {
     }
 }
 
+/// `tcp_deliver(desc, 0)` from a setopts that changed the active mode (`inet_set_opts`
+/// returned 1), its messages delivered after it.
+// Port of erts/emulator/drivers/common/inet_drv.c:11137 (INET_REQ_SETOPTS → tcp_deliver),
+// OTP-29.1.1.
 fn satisfy(sock: &Arc<Sock>) {
     let _io = sock.io.lock();
-    let (outs, abandon) = {
+    let outs = {
         let mut inner = sock.inner.lock();
         let mut outs = Outs::new();
-        let port = sock.id;
-        let abandon = take_packets(&sock.handle(), port, &mut inner, &mut outs);
-        (outs, abandon)
+        let owner = sock.handle().owner_pid();
+        let _ = tcp_deliver(&mut inner, sock.id, owner, &mut outs, 0);
+        outs
     };
     emit_block(sock, outs);
-    if abandon {
-        driver_exit(sock);
+}
+
+/// How `tcp_recv` ended when it did not return a count.
+enum RecvFail {
+    /// `tcp_recv_closed`.
+    Closed,
+    /// `tcp_recv_error` with a read error (errno).
+    Error(i32),
+    /// `tcp_recv_error(EMSGSIZE)`, already reported by `packet_error`; `true` when the port
+    /// exits.
+    Packet(bool),
+}
+
+/// `tcp_recv` with the descriptor locked, then its messages, then the close or read error it
+/// ended with.
+// Port of erts/emulator/drivers/common/inet_drv.c:13599 (tcp_inet_input → tcp_recv),
+// :12309 (TCP_REQ_RECV → tcp_recv) and :11146 (INET_REQ_SETOPTS → tcp_recv), OTP-29.1.1.
+fn tcp_recv_sock(sock: &Arc<Sock>, request_len: usize) -> Result<i32, RecvFail> {
+    let io = sock.io.lock();
+    let mut outs = Outs::new();
+    let result = {
+        let mut inner = sock.inner.lock();
+        // Port of inet_drv.c:2819 (sock_select only while active or receiving).
+        // A passive socket must leave the FIN unread so `{active, true}` still
+        // observes it and emits `{tcp_closed, S}`.
+        let want_read = inner.phase == Phase::Connected
+            && inner.fd.is_some()
+            && !inner.peer_closed
+            && (active_is(&inner.active) || inner.recv.is_some());
+        if !want_read {
+            return Ok(0);
+        }
+        let handle = sock.handle();
+        let result = tcp_recv(&handle, sock.id, &mut inner, request_len, &mut outs);
+        let _ = flush_send(sock, &mut inner);
+        result
+    };
+    emit_block(sock, outs);
+    drop(io);
+    result
+}
+
+/// The close or read error `tcp_recv` ended with, reported once its messages are out.
+// Port of erts/emulator/drivers/common/inet_drv.c:12783 (tcp_recv_closed) and :12849
+// (tcp_recv_error), OTP-29.1.1.
+fn recv_failed(sock: &Arc<Sock>, fail: RecvFail) {
+    match fail {
+        RecvFail::Closed => on_eof(sock, None),
+        RecvFail::Error(err) => on_eof(sock, Some(err)),
+        RecvFail::Packet(abandon) => {
+            if abandon {
+                driver_exit(sock);
+            }
+        }
     }
 }
 
-fn take_packets(handle: &Port, port: Term, inner: &mut Inner, outs: &mut Outs) -> bool {
-    if inner.phase != Phase::Connected {
-        return false;
-    }
-    if inner.recv.is_some() {
-        if inner.htype == 0 {
-            let recv = inner.recv.as_ref().unwrap();
-            let buffered = rbuf_len(inner);
-            let ready = if recv.length == 0 {
-                buffered != 0
-            } else {
-                buffered >= recv.length as usize
-            };
-            if ready {
-                let n = if recv.length == 0 {
-                    buffered
-                } else {
-                    recv.length as usize
+/// `TCP_REQ_RECV` after `enq_async`: `tcp_recv(desc, n)`; when that delivers nothing, a zero
+/// timeout answers `{error, timeout}` at once, else the receive waits for input.
+// Port of erts/emulator/drivers/common/inet_drv.c:12309 (TCP_REQ_RECV), OTP-29.1.1.
+fn tcp_inet_recv(sock: &Arc<Sock>, n: usize, timeout: u32) {
+    match tcp_recv_sock(sock, n) {
+        Ok(0) => {
+            if timeout == 0 {
+                // async_error_am(desc, am_timeout)
+                let timed_out = {
+                    let mut inner = sock.inner.lock();
+                    inner.recv.take().inspect(|recv| {
+                        drop_pending(&mut inner, recv.caller, recv.aref);
+                    })
                 };
-                let bytes = rbuf_take(inner, n);
-                let recv = inner.recv.take().unwrap();
-                drop_pending(inner, recv.caller, recv.aref);
-                input_count(inner, bytes.len());
-                push_data(inner, outs, DataWho::Async(recv.caller, recv.aref), bytes);
-            }
-        } else {
-            match next_frame(inner) {
-                Read::Ready(frame, used) => {
-                    let recv = inner.recv.take().unwrap();
-                    drop_pending(inner, recv.caller, recv.aref);
-                    input_count(inner, used);
-                    push_frame(
-                        inner,
-                        port,
-                        outs,
-                        DataWho::Async(recv.caller, recv.aref),
-                        frame,
+                if let Some(recv) = timed_out {
+                    emit(
+                        sock,
+                        Out::AsyncError {
+                            caller: recv.caller,
+                            aref: recv.aref,
+                            reason: "timeout",
+                        },
                     );
                 }
-                Read::Wait => {}
-                Read::Bad => return packet_error(handle, inner, outs),
             }
         }
+        Ok(_) => {}
+        Err(fail) => recv_failed(sock, fail),
     }
-    while active_is(&inner.active) {
-        let owner = handle.owner_pid();
-        if inner.htype == 0 {
-            if rbuf_len(inner) == 0 {
-                break;
-            }
-            if inner.rx_bin().is_some() && inner.deliver != DELIVER_PORT {
-                let range = inner.rx_start()..inner.rx_end();
-                input_count(inner, range.len());
-                push_frame(
-                    inner,
-                    port,
-                    outs,
-                    DataWho::Active(owner),
-                    Frame::InputBytes(range),
-                );
-                rbuf_reset(inner);
-                note_active(inner, owner, outs);
-                continue;
-            }
-            rbuf_unstage(inner);
-            let bytes = if inner.rx_start() == 0 && inner.rx_end() == inner.rx_buf().len() {
-                std::mem::take(&mut inner.rx_mut().buf)
-            } else {
-                let len = rbuf_len(inner);
-                rbuf_take(inner, len)
-            };
-            let rx = inner.rx_mut();
-            rx.start = 0;
-            rx.end = 0;
-            input_count(inner, bytes.len());
-            push_data(inner, outs, DataWho::Active(owner), bytes);
+    sock_select(sock);
+}
+
+/// `TCP_REQ_UNRECV`: the data goes back in front of the input, and an active socket gets the
+/// packets it completes.
+// Port of erts/emulator/drivers/common/inet_drv.c:12327 (TCP_REQ_UNRECV), OTP-29.1.1.
+fn unrecv_req(inner: &mut Inner, data: &[u8]) -> ControlBytes {
+    if inner.phase != Phase::Connected {
+        return err_small("enotconn");
+    }
+    if tcp_push_buffer(inner, data).is_err() {
+        return err_small("enomem");
+    }
+    ok_small()
+}
+
+/// Read what the input buffer needs and deliver the packets it then holds.
+// Port of erts/emulator/drivers/common/inet_drv.c:13130 (tcp_recv), OTP-29.1.1.
+fn tcp_recv(
+    handle: &Port,
+    port: Term,
+    inner: &mut Inner,
+    request_len: usize,
+    outs: &mut Outs,
+) -> Result<i32, RecvFail> {
+    // request_len is 0 unless called from TCP_REQ_RECV, and then htype is TCP_PB_RAW and the
+    // socket is passive.
+    let owner = handle.owner_pid();
+    let mut nread;
+    if inner.inp.i_buf.is_none() {
+        // Allocate a read buffer.
+        let sz = if request_len > 0 {
+            request_len
         } else {
-            match next_frame(inner) {
-                Read::Ready(frame, used) => {
-                    input_count(inner, used);
-                    push_frame(inner, port, outs, DataWho::Active(owner), frame);
-                }
-                Read::Wait => break,
-                Read::Bad => return packet_error(handle, inner, outs),
+            inner.buffer as usize
+        };
+        let Some(bin) = alloc_buffer(sz) else {
+            return Ok(-1);
+        };
+        inner.inp.i_buf = Some(bin);
+        // Use i_bufsz, not the binary's size.
+        inner.inp.i_bufsz = sz;
+        inner.inp.i_ptr_start = 0;
+        inner.inp.i_ptr = 0;
+        if request_len > 0 {
+            inner.inp.i_remain = request_len;
+            nread = request_len;
+        } else {
+            nread = packet_header_length(inner);
+            if nread == 0 {
+                // Read ahead.
+                nread = sz;
             }
+            inner.inp.i_remain = 0;
         }
-        note_active(inner, owner, outs);
+    } else if request_len > 0 {
+        // Data in the buffer and a request.
+        let n = inner.inp.i_ptr - inner.inp.i_ptr_start;
+        if n >= request_len {
+            return Ok(tcp_deliver(inner, port, owner, outs, request_len));
+        } else if tcp_expand_buffer(inner, request_len).is_err() {
+            return Err(tcp_recv_error(handle, inner, outs, libc::ENOMEM));
+        }
+        nread = request_len - n;
+        inner.inp.i_remain = nread;
+    } else if inner.inp.i_remain == 0 {
+        // Poll remain from buffer data.
+        let mut len = 0;
+        let remain = tcp_remain(inner, &mut len);
+        if remain < 0 {
+            return Err(tcp_recv_error(handle, inner, outs, libc::EMSGSIZE));
+        } else if remain == 0 {
+            // A complete packet.
+            return Ok(tcp_deliver(inner, port, owner, outs, len));
+        }
+        nread = remain as usize;
+        if len > 0 {
+            // nread bytes are known to be missing.
+            inner.inp.i_remain = nread;
+        }
+    } else {
+        nread = inner.inp.i_remain;
     }
-    if inner.rx_start() == inner.rx_end() {
-        rbuf_reset(inner);
+    loop {
+        let read = {
+            let Inner { fd, inp, .. } = &mut *inner;
+            let TcpInput { i_buf, i_ptr, .. } = &mut **inp;
+            let fd = &fd.as_ref().expect("a connected socket has an fd").fd;
+            let buf = i_buf
+                .as_mut()
+                .and_then(|bin| bin.bytes_mut_unique())
+                .expect("tcp_recv reads into its own input buffer");
+            rustix::io::read(fd, &mut buf[*i_ptr..*i_ptr + nread])
+        };
+        let n = match read {
+            Ok(0) => return Err(tcp_recv_closed(inner)),
+            Ok(n) => n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::CONNRESET) => {
+                // Port of inet_drv.c:13190 (tcp_recv): an RST is an error only with
+                // show_econnreset, else it reads as a plain close.
+                inner.reset = inner.show_econnreset;
+                return Err(tcp_recv_closed(inner));
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(0),
+            Err(err) => return Err(tcp_recv_error(handle, inner, outs, err.raw_os_error())),
+        };
+        inner.inp.i_ptr += n;
+        if inner.inp.i_remain > 0 {
+            inner.inp.i_remain -= n;
+            if inner.inp.i_remain == 0 {
+                let len = inner.inp.i_ptr - inner.inp.i_ptr_start;
+                return Ok(tcp_deliver(inner, port, owner, outs, len));
+            }
+            // The whole packet was asked for: no point in reading again immediately.
+            return Ok(0);
+        }
+        let mut len = 0;
+        let remain = tcp_remain(inner, &mut len);
+        if remain < 0 {
+            return Err(tcp_recv_error(handle, inner, outs, libc::EMSGSIZE));
+        } else if remain == 0 {
+            return Ok(tcp_deliver(inner, port, owner, outs, len));
+        }
+        nread = remain as usize;
+        if len > 0 {
+            inner.inp.i_remain = nread;
+        }
     }
-    false
+}
+
+/// `tcp_recv_closed`: the input buffer goes; `on_eof` reports the close.
+// Port of erts/emulator/drivers/common/inet_drv.c:12783 (tcp_recv_closed), OTP-29.1.1.
+fn tcp_recv_closed(inner: &mut Inner) -> RecvFail {
+    tcp_clear_input(inner);
+    RecvFail::Closed
+}
+
+/// `tcp_recv_error`: the input buffer goes; a packet error is reported here, a read error by
+/// `on_eof`.
+// Port of erts/emulator/drivers/common/inet_drv.c:12849 (tcp_recv_error), OTP-29.1.1.
+fn tcp_recv_error(handle: &Port, inner: &mut Inner, outs: &mut Outs, err: i32) -> RecvFail {
+    tcp_clear_input(inner);
+    if err == libc::EMSGSIZE {
+        RecvFail::Packet(packet_error(handle, inner, outs))
+    } else {
+        RecvFail::Error(err)
+    }
 }
 
 fn packet_error(handle: &Port, inner: &mut Inner, outs: &mut Outs) -> bool {
@@ -4825,7 +4653,6 @@ fn packet_error(handle: &Port, inner: &mut Inner, outs: &mut Outs) -> bool {
             reason: "emsgsize",
         });
     }
-    rbuf_reset(inner);
     inner.take_fd(Some(handle));
     inner.phase = Phase::Closed;
     let active = active_is(&inner.active) && !inner.closed_sent;
@@ -4841,254 +4668,727 @@ fn packet_error(handle: &Port, inner: &mut Inner, outs: &mut Outs) -> bool {
     active && inner.exit_on_close
 }
 
+/// Deliver all ready packets; with `len == 0`, first check for a ready packet. Returns the
+/// number of packets delivered, `< 0` on a packet error or when a passive socket has no
+/// receive to answer (`deq_async` fails).
+// Port of erts/emulator/drivers/common/inet_drv.c:13042 (tcp_deliver), OTP-29.1.1.
+fn tcp_deliver(inner: &mut Inner, port: Term, owner: Pid, outs: &mut Outs, mut len: usize) -> i32 {
+    let mut count = 0;
+    // Poll for a ready packet.
+    if len == 0 {
+        // Empty buffer or waiting for more input.
+        if inner.inp.i_buf.is_none() || inner.inp.i_remain > 0 {
+            return 0;
+        }
+        let n = tcp_remain(inner, &mut len);
+        if n < 0 {
+            return n as i32;
+        } else if n > 0 {
+            if len > 0 {
+                inner.inp.i_remain = n as usize;
+            }
+            return 0;
+        }
+    }
+    while len > 0 {
+        let active = active_is(&inner.active);
+        // tcp_reply_data: deliver = port goes to the owner; a passive socket answers the
+        // queued receive (deq_async).
+        let who = if active || inner.deliver == DELIVER_PORT {
+            DataWho::Active(owner)
+        } else {
+            let Some(recv) = inner.recv.take() else {
+                return -1;
+            };
+            drop_pending(inner, recv.caller, recv.aref);
+            DataWho::Async(recv.caller, recv.aref)
+        };
+        input_count(inner, len);
+        let orig_size = inner.inp.i_buf.as_ref().map_or(0, |bin| bin.len());
+        // Deliver binary? (>= 75% of the buffer.)
+        if len >= orig_size - (orig_size >> 2) {
+            tcp_reply_data(inner, port, outs, who, len, true);
+            if inner.inp.i_ptr_start + len == inner.inp.i_ptr {
+                // Nothing after it.
+                tcp_clear_input(inner);
+            } else {
+                // Move the trail to the beginning of a new buffer.
+                let Some(mut bin) = alloc_buffer(inner.inp.i_bufsz) else {
+                    return -1;
+                };
+                let ptr_end = inner.inp.i_ptr_start + len;
+                let sz = inner.inp.i_ptr - ptr_end;
+                let old = inner.inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
+                bin.bytes_mut_unique().expect("a fresh driver binary")[..sz]
+                    .copy_from_slice(&old.bytes()[ptr_end..ptr_end + sz]);
+                if let Some(old) = inner.inp.i_buf.replace(bin) {
+                    free_buffer(old);
+                }
+                inner.inp.i_ptr_start = 0;
+                inner.inp.i_ptr = sz;
+                inner.inp.i_remain = 0;
+            }
+        } else {
+            tcp_reply_data(inner, port, outs, who, len, false);
+            inner.inp.i_ptr_start += len;
+            if inner.inp.i_ptr_start == inner.inp.i_ptr {
+                tcp_clear_input(inner);
+            } else {
+                inner.inp.i_remain = 0;
+            }
+        }
+        if active {
+            note_active(inner, owner, outs);
+        }
+        count += 1;
+        if !active_is(&inner.active) {
+            // Port of inet_drv.c:13105 (the passive receive is answered): its timer goes with
+            // the taken `Recv`, the read selection follows `sock_select`.
+            if inner.inp.i_buf.is_some() {
+                tcp_restart_input(inner);
+            }
+            len = 0;
+        } else if inner.inp.i_buf.is_none() {
+            len = 0;
+        } else {
+            let n = tcp_remain(inner, &mut len);
+            if n < 0 {
+                return n as i32;
+            } else if n > 0 {
+                if len > 0 {
+                    inner.inp.i_remain = n as usize;
+                }
+                len = 0;
+            }
+        }
+    }
+    count
+}
+
 #[derive(Clone, Copy)]
 enum DataWho {
     Active(Pid),
     Async(Pid, u16),
 }
 
-fn push_data(inner: &Inner, outs: &mut Outs, who: DataWho, bytes: Vec<u8>) {
-    // Port of inet_drv.c:4287 (deliver == PORT skips packet_parse), OTP-29.1.1.
-    if inner.deliver == DELIVER_PORT
-        && let DataWho::Active(owner) = who
-    {
-        outs.push(Out::PortData { owner, bytes });
+/// Deliver the `len`-byte packet at `i_ptr_start`: the body to a `deliver = port` owner, else
+/// `packet_parse` with `packet_callbacks_inetdrv`, and the plain body when the packet type has
+/// no parsing. `binary` is `tcp_reply_binary_data`: the body is a sub-binary of `i_buf`.
+// Port of erts/emulator/drivers/common/inet_drv.c:4279 (tcp_reply_data) and :4305
+// (tcp_reply_binary_data), OTP-29.1.1.
+fn tcp_reply_data(
+    inner: &mut Inner,
+    port: Term,
+    outs: &mut Outs,
+    who: DataWho,
+    len: usize,
+    binary: bool,
+) {
+    let ty = packet_type(inner.htype).expect("tcp_remain found a packet");
+    let start = inner.inp.i_ptr_start;
+    let (offs, bodylen) = {
+        let bin = inner.inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
+        let buf = &bin.bytes()[start..start + len];
+        let body = packet_get_body(ty, buf);
+        (
+            start + (body.as_ptr() as usize - buf.as_ptr() as usize),
+            body.len(),
+        )
+    };
+    if inner.deliver == DELIVER_PORT {
+        // inet_port_data / inet_port_binary_data: `{S, {data, Body}}` to the owner.
+        let DataWho::Active(owner) = who else {
+            unreachable!("deliver = port has no async receiver")
+        };
+        let bin = inner.inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
+        outs.push(Out::PortData {
+            owner,
+            bytes: bin.bytes()[offs..offs + bodylen].to_vec(),
+        });
         return;
     }
-    match who {
-        DataWho::Active(owner) => outs.push(Out::Tcp { owner, bytes }),
-        DataWho::Async(caller, aref) => outs.push(Out::AsyncData {
-            caller,
-            aref,
-            bytes,
-        }),
+    let code = {
+        let Inner { inp, http, .. } = &mut *inner;
+        let bin = inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
+        let mut desc = TcpPacketCallbacks {
+            port,
+            who,
+            string_as_bin: matches!(ty, PacketType::HttpBin | PacketType::HttphBin),
+            outs: &mut *outs,
+        };
+        packet_parse(ty, &bin.bytes()[start..start + len], http, &mut desc)
+    };
+    if code == 0 {
+        // No body parsing, return raw data.
+        let source = binary.then_some(offs);
+        tcp_message(inner, port, outs, who, offs, bodylen, source);
     }
 }
 
-fn push_frame(inner: &Inner, port: Term, outs: &mut Outs, who: DataWho, frame: Frame) {
-    let binary = inner.htype >= 13;
-    match frame {
-        Frame::Bytes(bytes) => push_data(inner, outs, who, bytes),
-        Frame::InputBytes(range) if inner.deliver != DELIVER_PORT => {
-            let bytes = rbuf_slice(inner, range.clone());
-            let (binary, header) = (inner.binary, inner.header);
-            // tcp_deliver shares i_buf only when the packet occupies at least 75% of
-            // its original allocation; smaller packets go through tcp_reply_data.
-            let source = inner.rx_bin().and_then(|bin| {
-                (bytes.len() >= bin.len() - (bin.len() >> 2)).then_some((bin, range.start))
-            });
-            let message = match who {
-                DataWho::Active(owner) => {
-                    tcp_node(owner, port, bytes, source, binary, header).map(|node| (owner, node))
-                }
-                DataWho::Async(caller, aref) => {
-                    // {inet_async, Port, Ref, {ok, Data}}: a 5-word and a 3-word tuple.
-                    let words = 8 + data_words(bytes.len(), binary, header);
-                    Message::node_built(words, |heap| {
-                        let data = data_term_with_options(heap, bytes, source, binary, header)?;
-                        let status = TermBuilder::new(heap)
-                            .tuple(&[Term::atom(arinsal_term::atoms::OK), data])
-                            .ok()?;
-                        message_async(heap, port, aref, status).map(|term| (caller, term))
-                    })
-                }
-            };
-            if let Some((to, message)) = message {
-                outs.push(Out::TcpMessage { to, message });
-            }
+/// `tcp_message` / `inet_async_data` for the packet body at `offs..offs + len` of `i_buf`, and
+/// with `source` set their binary forms (`tcp_binary_message`, `inet_async_binary_data`) that
+/// reference `i_buf` itself: `{tcp, S, Data}` or `{inet_async, S, Ref, {ok, Data}}`.
+// Port of erts/emulator/drivers/common/inet_drv.c:3987 (tcp_message), :3162 (inet_async_data),
+// tcp_binary_message and inet_async_binary_data, OTP-29.1.1.
+fn tcp_message(
+    inner: &Inner,
+    port: Term,
+    outs: &mut Outs,
+    who: DataWho,
+    offs: usize,
+    len: usize,
+    source: Option<usize>,
+) {
+    let bin = inner.inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
+    let bytes = &bin.bytes()[offs..offs + len];
+    let source = source.map(|offs| (bin, offs));
+    let (binary, header) = (inner.binary, inner.header);
+    let message = match who {
+        DataWho::Active(owner) => {
+            tcp_node(owner, port, bytes, source, binary, header).map(|node| (owner, node))
         }
-        Frame::InputBytes(range) => {
-            push_data(inner, outs, who, rbuf_slice(inner, range).to_vec());
+        DataWho::Async(caller, aref) => {
+            // {inet_async, Port, Ref, {ok, Data}}: a 5-word and a 3-word tuple.
+            let words = 8 + data_words(bytes.len(), binary, header);
+            Message::node_built(words, |heap| {
+                let data = data_term_with_options(heap, bytes, source, binary, header)?;
+                let status = TermBuilder::new(heap)
+                    .tuple(&[Term::atom(arinsal_term::atoms::OK), data])
+                    .ok()?;
+                message_async(heap, port, aref, status).map(|term| (caller, term))
+            })
         }
-        Frame::Http(packet) => match who {
-            DataWho::Active(owner) if inner.deliver != DELIVER_PORT => {
-                outs.push(Out::Http {
-                    owner,
-                    packet,
-                    binary,
-                });
-            }
-            DataWho::Async(caller, aref) if inner.deliver != DELIVER_PORT => {
-                outs.push(Out::AsyncHttp {
-                    caller,
-                    aref,
-                    packet,
-                    binary,
-                });
-            }
-            _ => {}
-        },
+    };
+    if let Some((to, message)) = message {
+        outs.push(Out::TcpMessage { to, message });
     }
 }
 
-enum Frame {
-    Bytes(Vec<u8>),
-    InputBytes(Range<usize>),
-    Http(HttpPacket),
+const BUFFER_STACK_SIZE: usize = 14;
+const BUFFER_STACK_MAX_MEM_SIZE: usize = 1024 * 1024;
+
+/// `buffer_stack_key`: the driver thread-specific data key of the per-thread buffer stack,
+/// created by `inet_init`.
+// Port of erts/emulator/drivers/common/inet_drv.c:2034 (buffer_stack_key), OTP-29.1.1.
+static BUFFER_STACK_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// `InetDrvBufStk`: released input buffers kept for reuse by the thread that released them.
+// Port of erts/emulator/drivers/common/inet_drv.c:2036 (InetDrvBufStkBase), OTP-29.1.1.
+#[derive(Default)]
+struct InetDrvBufStk {
+    mem_size: usize,
+    /// `stk[0..pos]`.
+    stk: Vec<arinsal_term::RefcBinary>,
 }
 
-enum Read {
-    Ready(Frame, usize),
-    Wait,
-    Bad,
+fn with_bufstk<R>(f: impl FnOnce(&mut InetDrvBufStk) -> R) -> R {
+    crate::inet_drv_raw::with_bufstk(BUFFER_STACK_KEY.load(Ordering::Relaxed), f)
 }
 
-// Port of erts/emulator/drivers/common/inet_drv.c:13042 (tcp_deliver), OTP-29.1.1.
-fn next_frame(inner: &mut Inner) -> Read {
+/// `alloc_buffer`: the last released buffer of this thread when it holds `minsz` bytes, else a
+/// new driver binary.
+// Port of erts/emulator/drivers/common/inet_drv.c:2070 (alloc_buffer), OTP-29.1.1.
+fn alloc_buffer(minsz: usize) -> Option<arinsal_term::RefcBinary> {
+    let reused = with_bufstk(|bs| {
+        let buf = bs.stk.pop()?;
+        let size = buf.len();
+        bs.mem_size -= size;
+        // A smaller one is freed.
+        (size >= minsz).then_some(buf)
+    });
+    reused.or_else(|| arinsal_term::RefcBinary::drv_alloc_fnf(minsz))
+}
+
+/// `release_buffer`: keep `buf` on this thread's stack while it is within the stack's size
+/// limits, else free it.
+// Port of erts/emulator/drivers/common/inet_drv.c:2114 (release_buffer), OTP-29.1.1.
+fn release_buffer(buf: arinsal_term::RefcBinary) {
+    let size = buf.len();
+    if size > BUFFER_STACK_MAX_MEM_SIZE {
+        return;
+    }
+    with_bufstk(|bs| {
+        if bs.mem_size + size <= BUFFER_STACK_MAX_MEM_SIZE && bs.stk.len() < BUFFER_STACK_SIZE {
+            bs.mem_size += size;
+            bs.stk.push(buf);
+        }
+    });
+}
+
+/// `free_buffer`: a buffer nothing else references goes back to the stack; one a delivered
+/// sub-binary still references only loses this reference.
+// Port of erts/emulator/drivers/common/inet_drv.c:2163 (free_buffer), OTP-29.1.1.
+fn free_buffer(mut buf: arinsal_term::RefcBinary) {
+    if buf.bytes_mut_unique().is_some() {
+        release_buffer(buf);
+    }
+}
+
+/// Grow the buffer so `len` bytes fit from `i_ptr_start`, keeping `i_ptr_start` and the bytes
+/// before it.
+// Port of erts/emulator/drivers/common/inet_drv.c:11631 (tcp_expand_buffer), OTP-29.1.1.
+fn tcp_expand_buffer(inner: &mut Inner, len: usize) -> Result<(), ()> {
+    let used = inner.inp.i_ptr_start;
+    if len > i32::MAX as usize - used {
+        return Err(());
+    }
+    let ulen = used + len;
+    if inner.inp.i_bufsz >= ulen {
+        // The packet fits.
+        return Ok(());
+    }
+    let bin = inner
+        .inp
+        .i_buf
+        .as_mut()
+        .expect("tcp_expand_buffer needs i_buf");
+    if bin.len() < ulen && !bin.realloc_fnf(ulen) {
+        return Err(());
+    }
+    // A large enough buffer only gets its "virtual" size set.
+    inner.inp.i_bufsz = ulen;
+    Ok(())
+}
+
+/// Put `buf` back in front of the buffered input (`gen_tcp:unrecv/2`).
+// Port of erts/emulator/drivers/common/inet_drv.c:11672 (tcp_push_buffer), OTP-29.1.1.
+fn tcp_push_buffer(inner: &mut Inner, buf: &[u8]) -> Result<(), ()> {
+    let len = buf.len();
+    match inner.inp.i_buf.as_mut() {
+        None => {
+            let mut bin = alloc_buffer(len).ok_or(())?;
+            bin.bytes_mut_unique().expect("a fresh driver binary")[..len].copy_from_slice(buf);
+            inner.inp.i_buf = Some(bin);
+            inner.inp.i_bufsz = len;
+            inner.inp.i_ptr_start = 0;
+            inner.inp.i_ptr = len;
+        }
+        Some(bin) => {
+            let sz_before = inner.inp.i_ptr_start;
+            let sz_filled = inner.inp.i_ptr - inner.inp.i_ptr_start;
+            if len <= sz_before {
+                let bytes = bin.bytes_mut_unique().expect("i_buf is not shared");
+                bytes[sz_before - len..sz_before].copy_from_slice(buf);
+                inner.inp.i_ptr_start -= len;
+            } else {
+                let mut new = alloc_buffer(inner.inp.i_bufsz + len).ok_or(())?;
+                let bytes = new.bytes_mut_unique().expect("a fresh driver binary");
+                bytes[..len].copy_from_slice(buf);
+                bytes[len..len + sz_filled]
+                    .copy_from_slice(&bin.bytes()[inner.inp.i_ptr_start..inner.inp.i_ptr]);
+                inner.inp.i_bufsz += len;
+                if let Some(old) = inner.inp.i_buf.replace(new) {
+                    free_buffer(old);
+                }
+                inner.inp.i_ptr_start = 0;
+                inner.inp.i_ptr = sz_filled + len;
+            }
+        }
+    }
+    inner.inp.i_remain = 0;
+    Ok(())
+}
+
+/// Clear the current input buffer.
+// Port of erts/emulator/drivers/common/inet_drv.c:11706 (tcp_clear_input), OTP-29.1.1.
+fn tcp_clear_input(inner: &mut Inner) {
+    if let Some(buf) = inner.inp.i_buf.take() {
+        free_buffer(buf);
+    }
+    inner.inp.i_remain = 0;
+    inner.inp.i_ptr = 0;
+    inner.inp.i_ptr_start = 0;
+    inner.inp.i_bufsz = 0;
+}
+
+/// Move the buffered bytes so `i_ptr_start` is the start of `i_buf`.
+// Port of erts/emulator/drivers/common/inet_drv.c:11729 (tcp_restart_input), OTP-29.1.1.
+fn tcp_restart_input(inner: &mut Inner) {
+    if inner.inp.i_ptr_start != 0 {
+        let n = inner.inp.i_ptr - inner.inp.i_ptr_start;
+        let bin = inner
+            .inp
+            .i_buf
+            .as_mut()
+            .expect("tcp_restart_input needs i_buf");
+        bin.bytes_mut_unique()
+            .expect("i_buf is not shared")
+            .copy_within(inner.inp.i_ptr_start..inner.inp.i_ptr, 0);
+        inner.inp.i_ptr_start = 0;
+        inner.inp.i_ptr = n;
+    }
+}
+
+/// How many more bytes make `packet_get_length` return the length when it could not
+/// (`TCP_ADDF_NO_READ_AHEAD`); 0 reads ahead.
+// Port of erts/emulator/drivers/common/inet_drv.c:12895 (packet_header_length), OTP-29.1.1.
+fn packet_header_length(inner: &Inner) -> usize {
+    if inner.read_ahead {
+        return 0;
+    }
+    let hlen = match packet_type(inner.htype) {
+        Some(PacketType::Raw) => return 0,
+        Some(PacketType::Length1) => 1,
+        Some(PacketType::Length2) => 2,
+        Some(PacketType::Length4 | PacketType::Sunrm | PacketType::Tpkt) => 4,
+        Some(PacketType::Asn1) => 2,
+        Some(PacketType::SslTls) => 5,
+        Some(PacketType::Cdr) => 12,
+        Some(PacketType::Fcgi) => 8,
+        _ => return 1,
+    };
+    let n = inner.inp.i_ptr - inner.inp.i_ptr_start;
+    if hlen > n { hlen - n } else { 1 }
+}
+
+/// `packet_get_length` on the buffered input with the socket's options; `i_bufsz` truncates.
+fn tcp_packet_get_length(inner: &Inner, state: &mut PacketState) -> isize {
+    // packet_get_length: an unknown packet type is a packet error.
     let Some(ty) = packet_type(inner.htype) else {
-        return Read::Wait;
+        return -1;
     };
     let opts = PacketOptions {
         packet_size: inner.packet_size,
-        line_length: 0,
+        line_length: inner.inp.i_bufsz as u32,
         line_delimiter: inner.delimiter,
     };
-    let (start, end) = (inner.rx_start(), inner.rx_end());
-    let Inner { rx, http, .. } = &mut *inner;
-    let input: &[u8] = match rx.as_deref() {
-        Some(RxBuf { bin: Some(bin), .. }) => &bin.bytes()[start..end],
-        Some(rx) => &rx.buf[start..end],
-        None => &[],
-    };
-    let parsed = parse_with_state(ty, input, opts, http);
-    match parsed {
-        PacketResult::Ok { packet, rest } => {
-            let used = input.len() - rest.len();
-            let frame = match packet {
-                Packet::Bytes(bytes) => {
-                    let offset = bytes.as_ptr() as usize - input.as_ptr() as usize;
-                    let body_start = start + offset;
-                    Frame::InputBytes(body_start..body_start + bytes.len())
-                }
-                Packet::Http(http) => Frame::Http(http),
-                Packet::SslTls { data, .. } => Frame::Bytes(data),
-            };
-            rbuf_consume(inner, used);
-            Read::Ready(frame, used)
+    let inp = &*inner.inp;
+    let bytes = inp
+        .i_buf
+        .as_ref()
+        .map_or(&[][..], |bin| &bin.bytes()[inp.i_ptr_start..inp.i_ptr]);
+    packet_get_length(ty, bytes, opts, state)
+}
+
+/// The bytes still to read before a packet can be delivered: 0 with a complete packet of
+/// `*len` bytes buffered, `> 0` bytes to read (`*len` is the packet length, or 0 when it is
+/// not known yet), `< 0` on a packet error.
+// Port of erts/emulator/drivers/common/inet_drv.c:12967 (tcp_remain), OTP-29.1.1.
+fn tcp_remain(inner: &mut Inner, len: &mut usize) -> isize {
+    let nfill = inner.inp.i_ptr;
+    let nsz = inner.inp.i_bufsz as isize - nfill as isize;
+    let n = inner.inp.i_ptr - inner.inp.i_ptr_start;
+    let mut state = inner.http;
+    let tlen = tcp_packet_get_length(inner, &mut state);
+    inner.http = state;
+    if tlen > 0 {
+        let tlen = tlen as usize;
+        *len = tlen;
+        if tlen <= n {
+            // Got a packet.
+            return 0;
         }
-        PacketResult::More(_) => Read::Wait,
-        // Port of inet_drv.c:13033 (tcp_remain packet error), OTP-29.1.1.
-        PacketResult::Error => Read::Bad,
+        // Need a known amount more.
+        if tcp_expand_buffer(inner, tlen).is_err() {
+            return -1;
+        }
+        return (tlen - n) as isize;
     }
+    if tlen < 0 {
+        return -1;
+    }
+    // Need an unknown amount more.
+    *len = 0;
+    let nread = packet_header_length(inner);
+    if nread != 0 {
+        tcp_restart_input(inner);
+        return nread as isize;
+    }
+    if nsz == 0 {
+        // No remaining space: the buffer is full.
+        if nfill == n {
+            // The current packet itself fills the buffer.
+            let psize = inner.packet_size as usize;
+            if psize != 0 && psize > nfill {
+                // A max packet size larger than the buffer: expand to it.
+                if tcp_expand_buffer(inner, psize).is_err() {
+                    return -1;
+                }
+                return (psize - n) as isize;
+            }
+            return -1;
+        }
+        tcp_restart_input(inner);
+        // The unused space before i_ptr_start.
+        return (nfill - n) as isize;
+    }
+    tcp_restart_input(inner);
+    // Remaining buffer space.
+    nsz
 }
 
-// Port of erts/emulator/drivers/common/inet_drv.c:13042 (tcp_deliver), OTP-29.1.1.
-fn rbuf_bytes(inner: &Inner) -> &[u8] {
-    rbuf_slice(inner, inner.rx_start()..inner.rx_end())
+/// The `tcp_descriptor` argument of `packet_callbacks_inetdrv`: where a parsed packet goes.
+struct TcpPacketCallbacks<'a> {
+    port: Term,
+    /// `desc->inet.active == INET_PASSIVE` (the dequeued async caller) or the owner.
+    who: DataWho,
+    /// `desc->inet.htype >= TCP_PB_HTTP_BIN`: HTTP strings are binaries.
+    string_as_bin: bool,
+    outs: &'a mut Outs,
 }
 
-/// `range` of the input buffer, wherever it lives.
-fn rbuf_slice(inner: &Inner, range: Range<usize>) -> &[u8] {
-    match inner.rx_bin() {
-        Some(bin) => &bin.bytes()[range],
-        None => &inner.rx_buf()[range],
-    }
-}
-
-/// Move the buffered bytes of the binary input buffer into the plain one.
-fn rbuf_unstage(inner: &mut Inner) {
-    if let Some(rx) = inner.rx.as_mut()
-        && let Some(bin) = rx.bin.take()
-    {
-        rx.buf = bin.bytes()[rx.start..rx.end].to_vec();
-        rx.end -= rx.start;
-        rx.start = 0;
-    }
-}
-
-/// Make room for `extra` more bytes in a binary input buffer: allocate the binary of
-/// `tcp_expand_buffer` holding the buffered bytes and `extra` more.
-// Port of erts/emulator/drivers/common/inet_drv.c (tcp_expand_buffer, tcp_recv: `i_buf` is a
-// driver binary), OTP-29.1.1.
-fn rbuf_stage(inner: &mut Inner, extra: usize) -> bool {
-    let len = rbuf_len(inner);
-    let Some(total) = len.checked_add(extra) else {
-        return false;
-    };
-    let end = inner.rx_end();
-    if let Some(bin) = inner.rx.as_mut().and_then(|rx| rx.bin.as_mut())
-        && bin.bytes_mut_unique().is_some()
-    {
-        // tcp_expand_buffer reallocates the unique driver binary in place. Once a
-        // delivered sub-binary shares it, buffered bytes move to a fresh allocation.
-        let Some(needed) = end.checked_add(extra) else {
-            return false;
-        };
-        return needed <= bin.len() || bin.realloc_fnf(needed);
-    }
-    // tcp_recv starts with alloc_buffer(desc->inet.bufsz), then tcp_expand_buffer keeps
-    // the used prefix and grows that allocation when packet_parser knows the frame size.
-    let initial = if inner.htype != 0 && len == 0 && end == 0 {
-        (inner.buffer.max(1) as usize).max(total)
+/// Words of `http_load_string`.
+// Port of erts/emulator/beam/io.c (driver_deliver_term sizing of ERL_DRV_STRING and
+// ERL_DRV_BUF2BINARY), OTP-29.1.1.
+fn http_string_words(len: usize, string_as_bin: bool) -> usize {
+    if string_as_bin {
+        drv_binary_words(len)
     } else {
-        total
-    };
-    let Some(mut bin) = arinsal_term::RefcBinary::drv_alloc_fnf(initial) else {
-        return false;
-    };
-    let Some(buf) = bin.bytes_mut_unique() else {
-        return false;
-    };
-    buf[..len].copy_from_slice(rbuf_bytes(inner));
-    let rx = inner.rx_mut();
-    rx.buf = Vec::new();
-    rx.bin = Some(bin);
-    rx.start = 0;
-    rx.end = len;
-    true
-}
-
-// Port of inet_drv.c (`tcp_deliver`/`tcp_remain` valid range), OTP-29.1.1.
-fn rbuf_len(inner: &Inner) -> usize {
-    inner.rx_end() - inner.rx_start()
-}
-
-// Port of inet_drv.c (`tcp_clear_input` logical pointer reset), OTP-29.1.1.
-// Port of inet_drv.c (`tcp_clear_input`): a consumed input buffer is freed, so an idle
-// connection holds none.
-fn rbuf_reset(inner: &mut Inner) {
-    if let Some(rx) = inner.rx.as_mut() {
-        rx.start = 0;
-        rx.end = 0;
-        rx.buf = Vec::new();
-        rx.bin = None;
+        2 * len
     }
 }
 
-// Port of inet_drv.c (`tcp_deliver`), OTP-29.1.1.
-fn rbuf_consume(inner: &mut Inner, len: usize) {
-    inner.rx_mut().start += len;
+fn int_term(n: i64) -> Term {
+    Term::small(n).expect("an int is a small")
 }
 
-// Port of inet_drv.c (`tcp_deliver`), OTP-29.1.1.
-fn rbuf_take(inner: &mut Inner, len: usize) -> Vec<u8> {
-    let start = inner.rx_start();
-    let bytes = rbuf_slice(inner, start..start + len).to_vec();
-    rbuf_consume(inner, len);
-    if inner.rx_start() == inner.rx_end() {
-        rbuf_reset(inner);
+impl TcpPacketCallbacks<'_> {
+    // Port of erts/emulator/drivers/common/inet_drv.c:2798 (http_load_string), OTP-29.1.1.
+    fn http_load_string(&self, heap: &mut (impl HeapAlloc + ?Sized), s: &[u8]) -> Term {
+        let mut builder = TermBuilder::new(heap);
+        if self.string_as_bin {
+            builder.binary(s)
+        } else {
+            builder.bytes_to_list(s)
+        }
     }
-    bytes
+
+    fn uri_words(&self, uri: &PacketHttpUri<'_>) -> usize {
+        let s1 = http_string_words(uri.s1.len(), self.string_as_bin);
+        let s2 = http_string_words(uri.s2.len(), self.string_as_bin);
+        match uri.ty {
+            UriType::Star => 0,
+            UriType::AbsPath => 3 + s1,
+            UriType::Http | UriType::Https => 6 + s1 + s2,
+            UriType::String => s1,
+            UriType::Scheme => 4 + s1 + s2,
+        }
+    }
+
+    // Port of erts/emulator/drivers/common/inet_drv.c:2857 (http_load_uri), OTP-29.1.1.
+    fn http_load_uri(&self, heap: &mut (impl HeapAlloc + ?Sized), uri: &PacketHttpUri<'_>) -> Term {
+        use arinsal_term::atoms;
+        match uri.ty {
+            UriType::Star => Term::atom(atoms::TIMES),
+            UriType::AbsPath => {
+                let path = self.http_load_string(heap, uri.s1);
+                TermBuilder::new(heap).tuple2(Term::atom(atoms::ABS_PATH), path)
+            }
+            UriType::Http | UriType::Https => {
+                let scheme = if uri.ty == UriType::Http {
+                    atoms::HTTP
+                } else {
+                    atoms::HTTPS
+                };
+                let host = self.http_load_string(heap, uri.s1);
+                let port = if uri.port == 0 {
+                    Term::atom(atoms::UNDEFINED)
+                } else {
+                    int_term(i64::from(uri.port))
+                };
+                let path = self.http_load_string(heap, uri.s2);
+                TermBuilder::new(heap).tuple5(
+                    Term::atom(atoms::ABSOLUTEURI),
+                    Term::atom(scheme),
+                    host,
+                    port,
+                    path,
+                )
+            }
+            UriType::String => self.http_load_string(heap, uri.s1),
+            UriType::Scheme => {
+                let scheme = self.http_load_string(heap, uri.s1);
+                let rest = self.http_load_string(heap, uri.s2);
+                TermBuilder::new(heap).tuple3(Term::atom(atoms::SCHEME), scheme, rest)
+            }
+        }
+    }
+
+    /// Send `{http, S, Value}` to the owner (`erl_drv_output_term`), or
+    /// `{inet_async, S, Ref, {ok, Value}}` to the dequeued caller (`erl_drv_send_term`);
+    /// `value_words` sizes what `value` builds.
+    // Port of erts/emulator/drivers/common/inet_drv.c:2811-3084 (the active / passive halves
+    // of http_*_inetdrv), OTP-29.1.1.
+    fn http_output(
+        &mut self,
+        value_words: usize,
+        value: impl FnOnce(&Self, &mut arinsal_term::message::FragmentMut<'_>) -> Term,
+    ) -> i32 {
+        let port = self.port;
+        let message = match self.who {
+            DataWho::Active(owner) => Message::node_built(4 + value_words, |heap| {
+                let value = value(self, heap);
+                let term = TermBuilder::new(heap).tuple3(
+                    Term::atom(arinsal_term::atoms::HTTP),
+                    port,
+                    value,
+                );
+                Some((owner, term))
+            }),
+            DataWho::Async(caller, aref) => Message::node_built(8 + value_words, |heap| {
+                let value = value(self, heap);
+                let status =
+                    TermBuilder::new(heap).tuple2(Term::atom(arinsal_term::atoms::OK), value);
+                message_async(heap, port, aref, status).map(|term| (caller, term))
+            }),
+        };
+        let Some((to, message)) = message else {
+            return -1;
+        };
+        self.outs.push(Out::TcpMessage { to, message });
+        1
+    }
 }
 
-// Port of inet_drv.c (`tcp_restart_input`), OTP-29.1.1.
-fn rbuf_compact(inner: &mut Inner) {
-    if inner.rx_bin().is_some() {
-        return;
+/// `packet_callbacks` of inet_drv.
+// Port of erts/emulator/drivers/common/inet_drv.c:2811-3155 (http_response_inetdrv,
+// http_request_inetdrv, http_eoh_inetdrv, http_header_inetdrv, http_error_inetdrv,
+// ssl_tls_inetdrv, packet_callbacks), OTP-29.1.1.
+impl PacketCallbacks for TcpPacketCallbacks<'_> {
+    fn http_response(&mut self, major: i32, minor: i32, status: i32, phrase: &[u8]) -> i32 {
+        // {http_response,{Major,Minor},Status,Phrase}
+        let words = 5 + 3 + http_string_words(phrase.len(), self.string_as_bin);
+        self.http_output(words, |desc, heap| {
+            let ver = TermBuilder::new(&mut *heap)
+                .tuple2(int_term(i64::from(major)), int_term(i64::from(minor)));
+            let phrase = desc.http_load_string(heap, phrase);
+            TermBuilder::new(heap).tuple4(
+                Term::atom(arinsal_term::atoms::HTTP_RESPONSE),
+                ver,
+                int_term(i64::from(status)),
+                phrase,
+            )
+        })
     }
-    if inner.rx_start() != 0 {
-        let len = rbuf_len(inner);
-        let rx = inner.rx_mut();
-        rx.buf.copy_within(rx.start..rx.end, 0);
-        rx.start = 0;
-        rx.end = len;
-        rx.buf.truncate(len);
+    fn http_request(
+        &mut self,
+        meth: Option<&HttpAtom>,
+        meth_str: &[u8],
+        uri: &PacketHttpUri<'_>,
+        major: i32,
+        minor: i32,
+    ) -> i32 {
+        // {http_request,Meth,Uri,{Major,Minor}}
+        let meth_words = match meth {
+            Some(_) => 0,
+            None => http_string_words(meth_str.len(), self.string_as_bin),
+        };
+        let words = 5 + meth_words + self.uri_words(uri) + 3;
+        self.http_output(words, |desc, heap| {
+            let meth = match meth {
+                Some(atom) => atom.atom(),
+                None => desc.http_load_string(heap, meth_str),
+            };
+            let uri = desc.http_load_uri(heap, uri);
+            let ver = TermBuilder::new(&mut *heap)
+                .tuple2(int_term(i64::from(major)), int_term(i64::from(minor)));
+            TermBuilder::new(heap).tuple4(
+                Term::atom(arinsal_term::atoms::HTTP_REQUEST),
+                meth,
+                uri,
+                ver,
+            )
+        })
+    }
+    fn http_eoh(&mut self) -> i32 {
+        self.http_output(0, |_, _| Term::atom(arinsal_term::atoms::HTTP_EOH))
+    }
+    fn http_header(
+        &mut self,
+        name: Option<&HttpAtom>,
+        name_str: &[u8],
+        oname: &[u8],
+        value: &[u8],
+    ) -> i32 {
+        // {http_header,Bit,Name,Oname,Value}
+        let name_words = match name {
+            Some(_) => 0,
+            None => http_string_words(name_str.len(), self.string_as_bin),
+        };
+        let words = 6
+            + name_words
+            + http_string_words(oname.len(), self.string_as_bin)
+            + http_string_words(value.len(), self.string_as_bin);
+        self.http_output(words, |desc, heap| {
+            let (bit, name) = match name {
+                Some(atom) => (int_term(atom.index as i64 + 1), atom.atom()),
+                None => (int_term(0), desc.http_load_string(heap, name_str)),
+            };
+            let oname = desc.http_load_string(heap, oname);
+            let value = desc.http_load_string(heap, value);
+            TermBuilder::new(heap).tuple5(
+                Term::atom(arinsal_term::atoms::HTTP_HEADER),
+                bit,
+                name,
+                oname,
+                value,
+            )
+        })
+    }
+    fn http_error(&mut self, buf: &[u8]) -> i32 {
+        // {http_error,Line}
+        let words = 3 + http_string_words(buf.len(), self.string_as_bin);
+        self.http_output(words, |desc, heap| {
+            let line = desc.http_load_string(heap, buf);
+            TermBuilder::new(heap).tuple2(Term::atom(arinsal_term::atoms::HTTP_ERROR), line)
+        })
+    }
+    fn ssl_tls(&mut self, ty: u32, major: u32, minor: u32, data: &[u8], prefix: &[u8]) -> i32 {
+        // driver_alloc_binary(plen + len) holding the prefix and the record.
+        let len = prefix.len() + data.len();
+        let Some(mut bin) = arinsal_term::RefcBinary::drv_alloc_fnf(len) else {
+            return -1;
+        };
+        {
+            let bytes = bin
+                .bytes_mut_unique()
+                .expect("a new driver binary is unique");
+            bytes[..prefix.len()].copy_from_slice(prefix);
+            bytes[prefix.len()..len].copy_from_slice(data);
+        }
+        // {ssl_tls,S,ContentType,{Major,Minor},Bin}, in {inet_async,S,Ref,{ok,_}} when passive.
+        let port = self.port;
+        let build = |heap: &mut arinsal_term::message::FragmentMut<'_>| -> Option<Term> {
+            let ver = TermBuilder::new(&mut *heap)
+                .tuple2(int_term(i64::from(major)), int_term(i64::from(minor)));
+            // io.c driver_deliver_term (ERL_DRV_BINARY): a small binary is copied to the heap.
+            let data = if len <= crate::drv::ERL_ONHEAP_BINARY_LIMIT {
+                TermBuilder::new(&mut *heap).binary(&bin.bytes()[..len])
+            } else {
+                TermBuilder::new(&mut *heap).refc_slice(&bin, 0, len).ok()?
+            };
+            Some(TermBuilder::new(heap).tuple5(
+                Term::atom(arinsal_term::atoms::SSL_TLS),
+                port,
+                int_term(i64::from(ty)),
+                ver,
+                data,
+            ))
+        };
+        let words = 6 + 3 + drv_binary_words(len);
+        let message = match self.who {
+            DataWho::Active(owner) => {
+                Message::node_built(words, |heap| build(heap).map(|term| (owner, term)))
+            }
+            DataWho::Async(caller, aref) => Message::node_built(8 + words, |heap| {
+                let value = build(heap)?;
+                let status =
+                    TermBuilder::new(&mut *heap).tuple2(Term::atom(arinsal_term::atoms::OK), value);
+                message_async(heap, port, aref, status).map(|term| (caller, term))
+            }),
+        };
+        let Some((to, message)) = message else {
+            return -1;
+        };
+        self.outs.push(Out::TcpMessage { to, message });
+        1
     }
 }
 
 fn packet_type(htype: i32) -> Option<PacketType> {
     // Port of erts/emulator/beam/packet_parser.h TCP_PB_*, OTP-29.1.1.
     Some(match htype {
+        0 => PacketType::Raw,
         1 => PacketType::Length1,
         2 => PacketType::Length2,
         3 => PacketType::Length4,
@@ -5100,6 +5400,7 @@ fn packet_type(htype: i32) -> Option<PacketType> {
         9 => PacketType::Tpkt,
         10 => PacketType::Http,
         11 => PacketType::Httph,
+        12 => PacketType::SslTls,
         13 => PacketType::HttpBin,
         14 => PacketType::HttphBin,
         _ => return None,
@@ -5155,193 +5456,6 @@ fn get_bind_device(inner: &Inner) -> Option<Vec<u8>> {
     Some(bytes[..end].to_vec())
 }
 
-fn tcp_read_size(inner: &Inner) -> usize {
-    // Port of inet_drv.c:12896-12949 (packet_header_length and tcp_remain), OTP-29.1.1.
-    let buffer = inner.buffer.max(1) as usize;
-    let buffered = rbuf_len(inner);
-    if inner.htype == 0 {
-        if !active_is(&inner.active)
-            && let Some(recv) = &inner.recv
-            && recv.length > 0
-        {
-            return (recv.length as usize).saturating_sub(buffered).max(1);
-        }
-        return buffer.saturating_sub(buffered).max(1);
-    }
-    let Some(ty) = packet_type(inner.htype) else {
-        return 1;
-    };
-    let mut http = inner.http;
-    match parse_with_state(
-        ty,
-        rbuf_bytes(inner),
-        PacketOptions {
-            packet_size: inner.packet_size,
-            line_length: 0,
-            line_delimiter: inner.delimiter,
-        },
-        &mut http,
-    ) {
-        PacketResult::More(Some(packet_len)) => {
-            return packet_len.saturating_sub(buffered).max(1);
-        }
-        PacketResult::More(None) => {}
-        PacketResult::Ok { .. } | PacketResult::Error => return 1,
-    }
-    if inner.read_ahead {
-        return buffer.saturating_sub(buffered).max(1);
-    }
-    let header_len: usize = match ty {
-        PacketType::Length1 => 1,
-        PacketType::Length2 => 2,
-        PacketType::Length4 | PacketType::Sunrm | PacketType::Tpkt => 4,
-        PacketType::Asn1 => 2,
-        PacketType::Cdr => 12,
-        PacketType::Fcgi => 8,
-        PacketType::SslTls => 5,
-        _ => 1,
-    };
-    header_len.saturating_sub(buffered).max(1).min(buffer)
-}
-
-fn tcp_packet_complete(inner: &Inner) -> bool {
-    let Some(ty) = packet_type(inner.htype) else {
-        return false;
-    };
-    let mut http = inner.http;
-    matches!(
-        parse_with_state(
-            ty,
-            rbuf_bytes(inner),
-            PacketOptions {
-                packet_size: inner.packet_size,
-                line_length: 0,
-                line_delimiter: inner.delimiter,
-            },
-            &mut http,
-        ),
-        PacketResult::Ok { .. } | PacketResult::Error
-    )
-}
-
-// Port of erts/emulator/drivers/common/inet_drv.c:12967 (tcp_remain), OTP-29.1.1.
-fn tcp_input_ready(inner: &Inner) -> bool {
-    if inner.htype == 0 {
-        if active_is(&inner.active) {
-            rbuf_len(inner) != 0
-        } else if let Some(recv) = &inner.recv {
-            if recv.length == 0 {
-                rbuf_len(inner) != 0
-            } else {
-                rbuf_len(inner) >= recv.length as usize
-            }
-        } else {
-            false
-        }
-    } else {
-        tcp_packet_complete(inner)
-    }
-}
-
-// Port of erts/emulator/drivers/common/inet_drv.c:13130 (tcp_recv), OTP-29.1.1.
-fn pull(sock: &Arc<Sock>) -> Option<&'static str> {
-    let phase = sock.inner.lock().phase;
-    if phase == Phase::Listening {
-        pull_accept(sock);
-        return None;
-    }
-    let (eof, _bytes_read, read_error) = {
-        let mut inner = sock.inner.lock();
-        // Port of inet_drv.c:2819 (sock_select only while active or receiving).
-        // A passive socket must leave the FIN unread so `{active, true}` still
-        // observes it and emits `{tcp_closed, S}`.
-        let want_read = inner.phase == Phase::Connected
-            && inner.fd.is_some()
-            && !inner.peer_closed
-            && (active_is(&inner.active) || inner.recv.is_some());
-        if !want_read {
-            return None;
-        }
-        let mut eof = false;
-        let mut read_error = None;
-        let mut bytes_read = 0;
-        loop {
-            // tcp_recv checks buffered data before issuing another read.
-            if tcp_input_ready(&inner) {
-                break;
-            }
-            // Port of inet_drv.c (tcp_expand_buffer, tcp_recv): the input buffer grows to the
-            // announced remaining size once and is read in place; the reserved pages stay
-            // untouched until data arrives, so a bogus 4 GiB header costs address space only.
-            let read_size = tcp_read_size(&inner);
-            // Packet-mode binary input uses the driver-binary shape of tcp_recv's i_buf from
-            // its first header read; tcp_expand_buffer grows it when the frame length is known.
-            let staged = inner.binary
-                && inner.deliver != DELIVER_PORT
-                && (inner.htype != 0 || active_is(&inner.active))
-                && (inner.htype != 0
-                    || rbuf_len(&inner).saturating_add(read_size)
-                        > crate::drv::ERL_ONHEAP_BINARY_LIMIT)
-                && rbuf_stage(&mut inner, read_size);
-            if !staged {
-                rbuf_unstage(&mut inner);
-                rbuf_compact(&mut inner);
-            }
-            let read_start = inner.rx_end();
-            if !staged {
-                let rx = inner.rx_mut();
-                rx.buf.truncate(read_start);
-                if rx.buf.try_reserve_exact(read_size).is_err() {
-                    // tcp_expand_buffer failing is tcp_recv_error(ENOMEM).
-                    read_error = Some("enomem");
-                    eof = true;
-                    break;
-                }
-            }
-            let read = {
-                let Inner { fd, rx, .. } = &mut *inner;
-                let rx = rx.get_or_insert_with(Default::default);
-                let fd = &fd.as_ref().unwrap().fd;
-                match rx.bin.as_mut().and_then(|bin| bin.bytes_mut_unique()) {
-                    Some(buf) if staged => {
-                        rustix::io::read(fd, &mut buf[read_start..read_start + read_size])
-                    }
-                    _ => rustix::io::read(fd, rustix::buffer::spare_capacity(&mut rx.buf)),
-                }
-            };
-            match read {
-                Ok(n) if n > 0 => {
-                    bytes_read += n;
-                    inner.rx_mut().end = read_start + n;
-                    // Port of inet_drv.c (tcp_recv): return to tcp_deliver as soon as a
-                    // complete message is buffered. In active_once mode, reading the next
-                    // chunk here can observe EOF and discard the remaining buffered frames.
-                    if tcp_input_ready(&inner) {
-                        break;
-                    }
-                }
-                Ok(_) => {
-                    eof = true;
-                    break;
-                }
-                Err(error) if error == rustix::io::Errno::INTR => continue,
-                Err(error) => {
-                    if error == rustix::io::Errno::CONNRESET {
-                        // Port of inet_drv.c:13190 (tcp_recv): an RST is an error only with
-                        // show_econnreset, else it reads as a plain close.
-                        inner.reset = inner.show_econnreset;
-                        eof = true;
-                    }
-                    break;
-                }
-            }
-        }
-        let _ = flush_send(sock, &mut inner);
-        (eof, bytes_read, read_error)
-    };
-    read_error.or_else(|| eof.then_some("closed"))
-}
-
 fn pull_accept(sock: &Arc<Sock>) {
     loop {
         let accepted = {
@@ -5388,7 +5502,9 @@ fn pull_accept(sock: &Arc<Sock>) {
     }
 }
 
-fn on_eof(sock: &Arc<Sock>, read_error: &'static str) {
+/// `tcp_recv_closed` (`read_error` is `None`) and `tcp_recv_error` (the errno) once
+/// `tcp_recv` has cleared the input.
+fn on_eof(sock: &Arc<Sock>, read_error: Option<i32>) {
     // Port of inet_drv.c:12783 (tcp_recv_closed) and :12849 (tcp_recv_error), OTP-29.1.1.
     // A sender blocked on the queue is released first: the queue is dropped, the port is no
     // longer busy and the sender gets `{error, closed}` (tcp_clear_output).
@@ -5411,24 +5527,15 @@ fn on_eof(sock: &Arc<Sock>, read_error: &'static str) {
         }
         inner.peer_closed = true;
         let active = active_is(&inner.active);
-        // erts reads EOF only once the buffered input is consumed, so a passive socket with no
-        // receive pending keeps what it holds for the receives that follow (tcp_recv).
-        if active || inner.recv.is_some() {
-            rbuf_reset(&mut inner);
-        }
         let owner = sock.handle().owner_pid();
-        let reason = if read_error == "enomem" {
-            read_error
-        } else {
-            close_atom(&inner)
-        };
+        let reason = read_error.map_or_else(|| close_atom(&inner), errno_name);
         // Port of erts/emulator/drivers/common/inet_drv.c:12805-12810 (tcp_recv_closed
         // aborts with ENOTCONN) and :12863-12867 (tcp_recv_error aborts with its err),
-        // OTP-29.1.1, before any other close reporting. `pull` ends the stream on a
+        // OTP-29.1.1, before any other close reporting. `tcp_recv` ends the stream on a
         // zero-byte read (closed) or ECONNRESET, which it records in `inner.reset`.
         if inner.sendfile.is_some() {
-            let err = if read_error == "enomem" {
-                libc::ENOMEM
+            let err = if let Some(err) = read_error {
+                err
             } else if inner.reset {
                 libc::ECONNRESET
             } else {
@@ -5637,7 +5744,10 @@ fn expire(sock: &Arc<Sock>) {
         if let Some(recv) = inner.recv.as_ref()
             && recv.deadline.is_some_and(|at| at <= now)
         {
+            // Port of inet_drv.c:11941 (tcp_inet_recv_timeout): the read of known length is
+            // dropped.
             let recv = inner.recv.take().unwrap();
+            inner.inp.i_remain = 0;
             drop_pending(&mut inner, recv.caller, recv.aref);
             due.push((recv.caller, recv.aref));
         }

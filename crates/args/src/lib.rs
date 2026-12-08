@@ -408,6 +408,8 @@ pub struct EmulatorFlags {
     pub port_schedule_all_ops: bool,
     /// `+t`.
     pub atom_limit: Option<u64>,
+    /// `+W`: `w`, `i` or `e`, the level warnings are logged with.
+    pub warning_map: Option<u8>,
     /// `+T`: the modified timing profile, `0..=9`.
     pub modified_timing_level: Option<u8>,
     /// `+hms`.
@@ -446,6 +448,11 @@ pub struct EmulatorFlags {
     pub time_correction: Option<bool>,
     /// Scheduler emulator options controlled by the `+s*` flags.
     pub scheduler: SchedulerOptions,
+    /// `+fn{u|l|a}[w|i|e]`: the argument after `+fn`, which erl_init turns into
+    /// `erts_set_user_requested_filename_encoding`.
+    pub filename_encoding: Option<String>,
+    /// `+pc latin1|unicode`: `erts_set_printable_characters`.
+    pub printable_unicode: Option<bool>,
     /// Arinsal's `+Spool` assignments.
     pub core_pools: Vec<CorePool>,
     /// Recognised options whose implementation belongs to later stages.
@@ -1859,6 +1866,19 @@ fn parse_emulator_flag(
                 out.port_limit = Some(limit);
             }
         }
+        "+W" => {
+            // Port of erts/emulator/beam/erl_init.c:2350-2366 (erl_start, case 'W'),
+            // OTP-29.1.1: only the first letter of the argument counts.
+            let v = require_plus_value(args, i, token, &mut consumed)?;
+            match v.bytes().next() {
+                Some(letter @ (b'i' | b'e' | b'w')) => out.warning_map = Some(letter),
+                _ => {
+                    return Err(scheduler_diagnostic(format!(
+                        "unrecognized warning_map option {v}"
+                    )));
+                }
+            }
+        }
         "+t" => {
             let v = value(true, &mut consumed)?.unwrap();
             let number = positive_u64(token, &v)?;
@@ -2134,7 +2154,23 @@ fn parse_emulator_flag(
                     }
                 });
             }
-            if name != "+A" {
+            if let Some(arg) = name.strip_prefix("+fn") {
+                // Port of erts/emulator/beam/erl_init.c:1405-1468 (erl_start, -fn), OTP-29.1.1:
+                // `ignored_kind` admitted only the spellings erl_init accepts.
+                out.filename_encoding = Some(arg.to_owned());
+            } else if name == "+pc" {
+                // Port of erts/emulator/beam/erl_init.c:1370-1383 (erl_start, -pc), OTP-29.1.1.
+                out.printable_unicode = Some(match v.as_deref().unwrap_or("") {
+                    "unicode" => true,
+                    "latin1" => false,
+                    arg => {
+                        return Err(ArgsError::ErlDiagnostic(format!(
+                            "bad range of printable characters: {arg}"
+                        )));
+                    }
+                });
+            }
+            if name != "+A" && name != "+pc" && !name.starts_with("+fn") {
                 out.ignored.push(IgnoredFlag {
                     name: name.into(),
                     value: v,
@@ -2239,7 +2275,6 @@ fn ignored_kind(name: &str) -> Option<bool> {
         "+i",
         "+T",
         "+R",
-        "+W",
         "+K",
         "+IOt",
         "+IOp",

@@ -23,5 +23,5 @@ smallvec = "1.15.1"
 [dev-dependencies]
 arinsal_test_child.workspace = true
 arinsal_difftest.workspace = true
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
+arinsal_vm = { path = "../vm" }
 similar-asserts = "2"

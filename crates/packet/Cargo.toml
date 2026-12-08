@@ -6,12 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-arinsal_etf.workspace = true
 arinsal_term.workspace = true
-
-[dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
-arinsal_difftest.workspace = true
 
 [lints]
 workspace = true

@@ -3,8 +3,9 @@
 //! `erl_errno_id` names (erl_errno_str.c). The port, driver ABI and port-task code live in
 //! `arinsal_vm::drv` next to the process struct and run queues they call into.
 // Port of erts/emulator/beam/erl_errno_str.c, erl_thr_queue.c, OTP-29.1.1.
+// The erts functions the unit-tested code reaches are the VM's.
 #[cfg(test)]
-use arinsal_term_test_symbols as _;
+use arinsal_vm as _;
 
 #[cfg(test)]
 fn start_test_allocators() {

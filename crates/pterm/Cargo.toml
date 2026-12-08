@@ -16,7 +16,7 @@ arinsal_maps.workspace = true
 arinsal_thr_progress.workspace = true
 
 [dev-dependencies]
-arinsal_term_test_symbols = { path = "../term_test_symbols" }
+arinsal_vm = { path = "../vm" }
 arinsal_difftest.workspace = true
 arinsal_etf.workspace = true
 similar-asserts = "2"

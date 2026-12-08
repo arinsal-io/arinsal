@@ -40,7 +40,6 @@ pub mod monitor_link;
 mod node_table;
 mod ops;
 mod owned;
-pub mod printf_term;
 mod process_heap;
 pub mod ptab;
 pub mod raw;
@@ -113,10 +112,10 @@ pub use heap::{
     LiteralArea, LiteralFragments, MfaLocation, NativeAbi, NifCallSaved, ProcessHeap, S_REDZONE,
     S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder,
     Tuple3Chain, TupleBuilder, VecHeap, erts_cp_size, erts_extracted_bitstring_size,
-    erts_frame_layout, flat_key_cmp, heap_bits_size, map1_at, map3_at, move_literal_entries,
-    native_record_literal_words, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, psflg, pxsflg,
-    s_redzone, s_reserved, set_erts_frame_layout, tuple2_at, tuple3_at, tuple4_at,
-    write_heap_bitstring,
+    erts_frame_layout, flat_key_cmp, heap_bits_size, make_tuple, map1_at, map3_at,
+    move_literal_entries, native_record_literal_words, neg_bignum_prefix_at, pflags,
+    pos_bignum_prefix_at, psflg, pxsflg, s_redzone, s_reserved, set_erts_frame_layout, tuple_in,
+    tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
 pub use index_table::{

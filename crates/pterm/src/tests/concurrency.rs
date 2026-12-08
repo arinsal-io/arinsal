@@ -42,7 +42,7 @@ fn finish_unblocked_areas(store: &Store) {
 
 #[test]
 fn eight_readers_and_one_hundred_thousand_updates() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     let key = Term::small(7).unwrap();
@@ -96,7 +96,7 @@ fn eight_readers_and_one_hundred_thousand_updates() {
 
 #[test]
 fn get_latency_nanoseconds_per_operation() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     let key = Term::small(99).unwrap();
@@ -125,7 +125,7 @@ fn get_latency_nanoseconds_per_operation() {
 
 #[test]
 fn vm_test_double_copies_then_acknowledges_each_area() {
-    arinsal_difftest::start_test_allocators();
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let store = Store::new();
     let mut updater = Updater::new(&store);
     let key = Term::small(1).unwrap();

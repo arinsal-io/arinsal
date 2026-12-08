@@ -196,13 +196,40 @@ static ERL_NIF_TERM format_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM ar
 }
 static ERL_NIF_TERM etf_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; (void)argv;
-    ERL_NIF_TERM original = enif_make_tuple(env, 2, enif_make_atom(env, "etf"), enif_make_int(env, 77));
+    ERL_NIF_TERM original = enif_make_tuple(env, 3, enif_make_atom(env, "etf"), enif_make_int(env, 77),
+                                            enif_make_list2(env, enif_make_string(env, "str", ERL_NIF_LATIN1),
+                                                            enif_make_double(env, 1.5)));
     ErlNifBinary binary;
     if (!enif_term_to_binary(env, original, &binary)) return enif_make_badarg(env);
-    ERL_NIF_TERM decoded;
+    unsigned char buf[256];
+    if (binary.size + 3 > sizeof(buf)) return enif_make_badarg(env);
+    memcpy(buf, binary.data, binary.size);
+    memcpy(buf + binary.size, "\x01\x02\x03", 3);
+    ERL_NIF_TERM decoded, trailing, safe_old, ignored;
     size_t consumed = enif_binary_to_term(env, binary.data, binary.size, &decoded, 0);
+    /* Trailing bytes are not consumed. */
+    size_t with_trailing = enif_binary_to_term(env, buf, binary.size + 3, &trailing, 0);
+    size_t size = binary.size;
     enif_release_binary(&binary);
-    return consumed ? decoded : enif_make_badarg(env);
+    /* ERL_NIF_BIN2TERM_SAFE: an existing atom decodes, a new one fails. */
+    static const unsigned char old_atom[] = {131, 119, 3, 'e', 't', 'f'};
+    static const unsigned char new_atom[] = {131, 119, 21, 'n', 'e', 'v', 'e', 'r', '_', 's', 'e', 'e', 'n', '_',
+                                             'b', '2', 't', '_', 's', 'a', 'f', 'e', '_', 'q', 'z'};
+    static const unsigned char small[] = {131, 97, 7};
+    static const unsigned char bad_magic[] = {130, 97, 7};
+    static const unsigned char truncated[] = {131, 104, 2, 97, 1};
+    size_t safe_old_n = enif_binary_to_term(env, old_atom, sizeof(old_atom), &safe_old, ERL_NIF_BIN2TERM_SAFE);
+    size_t safe_new_n = enif_binary_to_term(env, new_atom, sizeof(new_atom), &ignored, ERL_NIF_BIN2TERM_SAFE);
+    size_t bad_opts_n = enif_binary_to_term(env, small, sizeof(small), &ignored, 1);
+    size_t bad_magic_n = enif_binary_to_term(env, bad_magic, sizeof(bad_magic), &ignored, 0);
+    size_t truncated_n = enif_binary_to_term(env, truncated, sizeof(truncated), &ignored, 0);
+    if (!consumed || !with_trailing || !safe_old_n) return enif_make_badarg(env);
+    ERL_NIF_TERM counts[] = {
+        enif_make_int(env, (int)(consumed - size)), enif_make_int(env, (int)(with_trailing - size)),
+        enif_make_int(env, (int)safe_old_n), enif_make_int(env, (int)safe_new_n),
+        enif_make_int(env, (int)bad_opts_n), enif_make_int(env, (int)bad_magic_n),
+        enif_make_int(env, (int)truncated_n)};
+    return enif_make_tuple4(env, decoded, trailing, safe_old, enif_make_tuple_from_array(env, counts, 7));
 }
 static ERL_NIF_TERM time_probe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc; (void)argv;

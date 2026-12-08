@@ -322,10 +322,20 @@ fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term)
         Some(TRUE) => {
             let dep = node_tables::find_or_insert_dist_entry(name);
             if node != local_node_term() {
-                match crate::dist::dsig_prepare_locked(p, &dep, async_connect, true) {
-                    Ok(entry)
-                        if async_connect || entry.state == node_tables::ConnState::Connected =>
-                    {
+                // erts_dsig_prepare(&ctx, dep, p, ERTS_PROC_LOCK_MAIN, ERTS_DSP_RLOCK, 0, 0,
+                // async_connect).
+                let mut ctx = crate::dist::ErtsDSigSendContext::default();
+                let (code, entry) = crate::dist::erts_dsig_prepare(
+                    &mut ctx,
+                    &dep,
+                    Some(&mut *p),
+                    crate::dist::DspLock::RLock,
+                    false,
+                    false,
+                    async_connect,
+                );
+                match entry {
+                    Some(entry) if async_connect || code == crate::dist::DsigPrep::Connected => {
                         let dist = entry.mld.as_ref().expect("prepared connection owns mld");
                         let caller = p.process().self_pid().expect("monitor_node has a pid");
                         p.monitors_mut().monitor_node(caller.into(), node, dist);

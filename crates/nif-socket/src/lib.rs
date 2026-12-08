@@ -9,8 +9,9 @@
 //!
 //! `prim_net` still binds through the name-matched `lookup` path until its own static
 //! library lands.
+// The erts functions the unit-tested helpers reach are the VM's.
 #[cfg(test)]
-use arinsal_term_test_symbols as _;
+use arinsal_vm as _;
 
 mod net;
 pub use net::{servbyname, servbyport};

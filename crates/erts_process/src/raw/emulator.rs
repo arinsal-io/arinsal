@@ -171,6 +171,3 @@ macro_rules! vm_less_scheduler_symbols {
         };
     };
 }
-
-#[cfg(test)]
-crate::vm_less_scheduler_symbols!();

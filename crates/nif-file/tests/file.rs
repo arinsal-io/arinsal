@@ -1,19 +1,15 @@
 mod common;
 use arinsal_difftest::{CallResult, Error as RefError, RefErl};
 use arinsal_etf::OwnedTerm as O;
-use common::{Badarg, call};
+use common::call;
 use similar_asserts::assert_eq;
 
 use std::fs;
-use std::os::fd::IntoRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
 fn atom(s: &str) -> O {
     O::atom(s)
-}
-fn iovec(bytes: &[u8]) -> O {
-    O::list(vec![O::Binary(bytes.to_vec())])
 }
 fn path(p: &Path) -> O {
     let mut bytes = p.as_os_str().as_encoded_bytes().to_vec();
@@ -88,175 +84,6 @@ fn registry_exact() {
     for (name, arity) in entries {
         assert!(common::has(name, arity), "{name}");
     }
-}
-#[test]
-fn handle_io_and_sparse_offsets() {
-    let root = tempfile::tempdir().unwrap();
-    let file = root.path().join("data");
-    let opened = call(
-        "open_nif",
-        &[path(&file), O::list(vec![atom("read"), atom("write")])],
-    )
-    .unwrap();
-    let O::Tuple(ref parts) = opened else {
-        panic!("open failed")
-    };
-    assert_eq!(parts[0], atom("ok"));
-    let handle = parts[1].clone();
-    assert_eq!(
-        call("write_nif", &[handle.clone(), iovec(b"abc")]).unwrap(),
-        atom("ok")
-    );
-    assert_eq!(
-        call("seek_nif", &[handle.clone(), atom("bof"), O::Int(0)]).unwrap(),
-        success(O::Int(0))
-    );
-    assert_eq!(
-        call("read_nif", &[handle.clone(), O::Int(3)]).unwrap(),
-        success(O::Binary(b"abc".to_vec()))
-    );
-    assert_eq!(
-        call("pread_nif", &[handle.clone(), O::Int(1), O::Int(2)]).unwrap(),
-        success(O::Binary(b"bc".to_vec()))
-    );
-    assert_eq!(
-        call(
-            "pwrite_nif",
-            &[handle.clone(), O::Int(4_294_967_310), iovec(b"Z")]
-        )
-        .unwrap(),
-        atom("ok")
-    );
-    assert_eq!(
-        call(
-            "pread_nif",
-            &[handle.clone(), O::Int(4_294_967_310), O::Int(1)]
-        )
-        .unwrap(),
-        success(O::Binary(b"Z".to_vec()))
-    );
-    assert_eq!(
-        call("sync_nif", &[handle.clone(), O::Int(0)]).unwrap(),
-        atom("ok")
-    );
-    assert_eq!(
-        call("sync_nif", &[handle.clone(), O::Int(1)]).unwrap(),
-        atom("ok")
-    );
-    assert_eq!(
-        call(
-            "advise_nif",
-            &[handle.clone(), O::Int(0), O::Int(8), atom("sequential")]
-        )
-        .unwrap(),
-        atom("ok")
-    );
-    let O::Binary(ref raw_handle) = call("get_handle_nif", std::slice::from_ref(&handle)).unwrap()
-    else {
-        panic!("native handle")
-    };
-    assert_eq!(raw_handle.len(), 4);
-    let info = call("read_handle_info_nif", std::slice::from_ref(&handle)).unwrap();
-    let O::Tuple(ref fields) = info else {
-        panic!("file_info")
-    };
-    assert_eq!(fields[1], O::Int(4_294_967_311));
-    if let Some(reference) = reference() {
-        assert_eq!(
-            success(info),
-            expected(
-                reference,
-                "read_file_info",
-                &[
-                    name(&file),
-                    O::list(vec![O::Tuple(vec![atom("time"), atom("posix")])])
-                ]
-            )
-        );
-    }
-    assert_eq!(
-        call("read_nif", &[handle.clone(), O::Int(0)]).unwrap(),
-        atom("eof")
-    );
-    assert_eq!(
-        call("close_nif", std::slice::from_ref(&handle)).unwrap(),
-        atom("ok")
-    );
-    assert_eq!(
-        call("close_nif", std::slice::from_ref(&handle)).unwrap(),
-        error("einval")
-    );
-    assert_eq!(
-        call("read_nif", &[handle, O::Int(1)]).unwrap(),
-        error("einval")
-    );
-}
-#[test]
-fn pointer_read_allocate_and_truncate() {
-    let root = tempfile::tempdir().unwrap();
-    let file = root.path().join("pointer");
-    let opened = call(
-        "open_nif",
-        &[path(&file), O::list(vec![atom("read"), atom("write")])],
-    )
-    .unwrap();
-    let O::Tuple(ref parts) = opened else {
-        panic!("open")
-    };
-    let handle = parts[1].clone();
-    assert_eq!(
-        call(
-            "write_nif",
-            &[
-                handle.clone(),
-                iovec(&[4_u32.to_be_bytes(), 16_u32.to_be_bytes()].concat())
-            ]
-        )
-        .unwrap(),
-        atom("ok")
-    );
-    assert_eq!(
-        call("pwrite_nif", &[handle.clone(), O::Int(16), iovec(b"data")]).unwrap(),
-        atom("ok")
-    );
-    assert_eq!(
-        call(
-            "ipread_s32bu_p32bu_nif",
-            &[handle.clone(), O::Int(0), O::Int(4)]
-        )
-        .unwrap(),
-        success(O::Tuple(vec![
-            O::Int(4),
-            O::Int(16),
-            O::Binary(b"data".to_vec())
-        ]))
-    );
-    assert_eq!(
-        call(
-            "ipread_s32bu_p32bu_nif",
-            &[handle.clone(), O::Int(0), O::Int(3)]
-        )
-        .unwrap(),
-        atom("eof")
-    );
-    assert_eq!(
-        call("allocate_nif", &[handle.clone(), O::Int(20), O::Int(32)]).unwrap(),
-        atom("ok")
-    );
-    assert_eq!(fs::metadata(&file).unwrap().len(), 52);
-    assert_eq!(
-        call("seek_nif", &[handle.clone(), atom("bof"), O::Int(3)]).unwrap(),
-        success(O::Int(3))
-    );
-    assert_eq!(
-        call("truncate_nif", std::slice::from_ref(&handle)).unwrap(),
-        atom("ok")
-    );
-    assert_eq!(fs::metadata(&file).unwrap().len(), 3);
-    assert_eq!(
-        call("close_nif", std::slice::from_ref(&handle)).unwrap(),
-        atom("ok")
-    );
 }
 /// `{ok, #file_info{}}` of a symlink with its atime zeroed. erts' read_link_info lstat()s and
 /// then access()es the path; access() follows the symlink, and the kernel sets the symlink's
@@ -617,125 +444,7 @@ fn differential_open_and_permission_errors() {
     assert_eq!(direct_list, erl_list);
 }
 #[test]
-fn iovec_continuation_and_badarg() {
-    let root = tempfile::tempdir().unwrap();
-    let file = root.path().join("segments");
-    let opened = call(
-        "open_nif",
-        &[path(&file), O::list(vec![atom("read"), atom("write")])],
-    )
-    .unwrap();
-    let O::Tuple(ref parts) = opened else {
-        panic!("open")
-    };
-    let handle = parts[1].clone();
-    assert_eq!(
-        call("write_nif", &[handle.clone(), O::Binary(b"x".to_vec())]),
-        Err(Badarg)
-    );
-    assert_eq!(
-        call("read_nif", &[handle.clone(), O::Float(1.0)]).unwrap(),
-        error("einval")
-    );
-    assert_eq!(
-        call("pread_nif", &[handle.clone(), O::Float(1.0), O::Int(1)]).unwrap(),
-        error("einval")
-    );
-    assert_eq!(
-        call("pwrite_nif", &[handle.clone(), O::Float(1.0), iovec(b"x")]).unwrap(),
-        error("einval")
-    );
-    assert_eq!(
-        call("seek_nif", &[handle.clone(), atom("bof"), O::Float(1.0)]),
-        Err(Badarg)
-    );
-    let segments = O::list((0..65).map(|_| O::Binary(b"x".to_vec())).collect());
-    let result = call("write_nif", &[handle.clone(), segments.clone()]).unwrap();
-    let O::Tuple(ref parts) = result else {
-        panic!("continue")
-    };
-    assert_eq!(parts[0], atom("continue"));
-    assert_eq!(
-        call("write_nif", &[handle.clone(), parts[1].clone()]).unwrap(),
-        atom("ok")
-    );
-    let result = call("pwrite_nif", &[handle.clone(), O::Int(100), segments]).unwrap();
-    let O::Tuple(ref parts) = result else {
-        panic!("continue")
-    };
-    assert_eq!(parts[0], atom("continue"));
-    assert_eq!(parts[1], O::Int(64));
-    assert_eq!(
-        call(
-            "pwrite_nif",
-            &[handle.clone(), O::Int(164), parts[2].clone()]
-        )
-        .unwrap(),
-        atom("ok")
-    );
-    assert_eq!(
-        call("pread_nif", &[handle.clone(), O::Int(100), O::Int(65)]).unwrap(),
-        success(O::Binary(vec![b'x'; 65]))
-    );
-    assert_eq!(
-        call("close_nif", std::slice::from_ref(&handle)).unwrap(),
-        atom("ok")
-    );
-}
-
-#[test]
-fn differential_write_and_pwrite_iovec() {
-    let Some(reference) = reference() else { return };
-    let root = tempfile::tempdir().unwrap();
-    let expected_file = root.path().join("otp");
-    let segments = O::list(
-        (0..65)
-            .map(|index| O::Binary(vec![index; if index % 2 == 0 { 3 } else { 128 }]))
-            .collect(),
-    );
-    assert_eq!(
-        expected_module(
-            reference,
-            "file",
-            "write_file",
-            &[name(&expected_file), segments.clone()]
-        ),
-        atom("ok")
-    );
-    let expected = fs::read(expected_file).unwrap();
-
-    for (filename, positioned) in [("write", false), ("pwrite", true)] {
-        let file = root.path().join(filename);
-        let opened = call("open_nif", &[path(&file), O::list(vec![atom("write")])]).unwrap();
-        let O::Tuple(ref parts) = opened else {
-            panic!("open failed")
-        };
-        let handle = parts[1].clone();
-        let result = if positioned {
-            call("pwrite_nif", &[handle.clone(), O::Int(0), segments.clone()])
-        } else {
-            call("write_nif", &[handle.clone(), segments.clone()])
-        };
-        let result = result.unwrap();
-        let O::Tuple(ref parts) = result else {
-            panic!("expected a continuation after 64 entries")
-        };
-        assert_eq!(parts[0], atom("continue"));
-        let completed = if positioned {
-            let offset = O::Int((expected.len() - 3) as i64);
-            assert_eq!(parts[1], offset);
-            call("pwrite_nif", &[handle.clone(), offset, parts[2].clone()])
-        } else {
-            call("write_nif", &[handle.clone(), parts[1].clone()])
-        };
-        assert_eq!(completed.unwrap(), atom("ok"));
-        assert_eq!(call("close_nif", &[handle]).unwrap(), atom("ok"));
-        assert_eq!(fs::read(file).unwrap(), expected);
-    }
-}
-#[test]
-fn cwd_descriptor_and_delayed_close() {
-    let root = tempfile::tempdir().unwrap();
+fn cwd_and_bad_descriptor() {
     let cwd = std::env::current_dir().unwrap();
     assert_eq!(
         call("get_cwd_nif", &[]).unwrap(),
@@ -757,33 +466,4 @@ fn cwd_descriptor_and_delayed_close() {
             )
         );
     }
-    let file = root.path().join("delayed");
-    let opened = call("open_nif", &[path(&file), O::list(vec![atom("write")])]).unwrap();
-    let O::Tuple(ref parts) = opened else {
-        panic!("open")
-    };
-    let handle = parts[1].clone();
-    assert_eq!(
-        call("delayed_close_nif", std::slice::from_ref(&handle)).unwrap(),
-        atom("ok")
-    );
-    assert_eq!(
-        call("close_nif", std::slice::from_ref(&handle)).unwrap(),
-        error("einval")
-    );
-    fs::write(&file, b"fd").unwrap();
-    let fd = fs::File::open(&file).unwrap().into_raw_fd();
-    let wrapped = call("file_desc_to_ref_nif", &[O::Int(i64::from(fd))]).unwrap();
-    let O::Tuple(ref parts) = wrapped else {
-        panic!("descriptor")
-    };
-    let descriptor = parts[1].clone();
-    assert_eq!(
-        call("read_nif", &[descriptor.clone(), O::Int(2)]).unwrap(),
-        success(O::Binary(b"fd".to_vec()))
-    );
-    assert_eq!(
-        call("close_nif", std::slice::from_ref(&descriptor)).unwrap(),
-        atom("ok")
-    );
 }

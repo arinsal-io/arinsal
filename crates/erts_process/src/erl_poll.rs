@@ -762,6 +762,8 @@ mod wakeup_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn timed_wait_sleeps_on_the_timerfd() {
+        // erts_get_monotonic_time reads the time_sup that erl_init sets up.
+        arinsal_vm::nif_test_support::start_nif_test_scheduler();
         let (pollset, mut wait) = erts_poll_init(-1).unwrap();
         let start = crate::raw::emulator::erts_get_monotonic_time();
         let timeout_time = start + 3_000_000;

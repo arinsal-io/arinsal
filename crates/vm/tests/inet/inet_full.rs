@@ -21,6 +21,9 @@ run(Case) ->
         errors -> errors();
         packets -> packets();
         http -> http();
+        http_full -> http_full();
+        packet_trunc -> packet_trunc();
+        ibuf -> ibuf();
         partial -> partial();
         stats -> stats();
         ifaces -> ifaces();
@@ -184,6 +187,151 @@ http_mode(Mode) ->
     gen_tcp:close(C),
     gen_tcp:close(L),
     Got.
+
+http_full() ->
+    [http_stream(Mode, Active) || Mode <- [http, http_bin], Active <- [false, once]]
+        ++ [ssl_tls_stream(Active) || Active <- [false, once]].
+
+http_stream(Mode, Active) ->
+    Long = binary:copy(<<"a">>, 80),
+    Data = [<<"POST http://h.example:8080/p?q HTTP/1.1\r\n">>,
+            <<"X-Custom-Thing: v1\r\n">>, <<"content-length: 3\r\n">>,
+            <<"X-Long: ">>, Long, <<"\r\n">>, <<"Bad Header\r\n">>, <<"\r\n">>,
+            <<"FOO * HTTP/1.1\r\n\r\n">>,
+            <<"OPTIONS https://[::1]/x HTTP/1.1\r\n\r\n">>,
+            <<"GET foo:bar HTTP/1.0\r\n\r\n">>,
+            <<"HTTP/1.1 404 Not Found\r\n\r\n">>,
+            <<"garbage line\r\n">>],
+    packet_stream([{packet, Mode}], Data, 15, Active).
+
+ssl_tls_stream(Active) ->
+    Data = [<<22, 3, 3, 0, 3, "abc">>,
+            <<16#80, 8, 1, 3, 1, 1, 2, 3, 4, 5>>,
+            <<23, 3, 3, 0, 100>>, binary:copy(<<7>>, 100)],
+    packet_stream([{packet, ssl_tls}], Data, 3, Active).
+
+packet_stream(Packet, Data, N, Active) ->
+    Opts = [binary, {active, false} | Packet],
+    {ok, L} = gen_tcp:listen(0, [{tcp_module, inet_tcp}, {ip, {127,0,0,1}} | Opts]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
+                              [{tcp_module, inet_tcp}, binary, {active, false}], 2000),
+    {ok, S} = gen_tcp:accept(L, 2000),
+    ok = gen_tcp:send(C, Data),
+    Got = [recv_one(S, Active) || _ <- lists:seq(1, N)],
+    gen_tcp:close(C),
+    gen_tcp:close(S),
+    gen_tcp:close(L),
+    {Packet, Active, Got}.
+
+%% Lines longer than the input buffer (`i_bufsz`): `{packet, line}` truncates them, HTTP
+%% fails with emsgsize unless packet_size allows them.
+packet_trunc() ->
+    [packet_trunc(P, B) || P <- [http, line, httph], B <- [default, 100]].
+
+packet_trunc(P, B) ->
+    BO = case B of default -> []; _ -> [{buffer, B}] end,
+    {ok, L} = gen_tcp:listen(0, [{tcp_module, inet_tcp}, binary, {ip, {127,0,0,1}},
+                                 {active, false}, {packet, P} | BO]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
+                              [{tcp_module, inet_tcp}, binary, {active, false}], 2000),
+    {ok, S} = gen_tcp:accept(L, 2000),
+    Long = binary:copy(<<"a">>, 300),
+    ok = gen_tcp:send(C, [<<"GET /">>, Long, <<" HTTP/1.1\r\nX: ">>, Long, <<"\r\n\r\n">>]),
+    R = [case gen_tcp:recv(S, 0, 500) of
+             {ok, X} when is_binary(X) -> {bin, byte_size(X)};
+             {ok, X} when is_tuple(X) -> {ok, element(1, X)};
+             Other -> Other
+         end || _ <- lists:seq(1, 4)],
+    gen_tcp:close(C), gen_tcp:close(S), gen_tcp:close(L),
+    {P, B, R}.
+
+%% The input buffer `i_buf`: a packet of at least 75% of it is a sub-binary of it (its
+%% referenced size), a smaller one a copy; `unrecv` puts bytes back in front of it; a raw
+%% receive of known length; a zero timeout with nothing buffered.
+ibuf() ->
+    [ibuf(Opts, Sends) || {Opts, Sends} <-
+        [{[{buffer, 1000}], [900]},
+         {[{buffer, 1000}], [2000]},
+         {[{buffer, 1000}], [100]},
+         {[{buffer, 1000}, {packet, 4}], [5000]},
+         {[{buffer, 1000}, {packet, 4}], [700]},
+         {[{buffer, 1000}, {packet, 2}], [800, 100]},
+         {[{buffer, 100}, {packet, line}], [250]},
+         {[{buffer, 1000}, {header, 3}], [900]},
+         {[{recbuf, 4096}], [5000]}]]
+    ++ [ibuf_passive()].
+
+ibuf(Opts, Sends) ->
+    {ok, L} = listen([binary]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
+                              [{tcp_module, inet_tcp}, binary, {active, false}], 2000),
+    {ok, S} = gen_tcp:accept(L, 2000),
+    ok = inet:setopts(S, Opts),
+    [ok = gen_tcp:send(C, ibuf_frame(Opts, N)) || N <- Sends],
+    timer:sleep(100),
+    ok = inet:setopts(S, [{active, true}]),
+    M = ibuf_flush(S),
+    {ok, B} = inet:getopts(S, [buffer]),
+    gen_tcp:close(C), gen_tcp:close(S), gen_tcp:close(L),
+    {Opts, B, M}.
+
+ibuf_passive() ->
+    {ok, L} = listen([binary]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
+                              [{tcp_module, inet_tcp}, binary, {active, false}], 2000),
+    {ok, S} = gen_tcp:accept(L, 2000),
+    ok = gen_tcp:send(C, <<"hello world">>),
+    R1 = gen_tcp:recv(S, 5, 1000),
+    R2 = gen_tcp:recv(S, 0, 1000),
+    R3 = gen_tcp:recv(S, 0, 0),
+    ok = gen_tcp:unrecv(S, <<"pre">>),
+    ok = gen_tcp:send(C, <<"fix">>),
+    R4 = gen_tcp:recv(S, 6, 1000),
+    ok = inet:setopts(S, [{packet, line}]),
+    ok = gen_tcp:send(C, <<"a\nb">>),
+    R5 = gen_tcp:recv(S, 0, 1000),
+    R6 = gen_tcp:recv(S, 0, 100),
+    ok = gen_tcp:unrecv(S, <<"x\n">>),
+    R7 = gen_tcp:recv(S, 0, 1000),
+    gen_tcp:close(C),
+    R8 = gen_tcp:recv(S, 0, 1000),
+    gen_tcp:close(S), gen_tcp:close(L),
+    [R1, R2, R3, R4, R5, R6, R7, R8].
+
+ibuf_frame(Opts, N) ->
+    D = binary:copy(<<"y">>, N),
+    case proplists:get_value(packet, Opts) of
+        4 -> <<N:32, D/binary>>;
+        2 -> <<N:16, D/binary>>;
+        line -> <<D/binary, "\n">>;
+        _ -> D
+    end.
+
+ibuf_flush(S) ->
+    receive {tcp, S, D} -> [ibuf_shape(D) | ibuf_flush(S)] after 200 -> [] end.
+
+ibuf_shape(D) when is_binary(D) -> {byte_size(D), binary:referenced_byte_size(D)};
+ibuf_shape([H | T]) when is_integer(H) -> [H | ibuf_shape(T)];
+ibuf_shape(X) -> X.
+
+recv_one(S, false) ->
+    case gen_tcp:recv(S, 0, 2000) of
+        {ok, {ssl_tls, S, T, V, B}} -> {ok, {ssl_tls, T, V, B}};
+        Other -> Other
+    end;
+recv_one(S, once) ->
+    ok = inet:setopts(S, [{active, once}]),
+    receive
+        {http, S, V} -> {http, V};
+        {ssl_tls, S, T, V, B} -> {ssl_tls, T, V, B};
+        {tcp, S, D} -> {tcp, D}
+    after 2000 ->
+        timeout
+    end.
 
 partial() ->
     Opts = [binary, {active, false}, {packet, 2}],
@@ -441,6 +589,9 @@ fn tcp_inet_matches_erts() {
         "errors",
         "packets",
         "http",
+        "http_full",
+        "packet_trunc",
+        "ibuf",
         "partial",
         "stats",
         "ifaces",

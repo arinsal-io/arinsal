@@ -28,8 +28,9 @@ pub fn library() -> &'static NifLibrary {
 
 /// Whether the library has `name/arity`.
 pub fn has(name: &str, arity: u32) -> bool {
-    let _ = library();
-    arinsal_nif_tty::has(name, arity)
+    (0..)
+        .map_while(|index| library().function(index))
+        .any(|function| function.name == name && function.arity == arity)
 }
 
 /// `name(terms...)` on the heap of `heap`.
