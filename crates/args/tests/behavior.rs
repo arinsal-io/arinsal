@@ -556,7 +556,10 @@ fn distributed_nodes_start_epmd_as_erlexec_does() {
             ],
             Some(default),
         ),
-        (&["erl", "-sname", "a", "-no_epmd"], None),
+        (
+            &["erl", "-sname", "a", "-no_epmd", "-proto_dist", "my"],
+            None,
+        ),
         (
             &["erl", "-sname", "a", "-epmd", "my_epmd -daemon"],
             Some("my_epmd -daemon"),
@@ -579,6 +582,27 @@ fn distributed_nodes_start_epmd_as_erlexec_does() {
         Some(vec!["false".to_owned()])
     );
     assert_eq!(launch.init.get_argument("epmd"), None);
+    for argv in [
+        &["erl", "-no_epmd"][..],
+        &["erl", "-sname", "a", "-no_epmd"],
+    ] {
+        assert_eq!(
+            parse(argv, &environment()).unwrap_err().exit_report(),
+            (
+                1,
+                "erlexec: Missing -proto_dist option, expected when using -no_epmd.\n".to_owned()
+            ),
+            "{argv:?}"
+        );
+    }
+    let launch = parse(&["erl", "-no_epmd", "-proto_dist", "my"], &environment()).unwrap();
+    assert_eq!(
+        launch
+            .init
+            .get_argument("proto_dist")
+            .map(|values| values.concat()),
+        Some(vec!["my".to_owned()])
+    );
     let error = parse(&["erl", "-start_epmd", "maybe"], &environment()).unwrap_err();
     assert!(
         error
