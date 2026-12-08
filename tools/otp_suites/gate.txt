@@ -1,0 +1,33 @@
+# OTP suites that CI runs on Arinsal, one `app:suite` per line.
+# tools/otp_suites/baseline/<app>_<suite>.tsv records which of their cases pass.
+
+# Processes, signals, exceptions and BIFs
+erts:process
+erts:signal
+erts:exception
+erts:bif
+erts:erts_debug
+
+# Garbage collection and data structures
+erts:gc
+erts:binary
+erts:map
+erts:list_bif
+stdlib:ets
+
+# Ports, drivers and NIFs
+erts:port
+erts:driver
+erts:nif
+
+# Tracing, distribution and timers
+erts:trace
+erts:distribution
+erts:timer_bif
+
+# Sockets and the inet driver
+kernel:gen_tcp_api
+kernel:gen_tcp_misc
+kernel:gen_udp
+kernel:inet
+kernel:inet_sockopt
