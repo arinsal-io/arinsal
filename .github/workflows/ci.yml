@@ -154,9 +154,10 @@ jobs:
           key: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - run: cargo build --release -p arinsal_erl_main -p arinsal_vm --bin arinsal --bin erl_child_setup
       # Runs the suites in tools/otp_suites/gate.txt on Arinsal and fails when a case
-      # that tools/otp_suites/baseline records as passing no longer passes.
+      # that tools/otp_suites/baseline records as passing no longer passes. A case gets
+      # at least 60 s: CI runners are slower than the machine that recorded the baseline.
       - run: >-
-          python3 tools/otp_suites/run_suite.py gate --check
+          python3 tools/otp_suites/run_suite.py gate --check --case-floor 60
           --shard ${{ matrix.shard }}/3 --arinsal target/release/arinsal
       - if: failure()
         uses: actions/upload-artifact@v4
