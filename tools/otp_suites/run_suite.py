@@ -577,6 +577,7 @@ def main() -> int:
     parser.add_argument("--baseline", action="store_true", help="after the run, record each suite's case results in tools/otp_suites/baseline")
     parser.add_argument("--check", action="store_true", help="run Arinsal only and fail when a case the baseline passes does not pass")
     parser.add_argument("--shard", default="", help="K/N: run only every N-th suite of the list, starting at the K-th")
+    parser.add_argument("--keep-logs", default="", help="with --check: copy the Common Test logs of runs with failing cases into this directory")
     args = parser.parse_args()
     if args.check and (args.baseline or args.case or args.group):
         parser.error("--check runs whole suites against the baseline; drop --baseline, --case and --group")
@@ -744,16 +745,19 @@ def check_suite(entry: str, name: str, arinsal: str, build: pathlib.Path, args: 
             if hang:
                 print(f"  {hang} outlived its limit; the node was killed", flush=True)
                 actual[hang] = ("hang", "the node was killed after the case outlived its limit")
+            now = {
+                case: actual.get(case, ("missing", ""))
+                for case, status in expected.items()
+                if status == "ok" and case not in unstable and actual.get(case, ("missing", ""))[0] != "ok"
+            }
+            unstable_failed = [case for case in unstable if actual.get(case, ("missing", ""))[0] != "ok"]
+            if args.keep_logs and (now or unstable_failed):
+                keep_logs(arin_dir, pathlib.Path(args.keep_logs) / name / f"run{attempt}")
         write_cases(name, erl, actual)
         passed = sum(status == "ok" for status, _ in actual.values())
         print(f"{entry}: arinsal={passed}/{len(actual)} baseline={sum(s == 'ok' for s in expected.values())} rc={code} (run {attempt})", flush=True)
         if not actual:
             print("  arinsal:", (meta or output[-600:].replace("\n", " "))[:600], flush=True)
-        now = {
-            case: actual.get(case, ("missing", ""))
-            for case, status in expected.items()
-            if status == "ok" and case not in unstable and actual.get(case, ("missing", ""))[0] != "ok"
-        }
         failing = now if failing is None else {case: now[case] for case in failing if case in now}
         if not failing:
             break
@@ -767,6 +771,20 @@ def check_suite(entry: str, name: str, arinsal: str, build: pathlib.Path, args: 
         summary = re.split(r", \[\{", reason, maxsplit=1)[0].strip()[:300]
         regressions.append(f"{entry}:{case}: {status} {summary}".rstrip())
     return regressions
+
+
+KEPT_FILE_LIMIT = 10 * 1024 * 1024
+
+
+def keep_logs(source: pathlib.Path, destination: pathlib.Path) -> None:
+    """Copy one run's Common Test logs and runner output, leaving out files over 10 MB."""
+
+    def large(directory: str, names: list[str]) -> list[str]:
+        paths = ((name, pathlib.Path(directory) / name) for name in names)
+        return [name for name, path in paths if path.is_file() and not path.is_symlink() and path.stat().st_size > KEPT_FILE_LIMIT]
+
+    shutil.copytree(source, destination, ignore=large, symlinks=True, dirs_exist_ok=True)
+    print(f"  kept the logs in {destination}", flush=True)
 
 
 def report_check(regressions: list[str]) -> None:
