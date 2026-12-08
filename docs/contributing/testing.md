@@ -88,7 +88,8 @@ Arinsal too: the runner gives Arinsal an OTP root whose `erl` is Arinsal.
 
 CI runs the suites listed in `tools/otp_suites/gate.txt` on Arinsal and fails
 when a case that `tools/otp_suites/baseline/<app>_<suite>.tsv` records as
-passing no longer passes. When a change makes more cases pass, or a suite joins
+passing no longer passes. Cases listed in `tools/otp_suites/unstable.txt`, with
+the reason, are reported but do not fail the job. When a change makes more cases pass, or a suite joins
 the list, record its results against erl and Arinsal on Linux:
 
 ```sh
