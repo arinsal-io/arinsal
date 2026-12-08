@@ -1026,8 +1026,11 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
     let mut emu_type: Option<String> = None;
     let mut emu_flavor: Option<String> = None;
     let mut saw_emulator_selector = false;
-    // Port of erts/etc/common/erlexec.c:428-434 (isdistributed, start_epmd, epmd_prog), OTP-29.1.1.
+    // Port of erts/etc/common/erlexec.c:428-434 (isdistributed, no_epmd, proto_dist, start_epmd,
+    // epmd_prog), OTP-29.1.1.
     let mut is_distributed = false;
+    let mut no_epmd = false;
+    let mut proto_dist = false;
     let mut start_epmd = true;
     let mut epmd_prog: Option<String> = None;
     while i < args.len() {
@@ -1121,7 +1124,17 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
         }
         if token == "-no_epmd" {
             // Port of erts/etc/common/erlexec.c:792 (-no_epmd), OTP-29.1.1.
+            no_epmd = true;
             start_epmd = false;
+        }
+        if token == "-proto_dist" {
+            // Port of erts/etc/common/erlexec.c:801 (-proto_dist), OTP-29.1.1.
+            let value = require_erl_value(&args, i, token)?;
+            proto_dist = true;
+            init_tokens.push(token.clone());
+            init_tokens.push(value);
+            i += 2;
+            continue;
         }
         if token == "-detached" {
             init_tokens.extend(["-detached".into(), "-noshell".into(), "-noinput".into()]);
@@ -1144,6 +1157,13 @@ pub fn parse<S: AsRef<str>>(argv: &[S], env: &impl Env) -> Result<Launch, ArgsEr
         }
         init_tokens.push(token.clone());
         i += 1;
+    }
+    // Port of erts/etc/common/erlexec.c:1121, OTP-29.1.1: inet_tcp, the default distribution
+    // protocol, needs epmd.
+    if no_epmd && !proto_dist {
+        return Err(ArgsError::ErlDiagnostic(
+            "erlexec: Missing -proto_dist option, expected when using -no_epmd.\n".into(),
+        ));
     }
     if saw_emulator_selector {
         // Port of erts/etc/common/erlexec.c:350 (add_extra_suffixes) and
