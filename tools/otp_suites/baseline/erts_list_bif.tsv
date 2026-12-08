@@ -1,0 +1,10 @@
+# case	erl	arinsal	erl_seconds
+hd_test	ok	ok	0.000
+t_length	ok	ok	0.000
+t_list_to_ext_pidportref	ok	failed	0.116
+t_list_to_float	ok	ok	0.000
+t_list_to_integer	ok	ok	0.266
+t_list_to_pid	ok	ok	0.000
+t_list_to_port	ok	ok	0.000
+t_list_to_ref	ok	ok	0.000
+tl_test	ok	ok	0.000
