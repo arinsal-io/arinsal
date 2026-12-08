@@ -495,7 +495,21 @@ def _acquire_global_slot() -> None:
 
 
 GATE = TOOLS / "gate.txt"
+UNSTABLE = TOOLS / "unstable.txt"
 BASELINE_DIR = TOOLS / "baseline"
+
+
+def unstable_cases(entry: str) -> dict[str, str]:
+    """Cases of one suite listed in unstable.txt, with the reason."""
+    cases = {}
+    for line in UNSTABLE.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        name, _, reason = line.strip().partition(" ")
+        suite, _, case = name.rpartition(":")
+        if suite == entry:
+            cases[case] = reason.strip()
+    return cases
 
 
 def gate_suites() -> list[str]:
@@ -713,6 +727,7 @@ def check_suite(entry: str, name: str, arinsal: str, build: pathlib.Path, args: 
     as nextest's gate profile retries a failed test once.
     """
     erl, expected, elapsed = read_baseline(entry)
+    unstable = unstable_cases(entry)
     hangs = tuple(case for case, status in sorted(expected.items()) if status == "hang")
     passing = {case: seconds for case, seconds in elapsed.items() if erl[case][0] == "ok"}
     extra = timeout_hook(passing, args.case_floor, args.case_factor)
@@ -727,7 +742,8 @@ def check_suite(entry: str, name: str, arinsal: str, build: pathlib.Path, args: 
             actual, meta = parse_results(arin_dir, name)
             hang = hung_case(output)
             if hang:
-                actual[hang] = ("hang", "the node was halted after the case outlived its abort")
+                print(f"  {hang} outlived its limit; the node was killed", flush=True)
+                actual[hang] = ("hang", "the node was killed after the case outlived its limit")
         write_cases(name, erl, actual)
         passed = sum(status == "ok" for status, _ in actual.values())
         print(f"{entry}: arinsal={passed}/{len(actual)} baseline={sum(s == 'ok' for s in expected.values())} rc={code} (run {attempt})", flush=True)
@@ -736,11 +752,13 @@ def check_suite(entry: str, name: str, arinsal: str, build: pathlib.Path, args: 
         now = {
             case: actual.get(case, ("missing", ""))
             for case, status in expected.items()
-            if status == "ok" and actual.get(case, ("missing", ""))[0] != "ok"
+            if status == "ok" and case not in unstable and actual.get(case, ("missing", ""))[0] != "ok"
         }
         failing = now if failing is None else {case: now[case] for case in failing if case in now}
         if not failing:
             break
+    for case, reason in sorted(unstable.items()):
+        print(f"  unstable, not checked: {case} {actual.get(case, ('missing', ''))[0]} ({reason})", flush=True)
     fixed = [case for case, status in sorted(expected.items()) if status != "ok" and actual.get(case, ("",))[0] == "ok"]
     if fixed:
         print(f"  now passing, not in the baseline: {', '.join(fixed)}", flush=True)
