@@ -5,7 +5,7 @@ use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
 use similar_asserts::assert_eq;
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 const DRIVER: &str = "jit_heap_frame";
 const SOURCE: &str = r#"
@@ -46,7 +46,7 @@ fn compile_fixture() -> Vec<u8> {
         .join(format!("heap-frame-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jit_register_roots.S");
-    let output = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args(["120", "erlc", "-o"])
         .arg(&dir)
         .arg(source)
