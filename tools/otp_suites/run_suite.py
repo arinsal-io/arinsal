@@ -512,10 +512,25 @@ def unstable_cases(entry: str) -> dict[str, str]:
     return cases
 
 
-def gate_suites() -> list[str]:
-    """The `app:suite` entries of gate.txt."""
-    lines = (line.split("#", 1)[0].strip() for line in GATE.read_text(encoding="utf-8").splitlines())
-    return [line for line in lines if line]
+def gate_suites() -> list[tuple[str, float]]:
+    """The `app:suite` entries of gate.txt with the seconds each takes on CI."""
+    entries = []
+    for line in GATE.read_text(encoding="utf-8").splitlines():
+        fields = line.split("#", 1)[0].split()
+        if fields:
+            entries.append((fields[0], float(fields[1]) if len(fields) > 1 else 60.0))
+    return entries
+
+
+def shard(entries: list[tuple[str, float]], index: int, count: int) -> list[str]:
+    """The index-th of count shards: each suite, longest first, joins the least loaded shard."""
+    loads = [0.0] * count
+    shards: list[list[str]] = [[] for _ in range(count)]
+    for entry, seconds in sorted(entries, key=lambda item: -item[1]):
+        least = min(range(count), key=lambda k: (loads[k], k))
+        shards[least].append(entry)
+        loads[least] += seconds
+    return shards[index - 1]
 
 
 def baseline_path(entry: str) -> pathlib.Path:
@@ -576,21 +591,22 @@ def main() -> int:
     parser.add_argument("--case-factor", type=float, default=10.0, help="per-case limit = max(floor, factor * erl case time)")
     parser.add_argument("--baseline", action="store_true", help="after the run, record each suite's case results in tools/otp_suites/baseline")
     parser.add_argument("--check", action="store_true", help="run Arinsal only and fail when a case the baseline passes does not pass")
-    parser.add_argument("--shard", default="", help="K/N: run only every N-th suite of the list, starting at the K-th")
+    parser.add_argument("--shard", default="", help="K/N: run the K-th of N shards of about equal time")
     parser.add_argument("--keep-logs", default="", help="with --check: copy the Common Test logs of runs with failing cases into this directory")
     args = parser.parse_args()
     if args.check and (args.baseline or args.case or args.group):
         parser.error("--check runs whole suites against the baseline; drop --baseline, --case and --group")
     results_path = RESULTS_BEAMASM if args.beamasm else RESULTS
     if args.suite == "all-pilot":
-        entries = PILOT
+        timed = [(entry, 60.0) for entry in PILOT]
     elif args.suite == "gate":
-        entries = gate_suites()
+        timed = gate_suites()
     else:
-        entries = [args.suite]
+        timed = [(args.suite, 60.0)]
+    entries = [entry for entry, _ in timed]
     if args.shard:
         index, count = (int(part) for part in args.shard.split("/"))
-        entries = entries[index - 1 :: count]
+        entries = shard(timed, index, count)
     partial = bool(args.case or args.group)
     if args.baseline and partial:
         parser.error("--baseline records whole suites; drop --case and --group")
@@ -721,53 +737,111 @@ def write_cases(name: str, erl: dict[str, tuple[str, str]], arin: dict[str, tupl
             out.write(f"{c}\t{e[0]}\t{a[0]}\t{reason}\n")
 
 
+def case_placement(logdir: pathlib.Path, suite: str) -> tuple[set[str], set[str]]:
+    """Cases a run reached at the top level and inside groups, from its suite.log."""
+    top: set[str] = set()
+    grouped: set[str] = set()
+    depth = 0
+    for log in logdir.glob("ct_run*/**/suite.log"):
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.startswith("=case          "):
+                continue
+            module, _, case = line.split(None, 1)[1].strip().partition(":")
+            case = case.strip("'")
+            if module != suite + "_SUITE":
+                continue
+            if case == "init_per_group":
+                depth += 1
+            elif case == "end_per_group":
+                depth = max(depth - 1, 0)
+            elif not re.match(r"(init|end)_per_(suite|testcase)$", case):
+                (grouped if depth else top).add(case)
+    return top, grouped
+
+
+def rerun_filters(name: str, cases: set[str], top: set[str], grouped: set[str]) -> list[str]:
+    """Common Test options that run these cases again where the first run had them.
+
+    `{group, all}` with `{testcase, ...}` runs a case in every group that has it, but skips
+    top-level cases, and a suite without groups/0 rejects it; those go in a plain run.
+    """
+    if any(case not in top and case not in grouped for case in cases):
+        # The first run never reached the case, so where it lives is unknown: run it all.
+        return [""]
+    source = (suite_dir(name) / f"{name}_SUITE.erl").read_text(encoding="utf-8", errors="replace")
+    has_groups = re.search(r"^groups\(\)\s*->", source, re.MULTILINE) is not None
+    in_groups = sorted(case for case in cases if case in grouped) if has_groups else []
+    plain = sorted(case for case in cases if case not in grouped or case in top or not has_groups)
+    listed = lambda chosen: ",{testcase,[" + ",".join(f"'{case}'" for case in chosen) + "]}"
+    return ([",{group,all}" + listed(in_groups)] if in_groups else []) + ([listed(plain)] if plain else [])
+
+
 def check_suite(entry: str, name: str, arinsal: str, build: pathlib.Path, args: argparse.Namespace) -> list[str]:
     """Run one suite on Arinsal and list the baseline-passing cases that no longer pass.
 
-    A suite with such cases runs once more, and only cases that fail both runs count,
-    as nextest's gate profile retries a failed test once.
+    Those cases run once more, where the first run had them, and only cases that fail
+    both runs count, as nextest's gate profile retries a failed test once.
     """
     erl, expected, elapsed = read_baseline(entry)
     unstable = unstable_cases(entry)
     hangs = tuple(case for case, status in sorted(expected.items()) if status == "hang")
     passing = {case: seconds for case, seconds in elapsed.items() if erl[case][0] == "ok"}
     extra = timeout_hook(passing, args.case_floor, args.case_factor)
-    failing: dict[str, tuple[str, str]] | None = None
-    for attempt in (1, 2):
+
+    def attempt(number: int, label: str, run_extra: str, skip: tuple[str, ...]) -> dict[str, tuple[str, str]]:
         with tempfile.TemporaryDirectory(prefix=f"otp-{name}-arinsal-") as ad:
             arin_dir = pathlib.Path(ad)
             started = time.time()
-            code, output = run_one(arinsal, name, arin_dir, build, args.timeout, args.beamasm, extra, hangs)
+            code, output = run_one(arinsal, name, arin_dir, build, args.timeout, args.beamasm, run_extra, skip)
             if code < 0:
-                report_crash(name, code, extra, started)
+                report_crash(name, code, run_extra, started)
             actual, meta = parse_results(arin_dir, name)
             hang = hung_case(output)
             if hang:
                 print(f"  {hang} outlived its limit; the node was killed", flush=True)
                 actual[hang] = ("hang", "the node was killed after the case outlived its limit")
-            now = {
-                case: actual.get(case, ("missing", ""))
-                for case, status in expected.items()
-                if status == "ok" and case not in unstable and actual.get(case, ("missing", ""))[0] != "ok"
-            }
-            unstable_failed = [case for case in unstable if actual.get(case, ("missing", ""))[0] != "ok"]
-            if args.keep_logs and (now or unstable_failed):
-                keep_logs(arin_dir, pathlib.Path(args.keep_logs) / name / f"run{attempt}")
-        write_cases(name, erl, actual)
+            if number == 1:
+                placement.update(zip(("top", "grouped"), case_placement(arin_dir, name)))
+            failed = [case for case, (status, _) in actual.items() if status != "ok"]
+            unchecked = [case for case in unstable if actual.get(case, ("missing", ""))[0] != "ok"]
+            if args.keep_logs and (failed if number > 1 else (required_failures(actual) or unchecked)):
+                keep_logs(arin_dir, pathlib.Path(args.keep_logs) / name / label)
         passed = sum(status == "ok" for status, _ in actual.values())
-        print(f"{entry}: arinsal={passed}/{len(actual)} baseline={sum(s == 'ok' for s in expected.values())} rc={code} (run {attempt})", flush=True)
+        print(f"{entry}: arinsal={passed}/{len(actual)} baseline={sum(s == 'ok' for s in expected.values())} rc={code} ({label})", flush=True)
         if not actual:
             print("  arinsal:", (meta or output[-600:].replace("\n", " "))[:600], flush=True)
-        failing = now if failing is None else {case: now[case] for case in failing if case in now}
-        if not failing:
-            break
+        return actual
+
+    def required_failures(actual: dict[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
+        return {
+            case: actual.get(case, ("missing", ""))
+            for case, status in expected.items()
+            if status == "ok" and case not in unstable and actual.get(case, ("missing", ""))[0] != "ok"
+        }
+
+    placement: dict[str, set[str]] = {}
+    results = attempt(1, "run1", extra, hangs)
+    failing = required_failures(results)
+    if failing:
+        rerun: dict[str, tuple[str, str]] = {}
+        filters = rerun_filters(name, set(failing), placement.get("top", set()), placement.get("grouped", set()))
+        for number, case_filter in enumerate(filters, start=2):
+            # A whole-suite rerun skips the recorded hangs again.
+            skip = hangs if not case_filter else ()
+            for case, result in attempt(number, f"run{number}", extra + case_filter, skip).items():
+                # A case run in several groups fails if any of them fails.
+                if case not in rerun or rerun[case][0] == "ok":
+                    rerun[case] = result
+        failing = {case: rerun.get(case, ("missing", "")) for case in failing if rerun.get(case, ("missing", ""))[0] != "ok"}
+        results.update(rerun)
+    write_cases(name, erl, results)
     for case, reason in sorted(unstable.items()):
-        print(f"  unstable, not checked: {case} {actual.get(case, ('missing', ''))[0]} ({reason})", flush=True)
-    fixed = [case for case, status in sorted(expected.items()) if status != "ok" and actual.get(case, ("",))[0] == "ok"]
+        print(f"  unstable, not checked: {case} {results.get(case, ('missing', ''))[0]} ({reason})", flush=True)
+    fixed = [case for case, status in sorted(expected.items()) if status != "ok" and results.get(case, ("",))[0] == "ok"]
     if fixed:
         print(f"  now passing, not in the baseline: {', '.join(fixed)}", flush=True)
     regressions = []
-    for case, (status, reason) in sorted((failing or {}).items()):
+    for case, (status, reason) in sorted(failing.items()):
         summary = re.split(r", \[\{", reason, maxsplit=1)[0].strip()[:300]
         regressions.append(f"{entry}:{case}: {status} {summary}".rstrip())
     return regressions
