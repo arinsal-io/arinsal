@@ -2591,8 +2591,7 @@ pub(crate) fn statistics(
             clock_statistics_pair(p, total, delta)
         }
         "wall_clock" => {
-            let (total, delta) =
-                super::erl_time_sup::erts_wall_clock_elapsed_both(esdp.map(|esdp| &**esdp));
+            let (total, delta) = super::erl_time_sup::erts_wall_clock_elapsed_both(esdp);
             clock_statistics_pair(p, total, delta)
         }
         "reductions" => {

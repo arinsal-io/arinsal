@@ -278,7 +278,12 @@ fn move_boxed(source: usize, header: u64, top: &mut HeapTop) -> (u64, usize) {
     let moved = destination.wrapping_add(2) as u64;
     store(destination, header);
     store(source, moved);
-    copy_words(source + 8, destination + 8, words - 1);
+    // `while (nelts--) *htop++ = *ptr++;`: objects are a few words, copied inline.
+    let mut at = 8;
+    while at != words * 8 {
+        store(destination + at, load(source + at));
+        at += 8;
+    }
     top.at += words * 8;
     (moved, words)
 }

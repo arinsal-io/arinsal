@@ -15,8 +15,39 @@ impl Drop for AlignedBinaryBytes {
     }
 }
 
-// Port of erts/emulator/beam/erl_bits.h:606 (erts_get_aligned_binary_bytes_extra), OTP-29.1.1.
-pub(crate) fn with_unaligned_binary_bytes<R>(
+/// The bytes of a byte-sized bitstring passed to `body`: borrowed in place when the bitstring
+/// starts on a byte boundary, else copied into a temporary `ERTS_ALC_T_TMP` block that is freed
+/// after `body` (`erts_free_aligned_binary_bytes`). `None` for a bitstring with tail bits or
+/// any other term.
+///
+/// Contract: `term` is a live Erlang value of the running process (a BIF argument or a term
+/// reachable from one); its heap and off-heap owner stay live and no writable append runs on
+/// that owner during `body`.
+// Port of erts/emulator/beam/erl_bits.h:606 (erts_get_aligned_binary_bytes_extra) with
+// extra = 0, OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn erts_get_aligned_binary_bytes<R>(
+    term: crate::Term,
+    body: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    let (base, offset, size) = super::erts_get_bitstring(term)?;
+    if !size.is_multiple_of(8) {
+        return None;
+    }
+    if !offset.is_multiple_of(8) {
+        std::hint::cold_path();
+        // SAFETY: the contract above; the owner keeps bits `offset..offset + size` from `base`
+        // live.
+        let source = unsafe { slice::from_raw_parts(base, (offset + size).div_ceil(8)) };
+        return Some(with_unaligned_binary_bytes(source, offset, size, body));
+    }
+    // SAFETY: the contract above; `&base[BYTE_OFFSET(offset)]` begins `size / 8` live bytes.
+    Some(body(unsafe {
+        slice::from_raw_parts(base.add(offset / 8), size / 8)
+    }))
+}
+
+fn with_unaligned_binary_bytes<R>(
     source: &[u8],
     offset: usize,
     bits: usize,

@@ -224,11 +224,6 @@ pub(in crate::socket) fn esock_getopt_native(
     }
 }
 
-/// `{ok, Bin}` of the first `vsz` bytes of `val` (`MKBIN`, or `MKSBIN` when cut).
-pub(in crate::socket) fn ok_bin_prefix(env: Env, val: &[u8], vsz: usize) -> Term {
-    esock_make_ok2(env, socket_util::esock_make_new_binary(env, &val[..vsz]))
-}
-
 /// `esock_getopt_size_opt`: size 0 calls getsockopt without a buffer.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_getopt_size_opt), OTP-29.1.1.
 pub(in crate::socket) fn esock_getopt_size_opt(
@@ -245,14 +240,13 @@ pub(in crate::socket) fn esock_getopt_size_opt(
             atom(A::ok)
         };
     }
-    let mut val = vec![0u8; value_sz as usize];
-    match raw::sock_getopt(st.sock_fd(), level, opt, &mut val) {
-        vsz if vsz < 0 => esock_make_error_errno(env, sock_errno()),
-        vsz => ok_bin_prefix(env, &val, vsz as usize),
-    }
+    let mut val = arinsal_nif::ErlNifBinary::default();
+    assert!(arinsal_nif::enif_alloc_binary(value_sz as usize, &mut val) != 0);
+    raw::binary_bytes_mut(&mut val).fill(0);
+    esock_getopt_into_bin(env, st, level, opt, val)
 }
 
-/// `esock_getopt_bin_opt`: the binary is the input buffer.
+/// `esock_getopt_bin_opt`: a copy of the binary is the buffer.
 // Port of erts/emulator/nifs/common/prim_socket_nif.c (esock_getopt_bin_opt), OTP-29.1.1.
 pub(in crate::socket) fn esock_getopt_bin_opt(
     env: Env,
@@ -261,11 +255,37 @@ pub(in crate::socket) fn esock_getopt_bin_opt(
     opt: i32,
     bin: &[u8],
 ) -> Term {
-    let mut val = bin.to_vec();
-    match raw::sock_getopt(st.sock_fd(), level, opt, &mut val) {
-        vsz if vsz < 0 => esock_make_error_errno(env, sock_errno()),
-        vsz => ok_bin_prefix(env, &val, vsz as usize),
+    if u32::try_from(bin.len()).is_err() {
+        return esock_make_error_invalid(env, A::data_size);
     }
+    let mut val = arinsal_nif::ErlNifBinary::default();
+    assert!(arinsal_nif::enif_alloc_binary(bin.len(), &mut val) != 0);
+    raw::binary_bytes_mut(&mut val).copy_from_slice(bin);
+    esock_getopt_into_bin(env, st, level, opt, val)
+}
+
+/// The shared tail of the two above: `sock_getopt` into `val`, then `{ok, MKBIN(val)}`, cut
+/// with `MKSBIN` when not all of the buffer was used. The kernel gets the address of an
+/// allocated binary also when its size is 0.
+fn esock_getopt_into_bin(
+    env: Env,
+    st: &State,
+    level: i32,
+    opt: i32,
+    mut val: arinsal_nif::ErlNifBinary,
+) -> Term {
+    let res = raw::sock_getopt(st.sock_fd(), level, opt, raw::binary_bytes_mut(&mut val));
+    if res < 0 {
+        let err = sock_errno();
+        arinsal_nif::enif_release_binary(&mut val);
+        return esock_make_error_errno(env, err);
+    }
+    let (vsz, size) = (res as usize, val.size);
+    let mut result = arinsal_nif::enif_make_binary(env, &mut val);
+    if vsz != size {
+        result = arinsal_nif::enif_make_sub_binary(env, result, 0, vsz);
+    }
+    esock_make_ok2(env, result)
 }
 
 /// `esock_getopt_int`: `getsockopt` of an int.

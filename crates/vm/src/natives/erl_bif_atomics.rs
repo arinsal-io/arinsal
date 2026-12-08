@@ -467,7 +467,7 @@ fn counters_add(p: &mut crate::CP<'_>, x: &[Term]) -> Term {
             unsigned_word(index_term).filter(|&index| index != 0 && index <= array.arity)? - 1;
         let increment = arithmetic_value(increment_term)?;
         // Port of erts/emulator/beam/erl_bif_counters.c:149-152 (`esdp->no`).
-        let slot = arinsal_erts_process::current_normal_scheduler()
+        let slot = crate::current_normal_scheduler()
             .map(|worker| worker + 1)
             .unwrap_or(0);
         let cell = counter_cell(cells, index, slot, slots);

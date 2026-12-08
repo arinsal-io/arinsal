@@ -1,5 +1,8 @@
 //! The thread to instance registry and the configured instance counts, in a process of its own.
 
+// This binary links without the VM.
+arinsal_erts_process::vm_less_scheduler_symbols!();
+
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, configure, instance_count};
 use arinsal_alloc::{RegisterError, ThreadKind, register_thread};
 use std::sync::Mutex;

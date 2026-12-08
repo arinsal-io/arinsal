@@ -174,17 +174,12 @@ pub fn erts_set_ref_numbers(ref_n: &mut [u32; 3], thr_id: u32, value: u64) {
 
 /// Write the next ordinary-reference numbers from the current scheduler, or the global counter
 /// off-scheduler, into `ref_n`.
-// Port of erts/emulator/beam/erl_bif_unique.c:101-114 (`make_ref_in_array`,
-// `erts_make_ref_in_array`), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_bif_unique.c:101-114 (`erts_make_ref_in_array`), OTP-29.1.1:
+// defined in the emulator next to `ErtsSchedulerData`, which it reads through
+// `erts_get_scheduler_data()`.
 #[inline]
 pub fn erts_make_ref_in_array(ref_n: &mut [u32; 3]) {
-    if crate::sched_data_key::with_head(|esdp| {
-        esdp.ref_unique.erts_sched_make_ref_in_array(ref_n);
-    })
-    .is_none()
-    {
-        global_make_ref_in_array(0, ref_n);
-    }
+    crate::raw::emulator::erts_make_ref_in_array(ref_n);
 }
 
 /// Write the next magic-reference numbers from the current scheduler, or the global counter
@@ -226,9 +221,11 @@ fn global_ref_next_value() -> u64 {
         .wrapping_add(1)
 }
 
+/// `global_make_ref_in_array`: the next reference numbers from the global counter, the
+/// `erts_make_ref_in_array` path of a thread without scheduler data.
 // Port of erts/emulator/beam/erl_bif_unique.c:91 (`global_make_ref_in_array`), OTP-29.1.1.
 #[inline]
-fn global_make_ref_in_array(thr_id: u32, ref_n: &mut [u32; 3]) {
+pub fn global_make_ref_in_array(thr_id: u32, ref_n: &mut [u32; 3]) {
     let value = global_ref_next_value();
     erts_set_ref_numbers(ref_n, thr_id, value);
 }
@@ -256,11 +253,19 @@ pub fn normal_scheduler_count() -> u32 {
 
 /// Next non-monotonic unique integer on the current scheduler.
 // Port of erts/emulator/beam/erl_bif_unique.c (`unique_integer_bif`,
-// `bld_unique_integer_term`), OTP-29.1.1.
+// `bld_unique_integer_term`), OTP-29.1.1: defined in the emulator next to `ErtsSchedulerData`.
 #[inline]
 pub fn next_unique_integer(positive: bool) -> i128 {
-    crate::sched_data_key::with_head(|esdp| esdp.ref_unique.bump_unique(positive))
-        .unwrap_or_else(|| combine_unique(0, next_global_val1(), positive, unique_data_read()))
+    crate::raw::emulator::next_unique_integer(positive)
+}
+
+/// The unique integer of a thread without scheduler data: thread id 0 and the global
+/// `unique_data.w.val1` counter.
+// Port of erts/emulator/beam/erl_bif_unique.c (`unique_integer_bif`, `bld_unique_integer_term`),
+// OTP-29.1.1.
+#[inline]
+pub fn global_unique_integer(positive: bool) -> i128 {
+    combine_unique(0, next_global_val1(), positive, unique_data_read())
 }
 
 // Port of erts/emulator/beam/erl_bif_unique.c (bld_unique_integer_term), OTP-29.1.1.
@@ -368,16 +373,5 @@ mod tests {
         erts_set_ref_numbers(&mut expected_magic, 7, 11);
         expected_magic[1] |= REF1_MAGIC_MARKER_BIT;
         assert_eq!(magic, expected_magic);
-    }
-
-    #[test]
-    fn off_scheduler_make_ref_in_array_advances_global_counter() {
-        let mut a = [0; 3];
-        let mut b = [0; 3];
-        erts_make_ref_in_array(&mut a);
-        erts_make_ref_in_array(&mut b);
-        assert_eq!(a[1] & THR_ID_MASK, 0);
-        assert_eq!(b[1] & THR_ID_MASK, 0);
-        assert_ne!(a, b);
     }
 }

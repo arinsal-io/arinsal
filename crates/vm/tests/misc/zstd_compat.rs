@@ -359,7 +359,18 @@ external() ->
     Owner = [attempt(F) || F <- Calls],
     io:format("~w~n", [Owner]).
 
+%% load_nif publishes the stubs in the background: until its two finishers ran, each behind a
+%% code barrier, a call enters through call_nif_early and costs one reduction less, in erl too.
+%% Enabling the internal state logs a warning, which would be part of the output.
+nif_published() ->
+    ok = logger:set_primary_config(level, error),
+    _ = erts_debug:set_internal_state(available_internal_state, true),
+    _ = zstd:context(compress),
+    _ = erts_debug:set_internal_state(wait, thread_progress),
+    _ = erts_debug:set_internal_state(wait, thread_progress).
+
 reductions() ->
+    nif_published(),
     Data = random(1 bsl 20),
     Sizes = [0, 1000, 5000, 20000, 50000, 120000, 200000, 1 bsl 20],
     Deltas = [begin

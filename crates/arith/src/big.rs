@@ -3,7 +3,7 @@
 
 #[allow(unsafe_code)]
 mod raw;
-pub(crate) use raw::sint_to_buf;
+pub use raw::sint_to_buf;
 
 use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, atoms};
 use std::cmp::Ordering;
@@ -392,23 +392,36 @@ pub fn parse_bytes<H: HeapAlloc + ?Sized>(bytes: &[u8], base: usize, heap: &mut 
     from_digits(&digits, negative, heap)
 }
 
-/// Render an integer term in bases 2 through 36.
-// Port of erts/emulator/beam/big.c (write_big), OTP-29.1.1.
-pub fn to_string(term: Term, base: usize) -> Option<String> {
-    raw::to_string(term, base)
-}
+pub use raw::TmpBuf;
 
-/// Build the heap list of an integer's base-`base` characters.
-// Port of erts/emulator/beam/big.c (erts_big_to_list / write_big), OTP-29.1.1.
+/// `erts_big_to_binary_bytes(x, base, buf, buf_sz)`: writes the characters of bignum `x` at the
+/// end of `buf` (`big_integer_estimate(x, base)` bytes) and returns their count.
+// Port of erts/emulator/beam/big.c:3326-3337 (erts_big_to_binary_bytes), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-pub fn to_list<H: HeapAlloc + ?Sized>(term: Term, base: usize, heap: &mut H) -> ArithResult {
-    raw::to_list(term, base, heap)
+pub fn erts_big_to_binary_bytes(term: Term, base: usize, buf: &mut [u8]) -> usize {
+    raw::erts_big_to_binary_bytes(term, base, buf)
 }
 
-/// Build a heap list from ASCII bytes in natural string order.
-// Port of erts/emulator/beam/utils.c (buf_to_intlist), OTP-29.1.1.
+/// `big_integer_estimate(x, base)` of a bignum `x`: its maximum character count in `base`.
+// Port of erts/emulator/beam/big.c:2589-2597 (big_integer_estimate), OTP-29.1.1.
+pub fn big_integer_estimate(term: Term, base: usize) -> usize {
+    raw::big_integer_estimate(term, base)
+}
+
+/// `erts_big_to_list(x, base, &hp)`: conses the characters of bignum `x` at heap address `*hpp`
+/// (`2 * big_integer_estimate(x, base)` words reserved by the caller) and advances it.
+// Port of erts/emulator/beam/big.c:3301-3309 (erts_big_to_list), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+pub fn erts_big_to_list(term: Term, base: usize, hpp: &mut usize) -> Term {
+    raw::erts_big_to_list(term, base, hpp)
+}
+
+/// `buf_to_intlist(&hp, buf, len, tail)`: conses `buf` in front of `tail` at heap address
+/// `*hpp` (`2 * buf.len()` words reserved by the caller) and advances it.
+// Port of erts/emulator/beam/utils.c:3036-3050 (buf_to_intlist), OTP-29.1.1.
 #[inline(always)]
-pub fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -> ArithResult {
-    raw::ascii_to_list(bytes, heap)
+pub fn buf_to_intlist(hpp: &mut usize, buf: &[u8], tail: Term) -> Term {
+    raw::buf_to_intlist(hpp, buf, tail)
 }

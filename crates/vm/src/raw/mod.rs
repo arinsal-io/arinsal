@@ -2,7 +2,6 @@
 //! native code touches addresses it was handed as integers or pointers.
 
 pub(crate) mod beam_common_ffi;
-pub(crate) mod bif_regs;
 pub(crate) mod dirty_shadow;
 pub(crate) mod erl_bits;
 #[cfg(test)]

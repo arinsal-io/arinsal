@@ -110,16 +110,16 @@ impl Clone for ProcPtr {
 impl Copy for ProcPtr {}
 
 impl ProcPtr {
-    /// Convert `Option<ProcPtr>` to `*const ErtsProcessHead` for `esdp->current_process`.
+    /// `Option<ProcPtr>` as the `Process *` of `esdp->current_process` (`NULL` for `None`).
     #[inline(always)]
-    pub(crate) fn into_head_ptr(ptr: Option<Self>) -> *const arinsal_erts_process::ErtsProcessHead {
-        ptr.map_or(std::ptr::null(), |p| p.process.as_ptr().cast())
+    pub(crate) fn into_ptr(ptr: Option<Self>) -> *mut Process {
+        ptr.map_or(std::ptr::null_mut(), |p| p.process.as_ptr())
     }
 
-    /// Reconstruct `Option<ProcPtr>` from `esdp->current_process`.
+    /// `Option<ProcPtr>` from the `Process *` of `esdp->current_process`.
     #[inline(always)]
-    pub(crate) fn from_head_ptr(ptr: *const arinsal_erts_process::ErtsProcessHead) -> Option<Self> {
-        NonNull::new(ptr.cast::<Process>().cast_mut()).map(|process| Self { process })
+    pub(crate) fn from_ptr(ptr: *mut Process) -> Option<Self> {
+        NonNull::new(ptr).map(|process| Self { process })
     }
 
     /// The process struct this pointer names.

@@ -11,7 +11,7 @@
 
 use super::elink::{connection_of_handle, exit_payload_flag, send_on_connection};
 use super::{CtlHeap, local_pid_term};
-use crate::monitor_link::{Monitor, MonitorReference, node_flag, node_type};
+use crate::monitor_link::{Monitor, node_flag, node_type};
 use crate::proc_create::{DistOrigin, ProcessMonitor};
 use crate::{Pid, Signal, plain_event_node};
 use arinsal_term::{Term, global_atoms};
@@ -48,7 +48,7 @@ pub(super) fn incoming_monitor(
     if let Some(pid) = pid {
         let (origin, target): (ProcessMonitor, ProcessMonitor) = Monitor::create(
             node_type::MONITOR_DIST_PROC,
-            MonitorReference::ordinary(reference),
+            reference,
             remote,
             pid.into(),
             name,
@@ -357,14 +357,16 @@ fn watched_remote(target: crate::proc_create::ProcessMonitorRef<'_>) -> Term {
 // Port of erts/emulator/beam/bif.c (erts_internal_monitor_process_2, remote_process),
 // OTP-29.1.1.
 pub(crate) fn create_origin(
-    reference: crate::monitor_link::MonitorReference,
+    reference: Term,
+    add_oflags: u32,
     watcher: Pid,
     (target, name, tag): (Term, Term, Option<Term>),
     dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
 ) -> (ProcessMonitor, Option<ProcessMonitor>) {
-    let (origin, target) = Monitor::create(
+    let (origin, target) = Monitor::create_with_oflags(
         node_type::MONITOR_DIST_PROC,
         reference,
+        add_oflags,
         watcher.into(),
         target,
         name,
@@ -377,12 +379,13 @@ pub(crate) fn create_origin(
 /// [`create_origin`] followed by the `noconnection` DOWN when the target half reached no
 /// connection, for an origin half the caller inserts itself.
 pub(crate) fn create_origin_or_down(
-    reference: crate::monitor_link::MonitorReference,
+    reference: Term,
+    add_oflags: u32,
     watcher: Pid,
     target: (Term, Term, Option<Term>),
     dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
 ) -> ProcessMonitor {
-    let (origin, rejected) = create_origin(reference, watcher, target, dist);
+    let (origin, rejected) = create_origin(reference, add_oflags, watcher, target, dist);
     if let Some(target) = rejected {
         send_monitor_down_noconnection(target);
     }
@@ -506,7 +509,7 @@ pub(crate) fn insert_spawn_child_monitor(
     let dist = origin.dist.clone();
     let (origin, target): (ProcessMonitor, ProcessMonitor) = Monitor::create(
         node_type::MONITOR_DIST_PROC,
-        MonitorReference::ordinary(reference),
+        reference,
         origin.watcher,
         pid.into(),
         Term::NIL,

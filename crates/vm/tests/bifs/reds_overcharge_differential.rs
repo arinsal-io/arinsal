@@ -797,7 +797,7 @@ measure(N, Words, Build, Run, Flags) ->
         {{garbage_collection, GC}} = process_info(self(), garbage_collection),
         Parent ! {{measured, R1 - R0 - Base, proplists:get_value(minor_gcs, GC)}}
     end, [{{min_heap_size, Words}}, {{min_bin_vheap_size, Words}}]),
-    1 = erlang:trace(Pid, true, [{{tracer, Parent}} | Flags]),
+    1 = erlang:trace(Pid, true, [{{tracer, Parent}}, procs | Flags]),
     receive ready -> ok after 60000 -> exit(no_ready) end,
     % `go` must find the process blocked in its receive: a message that is already queued
     % when the receive runs wakes nothing, and the missing schedule-in changes the count.
@@ -832,15 +832,16 @@ drain(Pid, Ref) ->
         {{trace_delivered, Pid, Ref}} -> ok
     end.
 
+% Count the schedule-ins up to the exit event of the process. `trace_delivered` does not
+% bound them: a trace message whose send found the tracer's queue locked waits in the
+% tracee's own trace queue (erl_nif.c, enif_send) until the tracee flushes it, which the
+% `trace_delivered` reply can overtake. The exit event goes through that same queue.
 schedule_ins(Pid, Count) ->
-    Ref = erlang:trace_delivered(Pid),
-    schedule_ins(Pid, Ref, Count).
-
-schedule_ins(Pid, Ref, Count) ->
     receive
-        {{trace, Pid, in, _}} -> schedule_ins(Pid, Ref, Count + 1);
-        {{trace, Pid, _, _}} -> schedule_ins(Pid, Ref, Count);
-        {{trace_delivered, Pid, Ref}} -> Count
+        {{trace, Pid, in, _}} -> schedule_ins(Pid, Count + 1);
+        {{trace, Pid, exit, _}} -> Count;
+        {{trace, Pid, _, _}} -> schedule_ins(Pid, Count)
+    after 60000 -> exit(no_exit_event)
     end.
 "#,
         exports = exports.join(", ")

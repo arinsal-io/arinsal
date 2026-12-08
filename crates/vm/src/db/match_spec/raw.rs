@@ -295,7 +295,7 @@ pub(super) struct MatchPseudoProcessPtr {
     mpsp: NonNull<ErtsMatchPseudoProcess>,
     /// `&esdp->current_process` of the scheduler that got the pseudo process, null off a
     /// scheduler (erts: `esdp == NULL`). Scheduler data is permanent for its thread.
-    current_process: *const std::cell::Cell<*const arinsal_erts_process::ErtsProcessHead>,
+    current_process: *const std::cell::Cell<*mut crate::Process>,
     /// The pseudo process belongs to the thread that got it.
     _thread: std::marker::PhantomData<*mut ()>,
 }
@@ -304,7 +304,7 @@ pub(super) struct MatchPseudoProcessPtr {
 // Port of erts/emulator/beam/erl_db_util.c (db_prog_match), OTP-29.1.1.
 #[derive(Clone, Copy)]
 pub(super) struct Esdp {
-    current_process: *const std::cell::Cell<*const arinsal_erts_process::ErtsProcessHead>,
+    current_process: *const std::cell::Cell<*mut crate::Process>,
 }
 
 impl Esdp {
@@ -314,7 +314,7 @@ impl Esdp {
         // SAFETY: a non-null cell is the `current_process` of the scheduler data of this
         // thread, which is permanent storage and outlives the traversal.
         unsafe { self.current_process.as_ref() }
-            .and_then(|cell| crate::erl_process::ProcPtr::from_head_ptr(cell.get()))
+            .and_then(|cell| crate::erl_process::ProcPtr::from_ptr(cell.get()))
     }
 
     /// `if (esdp) esdp->current_process = process;`
@@ -322,7 +322,7 @@ impl Esdp {
     pub(super) fn set_current_process(self, process: Option<crate::erl_process::ProcPtr>) {
         // SAFETY: see `Esdp::current_process`.
         if let Some(cell) = unsafe { self.current_process.as_ref() } {
-            cell.set(crate::erl_process::ProcPtr::into_head_ptr(process));
+            cell.set(crate::erl_process::ProcPtr::into_ptr(process));
         }
     }
 }

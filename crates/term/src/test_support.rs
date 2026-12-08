@@ -5,6 +5,8 @@ use std::sync::Mutex;
 
 static TEST_DIST_ENTRY: u8 = 0;
 
+arinsal_erts_process::vm_less_scheduler_symbols!();
+
 /// Stand-in for the scheduler timer service of erl_hl_timer.c: callback timers wait on a manual
 /// clock that only [`erts_test_advance_timers`] moves, so tests of delayed work (node table
 /// delayed delete) never depend on wall-clock scheduling.

@@ -549,6 +549,7 @@ pub(super) fn db_put_tree(
     tb: &mut TableGuard<'_>,
     obj: Term,
     key_clash_fail: bool,
+    _consumed_reds_p: &mut isize,
 ) -> Result<bool, EtsError> {
     let tb = tb.write_guard();
     let counters = &tb.common().counters;

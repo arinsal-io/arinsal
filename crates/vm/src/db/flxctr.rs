@@ -67,7 +67,7 @@ struct CtrArray {
 // Port of erts/emulator/beam/erl_flxctr.h (erts_flxctr_get_slot_index), OTP-29.1.1.
 #[inline]
 fn erts_flxctr_get_slot_index() -> usize {
-    arinsal_erts_process::with_head(|esdp| esdp.flxctr_slot_no.get() as usize).unwrap_or(0)
+    crate::erts_get_scheduler_data(|esdp| esdp.flxctr_slot_no.get() as usize).unwrap_or(0)
 }
 
 /// `ErtsFlxCtr` with the extra centralized word reserved by `DbTableCommon`.

@@ -989,7 +989,8 @@ impl<T: SignalHost> OwnedSignal<T> {
         // erts frees a message by `data`: `ERTS_MSG_COMBINED_HFRAG` is an `ERTS_ALC_T_MSG`
         // block, anything else a `MSG_REF` (erl_message.h erts_free_message). A converted
         // signal is either a combined block or a local ALTACT signal allocated as a message.
-        assert!(
+        // erts checks this with ASSERT, in debug builds only.
+        debug_assert!(
             if sigtag::has_hfrag(tag) {
                 words.has_inline_hfrag_at(erts_msg_hfrag(node))
             } else {

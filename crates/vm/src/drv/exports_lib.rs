@@ -753,7 +753,7 @@ export! {
         let Some(now) = mem::deref_mut(now) else {
             return -1;
         };
-        let micros = arinsal_erts_process::erl_time_sup::get_now_micros();
+        let micros = crate::erl_time_sup::get_now_micros();
         *now = [
             (micros / 1_000_000_000_000) as c_ulong,
             (micros / 1_000_000 % 1_000_000) as c_ulong,
@@ -764,17 +764,17 @@ export! {
 
     /// Port of erl_time_sup.c:2388 (erts_napi_monotonic_time).
     fn erl_drv_monotonic_time(unit: c_int) -> i64 {
-        arinsal_erts_process::erl_time_sup::erts_napi_monotonic_time(unit)
+        crate::erl_time_sup::erts_napi_monotonic_time(unit)
     }
 
     /// Port of erl_time_sup.c:2426 (erts_napi_time_offset).
     fn erl_drv_time_offset(unit: c_int) -> i64 {
-        arinsal_erts_process::erl_time_sup::erts_napi_time_offset(unit)
+        crate::erl_time_sup::erts_napi_time_offset(unit)
     }
 
     /// Port of erl_time_sup.c:2461 (erts_napi_convert_time_unit).
     fn erl_drv_convert_time_unit(val: i64, from: c_int, to: c_int) -> i64 {
-        arinsal_erts_process::erl_time_sup::erts_napi_convert_time_unit(val, from, to)
+        crate::erl_time_sup::erts_napi_convert_time_unit(val, from, to)
     }
 
     /// Port of io.c:7373 (driver_dl_open).

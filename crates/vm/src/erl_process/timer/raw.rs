@@ -994,13 +994,12 @@ impl TimerPtr {
         } else {
             size_of::<HlTimer>()
         };
-        let scheduled = crate::erts_schedule_thr_prgr_later_cleanup_op_current(
+        crate::erts_schedule_thr_prgr_later_cleanup_op(
             scheduled_timer_destroy,
             self.as_arg(),
             lop,
             size,
         );
-        assert!(scheduled, "a timer is destroyed on a scheduler thread");
     }
 
     /// Destroys a timer that was never shared or whose scheduler has stopped.

@@ -3,7 +3,8 @@
  * controlled from Erlang. Output commands:
  *   'B' V  set busy, record V        'L' V T  sleep T*10 ms, set busy, record V
  *   'C' V  record V                  'D' V T  sleep T*10 ms, record V
- *   'N'    clear busy                'U'      signal while holding the port lock
+ *   'N'    clear busy                'U' F    hold the port lock until the file F exists,
+ *                                             with "held" and "done" output around it
  * Controls 'B'/'N' set and clear busy. `stop` outputs the recorded values.
  */
 #include <string.h>
@@ -38,6 +39,18 @@ static void record(SchedDrv *d, char *buf, ErlDrvSizeT len)
         d->data[d->len++] = buf[1];
 }
 
+/* The test releases the held callback itself: a fixed sleep would race the caller. */
+static void wait_for_file(const char *name, ErlDrvSizeT len)
+{
+    char path[1024];
+    if (len >= sizeof(path))
+        return;
+    memcpy(path, name, len);
+    path[len] = '\0';
+    while (access(path, F_OK) != 0)
+        usleep(1000);
+}
+
 static void sched_output(ErlDrvData drv_data, char *buf, ErlDrvSizeT len)
 {
     SchedDrv *d = (SchedDrv *)drv_data;
@@ -58,7 +71,7 @@ static void sched_output(ErlDrvData drv_data, char *buf, ErlDrvSizeT len)
         break;
     case 'U':
         driver_output(d->port, "held", 4);
-        usleep(1000000);
+        wait_for_file(buf + 1, len - 1);
         driver_output(d->port, "done", 4);
         return;
     case 'N':

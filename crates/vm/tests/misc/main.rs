@@ -58,6 +58,7 @@ mod raise_stacktrace_differential;
 mod sched_bind;
 mod sched_online;
 mod sched_profile_hang;
+mod select_close_differential;
 mod send_noconnect_differential;
 mod stacktrace_depth_cli;
 mod stage1;

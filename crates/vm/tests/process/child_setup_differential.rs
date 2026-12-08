@@ -16,8 +16,12 @@ sigchld() ->
     ok = os:set_signal(sigchld, handle),
     Pid = os:getpid(),
     [run_kill("/bin/kill", Pid) || _ <- lists:seq(1, 3)],
+    Monitor = monitor(process, Server),
     Server ! {self(), fetch_msgs},
     Messages = receive {Server, Ms} -> Ms after 5000 -> timeout end,
+    %% The reply does not mean the server is gone: its name stays registered until its exit
+    %% unregisters it, which happens before the monitor message is sent.
+    receive {'DOWN', Monitor, process, Server, normal} -> ok end,
     ok = os:set_signal(sigchld, ignore),
     case Original of
         undefined -> ok;

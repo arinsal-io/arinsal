@@ -126,21 +126,21 @@ fn has_new_atom(term: &arinsal_etf::OwnedTerm) -> bool {
 
 #[inline(never)]
 pub extern "C" fn enif_convert_time_unit(n: i64, from: c_int, to: c_int) -> i64 {
-    arinsal_erts_process::erl_time_sup::erts_napi_convert_time_unit(n, from, to)
+    crate::raw::erts_napi_convert_time_unit(n, from, to)
 }
 /// Port of erts/emulator/beam/erl_nif.c (enif_monotonic_time, enif_time_offset,
 /// enif_now_time), OTP-29.1.1: delegates to `erts_napi_*` and `get_now` in `erl_time_sup`.
 #[inline(never)]
 pub extern "C" fn enif_monotonic_time(unit: c_int) -> i64 {
-    arinsal_erts_process::erl_time_sup::erts_napi_monotonic_time(unit)
+    crate::raw::erts_napi_monotonic_time(unit)
 }
 #[inline(never)]
 pub extern "C" fn enif_time_offset(unit: c_int) -> i64 {
-    arinsal_erts_process::erl_time_sup::erts_napi_time_offset(unit)
+    crate::raw::erts_napi_time_offset(unit)
 }
 #[inline(never)]
 pub extern "C" fn enif_now_time(e: *mut ErlNifEnv) -> Term {
-    let micros = arinsal_erts_process::erl_time_sup::get_now_micros();
+    let micros = crate::raw::get_now_micros();
     let parts = [
         Term::small(micros / 1_000_000_000_000).unwrap(),
         Term::small((micros / 1_000_000) % 1_000_000).unwrap(),
@@ -151,7 +151,7 @@ pub extern "C" fn enif_now_time(e: *mut ErlNifEnv) -> Term {
 // Port of erts/emulator/beam/erl_nif.c (enif_cpu_time), OTP-29.1.1.
 #[inline(never)]
 pub extern "C" fn enif_cpu_time(e: *mut ErlNifEnv) -> Term {
-    let (mega, sec, micro) = arinsal_erts_process::erl_time_sup::erts_get_now_cpu();
+    let (mega, sec, micro) = crate::raw::erts_get_now_cpu();
     let parts = [mega, sec, micro].map(Term::make_small);
     terms::enif_make_tuple_from_array(e, parts.as_ptr(), 3)
 }

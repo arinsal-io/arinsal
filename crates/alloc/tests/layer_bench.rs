@@ -2,6 +2,9 @@
 //! built without its test-only counters: `cargo test --release -p arinsal_alloc --test layer_bench
 //! -- --ignored --nocapture`.
 
+// This binary links without the VM.
+arinsal_erts_process::vm_less_scheduler_symbols!();
+
 use arinsal_alloc::alloc_util::{AllocUtil, AllocUtilOptions, Strategy};
 use arinsal_alloc::instances::ThreadSpecificAllocators;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};

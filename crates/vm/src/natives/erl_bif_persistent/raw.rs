@@ -150,17 +150,16 @@ pub(super) fn table_updater(data: *mut ()) {
     // SAFETY: the updater holds permission into this thread-progress callback.
     let delete = unsafe { global_store().table_updater(data) };
     if let Some((data, later_op, bytes)) = delete {
-        let scheduled = if let Some(bytes) = bytes {
-            crate::erts_schedule_thr_prgr_later_cleanup_op_current(
+        if let Some(bytes) = bytes {
+            crate::erts_schedule_thr_prgr_later_cleanup_op(
                 scheduled_deleter,
                 data,
                 later_op,
                 bytes,
-            )
+            );
         } else {
-            crate::erts_schedule_thr_prgr_later_op_current(scheduled_deleter, data, later_op)
-        };
-        assert!(scheduled, "persistent-term delete op runs on a scheduler");
+            crate::erts_schedule_thr_prgr_later_op(scheduled_deleter, data, later_op);
+        }
     }
 }
 

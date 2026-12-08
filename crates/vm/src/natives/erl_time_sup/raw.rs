@@ -2,11 +2,11 @@
 //!
 //! Port of erts/emulator/beam/erl_time_sup.c and erts/emulator/sys/unix/sys_time.c, OTP-29.1.1.
 
+use crate::ErtsSchedulerData;
 use crate::Pid;
+use crate::erl_time_sup::{ErtsMonotonicTime, lock_get_time_mtx};
 use crate::proc_create::{ProcessMonitor, TargetMonitorList};
 use arinsal_alloc::ethread::ErtsMtx;
-use arinsal_erts_process::ErtsSchedulerData;
-use arinsal_erts_process::erl_time_sup::{ErtsMonotonicTime, lock_get_time_mtx};
 use arinsal_term::Term;
 use libc::{time_t, tm};
 use std::cell::UnsafeCell;
@@ -152,9 +152,7 @@ pub(super) fn resolve_callback_esdp<'a>(vesdp: *mut ()) -> Option<&'a ErtsSchedu
         // SAFETY: non-null `vesdp` is scheduler 1's live static `ErtsSchedulerData`.
         return Some(unsafe { &*vesdp.cast::<ErtsSchedulerData>() });
     }
-    let ptr = arinsal_erts_process::raw::sched_data_key::data();
-    // SAFETY: non-null scheduler TSD points to the current scheduler's live `ErtsSchedulerData`.
-    (!ptr.is_null()).then(|| unsafe { &*ptr })
+    crate::erl_process::sched_data_key::erts_get_scheduler_data_ref()
 }
 
 // Port of erts/emulator/beam/erl_time_sup.c (runtime_prev, init_time), OTP-29.1.1.

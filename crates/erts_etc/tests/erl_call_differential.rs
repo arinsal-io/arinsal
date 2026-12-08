@@ -326,6 +326,42 @@ fn cargs<'a>(args: &'a [&'a str]) -> Vec<&'a OsStr> {
     args.iter().map(OsStr::new).collect()
 }
 
+/// `args` with the client node name `<label>_<client>`.
+///
+/// A node drops a client's connection some time after the client has exited. Until then it
+/// answers a new connection under the same name with status `alive`, which `erl_interface`
+/// (`ei_connect.c`, `recv_status`) rejects, so back-to-back calls must not share a name.
+fn named_client(label: &str, client: &str, args: &[&str]) -> Vec<OsString> {
+    let name = format!("{label}_{client}");
+    ["-h", name.as_str()]
+        .iter()
+        .chain(args)
+        .map(OsString::from)
+        .collect()
+}
+
+fn run_named(
+    executable: &Path,
+    label: &str,
+    client: &str,
+    args: &[&str],
+    input: &[u8],
+    epmd: &LoopbackEpmd,
+) -> Output {
+    let args = named_client(label, client, args);
+    let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    run(executable, &args, input, epmd)
+}
+
+fn assert_same_call(label: &str, args: &[&str], input: &[u8], epmd: &LoopbackEpmd) {
+    let arinsal = Path::new(env!("CARGO_BIN_EXE_arinsal_erl_call"));
+    assert_same(
+        label,
+        run_named(&reference_erl_call(), label, "otp", args, input, epmd),
+        run_named(arinsal, label, "arinsal", args, input, epmd),
+    );
+}
+
 #[test]
 fn erl_call_rpc_arguments_stdout_and_connection_failures_match_otp() {
     let temp = TempDir::new();
@@ -334,6 +370,27 @@ fn erl_call_rpc_arguments_stdout_and_connection_failures_match_otp() {
     let reference = reference_erl_call();
     let arinsal = Path::new(env!("CARGO_BIN_EXE_arinsal_erl_call"));
     let node_args = ["-sname", node.name.as_str(), "-c", "erl_call_test_cookie"];
+
+    // The default client name, which both use: each gets a node that has never seen it.
+    let [reference_default, arinsal_default] = [
+        (reference.as_path(), "default_otp"),
+        (arinsal, "default_arinsal"),
+    ]
+    .map(|(executable, suffix)| {
+        let mut node = ReferenceNode::start(&epmd, &temp.0, suffix);
+        let invocation = [
+            "-sname",
+            node.name.as_str(),
+            "-c",
+            "erl_call_test_cookie",
+            "-a",
+            "erlang nodes [hidden]",
+        ];
+        let output = run(executable, &cargs(&invocation), b"", &epmd);
+        node.halt();
+        output
+    });
+    assert_same("default_client_name", reference_default, arinsal_default);
 
     for (label, name_option) in [
         ("short_name", "-sname"),
@@ -348,29 +405,12 @@ fn erl_call_rpc_arguments_stdout_and_connection_failures_match_otp() {
             "-a",
             "erlang node []",
         ];
-        assert_same(
-            label,
-            run(&reference, &cargs(&invocation), b"", &epmd),
-            run(arinsal, &cargs(&invocation), b"", &epmd),
-        );
+        assert_same_call(label, &invocation, b"", &epmd);
     }
 
-    let hidden = [
-        "-h",
-        "erl_call_hidden_client",
-        "-sname",
-        node.name.as_str(),
-        "-c",
-        "erl_call_test_cookie",
-        "-v",
-        "-a",
-        "erlang node []",
-    ];
-    assert_same(
-        "hidden_name_verbose",
-        run(&reference, &cargs(&hidden), b"", &epmd),
-        run(arinsal, &cargs(&hidden), b"", &epmd),
-    );
+    let mut verbose = node_args.to_vec();
+    verbose.extend(["-v", "-a", "erlang node []"]);
+    assert_same_call("hidden_name_verbose", &verbose, b"", &epmd);
 
     let dynamic_name = [
         "-R",
@@ -389,81 +429,32 @@ fn erl_call_rpc_arguments_stdout_and_connection_failures_match_otp() {
 
     let mut apply = node_args.to_vec();
     apply.extend(["-a", "erlang length [[a,b,c]]"]);
-    assert_same(
-        "apply",
-        run(&reference, &cargs(&apply), b"", &epmd),
-        run(arinsal, &cargs(&apply), b"", &epmd),
-    );
+    assert_same_call("apply", &apply, b"", &epmd);
 
     let mut eval = node_args.to_vec();
     eval.push("-e");
-    assert_same(
-        "eval",
-        run(
-            &reference,
-            &cargs(&eval),
-            b"io:format(\"eval-output~n\"), 42.",
-            &epmd,
-        ),
-        run(
-            arinsal,
-            &cargs(&eval),
-            b"io:format(\"eval-output~n\"), 42.",
-            &epmd,
-        ),
-    );
+    assert_same_call("eval", &eval, b"io:format(\"eval-output~n\"), 42.", &epmd);
 
     let mut timed_eval = node_args.to_vec();
     timed_eval.extend(["-timeout", "1", "-e"]);
-    assert_same(
-        "timeout",
-        run(
-            &reference,
-            &cargs(&timed_eval),
-            b"timer:sleep(2000), 42.",
-            &epmd,
-        ),
-        run(
-            arinsal,
-            &cargs(&timed_eval),
-            b"timer:sleep(2000), 42.",
-            &epmd,
-        ),
-    );
+    assert_same_call("timeout", &timed_eval, b"timer:sleep(2000), 42.", &epmd);
 
     let mut module = node_args.to_vec();
     module.push("-m");
-    assert_same(
+    assert_same_call(
         "module",
-        run(
-            &reference,
-            &cargs(&module),
-            b"-module(erl_call_fixture).\n-export([value/0]).\nvalue() -> 29.\n",
-            &epmd,
-        ),
-        run(
-            arinsal,
-            &cargs(&module),
-            b"-module(erl_call_fixture).\n-export([value/0]).\nvalue() -> 29.\n",
-            &epmd,
-        ),
+        &module,
+        b"-module(erl_call_fixture).\n-export([value/0]).\nvalue() -> 29.\n",
+        &epmd,
     );
 
     let mut no_result = node_args.to_vec();
     no_result.extend(["-no_result_term", "-a", "erlang length [[a,b,c]]"]);
-    assert_same(
-        "no_result_term",
-        run(&reference, &cargs(&no_result), b"", &epmd),
-        run(arinsal, &cargs(&no_result), b"", &epmd),
-    );
+    assert_same_call("no_result_term", &no_result, b"", &epmd);
 
     let mut fetch_stdout = node_args.to_vec();
     fetch_stdout.extend(["-fetch_stdout", "-a", "io format [\"fetch-output~n\"]"]);
-    assert_same(
-        "fetch_stdout",
-        run(&reference, &cargs(&fetch_stdout), b"", &epmd),
-        run(arinsal, &cargs(&fetch_stdout), b"", &epmd),
-    );
+    assert_same_call("fetch_stdout", &fetch_stdout, b"", &epmd);
 
     let address_value = format!("127.0.0.1:{}", node.port);
     let address = [
@@ -474,11 +465,7 @@ fn erl_call_rpc_arguments_stdout_and_connection_failures_match_otp() {
         "-a",
         "erlang node []",
     ];
-    assert_same(
-        "address",
-        run(&reference, &cargs(&address), b"", &epmd),
-        run(arinsal, &cargs(&address), b"", &epmd),
-    );
+    assert_same_call("address", &address, b"", &epmd);
     let bad_node = [
         "-sname",
         "erl_call_absent_991",
@@ -487,18 +474,10 @@ fn erl_call_rpc_arguments_stdout_and_connection_failures_match_otp() {
         "-a",
         "erlang node []",
     ];
-    assert_same(
-        "bad_node",
-        run(&reference, &cargs(&bad_node), b"", &epmd),
-        run(arinsal, &cargs(&bad_node), b"", &epmd),
-    );
+    assert_same_call("bad_node", &bad_node, b"", &epmd);
     let mut bad_cookie = node_args.to_vec();
     bad_cookie.extend(["-c", "erl_call_bad_cookie", "-a", "erlang node []"]);
-    assert_same(
-        "bad_cookie",
-        run(&reference, &cargs(&bad_cookie), b"", &epmd),
-        run(arinsal, &cargs(&bad_cookie), b"", &epmd),
-    );
+    assert_same_call("bad_cookie", &bad_cookie, b"", &epmd);
 
     node.halt();
 }
@@ -527,6 +506,8 @@ fn erl_call_start_and_halt_match_otp() {
     };
 
     let start_reference = [
+        OsStr::new("-h"),
+        OsStr::new("start_otp"),
         OsStr::new("-sname"),
         OsStr::new(&node_name),
         OsStr::new("-c"),
@@ -540,6 +521,8 @@ fn erl_call_start_and_halt_match_otp() {
         OsStr::new("erlang node []"),
     ];
     let start_arinsal = [
+        OsStr::new("-h"),
+        OsStr::new("start_arinsal"),
         OsStr::new("-sname"),
         OsStr::new(&node_name),
         OsStr::new("-c"),
@@ -560,6 +543,8 @@ fn erl_call_start_and_halt_match_otp() {
         Some(&reference_home),
     );
     let reference_halt = [
+        OsStr::new("-h"),
+        OsStr::new("halt_otp"),
         OsStr::new("-sname"),
         OsStr::new(&node_name),
         OsStr::new("-c"),
@@ -575,6 +560,8 @@ fn erl_call_start_and_halt_match_otp() {
             .is_file()
     );
     let arinsal_halt = [
+        OsStr::new("-h"),
+        OsStr::new("halt_arinsal"),
         OsStr::new("-sname"),
         OsStr::new(&node_name),
         OsStr::new("-c"),

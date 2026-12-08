@@ -288,7 +288,7 @@ impl ErtsRunQueue {
             }
         };
         drop(runq_lock);
-        let now = arinsal_erts_process::erl_time_sup::erts_os_monotonic_time() as u64;
+        let now = crate::erl_time_sup::erts_os_monotonic_time() as u64;
         let worktime = calc_sched_worktime(is_working, now, last, interval, old_worktime);
         ((worktime * 1_000_000) / interval) as i32
     }

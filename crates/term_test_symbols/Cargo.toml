@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 arinsal_term.workspace = true
+arinsal_erts_process = { path = "../erts_process" }

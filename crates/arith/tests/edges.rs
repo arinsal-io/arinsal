@@ -47,7 +47,10 @@ fn process_heap_halloc_uses_fragment_fallback() {
         Some(std::cmp::Ordering::Equal)
     );
 
-    let digits = arith::integer_to_list(small(12345), small(10), &mut heap).unwrap();
+    let mut buf = [std::mem::MaybeUninit::uninit(); 128];
+    let text = arith::big::sint_to_buf(12345, 10, &mut buf);
+    let mut hp = arinsal_term::HeapAlloc::alloc_halloc(&mut heap, 2 * text.len()) as usize;
+    let digits = arith::big::buf_to_intlist(&mut hp, text, Term::NIL);
     let parsed = arith::list_to_integer(digits, small(10), &mut heap).unwrap();
     assert_eq!(parsed.as_small(), Some(12345));
 }

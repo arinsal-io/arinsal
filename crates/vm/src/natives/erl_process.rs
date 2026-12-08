@@ -13,7 +13,6 @@
 use crate::erl_init::{BIN_VH_MIN_SIZE, ERTS_MAX_GEN_GCS, H_MIN_SIZE};
 use crate::erl_process::{ERTS_DEFAULT_SPO_FLAGS, SPO_ASYNC_DIST, SPO_OFF_HEAP_MSGQ};
 use crate::natives::bif::{bif_badarg, erts_bif_prep_error};
-use crate::proc_create::AliasMode;
 use crate::process::{MaxHeap, Message};
 use crate::{Pid, Priority};
 use crate::{Process, VmError};
@@ -64,8 +63,8 @@ pub(crate) struct ErlSpawnOpts {
 pub(crate) struct SpawnMonitor {
     /// The tag on the caller's heap; `erts_monitor_create` copies it.
     pub tag: Option<Term>,
-    pub alias: Option<AliasMode>,
-    pub priority: bool,
+    /// `so->monitor_oflags`: the `erts_monitor_opts` flags the origin half gets.
+    pub oflags: u32,
 }
 
 /// `so->error_code` of a failed `erl_create_process`.
@@ -161,8 +160,7 @@ pub(crate) fn erts_parse_spawn_opts(
         } else if arg == Term::atom(atoms::MONITOR) {
             sop.monitor = Some(SpawnMonitor {
                 tag: None,
-                alias: None,
-                priority: false,
+                oflags: 0,
             });
         } else if let Some((key, val)) = crate::natives::proc::tuple2(arg) {
             if !parse_tuple_option(sop, key, val, tag.as_deref_mut(), message_opt) {
@@ -281,13 +279,12 @@ fn parse_tuple_option(
         sop.link_priority = priority;
         sop.link = true;
     } else if arg == atom(atoms::MONITOR) {
-        let Some((tag, alias, priority)) = crate::signals::spawn_monitor_options(val) else {
+        let Some((oflags, tag)) = crate::natives::bif::erts_monitor_opts(val) else {
             return false;
         };
         sop.monitor = Some(SpawnMonitor {
-            tag,
-            alias,
-            priority,
+            tag: crate::signals::monitor_tag(tag),
+            oflags,
         });
     } else {
         return false;
@@ -316,9 +313,10 @@ pub(crate) fn erl_create_process(
     so: &mut ErlSpawnOpts,
 ) -> Result<Term, CreateError> {
     let parent_pid = p.process().self_pid().ok_or(CreateError::SystemLimit)?;
-    let alias = so.monitor.as_ref().and_then(|monitor| monitor.alias);
     // The reference is made before the arguments are checked, as erts does.
-    let spawn_ref = if alias.is_some() {
+    let spawn_ref = if so.monitor.as_ref().is_some_and(|monitor| {
+        monitor.oflags & crate::monitor_link::node_flag::STATE_ALIAS_MASK != 0
+    }) {
         crate::natives::erl_bif_unique::erts_make_pid_ref(p)
     } else if so.monitor.is_some() || so.r#async || crate::seq_trace::has_token(p.process()) {
         crate::natives::erl_bif_unique::erts_make_ref(p)
@@ -641,12 +639,10 @@ fn create_child(
         if let Some(monitor) = so.monitor.as_ref() {
             // Port of erts/emulator/beam/erl_process.c:12932-12942 (erl_create_process):
             // the child has a pid and remains locked while both monitor halves are installed.
-            let (origin, target) = crate::proc_create::ProcessMonitor::create(
+            let (origin, target) = crate::proc_create::ProcessMonitor::create_with_oflags(
                 crate::monitor_link::node_type::MONITOR_PROC,
-                crate::natives::bif::prio_ml(
-                    crate::proc_create::monitor_reference(spawn_ref, monitor.alias, false),
-                    monitor.priority,
-                ),
+                spawn_ref,
+                monitor.oflags,
                 parent_pid.into(),
                 child_pid.into(),
                 arinsal_term::Term::NIL,
@@ -655,7 +651,7 @@ fn create_child(
             p.monitors_mut().insert(origin);
             child.lt_monitors_mut().insert(target);
             // erl_process.c:12942 (erl_create_process): ERTS_ML_FLG_PRIO_ML.
-            if monitor.priority {
+            if monitor.oflags & crate::monitor_link::node_flag::PRIO_ML != 0 {
                 p.prio_item_added(crate::receive::PrioItemType::Monitor);
             }
         }

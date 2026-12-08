@@ -44,6 +44,7 @@ mod process_max_heap_differential;
 mod process_receive_timeout_differential;
 mod process_send_request_differential;
 mod process_spawn_bif_differential;
+mod process_status_differential;
 mod process_timer_accuracy_differential;
 mod processes_churn;
 mod receive_reductions_differential;

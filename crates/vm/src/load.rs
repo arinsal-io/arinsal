@@ -146,8 +146,8 @@ impl Vm {
         crate::code_ix::erts_code_ix_init();
         // Port of erts/emulator/beam/external.c (erts_late_init_external), OTP-29.1.1.
         arinsal_external::erts_late_init_external(
-            arinsal_erts_process::erl_time_sup::erts_get_time_offset(),
-            arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None) as u32,
+            crate::erl_time_sup::erts_get_time_offset(),
+            crate::erl_time_sup::erts_get_monotonic_time_opt(None) as u32,
         );
         crate::erl_init::erts_set_root_dir(otp_root);
         Self {}

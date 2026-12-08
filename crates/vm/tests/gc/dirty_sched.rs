@@ -70,6 +70,12 @@ run(5) ->
     Online = erlang:system_info(dirty_cpu_schedulers_online),
     % erts applies the change asynchronously, so system_info may still show the old count.
     Prev = erlang:system_flag(dirty_cpu_schedulers_online, 1),
+    % Until every newly offline scheduler has left the sleeper list, one of them can take
+    % the wakeup of a new dirty job and suspend, and the job never runs (erts too:
+    % erl_process.c wake_dirty_scheduler). A multi-scheduling block returns only when all
+    % dirty schedulers are suspended.
+    blocked = erlang:system_flag(multi_scheduling, block),
+    enabled = erlang:system_flag(multi_scheduling, unblock),
     Type = erts_debug:dirty_cpu(scheduler, type),
     Bad = err(fun() -> erlang:system_flag(dirty_cpu_schedulers_online, 0) end),
     Back = erlang:system_flag(dirty_cpu_schedulers_online, Online),

@@ -1491,11 +1491,12 @@ pub(crate) struct HeldLock<const BIT: ErtsProcLocks> {
 /// MAIN held past its guard.
 pub(crate) type HeldMainLock = HeldLock<{ crate::process_lock::ERTS_PROC_LOCK_MAIN }>;
 
-/// `esdp->current_process` of a normal scheduler with the main lock its slice keeps: the `p`
-/// a C call of `erts_schedule` passes (the generated process_main carries only the
-/// `Process *` from one call to the next). Asserts that `p` is that process.
-// Port of erts/emulator/beam/erl_process.c:9667 (erts_schedule: `ASSERT(esdp->current_process
-// == p)` with ERTS_PROC_LOCK_MAIN held), OTP-29.1.1.
+/// `esdp->current_process` of a normal scheduler, or `esdp->free_process` when it finished or
+/// yielded its exit, with the main lock its slice keeps: the `p` a C call of `erts_schedule`
+/// passes (the generated process_main carries only the `Process *` from one call to the
+/// next). Asserts that `p` is that process.
+// Port of erts/emulator/beam/erl_process.c:9673 (erts_schedule: `ASSERT(esdp->current_process
+// == p || esdp->free_process == p)` with ERTS_PROC_LOCK_MAIN held), OTP-29.1.1.
 pub(crate) fn current_process_held(
     esdp: &crate::ErtsSchedulerData,
     p: *mut crate::Process,
@@ -1503,10 +1504,11 @@ pub(crate) fn current_process_held(
     debug_assert!(esdp.worker.is_some(), "erts_schedule: a normal scheduler");
     let current = esdp
         .current_process()
-        .expect("erts_schedule: p is esdp->current_process");
+        .or_else(|| esdp.free_process())
+        .expect("erts_schedule: p is esdp->current_process or esdp->free_process");
     debug_assert!(
         std::ptr::eq(current.task_ptr(), p),
-        "erts_schedule: p is esdp->current_process"
+        "erts_schedule: p is esdp->current_process or esdp->free_process"
     );
     // `esdp` is the scheduler data of the calling thread (a reference to it cannot leave the
     // thread: it is not `Sync`). On a normal scheduler `current_process` is set just before the

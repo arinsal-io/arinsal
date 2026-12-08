@@ -10,7 +10,7 @@ use std::sync::Mutex;
 /// `ErtsSysTimeInfo` returned by `sys_init_time` for monotonic and system clocks.
 // Port of erts/emulator/beam/sys.h (`ErtsSysTimeInfo`), OTP-29.1.1.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ErtsSysTimeInfo {
+pub struct ErtsSysTimeInfo {
     pub func: &'static str,
     pub clock_id: Option<&'static str>,
     pub locked_use: bool,
@@ -22,7 +22,7 @@ pub(crate) struct ErtsSysTimeInfo {
 /// `ErtsSysInitTimeResult` populated by `sys_init_time`.
 // Port of erts/emulator/beam/sys.h (`ErtsSysInitTimeResult`), OTP-29.1.1.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ErtsSysInitTimeResult {
+pub struct ErtsSysInitTimeResult {
     pub have_os_monotonic_time: bool,
     pub have_corrected_os_monotonic_time: bool,
     pub os_monotonic_time_unit: i64,
@@ -248,7 +248,7 @@ fn component(value: Option<&[u8]>) -> u32 {
 // Port of erts/lib_src/common/ethr_aux.c (`ethr_runtime__.conf` after `x86_init`), OTP-29.1.1.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
-pub(crate) struct EthrX86Conf {
+pub struct EthrX86Conf {
     pub have_sse2: bool,
     pub have_dw_cmpxchg: bool,
     pub have_constant_tsc: bool,
@@ -291,7 +291,7 @@ fn x86_init() -> EthrX86Conf {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn ethr_x86_conf() -> EthrX86Conf {
+pub fn ethr_x86_conf() -> EthrX86Conf {
     static CONF: std::sync::OnceLock<EthrX86Conf> = std::sync::OnceLock::new();
     *CONF.get_or_init(x86_init)
 }
@@ -331,7 +331,7 @@ fn calculate_perf_counter_unit() -> i64 {
 
 /// Initialize `erts_sys_time_data__` and report platform clock capabilities to `erl_time_sup`.
 // Port of erts/emulator/sys/unix/sys_time.c (sys_init_time, init_perf_counter), OTP-29.1.1.
-pub(crate) fn sys_init_time() -> ErtsSysInitTimeResult {
+pub fn sys_init_time() -> ErtsSysInitTimeResult {
     let monotonic_resolution = posix_clock_getres(MONOTONIC_CLOCK_ID);
     let wall_resolution = posix_clock_getres(WALL_CLOCK_ID);
 
@@ -433,7 +433,7 @@ pub(crate) fn sys_init_time() -> ErtsSysInitTimeResult {
 
 /// Late OS time initialization after scheduling is initialized.
 // Port of erts/emulator/sys/unix/sys_time.c:434 (erts_late_sys_init_time), OTP-29.1.1.
-pub(crate) fn erts_late_sys_init_time() {
+pub fn erts_late_sys_init_time() {
     // Only `OS_MONOTONIC_TIME_USING_TIMES` needs late extender initialization.
 }
 
@@ -441,7 +441,7 @@ pub(crate) fn erts_late_sys_init_time() {
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (erts_os_monotonic_time) and
 // erts/emulator/sys/unix/sys_time.c, OTP-29.1.1.
 #[inline]
-pub(crate) fn erts_os_monotonic_time() -> i64 {
+pub fn erts_os_monotonic_time() -> i64 {
     #[cfg(target_os = "linux")]
     // SAFETY: `erts_sys_time_data__` is statically initialized and only written during boot.
     unsafe {
@@ -457,7 +457,7 @@ pub(crate) fn erts_os_monotonic_time() -> i64 {
 /// Read the OS system wall clock in native nanosecond units (`erts_os_system_time`).
 // Port of erts/emulator/sys/unix/sys_time.c (erts_os_system_time), OTP-29.1.1.
 #[inline]
-pub(crate) fn erts_os_system_time() -> i64 {
+pub fn erts_os_system_time() -> i64 {
     posix_clock_gettime(WALL_CLOCK_ID)
 }
 
@@ -465,7 +465,7 @@ pub(crate) fn erts_os_system_time() -> i64 {
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (erts_os_times) and
 // erts/emulator/sys/unix/sys_time.c, OTP-29.1.1.
 #[inline]
-pub(crate) fn erts_os_times() -> (i64, i64) {
+pub fn erts_os_times() -> (i64, i64) {
     #[cfg(target_os = "linux")]
     // SAFETY: `erts_sys_time_data__` is statically initialized and only written during boot.
     unsafe {
@@ -484,7 +484,7 @@ pub(crate) fn erts_os_times() -> (i64, i64) {
 /// Read the configured `erts_sys_perf_counter` callback.
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (erts_sys_perf_counter), OTP-29.1.1.
 #[inline]
-pub(crate) fn perf_counter() -> u64 {
+pub fn perf_counter() -> u64 {
     // SAFETY: the table is initialized before worker threads start and remains immutable after.
     unsafe {
         let data = core::ptr::addr_of!(erts_sys_time_data__).cast::<ErtsSysTimeReadOnlyData>();
@@ -494,7 +494,7 @@ pub(crate) fn perf_counter() -> u64 {
 
 /// Return the configured `erts_sys_perf_counter_unit` value.
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (erts_sys_perf_counter_unit), OTP-29.1.1.
-pub(crate) fn perf_counter_unit() -> u64 {
+pub fn perf_counter_unit() -> u64 {
     // SAFETY: the table is initialized before worker threads start and remains immutable after.
     unsafe {
         let data = core::ptr::addr_of!(erts_sys_time_data__).cast::<ErtsSysTimeReadOnlyData>();
@@ -505,7 +505,7 @@ pub(crate) fn perf_counter_unit() -> u64 {
 /// Read the configured `erts_sys_time_data__.r.o.perf_counter` callback, whose address x86
 /// BeamAsm's `i_perf_counter` embeds.
 // Port of erts/emulator/beam/jit/x86/instr_common.cpp (emit_i_perf_counter), OTP-29.1.1.
-pub(crate) fn perf_counter_callback() -> extern "C" fn() -> i64 {
+pub fn perf_counter_callback() -> extern "C" fn() -> i64 {
     // SAFETY: the table is initialized before worker threads start and remains immutable after.
     unsafe {
         let data = core::ptr::addr_of!(erts_sys_time_data__).cast::<ErtsSysTimeReadOnlyData>();

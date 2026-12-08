@@ -3,11 +3,6 @@
 //! Port of `erts_sys_perf_counter` and `erts_sys_perf_counter_unit` from
 //! `erts/emulator/sys/unix/erl_unix_sys.h` and `erts/emulator/sys/unix/sys_time.c` (OTP-29.1.1).
 
-/// Initialize the process-wide system time table before the VM starts worker threads.
-pub fn initialize() {
-    crate::erl_time_sup::erts_init_sys_time_sup();
-}
-
 /// Read the selected ERTS performance counter in its native unit.
 #[inline]
 pub extern "C" fn erts_sys_perf_counter() -> u64 {

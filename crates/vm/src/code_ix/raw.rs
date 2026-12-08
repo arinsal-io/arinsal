@@ -396,15 +396,11 @@ pub(crate) fn magic_payload<T: arinsal_term::MagicPayload>(bin: &arinsal_term::M
 /// Port of erts/emulator/beam/code_ix.c:531 (`schedule_code_barrier_later_op`), OTP-29.1.1.
 fn schedule_code_barrier_later_op(barrier: &super::ErtsCodeBarrier) {
     let (func, data, lop, size) = barrier_enqueue_args(barrier);
-    let scheduled = if size == 0 {
-        crate::erts_schedule_thr_prgr_later_op_current(func, data, lop)
+    if size == 0 {
+        crate::erts_schedule_thr_prgr_later_op(func, data, lop);
     } else {
-        crate::erts_schedule_thr_prgr_later_cleanup_op_current(func, data, lop, size)
-    };
-    debug_assert!(
-        scheduled,
-        "issue_instruction_barrier runs on a normal scheduler (erts enqueue_later_op)"
-    );
+        crate::erts_schedule_thr_prgr_later_cleanup_op(func, data, lop, size);
+    }
 }
 
 /// Port of erts/emulator/beam/code_ix.c:547 (`issue_instruction_barrier`), OTP-29.1.1.
@@ -490,14 +486,10 @@ static mut GLOBAL_CODE_BARRIER_LOP: ErtsThrPrgrLaterOp = ErtsThrPrgrLaterOp::new
 fn decrement_blocking_code_barriers(_ignored: *mut ()) {
     if crate::outstanding_blocking_code_barriers().fetch_sub(1, Ordering::Relaxed) - 1 > 0 {
         crate::outstanding_blocking_code_barriers().store(1, Ordering::Relaxed);
-        let scheduled = crate::erts_schedule_thr_prgr_later_op_current(
+        crate::erts_schedule_thr_prgr_later_op(
             decrement_blocking_code_barriers,
             std::ptr::null_mut(),
             &raw mut GLOBAL_CODE_BARRIER_LOP,
-        );
-        debug_assert!(
-            scheduled,
-            "decrement_blocking_code_barriers runs on a normal scheduler"
         );
     }
 }
@@ -506,14 +498,10 @@ fn decrement_blocking_code_barriers(_ignored: *mut ()) {
 fn schedule_blocking_code_barriers(_ignored: *mut ()) {
     crate::erts_thr_instruction_barrier();
     if crate::outstanding_blocking_code_barriers().fetch_add(1, Ordering::Relaxed) + 1 == 1 {
-        let scheduled = crate::erts_schedule_thr_prgr_later_op_current(
+        crate::erts_schedule_thr_prgr_later_op(
             decrement_blocking_code_barriers,
             std::ptr::null_mut(),
             &raw mut GLOBAL_CODE_BARRIER_LOP,
-        );
-        debug_assert!(
-            scheduled,
-            "schedule_blocking_code_barriers runs with thread progress blocked on a scheduler"
         );
     }
 }

@@ -165,7 +165,7 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
                 new_opts = list;
                 rebuild_opts = nopts - rm_opts + usize::from(add_monitor) + usize::from(add_link);
             } else if key == Term::atom(atoms::MONITOR) {
-                let Some((oflags, mtag)) = crate::signals::monitor_opts_flags(value) else {
+                let Some((oflags, mtag)) = crate::natives::bif::erts_monitor_opts(value) else {
                     if !is_spawn_request {
                         return Term::atom(atoms::BADARG);
                     }
@@ -434,7 +434,7 @@ extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 // erts_internal_dist_spawn_request_4, ERTS_DSIG_SEND_TOO_LRG), OTP-29.1.1.
 fn delete_pending_spawn_monitor(p: &mut crate::CP<'_>, reference: Term) {
     if let Some(origin) = p.monitors_mut().remove(reference) {
-        if origin.view().prio_ml() {
+        if origin.view().flags() & node_flag::PRIO_ML != 0 {
             {
                 let (heap, _, psd) = p.rootset_mut();
                 Process::prio_item_deleted(

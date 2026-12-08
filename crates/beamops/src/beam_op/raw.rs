@@ -80,7 +80,8 @@ impl BeamOpAllocator {
         self.beamop_blocks = block;
     }
 
-    /// `beamopallocator_new_op`: pops from the free list without re-zeroing `def_args`.
+    /// `beamopallocator_new_op`: pops from the free list without re-zeroing `def_args`, with
+    /// `a = def_args`.
     // Port of erts/emulator/beam/beam_file.h:360-375 (beamopallocator_new_op), OTP-29.1.1.
     #[inline(always)]
     pub(crate) fn new_op(&mut self) -> OpId {
@@ -88,9 +89,11 @@ impl BeamOpAllocator {
             self.expand();
         }
         let id = self.free.expect("expand fills the free list");
-        let op = self.op(id);
-        debug_assert!(op.uses_def_args());
-        self.free = op.next;
+        let op = self.op_mut(id);
+        let next = op.next;
+        // `a` is the operation's own `def_args`, which stays put with the block.
+        op.a = (&raw mut op.def_args).cast();
+        self.free = next;
         id
     }
 
@@ -166,37 +169,50 @@ impl Drop for BeamOpAllocator {
 }
 
 impl BeamOp {
+    /// `op->a == op->def_args`.
+    #[inline(always)]
+    pub(crate) fn uses_def_args(&self) -> bool {
+        ptr::eq(self.a, (&raw const self.def_args).cast())
+    }
+
+    /// `op->arity = arity`, kept within the arguments `a` points at: `def_args` holds
+    /// `ERTS_BEAM_MAX_OPARGS`, a block `spill` allocated holds the arity it was made for.
+    #[inline(always)]
+    pub(crate) fn set_arity(&mut self, arity: usize) {
+        assert!(
+            arity <= self.arity || (self.uses_def_args() && arity <= ERTS_BEAM_MAX_OPARGS),
+            "operation arity beyond its argument array"
+        );
+        self.arity = arity;
+    }
+
     /// `a[0..arity]`.
     #[inline(always)]
     pub(crate) fn args(&self) -> &[BeamOpArg] {
-        if self.a.is_null() {
-            &self.def_args[..self.arity]
-        } else {
-            // SAFETY: a non-null `a` is the block of `arity` initialized arguments `spill`
-            // allocated, owned by this operation until `free_args`; `&self` covers the view.
-            unsafe { std::slice::from_raw_parts(self.a, self.arity) }
-        }
+        // SAFETY: `a` is `def_args` (set by `new_op`) or the block of `arity` initialized
+        // arguments `spill` allocated, owned by this operation until `free_args`; `set_arity`
+        // and `spill`, the only writers of `arity`, keep `arity` within it. `&self` covers
+        // the view.
+        unsafe { std::slice::from_raw_parts(self.a, self.arity) }
     }
 
-    /// `a[0..arity]`, to update.
+    /// The arguments `a` points at, to update: all of `def_args` (the generators write
+    /// operands before they set the arity), else the `arity` of the block `spill` allocated.
     #[inline(always)]
     fn args_mut(&mut self) -> &mut [BeamOpArg] {
-        if self.a.is_null() {
-            &mut self.def_args[..]
+        let len = if self.uses_def_args() {
+            ERTS_BEAM_MAX_OPARGS
         } else {
-            // SAFETY: as in `args`; `&mut self` makes the view exclusive.
-            unsafe { std::slice::from_raw_parts_mut(self.a, self.arity) }
-        }
+            self.arity
+        };
+        // SAFETY: as in `args`, with `def_args` whole; `&mut self` makes the view exclusive.
+        unsafe { std::slice::from_raw_parts_mut(self.a, len) }
     }
 
     /// `a[index]`.
     #[inline(always)]
     pub(crate) fn a(&self, index: usize) -> BeamOpArg {
-        if self.a.is_null() {
-            self.def_args[index]
-        } else {
-            self.args()[index]
-        }
+        self.args()[index]
     }
 
     /// `a[index] = value`.
@@ -213,8 +229,9 @@ impl BeamOp {
     #[cold]
     #[inline(never)]
     pub(crate) fn spill(&mut self, arity: usize, keep: usize) {
-        assert!(self.a.is_null() && keep <= ERTS_BEAM_MAX_OPARGS && keep <= arity);
-        let def_args = self.def_args;
+        assert!(self.uses_def_args() && keep <= ERTS_BEAM_MAX_OPARGS && keep <= arity);
+        let def_args: [BeamOpArg; ERTS_BEAM_MAX_OPARGS] =
+            self.args_mut().try_into().expect("def_args");
         let a = crate::loader_state::alloc_new(ErtsAlcType::LOADER_TMP, arity, |i| {
             if i < keep {
                 def_args[i]
@@ -230,8 +247,12 @@ impl BeamOp {
     // Port of erts/emulator/beam/beam_file.h:377-385 (beamopallocator_free_op), OTP-29.1.1.
     #[inline(always)]
     fn free_args(&mut self) {
-        if let Some(a) = NonNull::new(std::mem::replace(&mut self.a, ptr::null_mut())) {
+        if let Some(a) = NonNull::new(self.a)
+            && !self.uses_def_args()
+        {
             erts_free(ErtsAlcType::LOADER_TMP, a.cast());
         }
+        self.a = ptr::null_mut();
+        self.arity = 0;
     }
 }

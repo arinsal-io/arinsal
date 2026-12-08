@@ -89,8 +89,8 @@ fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
     let mod_name = global_atoms()
         .intern("erts_beamasm")
         .expect("beamasm_init: the erts_beamasm atom");
-    let mut bma = BeamModuleAssembler::new();
-    bma.set_function_count(operands.len());
+    let mut bma = BeamModuleAssembler::with_code_header(operands.len())
+        .unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm assembler: {error:?}"));
     bma.set_yield_fragments(fragments.yield_entries());
     let mut label = 1;
     let mut entries = [0_u32; 7];
@@ -562,7 +562,7 @@ pub(crate) fn compile(
         arinsal_beamjit::beamasm_get_on_load(ba).map_or(std::ptr::null(), |ci| ci as *const u8);
     // Save the updated code pointer and code size.
     state.code_hdr = code_hdr as *const u8;
-    state.loaded_size = (code_end - code_start) as u32;
+    state.loaded_size = module_size as u32;
     // Port of erts/emulator/beam/jit/asm_load.c:1030-1067 (beam_load_finish_emit), OTP-29.1.1.
     let literal_area = arinsal_beam::beamfile_move_literals(&mut state.beam);
     let literal_area_ptr = literal_area.as_ptr();

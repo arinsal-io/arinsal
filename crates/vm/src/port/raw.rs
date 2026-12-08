@@ -11,7 +11,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use crate::Scheduler;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::ptab::PTAB_INVALID_SLOT;
 use arinsal_term::{HeapAlloc, Term, TermError, copy_struct};
@@ -59,15 +58,14 @@ unsafe impl Sync for PortRelease {}
 // Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup), OTP-29.1.1.
 pub(super) fn schedule_release_port(port: &Port) {
     let ptr = std::ptr::from_ref(port).cast_mut();
-    if !crate::erts_schedule_thr_prgr_later_op_current(
-        release_port,
-        ptr.cast(),
-        port.release.0.get(),
-    ) {
+    // erts: "We might not be a scheduler, eg. traceing to port we are sys_msg_dispatcher".
+    if crate::erl_process::sched_data_key::erts_get_scheduler_data_ref().is_none() {
         // SAFETY: begin_port_cleanup transferred the port table's reference to this release.
         unsafe {
             crate::erts_schedule_misc_aux_work(1, schedule_release_port_aux, ptr.cast());
         }
+    } else {
+        crate::erts_schedule_thr_prgr_later_op(release_port, ptr.cast(), port.release.0.get());
     }
 }
 
@@ -75,12 +73,7 @@ pub(super) fn schedule_release_port(port: &Port) {
 unsafe fn schedule_release_port_aux(arg: *mut c_void) {
     // SAFETY: the retained port is live until release_port drops the table reference.
     let port = unsafe { &*arg.cast::<Port>() };
-    let scheduled = crate::erts_schedule_thr_prgr_later_op_current(
-        release_port,
-        arg.cast(),
-        port.release.0.get(),
-    );
-    debug_assert!(scheduled);
+    crate::erts_schedule_thr_prgr_later_op(release_port, arg.cast(), port.release.0.get());
 }
 
 // Port of erts/emulator/beam/erl_port_task.c (release_port), OTP-29.1.1.
@@ -405,7 +398,7 @@ pub(super) fn new_data_word(term: Term, hsize: usize) -> Result<u64, TermError> 
 /// Release an old heap block after any thread that loaded its `prt->data` word has quiesced.
 // Port of erts/emulator/beam/erl_bif_port.c:626-636 (`cleanup_old_port_data`) and
 // erl_process.c (`erts_schedule_thr_prgr_later_cleanup_op`), OTP-29.1.1.
-pub(super) fn retire_data(word: u64, scheduler: &Scheduler) {
+pub(super) fn retire_data(word: u64) {
     if word == 0 || word & 3 != 0 {
         return;
     }
@@ -414,12 +407,7 @@ pub(super) fn retire_data(word: u64, scheduler: &Scheduler) {
     // later-op node are read before enqueue, and the block stays alive until `free_port_data_heap`.
     let (hsize, lop) = unsafe { ((*pointer).hsize, &raw mut (*pointer).later_op) };
     let size = port_data_alloc_size(hsize);
-    scheduler.erts_schedule_thr_prgr_later_cleanup_op(
-        free_port_data_heap,
-        pointer.cast(),
-        lop,
-        size,
-    );
+    crate::erts_schedule_thr_prgr_later_cleanup_op(free_port_data_heap, pointer.cast(), lop, size);
 }
 
 fn free_port_data_heap(data: *mut ()) {

@@ -7,7 +7,7 @@ use similar_asserts::assert_eq;
 fn function_entries_are_eight_byte_aligned_behind_a_forty_byte_info_slot() {
     use arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES;
 
-    let mut asm = BeamModuleAssembler::new();
+    let mut asm = BeamModuleAssembler::with_code_header(3).unwrap();
     asm.set_yield_fragments(arinsal_beamasm::beam_asm_global::YieldEntries {
         i_func_info_shared: 0x1234_5678,
         ..Default::default()
@@ -24,7 +24,6 @@ fn function_entries_are_eight_byte_aligned_behind_a_forty_byte_info_slot() {
     asm.emit_label(7).unwrap();
     asm.return_().unwrap();
     asm.emit_i_func_label(4).unwrap();
-    asm.set_function_count(3);
     let (_code, _hdr) = asm.codegen(&Default::default()).unwrap();
     assert_eq!(FUNC_INFO_BYTES, 40);
     for label in [1u32, 2, 3, 4] {

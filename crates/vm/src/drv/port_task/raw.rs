@@ -772,7 +772,7 @@ pub(super) fn schedule_port_task_free(task: TaskPtr) {
     // SAFETY: the task left every queue and its owner gave it up; `u.release` is unused until
     // now and lives in the task block until call_port_task_free.
     unsafe { lop.write(ErtsThrPrgrLaterOp::new()) };
-    crate::drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+    crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op(
         call_port_task_free,
         task.0.as_ptr().cast(),
         lop,
@@ -960,7 +960,7 @@ pub(super) fn schedule_port_task_handle_list_free(pthlp: HandleListPtr) {
     let lop = pthlp.release.get().cast::<ErtsThrPrgrLaterOp>();
     // SAFETY: the element left the nosuspend list; `u.release` lives in the element block.
     unsafe { lop.write(ErtsThrPrgrLaterOp::new()) };
-    crate::drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+    crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op(
         free_port_task_handle_list,
         pthlp.0.as_ptr().cast(),
         lop,

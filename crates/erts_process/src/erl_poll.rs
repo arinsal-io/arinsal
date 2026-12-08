@@ -176,11 +176,8 @@ pub fn erts_poll_init_flbk() {
 
 /// Apply a control operation to the `select(2)` fallback pollset.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_control_flbk), OTP-29.1.1.
-pub fn erts_poll_control_flbk(fd: RawFd, op: ErtsPollOp, events: u32) -> u32 {
-    match fallback::control(fd, op, events) {
-        Ok(()) => ERTS_POLL_EV_NONE,
-        Err(_) => ERTS_POLL_EV_NVAL,
-    }
+pub fn erts_poll_control_flbk(fd: RawFd, op: ErtsPollOp, events: u32, do_wake: &mut bool) -> u32 {
+    fallback::control(fd, op, events, do_wake)
 }
 
 struct PollControl {
@@ -215,8 +212,7 @@ fn get_timeout(resolution: i64, timeout_time: i64) -> i64 {
     if timeout_time == ERTS_POLL_INF_TIMEOUT {
         return -1;
     }
-    let diff_time =
-        timeout_time.saturating_sub(crate::erl_time_sup::erts_get_monotonic_time_opt(None));
+    let diff_time = timeout_time.saturating_sub(crate::raw::emulator::erts_get_monotonic_time());
     if diff_time <= 0 {
         return 0;
     }
@@ -386,21 +382,26 @@ pub fn erts_poll_control(
     fd: RawFd,
     op: ErtsPollOp,
     events: u32,
-    wake_poller: bool,
+    do_wake: &mut bool,
 ) -> u32 {
     // poll_control: the pollset's internal descriptors are never user descriptors.
     if pollset.control.is_internal_fd(fd) {
         return ERTS_POLL_EV_NVAL;
     }
-    match erts_poll_control_inner(pollset, fd, op, events) {
+    let res = match erts_poll_control_inner(pollset, fd, op, events) {
         Ok(()) => {
-            if wake_poller {
-                let _ = pollset.control.wake_poller(false);
+            if op == ErtsPollOp::Del {
+                ERTS_POLL_EV_NONE
+            } else {
+                events
             }
-            ERTS_POLL_EV_NONE
         }
         Err(_) => ERTS_POLL_EV_NVAL,
+    };
+    if *do_wake {
+        let _ = pollset.control.wake_poller(false);
     }
+    res
 }
 
 fn erts_poll_control_inner(
@@ -480,7 +481,7 @@ pub fn erts_poll_wait(
         let res = control.check_fd_events(wait_buffer, timeout_time);
         if !matches!(res, Ok(0))
             || timeout_time == ERTS_POLL_NO_TIMEOUT
-            || crate::erl_time_sup::erts_get_monotonic_time_opt(None) >= timeout_time
+            || crate::raw::emulator::erts_get_monotonic_time() >= timeout_time
         {
             break res;
         }
@@ -761,29 +762,29 @@ mod wakeup_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn timed_wait_sleeps_on_the_timerfd() {
-        crate::erl_time_sup::erts_init_sys_time_sup();
-        crate::erl_time_sup::erts_init_time_sup(
-            true,
-            crate::erl_time_sup::ErtsTimeWarpMode::MultiTimeWarp,
-        );
-        crate::erl_time_sup::erts_late_init_time_sup();
         let (pollset, mut wait) = erts_poll_init(-1).unwrap();
-        let start = crate::erl_time_sup::erts_get_monotonic_time_opt(None);
+        let start = crate::raw::emulator::erts_get_monotonic_time();
         let timeout_time = start + 3_000_000;
         let mut res = pollset.control.check_fd_events(&mut wait, timeout_time);
-        while matches!(res, Ok(0))
-            && crate::erl_time_sup::erts_get_monotonic_time_opt(None) < timeout_time
+        while matches!(res, Ok(0)) && crate::raw::emulator::erts_get_monotonic_time() < timeout_time
         {
             res = pollset.control.check_fd_events(&mut wait, timeout_time);
         }
         assert_eq!(res.unwrap(), 0);
         assert!(wait.events.is_empty());
-        assert!(crate::erl_time_sup::erts_get_monotonic_time_opt(None) >= timeout_time);
+        assert!(crate::raw::emulator::erts_get_monotonic_time() >= timeout_time);
         let armed = rustix::time::timerfd_gettime(&pollset.control.timer_fd).unwrap();
         assert_eq!((armed.it_value.tv_sec, armed.it_value.tv_nsec), (0, 0));
         let timer_fd = pollset.control.timer_fd.as_raw_fd();
+        let mut do_wake = false;
         assert_eq!(
-            erts_poll_control(&pollset, timer_fd, ErtsPollOp::Add, ERTS_POLL_EV_IN, false),
+            erts_poll_control(
+                &pollset,
+                timer_fd,
+                ErtsPollOp::Add,
+                ERTS_POLL_EV_IN,
+                &mut do_wake,
+            ),
             ERTS_POLL_EV_NVAL
         );
     }
@@ -816,7 +817,6 @@ mod fallback {
         ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NONE, ERTS_POLL_EV_NVAL, ERTS_POLL_EV_OUT,
         ERTS_POLL_NOT_WOKEN, ErtsPollOp, wake_poller, woke_up,
     };
-    use std::io;
     use std::os::fd::{IntoRawFd, RawFd};
     use std::ptr;
     use std::sync::OnceLock;
@@ -1154,23 +1154,18 @@ mod fallback {
         new_events
     }
 
-    pub(super) fn control(fd: RawFd, op: ErtsPollOp, events: u32) -> io::Result<()> {
+    pub(super) fn control(fd: RawFd, op: ErtsPollOp, events: u32, do_wake: &mut bool) -> u32 {
         if fd < 0 || (cfg!(target_os = "macos") && fd as usize >= libc::FD_SETSIZE) {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            return ERTS_POLL_EV_NVAL;
         }
         let set = set();
-        let mut do_wake = false;
         lock(set);
-        let res = poll_control(set, fd, op, events, &mut do_wake);
+        let res = poll_control(set, fd, op, events, do_wake);
         unlock(set);
-        if do_wake && wake_poller(&set.ps.wakeup_state, false) {
+        if *do_wake && wake_poller(&set.ps.wakeup_state, false) {
             raw::wake_write(set.ps.wake_fds[1]);
         }
-        if res == ERTS_POLL_EV_NVAL {
-            Err(io::Error::from(io::ErrorKind::InvalidInput))
-        } else {
-            Ok(())
-        }
+        res
     }
 
     // Port of save_result (poll) in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.
@@ -1263,7 +1258,7 @@ mod fallback {
             let res = raw::select_poll(fds, super::get_timeout_timeval(timeout_time));
             if res != 0
                 || timeout_time == super::ERTS_POLL_NO_TIMEOUT
-                || crate::erl_time_sup::erts_get_monotonic_time_opt(None) >= timeout_time
+                || crate::raw::emulator::erts_get_monotonic_time() >= timeout_time
             {
                 break res;
             }

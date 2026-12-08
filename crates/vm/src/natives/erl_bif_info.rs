@@ -499,14 +499,8 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Term
         "wordsize" => integer(heap, std::mem::size_of::<usize>() as u64),
         // Port of erts/emulator/beam/erl_bif_info.c:2855-2858 (start_time, end_time) and
         // erl_time_sup.c (erts_get_monotonic_start_time, erts_get_monotonic_end_time), OTP-29.1.1.
-        "start_time" => signed(
-            heap,
-            arinsal_erts_process::erl_time_sup::erts_get_monotonic_start_time(),
-        ),
-        "end_time" => signed(
-            heap,
-            arinsal_erts_process::erl_time_sup::erts_get_monotonic_end_time(),
-        ),
+        "start_time" => signed(heap, crate::erl_time_sup::erts_get_monotonic_start_time()),
+        "end_time" => signed(heap, crate::erl_time_sup::erts_get_monotonic_end_time()),
         // Port of erts/emulator/beam/erl_bif_info.c (system_info_1: break_ignored reads
         // `ignore_break`, +Bi), OTP-29.1.1.
         "break_ignored" => atom(if arinsal_args::active_emulator_flags().ignore_break {
@@ -651,24 +645,18 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Term
         // Port of erts/emulator/beam/erl_bif_info.c and erl_time_sup.c
         // (erts_has_time_correction, erts_time_offset_state, erts_time_warp_mode,
         // erts_monotonic_time_source, erts_system_time_source), OTP-29.1.1.
-        "time_correction" => atom(
-            if arinsal_erts_process::erl_time_sup::erts_has_time_correction() {
-                "true"
-            } else {
-                "false"
-            },
-        ),
+        "time_correction" => atom(if crate::erl_time_sup::erts_has_time_correction() {
+            "true"
+        } else {
+            "false"
+        }),
         "kernel_poll" => atom(if env!("ARINSAL_KERNEL_POLL") == "true" {
             "true"
         } else {
             "false"
         }),
-        "time_offset" => {
-            atom(arinsal_erts_process::erl_time_sup::erts_time_offset_state().as_atom_str())
-        }
-        "time_warp_mode" => {
-            atom(arinsal_erts_process::erl_time_sup::erts_time_warp_mode().as_atom_str())
-        }
+        "time_offset" => atom(crate::erl_time_sup::erts_time_offset_state().as_atom_str()),
+        "time_warp_mode" => atom(crate::erl_time_sup::erts_time_warp_mode().as_atom_str()),
         "os_monotonic_time_source" => bld_monotonic_time_source(heap),
         "os_system_time_source" => bld_system_time_source(heap),
         "os_version" => arinsal_term::global_os_version(),
@@ -789,7 +777,7 @@ fn tagged_integer<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str, value: i64) ->
 // Port of erts/emulator/beam/erl_time_sup.c:2161-2219 (bld_monotonic_time_source,
 // erts_monotonic_time_source), OTP-29.1.1.
 fn bld_monotonic_time_source<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
-    let Some(src) = arinsal_erts_process::erl_time_sup::erts_monotonic_time_source() else {
+    let Some(src) = crate::erl_time_sup::erts_monotonic_time_source() else {
         return Term::NIL;
     };
     let resolution = integer(heap, src.resolution);
@@ -823,7 +811,7 @@ fn bld_monotonic_time_source<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
 // Port of erts/emulator/beam/erl_time_sup.c:2222-2262 (bld_system_time_source,
 // erts_system_time_source), OTP-29.1.1.
 fn bld_system_time_source<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
-    let src = arinsal_erts_process::erl_time_sup::erts_system_time_source();
+    let src = crate::erl_time_sup::erts_system_time_source();
     let resolution = integer(heap, src.resolution);
     let time = signed(heap, src.time);
     let mut pairs = Vec::with_capacity(5);

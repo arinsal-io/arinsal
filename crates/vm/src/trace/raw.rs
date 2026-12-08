@@ -810,7 +810,7 @@ fn free_tracer_later(tracer: Term) {
         }
     });
     let size = size_of::<TracerBlock>() + state_words * size_of::<u64>();
-    arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+    crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op(
         free_tracer,
         block.cast(),
         lop,
@@ -950,7 +950,7 @@ impl HashFunctions for TracerHashFunctions {
         let lop = tnif
             .wrapping_byte_add(offset_of!(ErtsTracerNif, lop))
             .cast::<ErtsThrPrgrLaterOp>();
-        arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+        crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op(
             destroy_tracer_nif,
             tnif.cast(),
             lop,

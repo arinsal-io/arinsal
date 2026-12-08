@@ -12,11 +12,11 @@ use crate::db::{
     DB_INFO, DB_READ, DB_WRITE, DbTable, EtsError, Heir, InsertListInfo, Protection, TableOptions,
     TableType, TableWriteGuard, Tid, WriteConcurrency,
 };
+use crate::erl_time_sup;
 use crate::natives::ets;
 use crate::proc_create::EtsInsert;
 use crate::{ErtsSchedulerData, Pid};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_erts_process::erl_time_sup;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms};
 use std::sync::atomic::Ordering as AtomicOrdering;
@@ -287,6 +287,9 @@ macro_rules! db_trap_get_table {
     }};
 }
 
+// Port of erts/emulator/beam/erl_db.c (ITERATIONS_PER_RED), OTP-29.1.1.
+const ITERATIONS_PER_RED: isize = 8;
+
 /// `BIF_RET(ret)`.
 #[inline(always)]
 fn bif_ret(ret: Term) -> u64 {
@@ -336,7 +339,6 @@ fn insert_list(
     objects: Term,
     state: Option<&MagicBin>,
 ) -> Result<ListInsert, EtsError> {
-    const ITERATIONS_PER_RED: isize = 8;
     let initial = p.heap().abi.fcalls.max(0) as isize;
     let mut loops = initial * ITERATIONS_PER_RED;
     let done = |p: &mut crate::CP<'_>, loops: isize, yes: bool| {
@@ -497,11 +499,12 @@ fn insert_list(
             // is in the table overwrites the stored one in place.
             let mut insert_cursor = objects;
             while let Some((object, tail)) = ets::list_next(insert_cursor) {
-                // One iteration, then db_put's consumed_reds: 1 for a set or an ordered_set (only
-                // a bag's key chain walk adds to it).
+                // One iteration, then `YCF_CONSUME_REDS(consumed_reds)`: 1, plus one per object
+                // a bag's key chain walk passes.
                 loops -= 1;
-                (tb.common().meth.db_put)(&mut tb, object, false)?;
-                loops -= 1;
+                let mut consumed_reds = 1;
+                (tb.common().meth.db_put)(&mut tb, object, false, &mut consumed_reds)?;
+                loops -= consumed_reds;
                 insert_cursor = tail;
             }
         }
@@ -721,8 +724,10 @@ pub(crate) extern "C" fn ets_insert_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
     }
     let insert_term = cons.map_or(objects, |(head, _)| head);
     let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
-    let cret = (tb.common().meth.db_put)(&mut tb, insert_term, false);
+    let mut consumed_reds = 0;
+    let cret = (tb.common().meth.db_put)(&mut tb, insert_term, false, &mut consumed_reds);
     db_unlock(tb);
+    crate::natives::bif::bump_reds(p, (consumed_reds / ITERATIONS_PER_RED) as i32);
     db_switch_cret(c_p, reg, cret.map(|_| Term::atom(atoms::TRUE)), BIF_IX)
 }
 
@@ -752,8 +757,10 @@ pub(crate) extern "C" fn ets_insert_new_2(c_p: *mut ProcessHeader, reg: *mut u64
     }
     let obj = cons.map_or(objects, |(head, _)| head);
     let mut tb = db_bif_get_table!(c_p, reg, p, tid, DB_WRITE, DbLockKind::WriteRec, BIF_IX);
-    let cret = (tb.common().meth.db_put)(&mut tb, obj, true);
+    let mut consumed_reds = 0;
+    let cret = (tb.common().meth.db_put)(&mut tb, obj, true, &mut consumed_reds);
     db_unlock(tb);
+    crate::natives::bif::bump_reds(p, (consumed_reds / ITERATIONS_PER_RED) as i32);
     db_switch_cret(c_p, reg, cret.map(ets::boolean_term), BIF_IX)
 }
 

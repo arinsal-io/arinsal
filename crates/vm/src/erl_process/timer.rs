@@ -55,15 +55,14 @@ pub(crate) fn erts_hl_timer_init(schedulers: usize) {
 }
 
 impl crate::ProcRef {
-    /// Arm the running process's receive timer at `timeout_pos`. A receive that is already
-    /// in the sleep queue keeps its original timer.
+    /// Arm the running process's receive timer at `timeout_pos`. Its callers set it only
+    /// outside the sleep queue (`F_INSLPQUEUE` clear), where the word is `ERTS_PTMR_NONE`.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_term,
     // set_proc_timer_common, create_tw_timer, create_hl_timer), OTP-29.1.1.
     pub fn erts_set_proc_timer_term(&self, esdp: &crate::ErtsSchedulerData, position: TimeoutPos) {
         let timer = self.receive_timer();
-        if timer.load(Ordering::Relaxed) != 0 {
-            return;
-        }
+        // ERTS_HLT_ASSERT(erts_atomic_read_nob(&c_p->common.timer) == ERTS_PTMR_NONE).
+        debug_assert_eq!(timer.load(Ordering::Relaxed), 0);
         let service = esdp
             .timer_service()
             .expect("a receive timer has a normal scheduler");
@@ -1249,13 +1248,19 @@ impl TimerService {
 }
 
 impl crate::CP<'_> {
-    /// `erts_cancel_proc_timer(c_p)`: take the word, leave the receive and release the timer
-    /// (a live one through its owner, a paused one by its reference).
+    /// `erts_cancel_proc_timer(c_p)`: swap the word to `ERTS_PTMR_NONE`, leave the receive,
+    /// then release the timer on `c_p`'s own scheduler (`continue_cancel_ptimer`: a live one
+    /// through its owner, a paused one by its reference). A fired timer has nothing left.
     // Port of erts/emulator/beam/erl_hl_timer.c:2832 (erts_cancel_proc_timer), OTP-29.1.1.
     pub(crate) fn erts_cancel_proc_timer(&mut self) {
         use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
-        crate::erts_cancel_proc_timer(self.process().receive_timer());
+        let tval = self.process().receive_timer().swap(0, Ordering::AcqRel);
         self.heap_mut().abi.flags &= !(F_INSLPQUEUE | F_TIMO);
+        if tval == 0 || tval == super::PTMR_TIMEDOUT {
+            return;
+        }
+        crate::erts_proc_sched_data(self, |_, esdp| super::continue_cancel_ptimer(esdp, tval))
+            .expect("the receiver cancels its timer on a scheduler thread");
     }
 }
 
@@ -1368,7 +1373,7 @@ mod tests {
     // Let the owner's real later-op list reach a reclamation point, then process it.
     fn thread_progress() -> usize {
         crate::erts_get_scheduler_data(|esdp| {
-            let managed = esdp.thr_progress_data().unwrap();
+            let managed = esdp.thr_progress_data.get().unwrap();
             let progress = crate::erts_thr_progress();
             let target = crate::thr_progress::erts_thr_progress_later(managed);
             while !progress.reached(target) {

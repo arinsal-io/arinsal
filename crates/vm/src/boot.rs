@@ -143,7 +143,7 @@ pub(crate) fn early_init(workers: usize, dirty_cpu_workers: usize) -> Result<(),
     arinsal_alloc::ethread::erts_thr_init();
     // Port of erts/emulator/sys/unix/sys.c:375 (erl_sys_init -> erts_init_sys_time_sup),
     // OTP-29.1.1.
-    arinsal_erts_process::erl_time_sup::erts_init_sys_time_sup();
+    crate::erl_time_sup::erts_init_sys_time_sup();
     let flags = arinsal_args::active_emulator_flags();
     if let Some(size) = flags.initial_process_dictionary_size {
         crate::natives::erl_process_dict::erts_pd_set_initial_size(size);

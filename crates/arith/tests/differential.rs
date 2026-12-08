@@ -203,8 +203,20 @@ fn local(op: &str, a: Term, b: Option<Term>, heap: &mut VecHeap) -> arith::Arith
         "round" => arith::round(a, heap),
         "ceil" => arith::ceil(a, heap),
         "floor" => arith::floor(a, heap),
-        "integer_to_list" => arith::integer_to_list(a, b.unwrap(), heap),
-        "integer_to_binary" => arith::integer_to_binary(a, b.unwrap(), heap),
+        // integer_to_list_2's argument checks (bif.c), then the conversion.
+        "integer_to_list" => match b.unwrap().as_small() {
+            Some(base @ 2..=36) if a.as_small().is_some() || a.bignum_digit_count().is_some() => {
+                Ok(integer_to_list(a, base as usize, heap))
+            }
+            _ => Err(arith::ArithError::Badarg),
+        },
+        // integer_to_binary_2's argument checks (binary.c), then the conversion.
+        "integer_to_binary" => match b.unwrap().as_small() {
+            Some(base @ 2..=36) if a.as_small().is_some() || a.bignum_digit_count().is_some() => {
+                Ok(integer_to_binary(a, base as usize, heap))
+            }
+            _ => Err(arith::ArithError::Badarg),
+        },
         "list_to_integer" => arith::list_to_integer(a, b.unwrap(), heap),
         "binary_to_integer" => Ok(arinsal_term::erl_bits::with_aligned_bytes(a, |bytes| {
             arith::big::chars_to_integer(bytes, b.unwrap().as_small().unwrap() as usize)
@@ -315,10 +327,49 @@ fn all_base_round_trips() {
             owned_integer(true, &words_pow2(1000)),
         ] {
             let n = from_owned(&value, &mut heap).unwrap();
-            let list = arith::integer_to_list(n, base, &mut heap).unwrap();
+            let list = integer_to_list(n, base.as_small().unwrap() as usize, &mut heap);
             let parsed = arith::list_to_integer(list, base, &mut heap).unwrap();
             let result = to_owned(parsed).unwrap();
             assert_eq!(normalized(result), normalized(value.clone()));
         }
     }
+}
+
+/// erts' `integer_to_binary(c_p, num, base)` without its reduction accounting: the arith
+/// building blocks the `integer_to_binary/1,2` BIFs compose.
+// Port of erts/emulator/beam/binary.c:82-117 (integer_to_binary), OTP-29.1.1.
+fn integer_to_binary<H: arinsal_term::HeapAlloc + ?Sized>(
+    num: arinsal_term::Term,
+    base: usize,
+    heap: &mut H,
+) -> arinsal_term::Term {
+    let mut builder = arinsal_term::TermBuilder::new(&mut *heap);
+    if let Some(value) = num.as_small() {
+        let mut s = [std::mem::MaybeUninit::uninit(); 128];
+        return builder.new_binary_from_data(arith::big::sint_to_buf(value, base as u32, &mut s));
+    }
+    builder.new_binary_from_data(&common::big_text(num, base))
+}
+
+/// erts' `integer_to_list(c_p, num, base)` without its reduction accounting: the arith
+/// building blocks the `integer_to_list/1,2` BIFs compose.
+// Port of erts/emulator/beam/bif.c:3266-3311 (integer_to_list), OTP-29.1.1.
+pub fn integer_to_list<H: arinsal_term::HeapAlloc + ?Sized>(
+    num: arinsal_term::Term,
+    base: usize,
+    heap: &mut H,
+) -> arinsal_term::Term {
+    use arinsal_arith::big;
+    if let Some(value) = num.as_small() {
+        let mut s = [std::mem::MaybeUninit::uninit(); 128];
+        let digits = big::sint_to_buf(value, base as u32, &mut s);
+        let mut hp = heap.alloc_halloc(2 * digits.len()) as usize;
+        return big::buf_to_intlist(&mut hp, digits, arinsal_term::Term::NIL);
+    }
+    let need = 2 * big::big_integer_estimate(num, base);
+    let start = heap.alloc_halloc(need);
+    let mut hp = start as usize;
+    let res = big::erts_big_to_list(num, base, &mut hp);
+    heap.hrelease(start.wrapping_add(need), hp as *mut u64);
+    res
 }

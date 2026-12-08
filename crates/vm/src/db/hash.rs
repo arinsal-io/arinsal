@@ -993,10 +993,20 @@ impl HashStorage {
         options: SourceInsertOptions,
         fixed: &AtomicUsize,
         resize_state: Option<&AtomicUsize>,
+        consumed_reds_p: &mut isize,
     ) -> Result<bool, EtsError> {
         let (accepted, nitems) =
             self.with_hash_bucket_mut(hash, fixed, resize_state, |_slot, bucket| {
-                put_term_in_bucket(bucket, term, key, hash, options, counters, &self.locks)
+                put_term_in_bucket(
+                    bucket,
+                    term,
+                    key,
+                    hash,
+                    options,
+                    counters,
+                    &self.locks,
+                    consumed_reds_p,
+                )
             })?;
         if let Some(nitems) = nitems {
             self.grow_after_insert(counters, nitems, fixed, resize_state);
@@ -1006,6 +1016,7 @@ impl HashStorage {
 
     /// Exclusive-table variant of [`Self::insert_term_shared`].
     // Port of erts/emulator/beam/erl_db_hash.c (db_put_hash), OTP-29.1.1.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_term_exclusive(
         &mut self,
         counters: &FlxCtr,
@@ -1014,11 +1025,20 @@ impl HashStorage {
         hash: u64,
         options: SourceInsertOptions,
         fixed: &AtomicUsize,
+        consumed_reds_p: &mut isize,
     ) -> Result<bool, EtsError> {
         let slot = self.slot_index(hash);
         let bucket = self.segtab.bucket_exclusive(slot);
-        let (accepted, nitems) =
-            put_term_in_bucket(bucket, term, key, hash, options, counters, &self.locks)?;
+        let (accepted, nitems) = put_term_in_bucket(
+            bucket,
+            term,
+            key,
+            hash,
+            options,
+            counters,
+            &self.locks,
+            consumed_reds_p,
+        )?;
         if let Some(nitems) = nitems {
             self.grow_exclusive(counters, nitems, || fixed.load(Ordering::Acquire) != 0);
         }
@@ -2141,6 +2161,8 @@ fn put_in_bucket(
 
 /// Insert a source term at the point where erts receives the caller's heap object.
 // Port of erts/emulator/beam/erl_db_hash.c (db_put_hash), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn put_term_in_bucket(
     bucket: &mut HashBucket,
     term: Term,
@@ -2149,6 +2171,7 @@ fn put_term_in_bucket(
     options: SourceInsertOptions,
     counters: &FlxCtr,
     locks: &HashLocks,
+    consumed_reds_p: &mut isize,
 ) -> Result<(bool, Option<isize>), EtsError> {
     let has_key = |node: &HashNode| {
         node.prefix.hvalue() == hvalue && exact_key(node.key(options.keypos), key)
@@ -2203,6 +2226,7 @@ fn put_term_in_bucket(
             }
             cursor = &mut cursor.as_mut().unwrap().prefix.next;
             at_group_head = false;
+            *consumed_reds_p += 1;
         }
         if let Some(mut node) = revived {
             node.prefix.next = link.take();
@@ -2436,6 +2460,7 @@ pub(super) fn db_put_hash(
     tb: &mut TableGuard<'_>,
     obj: Term,
     key_clash_fail: bool,
+    consumed_reds_p: &mut isize,
 ) -> Result<bool, EtsError> {
     let key = key_of(obj, tb.keypos())?;
     let options = tb.source_insert_options(key_clash_fail);
@@ -2450,11 +2475,17 @@ pub(super) fn db_put_hash(
             options,
             fixed,
             tb.hash_resize_state(),
+            consumed_reds_p,
         ),
-        TableGuard::Write(tb) => {
-            tb.hash_mut()
-                .insert_term_exclusive(counters, obj, key, ets_hash(key), options, fixed)
-        }
+        TableGuard::Write(tb) => tb.hash_mut().insert_term_exclusive(
+            counters,
+            obj,
+            key,
+            ets_hash(key),
+            options,
+            fixed,
+            consumed_reds_p,
+        ),
     }
 }
 

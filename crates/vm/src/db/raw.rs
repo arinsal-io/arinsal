@@ -4,8 +4,8 @@ use crate::db::{
     Db, DbTable, DbTableCommon, DbTablePtr, EtsAllCursor, EtsError, InsertListInfo,
     SchedulerTables, SharedTable, StoredTerm, TableOptions, Tid,
 };
+use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_term::{Atom, MagicBin, Term};
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -143,7 +143,7 @@ pub(in crate::db) fn table_dec_refc(table: &DbTable, min_val: isize) {
 fn schedule_free_dbtable(table: &DbTable) {
     debug_assert_eq!(table.common().refc.load(Ordering::Relaxed), 0);
     let tb = std::ptr::from_ref(table).cast_mut();
-    erts_schedule_thr_prgr_later_cleanup_op_from_thread(
+    erts_schedule_thr_prgr_later_cleanup_op(
         free_dbtable,
         tb.cast(),
         table.release_suffix(),

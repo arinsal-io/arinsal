@@ -4,7 +4,7 @@
 use super::{MessageNode, erts_try_alloc_message_on_heap_fields};
 use crate::Process;
 use crate::proc_create::raw::ErtsPSD;
-use crate::{ErtsThrPrgrLaterOp, Pid, ProcRef, Scheduler, Signal, psflg};
+use crate::{ErtsThrPrgrLaterOp, Pid, ProcRef, Signal, psflg};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
 use arinsal_term::{ProcessHeap, Term};
 use std::os::fd::RawFd;
@@ -99,7 +99,7 @@ struct ErtsChangeOffHeapMessageQueue {
     lop: ErtsThrPrgrLaterOp,
 }
 
-pub(in crate::process) fn schedule_msgq_off_heap(scheduler: &Scheduler, pid: Pid) {
+pub(in crate::process) fn schedule_msgq_off_heap(pid: Pid) {
     let data = erts_alloc_fnf(
         ErtsAlcType::MSGQ_CHNG,
         size_of::<ErtsChangeOffHeapMessageQueue>(),
@@ -115,7 +115,7 @@ pub(in crate::process) fn schedule_msgq_off_heap(scheduler: &Scheduler, pid: Pid
         });
         &raw mut (*data.as_ptr()).lop
     };
-    scheduler.erts_schedule_thr_prgr_later_op(change_off_heap_msgq, data.as_ptr().cast(), lop);
+    crate::erts_schedule_thr_prgr_later_op(change_off_heap_msgq, data.as_ptr().cast(), lop);
 }
 
 // Port of erts/emulator/beam/erl_message.c (change_off_heap_msgq) and

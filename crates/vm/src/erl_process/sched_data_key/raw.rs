@@ -5,11 +5,24 @@
 // `erts_get_scheduler_data`) and erl_process.c:6276-6316 (`erts_init_scheduling`), OTP-29.1.1.
 
 use crate::ErtsSchedulerData;
-use arinsal_erts_process::sched_data_key;
 use std::cell::Cell;
 use std::sync::OnceLock;
 
-pub(super) use arinsal_erts_process::sched_data_key::Previous;
+// Port of erts/emulator/beam/erl_process.c (`erts_tsd_key_t erts_sched_data_key`): the
+// `ErtsSchedulerData *` of the calling scheduler thread, NULL on any other thread.
+thread_local! {
+    static ERTS_SCHED_DATA_KEY: Cell<*const ErtsSchedulerData> =
+        const { Cell::new(std::ptr::null()) };
+}
+
+/// The scheduler data that was bound before the current binding.
+pub(crate) struct Previous(*const ErtsSchedulerData);
+
+/// `erts_tsd_get(erts_sched_data_key)`.
+#[inline(always)]
+fn data() -> *const ErtsSchedulerData {
+    ERTS_SCHED_DATA_KEY.with(Cell::get)
+}
 
 // SAFETY: `ErtsSchedulerData` entries live permanently in `erts_aligned_*scheduler_data`
 // initialized before any scheduler thread starts. Per-thread `Cell` fields are touched only
@@ -119,21 +132,28 @@ pub(crate) fn erts_dirty_io_scheduler_ix(ix: usize) -> &'static ErtsSchedulerDat
     &erts_dirty_io_schedulers()[ix]
 }
 
-pub(super) fn set(esdp: &ErtsSchedulerData) -> Previous {
-    debug_assert_eq!(std::mem::offset_of!(ErtsSchedulerData, common), 0);
-    // SAFETY: common is the first field of the repr(C) scheduler data, which stays
-    // at this address until its thread drops the binding.
-    unsafe { sched_data_key::set(std::ptr::from_ref(esdp).cast()) }
+/// `erts_tsd_set(erts_sched_data_key, esdp)`: `esdp` is an entry of the permanent
+/// `erts_aligned_*scheduler_data` arrays.
+pub(super) fn set(esdp: &'static ErtsSchedulerData) -> Previous {
+    Previous(ERTS_SCHED_DATA_KEY.with(|key| key.replace(std::ptr::from_ref(esdp))))
 }
 
+/// Restore the binding `set` replaced, on the thread that set it.
 pub(super) fn restore(previous: &Previous) {
-    // SAFETY: the scheduler's stack guard restores its TLS binding on the same thread.
-    unsafe { sched_data_key::restore(previous) }
+    ERTS_SCHED_DATA_KEY.with(|key| key.set(previous.0));
+}
+
+/// The bound scheduler data, which lives permanently.
+#[inline]
+pub(super) fn with_static() -> Option<&'static ErtsSchedulerData> {
+    // SAFETY: only `set` binds the slot, with an entry of the permanent
+    // `erts_aligned_*scheduler_data` arrays; the slot is thread-local.
+    unsafe { data().as_ref() }
 }
 
 #[inline]
 pub(super) fn with<R>(f: impl for<'a> FnOnce(Option<&'a ErtsSchedulerData>) -> R) -> R {
-    let data = sched_data_key::data();
+    let data = data();
     // SAFETY: only `SchedDataKey::set` binds the slot, with the address of an
     // `ErtsSchedulerData` that its scheduler thread keeps in place, reached only by shared reference,
     // until the guard's drop clears this slot; the slot is thread-local, so the data belongs
@@ -187,7 +207,7 @@ pub(super) fn with_addr<R>(
     if data.0.is_null() {
         return None;
     }
-    // SAFETY: a non-null address comes from the current thread's typed TSD or from
+    // SAFETY: a non-null address comes from the current thread's TSD or from
     // `p->scheduler_data`, which is set for a normal slice and cleared at schedule-out.
     // Both name the calling scheduler's live, shared data. The reference cannot outlive `f`.
     Some(f(unsafe { &*data.0 }))
@@ -199,7 +219,7 @@ pub(super) fn with_addr<R>(
 pub(super) fn proc_sched_data(field: &ProcSchedData) -> SchedDataAddr {
     let data = field.addr();
     if data.0.is_null() {
-        SchedDataAddr(sched_data_key::data().cast())
+        SchedDataAddr(self::data())
     } else {
         data
     }

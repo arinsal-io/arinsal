@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 mod erl_bits;
 mod erl_map;
 pub use erl_bits::copy_binary_to_buffer;
-pub(crate) use erl_bits::{copy_bits_fwd, with_unaligned_binary_bytes};
+pub(crate) use erl_bits::{copy_bits_fwd, erts_get_aligned_binary_bytes};
 pub use erl_map::{HxNodeArray, hashmap_from_array};
 pub(crate) use erl_map::{hashmap_iterator_init, hashmap_iterator_next};
 
@@ -2011,6 +2011,111 @@ pub fn bitstring_extent(term: Term) -> Option<(usize, usize)> {
     }
 }
 
+/// `is_bitstring(term)` followed by `ERTS_GET_BITSTRING(term, base, offset, size)`: the base
+/// byte pointer of the bitstring's storage, its bit offset from `base` and its bit size.
+/// A volatile base is followed through its `BinRef` and cached once the binary stops being
+/// writable.
+///
+/// Contract: `term` is a live Erlang value; a volatile bitstring belongs to the running
+/// process. The returned `base` stays valid while the term's heap and owner stay live and no
+/// writable append runs on that owner.
+// Port of erts/emulator/beam/erl_term.h (is_bitstring) and erl_bits.h:359-372
+// (ERTS_GET_BITSTRING: ERTS_GET_BITSTRING_REF with unused ref outputs), OTP-29.1.1.
+#[inline(always)]
+pub fn erts_get_bitstring(term: Term) -> Option<(*const u8, usize, usize)> {
+    erts_get_bitstring_ref(term).map(|b| (b.base, b.offset, b.size))
+}
+
+/// The outputs of `ERTS_GET_BITSTRING_REF(Bin, RefFlags, Ref, Base, Offset, Size)`.
+#[derive(Clone, Copy, Debug)]
+pub struct BitstringRef {
+    /// `RefFlags`: the primary-tag bits of `ErlSubBits.orig`, 0 for a heap bitstring.
+    pub br_flags: u64,
+    /// `Ref`: the `BinRef` object the bitstring refers to, null when it has none.
+    pub br: *const u64,
+    /// `Base`: the first byte of the storage `offset` counts from.
+    pub base: *const u8,
+    /// `Offset`: the bit offset of the bitstring from `base`.
+    pub offset: usize,
+    /// `Size`: the bit size.
+    pub size: usize,
+}
+
+/// `is_bitstring(term)` followed by `ERTS_GET_BITSTRING_REF`: the storage of a bitstring and
+/// the `BinRef` that owns it, if any.
+///
+/// Contract: as [`erts_get_bitstring`].
+// Port of erts/emulator/beam/erl_term.h (is_bitstring) and erl_bits.h:376-410
+// (ERTS_GET_BITSTRING_REF), OTP-29.1.1.
+#[inline(always)]
+pub fn erts_get_bitstring_ref(term: Term) -> Option<BitstringRef> {
+    if term.0 & 1 != 0 {
+        return None;
+    }
+    let header = read_tagged(term.0, -2);
+    const BITSTRING_TAG_MASK: u64 = 63 & !4;
+    const HEADER_SUB_BITS: u64 = (4 << 6) | crate::SUB_BITS;
+    const HEADER_BIN_REF: u64 = (2 << 6) | crate::BIN_REF;
+    if header & BITSTRING_TAG_MASK != crate::HEAP_BITS {
+        return None;
+    }
+    if header == HEADER_SUB_BITS {
+        let orig = read_tagged(term.0, 32 - 2);
+        // Match contexts may refer to on-heap bitstrings.
+        let br = if read_tagged(orig, -2) == HEADER_BIN_REF {
+            (orig - 2) as *const u64
+        } else {
+            std::ptr::null()
+        };
+        let flags = read_tagged(term.0, 8 - 2);
+        let base = if flags & crate::bits::SUB_BITS_VOLATILE == 0 {
+            flags & !3
+        } else {
+            // `ERTS_LIKELY(!erl_sub_bits_was_writable(_sb))`: this arm is the cold one.
+            std::hint::cold_path();
+            let binary = read_tagged(orig, 8 - 2);
+            let base = binary + (crate::bits::BINARY_HEADER_WORDS * size_of::<u64>()) as u64;
+            if read_tagged(binary, 0) & crate::bits::BINARY_FLAG_WRITABLE == 0 {
+                write_tagged(term.0, 8 - 2, base);
+            }
+            base
+        };
+        let start = read_tagged(term.0, 16 - 2) as usize;
+        let end = read_tagged(term.0, 24 - 2) as usize;
+        Some(BitstringRef {
+            br_flags: orig & 3,
+            br,
+            base: base as *const u8,
+            offset: start,
+            size: end - start,
+        })
+    } else {
+        // `&ErlHeapBits.data[0]`: word 2 of the boxed object.
+        let base = term.0 + (2 * size_of::<u64>() as u64 - 2);
+        Some(BitstringRef {
+            br_flags: 0,
+            br: std::ptr::null(),
+            base: base as *const u8,
+            offset: 0,
+            size: read_tagged(term.0, 8 - 2) as usize,
+        })
+    }
+}
+
+/// `erts_build_sub_bitstring(&hp, 0, NULL, base, offset, size)` for `size <=
+/// ERL_ONHEAP_BITS_LIMIT`: `HEAP_BITSTRING(hp, base, offset, size)` from a base pointer.
+///
+/// Contract: `hp` is the address of `heap_bits_size(size)` words reserved by the caller; `base` is from
+/// [`erts_get_bitstring`] on a live bitstring holding `offset + size` bits.
+// Port of erts/emulator/beam/erl_bits.c:2635-2647 (erts_build_sub_bitstring) and
+// erl_bits.h:171-176 (HEAP_BITSTRING), OTP-29.1.1.
+pub fn erts_build_heap_sub_bitstring(hp: usize, base: usize, offset: usize, size: usize) -> Term {
+    debug_assert!(size <= 64 * 8);
+    // SAFETY: the contract above: `base` holds `offset + size` live bits.
+    let src = unsafe { std::slice::from_raw_parts(base as *const u8, (offset + size).div_ceil(8)) };
+    crate::heap::write_heap_bitstring(hp as *mut u64, src, offset, size)
+}
+
 /// Test an Erlang term for a bitstring and extract its offsets, refreshing a volatile base
 /// once its binary stops being writable.
 ///
@@ -2020,32 +2125,11 @@ pub fn bitstring_extent(term: Term) -> Option<(usize, usize)> {
 // OTP-29.1.1.
 #[inline(always)]
 pub unsafe fn get_bitstring(term: Term, start_bit: &mut usize, bit_size: &mut usize) -> bool {
-    if term.0 & 1 != 0 {
+    let Some((_, start, size)) = erts_get_bitstring(term) else {
         return false;
-    }
-    let header = read_tagged(term.0, -2);
-    const BITSTRING_TAG_MASK: u64 = 63 & !4;
-    const HEADER_SUB_BITS: u64 = (4 << 6) | crate::SUB_BITS;
-    if header & BITSTRING_TAG_MASK != crate::HEAP_BITS {
-        return false;
-    }
-    if header == HEADER_SUB_BITS {
-        let flags = read_tagged(term.0, 8 - 2);
-        if flags & crate::bits::SUB_BITS_VOLATILE != 0 {
-            let orig = read_tagged(term.0, 32 - 2);
-            let binary = read_tagged(orig, 8 - 2);
-            if read_tagged(binary, 0) & crate::bits::BINARY_FLAG_WRITABLE == 0 {
-                let base = binary + (crate::bits::BINARY_HEADER_WORDS * size_of::<u64>()) as u64;
-                write_tagged(term.0, 8 - 2, base);
-            }
-        }
-        let start = read_tagged(term.0, 16 - 2) as usize;
-        *start_bit = start;
-        *bit_size = read_tagged(term.0, 24 - 2) as usize - start;
-    } else {
-        *start_bit = 0;
-        *bit_size = read_tagged(term.0, 8 - 2) as usize;
-    }
+    };
+    *start_bit = start;
+    *bit_size = size;
     true
 }
 

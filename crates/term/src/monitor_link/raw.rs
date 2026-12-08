@@ -100,7 +100,7 @@ impl<H: NodeHandle> Drop for MonLnkTreeYieldState<H> {
 /// The resource payload must remain live until the target acknowledges its monitor count.
 // Port of erts/emulator/beam/erl_nif.c (enif_monitor_process), OTP-29.1.1.
 pub unsafe fn create_resource_monitor(
-    reference: super::MonitorReference,
+    reference: Term,
     resource: NonNull<()>,
     target: Term,
 ) -> (

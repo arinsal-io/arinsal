@@ -102,20 +102,20 @@ pub(crate) struct BeamOp {
     pub op: i32,
     /// Next operation in the chain (or freelist).
     pub next: Option<OpId>,
-    /// Number of arguments.
-    pub arity: usize,
-    /// `a`: the arguments, `def_args` while null, else an `ERTS_ALC_T_LOADER_TMP` block of
-    /// `arity` arguments (more than `ERTS_BEAM_MAX_OPARGS`).
+    /// Number of arguments; written through `set_arity` or `spill` only.
+    arity: usize,
+    /// `a`: the arguments, `def_args` (set by `beamopallocator_new_op`) or an
+    /// `ERTS_ALC_T_LOADER_TMP` block of `arity` arguments; null on the free list.
     a: *mut BeamOpArg,
     /// Default buffer for arguments.
     def_args: [BeamOpArg; ERTS_BEAM_MAX_OPARGS],
 }
 
 impl BeamOp {
-    /// `op->a == op->def_args`.
+    /// `op->arity`.
     #[inline(always)]
-    pub(crate) fn uses_def_args(&self) -> bool {
-        self.a.is_null()
+    pub(crate) fn arity(&self) -> usize {
+        self.arity
     }
 }
 
@@ -236,7 +236,7 @@ impl<'a> BeamCodeReader<'a> {
         let id = alloc.new_op();
         let op = alloc.op_mut(id);
         op.op = opcode as i32;
-        op.arity = arity;
+        op.set_arity(arity);
         let mut i = 0;
         while i < arity {
             let mut raw = self.read_tagged()?;
@@ -289,10 +289,11 @@ impl<'a> BeamCodeReader<'a> {
                             return Err(ReadError("list count exceeds code"));
                         }
                         arity += extra.value as usize;
-                        op.arity = arity;
                         // Expand the argument array if necessary.
                         if arity > ERTS_BEAM_MAX_OPARGS && op.uses_def_args() {
                             op.spill(arity, i);
+                        } else {
+                            op.set_arity(arity);
                         }
                         arg = BeamOpArg::new(TAG_U, extra.value);
                     }
@@ -363,7 +364,7 @@ impl<'a> BeamCodeReader<'a> {
         let (func_label, entry_label) = (self.current_func_label, self.current_entry_label);
         let op = alloc.op_mut(func_end);
         op.op = GENOP_INT_FUNC_END_2;
-        op.arity = 2;
+        op.set_arity(2);
         debug_assert_eq!(func_label.ty, TAG_U);
         op.set_a(0, BeamOpArg::new(TAG_F, func_label.val));
         debug_assert_eq!(entry_label.ty, TAG_U);
@@ -448,7 +449,7 @@ impl<'a> BeamCodeReader<'a> {
                         {
                             let start = alloc.op_mut(func_start);
                             start.op = GENOP_INT_FUNC_START_5;
-                            start.arity = 5;
+                            start.set_arity(5);
                             start.set_a(0, func_label);
                             // If the current instruction is a line/1 instruction, pick up the
                             // location from that instruction. Otherwise use NIL.
@@ -541,6 +542,7 @@ mod tests {
         let mut alloc = BeamOpAllocator::default();
         let id = alloc.new_op();
         let op = alloc.op_mut(id);
+        op.set_arity(3);
         for index in 0..3 {
             op.set_a(index, BeamOpArg::new(TAG_U, index as u64 + 1));
         }

@@ -13,7 +13,10 @@ const SOURCE: &str = r##"
 
 run(MinHeap) ->
     Base = case os:getenv("TMPDIR") of false -> "/tmp"; T -> T end,
-    File = filename:join(Base, "dirty_shadow_gc_" ++ os:getpid() ++ "_" ++ integer_to_list(MinHeap)),
+    %% The worker's heap holds File, so its length must not depend on the OS pid, which differs
+    %% between the two runtimes.
+    OsPid = lists:flatten(string:pad(os:getpid(), 10, leading, $0)),
+    File = filename:join(Base, "dirty_shadow_gc_" ++ OsPid ++ "_" ++ integer_to_list(MinHeap)),
     ok = prim_file:write_file(File, binary:copy(<<"abcdefgh">>, 3500)),
     Parent = self(),
     Tracer = spawn(fun() -> collect([]) end),
@@ -119,7 +122,10 @@ const PLACEMENT_SOURCE: &str = r##"
 
 run(MinHeap, Op, N) ->
     Base = case os:getenv("TMPDIR") of false -> "/tmp"; T -> T end,
-    File = filename:join(Base, "dirty_place_" ++ os:getpid() ++ "_" ++ integer_to_list(MinHeap) ++ atom_to_list(Op) ++ integer_to_list(N)),
+    %% The worker's heap holds File, so its length must not depend on the OS pid, which differs
+    %% between the two runtimes.
+    OsPid = lists:flatten(string:pad(os:getpid(), 10, leading, $0)),
+    File = filename:join(Base, "dirty_place_" ++ OsPid ++ "_" ++ integer_to_list(MinHeap) ++ atom_to_list(Op) ++ integer_to_list(N)),
     ok = prim_file:write_file(File, binary:copy(<<"abcdefgh">>, 300)),
     Parent = self(),
     Tracer = spawn(fun() -> collect([]) end),

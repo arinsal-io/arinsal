@@ -20,8 +20,8 @@ fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
         .get()
         .expect("convert_time_unit export initialized by erl_init")
 }
+use crate::erl_time_sup;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_erts_process::erl_time_sup;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{Term, TermBuilder, global_atoms, tuple2_at, tuple3_at};
 use libc::{time_t, tm};
@@ -110,7 +110,7 @@ pub(crate) fn erts_finalize_time_offset() -> erl_time_sup::ErtsTimeOffsetState {
 
 /// Arm scheduler 1's periodic time-correction / time-offset check timer.
 // Port of erts/emulator/beam/erl_time_sup.c:913-947 (`late_init_time_correction`), OTP-29.1.1.
-pub(crate) fn late_init_time_correction(esdp: &arinsal_erts_process::ErtsSchedulerData) {
+pub(crate) fn late_init_time_correction(esdp: &crate::ErtsSchedulerData) {
     let Some(plan) = erl_time_sup::late_init_time_correction_plan(esdp) else {
         return;
     };
@@ -190,9 +190,7 @@ pub(super) fn erts_runtime_elapsed_both() -> (i64, i64) {
 
 /// Monotonic time since boot and the change since the preceding wall clock sample.
 // Port of erts/emulator/beam/erl_time_sup.c (erts_wall_clock_elapsed_both), OTP-29.1.1.
-pub(super) fn erts_wall_clock_elapsed_both(
-    esdp: Option<&arinsal_erts_process::ErtsSchedulerData>,
-) -> (i64, i64) {
+pub(super) fn erts_wall_clock_elapsed_both(esdp: Option<&crate::ErtsSchedulerData>) -> (i64, i64) {
     erl_time_sup::erts_wall_clock_elapsed_both(esdp)
 }
 

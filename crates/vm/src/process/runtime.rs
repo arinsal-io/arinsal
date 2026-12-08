@@ -44,24 +44,51 @@ pub(crate) fn process_alive(pid: Pid) -> bool {
     crate::erl_process::erts_scheduler_if_started().is_some_and(|scheduler| scheduler.lookup(pid))
 }
 
-/// Status of another process, derived from its scheduling state when asked.
-// Port of erts/emulator/beam/erl_process.c:9304 (erts_process_state2status), OTP-29.1.1:
-// erts reads the state word instead of having each process publish its status.
-pub(crate) fn remote_status(pid: Pid) -> &'static str {
-    let state = crate::erl_process::erts_scheduler_if_started()
-        .and_then(|scheduler| scheduler.with_proc_state(pid, |state| state.load(Ordering::Acquire)))
-        .unwrap_or(0);
-    if state & crate::psflg::EXITING != 0 {
-        return "exiting";
-    }
-    if crate::suspend::suspend_active(pid) {
-        return "suspended";
-    }
-    if state & (crate::psflg::ACTIVE | crate::psflg::ACTIVE_SYS | crate::psflg::DIRTY_ACTIVE_SYS)
+/// The status atom of a process state word.
+// Port of erts/emulator/beam/erl_process.c (erts_process_state2status), OTP-29.1.1.
+pub(crate) fn erts_process_state2status(state: u32) -> Term {
+    use crate::psflg;
+    use arinsal_term::atoms;
+
+    Term::atom(if state & psflg::FREE != 0 {
+        atoms::FREE
+    } else if state & psflg::EXITING != 0 {
+        atoms::EXITING
+    } else if state & psflg::GC != 0 {
+        atoms::GARBAGE_COLLECTING
+    } else if state & psflg::SUSPENDED != 0 {
+        atoms::SUSPENDED
+    } else if state
+        & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS)
         != 0
     {
-        "runnable"
+        atoms::RUNNING
+    } else if state & (psflg::ACTIVE | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) != 0 {
+        atoms::RUNNABLE
     } else {
-        "waiting"
+        atoms::WAITING
+    })
+}
+
+/// The status of `pid`: that of its state word while the process table has it, `free` while
+/// a scheduler has it in `esdp->free_process`, `undefined` otherwise.
+// Port of erts/emulator/beam/erl_process.c (erts_process_status), OTP-29.1.1.
+pub(crate) fn erts_process_status(pid: Pid) -> Term {
+    use arinsal_term::atoms;
+
+    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
+        return Term::atom(atoms::UNDEFINED);
+    };
+    if let Some(state) = scheduler.with_proc_state(pid, |state| state.load(Ordering::Acquire)) {
+        return erts_process_state2status(state);
     }
+    // The owner clears `free_process` under its run queue lock before it can pass the
+    // thread progress that frees the process.
+    let free = crate::sched_data_key::erts_normal_schedulers()
+        .iter()
+        .any(|esdp| {
+            let _rq = esdp.runq().lock();
+            esdp.free_process().is_some_and(|p| p.pid() == pid)
+        });
+    Term::atom(if free { atoms::FREE } else { atoms::UNDEFINED })
 }

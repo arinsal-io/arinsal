@@ -514,7 +514,7 @@ pub(crate) mod generators {
                 // will always fail.
                 let o = st.ops.op_mut(op);
                 o.op = GENOP_JUMP_1;
-                o.arity = 1;
+                o.set_arity(1);
                 o.set_a(0, fail);
                 return Some(op);
             }
@@ -605,7 +605,9 @@ pub(crate) mod generators {
             i += 6;
         }
 
-        if st.ops.op(op).arity > 4 && st.ops.op(op).a(4).val == AM_PRIVATE_APPEND && alloc.val != 0
+        if st.ops.op(op).arity() > 4
+            && st.ops.op(op).a(4).val == AM_PRIVATE_APPEND
+            && alloc.val != 0
         {
             let th = st.new_op(GENOP_TEST_HEAP_2, 2);
             {
@@ -717,7 +719,7 @@ pub(crate) mod generators {
             Some(key_term) => {
                 let o = st.ops.op_mut(op);
                 o.op = GENOP_I_GET_HASH_3;
-                o.arity = 3;
+                o.set_arity(3);
                 o.set_a(0, src);
                 o.set_a(1, arg(TAG_U, pd_make_hx(key_term)));
                 o.set_a(2, dst);
@@ -725,7 +727,7 @@ pub(crate) mod generators {
             None => {
                 let o = st.ops.op_mut(op);
                 o.op = GENOP_I_GET_2;
-                o.arity = 2;
+                o.set_arity(2);
                 o.set_a(0, src);
                 o.set_a(1, dst);
             }
@@ -776,14 +778,14 @@ pub(crate) mod generators {
             Some(key_term) => {
                 let o = st.ops.op_mut(op);
                 o.op = GENOP_I_GET_MAP_ELEMENT_HASH_5;
-                o.arity = 5;
+                o.set_arity(5);
                 o.set_a(3, arg(TAG_U, hashmap_make_hash(key_term)));
                 o.set_a(4, value);
             }
             None => {
                 let o = st.ops.op_mut(op);
                 o.op = GENOP_I_GET_MAP_ELEMENT_4;
-                o.arity = 4;
+                o.set_arity(4);
                 o.set_a(3, value);
             }
         }
@@ -996,14 +998,14 @@ pub(crate) mod generators {
                     };
                     let o = st.ops.op_mut(op);
                     o.op = GENOP_MOVE_2;
-                    o.arity = 2;
+                    o.set_arity(2);
                     o.set_a(0, arg(TAG_Q, literal));
                     o.set_a(1, dst);
                 } else {
                     {
                         let o = st.ops.op_mut(op);
                         o.op = GENOP_I_MAKE_FUN3_4;
-                        o.arity = 4;
+                        o.set_arity(4);
                     }
                     debug_assert!(st.ops.op(op).uses_def_args());
                     st.ops.op_mut(op).spill(4 + entry_num_free as usize, 0);
@@ -1025,7 +1027,7 @@ pub(crate) mod generators {
 
         let o = st.ops.op_mut(op);
         o.op = GENOP_I_LAMBDA_ERROR_1;
-        o.arity = 1;
+        o.set_arity(1);
         o.set_a(0, arg(TAG_O, 0));
         Some(op)
     }
@@ -1183,7 +1185,7 @@ pub(crate) mod generators {
             } else {
                 o.op = GENOP_I_SELECT_VAL_BINS_3;
             }
-            o.arity = 3;
+            o.set_arity(3);
         }
         debug_assert!(st.ops.op(op).uses_def_args());
         st.ops.op_mut(op).spill(arity, 0);
@@ -1249,13 +1251,13 @@ pub(crate) mod generators {
         }
 
         // The C code gives each select_val `3 + Size.val` operands and then raises `arity` by two
-        // per value, so the arity ends above the allocation; the capacity covers it.
+        // per value, so the arity ends above the allocation; the capacity covers it, and the
+        // arity `3 + Size.val + a[2]` the C code ends with is set once the list is split.
         let capacity = 3 + 2 * size.val as usize;
         let op1 = st.new_op(GENOP_SELECT_VAL_3, 3);
         st.ops.op_mut(op1).spill(capacity, 0);
         {
             let o = st.ops.op_mut(op1);
-            o.arity = 3 + size.val as usize;
             o.set_a(0, src);
             // We use [] instead of a failure label to indicate a fallthrough to next instruction
             // if none of the values match. That way, we don't have to create a new label
@@ -1268,7 +1270,6 @@ pub(crate) mod generators {
         st.ops.op_mut(op2).spill(capacity, 0);
         {
             let o = st.ops.op_mut(op2);
-            o.arity = 3 + size.val as usize;
             o.set_a(0, src);
             o.set_a(1, fail);
             o.set_a(2, arg(TAG_U, 0));
@@ -1286,11 +1287,15 @@ pub(crate) mod generators {
             debug_assert!(label.ty == TAG_F);
             o.set_a(dst, value);
             o.set_a(dst + 1, label);
-            o.arity += 2;
             let mut count = o.a(2);
             count.val += 2;
             o.set_a(2, count);
             i += 2;
+        }
+        for op in [op1, op2] {
+            let o = st.ops.op_mut(op);
+            let arity = 3 + size.val as usize + o.a(2).val as usize;
+            o.set_arity(arity);
         }
         debug_assert!(st.ops.op(op1).a(2).val > 0);
         debug_assert!(st.ops.op(op2).a(2).val > 0);

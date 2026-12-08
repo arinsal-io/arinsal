@@ -15,7 +15,7 @@ use crate::monitor_link::node_type;
 use crate::natives::erl_process::{
     CreateError, ErlSpawnOpts, ParseResult, erl_create_process, erts_parse_spawn_opts,
 };
-use crate::proc_create::{AliasMode, ProcessMonitor};
+use crate::proc_create::ProcessMonitor;
 use crate::{ERTS_PROC_LOCK_MAIN, Pid};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{
@@ -270,7 +270,7 @@ pub(crate) extern "C" fn monitor_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u
 pub(crate) extern "C" fn monitor_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
-    let Some((add_oflags, tag)) = crate::signals::monitor_opts_flags(args[2]) else {
+    let Some((add_oflags, tag)) = erts_monitor_opts(args[2]) else {
         return badarg_ext(p, Term::atom(atoms::BADOPT)).word();
     };
     monitor(p, args[0], args[1], add_oflags, tag).word()
@@ -456,17 +456,41 @@ fn monitor_process(
     ref_term
 }
 
-/// The monitor reference with `ERTS_ML_FLG_PRIO_ML` when the `priority` option was given
-/// (bif.c erts_monitor_opts).
-pub(crate) fn prio_ml(
-    reference: crate::monitor_link::MonitorReference,
-    priority: bool,
-) -> crate::monitor_link::MonitorReference {
-    if priority {
-        reference.with_prio_ml()
-    } else {
-        reference
-    }
+/// `erts_monitor_opts(opts, &tag)`: the `add_oflags` (`ERTS_ML_FLG_PRIO_ML` and the
+/// `ERTS_ML_STATE_ALIAS_*` state) and the tag (`None` for `THE_NON_VALUE`); `None` is the
+/// `(Uint32) ~0` of a bad option list.
+// Port of erts/emulator/beam/bif.c:702 (erts_monitor_opts), OTP-29.1.1.
+pub(crate) fn erts_monitor_opts(opts: Term) -> Option<(u32, Option<Term>)> {
+    use crate::monitor_link::node_flag;
+    let mut add_oflags = 0;
+    let mut tag = None;
+    let mut bad = false;
+    crate::signals::each_list_item(opts, |opt| {
+        if bad {
+            return;
+        }
+        if opt == Term::atom(atoms::PRIORITY) {
+            add_oflags |= node_flag::PRIO_ML;
+            return;
+        }
+        match arinsal_term::erl_term::tuple_pair(opt) {
+            Some((key, value)) if key == Term::atom(atoms::ALIAS) => {
+                add_oflags &= !node_flag::STATE_ALIAS_MASK;
+                if value == Term::atom(atoms::EXPLICIT_UNALIAS) {
+                    add_oflags |= node_flag::STATE_ALIAS_UNALIAS;
+                } else if value == Term::atom(atoms::DEMONITOR) {
+                    add_oflags |= node_flag::STATE_ALIAS_DEMONITOR;
+                } else if value == Term::atom(atoms::REPLY_DEMONITOR) {
+                    add_oflags |= node_flag::STATE_ALIAS_ONCE;
+                } else {
+                    bad = true;
+                }
+            }
+            Some((key, value)) if key == Term::atom(atoms::TAG) => tag = Some(value),
+            _ => bad = true,
+        }
+    })?;
+    (!bad).then_some((add_oflags, tag))
 }
 
 #[cold]
@@ -2028,13 +2052,17 @@ pub(crate) extern "C" fn alias_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64
 }
 
 fn alias(p: &mut crate::CP<'_>, opts: Term) -> Term {
-    let mut mode = AliasMode::ExplicitUnalias;
-    let mut priority = false;
+    use crate::monitor_link::node_flag;
+    let mut flags = node_flag::STATE_ALIAS_UNALIAS;
     let mut bad = false;
     let proper = crate::signals::each_list_item(opts, |option| match option.as_atom() {
-        Some(atom) if atom == atoms::EXPLICIT_UNALIAS => mode = AliasMode::ExplicitUnalias,
-        Some(atom) if atom == atoms::REPLY => mode = AliasMode::ReplyDemonitor,
-        Some(atom) if atom == atoms::PRIORITY => priority = true,
+        Some(atom) if atom == atoms::EXPLICIT_UNALIAS => {
+            flags = (flags & !node_flag::STATE_ALIAS_MASK) | node_flag::STATE_ALIAS_UNALIAS;
+        }
+        Some(atom) if atom == atoms::REPLY => {
+            flags = (flags & !node_flag::STATE_ALIAS_MASK) | node_flag::STATE_ALIAS_ONCE;
+        }
+        Some(atom) if atom == atoms::PRIORITY => flags |= node_flag::PRIO_ALIAS,
         _ => bad = true,
     });
     if proper.is_none() || bad {
@@ -2046,10 +2074,11 @@ fn alias(p: &mut crate::CP<'_>, opts: Term) -> Term {
     let reference = crate::natives::erl_bif_unique::erts_make_pid_ref(p);
     p.monitors_mut()
         .insert(crate::proc_create::ProcessMonitor::create_alias(
-            crate::proc_create::monitor_reference(reference, Some(mode), priority),
+            reference,
+            flags,
             me.into(),
         ));
-    if priority {
+    if flags & node_flag::PRIO_ALIAS != 0 {
         p.prio_item_added(crate::receive::PrioItemType::Alias);
     }
     reference
@@ -2535,51 +2564,6 @@ fn parse_float(c_p: *mut ProcessHeader, p: &mut crate::CP<'_>, bytes: &[u8]) -> 
     )
 }
 
-/// `integer_to_binary/1` and `/2`.
-// Port of erts/emulator/beam/binary.c (integer_to_binary_1, integer_to_binary_2), OTP-29.1.1.
-pub(crate) extern "C" fn integer_to_binary_1(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    let args = bif_args::<1>(reg);
-    integer_to_binary_for_base(c_p, &args)
-}
-
-/// `integer_to_binary/2`.
-// Port of erts/emulator/beam/binary.c (integer_to_binary_2), OTP-29.1.1.
-pub(crate) extern "C" fn integer_to_binary_2(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    let args = bif_args::<2>(reg);
-    integer_to_binary_for_base(c_p, &args)
-}
-
-fn integer_to_binary_for_base(c_p: *mut ProcessHeader, args: &[Term]) -> u64 {
-    let p = &mut crate::CP::bif_p(c_p);
-    let result = if args.len() == 1 {
-        arinsal_arith::integer_to_binary_decimal(
-            args[0],
-            &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
-        )
-    } else {
-        arinsal_arith::integer_to_binary(
-            args[0],
-            args[1],
-            &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
-        )
-    };
-    match result {
-        Ok(result) => crate::native_hooks::raw(result),
-        Err(arinsal_arith::ArithError::Badarith | arinsal_arith::ArithError::Badarg) => {
-            bif_badarg(c_p)
-        }
-        Err(_) => bif_system_limit(c_p),
-    }
-}
-
 /// `exit/1`.
 // Port of erts/emulator/beam/bif.c (exit_1), OTP-29.1.1.
 pub(crate) extern "C" fn exit_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
@@ -2960,11 +2944,6 @@ pub(crate) extern "C" fn dt_restore_tag_1(c_p: *mut ProcessHeader, reg: *mut u64
 /// itself overwrites it, an ordinary trap leaves it.
 pub(crate) const ERTS_SCHED_BIF_TRAP_MARKER: usize = 1;
 
-/// `reg[0..len]` of a BIF's `(c_p, reg, I)` as the scheduler's X register array.
-fn with_bif_reg<R>(reg: *mut u64, len: usize, f: impl FnOnce(&mut [Term]) -> R) -> R {
-    crate::raw::bif_regs::with_bif_reg(reg, len, f)
-}
-
 /// Port of erts/emulator/beam/bif.c:5589 (schedule), OTP-29.1.1: `erts_nfunc_schedule` with
 /// `BeamOpCodeAddr(op_call_bif_W)`.
 #[allow(clippy::too_many_arguments)]
@@ -3043,21 +3022,19 @@ pub(crate) extern "C" fn dirty_bif_exception(
 
 /// Port of erts/emulator/beam/bif.c:5650 (erts_schedule_bif), OTP-29.1.1: schedule `bif` as the
 /// process's next call (on a dirty scheduler of `sched_type`, or through [`call_bif`] on a
-/// normal one), with `argv` as its arguments; `argc < 0` reschedules the original call `mfa`.
-/// `proc` is the BIF's `c_p`: the process itself, or a dirty shadow process standing for it.
-/// `reg` is the BIF's register array, the `esdp->registers->x_reg_array` erts_nfunc_schedule
-/// writes the arguments to.
+/// normal one), with the `argc` terms at `argv` as its arguments; `argc < 0` reschedules the
+/// original call `mfa`. `proc` is the BIF's `c_p`: the process itself, or a dirty shadow
+/// process standing for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn erts_schedule_bif(
     proc: *mut ProcessHeader,
-    reg: *mut u64,
     argv: *const Term,
-    argv_len: usize,
     i: u64,
     mfa: &'static arinsal_term::ErtsCodeMfa,
     bif: crate::bif_table::Bif,
     sched_type: crate::SchedulerType,
-    (module, func): (Term, Term),
+    module: Term,
+    func: Term,
     argc: i32,
 ) -> u64 {
     use crate::{SchedulerType, psflg};
@@ -3068,25 +3045,27 @@ pub(crate) fn erts_schedule_bif(
         SchedulerType::DirtyIo => (psflg::DIRTY_IO_PROC, bif as usize, 0),
         SchedulerType::Normal => (0, crate::bif_table::bif!(call_bif), bif as usize),
     };
-    let (module, func, argc, argv_len) = if argc < 0 {
-        // Reschedule original call; `argv` is the original argument prefix in `reg`.
+    let (module, func, argc) = if argc < 0 {
+        // Reschedule original call.
         (
             crate::native_hooks::from_raw(mfa.module),
             crate::native_hooks::from_raw(mfa.function),
             mfa.arity,
-            mfa.arity,
         )
     } else {
-        (module, func, argc as usize, argv_len)
+        (module, func, argc as usize)
     };
-    let argv = (argv, argv_len);
-    let len = argc.max(mfa.arity);
+    let argv = (argv, argc);
     if let Some(next) = crate::erl_nfunc_sched::shadow_next(p.process()) {
         crate::raw::dirty_shadow::with_main_lock(next, |c_p| {
             if next.is_exiting() {
                 return;
             }
             crate::natives::raw::bset_proc_dirty_psflg(c_p, set);
+            // erts_nfunc_schedule: `esdp = erts_get_scheduler_data()` (the dirty scheduler),
+            // `reg = esdp->registers->x_reg_array.d`.
+            let reg = crate::erts_get_scheduler_data(crate::beam_common::erts_sched_x_reg_array)
+                .expect("a dirty BIF runs on a dirty scheduler");
             let current = crate::natives::raw::nfunc_current(c_p);
             let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(
                 crate::natives::raw::nfunc_psd(c_p),
@@ -3102,39 +3081,6 @@ pub(crate) fn erts_schedule_bif(
                 )
             });
             let abi = &mut p.heap_mut().abi;
-            with_bif_reg(reg, len, |reg| {
-                schedule(
-                    crate::erl_nfunc_sched::nfunc_at(nep),
-                    first,
-                    crate::erl_nfunc_sched::UsedProc {
-                        i: &mut abi.i,
-                        arity: &mut abi.arity,
-                        freason: &mut abi.exc.freason,
-                    },
-                    reg,
-                    (dbif, ibif),
-                    (module, func),
-                    argv,
-                )
-            });
-        });
-    } else {
-        crate::natives::nif::bset_running_dirty_psflg(p, set);
-        // Port of erts/emulator/beam/erl_nfunc_sched.c:93 (erts_nfunc_schedule:
-        // `ERTS_VBUMP_ALL_REDS(c_p)` on a normal scheduler), OTP-29.1.1.
-        crate::bif_traps::vbump_all_reds(p);
-        let current = p.heap().abi.current.cast::<arinsal_term::ErtsCodeMfa>();
-        let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(p.psd_mut(), mfa.arity).as_ptr();
-        let first = (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| {
-            (
-                crate::erl_nfunc_sched::nfunc_argv(nep),
-                mfa,
-                i as usize,
-                current,
-            )
-        });
-        let abi = &mut p.heap_mut().abi;
-        with_bif_reg(reg, len, |reg| {
             schedule(
                 crate::erl_nfunc_sched::nfunc_at(nep),
                 first,
@@ -3147,8 +3093,40 @@ pub(crate) fn erts_schedule_bif(
                 (dbif, ibif),
                 (module, func),
                 argv,
+            );
+        });
+    } else {
+        crate::natives::nif::bset_running_dirty_psflg(p, set);
+        // Port of erts/emulator/beam/erl_nfunc_sched.c:93 (erts_nfunc_schedule:
+        // `ERTS_VBUMP_ALL_REDS(c_p)` on a normal scheduler), OTP-29.1.1.
+        crate::bif_traps::vbump_all_reds(p);
+        // erts_nfunc_schedule: `esdp = erts_proc_sched_data(c_p)`,
+        // `reg = esdp->registers->x_reg_array.d`.
+        let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
+        let current = p.heap().abi.current.cast::<arinsal_term::ErtsCodeMfa>();
+        let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(p.psd_mut(), mfa.arity).as_ptr();
+        let first = (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| {
+            (
+                crate::erl_nfunc_sched::nfunc_argv(nep),
+                mfa,
+                i as usize,
+                current,
             )
         });
+        let abi = &mut p.heap_mut().abi;
+        schedule(
+            crate::erl_nfunc_sched::nfunc_at(nep),
+            first,
+            crate::erl_nfunc_sched::UsedProc {
+                i: &mut abi.i,
+                arity: &mut abi.arity,
+                freason: &mut abi.exc.freason,
+            },
+            reg,
+            (dbif, ibif),
+            (module, func),
+            argv,
+        );
     }
     arinsal_term::THE_NON_VALUE
 }
@@ -3165,14 +3143,13 @@ pub(crate) fn erts_reschedule_bif(
 ) -> u64 {
     erts_schedule_bif(
         proc,
-        argv,
         argv.cast::<Term>(),
-        mfa.arity,
         i,
         mfa,
         dbf,
         sched_type,
-        (Term::NON_VALUE, Term::NON_VALUE),
+        Term::NON_VALUE,
+        Term::NON_VALUE,
         -1,
     )
 }

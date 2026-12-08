@@ -351,8 +351,8 @@ unsafe fn erts_proc_sig_fetch__(
     // new private length before the in-queue state bits are published.
     unsafe {
         let state = &(*c_p).heap.abi.state;
-        if buffers && let Some(args) = input.flush_buffers_locked(queue) {
-            crate::erl_process::erts_scheduler().schedule_later_op_args(args);
+        if buffers {
+            input.flush_buffers_locked(queue);
         }
         let (spliced, set) = if queue.is_empty() {
             if state.load(Ordering::Relaxed) & psflg::SIG_IN_Q == 0 {

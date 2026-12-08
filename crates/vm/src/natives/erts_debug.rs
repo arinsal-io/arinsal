@@ -114,7 +114,7 @@ type ScheduleMfas = [Option<(&'static str, &'static str, u8)>; 2];
 // ERTS_HAVE_OS_MONOTONIC_TIME_SUPPORT: ERTS_MONOTONIC_TO_MSEC(erts_os_monotonic_time())),
 // OTP-29.1.1.
 pub(crate) fn erts_timestamp_millis() -> u64 {
-    (arinsal_erts_process::erl_time_sup::erts_os_monotonic_time() / 1_000_000) as u64
+    (crate::erl_time_sup::erts_os_monotonic_time() / 1_000_000) as u64
 }
 
 /// Report a slice to each monitor session whose limit it exceeded.
@@ -556,7 +556,7 @@ pub(crate) extern "C" fn erts_debug_dirty_3(c_p: *mut ProcessHeader, reg: *mut u
     let [kind, arg1, arg2] = crate::bif_table::bif_args::<3>(reg);
     let mfa = crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_DEBUG_DIRTY_3).mfa();
     let (sched_type, bif, function): (_, crate::bif_table::Bif, _) = match arg_name(kind) {
-        Some("normal") => return dirty_test(c_p, reg, "normal", arg1, arg2, i),
+        Some("normal") => return dirty_test(c_p, "normal", arg1, arg2, i),
         Some("dirty_cpu") => (SchedulerType::DirtyCpu, erts_debug_dirty_cpu_2, "dirty_cpu"),
         Some("dirty_io") => (SchedulerType::DirtyIo, erts_debug_dirty_io_2, "dirty_io"),
         _ => return crate::natives::bif::bif_badarg(c_p),
@@ -564,17 +564,13 @@ pub(crate) extern "C" fn erts_debug_dirty_3(c_p: *mut ProcessHeader, reg: *mut u
     let argv = [arg1, arg2];
     crate::natives::bif::erts_schedule_bif(
         c_p,
-        reg,
         argv.as_ptr(),
-        argv.len(),
         i,
         mfa,
         bif,
         sched_type,
-        (
-            crate::atom_cache::put("erts_debug"),
-            crate::atom_cache::put(function),
-        ),
+        crate::atom_cache::put("erts_debug"),
+        crate::atom_cache::put(function),
         2,
     )
 }
@@ -587,7 +583,7 @@ pub(crate) extern "C" fn erts_debug_dirty_cpu_2(
     i: u64,
 ) -> u64 {
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
-    dirty_test(c_p, reg, "dirty_cpu", arg1, arg2, i)
+    dirty_test(c_p, "dirty_cpu", arg1, arg2, i)
 }
 
 /// `erts_debug:dirty_io/2`.
@@ -598,19 +594,12 @@ pub(crate) extern "C" fn erts_debug_dirty_io_2(
     i: u64,
 ) -> u64 {
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
-    dirty_test(c_p, reg, "dirty_io", arg1, arg2, i)
+    dirty_test(c_p, "dirty_io", arg1, arg2, i)
 }
 
 /// Port of erts/emulator/beam/beam_debug.c:1230 (dirty_test), OTP-29.1.1. `c_p` is the process
 /// on a normal scheduler, the dirty shadow process on a dirty one.
-fn dirty_test(
-    c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    kind: &'static str,
-    arg1: Term,
-    arg2: Term,
-    i: u64,
-) -> u64 {
+fn dirty_test(c_p: *mut ProcessHeader, kind: &'static str, arg1: Term, arg2: Term, i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     if arg_name(arg1) == Some("reschedule") {
         // Reschedule operation after decrement of two until we reach zero. Switch between
@@ -658,15 +647,14 @@ fn dirty_test(
         let bif = &BIF_TABLE[bif_number];
         return crate::natives::bif::erts_schedule_bif(
             c_p,
-            reg,
             argv.as_ptr(),
-            argc,
             i,
             trap_export(bif_number).mfa(),
             bif.implementation,
             sched_type,
-            (bif.module, bif.name),
-            bif.arity,
+            bif.module,
+            bif.name,
+            argc,
         );
     }
     let scheduler = crate::erl_process::erts_scheduler_if_started();
@@ -967,33 +955,31 @@ pub(crate) fn erts_handle_yielded_alcu_blockscan(
     };
 
     if more {
-        let Some(esdp) = esdp else {
+        if esdp.is_none() {
             // Regular aux thread; keep going without waiting for thread progress.
             return true;
-        };
+        }
         // Normal scheduler: wait for thread progress before re-linking dummy carriers or freeing.
         queue.pending_next_op = scanner.blockscan.take_next_op();
         drop(queue);
         crate::erts_schedule_thr_prgr_later_op(
-            esdp,
             continue_scan_after_thr_prgr,
             std::ptr::null_mut(),
             yield_data.later_op.get(),
         );
         false
     } else {
-        let Some(esdp) = esdp else {
+        if esdp.is_none() {
             let finished = queue.current.take();
             queue.current = queue.waiting.pop_front();
             let has_next = queue.current.is_some();
             drop(queue);
             drop(finished);
             return has_next;
-        };
+        }
         let _ = scanner.blockscan.take_next_op();
         drop(queue);
         crate::erts_schedule_thr_prgr_later_op(
-            esdp,
             next_scanner_after_thr_prgr,
             std::ptr::null_mut(),
             yield_data.later_op.get(),
@@ -1412,16 +1398,7 @@ fn internal_state_tuple_get(
         // Port of erts/emulator/beam/erl_bif_info.c:4602-4608 ({process_status, Pid}), OTP-29.1.1.
         "process_status" => {
             let pid = crate::Pid::from_term(value)?;
-            if Some(pid) == p.process().self_pid() {
-                return Some(Term::atom(atoms::RUNNING));
-            }
-            // Port of erts/emulator/beam/erl_process.c:9304 (erts_process_status), OTP-29.1.1.
-            let status = if crate::process::process_alive(pid) {
-                crate::atom_cache::put(crate::process::remote_status(pid))
-            } else {
-                Term::atom(atoms::UNDEFINED)
-            };
-            Some(status)
+            Some(crate::process::erts_process_status(pid))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4626-4664 ({link_list, Pid}), OTP-29.1.1.
         "link_list" => {

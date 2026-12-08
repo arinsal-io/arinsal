@@ -195,7 +195,7 @@ impl crate::CP<'_> {
             origin.kind(),
             crate::monitor_link::node_type::MONITOR_TIME_OFFSET
         );
-        let priority = origin.prio_ml();
+        let priority = origin.flags() & crate::monitor_link::node_flag::PRIO_ML != 0;
         let custom_tag = origin.copy_persistent_tag();
         let (field, cnt) = self.convert_prepared_exit_signal(
             next,
@@ -257,7 +257,7 @@ impl crate::CP<'_> {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
             return 4;
         }
-        let priority = origin.prio_ml();
+        let priority = origin.flags() & crate::monitor_link::node_flag::PRIO_ML != 0;
         let tagged = origin.flags() & crate::monitor_link::node_flag::TAG != 0;
         // erl_proc_sig_queue.c (convert_prepared_down_message): token `am_undefined`.
         let words = MessageWords {
@@ -312,7 +312,7 @@ impl crate::CP<'_> {
     ) -> (i32, bool) {
         let state = self.proc_ptr().proc_state().load(Ordering::Relaxed);
         let reference = origin.reference_term();
-        let priority = origin.prio_ml();
+        let priority = origin.flags() & crate::monitor_link::node_flag::PRIO_ML != 0;
         if origin.spawn_pending() {
             // Port of erts/emulator/beam/erl_proc_sig_queue.c:4864-4900
             // (convert_to_down_message, ERTS_ML_FLG_SPAWN_PENDING), OTP-29.1.1: the

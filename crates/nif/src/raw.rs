@@ -11,7 +11,6 @@ use crate::{
 };
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
-use arinsal_term::monitor_link::MonitorReference;
 use arinsal_term::raw::magic_bin::MagicMonitor;
 use arinsal_term::{
     BinaryRef, FloatRef, ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder,
@@ -126,6 +125,51 @@ unsafe extern "Rust" {
     ) -> Result<(), crate::res_monitor::ResourceMonitor>;
     #[link_name = "erts_proc_sig_send_demonitor"]
     fn c_erts_proc_sig_send_demonitor(origin: ResourceMonitor);
+}
+
+// erl_nif.c calls these erl_time_sup.c functions, which read `erts_get_scheduler_data()`;
+// the VM defines them next to `ErtsSchedulerData` and the link binds them as in beam.smp.
+unsafe extern "Rust" {
+    #[link_name = "erts_napi_convert_time_unit"]
+    fn erts_napi_convert_time_unit_ffi(val: i64, from: i32, to: i32) -> i64;
+    #[link_name = "erts_napi_monotonic_time"]
+    fn erts_napi_monotonic_time_ffi(time_unit: i32) -> i64;
+    #[link_name = "erts_napi_time_offset"]
+    fn erts_napi_time_offset_ffi(time_unit: i32) -> i64;
+    #[link_name = "erts_get_now_micros"]
+    fn get_now_micros_ffi() -> i64;
+    #[link_name = "erts_get_now_cpu"]
+    fn erts_get_now_cpu_ffi() -> (i64, i64, i64);
+}
+
+/// `erts_napi_convert_time_unit` (erl_time_sup.c).
+pub(crate) fn erts_napi_convert_time_unit(val: i64, from: i32, to: i32) -> i64 {
+    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
+    unsafe { erts_napi_convert_time_unit_ffi(val, from, to) }
+}
+
+/// `erts_napi_monotonic_time` (erl_time_sup.c).
+pub(crate) fn erts_napi_monotonic_time(time_unit: i32) -> i64 {
+    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
+    unsafe { erts_napi_monotonic_time_ffi(time_unit) }
+}
+
+/// `erts_napi_time_offset` (erl_time_sup.c).
+pub(crate) fn erts_napi_time_offset(time_unit: i32) -> i64 {
+    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
+    unsafe { erts_napi_time_offset_ffi(time_unit) }
+}
+
+/// `get_now` (erl_time_sup.c) in microseconds.
+pub(crate) fn get_now_micros() -> i64 {
+    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
+    unsafe { get_now_micros_ffi() }
+}
+
+/// `erts_get_now_cpu` (erl_time_sup.c).
+pub(crate) fn erts_get_now_cpu() -> (i64, i64, i64) {
+    // SAFETY: arinsal_vm defines the symbol with this Rust signature.
+    unsafe { erts_get_now_cpu_ffi() }
 }
 
 unsafe extern "C" {
@@ -417,7 +461,7 @@ pub(crate) fn release_resource(data: *mut c_void) {
 /// Allocate the pair whose target points at the resource payload.
 pub(crate) fn create_resource_monitor(
     owner: &MagicBin,
-    reference: MonitorReference,
+    reference: arinsal_term::Term,
     target: Term,
 ) -> (ResourceMonitor, ResourceMonitor) {
     let resource = owner.payload_ptr::<Resource>().expect("a resource binary");

@@ -493,7 +493,7 @@ fn resume_trace_process(process: ProcRef) {
 /// Schedule the zero-reference session destructor on a normal scheduler.
 // Port of erts/emulator/beam/erl_bif_trace.c:1189 (tracer_session_destructor), OTP-29.1.1.
 pub(crate) fn schedule_trace_session_destroy_aux(session: &crate::trace::ErtsTraceSession) {
-    let scheduler_id = arinsal_erts_process::current_normal_scheduler().map_or(1, |id| id + 1);
+    let scheduler_id = crate::current_normal_scheduler().map_or(1, |id| id + 1);
     crate::code_ix::raw::schedule_code_mod_aux(
         scheduler_id,
         trace_session_destroy_aux,
@@ -890,7 +890,7 @@ pub(crate) fn erts_trace_flags(
 /// Whether the thread's CPU clock runs, as checked before `erts_cpu_timestamp` is first set.
 // Port of erts/emulator/beam/erl_bif_trace.c (trace, `cpu_ts`), OTP-29.1.1.
 fn cputime_works() -> bool {
-    use arinsal_erts_process::erl_time_sup::sys_get_cputime;
+    use crate::erl_time_sup::sys_get_cputime;
     let nanos = |tp: rustix::time::Timespec| tp.tv_sec * 1_000_000_000 + tp.tv_nsec;
     let start = nanos(sys_get_cputime());
     let mut stop = start;

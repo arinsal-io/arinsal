@@ -1,4 +1,5 @@
-//! Link symbols for binaries that use `arinsal_term` without the VM (crate tests, examples).
+//! Link symbols for binaries that use `arinsal_term` without the VM (crate tests, examples),
+//! including the no-scheduler erts functions of `arinsal_erts_process`.
 //! The VM defines these in erl_fun.c / export.c / erl_hl_timer.c / erl_node_tables.c ports;
 //! a test binary links this crate instead (`use arinsal_term_test_symbols as _;`).
 
@@ -6,6 +7,8 @@ use arinsal_term::{Atom, ExportEntry, FunEntry};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
+
+arinsal_erts_process::vm_less_scheduler_symbols!();
 
 type FunKey = (Atom, u32, u8, [u8; 16]);
 type ExportKey = (Atom, Atom, u32);

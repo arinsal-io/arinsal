@@ -188,24 +188,6 @@ pub(crate) fn register_test_progress(
     unsafe { register_managed_thread(progress, Some(id), callbacks, false, false) };
 }
 
-/// Bind `esdp` as this thread's scheduler data for the synchronous duration of `f` in unit tests.
-#[cfg(test)]
-pub(crate) fn with_test_scheduler_data<R>(
-    esdp: &arinsal_erts_process::ErtsSchedulerData,
-    f: impl FnOnce() -> R,
-) -> R {
-    struct Guard(arinsal_erts_process::sched_data_key::Previous);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            // SAFETY: restores the binding set on this thread in reverse order.
-            unsafe { arinsal_erts_process::sched_data_key::restore(&self.0) };
-        }
-    }
-    // SAFETY: `esdp` outlives `_guard`, which restores the previous binding before returning.
-    let _guard = Guard(unsafe { arinsal_erts_process::sched_data_key::set(&raw const *esdp) });
-    f()
-}
-
 /// Set `ATAG_BLK_HDR_FLG` in the header of the block whose payload starts at `payload` and write
 /// `tag` into its reserved `ATAG_SIZE` footer.
 // Port of erts/emulator/beam/erl_alloc_util.c:802-854 (`set_alloc_tag`), OTP-29.1.1.

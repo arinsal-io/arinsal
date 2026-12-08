@@ -54,7 +54,7 @@ pub mod termspec;
 mod threads;
 
 use arinsal_drv::erl_io_queue::ErtsIOQueue;
-use arinsal_drv::{errno_id, misc_aux_work, thr_queue};
+use arinsal_drv::{errno_id, thr_queue};
 use arinsal_erts_process::ssi;
 pub use msacc::raw::erts_msacc_init_thread;
 pub use timer::PortTimerReceiver;

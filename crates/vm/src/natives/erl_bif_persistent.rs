@@ -561,12 +561,7 @@ pub(crate) extern "C" fn erase_persistent_terms_0(
 // Port of erl_bif_persistent.c (put_common, persistent_term_erase_1, suspend_updater).
 fn publish(p: &mut crate::CP<'_>, update: TableUpdate, reds: usize, result: Term) -> Term {
     let data = raw::update_data(update);
-    let scheduled = crate::erts_schedule_thr_prgr_later_op_current(
-        table_updater,
-        data,
-        THR_PROG_OP.as_list_node(),
-    );
-    assert!(scheduled, "persistent-term update runs on a scheduler");
+    crate::erts_schedule_thr_prgr_later_op(table_updater, data, THR_PROG_OP.as_list_node());
     UPDATE_TABLE_PERMISSION.suspend_updater(p);
     bif::bump_reds(p, i32::try_from(reds).unwrap_or(i32::MAX));
     yield_to(

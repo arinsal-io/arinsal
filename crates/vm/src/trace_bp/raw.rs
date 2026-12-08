@@ -244,7 +244,7 @@ pub(super) struct BpSchedIx<'a> {
 /// scheduler takes `erts_dirty_bp_ix_mtx`. Dropping the result is `release_bp_sched_ix`.
 // Port of erts/emulator/beam/beam_bp.c (acquire_bp_sched_ix, release_bp_sched_ix), OTP-29.1.1.
 pub(super) fn acquire_bp_sched_ix() -> BpSchedIx<'static> {
-    match arinsal_erts_process::current_normal_scheduler() {
+    match crate::current_normal_scheduler() {
         Some(ix) => BpSchedIx {
             normal: Some(ix),
             _dirty: None,

@@ -91,12 +91,17 @@ impl From<ExecError> for ModuleError {
     }
 }
 
-/// Where an embedded literal word lives (`literals[index].patches` of a data word).
+/// `struct patch { Label where; ... }` of `literals[index].patches`: the word that holds the
+/// literal, resolved against the code holder when the loader patches it.
+// Port of erts/emulator/beam/jit/beam_jit_common.hpp (BeamModuleAssembler::patch),
+// OTP-29.1.1.
 #[derive(Clone, Copy)]
-enum LiteralDataSite {
-    /// Byte offset of an inline text-section data word.
+pub(super) enum Patch {
+    /// A literal-pool word of the text, by relocation id (`embed_constant`).
+    Pool(usize),
+    /// Byte offset of an inline text-section data word (`embed_vararg_rodata`).
     Text(usize),
-    /// Index of a read-only data word.
+    /// Index of a read-only data word (`embed_vararg_rodata` into `rodata`).
     Rodata(usize),
 }
 
@@ -166,19 +171,13 @@ pub struct BeamModuleAssembler {
     pub(super) rodata_label_patches: Vec<(usize, Label)>,
     /// Literal relocations to read-only words: (literal id, word index).
     pub(super) rodata_pointer_patches: Vec<(usize, usize)>,
-    /// `literals[index].patches`: literal table index to literal-pool relocation IDs.
-    pub(super) literals: std::collections::HashMap<i64, Vec<usize>>,
+    /// `literals[index].patches`: literal table index to the words holding the literal.
+    pub(super) literals: std::collections::HashMap<i64, Vec<Patch>>,
     /// `strings` patch offsets and their literal-pool relocation IDs.
     strings: Vec<(u64, usize)>,
     /// `imports[index].patches`: import table index to literal-pool relocation IDs.
     pub(super) imports: std::collections::HashMap<u32, Vec<usize>>,
     pub(super) lambdas: IdMap<Vec<usize>>,
-    /// `literals[index].patches` entries that are embedded data words rather than literal-pool
-    /// loads: inline text data (byte offset) or read-only words (word index).
-    literal_data_patches: Vec<(i64, LiteralDataSite)>,
-    /// The `literal_data_patches` after codegen: span-text offsets of the data words of each
-    /// literal index.
-    literal_data_sites: std::collections::HashMap<i64, Vec<usize>>,
     /// `beam`: the file the assembler is currently emitting.
     pub(crate) beam_file: crate::common::raw::BeamFileRef,
     /// `beam->types.entries`, indexed by the type index carried in typed register operands.
@@ -228,13 +227,12 @@ pub struct BeamModuleAssembler {
     /// Offset right after the current function's entry label (its `i_breakpoint_trampoline`).
     entry_offset: Option<usize>,
     entry_label: Option<Label>,
-    /// `num_functions` of the constructor: sizes the image's `BeamCodeHeader`.
-    function_count: usize,
-    /// `beamasm_embed_bss`: the zeroed sections of the image's head (the line and debug
-    /// tables), each with its size.
-    bss: Vec<(&'static str, usize)>,
-    /// `beamasm_embed_rodata`: the read-only data sections after the code (the string table,
-    /// the attribute and compile chunks, the checksum).
+    /// `code_header`: the label of the module's `BeamCodeHeader` at the start of the text,
+    /// with the room of `functions[0..=num_functions]` (absent in a NIF stub assembler).
+    code_header: Option<(Label, usize)>,
+    /// `beamasm_embed_rodata` / `beamasm_embed_bss`: the named sections of the `.rodata`
+    /// section, after the vararg words, in embedding order (the line and debug tables, the
+    /// string table, the attribute and compile chunks, the checksum).
     rodata: Vec<(&'static str, Vec<u8>)>,
     /// Return address of the latest emitted native exception branch, as used by `emit_line`.
     pub(super) last_error_offset: usize,
@@ -256,19 +254,22 @@ pub struct BeamModuleAssembler {
 }
 
 /// The state of erts' `CodeHolder` after `BeamAssembler::codegen` relocated the code to its
-/// base: the label offsets and the literal-pool sites, against the executable span.
+/// base: the label offsets and the literal-pool sites, against the executable span. The text
+/// starts at the base (with the code header first), the `.rodata` section follows it.
 struct Placed {
-    /// Executable address of the span (`getBaseAddress()` is `base + text_offset`).
+    /// `getBaseAddress()`: executable address of the text, which starts the span.
     base: usize,
-    /// Byte offset in the span of the text, after the head (code header, function table, BSS).
-    text_offset: usize,
+    /// Byte offset of the base in the span's writable view (`rw_base`).
+    span_offset: usize,
     /// Byte length of the text (`a.offset()` after codegen).
     text_size: usize,
-    /// `code.label_offset_from_base(label)`, from the text start.
+    /// Byte offset from the base of the `.rodata` section.
+    rodata_offset: usize,
+    /// `code.label_offset_from_base(label)`.
     labels: arinsal_a64::buf::LabelTable,
-    /// Byte offset from the text start of each literal-pool word, by relocation id.
+    /// Byte offset from the base of each literal-pool word, by relocation id.
     literal_relocations: Vec<usize>,
-    /// The span offset of each embedded BSS and read-only data section, by label.
+    /// Byte offset from the base of each named `.rodata` section, by label.
     sections: Vec<(&'static str, usize)>,
 }
 
@@ -427,8 +428,10 @@ impl BeamModuleAssembler {
                     Word::Value(value) => self.code.data_u64(value),
                     Word::Literal(index) => {
                         self.code.data_u64(self.beamfile_get_literal(index));
-                        self.literal_data_patches
-                            .push((index, LiteralDataSite::Text(site)));
+                        self.literals
+                            .entry(index)
+                            .or_default()
+                            .push(Patch::Text(site));
                     }
                     Word::Label(label) => {
                         self.code.data_u64(0);
@@ -447,8 +450,10 @@ impl BeamModuleAssembler {
                     Word::Value(value) => self.rodata_words.push(value),
                     Word::Literal(literal) => {
                         self.rodata_words.push(self.beamfile_get_literal(literal));
-                        self.literal_data_patches
-                            .push((literal, LiteralDataSite::Rodata(index)));
+                        self.literals
+                            .entry(literal)
+                            .or_default()
+                            .push(Patch::Rodata(index));
                     }
                     Word::Label(label) => {
                         self.rodata_words.push(0);
@@ -465,7 +470,10 @@ impl BeamModuleAssembler {
     fn load_literal(&mut self, dst: Gpr, index: i64) -> Result<(), ModuleError> {
         self.preserve_cache(&[dst], |this| {
             let relocation = this.code.ldr_literal_reloc(dst)?;
-            this.literals.entry(index).or_default().push(relocation);
+            this.literals
+                .entry(index)
+                .or_default()
+                .push(Patch::Pool(relocation));
             Ok(())
         })
     }
@@ -504,8 +512,6 @@ impl BeamModuleAssembler {
             strings: Vec::new(),
             imports: std::collections::HashMap::new(),
             lambdas: IdMap::default(),
-            literal_data_patches: Vec::new(),
-            literal_data_sites: std::collections::HashMap::new(),
             beam_file: Default::default(),
             beam_types: vec![ArgType::ANY],
             code_label_patches: Vec::new(),
@@ -531,8 +537,7 @@ impl BeamModuleAssembler {
             bif_fragments: crate::raise_frag::BifFragments::default(),
             entry_offset: None,
             entry_label: None,
-            function_count: 0,
-            bss: Vec::new(),
+            code_header: None,
             rodata: Vec::new(),
             last_error_offset: 0,
             arith_fail: 0,
@@ -581,26 +586,41 @@ impl BeamModuleAssembler {
             .map(|(_, listing)| std::mem::take(listing))
     }
 
-    /// `beamasm_embed_bss(ba, label, size)`: `size` zeroed bytes in the image under `label`.
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:567-570 (beamasm_embed_bss) and
-    // arm/beam_asm_module.cpp (BeamModuleAssembler::embed_zeros), OTP-29.1.1.
+    /// `beamasm_embed_bss(ba, label, size)`: `size` zeroed bytes in the `.rodata` section
+    /// under `label`.
+    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:613-618 (beamasm_embed_bss) and
+    // beam_jit_common.cpp:174-182 (BeamAssemblerCommon::embed_bss), OTP-29.1.1.
     pub fn embed_bss(&mut self, label: &'static str, size: usize) {
-        self.bss.push((label, size));
+        self.rodata.push((label, vec![0; size]));
     }
 
     /// `beamasm_embed_rodata(ba, label, data, size)`: a copy of `data` in the image under
     /// `label`.
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:560-565 (beamasm_embed_rodata) and
-    // arm/beam_asm_module.cpp (BeamModuleAssembler::embed_rodata), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:603-611 (beamasm_embed_rodata) and
+    // beam_jit_common.cpp:163-172 (BeamAssemblerCommon::embed_rodata), OTP-29.1.1.
     pub fn embed_rodata(&mut self, label: &'static str, data: &[u8]) {
         self.rodata.push((label, data.to_vec()));
     }
 
-    /// The number of functions of the module, which sizes its `BeamCodeHeader`.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (BeamModuleAssembler::
-    // BeamModuleAssembler(ga, mod, num_labels, num_functions, file)), OTP-29.1.1.
-    pub fn set_function_count(&mut self, function_count: usize) {
-        self.function_count = function_count;
+    /// `BeamModuleAssembler(ga, mod, num_labels, num_functions, file)`: a module assembler
+    /// whose text starts with the module's `BeamCodeHeader` and `functions[0..=num_functions]`,
+    /// bound as `code_header`.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:84-102 (BeamModuleAssembler::
+    // BeamModuleAssembler), OTP-29.1.1.
+    pub fn with_code_header(num_functions: usize) -> Result<Self, ModuleError> {
+        let mut this = Self::new();
+        let code_header = this.code.new_label();
+        this.code.emit(|e| e.align(2))?;
+        this.code.bind(code_header)?;
+        // `embed_zeros(sizeof(BeamCodeHeader) + sizeof(ErtsCodeInfo *) * num_functions)`; the
+        // header ends with `functions[1]`, so the table has room for the module end.
+        let size = std::mem::size_of::<BeamCodeHeader>() + 8 * num_functions;
+        debug_assert_eq!(size % 8, 0);
+        for _ in 0..size / 8 {
+            this.code.data_u64(0);
+        }
+        this.code_header = Some((code_header, num_functions));
+        Ok(this)
     }
 
     /// Moves past an exception return address before the next line mapping is registered.
@@ -2372,17 +2392,20 @@ impl BeamModuleAssembler {
     }
 
     /// `codegen(allocator, &executable, &writable, in_hdr, &out_exec_hdr, &out_rw_hdr)`:
-    /// moves the module into executable memory (the head with the code header and the BSS
-    /// sections, the code, the literal pool and the read-only data sections), copies `in_hdr`
-    /// into the module's header and fills its `on_load` and function table (each function's
-    /// `ErtsCodeInfo`, then the end of the module code). Returns the span (both views) and the
-    /// executable header address. The assembler keeps the placement for the `get_code` and
-    /// `patch_*` calls of `beam_load_finish_emit` and `beam_load_finalize_code`.
+    /// moves the module into executable memory (the text, which starts with the code header,
+    /// then the `.rodata` section), copies `in_hdr` into the module's header and fills its
+    /// `on_load` and function table (each function's `ErtsCodeInfo`, then the end of the
+    /// module code). Returns the span (both views) and the executable header address. The
+    /// assembler keeps the placement for the `get_code` and `patch_*` calls of
+    /// `beam_load_finish_emit` and `beam_load_finalize_code`.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:217-256 (BeamModuleAssembler::codegen)
     // and 108-140 (BeamAssembler::codegen), jit/beam_jit_main.cpp:620-633 (beamasm_codegen),
     // OTP-29.1.1.
     pub fn codegen(&mut self, in_hdr: &BeamCodeHeader) -> Result<(CodeMemory, usize), ModuleError> {
-        if self.functions.len() > self.function_count {
+        let (code_header, num_functions) = self.code_header.ok_or(ModuleError::InvalidOperand(
+            "module assembler has no code header",
+        ))?;
+        if self.functions.len() > num_functions {
             return Err(ModuleError::InvalidOperand(
                 "more functions than the code header holds",
             ));
@@ -2402,43 +2425,26 @@ impl BeamModuleAssembler {
         let (mut words, labels, literal_relocations) =
             std::mem::take(&mut self.code).finish_with_labels_and_relocations()?;
         let code_bytes_len = words.len() * 4;
-        let rodata_offset = (code_bytes_len + 7) & !7;
-        let string_offset = rodata_offset + self.rodata_words.len() * 8;
-        // The read-only data sections follow the literal pool, each on a word boundary.
+        // The `.rodata` section (alignment 8) follows the text: the vararg words, then the
+        // embedded sections back to back, as `embed_rodata` / `embed_bss` emit them.
+        let rodata_offset = code_bytes_len.next_multiple_of(8);
         let mut rodata_at = Vec::with_capacity(self.rodata.len());
-        let mut total_bytes = string_offset;
+        let mut total_bytes = rodata_offset + self.rodata_words.len() * 8;
         for (_, data) in &self.rodata {
             rodata_at.push(total_bytes);
-            total_bytes = (total_bytes + data.len()).next_multiple_of(8);
+            total_bytes += data.len();
         }
-        // The image starts with the module's BeamCodeHeader and `functions[0..=n]`, then the
-        // BSS sections; the head is rounded to 64 bytes so the code keeps its alignment.
-        let mut bss_at = Vec::with_capacity(self.bss.len());
-        let mut head = std::mem::size_of::<crate::common::beam_code::BeamCodeHeader>()
-            + 8 * self.function_count;
-        for &(_, size) in &self.bss {
-            bss_at.push(head);
-            head = (head + size).next_multiple_of(8);
-        }
-        let head = head.next_multiple_of(64);
-        let mut memory = CodeMemory::new(head + total_bytes.max(4))?;
-        let code_header = memory.alloc(head + total_bytes.max(4))?;
-        let offset = code_header + head;
-        let mut sections: Vec<(&'static str, usize)> = self
-            .bss
+        let mut memory = CodeMemory::new(total_bytes)?;
+        let base = memory.alloc(total_bytes)?;
+        let sections: Vec<(&'static str, usize)> = self
+            .rodata
             .iter()
-            .zip(&bss_at)
-            .map(|(&(label, _), &at)| (label, code_header + at))
+            .zip(&rodata_at)
+            .map(|((label, _), &at)| (*label, at))
             .collect();
-        sections.extend(
-            self.rodata
-                .iter()
-                .zip(&rodata_at)
-                .map(|((label, _), &at)| (*label, offset + at)),
-        );
 
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:130-133 (codegen), OTP-29.1.1.
-        let code_base = memory.ptr_at(offset) as usize;
+        let code_base = memory.ptr_at(base) as usize;
         labels.relocate(&mut words, code_base);
         for (site, label) in std::mem::take(&mut self.code_label_patches) {
             let address = code_base + *labels.get(&label).expect("select label is bound");
@@ -2454,12 +2460,11 @@ impl BeamModuleAssembler {
             arinsal_a64::buf::LabelTable::write_address(&mut words, site, address);
         }
         let rodata_sections = std::mem::take(&mut self.rodata);
-        memory.write(offset, total_bytes, |dst| {
+        memory.write(base, total_bytes, |dst| {
             for ((_, data), &at) in rodata_sections.iter().zip(&rodata_at) {
                 dst[at..at + data.len()].copy_from_slice(data);
             }
             let (text, rodata) = dst.split_at_mut(rodata_offset);
-            let data = &mut rodata[..string_offset - rodata_offset];
             for (chunk, word) in text[..code_bytes_len]
                 .as_chunks_mut::<4>()
                 .0
@@ -2469,7 +2474,7 @@ impl BeamModuleAssembler {
                 *chunk = word.to_le_bytes();
             }
             text[code_bytes_len..].fill(0);
-            for (chunk, word) in data
+            for (chunk, word) in rodata
                 .as_chunks_mut::<8>()
                 .0
                 .iter_mut()
@@ -2481,24 +2486,19 @@ impl BeamModuleAssembler {
         if let Some((path, listing)) = &self.logger {
             let _ = std::fs::write(path, listing);
         }
-        let literal_data_patches = std::mem::take(&mut self.literal_data_patches);
-        for (index, site) in literal_data_patches {
-            let site = match site {
-                LiteralDataSite::Text(site) => site,
-                LiteralDataSite::Rodata(word) => rodata_offset + word * 8,
-            };
-            self.literal_data_sites.entry(index).or_default().push(site);
-        }
         self.placed = Some(Placed {
-            base: memory.as_ptr() as usize,
-            text_offset: offset,
+            base: code_base,
+            span_offset: base,
             text_size: code_bytes_len,
+            rodata_offset,
             labels,
             literal_relocations,
             sections,
         });
-        // `code_hdr_rw` is the header in the writable view; `in_hdr`, `on_load` and the
-        // function table go through it.
+        // `code_hdr_rw` is the header in the writable view at
+        // `code.label_offset_from_base(code_header)`; `in_hdr`, `on_load` and the function
+        // table go through it.
+        let header_offset = base + self.placed()?.labels[&code_header];
         let mut hdr = *in_hdr;
         hdr.on_load = self.get_on_load().unwrap_or(0);
         let mut head = hdr.head_words().to_vec();
@@ -2508,14 +2508,15 @@ impl BeamModuleAssembler {
                 .ok_or(ModuleError::InvalidOperand("function label is unbound"))?;
             head.push(ci as u64);
         }
-        let module_end = self.get_base_address().expect("placed") + code_bytes_len;
+        // `module_end = code.base_address() + a.offset()`.
+        let module_end = code_base + code_bytes_len;
         head.push(module_end as u64);
-        memory.write(code_header, head.len() * 8, |dst| {
+        memory.write(header_offset, head.len() * 8, |dst| {
             for (chunk, word) in dst.as_chunks_mut::<8>().0.iter_mut().zip(&head) {
                 *chunk = word.to_le_bytes();
             }
         })?;
-        let code_hdr = memory.ptr_at(code_header) as usize;
+        let code_hdr = memory.ptr_at(header_offset) as usize;
         Ok((memory, code_hdr))
     }
 
@@ -2530,7 +2531,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:78-80 (getBaseAddress), OTP-29.1.1.
     pub fn get_base_address(&self) -> Option<usize> {
         let placed = self.placed.as_ref()?;
-        Some(placed.base + placed.text_offset)
+        Some(placed.base)
     }
 
     /// `a.offset()` after codegen: the size of the module code from the base address.
@@ -2545,7 +2546,7 @@ impl BeamModuleAssembler {
     pub fn get_code(&self, label: u32) -> Option<usize> {
         let label = self.labels.get(label)?;
         let placed = self.placed.as_ref()?;
-        Some(placed.base + placed.text_offset + *placed.labels.get(&label)?)
+        Some(placed.base + *placed.labels.get(&label)?)
     }
 
     /// `getLambda(index)`: the code of lambda `index` (its trampoline).
@@ -2553,7 +2554,7 @@ impl BeamModuleAssembler {
     pub fn get_lambda(&self, index: u32) -> Option<usize> {
         let label = *self.lambda_labels.get(&index)?;
         let placed = self.placed.as_ref()?;
-        Some(placed.base + placed.text_offset + *placed.labels.get(&label)?)
+        Some(placed.base + *placed.labels.get(&label)?)
     }
 
     /// `functions`: the label of each function, in emission order.
@@ -2581,7 +2582,16 @@ impl BeamModuleAssembler {
 
     /// The span offset of the literal-pool word of `relocation`.
     fn literal_site(placed: &Placed, relocation: usize) -> usize {
-        placed.text_offset + placed.literal_relocations[relocation]
+        placed.span_offset + placed.literal_relocations[relocation]
+    }
+
+    /// `rw_base + getOffset(patch.where)`: the span offset of a literal patch.
+    fn patch_site(placed: &Placed, patch: Patch) -> usize {
+        match patch {
+            Patch::Pool(relocation) => Self::literal_site(placed, relocation),
+            Patch::Text(offset) => placed.span_offset + offset,
+            Patch::Rodata(word) => placed.span_offset + placed.rodata_offset + word * 8,
+        }
     }
 
     /// `patchCatches(rw_base)`: allocates a catch index for every `catch` handler, chaining
@@ -2593,7 +2603,6 @@ impl BeamModuleAssembler {
         let mut catch_no = crate::raw::BEAM_CATCHES_NIL;
         for &(site, handler) in &self.catch_patches {
             let handler = placed.base
-                + placed.text_offset
                 + *placed
                     .labels
                     .get(&handler)
@@ -2608,7 +2617,7 @@ impl BeamModuleAssembler {
             let mut words = [0u8; 8];
             words[..4].copy_from_slice(&movz.to_le_bytes());
             words[4..].copy_from_slice(&movk.to_le_bytes());
-            rw.write_bytes(placed.text_offset + site, &words)?;
+            rw.write_bytes(placed.span_offset + site, &words)?;
         }
         Ok(catch_no)
     }
@@ -2656,11 +2665,8 @@ impl BeamModuleAssembler {
         lit: u64,
     ) -> Result<(), ModuleError> {
         let placed = self.placed()?;
-        for &relocation in self.literals.get(&index).into_iter().flatten() {
-            rw.write_bytes(Self::literal_site(placed, relocation), &lit.to_le_bytes())?;
-        }
-        for &site in self.literal_data_sites.get(&index).into_iter().flatten() {
-            rw.write_bytes(placed.text_offset + site, &lit.to_le_bytes())?;
+        for &patch in self.literals.get(&index).into_iter().flatten() {
+            rw.write_bytes(Self::patch_site(placed, patch), &lit.to_le_bytes())?;
         }
         Ok(())
     }

@@ -5,7 +5,7 @@
 //! leader advances the global value once every managed thread confirmed it or waits. A
 //! thread that needs every managed thread to pass a point (`block`) sets a flag that the
 //! managed threads honour at their next progress update. Operations scheduled with
-//! [`erts_schedule_thr_prgr_later_op`] run once the global value has reached `confirmed + 2`.
+//! erts_schedule_thr_prgr_later_op (erl_process.c, via [`enqueue_later_op`]) run once the global value has reached `confirmed + 2`.
 //!
 //! Unmanaged threads (dirty schedulers, the main thread) may block and unblock thread
 //! progress, and delay progress while they look at memory that a later operation frees
@@ -1447,101 +1447,41 @@ pub fn haw_thr_prgr_current_check_progress(cached: u64) -> bool {
     cached != VAL_WAITING && cached != current_value()
 }
 
-/// Port of erts/emulator/beam/erl_process.c:2351 (`erts_schedule_thr_prgr_later_op`).
-#[cfg(test)]
-pub fn erts_schedule_thr_prgr_later_op(
-    progress: &ThrProgress,
-    awdp: &mut AuxWorkLater,
-    aux_work: &AtomicU32,
-    later_func: fn(*mut ()),
-    later_data: *mut (),
-    lop: &mut ErtsThrPrgrLaterOp,
-) {
-    enqueue_later_op(progress, awdp, aux_work, later_func, later_data, lop, None);
-}
-
-/// Port of erts/emulator/beam/erl_process.c:2361 (`erts_schedule_thr_prgr_later_cleanup_op`).
-#[cfg(test)]
-pub fn erts_schedule_thr_prgr_later_cleanup_op(
-    progress: &ThrProgress,
-    awdp: &mut AuxWorkLater,
-    aux_work: &AtomicU32,
-    later_func: fn(*mut ()),
-    later_data: *mut (),
-    lop: &mut ErtsThrPrgrLaterOp,
-    size: usize,
-) {
-    enqueue_later_op(
-        progress,
-        awdp,
-        aux_work,
-        later_func,
-        later_data,
-        lop,
-        Some(size),
-    );
-}
-
-// Port of erl_process.c:2324 (`enqueue_later_op`), OTP-29.1.1.
-#[cfg(test)]
-pub(crate) fn enqueue_later_op(
-    progress: &ThrProgress,
-    awdp: &mut AuxWorkLater,
-    aux_work: &AtomicU32,
-    later_func: fn(*mut ()),
-    later_data: *mut (),
-    lop: &mut ErtsThrPrgrLaterOp,
-    cleanup_size: Option<usize>,
-) {
-    with_tpd(|tpd| {
-        let Some(tpd) = tpd.filter(|tpd| std::ptr::eq(Arc::as_ptr(&tpd.progress), progress)) else {
-            debug_assert!(
-                false,
-                "enqueue_later_op requires a normal scheduler (erts ASSERT esdp && !dirty)"
-            );
-            return;
-        };
-        // erts_thr_progress_later: read confirmed, then a full barrier, then current_to_later.
-        let later = current_to_later(tpd.confirmed);
-        fence(Ordering::SeqCst);
-        raw::enqueue(&mut awdp.later_op.list, later, later_func, later_data, lop);
-        // Port of erl_process.c:2344 (`set_aux_work_flags_wakeup_nob` in `enqueue_later_op`).
-        aux_work.fetch_or(SSI_AUX_WORK_THR_PRGR_LATER_OP, Ordering::Relaxed);
-        match cleanup_size {
-            Some(size) => haw_thr_prgr_later_cleanup_op_wakeup(tpd, awdp, later, size),
-            None => haw_thr_prgr_wakeup(tpd, awdp, later),
-        }
-    });
-}
-
-/// `enqueue_later_op` of a node already packed as `LaterOpArgs` (erts dirty/non-scheduler
-/// callers that first `erts_schedule_misc_aux_work`).
-///
-/// The scheduler sets its later-op flag using `set_aux_work_flags_wakeup_nob`.
-pub fn enqueue_later_op_args(
+// Port of erl_process.c:2324 (`enqueue_later_op`), OTP-29.1.1: link `lop` into the calling
+// normal scheduler's later-op list for `erts_thr_progress_later(esdp)`. `set_aux_work` is
+// `set_aux_work_flags_wakeup_nob(esdp->ssi, ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP)`, whose sleep
+// info lives above this crate. Returns `later` for the caller's wakeup.
+pub fn enqueue_later_op(
     awdp: &mut AuxWorkLater,
     set_aux_work: impl FnOnce(),
-    args: raw::LaterOpArgs,
-) {
+    later_func: fn(*mut ()),
+    later_data: *mut (),
+    lop: *mut ErtsThrPrgrLaterOp,
+) -> u64 {
+    // erts: `ASSERT(esdp && !ERTS_SCHEDULER_IS_DIRTY(esdp))`; only a managed thread has data.
+    let confirmed = with_tpd(|tpd| {
+        tpd.expect("enqueue_later_op on a normal scheduler")
+            .confirmed
+    });
+    // erts_thr_progress_later: read confirmed, then a full barrier, then current_to_later.
+    let later = current_to_later(confirmed);
+    fence(Ordering::SeqCst);
+    raw::enqueue(&mut awdp.later_op.list, later, later_func, later_data, lop);
+    set_aux_work();
+    later
+}
+
+/// `haw_thr_prgr_wakeup(awdp, val)` of the calling normal scheduler.
+// Port of erts/emulator/beam/erl_process.c (haw_thr_prgr_wakeup), OTP-29.1.1.
+pub fn erts_haw_thr_prgr_wakeup(awdp: &mut AuxWorkLater, val: u64) {
+    with_tpd(|tpd| haw_thr_prgr_wakeup(tpd.expect("managed thread"), awdp, val));
+}
+
+/// `haw_thr_prgr_later_cleanup_op_wakeup(awdp, val, size)` of the calling normal scheduler.
+// Port of erts/emulator/beam/erl_process.c (haw_thr_prgr_later_cleanup_op_wakeup), OTP-29.1.1.
+pub fn erts_haw_thr_prgr_later_cleanup_op_wakeup(awdp: &mut AuxWorkLater, val: u64, size: usize) {
     with_tpd(|tpd| {
-        let Some(tpd) = tpd else {
-            debug_assert!(
-                false,
-                "enqueue_later_op requires a normal scheduler (erts ASSERT esdp && !dirty)"
-            );
-            return;
-        };
-        // erts_thr_progress_later: read confirmed, then a full barrier, then current_to_later.
-        let later = current_to_later(tpd.confirmed);
-        fence(Ordering::SeqCst);
-        let cleanup_size = args.size;
-        args.enqueue(&mut awdp.later_op.list, later);
-        // Port of erl_process.c:2344 (`set_aux_work_flags_wakeup_nob` in `enqueue_later_op`).
-        set_aux_work();
-        match cleanup_size {
-            Some(size) => haw_thr_prgr_later_cleanup_op_wakeup(tpd, awdp, later, size),
-            None => haw_thr_prgr_wakeup(tpd, awdp, later),
-        }
+        haw_thr_prgr_later_cleanup_op_wakeup(tpd.expect("managed thread"), awdp, val, size);
     });
 }
 
@@ -1711,8 +1651,58 @@ mod tests {
 
     static AUX_WORK_FLAGS: AtomicU32 = AtomicU32::new(0);
 
+    // erl_process.c:2351/2361 on this test's managed thread: `enqueue_later_op`, then the
+    // wakeup of `erts_schedule_thr_prgr_later_op` / `erts_schedule_thr_prgr_later_cleanup_op`.
+    fn enqueue_on(
+        progress: &ThrProgress,
+        awdp: &mut AuxWorkLater,
+        aux_work: &AtomicU32,
+        later_func: fn(*mut ()),
+        later_data: *mut (),
+        lop: &mut ErtsThrPrgrLaterOp,
+    ) -> u64 {
+        assert!(with_tpd(|tpd| tpd.is_some_and(|tpd| std::ptr::eq(
+            Arc::as_ptr(&tpd.progress),
+            progress
+        ))));
+        enqueue_later_op(
+            awdp,
+            || {
+                aux_work.fetch_or(SSI_AUX_WORK_THR_PRGR_LATER_OP, Ordering::Relaxed);
+            },
+            later_func,
+            later_data,
+            lop,
+        )
+    }
+
+    fn schedule_later_op(
+        progress: &ThrProgress,
+        awdp: &mut AuxWorkLater,
+        aux_work: &AtomicU32,
+        later_func: fn(*mut ()),
+        later_data: *mut (),
+        lop: &mut ErtsThrPrgrLaterOp,
+    ) {
+        let later = enqueue_on(progress, awdp, aux_work, later_func, later_data, lop);
+        erts_haw_thr_prgr_wakeup(awdp, later);
+    }
+
+    fn schedule_later_cleanup_op(
+        progress: &ThrProgress,
+        awdp: &mut AuxWorkLater,
+        aux_work: &AtomicU32,
+        later_func: fn(*mut ()),
+        later_data: *mut (),
+        lop: &mut ErtsThrPrgrLaterOp,
+        size: usize,
+    ) {
+        let later = enqueue_on(progress, awdp, aux_work, later_func, later_data, lop);
+        erts_haw_thr_prgr_later_cleanup_op_wakeup(awdp, later, size);
+    }
+
     fn schedule_flag(progress: &ThrProgress, awdp: &mut AuxWorkLater, op: &mut FlagOp) {
-        erts_schedule_thr_prgr_later_op(
+        schedule_later_op(
             progress,
             awdp,
             &AUX_WORK_FLAGS,
@@ -1728,7 +1718,7 @@ mod tests {
         node: &mut ErtsThrPrgrLaterOp,
         size: usize,
     ) {
-        erts_schedule_thr_prgr_later_cleanup_op(
+        schedule_later_cleanup_op(
             progress,
             awdp,
             &AUX_WORK_FLAGS,
@@ -1967,7 +1957,7 @@ mod tests {
         fn parent_cb(data: *mut ()) {
             let nest = raw::later_data_mut::<Nest>(data);
             nest.ran_parent.fetch_add(1, Ordering::SeqCst);
-            erts_schedule_thr_prgr_later_cleanup_op(
+            schedule_later_cleanup_op(
                 raw::progress_from_ptr(nest.progress),
                 raw::aux_work_from_ptr(nest.awdp),
                 &AUX_WORK_FLAGS,
@@ -1995,7 +1985,7 @@ mod tests {
                     ran_parent: AtomicUsize::new(0),
                     ran_child: AtomicUsize::new(0),
                 };
-                erts_schedule_thr_prgr_later_op(
+                schedule_later_op(
                     &progress,
                     raw::aux_work_later_mut(&awdp),
                     &AUX_WORK_FLAGS,
@@ -2046,7 +2036,7 @@ mod tests {
                 .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                erts_schedule_thr_prgr_later_cleanup_op(
+                schedule_later_cleanup_op(
                     raw::progress_from_ptr(this.progress),
                     raw::aux_work_from_ptr(this.awdp),
                     &AUX_WORK_FLAGS,
@@ -2065,7 +2055,7 @@ mod tests {
                 .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                erts_schedule_thr_prgr_later_cleanup_op(
+                schedule_later_cleanup_op(
                     raw::progress_from_ptr(this.progress),
                     raw::aux_work_from_ptr(this.awdp),
                     &AUX_WORK_FLAGS,
@@ -2093,7 +2083,7 @@ mod tests {
                     .take(8)
                     .collect();
                 for parent in &mut parents {
-                    erts_schedule_thr_prgr_later_op(
+                    schedule_later_op(
                         &progress,
                         raw::aux_work_later_mut(&awdp),
                         &AUX_WORK_FLAGS,

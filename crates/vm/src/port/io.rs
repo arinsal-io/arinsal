@@ -343,7 +343,7 @@ pub(crate) fn monitor_process(port: &crate::drv::Port, pid: u64, monitor: u64) -
     let reference = crate::monitor_link::InlineReference::ordinary(monitor);
     let (origin, target_half) = crate::proc_create::ProcessMonitor::create(
         crate::monitor_link::node_type::MONITOR_PORT,
-        crate::monitor_link::MonitorReference::ordinary(reference.term()),
+        reference.term(),
         port.id(),
         target.into(),
         arinsal_term::Term::NIL,

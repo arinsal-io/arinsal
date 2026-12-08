@@ -1,4 +1,4 @@
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallOptions, CallResult, RefErl};
 
 // A send of refc binaries (whole, sub-binary, mixed iolist) is queued by reference and
 // written with writev, through partial writes on a small send buffer.
@@ -40,7 +40,16 @@ fn refc_binary_send_matches_erts() {
     reference
         .load("inet_refc_send", &beam)
         .expect("load inet_refc_send");
-    let expected = reference.call("inet_refc_send", "t", &[]);
+    // The program itself sleeps 14 x 200 ms and moves 20 MB through 4 KB socket buffers: erl
+    // needs about 3 s of the 5 s default call deadline on an idle machine and 7-10 s on a
+    // loaded one, so the deadline here is only a hang limit.
+    let options = CallOptions {
+        timeout_ms: Some(60_000),
+        ..CallOptions::default()
+    };
+    let expected = reference
+        .call_opts("inet_refc_send", "t", &[], &options)
+        .result;
     let mut vm = crate::common::node();
     crate::common::load_fresh(&mut vm, &beam);
     let actual = vm

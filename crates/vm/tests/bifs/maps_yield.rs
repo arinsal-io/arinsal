@@ -101,53 +101,50 @@ fn yielding_map_bifs_match_otp_29() {
 
     // erts_qsort seeds its pivot from scheduler-local random state, the compare
     // function pointer and the input array address (`utils.c:3681-3688`, called by
-    // `erl_map.c:777`), so constructor yields vary between otherwise equal OTP runs
-    // of this workload (from_list 12 or 13). Fifteen calls on one node are enough
-    // to see both values; five often miss one. Projection-only and merge counts do
-    // not use that randomized construction path.
-    let mut reference_counts = Vec::with_capacity(15);
-    for _ in 0..15 {
-        reference_counts.push(trap_counts(reference.call(
-            "maps_yield_diff",
-            "trap_count",
-            &[],
-        )));
-    }
-    for index in [3, 5, 6] {
-        let first = reference_counts[0][index];
-        assert!(
-            reference_counts.iter().all(|counts| counts[index] == first),
-            "deterministic OTP trap count at {index} varied: {reference_counts:?}"
-        );
-    }
-
-    let actual = vm
-        .eval_scheduled("maps_yield_diff", "trap_count", &[], 2)
-        .unwrap_or_else(|error| panic!("trap_count: {error}"));
-    let actual_counts = trap_counts(CallResult::Ok(actual.term));
+    // `erl_map.c:777`), so constructor yields vary between otherwise equal OTP runs of
+    // this workload (from_list 12 in 77% of runs, 13 in 23%, 14 rarely). One draw is
+    // therefore not bounded by the range of other draws, in erl either: sample both
+    // sides and require each median inside the other side's range. The sample count keeps
+    // that from failing erl against erl: resampling 4000 erl samples (each column 77% / 23%),
+    // 15 draws a side failed 0.16% of runs and 31 none of 400000. Projection-only and
+    // merge counts do not use that randomized construction path and must be equal.
+    const SAMPLES: usize = 31;
+    let reference_counts: Vec<_> = (0..SAMPLES)
+        .map(|_| trap_counts(reference.call("maps_yield_diff", "trap_count", &[])))
+        .collect();
+    let actual_counts: Vec<_> = (0..SAMPLES)
+        .map(|_| {
+            let actual = vm
+                .eval_scheduled("maps_yield_diff", "trap_count", &[], 2)
+                .unwrap_or_else(|error| panic!("trap_count: {error}"));
+            trap_counts(CallResult::Ok(actual.term))
+        })
+        .collect();
     eprintln!("maps_yield trap_count: OTP samples {reference_counts:?}; Arinsal {actual_counts:?}");
+    let sorted = |counts: &[Vec<i64>], index: usize| {
+        let mut column: Vec<i64> = counts.iter().map(|sample| sample[index]).collect();
+        column.sort_unstable();
+        column
+    };
     for index in [0, 1, 2, 4] {
-        let low = reference_counts
-            .iter()
-            .map(|counts| counts[index])
-            .min()
-            .unwrap();
-        let high = reference_counts
-            .iter()
-            .map(|counts| counts[index])
-            .max()
-            .unwrap();
+        let expected = sorted(&reference_counts, index);
+        let actual = sorted(&actual_counts, index);
+        let within = |column: &[i64], value| (column[0]..=column[SAMPLES - 1]).contains(&value);
         assert!(
-            (low..=high).contains(&actual_counts[index]),
-            "qsort-affected OTP trap count at {index} was {low}..={high} over fifteen runs; \
-             Arinsal was {} (samples {reference_counts:?})",
-            actual_counts[index]
+            within(&expected, actual[SAMPLES / 2]) && within(&actual, expected[SAMPLES / 2]),
+            "qsort-affected trap count at {index}: OTP {expected:?}, Arinsal {actual:?}"
         );
     }
     for index in [3, 5, 6] {
+        let expected = sorted(&reference_counts, index);
         similar_asserts::assert_eq!(
-            reference_counts[0][index],
-            actual_counts[index],
+            vec![expected[0]; SAMPLES],
+            expected,
+            "deterministic OTP trap count at {index}"
+        );
+        similar_asserts::assert_eq!(
+            expected,
+            sorted(&actual_counts, index),
             "deterministic trap count at {index}"
         );
     }

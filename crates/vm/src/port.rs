@@ -1721,10 +1721,10 @@ pub(crate) fn port_set_data(p: &mut crate::CP<'_>, port: Term, data: Term) -> Te
             };
             let old_data = handle.data.swap(new_data);
             if old_data == 0 {
-                raw::retire_data(handle.data.swap(0), handle.scheduler());
+                raw::retire_data(handle.data.swap(0));
                 return None;
             }
-            raw::retire_data(old_data, handle.scheduler());
+            raw::retire_data(old_data);
             Some(Term::atom(arinsal_term::atoms::TRUE))
         })
         .flatten();
@@ -2029,7 +2029,7 @@ fn terminate_port(handle: &Port) {
     }
     crate::ddll::port_closed(drv.driver());
     drv.cleanup_io();
-    raw::retire_data(handle.data.swap(0), handle.scheduler());
+    raw::retire_data(handle.data.swap(0));
     kill_port(handle);
     if drv.is_halting() && crate::drv::halt::port_finished() {
         raw::release_and_flush_exit(drv);

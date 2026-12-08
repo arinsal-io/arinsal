@@ -1109,7 +1109,7 @@ fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Term 
             if !state.has_pending_funs() {
                 release_code_stage_permission();
             }
-            crate::erl_process::erts_scheduler().erts_schedule_thr_prgr_later_op(
+            crate::erts_schedule_thr_prgr_later_op(
                 resume_purger,
                 std::ptr::null_mut(),
                 PURGER_LOP_DATA.as_list_node(),
@@ -1122,7 +1122,7 @@ fn purge(p: &mut crate::CP<'_>, name: &str, phase: &str, args: &[Term]) -> Term 
                 return purge_badarg(p, state);
             }
             if state.abort_prepare(erts_active_code_ix()) {
-                crate::erl_process::erts_scheduler().erts_schedule_thr_prgr_later_op(
+                crate::erts_schedule_thr_prgr_later_op(
                     finalize_purge_abort,
                     std::ptr::null_mut(),
                     PURGER_LOP_DATA.as_list_node(),
@@ -1349,7 +1349,7 @@ fn release_area_switch(p: &mut crate::CP<'_>) -> Term {
         arinsal_pterm::RlaSwitch::Publish { new_area } => {
             // publish_new_info (beam_bif_load.c:1835-1861): resume after thread progress, so
             // every scheduler has observed the new area and block index before scanning.
-            crate::erl_process::erts_scheduler().erts_schedule_thr_prgr_later_op(
+            crate::erts_schedule_thr_prgr_later_op(
                 rla_resume,
                 std::ptr::null_mut(),
                 LATER_LITERAL_AREA_SWITCH.as_list_node(),
@@ -1388,7 +1388,7 @@ fn rla_resume(_data: *mut ()) {
 /// Block literal-area release on the current normal scheduler.
 // Port of erts/emulator/beam/beam_bif_load.c:1654 (erts_block_release_literal_area), OTP-29.1.1.
 pub(crate) fn erts_block_release_literal_area() -> u32 {
-    let sched_ix = arinsal_erts_process::current_normal_scheduler()
+    let sched_ix = crate::current_normal_scheduler()
         .expect("erts_block_release_literal_area requires a normal scheduler");
     arinsal_pterm::global_store().block_release(sched_ix)
 }
@@ -1398,8 +1398,7 @@ pub(crate) fn erts_block_release_literal_area() -> u32 {
 pub(crate) fn erts_unblock_release_literal_area(sched_block_ix: u32) {
     if arinsal_pterm::global_store().unblock_release(sched_block_ix) {
         let scheduler = crate::erl_process::erts_scheduler();
-        let sched_id =
-            arinsal_erts_process::current_normal_scheduler().map_or(1, |worker| worker + 1);
+        let sched_id = crate::current_normal_scheduler().map_or(1, |worker| worker + 1);
         scheduler.erts_schedule_misc_aux_work(sched_id, wakeup_literal_area_collector);
     }
 }

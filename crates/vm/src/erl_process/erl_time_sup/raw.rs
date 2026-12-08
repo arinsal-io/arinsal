@@ -2,8 +2,7 @@
 //!
 //! Port of erts/emulator/beam/erl_time_sup.c and erts/emulator/beam/erl_time.h, OTP-29.1.1.
 
-use crate::ErtsSchedulerData;
-use crate::erl_time_sup::{
+use super::{
     ERTS_CLKTCK_RESOLUTION, ERTS_MONOTONIC_BEGIN, ERTS_MONOTONIC_END, ERTS_MONOTONIC_OFFSET_MSEC,
     ERTS_MONOTONIC_OFFSET_NATIVE, ERTS_MONOTONIC_OFFSET_NSEC, ERTS_MONOTONIC_OFFSET_SEC,
     ERTS_MONOTONIC_OFFSET_USEC, ERTS_MONOTONIC_TIME_UNIT, ErtsMonotonicTime, ErtsSystemTime,
@@ -11,8 +10,11 @@ use crate::erl_time_sup::{
     MONOTONIC_TIME_START_EXTERNAL, OsMonotonicTimeSource, OsSystemTimeSource, StartOffset,
     check_os_monotonic_time, update_last_mtime,
 };
-use crate::raw::sys_time::{self, erts_os_monotonic_time, erts_os_system_time, erts_os_times};
-use crate::twheel::TWheelTimer;
+use crate::ErtsSchedulerData;
+use arinsal_erts_process::raw::sys_time::{
+    self, erts_os_monotonic_time, erts_os_system_time, erts_os_times,
+};
+use arinsal_erts_process::twheel::TWheelTimer;
 use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
@@ -791,10 +793,7 @@ fn finalize_corrected_time_offset() -> (ErtsMonotonicTime, ErtsSystemTime) {
         let (os_mtime, stime) = erts_os_times();
         (os_mtime, stime, insts.curr)
     };
-    let esdp_ptr = crate::raw::sched_data_key::data();
-    // SAFETY: non-null scheduler TSD points to the current scheduler's live `ErtsSchedulerData`.
-    let esdp = (!esdp_ptr.is_null()).then(|| unsafe { &*esdp_ptr });
-    check_os_monotonic_time(esdp, os_mtime);
+    crate::sched_data_key::with_scheduler_data(|esdp| check_os_monotonic_time(esdp, os_mtime));
 
     if os_mtime < ci.os_mtime {
         eprintln!("OS monotonic time stepped backwards");

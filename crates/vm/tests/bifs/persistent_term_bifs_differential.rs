@@ -168,10 +168,13 @@ settle(Last, Same) ->
         New -> settle(New, 0)
     end.
 
+%% The blocks of a carrier abandoned to the carrier pool are listed under `mbcs_pool`, as
+%% {size, Size} without the max values; erlang:memory/0 counts both forms (acc_blocks_size).
 allocator_blocks(Allocator) ->
-    lists:sum([Size || {instance, _, Parts} <- erlang:system_info({allocator_sizes, Allocator}),
-                       {_, Fields} <- Parts, {blocks, Blocks} <- Fields,
-                       {_, Types} <- Blocks, {size, Size, _, _} <- Types]).
+    lists:sum([element(2, Entry)
+               || {instance, _, Parts} <- erlang:system_info({allocator_sizes, Allocator}),
+                  {_, Fields} <- Parts, {blocks, Blocks} <- Fields,
+                  {_, Types} <- Blocks, Entry <- Types, element(1, Entry) =:= size]).
 
 %% Every persistent_term BIF that makes a magic binary takes a reference number from the
 %% scheduler (erts_create_magic_binary), which the next make_ref/0 shows.
@@ -410,23 +413,11 @@ fn persistent_term_memory_after_many_puts_and_erases_matches_otp() {
         delta(expected, "ll_alloc", 0),
         "ll_alloc after put"
     );
-    // ll_alloc bytes the erases release beyond the table blocks: zero or more. Both nodes can
-    // keep blocks of earlier work (the fixture's load) through `wait deallocations` until other
-    // cleanup work runs, and the cleanup the erases schedule runs it. On Linux the erases then
-    // release a few hundred KB more than the puts took, on erl and on the VM.
-    let released_beyond_table =
-        |samples: [&OwnedTerm; 3]| -(delta(samples, "ll_alloc", 1) + delta(samples, "ll_alloc", 0));
-    let beyond_table = released_beyond_table(actual);
-    for (node, bytes) in [
-        ("VM", beyond_table),
-        ("erl", released_beyond_table(expected)),
-    ] {
-        assert!(
-            bytes >= 0,
-            "{node} kept {} ll_alloc bytes after the erases",
-            -bytes
-        );
-    }
+    similar_asserts::assert_eq!(
+        delta(actual, "ll_alloc", 1),
+        -delta(actual, "ll_alloc", 0),
+        "ll_alloc after erase"
+    );
     for (from, operation) in [(0, "put"), (1, "erase")] {
         // One literal area per term: {Key, I} and the key, 7 words after the 16-byte header,
         // in an 80-byte block. The allocator may give a block a few bytes more than asked (a
@@ -453,7 +444,7 @@ fn persistent_term_memory_after_many_puts_and_erases_matches_otp() {
         (put - reference_put).abs() <= 4096,
         "erlang:memory(system) after put: {put}, erl {reference_put}"
     );
-    let left = put + system(actual, 1) + beyond_table;
+    let left = put + system(actual, 1);
     assert!(
         left.abs() <= 4096,
         "erlang:memory(system) after erase: {left} bytes left"

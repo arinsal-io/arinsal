@@ -9,7 +9,6 @@
 
 mod raw;
 
-pub use arinsal_erts_process::erts_get_scheduler_id;
 pub use raw::{ProcSchedData, SchedDataAddr};
 pub(crate) use raw::{
     erts_dirty_cpu_scheduler_ix, erts_dirty_cpu_schedulers, erts_dirty_io_scheduler_ix,
@@ -17,6 +16,7 @@ pub(crate) use raw::{
 };
 
 use crate::ErtsSchedulerData;
+use arinsal_erts_process::{SchedulerType, sched_random, ssi, unique};
 
 /// The binding of one scheduler thread's data to the thread; dropping it clears the key, as
 /// a scheduler thread's data is torn down with the thread.
@@ -26,7 +26,7 @@ impl SchedDataKey {
     /// `erts_tsd_set(erts_sched_data_key, esdp)`: `esdp` stays bound until the returned
     /// guard drops; the caller keeps `esdp` in place and reaches it only through shared
     /// references for that time.
-    pub(crate) fn set(esdp: &ErtsSchedulerData) -> Self {
+    pub(crate) fn set(esdp: &'static ErtsSchedulerData) -> Self {
         Self(raw::set(esdp))
     }
 }
@@ -38,10 +38,127 @@ impl Drop for SchedDataKey {
 }
 
 /// `erts_get_scheduler_data()`: runs `f` on the calling scheduler thread's data, or returns
-/// `None` on a thread that is not a scheduler of a `T` runtime (erts: NULL).
+/// `None` on a thread that is not a scheduler (erts: NULL).
 #[inline]
 pub fn erts_get_scheduler_data<R>(f: impl for<'a> FnOnce(&'a ErtsSchedulerData) -> R) -> Option<R> {
     raw::with(|esdp| esdp.map(f))
+}
+
+/// `erts_get_scheduler_id()`: normal scheduler number, or zero on any other thread.
+// Port of erts/emulator/beam/erl_process.h (erts_get_scheduler_id), OTP-29.1.1.
+#[inline]
+pub fn erts_get_scheduler_id() -> usize {
+    erts_get_scheduler_data(|esdp| {
+        if esdp.sched_type == SchedulerType::Normal {
+            esdp.worker.map_or(0, |worker| worker + 1)
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Scheduler type of the calling thread (`esdp->type`), normal off-scheduler.
+#[inline]
+pub fn current_scheduler_type() -> SchedulerType {
+    erts_get_scheduler_data(|esdp| esdp.sched_type).unwrap_or(SchedulerType::Normal)
+}
+
+/// Zero-based index of the normal scheduler running on the calling thread (`esdp->no - 1`).
+// Port of erts/emulator/beam/erl_process.h (`erts_get_scheduler_data`, `erts_get_scheduler_id`),
+// OTP-29.1.1.
+#[inline]
+pub fn current_normal_scheduler() -> Option<usize> {
+    erts_get_scheduler_data(|esdp| esdp.worker).flatten()
+}
+
+/// `erts_no_schedulers` as seen from a scheduler thread.
+// Port of erts/emulator/beam/erl_process.c (`erts_init_scheduling`), OTP-29.1.1.
+pub fn current_normal_scheduler_count() -> Option<usize> {
+    erts_get_scheduler_data(|_| unique::normal_scheduler_count() as usize)
+}
+
+/// `erts_sched_local_random(additional_seed)`: hash of the calling scheduler's advancing
+/// `rand_state`, or of the shared no-scheduler state.
+// Port of erts/emulator/beam/erl_process.h (erts_sched_local_random), OTP-29.1.1.
+#[inline]
+pub fn erts_sched_local_random(additional_seed: u64) -> u32 {
+    erts_get_scheduler_data(|esdp| {
+        let state = esdp.rand_state.get();
+        esdp.rand_state.set(state.wrapping_add(1));
+        state
+    })
+    .map_or_else(
+        || sched_random::erts_sched_local_random_no_scheduler(additional_seed),
+        |state| {
+            sched_random::erts_sched_local_random_hash_64_to_32_shift(
+                state.wrapping_add(additional_seed),
+            )
+        },
+    )
+}
+
+/// Write the next ordinary-reference numbers from the current scheduler, or the global counter
+/// off-scheduler, into `ref_n`.
+// Port of erts/emulator/beam/erl_bif_unique.c:101-114 (`erts_make_ref_in_array`), OTP-29.1.1.
+#[inline]
+pub fn erts_make_ref_in_array(ref_n: &mut [u32; 3]) {
+    if erts_get_scheduler_data(|esdp| esdp.ref_unique.erts_sched_make_ref_in_array(ref_n)).is_none()
+    {
+        unique::global_make_ref_in_array(0, ref_n);
+    }
+}
+
+/// Next non-monotonic unique integer: the scheduler's `thr_id` and `unique` counter, or the
+/// global counter off-scheduler.
+// Port of erts/emulator/beam/erl_bif_unique.c (`unique_integer_bif`, `bld_unique_integer_term`),
+// OTP-29.1.1.
+#[inline]
+pub fn erts_unique_integer(positive: bool) -> i128 {
+    erts_get_scheduler_data(|esdp| esdp.ref_unique.bump_unique(positive))
+        .unwrap_or_else(|| unique::global_unique_integer(positive))
+}
+
+/// Notify the owner of an allocator instance that its delayed-deallocation queue has work.
+// Port of erts/emulator/beam/erl_process.c:2079 (erts_alloc_notify_delayed_dealloc), OTP-29.1.1.
+#[inline]
+pub fn erts_alloc_notify_delayed_dealloc(ix: usize) {
+    let flags = arinsal_erts_process::ERTS_SSI_AUX_WORK_DD;
+    match erts_get_scheduler_data(|esdp| {
+        if esdp.sched_type == SchedulerType::Normal {
+            esdp.schedule_aux_work_wakeup(ix, flags);
+            true
+        } else {
+            false
+        }
+    }) {
+        Some(true) => {}
+        _ => ssi::set_aux_work_flags_wakeup_relb(&ssi::aligned_sched_sleep_info()[ix], flags),
+    }
+}
+
+/// Ensure the allocator owner handles its pending carrier deallocations.
+// Port of erts/emulator/beam/erl_process.c:2092 (erts_alloc_ensure_handle_delayed_dealloc_call),
+// OTP-29.1.1.
+#[inline]
+pub fn erts_alloc_ensure_handle_delayed_dealloc_call(ix: usize) {
+    debug_assert!(
+        erts_get_scheduler_data(
+            |esdp| esdp.sched_type.is_dirty() || ix == esdp.aux_work_data.sched_id
+        )
+        .unwrap_or(true)
+    );
+    ssi::set_aux_work_flags_wakeup_nob(
+        &ssi::aligned_sched_sleep_info()[ix],
+        arinsal_erts_process::ERTS_SSI_AUX_WORK_DD,
+    );
+}
+
+/// `erts_get_scheduler_data()` for a caller that keeps the pointer: the permanent data of
+/// the calling scheduler thread, `None` elsewhere.
+#[inline]
+pub(crate) fn erts_get_scheduler_data_ref() -> Option<&'static ErtsSchedulerData> {
+    raw::with_static()
 }
 
 /// Bind the optional scheduler data returned by `erts_get_scheduler_data()` to a call.

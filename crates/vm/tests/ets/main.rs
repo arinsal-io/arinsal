@@ -12,6 +12,7 @@ mod ets_direct;
 mod ets_error_info;
 mod ets_flxctr;
 mod ets_gaps;
+mod ets_insert_reds;
 mod ets_memctr;
 mod ets_point_ops;
 mod ets_print_table;

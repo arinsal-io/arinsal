@@ -1121,8 +1121,8 @@ pub fn beamasm_new_assembler(
 ) -> Result<BeamModuleAssembler, CompileError> {
     let name = module_name(beam);
     let fail = |error: String| CompileError::Assemble(format!("{name}: {error}"));
-    let mut assembler = BeamModuleAssembler::new();
-    assembler.set_function_count(beam.code.function_count as usize);
+    let mut assembler = BeamModuleAssembler::with_code_header(beam.code.function_count as usize)
+        .map_err(|error| fail(format!("{error:?}")))?;
     assembler.set_beam_types(crate::beam_asm::beam_types(beam));
     assembler.set_yield_fragments(ga.yield_entries());
     assembler.set_arith_compare_shared(ga.arith_compare_shared());

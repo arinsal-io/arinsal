@@ -5,10 +5,10 @@
 
 use super::flxctr::FlxCtr;
 use super::{ETS_MISC_MEM_SIZE, MEM_COUNTER_ID};
+use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
 };
-use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
@@ -89,5 +89,5 @@ pub(in crate::db) fn erts_schedule_db_free(
     size: usize,
 ) {
     erts_db_alc_mem_update(counters, size, 0);
-    erts_schedule_thr_prgr_later_cleanup_op_from_thread(free_func, ptr.as_ptr().cast(), lop, size);
+    erts_schedule_thr_prgr_later_cleanup_op(free_func, ptr.as_ptr().cast(), lop, size);
 }

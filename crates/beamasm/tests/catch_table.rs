@@ -5,7 +5,7 @@ use arinsal_beamasm::module::{ArgVal, BeamModuleAssembler};
 /// it with `getCode` after codegen (the VM's load tests patch and run the catches).
 #[test]
 fn catch_handler_resolves_after_codegen() {
-    let mut assembler = BeamModuleAssembler::new();
+    let mut assembler = BeamModuleAssembler::with_code_header(2).unwrap();
     assembler.emit_i_func_label(1).unwrap();
     assembler.allocate(2, 0).unwrap();
     assembler.init_yregs(0, 2).unwrap();

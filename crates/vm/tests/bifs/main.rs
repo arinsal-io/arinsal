@@ -31,6 +31,8 @@ mod float_format_differential;
 mod guard_arith;
 mod guard_compare_differential;
 mod guard_fragment_results;
+mod integer_to_binary_differential;
+mod integer_to_list_differential;
 mod iolist_reductions;
 mod iolist_to_iovec_compat;
 mod light_bif_boundary_differential;

@@ -243,7 +243,7 @@ impl BufferArraySlot {
             func: release_array,
             data: buffers.as_ptr().cast(),
             lop: array.tail.free_item.get(),
-            size: Some(size_of::<SignalBuffers>()),
+            size: size_of::<SignalBuffers>(),
         })
     }
 }

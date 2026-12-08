@@ -42,3 +42,32 @@ run() ->
         .unwrap();
     assert_eq!(expected, CallResult::Ok(actual.term));
 }
+
+/// `split_binary/2` builds each part with `erts_build_sub_bitstring`: up to
+/// `ERL_ONHEAP_BITS_LIMIT` a heap copy, above it a sub-bitstring of the same `BinRef`, for
+/// byte-aligned and unaligned sources alike.
+#[test]
+fn split_binary_parts_are_built_as_erts_build_sub_bitstring() {
+    let reference = RefErl::start().expect("OTP 29 reference");
+    let source = r#"
+-module(split_binary_parts).
+-export([run/0]).
+run() ->
+    Unaligned = <<1:2, (binary:copy(<<7>>, 5000))/binary>>,
+    Aligned = binary:copy(<<9>>, 5000),
+    [{binary:referenced_byte_size(element(1, split_binary(B, N))),
+      bit_size(element(2, split_binary(B, N)))}
+     || B <- [Unaligned, Aligned], N <- [0, 1, 64, 65, 300]].
+"#;
+    let beam = reference
+        .compile_named("split_binary_parts", source, &[])
+        .unwrap();
+    reference.load("split_binary_parts", &beam).unwrap();
+    let expected = reference.call("split_binary_parts", "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled("split_binary_parts", "run", &[], 1)
+        .unwrap();
+    assert_eq!(expected, CallResult::Ok(actual.term));
+}

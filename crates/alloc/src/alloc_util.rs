@@ -6443,65 +6443,13 @@ erlang:halt(0).";
         similar_asserts::assert_eq!(arinsal_sizes, vec![64, 72, 80, 88]);
     }
 
+    // set_alloc_tag tags each block with the origin `erts_current_alloc_origin` returns (its
+    // scheduler priority is tested in arinsal_vm, which defines it next to ErtsSchedulerData);
+    // here, without scheduler data, every block is `system` / THE_NON_VALUE, and the blockscan
+    // reports the tags of the MBC and the SBC in separate sweeps.
     #[test]
-    fn set_alloc_tag_priority_and_scan_match_erts() {
-        use arinsal_erts_process::{
-            ERTS_NIF_MOD_UNLOADED, ERTS_PROCESS_I_OFFSET, ErtsAuxWorkData, ErtsDriverHead,
-            ErtsNifEnvHead, ErtsNifModHead, ErtsPortHead, ErtsProcessHead, ErtsSchedulerData,
-            SchedulerType, ssi, unique,
-        };
-        use std::sync::atomic::{AtomicU32, AtomicU64};
-
+    fn set_alloc_tag_and_scan_match_erts() {
         crate::typed::configure(1, 0).unwrap();
-
-        // Construct a synthetic Process buffer whose `self_pid` (offset 0) and `i` (offset 248)
-        // match `ErtsProcessHead`.
-        #[repr(C, align(8))]
-        struct FakeProc([u8; ERTS_PROCESS_I_OFFSET + 8]);
-        let fake_pid: u64 = (1u64 << 4) | 3; // internal pid tag = 3
-        let fake_cp: u64 = 0x1000_0000; // aligned CP tag = 0b00
-        let mut fake_proc = FakeProc([0u8; ERTS_PROCESS_I_OFFSET + 8]);
-        fake_proc.0[0..8].copy_from_slice(&fake_pid.to_ne_bytes());
-        fake_proc.0[ERTS_PROCESS_I_OFFSET..ERTS_PROCESS_I_OFFSET + 8]
-            .copy_from_slice(&(fake_cp as usize).to_ne_bytes());
-        let proc_head = (&raw const fake_proc).cast::<ErtsProcessHead>();
-
-        let fake_port_id: u64 = (2u64 << 4) | 7; // internal port tag = 7
-        let fake_drv = ErtsDriverHead { name_atom: 42 };
-        let fake_port = ErtsPortHead {
-            id: AtomicU64::new(fake_port_id),
-            drv_ptr: &raw const fake_drv,
-        };
-
-        let fake_nif_mod = ErtsNifModHead {
-            module_atom: AtomicU32::new(99),
-        };
-        let fake_nif_env = ErtsNifEnvHead {
-            mod_nif: &raw const fake_nif_mod,
-        };
-
-        let ssi_entry = Box::leak(Box::new(ssi::ErtsSchedulerSleepInfo::new(0)));
-        let esdp = ErtsSchedulerData {
-            worker: Some(0),
-            sched_type: SchedulerType::Normal,
-            flxctr_slot_no: Cell::new(0),
-            current_process: Cell::new(std::ptr::null()),
-            current_nif: Cell::new(std::ptr::null()),
-            current_port: Cell::new(std::ptr::null()),
-            ref_unique: unique::SchedRefUnique::new_normal(1),
-            worker_count: 1,
-            virtual_reds: Cell::new(0),
-            rand_state: Cell::new(0),
-            nif_select_fds: [const { Cell::new(-1) }; 5],
-            reductions: AtomicU64::new(0),
-            last_monotonic_time: Cell::new(0),
-            last_os_monotonic_time: Cell::new(0),
-            check_time_reds: Cell::new(0),
-            ssi: ssi_entry,
-            aux_work_data: ErtsAuxWorkData::new(1, ssi_entry, 2),
-            timer_wheel: Cell::new(None),
-            next_tmo_ref: Cell::new(None),
-        };
 
         let opts = AllocUtilOptions {
             atags: 1,
@@ -6510,51 +6458,12 @@ erlang:halt(0).";
         };
         let mut alloc = AllocUtil::new(Strategy::AoffCbf, opts);
 
-        // 1. Off-scheduler -> id = system, term = THE_NON_VALUE (0).
         let h_sys = alloc.alloc(128).unwrap();
         let p_sys = alloc.allocation_ptr(h_sys).unwrap();
         set_alloc_tag(1, p_sys, crate::typed::ErtsAlcType::BINARY);
-
-        let (h_proc, h_nif, h_unloaded, h_port, h_code) =
-            crate::raw::with_test_scheduler_data(&esdp, || {
-                // 2. Process only -> id = system, term = pid.
-                esdp.current_process.set(proc_head);
-                let h_proc = alloc.alloc(128).unwrap();
-                let p_proc = alloc.allocation_ptr(h_proc).unwrap();
-                set_alloc_tag(1, p_proc, crate::typed::ErtsAlcType::BINARY);
-
-                // 3. Process + NIF -> id = nif module atom (99), term = pid.
-                esdp.current_nif.set(&raw const fake_nif_env);
-                let h_nif = alloc.alloc(128).unwrap();
-                let p_nif = alloc.allocation_ptr(h_nif).unwrap();
-                set_alloc_tag(1, p_nif, crate::typed::ErtsAlcType::NIF);
-
-                // 4. Unloaded NIF module -> id falls back to system, term = pid.
-                fake_nif_mod
-                    .module_atom
-                    .store(ERTS_NIF_MOD_UNLOADED, Ordering::Relaxed);
-                let h_unloaded = alloc.alloc(128).unwrap();
-                let p_unloaded = alloc.allocation_ptr(h_unloaded).unwrap();
-                set_alloc_tag(1, p_unloaded, crate::typed::ErtsAlcType::NIF);
-                fake_nif_mod.module_atom.store(99, Ordering::Relaxed);
-
-                // 5. Port takes precedence over both process and NIF (immediate driver call).
-                // Also test SBC (>= sbct) tagging + scanning.
-                esdp.current_port.set(&raw const fake_port);
-                let h_port = alloc.alloc(8192).unwrap();
-                let p_port = alloc.allocation_ptr(h_port).unwrap();
-                set_alloc_tag(1, p_port, crate::typed::ErtsAlcType::DRV);
-                esdp.current_port.set(std::ptr::null());
-                esdp.current_nif.set(std::ptr::null());
-
-                // 6. Code tags (`atags == 2`) -> term = make_cp(p->i).
-                set_code_atags_enabled();
-                let h_code = alloc.alloc(128).unwrap();
-                let p_code = alloc.allocation_ptr(h_code).unwrap();
-                set_alloc_tag(2, p_code, crate::typed::ErtsAlcType::BINARY);
-
-                (h_proc, h_nif, h_unloaded, h_port, h_code)
-            });
+        let h_sbc = alloc.alloc(8192).unwrap();
+        let p_sbc = alloc.allocation_ptr(h_sbc).unwrap();
+        set_alloc_tag(1, p_sbc, crate::typed::ErtsAlcType::DRV);
 
         let mut scanned = Vec::new();
         let mut unscanned = 0usize;
@@ -6578,38 +6487,20 @@ erlang:halt(0).";
         );
         assert_eq!(cursor.next_op, Some(BlockscanOp::Finish));
         assert_eq!(unscanned, 0);
-        assert_eq!(scanned.len(), 6);
+        assert_eq!(scanned.len(), 2);
         assert!(scanned.iter().any(|&(id, ty, term, _)| {
             id == AM_SYSTEM_ATOM_INDEX
                 && ty == crate::typed::ErtsAlcType::BINARY.type_index()
                 && term == 0
         }));
-        assert!(scanned.iter().any(|&(id, ty, term, _)| {
-            id == AM_SYSTEM_ATOM_INDEX
-                && ty == crate::typed::ErtsAlcType::BINARY.type_index()
-                && term == fake_pid
-        }));
-        assert!(scanned.iter().any(|&(id, ty, term, _)| {
-            id == 99 && ty == crate::typed::ErtsAlcType::NIF.type_index() && term == fake_pid
-        }));
-        assert!(scanned.iter().any(|&(id, ty, term, _)| {
-            id == AM_SYSTEM_ATOM_INDEX
-                && ty == crate::typed::ErtsAlcType::NIF.type_index()
-                && term == fake_pid
-        }));
         assert!(scanned.iter().any(|&(id, ty, term, sz)| {
-            id == 42
+            id == AM_SYSTEM_ATOM_INDEX
                 && ty == crate::typed::ErtsAlcType::DRV.type_index()
-                && term == fake_port_id
+                && term == 0
                 && sz >= 8192
         }));
-        assert!(scanned.iter().any(|&(id, ty, term, _)| {
-            id == AM_SYSTEM_ATOM_INDEX
-                && ty == crate::typed::ErtsAlcType::BINARY.type_index()
-                && term == fake_cp
-        }));
 
-        for h in [h_sys, h_proc, h_nif, h_unloaded, h_port, h_code] {
+        for h in [h_sys, h_sbc] {
             alloc.free(h).unwrap();
         }
         let mut after_free = 0usize;

@@ -67,7 +67,7 @@ pub(crate) fn schedule_snapshot(
         arinsal_term::TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
             .magic_ref(bin.clone());
     let info = crate::code_ix::raw_magic_payload::<DecentralizedReadSnapshotInfo>(&bin);
-    schedule_snapshot_later_op(p, esdp, thr_prg_wake_up_and_count, &bin, &info.later_op);
+    schedule_snapshot_later_op(p, thr_prg_wake_up_and_count, &bin, &info.later_op);
     reference
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn suspend_until_thr_prg(p: &mut crate::CP<'_>, esdp: &ErtsSchedulerD
         refn,
     );
     let info = crate::code_ix::raw_magic_payload::<ErtsFlxCtrWakeUpLaterInfo>(&bin);
-    schedule_snapshot_later_op(p, esdp, thr_prg_wake_up_later, &bin, &info.later_op);
+    schedule_snapshot_later_op(p, thr_prg_wake_up_later, &bin, &info.later_op);
 }
 
 fn retain_snapshot_requester(process: crate::ProcPtr) -> usize {
@@ -96,7 +96,6 @@ fn retain_snapshot_requester(process: crate::ProcPtr) -> usize {
 // OTP-29.1.1.
 fn schedule_snapshot_later_op(
     p: &mut crate::CP<'_>,
-    esdp: &ErtsSchedulerData,
     callback: fn(*mut ()),
     bin: &MagicBin,
     later_op: &ErtsThrPrgrLaterOp,
@@ -106,7 +105,7 @@ fn schedule_snapshot_later_op(
     crate::bif_traps::vbump_all_reds(p);
     let data = MagicBin::as_ptr(bin) as *mut ();
     std::mem::forget(bin.clone());
-    crate::erts_schedule_thr_prgr_later_op(esdp, callback, data, later_op.as_list_node());
+    crate::erts_schedule_thr_prgr_later_op(callback, data, later_op.as_list_node());
 }
 
 // Port of erts/emulator/beam/erl_flxctr.c (thr_prg_wake_up_and_count), OTP-29.1.1.

@@ -92,7 +92,19 @@ pub fn radix_string(value: &OwnedTerm, base: usize) -> String {
     if let Some(value) = value_int(value) {
         return small_radix(value, base);
     }
-    arinsal_arith::big::to_string(term, base).unwrap()
+    String::from_utf8(big_text(term, base)).unwrap()
+}
+
+/// The characters of bignum `term` in `base`, as `integer_to_binary` builds them:
+/// `big_integer_estimate` bytes of `ERTS_ALC_T_TMP`, `erts_big_to_binary_bytes` at their end.
+// Port of erts/emulator/beam/binary.c:94-113 (integer_to_binary, bignum branch), OTP-29.1.1.
+pub fn big_text(term: arinsal_term::Term, base: usize) -> Vec<u8> {
+    // erts_alloc's allocators exist before any BIF runs (erl_start).
+    arinsal_difftest::start_test_allocators();
+    let digits = arinsal_arith::big::big_integer_estimate(term, base);
+    let mut bytes = arinsal_arith::big::TmpBuf::filled(digits, 0_u8);
+    let n = arinsal_arith::big::erts_big_to_binary_bytes(term, base, &mut bytes);
+    bytes[digits - n..].to_vec()
 }
 
 fn value_int(value: &OwnedTerm) -> Option<i64> {

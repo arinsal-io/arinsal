@@ -1536,6 +1536,7 @@ pub(super) fn db_put_catree(
     tb: &mut TableGuard<'_>,
     obj: Term,
     key_clash_fail: bool,
+    _consumed_reds_p: &mut isize,
 ) -> Result<bool, EtsError> {
     let key = key_of(obj, tb.keypos())?;
     Ok(tb.catree().insert_term(
@@ -1834,85 +1835,91 @@ mod tests {
 
     #[test]
     fn contention_splits_and_quiet_writes_join_base_trees() {
-        let _registration = crate::nif_test_support::register_ets_test_thread();
-        let common = catree_common();
-        let mut tree = CATree::new(&common);
-        let mut heap = arinsal_term::VecHeap::new();
-        for value in 0..3000 {
-            let key = Term::small(value).unwrap();
-            let row = arinsal_term::TermBuilder::new(&mut heap).tuple2(key, key);
-            assert!(tree.insert_term(&common, row, key, false, false));
-        }
-        assert_eq!(tree.stats().0, 1);
-        let key = Term::small(0).unwrap();
-        tree.adjust_contention(&common, key, 30_000);
-        assert_eq!(tree.stats().0, 2);
-        assert!(tree.validate(&common));
-        tree.adjust_contention(&common, key, -1500);
-        assert_eq!(tree.stats().0, 1);
-        assert!(tree.validate(&common));
-        assert_eq!(tree.count(&common), 3000);
-        tree.free_suffix(&common);
+        // erts runs ETS operations on a normal scheduler only: a join or free schedules a
+        // later cleanup op on that scheduler (erl_db_catree.c, erts_schedule_db_free).
+        crate::nif_test_support::run_on_normal_scheduler(|| {
+            let common = catree_common();
+            let mut tree = CATree::new(&common);
+            let mut heap = arinsal_term::VecHeap::new();
+            for value in 0..3000 {
+                let key = Term::small(value).unwrap();
+                let row = arinsal_term::TermBuilder::new(&mut heap).tuple2(key, key);
+                assert!(tree.insert_term(&common, row, key, false, false));
+            }
+            assert_eq!(tree.stats().0, 1);
+            let key = Term::small(0).unwrap();
+            tree.adjust_contention(&common, key, 30_000);
+            assert_eq!(tree.stats().0, 2);
+            assert!(tree.validate(&common));
+            tree.adjust_contention(&common, key, -1500);
+            assert_eq!(tree.stats().0, 1);
+            assert!(tree.validate(&common));
+            assert_eq!(tree.count(&common), 3000);
+            tree.free_suffix(&common);
+        });
     }
 
     #[test]
     fn boxed_route_keys_force_split_scan_slot_and_incremental_free() {
-        let _registration = crate::nif_test_support::register_ets_test_thread();
-        let common = catree_common();
-        let mut tree = CATree::new(&common);
-        tree.force_split(&common, true);
-        let mut heap = arinsal_term::VecHeap::new();
-        for i in 0..200 {
-            let k1 = Term::small(i / 10).unwrap();
-            let k2 = Term::small(i % 10).unwrap();
-            let key = arinsal_term::TermBuilder::new(&mut heap).tuple2(k1, k2);
-            let row =
-                arinsal_term::TermBuilder::new(&mut heap).tuple2(key, Term::small(i).unwrap());
-            assert!(tree.insert_term(&common, row, key, false, false));
-        }
-        let stats = tree.calc_stats();
-        assert!(stats.base_nodes > 4, "expected multiple bases: {stats:?}");
-        assert_eq!(stats.route_nodes + 1, stats.base_nodes);
-        assert!(stats.max_depth >= 2);
-        assert!(tree.validate(&common));
-
-        // Forward and reverse scan across multiple split bases with boxed keys exercises
-        // `save_iter_search_key` (DB_TMP allocation + reuse + destroy).
-        let mut forward_count = 0usize;
-        tree.scan(&common, false, (None, None), |_| {
-            forward_count += 1;
-            Ok(false)
-        })
-        .unwrap();
-        assert_eq!(forward_count, 200);
-
-        let mut reverse_count = 0usize;
-        tree.scan(&common, true, (None, None), |_| {
-            reverse_count += 1;
-            Ok(false)
-        })
-        .unwrap();
-        assert_eq!(reverse_count, 200);
-
-        // `nth` (db_slot_catree) across split bases with boxed keys.
-        let mut out_heap = arinsal_term::VecHeap::new();
-        assert!(tree.nth(&common, 0, &mut out_heap).unwrap().is_some());
-        assert!(tree.nth(&common, 199, &mut out_heap).unwrap().is_some());
-        assert!(tree.nth(&common, 200, &mut out_heap).unwrap().is_none());
-
-        // Yielding incremental table deletion with small reduction budget.
-        let mut steps = 0usize;
-        loop {
-            let mut reds = 3isize;
-            tree.free_table_continue(&common, &mut reds);
-            steps += 1;
-            if reds >= 0 {
-                break;
+        // erts runs ETS operations on a normal scheduler only: a join or free schedules a
+        // later cleanup op on that scheduler (erl_db_catree.c, erts_schedule_db_free).
+        crate::nif_test_support::run_on_normal_scheduler(|| {
+            let common = catree_common();
+            let mut tree = CATree::new(&common);
+            tree.force_split(&common, true);
+            let mut heap = arinsal_term::VecHeap::new();
+            for i in 0..200 {
+                let k1 = Term::small(i / 10).unwrap();
+                let k2 = Term::small(i % 10).unwrap();
+                let key = arinsal_term::TermBuilder::new(&mut heap).tuple2(k1, k2);
+                let row =
+                    arinsal_term::TermBuilder::new(&mut heap).tuple2(key, Term::small(i).unwrap());
+                assert!(tree.insert_term(&common, row, key, false, false));
             }
-        }
-        assert!(steps > 10);
-        assert_eq!(tree.nr_of_deleted_items, 200);
-        assert_eq!(tree.count(&common), 0);
-        assert_eq!(tree.calc_stats().base_nodes, 0);
+            let stats = tree.calc_stats();
+            assert!(stats.base_nodes > 4, "expected multiple bases: {stats:?}");
+            assert_eq!(stats.route_nodes + 1, stats.base_nodes);
+            assert!(stats.max_depth >= 2);
+            assert!(tree.validate(&common));
+
+            // Forward and reverse scan across multiple split bases with boxed keys exercises
+            // `save_iter_search_key` (DB_TMP allocation + reuse + destroy).
+            let mut forward_count = 0usize;
+            tree.scan(&common, false, (None, None), |_| {
+                forward_count += 1;
+                Ok(false)
+            })
+            .unwrap();
+            assert_eq!(forward_count, 200);
+
+            let mut reverse_count = 0usize;
+            tree.scan(&common, true, (None, None), |_| {
+                reverse_count += 1;
+                Ok(false)
+            })
+            .unwrap();
+            assert_eq!(reverse_count, 200);
+
+            // `nth` (db_slot_catree) across split bases with boxed keys.
+            let mut out_heap = arinsal_term::VecHeap::new();
+            assert!(tree.nth(&common, 0, &mut out_heap).unwrap().is_some());
+            assert!(tree.nth(&common, 199, &mut out_heap).unwrap().is_some());
+            assert!(tree.nth(&common, 200, &mut out_heap).unwrap().is_none());
+
+            // Yielding incremental table deletion with small reduction budget.
+            let mut steps = 0usize;
+            loop {
+                let mut reds = 3isize;
+                tree.free_table_continue(&common, &mut reds);
+                steps += 1;
+                if reds >= 0 {
+                    break;
+                }
+            }
+            assert!(steps > 10);
+            assert_eq!(tree.nr_of_deleted_items, 200);
+            assert_eq!(tree.count(&common), 0);
+            assert_eq!(tree.calc_stats().base_nodes, 0);
+        });
     }
 }

@@ -6,17 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NOSCHED_RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
 
 /// Generate a random number from the calling scheduler's state and the supplied seed.
+// Port of erts/emulator/beam/erl_process.h (erts_sched_local_random), OTP-29.1.1: defined in
+// the emulator next to `ErtsSchedulerData`, whose `rand_state` it advances.
 #[inline]
 pub fn erts_sched_local_random(additional_seed: u64) -> u32 {
-    crate::with_head(|esdp| {
-        let state = esdp.rand_state.get();
-        esdp.rand_state.set(state.wrapping_add(1));
-        state
-    })
-    .map_or_else(
-        || erts_sched_local_random_no_scheduler(additional_seed),
-        |state| erts_sched_local_random_hash_64_to_32_shift(state.wrapping_add(additional_seed)),
-    )
+    crate::raw::emulator::erts_sched_local_random(additional_seed)
 }
 
 /// Generate a random number from the atomic state for threads without scheduler data.

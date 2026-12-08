@@ -840,8 +840,7 @@ impl crate::CP<'_> {
         let flags = self.heap_mut().abi.flags;
         if flags & (F_INSLPQUEUE | F_TIMO) != 0 {
             if flags & F_INSLPQUEUE != 0 {
-                crate::erts_cancel_proc_timer(&self.heap_mut().abi.timer);
-                self.heap_mut().abi.flags &= !(F_INSLPQUEUE | F_TIMO);
+                self.erts_cancel_proc_timer();
             } else {
                 self.heap_mut().abi.flags &= !F_TIMO;
             }

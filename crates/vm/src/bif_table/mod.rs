@@ -376,9 +376,9 @@ const fn bif_implementations() -> [Option<Bif>; BIF_SIZE] {
     table[bif_index("erlang", "list_to_float", 1)] = Some(crate::natives::bif::list_to_float);
     table[bif_index("erlang", "binary_to_float", 1)] = Some(crate::natives::bif::binary_to_float);
     table[bif_index("erlang", "integer_to_binary", 1)] =
-        Some(crate::natives::bif::integer_to_binary_1);
+        Some(crate::natives::binary::integer_to_binary_1);
     table[bif_index("erlang", "integer_to_binary", 2)] =
-        Some(crate::natives::bif::integer_to_binary_2);
+        Some(crate::natives::binary::integer_to_binary_2);
     table[bif_index("erlang", "error", 2)] = Some(crate::natives::bif::error_2);
     table[bif_index("erlang", "error", 3)] = Some(crate::natives::bif::error_3);
     table[bif_index("erlang", "is_builtin", 3)] = Some(crate::natives::bif::is_builtin_3);

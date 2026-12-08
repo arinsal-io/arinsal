@@ -179,34 +179,29 @@ pub(crate) fn unalias_origin(p: &mut crate::CP<'_>, id: Term) -> bool {
     true
 }
 
-/// Complete the origin-side alias transition after removing a DOWN monitor from its tree.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
+/// The alias transition of an origin monitor whose DOWN was delivered: an
+/// `ERTS_ML_STATE_ALIAS_UNALIAS` monitor leaves an alias of the same reference behind, which
+/// takes over the alias state and `ERTS_ML_FLG_PRIO_ALIAS`; the other states end the alias
+/// with the monitor.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:6466-6492 (erts_proc_sig_handle_incoming,
+// ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
 pub(crate) fn finish_origin_monitor_down(
     p: &mut crate::CP<'_>,
-    entry: &crate::proc_create::ProcessMonitor,
+    omon: &crate::proc_create::ProcessMonitor,
 ) {
-    let view = entry.view();
-    let id = view.reference_term();
-    match view.alias_mode() {
-        Some(crate::proc_create::AliasMode::ExplicitUnalias) => {
-            // The alias takes over ERTS_ML_STATE_ALIAS_UNALIAS and ERTS_ML_FLG_PRIO_ALIAS.
-            let creator = p.process().self_pid().map_or(Term::NIL, Term::from);
-            let prio_alias = view.flags() & crate::monitor_link::node_flag::PRIO_ALIAS != 0;
-            p.monitors_mut()
-                .insert(crate::proc_create::ProcessMonitor::create_alias(
-                    crate::proc_create::monitor_reference(
-                        id,
-                        Some(crate::proc_create::AliasMode::ExplicitUnalias),
-                        prio_alias,
-                    ),
-                    creator,
-                ));
-        }
-        Some(
-            crate::proc_create::AliasMode::Demonitor
-            | crate::proc_create::AliasMode::ReplyDemonitor,
-        ) => {}
-        None => {}
+    use crate::monitor_link::node_flag;
+    let flags = omon.view().flags();
+    if flags & (node_flag::STATE_ALIAS_MASK | node_flag::SPAWN_PENDING)
+        == node_flag::STATE_ALIAS_UNALIAS
+    {
+        let add_flags = flags & (node_flag::STATE_ALIAS_MASK | node_flag::PRIO_ALIAS);
+        let creator = p.process().self_pid().map_or(Term::NIL, Term::from);
+        let alias = crate::proc_create::ProcessMonitor::create_alias(
+            omon.view().reference_term(),
+            add_flags,
+            creator,
+        );
+        p.monitors_mut().insert(alias);
     }
 }
 
@@ -1064,101 +1059,6 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
     reds
 }
 
-/// Parse `monitor/3` options into `(add_oflags, tag)` as `erts_monitor_opts` does.
-// Port of erts/emulator/beam/bif.c (erts_monitor_opts), OTP-29.1.1.
-pub(crate) fn monitor_opts_flags(options: Term) -> Option<(u32, Option<Term>)> {
-    let mut small = [Term::NIL; 4];
-    let mut count = 0;
-    let mut overflow = Vec::new();
-    each_list_item(options, |item| {
-        if overflow.is_empty() && count < small.len() {
-            small[count] = item;
-            count += 1;
-        } else {
-            if overflow.is_empty() {
-                overflow.extend_from_slice(&small[..count]);
-            }
-            overflow.push(item);
-        }
-    })?;
-    let (tag, alias_mode, priority) = if overflow.is_empty() {
-        parse_monitor_option_items(&small[..count])?
-    } else {
-        parse_monitor_option_items(&overflow)?
-    };
-    let mut add_oflags = match alias_mode {
-        Some(crate::proc_create::AliasMode::ExplicitUnalias) => {
-            crate::monitor_link::node_flag::STATE_ALIAS_UNALIAS
-        }
-        Some(crate::proc_create::AliasMode::Demonitor) => {
-            crate::monitor_link::node_flag::STATE_ALIAS_DEMONITOR
-        }
-        Some(crate::proc_create::AliasMode::ReplyDemonitor) => {
-            crate::monitor_link::node_flag::STATE_ALIAS_ONCE
-        }
-        None => 0,
-    };
-    if priority {
-        add_oflags |= crate::monitor_link::node_flag::PRIO_ML;
-    }
-    Some((add_oflags, tag))
-}
-
-/// Parse nested options using the same rules as `erts_monitor_opts`.
-// Port of erts/emulator/beam/bif.c (erts_monitor_opts), OTP-29.1.1.
-pub(crate) fn spawn_monitor_options(
-    options: Term,
-) -> Option<(Option<Term>, Option<crate::proc_create::AliasMode>, bool)> {
-    let items = list(options)?;
-    let (tag, alias_mode, priority) = parse_monitor_option_items(&items)?;
-    let tag = monitor_tag(tag);
-    Some((tag, alias_mode, priority))
-}
-
-fn parse_monitor_option_items(
-    options: &[Term],
-) -> Option<(Option<Term>, Option<crate::proc_create::AliasMode>, bool)> {
-    let mut tag = None;
-    let mut alias_mode = None;
-    let mut priority = false;
-    for &option in options {
-        if option == Term::atom(arinsal_term::atoms::PRIORITY) {
-            priority = true;
-            continue;
-        }
-        // SAFETY: Each option is rooted in the caller's heap.
-        let tuple = unsafe { option.tuple_ref() }?;
-        if tuple.len() != 2 {
-            return None;
-        }
-        match (tuple.get(0), tuple.get(1)) {
-            (Some(key), Some(value)) if key == Term::atom(arinsal_term::atoms::TAG) => {
-                tag = Some(value)
-            }
-            (Some(key), Some(value)) if key == Term::atom(arinsal_term::atoms::ALIAS) => {
-                alias_mode = Some(parse_alias_mode(value)?);
-            }
-            _ => return None,
-        }
-    }
-    Some((tag, alias_mode, priority))
-}
-
-fn parse_alias_mode(term: Term) -> Option<crate::proc_create::AliasMode> {
-    if term == Term::atom(arinsal_term::atoms::DEMONITOR) {
-        return Some(crate::proc_create::AliasMode::Demonitor);
-    }
-    Some(
-        if term == Term::atom(arinsal_term::atoms::EXPLICIT_UNALIAS) {
-            crate::proc_create::AliasMode::ExplicitUnalias
-        } else if term == Term::atom(arinsal_term::atoms::REPLY_DEMONITOR) {
-            crate::proc_create::AliasMode::ReplyDemonitor
-        } else {
-            return None;
-        },
-    )
-}
-
 /// The object of a local process monitor's `DOWN`: `{Name, node()}` for a name, else the pid.
 /// The `noproc` DOWN of a monitor whose target does not exist. It is a monitor-down signal
 /// to the monitoring process itself, so it queues behind the signals sent before it and
@@ -1248,8 +1148,7 @@ pub(crate) fn send_noproc_down_half(
     target: Pid,
     half: crate::proc_create::ProcessMonitor,
 ) {
-    let view = half.view();
-    let priority = view.prio_ml();
+    let priority = half.view().flags() & crate::monitor_link::node_flag::PRIO_ML != 0;
     if priority {
         p.prio_item_added(crate::receive::PrioItemType::Monitor);
     }

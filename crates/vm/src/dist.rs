@@ -1964,7 +1964,7 @@ fn schedule_con_monitor_link_seq_cleanup(
     let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return;
     };
-    let sched = arinsal_erts_process::current_normal_scheduler().map_or(1, |ix| ix + 1);
+    let sched = crate::current_normal_scheduler().map_or(1, |ix| ix + 1);
     use ErtsConMonLnkSeqCleanupState::{Links, NodeMonitors};
     let (state, connection_id) = match &dist {
         Some(dist) => (Links(MonLnkListYieldState::default()), dist.connection_id),
@@ -2132,7 +2132,7 @@ fn kill_dist_ctrl_proc(pid: Pid) {
 // Port of erts/emulator/beam/dist.c:905-917 (schedule_kill_dist_ctrl_proc), OTP-29.1.1.
 fn schedule_kill_dist_ctrl_proc(pid: Pid) {
     let sched_ix = match crate::current_scheduler_type() {
-        crate::SchedulerType::Normal => arinsal_erts_process::current_normal_scheduler(),
+        crate::SchedulerType::Normal => crate::current_normal_scheduler(),
         _ => None,
     }
     .map_or(0, |ix| ix + 1);
@@ -2425,7 +2425,7 @@ fn dist_pend_spawn_exit_save_child_result(
         // No monitor previously saved by the parent; create one and store the child pid.
         let (origin, target) = crate::proc_create::ProcessMonitor::create(
             crate::monitor_link::node_type::MONITOR_DIST_PROC,
-            crate::monitor_link::MonitorReference::ordinary(reference),
+            reference,
             Term::atom(arinsal_term::atoms::UNDEFINED),
             result,
             Term::NIL,
@@ -2999,23 +2999,11 @@ pub(crate) fn monitor_remote(
     let caller = p.process().pid();
     let named = name_node_tuple(target);
     let priority = add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0;
-    let alias_mode = match add_oflags & crate::monitor_link::node_flag::STATE_ALIAS_MASK {
-        crate::monitor_link::node_flag::STATE_ALIAS_UNALIAS => {
-            Some(crate::proc_create::AliasMode::ExplicitUnalias)
-        }
-        crate::monitor_link::node_flag::STATE_ALIAS_DEMONITOR => {
-            Some(crate::proc_create::AliasMode::Demonitor)
-        }
-        crate::monitor_link::node_flag::STATE_ALIAS_ONCE => {
-            Some(crate::proc_create::AliasMode::ReplyDemonitor)
-        }
-        _ => None,
-    };
     // bif.c monitor: `{Name, Node}` on a node that is not alive is badarg.
     if named.is_some() && !node_tables::is_alive() {
         return badarg(p);
     }
-    let reference = if alias_mode.is_some() {
+    let reference = if add_oflags & crate::monitor_link::node_flag::STATE_ALIAS_MASK != 0 {
         crate::natives::erl_bif_unique::erts_make_pid_ref(p)
     } else {
         crate::natives::erl_bif_unique::erts_make_ref(p)
@@ -3035,10 +3023,8 @@ pub(crate) fn monitor_remote(
     // origin `other.item`: the external pid, or the node of a monitor by name.
     let remote = named.map_or(target, |(_, node)| Term::atom(node));
     let origin = emon::create_origin_or_down(
-        crate::natives::bif::prio_ml(
-            crate::proc_create::monitor_reference(reference, alias_mode, false),
-            priority,
-        ),
+        reference,
+        add_oflags,
         caller,
         (remote, name, crate::signals::monitor_tag(tag)),
         dist,

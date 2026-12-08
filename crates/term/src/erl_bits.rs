@@ -107,18 +107,7 @@ pub fn copy_binary_to_buffer(
 // Port of erts/emulator/beam/erl_bits.h (erts_get_aligned_binary_bytes_extra), OTP-29.1.1.
 #[inline]
 pub fn with_aligned_bytes<R>(term: Term, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let view = raw::bif_arg_binary_ref(term)?;
-    let bits = view.bit_len();
-    if !bits.is_multiple_of(8) {
-        return None;
-    }
-    let offset = view.start_bit();
-    let bytes = view.bytes();
-    if !offset.is_multiple_of(8) {
-        return Some(raw::with_unaligned_binary_bytes(bytes, offset, bits, f));
-    }
-    let start = offset / 8;
-    Some(f(&bytes[start..start + bits / 8]))
+    raw::erts_get_aligned_binary_bytes(term, f)
 }
 
 /// Copy `bit_count` bits of `term` from bit `start` into `output`, most significant bit first,

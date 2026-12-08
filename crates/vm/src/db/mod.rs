@@ -81,8 +81,8 @@ pub use tree_select::{
     SavedKey, ScanPosition, TREE_SELECT_ITERATIONS, TreeModifyEnd, TreeScanEnd, past_end_condition,
 };
 
+use crate::erl_time_sup;
 use arinsal_arith::{ArithError, big};
-use arinsal_erts_process::erl_time_sup;
 use arinsal_term::{
     Atom, HeapAlloc, HeapReservation, Identity, MagicBin, ProcessHeapHandle, Term, TermBuilder,
     TermError, TermKind, VecHeap, atoms, cmp, cons_at, copy_term, exact_eq, global_atoms,
@@ -1764,8 +1764,9 @@ pub(crate) struct DbTableMethod {
     pub(crate) db_last: DbFirst,
     pub(crate) db_prev: DbNext,
     /// Store `obj`; with `key_clash_fail` an existing key leaves the table unchanged and the
-    /// result is `false`.
-    pub(crate) db_put: fn(&mut TableGuard<'_>, Term, bool) -> Result<bool, EtsError>,
+    /// result is `false`. A bag's key chain walk adds one to `*consumed_reds_p` per object it
+    /// passes (`SWord *consumed_reds_p`).
+    pub(crate) db_put: fn(&mut TableGuard<'_>, Term, bool, &mut isize) -> Result<bool, EtsError>,
     pub(crate) db_get:
         fn(&TableReadGuard<'_>, Term, &mut ProcessHeapHandle<'_>) -> Result<Term, EtsError>,
     /// The one-based element `ndex` of the object at the key, a list of them for a bag.

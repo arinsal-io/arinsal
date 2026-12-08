@@ -984,19 +984,25 @@ fn process_info_aux(
             )
             .expect("a small integer")
         }
+        // Port of erts/emulator/beam/erl_bif_info.c (process_info_aux: ERTS_PI_IX_STATUS),
+        // OTP-29.1.1.
         3 => {
-            let pid = src.pid(p.process());
-            match src {
-                // Port of erts/emulator/beam/erl_process.c:9304 (erts_process_state2status),
-                // OTP-29.1.1: another process is classified from its state word.
-                InfoSource::Other(_) => crate::atom_cache::put(crate::process::remote_status(pid)),
-                InfoSource::Caller | InfoSource::CallerForOther
-                    if crate::suspend::suspend_active(pid) =>
-                {
-                    crate::atom_cache::put(crate::process::remote_status(pid))
-                }
-                InfoSource::CallerForOther => request_status(p.process()),
-                InfoSource::Caller => Term::atom(arinsal_term::atoms::RUNNING),
+            use crate::psflg;
+
+            let rp = src.read(p.process());
+            let state = rp.proc_state().load(std::sync::atomic::Ordering::Acquire);
+            let status = crate::process::erts_process_state2status(state);
+            // `c_p == rp` while it services another process's request. If that process could
+            // have inspected the state itself, this one would have been `waiting`.
+            if status == Term::atom(arinsal_term::atoms::RUNNING)
+                && !matches!(src, InfoSource::Other(_))
+                && state & psflg::RUNNING_SYS != 0
+                && state & (psflg::ACTIVE | psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) == 0
+                && (state & psflg::SYS_TASKS == 0 || !erts_have_non_prio_elev_sys_tasks(rp))
+            {
+                Term::atom(arinsal_term::atoms::WAITING)
+            } else {
+                status
             }
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2107 (ERTS_PI_IX_GROUP_LEADER).
@@ -2366,29 +2372,6 @@ pub(crate) fn handle_process_info(
         let _ = crate::erts_queue_proc_message(esdp, p.process(), recipient.proc_ref(), 0, node);
     });
     reds.min(i32::MAX / 8) * 4 + 8
-}
-
-// Port of erts/emulator/beam/erl_bif_info.c:1658-1686 (ERTS_PI_IX_STATUS), OTP-29.1.1.
-fn request_status(c_p: &crate::Process) -> Term {
-    use crate::psflg;
-    use arinsal_term::atoms;
-
-    let state = c_p.proc_state().load(std::sync::atomic::Ordering::Relaxed);
-    let status = if c_p.dirty_running() {
-        atoms::RUNNING
-    } else if c_p.dirty_queued() {
-        atoms::RUNNABLE
-    } else if state & psflg::RUNNING_SYS != 0
-        && state & (psflg::ACTIVE | psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) == 0
-        && (state & psflg::SYS_TASKS == 0 || !erts_have_non_prio_elev_sys_tasks(c_p))
-    {
-        // The final process-info request clears SIG_Q before this read. Plain
-        // messages still in the middle queue do not make this process runnable.
-        atoms::WAITING
-    } else {
-        atoms::RUNNING
-    };
-    Term::atom(status)
 }
 
 // Port of erts/emulator/beam/erl_process.c:7169 (erts_have_non_prio_elev_sys_tasks), OTP-29.1.1.

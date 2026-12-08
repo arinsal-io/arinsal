@@ -1,4 +1,5 @@
 pub use crate::proc_ref::raw::with_task_main_lock;
+mod emulator;
 mod ets;
 
 use super::{DirtySignalHandlers, ErtsGcInfo, ErtsSchedSuspend, SchedulerSuspend};

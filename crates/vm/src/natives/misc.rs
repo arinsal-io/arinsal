@@ -314,11 +314,11 @@ impl ProfileTimestamp {
     fn take(mode: Timestamp) -> Self {
         match mode {
             Timestamp::Now if crate::erl_trace::ERTS_CPU_TIMESTAMP.load(Ordering::Relaxed) => {
-                let (mega, secs, micros) = arinsal_erts_process::erl_time_sup::erts_get_now_cpu();
+                let (mega, secs, micros) = crate::erl_time_sup::erts_get_now_cpu();
                 Self::Now { mega, secs, micros }
             }
             Timestamp::Now => {
-                let micros = arinsal_erts_process::erl_time_sup::get_now_micros();
+                let micros = crate::erl_time_sup::get_now_micros();
                 let seconds = micros.div_euclid(1_000_000);
                 Self::Now {
                     mega: seconds.div_euclid(1_000_000),
@@ -327,15 +327,12 @@ impl ProfileTimestamp {
                 }
             }
             Timestamp::Monotonic => Self::Monotonic(
-                i128::from(arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None))
-                    + i128::from(arinsal_erts_process::erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE),
+                i128::from(crate::erl_time_sup::erts_get_monotonic_time_opt(None))
+                    + i128::from(crate::erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE),
             ),
             Timestamp::StrictMonotonic => Self::StrictMonotonic {
-                time: i128::from(
-                    arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None),
-                ) + i128::from(
-                    arinsal_erts_process::erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE,
-                ),
+                time: i128::from(crate::erl_time_sup::erts_get_monotonic_time_opt(None))
+                    + i128::from(crate::erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE),
                 unique: crate::unique::next_unique_monotonic(),
             },
         }

@@ -601,12 +601,21 @@ fn dist_table_entries() -> Vec<(Atom, DistEntryRef)> {
 // Port of erts/emulator/beam/erl_node_tables.c:429 (schedule_delete_dist_entry) and
 // erl_node_tables.h:253 (erts_schedule_delete_dist_entry), OTP-29.1.1.
 pub(crate) fn erts_schedule_delete_dist_entry(dep: *mut DistEntry) {
-    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
-        let lop = raw::with_dist_entry(dep, |entry| entry.later_op.as_list_node());
-        // On a normal scheduler this enqueues directly onto `esdp->aux_work_data.later_op`;
-        // on a dirty scheduler or unmanaged thread it jumps to scheduler 1 via
-        // `erts_schedule_misc_aux_work(1, ...)` (erl_node_tables.c:437-455).
-        scheduler.erts_schedule_thr_prgr_later_op(start_timer_delete_dist_entry, dep.cast(), lop);
+    if crate::erl_process::erts_scheduler_if_started().is_some() {
+        let normal = crate::erl_process::sched_data_key::erts_get_scheduler_data(|esdp| {
+            !esdp.sched_type.is_dirty()
+        }) == Some(true);
+        if normal {
+            let lop = raw::with_dist_entry(dep, |entry| entry.later_op.as_list_node());
+            crate::erts_schedule_thr_prgr_later_op(start_timer_delete_dist_entry, dep.cast(), lop);
+        } else {
+            // erl_node_tables.c:441-454: aux work cannot run on a dirty scheduler; jump to
+            // scheduler 1, which is always online.
+            let addr = dep.expose_provenance();
+            crate::erl_process::misc_aux_work::schedule_owned(1, move || {
+                erts_schedule_delete_dist_entry(std::ptr::with_exposed_provenance_mut(addr));
+            });
+        }
     } else {
         // Unit tests without a booted scheduler runtime have no other managed threads or
         // aux-work queues, so thread progress is already satisfied.

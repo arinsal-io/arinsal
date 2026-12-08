@@ -69,3 +69,12 @@ pub(super) fn misc_aux_work_clean(data: &ErtsAuxWorkData) -> (super::CleanState,
     // SAFETY: the owner that drains the queue also handles its deferred cleanup.
     unsafe { super::misc_aux_work::misc_aux_work_clean(data.sched_id) }
 }
+
+/// The `aux_work_tmo->timer` callback (`aux_work_timeout(vesdp)`).
+// Port of erts/emulator/beam/erl_process.c (aux_work_timeout), OTP-29.1.1.
+pub(super) fn aux_work_timeout(arg: *mut ()) {
+    // SAFETY: start_aux_work_timer stored the scheduler's permanent `ErtsSchedulerData` in
+    // `arg`; the callback runs on that scheduler's wheel.
+    let esdp = unsafe { &*arg.cast::<super::ErtsSchedulerData>() };
+    super::aux_work_timeout(esdp);
+}

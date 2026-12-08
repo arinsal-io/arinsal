@@ -8,7 +8,6 @@ use arinsal_term_test_symbols as _;
 pub mod big;
 
 use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, TermBuilder, TermError};
-use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -626,61 +625,6 @@ fn base_value(base: Term) -> Result<u32, ArithError> {
         .map(|b| b as u32)
         .ok_or(ArithError::Badarg)
 }
-fn text(int: Term, base: Term) -> Result<String, ArithError> {
-    let radix = base_value(base)?;
-    if let Some(value) = int.as_small() {
-        let mut buffer = [MaybeUninit::uninit(); 128];
-        return Ok(
-            String::from_utf8(big::sint_to_buf(value, radix, &mut buffer).to_vec()).unwrap(),
-        );
-    }
-    big::to_string(int, radix as usize).ok_or(ArithError::Badarg)
-}
-/// `integer_to_list(Int, Base)`.
-#[inline]
-pub fn integer_to_list<H: HeapAlloc + ?Sized>(int: Term, base: Term, heap: &mut H) -> ArithResult {
-    integer_to_list_radix(int, base_value(base)?, heap)
-}
-
-#[inline(always)]
-fn integer_to_list_radix<H: HeapAlloc + ?Sized>(int: Term, base: u32, heap: &mut H) -> ArithResult {
-    // Port of erts/emulator/beam/bif.c:3266-3308 (integer_to_list) and
-    // utils.c:2994-3055 (Sint_to_buf, buf_to_intlist), OTP-29.1.1.
-    if let Some(value) = int.as_small() {
-        let mut buf = [MaybeUninit::uninit(); 128];
-        let digits = big::sint_to_buf(value, base, &mut buf);
-        return ascii_to_list(digits, heap);
-    }
-
-    if !is_integer(int) {
-        return Err(ArithError::Badarg);
-    }
-    big::to_list(int, base as usize, heap)
-}
-
-#[inline(always)]
-fn ascii_to_list<H: HeapAlloc + ?Sized>(bytes: &[u8], heap: &mut H) -> ArithResult {
-    big::ascii_to_list(bytes, heap)
-}
-/// `integer_to_binary(Int, Base)`.
-pub fn integer_to_binary<H: HeapAlloc + ?Sized>(
-    int: Term,
-    base: Term,
-    heap: &mut H,
-) -> ArithResult {
-    // Port of erts/emulator/beam/binary.c:80-116 (integer_to_binary), OTP-29.1.1.
-    // A small uses a stack buffer (`Sint_to_buf` into `char s[128]`), then
-    // `erts_new_binary_from_data`. A bignum still goes through a digit string.
-    let radix = base_value(base)?;
-    if let Some(value) = int.as_small() {
-        let mut buf = [MaybeUninit::uninit(); 128];
-        let digits = big::sint_to_buf(value, radix, &mut buf);
-        return Ok(TermBuilder::new(&mut HeapProxy(heap)).binary(digits));
-    }
-    let s = text(int, base)?;
-    Ok(TermBuilder::new(&mut HeapProxy(heap)).binary(s.as_bytes()))
-}
-
 /// `list_to_integer(List, Base)`.
 pub fn list_to_integer<H: HeapAlloc + ?Sized>(list: Term, base: Term, heap: &mut H) -> ArithResult {
     let radix = base_value(base)?;
@@ -704,22 +648,6 @@ fn list_bytes(list: Term) -> Result<Vec<u8>, ArithError> {
             return Ok(bytes);
         }
     }
-}
-/// `integer_to_list(Int)` in decimal.
-#[inline(always)]
-pub fn integer_to_list_decimal<H: HeapAlloc + ?Sized>(int: Term, heap: &mut H) -> ArithResult {
-    integer_to_list_radix(int, 10, heap)
-}
-/// `integer_to_binary(Int)` in decimal.
-pub fn integer_to_binary_decimal<H: HeapAlloc + ?Sized>(int: Term, heap: &mut H) -> ArithResult {
-    // Port of erts/emulator/beam/binary.c:80-99 (`integer_to_binary`'s small decimal path),
-    // OTP-29.1.1. The /1 BIF supplies base 10 directly rather than decoding a base argument.
-    if let Some(value) = int.as_small() {
-        let mut buf = [MaybeUninit::uninit(); 128];
-        let digits = big::sint_to_buf(value, 10, &mut buf);
-        return Ok(TermBuilder::new(&mut HeapProxy(heap)).binary(digits));
-    }
-    integer_to_binary(int, Term::small(10).unwrap(), heap)
 }
 /// `list_to_integer(List)` in decimal.
 pub fn list_to_integer_decimal<H: HeapAlloc + ?Sized>(list: Term, heap: &mut H) -> ArithResult {

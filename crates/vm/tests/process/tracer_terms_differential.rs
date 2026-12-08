@@ -297,6 +297,7 @@ immediate() ->
     1 = erlang:trace(P, true, [running_procs, {tracer, T}]),
     P ! go,
     receive connected -> ok end,
+    ok = blocked(P),
     Ref = erlang:trace_delivered(P),
     receive {trace_delivered, P, Ref} -> ok end,
     T ! done,
@@ -304,7 +305,11 @@ immediate() ->
     receive
         {events, Events} ->
             P ! stop,
-            [{What, is_tuple(MFA) orelse MFA} || {trace, _, What, MFA} <- Events]
+            %% Only these four are fixed. When the tracer's queue is busy, `enif_send`
+            %% keeps the message in `P` and schedules `P` once more to flush it
+            %% (`erts_schedule_flush_trace_messages`), which traces further in/out pairs.
+            lists:sublist([{What, is_tuple(MFA) orelse MFA}
+                           || {trace, _, What, MFA} <- Events], 4)
     end.
 "#;
 

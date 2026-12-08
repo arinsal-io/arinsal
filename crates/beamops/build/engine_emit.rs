@@ -207,7 +207,7 @@ impl Makeops {
                 ));
             }
             "rest_args" => out.push_str(&format!(
-                "// Store dynamic arguments ({comment})\nrest_args = RestArgs {{ op: instr.unwrap(), start: {0}, len: st.ops.op(instr.unwrap()).arity - {0} }};\nnum_rest_args = rest_args.len;\n",
+                "// Store dynamic arguments ({comment})\nrest_args = RestArgs {{ op: instr.unwrap(), start: {0}, len: st.ops.op(instr.unwrap()).arity() - {0} }};\nnum_rest_args = rest_args.len;\n",
                 args[0]
             )),
             "commit" => out.push_str(&format!(
@@ -217,7 +217,7 @@ impl Makeops {
                 let op: usize = args[0].parse().unwrap();
                 let arity = self.gen_arity[op];
                 out.push_str(&format!(
-                    "// {comment}; reusing last instruction on the left-hand side\ndebug_assert!(st.ops.op(instr.unwrap()).uses_def_args());\nkeep = instr;\n{{\nlet o = st.ops.op_mut(instr.unwrap());\no.op = {op};\no.arity = {arity};\n}}\n"
+                    "// {comment}; reusing last instruction on the left-hand side\ndebug_assert!(st.ops.op(instr.unwrap()).uses_def_args());\nkeep = instr;\n{{\nlet o = st.ops.op_mut(instr.unwrap());\no.op = {op};\no.set_arity({arity});\n}}\n"
                 ));
             }
             "keep" => out.push_str("// Keep the current instruction unchanged\nkeep = instr;\n"),
@@ -225,14 +225,14 @@ impl Makeops {
                 let op: usize = args[0].parse().unwrap();
                 let arity = self.gen_arity[op];
                 out.push_str(&format!(
-                    "// Create instruction: {comment}\n{{\nlet new_instr = st.ops.new_op();\nlet o = st.ops.op_mut(new_instr);\no.next = instr;\no.op = {op};\no.arity = {arity};\ninstr = Some(new_instr);\n}}\n"
+                    "// Create instruction: {comment}\n{{\nlet new_instr = st.ops.new_op();\nlet o = st.ops.op_mut(new_instr);\no.next = instr;\no.op = {op};\no.set_arity({arity});\ninstr = Some(new_instr);\n}}\n"
                 ));
             }
             "rename" => {
                 let op: usize = args[0].parse().unwrap();
                 let arity = self.gen_arity[op];
                 out.push_str(&format!(
-                    "// Rename instruction keeping the arguments\n{{\nlet o = st.ops.op_mut(instr.unwrap());\no.op = {op};\no.arity = {arity};\n}}\nreturn TeResult::Ok;\n"
+                    "// Rename instruction keeping the arguments\n{{\nlet o = st.ops.op_mut(instr.unwrap());\no.op = {op};\no.set_arity({arity});\n}}\nreturn TeResult::Ok;\n"
                 ));
             }
             "store_var" => out.push_str(&format!(
@@ -245,7 +245,7 @@ impl Makeops {
                 args[1]
             )),
             "store_rest_args" => out.push_str(&format!(
-                "// Store dynamic arguments ({comment})\ndebug_assert!(st.ops.op(instr.unwrap()).uses_def_args());\n{{\nlet o = st.ops.op_mut(instr.unwrap());\nlet arity = o.arity + num_rest_args;\no.spill(arity, {ap});\n}}\nfor k in 0..num_rest_args {{\nlet v = st.ops.op(rest_args.op).a(rest_args.start + k);\nst.ops.op_mut(instr.unwrap()).set_a({ap} + k, v);\n}}\n"
+                "// Store dynamic arguments ({comment})\ndebug_assert!(st.ops.op(instr.unwrap()).uses_def_args());\n{{\nlet o = st.ops.op_mut(instr.unwrap());\nlet arity = o.arity() + num_rest_args;\no.spill(arity, {ap});\n}}\nfor k in 0..num_rest_args {{\nlet v = st.ops.op(rest_args.op).a(rest_args.start + k);\nst.ops.op_mut(instr.unwrap()).set_a({ap} + k, v);\n}}\n"
             )),
             "end" => out.push_str(
                 "// End of transformation\nst.genop = instr;\nlet mut f = Some(first);\nwhile f != keep {\n    let id = f.expect(\"keep is on the chain\");\n    f = st.ops.op(id).next;\n    st.ops.free_op(id);\n}\nreturn TeResult::Ok;\n",

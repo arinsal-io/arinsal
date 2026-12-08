@@ -48,6 +48,10 @@ fn compile_driver(dir: &Path, name: &str) {
     assert!(status.success(), "compile {name}.so");
 }
 
+// The driver callback holds the port lock until the file `Release` exists. A caller whose
+// unlink/1 returns before the port ran it writes the file itself, after looking for "done".
+// A caller blocked in await_port_send_result (+n s) cannot, so a tracer does it when that
+// caller is switched out there.
 const SCHEDULED_UNLINK: &str = r#"
 -module(scheduled_port_unlink).
 -export([run/1]).
@@ -57,14 +61,29 @@ run(Dir) ->
     process_flag(scheduler, 2),
     Port = open_port({spawn_driver, "sched_drv"}, [binary]),
     process_flag(scheduler, 1),
-    spawn_opt(fun() -> true = port_command(Port, <<$U>>) end, [{scheduler, 2}]),
-    receive {Port, {data, <<"held">>}} -> ok after 5000 -> exit(port_not_held) end,
+    Release = filename:join(Dir, "release-" ++ os:getpid()),
+    spawn_opt(fun() -> true = port_command(Port, [$U, Release]) end, [{scheduler, 2}]),
+    receive {Port, {data, <<"held">>}} -> ok end,
+    Main = self(),
+    Releaser = spawn_opt(fun() -> releaser(Main, Release) end, [{scheduler, 1}]),
+    1 = erlang:trace(Main, true, [running, {tracer, Releaser}]),
     self() ! before_unlink,
     true = unlink(Port),
     DoneAtReturn = receive {Port, {data, <<"done">>}} -> true after 0 -> false end,
     receive before_unlink -> ok after 0 -> exit(lost_message) end,
+    ok = file:write_file(Release, <<>>),
     true = port_close(Port),
+    exit(Releaser, kill),
+    ok = file:delete(Release),
     DoneAtReturn.
+
+releaser(Main, Release) ->
+    receive
+        {trace, Main, out, {erts_internal, await_port_send_result, 3}} ->
+            ok = file:write_file(Release, <<>>);
+        {trace, Main, _, _} ->
+            releaser(Main, Release)
+    end.
 "#;
 
 #[test]

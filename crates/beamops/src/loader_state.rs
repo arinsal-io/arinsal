@@ -302,7 +302,7 @@ impl LoaderState {
         let o = self.ops.op_mut(id);
         o.next = None;
         o.op = op;
-        o.arity = arity;
+        o.set_arity(arity);
         id
     }
 }

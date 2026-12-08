@@ -755,35 +755,19 @@ pub extern "C" fn erts_build_sub_bitstring(
     offset: u64,
     size: u64,
 ) -> u64 {
-    if hp.is_null() || !(hp as usize).is_multiple_of(core::mem::align_of::<*mut u64>()) {
-        return 0;
-    }
-    let (Ok(offset), Ok(size)) = (usize::try_from(offset), usize::try_from(size)) else {
-        return 0;
-    };
+    let (offset, size) = (offset as usize, size as usize);
     // `hp` is the caller's heap-top pointer, not a Process pointer. `erts_build_sub_bitstring`
     // advances precisely this pointer and does not consult process state.
     // SAFETY: the C ABI supplies a live writable heap-top slot for this allocation.
     let heap = unsafe { hp.read() };
-    if heap.is_null() || !(heap as usize).is_multiple_of(core::mem::align_of::<u64>()) {
-        return 0;
-    }
     if size <= ERTS_ON_HEAP_BITS_LIMIT {
-        let Some(source_len) = offset.checked_add(size).map(|bits| bits.div_ceil(8)) else {
-            return 0;
-        };
-        if source_len != 0 && base.is_null() {
-            return 0;
-        }
+        let source_len = (offset + size).div_ceil(8);
         let bytes = size.div_ceil(8);
         let words = 2 + bytes.div_ceil(core::mem::size_of::<u64>());
-        let Some(header_size) = u64::try_from(words - 1).ok().and_then(|n| n.checked_shl(6)) else {
-            return 0;
-        };
         // SAFETY: `heap` has the BUILD_SUB_BITSTRING_HEAP_NEED words reserved by its caller;
         // the source range names `offset + size` live bits in the source binary.
         unsafe {
-            heap.write(header_size | ERTS_HEAP_BITS_TAG);
+            heap.write((((words - 1) as u64) << 6) | ERTS_HEAP_BITS_TAG);
             heap.add(1).write(size as u64);
             let destination = std::slice::from_raw_parts_mut(heap.add(2).cast::<u8>(), bytes);
             if bytes != 0 {
@@ -794,9 +778,8 @@ pub extern "C" fn erts_build_sub_bitstring(
             return Term::from_raw_bits(heap as u64 | ERTS_BOXED_TAG).tagged_word();
         }
     }
-    if br.is_null() || base.is_null() {
-        return 0;
-    }
+    // `ASSERT(br && ((br_flags & _TAG_PRIMARY_MASK) == TAG_PRIMARY_BOXED))`.
+    debug_assert!(!br.is_null() && br_flags & 3 == ERTS_BOXED_TAG);
     let bin_ref = br.cast::<u64>();
     // SAFETY: the C caller supplies a live BinRef; word one is its Binary pointer/tag.
     let binary = unsafe { bin_ref.add(1).read() };
@@ -808,12 +791,8 @@ pub extern "C" fn erts_build_sub_bitstring(
         false
     };
     let adjustment = (base as usize) & 3;
-    let Some(start) = offset.checked_add(adjustment * 8) else {
-        return 0;
-    };
-    let Some(end) = start.checked_add(size) else {
-        return 0;
-    };
+    let start = offset + adjustment * 8;
+    let end = start + size;
     let object = heap;
     let base_flags = ((base as usize - adjustment) as u64)
         | if writable {

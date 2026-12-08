@@ -2,8 +2,8 @@
 
 use crate::db::db_alloc::ets_misc_mem_add;
 use crate::db::{DbTable, db_lock_free};
+use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
-use arinsal_drv::misc_aux_work::erts_schedule_thr_prgr_later_cleanup_op_from_thread;
 use arinsal_term::{Atom, Term};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::mem::{offset_of, size_of};
@@ -354,7 +354,7 @@ unsafe fn retire_entries(entries: *mut Entries) {
             allocation_size((*entries).capacity),
         )
     };
-    erts_schedule_thr_prgr_later_cleanup_op_from_thread(free_entries, allocated.cast(), op, bytes);
+    erts_schedule_thr_prgr_later_cleanup_op(free_entries, allocated.cast(), op, bytes);
 }
 
 // Port of erts/emulator/beam/erl_db.c:956 (free_meta_name_tab_entries), OTP-29.1.1.

@@ -979,13 +979,11 @@ pub(crate) fn fetch_exit_signals(c_p: &mut crate::CP<'_>) {
         let input = process;
         let mut msgq = input.erts_proc_lock_msgq();
         let queue = input.sig_inq(&mut msgq);
-        if let Some(args) = crate::mailbox::erts_proc_sig_queue_flush_and_deinstall_buffers(
+        crate::mailbox::erts_proc_sig_queue_flush_and_deinstall_buffers(
             input.sig_inq_buffers(),
             input.sig_inq_contention_counter(),
             queue,
-        ) {
-            crate::erl_process::erts_scheduler().schedule_later_op_args(args);
-        }
+        );
         crate::process::sig_queue::raw::erts_proc_sig_fetch(
             c_p.as_ptr(),
             input,
@@ -1226,10 +1224,15 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
         // SAFETY: exit is complete and MAIN remains held.
         unsafe { exit_done(c_p, esdp) };
     } else {
+        let past_free = state.phase >= ExitPhase::Free;
         if let Some(initial) = static_state {
             let saved = ContinueExitTrap::new(std::mem::ManuallyDrop::into_inner(initial));
             // SAFETY: the first yield transfers the initialized continuation to p->u under MAIN.
             unsafe { process.set_termination_data(saved.0.as_ptr().cast()) };
+        }
+        // erl_process.c:14814-14817 (yield: `if (trap_state->phase >= ERTS_CONTINUE_EXIT_FREE)`).
+        if past_free {
+            esdp.current_to_free_process(process);
         }
         yield_exit(c_p);
     }
@@ -1251,18 +1254,29 @@ fn exit_free(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData, state:
         state.monitors = (*Process::monitors_at(c_p)).drain();
         state.lt_monitors = (*Process::lt_monitors_at(c_p)).drain();
     }
-    process.begin_exit(esdp, || {
-        if process.erts_trace_flags() != 0 {
-            process
-                .change_tracee_locked(crate::trace::F_SENSITIVE, crate::trace::delete_unalive_refs);
-        }
-    });
-    if process_flags_word(c_p) & arinsal_term::pflags::F_DISTRIBUTION != 0 {
-        // SAFETY: MAIN covers the distribution slot, now detached from the exiting process.
-        state.dep = unsafe {
-            erts_psd_set_dist_entry(&mut *crate::Process::psd_at(c_p), ERTS_PSD_DIST_ENTRY, None)
-        };
-    }
+    process.begin_exit(
+        esdp,
+        || {
+            if process.erts_trace_flags() != 0 {
+                process.change_tracee_locked(
+                    crate::trace::F_SENSITIVE,
+                    crate::trace::delete_unalive_refs,
+                );
+            }
+        },
+        || {
+            if process_flags_word(c_p) & arinsal_term::pflags::F_DISTRIBUTION != 0 {
+                // SAFETY: MAIN covers the distribution slot, detached from the exiting process.
+                state.dep = unsafe {
+                    erts_psd_set_dist_entry(
+                        &mut *crate::Process::psd_at(c_p),
+                        ERTS_PSD_DIST_ENTRY,
+                        None,
+                    )
+                };
+            }
+        },
+    );
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_set_gc_state), OTP-29.1.1.
@@ -1416,6 +1430,10 @@ unsafe fn continue_exit(
             if !exit_cleanup_sys_tasks(c_p, esdp) {
                 return false;
             }
+            state.phase = ExitPhase::Free;
+        }
+        // erl_process.c:14406 (ERTS_CONTINUE_EXIT_FREE), which never yields.
+        if state.phase == ExitPhase::Free {
             exit_free(c_p, esdp, state);
             state.phase = ExitPhase::CleanSysTasksAfter;
         }
@@ -1512,10 +1530,12 @@ unsafe fn continue_exit(
 unsafe fn exit_done(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData) {
     use arinsal_term::pflags::F_DELAYED_DEL_PROC;
 
+    // `erts_set_gc_state(p, 1)`: GC enabled again, which leaves the process consistent.
+    erts_set_gc_state_enable(c_p);
     // SAFETY: MAIN covers flags, the tracee and deletion of process-owned resources.
     unsafe {
         let tracee = crate::CP::bif_p(c_p.cast()).proc_ptr();
-        tracee.erts_proc_exit_free(esdp, &mut (*c_p).heap.abi.flags);
+        tracee.erts_proc_exit_done(esdp, &mut (*c_p).heap.abi.flags);
         if crate::trace::is_traced_word(tracee.erts_trace_flags(), crate::trace::EXITING) {
             crate::trace::trace_sched(
                 tracee,

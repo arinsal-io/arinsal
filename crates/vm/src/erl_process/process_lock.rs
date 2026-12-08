@@ -709,15 +709,26 @@ impl Process {
     }
 
     // Port of erts/emulator/beam/erl_process.c:14430 (ERTS_CONTINUE_EXIT_FREE), OTP-29.1.1.
-    pub(crate) fn begin_exit(&self, esdp: &ErtsSchedulerData, delete_unalive_refs: impl FnOnce()) {
+    pub(crate) fn begin_exit(
+        &self,
+        esdp: &ErtsSchedulerData,
+        delete_unalive_refs: impl FnOnce(),
+        detach_dist_entry: impl FnOnce(),
+    ) {
         let mut held = ProcLocksHeld::new(self);
         held.lock(ERTS_PROC_LOCKS_ALL_MINOR);
         delete_unalive_refs();
         {
             let _rq = esdp.runq().lock();
+            debug_assert!(
+                esdp.current_process()
+                    .is_some_and(|p| std::ptr::eq(&**p, self))
+            );
+            debug_assert!(esdp.free_process().is_none());
             crate::erts_ptab_delete_element(self.pid());
         }
         self.proc_state().fetch_or(psflg::FREE, Ordering::Release);
+        detach_dist_entry();
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
     }
 

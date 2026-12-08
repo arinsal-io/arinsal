@@ -22,8 +22,18 @@ opts() ->
    {public, [compressed]},
    {public, [{keypos, 2}]}].
 
+%% A block freed from another scheduler than the one that allocated it waits in the owner's
+%% delayed dealloc queue, and erlang:memory/1 and the call counts of mem/0 are two requests that
+%% can fall on either side of that free, in erl too. So one scheduler does all the table work.
+%% Enabling the internal state logs a warning; the logger would use ETS while this measures.
+setup() ->
+  ok = logger:set_primary_config(level, error),
+  _ = erts_debug:set_internal_state(available_internal_state, true),
+  process_flag(scheduler, 1),
+  erlang:yield().
+
 %% Table memory is freed in the background after thread progress.
-settle() -> erlang:garbage_collect(), timer:sleep(50).
+settle() -> erlang:garbage_collect(), erts_debug:set_internal_state(wait, deallocations).
 
 %% erlang:memory(ets), and ets_alloc's alloc, free and realloc calls over all its instances.
 mem() ->
@@ -46,6 +56,7 @@ obj(2, I) -> {x, I, [a, b, I]}.
 
 %% Each row: the table's info(memory) after every step, and the allocator deltas.
 matrix() ->
+  setup(),
   [row(Type, Prot, Opts) || Type <- types(), {Prot, Opts} <- opts()].
 
 row(Type, Prot, Opts) ->
@@ -83,6 +94,7 @@ row(Type, Prot, Opts) ->
 
 %% Fixation, fixed deletion, heir data, select_replace, take, update_counter and a big update.
 mechanisms() ->
+  setup(),
   Heir = spawn(fun() -> receive stop -> ok end end),
   [begin
      settle(),
@@ -120,6 +132,7 @@ mechanisms() ->
 
 %% A table fixed by another process: deleted while fixed, and fixer exit with the table alive.
 fixers() ->
+  setup(),
   [begin
      settle(),
      M0 = mem(),
@@ -132,7 +145,7 @@ fixers() ->
                  Me ! {fixed, self()},
                  receive stop -> ok end
              end,
-     {P1, R1} = spawn_monitor(Fixer),
+     {P1, R1} = spawn_opt(Fixer, [monitor, {scheduler, 1}]),
      receive {fixed, P1} -> ok end,
      E1 = ets:info(T, memory),
      MFixed = mem(),
@@ -141,7 +154,7 @@ fixers() ->
      settle(),
      E2 = ets:info(T, memory),
      MExited = mem(),
-     {P2, R2} = spawn_monitor(Fixer),
+     {P2, R2} = spawn_opt(Fixer, [monitor, {scheduler, 1}]),
      receive {fixed, P2} -> ok end,
      true = ets:delete(T),
      P2 ! stop,

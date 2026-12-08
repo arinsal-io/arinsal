@@ -364,7 +364,6 @@ impl crate::CP<'_> {
         }
         match new_state.as_atom() {
             Some(arinsal_term::atoms::OFF_HEAP) => {
-                let scheduler = crate::erl_process::try_erts_scheduler()?;
                 let me = self
                     .process()
                     .self_pid()
@@ -375,12 +374,11 @@ impl crate::CP<'_> {
                 if *flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG == 0 {
                     abi.state.fetch_or(psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
                     abi.sig_qs.flags |= SigQs::FS_OFF_HEAP_MSGQ_CHNG;
-                    super::message::schedule_msgq_off_heap(scheduler, me);
+                    super::message::schedule_msgq_off_heap(me);
                 }
             }
             Some(arinsal_term::atoms::ON_HEAP) => {
-                let scheduler = crate::erl_process::try_erts_scheduler()?;
-                self.set_on_heap_msgq(scheduler);
+                self.set_on_heap_msgq();
                 let abi = &mut self.heap_mut().abi;
                 if abi.sig_qs.flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG == 0 {
                     abi.state

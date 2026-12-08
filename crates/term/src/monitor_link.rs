@@ -81,8 +81,6 @@ pub mod node_flag {
     pub const PRIO_ML: u32 = 1 << (BASE + 12);
     pub const PRIO_ALIAS: u32 = 1 << (BASE + 13);
     pub const SPAWN_LINK_PRIO: u32 = 1 << (BASE + 14);
-    /// The monitor key is a PID reference; its creator is the other pid in `MonitorData`.
-    pub const PID_REF: u32 = 1 << (BASE + 15);
     /// `ERTS_ML_FLGS_SPAWN` (erl_monitor_link.h): the flags of a pending distributed spawn.
     pub const SPAWNS: u32 = SPAWN_PENDING
         | SPAWN_MONITOR
@@ -1215,15 +1213,6 @@ impl DistOrigin {
     }
 }
 
-/// Alias lifecycle stored in the origin monitor entry.
-// Port of erts/emulator/beam/erl_monitor_link.h (ERTS_ML_STATE_ALIAS_*), OTP-29.1.1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AliasMode {
-    ExplicitUnalias,
-    Demonitor,
-    ReplyDemonitor,
-}
-
 /// An origin-side entry in the per-process monitor tree.
 // Port of erts/emulator/beam/erl_monitor_link.c (monitor tree origin entries), OTP-29.1.1.
 #[derive(Clone, Debug)]
@@ -1584,52 +1573,6 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Drop for Monitor<I, O, S> {
     }
 }
 
-/// The identity in a monitor key, including the creator stored by a PID reference.
-#[derive(Clone, Copy)]
-pub struct MonitorReference {
-    term: Term,
-    flags: u32,
-}
-
-impl MonitorReference {
-    pub fn ordinary(term: Term) -> Self {
-        Self { term, flags: 0 }
-    }
-
-    pub fn pid_ref(term: Term) -> Self {
-        Self {
-            term,
-            flags: node_flag::PID_REF,
-        }
-    }
-
-    pub fn is_pid_ref(self) -> bool {
-        self.flags & node_flag::PID_REF != 0
-    }
-
-    // Port of erts/emulator/beam/erl_monitor_link.h (ERTS_ML_STATE_ALIAS_*), OTP-29.1.1.
-    pub fn with_alias_mode(mut self, mode: AliasMode) -> Self {
-        self.flags |= match mode {
-            AliasMode::ExplicitUnalias => node_flag::STATE_ALIAS_UNALIAS,
-            AliasMode::Demonitor => node_flag::STATE_ALIAS_DEMONITOR,
-            AliasMode::ReplyDemonitor => node_flag::STATE_ALIAS_ONCE,
-        };
-        self
-    }
-
-    // Port of erts/emulator/beam/erl_monitor_link.h (ERTS_ML_FLG_PRIO_ALIAS), OTP-29.1.1.
-    pub fn with_alias_priority(mut self) -> Self {
-        self.flags |= node_flag::PRIO_ALIAS;
-        self
-    }
-
-    /// `ERTS_ML_FLG_PRIO_ML` (erts_monitor_opts `priority`): the DOWN is a priority message.
-    pub fn with_prio_ml(mut self) -> Self {
-        self.flags |= node_flag::PRIO_ML;
-        self
-    }
-}
-
 // SAFETY: a half is moved between processes only as a whole; the data it shares with the other
 // half is `Sync` (see `MonitorData`).
 unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send> Send
@@ -1663,7 +1606,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     #[inline]
     pub fn create(
         kind: u32,
-        reference: MonitorReference,
+        reference: Term,
         origin: Term,
         target: Term,
         name: Term,
@@ -1700,23 +1643,24 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
     ) -> (Self, Self) {
         debug_assert_ne!(kind, node_type::MONITOR_RESOURCE);
         debug_assert_eq!(add_oflags & node_flag::RESERVED, 0);
-        Self::create_with_origin(
+        let (origin, target) = Self::create_with_origin(
             kind,
-            MonitorReference {
-                term: ref_term,
-                flags: add_oflags,
-            },
+            ref_term,
             MonitorOther { item: origin },
             target,
             name,
             tag,
-        )
+        );
+        if add_oflags != 0 {
+            set_node_flags(origin.node, node_flags(origin.node) | add_oflags);
+        }
+        (origin, target)
     }
 
     #[inline]
     fn create_with_origin(
         kind: u32,
-        reference: MonitorReference,
+        reference: Term,
         origin: MonitorOther,
         target: Term,
         name: Term,
@@ -1725,16 +1669,12 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         debug_assert!(kind < node_type::MONITOR_ALIAS);
         let (origin, target) = raw::create_monitor::<I, O, S>(
             kind,
-            reference.term,
+            reference,
             origin,
             target,
             name,
             tag.unwrap_or(Term::NON_VALUE),
         );
-        let add_oflags = reference.flags & !node_flag::PID_REF;
-        if add_oflags != 0 {
-            set_node_flags(origin, node_flags(origin) | add_oflags);
-        }
         (
             Self {
                 node: origin,
@@ -1754,17 +1694,21 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         raw::set_monitor_dist::<I, O, S>(self.node, dist);
     }
 
-    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create, ERTS_MON_TYPE_ALIAS).
-    pub fn create_alias(reference: MonitorReference, creator: Term) -> Self {
+    /// `erts_monitor_create(ERTS_MON_TYPE_ALIAS, ref, creator, NIL, NIL, THE_NON_VALUE)`
+    /// followed by `amdp->origin.flags |= add_oflags` (the `ERTS_ML_STATE_ALIAS_*` state and
+    /// `ERTS_ML_FLG_PRIO_ALIAS`).
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_create, ERTS_MON_TYPE_ALIAS)
+    // and bif.c (alias_1), OTP-29.1.1.
+    pub fn create_alias(reference: Term, add_oflags: u32, creator: Term) -> Self {
+        debug_assert_eq!(add_oflags & node_flag::RESERVED, 0);
         let (node, _) = raw::create_monitor::<I, O, S>(
             node_type::MONITOR_ALIAS,
-            reference.term,
+            reference,
             MonitorOther { item: creator },
             Term::NIL,
             Term::NIL,
             Term::NON_VALUE,
         );
-        let add_oflags = reference.flags & !node_flag::PID_REF;
         if add_oflags != 0 {
             set_node_flags(node, node_flags(node) | add_oflags);
         }
@@ -1965,16 +1909,6 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
         MonitorData::<I, O, S>::from_node(self.node).reference
     }
 
-    // Port of erts/emulator/beam/erl_monitor_link.h (ERTS_ML_STATE_ALIAS_*), OTP-29.1.1.
-    pub fn alias_mode(self) -> Option<AliasMode> {
-        match node_flags(self.node) & node_flag::STATE_ALIAS_MASK {
-            node_flag::STATE_ALIAS_UNALIAS => Some(AliasMode::ExplicitUnalias),
-            node_flag::STATE_ALIAS_DEMONITOR => Some(AliasMode::Demonitor),
-            node_flag::STATE_ALIAS_ONCE => Some(AliasMode::ReplyDemonitor),
-            _ => None,
-        }
-    }
-
     pub fn spawn_pending(self) -> bool {
         node_flags(self.node) & node_flag::SPAWN_PENDING != 0
     }
@@ -1982,11 +1916,6 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
     /// `mon->flags`.
     pub fn flags(self) -> u32 {
         node_flags(self.node)
-    }
-
-    /// `ERTS_ML_FLG_PRIO_ML`: a priority monitor, its DOWN is a priority message.
-    pub fn prio_ml(self) -> bool {
-        node_flags(self.node) & node_flag::PRIO_ML != 0
     }
 
     pub fn info(self) -> Self {
@@ -2147,7 +2076,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
         let create = || {
             let (origin, target) = Monitor::create(
                 node_type::MONITOR_NODE,
-                MonitorReference::ordinary(Term::NIL),
+                Term::NIL,
                 pid,
                 node,
                 Term::NIL,
@@ -2270,7 +2199,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
         let (node, _) = self.lookup_create_node(key, || {
             let (origin, target) = Monitor::create(
                 node_type::MONITOR_NODES,
-                MonitorReference::ordinary(Term::NIL),
+                Term::NIL,
                 origin,
                 key,
                 Term::NIL,
@@ -2309,7 +2238,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
         let (node, _) = self.lookup_create_node(target, || {
             let (origin, target) = Monitor::create(
                 node_type::MONITOR_SUSPEND,
-                MonitorReference::ordinary(Term::NIL),
+                Term::NIL,
                 origin,
                 target,
                 Term::NIL,
@@ -2383,13 +2312,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
         self.delete_node(node);
         if flags & node_flag::STATE_ALIAS_MASK == node_flag::STATE_ALIAS_UNALIAS {
             let add_flags = flags & (node_flag::STATE_ALIAS_MASK | node_flag::PRIO_ALIAS);
-            let alias = Monitor::create_alias(
-                MonitorReference {
-                    term: reference,
-                    flags: add_flags | (flags & node_flag::PID_REF),
-                },
-                creator,
-            );
+            let alias = Monitor::create_alias(reference, add_flags, creator);
             set_node_flags(node, flags & !(add_flags | node_flag::IN_TABLE));
             self.insert(alias);
         } else {
@@ -3739,7 +3662,7 @@ mod tests {
         for (reference, name) in [(1_u64, Term::NIL), (2, named), (3, Term::NIL), (4, named)] {
             let (origin, target) = TestMonitor::create(
                 node_type::MONITOR_DIST_PROC,
-                MonitorReference::ordinary(InlineReference::ordinary(reference).term()),
+                InlineReference::ordinary(reference).term(),
                 Term::NIL,
                 pid(11),
                 name,
@@ -3787,7 +3710,7 @@ mod tests {
         assert!(mld.monitor_delete_other(&targets[0]).is_none());
         let (origin, _target) = TestMonitor::create(
             node_type::MONITOR_DIST_PROC,
-            MonitorReference::ordinary(InlineReference::ordinary(5).term()),
+            InlineReference::ordinary(5).term(),
             Term::NIL,
             pid(11),
             Term::NIL,
@@ -3804,7 +3727,7 @@ mod tests {
         let dist = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
         let mut live_halves = Vec::<TestMonitor>::new();
         for id in 1..=3 {
-            let reference = MonitorReference::ordinary(InlineReference::ordinary(id).term());
+            let reference = InlineReference::ordinary(id).term();
             let (origin, target) = TestMonitor::create(
                 node_type::MONITOR_DIST_PROC,
                 reference,
@@ -3912,7 +3835,7 @@ mod tests {
         start_test_allocators();
         let (origin, target) = TestMonitor::create(
             node_type::MONITOR_PROC,
-            MonitorReference::ordinary(InlineReference::ordinary(77).term()),
+            InlineReference::ordinary(77).term(),
             pid(1),
             pid(2),
             Term::NIL,
@@ -3943,10 +3866,8 @@ mod tests {
         for reference in 0..64u64 {
             let (origin, target) = TestMonitor::create(
                 node_type::MONITOR_PROC,
-                MonitorReference::ordinary(
-                    InlineReference::ordinary(unique::ordinary_ref_key([reference as u32, 1, 0]))
-                        .term(),
-                ),
+                InlineReference::ordinary(unique::ordinary_ref_key([reference as u32, 1, 0]))
+                    .term(),
                 pid(1),
                 pid(2),
                 Term::NIL,
@@ -3966,8 +3887,8 @@ mod tests {
             let target = targets.remove_target_of(&origin).expect("target half");
             assert!(target.is_other_half_of(&origin));
             assert_eq!(target.view().tag(), Term::small(index as i64));
-            assert!(origin.view().prio_ml());
-            assert!(!target.view().prio_ml());
+            assert_ne!(origin.view().flags() & node_flag::PRIO_ML, 0);
+            assert_eq!(target.view().flags() & node_flag::PRIO_ML, 0);
             assert!(targets.remove_target_of(&origin).is_none());
             if index % 2 == 0 {
                 drop(origin);
@@ -3986,7 +3907,7 @@ mod tests {
         start_test_allocators();
         let (origin, target) = TestMonitor::create(
             node_type::MONITOR_DIST_PROC,
-            MonitorReference::ordinary(InlineReference::ordinary(5).term()),
+            InlineReference::ordinary(5).term(),
             pid(1),
             pid(2),
             Term::NIL,
@@ -4011,7 +3932,7 @@ mod tests {
         let second = MonitorList::<u32, u32>::default();
         let (origin, target) = TestMonitor::create(
             node_type::MONITOR_PROC,
-            MonitorReference::ordinary(InlineReference::ordinary(1).term()),
+            InlineReference::ordinary(1).term(),
             pid(1),
             pid(2),
             Term::NIL,
@@ -4043,7 +3964,7 @@ mod tests {
         let alias = Term::local_pid_ref(&mut heap, numbers, pid(1)).expect("PID reference");
         let (origin, _target) = TestMonitor::create(
             node_type::MONITOR_PROC,
-            MonitorReference::pid_ref(alias),
+            alias,
             pid(1),
             pid(2),
             Term::NIL,

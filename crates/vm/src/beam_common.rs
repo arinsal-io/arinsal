@@ -18,10 +18,14 @@ use raw::{
 // Port of erts/emulator/beam/bif.h:343-434 (ERTS_BIF_PREP_TRAP1..4, BIF_TRAP1..4: `Eterm* reg =
 // erts_proc_sched_data((p))->registers->x_reg_array.d`), OTP-29.1.1.
 pub(crate) fn erts_proc_sched_x_reg_array<'a>(c_p: &Process) -> &'a mut [Term] {
-    let registers = crate::erts_proc_sched_data_ref(c_p, |esdp| {
-        crate::erts_sched_registers(esdp).registers_addr.get()
-    })
-    .expect("a running process has esdp->registers");
+    crate::erts_proc_sched_data_ref(c_p, erts_sched_x_reg_array)
+        .expect("a running process has esdp->registers")
+}
+
+/// `esdp->registers->x_reg_array.d`: the X register array of scheduler `esdp`, normal or dirty.
+// Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData.registers), OTP-29.1.1.
+pub(crate) fn erts_sched_x_reg_array<'a>(esdp: &crate::ErtsSchedulerData) -> &'a mut [Term] {
+    let registers = crate::erts_sched_registers(esdp).registers_addr.get();
     &mut crate::proc_create::raw::registers_at(arinsal_beamasm::SchedulerRegisters::reg_ptr(
         registers as *mut arinsal_beamasm::SchedulerRegisters,
     ))

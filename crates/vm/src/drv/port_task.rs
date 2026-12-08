@@ -206,7 +206,7 @@ impl Drop for ImmCall<'_> {
         }
         crate::port::io::trace_sched_port(self.port, false, Some(self.where_));
         if self.set_current_port {
-            arinsal_erts_process::with_head(|esdp| {
+            crate::erts_get_scheduler_data(|esdp| {
                 debug_assert_eq!(esdp.current_port.get(), self.port.as_port_head());
                 esdp.current_port.set(std::ptr::null());
             });
@@ -772,7 +772,7 @@ impl Port {
         self.reds.store(reds_before, Ordering::Release);
         crate::port::io::trace_sched_port(self, true, Some(where_));
         // Port of erts/emulator/beam/io.c:995-996 (`try_imm_drv_call`), OTP-29.1.1.
-        let set_current_port = arinsal_erts_process::with_head(|esdp| {
+        let set_current_port = crate::erts_get_scheduler_data(|esdp| {
             debug_assert!(esdp.current_port.get().is_null());
             esdp.current_port.set(self.as_port_head());
         })

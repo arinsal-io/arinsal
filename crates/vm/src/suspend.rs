@@ -300,11 +300,6 @@ pub(crate) fn erts_resume_kept(p: crate::ProcRef) {
     }
 }
 
-/// Whether `pid` is suspended (its state bit).
-pub(crate) fn suspend_active(pid: Pid) -> bool {
-    suspended_bit(pid)
-}
-
 /// `1` while `pid` is suspended and `0` otherwise: callers test for zero, as erts tests the
 /// state bit (`ERTS_PSFLG_SUSPENDED`); the count itself lives on the suspended process.
 pub(crate) fn suspend_total_of(pid: Pid) -> u32 {

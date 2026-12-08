@@ -463,6 +463,18 @@ pub fn heap_bits_size(num_bits: usize) -> usize {
     2 + num_bytes.div_ceil(8)
 }
 
+/// `erts_extracted_bitstring_size(size)`: the heap words `erts_build_sub_bitstring` uses for
+/// `size` bits, a heap bitstring up to `ERL_ONHEAP_BITS_LIMIT`, else an `ErlSubBits`.
+// Port of erts/emulator/beam/erl_bits.h:585-593 (erts_extracted_bitstring_size), OTP-29.1.1.
+#[inline(always)]
+pub fn erts_extracted_bitstring_size(size: usize) -> usize {
+    if size <= 64 * 8 {
+        heap_bits_size(size)
+    } else {
+        5
+    }
+}
+
 // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_refc), OTP-29.1.1.
 #[inline(always)]
 fn init_heap_bits(hp: *mut u64, size: usize) {
@@ -2006,12 +2018,7 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, abandoned_heap) == 208);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, heap_sz) == 216);
-const _: () = assert!(
-    std::mem::offset_of!(NativeAbi, self_pid) == arinsal_erts_process::ERTS_PROCESS_ID_OFFSET
-);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 248);
-const _: () =
-    assert!(std::mem::offset_of!(NativeAbi, i) == arinsal_erts_process::ERTS_PROCESS_I_OFFSET);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, return_trace_frames) == 264);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, reds) == 272);

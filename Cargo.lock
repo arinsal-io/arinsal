@@ -420,6 +420,7 @@ dependencies = [
 name = "arinsal_term_test_symbols"
 version = "0.0.0"
 dependencies = [
+ "arinsal_erts_process",
  "arinsal_term",
 ]
 

@@ -4,6 +4,16 @@ use arinsal_term_test_symbols as _;
 use similar_asserts::assert_eq;
 use std::collections::BTreeMap;
 
+/// The text of bignum `term` in `base`: `big_integer_estimate` bytes of `ERTS_ALC_T_TMP` and
+/// `erts_big_to_binary_bytes` at their end, as binary.c's `integer_to_binary`.
+// Port of erts/emulator/beam/binary.c:94-113 (integer_to_binary, bignum branch), OTP-29.1.1.
+fn big_text(term: Term, base: usize) -> String {
+    let digits = arith::big::big_integer_estimate(term, base);
+    let mut bytes = arith::big::TmpBuf::filled(digits, 0_u8);
+    let n = arith::big::erts_big_to_binary_bytes(term, base, &mut bytes);
+    String::from_utf8(bytes[digits - n..].to_vec()).unwrap()
+}
+
 type RenderedFixture = (usize, bool, String);
 type Fixtures = (BTreeMap<String, String>, Vec<RenderedFixture>);
 
@@ -74,7 +84,7 @@ fn arithmetic_matches_otp_4096_digit_fixtures() {
             other => panic!("unknown arithmetic fixture {other}"),
         }
         .unwrap();
-        assert_eq!(arith::big::to_string(result, 10).unwrap(), value, "{name}");
+        assert_eq!(big_text(result, 10), value, "{name}");
     }
 }
 
@@ -89,23 +99,29 @@ fn integer_text_matches_otp_all_bases_through_4096_digits() {
         let source = if is_negative { &negative } else { &positive };
         let integer = parse_decimal(source, &mut heap);
         assert_eq!(
-            arith::big::to_string(integer, base).unwrap(),
+            big_text(integer, base),
             expected,
             "base {base}, negative {is_negative}"
         );
 
         let base_term = Term::small(base as i64).unwrap();
-        let list = arith::integer_to_list(integer, base_term, &mut heap).unwrap();
+        // `erts_big_to_list` into the `2 * big_integer_estimate` words integer_to_list reserves.
+        let need = 2 * arith::big::big_integer_estimate(integer, base);
+        let start = arinsal_term::HeapAlloc::alloc_halloc(&mut heap, need);
+        let mut hp = start as usize;
+        let list = arith::big::erts_big_to_list(integer, base, &mut hp);
+        assert!(hp <= start as usize + need * 8);
         assert_eq!(
             String::from_utf8(list_bytes(list)).unwrap(),
             expected,
             "integer_to_list base {base}, negative {is_negative}"
         );
 
-        let input_list = arith::big::ascii_to_list(expected.as_bytes(), &mut heap).unwrap();
+        let mut hp = arinsal_term::HeapAlloc::alloc_halloc(&mut heap, 2 * expected.len()) as usize;
+        let input_list = arith::big::buf_to_intlist(&mut hp, expected.as_bytes(), Term::NIL);
         let parsed = arith::list_to_integer(input_list, base_term, &mut heap).unwrap();
         assert_eq!(
-            arith::big::to_string(parsed, 10).unwrap(),
+            big_text(parsed, 10),
             source.as_str(),
             "list_to_integer base {base}, negative {is_negative}"
         );

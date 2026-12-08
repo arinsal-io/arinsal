@@ -143,31 +143,13 @@ pub struct Process {
 unsafe impl Send for Process {}
 const _: () = assert!(std::mem::offset_of!(Process, heap) == 0);
 
-pub use crate::monitor_link::{AliasMode, DistOrigin, MonitorInfo, OriginMonitor};
+pub use crate::monitor_link::{DistOrigin, MonitorInfo, OriginMonitor};
 
 pub(crate) use crate::monitor_link::{LinkTree, MonitorTree, ProcessMonitor, TargetMonitorList};
 pub(crate) type ProcessMonitorRef<'a> =
     crate::monitor_link::MonitorRef<'a, MonitorInfo, OriginMonitor>;
 /// The allocation both halves of a monitor share (`ErtsMonitorData`).
 pub type ProcessMonitorData = crate::monitor_link::MonitorData<MonitorInfo, OriginMonitor>;
-
-/// The reference flags of a new monitor or alias: `alias_priority` is `ERTS_ML_FLG_PRIO_ALIAS`
-/// (`alias([priority])` only); a priority monitor adds `with_prio_ml` itself.
-pub(crate) fn monitor_reference(
-    term: arinsal_term::Term,
-    alias_mode: Option<AliasMode>,
-    alias_priority: bool,
-) -> crate::monitor_link::MonitorReference {
-    let mut reference = if let Some(mode) = alias_mode {
-        crate::monitor_link::MonitorReference::pid_ref(term).with_alias_mode(mode)
-    } else {
-        crate::monitor_link::MonitorReference::ordinary(term)
-    };
-    if alias_mode.is_some() && alias_priority {
-        reference = reference.with_alias_priority();
-    }
-    reference
-}
 
 /// A new link to `pid` (`erts_link_internal_create(ERTS_LNK_TYPE_PROC, ...)`); `priority` is
 /// `ERTS_ML_FLG_PRIO_ML`.
@@ -505,13 +487,14 @@ impl ExitCont {
 }
 
 // Port of erts/emulator/beam/erl_process.c:14233 (ErtsContinueExitPhase), OTP-29.1.1.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ExitPhase {
     Timers,
     BlockedMultiScheduling,
     BlockedNormalMultiScheduling,
     UsingDb,
     CleanSysTasks,
+    Free,
     CleanSysTasksAfter,
     Links,
     Monitors,

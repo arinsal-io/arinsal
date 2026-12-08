@@ -1228,7 +1228,7 @@ fn find_pbt(
 // Port of erts/emulator/beam/beam_bp.c (get_mtime), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn get_mtime() -> i64 {
-    arinsal_erts_process::erl_time_sup::erts_get_monotonic_time_opt(None)
+    crate::erl_time_sup::erts_get_monotonic_time_opt(None)
 }
 
 // Port of erts/emulator/beam/beam_bp.c (get_time_break, get_memory_break, check_break),

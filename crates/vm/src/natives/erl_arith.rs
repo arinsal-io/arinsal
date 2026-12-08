@@ -80,36 +80,129 @@ pub(crate) extern "C" fn mul_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) 
     crate::erl_arith::erts_mixed_times(c_p, x.tagged_word(), y.tagged_word())
 }
 
-/// The `BIF_RET` / `BIF_ERROR` of `integer_to_list`; the text itself is built by
-/// `arinsal_arith` (`Sint_to_buf` and `buf_to_intlist` for a small).
-// Port of erts/emulator/beam/bif.c (integer_to_list), OTP-29.1.1.
+/// `is_integer(x)`: a small or a bignum.
+// Port of erts/emulator/beam/erl_term.h (is_integer), OTP-29.1.1.
 #[inline(always)]
-fn integer_to_list(
+pub(crate) fn is_integer(x: Term) -> bool {
+    x.as_small().is_some() || x.is_big()
+}
+
+/// `integer_to_list(c_p, num, base)` of an integer `num` followed by the caller's
+/// `if (is_non_value(res)) return erts_schedule_bif(...)`: only the bignum branch can return
+/// `THE_NON_VALUE`, so the check and the reschedule are done in that branch, out of line, and
+/// the small branch keeps no BIF state live across a call.
+// Port of erts/emulator/beam/bif.c:3266-3311 (integer_to_list), OTP-29.1.1.
+#[inline(always)]
+fn integer_to_list<const N: usize>(
     c_p: *mut ProcessHeader,
-    result: Result<Term, arinsal_arith::ArithError>,
+    reg: *mut u64,
+    i: u64,
+    num: Term,
+    base: usize,
+    bif_number: usize,
+    bif: crate::bif_table::Bif,
 ) -> u64 {
-    match result {
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(error) => super::bif::bif_error(c_p, arith_freason(error)),
+    if let Some(value) = num.as_small() {
+        let mut s = [std::mem::MaybeUninit::uninit(); 128];
+        let digits = big::sint_to_buf(value, base as u32, &mut s);
+        let need = 2 * digits.len();
+        let mut hp = crate::CP::bif_p(c_p).heap_mut().alloc_halloc(need) as usize;
+        big::buf_to_intlist(&mut hp, digits, Term::NIL).word()
+    } else {
+        integer_to_list_big::<N>(c_p, reg, i, num, base, bif_number, bif)
     }
 }
 
-/// `erlang:integer_to_list/1`.
-// Port of erts/emulator/beam/bif.c (integer_to_list_1), OTP-29.1.1.
-pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+/// The bignum branch of [`integer_to_list`] and, when it returns `THE_NON_VALUE`, the
+/// `erts_schedule_bif(BIF_P, args, BIF_I, mfa, bif, ERTS_SCHED_DIRTY_CPU, am_erlang,
+/// am_integer_to_list, arity)` of `integer_to_list_1` / `integer_to_list_2`.
+// Port of erts/emulator/beam/bif.c:3282-3308 (integer_to_list, `else` branch) and
+// bif.c:3323-3336,3358-3372 (integer_to_list_1, integer_to_list_2), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn integer_to_list_big<const N: usize>(
+    c_p: *mut ProcessHeader,
+    reg: *mut u64,
+    i: u64,
+    num: Term,
+    base: usize,
+    bif_number: usize,
+    bif: crate::bif_table::Bif,
+) -> u64 {
+    const DIGITS_PER_RED: usize = 16;
     let p = &mut crate::CP::bif_p(c_p);
+    let digits = big::big_integer_estimate(num, base);
+    if digits / DIGITS_PER_RED > crate::natives::erl_bif_lists::bif_reds_left(p) {
+        // This could take a very long time, tell the caller to reschedule us to a dirty CPU
+        // scheduler if we aren't already on one.
+        let sched_type = crate::erts_get_scheduler_data(|esdp| esdp.sched_type)
+            .expect("a BIF runs on a scheduler");
+        if sched_type == crate::SchedulerType::Normal {
+            // `args[0] = BIF_ARG_1; ...`: the arguments are read again from the BIF's registers.
+            let args = crate::bif_table::bif_args::<N>(reg);
+            let mfa = crate::bif_table::trap_export(bif_number).mfa();
+            let entry = &crate::bif_table::BIF_TABLE[bif_number];
+            return crate::natives::bif::erts_schedule_bif(
+                c_p,
+                args.as_ptr(),
+                i,
+                mfa,
+                bif,
+                crate::SchedulerType::DirtyCpu,
+                entry.module,
+                entry.name,
+                N as i32,
+            );
+        }
+    } else {
+        super::bif::bump_reds(p, (digits / DIGITS_PER_RED) as i32);
+    }
+    let need = 2 * digits;
+    let start = p.heap_mut().alloc_halloc(need);
+    let mut hp = start as usize;
+    let res = big::erts_big_to_list(num, base, &mut hp);
+    p.heap_mut()
+        .hrelease(start.wrapping_add(need), hp as *mut u64);
+    res.word()
+}
+
+/// `erlang:integer_to_list/1`.
+// Port of erts/emulator/beam/bif.c:3313-3339 (integer_to_list_1), OTP-29.1.1.
+pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [num] = crate::bif_table::bif_args::<1>(reg);
-    let result = arinsal_arith::integer_to_list_decimal(num, &mut ProcessHeapHandle(p.heap_mut()));
-    integer_to_list(c_p, result)
+    if !is_integer(num) {
+        return super::bif::bif_badarg(c_p);
+    }
+    integer_to_list::<1>(
+        c_p,
+        reg,
+        i,
+        num,
+        10,
+        crate::bif_table::BIF_INTEGER_TO_LIST_1,
+        integer_to_list_1,
+    )
 }
 
 /// `erlang:integer_to_list/2`.
-// Port of erts/emulator/beam/bif.c (integer_to_list_2), OTP-29.1.1.
-pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let p = &mut crate::CP::bif_p(c_p);
+// Port of erts/emulator/beam/bif.c:3341-3375 (integer_to_list_2), OTP-29.1.1.
+pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
-    let result = arinsal_arith::integer_to_list(num, base, &mut ProcessHeapHandle(p.heap_mut()));
-    integer_to_list(c_p, result)
+    let Some(base) = base.as_small().filter(|_| is_integer(num)) else {
+        return super::bif::bif_badarg(c_p);
+    };
+    if !(2..=36).contains(&base) {
+        return super::bif::bif_badarg(c_p);
+    }
+    integer_to_list::<2>(
+        c_p,
+        reg,
+        i,
+        num,
+        base as usize,
+        crate::bif_table::BIF_INTEGER_TO_LIST_2,
+        integer_to_list_2,
+    )
 }
 
 /// `erts_internal:list_to_integer/2`.

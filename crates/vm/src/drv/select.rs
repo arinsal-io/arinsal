@@ -12,13 +12,18 @@
 use std::ffi::{c_int, c_void};
 use std::num::NonZeroUsize;
 
-use crate::drv::check_io;
-use crate::drv::port_task::{ErtsPortTaskHandle, erts_port_task_abort};
+use crate::drv::check_io::{self, ERTS_EV_FLAG_NIF_SELECT, FdState};
+use crate::drv::io::DriverPtr;
+use crate::drv::port_task::{
+    ErtsPortTaskHandle, erts_port_task_abort, erts_port_task_inc_outstanding_io_tasks,
+};
 use crate::drv::task::{call2, event_of};
-use crate::drv::{Port, SFLGS_DEAD, layout};
+use crate::drv::{Driver, Port, SFLGS_DEAD, layout};
 use arinsal_alloc::typed::{ErtsAlcType, FixAllocBox};
 use arinsal_erts_process::MsaccState;
-use arinsal_erts_process::erl_poll::{ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_OUT};
+use arinsal_erts_process::erl_poll::{
+    ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NVAL, ERTS_POLL_EV_OUT, ErtsPollOp,
+};
 use arinsal_erts_process::msacc::erts_msacc_push_and_set_state;
 use arinsal_term::{Atom, Term, atoms};
 
@@ -41,8 +46,19 @@ enum EventStateType {
     #[default]
     None = 0,
     DrvSel = 1,
+    StopUse = 2,
     Nif = 3,
     StopNif = 4,
+}
+
+/// `state->driver.stop` (`erl_check_io.c:178-181`): driver pointer for `StopUse`,
+/// resource pointer for `Nif` / `StopNif`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum StopTarget {
+    #[default]
+    None,
+    Resource(ErtsResource),
+    Driver(DriverPtr),
 }
 
 /// `inport`/`outport` and `iniotask`/`outiotask` of one direction of an
@@ -102,7 +118,7 @@ fn alloc_nif_select_data() -> NifSelectData {
 
 /// `ErtsResource *` of `state->driver.stop.resource`: the non-null data pointer of the resource
 /// that selected the descriptor, kept with `enif_keep_resource` while the selection holds it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ErtsResource(NonZeroUsize);
 
 impl ErtsResource {
@@ -246,14 +262,12 @@ pub struct FdSel {
     drv: Option<DrvSelectData>,
     /// `state->driver.nif` while the type is `ERTS_EV_TYPE_NIF`.
     nif: Option<NifSelectData>,
-    /// `state->driver.stop.resource` while `ty` is `Nif` or `StopNif`.
-    stop_nif: Option<ErtsResource>,
+    /// `state->driver.stop` (`resource` for `Nif`/`StopNif`, `drv_ptr` for `StopUse`).
+    stop: StopTarget,
     /// `state->events`: `ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR`.
     events: u32,
     /// `state->active_events`: poll events currently active in the pollset.
     active_events: u32,
-    /// `ERTS_EV_FLAG_USED`: `ERL_DRV_USE` was given when the events were set.
-    used: bool,
 }
 
 /// Inline selection state of one descriptor in the table (`ErtsDrvEventState`).
@@ -264,11 +278,6 @@ impl FdSel {
     #[inline]
     pub(crate) fn is_unknown(&self) -> bool {
         self.ty == EventStateType::None
-    }
-
-    #[inline]
-    pub(crate) fn is_used(&self) -> bool {
-        self.used
     }
 
     #[inline]
@@ -289,6 +298,40 @@ impl FdSel {
     #[inline]
     pub(crate) fn clear_active_read(&mut self) {
         self.active_events &= !ERTS_POLL_EV_IN;
+    }
+
+    fn stop_resource(&self) -> Option<ErtsResource> {
+        match self.stop {
+            StopTarget::Resource(res) => Some(res),
+            _ => None,
+        }
+    }
+
+    fn take_stop_resource(&mut self) -> Option<ErtsResource> {
+        match std::mem::take(&mut self.stop) {
+            StopTarget::Resource(res) => Some(res),
+            other => {
+                self.stop = other;
+                None
+            }
+        }
+    }
+
+    fn stop_driver(&self) -> Option<DriverPtr> {
+        match self.stop {
+            StopTarget::Driver(drv) => Some(drv),
+            _ => None,
+        }
+    }
+
+    fn take_stop_driver(&mut self) -> Option<DriverPtr> {
+        match std::mem::take(&mut self.stop) {
+            StopTarget::Driver(drv) => Some(drv),
+            other => {
+                self.stop = other;
+                None
+            }
+        }
     }
 
     /// `select->inport`/`outport` of direction `dir`.
@@ -320,8 +363,8 @@ impl FdSel {
 
     /// Port of erts/emulator/sys/common/erl_check_io.c:952 (check_fd_cleanup), OTP-29.1.1.
     /// Detaches any unused `ErtsDrvSelectDataState` / `ErtsNifSelectDataState` so the caller
-    /// frees them after releasing `fd_mtx(fd)`.
-    pub(crate) fn check_fd_cleanup(&mut self) -> CleanupData {
+    /// frees them after releasing `fd_mtx(fd)`. Returns `(cleanup, is_empty)`.
+    pub(crate) fn check_fd_cleanup(&mut self) -> (CleanupData, bool) {
         let select = if self.drv.is_some()
             && self.ty != EventStateType::DrvSel
             && !self.task_is_scheduled(0)
@@ -336,49 +379,19 @@ impl FdSel {
         } else {
             None
         };
-        if self.ty == EventStateType::None && self.drv.is_none() && self.nif.is_none() {
+        let empty = self.ty == EventStateType::None && self.drv.is_none() && self.nif.is_none();
+        if empty {
             self.events = 0;
             self.active_events = 0;
-            self.used = false;
         }
-        CleanupData {
-            _select: select,
-            _nif: nif,
-        }
+        (
+            CleanupData {
+                _select: select,
+                _nif: nif,
+            },
+            empty,
+        )
     }
-}
-
-/// Whether check-I/O still owns a NIF selection after its last readiness event.
-#[inline]
-pub fn has_nif_selection(slot: &SelSlot) -> bool {
-    slot.ty == EventStateType::Nif
-}
-
-/// Whether the descriptor is in `ERTS_EV_TYPE_STOP_NIF`.
-#[inline]
-pub fn nif_stop_pending(slot: &SelSlot) -> bool {
-    slot.ty == EventStateType::StopNif
-}
-
-/// Finish `ERTS_EV_TYPE_STOP_NIF` after the fallback pollset reports its deletion.
-// Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io), OTP-29.1.1.
-pub(crate) fn finish_nif_stop(slot: &mut SelSlot) -> (Option<ErtsResource>, CleanupData) {
-    if slot.ty != EventStateType::StopNif {
-        return (None, CleanupData::default());
-    }
-    let resource = slot.stop_nif.take();
-    slot.ty = EventStateType::None;
-    slot.events = 0;
-    slot.active_events = 0;
-    slot.used = false;
-    let cleanup = slot.check_fd_cleanup();
-    (resource, cleanup)
-}
-
-/// The poll event mask the poll set must hold for `slot` (`active_events`).
-#[inline]
-pub fn wanted(slot: &SelSlot) -> u32 {
-    slot.active_events & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR)
 }
 
 /// Whether `state->events` currently requests read readiness (`state->events & ERTS_POLL_EV_IN`).
@@ -406,15 +419,12 @@ pub fn selection_counts(slot: &SelSlot) -> (usize, usize) {
 /// unmap the selection, without calling any callback.
 ///
 /// Port of erts/emulator/sys/common/erl_check_io.c:2274 (bad_fd_in_pollset), OTP-29.1.1.
-pub(crate) fn bad_fd_in_pollset(
-    slot: &mut SelSlot,
-    fd: i32,
-) -> (Option<ErtsResource>, CleanupData) {
-    if slot.is_unknown() {
+fn bad_fd_in_pollset(state: &mut FdState, fd: i32) -> (Option<ErtsResource>, CleanupData) {
+    if state.sel.is_unknown() {
         return (None, CleanupData::default());
     }
-    let events = slot.events & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR);
-    let [inport, outport] = [slot.owner(0), slot.owner(1)];
+    let events = state.sel.events & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR);
+    let [inport, outport] = [state.sel.owner(0), state.sel.owner(1)];
     let port_text = |id: Term| {
         crate::port::erts_port()
             .lookup_raw(id, |port| {
@@ -448,8 +458,8 @@ pub(crate) fn bad_fd_in_pollset(
             ("error", None)
         };
         let mut text = format!("Bad {io_str} fd in erts_poll()! fd={fd}, ");
-        if slot.ty == EventStateType::Nif
-            && let Some(resource) = slot.stop_nif
+        if state.sel.ty == EventStateType::Nif
+            && let Some(resource) = state.sel.stop_resource()
         {
             text.push_str(&format!("resource={}\n", resource.type_name()));
         } else if let Some(id) = port {
@@ -475,21 +485,16 @@ pub(crate) fn bad_fd_in_pollset(
     } else {
         format!("Bad fd in erts_poll()! fd={fd}\n")
     };
-    if slot.ty == EventStateType::Nif {
+    if state.sel.ty == EventStateType::Nif {
         nif_log_error(&text);
     } else if let Some(id) = inport.or(outport) {
         let _ = crate::port::erts_port().lookup_raw(id, |port| {
             crate::port::io::log_error(port, &text);
         });
     }
-    // "unmap entry"
-    let released = if slot.ty == EventStateType::Nif {
-        deselect_nif(slot)
-    } else {
-        deselect(slot, 0);
-        None
-    };
-    let cleanup = slot.check_fd_cleanup();
+    // "unmap entry" (erl_check_io.c:2365: `deselect(state, 0)`).
+    let released = deselect(state, fd, 0);
+    let cleanup = state.check_fd_cleanup();
     (released, cleanup)
 }
 
@@ -520,40 +525,84 @@ fn abort_dir_task(state: &FdSel, dir: usize) {
 }
 
 /// Port of erl_check_io.c:878 (deselect): drop `mode` (all when zero); an entry without
-/// events transitions to `ERTS_EV_TYPE_NONE`.
-fn deselect(state: &mut FdSel, mode: c_int) {
-    if state.ty != EventStateType::DrvSel {
-        return;
-    }
-    let mode = if mode == 0 { READ | WRITE } else { mode };
-    for (dir, bit) in DIRS.iter().enumerate() {
-        if mode & bit != 0 {
-            abort_dir_task(state, dir);
-            state.set_owner(dir, Term::NIL);
-            state.events &= !DIR_EVS[dir];
-            state.active_events &= !DIR_EVS[dir];
+/// events transitions to `ERTS_EV_TYPE_NONE` after `erts_io_control(DEL, 0)`. Returns any
+/// NIF resource whose reference must be released after unlocking `fd_mtx(fd)`.
+fn deselect(state: &mut FdState, fd: i32, mode: c_int) -> Option<ErtsResource> {
+    if state.sel.ty == EventStateType::DrvSel {
+        let abort_mode = if mode == 0 { READ | WRITE } else { mode };
+        for (dir, bit) in DIRS.iter().enumerate() {
+            if abort_mode & bit != 0 {
+                abort_dir_task(&state.sel, dir);
+            }
         }
     }
-    if state.events == 0 {
-        state.ty = EventStateType::None;
-        state.used = false;
-    }
-}
 
-/// Port of erl_check_io.c:878 (deselect) for `ERTS_EV_TYPE_NIF` with mode 0: drop the
-/// events and pending messages and hand back the resource the selection kept; the
-/// caller releases it once the table is unlocked.
-fn deselect_nif(state: &mut FdSel) -> Option<ErtsResource> {
-    state.events = 0;
-    state.active_events = 0;
-    state.used = false;
-    if let Some(nif) = state.nif.as_mut() {
-        for event in &mut nif.events {
-            event.clear();
+    let rm_events = if mode == 0 {
+        state.sel.events | state.sel.active_events
+    } else {
+        debug_assert_eq!(state.sel.ty, EventStateType::DrvSel);
+        let mut rm = 0u32;
+        if mode & READ != 0 {
+            state.sel.set_owner(0, Term::NIL);
+            rm |= ERTS_POLL_EV_IN;
         }
+        if mode & WRITE != 0 {
+            state.sel.set_owner(1, Term::NIL);
+            rm |= ERTS_POLL_EV_OUT;
+        }
+        rm
+    };
+
+    state.sel.events &= !rm_events;
+    state.sel.active_events &= !rm_events;
+
+    if state.sel.events == 0 {
+        let _ = check_io::erts_io_control(fd, state, ErtsPollOp::Del, 0);
+        let released = match state.sel.ty {
+            EventStateType::Nif => {
+                state.clear_nif_select();
+                if let Some(nif) = state.sel.nif.as_mut() {
+                    for event in &mut nif.events {
+                        event.clear();
+                    }
+                }
+                state.sel.take_stop_resource()
+            }
+            EventStateType::DrvSel => {
+                state.sel.set_owner(0, Term::NIL);
+                state.sel.set_owner(1, Term::NIL);
+                None
+            }
+            EventStateType::None => None,
+            EventStateType::StopUse | EventStateType::StopNif => {
+                debug_assert!(false, "deselect called on pending stop state");
+                None
+            }
+        };
+        state.sel.ty = EventStateType::None;
+        state.flags = 0;
+        state.count = 0;
+        state.last_select_pid = Term::NIL;
+        released
+    } else {
+        let active = state.sel.active_events;
+        let new_events = check_io::erts_io_control(fd, state, ErtsPollOp::Mod, active);
+        if new_events & ERTS_POLL_EV_NVAL != 0 {
+            let in_sched = state.in_scheduler();
+            if active & ERTS_POLL_EV_IN != 0
+                && let Some(owner) = state.sel.owner(0)
+            {
+                let _ = schedule_ready(owner, fd, 0, &state.sel, in_sched);
+            }
+            if active & ERTS_POLL_EV_OUT != 0
+                && let Some(owner) = state.sel.owner(1)
+            {
+                let _ = schedule_ready(owner, fd, 1, &state.sel, in_sched);
+            }
+            state.sel.active_events = 0;
+        }
+        None
     }
-    state.ty = EventStateType::None;
-    state.stop_nif.take()
 }
 
 /// Port of io.c:5463 (print_driver_name), without the port id: the port and driver names
@@ -597,6 +646,24 @@ fn mode_text(mode: c_int, on: bool) -> String {
     )
 }
 
+fn drv_select_op_prefix(port: &Port, fd: i32, mode: c_int, on: bool) -> String {
+    format!(
+        "driver_select({:#x}, {fd},{}) by {}driver #Port<0.{}> ",
+        port.handle() as usize,
+        mode_text(mode, on),
+        name_part(port),
+        port.number()
+    )
+}
+
+fn nif_select_op_prefix(fd: i32, mode: c_int, resource: ErtsResource) -> String {
+    format!(
+        "enif_select(_, {fd},{}, {}) ",
+        nif_mode_text(mode),
+        resource.type_name()
+    )
+}
+
 /// Port of io.c:5421 (erts_stale_drv_select) for the report only.
 fn report_stale_port(owner: &Port, mode: c_int) {
     let kind = match mode {
@@ -634,48 +701,44 @@ fn report_stale_id(id: Term, mode: c_int) {
     }
 }
 
-/// Port of erl_check_io.c:1530 (need2steal/chk_stale): `true` when a live port other
+/// Port of erl_check_io.c:1556 (need2steal/chk_stale): `true` when a live port other
 /// than the new selector holds `mode`; a dead owner is reported and deselected.
-fn need_to_steal(state: &mut FdSel, mode: c_int) -> bool {
+fn need_to_steal(state: &mut FdState, fd: i32, mode: c_int) -> bool {
     let mut steal = false;
     for (dir, bit) in DIRS.iter().enumerate() {
         if mode & bit == 0 {
             continue;
         }
-        let Some(owner) = state.owner(dir) else {
+        let Some(owner) = state.sel.owner(dir) else {
             continue;
         };
         if crate::port::is_live(owner) {
             steal = true;
         } else {
             report_stale_id(owner, *bit);
-            deselect(state, *bit);
+            let _ = deselect(state, fd, *bit);
         }
     }
     steal
 }
 
-/// Port of erl_check_io.c:1711 (drv_select_steal) and :1616 (steal).
+/// Port of erl_check_io.c:1711 (drv_select_steal) and :1606 (steal) for a driver victim.
 #[cold]
 #[inline(never)]
-fn steal(state: &mut FdSel, fd: i32, port: &Port, mode: c_int, on: bool) -> bool {
-    if !need_to_steal(state, mode) {
-        return false;
+fn steal_drv(state: &mut FdState, fd: i32, port: &Port, mode: c_int, on: bool) {
+    if !need_to_steal(state, fd, mode) {
+        return;
     }
-    // Port of io.c:5476 (print_drv_select_op).
     let mut text = format!(
-        "driver_select({:#x}, {fd},{}) by {}driver #Port<0.{}> stealing control of fd={fd} from ",
-        port.handle() as usize,
-        mode_text(mode, on),
-        name_part(port),
-        port.number()
+        "{}stealing control of fd={fd} from ",
+        drv_select_op_prefix(port, fd, mode, on)
     );
     let mut deselect_mode = 0;
     for (dir, bit) in DIRS.iter().enumerate() {
         if mode & bit == 0 {
             continue;
         }
-        if let Some(owner) = state.owner(dir) {
+        if let Some(owner) = state.sel.owner(dir) {
             if deselect_mode != 0 {
                 text.push_str("and ");
             }
@@ -691,15 +754,14 @@ fn steal(state: &mut FdSel, fd: i32, port: &Port, mode: c_int, on: bool) -> bool
     }
     text.push('\n');
     if deselect_mode != 0 {
-        deselect(state, deselect_mode);
+        let _ = deselect(state, fd, deselect_mode);
     }
     crate::port::io::log_error(port, &text);
-    deselect_mode != 0
 }
 
-/// `steal` text for a `ERTS_EV_TYPE_NIF` victim (erl_check_io.c:1638).
+/// `steal` text for an `ERTS_EV_TYPE_NIF` victim (erl_check_io.c:1638).
 fn nif_victim_text(state: &FdSel) -> String {
-    let Some(resource) = state.stop_nif else {
+    let Some(resource) = state.stop_resource() else {
         return "no one\n".into();
     };
     let mut text = format!("resource {}", resource.type_name());
@@ -720,23 +782,145 @@ fn nif_victim_text(state: &FdSel) -> String {
 #[cold]
 #[inline(never)]
 fn steal_from_nif(
-    state: &mut FdSel,
+    state: &mut FdState,
     fd: i32,
     port: &Port,
     mode: c_int,
     on: bool,
 ) -> Option<ErtsResource> {
-    let victim = nif_victim_text(state);
+    let victim = nif_victim_text(&state.sel);
     let text = format!(
-        "driver_select({:#x}, {fd},{}) by {}driver #Port<0.{}> stealing control of fd={fd} from {victim}",
-        port.handle() as usize,
-        mode_text(mode, on),
-        name_part(port),
-        port.number()
+        "{}stealing control of fd={fd} from {victim}",
+        drv_select_op_prefix(port, fd, mode, on)
     );
-    let released = deselect_nif(state);
+    let released = deselect(state, fd, 0);
     crate::port::io::log_error(port, &text);
     released
+}
+
+/// Port of erl_check_io.c:1722 (nif_select_steal) when the victim is another NIF selection.
+#[cold]
+#[inline(never)]
+fn steal_nif_from_nif(
+    state: &mut FdState,
+    fd: i32,
+    mode: c_int,
+    resource: ErtsResource,
+) -> Option<ErtsResource> {
+    let text = format!(
+        "{}stealing control of fd={fd} from {}",
+        nif_select_op_prefix(fd, mode, resource),
+        nif_victim_text(&state.sel)
+    );
+    let released = deselect(state, fd, 0);
+    nif_log_error(&text);
+    released
+}
+
+/// Port of erl_check_io.c:1722 (nif_select_steal) when the victim is a driver selection.
+#[cold]
+#[inline(never)]
+fn steal_drv_for_nif(state: &mut FdState, fd: i32, mode: c_int, resource: ErtsResource) {
+    // A descriptor cannot hold both driver and NIF selections; steal all driver directions.
+    let steal_mode = READ | WRITE;
+    if !need_to_steal(state, fd, steal_mode) {
+        return;
+    }
+    let mut text = format!(
+        "{}stealing control of fd={fd} from ",
+        nif_select_op_prefix(fd, mode, resource)
+    );
+    let mut deselect_mode = 0;
+    for (dir, bit) in DIRS.iter().enumerate() {
+        if let Some(owner) = state.sel.owner(dir) {
+            if deselect_mode != 0 {
+                text.push_str("and ");
+            }
+            text.push_str(if dir == 0 {
+                "input driver "
+            } else {
+                "output driver "
+            });
+            let (part, number) = name_part_by_id(owner);
+            text.push_str(&format!("{part}#Port<0.{number}> "));
+            deselect_mode |= bit;
+        }
+    }
+    text.push('\n');
+    if deselect_mode != 0 {
+        let _ = deselect(state, fd, deselect_mode);
+    }
+    nif_log_error(&text);
+}
+
+/// Port of erl_check_io.c:1766 (steal_pending_stop_use). Returns any cancelled driver
+/// pointer whose DDLL reference must be released after unlocking `fd_mtx(fd)`.
+#[cold]
+#[inline(never)]
+fn steal_pending_stop_use(
+    state: &mut FdState,
+    port: Option<&Port>,
+    mode: c_int,
+    on: bool,
+    op_prefix: &str,
+) -> Option<DriverPtr> {
+    debug_assert_eq!(state.sel.ty, EventStateType::StopUse);
+    let mut cancel = false;
+    if on {
+        cancel = true;
+    } else if (mode & USE_NO_CALLBACK) == USE {
+        let same_driver = port.is_some_and(|p| state.sel.stop_driver() == Some(p.drv_ptr()));
+        if !same_driver {
+            cancel = true;
+        }
+    }
+    if cancel {
+        let drv = state.sel.take_stop_driver();
+        let drv_name = drv.map_or("<unknown>".to_owned(), |d| d.name().into_owned());
+        nif_log_error(&format!(
+            "{op_prefix}called before stop_select was called for driver '{drv_name}'\n"
+        ));
+        state.sel.ty = EventStateType::None;
+        state.flags = 0;
+        state.count = 0;
+        state.last_select_pid = Term::NIL;
+        drv
+    } else {
+        nif_log_error(&format!("{op_prefix}ignored repeated call\n"));
+        None
+    }
+}
+
+/// Port of erl_check_io.c:1807 (steal_pending_stop_nif). Returns any cancelled NIF resource
+/// whose reference must be released after unlocking `fd_mtx(fd)`.
+#[cold]
+#[inline(never)]
+fn steal_pending_stop_nif(
+    state: &mut FdState,
+    resource: Option<ErtsResource>,
+    mode: c_int,
+    on: bool,
+    op_prefix: &str,
+) -> Option<ErtsResource> {
+    debug_assert_eq!(state.sel.ty, EventStateType::StopNif);
+    let previous = state.sel.stop_resource();
+    debug_assert!(previous.is_some());
+    let cancel = on || ((mode & USE_NO_CALLBACK) == USE && resource != previous);
+    if cancel {
+        let stopped = state.sel.take_stop_resource();
+        let type_name = stopped.map_or_else(String::new, ErtsResource::type_name);
+        nif_log_error(&format!(
+            "{op_prefix}called before stop was called for NIF resource {type_name}\n"
+        ));
+        state.sel.ty = EventStateType::None;
+        state.flags = 0;
+        state.count = 0;
+        state.last_select_pid = Term::NIL;
+        stopped
+    } else {
+        nif_log_error(&format!("{op_prefix}ignored repeated call\n"));
+        None
+    }
 }
 
 /// Port of erl_check_io.c:988 (driver_select). `fd` is the descriptor behind the
@@ -762,11 +946,8 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mut mode: c_int, on: bool) -> 
                 crate::port::io::log_error(
                     port,
                     &format!(
-                        "driver_select({:#x}, {fd},{}) by {}driver #Port<0.{}> failed: {error}\n",
-                        port.handle() as usize,
-                        mode_text(mode, on),
-                        name_part(port),
-                        port.number()
+                        "{}failed: {error}\n",
+                        drv_select_op_prefix(port, fd, mode, on)
                     ),
                 );
             }
@@ -783,144 +964,201 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mut mode: c_int, on: bool) -> 
             }
             return 0;
         }
-        // erts does not clear the events for ERL_DRV_USE_NO_CALLBACK.
+        // erts does not clear the events for ERL_DRV_USE_NO_CALLBACK (erl_check_io.c:1047).
         if (mode & USE_NO_CALLBACK) == USE {
             mode |= READ | WRITE;
         }
     }
 
-    let mut need_sync = false;
-    let released = match io_state.sel.ty {
+    let mut released_res: Option<ErtsResource> = None;
+    let mut deref_drv: Option<DriverPtr> = None;
+    match io_state.sel.ty {
+        EventStateType::Nif => {
+            released_res = steal_from_nif(&mut io_state, fd, port, mode, on);
+        }
+        EventStateType::StopUse => {
+            deref_drv = steal_pending_stop_use(
+                &mut io_state,
+                Some(port),
+                mode,
+                on,
+                &drv_select_op_prefix(port, fd, mode, on),
+            );
+            if io_state.sel.ty == EventStateType::StopUse {
+                let cleanup = io_state.check_fd_cleanup();
+                drop(io_state);
+                if let Some(drv) = deref_drv {
+                    ddll_dereference_driver(drv);
+                }
+                drop(cleanup);
+                return 0;
+            }
+            debug_assert_eq!(io_state.sel.ty, EventStateType::None);
+        }
         EventStateType::StopNif => {
-            // erl_check_io.c:steal_pending_stop_nif.
-            if on || (mode & USE_NO_CALLBACK) == USE {
-                let stopped = io_state.sel.stop_nif.take();
-                io_state.sel.ty = EventStateType::None;
-                io_state.clear_want_error();
-                crate::port::io::log_error(
-                    port,
-                    "driver_select called before stop was called for NIF resource\n",
-                );
-                need_sync = true;
-                stopped
-            } else {
-                crate::port::io::log_error(port, "driver_select ignored repeated call\n");
-                let cleanup = io_state.sel.check_fd_cleanup();
+            released_res = steal_pending_stop_nif(
+                &mut io_state,
+                None,
+                mode,
+                on,
+                &drv_select_op_prefix(port, fd, mode, on),
+            );
+            if io_state.sel.ty == EventStateType::StopNif {
+                let cleanup = io_state.check_fd_cleanup();
                 drop(io_state);
                 drop(cleanup);
                 return 0;
             }
+            debug_assert_eq!(io_state.sel.ty, EventStateType::None);
         }
-        EventStateType::Nif => {
-            let res = steal_from_nif(&mut io_state.sel, fd, port, mode, on);
-            io_state.clear_want_error();
-            io_state.clear_nif_select();
-            io_state.remove_scheduler_interest(fd);
-            need_sync = true;
-            res
+        EventStateType::DrvSel | EventStateType::None => {}
+    }
+
+    let mut ctl_events: u32 = 0;
+    let id = port.id();
+    if mode & READ != 0 {
+        if io_state.sel.ty == EventStateType::DrvSel
+            && io_state.sel.owner(0).is_some_and(|owner| owner != id)
+        {
+            steal_drv(&mut io_state, fd, port, mode, on);
         }
-        EventStateType::DrvSel => {
-            let id = port.id();
-            for (dir, bit) in DIRS.iter().enumerate() {
-                if mode & bit != 0
-                    && io_state.sel.owner(dir).is_some_and(|owner| owner != id)
-                    && steal(&mut io_state.sel, fd, port, mode, on)
-                {
-                    need_sync = true;
-                }
-            }
-            None
+        ctl_events = ERTS_POLL_EV_IN;
+    }
+    if mode & WRITE != 0 {
+        if io_state.sel.ty == EventStateType::DrvSel
+            && io_state.sel.owner(1).is_some_and(|owner| owner != id)
+        {
+            steal_drv(&mut io_state, fd, port, mode, on);
         }
-        EventStateType::None => None,
-    };
+        ctl_events |= ERTS_POLL_EV_OUT;
+    }
+
+    debug_assert!(
+        io_state.sel.ty == EventStateType::DrvSel
+            || (io_state.sel.ty == EventStateType::None && io_state.sel.events == 0)
+    );
 
     let old_events = io_state.sel.events;
     let is_scheduler = io_state.in_scheduler();
-    let mut ctl: u32 = if mode & READ != 0 { ERTS_POLL_EV_IN } else { 0 }
-        | if mode & WRITE != 0 {
-            ERTS_POLL_EV_OUT
-        } else {
-            0
-        };
-    let mut ctl_del = false;
-    let mut stop_select = false;
+    let mut ctl_op = ErtsPollOp::Mod;
+    let mut new_events: u32;
 
     if on {
-        ctl &= !old_events;
-        io_state.sel.events |= ctl;
-        for (dir, ev) in DIR_EVS.iter().enumerate() {
-            if ctl & ev != 0 && !io_state.sel.task_is_scheduled(dir) {
-                io_state.sel.active_events |= ev;
+        ctl_events &= !old_events;
+        io_state.sel.events |= ctl_events;
+        if ctl_events & ERTS_POLL_EV_IN != 0 && !io_state.sel.task_is_scheduled(0) {
+            io_state.sel.active_events |= ERTS_POLL_EV_IN;
+        }
+        if ctl_events & ERTS_POLL_EV_OUT != 0 && !io_state.sel.task_is_scheduled(1) {
+            io_state.sel.active_events |= ERTS_POLL_EV_OUT;
+        }
+        if old_events == 0 && !io_state.is_used() {
+            ctl_op = ErtsPollOp::Add;
+        }
+        new_events = io_state.sel.active_events;
+    } else {
+        ctl_events &= old_events;
+        io_state.sel.events &= !ctl_events;
+        io_state.sel.active_events &= !ctl_events;
+        new_events = io_state.sel.active_events;
+
+        if io_state.sel.events == 0 && (!io_state.is_used() || mode & USE != 0) {
+            ctl_op = ErtsPollOp::Del;
+        }
+    }
+
+    let mut wake_poller = false;
+    if ctl_events != 0 || ctl_op == ErtsPollOp::Del {
+        new_events = check_io::erts_io_control_wakeup(
+            fd,
+            &mut io_state,
+            ctl_op,
+            new_events,
+            &mut wake_poller,
+        );
+        debug_assert!(
+            io_state.sel.ty == EventStateType::DrvSel || io_state.sel.ty == EventStateType::None
+        );
+    }
+
+    let mut stop_select_drv: Option<DriverPtr> = None;
+    if on {
+        if ctl_events != 0 {
+            if io_state.sel.drv.is_none() {
+                io_state.sel.drv = Some(alloc_drv_select_data());
+            }
+            if io_state.sel.ty == EventStateType::None {
+                io_state.sel.ty = EventStateType::DrvSel;
+            }
+            debug_assert_eq!(io_state.sel.ty, EventStateType::DrvSel);
+            let in_sched = io_state.in_scheduler();
+            if ctl_events & ERTS_POLL_EV_IN != 0 {
+                io_state.sel.set_owner(0, id);
+                if new_events & (ERTS_POLL_EV_ERR | ERTS_POLL_EV_NVAL) != 0
+                    && !schedule_ready(id, fd, 0, &io_state.sel, in_sched)
+                {
+                    report_stale_port(port, READ);
+                    let _ = deselect(&mut io_state, fd, READ);
+                }
+            }
+            if ctl_events & ERTS_POLL_EV_OUT != 0 {
+                io_state.sel.set_owner(1, id);
+                if new_events & (ERTS_POLL_EV_ERR | ERTS_POLL_EV_NVAL) != 0
+                    && !schedule_ready(id, fd, 1, &io_state.sel, in_sched)
+                {
+                    report_stale_port(port, WRITE);
+                    let _ = deselect(&mut io_state, fd, WRITE);
+                }
+            }
+            if mode & USE != 0 {
+                io_state.set_used();
             }
         }
-        if ctl != 0 && mode & USE != 0 {
-            io_state.sel.used = true;
-        }
     } else {
-        ctl &= old_events;
-        io_state.sel.events &= !ctl;
-        io_state.sel.active_events &= !ctl;
-        if io_state.sel.events == 0 && (mode & USE != 0 || !io_state.sel.used) {
-            ctl_del = true;
-            if io_state.sel.ty == EventStateType::DrvSel {
+        if io_state.sel.ty == EventStateType::DrvSel {
+            if ctl_events & ERTS_POLL_EV_IN != 0 {
+                abort_dir_task(&io_state.sel, 0);
+                io_state.sel.set_owner(0, Term::NIL);
+                debug_assert!(!io_state.is_in_scheduler());
+            }
+            if ctl_events & ERTS_POLL_EV_OUT != 0 {
+                abort_dir_task(&io_state.sel, 1);
+                io_state.sel.set_owner(1, Term::NIL);
+            }
+            if io_state.sel.events == 0 && ((mode & USE != 0) || !io_state.is_used()) {
                 io_state.sel.ty = EventStateType::None;
-                io_state.sel.used = false;
                 if is_scheduler {
                     // erl_check_io.c:1172-1173
                     port.set_check_fd_cleanup();
                 }
+                io_state.flags &= ERTS_EV_FLAG_NIF_SELECT;
             }
         }
-        stop_select = (mode & USE_NO_CALLBACK) == USE;
-    }
-
-    let mut rejected_mask = 0;
-    if ctl != 0 || ctl_del || need_sync {
-        if !on && ctl_del {
-            io_state.remove_scheduler_interest(fd);
-        }
-        if check_io::sync_fd_pollset(fd, &mut io_state, true).is_err() {
-            rejected_mask = io_state.sel.active_events;
-            io_state.sel.active_events = 0;
-            let _ = check_io::sync_fd_pollset(fd, &mut io_state, true);
-        }
-    }
-
-    if on {
-        if ctl != 0 {
-            let id = port.id();
-            if io_state.sel.ty == EventStateType::None {
-                io_state.sel.ty = EventStateType::DrvSel;
-            }
-            let in_sched = io_state.in_scheduler();
-            for (dir, ev) in DIR_EVS.iter().enumerate() {
-                if ctl & ev != 0 {
-                    io_state.sel.set_owner(dir, id);
-                    if rejected_mask & ev != 0
-                        && !schedule_ready(id, fd, dir, &io_state.sel, in_sched)
-                    {
-                        report_stale_port(port, DIRS[dir]);
-                        deselect(&mut io_state.sel, DIRS[dir]);
-                    }
-                }
-            }
-        }
-    } else if io_state.sel.drv.is_some() {
-        for (dir, ev) in DIR_EVS.iter().enumerate() {
-            if ctl & ev != 0 {
-                abort_dir_task(&io_state.sel, dir);
-                io_state.sel.set_owner(dir, Term::NIL);
+        if (mode & USE_NO_CALLBACK) == USE {
+            let drv_ptr = port.drv_ptr();
+            debug_assert_eq!(io_state.sel.events, 0);
+            if !wake_poller {
+                // Safe to close fd now (kernel poll or not in pollset), erl_check_io.c:1182-1185.
+                stop_select_drv = Some(drv_ptr);
+            } else {
+                // Not safe to close fd, postpone stop_select callback (erl_check_io.c:1192-1198).
+                io_state.sel.ty = EventStateType::StopUse;
+                io_state.sel.stop = StopTarget::Driver(drv_ptr);
+                crate::ddll::reference_referenced(&drv_ptr);
             }
         }
     }
 
-    let cleanup = io_state.sel.check_fd_cleanup();
+    let cleanup = io_state.check_fd_cleanup();
     drop(io_state);
-    if let Some(resource) = released {
+    if let Some(resource) = released_res {
         resource.release();
     }
-    if stop_select {
-        port.stop_select(fd);
+    if let Some(drv) = deref_drv {
+        ddll_dereference_driver(drv);
+    }
+    if let Some(drv) = stop_select_drv {
+        call_driver_stop_select(&drv, fd);
     }
     drop(cleanup);
     0
@@ -971,9 +1209,8 @@ pub(crate) fn nif_select(
             // Port of erl_check_io.c (nif_select_large_fd_error), OTP-29.1.1.
             if fd > 0 {
                 nif_log_error(&format!(
-                    "enif_select(_, {fd},{}, {}) failed: {error}\n",
-                    nif_mode_text(mode),
-                    resource.type_name(),
+                    "{}failed: {error}\n",
+                    nif_select_op_prefix(fd, mode, resource),
                 ));
             }
             return i32::MIN | INVALID_EVENT;
@@ -981,7 +1218,8 @@ pub(crate) fn nif_select(
     };
 
     let flags = mode;
-    let (on, mode, mut ctl) = if mode & STOP != 0 {
+    let mut ctl_op = ErtsPollOp::Mod;
+    let (on, mode, mut ctl_events) = if mode & STOP != 0 {
         if io_state.sel.is_unknown() {
             // Fast track to stop callback (erl_check_io.c:1280-1285).
             drop(io_state);
@@ -989,6 +1227,7 @@ pub(crate) fn nif_select(
             return STOP_CALLED;
         }
         // Port of erl_check_io.c:1286-1289: STOP clears all poll events (IN | OUT | ERR).
+        ctl_op = ErtsPollOp::Del;
         (
             false,
             READ | WRITE | USE,
@@ -1017,179 +1256,162 @@ pub(crate) fn nif_select(
         }
         (on, mode, ctl)
     };
-    let stop_mode = mode & USE != 0;
 
-    // Stealing: another resource, or a driver holding one of the selected directions.
-    let mut need_sync = false;
-    let mut released = None;
+    // Stealing: another resource, a driver holding the descriptor, or a pending stop.
+    let mut released_res: Option<ErtsResource> = None;
+    let mut deref_drv: Option<DriverPtr> = None;
     match io_state.sel.ty {
-        EventStateType::StopNif => {
-            let previous = io_state.sel.stop_nif;
-            if on || (stop_mode && previous != Some(resource)) {
-                released = io_state.sel.stop_nif.take();
-                io_state.sel.ty = EventStateType::None;
-                io_state.clear_want_error();
-                nif_log_error("enif_select called before stop was called for NIF resource\n");
-                let _ = check_io::sync_fd_pollset(fd, &mut io_state, false);
-                let cleanup = io_state.sel.check_fd_cleanup();
-                drop(io_state);
-                if let Some(res) = released {
-                    res.release();
-                }
-                drop(cleanup);
-                return STOP_SCHEDULED;
-            }
-            nif_log_error("enif_select ignored repeated call\n");
-            drop(io_state);
-            return STOP_SCHEDULED;
-        }
         EventStateType::Nif => {
-            if io_state.sel.stop_nif != Some(resource) {
-                // Port of erl_check_io.c:1722 (nif_select_steal).
-                let text = format!(
-                    "enif_select(_, {fd},{}, {}) stealing control of fd={fd} from {}",
-                    nif_mode_text(mode),
-                    resource.type_name(),
-                    nif_victim_text(&io_state.sel)
-                );
-                released = deselect_nif(&mut io_state.sel);
-                io_state.clear_want_error();
-                io_state.clear_nif_select();
-                io_state.remove_scheduler_interest(fd);
-                nif_log_error(&text);
-                need_sync = true;
+            if io_state.sel.stop_resource() != Some(resource) {
+                released_res = steal_nif_from_nif(&mut io_state, fd, mode, resource);
             }
         }
         EventStateType::DrvSel => {
-            if need_to_steal(&mut io_state.sel, mode & (READ | WRITE)) {
-                let mut text = format!(
-                    "enif_select(_, {fd},{}, {}) stealing control of fd={fd} from ",
-                    nif_mode_text(mode),
-                    resource.type_name()
-                );
-                let mut deselect_mode = 0;
-                for (dir, bit) in DIRS.iter().enumerate() {
-                    if mode & bit == 0 {
-                        continue;
-                    }
-                    if let Some(owner) = io_state.sel.owner(dir) {
-                        if deselect_mode != 0 {
-                            text.push_str("and ");
-                        }
-                        text.push_str(if dir == 0 {
-                            "input driver "
-                        } else {
-                            "output driver "
-                        });
-                        let (part, number) = name_part_by_id(owner);
-                        text.push_str(&format!("{part}#Port<0.{number}> "));
-                        deselect_mode |= bit;
-                    }
-                }
-                text.push('\n');
-                if deselect_mode != 0 {
-                    deselect(&mut io_state.sel, deselect_mode);
-                    need_sync = true;
-                }
-                nif_log_error(&text);
+            steal_drv_for_nif(&mut io_state, fd, mode, resource);
+        }
+        EventStateType::StopUse => {
+            deref_drv = steal_pending_stop_use(
+                &mut io_state,
+                None,
+                mode,
+                on,
+                &nif_select_op_prefix(fd, mode, resource),
+            );
+            if io_state.sel.ty == EventStateType::StopUse {
+                let cleanup = io_state.check_fd_cleanup();
+                drop(io_state);
+                drop(cleanup);
+                return 0;
             }
+            debug_assert_eq!(io_state.sel.ty, EventStateType::None);
+        }
+        EventStateType::StopNif => {
+            released_res = steal_pending_stop_nif(
+                &mut io_state,
+                Some(resource),
+                mode,
+                on,
+                &nif_select_op_prefix(fd, mode, resource),
+            );
+            let cleanup = io_state.check_fd_cleanup();
+            drop(io_state);
+            if let Some(res) = released_res {
+                res.release();
+            }
+            drop(cleanup);
+            return STOP_SCHEDULED;
         }
         EventStateType::None => {}
     }
 
-    let was_nif = io_state.sel.ty == EventStateType::Nif;
-    let was_nif_read = was_nif && (io_state.sel.active_events & ERTS_POLL_EV_IN != 0);
+    debug_assert!(
+        io_state.sel.ty == EventStateType::Nif
+            || (io_state.sel.ty == EventStateType::None && io_state.sel.events == 0)
+    );
+
     let mut old_events = io_state.sel.events;
+    let mut new_events: u32 = 0;
 
     if on {
-        if was_nif && mode & READ != 0 {
-            match io_state.nif_read_reselect(fd, recipient) {
-                Ok(true) => {
-                    io_state.sel.events |= ERTS_POLL_EV_IN;
-                    io_state.sel.active_events |= ERTS_POLL_EV_IN;
-                    old_events = io_state.sel.events;
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    let cleanup = io_state.sel.check_fd_cleanup();
-                    drop(io_state);
-                    if let Some(res) = released {
-                        res.release();
-                    }
-                    drop(cleanup);
-                    return i32::MIN | FAILED;
-                }
-            }
+        if io_state.sel.ty == EventStateType::None {
+            ctl_op = ErtsPollOp::Add;
+        } else if ctl_events & ERTS_POLL_EV_IN != 0
+            && let Some(ev) = io_state.nif_read_reselect(fd, recipient)
+        {
+            new_events = ev;
+            io_state.sel.events |= ERTS_POLL_EV_IN;
+            io_state.sel.active_events |= ERTS_POLL_EV_IN;
+            old_events = io_state.sel.events;
         }
-    } else {
-        io_state.clear_nif_select();
-    }
-
-    let lazy_delete = io_state.lazy_delete();
-    let prev_active = io_state.sel.active_events;
-    let prev_ty = io_state.sel.ty;
-    let prev_want_error = io_state.wants_error();
-
-    if on {
-        ctl &= !old_events;
-        io_state.sel.events |= ctl;
-        io_state.sel.active_events |= ctl;
-        if ctl & ERTS_POLL_EV_ERR != 0 {
+        ctl_events &= !old_events;
+        io_state.sel.events |= ctl_events;
+        io_state.sel.active_events |= ctl_events;
+        if ctl_events & ERTS_POLL_EV_ERR != 0 {
             // Port of erl_check_io.c:1396-1397.
             io_state.set_want_error();
         }
     } else {
-        ctl &= old_events;
-        io_state.sel.events &= !ctl;
-        io_state.sel.active_events &= !ctl;
-        if stop_mode {
-            io_state.sel.active_events = 0;
-            io_state.sel.used = false;
-            io_state.sel.ty = if lazy_delete {
-                EventStateType::StopNif
-            } else {
-                EventStateType::None
-            };
-            io_state.remove_scheduler_interest(fd);
-            io_state.clear_want_error();
+        ctl_events &= old_events;
+        io_state.sel.events &= !ctl_events;
+        io_state.sel.active_events &= !ctl_events;
+        if ctl_op == ErtsPollOp::Del && io_state.is_in_scheduler() {
+            debug_assert!(
+                (io_state.sel.active_events & ERTS_POLL_EV_IN != 0)
+                    || (ctl_events & ERTS_POLL_EV_IN != 0)
+            );
+            io_state.sel.active_events &= !ERTS_POLL_EV_IN;
         }
+        io_state.clear_nif_select();
     }
 
-    // Port of erl_check_io.c:1412-1435: apply pollset control before preparing messages.
-    let keep_nif_read = !was_nif_read || (io_state.sel.active_events & ERTS_POLL_EV_IN != 0);
-    if (ctl != 0 || stop_mode || need_sync)
-        && check_io::sync_fd_pollset(fd, &mut io_state, keep_nif_read).is_err()
-        && on
-    {
-        io_state.sel.events = old_events;
-        io_state.sel.active_events = prev_active;
-        if prev_ty == EventStateType::None {
+    // Port of erl_check_io.c:1412-1420: apply pollset control before preparing messages.
+    let mut wake_poller = false;
+    if ctl_events != 0 || ctl_op == ErtsPollOp::Del {
+        let active = io_state.sel.active_events;
+        new_events =
+            check_io::erts_io_control_wakeup(fd, &mut io_state, ctl_op, active, &mut wake_poller);
+        debug_assert!(
+            new_events == io_state.sel.active_events || (new_events & ERTS_POLL_EV_NVAL != 0)
+        );
+    }
+
+    let mut prev: [ErtsNifSelectEvent; 3] = Default::default();
+    if new_events & ERTS_POLL_EV_NVAL != 0 {
+        if io_state.sel.ty == EventStateType::Nif && old_events == 0 {
             io_state.sel.ty = EventStateType::None;
+            io_state.flags = 0;
+            io_state.count = 0;
+            io_state.last_select_pid = Term::NIL;
+            io_state.sel.events = 0;
+            io_state.sel.active_events = 0;
+            if let Some(nif) = io_state.sel.nif.as_mut() {
+                prev = std::mem::take(&mut nif.events);
+            }
+            if let Some(kept) = io_state.sel.take_stop_resource() {
+                debug_assert!(released_res.is_none());
+                released_res = Some(kept);
+            }
+        } else if io_state.sel.ty == EventStateType::None {
+            io_state.sel.events = 0;
+            io_state.sel.active_events = 0;
+            io_state.flags = 0;
         }
-        if !prev_want_error {
-            io_state.clear_want_error();
-        }
-        let _ = check_io::sync_fd_pollset(fd, &mut io_state, keep_nif_read);
-        let cleanup = io_state.sel.check_fd_cleanup();
+        let cleanup = io_state.check_fd_cleanup();
         drop(io_state);
-        if let Some(res) = released {
+        drop(prev);
+        if let Some(res) = released_res {
             res.release();
+        }
+        if let Some(drv) = deref_drv {
+            ddll_dereference_driver(drv);
         }
         drop(cleanup);
         return i32::MIN | FAILED;
     }
 
+    debug_assert!(
+        io_state.sel.ty == EventStateType::Nif || io_state.sel.ty == EventStateType::None
+    );
+
+    enum CallStop {
+        None,
+        CallOnly,
+        CallAndRelease,
+    }
+    let mut call_stop = CallStop::None;
     let mut ret = 0;
-    let mut prev: [ErtsNifSelectEvent; 3] = Default::default();
+
     if on {
         if io_state.sel.nif.is_none() {
             io_state.sel.nif = Some(alloc_nif_select_data());
         }
         if io_state.sel.ty == EventStateType::None {
             io_state.sel.ty = EventStateType::Nif;
-            io_state.sel.stop_nif = Some(resource);
+            io_state.sel.stop = StopTarget::Resource(resource);
             resource.keep();
         }
+        debug_assert_eq!(io_state.sel.ty, EventStateType::Nif);
+        debug_assert_eq!(io_state.sel.stop_resource(), Some(resource));
         let nif = io_state
             .sel
             .nif
@@ -1243,7 +1465,9 @@ pub(crate) fn nif_select(
             );
         }
     } else {
-        if let Some(nif) = io_state.sel.nif.as_mut() {
+        if io_state.sel.ty == EventStateType::Nif
+            && let Some(nif) = io_state.sel.nif.as_mut()
+        {
             for (dir, bit, cancelled) in [
                 (0, READ, READ_CANCELLED),
                 (1, WRITE, WRITE_CANCELLED),
@@ -1255,31 +1479,55 @@ pub(crate) fn nif_select(
                 }
             }
         }
-        if stop_mode {
-            if lazy_delete {
-                if prev_ty == EventStateType::None {
-                    resource.keep();
-                    io_state.sel.stop_nif = Some(resource);
+        if mode & STOP != 0 {
+            debug_assert_eq!(io_state.sel.events, 0);
+            if !wake_poller {
+                // Safe to close fd now (kernel poll or not in pollset), erl_check_io.c:1487-1503.
+                if io_state.sel.ty == EventStateType::Nif {
+                    debug_assert_eq!(io_state.sel.stop_resource(), Some(resource));
+                    call_stop = CallStop::CallAndRelease;
+                    io_state.sel.stop = StopTarget::None;
+                } else {
+                    debug_assert!(io_state.sel.stop == StopTarget::None);
+                    call_stop = CallStop::CallOnly;
                 }
-                ret |= STOP_SCHEDULED;
-            } else {
-                if let Some(kept) = io_state.sel.stop_nif.take() {
-                    released = Some(kept);
-                }
+                io_state.sel.ty = EventStateType::None;
                 ret |= STOP_CALLED;
+            } else {
+                // Not safe to close fd, postpone stop callback (erl_check_io.c:1505-1513).
+                if io_state.sel.ty == EventStateType::None {
+                    debug_assert!(io_state.sel.stop == StopTarget::None);
+                    io_state.sel.stop = StopTarget::Resource(resource);
+                    resource.keep();
+                }
+                io_state.sel.ty = EventStateType::StopNif;
+                ret |= STOP_SCHEDULED;
             }
+            io_state.count = 0;
+            io_state.last_select_pid = Term::NIL;
+            io_state.clear_want_error();
         }
     }
 
-    let cleanup = io_state.sel.check_fd_cleanup();
+    let cleanup = io_state.check_fd_cleanup();
     drop(io_state);
     // Drop replaced/cancelled messages and fix-allocated state outside `fd_mtx(fd)`.
     drop(prev);
-    if stop_mode && ret & STOP_CALLED != 0 {
-        resource.stop(fd, true);
+    match call_stop {
+        CallStop::None => {}
+        CallStop::CallOnly => {
+            resource.stop(fd, true);
+        }
+        CallStop::CallAndRelease => {
+            resource.stop(fd, true);
+            resource.release();
+        }
     }
-    if let Some(res) = released {
+    if let Some(res) = released_res {
         res.release();
+    }
+    if let Some(drv) = deref_drv {
+        ddll_dereference_driver(drv);
     }
     drop(cleanup);
     ret
@@ -1301,59 +1549,123 @@ fn nif_mode_text(mode: c_int) -> String {
     )
 }
 
-/// Dispatch ready `revents` (`ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR`) on `fd`
-/// (erl_check_io.c:2096-2180, erts_check_io), with the descriptor lock held and `active_events`
-/// already updated by the caller. A NIF selection returns its prepared messages to send outside
-/// the lock; a driver selection schedules input/output port tasks or reports stale ports.
-pub(crate) fn poll_event(
-    slot: &mut SelSlot,
-    fd: i32,
-    revents: u32,
-    in_scheduler: bool,
-) -> [ErtsNifSelectEvent; 3] {
-    let mut messages: [ErtsNifSelectEvent; 3] = Default::default();
-    if revents == 0 || slot.is_unknown() {
-        return messages;
+/// Deferred post-unlock actions returned by [`dispatch_check_event`].
+// Port of erts/emulator/sys/common/erl_check_io.c:2168-2248 (erts_check_io), OTP-29.1.1.
+#[derive(Default)]
+pub(crate) struct CheckEventOutcome {
+    messages: [ErtsNifSelectEvent; 3],
+    stop_drv: Option<DriverPtr>,
+    stop_nif: Option<ErtsResource>,
+    released_nif: Option<ErtsResource>,
+    cleanup: CleanupData,
+}
+
+impl CheckEventOutcome {
+    /// Execute post-unlock deliveries, stop callbacks, resource/driver releases and frees.
+    pub(crate) fn finish(self, fd: i32) {
+        for message in self.messages {
+            send_select_msg(message);
+        }
+        if let Some(drv) = self.stop_drv {
+            call_driver_stop_select(&drv, fd);
+            ddll_dereference_driver(drv);
+        }
+        if let Some(resource) = self.stop_nif {
+            resource.stop(fd, false);
+            resource.release();
+        }
+        if let Some(resource) = self.released_nif {
+            resource.release();
+        }
+        drop(self.cleanup);
     }
-    match slot.ty {
+}
+
+/// Dispatch ready `revents` on `fd` with `fd_mtx(fd)` held (`erl_check_io.c:2096-2228`).
+pub(crate) fn dispatch_check_event(
+    state: &mut FdState,
+    fd: i32,
+    revents: &mut u32,
+    from_scheduler: bool,
+    from_fallback: bool,
+) -> CheckEventOutcome {
+    let mut outcome = CheckEventOutcome::default();
+    match state.sel.ty {
+        EventStateType::DrvSel => {
+            if *revents & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT) != 0 {
+                let in_scheduler = state.in_scheduler();
+                if *revents & ERTS_POLL_EV_OUT != 0
+                    && let Some(owner) = state.sel.owner(1)
+                    && !schedule_ready(owner, fd, 1, &state.sel, in_scheduler)
+                {
+                    report_stale_id(owner, WRITE);
+                    let _ = deselect(state, fd, WRITE);
+                }
+                *revents &= state.sel.events;
+                if *revents & ERTS_POLL_EV_IN != 0
+                    && let Some(owner) = state.sel.owner(0)
+                    && !schedule_ready(owner, fd, 0, &state.sel, in_scheduler)
+                {
+                    report_stale_id(owner, READ);
+                    let _ = deselect(state, fd, READ);
+                }
+            } else if *revents & ERTS_POLL_EV_NVAL != 0 {
+                let (released, cleanup) = bad_fd_in_pollset(state, fd);
+                outcome.released_nif = released;
+                outcome.cleanup = cleanup;
+            }
+        }
         EventStateType::Nif => {
-            // erl_check_io.c:2121 (`ERTS_EV_TYPE_NIF` in erts_check_io): each triggered
-            // direction is one-shot; the prepared message goes to its recipient.
-            if let Some(nif) = slot.nif.as_mut() {
-                for (dir, bit) in [
-                    (1, ERTS_POLL_EV_OUT),
-                    (0, ERTS_POLL_EV_IN),
-                    (2, ERTS_POLL_EV_ERR),
-                ] {
-                    if revents & bit != 0 && nif.events[dir].is_not_nil() {
-                        messages[dir] = std::mem::take(&mut nif.events[dir]);
+            if *revents & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR) != 0 {
+                if let Some(nif) = state.sel.nif.as_mut() {
+                    for (dir, bit) in [
+                        (1, ERTS_POLL_EV_OUT),
+                        (0, ERTS_POLL_EV_IN),
+                        (2, ERTS_POLL_EV_ERR),
+                    ] {
+                        if *revents & bit != 0 && nif.events[dir].is_not_nil() {
+                            outcome.messages[dir] = std::mem::take(&mut nif.events[dir]);
+                        }
                     }
                 }
+                state.sel.events &= !*revents;
+            } else if *revents & ERTS_POLL_EV_NVAL != 0 {
+                let (released, cleanup) = bad_fd_in_pollset(state, fd);
+                outcome.released_nif = released;
+                outcome.cleanup = cleanup;
             }
-            slot.events &= !revents;
-        }
-        EventStateType::DrvSel => {
-            // erl_check_io.c:2099-2111: dispatch output before input, re-checking `events`
-            // for input.
-            if revents & ERTS_POLL_EV_OUT != 0
-                && let Some(owner) = slot.owner(1)
-                && !schedule_ready(owner, fd, 1, slot, in_scheduler)
-            {
-                report_stale_id(owner, WRITE);
-                deselect(slot, WRITE);
-            }
-            let in_revents = revents & slot.events;
-            if in_revents & ERTS_POLL_EV_IN != 0
-                && let Some(owner) = slot.owner(0)
-                && !schedule_ready(owner, fd, 0, slot, in_scheduler)
-            {
-                report_stale_id(owner, READ);
-                deselect(slot, READ);
+            if check_io::erts_sched_poll_enabled() && outcome.messages[0].is_not_nil() {
+                state.flags |= ERTS_EV_FLAG_NIF_SELECT;
+                erts_port_task_inc_outstanding_io_tasks();
             }
         }
-        EventStateType::None | EventStateType::StopNif => {}
+        EventStateType::StopNif => {
+            if !from_scheduler {
+                debug_assert!(from_fallback);
+                outcome.stop_nif = state.sel.take_stop_resource();
+                state.sel.ty = EventStateType::None;
+                state.clear_fallback_if_unwatched();
+                state.clear_nif_select();
+                outcome.cleanup = state.check_fd_cleanup();
+            }
+        }
+        EventStateType::StopUse => {
+            if !from_scheduler {
+                debug_assert!(from_fallback);
+                outcome.stop_drv = state.sel.take_stop_driver();
+                state.sel.ty = EventStateType::None;
+                state.clear_fallback_if_unwatched();
+                state.clear_nif_select();
+                outcome.cleanup = state.check_fd_cleanup();
+            }
+        }
+        EventStateType::None => {
+            state.clear_fallback_if_unwatched();
+            state.clear_nif_select();
+            outcome.cleanup = state.check_fd_cleanup();
+        }
     }
-    messages
+    outcome
 }
 
 /// Port of erts/emulator/sys/common/erl_check_io.c:546 (`erts_io_notify_port_task_executed`),
@@ -1367,17 +1679,34 @@ pub(crate) fn io_task_executed(fd: i32, dir: usize, pthp: &ErtsPortTaskHandle) {
         return;
     };
     pthp.reset();
-    let ev = DIR_EVS[dir];
-    if io_state.sel.ty == EventStateType::DrvSel
-        && io_state.sel.active_events & ev == 0
-        && io_state.sel.events & ev != 0
-    {
-        io_state.sel.active_events |= ev;
-        if dir == 0 {
-            io_state.maybe_migrate_driver_input();
+    let mut active_events = io_state.sel.active_events;
+    let mut new_events: u32 = 0;
+
+    if io_state.sel.ty == EventStateType::DrvSel {
+        let ev = DIR_EVS[dir];
+        if active_events & ev == 0 && io_state.sel.events & ev != 0 {
+            active_events |= ev;
+            if dir == 0 {
+                debug_assert!(!io_state.in_scheduler());
+                if let Some(migrated) = io_state.maybe_migrate_driver_input(fd) {
+                    new_events = migrated;
+                    io_state.sel.active_events = active_events;
+                } else {
+                    new_events = active_events;
+                }
+            } else {
+                new_events = active_events;
+            }
         }
-        if check_io::sync_fd_pollset(fd, &mut io_state, true).is_err() {
-            // erl_check_io.c:622-636: unable to re-insert fd into pollset, signal callbacks.
+
+        if io_state.sel.active_events != active_events {
+            debug_assert_ne!(new_events, 0);
+            io_state.sel.active_events = active_events;
+            new_events = check_io::erts_io_control(fd, &mut io_state, ErtsPollOp::Mod, new_events);
+        }
+
+        // We were unable to re-insert the fd into the pollset, signal the callback (erl_check_io.c:622-636).
+        if new_events & ERTS_POLL_EV_NVAL != 0 {
             let active = io_state.sel.active_events;
             let in_sched = io_state.in_scheduler();
             for (d, e) in DIR_EVS.iter().enumerate() {
@@ -1386,15 +1715,16 @@ pub(crate) fn io_task_executed(fd: i32, dir: usize, pthp: &ErtsPortTaskHandle) {
                     && !schedule_ready(owner, fd, d, &io_state.sel, in_sched)
                 {
                     report_stale_id(owner, DIRS[d]);
-                    deselect(&mut io_state.sel, DIRS[d]);
+                    let _ = deselect(&mut io_state, fd, DIRS[d]);
                 }
             }
             io_state.sel.active_events = 0;
-            check_io::delete_fd_from_pollsets(fd, &mut io_state);
+            active_events = 0;
+            let _ = check_io::erts_io_control(fd, &mut io_state, ErtsPollOp::Del, 0);
         }
     }
-    let cleanup = if io_state.sel.active_events == 0 {
-        io_state.sel.check_fd_cleanup()
+    let cleanup = if active_events == 0 {
+        io_state.check_fd_cleanup()
     } else {
         CleanupData::default()
     };
@@ -1411,12 +1741,33 @@ pub(crate) fn stale_io_task(port: &Port, fd: i32, dir: usize) {
     let bit = DIRS[dir];
     if io_state.sel.ty == EventStateType::DrvSel && io_state.sel.owner(dir) == Some(port.id()) {
         report_stale_port(port, bit);
-        deselect(&mut io_state.sel, bit);
-        let _ = check_io::sync_fd_pollset(fd, &mut io_state, true);
+        let _ = deselect(&mut io_state, fd, bit);
     }
-    let cleanup = io_state.sel.check_fd_cleanup();
+    let cleanup = io_state.check_fd_cleanup();
     drop(io_state);
     drop(cleanup);
+}
+
+/// Invoke `drv_ptr->stop_select(fd, NULL)` (io.c:7541 when the driver has no callback).
+pub(crate) fn call_driver_stop_select(driver: &Driver, fd: i32) {
+    if let Some(native) = &driver.native {
+        native.stop_select(fd);
+        return;
+    }
+    match driver.callbacks.stop_select {
+        Some(callback) => call2(callback, event_of(fd), std::ptr::null_mut()),
+        None => crate::drv::utils::send_error_to_logger_nogl(
+            None,
+            &format!("Driver does not implement stop_select callback (event={fd}, private=0x0)!\n"),
+        ),
+    }
+}
+
+/// `erts_ddll_dereference_driver(drv_ptr->handle)` after `stop_select` or `steal_pending_stop_use`.
+fn ddll_dereference_driver(driver: DriverPtr) {
+    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
+        crate::ddll::dereference_referenced(scheduler, &driver);
+    }
 }
 
 impl Port {
@@ -1470,46 +1821,36 @@ impl Port {
 
     /// Call `stop_select(event, NULL)` of the driver (io.c:7541 when it has none).
     pub(crate) fn stop_select(&self, fd: i32) {
-        if let Some(native) = &self.driver.native {
-            native.stop_select(fd);
-            return;
-        }
-        match self.driver.callbacks.stop_select {
-            Some(callback) => call2(callback, event_of(fd), std::ptr::null_mut()),
-            None => crate::port::io::log_error(
-                self,
-                &format!(
-                    "Driver does not implement stop_select callback (event={fd}, private=0x0)!\n"
-                ),
-            ),
-        }
+        call_driver_stop_select(self.driver(), fd);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EventStateType, FdSel, READ, deselect};
+    use super::{EventStateType, FdSel, FdState, READ, deselect};
     use crate::drv::port_task::test_support::scheduled_io;
     use arinsal_erts_process::erl_poll::ERTS_POLL_EV_IN;
 
     #[test]
     fn deselect_cancels_a_queued_ready_callback() {
         crate::drv::start_test_allocators();
-        let mut state = FdSel {
+        crate::check_io::erts_init_check_io(true);
+        let mut state = FdState::default();
+        state.sel = FdSel {
             ty: EventStateType::DrvSel,
             events: ERTS_POLL_EV_IN,
             active_events: 0,
             ..FdSel::default()
         };
-        state.drv = Some(super::alloc_drv_select_data());
-        let task = scheduled_io(state.task(0).unwrap());
+        state.sel.drv = Some(super::alloc_drv_select_data());
+        let task = scheduled_io(state.sel.task(0).unwrap());
 
-        assert!(state.task_is_scheduled(0));
-        deselect(&mut state, READ);
-        assert!(!state.task_is_scheduled(0));
-        assert!(state.is_unknown());
+        assert!(state.sel.task_is_scheduled(0));
+        let _ = deselect(&mut state, 999, READ);
+        assert!(!state.sel.task_is_scheduled(0));
+        assert!(state.sel.is_unknown());
         let cleanup = state.check_fd_cleanup();
-        assert!(state.drv.is_none());
+        assert!(state.sel.drv.is_none());
         drop(cleanup);
         drop(task);
     }
@@ -1517,33 +1858,35 @@ mod tests {
     #[test]
     fn deselect_keeps_an_executing_callback_serialized() {
         crate::drv::start_test_allocators();
-        let mut state = FdSel {
+        crate::check_io::erts_init_check_io(true);
+        let mut state = FdState::default();
+        state.sel = FdSel {
             ty: EventStateType::DrvSel,
             events: ERTS_POLL_EV_IN,
             active_events: 0,
             ..FdSel::default()
         };
-        state.drv = Some(super::alloc_drv_select_data());
-        let task = scheduled_io(state.task(0).unwrap());
+        state.sel.drv = Some(super::alloc_drv_select_data());
+        let task = scheduled_io(state.sel.task(0).unwrap());
         assert!(task.claim_for_execution());
 
-        deselect(&mut state, READ);
-        assert!(state.task_is_scheduled(0));
+        let _ = deselect(&mut state, 999, READ);
+        assert!(state.sel.task_is_scheduled(0));
         // check_fd_cleanup must keep ErtsDrvSelectDataState alive while the task executes.
         let cleanup = state.check_fd_cleanup();
-        assert!(state.drv.is_some());
+        assert!(state.sel.drv.is_some());
         drop(cleanup);
 
         // Once the executing task resets its handle, check_fd_cleanup frees it.
-        state.task(0).unwrap().reset();
+        state.sel.task(0).unwrap().reset();
         let cleanup = state.check_fd_cleanup();
-        assert!(state.drv.is_none());
+        assert!(state.sel.drv.is_none());
         drop(cleanup);
         drop(task);
     }
 
     #[test]
     fn fd_sel_size_fits_64_byte_fd_state() {
-        assert_eq!(std::mem::size_of::<FdSel>(), 40);
+        assert_eq!(std::mem::size_of::<FdSel>(), 48);
     }
 }

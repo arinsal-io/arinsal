@@ -3,9 +3,11 @@
 //! Port of erts/emulator/beam/erl_time_sup.c and erts/emulator/beam/erl_time.h, OTP-29.1.1.
 
 use crate::ErtsSchedulerData;
-use crate::twheel::TWheelTimer;
+use arinsal_erts_process::twheel::TWheelTimer;
 use std::pin::Pin;
 use std::sync::MutexGuard;
+
+mod raw;
 
 /// `ErtsMonotonicTime`: signed 64-bit monotonic timestamp in native units (nanoseconds).
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (`ErtsMonotonicTime`), OTP-29.1.1.
@@ -203,7 +205,7 @@ pub struct LateInitTimeCorrectionPlan {
 /// Probe OS clock capabilities and initialize `erts_sys_time_data__` and `time_sup.r.o.os_*`.
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_init_sys_time_sup`), OTP-29.1.1.
 pub fn erts_init_sys_time_sup() {
-    crate::raw::erl_time_sup::erts_init_sys_time_sup();
+    raw::erts_init_sys_time_sup();
 }
 
 /// Check whether the requested `(time_correction, time_warp_mode)` combination is supported.
@@ -212,7 +214,7 @@ pub fn erts_check_time_adj_support(
     time_correction: bool,
     time_warp_mode: ErtsTimeWarpMode,
 ) -> bool {
-    crate::raw::erl_time_sup::erts_check_time_adj_support(time_correction, time_warp_mode)
+    raw::erts_check_time_adj_support(time_correction, time_warp_mode)
 }
 
 /// Initialize `time_sup` and `erts_time_sup__` with the boot time-correction and warp settings.
@@ -221,13 +223,13 @@ pub fn erts_init_time_sup(
     time_correction: bool,
     time_warp_mode: ErtsTimeWarpMode,
 ) -> ErtsMonotonicTime {
-    crate::raw::erl_time_sup::erts_init_time_sup(time_correction, time_warp_mode)
+    raw::erts_init_time_sup(time_correction, time_warp_mode)
 }
 
 /// Late time-support initialization after `erts_init_scheduling`.
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_late_init_time_sup`), OTP-29.1.1.
 pub fn erts_late_init_time_sup() {
-    crate::raw::erl_time_sup::erts_late_init_time_sup();
+    raw::erts_late_init_time_sup();
 }
 
 /// Compute scheduler 1's initial time-correction / time-offset timer plan.
@@ -236,19 +238,19 @@ pub fn erts_late_init_time_sup() {
 pub fn late_init_time_correction_plan(
     esdp: &ErtsSchedulerData,
 ) -> Option<LateInitTimeCorrectionPlan> {
-    crate::raw::erl_time_sup::late_init_time_correction_plan(esdp)
+    raw::late_init_time_correction_plan(esdp)
 }
 
 /// Borrow the permanently pinned `time_sup.inf.c.parmon.timer` wheel node.
 // Port of erts/emulator/beam/erl_time_sup.c (`time_sup.inf.c.parmon.timer`), OTP-29.1.1.
 pub fn parmon_timer() -> Pin<&'static TWheelTimer> {
-    crate::raw::erl_time_sup::parmon_timer()
+    raw::parmon_timer()
 }
 
 /// Acquire `erts_get_time_mtx` (protects `time_offset_monitors` and non-corrected clock state).
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_get_time_mtx`), OTP-29.1.1.
 pub fn lock_get_time_mtx() -> MutexGuard<'static, ()> {
-    crate::raw::erl_time_sup::lock_get_time_mtx()
+    raw::lock_get_time_mtx()
 }
 
 /// Execute one `check_time_offset` tick, returning `(next_timeout_pos, changed_internal_offset)`.
@@ -256,13 +258,13 @@ pub fn lock_get_time_mtx() -> MutexGuard<'static, ()> {
 pub fn check_time_offset_step(
     esdp: &ErtsSchedulerData,
 ) -> (ErtsMonotonicTime, Option<ErtsMonotonicTime>) {
-    crate::raw::erl_time_sup::check_time_offset_step(esdp)
+    raw::check_time_offset_step(esdp)
 }
 
 /// Initialize the drift measurement ring buffer on the first uncorrected time-correction tick.
 // Port of erts/emulator/beam/erl_time_sup.c (`init_check_time_correction`), OTP-29.1.1.
 pub fn init_check_time_correction_step(esdp: Option<&ErtsSchedulerData>) {
-    crate::raw::erl_time_sup::init_check_time_correction_step(esdp);
+    raw::init_check_time_correction_step(esdp);
 }
 
 /// Execute one `check_time_correction` tick, returning `(next_timeout_pos, changed_internal_offset)`.
@@ -271,28 +273,28 @@ pub fn check_time_correction_step(
     esdp: Option<&ErtsSchedulerData>,
     init_drift_adj: bool,
 ) -> (ErtsMonotonicTime, Option<ErtsMonotonicTime>) {
-    crate::raw::erl_time_sup::check_time_correction_step(esdp, init_drift_adj)
+    raw::check_time_correction_step(esdp, init_drift_adj)
 }
 
 /// Read the raw OS monotonic clock in native nanosecond units (`erts_os_monotonic_time`).
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (`erts_os_monotonic_time`), OTP-29.1.1.
 #[inline]
 pub fn erts_os_monotonic_time() -> ErtsMonotonicTime {
-    crate::raw::sys_time::erts_os_monotonic_time()
+    arinsal_erts_process::raw::sys_time::erts_os_monotonic_time()
 }
 
 /// Read the raw OS system wall clock in native nanosecond units (`erts_os_system_time`).
 // Port of erts/emulator/sys/unix/sys_time.c (`erts_os_system_time`), OTP-29.1.1.
 #[inline]
 pub fn erts_os_system_time() -> ErtsSystemTime {
-    crate::raw::sys_time::erts_os_system_time()
+    arinsal_erts_process::raw::sys_time::erts_os_system_time()
 }
 
 /// Read OS monotonic time and OS system time together (`erts_os_times`).
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (`erts_os_times`), OTP-29.1.1.
 #[inline]
 pub fn erts_os_times() -> (ErtsMonotonicTime, ErtsSystemTime) {
-    crate::raw::sys_time::erts_os_times()
+    arinsal_erts_process::raw::sys_time::erts_os_times()
 }
 
 /// Read internal Erlang monotonic time and refresh the calling scheduler's clock state.
@@ -300,7 +302,7 @@ pub fn erts_os_times() -> (ErtsMonotonicTime, ErtsSystemTime) {
 // OTP-29.1.1.
 #[inline]
 pub fn erts_get_monotonic_time(esdp: &ErtsSchedulerData) -> u64 {
-    let mtime = crate::raw::erl_time_sup::get_time(Some(esdp));
+    let mtime = raw::get_time(Some(esdp));
     update_last_mtime(esdp, mtime as u64);
     mtime as u64
 }
@@ -310,16 +312,16 @@ pub fn erts_get_monotonic_time(esdp: &ErtsSchedulerData) -> u64 {
 #[inline]
 pub fn erts_get_monotonic_time_opt(esdp: Option<&ErtsSchedulerData>) -> ErtsMonotonicTime {
     if let Some(esdp) = esdp {
-        let mtime = crate::raw::erl_time_sup::get_time(Some(esdp));
+        let mtime = raw::get_time(Some(esdp));
         update_last_mtime(esdp, mtime as u64);
         mtime
     } else {
-        crate::with_head(|esdp| {
-            let mtime = crate::raw::erl_time_sup::get_time(Some(esdp));
+        crate::erts_get_scheduler_data(|esdp| {
+            let mtime = raw::get_time(Some(esdp));
             update_last_mtime(esdp, mtime as u64);
             mtime
         })
-        .unwrap_or_else(|| crate::raw::erl_time_sup::get_time(None))
+        .unwrap_or_else(|| raw::get_time(None))
     }
 }
 
@@ -328,7 +330,7 @@ pub fn erts_get_monotonic_time_opt(esdp: Option<&ErtsSchedulerData>) -> ErtsMono
 // Port of erts/emulator/beam/erl_time_sup.c (`time_sup.r.o.get_time`), OTP-29.1.1.
 #[inline]
 pub fn get_monotonic_time_raw(esdp: Option<&ErtsSchedulerData>) -> ErtsMonotonicTime {
-    crate::raw::erl_time_sup::get_time(esdp)
+    raw::get_time(esdp)
 }
 
 /// Record the scheduler's latest monotonic reading and reset its clock-check reduction count.
@@ -366,74 +368,74 @@ pub fn check_os_monotonic_time(esdp: Option<&ErtsSchedulerData>, mtime: ErtsMono
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_get_time_offset`), OTP-29.1.1.
 #[inline]
 pub fn erts_get_time_offset() -> ErtsMonotonicTime {
-    crate::raw::erl_time_sup::get_time_offset()
+    raw::get_time_offset()
 }
 
 /// Whether time correction is enabled (`erlang:system_info(time_correction)`).
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_has_time_correction`), OTP-29.1.1.
 pub fn erts_has_time_correction() -> bool {
-    crate::raw::erl_time_sup::erts_has_time_correction()
+    raw::erts_has_time_correction()
 }
 
 /// Active time warp mode (`erlang:system_info(time_warp_mode)`).
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_time_warp_mode`), OTP-29.1.1.
 pub fn erts_time_warp_mode() -> ErtsTimeWarpMode {
-    crate::raw::erl_time_sup::erts_time_warp_mode()
+    raw::erts_time_warp_mode()
 }
 
 /// Current time offset state (`erlang:system_info(time_offset)`).
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_time_offset_state`), OTP-29.1.1.
 pub fn erts_time_offset_state() -> ErtsTimeOffsetState {
-    crate::raw::erl_time_sup::erts_time_offset_state()
+    raw::erts_time_offset_state()
 }
 
 /// Finalize the time offset in `single_time_warp` mode, returning
 /// `(previous_state, new_internal_offset_if_finalized)`.
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_finalize_time_offset`), OTP-29.1.1.
 pub fn finalize_time_offset_step() -> (ErtsTimeOffsetState, Option<ErtsMonotonicTime>) {
-    crate::raw::erl_time_sup::finalize_time_offset_step()
+    raw::finalize_time_offset_step()
 }
 
 /// `erlang:system_info(start_time)` from `erts_time_sup__.r.o.start`.
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_get_monotonic_start_time`), OTP-29.1.1.
 pub fn erts_get_monotonic_start_time() -> ErtsMonotonicTime {
-    crate::raw::erl_time_sup::erts_get_monotonic_start_time()
+    raw::erts_get_monotonic_start_time()
 }
 
 /// `erlang:system_info(end_time)`.
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_get_monotonic_end_time`), OTP-29.1.1.
 pub fn erts_get_monotonic_end_time() -> ErtsMonotonicTime {
-    crate::raw::erl_time_sup::erts_get_monotonic_end_time()
+    raw::erts_get_monotonic_end_time()
 }
 
 /// `erlang:system_info(os_monotonic_time_source)` fields from `time_sup.r.o`.
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_monotonic_time_source`), OTP-29.1.1.
 pub fn erts_monotonic_time_source() -> Option<OsMonotonicTimeSource> {
-    crate::raw::erl_time_sup::erts_monotonic_time_source()
+    raw::erts_monotonic_time_source()
 }
 
 /// `erlang:system_info(os_system_time_source)` fields from `time_sup.r.o`.
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_system_time_source`), OTP-29.1.1.
 pub fn erts_system_time_source() -> OsSystemTimeSource {
-    crate::raw::erl_time_sup::erts_system_time_source()
+    raw::erts_system_time_source()
 }
 
 /// Wall clock total elapsed milliseconds since boot and delta since the previous call.
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_wall_clock_elapsed_both`), OTP-29.1.1.
 pub fn erts_wall_clock_elapsed_both(esdp: Option<&ErtsSchedulerData>) -> (i64, i64) {
     if esdp.is_some() {
-        crate::raw::erl_time_sup::erts_wall_clock_elapsed_both(esdp)
+        raw::erts_wall_clock_elapsed_both(esdp)
     } else {
-        crate::with_head(|esdp| crate::raw::erl_time_sup::erts_wall_clock_elapsed_both(Some(esdp)))
-            .unwrap_or_else(|| crate::raw::erl_time_sup::erts_wall_clock_elapsed_both(None))
+        crate::erts_get_scheduler_data(|esdp| raw::erts_wall_clock_elapsed_both(Some(esdp)))
+            .unwrap_or_else(|| raw::erts_wall_clock_elapsed_both(None))
     }
 }
 
 /// Next strictly increasing microsecond timestamp (`erlang:now/0`, `enif_now_time`, `driver_get_now`).
 // Port of erts/emulator/beam/erl_time_sup.c (`get_now`), OTP-29.1.1.
 pub fn get_now_micros() -> i64 {
-    crate::with_head(|esdp| crate::raw::erl_time_sup::get_now_micros(Some(esdp)))
-        .unwrap_or_else(|| crate::raw::erl_time_sup::get_now_micros(None))
+    crate::erts_get_scheduler_data(|esdp| raw::get_now_micros(Some(esdp)))
+        .unwrap_or_else(|| raw::get_now_micros(None))
 }
 
 /// `sys_get_cputime`: the CPU time of the calling thread.
@@ -458,8 +460,8 @@ pub fn erts_get_now_cpu() -> (i64, i64, i64) {
 /// Native API monotonic time (`enif_monotonic_time` / `erl_drv_monotonic_time`).
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_napi_monotonic_time`), OTP-29.1.1.
 pub fn erts_napi_monotonic_time(time_unit: i32) -> i64 {
-    crate::with_head(|esdp| {
-        let mtime = crate::raw::erl_time_sup::get_time(Some(esdp));
+    crate::erts_get_scheduler_data(|esdp| {
+        let mtime = raw::get_time(Some(esdp));
         update_last_mtime(esdp, mtime as u64);
         match time_unit {
             ERTS_NAPI_SEC => (mtime / ERTS_MONOTONIC_TIME_UNIT) + ERTS_MONOTONIC_OFFSET_SEC,
@@ -475,8 +477,8 @@ pub fn erts_napi_monotonic_time(time_unit: i32) -> i64 {
 /// Native API time offset (`enif_time_offset` / `erl_drv_time_offset`).
 // Port of erts/emulator/beam/erl_time_sup.c (`erts_napi_time_offset`), OTP-29.1.1.
 pub fn erts_napi_time_offset(time_unit: i32) -> i64 {
-    crate::with_head(|_| {
-        let offs = crate::raw::erl_time_sup::get_time_offset();
+    crate::erts_get_scheduler_data(|_| {
+        let offs = raw::get_time_offset();
         match time_unit {
             ERTS_NAPI_SEC => (offs / ERTS_MONOTONIC_TIME_UNIT) - ERTS_MONOTONIC_OFFSET_SEC,
             ERTS_NAPI_MSEC => (offs / 1_000_000) - ERTS_MONOTONIC_OFFSET_MSEC,
@@ -519,7 +521,7 @@ pub fn erts_napi_convert_time_unit(val: i64, from: i32, to: i32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raw::erl_time_sup::{
+    use raw::{
         ErtsMonotonicCorrection, ErtsMonotonicCorrectionInstance, calc_corrected_erl_mtime,
         debug_config,
     };

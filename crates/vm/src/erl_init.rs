@@ -239,18 +239,16 @@ pub(crate) fn erl_init(
     // Port of erts/emulator/beam/erl_init.c:264 (erts_init_time -> erts_init_time_sup),
     // OTP-29.1.1. `erts_init_sys_time_sup` ran earlier in `early_init`.
     let time_warp_mode = match flags.time_warp {
-        Some(arinsal_args::TimeWarp::None) => {
-            arinsal_erts_process::erl_time_sup::ErtsTimeWarpMode::NoTimeWarp
-        }
+        Some(arinsal_args::TimeWarp::None) => crate::erl_time_sup::ErtsTimeWarpMode::NoTimeWarp,
         Some(arinsal_args::TimeWarp::Single) => {
-            arinsal_erts_process::erl_time_sup::ErtsTimeWarpMode::SingleTimeWarp
+            crate::erl_time_sup::ErtsTimeWarpMode::SingleTimeWarp
         }
         Some(arinsal_args::TimeWarp::Multi) | None => {
-            arinsal_erts_process::erl_time_sup::ErtsTimeWarpMode::MultiTimeWarp
+            crate::erl_time_sup::ErtsTimeWarpMode::MultiTimeWarp
         }
     };
     let time_correction = flags.time_correction.unwrap_or(true);
-    arinsal_erts_process::erl_time_sup::erts_init_time_sup(time_correction, time_warp_mode);
+    crate::erl_time_sup::erts_init_time_sup(time_correction, time_warp_mode);
     // Port of erts/emulator/beam/erl_init.c:260, 285 (init_global_literals, init_atom_table),
     // OTP-29.1.1.
     arinsal_term::init_global_literals();
@@ -284,7 +282,7 @@ pub(crate) fn erl_init(
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
     let scheduler = crate::process::erts_init_scheduling(workers, scheduler_counts);
     // Port of erts/emulator/beam/erl_init.c:274 (erts_late_init_time_sup), OTP-29.1.1.
-    arinsal_erts_process::erl_time_sup::erts_late_init_time_sup();
+    crate::erl_time_sup::erts_late_init_time_sup();
     // Must be after erts_init_scheduling and before the trace list lock is initialized.
     crate::natives::erl_cpu_topology::erts_init_cpu_topology(scheduler)?;
     init_heap_defaults();

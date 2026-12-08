@@ -104,7 +104,7 @@ fn close_dynlib(lib: Arc<ModuleNif>) {
         lib.library.close();
         return;
     };
-    let sched_ix = arinsal_erts_process::current_normal_scheduler().map_or(0, |ix| ix + 1);
+    let sched_ix = crate::current_normal_scheduler().map_or(0, |ix| ix + 1);
     scheduler.erts_schedule_misc_aux_work(sched_ix, move || lib.library.close());
 }
 
@@ -184,7 +184,7 @@ fn real_process(proc: *mut Process) -> *mut Process {
 
 /// `erts_get_scheduler_data()->current_nif`; `None` off a scheduler thread or outside a NIF call.
 pub(super) fn current_nif() -> Option<*const arinsal_nif::ErlNifEnv> {
-    let ptr = arinsal_erts_process::with_head(|esdp| esdp.current_nif.get())?;
+    let ptr = crate::erts_get_scheduler_data(|esdp| esdp.current_nif.get())?;
     (!ptr.is_null()).then_some(ptr.cast())
 }
 
@@ -221,12 +221,12 @@ pub(crate) fn beam_jit_call_nif(
     // MAIN stays held as the NIF calls back into runtime operations.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:647-655, OTP-29.1.1.
     let env_head = env.as_nif_env_head();
-    arinsal_erts_process::with_head(|esdp| {
+    crate::erts_get_scheduler_data(|esdp| {
         debug_assert!(esdp.current_nif.get().is_null());
         esdp.current_nif.set(env_head);
     });
     let result = lib.library.call(&mut env, fptr, (reg, arity));
-    arinsal_erts_process::with_head(|esdp| {
+    crate::erts_get_scheduler_data(|esdp| {
         debug_assert_eq!(esdp.current_nif.get(), env_head);
         esdp.current_nif.set(std::ptr::null());
     });
@@ -1100,30 +1100,44 @@ fn beam_stub(
 /// Runs `later_function` once every scheduler passed a code barrier: no process still executes
 /// code patched before it, and every scheduler sees the code written before it.
 // Port of erts/emulator/beam/code_ix.c:558-575 (erts_schedule_code_barrier, scheduled as a
-// thread progress later op), OTP-29.1.1. Without schedulers (`Vm::eval`) nothing else runs
-// code, so the function runs at once.
+// thread progress later op), OTP-29.1.1.
 fn erts_schedule_code_barrier(lib: &Arc<ModuleNif>, later_function: fn(*mut ()), size: usize) {
     // `erts_load_nif` holds a `refc` reference for the pending finisher; an `Arc` owns the
     // same lifetime while the code barrier carries its raw data pointer.
     let later_data = Arc::into_raw(Arc::clone(lib)) as *mut ();
-    match crate::erl_process::erts_scheduler_if_started() {
-        Some(_) if size == 0 => {
-            crate::code_ix::erts_schedule_code_barrier(&lib.barrier, later_function, later_data)
-        }
-        Some(_) => crate::code_ix::erts_schedule_code_barrier_cleanup(
+    if size == 0 {
+        crate::code_ix::erts_schedule_code_barrier(&lib.barrier, later_function, later_data)
+    } else {
+        crate::code_ix::erts_schedule_code_barrier_cleanup(
             &lib.barrier,
             later_function,
             later_data,
             size,
-        ),
-        None => later_function(later_data),
+        )
     }
+}
+
+/// `load_nif_1st_finisher` as the aux work that waits for the code modification permission.
+fn load_nif_1st_finisher_aux(data: *mut std::ffi::c_void) {
+    load_nif_1st_finisher(data.cast());
+}
+
+/// `load_nif_2nd_finisher` as the aux work that waits for the code modification permission.
+fn load_nif_2nd_finisher_aux(data: *mut std::ffi::c_void) {
+    load_nif_2nd_finisher(data.cast());
 }
 
 /// Copies the `call_nif` code of every stub over the body of its function, behind the
 /// breakpoint trampoline.
 // Port of erts/emulator/beam/erl_nif.c:5124-5203 (load_nif_1st_finisher), OTP-29.1.1.
 fn load_nif_1st_finisher(data: *mut ()) {
+    // Seized so that this is the only one unsealing modules.
+    if !crate::code_ix::try_seize_code_mod_permission_aux(
+        load_nif_1st_finisher_aux,
+        data.expose_provenance(),
+    ) {
+        return;
+    }
     let lib = crate::natives::raw::nif_mod_from_code_barrier(data);
     let fin = raw::lock_load_finish(&lib);
     if let Some(fin) = &*fin {
@@ -1139,6 +1153,7 @@ fn load_nif_1st_finisher(data: *mut ()) {
     }
     let unloaded = fin.is_none();
     drop(fin);
+    crate::code_ix::release_code_mod_permission();
     // Unloaded: the Arc of the later op is the reference erts drops with deref_nifmod.
     if !unloaded {
         // The `call_nif` code is visible before the breakpoints are disabled.
@@ -1149,6 +1164,13 @@ fn load_nif_1st_finisher(data: *mut ()) {
 /// Clears the `call_nif_early` breakpoint flag of every function.
 // Port of erts/emulator/beam/erl_nif.c:5205-5275 (load_nif_2nd_finisher), OTP-29.1.1.
 fn load_nif_2nd_finisher(data: *mut ()) {
+    // Seized to keep trace breakpoints from changing while the flag is cleared.
+    if !crate::code_ix::try_seize_code_mod_permission_aux(
+        load_nif_2nd_finisher_aux,
+        data.expose_provenance(),
+    ) {
+        return;
+    }
     let lib = crate::natives::raw::nif_mod_from_code_barrier(data);
     let fin = raw::lock_load_finish(&lib);
     if let Some(fin) = &*fin {
@@ -1164,6 +1186,7 @@ fn load_nif_2nd_finisher(data: *mut ()) {
     let nstubs = fin.as_ref().map_or(0, |fin| fin.beam_stubv.len());
     let unloaded = fin.is_none();
     drop(fin);
+    crate::code_ix::release_code_mod_permission();
     if !unloaded {
         // Port of erts/emulator/beam/erl_nif.c:5261-5269 (`erts_schedule_code_barrier_cleanup`
         // of `sizeof_ErtsNifFinish`), OTP-29.1.1.
@@ -1443,7 +1466,7 @@ pub(super) fn thread_type() -> std::ffi::c_int {
         SchedulerType::DirtyIo => return 3,
         SchedulerType::Normal => {}
     }
-    if arinsal_erts_process::current_normal_scheduler().is_some() {
+    if crate::current_normal_scheduler().is_some() {
         1
     } else {
         0

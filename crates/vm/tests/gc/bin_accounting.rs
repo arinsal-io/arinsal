@@ -155,8 +155,12 @@ const CROSS_SCHEDULER_SOURCE: &str = r#"
 -module(bin_accounting_cross).
 -export([run/0]).
 
+%% Enabling the internal state logs a warning. Formatting it loads modules, whose file
+%% binaries come and go in memory(binary) while this measures, so the warning is filtered.
 run() ->
+    ok = logger:set_primary_config(level, error),
     _ = erts_debug:set_internal_state(available_internal_state, true),
+    _ = erts_debug:set_internal_state(wait, deallocations),
     Base = erlang:memory(binary),
     Self = self(),
     Consumer = spawn_opt(fun() ->

@@ -4,7 +4,7 @@ use crate::ErlNifEnv;
 use crate::resources::{self, Resource};
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_term::monitor_link::{
-    InlineReference, MonLnkTree, Monitor, MonitorInfo, MonitorRef, MonitorReference, OriginMonitor,
+    InlineReference, MonLnkTree, Monitor, MonitorInfo, MonitorRef, OriginMonitor,
 };
 use arinsal_term::{MagicBin, Term, atoms};
 use std::cell::UnsafeCell;
@@ -154,11 +154,7 @@ pub fn resource_monitor_not_sent(target: ResourceMonitor) {
 pub fn resource_monitor(bin: &MagicBin, target: Term, id: u64) -> ResourceMonitor {
     let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
     let reference = InlineReference::ordinary(id);
-    let (origin, target) = crate::raw::create_resource_monitor(
-        bin,
-        MonitorReference::ordinary(reference.term()),
-        target,
-    );
+    let (origin, target) = crate::raw::create_resource_monitor(bin, reference.term(), target);
     monitors(resource).locked(|state| {
         debug_assert!(!state.is_dying());
         state.root.insert(origin);

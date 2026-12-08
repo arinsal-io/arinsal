@@ -308,7 +308,7 @@ fn submit(port: PortRef, key: Option<&mut c_uint>, invoke: Invoke) -> c_long {
         invoke,
         pdl: 0,
         // Port of erl_async.c:552-554, OTP-29.1.1: scheduler 1 when not on a scheduler.
-        sched_id: arinsal_erts_process::with_head(|esdp| esdp.worker)
+        sched_id: crate::erts_get_scheduler_data(|esdp| esdp.worker)
             .flatten()
             .unwrap_or(0),
     };
