@@ -159,11 +159,15 @@ jobs:
       - run: >-
           python3 tools/otp_suites/run_suite.py gate --check --case-floor 60
           --shard ${{ matrix.shard }}/3 --arinsal target/release/arinsal
+          --keep-logs tmp/otp_logs
+      # Per-case results, plus the Common Test logs of each run that had failing cases.
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: otp-suite-cases-${{ matrix.shard }}
-          path: tmp/otp_cases
+          name: otp-suite-logs-${{ matrix.shard }}
+          path: |
+            tmp/otp_cases
+            tmp/otp_logs
 
   vm:
     name: VM tests (${{ matrix.partition }}/4)
