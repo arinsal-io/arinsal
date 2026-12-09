@@ -956,6 +956,60 @@ fn dist_references_of_a_queued_message_match_otp() {
     assert_eq!(actual, "DIST_MIXED_OK queued_refs [[{signal,2}]]");
 }
 
+/// A logger message the system message dispatcher has not delivered yet holds the references of
+/// its heap fragment, here the remote group leader of the process that sent it, under the
+/// receiver the dispatcher would read (`erts_debug_foreach_sys_msg_in_q` with
+/// `insert_sys_msg`). A process with a remote group leader queues `available_internal_state`
+/// warnings without pause while another one reads `node_and_dist_references`; every node and
+/// dist entry's refc must equal the references found, as `check_node_dist` of
+/// erts_test_utils.erl checks them. The system logger is `undefined`, so the dispatcher drops
+/// what it delivers. Whether a warning is still queued when the walk runs depends on the
+/// dispatcher thread, so a missing walk fails most runs, not all of them.
+#[test]
+fn dist_node_references_of_queued_system_messages_match_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Me=self(), ",
+            "erts_debug:set_internal_state(available_internal_state,true), ",
+            "R=spawn(N,fun() -> receive stop -> ok end end), ",
+            "Old=erlang:system_flag(system_logger,undefined), ",
+            "Unbalanced=fun(Entries) -> [Entry || {{Entry,Refc,Referrers}} <- Entries, ",
+            "{{Delayed,Found}} <- [lists:foldl(fun({{Referrer,Refs}},{{D,F}}) -> ",
+            "{{D orelse Referrer =:= {{system,delayed_delete_timer}} ",
+            "orelse Referrer =:= {{system,thread_progress_delete_timer}}, ",
+            "F+lists:sum([C || {{_,C}} <- Refs])}} end,{{false,0}},Referrers)], ",
+            "Refc =/= Found, not (Refc =:= 0 andalso Found =:= 1 andalso Delayed)] end, ",
+            "Check=fun() -> {{{{node_references,Nodes}},{{dist_references,Dists}}}}=",
+            "erts_debug:get_internal_state(node_and_dist_references), ",
+            "{{Unbalanced(Nodes),Unbalanced(Dists)}} end, ",
+            "Warn=fun() -> erts_debug:set_internal_state(available_internal_state,true) end, ",
+            "P=spawn(fun() -> group_leader(R,self()), Me ! started, ",
+            "(fun Loop() -> receive stop -> Me ! stopped after 0 -> ",
+            "[Warn() || _ <- lists:seq(1,100)], Loop() end end)() end), ",
+            "receive started -> ok after 10000 -> exit(no_start) end, ",
+            "Checks=[Check() || _ <- lists:seq(1,50)], ",
+            "P ! stop, receive stopped -> ok after 10000 -> exit(no_stop) end, ",
+            "erlang:system_flag(system_logger,Old), R ! stop, ",
+            "io:format(\"DIST_MIXED_OK sys_msg_refs ~w~n\", [lists:usort(Checks)])"
+        ),
+        n = n
+    );
+    let line = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK sys_msg_refs"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no result line: {output}"))
+    };
+    let expected = line(&otp_eval(&cookie, &expression));
+    let actual = line(&arinsal_eval(&cookie, &host, &expression));
+    similar_asserts::assert_eq!(expected, actual);
+    assert_eq!(actual, "DIST_MIXED_OK sys_msg_refs [{[],[]}]");
+}
+
 /// An exiting process's monitors are in its exit state, not its process struct: a remote
 /// watcher's monitor is still counted for it while the exit walk, which takes the 200000
 /// origin monitors first, has not reached the local target monitors
