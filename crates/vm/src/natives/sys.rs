@@ -3397,41 +3397,50 @@ fn small(value: i64) -> Term {
 
 fn check_io_info(p: &mut crate::CP<'_>) -> Term {
     // Port of erts_check_io_info in erts/emulator/sys/common/erl_check_io.c:2675,
-    // OTP-29.1.1. The fallback and scheduler sets are part of OTP's Mac layout.
+    // OTP-29.1.1. The fallback entry is `erts_poll_info_flbk` of the fallback set (select on
+    // Darwin, poll on Linux) with no poll threads and no active descriptors.
+    let flbk = crate::erl_poll::erts_poll_info_flbk();
     #[cfg(target_os = "macos")]
     let entries = [
         (
-            "select", "false", 13_536, "true", "false", "false", "true", 0, 2,
-        ),
-        (
-            "kqueue", "kqueue", 56, "false", "false", "true", "false", 0, 1,
-        ),
-        (
-            "kqueue", "kqueue", 65_592, "false", "false", "true", "false", 1, 1,
-        ),
-    ];
-    // Linux layout of OTP 29.1.1 (poll fallback set, epoll set, epoll scheduler set).
-    // Fallback `memory_size` is `erts_poll_info`: sizeof(ErtsPollSet) + grown arrays.
-    #[cfg(not(target_os = "macos"))]
-    let fallback_memory = crate::erl_poll::fallback_poll_memory_size();
-    #[cfg(not(target_os = "macos"))]
-    let entries = [
-        (
-            "poll",
+            "select",
             "false",
-            fallback_memory,
+            flbk.memory_size,
             "true",
             "false",
             "false",
             "true",
             0,
-            1,
+            flbk.poll_set_size,
+            flbk.pending_updates,
         ),
         (
-            "epoll", "epoll", 56u64, "false", "false", "true", "false", 0, 1,
+            "kqueue", "kqueue", 56, "false", "false", "true", "false", 0, 1, 0,
         ),
         (
-            "epoll", "epoll", 65_592u64, "false", "false", "true", "false", 1, 2,
+            "kqueue", "kqueue", 65_592, "false", "false", "true", "false", 1, 1, 0,
+        ),
+    ];
+    // Linux layout of OTP 29.1.1 (poll fallback set, epoll set, epoll scheduler set).
+    #[cfg(not(target_os = "macos"))]
+    let entries = [
+        (
+            "poll",
+            "false",
+            flbk.memory_size,
+            "true",
+            "false",
+            "false",
+            "true",
+            0,
+            flbk.poll_set_size,
+            flbk.pending_updates,
+        ),
+        (
+            "epoll", "epoll", 56u64, "false", "false", "true", "false", 0, 1, 0,
+        ),
+        (
+            "epoll", "epoll", 65_592u64, "false", "false", "true", "false", 1, 2, 0,
         ),
     ];
     let mut sets = Vec::with_capacity(entries.len());
@@ -3439,7 +3448,18 @@ fn check_io_info(p: &mut crate::CP<'_>) -> Term {
     let scheduler_polling = crate::check_io::erts_sched_poll_enabled();
     for (
         index,
-        (primary, kernel_poll, memory, lazy, batch, concurrent, fallback, poll_threads, set_size),
+        (
+            primary,
+            kernel_poll,
+            memory,
+            lazy,
+            batch,
+            concurrent,
+            fallback,
+            poll_threads,
+            set_size,
+            pending_updates,
+        ),
     ) in entries.into_iter().enumerate()
     {
         if index == 1 && !scheduler_polling {
@@ -3450,9 +3470,9 @@ fn check_io_info(p: &mut crate::CP<'_>) -> Term {
             ("primary", crate::atom_cache::put(primary)),
             ("kernel_poll", crate::atom_cache::put(kernel_poll)),
             ("memory_size", non_neg(p, memory)),
-            ("total_poll_set_size", small(set_size)),
+            ("total_poll_set_size", non_neg(p, set_size)),
             ("lazy_updates", crate::atom_cache::put(lazy)),
-            ("pending_updates", small(0)),
+            ("pending_updates", non_neg(p, pending_updates)),
             ("batch_updates", crate::atom_cache::put(batch)),
             ("concurrent_updates", crate::atom_cache::put(concurrent)),
             ("fallback", crate::atom_cache::put(fallback)),
