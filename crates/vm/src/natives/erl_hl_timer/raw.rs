@@ -13,19 +13,12 @@ pub(super) fn with_timeout_tuple(reference: Term, message: Term, f: impl FnOnce(
     f(arinsal_term::raw::term_at(&tmp_hp, 0, 2));
 }
 
-/// Start `erts_start_timer_callback` on the runtime's shared timer service.
-pub(crate) fn start_timer_callback(timeout_ms: u64, callback: fn(usize), arg: usize) {
-    erts_start_timer_callback(timeout_ms, callback, arg);
-}
-
-/// `erts_start_timer_callback` (`erl_hl_timer.c`): the scheduler timer service invokes the raw
-/// callback on its timer wheel after the requested delay. Callable from any thread, as in
-/// erts, where the timer service is global state; a scheduler that has stopped runs no more
-/// timers, so a request after that is dropped with the wheel.
+/// The symbol `arinsal_term` links for `erts_start_timer_callback` (`erts_schedule_delete_node`).
+/// A node released before the schedulers exist has no wheel to wait on.
 #[unsafe(no_mangle)]
 pub extern "Rust" fn erts_start_timer_callback(timeout_ms: u64, callback: fn(usize), arg: usize) {
-    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
-        scheduler.erts_start_timer_callback(timeout_ms, callback, arg);
+    if crate::erl_process::erts_scheduler_if_started().is_some() {
+        crate::erl_process::timer::erts_start_timer_callback(timeout_ms, callback, arg);
     }
 }
 const _: arinsal_term::raw::ErtsStartTimerCallbackFn = erts_start_timer_callback;

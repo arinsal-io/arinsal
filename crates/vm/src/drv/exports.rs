@@ -165,7 +165,7 @@ export! {
         let Some(port) = port_of(port) else {
             return -1;
         };
-        port.set_timer(time as i64);
+        crate::port::io::driver_set_timer(&port, time);
         0
     }
 
@@ -174,7 +174,7 @@ export! {
         let Some(port) = port_of(port) else {
             return -1;
         };
-        port.cancel_timer();
+        crate::port::io::driver_cancel_timer(&port);
         0
     }
 
@@ -184,7 +184,7 @@ export! {
             return -1;
         };
         if let Some(out) = mem::deref_mut(time_left) {
-            *out = port.read_timer() as c_ulong;
+            *out = crate::port::io::driver_read_timer(&port);
         }
         0
     }

@@ -21,9 +21,8 @@ use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::{
     HeapReservation, ProcessHeap, ProcessHeapHandle, Term, TermBuilder, atoms, copy_term,
     exc::{EXC_BADARG, EXC_SYSTEM_LIMIT, EXC_UNDEF},
-    global_atoms, term_sequence,
+    global_atoms,
 };
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1381,7 +1380,7 @@ fn internal_state_tuple_get(
             if crate::erts_is_multi_scheduling_blocked() == "enabled" {
                 return Some(erts_bif_prep_error(p, EXC_BADARG));
             }
-            Some(node_and_dist_references(p))
+            Some(crate::node_tables::references::erts_get_node_and_dist_references(p))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4602-4608 ({process_status, Pid}), OTP-29.1.1.
         "process_status" => {
@@ -1557,154 +1556,6 @@ fn colliding_names(p: &mut crate::CP<'_>, name: arinsal_term::Atom, count: u64) 
     }
     debug_assert_eq!(hp.cursor(), hp.limit());
     list
-}
-
-/// Port of erts/emulator/beam/erl_node_tables.c:1282-1351 (`erts_get_node_and_dist_references`),
-/// called by erl_bif_info.c:4354, OTP-29.1.1.
-fn node_and_dist_references(p: &mut crate::CP<'_>) -> Term {
-    let (ets_identity_counts, timer_identity_counts) = {
-        // erl_node_tables.c (setup_reference_table) visits BIF timers with thread progress
-        // blocked so a remote cancel cannot free a message while it is being inspected.
-        let mut ets_counts = HashMap::new();
-        let mut timer_counts = HashMap::new();
-        if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
-            scheduler.erts_db_foreach_scheduler(|data| {
-                data.ets_tables
-                    .foreach_table(|table| table.count_external_identities(&mut ets_counts));
-            });
-            for identities in
-                scheduler.erts_debug_bif_timer_foreach(collect_term_external_identities)
-            {
-                for key in identities {
-                    *timer_counts.entry(key).or_insert(0) += 1;
-                }
-            }
-        }
-        (ets_counts, timer_counts)
-    };
-    let mut counts = HashMap::new();
-    for (key, count) in ets_identity_counts {
-        counts.entry(key).or_insert([0, 0, 0])[0] = count;
-    }
-    for (key, count) in timer_identity_counts {
-        counts.entry(key).or_insert([0, 0, 0])[2] = count;
-    }
-    let external_entries: Vec<((arinsal_term::Atom, u32), [usize; 3])> = counts
-        .into_iter()
-        .filter(|&((node, _), [ets, bin, timer])| {
-            (ets != 0 || bin != 0 || timer != 0) && node != atoms::NONAME
-        })
-        .collect();
-
-    // Pass 1: size the entire reference table term (reference_table_term(NULL, NULL, &size)).
-    // Fixed structure: 52 words for local node_references + dist_references + outer 2-tuple.
-    let mut sz = 52usize;
-    for &((_, creation), [ets_count, binary_count, timer_count]) in &external_entries {
-        let total = (ets_count + binary_count + timer_count) as u64;
-        // {Node, Creation}(3) + {system, undefined}(3) + {OwnerId, Cats}(3) + [Owner](2)
-        // + {NodeId, Count, Owners}(4) + CONS(2) = 17 words, plus uints and category pairs.
-        sz += 17 + uint_words(u64::from(creation)) + uint_words(total);
-        for count in [ets_count, binary_count, timer_count] {
-            if count > 0 {
-                sz += 5 + uint_words(count as u64);
-            }
-        }
-    }
-
-    // Pass 2: HAlloc once and write all tuples and cons cells.
-    let local_node = Term::atom(atoms::NONAME);
-    let system = Term::atom(atoms::SYSTEM);
-    let undefined = Term::atom(atoms::UNDEFINED);
-    let mut hp = HeapReservation::new(p.heap_mut(), sz);
-    let mut builder = TermBuilder::new(&mut hp);
-
-    let system_reference = builder.tuple2(system, Term::make_small(1));
-    let system_owner = builder.tuple2(system, undefined);
-    let system_references = builder.cons(system_reference, Term::NIL);
-    let system_entry = builder.tuple2(system_owner, system_references);
-    let local_reference = builder.tuple2(local_node, Term::make_small(0));
-    let local_owners = builder.cons(system_entry, Term::NIL);
-    let node_ref_entry = builder.tuple3(local_reference, Term::make_small(1), local_owners);
-
-    let mut node_references = Term::NIL;
-    for &((node, creation), [ets_count, binary_count, timer_count]) in external_entries.iter().rev()
-    {
-        let creation_term = builder.int_from_u64(u64::from(creation));
-        let node_id = builder.tuple2(Term::atom(node), creation_term);
-        let mut categories = Term::NIL;
-        if timer_count > 0 {
-            let count_term = builder.int_from_u64(timer_count as u64);
-            let pair = builder.tuple2(crate::atom_cache::put("timer"), count_term);
-            categories = builder.cons(pair, categories);
-        }
-        if binary_count > 0 {
-            let count_term = builder.int_from_u64(binary_count as u64);
-            let pair = builder.tuple2(Term::atom(atoms::BINARY), count_term);
-            categories = builder.cons(pair, categories);
-        }
-        if ets_count > 0 {
-            let count_term = builder.int_from_u64(ets_count as u64);
-            let pair = builder.tuple2(Term::atom(atoms::ETS), count_term);
-            categories = builder.cons(pair, categories);
-        }
-        let count_term = builder.int_from_u64((ets_count + binary_count + timer_count) as u64);
-        let owner_id = builder.tuple2(system, undefined);
-        let owner = builder.tuple2(owner_id, categories);
-        let owners = builder.cons(owner, Term::NIL);
-        let entry = builder.tuple3(node_id, count_term, owners);
-        node_references = builder.cons(entry, node_references);
-    }
-    node_references = builder.cons(node_ref_entry, node_references);
-
-    let node_owner = builder.tuple2(Term::atom(atoms::NODE), local_reference);
-    let node_reference = builder.tuple2(Term::atom(atoms::NODE), Term::make_small(1));
-    let node_owners = builder.cons(node_reference, Term::NIL);
-    let node_entry = builder.tuple2(node_owner, node_owners);
-    let dist_references = builder.cons(node_entry, Term::NIL);
-    let dist_references = builder.cons(system_entry, dist_references);
-    let dist_entry = builder.tuple3(local_node, Term::make_small(2), dist_references);
-    let dist_entries = builder.cons(dist_entry, Term::NIL);
-    let node_pair = builder.tuple2(crate::atom_cache::put("node_references"), node_references);
-    let dist_pair = builder.tuple2(crate::atom_cache::put("dist_references"), dist_entries);
-    let res = builder.tuple2(node_pair, dist_pair);
-    debug_assert_eq!(hp.cursor(), hp.limit());
-    res
-}
-
-// Port of erts/emulator/beam/erl_node_tables.c (insert_term), OTP-29.1.1.
-fn collect_term_external_identities(term: Term) -> Vec<(arinsal_term::Atom, u32)> {
-    let mut found = Vec::new();
-    let mut pending = vec![term];
-    while let Some(term) = pending.pop() {
-        match term.classify() {
-            arinsal_term::TermKind::Pid
-            | arinsal_term::TermKind::Port
-            | arinsal_term::TermKind::Ref => match term.identity() {
-                Some(arinsal_term::Identity::Pid { node, creation, .. })
-                | Some(arinsal_term::Identity::Port { node, creation, .. })
-                | Some(arinsal_term::Identity::Ref { node, creation, .. })
-                    if node != atoms::NONAME =>
-                {
-                    found.push((node, creation));
-                }
-                _ => {}
-            },
-            arinsal_term::TermKind::Tuple
-            | arinsal_term::TermKind::Record
-            | arinsal_term::TermKind::List => {
-                if let Some(elements) = term_sequence(term) {
-                    pending.extend(elements);
-                }
-            }
-            arinsal_term::TermKind::Map => {
-                if let Some(pairs) = arinsal_term::record_map_pairs(term) {
-                    pending.extend(pairs.into_iter().flat_map(|(key, value)| [key, value]));
-                }
-            }
-            _ => {}
-        }
-    }
-    found
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:381-489 (`make_link_list`, `calc_lnk_size`,
@@ -2102,7 +1953,9 @@ pub(crate) fn internal_state_get(
             TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(checks)
         }
         Some("monitoring_nodes") => crate::node_tables::erts_processes_monitoring_nodes(p),
-        Some("node_and_dist_references") => node_and_dist_references(p),
+        Some("node_and_dist_references") => {
+            crate::node_tables::references::erts_get_node_and_dist_references(p)
+        }
         // Port of erts/emulator/beam/erl_bif_info.c:4454-4462 (erts_debug_get_internal_state_1,
         // memory) and erts_memory, OTP-29.1.1.
         Some("memory") => {
@@ -2323,7 +2176,7 @@ pub(crate) fn internal_state_set(
             let Some(timeout) = arinsal_arith::big::to_i64(value) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
-            crate::natives::erl_hl_timer::raw::erts_start_timer_callback(
+            crate::erl_process::timer::erts_start_timer_callback(
                 timeout.max(0) as u64,
                 test_multizero_timeout_in_timeout,
                 p.process().pid().data() as usize,
@@ -2774,7 +2627,7 @@ arinsal_term::magic_payload!(EmptyMagicRef => empty_magic_ref_destructor);
 // Port of erts/emulator/beam/erl_bif_info.c:4976-4996 (test_multizero_timeout_in_timeout,
 // test_multizero_timeout_in_timeout2, test_multizero_timeout_in_timeout3), OTP-29.1.1.
 fn test_multizero_timeout_in_timeout(vproc: usize) {
-    crate::natives::erl_hl_timer::raw::erts_start_timer_callback(
+    crate::erl_process::timer::erts_start_timer_callback(
         0,
         test_multizero_timeout_in_timeout2,
         vproc,
@@ -2782,7 +2635,7 @@ fn test_multizero_timeout_in_timeout(vproc: usize) {
 }
 
 fn test_multizero_timeout_in_timeout2(vproc: usize) {
-    crate::natives::erl_hl_timer::raw::erts_start_timer_callback(
+    crate::erl_process::timer::erts_start_timer_callback(
         0,
         test_multizero_timeout_in_timeout3,
         vproc,

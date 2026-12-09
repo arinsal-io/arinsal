@@ -120,21 +120,6 @@ pub(super) fn publish_created_port(
     unsafe { creator.publish_created_port(port, publish) }
 }
 
-/// Create an OTP-shaped port timer whose head retains the port receiver.
-// Port of erts/emulator/beam/erl_hl_timer.c (erts_set_port_timer), OTP-29.1.1.
-pub(super) fn start_port_timer(ms: i64, owner: crate::drv::PortRef) -> u64 {
-    let scheduler = crate::erl_process::erts_scheduler();
-    let receiver = crate::drv::PortTimerReceiver::new(owner);
-    scheduler.start_port_timer(ms, receiver)
-}
-
-// Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
-pub(super) fn read_port_timer(timer: u64) -> i64 {
-    let scheduler = crate::erl_process::erts_scheduler();
-    // SAFETY: Port::read_timer loads this pointer while holding its progress delay.
-    unsafe { scheduler.read_port_timer(timer) }
-}
-
 /// `SET_CLOEXEC(fd)`: `fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)`.
 // Port of erts/emulator/sys/unix/erl_child_setup.c (`SET_CLOEXEC`), OTP-29.1.1.
 pub(super) fn set_cloexec(fd: RawFd) -> io::Result<()> {
@@ -329,6 +314,22 @@ impl PortDataCell {
         // every such lookup has passed a later thread-progress point, as erts does for port data.
         let block = unsafe { &*pointer };
         Ok(copy_struct(block.term, heap, block.hsize))
+    }
+
+    /// `erts_port_data_read(prt)`: the stored term in place, `undefined` when unset.
+    // Port of erts/emulator/beam/erl_bif_port.c (erts_port_data_read), OTP-29.1.1.
+    pub(super) fn read(&self) -> Term {
+        let word = self.0.load(Ordering::Acquire);
+        if word == 0 {
+            return Term::atom(arinsal_term::atoms::UNDEFINED);
+        }
+        if word & 3 != 0 {
+            return Term::from_immed_word(word)
+                .unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
+        }
+        // SAFETY: as for `copy_term`: the reader is inside thread progress, which keeps the
+        // block alive until a later progress point.
+        unsafe { (*(word as *const PortDataBlock)).term }
     }
 
     /// Size in bytes of the stored port data heap block, or 0 for an immediate term.

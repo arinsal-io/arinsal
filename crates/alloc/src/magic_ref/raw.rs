@@ -94,12 +94,14 @@ pub(super) fn init_tables(erts_no_schedulers: usize) {
         .wrapping_add(base.align_offset(align))
         .cast::<ErtsMagicRefTable>();
     for ix in 0..count {
+        // `tblp->name`: "magic_ref_table_%d", as permanent as the table that names it.
+        let name: &'static str = String::leak(format!("magic_ref_table_{ix}"));
         // SAFETY: rounding the base up leaves room for `count` aligned tables. Each is
         // initialized once before the array is published, and the block is permanent.
         unsafe {
             tables.add(ix).write(ErtsMagicRefTable {
                 rwmtx: ErtsRwMtx::new(),
-                hash: UnsafeCell::new(Hash::init(ErtsAlcType::MREF_TAB_BKTS, 1)),
+                hash: UnsafeCell::new(Hash::init(ErtsAlcType::MREF_TAB_BKTS, name, 1)),
             });
         }
     }

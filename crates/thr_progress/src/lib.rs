@@ -17,7 +17,6 @@ use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 pub mod erl_alloc_types;
-pub mod erl_crash_dump;
 pub mod erl_init;
 pub mod ethread;
 /// Thread-event and later-operation pointer primitives.

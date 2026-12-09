@@ -2237,13 +2237,13 @@ pub fn copy_to_binary_payload(dst: usize, src: &[u8]) {
 }
 
 /// `erts_validate_and_sort_flatmap`: insertion sort of the keys (and values) of a flatmap that
-/// `dec_term` just filled; `false` on a duplicate key.
+/// its builder (`dec_term`, `erts_map_from_ks_and_vs`) just filled; `false` on a duplicate key.
 ///
-/// Contract: `map` is a flatmap of the decoder's factory heap whose keys and values are all
-/// written and whose key tuple is owned by the same decode.
+/// Contract: `map` is a flatmap of the builder's factory heap whose keys and values are all
+/// written and whose key tuple is owned by the same build.
 // Port of erts/emulator/beam/erl_map.c (erts_validate_and_sort_flatmap), OTP-29.1.1.
 pub fn validate_and_sort_flatmap(map: Term) -> bool {
-    // SAFETY: the contract above: the map and its key tuple are exclusive to this decode.
+    // SAFETY: the contract above: the map and its key tuple are exclusive to this build.
     unsafe {
         let map_ptr = map.raw_ptr().cast_mut();
         let size = *map_ptr.add(1) as usize;

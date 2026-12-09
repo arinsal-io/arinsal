@@ -356,7 +356,7 @@ fn recv_req(port: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
         return err_bytes("ealready");
     };
     if packet_inet_input(port, inner) == 0 && timeout != INFINITY {
-        port.set_timer(i64::from(timeout));
+        crate::port::io::driver_set_timer(port, u64::from(timeout));
     }
     ok_bytes(&id.to_be_bytes())
 }
@@ -553,7 +553,7 @@ fn packet_inet_input(handle: &Port, inner: &mut Inner) -> i32 {
                 // A real error.
                 if inner.inet.active == INET_PASSIVE {
                     inet_drv::async_error(handle, &mut inner.inet, err);
-                    handle.cancel_timer();
+                    crate::port::io::driver_cancel_timer(handle);
                     sock_select(handle, &mut inner.inet, FD_READ, false);
                 } else {
                     // This is for an active desc only.
@@ -600,7 +600,7 @@ fn packet_inet_input(handle: &Port, inner: &mut Inner) -> i32 {
         count += 1;
         if inner.inet.active == INET_PASSIVE {
             // Passive mode reads one packet only.
-            handle.cancel_timer();
+            crate::port::io::driver_cancel_timer(handle);
             sock_select(handle, &mut inner.inet, FD_READ, false);
             return count;
         }

@@ -1302,7 +1302,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
         if desc.active != old_active {
             // Need to cancel the read_packet timer if we go from active to passive.
             if desc.active == INET_PASSIVE && desc.stype == libc::SOCK_DGRAM {
-                port.cancel_timer();
+                crate::port::io::driver_cancel_timer(port);
             }
             let on = desc.active > 0;
             sock_select(port, desc, FD_READ | FD_CLOSE, on);

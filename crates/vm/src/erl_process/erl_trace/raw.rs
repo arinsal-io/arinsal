@@ -89,6 +89,11 @@ impl TraceInfo {
         Self(header.cast())
     }
 
+    /// `sizeof(ErtsSigTraceInfo)`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_signal_size,
+    // ERTS_SIG_Q_OP_TRACE_CHANGE_STATE), OTP-29.1.1.
+    pub const SIGNAL_BYTES: usize = size_of::<ErtsSigTraceInfo>();
+
     /// Read the flags, tracer and counted session before removing the incoming signal.
     ///
     /// # Safety

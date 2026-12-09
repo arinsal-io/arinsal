@@ -11,7 +11,6 @@ use crate::{
 };
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use std::cell::UnsafeCell;
-use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
@@ -427,6 +426,20 @@ pub fn map1_at(hp: *mut u64, key: Term, value: Term) -> Term {
     store(hp.wrapping_add(1), 1);
     store(hp.wrapping_add(2), Term::from_ptr(keys, 2).bits());
     store(hp.wrapping_add(3), value.bits());
+    Term::from_ptr(hp, 2)
+}
+
+/// `MAP2(hp, k1, v1, k2, v2)` with its three-word key tuple after the flatmap; the keys must
+/// already be in map key order.
+// Port of erts/emulator/beam/erl_term.h (MAP2), OTP-29.1.1.
+#[inline(always)]
+pub fn map2_at(hp: *mut u64, k1: Term, v1: Term, k2: Term, v2: Term) -> Term {
+    let keys = tuple2_at(hp.wrapping_add(5), k1, k2);
+    store(hp, MAP_HEADER_FLATMAP);
+    store(hp.wrapping_add(1), 2);
+    store(hp.wrapping_add(2), keys.bits());
+    store(hp.wrapping_add(3), v1.bits());
+    store(hp.wrapping_add(4), v2.bits());
     Term::from_ptr(hp, 2)
 }
 
@@ -4087,6 +4100,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     pub fn tuple2(&mut self, first: Term, second: Term) -> Term {
         tuple2_at(self.words(3), first, second)
     }
+    /// `MAP3(hp, ...)`: the keys are stored in the order given.
+    // Port of erts/emulator/beam/erl_term.h (MAP3), OTP-29.1.1.
+    pub fn map3(&mut self, keys: [Term; 3], values: [Term; 3]) -> Term {
+        map3_at(self.words(10), keys, values)
+    }
 
     /// Build a 3-tuple with the fixed `HAlloc(4)` layout of `TUPLE3`.
     ///
@@ -5797,7 +5815,8 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         Ok(block.finish_at(size + 1))
     }
 
-    /// Build a flatmap from key and value arrays, sorting the reserved flatmap in place.
+    /// Build a flatmap from key and value arrays, sorting the reserved flatmap in place;
+    /// `Err` for a duplicate key.
     ///
     /// Port of erts/emulator/beam/erl_map.c:673 (`erts_map_from_ks_and_vs`) and :3187
     /// (`erts_validate_and_sort_flatmap`), OTP-29.1.1.
@@ -5827,29 +5846,11 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
             block.write_term(*value);
         }
 
-        for ix in 1..size {
-            let mut jx = ix;
-            while jx > 0 {
-                let key = block.term_at(1 + jx);
-                let prior = block.term_at(jx);
-                match flat_key_cmp(key, prior).cmp(&0) {
-                    Ordering::Equal => return Err(TermError::BadArg),
-                    Ordering::Greater => break,
-                    Ordering::Less => {
-                        block.replace_term_at(1 + jx, prior);
-                        block.replace_term_at(jx, key);
-                        let value_offset = size + 4 + jx;
-                        let prior_value_offset = value_offset - 1;
-                        let value = block.term_at(value_offset);
-                        let prior_value = block.term_at(prior_value_offset);
-                        block.replace_term_at(value_offset, prior_value);
-                        block.replace_term_at(prior_value_offset, value);
-                        jx -= 1;
-                    }
-                }
-            }
+        let map = block.finish_at(size + 1);
+        if !crate::raw::validate_and_sort_flatmap(map) {
+            return Err(TermError::BadArg);
         }
-        Ok(block.finish_at(size + 1))
+        Ok(map)
     }
     /// Port of erts/emulator/beam/erl_record.c:701-779 (records_create_4), OTP-29.1.1.
     /// Construct a native record, reusing the canonical definition of its module when one
@@ -6139,15 +6140,6 @@ impl HeapBlockBuilder {
     pub fn term_at(&self, word_offset: usize) -> Term {
         debug_assert!(word_offset < self.written);
         Term::from_ptr((self.start as *mut u64).wrapping_add(word_offset), 2)
-    }
-
-    /// Replace a term in an initialized slot of the reservation.
-    pub fn replace_term_at(&mut self, word_offset: usize, term: Term) {
-        debug_assert!(word_offset < self.written);
-        crate::raw::store(
-            self.start + word_offset * std::mem::size_of::<u64>(),
-            term.bits(),
-        );
     }
 
     #[inline(always)]

@@ -1158,6 +1158,31 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
         list_foreach_delete_yielding(&mut self.first, yspp, reds, f)
     }
 
+    /// `erts_debug_monitor_list_destroying_foreach`: the halves a destroying walk that
+    /// yielded with `yspp` has not reached; the whole list when it has not started.
+    // Port of erts/emulator/beam/erl_monitor_link.c
+    // (erts_debug_monitor_list_destroying_foreach), OTP-29.1.1.
+    pub fn debug_destroying_foreach(
+        &self,
+        yspp: &MonLnkListYieldState,
+        mut f: impl FnMut(MonitorRef<'_, I, O, S>),
+    ) {
+        let Some(first) = self.first else { return };
+        let mut node = yspp.0.unwrap_or(first);
+        loop {
+            // The nodes before the cursor are gone: `first` is only compared with.
+            let next = list_links(node).next.expect("circular list");
+            f(MonitorRef {
+                node,
+                _monitor: PhantomData,
+            });
+            if next == first {
+                break;
+            }
+            node = next;
+        }
+    }
+
     /// `erts_monitor_list_foreach_delete`: empty the list in list order.
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_list_foreach_delete),
     // OTP-29.1.1: the list is detached and walked in place, the next node read before the
@@ -1503,6 +1528,9 @@ impl UnlinkOp {
         S::from_unlink_signal(from, id, sigtag::op(tag) == sigtag::OP_UNLINK_ACK)
     }
 
+    /// `sizeof(ErtsSigUnlinkOp)`.
+    pub const SIGNAL_BYTES: usize = std::mem::size_of::<UnlinkOpData>();
+
     /// Sending endpoint and id of the unlink operation.
     pub fn fields(&self) -> (Term, u64) {
         raw::unlink_fields(self.op)
@@ -1647,16 +1675,37 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
         )
     }
 
+    /// `erts_link_size((ErtsLink *) sig)` for a link type, else `erts_monitor_size((ErtsMonitor
+    /// *) sig)`: the half queued as its own signal node `header`, read in place.
+    ///
+    /// Contract: `header` is a queued host node of a link or monitor half of this type, not
+    /// taken out while the call runs.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_signal_size), OTP-29.1.1.
+    pub fn host_signal_size(tag: usize, header: NonNull<u8>) -> usize {
+        let node = header.cast::<MonLnkNode>();
+        match sigtag::ty(tag) {
+            sigtag::TYPE_LNK_PROC | sigtag::TYPE_LNK_PORT | sigtag::TYPE_LNK_DIST_PROC => LinkRef {
+                node,
+                _link: PhantomData,
+            }
+            .size(),
+            _ => MonitorRef::<I, O, S> {
+                node,
+                _monitor: PhantomData,
+            }
+            .size(),
+        }
+    }
+
     /// Queue a local link allocation as its link signal.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link), OTP-29.1.1.
     pub fn link_signal<H>(link: Link) -> arinsal_term::message::OwnedSignal<H>
     where
         H: HalfSignal<I, O, S>,
     {
-        arinsal_term::message::OwnedSignal::host_node(
-            link.into_signal_header(),
-            sigtag::make_tag(sigtag::OP_LINK, sigtag::TYPE_LNK_PROC, 0),
-        )
+        // `ERTS_ML_GET_TYPE(lnk)`: a process or a port link.
+        let tag = sigtag::make_tag(sigtag::OP_LINK, link.view().kind(), 0);
+        arinsal_term::message::OwnedSignal::host_node(link.into_signal_header(), tag)
     }
 
     /// Take a queued monitor or demonitor half back from its intrusive signal node.
@@ -2028,6 +2077,39 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
 
     pub fn spawn_pending(self) -> bool {
         node_flags(self.node) & node_flag::SPAWN_PENDING != 0
+    }
+
+    /// The address of `erts_monitor_to_data(mon)`, the same for both halves.
+    // Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_to_data), OTP-29.1.1.
+    pub fn data_addr(self) -> usize {
+        node_to_main(self.node).as_ptr() as usize
+    }
+
+    /// The terms an extended monitor keeps off any process heap: the reference, both far ends
+    /// and a saved tag. Empty for a monitor that is not extended and for a node monitor.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_monitor_data), OTP-29.1.1.
+    pub fn offheap_terms(self) -> smallvec::SmallVec<[Term; 4]> {
+        let mut terms = smallvec::SmallVec::new();
+        if node_flags(self.node) & node_flag::EXTENDED == 0
+            || self.kind() == node_type::MONITOR_NODE
+        {
+            return terms;
+        }
+        let data = MonitorData::<I, O, S>::from_node(self.node);
+        terms.push(self.reference_term());
+        // A resource target half holds a pointer, not a term.
+        if !matches!(
+            self.kind(),
+            node_type::MONITOR_RESOURCE | node_type::MONITOR_ALIAS
+        ) {
+            terms.push(node_other(raw::origin_node(data)));
+            terms.push(node_other(raw::target_node(data)));
+        }
+        terms.extend(self.info().tag());
+        if self.info().spawn_pending() {
+            terms.extend(self.info().reply_tag());
+        }
+        terms
     }
 
     /// `mon->flags`.
@@ -2909,6 +2991,47 @@ fn tree_foreach_delete_yielding<H: NodeHandle, A: ?Sized>(
     remaining
 }
 
+impl<H: NodeHandle> TreeDeleteYieldState<H> {
+    /// The nodes a yielded destroying walk has not reached, in the order it will reach them,
+    /// leaving the walk where it is.
+    fn remaining(&self) -> impl Iterator<Item = NodePtr> + '_ {
+        std::iter::successors(
+            self.node.or_else(|| self.root.map(first_postorder)),
+            |node| next_postorder(*node),
+        )
+    }
+}
+
+impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTreeYieldState<Monitor<I, O, S>> {
+    /// `erts_debug_monitor_tree_destroying_foreach`: the halves still in a tree whose
+    /// destroying walk yielded.
+    // Port of erts/emulator/beam/erl_monitor_link.c
+    // (erts_debug_monitor_tree_destroying_foreach), OTP-29.1.1.
+    pub fn debug_destroying_foreach(&mut self, mut f: impl FnMut(MonitorRef<'_, I, O, S>)) {
+        for node in self.state_mut().remaining() {
+            f(MonitorRef {
+                node,
+                _monitor: PhantomData,
+            });
+        }
+    }
+}
+
+impl MonLnkTreeYieldState<Link> {
+    /// `erts_debug_link_tree_destroying_foreach`: the links still in a tree whose destroying
+    /// walk yielded.
+    // Port of erts/emulator/beam/erl_monitor_link.c
+    // (erts_debug_link_tree_destroying_foreach), OTP-29.1.1.
+    pub fn debug_destroying_foreach(&mut self, mut f: impl FnMut(LinkRef<'_>)) {
+        for node in self.state_mut().remaining() {
+            f(LinkRef {
+                node,
+                _link: PhantomData,
+            });
+        }
+    }
+}
+
 /// `ErtsMonLnkYieldState`, with the root and `rbt_ystate` restart position.
 #[repr(C)]
 struct TreeDeleteYieldState<H: NodeHandle> {
@@ -3299,6 +3422,11 @@ impl<'a> LinkRef<'a> {
                 std::mem::size_of::<ELink>() / refc as usize
             }
         }
+    }
+
+    /// The address of the `ErtsELink` both halves of an external link are part of.
+    pub fn external_data_addr(self) -> Option<usize> {
+        elink_of(self.node).map(|elink| elink.as_ptr() as usize)
     }
 
     /// `ERTS_ML_FLG_EXTENDED`: a half of an external link.

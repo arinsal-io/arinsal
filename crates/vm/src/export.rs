@@ -78,6 +78,12 @@ pub(crate) fn export_template((module, function, arity): Mfa) -> ErtsCodeMfa {
     }
 }
 
+/// `export_info(to, to_arg)`: `export_staged_info`.
+// Port of erts/emulator/beam/export.c (export_info), OTP-29.1.1.
+pub(crate) fn export_info(to: &mut impl std::io::Write) {
+    table().info(to, crate::erl_crash_dump::erts_is_crash_dumping());
+}
+
 /// Persistent `export_tables` and `export_rwmutex`.
 #[inline(always)]
 pub(crate) fn table() -> &'static StagedTable<Export> {

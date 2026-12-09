@@ -100,7 +100,7 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
             name,
             limit,
             fun,
-            UnsafeCell::new(Hash::init(ty, 3 * size / 4)),
+            UnsafeCell::new(Hash::init(ty, name, 3 * size / 4)),
         )
     }
 
@@ -124,6 +124,17 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
             self.htable.get_mut().erase(&self.fun, addr);
         }
         self.entries.store(from_ix as i32, Ordering::Release);
+    }
+
+    /// `index_info(to, arg, t)`: `=hash_table:<name>` then `=index_table:<name>`.
+    // Port of erts/emulator/beam/index.c (index_info), OTP-29.1.1.
+    pub fn index_info(&self, to: &mut impl std::io::Write) {
+        self.print_index_info(self.hash(), to);
+    }
+
+    /// `hash_info(to, arg, &t->htable)`.
+    pub fn hash_info(&self, to: &mut impl std::io::Write) {
+        self.hash().hash_info(to);
     }
 
     /// Port of index.c:44 (index_table_sz) and hash.c:101 (hash_table_sz), excluding stored objects.
@@ -150,7 +161,7 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, FrequentReadRwLock<Hash>
             name,
             limit,
             fun,
-            FrequentReadRwLock::new(Hash::init(ty, 3 * size / 4)),
+            FrequentReadRwLock::new(Hash::init(ty, name, 3 * size / 4)),
         )
     }
 
@@ -254,6 +265,17 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
     /// Port of index.h:90 (erts_index_num_entries).
     pub fn num_entries(&self) -> i32 {
         self.entries.load(Ordering::Acquire)
+    }
+
+    /// `index_info` over the table's hash `hash`, read under the caller's lock or while crash
+    /// dumping.
+    // Port of erts/emulator/beam/index.c (index_info), OTP-29.1.1.
+    pub(crate) fn print_index_info(&self, hash: &Hash, to: &mut impl std::io::Write) {
+        hash.hash_info(to);
+        let _ = writeln!(to, "=index_table:{}", hash.name());
+        let _ = writeln!(to, "size: {}", self.size.load(Ordering::Relaxed));
+        let _ = writeln!(to, "limit: {}", self.limit);
+        let _ = writeln!(to, "entries: {}", self.entries.load(Ordering::Relaxed));
     }
 
     /// Port of index.c:32 (`index_info`) counters: `size`, `limit`, `entries`.

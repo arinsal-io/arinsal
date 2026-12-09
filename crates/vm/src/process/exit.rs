@@ -160,9 +160,19 @@ impl Process {
                     );
                 }
                 node_type::MONITOR_PORT => {
-                    let half = mon.view();
-                    let reference = half.reference_term();
-                    crate::port::fire_port_monitor(p.process(), half.other(), reference);
+                    let port = mon.view().other();
+                    // A port that is gone leaves the half here, to be released.
+                    let mut mon = Some(mon);
+                    p.process().erts_proc_unlock_main();
+                    crate::port::erts_port().id2port_sflgs(
+                        port,
+                        crate::drv::SFLGS_INVALID_LOOKUP,
+                        |prt| {
+                            let tmon = mon.take().expect("one port lookup");
+                            crate::port::io::erts_fire_port_monitor(prt, tmon);
+                        },
+                    );
+                    p.process().erts_proc_lock_main();
                 }
                 node_type::MONITOR_RESOURCE => {
                     p.process().erts_proc_unlock_main();
@@ -245,7 +255,14 @@ impl Process {
             }
             node_type::LINK_PORT => {
                 if lnk.view().unlinking() == 0 {
-                    crate::port::owner_exit(p.pid(), reason, lnk.view().other());
+                    // erts_port_exit(NULL, FORCE_SCHED | BROKEN_LINK, prt, c_p->common.id,
+                    // reason, NULL) of a port that is not closing or exiting.
+                    let from = p.pid();
+                    crate::port::erts_port().lookup(
+                        lnk.view().other(),
+                        crate::drv::SFLGS_INVALID_LOOKUP,
+                        |prt| crate::port::drv_sig::exit_for_process_termination(prt, from, reason),
+                    );
                 }
             }
             node_type::LINK_DIST_PROC => {

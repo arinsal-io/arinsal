@@ -946,6 +946,56 @@ impl<T: SignalHost> OwnedSignal<T> {
         Self::is_message_of(node).then(|| crate::raw::node_message_words_mut(node))
     }
 
+    /// `hfrag.alloc_size` of the node's inline heap fragment, 0 when it has none.
+    ///
+    /// Contract: `node` is a live node of this type, not written while the call runs.
+    pub fn hfrag_alloc_size_of(node: NonNull<SignalNode<T>>) -> usize {
+        if Self::has_hfrag_of(node) {
+            crate::raw::message_fragment_alloc_size(erts_msg_hfrag(node).as_ptr())
+        } else {
+            0
+        }
+    }
+
+    /// The sum of `ERTS_HEAP_FRAG_SIZE(hf->alloc_size)` over the fragments chained after the
+    /// node's inline fragment (`hfrag.next`), 0 when it has none.
+    ///
+    /// Contract: as [`OwnedSignal::hfrag_alloc_size_of`].
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_signal_size: the
+    // `hfrag.next` loop), OTP-29.1.1.
+    pub fn hfrag_next_bytes_of(node: NonNull<SignalNode<T>>) -> usize {
+        if !Self::has_hfrag_of(node) {
+            return 0;
+        }
+        let mut header = crate::raw::message_fragment_next(erts_msg_hfrag(node).as_ptr());
+        let mut bytes = 0;
+        while !header.is_null() {
+            bytes += erts_heap_frag_size(crate::raw::message_fragment_alloc_size(header));
+            header = crate::raw::message_fragment_next(header);
+        }
+        bytes
+    }
+
+    /// [`MessageData::heap_frag_alloc_bytes`] of the `data` word of a node that keeps message
+    /// words: a message or an alternative-action signal.
+    ///
+    /// Contract: as [`OwnedSignal::hfrag_alloc_size_of`].
+    pub fn data_heap_frag_bytes_of(node: NonNull<SignalNode<T>>) -> usize {
+        crate::raw::node_message_words(node)
+            .data
+            .as_ref()
+            .map_or(0, MessageData::heap_frag_alloc_bytes)
+    }
+
+    /// The bytes of a value-carrying signal node: the node prefix, its inline fragment and
+    /// the value, which hold what erts keeps in the signal's own structure.
+    ///
+    /// Contract: as [`OwnedSignal::hfrag_alloc_size_of`]; the node carries a value.
+    pub fn signal_node_bytes_of(node: NonNull<SignalNode<T>>) -> usize {
+        debug_assert!(sigtag::has_value(Self::tag_word(node)));
+        signal_node_layout::<T>(Self::hfrag_alloc_size_of(node)).size()
+    }
+
     /// Used words of an internal message's attached heap-fragment chain.
     ///
     /// Contract: as [`OwnedSignal::message_words_of`].
@@ -1823,6 +1873,12 @@ pub fn erts_msg_hfrag<T>(mp: NonNull<SignalNode<T>>) -> NonNull<HeapFragment> {
         .cast()
 }
 
+/// `ERTS_HEAP_FRAG_SIZE(sz)`: the bytes of a heap fragment of `sz` words.
+// Port of erts/emulator/beam/erl_message.h (ERTS_HEAP_FRAG_SIZE), OTP-29.1.1.
+pub const fn erts_heap_frag_size(sz: usize) -> usize {
+    std::mem::size_of::<HeapFragment>() + sz * std::mem::size_of::<u64>()
+}
+
 // Port of erts/emulator/beam/erl_message.h (erts_used_frag_sz), OTP-29.1.1.
 fn used_frag_size(mut header: *mut HeapFragment) -> usize {
     let mut words = 0usize;
@@ -1934,6 +1990,20 @@ impl MessageData {
             let used = (*header.as_ptr()).used_size;
             Some(std::slice::from_raw_parts(fragment_words_ptr(header), used))
         }
+    }
+
+    /// The sum of `ERTS_HEAP_FRAG_SIZE(hf->alloc_size)` over the `data.heap_frag` chain, 0
+    /// when combined.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_signal_size,
+    // ERTS_SIG_Q_TYPE_HEAP_FRAG), OTP-29.1.1.
+    pub fn heap_frag_alloc_bytes(&self) -> usize {
+        let mut header = self.header().map_or(std::ptr::null_mut(), NonNull::as_ptr);
+        let mut bytes = 0;
+        while !header.is_null() {
+            bytes += erts_heap_frag_size(crate::raw::message_fragment_alloc_size(header));
+            header = crate::raw::message_fragment_next(header);
+        }
+        bytes
     }
 
     /// Total initialized words in the heap-fragment chain.

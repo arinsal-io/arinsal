@@ -207,7 +207,9 @@ struct DistSeqNodeYieldState {
     rbt_ystate: YieldState<DistSeqNode>,
 }
 
-/// The allocated continuation of `erts_dist_seq_tree_foreach_delete_yielding`.
+/// The allocated continuation of `erts_dist_seq_tree_foreach_delete_yielding`
+/// (`ERTS_ALC_T_SEQ_YIELD_STATE`). The walk that finishes the tree frees it; it releases no
+/// nodes of its own.
 pub(super) struct SeqYieldState(AllocBlock);
 
 // SAFETY: the cursor owns the detached tree and travels between callbacks on one scheduler.
@@ -236,18 +238,6 @@ impl SeqYieldState {
     }
 }
 
-impl Drop for SeqYieldState {
-    fn drop(&mut self) {
-        let state = self.state_mut();
-        // SAFETY: the continuation owns the detached, possibly partially destroyed tree.
-        unsafe {
-            state
-                .root
-                .foreach_destroy_yielding(&mut state.rbt_ystate, isize::MAX, dist_seq_cleanup)
-        };
-    }
-}
-
 /// Transfer the root on the first slice, retaining a typed restart cursor only after yielding.
 // Port of erts/emulator/beam/dist.c (erts_dist_seq_tree_foreach_delete_yielding), OTP-29.1.1.
 pub(super) fn erts_dist_seq_tree_foreach_delete_yielding(
@@ -270,6 +260,7 @@ pub(super) fn erts_dist_seq_tree_foreach_delete_yielding(
             .foreach_destroy_yielding(&mut state.rbt_ystate, reds, dist_seq_cleanup)
     };
     if remaining > 0 {
+        // erts_free(ERTS_ALC_T_SEQ_YIELD_STATE, ysp): the tree is empty.
         *yield_state = None;
     } else if yield_state.is_none() {
         *yield_state = Some(SeqYieldState::new(first));

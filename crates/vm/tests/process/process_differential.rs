@@ -966,6 +966,141 @@ run() ->
     similar_asserts::assert_eq!(expected, CallResult::Ok(OwnedTerm::Atom("ok".into())));
 }
 
+/// erts_proc_exit_handle_link looks a linked port up with ERTS_PORT_SFLGS_INVALID_LOOKUP: an
+/// open port gets the exit as a port task (`{trace,Port,in,0}`), a port that is closing with
+/// queued output gets none. `sleep` never reads, so the 4 MB command stays in the port's
+/// queue. `Port ! {self(), close}` returns without handling signals (`port_close/1` handles
+/// them), so the owner exits with its link to the closing port still in its tree.
+#[test]
+fn exit_of_a_linked_process_schedules_nothing_on_a_closing_port() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping closing port exit differential test");
+        return;
+    };
+    let source = r#"
+-module(port_closing_link_exit).
+-export([run/0]).
+run() -> {tasks(open), tasks(closing)}.
+tasks(Kind) ->
+    Parent = self(),
+    {Owner, Ref} = spawn_monitor(fun() ->
+        Port = open_port({spawn, "sleep 5"}, []),
+        Parent ! {port, Port, erlang:port_info(Port, os_pid)},
+        receive go -> ok end,
+        case Kind of
+            open -> ok;
+            closing -> true = port_command(Port, binary:copy(<<0>>, 4194304))
+        end,
+        %% A fresh slice: the exit follows port_close before any signal is handled.
+        erlang:yield(),
+        case Kind of
+            open -> ok;
+            closing -> Port ! {self(), close}
+        end,
+        exit(boom)
+    end),
+    {Port, OsPid} = receive {port, P, {os_pid, O}} -> {P, O} end,
+    1 = erlang:trace(Port, true, [running_ports]),
+    Owner ! go,
+    receive {'DOWN', Ref, process, Owner, boom} -> ok end,
+    timer:sleep(300),
+    Listed = lists:member(Port, erlang:ports()),
+    Delivered = erlang:trace_delivered(all),
+    receive {trace_delivered, all, Delivered} -> ok end,
+    Scheduled = scheduled(Port, false),
+    _ = os:cmd("kill " ++ integer_to_list(OsPid)),
+    {Listed, Scheduled}.
+scheduled(Port, Seen) ->
+    receive
+        {trace, Port, in, 0} -> scheduled(Port, true);
+        {trace, Port, _, _} -> scheduled(Port, Seen)
+    after 0 -> Seen
+    end.
+"#;
+    let beam = reference
+        .compile_named("port_closing_link_exit", source, &[])
+        .unwrap();
+    reference.load("port_closing_link_exit", &beam).unwrap();
+    let expected = reference.call("port_closing_link_exit", "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled("port_closing_link_exit", "run", &[], 1)
+        .unwrap_or_else(|error| panic!("closing linked port exit: {error}"));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+    let outcome = |listed: &str, scheduled: &str| {
+        OwnedTerm::Tuple(vec![OwnedTerm::atom(listed), OwnedTerm::atom(scheduled)])
+    };
+    similar_asserts::assert_eq!(
+        expected,
+        CallResult::Ok(OwnedTerm::Tuple(vec![
+            outcome("false", "true"),
+            outcome("true", "false"),
+        ]))
+    );
+}
+
+/// What a process traced with `running` or `running_procs` and `procs` sees of its own port
+/// calls: erl_bif_port.c traces the `link` of open_port, and the virtual scheduling around
+/// open_port and immediate driver calls (io.c try_imm_drv_call) is `running_procs` only.
+/// The child is `sleep`: it keeps its pipes open and never reads or writes, so no port input
+/// races the opener's commands (`cat >/dev/null` drops the port's output pipe and the port reads
+/// EOF and closes; `cat` echoes, and input contending with `port_command` schedules the opener
+/// out and in a timing-dependent number of times, in `erl` as well).
+#[test]
+fn port_calls_of_a_traced_opener_match_otp() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping traced port opener differential test");
+        return;
+    };
+    let source = r#"
+-module(port_opener_trace).
+-export([run/0]).
+run() -> {events(running), events(running_procs)}.
+events(Running) ->
+    {Owner, Ref} = spawn_monitor(fun() ->
+        receive go -> ok end,
+        erlang:yield(),
+        Port = open_port({spawn, "sleep 2"}, []),
+        _ = [begin
+                 erlang:yield(),
+                 try port_command(Port, <<"x">>)
+                 catch error:badarg -> exit({port_command, erlang:port_info(Port)})
+                 end
+             end || _ <- lists:seq(1, 5)],
+        erlang:yield(),
+        Port ! {self(), close},
+        exit(done)
+    end),
+    1 = erlang:trace(Owner, true, [Running, procs]),
+    Owner ! go,
+    Reason = receive {'DOWN', Ref, process, Owner, R} -> R end,
+    Delivered = erlang:trace_delivered(Owner),
+    receive {trace_delivered, Owner, Delivered} -> ok end,
+    {Reason, count(Owner, 0, 0, 0)}.
+count(Owner, Links, Ins, Outs) ->
+    receive
+        {trace, Owner, link, Port} when is_port(Port) -> count(Owner, Links + 1, Ins, Outs);
+        {trace, Owner, in, _} -> count(Owner, Links, Ins + 1, Outs);
+        {trace, Owner, out, _} -> count(Owner, Links, Ins, Outs + 1);
+        {trace, Owner, _, _} -> count(Owner, Links, Ins, Outs);
+        {trace, Owner, _, _, _} -> count(Owner, Links, Ins, Outs)
+    after 0 -> {Links, Ins, Outs}
+    end.
+"#;
+    let beam = reference
+        .compile_named("port_opener_trace", source, &[])
+        .unwrap();
+    reference.load("port_opener_trace", &beam).unwrap();
+    let expected = reference.call("port_opener_trace", "run", &[]);
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).unwrap();
+    let actual = vm
+        .eval_scheduled("port_opener_trace", "run", &[], 1)
+        .unwrap_or_else(|error| panic!("traced port opener: {error}"));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+}
+
 #[test]
 fn spawn_executable_reports_os_errors_like_otp() {
     let Ok(reference) = RefErl::start() else {

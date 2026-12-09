@@ -1709,9 +1709,7 @@ fn schedule_con_monitor_link_seq_cleanup(
     if dist.is_none() && nodedown.is_none() && seq.is_empty() {
         return;
     }
-    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
-        return;
-    };
+    let scheduler = crate::erl_process::erts_scheduler();
     let sched = crate::current_normal_scheduler().map_or(1, |ix| ix + 1);
     use ErtsConMonLnkSeqCleanupState::{Links, NodeMonitors};
     let (state, connection_id) = match &dist {
@@ -1732,9 +1730,7 @@ fn schedule_con_monitor_link_seq_cleanup(
 
 // Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup), OTP-29.1.1.
 fn con_monitor_link_seq_cleanup(sched: usize, mut cleanup: raw::CmlCleanup) {
-    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
-        return;
-    };
+    let scheduler = crate::erl_process::erts_scheduler();
     let cleanup_state = cleanup.state_mut();
     let mut reds = arinsal_erts_process::CONTEXT_REDS_SYS as isize;
     use ErtsConMonLnkSeqCleanupState::*;
@@ -1897,8 +1893,14 @@ fn info_dist_entry(to: &mut Vec<u8>, dep: &node_tables::DistEntry, visible: bool
     to.extend_from_slice(b"Name: ");
     to.extend(&sysname);
     to.push(b'\n');
+    // erts reads `dep->mld` with no lock; only the crash-dumping thread may here.
+    let mld = if crate::erl_crash_dump::erts_is_crash_dumping() {
+        dep.rw_crash_dumping().mld.clone()
+    } else {
+        dep.rlock().mld.clone()
+    };
     if !connected && cid == Term::NIL {
-        if dep.rlock().mld.is_some() {
+        if mld.is_some() {
             to.extend_from_slice(b"Error: Got links/monitors to not connected node:");
             to.extend(sysname);
             to.push(b'\n');
@@ -1909,7 +1911,6 @@ fn info_dist_entry(to: &mut Vec<u8>, dep: &node_tables::DistEntry, visible: bool
     to.extend(printf_t(cid, -1));
     to.push(b'\n');
     erts_print_node_info(to, dep.sysname);
-    let mld = dep.rlock().mld.clone();
     if let Some(mld) = mld {
         print_monitor_info(to, &mld);
         print_link_info(to, &mld);
@@ -1999,7 +2000,9 @@ pub(crate) fn distribution_info() -> Vec<u8> {
         return to;
     }
     let this_dep = node_tables::erts_this_dist_entry();
-    let table = node_tables::erts_dist_table_rlock();
+    // erts walks the lists with no lock. The crash-dumping thread has every other managed
+    // thread blocked; `system_info(dist)` runs with the system live and takes the read lock.
+    let table = node_tables::erts_dist_table_read(!crate::erl_crash_dump::erts_is_crash_dumping());
     table.walk(DeList::Visible, |dep| {
         info_dist_entry(&mut to, dep, true, true)
     });
@@ -3900,6 +3903,33 @@ pub(crate) extern "C" fn dist_ctrl_get_data_notification_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [handle] = crate::bif_table::bif_args::<1>(reg);
     get_data_notification(p, handle).word()
+}
+
+/// `print_suspended_on_de(to, to_arg, dep)`: the processes suspended on the entries of one
+/// list that are held by pointer, which are the FREE ones (`!is_internal_pid(curr->u.pid)`).
+// Port of erts/emulator/beam/dist.c (print_suspended_on_de), OTP-29.1.1.
+fn print_suspended_on_de(
+    to: &mut impl std::io::Write,
+    tables: &node_tables::DistTables,
+    list: node_tables::DeList,
+) {
+    tables.walk(list, |dep| {
+        for curr in dep.out_queue_blocked().suspended.iter() {
+            if let crate::erl_process::proc_list::ErtsProcListU::P(p) = &curr.u {
+                crate::r#break::print_process_info(to, p.ptr(), 0);
+            }
+        }
+    });
+}
+
+/// `erts_dist_print_procs_suspended_on_de(to, to_arg)`: hidden entries, then visible ones,
+/// walked with no dist lock: the caller (break.c process_info) blocks thread progress or
+/// crash dumps.
+// Port of erts/emulator/beam/dist.c (erts_dist_print_procs_suspended_on_de), OTP-29.1.1.
+pub(crate) fn erts_dist_print_procs_suspended_on_de(to: &mut impl std::io::Write) {
+    let tables = node_tables::erts_dist_table_read(false);
+    print_suspended_on_de(to, &tables, node_tables::DeList::Hidden);
+    print_suspended_on_de(to, &tables, node_tables::DeList::Visible);
 }
 
 #[cfg(test)]

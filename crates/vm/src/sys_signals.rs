@@ -224,3 +224,79 @@ pub(crate) fn erts_sys_main_thread() -> ! {
         std::thread::park();
     }
 }
+
+/// The crash dump companion descriptor of erl_sys_init.
+// Port of erts/emulator/sys/unix/sys.c (erl_sys_init: crashdump_companion_cube_fd),
+// OTP-29.1.1.
+pub(crate) fn erl_sys_init_crashdump_companion_cube() {
+    raw::open_crashdump_companion_cube();
+}
+
+/// `erts_sys_prepare_crash_dump(secs)` → `prepare_crash_dump`: set the dump alarm, close
+/// every viable socket through its driver's emergency close (epmd's above all), tell a heart
+/// port that a dump is coming, release the companion descriptor and apply
+/// `ERL_CRASH_DUMP_NICE`. True when a heart port was found.
+// Port of erts/emulator/sys/unix/sys.c (prepare_crash_dump, erts_sys_prepare_crash_dump) and
+// erts/emulator/beam/io.c (erts_get_heart_port), OTP-29.1.1.
+pub(crate) fn erts_sys_prepare_crash_dump(secs: i32) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// `ERTS_PREPARED_CRASH_DUMP`.
+    static PREPARED_CRASH_DUMP: AtomicBool = AtomicBool::new(false);
+    if PREPARED_CRASH_DUMP.swap(true, Ordering::Relaxed) {
+        // "We have already been called".
+        return false;
+    }
+
+    let heart_port = crate::drv::io::erts_get_heart_port();
+
+    // "Set alarm before we try to write to a port we don't want to hang on a port write with
+    // no alarm."
+    if secs >= 0 {
+        raw::alarm(secs as u32);
+    }
+
+    // "close all viable sockets via emergency close callbacks. Specifically we want to close
+    // epmd sockets."
+    crate::drv::io::erts_emergency_close_ports();
+
+    let has_heart = heart_port.is_some();
+    if let Some(id) = heart_port {
+        // "send to heart port, CMD = 8, i.e. prepare crash dump": erts_port_output of [8] with
+        // ERTS_PORT_SIG_FLG_FORCE_IMM_CALL and no caller.
+        crate::port::erts_port().id2port_sflgs(
+            id,
+            crate::drv::SFLGS_INVALID_DRIVER_LOOKUP,
+            |port| {
+                let _lock = port.lock().lock();
+                let mut buf = [8u8, 0];
+                port.output(&mut buf[..1], Term::NIL.tagged_word());
+            },
+        );
+    }
+
+    // "Make sure we have a fd for our crashdump file."
+    raw::close_crashdump_companion_cube();
+
+    if let Some(env) = crate::erl_osenv::get(b"ERL_CRASH_DUMP_NICE") {
+        let nice_val = crate::erl_init::c_scan::atoi(&String::from_utf8_lossy(&env)).min(39);
+        raw::nice(nice_val);
+    }
+    has_heart
+}
+
+/// `init_smp_sig_suspend()` of erl_sys_args.
+// Port of erts/emulator/sys/unix/sys.c (erl_sys_args, init_smp_sig_suspend), OTP-29.1.1.
+pub(crate) fn erl_sys_init_smp_sig_suspend() {
+    if let Err(err) = raw::init_smp_sig_suspend() {
+        arinsal_term::erts_exit(
+            arinsal_term::ExitMode::Abort,
+            &format!(
+                "Failed to create sig_suspend pipe: {} ({})\n",
+                err,
+                err.raw_os_error().unwrap_or(0)
+            ),
+        );
+    }
+}
+
+pub(crate) use raw::{sys_init_suspend_handler, sys_thr_resume, sys_thr_suspend};

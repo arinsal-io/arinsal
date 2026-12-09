@@ -1145,7 +1145,7 @@ fn connect_socket(handle: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
         sock_select(handle, &mut inner.inet, FD_CONNECT, true);
         inner.inet.state = INET_STATE_CONNECTING;
         if timeout != INFINITY {
-            handle.set_timer(i64::from(timeout));
+            crate::port::io::driver_set_timer(handle, u64::from(timeout));
         }
         // erts ignores the result: an open socket that is not connecting has no queued op,
         // so the queue is never full here (C leaves the reply id unset if it were).
@@ -1180,9 +1180,9 @@ fn accept_socket(handle: &Port, inner: &mut Inner, caller: Pid, data: &[u8]) -> 
             if let Some(mut old) = deq_async(&mut inner.inet) {
                 let mut omtd = None;
                 if old.tmo != Tmo::Value(INFINITY) {
-                    let time_left = handle.read_timer();
-                    handle.cancel_timer();
-                    let time_left = if time_left <= 0 { 1 } else { time_left };
+                    let time_left = crate::port::io::driver_read_timer(handle);
+                    crate::port::io::driver_cancel_timer(handle);
+                    let time_left = if time_left == 0 { 1 } else { time_left };
                     omtd = Some(add_multi_timer(
                         handle,
                         inner,
@@ -1236,7 +1236,7 @@ fn accept_socket(handle: &Port, inner: &mut Inner, caller: Pid, data: &[u8]) -> 
                 inner.inet.state = INET_STATE_ACCEPTING;
                 sock_select(handle, &mut inner.inet, FD_ACCEPT, true);
                 if timeout != INFINITY {
-                    handle.set_timer(i64::from(timeout));
+                    crate::port::io::driver_set_timer(handle, u64::from(timeout));
                 }
                 ok_bytes(&id.to_be_bytes())
             }
@@ -1280,7 +1280,7 @@ fn tcp_inet_process_exit(handle: &Port, inner: &mut Inner, monitor: u64) {
         }
     } else if state & INET_STATE_ACCEPTING == INET_STATE_ACCEPTING {
         deq_async(&mut inner.inet);
-        handle.cancel_timer();
+        crate::port::io::driver_cancel_timer(handle);
         sock_select(handle, &mut inner.inet, FD_ACCEPT, false);
         inner.inet.state = INET_STATE_LISTENING;
     }
@@ -2956,7 +2956,7 @@ fn tcp_inet_input(handle: &Port, inner: &mut Inner) -> i32 {
                 demonitor_op(handle, this_op);
             }
             // Possibly cancel a timer.
-            handle.cancel_timer();
+            crate::port::io::driver_cancel_timer(handle);
             match s {
                 Err(err) => async_error(handle, &mut inner.inet, err),
                 Ok(fd) => {
@@ -4088,7 +4088,7 @@ const SO_BINDTODEVICE: i32 = libc::SO_BINDTODEVICE;
 fn poll_connect(port: &Port, inner: &mut Inner) {
     sock_select(port, &mut inner.inet, FD_CONNECT, false);
     // Possibly cancel a timer.
-    port.cancel_timer();
+    crate::port::io::driver_cancel_timer(port);
     // `desc->inet.s`, INVALID_SOCKET (-1) once closed.
     let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
     let mut err = 0i32;
@@ -4279,14 +4279,14 @@ fn fire_multi_timers(port: &Port, inner: &mut Inner) {
             break;
         }
     }
-    port.set_timer(next_timeout);
+    crate::port::io::driver_set_timer(port, next_timeout as u64);
 }
 
 /// Every multi-timer goes, with the driver timer.
 // Port of erts/emulator/drivers/common/inet_drv.c:15692 (clean_multi_timers), OTP-29.1.1.
 fn clean_multi_timers(port: &Port, inner: &mut Inner) {
     if inner.mtd.as_ref().is_some_and(|mtd| !mtd.is_empty()) {
-        port.cancel_timer();
+        crate::port::io::driver_cancel_timer(port);
     }
     inner.mtd = None;
 }
@@ -4303,13 +4303,13 @@ fn remove_multi_timer(port: &Port, inner: &mut Inner, p: MultiTimerData) {
     };
     mtd.remove(at);
     if at == 0 {
-        port.cancel_timer();
+        crate::port::io::driver_cancel_timer(port);
         if let Some(head) = mtd.front() {
             let ntmo = head
                 .when
                 .saturating_sub(erl_drv_monotonic_time_msec())
                 .max(0);
-            port.set_timer(ntmo);
+            crate::port::io::driver_set_timer(port, ntmo as u64);
         }
     }
 }
@@ -4352,7 +4352,7 @@ fn add_multi_timer(
     let at = mtd.iter().position(|p| p.when >= when).unwrap_or(mtd.len());
     mtd.insert(at, timer);
     if at == 0 {
-        port.set_timer(i64::from(timeout));
+        crate::port::io::driver_set_timer(port, u64::from(timeout));
     }
     timer
 }

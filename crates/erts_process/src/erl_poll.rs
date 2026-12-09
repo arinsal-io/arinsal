@@ -23,7 +23,7 @@ use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// No poll events are enabled.
@@ -61,9 +61,52 @@ pub struct ErtsPollEvent {
     pub error: bool,
 }
 
-/// Poll state owned by the single ERTS-style poll thread.
+/// One kernel pollset (`struct erts_pollset`): the poll threads of `pollsetv[j]` and the
+/// schedulers (for the scheduler pollset) wait in it concurrently.
+// Port of erts/emulator/sys/common/erl_poll.c (struct erts_pollset, kernel poll with
+// ERTS_POLL_USE_CONCURRENT_UPDATE), OTP-29.1.1: the same fields in the same order, so
+// `erts_poll_info` reports the same `memory_size`.
+#[repr(C)]
 pub struct ErtsPollSet {
+    /// `ps->id`: the index in `pollsetv`, -1 for the scheduler pollset.
+    id: i32,
+    /// `ps->internal_fd_limit`: every internal descriptor is below it.
+    internal_fd_limit: i32,
+    /// `ps->no_of_user_fds`: descriptors added by `erts_poll_control`.
+    no_of_user_fds: AtomicIsize,
     control: PollControl,
+}
+
+const _: () = assert!(std::mem::size_of::<ErtsPollSet>() == 56);
+
+/// What `erts_poll_info` reports about one pollset.
+// Port of erts/emulator/sys/common/erl_poll.h (ErtsPollInfo), OTP-29.1.1.
+#[derive(Clone, Copy, Debug)]
+pub struct ErtsPollInfo {
+    /// `primary`: the polling mechanism.
+    pub primary: &'static str,
+    /// `kernel_poll`: the kernel poll mechanism, `None` for the fallback.
+    pub kernel_poll: Option<&'static str>,
+    /// `memory_size`: bytes held by the pollset.
+    pub memory_size: u64,
+    /// `poll_set_size`: user descriptors plus the wakeup pipe.
+    pub poll_set_size: u64,
+    /// `lazy_updates`.
+    pub lazy_updates: bool,
+    /// `pending_updates`.
+    pub pending_updates: u64,
+    /// `batch_updates`.
+    pub batch_updates: bool,
+    /// `concurrent_updates`.
+    pub concurrent_updates: bool,
+    /// `is_fallback`.
+    pub is_fallback: bool,
+    /// `max_fds`.
+    pub max_fds: u64,
+    /// `active_fds`, filled in by `erts_check_io_info`.
+    pub active_fds: u64,
+    /// `poll_threads`, filled in by `erts_check_io_info`.
+    pub poll_threads: u64,
 }
 
 /// Reusable event storage owned by the thread that calls `erts_poll_wait`.
@@ -99,13 +142,15 @@ pub struct PollThreadBuffers {
 }
 
 impl ErtsPollThread {
-    /// Create the poll thread record for a kernel pollset.
-    pub fn new(pollset: Arc<ErtsPollSet>, wait: PollWaitBuffer) -> Self {
+    /// Create the poll thread record for a kernel pollset, with its own result array
+    /// (`psiv[j].pollres`).
+    // Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io: psiv), OTP-29.1.1.
+    pub fn new(pollset: Arc<ErtsPollSet>) -> Self {
         Self {
             ps: PollSet::Kernel(pollset),
             tpd: raw::PsiTpd::new(),
             buffers: Mutex::new(Some(PollThreadBuffers {
-                wait,
+                wait: PollWaitBuffer::new(),
                 events: Vec::with_capacity(EVENT_CAPACITY),
             })),
         }
@@ -198,19 +243,30 @@ pub fn erts_poll_control_flbk(fd: RawFd, op: ErtsPollOp, events: u32, do_wake: &
     fallback::control(fd, op, events, do_wake)
 }
 
+/// The `struct erts_pollset` fields after `no_of_user_fds`.
+#[repr(C)]
 struct PollControl {
+    /// `ps->kp_fd`.
     #[cfg(target_os = "linux")]
     epoll: OwnedFd,
+    /// `ps->kp_fd`.
     #[cfg(target_os = "macos")]
     kqueue: OwnedFd,
-    wake_read: Option<OwnedFd>,
-    wake_write: Option<OwnedFd>,
+    /// `ps->oneshot`: every pollset except the scheduler pollset.
+    oneshot: bool,
+    /// `ps->do_wakeup`: only written under ERTS_POLL_USE_CONCURRENT_UPDATE.
+    do_wakeup: i32,
     /// `ps->timer_fd`: armed with the wait's timeout so `epoll_wait` blocks with -1 and the
     /// timeout keeps nanosecond accuracy (`ERTS_POLL_USE_TIMERFD`).
     #[cfg(target_os = "linux")]
     timer_fd: OwnedFd,
+    /// `ps->timeout_time`: only written under ERTS_POLL_USE_CONCURRENT_UPDATE.
+    timeout_time: i64,
     wakeup_state: AtomicI32,
-    oneshot: bool,
+    /// `ps->wake_fds[0]`.
+    wake_read: Option<OwnedFd>,
+    /// `ps->wake_fds[1]`.
+    wake_write: Option<OwnedFd>,
 }
 
 /// `ERTS_POLL_NO_TIMEOUT`: poll without waiting.
@@ -317,21 +373,53 @@ fn woke_up(wakeup_state: &AtomicI32) {
     }
 }
 
-/// Return the descriptor limit used to size `drv_ev_state`.
-// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_init), OTP-29.1.1.
+// Port of erts/emulator/sys/common/erl_poll.c (static int max_fds), OTP-29.1.1: set once by
+// `erts_poll_init`.
+static MAX_FDS: AtomicIsize = AtomicIsize::new(-1);
+
+/// The descriptor limit `erts_poll_init` read (`max_fds`); sizes `drv_ev_state`.
+// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_max_fds), OTP-29.1.1.
+#[inline]
 pub fn erts_poll_max_fds() -> usize {
-    // sysconf(_SC_OPEN_MAX) reports the soft limit on Unix. ERTS uses 24576
-    // when macOS reports an unlimited descriptor count.
-    rustix::process::getrlimit(rustix::process::Resource::Nofile)
-        .current
-        .and_then(|limit| usize::try_from(limit).ok())
-        .unwrap_or(24_576)
-        .max(1)
+    let max_fds = MAX_FDS.load(Ordering::Relaxed);
+    debug_assert!(max_fds > 0, "erts_poll_init has not run");
+    max_fds as usize
 }
 
-/// Initialize a poll set and its thread-owned result buffer.
+/// Initialize the poll implementation; returns `concurrent_updates`: whether several threads
+/// can wait in one pollset while others update it (epoll and kqueue can).
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_init), OTP-29.1.1.
-pub fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
+pub fn erts_poll_init() -> bool {
+    // sysconf(_SC_OPEN_MAX) reports the soft limit on Unix. ERTS uses 24576
+    // when macOS reports an unlimited descriptor count.
+    let max_fds = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .current
+        .and_then(|limit| isize::try_from(limit).ok())
+        .unwrap_or(24_576)
+        .max(1);
+    MAX_FDS.store(max_fds, Ordering::Relaxed);
+    // ERTS_POLL_USE_CONCURRENT_UPDATE holds for epoll and kqueue.
+    true
+}
+
+impl PollWaitBuffer {
+    /// The native result array of one poll thread (`pollres`).
+    pub fn new() -> Self {
+        Self {
+            events: Vec::with_capacity(EVENT_CAPACITY),
+        }
+    }
+}
+
+impl Default for PollWaitBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Create the kernel pollset `id` (`pollsetv[id]`, -1 for the scheduler pollset).
+// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_create_pollset), OTP-29.1.1.
+pub fn erts_poll_create_pollset(id: i32) -> io::Result<ErtsPollSet> {
     // erts_poll_create_pollset / create_wakeup_pipe: concurrent kernel pollsets
     // use a wakeup pipe only on the scheduler set.
     #[cfg(target_os = "linux")]
@@ -353,18 +441,31 @@ pub fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
         rustix::time::TimerfdClockId::Monotonic,
         rustix::time::TimerfdFlags::empty(),
     )?;
+    // `internal_fd_limit`: one above the highest of kp_fd, the wakeup pipe and the timer fd.
+    #[cfg(target_os = "linux")]
+    let mut internal_fd_limit = epoll.as_raw_fd().max(timer_fd.as_raw_fd()) + 1;
+    #[cfg(target_os = "macos")]
+    let mut internal_fd_limit = kqueue.as_raw_fd() + 1;
+    for wake in [&wake_read, &wake_write].into_iter().flatten() {
+        internal_fd_limit = internal_fd_limit.max(wake.as_raw_fd() + 1);
+    }
     let pollset = ErtsPollSet {
+        id,
+        internal_fd_limit,
+        no_of_user_fds: AtomicIsize::new(0),
         control: PollControl {
             #[cfg(target_os = "linux")]
             epoll,
             #[cfg(target_os = "macos")]
             kqueue,
-            wake_read,
-            wake_write,
+            oneshot: id != -1,
+            do_wakeup: 0,
             #[cfg(target_os = "linux")]
             timer_fd,
+            timeout_time: 0,
             wakeup_state: AtomicI32::new(wakeup_state),
-            oneshot: id != -1,
+            wake_read,
+            wake_write,
         },
     };
     if let Some(wake_read) = &pollset.control.wake_read {
@@ -382,12 +483,7 @@ pub fn erts_poll_init(id: i32) -> io::Result<(ErtsPollSet, PollWaitBuffer)> {
         ErtsPollOp::Add,
         ERTS_POLL_EV_IN,
     )?;
-    Ok((
-        pollset,
-        PollWaitBuffer {
-            events: Vec::with_capacity(EVENT_CAPACITY),
-        },
-    ))
+    Ok(pollset)
 }
 
 /// Apply `op` directly to the shared native poll set from the calling thread.
@@ -403,8 +499,23 @@ pub fn erts_poll_control(
     do_wake: &mut bool,
 ) -> u32 {
     // poll_control: the pollset's internal descriptors are never user descriptors.
-    if pollset.control.is_internal_fd(fd) {
+    let max_fds = MAX_FDS.load(Ordering::Relaxed);
+    // `internal_fd_limit` filters before the exact internal-descriptor checks.
+    if (fd < pollset.internal_fd_limit || fd as isize >= max_fds)
+        && (fd < 0 || fd as isize >= max_fds || pollset.control.is_internal_fd(fd))
+    {
         return ERTS_POLL_EV_NVAL;
+    }
+    // concurrent_update_pollset: ADD counts the descriptor and DEL uncounts it before the
+    // syscall; a failed ADD (and on epoll a failed MOD, which deletes) uncounts it again.
+    match op {
+        ErtsPollOp::Add => {
+            pollset.no_of_user_fds.fetch_add(1, Ordering::Relaxed);
+        }
+        ErtsPollOp::Del => {
+            pollset.no_of_user_fds.fetch_sub(1, Ordering::Relaxed);
+        }
+        ErtsPollOp::Mod => {}
     }
     let res = match erts_poll_control_inner(pollset, fd, op, events) {
         Ok(()) => {
@@ -414,7 +525,12 @@ pub fn erts_poll_control(
                 events
             }
         }
-        Err(_) => ERTS_POLL_EV_NVAL,
+        Err(_) => {
+            if op == ErtsPollOp::Add || (cfg!(target_os = "linux") && op == ErtsPollOp::Mod) {
+                pollset.no_of_user_fds.fetch_sub(1, Ordering::Relaxed);
+            }
+            ERTS_POLL_EV_NVAL
+        }
     };
     if *do_wake {
         let _ = pollset.control.wake_poller(false);
@@ -617,7 +733,11 @@ impl PollControl {
     fn is_internal_fd(&self, fd: RawFd) -> bool {
         let is = |owned: &Option<OwnedFd>| owned.as_ref().is_some_and(|o| o.as_raw_fd() == fd);
         #[cfg(target_os = "linux")]
-        if self.timer_fd.as_raw_fd() == fd {
+        if self.epoll.as_raw_fd() == fd || self.timer_fd.as_raw_fd() == fd {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.kqueue.as_raw_fd() == fd {
             return true;
         }
         is(&self.wake_read) || is(&self.wake_write)
@@ -747,7 +867,9 @@ mod wakeup_tests {
 
     #[test]
     fn scheduler_poll_coalesces_and_consumes_interrupts() {
-        let (pollset, mut wait) = erts_poll_init(-1).unwrap();
+        erts_poll_init();
+        let pollset = erts_poll_create_pollset(-1).unwrap();
+        let mut wait = PollWaitBuffer::new();
         let mut events = Vec::new();
         let read = pollset.control.wake_read.as_ref().unwrap();
         let mut bytes = [0u8; 4];
@@ -788,7 +910,9 @@ mod wakeup_tests {
     fn timed_wait_sleeps_on_the_timerfd() {
         // erts_get_monotonic_time reads the time_sup that erl_init sets up.
         arinsal_vm::nif_test_support::start_nif_test_scheduler();
-        let (pollset, mut wait) = erts_poll_init(-1).unwrap();
+        erts_poll_init();
+        let pollset = erts_poll_create_pollset(-1).unwrap();
+        let mut wait = PollWaitBuffer::new();
         let start = crate::raw::emulator::erts_get_monotonic_time();
         let timeout_time = start + 3_000_000;
         let mut res = pollset.control.check_fd_events(&mut wait, timeout_time);
@@ -827,10 +951,42 @@ pub fn erts_poll_wait_flbk(
     fallback::wait(tpd, timeout_time)
 }
 
-/// `erts_poll_info` `memory_size` of the nkp/poll fallback set.
-// Port of erts/emulator/sys/common/erl_poll.c (`erts_poll_info` / `erts_poll_info_flbk`), OTP-29.1.1.
-pub fn fallback_poll_memory_size() -> u64 {
-    fallback::memory_size()
+/// Describe a kernel pollset for `erlang:system_info(check_io)`.
+// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_info, concurrent-update kernel
+// poll), OTP-29.1.1.
+pub fn erts_poll_info(ps: &ErtsPollSet) -> ErtsPollInfo {
+    #[cfg(target_os = "linux")]
+    const KP: &str = "epoll";
+    #[cfg(target_os = "macos")]
+    const KP: &str = "kqueue";
+    ErtsPollInfo {
+        primary: KP,
+        kernel_poll: Some(KP),
+        memory_size: std::mem::size_of::<ErtsPollSet>() as u64,
+        // `no_of_user_fds` + 1 for the wakeup pipe.
+        poll_set_size: (ps.no_of_user_fds.load(Ordering::Relaxed) + 1) as u64,
+        lazy_updates: false,
+        pending_updates: 0,
+        batch_updates: false,
+        concurrent_updates: true,
+        is_fallback: false,
+        max_fds: erts_poll_max_fds() as u64,
+        active_fds: 0,
+        poll_threads: 0,
+    }
+}
+
+impl ErtsPollSet {
+    /// `ps->id`.
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+}
+
+/// Describe the nkp fallback pollset for `erlang:system_info(check_io)`.
+// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_info_flbk), OTP-29.1.1.
+pub fn erts_poll_info_flbk() -> ErtsPollInfo {
+    fallback::info()
 }
 
 /// The poll(2) fallback poll set (`ERTS_POLL_USE_FALLBACK`, nkp `erl_poll.c`).
@@ -1331,25 +1487,43 @@ mod fallback {
         }
     }
 
-    // Port of erts_poll_info in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.
-    pub(super) fn memory_size() -> u64 {
+    // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_info, nkp poll), OTP-29.1.1.
+    pub(super) fn info() -> super::ErtsPollInfo {
         let set = set();
         lock(set);
-        let size = {
+        let info = {
             let ps = ps(set);
             let mut size = std::mem::size_of::<ErtsPollSetFlbk>();
             size += ps.fds_status_len as usize * std::mem::size_of::<ErtsFdStatus>();
             size += ps.poll_fds_len as usize * std::mem::size_of::<libc::pollfd>();
+            let mut pending_updates = ps.update_requests.len as u64;
             let mut urqbp = ps.update_requests.next;
             while !urqbp.is_null() {
                 size += std::mem::size_of::<ErtsPollSetUpdateRequestsBlock>();
                 // SAFETY: extra blocks are allocated in enqueue and still linked.
-                urqbp = unsafe { (*urqbp).next };
+                unsafe {
+                    pending_updates += (*urqbp).len as u64;
+                    urqbp = (*urqbp).next;
+                }
             }
-            size
+            super::ErtsPollInfo {
+                primary: "poll",
+                kernel_poll: None,
+                memory_size: size as u64,
+                // `no_of_user_fds` + 1 for the wakeup pipe.
+                poll_set_size: (ps.no_of_user_fds.load(Ordering::Relaxed) + 1) as u64,
+                lazy_updates: true,
+                pending_updates,
+                batch_updates: false,
+                concurrent_updates: false,
+                is_fallback: true,
+                max_fds: super::erts_poll_max_fds() as u64,
+                active_fds: 0,
+                poll_threads: 0,
+            }
         };
         unlock(set);
-        size as u64
+        info
     }
 
     #[cfg(test)]
@@ -1389,8 +1563,9 @@ mod tests {
 
     #[test]
     fn fallback_memory_size_is_erts_poll_info() {
+        erts_poll_init();
         erts_poll_init_flbk();
-        let size = fallback_poll_memory_size();
+        let size = erts_poll_info_flbk().memory_size;
         let pollset = fallback::pollset_sizeof() as u64;
         let arrays =
             1024 * size_of::<raw::ErtsFdStatus>() as u64 + 1024 * size_of::<libc::pollfd>() as u64;

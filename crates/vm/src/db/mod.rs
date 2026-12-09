@@ -2530,6 +2530,30 @@ fn count_external_identities(term: Term, counts: &mut HashMap<(Atom, u32), usize
     }
 }
 
+/// `db_info_print(tb, vpdbip)`: the `=ets` header of one table, then `print_table`.
+// Port of erts/emulator/beam/erl_db.c (db_info_print), OTP-29.1.1.
+fn db_info_print(tb: &TableReadGuard<'_>, to: &mut impl std::io::Write, show: bool) {
+    use std::io::Write as _;
+    let mut out = b"=ets:".to_vec();
+    arinsal_arith::printf_term::erts_printf_t(&mut out, tb.owner(), -1);
+    // `"Slot: %bpu\n", (Uint) tb`: the table's address.
+    let _ = writeln!(
+        out,
+        "\nSlot: {}",
+        std::ptr::from_ref(tb.db_table()) as usize
+    );
+    tb.print_table(tb.common(), &mut out, show);
+    let _ = to.write_all(&out);
+}
+
+/// `db_info(to, to_arg, show)`: every live table, for the break handler and the crash dump.
+// Port of erts/emulator/beam/erl_db.c (db_info), OTP-29.1.1.
+pub(crate) fn db_info(to: &mut impl std::io::Write, show: bool) {
+    sched_tables::erts_db_foreach_table(|tb| {
+        tb.with_blocked_view(|tb| db_info_print(tb, to, show));
+    });
+}
+
 #[cfg(test)]
 mod stored_size_tests {
     use super::*;

@@ -101,6 +101,28 @@ impl GroupLeaderRequest {
         Self(header.cast())
     }
 
+    /// `(size_object(group_leader) + size_object(ref)) * sizeof(Eterm) +
+    /// sizeof(ErtsSigGroupLeader) - sizeof(Eterm)` of the signal at `header`.
+    ///
+    /// Contract: `header` is a queued group-leader signal, not taken out while the call runs.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_signal_size,
+    // ERTS_SIG_Q_OP_GROUP_LEADER), OTP-29.1.1.
+    pub fn signal_size(header: NonNull<u8>) -> usize {
+        // SAFETY: the contract; both terms are written before the signal is queued and stay
+        // unchanged while it is.
+        let (group_leader, reference) = unsafe {
+            let sgl = header.cast::<ErtsSigGroupLeader>().as_ptr();
+            ((*sgl).group_leader, (*sgl).reference)
+        };
+        let words = arinsal_term::size_object(group_leader) + arinsal_term::size_object(reference);
+        words * size_of::<Term>() + size_of::<ErtsSigGroupLeader>() - size_of::<Term>()
+    }
+
+    /// The signal header this request owns.
+    pub fn header(&self) -> NonNull<u8> {
+        self.0.cast()
+    }
+
     /// Claim ACTIVE and handle the copied terms while the signal owns their heap.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_group_leader).
     pub fn handle(&self, handle: impl FnOnce(Term, Term, Term)) {

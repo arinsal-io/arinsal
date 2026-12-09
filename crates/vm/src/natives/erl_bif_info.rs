@@ -466,23 +466,29 @@ fn system_version_jit_tag() -> &'static str {
     }
 }
 
+/// `erts_print_system_version(to, arg, c_p)`: the `system_version` line, shared by
+/// `erlang:system_info(system_version)` and the crash dump header.
+// Port of erts/emulator/beam/erl_bif_info.c:492 (erts_print_system_version), OTP-29.1.1.
+pub(crate) fn erts_print_system_version() -> String {
+    let [
+        [total, online, _],
+        [dirty_cpu, dirty_online, _],
+        [dirty_io, _, _],
+    ] = crate::erts_schedulers_state();
+    let async_threads = crate::drv::erts_async_max_threads();
+    format!(
+        "Erlang/OTP {} [erts-{}] [arinsal {}] [{}-bit] [smp:{total}:{online}] [ds:{dirty_cpu}:{dirty_online}:{dirty_io}] [async-threads:{async_threads}] [{jit}]\n",
+        env!("ARINSAL_OTP_RELEASE"),
+        env!("ARINSAL_ERTS_VERSION"),
+        crate::ARINSAL_VERSION,
+        std::mem::size_of::<usize>() * 8,
+        jit = system_version_jit_tag()
+    )
+}
+
 fn system_info_result(p: &mut crate::CP<'_>, key: &str) -> Term {
     if key == "system_version" {
-        // erl_bif_info.c:492 (erts_print_system_version).
-        let [
-            [total, online, _],
-            [dirty_cpu, dirty_online, _],
-            [dirty_io, _, _],
-        ] = crate::erts_schedulers_state();
-        let async_threads = crate::drv::erts_async_max_threads();
-        let version = format!(
-            "Erlang/OTP {} [erts-{}] [arinsal {}] [{}-bit] [smp:{total}:{online}] [ds:{dirty_cpu}:{dirty_online}:{dirty_io}] [async-threads:{async_threads}] [{jit}]\n",
-            env!("ARINSAL_OTP_RELEASE"),
-            env!("ARINSAL_ERTS_VERSION"),
-            crate::ARINSAL_VERSION,
-            std::mem::size_of::<usize>() * 8,
-            jit = system_version_jit_tag()
-        );
+        let version = erts_print_system_version();
         return string(&mut HeapReservation::new(p.heap_mut(), 0), &version);
     }
     // Port of HAllocX/erts_heap_alloc: BIF heap allocation moves to a heap fragment if the

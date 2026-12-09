@@ -6,7 +6,12 @@ impl Port {
     /// `prt->common.u.alive.reg->name`, read with the port lock held.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.u.alive.reg), OTP-29.1.1.
     pub(crate) fn registered_atom(&self) -> Option<arinsal_term::Atom> {
-        debug_assert!(self.lock().is_locked());
+        // print_port_info reads it unlocked while every managed thread is blocked.
+        debug_assert!(
+            self.lock().is_locked()
+                || crate::erl_crash_dump::erts_is_crash_dumping()
+                || arinsal_thr_progress::erts_thr_progress_is_blocking()
+        );
         // SAFETY: the port lock excludes both a change to the entry and its freeing.
         unsafe {
             crate::register::raw::registered_atom(

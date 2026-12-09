@@ -1050,7 +1050,11 @@ fn erts_open_driver(
     // `async_open_port` is set and the opener's save pointer is at the end of its queue. No
     // port task runs in between, so the init-ack reply is never queued behind the save pointer.
     drv_port.serialized(|| {
+        // erl_bif_port.c (open_port): the opener is virtually scheduled out around
+        // erts_open_driver.
+        crate::trace::trace_virtual_sched(p, arinsal_term::atoms::OUT);
         let Some(port_id) = erts_port().insert(handle.clone()) else {
+            crate::trace::trace_virtual_sched(p, arinsal_term::atoms::IN);
             crate::ddll::port_closed(&driver);
             return Term::atom(arinsal_term::atoms::SYSTEM_LIMIT);
         };
@@ -1087,6 +1091,7 @@ fn erts_open_driver(
                 crate::ddll::port_closed(&driver);
                 release_port_name(&handle);
                 kill_port(&handle);
+                crate::trace::trace_virtual_sched(p, arinsal_term::atoms::IN);
                 // Port of erts/emulator/beam/erl_bif_port.c:69-89 (open_port error atoms).
                 return match error {
                     crate::drv::StartError::General => Term::atom(arinsal_term::atoms::EINVAL),
@@ -1109,6 +1114,7 @@ fn erts_open_driver(
                 &[caller],
             );
         }
+        crate::trace::trace_virtual_sched(p, arinsal_term::atoms::IN);
         let init_ack = driver.flags() & ERL_DRV_FLAG_USE_INIT_ACK != 0;
         let reference = init_ack.then(|| {
             // Port of erts/emulator/beam/erl_bif_port.c:107 (erts_internal_open_port_2,
@@ -1123,6 +1129,8 @@ fn erts_open_driver(
             // erts_msgq_set_save_end): the opener now must receive the `{Ref, Result}`.
             set_save_end(p);
         }
+        // erl_bif_port.c (erts_internal_open_port_2): `trace_proc(BIF_P, ..., am_link, port)`.
+        crate::trace::trace_proc(p.process(), arinsal_term::atoms::LINK, &[port_id]);
         if let Some(reference) = reference {
             // Port of erts/emulator/beam/erl_bif_port.c:102: the opener gets a
             // reference and the port, or the error, in `{Ref, Result}` from `erl_drv_init_ack`.
@@ -1203,14 +1211,23 @@ fn notify_links_monitors(
         crate::process::erts_proc_sig_send_link_exit(None, id, link, reason, Term::NIL);
     }
     // Port of io.c (monitor_port_exit): origin halves are demonitor signals; target halves
-    // are DOWNs. The tree's drain follows erts' postorder foreach-delete traversal.
-    for origin in origins {
-        let target = Pid::from_internal(origin.view().other());
-        let _ = crate::erts_proc_sig_send_from(id, target, crate::Signal::DemonitorOrigin(origin));
+    // are DOWNs. The tree's drain follows erts' postorder foreach-delete traversal. Both walks
+    // run under DRV_MONITOR_LOCK_PDL.
+    let mut origins = origins.peekable();
+    let mut targets = targets.peekable();
+    if origins.peek().is_none() && targets.peek().is_none() {
+        return;
     }
-    for target in targets {
-        crate::process::erts_proc_sig_send_monitor_down(None, id, target, reason);
-    }
+    handle.with_drv_monitor_pdl(|| {
+        for origin in origins {
+            let target = Pid::from_internal(origin.view().other());
+            let _ =
+                crate::erts_proc_sig_send_from(id, target, crate::Signal::DemonitorOrigin(origin));
+        }
+        for target in targets {
+            crate::process::erts_proc_sig_send_monitor_down(None, id, target, reason);
+        }
+    });
 }
 
 // Port of erts/emulator/beam/io.c:1247-1254 (send_badsig), OTP-29.1.1.
@@ -1832,7 +1849,7 @@ pub(crate) fn erts_deliver_port_exit(
     drv.set_busy_port(false);
     // io.c:3894: detach all three containers before sending exit signals.
     let links = handle.links.with(handle, |links| links.drain());
-    let monitors = handle.monitors.with(handle, |monitors| monitors.drain());
+    let monitors = handle.with_drv_monitors(|monitors| monitors.drain());
     let lt_monitors = handle.lt_monitors.with(handle, |monitors| monitors.drain());
     release_port_name(handle);
     // io.c:3910-3920: a distribution port takes its connection down before its links fire.
@@ -1929,7 +1946,11 @@ fn set_port_connected(handle: &Port, bang: bool, from: Pid, to: Option<Pid>) -> 
                 .is_ok()
         });
         if inserted {
-            if crate::erts_proc_sig_send_from(id, to, crate::Signal::PortLink(id)).is_err() {
+            let olnk = crate::proc_create::ProcessMonitorData::link_signal(
+                crate::proc_create::port_link(id),
+            );
+            // A rejected half is released with the port's.
+            if crate::erts_proc_sig_send_link(None, id, to, olnk).is_err() {
                 handle.links.with(handle, |links| links.remove(to.into()));
                 return false;
             }
@@ -1953,35 +1974,6 @@ fn set_port_connected(handle: &Port, bang: bool, from: Pid, to: Option<Pid>) -> 
     }
     connected_message(handle, from, bang);
     true
-}
-
-/// The port link of an exiting process: the port, unless it is already exiting or closing,
-/// gets one exit signal.
-///
-/// Port of erts/emulator/beam/erl_process.c:14068 (erts_proc_exit_handle_link), ERTS_LNK_TYPE_PORT
-/// case, OTP-29.1.1.
-pub(crate) fn owner_exit(owner: Pid, reason: Term, port: Term) {
-    // erts_port_exit(NULL, FORCE_SCHED | BROKEN_LINK, prt, c_p->common.id, reason, NULL);
-    // `normal` is dropped there unless the process is the port's connected process
-    // (erts_deliver_port_exit with `drop_normal`).
-    erts_port().lookup(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-        drv_sig::exit_for_process_termination(handle, owner, reason);
-    });
-}
-
-/// A process that a driver port monitors exited: the port runs its `process_exit` callback and
-/// drops its origin half.
-// Port of erts/emulator/beam/io.c:7143 (erts_fire_port_monitor), OTP-29.1.1.
-pub(crate) fn fire_port_monitor(c_p: &crate::Process, port: Term, monitor: Term) {
-    // erl_process.c (erts_proc_exit_handle_monitor) drops MAIN before locking the port.
-    c_p.erts_proc_unlock_main();
-    erts_port().id2port_sflgs(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-        let words = monitor
-            .local_ref_numbers()
-            .expect("driver monitor reference");
-        handle.process_exit(crate::unique::ordinary_ref_key(words));
-    });
-    c_p.erts_proc_lock_main();
 }
 
 /// The opener's half of its link to a port it just created: the opening process is the caller,
@@ -2410,6 +2402,214 @@ fn bld_port_info_uint<H: HeapAlloc + ?Sized>(
             *words += 2;
         }
         Term::NIL
+    }
+}
+
+/// Whether port fields may be read without the port lock: the crash dump and the
+/// `system_info(procs)` report read them while every managed thread is blocked.
+fn erts_port_info_blocked() -> bool {
+    crate::erl_crash_dump::erts_is_crash_dumping()
+        || arinsal_thr_progress::erts_thr_progress_is_blocking()
+}
+
+/// `dump_port_state(to, arg, state)`.
+// Port of erts/emulator/beam/io.c (dump_port_state), OTP-29.1.1.
+fn dump_port_state(to: &mut impl std::io::Write, state: u32) {
+    use crate::drv::*;
+    let _ = to.write_all(b"State:");
+    let mut unknown = false;
+    let mut delim = ' ';
+    let mut rest = state;
+    while rest != 0 {
+        let chk = rest.isolate_lowest_one();
+        rest &= !chk;
+        let s = match chk {
+            SFLG_CONNECTED => "CONNECTED",
+            SFLG_EXITING => "EXITING",
+            SFLG_DISTRIBUTION => "DISTR",
+            SFLG_BINARY_IO => "BINARY_IO",
+            SFLG_SOFT_EOF => "SOFT_EOF",
+            SFLG_CLOSING => "CLOSING",
+            SFLG_SEND_CLOSED => "SEND_CLOSED",
+            SFLG_LINEBUF_IO => "LINEBUF_IO",
+            SFLG_FREE => "FREE",
+            SFLG_INITIALIZING => "INITIALIZING",
+            SFLG_PORT_SPECIFIC_LOCK => "PORT_LOCK",
+            SFLG_INVALID => "INVALID",
+            SFLG_HALT => "HALT",
+            _ => {
+                unknown = true;
+                continue;
+            }
+        };
+        let _ = write!(to, "{delim}{s}");
+        delim = '|';
+    }
+    if unknown || state == 0 {
+        let _ = writeln!(to, "{delim}0x{state:x}");
+    } else {
+        let _ = to.write_all(b"\n");
+    }
+}
+
+/// `dump_port_task_flags(to, arg, p)`.
+// Port of erts/emulator/beam/io.c (dump_port_task_flags), OTP-29.1.1.
+fn dump_port_task_flags(to: &mut impl std::io::Write, p: &Port) {
+    use crate::drv::port_task::*;
+    let mut flags = p.sched_flags();
+    if flags == 0 {
+        return;
+    }
+    let _ = to.write_all(b"Task Flags:");
+    let mut unknown = 0;
+    let mut delim = ' ';
+    while flags != 0 {
+        let chk = flags.isolate_lowest_one();
+        flags &= !chk;
+        let s = match chk {
+            PTS_FLG_IN_RUNQ => "IN_RUNQ",
+            PTS_FLG_EXEC => "EXEC",
+            PTS_FLG_HAVE_TASKS => "HAVE_TASKS",
+            PTS_FLG_EXIT => "EXIT",
+            PTS_FLG_BUSY_PORT => "BUSY_PORT",
+            PTS_FLG_BUSY_PORT_Q => "BUSY_Q",
+            PTS_FLG_CHK_UNSET_BUSY_PORT_Q => "CHK_UNSET_BUSY_Q",
+            PTS_FLG_HAVE_BUSY_TASKS => "BUSY_TASKS",
+            PTS_FLG_HAVE_NS_TASKS => "NS_TASKS",
+            PTS_FLG_PARALLELISM => "PARALLELISM",
+            PTS_FLG_FORCE_SCHED => "FORCE_SCHED",
+            PTS_FLG_EXITING => "EXITING",
+            PTS_FLG_EXEC_IMM => "EXEC_IMM",
+            _ => {
+                unknown |= chk;
+                continue;
+            }
+        };
+        let _ = write!(to, "{delim}{s}");
+        delim = '|';
+    }
+    if unknown != 0 {
+        let _ = writeln!(to, "{delim}UNKNOWN(0x{unknown:x})");
+    } else {
+        let _ = to.write_all(b"\n");
+    }
+}
+
+/// `print_port_info(p, to, arg)`: the `=port` section of a live port.
+// Port of erts/emulator/beam/io.c (print_port_info), OTP-29.1.1.
+pub(crate) fn print_port_info(p: &Port, to: &mut impl std::io::Write) {
+    use crate::monitor_link::node_type::MONITOR_RESOURCE;
+    let print = |to: &mut dyn std::io::Write, term: Term| {
+        let _ = to.write_all(&crate::natives::sys::printf_t(term, -1));
+    };
+    let state = p.port_state();
+    if state & crate::drv::SFLGS_DEAD != 0 {
+        return;
+    }
+    let locked = p.lock().is_locked() || erts_port_info_blocked();
+
+    let _ = to.write_all(b"=port:");
+    print(to, p.id());
+    let _ = to.write_all(b"\n");
+    dump_port_state(to, state);
+    dump_port_task_flags(to, p);
+    let _ = writeln!(to, "Slot: {}", internal_port_index(p.id()));
+    if state & crate::drv::SFLG_CONNECTED != 0 {
+        let _ = to.write_all(b"Connected: ");
+        print(to, p.owner_pid().into());
+        let _ = to.write_all(b"\n");
+    }
+
+    p.links.with_lc(locked, |links| {
+        if !links.is_empty() {
+            let _ = to.write_all(b"Links: ");
+            for link in links.iter() {
+                // prt_one_lnk
+                print(to, link.other());
+            }
+            let _ = to.write_all(b"\n");
+        }
+    });
+    let have_monitors = p.monitors.with_lc(locked, |m| !m.is_empty())
+        || p.lt_monitors.with_lc(locked, |m| !m.is_empty());
+    if have_monitors {
+        let _ = to.write_all(b"Monitors: ");
+        // prt_one_monitor
+        let prt_one_monitor = |to: &mut dyn std::io::Write,
+                               mon: arinsal_term::monitor_link::MonitorRef<
+            '_,
+            MonitorInfo,
+            OriginMonitor,
+        >| {
+            if mon.kind() == MONITOR_RESOURCE && mon.is_target() {
+                let _ = write!(to, "({:#018x},", mon.resource().as_ptr() as usize);
+            } else {
+                let _ = to.write_all(b"(");
+                print(to, mon.other());
+                let _ = to.write_all(b",");
+            }
+            print(to, mon.reference_term());
+            let _ = to.write_all(b")");
+        };
+        p.monitors.with_lc(locked, |monitors| {
+            for mon in monitors.iter() {
+                prt_one_monitor(to, mon);
+            }
+        });
+        p.lt_monitors.with_lc(locked, |monitors| {
+            for mon in monitors.iter() {
+                prt_one_monitor(to, mon);
+            }
+        });
+        let _ = to.write_all(b"\n");
+    }
+    p.suspended_blocked(|suspended| {
+        if !suspended.is_empty() {
+            let _ = to.write_all(b"Suspended: ");
+            // erts_proclist_dump
+            for plp in suspended.iter() {
+                match &plp.u {
+                    crate::erl_process::proc_list::ErtsProcListU::Pid(pid) => {
+                        print(to, Pid::from_data(*pid).into());
+                    }
+                    crate::erl_process::proc_list::ErtsProcListU::P(q) => {
+                        let q = crate::erl_process::ProcPtr::from_ptr(q.as_ptr().cast())
+                            .expect("a suspended process");
+                        print(to, q.process().pid().into());
+                    }
+                }
+            }
+            let _ = to.write_all(b"\n");
+        }
+    });
+
+    if let Some(name) = p.registered_atom() {
+        let _ = to.write_all(b"Registered as: ");
+        print(to, Term::atom(name));
+        let _ = to.write_all(b"\n");
+    }
+
+    let drv = p.drv_ptr();
+    let kind = if drv == crate::drv::io::fd_driver() {
+        "Port is UNIX fd not opened by emulator"
+    } else if drv == crate::drv::io::spawn_driver() {
+        "Port controls external process"
+    } else if drv == crate::drv::io::forker_driver() {
+        "Port controls forker process"
+    } else {
+        "Port controls linked-in driver"
+    };
+    let _ = write!(to, "{kind}: ");
+    let _ = to.write_all(p.command_name());
+    let _ = to.write_all(b"\n");
+    let _ = writeln!(to, "Input: {}", p.bytes_in());
+    let _ = writeln!(to, "Output: {}", p.bytes_out());
+    let _ = writeln!(to, "Queue: {}", p.ioq_size());
+    let port_data = p.data.read();
+    if port_data != Term::atom(arinsal_term::atoms::UNDEFINED) {
+        let _ = to.write_all(b"Port Data: ");
+        print(to, port_data);
+        let _ = to.write_all(b"\n");
     }
 }
 

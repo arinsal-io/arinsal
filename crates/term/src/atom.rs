@@ -432,6 +432,19 @@ impl AtomTable {
         }
     }
 
+    /// `atom_info(to, to_arg)`: the atom table's `index_info`, under the read lock unless
+    /// crash dumping.
+    // Port of erts/emulator/beam/atom.c (atom_info), OTP-29.1.1.
+    pub fn atom_info(&self, to: &mut impl std::io::Write) {
+        if arinsal_thr_progress::erl_init::erts_is_crash_dumping() {
+            self.index
+                .print_index_info(self.index.hash_crash_dumping(), to);
+        } else {
+            let guard = self.index.read();
+            self.index.print_index_info(guard.hash(), to);
+        }
+    }
+
     /// Port of erts/emulator/beam/hash.c:45 (`hash_get_info`), OTP-29.1.1.
     pub fn hash_info(&self) -> HashInfo {
         let guard = self.index.read();
@@ -460,9 +473,15 @@ impl AtomTable {
     // Port of erts/emulator/beam/atom.c:368 (atom_table_sz), index.c:46 (index_table_sz),
     // and hash.c:101 (hash_table_sz), OTP-29.1.1.
     pub fn table_sz(&self) -> u64 {
-        let guard = self.index.read();
+        // atom_table_sz: `int lock = !ERTS_IS_CRASH_DUMPING;`.
+        let guard =
+            (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(|| self.index.read());
+        let hash = match &guard {
+            Some(guard) => guard.hash(),
+            None => self.index.hash_crash_dumping(),
+        };
         let slots = self.index.info().0 as usize;
-        let buckets = guard.hash().bucket_bytes();
+        let buckets = hash.bucket_bytes();
         let name_len = self.index.name().len() + 1;
         // `sizeof(IndexTable) - sizeof(Hash) + sizeof(Hash) == sizeof(IndexTable)`.
         (std::mem::size_of_val(&self.index)
@@ -474,7 +493,8 @@ impl AtomTable {
     /// Reserved and used bytes of atom text (`atom_space` in `atom.c`).
     // Port of erts/emulator/beam/atom.c:436 (erts_atom_get_text_space_sizes), OTP-29.1.1.
     pub fn text_space_sizes(&self) -> (u64, u64) {
-        let _guard = self.index.read();
+        let _guard =
+            (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(|| self.index.read());
         let space = self.index.fun().atom_space.load(Ordering::Relaxed);
         (space, space)
     }
@@ -486,7 +506,8 @@ impl AtomTable {
 
     /// Number of atoms currently interned. Port of atom.c:340 (atom_table_size).
     pub fn len(&self) -> usize {
-        let _guard = self.index.read();
+        let _guard =
+            (!arinsal_thr_progress::erl_init::erts_is_crash_dumping()).then(|| self.index.read());
         self.index.num_entries() as usize
     }
 

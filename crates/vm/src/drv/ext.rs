@@ -155,6 +155,12 @@ impl Port {
 
     /// The lock checker's view of `drvport2ioq`'s assertion.
     fn ioq_locked(&self) -> bool {
+        // print_port_info reads `erts_ioq_size(&p->ioq)` while every managed thread is blocked.
+        if crate::erl_crash_dump::erts_is_crash_dumping()
+            || arinsal_thr_progress::erts_thr_progress_is_blocking()
+        {
+            return true;
+        }
         let pdl = self.port_data_lock();
         if pdl.is_null() {
             self.lock().is_locked()
@@ -181,6 +187,41 @@ impl Port {
     /// Bytes in the driver queue (`erts_port_ioq_size`), for `port_info(queue_size)`.
     pub fn queue_size(&self) -> usize {
         self.queue_len()
+    }
+
+    /// Run `f` between `DRV_MONITOR_LOCK_PDL` and `DRV_MONITOR_UNLOCK_PDL`: with the port data
+    /// lock held when the port has one.
+    // Port of erts/emulator/beam/io.c (driver_monitor_lock_pdl, driver_monitor_unlock_pdl),
+    // OTP-29.1.1.
+    pub(crate) fn with_drv_monitor_pdl<R>(&self, f: impl FnOnce() -> R) -> R {
+        let pdl = self.port_data_lock();
+        if pdl.is_null() {
+            return f();
+        }
+        threads::pdl_lock(pdl);
+        let result = f();
+        threads::pdl_unlock(pdl);
+        result
+    }
+
+    /// Run `f` on `ERTS_P_MONITORS(prt)` between `DRV_MONITOR_LOCK_PDL` and
+    /// `DRV_MONITOR_UNLOCK_PDL`: the port data lock when the port has one (a driver thread
+    /// holds only that), else the port lock, which the caller holds.
+    // Port of erts/emulator/beam/io.c:6683-6703 (driver_monitor_lock_pdl,
+    // driver_monitor_unlock_pdl) and erl_port.h (erts_thr_drvport2port with lock_pdl),
+    // OTP-29.1.1.
+    pub(crate) fn with_drv_monitors<R>(
+        &self,
+        f: impl FnOnce(&mut crate::proc_create::MonitorTree) -> R,
+    ) -> R {
+        self.with_drv_monitor_pdl(|| {
+            let pdl = self.port_data_lock();
+            if pdl.is_null() {
+                self.monitors.with(self, f)
+            } else {
+                self.monitors.with_lc(threads::pdl_is_locked(pdl), f)
+            }
+        })
     }
 
     /// Port of io.c:6711 (driver_pdl_create): the port's data lock, `None` when it has one.
@@ -374,22 +415,17 @@ impl Port {
         }
     }
 
-    /// Port of io.c:7143 (erts_fire_port_monitor): the process behind `monitor`
-    /// exited. Nothing runs when the origin half has already left `ERTS_P_MONITORS`
-    /// (`erts_monitor_is_in_table`); else the `process_exit` callback runs, and the
-    /// origin half is removed after it.
-    pub fn process_exit(&self, monitor: u64) {
-        if !self.live() || crate::port::io::monitored_process(self, monitor).is_none() {
-            return;
-        }
-        let Some(callback) = self.driver.callbacks.process_exit else {
-            return;
-        };
+    /// `(*prt->drv_ptr->process_exit)(prt->drv_data, &drv_monitor)`: the driver of a port
+    /// with a monitor has the callback (`driver_monitor_process` checked it).
+    // Port of erts/emulator/beam/io.c:7143 (erts_fire_port_monitor), OTP-29.1.1.
+    pub(crate) fn process_exit(&self, monitor: u64) {
+        let callback = self
+            .driver
+            .callbacks
+            .process_exit
+            .expect("a monitoring driver has process_exit");
         let mut drv_monitor = ErlDrvMonitor::new(monitor);
         callback(self.data(), &mut drv_monitor);
-        // remove monitor *after* callback
-        crate::port::io::remove_monitor(self, monitor);
-        self.driver_callback_epilogue();
     }
 
     /// Port of erl_port_task.c:772 (erl_drv_busy_msgq_limits). `low` and `high`

@@ -1542,7 +1542,9 @@ fn link_opt(p: &mut crate::CP<'_>, other: Term, opts: Term) -> Term {
                 let c_p = p.proc_ptr();
                 let rlnk = crate::proc_create::process_link(me, false);
                 let node = crate::proc_create::ProcessMonitorData::link_signal(rlnk);
-                if let Err(node) = crate::erts_proc_sig_send_link(c_p.process(), pid, node) {
+                if let Err(node) =
+                    crate::erts_proc_sig_send_link(Some(c_p.process()), me.into(), pid, node)
+                {
                     // erts_proc_sig_send_link_exit(NULL, other, rlnk, am_noproc, NIL).
                     let link =
                         crate::monitor_link::Link::from_signal_header(node.into_raw().cast());

@@ -62,6 +62,7 @@ pub(crate) mod proc_list;
 pub mod raw;
 pub(crate) mod run_queue;
 pub(crate) mod sched_data_key;
+pub(crate) mod sched_info;
 pub(crate) mod sig_queue;
 use arinsal_drv::thr_queue;
 pub(crate) use arinsal_thr_progress as thr_progress;
@@ -113,7 +114,7 @@ pub use thr_progress::{
     outstanding_blocking_code_barriers,
 };
 use timer::BifTimerYieldCursor;
-pub use timer::{BifTimerYieldState, PortTimerReceiver, TimeoutPos};
+pub use timer::{BifTimerYieldState, TimeoutPos};
 
 use crate::Process;
 use arinsal_alloc::ethread::{ETHR_THR_NAME_MAX, ErtsTid, EthrThrOpts, ethr_thr_create};
@@ -358,7 +359,10 @@ pub mod debug_wait_flags {
 }
 
 const QUEUED: u8 = 0;
-/// `ERTS_PTMR_TIMEDOUT`: the receive timer fired; the receiver takes the timeout branch.
+/// `ERTS_PTMR_NONE`: `common.timer` of a process or port without a timer.
+// Port of erts/emulator/beam/erl_hl_timer.h (ERTS_PTMR_NONE, ERTS_PTMR_TIMEDOUT), OTP-29.1.1.
+pub(crate) const PTMR_NONE: u64 = 0;
+/// `ERTS_PTMR_TIMEDOUT`: the timer fired; its owner has not taken the timeout yet.
 pub(crate) const PTMR_TIMEDOUT: u64 = 1;
 const RUNNING: u8 = 1;
 const WAITING: u8 = 2;
@@ -1097,11 +1101,6 @@ pub enum Signal {
     DistDemonitor(arinsal_term::Term),
     /// Demonitor request carrying its origin half, as erts queues the `ErtsMonitor` node.
     DemonitorOrigin(crate::proc_create::ProcessMonitor),
-    /// A port links the receiver: the receiver inserts its half of the link, keyed by the port
-    /// id (`prt->common.id`). A port has no pid to send `Link` from.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_LINK with a port origin),
-    // OTP-29.1.1.
-    PortLink(arinsal_term::Term),
     /// Ask a process to copy terms from a retiring literal area.
     /// Boxed: the request is rare and would otherwise widen every queued event.
     LiteralAreaCopy(Box<LiteralAreaCopyRequest>),
@@ -1214,7 +1213,6 @@ impl Signal {
         use arinsal_term::message::sigtag::*;
         match self {
             Self::Link => (OP_LINK, TYPE_LNK_PROC),
-            Self::PortLink(_) => (OP_LINK, TYPE_LNK_PORT),
             Self::DistLink(_) => (OP_LINK, TYPE_LNK_DIST_PROC),
             Self::TraceChangeState(_) => (OP_TRACE_CHANGE_STATE, TYPE_ADJUST_TRACE_INFO),
             Self::Unlink { from, .. } => (
@@ -2266,6 +2264,36 @@ static ERTS_PROC: OnceLock<ErtsPTab> = OnceLock::new();
 #[inline(always)]
 pub(crate) fn erts_proc() -> &'static ErtsPTab {
     ERTS_PROC.get().expect("erts_init_process has run")
+}
+
+/// `erts_ptab_initialized(&erts_proc)`.
+// Port of erts/emulator/beam/erl_ptab.h (erts_ptab_initialized), OTP-29.1.1.
+pub(crate) fn erts_proc_ptab_initialized() -> bool {
+    ERTS_PROC.get().is_some()
+}
+
+/// `for (i = 0; i < erts_ptab_max(&erts_proc); i++) erts_pix2proc(i)`: every occupied slot.
+// Port of erts/emulator/beam/break.c (process_info: the erts_pix2proc loop), OTP-29.1.1.
+pub(crate) fn erts_pix2proc_foreach(f: impl FnMut(&ProcRef)) {
+    let table = erts_proc();
+    table.with_slot_range(0, table.ids.process_slot_count(), f);
+}
+
+/// Every process a debug walk of the whole system visits: the process table's elements, then
+/// the exiting (`FREE`) processes that have left it and still sit in a run queue. The caller
+/// blocks thread progress.
+// Port of erts/emulator/beam/erl_node_tables.c (setup_reference_table: "Insert all
+// processes") and erl_process.c (erts_debug_free_process_foreach), OTP-29.1.1.
+pub(crate) fn erts_debug_process_foreach(mut f: impl FnMut(&Process)) {
+    erts_pix2proc_foreach(|process| f(process));
+    for rq in normal_run_queues() {
+        rq.procs.foreach_blocked(|p| {
+            // A proxy never has FREE.
+            if p.proc_state().load(Ordering::Relaxed) & psflg::FREE != 0 {
+                f(&p);
+            }
+        });
+    }
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_init_process), OTP-29.1.1.
@@ -4216,7 +4244,7 @@ fn begin_halt(code: i32, timeout: Option<(u64, TimerCallback)>) {
     }
     // erts_halt: erts_start_timer_callback(tmo, erts_halt_flush_timeout_callback, NULL).
     if let Some((ms, callback)) = timeout {
-        start_timer_callback_global(ms, callback, 0);
+        timer::erts_start_timer_callback(ms, callback, 0);
     }
     notify_reap_ports_relb();
     for kind in [DirtyKind::Cpu, DirtyKind::Io] {
@@ -5795,28 +5823,6 @@ impl ProcRef {
     }
 }
 
-/// The receiver swapped its receive timer `tmr` out of `c_p->common.timer`; its reference
-/// goes with the timer to the owner, the scheduler in `roflgs & ERTS_TMR_ROFLG_SID_MASK`.
-// Port of erts/emulator/beam/erl_hl_timer.c:1778 (continue_cancel_ptimer), OTP-29.1.1:
-// the owner cleans the timer up at once (cleanup_sched_local_canceled_timer); any other
-// thread queues it on the owner's canceled-timer queue (queue_canceled_timer).
-fn continue_cancel_ptimer(esdp: &ErtsSchedulerData, tmr: u64) {
-    let timer = TimerPtr::from_word(tmr);
-    if timer.is_paused() {
-        timer.paused_proc_timer_dec_refc();
-        return;
-    }
-    let sid = timer.sid();
-    if esdp.worker == Some(sid - 1) {
-        let service = esdp
-            .timer_service()
-            .expect("the current scheduler owns a timer service");
-        service.cleanup_canceled(esdp, timer);
-    } else {
-        queue_canceled_timer(esdp, sid, timer);
-    }
-}
-
 /// The scheduler's monotonic time for this pass.
 ///
 /// Port of erts/emulator/beam/erl_process.c (schedule: check_activities_to_run) and
@@ -5863,66 +5869,6 @@ fn bump_timers(esdp: &ErtsSchedulerData, now: u64) {
 
 fn poll_timers(esdp: &ErtsSchedulerData, force: bool) {
     poll_timers_with(esdp, force, &mut || {});
-}
-
-/// `erts_start_timer_callback(tmo, callback, arg)`: a callback timer on the calling
-/// scheduler's wheel, or scheduler 1's when the caller is no normal scheduler. No handle
-/// is returned, and a zero timeout is a timer too: the callback runs from the next bump.
-// Port of erts/emulator/beam/erl_hl_timer.c:2718 (erts_start_timer_callback) and :2679
-// (start_callback_timer), OTP-29.1.1.
-fn start_timer_callback_global(ms: u64, callback: TimerCallback, arg: usize) {
-    let now = erl_time_sup::erts_get_monotonic_time_opt(None) as u64;
-    let timeout_pos = timer::get_timeout_pos(now, ms as i64);
-    let hlt = ms >= twheel::TIMER_WHEEL_MSEC as u64;
-    if !erts_get_scheduler_data(|esdp| {
-        if esdp.worker.is_some() {
-            start_callback_timer(esdp, hlt, timeout_pos, callback, arg);
-            true
-        } else {
-            false
-        }
-    })
-    .unwrap_or(false)
-    {
-        misc_aux_work::schedule_owned(1, move || {
-            scheduled_start_callback_timer(StartCallbackTimerRequest {
-                hlt,
-                timeout_pos,
-                callback,
-                arg,
-            });
-        });
-    }
-}
-
-/// `erts_set_port_timer`: the timer goes on the wheel of the scheduler running the port.
-// Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer ->
-// create_tw_timer / create_hl_timer with erts_get_scheduler_data()), OTP-29.1.1.
-/// Returns the `ErtsTimer *` word for `prt->common.timer`; its reference is the handle's.
-fn start_port_timer_global(ms: i64, receiver: PortTimerReceiver) -> u64 {
-    debug_assert_ne!(ms, 0, "a zero port timeout creates no timer");
-    erts_get_scheduler_data(|esdp| {
-        let deadline = timer::get_timeout_pos(erl_time_sup::erts_get_monotonic_time(esdp), ms);
-        let hlt = ms >= twheel::TIMER_WHEEL_MSEC;
-        esdp.timer_service()
-            .expect("a port timer is created on a normal scheduler")
-            .insert_port(esdp, hlt, deadline, receiver)
-    })
-    .expect("a port timer is set by the scheduler executing the port")
-}
-
-/// A callback timer on `esdp->timer_wheel` of the calling scheduler.
-// Port of erts/emulator/beam/erl_hl_timer.c:2679 (start_callback_timer), OTP-29.1.1.
-fn start_callback_timer(
-    esdp: &ErtsSchedulerData,
-    hlt: bool,
-    timeout_pos: u64,
-    callback: TimerCallback,
-    arg: usize,
-) {
-    esdp.timer_service()
-        .expect("normal scheduler timer service")
-        .insert_callback(esdp, hlt, timeout_pos, callback, arg);
 }
 
 /// `erts_sched_make_ref_in_buffer(esdp, hp)`: a new reference of the calling scheduler,
@@ -5981,31 +5927,6 @@ fn access_sched_local_btm(esdp: &ErtsSchedulerData, refn: [u32; 3], cancel: bool
         .timer_service()
         .expect("normal scheduler timer service");
     service.access_btm(esdp, refn, cancel, || time_left_now_ms(esdp))
-}
-
-/// `ErtsStartCallbackTimerRequest`: the timeout position is taken by the requester.
-// Port of erts/emulator/beam/erl_hl_timer.c:2693 (ErtsStartCallbackTimerRequest), OTP-29.1.1.
-struct StartCallbackTimerRequest {
-    hlt: bool,
-    timeout_pos: u64,
-    callback: TimerCallback,
-    arg: usize,
-}
-
-/// `scheduled_start_callback_timer(req)`: scheduler 1 creates the requested callback timer on
-/// its own service.
-// Port of erts/emulator/beam/erl_hl_timer.c:2700 (scheduled_start_callback_timer), OTP-29.1.1.
-fn scheduled_start_callback_timer(request: StartCallbackTimerRequest) {
-    erts_get_scheduler_data(|esdp| {
-        start_callback_timer(
-            esdp,
-            request.hlt,
-            request.timeout_pos,
-            request.callback,
-            request.arg,
-        );
-    })
-    .expect("a callback timer request runs on scheduler 1");
 }
 
 /// `ERTS_MSB_NONE_PRIO_BIT` (`PORT_BIT`): no work in the run queue.
@@ -6162,6 +6083,10 @@ pub struct ErtsSchedulerData {
     /// process table, until its schedule-out. Other threads read it under `rq`'s lock.
     // Port of erts/emulator/beam/erl_process.h (`ErtsSchedulerData_.free_process`), OTP-29.1.1.
     free_process: AtomicPtr<Process>,
+    /// `esdp->tid`: the scheduler's thread, written by its creator in
+    /// `erts_start_schedulers`; only the crash dump's suspend signals read it.
+    // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.tid), OTP-29.1.1.
+    pub(crate) tid: Cell<arinsal_alloc::ethread::ErtsTid>,
     /// `esdp->type`: scheduler type.
     pub sched_type: SchedulerType,
     /// `esdp->no` minus one for normal schedulers.
@@ -7469,6 +7394,22 @@ pub(crate) fn erts_thr_progress_block_with_main_released(
     relock_current_main(c_p.as_ref().map(ProcPtr::process));
 }
 
+/// Run `op` as the only thread: the caller's MAIN released, `current_process` cleared, and
+/// thread progress blocked; then the reverse.
+// Port of erts/emulator/beam/erl_bif_info.c:2956-2973 (system_info_1: info/procs/loaded/dist),
+// OTP-29.1.1.
+pub(crate) fn erts_info_dump_blocked(c_p: &mut CP<'_>, op: impl FnOnce()) {
+    let esdp = sched_data_key::erts_get_scheduler_data_ref().expect("a BIF runs on a scheduler");
+    let process = c_p.process();
+    unlock_current_main(Some(process));
+    esdp.set_current_process(None);
+    thr_progress::erts_thr_progress_block();
+    op();
+    thr_progress::erts_thr_progress_unblock();
+    relock_current_main(Some(process));
+    esdp.set_current_process(Some(c_p.proc_ptr()));
+}
+
 /// Apply a trace operation to the existing tracees with thread progress blocked.
 // Port of erts/emulator/beam/erl_bif_trace.c:1100-1166 (trace), OTP-29.1.1.
 pub fn erts_trace_existing(
@@ -8128,20 +8069,13 @@ pub fn erts_proc_sig_send_nif_select(
 /// Send the link half as its signal, returning that half if the process has gone.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link), OTP-29.1.1.
 pub fn erts_proc_sig_send_link(
-    sender: &Process,
+    sender: Option<&Process>,
+    from: arinsal_term::Term,
     to: Pid,
     node: OwnedSignal<Event>,
 ) -> Result<(), OwnedSignal<Event>> {
     debug_assert_eq!(sigtag::OP_LINK, sigtag::op(node.tag()));
-    proc_queue_signal(
-        Some(sender),
-        sender.pid().into(),
-        to,
-        node,
-        false,
-        sigtag::OP_LINK,
-    )
-    .map_err(|error| error.node)
+    proc_queue_signal(sender, from, to, node, false, sigtag::OP_LINK).map_err(|error| error.node)
 }
 
 /// Allocate and queue a control signal from the process holding MAIN.
@@ -8595,15 +8529,6 @@ impl Scheduler {
         erts_proc().lookup(pid)
     }
 
-    /// `erts_start_timer_callback(tmo, callback, arg)`: `callback(arg)` runs on a scheduler
-    /// thread once `ms` milliseconds have passed. Any thread may call it: a normal scheduler
-    /// creates the timer on its own wheel, every other thread (dirty scheduler, aux or test
-    /// thread) asks scheduler 1 to create it.
-    // Port of erts/emulator/beam/erl_hl_timer.c:2718 (erts_start_timer_callback), OTP-29.1.1.
-    pub fn erts_start_timer_callback(&self, ms: u64, callback: TimerCallback, arg: usize) {
-        start_timer_callback_global(ms, callback, arg);
-    }
-
     /// Builds the run queues, scheduler data and dirty pools after early runtime initialization.
     /// Processes spawned before [`Scheduler::erts_start_schedulers`] wait in the run queues.
     ///
@@ -8757,8 +8682,8 @@ impl Scheduler {
             detached: true,
             ..EthrThrOpts::default()
         };
-        // `ethr_tid tid`: erts keeps a scheduler's id in `esdp->tid`, which only the crash
-        // dump's thread signals read; the other threads' ids are dropped as here.
+        // `ethr_tid tid`: a scheduler's id goes to `esdp->tid` (the crash dump's suspend
+        // signals); the other threads' ids are dropped as here.
         let mut tid: ErtsTid = 0;
         let abort = |slogan: String| -> ! {
             arinsal_term::erts_exit(arinsal_term::ExitMode::Abort, &slogan)
@@ -8795,6 +8720,7 @@ impl Scheduler {
                     ..opts
                 }),
             );
+            esdp.tid.set(tid);
             if res != 0 {
                 abort(format!(
                     "Failed to create scheduler thread {ix}, error = {res}"
@@ -8814,6 +8740,7 @@ impl Scheduler {
                     ..opts
                 }),
             );
+            esdp.tid.set(tid);
             if res != 0 {
                 abort(format!(
                     "Failed to create dirty cpu scheduler thread {ix}, error = {res}"
@@ -8833,6 +8760,7 @@ impl Scheduler {
                     ..opts
                 }),
             );
+            esdp.tid.set(tid);
             if res != 0 {
                 abort(format!(
                     "Failed to create dirty io scheduler thread {ix}, error = {res}"
@@ -9413,25 +9341,6 @@ impl Scheduler {
     /// Process-table size (`erlang:system_info(process_limit)`).
     pub fn process_table_size(&self) -> u32 {
         erts_proc().ids.layout().max()
-    }
-    /// Start a port timer (`ms != 0`) on the timer wheel of the scheduler executing the port.
-    /// Returns the `ErtsTimer *` word the port keeps in `prt->common.timer`: it holds one of
-    /// the timer's two references until the receiver's timeout wins the word or the port
-    /// passes it to [`Scheduler::cancel_port_timer`].
-    ///
-    /// Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer), OTP-29.1.1.
-    pub fn start_port_timer(&self, ms: i64, receiver: PortTimerReceiver) -> u64 {
-        start_port_timer_global(ms, receiver)
-    }
-
-    /// Cancel the port timer `tmr`, a word the port swapped out of `prt->common.timer`; its
-    /// reference goes with the timer to the owning scheduler.
-    ///
-    /// Port of erts/emulator/beam/erl_hl_timer.c:3063 (erts_cancel_port_timer ->
-    /// continue_cancel_ptimer), OTP-29.1.1.
-    pub fn cancel_port_timer(&self, tmr: u64) {
-        erts_get_scheduler_data(|esdp| continue_cancel_ptimer(esdp, tmr))
-            .expect("a port timer is canceled on a scheduler thread");
     }
     /// The number of BIF timers in `pid`'s bif-timer tree (`p->bif_timers`).
     pub fn bif_timers_of(&self, pid: Pid) -> usize {
@@ -11259,6 +11168,7 @@ fn build_normal_scheduler_data(
         ssi_spin_count,
         ssi_aux_work_spin_count,
         dirty_no: None,
+        tid: Cell::new(0),
         dirty_nif_halt_info: AtomicU32::new(0),
         run_queue: runq(id),
         registers: crate::process::SchedulerData::default(),
@@ -11701,6 +11611,7 @@ fn build_dirty_scheduler_data(
         ssi_spin_count,
         ssi_aux_work_spin_count,
         dirty_no: Some((kind, index)),
+        tid: Cell::new(0),
         // erl_nif.c:5397-5404 (erts_nif_sched_init).
         dirty_nif_halt_info: AtomicU32::new(0),
         run_queue: dirty_run_queue(kind),

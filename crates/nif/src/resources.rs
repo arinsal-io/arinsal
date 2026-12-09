@@ -411,6 +411,17 @@ pub fn resource_stop(reference: Term, event: i32, direct: bool) -> bool {
 pub fn resource_term(data: *mut c_void, heap: &mut impl arinsal_term::HeapAlloc) -> Option<Term> {
     crate::raw::with_resource(data, |bin| TermBuilder::new(heap).magic_ref(bin.clone()))
 }
+impl Resource {
+    /// `rsrc->type->module`.
+    pub(crate) fn kind_module(&self) -> Term {
+        self.kind.module
+    }
+
+    /// `rsrc->type->name`.
+    pub(crate) fn kind_name(&self) -> Term {
+        self.kind.name
+    }
+}
 /// `rt->module` and `rt->name` of the type of the resource at `data`.
 pub fn resource_type_atoms(data: usize) -> Option<(Term, Term)> {
     crate::raw::with_resource(data as *mut c_void, |bin| {

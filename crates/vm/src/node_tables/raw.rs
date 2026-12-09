@@ -262,7 +262,7 @@ pub(super) fn init_dist_table() {
     });
     assert!(ERTS_DIST_TABLE_RWMTX.set(lock).is_ok());
     let table = DistTables {
-        hash: arinsal_term::Hash::init(ErtsAlcType::DIST_TABLE, 11),
+        hash: arinsal_term::Hash::init(ErtsAlcType::DIST_TABLE, "dist_table", 11),
         heads: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
         counts: [0; 4],
     };
@@ -287,6 +287,17 @@ fn erts_dist_table() -> *mut DistTables {
         .expect("erts_init_node_tables has run")
         .0
         .get()
+}
+
+/// `erts_dist_table_info(to, to_arg)`: `hash_info` of `erts_dist_table`, under the read lock
+/// unless crash dumping.
+// Port of erts/emulator/beam/erl_node_tables.c (erts_dist_table_info), OTP-29.1.1.
+pub(crate) fn erts_dist_table_info(to: &mut impl std::io::Write) {
+    let lock = !crate::erl_crash_dump::erts_is_crash_dumping();
+    let _guard = lock.then(|| erts_dist_table_rwmtx().read());
+    // SAFETY: the read lock excludes writers; without it this is the crash-dumping thread and
+    // every other thread is suspended, so the hash is not changed while it is printed.
+    unsafe { &(*erts_dist_table()).hash }.hash_info(to);
 }
 
 impl DistTables {
@@ -345,9 +356,10 @@ impl DistTables {
     }
 }
 
-/// `erts_dist_table` under the read lock of `erts_dist_table_rwmtx`.
+/// `erts_dist_table` under the read lock of `erts_dist_table_rwmtx`, or without it where erts
+/// reads it unlocked: while crash dumping, or with thread progress blocked.
 pub(crate) struct DistTableRead {
-    _held: EthrRwMutexReadGuard<'static>,
+    _held: Option<EthrRwMutexReadGuard<'static>>,
 }
 
 /// `erts_dist_table` under the write lock of `erts_dist_table_rwmtx`.
@@ -356,8 +368,19 @@ pub(super) struct DistTableWrite {
 }
 
 pub(super) fn dist_table_rlock() -> DistTableRead {
+    dist_table_read(true)
+}
+
+/// `if (lock) erts_rwmtx_rlock(&erts_dist_table_rwmtx)`: the read lock only when `lock`. erts
+/// passes `!ERTS_IS_CRASH_DUMPING` (erl_node_tables.c erts_dist_table_size), or reads the
+/// lists with no lock while thread progress is blocked (dist.c print_suspended_on_de).
+pub(super) fn dist_table_read(lock: bool) -> DistTableRead {
+    debug_assert!(
+        lock || crate::erl_crash_dump::erts_is_crash_dumping()
+            || arinsal_thr_progress::erts_thr_progress_is_blocking()
+    );
     DistTableRead {
-        _held: erts_dist_table_rwmtx().read(),
+        _held: lock.then(|| erts_dist_table_rwmtx().read()),
     }
 }
 
@@ -371,7 +394,9 @@ impl Deref for DistTableRead {
     type Target = DistTables;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: the read lock excludes writers for the guard's lifetime.
+        // SAFETY: the read lock excludes writers for the guard's lifetime; without it the
+        // caller crash dumps or blocks thread progress (`dist_table_read`), so every other
+        // managed thread, every writer of the table among them, is blocked.
         unsafe { &*erts_dist_table() }
     }
 }
@@ -476,6 +501,20 @@ impl DistEntry {
     pub(crate) fn qlock(&self) -> DeQLock<'_> {
         // SAFETY: `dep->qlock` protects `out_queue`.
         unsafe { self.out_queue.locked_exclusive(pinned(&self.qlock).lock()) }
+    }
+
+    /// `dep->suspended` and the rest of what `dep->qlock` protects, read without the lock as
+    /// dist.c print_suspended_on_de does: the caller blocks thread progress, so no managed
+    /// thread holds or takes `qlock`.
+    // Port of erts/emulator/beam/dist.c (print_suspended_on_de), OTP-29.1.1.
+    pub(crate) fn out_queue_blocked(&self) -> &super::DistOutQueue {
+        debug_assert!(
+            arinsal_thr_progress::erts_thr_progress_is_blocking()
+                || crate::erl_crash_dump::erts_is_crash_dumping()
+        );
+        // SAFETY: every writer of the queue is a managed thread holding `qlock`; with thread
+        // progress blocked none of them runs while the borrow of `self` lives.
+        unsafe { &*self.out_queue.as_ptr() }
     }
 }
 

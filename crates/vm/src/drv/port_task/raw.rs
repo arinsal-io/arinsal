@@ -974,3 +974,18 @@ fn free_port_task_handle_list(pthlp: *mut ()) {
         NonNull::new_unchecked(pthlp.cast())
     }));
 }
+
+impl super::PortSched {
+    /// `prt->suspended` read without `sched.mtx`, as print_port_info reads it while every
+    /// managed thread is blocked (crash dump, `system_info(procs)`).
+    // Port of erts/emulator/beam/io.c (print_port_info: `p->suspended`), OTP-29.1.1.
+    pub(super) fn suspended_blocked<R>(&self, f: impl FnOnce(&super::SuspendedProcs) -> R) -> R {
+        debug_assert!(
+            crate::erl_crash_dump::erts_is_crash_dumping()
+                || arinsal_thr_progress::erts_thr_progress_is_blocking()
+        );
+        // SAFETY: the threads that take `sched.mtx` to change the list are blocked, so the
+        // list is not written while it is read.
+        f(unsafe { &(*self.mtx.data_ptr()).suspended })
+    }
+}

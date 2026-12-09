@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use crate::drv::Port;
 
 pub(crate) mod raw;
-pub(crate) use raw::{RegProc, erts_whereis_process, init_register_table};
+pub(crate) use raw::{RegProc, erts_whereis_process, init_register_table, register_info};
 
 type ErtsProcess = crate::Process;
 

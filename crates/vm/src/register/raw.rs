@@ -36,6 +36,7 @@ pub(crate) fn init_register_table() {
         PROCESS_REG
             .set(RegisterHash(UnsafeCell::new(Hash::init(
                 ErtsAlcType::REG_TABLE,
+                "process_reg",
                 10
             ))))
             .is_ok()
@@ -54,6 +55,17 @@ fn process_reg() -> *mut Hash {
         .expect("init_register_table has run")
         .0
         .get()
+}
+
+/// `register_info(to, to_arg)`: `hash_info` of `process_reg`, under the read lock unless
+/// crash dumping.
+// Port of erts/emulator/beam/register.c (register_info), OTP-29.1.1.
+pub(crate) fn register_info(to: &mut impl std::io::Write) {
+    let lock = !crate::erl_crash_dump::erts_is_crash_dumping();
+    let _guard = lock.then(|| regtab_rwmtx().read());
+    // SAFETY: the read lock excludes writers; without it this is the crash-dumping thread and
+    // every other thread is suspended, so the hash is not changed while it is printed.
+    unsafe { &*process_reg() }.hash_info(to);
 }
 
 pub(super) struct RegReadLock(EthrRwMutexReadGuard<'static>);

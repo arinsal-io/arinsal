@@ -152,6 +152,17 @@ impl<S: StagedObject> StagedTable<S> {
         &self.tables[ix]
     }
 
+    /// `staged_info(to, to_arg)`: `index_info` of the active table and `hash_info` of the
+    /// staging one, under the staged write lock unless `crash_dumping`.
+    // Port of erts/emulator/beam/erl_code_staged.h (ERTS_CODE_STAGED_FUNC__(info)), OTP-29.1.1.
+    pub fn info(&self, to: &mut impl std::io::Write, crash_dumping: bool) {
+        let _lock = (!crash_dumping).then(|| self.write_lock());
+        self.table(crate::code_ix::erts_active_code_ix())
+            .index_info(to);
+        self.table(crate::code_ix::erts_staging_code_ix())
+            .hash_info(to);
+    }
+
     /// Staged write lock, also acquired by code-index rotation.
     pub fn write_lock(&self) -> FrequentWriteGuard<'_, ()> {
         self.lock.write()

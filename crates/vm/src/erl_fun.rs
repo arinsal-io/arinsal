@@ -59,6 +59,12 @@ impl StagedObject for Fun {
     }
 }
 
+/// `erts_fun_info(to, to_arg)`: `fun_staged_info`.
+// Port of erts/emulator/beam/erl_fun.c (erts_fun_info), OTP-29.1.1.
+pub(crate) fn erts_fun_info(to: &mut impl std::io::Write) {
+    table().info(to, crate::erl_crash_dump::erts_is_crash_dumping());
+}
+
 /// Persistent `fun_tables` and `fun_rwmutex`.
 pub(crate) fn table() -> &'static StagedTable<Fun> {
     static TABLE: OnceLock<StagedTable<Fun>> = OnceLock::new();
@@ -77,3 +83,27 @@ pub extern "Rust" fn erts_fun_entry_get_or_make_stub(candidate: &FunEntry) -> &'
     table().upsert(candidate)
 }
 const _: arinsal_term::raw::ErtsFunEntryGetOrMakeStubFn = erts_fun_entry_get_or_make_stub;
+
+/// `erts_dump_fun_entries(to, to_arg)`: one `=fun` section per entry of the active fun table,
+/// in index order (`fun_staged_foreach_active(dump_fun_foreach, ...)`).
+// Port of erts/emulator/beam/erl_fun.c (erts_dump_fun_entries, dump_fun_foreach), OTP-29.1.1.
+pub(crate) fn erts_dump_fun_entries(to: &mut impl std::io::Write) {
+    let code_ix = crate::code_ix::erts_active_code_ix();
+    for fe in table().objects(code_ix) {
+        let mut text = b"=fun\nModule: ".to_vec();
+        arinsal_arith::printf_term::erts_printf_t(
+            &mut text,
+            arinsal_term::Term::atom(fe.module),
+            -1,
+        );
+        let _ = to.write_all(&text);
+        // `%d` of the `int`-typed fields.
+        let _ = writeln!(
+            to,
+            "\nUniq: {}\nIndex: {}\nAddress: {:#018x}\nRefc: 1",
+            fe.old_uniq as i32,
+            fe.old_index as i32,
+            fe.dispatch_target.address(code_ix)
+        );
+    }
+}

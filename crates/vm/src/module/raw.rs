@@ -188,6 +188,13 @@ impl ModuleTables {
         unsafe { &*self.tables[ix].get() }.lookup_published(slot)
     }
 
+    /// `index_info(to, to_arg, &module_tables[ix])`, without a lock as `module_info`.
+    pub(super) fn index_info(&self, ix: usize, to: &mut impl std::io::Write) {
+        // SAFETY: as `len`: the table at `ix` is changed only while it is the staging index
+        // under load permission, and `module_info` reads it as erts does, without a lock.
+        unsafe { &*self.tables[ix].get() }.index_info(to);
+    }
+
     /// Number of modules in an active or exclusively held staging index.
     pub(super) fn len(&self, ix: usize) -> usize {
         // SAFETY: the same index lifetime as get holds for the entry count.

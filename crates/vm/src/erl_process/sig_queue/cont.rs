@@ -104,6 +104,22 @@ impl<'a, T: SignalHost> SigContRef<'a, T> {
         raw::value_of(raw::privq_cont(NonNull::from(self.qs)).cont?)
     }
 
+    /// `ERTS_FOREACH_SIG_PRIVQS(c_p, mp, CODE)`: `f` on each node of the inner queue
+    /// (`sig_qs.first`), then on each node of the middle queue (`sig_qs.cont`).
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_FOREACH_SIG_PRIVQS), OTP-29.1.1.
+    pub fn foreach_sig_privqs(&self, mut f: impl FnMut(NonNull<SignalNode<T>>)) {
+        let heads = [
+            raw::privq_inner(self.qs).first,
+            raw::privq_cont(NonNull::from(self.qs)).cont,
+        ];
+        for mut next in heads {
+            while let Some(node) = next {
+                next = Sig::load_next(Sig::next_field(node));
+                f(raw::typed(node));
+            }
+        }
+    }
+
     /// Count private queue signals up to the ordinary GC size check's limits.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2031 (erts_proc_sig_privqs_len), OTP-29.1.1.
     pub fn private_queue_len(&self, max_sigs: usize, max_nmsigs: usize) -> Option<usize> {

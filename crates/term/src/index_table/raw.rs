@@ -1,6 +1,6 @@
 //! Hash access for the owner-synchronized IndexTable of index.c, OTP-29.1.1.
 
-use super::{Hash, HashFunctions, IndexEntry, IndexTable};
+use super::{FrequentReadRwLock, Hash, HashFunctions, IndexEntry, IndexTable};
 
 impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     pub(super) fn hash(&self) -> &Hash {
@@ -17,5 +17,15 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
         // SAFETY: the caller holds the lock for this hash and leaves the index shared.
         let addr = unsafe { &mut *self.htable.get() }.put(&self.fun, tmpl);
         self.publish_entry(addr)
+    }
+}
+
+impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, FrequentReadRwLock<Hash>> {
+    /// The hash without the table lock: `atom_info` skips `atom_read_lock` while crash dumping.
+    pub(crate) fn hash_crash_dumping(&self) -> &Hash {
+        // SAFETY: the caller is the crash-dumping thread; every other scheduler and thread is
+        // suspended (erl_crash_dump.c sys_thr_suspend scheme), so no writer changes the hash
+        // while this shared reference lives, as erts reads `erts_atom_table` unlocked then.
+        unsafe { &*self.htable.data_ptr() }
     }
 }

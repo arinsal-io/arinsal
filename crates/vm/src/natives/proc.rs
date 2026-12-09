@@ -6,7 +6,7 @@ use crate::process::ErtsSchedulerData;
 use crate::{Pid, Priority, Process, Signal};
 use arinsal_term::{
     HeapAlloc, HeapFactory, HeapFactoryBuilder, TemporaryTermBuffer, Term, TermBuilder, TermError,
-    TermKind, global_atoms,
+    TermKind,
 };
 use std::mem::MaybeUninit;
 
@@ -955,7 +955,7 @@ fn process_info_aux(
         14 => {
             // ERTS_PI_FLAG_FORCE_SIG_SEND lets the target cache external message sizes under MAIN.
             debug_assert!(!matches!(src, InfoSource::Other(_)));
-            let size = crate::erl_process_dump::erts_process_memory(p);
+            let size = crate::erl_process_dump::erts_process_memory(p, false);
             *info_reds = info_reds.saturating_add((p.heap().abi.sig_qs.mq_len / 4) as i32);
             info_uint(factory, p, *reserve, size)
         }
@@ -2046,22 +2046,22 @@ fn dictionary_lookup(selector: Term) -> Option<(Term, Term)> {
 
 // Port of erts/emulator/beam/erl_process.c:14938-14967 (print_function_from_pc and
 // erts_internal_fun_description_from_pc), OTP-29.1.1.
-fn print_function_from_pc(text: &mut Vec<u8>, pc: usize) {
-    use std::io::Write as _;
-
+pub(crate) fn print_function_from_pc(text: &mut impl std::io::Write, pc: usize) {
     if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(pc) {
+        let mut buf = Vec::new();
         arinsal_arith::printf_term::erts_printf_t(
-            text,
+            &mut buf,
             crate::native_hooks::from_raw(mfa.module),
             -1,
         );
-        text.push(b':');
+        buf.push(b':');
         arinsal_arith::printf_term::erts_printf_t(
-            text,
+            &mut buf,
             crate::native_hooks::from_raw(mfa.function),
             -1,
         );
         let offset = pc as isize - std::ptr::from_ref(mfa) as isize;
+        let _ = text.write_all(&buf);
         let _ = write!(text, "/{} + {offset}", mfa.arity);
     } else {
         let description = match arinsal_term::ErtsCodePtr::from_addr(pc) {
@@ -2074,16 +2074,8 @@ fn print_function_from_pc(text: &mut Vec<u8>, pc: usize) {
             cp if cp == crate::beam_jit_main::beam_i_line_breakpoint_cleanup() => "<breakpoint>",
             _ => "unknown function",
         };
-        text.extend_from_slice(description.as_bytes());
+        let _ = text.write_all(description.as_bytes());
     }
-}
-
-/// The process's code address: erts `c_p->i`. A process woken in native code handles its
-/// signals before the native entry takes `native_pc`; its position is then still in `c_p->i`.
-fn native_position(process: &Process) -> Option<usize> {
-    process
-        .native_pc()
-        .or_else(|| process.heap.abi.i.non_null_addr())
 }
 
 /// The text of `process_info(Pid, backtrace)`: program counter and the stack, innermost first.
@@ -2099,31 +2091,52 @@ fn backtrace_text(p: &mut crate::CP<'_>) -> Vec<u8> {
     backtrace_with(p.process())
 }
 
+/// `erts_stack_dump(to, to_arg, p)`: nothing for a sensitive process, else the program
+/// counter and the stack.
+// Port of erts/emulator/beam/erl_process.c (erts_stack_dump), OTP-29.1.1.
+pub(crate) fn erts_stack_dump(to: &mut impl std::io::Write, process: &Process) {
+    if crate::trace::is_sensitive(process, process.pid()) {
+        return;
+    }
+    let _ = to.write_all(&backtrace_with(process));
+}
+
+/// `erts_program_counter_info(to, to_arg, p)`: `p->i` and its function, then the arity and,
+/// outside a crash dump, the arguments of a process that is not running.
+// Port of erts/emulator/beam/erl_process.c (erts_program_counter_info), OTP-29.1.1.
+pub(crate) fn erts_program_counter_info(to: &mut impl std::io::Write, process: &Process) {
+    use crate::psflg;
+    use std::sync::atomic::Ordering;
+
+    let pc = process.heap.abi.i.addr();
+    let _ = write!(to, "Program counter: {pc:#018x} (");
+    print_function_from_pc(to, pc);
+    let _ = to.write_all(b")\n");
+    let state = process.proc_state().load(Ordering::Acquire);
+    if state & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::GC) == 0 {
+        let _ = writeln!(to, "arity = {}", process.heap.abi.arity);
+        if !crate::erl_crash_dump::erts_is_crash_dumping() {
+            for &arg in process.arg_reg() {
+                let mut text = b"   ".to_vec();
+                arinsal_arith::printf_term::erts_printf_t(&mut text, arg, i32::MAX);
+                text.push(b'\n');
+                let _ = to.write_all(&text);
+            }
+        }
+    }
+}
+
 /// Format the stack dump from its live heap and code fields.
 // Port of erts/emulator/beam/erl_process.c (erts_stack_dump), OTP-29.1.1.
 pub(crate) fn backtrace_with(process: &Process) -> Vec<u8> {
-    use crate::psflg;
     use std::io::Write as _;
-    use std::sync::atomic::Ordering;
 
     let mut text: Vec<u8> = Vec::new();
 
     // erl_process.c:14911 (erts_program_counter_info). The export-trap entry set by
     // bif.h:322 (ERTS_BIF_PREP_TRAP) and the dirty wrapper set by erl_nfunc_sched.c
     // (erts_nfunc_schedule) both lie outside the loaded module code ranges.
-    let pc = process.heap.abi.i.addr();
-    let _ = write!(text, "Program counter: {pc:#018x} (");
-    print_function_from_pc(&mut text, pc);
-    text.extend_from_slice(b")\n");
-    let state = process.proc_state().load(Ordering::Acquire);
-    if state & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::GC) == 0 {
-        let _ = writeln!(text, "arity = {}", process.heap.abi.arity);
-        for &arg in process.arg_reg() {
-            text.extend_from_slice(b"   ");
-            arinsal_arith::printf_term::erts_printf_t(&mut text, arg, i32::MAX);
-            text.push(b'\n');
-        }
-    }
+    erts_program_counter_info(&mut text, process);
     let base = process.heap.heap_cursor().1 as usize;
     let mut yreg = 0usize;
     for index in 0..process.heap.stack_words() {
@@ -2812,208 +2825,18 @@ fn processes_next(p: &mut crate::CP<'_>, cursor: Term) -> Term {
     make_tuple(p, &[next, batch])
 }
 
-/// Text that `print_process_info` writes for the running process, as returned by the
-/// `{process_dump}` trace match specification action.
-// Port of erts/emulator/beam/break.c:236-420 (print_process_info) and
-// erts/emulator/beam/erl_db_util.c:2756-2765 (matchProcessDump), OTP-29.1.1.
+/// The text `print_process_info` writes for the running process, which the
+/// `{process_dump}` match-spec action returns as a binary.
+// Port of erts/emulator/beam/erl_db_util.c:2756-2765 (db_prog_match: matchProcessDump),
+// OTP-29.1.1.
 pub(crate) fn process_dump(p: &mut crate::CP<'_>) -> Vec<u8> {
-    use arinsal_term::raw::{Cons, Tuple};
-    use std::io::Write as _;
-    let names = [
-        "registered_name",
-        "current_function",
-        "message_queue_len",
-        "links",
-        "dictionary",
-        "reductions",
-        "priority",
-    ];
-    let items = names
-        .iter()
-        .map(|name| crate::atom_cache::put(name))
-        .collect::<Vec<_>>();
-    let items = make_list(p, items);
-    let mut def_items_storage = MaybeUninit::<[i32; PROCESS_INFO_INLINE]>::uninit();
-    let mut def_extras_storage = MaybeUninit::<[Term; PROCESS_INFO_INLINE]>::uninit();
-    let def_items = def_items_storage.as_mut_ptr().cast::<i32>();
-    let def_extras = def_extras_storage.as_mut_ptr().cast::<Term>();
-    let mut item_ix = std::ptr::null_mut();
-    let mut item_extra = std::ptr::null_mut();
-    let mut item_block = None;
-    let mut extra_block = None;
-    let mut len = 0;
-    let mut flags = 0;
-    let mut locks = 0;
-    let mut reserve_size = 0;
-    let accepted = process_info_setup(
-        Some(items),
-        def_items,
-        def_extras,
-        &mut item_ix,
-        &mut item_extra,
-        &mut len,
-        &mut flags,
-        &mut locks,
-        &mut reserve_size,
-        &mut item_block,
-        &mut extra_block,
+    let mut dsbuf = Vec::new();
+    crate::r#break::print_process_info(
+        &mut dsbuf,
+        p.proc_ptr(),
+        crate::process_lock::ERTS_PROC_LOCK_MAIN,
     );
-    assert!(accepted, "the process_dump item list is valid");
-    locks |= ERTS_PROC_LOCK_MAIN;
-    let info = process_info(
-        InfoSource::Caller,
-        p,
-        item_ix,
-        item_extra,
-        len,
-        flags,
-        locks,
-        reserve_size,
-        false,
-    );
-    // The values of `process_info` stay on the process heap, like the terms break.c prints.
-    let mut values = std::collections::HashMap::new();
-    let mut rest = info;
-    while let Ok(cell) = Cons::try_from(rest) {
-        if let Ok(pair) = Tuple::try_from(cell.head())
-            && pair.arity() == 2
-            && let Some(key) = pair.get(0).and_then(Term::as_atom)
-            && let Some(name) = global_atoms().text(key)
-            && let Some(value) = pair.get(1)
-        {
-            values.insert(name.to_string(), value);
-        }
-        rest = cell.tail();
-    }
-    // erts_print `%T` has no precision: the default print budget.
-    let print = |term: Term| super::sys::printf_t(term, -1);
-    let pid = print(
-        p.process()
-            .self_pid()
-            .and_then(Pid::to_term)
-            .expect("a running process has a local pid"),
-    );
-    let mfa = |term: Option<&Term>| -> Vec<u8> {
-        match term.and_then(|term| Tuple::try_from(*term).ok()) {
-            Some(fields) if fields.arity() == 3 => {
-                let mut text = print(fields.get(0).unwrap_or(Term::NIL));
-                text.push(b':');
-                text.extend(print(fields.get(1).unwrap_or(Term::NIL)));
-                text.push(b'/');
-                text.extend(print(fields.get(2).unwrap_or(Term::NIL)));
-                text
-            }
-            _ => Vec::new(),
-        }
-    };
-    let mut text: Vec<u8> = Vec::new();
-    // The process dumps itself while it runs.
-    text.extend_from_slice(b"=proc:");
-    text.extend(&pid);
-    text.push(b'\n');
-    let _ = writeln!(text, "State: Running");
-    if let Some(name) = values.get("registered_name")
-        && name.as_atom().is_some()
-    {
-        text.extend_from_slice(b"Name: ");
-        text.extend(print(*name));
-        text.push(b'\n');
-    }
-    text.extend_from_slice(b"Spawned as: ");
-    text.extend(mfa(values.get("current_function")));
-    text.push(b'\n');
-    // `process_info(parent)` reports `undefined`, which erts prints as `[]`.
-    let parent = "[]";
-    let _ = writeln!(text, "Spawned by: {parent}");
-    text.extend_from_slice(b"Message queue length: ");
-    text.extend(
-        values
-            .get("message_queue_len")
-            .map(|t| print(*t))
-            .unwrap_or_default(),
-    );
-    text.push(b'\n');
-    let _ = writeln!(
-        text,
-        "Number of heap fragments: {}",
-        p.heap().fragment_count()
-    );
-    let _ = writeln!(text, "Heap fragment data: {}", p.heap().fragment_words());
-    if let Some(links) = values.get("links")
-        && Cons::try_from(*links).is_ok()
-    {
-        text.extend_from_slice(b"Link list: [");
-        let mut rest = *links;
-        let mut first = true;
-        while let Ok(cell) = Cons::try_from(rest) {
-            if !first {
-                text.extend_from_slice(b", ");
-            }
-            first = false;
-            text.extend(print(cell.head()));
-            rest = cell.tail();
-        }
-        text.extend_from_slice(b"]\n");
-    }
-    if let Some(dictionary) = values.get("dictionary")
-        && *dictionary != Term::NIL
-    {
-        text.extend_from_slice(b"Dictionary: ");
-        text.extend(print(*dictionary));
-        text.push(b'\n');
-    }
-    text.extend_from_slice(b"Reductions: ");
-    text.extend(
-        values
-            .get("reductions")
-            .map(|t| print(*t))
-            .unwrap_or_default(),
-    );
-    text.push(b'\n');
-    let heap = p.heap().heap_size_words();
-    let old_heap = p.heap().old_heap_words();
-    let _ = writeln!(text, "Stack+heap: {heap}");
-    let _ = writeln!(text, "OldHeap: {old_heap}");
-    let _ = writeln!(text, "Heap unused: {}", p.heap().free_words());
-    let _ = writeln!(
-        text,
-        "OldHeap unused: {}",
-        old_heap.saturating_sub(p.heap().old_used_words())
-    );
-    let bin_vheap = p.heap().off_heap_binary_bytes() / 8;
-    // Port of erts/emulator/beam/erl_process.c (default bin_vheap_sz), OTP-29.1.1.
-    const BIN_VHEAP_SIZE: u64 = 46_422;
-    let _ = writeln!(text, "BinVHeap: {bin_vheap}");
-    let _ = writeln!(text, "OldBinVHeap: 0");
-    let _ = writeln!(
-        text,
-        "BinVHeap unused: {}",
-        BIN_VHEAP_SIZE.saturating_sub(bin_vheap)
-    );
-    let _ = writeln!(text, "OldBinVHeap unused: {BIN_VHEAP_SIZE}");
-    let memory = crate::erl_process_dump::erts_process_memory(p);
-    let _ = writeln!(text, "Memory: {memory}");
-    let _ = writeln!(text, "Stack dump:");
-    let _ = write!(
-        text,
-        "Program counter: {:#018x} (",
-        native_position(p.process()).unwrap_or(0)
-    );
-    text.extend(mfa(values.get("current_function")));
-    text.extend_from_slice(b")\n\n");
-    let priority = match values
-        .get("priority")
-        .and_then(|priority| priority.as_atom())
-        .and_then(|priority| global_atoms().text(priority))
-    {
-        Some(priority) => priority.to_uppercase(),
-        None => "NORMAL".into(),
-    };
-    let _ = writeln!(
-        text,
-        "Internal State: ACT_PRIO_{priority} | USR_PRIO_{priority} | PRQ_PRIO_{priority} | ACTIVE | RUNNING"
-    );
-    text
+    dsbuf
 }
 
 #[cfg(test)]

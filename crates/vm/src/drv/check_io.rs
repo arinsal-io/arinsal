@@ -13,8 +13,9 @@ use arinsal_erts_process::MsaccState;
 use arinsal_erts_process::erl_poll::ERTS_POLL_EV_OUT;
 use arinsal_erts_process::erl_poll::{
     ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NONE, ERTS_POLL_EV_NVAL, ERTS_POLL_INF_TIMEOUT,
-    ErtsPollEvent, ErtsPollOp, ErtsPollSet, ErtsPollThread, PollThreadBuffers,
-    erts_create_pollset_thread, erts_poll_control, erts_poll_control_flbk, erts_poll_init,
+    ErtsPollEvent, ErtsPollInfo, ErtsPollOp, ErtsPollSet, ErtsPollThread, PollThreadBuffers,
+    erts_create_pollset_thread, erts_poll_control, erts_poll_control_flbk,
+    erts_poll_create_pollset, erts_poll_info, erts_poll_info_flbk, erts_poll_init,
     erts_poll_init_flbk, erts_poll_max_fds, erts_poll_wait, erts_poll_wait_flbk, init_poll_threads,
 };
 use arinsal_erts_process::msacc::{erts_msacc_push_and_set_state, erts_msacc_set_state};
@@ -254,8 +255,10 @@ struct CheckIoState {
     #[cfg(test)]
     next_registration: AtomicUsize,
     states: FdStateTable,
-    /// `pollsetv`, selected by hashing the descriptor.
-    pollsetv: Vec<Arc<ErtsPollSet>>,
+    /// `pollsetv`: `erts_no_pollsets` pollsets, selected by hashing the descriptor.
+    pollsetv: Box<[Arc<ErtsPollSet>]>,
+    /// `erts_no_poll_threads`.
+    no_poll_threads: usize,
 }
 
 /// Which pollset an event or control operation addresses.
@@ -270,14 +273,23 @@ enum PollSetKind {
 use raw::PollThread;
 
 impl CheckIoState {
+    // Port of erts/emulator/sys/common/erl_check_io.c (get_pollset_id), OTP-29.1.1.
+    fn get_pollset_id(&self, fd: RawFd) -> usize {
+        (fd_hash(fd) % self.pollsetv.len() as i32) as usize
+    }
+
     // Port of erts/emulator/sys/common/erl_check_io.c (get_pollset), OTP-29.1.1.
     fn get_pollset(&self, fd: RawFd) -> &ErtsPollSet {
-        // Port of erts/emulator/sys/common/erl_check_io.c (fd_hash), OTP-29.1.1.
-        let mut hash = fd;
-        hash ^= hash >> 9;
-        let index = (hash % self.pollsetv.len() as i32) as usize;
-        &self.pollsetv[index]
+        &self.pollsetv[self.get_pollset_id(fd)]
     }
+}
+
+// Port of erts/emulator/sys/common/erl_check_io.c (fd_hash), OTP-29.1.1.
+#[inline]
+fn fd_hash(fd: RawFd) -> i32 {
+    let mut hash = fd;
+    hash ^= hash >> 9;
+    hash
 }
 
 // The erts pollset globals are initialized before scheduler threads start.
@@ -346,7 +358,7 @@ pub fn erts_sched_poll_enabled() -> bool {
 /// Number of dedicated I/O threads counted by `erts_thr_progress_init`.
 // Port of erl_check_io.c (erts_init_check_io: erts_no_poll_threads), OTP-29.1.1.
 pub fn erts_no_poll_threads() -> usize {
-    check_io().pollsetv.len()
+    check_io().no_poll_threads
 }
 
 /// `get_arg` of erl_check_io.c: the value glued to the switch, else the next argument; both
@@ -369,10 +381,17 @@ fn get_arg<'a>(rest: &'a str, argv: &'a [String], handled: &mut [bool], ip: &mut
     value
 }
 
+/// What `parse_args` sets: `use_sched_poll`, `erts_no_pollsets` and `erts_no_poll_threads`.
+struct CheckIoArgs {
+    use_sched_poll: bool,
+    no_pollsets: usize,
+    no_poll_threads: usize,
+}
+
 /// `parse_args(argc, argv, concurrent_waiters, &use_sched_poll)`: the `-IO` and `-K` switches,
-/// removed from `argv`. Returns `use_sched_poll`.
+/// removed from `argv`.
 // Port of erts/emulator/sys/common/erl_check_io.c:2412 (parse_args), OTP-29.1.1.
-fn parse_args(argv: &mut Vec<String>) -> bool {
+fn parse_args(argv: &mut Vec<String>, concurrent_waiters: bool) -> CheckIoArgs {
     use crate::erl_init::c_scan::sscanf_d;
     const ERTS_MAX_NO_OF_POLL_THREADS: i32 = 1024;
     let usage = |text: String| -> ! {
@@ -431,7 +450,11 @@ fn parse_args(argv: &mut Vec<String>) -> bool {
         }
         i += 1;
     }
-    // Concurrent waiters (epoll and kqueue): as many pollsets as poll threads by default.
+    // `args_parsed:`. Without concurrent waiters every poll thread needs its own pollset.
+    if !concurrent_waiters {
+        no_pollsets = no_poll_threads;
+        no_pollsets_percentage = 100;
+    }
     if no_poll_threads == 0 {
         no_poll_threads = if no_poll_threads_percentage == 0 {
             1
@@ -459,23 +482,32 @@ fn parse_args(argv: &mut Vec<String>) -> bool {
         ix += 1;
         !handled[ix - 1]
     });
-    use_sched_poll
+    CheckIoArgs {
+        use_sched_poll,
+        no_pollsets: no_pollsets as usize,
+        no_poll_threads: no_poll_threads as usize,
+    }
 }
 
 /// Create the pollsets before scheduler threads start; handles (and removes) the `-IO` and
 /// `-K` switches of `argv`.
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io), OTP-29.1.1.
 pub fn erts_init_check_io(argv: &mut Vec<String>) {
-    let scheduler_polling = parse_args(argv);
+    let concurrent_waiters = erts_poll_init();
     erts_poll_init_flbk();
+    let CheckIoArgs {
+        use_sched_poll,
+        no_pollsets,
+        no_poll_threads,
+    } = parse_args(argv, concurrent_waiters);
 
-    let (main, main_wait) = erts_poll_init(0).expect("create ERTS poll set");
-    let main = Arc::new(main);
-    let pollsetv = vec![Arc::clone(&main)];
-    let scheduler_thread = if scheduler_polling {
-        let (sched, wait) = erts_poll_init(-1).expect("create scheduler poll set");
-        let sched = Arc::new(sched);
-        let psi = ErtsPollThread::new(Arc::clone(&sched), wait);
+    // Create the actual pollsets.
+    let pollsetv: Box<[Arc<ErtsPollSet>]> = (0..no_pollsets)
+        .map(|j| Arc::new(erts_poll_create_pollset(j as i32).expect("create ERTS poll set")))
+        .collect();
+    let scheduler_thread = if use_sched_poll {
+        let sched = Arc::new(erts_poll_create_pollset(-1).expect("create scheduler poll set"));
+        let psi = ErtsPollThread::new(Arc::clone(&sched));
         assert!(
             SCHED_POLLSET.set(sched).is_ok(),
             "scheduler pollset initialized twice"
@@ -484,7 +516,11 @@ pub fn erts_init_check_io(argv: &mut Vec<String>) {
     } else {
         None
     };
-    init_poll_threads(scheduler_thread, [ErtsPollThread::new(main, main_wait)]);
+    // psiv: the fallback, the scheduler pollset, then poll thread j on pollsetv[j % no_pollsets].
+    init_poll_threads(
+        scheduler_thread,
+        (0..no_poll_threads).map(|j| ErtsPollThread::new(Arc::clone(&pollsetv[j % no_pollsets]))),
+    );
     assert!(
         CHECK_IO
             .set(CheckIoState {
@@ -492,6 +528,7 @@ pub fn erts_init_check_io(argv: &mut Vec<String>) {
                 next_registration: AtomicUsize::new(1),
                 states: FdStateTable::default(),
                 pollsetv,
+                no_poll_threads,
             })
             .is_ok(),
         "erts_init_check_io called twice"
@@ -940,6 +977,52 @@ fn watch_mask(watches: &[Watch]) -> u8 {
             0
         }
     })
+}
+
+/// The `ErtsPollInfo` of every pollset in `erlang:system_info(check_io)` order: the fallback,
+/// the scheduler pollset (with `+IOs true`), then `pollsetv`.
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_info), OTP-29.1.1.
+pub fn erts_check_io_info() -> Vec<ErtsPollInfo> {
+    let io = check_io();
+    let mut piv = Vec::with_capacity(io.pollsetv.len() + 2);
+    let mut info = erts_poll_info_flbk();
+    info.poll_threads = 0;
+    info.active_fds = 0;
+    piv.push(info);
+    if let Some(sched) = SCHED_POLLSET.get() {
+        let mut info = erts_poll_info(sched);
+        info.poll_threads = 0;
+        info.active_fds = 0;
+        piv.push(info);
+    }
+    // `piv` is advanced past the fallback and scheduler entries.
+    let base = piv.len();
+    let no_pollsets = io.pollsetv.len();
+    for (j, ps) in io.pollsetv.iter().enumerate() {
+        let mut info = erts_poll_info(ps);
+        info.active_fds = 0;
+        info.poll_threads = (io.no_poll_threads / no_pollsets) as u64;
+        if io.no_poll_threads % no_pollsets > j {
+            info.poll_threads += 1;
+        }
+        piv.push(info);
+    }
+    let len = io.states.with_all_states(|slots| {
+        for (fd, state) in slots.iter().enumerate() {
+            // A fallback descriptor is counted at `piv[-1]`, as erts does.
+            let pollsetid = if state.in_fallback() {
+                -1
+            } else {
+                io.get_pollset_id(fd as RawFd) as isize
+            };
+            if select::drv_select_iotask_active(&state.sel) {
+                piv[(base as isize + pollsetid) as usize].active_fds += 1;
+            }
+        }
+        slots.len()
+    });
+    piv[base].memory_size += (std::mem::size_of::<FdState>() * len) as u64;
+    piv
 }
 
 /// Descriptor counts for `check_io_debug`.

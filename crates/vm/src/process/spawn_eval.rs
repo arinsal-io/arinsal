@@ -186,6 +186,7 @@ impl Vm {
     // erl_process.c (erl_create_process, `so->flags & SPO_SYSTEM_PROC`), OTP-29.1.1.
     fn erl_spawn_system_process(
         &mut self,
+        parent: Option<(Term, Term)>,
         module: &str,
         function: &str,
         args: &[Term],
@@ -224,6 +225,15 @@ impl Vm {
                     )
                 },
                 |_, process| {
+                    // erl_create_process: `parent_id = parent->common.id` and
+                    // `group_leader = parent->group_leader`; without a parent (the first
+                    // process) `ERTS_INVALID_PID`, so `am_undefined` and its own pid.
+                    if let Some((parent_id, group_leader)) = parent {
+                        process.heap_mut().abi.parent = parent_id;
+                        process.heap_mut().abi.group_leader = group_leader;
+                    } else {
+                        process.heap_mut().abi.parent = Term::atom(arinsal_term::atoms::UNDEFINED);
+                    }
                     // ERTS_SET_DEFAULT_SPAWN_OPTS: erts_max_gen_gcs and H_MAX_SIZE.
                     process.heap_mut().set_fullsweep_after(
                         crate::erl_init::ERTS_MAX_GEN_GCS.load(Ordering::Relaxed) as u16,
@@ -270,6 +280,7 @@ impl Vm {
         argv: Term,
     ) -> Result<Pid, VmError> {
         self.erl_spawn_system_process(
+            None,
             "erl_init",
             "start",
             &[modname, argv],
@@ -287,8 +298,24 @@ impl Vm {
         use crate::Priority;
         // erl_system_process_otp(erts_init_process_id, name, off_heap_msgq, prio).
         let scheduler = crate::erl_process::try_erts_scheduler()?;
-        let code_purger =
-            self.erl_spawn_system_process("erts_code_purger", "start", &[], Priority::High, true)?;
+        // erl_system_process_otp: `parent = erts_pid2proc(NULL, 0, parent_pid,
+        // ERTS_PROC_LOCK_MAIN)`; erl_create_process reads its id and group leader.
+        let parent_id = crate::erl_init::erts_init_process_id();
+        let parent = {
+            let init = scheduler
+                .erts_proc_lookup_ref(Pid::from_term(parent_id).expect("a local pid"))
+                .expect("the first process is alive");
+            let _main = init.lock_main();
+            Some((parent_id, init.heap.abi.group_leader))
+        };
+        let code_purger = self.erl_spawn_system_process(
+            parent,
+            "erts_code_purger",
+            "start",
+            &[],
+            Priority::High,
+            true,
+        )?;
         assert!(
             crate::natives::code::ERTS_CODE_PURGER
                 .set(
@@ -299,6 +326,7 @@ impl Vm {
                 .is_ok()
         );
         let literal_collector = self.erl_spawn_system_process(
+            parent,
             "erts_literal_area_collector",
             "start",
             &[],
@@ -317,6 +345,7 @@ impl Vm {
         // Port of erts/emulator/beam/erl_init.c (erl_start), OTP-29.1.1.
         let mut spawn_handler = |priority| {
             let pid = self.erl_spawn_system_process(
+                parent,
                 "erts_dirty_process_signal_handler",
                 "start",
                 &[],
@@ -335,6 +364,7 @@ impl Vm {
             spawn_handler(Priority::Max)?,
         );
         let cleaner = self.erl_spawn_system_process(
+            parent,
             "erts_trace_cleaner",
             "start",
             &[],

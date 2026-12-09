@@ -964,6 +964,20 @@ impl HashStorage {
         (slot < self.nactive()).then(|| visit(self.segtab.bucket(slot, &lock)))
     }
 
+    /// [`Self::with_bucket`] of a table `is_thread_safe` exempts from `RLOCK_HASH`.
+    fn with_bucket_rlock<R>(
+        &self,
+        slot: usize,
+        thread_safe: bool,
+        visit: impl FnOnce(&HashBucket) -> R,
+    ) -> Option<R> {
+        if !thread_safe {
+            return self.with_bucket(slot, visit);
+        }
+        let lock = self.locks.read_thread_safe(slot);
+        (slot < self.nactive()).then(|| visit(self.segtab.bucket(slot, &lock)))
+    }
+
     /// Keep the key's write stripe held through the complete bucket mutation.
     // Port of erts/emulator/beam/erl_db_hash.c (WLOCK_HASH), OTP-29.1.1.
     fn with_hash_bucket_mut<R>(
@@ -1475,9 +1489,12 @@ impl HashStorage {
     // Port of erts/emulator/beam/erl_db_hash.c (db_calc_stats_hash), OTP-29.1.1.
     pub(super) fn chain_lengths(&self) -> (Vec<usize>, usize) {
         let mut kept = 0;
+        // db_print_hash: "If crash dumping we set table to thread safe in order to avoid
+        // taking any locks".
+        let thread_safe = crate::erl_crash_dump::erts_is_crash_dumping();
         let lengths = (0..self.nactive())
             .map(|slot| {
-                self.with_bucket(slot, |bucket| {
+                self.with_bucket_rlock(slot, thread_safe, |bucket| {
                     let mut length = 0;
                     for node in (RawHashIter {
                         next: bucket.head.as_deref(),

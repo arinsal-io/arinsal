@@ -125,6 +125,12 @@ impl<T> FrequentReadRwLock<T> {
         }
     }
 
+    /// The protected value's address, for a reader that may not take the lock: a crash dump
+    /// reads tables unlocked (`!ERTS_IS_CRASH_DUMPING`) while every other thread is suspended.
+    pub fn data_ptr(&self) -> *mut T {
+        self.data.get()
+    }
+
     /// The `ETHR_RWMTX_WAIT_FLGS__` bits of `mtxb.flgs` (ethr_mutex.h `ethr_rwmutex`): nonzero
     /// while a reader or writer is blocked on the lock.
     pub fn wait_flags(&self) -> u32 {

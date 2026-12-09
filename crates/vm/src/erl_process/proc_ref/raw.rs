@@ -400,8 +400,12 @@ impl Process {
     /// The published `p->common.u.alive.reg`; the caller holds MAIN.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.u.alive.reg), OTP-29.1.1.
     pub(crate) fn registered_atom(&self) -> Option<arinsal_term::Atom> {
+        // The crash dump reads `p->common.u.alive.reg` without the lock (print_process_info).
         #[cfg(debug_assertions)]
-        assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
+        assert!(
+            self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN)
+                || crate::erl_crash_dump::erts_is_crash_dumping()
+        );
         // SAFETY: the alive member holds the registry slot and MAIN excludes unregister.
         unsafe { crate::register::raw::registered_atom(self.reg_slot().read().cast()) }
     }
@@ -816,6 +820,29 @@ impl Process {
 // Port of erts/emulator/beam/erl_process.c:13205 (erts_init_empty_process) and :13373
 // (erts_cleanup_empty_process), OTP-29.1.1.
 pub struct EmptyProcess(ManuallyDrop<Box<Process>>);
+
+impl ProcPtr {
+    /// `p` as `c_p`, for code that holds `ERTS_PROC_LOCK_MAIN` of `p` without a guard of its
+    /// own (`esdp->current_process` or `esdp->free_process` of this scheduler, or a
+    /// `MainLock` the caller keeps), or that writes the crash dump, which passes process
+    /// locks once every managed thread is blocked (`ERTS_IS_CRASH_DUMPING`).
+    // Port of erts/emulator/beam/break.c (process_info: `locks = ERTS_PROC_LOCK_MAIN` for
+    // `esdp->current_process` / `esdp->free_process`; print_process_info) and
+    // erl_process_dump.c (erts_process_memory with ERTS_IS_CRASH_DUMPING), OTP-29.1.1.
+    pub(crate) fn with_main_held<R>(self, f: impl FnOnce(&mut CP<'_>) -> R) -> R {
+        #[cfg(debug_assertions)]
+        assert!(
+            crate::erl_crash_dump::erts_is_crash_dumping()
+                || self
+                    .process()
+                    .lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN)
+        );
+        f(&mut CP {
+            p: self,
+            _locked: PhantomData,
+        })
+    }
+}
 
 impl EmptyProcess {
     /// Let `build` write the fields into a new struct, then set the prefix up in place for

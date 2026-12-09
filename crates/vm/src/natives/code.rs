@@ -1005,12 +1005,11 @@ fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Term {
             };
             calls_list = builder.cons(call, calls_list);
         }
-        let map = builder
-            .flatmap_from_arrays(
-                &[am_frame_size, am_vars, am_calls],
-                &[frame_size, var_list, calls_list],
-            )
-            .expect("debug info map has 3 distinct keys");
+        // MAP3 stores the keys in this order, which is not map key order.
+        let map = builder.map3(
+            [am_frame_size, am_vars, am_calls],
+            [frame_size, var_list, calls_list],
+        );
         let entry = builder.tuple2(
             Term::make_small(i64::from(crate::beam_ranges::loc_line(location))),
             map,

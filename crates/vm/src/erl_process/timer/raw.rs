@@ -14,7 +14,7 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 
-use crate::drv::{Port, PortTimerReceiver};
+use crate::drv::{Port, PortRef};
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
 use arinsal_term::erl_hl_timer::{ErtsBifTimers, ErtsPausedBifTimers};
@@ -213,7 +213,7 @@ union TimerData {
 union TimerReceiver {
     /// `Process *`, holding one reference (`ProcRef::into_raw`).
     proc_: *mut (),
-    /// `Port *`, holding one reference (`PortTimerReceiver::into_raw`).
+    /// `Port *`, holding one reference (`PortRef::into_raw`).
     port: NonNull<Port>,
     /// The registered name of a BIF timer (`ERTS_TMR_ROFLG_REG_NAME`).
     name: Term,
@@ -339,12 +339,16 @@ pub(super) fn hlt_service_timeout(arg: *mut ()) {
 impl Scheduler {
     /// Visits active BIF timer messages while all other managed threads are blocked.
     // Port of erts/emulator/beam/erl_hl_timer.c (erts_debug_bif_timer_foreach), OTP-29.1.1.
-    pub fn erts_debug_bif_timer_foreach<R>(&self, f: impl Fn(Term) -> R) -> Vec<R> {
+    pub(crate) fn erts_debug_bif_timer_foreach<R>(
+        &self,
+        f: impl Fn(super::TimerReceiverId, Term) -> R,
+    ) -> Vec<R> {
         let mut results = Vec::new();
         self.with_thread_progress_blocked(|| {
             for esdp in crate::sched_data_key::erts_normal_schedulers() {
                 if let Some(service) = esdp.timer_service() {
-                    results.extend(service.bif_timer_messages().into_iter().map(&f));
+                    let timers = service.bif_timer_messages().into_iter();
+                    results.extend(timers.map(|(receiver, message)| f(receiver, message)));
                 }
             }
         });
@@ -615,11 +619,13 @@ impl TimerPtr {
 
     /// `ERTS_TMR_PORT`: `receiver.port`, one reference for the wheel and one for
     /// `prt->common.timer`.
-    pub(super) fn set_port_receiver(self, receiver: PortTimerReceiver) {
+    // Port of erts/emulator/beam/erl_hl_timer.c (create_tw_timer, create_hl_timer:
+    // `erts_port_inc_refc`), OTP-29.1.1.
+    pub(super) fn set_port_receiver(self, port: PortRef) {
         let head = self.get();
         head.set_flag(ERTS_TMR_ROFLG_PORT);
         head.receiver.set(TimerReceiver {
-            port: receiver.into_raw(),
+            port: NonNull::new(port.into_raw().cast_mut()).expect("a port is not null"),
         });
         head.set_reference_count(2);
     }
@@ -681,13 +687,12 @@ impl TimerPtr {
         self.get().set_receiver_proc(process.into_raw());
     }
 
-    /// `port_timeout_common(tmr->head.receiver.port, tmr)`: `true` when the timeout won
-    /// `prt->common.timer`.
-    // Port of erts/emulator/beam/erl_hl_timer.c (port_timeout_common), OTP-29.1.1.
-    pub(crate) fn port_timeout(self) -> bool {
+    /// `tmr->head.receiver.port` of a port timer, borrowed under the timer's reference.
+    // Port of erts/emulator/beam/erl_hl_timer.c (tw_port_timeout, hlt_port_timeout), OTP-29.1.1.
+    pub(super) fn receiver_port<'a>(self) -> &'a Port {
         let port = self.get().receiver_port();
-        // SAFETY: the timer head retains the port until this expiry releases its reference.
-        unsafe { port.as_ref() }.timer_expired(self.to_word())
+        // SAFETY: the timer head retains the port until the expiry releases its reference.
+        unsafe { port.as_ref() }
     }
 
     /// `(*tmr->head.receiver.callback)(tmr->head.u.arg)`.
@@ -713,7 +718,7 @@ impl TimerPtr {
             }
         } else if head.has(ERTS_TMR_ROFLG_PORT) {
             // SAFETY: the last timer reference transfers the retained port count back once.
-            drop(unsafe { PortTimerReceiver::from_raw(head.receiver_port()) });
+            drop(unsafe { PortRef::from_raw(head.receiver_port().as_ptr()) });
         }
     }
 
@@ -1010,21 +1015,6 @@ impl TimerPtr {
         }
         self.drop_receiver();
         scheduled_timer_destroy(self.as_arg());
-    }
-}
-
-impl crate::Scheduler {
-    /// Read the time left on the timer selected by the port's `common.timer`.
-    ///
-    /// # Safety
-    ///
-    /// `tmr` is the published timer pointer observed during the calling thread's current
-    /// thread-progress interval, which must extend through this call.
-    // Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
-    pub unsafe fn read_port_timer(&self, tmr: u64) -> i64 {
-        let timeout = TimerPtr::from_word(tmr).read_timeout();
-        let now = crate::erl_time_sup::erts_get_monotonic_time_opt(None) as u64;
-        timeout.saturating_sub(now.div_ceil(1_000_000)) as i64
     }
 }
 

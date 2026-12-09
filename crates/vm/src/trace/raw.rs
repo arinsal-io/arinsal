@@ -1102,7 +1102,7 @@ pub(super) fn tracer_hash_clear() {
         if let Some(hash) = hash.take() {
             hash.delete(&TracerHashFunctions);
         }
-        *hash = Some(Hash::init(ErtsAlcType::TRACER_NIF, 10));
+        *hash = Some(Hash::init(ErtsAlcType::TRACER_NIF, "tracer_hash", 10));
     });
 }
 

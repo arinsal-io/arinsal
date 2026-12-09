@@ -15,6 +15,7 @@ pub use beam_jit_main::erts_bga;
 mod beamasm_integration;
 mod bif_traps;
 mod big;
+mod r#break;
 // c_boot: Launcher entry point for the preloaded OTP boot process.
 mod beam_common;
 mod beam_load;
@@ -40,6 +41,7 @@ mod dist;
 pub mod drv;
 mod erl_arith;
 mod erl_bits;
+mod erl_crash_dump;
 mod erl_fun;
 mod erl_gc;
 mod erl_init;

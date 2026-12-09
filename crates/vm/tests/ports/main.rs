@@ -18,6 +18,7 @@ mod port_fix;
 mod port_life;
 mod port_link_trees_differential;
 mod port_monitor_differential;
+mod port_monitor_pdl_differential;
 mod port_opts;
 mod port_outputv_differential;
 mod port_runq;

@@ -396,6 +396,13 @@ pub fn wants_read_event(slot: &SelSlot) -> bool {
     slot.events & ERTS_POLL_EV_IN != 0
 }
 
+/// A driver selection with an input or output io task scheduled (`erts_check_io_info`'s
+/// `active_fds` test).
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_info), OTP-29.1.1.
+pub fn drv_select_iotask_active(slot: &SelSlot) -> bool {
+    slot.ty == EventStateType::DrvSel && (slot.task_is_scheduled(0) || slot.task_is_scheduled(1))
+}
+
 /// Polled directions of a driver selection and of a NIF selection, for `check_io_debug`.
 pub fn selection_counts(slot: &SelSlot) -> (usize, usize) {
     if slot.ty == EventStateType::None {

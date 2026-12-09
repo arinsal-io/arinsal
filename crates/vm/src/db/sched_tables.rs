@@ -204,6 +204,17 @@ impl Drop for SchedulerTables {
 }
 
 impl DbTable {
+    /// The referrer id of this table in the node reference table: its name when it is named,
+    /// else its tid.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_ets_table), OTP-29.1.1.
+    pub(crate) fn reference_owner(&self) -> Result<Atom, super::Tid> {
+        if self.is_named() {
+            Ok(self.name())
+        } else {
+            Err(self.common().tid())
+        }
+    }
+
     /// Count external pid, port, and reference terms retained by this table's objects.
     // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_offheap), OTP-29.1.1.
     pub fn count_external_identities(&self, counts: &mut HashMap<(Atom, u32), usize>) {
@@ -220,5 +231,18 @@ impl DbTable {
                 Ok(())
             });
         });
+    }
+}
+
+/// `erts_db_foreach_table(func, arg, true)`: every live table of every normal scheduler's
+/// list, which may be walked only while every managed thread is blocked.
+// Port of erts/emulator/beam/erl_db.c (erts_db_foreach_table), OTP-29.1.1.
+pub(crate) fn erts_db_foreach_table(mut f: impl FnMut(&DbTable)) {
+    debug_assert!(
+        arinsal_thr_progress::erts_thr_progress_is_blocking()
+            || crate::erl_crash_dump::erts_is_crash_dumping()
+    );
+    for tables in crate::erl_process::raw::erts_sched_ets_tables() {
+        tables.foreach_table(&mut f);
     }
 }

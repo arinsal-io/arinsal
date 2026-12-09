@@ -1981,3 +1981,25 @@ mod rq_mutex_tests {
         assert_eq!(*mutex.lock(), 4_000);
     }
 }
+
+// erl_init.c declares `extern void erl_crash_dump_v(char *, int, const char *, va_list)` and
+// beam.smp links it with erl_crash_dump.c. The dump reads the process, port, ETS, timer and
+// code tables the emulator crate owns, so `arinsal_vm` defines it under the same name and the
+// link binds this declaration to it.
+// `safe`: a call's only precondition is that the definition has this signature, which the
+// `const _` checks below and at the definition make the compiler enforce.
+unsafe extern "Rust" {
+    #[link_name = "erl_crash_dump_v"]
+    safe fn erl_crash_dump_v_ffi(slogan: &[u8]);
+}
+
+/// Signature of `erl_crash_dump_v` (the slogan stands for erts' `fmt` + `args`; erts_exit_vv
+/// passes no `file`/`line`).
+pub type ErlCrashDumpVFn = fn(&[u8]);
+
+const _: ErlCrashDumpVFn = erl_crash_dump_v_ffi;
+
+/// `erl_crash_dump_v(NULL, 0, fmt, args)` (erl_crash_dump.c).
+pub(crate) fn erl_crash_dump_v(slogan: &[u8]) {
+    erl_crash_dump_v_ffi(slogan)
+}

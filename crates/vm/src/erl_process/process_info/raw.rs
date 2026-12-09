@@ -196,6 +196,22 @@ impl ProcessInfoRequest {
     pub(crate) unsafe fn take_host(header: NonNull<u8>) -> Self {
         Self(header.cast())
     }
+
+    /// `sizeof(ErtsProcessInfoSig) + (len - 1) * sizeof(int)` of the request at `header`.
+    ///
+    /// Contract: `header` is a queued process-info signal, not taken out while the call runs.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_signal_size,
+    // ERTS_SIG_Q_OP_PROCESS_INFO), OTP-29.1.1.
+    pub(crate) fn signal_size(header: NonNull<u8>) -> usize {
+        // SAFETY: the contract; `len` is written before the signal is queued and not after.
+        let len = unsafe { (*header.cast::<ErtsProcessInfoSig>().as_ptr()).len };
+        size_of::<ErtsProcessInfoSig>() + (len.wrapping_sub(1)).wrapping_mul(size_of::<i32>())
+    }
+
+    /// The signal header this request owns.
+    pub(crate) fn header(&self) -> NonNull<u8> {
+        self.0.cast()
+    }
 }
 
 impl Clone for ProcessInfoRequest {

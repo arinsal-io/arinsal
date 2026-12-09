@@ -339,11 +339,14 @@ pub(crate) fn early_init(
         max_decentralized_counter_groups.max(0) as usize,
         skip_read_topology,
     );
-    // erl_sys_args -> erts_sys_env_init: after erts_thr_late_init (sysenv_rwmtx is an ethread
-    // rwmutex).
+    // erl_sys_args: init_smp_sig_suspend, then erts_sys_env_init after erts_thr_late_init
+    // (sysenv_rwmtx is an ethread rwmutex).
+    crate::sys_signals::erl_sys_init_smp_sig_suspend();
     crate::erl_osenv::erts_sys_env_init(initial_env);
-    // erl_sys_init: the boot tty mode, which the break handler restores while its menu runs.
+    // erl_sys_init: the boot tty mode, which the break handler restores while its menu runs,
+    // and the reserved crash dump fd.
     crate::natives::tty::erl_sys_init_tty_mode();
+    crate::sys_signals::erl_sys_init_crashdump_companion_cube();
     // erts_dist_buf_busy_limit = ERTS_DE_BUSY_LIMIT.
     crate::dist::ERTS_DIST_BUF_BUSY_LIMIT.store(1024 * 1024, Ordering::Relaxed);
     Ok(ncpu)
@@ -516,8 +519,7 @@ pub(crate) fn erl_start_init(
                     usage(&format!("Unknown option {}", from(argi, 1)));
                 }
             }
-            // erts_no_crash_dump (known gap: crash dumps are always written).
-            b'd' => {}
+            b'd' => arinsal_thr_progress::erl_init::erts_set_no_crash_dump(),
             b'e' => {
                 // `-ec` (erts_ets_always_compress) and `-e` (user_requested_db_max_tabs) are
                 // read and not applied (known gap).

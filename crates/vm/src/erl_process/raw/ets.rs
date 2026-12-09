@@ -23,3 +23,11 @@ impl Scheduler {
         });
     }
 }
+
+/// `ERTS_SCHEDULER_IX(ix)->u.ets_tables` of every normal scheduler, in index order.
+// Port of erts/emulator/beam/erl_db.c (erts_db_foreach_table: the esdp loop), OTP-29.1.1.
+pub(crate) fn erts_sched_ets_tables() -> impl Iterator<Item = &'static crate::db::SchedulerTables> {
+    erts_normal_schedulers()
+        .iter()
+        .map(|esdp| &esdp.registers.ets_tables)
+}

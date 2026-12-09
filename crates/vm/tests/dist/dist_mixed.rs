@@ -743,6 +743,92 @@ fn dist_exit_phase_yields_match_otp() {
     similar_asserts::assert_eq!(expected, line(&arinsal_output));
 }
 
+/// `erts_debug:get_internal_state(node_and_dist_references)` finds who holds the entry of a
+/// connected node: the link and monitors of a process (both directions), a BIF timer message
+/// to it, and an ETS table, as setup_reference_table counts them.
+#[test]
+fn dist_node_references_of_links_monitors_timers_and_ets_match_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Me=self(), ",
+            "erts_debug:set_internal_state(available_internal_state,true), ",
+            "R=spawn(N,fun() -> receive {{watch,W}} -> monitor(process,W), Me ! watching, ",
+            "receive stop -> ok end end end), ",
+            "P=spawn(fun() -> link(R), monitor(process,R), R ! {{watch,self()}}, ",
+            "receive {{ping,F}} -> F ! pong end, receive stop -> ok end end), ",
+            "receive watching -> ok end, P ! {{ping,self()}}, receive pong -> ok end, ",
+            "T=ets:new(node_refs_tab,[named_table]), true=ets:insert(T,{{key,R}}), ",
+            "Timer=erlang:send_after(600000,P,{{keep,R}}), ",
+            "{{{{node_references,Nodes}},_}}=erts_debug:get_internal_state(node_and_dist_references), ",
+            "Of=fun(Id,Types) -> lists:sort([{{Type,Count}} || {{{{Node,_}},_,Referrers}} <- Nodes, ",
+            "Node =:= N, {{Referrer,Refs}} <- Referrers, Referrer =:= Id, ",
+            "{{Type,Count}} <- Refs, lists:member(Type,Types)]) end, ",
+            "Result={{Of({{process,P}},[link,monitor,timer]), Of({{ets,node_refs_tab}},[ets])}}, ",
+            "erlang:cancel_timer(Timer), ",
+            "io:format(\"DIST_MIXED_OK node_refs ~w~n\", [Result])"
+        ),
+        n = n
+    );
+    let line = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK node_refs"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no result line: {output}"))
+    };
+    let expected = line(&otp_eval(&cookie, &expression));
+    let actual = line(&arinsal_eval(&cookie, &host, &expression));
+    similar_asserts::assert_eq!(expected, actual);
+    assert_eq!(
+        actual,
+        "DIST_MIXED_OK node_refs {[{link,1},{monitor,3},{timer,1}],[{ets,1}]}"
+    );
+}
+
+/// An exiting process's monitors are in its exit state, not its process struct: a remote
+/// watcher's monitor is still counted for it while the exit walk, which takes the 200000
+/// origin monitors first, has not reached the local target monitors
+/// (erts_debug_proc_monitor_link_foreach). The expectation is hand-written: `erl` 29.1.1
+/// segfaults when it builds the reference table while this process is exiting.
+#[test]
+fn dist_node_references_of_an_exiting_process_count_its_exit_state() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Me=self(), ",
+            "erts_debug:set_internal_state(available_internal_state,true), ",
+            "R=spawn(N,fun() -> receive {{watch,W}} -> monitor(process,W), Me ! watching, ",
+            "receive stop -> ok end end end), ",
+            "Sink=spawn(fun() -> receive stop -> ok end end), ",
+            "P=spawn(fun() -> [monitor(process,Sink) || _ <- lists:seq(1,200000)], ",
+            "Me ! ready, receive {{ping,F}} -> F ! pong end, receive stop -> ok end end), ",
+            "receive ready -> ok end, R ! {{watch,P}}, receive watching -> ok end, ",
+            "P ! {{ping,self()}}, receive pong -> ok end, ",
+            "Of=fun() -> {{{{node_references,Nodes}},_}}=",
+            "erts_debug:get_internal_state(node_and_dist_references), ",
+            "[{{Type,Count}} || {{{{Node,_}},_,Referrers}} <- Nodes, Node =:= N, ",
+            "{{{{process,Pid}},Refs}} <- Referrers, Pid =:= P, {{Type,Count}} <- Refs, ",
+            "Type =:= monitor] end, ",
+            "exit(P,kill), ",
+            "Gone=fun G() -> case is_process_alive(P) of true -> G(); false -> ok end end, ",
+            "ok=Gone(), Exiting=Of(), ",
+            "Done=fun D() -> case Of() of [] -> ok; _ -> D() end end, ok=Done(), ",
+            "io:format(\"DIST_MIXED_OK exiting_refs ~w~n\", [{{Exiting,Of()}}])"
+        ),
+        n = n
+    );
+    let output = arinsal_eval(&cookie, &host, &expression);
+    assert!(
+        output.contains("DIST_MIXED_OK exiting_refs {[{monitor,2}],[]}"),
+        "{output}"
+    );
+}
+
 #[test]
 fn dist_mixed_otp_node_monitor_disconnect_reconnect() {
     let _serial = serial_test();

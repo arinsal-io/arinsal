@@ -265,9 +265,7 @@ impl ImmCall<'_> {
 // Port of erts/emulator/beam/io.c:976-990 (try_imm_drv_call) and :1064-1077
 // (finalize_imm_drv_call), OTP-29.1.1.
 fn trace_imm_drv_call_proc(c_p: &crate::CP<'_>, what: arinsal_term::Atom, active: bool) {
-    if crate::trace::is_traced_word(c_p.process().erts_trace_flags(), crate::trace::SCHED_PROCS) {
-        crate::trace::trace_sched(c_p.proc_ptr(), crate::trace::SCHED_PROCS, what);
-    }
+    crate::trace::trace_virtual_sched(c_p, what);
     if crate::natives::misc::profile_runnable_procs() && crate::natives::misc::profile_exclusive() {
         c_p.process().profile_runnable_proc(active);
     }
@@ -335,6 +333,11 @@ impl PortSched {
 }
 
 impl Port {
+    /// `prt->suspended` while every managed thread is blocked (print_port_info).
+    pub(crate) fn suspended_blocked<R>(&self, f: impl FnOnce(&SuspendedProcs) -> R) -> R {
+        self.sched.suspended_blocked(f)
+    }
+
     /// `pp->sched.flags`.
     pub fn sched_flags(&self) -> u32 {
         self.sched.flags()
@@ -1240,7 +1243,23 @@ fn execute(port: &Port, scheduler_id: usize) -> PortExecution {
         let (reds, op) = match task.ty() {
             ErtsPortTaskType::Timeout => {
                 reset_handle(task);
-                (port.run_timeout_task(), "timeout")
+                // ERTS_PTMR_IS_TIMED_OUT: a timeout canceled or set anew runs nothing.
+                let reds =
+                    if port.timer.load(Ordering::Relaxed) != crate::erl_process::PTMR_TIMEDOUT {
+                        0
+                    } else {
+                        port.timer
+                            .store(crate::erl_process::PTMR_NONE, Ordering::Relaxed);
+                        if port.live() {
+                            crate::port::io::trace_timeout(port);
+                            // A driver without `timeout` has no_timeout_callback (io.c).
+                            if let Some(callback) = port.driver.callbacks.timeout {
+                                crate::drv::task::call1(callback, port.data());
+                            }
+                        }
+                        crate::drv::REDS_TIMEOUT
+                    };
+                (reds, "timeout")
             }
             ty @ (ErtsPortTaskType::Input | ErtsPortTaskType::Output) => {
                 let fd = task.io_fd();

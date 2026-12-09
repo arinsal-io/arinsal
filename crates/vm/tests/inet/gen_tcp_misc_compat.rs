@@ -2,7 +2,7 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(gen_tcp_misc_compat).
--export([primitive_accept/0, several_accepts_waiting/0, accept_states/0]).
+-export([primitive_accept/0, several_accepts_waiting/0, accept_states/0, port_timers/0]).
 
 primitive_accept() ->
     catch ets:new(ac_tab, [named_table, public, set]),
@@ -115,6 +115,45 @@ accept_states() ->
     T5 = Result(g),
     {S0, S1, T1, S2, S3, T3, S4, T2, S5, S6, S7, S8, S9, T4, T5}.
 
+%% The driver timer of a socket: a zero timeout (the timeout task, no timer), a timer
+%% cancelled by its event, and a lone timed acceptor joined by a second one, whose time left
+%% (driver_read_timer) moves to a multi-timer.
+port_timers() ->
+    Opts = [{tcp_module, inet_tcp}, {ip, {127,0,0,1}}, {active, false}],
+    {ok, L} = gen_tcp:listen(0, Opts),
+    {ok, Port} = inet:port(L),
+    Zero = [gen_tcp:accept(L, 0) || _ <- lists:seq(1, 20)],
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port, [{tcp_module, inet_tcp}, {active, false}],
+                              2000),
+    {ok, S} = gen_tcp:accept(L, 2000),
+    Empty = [gen_tcp:recv(S, 0, T) || T <- [0, 1, 30, 0]],
+    ok = gen_tcp:send(C, "x"),
+    Data = gen_tcp:recv(S, 1, 5000),
+    After = gen_tcp:recv(S, 0, 10),
+    Self = self(),
+    Acceptor = fun(Tag, Timeout) ->
+                       spawn(fun() ->
+                                     {ok, R} = prim_inet:async_accept(L, Timeout),
+                                     Self ! {Tag, queued},
+                                     receive
+                                         {inet_async, L, R, Res} ->
+                                             Self ! {Tag, Res, erlang:monotonic_time(millisecond)}
+                                     end
+                             end),
+                       receive {Tag, queued} -> ok end
+               end,
+    Start = erlang:monotonic_time(millisecond),
+    Acceptor(first, 300),
+    Acceptor(second, 900),
+    Left = [receive
+                {Tag, Res, At} -> {Tag, Res, At - Start >= Min}
+            after 5000 -> none
+            end || {Tag, Min} <- [{first, 300}, {second, 900}]],
+    gen_tcp:close(C),
+    gen_tcp:close(S),
+    gen_tcp:close(L),
+    {Zero, Empty, Data, After, Left}.
+
 collect_accepts(0) -> ok;
 collect_accepts(N) ->
     receive
@@ -159,4 +198,9 @@ fn several_accepts_waiting_matches_erts() {
 #[test]
 fn accept_states_match_erts() {
     compare("accept_states");
+}
+
+#[test]
+fn port_timers_match_erts() {
+    compare("port_timers");
 }

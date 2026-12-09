@@ -556,9 +556,6 @@ fn halt_flush_timeout_callback(_arg: usize) {
 /// `erts_exit(ERTS_DUMP_EXIT, ...)`: write the slogan and a crash dump, then end the node.
 // Port of erts/emulator/beam/erl_init.c (erts_exit_vv with ERTS_DUMP_EXIT), OTP-29.1.1.
 pub(crate) fn erts_exit_dump(text: &(impl AsRef<[u8]> + ?Sized)) -> ! {
-    // erl_crash_dump_v → erts_sys_prepare_crash_dump → prepare_crash_dump (sys.c:519):
-    // close all viable sockets via emergency close callbacks.
-    crate::drv::io::erts_emergency_close_ports();
     arinsal_thr_progress::erl_init::erts_exit_vv_report(
         arinsal_thr_progress::erl_init::ExitMode::Dump,
         text.as_ref(),

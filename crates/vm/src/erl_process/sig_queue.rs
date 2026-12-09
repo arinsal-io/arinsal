@@ -189,6 +189,7 @@ pub(crate) mod group_leader;
 mod msgq;
 mod raw;
 pub use cont::{SavedNMSignals, SigCont, SigContRef};
+pub(crate) use msgq::erts_msg_attached_data_size;
 pub use msgq::{
     MessageQueueList, NextField, RECV_MARKER_TYPE_PRIO_Q_CONT, RECV_MARKER_TYPE_PRIO_Q_END,
     RECV_MARKER_TYPE_RECV, RECV_MARKER_TYPE_YIELD, RecvMarker, YieldAdjMsgQ,

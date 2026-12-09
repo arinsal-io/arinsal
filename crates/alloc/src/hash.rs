@@ -86,6 +86,8 @@ pub struct HashStats {
 /// allocated from `ty`.
 pub struct Hash {
     ty: ErtsAlcType,
+    /// `Hash.name` (hash.h): printed by `hash_info`.
+    name: &'static str,
     /// `Hash.shift` (hash.h): how far the hash value is shifted to index the bucket array.
     pub shift: i32,
     max_shift: i32,
@@ -122,7 +124,7 @@ impl Hash {
     }
 
     /// Port of hash.c:121 (hash_init), without the `is_allocated` / meta allocator parts.
-    pub fn init(ty: ErtsAlcType, size: i32) -> Self {
+    pub fn init(ty: ErtsAlcType, name: &'static str, size: i32) -> Self {
         let mut shift = 1;
         while (1_i64 << shift) < i64::from(size) {
             shift += 1;
@@ -130,6 +132,7 @@ impl Hash {
         let shift = MAX_SHIFT - shift;
         let mut hash = Self {
             ty,
+            name,
             shift,
             max_shift: shift,
             grow_threshold: 0,
@@ -184,6 +187,22 @@ impl Hash {
             objs: self.nobjs,
             depth: max_depth,
         }
+    }
+
+    /// `h->name`.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// `hash_info(to, arg, h)`: the `=hash_table:<name>` section of a crash dump.
+    // Port of erts/emulator/beam/hash.c (hash_info), OTP-29.1.1.
+    pub fn hash_info(&self, to: &mut impl std::io::Write) {
+        let hi = self.stats();
+        let _ = writeln!(to, "=hash_table:{}", self.name);
+        let _ = writeln!(to, "size: {}", hi.size);
+        let _ = writeln!(to, "used: {}", hi.used);
+        let _ = writeln!(to, "objs: {}", hi.objs);
+        let _ = writeln!(to, "depth: {}", hi.depth);
     }
 
     /// Port of hash.c:300 (hash_foreach): `f` on every object.

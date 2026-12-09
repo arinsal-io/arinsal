@@ -1,5 +1,5 @@
 //! Port operations the driver code calls directly: message delivery, exit, links and
-//! monitors, timers, busy state and scheduling of a port (`Port` side of io.c and
+//! monitors, driver timers, busy state and scheduling of a port (`Port` side of io.c and
 //! erl_port_task.c).
 // Port of erts/emulator/beam/io.c and erl_port_task.c, OTP-29.1.1.
 use super::*;
@@ -298,89 +298,110 @@ pub(crate) fn profile_runnable_port(port: &crate::drv::Port, active: bool) {
     crate::natives::misc::profile_port_event(port.id(), active);
 }
 
-// Port of erts/emulator/beam/erl_hl_timer.c:3031 (erts_set_port_timer), OTP-29.1.1.
-pub(crate) fn start_port_timer(ms: i64, port: crate::drv::PortRef) -> u64 {
-    raw::start_port_timer(ms, port)
+/// `driver_set_timer`: `time` in milliseconds. Every driver has a `timeout` callback in erts
+/// (`no_timeout_callback` by default), so a valid port never fails.
+// Port of erts/emulator/beam/io.c (driver_set_timer), OTP-29.1.1.
+pub(crate) fn driver_set_timer(prt: &crate::drv::Port, time: u64) {
+    crate::erl_process::timer::erts_set_port_timer(prt, time as i64);
 }
 
-// Port of erts/emulator/beam/erl_hl_timer.c:3063 (erts_cancel_port_timer), OTP-29.1.1.
-pub(crate) fn cancel_port_timer(_port: &crate::drv::Port, handle: u64) {
-    crate::erl_process::erts_scheduler().cancel_port_timer(handle);
+// Port of erts/emulator/beam/io.c (driver_cancel_timer), OTP-29.1.1.
+pub(crate) fn driver_cancel_timer(prt: &crate::drv::Port) {
+    crate::erl_process::timer::erts_cancel_port_timer(prt);
 }
 
-// Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
-pub(crate) fn read_port_timer(_port: &crate::drv::Port, handle: u64) -> i64 {
-    raw::read_port_timer(handle)
+/// `driver_read_timer`: the milliseconds left, 0 without a timer.
+// Port of erts/emulator/beam/io.c (driver_read_timer), OTP-29.1.1.
+pub(crate) fn driver_read_timer(prt: &crate::drv::Port) -> u64 {
+    crate::erl_process::timer::erts_read_port_timer(prt).max(0) as u64
 }
 
 pub(crate) fn release_port(port: &crate::drv::Port) {
     raw::schedule_release_port(port);
 }
 
+// `driver_monitor_process`, `driver_demonitor_process` and `driver_get_monitored_process` run
+// between DRV_MONITOR_LOOKUP_PORT_LOCK_PDL and DRV_MONITOR_UNLOCK_PDL: a driver thread holds
+// only the port data lock.
+
 // Port of erts/emulator/beam/io.c:7006 (do_driver_monitor_process), OTP-29.1.1.
 pub(crate) fn monitor_process(port: &crate::drv::Port, pid: u64, monitor: u64) -> bool {
     let target = Pid::from_data(pid);
-    if !port.scheduler().lookup(target) {
-        return false;
-    }
-    // erts_monitor_create(ERTS_MON_TYPE_PORT): the port keeps the origin half in
-    // ERTS_P_MONITORS, the target process gets the other one in a monitor signal.
     let reference = crate::monitor_link::InlineReference::ordinary(monitor);
-    let (origin, target_half) = crate::proc_create::ProcessMonitor::create(
-        crate::monitor_link::node_type::MONITOR_PORT,
-        reference.term(),
-        port.id(),
-        target.into(),
-        arinsal_term::Term::NIL,
-        None,
-    );
-    // The caller's prt->lock orders a racing erts_fire_port_monitor after the insert.
-    let sent = crate::erts_proc_sig_send_from(
-        port.id(),
-        target,
-        crate::Signal::Monitor { half: target_half },
-    );
-    if sent.is_err() {
-        // erts_monitor_release_both
-        return false;
-    }
-    port.monitors.with(port, |monitors| monitors.insert(origin));
-    true
+    port.with_drv_monitors(|monitors| {
+        // erts_monitor_create(ERTS_MON_TYPE_PORT): the port keeps the origin half in
+        // ERTS_P_MONITORS, the target process gets the other one in a monitor signal.
+        let (origin, target_half) = crate::proc_create::ProcessMonitor::create(
+            crate::monitor_link::node_type::MONITOR_PORT,
+            reference.term(),
+            port.id(),
+            target.into(),
+            arinsal_term::Term::NIL,
+            None,
+        );
+        // DRV_MONITOR_LOCK_PDL orders a racing erts_fire_port_monitor after the insert.
+        let sent = crate::erts_proc_sig_send_from(
+            port.id(),
+            target,
+            crate::Signal::Monitor { half: target_half },
+        );
+        if sent.is_err() {
+            // erts_monitor_release_both
+            return false;
+        }
+        monitors.insert(origin);
+        true
+    })
 }
 
 // Port of erts/emulator/beam/io.c:7059 (do_driver_demonitor_process), OTP-29.1.1.
 pub(crate) fn demonitor_process(port: &crate::drv::Port, monitor: u64) -> bool {
     let reference = crate::monitor_link::InlineReference::ordinary(monitor);
-    // erts_monitor_tree_lookup + erts_monitor_tree_delete, then
-    // erts_proc_sig_send_demonitor: the origin half goes to the target, which drops its half.
-    let Some(origin) = port
-        .monitors
-        .with(port, |monitors| monitors.remove(reference.term()))
-    else {
-        return false;
-    };
-    let pid = Pid::from_internal(origin.view().other());
-    let _ = crate::erts_proc_sig_send_from(port.id(), pid, crate::Signal::DemonitorOrigin(origin));
-    true
+    port.with_drv_monitors(|monitors| {
+        // erts_monitor_tree_lookup + erts_monitor_tree_delete, then
+        // erts_proc_sig_send_demonitor: the origin half goes to the target, which drops its
+        // half.
+        let Some(origin) = monitors.remove(reference.term()) else {
+            return false;
+        };
+        let pid = Pid::from_internal(origin.view().other());
+        let _ =
+            crate::erts_proc_sig_send_from(port.id(), pid, crate::Signal::DemonitorOrigin(origin));
+        true
+    })
 }
 
 // Port of erts/emulator/beam/io.c:7098 (do_driver_get_monitored_process), OTP-29.1.1:
 // `mon->other.item` of the origin half in ERTS_P_MONITORS.
 pub(crate) fn monitored_process(port: &crate::drv::Port, monitor: u64) -> Option<Term> {
     let reference = crate::monitor_link::InlineReference::ordinary(monitor);
-    port.monitors.with(port, |monitors| {
-        monitors.get(reference.term()).map(|origin| origin.other())
-    })
+    port.with_drv_monitors(|monitors| monitors.get(reference.term()).map(|origin| origin.other()))
 }
 
-// Port of erts/emulator/beam/io.c:7143 (erts_fire_port_monitor: erts_monitor_tree_delete
-// after the callback), OTP-29.1.1.
-pub(crate) fn remove_monitor(port: &crate::drv::Port, monitor: u64) {
-    let reference = crate::monitor_link::InlineReference::ordinary(monitor);
-    drop(
-        port.monitors
-            .with(port, |monitors| monitors.remove(reference.term())),
-    );
+/// The process behind `tmon`, which a driver port monitors, exited: the port runs its
+/// `process_exit` callback, then both halves go. Nothing runs when the origin half has already
+/// left `ERTS_P_MONITORS`. The caller holds the port lock.
+// Port of erts/emulator/beam/io.c:7143 (erts_fire_port_monitor), OTP-29.1.1.
+pub(crate) fn erts_fire_port_monitor(
+    prt: &crate::drv::Port,
+    tmon: crate::proc_create::ProcessMonitor,
+) {
+    debug_assert!(prt.lock().is_locked());
+    debug_assert!(tmon.view().is_target());
+    let reference = tmon.view().reference_term();
+    // erts_monitor_is_in_table(&mdp->origin), under DRV_MONITOR_LOCK_PDL.
+    if !prt.with_drv_monitors(|_| tmon.down_origin().is_some()) {
+        return;
+    }
+    let words = reference
+        .local_ref_numbers()
+        .expect("driver monitor reference");
+    prt.process_exit(crate::unique::ordinary_ref_key(words));
+    // Remove the monitor *after* the callback.
+    let origin = prt
+        .with_drv_monitors(|monitors| monitors.remove(reference))
+        .expect("the origin half stays in ERTS_P_MONITORS during process_exit");
+    crate::proc_create::ProcessMonitor::release_both(origin, tmon);
 }
 
 // Port of erts/emulator/beam/io.c:7318 (driver_lock_driver), OTP-29.1.1.
@@ -443,8 +464,13 @@ pub(crate) fn create_port(
         crate::trace::port_opened(&drv_port);
         // io.c (driver_create_port): a failed link still releases the port's
         // driver reference through the normal erts_port_free path.
-        if crate::erts_proc_sig_send_from(port_id, owner, crate::Signal::PortLink(port_id)).is_err()
-        {
+        let proc_lnk = crate::proc_create::ProcessMonitorData::link_signal(
+            crate::proc_create::port_link(port_id),
+        );
+        if crate::erts_proc_sig_send_link(None, port_id, owner, proc_lnk).is_err() {
+            drv_port
+                .links
+                .with(&drv_port, |links| links.remove(owner.into()));
             crate::ddll::port_closed(&driver);
             kill_port(&handle);
             return None;

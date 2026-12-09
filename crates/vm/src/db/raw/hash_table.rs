@@ -647,6 +647,19 @@ impl HashLocks {
         }
     }
 
+    /// `RLOCK_HASH` of a table `db_print_hash` marks thread safe while crash dumping:
+    /// `NULL`, no lock taken.
+    // Port of erts/emulator/beam/erl_db_hash.c (RLOCK_HASH: `tb->common.is_thread_safe`;
+    // db_print_hash), OTP-29.1.1.
+    pub(in crate::db) fn read_thread_safe(&self, hash: usize) -> HashReadLock<'_> {
+        let mask = self.count() - 1;
+        HashReadLock {
+            _guard: None,
+            mask,
+            index: hash & mask,
+        }
+    }
+
     /// Acquire `WLOCK_HASH_GET_LCK_AND_CTR`. A coarse table is already exclusively locked.
     // Port of erl_db_hash.c (WLOCK_HASH_GET_LCK_AND_CTR, wlock_after_failed_trylock), OTP-29.1.1.
     #[inline(always)]

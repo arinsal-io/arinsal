@@ -1181,6 +1181,53 @@ fn unblock_release_literal_area(block_rla_ref: u32) {
     }
 }
 
+/// The links and monitors of `process`, for a caller that blocks thread progress. An exiting
+/// process past `FREE` keeps them in its exit state, where the walk in progress has already
+/// destroyed some.
+// Port of erts/emulator/beam/erl_process.c (erts_debug_proc_monitor_link_foreach), OTP-29.1.1.
+pub(crate) fn erts_debug_proc_monitor_link_foreach(
+    process: &Process,
+    mut monitor_func: impl FnMut(ProcessMonitorRef<'_>),
+    mut link_func: impl FnMut(crate::monitor_link::LinkRef<'_>),
+) {
+    debug_assert!(arinsal_thr_progress::erts_thr_progress_is_blocking());
+    let state = process.proc_state().load(Ordering::Relaxed);
+    if state & psflg::FREE == 0 {
+        process.links().iter().for_each(&mut link_func);
+        process.monitors().iter().for_each(&mut monitor_func);
+        process.lt_monitors().iter().for_each(&mut monitor_func);
+        return;
+    }
+    // A finished exit, inactive but still queued, has nothing left, and its `p->u.terminate`
+    // holds `block_rla_ref` instead of the exit state.
+    if state & (psflg::ACTIVE | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) == 0 {
+        return;
+    }
+    // SAFETY: an active FREE process has yielded its exit, whose state is in `p->u.terminate`;
+    // no scheduler runs it while thread progress is blocked, so this is the only reference.
+    let ce_state = unsafe { &mut *process.termination_data().cast::<ExitCont>() };
+    match &mut ce_state.yield_state {
+        ExitYieldState::LinkTree(ys) if ce_state.phase == ExitPhase::Links => {
+            ys.debug_destroying_foreach(&mut link_func);
+        }
+        _ => ce_state.links.iter().for_each(&mut link_func),
+    }
+    match &mut ce_state.yield_state {
+        ExitYieldState::MonitorTree(ys) if ce_state.phase == ExitPhase::Monitors => {
+            ys.debug_destroying_foreach(&mut monitor_func);
+        }
+        _ => ce_state.monitors.iter().for_each(&mut monitor_func),
+    }
+    match &ce_state.yield_state {
+        ExitYieldState::MonitorList(ys) if ce_state.phase == ExitPhase::LtMonitors => {
+            ce_state
+                .lt_monitors
+                .debug_destroying_foreach(ys, &mut monitor_func);
+        }
+        _ => ce_state.lt_monitors.iter().for_each(&mut monitor_func),
+    }
+}
+
 /// Start process exit on the stack, or resume a yielded exit under MAIN.
 // Port of erts/emulator/beam/erl_process.c:14270-14285 (erts_continue_exit_process), OTP-29.1.1.
 pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData) {

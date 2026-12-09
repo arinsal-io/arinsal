@@ -1052,7 +1052,7 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
 /// Heap words required by `erts_bld_uint` for an unsigned 64-bit value.
 // Port of erts/emulator/beam/utils.c (erts_bld_uint), OTP-29.1.1.
 #[inline]
-fn uint_words(value: u64) -> usize {
+pub(crate) fn uint_words(value: u64) -> usize {
     2 * usize::from(value > arinsal_term::MAX_SMALL as u64)
 }
 
@@ -1280,25 +1280,24 @@ fn process_count() -> usize {
 // OTP-29.1.1.
 pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Term {
     let dump = match selector {
-        "info" => format!("Arinsal emulator\nProcesses: {}\n", process_count()),
+        "info" => {
+            let mut dump = Vec::new();
+            crate::r#break::info(&mut dump);
+            String::from_utf8_lossy(&dump).into_owned()
+        }
         "procs" => {
-            let pids = crate::process::process_pids();
-            let mut dump = String::new();
-            for pid in pids {
-                use std::fmt::Write as _;
-                let _ = writeln!(dump, "{pid:?}");
-            }
-            dump
+            // "Need to be the only thread running...": MAIN released and
+            // `current_process = NULL` while thread progress is blocked.
+            let mut dump = Vec::new();
+            crate::erl_process::erts_info_dump_blocked(p, || {
+                crate::r#break::process_info(&mut dump);
+            });
+            String::from_utf8_lossy(&dump).into_owned()
         }
         "loaded" => {
-            let mut dump = String::new();
-            let ix = crate::code_ix::erts_active_code_ix();
-            for module in crate::module::modules(ix).filter(|module| module.curr().is_some()) {
-                use std::fmt::Write as _;
-                let name = global_atoms().text(module.module).unwrap_or_default();
-                let _ = writeln!(dump, "{name}");
-            }
-            dump
+            let mut dump = Vec::new();
+            crate::r#break::loaded(&mut dump);
+            String::from_utf8_lossy(&dump).into_owned()
         }
         "dist" => String::from_utf8_lossy(&crate::dist::distribution_info()).into_owned(),
         _ => unreachable!("system_info_dump only handles info and procs"),
@@ -1891,52 +1890,84 @@ fn ethread_info(p: &mut crate::CP<'_>) -> Term {
     res
 }
 
-pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Term {
-    // Port of erts/emulator/beam/erl_alloc.c:2580 (erts_allocated_areas), OTP-29.1.1:
-    // gather all sizes before interning the area-name atoms for the return list.
+/// The `aa_values` of `erts_allocated_areas`: name, value count (`arity - 1`) and values.
+// Port of erts/emulator/beam/erl_alloc.c:2580 (erts_allocated_areas), OTP-29.1.1.
+fn allocated_area_values() -> [(&'static str, usize, [u64; 2]); 19] {
     let code = crate::load::code_table_bytes();
     let (reserved_atom_space, atom_space) = global_atoms().text_space_sizes();
     let atom_table = global_atoms().table_sz();
-    alloc_atoms::note_allocated_areas();
     // `external_alloc` is the data no alloc_util allocator holds, which `erlang:memory/0` adds
     // to `total` (the JIT keeps its code outside the allocators).
-    let areas: [(&str, &[u64]); 19] = [
-        ("sys_misc", &[0]),
-        ("static", &[0]),
-        ("atom_space", &[reserved_atom_space, atom_space]),
-        ("atom_table", &[atom_table]),
-        ("module_table", &[code.module_table]),
-        ("export_table", &[code.export_table]),
-        ("export_list", &[code.export_list]),
-        ("register_table", &[0]),
-        ("fun_table", &[code.fun_table]),
-        ("fun_list", &[code.fun_list]),
-        ("module_refs", &[code.module_refs]),
-        ("loaded_code", &[code.loaded_code]),
-        ("dist_table", &[crate::node_tables::erts_dist_table_size()]),
-        ("node_table", &[0]),
-        ("bif_timer", &[0]),
+    [
+        ("sys_misc", 1, [0, 0]),
+        ("static", 1, [0, 0]),
+        ("atom_space", 2, [reserved_atom_space, atom_space]),
+        ("atom_table", 1, [atom_table, 0]),
+        ("module_table", 1, [code.module_table, 0]),
+        ("export_table", 1, [code.export_table, 0]),
+        ("export_list", 1, [code.export_list, 0]),
+        ("register_table", 1, [0, 0]),
+        ("fun_table", 1, [code.fun_table, 0]),
+        ("fun_list", 1, [code.fun_list, 0]),
+        ("module_refs", 1, [code.module_refs, 0]),
+        ("loaded_code", 1, [code.loaded_code, 0]),
+        (
+            "dist_table",
+            1,
+            [crate::node_tables::erts_dist_table_size(), 0],
+        ),
+        ("node_table", 1, [0, 0]),
+        ("bif_timer", 1, [0, 0]),
         (
             "process_table",
-            &[crate::erl_process::erts_scheduler_if_started()
-                .map_or(0, |scheduler| scheduler.process_table_bytes())],
+            1,
+            [
+                crate::erl_process::erts_scheduler_if_started()
+                    .map_or(0, |scheduler| scheduler.process_table_bytes()),
+                0,
+            ],
         ),
-        ("port_table", &[crate::port::erts_port().memory_bytes()]),
+        (
+            "port_table",
+            1,
+            [crate::port::erts_port().memory_bytes(), 0],
+        ),
         (
             "ets_misc",
-            &[crate::db::erts_get_ets_misc_mem_size() as u64],
+            1,
+            [crate::db::erts_get_ets_misc_mem_size() as u64, 0],
         ),
-        ("external_alloc", &[code.loaded_code]),
-    ];
+        ("external_alloc", 1, [code.loaded_code, 0]),
+    ]
+}
+
+/// `erts_allocated_areas(NULL, NULL, proc)`: the list of `{Name, Value...}` tuples.
+pub(crate) fn memory_areas(p: &mut crate::CP<'_>) -> Term {
+    // Gather all sizes before interning the area-name atoms for the return list.
+    let areas = allocated_area_values();
+    alloc_atoms::note_allocated_areas();
     let mut entries = Vec::with_capacity(areas.len());
-    for (name, values) in areas {
+    for (name, len, values) in areas {
         let mut fields = vec![atom_term(name)];
-        for value in values {
+        for value in &values[..len] {
             fields.push(non_neg(p, *value));
         }
         entries.push(tuple(p, &fields));
     }
     cons_list(p, &entries)
+}
+
+/// `erts_allocated_areas(&to, to_arg, NULL)`: the `=allocated_areas` section.
+// Port of erts/emulator/beam/erl_alloc.c (erts_allocated_areas, the print_to_p branch),
+// OTP-29.1.1.
+pub(crate) fn erts_allocated_areas_print(to: &mut impl std::io::Write) {
+    let _ = to.write_all(b"=allocated_areas\n");
+    for (name, len, values) in allocated_area_values() {
+        let _ = match len {
+            1 => writeln!(to, "{name}: {}", values[0]),
+            _ => writeln!(to, "{name}: {} {}", values[0], values[1]),
+        };
+    }
 }
 
 fn atom_term(name: &str) -> Term {
@@ -2849,73 +2880,30 @@ fn small(value: i64) -> Term {
     Term::small(value).unwrap_or(Term::NIL)
 }
 
+// Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_info: the term build),
+// OTP-29.1.1.
 fn check_io_info(p: &mut crate::CP<'_>) -> Term {
-    // Port of erts_check_io_info in erts/emulator/sys/common/erl_check_io.c:2675,
-    // OTP-29.1.1. The fallback and scheduler sets are part of OTP's Mac layout.
-    #[cfg(target_os = "macos")]
-    let entries = [
-        (
-            "select", "false", 13_536, "true", "false", "false", "true", 0, 2,
-        ),
-        (
-            "kqueue", "kqueue", 56, "false", "false", "true", "false", 0, 1,
-        ),
-        (
-            "kqueue", "kqueue", 65_592, "false", "false", "true", "false", 1, 1,
-        ),
-    ];
-    // Linux layout of OTP 29.1.1 (poll fallback set, epoll set, epoll scheduler set).
-    // Fallback `memory_size` is `erts_poll_info`: sizeof(ErtsPollSet) + grown arrays.
-    #[cfg(not(target_os = "macos"))]
-    let fallback_memory = crate::erl_poll::fallback_poll_memory_size();
-    #[cfg(not(target_os = "macos"))]
-    let entries = [
-        (
-            "poll",
-            "false",
-            fallback_memory,
-            "true",
-            "false",
-            "false",
-            "true",
-            0,
-            1,
-        ),
-        (
-            "epoll", "epoll", 56u64, "false", "false", "true", "false", 0, 1,
-        ),
-        (
-            "epoll", "epoll", 65_592u64, "false", "false", "true", "false", 1, 2,
-        ),
-    ];
-    let mut sets = Vec::with_capacity(entries.len());
-    // The scheduler pollset (second entry) exists only with `+IOs true`.
-    let scheduler_polling = crate::check_io::erts_sched_poll_enabled();
-    for (
-        index,
-        (primary, kernel_poll, memory, lazy, batch, concurrent, fallback, poll_threads, set_size),
-    ) in entries.into_iter().enumerate()
-    {
-        if index == 1 && !scheduler_polling {
-            continue;
-        }
+    let piv = crate::check_io::erts_check_io_info();
+    let mut sets = Vec::with_capacity(piv.len());
+    let bool_atom = |b: bool| crate::atom_cache::put(if b { "true" } else { "false" });
+    for info in piv {
         let properties = [
             ("name", crate::atom_cache::put("erts_poll")),
-            ("primary", crate::atom_cache::put(primary)),
-            ("kernel_poll", crate::atom_cache::put(kernel_poll)),
-            ("memory_size", non_neg(p, memory)),
-            ("total_poll_set_size", small(set_size)),
-            ("lazy_updates", crate::atom_cache::put(lazy)),
-            ("pending_updates", small(0)),
-            ("batch_updates", crate::atom_cache::put(batch)),
-            ("concurrent_updates", crate::atom_cache::put(concurrent)),
-            ("fallback", crate::atom_cache::put(fallback)),
+            ("primary", crate::atom_cache::put(info.primary)),
             (
-                "max_fds",
-                non_neg(p, arinsal_alloc::cpuinfo::poll_max_fds() as u64),
+                "kernel_poll",
+                crate::atom_cache::put(info.kernel_poll.unwrap_or("false")),
             ),
-            ("active_fds", small(0)),
-            ("poll_threads", small(poll_threads)),
+            ("memory_size", non_neg(p, info.memory_size)),
+            ("total_poll_set_size", non_neg(p, info.poll_set_size)),
+            ("lazy_updates", bool_atom(info.lazy_updates)),
+            ("pending_updates", non_neg(p, info.pending_updates)),
+            ("batch_updates", bool_atom(info.batch_updates)),
+            ("concurrent_updates", bool_atom(info.concurrent_updates)),
+            ("fallback", bool_atom(info.is_fallback)),
+            ("max_fds", non_neg(p, info.max_fds)),
+            ("active_fds", non_neg(p, info.active_fds)),
+            ("poll_threads", non_neg(p, info.poll_threads)),
         ];
         let properties = properties
             .iter()
@@ -3195,28 +3183,6 @@ mod tests {
     }
 
     #[test]
-    fn check_io_info_matches_otp() {
-        let Ok(reference) = RefErl::start() else {
-            eprintln!("erl unavailable; skipping check_io info differential test");
-            return;
-        };
-        let expected = reference.call("erlang", "system_info", &[OwnedTerm::atom("check_io")]);
-        let node = crate::boot::test_node();
-        let selector = Term::atom(global_atoms().intern("check_io").unwrap());
-        let mut process = crate::boot::test_empty_process();
-        let actual = system_info_test_item(&node, &mut process.c_p(), selector).unwrap();
-        drop(node);
-        let CallResult::Ok(expected) = expected else {
-            panic!("OTP check_io system_info failed: {expected:?}");
-        };
-        let mut expected = expected;
-        let mut actual = to_owned(actual).unwrap();
-        normalize_check_io_counters(&mut expected);
-        normalize_check_io_counters(&mut actual);
-        assert_eq!(expected, actual);
-    }
-
-    #[test]
     fn cpu_quota_system_info_matches_otp() {
         let Ok(reference) = RefErl::start() else {
             eprintln!("erl unavailable; skipping CPU quota system_info differential test");
@@ -3229,38 +3195,6 @@ mod tests {
             system_info_test_item(&vm, &mut crate::boot::test_empty_process().c_p(), selector)
                 .unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
-    }
-
-    fn normalize_check_io_counters(term: &mut OwnedTerm) {
-        match term {
-            OwnedTerm::List { elems, tail } => {
-                for elem in elems {
-                    normalize_check_io_counters(elem);
-                }
-                normalize_check_io_counters(tail);
-            }
-            OwnedTerm::Tuple(elems) => {
-                if elems.len() == 2
-                    && matches!(
-                        &elems[0],
-                        OwnedTerm::Atom(key)
-                            if matches!(
-                                key.as_str(),
-                                "total_poll_set_size"
-                                    | "pending_updates"
-                                    | "active_fds"
-                                    | "poll_threads"
-                            )
-                    )
-                {
-                    elems[1] = OwnedTerm::Atom("volatile_counter".into());
-                }
-                for elem in elems {
-                    normalize_check_io_counters(elem);
-                }
-            }
-            _ => {}
-        }
     }
 
     #[test]

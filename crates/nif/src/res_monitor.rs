@@ -253,3 +253,12 @@ mod dyn_export {
         super::enif_demonitor_process(a0, a1, a2)
     }
 }
+
+/// `rsrc->type->module` and `rsrc->type->name` of the resource a target half monitors
+/// (`mon->other.ptr`), as `print_process_info` prints them.
+// Port of erts/emulator/beam/break.c (doit_print_monitor: ERTS_MON_TYPE_RESOURCE), OTP-29.1.1.
+pub fn monitored_resource_type(target: MonitorRef<'_, MonitorInfo, OriginMonitor>) -> (Term, Term) {
+    let bin = crate::raw::resource_monitor_binary(target.resource());
+    let resource = bin.downcast_ref::<Resource>().expect("a resource binary");
+    (resource.kind_module(), resource.kind_name())
+}

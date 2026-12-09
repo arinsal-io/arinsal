@@ -674,6 +674,21 @@ pub(crate) fn code_header_loc_index_to_cover_id(hdr: usize, index: usize) -> u32
     unsafe { *((*(hdr as *const BeamCodeHeader)).loc_index_to_cover_id as *const u32).add(index) }
 }
 
+/// `(lit->end - lit->start) * sizeof(Eterm)` of `hdr->literal_area`, 0 without one.
+// Port of erts/emulator/beam/break.c (code_size), OTP-29.1.1.
+pub(crate) fn code_header_literal_area_bytes(hdr: usize) -> usize {
+    // SAFETY: as for [`code_header_functions`]; a non-null `literal_area` is the module's
+    // initialized `ErtsLiteralArea`, owned by the header until purge.
+    unsafe {
+        let area = (*(hdr as *const BeamCodeHeader)).literal_area;
+        if area.is_null() {
+            return 0;
+        }
+        let (start, end) = (*area).range();
+        end - start
+    }
+}
+
 /// `hdr->attr_ptr[0..attr_size]` with `hdr->attr_size_on_heap`,
 /// `hdr->compile_ptr[0..compile_size]` with `hdr->compile_size_on_heap`, and
 /// `hdr->md5_ptr[0..MD5_SIZE]`, in the module's image.

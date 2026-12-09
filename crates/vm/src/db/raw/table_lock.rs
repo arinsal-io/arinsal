@@ -77,6 +77,21 @@ impl DbTable {
         }
     }
 
+    /// The table as `print_table` reads it: without `db_lock`, while every managed thread is
+    /// blocked (`erts_db_foreach_table` asserts `erts_thr_progress_is_blocking()`). The view
+    /// is never dropped, so no unlock follows.
+    // Port of erts/emulator/beam/erl_db.c (db_info_print, print_table), OTP-29.1.1.
+    pub(in crate::db) fn with_blocked_view<R>(
+        &self,
+        f: impl FnOnce(&TableReadGuard<'_>) -> R,
+    ) -> R {
+        let view = ManuallyDrop::new(TableReadGuard {
+            table: self,
+            on_locking_thread: PhantomData,
+        });
+        f(&view)
+    }
+
     /// Take the exclusive table lock.
     #[inline]
     pub fn write(&self) -> TableWriteGuard<'_> {

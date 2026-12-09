@@ -2,10 +2,10 @@
 //! runtime crate so the thread library, the allocators and the emulator reach it without a
 //! callback, as they all call erl_init.c's functions in erts.
 // Port of erts/emulator/beam/erl_init.c (erts_initialized, erts_exit, erts_exit_vv,
-// erts_exit_epilogue, erts_thr_fatal_error), OTP-29.1.1.
+// erts_exit_epilogue, erts_thr_fatal_error, erts_writing_erl_crash_dump), OTP-29.1.1.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// `erts_initialized`: set by `erl_start` once the preloaded modules are committed; a crash
 /// dump is written only after it.
@@ -16,8 +16,35 @@ pub fn erts_set_initialized() {
     ERTS_INITIALIZED.store(true, Ordering::Release);
 }
 
+/// `erts_no_crash_dump`: `-d` (`+d` on the erl command line) suppresses the crash dump of an
+/// `ERTS_ERROR_EXIT`.
+static ERTS_NO_CRASH_DUMP: AtomicBool = AtomicBool::new(false);
+
+/// `erts_no_crash_dump = 1` (erl_init.c `erl_start`, case `'d'`).
+pub fn erts_set_no_crash_dump() {
+    ERTS_NO_CRASH_DUMP.store(true, Ordering::Relaxed);
+}
+
+/// `erts_writing_erl_crash_dump` (sys.h `ERTS_IS_CRASH_DUMPING`): set once the dumping thread
+/// owns the node, so the dump may pass locks (atom.c, register.c, erl_node_tables.c, ...).
+static ERTS_WRITING_ERL_CRASH_DUMP: AtomicBool = AtomicBool::new(false);
+
+/// `ERTS_IS_CRASH_DUMPING`.
+pub fn erts_is_crash_dumping() -> bool {
+    ERTS_WRITING_ERL_CRASH_DUMP.load(Ordering::SeqCst)
+}
+
+/// `erts_atomic32_set_mb(&erts_writing_erl_crash_dump, 1)` (erl_crash_dump.c).
+pub fn erts_set_writing_erl_crash_dump() {
+    ERTS_WRITING_ERL_CRASH_DUMP.store(true, Ordering::SeqCst);
+}
+
+/// `erts_exit_code`: the mode `erts_exit_vv` stored for `erts_exit_epilogue`.
+static ERTS_EXIT_CODE: AtomicU8 = AtomicU8::new(ExitMode::Abort as u8);
+
 /// `erts_exit` modes (sys.h `ERTS_DUMP_EXIT`, `ERTS_ERROR_EXIT`, `ERTS_ABORT_EXIT`).
 #[derive(Clone, Copy)]
+#[repr(u8)]
 pub enum ExitMode {
     /// `ERTS_DUMP_EXIT`: crash dump, then `exit(1)`.
     Dump,
@@ -30,7 +57,7 @@ pub enum ExitMode {
 /// `erts_exit(mode, slogan)`.
 pub fn erts_exit(mode: ExitMode, slogan: &str) -> ! {
     erts_exit_vv_report(mode, slogan.as_bytes());
-    erts_exit_epilogue(mode)
+    erts_exit_epilogue()
 }
 
 /// `erts_exit_vv` up to `erts_exit_epilogue`: print the slogan (`erl_error`), then, for
@@ -46,19 +73,26 @@ pub fn erts_exit_vv_report(mode: ExitMode, slogan: &[u8]) {
     let _ = stderr.write_all(b"\r\n");
     let _ = stderr.flush();
     drop(stderr);
-    if matches!(mode, ExitMode::Error | ExitMode::Dump) && ERTS_INITIALIZED.load(Ordering::Acquire)
-    {
-        crate::erl_crash_dump::erl_crash_dump_v(slogan);
+    ERTS_EXIT_CODE.store(mode as u8, Ordering::Relaxed);
+    let dump = match mode {
+        ExitMode::Error => !ERTS_NO_CRASH_DUMP.load(Ordering::Relaxed),
+        ExitMode::Dump => true,
+        ExitMode::Abort => false,
+    };
+    if dump && ERTS_INITIALIZED.load(Ordering::Acquire) {
+        crate::raw::erl_crash_dump_v(slogan);
     }
 }
 
-/// `erts_exit_epilogue` for the fatal modes: `exit(1)` after a dump exit, else `abort()`.
+/// `erts_exit_epilogue(flush)` for the fatal modes `erts_exit_vv` stored in `erts_exit_code`:
+/// `exit(1)` after a dump exit, else `abort()`. erl_crash_dump.c's size-limited writer calls
+/// it directly once the dump reached `ERL_CRASH_DUMP_BYTES`.
 // Port of erts/emulator/beam/erl_init.c (erts_exit_epilogue), OTP-29.1.1.
-fn erts_exit_epilogue(mode: ExitMode) -> ! {
-    match mode {
-        ExitMode::Dump => std::process::exit(1),
-        ExitMode::Error | ExitMode::Abort => std::process::abort(),
+pub fn erts_exit_epilogue() -> ! {
+    if ERTS_EXIT_CODE.load(Ordering::Relaxed) == ExitMode::Dump as u8 {
+        std::process::exit(1)
     }
+    std::process::abort()
 }
 
 /// `erts_thr_fatal_error`: report a failed thread-library operation and end the node.

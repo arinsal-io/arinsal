@@ -362,6 +362,24 @@ pub(crate) fn async_ready(p: &crate::drv::Port, data: *mut std::ffi::c_void) -> 
     need_free
 }
 
+/// `erts_get_heart_port()`: the id of the live port registered as `heart_port`, found by an
+/// immediate atom compare over the port table, so a crash dump never takes the atom or the
+/// register lock a crashing thread may hold.
+// Port of erts/emulator/beam/io.c:7762 (erts_get_heart_port), OTP-29.1.1.
+pub(crate) fn erts_get_heart_port() -> Option<Term> {
+    let mut heart_port = None;
+    crate::port::erts_port().for_each(|port| {
+        // "only examine undead or alive ports"; "immediate atom compare".
+        if heart_port.is_none()
+            && port.is_valid()
+            && port.registered_atom() == Some(arinsal_term::atoms::HEART_PORT)
+        {
+            heart_port = Some(port.id());
+        }
+    });
+    heart_port
+}
+
 /// Close every viable socket through its driver's `emergency_close` before a crash dump is
 /// written (the epmd sockets above all).
 // Port of erts/emulator/beam/io.c:7785 (erts_emergency_close_ports), OTP-29.1.1.

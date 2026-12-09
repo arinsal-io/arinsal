@@ -89,6 +89,11 @@ impl ProcSigRpc {
         Self(header.cast())
     }
 
+    /// `sizeof(ErtsProcSigRPC)`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_signal_size,
+    // ERTS_SIG_Q_OP_RPC), OTP-29.1.1.
+    pub(crate) const SIGNAL_BYTES: usize = size_of::<ErtsProcSigRPC>();
+
     fn fields(&self) -> &ErtsProcSigRPC {
         // SAFETY: owning the signal keeps its initialized fields live.
         unsafe { self.0.as_ref() }
@@ -296,7 +301,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     }
                 }
                 Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(&op),
-                Signal::PortLink(port) => crate::port::owner_exit(process.pid(), noproc, port),
                 Signal::ProcessInfo(request) => {
                     crate::signals::reply_request_failure(esdp, &process, &request);
                 }
@@ -594,14 +598,14 @@ pub(crate) unsafe fn handle_cont_signals(
                     let node = sig_cont(c_p).remove_nm_sig(signal, None);
                     let link =
                         crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
-                    let from = Pid::from_internal(link.view().other());
+                    // The pid or the port the link is to.
+                    let from = link.view().other();
                     if let Err(duplicate) = (*Process::links_at(c_p)).lookup_insert(link) {
                         drop(duplicate);
                     } else if crate::trace::is_traced_word(
                         probe.erts_trace_flags(),
                         crate::trace::PROCS,
-                    ) && let Some(from) = from.to_term()
-                    {
+                    ) {
                         crate::trace::trace_proc(
                             probe.process(),
                             arinsal_term::atoms::GETTING_LINKED,

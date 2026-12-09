@@ -4,10 +4,11 @@
 //! `bif_table[].f` body called with `(c_p, reg, I)`.
 
 use super::bif::{bif_badarg, bif_error, bif_system_limit, erts_bif_prep_error};
+use super::sys::{sint_words, uint_words};
 use arinsal_arith::big::{term_to_uword, to_i64, to_u64};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, atoms, exc};
+use arinsal_term::{HeapAlloc, HeapReservation, ProcessHeapHandle};
+use arinsal_term::{Term, TermBuilder, atoms, exc, map2_at};
 use raw::{
     ATOMICS_PER_CACHE_LINE, AtomicsRef, CountersRef, ERTS_ATOMIC64_SIZE, atomics_per_counter,
 };
@@ -130,29 +131,29 @@ fn atomics_compare_exchange(p: &mut crate::CP<'_>, x: &[Term]) -> Term {
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_info_1), OTP-29.1.1.
 fn atomics_info(p: &mut crate::CP<'_>, x: &[Term]) -> Term {
+    const MAP4_SZ: usize = 12;
     raw::get_atomics_ref(x[0], |array, _, memory| {
-        let maximum = if array.is_signed() {
-            signed_term(p, i64::MAX)
+        let max = if array.is_signed() {
+            i64::MAX as u64
         } else {
-            integer_term(p, u64::MAX)
+            u64::MAX
         };
-        let minimum = if array.is_signed() {
-            signed_term(p, i64::MIN)
-        } else {
-            integer_term(p, 0)
-        };
-        let size = integer_term(p, array.vlen() as u64);
-        let memory = integer_term(p, memory as u64);
-        let mut heap = ProcessHeapHandle(p.heap_mut());
-        arinsal_maps::from_list(
-            &[
-                (Term::atom(atoms::MAX), maximum),
-                (Term::atom(atoms::MIN), minimum),
-                (Term::atom(atoms::SIZE), size),
-                (Term::atom(atoms::MEMORY), memory),
-            ],
-            &mut heap,
-        )
+        let min = if array.is_signed() { i64::MIN } else { 0 };
+        let (vlen, memory) = (array.vlen() as u64, memory as u64);
+        let hsz = uint_words(max) + sint_words(min) + uint_words(vlen) + uint_words(memory);
+        // `erts_produce_heap(&factory, hsz, MAP4_SZ)`: the map goes in the same factory.
+        let mut factory = HeapReservation::with_extra(p.heap_mut(), hsz, MAP4_SZ);
+        let mut bld = TermBuilder::new(&mut factory);
+        let keys = [atoms::MAX, atoms::MIN, atoms::SIZE, atoms::MEMORY].map(Term::atom);
+        let values = [
+            bld.int_from_u64(max),
+            bld.int_from_i64(min),
+            bld.int_from_u64(vlen),
+            bld.int_from_u64(memory),
+        ];
+        // erts_map_from_ks_and_vs sorts the keys with their values.
+        bld.flatmap_from_arrays(&keys, &values)
+            .expect("the keys are distinct")
     })
     .unwrap_or_else(|| erts_bif_prep_error(p, exc::EXC_BADARG))
 }
@@ -397,16 +398,20 @@ fn counters_put(p: &mut crate::CP<'_>, x: &[Term]) -> Term {
 
 // Port of erts/emulator/beam/erl_bif_counters.c (erts_internal_counters_info_1), OTP-29.1.1.
 fn counters_info(p: &mut crate::CP<'_>, x: &[Term]) -> Term {
+    const MAP2_SZ: usize = 8;
     raw::get_counters_ref(x[0], |array, _, memory| {
-        let size = integer_term(p, array.arity() as u64);
-        let memory = integer_term(p, memory as u64);
-        let mut heap = ProcessHeapHandle(p.heap_mut());
-        arinsal_maps::from_list(
-            &[
-                (Term::atom(atoms::SIZE), size),
-                (Term::atom(atoms::MEMORY), memory),
-            ],
-            &mut heap,
+        let (arity, memory) = (array.arity() as u64, memory as u64);
+        let hsz = MAP2_SZ + uint_words(arity) + uint_words(memory);
+        let mut hp = HeapReservation::new(p.heap_mut(), hsz);
+        let mut bld = TermBuilder::new(&mut hp);
+        let size_value = bld.int_from_u64(arity);
+        let memory_value = bld.int_from_u64(memory);
+        map2_at(
+            hp.alloc_halloc(MAP2_SZ),
+            Term::atom(atoms::MEMORY),
+            memory_value,
+            Term::atom(atoms::SIZE),
+            size_value,
         )
     })
     .unwrap_or_else(|| erts_bif_prep_error(p, exc::EXC_BADARG))

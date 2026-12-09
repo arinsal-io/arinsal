@@ -175,6 +175,16 @@ impl DistEntryHead {
         unsafe { &*std::ptr::from_ref(self).cast::<R>() }
     }
 
+    /// The fields under `dep->rwmtx` read without the lock while crash dumping, as dist.c
+    /// info_dist_entry reads `dep->mld`.
+    // Port of erts/emulator/beam/dist.c (info_dist_entry), OTP-29.1.1.
+    pub fn rw_crash_dumping(&self) -> &DistEntryRw {
+        debug_assert!(arinsal_thr_progress::erl_init::erts_is_crash_dumping());
+        // SAFETY: the crash-dumping thread has blocked every other managed thread
+        // (erts_thr_progress_fatal_error_block), each writer of the cell among them.
+        unsafe { &*self.rw.0.get() }
+    }
+
     /// `erts_de_rlock(dep)` for external.c, which reads only [`DistEntryRw`].
     // Port of erts/emulator/beam/dist.h (erts_de_rlock), OTP-29.1.1.
     pub fn rlock(&self) -> DeReadLock<'_> {
@@ -233,4 +243,18 @@ impl DistEntryHead {
         // excludes its writers.
         unsafe { (*std::ptr::addr_of!((*rw).cache)).as_deref() }
     }
+}
+
+/// `erts_node_table` without `erts_node_table_rwmtx`, as erl_node_tables.c reads it while
+/// crash dumping (`int lock = !ERTS_IS_CRASH_DUMPING`).
+// Port of erts/emulator/beam/erl_node_tables.c (erts_node_table_info, erts_print_node_info),
+// OTP-29.1.1.
+pub(crate) fn node_table_crash_dumping(
+    table: &crate::rwmutex::FrequentReadRwLock<crate::Hash>,
+) -> &crate::Hash {
+    debug_assert!(arinsal_thr_progress::erl_init::erts_is_crash_dumping());
+    // SAFETY: the crash-dumping thread has blocked every other managed thread
+    // (erts_thr_progress_fatal_error_block), each writer of the table among them, so the hash
+    // does not change while this shared reference lives.
+    unsafe { &*table.data_ptr() }
 }

@@ -833,6 +833,27 @@ impl ErtsRunQueueProcs {
         }
     }
 
+    /// Each entry of `rq->procs.prio[j]`, every queue `j` from first to last, read without
+    /// `rq->mtx`: the crash dump and the blocked `system_info(procs)` walk the run queues
+    /// while the threads that change them are blocked.
+    // Port of erts/emulator/beam/break.c (process_info: the FREE processes of the run
+    // queues), OTP-29.1.1.
+    pub(crate) fn foreach_blocked(&self, mut f: impl FnMut(ProcPtr)) {
+        debug_assert!(
+            crate::erl_crash_dump::erts_is_crash_dumping()
+                || arinsal_thr_progress::erts_thr_progress_is_blocking()
+        );
+        for queue in 0..PROC_QUEUES {
+            // SAFETY: every managed thread is blocked, so no scheduler links or unlinks
+            // entries of this queue meanwhile; erts reads `first`/`next` the same way.
+            let mut p = unsafe { (*self.prio.get())[queue].first };
+            while let Some(entry) = p {
+                f(entry);
+                p = entry.next();
+            }
+        }
+    }
+
     /// `enqueue_process(runq, prio, p)` without the length update: link `p` (a process or a
     /// proxy) at the tail of the queue of `prio` with `p->schedule_count` set from `prio`.
     // Port of erts/emulator/beam/erl_process.c:3957 (enqueue_process) and :3940

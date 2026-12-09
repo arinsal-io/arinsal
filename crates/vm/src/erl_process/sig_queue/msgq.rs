@@ -344,16 +344,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
                 size += std::mem::size_of::<RecvMarker>();
             } else {
                 size += OwnedSignal::<T>::ERTS_MESSAGE_BYTES;
-                let node = raw::typed::<T>(node);
-                let message = OwnedSignal::<T>::message_words_mut_of(node);
-                if message.data.is_some() {
-                    let words = if message.is_external() {
-                        crate::process::erts_msg_attached_data_size_aux(message)
-                    } else {
-                        OwnedSignal::<T>::attached_heap_frag_size_of(node)
-                    };
-                    size += words * word;
-                }
+                size += erts_msg_attached_data_size(raw::typed::<T>(node)) * word;
             }
         }
         size
@@ -639,6 +630,23 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         let save = self.q().save;
         // SAFETY: `save` is a `next` field of this list; `load_next` confirmed a node.
         Sig::load_next(save).map(|_| raw::owned_signal(unsafe { self.unlink_at(save) }))
+    }
+}
+
+/// `erts_msg_attached_data_size(mp)` of a queued message node: 0 without attached data, the
+/// decoded size of an undecoded distribution message, else the used words of its heap
+/// fragments.
+///
+/// Contract: `node` is a live message node of the caller's process, which holds MAIN.
+// Port of erts/emulator/beam/erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
+pub(crate) fn erts_msg_attached_data_size<T: SignalHost>(node: NonNull<SignalNode<T>>) -> usize {
+    let message = OwnedSignal::<T>::message_words_mut_of(node);
+    if message.data.is_none() {
+        0
+    } else if message.is_external() {
+        crate::process::erts_msg_attached_data_size_aux(message)
+    } else {
+        OwnedSignal::<T>::attached_heap_frag_size_of(node)
     }
 }
 

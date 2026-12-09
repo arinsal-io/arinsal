@@ -321,6 +321,35 @@ fn tree_delete_walk_checks_the_budget_before_each_node_but_the_resumed_one() {
     assert_eq!(walk(&mut tree, &mut yield_state, 7), (7, vec![]));
 }
 
+/// `erts_debug_link_tree_destroying_foreach`: a yielded delete walk still holds exactly the
+/// links it has not handed to its callback, which is what the node reference table of an
+/// exiting process counts.
+#[test]
+fn yielded_tree_delete_walk_shows_the_links_it_still_holds() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let key = |term: Term| term.word() >> 4;
+    let mut tree = MonLnkTree::<Link>::default();
+    for number in 1..=100 {
+        tree.insert(Link::create(node_type::LINK_PROC, pid(number), 0));
+    }
+    let mut yield_state = None;
+    let mut deleted = Vec::new();
+    loop {
+        tree.foreach_delete_yielding(&mut yield_state, 7, |link, _| {
+            deleted.push(key(link.view().other()));
+            1
+        });
+        let Some(state) = yield_state.as_mut() else {
+            break;
+        };
+        let mut keys = deleted.clone();
+        state.debug_destroying_foreach(|link| keys.push(key(link.other())));
+        keys.sort_unstable();
+        assert_eq!(keys, (1..=100).collect::<Vec<_>>());
+    }
+    assert_eq!(deleted.len(), 100);
+}
+
 /// `(&arg->root, func, arg, ...)`: the member root is cleared by the first call, the callback
 /// writes its argument, and a resumed walk leaves what the member holds then.
 #[test]

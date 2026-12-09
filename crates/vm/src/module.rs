@@ -26,6 +26,12 @@ fn module_tables() -> &'static ModuleTables {
     MODULE_TABLES.get().expect("init_module_table has run")
 }
 
+/// `module_info(to, to_arg)`: `index_info` of the active module table.
+// Port of erts/emulator/beam/module.c (module_info), OTP-29.1.1.
+pub(crate) fn module_info(to: &mut impl std::io::Write) {
+    module_tables().index_info(crate::code_ix::erts_active_code_ix(), to);
+}
+
 /// Copy the active module instances into the staging index under staging permission.
 // Port of erts/emulator/beam/module.c (module_start_staging), OTP-29.1.1.
 pub(crate) fn module_start_staging() {

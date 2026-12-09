@@ -14,7 +14,7 @@ fn slot_map_matches_hash_h() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     // hash.h:108 (hash_get_slot) with the shift `hash_init` picks for the atom table (the
     // shift itself is asserted by `arinsal_alloc::hash`'s own test).
-    let hash = Hash::init(ErtsAlcType::ATOM_TABLE, 3 * 3000 / 4);
+    let hash = Hash::init(ErtsAlcType::ATOM_TABLE, "atom_tab", 3 * 3000 / 4);
     assert_eq!(hash.slot_of(atom_hvalue("false")), 3389);
     assert_eq!(hash.slot_of(atom_hvalue("ok")), 3104);
 }

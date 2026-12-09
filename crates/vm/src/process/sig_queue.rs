@@ -210,19 +210,6 @@ impl crate::CP<'_> {
         traced: bool,
     ) -> i32 {
         match signal {
-            // Port of erts/emulator/beam/erl_proc_sig_queue.c:6636-6646 (ERTS_SIG_Q_OP_LINK) for a
-            // link whose origin is a port.
-            crate::Signal::PortLink(id) => {
-                if let Err(duplicate) = self
-                    .links_mut()
-                    .lookup_insert(crate::proc_create::port_link(id))
-                {
-                    drop(duplicate);
-                } else {
-                    self.trace_link_signal(arinsal_term::atoms::GETTING_LINKED, id);
-                }
-                0
-            }
             // Port of erl_bif_info.c:4998-5022 (proc_sig_block), OTP-29.1.1.
             crate::Signal::ProcSigBlock(milliseconds) => {
                 if milliseconds > 0 {
@@ -1443,4 +1430,108 @@ pub(crate) fn erts_proc_sig_send_monitor_down(
         false,
     );
     drop(target);
+}
+
+/// `erts_proc_sig_signal_size(sig)`: the bytes a queued non-message signal occupies, by its
+/// operation and type as erts switches on them. A signal erts keeps in a structure of its own
+/// is sized by the structure this port keeps it in: the host structure of a host-overlaid node
+/// (`ErtsSigUnlinkOp`, `ErtsSigGroupLeader`, ...), else the signal node with its value and
+/// inline heap fragment.
+///
+/// Contract: `sig` is a live non-message node of a queue of the caller's process, which holds
+/// MAIN.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_signal_size), OTP-29.1.1.
+pub(crate) fn erts_proc_sig_signal_size(
+    sig: std::ptr::NonNull<arinsal_term::message::SignalNode<Event>>,
+) -> usize {
+    type Node = crate::OwnedSignal<Event>;
+    type Half = crate::proc_create::ProcessMonitorData;
+    use crate::monitor_link::UnlinkOp;
+
+    if crate::RecvMarker::is_marker_node(sig.cast()) {
+        // ERTS_SIG_Q_OP_RECV_MARK: sizeof(ErtsRecvMarker).
+        return std::mem::size_of::<crate::RecvMarker>();
+    }
+    let tag = Node::tag_of(sig);
+    debug_assert!(sigtag::is_signal(tag));
+    let (op, ty) = (sigtag::op(tag), sigtag::ty(tag));
+    // A host-overlaid node is the header of its structure; a value node's value names it.
+    let header = sig.cast::<u8>();
+    let value = Node::value_of(sig).map(|event| &event.payload);
+    // `sizeof(ErtsMessageRef) + ERTS_HEAP_FRAG_SIZE(hfrag.alloc_size)` and the `hfrag.next`
+    // chain: the node, with its value when it carries one.
+    let node_and_frags = || {
+        let node = if sigtag::has_value(tag) {
+            Node::signal_node_bytes_of(sig)
+        } else {
+            let alloc = Node::hfrag_alloc_size_of(sig);
+            Node::MESSAGE_REF_BYTES
+                + if alloc == 0 {
+                    0
+                } else {
+                    arinsal_term::message::erts_heap_frag_size(alloc)
+                }
+        };
+        node + Node::hfrag_next_bytes_of(sig)
+    };
+    match op {
+        sigtag::OP_EXIT | sigtag::OP_EXIT_LINKED | sigtag::OP_MONITOR_DOWN => match value {
+            _ if ty == sigtag::TYPE_GEN_EXIT => {
+                Node::hfrag_alloc_size_of(sig) * std::mem::size_of::<Term>()
+                    + Node::ERTS_MESSAGE_BYTES
+                    - std::mem::size_of::<Term>()
+            }
+            Some(Signal::MonitorDownHalf { half, .. }) => half.view().size(),
+            Some(_) => node_and_frags(),
+            None => Half::host_signal_size(tag, header),
+        },
+        sigtag::OP_ADJ_MSGQ
+        | sigtag::OP_SYNC_SUSPEND
+        | sigtag::OP_PERSISTENT_MON_MSG
+        | sigtag::OP_IS_ALIVE
+        | sigtag::OP_DIST_SPAWN_REPLY
+        | sigtag::OP_NIF_SELECT => node_and_frags(),
+        sigtag::OP_ALTACT_MSG => {
+            Node::MESSAGE_REF_BYTES
+                + match ty {
+                    sigtag::TYPE_HEAP => 0,
+                    sigtag::TYPE_HEAP_FRAG => Node::data_heap_frag_bytes_of(sig),
+                    // ERTS_SIG_Q_TYPE_OFF_HEAP, and the distribution types that keep their
+                    // data in the node's inline fragment as an off-heap one does.
+                    _ => {
+                        arinsal_term::message::erts_heap_frag_size(Node::hfrag_alloc_size_of(sig))
+                            + Node::hfrag_next_bytes_of(sig)
+                    }
+                }
+        }
+        sigtag::OP_DEMONITOR | sigtag::OP_MONITOR | sigtag::OP_LINK => match value {
+            Some(Signal::Monitor { half } | Signal::DemonitorOrigin(half)) => half.view().size(),
+            // ERTS_SIG_Q_TYPE_DIST_PROC_DEMONITOR, and the port and dist links this port
+            // queues as values: the signal node holds the reference or link data.
+            Some(_) => node_and_frags(),
+            None => Half::host_signal_size(tag, header),
+        },
+        sigtag::OP_UNLINK | sigtag::OP_UNLINK_ACK => match value {
+            Some(Signal::DistUnlink(_) | Signal::DistUnlinkAck(_)) => {
+                node_and_frags() + std::mem::size_of::<crate::DistUnlinkOp>()
+            }
+            Some(_) => node_and_frags(),
+            None => UnlinkOp::SIGNAL_BYTES,
+        },
+        sigtag::OP_GROUP_LEADER => crate::GroupLeaderRequest::signal_size(match value {
+            Some(Signal::GroupLeader(request)) => request.header(),
+            _ => header,
+        }),
+        sigtag::OP_FLUSH => node_and_frags(),
+        sigtag::OP_TRACE_CHANGE_STATE => crate::erl_process::TraceInfo::SIGNAL_BYTES,
+        sigtag::OP_PROCESS_INFO => crate::ProcessInfoRequest::signal_size(match value {
+            Some(Signal::ProcessInfo(request)) => request.header(),
+            _ => header,
+        }),
+        sigtag::OP_RPC => match value {
+            Some(Signal::Rpc(_)) | None => crate::process::sig_queue::raw::ProcSigRpc::SIGNAL_BYTES,
+            Some(_) => node_and_frags(),
+        },
+        _ => unreachable!("unknown signal op {op}"),
+    }
 }

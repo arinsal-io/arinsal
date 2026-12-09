@@ -13,6 +13,7 @@ mod bs_construct_error_info_differential;
 mod call_time_accounting_differential;
 mod call_time_compile_differential;
 mod call_time_toggle_concurrent_bif;
+mod check_io_pollsets_differential;
 mod cli_boot;
 mod crash_regressions;
 mod debug_bifs;

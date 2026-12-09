@@ -7,6 +7,6 @@ use arinsal_alloc::typed::ErtsAlcType;
 #[test]
 fn hash_init_picks_the_shift_of_hash_c() {
     let _ = arinsal_alloc::typed::configure(1, 0);
-    let hash = Hash::init(ErtsAlcType::ATOM_TABLE, 3 * 3000 / 4);
+    let hash = Hash::init(ErtsAlcType::ATOM_TABLE, "atom_tab", 3 * 3000 / 4);
     assert_eq!(hash.shift, 52);
 }

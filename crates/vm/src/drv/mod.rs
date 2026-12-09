@@ -34,7 +34,6 @@ mod raw;
 pub mod sched_stat;
 mod select;
 mod task;
-mod timer;
 
 pub(crate) use erl_async::erts_async_max_threads;
 pub use erl_async::{
@@ -49,7 +48,6 @@ mod threads;
 use arinsal_drv::erl_io_queue::ErtsIOQueue;
 use arinsal_drv::{errno_id, thr_queue};
 pub use msacc::raw::erts_msacc_init_thread;
-pub use timer::PortTimerReceiver;
 mod msacc {
     pub(super) mod raw;
 }
@@ -624,7 +622,7 @@ pub struct Port {
     /// `prt->drv_ptr`, kept alive by the port's DDLL reference until `erts_port_free`.
     driver: io::DriverPtr,
     /// `prt->common.timer`.
-    timer: AtomicU64,
+    pub(crate) timer: AtomicU64,
     /// `prt->common.u.alive.started_interval`.
     pub(crate) started_interval: AtomicU64,
     /// `prt->common.u.alive.reg`, protected by `prt->lock`.
@@ -645,7 +643,7 @@ pub struct Port {
     /// `prt->sched`: the port's task queues and scheduling flags.
     sched: port_task::PortSched,
     /// `prt->timeout_task`.
-    timeout_task: port_task::ErtsPortTaskHandle,
+    pub(crate) timeout_task: port_task::ErtsPortTaskHandle,
     /// The port's own `erts_mtx_t` when the driver has no driver lock; `prt->lock` is this
     /// or `drv->lock` ([`Port::lock`]).
     lock: Option<std::pin::Pin<Box<ports::raw::PortMtx>>>,
@@ -869,7 +867,7 @@ impl Port {
             .then(|| Box::pin(ports::raw::PortMtx::new()));
         Port {
             id: AtomicU64::new(arinsal_term::Term::NON_VALUE.tagged_word()),
-            timer: AtomicU64::new(timer::PTMR_NONE),
+            timer: AtomicU64::new(crate::erl_process::PTMR_NONE),
             started_interval: AtomicU64::new(0),
             reg: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             release: crate::port::PortRelease::default(),
@@ -1185,7 +1183,7 @@ impl Port {
 
     /// Clean up a port whose `start` failed before `kill_port` (io.c:747).
     pub fn cleanup_failed_start(&self) {
-        self.cancel_timer();
+        crate::erl_process::timer::erts_cancel_port_timer(self);
         self.cleanup_io();
     }
 
@@ -1355,7 +1353,9 @@ impl Port {
 
     /// Port of io.c:3725 (terminate_port): cancel the timer before the driver's stop callback.
     pub fn stop(&self) {
-        self.cancel_timer();
+        if self.timer.load(Ordering::Relaxed) != crate::erl_process::PTMR_NONE {
+            crate::erl_process::timer::erts_cancel_port_timer(self);
+        }
         debug_assert!(self.live());
         if let Some(stop) = self.driver.callbacks.stop {
             // SAFETY: drv_data came from start and stop runs once.

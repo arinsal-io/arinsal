@@ -1,6 +1,7 @@
 pub use crate::proc_ref::raw::with_task_main_lock;
 mod emulator;
 mod ets;
+pub(crate) use ets::erts_sched_ets_tables;
 
 use super::{DirtySignalHandlers, ErtsGcInfo, ErtsSchedSuspend, SchedulerSuspend};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
@@ -152,4 +153,18 @@ fn esdp_of(vesdp: *mut c_void) -> &'static super::ErtsSchedulerData {
     // SAFETY: `erts_start_schedulers` is the only creator of these threads and passes an
     // `ERTS_SCHEDULER_IX` / `ERTS_DIRTY_*_SCHEDULER_IX` entry, which lives for the whole run.
     unsafe { &*vesdp.cast_const().cast::<super::ErtsSchedulerData>() }
+}
+
+/// `esdp->current_port->common.id`, read without a lock as the crash dump does (`NULL` when
+/// the scheduler runs no port).
+// Port of erts/emulator/beam/erl_process.c (erts_print_scheduler_info: "Current Port"),
+// OTP-29.1.1.
+pub(crate) fn current_port_id(esdp: &crate::ErtsSchedulerData) -> Option<arinsal_term::Term> {
+    let head = esdp.current_port.get();
+    // SAFETY: `esdp->current_port` points at the prefix of a live port while the scheduler
+    // executes it; the crash dump reads it with the schedulers stopped by the fatal block.
+    let id = unsafe { head.as_ref() }?
+        .id
+        .load(std::sync::atomic::Ordering::Relaxed);
+    Some(arinsal_term::raw::term_from_bits(id))
 }

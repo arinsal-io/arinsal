@@ -62,8 +62,8 @@ pub use raw::{
 };
 pub use res_monitor::{
     ResourceMonitor, enif_demonitor_process, enif_monitor_process, erts_fire_nif_monitor,
-    erts_nif_demonitored, monitored_resource_ref, remove_resource_monitor, resource_monitor,
-    resource_monitor_not_sent,
+    erts_nif_demonitored, monitored_resource_ref, monitored_resource_type, remove_resource_monitor,
+    resource_monitor, resource_monitor_not_sent,
 };
 pub use resources::{
     LibraryRefs, enif_alloc_resource, enif_get_resource, enif_init_resource_type,

@@ -2,13 +2,14 @@
 //! Port of erts/emulator/beam/erl_node_tables.c, OTP-29.1.1.
 
 pub(crate) mod raw;
+pub(crate) mod references;
 
 use crate::Pid;
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_external::dist::{DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, ErtsDistOutputBuf};
 pub(crate) use arinsal_term::raw::node_table::DeOwned;
 use arinsal_term::{Atom, DistEntryHead, HashEntry, HashFunctions, HashValue, Term};
-pub(crate) use raw::{DeReadLock, DeWriteLock};
+pub(crate) use raw::{DeReadLock, DeWriteLock, DistTables, erts_dist_table_info};
 use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -534,7 +535,8 @@ pub(crate) fn dhandle_to_dist_entry(dhandle: Term) -> Option<(DistEntryRef, u32)
 // Port of erts/emulator/beam/erl_node_tables.c (erts_dist_table_size) and hash.c
 // (hash_table_sz), OTP-29.1.1.
 pub(crate) fn erts_dist_table_size() -> u64 {
-    let table = raw::dist_table_rlock();
+    let lock = !crate::erl_crash_dump::erts_is_crash_dumping();
+    let table = raw::dist_table_read(lock);
     let dist_entries: isize = [
         DeList::Hidden,
         DeList::Visible,
@@ -581,7 +583,7 @@ fn start_timer_delete_dist_entry(vdep: *mut ()) {
     if delay == 0 {
         prepare_try_delete_dist_entry(vdep.cast());
     } else if delay > 0 {
-        crate::natives::erl_hl_timer::raw::start_timer_callback(
+        crate::erl_process::timer::erts_start_timer_callback(
             delay as u64,
             prepare_try_delete_dist_entry_callback,
             vdep as usize,
@@ -899,6 +901,12 @@ pub(crate) fn erts_set_dist_entry_not_connected(dep: &DistEntry, entry: &mut DeW
 /// lock.
 pub(crate) fn erts_dist_table_rlock() -> raw::DistTableRead {
     raw::dist_table_rlock()
+}
+
+/// The dist table and its lists, under the read lock only when `lock` (`int lock =
+/// !ERTS_IS_CRASH_DUMPING`), or unlocked with thread progress blocked.
+pub(crate) fn erts_dist_table_read(lock: bool) -> raw::DistTableRead {
+    raw::dist_table_read(lock)
 }
 
 /// Parameters of one `nodeup`/`nodedown` notification shared across all matching subscribers.
