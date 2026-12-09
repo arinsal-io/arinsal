@@ -204,3 +204,40 @@ fn disconnect_with_queued_dist_output_matches_erl() {
         normalize(&expected)
     );
 }
+
+/// dist.c `erts_is_this_node_alive` (`erlang:is_alive/0`): a dynamic node name (persistent term
+/// `{erts_internal, dynamic_node_name}`) counts as alive for `monitor(process, {Name, Node})` and
+/// `monitor_node/2,3`, while `erts_dsig_prepare` still sees `erts_is_alive == 0`, so both go down
+/// at once with `noconnection`. Without the dynamic name they raise `badarg` / `notalive`.
+#[test]
+fn dynamic_node_name_monitors_match_erl() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let expression = format!(
+        "P=fun(T) -> io:format(\"~p~n\",[T]) end, \
+         N=list_to_atom(\"dn_nobody{unique}@localhost\"), \
+         E=fun(F) -> try F() of _ -> ok catch C:R -> {{C,R}} end end, \
+         P({{before,E(fun() -> erlang:monitor(process,{{foo,N}}) end), \
+             E(fun() -> erlang:monitor_node(N,true) end)}}), \
+         ok=erts_internal:dynamic_node_name(true), \
+         P({{dyn,erlang:is_alive(),node()}}), \
+         R=erlang:monitor(process,{{foo,N}}), \
+         P({{mon,receive {{'DOWN',R,process,{{foo,N}},W}} -> W after 10000 -> timeout end}}), \
+         true=erlang:monitor_node(N,true), \
+         P({{nodedown,receive {{nodedown,N}} -> ok after 10000 -> timeout end}}), \
+         ok=erts_internal:dynamic_node_name(false), \
+         P({{after_off,E(fun() -> erlang:monitor(process,{{foo,N}}) end), \
+             E(fun() -> erlang:monitor_node(N,true) end)}}), \
+         halt()."
+    );
+    let expected = run(std::path::Path::new("erl"), &expression);
+    assert_eq!(
+        normalize(&expected),
+        "{before,{error,badarg},{error,notalive}}\n{dyn,true,nonode@nohost}\n{mon,noconnection}\n{nodedown,ok}\n{after_off,{error,badarg},{error,notalive}}"
+    );
+    assert_eq!(
+        normalize(&run(&arinsal_binary(), &expression)),
+        normalize(&expected)
+    );
+}
