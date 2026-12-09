@@ -1,11 +1,9 @@
 //! Test support: erts 29.1.1's own x86 code (`erl +JDdump true`) and GNU `as`, the reference
 //! the x86 emitters are byte-compared against (priv-docs/design/x86_ibox_guide.md).
 
+use arinsal_test_child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// `ECHILD` (Linux and macOS).
-const ECHILD: i32 = 10;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -50,7 +48,7 @@ fn dump_dir() -> Option<&'static PathBuf> {
             .args(["60", "erl", "-noshell", "-noinput", "-eval", &script])
             .stdin(std::process::Stdio::null())
             .current_dir(&private)
-            .status()
+            .status_polled()
             .is_ok_and(|status| status.success());
         // Boot modules are dumped while they load. Extra stdlib/kernel modules are loaded
         // in this same node so their dumps share the atoms.bin written afterwards.
@@ -78,7 +76,7 @@ fn dump_dir() -> Option<&'static PathBuf> {
                 .args(["-eval", &eval])
                 .stdin(std::process::Stdio::null())
                 .current_dir(&private)
-                .status()
+                .status_polled()
                 .is_ok_and(|status| status.success());
         if dumped && dump_dir_ready(&private) {
             let _ = std::fs::remove_dir_all(&dir);
@@ -173,7 +171,7 @@ pub fn erts_beams(modules: &[&str]) -> Option<Vec<Vec<u8>>> {
         .args(["60", "erl", "-noshell", "-eval"])
         .arg(eval)
         .current_dir(&dir)
-        .output()
+        .output_polled()
         .ok()?;
     if !output.status.success() {
         eprintln!(
@@ -251,7 +249,7 @@ pub fn generated_misc_emitters_dump() -> Option<String> {
                 .args(options)
                 .args(["-noshell", "-eval", eval])
                 .current_dir(&dir)
-                .output()
+                .output_polled()
         };
         let set_tuple_output = run(&[], set_tuple_eval).ok()?;
         assert!(
@@ -613,12 +611,7 @@ pub fn gnu_as(lines: &[String]) -> Option<Vec<u8>> {
     let src = format!(".intel_syntax noprefix\n.text\n{}\n", text.join("\n"));
     let (s, o, bin) = (dir.join("f.s"), dir.join("f.o"), dir.join("f.bin"));
     std::fs::write(&s, src).ok()?;
-    // A node in the same process ignores SIGCHLD as erts does, so the kernel reaps the
-    // child and `wait` reports ECHILD: the output file then tells whether it ran.
-    let ok = |cmd: &mut Command| match cmd.status() {
-        Ok(status) => status.success(),
-        Err(error) => error.raw_os_error() == Some(ECHILD),
-    };
+    let ok = |cmd: &mut Command| cmd.status_polled().is_ok_and(|status| status.success());
     let built = ok(Command::new("as").arg("--64").arg("-o").arg(&o).arg(&s))
         && ok(Command::new("objcopy")
             .args(["-O", "binary", "-j", ".text"])
@@ -645,39 +638,37 @@ pub fn beam_register(operand: &str) -> Option<crate::common::args::ArgVal> {
         return None;
     }
     match base {
-        "rbx" => Some(ArgVal::X(disp / 8)),
-        "rsp" => Some(ArgVal::Y(disp / 8)),
+        "rbx" => Some(ArgVal::xreg(disp / 8)),
+        "rsp" => Some(ArgVal::yreg(disp / 8)),
         _ => None,
     }
 }
 
 /// erts 29.1.1 x86-64 `Process` field offsets in the dumps (`[r13+N]`), with Arinsal's
 /// `ProcessHeader` offset of the same field.
-pub const ERTS_PROCESS_OFFSETS: &[(i32, i32)] = {
-    use crate::common::process::erts_host_offset;
+pub const ERTS_PROCESS_OFFSETS: [(i32, i32); 20] = {
     use crate::x86::beam_asm::process;
-    &[
+    [
         (0, process::SELF_PID),
         (80, process::HTOP),
         (88, process::STOP),
-        #[cfg(target_os = "linux")]
         (96, process::FRAME_POINTER),
-        (erts_host_offset(104), process::FREASON),
-        (erts_host_offset(112), process::FVALUE),
-        (erts_host_offset(120), process::FCALLS),
-        (erts_host_offset(133), process::ARITY),
-        (erts_host_offset(192), process::HEAP),
-        (erts_host_offset(200), process::HEND),
-        (erts_host_offset(248), process::I),
-        (erts_host_offset(256), process::CATCHES),
-        (erts_host_offset(288), process::FTRACE),
-        (erts_host_offset(464), process::CURRENT),
-        (erts_host_offset(124), process::FLAGS),
-        (erts_host_offset(528), process::OFF_HEAP_OVERHEAD),
-        (erts_host_offset(544), process::MBUF),
-        (erts_host_offset(568), process::MBUF_SZ),
-        (erts_host_offset(584), process::BIN_VHEAP_SZ),
-        (erts_host_offset(488), process::HIGH_WATER),
+        (104, process::FREASON),
+        (112, process::FVALUE),
+        (120, process::FCALLS),
+        (133, process::ARITY),
+        (192, process::HEAP),
+        (200, process::HEND),
+        (248, process::I),
+        (256, process::CATCHES),
+        (288, process::FTRACE),
+        (464, process::CURRENT),
+        (124, process::FLAGS),
+        (528, process::OFF_HEAP_OVERHEAD),
+        (544, process::MBUF),
+        (568, process::MBUF_SZ),
+        (584, process::BIN_VHEAP_SZ),
+        (488, process::HIGH_WATER),
     ]
 };
 
@@ -802,7 +793,7 @@ pub fn erts_to_arinsal(line: &str) -> String {
         // an MFA (`foo/2`) from `aligned_label`.
         line = format!("{{disp32}} {line}");
     }
-    for &(erts, ours) in ERTS_PROCESS_OFFSETS {
+    for (erts, ours) in ERTS_PROCESS_OFFSETS {
         let from = if erts == 0 {
             "[r13]".to_string()
         } else {
@@ -1776,7 +1767,7 @@ pub fn erts_dump_of(modules: &[(&str, &str, &[&str])]) -> Option<Vec<String>> {
             .args(*flags)
             .arg(format!("{name}.erl"))
             .current_dir(&dir)
-            .status()
+            .status_polled()
             .is_ok_and(|status| status.success());
         if !compiled {
             eprintln!("skipping: erlc failed or is not available");
@@ -1789,7 +1780,7 @@ pub fn erts_dump_of(modules: &[(&str, &str, &[&str])]) -> Option<Vec<String>> {
         .args(["60", "erl", "+D", "+JDdump", "true", "-noshell", "-eval"])
         .arg(format!("{loads}halt()."))
         .current_dir(&dir)
-        .status()
+        .status_polled()
         .is_ok_and(|status| status.success());
     let dumps = modules
         .iter()
@@ -1918,8 +1909,7 @@ mod tests {
         let allowed: std::collections::BTreeSet<i32> =
             crate::common::process::ERTS_X86_64_PROCESS_OFFSETS
                 .iter()
-                .filter(|(name, _)| *name != "frame_pointer" || cfg!(target_os = "linux"))
-                .map(|(_, offset)| crate::common::process::erts_host_offset(*offset))
+                .map(|(_, offset)| *offset)
                 .collect();
         let mut unknown = std::collections::BTreeSet::new();
         let mut seen = std::collections::BTreeSet::new();

@@ -2,6 +2,7 @@
 //!
 //! Port of erts/emulator/beam/jit/arm/instr_records.cpp, OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_a64::enc::{Cond, Gpr};
 
 use crate::rt::addr;
@@ -137,8 +138,14 @@ impl BeamModuleAssembler {
         self.mov_arg(ARG3, id)?;
         self.mov_arg(ARG4, name)?;
         let local = match id {
-            ArgVal::Immediate(_) => true,
-            ArgVal::Literal(index) => !matches!(self.beamfile_get_literal(index) & 7, 1 | 2),
+            ArgVal {
+                ty: Type::Immediate,
+                ..
+            } => true,
+            ArgVal {
+                ty: Type::Literal,
+                val: index,
+            } => !matches!(self.beamfile_get_literal(index as i64) & 7, 1 | 2),
             _ => false,
         };
         let target = if local {
@@ -312,26 +319,36 @@ impl BeamModuleAssembler {
     /// `mov_arg(Dst, ARG1)`.
     fn store_record_result(&mut self, dst: ArgVal) -> Result<(), ModuleError> {
         match dst {
-            ArgVal::X(index) if index < 6 => {
+            ArgVal {
+                ty: Type::XReg,
+                val: index,
+            } if index < 6 => {
                 self.code
                     .emit(|e| e.mov_reg(X[index as usize], Gpr::x(0)))?;
                 Ok(())
             }
-            ArgVal::X(index) if index < 1024 => {
+            ArgVal {
+                ty: Type::XReg,
+                val: index,
+            } if index < 1024 => {
                 self.code.emit(|e| {
                     e.str_uoff(
                         Gpr::x(0),
                         SCHEDULER_REGS,
-                        crate::arm::beam_asm::x_ref(index),
+                        crate::arm::beam_asm::x_ref(index as u32),
                     )
                 })?;
                 Ok(())
             }
-            ArgVal::Y(index) => {
+            ArgVal {
+                ty: Type::YReg,
+                val: index,
+            } => {
                 let offset = index.checked_mul(8).ok_or(ModuleError::InvalidOperand(
                     "record destination offset overflow",
                 ))?;
-                self.code.emit(|e| e.str_uoff(Gpr::x(0), E, offset))?;
+                self.code
+                    .emit(|e| e.str_uoff(Gpr::x(0), E, offset as u32))?;
                 Ok(())
             }
             _ => Err(ModuleError::InvalidOperand(

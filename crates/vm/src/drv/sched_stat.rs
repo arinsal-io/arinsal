@@ -88,22 +88,35 @@ pub fn record_port_execution(migrated: bool) {
     }
 }
 
-/// Enable, disable, or clear the global scheduling counters.
+/// `ERTS_SCHED_STAT_MODIFY_*` (erl_process.h).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErtsSchedStatModify {
+    /// `ERTS_SCHED_STAT_MODIFY_DISABLE`.
+    Disable = 1,
+    /// `ERTS_SCHED_STAT_MODIFY_ENABLE`.
+    Enable = 2,
+    /// `ERTS_SCHED_STAT_MODIFY_CLEAR`.
+    Clear = 3,
+}
+
+/// Enable, disable, or clear the global scheduling counters. The caller has released its MAIN
+/// lock (`system_flag_2`); enable/disable run with thread progress blocked.
 // Port of erts/emulator/beam/erl_process.c:11949-11972 (erts_sched_stat_modify), OTP-29.1.1.
-pub fn modify(action: &str) {
-    match action {
-        "enable" | "disable" => {
-            SCHED_STAT
-                .enabled
-                .store(action == "enable", Ordering::SeqCst);
+pub fn erts_sched_stat_modify(esdp: &crate::ErtsSchedulerData, what: ErtsSchedStatModify) {
+    match what {
+        ErtsSchedStatModify::Enable | ErtsSchedStatModify::Disable => {
+            crate::erts_thr_progress_block_with_main_released(esdp, || {
+                SCHED_STAT
+                    .enabled
+                    .store(what == ErtsSchedStatModify::Enable, Ordering::SeqCst);
+            });
         }
-        "clear" => {
+        ErtsSchedStatModify::Clear => {
             let mut stats = SCHED_STAT.lock.lock();
             for stat in stats.iter_mut() {
                 *stat = PriorityStat::default();
             }
         }
-        _ => unreachable!("caller validates scheduling statistics action"),
     }
 }
 

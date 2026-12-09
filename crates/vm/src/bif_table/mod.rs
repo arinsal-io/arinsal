@@ -706,13 +706,13 @@ const fn bif_implementations() -> [Option<Bif>; BIF_SIZE] {
     table[bif_index("erlang", "nodes", 0)] = Some(crate::natives::node::nodes_0);
     table[bif_index("erlang", "nodes", 2)] = Some(crate::natives::node::nodes_2);
     table[bif_index("erlang", "halt", 2)] = Some(crate::natives::node::halt_2);
-    table[bif_index("erlang", "system_flag", 2)] = Some(crate::natives::sys::system_flag_2);
-    table[bif_index("erlang", "display", 1)] = Some(crate::natives::sys::display_1);
-    table[bif_index("erlang", "display_string", 2)] = Some(crate::natives::sys::display_string_2);
+    table[bif_index("erlang", "system_flag", 2)] = Some(crate::natives::bif::system_flag_2);
+    table[bif_index("erlang", "display", 1)] = Some(crate::natives::bif::display_1);
+    table[bif_index("erlang", "display_string", 2)] = Some(crate::natives::bif::display_string_2);
     table[bif_index("erts_internal", "term_to_string", 2)] =
-        Some(crate::natives::sys::term_to_string_2);
+        Some(crate::natives::bif::term_to_string_2);
     table[bif_index("erts_internal", "scheduler_wall_time", 1)] =
-        Some(crate::natives::sys::scheduler_wall_time_1);
+        Some(crate::natives::bif::scheduler_wall_time_1);
     table[bif_index("erts_internal", "processes_next", 1)] =
         Some(crate::natives::proc::processes_next_1);
     table[bif_index("erts_internal", "open_port", 2)] =

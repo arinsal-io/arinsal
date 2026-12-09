@@ -26,12 +26,12 @@ pub const OTP_RELEASE: &str = env!("ARINSAL_OTP_RELEASE");
 pub const ERTS_VERSION: &str = env!("ARINSAL_ERTS_VERSION");
 
 use arinsal_etf::OwnedTerm;
-use child::ChildExt as _;
+use child::{ChildExt as _, CommandExt as _, ReapedChild};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
@@ -110,7 +110,7 @@ pub trait Vm {
 
 type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<OwnedTerm, String>>>>>;
 struct Process {
-    child: Child,
+    child: ReapedChild,
     stdin: ChildStdin,
     pending: Pending,
 }
@@ -138,8 +138,7 @@ impl RefErl {
     /// Start the endpoint with emulator arguments such as `+D`.
     pub fn start_with_erl_args(args: &[&str]) -> Result<Self, Error> {
         let erl_args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        // Read OTP_VERSION from the install tree. A child `erl -eval` + waitpid fails with
-        // ECHILD once the in-process runtime has `sys_signal(SIGCHLD, SIG_IGN)`.
+        // OTP_VERSION from the install tree, as `erlang:system_info(otp_release)` reads it.
         let (release, exact) = otp_release_and_version()?;
         if release != OTP_RELEASE {
             return Err(Error::Protocol(format!(
@@ -184,10 +183,8 @@ impl RefErl {
         let bytes = codec::encode(&OwnedTerm::Tuple(xs))?;
         let (tx, rx) = mpsc::channel();
         let mut process = self.process.lock().unwrap();
-        match child_exited(&mut process.child) {
-            Ok(true) => *process = spawn(&server_ebin(), &self.erl_args)?,
-            Ok(false) => {}
-            Err(error) => return Err(error.into()),
+        if process.child.try_wait()?.is_some() {
+            *process = spawn(&server_ebin(), &self.erl_args)?;
         }
         process.pending.lock().unwrap().insert(id, tx);
         let result = process
@@ -403,7 +400,7 @@ fn ensure_server_beam(source: &Path, ebin: &Path) -> Result<(), Error> {
         .arg(source)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_reaped()?;
     match compile.wait_polled() {
         Ok(status) if status.success() => {}
         Ok(status) => {
@@ -417,7 +414,6 @@ fn ensure_server_beam(source: &Path, ebin: &Path) -> Result<(), Error> {
                 String::from_utf8_lossy(&stderr)
             )));
         }
-        Err(error) if is_echild(&error) => {}
         Err(error) => return Err(error.into()),
     }
 
@@ -490,19 +486,6 @@ fn read_otp_version() -> Result<(String, String), Error> {
     Ok((release, exact))
 }
 
-fn child_exited(child: &mut Child) -> io::Result<bool> {
-    match child.try_wait() {
-        Ok(Some(_)) => Ok(true),
-        Ok(None) => Ok(false),
-        Err(error) if is_echild(&error) => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
-fn is_echild(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(libc::ECHILD)
-}
-
 /// Factor by which every hang limit of a differential test is stretched.
 ///
 /// `DIFFTEST_TIMEOUT_SCALE` wins. An aarch64 test process on a host that registers qemu-user for
@@ -548,7 +531,7 @@ fn spawn(ebin: &std::path::Path, erl_args: &[String]) -> Result<Process, Error> 
     if scale != 1 {
         command.env("DIFFTEST_TIMEOUT_SCALE", scale.to_string());
     }
-    let mut child = command.spawn()?;
+    let mut child = command.spawn_reaped()?;
     let stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
@@ -990,7 +973,7 @@ mod internal_tests {
         {
             let mut p = erl.process.lock().unwrap();
             p.child.kill().unwrap();
-            p.child.wait().unwrap();
+            p.child.wait_polled().unwrap();
         }
         assert_eq!(
             erl.call("erlang", "abs", &[OwnedTerm::Int(-5)]),

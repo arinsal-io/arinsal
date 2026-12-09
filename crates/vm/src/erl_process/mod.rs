@@ -43,11 +43,13 @@ pub mod erl_process_psd;
 pub mod erl_time_sup;
 mod erl_trace;
 mod msacc_request_raw;
+mod sched_wall_time;
 use erl_trace::TraceMessageQueues;
 pub use erl_trace::{
     ErtsTracee, ErtsTracerRef, F_SENSITIVE, F_TRACE_RECEIVE, F_TRACE_SOL, F_TRACE_SOL1, TraceInfo,
     TracerRefSnapshot,
 };
+pub(crate) use sched_wall_time::erts_sched_wall_time_request;
 pub(crate) mod mailbox;
 pub use arinsal_term::monitor_link;
 pub(crate) mod proc_ref;
@@ -152,7 +154,7 @@ use std::fmt;
 use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
 use std::thread;
 use std::time::Duration;
@@ -179,90 +181,178 @@ pub(crate) static ERTS_SCHED_BALANCE_UTIL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub(crate) static ERTS_RUNQ_SUPERVISION_INTERVAL: AtomicU64 = AtomicU64::new(0);
 
-/// The `-sbwt*` levels `erts_sched_set_busy_wait_threshold` accepts.
-const BUSY_WAIT_LEVELS: [&str; 6] = ["none", "very_short", "short", "medium", "long", "very_long"];
-/// The `-swt*` levels `erts_sched_set_wakeup_other_threshold` accepts.
-const WAKEUP_OTHER_LEVELS: [&str; 5] = ["very_low", "low", "medium", "high", "very_high"];
-/// The `-swct` levels `erts_sched_set_wake_cleanup_threshold` accepts.
-const WAKE_CLEANUP_LEVELS: [&str; 5] = ["very_lazy", "lazy", "medium", "eager", "very_eager"];
+// Port of erts/emulator/beam/erl_process.c:71-84 (ERTS_SCHED_SYS_SLEEP_SPINCOUNT_*,
+// ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_*, ERTS_SCHED_TSE_SLEEP_SPINCOUNT_FACT), OTP-29.1.1.
+const ERTS_SCHED_SYS_SLEEP_SPINCOUNT_VERY_LONG: i32 = 40;
+const ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_VERY_LONG: i32 = 1000;
+const ERTS_SCHED_SYS_SLEEP_SPINCOUNT_LONG: i32 = 20;
+const ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_LONG: i32 = 1000;
+const ERTS_SCHED_SYS_SLEEP_SPINCOUNT_MEDIUM: i32 = 10;
+const ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_MEDIUM: i32 = 1000;
+const ERTS_SCHED_SYS_SLEEP_SPINCOUNT_SHORT: i32 = 10;
+const ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_SHORT: i32 = 0;
+const ERTS_SCHED_SYS_SLEEP_SPINCOUNT_VERY_SHORT: i32 = 5;
+const ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_VERY_SHORT: i32 = 0;
+const ERTS_SCHED_SYS_SLEEP_SPINCOUNT_NONE: i32 = 0;
+const ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_NONE: i32 = 0;
+const ERTS_SCHED_TSE_SLEEP_SPINCOUNT_FACT: i32 = 1000;
 
-// Port of erts/emulator/beam/erl_process.c (sched_busy_wait_params, sched_wakeup_other_params,
-// wake_cleanup params), OTP-29.1.1: the level each scheduler type was given, as 1 + its index
-// in the level table (0: the type's default).
-static SCHED_BUSY_WAIT_PARAMS: [AtomicU8; 3] = [const { AtomicU8::new(0) }; 3];
-static SCHED_WAKEUP_OTHER_THRESHOLD: [AtomicU8; 3] = [const { AtomicU8::new(0) }; 3];
-static SCHED_WAKE_CLEANUP_THRESHOLD: AtomicU8 = AtomicU8::new(0);
-/// `sched_wakeup_other_params[ERTS_SCHED_NORMAL].type == legacy` (`-sws legacy`).
-pub(crate) static SCHED_WAKEUP_OTHER_LEGACY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// `ErtsBusyWaitParams`: the spin counts of one scheduler type's sleep.
+// Port of erts/emulator/beam/erl_process.c:161 (ErtsBusyWaitParams), OTP-29.1.1.
+struct ErtsBusyWaitParams {
+    aux_work: AtomicI32,
+    tse: AtomicI32,
+}
 
-fn set_level(slot: &AtomicU8, levels: &[&str], arg: &str) -> i32 {
-    match levels.iter().position(|level| *level == arg) {
-        Some(ix) => {
-            slot.store(ix as u8 + 1, Ordering::Relaxed);
-            0
+impl ErtsBusyWaitParams {
+    const fn new() -> Self {
+        Self {
+            aux_work: AtomicI32::new(0),
+            tse: AtomicI32::new(0),
         }
-        None => libc::EINVAL,
     }
 }
 
-fn level(slot: &AtomicU8, levels: &[&'static str]) -> Option<String> {
-    match slot.load(Ordering::Relaxed) {
-        0 => None,
-        ix => Some(levels[usize::from(ix) - 1].to_owned()),
+/// `sched_busy_wait_params[type]`, zero until `erts_early_init_scheduling` sets the defaults
+/// and erl_start's `-sbwt*` switches override them, all before the scheduler threads start.
+// Port of erts/emulator/beam/erl_process.c:166 (sched_busy_wait_params), OTP-29.1.1.
+static SCHED_BUSY_WAIT_PARAMS: [ErtsBusyWaitParams; 3] = [const { ErtsBusyWaitParams::new() }; 3];
+
+/// `erts_early_init_scheduling(max_no_aux_work_threads)`: the aux-work timeout storage, then
+/// each scheduler type's wakeup-other and busy-wait defaults. `early_init` calls it just before
+/// `erts_alloc_init`.
+// Port of erts/emulator/beam/erl_process.c:5796 (erts_early_init_scheduling), OTP-29.1.1.
+pub(crate) fn erts_early_init_scheduling(max_no_aux_work_threads: usize) {
+    aux_work_tmo::aux_work_timeout_early_init(max_no_aux_work_threads);
+    for kind in [
+        SchedulerType::Normal,
+        SchedulerType::DirtyCpu,
+        SchedulerType::DirtyIo,
+    ] {
+        erts_sched_set_wakeup_other_threshold(kind, "medium");
+        erts_sched_set_wakeup_other_type(kind, "default");
+        erts_sched_set_busy_wait_threshold(kind, "medium");
     }
+    erts_sched_set_busy_wait_threshold(SchedulerType::DirtyCpu, "short");
+    erts_sched_set_busy_wait_threshold(SchedulerType::DirtyIo, "short");
+}
+
+// Port of erts/emulator/beam/erl_process.c:168 (sched_get_busy_wait_params), OTP-29.1.1.
+#[inline(always)]
+fn sched_get_busy_wait_params(esdp: &ErtsSchedulerData) -> &'static ErtsBusyWaitParams {
+    &SCHED_BUSY_WAIT_PARAMS[esdp.sched_type as usize]
 }
 
 /// `erts_sched_set_busy_wait_threshold(type, str)`: 0, or `EINVAL` for an unknown level.
 // Port of erts/emulator/beam/erl_process.c:5852 (erts_sched_set_busy_wait_threshold), OTP-29.1.1.
 pub(crate) fn erts_sched_set_busy_wait_threshold(kind: SchedulerType, arg: &str) -> i32 {
-    set_level(
-        &SCHED_BUSY_WAIT_PARAMS[kind as usize],
-        &BUSY_WAIT_LEVELS,
-        arg,
-    )
+    let params = &SCHED_BUSY_WAIT_PARAMS[kind as usize];
+    let (sys_sched, aux_work_fact) = match arg {
+        "very_long" => (
+            ERTS_SCHED_SYS_SLEEP_SPINCOUNT_VERY_LONG,
+            ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_VERY_LONG,
+        ),
+        "long" => (
+            ERTS_SCHED_SYS_SLEEP_SPINCOUNT_LONG,
+            ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_LONG,
+        ),
+        "medium" => (
+            ERTS_SCHED_SYS_SLEEP_SPINCOUNT_MEDIUM,
+            ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_MEDIUM,
+        ),
+        "short" => (
+            ERTS_SCHED_SYS_SLEEP_SPINCOUNT_SHORT,
+            ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_SHORT,
+        ),
+        "very_short" => (
+            ERTS_SCHED_SYS_SLEEP_SPINCOUNT_VERY_SHORT,
+            ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_VERY_SHORT,
+        ),
+        "none" => (
+            ERTS_SCHED_SYS_SLEEP_SPINCOUNT_NONE,
+            ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_NONE,
+        ),
+        _ => return libc::EINVAL,
+    };
+    params.tse.store(
+        sys_sched * ERTS_SCHED_TSE_SLEEP_SPINCOUNT_FACT,
+        Ordering::Relaxed,
+    );
+    params
+        .aux_work
+        .store(sys_sched * aux_work_fact, Ordering::Relaxed);
+    0
+}
+
+/// `ErtsSchedWakeupOtherThreshold`.
+// Port of erts/emulator/beam/erl_process.c:5549 (ErtsSchedWakeupOtherThreshold), OTP-29.1.1.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum ErtsSchedWakeupOtherThreshold {
+    VeryHigh,
+    High,
+    Medium,
+    Low,
+    VeryLow,
+}
+
+/// `ErtsSchedWakeupOtherType`.
+// Port of erts/emulator/beam/erl_process.c:5557 (ErtsSchedWakeupOtherType), OTP-29.1.1.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum ErtsSchedWakeupOtherType {
+    Default,
+    Legacy,
 }
 
 /// `erts_sched_set_wakeup_other_threshold(type, str)`.
 // Port of erts/emulator/beam/erl_process.c:5814 (erts_sched_set_wakeup_other_threshold),
 // OTP-29.1.1.
 pub(crate) fn erts_sched_set_wakeup_other_threshold(kind: SchedulerType, arg: &str) -> i32 {
-    set_level(
-        &SCHED_WAKEUP_OTHER_THRESHOLD[kind as usize],
-        &WAKEUP_OTHER_LEVELS,
-        arg,
-    )
+    use ErtsSchedWakeupOtherThreshold as T;
+    let threshold = match arg {
+        "very_high" => T::VeryHigh,
+        "high" => T::High,
+        "medium" => T::Medium,
+        "low" => T::Low,
+        "very_low" => T::VeryLow,
+        _ => return libc::EINVAL,
+    };
+    SCHED_WAKEUP_OTHER_PARAMS[kind as usize]
+        .threshold
+        .store(threshold as u8, Ordering::Relaxed);
+    0
 }
 
 /// `erts_sched_set_wakeup_other_type(type, str)`: `default` or `legacy`.
 // Port of erts/emulator/beam/erl_process.c:5838 (erts_sched_set_wakeup_other_type), OTP-29.1.1.
 pub(crate) fn erts_sched_set_wakeup_other_type(kind: SchedulerType, arg: &str) -> i32 {
-    let legacy = match arg {
-        "default" => false,
-        "legacy" => true,
+    let type_ = match arg {
+        "default" => ErtsSchedWakeupOtherType::Default,
+        "legacy" => ErtsSchedWakeupOtherType::Legacy,
         _ => return libc::EINVAL,
     };
-    if kind == SchedulerType::Normal {
-        SCHED_WAKEUP_OTHER_LEGACY.store(legacy, Ordering::Relaxed);
-    }
+    SCHED_WAKEUP_OTHER_PARAMS[kind as usize]
+        .type_
+        .store(type_ as u8, Ordering::Relaxed);
     0
 }
 
-/// `erts_sched_set_wake_cleanup_threshold(str)`.
+/// `erts_sched_set_wake_cleanup_threshold(str)`: sets `thr_prgr_later_cleanup_op_threshold`.
 // Port of erts/emulator/beam/erl_process.c:5889 (erts_sched_set_wake_cleanup_threshold),
 // OTP-29.1.1.
 pub(crate) fn erts_sched_set_wake_cleanup_threshold(arg: &str) -> i32 {
-    set_level(&SCHED_WAKE_CLEANUP_THRESHOLD, &WAKE_CLEANUP_LEVELS, arg)
-}
-
-/// The `-sbwt*` level of scheduler type `ix`, `None` for the type's default.
-pub(crate) fn sched_busy_wait_threshold(ix: usize) -> Option<String> {
-    level(&SCHED_BUSY_WAIT_PARAMS[ix], &BUSY_WAIT_LEVELS)
-}
-
-/// The `-swt*` level of scheduler type `ix`, `None` for `medium`.
-pub(crate) fn sched_wakeup_other_threshold(ix: usize) -> Option<String> {
-    level(&SCHED_WAKEUP_OTHER_THRESHOLD[ix], &WAKEUP_OTHER_LEVELS)
+    use arinsal_thr_progress as tp;
+    let threshold = match arg {
+        "very_lazy" => tp::ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_VERY_LAZY,
+        "lazy" => tp::ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_LAZY,
+        "medium" => tp::ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM,
+        "eager" => tp::ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_EAGER,
+        "very_eager" => tp::ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_VERY_EAGER,
+        _ => return libc::EINVAL,
+    };
+    tp::THR_PRGR_LATER_CLEANUP_OP_THRESHOLD.store(threshold, Ordering::Relaxed);
+    0
 }
 
 /// `erts_{,dcpu_,dio_}sched_thread_suggested_stack_size = atoi(arg)` (`-sss*`).
@@ -434,27 +524,6 @@ fn check_enqueue(word: &mut u32) -> Enqueue {
     Enqueue::Real
 }
 
-/// Port of erts/emulator/beam/erl_process.c:6570 (check_enqueue_in_prio_queue), OTP-29.1.1: a
-/// process with dirty work and no system tasks goes to the dirty run queue of its kind
-/// ([`check_dirty_enqueue`]), unless it is exiting, which a normal scheduler does; any other
-/// goes to a normal run queue ([`check_enqueue`]). `actual` is the word the change replaces.
-fn check_enqueue_in_prio_queue(word: &mut u32, actual: u32) -> (Enqueue, Option<DirtyKind>) {
-    if *word & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) == psflg::SUSPENDED
-    {
-        return (Enqueue::Not, None);
-    }
-    if *word & psflg::SYS_TASKS == 0 && *word & psflg::DIRTY_WORK != 0 {
-        if *word & psflg::EXITING != 0 {
-            // Termination should be done on an ordinary scheduler.
-            *word &= !psflg::DIRTY_WORK;
-        } else {
-            let (enqueue, kind) = check_dirty_enqueue(word, actual);
-            return (enqueue, Some(kind));
-        }
-    }
-    (check_enqueue(word), None)
-}
-
 // Port of erts/emulator/beam/erl_process.c:6489 (check_dirty_enqueue_in_prio_queue),
 // OTP-29.1.1. The dirty priority-queue bit is reserved in xstate after the state CAS.
 fn check_dirty_enqueue(word: &mut u32, actual: u32) -> (Enqueue, DirtyKind) {
@@ -479,8 +548,6 @@ fn check_dirty_enqueue(word: &mut u32, actual: u32) -> (Enqueue, DirtyKind) {
 #[derive(Clone, Copy)]
 struct StateChange {
     enqueue: Option<Enqueue>,
-    /// The dirty run queue of the entry (`ERTS_ENQUEUE_DIRTY_*_QUEUE`), `None` for a normal one.
-    dirty: Option<DirtyKind>,
     before: u32,
     after: u32,
     /// `a & fail_state` when `active_sys_enqueue` refused the change, else zero.
@@ -488,10 +555,9 @@ struct StateChange {
 }
 
 impl StateChange {
-    fn new((enqueue, dirty): (Enqueue, Option<DirtyKind>), before: u32, after: u32) -> Self {
+    fn new(enqueue: Enqueue, before: u32, after: u32) -> Self {
         Self {
             enqueue: (enqueue != Enqueue::Not).then_some(enqueue),
-            dirty,
             before,
             after,
             failed: 0,
@@ -508,7 +574,7 @@ impl StateChange {
 
     /// Nothing was stored: the word `state` was already as the change wants it.
     fn unchanged(state: u32) -> Self {
-        Self::new((Enqueue::Not, None), state, state)
+        Self::new(Enqueue::Not, state, state)
     }
 
     /// `*enq_prio_p`: the priority of the entry, the actual priority of the stored word
@@ -607,12 +673,12 @@ impl RunStateWord<'_> {
                 return StateChange::unchanged(a);
             }
             let mut n = (a & !clear) | set;
-            let mut enqueue = (Enqueue::Not, None);
+            let mut enqueue = Enqueue::Not;
             if (n & (psflg::SUSPENDED | ANY_RUNNING | psflg::IN_RUNQ | psflg::ACTIVE))
                 == psflg::ACTIVE
                 || (n & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::EXITING)) == psflg::EXITING
             {
-                enqueue = check_enqueue_in_prio_queue(&mut n, a);
+                enqueue = check_enqueue(&mut n);
             }
             match self
                 .0
@@ -620,7 +686,7 @@ impl RunStateWord<'_> {
             {
                 Ok(_) => return StateChange::new(enqueue, a, n),
                 Err(current) => {
-                    if enqueue.0 == Enqueue::Not && n == current {
+                    if enqueue == Enqueue::Not && n == current {
                         return StateChange::new(enqueue, current, n);
                     }
                     a = current;
@@ -650,9 +716,9 @@ impl RunStateWord<'_> {
                 return StateChange::unchanged(a);
             }
             let mut n = a | psflg::ACTIVE;
-            let mut enqueue = (Enqueue::Not, None);
+            let mut enqueue = Enqueue::Not;
             if n & (ANY_RUNNING | psflg::IN_RUNQ | psflg::ACTIVE) == psflg::ACTIVE {
-                enqueue = check_enqueue_in_prio_queue(&mut n, a);
+                enqueue = check_enqueue(&mut n);
             }
             match self
                 .0
@@ -697,12 +763,12 @@ impl RunStateWord<'_> {
                 // Elevate the priority for the system task.
                 n = (n & !psflg::ACT_PRIO_MASK) | (task_prio << psflg::ACT_PRIO_OFFSET);
             }
-            let mut enqueue = (Enqueue::Not, None);
+            let mut enqueue = Enqueue::Not;
             if a & ANY_RUNNING == 0 {
-                // The entry goes to the actual priority of `n`.
-                enqueue = check_enqueue_in_prio_queue(&mut n, a);
+                // check_enqueue_in_prio_queue: the entry goes to the actual priority of `n`.
+                enqueue = check_enqueue(&mut n);
             }
-            if n == a && enqueue.0 == Enqueue::Not {
+            if n == a && enqueue == Enqueue::Not {
                 return StateChange::unchanged(a);
             }
             match self
@@ -742,10 +808,21 @@ impl RunStateWord<'_> {
                 n &= !psflg::ACTIVE_SYS;
             }
             n = (n | set) & !unset;
-            let (enqueue, dirty) = if n & (ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS) == 0 {
+            let (enqueue, dirty) = if n & (ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS) == 0
+                || n & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS)
+                    == psflg::SUSPENDED
+            {
                 (Enqueue::Not, None)
+            } else if n & psflg::SYS_TASKS == 0 && n & psflg::DIRTY_WORK != 0 {
+                if n & psflg::EXITING != 0 {
+                    n &= !psflg::DIRTY_WORK;
+                    (check_enqueue(&mut n), None)
+                } else {
+                    let (enqueue, kind) = check_dirty_enqueue(&mut n, a);
+                    (enqueue, Some(kind))
+                }
             } else {
-                check_enqueue_in_prio_queue(&mut n, a)
+                (check_enqueue(&mut n), None)
             };
             match self
                 .0
@@ -1569,12 +1646,6 @@ pub struct Config {
     pub compact_load: bool,
     /// Utilization-driven run-queue balancing requested by `+sub`.
     pub utilization_balancing: bool,
-    /// Busy-wait thresholds for normal, dirty CPU, and dirty I/O schedulers.
-    pub busy_wait_thresholds: [Option<String>; 3],
-    /// Wakeup thresholds for normal, dirty CPU, and dirty I/O schedulers.
-    pub wakeup_thresholds: [Option<String>; 3],
-    /// `+sws legacy` selects the legacy wakeup strategy for normal schedulers.
-    pub legacy_wakeup: bool,
     /// `+sfwi` forced wakeup interval.
     pub forced_wakeup_interval: Option<u64>,
     /// `+spp` port-parallelism scheduling hint.
@@ -3076,7 +3147,6 @@ fn receiver_volatile_heap(process: &Process) -> bool {
 static ERTS_CONTEXT_REDS: AtomicU32 = AtomicU32::new(CONTEXT_REDS_SYS);
 static ERTS_SCHED_THREAD_SUGGESTED_STACK_SIZE: [AtomicUsize; 3] =
     [const { AtomicUsize::new(0) }; 3];
-static SCHED_WAKEUP_OTHER_PARAMS: OnceLock<[WakeupOtherParams; 3]> = OnceLock::new();
 
 #[inline(always)]
 fn context_reds() -> u32 {
@@ -3334,13 +3404,13 @@ struct ErtsSchdlrSspndResume {
 }
 
 impl SchedulerSuspend {
-    fn blocker_state(&self) -> &'static str {
+    fn blocker_state(&self) -> i32 {
         if !self.full_block.blockers.is_empty() {
-            "blocked"
+            1
         } else if !self.normal_block.blockers.is_empty() {
-            "blocked_normal"
+            -1
         } else {
-            "enabled"
+            0
         }
     }
 
@@ -3818,14 +3888,11 @@ fn schdlr_sspnd_resume_procs(mut resume: ErtsSchdlrSspndResume) {
     }
 }
 
-/// Resume the process a scheduler suspend change waited for: `erts_pid2proc_opt(NULL, 0,
-/// pid, ERTS_PROC_LOCK_STATUS, ...)`, which gives no process once it is exiting, then
-/// `resume_process` under that STATUS lock.
 // Port of erts/emulator/beam/erl_process.c:7483 (schdlr_sspnd_resume_proc), OTP-29.1.1.
 fn schdlr_sspnd_resume_proc(pid: Pid) {
-    let _ = process_lock::erts_pid2proc_status(pid, |process, status| {
-        process.erts_resume_locked(status);
-    });
+    if let Some(process) = erts_proc().lookup(pid) {
+        resume_process(&process);
+    }
 }
 
 /// `erts_resume(p, 0)`: release one suspend of `process` (`--p->rcount` under its lock)
@@ -4866,7 +4933,7 @@ impl ProcRef {
         }
         drop(status);
         let queued = change.enqueue.is_some();
-        self.add2runq(&change);
+        self.add2runq(change.enqueue, change.enq_prio());
         queued
     }
 }
@@ -5656,7 +5723,8 @@ impl ProcRef {
         if !runnable_procs {
             status = None;
         }
-        self.add2runq(&change);
+        let enq_prio = psflg::act_prio(change.after) as usize;
+        self.add2runq(change.enqueue, enq_prio);
         drop(status);
         SysEnqueued {
             state: change.after,
@@ -5726,7 +5794,7 @@ impl ProcRef {
         *rcount -= 1;
         if *rcount == 0 {
             let change = self.change_proc_schedule_state(psflg::SUSPENDED, 0, true);
-            self.add2runq(&change);
+            self.add2runq(change.enqueue, change.enq_prio());
         }
     }
 
@@ -5735,21 +5803,11 @@ impl ProcRef {
     /// (`enqueue_process`), then `smp_notify_inc_runq` wakes its scheduler if it sleeps.
     // Port of erts/emulator/beam/erl_process.c:6868 (add2runq), OTP-29.1.1.
     #[inline]
-    fn add2runq(&self, change: &StateChange) {
-        let Some(kind) = change.enqueue else {
+    fn add2runq(&self, enqueue: Option<Enqueue>, prio: usize) {
+        let Some(kind) = enqueue else {
             return;
         };
-        let prio = change.enq_prio();
-        // select_enqueue_run_queue: a dirty entry needs its priority-queue bit in xstate.
-        let rq = match change.dirty {
-            Some(dirty) => {
-                if !self.fin_dirty_enq_s_change(kind == Enqueue::Real, prio, dirty) {
-                    return;
-                }
-                dirty_run_queue(dirty)
-            }
-            None => self.select_enqueue_run_queue(prio, false),
-        };
+        let rq = self.select_enqueue_run_queue(prio, false);
         // `enqueue > 0` the process itself, else `make_proxy_proc(NULL, proc, prio)`.
         let process = self.ptr();
         let sched_p = if kind == Enqueue::Proxy {
@@ -5757,10 +5815,6 @@ impl ProcRef {
         } else {
             process
         };
-        if change.dirty.is_some() {
-            // A dirty run queue entry holds a reference of its own.
-            std::mem::forget(process.inc_refc());
-        }
         rq.enqueue_process(prio, sched_p);
         rq.erts_notify_inc_runq();
     }
@@ -5985,6 +6039,7 @@ pub struct ErtsSchedulerData {
     pub virtual_reds: Cell<u32>,
     /// `cpu_id`: the CPU binding erts_sched_check_cpu_bind applied (`Some(None)` unbound),
     /// `None` before the first check.
+    #[cfg(target_os = "linux")]
     cpu_id: Cell<Option<Option<usize>>>,
     /// `esdp->aux_work_data`: scheduler-owned auxiliary work.
     pub aux_work_data: ErtsAuxWorkData,
@@ -6031,12 +6086,6 @@ pub struct ErtsSchedulerData {
     /// (`erts_get_atom_cache_map`).
     // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData_.atom_cache_map), OTP-29.1.1.
     pub(crate) atom_cache_map: arinsal_external::dist::ErtsAtomCacheMap,
-    /// `sched_get_busy_wait_params(esdp)->tse`: the spin count `scheduler_wait` spins before
-    /// it sleeps.
-    ssi_spin_count: u32,
-    /// `sched_get_busy_wait_params(esdp)->aux_work`: the spin count of a later round of the
-    /// same wait.
-    ssi_aux_work_spin_count: u32,
 }
 
 /// `esdp->io` of one scheduler: owner-only counters, as erts' plain `Uint64` fields.
@@ -6925,33 +6974,72 @@ pub(crate) fn erts_get_schedulers_binds(_esdp: &ErtsSchedulerData) -> Vec<Option
         .collect()
 }
 
-/// Effective multi-scheduling block, as reported by the blocker lists.
+/// `1` while a full multi-scheduling block has blockers, `-1` while only a normal block has,
+/// else `0`.
 // Port of erts/emulator/beam/erl_process.c:8677 (erts_is_multi_scheduling_blocked), OTP-29.1.1.
-pub(crate) fn erts_is_multi_scheduling_blocked() -> &'static str {
+pub(crate) fn erts_is_multi_scheduling_blocked() -> i32 {
     schdlr_sspnd().mtx.lock().blocker_state()
 }
 
-/// Visit each distinct blocker in list order while holding the suspend mutex.
+/// The distinct blockers of the full (or normal) multi-scheduling block, as a list built
+/// on `p`'s heap while holding the suspend mutex.
 // Port of erts/emulator/beam/erl_process.c:8692 (erts_multi_scheduling_blockers), OTP-29.1.1.
-pub(crate) fn erts_multi_scheduling_blockers<R>(
-    normal: bool,
-    body: impl FnOnce(usize, &mut dyn Iterator<Item = Pid>) -> R,
-) -> R {
+pub(crate) fn erts_multi_scheduling_blockers(p: &mut crate::CP<'_>, normal: bool) -> Term {
     let state = schdlr_sspnd().mtx.lock();
     let blockers = if normal {
         &state.normal_block.blockers
     } else {
         &state.full_block.blockers
     };
-    let mut unique = blockers.iter().enumerate().filter_map(|(index, entry)| {
-        let pid = erts_proclist_pid(entry);
-        blockers
+    let max_size = 2 * blockers.iter().count();
+    if max_size == 0 {
+        return Term::NIL;
+    }
+    let mut hp = arinsal_term::HeapReservation::new(p.heap_mut(), max_size);
+    let mut res = Term::NIL;
+    for (index, plp1) in blockers.iter().enumerate() {
+        let pid = erts_proclist_pid(plp1);
+        // A pid already in the result list is not added again.
+        if blockers
             .iter()
             .take(index)
-            .all(|previous| erts_proclist_pid(previous) != pid)
-            .then_some(pid)
-    });
-    body(blockers.iter().count(), &mut unique)
+            .all(|plp2| erts_proclist_pid(plp2) != pid)
+        {
+            let pid = pid.to_term().expect("a blocker is a local pid");
+            res = arinsal_term::TermBuilder::new(&mut hp).cons(pid, res);
+        }
+    }
+    res
+}
+
+/// Release the selected multi-scheduling block if `process` still holds it.
+///
+/// Port of erts/emulator/beam/erl_process.c:14318-14353 (erts_continue_exit_process,
+/// ERTS_CONTINUE_EXIT_BLCKD_MSHED / _NMSHED), OTP-29.1.1.
+pub(crate) fn release_multi_scheduling_blocks(
+    p: &mut crate::CP<'_>,
+    esdp: &ErtsSchedulerData,
+    normal: bool,
+) -> bool {
+    let flag = if normal {
+        arinsal_term::pflags::F_HAVE_BLCKD_NMSCHED
+    } else {
+        arinsal_term::pflags::F_HAVE_BLCKD_MSCHED
+    };
+    if !p.heap().has_flag(flag) {
+        return false;
+    }
+    match erts_block_multi_scheduling(p, esdp, false, normal, true) {
+        SchedulerSuspendResult::Done
+        | SchedulerSuspendResult::DoneMschedBlocked
+        | SchedulerSuspendResult::DoneNmschedBlocked => {
+            // Both phases clear F_HAVE_BLCKD_MSCHED; the unblock cleared its own flag.
+            p.heap_mut()
+                .set_flag(arinsal_term::pflags::F_HAVE_BLCKD_MSCHED, false)
+        }
+        result => unreachable!("exiting multi-scheduling blocker returned {result:?}"),
+    }
+    true
 }
 
 /// Change the requested online scheduler counts, suspending normal changers until handoff.
@@ -7418,7 +7506,8 @@ const MSACC_STATES: [&str; 7] = [
 
 // Port of erts/emulator/beam/erl_msacc.c:168 (erts_msacc_gather_stats), OTP-29.1.1.
 fn msacc_gather_stats_words(snapshot: &MsAccSnapshot, counter_values: &[i64; 7]) -> usize {
-    use crate::natives::sys::{flatmap_words, sint_words};
+    use crate::erl_map::flatmap_words;
+    use crate::utils::sint_words;
     let counter_words: usize = counter_values.iter().map(|&v| sint_words(v)).sum();
     flatmap_words(3) + sint_words(snapshot.id) + flatmap_words(7) + counter_words
 }
@@ -7435,9 +7524,9 @@ fn erts_msacc_gather_stats<H: arinsal_term::HeapAlloc + ?Sized>(
             builder.int_from_i64(counter_values[ix]),
         )
     });
-    let counters = crate::natives::sys::bld_flatmap(builder, counter_pairs);
+    let counters = crate::erl_map::bld_flatmap(builder, counter_pairs);
     let id = builder.int_from_i64(snapshot.id);
-    crate::natives::sys::bld_flatmap(
+    crate::erl_map::bld_flatmap(
         builder,
         [
             (crate::atom_cache::put("counters"), counters),
@@ -8398,50 +8487,25 @@ impl Scheduler {
         balance::init_balance_info(online, config.compact_load, config.utilization_balancing);
         let dirty_cpu_ssi = alloc_dirty_sleep_info(dirty_cpu, dirty_cpu_online);
         let dirty_io_ssi = alloc_dirty_sleep_info(dirty_io, dirty_io);
-        let wakeup_other_params = std::array::from_fn(|ix| {
-            WakeupOtherParams::new(
-                config.wakeup_thresholds[ix].as_deref().unwrap_or("medium"),
-                ix == SchedulerType::Normal as usize && config.legacy_wakeup,
-            )
-        });
-        assert!(
-            SCHED_WAKEUP_OTHER_PARAMS.set(wakeup_other_params).is_ok(),
-            "wakeup-other params are initialized once per OS process"
-        );
+        set_wakeup_other_data();
         schdlr_sspnd().init(workers, online, dirty_cpu, dirty_cpu_online, dirty_io);
         let normal = sleep_info[1..=workers]
             .iter()
             .enumerate()
-            .map(|(id, ssi)| {
-                build_normal_scheduler_data(id, ssi, workers, &config.busy_wait_thresholds)
-            })
+            .map(|(id, ssi)| build_normal_scheduler_data(id, ssi, workers))
             .collect();
         let dirty_cpu_data = dirty_cpu_ssi
             .iter()
             .enumerate()
             .map(|(index, ssi)| {
-                build_dirty_scheduler_data(
-                    DirtyKind::Cpu,
-                    index,
-                    ssi,
-                    workers,
-                    dirty_cpu,
-                    &config.busy_wait_thresholds,
-                )
+                build_dirty_scheduler_data(DirtyKind::Cpu, index, ssi, workers, dirty_cpu)
             })
             .collect();
         let dirty_io_data = dirty_io_ssi
             .iter()
             .enumerate()
             .map(|(index, ssi)| {
-                build_dirty_scheduler_data(
-                    DirtyKind::Io,
-                    index,
-                    ssi,
-                    workers,
-                    dirty_cpu,
-                    &config.busy_wait_thresholds,
-                )
+                build_dirty_scheduler_data(DirtyKind::Io, index, ssi, workers, dirty_cpu)
             })
             .collect();
         erts_init_scheduler_data(normal, dirty_cpu_data, dirty_io_data);
@@ -9263,23 +9327,39 @@ mod dirty_state_tests {
     }
 
     #[test]
-    fn dirty_busy_wait_thresholds_match_erts_spin_counts() {
-        let defaults = [None, None, None];
-        assert!(scheduler_spin_count(&defaults, 0, "medium") == 10_000);
-        assert!(scheduler_spin_count(&defaults, 1, "short") == 10_000);
-        assert!(scheduler_spin_count(&defaults, 2, "short") == 10_000);
+    fn busy_wait_thresholds_match_erts_spin_counts() {
+        let params = |kind: SchedulerType| {
+            let params = &SCHED_BUSY_WAIT_PARAMS[kind as usize];
+            (
+                params.tse.load(Ordering::Relaxed),
+                params.aux_work.load(Ordering::Relaxed),
+            )
+        };
+        // erts_early_init_scheduling: medium for normal, short for dirty schedulers.
+        erts_early_init_scheduling(1);
+        assert_eq!(params(SchedulerType::Normal), (10_000, 10_000));
+        assert_eq!(params(SchedulerType::DirtyCpu), (10_000, 0));
+        assert_eq!(params(SchedulerType::DirtyIo), (10_000, 0));
 
         for (threshold, expected) in [
-            ("none", 0),
-            ("very_short", 5_000),
-            ("short", 10_000),
-            ("medium", 10_000),
-            ("long", 20_000),
-            ("very_long", 40_000),
+            ("none", (0, 0)),
+            ("very_short", (5_000, 0)),
+            ("short", (10_000, 0)),
+            ("medium", (10_000, 10_000)),
+            ("long", (20_000, 20_000)),
+            ("very_long", (40_000, 40_000)),
         ] {
-            let configured = [None, Some(threshold.to_owned()), None];
-            assert!(scheduler_spin_count(&configured, 1, "short") == expected);
+            assert_eq!(
+                erts_sched_set_busy_wait_threshold(SchedulerType::DirtyCpu, threshold),
+                0
+            );
+            assert_eq!(params(SchedulerType::DirtyCpu), expected);
         }
+        assert_eq!(
+            erts_sched_set_busy_wait_threshold(SchedulerType::DirtyCpu, "bogus"),
+            libc::EINVAL
+        );
+        assert_eq!(params(SchedulerType::DirtyCpu), (40_000, 40_000));
     }
 
     #[test]
@@ -10576,9 +10656,7 @@ fn suspend_scheduler(
     if crate::natives::misc::profile_scheduler_enabled() {
         crate::natives::misc::profile_scheduler_event(id as u32 + 1, false);
     }
-    // The run queue keeps ERTS_RUNQ_FLG_NONEMPTY while suspended, so it stays out of
-    // `no_empty_run_queues`: try_steal_task and the run queue supervisor compare that count
-    // with the run queues in use.
+    own_rq.empty_runq();
     let mut curr_online = true;
     let mut flgs = scheduler_suspend_check(esdp, &mut curr_online, true);
     // Port of erts/emulator/beam/erl_process.c:7795-8108 (suspend_scheduler: `int
@@ -10667,7 +10745,7 @@ fn suspend_scheduler(
         erts_sched_wall_time_change(esdp, true);
     }
     // Port of erts/emulator/beam/erl_process.c:8110-8118 (suspend_scheduler: lock run queue,
-    // non_empty_runq, re-enqueue stuck bound processes,
+    // non_empty_runq to balance the empty_runq on suspend, re-enqueue stuck bound processes,
     // then erts_sched_check_cpu_bind_post_suspend), OTP-29.1.1.
     rq.lock();
     own_rq.non_empty_runq();
@@ -10704,7 +10782,7 @@ fn scheduler_wait(esdp: &ErtsSchedulerData, fcalls: &mut u32, rq: &mut run_queue
     sched_waiting(id as u32 + 1, run_queue);
     rq.unlock();
 
-    let mut spincount = esdp.ssi_spin_count;
+    let mut spincount = sched_get_busy_wait_params(esdp).tse.load(Ordering::Relaxed) as u32;
     let mut thr_prgr_active = true;
     loop {
         let mut aux_work = ssi.aux_work.load(Ordering::Acquire);
@@ -10810,7 +10888,9 @@ fn scheduler_wait(esdp: &ErtsSchedulerData, fcalls: &mut u32, rq: &mut run_queue
             break;
         }
         flgs = ssi::sched_prep_cont_spin_wait(ssi);
-        spincount = esdp.ssi_aux_work_spin_count;
+        spincount = sched_get_busy_wait_params(esdp)
+            .aux_work
+            .load(Ordering::Relaxed) as u32;
         if flgs & ssi::ERTS_SSI_FLG_WAITING == 0 {
             break;
         }
@@ -10920,11 +11000,8 @@ fn build_normal_scheduler_data(
     id: usize,
     ssi: &'static ErtsSchedulerSleepInfo,
     workers: usize,
-    busy_wait_thresholds: &[Option<String>; 3],
 ) -> ErtsSchedulerData {
     let aux_work_data = ErtsAuxWorkData::new(id + 1, ssi, ssi::aligned_sched_sleep_info().len());
-    let ssi_spin_count = scheduler_spin_count(busy_wait_thresholds, 0, "medium");
-    let ssi_aux_work_spin_count = scheduler_aux_work_spin_count(busy_wait_thresholds, 0, "medium");
     ErtsSchedulerData {
         worker: Some(id),
         sched_type: SchedulerType::Normal,
@@ -10962,13 +11039,12 @@ fn build_normal_scheduler_data(
         })),
         thr_progress_data: thr_progress::ErtsThrPrgrData::new_esdp(),
         pending_signal: PendingSlot::default(),
-        ssi_spin_count,
-        ssi_aux_work_spin_count,
         dirty_no: None,
         tid: Cell::new(0),
         dirty_nif_halt_info: AtomicU32::new(0),
         run_queue: runq(id),
         registers: crate::process::SchedulerData::default(),
+        #[cfg(target_os = "linux")]
         cpu_id: Cell::new(None),
     }
 }
@@ -11230,40 +11306,88 @@ extern "C" fn aux_thread(vix: *mut c_void) -> *mut c_void {
 // Port of erts/emulator/beam/erl_process.c:5564-5577 (default wakeup-other thresholds), OTP-29.1.1.
 const WAKEUP_OTHER_FIXED_INC: i32 = CONTEXT_REDS_SYS as i32 / 10;
 
-struct WakeupOtherParams {
-    limit: i32,
-    dec_shift: i32,
-    dec_mask: i32,
-    check: fn(&'static run_queue::ErtsRunQueue, &Self),
+/// `ErtsWakeupOtherParams`: the threshold and type the switches set, and the limit and
+/// decrement `set_wakeup_other_data` derives from them.
+// Port of erts/emulator/beam/erl_process.c:5591 (ErtsWakeupOtherParams), OTP-29.1.1.
+struct ErtsWakeupOtherParams {
+    threshold: AtomicU8,
+    type_: AtomicU8,
+    limit: AtomicI32,
+    dec_shift: AtomicI32,
+    dec_mask: AtomicI32,
 }
 
-impl WakeupOtherParams {
-    // Port of erts/emulator/beam/erl_process.c (wakeup_other_set_limit,
-    // wakeup_other_set_limit_legacy, set_wakeup_other_data), OTP-29.1.1.
-    fn new(threshold: &str, legacy: bool) -> Self {
-        let context_reds = CONTEXT_REDS_SYS as i32;
-        let (limit, dec_shift) = match threshold {
-            "very_high" => (200 * context_reds, 3),
-            "high" => (50 * context_reds, 1),
-            "medium" => (10 * context_reds, 0),
-            "low" => (context_reds, -2),
-            "very_low" => (context_reds / 10, -5),
-            _ => unreachable!("invalid scheduler wakeup threshold"),
-        };
-        let dec_mask = if dec_shift < 0 {
-            (1 << (i32::BITS as i32 + dec_shift)) - 1
-        } else {
-            -1
-        };
+impl ErtsWakeupOtherParams {
+    /// Zero, as the C static: `erts_early_init_scheduling` sets `medium`, `default`.
+    const fn new() -> Self {
         Self {
-            limit,
-            dec_shift,
-            dec_mask,
-            check: if legacy {
-                wakeup_other_check_legacy
-            } else {
-                wakeup_other_check
-            },
+            threshold: AtomicU8::new(0),
+            type_: AtomicU8::new(0),
+            limit: AtomicI32::new(0),
+            dec_shift: AtomicI32::new(0),
+            dec_mask: AtomicI32::new(0),
+        }
+    }
+
+    fn threshold(&self) -> ErtsSchedWakeupOtherThreshold {
+        use ErtsSchedWakeupOtherThreshold as T;
+        match self.threshold.load(Ordering::Relaxed) {
+            0 => T::VeryHigh,
+            1 => T::High,
+            2 => T::Medium,
+            3 => T::Low,
+            _ => T::VeryLow,
+        }
+    }
+}
+
+/// `sched_wakeup_other_params[type]`.
+// Port of erts/emulator/beam/erl_process.c:5600 (sched_wakeup_other_params), OTP-29.1.1.
+static SCHED_WAKEUP_OTHER_PARAMS: [ErtsWakeupOtherParams; 3] =
+    [const { ErtsWakeupOtherParams::new() }; 3];
+
+// Port of erts/emulator/beam/erl_process.c:5645 (wakeup_other_set_limit), OTP-29.1.1.
+fn wakeup_other_set_limit(params: &ErtsWakeupOtherParams) {
+    use ErtsSchedWakeupOtherThreshold as T;
+    let context_reds = CONTEXT_REDS_SYS as i32;
+    let (limit, dec_shift) = match params.threshold() {
+        T::VeryHigh => (200 * context_reds, 3),
+        T::High => (50 * context_reds, 1),
+        T::Medium => (10 * context_reds, 0),
+        T::Low => (context_reds, -2),
+        T::VeryLow => (context_reds / 10, -5),
+    };
+    let dec_mask = if dec_shift < 0 {
+        (1 << (i32::BITS as i32 + dec_shift)) - 1
+    } else {
+        !0
+    };
+    params.limit.store(limit, Ordering::Relaxed);
+    params.dec_shift.store(dec_shift, Ordering::Relaxed);
+    params.dec_mask.store(dec_mask, Ordering::Relaxed);
+}
+
+// Port of erts/emulator/beam/erl_process.c:5705 (wakeup_other_set_limit_legacy), OTP-29.1.1.
+fn wakeup_other_set_limit_legacy(params: &ErtsWakeupOtherParams) {
+    use ErtsSchedWakeupOtherThreshold as T;
+    let context_reds = CONTEXT_REDS_SYS as i32;
+    let limit = match params.threshold() {
+        T::VeryHigh => 200 * context_reds,
+        T::High => 50 * context_reds,
+        T::Medium => 10 * context_reds,
+        T::Low => context_reds,
+        T::VeryLow => context_reds / 10,
+    };
+    params.limit.store(limit, Ordering::Relaxed);
+}
+
+// Port of erts/emulator/beam/erl_process.c:5727 (set_wakeup_other_data), OTP-29.1.1.
+fn set_wakeup_other_data() {
+    for params in &SCHED_WAKEUP_OTHER_PARAMS {
+        if params.type_.load(Ordering::Relaxed) == ErtsSchedWakeupOtherType::Legacy as u8 {
+            wakeup_other_set_limit_legacy(params);
+        } else {
+            wakeup_other_set_limit(params);
         }
     }
 }
@@ -11286,21 +11410,26 @@ extern "C" fn runq_supervisor(_unused: *mut c_void) -> *mut c_void {
 // Port of erts/emulator/beam/erl_process.c:5600-5607 (runq_get_wakeup_other_params), OTP-29.1.1.
 #[inline]
 fn runq_check_wakeup_other(rq: &'static run_queue::ErtsRunQueue) {
-    let params = &SCHED_WAKEUP_OTHER_PARAMS
-        .get()
-        .expect("wakeup-other params initialized")[rq.scheduler().sched_type as usize];
-    (params.check)(rq, params);
+    let params = &SCHED_WAKEUP_OTHER_PARAMS[rq.scheduler().sched_type as usize];
+    // `wo_params->check(rq, flags)`: the function `set_wakeup_other_data` chose for the type.
+    if params.type_.load(Ordering::Relaxed) == ErtsSchedWakeupOtherType::Legacy as u8 {
+        wakeup_other_check_legacy(rq, params);
+    } else {
+        wakeup_other_check(rq, params);
+    }
 }
 
 // Port of erts/emulator/beam/erl_process.c:5610 (wakeup_other_check), OTP-29.1.1.
 #[inline(never)]
-fn wakeup_other_check(rq: &'static run_queue::ErtsRunQueue, params: &WakeupOtherParams) {
+fn wakeup_other_check(rq: &'static run_queue::ErtsRunQueue, params: &ErtsWakeupOtherParams) {
     let wo_reds = rq.wakeup_other_reds.load(Ordering::Relaxed);
     if wo_reds != 0 {
         let left_len = rq.total_len() - 1;
         let previous = rq.wakeup_other.load(Ordering::Relaxed);
         if left_len < 1 {
-            let reduce = wo_reds.wrapping_shl(params.dec_shift as u32) & params.dec_mask;
+            let dec_shift = params.dec_shift.load(Ordering::Relaxed);
+            let reduce =
+                wo_reds.wrapping_shl(dec_shift as u32) & params.dec_mask.load(Ordering::Relaxed);
             rq.wakeup_other
                 .store(previous.wrapping_sub(reduce).max(0), Ordering::Relaxed);
         } else {
@@ -11308,7 +11437,7 @@ fn wakeup_other_check(rq: &'static run_queue::ErtsRunQueue, params: &WakeupOther
                 .wrapping_add(left_len.wrapping_mul(wo_reds))
                 .wrapping_add(WAKEUP_OTHER_FIXED_INC);
             rq.wakeup_other.store(wakeup_other, Ordering::Relaxed);
-            if wakeup_other > params.limit {
+            if wakeup_other > params.limit.load(Ordering::Relaxed) {
                 if rq.ix >= erts_no_schedulers() {
                     if rq.waiting.load(Ordering::Relaxed) != 0 {
                         rq.wake_dirty_scheduler();
@@ -11326,7 +11455,7 @@ fn wakeup_other_check(rq: &'static run_queue::ErtsRunQueue, params: &WakeupOther
 }
 
 // Port of erts/emulator/beam/erl_process.c:5680 (wakeup_other_check_legacy), OTP-29.1.1.
-fn wakeup_other_check_legacy(rq: &'static run_queue::ErtsRunQueue, params: &WakeupOtherParams) {
+fn wakeup_other_check_legacy(rq: &'static run_queue::ErtsRunQueue, params: &ErtsWakeupOtherParams) {
     let wo_reds = rq.wakeup_other_reds.load(Ordering::Relaxed);
     if wo_reds != 0 {
         let len = rq.total_len();
@@ -11335,7 +11464,7 @@ fn wakeup_other_check_legacy(rq: &'static run_queue::ErtsRunQueue, params: &Wake
             let reduce = wo_reds.wrapping_mul(10);
             rq.wakeup_other
                 .store(previous.wrapping_sub(reduce).max(0), Ordering::Relaxed);
-        } else if previous < params.limit {
+        } else if previous < params.limit.load(Ordering::Relaxed) {
             let wakeup_other = previous
                 .wrapping_add(len.wrapping_mul(wo_reds))
                 .wrapping_add(WAKEUP_OTHER_FIXED_INC);
@@ -11357,7 +11486,6 @@ fn build_dirty_scheduler_data(
     ssi: &'static ErtsSchedulerSleepInfo,
     workers: usize,
     dirty_cpu_schedulers: usize,
-    busy_wait_thresholds: &[Option<String>; 3],
 ) -> ErtsSchedulerData {
     // CPU IDs follow normal schedulers; IO IDs follow CPU ones.
     let normal_schedulers = unique::normal_scheduler_count();
@@ -11366,13 +11494,6 @@ fn build_dirty_scheduler_data(
             DirtyKind::Cpu => index as u32 + 1,
             DirtyKind::Io => dirty_cpu_schedulers as u32 + index as u32 + 1,
         };
-    let threshold_ix = match kind {
-        DirtyKind::Cpu => 1,
-        DirtyKind::Io => 2,
-    };
-    let ssi_spin_count = scheduler_spin_count(busy_wait_thresholds, threshold_ix, "short");
-    let ssi_aux_work_spin_count =
-        scheduler_aux_work_spin_count(busy_wait_thresholds, threshold_ix, "short");
     ErtsSchedulerData {
         worker: None,
         sched_type: kind.into(),
@@ -11406,14 +11527,13 @@ fn build_dirty_scheduler_data(
         sched_wall_time: SchedulerWallTimeData::Dirty(DirtySchedulerWallTime::new()),
         thr_progress_data: thr_progress::ErtsThrPrgrData::new_esdp(),
         pending_signal: PendingSlot::default(),
-        ssi_spin_count,
-        ssi_aux_work_spin_count,
         dirty_no: Some((kind, index)),
         tid: Cell::new(0),
         // erl_nif.c:5397-5404 (erts_nif_sched_init).
         dirty_nif_halt_info: AtomicU32::new(0),
         run_queue: dirty_run_queue(kind),
         registers: crate::process::schedule::dirty_scheduler_data(),
+        #[cfg(target_os = "linux")]
         cpu_id: Cell::new(None),
     }
 }
@@ -11479,7 +11599,8 @@ fn erts_schedule_dirty(
     proxy: &mut Option<ProcPtr>,
 ) -> (ProcRef, HeldMainLock) {
     let ssi = esdp.ssi;
-    let spin_count = esdp.ssi_spin_count;
+    let busy_wait_params = sched_get_busy_wait_params(esdp);
+    let spin_count = busy_wait_params.tse.load(Ordering::Relaxed) as u32;
     // Port of erts/emulator/beam/erl_process.c:9744-9760 (erts_schedule: schedule_out_process,
     // then `esdp->current_process = NULL`), OTP-29.1.1.
     let own_rq = esdp.runq();
@@ -11563,7 +11684,11 @@ fn erts_schedule_dirty(
         dirty_active(kind, -1);
         sched_waiting(index as u32 + 1, own_rq);
         rq.unlock();
-        dirty_scheduler_sleep(ssi, spin_count, esdp.ssi_aux_work_spin_count);
+        dirty_scheduler_sleep(
+            ssi,
+            spin_count,
+            busy_wait_params.aux_work.load(Ordering::Relaxed) as u32,
+        );
         own_rq.sleepers.remove(ssi);
         rq.lock();
         sched_active(index as u32 + 1, own_rq);
@@ -11645,38 +11770,6 @@ fn dirty_scheduler_sleep(ssi: &ErtsSchedulerSleepInfo, spincount: u32, aux_work_
     ssi::sched_wait_clear(ssi, flgs);
 }
 
-/// Return the erts spin count for `+sbwt`, `+sbwtdcpu`, or `+sbwtdio`.
-// Port of erts/emulator/beam/erl_process.c:75-86,5852-5887, OTP-29.1.1.
-fn scheduler_spin_count(thresholds: &[Option<String>; 3], index: usize, default: &str) -> u32 {
-    let threshold = thresholds[index].as_deref().unwrap_or(default);
-    let sys_sched = match threshold {
-        "very_long" => 40,
-        "long" => 20,
-        "medium" | "short" => 10,
-        "very_short" => 5,
-        "none" => 0,
-        _ => unreachable!("busy wait thresholds are validated at argument parsing"),
-    };
-    sys_sched * 1_000
-}
-
-/// Return the erts aux-work spin count for `+sbwt`, `+sbwtdcpu`, or `+sbwtdio`.
-// Port of erts/emulator/beam/erl_process.c:70-81,5852-5887
-// (ERTS_SCHED_AUX_WORK_SLEEP_SPINCOUNT_FACT_*, erts_sched_set_busy_wait_threshold), OTP-29.1.1.
-fn scheduler_aux_work_spin_count(
-    thresholds: &[Option<String>; 3],
-    index: usize,
-    default: &str,
-) -> u32 {
-    let threshold = thresholds[index].as_deref().unwrap_or(default);
-    let aux_work_fact = match threshold {
-        "very_long" | "long" | "medium" => 1_000,
-        _ => 0,
-    };
-    let sys_sched = scheduler_spin_count(thresholds, index, default) / 1_000;
-    sys_sched * aux_work_fact
-}
-
 impl CP<'_> {
     /// Set EXITING under the minor locks, complete the caller's exit setup, and enqueue
     /// any entry chosen by `change_proc_schedule_state`. The caller holds MAIN.
@@ -11696,7 +11789,7 @@ impl CP<'_> {
         );
         setup(self);
         erts_proc_unlock(lock, minor);
-        p.add2runq(&change);
+        p.add2runq(change.enqueue, change.enq_prio());
     }
 }
 

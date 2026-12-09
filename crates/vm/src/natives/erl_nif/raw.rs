@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub(super) fn install_on_halt_callback(lib: &Arc<ModuleNif>) {
@@ -241,5 +242,62 @@ impl DerefMut for NifLoadFinishLocked<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: `_held` and the exclusive guard borrow make this the only reference.
         unsafe { &mut *self.finish }
+    }
+}
+
+/// `struct tainted_module_t`: one tainting NIF or driver module.
+// Port of erts/emulator/beam/erl_nif.c:4463-4467 (struct tainted_module_t), OTP-29.1.1.
+#[repr(C)]
+struct TaintedModule {
+    next: *mut TaintedModule,
+    module_atom: Term,
+}
+
+/// `erts_atomic_t first_taint`: the newest entry of the never-freed taint list.
+// Port of erts/emulator/beam/erl_nif.c:4469 (first_taint), OTP-29.1.1.
+static FIRST_TAINT: AtomicPtr<TaintedModule> = AtomicPtr::new(std::ptr::null_mut());
+
+/// `erts_add_taint(mod_atom)`. Writers are serialized by the caller (the driver list write
+/// lock or code modification permission, as erts' `ERTS_LC_ASSERT`); readers walk without a
+/// lock because entries are only prepended and never freed.
+// Port of erts/emulator/beam/erl_nif.c:4471-4494 (erts_add_taint), OTP-29.1.1.
+pub(crate) fn erts_add_taint(mod_atom: Term) {
+    let first = FIRST_TAINT.load(Ordering::Relaxed);
+    let mut known = false;
+    for_each_from(first, |atom| known |= atom == mod_atom);
+    if known {
+        return;
+    }
+    let Ok(block) = arinsal_alloc::typed::erts_alloc_fnf(
+        arinsal_alloc::typed::ErtsAlcType::TAINT,
+        std::mem::size_of::<TaintedModule>(),
+    ) else {
+        return;
+    };
+    let t = block.cast::<TaintedModule>().as_ptr();
+    // SAFETY: `block` is a fresh, suitably aligned allocation of one `TaintedModule`.
+    unsafe {
+        t.write(TaintedModule {
+            next: first,
+            module_atom: mod_atom,
+        })
+    };
+    FIRST_TAINT.store(t, Ordering::Release);
+}
+
+/// Visit the taint list from the newest entry to the oldest.
+// Port of erts/emulator/beam/erl_nif.c:4503-4507 (erts_nif_taints: read_acqb, walk), OTP-29.1.1.
+pub(crate) fn for_each_taint(f: impl FnMut(Term)) {
+    for_each_from(FIRST_TAINT.load(Ordering::Acquire), f);
+}
+
+fn for_each_from(first: *mut TaintedModule, mut f: impl FnMut(Term)) {
+    let mut t = first;
+    while !t.is_null() {
+        // SAFETY: list entries are published with release order after initialization and
+        // are never freed or changed.
+        let entry = unsafe { &*t };
+        f(entry.module_atom);
+        t = entry.next;
     }
 }

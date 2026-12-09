@@ -1,3 +1,4 @@
+use arinsal_test_child::CommandExt;
 use std::path::{Path, PathBuf};
 
 fn beams(root: &Path, files: &mut Vec<PathBuf>) {
@@ -64,12 +65,12 @@ fn discover(program: &str, expression: &str) -> Option<PathBuf> {
     let output = if program == "elixir" {
         std::process::Command::new(program)
             .args(["-e", expression])
-            .output()
+            .output_polled()
             .ok()?
     } else {
         std::process::Command::new(program)
             .args(["-noshell", "-eval", expression])
-            .output()
+            .output_polled()
             .ok()?
     };
     output

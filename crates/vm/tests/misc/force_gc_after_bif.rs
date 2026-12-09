@@ -5,6 +5,7 @@
 
 use arinsal_difftest::RefErl;
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -49,7 +50,7 @@ fn run_arinsal(directory: &Path) -> std::process::Output {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_reaped()
         .expect("spawn arinsal");
     let started = Instant::now();
     loop {

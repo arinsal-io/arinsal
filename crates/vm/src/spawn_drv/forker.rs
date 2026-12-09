@@ -46,11 +46,16 @@ static FIRST_CALL: AtomicBool = AtomicBool::new(true);
 /// Port of sys_drivers.c:170 (erl_sys_late_init): open the forker port, `forker_start`
 /// starting `erl_child_setup`. The node's first port, so its id is zero.
 pub(crate) fn open_forker() -> Result<(), VmError> {
+    // Ignore - we'll handle the write failure.
+    crate::sys_signals::erl_sys_late_init_sigpipe();
     let id = crate::port::open_sys_driver_port(crate::drv::io::forker_driver(), "forker")
         .map_err(|error| VmError::Load(format!("cannot start erl_child_setup: {error}")))?;
     FORKER_PORT
         .set(id)
-        .map_err(|_| VmError::Unsupported("forker port already open".into()))
+        .map_err(|_| VmError::Unsupported("forker port already open".into()))?;
+    // Need to be called after forker has been started.
+    crate::sys_signals::erts_sys_unix_later_init();
+    Ok(())
 }
 
 /// `erl_drv_port_control(forker_port, ERTS_FORKER_DRV_CONTROL_MAGIC_NUMBER, proto)` of

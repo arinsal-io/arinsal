@@ -345,7 +345,7 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
                     let undefined = Term::atom(atoms::UNDEFINED);
                     bif_trap_export(
                         p,
-                        crate::natives::sys::bif_return_trap_export(),
+                        crate::natives::bif::bif_return_trap_export(),
                         &[value, undefined],
                     )
                 } else {

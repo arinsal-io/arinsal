@@ -7,6 +7,7 @@
 
 use arinsal_difftest::RefErl;
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -308,7 +309,7 @@ fn run_vm(program: &Path, dir: &Path, extra_args: &[&str], eval: &str) -> String
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd
-        .spawn()
+        .spawn_reaped()
         .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()));
     let started = Instant::now();
     while child.try_wait().expect("wait").is_none() {

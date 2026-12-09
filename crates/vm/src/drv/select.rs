@@ -156,7 +156,7 @@ impl ErtsResource {
     fn type_atoms(self) -> (String, String) {
         let (module, name) =
             arinsal_nif::resource_type_atoms(self.0.get()).expect("a selected resource is live");
-        let text = |t| String::from_utf8_lossy(&crate::natives::sys::printf_t(t, -1)).into_owned();
+        let text = |t| String::from_utf8_lossy(&crate::erl_printf::printf_t(t, -1)).into_owned();
         (text(module), text(name))
     }
 

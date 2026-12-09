@@ -5,6 +5,7 @@ use arinsal_maps::{
     take, update,
 };
 use arinsal_term::{Term, VecHeap, atoms, internal_hash};
+use arinsal_test_child::CommandExt;
 use similar_asserts::assert_eq;
 use std::process::Command;
 
@@ -15,7 +16,7 @@ fn small(value: i64) -> Term {
 fn erl(eval: &str) -> O {
     let output = Command::new("erl")
         .args(["-noshell", "-eval", eval])
-        .output()
+        .output_polled()
         .expect("OTP 29.1.1 erl must be on PATH");
     assert!(
         output.status.success(),

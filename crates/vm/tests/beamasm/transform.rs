@@ -9,6 +9,7 @@ use crate::listing::{
     ListedOp, arinsal, dump_listings, erl, erlc, listing_functions, listing_ops, module_listing,
     scratch_dir, spelling,
 };
+use arinsal_test_child::CommandExt;
 use similar_asserts::assert_eq;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ fn erl_output(expression: &str) -> Option<String> {
     let output = std::process::Command::new("erl")
         .args(["-noshell", "-eval", expression])
         .stdin(std::process::Stdio::null())
-        .output()
+        .output_polled()
         .ok()?;
     output
         .status
@@ -174,7 +175,7 @@ fn elixir_modules_load_as_erts() {
         std::process::Command::new("elixir")
             .args(["-e", "IO.write(:code.lib_dir(:elixir))"])
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_polled()
             .ok()
             .filter(|output| output.status.success())
             .and_then(|output| String::from_utf8(output.stdout).ok())
@@ -425,7 +426,7 @@ fn otp29_jit_specific_op_names_and_argument_types() {
         std::process::Command::new("elixir")
             .args(["-e", "IO.write(:code.lib_dir(:elixir))"])
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_polled()
             .ok()
             .filter(|output| output.status.success())
             .and_then(|output| String::from_utf8(output.stdout).ok())

@@ -5,9 +5,11 @@
 //! undefined and the node without a `user` process, also for a plain `halt().`.
 
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
+use arinsal_difftest::child::ReapedChild;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -26,7 +28,7 @@ fn command(args: &[&str]) -> Command {
     command
 }
 
-fn finish(mut child: Child, input: &str) -> Output {
+fn finish(mut child: ReapedChild, input: &str) -> Output {
     let mut stdin = child.stdin.take().expect("stdin pipe");
     stdin.write_all(input.as_bytes()).expect("write stdin");
     drop(stdin);
@@ -49,7 +51,7 @@ fn finish(mut child: Child, input: &str) -> Output {
 }
 
 fn run(args: &[&str], input: &str) -> (Output, String, String) {
-    let output = finish(command(args).spawn().expect("spawn arinsal"), input);
+    let output = finish(command(args).spawn_reaped().expect("spawn arinsal"), input);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     (output, stdout, stderr)

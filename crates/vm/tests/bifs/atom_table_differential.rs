@@ -37,7 +37,7 @@ fn run_at(program: &Path, args: &[&str], dir: Option<&Path>) -> (bool, String, S
         }
     }
     let mut child = command
-        .spawn()
+        .spawn_reaped()
         .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()));
     let started = Instant::now();
     loop {

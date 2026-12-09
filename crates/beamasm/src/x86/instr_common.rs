@@ -2,6 +2,7 @@
 //! instructions of box I1 so far. Every `emit_*` here is one erts `BeamModuleAssembler::emit_*`,
 //! and the global fragments `raise_shared` and `catch_end_shared`.
 
+use crate::common::args::Type;
 use arinsal_x64::enc::{self, Xmm};
 
 use arinsal_term::{Term, atoms};
@@ -143,7 +144,10 @@ fn arg_ref(arg: ArgVal, size: u8) -> Result<Mem, AsmError> {
 
 fn immediate_word(arg: ArgVal) -> Result<i64, AsmError> {
     match arg {
-        ArgVal::Immediate(word) => Ok(word as i64),
+        ArgVal {
+            ty: Type::Immediate,
+            val: word,
+        } => Ok(word as i64),
         _ => Err(AsmError::Operand("immediate operand")),
     }
 }
@@ -174,7 +178,7 @@ impl BeamModuleAssembler {
         }
         let ys = ys.as_slice();
         if let [y] = ys {
-            return self.mov_arg_word(ArgVal::Y(*y), NIL, ARG1);
+            return self.mov_arg_word(ArgVal::yreg(*y), NIL, ARG1);
         }
         let mut i = 0;
         let mut y_ptr: i64 = -1;
@@ -579,7 +583,7 @@ impl BeamModuleAssembler {
         })?;
 
         let mut index = 0;
-        let mut repeated_value = Some(ArgVal::Word(0));
+        let mut repeated_value = Some(ArgVal::word(0));
         while index < args.len() {
             let dst_ptr = Mem::base_disp(HTOP, ((index + 1) * 8) as i32, 8);
             if index + 1 == args.len() {
@@ -1056,7 +1060,11 @@ impl BeamModuleAssembler {
         let arity_word = i64::try_from(arg_word(arity_word)?)
             .map_err(|_| AsmError::Operand("tuple arity word"))?;
         // `const ArgAtom &Tag`: the tagged atom word, an immediate operand.
-        let ArgVal::Immediate(tag_word) = tag_word else {
+        let ArgVal {
+            ty: Type::Immediate,
+            val: tag_word,
+        } = tag_word
+        else {
             return Err(AsmError::Operand("tuple tag atom"));
         };
         let tag_word = i64::try_from(tag_word).map_err(|_| AsmError::Operand("tuple tag atom"))?;
@@ -1093,7 +1101,11 @@ impl BeamModuleAssembler {
         let arity_word = i64::try_from(arg_word(arity_word)?)
             .map_err(|_| AsmError::Operand("tuple arity word"))?;
         // `const ArgAtom &Tag`: the tagged atom word, an immediate operand.
-        let ArgVal::Immediate(tag_word) = tag_word else {
+        let ArgVal {
+            ty: Type::Immediate,
+            val: tag_word,
+        } = tag_word
+        else {
             return Err(AsmError::Operand("tuple tag atom"));
         };
         let tag_word = i64::try_from(tag_word).map_err(|_| AsmError::Operand("tuple tag atom"))?;
@@ -1730,7 +1742,7 @@ mod tests {
             [store] => {
                 let (dst, imm) = store.strip_prefix("mov ")?.split_once(", ")?;
                 Some((
-                    ArgVal::Immediate(imm.parse::<i64>().ok()? as u64),
+                    ArgVal::immed(imm.parse::<i64>().ok()? as u64),
                     beam_register(dst)?,
                 ))
             }
@@ -2014,7 +2026,7 @@ mod tests {
                 .or_else(|| {
                     src.parse::<i64>()
                         .ok()
-                        .map(|word| ArgVal::Immediate(word as u64))
+                        .map(|word| ArgVal::immed(word as u64))
                 })
                 .or_else(|| values.get(src).copied());
             if let Some(value) = value {
@@ -2045,7 +2057,7 @@ mod tests {
         stored_slots(block)
             .into_iter()
             .rev()
-            .find(|arg| matches!(arg, ArgVal::Y(_)))
+            .find(|arg| matches!(arg, ArgVal { ty: Type::YReg, .. }))
     }
 
     fn deallocate_words(block: &[String]) -> Option<u64> {
@@ -2094,7 +2106,7 @@ mod tests {
                     / 8;
                 let expected = gnu_as(&block).unwrap();
                 assert_eq!(
-                    emitted(|m| m.emit_i_trim(ArgVal::Word(u64::from(words)))),
+                    emitted(|m| m.emit_i_trim(ArgVal::word(u64::from(words)))),
                     expected,
                     "{block:?}"
                 );
@@ -2153,8 +2165,8 @@ mod tests {
     #[test]
     fn move_reuses_cached_register() {
         let bytes = emitted(|m| {
-            m.emit_i_move(ArgVal::X(1), ArgVal::Y(0))?;
-            m.emit_i_move(ArgVal::Y(0), ArgVal::X(2))
+            m.emit_i_move(ArgVal::xreg(1), ArgVal::yreg(0))?;
+            m.emit_i_move(ArgVal::yreg(0), ArgVal::xreg(2))
         });
         let expected = gnu_as(&[
             "mov r10, qword ptr [rbx+8]".into(),
@@ -2249,8 +2261,8 @@ mod tests {
             return None;
         }
         match base {
-            "rbx" => Some(ArgVal::X((disp / 8) as u32)),
-            "rsp" => Some(ArgVal::Y((disp / 8) as u32)),
+            "rbx" => Some(ArgVal::xreg((disp / 8) as u32)),
+            "rsp" => Some(ArgVal::yreg((disp / 8) as u32)),
             _ => None,
         }
     }
@@ -2291,7 +2303,7 @@ mod tests {
                     if let Some(arg) = arg_slot(src) {
                         regs.insert(dst.to_owned(), arg);
                     } else if let Some(value) =
-                        src.parse::<i64>().ok().map(|v| ArgVal::Immediate(v as u64))
+                        src.parse::<i64>().ok().map(|v| ArgVal::immed(v as u64))
                     {
                         regs.insert(dst.to_owned(), value);
                     } else if let Some(value) = regs.get(src).copied() {
@@ -2305,7 +2317,7 @@ mod tests {
                         values[index] = src
                             .parse::<i64>()
                             .ok()
-                            .map(|v| ArgVal::Immediate(v as u64))
+                            .map(|v| ArgVal::immed(v as u64))
                             .or_else(|| regs.get(src).copied());
                     }
                 }
@@ -2351,13 +2363,12 @@ mod tests {
                         args[index] = rhs
                             .parse::<i64>()
                             .ok()
-                            .map(|v| ArgVal::Immediate(v as u64))
+                            .map(|v| ArgVal::immed(v as u64))
                             .or_else(|| regs.get(rhs).copied());
                     }
                 } else if let Some(arg) = arg_slot(rhs) {
                     regs.insert(lhs.to_owned(), arg);
-                } else if let Some(value) =
-                    rhs.parse::<i64>().ok().map(|v| ArgVal::Immediate(v as u64))
+                } else if let Some(value) = rhs.parse::<i64>().ok().map(|v| ArgVal::immed(v as u64))
                 {
                     regs.insert(lhs.to_owned(), value);
                 } else if let Some(value) = regs.get(rhs).copied() {
@@ -2399,12 +2410,18 @@ mod tests {
 
     fn increment_slot(arg: ArgVal, words: i32) -> Option<ArgVal> {
         match arg {
-            ArgVal::X(index) => u32::try_from(i64::from(index) + i64::from(words))
+            ArgVal {
+                ty: Type::XReg,
+                val: index,
+            } => u32::try_from(index as i64 + i64::from(words))
                 .ok()
-                .map(ArgVal::X),
-            ArgVal::Y(index) => u32::try_from(i64::from(index) + i64::from(words))
+                .map(ArgVal::xreg),
+            ArgVal {
+                ty: Type::YReg,
+                val: index,
+            } => u32::try_from(index as i64 + i64::from(words))
                 .ok()
-                .map(ArgVal::Y),
+                .map(ArgVal::yreg),
             _ => None,
         }
     }
@@ -2698,7 +2715,7 @@ mod tests {
                         return Err(AsmError::Operand("expected one comparison failure label"));
                     };
                     let src = m.typed_arg(src, ty);
-                    emit(m, *fail, src, ArgVal::Immediate(immediate))
+                    emit(m, *fail, src, ArgVal::immed(immediate))
                 });
                 if ours.as_deref() == Some(expected.as_slice()) {
                     return true;
@@ -2802,31 +2819,38 @@ mod tests {
                 } else if line == "mov rdi, rsp" {
                     rdi = 0;
                 } else if let Some(mem) = line.strip_prefix("lea rdi, ") {
-                    let ArgVal::Y(y) = beam_register(mem).unwrap() else {
+                    let ArgVal {
+                        ty: Type::YReg,
+                        val: y,
+                    } = beam_register(mem).unwrap()
+                    else {
                         panic!()
                     };
-                    rdi = y;
+                    rdi = y as u32;
                 } else if let Some(n) = line.strip_prefix("add rdi, ") {
                     rdi += n.parse::<u32>().unwrap() / 8;
                 } else if let Some(n) = line.strip_prefix("mov ecx, ") {
                     count = n.parse().unwrap();
                 } else if line.starts_with("rep stos") {
-                    ys.extend((rdi..rdi + count).map(ArgVal::Y));
+                    ys.extend((rdi..rdi + count).map(ArgVal::yreg));
                     rdi += count;
                 } else if line.starts_with("stos") {
-                    ys.push(ArgVal::Y(rdi));
+                    ys.push(ArgVal::yreg(rdi));
                     rdi += 1;
                 }
             }
             let ys: Vec<u32> = ys
                 .into_iter()
                 .map(|y| match y {
-                    ArgVal::Y(y) => y,
+                    ArgVal {
+                        ty: Type::YReg,
+                        val: y,
+                    } => y as u32,
                     _ => panic!(),
                 })
                 .collect();
-            let args: Vec<ArgVal> = ys.iter().map(|y| ArgVal::Y(*y)).collect();
-            let size = ArgVal::Word(args.len() as u64);
+            let args: Vec<ArgVal> = ys.iter().map(|y| ArgVal::yreg(*y)).collect();
+            let size = ArgVal::word(args.len() as u64);
             assert_matches(&block, emitted(|m| m.emit_init_yregs(size, &args)));
             compared += 1;
         }
@@ -2846,8 +2870,14 @@ mod tests {
             return;
         }
         let next = |arg: ArgVal| match arg {
-            ArgVal::X(i) => ArgVal::X(i + 1),
-            ArgVal::Y(i) => ArgVal::Y(i + 1),
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } => ArgVal::xreg((i + 1) as u32),
+            ArgVal {
+                ty: Type::YReg,
+                val: i,
+            } => ArgVal::yreg((i + 1) as u32),
             other => other,
         };
         let mut compared = 0;
@@ -2912,19 +2942,19 @@ mod tests {
         });
         assert_source_op_matches("load_tuple_ptr_s", |m, _, src| m.emit_load_tuple_ptr(src));
         assert_source_pair_op_matches("is_nonempty_list_get_list_fSdd", |m, _, src, hd, tl| {
-            m.emit_is_nonempty_list_get_list(ArgVal::Label(1), src, hd, tl)
+            m.emit_is_nonempty_list_get_list(ArgVal::label(1), src, hd, tl)
         });
         assert_source_op_matches("is_nonempty_list_get_hd_fSd", |m, block, src| {
             let Some(dst) = stored_slots(block).first().copied() else {
                 return Err(AsmError::Operand("head destination missing"));
             };
-            m.emit_is_nonempty_list_get_hd(ArgVal::Label(1), src, dst)
+            m.emit_is_nonempty_list_get_hd(ArgVal::label(1), src, dst)
         });
         assert_source_op_matches("is_nonempty_list_get_tl_fSd", |m, block, src| {
             let Some(dst) = stored_slots(block).first().copied() else {
                 return Err(AsmError::Operand("tail destination missing"));
             };
-            m.emit_is_nonempty_list_get_tl(ArgVal::Label(1), src, dst)
+            m.emit_is_nonempty_list_get_tl(ArgVal::label(1), src, dst)
         });
 
         let Some(blocks) = dump_blocks("i_get_tuple_element_sPS") else {
@@ -2939,7 +2969,7 @@ mod tests {
                 return false;
             };
             assert_block_matches(block, |m| {
-                m.emit_i_get_tuple_element(ArgVal::X(0), ArgVal::Word(offset as u64), dst)
+                m.emit_i_get_tuple_element(ArgVal::xreg(0), ArgVal::word(offset as u64), dst)
             })
         });
         assert!(
@@ -2961,8 +2991,8 @@ mod tests {
             };
             assert_block_matches(block, |m| {
                 m.emit_get_tuple_element_swap(
-                    ArgVal::X(0),
-                    ArgVal::Word(offset as u64),
+                    ArgVal::xreg(0),
+                    ArgVal::word(offset as u64),
                     *dst,
                     *other_dst,
                 )
@@ -2978,7 +3008,7 @@ mod tests {
             |m, block, src, dst1, dst2| {
                 let offset = tuple_element_offset(block)
                     .ok_or(AsmError::Operand("tuple field offset not found"))?;
-                m.emit_get_two_tuple_elements(src, ArgVal::Word(offset as u64), dst1, dst2)
+                m.emit_get_two_tuple_elements(src, ArgVal::word(offset as u64), dst1, dst2)
             },
         );
 
@@ -3003,7 +3033,7 @@ mod tests {
                 return false;
             };
             assert_block_matches(block, |m| {
-                m.emit_put_tuple2(dst, ArgVal::Word(arity_word), &args)
+                m.emit_put_tuple2(dst, ArgVal::word(arity_word), &args)
             })
         });
         assert!(matched, "no byte-identical erts dump block for put_tuple2");
@@ -3019,23 +3049,23 @@ mod tests {
 
         assert!(typed_literal_dump_matches(
             "is_eq_exact",
-            |m, fail, src, rhs| { m.emit_is_eq_exact(ArgVal::Label(fail), src, rhs) }
+            |m, fail, src, rhs| { m.emit_is_eq_exact(ArgVal::label(fail), src, rhs) }
         ));
         assert!(typed_literal_dump_matches(
             "is_ne_exact",
-            |m, fail, src, rhs| { m.emit_is_ne_exact(ArgVal::Label(fail), src, rhs) }
+            |m, fail, src, rhs| { m.emit_is_ne_exact(ArgVal::label(fail), src, rhs) }
         ));
         assert!(typed_pair_dump_matches("is_eq", |m, fail, lhs, rhs| {
-            m.emit_is_eq(ArgVal::Label(fail), lhs, rhs)
+            m.emit_is_eq(ArgVal::label(fail), lhs, rhs)
         }));
         assert!(typed_pair_dump_matches("is_ne", |m, fail, lhs, rhs| {
-            m.emit_is_ne(ArgVal::Label(fail), lhs, rhs)
+            m.emit_is_ne(ArgVal::label(fail), lhs, rhs)
         }));
         assert!(typed_pair_dump_matches("is_lt", |m, fail, lhs, rhs| {
-            m.emit_is_lt(ArgVal::Label(fail), lhs, rhs)
+            m.emit_is_lt(ArgVal::label(fail), lhs, rhs)
         }));
         assert!(typed_pair_dump_matches("is_ge", |m, fail, lhs, rhs| {
-            m.emit_is_ge(ArgVal::Label(fail), lhs, rhs)
+            m.emit_is_ge(ArgVal::label(fail), lhs, rhs)
         }));
 
         let ge_lt_blocks = dump_blocks("is_ge_lt").unwrap();
@@ -3061,11 +3091,11 @@ mod tests {
                     };
                     let src = m.typed_arg(src, ty);
                     m.emit_is_ge_lt(
-                        ArgVal::Label(*fail1),
-                        ArgVal::Label(*fail2),
+                        ArgVal::label(*fail1),
+                        ArgVal::label(*fail2),
                         src,
-                        ArgVal::Immediate(min),
-                        ArgVal::Immediate(max),
+                        ArgVal::immed(min),
+                        ArgVal::immed(max),
                     )
                 })
                 .is_some_and(|ours| ours == expected)
@@ -3103,11 +3133,11 @@ mod tests {
                     };
                     let src = m.typed_arg(src, ty);
                     m.emit_is_ge_ge(
-                        ArgVal::Label(*fail1),
-                        ArgVal::Label(*fail2),
+                        ArgVal::label(*fail1),
+                        ArgVal::label(*fail2),
                         src,
-                        ArgVal::Immediate(min),
-                        ArgVal::Immediate(min.wrapping_add(diff)),
+                        ArgVal::immed(min),
+                        ArgVal::immed(min.wrapping_add(diff)),
                     )
                 })
                 .is_some_and(|ours| ours == expected)
@@ -3141,7 +3171,7 @@ mod tests {
                         return Err(AsmError::Operand("expected one integer failure label"));
                     };
                     let src = m.typed_arg(src, ty);
-                    m.emit_is_int_ge(ArgVal::Label(*fail), src, ArgVal::Immediate(min))
+                    m.emit_is_int_ge(ArgVal::label(*fail), src, ArgVal::immed(min))
                 })
                 .is_some_and(|ours| ours == expected)
             })
@@ -3178,10 +3208,10 @@ mod tests {
                     };
                     let src = m.typed_arg(src, ty);
                     m.emit_is_int_in_range(
-                        ArgVal::Label(*fail),
+                        ArgVal::label(*fail),
                         src,
-                        ArgVal::Immediate(min),
-                        ArgVal::Immediate(min.wrapping_add(diff)),
+                        ArgVal::immed(min),
+                        ArgVal::immed(min.wrapping_add(diff)),
                     )
                 })
                 .is_some_and(|ours| ours == expected)
@@ -3220,11 +3250,11 @@ mod tests {
                     };
                     let src = m.typed_arg(src, ty);
                     m.emit_is_in_range(
-                        ArgVal::Label(small_fail),
-                        ArgVal::Label(large_fail),
+                        ArgVal::label(small_fail),
+                        ArgVal::label(large_fail),
                         src,
-                        ArgVal::Immediate(*min),
-                        ArgVal::Immediate(*max),
+                        ArgVal::immed(*min),
+                        ArgVal::immed(*max),
                     )
                 })
                 .is_some_and(|ours| ours == expected)
@@ -3252,7 +3282,7 @@ mod tests {
                 return false;
             };
             assert_block_matches(block, |m| {
-                m.emit_is_function2(ArgVal::Label(1), src, ArgVal::Immediate(small.word()))
+                m.emit_is_function2(ArgVal::label(1), src, ArgVal::immed(small.word()))
             })
         });
         assert!(
@@ -3272,7 +3302,7 @@ mod tests {
             }) else {
                 return false;
             };
-            assert_block_matches(block, |m| m.emit_append_cons(ArgVal::Word(index), head))
+            assert_block_matches(block, |m| m.emit_append_cons(ArgVal::word(index), head))
         });
         assert!(
             append_matched,
@@ -3289,7 +3319,7 @@ mod tests {
             let (Some(len), Some(dst)) = (len, dst) else {
                 return false;
             };
-            assert_block_matches(block, |m| m.emit_store_cons(ArgVal::Word(len), dst))
+            assert_block_matches(block, |m| m.emit_store_cons(ArgVal::word(len), dst))
         });
         assert!(
             store_matched,
@@ -3318,7 +3348,7 @@ mod tests {
                 return false;
             };
             assert_block_matches(block, |m| {
-                m.emit_i_get_hash(ArgVal::Immediate(src), ArgVal::Word(hash), dst)
+                m.emit_i_get_hash(ArgVal::immed(src), ArgVal::word(hash), dst)
             })
         });
         assert!(
@@ -3349,7 +3379,7 @@ mod tests {
         let set_tuple_blocks = full_op_blocks(&generated, "set_tuple_element");
         assert!(set_tuple_blocks.iter().any(|block| {
             assert_block_matches(block, |m| {
-                m.emit_set_tuple_element(ArgVal::X(0), ArgVal::X(1), ArgVal::Word(16))
+                m.emit_set_tuple_element(ArgVal::xreg(0), ArgVal::xreg(1), ArgVal::word(16))
             })
         }));
         let debug_line_blocks = full_op_blocks(&generated, "i_debug_line");
@@ -3382,7 +3412,7 @@ mod tests {
                 let padding = (8 - (start + expected.len()) % 8) % 8;
                 expected.extend_from_slice(NOPS[padding]);
                 let ours = emitted_with_fragments_at(start, |m| {
-                    m.emit_i_debug_line(ArgVal::Word(0), ArgVal::Word(1), ArgVal::Word(2))
+                    m.emit_i_debug_line(ArgVal::word(0), ArgVal::word(1), ArgVal::word(2))
                 });
                 ours == expected
             })
@@ -3414,64 +3444,64 @@ mod tests {
 
         let validation_blocks = dump_blocks("i_validate").unwrap();
         assert!(validation_blocks.iter().all(Vec::is_empty));
-        assert!(emitted(|m| m.emit_i_validate(ArgVal::Word(0))).is_empty());
+        assert!(emitted(|m| m.emit_i_validate(ArgVal::word(0))).is_empty());
     }
 
     #[test]
     fn no_c_type_test_emitters_match_erts_dumps() {
         assert_source_op_matches("is_nonempty_list_fS", |m, _, src| {
-            m.emit_is_nonempty_list(ArgVal::Label(1), src)
+            m.emit_is_nonempty_list(ArgVal::label(1), src)
         });
         assert_typed_source_op_matches("is_atom_fs", |m, _, fail, src| {
-            m.emit_is_atom(ArgVal::Label(fail), src)
+            m.emit_is_atom(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_boolean_fs", |m, _, fail, src| {
-            m.emit_is_boolean(ArgVal::Label(fail), src)
+            m.emit_is_boolean(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_bitstring_fs", |m, _, fail, src| {
-            m.emit_is_bitstring(ArgVal::Label(fail), src)
+            m.emit_is_bitstring(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_binary_fs", |m, _, fail, src| {
-            m.emit_is_binary(ArgVal::Label(fail), src)
+            m.emit_is_binary(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_float_fs", |m, _, fail, src| {
-            m.emit_is_float(ArgVal::Label(fail), src)
+            m.emit_is_float(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_function_fS", |m, _, fail, src| {
-            m.emit_is_function(ArgVal::Label(fail), src)
+            m.emit_is_function(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_integer_fs", |m, _, fail, src| {
-            m.emit_is_integer(ArgVal::Label(fail), src)
+            m.emit_is_integer(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_list_fs", |m, _, fail, src| {
-            m.emit_is_list(ArgVal::Label(fail), src)
+            m.emit_is_list(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_map_fs", |m, _, fail, src| {
-            m.emit_is_map(ArgVal::Label(fail), src)
+            m.emit_is_map(ArgVal::label(fail), src)
         });
         assert_source_op_matches("is_nil_fS", |m, _, src| {
-            m.emit_is_nil(ArgVal::Label(1), src)
+            m.emit_is_nil(ArgVal::label(1), src)
         });
         assert_typed_source_op_matches("is_number_fs", |m, _, fail, src| {
-            m.emit_is_number(ArgVal::Label(fail), src)
+            m.emit_is_number(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_pid_fs", |m, _, fail, src| {
-            m.emit_is_pid(ArgVal::Label(fail), src)
+            m.emit_is_pid(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_port_fs", |m, _, fail, src| {
-            m.emit_is_port(ArgVal::Label(fail), src)
+            m.emit_is_port(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("is_reference_fs", |m, _, fail, src| {
-            m.emit_is_reference(ArgVal::Label(fail), src)
+            m.emit_is_reference(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("i_is_tuple_fs", |m, _, fail, src| {
-            m.emit_i_is_tuple(ArgVal::Label(fail), src)
+            m.emit_i_is_tuple(ArgVal::label(fail), src)
         });
         assert_typed_source_op_matches("i_is_tuple_of_arity_fsA", |m, block, fail, src| {
             let Some(arity) = cmp_immediates(block).first().copied() else {
                 return Err(AsmError::Operand("tuple arity missing"));
             };
-            m.emit_i_is_tuple_of_arity(ArgVal::Label(fail), src, ArgVal::Word(arity))
+            m.emit_i_is_tuple_of_arity(ArgVal::label(fail), src, ArgVal::word(arity))
         });
         assert_typed_two_label_op_matches(
             "i_is_tuple_of_arity_ff_ffsA",
@@ -3480,10 +3510,10 @@ mod tests {
                     return Err(AsmError::Operand("tuple arity missing"));
                 };
                 m.emit_i_is_tuple_of_arity_ff(
-                    ArgVal::Label(not_tuple),
-                    ArgVal::Label(bad_arity),
+                    ArgVal::label(not_tuple),
+                    ArgVal::label(bad_arity),
                     src,
-                    ArgVal::Word(arity),
+                    ArgVal::word(arity),
                 )
             },
         );
@@ -3494,11 +3524,11 @@ mod tests {
                     return Err(AsmError::Operand("tagged tuple values missing"));
                 };
                 m.emit_i_is_tagged_tuple_ff(
-                    ArgVal::Label(not_tuple),
-                    ArgVal::Label(not_record),
+                    ArgVal::label(not_tuple),
+                    ArgVal::label(not_record),
                     src,
-                    ArgVal::Word(*arity),
-                    ArgVal::Immediate(*tag),
+                    ArgVal::word(*arity),
+                    ArgVal::immed(*tag),
                 )
             },
         );
@@ -3508,17 +3538,17 @@ mod tests {
                 return Err(AsmError::Operand("tagged tuple values missing"));
             };
             m.emit_i_is_tagged_tuple(
-                ArgVal::Label(fail),
+                ArgVal::label(fail),
                 src,
-                ArgVal::Word(*arity),
-                ArgVal::Immediate(*tag),
+                ArgVal::word(*arity),
+                ArgVal::immed(*tag),
             )
         });
         assert_typed_source_op_matches("i_test_arity_fsA", |m, block, fail, src| {
             let Some(arity) = cmp_immediates(block).first().copied() else {
                 return Err(AsmError::Operand("tuple arity missing"));
             };
-            m.emit_i_test_arity(ArgVal::Label(fail), src, ArgVal::Word(arity))
+            m.emit_i_test_arity(ArgVal::label(fail), src, ArgVal::word(arity))
         });
     }
 
@@ -3528,8 +3558,8 @@ mod tests {
         let (_, live) = heap_test_args(&allocate).expect("allocate_tt operands");
         assert_erts_block_matches_thunk_call(&allocate, |m| {
             m.emit_allocate(
-                ArgVal::Word(stack_words(&allocate).unwrap()),
-                ArgVal::Word(live),
+                ArgVal::word(stack_words(&allocate).unwrap()),
+                ArgVal::word(live),
             )
         });
 
@@ -3538,21 +3568,21 @@ mod tests {
         let need_stack = stack_words(&allocate_heap).unwrap();
         assert_erts_block_matches_thunk_call(&allocate_heap, |m| {
             m.emit_allocate_heap(
-                ArgVal::Word(need_stack),
-                ArgVal::Word(need_heap),
-                ArgVal::Word(live),
+                ArgVal::word(need_stack),
+                ArgVal::word(need_heap),
+                ArgVal::word(live),
             )
         });
 
         let test_heap = dump_block("test_heap_It", |_| true);
         let (need_heap, live) = heap_test_args(&test_heap).expect("test_heap operands");
         assert_erts_block_matches_thunk_call(&test_heap, |m| {
-            m.emit_test_heap(ArgVal::Word(need_heap), ArgVal::Word(live))
+            m.emit_test_heap(ArgVal::word(need_heap), ArgVal::word(live))
         });
 
         let deallocate = dump_block("deallocate_t", |_| true);
         assert_erts_block_matches(&deallocate, |m| {
-            m.emit_deallocate(ArgVal::Word(deallocate_words(&deallocate).unwrap()))
+            m.emit_deallocate(ArgVal::word(deallocate_words(&deallocate).unwrap()))
         });
     }
 
@@ -3565,12 +3595,12 @@ mod tests {
         });
         assert_erts_block_matches(&update, |m| {
             m.emit_update_record(
-                ArgVal::Immediate(Term::atom(atoms::REUSE).word()),
-                ArgVal::Word(15),
-                ArgVal::X(1),
-                ArgVal::X(0),
-                ArgVal::Word(2),
-                &[ArgVal::Word(9), ArgVal::Immediate(undefined)],
+                ArgVal::immed(Term::atom(atoms::REUSE).word()),
+                ArgVal::word(15),
+                ArgVal::xreg(1),
+                ArgVal::xreg(0),
+                ArgVal::word(2),
+                &[ArgVal::word(9), ArgVal::immed(undefined)],
             )
         });
 
@@ -3581,11 +3611,11 @@ mod tests {
         });
         assert_erts_block_matches(&safe, |m| {
             m.emit_update_record_in_place(
-                ArgVal::Word(4),
-                ArgVal::X(1),
-                ArgVal::X(1),
-                ArgVal::Word(2),
-                &[ArgVal::Word(4), ArgVal::Immediate(true_atom)],
+                ArgVal::word(4),
+                ArgVal::xreg(1),
+                ArgVal::xreg(1),
+                ArgVal::word(2),
+                &[ArgVal::word(4), ArgVal::immed(true_atom)],
             )
         });
 
@@ -3599,11 +3629,11 @@ mod tests {
         });
         assert_erts_block_matches(&fallback, |m| {
             m.emit_update_record_in_place(
-                ArgVal::Word(12),
-                ArgVal::Y(5),
-                ArgVal::X(0),
-                ArgVal::Word(2),
-                &[ArgVal::Word(6), ArgVal::Y(6)],
+                ArgVal::word(12),
+                ArgVal::yreg(5),
+                ArgVal::xreg(0),
+                ArgVal::word(2),
+                &[ArgVal::word(6), ArgVal::yreg(6)],
             )
         });
     }
@@ -3631,7 +3661,7 @@ mod tests {
 
         let catch = dump_block("catch_yf", |block| stack_slot(block).is_some());
         let catch_tag = stack_slot(&catch).unwrap();
-        assert_erts_block_matches(&catch, |m| m.emit_catch(catch_tag, ArgVal::Label(1)));
+        assert_erts_block_matches(&catch, |m| m.emit_catch(catch_tag, ArgVal::label(1)));
 
         let catch_end = dump_block("catch_end_y", |block| stack_slot(block).is_some());
         let catch_tag = stack_slot(&catch_end).unwrap();
@@ -3643,11 +3673,11 @@ mod tests {
 
         let try_end_deallocate = dump_block("try_end_deallocate_t", |_| true);
         assert_erts_block_matches(&try_end_deallocate, |m| {
-            m.emit_try_end_deallocate(ArgVal::Word(deallocate_words(&try_end_deallocate).unwrap()))
+            m.emit_try_end_deallocate(ArgVal::word(deallocate_words(&try_end_deallocate).unwrap()))
         });
 
         let try_case = dump_block("try_case_y", |_| true);
-        assert_erts_block_matches(&try_case, |m| m.emit_try_case(ArgVal::Y(0)));
+        assert_erts_block_matches(&try_case, |m| m.emit_try_case(ArgVal::yreg(0)));
 
         let raise = dump_block("raise_ss", |block| {
             source_for_register(block, "rdx").is_some()
@@ -3666,7 +3696,7 @@ mod tests {
         ];
         with_cached_x0.append(&mut build_stacktrace);
         assert_erts_block_matches(&with_cached_x0, |m| {
-            m.emit_i_move(ArgVal::Y(0), ArgVal::X(0))?;
+            m.emit_i_move(ArgVal::yreg(0), ArgVal::xreg(0))?;
             m.emit_build_stacktrace()
         });
 
@@ -3704,7 +3734,7 @@ mod tests {
 
         let addresses = vec![Some(0x1000); super::super::beam_asm_global::GLOBAL_LABELS.len()];
         let mut m = BeamModuleAssembler::with_fragment_addresses(2, addresses);
-        m.emit_label(ArgVal::Label(1)).unwrap();
+        m.emit_label(ArgVal::label(1)).unwrap();
         for _ in 0..8 {
             m.asm.emit(|e| e.nop()).unwrap();
         }
@@ -3741,7 +3771,7 @@ impl BeamModuleAssembler {
     /// `allocate(NeedStack, Live)`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:240-243 (emit_allocate), OTP-29.1.1.
     pub fn emit_allocate(&mut self, need_stack: ArgVal, live: ArgVal) -> Result<(), AsmError> {
-        self.emit_allocate_heap(need_stack, ArgVal::Word(0), live)
+        self.emit_allocate_heap(need_stack, ArgVal::word(0), live)
     }
 
     /// Deallocates a frame on erts' native Erlang stack (`RA` adjusts `E`; `FP_RA` leaves it
@@ -3786,7 +3816,7 @@ impl BeamModuleAssembler {
         let mut copy_index = 0usize;
         let next = self.asm.new_label();
         self.mov_arg_to_reg(RET, src)?;
-        if matches!(hint, ArgVal::Immediate(value) if value == Term::atom(atoms::REUSE).word())
+        if matches!(hint, ArgVal { ty: Type::Immediate, val: value } if value == Term::atom(atoms::REUSE).word())
             && updates.len() == 2
         {
             let field = usize::try_from(arg_word(updates[0])?)
@@ -4056,7 +4086,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3166-3178
     // (emit_build_stacktrace), OTP-29.1.1.
     pub fn emit_build_stacktrace(&mut self) -> Result<(), AsmError> {
-        self.mov_arg_to_reg(ARG2, ArgVal::X(0))?;
+        self.mov_arg_to_reg(ARG2, ArgVal::xreg(0))?;
         self.asm.emit_enter_runtime(Update::HEAP_ALLOC)?;
         self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
         self.asm.runtime_call(addr(build_stacktrace as *const ()))?;
@@ -4070,9 +4100,9 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_raw_raise(&mut self) -> Result<(), AsmError> {
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG1, ArgVal::X(2))?;
-        self.mov_arg_to_reg(ARG2, ArgVal::X(0))?;
-        self.mov_arg_to_reg(ARG3, ArgVal::X(1))?;
+        self.mov_arg_to_reg(ARG1, ArgVal::xreg(2))?;
+        self.mov_arg_to_reg(ARG2, ArgVal::xreg(0))?;
+        self.mov_arg_to_reg(ARG3, ArgVal::xreg(1))?;
         self.asm.emit_enter_runtime(Update::NONE)?;
         self.asm.emit(|e| e.mov_rr(ARG4, C_P))?;
         self.asm.runtime_call(addr(raw_raise as *const ()))?;
@@ -4083,7 +4113,7 @@ impl BeamModuleAssembler {
         self.asm.bind(next)?;
         self.mov_arg_to_mem(
             get_x_ref(0, 8),
-            ArgVal::Immediate(Term::atom(atoms::BADARG).word()),
+            ArgVal::immed(Term::atom(atoms::BADARG).word()),
             ARG1,
         )
     }
@@ -4094,7 +4124,7 @@ impl BeamModuleAssembler {
         let fragment = self.ga_get(GlobalLabels::DispatchReturn)?;
         self.mov_arg_to_mem(
             get_x_ref(0, 8),
-            ArgVal::Immediate(Term::atom(atoms::TRUE).word()),
+            ArgVal::immed(Term::atom(atoms::TRUE).word()),
             ARG1,
         )?;
         // `fragment_call(resolve_fragment(ga->get_dispatch_return()))` (NATIVE_ERLANG_STACK).
@@ -4345,8 +4375,12 @@ impl BeamModuleAssembler {
         let fail = self
             .resolve_beam_label(arg_label(fail)?)
             .ok_or(AsmError::Operand("exact compare to an unknown label"))?;
-        if let ArgVal::Literal(index) = y {
-            let literal = term_from_bits(self.beamfile_get_literal(index));
+        if let ArgVal {
+            ty: Type::Literal,
+            val: index,
+        } = y
+        {
+            let literal = term_from_bits(self.beamfile_get_literal(index as i64));
             if let Some((len, head)) = literal_is_list_of_immediates(literal) {
                 if len == 1 {
                     let head = head.word() as i64;
@@ -4465,8 +4499,12 @@ impl BeamModuleAssembler {
         let fail = self
             .resolve_beam_label(arg_label(fail)?)
             .ok_or(AsmError::Operand("exact compare to an unknown label"))?;
-        if let ArgVal::Literal(index) = y {
-            let literal = term_from_bits(self.beamfile_get_literal(index));
+        if let ArgVal {
+            ty: Type::Literal,
+            val: index,
+        } = y
+        {
+            let literal = term_from_bits(self.beamfile_get_literal(index as i64));
             if let Some((len, head)) = literal_is_list_of_immediates(literal) {
                 if len == 1 {
                     let next = self.asm.new_label();
@@ -4724,7 +4762,13 @@ impl BeamModuleAssembler {
         let both_small = self.always_small(lhs) && self.always_small(rhs);
         if both_small
             && lhs.is_register()
-            && matches!(rhs, ArgVal::Immediate(_))
+            && matches!(
+                rhs,
+                ArgVal {
+                    ty: Type::Immediate,
+                    ..
+                }
+            )
             && is_int32(immediate_word(rhs)?)
         {
             let imm = immediate_word(rhs)?;
@@ -4735,7 +4779,13 @@ impl BeamModuleAssembler {
             });
         } else if both_small
             && rhs.is_register()
-            && matches!(lhs, ArgVal::Immediate(_))
+            && matches!(
+                lhs,
+                ArgVal {
+                    ty: Type::Immediate,
+                    ..
+                }
+            )
             && is_int32(immediate_word(lhs)?)
         {
             let imm = immediate_word(lhs)?;
@@ -5112,7 +5162,7 @@ impl BeamModuleAssembler {
         self.asm.emit(|e| e.shl_ri(RET, TAG_IMMED1_SIZE))?;
         self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL))?;
         self.asm.bind(next)?;
-        self.mov_arg_from_reg(ArgVal::X(0), RET)
+        self.mov_arg_from_reg(ArgVal::xreg(0), RET)
     }
 
     /// Stores the live count for the line-breakpoint trampoline and aligns its entry.

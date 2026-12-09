@@ -4,6 +4,7 @@
 
 use crate::common::arinsal_binary;
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use similar_asserts::assert_eq;
 use std::process::Stdio;
 
@@ -32,7 +33,7 @@ fn stdout_of(program: &std::path::Path) -> Option<String> {
         ])
         .arg(program)
         .args(["-noshell", "-noinput", "-eval", EXPR])
-        .spawn()
+        .spawn_reaped()
         .ok()?;
     let output = child.wait_with_output_polled().ok()?;
     let text = String::from_utf8(output.stdout).ok()?;

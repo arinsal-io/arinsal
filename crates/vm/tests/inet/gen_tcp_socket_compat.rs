@@ -4,6 +4,7 @@
 
 use arinsal_difftest::RefErl;
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -611,7 +612,7 @@ fn run(program: &Path, dir: &Path, module: &str, function: &str) -> (bool, Strin
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command
-        .spawn()
+        .spawn_reaped()
         .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()));
     let started = Instant::now();
     loop {

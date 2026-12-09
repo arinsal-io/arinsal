@@ -2,6 +2,7 @@
 //!
 //! Guard and body BIF emitters, plus the shared fragment for `element/2`.
 
+use crate::common::args::Type;
 use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{self, CondCode, Gp, Mem, qword_ptr};
 
@@ -44,13 +45,17 @@ const _: () = {
 };
 
 fn fail_label(m: &BeamModuleAssembler, fail: ArgVal) -> Result<Option<Label>, AsmError> {
-    let ArgVal::Label(index) = fail else {
+    let ArgVal {
+        ty: Type::Label,
+        val: index,
+    } = fail
+    else {
         return Err(AsmError::Operand("failure label operand"));
     };
     if index == 0 {
         Ok(None)
     } else {
-        m.resolve_beam_label(index)
+        m.resolve_beam_label(index as u32)
             .map(Some)
             .ok_or(AsmError::Operand("unknown failure label"))
     }
@@ -342,13 +347,25 @@ impl BeamModuleAssembler {
     ) -> Result<(), AsmError> {
         let both_small = self.always_small(lhs) && self.always_small(rhs);
         if both_small {
-            if let (Some(lhs_ref), ArgVal::Immediate(value)) = (get_arg_ref(lhs, 8), rhs)
+            if let (
+                Some(lhs_ref),
+                ArgVal {
+                    ty: Type::Immediate,
+                    val: value,
+                },
+            ) = (get_arg_ref(lhs, 8), rhs)
                 && (value as i64 as i32) as i64 == value as i64
             {
                 self.asm.emit(|e| e.cmp_mi(lhs_ref, value as i64))?;
                 return self.emit_cond_to_bool(CondCode::L, dst);
             }
-            if let (Some(rhs_ref), ArgVal::Immediate(value)) = (get_arg_ref(rhs, 8), lhs)
+            if let (
+                Some(rhs_ref),
+                ArgVal {
+                    ty: Type::Immediate,
+                    val: value,
+                },
+            ) = (get_arg_ref(rhs, 8), lhs)
                 && (value as i64 as i32) as i64 == value as i64
             {
                 self.asm.emit(|e| e.cmp_mi(rhs_ref, value as i64))?;
@@ -451,9 +468,13 @@ impl BeamModuleAssembler {
         let const_position = position.is_some_and(|n| n > 0 && n <= MAX_ARITYVAL);
 
         if self.exact_type(pos, type_id::INTEGER)
-            && let ArgVal::Literal(index) = tuple
-            && let Ok(literal_tuple) =
-                arinsal_term::raw::Tuple::try_from(term_from_bits(self.beamfile_get_literal(index)))
+            && let ArgVal {
+                ty: Type::Literal,
+                val: index,
+            } = tuple
+            && let Ok(literal_tuple) = arinsal_term::raw::Tuple::try_from(term_from_bits(
+                self.beamfile_get_literal(index as i64),
+            ))
         {
             let size = literal_tuple.arity() as i64;
             let (min, max) = self.get_clamped_range(pos);
@@ -1088,7 +1109,7 @@ mod tests {
         .expect("GNU as");
         let mut eq_module = BeamModuleAssembler::new(0);
         eq_module
-            .emit_bif_is_eq_exact(ArgVal::X(0), ArgVal::Immediate(111), ArgVal::X(0))
+            .emit_bif_is_eq_exact(ArgVal::xreg(0), ArgVal::immed(111), ArgVal::xreg(0))
             .unwrap();
         assert_eq!(eq_module.asm.a.bytes(Section::Code), eq_expected);
 
@@ -1106,7 +1127,7 @@ mod tests {
         .expect("GNU as");
         let mut ne_module = BeamModuleAssembler::new(0);
         ne_module
-            .emit_bif_is_ne_exact(ArgVal::X(0), ArgVal::Immediate(59), ArgVal::X(0))
+            .emit_bif_is_ne_exact(ArgVal::xreg(0), ArgVal::immed(59), ArgVal::xreg(0))
             .unwrap();
         assert_eq!(ne_module.asm.a.bytes(Section::Code), ne_expected);
     }
@@ -1127,7 +1148,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut eq_module = BeamModuleAssembler::new(0);
         eq_module
-            .emit_bif_is_eq_exact(ArgVal::X(0), ArgVal::Y(0), ArgVal::X(0))
+            .emit_bif_is_eq_exact(ArgVal::xreg(0), ArgVal::yreg(0), ArgVal::xreg(0))
             .unwrap();
         let eq_actual = eq_module.asm.a.bytes(Section::Code);
         assert_eq!(
@@ -1149,7 +1170,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut ne_module = BeamModuleAssembler::new(0);
         ne_module
-            .emit_bif_is_ne_exact(ArgVal::Y(0), ArgVal::X(0), ArgVal::X(0))
+            .emit_bif_is_ne_exact(ArgVal::yreg(0), ArgVal::xreg(0), ArgVal::xreg(0))
             .unwrap();
         let ne_actual = ne_module.asm.a.bytes(Section::Code);
         assert_eq!(
@@ -1169,7 +1190,7 @@ mod tests {
         let mut module = fragment_module();
         add_type(&mut module, type_id::INTEGER, Some(0), Some(10));
         module
-            .emit_bif_is_ge(ArgVal::typed_x(0, 1), ArgVal::Immediate(31), ArgVal::X(0))
+            .emit_bif_is_ge(ArgVal::typed_x(0, 1), ArgVal::immed(31), ArgVal::xreg(0))
             .unwrap();
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &ge, "is_ge/2");
 
@@ -1180,7 +1201,7 @@ mod tests {
             .expect("general is_lt/2");
         let mut module = fragment_module();
         module
-            .emit_bif_is_lt(ArgVal::X(0), ArgVal::Immediate(4111), ArgVal::X(0))
+            .emit_bif_is_lt(ArgVal::xreg(0), ArgVal::immed(4111), ArgVal::xreg(0))
             .unwrap();
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &lt, "is_lt/2");
 
@@ -1197,7 +1218,7 @@ mod tests {
             .unwrap();
         let start = module.asm.a.offset();
         module
-            .emit_bif_bit_size(ArgVal::Immediate(0), ArgVal::Label(0), source, ArgVal::X(0))
+            .emit_bif_bit_size(ArgVal::immed(0), ArgVal::label(0), source, ArgVal::xreg(0))
             .unwrap();
         let bytes = module.asm.a.bytes(Section::Code);
         assert_dump_bytes(&bytes[start..], &bit_size, "bit_size/1");
@@ -1214,7 +1235,7 @@ mod tests {
             .unwrap();
         let start = module.asm.a.offset();
         module
-            .emit_bif_byte_size(ArgVal::Immediate(0), ArgVal::Label(0), source, ArgVal::X(1))
+            .emit_bif_byte_size(ArgVal::immed(0), ArgVal::label(0), source, ArgVal::xreg(1))
             .unwrap();
         let bytes = module.asm.a.bytes(Section::Code);
         assert_dump_bytes(&bytes[start..], &byte_size, "byte_size/1");
@@ -1231,10 +1252,10 @@ mod tests {
         add_type(&mut module, type_id::TUPLE, None, None);
         module
             .emit_bif_element(
-                ArgVal::Label(0),
-                ArgVal::Immediate(31),
+                ArgVal::label(0),
+                ArgVal::immed(31),
                 ArgVal::typed_x(0, 1),
-                ArgVal::X(6),
+                ArgVal::xreg(6),
             )
             .unwrap();
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &element, "element/2");
@@ -1249,7 +1270,9 @@ mod tests {
             })
             .expect("hd/1 cons fast path");
         let mut module = fragment_module();
-        module.emit_bif_hd(ArgVal::Y(2), ArgVal::X(0)).unwrap();
+        module
+            .emit_bif_hd(ArgVal::yreg(2), ArgVal::xreg(0))
+            .unwrap();
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &hd, "hd/1");
 
         let dump = erts_dump("io_lib").expect("OTP 29.1.1 jdump for io_lib");
@@ -1265,10 +1288,10 @@ mod tests {
         add_type(&mut module, type_id::TUPLE, None, None);
         module
             .emit_bif_tuple_size(
-                ArgVal::Immediate(0),
-                ArgVal::Label(0),
+                ArgVal::immed(0),
+                ArgVal::label(0),
                 ArgVal::typed_x(0, 1),
-                ArgVal::X(7),
+                ArgVal::xreg(7),
             )
             .unwrap();
         assert_dump_bytes(
@@ -1295,11 +1318,11 @@ mod tests {
         let start = module.asm.a.offset();
         module
             .emit_bif_is_map_key(
-                ArgVal::Immediate(0),
-                ArgVal::Label(0),
-                ArgVal::X(0),
+                ArgVal::immed(0),
+                ArgVal::label(0),
+                ArgVal::xreg(0),
                 src,
-                ArgVal::X(0),
+                ArgVal::xreg(0),
             )
             .unwrap();
         let bytes = module.asm.a.bytes(Section::Code);
@@ -1322,7 +1345,7 @@ mod tests {
         module.asm.a.embed(&[0x90]).unwrap();
         let start = module.asm.a.offset();
         module
-            .emit_bif_map_get(ArgVal::Label(0), ArgVal::X(0), src, ArgVal::X(0))
+            .emit_bif_map_get(ArgVal::label(0), ArgVal::xreg(0), src, ArgVal::xreg(0))
             .unwrap();
         let bytes = module.asm.a.bytes(Section::Code);
         assert_dump_bytes_at(&bytes[start..], &map_get, "map_get/2", start);
@@ -1340,7 +1363,7 @@ mod tests {
         let mut module = fragment_module();
         add_type(&mut module, type_id::MAP, None, None);
         module
-            .emit_bif_map_size(ArgVal::Label(0), src, ArgVal::X(0))
+            .emit_bif_map_size(ArgVal::label(0), src, ArgVal::xreg(0))
             .unwrap();
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &map_size, "map_size/1");
 
@@ -1360,7 +1383,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut module = fragment_module();
         module
-            .emit_bif_max(ArgVal::Immediate(175), ArgVal::X(0), ArgVal::X(0))
+            .emit_bif_max(ArgVal::immed(175), ArgVal::xreg(0), ArgVal::xreg(0))
             .unwrap();
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &max, "max/2");
 
@@ -1372,7 +1395,7 @@ mod tests {
         let mut module = fragment_module();
         add_type(&mut module, type_id::INTEGER, Some(0), Some(100));
         module
-            .emit_bif_min(ArgVal::typed_x(1, 1), ArgVal::Immediate(959), ArgVal::X(1))
+            .emit_bif_min(ArgVal::typed_x(1, 1), ArgVal::immed(959), ArgVal::xreg(1))
             .unwrap();
         assert_dump_bytes(module.asm.a.bytes(Section::Code), &min, "min/2");
 
@@ -1404,7 +1427,7 @@ mod tests {
         let expected = module_block(&expected, 0);
         let mut module = fragment_module();
         module
-            .emit_bif_node(ArgVal::Label(0), ArgVal::X(0), ArgVal::X(0))
+            .emit_bif_node(ArgVal::label(0), ArgVal::xreg(0), ArgVal::xreg(0))
             .unwrap();
         let expected_reloc_bytes = gnu_as(&expected).expect("GNU as");
         let expected_bytes = gnu_as(&expected).expect("GNU as");

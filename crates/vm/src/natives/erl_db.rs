@@ -1182,7 +1182,8 @@ pub(crate) extern "C" fn ets_new_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u
                 read_concurrency: false,
                 write_concurrency: WriteConcurrency::Disabled,
                 decentralized_counters: false,
-                compressed: false,
+                compressed: crate::db::ERTS_ETS_ALWAYS_COMPRESS
+                    .load(std::sync::atomic::Ordering::Relaxed),
             };
             let mut decentralized_counters = None;
             let mut heir = None;

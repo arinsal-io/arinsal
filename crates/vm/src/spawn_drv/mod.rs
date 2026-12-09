@@ -156,6 +156,10 @@ pub(crate) struct SysDriverOpts {
     pub(crate) use_stdio: bool,
     pub(crate) redir_stderr: bool,
     pub(crate) exit_status: bool,
+    /// `hide` (Windows only).
+    pub(crate) hide_window: bool,
+    /// `overlapped_io` (Windows only).
+    pub(crate) overlapped_io: bool,
     /// The environment of the port program: the global one merged with `{env, Env}`.
     pub(crate) envir: crate::erl_osenv::ErlOsEnv,
     /// `{args, Args}` / `{arg0, Arg0}`; a `None` entry is `erts_default_arg0` (the command).

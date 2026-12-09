@@ -429,6 +429,17 @@ fn ms_wait(milliseconds: i64, busy: bool) {
 struct DirtyTestEnv {
     pid: Pid,
     scheduler: Option<&'static crate::Scheduler>,
+    /// `real_c_p`: the process `ERTS_PROC_IS_EXITING` reads; the shadow's `next` on a dirty
+    /// scheduler, `c_p` itself on a normal one.
+    real_c_p: *const Process,
+}
+
+impl DirtyTestEnv {
+    /// `ERTS_PROC_IS_EXITING(real_c_p)`.
+    // Port of erts/emulator/beam/beam_debug.c:1404 (dirty_test, `real_c_p`), OTP-29.1.1.
+    fn real_proc_is_exiting(&self) -> bool {
+        crate::raw::dirty_shadow::process_is_exiting(self.real_c_p)
+    }
 }
 
 /// Port of erts/emulator/beam/beam_debug.c:1431 (dirty_send_message), OTP-29.1.1.
@@ -493,12 +504,12 @@ fn dirty_test_body(
         }
         Some(op @ ("alive_waitexiting" | "alive_waitexitingonly")) => {
             let dirty_io = crate::current_scheduler_type() == SchedulerType::DirtyIo;
-            if crate::dirty::current_process_exiting() {
+            if env.real_proc_is_exiting() {
                 return Err("badarg");
             }
             dirty_send_message(env, value, Term::atom(atoms::ALIVE));
             // Wait until dead.
-            while !crate::dirty::current_process_exiting() {
+            while !env.real_proc_is_exiting() {
                 if dirty_io {
                     ms_wait(100, false);
                 } else {
@@ -646,13 +657,19 @@ fn dirty_test(c_p: *mut ProcessHeader, kind: &'static str, arg1: Term, arg2: Ter
     }
     let scheduler = crate::erl_process::erts_scheduler_if_started();
     // `sproc->next` is the real process (`erts_debug_dirty` calls execution_state).
-    let pid = crate::erl_nfunc_sched::shadow_next(p.process())
+    let real = crate::erl_nfunc_sched::shadow_next(p.process());
+    let pid = real
         .and_then(crate::raw::dirty_shadow::ProcessLink::pid)
         .or_else(|| p.process().self_pid());
     let Some(pid) = pid else {
         return crate::natives::bif::bif_badarg(c_p);
     };
-    let env = DirtyTestEnv { pid, scheduler };
+    let real_c_p = real.map_or(std::ptr::from_ref(p.process()), |link| link.as_ptr());
+    let env = DirtyTestEnv {
+        pid,
+        scheduler,
+        real_c_p,
+    };
     match dirty_test_body(&env, p.heap_mut(), kind == "dirty_cpu", arg1, arg2) {
         Ok(value) => crate::native_hooks::raw(value),
         Err(reason) => dirty_test_error(c_p, reason),
@@ -690,7 +707,7 @@ pub(crate) fn erts_alcu_gather_alloc_histograms(
     hist_width: usize,
     hist_start: u64,
     flags: i64,
-    iref: crate::natives::sys::alloc_info::ErtsIRefStorage,
+    iref: crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
 ) -> i64 {
     let Some(blockscan) = arinsal_alloc::typed::BlockscanState::new(allocator, aux_work_tid) else {
         return 0;
@@ -723,7 +740,7 @@ pub(crate) fn erts_alcu_gather_carrier_info(
     hist_width: usize,
     hist_start: u64,
     _flags: i64,
-    iref: crate::natives::sys::alloc_info::ErtsIRefStorage,
+    iref: crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
 ) -> i64 {
     let Some(blockscan) = arinsal_alloc::typed::BlockscanState::new(allocator, aux_work_tid) else {
         return 0;
@@ -802,7 +819,7 @@ enum BlockscanKind {
 // Port of erts/emulator/beam/erl_alloc_util.c:7093-7126 (`blockscan_t`), OTP-29.1.1.
 struct BlockscanScanner {
     blockscan: arinsal_alloc::typed::BlockscanState,
-    iref: crate::natives::sys::alloc_info::ErtsIRefStorage,
+    iref: crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
     proc: crate::ProcRef,
     kind: BlockscanKind,
 }
@@ -1071,7 +1088,7 @@ fn gather_ahist_append_result(
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7870-7901 (`gather_ahist_send`), OTP-29.1.1.
 fn gather_ahist_send(
-    iref: &crate::natives::sys::alloc_info::ErtsIRefStorage,
+    iref: &crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
     proc: &crate::ProcRef,
     data: &mut GatherAhistData,
 ) {
@@ -1094,7 +1111,7 @@ fn gather_ahist_send(
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7903-7937 (`gather_ahist_finish`), OTP-29.1.1.
 fn gather_ahist_finish(
-    iref: &crate::natives::sys::alloc_info::ErtsIRefStorage,
+    iref: &crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
     proc: &crate::ProcRef,
     data: &mut GatherAhistData,
 ) -> bool {
@@ -1205,7 +1222,7 @@ fn gather_cinfo_append_result(
 
 // Port of erts/emulator/beam/erl_alloc_util.c:8206-8232 (`gather_cinfo_send`), OTP-29.1.1.
 fn gather_cinfo_send(
-    iref: &crate::natives::sys::alloc_info::ErtsIRefStorage,
+    iref: &crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
     proc: &crate::ProcRef,
     data: &mut GatherCinfoData,
 ) {
@@ -1227,7 +1244,7 @@ fn gather_cinfo_send(
 
 // Port of erts/emulator/beam/erl_alloc_util.c:8234-8271 (`gather_cinfo_finish`), OTP-29.1.1.
 fn gather_cinfo_finish(
-    iref: &crate::natives::sys::alloc_info::ErtsIRefStorage,
+    iref: &crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
     proc: &crate::ProcRef,
     data: &mut GatherCinfoData,
 ) -> bool {
@@ -1379,9 +1396,8 @@ fn internal_state_tuple_get(
         // Port of erts/emulator/beam/erl_bif_info.c:4881-4886 ({native_record_def, Rec}), OTP-29.1.1.
         "native_record_def" => value.record_snapshot().map(|record| record.definition),
         // Port of erts/emulator/beam/erl_bif_info.c:4595-4601, OTP-29.1.1.
-        // `erts_is_multi_scheduling_blocked() > 0`: a full block, not only normal schedulers.
         "node_and_dist_references" if arg_name(value) == Some("blocked") => {
-            if crate::erts_is_multi_scheduling_blocked() != "blocked" {
+            if crate::erts_is_multi_scheduling_blocked() <= 0 {
                 return Some(erts_bif_prep_error(p, EXC_BADARG));
             }
             Some(crate::node_tables::references::erts_get_node_and_dist_references(p))
@@ -1466,7 +1482,7 @@ fn internal_state_tuple_get(
         // Port of erts/emulator/beam/erl_bif_info.c:4821-4823, OTP-29.1.1.
         "fake_scheduler_bindings" => {
             let mode = arg_name(value)?;
-            Some(crate::natives::sys::fake_scheduler_bindings(p, mode))
+            Some(crate::natives::erl_cpu_topology::erts_fake_scheduler_bindings(p, mode))
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4813-4820, OTP-29.1.1.
         "atom_out_cache_index" => {
@@ -1957,19 +1973,15 @@ pub(crate) fn internal_state_get(
             TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(checks)
         }
         Some("monitoring_nodes") => crate::node_tables::erts_processes_monitoring_nodes(p),
-        // Port of erts/emulator/beam/erl_bif_info.c:4354-4357, OTP-29.1.1: the table is built
-        // by `{node_and_dist_references, blocked}` with multi-scheduling blocked.
-        Some("node_and_dist_references") => crate::natives::bif::erts_bif_prep_trap_ret(
-            p,
-            crate::natives::erl_bif_info::get_internal_state_blocked_export(),
-            &[selector],
-        ),
+        Some("node_and_dist_references") => {
+            crate::node_tables::references::erts_get_node_and_dist_references(p)
+        }
         // Port of erts/emulator/beam/erl_bif_info.c:4454-4462 (erts_debug_get_internal_state_1,
         // memory) and erts_memory, OTP-29.1.1.
         Some("memory") => {
             let mut result = None;
             crate::erl_process::erts_scheduler().with_thread_progress_blocked(|| {
-                let values = crate::natives::sys::memory_values();
+                let values = crate::natives::erl_alloc::memory_values();
                 let sz: usize = values.iter().map(|(_, value)| 5 + uint_words(*value)).sum();
                 let mut hp = HeapReservation::new(p.heap_mut(), sz);
                 let mut builder = TermBuilder::new(&mut hp);

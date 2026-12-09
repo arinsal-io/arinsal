@@ -8,6 +8,7 @@ use arinsal_term::{
     ProcessHeap, Term, TermBuilder, VecHeap, copy_term, is_match_context, is_writable_binary,
     sub_bits_flags, to_owned, writable_capacity,
 };
+use arinsal_test_child::CommandExt as _;
 use similar_asserts::assert_eq;
 
 fn payload(term: Term) -> (Vec<u8>, usize) {
@@ -244,7 +245,7 @@ fn ten_megabyte_private_append_is_linear_and_matches_erl() {
         .arg("-o")
         .arg(&scratch)
         .arg(fixture)
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(_) => {
@@ -262,7 +263,7 @@ fn ten_megabyte_private_append_is_linear_and_matches_erl() {
         .arg("-pa")
         .arg(&scratch)
         .args(["-noshell", "-eval", expression])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(_) => {

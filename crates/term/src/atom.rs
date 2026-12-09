@@ -757,6 +757,19 @@ pub fn global_atoms() -> &'static AtomTable {
     crate::raw::atom_table::get()
 }
 
+/// `ERTS_IS_ATOM_STR(LSTR, TERM)`: `term` is the atom whose UTF-8 name is exactly `text`.
+// Port of erts/emulator/beam/atom.h:77 (erts_is_atom_utf8_bytes) and :150 (ERTS_IS_ATOM_STR),
+// OTP-29.1.1.
+#[inline]
+pub fn erts_is_atom_utf8_bytes(text: &[u8], term: Term) -> bool {
+    let Some(atom) = term.as_atom() else {
+        return false;
+    };
+    global_atoms()
+        .text(atom)
+        .is_some_and(|name| name.as_bytes() == text)
+}
+
 /// Low 32 bits of the atom's bucket hash (`atom_tab(atom_val(term))->slot.bucket.hvalue`).
 ///
 /// Unlike [`AtomTable::hash`], callers pass an `Atom` from a live term whose index was already

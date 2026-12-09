@@ -156,6 +156,38 @@ impl PortMtx {
     }
 }
 
+/// A port that `erts_open_driver` returns locked by its creator: `create_port` locks `prt->lock`
+/// and the opener holds it until `erts_port_release`, which dropping this does.
+// Port of erts/emulator/beam/io.c (create_port, erts_open_driver) and erl_port.h
+// (erts_port_release), OTP-29.1.1.
+#[must_use]
+pub(crate) struct LockedPort(PortRef);
+
+impl LockedPort {
+    /// `erts_port_lock` on a port that is not yet published, as `create_port` does.
+    pub(crate) fn new(port: PortRef) -> Self {
+        std::mem::forget(port.lock().lock());
+        Self(port)
+    }
+}
+
+impl std::ops::Deref for LockedPort {
+    type Target = PortRef;
+
+    fn deref(&self) -> &PortRef {
+        &self.0
+    }
+}
+
+impl Drop for LockedPort {
+    /// `erts_port_release`: the opener unlocks on the thread that locked.
+    fn drop(&mut self) {
+        // SAFETY: `new` locked this mutex on the opener's thread and forgot the guard; the BIF
+        // runs to its end on that thread.
+        unsafe { self.0.lock().unlock() };
+    }
+}
+
 /// A `struct _erl_drv_port` field protected by `prt->lock` (`ERTS_P_LINKS`, `ERTS_P_MONITORS`,
 /// `ERTS_P_LT_MONITORS`, `common.tracee`, `async_open_port`, `linebuf`, `common.u.alive.reg`).
 // Port of erts/emulator/beam/erl_port.h (struct _erl_drv_port, "Protected by port lock"),

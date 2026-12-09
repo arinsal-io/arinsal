@@ -1,5 +1,6 @@
 use arinsal_etf::decode;
 use arinsal_term::{VecHeap, cmp, cmp_exact, exact_eq, from_owned, loose_eq};
+use arinsal_test_child::CommandExt;
 use std::process::Command;
 
 fn hex_bytes(hex: &str) -> Vec<u8> {
@@ -121,7 +122,7 @@ fn compound_term_comparison_matches_erts() {
     "#;
     let output = match Command::new("erl")
         .args(["-noshell", "-eval", expression])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(_) => {

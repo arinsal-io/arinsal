@@ -12,41 +12,10 @@
 //! the environment the stock `erl` script would have produced, including
 //! `PROGNAME=erl`.
 
-use crate::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
-/// Installed OTP root directory, as `code:root_dir()` reports it.
-///
-/// `ARINSAL_OTP_ROOT` wins when it names a directory; otherwise the installed
-/// OTP `erl` program is asked. The value is resolved once per process.
-pub fn otp_root() -> Option<PathBuf> {
-    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    ROOT.get_or_init(resolve_otp_root).clone()
-}
-
-fn resolve_otp_root() -> Option<PathBuf> {
-    if let Some(root) = std::env::var_os("ARINSAL_OTP_ROOT") {
-        let root = PathBuf::from(root);
-        if root.is_dir() {
-            return Some(root);
-        }
-    }
-    let output = Command::new(program("erl"))
-        .args([
-            "-noshell",
-            "-eval",
-            "io:format(\"~s\",[code:root_dir()]),halt().",
-        ])
-        .env("ERL_AFLAGS", "")
-        .env("ERL_FLAGS", "")
-        .env("ERL_ZFLAGS", "")
-        .output_polled()
-        .ok()?;
-    let root = PathBuf::from(String::from_utf8(output.stdout).ok()?);
-    (output.status.success() && root.is_dir()).then_some(root)
-}
+pub use arinsal_test_child::otp_root;
 
 /// The emulator directory of the installed release.
 ///

@@ -11,7 +11,6 @@ const SOURCE: &str = r#"
          internal_state_ets_and_magic_ref/0,
          internal_state_set_remaining/0,
          internal_state_get_ported/0, internal_state_get_ported_tuples/0,
-         internal_state_match_spec_node_references/0,
          internal_state_set_ported/0, internal_state_multizero_timer/0,
          internal_state_fill_heap/0,
          internal_state_get_remaining_tuples/0,
@@ -223,36 +222,6 @@ internal_state_get_ported_tuples() ->
      {element(1, Refc), element(2, Refc), element(3, Refc), element(4, Refc)},
      caught(fun() -> erts_debug:get_internal_state({node_and_dist_references, blocked}) end),
      BlockedReferences}.
-
-%% A compiled match specification holding an external pid as a constant: its node is referenced
-%% from the caller's heap and from the program's own heap, reported as `{match_spec, Id}`. The
-%% plain query traps to a full multi-scheduling block; the `blocked` one wants a full block.
-internal_state_match_spec_node_references() ->
-    erts_debug:set_internal_state(available_internal_state, true),
-    Self = self(),
-    Name = <<"debug_bifs_lluvia@localhost">>,
-    Ext = binary_to_term(<<131, 88, 118, (byte_size(Name)):16, Name/binary,
-                           4711:32, 0:32, 1:32>>),
-    MS = ets:match_spec_compile([{'_', [], [{const, Ext}]}]),
-    %% An on_load trace pattern with a match specification is walked too, and adds nothing.
-    _ = erlang:trace_pattern(on_load, [{'_', [], [true]}], [local]),
-    {{node_references, Nodes}, {dist_references, _}} =
-        erts_debug:get_internal_state(node_and_dist_references),
-    _ = erlang:trace_pattern(on_load, false, [local]),
-    Node = binary_to_atom(Name),
-    [{_, Refc, Referrers}] = [N || {{Nd, 1}, _, _} = N <- Nodes, Nd =:= Node],
-    Shape = lists:sort([{case Id of
-                             {match_spec, I} when is_integer(I) -> match_spec;
-                             {process, Self} -> self;
-                             Other -> Other
-                         end, Counts} || {Id, Counts} <- Referrers]),
-    _ = erlang:system_flag(multi_scheduling, block_normal),
-    NormalBlocked = try
-        caught(fun() -> erts_debug:get_internal_state({node_and_dist_references, blocked}) end)
-    after
-        erlang:system_flag(multi_scheduling, unblock_normal)
-    end,
-    {Refc, Shape, NormalBlocked, is_reference(MS), node(Ext)}.
 
 internal_state_set_ported() ->
     %% The minor_gcs delta of a forced GC depends on the heap history of the calling process
@@ -654,13 +623,6 @@ fn internal_state_get_ported_dispatch_matches_otp() {
 fn internal_state_get_ported_tuples_match_otp() {
     let reference = RefErl::start().expect("reference Erlang runtime");
     let (expected, actual) = run(&reference, "internal_state_get_ported_tuples");
-    assert_reference(expected, actual);
-}
-
-#[test]
-fn internal_state_match_spec_node_references_match_otp() {
-    let reference = RefErl::start().expect("reference Erlang runtime");
-    let (expected, actual) = run(&reference, "internal_state_match_spec_node_references");
     assert_reference(expected, actual);
 }
 

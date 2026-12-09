@@ -13,7 +13,7 @@ use arinsal_erts_process::MsaccState;
 use arinsal_erts_process::erl_poll::ERTS_POLL_EV_OUT;
 use arinsal_erts_process::erl_poll::{
     ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NONE, ERTS_POLL_EV_NVAL, ERTS_POLL_INF_TIMEOUT,
-    ErtsPollEvent, ErtsPollInfo, ErtsPollOp, ErtsPollSet, ErtsPollThread, PollThreadBuffers,
+    ErtsPollEvent, ErtsPollOp, ErtsPollSet, ErtsPollThread, PollThreadBuffers,
     erts_create_pollset_thread, erts_poll_control, erts_poll_control_flbk,
     erts_poll_create_pollset, erts_poll_info, erts_poll_info_flbk, erts_poll_init,
     erts_poll_init_flbk, erts_poll_max_fds, erts_poll_wait, erts_poll_wait_flbk, init_poll_threads,
@@ -979,10 +979,10 @@ fn watch_mask(watches: &[Watch]) -> u8 {
     })
 }
 
-/// The `ErtsPollInfo` of every pollset in `erlang:system_info(check_io)` order: the fallback,
+/// `erlang:system_info(check_io)`: the `ErtsPollInfo` of every pollset, in order: the fallback,
 /// the scheduler pollset (with `+IOs true`), then `pollsetv`.
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io_info), OTP-29.1.1.
-pub fn erts_check_io_info() -> Vec<ErtsPollInfo> {
+pub(crate) fn erts_check_io_info(p: &mut crate::CP<'_>) -> Term {
     let io = check_io();
     let mut piv = Vec::with_capacity(io.pollsetv.len() + 2);
     let mut info = erts_poll_info_flbk();
@@ -1022,7 +1022,35 @@ pub fn erts_check_io_info() -> Vec<ErtsPollInfo> {
         slots.len()
     });
     piv[base].memory_size += (std::mem::size_of::<FdState>() * len) as u64;
-    piv
+    use crate::utils::{cons_list, non_neg, tuple};
+    let mut sets = Vec::with_capacity(piv.len());
+    let bool_atom = |b: bool| crate::atom_cache::put(if b { "true" } else { "false" });
+    for info in piv {
+        let properties = [
+            ("name", crate::atom_cache::put("erts_poll")),
+            ("primary", crate::atom_cache::put(info.primary)),
+            (
+                "kernel_poll",
+                crate::atom_cache::put(info.kernel_poll.unwrap_or("false")),
+            ),
+            ("memory_size", non_neg(p, info.memory_size)),
+            ("total_poll_set_size", non_neg(p, info.poll_set_size)),
+            ("lazy_updates", bool_atom(info.lazy_updates)),
+            ("pending_updates", non_neg(p, info.pending_updates)),
+            ("batch_updates", bool_atom(info.batch_updates)),
+            ("concurrent_updates", bool_atom(info.concurrent_updates)),
+            ("fallback", bool_atom(info.is_fallback)),
+            ("max_fds", non_neg(p, info.max_fds)),
+            ("active_fds", non_neg(p, info.active_fds)),
+            ("poll_threads", non_neg(p, info.poll_threads)),
+        ];
+        let properties = properties
+            .iter()
+            .map(|(key, value)| tuple(p, &[crate::atom_cache::put(key), *value]))
+            .collect::<Vec<_>>();
+        sets.push(cons_list(p, &properties));
+    }
+    cons_list(p, &sets)
 }
 
 /// Descriptor counts for `check_io_debug`.

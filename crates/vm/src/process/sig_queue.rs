@@ -3,6 +3,7 @@
 use super::*;
 use arinsal_term::message::sigtag;
 
+pub(crate) mod adj_msgq;
 pub(crate) mod debug;
 pub(crate) mod raw;
 
@@ -764,7 +765,7 @@ impl crate::CP<'_> {
             reds_left -= sreds;
         }
         crate::bif_traps::vbump_all_reds(self);
-        crate::natives::sys::handle_signals_from_return(self, from, value)
+        crate::natives::bif::handle_signals_from_return(self, from, value)
     }
 
     /// `ERTS_BIF_EXITED(c_p)`: leave the exit value installed by `erts_set_self_exiting`.

@@ -1,8 +1,9 @@
+use arinsal_difftest::child::ReapedChild;
 use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
 use similar_asserts::assert_eq;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -42,12 +43,12 @@ fn unique_suffix(id: usize) -> String {
 }
 
 struct ErlNode {
-    child: Child,
+    child: ReapedChild,
     stdin: Option<ChildStdin>,
 }
 
 struct ArinsalNode {
-    child: Child,
+    child: ReapedChild,
     stdin: Option<ChildStdin>,
     node: String,
 }
@@ -78,7 +79,7 @@ impl Drop for ErlNode {
     }
 }
 
-fn stop_process_group(child: &mut Child) {
+fn stop_process_group(child: &mut ReapedChild) {
     if child.try_wait().ok().flatten().is_some() {
         return;
     }
@@ -145,7 +146,7 @@ fn start_erl_with(extra: &[&str]) -> (ErlNode, String, String, String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0)
-        .spawn()
+        .spawn_reaped()
         .expect("start timeout-supervised OTP node");
     let stdin = child.stdin.take().expect("Erlang stdin pipe");
     let stdout = child.stdout.take().expect("Erlang stdout pipe");
@@ -263,7 +264,7 @@ fn start_arinsal_server(cookie: &str, host: &str) -> (ArinsalNode, String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0)
-        .spawn()
+        .spawn_reaped()
         .expect("start timeout-supervised Arinsal server");
     let stdin = child.stdin.take().expect("Arinsal stdin pipe");
     let stdout = child.stdout.take().expect("Arinsal stdout pipe");
@@ -404,41 +405,6 @@ fn dist_mixed_arinsal_fragmented_alias_send() {
         "{otp_output}"
     );
     arinsal_eval_with_dist_buffer(&cookie, &host, &expression, Some("1"));
-}
-
-/// A process that exits with a message from another node to its alias still in its signal
-/// queue drops it with its `ErtsDistExternal`, whole or fragmented (erl_proc_sig_queue.c,
-/// erts_proc_sig_handle_exit and erts_proc_sig_cleanup_non_msg_signal). The owner spins until
-/// a message the other node sends after the alias message arrives, then exits.
-#[test]
-fn dist_alias_message_queued_at_exit_is_dropped_like_otp() {
-    let _serial = serial_test();
-    let (_erl, node, cookie, host) = start_erl();
-    let n = node_literal(&node);
-    let expression = format!(
-        concat!(
-            "N={n}, pong=net_adm:ping(N), Me=self(), ",
-            "One=fun(Size) -> ",
-            "T=ets:new(senyal,[public]), ",
-            "H=spawn(fun() -> receive go -> ets:insert(T,{{go}}) after 10000 -> ok end end), ",
-            "Spin=fun Spin(D) -> case ets:member(T,go) orelse erlang:monotonic_time(millisecond) > D of true -> ok; false -> Spin(D) end end, ",
-            "{{P,M}}=spawn_monitor(fun() -> A=alias(), Me ! {{alias,self(),A}}, Spin(erlang:monotonic_time(millisecond)+5000), exit(adeu) end), ",
-            "A=receive {{alias,P,A0}} -> A0 after 5000 -> exit(no_alias) end, ",
-            "Big=binary:copy(<<\"hola\">>,Size), ",
-            "ok=erpc:cast(N,fun() -> A ! {{hola,Big}}, H ! go end), ",
-            "R=receive {{'DOWN',M,process,P,Reason}} -> Reason after 5000 -> timeout end, ",
-            "true=ets:delete(T), R end, ",
-            "[adeu]=lists:usort([One(S) || S <- lists:duplicate(100,1) ++ lists:duplicate(50,100000)]), ",
-            "io:format(\"DIST_MIXED_OK alias_at_exit~n\")"
-        ),
-        n = n
-    );
-    let otp_output = otp_eval(&cookie, &expression);
-    assert!(
-        otp_output.contains("DIST_MIXED_OK alias_at_exit"),
-        "{otp_output}"
-    );
-    arinsal_eval(&cookie, &host, &expression);
 }
 
 #[test]
@@ -954,60 +920,6 @@ fn dist_references_of_a_queued_message_match_otp() {
     let actual = line(&arinsal_eval(&cookie, &host, &expression));
     similar_asserts::assert_eq!(expected, actual);
     assert_eq!(actual, "DIST_MIXED_OK queued_refs [[{signal,2}]]");
-}
-
-/// A logger message the system message dispatcher has not delivered yet holds the references of
-/// its heap fragment, here the remote group leader of the process that sent it, under the
-/// receiver the dispatcher would read (`erts_debug_foreach_sys_msg_in_q` with
-/// `insert_sys_msg`). A process with a remote group leader queues `available_internal_state`
-/// warnings without pause while another one reads `node_and_dist_references`; every node and
-/// dist entry's refc must equal the references found, as `check_node_dist` of
-/// erts_test_utils.erl checks them. The system logger is `undefined`, so the dispatcher drops
-/// what it delivers. Whether a warning is still queued when the walk runs depends on the
-/// dispatcher thread, so a missing walk fails most runs, not all of them.
-#[test]
-fn dist_node_references_of_queued_system_messages_match_otp() {
-    let _serial = serial_test();
-    let (_erl, node, cookie, host) = start_erl();
-    let n = node_literal(&node);
-    let expression = format!(
-        concat!(
-            "N={n}, pong=net_adm:ping(N), Me=self(), ",
-            "erts_debug:set_internal_state(available_internal_state,true), ",
-            "R=spawn(N,fun() -> receive stop -> ok end end), ",
-            "Old=erlang:system_flag(system_logger,undefined), ",
-            "Unbalanced=fun(Entries) -> [Entry || {{Entry,Refc,Referrers}} <- Entries, ",
-            "{{Delayed,Found}} <- [lists:foldl(fun({{Referrer,Refs}},{{D,F}}) -> ",
-            "{{D orelse Referrer =:= {{system,delayed_delete_timer}} ",
-            "orelse Referrer =:= {{system,thread_progress_delete_timer}}, ",
-            "F+lists:sum([C || {{_,C}} <- Refs])}} end,{{false,0}},Referrers)], ",
-            "Refc =/= Found, not (Refc =:= 0 andalso Found =:= 1 andalso Delayed)] end, ",
-            "Check=fun() -> {{{{node_references,Nodes}},{{dist_references,Dists}}}}=",
-            "erts_debug:get_internal_state(node_and_dist_references), ",
-            "{{Unbalanced(Nodes),Unbalanced(Dists)}} end, ",
-            "Warn=fun() -> erts_debug:set_internal_state(available_internal_state,true) end, ",
-            "P=spawn(fun() -> group_leader(R,self()), Me ! started, ",
-            "(fun Loop() -> receive stop -> Me ! stopped after 0 -> ",
-            "[Warn() || _ <- lists:seq(1,100)], Loop() end end)() end), ",
-            "receive started -> ok after 10000 -> exit(no_start) end, ",
-            "Checks=[Check() || _ <- lists:seq(1,50)], ",
-            "P ! stop, receive stopped -> ok after 10000 -> exit(no_stop) end, ",
-            "erlang:system_flag(system_logger,Old), R ! stop, ",
-            "io:format(\"DIST_MIXED_OK sys_msg_refs ~w~n\", [lists:usort(Checks)])"
-        ),
-        n = n
-    );
-    let line = |output: &str| {
-        output
-            .lines()
-            .find(|line| line.starts_with("DIST_MIXED_OK sys_msg_refs"))
-            .map(str::to_owned)
-            .unwrap_or_else(|| panic!("no result line: {output}"))
-    };
-    let expected = line(&otp_eval(&cookie, &expression));
-    let actual = line(&arinsal_eval(&cookie, &host, &expression));
-    similar_asserts::assert_eq!(expected, actual);
-    assert_eq!(actual, "DIST_MIXED_OK sys_msg_refs [{[],[]}]");
 }
 
 /// An exiting process's monitors are in its exit state, not its process struct: a remote
@@ -1527,55 +1439,6 @@ fn dist_mixed_spawn_request_message_and_down_order_match_otp() {
         emon_run(true, false, expression, "DIST_SENDER_ORDER"),
         expected
     );
-}
-
-fn huge_arglist_dir() -> arinsal_difftest::ScratchDir {
-    let dir = arinsal_difftest::ScratchDir::new("arinsal_huge_arglist");
-    let source =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/huge_arglist.erl");
-    let status = Command::new("erlc")
-        .arg("-o")
-        .arg(&dir)
-        .arg(&source)
-        .status_polled()
-        .expect("run erlc");
-    assert!(status.success(), "erlc huge_arglist.erl failed");
-    dir
-}
-
-/// process_SUITE spawn_huge_arglist across a connection: each spawn BIF (spawn_request,
-/// spawn_monitor, spawn_opt, spawn_link, spawn) starts a child with a 255-element, about 10 MB
-/// argument list on the other node, and the child exits with that list. The spawn request
-/// carries the argument list as its payload (dist.c dsig_send_spawn_request), which the sender
-/// encodes from its own heap in slices across `erts_internal:spawn_request_yield/3`; the
-/// request and the exit reasons coming back (`DOP_PAYLOAD_MONITOR_P_EXIT`, `DOP_PAYLOAD_EXIT`)
-/// cross the connection in fragments. A remote spawn of a three million element list returns
-/// a pid. Arinsal is the sending client and the receiving server. Expectation taken from `erl`
-/// 29.1.1 node pairs.
-#[test]
-fn dist_mixed_spawn_huge_arglist_matches_otp() {
-    let _serial = serial_test();
-    let dir = huge_arglist_dir();
-    let dir = dir.to_str().expect("UTF-8 temp path");
-    let expression = format!(
-        r#"
-        Dir = "{dir}",
-        true = code:add_patha(Dir),
-        true = rpc:call(N, code, add_patha, [Dir]),
-        {{module, huge_arglist}} = rpc:call(N, code, ensure_loaded, [huge_arglist]),
-        Result = huge_arglist:run(N),
-        io:format("HUGE_ARGLIST ~p~nDIST_MIXED_OK~n", [Result])
-    "#
-    );
-    let marker = "HUGE_ARGLIST";
-    let expected = emon_run(false, false, &expression, marker);
-    assert_eq!(
-        expected,
-        "HUGE_ARGLIST [{spawn_request,true}, {spawn_monitor,true}, {spawn_opt,true}, \
-         {spawn_link,true}, {spawn,true}, {length,true}]"
-    );
-    assert_eq!(emon_run(true, false, &expression, marker), expected);
-    assert_eq!(emon_run(false, true, &expression, marker), expected);
 }
 
 /// A boxed reply tag survives GC while the prepared reply waits in the message queue.

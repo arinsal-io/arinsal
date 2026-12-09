@@ -131,21 +131,22 @@ impl LoaderState {
         Ok(label as u32)
     }
 
-    /// The `op_i_func_info_IaaI` case of `beam_load_emit_op` for `tmp_op` (`operands`): the
+    /// The `op_i_func_info_IaaI` case of `beam_load_emit_op` with the massaged `tmp_op->a[2]`
+    /// (the function name atom) and `tmp_op->a[3]` (its arity): the
     /// next function (`stp->function_number++`), and its name and arity kept in
     /// `stp->function` / `stp->arity` as the context of error messages.
     // Port of erts/emulator/beam/jit/asm_load.c:624-640 (beam_load_emit_op, op_i_func_info_IaaI),
     // OTP-29.1.1.
     #[inline(always)]
-    pub fn enter_function(&mut self, operands: &[BeamOpArg]) -> Result<usize, Box<str>> {
+    pub fn enter_function(&mut self, function: u64, arity: u64) -> Result<usize, Box<str>> {
         let count = self.beam.code.function_count as usize;
         if self.function_number() >= count {
             return Err(err_too_many_functions(count));
         }
         self.function_number += 1;
         // Save context for error messages.
-        self.function = Term::atom(Atom(operands[2].val as u32)).word();
-        self.arity = operands[3].val as u32;
+        self.function = function;
+        self.arity = arity as u32;
         if u64::from(self.arity) > MAX_ARG {
             return Err(err_too_many_arguments(self.arity));
         }

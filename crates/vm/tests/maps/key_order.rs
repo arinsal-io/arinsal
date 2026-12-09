@@ -1,6 +1,7 @@
 use arinsal_maps::cmp_flatmap_keys;
 use arinsal_term::TermBuilder;
 use arinsal_term::{Term, atoms, cmp_exact};
+use arinsal_test_child::CommandExt;
 use std::process::Command;
 
 #[test]
@@ -34,7 +35,7 @@ fn nested_map_keys_use_exact_iterative_order() {
             "-eval",
             "A=#{ok=>1}, B=#{ok=>1.0}, io:format(\"~B~n\", [erts_internal:cmp_term(A,B)]), halt().",
         ])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(_) => {

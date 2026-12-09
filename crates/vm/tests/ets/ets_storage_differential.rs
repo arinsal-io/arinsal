@@ -362,6 +362,7 @@ fn counters_select_replace_count_delete_and_match_against_otp_29() {
     for function in [
         "run_count_delete",
         "run_replace",
+        "run_keeps_key",
         "run_match",
         "run_big_counters",
         "run_big_counter_operands",

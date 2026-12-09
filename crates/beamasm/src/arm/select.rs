@@ -1,5 +1,6 @@
 //! Inline BeamAsm select instructions and indexed branch tables.
 
+use crate::common::args::Type;
 use arinsal_a64::{
     buf::Label,
     enc::{Cond, Gpr, Shift},
@@ -23,8 +24,14 @@ const SMALL_SHIFT: u8 = 4;
 impl BeamModuleAssembler {
     fn constant_value(&self, value: ArgVal) -> Option<u64> {
         match value {
-            ArgVal::Immediate(word) => Some(word),
-            ArgVal::Literal(index) => Some(self.beamfile_get_literal(index)),
+            ArgVal {
+                ty: Type::Immediate,
+                val: word,
+            } => Some(word),
+            ArgVal {
+                ty: Type::Literal,
+                val: index,
+            } => Some(self.beamfile_get_literal(index as i64)),
             _ => None,
         }
     }
@@ -70,8 +77,11 @@ impl BeamModuleAssembler {
 
     fn branch_fail(&mut self, fail: ArgVal, fallthrough: Label) -> Result<(), ModuleError> {
         match fail {
-            ArgVal::Label(id) => {
-                let target = self.label(id);
+            ArgVal {
+                ty: Type::Label,
+                val: id,
+            } => {
+                let target = self.label(id as u32);
                 self.code.b(target)?;
             }
             _ => {
@@ -115,8 +125,11 @@ impl BeamModuleAssembler {
         // With a nil fail the search falls through; `next` follows the search so the tag
         // test of the untagged form can skip it.
         let (fail_label, next) = match fail {
-            ArgVal::Label(id) => {
-                let label = self.label(id);
+            ArgVal {
+                ty: Type::Label,
+                val: id,
+            } => {
+                let label = self.label(id as u32);
                 (Some(label), label)
             }
             _ => {
@@ -216,7 +229,7 @@ impl BeamModuleAssembler {
             entries.sort_by_key(|(value, _)| *value);
         }
         let mut result = Vec::with_capacity(count * 2);
-        result.extend(entries.iter().map(|(value, _)| ArgVal::Immediate(*value)));
+        result.extend(entries.iter().map(|(value, _)| ArgVal::immed(*value)));
         result.extend(entries.iter().map(|(_, label)| *label));
         Ok(result)
     }
@@ -238,7 +251,11 @@ impl BeamModuleAssembler {
         while i < count {
             let value = args[i];
             let target = args[i + count];
-            let ArgVal::Label(target_id) = target else {
+            let ArgVal {
+                ty: Type::Label,
+                val: target_id,
+            } = target
+            else {
                 return Err(ModuleError::InvalidOperand(
                     "select destinations must be labels",
                 ));
@@ -274,14 +291,14 @@ impl BeamModuleAssembler {
                         .emit(|e| e.sub_reg(TMP0, reg, TMP0, Shift::Lsl, 0))?;
                     self.code.emit(|e| e.cmp_imm(TMP0, run as u16, false))?;
                 }
-                self.branch_cond(Cond::Cc, target_id)?;
+                self.branch_cond(Cond::Cc, target_id as u32)?;
                 i += run;
             } else if end - i >= 2 {
-                self.emit_two_way(reg, value, args[i + 1], target_id)?;
+                self.emit_two_way(reg, value, args[i + 1], target_id as u32)?;
                 i += 2;
             } else {
                 self.emit_compare(reg, value)?;
-                self.branch_cond(Cond::Eq, target_id)?;
+                self.branch_cond(Cond::Eq, target_id as u32)?;
                 i += 1;
             }
         }
@@ -337,7 +354,7 @@ impl BeamModuleAssembler {
                     },
                 )
             })?;
-            self.emit_compare(TMP0, ArgVal::Immediate(x | y))?;
+            self.emit_compare(TMP0, ArgVal::immed(x | y))?;
             self.branch_cond(Cond::Eq, target)
         } else {
             if x < 32 {
@@ -425,7 +442,10 @@ impl BeamModuleAssembler {
 
     fn fail_label(&mut self, fail: ArgVal) -> Result<Label, ModuleError> {
         match fail {
-            ArgVal::Label(id) => Ok(self.label(id)),
+            ArgVal {
+                ty: Type::Label,
+                val: id,
+            } => Ok(self.label(id as u32)),
             _ if self.is_nil(fail) => Ok(self.code.new_label()),
             _ => Err(ModuleError::InvalidOperand(
                 "select fail must be label or nil",
@@ -455,13 +475,17 @@ impl BeamModuleAssembler {
         // OTP-29.1.1: flush veneers before emitting another subtree's branches.
         self.check_pending_stubs()?;
         let mid = (left + right) / 2;
-        let ArgVal::Label(target) = args[mid + count] else {
+        let ArgVal {
+            ty: Type::Label,
+            val: target,
+        } = args[mid + count]
+        else {
             return Err(ModuleError::InvalidOperand(
                 "select destinations must be labels",
             ));
         };
         self.emit_compare(reg, args[mid])?;
-        self.branch_cond(Cond::Eq, target)?;
+        self.branch_cond(Cond::Eq, target as u32)?;
         let right_tree = self.code.new_label();
         self.code.b_cond(Cond::Cs, right_tree)?;
         self.binsearch(reg, left, mid, args, fail)?;
@@ -481,23 +505,31 @@ impl BeamModuleAssembler {
         second_label: ArgVal,
     ) -> Result<(), ModuleError> {
         let reg = self.source_reg(src)?;
-        let ArgVal::Label(first_id) = first_label else {
+        let ArgVal {
+            ty: Type::Label,
+            val: first_id,
+        } = first_label
+        else {
             return Err(ModuleError::InvalidOperand(
                 "select destination must be label",
             ));
         };
-        let ArgVal::Label(second_id) = second_label else {
+        let ArgVal {
+            ty: Type::Label,
+            val: second_id,
+        } = second_label
+        else {
             return Err(ModuleError::InvalidOperand(
                 "select destination must be label",
             ));
         };
         if first_label == second_label {
-            self.emit_two_way(reg, first, second, first_id)?;
+            self.emit_two_way(reg, first, second, first_id as u32)?;
         } else {
             self.emit_compare(reg, first)?;
-            self.branch_cond(Cond::Eq, first_id)?;
+            self.branch_cond(Cond::Eq, first_id as u32)?;
             self.emit_compare(reg, second)?;
-            self.branch_cond(Cond::Eq, second_id)?;
+            self.branch_cond(Cond::Eq, second_id as u32)?;
         }
         let done = self.code.new_label();
         self.branch_fail(fail, done)?;
@@ -557,13 +589,17 @@ impl BeamModuleAssembler {
         self.code.b_cond(Cond::Ne, fail)?;
         let pairs = [args[..count].to_vec(), args[count..].to_vec()].concat();
         for (value, label) in pairs[..count].iter().zip(&pairs[count..]) {
-            let ArgVal::Label(id) = label else {
+            let ArgVal {
+                ty: Type::Label,
+                val: id,
+            } = label
+            else {
                 return Err(ModuleError::InvalidOperand(
                     "tuple arity destinations must be labels",
                 ));
             };
             self.emit_compare(TMP1, *value)?;
-            self.branch_cond(Cond::Eq, *id)?;
+            self.branch_cond(Cond::Eq, (*id) as u32)?;
         }
         self.code.b(fail)?;
         if fallthrough {
@@ -648,12 +684,16 @@ impl BeamModuleAssembler {
             self.rodata_pointer_patches
                 .push((relocation, self.rodata_words.len()));
             for target in targets {
-                let ArgVal::Label(id) = target else {
+                let ArgVal {
+                    ty: Type::Label,
+                    val: id,
+                } = target
+                else {
                     return Err(ModuleError::InvalidOperand(
                         "jump table destinations must be labels",
                     ));
                 };
-                let label = self.label(*id);
+                let label = self.label((*id) as u32);
                 let word = self.rodata_words.len();
                 self.rodata_words.push(0);
                 self.rodata_label_patches.push((word, label));
@@ -671,12 +711,16 @@ impl BeamModuleAssembler {
 
     fn emit_jump_table_data(&mut self, targets: &[ArgVal]) -> Result<(), ModuleError> {
         for target in targets {
-            let ArgVal::Label(id) = target else {
+            let ArgVal {
+                ty: Type::Label,
+                val: id,
+            } = target
+            else {
                 return Err(ModuleError::InvalidOperand(
                     "jump table destinations must be labels",
                 ));
             };
-            let label = self.label(*id);
+            let label = self.label((*id) as u32);
             let site = self.code.offset();
             self.code.data_u64(0);
             self.code_label_patches.push((site, label));
@@ -793,20 +837,20 @@ mod tests {
         let first = arinsal_beam::beamfile_add_literal(&mut file, aaa, false);
         let second = arinsal_beam::beamfile_add_literal(&mut file, zzz, false);
         let args = [
-            ArgVal::Literal(first),
-            ArgVal::Literal(second),
-            ArgVal::Label(10),
-            ArgVal::Label(20),
+            ArgVal::literal(first),
+            ArgVal::literal(second),
+            ArgVal::label(10),
+            ArgVal::label(20),
         ];
         assert_eq!(
             crate::common::raw::assemble_with_literals(&mut assembler, &file, |assembler| {
                 sorted_select_pairs(assembler, 2, &args).unwrap()
             }),
             [
-                ArgVal::Literal(second),
-                ArgVal::Literal(first),
-                ArgVal::Label(20),
-                ArgVal::Label(10),
+                ArgVal::literal(second),
+                ArgVal::literal(first),
+                ArgVal::label(20),
+                ArgVal::label(10),
             ]
         );
     }

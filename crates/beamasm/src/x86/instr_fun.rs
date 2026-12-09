@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/jit/x86/instr_fun.cpp, OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_term::{ErtsCodeMfa, Term, atoms};
 use arinsal_x64::enc::{CondCode, Xmm, dword_ptr, qword_ptr, xmmword_ptr};
 
@@ -214,7 +215,11 @@ impl BeamModuleAssembler {
         arity: ArgVal,
         num_free: ArgVal,
     ) -> Result<(), AsmError> {
-        let ArgVal::FunEntry(lambda) = lambda else {
+        let ArgVal {
+            ty: Type::FunEntry,
+            val: lambda,
+        } = lambda
+        else {
             return Err(AsmError::Operand("lambda operand"));
         };
         let arity =
@@ -225,7 +230,7 @@ impl BeamModuleAssembler {
             .map_err(|_| AsmError::Operand("lambda environment offset"))?;
         let num_free =
             i32::try_from(num_free).map_err(|_| AsmError::Operand("lambda environment size"))?;
-        let trampoline = self.lambda_trampoline(lambda)?;
+        let trampoline = self.lambda_trampoline(lambda as u32)?;
         self.asm.bind(trampoline)?;
         let fun_thing = self.asm.emit_ptr_val(ARG4, ARG4);
         debug_assert!(num_free > 0);
@@ -267,10 +272,7 @@ impl BeamModuleAssembler {
 
         let mut index = 0;
         while index < env.len() {
-            let next = env
-                .get(index + 1)
-                .copied()
-                .unwrap_or(ArgVal::Immediate(0x3b));
+            let next = env.get(index + 1).copied().unwrap_or(ArgVal::immed(0x3b));
             match memory_relation(env[index], next) {
                 Relation::Consecutive => {
                     let source = get_arg_ref(env[index], 16)
@@ -385,7 +387,7 @@ impl BeamModuleAssembler {
         func: ArgVal,
     ) -> Result<(), AsmError> {
         self.mov_arg_to_reg(ARG4, func)?;
-        if let Some(tag_word) = tag.immed() {
+        if let Some(tag_word) = tag.as_immed() {
             let arity = arg_word(arity)?;
             self.asm.mov_imm(ARG3, make_fun_header(arity, 0) & 0xffff)?;
             let target = self.emit_call_fun(
@@ -393,8 +395,12 @@ impl BeamModuleAssembler {
                 tag_word == Term::atom(atoms::SAFE).word(),
             )?;
             self.asm.erlang_call_r(target)
-        } else if let ArgVal::FunEntry(lambda) = tag {
-            let trampoline = self.lambda_trampoline(lambda)?;
+        } else if let ArgVal {
+            ty: Type::FunEntry,
+            val: lambda,
+        } = tag
+        {
+            let trampoline = self.lambda_trampoline(lambda as u32)?;
             self.asm.erlang_call(trampoline)
         } else {
             Err(AsmError::Operand("call_fun tag"))
@@ -412,7 +418,7 @@ impl BeamModuleAssembler {
         deallocate: ArgVal,
     ) -> Result<(), AsmError> {
         self.mov_arg_to_reg(ARG4, func)?;
-        if let Some(tag_word) = tag.immed() {
+        if let Some(tag_word) = tag.as_immed() {
             let arity = arg_word(arity)?;
             self.asm.mov_imm(ARG3, make_fun_header(arity, 0) & 0xffff)?;
             let target = self.emit_call_fun(
@@ -422,8 +428,12 @@ impl BeamModuleAssembler {
             self.emit_deallocate(deallocate)?;
             self.asm.emit_leave_frame()?;
             self.asm.emit(|e| e.jmp_r(target))
-        } else if let ArgVal::FunEntry(lambda) = tag {
-            let trampoline = self.lambda_trampoline(lambda)?;
+        } else if let ArgVal {
+            ty: Type::FunEntry,
+            val: lambda,
+        } = tag
+        {
+            let trampoline = self.lambda_trampoline(lambda as u32)?;
             self.emit_deallocate(deallocate)?;
             self.asm.emit_leave_frame()?;
             self.asm.jmp(trampoline)
@@ -439,9 +449,9 @@ impl BeamModuleAssembler {
         let index =
             u32::try_from(arg_word(arity)?).map_err(|_| AsmError::Operand("call_fun arity"))?;
         self.emit_i_call_fun2(
-            ArgVal::Immediate(Term::atom(atoms::UNSAFE).word()),
+            ArgVal::immed(Term::atom(atoms::UNSAFE).word()),
             arity,
-            ArgVal::X(index),
+            ArgVal::xreg(index),
         )
     }
 
@@ -456,9 +466,9 @@ impl BeamModuleAssembler {
         let index =
             u32::try_from(arg_word(arity)?).map_err(|_| AsmError::Operand("call_fun arity"))?;
         self.emit_i_call_fun2_last(
-            ArgVal::Immediate(Term::atom(atoms::UNSAFE).word()),
+            ArgVal::immed(Term::atom(atoms::UNSAFE).word()),
             arity,
-            ArgVal::X(index),
+            ArgVal::xreg(index),
             deallocate,
         )
     }
@@ -514,7 +524,7 @@ mod differential_tests {
             &erl_eval,
             "i_apply_fun_last_t",
             |block| block.iter().any(|line| line == "add rsp, 64"),
-            |module| module.emit_i_apply_fun_last(ArgVal::Word(8)),
+            |module| module.emit_i_apply_fun_last(ArgVal::word(8)),
             &apply_fun_rewrite,
             error_handler,
             &[],
@@ -540,7 +550,7 @@ mod differential_tests {
                     .iter()
                     .any(|line| line == "mov rcx, qword ptr [rbx+8]")
             },
-            |module| module.emit_i_call_fun(ArgVal::Word(1)),
+            |module| module.emit_i_call_fun(ArgVal::word(1)),
             &[],
             error_handler,
             &[],
@@ -549,7 +559,7 @@ mod differential_tests {
             &c,
             "i_call_fun_last_tt",
             |_| true,
-            |module| module.emit_i_call_fun_last(ArgVal::Word(1), ArgVal::Word(2)),
+            |module| module.emit_i_call_fun_last(ArgVal::word(1), ArgVal::word(2)),
             &[],
             error_handler,
             &[],
@@ -561,7 +571,7 @@ mod differential_tests {
             |_| true,
             |module| {
                 let fun = module.typed_arg(
-                    ArgVal::X(1),
+                    ArgVal::xreg(1),
                     ArgType {
                         union_bits: type_id::FUN,
                         min: None,
@@ -570,10 +580,10 @@ mod differential_tests {
                     },
                 );
                 module.emit_i_call_fun2_last(
-                    ArgVal::Immediate(Term::atom(atoms::SAFE).word()),
-                    ArgVal::Word(1),
+                    ArgVal::immed(Term::atom(atoms::SAFE).word()),
+                    ArgVal::word(1),
                     fun,
-                    ArgVal::Word(0),
+                    ArgVal::word(0),
                 )
             },
             &[],
@@ -588,7 +598,9 @@ mod differential_tests {
                     .iter()
                     .any(|line| line == "mov rcx, qword ptr [rbx+16]")
             },
-            |module| module.emit_i_call_fun2(ArgVal::FunEntry(0), ArgVal::Word(2), ArgVal::X(2)),
+            |module| {
+                module.emit_i_call_fun2(ArgVal::fun_entry(0), ArgVal::word(2), ArgVal::xreg(2))
+            },
             &[TargetRewrite {
                 source: "L452",
                 target: Target::Lambda(0),
@@ -602,10 +614,10 @@ mod differential_tests {
             |_| true,
             |module| {
                 module.emit_i_call_fun2_last(
-                    ArgVal::FunEntry(0),
-                    ArgVal::Word(2),
-                    ArgVal::X(2),
-                    ArgVal::Word(0),
+                    ArgVal::fun_entry(0),
+                    ArgVal::word(2),
+                    ArgVal::xreg(2),
+                    ArgVal::word(0),
                 )
             },
             &[TargetRewrite {
@@ -626,11 +638,11 @@ mod differential_tests {
             },
             |module| {
                 module.emit_i_make_fun3(
-                    ArgVal::FunEntry(0),
-                    ArgVal::X(0),
-                    ArgVal::Word(1),
-                    ArgVal::Word(1),
-                    &[ArgVal::Y(1)],
+                    ArgVal::fun_entry(0),
+                    ArgVal::xreg(0),
+                    ArgVal::word(1),
+                    ArgVal::word(1),
+                    &[ArgVal::yreg(1)],
                 )
             },
             &[],
@@ -643,10 +655,10 @@ mod differential_tests {
             |block| block.iter().any(|line| line == "mov [rbx+16], rax"),
             |module| {
                 module.emit_i_lambda_trampoline(
-                    ArgVal::FunEntry(0),
-                    ArgVal::Label(1),
-                    ArgVal::Word(3),
-                    ArgVal::Word(1),
+                    ArgVal::fun_entry(0),
+                    ArgVal::label(1),
+                    ArgVal::word(3),
+                    ArgVal::word(1),
                 )
             },
             &[TargetRewrite {
@@ -662,7 +674,7 @@ mod differential_tests {
     fn lambda_error_matches_asmjit_ud2() {
         let mut module = BeamModuleAssembler::new(1);
         module
-            .emit_i_lambda_error(ArgVal::Word(0))
+            .emit_i_lambda_error(ArgVal::word(0))
             .expect("emit i_lambda_error");
         let expected = crate::x86::jdump::gnu_as(&["ud2".to_owned()]).expect("GNU as ud2");
         assert_eq!(

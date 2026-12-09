@@ -1,6 +1,7 @@
 use super::common;
 use arinsal_maps::{MapError, from_pairs, get, iter, merge, put, remove, size, update};
 use arinsal_term::{LiteralArea, Term, VecHeap};
+use arinsal_test_child::CommandExt;
 use similar_asserts::assert_eq;
 use std::process::Command;
 
@@ -18,7 +19,7 @@ fn reference(n: usize) -> Option<(Vec<i64>, usize)> {
     );
     let output = match Command::new("erl")
         .args(["-noshell", "-eval", &eval])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -230,7 +231,7 @@ fn builder_preserves_last_duplicate() {
 fn reference_terms(eval: &str) -> Option<arinsal_etf::OwnedTerm> {
     let output = match Command::new("erl")
         .args(["-noshell", "-eval", eval])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -656,7 +657,7 @@ fn predefined_atom_indices_match_otp_hashes() {
     let eval = "erts_debug:set_internal_state(available_internal_state,true),lists:foreach(fun(A)->io:format(\"~B~n\",[erts_debug:get_internal_state({internal_hash,A})]) end,[false,true,error,undefined]),halt().";
     let output = match Command::new("erl")
         .args(["-noshell", "-eval", eval])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -929,7 +930,7 @@ fn differential_term_to_binary_integer_maps() {
         );
         let output = match Command::new("erl")
             .args(["-noshell", "-eval", &eval])
-            .output()
+            .output_polled()
         {
             Ok(output) => output,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -973,7 +974,7 @@ fn differential_term_to_binary_mixed_hamt() {
     let eval = "Keys=lists:seq(1,40)++[1.0,0.0,-0.0,{1},[1],binary:copy(<<1>>)],M=maps:from_list(lists:zip(Keys,lists:seq(1,length(Keys)))),io:put_chars(binary:encode_hex(term_to_binary(M))),halt().";
     let output = match Command::new("erl")
         .args(["-noshell", "-eval", eval])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

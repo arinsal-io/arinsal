@@ -36,8 +36,8 @@ pub(super) fn erts_thr_getname() -> Option<Vec<u8>> {
     )
 }
 
-/// `erts_thr_self()`.
-pub(super) fn erts_thr_self() -> arinsal_alloc::ethread::ErtsTid {
+/// `erts_thr_self()` printed with `%p`.
+pub(super) fn erts_thr_self() -> usize {
     // SAFETY: `pthread_self` has no precondition.
-    unsafe { libc::pthread_self() }
+    unsafe { libc::pthread_self() as usize }
 }

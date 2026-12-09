@@ -1,6 +1,7 @@
 //! Closure allocation, lambda entry trampolines, and fun calls.
 //! Port of erts/emulator/beam/jit/arm/instr_fun.cpp, OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_a64::enc::{Cond, Gpr};
 
 use arinsal_a64::exec::ExecError;
@@ -45,15 +46,18 @@ pub enum FunCallTag {
 /// The register holding the fun of an `i_call_fun`: X registers above the register cache
 /// live in the scheduler's X array.
 fn fun_register(arity: u8) -> ArgVal {
-    ArgVal::X(u32::from(arity))
+    ArgVal::xreg(u32::from(arity))
 }
 
 impl BeamModuleAssembler {
     /// Register that receives a new fun term; memory destinations go through a scratch register.
     fn fun_destination(&self, dst: ArgVal) -> Result<(Gpr, bool), ModuleError> {
         match dst {
-            ArgVal::X(index) if index < 6 => Ok((XREGS[index as usize], false)),
-            ArgVal::Y(_) | ArgVal::X(_) => Ok((Gpr::x(8), true)),
+            ArgVal {
+                ty: Type::XReg,
+                val: index,
+            } if index < 6 => Ok((XREGS[index as usize], false)),
+            ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. } => Ok((Gpr::x(8), true)),
             _ => Err(ModuleError::InvalidOperand(
                 "fun destination must be an X or Y register",
             )),
@@ -87,11 +91,10 @@ impl BeamModuleAssembler {
             e.mov_const(Gpr::x(9), header)?;
             e.str_uoff(Gpr::x(9), Gpr::x(23), 0)
         })?;
-        if let Some(relocation) = self.code.ldr_patched_constant(
-            Gpr::x(9),
-            super::module::constant_kind::FUN_ENTRY,
-            u64::from(lambda),
-        )? {
+        if let Some(relocation) =
+            self.code
+                .ldr_patched_constant(Gpr::x(9), Type::FunEntry as u8, u64::from(lambda))?
+        {
             self.lambdas.entry(lambda).or_default().push(relocation);
         }
         self.code.emit(|e| e.str_uoff(Gpr::x(9), Gpr::x(23), 8))?;

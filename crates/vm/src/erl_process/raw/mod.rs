@@ -130,6 +130,8 @@ pub(super) fn erts_thr_set_main_status(on: bool, no: usize) {
 /// `sched_thread_func(void *vesdp)`.
 // Port of erts/emulator/beam/erl_process.c (sched_thread_func), OTP-29.1.1.
 pub(super) extern "C" fn sched_thread_func(vesdp: *mut c_void) -> *mut c_void {
+    // Alternate signal stack etc.; must be done before anything else.
+    crate::sys_signals::erts_sys_scheduler_init();
     super::worker_loop(esdp_of(vesdp));
     std::ptr::null_mut()
 }
@@ -137,6 +139,8 @@ pub(super) extern "C" fn sched_thread_func(vesdp: *mut c_void) -> *mut c_void {
 /// `sched_dirty_cpu_thread_func(void *vesdp)`.
 // Port of erts/emulator/beam/erl_process.c (sched_dirty_cpu_thread_func), OTP-29.1.1.
 pub(super) extern "C" fn sched_dirty_cpu_thread_func(vesdp: *mut c_void) -> *mut c_void {
+    // Alternate signal stack etc.; must be done before anything else.
+    crate::sys_signals::erts_sys_scheduler_init();
     super::dirty_scheduler_loop(esdp_of(vesdp));
     std::ptr::null_mut()
 }
@@ -144,6 +148,8 @@ pub(super) extern "C" fn sched_dirty_cpu_thread_func(vesdp: *mut c_void) -> *mut
 /// `sched_dirty_io_thread_func(void *vesdp)`.
 // Port of erts/emulator/beam/erl_process.c (sched_dirty_io_thread_func), OTP-29.1.1.
 pub(super) extern "C" fn sched_dirty_io_thread_func(vesdp: *mut c_void) -> *mut c_void {
+    // Alternate signal stack etc.; must be done before anything else.
+    crate::sys_signals::erts_sys_scheduler_init();
     super::dirty_scheduler_loop(esdp_of(vesdp));
     std::ptr::null_mut()
 }

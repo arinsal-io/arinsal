@@ -55,10 +55,27 @@ const UNMANAGED_WAKEUP_BM_BITS: usize = 32;
 const MIN_THR_PRGR_LATER_OPS: usize = 50;
 /// `ERTS_SSI_AUX_WORK_THR_PRGR_LATER_OP` (erl_process.h).
 pub const SSI_AUX_WORK_THR_PRGR_LATER_OP: u32 = 1 << 5;
-/// `thr_prgr_later_cleanup_op_threshold` at its default
-/// (`ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM`, `+swct medium`): bytes of later cleanup
-/// operations queued before a thread progress wakeup is requested for them.
-const LATER_CLEANUP_OP_THRESHOLD: usize = 64 * 1024;
+// Port of erts/emulator/beam/erl_process.c:144-148
+// (ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_*), OTP-29.1.1: the `+swct` levels.
+pub const ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_VERY_LAZY: usize = 4 * 1024 * 1024;
+pub const ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_LAZY: usize = 512 * 1024;
+pub const ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM: usize = 64 * 1024;
+pub const ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_EAGER: usize = 16 * 1024;
+pub const ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_VERY_EAGER: usize = 1024;
+
+/// `thr_prgr_later_cleanup_op_threshold`: bytes of later cleanup operations queued before a
+/// thread progress wakeup is requested for them. `erts_sched_set_wake_cleanup_threshold`
+/// (`+swct`) sets it before the schedulers start; erts keeps it in erl_process.c, it lives
+/// here with the later-op code that reads it.
+// Port of erts/emulator/beam/erl_process.c:150 (thr_prgr_later_cleanup_op_threshold),
+// OTP-29.1.1.
+pub static THR_PRGR_LATER_CLEANUP_OP_THRESHOLD: AtomicUsize =
+    AtomicUsize::new(ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM);
+
+#[inline(always)]
+fn thr_prgr_later_cleanup_op_threshold() -> usize {
+    THR_PRGR_LATER_CLEANUP_OP_THRESHOLD.load(Ordering::Relaxed)
+}
 
 fn next_val(val: u64) -> u64 {
     let next = val.wrapping_add(1);
@@ -1416,7 +1433,7 @@ pub fn handle_thr_prgr_later_op(
         awdp,
         current,
         MIN_THR_PRGR_LATER_OPS,
-        LATER_CLEANUP_OP_THRESHOLD,
+        thr_prgr_later_cleanup_op_threshold(),
         has_reached_this,
         aux_work,
         SSI_AUX_WORK_THR_PRGR_LATER_OP,
@@ -1507,7 +1524,7 @@ pub fn erts_thr_progress_is_blocking() -> bool {
 // Port of erts/emulator/beam/erl_process.c (haw_chk_later_cleanup_op_wakeup), OTP-29.1.1.
 fn haw_chk_later_cleanup_op_wakeup(awdp: &mut AuxWorkLater, val: u64) {
     if !awdp.later_op.is_empty() && cmp(val, awdp.later_op.thr_prgr) != std::cmp::Ordering::Less {
-        awdp.later_op.size = LATER_CLEANUP_OP_THRESHOLD;
+        awdp.later_op.size = thr_prgr_later_cleanup_op_threshold();
     }
 }
 
@@ -1551,7 +1568,7 @@ pub fn haw_thr_prgr_later_cleanup_op_wakeup(
             awdp.later_op.size -= size;
         } else {
             awdp.latest_wakeup = val;
-            awdp.later_op.size = LATER_CLEANUP_OP_THRESHOLD;
+            awdp.later_op.size = thr_prgr_later_cleanup_op_threshold();
             request_wakeup_managed(tpd, val);
         }
     }
@@ -1893,7 +1910,10 @@ mod tests {
                     .collect();
                 schedule_cleanup(&mut awdp, &mut nodes[0], 1024);
                 let first = awdp.latest_wakeup;
-                similar_asserts::assert_eq!(awdp.later_op.size, LATER_CLEANUP_OP_THRESHOLD);
+                similar_asserts::assert_eq!(
+                    awdp.later_op.size,
+                    ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM
+                );
                 // Move progress on so later operations get a later value.
                 for _ in 0..4 {
                     let tpd = managed;
@@ -1907,13 +1927,23 @@ mod tests {
                     first,
                     "small cleanup requests no wakeup"
                 );
-                similar_asserts::assert_eq!(awdp.later_op.size, LATER_CLEANUP_OP_THRESHOLD - 1024);
-                schedule_cleanup(&mut awdp, &mut nodes[2], LATER_CLEANUP_OP_THRESHOLD);
+                similar_asserts::assert_eq!(
+                    awdp.later_op.size,
+                    ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM - 1024
+                );
+                schedule_cleanup(
+                    &mut awdp,
+                    &mut nodes[2],
+                    ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM,
+                );
                 assert!(
                     awdp.latest_wakeup != first,
                     "the threshold requests a wakeup"
                 );
-                similar_asserts::assert_eq!(awdp.later_op.size, LATER_CLEANUP_OP_THRESHOLD);
+                similar_asserts::assert_eq!(
+                    awdp.later_op.size,
+                    ERTS_THR_PRGR_LATER_CLEANUP_OP_THRESHOLD_MEDIUM
+                );
                 for node in &mut nodes[3..] {
                     schedule_cleanup(&mut awdp, node, 8);
                 }

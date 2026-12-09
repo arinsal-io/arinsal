@@ -106,9 +106,6 @@ fn mixed_boxed_graph_survives_one_hundred_collections() {
         index: 2,
         old_index: 2,
         old_uniq: 7,
-        pid: Term::pid(1, 0).unwrap(),
-        dispatch: Default::default(),
-        dispatch_epoch: Default::default(),
     });
     let fun = TermBuilder::new(&mut process.heap)
         .local_fun(&fun_entry, &[record, hamt])

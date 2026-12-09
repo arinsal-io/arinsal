@@ -6,7 +6,6 @@
 use crate::beam_asm::CompileError;
 #[cfg(target_arch = "aarch64")]
 use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
-use arinsal_beamasm::common::args::ArgVal;
 use arinsal_beamops::{LoadCode, LoadCodeError, LoaderState, TeResult};
 
 /// `load_code(stp)`: the code of the module of `stp` (read from `input` by `beamfile_read`,
@@ -19,8 +18,6 @@ pub fn load_code(
     #[cfg(target_arch = "aarch64")] ga: &BeamGlobalAssembler,
 ) -> Result<(), CompileError> {
     let module = stp.module_atom();
-    // The operand vector `beamasm_emit` converts each instruction's operands into.
-    let mut args: Vec<ArgVal> = Vec::with_capacity(16);
     #[cfg(target_arch = "aarch64")]
     let strings = stp.strings(input);
     let mut lc = LoadCode::new(stp, input);
@@ -54,7 +51,6 @@ pub fn load_code(
 
                 beam_load_emit_genop(
                     stp,
-                    &mut args,
                     #[cfg(target_arch = "aarch64")]
                     ga,
                     #[cfg(target_arch = "aarch64")]
@@ -83,24 +79,22 @@ pub fn load_code(
 }
 
 /// `beam_load_emit_op(stp, tmp_op)` with `tmp_op = stp->genop`, the instruction `load_code`
-/// selected `stp->specific_op` for: emitted into `stp->ba`. `args` is the operand vector
-/// `beamasm_emit` converts the operands into, reused across one load; on arm, `ga` is the
-/// global assembler and `strings` is `stp->beam.strings` in the bytes the module was read from.
+/// selected `stp->specific_op` for: its operands are massaged in place and emitted into
+/// `stp->ba`. On arm, `ga` is the global assembler and `strings` is `stp->beam.strings` in the bytes the module was read from.
 // Port of erts/emulator/beam/beam_load.c:648-650 (load_code) and jit/asm_load.c:357-772
 // (beam_load_emit_op), OTP-29.1.1.
 #[inline]
 pub fn beam_load_emit_genop(
     stp: &mut LoaderState,
-    args: &mut Vec<ArgVal>,
     #[cfg(target_arch = "aarch64")] ga: &BeamGlobalAssembler,
     #[cfg(target_arch = "aarch64")] strings: &[u8],
 ) -> Result<(), String> {
     #[cfg(target_arch = "x86_64")]
     return crate::raw::with_genop(stp, |op, operands, stp| {
-        crate::x86::beam_load_emit_op(stp, op, operands, args)
+        crate::x86::beam_load_emit_op(stp, op, operands)
     });
     #[cfg(target_arch = "aarch64")]
     return crate::raw::with_genop(stp, |op, operands, stp| {
-        crate::arm::beam_load_emit_op(stp, op, operands, args, ga, strings)
+        crate::arm::beam_load_emit_op(stp, op, operands, ga, strings)
     });
 }

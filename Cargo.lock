@@ -220,7 +220,6 @@ dependencies = [
  "arinsal_alloc",
  "arinsal_erts_process",
  "arinsal_term",
- "smallvec",
 ]
 
 [[package]]
@@ -386,6 +385,7 @@ dependencies = [
 name = "arinsal_test_child"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "rustix",
 ]
 

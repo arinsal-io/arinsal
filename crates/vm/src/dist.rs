@@ -1865,7 +1865,7 @@ const _: arinsal_external::ErtsKillDistConnectionFn = erts_kill_dist_connection;
 /// `info_dist_entry(to, arg, dep, visible, connected)`: one entry of `distribution_info`.
 // Port of erts/emulator/beam/dist.c (info_dist_entry), OTP-29.1.1.
 fn info_dist_entry(to: &mut Vec<u8>, dep: &node_tables::DistEntry, visible: bool, connected: bool) {
-    use crate::natives::sys::printf_t;
+    use crate::erl_printf::printf_t;
     use std::io::Write as _;
     let header = if visible && connected {
         "=visible_node:"
@@ -1917,7 +1917,7 @@ fn info_dist_entry(to: &mut Vec<u8>, dep: &node_tables::DistEntry, visible: bool
 /// connection holds.
 // Port of erts/emulator/beam/dist.c (print_monitor_info, doit_print_monitor_info), OTP-29.1.1.
 fn print_monitor_info(to: &mut Vec<u8>, mld: &crate::monitor_link::MonLnkDist) {
-    use crate::natives::sys::printf_t;
+    use crate::erl_printf::printf_t;
     use crate::proc_create::{MonitorInfo, OriginMonitor};
     mld.monitors_foreach::<MonitorInfo, OriginMonitor, ()>(|mon| {
         if !mon.is_target() {
@@ -1952,7 +1952,7 @@ fn print_monitor_info(to: &mut Vec<u8>, mld: &crate::monitor_link::MonLnkDist) {
 /// holds.
 // Port of erts/emulator/beam/dist.c (print_link_info, doit_print_link_info), OTP-29.1.1.
 fn print_link_info(to: &mut Vec<u8>, mld: &crate::monitor_link::MonLnkDist) {
-    use crate::natives::sys::printf_t;
+    use crate::erl_printf::printf_t;
     mld.links_foreach(|lnk| {
         to.extend_from_slice(b"Remote link: ");
         to.extend(printf_t(lnk.other_half_item(), -1));
@@ -1989,7 +1989,7 @@ pub(crate) fn distribution_info() -> Vec<u8> {
     use node_tables::DeList;
     let mut to = b"=node:".to_vec();
     let (this, _) = arinsal_term::this_node();
-    to.extend(crate::natives::sys::printf_t(Term::atom(this), -1));
+    to.extend(crate::erl_printf::printf_t(Term::atom(this), -1));
     to.push(b'\n');
     if this == arinsal_term::atoms::NONAME {
         to.extend_from_slice(b"=no_distribution\n");
@@ -2023,7 +2023,7 @@ pub(crate) fn distribution_info() -> Vec<u8> {
 /// to the process controller `pid`; its exit then runs `erts_do_net_exits` for the connection.
 // Port of erts/emulator/beam/dist.c:897-903 (kill_dist_ctrl_proc), OTP-29.1.1.
 fn kill_dist_ctrl_proc(pid: Pid) {
-    let init = crate::erl_init::erts_init_process_id();
+    let init = arinsal_term::ptab::erts_init_process_id();
     crate::process::erts_proc_sig_send_exit(
         None,
         init,
@@ -2869,6 +2869,10 @@ pub(crate) fn monitor_remote(
     let caller = p.process().pid();
     let named = name_node_tuple(target);
     let priority = add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0;
+    // bif.c monitor: `{Name, Node}` on a node that is not alive is badarg.
+    if named.is_some() && !node_tables::is_alive() {
+        return badarg(p);
+    }
     let reference = if add_oflags & crate::monitor_link::node_flag::STATE_ALIAS_MASK != 0 {
         crate::natives::erl_bif_unique::erts_make_pid_ref(p)
     } else {
@@ -2929,25 +2933,6 @@ pub(crate) fn monitor_remote(
         }
     }
     reference
-}
-
-/// `erts_is_this_node_alive()`: the same result as `erlang:is_alive()`. `erts_is_alive` is only
-/// set once a node name is set, not when a dynamic node name is enabled; that case is the
-/// persistent term `{erts_internal, dynamic_node_name}` not being `false`.
-// Port of erts/emulator/beam/dist.c:5073 (erts_is_this_node_alive), OTP-29.1.1.
-pub(crate) fn erts_is_this_node_alive() -> bool {
-    if node_tables::is_alive() {
-        return true;
-    }
-    let mut tmp_heap = [0u64; 3];
-    let dyn_name_key = arinsal_term::tuple2_at(
-        tmp_heap.as_mut_ptr(),
-        Term::atom(arinsal_term::atoms::ERTS_INTERNAL),
-        Term::atom(arinsal_term::atoms::DYNAMIC_NODE_NAME),
-    );
-    arinsal_pterm::global_store()
-        .get(dyn_name_key)
-        .is_some_and(|value| value != Term::atom(arinsal_term::atoms::FALSE))
 }
 
 /// Resolve the remote branch of `monitor` to the distribution entry `bif.c` uses.

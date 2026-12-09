@@ -25,6 +25,22 @@ pub const PTAB_INVALID_SLOT: *mut () = std::ptr::without_provenance_mut(usize::M
 /// The tagged invalid process identifier, used by a phony process.
 // Port of erts/emulator/beam/erl_node_container_utils.h (ERTS_INVALID_PID), OTP-29.1.1.
 pub const INVALID_PID: crate::Term = crate::Term::pid_from_pixdata(PTAB_INVALID_DATA);
+/// `erts_init_process_id`, assigned once before system processes and schedulers start.
+// Port of erts/emulator/beam/erl_init.c (erts_init_process_id, erl_start), OTP-29.1.1. It lives
+// here because `enc_term` (external.c) encodes it for every local fun and the crates that read
+// it sit below the VM.
+static ERTS_INIT_PROCESS_ID: AtomicU64 = AtomicU64::new(INVALID_PID.tagged_word());
+
+/// Publishes the pid assigned by `erl_first_process_otp`.
+pub fn set_erts_init_process_id(pid: crate::Term) {
+    debug_assert_ne!(pid.tagged_word(), INVALID_PID.tagged_word());
+    ERTS_INIT_PROCESS_ID.store(pid.tagged_word(), Ordering::Relaxed);
+}
+
+/// The tagged pid of the first process.
+pub fn erts_init_process_id() -> crate::Term {
+    crate::Term(ERTS_INIT_PROCESS_ID.load(Ordering::Relaxed))
+}
 /// Largest table size.
 // Port of erts/emulator/beam/erl_ptab.h:174 (ERTS_PTAB_MAX_SIZE), OTP-29.1.1.
 pub const PTAB_MAX_SIZE: u32 = 1 << 27;

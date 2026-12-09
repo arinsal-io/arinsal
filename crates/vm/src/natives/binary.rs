@@ -516,7 +516,7 @@ fn binary_to_list_chunk(
                 let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
                 return bif_trap_export(
                     p,
-                    crate::natives::sys::bif_return_trap_export(),
+                    crate::natives::bif::bif_return_trap_export(),
                     &[value, undefined],
                 );
             }

@@ -14,6 +14,7 @@ use super::balance::{
 use super::run_queue::ErtsRunQueue;
 use super::ssi;
 use crate::ErtsSchedulerData;
+use crate::sys_signals::ErtsSysCaught;
 use arinsal_erts_process::SchedulerType;
 
 /// `ERTS_SSI_FLGS_MAX`.
@@ -46,9 +47,13 @@ const ERTS_AUX_WORK_FLAG_DESCR: [&str; 17] = [
 /// `ERTS_RUNQ_FLG_MAX`: `ERTS_RUNQ_FLG_BASE2 + 12`.
 const ERTS_RUNQ_FLG_MAX: u32 = FLG_OUT_OF_WORK.trailing_zeros() + 12;
 
-/// `erts_print_scheduler_info(to, to_arg, esdp)`.
+/// `erts_print_scheduler_info(to, to_arg, esdp)`. A fault reading the current process's stack
+/// is returned for the crash dump's `ERTS_SYS_TRY_CATCH`.
 // Port of erts/emulator/beam/erl_process.c (erts_print_scheduler_info), OTP-29.1.1.
-pub(crate) fn erts_print_scheduler_info(to: &mut impl Write, esdp: &ErtsSchedulerData) {
+pub(crate) fn erts_print_scheduler_info(
+    to: &mut impl Write,
+    esdp: &ErtsSchedulerData,
+) -> Result<(), ErtsSysCaught> {
     let no_schedulers = super::erts_no_schedulers();
     match (esdp.sched_type, esdp.dirty_no) {
         (SchedulerType::Normal, _) => {
@@ -127,7 +132,7 @@ pub(crate) fn erts_print_scheduler_info(to: &mut impl Write, esdp: &ErtsSchedule
     if esdp.sched_type == SchedulerType::Normal {
         let _ = to.write_all(b"Current Port: ");
         if let Some(id) = super::raw::current_port_id(esdp) {
-            let _ = to.write_all(&crate::natives::sys::printf_t(id, -1));
+            let _ = to.write_all(&crate::erl_printf::printf_t(id, -1));
         }
         let _ = to.write_all(b"\n");
 
@@ -135,7 +140,7 @@ pub(crate) fn erts_print_scheduler_info(to: &mut impl Write, esdp: &ErtsSchedule
     }
 
     // "This *MUST* to be the last information in scheduler block".
-    print_current_process_info(to, esdp);
+    print_current_process_info(to, esdp)
 }
 
 /// `erts_print_run_queue_info(to, to_arg, run_queue)`.
@@ -212,7 +217,10 @@ pub(crate) fn erts_print_run_queue_info(to: &mut impl Write, run_queue: &ErtsRun
 
 /// `print_current_process_info(to, to_arg, esdp)`.
 // Port of erts/emulator/beam/erl_process.c (print_current_process_info), OTP-29.1.1.
-fn print_current_process_info(to: &mut impl Write, esdp: &ErtsSchedulerData) {
+fn print_current_process_info(
+    to: &mut impl Write,
+    esdp: &ErtsSchedulerData,
+) -> Result<(), ErtsSysCaught> {
     let _ = to.write_all(b"Current Process: ");
     let current = esdp.current_process();
     let Some(p) = current.as_ref().map(super::ProcPtr::process).filter(|p| {
@@ -220,10 +228,10 @@ fn print_current_process_info(to: &mut impl Write, esdp: &ErtsSchedulerData) {
         !crate::trace::is_sensitive(p, p.pid())
     }) else {
         let _ = to.write_all(b"\n");
-        return;
+        return Ok(());
     };
     let flg = p.proc_state().load(Ordering::Relaxed);
-    let _ = to.write_all(&crate::natives::sys::printf_t(
+    let _ = to.write_all(&crate::erl_printf::printf_t(
         arinsal_term::Term::from(p.pid()),
         -1,
     ));
@@ -241,13 +249,12 @@ fn print_current_process_info(to: &mut impl Write, esdp: &ErtsSchedulerData) {
     let _ = to.write_all(b")\n");
 
     let _ = to.write_all(b"Current Process Limited Stack Trace:\n");
-    crate::erl_process_dump::erts_limited_stack_trace(to, p);
+    crate::erl_process_dump::erts_limited_stack_trace(to, p)
 }
 
 /// `ERTS_DIRTY_CPU_RUNQ` / `ERTS_DIRTY_IO_RUNQ`.
 // Port of erts/emulator/beam/erl_process.h (ERTS_DIRTY_CPU_RUNQ, ERTS_DIRTY_IO_RUNQ),
-// OTP-29.1.1. Only the crash dump's scheduler section uses it, which Darwin leaves out.
-#[cfg(not(target_vendor = "apple"))]
+// OTP-29.1.1.
 pub(crate) fn erts_dirty_runq(kind: super::DirtyKind) -> &'static ErtsRunQueue {
     super::run_queue::dirty_run_queue(kind)
 }

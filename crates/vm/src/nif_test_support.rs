@@ -10,27 +10,6 @@ use std::path::PathBuf;
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
-/// `code:root_dir()` of the reference release: `ARINSAL_OTP_ROOT`, else the `erl` on `PATH`.
-fn otp_root() -> PathBuf {
-    if let Some(root) = std::env::var_os("ARINSAL_OTP_ROOT").map(PathBuf::from)
-        && root.is_dir()
-    {
-        return root;
-    }
-    let output = std::process::Command::new("erl")
-        .args([
-            "-noshell",
-            "-eval",
-            "io:format(\"~s\",[code:root_dir()]),halt().",
-        ])
-        .env("ERL_AFLAGS", "")
-        .env("ERL_FLAGS", "")
-        .env("ERL_ZFLAGS", "")
-        .output()
-        .expect("OTP root: set ARINSAL_OTP_ROOT or put erl on PATH");
-    PathBuf::from(String::from_utf8(output.stdout).expect("code:root_dir() is UTF-8"))
-}
-
 /// `BINDIR`: the build profile directory holding `erl_child_setup`, above the test binary in
 /// `target/<profile>/deps`.
 fn bindir() -> PathBuf {
@@ -52,7 +31,8 @@ pub(crate) fn erl_init_test_scheduler(
 ) -> &'static crate::Scheduler {
     static SCHEDULER: OnceLock<&'static crate::Scheduler> = OnceLock::new();
     SCHEDULER.get_or_init(|| {
-        let root = otp_root();
+        let root = arinsal_test_child::otp_root()
+            .expect("OTP root: set ARINSAL_OTP_ROOT or put erl on PATH");
         let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
         let mut argv = vec!["arinsal".to_owned(), "-S".into(), workers.to_string()];
         argv.extend(emu_flags.iter().map(|flag| (*flag).to_owned()));
@@ -64,11 +44,20 @@ pub(crate) fn erl_init_test_scheduler(
             ("PROGNAME".into(), "erl".into()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ];
-        let (vm, _) = crate::erl_init::erl_start_init(argv, pre, &initial_env).expect("erl_start");
+        let (vm, _, _) =
+            crate::erl_init::erl_start_init(argv, pre, &initial_env).expect("erl_start");
         // The node's tables live as long as the OS process, as erts never frees them.
         Box::leak(Box::new(vm));
         crate::erl_process::erts_scheduler()
     })
+}
+
+/// The test runtime after `erl_init`, before `erts_start_schedulers`: erl_start's
+/// `erts_init_process` and `init_io` create the process and port tables at this point, while no
+/// scheduler, aux, poll or dirty thread runs and allocates on the shared `ll_alloc` instance.
+// Port of erts/emulator/beam/erl_init.c (erl_start: early_init, erl_init), OTP-29.1.1.
+pub fn erl_init_test_runtime() {
+    let _ = erl_init_test_scheduler(1, &[]);
 }
 
 /// Start the scheduler threads of the test runtime before a standalone test loads a NIF

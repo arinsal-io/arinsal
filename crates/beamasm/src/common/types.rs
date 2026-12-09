@@ -4,6 +4,7 @@
 //! erts/emulator/beam/jit/beam_jit_types.hpp (BeamTypeId, BeamArgType), OTP-29.1.1.
 
 use crate::common::args::ArgVal;
+use crate::common::args::Type;
 use arinsal_term::{Term, TermKind, raw::term_from_bits};
 
 /// Type-union bits, the `BEAM_TYPE_*` values of erts/emulator/beam/beam_types.h.
@@ -109,13 +110,16 @@ impl TypedArg {
 
     /// `ArgSource::isSmall`: an immediate small integer.
     pub fn is_small(&self) -> bool {
-        matches!(self.val, ArgVal::Immediate(word) if word & 15 == 15)
+        matches!(self.val, ArgVal { ty: Type::Immediate, val: word } if word & 15 == 15)
     }
 
     /// The operand's immediate machine word (`ArgSmall::get` for a small: the tagged value).
     pub fn word(&self) -> u64 {
         match self.val {
-            ArgVal::Immediate(word) => word,
+            ArgVal {
+                ty: Type::Immediate,
+                val: word,
+            } => word,
             _ => 0,
         }
     }
@@ -123,30 +127,51 @@ impl TypedArg {
     /// `ArgSmall::getSigned`: the untagged value of a small immediate.
     pub fn small_value(&self) -> i64 {
         match self.val {
-            ArgVal::Immediate(word) => (word as i64) >> 4,
+            ArgVal {
+                ty: Type::Immediate,
+                val: word,
+            } => (word as i64) >> 4,
             _ => 0,
         }
     }
 
     /// `ArgSource::isLiteral`: a boxed literal (never a small).
     pub fn is_literal(&self) -> bool {
-        matches!(self.val, ArgVal::Literal(_))
+        matches!(
+            self.val,
+            ArgVal {
+                ty: Type::Literal,
+                ..
+            }
+        )
     }
 
     /// `ArgSource::isImmed`.
     pub fn is_immed(&self) -> bool {
-        matches!(self.val, ArgVal::Immediate(_))
+        matches!(
+            self.val,
+            ArgVal {
+                ty: Type::Immediate,
+                ..
+            }
+        )
     }
 
     /// `ArgSource::isRegister`.
     pub fn is_register(&self) -> bool {
-        matches!(self.val, ArgVal::X(_) | ArgVal::Y(_))
+        matches!(
+            self.val,
+            ArgVal { ty: Type::XReg, .. } | ArgVal { ty: Type::YReg, .. }
+        )
     }
 
     /// `getTypeUnion`.
     pub fn type_union(&self) -> u16 {
         match self.val {
-            ArgVal::Immediate(word) => match word & 0x3f {
+            ArgVal {
+                ty: Type::Immediate,
+                val: word,
+            } => match word & 0x3f {
                 _ if word & 15 == 15 => type_id::INTEGER,
                 0x0b => type_id::ATOM,
                 0x3b => type_id::NIL,
@@ -260,8 +285,14 @@ pub trait BeamModuleAssemblerCommon {
     /// A constant term word as read by `getTypeUnion`.
     fn constant_word(&self, arg: ArgVal) -> Option<u64> {
         match arg {
-            ArgVal::Immediate(word) => Some(word),
-            ArgVal::Literal(index) => Some(self.beamfile_get_literal(index)),
+            ArgVal {
+                ty: Type::Immediate,
+                val: word,
+            } => Some(word),
+            ArgVal {
+                ty: Type::Literal,
+                val: index,
+            } => Some(self.beamfile_get_literal(index as i64)),
             _ => None,
         }
     }
@@ -282,10 +313,14 @@ pub trait BeamModuleAssemblerCommon {
         match arg {
             // `beamfile_get_literal`: the loader resolved the literal to its term in the
             // module's literal area, live for as long as the module.
-            ArgVal::Immediate(term) => constant_type_union(term_from_bits(term)),
-            ArgVal::Literal(index) => {
-                constant_type_union(term_from_bits(self.beamfile_get_literal(index)))
-            }
+            ArgVal {
+                ty: Type::Immediate,
+                val: term,
+            } => constant_type_union(term_from_bits(term)),
+            ArgVal {
+                ty: Type::Literal,
+                val: index,
+            } => constant_type_union(term_from_bits(self.beamfile_get_literal(index as i64))),
             _ => self.get_type_entry(arg).union_bits,
         }
     }
@@ -503,14 +538,11 @@ mod tests {
             },
         ]);
         let reg = |type_index| ArgVal::typed_x(3, type_index);
-        assert_eq!(types.get_type_union(ArgVal::Immediate(0x03)), type_id::PID);
-        assert_eq!(types.get_type_union(ArgVal::Immediate(0x07)), type_id::PORT);
-        assert_eq!(types.get_type_union(ArgVal::Immediate(0x3b)), type_id::NIL);
-        assert_eq!(
-            types.get_type_union(ArgVal::Immediate(0x1f)),
-            type_id::INTEGER
-        );
-        assert_eq!(types.get_type_union(ArgVal::X(3)), type_id::ANY);
+        assert_eq!(types.get_type_union(ArgVal::immed(0x03)), type_id::PID);
+        assert_eq!(types.get_type_union(ArgVal::immed(0x07)), type_id::PORT);
+        assert_eq!(types.get_type_union(ArgVal::immed(0x3b)), type_id::NIL);
+        assert_eq!(types.get_type_union(ArgVal::immed(0x1f)), type_id::INTEGER);
+        assert_eq!(types.get_type_union(ArgVal::xreg(3)), type_id::ANY);
         assert!(types.always_immediate(reg(1)));
         assert!(types.always_immediate(reg(2)));
         assert!(!types.always_immediate(reg(3)));
@@ -525,13 +557,13 @@ mod tests {
     #[test]
     fn register_operands_carry_the_type_index_above_reg_mask() {
         let arg = ArgVal::typed_y(5, 9);
-        assert_eq!(arg, ArgVal::Y(5 | (9 << 10)));
+        assert_eq!(arg, ArgVal::yreg(5 | (9 << 10)));
         assert_eq!((arg.reg(), arg.type_index()), (Some(5), 9));
         // `ArgRegister::trimmed` drops the type index of a Y register.
-        assert_eq!(arg.trimmed(2), Some(ArgVal::Y(3)));
+        assert_eq!(arg.trimmed(2), Some(ArgVal::yreg(3)));
         assert_eq!(arg.copy(1), Some(ArgVal::typed_y(1, 9)));
         assert_eq!(
-            crate::common::args::memory_relation(ArgVal::typed_x(1, 4), ArgVal::X(2)),
+            crate::common::args::memory_relation(ArgVal::typed_x(1, 4), ArgVal::xreg(2)),
             crate::common::args::Relation::Consecutive
         );
     }

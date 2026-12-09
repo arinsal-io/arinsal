@@ -20,15 +20,6 @@ fn badarg(p: &mut crate::CP<'_>) -> Term {
     erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG)
 }
 
-pub(crate) fn list(term: Term) -> Option<Vec<Term>> {
-    let mut result = Vec::new();
-    for_each_list_item(term, |item| {
-        result.push(item);
-        true
-    })
-    .then_some(result)
-}
-
 /// Visit the heads of a proper list in order, without allocating. `visit` returns `false` to
 /// stop. The result is `true` only when the list is proper and every head was visited.
 // The walk is the one erts makes for `list_val` cells (erl_utils.h), OTP-29.1.1.
@@ -98,8 +89,7 @@ fn info_unreserve(reserve: &mut usize, words: usize) {
     *reserve = reserve.wrapping_sub(words);
 }
 
-/// `ERTS_MAX_HEAP_SIZE_MAP_SZ` (erl_gc.h): a four-key flat map and its key tuple.
-const MAX_HEAP_SIZE_MAP_WORDS: usize = 2 * 4 + 1 + 3;
+use crate::erl_gc::ERTS_MAX_HEAP_SIZE_MAP_SZ as MAX_HEAP_SIZE_MAP_WORDS;
 
 /// `ERTS_PROCESS_GC_INFO_MAX_SIZE` (erl_gc.h): eleven rows of cons, 2-tuple and a bignum.
 const GC_INFO_MAX_WORDS: usize = 11 * (2 + 3 + 2);
@@ -1125,7 +1115,7 @@ fn process_info_aux(
             .expect("a small integer"),
         29 => {
             let limit = src.read(p.process()).max_heap();
-            max_heap_map_factory(factory, p, limit)
+            crate::erl_gc::erts_max_heap_size_map(factory, p.heap_mut(), limit)
         }
         // Port of erts/emulator/beam/erl_bif_info.c:2256 (ERTS_PI_IX_PARENT), OTP-29.1.1.
         36 => {
@@ -1645,7 +1635,7 @@ fn process_info_item_garbage_collection(
     let min_heap_size = rp.heap.min_heap_size_words();
     let fullsweep_after = rp.heap.fullsweep_after();
     let minor_gcs = rp.heap.minor_gcs();
-    let limit = max_heap_map_factory(factory, p, stored);
+    let limit = crate::erl_gc::erts_max_heap_size_map(factory, p.heap_mut(), stored);
     let min_bin_vheap_size = Term::small(min_bin_vheap_size as i64).unwrap();
     let min_heap_size = Term::small(min_heap_size as i64).expect("a small integer");
     let fullsweep_after = Term::small(i64::from(fullsweep_after)).unwrap();
@@ -1871,7 +1861,7 @@ fn process_info_item_priority_messages(process: &Process) -> Term {
 /// `term2list_dsprintf`: the term printed with `%T` into a list of bytes.
 // Port of erts/emulator/beam/bif.c (term2list_dsprintf), OTP-29.1.1.
 pub(crate) fn term2list_dsprintf(p: &mut crate::CP<'_>, term: Term) -> Term {
-    let bytes = super::sys::printf_t(term, -1)
+    let bytes = crate::erl_printf::printf_t(term, -1)
         .into_iter()
         .map(|byte| Term::small(i64::from(byte)).unwrap());
     TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).list_from_iter(bytes)
@@ -2171,7 +2161,7 @@ pub(crate) fn backtrace_with(process: &Process) -> Vec<u8> {
             text.extend_from_slice(b")\n");
         } else {
             // stack_element_dump: `%T\n` with the default print budget.
-            text.extend(super::sys::printf_t(word, -1));
+            text.extend(crate::erl_printf::printf_t(word, -1));
             text.push(b'\n');
         }
     }
@@ -2302,7 +2292,7 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
                 // Port of erl_bif_info.c:1439-1443: a result about another process is returned
                 // through `ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN` when we have incoming signals.
                 if p.process().has_incoming_signals() {
-                    return crate::natives::sys::handle_signals_from_return(p, target, term);
+                    return crate::natives::bif::handle_signals_from_return(p, target, term);
                 }
                 return term;
             }
@@ -2331,7 +2321,7 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
     match crate::erts_proc_sig_send_signal(p.process(), pid, signal) {
         Ok(()) => {
             crate::signals::elevate_sig_handling_prio(p.as_ptr(), pid, None);
-            erts_bif_prep_trap_ret(p, crate::natives::sys::await_result_export(), &[reference])
+            erts_bif_prep_trap_ret(p, crate::natives::bif::await_result_export(), &[reference])
         }
         Err(error) => {
             p.msgq_set_save_first();
@@ -2669,55 +2659,10 @@ pub(crate) fn max_heap_flag(p: &mut crate::CP<'_>, value: Term) -> Term {
     }
     let previous = p.process().max_heap();
     let mut factory = HeapFactory::proc_init(p.heap_mut());
-    let previous = max_heap_map_factory(&mut factory, p, previous);
+    let previous = crate::erl_gc::erts_max_heap_size_map(&mut factory, p.heap_mut(), previous);
     factory.close(p.heap_mut());
     p.heap_mut().abi.max_heap_size = limit.word();
     previous
-}
-
-fn max_heap_map_factory(
-    factory: &mut HeapFactory,
-    p: &mut crate::CP<'_>,
-    limit: crate::process::MaxHeap,
-) -> Term {
-    let (keys, values) = max_heap_map_terms(limit);
-    info_produce(factory, p, 0, MAX_HEAP_SIZE_MAP_WORDS, |block| {
-        block.flatmap_from_arrays(&keys, &values)
-    })
-    .expect("process_info reserves the words it builds")
-}
-
-fn max_heap_map_terms(limit: crate::process::MaxHeap) -> ([Term; 4], [Term; 4]) {
-    let size = Term::small(i64::try_from(limit.size).expect("a heap size fits i64"))
-        .expect("a small integer");
-    // Port of erts/emulator/beam/erl_gc.c:3807 (`erts_max_heap_size_map`), OTP-29.1.1.
-    // Its fixed C arrays are already in flatmap atom order; the key tuple and map share one
-    // factory reservation in `erts_map_from_ks_and_vs`.
-    let keys = [
-        Term::atom(arinsal_term::atoms::ERROR_LOGGER),
-        Term::atom(arinsal_term::atoms::INCLUDE_SHARED_BINARIES),
-        Term::atom(arinsal_term::atoms::KILL),
-        Term::atom(arinsal_term::atoms::SIZE),
-    ];
-    let values = [
-        Term::atom(if limit.log {
-            arinsal_term::atoms::TRUE
-        } else {
-            arinsal_term::atoms::FALSE
-        }),
-        Term::atom(if limit.include_shared_binaries {
-            arinsal_term::atoms::TRUE
-        } else {
-            arinsal_term::atoms::FALSE
-        }),
-        Term::atom(if limit.kill {
-            arinsal_term::atoms::TRUE
-        } else {
-            arinsal_term::atoms::FALSE
-        }),
-        size,
-    ];
-    (keys, values)
 }
 
 /// Parse a `max_heap_size` value; keys absent from a map keep `base`'s settings.

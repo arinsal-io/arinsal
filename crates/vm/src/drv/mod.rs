@@ -1199,22 +1199,30 @@ impl Port {
         self.cleanup_io();
     }
 
-    /// Port state flags set by `open_port` after `start` (erl_bif_port.c:1140).
-    pub fn set_io_flags(&self, binary: bool, soft_eof: bool, line: Option<usize>) {
-        let mut flags = 0;
-        if binary {
-            flags |= SFLG_BINARY_IO;
-        }
-        if soft_eof {
-            flags |= SFLG_SOFT_EOF;
-        }
-        if let Some(size) = line {
-            flags |= SFLG_LINEBUF_IO;
-            self.with_cold(|cold| cold.linebuf = Some(LineBuf::new(size)));
-        }
-        if flags != 0 {
-            self.state.fetch_or(flags, Ordering::AcqRel);
-        }
+    /// `erts_link_tree_insert(&ERTS_P_LINKS(port), port_lnk)`: the port's half of its opener's
+    /// link, under the port lock the opener holds.
+    // Port of erts/emulator/beam/erl_bif_port.c:100 (erts_internal_open_port_2), OTP-29.1.1.
+    pub(crate) fn add_owner_link(&self, owner: crate::Pid) {
+        self.links.with(self, |links| {
+            links.insert(crate::proc_create::port_peer_link(owner))
+        });
+    }
+
+    /// `prt->linebuf = allocate_linebuf(size)` when the port has none; whether it was allocated.
+    // Port of erts/emulator/beam/erl_bif_port.c:1136 (open_port), OTP-29.1.1.
+    pub(crate) fn allocate_linebuf(&self, size: usize) -> bool {
+        self.with_cold(|cold| {
+            let absent = cold.linebuf.is_none();
+            if absent {
+                cold.linebuf = Some(LineBuf::new(size));
+            }
+            absent
+        })
+    }
+
+    /// `erts_atomic32_read_bor_relb(&prt->state, flags)`.
+    pub(crate) fn port_state_read_bor_relb(&self, flags: u32) -> u32 {
+        self.state.fetch_or(flags, Ordering::Release)
     }
 
     /// `sizeof(LineBuf) + prt->linebuf->ovsiz` when `{line, N}` is active, else 0.

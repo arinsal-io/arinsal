@@ -1,6 +1,7 @@
 //! Port of erts/emulator/beam/jit/arm/instr_arith.cpp, OTP-29.1.1.
 
 use super::beam_asm::NUM_REGISTER_BACKED_XREGS;
+use crate::common::args::Type;
 use arinsal_a64::buf::Label;
 use arinsal_a64::enc::{Cond, Gpr, Shift, Shifted, is_logical_immediate};
 
@@ -28,11 +29,18 @@ const M_TMP4: Gpr = Gpr::x(11);
 
 /// Base and byte offset of an operand that lives in memory (not a cached X register).
 fn mem_operand(arg: ArgVal) -> Option<(Gpr, i64)> {
-    match arg {
-        ArgVal::X(index) if (NUM_REGISTER_BACKED_XREGS..1024).contains(&index) => {
-            Some((Gpr::x(19), i64::from(crate::arm::beam_asm::x_ref(index))))
-        }
-        ArgVal::Y(index) => index
+    match arg.untyped() {
+        ArgVal {
+            ty: Type::XReg,
+            val: index,
+        } if (NUM_REGISTER_BACKED_XREGS..1024).contains(&(index as u32)) => Some((
+            Gpr::x(19),
+            i64::from(crate::arm::beam_asm::x_ref(index as u32)),
+        )),
+        ArgVal {
+            ty: Type::YReg,
+            val: index,
+        } => (index as u32)
             .checked_mul(8)
             .map(|offset| (Gpr::x(20), i64::from(offset))),
         _ => None,
@@ -125,7 +133,7 @@ impl BeamModuleAssembler {
             lhs,
             rhs,
             TypedArg::new(dst, ArgType::ANY),
-            TypedArg::new(ArgVal::Immediate(0xf), ArgType::ANY),
+            TypedArg::new(ArgVal::immed(0xf), ArgType::ANY),
             dst,
             fail,
         )
@@ -183,7 +191,7 @@ impl BeamModuleAssembler {
             lhs,
             rhs,
             dst,
-            ArgVal::X(0),
+            ArgVal::xreg(0),
             fail,
             true,
             false,
@@ -332,7 +340,7 @@ impl BeamModuleAssembler {
         self.emit_div_rem(
             lhs,
             rhs,
-            ArgVal::X(0),
+            ArgVal::xreg(0),
             dst,
             fail,
             false,
@@ -500,7 +508,7 @@ impl BeamModuleAssembler {
     ) -> Result<(), ModuleError> {
         self.emit_i_plus(
             TypedArg::new(src, ArgType::ANY),
-            TypedArg::new(ArgVal::Immediate(((amount as u64) << 4) | 15), ArgType::ANY),
+            TypedArg::new(ArgVal::immed(((amount as u64) << 4) | 15), ArgType::ANY),
             dst,
         )
     }

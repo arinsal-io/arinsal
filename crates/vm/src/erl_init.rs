@@ -7,10 +7,11 @@ use std::sync::atomic::{
 };
 
 pub(crate) mod c_scan;
+mod early_init;
 mod erl_start;
 
 #[cfg(test)]
-pub(crate) use erl_start::early_init;
+pub(crate) use early_init::early_init;
 pub use erl_start::erl_start;
 pub(crate) use erl_start::{ERTS_NODE_TAB_DELAY_GC_INFINITY, erl_start_init};
 
@@ -26,6 +27,10 @@ pub(crate) static NO_DIRTY_IO_SCHEDULERS: AtomicUsize = AtomicUsize::new(10);
 // Port of erts/emulator/sys/unix/sys.c (ignore_break, replace_intr), set by erl_start's `-B`.
 pub(crate) static IGNORE_BREAK: AtomicBool = AtomicBool::new(false);
 pub(crate) static REPLACE_INTR: AtomicBool = AtomicBool::new(false);
+
+/// `erts_compat_rel` (erl_init.c, `-R`): the compatibility release, `this_rel_num()` unless
+/// given; `erlang:system_info(compat_rel)` reads it.
+pub(crate) static ERTS_COMPAT_REL: AtomicI32 = AtomicI32::new(0);
 
 /// `erts_halt_flush_timeout` (erl_init.c, `-zhft`): milliseconds, negative for infinity.
 pub(crate) static ERTS_HALT_FLUSH_TIMEOUT: AtomicI64 = AtomicI64::new(-1);
@@ -67,22 +72,6 @@ pub(crate) fn erts_coverage_mode() -> CoverageMode {
 /// Change the coverage model used by the loader.
 pub(crate) fn set_erts_coverage_mode(mode: CoverageMode) {
     ERTS_COVERAGE_MODE.store(mode as u8, Ordering::Relaxed);
-}
-
-/// `erts_init_process_id` is assigned before system processes and schedulers start.
-// Port of erts/emulator/beam/erl_init.c (erts_init_process_id, erl_start), OTP-29.1.1.
-static ERTS_INIT_PROCESS_ID: AtomicU64 =
-    AtomicU64::new(arinsal_term::ptab::INVALID_PID.tagged_word());
-
-/// Publishes the pid assigned by `erl_first_process_otp`.
-pub(crate) fn set_erts_init_process_id(pid: crate::erl_process::Pid) {
-    ERTS_INIT_PROCESS_ID.store(pid.word(), Ordering::Relaxed);
-    debug_assert!(!pid.is_undefined());
-}
-
-/// The tagged pid word of the first process.
-pub(crate) fn erts_init_process_id() -> arinsal_term::Term {
-    crate::native_hooks::from_raw(ERTS_INIT_PROCESS_ID.load(Ordering::Relaxed))
 }
 
 /// Complete an orderly halt once the port table has been reaped.
@@ -207,16 +196,6 @@ pub(crate) fn set_erts_backtrace_depth(n: i32) -> i32 {
     ERTS_BACKTRACE_DEPTH.swap(n, Ordering::Relaxed)
 }
 
-/// Whether `erl_init` has initialized the runtime-system tables in this OS process.
-// Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
-static ERTS_INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether `erl_init` has run in this OS process.
-#[inline(always)]
-pub(crate) fn erts_is_initialized() -> bool {
-    ERTS_INITIALIZED.load(Ordering::Acquire)
-}
-
 /// `erl_init` (erl_init.c): initialises the runtime system in one ordered sequence on the
 /// main thread, before any module is loaded and before any scheduler thread exists. Returns
 /// the `Vm` handle that loads code.
@@ -233,14 +212,8 @@ pub(crate) fn erl_init(
     time_correction: bool,
     time_warp_mode: crate::erl_time_sup::ErtsTimeWarpMode,
     node_tab_delete_delay: i32,
-    db_spin_count: &'static str,
+    db_spin_count: crate::db::ErtsDbSpinCount,
 ) -> Result<crate::Vm, crate::VmError> {
-    use crate::VmError;
-    if ERTS_INITIALIZED.swap(true, Ordering::AcqRel) {
-        return Err(VmError::Unsupported(
-            "erl_init: the runtime system is already initialised".into(),
-        ));
-    }
     let workers = NO_SCHEDULERS.load(Ordering::Relaxed);
     let scheduler_counts = (
         NO_SCHEDULERS_ONLINE.load(Ordering::Relaxed),

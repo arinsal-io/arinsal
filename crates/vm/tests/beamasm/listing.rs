@@ -5,9 +5,9 @@
 //! module is loaded.
 
 use arinsal_beamops::SPECIFIC_OP_NAMES;
-use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// One instruction of a listing: its specific operation and the operand-type suffix
 /// (`i_move_sd` is `i_move` with `sd`).
@@ -124,7 +124,7 @@ pub(crate) fn dump_listings(
          erlang:display(Bad), erlang:halt().",
         list.display()
     );
-    let mut child = Command::new("timeout")
+    let output = arinsal_difftest::child::timeout()
         .args(["-s", "KILL", "900"])
         .arg(program)
         .args(["+JDdump", "true"])
@@ -134,42 +134,19 @@ pub(crate) fn dump_listings(
         .env("ERL_FLAGS", "")
         .env("ERL_ZFLAGS", "")
         .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let (stdout, stderr) = read_output(&mut child)?;
-    // Once the test's in-process node has booted, SIGCHLD is ignored as in erts, so the
-    // kernel reaps the child: the exit status is gone and the printed result alone tells.
-    let status = match child.wait_polled() {
-        Ok(status) => Some(status),
-        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => None,
-        Err(error) => return Err(error),
-    };
-    if status.is_some_and(|status| !status.success()) || stdout.trim() != "[]" {
+        .output_polled()?;
+    let (status, stdout, stderr) = (
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    if !status.success() || stdout.trim() != "[]" {
         return Err(std::io::Error::other(format!(
             "{} +JDdump: {status:?} {stdout}{stderr}",
             program.display(),
         )));
     }
     Ok(())
-}
-
-/// The child's stdout and stderr, read to their end.
-fn read_output(child: &mut std::process::Child) -> std::io::Result<(String, String)> {
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stderr = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stderr, &mut text);
-        text
-    });
-    let mut stdout = Vec::new();
-    std::io::Read::read_to_end(&mut child.stdout.take().expect("piped stdout"), &mut stdout)?;
-    let stderr = stderr.join().unwrap_or_default();
-    Ok((
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    ))
 }
 
 /// A fresh directory under the test target's scratch directory.

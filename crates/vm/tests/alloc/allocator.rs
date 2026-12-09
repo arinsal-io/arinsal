@@ -2,6 +2,7 @@
 
 use arinsal_alloc::alloc_util::Strategy;
 use arinsal_alloc::allocator::{ALLOC_UTIL_ALLOCATORS, defaults, instance_count};
+use arinsal_test_child::CommandExt;
 use std::process::Command;
 
 #[test]
@@ -12,7 +13,7 @@ fn alloc_a4_instance_counts_match_otp() {
             "-eval",
             "As=erlang:system_info(alloc_util_allocators), io:format(\"~s\", [string:join([atom_to_list(A) ++ \":\" ++ integer_to_list(length([I || I={instance,_,_} <- erlang:system_info({allocator,A})])) || A <- As], \",\")]), halt().",
         ])
-        .output()
+        .output_polled()
     else {
         eprintln!("skipping alloc_a4_instance_counts_match_otp: erl is unavailable");
         return;
@@ -25,7 +26,7 @@ fn alloc_a4_instance_counts_match_otp() {
             "-eval",
             "io:format(\"~p\",[erlang:system_info(schedulers)]),halt().",
         ])
-        .output()
+        .output_polled()
         .unwrap();
     let schedulers: usize = String::from_utf8(schedulers.stdout)
         .unwrap()
@@ -59,7 +60,7 @@ fn instance_strategies_match_erl() {
             "-eval",
             "As=erlang:system_info(alloc_util_allocators), lists:foreach(fun(A) -> io:format(\"~p:~s~n\", [A, string:join([atom_to_list(proplists:get_value(as, proplists:get_value(options, I))) || {instance,_,I} <- erlang:system_info({allocator,A})], \",\")]) end, As), halt().",
         ])
-        .output()
+        .output_polled()
     else {
         eprintln!("skipping instance_strategies_match_erl: erl is unavailable");
         return;
@@ -72,7 +73,7 @@ fn instance_strategies_match_erl() {
             "-eval",
             "io:format(\"~p\",[erlang:system_info(schedulers)]),halt().",
         ])
-        .output()
+        .output_polled()
         .unwrap();
     let schedulers: usize = String::from_utf8(schedulers.stdout)
         .unwrap()

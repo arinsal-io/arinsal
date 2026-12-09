@@ -1,5 +1,5 @@
 //! Port of erts/emulator/beam/erl_gc.c, OTP-29.1.1: the collection entry points BeamAsm
-//! generated code and the BIF return path call by symbol.
+//! generated code and the BIF return path call by symbol, and `erts_heap_sizes`.
 
 use crate::{ErtsSchedulerData, ProcRef};
 use crate::{Process, process::Message};
@@ -8,6 +8,55 @@ use arinsal_term::{HeapAlloc, MAX_SMALL, THE_NON_VALUE, Term, TermBuilder, atoms
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod raw;
+
+/// `erlang:system_info(heap_sizes)`: the heap size table as a list of smalls.
+// Port of erts/emulator/beam/erl_gc.c:353 (erts_heap_sizes), OTP-29.1.1.
+pub(crate) fn erts_heap_sizes(p: &mut crate::CP<'_>) -> Term {
+    let sizes = arinsal_term::heap_sizes();
+    let mut reservation = arinsal_term::HeapReservation::new(p.heap_mut(), 2 * sizes.len());
+    let mut builder = TermBuilder::new(&mut reservation);
+    let mut list = Term::NIL;
+    for &size in sizes.iter().rev() {
+        // The capped 64-bit erts table fits in small terms.
+        list = builder.cons(Term::make_small(size as i64), list);
+    }
+    debug_assert_eq!(reservation.cursor(), reservation.limit());
+    list
+}
+
+/// `ERTS_MAX_HEAP_SIZE_MAP_SZ` (erl_gc.h): a four-key flat map and its key tuple.
+pub(crate) const ERTS_MAX_HEAP_SIZE_MAP_SZ: usize = 2 * 4 + 1 + 3;
+
+/// `erts_max_heap_size_map(factory, max_heap_size, max_heap_flags)`: the
+/// `#{error_logger, include_shared_binaries, kill, size}` map of `limit`, built by the
+/// factory in `ERTS_MAX_HEAP_SIZE_MAP_SZ` words.
+// Port of erts/emulator/beam/erl_gc.c:3807 (erts_max_heap_size_map), OTP-29.1.1.
+pub(crate) fn erts_max_heap_size_map(
+    factory: &mut arinsal_term::HeapFactory,
+    heap: &mut arinsal_term::ProcessHeap,
+    limit: crate::process::MaxHeap,
+) -> Term {
+    let bool_atom = |flag: bool| Term::atom(if flag { atoms::TRUE } else { atoms::FALSE });
+    // The C arrays are already in flatmap atom order; the key tuple and the map share one
+    // factory reservation in `erts_map_from_ks_and_vs`.
+    let keys = [
+        Term::atom(atoms::ERROR_LOGGER),
+        Term::atom(atoms::INCLUDE_SHARED_BINARIES),
+        Term::atom(atoms::KILL),
+        Term::atom(atoms::SIZE),
+    ];
+    let values = [
+        bool_atom(limit.log),
+        bool_atom(limit.include_shared_binaries),
+        bool_atom(limit.kill),
+        Term::make_small(i64::try_from(limit.size).expect("a heap size fits i64")),
+    ];
+    factory
+        .produce(heap, ERTS_MAX_HEAP_SIZE_MAP_SZ, 0, |block| {
+            block.flatmap_from_arrays(&keys, &values)
+        })
+        .expect("the factory reserves the words it builds")
+}
 
 /// The global size and flags used by `erts_max_heap_size` and `erl_create_process`.
 pub(crate) fn max_heap_size() -> crate::process::MaxHeap {

@@ -22,9 +22,9 @@ fn guard_arithmetic_emits_fail_label_handling() {
             ..Default::default()
         });
         asm.emit_i_plus_with_fail(
-            TypedArg::new(ArgVal::X(0), ArgType::ANY),
-            TypedArg::new(ArgVal::X(1), ArgType::ANY),
-            ArgVal::X(1),
+            TypedArg::new(ArgVal::xreg(0), ArgType::ANY),
+            TypedArg::new(ArgVal::xreg(1), ArgType::ANY),
+            ArgVal::xreg(1),
             fail,
         )
         .unwrap();

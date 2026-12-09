@@ -13,6 +13,7 @@
 //! The case runs a child `arinsal`; everything binds to 127.0.0.1.
 
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -44,7 +45,7 @@ fn pending_select_close_loop_keeps_the_caller_intact_and_flat() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_reaped()
         .expect("spawn arinsal");
     let started = std::time::Instant::now();
     let deadline = Duration::from_secs(300);

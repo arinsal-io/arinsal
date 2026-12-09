@@ -23,7 +23,7 @@ fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
 use crate::erl_time_sup;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, atoms, global_atoms, tuple2_at, tuple3_at};
+use arinsal_term::{Term, TermBuilder, atoms, tuple2_at, tuple3_at};
 use libc::{time_t, tm};
 
 #[path = "erl_time_sup/raw.rs"]
@@ -229,10 +229,6 @@ fn datetime(p: &mut crate::CP<'_>, value: Calendar) -> Term {
     let date = tuple3_at(hp, year, month, day);
     let time = tuple3_at(hp.wrapping_add(4), hour, minute, second);
     tuple2_at(hp.wrapping_add(8), date, time)
-}
-
-fn atom_name(term: Term) -> Option<&'static str> {
-    global_atoms().text(term.as_atom()?)
 }
 
 /// The unit check of the `default:` case: `is_small(term) ? signed_val(term) > 0 :
@@ -689,11 +685,14 @@ pub(crate) extern "C" fn localtime_to_universaltime_2(
     let Some(value) = parse_datetime(localtime) else {
         return bif_badarg(c_p);
     };
-    let is_dst = match atom_name(dst) {
-        Some("true") => 1,
-        Some("false") => 0,
-        Some("undefined") => -1,
-        _ => return bif_badarg(c_p),
+    let is_dst = if dst == Term::atom(atoms::TRUE) {
+        1
+    } else if dst == Term::atom(atoms::FALSE) {
+        0
+    } else if dst == Term::atom(atoms::UNDEFINED) {
+        -1
+    } else {
+        return bif_badarg(c_p);
     };
     let Some(universal) = local_to_universal(value, is_dst) else {
         return bif_badarg(c_p);

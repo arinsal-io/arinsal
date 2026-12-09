@@ -107,6 +107,20 @@ fn erl_start_bad_flags_match_erl() {
         &["+IOs", "x"],
         &["+IOt", "0"],
         &["+Zq"],
+        &["+e", "-1"],
+        &["+R", "30"],
+        &["+i"],
+        &["+sct", ""],
+        &["+sct", "L0-1c0"],
+        &["+sct", "L0,0c0-1"],
+        &["+sct", "Lx"],
+        &["+sct", "L0-x"],
+        &["+sct", "c0L0"],
+        &["+sct", "c0"],
+        &["+sct", "L0q0"],
+        &["+sct", "L0-3t0-1c0-1p0n0"],
+        &["+sct", "L0c0p0n0:L1c0p0n1"],
+        &["+sct", "L70000"],
     ] {
         same_as_erl(flags, "halt().");
     }
@@ -152,6 +166,58 @@ fn erl_start_good_flags_match_erl() {
             "3",
         ],
         &["+zdntgc", "infinity", "+B", "i"],
+    ] {
+        same_as_erl(flags, eval);
+    }
+}
+
+/// `-R`, `-e`, `-ec`, `-r` and `ERL_MAX_ETS_TABLES` land in the erl_init.c / erl_db.c globals
+/// that `system_info/1`, `ets:new/2` and `init_db` read.
+#[test]
+fn erl_start_erl_db_and_compat_flags_match_erl() {
+    let eval = "io:format(\"~p~n\", [[erlang:system_info(K) || K <- [compat_rel, \
+                ets_always_compress, ets_realloc_moves, ets_limit]] \
+                ++ [ets:info(ets:new(t, []), compressed)]]), \
+                T = ets:new(t, [set]), [ets:insert(T, {K, lists:seq(1, K)}) || K <- [1, 2, 3]], \
+                [ets:insert(T, {K, lists:seq(1, 2 * K)}) || K <- [1, 2, 3]], \
+                io:format(\"~p~n\", [lists:sort(ets:tab2list(T))]), halt().";
+    for flags in [
+        &[][..],
+        &["+R", "27"],
+        &["+ec"],
+        &["+r"],
+        &["+e", "100000"],
+        &["+e", "1", "+ec", "+r", "+R", "28"],
+    ] {
+        same_as_erl(flags, eval);
+    }
+}
+
+/// `-L`: the loader drops the `Line` chunk, so stack frames carry no location.
+#[test]
+fn erl_start_no_line_info_matches_erl() {
+    let eval = "io:format(\"~p~n\", [catch lists:foldl(fun(_, _) -> error(x) end, 0, [1])]), \
+                halt().";
+    same_as_erl(&["+L"], eval);
+    same_as_erl(&[], eval);
+}
+
+/// `-i Mod`: `erl_first_process_otp` starts `erl_init:start(Mod, BootArgs)`.
+#[test]
+fn erl_start_init_module_matches_erl() {
+    same_as_erl(&["+i", "nosuchmod"], "halt().");
+}
+
+/// `-sct`: `erts_init_cpu_topology_string` gives `user_cpudata`.
+#[test]
+fn erl_start_cpu_topology_flag_matches_erl() {
+    let eval = "io:format(\"~p~n\", [erlang:system_info(cpu_topology)]), halt().";
+    for flags in [
+        &["+sct", "L0-3c0-3"][..],
+        &["+sct", "L0-3t0-1c0-1"],
+        &["+sct", "L3-0c0-3p0"],
+        &["+sct", "L0,1c0,1n0:L2,3c0,1n1"],
+        &["+sct", "L0-1n0p0:L2-3n1p0"],
     ] {
         same_as_erl(flags, eval);
     }

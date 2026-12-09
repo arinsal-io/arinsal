@@ -9,7 +9,6 @@
 mod raw;
 
 use std::borrow::Cow;
-use std::sync::{Mutex, OnceLock};
 
 use crate::drv::Driver;
 use crate::drv::io::{
@@ -1187,38 +1186,6 @@ pub(crate) fn lock_driver(scheduler: &Scheduler, driver: &Driver) -> bool {
     handle.reference();
     state.status = Status::Permanent;
     true
-}
-
-fn taint_list() -> &'static Mutex<Vec<String>> {
-    static TAINTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    TAINTS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// Port of erts/emulator/beam/erl_nif.c:4471 (erts_add_taint): a loaded driver or NIF
-/// library name, remembered once, in load order.
-pub(crate) fn add_taint(name: &str) {
-    let mut taints = taint_list().lock().unwrap();
-    if !taints.iter().any(|known| known == name) {
-        taints.push(name.to_string());
-    }
-}
-
-/// Port of erts/emulator/beam/erl_nif.c:4492 (erts_nif_taints) for `system_info(taints)`.
-pub(crate) fn taints() -> Vec<String> {
-    taint_list().lock().unwrap().clone()
-}
-
-/// `system_info(taints)` as an atom list.
-// Port of erts/emulator/beam/erl_nif.c:4492 (erts_nif_taints), OTP-29.1.1.
-pub(crate) fn taint_term(p: &mut crate::CP<'_>) -> Term {
-    let taints = taints();
-    let mut heap = HeapReservation::new(p.heap_mut(), 2 * taints.len());
-    let mut builder = TermBuilder::new(&mut heap);
-    let mut list = Term::NIL;
-    for name in taints.iter().rev() {
-        list = builder.cons(crate::atom_cache::put(name), list);
-    }
-    list
 }
 
 /// A string as an Erlang list of bytes (`erts_bld_string_n`).

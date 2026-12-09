@@ -867,3 +867,25 @@ fn request_system_task(
     );
     crate::signals::submit_sys_task(c_p, target_pid, priority, task, operation)
 }
+
+// Port of erts/emulator/beam/erl_process.c:11977-12008 (erts_sched_stat_term), OTP-29.1.1.
+pub(crate) fn erts_sched_stat_term(p: &mut crate::CP<'_>, total: bool) -> Term {
+    let names = [
+        "process_max",
+        "process_high",
+        "process_normal",
+        "process_low",
+        "port",
+    ];
+    let stats = crate::sched_stat::snapshot(total);
+    let mut rows = Vec::with_capacity(names.len());
+    for (name, (executed, migrated)) in names.into_iter().zip(stats) {
+        let executed = crate::utils::non_neg(p, executed);
+        let migrated = crate::utils::non_neg(p, migrated);
+        rows.push(crate::utils::tuple(
+            p,
+            &[crate::atom_cache::put(name), executed, migrated],
+        ));
+    }
+    crate::utils::cons_list(p, &rows)
+}

@@ -424,7 +424,7 @@ mod tests {
             .map(|i| Some(0x7000_0000 + 64 * i))
             .collect();
         let mut m = BeamModuleAssembler::with_fragment_addresses(4096, addresses);
-        m.emit_label(ArgVal::Label(4095)).unwrap();
+        m.emit_label(ArgVal::label(4095)).unwrap();
         emit(&mut m).unwrap();
         let ours = m.asm.a.bytes(Section::Code);
         ours.len() >= zeros.len()
@@ -437,7 +437,7 @@ mod tests {
     /// The label a `lea rsi, qword ptr [label_N]` / `jmp label_N` line names.
     fn beam_label(line: &str) -> Option<ArgVal> {
         let n = line.rsplit_once("label_")?.1.trim_end_matches(']');
-        Some(ArgVal::Label(n.parse().ok()?))
+        Some(ArgVal::label(n.parse().ok()?))
     }
 
     /// The source operand `mov rsi, <src>` loads.
@@ -445,7 +445,7 @@ mod tests {
         let src = line
             .strip_prefix("mov rsi, ")
             .or(line.strip_prefix("mov esi, "))?;
-        beam_register(src).or_else(|| src.parse().ok().map(ArgVal::Immediate))
+        beam_register(src).or_else(|| src.parse().ok().map(ArgVal::immed))
     }
 
     fn check(op: &str, min: usize, emit: &dyn Fn(&[String]) -> Option<Box<EmitFn>>) {
@@ -521,12 +521,12 @@ mod tests {
         });
         check("wait_timeout_locked_sf", 3, &|b| {
             let src = source(&b[0])?;
-            let dest = ArgVal::Label(1);
+            let dest = ArgVal::label(1);
             Some(Box::new(move |m| m.emit_wait_timeout_locked(src, dest)))
         });
         check("wait_timeout_unlocked_sf", 3, &|b| {
             let src = b.iter().find_map(|l| source(l))?;
-            let dest = ArgVal::Label(1);
+            let dest = ArgVal::label(1);
             Some(Box::new(move |m| m.emit_wait_timeout_unlocked(src, dest)))
         });
     }

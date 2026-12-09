@@ -640,9 +640,6 @@ fn heaps_do_not_count_fun_or_export_entries() {
         index: 1,
         old_index: 1,
         old_uniq: 1,
-        pid: Term::pid(1, 0).unwrap(),
-        dispatch: Default::default(),
-        dispatch_epoch: Default::default(),
     });
     let export = Arc::new(ExportEntry::new(module, function, 0));
     let _identity = TermBuilder::new(&mut heap).external_pid(node.clone(), 1, 0);
@@ -679,9 +676,6 @@ fn fun_entries_survive_heap_owner_drop_and_collection() {
             index: 2,
             old_index: 2,
             old_uniq: 2,
-            pid: Term::pid(2, 0).unwrap(),
-            dispatch: Default::default(),
-            dispatch_epoch: Default::default(),
         });
         TermBuilder::new(&mut heap).local_fun(&entry, &[]).unwrap()
     };

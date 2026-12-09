@@ -10,8 +10,6 @@
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 
 use arinsal_term::{HeapAlloc, Term, TermKind, atoms, cmp_exact, exact_eq, internal_hash};
-use smallvec::SmallVec;
-use std::cmp::Ordering;
 
 mod merge;
 mod raw;
@@ -19,6 +17,7 @@ pub use merge::{
     HashmapFromPairs, HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, flatmap_if_small, flatmap_merge,
     from_keys, from_list, from_small_pairs, hashmap_merge, map_merge_mixed_hashmap, merge,
 };
+use raw::hashmap_insert;
 pub use raw::{
     ConsCursor, beam_jit_get_map_elements, erts_hashmap_insert, erts_internal_map_next_3, update,
 };
@@ -234,8 +233,8 @@ fn build_hamt<H: HeapAlloc + ?Sized>(pairs: &[(Term, Term)], heap: &mut H) -> Te
     arinsal_term::build_hamt_from_unique_with_random(pairs, heap, &mut random)
 }
 // Port of erts/emulator/beam/erl_map.h:178-205 (HAMT headers), OTP-29.1.1.
-fn header(kind: u64, bitmap: u16) -> u64 {
-    MAP | kind << 6 | u64::from(kind == 2 || kind == 3) << 8 | (bitmap as u64) << 16
+const fn header(kind: u64, bitmap: u16) -> u64 {
+    MAP | kind << 6 | ((kind == 2 || kind == 3) as u64) << 8 | (bitmap as u64) << 16
 }
 fn slot(hash: u64, level: usize) -> usize {
     // Port of erts/emulator/beam/erl_map.c:2424-2474, OTP-29.1.1.
@@ -243,246 +242,6 @@ fn slot(hash: u64, level: usize) -> usize {
 }
 
 const MAX_HAMT_DEPTH: usize = 18;
-const FRAME_INSERT: u32 = 1 << 4;
-
-// Port of erts/emulator/beam/erl_map.c:2477-2794 (erts_hashmap_insert and
-// insert_down/insert_up), OTP-29.1.1. The fixed path is the Rust equivalent of
-// OTP's ESTACK; sizing and path discovery happen together.
-fn hashmap_insert<H: HeapAlloc + ?Sized>(
-    map: Term,
-    key: Term,
-    value: Term,
-    is_update: bool,
-    heap: &mut H,
-) -> MapResult<Term> {
-    // Port of `DECLARE_ESTACK` in erts/emulator/beam/global.h:337, OTP-29.1.1:
-    // start with 16 uninitialized inline slots and grow only when the path needs them.
-    let mut path: SmallVec<[(Term, u32, u32); 16]> = SmallVec::new();
-    let mut node = map;
-    let mut level = 0;
-    let hash = internal_hash(key);
-    let mut old_leaf = None;
-    let mut leaf_split_level = 0;
-    let mut new_key = true;
-    let mut need_words = 2;
-
-    // SAFETY: map and all terms reachable from it belong to live heaps; the
-    // single allocation below reserves every word written during path rebuild.
-    unsafe {
-        loop {
-            if bits(node) & 3 == 1 {
-                let ptr = node.raw_ptr();
-                let old_key = term(*ptr);
-                if exact_eq(old_key, key) {
-                    new_key = false;
-                    if term(*ptr.add(1)) == value {
-                        return Ok(map);
-                    }
-                } else {
-                    if is_update {
-                        return Err(MapError::Badkey(key));
-                    }
-                    old_leaf = Some((node, old_key));
-                    leaf_split_level = level;
-                }
-                break;
-            }
-
-            let ptr = node.raw_ptr();
-            let header_word = *ptr;
-            if header_word & 63 == 0 {
-                let arity = (header_word >> 6) as usize;
-                let mut index = 0;
-                let mut found = false;
-                while index < arity {
-                    let leaf = term(*ptr.add(1 + index));
-                    let candidate = term(*leaf.raw_ptr());
-                    match exact_cmp(key, candidate, false).cmp(&0) {
-                        Ordering::Less => break,
-                        Ordering::Equal => {
-                            found = true;
-                            break;
-                        }
-                        Ordering::Greater => index += 1,
-                    }
-                }
-                if !found && is_update {
-                    return Err(MapError::Badkey(key));
-                }
-                if found {
-                    let leaf = term(*ptr.add(1 + index));
-                    if term(*leaf.raw_ptr().add(1)) == value {
-                        return Ok(map);
-                    }
-                    new_key = false;
-                }
-                need_words += 1 + arity + usize::from(!found);
-                path.push((node, index as u32, if found { 0 } else { FRAME_INSERT }));
-                break;
-            }
-
-            let kind = ((header_word >> 6) & 3) as usize;
-            let index = slot(hash, level);
-            if kind == 2 {
-                need_words += 18;
-                path.push((node, index as u32, index as u32));
-                node = term(*ptr.add(2 + index));
-                level += 1;
-                continue;
-            }
-
-            let bitmap = ((header_word >> 16) & 0xffff) as u16;
-            let bit = 1_u16 << index;
-            let child_index = (bitmap & (bit - 1)).count_ones() as usize;
-            let occupied = bitmap & bit != 0;
-            if !occupied && is_update {
-                return Err(MapError::Badkey(key));
-            }
-            need_words +=
-                1 + usize::from(kind == 3) + bitmap.count_ones() as usize + usize::from(!occupied);
-            path.push((
-                node,
-                child_index as u32,
-                index as u32 | if occupied { 0 } else { FRAME_INSERT },
-            ));
-            if !occupied {
-                break;
-            }
-            let offset = if kind == 3 { 2 } else { 1 };
-            node = term(*ptr.add(offset + child_index));
-            level += 1;
-        }
-
-        let old_split = old_leaf.map(|(leaf, old_key)| {
-            let old_hash = internal_hash(old_key);
-            let mut divergence = leaf_split_level;
-            while divergence < 16 && slot(hash, divergence) == slot(old_hash, divergence) {
-                divergence += 1;
-            }
-            (leaf, old_key, old_hash, divergence)
-        });
-        if let Some((_, _, _, divergence)) = old_split {
-            need_words += if divergence == 16 {
-                3
-            } else {
-                3 + 2 * (divergence - leaf_split_level)
-            };
-        }
-        let mut cursor = heap.alloc_halloc(need_words);
-        let inserted = cursor;
-        *cursor = bits(key);
-        *cursor.add(1) = bits(value);
-        cursor = cursor.add(2);
-        let mut replacement = cons(inserted);
-
-        if let Some((old, old_key, old_hash, divergence)) = old_split {
-            if divergence == 16 {
-                *cursor = 2 << 6;
-                let old_first = exact_cmp(key, old_key, false) > 0;
-                *cursor.add(1) = if old_first {
-                    bits(old)
-                } else {
-                    bits(replacement)
-                };
-                *cursor.add(2) = if old_first {
-                    bits(replacement)
-                } else {
-                    bits(old)
-                };
-                replacement = boxed(cursor);
-                cursor = cursor.add(3);
-            } else {
-                let new_slot = slot(hash, divergence);
-                let old_slot = slot(old_hash, divergence);
-                *cursor = header(1, (1 << new_slot) | (1 << old_slot));
-                *cursor.add(1) = if new_slot < old_slot {
-                    bits(replacement)
-                } else {
-                    bits(old)
-                };
-                *cursor.add(2) = if new_slot < old_slot {
-                    bits(old)
-                } else {
-                    bits(replacement)
-                };
-                replacement = boxed(cursor);
-                cursor = cursor.add(3);
-                for shared_level in (leaf_split_level..divergence).rev() {
-                    *cursor = header(1, 1 << slot(hash, shared_level));
-                    *cursor.add(1) = bits(replacement);
-                    replacement = boxed(cursor);
-                    cursor = cursor.add(2);
-                }
-            }
-        }
-
-        for &(frame, compact_index, meta) in path.iter().rev() {
-            let source = frame.raw_ptr();
-            let h = *source;
-            let added = meta & FRAME_INSERT != 0;
-            if h & 63 == 0 {
-                let count = (h >> 6) as usize;
-                let index = compact_index as usize;
-                let out_count = count + usize::from(added);
-                *cursor = (out_count as u64) << 6;
-                for child in 0..index {
-                    *cursor.add(1 + child) = *source.add(1 + child);
-                }
-                *cursor.add(1 + index) = bits(replacement);
-                let source_tail = index + usize::from(!added);
-                let tail_count = count - source_tail;
-                for child in 0..tail_count {
-                    *cursor.add(2 + index + child) = *source.add(1 + source_tail + child);
-                }
-                replacement = boxed(cursor);
-                cursor = cursor.add(1 + out_count);
-                continue;
-            }
-
-            let kind = ((h >> 6) & 3) as usize;
-            let slot = (meta & 15) as usize;
-            if kind == 2 {
-                std::ptr::copy_nonoverlapping(source, cursor, 18);
-                *cursor.add(2 + slot) = bits(replacement);
-                if new_key {
-                    *cursor.add(1) += 1;
-                }
-                replacement = boxed(cursor);
-                cursor = cursor.add(18);
-                continue;
-            }
-
-            let bitmap = ((h >> 16) & 0xffff) as u16;
-            let count = bitmap.count_ones() as usize;
-            let index = compact_index as usize;
-            let out_bitmap = if added { bitmap | (1 << slot) } else { bitmap };
-            let root = kind == 3;
-            let out_kind = if root {
-                if out_bitmap == u16::MAX { 2 } else { 3 }
-            } else {
-                1
-            };
-            let offset = 1 + usize::from(root);
-            let out_count = count + usize::from(added);
-            *cursor = header(out_kind, out_bitmap);
-            if root {
-                *cursor.add(1) = *source.add(1) + u64::from(new_key);
-            }
-            for child in 0..index {
-                *cursor.add(offset + child) = *source.add(offset + child);
-            }
-            *cursor.add(offset + index) = bits(replacement);
-            let source_tail = index + usize::from(!added);
-            let tail_count = count - source_tail;
-            for child in 0..tail_count {
-                *cursor.add(offset + index + 1 + child) = *source.add(offset + source_tail + child);
-            }
-            replacement = boxed(cursor);
-            cursor = cursor.add(offset + out_count);
-        }
-        Ok(replacement)
-    }
-}
 
 // Port of erts/emulator/beam/erl_map.c:2881-3184 (hashmap_delete), OTP-29.1.1.
 // Shape values model THE_NON_VALUE, a list leaf, and a boxed subtree.

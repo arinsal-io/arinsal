@@ -221,7 +221,7 @@ impl BeamGlobalAssembler {
         #[cfg(target_os = "openbsd")]
         {
             a.emit(|e| e.mov_rm(RET, qword_ptr(E, 0)))?;
-            a.emit(|e| e.mov_mi(qword_ptr(E, 0), Term::NIL.word() as i64))?;
+            a.emit(|e| e.mov_mi(qword_ptr(E, 0), Term::NIL.as_word() as i64))?;
             if arinsal_alloc::erts_alcu_enable_code_atags() {
                 a.emit(|e| e.mov_mr(process_ref(process::I, 8), RET))?;
             }
@@ -566,7 +566,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:890-909 (emit_call_bif), OTP-29.1.1.
     pub fn emit_call_bif(&mut self, function: ArgVal) -> Result<(), AsmError> {
         let function = function
-            .word()
+            .as_word()
             .ok_or(AsmError::Operand("call_bif function pointer"))?;
         let entry = self.asm.new_label();
         let current = self
@@ -604,7 +604,7 @@ impl BeamModuleAssembler {
             .ok_or(AsmError::Operand(
                 "call_bif_mfa was not resolved by the loader",
             ))?;
-        self.emit_call_bif(ArgVal::Word(function as u64))
+        self.emit_call_bif(ArgVal::word(function as u64))
     }
 
     /// Emits the position-independent NIF body trampoline.
@@ -616,7 +616,7 @@ impl BeamModuleAssembler {
         dirty_function: ArgVal,
     ) -> Result<(), AsmError> {
         let words = [function, module, dirty_function]
-            .map(|arg| arg.word().ok_or(AsmError::Operand("call_nif word")))
+            .map(|arg| arg.as_word().ok_or(AsmError::Operand("call_nif word")))
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
         let current = self
@@ -646,7 +646,7 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_call_light_bif(&mut self, bif: ArgVal, export: ArgVal) -> Result<(), AsmError> {
         let bif = bif
-            .word()
+            .as_word()
             .ok_or(AsmError::Operand("light BIF function pointer"))?;
         let entry = self.asm.new_label();
         self.asm.align_erlang_cp()?;
@@ -666,7 +666,7 @@ impl BeamModuleAssembler {
         let (export, function) = self.send_target.take().ok_or(AsmError::Operand(
             "send target was not resolved by the loader",
         ))?;
-        self.emit_call_light_bif(ArgVal::Word(function as u64), ArgVal::Word(export as u64))
+        self.emit_call_light_bif(ArgVal::word(function as u64), ArgVal::word(export as u64))
     }
 
     /// `nif_start` marks the function as a replaceable NIF body in the loader.
@@ -846,7 +846,9 @@ impl BeamModuleAssembler {
         live: ArgVal,
         src: ArgVal,
     ) -> Result<(), AsmError> {
-        let live = live.word().ok_or(AsmError::Operand("length live count"))? as u32;
+        let live = live
+            .as_word()
+            .ok_or(AsmError::Operand("length live count"))? as u32;
         assert!(live <= MAX_REG);
         let state = get_x_ref(live, 8);
         self.mov_arg_to_mem(state, src, ARG1)?;

@@ -2,6 +2,7 @@ use super::common;
 use arinsal_arith as arith;
 use arinsal_etf::{OwnedTerm, decode};
 use arinsal_term::{Term, VecHeap, from_owned, to_owned};
+use arinsal_test_child::CommandExt;
 use common::{
     add_shifted, from_signed_i128, int_string, owned_integer, radix_string, words_add, words_pow2,
     words_sub,
@@ -244,7 +245,7 @@ fn normalized(v: OwnedTerm) -> String {
 #[test]
 fn differential_200_000() {
     common::init_test_runtime();
-    if Command::new("escript").arg("-v").output().is_err() {
+    if Command::new("escript").arg("-v").output_polled().is_err() {
         eprintln!("skipping differential_200_000: escript missing");
         return;
     }
@@ -278,7 +279,7 @@ fn differential_200_000() {
         ))
         .arg(&input)
         .arg(&output)
-        .status()
+        .status_polled()
         .unwrap();
     assert!(status.success());
     let reader = BufReader::new(std::fs::File::open(output).unwrap());

@@ -8,6 +8,7 @@
 //! therefore receive the same indices (`erlang:phash2` mixes the atom index).
 
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,7 @@ fn run(program: &std::path::Path, dir: &std::path::Path) -> String {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_reaped()
         .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()));
     let started = Instant::now();
     while child.try_wait().expect("wait").is_none() {

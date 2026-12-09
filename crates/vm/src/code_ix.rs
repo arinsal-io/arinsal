@@ -474,9 +474,6 @@ mod tests {
             uniq: [23; 16],
             old_uniq: 29,
             old_index: 31,
-            pid: arinsal_term::Term::NIL,
-            dispatch: Default::default(),
-            dispatch_epoch: Default::default(),
         };
         let staging = erts_start_staging_code_ix(0);
         let canonical = crate::erl_fun::table().upsert(&candidate);

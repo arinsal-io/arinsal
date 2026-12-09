@@ -1,8 +1,9 @@
 //! Map construction, lookup, update, and boolean emitters.
 //! Port of erts/emulator/beam/jit/arm/instr_map.cpp and instr_guard_bifs.cpp, OTP-29.1.1.
 
-use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, SUPER_TMP};
+use super::beam_asm::{NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP};
 use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, fail};
+use crate::common::args::Type;
 use arinsal_a64::{
     buf::{BufferError, CodeBuffer, Label},
     enc::{Cond, Gpr, Shift, Shifted, VecReg},
@@ -414,7 +415,7 @@ impl BeamModuleAssembler {
                 let reg = self.source_reg(value)?;
                 self.code.emit(|e| e.mov_reg(arg, reg))?;
             }
-            match self.constant_word(hash) {
+            match hash.as_word() {
                 Some(value) => {
                     // ArgWord constants wider than 32 bits are embedded in OTP's module
                     // literal area and loaded with LDR literal.
@@ -656,7 +657,7 @@ impl BeamModuleAssembler {
         }
         let source = self.source_reg_into(src, TMP1)?;
         self.embed_vararg_rodata(updates, ARG5)?;
-        self.store_map_result(ArgVal::X(live), source)?;
+        self.store_map_result(ArgVal::xreg(live), source)?;
         self.code.emit(|e| {
             e.mov_const(ARG3, u64::from(live))?;
             e.mov_const(ARG4, updates.len() as u64)
@@ -694,7 +695,7 @@ impl BeamModuleAssembler {
         }
         let source = self.source_reg_into(src, ARG4)?;
         self.embed_vararg_rodata(updates, ARG5)?;
-        self.store_map_result(ArgVal::X(live), source)?;
+        self.store_map_result(ArgVal::xreg(live), source)?;
         self.code.emit(|e| {
             e.mov_const(ARG3, u64::from(live))?;
             e.mov_const(ARG4, updates.len() as u64)
@@ -835,7 +836,11 @@ impl BeamModuleAssembler {
         values: Gpr,
         index: Gpr,
     ) -> Result<(), ModuleError> {
-        if let ArgVal::X(register @ 0..NUM_REGISTER_BACKED_XREGS) = dst {
+        if let ArgVal {
+            ty: Type::XReg,
+            val: register @ 0..NUM_REGISTER_BACKED_XREGS_U64,
+        } = dst
+        {
             let destination = X[register as usize];
             return self
                 .code
@@ -849,11 +854,20 @@ impl BeamModuleAssembler {
 
     pub(crate) fn store_map_result(&mut self, dst: ArgVal, src: Gpr) -> Result<(), ModuleError> {
         match dst {
-            ArgVal::X(i) if i < 6 => self.code.emit(|e| e.mov_reg(X[i as usize], src))?,
-            ArgVal::Y(i) => self.code.emit(|e| e.str_uoff(src, E, i * 8))?,
-            ArgVal::X(i) => self
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i < 6 => self.code.emit(|e| e.mov_reg(X[i as usize], src))?,
+            ArgVal {
+                ty: Type::YReg,
+                val: i,
+            } => self.code.emit(|e| e.str_uoff(src, E, (i * 8) as u32))?,
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } => self
                 .code
-                .emit(|e| e.str_uoff(src, Gpr::x(19), crate::arm::beam_asm::x_ref(i)))?,
+                .emit(|e| e.str_uoff(src, Gpr::x(19), crate::arm::beam_asm::x_ref(i as u32)))?,
             _ => {
                 return Err(ModuleError::InvalidOperand(
                     "map destination must be X or Y register",
@@ -866,7 +880,13 @@ impl BeamModuleAssembler {
 
 /// OTP's `SCRATCH_X_REG` (X1023): a destination whose value is not wanted.
 fn is_scratch_x(dst: ArgVal) -> bool {
-    matches!(dst, ArgVal::X(1023))
+    matches!(
+        dst,
+        ArgVal {
+            ty: Type::XReg,
+            val: 1023
+        }
+    )
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:650-683

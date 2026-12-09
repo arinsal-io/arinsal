@@ -1,6 +1,6 @@
 [package]
 name = "arinsal_test_child"
-description = "Child processes in tests: polled waits and a portable coreutils timeout"
+description = "Child processes in tests: waits through a reaper and a portable coreutils timeout"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -8,7 +8,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rustix = { version = "1.1.5", features = ["event"] }
+libc = "0.2.189"
+rustix = { version = "1.1.5", features = ["event", "process"] }
 
 [lints]
 workspace = true

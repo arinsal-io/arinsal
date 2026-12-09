@@ -1069,13 +1069,22 @@ impl Drop for NifLibrary {
         self.close();
     }
 }
-/// Open `path`, check the OTP 29 entry, and return it before the load callback.
-///
+/// A library opened by `dlopen`, before its init function is looked up.
+pub struct DdllHandle {
+    library: Arc<Library>,
+}
+
+/// A library whose `nif_init` function was found but not yet called.
+pub struct NifInitFunc {
+    library: Arc<Library>,
+    init: unsafe extern "C" fn() -> *const EntryVersion,
+}
+
 /// `dlopen` uses `RTLD_NOW | RTLD_LOCAL` (flags `0x6` on macOS), matching OTP 29.1.1.
-/// Symbol lookup tries `nif_init` and then `_nif_init`, as `erts_sys_ddll_load_nif_init` does.
-pub fn open_nif(path: &Path, module: &str) -> Result<NifImage, NifError> {
+// Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_open), OTP-29.1.1.
+pub fn erts_sys_ddll_open(path: &Path) -> Result<DdllHandle, NifError> {
     ensure_exports();
-    // SAFETY: the opened code remains loaded in the returned image.
+    // SAFETY: the opened code remains loaded in the returned handle.
     let library = Arc::new(
         unsafe {
             Library::open(
@@ -1085,16 +1094,50 @@ pub fn open_nif(path: &Path, module: &str) -> Result<NifImage, NifError> {
         }
         .map_err(|error| NifError::Link(error.to_string()))?,
     );
-    // SAFETY: Unix NIFs export this fixed-signature entry function.
-    let init = unsafe {
-        library
-            .get::<unsafe extern "C" fn() -> *const EntryVersion>(b"nif_init\0")
-            .or_else(|_| library.get(b"_nif_init\0"))
-            .map_err(|error| NifError::MissingInit(error.to_string()))?
-    };
-    // SAFETY: the init function returns its library's static entry or NULL.
-    let entry = unsafe { (*init)() };
-    nif_image(entry.cast(), Some(library), module)
+    Ok(DdllHandle { library })
+}
+
+impl DdllHandle {
+    /// Symbol lookup tries `nif_init` and then `_nif_init`.
+    // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_load_nif_init),
+    // OTP-29.1.1.
+    pub fn erts_sys_ddll_load_nif_init(self) -> Result<NifInitFunc, NifError> {
+        // SAFETY: Unix NIFs export this fixed-signature entry function; `self.library` keeps
+        // the code loaded, and the copied function pointer is held with it in `NifInitFunc`.
+        let init = unsafe {
+            *self
+                .library
+                .get::<unsafe extern "C" fn() -> *const EntryVersion>(b"nif_init\0")
+                .or_else(|_| self.library.get(b"_nif_init\0"))
+                .map_err(|error| NifError::MissingInit(error.to_string()))?
+        };
+        Ok(NifInitFunc {
+            library: self.library,
+            init,
+        })
+    }
+}
+
+impl NifInitFunc {
+    /// Calls `nif_init` and checks the entry it returns: the library's image before its load
+    /// callback.
+    // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_call_nif_init) and the
+    // entry checks of erl_nif.c:4794-4880 (erts_load_nif), OTP-29.1.1.
+    pub fn erts_sys_ddll_call_nif_init(self, module: &str) -> Result<NifImage, NifError> {
+        // SAFETY: the init function returns its library's static entry or NULL.
+        let entry = unsafe { (self.init)() };
+        nif_image(entry.cast(), Some(self.library), module)
+    }
+}
+
+/// Open `path`, check the OTP 29 entry, and return it before the load callback.
+///
+/// For libraries loaded outside a module instance: there is no taint to add between the
+/// steps, so they run back to back.
+pub fn open_nif(path: &Path, module: &str) -> Result<NifImage, NifError> {
+    erts_sys_ddll_open(path)?
+        .erts_sys_ddll_load_nif_init()?
+        .erts_sys_ddll_call_nif_init(module)
 }
 /// The image of the static library whose `nif_init` returned `entry`.
 // Port of erts/emulator/beam/erl_nif.c:4751-4757 (erts_load_nif, static branch:

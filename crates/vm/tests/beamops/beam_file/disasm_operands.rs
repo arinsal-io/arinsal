@@ -1,13 +1,14 @@
 //! Whole-installation operand differential test against OTP's `beam_disasm`.
 
 use super::disasm;
+use arinsal_test_child::CommandExt;
 
 #[test]
 #[ignore = "slow (~40 s): full operand cross-check of all OTP/Elixir modules; run with --ignored"]
 fn all_installed_modules_match_beam_disasm_operands() {
     if std::process::Command::new("escript")
         .arg("--version")
-        .output()
+        .output_polled()
         .is_err()
     {
         eprintln!("escript unavailable; skipping operand differential test");
@@ -22,7 +23,7 @@ fn all_installed_modules_match_beam_disasm_operands() {
                     "-eval",
                     "io:format(\"~s\",[code:root_dir()]),halt().",
                 ])
-                .output()
+                .output_polled()
                 .ok()?;
             output
                 .status

@@ -51,6 +51,20 @@ fn thr_create_prepare_child(vtcdp: *mut std::ffi::c_void) {
     crate::erl_process::erts_sched_bind_atthrcreate_child(tcdp.sched_bind_data);
 }
 
+/// The alternate signal stack of the main thread and `SA_ONSTACK` on the handlers already
+/// set; `main` calls it before `erl_start`, so before any scheduler thread exists.
+// Port of erts/emulator/sys/unix/sys_signal_stack.c (sys_init_signal_stack), called from
+// erts/emulator/sys/unix/erl_main.c (main), OTP-29.1.1.
+pub(crate) fn sys_init_signal_stack() {
+    raw::sys_init_signal_stack();
+}
+
+/// Platform-specific scheduler initialization: the first thing a scheduler thread does.
+// Port of erts/emulator/sys/unix/sys.c (erts_sys_scheduler_init), OTP-29.1.1.
+pub(crate) fn erts_sys_scheduler_init() {
+    raw::sys_thread_init_signal_stack();
+}
+
 /// The thread-library part of `erts_sys_pre_init`: every thread `ethr_thr_create` makes from
 /// now on runs the three functions above.
 // Port of erts/emulator/sys/unix/sys.c (erts_sys_pre_init), OTP-29.1.1.
@@ -66,29 +80,37 @@ pub(crate) fn erts_sys_pre_init() {
     crate::erl_time_sup::erts_init_sys_time_sup();
 }
 
-/// erl_start's `have_break_handler`: cleared by `-B`/`-Bd`.
-// Port of erts/emulator/beam/erl_init.c (erl_start: have_break_handler), OTP-29.1.1.
-pub(crate) static HAVE_BREAK_HANDLER: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
+/// `init_smp_sig_notify`: the signal pipe and the `erts_ssig_disp` dispatcher thread, from
+/// `erl_sys_args` in `early_init`, before any handled disposition is installed.
+// Port of erts/emulator/sys/unix/sys.c:1183 (init_smp_sig_notify), OTP-29.1.1.
+pub(crate) fn init_smp_sig_notify() -> Result<(), VmError> {
+    raw::init_dispatcher()
+}
 
-/// Port of `erts_sys_unix_later_init` and `init_break_handler` in
-/// erts/emulator/sys/unix/sys.c: install the dispatcher before any handled disposition.
-pub(crate) fn install_boot_signals() -> Result<(), VmError> {
-    raw::init_dispatcher()?;
+/// `init_break_handler`: `erl_start` installs it after its argument loop unless `-B` or
+/// `+Bi` was given.
+// Port of erts/emulator/sys/unix/sys.c:799 (init_break_handler), OTP-29.1.1.
+pub(crate) fn init_break_handler() {
+    // request_break and generic_signal_handler both write the signal to the dispatcher pipe.
+    raw::sys_signal(libc::SIGINT, raw::signal_handler());
+    raw::sys_signal(libc::SIGQUIT, raw::signal_handler());
+}
 
-    // Port of erts_sys_unix_later_init. sys_signal ignores sigaction's return value.
-    raw::set_disposition(libc::SIGTERM, raw::signal_handler());
-    raw::set_disposition(libc::SIGUSR1, raw::signal_handler());
-    // erl_child_setup reaps port children, so the VM can ignore its own SIGCHLD.
-    raw::set_disposition(libc::SIGCHLD, libc::SIG_IGN);
+/// `erts_sys_unix_later_init`: from `erl_sys_late_init`, after the forker has started.
+// Port of erts/emulator/sys/unix/sys.c:813 (erts_sys_unix_later_init), OTP-29.1.1.
+pub(crate) fn erts_sys_unix_later_init() {
+    // sys_signal ignores sigaction's return value.
+    raw::sys_signal(libc::SIGTERM, raw::signal_handler());
+    raw::sys_signal(libc::SIGUSR1, raw::signal_handler());
+    // Ignore SIGCHLD to ensure orphaned processes don't turn into zombies on death when we're
+    // pid 1.
+    raw::sys_signal(libc::SIGCHLD, libc::SIG_IGN);
+}
 
-    if crate::erl_init::IGNORE_BREAK.load(std::sync::atomic::Ordering::Relaxed) {
-        set_ignore_break();
-    } else if HAVE_BREAK_HANDLER.load(std::sync::atomic::Ordering::Relaxed) {
-        raw::set_disposition(libc::SIGINT, raw::signal_handler());
-        raw::set_disposition(libc::SIGQUIT, raw::signal_handler());
-    }
-    Ok(())
+/// `sys_signal(SIGPIPE, SIG_IGN)` of `erl_sys_late_init`: write failures are handled.
+// Port of erts/emulator/sys/unix/sys_drivers.c:175 (erl_sys_late_init), OTP-29.1.1.
+pub(crate) fn erl_sys_late_init_sigpipe() {
+    raw::sys_signal(libc::SIGPIPE, libc::SIG_IGN);
 }
 
 /// Port of `erts_set_signal` in erts/emulator/sys/unix/sys.c, OTP-29.1.1.
@@ -111,14 +133,16 @@ pub(crate) fn erts_set_signal(signal: Term, action: Term) -> Result<bool, VmErro
     } else {
         raw::signal_handler()
     };
-    raw::set_disposition(signum, handler);
+    raw::sys_signal(signum, handler);
     Ok(true)
 }
 
-/// Port of `erts_set_ignore_break` in erts/emulator/sys/unix/sys.c, OTP-29.1.1.
-fn set_ignore_break() {
+/// `erts_set_ignore_break`: ignore the signals the controlling terminal's key combinations
+/// send to the VM.
+// Port of erts/emulator/sys/unix/sys.c:770 (erts_set_ignore_break), OTP-29.1.1.
+pub(crate) fn erts_set_ignore_break() {
     for signum in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP] {
-        raw::set_disposition(signum, libc::SIG_IGN);
+        raw::sys_signal(signum, libc::SIG_IGN);
     }
 }
 
@@ -299,4 +323,15 @@ pub(crate) fn erl_sys_init_smp_sig_suspend() {
     }
 }
 
-pub(crate) use raw::{sys_init_suspend_handler, sys_thr_resume, sys_thr_suspend};
+/// The `CATCH` branch of `ERTS_SYS_TRY_CATCH` ran: a read of the guarded expression faulted
+/// and the rest of the expression was skipped.
+// Port of erts/emulator/sys/unix/erl_unix_sys.h (ERTS_SYS_TRY_CATCH), OTP-29.1.1.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ErtsSysCaught;
+
+#[cfg(test)]
+pub(crate) use raw::words_before_unreadable_page;
+pub(crate) use raw::{
+    erts_sys_is_area_readable, erts_sys_try_catch_read_words, sys_init_suspend_handler,
+    sys_thr_resume, sys_thr_suspend,
+};

@@ -1,4 +1,5 @@
 use super::{Message, Process, ProcessHeap, Term, TermBuilder};
+use arinsal_test_child::CommandExt as _;
 use similar_asserts::assert_eq;
 
 fn envelope() -> super::MessageNode {
@@ -322,7 +323,7 @@ fn worker_panic_is_not_recovered() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", TEST_NAME, "--nocapture"])
         .env("ARINSAL_TEST_WORKER_PANIC", "1")
-        .output()
+        .output_polled()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("worker panic sentinel"));
@@ -428,44 +429,35 @@ fn message_node_prefix_matches_erl_message_h() {
     );
 }
 
-/// Live `Process` fields the scheduler and native fragments read in the erts prefix (x86-64
-/// Linux offsets, one word lower after `frame_pointer` elsewhere).
+/// Live `Process` fields the scheduler and native fragments read in the 768-byte erts prefix.
 #[test]
 fn live_process_fields_in_native_prefix_match_erts() {
     let fields = [
         (
             "schedule_count",
-            132 - arinsal_term::NO_FRAME_POINTER_SHIFT,
+            132usize,
             std::mem::offset_of!(crate::Process, heap.abi.schedule_count),
         ),
         (
             "def_arg_reg[5]",
-            184 - arinsal_term::NO_FRAME_POINTER_SHIFT,
+            184usize,
             super::PROCESS_DEF_ARG_REG5_OFFSET,
         ),
         (
             "next",
-            296 - arinsal_term::NO_FRAME_POINTER_SHIFT,
+            296,
             std::mem::offset_of!(crate::Process, heap.abi.next),
         ),
-        (
-            "sig_qs.save",
-            328 - arinsal_term::NO_FRAME_POINTER_SHIFT,
-            super::PROCESS_SIGQ_SAVE_OFFSET,
-        ),
-        (
-            "state",
-            624 - arinsal_term::NO_FRAME_POINTER_SHIFT,
-            super::PROCESS_STATE_OFFSET,
-        ),
+        ("sig_qs.save", 328, super::PROCESS_SIGQ_SAVE_OFFSET),
+        ("state", 624, super::PROCESS_STATE_OFFSET),
         (
             "xstate",
-            628 - arinsal_term::NO_FRAME_POINTER_SHIFT,
+            628,
             std::mem::offset_of!(crate::Process, heap.abi.xstate),
         ),
         (
             "run_queue",
-            752 - arinsal_term::NO_FRAME_POINTER_SHIFT,
+            752,
             std::mem::offset_of!(crate::Process, heap.abi.run_queue),
         ),
     ];
@@ -512,18 +504,9 @@ fn sig_qs_fields_are_at_their_exported_offsets() {
         std::ptr::from_ref(&queue.peek().expect("peek").term) as usize,
         term_at
     );
-    similar_asserts::assert_eq!(
-        super::PROCESS_SIGQ_FIRST_OFFSET,
-        312 - arinsal_term::NO_FRAME_POINTER_SHIFT
-    );
-    similar_asserts::assert_eq!(
-        super::PROCESS_SIGQ_SAVE_OFFSET,
-        328 - arinsal_term::NO_FRAME_POINTER_SHIFT
-    );
-    similar_asserts::assert_eq!(
-        super::PROCESS_SIGQ_CONT_OFFSET,
-        344 - arinsal_term::NO_FRAME_POINTER_SHIFT
-    );
+    similar_asserts::assert_eq!(super::PROCESS_SIGQ_FIRST_OFFSET, 312);
+    similar_asserts::assert_eq!(super::PROCESS_SIGQ_SAVE_OFFSET, 328);
+    similar_asserts::assert_eq!(super::PROCESS_SIGQ_CONT_OFFSET, 344);
     for offset in [
         super::PROCESS_SIGQ_FIRST_OFFSET,
         super::PROCESS_SIGQ_LAST_OFFSET,

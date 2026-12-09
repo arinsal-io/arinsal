@@ -33,6 +33,47 @@ static ETS_MISC_MEM_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ERTS_ETS_RWMTX_SPIN_COUNT: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(-1);
 
+/// `ErtsDbSpinCount` (erl_db.h): the `-zebwt` ETS busy wait level `init_db` turns into
+/// `erts_ets_rwmtx_spin_count`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErtsDbSpinCount {
+    /// `ERTS_DB_SPNCNT_NONE` (`none`).
+    None,
+    /// `ERTS_DB_SPNCNT_VERY_LOW` (`very_short`).
+    VeryLow,
+    /// `ERTS_DB_SPNCNT_LOW` (`short`).
+    Low,
+    /// `ERTS_DB_SPNCNT_NORMAL` (`medium`).
+    Normal,
+    /// `ERTS_DB_SPNCNT_HIGH` (`long`).
+    High,
+    /// `ERTS_DB_SPNCNT_VERY_HIGH` (`very_long`).
+    VeryHigh,
+    /// `ERTS_DB_SPNCNT_EXTREMELY_HIGH` (`extremely_long`).
+    ExtremelyHigh,
+}
+
+// Port of erts/emulator/beam/erl_db.c:447-449 (user_requested_db_max_tabs,
+// erts_ets_realloc_always_moves, erts_ets_always_compress), OTP-29.1.1: set by erl_start
+// (`ERL_MAX_ETS_TABLES`, `-e`, `-r`, `-ec`) before `init_db`.
+pub(crate) static USER_REQUESTED_DB_MAX_TABS: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+pub(crate) static ERTS_ETS_REALLOC_ALWAYS_MOVES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `db_max_tabs`: the ETS table limit `init_db` derives from `user_requested_db_max_tabs`;
+/// sizes `meta_name_tab`.
+// Port of erts/emulator/beam/erl_db.c:420 (db_max_tabs), OTP-29.1.1.
+static DB_MAX_TABS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// `erts_db_get_max_tabs()`: `erlang:system_info(ets_limit)`.
+// Port of erts/emulator/beam/erl_db.c (erts_db_get_max_tabs), OTP-29.1.1.
+pub(crate) fn erts_db_get_max_tabs() -> i32 {
+    DB_MAX_TABS.load(AtomicOrdering::Relaxed)
+}
+
+pub(crate) static ERTS_ETS_ALWAYS_COMPRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn ets_rwmtx_spin_count() -> i32 {
     ERTS_ETS_RWMTX_SPIN_COUNT.load(AtomicOrdering::Relaxed)
 }
@@ -1041,7 +1082,7 @@ impl TableReadGuard<'_> {
             atoms::DATA => {
                 let mut out = Vec::new();
                 self.print_table(common, &mut out, true);
-                crate::natives::sys::erts_print_stdout(&out);
+                crate::erl_printf::erts_print_stdout(&out);
                 Ok(Term::atom(atoms::TRUE))
             }
             // `ERTS_IS_ATOM_STR("fixed", What)` and friends: erts has no `am_*` for the
@@ -2636,9 +2677,6 @@ mod stored_size_tests {
                 uniq: [7; 16],
                 old_uniq: 9,
                 old_index: 2,
-                pid: Term::pid(4, 0).unwrap(),
-                dispatch: Default::default(),
-                dispatch_epoch: Default::default(),
             });
             let key = Term::small(1).unwrap();
             let mut source = VecHeap::new();

@@ -25,6 +25,7 @@ num-traits.workspace = true
 arinsal_zlib_sys.workspace = true
 arinsal_term.workspace = true
 arinsal_args.workspace = true
+arinsal_test_child.workspace = true
 arinsal_arith.workspace = true
 arinsal_maps.workspace = true
 arinsal_bits.workspace = true
@@ -77,6 +78,5 @@ arinsal_etf.workspace = true
 arinsal_pterm.workspace = true
 libc = "0.2"
 similar-asserts = "2"
-arinsal_test_child.workspace = true
 proptest.workspace = true
 socket2 = { version = "0.6.5", features = ["all"] }

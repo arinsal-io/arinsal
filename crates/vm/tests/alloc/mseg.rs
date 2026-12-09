@@ -2,6 +2,7 @@
 
 use arinsal_alloc::mseg::*;
 use arinsal_alloc::raw::page_size;
+use arinsal_test_child::CommandExt;
 use arinsal_vm::nif_test_support::run_on_scheduler;
 use proptest::prelude::*;
 
@@ -24,7 +25,7 @@ fn runtime_defaults_match_erl() {
             "-eval",
             "io:format(\"~p\", [erlang:system_info({allocator,mseg_alloc})]), halt().",
         ])
-        .output()
+        .output_polled()
         .expect("erl must be installed per task environment");
     let output = String::from_utf8_lossy(&output.stdout);
     assert!(output.contains("{amcbf,4194304}"), "{output}");
@@ -271,12 +272,13 @@ fn mseg_test_ops_follow_erl_mseg_c() {
     });
 }
 
-/// Whether `address` lies in a live mapping: `msync` fails with `ENOMEM` on an unmapped page, on
-/// Linux and on macOS (whose `mincore` succeeds there).
+/// Whether `address` lies in a live mapping: `mincore` fails with `ENOMEM` on an unmapped page.
 fn mapped(address: *mut u8) -> bool {
-    // SAFETY: `MS_ASYNC` on one page only schedules a write-back; an unmapped page is reported
-    // as an error, not touched.
-    let result = unsafe { libc::msync(address.cast(), page_size(), libc::MS_ASYNC) };
+    let mut residency = [0u8; 1];
+    // SAFETY: `mincore` only writes the residency byte of the one page it is asked about, and
+    // reports an unmapped page as an error instead of touching it.
+    let result =
+        unsafe { libc::mincore(address.cast(), page_size(), residency.as_mut_ptr().cast()) };
     result == 0
 }
 

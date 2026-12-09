@@ -82,7 +82,7 @@ fn gcd_u64(mut left: u64, mut right: u64) -> u64 {
 
 /// `ArgAtom(atom)`.
 fn atom_arg(atom: Atom) -> ArgVal {
-    ArgVal::Immediate(Term::atom(atom).word())
+    ArgVal::immed(Term::atom(atom).word())
 }
 
 /// `offsetof(ErlSubBits, field)` (erl_bits.h): `thing_word`, `base_flags`, `start`, `end`,
@@ -387,7 +387,7 @@ impl BeamModuleAssembler {
             let spec = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
             self.mov_arg_to_reg(ARG3, ctx)?;
             self.asm.mov_imm(ARG4, flags)?;
-            self.mov_arg_to_reg(ARG6, ArgVal::Word(live))?;
+            self.mov_arg_to_reg(ARG6, ArgVal::word(live))?;
             self.asm.emit_enter_runtime(spec)?;
             self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
             self.asm.load_x_reg_array(ARG2)?;
@@ -432,13 +432,13 @@ impl BeamModuleAssembler {
             // A segment of a fixed size supported by bs_match.
             let commands = [
                 atom_arg(atoms::ENSURE_AT_LEAST),
-                ArgVal::Word(size),
-                ArgVal::Word(1),
+                ArgVal::word(size),
+                ArgVal::word(1),
                 atom_arg(atoms::INTEGER),
                 live,
-                ArgVal::Word(flags),
-                ArgVal::Word(size),
-                ArgVal::Word(1),
+                ArgVal::word(flags),
+                ArgVal::word(size),
+                ArgVal::word(1),
                 dst,
             ];
             self.emit_i_bs_match(fail, ctx, &commands)
@@ -497,11 +497,11 @@ impl BeamModuleAssembler {
         let unit = arg_word(unit)?;
         let commands = [
             atom_arg(atoms::ENSURE_AT_LEAST),
-            ArgVal::Word(0),
-            ArgVal::Word(unit),
+            ArgVal::word(0),
+            ArgVal::word(unit),
             atom_arg(atoms::GET_TAIL),
             live,
-            ArgVal::Word(unit),
+            ArgVal::word(unit),
             dst,
         ];
         self.emit_i_bs_match(fail, ctx, &commands)
@@ -1317,7 +1317,7 @@ impl BeamModuleAssembler {
         ctx: ArgVal,
         list: &[ArgVal],
     ) -> Result<(), AsmError> {
-        self.emit_i_bs_match_test_heap(fail, ctx, ArgVal::Word(0), ArgVal::Word(0), list)
+        self.emit_i_bs_match_test_heap(fail, ctx, ArgVal::word(0), ArgVal::word(0), list)
     }
 
     /// `i_bs_match_test_heap Fail Ctx Need Live {commands}`: the segments of a binary match,
@@ -1951,7 +1951,7 @@ impl BeamModuleAssembler {
             self.asm.mov_imm(ARG6, seg.unit)?;
             // `ArgXRegister(Live)`: the source goes to the first free X register whatever its
             // kind (a literal binary is a valid append source too).
-            let append_source = ArgVal::X(live);
+            let append_source = ArgVal::xreg(live);
             self.mov_arg(append_source, seg.src, ARG1)?;
             self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
             self.asm.load_x_reg_array(ARG2)?;
@@ -2375,7 +2375,7 @@ impl BeamModuleAssembler {
             } else if seg.type_ == atom_arg(atoms::STRING) {
                 // `ArgBytePtr string_ptr(ArgVal(BytePtr, seg.src.as<ArgWord>()))`: the
                 // operand is an offset into the string table, patched by patchStrings.
-                let string_ptr = ArgVal::BytePtr(arg_word(seg.src)?);
+                let string_ptr = ArgVal::byte_ptr(arg_word(seg.src)?);
                 runtime_entered = self.bs_maybe_enter_runtime(runtime_entered)?;
                 debug_assert!(seg.effective_size >= 0);
                 self.asm.mov_imm(ARG3, (seg.effective_size / 8) as u64)?;
@@ -3627,8 +3627,8 @@ zero_large() -> <<0:1024>>.
     fn fixture_reg(operand: &arinsal_beam::Operand) -> ArgVal {
         use arinsal_beam::Operand;
         match operand {
-            Operand::X(reg) => ArgVal::X(*reg),
-            Operand::Y(reg) => ArgVal::Y(*reg),
+            Operand::X(reg) => ArgVal::xreg(*reg),
+            Operand::Y(reg) => ArgVal::yreg(*reg),
             Operand::TypedReg { reg, type_index } => match reg.as_ref() {
                 Operand::X(reg) => ArgVal::typed_x(*reg, *type_index),
                 Operand::Y(reg) => ArgVal::typed_y(*reg, *type_index),
@@ -3644,13 +3644,13 @@ zero_large() -> <<0:1024>>.
     ) -> ArgVal {
         use arinsal_beam::Operand;
         match operand {
-            Operand::Int(value) => ArgVal::Immediate(make_small(*value as u64) as u64),
-            Operand::U(value) => ArgVal::Immediate(make_small(*value) as u64),
+            Operand::Int(value) => ArgVal::immed(make_small(*value as u64) as u64),
+            Operand::U(value) => ArgVal::immed(make_small(*value) as u64),
             Operand::Atom(index) => {
                 let name = beam.atom(*index).expect("bs_create_bin atom index");
                 atom_arg(fixture_atom(name))
             }
-            Operand::Nil => ArgVal::Immediate(Term::NIL.word()),
+            Operand::Nil => ArgVal::immed(Term::NIL.word()),
             other => panic!("unexpected bs_create_bin immediate {other:?}"),
         }
     }
@@ -3670,19 +3670,19 @@ zero_large() -> <<0:1024>>.
             };
             let type_name = beam.atom(type_index).expect("bs_create_bin type atom");
             args.push(atom_arg(fixture_atom(type_name)));
-            args.push(ArgVal::Word(operand_word(&fields[1])));
-            args.push(ArgVal::Word(operand_word(&fields[2])));
+            args.push(ArgVal::word(operand_word(&fields[1])));
+            args.push(ArgVal::word(operand_word(&fields[2])));
             assert!(
                 matches!(fields[3], Operand::Nil),
                 "fixture uses no binary flags"
             );
-            args.push(ArgVal::Word(0));
+            args.push(ArgVal::word(0));
             if type_name == "string" {
                 let Operand::U(offset) = &fields[4] else {
                     panic!("string segment must use a string-table offset")
                 };
                 // erts passes the offset as an `ArgWord` (`seg.src.as<ArgWord>()`).
-                args.push(ArgVal::Word(*offset));
+                args.push(ArgVal::word(*offset));
             } else {
                 args.push(match &fields[4] {
                     Operand::X(_) | Operand::Y(_) | Operand::TypedReg { .. } => {
@@ -3789,11 +3789,11 @@ zero_large() -> <<0:1024>>.
             let operands = &instruction.args;
             assert_eq!(operands.len(), 6, "bs_create_bin generic operand count");
             let fail = match operands[0] {
-                arinsal_beam::Operand::Label(label) => ArgVal::Label(label),
+                arinsal_beam::Operand::Label(label) => ArgVal::label(label),
                 ref operand => panic!("unexpected bs_create_bin fail operand {operand:?}"),
             };
-            let alloc = ArgVal::Word(operand_word(&operands[1]));
-            let live = ArgVal::Word(operand_word(&operands[2]));
+            let alloc = ArgVal::word(operand_word(&operands[1]));
+            let live = ArgVal::word(operand_word(&operands[2]));
             let dst = fixture_reg(&operands[4]);
             let segments = fixture_segments(&beam, &operands[5]);
             if let arinsal_beam::Operand::List(fields) = &operands[5] {
@@ -3972,7 +3972,7 @@ zero_large() -> <<0:1024>>.
         }
     }
 
-    const WARM: ArgVal = ArgVal::X(63);
+    const WARM: ArgVal = ArgVal::xreg(63);
 
     /// A block extracting a bitstring of more than 64 bits whose heap need
     /// `common::bs::extracted_bitstring_size` does not take from erts'
@@ -4142,8 +4142,8 @@ zero_large() -> <<0:1024>>.
                                 let src = m.typed_arg(src, ty);
                                 m.emit_i_bs_start_match3(
                                     src,
-                                    ArgVal::Word(live),
-                                    ArgVal::Label(fail),
+                                    ArgVal::word(live),
+                                    ArgVal::label(fail),
                                     dst,
                                 )
                             }));
@@ -4177,7 +4177,7 @@ zero_large() -> <<0:1024>>.
             && unit != 0
             && (n as u64).is_multiple_of(unit)
         {
-            out.push(ArgVal::Immediate(make_small(n as u64 / unit) as u64));
+            out.push(ArgVal::immed(make_small(n as u64 / unit) as u64));
         }
         out
     }
@@ -4204,9 +4204,9 @@ zero_large() -> <<0:1024>>.
                 out.push(Box::new(move |m| {
                     m.emit_i_bs_match_string(
                         ctx,
-                        ArgVal::Label(fail),
-                        ArgVal::Word(bits),
-                        ArgVal::BytePtr(0),
+                        ArgVal::label(fail),
+                        ArgVal::word(bits),
+                        ArgVal::byte_ptr(0),
                     )
                 }));
             }
@@ -4240,7 +4240,7 @@ zero_large() -> <<0:1024>>.
                 for &dst in slots {
                     for live in lives(block) {
                         out.push(Box::new(move |m| {
-                            m.emit_bs_get_tail(ctx, dst, ArgVal::Word(live))
+                            m.emit_bs_get_tail(ctx, dst, ArgVal::word(live))
                         }));
                     }
                 }
@@ -4259,8 +4259,8 @@ zero_large() -> <<0:1024>>.
                                 m.emit_i_bs_skip_bits2(
                                     ctx,
                                     bits,
-                                    ArgVal::Label(fail),
-                                    ArgVal::Word(unit),
+                                    ArgVal::label(fail),
+                                    ArgVal::word(unit),
                                 )
                             }));
                         }
@@ -4286,10 +4286,10 @@ zero_large() -> <<0:1024>>.
                                         let size = m.typed_arg(size, ty);
                                         m.emit_i_bs_get_binary2(
                                             ctx,
-                                            ArgVal::Label(fail),
-                                            ArgVal::Word(live),
+                                            ArgVal::label(fail),
+                                            ArgVal::word(live),
                                             size,
-                                            ArgVal::Word(unit),
+                                            ArgVal::word(unit),
                                             dst,
                                         )
                                     }));
@@ -4315,10 +4315,10 @@ zero_large() -> <<0:1024>>.
                                             let size = m.typed_arg(size, ty);
                                             m.emit_i_bs_get_bin_and_tail(
                                                 ctx,
-                                                ArgVal::Label(fail),
-                                                ArgVal::Word(live),
+                                                ArgVal::label(fail),
+                                                ArgVal::word(live),
                                                 size,
-                                                ArgVal::Word(unit),
+                                                ArgVal::word(unit),
                                                 dst1,
                                                 dst2,
                                             )
@@ -4345,10 +4345,10 @@ zero_large() -> <<0:1024>>.
                                     let sz = m.typed_arg(sz, ty);
                                     m.emit_i_bs_get_float2(
                                         ctx,
-                                        ArgVal::Label(fail),
-                                        ArgVal::Word(live),
+                                        ArgVal::label(fail),
+                                        ArgVal::word(live),
                                         sz,
-                                        ArgVal::Word(flags),
+                                        ArgVal::word(flags),
                                         dst,
                                     )
                                 }));
@@ -4369,7 +4369,7 @@ zero_large() -> <<0:1024>>.
             for &ctx in slots {
                 for &dst in slots {
                     out.push(Box::new(move |m| {
-                        m.emit_i_bs_get_utf8(ctx, ArgVal::Label(fail), dst)
+                        m.emit_i_bs_get_utf8(ctx, ArgVal::label(fail), dst)
                     }));
                 }
             }
@@ -4380,7 +4380,7 @@ zero_large() -> <<0:1024>>.
             let mut out: Vec<Emit> = Vec::new();
             for &ctx in slots {
                 out.push(Box::new(move |m| {
-                    m.emit_i_bs_skip_utf8(ctx, ArgVal::Label(fail))
+                    m.emit_i_bs_skip_utf8(ctx, ArgVal::label(fail))
                 }));
             }
             out
@@ -4399,7 +4399,7 @@ zero_large() -> <<0:1024>>.
             for &ctx in slots {
                 for &dst in slots {
                     out.push(Box::new(move |m| {
-                        m.emit_i_bs_get_utf16(ctx, ArgVal::Label(fail), ArgVal::Word(flags), dst)
+                        m.emit_i_bs_get_utf16(ctx, ArgVal::label(fail), ArgVal::word(flags), dst)
                     }));
                 }
             }
@@ -4411,7 +4411,7 @@ zero_large() -> <<0:1024>>.
             let mut out: Vec<Emit> = Vec::new();
             for &ctx in slots {
                 out.push(Box::new(move |m| {
-                    m.emit_i_bs_skip_utf16(ctx, ArgVal::Label(fail), ArgVal::Word(flags))
+                    m.emit_i_bs_skip_utf16(ctx, ArgVal::label(fail), ArgVal::word(flags))
                 }));
             }
             out
@@ -4422,7 +4422,7 @@ zero_large() -> <<0:1024>>.
             for &src in slots {
                 for &ms in slots {
                     out.push(Box::new(move |m| {
-                        m.emit_i_bs_validate_unicode_retract(ArgVal::Label(fail), src, ms)
+                        m.emit_i_bs_validate_unicode_retract(ArgVal::label(fail), src, ms)
                     }));
                 }
             }
@@ -4451,7 +4451,7 @@ zero_large() -> <<0:1024>>.
                 if let Some(bits) = fixed
                     && bits % unit == 0
                 {
-                    sizes.push(ArgVal::Immediate(make_small(bits / unit) as u64));
+                    sizes.push(ArgVal::immed(make_small(bits / unit) as u64));
                 }
                 for sz in sizes {
                     for &ctx in slots {
@@ -4462,12 +4462,12 @@ zero_large() -> <<0:1024>>.
                                         out.push(Box::new(move |m| {
                                             let sz = m.typed_arg(sz, ty);
                                             m.emit_bs_get_integer2(
-                                                ArgVal::Label(fail),
+                                                ArgVal::label(fail),
                                                 ctx,
-                                                ArgVal::Word(live),
+                                                ArgVal::word(live),
                                                 sz,
-                                                ArgVal::Word(unit),
-                                                ArgVal::Word(flags),
+                                                ArgVal::word(unit),
+                                                ArgVal::word(flags),
                                                 dst,
                                             )
                                         }));
@@ -4530,10 +4530,9 @@ zero_large() -> <<0:1024>>.
         };
         let num = |s: &str| s.parse::<i64>().ok().map(|v| v as u64);
         // The loader's flattened `{Command, Operands...}` list.
-        let word = ArgVal::Word;
-        let live_arg = |live: Option<u32>| {
-            live.map_or(ArgVal::Immediate(Term::NIL.word()), |l| word(l.into()))
-        };
+        let word = ArgVal::word;
+        let live_arg =
+            |live: Option<u32>| live.map_or(ArgVal::immed(Term::NIL.word()), |l| word(l.into()));
         let mut commands: Vec<Vec<ArgVal>> = Vec::new();
         let mut integers: Vec<usize> = Vec::new();
         let mut live: Option<u32> = None;
@@ -4572,7 +4571,7 @@ zero_large() -> <<0:1024>>.
                         word(0),
                         word(num(size)?),
                         word(1),
-                        store(lines).unwrap_or(ArgVal::X(1023)),
+                        store(lines).unwrap_or(ArgVal::xreg(1023)),
                     ]
                 }
                 ["extract", "binary", size] | ["get", "binary", size] => vec![
@@ -4637,10 +4636,10 @@ zero_large() -> <<0:1024>>.
                     let list = list.clone();
                     out.push(Box::new(move |m| {
                         m.emit_i_bs_match_test_heap(
-                            ArgVal::Label(fail),
+                            ArgVal::label(fail),
                             ctx,
-                            ArgVal::Word(need),
-                            ArgVal::Word(live),
+                            ArgVal::word(need),
+                            ArgVal::word(live),
                             &list,
                         )
                     }));
@@ -4669,40 +4668,40 @@ zero_large() -> <<0:1024>>.
             emit(&mut m).unwrap();
             m.asm.a.bytes(Section::Code).to_vec()
         };
-        let (ctx, dst) = (ArgVal::X(1), ArgVal::Y(2));
+        let (ctx, dst) = (ArgVal::xreg(1), ArgVal::yreg(2));
         assert_eq!(
-            bytes(&|m| m.emit_bs_test_tail2(ArgVal::Label(1), ctx, ArgVal::Word(16))),
+            bytes(&|m| m.emit_bs_test_tail2(ArgVal::label(1), ctx, ArgVal::word(16))),
             bytes(&|m| m.emit_i_bs_match(
-                ArgVal::Label(1),
+                ArgVal::label(1),
                 ctx,
-                &[atom_arg(atoms::ENSURE_EXACTLY), ArgVal::Word(16)]
+                &[atom_arg(atoms::ENSURE_EXACTLY), ArgVal::word(16)]
             ))
         );
         assert_eq!(
             bytes(&|m| m.emit_i_bs_get_binary_all2(
                 ctx,
-                ArgVal::Label(1),
-                ArgVal::Word(3),
-                ArgVal::Word(8),
+                ArgVal::label(1),
+                ArgVal::word(3),
+                ArgVal::word(8),
                 dst
             )),
             bytes(&|m| m.emit_i_bs_match(
-                ArgVal::Label(1),
+                ArgVal::label(1),
                 ctx,
                 &[
                     atom_arg(atoms::ENSURE_AT_LEAST),
-                    ArgVal::Word(0),
-                    ArgVal::Word(8),
+                    ArgVal::word(0),
+                    ArgVal::word(8),
                     atom_arg(atoms::GET_TAIL),
-                    ArgVal::Word(3),
-                    ArgVal::Word(8),
+                    ArgVal::word(3),
+                    ArgVal::word(8),
                     dst,
                 ]
             ))
         );
         // skip_utf16 is get_utf16 without the store.
-        let get = bytes(&|m| m.emit_i_bs_get_utf16(ctx, ArgVal::Label(1), ArgVal::Word(2), dst));
-        let skip = bytes(&|m| m.emit_i_bs_skip_utf16(ctx, ArgVal::Label(1), ArgVal::Word(2)));
+        let get = bytes(&|m| m.emit_i_bs_get_utf16(ctx, ArgVal::label(1), ArgVal::word(2), dst));
+        let skip = bytes(&|m| m.emit_i_bs_skip_utf16(ctx, ArgVal::label(1), ArgVal::word(2)));
         assert!(get.starts_with(&skip) && get.len() > skip.len());
     }
 

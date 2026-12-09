@@ -1,40 +1,28 @@
 //! Layout from erts/emulator/beam/erl_process.h and erl_ptab.h, OTP-29.1.1.
 //! The x86_64 release offsets come from `ptype /o struct process` and
-//! `ptype /o ErtsPTabElementCommon` on the installed beam.smp. Without
-//! `ERLANG_FRAME_POINTERS` (anything but the x86-64 JIT on Linux) there is no
-//! `frame_pointer` and every later field is one word lower.
+//! `ptype /o ErtsPTabElementCommon` on the installed beam.smp.
 
 use super::Process;
-use arinsal_term::{ErtsPTabAlive, NO_FRAME_POINTER_SHIFT, NativeAbi, ProcessHeap};
+use arinsal_term::{ErtsPTabAlive, NativeAbi, ProcessHeap};
 use similar_asserts::assert_eq;
 use std::mem::{align_of, offset_of, size_of};
-
-/// The host offset of a field at x86-64 Linux offset `x86_64_linux`.
-fn host_offset(x86_64_linux: usize) -> usize {
-    if x86_64_linux > 96 {
-        x86_64_linux - NO_FRAME_POINTER_SHIFT
-    } else {
-        x86_64_linux
-    }
-}
 
 #[test]
 fn process_allocation_layout() {
     macro_rules! native_fields {
         ($($otp:literal, $($field:ident).+ => $offset:literal;)*) => {
-            [$(($otp, host_offset($offset), offset_of!(Process, heap.abi.$($field).+))),*]
+            [$(($otp, $offset, offset_of!(Process, heap.abi.$($field).+))),*]
         };
     }
 
     assert_eq!(offset_of!(Process, heap.abi), 0);
-    let otp_size = 768 - NO_FRAME_POINTER_SHIFT;
-    assert_eq!(size_of::<NativeAbi>(), otp_size);
+    assert_eq!(size_of::<NativeAbi>(), 768);
     assert_eq!(align_of::<Process>(), 8);
     assert_eq!(size_of::<ErtsPTabAlive>(), 40);
     assert_eq!(size_of::<Process>(), Process::ALLOCATION_SIZE);
-    assert_eq!(size_of::<Process>(), otp_size);
+    assert_eq!(size_of::<Process>(), 768);
     eprintln!(
-        "sizeof(Process): OTP {otp_size}, Arinsal {} (native prefix {}, heap {})",
+        "sizeof(Process): OTP 768, Arinsal {} (native prefix {}, heap {})",
         size_of::<Process>(),
         size_of::<NativeAbi>(),
         size_of::<ProcessHeap>(),
@@ -51,6 +39,7 @@ fn process_allocation_layout() {
         "common.tracee.first_ref", first_ref => 72;
         "htop", htop => 80;
         "stop", stop => 88;
+        "frame_pointer", frame_pointer => 96;
         "freason", exc.freason => 104;
         "fvalue", exc.fvalue => 112;
         "fcalls", fcalls => 120;
@@ -134,15 +123,7 @@ fn process_allocation_layout() {
         ),
         ("common.u.alive.monitors", 56, Process::MONITORS_OFFSET),
     ];
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    let frame_pointer = [(
-        "frame_pointer",
-        96,
-        offset_of!(Process, heap.abi.frame_pointer),
-    )];
-    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-    let frame_pointer: [(&str, usize, usize); 0] = [];
-    for (field, otp, arinsal) in placed.into_iter().chain(frame_pointer).chain(overlays) {
+    for (field, otp, arinsal) in placed.into_iter().chain(overlays) {
         eprintln!("{field:<36} {otp:>8} {arinsal:>8}");
         assert_eq!(arinsal, otp, "{field}");
     }

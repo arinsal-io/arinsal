@@ -9,6 +9,7 @@ mod api;
 mod raw;
 
 pub(crate) use api::retain_exports;
+pub(crate) use raw::{erts_add_taint, for_each_taint};
 
 use crate::code_ix::erts_active_code_ix;
 use std::collections::HashSet;
@@ -31,9 +32,11 @@ use crate::module::ModuleInstance;
 use crate::{Process, VmError};
 
 /// Initializes the NIF call table.
-// Port of erts/emulator/beam/erl_nif.c (erl_nif_init: nif_call_table_init), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_nif.c (erl_nif_init: nif_call_table_init, static_nifs_init),
+// OTP-29.1.1.
 pub(crate) fn erl_nif_init() {
     raw::nif_call_table_init();
+    static_nifs_init();
 }
 
 /// A NIF library bound to one module instance by `load_nif`.
@@ -191,16 +194,6 @@ pub(super) fn current_nif() -> Option<*const arinsal_nif::ErlNifEnv> {
     (!ptr.is_null()).then_some(ptr.cast())
 }
 
-/// Read the state of the process executing the current NIF, following a dirty shadow's
-/// `next` link to its real process as `enif_is_current_process_alive` does in erts.
-// Port of erts/emulator/beam/erl_nif.c (enif_is_current_process_alive), OTP-29.1.1.
-pub(crate) fn current_process_exiting() -> bool {
-    current_nif().is_some_and(|env| {
-        let c_p = real_process(raw::env_process(env));
-        !c_p.is_null() && crate::raw::dirty_shadow::process_is_exiting(c_p)
-    })
-}
-
 /// The NIF part of `beam_jit_call_nif`: `fp` of library `nif_mod` with the arguments in `reg`.
 /// An exception or a TRAP (`enif_schedule_nif`) returns `THE_NON_VALUE` with `c_p->freason`
 /// set.
@@ -324,10 +317,6 @@ pub(crate) fn erts_nif_wait_calls<'a>(dirty_schedulers: impl Iterator<Item = &'a
     for info in dirty_schedulers {
         wait_dirty_call_blocking_halt(info, event);
     }
-}
-
-fn runtime_initialized() -> bool {
-    crate::erl_init::erts_is_initialized()
 }
 
 fn alloc(error: impl std::fmt::Debug) -> VmError {
@@ -1282,6 +1271,21 @@ static ERTS_STATIC_NIF_TAB: [ErtsStaticNif; 8] = [
     },
 ];
 
+/// Taints the module of every static library that taints, once at boot.
+// Port of erts/emulator/beam/erl_nif.c:5311-5321 (static_nifs_init), OTP-29.1.1. The entry and
+// module atom stay in the `nif_init` data; only the taint is a boot-time effect.
+fn static_nifs_init() {
+    for sne in &ERTS_STATIC_NIF_TAB {
+        if sne.taint {
+            let name = (sne.nif_init)().name().to_string_lossy();
+            let atom = arinsal_term::global_atoms()
+                .intern(&name)
+                .expect("static NIF module name is an atom");
+            erts_add_taint(Term::atom(atom));
+        }
+    }
+}
+
 /// The static library of `module`, if it has one.
 // Port of erts/emulator/beam/erl_nif.c:5324-5331 (is_static_nif_module), OTP-29.1.1.
 fn is_static_nif_module(module: &str) -> Option<&'static ErtsStaticNif> {
@@ -1290,15 +1294,28 @@ fn is_static_nif_module(module: &str) -> Option<&'static ErtsStaticNif> {
         .find(|sne| (sne.nif_init)().name().to_bytes() == module.as_bytes())
 }
 
+// Port of erts/emulator/beam/erl_nif.c:4782-4797 (erts_load_nif: erts_sys_ddll_open,
+// erts_sys_ddll_load_nif_init, `erts_add_taint(mod_atom)`, erts_sys_ddll_call_nif_init),
+// OTP-29.1.1. The taint is added before the library's init runs, so it also sticks when init
+// or a later step fails.
 fn load_dynamic(
     process: *mut Process,
     instances: (&ModuleInstance, Option<&ModuleInstance>),
-    caller: &str,
+    (caller, mod_atom): (&str, Term),
     path: &[u8],
     info: Term,
 ) -> Result<Term, VmError> {
     let file = Path::new(OsStr::from_bytes(path));
-    let image = match arinsal_nif::open_nif(file, caller) {
+    let handle = match arinsal_nif::erts_sys_ddll_open(file) {
+        Ok(handle) => handle,
+        Err(error) => return nif_open_error(process, path, error),
+    };
+    let init_func = match handle.erts_sys_ddll_load_nif_init() {
+        Ok(init_func) => init_func,
+        Err(error) => return nif_open_error(process, path, error),
+    };
+    erts_add_taint(mod_atom);
+    let image = match init_func.erts_sys_ddll_call_nif_init(caller) {
         Ok(image) => image,
         Err(error) => return nif_open_error(process, path, error),
     };
@@ -1369,6 +1386,7 @@ pub(crate) fn erts_load_nif(
     let entry = crate::module::erts_get_module(function_module, ix)
         .ok_or_else(|| VmError::Unsupported("load_nif caller".into()))?;
     let caller = function_module.to_owned();
+    let mod_atom = crate::native_hooks::from_raw(function.module);
     let old = entry.old();
     if old.is_some_and(|old| old.contains_code(pc)) {
         return error_reason(
@@ -1408,18 +1426,27 @@ pub(crate) fn erts_load_nif(
             Ok(image) => image,
             Err(error) => return nif_open_error(process, &bytes, error),
         };
-        let term = load_image(process, (instance, previous), &caller, &bytes, image, info)?;
-        if term == Term::atom(arinsal_term::atoms::OK) && sne.taint {
-            crate::ddll::add_taint(&caller);
-        }
-        return Ok(term);
+        return load_image(process, (instance, previous), &caller, &bytes, image, info);
     }
-    let loaded = load_dynamic(process, (instance, previous), &caller, &bytes, info)?;
-    if loaded != Term::atom(arinsal_term::atoms::OK) {
-        return Ok(loaded);
-    }
-    crate::ddll::add_taint(&caller);
-    Ok(loaded)
+    load_dynamic(
+        process,
+        (instance, previous),
+        (&caller, mod_atom),
+        &bytes,
+        info,
+    )
+}
+
+/// `erts_nif_taints(p)`: `system_info(taints)`, the tainting modules oldest first.
+// Port of erts/emulator/beam/erl_nif.c:4496-4513 (erts_nif_taints), OTP-29.1.1.
+pub(crate) fn erts_nif_taints(p: &mut crate::CP<'_>) -> Term {
+    let mut cnt = 0;
+    for_each_taint(|_| cnt += 1);
+    let mut heap = arinsal_term::HeapReservation::new(p.heap_mut(), cnt * 2);
+    let mut builder = TermBuilder::new(&mut heap);
+    let mut list = Term::NIL;
+    for_each_taint(|module_atom| list = builder.cons(module_atom, list));
+    list
 }
 
 // Port of erts/emulator/beam/erl_nif.c:3933-3986 (enif_monitor_process: erts_monitor_create and
@@ -1517,14 +1544,11 @@ pub(super) fn call_whereis(
 
 // Port of erts/emulator/beam/erl_nif.c:2340 (enif_is_port_alive).
 pub(super) fn port_alive(port: Term) -> bool {
-    runtime_initialized() && port.is_port() && crate::port::is_live(port)
+    port.is_port() && crate::port::is_live(port)
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1097 (enif_port_command).
 pub(super) fn port_command(from: Term, port: Term, data: Term) -> bool {
-    if !runtime_initialized() {
-        return false;
-    }
     let Some(from) = Pid::from_term(from) else {
         return false;
     };

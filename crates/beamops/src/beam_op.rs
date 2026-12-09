@@ -66,6 +66,7 @@ pub const REG_TYPE_SHIFT: u32 = 10;
 /// `BeamOpArg`: an operand with its tag. An atom operand holds its global atom index, as erts
 /// holds the atom term.
 // Port of erts/emulator/beam/beam_file.h:254-258 (BeamOpArg), OTP-29.1.1.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BeamOpArg {
     /// `TAG_xyz`.

@@ -19,6 +19,7 @@ use arinsal_beamasm::beam_asm::{AsmError, FrameLayout, set_erts_frame_layout};
 use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
 use arinsal_beamasm::beam_asm_module::{BeamCodeHeader, BeamModuleAssembler};
 use arinsal_beamasm::common::args::ArgVal;
+use arinsal_beamasm::common::args::Type;
 use arinsal_beamasm::common::types::ArgType;
 use arinsal_beamops::beam_opcodes::{
     op_aligned_label_Lt, op_call_bif_mfa_aaI, op_empty_func_line, op_executable_line_II,
@@ -124,22 +125,22 @@ pub fn beamasm_init(
         beamasm_emit(
             &mut bma,
             usize::from(op_aligned_label_Lt),
-            &[ArgVal::Label(func_label), ArgVal::Word(word)],
+            &[ArgVal::label(func_label), ArgVal::word(word)],
         )?;
         beamasm_emit(
             &mut bma,
             usize::from(op_i_func_info_IaaI),
             &[
-                ArgVal::Word(u64::from(func_label)),
-                ArgVal::Immediate(Term::atom(mod_name).word()),
-                ArgVal::Immediate(Term::atom(name).word()),
-                ArgVal::Word(arity),
+                ArgVal::word(u64::from(func_label)),
+                ArgVal::immed(Term::atom(mod_name).word()),
+                ArgVal::immed(Term::atom(name).word()),
+                ArgVal::word(arity),
             ],
         )?;
         beamasm_emit(
             &mut bma,
             usize::from(op_aligned_label_Lt),
-            &[ArgVal::Label(entry_label), ArgVal::Word(word)],
+            &[ArgVal::label(entry_label), ArgVal::word(word)],
         )?;
         beamasm_emit(&mut bma, usize::from(op), &[])?;
         *entry = entry_label;
@@ -354,7 +355,14 @@ fn load_hdr(stp: &beamops::LoaderState) -> &BeamCodeHeader {
 /// The value of a word or immediate operand (`tmp_op->a[n].val`).
 fn arg_value(arg: ArgVal) -> u64 {
     match arg {
-        ArgVal::Word(value) | ArgVal::Immediate(value) => value,
+        ArgVal {
+            ty: Type::Word,
+            val: value,
+        }
+        | ArgVal {
+            ty: Type::Immediate,
+            val: value,
+        } => value,
         _ => 0,
     }
 }
@@ -404,12 +412,11 @@ fn emit_specific(
     ba: &mut BeamModuleAssembler,
     state: &mut beamops::LoaderState,
     specific: u16,
-    operands: &[BeamOpArg],
     args: &[ArgVal],
 ) -> Result<(), Box<str>> {
     match specific {
         op_i_func_info_IaaI => {
-            state.enter_function(operands)?;
+            state.enter_function(args[2].val, args[3].val)?;
         }
         // The first line instruction of a function, preceding the func_info instruction.
         op_empty_func_line | op_func_line_I => state.set_func_line(),
@@ -417,10 +424,15 @@ fn emit_specific(
             state.mark_nif()?;
         }
         op_call_bif_mfa_aaI => {
-            let module = operands[0].val as u32;
-            let function = operands[1].val as u32;
+            let atom = |arg: ArgVal| {
+                arinsal_term::Term::from_immed_word(arg.val)
+                    .and_then(arinsal_term::Term::as_atom)
+                    .map(|atom| atom.0)
+                    .ok_or_else(|| emit_err("call_bif_mfa atom".into()))
+            };
+            let (module, function) = (atom(args[0])?, atom(args[1])?);
             let arity =
-                u8::try_from(operands[2].val).map_err(|_| emit_err("call_bif_mfa arity".into()))?;
+                u8::try_from(args[2].val).map_err(|_| emit_err("call_bif_mfa arity".into()))?;
             let function =
                 crate::raw::bif_mfa(module, function, u32::from(arity)).map_err(emit_err)?;
             ba.set_call_bif_mfa_function(function);
@@ -491,27 +503,26 @@ fn emit_specific(
 }
 
 /// `beam_load_emit_op(stp, tmp_op)` into `stp->ba`: the specific instruction
-/// `stp->specific_op` with the generic instruction `op` and its `operands`. `args` is the
-/// operand vector `beamasm_emit` converts the operands into, reused across one load.
+/// `stp->specific_op` with the generic instruction `op` and its `operands`, which the
+/// massage rewrites in place into the `ArgVal`s `beamasm_emit` reads.
 // Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
 #[inline]
 pub(crate) fn beam_load_emit_op(
     state: &mut beamops::LoaderState,
     op: u16,
-    operands: &[BeamOpArg],
-    args: &mut Vec<ArgVal>,
+    operands: &mut [BeamOpArg],
 ) -> Result<(), String> {
     let specific = state.specific_op as u16;
     let Some((name, sign)) = beamops::specific_op(specific) else {
         return Err(format!("no specific instruction {specific}"));
     };
-    if let Err(error) = beam_load_massage_op(state, sign, operands, args) {
-        return Err(format_op_error(name, error));
-    }
-    let args = &*args;
-    if let Err(error) = crate::raw::with_ba(state, |ba, state| {
-        emit_specific(ba, state, specific, operands, args)
-    }) {
+    let args = match beam_load_massage_op(state, sign, operands) {
+        Ok(args) => args,
+        Err(error) => return Err(format_op_error(name, error)),
+    };
+    if let Err(error) =
+        crate::raw::with_ba(state, |ba, state| emit_specific(ba, state, specific, args))
+    {
         return Err(format_specific_error(name, op, error));
     }
     Ok(())

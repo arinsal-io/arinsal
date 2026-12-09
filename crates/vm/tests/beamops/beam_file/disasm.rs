@@ -2,6 +2,7 @@
 
 use arinsal_beam::{AllocKind, Instr, Operand};
 use arinsal_beamops::disasm::Disassembly as BeamFile;
+use arinsal_test_child::CommandExt;
 use std::{
     collections::HashMap,
     fs,
@@ -779,7 +780,7 @@ pub(crate) fn check_all() -> Result<(), String> {
         .arg("--batch")
         .arg(&manifest)
         .arg(&dumps)
-        .status()
+        .status_polled()
         .map_err(|e| e.to_string())?;
     if !status.success() {
         return Err(format!(
@@ -815,7 +816,7 @@ pub(crate) fn check_all() -> Result<(), String> {
         .arg(&manifest)
         .arg(&dumps)
         .arg(&renders)
-        .output()
+        .output_polled()
         .map_err(|e| e.to_string())?;
     print!("{}", String::from_utf8_lossy(&output.stdout));
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
@@ -835,12 +836,12 @@ fn runtime_path(program: &str, expression: &str) -> Option<PathBuf> {
     let output = if program == "elixir" {
         std::process::Command::new(program)
             .args(["-e", expression])
-            .output()
+            .output_polled()
             .ok()?
     } else {
         std::process::Command::new(program)
             .args(["-noshell", "-eval", expression])
-            .output()
+            .output_polled()
             .ok()?
     };
     if !output.status.success() {

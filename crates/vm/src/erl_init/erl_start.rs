@@ -1,21 +1,13 @@
-//! `early_init` and `erl_start`: the emulator argument loops and the boot sequence.
-// Port of erts/emulator/beam/erl_init.c (early_init, erl_start, get_arg, has_prefix),
-// OTP-29.1.1.
+//! `erl_start`: the emulator argument loop and the boot sequence.
+// Port of erts/emulator/beam/erl_init.c (erl_start, get_arg, has_prefix), OTP-29.1.1.
 
-use super::c_scan::{ScanPair, atoi, sscanf_d, sscanf_pair, strtol};
+use super::c_scan::{atoi, strtol};
+use super::early_init::early_init;
 use crate::{Vm, VmError};
 use arinsal_alloc::usage::{erts_fprintf_stderr_line, erts_usage};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-/// `ERTS_MAX_NO_OF_SCHEDULERS` (erl_process.h).
-const ERTS_MAX_NO_OF_SCHEDULERS: i32 = 1024;
-/// `ERTS_MAX_NO_OF_DIRTY_CPU_SCHEDULERS` (erl_process.h).
-const ERTS_MAX_NO_OF_DIRTY_CPU_SCHEDULERS: i32 = ERTS_MAX_NO_OF_SCHEDULERS;
-/// `ERTS_MAX_NO_OF_DIRTY_IO_SCHEDULERS` (erl_process.h).
-const ERTS_MAX_NO_OF_DIRTY_IO_SCHEDULERS: i32 = ERTS_MAX_NO_OF_SCHEDULERS;
-/// `ERTS_MIN_NO_OF_ASYNC_THREADS` (erl_async.h).
-const ERTS_MIN_NO_OF_ASYNC_THREADS: i32 = 0;
 /// `ERTS_ASYNC_THREAD_MIN_STACK_SIZE`, `ERTS_ASYNC_THREAD_MAX_STACK_SIZE` (erl_async.h).
 const ERTS_ASYNC_THREAD_MIN_STACK_SIZE: i32 = 16;
 const ERTS_ASYNC_THREAD_MAX_STACK_SIZE: i32 = 8192;
@@ -44,17 +36,17 @@ pub(crate) const ERTS_NODE_TAB_DELAY_GC_INFINITY: i32 = ERTS_NODE_TAB_DELAY_GC_M
 /// `MAX_SMALL` (erl_term.h, 64-bit).
 const MAX_SMALL: i64 = (1 << 59) - 1;
 /// `this_rel_num()`: the OTP major release.
-const THIS_REL: i32 = 29;
+pub(super) const THIS_REL: i32 = 29;
 
 /// `erts_fprintf(stderr, "<text>\n"); erts_usage();`
-fn usage(text: &str) -> ! {
+pub(super) fn usage(text: &str) -> ! {
     erts_fprintf_stderr_line(text);
     erts_usage()
 }
 
 /// `get_arg(rest, next, &i)`: the value glued to the switch, else the next argument.
 // Port of erts/emulator/beam/erl_init.c:494 (get_arg), OTP-29.1.1.
-fn get_arg<'a>(rest: &'a str, argv: &'a [String], i: &mut usize) -> &'a str {
+pub(super) fn get_arg<'a>(rest: &'a str, argv: &'a [String], i: &mut usize) -> &'a str {
     if rest.is_empty() {
         let Some(next) = argv.get(*i + 1) else {
             usage("too few arguments");
@@ -66,290 +58,13 @@ fn get_arg<'a>(rest: &'a str, argv: &'a [String], i: &mut usize) -> &'a str {
 }
 
 /// `argv[i][n]`, 0 past the end.
-fn at(arg: &str, n: usize) -> u8 {
+pub(super) fn at(arg: &str, n: usize) -> u8 {
     arg.as_bytes().get(n).copied().unwrap_or(0)
 }
 
 /// `argv[i] + n`.
-fn from(arg: &str, n: usize) -> &str {
+pub(super) fn from(arg: &str, n: usize) -> &str {
     arg.get(n..).unwrap_or("")
-}
-
-/// `early_init`: the scheduler, thread pool and group counts from the arguments, then the
-/// allocators (`erts_alloc_init` takes the `-M` switches out of `argv`), check_io (takes the
-/// `-IO` switches), the thread topology and `erl_sys_args`/`erl_sys_init`. Returns `ncpu`.
-// Port of erts/emulator/beam/erl_init.c:771 (early_init), OTP-29.1.1.
-pub(crate) fn early_init(
-    argv: &mut Vec<String>,
-    pre: crate::natives::erl_cpu_topology::ErtsPreEarlyCpuTopology,
-    initial_env: &[(String, String)],
-) -> Result<i32, VmError> {
-    crate::utils::erts_save_emu_args(argv);
-    let ncpu = pre.cpus.ncpu;
-    let mut max_decentralized_counter_groups = pre.max_decentralized_counter_groups as i32;
-    let mut max_reader_groups = pre.max_reader_groups as i32;
-    let mut skip_read_topology = false;
-
-    super::IGNORE_BREAK.store(false, Ordering::Relaxed);
-    super::REPLACE_INTR.store(false, Ordering::Relaxed);
-    crate::sys_signals::erts_sys_pre_init();
-
-    let (no_schedulers, no_schedulers_online) = pre.cpus.no_schedulers();
-    let no_schedulers = no_schedulers as i32;
-    let no_schedulers_online = no_schedulers_online as i32;
-    let mut schdlrs = no_schedulers;
-    let mut schdlrs_onln = no_schedulers_online;
-    let mut schdlrs_percentage = 100;
-    let mut schdlrs_onln_percentage = 100;
-    let mut dirty_cpu_scheds = no_schedulers;
-    let mut dirty_cpu_scheds_online = no_schedulers_online;
-    let mut dirty_cpu_scheds_pctg = 100;
-    let mut dirty_cpu_scheds_onln_pctg = 100;
-    let mut dirty_io_scheds = 10;
-
-    // erts_osenv is not initialized yet: erts_sys_explicit_host_getenv.
-    let mut async_max_threads = std::env::var("ERL_THREAD_POOL_SIZE")
-        .map_or(crate::drv::ERTS_DEFAULT_NO_ASYNC_THREADS as i32, |size| {
-            atoi(&size)
-        });
-    if async_max_threads > crate::drv::ERTS_MAX_NO_OF_ASYNC_THREADS as i32 {
-        async_max_threads = crate::drv::ERTS_MAX_NO_OF_ASYNC_THREADS as i32;
-    }
-
-    let mut i = 1;
-    while i < argv.len() {
-        let arg = argv[i].as_str();
-        if arg == "--" {
-            break;
-        }
-        if at(arg, 0) == b'-' {
-            match at(arg, 1) {
-                b'd' => {
-                    let sub_param = from(arg, 2);
-                    if sub_param.starts_with("cg") {
-                        let value = get_arg(from(sub_param, 2), argv, &mut i);
-                        let Some((limit, _)) = sscanf_d(value) else {
-                            usage(&format!("bad decentralized counter groups limit: {value}"));
-                        };
-                        if limit < 0 {
-                            usage(&format!("bad decentralized counter groups limit: {limit}"));
-                        }
-                        max_decentralized_counter_groups = limit;
-                    }
-                }
-                b'r' => {
-                    let sub_param = from(arg, 2);
-                    if sub_param.starts_with('g') {
-                        let value = get_arg(from(sub_param, 1), argv, &mut i);
-                        let Some((limit, _)) = sscanf_d(value) else {
-                            usage(&format!("bad reader groups limit: {value}"));
-                        };
-                        if limit < 0 {
-                            usage(&format!("bad reader groups limit: {limit}"));
-                        }
-                        max_reader_groups = limit;
-                    }
-                }
-                b'A' => {
-                    let value = get_arg(from(arg, 2), argv, &mut i);
-                    async_max_threads = atoi(value);
-                    if async_max_threads < ERTS_MIN_NO_OF_ASYNC_THREADS
-                        || async_max_threads > crate::drv::ERTS_MAX_NO_OF_ASYNC_THREADS as i32
-                    {
-                        usage(&format!("bad number of async threads {value}"));
-                    }
-                }
-                b's' => {
-                    let sub_param = from(arg, 2);
-                    if sub_param.starts_with("srct") || sub_param.starts_with("ct") {
-                        skip_read_topology = true;
-                    }
-                }
-                b'S' => {
-                    if at(arg, 2) == b'P' {
-                        let value = get_arg(from(arg, 3), argv, &mut i);
-                        match sscanf_pair(value) {
-                            Some(ScanPair::Second(ponln)) if ponln >= 0 => {
-                                schdlrs_percentage = 100;
-                                schdlrs_onln_percentage = ponln;
-                            }
-                            Some(ScanPair::First(ptot)) if ptot >= 0 => {
-                                schdlrs_percentage = ptot;
-                                schdlrs_onln_percentage = ptot.min(100);
-                            }
-                            Some(ScanPair::Both(ptot, ponln)) if ptot >= 0 && ponln >= 0 => {
-                                schdlrs_percentage = ptot;
-                                schdlrs_onln_percentage = ponln;
-                            }
-                            _ => usage(&format!("bad schedulers percentage specifier {value}")),
-                        }
-                    } else if at(arg, 2) == b'D' {
-                        let kind = from(arg, 3);
-                        if kind.starts_with("Pcpu") {
-                            let value = get_arg(from(arg, 7), argv, &mut i);
-                            match sscanf_pair(value) {
-                                Some(ScanPair::Second(ponln)) if ponln >= 0 => {
-                                    dirty_cpu_scheds_pctg = 100;
-                                    dirty_cpu_scheds_onln_pctg = ponln;
-                                }
-                                Some(ScanPair::First(ptot)) if ptot >= 0 => {
-                                    dirty_cpu_scheds_pctg = ptot;
-                                    dirty_cpu_scheds_onln_pctg = ptot.min(100);
-                                }
-                                Some(ScanPair::Both(ptot, ponln)) if ptot >= 0 && ponln >= 0 => {
-                                    dirty_cpu_scheds_pctg = ptot;
-                                    dirty_cpu_scheds_onln_pctg = ponln;
-                                }
-                                _ => usage(&format!(
-                                    "bad dirty CPU schedulers percentage specifier {value}"
-                                )),
-                            }
-                        } else if kind.starts_with("cpu") {
-                            let value = get_arg(from(arg, 6), argv, &mut i);
-                            let (tot, onln) = match sscanf_pair(value) {
-                                Some(ScanPair::Second(onln)) => (no_schedulers, onln),
-                                Some(ScanPair::First(tot)) => {
-                                    (tot, tot.min(dirty_cpu_scheds_online))
-                                }
-                                Some(ScanPair::Both(tot, onln)) => (tot, onln),
-                                None => {
-                                    usage(&format!("bad amount of dirty CPU schedulers {value}"))
-                                }
-                            };
-                            dirty_cpu_scheds = if tot > 0 {
-                                tot
-                            } else {
-                                no_schedulers.wrapping_add(tot)
-                            };
-                            dirty_cpu_scheds_online = if onln > 0 {
-                                onln
-                            } else {
-                                no_schedulers_online.wrapping_add(onln)
-                            };
-                            if !(1..=ERTS_MAX_NO_OF_DIRTY_CPU_SCHEDULERS)
-                                .contains(&dirty_cpu_scheds)
-                            {
-                                usage(&format!("bad amount of dirty CPU schedulers {tot}"));
-                            }
-                            if dirty_cpu_scheds_online < 1
-                                || dirty_cpu_scheds < dirty_cpu_scheds_online
-                            {
-                                usage(&format!(
-                                    "bad amount of dirty CPU schedulers online {dirty_cpu_scheds_online} \
-                                     (total amount of dirty CPU schedulers {dirty_cpu_scheds})"
-                                ));
-                            }
-                        } else if kind.starts_with("io") {
-                            let value = get_arg(from(arg, 5), argv, &mut i);
-                            dirty_io_scheds = atoi(value);
-                            if !(1..=ERTS_MAX_NO_OF_DIRTY_IO_SCHEDULERS).contains(&dirty_io_scheds)
-                            {
-                                usage(&format!("bad number of dirty I/O schedulers {value}"));
-                            }
-                        } else {
-                            usage(&format!("bad or missing dirty scheduler specifier: {arg}"));
-                        }
-                    } else {
-                        let value = get_arg(from(arg, 2), argv, &mut i);
-                        let (tot, onln) = match sscanf_pair(value) {
-                            Some(ScanPair::Second(onln)) => (no_schedulers, onln),
-                            Some(ScanPair::First(tot)) => (tot, tot.min(schdlrs_onln)),
-                            Some(ScanPair::Both(tot, onln)) => (tot, onln),
-                            None => usage(&format!("bad amount of schedulers {value}")),
-                        };
-                        schdlrs = if tot > 0 {
-                            tot
-                        } else {
-                            no_schedulers.wrapping_add(tot)
-                        };
-                        schdlrs_onln = if onln > 0 {
-                            onln
-                        } else {
-                            no_schedulers_online.wrapping_add(onln)
-                        };
-                        if !(1..=ERTS_MAX_NO_OF_SCHEDULERS).contains(&schdlrs) {
-                            usage(&format!("bad amount of schedulers {tot}"));
-                        }
-                        if schdlrs_onln < 1 || schdlrs < schdlrs_onln {
-                            usage(&format!(
-                                "bad amount of schedulers online {schdlrs_onln} \
-                                 (total amount of schedulers {schdlrs})"
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-
-    if async_max_threads < 1 {
-        async_max_threads = 1;
-    }
-    // Apply any scheduler percentages.
-    if schdlrs_percentage != 100 || schdlrs_onln_percentage != 100 {
-        schdlrs = schdlrs.wrapping_mul(schdlrs_percentage) / 100;
-        schdlrs_onln = schdlrs_onln.wrapping_mul(schdlrs_onln_percentage) / 100;
-        if schdlrs < 1 {
-            schdlrs = 1;
-        }
-        if ERTS_MAX_NO_OF_SCHEDULERS < schdlrs {
-            usage(&format!(
-                "bad schedulers percentage {schdlrs_percentage} \
-                 (total amount of schedulers {schdlrs})"
-            ));
-        }
-        if schdlrs_onln < 1 {
-            schdlrs_onln = 1;
-        }
-        if schdlrs < schdlrs_onln {
-            usage(&format!(
-                "bad schedulers online percentage {schdlrs_onln_percentage} \
-                 (total amount of schedulers {schdlrs}, online {schdlrs_onln})"
-            ));
-        }
-    }
-    // Apply any dirty scheduler percentages.
-    if dirty_cpu_scheds_pctg != 100 || dirty_cpu_scheds_onln_pctg != 100 {
-        dirty_cpu_scheds = dirty_cpu_scheds.wrapping_mul(dirty_cpu_scheds_pctg) / 100;
-        dirty_cpu_scheds_online =
-            dirty_cpu_scheds_online.wrapping_mul(dirty_cpu_scheds_onln_pctg) / 100;
-    }
-    dirty_cpu_scheds = dirty_cpu_scheds.min(schdlrs).max(1);
-    dirty_cpu_scheds_online = dirty_cpu_scheds_online.min(schdlrs_onln).max(1);
-
-    crate::drv::set_async_threads(async_max_threads as usize);
-    super::NO_SCHEDULERS.store(schdlrs as usize, Ordering::Relaxed);
-    super::NO_SCHEDULERS_ONLINE.store(schdlrs_onln as usize, Ordering::Relaxed);
-    super::NO_DIRTY_CPU_SCHEDULERS.store(dirty_cpu_scheds as usize, Ordering::Relaxed);
-    super::NO_DIRTY_CPU_SCHEDULERS_ONLINE
-        .store(dirty_cpu_scheds_online as usize, Ordering::Relaxed);
-    super::NO_DIRTY_IO_SCHEDULERS.store(dirty_io_scheds as usize, Ordering::Relaxed);
-
-    // erts_alloc_init: handles (and removes) the -M flags.
-    arinsal_alloc::typed::erts_alloc_init(schdlrs as usize, dirty_cpu_scheds as usize, argv)
-        .map_err(|_| VmError::Unsupported("erts_alloc_init: allocators already started".into()))?;
-    // erts_init_check_io: handles (and removes) the -IO and -K flags.
-    crate::drv::check_io::erts_init_check_io(argv);
-    crate::boot::early_init_thread_topology(
-        schdlrs as usize,
-        pre,
-        max_reader_groups.max(0) as usize,
-        max_decentralized_counter_groups.max(0) as usize,
-        skip_read_topology,
-    );
-    // erl_sys_args: init_smp_sig_suspend, then erts_sys_env_init after erts_thr_late_init
-    // (sysenv_rwmtx is an ethread rwmutex).
-    crate::sys_signals::erl_sys_init_smp_sig_suspend();
-    crate::erl_osenv::erts_sys_env_init(initial_env);
-    // erl_sys_init: the boot tty mode, which the break handler restores while its menu runs,
-    // and the reserved crash dump fd.
-    crate::natives::tty::erl_sys_init_tty_mode();
-    crate::sys_signals::erl_sys_init_crashdump_companion_cube();
-    // erts_dist_buf_busy_limit = ERTS_DE_BUSY_LIMIT.
-    crate::dist::ERTS_DIST_BUF_BUSY_LIMIT.store(1024 * 1024, Ordering::Relaxed);
-    Ok(ncpu)
 }
 
 /// `erl_start(argc, argv)`: `early_init`, the emulator argument loop up to `--`, `erl_init`,
@@ -365,30 +80,31 @@ pub fn erl_start(
     root: &Path,
     initial_env: &[(String, String)],
 ) -> Result<Vm, VmError> {
-    let (mut vm, boot_argv) = erl_start_init(argv, pre, initial_env)?;
-    // Port of erts/emulator/sys/unix/sys.c (erts_sys_unix_later_init) and erl_init.c
-    // (init_break_handler): the signal dispatcher and dispositions exist before init runs.
-    crate::sys_signals::install_boot_signals()?;
+    let (mut vm, init, boot_argv) = erl_start_init(argv, pre, initial_env)?;
 
     let erts_ebin = root.join(concat!("lib/erts-", env!("ARINSAL_ERTS_VERSION"), "/ebin"));
     crate::boot::load_preloaded(&erts_ebin)?;
     arinsal_thr_progress::erl_init::erts_set_initialized();
-    let init_pid = crate::boot::erl_first_process_otp_init(&mut vm, &boot_argv)?;
-    super::set_erts_init_process_id(init_pid);
+    let init_pid = crate::boot::erl_first_process_otp_init(&mut vm, &init, &boot_argv)?;
+    arinsal_term::ptab::set_erts_init_process_id(init_pid.into());
     vm.erl_system_processes_otp()?;
     crate::process::erts_start_schedulers()?;
     Ok(vm)
 }
 
 /// The part of `erl_start` up to and including `erl_init`: `early_init`, the argument loop up
-/// to `--` and `erl_init`. Returns the runtime and the init arguments after `--`.
+/// to `--` and `erl_init`. Returns the runtime, the module of the initial function (`-i`,
+/// `init` by default) and the init arguments after `--`.
 // Port of erts/emulator/beam/erl_init.c:1295-2532 (erl_start), OTP-29.1.1.
 pub(crate) fn erl_start_init(
     mut argv: Vec<String>,
     pre: crate::natives::erl_cpu_topology::ErtsPreEarlyCpuTopology,
     initial_env: &[(String, String)],
-) -> Result<(Vm, Vec<String>), VmError> {
+) -> Result<(Vm, String, Vec<String>), VmError> {
+    use crate::db::ErtsDbSpinCount;
     let ncpu = early_init(&mut argv, pre, initial_env)?;
+    // erl_init.c: `static char *init = "init";`, the module of the initial function.
+    let mut init = String::from("init");
     let mut proc_tab_sz = ERTS_DEFAULT_MAX_PROCESSES;
     let mut port_tab_sz = ERTS_DEFAULT_MAX_PORTS;
     let mut port_tab_sz_ignore_files = false;
@@ -398,10 +114,15 @@ pub(crate) fn erl_start_init(
     let mut time_correction = true;
     let mut time_warp_mode = crate::erl_time_sup::ErtsTimeWarpMode::MultiTimeWarp;
     let mut node_tab_delete_delay = ERTS_NODE_TAB_DELAY_GC_DEFAULT;
-    let mut db_spin_count = "medium";
+    let mut db_spin_count = ErtsDbSpinCount::Normal;
     let mut have_break_handler = true;
     let mut debugger_flags = (false, true);
 
+    let user_requested_db_max_tabs = match std::env::var("ERL_MAX_ETS_TABLES") {
+        Ok(value) => atoi(&value),
+        Err(_) => 0,
+    };
+    crate::db::USER_REQUESTED_DB_MAX_TABS.store(user_requested_db_max_tabs, Ordering::Relaxed);
     if let Ok(value) = std::env::var("ERL_FULLSWEEP_AFTER") {
         super::ERTS_MAX_GEN_GCS.store(u32::from(atoi(&value) as u16), Ordering::Relaxed);
     }
@@ -485,8 +206,7 @@ pub(crate) fn erl_start_init(
                     )),
                 }
             }
-            // erts_no_line_info: the loader keeps line information (known gap).
-            b'L' => {}
+            b'L' => arinsal_beamops::ERTS_NO_LINE_INFO.store(true, Ordering::Relaxed),
             b'v' => erts_fprintf_stderr_line("warning: -v (only in debug compiled code)"),
             b'V' => {
                 erts_fprintf_stderr_line(concat!(
@@ -521,19 +241,20 @@ pub(crate) fn erl_start_init(
             }
             b'd' => arinsal_thr_progress::erl_init::erts_set_no_crash_dump(),
             b'e' => {
-                // `-ec` (erts_ets_always_compress) and `-e` (user_requested_db_max_tabs) are
-                // read and not applied (known gap).
-                if from(argi, 2) != "c" {
+                if from(argi, 2) == "c" {
+                    crate::db::ERTS_ETS_ALWAYS_COMPRESS.store(true, Ordering::Relaxed);
+                } else {
+                    // Set maximum number of ets tables.
                     let value = get_arg(from(argi, 2), &argv, &mut i);
-                    if atoi(value) < 0 {
+                    let max_tabs = atoi(value);
+                    crate::db::USER_REQUESTED_DB_MAX_TABS.store(max_tabs, Ordering::Relaxed);
+                    if max_tabs < 0 {
                         usage(&format!("bad maximum number of ets tables {value}"));
                     }
                 }
             }
-            b'i' => {
-                // The module of the initial function: erl_first_process_otp starts `init`.
-                let _ = get_arg(from(argi, 2), &argv, &mut i);
-            }
+            // Define name of module for initial function.
+            b'i' => init = get_arg(from(argi, 2), &argv, &mut i).to_owned(),
             b'J' => erl_start_j(argi, &argv, &mut i),
             b'B' => {
                 let next = argv.get(i + 1).map_or(0, |next| at(next, 0));
@@ -633,9 +354,11 @@ pub(crate) fn erl_start_init(
             b'R' => {
                 let value = get_arg(from(argi, 2), &argv, &mut i);
                 let compat_rel = atoi(value);
+                super::ERTS_COMPAT_REL.store(compat_rel, Ordering::Relaxed);
                 if !(THIS_REL - 2..=THIS_REL).contains(&compat_rel) {
                     usage(&format!("bad compatibility release number {value}"));
                 }
+                // Currently no compat features.
             }
             // Handled in early_init; read past the value.
             b'A' => {
@@ -653,9 +376,11 @@ pub(crate) fn erl_start_init(
             }
             b'r' => {
                 if from(argi, 2).starts_with('g') {
+                    // Already handled.
                     let _ = get_arg(from(argi, 3), &argv, &mut i);
+                } else {
+                    crate::db::ERTS_ETS_REALLOC_ALWAYS_MOVES.store(true, Ordering::Relaxed);
                 }
-                // `-r` (erts_ets_realloc_always_moves) is not applied (known gap).
             }
             b'C' => {
                 use crate::erl_time_sup::ErtsTimeWarpMode;
@@ -727,13 +452,13 @@ pub(crate) fn erl_start_init(
                 } else if sub_param.starts_with("ebwt") {
                     let value = get_arg(from(sub_param, 4), &argv, &mut i);
                     db_spin_count = match value {
-                        "none" => "none",
-                        "very_short" => "very_short",
-                        "short" => "short",
-                        "medium" => "medium",
-                        "long" => "long",
-                        "very_long" => "very_long",
-                        "extremely_long" => "extremely_long",
+                        "none" => ErtsDbSpinCount::None,
+                        "very_short" => ErtsDbSpinCount::VeryLow,
+                        "short" => ErtsDbSpinCount::Low,
+                        "medium" => ErtsDbSpinCount::Normal,
+                        "long" => ErtsDbSpinCount::High,
+                        "very_long" => ErtsDbSpinCount::VeryHigh,
+                        "extremely_long" => ErtsDbSpinCount::ExtremelyHigh,
                         _ => usage(&format!("Invalid ets busy wait threshold: {value}")),
                     };
                 } else if sub_param.starts_with("osrl") {
@@ -764,7 +489,11 @@ pub(crate) fn erl_start_init(
     }
 
     // Restart will not reinstall the break handler.
-    crate::sys_signals::HAVE_BREAK_HANDLER.store(have_break_handler, Ordering::Relaxed);
+    if super::IGNORE_BREAK.load(Ordering::Relaxed) {
+        crate::sys_signals::erts_set_ignore_break();
+    } else if have_break_handler {
+        crate::sys_signals::init_break_handler();
+    }
     if super::REPLACE_INTR.load(Ordering::Relaxed) {
         crate::natives::tty::replace_intr();
     }
@@ -786,7 +515,7 @@ pub(crate) fn erl_start_init(
         node_tab_delete_delay,
         db_spin_count,
     )?;
-    Ok((vm, boot_argv))
+    Ok((vm, init, boot_argv))
 }
 
 /// The `case 'h':` arm of `erl_start`.
@@ -998,9 +727,12 @@ fn erl_start_s(argi: &str, argv: &[String], i: &mut usize) {
             _ => usage(&format!("bad scheduler compact load value '{value}'")),
         }
     } else if sub_param.starts_with("ct") {
-        // erts_init_cpu_topology_string: a user topology is not ported (known gap); early_init
-        // has already skipped reading the detected one.
-        let _ = get_arg(from(sub_param, 2), argv, i);
+        // CPU topology.
+        let value = get_arg(from(sub_param, 2), argv, i);
+        let res = crate::natives::erl_cpu_topology::erts_init_cpu_topology_string(value);
+        if let Err(error) = res {
+            usage(&format!("bad cpu topology '{value}': {}", error.estr()));
+        }
     } else if sub_param.starts_with("ecio") {
         // Eager check io is no longer used.
         let _ = get_arg(from(sub_param, 4), argv, i);

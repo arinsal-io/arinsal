@@ -51,9 +51,6 @@ fn put_lambda(
         uniq,
         old_uniq: lambda.old_uniq as u32,
         old_index: index,
-        pid: arinsal_term::Term::pid(0, 0).expect("initial process pid fits"),
-        dispatch: Default::default(),
-        dispatch_epoch: Default::default(),
     })
 }
 

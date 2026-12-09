@@ -37,16 +37,16 @@ const HTOP: Gpr = Gpr::x(23);
 const BSF_LITTLE: u64 = 2;
 const HEADER_SUB_BITS: u16 = 0x124;
 const HEAP_BITS_HEADER_ZERO: u64 = 0x60;
-const ALL: ArgVal = ArgVal::Immediate(Term::atom(atoms::ALL).word());
-const APPEND: ArgVal = ArgVal::Immediate(Term::atom(atoms::APPEND).word());
-const BINARY: ArgVal = ArgVal::Immediate(Term::atom(atoms::BINARY).word());
-const FLOAT: ArgVal = ArgVal::Immediate(Term::atom(atoms::FLOAT).word());
-const INTEGER: ArgVal = ArgVal::Immediate(Term::atom(atoms::INTEGER).word());
-const PRIVATE_APPEND: ArgVal = ArgVal::Immediate(Term::atom(atoms::PRIVATE_APPEND).word());
-const STRING: ArgVal = ArgVal::Immediate(Term::atom(atoms::STRING).word());
-const UTF8: ArgVal = ArgVal::Immediate(Term::atom(atoms::UTF8).word());
-const UTF16: ArgVal = ArgVal::Immediate(Term::atom(atoms::UTF16).word());
-const UTF32: ArgVal = ArgVal::Immediate(Term::atom(atoms::UTF32).word());
+const ALL: ArgVal = ArgVal::immed(Term::atom(atoms::ALL).word());
+const APPEND: ArgVal = ArgVal::immed(Term::atom(atoms::APPEND).word());
+const BINARY: ArgVal = ArgVal::immed(Term::atom(atoms::BINARY).word());
+const FLOAT: ArgVal = ArgVal::immed(Term::atom(atoms::FLOAT).word());
+const INTEGER: ArgVal = ArgVal::immed(Term::atom(atoms::INTEGER).word());
+const PRIVATE_APPEND: ArgVal = ArgVal::immed(Term::atom(atoms::PRIVATE_APPEND).word());
+const STRING: ArgVal = ArgVal::immed(Term::atom(atoms::STRING).word());
+const UTF8: ArgVal = ArgVal::immed(Term::atom(atoms::UTF8).word());
+const UTF16: ArgVal = ArgVal::immed(Term::atom(atoms::UTF16).word());
+const UTF32: ArgVal = ArgVal::immed(Term::atom(atoms::UTF32).word());
 
 fn gcd_u64(mut lhs: u64, mut rhs: u64) -> u64 {
     while rhs != 0 {
@@ -477,7 +477,7 @@ impl BeamModuleAssembler {
                 e.mov_const(ARG6, seg.unit)
             })?;
             let source = self.source_reg_into(seg.src, TMP1)?;
-            self.store_register(ArgVal::X(live), source)?;
+            self.store_register(ArgVal::xreg(live), source)?;
             self.code.emit(|e| {
                 e.mov_reg(ARG1, C_P)?;
                 load_x_reg_array(e, ARG2)
@@ -496,7 +496,7 @@ impl BeamModuleAssembler {
                 let good = self.code.new_label();
                 self.code.cbnz(ARG1, good)?;
                 if fail == 0 {
-                    self.mov_arg_to_reg(ARG3, ArgVal::X(live))?;
+                    self.mov_arg_to_reg(ARG3, ArgVal::xreg(live))?;
                     self.emit_bsc_error_info(
                         seg,
                         BscReason::Badarg,
@@ -851,7 +851,7 @@ impl BeamModuleAssembler {
                 self.code.emit(|e| load_erl_bits_state(e, ARG1))?;
                 self.mov_arg_to_reg(
                     ARG2,
-                    ArgVal::BytePtr(seg.src.word().expect("string byte index")),
+                    ArgVal::byte_ptr(seg.src.as_word().expect("string byte index")),
                 )?;
                 self.code
                     .emit(|e| e.mov_const(ARG3, seg.effective_size as u64 / 8))?;

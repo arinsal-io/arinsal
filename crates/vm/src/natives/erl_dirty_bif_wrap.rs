@@ -12,12 +12,12 @@ use crate::bif_table::{
     BIF_ERTS_DEBUG_LCNT_CLEAR_0, BIF_ERTS_DEBUG_LCNT_COLLECT_0, BIF_ERTS_DEBUG_LCNT_CONTROL_2, Bif,
     trap_export,
 };
+use crate::natives::bif::display_string_2;
 use crate::natives::bif::erts_reschedule_bif;
 use crate::natives::erl_bif_info::{
     erts_debug_lcnt_clear_0, erts_debug_lcnt_collect_0, erts_debug_lcnt_control_2,
 };
 use crate::natives::erts_debug::{erts_debug_dirty_cpu_2, erts_debug_dirty_io_2};
-use crate::natives::sys::display_string_2;
 
 fn wrap(
     c_p: *mut ProcessHeader,

@@ -16,15 +16,15 @@ pub(crate) fn info(to: &mut impl Write) {
     crate::erl_fun::erts_fun_info(to);
     arinsal_term::erts_node_table_info(to);
     crate::node_tables::erts_dist_table_info(to);
-    crate::natives::sys::erts_allocated_areas_print(to);
-    crate::natives::sys::alloc_info::erts_allocator_info(to);
+    crate::natives::erl_alloc::erts_allocated_areas_print(to);
+    crate::natives::erl_alloc::alloc_info::erts_allocator_info(to);
 }
 
 /// `erts_memory(&to, to_arg, NULL, THE_NON_VALUE)`: the `=memory` section, every kind.
 // Port of erts/emulator/beam/erl_alloc.c (erts_memory, the print_to_p branch), OTP-29.1.1.
 fn erts_memory(to: &mut impl Write) {
     let _ = to.write_all(b"=memory\n");
-    for (name, bytes) in crate::natives::sys::memory_values() {
+    for (name, bytes) in crate::natives::erl_alloc::memory_values() {
         let _ = writeln!(to, "{name}: {bytes}");
     }
 }
@@ -68,7 +68,7 @@ pub(crate) fn loaded(to: &mut impl Write) {
         if code_length(modp.curr()) == 0 && code_length(modp.old()) == 0 {
             continue;
         }
-        let name = crate::natives::sys::printf_t(arinsal_term::Term::atom(modp.module), -1);
+        let name = crate::erl_printf::printf_t(arinsal_term::Term::atom(modp.module), -1);
         if !crash_dumping {
             // "Interactive dump; keep it brief."
             let _ = to.write_all(&name);
@@ -146,7 +146,7 @@ pub(crate) fn erts_print_base64(to: &mut impl Write, src: &[u8]) {
 
 /// `%T` with the default print budget of `erts_print`.
 fn print_t(to: &mut (impl Write + ?Sized), term: arinsal_term::Term) {
-    let _ = to.write_all(&crate::natives::sys::printf_t(term, -1));
+    let _ = to.write_all(&crate::erl_printf::printf_t(term, -1));
 }
 
 /// `port_info(to, to_arg)`: every port of the port table.

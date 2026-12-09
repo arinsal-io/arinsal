@@ -101,8 +101,6 @@ fn binary_copy_reductions_and_slices_match_otp() {
         );
     }
 
-    // `erts_sys_unix_later_init` sets SIGCHLD to SIG_IGN (sys.c:820). After `node()` boots,
-    // `waitpid` of a new child returns ECHILD, so the CLI peer must run first.
     for function in [
         "copy_loop_limit",
         "copy_loop_limit_unaligned",

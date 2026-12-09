@@ -300,7 +300,7 @@ impl Vm {
         let scheduler = crate::erl_process::try_erts_scheduler()?;
         // erl_system_process_otp: `parent = erts_pid2proc(NULL, 0, parent_pid,
         // ERTS_PROC_LOCK_MAIN)`; erl_create_process reads its id and group leader.
-        let parent_id = crate::erl_init::erts_init_process_id();
+        let parent_id = arinsal_term::ptab::erts_init_process_id();
         let parent = {
             let init = scheduler
                 .erts_proc_lookup_ref(Pid::from_term(parent_id).expect("a local pid"))
@@ -388,7 +388,7 @@ impl Vm {
 /// [`erts_init_scheduling`].
 // Port of erts/emulator/beam/erl_init.c:248 (erl_init: init_db,
 // erts_init_bif), OTP-29.1.1.
-pub(crate) fn erl_init_tables(schedulers: usize, db_spin_count: &str) {
+pub(crate) fn erl_init_tables(schedulers: usize, db_spin_count: crate::db::ErtsDbSpinCount) {
     crate::bif_traps::init_bif_c_trap_exports();
     crate::natives::init_trap_exports();
     crate::db::init_db(schedulers, db_spin_count);
@@ -414,9 +414,6 @@ pub(crate) fn erts_init_scheduling(
         dirty_io_schedulers,
         compact_load: ep::ERTS_SCHED_COMPACT_LOAD.load(Ordering::Relaxed),
         utilization_balancing: ep::ERTS_SCHED_BALANCE_UTIL.load(Ordering::Relaxed),
-        busy_wait_thresholds: std::array::from_fn(ep::sched_busy_wait_threshold),
-        wakeup_thresholds: std::array::from_fn(ep::sched_wakeup_other_threshold),
-        legacy_wakeup: ep::SCHED_WAKEUP_OTHER_LEGACY.load(Ordering::Relaxed),
         forced_wakeup_interval: Some(ep::ERTS_RUNQ_SUPERVISION_INTERVAL.load(Ordering::Relaxed))
             .filter(|interval| *interval != 0),
         port_parallelism: Some(crate::port::ERTS_PORT_PARALLELISM.load(Ordering::Relaxed)),

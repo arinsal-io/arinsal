@@ -45,8 +45,6 @@ fn command_path(program: &str, args: &[&str]) -> Option<PathBuf> {
 
 #[test]
 fn otp_and_elixir_corpus_compiles_with_beamasm() {
-    // `erl` and `elixir` run before the node boots: after it, SIGCHLD is ignored and their
-    // output would come back with ECHILD instead of an exit status.
     let roots = [
         std::env::var_os("ARINSAL_OTP_ROOT")
             .map(PathBuf::from)

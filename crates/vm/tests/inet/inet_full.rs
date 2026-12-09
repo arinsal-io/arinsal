@@ -742,8 +742,7 @@ fn tcp_inet_matches_erts() {
         .load("inet_full_diff", &beam)
         .expect("load reference module");
     // `{debug, true}` erts_printf's on later ops and would corrupt the RefErl
-    // port. The one-shot `erl` runs before `node()`: `erts_sys_unix_later_init`
-    // sets SIGCHLD to SIG_IGN, after which waitpid of a new child returns ECHILD.
+    // port, so it runs in a one-shot `erl`.
     let debug_on_expected = debug_on_oneshot_expected(&beam);
     let mut vm = crate::common::node();
     crate::common::load_fresh(&mut vm, &beam);

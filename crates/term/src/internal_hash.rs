@@ -88,6 +88,27 @@ pub fn internal_hash(term: Term) -> u64 {
 pub fn immediate_internal_hash(word: u64) -> u64 {
     mix64(word)
 }
+/// The `switch (primary_tag(term))` / `switch (hdr & _TAG_HEADER_MASK)` of `make_internal_hash`
+/// for a non-immediate term: one header read, no immediate re-classification.
+// Port of erts/emulator/beam/erl_term_hashing.c (make_internal_hash), OTP-29.1.1.
+#[inline(always)]
+fn hash_term_kind(term: Term) -> TermKind {
+    if term.bits() & 3 == 1 {
+        return TermKind::List;
+    }
+    match term.header().unwrap_or(0) & 63 {
+        crate::ARITY => TermKind::Tuple,
+        crate::POS_BIG | crate::NEG_BIG | crate::FLOAT => TermKind::Number,
+        crate::REF | crate::EXTERNAL_REF => TermKind::Ref,
+        crate::FUN => TermKind::Fun,
+        crate::EXTERNAL_PORT => TermKind::Port,
+        crate::EXTERNAL_PID => TermKind::Pid,
+        crate::RECORD => TermKind::Record,
+        crate::MAP => TermKind::Map,
+        crate::HEAP_BITS | crate::SUB_BITS => TermKind::Bitstring,
+        _ => TermKind::Invalid,
+    }
+}
 /// OTP internal hash with an explicit salt. OTP's ordinary internal hash uses zero.
 // Port of make_internal_hash and erts_internal_salted_hash in
 // erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
@@ -124,7 +145,7 @@ pub fn internal_salted_hash(term: Term, salt: u64) -> u64 {
             state.alpha(1);
             state.beta(term.bits());
         } else {
-            match term.classify() {
+            match hash_term_kind(term) {
                 TermKind::List => {
                     let mut value = 0_u64;
                     let mut bytes = 0_u64;

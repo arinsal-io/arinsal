@@ -1,6 +1,7 @@
 //! Port of erts/emulator/beam/jit/x86/instr_arith.cpp, OTP-29.1.1: arithmetic and bitwise
 //! I2-I4 emitters, their shared runtime fragments, and the small-tag test helpers.
 
+use crate::common::args::Type;
 use arinsal_term::{ErtsCodeMfa, Term, atoms};
 use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{self, CondCode, Gp, Mem, qword_ptr};
@@ -79,8 +80,14 @@ fn tagged_small(value: i64) -> i64 {
 
 fn arg_term(module: &BeamModuleAssembler, arg: ArgVal) -> u64 {
     match arg {
-        ArgVal::Immediate(term) => term,
-        ArgVal::Literal(index) => module.beamfile_get_literal(index),
+        ArgVal {
+            ty: Type::Immediate,
+            val: term,
+        } => term,
+        ArgVal {
+            ty: Type::Literal,
+            val: index,
+        } => module.beamfile_get_literal(index as i64),
         _ => 0,
     }
 }
@@ -633,7 +640,7 @@ impl BeamModuleAssembler {
         dst: ArgVal,
     ) -> Result<(), AsmError> {
         let small_result =
-            self.is_diff_small_if_args_are_small(ArgVal::Immediate(SMALL_ZERO as u64), src);
+            self.is_diff_small_if_args_are_small(ArgVal::immed(SMALL_ZERO as u64), src);
         if self.always_small(src) && small_result {
             self.mov_arg_to_reg(ARG2, src)?;
             self.asm.emit(|e| e.mov_ri(RETD, TAG_IMMED1_SMALL))?;
@@ -956,8 +963,8 @@ impl BeamModuleAssembler {
             self.asm.short_jcc(CondCode::NE, next)?;
             self.mov_arg_to_reg(ARG2, lhs)?;
             self.mov_arg_to_reg(ARG3, rhs)?;
-            self.mov_arg_from_reg(ArgVal::X(0), ARG2)?;
-            self.mov_arg_from_reg(ArgVal::X(1), ARG3)?;
+            self.mov_arg_from_reg(ArgVal::xreg(0), ARG2)?;
+            self.mov_arg_from_reg(ArgVal::xreg(1), ARG3)?;
             self.emit_raise_exception_mfa(&DIV2_MFA)?;
         }
         self.asm.bind(next)?;
@@ -1875,7 +1882,7 @@ mod tests {
     }
 
     fn any_arg() -> ArgVal {
-        ArgVal::X(0)
+        ArgVal::xreg(0)
     }
 
     fn number_arg() -> ArgVal {
@@ -1960,9 +1967,9 @@ mod tests {
                         .any(|line| line.starts_with("mov qword ptr [rbx+"))
             })
             .expect("file dump contains a generic small plus block");
-        let lhs = ArgVal::Y(1);
-        let rhs = ArgVal::Immediate(tagged_small(1) as u64);
-        let dst = ArgVal::X(2);
+        let lhs = ArgVal::yreg(1);
+        let rhs = ArgVal::immed(tagged_small(1) as u64);
+        let dst = ArgVal::xreg(2);
         assert!(module_block_matches(&block, None, |assembler| {
             let lhs = assembler.typed_arg(
                 lhs,
@@ -1971,7 +1978,7 @@ mod tests {
                     ..crate::common::types::ArgType::ANY
                 },
             );
-            assembler.emit_i_plus(lhs, rhs, ArgVal::Label(0), dst)
+            assembler.emit_i_plus(lhs, rhs, ArgVal::label(0), dst)
         }));
     }
 
@@ -2000,9 +2007,9 @@ mod tests {
                 union_bits: type_id::NUMBER,
                 ..crate::common::types::ArgType::ANY
             };
-            let lhs = assembler.typed_arg(ArgVal::X(2), ty);
-            let rhs = assembler.typed_arg(ArgVal::X(4), ty);
-            assembler.emit_i_minus(lhs, rhs, ArgVal::Label(1), ArgVal::X(1))
+            let lhs = assembler.typed_arg(ArgVal::xreg(2), ty);
+            let rhs = assembler.typed_arg(ArgVal::xreg(4), ty);
+            assembler.emit_i_minus(lhs, rhs, ArgVal::label(1), ArgVal::xreg(1))
         }));
     }
 
@@ -2022,7 +2029,7 @@ mod tests {
             })
             .expect("counters dump contains a unary minus block");
         assert!(module_block_matches(&block, None, |assembler| {
-            assembler.emit_i_unary_minus(ArgVal::X(2), ArgVal::Label(0), ArgVal::X(0))
+            assembler.emit_i_unary_minus(ArgVal::xreg(2), ArgVal::label(0), ArgVal::xreg(0))
         }));
     }
 
@@ -2045,7 +2052,12 @@ mod tests {
             })
             .expect("rand dump contains a generic band block");
         assert!(module_block_matches(&block, None, |assembler| {
-            assembler.emit_i_band(ArgVal::Y(3), ArgVal::Y(2), ArgVal::Label(0), ArgVal::X(2))
+            assembler.emit_i_band(
+                ArgVal::yreg(3),
+                ArgVal::yreg(2),
+                ArgVal::label(0),
+                ArgVal::xreg(2),
+            )
         }));
     }
 
@@ -2072,9 +2084,9 @@ mod tests {
                 union_bits: type_id::NUMBER,
                 ..crate::common::types::ArgType::ANY
             };
-            let lhs = assembler.typed_arg(ArgVal::X(1), ty);
-            let rhs = assembler.typed_arg(ArgVal::X(2), ty);
-            assembler.emit_i_bor(ArgVal::Label(0), lhs, rhs, ArgVal::X(0))
+            let lhs = assembler.typed_arg(ArgVal::xreg(1), ty);
+            let rhs = assembler.typed_arg(ArgVal::xreg(2), ty);
+            assembler.emit_i_bor(ArgVal::label(0), lhs, rhs, ArgVal::xreg(0))
         }));
     }
 
@@ -2105,9 +2117,9 @@ mod tests {
                 max: Some(100),
                 ..crate::common::types::ArgType::ANY
             };
-            let lhs = assembler.typed_arg(ArgVal::X(1), ty);
-            let rhs = assembler.typed_arg(ArgVal::X(3), ty);
-            assembler.emit_i_bxor(ArgVal::Label(0), lhs, rhs, ArgVal::X(1))
+            let lhs = assembler.typed_arg(ArgVal::xreg(1), ty);
+            let rhs = assembler.typed_arg(ArgVal::xreg(3), ty);
+            assembler.emit_i_bxor(ArgVal::label(0), lhs, rhs, ArgVal::xreg(1))
         }));
     }
 
@@ -2133,13 +2145,13 @@ mod tests {
             |assembler| { assembler.load_cached(RET, crate::x86::beam_asm::get_x_ref(0, 8),) },
             |assembler| {
                 let src = assembler.typed_arg(
-                    ArgVal::X(0),
+                    ArgVal::xreg(0),
                     crate::common::types::ArgType {
                         union_bits: type_id::NUMBER,
                         ..crate::common::types::ArgType::ANY
                     },
                 );
-                assembler.emit_i_bnot(ArgVal::Label(0), src, ArgVal::X(6))
+                assembler.emit_i_bnot(ArgVal::label(0), src, ArgVal::xreg(6))
             }
         ));
     }
@@ -2165,9 +2177,9 @@ mod tests {
                 union_bits: type_id::NUMBER,
                 ..crate::common::types::ArgType::ANY
             };
-            let lhs = assembler.typed_arg(ArgVal::X(0), ty);
-            let rhs = assembler.typed_arg(ArgVal::X(4), ty);
-            assembler.emit_i_bsr(lhs, rhs, ArgVal::Label(0), ArgVal::X(0))
+            let lhs = assembler.typed_arg(ArgVal::xreg(0), ty);
+            let rhs = assembler.typed_arg(ArgVal::xreg(4), ty);
+            assembler.emit_i_bsr(lhs, rhs, ArgVal::label(0), ArgVal::xreg(0))
         }));
     }
 
@@ -2189,10 +2201,10 @@ mod tests {
             .expect("rand dump contains a LZCNT bsl block");
         assert!(module_block_matches(&block, None, |assembler| {
             assembler.emit_i_bsl(
-                ArgVal::Immediate(31),
-                ArgVal::X(6),
-                ArgVal::Label(0),
-                ArgVal::X(6),
+                ArgVal::immed(31),
+                ArgVal::xreg(6),
+                ArgVal::label(0),
+                ArgVal::xreg(6),
             )
         }));
     }
@@ -2215,19 +2227,19 @@ mod tests {
             .expect("inet_parse dump contains a small-factor mul_add block");
         assert!(module_block_matches(&block, None, |assembler| {
             let lhs = assembler.typed_arg(
-                ArgVal::X(1),
+                ArgVal::xreg(1),
                 crate::common::types::ArgType {
                     union_bits: type_id::NUMBER,
                     ..crate::common::types::ArgType::ANY
                 },
             );
             assembler.emit_i_mul_add(
-                ArgVal::Label(0),
+                ArgVal::label(0),
                 lhs,
-                ArgVal::Immediate(tagged_small(10) as u64),
-                ArgVal::X(0),
-                ArgVal::Immediate(SMALL_ZERO as u64),
-                ArgVal::X(0),
+                ArgVal::immed(tagged_small(10) as u64),
+                ArgVal::xreg(0),
+                ArgVal::immed(SMALL_ZERO as u64),
+                ArgVal::xreg(0),
             )
         }));
     }
@@ -2254,11 +2266,11 @@ mod tests {
             .expect("net_kernel dump contains a generic div_rem block");
         assert!(module_block_matches(&block, Some(&DIV_MFA), |assembler| {
             assembler.emit_i_div_rem(
-                ArgVal::X(4),
-                ArgVal::X(0),
-                ArgVal::Label(0),
-                ArgVal::X(6),
-                ArgVal::X(7),
+                ArgVal::xreg(4),
+                ArgVal::xreg(0),
+                ArgVal::label(0),
+                ArgVal::xreg(6),
+                ArgVal::xreg(7),
             )
         }));
     }
@@ -2286,7 +2298,7 @@ mod tests {
             |assembler| assembler.load_cached(ARG1, crate::x86::beam_asm::get_x_ref(0, 8)),
             |assembler| {
                 let lhs = assembler.typed_arg(
-                    ArgVal::X(0),
+                    ArgVal::xreg(0),
                     crate::common::types::ArgType {
                         union_bits: type_id::INTEGER,
                         ..crate::common::types::ArgType::ANY
@@ -2294,10 +2306,10 @@ mod tests {
                 );
                 assembler.emit_i_rem_div(
                     lhs,
-                    ArgVal::Immediate(tagged_small(1_000_000) as u64),
-                    ArgVal::Label(0),
-                    ArgVal::X(2),
-                    ArgVal::X(0),
+                    ArgVal::immed(tagged_small(1_000_000) as u64),
+                    ArgVal::label(0),
+                    ArgVal::xreg(2),
+                    ArgVal::xreg(0),
                 )
             }
         ));
@@ -2321,7 +2333,7 @@ mod tests {
             .expect("queue dump contains an integer division by two");
         assert!(module_block_matches(&block, None, |assembler| {
             let lhs = assembler.typed_arg(
-                ArgVal::X(1),
+                ArgVal::xreg(1),
                 crate::common::types::ArgType {
                     union_bits: type_id::INTEGER,
                     min: Some(0),
@@ -2330,10 +2342,10 @@ mod tests {
                 },
             );
             assembler.emit_i_int_div(
-                ArgVal::Label(0),
+                ArgVal::label(0),
                 lhs,
-                ArgVal::Immediate(tagged_small(2) as u64),
-                ArgVal::X(1),
+                ArgVal::immed(tagged_small(2) as u64),
+                ArgVal::xreg(1),
             )
         }));
     }
@@ -2358,7 +2370,7 @@ mod tests {
             |assembler| assembler.load_cached(RET, crate::x86::beam_asm::get_x_ref(0, 8)),
             |assembler| {
                 let lhs = assembler.typed_arg(
-                    ArgVal::X(0),
+                    ArgVal::xreg(0),
                     crate::common::types::ArgType {
                         union_bits: type_id::INTEGER,
                         min: Some(0),
@@ -2368,9 +2380,9 @@ mod tests {
                 );
                 assembler.emit_i_rem(
                     lhs,
-                    ArgVal::Immediate(tagged_small(2) as u64),
-                    ArgVal::Label(0),
-                    ArgVal::X(0),
+                    ArgVal::immed(tagged_small(2) as u64),
+                    ArgVal::label(0),
+                    ArgVal::xreg(0),
                 )
             }
         ));

@@ -1,5 +1,5 @@
 -module(ets_ops).
--export([run/2, run_ordered/2, run_sequences/2, run_select/1, run_slots/1, run_counters/1, run_big_counters/0, run_big_counter_operands/0, run_element_default/0, run_lookup_element/1, run_count_delete/0, run_count_simple/1, run_continuation_slot/0, run_map_specs/2, run_replace/0, run_match/0, run_hash_traversal/2, run_hash_history/2, run_shrink/0, run_info/1, run_fixed_info/0, run_mutating_chunks/2, run_fixed/0, run_specs/1]).
+-export([run/2, run_ordered/2, run_sequences/2, run_select/1, run_slots/1, run_counters/1, run_big_counters/0, run_big_counter_operands/0, run_element_default/0, run_lookup_element/1, run_count_delete/0, run_count_simple/1, run_continuation_slot/0, run_map_specs/2, run_replace/0, run_keeps_key/0, run_match/0, run_hash_traversal/2, run_hash_history/2, run_shrink/0, run_info/1, run_fixed_info/0, run_mutating_chunks/2, run_fixed/0, run_specs/1]).
 
 run_map_specs(Object, Spec) ->
     ets:match_spec_run([Object], ets:match_spec_compile(Spec)).
@@ -222,6 +222,22 @@ run_replace() ->
     Spec = [{{'$1', '$2'}, [{'>', '$1', 5}], [{{'$1', changed}}]}],
     Count = ets:select_replace(Table, Spec),
     {Count, ets:tab2list(Table)}.
+
+%% db_match_keeps_key (erl_db_util.c): '$_', {const, T}, {T} with the same key or
+%% {element, KeyPos, '$_'}; any other body makes select_replace fail. '$01' is no
+%% match variable (db_is_variable), so it is a bound key.
+run_keeps_key() ->
+    Table = ets:new(ets_keeps_key, [ordered_set]),
+    ets:insert(Table, [{I, old} || I <- lists:seq(1, 4)] ++ [{'$01', old}, {'$1x', old}]),
+    Try = fun(Spec) -> try ets:select_replace(Table, Spec) catch C:E -> {C, E} end end,
+    R = [Try([{{'$1', '$2'}, [{'==', '$1', 1}], ['$_']}]),
+         Try([{{2, '$2'}, [], [{const, {2, const}}]}]),
+         Try([{{'$1', '$2'}, [{'==', '$1', 3}], [{{{element, 1, '$_'}, elem}}]}]),
+         Try([{{'$1', '$2'}, [], [{{x, '$2'}}]}]),
+         Try([{{'$1', '$2'}, [], [{const, {9, c}}]}]),
+         Try([{{'$1', '$2'}, [], [{{'$1', '$2'}}, '$_']}]),
+         Try([{{'$01', '$2'}, [], [{{'$01', zero}}]}])],
+    {R, ets:tab2list(Table), ets:select(Table, [{{'$01', '_'}, [], ['$_']}])}.
 
 run_match() ->
     Table = ets:new(ets_match, [ordered_set]),

@@ -2307,7 +2307,8 @@ mod tests {
         // Each process stays alive until both have cancelled: a process that exits first
         // cancels its own timer (erl_hl_timer.c erts_cancel_proc_timers via erts_do_exit_process),
         // and the peer's cancel_timer then returns false in erts too.
-        let reference = arinsal_difftest::child::timeout()
+        use arinsal_test_child::CommandExt as _;
+        let reference = arinsal_test_child::timeout()
             .args([
                 "60",
                 "erl",
@@ -2317,7 +2318,7 @@ mod tests {
                 "-eval",
                 "Parent=self(), A=spawn_opt(fun() -> receive {peer,B} -> R=erlang:send_after(60000,self(),tick), B!{timer,self(),R}, receive {timer,_,Other} -> C=erlang:cancel_timer(Other), Parent!{done,is_reference(R),is_integer(C)}, receive stop -> ok end end end end,[{scheduler,1}]), B=spawn_opt(fun() -> receive {peer,A} -> R=erlang:send_after(60000,self(),tick), A!{timer,self(),R}, receive {timer,_,Other} -> C=erlang:cancel_timer(Other), Parent!{done,is_reference(R),is_integer(C)}, receive stop -> ok end end end end,[{scheduler,2}]), A!{peer,B}, B!{peer,A}, D1=receive {done,X1,Y1}->{X1,Y1} end, D2=receive {done,X2,Y2}->{X2,Y2} end, A!stop, B!stop, io:format(\"~tp\",[lists:sort([D1,D2])]), halt().",
             ])
-            .output();
+            .output_polled();
         match reference {
             Ok(output) if output.status.success() => {
                 similar_asserts::assert_eq!(

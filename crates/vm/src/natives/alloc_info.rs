@@ -9,13 +9,13 @@
 
 use super::{bld_char_list, sint_words, uint_words};
 use crate::ProcRef;
-use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap_ret};
+use crate::natives::bif::erts_bif_prep_error;
 use arinsal_alloc::ALLOCATOR_NAMES;
 use arinsal_alloc::alloc_util::{
     AllocatorCallCounts, AllocatorClassInfo, AllocatorInfo, CarrierPoolStats, erts_alc_cc_giga_val,
     erts_alc_cc_val,
 };
-use arinsal_term::erl_term::{TagValDef, tag_val_def, tuple_arity, tuple_element};
+use arinsal_term::erl_term::{TagValDef, tag_val_def};
 use arinsal_term::{HeapAlloc, MagicBin, Term, TermBuilder, atoms, global_atoms};
 use std::io::Write;
 use std::sync::atomic::AtomicUsize;
@@ -35,45 +35,22 @@ pub(crate) fn init_trap_exports() {
     crate::bif_traps::init_export_ref(&ALLOC_INFO_EXPORT, "erlang", "alloc_info", 1);
 }
 
-fn alloc_sizes_export() -> &'static arinsal_term::ExportEntry {
+/// `alloc_sizes_trap`: `erlang:alloc_sizes/1`, which `system_info({allocator_sizes, A})` traps to.
+// Port of erts/emulator/beam/erl_bif_info.c (erts_bif_info_init: alloc_sizes_trap), OTP-29.1.1.
+pub(crate) fn alloc_sizes_export() -> &'static arinsal_term::ExportEntry {
     ALLOC_SIZES_EXPORT
         .get()
         .copied()
         .expect("alloc_sizes export initialized by erl_init")
 }
 
-/// Handle allocator and internal memory requests made by preloaded `erlang.erl`.
-// Port of erts/emulator/beam/erl_bif_info.c (info_1_tuple), OTP-29.1.1.
-pub(crate) fn system_info(p: &mut crate::CP<'_>, selector: Term) -> Option<Term> {
-    let operation = global_atoms().text(tuple_element(selector, 0)?.as_atom()?)?;
-    let arity = tuple_arity(selector)?;
-    Some(match (operation, arity) {
-        ("allocator" | "allocator_sizes", 2) => {
-            let export = if operation == "allocator" {
-                ALLOC_INFO_EXPORT
-                    .get()
-                    .expect("alloc_info export initialized by erl_init")
-            } else {
-                alloc_sizes_export()
-            };
-            erts_bif_prep_trap_ret(
-                p,
-                export,
-                &[tuple_element(selector, 1).expect("two-element allocator selector")],
-            )
-        }
-        ("memory_internal" | "allocator" | "allocator_sizes", 3) => erts_request_alloc_info(
-            p,
-            tuple_element(selector, 1).expect("allocator request reference"),
-            tuple_element(selector, 2).expect("allocator request list"),
-            operation != "allocator",
-            operation == "memory_internal",
-        ),
-        ("memory_internal" | "allocator" | "allocator_sizes", _) => {
-            erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG)
-        }
-        _ => return None,
-    })
+/// `alloc_info_trap`: `erlang:alloc_info/1`, which `system_info({allocator, A})` traps to.
+// Port of erts/emulator/beam/erl_bif_info.c (erts_bif_info_init: alloc_info_trap), OTP-29.1.1.
+pub(crate) fn alloc_info_export() -> &'static arinsal_term::ExportEntry {
+    ALLOC_INFO_EXPORT
+        .get()
+        .copied()
+        .expect("alloc_info export initialized by erl_init")
 }
 
 /// Thread-safe storage for an internal reference copied into each reply.
@@ -130,7 +107,7 @@ struct ErtsAllocInfoReq {
 }
 
 // Port of erts/emulator/beam/erl_alloc.c:3362 (erts_request_alloc_info), OTP-29.1.1.
-fn erts_request_alloc_info(
+pub(crate) fn erts_request_alloc_info(
     p: &mut crate::CP<'_>,
     reference: Term,
     allocators: Term,

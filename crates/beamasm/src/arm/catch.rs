@@ -1,6 +1,7 @@
 //! Catch records, exception transfer, and error instructions.
 // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2855-3078, OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_a64::enc::Gpr;
 
 use crate::{
@@ -40,7 +41,11 @@ impl BeamModuleAssembler {
     /// Registers a catch handler and stores its `make_catch` tag in the supplied Y slot.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2855-2862 and beam_jit_common.cpp:507-530, OTP-29.1.1
     pub fn emit_catch(&mut self, y: ArgVal, handler: u32) -> Result<(), ModuleError> {
-        let ArgVal::Y(slot) = y else {
+        let ArgVal {
+            ty: Type::YReg,
+            val: slot,
+        } = y
+        else {
             return Err(ModuleError::InvalidOperand(
                 "catch tag destination must be a Y register",
             ));
@@ -61,7 +66,7 @@ impl BeamModuleAssembler {
         self.code.emit(|e| {
             e.movz(Gpr::w(9), u16::MAX, 0)?;
             e.movk(Gpr::w(9), u16::MAX, 16)?;
-            e.str_uoff(TMP, E, offset)
+            e.str_uoff(TMP, E, offset as u32)
         })?;
         Ok(())
     }
@@ -93,7 +98,11 @@ impl BeamModuleAssembler {
     /// Removes the active catch record and clears its Y slot.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2937-2955, OTP-29.1.1
     pub fn emit_try_end(&mut self, y: ArgVal) -> Result<(), ModuleError> {
-        let ArgVal::Y(slot) = y else {
+        let ArgVal {
+            ty: Type::YReg,
+            val: slot,
+        } = y
+        else {
             return Err(ModuleError::InvalidOperand(
                 "catch tag must be a Y register",
             ));
@@ -106,7 +115,7 @@ impl BeamModuleAssembler {
             e.sub_imm(TMP, TMP, 1, false)?;
             e.str_uoff(TMP, C_P, process::CATCHES as u32)?;
             e.mov_const(TMP, NIL)?;
-            e.str_uoff(TMP, E, offset)
+            e.str_uoff(TMP, E, offset as u32)
         })?;
         Ok(())
     }
@@ -237,7 +246,7 @@ impl BeamModuleAssembler {
     /// Raises `if_clause`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2845-2847, OTP-29.1.1
     pub fn emit_if_end(&mut self) -> Result<(), ModuleError> {
-        self.emit_error(ArgVal::Immediate(NIL), EXC_IF_CLAUSE)
+        self.emit_error(ArgVal::immed(NIL), EXC_IF_CLAUSE)
     }
 
     /// Raises `badrecord` with the supplied value.

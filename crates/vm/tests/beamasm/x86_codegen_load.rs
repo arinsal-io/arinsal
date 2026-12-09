@@ -4,6 +4,7 @@
 //! (`codegen`, `getCode`) and the emitters, byte-compared with erts' own code
 //! (`erl +JDdump true`), OTP-29.1.1.
 
+use arinsal_test_child::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -37,7 +38,7 @@ fn compile() -> Option<Vec<u8>> {
         .arg("-o")
         .arg(&dir)
         .arg(&source)
-        .status()
+        .status_polled()
     {
         Ok(status) => status,
         Err(error) => {
@@ -74,7 +75,7 @@ fn compile_source_with_dependencies_and_flags(
             .args(["+deterministic", "-o"])
             .arg(&dir)
             .arg(dir.join(format!("{dependency}.erl")))
-            .status()
+            .status_polled()
             .ok()?;
         if !status.success() {
             return None;
@@ -88,7 +89,7 @@ fn compile_source_with_dependencies_and_flags(
         .arg("-o")
         .arg(&dir)
         .arg(dir.join(format!("{module}.erl")))
-        .status()
+        .status_polled()
         .ok()?;
     let beam = if status.success() {
         std::fs::read(dir.join(format!("{module}.beam"))).ok()?

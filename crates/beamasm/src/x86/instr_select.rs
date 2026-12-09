@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/jit/x86/instr_select.cpp, OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_term::Term;
 use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{CondCode, Mem};
@@ -53,7 +54,11 @@ impl BeamModuleAssembler {
         for index in 0..count {
             let value = args[index];
             let label = self.resolve_arg_label(args[index + count])?;
-            let ArgVal::Immediate(value) = value else {
+            let ArgVal {
+                ty: Type::Immediate,
+                val: value,
+            } = value
+            else {
                 return Err(AsmError::Operand("tuple arity select value"));
             };
             self.asm.emit(|e| e.cmp_ri(ARG2D, value as i64))?;
@@ -97,12 +102,18 @@ impl BeamModuleAssembler {
         }
 
         let (fail, fail_is_label) = match fail {
-            ArgVal::Label(index) => (
-                self.resolve_beam_label(index)
+            ArgVal {
+                ty: Type::Label,
+                val: index,
+            } => (
+                self.resolve_beam_label(index as u32)
                     .ok_or(AsmError::Operand("binary select fail label"))?,
                 true,
             ),
-            ArgVal::Immediate(value) if value == Term::NIL.word() => (self.asm.new_label(), false),
+            ArgVal {
+                ty: Type::Immediate,
+                val: value,
+            } if value == Term::NIL.word() => (self.asm.new_label(), false),
             _ => return Err(AsmError::Operand("select fail must be label or nil")),
         };
 
@@ -137,11 +148,17 @@ impl BeamModuleAssembler {
         self.asm.emit(|e| e.cmp_ri(RET.r8(), TAG_IMMED1_SMALL))?;
 
         let fail_label = match fail {
-            ArgVal::Label(index) => Some(
-                self.resolve_beam_label(index)
+            ArgVal {
+                ty: Type::Label,
+                val: index,
+            } => Some(
+                self.resolve_beam_label(index as u32)
                     .ok_or(AsmError::Operand("jump table fail label"))?,
             ),
-            ArgVal::Immediate(value) if value == Term::NIL.word() => None,
+            ArgVal {
+                ty: Type::Immediate,
+                val: value,
+            } if value == Term::NIL.word() => None,
             _ => return Err(AsmError::Operand("jump table fail must be label or nil")),
         };
         let fallthrough = fail_label.is_none().then(|| self.asm.new_label());
@@ -230,7 +247,17 @@ impl BeamModuleAssembler {
         value2: ArgVal,
         label: ArgVal,
     ) -> Result<bool, AsmError> {
-        let (ArgVal::Immediate(x), ArgVal::Immediate(y)) = (value1, value2) else {
+        let (
+            ArgVal {
+                ty: Type::Immediate,
+                val: x,
+            },
+            ArgVal {
+                ty: Type::Immediate,
+                val: y,
+            },
+        ) = (value1, value2)
+        else {
             return Ok(false);
         };
         let combined = x | y;
@@ -242,11 +269,11 @@ impl BeamModuleAssembler {
         let target = self.resolve_arg_label(label)?;
         if destructive && fits_i32(diff as i64) {
             self.asm.emit(|e| e.or_ri(ARG2, diff as i64))?;
-            self.cmp_arg_reg(ARG2, ArgVal::Immediate(combined), RET)?;
+            self.cmp_arg_reg(ARG2, ArgVal::immed(combined), RET)?;
         } else {
             self.asm.mov_imm(RET, diff)?;
             self.asm.emit(|e| e.or_rr(RET, ARG2))?;
-            self.cmp_arg_reg(RET, ArgVal::Immediate(combined), ARG1)?;
+            self.cmp_arg_reg(RET, ArgVal::immed(combined), ARG1)?;
         }
         self.asm.jcc(CondCode::E, target)?;
         Ok(true)
@@ -302,20 +329,30 @@ impl BeamModuleAssembler {
     }
 
     fn resolve_arg_label(&self, value: ArgVal) -> Result<Label, AsmError> {
-        let ArgVal::Label(index) = value else {
+        let ArgVal {
+            ty: Type::Label,
+            val: index,
+        } = value
+        else {
             return Err(AsmError::Operand("select destination must be a label"));
         };
-        self.resolve_beam_label(index)
+        self.resolve_beam_label(index as u32)
             .ok_or(AsmError::Operand("unknown select destination label"))
     }
 
     fn resolve_optional_fail(&self, fail: ArgVal) -> Result<Option<Label>, AsmError> {
         match fail {
-            ArgVal::Label(index) => self
-                .resolve_beam_label(index)
+            ArgVal {
+                ty: Type::Label,
+                val: index,
+            } => self
+                .resolve_beam_label(index as u32)
                 .map(Some)
                 .ok_or(AsmError::Operand("select fail label")),
-            ArgVal::Immediate(value) if value == Term::NIL.word() => Ok(None),
+            ArgVal {
+                ty: Type::Immediate,
+                val: value,
+            } if value == Term::NIL.word() => Ok(None),
             _ => Err(AsmError::Operand("select fail must be label or nil")),
         }
     }
@@ -513,7 +550,7 @@ mod tests {
     fn parse_linear(block: &[String]) -> Option<(ArgVal, ArgVal, Vec<ArgVal>)> {
         let source = first_source(block)?;
         let mut pairs = Vec::new();
-        let mut fail = ArgVal::Immediate(Term::NIL.word());
+        let mut fail = ArgVal::immed(Term::NIL.word());
         let mut index = 1;
         while index < block.len() {
             if let Some(cmp) = block[index].strip_prefix("cmp ") {
@@ -524,13 +561,13 @@ mod tests {
                     return None;
                 }
                 let label = target.strip_prefix("label_")?.parse::<u32>().ok()?;
-                pairs.push((ArgVal::Immediate(value), ArgVal::Label(label)));
+                pairs.push((ArgVal::immed(value), ArgVal::label(label)));
                 index += 2;
             } else if let Some((short, code, target)) = parse_branch(&block[index]) {
                 if short || code != "jmp" || index + 1 != block.len() {
                     return None;
                 }
-                fail = ArgVal::Label(target.strip_prefix("label_")?.parse().ok()?);
+                fail = ArgVal::label(target.strip_prefix("label_")?.parse().ok()?);
                 index += 1;
             } else {
                 return None;
@@ -596,14 +633,14 @@ mod tests {
             .filter(|(_, code, target)| *code != "e" && !target.starts_with('L'))
             .find_map(|(_, _, target)| {
                 let label = target.strip_prefix("label_")?.parse::<u32>().ok()?;
-                (!destinations.contains(&label)).then_some(ArgVal::Label(label))
+                (!destinations.contains(&label)).then_some(ArgVal::label(label))
             })
-            .unwrap_or(ArgVal::Immediate(Term::NIL.word()));
+            .unwrap_or(ArgVal::immed(Term::NIL.word()));
 
         let args = pairs
             .iter()
-            .map(|(value, _)| ArgVal::Immediate(*value))
-            .chain(pairs.iter().map(|(_, label)| ArgVal::Label(*label)))
+            .map(|(value, _)| ArgVal::immed(*value))
+            .chain(pairs.iter().map(|(_, label)| ArgVal::label(*label)))
             .collect();
         Some((source, fail, args))
     }
@@ -640,7 +677,7 @@ mod tests {
                 let (_, code, target) = parse_branch(&block[index + 1])?;
                 if code == "e" {
                     let label = target.strip_prefix("label_")?.parse::<u32>().ok()?;
-                    pairs.push((ArgVal::Immediate(value), ArgVal::Label(label)));
+                    pairs.push((ArgVal::immed(value), ArgVal::label(label)));
                 }
             }
             if let Some((_, code, target)) = parse_branch(&block[index])
@@ -719,7 +756,7 @@ mod tests {
                 break;
             }
             if let Some(label) = line.strip_prefix(".dq label_") {
-                args.push(ArgVal::Label(label.parse().ok()?));
+                args.push(ArgVal::label(label.parse().ok()?));
             }
         }
         (args.len() == size).then_some((source, fail, base, size, args, table))
@@ -761,7 +798,7 @@ mod tests {
                     continue;
                 };
                 compared += assert_block_matches_erts(&block, |m| {
-                    m.emit_i_select_val_lins(source, fail, ArgVal::Word(args.len() as u64), &args)
+                    m.emit_i_select_val_lins(source, fail, ArgVal::word(args.len() as u64), &args)
                 });
             }
         }
@@ -786,7 +823,7 @@ mod tests {
                     continue;
                 };
                 compared += assert_block_matches_erts(&block, |m| {
-                    m.emit_i_select_val_bins(source, fail, ArgVal::Word(args.len() as u64), &args)
+                    m.emit_i_select_val_bins(source, fail, ArgVal::word(args.len() as u64), &args)
                 });
             }
         }
@@ -819,8 +856,8 @@ mod tests {
                     let source = m.typed_arg(source.0, source.1);
                     m.emit_i_select_tuple_arity(
                         source,
-                        ArgVal::Label(fail),
-                        ArgVal::Word(args.len() as u64),
+                        ArgVal::label(fail),
+                        ArgVal::word(args.len() as u64),
                         &args,
                     )
                 });
@@ -859,7 +896,10 @@ mod tests {
                 let target_ids: Vec<u32> = args
                     .iter()
                     .map(|arg| match arg {
-                        ArgVal::Label(index) => *index,
+                        ArgVal {
+                            ty: Type::Label,
+                            val: index,
+                        } => *index as u32,
                         _ => unreachable!("table entry must be a label"),
                     })
                     .collect();
@@ -868,9 +908,9 @@ mod tests {
                 assembler
                     .emit_i_jump_on_val(
                         source,
-                        ArgVal::Label(fail),
-                        ArgVal::Word(base),
-                        ArgVal::Word(size as u64),
+                        ArgVal::label(fail),
+                        ArgVal::word(base),
+                        ArgVal::word(size as u64),
                         &args,
                     )
                     .unwrap();

@@ -2487,15 +2487,6 @@ impl MessageHeap {
         }
     }
 
-    /// `bp->off_heap.first` of the first fragment.
-    // Port of erts/emulator/beam/erl_node_tables.c (insert_sys_msg), OTP-29.1.1.
-    pub fn off_heap_first(&self) -> usize {
-        match self {
-            Self::Heap(heap) => heap.fragment.off_heap_first(),
-            Self::Node(fragment) => fragment.off_heap_first(),
-        }
-    }
-
     /// Words of the message data (`erts_msg_attached_data_size`).
     pub fn message_data_size(&self) -> usize {
         match self {

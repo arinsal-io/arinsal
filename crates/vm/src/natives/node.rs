@@ -318,7 +318,7 @@ fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term)
     let Some(name) = node.as_atom() else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    if node != Term::atom(atoms::NONAME) && !crate::dist::erts_is_this_node_alive() {
+    if node != Term::atom(atoms::NONAME) && !node_tables::is_alive() {
         return erts_bif_prep_error(p, EXC_NOTALIVE);
     }
     match enabled.as_atom() {

@@ -6,6 +6,7 @@ use arinsal_term::{
 };
 #[cfg(not(miri))]
 use arinsal_term::{internal_hash, make_hash, phash, phash2_range};
+use arinsal_test_child::CommandExt;
 use similar_asserts::assert_eq;
 #[cfg(not(miri))]
 use std::process::Command;
@@ -238,7 +239,7 @@ fn atoms_concurrent_and_limit() {
 fn erl_values(expr: &str) -> Option<Vec<u32>> {
     let output = Command::new("erl")
         .args(["-noshell", "-eval", expr])
-        .output()
+        .output_polled()
         .ok()?;
     if !output.status.success() {
         return None;
@@ -254,7 +255,7 @@ fn erl_values(expr: &str) -> Option<Vec<u32>> {
 fn erl_values_u64(expr: &str) -> Option<Vec<u64>> {
     let output = Command::new("erl")
         .args(["-noshell", "-eval", expr])
-        .output()
+        .output_polled()
         .ok()?;
     assert!(
         output.status.success(),
@@ -620,9 +621,6 @@ fn fun_layout_copy_and_conversion() {
         uniq: [7; 16],
         old_uniq: 9,
         old_index: 2,
-        pid: Term::pid(4, 0).unwrap(),
-        dispatch: Default::default(),
-        dispatch_epoch: Default::default(),
     });
     let local = builder
         .local_fun(&entry, &[Term::small(42).unwrap()])
@@ -971,7 +969,7 @@ fn differential_local_fun_hashes() {
     };
     let Ok(compiled) = Command::new("erlc")
         .args(["-o", destination, &source])
-        .output()
+        .output_polled()
     else {
         eprintln!("skipping: erlc unavailable");
         return;
@@ -984,7 +982,7 @@ fn differential_local_fun_hashes() {
     let expression = "F=arinsal_term_hash_fixture:make(42),{new_index,I}=erlang:fun_info(F,new_index),{uniq,U}=erlang:fun_info(F,uniq),io:format(\"~w ~w ~w ~w ~w~n\",[I,U,erlang:phash2(F,4294967296),erlang:phash(F,4294967296),erts_debug:flat_size(F)]),halt().";
     let Ok(output) = Command::new("erl")
         .args(["-pa", destination, "-noshell", "-eval", expression])
-        .output()
+        .output_polled()
     else {
         eprintln!("skipping: erl unavailable");
         return;
@@ -1013,9 +1011,6 @@ fn differential_local_fun_hashes() {
         uniq: [0; 16],
         old_index: 0,
         old_uniq: fields[1] as u32,
-        pid: Term::pid(0, 0).unwrap(),
-        dispatch: Default::default(),
-        dispatch_epoch: Default::default(),
     });
     let fun = TermBuilder::new(&mut heap)
         .local_fun(&entry, &[Term::small(42).unwrap()])

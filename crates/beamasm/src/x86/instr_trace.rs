@@ -134,7 +134,7 @@ impl BeamModuleAssembler {
         self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
         self.asm.runtime_call(addr(return_trace as *const ()))?;
         self.asm.emit_leave_runtime(Update::HEAP_ALLOC)?;
-        self.emit_deallocate(ArgVal::Word(u64::from(BEAM_RETURN_TRACE_FRAME_SZ)))?;
+        self.emit_deallocate(ArgVal::word(u64::from(BEAM_RETURN_TRACE_FRAME_SZ)))?;
         self.emit_return_do(true)
     }
 
@@ -159,7 +159,7 @@ impl BeamModuleAssembler {
         self.asm
             .runtime_call(addr(erts_call_trace_return as *const ()))?;
         self.asm.emit_leave_runtime(Update::HEAP_ALLOC)?;
-        self.emit_deallocate(ArgVal::Word(u64::from(BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ)))?;
+        self.emit_deallocate(ArgVal::word(u64::from(BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ)))?;
         self.emit_return_do(true)
     }
 
@@ -180,7 +180,7 @@ impl BeamModuleAssembler {
         self.asm
             .runtime_call(addr(beam_jit_return_to_trace as *const ()))?;
         self.asm.emit_leave_runtime(spec)?;
-        self.emit_deallocate(ArgVal::Word(u64::from(BEAM_RETURN_TO_TRACE_FRAME_SZ)))?;
+        self.emit_deallocate(ArgVal::word(u64::from(BEAM_RETURN_TO_TRACE_FRAME_SZ)))?;
         self.emit_return_do(true)
     }
 

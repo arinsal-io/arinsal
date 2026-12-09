@@ -559,7 +559,7 @@ fn run_program(
                 }
                 // Debugging, not for production: `erts_printf("%T\n", esp[-1])`.
                 dmc::MATCH_DISPLAY => {
-                    crate::natives::sys::display_match_spec(*top_esp!());
+                    crate::erl_printf::erts_printf_term_line(*top_esp!());
                     *top_esp!() = true_term;
                 }
                 dmc::MATCH_SET_RETURN_TRACE => {

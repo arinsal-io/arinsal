@@ -1,6 +1,7 @@
 //! Port of erts/emulator/beam/jit/x86/instr_map.cpp: map instructions and their shared fragments,
 //! OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_x64::enc::{self as enc, CondCode, Mem, byte_ptr, qword_ptr};
 
 use crate::common::args::{ArgVal, Relation, memory_relation};
@@ -393,7 +394,7 @@ impl BeamModuleAssembler {
         self.emit_gc_test(0, args.len() as u64 + MAP_HEADER_FLATMAP_SZ + 1, live)?;
 
         let mut data = Vec::with_capacity(args.len() + MAP_HEADER_FLATMAP_SZ as usize + 1);
-        data.push(ArgVal::Word(MAP_HEADER_FLATMAP));
+        data.push(ArgVal::word(MAP_HEADER_FLATMAP));
         data.push(size);
         data.push(keys);
         data.extend_from_slice(args);
@@ -422,7 +423,10 @@ impl BeamModuleAssembler {
                 }
                 Relation::ReverseConsecutive | Relation::None => {
                     for (dst, value) in [(dst0, first), (dst1, second)] {
-                        if let ArgVal::Word(value) = value
+                        if let ArgVal {
+                            ty: Type::Word,
+                            val: value,
+                        } = value
                             && i32::try_from(value).is_ok()
                         {
                             self.asm.emit(|e| e.mov_mi(dst, value as i64))?;
@@ -437,7 +441,10 @@ impl BeamModuleAssembler {
 
         if i < size {
             let dst = qword_ptr(HTOP, (i * 8) as i32);
-            if let ArgVal::Word(value) = data[i]
+            if let ArgVal {
+                ty: Type::Word,
+                val: value,
+            } = data[i]
                 && i32::try_from(value).is_ok()
             {
                 self.asm.emit(|e| e.mov_mi(dst, value as i64))?;
@@ -509,7 +516,13 @@ impl BeamModuleAssembler {
         let next = self.asm.new_label();
         let mut can_inline = args.len() < 8 * 3;
         for key in args.iter().step_by(3) {
-            can_inline &= matches!(key, ArgVal::Immediate(_));
+            can_inline &= matches!(
+                key,
+                ArgVal {
+                    ty: Type::Immediate,
+                    ..
+                }
+            );
         }
 
         self.mov_arg_to_reg(ARG1, src)?;
@@ -721,11 +734,11 @@ mod tests {
         let mut module = BeamModuleAssembler::with_fragment_addresses(2, addresses);
         module
             .emit_i_new_small_map_lit(
-                ArgVal::X(0),
-                ArgVal::Word(1),
-                ArgVal::Literal(0x1234),
-                ArgVal::Word(1),
-                &[ArgVal::X(1)],
+                ArgVal::xreg(0),
+                ArgVal::word(1),
+                ArgVal::literal(0x1234),
+                ArgVal::word(1),
+                &[ArgVal::xreg(1)],
             )
             .unwrap();
         assert!(!module.asm.a.bytes(Section::Code).is_empty());
@@ -975,10 +988,10 @@ mod tests {
         new_map.asm.emit(|e| e.nop()).unwrap();
         new_map
             .emit_new_map(
-                ArgVal::X(0),
-                ArgVal::Word(0),
-                ArgVal::Word(2),
-                &[ArgVal::Immediate(0x17), ArgVal::Immediate(ok)],
+                ArgVal::xreg(0),
+                ArgVal::word(0),
+                ArgVal::word(2),
+                &[ArgVal::immed(0x17), ArgVal::immed(ok)],
             )
             .unwrap();
         let mut code = new_map.asm.a.bytes(Section::Code)[1..].to_vec();
@@ -1006,11 +1019,11 @@ mod tests {
         }
         small_map
             .emit_i_new_small_map_lit(
-                ArgVal::X(1),
-                ArgVal::Word(2),
-                ArgVal::Literal(i64::MAX),
-                ArgVal::Word(2),
-                &[ArgVal::X(1), ArgVal::Immediate(erl_kernel_errors)],
+                ArgVal::xreg(1),
+                ArgVal::word(2),
+                ArgVal::literal(i64::MAX),
+                ArgVal::word(2),
+                &[ArgVal::xreg(1), ArgVal::immed(erl_kernel_errors)],
             )
             .unwrap();
         let op_end = small_map.asm.a.offset();
@@ -1031,11 +1044,11 @@ mod tests {
         let mut assoc = BeamModuleAssembler::with_fragment_addresses(2, addresses);
         assoc
             .emit_update_map_assoc(
-                ArgVal::Y(3),
-                ArgVal::X(1),
-                ArgVal::Word(2),
-                ArgVal::Word(2),
-                &[ArgVal::Y(0), ArgVal::Y(1)],
+                ArgVal::yreg(3),
+                ArgVal::xreg(1),
+                ArgVal::word(2),
+                ArgVal::word(2),
+                &[ArgVal::yreg(0), ArgVal::yreg(1)],
             )
             .unwrap();
         let assoc_code = assoc.asm.a.bytes(Section::Code).to_vec();
@@ -1061,12 +1074,12 @@ mod tests {
         let mut exact = BeamModuleAssembler::with_fragment_addresses(2, addresses);
         exact
             .emit_update_map_exact(
-                ArgVal::Y(3),
-                ArgVal::Label(0),
-                ArgVal::Y(3),
-                ArgVal::Word(2),
-                ArgVal::Word(2),
-                &[ArgVal::Y(0), ArgVal::X(0)],
+                ArgVal::yreg(3),
+                ArgVal::label(0),
+                ArgVal::yreg(3),
+                ArgVal::word(2),
+                ArgVal::word(2),
+                &[ArgVal::yreg(0), ArgVal::xreg(0)],
             )
             .unwrap();
         let exact_code = exact.asm.a.bytes(Section::Code).to_vec();
@@ -1098,19 +1111,19 @@ mod tests {
         for _ in 0..48 {
             module.asm.emit(|e| e.nop()).unwrap();
         }
-        module.mov_arg_to_reg(ARG1, ArgVal::X(0)).unwrap();
+        module.mov_arg_to_reg(ARG1, ArgVal::xreg(0)).unwrap();
         module
             .emit_i_get_map_elements(
-                ArgVal::Label(1),
-                ArgVal::X(0),
-                ArgVal::Word(6),
+                ArgVal::label(1),
+                ArgVal::xreg(0),
+                ArgVal::word(6),
                 &[
-                    ArgVal::Immediate(parent),
-                    ArgVal::X(SCRATCH_X_REG),
-                    ArgVal::Word(immediate_internal_hash(parent)),
-                    ArgVal::Immediate(reader),
-                    ArgVal::X(SCRATCH_X_REG),
-                    ArgVal::Word(immediate_internal_hash(reader)),
+                    ArgVal::immed(parent),
+                    ArgVal::xreg(SCRATCH_X_REG),
+                    ArgVal::word(immediate_internal_hash(parent)),
+                    ArgVal::immed(reader),
+                    ArgVal::xreg(SCRATCH_X_REG),
+                    ArgVal::word(immediate_internal_hash(reader)),
                 ],
             )
             .unwrap();
@@ -1148,7 +1161,7 @@ mod tests {
             .expect("runtime single-get map example in global module dump");
         let mut module = BeamModuleAssembler::new(2);
         let key = module.typed_arg(
-            ArgVal::X(1),
+            ArgVal::xreg(1),
             ArgType {
                 union_bits: type_id::MAP,
                 min: None,
@@ -1156,11 +1169,11 @@ mod tests {
                 unit: 1,
             },
         );
-        module.mov_arg_to_reg(ARG1, ArgVal::X(0)).unwrap();
+        module.mov_arg_to_reg(ARG1, ArgVal::xreg(0)).unwrap();
         module.mov_arg_to_reg(TMP1, key).unwrap();
         let start = module.asm.a.offset();
         module
-            .emit_i_get_map_element(ArgVal::Label(1), ArgVal::X(0), key, ArgVal::X(1))
+            .emit_i_get_map_element(ArgVal::label(1), ArgVal::xreg(0), key, ArgVal::xreg(1))
             .unwrap();
         let fail = module.resolve_beam_label(1).unwrap();
         module.asm.bind(fail).unwrap();
@@ -1186,15 +1199,15 @@ mod tests {
         let mut addresses = vec![None; GLOBAL_LABELS.len()];
         addresses[GlobalLabels::IGetMapElementHashShared as usize] = Some(0x7000_5000);
         let mut module = BeamModuleAssembler::with_fragment_addresses(2, addresses);
-        module.mov_arg_to_reg(ARG1, ArgVal::X(0)).unwrap();
+        module.mov_arg_to_reg(ARG1, ArgVal::xreg(0)).unwrap();
         let start = module.asm.a.offset();
         module
             .emit_i_get_map_element_hash(
-                ArgVal::Label(1),
-                ArgVal::X(0),
-                ArgVal::Immediate(connection_id),
-                ArgVal::Word(immediate_internal_hash(connection_id)),
-                ArgVal::X(2),
+                ArgVal::label(1),
+                ArgVal::xreg(0),
+                ArgVal::immed(connection_id),
+                ArgVal::word(immediate_internal_hash(connection_id)),
+                ArgVal::xreg(2),
             )
             .unwrap();
         let fail = module.resolve_beam_label(1).unwrap();

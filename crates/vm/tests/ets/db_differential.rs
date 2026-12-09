@@ -460,7 +460,7 @@ fn trace_operations_are_validated_and_run_on_c_p() {
         let mut source = VecHeap::new();
         let term = from_owned(&spec, &mut source).unwrap();
         assert!(MatchProgram::compile(term).is_err(), "ETS accepted {name}");
-        let program = MatchProgram::compile_trace(term, 0)
+        let program = MatchProgram::erts_match_set_compile_trace(term, 0, Term::NIL)
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
         // The opcodes that need no session or stack run against the test process.
         let (expected, expected_flags) = match name {

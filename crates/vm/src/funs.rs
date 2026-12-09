@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests {
     use arinsal_term::Term;
+    use arinsal_test_child::CommandExt as _;
 
     #[test]
     fn make_fun_keeps_arguments_live_under_gc_stress() {
@@ -17,7 +18,7 @@ mod tests {
                 .env(CHILD, "1")
                 .env("ARINSAL_GC_STRESS", "1")
                 .env("ARINSAL_GC_VERIFY", "1")
-                .status()
+                .status_polled()
                 .unwrap();
             assert!(status.success(), "GC stress child failed: {status}");
             return;

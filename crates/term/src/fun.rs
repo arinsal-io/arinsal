@@ -105,12 +105,6 @@ pub struct FunEntry {
     pub old_uniq: u32,
     /// Old index, retained for ETF compatibility.
     pub old_index: u32,
-    /// Original pid carried by ETF; not part of the heap fun identity.
-    pub pid: Term,
-    /// Resolved BEAM dispatch targets for the two code generations.
-    pub dispatch: [AtomicU64; 2],
-    /// Code-table generations paired with `dispatch`.
-    pub dispatch_epoch: [AtomicU64; 2],
 }
 
 impl Clone for FunEntry {
@@ -128,13 +122,6 @@ impl Clone for FunEntry {
             uniq: self.uniq,
             old_uniq: self.old_uniq,
             old_index: self.old_index,
-            pid: self.pid,
-            dispatch: std::array::from_fn(|index| {
-                AtomicU64::new(self.dispatch[index].load(Ordering::Acquire))
-            }),
-            dispatch_epoch: std::array::from_fn(|index| {
-                AtomicU64::new(self.dispatch_epoch[index].load(Ordering::Acquire))
-            }),
         }
     }
 }
@@ -211,36 +198,6 @@ impl FunEntry {
     pub fn fun_code(&self, ix: usize) -> Option<usize> {
         self.is_fun_loaded(ix)
             .then(|| self.dispatch_target.address(ix))
-    }
-
-    /// Publish a resolved module and code target for one OTP code index.
-    pub fn set_dispatch(&self, code_index: usize, module_id: usize, target: usize, epoch: u64) {
-        let Some(slot) = self.dispatch.get(code_index) else {
-            return;
-        };
-        let Some(module_id) = u32::try_from(module_id).ok().filter(|id| *id < (1 << 26)) else {
-            return;
-        };
-        let Some(target) = u32::try_from(target).ok() else {
-            return;
-        };
-        // `+1` reserves zero for an unresolved entry.
-        let Some(packed) = ((u64::from(module_id) << 32) | u64::from(target)).checked_add(1) else {
-            return;
-        };
-        self.dispatch_epoch[code_index].store(epoch, Ordering::Relaxed);
-        slot.store(packed, Ordering::Release);
-    }
-
-    /// Read the resolved module, target and code-table generation.
-    pub fn get_dispatch(&self, code_index: usize) -> Option<(usize, usize, u64)> {
-        let packed = self.dispatch.get(code_index)?.load(Ordering::Acquire);
-        if packed == 0 {
-            return None;
-        }
-        let packed = packed - 1;
-        let epoch = self.dispatch_epoch[code_index].load(Ordering::Relaxed);
-        Some(((packed >> 32) as usize, packed as u32 as usize, epoch))
     }
 }
 

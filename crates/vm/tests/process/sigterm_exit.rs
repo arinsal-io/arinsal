@@ -3,11 +3,12 @@
 //! Port of erts/emulator/sys/unix/sys.c (signal_notify_requested) and
 //! lib/kernel/src/erl_signal_handler.erl, OTP-29.1.1.
 
+use arinsal_difftest::child::ReapedChild;
 use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn shim_dir() -> arinsal_difftest::ScratchDir {
@@ -23,7 +24,7 @@ fn shim_dir() -> arinsal_difftest::ScratchDir {
 }
 
 /// A node left behind by a failed assertion would block in its receive forever.
-struct KillOnDrop(Child);
+struct KillOnDrop(ReapedChild);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
@@ -53,7 +54,7 @@ fn run(shim: Option<&std::path::Path>, expression: &str) -> (Option<i32>, f64) {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_reaped()
             .expect("start node"),
     );
     let stdout = child.0.stdout.take().unwrap();

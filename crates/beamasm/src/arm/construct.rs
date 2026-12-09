@@ -1,6 +1,7 @@
 //! Inline list, tuple, and heap allocation emitters.
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_a64::enc::{Cond, Gpr, VecReg};
 
 use super::beam_asm::SUPER_TMP;
@@ -70,13 +71,35 @@ impl BeamModuleAssembler {
         let dst = self.pair_destination(dst, SCRATCH[2])?;
         let fits = dealloc > 0 && dealloc < 256;
         let mut regs = None;
-        if fits && let (ArgVal::Y(0), false) = (head, matches!(tail, ArgVal::Y(_))) {
+        if fits
+            && let (
+                ArgVal {
+                    ty: Type::YReg,
+                    val: 0,
+                },
+                false,
+            ) = (
+                head.untyped(),
+                matches!(tail, ArgVal { ty: Type::YReg, .. }),
+            )
+        {
             self.code
                 .emit(|e| e.ldr_post(SCRATCH[0], E, dealloc as i16))?;
             let tail_reg = self.source_reg_into(tail, SCRATCH[1])?;
             regs = Some((SCRATCH[0], tail_reg));
             dealloc = 0;
-        } else if fits && let (false, ArgVal::Y(0)) = (matches!(head, ArgVal::Y(_)), tail) {
+        } else if fits
+            && let (
+                false,
+                ArgVal {
+                    ty: Type::YReg,
+                    val: 0,
+                },
+            ) = (
+                matches!(head, ArgVal { ty: Type::YReg, .. }),
+                tail.untyped(),
+            )
+        {
             self.code
                 .emit(|e| e.ldr_post(SCRATCH[1], E, dealloc as i16))?;
             let head_reg = self.source_reg_into(head, SCRATCH[0])?;
@@ -125,7 +148,7 @@ impl BeamModuleAssembler {
         let arity = u64::try_from(elements.len())
             .map_err(|_| ModuleError::InvalidOperand("tuple arity overflow"))?;
         // The header word, then the elements: `data` of the C version without the copy.
-        let header = ArgVal::Immediate(arity << 6);
+        let header = ArgVal::immed(arity << 6);
         let data = |index: usize| {
             if index == 0 {
                 header
@@ -141,7 +164,12 @@ impl BeamModuleAssembler {
                 self.check_pending_stubs()?;
             }
             let (first, second) = (data(index), data(index + 1));
-            let is_register = |arg: ArgVal| matches!(arg, ArgVal::X(_) | ArgVal::Y(_));
+            let is_register = |arg: ArgVal| {
+                matches!(
+                    arg,
+                    ArgVal { ty: Type::XReg, .. } | ArgVal { ty: Type::YReg, .. }
+                )
+            };
             let (left, right) = if !is_register(first) && first == second {
                 if value != Some(first) {
                     value = Some(first);
@@ -540,9 +568,18 @@ impl BeamModuleAssembler {
         // Immediate values cannot retain aliases into another tuple, so OTP
         // may update those tuples directly. Register and stack values need the
         // high-water check because they may point into the heap.
-        let all_safe = updates
-            .iter()
-            .all(|(_, value)| matches!(value, ArgVal::Immediate(_) | ArgVal::Literal(_)));
+        let all_safe = updates.iter().all(|(_, value)| {
+            matches!(
+                value,
+                ArgVal {
+                    ty: Type::Immediate,
+                    ..
+                } | ArgVal {
+                    ty: Type::Literal,
+                    ..
+                }
+            )
+        });
         if !all_safe && !updates.is_empty() {
             let update = self.code.new_label();
             let copy = self.code.new_label();
@@ -715,7 +752,10 @@ impl BeamModuleAssembler {
 
     fn destination_reg(&self, dst: ArgVal) -> Result<Gpr, ModuleError> {
         match dst {
-            ArgVal::X(i) if i < 6 => Ok(XREGS[i as usize]),
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i < 6 => Ok(XREGS[i as usize]),
             _ => Ok(SCRATCH[5]),
         }
     }

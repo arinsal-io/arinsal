@@ -52,13 +52,8 @@ pub(crate) const ALC_NO_FIXED_SIZES: usize = ALC_N_MAX_A_FIXED_SIZE - ALC_N_MIN_
 // subsystems that own the types. A type defined in a crate above this one is checked against its
 // constant at compile time where it is defined.
 
-/// `sizeof(Process)`; checked in `crates/vm/src/erl_process/mod.rs`. One word less without
-/// `ERLANG_FRAME_POINTERS` (anything but the x86-64 JIT on Linux), which drops `frame_pointer`.
-pub const PROC_SIZE: usize = if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-    768
-} else {
-    760
-};
+/// `sizeof(Process)`; checked in `crates/vm/src/erl_process/mod.rs`.
+pub const PROC_SIZE: usize = 768;
 
 /// `sizeof(ErtsRecvMarkerBlock)`; checked in `crates/term/src/erl_proc_sig_queue.rs`.
 pub const RECV_MARK_BLK_SIZE: usize = 520;
@@ -254,6 +249,8 @@ impl ErtsAlcType {
     pub const RECORD: Self = Self::named("RECORD");
     /// Native record indexes (`ERTS_ALC_T_RECORD_TABLE`).
     pub const RECORD_TABLE: Self = Self::named("RECORD_TABLE");
+    /// The NIF and driver taint list (`ERTS_ALC_T_TAINT`).
+    pub const TAINT: Self = Self::named("TAINT");
     /// Per-index module address ranges (`ERTS_ALC_T_MODULE_REFS`).
     pub const MODULE_REFS: Self = Self::named("MODULE_REFS");
     /// The crash dump's preallocated literal area array (`ERTS_ALC_T_CRASH_DUMP`).
@@ -1963,7 +1960,17 @@ pub struct AlreadyConfigured;
 ///
 /// `schedulers` is the configured `+S` total and `dirty_instances` the `+Mdai` count, which is
 /// also taken as the dirty CPU scheduler count.
+///
+/// For code that runs without `early_init` (tests of the allocators and their users), this
+/// first runs the `early_init` steps `erts_alloc_init` relies on, in erl_init.c's order:
+/// `erts_thr_progress_pre_init`, then the aux-work timeout storage of
+/// `erts_early_init_scheduling` sized `no_schedulers + 1 + dirty_cpu_scheds`.
 pub fn configure(schedulers: usize, dirty_instances: usize) -> Result<(), AlreadyConfigured> {
+    // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
+    arinsal_thr_progress::erts_thr_progress_pre_init();
+    arinsal_erts_process::aux_work_tmo::aux_work_timeout_early_init(
+        schedulers.max(1) + 1 + dirty_instances,
+    );
     let dai = dirty_instances.to_string();
     erts_alloc_init(
         schedulers,
@@ -1991,11 +1998,6 @@ pub fn erts_alloc_init(
         dirty_instances: init.dirty_alloc_insts,
     };
     CONFIG.set(config).map_err(|_| AlreadyConfigured)?;
-    // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
-    arinsal_thr_progress::erts_thr_progress_pre_init();
-    arinsal_erts_process::aux_work_tmo::erts_early_init_scheduling(
-        config.schedulers + 1 + dirty_cpu_schedulers,
-    );
     // erts_alloc_init has installed `erts_no_schedulers` and
     // `erts_no_dirty_alloc_instances` before `set_au_allocator` starts instances.
     // Publish both counts first so each allocator marks only normal scheduler instances as

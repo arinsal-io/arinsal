@@ -4,6 +4,7 @@
 use arinsal_arith::printf_term::erts_printf_t;
 use arinsal_etf::decode;
 use arinsal_term::{VecHeap, from_owned, global_atoms};
+use arinsal_test_child::CommandExt;
 use std::process::Command;
 
 fn unhex(hex: &str) -> Vec<u8> {
@@ -174,7 +175,7 @@ fn printer_matches_erts_term_to_string() {
     );
     let output = match Command::new("erl")
         .args(["-noshell", "-eval", &script])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(_) => {

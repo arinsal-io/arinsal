@@ -3,6 +3,7 @@
 
 #[cfg(target_arch = "x86_64")]
 use arinsal_beamasm::beam_asm_module::BeamModuleAssembler;
+use arinsal_beamasm::common::args::ArgVal;
 #[cfg(target_arch = "aarch64")]
 use arinsal_beamasm::module::BeamModuleAssembler;
 
@@ -45,12 +46,33 @@ pub(crate) fn with_ba<R>(
 // Port of erts/emulator/beam/beam_load.c:648-650 (load_code), OTP-29.1.1.
 pub(crate) fn with_genop<R>(
     stp: &mut arinsal_beamops::LoaderState,
-    f: impl FnOnce(u16, &[arinsal_beamops::BeamOpArg], &mut arinsal_beamops::LoaderState) -> R,
+    f: impl FnOnce(u16, &mut [arinsal_beamops::BeamOpArg], &mut arinsal_beamops::LoaderState) -> R,
 ) -> R {
     // SAFETY: the callers' `f` is the JIT's `beam_load_emit_op`, which emits into `stp->ba`
     // and records lines, labels and functions in `stp`; it never reads, frees or rewrites a
     // generic instruction (no `LoadCode` method, `select_specific` or `beamopallocator_dtor`).
     unsafe { stp.with_genop(f) }
+}
+
+/// The operand loop of `beam_load_emit_op`: `massage(i, curr)` gives the `ArgVal` operand `i`
+/// becomes, written over it in place (`curr->type = ...; curr->val = ...`); on success the
+/// operands are read back as the `Span<const ArgVal>` `beamasm_emit` hands the emitters.
+// Port of erts/emulator/beam/jit/asm_load.c:375-620 (beam_load_emit_op, the operand loop)
+// and beam_asm.hpp (`Span<const ArgVal>` over `op->a`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn massage_in_place<E>(
+    operands: &mut [arinsal_beamops::BeamOpArg],
+    mut massage: impl FnMut(usize, arinsal_beamops::BeamOpArg) -> Result<ArgVal, E>,
+) -> Result<&[ArgVal], E> {
+    for (i, curr) in operands.iter_mut().enumerate() {
+        let arg = massage(i, *curr)?;
+        curr.ty = arg.ty as u8;
+        curr.val = arg.val;
+    }
+    // SAFETY: `ArgVal` has `BeamOpArg`'s layout (asserted next to its definition), and every
+    // operand's `ty` was just written from an `ArgVal::Type` discriminant, so each element is
+    // a valid `ArgVal`. The view borrows `operands` for its lifetime.
+    Ok(unsafe { std::slice::from_raw_parts(operands.as_ptr().cast::<ArgVal>(), operands.len()) })
 }
 
 /// `beamasm_delete_assembler(stp->ba); stp->ba = NULL`.

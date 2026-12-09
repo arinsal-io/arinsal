@@ -8,6 +8,7 @@
 //! OTP-29.1.1.
 
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -75,7 +76,7 @@ fn run_cli(dir: &std::path::Path) -> String {
         .args(["-eval", "io:format(\"~p~n\", [sol_stale_x:run()]), halt()."])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_reaped()
         .expect("spawn arinsal");
     let started = Instant::now();
     while child.try_wait().expect("wait arinsal").is_none() {

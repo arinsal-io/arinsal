@@ -1,39 +1,61 @@
 //! Port of erts/emulator/beam/jit/beam_jit_args.hpp (`ArgVal` and its operand kinds),
 //! OTP-29.1.1.
 
-/// Typed operand accepted by the first BeamAsm emitter slice.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ArgVal {
-    /// X register (erts `ArgXRegister`), as erts' `val`: the register number in the low bits
-    /// ([`REG_MASK`]) and the operand's index into the module's type table above them
-    /// (`ArgRegister::typeIndex`). Whether it lives in a machine register is the target
-    /// assembler's choice (`isRegisterBacked` on arm64; none on x86-64), not the operand's.
-    X(u32),
-    /// Erlang stack Y value, numbered from the current stack pointer; packed with its type
-    /// index as [`ArgVal::X`].
-    Y(u32),
-    /// A tagged immediate term (erts `ArgImmed`: NIL, an atom, a small integer or an arity
-    /// value).
-    Immediate(u64),
-    /// An untagged machine word (erts `ArgWord`, `TAG_u`): the `t`/`I`/`W`/`A`/`P`/`b`
-    /// operands of the loader and the untagged elements of variable argument lists.
-    Word(u64),
-    /// A literal index in the module's static or dynamic literal table.
-    Literal(i64),
-    /// A module label number.
-    Label(u32),
-    /// An export table index (external call emission is currently unported).
-    Export(u32),
-    /// A float register (erts `ArgFRegister`, `l`), as the loader massages it: the register
-    /// number times `sizeof(FloatDef)`.
-    FReg(u32),
-    /// A byte offset into the module's string table (erts `ArgBytePtr`, `M`).
-    BytePtr(u64),
-    /// An exception handler label (erts `ArgCatch`, `H`).
-    Catch(u32),
-    /// A lambda table index (erts `ArgLambda`, `F`).
-    FunEntry(u32),
+use arinsal_beamops::{BeamOpArg, TAG_F, TAG_L, TAG_Q, TAG_U, TAG_X, TAG_Y};
+
+/// `ArgVal::Type`: the operand kinds `beam_load_emit_op` leaves in `BeamOpArg::type`. The
+/// loader's primitive tags keep their `TAG_*` codes; the kinds it adds use the letters erts
+/// gives them.
+// Port of erts/emulator/beam/jit/beam_jit_args.hpp:27-40 (ArgVal::Type), OTP-29.1.1.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Type {
+    /// `TAG_u`: an untagged machine word (`ArgWord`): the `t`/`I`/`W`/`A`/`P`/`b` operands
+    /// and the untagged elements of variable argument lists.
+    Word = TAG_U,
+    /// `TAG_x`: an X register, `val = reg | type_index << 10` (`ArgXRegister`). Whether it
+    /// lives in a machine register is the target assembler's choice.
+    XReg = TAG_X,
+    /// `TAG_y`: an Erlang stack Y slot, packed with its type index as `XReg`.
+    YReg = TAG_Y,
+    /// `TAG_l`: a float register, the register number times `sizeof(FloatDef)`.
+    FReg = TAG_L,
+    /// `TAG_f`: a module label number.
+    Label = TAG_F,
+    /// `TAG_q`: an index into the module's literal table.
+    Literal = TAG_Q,
+    /// `'M'`: a byte offset into the module's string table.
+    BytePtr = b'M',
+    /// `'H'`: an exception handler label.
+    Catch = b'H',
+    /// `'E'`: an import table index.
+    Export = b'E',
+    /// `'F'`: a lambda table index.
+    FunEntry = b'F',
+    /// `'I'`: a tagged immediate term (NIL, an atom, a small integer or an arity value).
+    Immediate = b'I',
 }
+
+/// `ArgVal`: a `BeamOpArg` whose `type` is one of [`Type`]. It has `BeamOpArg`'s layout, so
+/// `beam_load_emit_op` massages the generic instruction's operands in place and the
+/// emitters read them as `&[ArgVal]`, as erts reads `op->a` as `Span<const ArgVal>`.
+// Port of erts/emulator/beam/jit/beam_jit_args.hpp:26-157 (struct ArgVal : BeamOpArg),
+// OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ArgVal {
+    /// `type`.
+    pub ty: Type,
+    /// `val`.
+    pub val: u64,
+}
+
+const _: () = {
+    assert!(size_of::<ArgVal>() == size_of::<BeamOpArg>());
+    assert!(align_of::<ArgVal>() == align_of::<BeamOpArg>());
+    assert!(std::mem::offset_of!(ArgVal, ty) == std::mem::offset_of!(BeamOpArg, ty));
+    assert!(std::mem::offset_of!(ArgVal, val) == std::mem::offset_of!(BeamOpArg, val));
+};
 
 /// `MAX_REG`: the number of X registers.
 // Port of erts/emulator/beam/erl_vm.h:55 (MAX_REG), OTP-29.1.1.
@@ -59,23 +81,112 @@ const NIL: u64 = 0x3b;
 
 // Port of erts/emulator/beam/jit/beam_jit_args.hpp:26-420 (ArgVal and the typed views
 // ArgRegister, ArgXRegister, ArgYRegister, ArgSmall, ArgWord, ArgLabel, ...), OTP-29.1.1.
-// erts' typed views are `ArgVal`s asserted to be of one kind; their `get()` is the accessor
-// of that kind here.
+// The typed views' constructors are the `ArgVal` constructors of their kind; their `get()`
+// is the `as_*` accessor of that kind.
 impl ArgVal {
+    /// `ArgVal(t, value)`.
+    #[inline(always)]
+    pub const fn new(ty: Type, val: u64) -> ArgVal {
+        ArgVal { ty, val }
+    }
+
+    /// `ArgXRegister(reg)`: `val` is the register number, with any type index above it.
+    #[inline(always)]
+    pub const fn xreg(val: u32) -> ArgVal {
+        ArgVal::new(Type::XReg, val as u64)
+    }
+
+    /// `ArgYRegister(reg)`.
+    #[inline(always)]
+    pub const fn yreg(val: u32) -> ArgVal {
+        ArgVal::new(Type::YReg, val as u64)
+    }
+
+    /// `ArgFRegister`: `val` is the register number times `sizeof(FloatDef)`.
+    #[inline(always)]
+    pub const fn freg(val: u32) -> ArgVal {
+        ArgVal::new(Type::FReg, val as u64)
+    }
+
+    /// `ArgImmed(term)`.
+    #[inline(always)]
+    pub const fn immed(term: u64) -> ArgVal {
+        ArgVal::new(Type::Immediate, term)
+    }
+
+    /// `ArgWord(word)`.
+    #[inline(always)]
+    pub const fn word(word: u64) -> ArgVal {
+        ArgVal::new(Type::Word, word)
+    }
+
+    /// `ArgLiteral(index)`: `index` is the `Sint` of `beamfile_add_literal`, negative for a
+    /// literal the load adds, kept in `val` as a `UWord`.
+    #[inline(always)]
+    pub const fn literal(index: i64) -> ArgVal {
+        ArgVal::new(Type::Literal, index as u64)
+    }
+
+    /// `ArgLabel(label)`.
+    #[inline(always)]
+    pub const fn label(label: u32) -> ArgVal {
+        ArgVal::new(Type::Label, label as u64)
+    }
+
+    /// `ArgExport(index)`.
+    #[inline(always)]
+    pub const fn export(index: u32) -> ArgVal {
+        ArgVal::new(Type::Export, index as u64)
+    }
+
+    /// `ArgBytePtr(offset)`.
+    #[inline(always)]
+    pub const fn byte_ptr(offset: u64) -> ArgVal {
+        ArgVal::new(Type::BytePtr, offset)
+    }
+
+    /// `ArgCatch(label)`.
+    #[inline(always)]
+    pub const fn catch(label: u32) -> ArgVal {
+        ArgVal::new(Type::Catch, label as u64)
+    }
+
+    /// `ArgLambda(index)`.
+    #[inline(always)]
+    pub const fn fun_entry(index: u32) -> ArgVal {
+        ArgVal::new(Type::FunEntry, index as u64)
+    }
+
     /// An X register operand carrying the type index `type_index` (the loader's
     /// `TAG_x` with `val = reg | type_index << 10`).
     pub const fn typed_x(reg: u32, type_index: u32) -> ArgVal {
-        ArgVal::X(reg | (type_index << TYPE_INDEX_SHIFT))
+        ArgVal::xreg(reg | (type_index << TYPE_INDEX_SHIFT))
     }
 
     /// A Y register operand carrying the type index `type_index`.
     pub const fn typed_y(reg: u32, type_index: u32) -> ArgVal {
-        ArgVal::Y(reg | (type_index << TYPE_INDEX_SHIFT))
+        ArgVal::yreg(reg | (type_index << TYPE_INDEX_SHIFT))
+    }
+
+    /// `getType`.
+    #[inline(always)]
+    pub const fn get_type(self) -> Type {
+        self.ty
     }
 
     /// `isAtom`.
     pub const fn is_atom(self) -> bool {
-        matches!(self, ArgVal::Immediate(w) if w & TAG_IMMED2_MASK == TAG_IMMED2_ATOM)
+        self.is_immed() && self.val & TAG_IMMED2_MASK == TAG_IMMED2_ATOM
+    }
+
+    /// `isBytePtr`.
+    pub const fn is_byte_ptr(self) -> bool {
+        matches!(self.ty, Type::BytePtr)
+    }
+
+    /// `isCatch`.
+    pub const fn is_catch(self) -> bool {
+        matches!(self.ty, Type::Catch)
     }
 
     /// `isConstant`.
@@ -83,29 +194,39 @@ impl ArgVal {
         self.is_immed() || self.is_literal()
     }
 
+    /// `isExport`.
+    pub const fn is_export(self) -> bool {
+        matches!(self.ty, Type::Export)
+    }
+
     /// `isImmed`.
     pub const fn is_immed(self) -> bool {
-        matches!(self, ArgVal::Immediate(_))
+        matches!(self.ty, Type::Immediate)
     }
 
     /// `isLabel`.
     pub const fn is_label(self) -> bool {
-        matches!(self, ArgVal::Label(_))
+        matches!(self.ty, Type::Label)
+    }
+
+    /// `isLambda`.
+    pub const fn is_lambda(self) -> bool {
+        matches!(self.ty, Type::FunEntry)
     }
 
     /// `isLiteral`.
     pub const fn is_literal(self) -> bool {
-        matches!(self, ArgVal::Literal(_))
+        matches!(self.ty, Type::Literal)
     }
 
     /// `isNil`.
     pub const fn is_nil(self) -> bool {
-        matches!(self, ArgVal::Immediate(NIL))
+        self.is_immed() && self.val == NIL
     }
 
     /// `isSmall`.
     pub const fn is_small(self) -> bool {
-        matches!(self, ArgVal::Immediate(w) if w & TAG_IMMED1_MASK == TAG_IMMED1_SMALL)
+        self.is_immed() && self.val & TAG_IMMED1_MASK == TAG_IMMED1_SMALL
     }
 
     /// `isSource`.
@@ -115,72 +236,89 @@ impl ArgVal {
 
     /// `isRegister`.
     pub const fn is_register(self) -> bool {
-        matches!(self, ArgVal::X(_) | ArgVal::Y(_) | ArgVal::FReg(_))
+        self.is_x_register() || self.is_y_register() || self.is_f_register()
     }
 
     /// `isXRegister`.
     pub const fn is_x_register(self) -> bool {
-        matches!(self, ArgVal::X(_))
+        matches!(self.ty, Type::XReg)
     }
 
     /// `isYRegister`.
     pub const fn is_y_register(self) -> bool {
-        matches!(self, ArgVal::Y(_))
+        matches!(self.ty, Type::YReg)
+    }
+
+    /// `isFRegister`.
+    pub const fn is_f_register(self) -> bool {
+        matches!(self.ty, Type::FReg)
     }
 
     /// `isWord`.
     pub const fn is_word(self) -> bool {
-        matches!(self, ArgVal::Word(_))
+        matches!(self.ty, Type::Word)
     }
 
     /// `ArgRegister::typeIndex`: the index into the module's type table (0 for an untyped
     /// register and for anything else, which `getTypeEntry` also reads as entry 0).
     pub const fn type_index(self) -> u32 {
-        match self {
-            ArgVal::X(val) | ArgVal::Y(val) => val >> TYPE_INDEX_SHIFT,
+        match self.ty {
+            Type::XReg | Type::YReg => (self.val >> TYPE_INDEX_SHIFT) as u32,
             _ => 0,
+        }
+    }
+
+    /// The operand as the register views read it (`ArgRegister::get()` is `val & REG_MASK`):
+    /// a register without its type index; any other operand as it is. The massaged
+    /// operands of `beam_load_emit_op` keep `reg | type_index << 10` in `val`.
+    #[inline(always)]
+    pub const fn untyped(self) -> ArgVal {
+        match self.ty {
+            Type::XReg | Type::YReg | Type::FReg => {
+                ArgVal::new(self.ty, self.val & REG_MASK as u64)
+            }
+            _ => self,
         }
     }
 
     /// `ArgXRegister::get` / `ArgYRegister::get`: the register number without the type
     /// index; `None` for any other operand.
     pub const fn reg(self) -> Option<u32> {
-        match self {
-            ArgVal::X(val) | ArgVal::Y(val) => Some(val & REG_MASK),
+        match self.ty {
+            Type::XReg | Type::YReg => Some((self.val & REG_MASK as u64) as u32),
             _ => None,
         }
     }
 
     /// `ArgSmall::getSigned`: the untagged value of a small immediate.
     pub const fn small_signed(self) -> Option<i64> {
-        match self {
-            ArgVal::Immediate(w) if w & TAG_IMMED1_MASK == TAG_IMMED1_SMALL => {
-                Some((w as i64) >> TAG_IMMED1_SIZE)
-            }
-            _ => None,
+        if self.is_small() {
+            Some((self.val as i64) >> TAG_IMMED1_SIZE)
+        } else {
+            None
         }
     }
 
     /// `ArgLabel::get`.
-    pub const fn label(self) -> Option<u32> {
-        match self {
-            ArgVal::Label(label) => Some(label),
+    pub const fn as_label(self) -> Option<u32> {
+        match self.ty {
+            Type::Label => Some(self.val as u32),
             _ => None,
         }
     }
 
     /// `ArgWord::get`.
-    pub const fn word(self) -> Option<u64> {
-        match self {
-            ArgVal::Word(word) => Some(word),
+    pub const fn as_word(self) -> Option<u64> {
+        match self.ty {
+            Type::Word => Some(self.val),
             _ => None,
         }
     }
 
     /// `ArgImmed::get`.
-    pub const fn immed(self) -> Option<u64> {
-        match self {
-            ArgVal::Immediate(term) => Some(term),
+    pub const fn as_immed(self) -> Option<u64> {
+        match self.ty {
+            Type::Immediate => Some(self.val),
             _ => None,
         }
     }
@@ -191,9 +329,11 @@ impl ArgVal {
     // Port of erts/emulator/beam/jit/beam_jit_args.hpp:257-263 (ArgRegister::trimmed),
     // OTP-29.1.1.
     pub fn trimmed(self, words: u32) -> Option<ArgVal> {
-        match self {
-            ArgVal::Y(val) => (val & REG_MASK).checked_sub(words).map(ArgVal::Y),
-            ArgVal::X(_) => Some(self),
+        match self.ty {
+            Type::YReg => ((self.val & REG_MASK as u64) as u32)
+                .checked_sub(words)
+                .map(ArgVal::yreg),
+            Type::XReg => Some(self),
             _ => None,
         }
     }
@@ -203,9 +343,11 @@ impl ArgVal {
     // Port of erts/emulator/beam/jit/beam_jit_args.hpp:265-268 (ArgRegister::copy),
     // OTP-29.1.1.
     pub fn copy(self, n: u32) -> Option<ArgVal> {
-        match self {
-            ArgVal::X(val) => Some(ArgVal::X(n | (val & !REG_MASK))),
-            ArgVal::Y(val) => Some(ArgVal::Y(n | (val & !REG_MASK))),
+        match self.ty {
+            Type::XReg | Type::YReg => Some(ArgVal::new(
+                self.ty,
+                u64::from(n) | (self.val & !(REG_MASK as u64)),
+            )),
             _ => None,
         }
     }
@@ -226,10 +368,10 @@ pub enum Relation {
 /// `ArgVal::memory_relation(lhs, rhs)`.
 // Port of erts/emulator/beam/jit/beam_jit_args.hpp:144-154 (memory_relation), OTP-29.1.1.
 pub fn memory_relation(lhs: ArgVal, rhs: ArgVal) -> Relation {
-    let (l, r) = match (lhs, rhs) {
-        (ArgVal::X(l), ArgVal::X(r)) | (ArgVal::Y(l), ArgVal::Y(r)) => (l & REG_MASK, r & REG_MASK),
-        _ => return Relation::None,
-    };
+    if !(lhs.is_register() && lhs.ty == rhs.ty) {
+        return Relation::None;
+    }
+    let (l, r) = (lhs.val & REG_MASK as u64, rhs.val & REG_MASK as u64);
     if l + 1 == r {
         Relation::Consecutive
     } else if l == r + 1 {

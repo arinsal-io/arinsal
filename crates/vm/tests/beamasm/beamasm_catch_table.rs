@@ -8,8 +8,8 @@ fn catch_handler_resolves_after_codegen() {
     assembler.emit_i_func_label(1).unwrap();
     assembler.allocate(2, 0).unwrap();
     assembler.init_yregs(0, 2).unwrap();
-    assembler.emit_catch(ArgVal::Y(0), 2).unwrap();
-    assembler.emit_try_end(ArgVal::Y(0)).unwrap();
+    assembler.emit_catch(ArgVal::yreg(0), 2).unwrap();
+    assembler.emit_try_end(ArgVal::yreg(0)).unwrap();
     assembler.deallocate_return(2).unwrap();
     assembler.emit_i_func_label(2).unwrap();
     assembler.deallocate_return(2).unwrap();

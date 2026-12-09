@@ -13,7 +13,8 @@ mod beam_op;
 #[cfg(any(test, feature = "test-support"))]
 pub mod disasm;
 pub use beam_file::{
-    BeamFileReadError, ERTS_JIT_ASM_DUMP, IffFile, beamfile_read, iff_init, iff_read_chunk,
+    BeamFileReadError, ERTS_JIT_ASM_DUMP, ERTS_NO_LINE_INFO, IffFile, beamfile_read, iff_init,
+    iff_read_chunk,
 };
 pub use beam_op::{
     BeamOpArg, MAX_REG, REG_TYPE_SHIFT, TAG_A, TAG_F, TAG_H, TAG_I, TAG_L, TAG_N, TAG_O, TAG_P,

@@ -196,6 +196,13 @@ impl BeamOp {
         unsafe { std::slice::from_raw_parts(self.a, self.arity) }
     }
 
+    /// `a[0..arity]`, to rewrite in place, as `beam_load_emit_op` massages `tmp_op->a`.
+    #[inline(always)]
+    pub(crate) fn args_arity_mut(&mut self) -> &mut [BeamOpArg] {
+        let arity = self.arity;
+        &mut self.args_mut()[..arity]
+    }
+
     /// The arguments `a` points at, to update: all of `def_args` (the generators write
     /// operands before they set the arity), else the `arity` of the block `spill` allocated.
     #[inline(always)]

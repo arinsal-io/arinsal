@@ -1,5 +1,6 @@
 //! Native BeamAsm floating point instruction emission.
 
+use crate::common::args::Type;
 use arinsal_a64::enc::{Cond, Gpr, VecReg};
 
 use crate::common::process;
@@ -152,12 +153,15 @@ impl BeamModuleAssembler {
         let loc = freg(source)?;
         let src = self.float_source(loc, VecReg(0))?;
         let boxed = match destination {
-            ArgVal::X(index) if index < 6 => Gpr::x(if index < 4 {
+            ArgVal {
+                ty: Type::XReg,
+                val: index,
+            } if index < 6 => Gpr::x(if index < 4 {
                 25 + index as u8
             } else {
                 11 + index as u8
             }),
-            ArgVal::Y(_) | ArgVal::X(_) => {
+            ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. } => {
                 self.code
                     .emit(|e| e.add_imm(Gpr::x(9), HTOP, TAG_PRIMARY_BOXED as u16, false))?;
                 self.code.emit(|e| {

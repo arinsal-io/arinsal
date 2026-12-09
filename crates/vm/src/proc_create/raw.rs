@@ -821,7 +821,7 @@ pub(crate) fn check_dirty_literal_area(c_p: *mut Process) -> bool {
     }
     // SAFETY: MAIN covers the heap and dictionary.
     unsafe {
-        crate::natives::sys::check_copy_literal_area_gc_need(
+        crate::natives::beam_bif_load::check_copy_literal_area_gc_need(
             &mut (*c_p).heap,
             (*crate::Process::dictionary_at(c_p)).as_ref(),
             &area,
@@ -1416,7 +1416,7 @@ unsafe fn continue_exit(
         }
         // erl_process.c:14317 (ERTS_CONTINUE_EXIT_BLCKD_MSHED).
         if state.phase == ExitPhase::BlockedMultiScheduling {
-            if crate::natives::sys::release_multi_scheduling_blocks(
+            if crate::release_multi_scheduling_blocks(
                 &mut crate::CP::bif_p(c_p.cast()),
                 esdp,
                 false,
@@ -1430,11 +1430,8 @@ unsafe fn continue_exit(
         }
         // erl_process.c:14338 (ERTS_CONTINUE_EXIT_BLCKD_NMSHED).
         if state.phase == ExitPhase::BlockedNormalMultiScheduling {
-            if crate::natives::sys::release_multi_scheduling_blocks(
-                &mut crate::CP::bif_p(c_p.cast()),
-                esdp,
-                true,
-            ) {
+            if crate::release_multi_scheduling_blocks(&mut crate::CP::bif_p(c_p.cast()), esdp, true)
+            {
                 reds -= 100;
             }
             state.phase = ExitPhase::UsingDb;

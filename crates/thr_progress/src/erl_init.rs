@@ -16,6 +16,12 @@ pub fn erts_set_initialized() {
     ERTS_INITIALIZED.store(true, Ordering::Release);
 }
 
+/// `erts_initialized`.
+#[inline(always)]
+pub fn erts_initialized() -> bool {
+    ERTS_INITIALIZED.load(Ordering::Acquire)
+}
+
 /// `erts_no_crash_dump`: `-d` (`+d` on the erl command line) suppresses the crash dump of an
 /// `ERTS_ERROR_EXIT`.
 static ERTS_NO_CRASH_DUMP: AtomicBool = AtomicBool::new(false);

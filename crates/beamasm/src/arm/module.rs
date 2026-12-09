@@ -1,7 +1,10 @@
 //! Module-local BeamAsm code generation for calls, frames, and register moves.
 //! Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp, OTP-29.1.1.
 
-use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, SUPER_TMP, TMP1, is_register_backed};
+use super::beam_asm::{
+    NUM_REGISTER_BACKED_XREGS, NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP, TMP1, is_register_backed,
+};
+use crate::common::args::Type;
 pub use crate::common::beam_code::BeamCodeHeader;
 use crate::common::types::{ArgType, BeamModuleAssemblerCommon};
 use crate::common::{args::REG_MASK, process};
@@ -58,10 +61,16 @@ pub(super) fn move_hook_arg(
 
 /// Byte offset of a word from its base register for the operands that live in memory.
 fn memory_slot(arg: ArgVal) -> Option<(Gpr, u32)> {
-    match arg {
-        ArgVal::Y(i) => i.checked_mul(8).map(|offset| (E, offset)),
-        ArgVal::X(i) if i >= NUM_REGISTER_BACKED_XREGS => {
-            Some((SCHEDULER_REGS, crate::arm::beam_asm::x_ref(i)))
+    match arg.untyped() {
+        ArgVal {
+            ty: Type::YReg,
+            val: i,
+        } => (i as u32).checked_mul(8).map(|offset| (E, offset)),
+        ArgVal {
+            ty: Type::XReg,
+            val: i,
+        } if i >= u64::from(NUM_REGISTER_BACKED_XREGS) => {
+            Some((SCHEDULER_REGS, crate::arm::beam_asm::x_ref(i as u32)))
         }
         _ => None,
     }
@@ -89,16 +98,6 @@ impl From<ExecError> for ModuleError {
     fn from(value: ExecError) -> Self {
         Self::Exec(value)
     }
-}
-
-/// `ArgVal::Type` of a patched pool constant (`emit_constant`'s cases): the kind half of its
-/// [`arinsal_a64::buf::Constant::Patched`] identity.
-// Port of erts/emulator/beam/jit/beam_jit_args.hpp (ArgVal::Type), OTP-29.1.1.
-pub(super) mod constant_kind {
-    pub const BYTE_PTR: u8 = 0;
-    pub const EXPORT: u8 = 1;
-    pub const FUN_ENTRY: u8 = 2;
-    pub const LITERAL: u8 = 3;
 }
 
 /// `struct patch { Label where; ... }` of `literals[index].patches`: the word that holds the
@@ -382,8 +381,14 @@ impl BeamModuleAssembler {
     /// Resolves a constant operand as the erts emitter does before inspecting its term word.
     pub(super) fn constant_word(&self, value: ArgVal) -> Option<u64> {
         match value {
-            ArgVal::Immediate(word) => Some(word),
-            ArgVal::Literal(index) => Some(self.beamfile_get_literal(index)),
+            ArgVal {
+                ty: Type::Immediate,
+                val: word,
+            } => Some(word),
+            ArgVal {
+                ty: Type::Literal,
+                val: index,
+            } => Some(self.beamfile_get_literal(index as i64)),
             _ => None,
         }
     }
@@ -411,17 +416,36 @@ impl BeamModuleAssembler {
         let mut words = Vec::with_capacity(args.len());
         for arg in args {
             words.push(match *arg {
-                ArgVal::X(val) => Word::Value(
-                    (u64::from(val & crate::common::args::REG_MASK) << LOADER_TAG_SIZE)
+                ArgVal {
+                    ty: Type::XReg,
+                    val,
+                } => Word::Value(
+                    ((val & u64::from(crate::common::args::REG_MASK)) << LOADER_TAG_SIZE)
                         | LOADER_X_REG,
                 ),
-                ArgVal::Y(val) => Word::Value(
-                    (u64::from(val & crate::common::args::REG_MASK) << LOADER_TAG_SIZE)
+                ArgVal {
+                    ty: Type::YReg,
+                    val,
+                } => Word::Value(
+                    ((val & u64::from(crate::common::args::REG_MASK)) << LOADER_TAG_SIZE)
                         | LOADER_Y_REG,
                 ),
-                ArgVal::Literal(index) => Word::Literal(index),
-                ArgVal::Label(id) => Word::Label(self.label(id)),
-                ArgVal::Immediate(word) | ArgVal::Word(word) => Word::Value(word),
+                ArgVal {
+                    ty: Type::Literal,
+                    val: index,
+                } => Word::Literal(index as i64),
+                ArgVal {
+                    ty: Type::Label,
+                    val: id,
+                } => Word::Label(self.label(id as u32)),
+                ArgVal {
+                    ty: Type::Immediate,
+                    val: word,
+                }
+                | ArgVal {
+                    ty: Type::Word,
+                    val: word,
+                } => Word::Value(word),
                 _ => return Err(ModuleError::InvalidOperand("vararg rodata operand")),
             });
         }
@@ -481,7 +505,7 @@ impl BeamModuleAssembler {
         self.preserve_cache(&[dst], |this| {
             if let Some(relocation) =
                 this.code
-                    .ldr_patched_constant(dst, constant_kind::LITERAL, index as u64)?
+                    .ldr_patched_constant(dst, Type::Literal as u8, index as u64)?
             {
                 this.literals
                     .entry(index)
@@ -1115,8 +1139,11 @@ impl BeamModuleAssembler {
         target: u32,
         deallocate: u32,
     ) -> Result<(), ModuleError> {
-        if let ArgVal::Y(src_index) = src
-            && matches!(dst, ArgVal::X(_))
+        if let ArgVal {
+            ty: Type::YReg,
+            val: src_index,
+        } = src.untyped()
+            && matches!(dst, ArgVal { ty: Type::XReg, .. })
         {
             let bytes = u64::from(deallocate) * 8;
             if src_index == 0 && deallocate == 1 {
@@ -1129,9 +1156,9 @@ impl BeamModuleAssembler {
                 self.code.emit(|e| e.ldr_post(var.reg, E, bytes as i16))?;
                 self.flush_var(var)?;
                 return self.call_only(target);
-            } else if src_index + 1 == deallocate {
+            } else if src_index + 1 == u64::from(deallocate) {
                 let var = self.pair_destination(dst, TMP)?;
-                self.safe_ldp(var.reg, Gpr::x(30), E, src_index * 8)?;
+                self.safe_ldp(var.reg, Gpr::x(30), E, (src_index * 8) as u32)?;
                 self.flush_var(var)?;
                 let frame = (deallocate + 1) * 8;
                 let imm = u16::try_from(frame).map_err(|_| {
@@ -1159,7 +1186,7 @@ impl BeamModuleAssembler {
     fn load_import(&mut self, dst: Gpr, index: u32) -> Result<(), ModuleError> {
         if let Some(relocation) =
             self.code
-                .ldr_patched_constant(dst, constant_kind::EXPORT, u64::from(index))?
+                .ldr_patched_constant(dst, Type::Export as u8, u64::from(index))?
         {
             self.imports.entry(index).or_default().push(relocation);
         }
@@ -1430,7 +1457,11 @@ impl BeamModuleAssembler {
 
     /// Branches to a module label when an X register contains zero.
     pub fn branch_if_zero(&mut self, reg: ArgVal, target: u32) -> Result<(), ModuleError> {
-        let ArgVal::X(index) = reg else {
+        let ArgVal {
+            ty: Type::XReg,
+            val: index,
+        } = reg.untyped()
+        else {
             return Err(ModuleError::InvalidOperand("CBZ requires X register"));
         };
         if index >= 6 {
@@ -1611,15 +1642,27 @@ impl BeamModuleAssembler {
             .checked_mul(8)
             .and_then(|bytes| i16::try_from(bytes).ok())
             .filter(|bytes| *bytes < 256);
-        if let (ArgVal::Y(0), Some(trim)) = (src, trim)
+        if let (
+            ArgVal {
+                ty: Type::YReg,
+                val: 0,
+            },
+            Some(trim),
+        ) = (src.untyped(), trim)
             && let Some(trimmed) = dst.trimmed(words)
         {
             let to = self.pair_destination(trimmed, Gpr::x(8))?;
             self.code.emit(|e| e.ldr_post(to.reg, E, trim))?;
             return self.flush_var(to);
         }
-        if let (ArgVal::Y(index), Some(trim)) = (dst, trim)
-            && index == words
+        if let (
+            ArgVal {
+                ty: Type::YReg,
+                val: index,
+            },
+            Some(trim),
+        ) = (dst, trim)
+            && index == u64::from(words)
         {
             let value = self.source_reg_into(src, Gpr::x(8))?;
             self.code.emit(|e| e.str_pre(value, E, trim))?;
@@ -1646,7 +1689,7 @@ impl BeamModuleAssembler {
             .and_then(|bytes| i16::try_from(bytes).ok())
             .filter(|bytes| *bytes < 256);
         if src2 != src1 + 1 {
-            self.emit_store_two_values(ArgVal::Y(src1), dst1, ArgVal::Y(src2), dst2)?;
+            self.emit_store_two_values(ArgVal::yreg(src1), dst1, ArgVal::yreg(src2), dst2)?;
             return self.trim_preserve_cache(words);
         }
         let first = self.pair_destination(dst1, Gpr::x(8))?;
@@ -1662,13 +1705,25 @@ impl BeamModuleAssembler {
             return self.flush_vars(first, second);
         }
         self.safe_ldp(first.reg, second.reg, E, src1 * 8)?;
-        if let (ArgVal::Y(index), Some(trim)) = (dst1, trim)
-            && index == words
+        if let (
+            ArgVal {
+                ty: Type::YReg,
+                val: index,
+            },
+            Some(trim),
+        ) = (dst1, trim)
+            && index == u64::from(words)
         {
             self.flush_var(second)?;
             self.code.emit(|e| e.str_pre(first.reg, E, trim))?;
-        } else if let (ArgVal::Y(index), Some(trim)) = (dst2, trim)
-            && index == words
+        } else if let (
+            ArgVal {
+                ty: Type::YReg,
+                val: index,
+            },
+            Some(trim),
+        ) = (dst2, trim)
+            && index == u64::from(words)
         {
             self.flush_var(first)?;
             self.code.emit(|e| e.str_pre(second.reg, E, trim))?;
@@ -1767,7 +1822,10 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:760-780, OTP-29.1.1
     pub fn move_(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
         match dst {
-            ArgVal::X(i) if i < 6 => {
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i < 6 => {
                 let to = XREGS[i as usize];
                 let from = self.source_reg_into(src, to)?;
                 if from != to {
@@ -1779,7 +1837,7 @@ impl BeamModuleAssembler {
                 self.cache_invalidate_reg(to);
                 Ok(())
             }
-            ArgVal::Y(_) | ArgVal::X(_) => {
+            ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. } => {
                 let from = self.source_reg_into(src, SUPER_TMP)?;
                 self.store_operand(dst, from)
             }
@@ -1816,9 +1874,15 @@ impl BeamModuleAssembler {
         dst2: ArgVal,
     ) -> Result<(), ModuleError> {
         if !is_register_backed(dst1)
-            && matches!(dst1, ArgVal::Y(_) | ArgVal::X(_))
+            && matches!(
+                dst1,
+                ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. }
+            )
             && !is_register_backed(dst2)
-            && matches!(dst2, ArgVal::Y(_) | ArgVal::X(_))
+            && matches!(
+                dst2,
+                ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. }
+            )
         {
             let (first, second) = self.load_two_sources(src1, Gpr::x(8), src2, Gpr::x(9))?;
             let first = PairVar {
@@ -1842,11 +1906,14 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1482-1493 (init_destination), OTP-29.1.1.
     pub(super) fn pair_destination(&self, dst: ArgVal, tmp: Gpr) -> Result<PairVar, ModuleError> {
         match dst {
-            ArgVal::X(i) if i < 6 => Ok(PairVar {
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i < 6 => Ok(PairVar {
                 reg: XREGS[i as usize],
                 slot: None,
             }),
-            ArgVal::Y(_) | ArgVal::X(_) => Ok(PairVar {
+            ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. } => Ok(PairVar {
                 reg: tmp,
                 slot: Some(dst),
             }),
@@ -2105,11 +2172,17 @@ impl BeamModuleAssembler {
         scratch: Gpr,
     ) -> Result<Gpr, ModuleError> {
         match src {
-            ArgVal::X(i) if i & REG_MASK < 6 => Ok(XREGS[(i & REG_MASK) as usize]),
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i as u32 & REG_MASK < 6 => Ok(XREGS[(i as u32 & REG_MASK) as usize]),
             // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:252-259
             // (getXRef), OTP-29.1.1.
-            ArgVal::X(i) => {
-                let offset = crate::arm::beam_asm::x_ref(i & REG_MASK);
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } => {
+                let offset = crate::arm::beam_asm::x_ref(i as u32 & REG_MASK);
                 self.ldr_cached(
                     scratch,
                     crate::regcache::Slot {
@@ -2119,25 +2192,38 @@ impl BeamModuleAssembler {
                 )?;
                 Ok(scratch)
             }
-            ArgVal::Y(i) => {
-                let offset = (i & REG_MASK) * 8;
+            ArgVal {
+                ty: Type::YReg,
+                val: i,
+            } => {
+                let offset = (i as u32 & REG_MASK) * 8;
                 self.ldr_cached(scratch, crate::regcache::Slot { base: E, offset })?;
                 Ok(scratch)
             }
-            ArgVal::Immediate(v) => {
+            // `mov_arg`: `isImmed()` and `isWord()` are both `mov_imm`.
+            ArgVal {
+                ty: Type::Immediate | Type::Word,
+                val: v,
+            } => {
                 self.mov_value(scratch, v)?;
                 Ok(scratch)
             }
-            ArgVal::Literal(index) => {
-                self.load_literal(scratch, index)?;
+            ArgVal {
+                ty: Type::Literal,
+                val: index,
+            } => {
+                self.load_literal(scratch, index as i64)?;
                 Ok(scratch)
             }
             // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:955-958, OTP-29.1.1.
-            ArgVal::BytePtr(index) => {
+            ArgVal {
+                ty: Type::BytePtr,
+                val: index,
+            } => {
                 self.preserve_cache(&[scratch], |this| {
                     if let Some(relocation) =
                         this.code
-                            .ldr_patched_constant(scratch, constant_kind::BYTE_PTR, index)?
+                            .ldr_patched_constant(scratch, Type::BytePtr as u8, index)?
                     {
                         this.strings.push((index, relocation));
                     }
@@ -2145,12 +2231,18 @@ impl BeamModuleAssembler {
                 })?;
                 Ok(scratch)
             }
-            ArgVal::Export(v) => {
-                self.code.emit(|e| e.mov_const(scratch, u64::from(v)))?;
+            ArgVal {
+                ty: Type::Export,
+                val: v,
+            } => {
+                self.code.emit(|e| e.mov_const(scratch, v))?;
                 Ok(scratch)
             }
-            ArgVal::Label(id) => {
-                let label = self.label(id);
+            ArgVal {
+                ty: Type::Label,
+                val: id,
+            } => {
+                let label = self.label(id as u32);
                 self.code.adr(scratch, label)?;
                 Ok(scratch)
             }
@@ -2203,7 +2295,10 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1479-1491, OTP-29.1.1.
     pub(super) fn init_destination(&self, dst: ArgVal, scratch: Gpr) -> Gpr {
         match dst {
-            ArgVal::X(i) if i < 6 => XREGS[i as usize],
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i < 6 => XREGS[i as usize],
             _ => scratch,
         }
     }
@@ -2269,7 +2364,11 @@ impl BeamModuleAssembler {
     pub fn swap(&mut self, left: ArgVal, right: ArgVal) -> Result<(), ModuleError> {
         let left = self.register_value(left)?;
         let right = self.register_value(right)?;
-        if let ArgVal::X(index @ 0..NUM_REGISTER_BACKED_XREGS) = left {
+        if let ArgVal {
+            ty: Type::XReg,
+            val: index @ 0..NUM_REGISTER_BACKED_XREGS_U64,
+        } = left
+        {
             let register = XREGS[index as usize];
             self.load_register(right, TMP)?;
             self.store_register(right, register)?;
@@ -2308,10 +2407,17 @@ impl BeamModuleAssembler {
     }
 
     fn register_value(&self, arg: ArgVal) -> Result<ArgVal, ModuleError> {
+        let arg = arg.untyped();
         match arg {
-            ArgVal::X(i) if i < 6 => Ok(arg),
-            ArgVal::Y(_) => Ok(arg),
-            ArgVal::X(i) if i < 1024 => Ok(arg),
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i < 6 => Ok(arg),
+            ArgVal { ty: Type::YReg, .. } => Ok(arg),
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i < 1024 => Ok(arg),
             _ => Err(ModuleError::InvalidOperand(
                 "swap operands must be X or Y registers",
             )),
@@ -2329,8 +2435,11 @@ impl BeamModuleAssembler {
     /// Loads an X register (cached or in the scheduler register array) or a Y slot into `dst`.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:252-276 (getXRef, getYRef), OTP-29.1.1.
     pub(super) fn load_operand(&mut self, src: ArgVal, dst: Gpr) -> Result<(), ModuleError> {
-        match src {
-            ArgVal::X(i) if i < 6 => {
+        match src.untyped() {
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i < 6 => {
                 if dst != XREGS[i as usize] {
                     self.preserve_cache(&[dst], |this| {
                         this.code.emit(|e| e.mov_reg(dst, XREGS[i as usize]))?;
@@ -2338,20 +2447,32 @@ impl BeamModuleAssembler {
                     })?;
                 }
             }
-            ArgVal::X(i) if i < 1024 => {
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i < 1024 => {
                 self.ldr_cached(
                     dst,
                     crate::regcache::Slot {
                         base: SCHEDULER_REGS,
-                        offset: crate::arm::beam_asm::x_ref(i),
+                        offset: crate::arm::beam_asm::x_ref(i as u32),
                     },
                 )?;
             }
-            ArgVal::Y(i) => {
+            ArgVal {
+                ty: Type::YReg,
+                val: i,
+            } => {
                 let offset = i
                     .checked_mul(8)
                     .ok_or(ModuleError::InvalidOperand("Y register offset overflow"))?;
-                self.ldr_cached(dst, crate::regcache::Slot { base: E, offset })?;
+                self.ldr_cached(
+                    dst,
+                    crate::regcache::Slot {
+                        base: E,
+                        offset: offset as u32,
+                    },
+                )?;
             }
             _ => {
                 return Err(ModuleError::InvalidOperand(
@@ -2366,8 +2487,11 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:252-276 (getXRef, getYRef), OTP-29.1.1.
     pub(super) fn store_operand(&mut self, dst: ArgVal, src: Gpr) -> Result<(), ModuleError> {
         match dst {
-            ArgVal::X(i) if i & REG_MASK < 6 => {
-                let target = XREGS[(i & REG_MASK) as usize];
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } if i as u32 & REG_MASK < 6 => {
+                let target = XREGS[(i as u32 & REG_MASK) as usize];
                 if src != target {
                     self.preserve_cache(&[target], |this| {
                         this.code.emit(|e| e.mov_reg(target, src))?;
@@ -2375,17 +2499,23 @@ impl BeamModuleAssembler {
                     })?;
                 }
             }
-            ArgVal::X(i) => {
+            ArgVal {
+                ty: Type::XReg,
+                val: i,
+            } => {
                 self.str_cache(
                     src,
                     crate::regcache::Slot {
                         base: SCHEDULER_REGS,
-                        offset: crate::arm::beam_asm::x_ref(i & REG_MASK),
+                        offset: crate::arm::beam_asm::x_ref(i as u32 & REG_MASK),
                     },
                 )?;
             }
-            ArgVal::Y(i) => {
-                let offset = (i & REG_MASK) * 8;
+            ArgVal {
+                ty: Type::YReg,
+                val: i,
+            } => {
+                let offset = (i as u32 & REG_MASK) * 8;
                 self.str_cache(src, crate::regcache::Slot { base: E, offset })?;
             }
             _ => {

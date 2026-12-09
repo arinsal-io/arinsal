@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 # `x86::jdump`: erts' `+JDdump` listings and GNU `as`, for the VM's code-load tests.
-jdump = []
+jdump = ["dep:arinsal_test_child"]
 
 [dependencies]
 arinsal_a64 = { path = "../a64" }
@@ -21,6 +21,7 @@ arinsal_beamops = { path = "../beamops" }
 arinsal_beam.workspace = true
 arinsal_x64 = { path = "../x64" }
 arinsal_erts_process = { path = "../erts_process" }
+arinsal_test_child = { workspace = true, optional = true }
 
 [dev-dependencies]
 arinsal_beamops = { path = "../beamops", features = ["test-support"] }

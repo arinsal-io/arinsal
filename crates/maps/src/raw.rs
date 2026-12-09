@@ -2,10 +2,12 @@
 
 use crate::{
     FLATMAP_HEADER_WORDS, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, NONE, POS_BIG_SUBTAG, bits,
-    boxed, cmp_flatmap_keys, hashmap_insert, term,
+    boxed, cmp_flatmap_keys, cons, exact_cmp, header, term,
 };
+use arinsal_term::raw::estack::ErtsEStack;
 use arinsal_term::raw::pstack::PStack;
 use arinsal_term::raw::{DEF_WSTACK_SIZE, WStackDefault, WordStack};
+use arinsal_term::{ExitMode, erts_exit};
 use arinsal_term::{HeapAlloc, MAX_SMALL, Term, atoms, exact_eq, internal_hash};
 use std::mem::MaybeUninit;
 
@@ -19,10 +21,409 @@ pub unsafe fn erts_hashmap_insert<H: HeapAlloc + ?Sized>(
     map: Term,
     key: Term,
     value: Term,
-    exact: bool,
+    is_update: bool,
     heap: &mut H,
 ) -> MapResult<Term> {
-    hashmap_insert(map, key, value, exact, heap)
+    hashmap_insert(map, key, value, is_update, heap)
+}
+
+/// `DEF_ESTACK_SIZE` words: the default array of `DECLARE_ESTACK`.
+const DEF_ESTACK_SIZE: usize = 16;
+/// `HAMT_MAX_LEVEL`: `sizeof(erts_ihash_t) * CHAR_BIT / 4`.
+const HAMT_MAX_LEVEL: usize = 16;
+const HAMT_HEAD_ARRAY_SZ: usize = 18;
+/// `MAP_HEADER_HAMT_HEAD_ARRAY`.
+const MAP_HEADER_HAMT_HEAD_ARRAY: u64 = header(2, 0xffff);
+
+/// `MAP_HEADER_VAL`.
+const fn map_header_val(hdr: u64) -> u32 {
+    ((hdr >> 16) & 0xffff) as u32
+}
+/// `hashmap_bitcount`.
+const fn hashmap_bitcount(word: u32) -> u32 {
+    word.count_ones()
+}
+/// `erts_exit(ERTS_ERROR_EXIT, "bad primary tag %p\r\n", node)`.
+#[cold]
+#[inline(never)]
+fn bad_primary_tag(node: u64) -> ! {
+    erts_exit(ExitMode::Abort, &format!("bad primary tag {node:#x}\r\n"))
+}
+/// `hashmap_index`.
+const fn hashmap_index(hx: u64) -> u32 {
+    (hx & 0xf) as u32
+}
+
+/// `Map#{Key => Value}` / `Map#{Key := Value}` on a HAMT.
+///
+/// Callers pass a live HAMT head, as every `erts_hashmap_insert` caller does.
+// Port of erts/emulator/beam/erl_map.c:2477-2520 (erts_hashmap_insert), OTP-29.1.1.
+pub(crate) fn hashmap_insert<H: HeapAlloc + ?Sized>(
+    map: Term,
+    key: Term,
+    value: Term,
+    is_update: bool,
+    heap: &mut H,
+) -> MapResult<Term> {
+    // DECLARE_ESTACK(stack)
+    let mut default = [MaybeUninit::uninit(); DEF_ESTACK_SIZE];
+    let mut stack = ErtsEStack::<u64, DEF_ESTACK_SIZE>::new(&mut default);
+    let mut size = 0;
+    let mut upsz = 0;
+    if !erts_hashmap_insert_down(
+        internal_hash(key),
+        key,
+        value,
+        map,
+        &mut size,
+        &mut upsz,
+        &mut stack,
+        is_update,
+    ) {
+        // We are updating and the key does not exist.
+        return Err(MapError::Badkey(key));
+    }
+    if size == 0 {
+        // We are putting the same key-value.
+        return Ok(map);
+    }
+    // We are putting a new value (under a new or existing key).
+    let hp = heap.alloc_halloc(size);
+    Ok(erts_hashmap_insert_up(hp, key, value, upsz, &mut stack))
+    // DESTROY_ESTACK happens in ErtsEStack's Drop.
+}
+
+/// Walk down to the insertion point, pushing what `erts_hashmap_insert_up` rebuilds, and size
+/// the new nodes. Returns false when `is_update` and the key is absent.
+///
+// Port of erts/emulator/beam/erl_map.c:2522-2670 (erts_hashmap_insert_down), OTP-29.1.1.
+// `node` is a live HAMT node and `hx` the hash of `key`, as `hashmap_insert` guarantees.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn erts_hashmap_insert_down(
+    mut hx: u64,
+    key: Term,
+    value: Term,
+    mut node: Term,
+    sz: &mut usize,
+    update_size: &mut u64,
+    sp: &mut ErtsEStack<'_, u64, DEF_ESTACK_SIZE>,
+    is_update: bool,
+) -> bool {
+    let mut lvl = 0;
+    let mut size = 0;
+    *update_size = 1;
+
+    // SAFETY: the walk follows pointers of live HAMT nodes; nothing allocates or collects.
+    unsafe {
+        'unroll: {
+            let ckey = 'subnodes: loop {
+                match bits(node) & 3 {
+                    // LEAF NODE [K|V]
+                    1 => {
+                        let ptr = node.raw_ptr();
+                        let ckey = term(*ptr);
+                        if exact_eq(ckey, key) {
+                            if *ptr.add(1) == bits(value) {
+                                *sz = 0; // same value, same map, no heap needed
+                                return true;
+                            }
+                            *update_size = 0;
+                            break 'unroll;
+                        }
+                        if is_update {
+                            return false;
+                        }
+                        break 'subnodes ckey;
+                    }
+                    2 => {
+                        let ptr = node.raw_ptr();
+                        let hdr = *ptr;
+                        match hdr & HEADER_MAP_SUBTAG_MASK {
+                            HAMT_SUBTAG_HEAD_ARRAY => {
+                                let ix = hashmap_index(hx);
+                                hx >>= 4;
+                                lvl += 1;
+                                size += HAMT_HEAD_ARRAY_SZ;
+                                sp.push2(u64::from(ix), bits(node));
+                                node = term(*ptr.add(ix as usize + 2));
+                            }
+                            HAMT_SUBTAG_NODE_BITMAP => {
+                                let hval = map_header_val(hdr);
+                                let ix = hashmap_index(hx);
+                                let bp = 1_u32 << ix;
+                                let (slot, n) = if hval == 0xffff {
+                                    (ix, 16)
+                                } else {
+                                    (hashmap_bitcount(hval & (bp - 1)), hashmap_bitcount(hval))
+                                };
+                                sp.push4(u64::from(n), u64::from(bp), u64::from(slot), bits(node));
+                                if bp & hval == 0 {
+                                    // not occupied
+                                    if is_update {
+                                        return false;
+                                    }
+                                    size += n as usize + 2;
+                                    break 'unroll;
+                                }
+                                hx >>= 4;
+                                lvl += 1;
+                                node = term(*ptr.add(slot as usize + 1));
+                                size += 1 + n as usize;
+                            }
+                            HAMT_SUBTAG_HEAD_BITMAP => {
+                                let hval = map_header_val(hdr);
+                                let ix = hashmap_index(hx);
+                                let bp = 1_u32 << ix;
+                                let slot = hashmap_bitcount(hval & (bp - 1));
+                                let n = hashmap_bitcount(hval);
+                                sp.push4(u64::from(n), u64::from(bp), u64::from(slot), bits(node));
+                                // occupied
+                                if bp & hval != 0 {
+                                    hx >>= 4;
+                                    lvl += 1;
+                                    node = term(*ptr.add(slot as usize + 2));
+                                    size += 2 + n as usize;
+                                    continue;
+                                }
+                                // not occupied
+                                if is_update {
+                                    return false;
+                                }
+                                size += 2 + n as usize + 1;
+                                break 'unroll;
+                            }
+                            _ => {
+                                // collision node: is_arity_value(hdr)
+                                let n = (hdr >> 6) as usize;
+                                let mut slot = 0;
+                                while slot < n {
+                                    let kv = term(*ptr.add(1 + slot)).raw_ptr();
+                                    let c = exact_cmp(key, term(*kv), false);
+                                    if c == 0 {
+                                        if *kv.add(1) == bits(value) {
+                                            *sz = 0;
+                                            return true;
+                                        }
+                                        *update_size = 0;
+                                        size += 1 + n;
+                                        sp.push3(slot as u64, 0, bits(node));
+                                        break 'unroll;
+                                    }
+                                    if c < 0 {
+                                        break;
+                                    }
+                                    slot += 1;
+                                }
+                                if is_update {
+                                    return false;
+                                }
+                                size += 1 + n + 1;
+                                sp.push3(slot as u64, 1, bits(node));
+                                break 'unroll;
+                            }
+                        }
+                    }
+                    _ => bad_primary_tag(bits(node)),
+                }
+            };
+
+            // insert_subnodes
+            if lvl < HAMT_MAX_LEVEL {
+                // hashmap_restore_hash(clvl, ckey); clvl tracks lvl throughout the loop.
+                let mut chx = internal_hash(ckey) >> (4 * lvl);
+                loop {
+                    let ix = hashmap_index(hx);
+                    let cix = hashmap_index(chx);
+                    if cix != ix {
+                        size += 1 + 2;
+                        sp.push4(u64::from(cix), u64::from(ix), 0, bits(node));
+                        break 'unroll;
+                    }
+                    sp.push4(0, 1 << ix, 0, header(1, 0));
+                    size += 1 + 1;
+                    hx >>= 4;
+                    lvl += 1;
+                    chx >>= 4;
+                    if lvl >= HAMT_MAX_LEVEL {
+                        break;
+                    }
+                }
+            }
+            size += 1 + 2;
+            sp.push2(1, bits(node));
+        }
+    }
+    *sz = size + 2; // res cons
+    true
+}
+
+/// Rebuild the path from the leaf up into `hp`; returns the new map.
+///
+// Port of erts/emulator/beam/erl_map.c:2672-2794 (erts_hashmap_insert_up), OTP-29.1.1.
+// `hp` has the words `erts_hashmap_insert_down` counted, and `sp` the entries it pushed.
+#[inline(always)]
+fn erts_hashmap_insert_up(
+    mut hp: *mut u64,
+    key: Term,
+    value: Term,
+    update_size: u64,
+    sp: &mut ErtsEStack<'_, u64, DEF_ESTACK_SIZE>,
+) -> Term {
+    // SAFETY: `hp` has room for every word written (the sizes counted in the down walk), and
+    // the source nodes pushed on the stack stay live.
+    unsafe {
+        let mut res = cons(hp);
+        *hp = bits(key);
+        *hp.add(1) = bits(value);
+        hp = hp.add(2);
+
+        loop {
+            let node = sp.pop();
+            // Header words on the stack stand for fresh subnodes: `fake` takes the place of the
+            // source node, as erts does with `make_boxed(&fake)`.
+            let fake = node;
+            match node & 3 {
+                1 => {
+                    let nhp = hp;
+                    let is_collision_node = sp.pop() != 0;
+                    let leaf = term(node);
+                    if is_collision_node {
+                        *hp = 2 << 6;
+                        hp = hp.add(1);
+                        if exact_cmp(key, term(*leaf.raw_ptr()), false) < 0 {
+                            *hp = bits(res);
+                            *hp.add(1) = node;
+                        } else {
+                            *hp = node;
+                            *hp.add(1) = bits(res);
+                        }
+                        hp = hp.add(2);
+                        res = boxed(nhp);
+                        if sp.is_empty() {
+                            return res;
+                        }
+                        continue;
+                    }
+                    let ix = sp.pop() as u32;
+                    let cix = sp.pop() as u32;
+                    *hp = header(1, ((1_u32 << ix) | (1_u32 << cix)) as u16);
+                    hp = hp.add(1);
+                    if ix < cix {
+                        *hp = bits(res);
+                        *hp.add(1) = node;
+                    } else {
+                        *hp = node;
+                        *hp.add(1) = bits(res);
+                    }
+                    hp = hp.add(2);
+                    res = boxed(nhp);
+                }
+                0 | 2 => {
+                    let mut ptr: *const u64 = if node & 3 == 0 {
+                        // subnodes, fake it
+                        std::ptr::addr_of!(fake)
+                    } else {
+                        term(node).raw_ptr()
+                    };
+                    let hdr = *ptr;
+                    let nhp = hp;
+                    match hdr & HEADER_MAP_SUBTAG_MASK {
+                        HAMT_SUBTAG_HEAD_ARRAY => {
+                            let slot = sp.pop() as usize;
+                            let mut n = HAMT_HEAD_ARRAY_SZ - 2;
+                            *hp = MAP_HEADER_HAMT_HEAD_ARRAY;
+                            hp = hp.add(1);
+                            ptr = ptr.add(1);
+                            *hp = (*ptr).wrapping_add(update_size);
+                            hp = hp.add(1);
+                            ptr = ptr.add(1);
+                            while n > 0 {
+                                n -= 1;
+                                *hp = *ptr;
+                                hp = hp.add(1);
+                                ptr = ptr.add(1);
+                            }
+                            *nhp.add(slot + 2) = bits(res);
+                            res = boxed(nhp);
+                        }
+                        HAMT_SUBTAG_NODE_BITMAP | HAMT_SUBTAG_HEAD_BITMAP => {
+                            let is_head = hdr & HEADER_MAP_SUBTAG_MASK == HAMT_SUBTAG_HEAD_BITMAP;
+                            let mut slot = sp.pop() as u32;
+                            let bp = sp.pop() as u32;
+                            let mut n = sp.pop() as u32;
+                            let hval = map_header_val(hdr);
+                            *hp = header(if is_head { 3 } else { 1 }, (hval | bp) as u16);
+                            hp = hp.add(1);
+                            ptr = ptr.add(1);
+                            if is_head {
+                                *hp = (*ptr).wrapping_add(update_size);
+                                hp = hp.add(1);
+                                ptr = ptr.add(1);
+                            }
+                            n -= slot;
+                            while slot > 0 {
+                                slot -= 1;
+                                *hp = *ptr;
+                                hp = hp.add(1);
+                                ptr = ptr.add(1);
+                            }
+                            *hp = bits(res);
+                            hp = hp.add(1);
+                            if hval & bp != 0 {
+                                ptr = ptr.add(1);
+                                n -= 1;
+                            }
+                            while n > 0 {
+                                n -= 1;
+                                *hp = *ptr;
+                                hp = hp.add(1);
+                                ptr = ptr.add(1);
+                            }
+                            if is_head && (hval | bp) == 0xffff {
+                                *nhp = MAP_HEADER_HAMT_HEAD_ARRAY;
+                            }
+                            res = boxed(nhp);
+                        }
+                        _ => {
+                            // collision node: is_arity_value(hdr)
+                            let mut n = (hdr >> 6) as usize;
+                            let is_insert = sp.pop() != 0;
+                            let slot = sp.pop() as usize;
+                            n += usize::from(is_insert);
+                            *hp = (n as u64) << 6;
+                            hp = hp.add(1);
+                            ptr = ptr.add(1);
+                            let mut ix = 0;
+                            while ix < slot {
+                                ix += 1;
+                                *hp = *ptr;
+                                hp = hp.add(1);
+                                ptr = ptr.add(1);
+                            }
+                            *hp = bits(res);
+                            hp = hp.add(1);
+                            ix += 1;
+                            if !is_insert {
+                                ptr = ptr.add(1);
+                            }
+                            while ix < n {
+                                ix += 1;
+                                *hp = *ptr;
+                                hp = hp.add(1);
+                                ptr = ptr.add(1);
+                            }
+                            res = boxed(nhp);
+                        }
+                    }
+                }
+                _ => bad_primary_tag(node),
+            }
+            if sp.is_empty() {
+                return res;
+            }
+        }
+    }
 }
 
 /// Gets map elements from loader triplets and writes them into the compiled destinations.

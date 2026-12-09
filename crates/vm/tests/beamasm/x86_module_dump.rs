@@ -20,6 +20,7 @@
 //! (`beamasm_emit_call_nif`). A dump whose only function is `call_nif` is compared against
 //! that stub, not the original `.beam`.
 
+use arinsal_test_child::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -64,7 +65,7 @@ fn otp_root() -> Option<&'static Path> {
                 "-eval",
                 "io:format(\"~s\",[code:root_dir()]),halt().",
             ])
-            .output()
+            .output_polled()
             .ok()?;
         output
             .status
@@ -223,20 +224,20 @@ fn assemble_nif_stub(dump_function: &DumpFunction) -> Result<(Vec<u8>, Vec<OpSpa
         });
     };
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-    ba.emit_aligned_label(ArgVal::Label(1), ArgVal::Word(8))
+    ba.emit_aligned_label(ArgVal::label(1), ArgVal::word(8))
         .map_err(|error| format!("aligned_label: {error:?}"))?;
     push(&ba, "aligned_label_Lt", start);
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
     ba.emit_i_func_info(
-        ArgVal::Word(1),
-        ArgVal::Immediate(atom_word(module.0)),
-        ArgVal::Immediate(atom_word(function.0)),
-        ArgVal::Word(arity),
+        ArgVal::word(1),
+        ArgVal::immed(atom_word(module.0)),
+        ArgVal::immed(atom_word(function.0)),
+        ArgVal::word(arity),
     )
     .map_err(|error| format!("i_func_info: {error:?}"))?;
     push(&ba, "i_func_info_IaaI", start);
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-    ba.emit_aligned_label(ArgVal::Label(2), ArgVal::Word(8))
+    ba.emit_aligned_label(ArgVal::label(2), ArgVal::word(8))
         .map_err(|error| format!("aligned_label: {error:?}"))?;
     push(&ba, "aligned_label_Lt", start);
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
@@ -245,9 +246,9 @@ fn assemble_nif_stub(dump_function: &DumpFunction) -> Result<(Vec<u8>, Vec<OpSpa
     push(&ba, "i_breakpoint_trampoline", start);
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
     ba.emit_call_nif(
-        ArgVal::Word(words[0]),
-        ArgVal::Word(words[1]),
-        ArgVal::Word(words[2]),
+        ArgVal::word(words[0]),
+        ArgVal::word(words[1]),
+        ArgVal::word(words[2]),
     )
     .map_err(|error| format!("call_nif: {error:?}"))?;
     push(&ba, "call_nif_WWW", start);

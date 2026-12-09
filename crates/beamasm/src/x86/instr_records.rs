@@ -2,6 +2,7 @@
 //!
 //! Port of erts/emulator/beam/jit/x86/instr_records.cpp, OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_term::{Term, atoms};
 use arinsal_x64::enc::CondCode;
 
@@ -96,11 +97,11 @@ impl BeamModuleAssembler {
         let exported = Term::atom(atoms::TRUE).word();
         self.cmp_arg_mem(
             emit_boxed_val(boxed_ptr, RECORD_DEFINITION_IS_EXPORTED, 8),
-            ArgVal::Immediate(exported),
+            ArgVal::immed(exported),
             ARG1,
         )?;
 
-        if scope == ArgVal::Immediate(Term::atom(atoms::EXTERNAL).word()) {
+        if scope == ArgVal::immed(Term::atom(atoms::EXTERNAL).word()) {
             self.preserve_cache(&[], &[], |m| m.asm.jcc(CondCode::NE, fail))
         } else {
             let next = self.asm.new_label();
@@ -110,7 +111,7 @@ impl BeamModuleAssembler {
                 .ok_or(AsmError::Operand("record access without module atom"))?;
             self.cmp_arg_mem(
                 emit_boxed_val(boxed_ptr, RECORD_DEFINITION_MODULE, 8),
-                ArgVal::Immediate(Term::atom(module).word()),
+                ArgVal::immed(Term::atom(module).word()),
                 ARG1,
             )?;
             self.preserve_cache(&[], &[], |m| m.asm.jcc(CondCode::NE, fail))?;
@@ -250,7 +251,13 @@ impl BeamModuleAssembler {
         self.mov_arg_to_reg(ARG3, id)?;
         self.mov_arg_to_reg(ARG4, name)?;
         self.asm.emit_enter_runtime(Update::HEAP_ALLOC)?;
-        let function = if matches!(id, ArgVal::Immediate(_)) {
+        let function = if matches!(
+            id,
+            ArgVal {
+                ty: Type::Immediate,
+                ..
+            }
+        ) {
             addr(erl_get_local_record_field as *const ())
         } else {
             addr(erl_get_record_field as *const ())

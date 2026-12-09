@@ -6,7 +6,7 @@
 //! thread delivers them in order. `SYS_MSG_TYPE_PROC_MSG` is sent by `erts_send_sys_msg_proc`.
 
 use crate::Pid;
-use crate::natives::sys::{printf_t, reset_system_logger};
+use crate::erl_printf::printf_t;
 use crate::process::Message;
 use crate::trace::ErtsTracer;
 use arinsal_term::raw::{Cons, Tuple};
@@ -328,47 +328,14 @@ extern "C" fn sys_msg_dispatcher_func(_unused: *mut std::ffi::c_void) -> *mut st
             erts_thr_progress_finalize_wait(tpd);
             erts_thr_progress_active(tpd, true);
         }
-        batch.for_each(
-            || {
-                if crate::thr_progress::erts_thr_progress_update(tpd) {
-                    crate::thr_progress::erts_thr_progress_leader_update(tpd);
-                }
-            },
-            |smqp| {
-                debug_assert!(!smqp.term.is_non_value());
-                dispatch(smqp);
-                drop(smqp.heap.take());
-                smqp.term = Term::NON_VALUE;
-            },
-        );
+        batch.for_each(|smqp| {
+            if crate::thr_progress::erts_thr_progress_update(tpd) {
+                crate::thr_progress::erts_thr_progress_leader_update(tpd);
+            }
+            dispatch(smqp);
+            drop(smqp.heap.take());
+        });
     }
-}
-
-/// `func(from, to, msg, bp)` of each system message the dispatcher has not delivered yet: those
-/// still queued and those left of the batch it delivers. `to` is the receiver the dispatcher
-/// reads, `NIL` for a `SYS_MSG_TYPE_PROC_MSG`. The caller blocks thread progress.
-// Port of erts/emulator/beam/erl_trace.c (erts_debug_foreach_sys_msg_in_q), OTP-29.1.1.
-pub(crate) fn erts_debug_foreach_sys_msg_in_q(
-    mut func: impl FnMut(Term, Term, Term, Option<&arinsal_term::message::MessageHeap>),
-) {
-    debug_assert!(arinsal_thr_progress::erts_thr_progress_is_blocking());
-    SYS_MESSAGE_QUEUE.lock().debug_foreach(|sm| {
-        let to = match sm.ty {
-            SysMsgType::Sysmon => sm
-                .session
-                .as_ref()
-                .expect("system monitor queue session")
-                .get()
-                .system_monitor
-                .receiver(),
-            SysMsgType::Sysprof => erts_get_system_profile(),
-            SysMsgType::Errlgr => erts_get_system_logger(),
-            SysMsgType::ProcMsg => Term::NIL,
-        };
-        if !sm.term.is_non_value() {
-            func(sm.from, to, sm.term, sm.heap.as_ref());
-        }
-    });
 }
 
 // The per-message body of `sys_msg_dispatcher_func`.
@@ -395,7 +362,7 @@ fn dispatch(smqp: &mut SysMsgQ) {
             return disp_failure(smqp, receiver);
         }
         // Bad logger process: reset to the kernel `logger` process and retry.
-        reset_system_logger();
+        erts_set_system_logger(Term::atom(arinsal_term::atoms::LOGGER));
         receiver = Term::atom(atoms::LOGGER);
     }
     if receiver == Term::atom(atoms::LOGGER) {

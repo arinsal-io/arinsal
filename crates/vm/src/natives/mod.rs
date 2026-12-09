@@ -7,6 +7,7 @@ pub(crate) mod beam_debug;
 pub(crate) mod bif;
 pub(crate) mod bif_phash2;
 pub(crate) mod binary;
+pub(crate) mod erl_alloc;
 pub(crate) mod erl_arith;
 pub(crate) mod erl_bif_atomics;
 pub(crate) mod erl_bif_binary;
@@ -51,7 +52,6 @@ pub(crate) mod external;
 pub(crate) mod external_dec;
 pub(crate) mod misc;
 pub(crate) mod register;
-pub(crate) mod sys;
 
 pub(crate) mod code;
 pub(crate) mod ets;
@@ -65,14 +65,14 @@ pub(crate) mod raw;
 /// Initialize the static exports owned by erts modules before any process can trap to them.
 // Port of the per-module init functions that call `erts_init_trap_export`, OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    sys::init_trap_exports();
+    crate::natives::bif::init_trap_exports();
     code::init_trap_exports();
     erl_bif_chksum::init_trap_exports();
     erl_bif_guard::init_trap_exports();
     erl_bif_info::init_trap_exports();
     erl_bif_persistent::init_trap_exports();
     erl_bif_dist::init_trap_exports();
-    sys::alloc_info::init_trap_exports();
+    erl_alloc::alloc_info::init_trap_exports();
     erl_bif_re::init_trap_exports();
     erl_ptab::init_trap_exports();
     external::init_trap_exports();

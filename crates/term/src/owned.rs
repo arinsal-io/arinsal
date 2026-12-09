@@ -155,12 +155,11 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                         .map_err(|_| TermError::SystemLimit)?;
                     values.push(crate::fun::export_lambda(module, function, *arity));
                 }
-                OwnedTerm::Fun { pid, free_vars, .. } => {
+                OwnedTerm::Fun { free_vars, .. } => {
                     tasks.push(Task::Fun(value));
                     for free in free_vars.iter().rev() {
                         tasks.push(Task::Visit(free));
                     }
-                    tasks.push(Task::Visit(pid));
                 }
                 OwnedTerm::Record { fields, .. } => {
                     // Port of erts/emulator/beam/external.c:5257, OTP-29.1.1.
@@ -181,8 +180,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                 free_vars,
                 ..
             }) => {
-                let start = values.len() - free_vars.len() - 1;
-                let pid = values[start];
+                let start = values.len() - free_vars.len();
                 let module = global_atoms()
                     .intern(module)
                     .map_err(|_| TermError::SystemLimit)?;
@@ -195,12 +193,10 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     index: *index,
                     old_index: *old_index,
                     old_uniq: *old_uniq,
-                    pid,
-                    dispatch: Default::default(),
-                    dispatch_epoch: Default::default(),
                 };
-                // Port of erts/emulator/beam/external.c:5162-5168, OTP-29.1.1.
-                let fun = builder.local_fun(&entry, &values[start + 1..])?;
+                // Port of erts/emulator/beam/external.c:5162-5168, OTP-29.1.1: the creator pid
+                // of the NEW_FUN_EXT is discarded.
+                let fun = builder.local_fun(&entry, &values[start..])?;
                 values.truncate(start);
                 values.push(fun);
             }
@@ -401,7 +397,8 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                             for value in free_vars.iter().rev() {
                                 tasks.push(Task::Visit(Term(*value)));
                             }
-                            tasks.push(Task::Visit(entry.pid));
+                            // `enc_term` encodes `erts_init_process_id` as the creator pid.
+                            tasks.push(Task::Visit(crate::ptab::erts_init_process_id()));
                         }
                     }
                 }

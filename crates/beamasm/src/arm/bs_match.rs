@@ -3,6 +3,7 @@
 //! Port of erts/emulator/beam/jit/arm/instr_bs.cpp and beam_jit_bs.cpp, OTP-29.1.1.
 
 use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, TMP1, is_register_backed};
+use crate::common::args::Type;
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
@@ -97,14 +98,17 @@ impl BeamModuleAssembler {
         live: u32,
         ctx: ArgVal,
     ) -> Result<(), ModuleError> {
-        let index = match ctx {
-            ArgVal::X(index) => index,
+        let index = match ctx.untyped() {
+            ArgVal {
+                ty: Type::XReg,
+                val: index,
+            } => index as u32,
             _ => return self.emit_test_heap(need, live),
         };
         if index < live {
             return self.emit_test_heap(need, live);
         }
-        let parked = ArgVal::X(live);
+        let parked = ArgVal::xreg(live);
         let value = self.source_reg(ctx)?;
         self.store_x(parked, value)?;
         self.emit_test_heap(need, live + 1)?;

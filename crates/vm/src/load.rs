@@ -253,6 +253,7 @@ fn beam_load_finalize_code(
 mod purge_free_tests {
     use crate::code_ix::erts_active_code_ix;
     use crate::module::erts_get_module;
+    use arinsal_test_child::CommandExt as _;
     use std::process::Command;
 
     fn beam(source: &str) -> Option<Vec<u8>> {
@@ -263,7 +264,7 @@ mod purge_free_tests {
             .arg("-o")
             .arg(&dir)
             .arg(dir.join("purge_free_mod.erl"))
-            .status()
+            .status_polled()
             .ok()?;
         let bytes = status
             .success()

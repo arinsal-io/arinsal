@@ -15,14 +15,6 @@ pub(crate) enum DirtyDone {
     Bif(crate::natives::bif::DirtyBifDone, crate::EmptyProcess),
 }
 
-/// Whether the process whose NIF is running is exiting.
-///
-/// The dirty NIF environment points to a shadow process whose `next` links to the real
-/// process, where erts reads `c_p->state` directly.
-pub(crate) fn current_process_exiting() -> bool {
-    crate::natives::nif::current_process_exiting()
-}
-
 impl Process {
     /// Take back a finished dirty job: what its shadow process built moves onto the process
     /// heap when it fits, and stays in heap fragments otherwise; the shadow process returns to

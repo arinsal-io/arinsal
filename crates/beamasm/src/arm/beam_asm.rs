@@ -2,6 +2,7 @@
 //! `emit_leave_runtime`) and erts/emulator/beam/jit/arm/instr_common.cpp (`emit_validate`),
 //! OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_a64::{
     buf::{BufferError, CodeBuffer},
     enc::{Emitter, EncodeError, Gpr, Shift},
@@ -90,11 +91,13 @@ pub(crate) fn lea_sched_ref(e: &mut Emitter, dst: Gpr, offset: u32) -> Result<()
 /// X registers arm64 keeps in machine registers (`num_register_backed_xregs`).
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:136-139, OTP-29.1.1.
 pub(crate) const NUM_REGISTER_BACKED_XREGS: u32 = 6;
+/// [`NUM_REGISTER_BACKED_XREGS`] as the type of an `ArgVal`'s `val`, for patterns.
+pub(crate) const NUM_REGISTER_BACKED_XREGS_U64: u64 = NUM_REGISTER_BACKED_XREGS as u64;
 
 /// Whether `arg` is an X register cached in a machine register.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1460-1469 (isRegisterBacked), OTP-29.1.1.
 pub(crate) fn is_register_backed(arg: crate::common::args::ArgVal) -> bool {
-    matches!(arg, crate::common::args::ArgVal::X(index) if index < NUM_REGISTER_BACKED_XREGS)
+    matches!(arg.untyped(), crate::common::args::ArgVal { ty: Type::XReg, val: index } if index < NUM_REGISTER_BACKED_XREGS as u64)
 }
 
 /// Selects process fields synchronized at a native/runtime boundary.

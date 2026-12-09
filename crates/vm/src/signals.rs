@@ -719,7 +719,7 @@ fn run_request(
             return 0;
         }
         // BEAMASM does not use negative reductions for save_calls (`ERTS_REDS_LEFT` is `fcalls`).
-        let gc_reds = crate::natives::sys::copy_literal_area(c_p, in_reds);
+        let gc_reds = crate::natives::beam_bif_load::copy_literal_area(c_p, in_reds);
         if raw::process_flags_word(c_p) & F_DIRTY_CLA != 0 {
             raw::save_dirty_task(c_p, pending);
             return gc_reds;
@@ -757,7 +757,7 @@ pub(crate) fn execute_dirty_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerDat
             raw::set_process_flag(c_p, F_DIRTY_CLA, needed);
         }
         if raw::process_flags_word(c_p) & F_DIRTY_CLA != 0 {
-            crate::natives::sys::copy_literal_area(c_p, raw::process_fcalls(c_p));
+            crate::natives::beam_bif_load::copy_literal_area(c_p, raw::process_fcalls(c_p));
         }
     }
     // erl_process.c:11181-11194 (erts_execute_dirty_system_task), OTP-29.1.1.
@@ -1212,7 +1212,7 @@ pub(crate) fn is_process_alive_2(
             // Port of erl_bif_info.c:4053-4056: if we have incoming signals, handle them
             // before returning `ok`.
             if c_p.has_incoming_signals() {
-                return crate::natives::sys::handle_signals_from_return(
+                return crate::natives::bif::handle_signals_from_return(
                     p,
                     Term::from(pid),
                     Term::atom(arinsal_term::atoms::OK),

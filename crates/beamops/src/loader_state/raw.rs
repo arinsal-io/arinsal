@@ -289,7 +289,8 @@ impl LoaderState {
     }
 
     /// `f(tmp_op->op, tmp_op->a, stp)` with `tmp_op = stp->genop`, as `load_code` hands the
-    /// selected instruction to `beam_load_emit_op(stp, tmp_op)`.
+    /// selected instruction to `beam_load_emit_op(stp, tmp_op)`, which massages `tmp_op->a`
+    /// in place.
     ///
     /// # Safety
     ///
@@ -299,15 +300,16 @@ impl LoaderState {
     // Port of erts/emulator/beam/beam_load.c:648-650 (load_code), OTP-29.1.1.
     pub unsafe fn with_genop<R>(
         &mut self,
-        f: impl FnOnce(u16, &[BeamOpArg], &mut LoaderState) -> R,
+        f: impl FnOnce(u16, &mut [BeamOpArg], &mut LoaderState) -> R,
     ) -> R {
         let genop = self.genop.expect("the chain has an instruction");
-        let op: *const crate::beam_op::BeamOp = self.ops.op(genop);
+        let op: *mut crate::beam_op::BeamOp = self.ops.op_mut(genop);
         // SAFETY: `op` is in a `LOADER_TMP` block of `stp->op_allocator`, not inside `stp`, and
         // its operands are its own `def_args` or a block of their own. The blocks stay until
         // `beamopallocator_dtor`, and the caller guarantees `f` neither frees nor rewrites an
-        // operation, so the operation stays as it is while the view lives.
-        let (opcode, args) = unsafe { ((*op).op as u16, (*op).args()) };
+        // operation through `stp`, so the operands view is the only access to them while it
+        // lives.
+        let (opcode, args) = unsafe { ((*op).op as u16, (*op).args_arity_mut()) };
         f(opcode, args, self)
     }
 

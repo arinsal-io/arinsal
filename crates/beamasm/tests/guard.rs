@@ -14,14 +14,14 @@ use similar_asserts::assert_eq;
 fn typed_atom_exact_compare_only_emits_a_compare_and_branch() {
     let mut asm = BeamModuleAssembler::new();
     let atom = TypedArg::new(
-        ArgVal::X(0),
+        ArgVal::xreg(0),
         ArgType {
             union_bits: type_id::ATOM,
             ..ArgType::ANY
         },
     );
-    asm.emit_is_eq_exact(atom, ArgVal::X(1), 2).unwrap();
-    asm.emit_is_ne_exact(atom, ArgVal::X(1), 2).unwrap();
+    asm.emit_is_eq_exact(atom, ArgVal::xreg(1), 2).unwrap();
+    asm.emit_is_ne_exact(atom, ArgVal::xreg(1), 2).unwrap();
     assert_eq!(asm.code_offset(), 16);
 }
 
@@ -33,9 +33,9 @@ fn exact_comparisons_against_small_and_atom_immediates_are_inline() {
         arinsal_term::Term::atom(arinsal_term::atoms::TRUE),
     ] {
         let before = asm.code_offset();
-        let right = ArgVal::Immediate(term.tagged_word());
-        asm.emit_is_eq_exact(ArgVal::X(0), right, 2).unwrap();
-        asm.emit_is_ne_exact(ArgVal::X(0), right, 2).unwrap();
+        let right = ArgVal::immed(term.tagged_word());
+        asm.emit_is_eq_exact(ArgVal::xreg(0), right, 2).unwrap();
+        asm.emit_is_ne_exact(ArgVal::xreg(0), right, 2).unwrap();
         assert_eq!(asm.code_offset() - before, 16);
     }
 }

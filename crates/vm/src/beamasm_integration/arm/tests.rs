@@ -4,6 +4,7 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::Term;
+use arinsal_test_child::CommandExt as _;
 use similar_asserts::assert_eq;
 use std::path::Path;
 
@@ -50,7 +51,7 @@ fn compile_fixture() -> Vec<u8> {
         .args(["120", "erlc", "-o"])
         .arg(&dir)
         .arg(source)
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),

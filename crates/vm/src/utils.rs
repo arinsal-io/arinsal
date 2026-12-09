@@ -1,13 +1,15 @@
-//! Logger messaging of the emulator.
+//! Logger messaging and term building of the emulator.
 //!
 //! Port of erts/emulator/beam/utils.c (`do_allocate_logger_message`, `do_send_logger_message`,
-//! `do_send_to_logger`, `do_send_term_to_logger`, `erts_send_*_to_logger*`), OTP-29.1.1.
+//! `do_send_to_logger`, `do_send_term_to_logger`, `erts_send_*_to_logger*`, `erts_bld_uint`,
+//! `erts_bld_sint64`, `erts_bld_tuplev`, `erts_bld_list`, `erts_bld_2tup_list`,
+//! `buf_to_intlist`, `erts_bld_string`), OTP-29.1.1.
 //! The sender of every event is `erts_get_current_pid()`: callers do not name one.
 
 use crate::erl_trace::erts_queue_error_logger_message;
 use arinsal_erts_process::sched_random::erts_sched_local_random;
 use arinsal_term::message::{MessageHeap, MessageHeapBlock};
-use arinsal_term::{ProcessHeap, Term, TermBuilder, TermError, atoms};
+use arinsal_term::{HeapAlloc, ProcessHeap, Term, TermBuilder, TermError, atoms};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// `saved_emu_args`: the emulator's `argv` as `early_init` received it.
@@ -157,6 +159,106 @@ fn do_send_logger_message(
         from.unwrap_or(Term::NIL),
         (term, Some(MessageHeap::Heap(message_heap))),
     );
+}
+
+/// Heap words required by `erts_bld_uint` for an unsigned 64-bit value.
+// Port of erts/emulator/beam/utils.c (erts_bld_uint), OTP-29.1.1.
+#[inline]
+pub(crate) fn uint_words(value: u64) -> usize {
+    2 * usize::from(value > arinsal_term::MAX_SMALL as u64)
+}
+
+/// Heap words required by `erts_bld_sint64` for a signed 64-bit value.
+// Port of erts/emulator/beam/utils.c (erts_bld_sint64), OTP-29.1.1.
+#[inline]
+pub(crate) fn sint_words(value: i64) -> usize {
+    2 * usize::from(Term::small(value).is_none())
+}
+
+/// Build a Unicode codepoint list onto `Term::NIL` using `2 * text.chars().count()` words.
+// Port of erts/emulator/beam/utils.c (buf_to_intlist / erts_bld_string), OTP-29.1.1.
+pub(crate) fn bld_char_list<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    text: &str,
+) -> Term {
+    let mut list = Term::NIL;
+    for ch in text.chars().rev() {
+        list = builder.cons(Term::make_small(ch as i64), list);
+    }
+    list
+}
+
+/// Prepend byte-valued small integers onto `tail` using `2 * bytes.len()` words.
+// Port of erts/emulator/beam/utils.c (buf_to_intlist), OTP-29.1.1.
+pub(crate) fn bld_bytes_list<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    bytes: &[u8],
+    mut tail: Term,
+) -> Term {
+    for &byte in bytes.iter().rev() {
+        tail = builder.cons(Term::make_small(i64::from(byte)), tail);
+    }
+    tail
+}
+
+/// Prepend `{key, value}` onto `tail` using `5` words (`TUPLE2` + `CONS`).
+// Port of erts/emulator/beam/utils.c (erts_bld_2tup_list), OTP-29.1.1.
+#[inline]
+pub(crate) fn bld_kv_cons<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    key: Term,
+    value: Term,
+    tail: Term,
+) -> Term {
+    let pair = builder.tuple2(key, value);
+    builder.cons(pair, tail)
+}
+
+/// Build a tuple directly in reserved heap words without a `Result` error path.
+// Port of erts/emulator/beam/utils.c (erts_bld_tuplev), OTP-29.1.1.
+pub(crate) fn bld_tuple<H: HeapAlloc + ?Sized>(
+    builder: &mut TermBuilder<'_, H>,
+    elems: &[Term],
+) -> Term {
+    if elems.is_empty() {
+        return arinsal_term::global_empty_tuple();
+    }
+    let mut block = builder.reserve_boxed_words(1 + elems.len(), 0);
+    block.write_header((elems.len() as u64) << 6);
+    for &elem in elems {
+        block.write_term(elem);
+    }
+    block.finish()
+}
+
+/// `erts_bld_uint` on the process heap: a small, or a bignum when it does not fit.
+// Port of erts/emulator/beam/utils.c (erts_bld_uint), OTP-29.1.1.
+pub(crate) fn non_neg(p: &mut crate::CP<'_>, value: u64) -> Term {
+    if let Ok(value) = i64::try_from(value)
+        && let Some(term) = Term::small(value)
+    {
+        return term;
+    }
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    TermBuilder::new(&mut heap).int_from_u64(value)
+}
+
+/// `erts_bld_tuplev` on the process heap.
+// Port of erts/emulator/beam/utils.c (erts_bld_tuplev), OTP-29.1.1.
+pub(crate) fn tuple(p: &mut crate::CP<'_>, terms: &[Term]) -> Term {
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    bld_tuple(&mut TermBuilder::new(&mut heap), terms)
+}
+
+/// `erts_bld_list` on the process heap.
+// Port of erts/emulator/beam/utils.c (erts_bld_list), OTP-29.1.1.
+pub(crate) fn cons_list(p: &mut crate::CP<'_>, terms: &[Term]) -> Term {
+    let mut list = Term::NIL;
+    for term in terms.iter().rev() {
+        let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+        list = TermBuilder::new(&mut heap).cons(*term, list);
+    }
+    list
 }
 
 #[cfg(test)]

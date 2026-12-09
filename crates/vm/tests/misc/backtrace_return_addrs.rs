@@ -5,6 +5,7 @@
 //! lines: the target prints it while it handles the signal, so it is a running process.
 
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -56,7 +57,7 @@ fn run_eval(program: &std::path::Path, dir: &std::path::Path, eval: &str) -> Str
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_reaped()
         .unwrap_or_else(|e| panic!("spawn {}: {e}", program.display()));
     let started = Instant::now();
     while child.try_wait().expect("wait").is_none() {

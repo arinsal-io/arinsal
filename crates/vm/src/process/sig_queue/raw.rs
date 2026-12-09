@@ -208,13 +208,15 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
             match sigtag::op(tag) {
                 sigtag::OP_ADJ_MSGQ => {
                     match sigtag::ty(tag) {
-                        sigtag::TYPE_CLA => crate::natives::sys::handle_cla_exiting(
-                            &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
-                            process.pid(),
-                            signal,
-                        ),
+                        sigtag::TYPE_CLA => {
+                            crate::process::sig_queue::adj_msgq::handle_cla_exiting(
+                                &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
+                                process.pid(),
+                                signal,
+                            )
+                        }
                         sigtag::TYPE_OFF_HEAP => {
-                            crate::natives::sys::handle_move_msgq_off_heap_exiting(
+                            crate::process::sig_queue::adj_msgq::handle_move_msgq_off_heap_exiting(
                                 &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
                                 signal,
                             )
@@ -244,13 +246,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 sigtag::OP_EXIT | sigtag::OP_EXIT_LINKED | sigtag::OP_MONITOR_DOWN
                     if sigtag::is_gen_exit(tag) =>
                 {
-                    drop(signal);
-                    continue;
-                }
-                // erl_proc_sig_queue.c (erts_proc_sig_handle_exit): NIF_SELECT,
-                // PERSISTENT_MON_MSG and ALTACT_MSG signals are `erts_cleanup_messages(sig)`. An
-                // ALTACT_MSG signal carries no value: its data is its info tuple and fragment.
-                sigtag::OP_NIF_SELECT | sigtag::OP_PERSISTENT_MON_MSG | sigtag::OP_ALTACT_MSG => {
                     drop(signal);
                     continue;
                 }
@@ -499,21 +494,23 @@ pub(crate) unsafe fn handle_cont_signals(
                         (limit - cnt).max(min_adj_limit)
                     };
                     let adj_cnt = match sigtag::ty(tag) {
-                        sigtag::TYPE_CLA => crate::natives::sys::handle_cla(
+                        sigtag::TYPE_CLA => crate::process::sig_queue::adj_msgq::handle_cla(
                             &mut crate::CP::bif_p(c_p.cast()),
                             next,
                             signal,
                             adj_limit,
                             &mut delayed,
                         ),
-                        sigtag::TYPE_OFF_HEAP => crate::natives::sys::handle_move_msgq_off_heap(
-                            &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
-                            &(*c_p).heap.abi.state,
-                            next,
-                            signal,
-                            adj_limit,
-                            &mut delayed,
-                        ),
+                        sigtag::TYPE_OFF_HEAP => {
+                            crate::process::sig_queue::adj_msgq::handle_move_msgq_off_heap(
+                                &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
+                                &(*c_p).heap.abi.state,
+                                next,
+                                signal,
+                                adj_limit,
+                                &mut delayed,
+                            )
+                        }
                         _ => unreachable!("invalid adjust-message-queue signal type"),
                     };
                     limit += adj_cnt;

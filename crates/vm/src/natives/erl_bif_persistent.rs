@@ -1,7 +1,7 @@
 // Port of erts/emulator/beam/erl_bif_persistent.c, OTP-29.1.1.
 mod raw;
 
-use super::{bif, sys};
+use super::bif;
 use crate::{ProcRef, psflg};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_pterm::{CopyBudget, EraseContext, PutContext, TableUpdate};
@@ -566,7 +566,7 @@ fn publish(p: &mut crate::CP<'_>, update: TableUpdate, reds: usize, result: Term
     bif::bump_reds(p, i32::try_from(reds).unwrap_or(i32::MAX));
     yield_to(
         p,
-        sys::bif_return_trap_export(),
+        crate::natives::bif::bif_return_trap_export(),
         &[result, Term::atom(atoms::UNDEFINED)],
     )
 }

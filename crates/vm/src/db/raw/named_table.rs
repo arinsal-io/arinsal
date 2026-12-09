@@ -1,16 +1,17 @@
 //! Port of erts/emulator/beam/erl_db.c (meta_name_tab), OTP-29.1.1.
 
 use crate::db::db_alloc::ets_misc_mem_add;
-use crate::db::{DbTable, db_lock_free};
+use crate::db::{DbTable, ErtsDbSpinCount, db_lock_free};
 use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
 use arinsal_term::{Atom, Term};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-pub(in crate::db) const META_NAME_TAB_BUCKET_COUNT: usize = 8192;
+/// `DB_DEF_MAX_TABS` (erl_db.h): the floor of `db_max_tabs`.
+const DB_DEF_MAX_TABS: i32 = 8192;
 const META_NAME_TAB_LOCK_COUNT: usize = 256;
 
 #[repr(C)]
@@ -54,36 +55,48 @@ struct BucketLock(parking_lot::Mutex<()>);
 /// `meta_name_tab`: the bucket array, allocated once by [`init_db`] before any scheduler runs.
 // Port of erts/emulator/beam/erl_db.c:395 (meta_name_tab), OTP-29.1.1.
 static META_NAME_TAB: AtomicPtr<Bucket> = AtomicPtr::new(ptr::null_mut());
+/// `meta_name_tab_mask`: bucket count minus one, sized by [`init_db`] from `db_max_tabs`.
+// Port of erts/emulator/beam/erl_db.c:396 (meta_name_tab_mask), OTP-29.1.1.
+static META_NAME_TAB_MASK: AtomicUsize = AtomicUsize::new(0);
 
 // Port of erts/emulator/beam/erl_db.c:378 (meta_name_tab_locks), OTP-29.1.1.
 static META_NAME_TAB_LOCKS: [BucketLock; META_NAME_TAB_LOCK_COUNT] =
     [const { BucketLock(parking_lot::const_mutex(())) }; META_NAME_TAB_LOCK_COUNT];
 
-/// Allocate and publish `meta_name_tab`. The emulator calls this once from `erl_init` before
-/// the schedulers start.
-// Port of erts/emulator/beam/erl_db.c:4801 (init_db: meta_name_tab), OTP-29.1.1.
-pub fn init_db(schedulers: usize, busy_wait_threshold: &str) {
-    // Port of erts/emulator/beam/erl_db.c (init_db, ErtsDbSpinCount), OTP-29.1.1.
-    const MAX_SPIN_COUNT: usize = (1 << 15) - 1;
-    let spin_count = match busy_wait_threshold {
-        "none" => 0,
-        "very_short" => 100,
-        "short" => (200 + schedulers * 50).min(1000) as i32,
-        "medium" => -1,
-        "long" => (2000 + schedulers * 100).min(15_000) as i32,
-        "very_long" => (15_000 + schedulers * 500).min(MAX_SPIN_COUNT) as i32,
-        "extremely_long" => MAX_SPIN_COUNT as i32,
-        _ => unreachable!("erl_start validated the ETS busy wait threshold"),
+/// `init_db(db_spin_count)`: the ETS rwlock spin count, then `meta_name_tab` sized from
+/// `db_max_tabs`. The emulator calls this once from `erl_init` before the schedulers start.
+// Port of erts/emulator/beam/erl_db.c:4732 (init_db), OTP-29.1.1.
+pub fn init_db(schedulers: usize, db_spin_count: ErtsDbSpinCount) {
+    // Internal limit.
+    const MAX_SPIN_COUNT: i32 = (1 << 15) - 1;
+    let schedulers = schedulers as i32;
+    let spin_count = match db_spin_count {
+        ErtsDbSpinCount::None => 0,
+        ErtsDbSpinCount::VeryLow => 100,
+        ErtsDbSpinCount::Low => (200 + schedulers * 50).min(1000),
+        ErtsDbSpinCount::High => (2000 + schedulers * 100).min(15_000),
+        ErtsDbSpinCount::VeryHigh => (15_000 + schedulers * 500).min(MAX_SPIN_COUNT),
+        ErtsDbSpinCount::ExtremelyHigh => MAX_SPIN_COUNT,
+        ErtsDbSpinCount::Normal => -1,
     };
     crate::db::ERTS_ETS_RWMTX_SPIN_COUNT.store(spin_count, Ordering::Relaxed);
     if !META_NAME_TAB.load(Ordering::Acquire).is_null() {
         return;
     }
-    let bytes = META_NAME_TAB_BUCKET_COUNT * size_of::<Bucket>();
+    let user_requested = crate::db::USER_REQUESTED_DB_MAX_TABS.load(Ordering::Relaxed);
+    let db_max_tabs = user_requested.max(DB_DEF_MAX_TABS);
+    crate::db::DB_MAX_TABS.store(db_max_tabs, Ordering::Relaxed);
+    // erts_fit_in_bits_int32(db_max_tabs - 1): at most 31 bits, below SMALL_BITS, so the
+    // "Max limit for ets tabled too high" exit of erts cannot trigger on a 64-bit build.
+    let bits = u32::BITS - ((db_max_tabs - 1) as u32).leading_zeros();
+    let mask = (1usize << bits) - 1;
+    META_NAME_TAB_MASK.store(mask, Ordering::Relaxed);
+    let bucket_count = mask + 1;
+    let bytes = bucket_count * size_of::<Bucket>();
     let buckets = AllocBlock::new(ErtsAlcType::DB_TABLES, bytes / size_of::<u64>())
         .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_TABLES, bytes));
     let base = buckets.into_raw().cast::<Bucket>().as_ptr();
-    for index in 0..META_NAME_TAB_BUCKET_COUNT {
+    for index in 0..bucket_count {
         // SAFETY: DB_TABLES owns this entire array of aligned, as-yet uninitialized buckets.
         unsafe {
             let bucket = base.add(index);
@@ -119,7 +132,7 @@ pub fn init_db(schedulers: usize, busy_wait_threshold: &str) {
 // meta_name_tab_bucket), OTP-29.1.1.
 #[inline(always)]
 fn meta_name_tab_bucket(name: Atom) -> (&'static Bucket, usize) {
-    let index = name.0 as usize & (META_NAME_TAB_BUCKET_COUNT - 1);
+    let index = name.0 as usize & META_NAME_TAB_MASK.load(Ordering::Relaxed);
     let base = META_NAME_TAB.load(Ordering::Relaxed);
     debug_assert!(!base.is_null());
     // SAFETY: init_db published the fixed, initialized bucket array before any table existed,

@@ -12,8 +12,10 @@ use crate::Pid;
 use crate::natives::bif::{
     bif_badarg, bif_trap_export, erts_bif_prep_error, erts_bif_prep_trap_ret,
 };
+use crate::utils::{non_neg, tuple};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{HeapAlloc, HeapReservation, Term, TermBuilder, atoms, global_atoms};
+use arinsal_term::exc::EXC_BADARG;
+use arinsal_term::{Term, TermBuilder, atoms, erts_is_atom_utf8_bytes, global_atoms};
 
 /// Build the global `ERTS_GLOBAL_LIT_OS_TYPE` and `ERTS_GLOBAL_LIT_OS_VERSION` terms.
 // Port of erts/emulator/beam/erl_bif_info.c:6418-6445 (`os_info_init`), OTP-29.1.1.
@@ -82,31 +84,116 @@ fn os_version_number(rest: &mut &str) -> i64 {
 pub(crate) extern "C" fn statistics_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    crate::erts_proc_sched_data(p, |p, esdp| {
-        if selector == Term::atom(atoms::GARBAGE_COLLECTION) {
-            // Port of erl_bif_info.c:4235-4239 (statistics_1), OTP-29.1.1.
-            let reference = crate::erl_gc::erts_gc_info_request(p, esdp);
-            let export = GATHER_GC_INFO_RESULT_TRAP
-                .get()
-                .copied()
-                .expect("gather_gc_info_result export initialized by erl_init");
-            erts_bif_prep_trap_ret(p, export, &[reference])
-        } else if selector == Term::atom(atoms::IO) {
-            // Port of erl_bif_info.c:4297-4299 (statistics_1), OTP-29.1.1.
-            let reference = crate::port::io::erts_request_io_bytes(p, esdp);
-            let export = GATHER_IO_BYTES_TRAP
-                .get()
-                .copied()
-                .expect("gather_io_bytes export initialized by erl_init");
-            let schedulers = Term::small(esdp.scheduler_count() as i64)
-                .expect("erts_no_schedulers is a small integer");
-            erts_bif_prep_trap_ret(p, export, &[reference, schedulers])
-        } else {
-            crate::natives::sys::statistics(p, Some(esdp), selector)
+    crate::erts_proc_sched_data(p, |p, esdp| statistics(p, esdp, selector))
+        .expect("statistics runs on a scheduler")
+        .word()
+}
+
+/// The `BIF_ARG_1 == am_*` chain of `statistics_1`, in the C order.
+// Port of erts/emulator/beam/erl_bif_info.c:4160-4324 (statistics_1), OTP-29.1.1.
+fn statistics(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, arg1: Term) -> Term {
+    let am = Term::atom;
+    if arg1 == am(atoms::SCHEDULER_WALL_TIME) || arg1 == am(atoms::SCHEDULER_WALL_TIME_ALL) {
+        let all = arg1 == am(atoms::SCHEDULER_WALL_TIME_ALL);
+        let res = crate::erts_sched_wall_time_request(p, esdp, false, false, true, all);
+        if res.is_non_value() {
+            return am(atoms::UNDEFINED);
         }
-    })
-    .expect("statistics runs on a scheduler")
-    .word()
+        erts_bif_prep_trap_ret(p, gather_sched_wall_time_res_trap(), &[res])
+    } else if arg1 == am(atoms::TOTAL_ACTIVE_TASKS)
+        || arg1 == am(atoms::TOTAL_RUN_QUEUE_LENGTHS)
+        || arg1 == am(atoms::TOTAL_ACTIVE_TASKS_ALL)
+        || arg1 == am(atoms::TOTAL_RUN_QUEUE_LENGTHS_ALL)
+    {
+        let active =
+            arg1 == am(atoms::TOTAL_ACTIVE_TASKS) || arg1 == am(atoms::TOTAL_ACTIVE_TASKS_ALL);
+        let all = arg1 == am(atoms::TOTAL_ACTIVE_TASKS_ALL)
+            || arg1 == am(atoms::TOTAL_RUN_QUEUE_LENGTHS_ALL);
+        non_neg(p, crate::erts_run_queues_len(active, all).iter().sum())
+    } else if arg1 == am(atoms::ACTIVE_TASKS)
+        || arg1 == am(atoms::RUN_QUEUE_LENGTHS)
+        || arg1 == am(atoms::ACTIVE_TASKS_ALL)
+        || arg1 == am(atoms::RUN_QUEUE_LENGTHS_ALL)
+    {
+        let incl_dirty_io =
+            arg1 == am(atoms::ACTIVE_TASKS_ALL) || arg1 == am(atoms::RUN_QUEUE_LENGTHS_ALL);
+        let active = arg1 == am(atoms::ACTIVE_TASKS) || arg1 == am(atoms::ACTIVE_TASKS_ALL);
+        int_list(p, &crate::erts_run_queues_len(active, incl_dirty_io))
+    } else if arg1 == am(atoms::MICROSTATE_ACCOUNTING) {
+        // Port of erl_msacc.c:341 (erts_msacc_request, ERTS_MSACC_GATHER), OTP-29.1.1.
+        let (reference, threads) = crate::erts_msacc_gather(p, esdp);
+        erts_bif_prep_trap_ret(
+            p,
+            gather_msacc_res_trap(),
+            &[
+                reference,
+                Term::make_small(i64::try_from(threads).unwrap_or(i64::MAX)),
+            ],
+        )
+    } else if arg1 == am(atoms::CONTEXT_SWITCHES) {
+        let total = crate::erts_get_total_context_switches();
+        pair(p, total, 0)
+    } else if arg1 == am(atoms::GARBAGE_COLLECTION) {
+        let reference = crate::erl_gc::erts_gc_info_request(p, esdp);
+        let export = GATHER_GC_INFO_RESULT_TRAP
+            .get()
+            .copied()
+            .expect("gather_gc_info_result export initialized by erl_init");
+        erts_bif_prep_trap_ret(p, export, &[reference])
+    } else if arg1 == am(atoms::REDUCTIONS) {
+        let (total, delta) = crate::erts_get_total_reductions_with_diff();
+        pair(p, total, delta)
+    } else if arg1 == am(atoms::EXACT_REDUCTIONS) {
+        let (total, delta) = crate::erts_get_exact_reductions_with_diff(esdp);
+        pair(p, total, delta)
+    } else if arg1 == am(atoms::RUNTIME) {
+        let (total, delta) = super::erl_time_sup::erts_runtime_elapsed_both();
+        clock_statistics_pair(p, total, delta)
+    } else if arg1 == am(atoms::RUN_QUEUE) {
+        non_neg(p, crate::erts_run_queues_len(false, false).iter().sum())
+    } else if arg1 == am(atoms::WALL_CLOCK) {
+        let (total, delta) = super::erl_time_sup::erts_wall_clock_elapsed_both(Some(esdp));
+        clock_statistics_pair(p, total, delta)
+    } else if arg1 == am(atoms::IO) {
+        // Port of erl_bif_info.c:4297-4299 (statistics_1), OTP-29.1.1.
+        let reference = crate::port::io::erts_request_io_bytes(p, esdp);
+        let export = GATHER_IO_BYTES_TRAP
+            .get()
+            .copied()
+            .expect("gather_io_bytes export initialized by erl_init");
+        let schedulers = Term::small(esdp.scheduler_count() as i64)
+            .expect("erts_no_schedulers is a small integer");
+        erts_bif_prep_trap_ret(p, export, &[reference, schedulers])
+    } else if erts_is_atom_utf8_bytes(b"run_queues", arg1) {
+        int_tuple(p, &crate::erts_run_queues_len(false, true))
+    } else {
+        erts_bif_prep_error(p, EXC_BADARG)
+    }
+}
+
+fn pair(p: &mut crate::CP<'_>, a: u64, b: u64) -> Term {
+    let a = non_neg(p, a);
+    let b = non_neg(p, b);
+    tuple(p, &[a, b])
+}
+
+// Port of erts/emulator/beam/erl_bif_info.c (statistics_1, runtime and wall_clock), OTP-29.1.1.
+fn clock_statistics_pair(p: &mut crate::CP<'_>, total: i64, delta: i64) -> Term {
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    let mut terms = TermBuilder::new(&mut heap);
+    let total = terms.int_from_i64(total);
+    let delta = terms.int_from_i64(delta);
+    tuple(p, &[total, delta])
+}
+
+fn int_list(p: &mut crate::CP<'_>, values: &[u64]) -> Term {
+    let terms: Vec<Term> = values.iter().map(|value| non_neg(p, *value)).collect();
+    crate::utils::cons_list(p, &terms)
+}
+
+fn int_tuple(p: &mut crate::CP<'_>, values: &[u64]) -> Term {
+    let terms: Vec<Term> = values.iter().map(|value| non_neg(p, *value)).collect();
+    tuple(p, &terms)
 }
 
 /// Validate the 6-tuple argument shared by `erts_internal:gather_alloc_histograms/1` and
@@ -121,7 +208,7 @@ fn gather_histograms_helper(
         usize,
         u64,
         i64,
-        crate::natives::sys::alloc_info::ErtsIRefStorage,
+        crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
     ) -> i64,
     allow_zero_width: bool,
 ) -> u64 {
@@ -174,7 +261,7 @@ fn gather_histograms_helper(
     if aux_id < 0 || aux_id >= no_aux || !(min_width..=32).contains(&width) || start < 1 {
         return bif_badarg(c_p);
     }
-    let Some(iref) = crate::natives::sys::alloc_info::ErtsIRefStorage::save(reference) else {
+    let Some(iref) = crate::natives::erl_alloc::alloc_info::ErtsIRefStorage::save(reference) else {
         return bif_badarg(c_p);
     };
     let msg_count = gather(
@@ -231,21 +318,42 @@ static GATHER_SYSTEM_CHECK_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_ter
     std::sync::OnceLock::new();
 static GATHER_GC_INFO_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
+/// `gather_sched_wall_time_res_trap` (erl_bif_info.c).
+static GATHER_SCHED_WALL_TIME_RES_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+/// `gather_msacc_res_trap` (erl_bif_info.c).
+static GATHER_MSACC_RES_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+fn gather_sched_wall_time_res_trap() -> &'static arinsal_term::ExportEntry {
+    GATHER_SCHED_WALL_TIME_RES_TRAP
+        .get()
+        .copied()
+        .expect("gather_sched_wall_time_result export initialized by erl_init")
+}
+
+fn gather_msacc_res_trap() -> &'static arinsal_term::ExportEntry {
+    GATHER_MSACC_RES_TRAP
+        .get()
+        .copied()
+        .expect("gather_microstate_accounting_result export initialized by erl_init")
+}
 /// `gather_io_bytes_trap`: `erts_internal:gather_io_bytes/2`, which collects the replies of
 /// `erts_request_io_bytes`.
 // Port of erts/emulator/beam/erl_bif_info.c:78 (gather_io_bytes_trap), OTP-29.1.1.
 static GATHER_IO_BYTES_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-/// `get_internal_state_blocked`: `erts_internal:get_internal_state_blocked/1`, which blocks
-/// multi-scheduling around `erts_debug:get_internal_state({Arg, blocked})`.
-// Port of erts/emulator/beam/erl_bif_info.c:86 (get_internal_state_blocked), OTP-29.1.1.
-static GET_INTERNAL_STATE_BLOCKED: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
 
 /// Initialize the exported continuations owned by `erts_bif_info_init`.
 // Port of erts/emulator/beam/erl_bif_info.c:6462-6465, OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
     // Port of erl_bif_info.c:6456-6457 (erts_bif_info_init), OTP-29.1.1.
+    crate::bif_traps::init_export_ref(
+        &GATHER_SCHED_WALL_TIME_RES_TRAP,
+        "erts_internal",
+        "gather_sched_wall_time_result",
+        1,
+    );
     crate::bif_traps::init_export_ref(
         &GATHER_GC_INFO_RESULT_TRAP,
         "erlang",
@@ -254,6 +362,12 @@ pub(crate) fn init_trap_exports() {
     );
     // Port of erl_bif_info.c:6458-6459 (erts_bif_info_init), OTP-29.1.1.
     crate::bif_traps::init_export_ref(&GATHER_IO_BYTES_TRAP, "erts_internal", "gather_io_bytes", 2);
+    crate::bif_traps::init_export_ref(
+        &GATHER_MSACC_RES_TRAP,
+        "erts_internal",
+        "gather_microstate_accounting_result",
+        2,
+    );
     crate::bif_traps::init_export_ref(
         &IS_PROCESS_ALIVE_TRAP,
         "erts_internal",
@@ -266,21 +380,6 @@ pub(crate) fn init_trap_exports() {
         "gather_system_check_result",
         1,
     );
-    // Port of erl_bif_info.c:6467-6469 (erts_bif_info_init), OTP-29.1.1.
-    crate::bif_traps::init_export_ref(
-        &GET_INTERNAL_STATE_BLOCKED,
-        "erts_internal",
-        "get_internal_state_blocked",
-        1,
-    );
-}
-
-/// The `get_internal_state_blocked` export that `erts_debug:get_internal_state/1` traps to.
-pub(crate) fn get_internal_state_blocked_export() -> &'static arinsal_term::ExportEntry {
-    GET_INTERNAL_STATE_BLOCKED
-        .get()
-        .copied()
-        .expect("get_internal_state_blocked export initialized by erl_init")
 }
 
 fn is_process_alive_trap_export() -> &'static arinsal_term::ExportEntry {
@@ -361,7 +460,7 @@ fn alive_trap_return(p: &mut crate::CP<'_>, pid: Term) -> u64 {
 #[inline(never)]
 // Port of erts/emulator/beam/erl_bif_info.c (ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN), OTP-29.1.1.
 fn handle_alive_signals_return(p: &mut crate::CP<'_>, pid: Term, result: Term) -> u64 {
-    crate::natives::sys::handle_signals_from_return(p, pid, result).word()
+    crate::natives::bif::handle_signals_from_return(p, pid, result).word()
 }
 
 /// `process_info/2`.
@@ -370,522 +469,6 @@ pub(crate) extern "C" fn process_info_2(c_p: *mut ProcessHeader, reg: *mut u64, 
     let p = &mut crate::CP::bif_p(c_p);
     let [pid, item] = crate::bif_table::bif_args::<2>(reg);
     crate::natives::proc::process_info_call(p, pid, Some(item)).word()
-}
-
-/// `system_info/1`.
-// Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
-pub(crate) extern "C" fn system_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    let p = &mut crate::CP::bif_p(c_p);
-    let [selector] = crate::bif_table::bif_args::<1>(reg);
-    system_info_body(p, selector).word()
-}
-
-/// The body of `system_info_1`: every selector is answered here, including the allocator
-/// requests that send aux work and the `{allocator, _}` / `{allocator_sizes, _}` traps.
-// Port of erts/emulator/beam/erl_bif_info.c (system_info_1, info_1_tuple), OTP-29.1.1.
-pub(crate) fn system_info_body(p: &mut crate::CP<'_>, selector: Term) -> Term {
-    if let Some(item) = system_info_body_item(p, selector) {
-        return item;
-    }
-    // erl_bif_info.c info_1_tuple: memory_internal, allocator and allocator_sizes.
-    if let Some(item) = crate::natives::sys::alloc_info::system_info(p, selector) {
-        return item;
-    }
-    let name = selector
-        .as_atom()
-        .and_then(|atom| global_atoms().text(atom));
-    match name {
-        // Port of erts/emulator/beam/erl_bif_info.c:2949-2954, OTP-29.1.1.
-        Some("info" | "procs" | "loaded" | "dist") => {
-            crate::natives::sys::system_info_dump(p, name.unwrap())
-        }
-        // Port of erts/emulator/beam/erl_bif_info.c:2784-2786 (`erts_proc_sched_data(BIF_P)->no`).
-        Some("scheduler_id") => {
-            let scheduler_id = crate::erts_proc_sched_data(p, |_, esdp| esdp.no())
-                .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)");
-            Term::small(scheduler_id as i64).expect("scheduler number is a small integer")
-        }
-        // Port of erts/emulator/beam/erl_bif_info.c:2879 (allocated_areas), OTP-29.1.1.
-        Some("allocated_areas") => crate::natives::sys::memory_areas(p),
-        _ => erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG),
-    }
-}
-
-/// Selectors answered by `system_info_1` from the process and runtime state.
-// Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
-pub(crate) fn system_info_body_item(p: &mut crate::CP<'_>, selector: Term) -> Option<Term> {
-    let name = selector
-        .as_atom()
-        .and_then(|atom| global_atoms().text(atom));
-    if let Some(item) = name.and_then(|name| crate::natives::sys::system_info_process_item(p, name))
-    {
-        return Some(item);
-    }
-    if let Some(item) = crate::natives::sys::system_info_topology_item(p, selector) {
-        return Some(item);
-    }
-    system_info_light_item(p, selector)
-}
-
-/// The selectors `system_info_1` answers from process-independent build and runtime state.
-// Port of erts/emulator/beam/erl_bif_info.c (system_info_1), OTP-29.1.1.
-pub(crate) fn system_info_light_item(p: &mut crate::CP<'_>, key: Term) -> Option<Term> {
-    system_info_light_name(key).map(|name| system_info_result(p, name))
-}
-
-fn system_info_light_name(key: Term) -> Option<&'static str> {
-    let name = key.as_atom().and_then(|atom| global_atoms().text(atom))?;
-    matches!(
-        name,
-        "otp_release"
-            | "version"
-            | "system_version"
-            | "wordsize"
-            | "start_time"
-            | "end_time"
-            | "break_ignored"
-            | "async_dist"
-            | "eager_check_io"
-            | "dynamic_trace"
-            | "dynamic_trace_probes"
-            | "c_compiler_used"
-            | "delayed_node_table_gc"
-            | "context_reductions"
-            | "logical_processors"
-            | "logical_processors_available"
-            | "logical_processors_online"
-            | "outstanding_system_requests_limit"
-            | "process_limit"
-            | "port_limit"
-            | "ets_limit"
-            | "machine"
-            | "system_architecture"
-            | "emu_flavor"
-            | "build_type"
-            | "emu_type"
-            | "os_type"
-            | "os_version"
-            | "endian"
-            | "heap_type"
-            | "time_correction"
-            | "message_queue_data"
-            | "kernel_poll"
-            | "time_offset"
-            | "time_warp_mode"
-            | "os_monotonic_time_source"
-            | "os_system_time_source"
-            | "smp_support"
-            | "constant_pool_support"
-            | "hipe_architecture"
-            | "ets_realloc_moves"
-            | "compat_rel"
-            | "snifs"
-    )
-    .then_some(name)
-}
-
-/// JIT tag of `erts_system_version`: `NATIVE_ERLANG_STACK` prints `[jit:ns%s]`, ARM `[jit%s]`.
-/// `%s` is `:fp` when `erts_frame_layout == ERTS_FRAME_LAYOUT_FP_RA`.
-// Port of erts/emulator/beam/erl_bif_info.c:115-120 and :521, OTP-29.1.1.
-fn system_version_jit_tag() -> &'static str {
-    // x86-64 erts defines `NATIVE_ERLANG_STACK` and appends `:fp` under `ERTS_FRAME_LAYOUT_FP_RA`.
-    // ARM erts does not define `NATIVE_ERLANG_STACK` (16-byte SP alignment).
-    #[cfg(target_arch = "x86_64")]
-    {
-        match arinsal_beamasm::beam_asm::erts_frame_layout() {
-            arinsal_beamasm::beam_asm::FrameLayout::FpRa => "jit:ns:fp",
-            arinsal_beamasm::beam_asm::FrameLayout::Ra => "jit:ns",
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        "jit"
-    }
-}
-
-/// `erts_print_system_version(to, arg, c_p)`: the `system_version` line, shared by
-/// `erlang:system_info(system_version)` and the crash dump header.
-// Port of erts/emulator/beam/erl_bif_info.c:492 (erts_print_system_version), OTP-29.1.1.
-pub(crate) fn erts_print_system_version() -> String {
-    let [
-        [total, online, _],
-        [dirty_cpu, dirty_online, _],
-        [dirty_io, _, _],
-    ] = crate::erts_schedulers_state();
-    let async_threads = crate::drv::erts_async_max_threads();
-    format!(
-        "Erlang/OTP {} [erts-{}] [arinsal {}] [{}-bit] [smp:{total}:{online}] [ds:{dirty_cpu}:{dirty_online}:{dirty_io}] [async-threads:{async_threads}] [{jit}]\n",
-        env!("ARINSAL_OTP_RELEASE"),
-        env!("ARINSAL_ERTS_VERSION"),
-        crate::ARINSAL_VERSION,
-        std::mem::size_of::<usize>() * 8,
-        jit = system_version_jit_tag()
-    )
-}
-
-fn system_info_result(p: &mut crate::CP<'_>, key: &str) -> Term {
-    if key == "system_version" {
-        let version = erts_print_system_version();
-        return string(&mut HeapReservation::new(p.heap_mut(), 0), &version);
-    }
-    // Port of HAllocX/erts_heap_alloc: BIF heap allocation moves to a heap fragment if the
-    // young heap cannot fit the next object.
-    let mut heap = HeapReservation::new(p.heap_mut(), 0);
-    system_info_with_heap(&mut heap, key)
-}
-
-fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Term {
-    match key {
-        "otp_release" => string(heap, env!("ARINSAL_OTP_RELEASE")),
-        "version" => string(heap, env!("ARINSAL_ERTS_VERSION")),
-        "wordsize" => integer(heap, std::mem::size_of::<usize>() as u64),
-        // Port of erts/emulator/beam/erl_bif_info.c:2855-2858 (start_time, end_time) and
-        // erl_time_sup.c (erts_get_monotonic_start_time, erts_get_monotonic_end_time), OTP-29.1.1.
-        "start_time" => signed(heap, crate::erl_time_sup::erts_get_monotonic_start_time()),
-        "end_time" => signed(heap, crate::erl_time_sup::erts_get_monotonic_end_time()),
-        // Port of erts/emulator/beam/erl_bif_info.c (system_info_1: break_ignored reads
-        // `ignore_break`, +Bi), OTP-29.1.1.
-        "break_ignored" => atom(
-            if crate::erl_init::IGNORE_BREAK.load(std::sync::atomic::Ordering::Relaxed) {
-                "true"
-            } else {
-                "false"
-            },
-        ),
-        // Port of erts/emulator/beam/erl_bif_info.c:2980 (system_info_1: async_dist reads
-        // `erts_default_spo_flags & SPO_ASYNC_DIST`, +pad), OTP-29.1.1.
-        "async_dist" => atom(
-            if crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
-                & crate::erl_process::SPO_ASYNC_DIST
-                != 0
-            {
-                "true"
-            } else {
-                "false"
-            },
-        ),
-        "dynamic_trace_probes" => atom("false"),
-        "eager_check_io" => atom("true"),
-        // No DTrace, SystemTap or LTTng support is compiled in.
-        "dynamic_trace" => atom("none"),
-        // Port of erts/emulator/beam/erl_bif_info.c:3426 (delayed_node_table_gc, +zdntgc),
-        // OTP-29.1.1. This is the boot value used by the node table.
-        "delayed_node_table_gc" => match crate::node_tables::delayed_node_table_gc() {
-            crate::node_tables::NODE_TAB_DELAY_GC_INFINITY => atom("infinity"),
-            seconds => integer(heap, seconds),
-        },
-        "c_compiler_used" => c_compiler_used(heap),
-        "context_reductions" => integer(heap, 4000),
-        // Port of erts/emulator/beam/erl_bif_info.c:3190-3216 (logical_processors*:
-        // erts_get_logical_processors; `unknown` unless positive), OTP-29.1.1.
-        "logical_processors" | "logical_processors_available" | "logical_processors_online" => {
-            let cpus = crate::natives::erl_cpu_topology::erts_get_logical_processors();
-            let no = match key {
-                "logical_processors" => cpus.ncpu,
-                "logical_processors_available" => cpus.ncpuavail,
-                _ => cpus.ncpuonln,
-            };
-            if no > 0 {
-                integer(heap, no as u64)
-            } else {
-                atom("unknown")
-            }
-        }
-        // Port of erts/emulator/beam/erl_bif_info.c:2876 and
-        // erts/emulator/beam/erl_init.c:1354, OTP-29.1.1.
-        "outstanding_system_requests_limit" => integer(
-            heap,
-            crate::natives::code::erts_get_outstanding_system_requests_limit(),
-        ),
-        "thread_pool_size" => integer(heap, crate::drv::erts_async_max_threads() as u64),
-        "process_limit" => integer(
-            heap,
-            u64::from(arinsal_term::ptab::process_table_layout().max()),
-        ),
-        "atom_limit" => integer(heap, global_atoms().limit() as u64),
-        "port_limit" => integer(
-            heap,
-            u64::from(arinsal_term::ptab::port_table_layout().max()),
-        ),
-        "ets_limit" => integer(heap, 8192),
-        "fullsweep_after" => tagged_integer(heap, "fullsweep_after", 65_535),
-        "min_heap_size" => tagged_integer(
-            heap,
-            "min_heap_size",
-            arinsal_term::erts_next_heap_size(233, 0) as i64,
-        ),
-        "min_bin_vheap_size" => tagged_integer(
-            heap,
-            "min_bin_vheap_size",
-            arinsal_term::erts_next_heap_size(46_422, 0) as i64,
-        ),
-        "max_heap_size" => {
-            let map_items = [
-                (atom("size"), Term::small(0).unwrap()),
-                (atom("kill"), atom("true")),
-                (atom("error_logger"), atom("true")),
-                (atom("include_shared_binaries"), atom("false")),
-            ];
-            arinsal_maps::from_list(&map_items, heap)
-        }
-        "atom_count" => integer(heap, global_atoms().len() as u64),
-        "machine" => string(heap, "BEAM"),
-        // Port of erts/emulator/beam/erl_bif_info.c:3019-3024 (system_architecture) and
-        // erts/emulator/utils/make_version:74 (ERLANG_ARCHITECTURE), OTP-29.1.1.
-        "system_architecture" => string(heap, env!("ARINSAL_SYSTEM_ARCHITECTURE")),
-        // Port of erts/emulator/beam/erl_bif_info.c (system_info emu_flavor), OTP-29.1.1.
-        "emu_flavor" => atom("jit"),
-        "build_type" | "emu_type" => atom(env!("ARINSAL_BUILD_TYPE")),
-        "os_type" => arinsal_term::global_os_type(),
-        "endian" => atom(if cfg!(target_endian = "little") {
-            "little"
-        } else {
-            "big"
-        }),
-        "heap_type" => atom("private"),
-        "garbage_collection" => {
-            let entries = [
-                ("max_heap_size", 0),
-                (
-                    "min_bin_vheap_size",
-                    arinsal_term::erts_next_heap_size(46_422, 0) as i64,
-                ),
-                (
-                    "min_heap_size",
-                    arinsal_term::erts_next_heap_size(233, 0) as i64,
-                ),
-                ("fullsweep_after", 65_535),
-            ];
-            let mut list = Term::NIL;
-            for (name, value) in entries.into_iter().rev() {
-                let pair = tuple(
-                    heap,
-                    &[atom(name), Term::small(value).expect("small integer")],
-                );
-                list = TermBuilder::new(heap).cons(pair, list);
-            }
-            list
-        }
-        "alloc_util_allocators" => atom_list(
-            heap,
-            &[
-                "temp_alloc",
-                "sl_alloc",
-                "std_alloc",
-                "ll_alloc",
-                "eheap_alloc",
-                "ets_alloc",
-                "fix_alloc",
-                "literal_alloc",
-                "binary_alloc",
-                "driver_alloc",
-            ],
-        ),
-        "multi_scheduling" => atom("enabled"),
-        // Port of erts/emulator/beam/erl_bif_info.c (system_info_1, am_message_queue_data), OTP-29.1.1.
-        "message_queue_data" => atom(
-            if crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
-                & crate::erl_process::SPO_OFF_HEAP_MSGQ
-                != 0
-            {
-                "off_heap"
-            } else {
-                "on_heap"
-            },
-        ),
-        // Port of erts/emulator/beam/erl_bif_info.c and erl_time_sup.c
-        // (erts_has_time_correction, erts_time_offset_state, erts_time_warp_mode,
-        // erts_monotonic_time_source, erts_system_time_source), OTP-29.1.1.
-        "time_correction" => atom(if crate::erl_time_sup::erts_has_time_correction() {
-            "true"
-        } else {
-            "false"
-        }),
-        "kernel_poll" => atom(if env!("ARINSAL_KERNEL_POLL") == "true" {
-            "true"
-        } else {
-            "false"
-        }),
-        "time_offset" => atom(crate::erl_time_sup::erts_time_offset_state().as_atom_str()),
-        "time_warp_mode" => atom(crate::erl_time_sup::erts_time_warp_mode().as_atom_str()),
-        "os_monotonic_time_source" => bld_monotonic_time_source(heap),
-        "os_system_time_source" => bld_system_time_source(heap),
-        "os_version" => arinsal_term::global_os_version(),
-        // Port of erts/emulator/beam/erl_bif_info.c (smp_support, constant_pool_support,
-        // hipe_architecture, ets_realloc_moves, compat_rel), OTP-29.1.1.
-        "smp_support" | "constant_pool_support" => atom("true"),
-        "hipe_architecture" => atom("undefined"),
-        "ets_realloc_moves" => atom("false"),
-        "compat_rel" => Term::small(29).expect("small"),
-        "snifs" => {
-            let mut list = Term::NIL;
-            for bif in &crate::bif_table::BIF_TABLE {
-                let module = bif.module.as_atom().expect("BIF module atom");
-                if !arinsal_term::atoms::PREDEFINED[module.0 as usize].contains('.') {
-                    let entry = tuple(
-                        heap,
-                        &[
-                            bif.module,
-                            bif.name,
-                            Term::small(i64::from(bif.arity)).expect("small arity"),
-                        ],
-                    );
-                    list = TermBuilder::new(heap).cons(entry, list);
-                }
-            }
-            list
-        }
-        _ => unreachable!("system_info_light_item filters selectors"),
-    }
-}
-
-fn c_compiler_used<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
-    let name = env!("ARINSAL_C_COMPILER");
-    let version = env!("ARINSAL_C_COMPILER_VERSION");
-    let version = if version == "undefined" {
-        atom("undefined")
-    } else if name == "msc" || name == "gnuc" && !version.contains(',') {
-        integer(
-            heap,
-            version
-                .parse()
-                .expect("ARINSAL_C_COMPILER_VERSION is numeric"),
-        )
-    } else {
-        let values = version
-            .split(',')
-            .map(|component| {
-                integer(
-                    heap,
-                    component
-                        .parse::<u64>()
-                        .expect("ARINSAL_C_COMPILER_VERSION is numeric"),
-                )
-            })
-            .collect::<Vec<_>>();
-        tuple(heap, &values)
-    };
-    tuple(heap, &[atom(name), version])
-}
-
-fn atom(name: &str) -> Term {
-    Term::atom(global_atoms().intern(name).expect("system_info atom"))
-}
-
-fn integer<H: HeapAlloc + ?Sized>(heap: &mut H, value: u64) -> Term {
-    if let Ok(value) = i64::try_from(value)
-        && let Some(term) = Term::small(value)
-    {
-        return term;
-    }
-    TermBuilder::new(heap).int_from_u64(value)
-}
-
-fn signed<H: HeapAlloc + ?Sized>(heap: &mut H, value: i64) -> Term {
-    if let Some(term) = Term::small(value) {
-        return term;
-    }
-    TermBuilder::new(heap).int_from_i64(value)
-}
-
-fn string<H: HeapAlloc + ?Sized>(heap: &mut H, value: &str) -> Term {
-    let mut tail = Term::NIL;
-    for ch in value.chars().rev() {
-        let code = i64::from(ch as u32);
-        tail = TermBuilder::new(heap).cons(
-            Term::small(code).expect("a Unicode scalar value is a small integer"),
-            tail,
-        );
-    }
-    tail
-}
-
-/// `TUPLE_N`/`HAlloc(arity + 1)` of an element list whose arity is fixed by the caller.
-fn tuple<H: HeapAlloc + ?Sized>(heap: &mut H, elements: &[Term]) -> Term {
-    TermBuilder::new(heap)
-        .tuple(elements)
-        .expect("a system_info tuple is far below the tuple arity limit")
-}
-
-fn atom_list<H: HeapAlloc + ?Sized>(heap: &mut H, names: &[&str]) -> Term {
-    let mut list = Term::NIL;
-    for name in names.iter().rev() {
-        list = TermBuilder::new(heap).cons(atom(name), list);
-    }
-    list
-}
-
-fn tagged_integer<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str, value: i64) -> Term {
-    tuple(
-        heap,
-        &[
-            atom(key),
-            Term::small(value).expect("heap size is a small integer"),
-        ],
-    )
-}
-
-// Port of erts/emulator/beam/erl_time_sup.c:2161-2219 (bld_monotonic_time_source,
-// erts_monotonic_time_source), OTP-29.1.1.
-fn bld_monotonic_time_source<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
-    let Some(src) = crate::erl_time_sup::erts_monotonic_time_source() else {
-        return Term::NIL;
-    };
-    let resolution = integer(heap, src.resolution);
-    let used_resolution = integer(heap, src.used_resolution);
-    let time = signed(heap, src.time);
-    let mut pairs = Vec::with_capacity(7);
-    pairs.push(pair(heap, "function", atom(src.function)));
-    if let Some(clock_id) = src.clock_id {
-        pairs.push(pair(heap, "clock_id", atom(clock_id)));
-    }
-    pairs.push(pair(heap, "resolution", resolution));
-    pairs.push(pair(heap, "used_resolution", used_resolution));
-    pairs.push(pair(
-        heap,
-        "extended",
-        atom(if src.extended { "yes" } else { "no" }),
-    ));
-    pairs.push(pair(
-        heap,
-        "parallel",
-        atom(if src.parallel { "yes" } else { "no" }),
-    ));
-    pairs.push(pair(heap, "time", time));
-    let mut list = Term::NIL;
-    for entry in pairs.into_iter().rev() {
-        list = TermBuilder::new(heap).cons(entry, list);
-    }
-    list
-}
-
-// Port of erts/emulator/beam/erl_time_sup.c:2222-2262 (bld_system_time_source,
-// erts_system_time_source), OTP-29.1.1.
-fn bld_system_time_source<H: HeapAlloc + ?Sized>(heap: &mut H) -> Term {
-    let src = crate::erl_time_sup::erts_system_time_source();
-    let resolution = integer(heap, src.resolution);
-    let time = signed(heap, src.time);
-    let mut pairs = Vec::with_capacity(5);
-    pairs.push(pair(heap, "function", atom(src.function)));
-    if let Some(clock_id) = src.clock_id {
-        pairs.push(pair(heap, "clock_id", atom(clock_id)));
-    }
-    pairs.push(pair(heap, "resolution", resolution));
-    pairs.push(pair(
-        heap,
-        "parallel",
-        atom(if src.parallel { "yes" } else { "no" }),
-    ));
-    pairs.push(pair(heap, "time", time));
-    let mut list = Term::NIL;
-    for entry in pairs.into_iter().rev() {
-        list = TermBuilder::new(heap).cons(entry, list);
-    }
-    list
-}
-
-fn pair<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str, value: Term) -> Term {
-    tuple(heap, &[atom(key), value])
 }
 
 /// `fun_info/2`: `{What, Value}` for one item of a fun.
@@ -922,7 +505,7 @@ pub(crate) extern "C" fn fun_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
     let undefined = Term::atom(atoms::UNDEFINED);
     let value = match what {
         KEY_TYPE => Term::atom(if local { atoms::LOCAL } else { atoms::EXTERNAL }),
-        KEY_PID if local => crate::erl_init::erts_init_process_id(),
+        KEY_PID if local => arinsal_term::ptab::erts_init_process_id(),
         KEY_PID => undefined,
         // An unloaded local fun still retains its module in its fun entry.
         KEY_MODULE => match mfa {
@@ -1115,6 +698,14 @@ fn erts_system_check_request(p: &mut crate::CP<'_>) -> Term {
         &[reference],
     )
 }
+
+#[cfg(test)]
+mod info_tests;
+#[path = "erl_bif_info/system_info.rs"]
+mod system_info;
+#[cfg(test)]
+pub(crate) use system_info::system_info;
+pub(crate) use system_info::{erts_print_system_version, system_info_1};
 
 #[path = "erl_bif_info/system_check_raw.rs"]
 mod system_check_raw;

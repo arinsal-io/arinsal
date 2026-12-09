@@ -244,6 +244,12 @@ impl<'a> BeamReader<'a> {
 // Port of erts/emulator/beam/erl_init.c:150 (erts_jit_asm_dump), OTP-29.1.1.
 pub static ERTS_JIT_ASM_DUMP: AtomicBool = AtomicBool::new(false);
 
+/// `erts_no_line_info`: `-L`, load no line information. Set once by `erl_start` before any
+/// module loads; `parse_line_chunk` reads it. erts defines it in erl_init.c; it lives here, in
+/// the crate that reads it.
+// Port of erts/emulator/beam/erl_init.c:146 (erts_no_line_info), OTP-29.1.1.
+pub static ERTS_NO_LINE_INFO: AtomicBool = AtomicBool::new(false);
+
 /// An `IFF_Chunk`: the chunk's bytes, empty for a missing chunk (`size == 0`).
 type IffChunk<'a> = &'a [u8];
 
@@ -413,6 +419,9 @@ const MAX_ATOM_CHARACTERS: usize = 255;
 // Port of erts/emulator/beam/beam_file.c:443-605 (parse_line_chunk), OTP-29.1.1.
 fn parse_line_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), ReadError> {
     debug_assert!(!beam.lines.is_present());
+    if ERTS_NO_LINE_INFO.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let mut reader = BeamReader::new(chunk);
     let version = reader.read_i32()?;
     if version != 0 {

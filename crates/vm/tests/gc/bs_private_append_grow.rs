@@ -38,8 +38,7 @@ id(X) -> throw(X).
 #[test]
 fn private_append_grow_reads_the_stack_source_again() {
     const FUNCTIONS: [&str; 4] = ["run", "x_source", "wide", "y_all"];
-    // Every reference result comes from one `erl`, started before the in-process node: a second
-    // `RefErl::start` after the node is up fails with ECHILD.
+    // Every reference result comes from one `erl`.
     let reference = RefErl::start().expect("OTP 29.1.1");
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();

@@ -14,23 +14,23 @@
 0030: 52800016 mov w22, #0x0 // #0
 0034: d2800002 mov x2, #0x0 // #0
 0038: 1400001a b a0 <arinsal_dump+0xa0>
-003c: f9405aa8 ldr x8, [x21, #176]
+003c: f9405ea8 ldr x8, [x21, #184]
 0040: 4b160102 sub w2, w8, w22
 0044: 14000017 b a0 <arinsal_dump+0xa0>
 0048: b85f8048 ldur w8, [x2, #-8]
-004c: 3901f6a8 strb w8, [x21, #125]
+004c: 390216a8 strb w8, [x21, #133]
 0050: d1006040 sub x0, x2, #0x18
-0054: f900e6a0 str x0, [x21, #456]
-0058: f9007aa2 str x2, [x21, #240]
-005c: b9426aa8 ldr w8, [x21, #616]
+0054: f900eaa0 str x0, [x21, #464]
+0058: f9007ea2 str x2, [x21, #248]
+005c: b94272a8 ldr w8, [x21, #624]
 0060: 7215011f tst w8, #0x800
 0064: 540000c0 b.eq 7c <arinsal_dump+0x7c> // b.none
 0068: 10000b88 adr x8, 1d8 <arinsal_dump+0x1d8>
-006c: f9007aa8 str x8, [x21, #240]
-0070: 3901f6bf strb wzr, [x21, #125]
-0074: f900e6bf str xzr, [x21, #456]
+006c: f9007ea8 str x8, [x21, #248]
+0070: 390216bf strb wzr, [x21, #133]
+0074: f900eabf str xzr, [x21, #464]
 0078: 17fffff1 b 3c <arinsal_dump+0x3c>
-007c: b940b2a8 ldr w8, [x21, #176]
+007c: b940baa8 ldr w8, [x21, #184]
 0080: 4b160116 sub w22, w8, w22
 0084: aa1503e0 mov x0, x21
 0088: 91010261 add x1, x19, #0x40
@@ -68,7 +68,7 @@
 0108: -------- movk x8, =erts_timestamp_millis
 010c: d63f0100 blr x8
 0110: f9204660 str x0, [x19, #16520]
-0114: f9407aa8 ldr x8, [x21, #240]
+0114: f9407ea8 ldr x8, [x21, #248]
 0118: f9204268 str x8, [x19, #16512]
 011c: aa1503e0 mov x0, x21
 0120: 91010261 add x1, x19, #0x40
@@ -76,8 +76,8 @@
 0128: -------- movk x8, =copy_in_registers
 012c: -------- movk x8, =copy_in_registers
 0130: d63f0100 blr x8
-0134: b94072b6 ldr w22, [x21, #112]
-0138: f9005ab6 str x22, [x21, #176]
+0134: b9407ab6 ldr w22, [x21, #120]
+0138: f9005eb6 str x22, [x21, #184]
 013c: aa1503e0 mov x0, x21
 0140: d2800021 mov x1, #0x1 // #1
 0144: -------- mov x8, =erts_psd_get
@@ -95,7 +95,7 @@
 0174: a9446a79 ldp x25, x26, [x19, #64]
 0178: a945727b ldp x27, x28, [x19, #80]
 017c: a946426f ldp x15, x16, [x19, #96]
-0180: f9407aa0 ldr x0, [x21, #240]
+0180: f9407ea0 ldr x0, [x21, #248]
 0184: b9400008 ldr w8, [x0]
 0188: 7100911f cmp w8, #0x24
 018c: 54000460 b.eq 218 <arinsal_dump+0x218> // b.none
@@ -118,7 +118,7 @@
 01d0: a906426f stp x15, x16, [x19, #96]
 01d4: 17ffff9a b 3c <arinsal_dump+0x3c>
 01d8: a90552b7 stp x23, x20, [x21, #80]
-01dc: b90072b6 str w22, [x21, #112]
+01dc: b9007ab6 str w22, [x21, #120]
 01e0: a906426f stp x15, x16, [x19, #96]
 01e4: aa1503e0 mov x0, x21
 01e8: d2800001 mov x1, #0x0 // #0
@@ -129,7 +129,7 @@
 01fc: -------- movk x8, =handle_error
 0200: d63f0100 blr x8
 0204: a94552b7 ldp x23, x20, [x21, #80]
-0208: b94072b6 ldr w22, [x21, #112]
+0208: b9407ab6 ldr w22, [x21, #120]
 020c: a946426f ldp x15, x16, [x19, #96]
 0210: b4fffda0 cbz x0, 1c4 <arinsal_dump+0x1c4>
 0214: 0000dead udf #57005

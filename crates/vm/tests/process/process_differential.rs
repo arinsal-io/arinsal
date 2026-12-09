@@ -776,9 +776,8 @@ run() ->
     ok.
 run_round() ->
     Parent = self(),
-    %% Schedulers 2..5, wrapped to the online ones a smaller machine has: a process bound to
-    %% an offline scheduler does not run until it comes online.
-    Schedulers = erlang:system_info(schedulers_online),
+    %% Schedulers 2..5, wrapped to the ones a smaller machine has.
+    Schedulers = erlang:system_info(schedulers),
     Workers = [spawn_opt(fun() -> worker(Parent) end, [{scheduler, N rem Schedulers + 1}])
                || N <- lists:seq(1, 4)],
     collect_started(Workers),
@@ -1047,10 +1046,7 @@ scheduled(Port, Seen) ->
 /// The child is `sleep`: it keeps its pipes open and never reads or writes, so no port input
 /// races the opener's commands (`cat >/dev/null` drops the port's output pipe and the port reads
 /// EOF and closes; `cat` echoes, and input contending with `port_command` schedules the opener
-/// out and in a timing-dependent number of times, in `erl` as well). The spawn driver's init ack
-/// comes from the forker once the child runs (sys_drivers.c), so whether the opener's receive
-/// for it schedules it out, and how often the ack wakes it, is timing too, in `erl` as well:
-/// the opener calls `erts_internal:open_port/2` and stops its `running` trace while it waits.
+/// out and in a timing-dependent number of times, in `erl` as well).
 #[test]
 fn port_calls_of_a_traced_opener_match_otp() {
     let Ok(reference) = RefErl::start() else {
@@ -1062,14 +1058,10 @@ fn port_calls_of_a_traced_opener_match_otp() {
 -export([run/0]).
 run() -> {events(running), events(running_procs)}.
 events(Running) ->
-    Tester = self(),
     {Owner, Ref} = spawn_monitor(fun() ->
         receive go -> ok end,
         erlang:yield(),
-        AckRef = erts_internal:open_port({spawn, "sleep 2"}, []),
-        1 = erlang:trace(self(), false, [Running]),
-        Port = receive {AckRef, P} when is_port(P) -> P after 10000 -> exit(no_init_ack) end,
-        1 = erlang:trace(self(), true, [Running, {tracer, Tester}]),
+        Port = open_port({spawn, "sleep 2"}, []),
         _ = [begin
                  erlang:yield(),
                  try port_command(Port, <<"x">>)

@@ -1,3 +1,4 @@
+use arinsal_test_child::CommandExt;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -56,7 +57,10 @@ fn sample_matches_beam_lib_and_disasm() {
     }
     let script =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/beamops/beam_file/reference.escript");
-    let output = Command::new("escript").arg(script).args(&sample).output();
+    let output = Command::new("escript")
+        .arg(script)
+        .args(&sample)
+        .output_polled();
     let Ok(output) = output else {
         eprintln!("escript absent; skipping differential check");
         return;

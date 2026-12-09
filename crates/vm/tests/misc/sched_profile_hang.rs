@@ -6,6 +6,7 @@
 
 use arinsal_difftest::RefErl;
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_term::{Term, global_atoms};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -101,7 +102,7 @@ fn monitor_demonitor_loop_with_msacc_does_not_hang() {
         .env("RUST_BACKTRACE", "1")
         .stdout(stdout)
         .stderr(stderr)
-        .spawn()
+        .spawn_reaped()
         .unwrap();
     let started = Instant::now();
     let status = loop {

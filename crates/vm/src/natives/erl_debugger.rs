@@ -785,10 +785,7 @@ fn nonnegative(term: Term) -> Option<usize> {
 fn collect_stack_frames(process: &Process) -> (Vec<StackFrameSpan>, bool) {
     let mut frames = Vec::new();
     // erts `c_p->i`.
-    let mut current = process
-        .native_pc()
-        .or_else(|| process.heap.abi.i.non_null_addr())
-        .unwrap_or(0);
+    let mut current = process.native_pc().unwrap_or(0);
     // Only the top frame, the current pc, is not a return address.
     let mut current_is_return = false;
     let mut slot_start = 0usize;

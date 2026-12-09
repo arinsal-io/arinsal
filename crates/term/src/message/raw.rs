@@ -1080,18 +1080,6 @@ impl HeapFragmentTerm {
         Self(AtomicU64::new(word))
     }
 
-    /// `bp->off_heap.first` of the buffer holding the term, `None` for an immediate term
-    /// (`get_hidden_heap_frag(val)` is `NULL`).
-    // Port of erts/emulator/beam/erl_node_tables.c (get_hidden_heap_frag), OTP-29.1.1.
-    pub fn off_heap_first(&self) -> Option<usize> {
-        let word = self.0.load(Ordering::Relaxed);
-        crate::is_cp(word).then(|| {
-            crate::raw::message_fragment_off_heap_first(std::ptr::with_exposed_provenance_mut(
-                word as usize,
-            ))
-        })
-    }
-
     /// Read the stored term while the monitor owns it.
     pub fn term(&self) -> Term {
         let word = self.0.load(Ordering::Relaxed);

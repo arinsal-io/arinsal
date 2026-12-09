@@ -1,62 +1,173 @@
 //! Child processes of tests, above all of a test process that hosts the in-process node.
 //!
-//! Once that node boots, SIGCHLD is ignored as in erts (sys.c `erts_sys_unix_later_init`).
-//! Linux then reaps an exited child itself, and a blocking `waitpid` on it fails with ECHILD.
-//! Darwin also hands the exited child to launchd, but does not wake a parent sleeping in
-//! `waitpid` on it: the wait blocks until some other child changes state, which is never while
-//! the node's `erl_child_setup` lives. `waitpid` with `WNOHANG` returns ECHILD on both, so the
-//! `*_polled` calls poll. Before the node boots they return what the `std::process` calls they
-//! replace return.
+//! Once that node boots, SIGCHLD is ignored as in erts (sys.c `erts_sys_unix_later_init`): the
+//! kernel reaps an exited child itself, so the test process can no longer wait for a child's exit
+//! status. erts never waits for its children either: `erl_child_setup` is their parent, reaps
+//! them and sends each exit status to beam over its pipe. A child spawned here gets the same
+//! structure: the spawned process forks before its exec and stays behind as the reaper, the
+//! program's real parent, and the exit status comes over a pipe, before and after the node boots.
+
+#[allow(unsafe_code)]
+mod raw;
 
 use rustix::event::{PollFd, PollFlags, poll};
-use std::io::{self, Read};
-use std::os::fd::{AsFd, BorrowedFd};
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
+use rustix::process::{Pid, Signal, kill_process};
+use std::io::{self, PipeReader, Read};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::PathBuf;
+use std::process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
+};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const POLL: Duration = Duration::from_millis(5);
-
-/// `Command` calls that wait for the child by polling.
+/// `Command` calls whose child is waited for through its reaper.
 pub trait CommandExt {
-    /// `Command::output` with a polling wait: stdin is null and stdout and stderr are captured.
+    /// `Command::spawn` under a reaper. The pre-exec fork stays registered on the `Command`:
+    /// spawn each `Command` once.
+    fn spawn_reaped(&mut self) -> io::Result<ReapedChild>;
+    /// `Command::output` through the reaper: stdin is null and stdout and stderr are captured.
     fn output_polled(&mut self) -> io::Result<Output>;
-    /// `Command::status` with a polling wait.
+    /// `Command::status` through the reaper.
     fn status_polled(&mut self) -> io::Result<ExitStatus>;
 }
 
 impl CommandExt for Command {
+    fn spawn_reaped(&mut self) -> io::Result<ReapedChild> {
+        let (mut status, write) = io::pipe()?;
+        raw::reap_through_fork(self, write.as_raw_fd());
+        let mut reaper = self.spawn()?;
+        drop(write);
+        let mut pid = [0u8; 4];
+        status.read_exact(&mut pid).map_err(|error| {
+            io::Error::new(error.kind(), format!("reaper sent no pid: {error}"))
+        })?;
+        Ok(ReapedChild {
+            stdin: reaper.stdin.take(),
+            stdout: reaper.stdout.take(),
+            stderr: reaper.stderr.take(),
+            pid: i32::from_ne_bytes(pid),
+            reaper,
+            status_pipe: status,
+            status: None,
+        })
+    }
+
     fn output_polled(&mut self) -> io::Result<Output> {
         self.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?
+            .spawn_reaped()?
             .wait_with_output_polled()
     }
 
     fn status_polled(&mut self) -> io::Result<ExitStatus> {
-        self.spawn()?.wait_polled()
+        self.spawn_reaped()?.wait_polled()
     }
 }
 
-/// `Child` calls that wait by polling.
+/// A running program and its reaper, as `std::process::Child` for the program.
+pub struct ReapedChild {
+    /// The program's stdin, when piped.
+    pub stdin: Option<ChildStdin>,
+    /// The program's stdout, when piped.
+    pub stdout: Option<ChildStdout>,
+    /// The program's stderr, when piped.
+    pub stderr: Option<ChildStderr>,
+    pid: i32,
+    reaper: Child,
+    status_pipe: PipeReader,
+    status: Option<ExitStatus>,
+}
+
+impl ReapedChild {
+    /// The program's OS pid.
+    pub fn id(&self) -> u32 {
+        self.pid as u32
+    }
+
+    /// `Child::kill`: SIGKILL to the program unless its status already arrived.
+    pub fn kill(&mut self) -> io::Result<()> {
+        if self.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let pid = Pid::from_raw(self.pid).ok_or_else(|| io::Error::other("reaper sent pid 0"))?;
+        Ok(kill_process(pid, Signal::KILL)?)
+    }
+
+    /// `Child::try_wait`: the exit status if the reaper has sent it.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.wait_for(Duration::ZERO)
+    }
+
+    /// The exit status if the reaper sends it within `limit`.
+    fn wait_for(&mut self, limit: Duration) -> io::Result<Option<ExitStatus>> {
+        if self.status.is_some() {
+            return Ok(self.status);
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let timeout = rustix::event::Timespec::try_from(left).map_err(io::Error::other)?;
+            let mut fds = [PollFd::new(&self.status_pipe, PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) if left.is_zero() => return Ok(None),
+                Ok(0) | Err(rustix::io::Errno::INTR) => {}
+                Ok(_) => return self.read_status().map(Some),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Block until the reaper sends the exit status.
+    fn read_status(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        let mut raw = [0u8; 4];
+        self.status_pipe.read_exact(&mut raw).map_err(|error| {
+            io::Error::new(error.kind(), format!("reaper sent no exit status: {error}"))
+        })?;
+        let status = ExitStatus::from_raw(i32::from_ne_bytes(raw));
+        self.status = Some(status);
+        self.reap_reaper()?;
+        Ok(status)
+    }
+
+    /// The reaper exits right after it sends the status. Before the node boots it stays a zombie
+    /// of the test process until waited for; after, the kernel reaps it (ECHILD). Its own status
+    /// carries nothing.
+    fn reap_reaper(&mut self) -> io::Result<()> {
+        loop {
+            match self.reaper.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => thread::sleep(Duration::from_millis(1)),
+                Err(error)
+                    if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// `Child` waits of a `ReapedChild`.
 pub trait ChildExt {
-    /// `Child::wait`, polling: the exit status, or ECHILD once the kernel reaped the child.
+    /// `Child::wait`: the program's exit status as its reaper sends it.
     fn wait_polled(&mut self) -> io::Result<ExitStatus>;
-    /// `Child::wait_with_output` with a polling wait.
+    /// `Child::wait_with_output`.
     fn wait_with_output_polled(self) -> io::Result<Output>;
-    /// `wait_polled` that gives up after `limit`: `Ok(None)` when the child still runs.
+    /// `wait_polled` that gives up after `limit`: `Ok(None)` when the program still runs.
     fn wait_timeout_polled(&mut self, limit: Duration) -> io::Result<Option<ExitStatus>>;
 }
 
-impl ChildExt for Child {
+impl ChildExt for ReapedChild {
     fn wait_polled(&mut self) -> io::Result<ExitStatus> {
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(status);
-            }
-            thread::sleep(POLL);
-        }
+        self.read_status()
     }
 
     fn wait_with_output_polled(mut self) -> io::Result<Output> {
@@ -71,17 +182,39 @@ impl ChildExt for Child {
     }
 
     fn wait_timeout_polled(&mut self, limit: Duration) -> io::Result<Option<ExitStatus>> {
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(Some(status));
-            }
-            if Instant::now() >= deadline {
-                return Ok(None);
-            }
-            thread::sleep(POLL);
+        self.wait_for(limit)
+    }
+}
+
+/// Installed OTP root directory of the reference release, as `code:root_dir()` reports it.
+///
+/// `ARINSAL_OTP_ROOT` wins when it names a directory; otherwise the `erl` on `PATH` is asked.
+/// The value is resolved once per process.
+pub fn otp_root() -> Option<PathBuf> {
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(resolve_otp_root).clone()
+}
+
+fn resolve_otp_root() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("ARINSAL_OTP_ROOT") {
+        let root = PathBuf::from(root);
+        if root.is_dir() {
+            return Some(root);
         }
     }
+    let output = Command::new("erl")
+        .args([
+            "-noshell",
+            "-eval",
+            "io:format(\"~s\",[code:root_dir()]),halt().",
+        ])
+        .env("ERL_AFLAGS", "")
+        .env("ERL_FLAGS", "")
+        .env("ERL_ZFLAGS", "")
+        .output_polled()
+        .ok()?;
+    let root = PathBuf::from(String::from_utf8(output.stdout).ok()?);
+    (output.status.success() && root.is_dir()).then_some(root)
 }
 
 /// `Command::new("timeout")`: add coreutils `timeout` options, the duration, the program and its
@@ -227,5 +360,90 @@ trait ReadFd: Read {
 impl<T: Read + AsFd> ReadFd for T {
     fn fd(&self) -> BorrowedFd<'_> {
         self.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    fn exit_status_and_output() {
+        let output = sh("echo out; echo err >&2; exit 3")
+            .output_polled()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
+        let status = sh("kill -TERM $$").status_polled().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
+
+    fn kill_and_timeouts() {
+        let mut child = sh("exec sleep 30").spawn_reaped().unwrap();
+        assert_eq!(child.try_wait().unwrap(), None);
+        assert_eq!(
+            child
+                .wait_timeout_polled(Duration::from_millis(20))
+                .unwrap(),
+            None
+        );
+        child.kill().unwrap();
+        assert_eq!(child.wait_polled().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+        child.kill().unwrap();
+    }
+
+    #[test]
+    fn status_before_the_node_ignores_sigchld() {
+        exit_status_and_output();
+        kill_and_timeouts();
+        let error = Command::new("/nonexistent/program")
+            .output_polled()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn status_after_the_node_ignores_sigchld() {
+        raw::ignore_sigchld();
+        exit_status_and_output();
+        kill_and_timeouts();
+        // The program itself gets the default disposition and can wait for its own children.
+        let output = sh("sh -c 'exit 7'; echo $?").output_polled().unwrap();
+        assert_eq!(output.stdout, b"7\n");
+    }
+
+    #[test]
+    fn process_group_is_the_programs() {
+        raw::ignore_sigchld();
+        let mut child = sh("exec sleep 30").process_group(0).spawn_reaped().unwrap();
+        let group = format!("-{}", child.id());
+        let status = Command::new("kill")
+            .args(["-KILL", "--", &group])
+            .status_polled()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(child.wait_polled().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn id_is_the_program_pid() {
+        let child = sh("echo $$").stdout(Stdio::piped()).spawn_reaped().unwrap();
+        let pid = child.id();
+        let output = child.wait_with_output_polled().unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            pid.to_string()
+        );
     }
 }

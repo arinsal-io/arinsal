@@ -207,7 +207,7 @@ fn access_bif_timer(
             .expect("erts_sched_make_ref_in_buffer returns an ordinary local reference");
         // erts_msgq_set_save_end: no message with `rref` can be in the queue yet.
         p.msgq_set_save_end();
-        erts_bif_prep_trap_ret(p, crate::natives::sys::await_result_export(), &[rref])
+        erts_bif_prep_trap_ret(p, crate::natives::bif::await_result_export(), &[rref])
     };
     crate::misc_aux_work::schedule_owned(sid, move || bif_timer_access_request(request));
     result

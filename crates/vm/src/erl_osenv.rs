@@ -64,6 +64,7 @@ pub(crate) fn put(key: &[u8], value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::get;
+    use arinsal_test_child::CommandExt as _;
 
     #[test]
     fn osenv_inherited_duplicate_keys_match_otp() {
@@ -100,7 +101,7 @@ mod tests {
                 "-eval",
                 "io:format(\"OSENV_VALUE=~s~n\", [os:getenv(\"ARINSAL_OSENV_DUP\")]), halt().",
             ])
-            .output()
+            .output_polled()
             .expect("run one-shot OTP environment probe");
         assert!(
             expected.status.success(),
@@ -125,7 +126,7 @@ mod tests {
                 "erl_osenv::tests::osenv_inherited_duplicate_keys_match_otp",
                 "--nocapture",
             ])
-            .output()
+            .output_polled()
             .expect("run Arinsal environment import probe");
         assert!(
             actual.status.success(),

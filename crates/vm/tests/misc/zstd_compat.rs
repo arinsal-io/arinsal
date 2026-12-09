@@ -2,6 +2,7 @@
 //! erl 29.1.1 (`erts/emulator/nifs/common/zstd_nif.c`).
 
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -456,7 +457,7 @@ fn run(program: &Path, args: &[&str], dir: &Path) -> Run {
         }
     }
     let mut child = command
-        .spawn()
+        .spawn_reaped()
         .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()));
     let started = Instant::now();
     loop {

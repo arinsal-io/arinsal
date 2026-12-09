@@ -4,6 +4,7 @@
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{VecHeap, from_owned};
+use arinsal_test_child::CommandExt;
 use similar_asserts::assert_eq;
 use std::{path::Path, process::Command};
 
@@ -55,7 +56,7 @@ fn compile() -> Vec<u8> {
         .arg("-o")
         .arg(&output_dir)
         .arg(source)
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),

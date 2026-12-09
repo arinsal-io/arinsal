@@ -58,7 +58,7 @@ pub struct MatchProgram(MagicBin);
 #[repr(C)]
 struct MatchProg {
     // Clauses point into this stable, private heap.
-    heap: Box<VecHeap>,
+    _heap: Box<VecHeap>,
     clauses: Vec<Clause>,
     num_bindings: u32,
     stack_need: u32,
@@ -74,23 +74,6 @@ const _: () = assert!(std::mem::size_of::<MatchProg>() == 56);
 
 // Port of erts/emulator/beam/erl_db_util.c (erts_db_match_prog_destructor), OTP-29.1.1.
 arinsal_term::magic_payload!(MatchProg => erts_db_match_prog_destructor);
-
-/// `IsMatchProgBinary(bin)`, then `erts_match_prog_foreach_offheap(bin, func, arg)`: `func` of
-/// the off-heap chain of each heap the program owns, the heap of its constants (`term_save`)
-/// and then the copy of its match specification (`saved_program_buf`). `None` when `magic`
-/// holds no match program, else the program's address.
-// Port of erts/emulator/beam/erl_db_util.c:2133 (erts_match_prog_foreach_offheap), OTP-29.1.1.
-pub(crate) fn erts_match_prog_foreach_offheap(
-    magic: &arinsal_term::MagicRef,
-    mut func: impl FnMut(usize),
-) -> Option<usize> {
-    let prog = magic.downcast_ref::<MatchProg>()?;
-    func(prog.heap.off_heap_first());
-    if let Some(first) = prog.saved_program.off_heap_first() {
-        func(first);
-    }
-    Some(std::ptr::from_ref(prog) as usize)
-}
 
 /// The match pseudo process taken for one whole table traversal.
 // Port of erts/emulator/beam/erl_db_hash.c (match_traverse reuses the process
@@ -291,17 +274,10 @@ fn db_match_set_lint<H: HeapAlloc>(
     err_info.format(dst)
 }
 
-/// Whether a term is `'_'` or a `'$N'` match variable.
+/// `term == am_Underscore || db_is_variable(term) >= 0`.
+// Port of erts/emulator/beam/erl_db_tree.c (do_cmp_partly_bound, key_given), OTP-29.1.1.
 fn is_match_variable(term: Term) -> bool {
-    let Some(atom) = term.as_atom() else {
-        return false;
-    };
-    global_atoms().text(atom).is_some_and(|text| {
-        text == "_"
-            || text
-                .strip_prefix('$')
-                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-    })
+    term == Term::atom(atoms::UNDERSCORE) || variable(term).is_some()
 }
 
 /// Port of erts/emulator/beam/erl_db_tree.c (do_cmp_partly_bound), OTP-29.1.1.
@@ -468,12 +444,6 @@ fn has_map(term: Term) -> bool {
     }
 }
 
-fn atom_name(term: Term) -> Option<String> {
-    global_atoms()
-        .text(term.as_atom()?)
-        .map(|name| name.to_string())
-}
-
 fn proper_list(mut term: Term) -> Result<Vec<Term>, EtsError> {
     // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (dmc_list).
     let mut values = Vec::new();
@@ -610,39 +580,6 @@ impl MatchProgram {
         Self::compile_with_flags(specification, dmc::DCOMP_TABLE)
     }
 
-    /// Compile a tracing match specification, including effectful trace forms.
-    // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_compile_trace), OTP-29.1.1:
-    // `session` is `prog->trace_session`.
-    pub fn compile_trace(specification: Term, session: u64) -> Result<Self, EtsError> {
-        Self::erts_match_set_compile_trace(
-            specification,
-            dmc::DCOMP_TRACE | dmc::DCOMP_CALL_TRACE | dmc::DCOMP_ALLOW_TRACE_OPS,
-            session,
-        )
-    }
-
-    /// Compile a `send` or `receive` event match specification.
-    ///
-    /// `send` patterns drop the call-only forms; `receive` patterns also drop the
-    /// effectful trace forms.
-    // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_compile_trace flags),
-    // OTP-29.1.1; `check_trace` in the compiler enforces them.
-    pub fn compile_trace_event(
-        specification: Term,
-        receive: bool,
-        session: u64,
-    ) -> Result<Self, EtsError> {
-        Self::erts_match_set_compile_trace(
-            specification,
-            if receive {
-                dmc::DCOMP_TRACE
-            } else {
-                dmc::DCOMP_TRACE | dmc::DCOMP_ALLOW_TRACE_OPS
-            },
-            session,
-        )
-    }
-
     /// The match specification a tracing program was compiled from, in the program's own
     /// heap fragment: valid while the program is referenced.
     // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_get_source), OTP-29.1.1.
@@ -650,16 +587,24 @@ impl MatchProgram {
         self.data().saved_program.term()
     }
 
-    // Port of erts/emulator/beam/erl_db_util.c (erts_match_set_compile_trace: the program,
-    // then `copy_struct(matchexpr)` into `saved_program_buf`), OTP-29.1.1.
-    fn erts_match_set_compile_trace(
-        specification: Term,
-        cflags: u32,
+    /// Compile a trace pattern of `MFA` (`send`, `receive`, or a function): the program,
+    /// then `copy_struct(matchexpr)` into `saved_program_buf`. `session` is
+    /// `prog->trace_session`.
+    // Port of erts/emulator/beam/erl_db_util.c:1178 (erts_match_set_compile_trace),
+    // OTP-29.1.1.
+    pub fn erts_match_set_compile_trace(
+        matchexpr: Term,
         session: u64,
+        mfa: Term,
     ) -> Result<Self, EtsError> {
+        let flags = match mfa.as_atom() {
+            Some(atoms::RECEIVE) => dmc::DCOMP_TRACE,
+            Some(atoms::SEND) => dmc::DCOMP_TRACE | dmc::DCOMP_ALLOW_TRACE_OPS,
+            _ => dmc::DCOMP_TRACE | dmc::DCOMP_CALL_TRACE | dmc::DCOMP_ALLOW_TRACE_OPS,
+        };
         let mut heap = VecHeap::new();
-        let copy = copy_term(specification, &mut heap);
-        Self::compile_in(heap, copy, cflags, (specification, session))
+        let copy = copy_term(matchexpr, &mut heap);
+        Self::compile_in(heap, copy, flags, (matchexpr, session))
     }
 
     fn compile_with_flags(specification: Term, cflags: u32) -> Result<Self, EtsError> {
@@ -765,7 +710,7 @@ impl MatchProgram {
             rest = tail;
         }
         let payload = MatchProg {
-            heap: Box::new(heap),
+            _heap: Box::new(heap),
             clauses,
             num_bindings: compiled.num_bindings as u32,
             stack_need: compiled.stack_need as u32,
@@ -919,46 +864,62 @@ impl MatchProgram {
 
     /// Whether every compiled clause reconstructs the matched object with the same key.
     pub(in crate::db) fn keeps_key(&self, keypos: usize) -> bool {
-        // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (db_match_keeps_key).
-        self.data().clauses.iter().all(|clause| {
-            if clause.body.len() != 1 {
-                return false;
-            }
-            if atom_name(clause.body[0]).as_deref() == Some("$_") {
-                return true;
-            }
-            let Ok(match_key) = key_at(clause.head, keypos) else {
-                return false;
-            };
-            let Ok(body_parts) = tuple(clause.body[0]) else {
-                return false;
-            };
-            let (replacement, constant) =
-                if body_parts.len() == 2 && atom_name(body_parts[0]).as_deref() == Some("const") {
-                    (body_parts[1], true)
-                } else if body_parts.len() == 1 && body_parts[0].classify() == TermKind::Tuple {
-                    (body_parts[0], false)
-                } else {
-                    return false;
-                };
-            let Ok(replacement_key) = key_at(replacement, keypos) else {
-                return false;
-            };
-            if db_match_eq_body(match_key, replacement_key, constant) {
-                return true;
-            }
-            if constant {
-                return false;
-            }
-            let Ok(element) = tuple(replacement_key) else {
-                return false;
-            };
-            element.len() == 3
-                && atom_name(element[0]).as_deref() == Some("element")
-                && element[1].as_small() == i64::try_from(keypos).ok()
-                && atom_name(element[2]).as_deref() == Some("$_")
-        })
+        self.data()
+            .clauses
+            .iter()
+            .all(|clause| db_match_keeps_key(keypos, clause.head, &clause.body))
     }
+}
+
+/// Whether the single body term of a clause returns a tuple with the key `match` has.
+// Port of erts/emulator/beam/erl_db_util.c:1422 (db_match_keeps_key), OTP-29.1.1.
+fn db_match_keeps_key(keypos: usize, r#match: Term, body: &[Term]) -> bool {
+    let [single_body_term] = *body else {
+        return false;
+    };
+    if single_body_term == Term::atom(atoms::DOLLARUNDERSCORE) {
+        // Same tuple is returned.
+        return true;
+    }
+    let Some(single_body_term_tpl) = tuple_view(single_body_term) else {
+        return false;
+    };
+    let Ok(match_key) = key_at(r#match, keypos) else {
+        // Can't get key out of match.
+        return false;
+    };
+    let (single_body_subterm, const_mode) = if single_body_term_tpl.len() == 2
+        && single_body_term_tpl.get(0) == Some(Term::atom(atoms::CONST))
+    {
+        // {const, {"ets-tuple constant"}}
+        (single_body_term_tpl.get(1).expect("arity 2"), true)
+    } else if single_body_term_tpl.len() == 1 {
+        // {{"ets-tuple construction"}}
+        (single_body_term_tpl.get(0).expect("arity 1"), false)
+    } else {
+        // Not a tuple construction.
+        return false;
+    };
+    let Ok(single_body_subterm_key) = key_at(single_body_subterm, keypos) else {
+        // Can't get key out of single body subterm.
+        return false;
+    };
+    if db_match_eq_body(match_key, single_body_subterm_key, const_mode) {
+        // Tuple with same key is returned.
+        return true;
+    }
+    if const_mode {
+        // Constant key did not match.
+        return false;
+    }
+    let Some(tpl) = tuple_view(single_body_subterm_key) else {
+        // Can't possibly be an element instruction.
+        return false;
+    };
+    tpl.len() == 3
+        && tpl.get(0) == Some(Term::atom(atoms::ELEMENT))
+        && tpl.get(2) == Some(Term::atom(atoms::DOLLARUNDERSCORE))
+        && tpl.get(1).and_then(Term::as_small) == i64::try_from(keypos).ok()
 }
 
 impl MatchRunner<'_> {

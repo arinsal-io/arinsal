@@ -687,8 +687,7 @@ fn both(function: &str, workers: usize) -> (OwnedTerm, OwnedTerm) {
     (expected, actual.term)
 }
 
-/// Start the reference node before `node()`. The in-process runtime ignores SIGCHLD
-/// (`erts_sys_unix_later_init`); a later `Command::spawn` then fails with ECHILD.
+/// The reference node, started once with the module loaded.
 fn ref_erl_before_runtime() -> (&'static RefErl, &'static [u8]) {
     static STARTED: std::sync::OnceLock<(RefErl, Vec<u8>)> = std::sync::OnceLock::new();
     let (reference, beam) = STARTED.get_or_init(|| {

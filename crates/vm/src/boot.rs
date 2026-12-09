@@ -20,6 +20,8 @@ pub fn erl_main(
     root: &Path,
     initial_env: &[(String, String)],
 ) -> Result<std::convert::Infallible, VmError> {
+    // "Must be done before we have a chance to spawn any scheduler threads."
+    crate::sys_signals::sys_init_signal_stack();
     let pre = erts_pre_early_init_cpu_topology();
     let _vm = erl_start(argv, pre, root, initial_env)?;
     crate::sys_signals::erts_sys_main_thread()
@@ -30,6 +32,7 @@ pub fn erl_main(
 // Port of erts/emulator/beam/erl_init.c (erl_start, erl_first_process_otp), OTP-29.1.1.
 pub(crate) fn erl_first_process_otp_init(
     vm: &mut Vm,
+    modname: &str,
     boot_argv: &[String],
 ) -> Result<crate::erl_process::Pid, VmError> {
     let mut input_heap = VecHeap::new();
@@ -42,8 +45,8 @@ pub(crate) fn erl_first_process_otp_init(
         builder.list_from_iter(args)
     };
     let init = global_atoms()
-        .intern("init")
-        .map_err(|error| VmError::Load(format!("cannot intern init: {error:?}")))?;
+        .intern(modname)
+        .map_err(|error| VmError::Load(format!("cannot intern {modname}: {error:?}")))?;
     vm.erl_first_process_otp(Term::atom(init), boot_list)
 }
 
@@ -265,12 +268,12 @@ pub(crate) fn test_empty_process() -> crate::EmptyProcess {
 /// Boot the in-process test node if `erl_init` has not yet run.
 #[cfg(test)]
 pub(crate) fn init_test_node() {
-    if crate::erl_init::erts_is_initialized() {
+    if arinsal_thr_progress::erl_init::erts_initialized() {
         return;
     }
     drop(test_node());
     assert!(
-        crate::erl_init::erts_is_initialized(),
+        arinsal_thr_progress::erl_init::erts_initialized(),
         "test node runs erl_init"
     );
 }

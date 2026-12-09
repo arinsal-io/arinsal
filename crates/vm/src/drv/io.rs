@@ -248,11 +248,7 @@ pub(crate) fn erts_add_driver_entry(
     // read again only when `init` failed.
     let err = init.map_or(0, call_c_init);
     if taint {
-        crate::ddll::add_taint(
-            arinsal_term::global_atoms()
-                .text(name_atom)
-                .expect("interned driver name"),
-        );
+        crate::natives::erl_nif::erts_add_taint(Term::atom(name_atom));
     }
     if err != 0 {
         list.pop_through(dp);

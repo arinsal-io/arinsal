@@ -1464,7 +1464,11 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
     raw::with_proc_sched_data(c_p, |esdp| {
         let how = how.as_atom();
         if how == Some(atoms::INIT) {
-            crate::natives::sys::erts_proc_sig_send_cla_request(p.process(), target, req_id);
+            crate::process::sig_queue::adj_msgq::erts_proc_sig_send_cla_request(
+                p.process(),
+                target,
+                req_id,
+            );
         } else if matches!(how, Some(atoms::CHECK_GC | atoms::NEED_GC)) {
             // Port of erts/emulator/beam/erl_process.c (erts_schedule_cla_gc), OTP-29.1.1.
             let check = Term::atom(if how == Some(atoms::CHECK_GC) {

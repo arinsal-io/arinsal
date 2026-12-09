@@ -4,6 +4,7 @@
 //! construction emitters read the loader's `ArgVal` lists through `beam_jit_bsc_init`.
 
 use crate::common::args::ArgVal;
+use crate::common::args::Type;
 use arinsal_term::{Term, atoms};
 
 /// `BscSegment` (beam_jit_bs.hpp): one six-operand binary-construction segment.
@@ -23,11 +24,11 @@ pub(crate) struct BscSegment {
 impl BscSegment {
     pub(crate) fn new() -> Self {
         Self {
-            type_: ArgVal::Immediate(Term::atom(atoms::FALSE).word()),
+            type_: ArgVal::immed(Term::atom(atoms::FALSE).word()),
             unit: 1,
             flags: 0,
-            src: ArgVal::Immediate(Term::NIL.word()),
-            size: ArgVal::Immediate(Term::NIL.word()),
+            src: ArgVal::immed(Term::NIL.word()),
+            size: ArgVal::immed(Term::NIL.word()),
             error_info: 0,
             offset_in_accumulator: 0,
             effective_size: -1,
@@ -109,7 +110,7 @@ pub(crate) fn update_bsc_reason_info(
 }
 
 fn atom_arg(atom: arinsal_term::Atom) -> ArgVal {
-    ArgVal::Immediate(Term::atom(atom).word())
+    ArgVal::immed(Term::atom(atom).word())
 }
 
 /// Reads the six typed operands for every `bs_create_bin` segment and packs its error origin.
@@ -119,9 +120,9 @@ pub(crate) fn beam_jit_bsc_init(args: &[ArgVal]) -> Vec<BscSegment> {
     for args in args.as_chunks::<6>().0 {
         let mut seg = BscSegment::new();
         seg.type_ = args[0];
-        let segment = args[1].word().expect("bsc segment index is an ArgWord");
-        seg.unit = args[2].word().expect("bsc unit is an ArgWord");
-        seg.flags = args[3].word().expect("bsc flags are an ArgWord");
+        let segment = args[1].as_word().expect("bsc segment index is an ArgWord");
+        seg.unit = args[2].as_word().expect("bsc unit is an ArgWord");
+        seg.flags = args[3].as_word().expect("bsc flags are an ArgWord");
         seg.src = args[4];
         seg.size = args[5];
 
@@ -427,9 +428,13 @@ pub(crate) fn beam_jit_bs_get_flags(
     use arinsal_term::raw::Cons;
     if val.is_nil() {
         Ok(0)
-    } else if let ArgVal::Literal(index) = val {
+    } else if let ArgVal {
+        ty: Type::Literal,
+        val: index,
+    } = val
+    {
         // Port of erts/emulator/beam/jit/beam_jit_bs.cpp:255-285 (bs_get_flags), OTP-29.1.1.
-        let word = beamfile_get_literal(index);
+        let word = beamfile_get_literal(index as i64);
         let mut term = arinsal_term::raw::term_from_bits(word);
         let mut flags = 0;
         while let Ok(cell) = Cons::try_from(term) {
@@ -443,7 +448,7 @@ pub(crate) fn beam_jit_bs_get_flags(
         }
         debug_assert!(term == Term::NIL);
         Ok(flags)
-    } else if let Some(word) = val.word() {
+    } else if let Some(word) = val.as_word() {
         // Originates from the bs_get_integer2 instruction.
         Ok(word)
     } else {
@@ -457,7 +462,7 @@ fn bsm_live(val: ArgVal) -> Result<Option<u32>, &'static str> {
     if val.is_nil() {
         Ok(None)
     } else {
-        val.word()
+        val.as_word()
             .map(|live| Some(live as u32))
             .ok_or("bs_match live")
     }
@@ -473,12 +478,12 @@ pub(crate) fn beam_jit_bsm_init(
 ) -> Result<Vec<Segment>, &'static str> {
     use arinsal_term::{Term, atoms};
     let atom = |a| Term::atom(a).word();
-    let word = |val: ArgVal| val.word().ok_or("bs_match word operand");
+    let word = |val: ArgVal| val.as_word().ok_or("bs_match word operand");
     let mut segments = Vec::new();
     let mut current = 0;
     let arg = |index: usize| list.get(index).copied().ok_or("bs_match list too short");
     while current < list.len() {
-        let cmd = arg(current)?.immed().ok_or("bs_match command")?;
+        let cmd = arg(current)?.as_immed().ok_or("bs_match command")?;
         current += 1;
         let seg = if cmd == atom(atoms::ENSURE_AT_LEAST) {
             current += 2;

@@ -1029,41 +1029,32 @@ pub(crate) fn port_closed(handle: &crate::port::Port) {
     });
 }
 
-/// The flags and tracer of `port` in `session`, deleted first when its tracer is gone.
-// Port of erts/emulator/beam/erl_bif_trace.c (trace_info_tracee, port branch:
-// erts_is_tracer_ref_proc_enabled), OTP-29.1.1.
-// erl_bif_trace.c:1688 (trace_info_tracee): `erts_id2port_sflgs(.., INVALID_LOOKUP)`.
-fn live_port_entry(session: u64, port: Term) -> Option<(u64, ErtsTracer)> {
-    crate::port::erts_port()
-        .id2port_sflgs(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-            let found = port_handle_tracee_refs(handle)
-                .into_iter()
-                .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)?;
-            if trace_session_alive(&found)
-                && call_enabled_tracer(
-                    found.tracer.word(),
-                    None,
-                    ErtsTracerOpt::Enabled,
-                    Term::atom(atoms::TRACE_STATUS),
-                    port,
-                ) == Term::atom(atoms::TRACE)
-            {
-                return Some((found.flags, found.tracer));
-            }
-            change_port_tracer_refs(handle, |refs| {
-                refs.retain(|tracer_ref| tracer_ref.session.key() != session);
-            });
-            None
-        })
-        .flatten()
-}
-
-pub(crate) fn port_flags(session: u64, port: Term) -> u64 {
-    live_port_entry(session, port).map_or(0, |(flags, _)| flags)
-}
-
-pub(crate) fn port_tracer(session: u64, port: Term) -> Option<ErtsTracer> {
-    live_port_entry(session, port).map(|(_, tracer)| tracer)
+/// `trace_info_pid` of a port in a session: `None` when the port lookup fails, else the
+/// flags and tracer of its enabled ref (`get_tracer_ref` +
+/// `erts_is_tracer_ref_proc_enabled`, which deletes a ref whose tracer is gone).
+// Port of erts/emulator/beam/erl_bif_trace.c (trace_info_pid, `is_internal_port(pid_spec)`:
+// erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP)), OTP-29.1.1.
+pub(crate) fn port_tracer_ref(session: u64, port: Term) -> Option<Option<(u64, ErtsTracer)>> {
+    crate::port::erts_port().id2port_sflgs(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+        let found = port_handle_tracee_refs(handle)
+            .into_iter()
+            .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)?;
+        if trace_session_alive(&found)
+            && call_enabled_tracer(
+                found.tracer.word(),
+                None,
+                ErtsTracerOpt::Enabled,
+                Term::atom(atoms::TRACE_STATUS),
+                port,
+            ) == Term::atom(atoms::TRACE)
+        {
+            return Some((found.flags, found.tracer));
+        }
+        change_port_tracer_refs(handle, |refs| {
+            refs.retain(|tracer_ref| tracer_ref.session.key() != session);
+        });
+        None
+    })
 }
 
 /// The `enabled` and `trace` callbacks of a port event class.
@@ -1983,13 +1974,13 @@ fn push_frame_words(p: &mut crate::CP<'_>, kind: TraceFrameKind, data: &[Term]) 
             heap.stack_set(0, arinsal_term::make_cp(kind.address()));
         }
         arinsal_term::ErtsFrameLayout::FpRa => {
-            let fp = heap.abi.frame_pointer() as usize;
+            let fp = heap.abi.frame_pointer as usize;
             heap.stack_set(
                 0,
                 arinsal_term::make_cp(arinsal_term::ErtsCodePtr::from_addr(fp)),
             );
             heap.stack_set(1, arinsal_term::make_cp(kind.address()));
-            heap.abi.set_frame_pointer(heap.abi.stop);
+            heap.abi.frame_pointer = heap.abi.stop;
         }
     }
     for (offset, word) in data.iter().enumerate() {
@@ -3038,6 +3029,43 @@ mod tests {
         trace_pattern_diff(
             "trace_t3a_send_pattern",
             "-module(trace_t3a_send_pattern). -export([run/0]). run() -> Parent=self(), S=trace:session_create(s,Parent,[]), 1=trace:send(S,false,[]), P=spawn(fun() -> receive go -> Parent ! done end end), trace:process(S,P,true,[send]), P ! go, receive done -> ok after 1000 -> timeout end, Result=receive {trace,P,send,_,_} -> unexpected after 0 -> quiet end, trace:session_destroy(S), Result.",
+        );
+    }
+
+    #[test]
+    fn trace_pattern_and_trace_info_errors_match_otp() {
+        // erl_bif_trace.c (trace_pattern, trace_info, trace_info_pid): the `p->fvalue` cause of
+        // each failing branch, `[global, global]`, and the `badopt` of an unknown trace_info
+        // atom.
+        trace_pattern_diff(
+            "trace_t9_errors",
+            "-module(trace_t9_errors). -export([run/0]). \
+             e(F) -> try F() catch C:E:S -> {C, E, case S of [{_, _, _, I} | _] -> \
+             case lists:keyfind(error_info, 1, I) of {_, M} -> maps:get(cause, M, none); \
+             false -> none end; _ -> none end} end. \
+             run() -> P = whereis(init), \
+             [e(fun() -> erlang:trace_pattern({a,b,1}, true, [foo]) end), \
+              e(fun() -> erlang:trace_pattern({a,b,1}, foo, [local]) end), \
+              e(fun() -> erlang:trace_pattern({a,b,1}, [{'_',[],[]}], [call_count]) end), \
+              e(fun() -> erlang:trace_pattern(foo, true, []) end), \
+              e(fun() -> erlang:trace_pattern(send, restart, []) end), \
+              e(fun() -> erlang:trace_pattern(send, true, [local]) end), \
+              e(fun() -> erlang:trace_pattern({a,b,1}, true, [global, global]) end), \
+              e(fun() -> erlang:trace_pattern({a,b,1}, true, [local, global]) end), \
+              e(fun() -> erlang:trace_pattern({a,b,1}, true, [local | x]) end), \
+              e(fun() -> erlang:trace_info(new, foo) end), \
+              e(fun() -> erlang:trace_info(new_ports, foo) end), \
+              e(fun() -> erlang:trace_info(system, foo) end), \
+              e(fun() -> erlang:trace_info(foo, flags) end), \
+              e(fun() -> erlang:trace_info(1, flags) end), \
+              e(fun() -> erlang:trace_info(send, foo) end), \
+              e(fun() -> erlang:trace_info(on_load, foo) end), \
+              e(fun() -> erlang:trace_info({a,b}, traced) end), \
+              e(fun() -> erlang:trace_info({a,b,1}, foo) end), \
+              e(fun() -> erlang:trace_info(P, foo) end), \
+              e(fun() -> erlang:trace_info(new, flags) end), \
+              e(fun() -> erlang:trace_info(new_processes, tracer) end), \
+              e(fun() -> erlang:trace_info({lists,reverse,2}, all) end)].",
         );
     }
 

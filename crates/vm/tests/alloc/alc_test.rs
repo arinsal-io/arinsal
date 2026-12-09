@@ -181,7 +181,7 @@ fn ethread_ops_create_join_and_wait() {
 /// `MAX(lmbcs, smbcs)` as erts_alcu_start sets it.
 #[test]
 fn get_test_mbc_size_is_the_largest_mbc_size() {
-    arinsal_alloc::typed::erts_alloc_init(
+    early_init_alloc(
         1,
         0,
         &mut [
@@ -442,7 +442,7 @@ extern "C" fn my_destroying_mbc(_allctr: usize, _crr: usize) {}
 /// Once a carrier exists the op refuses with `-1`.
 #[test]
 fn set_test_mbc_user_header_hooks_test_alloc_carriers() {
-    arinsal_alloc::typed::erts_alloc_init(
+    early_init_alloc(
         1,
         0,
         &mut ["beam", "-MZe", "true"].map(String::from).to_vec(),
@@ -493,7 +493,7 @@ fn set_test_mbc_user_header_hooks_test_alloc_carriers() {
 /// `+MZramv` selects `erts_alcu_realloc_mv_*` (erl_alloc.c set_au_allocator, handle_au_arg):
 /// a shrinking realloc that fits in place moves the block only with `ramv`.
 fn ramv_realloc_moves(ramv: &str) -> bool {
-    arinsal_alloc::typed::erts_alloc_init(
+    early_init_alloc(
         1,
         0,
         &mut ["beam", "-MZe", "true", "-MZramv", ramv]
@@ -518,4 +518,20 @@ fn ramv_true_realloc_always_moves() {
 #[test]
 fn ramv_false_realloc_shrinks_in_place() {
     assert!(!ramv_realloc_moves("false"));
+}
+
+/// The `early_init` steps up to `erts_alloc_init`: the thread
+/// progress pre-init and the aux-work timeout storage of `erts_early_init_scheduling`, then
+/// `erts_alloc_init` with `argv`.
+// Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
+fn early_init_alloc(
+    schedulers: usize,
+    dirty_cpu_schedulers: usize,
+    argv: &mut Vec<String>,
+) -> Result<(), arinsal_alloc::typed::AlreadyConfigured> {
+    arinsal_thr_progress::erts_thr_progress_pre_init();
+    arinsal_erts_process::aux_work_tmo::aux_work_timeout_early_init(
+        schedulers + 1 + dirty_cpu_schedulers,
+    );
+    arinsal_alloc::typed::erts_alloc_init(schedulers, dirty_cpu_schedulers, argv)
 }

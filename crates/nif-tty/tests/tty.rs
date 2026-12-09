@@ -1,3 +1,4 @@
+use arinsal_difftest::child::CommandExt as _;
 mod common;
 
 use std::fs;
@@ -288,7 +289,7 @@ impl LocaleCase {
 }
 
 fn otp_file(term: Option<&str>, locale: Option<LocaleCase>, expr: &str) -> Option<O> {
-    if Command::new("erl").arg("-version").output().is_err() {
+    if Command::new("erl").arg("-version").output_polled().is_err() {
         eprintln!("skipping OTP differential: erl is missing");
         return None;
     }
@@ -309,7 +310,7 @@ fn otp_file(term: Option<&str>, locale: Option<LocaleCase>, expr: &str) -> Optio
     if let Some(locale) = locale {
         locale.configure(&mut command);
     }
-    let output = command.output().unwrap();
+    let output = command.output_polled().unwrap();
     assert!(
         output.status.success(),
         "erl: {}",
@@ -344,7 +345,7 @@ fn wide_character_large_sample_matches_erl() {
             ])
             .env(CASE_ENV, locale.name());
         locale.configure(&mut command);
-        let output = command.output().unwrap();
+        let output = command.output_polled().unwrap();
         assert!(
             output.status.success(),
             "{} locale differential failed\nstdout: {}\nstderr: {}",

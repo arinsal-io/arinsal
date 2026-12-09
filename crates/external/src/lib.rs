@@ -677,12 +677,8 @@ fn size_rare(
                 }
             }
         }
-        TagValDef::Pid
-        | TagValDef::ExternalPid
-        | TagValDef::Port
-        | TagValDef::ExternalPort
-        | TagValDef::Ref
-        | TagValDef::ExternalRef => {
+        TagValDef::Pid | TagValDef::ExternalPid => add!(encode_pid_size(table, obj, dflags)?),
+        TagValDef::Port | TagValDef::ExternalPort | TagValDef::Ref | TagValDef::ExternalRef => {
             if dflags & DFLAG_ETS_COMPRESSED != 0 && obj.is_magic_ref() {
                 return Ok((1 + MAGIC_REF_BYTES, 0, None));
             }
@@ -705,7 +701,7 @@ fn size_rare(
                 )?
             };
             let size = match identity {
-                Identity::Pid { .. } => 1 + node_size + 12,
+                Identity::Pid { .. } => unreachable!("pids are sized by encode_pid_size"),
                 Identity::Port { .. } => 1 + node_size + 12,
                 Identity::Ref { ids, .. } => 1 + 2 + node_size + 4 + 4 * ids.len(),
             };
@@ -740,7 +736,9 @@ fn size_rare(
                     if dflags & DFLAG_LOCAL_EXT != 0 {
                         local_headers += 10;
                     }
-                    stack.push(entry.pid.word());
+                    // Port of external.c FUN_DEF: `erts_init_process_id` is the creator pid.
+                    added +=
+                        encode_pid_size(table, arinsal_term::ptab::erts_init_process_id(), dflags)?;
                     let free = fun.num_free();
                     if free > 1 {
                         let pointer = raw::fun_env_ptr(obj, 1).ok_or(EncodeError::BadArg)?;
@@ -848,30 +846,14 @@ fn enc_rare(
                 }
             }
         }
-        TagValDef::Pid
-        | TagValDef::ExternalPid
-        | TagValDef::Port
-        | TagValDef::ExternalPort
-        | TagValDef::Ref
-        | TagValDef::ExternalRef => {
+        TagValDef::Pid | TagValDef::ExternalPid => ep = enc_pid(table, term, ep, dflags)?,
+        TagValDef::Port | TagValDef::ExternalPort | TagValDef::Ref | TagValDef::ExternalRef => {
             let internal = is_internal_identity(term);
             let local = dflags & DFLAG_LOCAL_EXT != 0;
             let identity =
                 local_identity(term.identity().ok_or(EncodeError::BadArg)?, internal, local);
             match identity {
-                Identity::Pid {
-                    node,
-                    creation,
-                    index,
-                    serial,
-                } => {
-                    ep = ep.put_int8(88);
-                    // Port of erts/emulator/beam/external.c:3651 (local pid node), OTP-29.1.1.
-                    ep = enc_node(table, node, ep, internal, dflags)?;
-                    ep = ep.put_int32(index);
-                    ep = ep.put_int32(serial);
-                    ep = ep.put_int32(local_creation(creation, internal, dflags));
-                }
+                Identity::Pid { .. } => unreachable!("pids are written by enc_pid"),
                 Identity::Port { node, creation, id } => {
                     ep = ep.put_int8(120);
                     ep = enc_node(table, node, ep, internal, dflags)?;
@@ -914,11 +896,16 @@ fn enc_rare(
                 ep = enc_atom(table, entry.module, ep, dflags)?;
                 ep = enc_term_small(i64::from(entry.old_index), ep, dflags);
                 ep = enc_term_small(i64::from(entry.old_uniq), ep, dflags);
+                ep = enc_pid(
+                    table,
+                    arinsal_term::ptab::erts_init_process_id(),
+                    ep,
+                    dflags,
+                )?;
                 let view = fun_of(term)?;
                 for i in (0..view.num_free()).rev() {
                     push_term_task(stack, ENC_TERM, view.free(i).ok_or(EncodeError::BadArg)?);
                 }
-                push_term_task(stack, ENC_TERM, entry.pid);
             }
         },
         TagValDef::Record => {
@@ -2064,6 +2051,46 @@ fn is_internal_identity(term: Term) -> bool {
         TermKind::Ref => term.local_ref_numbers().is_some() || term.is_magic_ref(),
         _ => false,
     }
+}
+
+/// `enc_pid`: `enc_internal_pid` / `enc_external_pid`.
+// Port of erts/emulator/beam/external.c (enc_pid, enc_internal_pid, enc_external_pid), OTP-29.1.1.
+fn enc_pid(table: Atoms<'_>, pid: Term, ep: Ep, dflags: u64) -> Result<Ep, EncodeError> {
+    let internal = is_internal_identity(pid);
+    let local = dflags & DFLAG_LOCAL_EXT != 0;
+    let Identity::Pid {
+        node,
+        creation,
+        index,
+        serial,
+    } = local_identity(pid.identity().ok_or(EncodeError::BadArg)?, internal, local)
+    else {
+        return Err(EncodeError::BadArg);
+    };
+    let ep = ep.put_int8(88);
+    // Port of erts/emulator/beam/external.c:3651 (local pid node), OTP-29.1.1.
+    let ep = enc_node(table, node, ep, internal, dflags)?;
+    let ep = ep.put_int32(index);
+    let ep = ep.put_int32(serial);
+    Ok(ep.put_int32(local_creation(creation, internal, dflags)))
+}
+
+/// `encode_pid_size`: `encode_internal_pid_size` / `encode_external_pid_size`.
+// Port of erts/emulator/beam/external.c (encode_pid_size), OTP-29.1.1.
+fn encode_pid_size(table: Atoms<'_>, pid: Term, dflags: u64) -> Result<usize, EncodeError> {
+    let internal = is_internal_identity(pid);
+    let local = dflags & (DFLAG_LOCAL_EXT | DFLAG_ETS_COMPRESSED) != 0;
+    let Identity::Pid { node, .. } =
+        local_identity(pid.identity().ok_or(EncodeError::BadArg)?, internal, local)
+    else {
+        return Err(EncodeError::BadArg);
+    };
+    let node_size = if local && internal {
+        1
+    } else {
+        atom_size_in(table, node, dflags)?
+    };
+    Ok(1 + node_size + 12)
 }
 
 /// `VERSION_MAGIC`, then `LOCAL_EXT` with room for its hash.

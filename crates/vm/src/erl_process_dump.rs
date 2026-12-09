@@ -98,15 +98,11 @@ fn stack_word_is_cp(raw: usize) -> bool {
         || crate::trace::TraceFrameKind::of(raw).is_some()
 }
 
-/// `stack_trace_dump(to, to_arg, sp)`: the return address in slot `sp`, if it holds one.
+/// `stack_trace_dump(to, to_arg, sp)` for the word `x` read from address `sp`.
 // Port of erts/emulator/beam/erl_process_dump.c (stack_trace_dump), OTP-29.1.1.
-fn stack_trace_dump(to: &mut impl std::io::Write, p: &crate::Process, index: usize) {
-    let Some(word) = p.stack_get(index) else {
-        return;
-    };
-    let raw = word.tagged_word() as usize;
+fn stack_trace_dump(to: &mut impl std::io::Write, sp: usize, x: u64) {
+    let raw = x as usize;
     if stack_word_is_cp(raw) {
-        let sp = (p.heap.heap_cursor().1 as usize).wrapping_add(index * 8);
         // `%p` is the zero-padded pointer; `0x%X` prints the CP as an `unsigned int`.
         let _ = write!(to, "{sp:#018x}:SReturn addr 0x{:X} (", raw as u32);
         crate::natives::proc::print_function_from_pc(to, raw);
@@ -114,29 +110,91 @@ fn stack_trace_dump(to: &mut impl std::io::Write, p: &crate::Process, index: usi
     }
 }
 
-/// `erts_limited_stack_trace(to, to_arg, p)`: the return addresses of a short stack, or of
-/// its 256 innermost and 256 outermost words.
-// Port of erts/emulator/beam/erl_process_dump.c (erts_limited_stack_trace), OTP-29.1.1. The
-// stack is the process's own block, so `erts_sys_is_area_readable` holds for every range read.
-pub(crate) fn erts_limited_stack_trace(to: &mut impl std::io::Write, p: &crate::Process) {
-    if crate::trace::is_sensitive(p, p.pid()) {
-        return;
+/// `for (sp = from; sp < from + words; sp++) stack_trace_dump(to, to_arg, sp)`. The words are
+/// read under `ERTS_SYS_TRY_CATCH` (the crash dump reads the stack of a suspended scheduler's
+/// process, whose STACK_TOP may be mid-update); the words read before a fault are dumped and
+/// the fault is returned.
+fn stack_trace_dump_range(
+    to: &mut impl std::io::Write,
+    from: usize,
+    words: usize,
+) -> Result<(), crate::sys_signals::ErtsSysCaught> {
+    let mut buf = [0u64; 512];
+    let buf = &mut buf[..words];
+    let read = crate::sys_signals::erts_sys_try_catch_read_words(from, buf);
+    for (i, &x) in buf[..read].iter().enumerate() {
+        stack_trace_dump(to, from + i * WORD, x);
     }
-    let words = p.heap.stack_words();
+    if read < words {
+        return Err(crate::sys_signals::ErtsSysCaught);
+    }
+    Ok(())
+}
+
+const WORD: usize = std::mem::size_of::<u64>();
+
+/// `erts_limited_stack_trace(to, to_arg, p)`: the return addresses of a short stack, or of
+/// its 256 innermost and 256 outermost words. A fault while reading the stack is returned
+/// for the crash dump's `ERTS_SYS_TRY_CATCH` to print `** crashed **`.
+// Port of erts/emulator/beam/erl_process_dump.c (erts_limited_stack_trace), OTP-29.1.1.
+pub(crate) fn erts_limited_stack_trace(
+    to: &mut impl std::io::Write,
+    p: &crate::Process,
+) -> Result<(), crate::sys_signals::ErtsSysCaught> {
+    if crate::trace::is_sensitive(p, p.pid()) {
+        return Ok(());
+    }
+    limited_stack_trace(to, p.heap.abi.stop as usize, p.heap.abi.hend as usize)
+}
+
+/// The body of `erts_limited_stack_trace` over `STACK_TOP(p)` and `STACK_START(p)`.
+// Port of erts/emulator/beam/erl_process_dump.c (erts_limited_stack_trace), OTP-29.1.1.
+fn limited_stack_trace(
+    to: &mut impl std::io::Write,
+    stack_top: usize,
+    stack_start: usize,
+) -> Result<(), crate::sys_signals::ErtsSysCaught> {
+    use crate::sys_signals::erts_sys_is_area_readable;
+    if stack_start < stack_top {
+        return Ok(());
+    }
+    let words = (stack_start - stack_top) / WORD;
     if words < 512 {
-        for index in 0..words {
-            stack_trace_dump(to, p, index);
+        if erts_sys_is_area_readable(stack_top, stack_start) {
+            stack_trace_dump_range(to, stack_top, words)?;
+        } else {
+            let _ = writeln!(
+                to,
+                "Could not read from stack memory: {stack_top:#018x} - {stack_start:#018x}"
+            );
         }
     } else {
-        for index in 0..256 {
-            stack_trace_dump(to, p, index);
+        let mut sp = stack_top;
+        // erts checks only the first 25 words of the 256 it reads.
+        if erts_sys_is_area_readable(stack_top, stack_top + 25 * WORD) {
+            stack_trace_dump_range(to, stack_top, 256)?;
+            sp = stack_top + 256 * WORD;
+        } else {
+            let _ = writeln!(
+                to,
+                "Could not read from stack memory: {stack_top:#018x} - {:#018x}",
+                stack_top + 256 * WORD
+            );
         }
-        let sp = (p.heap.heap_cursor().1 as usize).wrapping_add(256 * 8);
-        let _ = writeln!(to, "{sp:#018x}: skipping {} frames", words - 512);
-        for index in words - 256..words {
-            stack_trace_dump(to, p, index);
+
+        let _ = writeln!(to, "{sp:#018x}: skipping {} frames", (words - 512) as i32);
+
+        let from = stack_start - 256 * WORD;
+        if erts_sys_is_area_readable(from, stack_start) {
+            stack_trace_dump_range(to, from, 256)?;
+        } else {
+            let _ = writeln!(
+                to,
+                "Could not read from stack memory: {from:#018x} - {stack_start:#018x}"
+            );
         }
     }
+    Ok(())
 }
 
 /// `erts_dump_process_state(to, to_arg, psflg)`: the status of a state word, in words.
@@ -295,7 +353,7 @@ impl DeepDump {
         if crate::trace::is_sensitive(process, process.pid()) {
             return;
         }
-        let pid = crate::natives::sys::printf_t(arinsal_term::Term::from(process.pid()), -1);
+        let pid = crate::erl_printf::printf_t(arinsal_term::Term::from(process.pid()), -1);
         let section = |to: &mut dyn std::io::Write, tag: &[u8]| {
             let _ = to.write_all(tag);
             let _ = to.write_all(&pid);
@@ -437,10 +495,10 @@ fn dump_element(to: &mut impl std::io::Write, x: u64) {
             let _ = to.write_all(name.as_bytes());
         } else if t.as_small().is_some() {
             let _ = to.write_all(b"I");
-            let _ = to.write_all(&crate::natives::sys::printf_t(t, -1));
+            let _ = to.write_all(&crate::erl_printf::printf_t(t, -1));
         } else if t.is_pid() {
             let _ = to.write_all(b"P");
-            let _ = to.write_all(&crate::natives::sys::printf_t(t, -1));
+            let _ = to.write_all(&crate::erl_printf::printf_t(t, -1));
         } else if t.is_port() {
             dump_port(to, x);
         } else if t == arinsal_term::Term::NIL {
@@ -502,4 +560,74 @@ fn stack_element_dump(to: &mut impl std::io::Write, sp: usize, mut yreg: usize) 
         let _ = to.write_all(b"\n");
     }
     yreg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WORD, limited_stack_trace};
+    use crate::sys_signals::{ErtsSysCaught, words_before_unreadable_page};
+
+    /// Word `i` of the fake stack: a CP (4-aligned, outside any code range) every tenth word,
+    /// else a small integer.
+    fn stack_word(i: usize) -> u64 {
+        if i.is_multiple_of(10) {
+            0x1000 + (i as u64) * 0x10
+        } else {
+            ((i as u64) << 4) | 0xf
+        }
+    }
+
+    fn cp_lines(top: usize, range: std::ops::Range<usize>) -> String {
+        range
+            .filter(|i| i.is_multiple_of(10))
+            .map(|i| {
+                format!(
+                    "{:#018x}:SReturn addr 0x{:X} (unknown function)\n",
+                    top + i * WORD,
+                    stack_word(i)
+                )
+            })
+            .collect()
+    }
+
+    /// The crash dump's stack walk of a suspended scheduler's process whose STACK_START lies
+    /// past mapped memory: a short stack that is not readable is reported, a readable one is
+    /// dumped, and a long one whose first 25 words are readable faults inside the
+    /// ERTS_SYS_TRY_CATCH read, which returns the words before the fault and the catch.
+    /// Only one fault per test process: as in erts, SIGSEGV stays blocked after the longjmp.
+    #[test]
+    fn crash_dump_limited_stack_trace_catches_sigsegv() {
+        let words: Vec<u64> = (0..100).map(stack_word).collect();
+        let top = words_before_unreadable_page(&words);
+        let guard = top + 100 * WORD;
+
+        // Short and unreadable: erts_sys_is_area_readable refuses it, nothing faults.
+        let mut out = Vec::new();
+        assert_eq!(limited_stack_trace(&mut out, top, guard + 8 * WORD), Ok(()));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "Could not read from stack memory: {top:#018x} - {:#018x}\n",
+                guard + 8 * WORD
+            )
+        );
+
+        // Short and readable: every CP is dumped, the guarded read completes.
+        let mut out = Vec::new();
+        assert_eq!(limited_stack_trace(&mut out, top, guard), Ok(()));
+        assert_eq!(String::from_utf8(out).unwrap(), cp_lines(top, 0..100));
+
+        // STACK_TOP > STACK_START: nothing.
+        let mut out = Vec::new();
+        assert_eq!(limited_stack_trace(&mut out, guard, top), Ok(()));
+        assert!(out.is_empty());
+
+        // Long: words 0..25 pass the readability check, the read of 0..256 faults at 100.
+        let mut out = Vec::new();
+        assert_eq!(
+            limited_stack_trace(&mut out, top, top + 600 * WORD),
+            Err(ErtsSysCaught)
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), cp_lines(top, 0..100));
+    }
 }

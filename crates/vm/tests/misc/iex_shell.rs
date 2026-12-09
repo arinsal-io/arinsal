@@ -1,4 +1,5 @@
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use similar_asserts::assert_eq;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -78,7 +79,7 @@ fn run(args: &[&str], input: &str, path: String, cwd: Option<&Path>) -> Output {
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let mut child = command.spawn().expect("start capped IEx launcher");
+    let mut child = command.spawn_reaped().expect("start capped IEx launcher");
     child
         .stdin
         .take()
@@ -179,7 +180,7 @@ fn iex_shell_pty_banner_and_prompts_match_otp() {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_reaped()
             .expect("start capped PTY launcher");
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();

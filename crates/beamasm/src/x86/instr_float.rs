@@ -1,8 +1,9 @@
 //! Port of erts/emulator/beam/jit/x86/instr_float.cpp, OTP-29.1.1.
 //!
-//! The float registers live in the scheduler register block. `ArgVal::FReg` carries the
+//! The float registers live in the scheduler register block. `ArgVal::freg` carries the
 //! loader's byte offset (`register number * sizeof(FloatDef)`).
 
+use crate::common::args::Type;
 use arinsal_x64::enc::{self, CondCode, Mem, Xmm};
 
 use super::beam_asm::{
@@ -25,14 +26,17 @@ const HEADER_POS_BIG: i64 = 0x08;
 
 fn fregister(arg: ArgVal) -> Result<Mem, AsmError> {
     match arg {
-        ArgVal::FReg(byte_offset) if byte_offset.is_multiple_of(8) => {
+        ArgVal {
+            ty: Type::FReg,
+            val: byte_offset,
+        } if byte_offset.is_multiple_of(8) => {
             // The loader scales a float register by sizeof(FloatDef), then ArgFRegister::get()
             // applies REG_MASK to that scaled value before getFRef uses it as an index.
             // Port of erts/emulator/beam/jit/beam_jit_args.hpp:309-319 and
             // erts/emulator/beam/jit/x86/beam_asm.hpp:559-569, OTP-29.1.1.
-            Ok(get_f_ref(byte_offset & REG_MASK, 8))
+            Ok(get_f_ref(byte_offset as u32 & REG_MASK, 8))
         }
-        ArgVal::FReg(_) => Err(AsmError::Operand("float register byte offset")),
+        ArgVal { ty: Type::FReg, .. } => Err(AsmError::Operand("float register byte offset")),
         _ => Err(AsmError::Operand("float register operand")),
     }
 }
@@ -473,14 +477,14 @@ mod tests {
     #[test]
     fn float_register_offsets_are_loader_byte_offsets() {
         assert_eq!(
-            fregister(ArgVal::FReg(0)).unwrap().disp,
+            fregister(ArgVal::freg(0)).unwrap().disp,
             super::super::beam_asm::f_ref_disp(0)
         );
         assert_eq!(
-            fregister(ArgVal::FReg(8)).unwrap().disp,
+            fregister(ArgVal::freg(8)).unwrap().disp,
             super::super::beam_asm::f_ref_disp(8)
         );
-        assert!(fregister(ArgVal::FReg(1)).is_err());
+        assert!(fregister(ArgVal::freg(1)).is_err());
     }
 
     #[test]
@@ -494,7 +498,7 @@ mod tests {
         )
         .expect("GNU as");
         let mut module = BeamModuleAssembler::new(0);
-        module.emit_fload(ArgVal::X(0), ArgVal::FReg(8)).unwrap();
+        module.emit_fload(ArgVal::xreg(0), ArgVal::freg(8)).unwrap();
         assert_eq!(module.asm.a.bytes(Section::Code), expected);
     }
 
@@ -509,7 +513,9 @@ mod tests {
         )
         .expect("GNU as");
         let mut module = BeamModuleAssembler::new(0);
-        module.emit_fstore(ArgVal::FReg(0), ArgVal::X(7)).unwrap();
+        module
+            .emit_fstore(ArgVal::freg(0), ArgVal::xreg(7))
+            .unwrap();
         assert_eq!(module.asm.a.bytes(Section::Code), expected);
     }
 
@@ -544,9 +550,9 @@ mod tests {
             let mut module = fragment_module();
             emit(
                 &mut module,
-                ArgVal::FReg(lhs),
-                ArgVal::FReg(rhs),
-                ArgVal::FReg(0),
+                ArgVal::freg(lhs),
+                ArgVal::freg(rhs),
+                ArgVal::freg(0),
             )
             .unwrap();
             let actual = module.asm.a.bytes(Section::Code);
@@ -567,7 +573,7 @@ mod tests {
             max: None,
             unit: 1,
         });
-        module.emit_fconv(source, ArgVal::FReg(0)).unwrap();
+        module.emit_fconv(source, ArgVal::freg(0)).unwrap();
         let actual = module.asm.a.bytes(Section::Code);
         let expected = module_block(&lines);
         assert_eq!(
@@ -579,7 +585,7 @@ mod tests {
         let lines = first_block("rand", "i_fnegate_ll");
         let mut module = fragment_module();
         module
-            .emit_i_fnegate(ArgVal::FReg(0), ArgVal::FReg(0))
+            .emit_i_fnegate(ArgVal::freg(0), ArgVal::freg(0))
             .unwrap();
         let expected = gnu_as(&module_block(&lines)).expect("GNU as");
         assert_eq!(module.asm.a.bytes(Section::Code), expected);

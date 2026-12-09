@@ -17,6 +17,40 @@ use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 
+/// `db_realloc_term(tb, old, old_sz, new_sz, offset)`: resize a term block; with `-r`
+/// (`erts_ets_realloc_always_moves`) always to a new block, copying the `offset` header bytes
+/// that `db_store_term` does not rewrite. `counters` is `None` for a term no table owns yet.
+// Port of erts/emulator/beam/erl_db_util.c:3368 (db_realloc_term), OTP-29.1.1.
+pub(in crate::db) fn db_realloc_term(
+    counters: Option<&FlxCtr>,
+    old: NonNull<u8>,
+    old_sz: usize,
+    new_sz: usize,
+    offset: usize,
+) -> NonNull<u8> {
+    use crate::db::db_alloc::{erts_db_alloc_nt, erts_db_realloc, erts_db_realloc_nt};
+    let ty = ErtsAlcType::DB_TERM;
+    if !crate::db::ERTS_ETS_REALLOC_ALWAYS_MOVES.load(Ordering::Relaxed) {
+        return match counters {
+            Some(counters) => erts_db_realloc(ty, counters, old, old_sz, new_sz),
+            None => erts_db_realloc_nt(ty, old, old_sz, new_sz),
+        };
+    }
+    let ret = match counters {
+        Some(counters) => erts_db_alloc(ty, counters, new_sz),
+        None => erts_db_alloc_nt(ty, new_sz),
+    };
+    debug_assert!(offset <= old_sz.min(new_sz));
+    // SAFETY: `old` is the live `old_sz`-byte block and `ret` a fresh `new_sz`-byte block; both
+    // hold the first `offset` bytes, and distinct live blocks never overlap.
+    unsafe { std::ptr::copy_nonoverlapping(old.as_ptr(), ret.as_ptr(), offset) };
+    match counters {
+        Some(counters) => erts_db_free(ty, counters, old, old_sz),
+        None => erts_free(ty, old),
+    }
+    ret
+}
+
 /// `DbTableCommon.heir_data` is an immediate term or a boxed pointer to its owned DbTerm.
 #[repr(transparent)]
 pub(in crate::db) struct HeirData(Term);

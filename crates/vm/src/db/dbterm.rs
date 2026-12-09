@@ -6,9 +6,7 @@
 //! allocated once and freed once. This module holds the only raw allocation of the crate's
 //! stored objects; everything else reaches the words through the safe slice field.
 
-use super::db_alloc::{
-    erts_db_alc_mem_update, erts_db_alloc, erts_db_alloc_nt, erts_db_realloc, erts_db_realloc_nt,
-};
+use super::db_alloc::{erts_db_alc_mem_update, erts_db_alloc, erts_db_alloc_nt};
 use super::{DbTable, EtsError, NITEMS_COUNTER_ID};
 use crate::db::catree::CATreeDbLock;
 use crate::db::flxctr::FlxCtr;
@@ -467,17 +465,14 @@ impl<P: Prefix> DbTerm<P> {
         self.data.meta = nwords as u64;
     }
 
-    // Port of erts/emulator/beam/erl_db_util.c (db_realloc_term: erts_db_realloc), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_db_util.c (db_store_term: db_realloc_term), OTP-29.1.1.
     #[inline(never)]
     fn realloc(&mut self, counters: Option<&FlxCtr>, old_nwords: usize, nwords: usize) {
         let old_size = (Self::HEAD_WORDS + old_nwords) * size_of::<u64>();
         let size = (Self::HEAD_WORDS + nwords) * size_of::<u64>();
-        let ptr = self.ptr.cast();
-        self.ptr = match counters {
-            Some(counters) => erts_db_realloc(ErtsAlcType::DB_TERM, counters, ptr, old_size, size),
-            None => erts_db_realloc_nt(ErtsAlcType::DB_TERM, ptr, old_size, size),
-        }
-        .cast();
+        // The whole header: `db_store_term` rewrites only the term size and words after it.
+        let offset = Self::HEAD_WORDS * size_of::<u64>();
+        self.ptr = raw::db_realloc_term(counters, self.ptr.cast(), old_size, size, offset).cast();
     }
 }
 

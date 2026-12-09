@@ -162,7 +162,7 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
 
     /// `ESTACK_PUSH2`: reserve both slots before writing either one.
     #[inline(always)]
-    pub(crate) fn push2(&mut self, first: T, second: T) {
+    pub fn push2(&mut self, first: T, second: T) {
         if (self.end as usize - self.sp as usize) / size_of::<T>() < 2 {
             self.grow(2);
         }
@@ -174,9 +174,24 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         }
     }
 
+    /// `ESTACK_PUSH3`: reserve three slots before writing them.
+    #[inline(always)]
+    pub fn push3(&mut self, first: T, second: T, third: T) {
+        if (self.end as usize - self.sp as usize) / size_of::<T>() < 3 {
+            self.grow(3);
+        }
+        // SAFETY: the reserve leaves at least three writable entries above sp.
+        unsafe {
+            self.sp.write(first);
+            self.sp.add(1).write(second);
+            self.sp.add(2).write(third);
+            self.sp = self.sp.add(3);
+        }
+    }
+
     /// `ESTACK_PUSH4`: reserve four slots before writing them (`SHTABLE_PUSH`).
     #[inline(always)]
-    pub(crate) fn push4(&mut self, first: T, second: T, third: T, fourth: T) {
+    pub fn push4(&mut self, first: T, second: T, third: T, fourth: T) {
         if (self.end as usize - self.sp as usize) / size_of::<T>() < 4 {
             self.grow(4);
         }

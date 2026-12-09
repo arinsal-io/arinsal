@@ -246,7 +246,7 @@ fn component(value: Option<&[u8]>) -> u32 {
 
 /// `ethr_runtime__.conf` fields `x86_init` publishes for TSC and `system_info(ethread_info)`.
 // Port of erts/lib_src/common/ethr_aux.c (`ethr_runtime__.conf` after `x86_init`), OTP-29.1.1.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 pub struct EthrX86Conf {
     pub have_sse2: bool,
@@ -255,7 +255,7 @@ pub struct EthrX86Conf {
     pub have_tsc_reliable: bool,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn x86_init() -> EthrX86Conf {
     // Port of erts/lib_src/common/ethr_aux.c (`x86_init`), OTP-29.1.1.
     // Feature bits are trusted only for vendors whose meanings erts verified.
@@ -290,7 +290,7 @@ fn x86_init() -> EthrX86Conf {
     conf
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn ethr_x86_conf() -> EthrX86Conf {
     static CONF: std::sync::OnceLock<EthrX86Conf> = std::sync::OnceLock::new();
     *CONF.get_or_init(x86_init)

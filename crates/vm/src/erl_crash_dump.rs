@@ -158,7 +158,7 @@ extern "Rust" fn erl_crash_dump_v(slogan: &[u8]) {
     crate::sys_signals::sys_init_suspend_handler();
     for esdp in crate::erl_process::sched_data_key::erts_normal_schedulers() {
         let tid = esdp.tid.get();
-        if tid != self_tid {
+        if tid as usize != self_tid {
             crate::sys_signals::sys_thr_suspend(tid);
         }
     }
@@ -194,23 +194,35 @@ extern "Rust" fn erl_crash_dump_v(slogan: &[u8]) {
         },
     }
 
-    // ERTS_HAVE_TRY_CATCH (every unix but Darwin): the scheduler blocks while the schedulers
-    // are suspended. The SIGSEGV longjmp that erts wraps each block in has no Rust equivalent.
+    // ERTS_HAVE_TRY_CATCH (every unix but Darwin): "erts_print_scheduler_info is not
+    // guaranteed to be safe to call here for all schedulers as we may have suspended a
+    // scheduler in the middle of updating the STACK_TOP and STACK_START variables and thus
+    // when scanning the stack we could get segmentation faults." Each block's stack reads run
+    // under ERTS_SYS_TRY_CATCH; a fault ends the block with the catch text.
     #[cfg(not(target_vendor = "apple"))]
     {
+        use crate::erl_process::sched_data_key::{
+            erts_dirty_cpu_schedulers, erts_dirty_io_schedulers, erts_normal_schedulers,
+        };
         use crate::erl_process::sched_info::{
             erts_dirty_runq, erts_print_run_queue_info, erts_print_scheduler_info,
         };
-        for esdp in crate::erl_process::sched_data_key::erts_normal_schedulers() {
-            erts_print_scheduler_info(&mut to, esdp);
+        for esdp in erts_normal_schedulers() {
+            if erts_print_scheduler_info(&mut to, esdp).is_err() {
+                to.to(b"** crashed **\n");
+            }
         }
-        for esdp in crate::erl_process::sched_data_key::erts_dirty_cpu_schedulers() {
-            erts_print_scheduler_info(&mut to, esdp);
+        for esdp in erts_dirty_cpu_schedulers() {
+            if erts_print_scheduler_info(&mut to, esdp).is_err() {
+                to.to(b"** crashed **\n");
+            }
         }
         to.to(b"=dirty_cpu_run_queue\n");
         erts_print_run_queue_info(&mut to, erts_dirty_runq(crate::erl_process::DirtyKind::Cpu));
-        for esdp in crate::erl_process::sched_data_key::erts_dirty_io_schedulers() {
-            erts_print_scheduler_info(&mut to, esdp);
+        for esdp in erts_dirty_io_schedulers() {
+            if erts_print_scheduler_info(&mut to, esdp).is_err() {
+                to.to(b"** crashed **\n");
+            }
         }
         to.to(b"=dirty_io_run_queue\n");
         erts_print_run_queue_info(&mut to, erts_dirty_runq(crate::erl_process::DirtyKind::Io));
@@ -220,7 +232,7 @@ extern "Rust" fn erl_crash_dump_v(slogan: &[u8]) {
     // of the crash dump".
     for esdp in crate::erl_process::sched_data_key::erts_normal_schedulers() {
         let tid = esdp.tid.get();
-        if tid != self_tid {
+        if tid as usize != self_tid {
             crate::sys_signals::sys_thr_resume(tid);
         }
     }
@@ -232,7 +244,8 @@ extern "Rust" fn erl_crash_dump_v(slogan: &[u8]) {
     // "This is safe to call here, as all schedulers are blocked".
     #[cfg(target_vendor = "apple")]
     for esdp in crate::erl_process::sched_data_key::erts_normal_schedulers() {
-        crate::erl_process::sched_info::erts_print_scheduler_info(&mut to, esdp);
+        // No ERTS_SYS_TRY_CATCH here: the stack reads are unguarded and never fail.
+        let _ = crate::erl_process::sched_info::erts_print_scheduler_info(&mut to, esdp);
     }
 
     crate::r#break::info(&mut to); // General system info
@@ -265,11 +278,15 @@ const _: arinsal_thr_progress::raw::ErlCrashDumpVFn = erl_crash_dump_v;
 // Port of erts/emulator/beam/erl_nif.c (erts_print_nif_taints), OTP-29.1.1.
 fn erts_print_nif_taints(to: &mut LayeredWriter) {
     let mut delim: &[u8] = b"";
-    for name in crate::ddll::taints() {
+    crate::natives::erl_nif::for_each_taint(|module_atom| {
         to.to(delim);
+        let name = module_atom
+            .as_atom()
+            .and_then(|atom| arinsal_term::global_atoms().text(atom))
+            .expect("taint entries are atoms");
         to.to(name.as_bytes());
         delim = b",";
-    }
+    });
     to.to(b"\n");
 }
 
@@ -281,7 +298,7 @@ fn dump_atoms(to: &mut LayeredWriter) {
     for ix in (0..atoms.len()).rev() {
         let atom = arinsal_term::Atom(ix as u32);
         if atoms.text(atom).is_some() {
-            to.to(&crate::natives::sys::printf_t(
+            to.to(&crate::erl_printf::printf_t(
                 arinsal_term::Term::atom(atom),
                 -1,
             ));

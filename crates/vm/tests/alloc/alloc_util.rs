@@ -2,6 +2,7 @@
 //! of the one VM image.
 
 use arinsal_alloc::alloc_util::*;
+use arinsal_test_child::CommandExt;
 use proptest::{prop_assert, prop_assert_eq, proptest, test_runner::Config as ProptestConfig};
 
 #[test]
@@ -557,7 +558,7 @@ fn otp_default_thresholds_are_read_from_erl() {
     let eval = "[{instance,0,Info}|_] = erlang:system_info({allocator,eheap_alloc}), O = proplists:get_value(options,Info), io:format(\"~p ~p ~p ~p ~p ~p ~p ~p ~p ~p ~p ~p ~p ~p ~p ~p\", [proplists:get_value(sbct,O),proplists:get_value(asbcst,O),proplists:get_value(rsbcst,O),proplists:get_value(rsbcmt,O),proplists:get_value(rmbcmt,O),proplists:get_value(mmbcs,O),proplists:get_value(mmmbc,O),proplists:get_value(mmsbc,O),proplists:get_value(smbcs,O),proplists:get_value(lmbcs,O),proplists:get_value(mbcgs,O),proplists:get_value(acful,O),proplists:get_value(acul,O),proplists:get_value(acnl,O),proplists:get_value(acfml,O),proplists:get_value(cp,O)]), halt().";
     let output = std::process::Command::new("erl")
         .args(["-noshell", "-eval", eval])
-        .output();
+        .output_polled();
     let Ok(output) = output else {
         eprintln!("skipping OTP allocator defaults check: erl is not installed");
         return;
@@ -598,7 +599,7 @@ RowBytes(fun(K) -> {K, a, b, c} end) \
 erlang:halt(0).";
     let output = std::process::Command::new("erl")
         .args(["-noshell", "-eval", eval])
-        .output();
+        .output_polled();
     let Ok(output) = output else {
         eprintln!("skipping differential block-size check: erl is not installed");
         return;

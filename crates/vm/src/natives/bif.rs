@@ -22,7 +22,19 @@ use arinsal_term::{
     AtomEncoding, AtomError, Term, TermBuilder, TermKind, atoms, cmp_exact, global_atoms, make_hash,
 };
 
+#[cfg(test)]
+mod bif_tests;
+mod display;
 mod raw;
+mod system_flag;
+mod trap;
+
+pub(crate) use display::{display_1, display_string_2, term_to_string_2};
+pub(crate) use system_flag::{scheduler_wall_time_1, system_flag_2};
+pub(crate) use trap::{
+    await_exit_trap_export, await_result_export, bif_return_trap_export, delay_trap_export,
+    erts_format_cpu_topology_trap, handle_signals_from_return, init_trap_exports,
+};
 
 /// Trap a successful spawn-family result to the preloaded `erlang:delay_trap/2` export.
 // Port of erts/emulator/beam/bif.c:101-104, 1018-1021, 1068-1074, 1140-1145 and
@@ -33,7 +45,7 @@ fn modified_timing_result(p: &mut crate::CP<'_>, value: Term) -> Term {
     };
     erts_bif_prep_trap_ret(
         p,
-        crate::natives::sys::delay_trap_export(),
+        crate::natives::bif::delay_trap_export(),
         &[
             value,
             Term::small(i64::try_from(delay).expect("timing delay fits a small integer"))
@@ -151,8 +163,7 @@ pub(crate) extern "C" fn hibernate_3(c_p: *mut ProcessHeader, reg: *mut u64, _i:
         p.heap_mut().release_stack(words - keep);
     }
     if arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa {
-        let stop = p.heap().abi.stop;
-        p.heap_mut().abi.set_frame_pointer(stop);
+        p.heap_mut().abi.frame_pointer = p.heap().abi.stop;
     }
     p.heap_mut().abi.return_trace_frames = 0;
     p.heap_mut().abi.catches = 0;
@@ -354,14 +365,6 @@ fn monitor_process_other(
     if let Some(name) = target.as_atom() {
         let pid = crate::register::whereis_proc(Some(p.process()), name);
         return monitor_process(p, pid, target, target, add_oflags, tag);
-    }
-    // bif.c monitor: `{Name, Node}` on a node that is not alive is badarg, before the
-    // distribution entry is looked up.
-    if let Some((_, node)) = crate::dist::name_node_tuple(target)
-        && node != arinsal_term::atoms::NONAME
-        && !crate::dist::erts_is_this_node_alive()
-    {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     }
     // `is_external_pid` or `{Name, Node}` of another node: the distribution.
     if let Some(dep) = crate::dist::monitor_dist_entry(target) {
@@ -823,7 +826,7 @@ fn process_flag(p: &mut crate::CP<'_>, flag: Term, value: Term) -> Term {
             crate::bif_traps::vbump_all_reds(p);
             return erts_bif_prep_trap_ret(
                 p,
-                crate::natives::sys::bif_return_trap_export(),
+                crate::natives::bif::bif_return_trap_export(),
                 &[old_value, flag],
             );
         }
@@ -1050,7 +1053,7 @@ pub(crate) fn erts_bif_prep_yield_return(p: &mut crate::CP<'_>, value: Term) -> 
     erts_bif_prep_trap(
         p,
         reg,
-        crate::natives::sys::bif_return_trap_export(),
+        crate::natives::bif::bif_return_trap_export(),
         &[value, Term::atom(atoms::UNDEFINED)],
     );
     Term::NON_VALUE
@@ -1852,7 +1855,7 @@ fn send_exit_signal_bif(
             // Port of erts/emulator/beam/bif.c:1763-1771: fetch the self-signal before trapping
             // to the hidden erts_internal:await_exit/0 export.
             crate::proc_create::raw::fetch_signals(p);
-            return erts_bif_prep_trap_ret(p, crate::natives::sys::await_exit_trap_export(), &[]);
+            return erts_bif_prep_trap_ret(p, crate::natives::bif::await_exit_trap_export(), &[]);
         }
         return ok;
     }

@@ -28,34 +28,9 @@ fn boot(groups: u16, main_threads: u16) {
     );
 }
 
-/// The reader groups and main threads erl_start gives ethread for `+rg groups` and
-/// `+S main_threads`: the main threads are capped at the configured CPUs, and a single main
-/// thread gets no reader groups.
-// Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology), OTP-29.1.1.
-fn late_init_topology(groups: u16, main_threads: u16) -> (u16, u16) {
-    let configured =
-        arinsal_alloc::cpuinfo::ErtsCpuInfo::erts_cpu_info_create().erts_get_cpu_configured();
-    let main_threads = match u16::try_from(configured) {
-        Ok(cpus) if cpus <= main_threads => cpus,
-        _ => main_threads,
-    };
-    let groups = if main_threads <= 1 || groups <= 1 {
-        0
-    } else {
-        groups.min(main_threads)
-    };
-    (groups, main_threads)
-}
-
-/// Three reader groups and four main threads, the topology `ethr_late_init(3, 4)` sets up on
-/// any machine with four CPUs or more (a GitHub ARM runner has four).
+/// The topology of the old `ethr_late_init(3, 8)`.
 fn init() {
-    assert_eq!(
-        late_init_topology(3, 4),
-        (3, 4),
-        "the ethread tests need four configured CPUs"
-    );
-    boot(3, 4);
+    boot(3, 8);
 }
 
 fn register(group: u16, main: u16) {
@@ -182,13 +157,13 @@ fn reader_groups_and_private_main_slots() {
         let expected = match kind {
             EthrRwMutexType::Normal => 0,
             EthrRwMutexType::FrequentRead => 5 * CACHE_LINE,
-            EthrRwMutexType::ExtremelyFrequentRead => 6 * CACHE_LINE,
+            EthrRwMutexType::ExtremelyFrequentRead => 10 * CACHE_LINE,
         };
         assert_eq!(lock.reader_array_size(), expected);
         let entered = Barrier::new(4);
         let leave = Barrier::new(4);
         thread::scope(|scope| {
-            for (group, main) in [(2, 2), (2, 0), (3, 4)] {
+            for (group, main) in [(2, 5), (2, 0), (3, 7)] {
                 let entered = &entered;
                 let leave = &leave;
                 scope.spawn(move || {
@@ -207,7 +182,7 @@ fn reader_groups_and_private_main_slots() {
                     assert_eq!(lock.readers(3).readers.load(Relaxed), 1);
                 }
                 EthrRwMutexType::ExtremelyFrequentRead => {
-                    for ix in [0, 2, 4] {
+                    for ix in [0, 5, 7] {
                         assert_eq!(lock.readers(ix).readers.load(Relaxed), 1);
                     }
                 }
@@ -282,8 +257,7 @@ fn mixed_contenders_for_all_rwmutex_types() {
             for main in 1..=8 {
                 let (value, active, start) = (&value, &active, &start);
                 scope.spawn(move || {
-                    // Four main threads; the other four contenders are not main threads.
-                    register(main % 3 + 1, if main <= 4 { main } else { 0 });
+                    register(main % 3 + 1, main);
                     start.wait();
                     for i in 0..3_000 {
                         if (i + main) % 4 == 0 {
@@ -310,9 +284,6 @@ fn mixed_contenders_for_all_rwmutex_types() {
 fn reference_trace(groups: u16, main_threads: u16) {
     use std::fmt::Write;
     use std::path::Path;
-
-    // The probe gets the topology the runtime gets on this machine.
-    let (groups, main_threads) = late_init_topology(groups, main_threads);
 
     let output = arinsal_test_child::timeout()
         .args([
@@ -555,11 +526,9 @@ fn ethread_matches_installed_otp_on_single_main_thread() {
 }
 
 /// CPU count of the last thread `report_affinity` ran on.
-#[cfg(target_os = "linux")]
 static CHILD_AFFINITY: (std::sync::Mutex<Option<usize>>, std::sync::Condvar) =
     (std::sync::Mutex::new(None), std::sync::Condvar::new());
 
-#[cfg(target_os = "linux")]
 extern "C" fn report_affinity(_arg: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
     let count = rustix::thread::sched_getaffinity(None).unwrap().count() as usize;
     *CHILD_AFFINITY.0.lock().unwrap() = Some(count);

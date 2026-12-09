@@ -1,6 +1,7 @@
 //! AArch64 emitters for Erlang guard tests, comparisons, and guard BIFs.
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp and instr_guard_bifs.cpp, OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_a64::{
     buf::Label,
     enc::{Cond, Gpr, Shifted},
@@ -157,12 +158,10 @@ fn small_operand(value: ArgVal) -> Result<i64, ModuleError> {
 }
 
 fn arity_header(value: ArgVal) -> Result<u64, ModuleError> {
-    match value {
-        ArgVal::Immediate(header) => Ok(header),
-        _ => Err(ModuleError::InvalidOperand(
-            "tuple arity must be a make_arityval immediate",
-        )),
-    }
+    // `ArgWord Arity`: the loader's `make_arityval` (asm_load.c, case 'A').
+    value.as_word().ok_or(ModuleError::InvalidOperand(
+        "tuple arity must be a make_arityval word",
+    ))
 }
 
 impl BeamModuleAssembler {
@@ -477,7 +476,10 @@ impl BeamModuleAssembler {
 
     pub(super) fn guard_destination(&mut self, destination: ArgVal) -> Result<Gpr, ModuleError> {
         match destination {
-            ArgVal::X(index) if index < 6 => Ok([
+            ArgVal {
+                ty: Type::XReg,
+                val: index,
+            } if index < 6 => Ok([
                 Gpr::x(25),
                 Gpr::x(26),
                 Gpr::x(27),
@@ -485,7 +487,7 @@ impl BeamModuleAssembler {
                 Gpr::x(10 + 5),
                 Gpr::x(10 + 6),
             ][index as usize]),
-            ArgVal::Y(_) | ArgVal::X(_) => Ok(Gpr::x(17)),
+            ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. } => Ok(Gpr::x(17)),
             _ => Err(ModuleError::InvalidOperand(
                 "guard BIF destination must be X or Y",
             )),
@@ -498,13 +500,18 @@ impl BeamModuleAssembler {
         result: Gpr,
     ) -> Result<(), ModuleError> {
         match destination {
-            ArgVal::X(index) if index < 6 => {
+            ArgVal {
+                ty: Type::XReg,
+                val: index,
+            } if index < 6 => {
                 let target = self.guard_destination(destination)?;
                 if target != result {
                     self.code.emit(|e| e.mov_reg(target, result))?;
                 }
             }
-            ArgVal::Y(_) | ArgVal::X(_) => self.store_operand(destination, result)?,
+            ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. } => {
+                self.store_operand(destination, result)?
+            }
             _ => {
                 return Err(ModuleError::InvalidOperand(
                     "guard BIF destination must be X or Y",
@@ -816,14 +823,19 @@ impl BeamModuleAssembler {
         }
         if let Some((term, value)) = self.exact_immediate_operand(lhs.val, rhs.val) {
             let word = TypedArg {
-                val: ArgVal::Immediate(value),
+                val: ArgVal::immed(value),
                 ..rhs
             };
             let term = TypedArg { val: term, ..lhs };
             return self.emit_exact_immediate_guard(term, word, fail, fail_on_equal);
         }
-        if let ArgVal::Literal(index) = rhs.val {
-            let literal = classify_eq_literal(term_from_bits(self.beamfile_get_literal(index)));
+        if let ArgVal {
+            ty: Type::Literal,
+            val: index,
+        } = rhs.val
+        {
+            let literal =
+                classify_eq_literal(term_from_bits(self.beamfile_get_literal(index as i64)));
             if literal != EqLiteral::Generic {
                 return self.emit_literal_exact_eq(lhs.val, rhs.val, &literal, fail, fail_on_equal);
             }
@@ -1070,7 +1082,15 @@ impl BeamModuleAssembler {
     /// Compares a register with an immediate or with any other source operand.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1772-1782 (cmp_arg), OTP-29.1.1.
     pub(super) fn cmp_arg(&mut self, reg: Gpr, arg: ArgVal) -> Result<(), ModuleError> {
-        if let ArgVal::Immediate(word) | ArgVal::Word(word) = arg {
+        if let ArgVal {
+            ty: Type::Immediate,
+            val: word,
+        }
+        | ArgVal {
+            ty: Type::Word,
+            val: word,
+        } = arg
+        {
             return self.cmp_signed(reg, word as i64);
         }
         let other = self.source_reg_into(arg, SUPER_TMP)?;
@@ -2003,7 +2023,7 @@ impl BeamModuleAssembler {
 /// The X register `index`, within the scheduler register array.
 fn x_slot(index: u32) -> Result<ArgVal, ModuleError> {
     match index {
-        0..1024 => Ok(ArgVal::X(index)),
+        0..1024 => Ok(ArgVal::xreg(index)),
         _ => Err(ModuleError::InvalidOperand(
             "X register index exceeds scheduler register array",
         )),

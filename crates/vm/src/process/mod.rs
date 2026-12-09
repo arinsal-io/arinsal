@@ -67,8 +67,7 @@ pub const PROCESS_DEF_ARG_REG5_OFFSET: usize = arinsal_term::ProcessHeap::DEF_AR
 // Port of erts/emulator/beam/erl_process.h (`Uint32 flags` in `struct process`), OTP-29.1.1.
 pub const PROCESS_FLAGS_OFFSET: usize =
     std::mem::offset_of!(crate::Process, heap) + arinsal_term::ProcessHeap::FLAGS_OFFSET;
-// x86-64 Linux offsets, one word lower after `frame_pointer` elsewhere.
-const _: () = assert!(PROCESS_FLAGS_OFFSET == 124 - arinsal_term::NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(PROCESS_FLAGS_OFFSET == 124);
 /// Offset of `c_p->mbuf` (the heap fragment list head) from `c_p`. Generated code compares it
 /// with null after a light BIF, as erts does.
 // Port of erts/emulator/beam/erl_process.h (`ErlHeapFragment* mbuf` in `struct process`),
@@ -79,10 +78,7 @@ pub const PROCESS_MBUF_OFFSET: usize =
 // Port of erts/emulator/beam/erl_process.h (`Uint mbuf_sz` in `struct process`), OTP-29.1.1.
 pub const PROCESS_MBUF_SZ_OFFSET: usize =
     std::mem::offset_of!(crate::Process, heap) + arinsal_term::ProcessHeap::MBUF_SZ_OFFSET;
-const _: () = assert!(
-    PROCESS_MBUF_OFFSET == 544 - arinsal_term::NO_FRAME_POINTER_SHIFT
-        && PROCESS_MBUF_SZ_OFFSET == 568 - arinsal_term::NO_FRAME_POINTER_SHIFT
-);
+const _: () = assert!(PROCESS_MBUF_OFFSET == 544 && PROCESS_MBUF_SZ_OFFSET == 568);
 const _: () = assert!(std::mem::offset_of!(crate::Process, heap) == 0);
 
 /// `sig_qs` of `struct process`: the message queue (`first`, `last`, `save`, `mq_len`) and the
@@ -113,10 +109,10 @@ const _: () = assert!(
     PROCESS_SIGQ_LAST_OFFSET == PROCESS_SIGQ_FIRST_OFFSET + 8
         && PROCESS_SIGQ_SAVE_OFFSET == PROCESS_SIGQ_FIRST_OFFSET + 16
         && PROCESS_SIGQ_MQ_LEN_OFFSET == PROCESS_SIGQ_FIRST_OFFSET + 24
-        && PROCESS_SIGQ_SAVE_OFFSET == 328 - arinsal_term::NO_FRAME_POINTER_SHIFT
-        && PROCESS_SIGQ_CONT_OFFSET == 344 - arinsal_term::NO_FRAME_POINTER_SHIFT
-        && PROCESS_STATE_OFFSET == 624 - arinsal_term::NO_FRAME_POINTER_SHIFT
-        && PROCESS_DEF_ARG_REG5_OFFSET == 184 - arinsal_term::NO_FRAME_POINTER_SHIFT
+        && PROCESS_SIGQ_SAVE_OFFSET == 328
+        && PROCESS_SIGQ_CONT_OFFSET == 344
+        && PROCESS_STATE_OFFSET == 624
+        && PROCESS_DEF_ARG_REG5_OFFSET == 184
 );
 
 const _: () = assert!(std::mem::offset_of!(arinsal_term::ProcessHeap, abi) == 0);

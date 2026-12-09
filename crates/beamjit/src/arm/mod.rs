@@ -10,6 +10,7 @@ pub use arinsal_a64::exec::{
     CodeMemory, beamasm_flush_icache, beamasm_seal_module, beamasm_unseal_module, write_code,
 };
 use arinsal_beam::{self as beam, BeamFile};
+use arinsal_beamasm::common::args::Type;
 use arinsal_beamasm::{
     beam_asm_global::BeamGlobalAssembler,
     common::types::constant_type_union,
@@ -19,11 +20,8 @@ use arinsal_beamasm::{
     types::{ArgType, TypedArg},
 };
 use arinsal_beamops::CoverageMode;
-use arinsal_beamops::{
-    self as beamops, BeamOpArg, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q, TAG_U, TAG_V,
-    TAG_X, TAG_Y, erts_tables,
-};
-use arinsal_term::{Atom, Term};
+use arinsal_beamops::{self as beamops, BeamOpArg, erts_tables};
+use arinsal_term::Term;
 
 /// The one authoritative table of specific operations currently emitted here.
 #[derive(Clone, Copy, Debug)]
@@ -72,9 +70,6 @@ enum EmitterKind {
     SelectVal,
     SelectTupleArity,
     JumpOnVal,
-    SelectVal2,
-    SelectTupleArity2,
-    JumpOnValZero,
     Jump,
     Swap2,
     Swap3,
@@ -1084,24 +1079,12 @@ pub static PORTED_OPS: &[PortedOp] = &[
         emitter: EmitterKind::SelectVal,
     },
     PortedOp {
-        name: "i_select_val2",
-        emitter: EmitterKind::SelectVal2,
-    },
-    PortedOp {
         name: "i_select_tuple_arity",
         emitter: EmitterKind::SelectTupleArity,
     },
     PortedOp {
-        name: "i_select_tuple_arity2",
-        emitter: EmitterKind::SelectTupleArity2,
-    },
-    PortedOp {
         name: "i_jump_on_val",
         emitter: EmitterKind::JumpOnVal,
-    },
-    PortedOp {
-        name: "i_jump_on_val_zero",
-        emitter: EmitterKind::JumpOnValZero,
     },
     PortedOp {
         name: "jump",
@@ -1226,11 +1209,11 @@ fn module_name(beam: &BeamFile) -> &'static str {
         .unwrap_or_default()
 }
 
-/// The operation of `beamasm_emit`: a generic operation number with its operands.
+/// The operation of `beamasm_emit`: the generic operation number and the operands
+/// `beam_load_emit_op` massaged in place (`Span<const ArgVal>(op->a, op->arity)`).
 struct OpView<'a> {
     id: u16,
-    operands: &'a [BeamOpArg],
-    massaged: &'a [ArgVal],
+    args: &'a [ArgVal],
     /// `stp->beam.strings` in the bytes the module was read from.
     strings: &'a [u8],
 }
@@ -1239,74 +1222,51 @@ impl OpView<'_> {
     fn name(&self) -> &'static str {
         beamops::generic_op_name(self.id)
     }
-
-    fn operands(&self) -> &[BeamOpArg] {
-        self.operands
-    }
 }
 
 /// `beam_load_emit_op(stp, tmp_op)` into `stp->ba`: the specific instruction
-/// `stp->specific_op` with the generic instruction `op` and its `operands`. `massaged` is the
-/// operand vector reused across the instructions of one load, `strings` is
+/// `stp->specific_op` with the generic instruction `op` and its `operands`, which the
+/// massage rewrites in place into the `ArgVal`s `beamasm_emit` reads; `strings` is
 /// `stp->beam.strings` in the bytes the module was read from.
 // Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
 #[inline]
 pub(crate) fn beam_load_emit_op(
     state: &mut beamops::LoaderState,
     op: u16,
-    operands: &[BeamOpArg],
-    massaged: &mut Vec<ArgVal>,
+    operands: &mut [BeamOpArg],
     ga: &BeamGlobalAssembler,
     strings: &[u8],
 ) -> Result<(), String> {
     let specific = state.specific_op as u16;
+    let Some((name, sign)) = beamops::specific_op(specific) else {
+        return Err(format!("no specific instruction {specific}"));
+    };
+    let args = crate::beam_load_massage_op(state, sign, operands)
+        .map_err(|error| format!("{name}: {error}"))?;
     crate::raw::with_ba(state, |assembler, state| {
-        beam_load_emit(
-            assembler, state, op, specific, operands, massaged, ga, strings,
-        )
+        beam_load_emit(assembler, state, op, specific, args, ga, strings)
     })
 }
 
-/// `beam_load_emit_op(stp, tmp_op)` with `stp->ba`.
-// Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
+/// `beam_load_emit_op(stp, tmp_op)` from the massaged operands on, with `stp->ba`: the
+/// function context before `beamasm_emit`, the line entries and coverage counters after it.
+// Port of erts/emulator/beam/jit/asm_load.c:609-772 (beam_load_emit_op, after the operand
+// massaging), OTP-29.1.1.
 #[allow(clippy::too_many_arguments)]
 fn beam_load_emit(
     assembler: &mut BeamModuleAssembler,
     state: &mut beamops::LoaderState,
     op: u16,
     specific: u16,
-    operands: &[BeamOpArg],
-    massaged: &mut Vec<ArgVal>,
+    args: &[ArgVal],
     ga: &BeamGlobalAssembler,
     strings: &[u8],
 ) -> Result<(), String> {
     let id = i32::from(op);
-    if id == erts_tables::GENOP_I_BS_CREATE_BIN_4 {
-        crate::beam_load_massage_op(state, "jItd", operands, massaged).map_err(|error| {
-            let view = OpView {
-                id: op,
-                operands,
-                massaged: &[],
-                strings: &[],
-            };
-            describe(&view, &EmitError::Operand(error.into()))
-        })?;
-    }
-    if id == erts_tables::GENOP_I_FUNC_LABEL_1 {
-        let label = operands
-            .first()
-            .filter(|arg| arg.ty == TAG_U)
-            .ok_or("i_func_label without a label")?;
-        state.define_label(label.val).map_err(String::from)?;
-    } else if id == erts_tables::GENOP_LABEL_1
-        || id == erts_tables::GENOP_ALIGNED_LABEL_2
-        || id == erts_tables::GENOP_FUNC_PROLOGUE_2
-    {
-        if let Some(arg) = operands.first().filter(|arg| arg.ty == TAG_U) {
-            state.define_label(arg.val).map_err(String::from)?;
-        }
-    } else if id == erts_tables::GENOP_I_FUNC_INFO_4 {
-        state.enter_function(operands).map_err(String::from)?;
+    if id == erts_tables::GENOP_I_FUNC_INFO_4 {
+        state
+            .enter_function(args[2].val, args[3].val)
+            .map_err(String::from)?;
     } else if id == erts_tables::GENOP_NIF_START_0 {
         state.mark_nif().map_err(String::from)?;
     } else if id == erts_tables::GENOP_FUNC_LINE_1 || id == erts_tables::GENOP_EMPTY_FUNC_LINE_0 {
@@ -1316,8 +1276,7 @@ fn beam_load_emit(
 
     let view = OpView {
         id: op,
-        operands,
-        massaged,
+        args,
         strings,
     };
     // `BeamModuleAssembler::emit`: `comment(opc[specific_op].name)`, then the emitter.
@@ -1342,26 +1301,25 @@ fn beam_load_emit(
             .coverage_mode,
     );
     let pos = assembler.code_offset();
-    let item = || number(operands.first()).map(u64::from);
     let mut slot = None;
     if id == erts_tables::GENOP_FUNC_LINE_1 {
         // The beginning of a new function: insert the line entry even if it repeats the
         // previous one.
-        state.add_line_entry(pos, item()?, true)?;
+        state.add_line_entry(pos, args[0].val, true)?;
     } else if id == erts_tables::GENOP_LINE_1 {
-        state.add_line_entry(pos, item()?, false)?;
+        state.add_line_entry(pos, args[0].val, false)?;
     } else if id == erts_tables::GENOP_EXECUTABLE_LINE_2 {
-        state.add_line_entry(pos, item()?, false)?;
+        state.add_line_entry(pos, args[0].val, false)?;
         if matches!(
             coverage_mode,
             CoverageMode::Line | CoverageMode::LineCounters
         ) {
             let loc_index = state.current_li - 1;
-            state.set_line_coverage(loc_index, number(operands.get(1))?);
+            state.set_line_coverage(loc_index, args[1].val as u32);
             slot = Some(loc_index as usize);
         }
     } else if id == erts_tables::GENOP_I_DEBUG_LINE_3 {
-        let index = u64::from(number(operands.get(1))?).wrapping_sub(1) as usize;
+        let index = args[1].val.wrapping_sub(1) as usize;
         let item_count = state.beam().debug.item_count();
         if index >= item_count {
             return Err(format!(
@@ -1370,7 +1328,7 @@ fn beam_load_emit(
         }
         // Each i_debug_line is a distinct instrumentation point and none may be missed (so
         // they all can be selected): keep duplicates.
-        state.add_line_entry(pos, item()?, true)?;
+        state.add_line_entry(pos, args[0].val, true)?;
         let location_index = state.current_li - 1;
         let item = &mut state.beam_mut().debug.items_mut()[index];
         debug_assert_eq!(item.location_index, u32::MAX);
@@ -1397,7 +1355,7 @@ fn beam_load_emit(
 }
 
 fn describe(op: &OpView<'_>, error: &EmitError) -> String {
-    format!("{}: {error}; operands {:?}", op.name(), op.operands())
+    format!("{}: {error}; operands {:?}", op.name(), op.args)
 }
 
 /// `beamasm_codegen(instance, &executable, &writable, in_hdr, &out_exec_hdr, &out_rw_hdr)`:
@@ -1532,190 +1490,69 @@ fn ported_index() -> &'static PortedIndex {
     INDEX.get_or_init(|| PORTED_OPS.iter().map(|op| (op.name, op.emitter)).collect())
 }
 
-/// A label, atom or unsigned operand as a number.
-fn as_u32(value: Option<&BeamOpArg>) -> Option<u32> {
-    let op = *value?;
-    match op.ty {
-        TAG_F | TAG_A => Some(op.val as u32),
-        TAG_P => Some(0),
-        TAG_U => u32::try_from(op.val).ok(),
-        TAG_I => u32::try_from(op.val as i64).ok(),
-        _ => None,
-    }
+/// The text of the atom a massaged `'a'`/`'c'`/`'s'` immediate operand holds.
+fn atom_text(arg: ArgVal) -> Option<&'static str> {
+    Term::from_immed_word(arg.as_immed()?)
+        .and_then(Term::as_atom)
+        .and_then(|atom| arinsal_term::global_atoms().text(atom))
 }
 
-/// Maps `i_call_fun2` Safe operand: atom → Dynamic, lambda index → Lambda(id).
+/// `i_call_fun2`'s `Tag`: the atom `safe`/`unsafe` (`'a'`) or the lambda's fun entry (`'F'`).
 // Port of erts/emulator/beam/jit/arm/ops.tab:879-880 (`aF`) and instr_fun.cpp:402-423, OTP-29.1.1.
-fn fun_call_tag(value: Option<&BeamOpArg>) -> Result<FunCallTag, EmitError> {
-    let op = *value.ok_or_else(|| EmitError::Operand("missing call_fun2 tag".to_owned()))?;
-    match op.ty {
-        TAG_A => {
-            let index = op.val as u32;
-            let name = beamops::atom_name(index)
-                .ok_or_else(|| EmitError::Operand(format!("unknown call_fun2 atom {index}")))?;
-            if name == "safe" {
-                Ok(FunCallTag::DynamicSafe)
-            } else if name == "unsafe" {
-                Ok(FunCallTag::Dynamic)
-            } else {
-                Err(EmitError::Operand(format!(
-                    "unsupported call_fun2 tag atom {name}"
-                )))
-            }
-        }
-        TAG_I => {
-            let index = u32::try_from(op.val as i64).map_err(|_| {
-                EmitError::Operand("call_fun2 lambda index out of range".to_owned())
-            })?;
-            Ok(FunCallTag::Lambda(index))
-        }
-        TAG_U => {
-            let index = u32::try_from(op.val).map_err(|_| {
-                EmitError::Operand("call_fun2 lambda index out of range".to_owned())
-            })?;
-            Ok(FunCallTag::Lambda(index))
-        }
-        _ => Err(EmitError::Operand(
-            "call_fun2 tag must be atom or lambda index".to_owned(),
-        )),
+fn fun_call_tag(arg: ArgVal) -> Result<FunCallTag, EmitError> {
+    if let ArgVal {
+        ty: Type::FunEntry,
+        val,
+    } = arg
+    {
+        return Ok(FunCallTag::Lambda(val as u32));
     }
-}
-
-/// `ArgXRegister(index)`, within the scheduler's X register array; the target assembler
-/// decides which X registers it keeps in machine registers.
-fn x_register(index: u32) -> Result<ArgVal, String> {
-    match index {
-        0..1024 => Ok(ArgVal::X(index)),
-        _ => Err("X register index exceeds scheduler register array".to_owned()),
+    match atom_text(arg) {
+        Some("safe") => Ok(FunCallTag::DynamicSafe),
+        Some("unsafe") => Ok(FunCallTag::Dynamic),
+        _ => Err(EmitError::Operand(format!(
+            "call_fun2 tag must be safe, unsafe or a fun entry: {arg:?}"
+        ))),
     }
-}
-
-fn arg(value: Option<&BeamOpArg>, _beam: &BeamFile) -> Result<ArgVal, String> {
-    let op = *value.ok_or_else(|| "missing operand".to_owned())?;
-    match op.ty {
-        TAG_X => x_register(op.reg_index()),
-        TAG_Y => Ok(ArgVal::Y(op.reg_index())),
-        TAG_F => Ok(ArgVal::Label(op.val as u32)),
-        TAG_P => Ok(ArgVal::Label(0)),
-        // Port of erts/emulator/beam/jit/asm_load.c (beam_load_emit_op), OTP-29.1.1.
-        // The loader has already interned atoms. Export operands remain import slots.
-        TAG_A => Ok(ArgVal::Immediate(Term::atom(Atom(op.val as u32)).word())),
-        TAG_Q => Ok(ArgVal::Literal(op.val as i64)),
-        TAG_I => Ok(ArgVal::Immediate(op.val.wrapping_shl(4) | 0xf)),
-        TAG_U => Ok(ArgVal::Immediate(op.val)),
-        // Port of erts/emulator/beam/jit/asm_load.c:604-607 (case TAG_v), OTP-29.1.1:
-        // preserve the tuple's make_arityval header immediate.
-        TAG_V => Ok(ArgVal::Immediate(op.val)),
-        TAG_N => Ok(ArgVal::Immediate(0x3b)),
-        _ => Err("operand form is not accepted by the module assembler".to_owned()),
-    }
-}
-
-fn typed_arg(
-    value: Option<&BeamOpArg>,
-    state: &beamops::LoaderState,
-) -> Result<arinsal_beamasm::types::TypedArg, String> {
-    Ok(arinsal_beamasm::types::TypedArg::new(
-        arg(value, state.beam())?,
-        operand_type(value, state),
-    ))
 }
 
 /// The compiler type of an operand: its `Type` chunk entry for a typed register, the type of a
 /// literal, otherwise `Any`.
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp:229-282 (getTypeEntry, getTypeUnion),
 // OTP-29.1.1.
-fn operand_type(value: Option<&BeamOpArg>, state: &beamops::LoaderState) -> ArgType {
-    match value {
-        Some(op) if (op.ty == TAG_X || op.ty == TAG_Y) && op.reg_type() != 0 => {
-            crate::beam_asm::beam_types(state.beam())
-                .get(op.reg_type() as usize)
-                .copied()
-                .unwrap_or(ArgType::ANY)
+fn operand_type(arg: ArgVal, state: &beamops::LoaderState) -> ArgType {
+    match arg.ty {
+        Type::XReg | Type::YReg if arg.type_index() != 0 => {
+            crate::beam_asm::beam_type(state.beam(), arg.type_index())
         }
-        Some(op) if op.ty == TAG_Q => {
-            state
-                .get_literal(op.val as i64)
-                .map_or(ArgType::ANY, |literal| ArgType {
-                    union_bits: constant_type_union(literal),
-                    min: None,
-                    max: None,
-                    unit: 1,
-                })
-        }
+        Type::Literal => state
+            .get_literal(arg.val as i64)
+            .map_or(ArgType::ANY, |literal| ArgType {
+                union_bits: constant_type_union(literal),
+                min: None,
+                max: None,
+                unit: 1,
+            }),
         _ => ArgType::ANY,
     }
 }
 
-/// Whether OTP's Type chunk proves a BIF's map operand is exactly a map.
-fn operand_is_exact_map(value: Option<&BeamOpArg>, state: &beamops::LoaderState) -> bool {
-    operand_type(value, state).union_bits == arinsal_beamasm::types::type_id::MAP
+/// The `Index Value` pairs of `update_record`: each index an untagged word (`ArgWord`).
+fn record_updates(pairs: &[ArgVal]) -> Result<Vec<(u32, ArgVal)>, EmitError> {
+    pairs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[index, value]| match index.as_word() {
+            Some(index) if index <= u64::from(u32::MAX) => Ok((index as u32, value)),
+            _ => Err(EmitError::Operand(format!(
+                "update_record index must be a word: {index:?}"
+            ))),
+        })
+        .collect()
 }
 
-/// Whether a typed BIF operand may be immediate, matching erts `maybe_one_of`.
-fn operand_maybe_one_of(
-    value: Option<&BeamOpArg>,
-    state: &beamops::LoaderState,
-    mask: u16,
-) -> bool {
-    operand_type(value, state).union_bits & mask != 0
-}
-
-/// Orders a map instruction's key/value vector by flatmap key order.
-// Port of erts/emulator/beam/beam_transform_helpers.c:54-110 (beam_load_map_key_sort),
-// OTP-29.1.1: a single pair is already sorted; several pairs need literal keys.
-/// `Live` of a bit-syntax match command: `nil` when the command cannot allocate.
-fn number(value: Option<&BeamOpArg>) -> Result<u32, String> {
-    let Some(op) = value else {
-        return Err("expected nonnegative integer operand".to_owned());
-    };
-    match op.ty {
-        TAG_F => Ok(op.val as u32),
-        TAG_P => Ok(0),
-        TAG_U => {
-            u32::try_from(op.val).map_err(|_| "expected nonnegative integer operand".to_owned())
-        }
-        // TAG_i is still a tagged signed immediate; a few emitter paths use this helper for
-        // operands that are defined as a label-or-integer word.
-        TAG_I => u32::try_from(op.val as i64)
-            .map_err(|_| "expected nonnegative integer operand".to_owned()),
-        _ => Err("expected nonnegative integer operand".to_owned()),
-    }
-}
-
-/// Operand that is either an untagged count or an existing term for the bit-syntax API.
-fn small_or_arg(value: Option<&BeamOpArg>, beam: &BeamFile) -> Result<ArgVal, EmitError> {
-    match value {
-        Some(op) if op.ty == TAG_U && op.val < (1 << 59) => {
-            Ok(ArgVal::Immediate((op.val << 4) | 0xf))
-        }
-        Some(op) if op.ty == TAG_U => Err(EmitError::Operand(
-            "unsigned operand does not fit a small integer".to_owned(),
-        )),
-        other => arg(other, beam).map_err(EmitError::Operand),
-    }
-}
-
-/// Converts an untagged tuple arity to the header immediate used by BeamAsm.
-// Port of erts/emulator/beam/jit/asm_load.c:486-490 (case 'A'), OTP-29.1.1.
-fn arity_value(value: Option<&BeamOpArg>, beam: &BeamFile) -> Result<ArgVal, EmitError> {
-    match value {
-        Some(op) if op.ty == TAG_U => Ok(ArgVal::Immediate(op.val << 6)),
-        Some(op) if op.ty == TAG_V => Ok(ArgVal::Immediate(op.val)),
-        other => arg(other, beam).map_err(EmitError::Operand),
-    }
-}
-
-/// Preserves a flags value as an operand for the module assembler's `bs_get_flags`.
-fn bs_flags_arg(value: Option<&BeamOpArg>, beam: &BeamFile) -> Result<ArgVal, EmitError> {
-    match value {
-        Some(op) if op.ty == TAG_Q => Ok(ArgVal::Literal(op.val as i64)),
-        Some(op) if op.ty == TAG_U || op.ty == TAG_I => Ok(ArgVal::Word(op.val)),
-        other => arg(other, beam).map_err(EmitError::Operand),
-    }
-}
-
-fn count_at_least(args: &[BeamOpArg], minimum: usize, name: &str) -> Result<(), EmitError> {
+fn count_at_least<T>(args: &[T], minimum: usize, name: &str) -> Result<(), EmitError> {
     if args.len() < minimum {
         Err(EmitError::Operand(format!(
             "{name} expects at least {minimum} operands, got {}",
@@ -1726,29 +1563,6 @@ fn count_at_least(args: &[BeamOpArg], minimum: usize, name: &str) -> Result<(), 
     }
 }
 
-fn tuple_byte_offset(value: Option<&BeamOpArg>) -> Result<u32, String> {
-    // ARM tuple loads use zero-based positions after the tuple header word.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:378-389, OTP-29.1.1.
-    number(value)?
-        .checked_add(1)
-        .ok_or_else(|| "tuple element offset overflow".to_owned())?
-        .checked_mul(8)
-        .ok_or_else(|| "tuple element offset overflow".to_owned())
-}
-
-fn erlang_get_import(beam: &BeamFile, index: u32) -> bool {
-    let Some(import) = beam.imports.entries().get(index as usize) else {
-        return false;
-    };
-    let text = |term: arinsal_term::Term| {
-        term.as_atom()
-            .and_then(|atom| arinsal_term::global_atoms().text(atom))
-    };
-    text(import.module) == Some("erlang")
-        && text(import.function) == Some("get")
-        && import.arity == 1
-}
-
 include!(concat!(env!("OUT_DIR"), "/arm_specific_dispatch.rs"));
 
 fn emit_op<const GENERIC: i32, const EMITTER: u8>(
@@ -1757,14 +1571,17 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
     state: &beamops::LoaderState,
     ga: &BeamGlobalAssembler,
 ) -> Result<(), EmitError> {
-    let beam = state.beam();
     let emitter = emitter_from_id(EMITTER);
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:452 (BeamModuleAssembler::emit),
     // OTP-29.1.1: `tbz`/`tbnz` reach only ±32KB, so each instruction flushes a veneer before a
     // forward short branch (such as `is_map`'s boxed test) falls out of range.
     assembler.check_pending_stubs()?;
-    let args = op.operands();
-    let value = |index| arg(args.get(index), beam).map_err(EmitError::Operand);
+    let args = op.args;
+    let value = |index: usize| {
+        args.get(index)
+            .copied()
+            .ok_or_else(|| EmitError::Operand(format!("{}: operand {index} missing", op.name())))
+    };
     let count = |expected| {
         if args.len() == expected {
             Ok(())
@@ -1776,7 +1593,17 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             )))
         }
     };
-    let n = |index| number(args.get(index)).map_err(EmitError::Operand);
+    // `ArgWord::get()` / `ArgLabel::get()` of a massaged operand.
+    let n = |index: usize| {
+        let arg = value(index)?;
+        u32::try_from(arg.val)
+            .map_err(|_| EmitError::Operand(format!("{}: operand {index} {arg:?}", op.name())))
+    };
+    let ty = |index: usize| {
+        args.get(index)
+            .map_or(ArgType::ANY, |&arg| operand_type(arg, state))
+    };
+    let typed = |index: usize| value(index).map(|arg| TypedArg::new(arg, ty(index)));
     if GENERIC == erts_tables::GENOP_I_GET_MAP_ELEMENTS_3 {
         count_at_least(args, 3, op.name())?;
         let size = usize::try_from(n(2)?)
@@ -1788,11 +1615,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         }
         // Port of beam/ops.tab:1190-1195 and erts/emulator/beam/jit/arm/instr_map.cpp:391-490,
         // OTP-29.1.1. The loader-sorted key triplets carry their internal hashes.
-        let triples = args[3..]
-            .iter()
-            .map(|operand| arg(Some(operand), beam).map_err(EmitError::Operand))
-            .collect::<Result<Vec<_>, _>>()?;
-        let result = assembler.emit_i_get_map_elements(n(0)?, value(1)?, &triples);
+        let triples = &args[3..];
+        let result = assembler.emit_i_get_map_elements(n(0)?, value(1)?, triples);
         return result.map_err(|error| EmitError::Assembler(format!("{error:?}")));
     }
     // Guard-context arithmetic branches to its failure label instead of raising.
@@ -1812,7 +1636,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             | EmitterKind::Bnot
             | EmitterKind::UnaryMinus
             | EmitterKind::MulAdd
-    ) && let Some(fail) = args.first().and_then(|operand| as_u32(Some(operand)))
+    ) && let Some(fail) = args.first().and_then(|operand| operand.as_label())
     {
         assembler.set_arith_fail(fail);
     }
@@ -1850,13 +1674,12 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             }
             erts_tables::GENOP_I_FUNC_INFO_4 => {
                 count(4)?;
-                let atom = |index: usize| match args.get(index) {
-                    Some(op) if op.ty == TAG_A => Ok(Term::atom(Atom(op.val as u32)).word()),
-                    _ => Err(EmitError::Operand(
-                        "i_func_info expects atom operands".to_owned(),
-                    )),
-                };
-                assembler.emit_i_func_info(n(0)?, atom(1)?, atom(2)?, n(3)?.min(255) as u8)
+                assembler.emit_i_func_info(
+                    n(0)?,
+                    value(1)?.val,
+                    value(2)?.val,
+                    n(3)?.min(255) as u8,
+                )
             }
             erts_tables::GENOP_LINE_1
             | erts_tables::GENOP_FUNC_LINE_1
@@ -1885,7 +1708,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 let line = n(0)
                     .ok()
                     .filter(|&index| index > 0)
-                    .and_then(|index| beam.lines.items().get(index as usize))
+                    .and_then(|index| state.beam().lines.items().get(index as usize))
                     .and_then(|item| u32::try_from(item.location).ok())
                     .unwrap_or(0);
                 let live = u16::try_from(n(2)?)
@@ -1933,7 +1756,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         }
         EmitterKind::GetTupleElementSwap => {
             count(4)?;
-            let offset = tuple_byte_offset(args.get(1))?;
+            let offset = n(1)?;
             assembler.emit_get_tuple_element_swap(value(0)?, offset, value(2)?, value(3)?)
         }
         EmitterKind::LengthSetup => {
@@ -1973,12 +1796,12 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             }
             let mut indices = Vec::with_capacity(registers);
             for register in &args[1..] {
-                if register.ty != TAG_Y {
+                let Some(index) = register.reg().filter(|_| register.is_y_register()) else {
                     return Err(EmitError::Operand(
                         "init_yregs list must contain Y registers".to_owned(),
                     ));
-                }
-                indices.push(register.reg_index());
+                };
+                indices.push(index);
             }
             assembler.init_yregs_list(&indices)?;
             Ok(())
@@ -1993,7 +1816,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         }
         EmitterKind::MoveDeallocateReturn => {
             if args.is_empty() {
-                assembler.move_deallocate_return(ArgVal::Y(0), ArgVal::X(0), 1)
+                assembler.move_deallocate_return(ArgVal::yreg(0), ArgVal::xreg(0), 1)
             } else {
                 count(3)?;
                 assembler.move_deallocate_return(value(0)?, value(1)?, n(2)?)
@@ -2029,8 +1852,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Plus => {
             count(5)?;
             assembler.emit_i_plus_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2038,8 +1861,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Minus => {
             count(5)?;
             assembler.emit_i_minus_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2047,8 +1870,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Times => {
             count(5)?;
             assembler.emit_i_times_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2057,10 +1880,10 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             count(6)?;
             // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:542-731, OTP-29.1.1.
             assembler.emit_i_mul_add_with_fail(
-                TypedArg::new(value(1)?, operand_type(args.get(1), state)),
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
-                TypedArg::new(value(4)?, operand_type(args.get(4), state)),
+                TypedArg::new(value(1)?, ty(1)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
+                TypedArg::new(value(4)?, ty(4)),
                 value(5)?,
                 n(0)?,
             )
@@ -2068,8 +1891,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::IntDiv if GENERIC == erts_tables::GENOP_I_M_DIV_5 => {
             count(5)?;
             assembler.emit_i_m_div_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2077,8 +1900,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::IntDiv => {
             count(5)?;
             assembler.emit_i_int_div_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2087,8 +1910,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1055-1065, OTP-29.1.1.
             count(6)?;
             assembler.emit_i_div_rem_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 value(5)?,
                 n(0)?,
@@ -2098,8 +1921,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1053, OTP-29.1.1.
             count(6)?;
             assembler.emit_i_rem_div_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 value(5)?,
                 n(0)?,
@@ -2108,8 +1931,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Rem => {
             count(5)?;
             assembler.emit_i_rem_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2117,8 +1940,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Band => {
             count(5)?;
             assembler.emit_i_band_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2126,8 +1949,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Bor => {
             count(5)?;
             assembler.emit_i_bor_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2135,8 +1958,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Bxor => {
             count(5)?;
             assembler.emit_i_bxor_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2144,8 +1967,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Bsl => {
             count(5)?;
             assembler.emit_i_bsl_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2153,8 +1976,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Bsr => {
             count(5)?;
             assembler.emit_i_bsr_with_fail(
-                TypedArg::new(value(2)?, operand_type(args.get(2), state)),
-                TypedArg::new(value(3)?, operand_type(args.get(3), state)),
+                TypedArg::new(value(2)?, ty(2)),
+                TypedArg::new(value(3)?, ty(3)),
                 value(4)?,
                 n(0)?,
             )
@@ -2173,7 +1996,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 if GENERIC == erts_tables::GENOP_IS_IN_RANGE_5 {
                     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2537-2634, OTP-29.1.1.
                     count(5)?;
-                    let source = TypedArg::new(value(2)?, operand_type(args.get(2), state));
+                    let source = TypedArg::new(value(2)?, ty(2));
                     assembler.emit_is_ge(source, value(3)?, fail)?;
                     assembler.emit_is_ge(value(4)?, source, n(1)?)?;
                     break 'body;
@@ -2184,8 +2007,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         | erts_tables::GENOP_I_IS_TAGGED_TUPLE_FF_5
                 )) + 1;
                 let source = value(source_index)?;
-                let typed_source =
-                    TypedArg::new(source, operand_type(args.get(source_index), state));
+                let typed_source = TypedArg::new(source, ty(source_index));
                 if GENERIC == erts_tables::GENOP_IS_INT_IN_RANGE_4 {
                     count(4)?;
                     if fail == 0 {
@@ -2198,19 +2020,14 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 }
                 if GENERIC == erts_tables::GENOP_I_IS_TUPLE_OF_ARITY_FF_4 {
                     count(4)?;
-                    assembler.emit_is_tuple_of_arity(
-                        typed_source,
-                        arity_value(args.get(3), beam)?,
-                        fail,
-                        n(1)?,
-                    )?;
+                    assembler.emit_is_tuple_of_arity(typed_source, value(3)?, fail, n(1)?)?;
                     break 'body;
                 }
                 if GENERIC == erts_tables::GENOP_I_IS_TAGGED_TUPLE_FF_5 {
                     count(5)?;
                     assembler.emit_is_tagged_tuple_ff(
                         typed_source,
-                        arity_value(args.get(3), beam)?,
+                        value(3)?,
                         value(4)?,
                         fail,
                         n(1)?,
@@ -2257,16 +2074,13 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     erts_tables::GENOP_IS_RECORD_ACCESSIBLE_3 => {
                         // Port of erts/emulator/beam/jit/arm/instr_records.cpp:73-115, OTP-29.1.1.
                         count(3)?;
-                        let external = matches!(
-                            args.get(2),
-                            Some(op) if op.ty == TAG_A && beamops::atom_name(op.val as u32) == Some("external")
-                        );
+                        let external = atom_text(value(2)?) == Some("external");
                         let module = Term::atom(state.module_atom()).word();
                         assembler.emit_is_record_accessible(
                             fail,
                             source,
                             external,
-                            ArgVal::Immediate(module),
+                            ArgVal::immed(module),
                         )?;
                     }
                     erts_tables::GENOP_IS_LIST_2 => assembler.emit_is_list(typed_source, fail)?,
@@ -2279,28 +2093,14 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         assembler.emit_is_tuple(typed_source, fail)?
                     }
                     erts_tables::GENOP_I_IS_TUPLE_OF_ARITY_3 => {
-                        assembler.emit_is_tuple_of_arity(
-                            typed_source,
-                            arity_value(args.get(2), beam)?,
-                            fail,
-                            fail,
-                        )?;
+                        assembler.emit_is_tuple_of_arity(typed_source, value(2)?, fail, fail)?;
                     }
                     erts_tables::GENOP_TEST_ARITY_3 | erts_tables::GENOP_I_TEST_ARITY_3 => {
-                        assembler.emit_test_arity(
-                            typed_source,
-                            arity_value(args.get(2), beam)?,
-                            fail,
-                        )?;
+                        assembler.emit_test_arity(typed_source, value(2)?, fail)?;
                     }
                     erts_tables::GENOP_IS_TAGGED_TUPLE_4
                     | erts_tables::GENOP_I_IS_TAGGED_TUPLE_4 => {
-                        assembler.emit_is_tagged_tuple(
-                            typed_source,
-                            arity_value(args.get(2), beam)?,
-                            value(3)?,
-                            fail,
-                        )?;
+                        assembler.emit_is_tagged_tuple(typed_source, value(2)?, value(3)?, fail)?;
                     }
                     erts_tables::GENOP_IS_EQ_EXACT_3
                     | erts_tables::GENOP_IS_NE_EXACT_3
@@ -2312,43 +2112,29 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         let lhs = value(1)?;
                         let rhs = value(2)?;
                         match GENERIC {
-                            erts_tables::GENOP_IS_EQ_EXACT_3 => assembler.emit_is_eq_exact(
-                                typed_arg(args.get(1), state)?,
-                                typed_arg(args.get(2), state)?,
-                                fail,
-                            )?,
-                            erts_tables::GENOP_IS_NE_EXACT_3 => assembler.emit_is_ne_exact(
-                                typed_arg(args.get(1), state)?,
-                                typed_arg(args.get(2), state)?,
-                                fail,
-                            )?,
-                            erts_tables::GENOP_IS_EQ_3 => assembler.emit_is_eq(
-                                typed_arg(args.get(1), state)?,
-                                typed_arg(args.get(2), state)?,
-                                fail,
-                            )?,
-                            erts_tables::GENOP_IS_NE_3 => assembler.emit_is_ne(
-                                typed_arg(args.get(1), state)?,
-                                typed_arg(args.get(2), state)?,
-                                fail,
-                            )?,
-                            erts_tables::GENOP_IS_LT_3 => assembler.emit_is_lt(
-                                typed_arg(args.get(1), state)?,
-                                typed_arg(args.get(2), state)?,
-                                fail,
-                            )?,
-                            erts_tables::GENOP_IS_GE_3 => assembler.emit_is_ge(
-                                typed_arg(args.get(1), state)?,
-                                typed_arg(args.get(2), state)?,
-                                fail,
-                            )?,
+                            erts_tables::GENOP_IS_EQ_EXACT_3 => {
+                                assembler.emit_is_eq_exact(typed(1)?, typed(2)?, fail)?
+                            }
+                            erts_tables::GENOP_IS_NE_EXACT_3 => {
+                                assembler.emit_is_ne_exact(typed(1)?, typed(2)?, fail)?
+                            }
+                            erts_tables::GENOP_IS_EQ_3 => {
+                                assembler.emit_is_eq(typed(1)?, typed(2)?, fail)?
+                            }
+                            erts_tables::GENOP_IS_NE_3 => {
+                                assembler.emit_is_ne(typed(1)?, typed(2)?, fail)?
+                            }
+                            erts_tables::GENOP_IS_LT_3 => {
+                                assembler.emit_is_lt(typed(1)?, typed(2)?, fail)?
+                            }
+                            erts_tables::GENOP_IS_GE_3 => {
+                                assembler.emit_is_ge(typed(1)?, typed(2)?, fail)?
+                            }
                             // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_int_ge),
                             // OTP-29.1.1: fails unless the source is an integer AND >= Min.
-                            erts_tables::GENOP_IS_INT_GE_3 => assembler.emit_is_int_ge(
-                                TypedArg::new(lhs, operand_type(args.get(1), state)),
-                                rhs,
-                                fail,
-                            )?,
+                            erts_tables::GENOP_IS_INT_GE_3 => {
+                                assembler.emit_is_int_ge(TypedArg::new(lhs, ty(1)), rhs, fail)?
+                            }
                             _ => {
                                 return Err(EmitError::Operand(format!(
                                     "unknown op {}",
@@ -2370,7 +2156,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::PairedRangeGuard => {
             count(5)?;
             // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2696-2755, OTP-29.1.1.
-            let source = TypedArg::new(value(2)?, operand_type(args.get(2), state));
+            let source = TypedArg::new(value(2)?, ty(2));
             assembler.emit_is_ge(source, value(3)?, n(0)?)?;
             if GENERIC == erts_tables::GENOP_IS_GE_LT_5 {
                 // `is_ge_lt` is `is_ge Src A` followed by `is_lt B Src` (instr_common.cpp:2713-2716).
@@ -2408,11 +2194,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 if args.len() != 4 + size {
                     return Err(EmitError::Operand("map update size mismatch".to_owned()));
                 }
-                let updates = args[4..]
-                    .iter()
-                    .map(|item| arg(Some(item), beam).map_err(EmitError::Operand))
-                    .collect::<Result<Vec<_>, _>>()?;
-                assembler.emit_update_map_assoc(value(0)?, value(1)?, n(2)?, &updates)
+                let updates = &args[4..];
+                assembler.emit_update_map_assoc(value(0)?, value(1)?, n(2)?, updates)
             } else {
                 count_at_least(args, 5, op.name())?;
                 let size = usize::try_from(n(4)?)
@@ -2420,11 +2203,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 if args.len() != 5 + size {
                     return Err(EmitError::Operand("map update size mismatch".to_owned()));
                 }
-                let updates = args[5..]
-                    .iter()
-                    .map(|item| arg(Some(item), beam).map_err(EmitError::Operand))
-                    .collect::<Result<Vec<_>, _>>()?;
-                assembler.emit_update_map_exact(value(0)?, n(1)?, value(2)?, n(3)?, &updates)
+                let updates = &args[5..];
+                assembler.emit_update_map_exact(value(0)?, n(1)?, value(2)?, n(3)?, updates)
             }
         }
         EmitterKind::MapCreate if GENERIC == erts_tables::GENOP_NEW_MAP_3 => {
@@ -2435,11 +2215,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             if size % 2 != 0 || args.len() != 3 + size {
                 return Err(EmitError::Operand("new_map size mismatch".to_owned()));
             }
-            let pairs = args[3..]
-                .iter()
-                .map(|item| arg(Some(item), beam).map_err(EmitError::Operand))
-                .collect::<Result<Vec<_>, _>>()?;
-            assembler.emit_new_map(value(0)?, n(1)?, &pairs)
+            let pairs = &args[3..];
+            assembler.emit_new_map(value(0)?, n(1)?, pairs)
         }
         EmitterKind::MapCreate => {
             // Port of erts/emulator/beam/jit/arm/generators.tab:250-300 (gen.new_small_map_lit)
@@ -2451,37 +2228,34 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             if args.len() != 4 + size {
                 return Err(EmitError::Operand("map literal size mismatch".to_owned()));
             }
-            let values = args[4..]
-                .iter()
-                .map(|item| arg(Some(item), beam).map_err(EmitError::Operand))
-                .collect::<Result<Vec<_>, _>>()?;
+            let values = &args[4..];
             let words = u32::try_from(values.len() + 3)
                 .map_err(|_| EmitError::Operand("map literal size overflow".to_owned()))?;
             assembler.emit_test_heap(words, n(1)?)?;
-            assembler.emit_i_new_small_map_lit(value(0)?, value(2)?, &values)
+            assembler.emit_i_new_small_map_lit(value(0)?, value(2)?, values)
         }
         EmitterKind::BsConstruct if GENERIC == erts_tables::GENOP_BS_INIT_WRITABLE_0 => {
             count(0)?;
             // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:985-1000, OTP-29.1.1.
-            assembler.emit_bs_init_writable(ArgVal::X(0))
+            assembler.emit_bs_init_writable(ArgVal::xreg(0))
         }
         EmitterKind::BsConstruct => {
             // Port of erts/emulator/beam/jit/arm/ops.tab:1107 and instr_bs.cpp:1442,
             // OTP-29.1.1: `Fail Alloc Live Dst` followed by six typed operands per segment.
-            count_at_least(args, 4, op.name())?;
-            let tail = &args[4..];
+            count_at_least(op.args, 4, op.name())?;
+            let tail = &op.args[4..];
             if tail.is_empty() || !tail.len().is_multiple_of(6) {
                 return Err(EmitError::Operand(
                     "binary segments must have six operands".to_owned(),
                 ));
             }
-            let operands = op.massaged;
+            let operands = op.args;
             let string =
-                ArgVal::Immediate(arinsal_term::Term::atom(arinsal_term::atoms::STRING).word());
+                ArgVal::immed(arinsal_term::Term::atom(arinsal_term::atoms::STRING).word());
             for segment in operands[4..].as_chunks::<6>().0 {
                 if segment[0] == string {
                     let start = segment[4]
-                        .word()
+                        .as_word()
                         .and_then(|offset| usize::try_from(offset).ok())
                         .ok_or_else(|| EmitError::Operand("string table offset".to_owned()))?;
                     let length = segment[5]
@@ -2493,7 +2267,15 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         .ok_or_else(|| EmitError::Operand("string table range".to_owned()))?;
                 }
             }
-            assembler.emit_i_bs_create_bin(n(0)?, n(1)?, n(2)?, operands[3], &operands[4..])
+            // `ArgLabel Fail, ArgWord Alloc, ArgWord Live, ArgRegister Dst`.
+            let (fail, alloc, live) = (operands[0].val, operands[1].val, operands[2].val);
+            assembler.emit_i_bs_create_bin(
+                fail as u32,
+                alloc as u32,
+                live as u32,
+                operands[3],
+                &operands[4..],
+            )
         }
         EmitterKind::Bif => {
             // Port of erts/emulator/beam/jit/arm/ops.tab:812-836 and instr_bif.cpp:110-200.
@@ -2510,30 +2292,9 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             } else {
                 (0, arity)
             };
-            let Some(import) = as_u32(args.get(bif_at)) else {
-                return Err(EmitError::Operand(
-                    "BIF operand must be an import".to_owned(),
-                ));
-            };
-            let mut sources = Vec::with_capacity(arity);
-            for index in 0..arity {
-                sources.push(value(index)?);
-            }
-            // Port of erts/emulator/beam/jit/arm/ops.tab:768 (`bif erlang:get/1` => `get`)
-            // and common_generators.tab (`gen.get` => `i_get`), OTP-29.1.1.
-            if arity == 1 && erlang_get_import(beam, import) {
-                return assembler
-                    .emit_process_dictionary_get(
-                        sources[0],
-                        value(bif_at + 1)?,
-                        crate::raw::erts_pd_hash_get as *const () as usize,
-                    )
-                    .map_err(EmitError::from);
-            }
-            let bif = state
-                .bif_function(import as usize)
-                .map_err(|e| EmitError::Operand(e.into()))?;
-            assembler.emit_i_bif(bif, &sources, fail, value(bif_at + 1)?)
+            // `ArgWord Bif`: `bif_imports[i]->f`, resolved by the massage (`'b'`).
+            let bif = value(bif_at)?.val as usize;
+            assembler.emit_i_bif(bif, &args[..arity], fail, value(bif_at + 1)?)
         }
         EmitterKind::Records => {
             // Port of erts/emulator/beam/jit/arm/instr_records.cpp:117-274, OTP-29.1.1.
@@ -2546,13 +2307,19 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 }
                 let mut pairs = Vec::with_capacity(size / 2);
                 for pair in args[first..].as_chunks::<2>().0 {
-                    let key = arg(Some(&pair[0]), beam).map_err(EmitError::Operand)?;
-                    if !matches!(key, ArgVal::Immediate(_)) {
+                    let key = pair[0];
+                    if !matches!(
+                        key,
+                        ArgVal {
+                            ty: Type::Immediate,
+                            ..
+                        }
+                    ) {
                         return Err(EmitError::Operand(
                             "native record field names must be atoms".to_owned(),
                         ));
                     }
-                    pairs.push((key, arg(Some(&pair[1]), beam)?));
+                    pairs.push((key, pair[1]));
                 }
                 Ok(pairs)
             };
@@ -2663,9 +2430,14 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         }
         EmitterKind::Float => {
             // Port of erts/emulator/beam/jit/arm/instr_float.cpp:55-232, OTP-29.1.1.
+            // `ArgFRegister::get()`: the massaged `'l'` operand, the register number times
+            // `sizeof(FloatDef)` (asm_load.c), which `getFRef`/`isRegisterBacked` index by.
             let fr = |index: usize| -> Result<u32, EmitError> {
-                match args.get(index) {
-                    Some(op) if op.ty == TAG_L => Ok(op.val as u32),
+                match value(index)? {
+                    ArgVal {
+                        ty: Type::FReg,
+                        val,
+                    } => Ok(val as u32),
                     _ => Err(EmitError::Operand("expected a float register".to_owned())),
                 }
             };
@@ -2811,16 +2583,13 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             erts_tables::GENOP_I_MAKE_FUN3_4 => {
                 count_at_least(args, 4, op.name())?;
                 // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:211-251, OTP-29.1.1.
-                let environment_values = args[4..]
-                    .iter()
-                    .map(|item| arg(Some(item), beam).map_err(EmitError::Operand))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let environment_values = &args[4..];
                 if environment_values.len() != n(3)? as usize {
                     return Err(EmitError::Operand(
                         "fun environment size mismatch".to_owned(),
                     ));
                 }
-                assembler.emit_i_make_fun3(value(1)?, n(0)?, n(2)? as u8, &environment_values)
+                assembler.emit_i_make_fun3(value(1)?, n(0)?, n(2)? as u8, environment_values)
             }
             erts_tables::GENOP_I_CALL_FUN_1 => {
                 count(1)?;
@@ -2837,17 +2606,17 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             erts_tables::GENOP_I_CALL_FUN2_3 => {
                 count(3)?;
                 // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:402-423, OTP-29.1.1.
-                let tag = fun_call_tag(args.first())?;
+                let tag = fun_call_tag(value(0)?)?;
                 let arity = n(1)?.min(u8::MAX as u32) as u8;
-                let func = arg(args.get(2), beam).map_err(EmitError::Operand)?;
+                let func = value(2)?;
                 assembler.emit_i_call_fun2(tag, arity, func)
             }
             erts_tables::GENOP_I_CALL_FUN2_LAST_4 => {
                 count(4)?;
                 // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:425-455, OTP-29.1.1.
-                let tag = fun_call_tag(args.first())?;
+                let tag = fun_call_tag(value(0)?)?;
                 let arity = n(1)?.min(u8::MAX as u32) as u8;
-                let func = arg(args.get(2), beam).map_err(EmitError::Operand)?;
+                let func = value(2)?;
                 assembler.emit_i_call_fun2_last(tag, arity, func, n(3)?)
             }
             erts_tables::GENOP_SEND_0 => {
@@ -2863,20 +2632,18 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 (emit_call_bif_mfa),
             // OTP-29.1.1: `bif_table[e->bif_number].f` of the active export, called through
             // `call_bif_shared` with this function's MFA.
-            let (Some(module_op), Some(function_op)) = (
-                args.first().filter(|op| op.ty == TAG_A),
-                args.get(1).filter(|op| op.ty == TAG_A),
-            ) else {
-                return Err(EmitError::Operand("call_bif_mfa operands".to_owned()));
+            let atom = |index: usize| {
+                value(index)?
+                    .as_immed()
+                    .and_then(Term::from_immed_word)
+                    .and_then(Term::as_atom)
+                    .ok_or_else(|| EmitError::Operand("call_bif_mfa operands".to_owned()))
             };
+            let (module, function) = (atom(0)?, atom(1)?);
             let arity = u8::try_from(n(2)?)
                 .map_err(|_| EmitError::Operand("call_bif_mfa arity".to_owned()))?;
-            let func = crate::raw::bif_mfa(
-                module_op.val as u32,
-                function_op.val as u32,
-                u32::from(arity),
-            )
-            .map_err(EmitError::Operand)?;
+            let func = crate::raw::bif_mfa(module.0, function.0, u32::from(arity))
+                .map_err(EmitError::Operand)?;
             assembler.emit_call_bif_mfa(func, ga.call_bif_shared())
         }
         EmitterKind::Construct => match GENERIC {
@@ -2892,16 +2659,13 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             erts_tables::GENOP_PUT_TUPLE2_2 => {
                 // `put_tuple2 S A *`: the destination, the element count, the elements.
                 count_at_least(args, 2, op.name())?;
-                if args.len() != 2 + n(1)? as usize {
+                // `ArgWord Arity` is `make_arityval` of the element count (`'A'`).
+                if value(1)?.val != ((args.len() as u64 - 2) << 6) {
                     return Err(EmitError::Operand(
                         "put_tuple2 expects its element count operands".to_owned(),
                     ));
                 }
-                let elements = args[2..]
-                    .iter()
-                    .map(|item| arg(Some(item), beam).map_err(EmitError::Operand))
-                    .collect::<Result<smallvec::SmallVec<[ArgVal; 8]>, _>>()?;
-                assembler.emit_put_tuple2(value(0)?, &elements)
+                assembler.emit_put_tuple2(value(0)?, &args[2..])
             }
             erts_tables::GENOP_GET_LIST_3 => {
                 count(3)?;
@@ -2921,22 +2685,18 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             }
             erts_tables::GENOP_GET_TUPLE_ELEMENT_3 | erts_tables::GENOP_I_GET_TUPLE_ELEMENT_3 => {
                 count(3)?;
-                let offset = tuple_byte_offset(args.get(1))?;
+                let offset = n(1)?;
                 assembler.emit_get_tuple_element(value(0)?, offset, value(2)?)
             }
             erts_tables::GENOP_GET_TWO_TUPLE_ELEMENTS_4 => {
                 count(4)?;
                 // Port of erts/emulator/beam/jit/arm/instr_common.cpp:408-421, OTP-29.1.1.
-                let offset = tuple_byte_offset(args.get(1))?;
+                let offset = n(1)?;
                 assembler.emit_get_two_tuple_elements(value(0)?, offset, value(2)?, value(3)?)
             }
             erts_tables::GENOP_SET_TUPLE_ELEMENT_3 => {
                 count(3)?;
-                assembler.emit_set_tuple_element(
-                    value(0)?,
-                    value(1)?,
-                    tuple_byte_offset(args.get(2))?,
-                )
+                assembler.emit_set_tuple_element(value(0)?, value(1)?, n(2)?)
             }
             erts_tables::GENOP_UPDATE_RECORD_5 => {
                 count_at_least(args, 5, op.name())?;
@@ -2947,14 +2707,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         "update_record expects index/value pairs".to_owned(),
                     ));
                 }
-                let updates = pairs
-                    .chunks(2)
-                    .map(|pair| Ok((number(pair.first())?, arg(pair.get(1), beam)?)))
-                    .collect::<Result<Vec<_>, String>>()?;
-                let reuse = matches!(
-                    args.first(),
-                    Some(op) if op.ty == TAG_A && beamops::atom_name(op.val as u32) == Some("reuse")
-                );
+                let updates = record_updates(pairs)?;
+                let reuse = atom_text(value(0)?) == Some("reuse");
                 assembler.emit_update_record(reuse, value(2)?, value(3)?, arity, &updates)
             }
             erts_tables::GENOP_UPDATE_RECORD_IN_PLACE_4 => {
@@ -2964,10 +2718,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     ));
                 }
                 let arity = n(0)?;
-                let updates = args[4..]
-                    .chunks(2)
-                    .map(|pair| Ok((number(pair.first())?, arg(pair.get(1), beam)?)))
-                    .collect::<Result<Vec<_>, String>>()?;
+                let updates = record_updates(&args[4..])?;
                 // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1000-1096, OTP-29.1.1.
                 assembler.emit_update_record_in_place(value(1)?, value(2)?, arity, &updates)
             }
@@ -2976,24 +2727,16 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
         EmitterKind::Heap => match GENERIC {
             erts_tables::GENOP_TEST_HEAP_2 => {
                 count(2)?;
-                let (words, live) = (number(args.first())?, number(args.get(1))?);
+                let (words, live) = (n(0)?, n(1)?);
                 assembler.emit_test_heap(words, live)
             }
             erts_tables::GENOP_ALLOCATE_HEAP_3 => {
                 count(3)?;
-                assembler.emit_allocate_heap(
-                    number(args.first())?,
-                    number(args.get(1))?,
-                    number(args.get(2))?,
-                )
+                assembler.emit_allocate_heap(n(0)?, n(1)?, n(2)?)
             }
             erts_tables::GENOP_ALLOCATE_HEAP_ZERO_3 => {
                 count(3)?;
-                assembler.emit_allocate_heap_zero(
-                    number(args.first())?,
-                    number(args.get(1))?,
-                    number(args.get(2))?,
-                )
+                assembler.emit_allocate_heap_zero(n(0)?, n(1)?, n(2)?)
             }
             _ => return Err(EmitError::Operand(format!("unknown op {}", op.name()))),
         },
@@ -3026,12 +2769,22 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 // Port of erts/emulator/beam/jit/arm/instr_common.cpp:521-557, OTP-29.1.1: both
                 // Y sources are read before either destination is written, then the frame is
                 // trimmed.
-                let (ArgVal::Y(src1), ArgVal::Y(src2)) = (value(0)?, value(2)?) else {
+                let (
+                    ArgVal {
+                        ty: Type::YReg,
+                        val: src1,
+                    },
+                    ArgVal {
+                        ty: Type::YReg,
+                        val: src2,
+                    },
+                ) = (value(0)?.untyped(), value(2)?.untyped())
+                else {
                     return Err(EmitError::Operand(
                         "move_two_trim sources must be Y registers".into(),
                     ));
                 };
-                assembler.move_two_trim(src1, value(1)?, src2, value(3)?, n(4)?)
+                assembler.move_two_trim(src1 as u32, value(1)?, src2 as u32, value(3)?, n(4)?)
             }
             erts_tables::GENOP_MOVE_CALL_EXT_LAST_4 => {
                 count(4)?;
@@ -3081,14 +2834,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
             }
             erts_tables::GENOP_CALL_LIGHT_BIF_1 | erts_tables::GENOP_CALL_LIGHT_BIF_2 => {
                 count(2)?;
-                let import = n(1)?;
-                if beam.imports.entries().get(import as usize).is_none() {
-                    return Err(EmitError::Operand("light BIF import is missing".to_owned()));
-                }
-                let bif = state
-                    .bif_function(import as usize)
-                    .map_err(|e| EmitError::Operand(e.into()))?;
-                assembler.dispatch_light_bif(ga.call_light_bif(), import, bif)
+                // `call_light_bif b e`: `ArgWord Bif` (`bif_imports[i]->f`), `ArgExport Exp`.
+                assembler.dispatch_light_bif(ga.call_light_bif(), n(1)?, value(0)?.val as usize)
             }
             erts_tables::GENOP_I_CALL_EXT_LAST_2 => {
                 count(2)?;
@@ -3122,12 +2869,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 }
                 erts_tables::GENOP_BIF_ELEMENT_4 => {
                     count(4)?;
-                    assembler.emit_bif_element(
-                        n(0)?,
-                        typed_arg(args.get(1), state)?,
-                        typed_arg(args.get(2), state)?,
-                        value(3)?,
-                    )
+                    assembler.emit_bif_element(n(0)?, typed(1)?, typed(2)?, value(3)?)
                 }
                 erts_tables::GENOP_BIF_NODE_3
                 | erts_tables::GENOP_BIF_BIT_SIZE_3
@@ -3150,11 +2892,9 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         erts_tables::GENOP_BIF_TUPLE_SIZE_3 => {
                             assembler.emit_bif_tuple_size(n(0)?, source, destination)
                         }
-                        erts_tables::GENOP_BIF_MAP_SIZE_3 => assembler.emit_bif_map_size_typed(
-                            n(0)?,
-                            typed_arg(args.get(1), state)?,
-                            destination,
-                        ),
+                        erts_tables::GENOP_BIF_MAP_SIZE_3 => {
+                            assembler.emit_bif_map_size_typed(n(0)?, typed(1)?, destination)
+                        }
                         _ => return Err(EmitError::Operand(format!("unknown op {}", op.name()))),
                     }
                 }
@@ -3172,36 +2912,26 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                             value(key_at)?,
                             value(map_at)?,
                             value(dest_at)?,
-                            operand_is_exact_map(args.get(map_at), state),
-                            operand_maybe_one_of(
-                                args.get(key_at),
-                                state,
-                                arinsal_beamasm::types::type_id::MAYBE_IMMEDIATE,
-                            ),
+                            ty(map_at).union_bits == arinsal_beamasm::types::type_id::MAP,
+                            ty(key_at).union_bits
+                                & arinsal_beamasm::types::type_id::MAYBE_IMMEDIATE
+                                != 0,
                         )
-                    } else if !operand_is_exact_map(args.get(map_at), state) {
+                    } else if ty(map_at).union_bits != arinsal_beamasm::types::type_id::MAP {
                         // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:799-807
                         // (`emit_bif_is_map_key`): a map that is not known to be one goes
                         // through `emit_i_bif2`, so the operands and the BIF's MFA are in
                         // place for `handle_error`.
-                        let Some(import) = as_u32(args.first()) else {
-                            return Err(EmitError::Operand(
-                                "BIF operand must be an import".to_owned(),
-                            ));
-                        };
-                        let bif = state
-                            .bif_function(import as usize)
-                            .map_err(|e| EmitError::Operand(e.into()))?;
                         assembler.emit_i_bif(
-                            bif,
+                            value(0)?.val as usize,
                             &[value(key_at)?, value(map_at)?],
                             n(1)?,
                             value(dest_at)?,
                         )
                     } else {
                         assembler.emit_bif_is_map_key_typed(
-                            typed_arg(args.get(key_at), state)?,
-                            typed_arg(args.get(map_at), state)?,
+                            typed(key_at)?,
+                            typed(map_at)?,
                             value(dest_at)?,
                         )
                     }
@@ -3209,17 +2939,9 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 erts_tables::GENOP_BIF_MAX_3 | erts_tables::GENOP_BIF_MIN_3 => {
                     count(3)?;
                     if GENERIC == erts_tables::GENOP_BIF_MAX_3 {
-                        assembler.emit_bif_max(
-                            typed_arg(args.first(), state)?,
-                            typed_arg(args.get(1), state)?,
-                            value(2)?,
-                        )
+                        assembler.emit_bif_max(typed(0)?, typed(1)?, value(2)?)
                     } else {
-                        assembler.emit_bif_min(
-                            typed_arg(args.first(), state)?,
-                            typed_arg(args.get(1), state)?,
-                            value(2)?,
-                        )
+                        assembler.emit_bif_min(typed(0)?, typed(1)?, value(2)?)
                     }
                 }
                 erts_tables::GENOP_BIF_IS_EQ_EXACT_3
@@ -3237,8 +2959,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     };
                     assembler.emit_bif_compare(
                         operation,
-                        typed_arg(args.first(), state)?,
-                        typed_arg(args.get(1), state)?,
+                        typed(0)?,
+                        typed(1)?,
                         value(2)?,
                         CompareShared {
                             eq_exact: ga.bif_is_eq_exact_shared(),
@@ -3268,111 +2990,41 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     op.name()
                 )));
             }
-            let is_tuple_arity = emitter == EmitterKind::SelectTupleArity;
-            let payload = args[3..]
-                .iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    if is_tuple_arity && i < size / 2 {
-                        arity_value(Some(item), beam)
-                    } else {
-                        arg(Some(item), beam).map_err(EmitError::Operand)
-                    }
-                })
-                .collect::<Result<smallvec::SmallVec<[ArgVal; 16]>, _>>()?;
             // The loader's gen.select_val and gen.select_tuple_arity (generators.tab) already
             // sorted the values (beam_load_sort_select_vals) and laid the operands out as the
-            // emitter takes them: all values, then all labels.
-            let pairs = payload;
+            // emitter takes them: all values (tuple arities as `TAG_v` headers), then all labels.
+            let pairs = &args[3..];
             if emitter == EmitterKind::SelectVal {
                 // The Type chunk's entry for the source lets the untagged form skip its tag test.
-                let source = typed_arg(args.first(), state).map_err(EmitError::Operand)?;
+                let source = typed(0)?;
                 // Port of erts/emulator/beam/jit/arm/instr_select.cpp:107-190, OTP-29.1.1.
                 if GENERIC == erts_tables::GENOP_I_SELECT_VAL_LINS_3 {
-                    assembler.emit_i_select_val_lins(source, value(1)?, size, &pairs)
+                    assembler.emit_i_select_val_lins(source, value(1)?, size, pairs)
                 } else {
-                    assembler.emit_i_select_val_bins(source, value(1)?, size, &pairs)
+                    assembler.emit_i_select_val_bins(source, value(1)?, size, pairs)
                 }
             } else {
-                let source = arg(args.first(), beam).map_err(EmitError::Operand)?;
-                assembler.emit_i_select_tuple_arity(source, value(1)?, size, &pairs)
+                let source = value(0)?;
+                assembler.emit_i_select_tuple_arity(source, value(1)?, size, pairs)
             }
         }
-        EmitterKind::SelectVal2 | EmitterKind::SelectTupleArity2 => {
-            count(6)?;
-            let src = arg(args.first(), beam).map_err(EmitError::Operand)?;
-            let fail = value(1)?;
-            let is_tuple_arity = emitter == EmitterKind::SelectTupleArity2;
-            let first = if is_tuple_arity {
-                arity_value(args.get(2), beam)?
-            } else {
-                value(2)?
+        EmitterKind::JumpOnVal => {
+            // `i_jump_on_val Src Fail Base Size *`: the base is a full machine word, so a
+            // negative base arrives as its two's-complement bit pattern.
+            count_at_least(args, 4, op.name())?;
+            let Some(base) = value(2)?.as_word() else {
+                return Err(EmitError::Operand(
+                    "jump table base must be a word".to_owned(),
+                ));
             };
-            let first_label = value(3)?;
-            let second = if is_tuple_arity {
-                arity_value(args.get(4), beam)?
-            } else {
-                value(4)?
-            };
-            let second_label = value(5)?;
-            if emitter == EmitterKind::SelectVal2 {
-                assembler.emit_i_select_val2(src, fail, first, first_label, second, second_label)
-            } else {
-                assembler.emit_i_select_tuple_arity2(
-                    src,
-                    fail,
-                    first,
-                    first_label,
-                    second,
-                    second_label,
-                )
-            }
-        }
-        EmitterKind::JumpOnVal | EmitterKind::JumpOnValZero => {
-            let (base, size_at, target_at) = if GENERIC == erts_tables::GENOP_I_JUMP_ON_VAL_4 {
-                count_at_least(args, 5, op.name())?;
-                // The base is a full machine word, so a negative base arrives as its
-                // two's-complement bit pattern.
-                let base = match args.get(2) {
-                    Some(op) if op.ty == TAG_U => op.val,
-                    _ => {
-                        return Err(EmitError::Operand(
-                            "jump table base must be an integer".to_owned(),
-                        ));
-                    }
-                };
-                (
-                    base,
-                    usize::try_from(n(3)?).map_err(|_| {
-                        EmitError::Operand("jump table size overflows usize".to_owned())
-                    })?,
-                    4,
-                )
-            } else {
-                count_at_least(args, 3, op.name())?;
-                (
-                    0,
-                    usize::try_from(n(2)?).map_err(|_| {
-                        EmitError::Operand("jump table size overflows usize".to_owned())
-                    })?,
-                    3,
-                )
-            };
-            if args.len() != target_at + size_at {
+            let size = usize::try_from(n(3)?)
+                .map_err(|_| EmitError::Operand("jump table size overflows usize".to_owned()))?;
+            if args.len() != 4 + size {
                 return Err(EmitError::Operand(
                     "jump table size does not match destinations".to_owned(),
                 ));
             }
-            let targets = args[target_at..]
-                .iter()
-                .map(|item| arg(Some(item), beam).map_err(EmitError::Operand))
-                .collect::<Result<Vec<_>, _>>()?;
-            let source = arg(args.first(), beam).map_err(EmitError::Operand)?;
-            if GENERIC == erts_tables::GENOP_I_JUMP_ON_VAL_4 {
-                assembler.emit_i_jump_on_val(source, value(1)?, base, size_at, &targets)
-            } else {
-                assembler.emit_i_jump_on_val_zero(source, value(1)?, size_at, &targets)
-            }
+            assembler.emit_i_jump_on_val(value(0)?, value(1)?, base, size, &args[4..])
         }
         EmitterKind::Jump => {
             count(1)?;
@@ -3388,8 +3040,8 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 erts_tables::GENOP_BS_GET_INTEGER2_7 => {
                     // Fail Ms Live Sz Unit Flags Dst
                     count(7)?;
-                    let flags = assembler.bs_get_flags(bs_flags_arg(args.get(5), beam)?)?;
-                    let size = small_or_arg(args.get(3), beam)?;
+                    let flags = assembler.bs_get_flags(value(5)?)?;
+                    let size = value(3)?;
                     let unit = n(4)?;
                     assembler.emit_bs_get_integer2(
                         value(1)?,
@@ -3412,20 +3064,19 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     let (mut need, mut live) = (0u64, 0u32);
                     if GENERIC == erts_tables::GENOP_I_BS_MATCH_TEST_HEAP_4 {
                         count_at_least(args, 4, op.name())?;
-                        need = u64::from(number(args.get(2)).map_err(EmitError::Operand)?);
+                        need = u64::from(n(2)?);
                         live = n(3)?;
                         at = 4;
                     }
                     let word = |index: usize| -> Result<u64, EmitError> {
-                        match args.get(index) {
-                            Some(op) if op.ty == TAG_U => Ok(op.val),
-                            _ => Err(EmitError::Operand(
-                                "bitstring match command expects an integer operand".to_owned(),
-                            )),
-                        }
+                        value(index)?.as_word().ok_or_else(|| {
+                            EmitError::Operand(
+                                "bitstring match command expects a word operand".to_owned(),
+                            )
+                        })
                     };
                     let live_at = |index: usize| -> Result<Option<u32>, EmitError> {
-                        if matches!(args.get(index), Some(op) if op.ty == TAG_N) {
+                        if value(index)?.is_nil() {
                             Ok(None)
                         } else {
                             n(index).map(Some)
@@ -3434,19 +3085,14 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                     // `bs_get_flags`: native endianness is little on this target.
                     let raw_flags = |index: usize| -> Result<u64, EmitError> {
                         assembler
-                            .bs_get_flags(bs_flags_arg(args.get(index), beam)?)
+                            .bs_get_flags(value(index)?)
                             .map_err(|error| EmitError::Assembler(format!("{error:?}")))
                     };
                     let mut commands = Vec::new();
                     while at < args.len() {
-                        let Some(atom_op) = args.get(at).filter(|op| op.ty == TAG_A) else {
+                        let Some(name) = atom_text(value(at)?) else {
                             return Err(EmitError::Operand(
                                 "bitstring match expects command atoms".to_owned(),
-                            ));
-                        };
-                        let Some(name) = beamops::atom_name(atom_op.val as u32) else {
-                            return Err(EmitError::Operand(
-                                "bitstring match command atom is out of range".to_owned(),
                             ));
                         };
                         match name {
@@ -3574,11 +3220,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 }
                 erts_tables::GENOP_I_BS_SKIP_UTF16_3 => {
                     count(3)?;
-                    assembler.emit_i_bs_skip_utf16(
-                        value(0)?,
-                        n(1)?,
-                        ArgVal::Immediate(u64::from(n(2)?)),
-                    )
+                    assembler.emit_i_bs_skip_utf16(value(0)?, n(1)?, value(2)?)
                 }
                 erts_tables::GENOP_I_BS_VALIDATE_UNICODE_RETRACT_3 => {
                     count(3)?;
@@ -3586,12 +3228,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                 }
                 erts_tables::GENOP_I_BS_GET_UTF16_4 => {
                     count(4)?;
-                    assembler.emit_i_bs_get_utf16(
-                        value(0)?,
-                        n(1)?,
-                        ArgVal::Immediate(u64::from(n(2)?)),
-                        value(3)?,
-                    )
+                    assembler.emit_i_bs_get_utf16(value(0)?, n(1)?, value(2)?, value(3)?)
                 }
                 erts_tables::GENOP_I_BS_GET_FLOAT2_6 => {
                     count(6)?;
@@ -3619,7 +3256,7 @@ fn emit_op<const GENERIC: i32, const EMITTER: u8>(
                         value(0)?,
                         n(1)?,
                         bits,
-                        ArgVal::BytePtr(start as u64),
+                        ArgVal::byte_ptr(start as u64),
                     )
                 }
                 erts_tables::GENOP_I_BS_SKIP_BITS2_4 => {

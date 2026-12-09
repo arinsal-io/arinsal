@@ -1,5 +1,6 @@
 use crate::common::Vm;
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use similar_asserts::assert_eq;
@@ -199,7 +200,7 @@ fn timed_output(program: &Path, args: &[&str]) -> String {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_reaped()
         .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()));
     let mut stdout = child.stdout.take().expect("capture stdout");
     let stdout_reader = thread::spawn(move || {

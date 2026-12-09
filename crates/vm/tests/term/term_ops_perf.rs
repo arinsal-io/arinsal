@@ -2,6 +2,7 @@ use arinsal_term::{
     ProcessHeap, Term, TermBuilder, VecHeap, build_hamt_from_unique, cmp_exact, copy_term,
     exact_eq, global_atoms, loose_eq, size_object,
 };
+use arinsal_test_child::CommandExt;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -487,7 +488,7 @@ cmp_odd(N, A, B, Acc) ->
         .arg("-o")
         .arg(&reference_dir)
         .arg(&reference_source)
-        .output()
+        .output_polled()
         .expect("OTP 29.1.1 erlc is required for the differential benchmark");
     assert!(
         compile.status.success(),
@@ -509,7 +510,7 @@ cmp_odd(N, A, B, Acc) ->
             .args(["-noshell", "-pa"])
             .arg(directory)
             .args(["-eval", &expression])
-            .output()
+            .output_polled()
             .expect("OTP 29.1.1 erl is required for the differential benchmark");
         assert!(
             output.status.success(),

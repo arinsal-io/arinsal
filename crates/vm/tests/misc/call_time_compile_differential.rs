@@ -1,6 +1,7 @@
 //! Call-time tracing must not drop a deferred Unicode conversion.
 
 use arinsal_difftest::child::ChildExt as _;
+use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
 use similar_asserts::assert_eq;
@@ -64,7 +65,10 @@ compile_lint() ->
     end.
 "#;
 
-fn with_timeout(mut child: std::process::Child, program: &Path) -> std::process::Output {
+fn with_timeout(
+    mut child: arinsal_difftest::child::ReapedChild,
+    program: &Path,
+) -> std::process::Output {
     let started = Instant::now();
     loop {
         if child.try_wait().expect("wait for child").is_some() {
@@ -92,7 +96,7 @@ fn run_arinsal(directory: &Path, function: &str) -> String {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_reaped()
         .unwrap_or_else(|error| panic!("spawn {}: {error}", executable.display()));
     let output = with_timeout(child, &executable);
     assert!(

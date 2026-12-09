@@ -1,4 +1,3 @@
-#[cfg(not(miri))]
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
     Term, TermBuilder, TermKind, VecHeap, boxed_object_words, build_hamt_from_unique, copy_term,
@@ -6,6 +5,8 @@ use arinsal_term::{
 };
 #[cfg(not(miri))]
 use arinsal_term::{cmp, loose_eq, make_hash2, phash};
+#[cfg(not(miri))]
+use arinsal_test_child::CommandExt;
 #[cfg(not(miri))]
 use std::process::Command;
 
@@ -108,7 +109,7 @@ fn differential_5000_mixed_maps() {
         end,lists:seq(0,4999)),halt()."#;
     let output = match Command::new("erl")
         .args(["-noshell", "-eval", expression])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(_) => {
@@ -263,7 +264,7 @@ fn differential_mixed_hamt_comparison_sizes() {
     );
     let output = Command::new("erl")
         .args(["-noshell", "-eval", &expression])
-        .output()
+        .output_polled()
         .unwrap();
     assert!(
         output.status.success(),
@@ -348,7 +349,7 @@ fn nested_map_comparison_resumes_the_outer_scan_like_otp() {
     "#;
     let output = arinsal_test_child::timeout()
         .args(["45", "erl", "+S", "1", "-noshell", "-eval", expression])
-        .output()
+        .output_polled()
         .expect("run reference OTP");
     assert!(
         output.status.success(),
@@ -419,7 +420,7 @@ fn nested_hamt_key_and_value() {
         let expression = "erts_debug:set_internal_state(available_internal_state,true),I=maps:from_list([{N,N}||N<-lists:seq(1,40)]),O=maps:from_list([{N,N}||N<-lists:seq(1,40)]++[{I,I}]),io:format(\"~B ~B ~B ~B~n\",[erlang:phash2(O,4294967296),erlang:phash(O,4294967296),erts_debug:get_internal_state({internal_hash,O}),erts_debug:flat_size(O)]),halt().";
         let output = match Command::new("erl")
             .args(["-noshell", "-eval", expression])
-            .output()
+            .output_polled()
         {
             Ok(output) => output,
             Err(_) => {

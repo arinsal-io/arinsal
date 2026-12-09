@@ -5,29 +5,28 @@ use arinsal_term::ptab::{PTAB_INVALID_DATA, PTAB_MAX_SIZE, PtabIdRing, PtabLayou
 use similar_asserts::assert_eq;
 use std::sync::atomic::Ordering;
 
-/// Block bytes of `ll_alloc` instance 1, the instance of normal scheduler 1
-/// (`erlang:system_info({allocator, ll_alloc})` per instance). Only that scheduler allocates
-/// from it; instance 0 also serves every thread that is not a normal scheduler, such as a dirty
-/// scheduler registering with thread progress while the test measures.
+/// Block bytes of `ll_alloc`, whose one instance (`thr_spec = 0`, erl_alloc.c
+/// `set_default_ll_alloc_opts`) every thread shares (`erlang:system_info({allocator, ll_alloc})`).
 fn ll_alloc_blocks_size() -> usize {
-    let info = allocator_info("ll_alloc", 1, false).unwrap();
+    let info = allocator_info("ll_alloc", 0, false).unwrap();
     info.mbcs.blocks_size() + info.sbcs.blocks_size()
 }
 
-/// `ll_alloc` block bytes a table creation on normal scheduler 1 added: the one
-/// `erts_alloc_permanent_cache_aligned` block of `erts_ptab_init_table`, at most one cache line
-/// of alignment and the block header above its `alloc_sz`.
-fn table_block_bytes(create: impl FnOnce() -> PtabIdRing + Send + 'static) -> (PtabIdRing, usize) {
-    arinsal_vm::nif_test_support::run_on_scheduler(1, move || {
-        let before = ll_alloc_blocks_size();
-        let table = create();
-        (table, ll_alloc_blocks_size() - before)
-    })
+/// `ll_alloc` block bytes a table creation added: the one `erts_alloc_permanent_cache_aligned`
+/// block of `erts_ptab_init_table`, at most one cache line of alignment and the block header
+/// above its `alloc_sz`.
+fn table_block_bytes(create: impl FnOnce() -> PtabIdRing) -> (PtabIdRing, usize) {
+    let before = ll_alloc_blocks_size();
+    let table = create();
+    (table, ll_alloc_blocks_size() - before)
 }
 
+/// The tables are created where erl_init's `erts_init_process` and `init_io` create them: after
+/// `erl_init`, before `erts_start_schedulers` starts the scheduler, aux, poll and dirty threads
+/// whose thread-progress data (`ERTS_ALC_T_THR_PRGR_DATA`) also lands on `ll_alloc`.
 #[test]
 fn table_words_match_erts_aligned_allocation_sizes() {
-    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    arinsal_vm::nif_test_support::erl_init_test_runtime();
     let (process, process_bytes) =
         table_block_bytes(|| PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 1 << 20));
     let (port, port_bytes) =

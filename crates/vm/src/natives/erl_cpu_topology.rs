@@ -5,10 +5,8 @@
 use crate::VmError;
 use crate::natives::bif::erts_bif_prep_error;
 use arinsal_alloc::cpuinfo::CpuTopologyEntry;
-use arinsal_term::raw::{Cons, Tuple, Tuple2};
-use arinsal_term::{
-    HeapAlloc, HeapReservation, ProcessHeapHandle, Term, TermBuilder, atoms, global_atoms,
-};
+use arinsal_term::raw::{Cons, Tuple};
+use arinsal_term::{HeapReservation, ProcessHeapHandle, Term, TermBuilder, atoms, global_atoms};
 
 #[path = "erl_cpu_topology/raw.rs"]
 mod raw;
@@ -257,28 +255,32 @@ enum CpuBindOrder {
 }
 
 impl CpuBindOrder {
+    /// The `ERTS_IS_ATOM_STR` chain of `erts_bind_schedulers` over `how`.
+    // Port of erts/emulator/beam/erl_cpu_topology.c:732-752 (erts_bind_schedulers), OTP-29.1.1.
     #[cfg(target_os = "linux")]
-    fn from_config(value: &str) -> Option<Self> {
-        match value {
-            "u" => Some(Self::None),
-            "db" | "default_bind" | "tnnps" | "thread_no_node_processor_spread" => {
-                Some(Self::ThreadNoNodeProcessorSpread)
-            }
-            "s" | "spread" => Some(Self::Spread),
-            "ps" | "processor_spread" => Some(Self::ProcessorSpread),
-            "ts" | "thread_spread" => Some(Self::ThreadSpread),
-            "nnps" | "no_node_processor_spread" => Some(Self::NoNodeProcessorSpread),
-            "nnts" | "no_node_thread_spread" => Some(Self::NoNodeThreadSpread),
-            "ns" | "no_spread" => Some(Self::NoSpread),
-            _ => None,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn from_system_flag(value: &str) -> Option<Self> {
-        match value {
-            "unbound" => Some(Self::None),
-            _ => Self::from_config(value),
+    fn from_system_flag(how: Term) -> Option<Self> {
+        use arinsal_term::erts_is_atom_utf8_bytes as is_atom_str;
+        if is_atom_str(b"default_bind", how) {
+            // ERTS_CPU_BIND_DEFAULT_BIND.
+            Some(Self::ThreadNoNodeProcessorSpread)
+        } else if is_atom_str(b"spread", how) {
+            Some(Self::Spread)
+        } else if is_atom_str(b"processor_spread", how) {
+            Some(Self::ProcessorSpread)
+        } else if is_atom_str(b"thread_spread", how) {
+            Some(Self::ThreadSpread)
+        } else if is_atom_str(b"thread_no_node_processor_spread", how) {
+            Some(Self::ThreadNoNodeProcessorSpread)
+        } else if is_atom_str(b"no_node_processor_spread", how) {
+            Some(Self::NoNodeProcessorSpread)
+        } else if is_atom_str(b"no_node_thread_spread", how) {
+            Some(Self::NoNodeThreadSpread)
+        } else if is_atom_str(b"no_spread", how) {
+            Some(Self::NoSpread)
+        } else if is_atom_str(b"unbound", how) {
+            Some(Self::None)
+        } else {
+            None
         }
     }
 
@@ -313,7 +315,7 @@ pub(crate) fn erts_early_init_cpu_topology(
 ) -> EarlyTopologyCounts {
     cpuinfo.erts_cpu_info_update(skip_read_topology);
     let mut system_cpudata = cpuinfo.erts_get_cpu_topology().to_vec();
-    if system_cpudata.is_empty() || !verify_topology(&mut system_cpudata) {
+    if system_cpudata.is_empty() || verify_topology(&mut system_cpudata).is_err() {
         system_cpudata = Vec::new();
     }
     let configured = cpuinfo.erts_get_cpu_configured();
@@ -395,7 +397,7 @@ pub(crate) fn erts_update_cpu_info() -> bool {
         return false;
     }
     let mut system_cpudata = data.cpuinfo.erts_get_cpu_topology().to_vec();
-    if !system_cpudata.is_empty() && !verify_topology(&mut system_cpudata) {
+    if !system_cpudata.is_empty() && verify_topology(&mut system_cpudata).is_err() {
         system_cpudata = Vec::new();
     }
     data.system_cpudata = system_cpudata;
@@ -461,8 +463,11 @@ fn write_schedulers_bind_change(data: &mut CpuTopologyData, bindings: &[Option<u
     }
 }
 
-pub(super) fn scheduler_bind_type() -> &'static str {
-    read_topology().cpu_bind_order.sort_name()
+/// `erts_bound_schedulers_term`: the atom of the current `cpu_bind_order`.
+// Port of erts/emulator/beam/erl_cpu_topology.c:662-711 (bound_schedulers_term,
+// erts_bound_schedulers_term), OTP-29.1.1.
+pub(super) fn erts_bound_schedulers_term() -> Term {
+    crate::atom_cache::put(read_topology().cpu_bind_order.sort_name())
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c:1481 (create_tmp_cpu_topology_copy), OTP-29.1.1.
@@ -473,204 +478,136 @@ pub(super) fn used_cpudata() -> Vec<CpuTopologyEntry> {
         .unwrap_or_else(|| data.system_cpudata.clone())
 }
 
-/// `erts_get_cpu_topology_term` for the `used`, `defined`, and `detected` selectors.
-// Port of erts/emulator/beam/erl_bif_info.c (system_info_1) and
-// erts/emulator/beam/erl_cpu_topology.c (erts_get_cpu_topology_term,
-// get_cpu_topology_term), OTP-29.1.1.
-pub(crate) fn system_info_topology_item(p: &mut crate::CP<'_>, selector: Term) -> Option<Term> {
-    if selector
-        .as_atom()
-        .and_then(|atom| global_atoms().text(atom))
-        == Some("cpu_topology")
-    {
-        return Some(get_used_cpu_topology_term(p));
-    }
-    let (name, kind) = Tuple2::try_from(selector).ok()?.pair();
-    if name.as_atom().and_then(|atom| global_atoms().text(atom)) != Some("cpu_topology") {
-        return None;
-    }
-    match kind.as_atom().and_then(|atom| global_atoms().text(atom)) {
-        Some("detected") => Some(get_detected_cpu_topology_term(p)),
-        Some("defined") => Some(get_defined_cpu_topology_term(p)),
-        Some("used") => Some(get_used_cpu_topology_term(p)),
-        _ => Some(erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG)),
-    }
+/// `ErtsGetCpuTopology`: which of `user_cpudata` and `system_cpudata` a term is built from.
+// Port of erts/emulator/beam/erl_cpu_topology.c (ERTS_GET_*_CPU_TOPOLOGY), OTP-29.1.1.
+#[derive(Clone, Copy)]
+enum ErtsGetCpuTopology {
+    Used,
+    Detected,
+    Defined,
 }
 
-// Port of erts/emulator/beam/erl_cpu_topology.c (get_cpu_topology_term:
-// ERTS_GET_USED_CPU_TOPOLOGY), OTP-29.1.1.
-fn get_used_cpu_topology_term(p: &mut crate::CP<'_>) -> Term {
-    let data = read_topology();
-    get_used_cpu_topology_term_locked(p, &data)
-}
-
-fn get_used_cpu_topology_term_locked(p: &mut crate::CP<'_>, data: &CpuTopologyData) -> Term {
-    topology_term(
-        p,
-        data.user_cpudata.as_deref().unwrap_or(&data.system_cpudata),
-    )
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c (get_cpu_topology_term:
-// ERTS_GET_DEFINED_CPU_TOPOLOGY), OTP-29.1.1.
-fn get_defined_cpu_topology_term(p: &mut crate::CP<'_>) -> Term {
-    let data = read_topology();
-    match data.user_cpudata.as_deref() {
-        Some(entries) => topology_term(p, entries),
-        None => Term::atom(atoms::UNDEFINED),
-    }
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c (get_cpu_topology_term:
-// ERTS_GET_DETECTED_CPU_TOPOLOGY), OTP-29.1.1.
-fn get_detected_cpu_topology_term(p: &mut crate::CP<'_>) -> Term {
-    let data = read_topology();
-    topology_term(p, &data.system_cpudata)
-}
-
-fn topology_level(entry: &CpuTopologyEntry, depth: usize) -> i32 {
-    match depth {
-        0 => entry.node,
-        1 => entry.processor,
-        2 => entry.processor_node,
-        3 => entry.core,
-        4 => entry.thread,
-        _ => entry.logical,
-    }
-}
-
-fn topology_tag_atom(depth: usize) -> Term {
-    match depth {
-        0 | 2 => crate::atom_cache::put("node"),
-        1 => crate::atom_cache::put("processor"),
-        3 => crate::atom_cache::put("core"),
-        _ => crate::atom_cache::put("thread"),
-    }
-}
-
-// Pass 1 of two-pass `bld_topology_term` + `erlang:cput_i2e/4` sizing.
-fn topology_level_size(entries: &[CpuTopologyEntry], depth: usize, first: bool) -> usize {
-    if entries.is_empty() {
-        return 0;
-    }
-    if depth == 5 {
-        return 3;
-    }
-    let value = topology_level(&entries[0], depth);
-    let mut end = 1;
-    while end < entries.len() && topology_level(&entries[end], depth) == value {
-        end += 1;
-    }
-    let group = &entries[..end];
-    let rest = &entries[end..];
-    if first && rest.is_empty() && (value == -1 || (depth != 1 && depth != 2)) {
-        return topology_level_size(group, depth + 1, true);
-    }
-    if depth == 0 && value == -1 {
-        return topology_level_size(group, 1, true) + topology_level_size(rest, 0, false);
-    }
-    2 + 3 + topology_level_size(group, depth + 1, true) + topology_level_size(rest, depth, false)
-}
-
-// Pass 2 of two-pass `bld_topology_term` + `erlang:cput_i2e/4` writing into the single `HAlloc`.
-fn build_topology_level<H: HeapAlloc + ?Sized>(
-    builder: &mut TermBuilder<'_, H>,
-    entries: &[CpuTopologyEntry],
-    depth: usize,
-    first: bool,
-    list_tail: Term,
-) -> Term {
-    if entries.is_empty() {
-        return list_tail;
-    }
-    if depth == 5 {
-        return builder.tuple2(
-            crate::atom_cache::put("logical"),
-            Term::make_small(i64::from(entries[0].logical)),
-        );
-    }
-    let value = topology_level(&entries[0], depth);
-    let mut end = 1;
-    while end < entries.len() && topology_level(&entries[end], depth) == value {
-        end += 1;
-    }
-    let group = &entries[..end];
-    let rest = &entries[end..];
-    if first && rest.is_empty() && (value == -1 || (depth != 1 && depth != 2)) {
-        return build_topology_level(builder, group, depth + 1, true, list_tail);
-    }
-    if depth == 0 && value == -1 {
-        let tail = build_topology_level(builder, rest, 0, false, list_tail);
-        return build_topology_level(builder, group, 1, true, tail);
-    }
-    let tail = build_topology_level(builder, rest, depth, false, list_tail);
-    let child = build_topology_level(builder, group, depth + 1, true, Term::NIL);
-    let item = builder.tuple2(topology_tag_atom(depth), child);
-    builder.cons(item, tail)
-}
-
-// Port of erts/emulator/beam/erl_cpu_topology.c (get_cpu_topology_term, bld_topology_term)
-// and erts/preloaded/src/erlang.erl (format_cpu_topology, cput_i2e), OTP-29.1.1.
-fn topology_term(p: &mut crate::CP<'_>, entries: &[CpuTopologyEntry]) -> Term {
-    if entries.is_empty() {
+/// `bld_topology_term`: `[{cpu, Node, Processor, ProcessorNode, Core, Thread, Logical}]`,
+/// `undefined` for an empty topology. erlang.erl's `format_cpu_topology/1` turns it into the
+/// documented nested form.
+// Port of erts/emulator/beam/erl_cpu_topology.c:1515 (bld_topology_term), OTP-29.1.1.
+fn bld_topology_term(p: &mut crate::CP<'_>, cpudata: &[CpuTopologyEntry]) -> Term {
+    if cpudata.is_empty() {
         return Term::atom(atoms::UNDEFINED);
     }
-    let hsz = topology_level_size(entries, 0, true);
+    let hsz = cpudata.len() * (8 + 2);
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let mut block = HeapReservation::new(&mut heap, hsz);
     let mut builder = TermBuilder::new(&mut block);
-    let res = build_topology_level(&mut builder, entries, 0, true, Term::NIL);
+    let am_cpu = crate::atom_cache::put("cpu");
+    let mut res = Term::NIL;
+    for cpu in cpudata.iter().rev() {
+        let tuple = builder
+            .tuple(&[
+                am_cpu,
+                Term::make_small(i64::from(cpu.node)),
+                Term::make_small(i64::from(cpu.processor)),
+                Term::make_small(i64::from(cpu.processor_node)),
+                Term::make_small(i64::from(cpu.core)),
+                Term::make_small(i64::from(cpu.thread)),
+                Term::make_small(i64::from(cpu.logical)),
+            ])
+            .expect("bld_topology_term reserves the words it builds");
+        res = builder.cons(tuple, res);
+    }
     debug_assert_eq!(block.cursor(), block.limit());
     res
 }
 
-/// `erts_set_cpu_topology`: replaces `user_cpudata` under `cpuinfo_rwmtx`.
-// Port of erts/emulator/beam/erl_cpu_topology.c (erts_set_cpu_topology, verify_topology)
-// and erts/preloaded/src/erlang.erl (set_cpu_topology, cput_e2i), OTP-29.1.1.
-pub(crate) fn set_cpu_topology(p: &mut crate::CP<'_>, value: Term) -> Term {
-    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+/// `get_cpu_topology_term(c_p, type)`, with `cpuinfo_rwmtx` held by the caller.
+// Port of erts/emulator/beam/erl_cpu_topology.c:1546 (get_cpu_topology_term), OTP-29.1.1.
+fn get_cpu_topology_term(
+    p: &mut crate::CP<'_>,
+    data: &CpuTopologyData,
+    type_: ErtsGetCpuTopology,
+) -> Term {
+    let cpudata = match type_ {
+        ErtsGetCpuTopology::Used => data.user_cpudata.as_deref().unwrap_or(&data.system_cpudata),
+        ErtsGetCpuTopology::Detected => &data.system_cpudata,
+        ErtsGetCpuTopology::Defined => data.user_cpudata.as_deref().unwrap_or(&[]),
     };
+    bld_topology_term(p, cpudata)
+}
+
+/// `erts_get_cpu_topology_term(c_p, which)`: the `used`, `detected` or `defined` topology in
+/// the internal form, `THE_NON_VALUE` for any other `which`.
+// Port of erts/emulator/beam/erl_cpu_topology.c:1619 (erts_get_cpu_topology_term), OTP-29.1.1.
+pub(crate) fn erts_get_cpu_topology_term(p: &mut crate::CP<'_>, which: Term) -> Term {
+    let type_ = match which.as_atom().and_then(|atom| global_atoms().text(atom)) {
+        Some("used") => ErtsGetCpuTopology::Used,
+        Some("detected") => ErtsGetCpuTopology::Detected,
+        Some("defined") => ErtsGetCpuTopology::Defined,
+        _ => return Term::NON_VALUE,
+    };
+    let data = read_topology();
+    get_cpu_topology_term(p, &data, type_)
+}
+
+/// `erts_set_cpu_topology(c_p, term)`: `undefined` or a list of internal
+/// `{cpu, Node, Processor, ProcessorNode, Core, Thread, Logical}` tuples (erlang.erl's
+/// `set_cpu_topology/1` converts the documented form) replaces `user_cpudata` under
+/// `cpuinfo_rwmtx`. Returns the previously used topology, or `THE_NON_VALUE` for a bad term.
+// Port of erts/emulator/beam/erl_cpu_topology.c:1348 (erts_set_cpu_topology), OTP-29.1.1.
+pub(crate) fn erts_set_cpu_topology(p: &mut crate::CP<'_>, term: Term) -> Term {
     let mut data = write_topology();
-    let new = if value == Term::atom(atoms::UNDEFINED) {
-        None
+    let res = get_cpu_topology_term(p, &data, ErtsGetCpuTopology::Used);
+    if term == Term::atom(atoms::UNDEFINED) {
+        data.user_cpudata = None;
     } else {
-        let Some(mut entries) = parse_cpu_topology_term(value) else {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+        let Some(mut cpudata) = cpu_topology_from_internal_term(term) else {
+            return Term::NON_VALUE;
         };
-        if !verify_topology(&mut entries) {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+        if verify_topology(&mut cpudata).is_err() {
+            return Term::NON_VALUE;
         }
-        Some(entries)
-    };
-    let counts = topology_counts();
-    let Some(reader_groups_map) = make_cpu_groups_map(
-        counts.reader_groups,
-        new.as_deref(),
-        &data.system_cpudata,
-        &data.cpuinfo,
-        false,
-    ) else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    };
-    let Some(decentralized_counter_groups_map) = make_cpu_groups_map(
-        counts.decentralized_counter_groups,
-        new.as_deref(),
-        &data.system_cpudata,
-        &data.cpuinfo,
-        false,
-    ) else {
-        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
-    };
-    let previous = get_used_cpu_topology_term_locked(p, &data);
-    data.user_cpudata = new;
-    data.reader_groups_map = reader_groups_map;
-    data.decentralized_counter_groups_map = decentralized_counter_groups_map;
+        data.user_cpudata = Some(cpudata);
+    }
+    update_cpu_groups_maps(&mut data);
+    let scheduler = crate::erl_process::erts_scheduler();
     let bindings = scheduler_bindings(&data, scheduler.worker_count());
     write_schedulers_bind_change(&mut data, &bindings);
     drop(data);
     scheduler.erts_sched_notify_check_cpu_bind();
-    previous
+    res
+}
+
+/// The list walk of `erts_set_cpu_topology`: each element a 7-tuple tagged `cpu` whose ids lie
+/// in `-1..=ERTS_MAX_CPU_TOPOLOGY_ID`, the list proper.
+// Port of erts/emulator/beam/erl_cpu_topology.c:1380-1446 (erts_set_cpu_topology), OTP-29.1.1.
+fn cpu_topology_from_internal_term(term: Term) -> Option<Vec<CpuTopologyEntry>> {
+    let am_cpu = crate::atom_cache::put("cpu");
+    let mut cpudata = Vec::with_capacity(100);
+    let mut list = term;
+    while let Ok(cell) = Cons::try_from(list) {
+        let tp = Tuple::try_from(cell.head()).ok()?;
+        if tp.arity() != 7 || tp.get(0)? != am_cpu {
+            return None;
+        }
+        let id = |ix: usize| -> Option<i32> {
+            let id = tp.get(ix)?.as_small()?;
+            (-1..=ERTS_MAX_CPU_TOPOLOGY_ID)
+                .contains(&id)
+                .then_some(id as i32)
+        };
+        cpudata.push(CpuTopologyEntry {
+            node: id(1)?,
+            processor: id(2)?,
+            processor_node: id(3)?,
+            core: id(4)?,
+            thread: id(5)?,
+            logical: id(6)?,
+        });
+        list = cell.tail();
+    }
+    if list != Term::NIL {
+        return None;
+    }
+    Some(cpudata)
 }
 
 /// `erts_bind_schedulers`: updates the protected bind order and scheduler CPU map.
@@ -678,21 +615,9 @@ pub(crate) fn set_cpu_topology(p: &mut crate::CP<'_>, value: Term) -> Term {
 pub(crate) fn bind_schedulers(p: &mut crate::CP<'_>, value: Term) -> Term {
     #[cfg(target_os = "linux")]
     {
-        const NAMES: &[&str] = &[
-            "default_bind",
-            "spread",
-            "processor_spread",
-            "thread_spread",
-            "thread_no_node_processor_spread",
-            "no_node_processor_spread",
-            "no_node_thread_spread",
-            "no_spread",
-            "unbound",
-        ];
-        let Some(name) = super::sys::atom_name(value).filter(|name| NAMES.contains(name)) else {
+        let Some(order) = CpuBindOrder::from_system_flag(value) else {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
-        let order = CpuBindOrder::from_system_flag(name).expect("validated scheduler bind type");
         let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         };
@@ -960,246 +885,18 @@ fn scheduler_bindings_for_order(
     )
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum CpuLevel {
-    Root = 0,
-    Node = 2,
-    Processor = 3,
-    ProcessorNode = 4,
-    Core = 5,
-    Thread = 6,
-    Logical = 7,
-}
-
-// Port of erts/preloaded/src/erlang.erl (cput_e2i_clvl), OTP-29.1.1.
-fn cput_e2i_clvl(term: Term, plvl: CpuLevel) -> Option<CpuLevel> {
-    if let Ok(pair) = Tuple2::try_from(term) {
-        let (tag, _) = pair.pair();
-        if tag.as_atom().and_then(|atom| global_atoms().text(atom)) == Some("logical") {
-            return Some(CpuLevel::Logical);
-        }
-        return None;
-    }
-    let cons = Cons::try_from(term).ok()?;
-    let head_tuple = Tuple::try_from(cons.head()).ok()?;
-    let tag = head_tuple
-        .get(0)?
-        .as_atom()
-        .and_then(|atom| global_atoms().text(atom))?;
-    match tag {
-        "node" => match plvl {
-            CpuLevel::Root => Some(CpuLevel::Node),
-            CpuLevel::Processor => Some(CpuLevel::ProcessorNode),
-            _ => None,
-        },
-        "processor" => match plvl {
-            CpuLevel::Root => Some(CpuLevel::Node),
-            CpuLevel::Node => Some(CpuLevel::Processor),
-            _ => None,
-        },
-        "core" => Some(CpuLevel::Core),
-        "thread" => Some(CpuLevel::Thread),
-        _ => None,
-    }
-}
-
-// Port of erts/preloaded/src/erlang.erl (cput_e2i/1 and cput_e2i/7), OTP-29.1.1.
-fn parse_cpu_topology_term(term: Term) -> Option<Vec<CpuTopologyEntry>> {
-    fn walk(
-        term: Term,
-        nid: i32,
-        pid: i32,
-        cpu: CpuTopologyEntry,
-        plvl: CpuLevel,
-        lvl: CpuLevel,
-        out: &mut Vec<CpuTopologyEntry>,
-    ) -> bool {
-        if term == Term::NIL {
-            return true;
-        }
-        if Cons::try_from(term).is_ok() {
-            let mut cursor = term;
-            let mut cur_nid = nid;
-            let mut cur_pid = pid;
-            let mut cur_cpu = cpu;
-            while let Ok(cons) = Cons::try_from(cursor) {
-                if !walk(cons.head(), cur_nid, cur_pid, cur_cpu, plvl, lvl, out) {
-                    return false;
-                }
-                if let Some(&last) = out.last() {
-                    cur_nid = last.node.max(last.processor_node);
-                    cur_pid = last.processor;
-                    cur_cpu = last;
-                }
-                cursor = cons.tail();
-            }
-            return cursor == Term::NIL;
-        }
-        let Ok(tuple) = Tuple::try_from(term) else {
-            return false;
-        };
-        let (tag_term, child) = match tuple.arity() {
-            2 => (tuple.get(0).unwrap(), tuple.get(1).unwrap()),
-            3 if tuple.get(1) == Some(Term::NIL) => (tuple.get(0).unwrap(), tuple.get(2).unwrap()),
-            _ => return false,
-        };
-        let Some(tag) = tag_term
-            .as_atom()
-            .and_then(|atom| global_atoms().text(atom))
-        else {
-            return false;
-        };
-        match tag {
-            "node" if plvl == CpuLevel::Root && lvl == CpuLevel::Node => {
-                let nid1 = nid + 1;
-                let Some(next_lvl) = cput_e2i_clvl(child, CpuLevel::Node) else {
-                    return false;
-                };
-                let next_cpu = CpuTopologyEntry {
-                    node: nid1,
-                    processor: -1,
-                    processor_node: -1,
-                    core: -1,
-                    thread: -1,
-                    logical: -1,
-                };
-                walk(child, nid1, pid, next_cpu, CpuLevel::Node, next_lvl, out)
-            }
-            "processor" if plvl == CpuLevel::Root && lvl == CpuLevel::Node => {
-                let pid1 = pid + 1;
-                let Some(next_lvl) = cput_e2i_clvl(child, CpuLevel::Processor) else {
-                    return false;
-                };
-                let next_cpu = CpuTopologyEntry {
-                    node: -1,
-                    processor: pid1,
-                    processor_node: -1,
-                    core: -1,
-                    thread: -1,
-                    logical: -1,
-                };
-                walk(
-                    child,
-                    nid,
-                    pid1,
-                    next_cpu,
-                    CpuLevel::Processor,
-                    next_lvl,
-                    out,
-                )
-            }
-            "processor" if plvl < CpuLevel::Processor && lvl <= CpuLevel::Processor => {
-                let pid1 = pid + 1;
-                let Some(next_lvl) = cput_e2i_clvl(child, CpuLevel::Processor) else {
-                    return false;
-                };
-                let next_cpu = CpuTopologyEntry {
-                    processor: pid1,
-                    processor_node: -1,
-                    core: -1,
-                    thread: -1,
-                    ..cpu
-                };
-                walk(
-                    child,
-                    nid,
-                    pid1,
-                    next_cpu,
-                    CpuLevel::Processor,
-                    next_lvl,
-                    out,
-                )
-            }
-            "node" if plvl == CpuLevel::Processor && lvl == CpuLevel::ProcessorNode => {
-                let nid1 = nid + 1;
-                let Some(next_lvl) = cput_e2i_clvl(child, CpuLevel::ProcessorNode) else {
-                    return false;
-                };
-                let next_cpu = CpuTopologyEntry {
-                    processor_node: nid1,
-                    ..cpu
-                };
-                walk(
-                    child,
-                    nid1,
-                    pid,
-                    next_cpu,
-                    CpuLevel::ProcessorNode,
-                    next_lvl,
-                    out,
-                )
-            }
-            "core" if plvl < CpuLevel::Core && lvl == CpuLevel::Core => {
-                let Some(next_lvl) = cput_e2i_clvl(child, CpuLevel::Core) else {
-                    return false;
-                };
-                let next_cpu = CpuTopologyEntry {
-                    core: cpu.core + 1,
-                    thread: -1,
-                    ..cpu
-                };
-                walk(child, nid, pid, next_cpu, CpuLevel::Core, next_lvl, out)
-            }
-            "thread" if plvl < CpuLevel::Thread && lvl == CpuLevel::Thread => {
-                let Some(next_lvl) = cput_e2i_clvl(child, CpuLevel::Thread) else {
-                    return false;
-                };
-                let next_cpu = CpuTopologyEntry {
-                    thread: cpu.thread + 1,
-                    ..cpu
-                };
-                walk(child, nid, pid, next_cpu, CpuLevel::Thread, next_lvl, out)
-            }
-            "logical" if plvl < CpuLevel::Logical && lvl == CpuLevel::Logical => {
-                let Some(id) = child.as_small() else {
-                    return false;
-                };
-                if !(0..65_536).contains(&id) {
-                    return false;
-                }
-                out.push(CpuTopologyEntry {
-                    processor: if cpu.processor == -1 {
-                        pid + 1
-                    } else {
-                        cpu.processor
-                    },
-                    core: if cpu.core == -1 { 0 } else { cpu.core },
-                    thread: if cpu.thread == -1 { 0 } else { cpu.thread },
-                    logical: id as i32,
-                    ..cpu
-                });
-                true
-            }
-            _ => false,
-        }
-    }
-
-    let clvl = cput_e2i_clvl(term, CpuLevel::Root)?;
-    let empty = CpuTopologyEntry {
-        node: -1,
-        processor: -1,
-        processor_node: -1,
-        core: -1,
-        thread: -1,
-        logical: -1,
-    };
-    let mut entries = Vec::new();
-    if !walk(term, -1, -1, empty, CpuLevel::Root, clvl, &mut entries) {
-        return None;
-    }
-    Some(entries)
-}
-
 // Port of erts/emulator/beam/erl_cpu_topology.c (verify_topology, processor_order_cmp),
 // OTP-29.1.1.
-fn verify_topology(cpudata: &mut [CpuTopologyEntry]) -> bool {
+fn verify_topology(cpudata: &mut [CpuTopologyEntry]) -> Result<(), ErtsInitCpuTopologyError> {
+    use ErtsInitCpuTopologyError as E;
     if cpudata.is_empty() {
-        return false;
+        return Ok(());
     }
+    // Verify logical ids.
     let mut logical: Vec<i32> = cpudata.iter().map(|entry| entry.logical).collect();
     logical.sort_unstable();
     if logical.windows(2).any(|pair| pair[0] == pair[1]) {
-        return false;
+        return Err(E::NotUniqueLids);
     }
     cpudata.sort_by_key(|entry| {
         (
@@ -1210,6 +907,7 @@ fn verify_topology(cpudata: &mut [CpuTopologyEntry]) -> bool {
             entry.thread,
         )
     });
+    // Verify unique entities.
     for pair in cpudata.windows(2) {
         if pair[0].processor == pair[1].processor
             && pair[0].node == pair[1].node
@@ -1217,30 +915,292 @@ fn verify_topology(cpudata: &mut [CpuTopologyEntry]) -> bool {
             && pair[0].core == pair[1].core
             && pair[0].thread == pair[1].thread
         {
-            return false;
+            return Err(E::NotUniqueEntities);
         }
     }
+    // Verify numa nodes.
     let mut node = cpudata[0].node;
     let mut processor = cpudata[0].processor;
     let no_nodes = cpudata[0].node < 0 && cpudata[0].processor_node < 0;
     for entry in &cpudata[1..] {
         if no_nodes {
             if entry.node >= 0 || entry.processor_node >= 0 {
-                return false;
+                return Err(E::InvalidNodes);
             }
         } else {
             if entry.processor == processor && entry.node != node {
-                return false;
+                return Err(E::InvalidNodes);
             }
             node = entry.node;
             processor = entry.processor;
             if node >= 0 && entry.processor_node >= 0 {
-                return false;
+                return Err(E::InvalidNodes);
             }
             if node < 0 && entry.processor_node < 0 {
-                return false;
+                return Err(E::InvalidNodes);
             }
         }
     }
-    true
+    Ok(())
+}
+
+/// `ERTS_INIT_CPU_TOPOLOGY_*` (erl_cpu_topology.h): why a `-sct` topology or a topology to
+/// verify is rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ErtsInitCpuTopologyError {
+    InvalidId,
+    InvalidIdRange,
+    InvalidHierarchy,
+    InvalidIdType,
+    InvalidNodes,
+    MissingLid,
+    NotUniqueLids,
+    NotUniqueEntities,
+    Missing,
+}
+
+impl ErtsInitCpuTopologyError {
+    /// The text `erl_start` prints after `bad cpu topology '<arg>': `.
+    // Port of erts/emulator/beam/erl_init.c:1996-2030 (erl_start, -sct), OTP-29.1.1.
+    pub(crate) fn estr(self) -> &'static str {
+        match self {
+            Self::InvalidId => "invalid identifier",
+            Self::InvalidIdRange => "invalid identifier range",
+            Self::InvalidHierarchy => "invalid hierarchy",
+            Self::InvalidIdType => "invalid identifier type",
+            Self::InvalidNodes => "invalid nodes declaration",
+            Self::MissingLid => "missing logical identifier",
+            Self::NotUniqueLids => "not unique logical identifiers",
+            Self::NotUniqueEntities => "not unique entities",
+            Self::Missing => "missing cpu topology",
+        }
+    }
+}
+
+/// `ERTS_MAX_CPU_TOPOLOGY_ID`.
+const ERTS_MAX_CPU_TOPOLOGY_ID: i64 = 0xffff;
+
+/// `ErtsCpuTopIdSeq`: the ids of one level of a `-sct` entry.
+type ErtsCpuTopIdSeq = Vec<i32>;
+
+/// `ErtsCpuTopEntry`: one `:`-separated `-sct` entry.
+#[derive(Default)]
+struct ErtsCpuTopEntry {
+    logical: ErtsCpuTopIdSeq,
+    thread: ErtsCpuTopIdSeq,
+    core: ErtsCpuTopIdSeq,
+    processor_node: ErtsCpuTopIdSeq,
+    processor: ErtsCpuTopIdSeq,
+    node: ErtsCpuTopIdSeq,
+}
+
+/// `strtol(c, &c, 10)` after an `isdigit` check: the value, `None` past `long`, and the rest.
+fn cput_strtol(c: &[u8]) -> (Option<i64>, &[u8]) {
+    let digits = c.iter().take_while(|b| b.is_ascii_digit()).count();
+    let value = std::str::from_utf8(&c[..digits])
+        .ok()
+        .and_then(|text| text.parse::<i64>().ok());
+    (value, &c[digits..])
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c:1002 (get_cput_value_or_range), OTP-29.1.1.
+fn get_cput_value_or_range(
+    v: &mut i32,
+    vr: &mut i32,
+    str: &mut &[u8],
+) -> Result<(), ErtsInitCpuTopologyError> {
+    use ErtsInitCpuTopologyError as E;
+    let c = *str;
+    if !c.first().is_some_and(u8::is_ascii_digit) {
+        return Err(E::InvalidId);
+    }
+    let (l, mut c) = cput_strtol(c);
+    let l = l.filter(|l| (0..=ERTS_MAX_CPU_TOPOLOGY_ID).contains(l));
+    let Some(l) = l else {
+        return Err(E::InvalidId);
+    };
+    *v = l as i32;
+    if c.first() == Some(&b'-') {
+        c = &c[1..];
+        if !c.first().is_some_and(u8::is_ascii_digit) {
+            return Err(E::InvalidIdRange);
+        }
+        let (l, rest) = cput_strtol(c);
+        let Some(l) = l.filter(|l| (0..=ERTS_MAX_CPU_TOPOLOGY_ID).contains(l)) else {
+            return Err(E::InvalidIdRange);
+        };
+        *vr = l as i32;
+        c = rest;
+    }
+    *str = c;
+    Ok(())
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c:1027 (get_cput_id_seq), OTP-29.1.1.
+fn get_cput_id_seq(
+    idseq: &mut ErtsCpuTopIdSeq,
+    str: &mut &[u8],
+) -> Result<(), ErtsInitCpuTopologyError> {
+    let mut c = *str;
+    idseq.clear();
+    loop {
+        let mut val = 0;
+        let mut val_range = -1;
+        get_cput_value_or_range(&mut val, &mut val_range, &mut c)?;
+        if val_range < 0 || val_range == val {
+            idseq.push(val);
+        } else if val_range > val {
+            idseq.extend(val..=val_range);
+        } else {
+            idseq.extend((val_range..=val).rev());
+        }
+        if c.first() != Some(&b',') {
+            break;
+        }
+        c = &c[1..];
+    }
+    *str = c;
+    Ok(())
+}
+
+// Port of erts/emulator/beam/erl_cpu_topology.c:1076 (get_cput_entry), OTP-29.1.1.
+fn get_cput_entry(
+    cput: &mut ErtsCpuTopEntry,
+    str: &mut &[u8],
+) -> Result<(), ErtsInitCpuTopologyError> {
+    use ErtsInitCpuTopologyError as E;
+    // ERTS_TOPOLOGY_NODE .. ERTS_TOPOLOGY_LOGICAL, ERTS_TOPOLOGY_MAX_DEPTH.
+    const NODE: i32 = 0;
+    const PROCESSOR: i32 = 1;
+    const PROCESSOR_NODE: i32 = 2;
+    const CORE: i32 = 3;
+    const THREAD: i32 = 4;
+    const LOGICAL: i32 = 5;
+    const MAX_DEPTH: i32 = 6;
+    let mut c = *str;
+
+    cput.logical.clear();
+    cput.thread = vec![0];
+    cput.core = vec![0];
+    cput.processor_node = vec![-1];
+    cput.processor = vec![0];
+    cput.node = vec![-1];
+
+    let mut h = MAX_DEPTH;
+    while let Some(&ch) = c.first()
+        && ch != b':'
+    {
+        c = &c[1..];
+        let (idseqp, level) = match ch {
+            b'L' => (&mut cput.logical, LOGICAL),
+            b't' | b'T' => (&mut cput.thread, THREAD),
+            b'c' | b'C' => (&mut cput.core, CORE),
+            b'p' | b'P' => (&mut cput.processor, PROCESSOR),
+            b'n' | b'N' => {
+                // Before any `p` of this entry has been read and with one still to come, `n` is
+                // a processor node; otherwise a NUMA node.
+                let p_node = h > PROCESSOR
+                    && c.iter()
+                        .take_while(|b| **b != b':')
+                        .any(|b| *b == b'p' || *b == b'P');
+                if p_node {
+                    (&mut cput.processor_node, PROCESSOR_NODE)
+                } else {
+                    (&mut cput.node, NODE)
+                }
+            }
+            _ => return Err(E::InvalidIdType),
+        };
+        if h <= level {
+            return Err(E::InvalidHierarchy);
+        }
+        h = level;
+        get_cput_id_seq(idseqp, &mut c)?;
+    }
+
+    if cput.logical.is_empty() {
+        return Err(E::MissingLid);
+    }
+    if c.first() == Some(&b':') {
+        c = &c[1..];
+    }
+    let used = cput.logical.len();
+    for idseq in [
+        &cput.thread,
+        &cput.core,
+        &cput.processor_node,
+        &cput.processor,
+        &cput.node,
+    ] {
+        if idseq.len() != 1 && idseq.len() != used {
+            return Err(E::InvalidIdRange);
+        }
+    }
+    *str = c;
+    Ok(())
+}
+
+/// `erts_init_cpu_topology_string(topology_str)` (`-sct`): parse the user CPU topology into
+/// `user_cpudata`, after `erts_early_init_cpu_topology` and before `erts_init_cpu_topology`.
+/// On error `user_cpudata` is left empty.
+// Port of erts/emulator/beam/erl_cpu_topology.c:1251 (erts_init_cpu_topology_string),
+// OTP-29.1.1.
+pub(crate) fn erts_init_cpu_topology_string(
+    topology_str: &str,
+) -> Result<(), ErtsInitCpuTopologyError> {
+    raw::with_early_topology_data(|data| {
+        data.user_cpudata = None;
+        let mut cput = ErtsCpuTopEntry::default();
+        let mut user_cpudata = Vec::new();
+        let mut c = topology_str.as_bytes();
+        if c.is_empty() {
+            return Err(ErtsInitCpuTopologyError::Missing);
+        }
+        loop {
+            get_cput_entry(&mut cput, &mut c)?;
+            let pick =
+                |idseq: &ErtsCpuTopIdSeq, r: usize| idseq[if idseq.len() == 1 { 0 } else { r }];
+            for (r, &logical) in cput.logical.iter().enumerate() {
+                user_cpudata.push(CpuTopologyEntry {
+                    logical,
+                    thread: pick(&cput.thread, r),
+                    core: pick(&cput.core, r),
+                    processor_node: pick(&cput.processor_node, r),
+                    processor: pick(&cput.processor, r),
+                    node: pick(&cput.node, r),
+                });
+            }
+            if c.is_empty() {
+                break;
+            }
+        }
+        verify_topology(&mut user_cpudata)?;
+        data.user_cpudata = Some(user_cpudata);
+        Ok(())
+    })
+}
+
+/// `erts_fake_scheduler_bindings`: bind-order sort of the used topology, as a tuple of logical ids.
+// Port of erts/emulator/beam/erl_cpu_topology.c:840 (erts_fake_scheduler_bindings), OTP-29.1.1.
+pub(crate) fn erts_fake_scheduler_bindings(p: &mut crate::CP<'_>, how: &str) -> Term {
+    if how == "unbound" {
+        return Term::atom(arinsal_term::atoms::FALSE);
+    }
+    let entries = used_cpudata();
+    let Some(sorted) = arinsal_alloc::cpuinfo::cpu_bind_ordered_entries(&entries, how) else {
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+    };
+    if sorted.is_empty() {
+        return Term::atom(arinsal_term::atoms::FALSE);
+    }
+    let hsz = 1 + sorted.len();
+    let mut hp = HeapReservation::new(p.heap_mut(), hsz);
+    let mut block = TermBuilder::new(&mut hp).reserve_boxed_words(hsz, 0);
+    block.write_header((sorted.len() as u64) << 6);
+    for entry in &sorted {
+        block.write_term(Term::make_small(i64::from(entry.logical)));
+    }
+    let res = block.finish();
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    res
 }

@@ -4,7 +4,7 @@
 //! `bif_table[].f` body called with `(c_p, reg, I)`.
 
 use super::bif::{bif_badarg, bif_error, bif_system_limit, erts_bif_prep_error};
-use super::sys::{sint_words, uint_words};
+use crate::utils::{sint_words, uint_words};
 use arinsal_arith::big::{term_to_uword, to_i64, to_u64};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{HeapAlloc, HeapReservation, ProcessHeapHandle};

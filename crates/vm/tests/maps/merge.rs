@@ -2,6 +2,7 @@
 //! against `erl`: iteration order, flat size and structural sharing
 //! (`erts_debug:size/1` of the inputs and the result together).
 use super::common;
+use arinsal_test_child::CommandExt;
 
 use arinsal_maps::{
     HashmapMergeContext, MapError, from_keys, from_list, hashmap_merge, merge, put,
@@ -18,7 +19,7 @@ fn small(n: i64) -> Term {
 fn erl_lines(eval: &str) -> Option<Vec<String>> {
     let output = match Command::new("erl")
         .args(["-noshell", "-eval", eval])
-        .output()
+        .output_polled()
     {
         Ok(output) => output,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

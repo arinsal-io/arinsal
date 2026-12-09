@@ -2,6 +2,7 @@
 //! `erl`, on the runtime of the one VM image.
 
 use arinsal_term::{Term, TermBuilder, VecHeap, cmp_compound, exact_eq};
+use arinsal_test_child::CommandExt;
 use std::cmp::Ordering;
 use std::process::Command;
 
@@ -11,7 +12,7 @@ fn minimum_size_mixed_hamt_matches_erl() {
     let expression = r#"F=fun(I)->case I rem 6 of 0->I+100000; 1->I+0.5; 2->{I}; 3->[I]; 4->binary:copy(<<I:32>>); 5->-I-1 end end, P=[{F((I*37+4*977) rem 5000),I*3-4}||I<-lists:seq(0,30)], M=maps:from_list([{1,17},{1.0,19}]++P), M2=maps:put(1.0,4,M), M3=maps:remove(1.0,maps:put(2.0,4,M)), C=fun(A,B)->if A<B->0; A>B->2; true->1 end end, io:format("~B ~B~n",[C(M,M2),C(M,M3)]),halt()."#;
     let output = Command::new("erl")
         .args(["-noshell", "-eval", expression])
-        .output()
+        .output_polled()
         .expect("erl is installed for the differential trace");
     assert!(
         output.status.success(),

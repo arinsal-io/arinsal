@@ -121,7 +121,7 @@ pub(crate) fn get_bp_mfa(spec: Term) -> Option<(ErtsCodeMfa, usize)> {
     else {
         return None;
     };
-    let wildcard = crate::atom_cache::put("_");
+    let wildcard = Term::atom(arinsal_term::atoms::UNDERSCORE);
     module.as_atom()?;
     function.as_atom()?;
     let specified = fields.iter().take_while(|&&term| term != wildcard).count();

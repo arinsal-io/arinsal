@@ -3,6 +3,7 @@
 //! flags.
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
+use crate::common::args::Type;
 use arinsal_a64::{
     buf::Label,
     enc::{Cond, Gpr, Shift, Shifted},
@@ -482,7 +483,17 @@ impl BeamModuleAssembler {
         max: ArgVal,
         fail: u32,
     ) -> Result<(), ModuleError> {
-        let (ArgVal::Immediate(min), ArgVal::Immediate(max)) = (min, max) else {
+        let (
+            ArgVal {
+                ty: Type::Immediate,
+                val: min,
+            },
+            ArgVal {
+                ty: Type::Immediate,
+                val: max,
+            },
+        ) = (min, max)
+        else {
             return Err(ModuleError::InvalidOperand(
                 "range bounds must be immediates",
             ));
@@ -575,9 +586,12 @@ impl BeamModuleAssembler {
         // Port of instr_guard_bifs.cpp:585-640: a lookup table in a literal tuple indexed by an
         // integer needs neither a tuple test nor, for a known range, a bounds test.
         if pos.exact_type(type_id::INTEGER)
-            && let ArgVal::Literal(index) = tuple.val
+            && let ArgVal {
+                ty: Type::Literal,
+                val: index,
+            } = tuple.val
             && let Ok(literal_tuple) =
-                Tuple::try_from(term_from_bits(self.beamfile_get_literal(index)))
+                Tuple::try_from(term_from_bits(self.beamfile_get_literal(index as i64)))
         {
             let (p, t) = self.load_two_sources(pos.val, ARG1, tuple.val, ARG2)?;
             let output = self.guard_destination(destination)?;

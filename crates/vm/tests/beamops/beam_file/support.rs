@@ -1,3 +1,4 @@
+use arinsal_test_child::CommandExt;
 use std::{path::PathBuf, process::Command};
 
 pub fn otp_root() -> Option<PathBuf> {
@@ -26,12 +27,12 @@ fn command_path(program: &str, expression: &str) -> Option<PathBuf> {
     let output = if program == "elixir" {
         Command::new(program)
             .args(["-e", expression])
-            .output()
+            .output_polled()
             .ok()?
     } else {
         Command::new(program)
             .args(["-noshell", "-eval", expression])
-            .output()
+            .output_polled()
             .ok()?
     };
     if !output.status.success() {

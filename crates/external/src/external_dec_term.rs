@@ -514,8 +514,9 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 .as_small()
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or(TermError::BadArg)?;
-            let pid = dec_sub_term(fac, &mut r, flags)?;
-            if pid.classify() != TermKind::Pid {
+            // Creator pid, discarded.
+            let creator = dec_sub_term(fac, &mut r, flags)?;
+            if creator.classify() != TermKind::Pid {
                 return Err(TermError::BadArg);
             }
             let entry = FunEntry {
@@ -527,9 +528,6 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 uniq,
                 old_index,
                 old_uniq,
-                pid,
-                dispatch: Default::default(),
-                dispatch_epoch: Default::default(),
             };
             let entry_ref = fun_entry_get_or_make_stub(&entry);
             let header = local_fun_header(entry_ref.arity, num_free)
