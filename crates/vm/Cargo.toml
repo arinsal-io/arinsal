@@ -53,7 +53,6 @@ libc = "0.2"
 rustix = { version = "1.1.5", features = ["event", "fs", "net", "pipe", "process", "stdio", "termios", "thread", "time"] }
 signal-hook-mio = { version = "0.2.5", features = ["support-v1_0"] }
 nix = { version = "0.29.0", features = ["fs", "net", "process"] }
-parking_lot = "0.12.5"
 libloading = "0.8.9"
 
 [[bin]]

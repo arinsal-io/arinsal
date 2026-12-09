@@ -116,7 +116,8 @@ pub(crate) fn sock_hostname(buf: &mut [u8]) -> i32 {
 }
 
 /// The `cmsghdr` at `off` of a control buffer, `None` past its end (`CMSG_FIRSTHDR` /
-/// `NXT_CMSG_HDR` walking a buffer the kernel filled).
+/// `NXT_CMSG_HDR` walking a buffer the kernel filled). Only `inet_fill_pktoptions` (`IP_PKTOPTIONS`, Linux) walks one.
+#[cfg(target_os = "linux")]
 pub(crate) fn cmsg_hdr(control: &[u8], off: usize) -> Option<libc::cmsghdr> {
     let end = off.checked_add(std::mem::size_of::<libc::cmsghdr>())?;
     if end > control.len() {

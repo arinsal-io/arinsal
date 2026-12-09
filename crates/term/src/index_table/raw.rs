@@ -1,6 +1,7 @@
 //! Hash access for the owner-synchronized IndexTable of index.c, OTP-29.1.1.
 
-use super::{FrequentReadRwLock, Hash, HashFunctions, IndexEntry, IndexTable};
+use super::{Hash, HashFunctions, IndexEntry, IndexTable};
+use crate::raw::rwmtx_data::RwMtxData;
 
 impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     pub(super) fn hash(&self) -> &Hash {
@@ -20,7 +21,7 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     }
 }
 
-impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, FrequentReadRwLock<Hash>> {
+impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, RwMtxData<Hash>> {
     /// The hash without the table lock: `atom_info` skips `atom_read_lock` while crash dumping.
     pub(crate) fn hash_crash_dumping(&self) -> &Hash {
         // SAFETY: the caller is the crash-dumping thread; every other scheduler and thread is

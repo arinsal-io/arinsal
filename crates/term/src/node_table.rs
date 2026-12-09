@@ -11,7 +11,7 @@
 //! An `ExternalThing` holds the address of its `ErlNode` in its node word and one counted
 //! reference on it; the reference is released when the thing's off-heap list is swept.
 
-use crate::rwmutex::{FrequentReadGuard, FrequentReadRwLock, FrequentWriteGuard};
+use crate::raw::rwmtx_data::{RwMtxData, RwMtxReadGuard, RwMtxWriteGuard};
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -326,15 +326,15 @@ static ERTS_THIS_DIST_ENTRY: AtomicUsize = AtomicUsize::new(0);
 
 /// `erts_node_table` under `erts_node_table_rwmtx`, a frequent-read, long-lived rwmtx
 /// (erl_node_tables.c erts_init_node_tables: `ERTS_RWMTX_TYPE_FREQUENT_READ`).
-fn node_table() -> &'static FrequentReadRwLock<Hash> {
-    static TABLE: OnceLock<FrequentReadRwLock<Hash>> = OnceLock::new();
+fn node_table() -> &'static RwMtxData<Hash> {
+    static TABLE: OnceLock<RwMtxData<Hash>> = OnceLock::new();
     TABLE.get_or_init(init_node_tables)
 }
 
 /// The node part of `erts_init_node_tables`: the table and `erts_this_node` for
 /// `nonode@nohost` with creation 0, referenced once by `erts_this_node`.
 // Port of erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
-fn init_node_tables() -> FrequentReadRwLock<Hash> {
+fn init_node_tables() -> RwMtxData<Hash> {
     let mut table = Hash::init(ErtsAlcType::NODE_TABLE, "node_table", 11);
     let addr = table.put(&NodeTableFunctions, &(atoms::NONAME, 0));
     // +1 for erts_this_node (`erts_init_node_entry(erts_this_node, 1)`).
@@ -345,7 +345,7 @@ fn init_node_tables() -> FrequentReadRwLock<Hash> {
     crate::raw::ref_dist_entry(dist_entry);
     ERTS_THIS_DIST_ENTRY.store(dist_entry, Ordering::Release);
     ERTS_THIS_NODE.store(addr, Ordering::Release);
-    FrequentReadRwLock::new(table)
+    RwMtxData::new(table)
 }
 
 /// `erts_node_table_info(to, to_arg)`: `hash_info` of `erts_node_table`, under the read lock
@@ -368,11 +368,11 @@ fn with_node_table<R>(lock: bool, f: impl FnOnce(&Hash) -> R) -> R {
     }
 }
 
-fn read_table() -> FrequentReadGuard<'static, Hash> {
+fn read_table() -> RwMtxReadGuard<'static, Hash> {
     node_table().read()
 }
 
-fn write_table() -> FrequentWriteGuard<'static, Hash> {
+fn write_table() -> RwMtxWriteGuard<'static, Hash> {
     node_table().write()
 }
 

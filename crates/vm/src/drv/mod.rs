@@ -70,7 +70,6 @@ pub mod layout {
     include!(concat!(env!("OUT_DIR"), "/drv_layout.rs"));
 }
 
-use parking_lot::Mutex;
 use ports::raw::PortLocked;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::mem::offset_of;
@@ -315,19 +314,9 @@ pub struct Driver {
 /// `ErlDrvEntry *de` as `init_driver` and `remove_driver_entry` take it.
 pub(crate) type DriverEntry = *const ErlDrvEntry;
 
-fn dl_errcodes() -> &'static Mutex<Vec<String>> {
-    static CODES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    CODES.get_or_init(|| Mutex::new(Vec::new()))
-}
-
 // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c:63 (find_errcode), OTP-29.1.1.
-fn find_errcode(text: &str) -> i32 {
-    let mut codes = dl_errcodes().lock();
-    let index = codes.iter().position(|s| s == text).unwrap_or_else(|| {
-        codes.push(text.to_owned());
-        codes.len() - 1
-    });
-    ERL_DE_DYNAMIC_ERROR_OFFSET - index as i32
+fn find_errcode(list: &mut io::DriverListWrite, text: &str) -> i32 {
+    ERL_DE_DYNAMIC_ERROR_OFFSET - list.find_errcode(text) as i32
 }
 
 fn last_dlerror() -> Option<String> {
@@ -343,36 +332,29 @@ fn last_dlerror() -> Option<String> {
 
 /// Port of erts/emulator/beam/erl_bif_ddll.c:1219 (erts_ddll_error) and
 /// erl_unix_sys_ddll.c:279 (erts_sys_ddll_error), OTP-29.1.1.
-pub fn ddll_error(code: i32) -> String {
+pub fn ddll_error(list: &io::DriverListWrite, code: i32) -> &'static CStr {
     match code {
-        ERL_DE_NO_ERROR => "No error".into(),
-        ERL_DE_LOAD_ERROR_NO_INIT => "No driver init in dynamic library".into(),
-        ERL_DE_LOAD_ERROR_FAILED_INIT => "Driver init failed".into(),
-        ERL_DE_LOAD_ERROR_BAD_NAME => "Bad driver name".into(),
-        ERL_DE_LOAD_ERROR_NAME_TO_LONG => "Driver name to long".into(),
+        ERL_DE_NO_ERROR => c"No error",
+        ERL_DE_LOAD_ERROR_NO_INIT => c"No driver init in dynamic library",
+        ERL_DE_LOAD_ERROR_FAILED_INIT => c"Driver init failed",
+        ERL_DE_LOAD_ERROR_BAD_NAME => c"Bad driver name",
+        ERL_DE_LOAD_ERROR_NAME_TO_LONG => c"Driver name to long",
         ERL_DE_LOAD_ERROR_INCORRECT_VERSION => {
-            "Driver compiled with incorrect version of erl_driver.h".into()
+            c"Driver compiled with incorrect version of erl_driver.h"
         }
-        ERL_DE_ERROR_NO_DDLL_FUNCTIONALITY => {
-            "DDLL functionality not available on this platform".into()
-        }
-        ERL_DE_ERROR_UNSPECIFIED => "Unspecified dynamic library error".into(),
-        ERL_DE_LOOKUP_ERROR_NOT_FOUND => "Symbol not found in dynamic library".into(),
-        code if code > ERL_DE_DYNAMIC_ERROR_OFFSET => "Unspecified error".into(),
-        code => {
-            let index = (ERL_DE_DYNAMIC_ERROR_OFFSET - code) as usize;
-            dl_errcodes()
-                .lock()
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| "Unknown dlload error".into())
-        }
+        ERL_DE_ERROR_NO_DDLL_FUNCTIONALITY => c"DDLL functionality not available on this platform",
+        ERL_DE_ERROR_UNSPECIFIED => c"Unspecified dynamic library error",
+        ERL_DE_LOOKUP_ERROR_NOT_FOUND => c"Symbol not found in dynamic library",
+        code if code > ERL_DE_DYNAMIC_ERROR_OFFSET => c"Unspecified error",
+        code => list
+            .errcode((ERL_DE_DYNAMIC_ERROR_OFFSET - code) as usize)
+            .unwrap_or(c"Unknown dlload error"),
     }
 }
 
 /// Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c:107-148 (erts_sys_ddll_open,
-/// erts_sys_ddll_open_noext), OTP-29.1.1.
-pub(crate) fn dl_open(full_name: &[u8]) -> Result<usize, i32> {
+/// erts_sys_ddll_open_noext), OTP-29.1.1. The caller holds `erts_driver_list_lock`.
+pub(crate) fn dl_open(list: &mut io::DriverListWrite, full_name: &[u8]) -> Result<usize, i32> {
     let mut dlname = full_name.to_vec();
     dlname.extend_from_slice(b".so");
     let path = CString::new(dlname).map_err(|_| ERL_DE_ERROR_UNSPECIFIED)?;
@@ -390,27 +372,32 @@ pub(crate) fn dl_open(full_name: &[u8]) -> Result<usize, i32> {
             shown = rest;
         }
     }
-    Err(find_errcode(shown))
+    Err(find_errcode(list, shown))
 }
 
-pub(crate) fn dl_sym(handle: usize, name: &CStr) -> Result<*mut c_void, i32> {
+/// Port of erl_unix_sys_ddll.c (erts_sys_ddll_sym). The caller holds `erts_driver_list_lock`.
+pub(crate) fn dl_sym(
+    list: &mut io::DriverListWrite,
+    handle: usize,
+    name: &CStr,
+) -> Result<*mut c_void, i32> {
     last_dlerror();
     // SAFETY: handle is a live dlopen handle and name is NUL terminated.
     let sym = unsafe { libc::dlsym(handle as *mut c_void, name.as_ptr()) };
     match last_dlerror() {
-        Some(text) => Err(find_errcode(&text)),
+        Some(text) => Err(find_errcode(list, &text)),
         None => Ok(sym),
     }
 }
 
 /// Port of erl_unix_sys_ddll.c:268 (erts_sys_ddll_close2): `0` or an error code.
-pub(crate) fn dl_close(handle: usize) -> i32 {
+pub(crate) fn dl_close(list: &mut io::DriverListWrite, handle: usize) -> i32 {
     last_dlerror();
     // SAFETY: the handle came from dlopen and no code from it runs any more.
     if unsafe { libc::dlclose(handle as *mut c_void) } == 0 {
         return ERL_DE_NO_ERROR;
     }
-    find_errcode(&last_dlerror().unwrap_or_default())
+    find_errcode(list, &last_dlerror().unwrap_or_default())
 }
 
 /// Open the library and check its entry: `erts_sys_ddll_open`,
@@ -418,24 +405,30 @@ pub(crate) fn dl_close(handle: usize) -> i32 {
 /// `do_load_driver_entry`. The library and entry, or the load error code with the library
 /// closed again. `path` excludes the `.so` extension.
 // Port of erts/emulator/beam/erl_bif_ddll.c:1466 (do_load_driver_entry), OTP-29.1.1.
-pub(crate) fn sys_ddll_load(path: &[u8], name: &[u8]) -> Result<(usize, *const ErlDrvEntry), i32> {
+pub(crate) fn sys_ddll_load(
+    list: &mut io::DriverListWrite,
+    path: &[u8],
+    name: &[u8],
+) -> Result<(usize, *const ErlDrvEntry), i32> {
     ensure_exports();
-    let handle = dl_open(path)?;
-    let fail = |code: i32| {
-        dl_close(handle);
+    let handle = dl_open(list, path)?;
+    let fail = |list: &mut io::DriverListWrite, code: i32| {
+        dl_close(list, handle);
         Err(code)
     };
     // Port of erl_unix_sys_ddll.c:226 (erts_sys_ddll_load_driver_init).
-    let init = match dl_sym(handle, c"driver_init").or_else(|_| dl_sym(handle, c"_driver_init")) {
+    let init = match dl_sym(list, handle, c"driver_init")
+        .or_else(|_| dl_sym(list, handle, c"_driver_init"))
+    {
         Ok(init) if !init.is_null() => init,
-        _ => return fail(ERL_DE_LOAD_ERROR_NO_INIT),
+        _ => return fail(list, ERL_DE_LOAD_ERROR_NO_INIT),
     };
     // SAFETY: `driver_init` has the DRIVER_INIT signature `ErlDrvEntry *(void)`.
     let init: unsafe extern "C" fn() -> *const ErlDrvEntry = unsafe { std::mem::transmute(init) };
     // SAFETY: the library is loaded; driver_init returns static entry data or NULL.
     let entry_ptr = unsafe { init() };
     let Some(entry) = mem::deref(entry_ptr).copied() else {
-        return fail(ERL_DE_LOAD_ERROR_FAILED_INIT);
+        return fail(list, ERL_DE_LOAD_ERROR_FAILED_INIT);
     };
     if entry.extended_marker as u32 != layout::ERL_DRV_EXTENDED_MARKER as u32
         || i64::from(entry.major_version) < layout::ERL_DRV_MIN_REQUIRED_MAJOR_VERSION_ON_LOAD
@@ -443,15 +436,15 @@ pub(crate) fn sys_ddll_load(path: &[u8], name: &[u8]) -> Result<(usize, *const E
         || (layout::ERL_DRV_EXTENDED_MAJOR_VERSION == i64::from(entry.major_version)
             && layout::ERL_DRV_EXTENDED_MINOR_VERSION < i64::from(entry.minor_version))
     {
-        return fail(ERL_DE_LOAD_ERROR_INCORRECT_VERSION);
+        return fail(list, ERL_DE_LOAD_ERROR_INCORRECT_VERSION);
     }
     if entry.driver_name.is_null() {
-        return fail(ERL_DE_LOAD_ERROR_BAD_NAME);
+        return fail(list, ERL_DE_LOAD_ERROR_BAD_NAME);
     }
     // SAFETY: driver_name is a NUL-terminated static string of the loaded library.
     let entry_name = unsafe { CStr::from_ptr(entry.driver_name) }.to_bytes();
     if entry_name != name {
-        return fail(ERL_DE_LOAD_ERROR_BAD_NAME);
+        return fail(list, ERL_DE_LOAD_ERROR_BAD_NAME);
     }
     Ok((handle, entry_ptr))
 }

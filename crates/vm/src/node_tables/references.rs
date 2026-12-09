@@ -443,6 +443,17 @@ fn setup_reference_table() -> ReferenceTable {
     // Insert all processes, then the exiting ones that are only in run queues.
     crate::erl_process::erts_debug_process_foreach(|process| table.insert_process(process));
 
+    // erl_node_tables.c (insert_sys_msg): each queued system message's buffer, referred by
+    // its receiver. reference_table_term shows an atom receiver other than error_logger as
+    // `{dist, Atom}`.
+    crate::erl_trace::erts_debug_foreach_sys_msg_in_q(|_from, to, first| {
+        let id = match to.as_atom() {
+            Some(atom) if atom != atoms::ERROR_LOGGER => Referrer::Dist(atom),
+            _ => Referrer::Process(to),
+        };
+        table.insert_offheap(first, RefType::Heap, &id);
+    });
+
     // Insert all ports.
     let blocked = arinsal_thr_progress::erts_thr_progress_is_blocking();
     crate::port::erts_port().for_each(|port| {

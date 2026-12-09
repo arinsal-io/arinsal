@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use arinsal_term::Term;
 
 use crate::drv::{Driver, DriverEntry, ERL_DE_LOAD_ERROR_FAILED_INIT, dl_close};
-pub(crate) use raw::{DriverLinks, ListCell, init_driver_list_lock};
+pub(crate) use raw::{DriverLinks, ListCell, init_driver_list_lock, with_driver_entry_lock};
 pub use raw::{
     DriverListRead, DriverListWrite, DriverPtr, HandlePtr, driver_list_read, driver_list_write,
 };
@@ -306,7 +306,7 @@ impl DriverListWrite {
         path: &[u8],
         name: &[u8],
     ) -> Result<(), i32> {
-        let (library, entry) = crate::drv::sys_ddll_load(path, name)?;
+        let (library, entry) = crate::drv::sys_ddll_load(self, path, name)?;
         handle.refc.store(0, Ordering::Relaxed);
         handle.port_count.store(0, Ordering::Relaxed);
         let state = self.state_mut(handle);
@@ -319,7 +319,7 @@ impl DriverListWrite {
             let state = self.state_mut(handle);
             state.full_path = None;
             state.library = 0;
-            dl_close(library);
+            dl_close(self, library);
             return Err(ERL_DE_LOAD_ERROR_FAILED_INIT);
         }
         Ok(())
@@ -336,7 +336,7 @@ impl DriverListWrite {
         let name = driver.name_atom();
         driver.finish();
         let library = std::mem::take(&mut self.state_mut(handle).library);
-        dl_close(library);
+        dl_close(self, library);
         raw::erts_destroy_driver(driver);
         name
     }

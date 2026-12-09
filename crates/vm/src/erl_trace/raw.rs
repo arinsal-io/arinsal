@@ -11,7 +11,7 @@ use super::SystemTraceGlobals;
 #[path = "queue/raw.rs"]
 mod queue;
 
-pub(super) use queue::{SYS_MESSAGE_QUEUE, SysMessageQueue};
+pub(super) use queue::{SYS_MESSAGE_QUEUE, SysMessageQueue, erts_debug_foreach_sys_msg_in_q};
 
 /// `static erts_rwmtx_t sys_trace_rwmtx` and the globals it guards.
 // Port of erts/emulator/beam/erl_trace.c (sys_trace_rwmtx), OTP-29.1.1.

@@ -776,8 +776,9 @@ run() ->
     ok.
 run_round() ->
     Parent = self(),
-    %% Schedulers 2..5, wrapped to the ones a smaller machine has.
-    Schedulers = erlang:system_info(schedulers),
+    %% Schedulers 2..5, wrapped to the online ones a smaller machine has: a process bound to
+    %% an offline scheduler does not run until it comes online.
+    Schedulers = erlang:system_info(schedulers_online),
     Workers = [spawn_opt(fun() -> worker(Parent) end, [{scheduler, N rem Schedulers + 1}])
                || N <- lists:seq(1, 4)],
     collect_started(Workers),

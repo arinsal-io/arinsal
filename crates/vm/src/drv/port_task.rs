@@ -8,7 +8,6 @@
 
 use arinsal_erts_process::proc_list::{ErtsProcListEntry as ProcListEntry, ProcPtr};
 use arinsal_thr_progress::erts_thr_progress_unmanaged_delay;
-use parking_lot::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::drv::ports::raw::PortLocked;
@@ -306,7 +305,7 @@ pub(crate) struct PortSched {
     pub(crate) next: crate::drv::ports::raw::PortLink,
     flags: AtomicU32,
     /// `sched.mtx` and what it guards.
-    mtx: Mutex<PortTaskInQueue>,
+    mtx: raw::PortSchedMtx,
     /// `taskq.local`, under the port lock.
     local: PortLocked<PortTaskLocal>,
     /// `bpq->size`.
@@ -327,7 +326,7 @@ impl PortSched {
     }
 
     /// `erts_port_task_sched_lock(&pp->sched)`.
-    pub(crate) fn queues(&self) -> MutexGuard<'_, PortTaskInQueue> {
+    pub(crate) fn queues(&self) -> raw::PortSchedGuard<'_> {
         self.mtx.lock()
     }
 }

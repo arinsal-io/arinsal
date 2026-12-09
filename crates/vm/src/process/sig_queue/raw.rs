@@ -225,6 +225,12 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     }
                     continue;
                 }
+                // erl_proc_sig_queue.c:7339-7344: message-shaped signals are
+                // `erts_cleanup_messages(sig)`.
+                sigtag::OP_NIF_SELECT | sigtag::OP_PERSISTENT_MON_MSG | sigtag::OP_ALTACT_MSG => {
+                    drop(signal);
+                    continue;
+                }
                 sigtag::OP_RECV_MARK => {
                     Process::recv_marker_exit(&mut (*c_p).heap.abi.sig_qs.recv_mrk_blk, signal);
                     continue;

@@ -51,7 +51,7 @@ pub(crate) fn test_next_port_id(set: bool, next_id: u64) -> i64 {
 /// erts_ptab_delete_element), OTP-29.1.1.
 #[repr(align(64))]
 pub(crate) struct PortTable {
-    list: arinsal_term::FrequentReadRwLock<crate::PtabListLog<Term>>,
+    list: crate::erl_process::raw::PtabListData<Term>,
     /// `ptab->r.o.tab` and `ptab->r.o.free_id_data` share one aligned allocation.
     ids: PtabIdRing,
     interval: std::sync::atomic::AtomicU64,
@@ -104,7 +104,7 @@ impl PortTable {
             );
         }
         Self {
-            list: arinsal_term::FrequentReadRwLock::new(crate::PtabListLog::default()),
+            list: crate::erl_process::raw::PtabListData::new(),
             ids,
             interval: std::sync::atomic::AtomicU64::new(0),
         }
@@ -248,16 +248,19 @@ impl PortTable {
             self.ids
                 .release(self.ids.layout().pixdata2data(id.tagged_word() >> 4));
         };
-        if list.has_invocations() {
+        if list.has_deleted_end() {
             drop(list);
             let mut list = self.list.write();
             remove();
-            list.record(crate::PtabListDeleted {
-                index,
-                id,
-                started_interval: port.started_interval.load(Ordering::Acquire),
-                deleted_interval: self.interval.load(Ordering::Acquire),
-            });
+            // The list may have emptied between the two locks: erts re-tests `deleted.end`.
+            if list.has_deleted_end() {
+                list.save_deleted_element(crate::PtabListDeleted {
+                    index,
+                    id,
+                    started_interval: port.started_interval.load(Ordering::Acquire),
+                    deleted_interval: self.interval.load(Ordering::Acquire),
+                });
+            }
         } else {
             remove();
         }
@@ -283,7 +286,7 @@ impl PortTable {
         track_deletions: bool,
         reserve_ids: impl FnOnce(usize),
         mut append_id: impl FnMut(Term),
-    ) -> (PortPtabListSnapshot, u64, usize) {
+    ) -> (PortPtabListSnapshot, u64) {
         let mut list = self.list.write();
         let count = self.ids.count();
         let invocation_interval = if track_deletions {
@@ -292,7 +295,7 @@ impl PortTable {
             self.interval.load(Ordering::Acquire)
         };
         let marker = if track_deletions {
-            Some(list.begin(invocation_interval))
+            Some(list.insert_bif_invocation(invocation_interval))
         } else {
             None
         };
@@ -312,10 +315,8 @@ impl PortTable {
                 table: self,
                 marker,
                 invocation_interval,
-                active: marker.is_some(),
             },
             invocation_interval,
-            count,
         )
     }
 }
@@ -323,9 +324,9 @@ impl PortTable {
 /// State shared by one trapping `ports/0` table scan.
 pub(crate) struct PortPtabListSnapshot {
     table: &'static PortTable,
-    marker: Option<usize>,
+    /// `ptlbdp->bif_invocation`: only when the table has more than one chunk.
+    marker: Option<crate::erl_process::raw::PtabBifInvocation<Term>>,
     invocation_interval: u64,
-    active: bool,
 }
 
 impl PortPtabListSnapshot {
@@ -355,34 +356,30 @@ impl PortPtabListSnapshot {
         chunk_interval
     }
 
+    // Port of erts/emulator/beam/erl_ptab.c:1046 (ptab_list_bif_engine, INSPECTING_DELETED),
+    // OTP-29.1.1.
     pub(crate) fn inspect_deleted_with(
         &mut self,
         chunk_intervals: &[u64],
         max_reds: u32,
         append_id: impl FnMut(Term),
     ) -> (u32, bool) {
-        let Some(marker) = self.marker else {
-            self.active = false;
-            return (0, true);
-        };
-        let result = self.table.list.write().inspect(
-            marker,
-            self.invocation_interval,
+        let reds = self.table.list.inspect_deleted(
+            &mut self.marker,
             chunk_intervals,
+            crate::natives::erl_ptab::CHUNK_SIZE,
             max_reds,
             append_id,
         );
-        self.active = !result.1;
-        result
+        (reds, self.marker.is_none())
     }
 }
 
 impl Drop for PortPtabListSnapshot {
+    // Port of erts/emulator/beam/erl_ptab.c:780-875 (cleanup_ptab_list_bif_data), OTP-29.1.1.
     fn drop(&mut self) {
-        if self.active
-            && let Some(marker) = self.marker
-        {
-            self.table.list.write().cancel(marker);
+        if let Some(marker) = self.marker.take() {
+            self.table.list.cleanup_bif_invocation(marker);
         }
     }
 }

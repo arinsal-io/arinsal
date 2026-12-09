@@ -238,9 +238,9 @@ pub unsafe fn ethr_set_main_thread_status(on: bool, no: u16) -> Result<(), i32> 
             return Err(libc::EINVAL);
         }
         tse.mtix.store(no, Relaxed);
-        tse.iflgs.fetch_or(MAIN_THR, Relaxed);
+        tse.iflgs_or(MAIN_THR);
     } else {
-        tse.iflgs.fetch_and(!MAIN_THR, Relaxed);
+        tse.iflgs_clear(MAIN_THR);
         tse.mtix.store(0, Relaxed);
     }
     Ok(())
@@ -602,11 +602,23 @@ impl EthrRwMutex {
         unsafe { (*self.tdata.get()).array }
     }
 
-    /// `tdata.ra[ix]` (ethr_mutex.h) of a frequent-read lock.
-    pub fn readers(&self, ix: usize) -> &ReaderSlot {
-        assert!(ix < Self::array_length(self.kind));
-        // SAFETY: the frequent-read mutex owns at least this many initialized slots.
+    /// `tdata.ra[ix]` (ethr_mutex.h) of a frequent-read lock: an unchecked array index, as C
+    /// (`ETHR_ASSERT` only in debug builds).
+    ///
+    /// # Safety
+    /// `ix` is below the reader array length of this lock's kind.
+    pub unsafe fn readers(&self, ix: usize) -> &ReaderSlot {
+        debug_assert!(ix < Self::array_length(self.kind));
+        // SAFETY: the caller keeps `ix` inside the array the lock initialized.
         unsafe { &*self.array().as_ptr().add(ix) }
+    }
+
+    /// `tdata.ra[ix]` for an `ix` the lock read from the thread's event (`rgix`, `mtix`). Both
+    /// are set only through `ethr_rwmutex_set_reader_group` and `ethr_set_main_thread_status`,
+    /// which reject an index outside the array sizes every lock of that kind is built with.
+    fn slot(&self, ix: usize) -> &ReaderSlot {
+        // SAFETY: see above; the loops over the whole array stay below `array_length`.
+        unsafe { self.readers(ix) }
     }
 
     /// `mtxb.flgs` (ethr_mutex.h).
@@ -637,26 +649,27 @@ impl EthrRwMutex {
             // SAFETY: the normal waiting count is only modified under the queue mutex.
             unsafe { (*self.tdata.get()).waiting_readers += 1 };
         } else {
-            self.readers(self.reader_index(tse))
+            self.slot(self.reader_index(tse))
                 .waiting_readers
                 .fetch_add(1, Relaxed);
         }
     }
 
     fn add_readers(&self, ix: usize, inc: i32) {
-        let readers = &self.readers(ix).readers;
+        let readers = &self.slot(ix).readers;
         if self.kind == EthrRwMutexType::FrequentRead || ix == 0 {
             readers.fetch_add(inc, Relaxed);
         } else {
-            assert_eq!(inc, 1);
-            assert_eq!(readers.load(Relaxed), 0);
+            // `ETHR_ASSERT`s of rwmutex_freqread_rdrs_add: debug builds only.
+            debug_assert_eq!(inc, 1);
+            debug_assert_eq!(readers.load(Relaxed), 0);
             readers.store(1, Relaxed);
         }
     }
 
     fn dec_readers(&self, tse: &TsEvent, ordering: std::sync::atomic::Ordering) -> i32 {
         let ix = self.reader_index(tse);
-        let readers = &self.readers(ix).readers;
+        let readers = &self.slot(ix).readers;
         if self.kind == EthrRwMutexType::FrequentRead || ix == 0 {
             readers.fetch_sub(1, ordering) - 1
         } else {
@@ -671,7 +684,7 @@ impl EthrRwMutex {
         fence(SeqCst);
         (start..length)
             .chain(0..start)
-            .all(|ix| self.readers(ix).readers.load(Relaxed) == 0)
+            .all(|ix| self.slot(ix).readers.load(Relaxed) == 0)
     }
 }
 
@@ -856,7 +869,17 @@ impl EthrRwMutex {
         }
     }
 
-    // Port of ethr_mutex.c:rwmutex_freqread_rlock and rwmutex_freqread_restore_failed_tryrlock.
+    // Port of ethr_mutex.c:rwmutex_freqread_restore_failed_tryrlock, a function of its own there.
+    #[inline(never)]
+    fn freqread_restore_failed_tryrlock(self: Pin<&Self>, tse: &TsEvent) {
+        let readers = self.dec_readers(tse, Relaxed);
+        fence(SeqCst);
+        if readers == 0 {
+            self.freqread_dec_check_wakeup(tse, self.base.flags());
+        }
+    }
+
+    // Port of ethr_mutex.c:rwmutex_freqread_rlock.
     fn freqread_rlock(self: Pin<&Self>, tse: &'static TsEvent, trylock: bool) -> bool {
         self.add_readers(self.reader_index(tse), 1);
         fence(SeqCst);
@@ -865,37 +888,33 @@ impl EthrRwMutex {
             return true;
         }
         let wake_readers = loop {
-            if act == R {
+            let new = if act == 0 {
+                R
+            } else if act == R {
                 break false;
-            }
-            if act & (W | W_WAIT) != 0 {
-                let readers = self.dec_readers(tse, Relaxed);
-                fence(SeqCst);
-                if readers == 0 {
-                    self.freqread_dec_check_wakeup(tse, self.base.flags());
-                }
+            } else if act & (W | W_WAIT) != 0 {
+                self.freqread_restore_failed_tryrlock(tse);
                 if trylock {
                     return false;
                 }
                 self.freqread_rlock_wait(tse);
                 return true;
-            }
-            if act & R_ABORT != 0 {
+            } else if act & R_ABORT != 0 {
                 assert_ne!(
                     act & R,
                     0,
                     "aborted rwmutex read unlock without a reader flag"
                 );
                 break act & R_WAIT != 0;
-            }
-            let mut new = act | R;
-            if act & R_PENDING != 0 {
-                new |= R_ABORT;
-            }
+            } else if act & R_PENDING != 0 {
+                act | R | R_ABORT
+            } else {
+                act | R
+            };
             let expected = act;
             act = self.base.cmpxchg(new, expected, Acquire);
             if act == expected {
-                break act & R_WAIT != 0;
+                break expected & R_WAIT != 0;
             }
         };
         if wake_readers {
@@ -1167,7 +1186,7 @@ impl EthrRwMutex {
                 count as u32
             } else {
                 for ix in 0..Self::array_length(self.kind) {
-                    let waiting = self.readers(ix).waiting_readers.swap(0, Relaxed);
+                    let waiting = self.slot(ix).waiting_readers.swap(0, Relaxed);
                     if waiting != 0 {
                         self.add_readers(ix, waiting);
                     }

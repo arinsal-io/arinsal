@@ -524,6 +524,27 @@ fn check_enqueue(word: &mut u32) -> Enqueue {
     Enqueue::Real
 }
 
+/// Port of erts/emulator/beam/erl_process.c:6570 (check_enqueue_in_prio_queue), OTP-29.1.1: a
+/// process with dirty work and no system tasks goes to the dirty run queue of its kind
+/// ([`check_dirty_enqueue`]), unless it is exiting, which a normal scheduler does; any other
+/// goes to a normal run queue ([`check_enqueue`]). `actual` is the word the change replaces.
+fn check_enqueue_in_prio_queue(word: &mut u32, actual: u32) -> (Enqueue, Option<DirtyKind>) {
+    if *word & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) == psflg::SUSPENDED
+    {
+        return (Enqueue::Not, None);
+    }
+    if *word & psflg::SYS_TASKS == 0 && *word & psflg::DIRTY_WORK != 0 {
+        if *word & psflg::EXITING != 0 {
+            // Termination should be done on an ordinary scheduler.
+            *word &= !psflg::DIRTY_WORK;
+        } else {
+            let (enqueue, kind) = check_dirty_enqueue(word, actual);
+            return (enqueue, Some(kind));
+        }
+    }
+    (check_enqueue(word), None)
+}
+
 // Port of erts/emulator/beam/erl_process.c:6489 (check_dirty_enqueue_in_prio_queue),
 // OTP-29.1.1. The dirty priority-queue bit is reserved in xstate after the state CAS.
 fn check_dirty_enqueue(word: &mut u32, actual: u32) -> (Enqueue, DirtyKind) {
@@ -548,6 +569,8 @@ fn check_dirty_enqueue(word: &mut u32, actual: u32) -> (Enqueue, DirtyKind) {
 #[derive(Clone, Copy)]
 struct StateChange {
     enqueue: Option<Enqueue>,
+    /// The dirty run queue of the entry (`ERTS_ENQUEUE_DIRTY_*_QUEUE`), `None` for a normal one.
+    dirty: Option<DirtyKind>,
     before: u32,
     after: u32,
     /// `a & fail_state` when `active_sys_enqueue` refused the change, else zero.
@@ -555,9 +578,10 @@ struct StateChange {
 }
 
 impl StateChange {
-    fn new(enqueue: Enqueue, before: u32, after: u32) -> Self {
+    fn new((enqueue, dirty): (Enqueue, Option<DirtyKind>), before: u32, after: u32) -> Self {
         Self {
             enqueue: (enqueue != Enqueue::Not).then_some(enqueue),
+            dirty,
             before,
             after,
             failed: 0,
@@ -574,7 +598,7 @@ impl StateChange {
 
     /// Nothing was stored: the word `state` was already as the change wants it.
     fn unchanged(state: u32) -> Self {
-        Self::new(Enqueue::Not, state, state)
+        Self::new((Enqueue::Not, None), state, state)
     }
 
     /// `*enq_prio_p`: the priority of the entry, the actual priority of the stored word
@@ -673,12 +697,12 @@ impl RunStateWord<'_> {
                 return StateChange::unchanged(a);
             }
             let mut n = (a & !clear) | set;
-            let mut enqueue = Enqueue::Not;
+            let mut enqueue = (Enqueue::Not, None);
             if (n & (psflg::SUSPENDED | ANY_RUNNING | psflg::IN_RUNQ | psflg::ACTIVE))
                 == psflg::ACTIVE
                 || (n & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::EXITING)) == psflg::EXITING
             {
-                enqueue = check_enqueue(&mut n);
+                enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
             match self
                 .0
@@ -686,7 +710,7 @@ impl RunStateWord<'_> {
             {
                 Ok(_) => return StateChange::new(enqueue, a, n),
                 Err(current) => {
-                    if enqueue == Enqueue::Not && n == current {
+                    if enqueue.0 == Enqueue::Not && n == current {
                         return StateChange::new(enqueue, current, n);
                     }
                     a = current;
@@ -716,9 +740,9 @@ impl RunStateWord<'_> {
                 return StateChange::unchanged(a);
             }
             let mut n = a | psflg::ACTIVE;
-            let mut enqueue = Enqueue::Not;
+            let mut enqueue = (Enqueue::Not, None);
             if n & (ANY_RUNNING | psflg::IN_RUNQ | psflg::ACTIVE) == psflg::ACTIVE {
-                enqueue = check_enqueue(&mut n);
+                enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
             match self
                 .0
@@ -763,12 +787,12 @@ impl RunStateWord<'_> {
                 // Elevate the priority for the system task.
                 n = (n & !psflg::ACT_PRIO_MASK) | (task_prio << psflg::ACT_PRIO_OFFSET);
             }
-            let mut enqueue = Enqueue::Not;
+            let mut enqueue = (Enqueue::Not, None);
             if a & ANY_RUNNING == 0 {
-                // check_enqueue_in_prio_queue: the entry goes to the actual priority of `n`.
-                enqueue = check_enqueue(&mut n);
+                // The entry goes to the actual priority of `n`.
+                enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
-            if n == a && enqueue == Enqueue::Not {
+            if n == a && enqueue.0 == Enqueue::Not {
                 return StateChange::unchanged(a);
             }
             match self
@@ -808,21 +832,10 @@ impl RunStateWord<'_> {
                 n &= !psflg::ACTIVE_SYS;
             }
             n = (n | set) & !unset;
-            let (enqueue, dirty) = if n & (ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS) == 0
-                || n & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS)
-                    == psflg::SUSPENDED
-            {
+            let (enqueue, dirty) = if n & (ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS) == 0 {
                 (Enqueue::Not, None)
-            } else if n & psflg::SYS_TASKS == 0 && n & psflg::DIRTY_WORK != 0 {
-                if n & psflg::EXITING != 0 {
-                    n &= !psflg::DIRTY_WORK;
-                    (check_enqueue(&mut n), None)
-                } else {
-                    let (enqueue, kind) = check_dirty_enqueue(&mut n, a);
-                    (enqueue, Some(kind))
-                }
             } else {
-                (check_enqueue(&mut n), None)
+                check_enqueue_in_prio_queue(&mut n, a)
             };
             match self
                 .0
@@ -2308,7 +2321,7 @@ impl Process {
 /// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element,
 /// erts_ptab_delete_element, erts_ptab_test_next_id), OTP-29.1.1.
 struct ProcessReservation<'a> {
-    _shared: arinsal_term::FrequentReadGuard<'a, ()>,
+    _shared: raw::PtabListRead<'a, Pid>,
     data: u64,
     pid: Pid,
     pix: usize,
@@ -2325,19 +2338,15 @@ pub(crate) struct ErtsPTab {
     /// `ptab->list.data.rwmtx`: test_next_id excludes concurrent inserts and removals.
     /// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table:
     /// `ERTS_RWMTX_TYPE_EXTREMELY_FREQUENT_READ`), OTP-29.1.1: inserts and removals take it
-    /// as readers, each on its own reader-group line.
-    lock: arinsal_term::FrequentReadRwLock<()>,
+    /// as readers, each on its own reader-group line. Its data is `ptab->list.data.deleted`:
+    /// erts guards the deleted list with this rwmtx alone (write lock to change it, any lock to
+    /// test `deleted.end != NULL`).
+    lock: raw::PtabListData<Pid>,
     /// `ptab->list.data.interval`: read into each new element's `started_interval` and
     /// stepped only when a later interval is needed.
     interval: AtomicU64,
     /// `ptab->r.o.pix_mask`.
     pix_mask: usize,
-    /// One shared ordered list of invocation markers and deleted elements.
-    list_deleted: parking_lot::Mutex<PtabListLog<Pid>>,
-    /// `ptab->list.data.deleted.end != NULL`: a table-list BIF owns a marker in the list.
-    /// Changed only under the write lock, so a remover holding it shared reads it without
-    /// taking the list's mutex.
-    list_active: AtomicBool,
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_proc), OTP-29.1.1.
@@ -2398,17 +2407,14 @@ pub(crate) fn erts_debug_later_op_foreach(
 // Port of erts/emulator/beam/erl_process.c (erts_init_process), OTP-29.1.1.
 pub(crate) fn erts_init_process(ncpu: i32, capacity: u32, no_schedulers: usize) {
     assert!(capacity > 0 && capacity <= PID_LIMIT);
-    // ethr_mutex_lib_late_init's reader groups (erts_thr_late_init), not the scheduler count.
-    arinsal_term::set_reader_groups(
-        crate::natives::erl_cpu_topology::topology_counts().reader_groups,
-    );
     // erts_init_proc_lock(ncpu): a non-positive count (-ENOTSUP) is "unknown".
     let ncpu = usize::try_from(ncpu).ok().filter(|&ncpu| ncpu > 0);
     process_lock::flags::erts_init_proc_lock(ncpu, no_schedulers);
     assert!(ERTS_PROC.set(ErtsPTab::init_table(capacity)).is_ok());
 }
 
-/// An element removed while a table-list BIF is scanning table chunks.
+/// An element removed while a table-list BIF is scanning table chunks: the fields
+/// `save_deleted_element` copies into its `ErtsPTabDeletedElement`.
 #[derive(Clone, Copy, Debug)]
 pub struct PtabListDeleted<T: Copy> {
     /// Table index occupied by the deleted process.
@@ -2421,235 +2427,10 @@ pub struct PtabListDeleted<T: Copy> {
     pub deleted_interval: u64,
 }
 
-#[derive(Clone, Copy)]
-enum PtabListEntry<T: Copy> {
-    Invocation { interval: u64 },
-    Deleted(PtabListDeleted<T>),
-}
-
-struct PtabListNode<T: Copy> {
-    prev: Option<usize>,
-    next: Option<usize>,
-    entry: PtabListEntry<T>,
-}
-
-/// Shared invocation and deletion list used by process and port table-list BIFs.
-// Port of erts/emulator/beam/erl_ptab.h (ErtsPTabListBifData list nodes), OTP-29.1.1.
-pub struct PtabListLog<T: Copy> {
-    nodes: Vec<Option<PtabListNode<T>>>,
-    free: Vec<usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
-    active_markers: usize,
-}
-
-impl<T: Copy> Default for PtabListLog<T> {
-    fn default() -> Self {
-        Self {
-            nodes: Vec::new(),
-            free: Vec::new(),
-            head: None,
-            tail: None,
-            active_markers: 0,
-        }
-    }
-}
-
-impl<T: Copy> PtabListLog<T> {
-    // Port of erts/emulator/beam/erl_ptab.c (ptab_list_deleted_el list append), OTP-29.1.1.
-    fn allocate(&mut self, entry: PtabListEntry<T>) -> usize {
-        let node = PtabListNode {
-            prev: self.tail,
-            next: None,
-            entry,
-        };
-        let index = self.free.pop().unwrap_or_else(|| {
-            self.nodes.push(None);
-            self.nodes.len() - 1
-        });
-        self.nodes[index] = Some(node);
-        if let Some(tail) = self.tail {
-            self.nodes[tail].as_mut().unwrap().next = Some(index);
-        } else {
-            self.head = Some(index);
-        }
-        self.tail = Some(index);
-        index
-    }
-
-    /// Append the invocation marker that brackets one table-list scan.
-    // Port of erts/emulator/beam/erl_ptab.c:746-951 (erts_ptab_list / INITIALIZING), OTP-29.1.1.
-    pub fn begin(&mut self, interval: u64) -> usize {
-        self.active_markers += 1;
-        self.allocate(PtabListEntry::Invocation { interval })
-    }
-
-    /// Whether a listing invocation still owns a marker in the shared list.
-    pub fn has_invocations(&self) -> bool {
-        self.active_markers != 0
-    }
-
-    /// Remove an invocation marker when its trapping BIF is abandoned.
-    // Port of erts/emulator/beam/erl_ptab.c:780-875 (cleanup_ptab_list_bif_data), OTP-29.1.1.
-    pub fn cancel(&mut self, marker: usize) {
-        if self.nodes.get(marker).is_some_and(Option::is_some)
-            && matches!(
-                self.nodes[marker].as_ref().unwrap().entry,
-                PtabListEntry::Invocation { .. }
-            )
-        {
-            self.unlink(marker);
-            let _ = self.prune_before_first_marker();
-        }
-    }
-
-    /// Append a deletion record when at least one invocation marker is active.
-    // Port of erts/emulator/beam/erl_ptab.c:675 (erts_ptab_delete_element), OTP-29.1.1.
-    pub fn record(&mut self, deleted: PtabListDeleted<T>) {
-        if self.has_invocations() {
-            self.allocate(PtabListEntry::Deleted(deleted));
-        }
-    }
-
-    /// Inspect at most ten deletion records per reduction and move/remove the invocation marker.
-    // Port of erts/emulator/beam/erl_ptab.c:1068-1184 (INSPECTING_DELETED), OTP-29.1.1.
-    pub fn inspect(
-        &mut self,
-        marker: usize,
-        invocation_interval: u64,
-        chunk_intervals: &[u64],
-        max_reds: u32,
-        mut append_id: impl FnMut(T),
-    ) -> (u32, bool) {
-        const DELETED_PER_RED: u32 = 10;
-        debug_assert!(matches!(
-            self.nodes[marker].as_ref().unwrap().entry,
-            PtabListEntry::Invocation { interval } if interval == invocation_interval
-        ));
-        let marker_was_head = self.head == Some(marker);
-        let mut cursor = self.nodes[marker].as_ref().and_then(|node| node.next);
-        self.detach(marker);
-        let mut free_deleted = marker_was_head
-            && cursor.is_some_and(|index| {
-                matches!(
-                    self.nodes[index].as_ref().unwrap().entry,
-                    PtabListEntry::Deleted(_)
-                )
-            });
-        let mut inspected = 0_usize;
-        let mut freed = 0_u32;
-        while let Some(index) = cursor {
-            let (entry, next) = {
-                let node = self.nodes[index].as_ref().unwrap();
-                (node.entry, node.next)
-            };
-            if (inspected as u32 / DELETED_PER_RED).saturating_add(freed) >= max_reds {
-                break;
-            }
-            cursor = next;
-            match entry {
-                PtabListEntry::Invocation { .. } => free_deleted = false,
-                PtabListEntry::Deleted(deleted) => {
-                    let chunk = deleted.index as usize / 1000;
-                    if deleted.started_interval < invocation_interval
-                        && chunk_intervals
-                            .get(chunk)
-                            .is_some_and(|interval| deleted.deleted_interval < *interval)
-                    {
-                        append_id(deleted.id);
-                    }
-                    inspected += 1;
-                    if free_deleted {
-                        self.unlink(index);
-                        freed += 1;
-                    }
-                    if inspected.is_multiple_of(DELETED_PER_RED as usize)
-                        && (inspected as u32 / DELETED_PER_RED).saturating_add(freed) >= max_reds
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-        let done = cursor.is_none();
-        if done {
-            self.free_detached(marker);
-        } else if let Some(next) = cursor {
-            self.insert_before(next, marker);
-        }
-        (inspected as u32 / DELETED_PER_RED + freed, done)
-    }
-
-    fn unlink(&mut self, index: usize) {
-        let entry = self.nodes[index].as_ref().unwrap().entry;
-        self.detach(index);
-        self.free_detached_entry(index, entry);
-    }
-
-    fn free_detached(&mut self, index: usize) {
-        let entry = self.nodes[index].as_ref().unwrap().entry;
-        self.free_detached_entry(index, entry);
-    }
-
-    fn free_detached_entry(&mut self, index: usize, entry: PtabListEntry<T>) {
-        self.nodes[index] = None;
-        if matches!(entry, PtabListEntry::Invocation { .. }) {
-            self.active_markers -= 1;
-        }
-        self.free.push(index);
-    }
-
-    fn detach(&mut self, index: usize) {
-        let node = self.nodes[index].as_ref().unwrap();
-        let prev = node.prev;
-        let next = node.next;
-        if let Some(prev) = prev {
-            self.nodes[prev].as_mut().unwrap().next = next;
-        } else {
-            self.head = next;
-        }
-        if let Some(next) = next {
-            self.nodes[next].as_mut().unwrap().prev = prev;
-        } else {
-            self.tail = prev;
-        }
-    }
-
-    fn insert_before(&mut self, next: usize, index: usize) {
-        let prev = self.nodes[next].as_ref().unwrap().prev;
-        let node = self.nodes[index].as_mut().unwrap();
-        node.prev = prev;
-        node.next = Some(next);
-        if let Some(prev) = prev {
-            self.nodes[prev].as_mut().unwrap().next = Some(index);
-        } else {
-            self.head = Some(index);
-        }
-        self.nodes[next].as_mut().unwrap().prev = Some(index);
-    }
-
-    fn prune_before_first_marker(&mut self) -> u32 {
-        let mut cursor = self.head;
-        let mut freed = 0;
-        while let Some(index) = cursor {
-            let node = self.nodes[index].as_ref().unwrap();
-            if matches!(node.entry, PtabListEntry::Invocation { .. }) {
-                break;
-            }
-            if matches!(node.entry, PtabListEntry::Deleted(_)) {
-                freed += 1;
-            }
-            cursor = node.next;
-            self.unlink(index);
-        }
-        freed
-    }
-}
-
 impl ErtsPTab {
     // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
     fn init_table(capacity: u32) -> Self {
-        let lock = arinsal_term::FrequentReadRwLock::new(());
+        let lock = raw::PtabListData::new();
         let ids = PtabIdRing::new_table(arinsal_alloc::typed::ErtsAlcType::PROC_TABLE, capacity);
         // erts_ptab_init_table fills in `erts_proc.r.o`, the one layout every pid word
         // (`erts_ptab_make_id`) and `internal_pid_index` use: install it before any pid exists.
@@ -2665,8 +2446,6 @@ impl ErtsPTab {
             ids,
             lock,
             interval: AtomicU64::new(0),
-            list_deleted: parking_lot::Mutex::new(PtabListLog::default()),
-            list_active: AtomicBool::new(false),
         }
     }
 
@@ -2916,8 +2695,8 @@ impl ErtsPTab {
         track_deletions: bool,
         reserve_ids: impl FnOnce(usize),
         mut append_pid: impl FnMut(Pid),
-    ) -> (PtabListSnapshot, u64, usize) {
-        let _exclusive = self.lock.write();
+    ) -> (PtabListSnapshot, u64) {
+        let mut exclusive = self.lock.write();
         let count = self.ids.count();
         let interval = if track_deletions {
             self.interval.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
@@ -2925,11 +2704,7 @@ impl ErtsPTab {
             self.interval.load(Ordering::Acquire)
         };
         let marker = if track_deletions {
-            let mut log = self.list_deleted.lock();
-            let marker = log.begin(interval);
-            self.list_active
-                .store(log.has_invocations(), Ordering::Release);
-            Some(marker)
+            Some(exclusive.insert_bif_invocation(interval))
         } else {
             None
         };
@@ -2946,7 +2721,6 @@ impl ErtsPTab {
                 invocation_interval: interval,
             },
             interval,
-            count,
         )
     }
 
@@ -2970,35 +2744,24 @@ impl ErtsPTab {
 
     fn inspect_ptab_list_deleted(
         &self,
-        marker: usize,
-        invocation_interval: u64,
+        marker: &mut Option<raw::PtabBifInvocation<Pid>>,
         chunk_intervals: &[u64],
         max_reds: u32,
         append_pid: impl FnMut(Pid),
-    ) -> (u32, bool) {
-        let _exclusive = self.lock.write();
-        let mut log = self.list_deleted.lock();
-        let result = log.inspect(
+    ) -> u32 {
+        self.lock.inspect_deleted(
             marker,
-            invocation_interval,
             chunk_intervals,
+            crate::natives::erl_ptab::CHUNK_SIZE,
             max_reds,
             append_pid,
-        );
-        self.list_active
-            .store(log.has_invocations(), Ordering::Release);
-        result
+        )
     }
 
     /// Drops the marker of an abandoned listing.
-    // Port of erts/emulator/beam/erl_ptab.c:780-875 (cleanup_ptab_list_bif_data), OTP-29.1.1:
-    // the write lock is held while the list changes.
-    fn cancel_ptab_list(&self, marker: usize) {
-        let _exclusive = self.lock.write();
-        let mut log = self.list_deleted.lock();
-        log.cancel(marker);
-        self.list_active
-            .store(log.has_invocations(), Ordering::Release);
+    // Port of erts/emulator/beam/erl_ptab.c:780-875 (cleanup_ptab_list_bif_data), OTP-29.1.1.
+    fn cancel_ptab_list(&self, marker: raw::PtabBifInvocation<Pid>) {
+        self.lock.cleanup_bif_invocation(marker);
     }
 
     fn load_slot(&self, pix: u32) -> Option<ProcRef> {
@@ -3058,23 +2821,25 @@ impl ErtsPTab {
     fn remove(&self, pid: Pid) {
         // Port of erts/emulator/beam/erl_ptab.c:675 (erts_ptab_delete_element), OTP-29.1.1.
         let shared = self.lock.read();
-        let log_active = self.list_active.load(Ordering::Acquire);
-        if log_active {
+        // `maybe_save = ptab->list.data.deleted.end != NULL`.
+        if shared.has_deleted_end() {
             drop(shared);
-            let _exclusive = self.lock.write();
-            self.remove_locked(pid, true);
+            let mut exclusive = self.lock.write();
+            // The list may have emptied between the two locks: erts re-tests `deleted.end`.
+            let save = exclusive.has_deleted_end();
+            self.remove_locked(pid, save.then_some(&mut exclusive));
         } else {
-            self.remove_locked(pid, false);
+            self.remove_locked(pid, None);
         }
     }
 
-    fn remove_locked(&self, pid: Pid, log_active: bool) {
+    fn remove_locked(&self, pid: Pid, log: Option<&mut raw::PtabListWrite<'_, Pid>>) {
         let pix = self.index(pid);
-        let removed = log_active.then(|| self.load_slot(pix)).flatten();
+        let removed = log.as_ref().and_then(|_| self.load_slot(pix));
         // `erts_atomic_set_relb(&ptab->r.o.tab[pix], ERTS_AINT_NULL)`: a plain release store.
         self.ids
             .process_slot_store(pix, std::ptr::null_mut(), Ordering::Release);
-        if let Some(process) = removed {
+        if let (Some(process), Some(log)) = (removed, log) {
             // save_deleted_element: the deletion is stamped with the current interval
             // (erts_current_interval_nob); only the list BIF steps it, never a delete.
             let entry = PtabListDeleted {
@@ -3083,7 +2848,7 @@ impl ErtsPTab {
                 started_interval: process.started_interval(),
                 deleted_interval: self.interval.load(Ordering::Acquire),
             };
-            self.list_deleted.lock().record(entry);
+            log.save_deleted_element(entry);
         }
         self.ids.release(pid.data());
         // The process table has no `release_element` (erl_process.c:765 erts_ptab_init_table
@@ -3888,11 +3653,14 @@ fn schdlr_sspnd_resume_procs(mut resume: ErtsSchdlrSspndResume) {
     }
 }
 
+/// Resume the process a scheduler suspend change waited for: `erts_pid2proc_opt(NULL, 0,
+/// pid, ERTS_PROC_LOCK_STATUS, ...)`, which gives no process once it is exiting, then
+/// `resume_process` under that STATUS lock.
 // Port of erts/emulator/beam/erl_process.c:7483 (schdlr_sspnd_resume_proc), OTP-29.1.1.
 fn schdlr_sspnd_resume_proc(pid: Pid) {
-    if let Some(process) = erts_proc().lookup(pid) {
-        resume_process(&process);
-    }
+    let _ = process_lock::erts_pid2proc_status(pid, |process, status| {
+        process.erts_resume_locked(status);
+    });
 }
 
 /// `erts_resume(p, 0)`: release one suspend of `process` (`--p->rcount` under its lock)
@@ -4933,7 +4701,7 @@ impl ProcRef {
         }
         drop(status);
         let queued = change.enqueue.is_some();
-        self.add2runq(change.enqueue, change.enq_prio());
+        self.add2runq(&change);
         queued
     }
 }
@@ -5723,8 +5491,7 @@ impl ProcRef {
         if !runnable_procs {
             status = None;
         }
-        let enq_prio = psflg::act_prio(change.after) as usize;
-        self.add2runq(change.enqueue, enq_prio);
+        self.add2runq(&change);
         drop(status);
         SysEnqueued {
             state: change.after,
@@ -5794,7 +5561,7 @@ impl ProcRef {
         *rcount -= 1;
         if *rcount == 0 {
             let change = self.change_proc_schedule_state(psflg::SUSPENDED, 0, true);
-            self.add2runq(change.enqueue, change.enq_prio());
+            self.add2runq(&change);
         }
     }
 
@@ -5803,11 +5570,21 @@ impl ProcRef {
     /// (`enqueue_process`), then `smp_notify_inc_runq` wakes its scheduler if it sleeps.
     // Port of erts/emulator/beam/erl_process.c:6868 (add2runq), OTP-29.1.1.
     #[inline]
-    fn add2runq(&self, enqueue: Option<Enqueue>, prio: usize) {
-        let Some(kind) = enqueue else {
+    fn add2runq(&self, change: &StateChange) {
+        let Some(kind) = change.enqueue else {
             return;
         };
-        let rq = self.select_enqueue_run_queue(prio, false);
+        let prio = change.enq_prio();
+        // select_enqueue_run_queue: a dirty entry needs its priority-queue bit in xstate.
+        let rq = match change.dirty {
+            Some(dirty) => {
+                if !self.fin_dirty_enq_s_change(kind == Enqueue::Real, prio, dirty) {
+                    return;
+                }
+                dirty_run_queue(dirty)
+            }
+            None => self.select_enqueue_run_queue(prio, false),
+        };
         // `enqueue > 0` the process itself, else `make_proxy_proc(NULL, proc, prio)`.
         let process = self.ptr();
         let sched_p = if kind == Enqueue::Proxy {
@@ -5815,6 +5592,10 @@ impl ProcRef {
         } else {
             process
         };
+        if change.dirty.is_some() {
+            // A dirty run queue entry holds a reference of its own.
+            std::mem::forget(process.inc_refc());
+        }
         rq.enqueue_process(prio, sched_p);
         rq.erts_notify_inc_runq();
     }
@@ -6039,7 +5820,6 @@ pub struct ErtsSchedulerData {
     pub virtual_reds: Cell<u32>,
     /// `cpu_id`: the CPU binding erts_sched_check_cpu_bind applied (`Some(None)` unbound),
     /// `None` before the first check.
-    #[cfg(target_os = "linux")]
     cpu_id: Cell<Option<Option<usize>>>,
     /// `esdp->aux_work_data`: scheduler-owned auxiliary work.
     pub aux_work_data: ErtsAuxWorkData,
@@ -8321,7 +8101,8 @@ pub struct Scheduler {
 /// A table-list invocation that reconciles removals between 1000-slot scan chunks.
 pub(crate) struct PtabListSnapshot {
     table: &'static ErtsPTab,
-    marker: Option<usize>,
+    /// `ptlbdp->bif_invocation`: only when the table has more than one chunk.
+    marker: Option<raw::PtabBifInvocation<Pid>>,
     invocation_interval: u64,
 }
 
@@ -8334,33 +8115,26 @@ impl PtabListSnapshot {
     }
 
     /// Inspect the shared deletion list and advance this invocation marker.
-    // Port of erts/emulator/beam/erl_ptab.c:1070 (ptab_list_bif_engine), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_ptab.c:1046 (ptab_list_bif_engine), OTP-29.1.1.
     pub fn inspect_deleted_with(
         &mut self,
         chunk_intervals: &[u64],
         max_reds: u32,
         append_pid: impl FnMut(Pid),
     ) -> (u32, bool) {
-        let Some(marker) = self.marker else {
-            return (0, true);
-        };
-        let result = self.table.inspect_ptab_list_deleted(
-            marker,
-            self.invocation_interval,
+        let reds = self.table.inspect_ptab_list_deleted(
+            &mut self.marker,
             chunk_intervals,
             max_reds,
             append_pid,
         );
-        if result.1 {
-            self.marker = None;
-        }
-        result
+        (reds, self.marker.is_none())
     }
 }
 
 impl Drop for PtabListSnapshot {
     fn drop(&mut self) {
-        if let Some(marker) = self.marker {
+        if let Some(marker) = self.marker.take() {
             self.table.cancel_ptab_list(marker);
         }
     }
@@ -10656,7 +10430,9 @@ fn suspend_scheduler(
     if crate::natives::misc::profile_scheduler_enabled() {
         crate::natives::misc::profile_scheduler_event(id as u32 + 1, false);
     }
-    own_rq.empty_runq();
+    // The run queue keeps ERTS_RUNQ_FLG_NONEMPTY while suspended, so it stays out of
+    // `no_empty_run_queues`: try_steal_task and the run queue supervisor compare that count
+    // with the run queues in use.
     let mut curr_online = true;
     let mut flgs = scheduler_suspend_check(esdp, &mut curr_online, true);
     // Port of erts/emulator/beam/erl_process.c:7795-8108 (suspend_scheduler: `int
@@ -10745,7 +10521,7 @@ fn suspend_scheduler(
         erts_sched_wall_time_change(esdp, true);
     }
     // Port of erts/emulator/beam/erl_process.c:8110-8118 (suspend_scheduler: lock run queue,
-    // non_empty_runq to balance the empty_runq on suspend, re-enqueue stuck bound processes,
+    // non_empty_runq, re-enqueue stuck bound processes,
     // then erts_sched_check_cpu_bind_post_suspend), OTP-29.1.1.
     rq.lock();
     own_rq.non_empty_runq();
@@ -10959,7 +10735,6 @@ pub(super) fn worker_loop(esdp: &'static ErtsSchedulerData) {
         &esdp.alloc_data,
     )
     .expect("scheduler owns its allocator instance");
-    arinsal_term::set_reader_group(id);
     arinsal_alloc::mseg::erts_mseg_late_init();
     // Port of erts/emulator/beam/erl_process.c:8782 (sched_thread_func), OTP-29.1.1.
     esdp.aux_work_data
@@ -11044,7 +10819,6 @@ fn build_normal_scheduler_data(
         dirty_nif_halt_info: AtomicU32::new(0),
         run_queue: runq(id),
         registers: crate::process::SchedulerData::default(),
-        #[cfg(target_os = "linux")]
         cpu_id: Cell::new(None),
     }
 }
@@ -11533,7 +11307,6 @@ fn build_dirty_scheduler_data(
         dirty_nif_halt_info: AtomicU32::new(0),
         run_queue: dirty_run_queue(kind),
         registers: crate::process::schedule::dirty_scheduler_data(),
-        #[cfg(target_os = "linux")]
         cpu_id: Cell::new(None),
     }
 }
@@ -11789,7 +11562,7 @@ impl CP<'_> {
         );
         setup(self);
         erts_proc_unlock(lock, minor);
-        p.add2runq(change.enqueue, change.enq_prio());
+        p.add2runq(&change);
     }
 }
 

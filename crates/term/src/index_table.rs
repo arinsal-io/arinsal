@@ -21,7 +21,7 @@ pub use arinsal_alloc::hash::{Hash, HashBucket, HashEntry, HashFunctions, HashVa
 use arinsal_alloc::hash::{alloc_zeroed, entry_ref, free_words};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 
-use crate::rwmutex::{FrequentReadGuard, FrequentReadRwLock, FrequentWriteGuard};
+use crate::raw::rwmtx_data::{RwMtxData, RwMtxReadGuard, RwMtxWriteGuard};
 
 mod raw;
 
@@ -147,7 +147,7 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     }
 }
 
-impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, FrequentReadRwLock<Hash>> {
+impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, RwMtxData<Hash>> {
     /// Port of index.c:52 (erts_index_init). `size` is the expected number of entries.
     pub(crate) fn new_locked(
         ty: ErtsAlcType,
@@ -161,8 +161,16 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, FrequentReadRwLock<Hash>
             name,
             limit,
             fun,
-            FrequentReadRwLock::new(Hash::init(ty, name, 3 * size / 4)),
+            RwMtxData::new(Hash::init(ty, name, 3 * size / 4)),
         )
+    }
+
+    /// `index_put_entry` before the table is shared: `init_atom_table` puts the predefined atoms
+    /// without `atom_write_lock`.
+    // Port of erts/emulator/beam/atom.c (init_atom_table), OTP-29.1.1.
+    pub(crate) fn put_entry_unshared(&mut self, tmpl: &F::Template<'_>) -> &F::Entry {
+        let addr = self.htable.get_mut().put(&self.fun, tmpl);
+        self.publish_entry(addr)
     }
 
     /// `atom_read_lock`.
@@ -319,8 +327,8 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
 
 /// Holder of the read side of the table lock.
 pub(crate) struct IndexReadGuard<'a, F: HashFunctions> {
-    table: &'a IndexTable<F, FrequentReadRwLock<Hash>>,
-    hash: FrequentReadGuard<'a, Hash>,
+    table: &'a IndexTable<F, RwMtxData<Hash>>,
+    hash: RwMtxReadGuard<'a, Hash>,
 }
 
 impl<F: HashFunctions<Entry: IndexEntry>> IndexReadGuard<'_, F> {
@@ -341,8 +349,8 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexReadGuard<'_, F> {
 
 /// Holder of the write side of the table lock.
 pub(crate) struct IndexWriteGuard<'a, F: HashFunctions> {
-    table: &'a IndexTable<F, FrequentReadRwLock<Hash>>,
-    hash: FrequentWriteGuard<'a, Hash>,
+    table: &'a IndexTable<F, RwMtxData<Hash>>,
+    hash: RwMtxWriteGuard<'a, Hash>,
 }
 
 impl<F: HashFunctions<Entry: IndexEntry>> IndexWriteGuard<'_, F> {

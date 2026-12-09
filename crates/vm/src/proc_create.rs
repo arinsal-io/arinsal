@@ -83,6 +83,22 @@ impl Process {
     }
 }
 
+/// `erts_current_reductions(c_p, p)`: the reductions `c_p` used in its running slice that the
+/// context switch has not folded into `p->reds` yet. Zero unless `p` is `c_p` executing
+/// (`ERTS_PSFLG_RUNNING`): outside that, `REDS_IN` (`def_arg_reg[5]`) may hold a saved sixth
+/// argument register.
+// Port of erts/emulator/beam/beam_common.c:2394 (erts_current_reductions; BEAMASM, so no
+// saved-calls branch), OTP-29.1.1.
+pub(crate) fn erts_current_reductions(c_p: &Process, p: &Process) -> i64 {
+    if !std::ptr::eq(c_p, p)
+        || c_p.proc_state().load(std::sync::atomic::Ordering::Relaxed) & crate::psflg::RUNNING == 0
+    {
+        return 0;
+    }
+    let reds_left = i64::from(c_p.heap.abi.fcalls);
+    i64::from(c_p.reds_in()) - reds_left - i64::from(p.sched_virtual_reds())
+}
+
 /// `p->arg_reg[0..p->arity]`, mutably, of the process whose `c_p` prefix is `abi`.
 #[inline]
 pub(crate) fn arg_reg_mut(abi: &mut arinsal_term::NativeAbi) -> &mut [Term] {

@@ -8,6 +8,7 @@
 // the task. The queue that pops a task frees it with a thread-progress later op, so a thread
 // that read the pointer from a handle under a thread-progress delay may still dereference it.
 
+use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_drv::erl_io_queue::{
     IolistToBuf, SysIOVec, erts_iolist_size, erts_iolist_to_buf_raw, erts_ioq_iodata_to_vec,
@@ -18,10 +19,11 @@ use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::alloc::Layout;
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
+use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-use super::{STATE_SCHEDULED, SigCallback, SigOp};
+use super::{PortTaskInQueue, STATE_SCHEDULED, SigCallback, SigOp};
 use crate::drv::{ERL_SMALL_IO_BIN_LIMIT, ErlDrvBinary, ErlIOVec, Port, SMALL_WRITE_VEC, binary};
 use crate::port::drv_sig::ProcSigData;
 
@@ -994,6 +996,55 @@ impl super::PortSched {
         );
         // SAFETY: the threads that take `sched.mtx` to change the list are blocked, so the
         // list is not written while it is read.
-        f(unsafe { &(*self.mtx.data_ptr()).suspended })
+        f(unsafe { &(*self.mtx.queues.get()).suspended })
+    }
+}
+
+/// `ErtsPortTaskSched.mtx` with the fields it guards (`taskq.in`, `taskq.local.busy.nosuspend`
+/// and `prt->suspended`).
+// Port of erts/emulator/beam/erl_port_task.h (ErtsPortTaskSched: `erts_mtx_t mtx`,
+// erts_port_task_sched_lock/unlock), OTP-29.1.1.
+#[derive(Default)]
+pub(super) struct PortSchedMtx {
+    mtx: ErtsMtx,
+    queues: UnsafeCell<PortTaskInQueue>,
+}
+
+// SAFETY: `queues` is reached only through `PortSchedGuard`, which holds `mtx`.
+unsafe impl Sync for PortSchedMtx where PortTaskInQueue: Send {}
+
+/// An acquisition of `sched.mtx`; dropping it is `erts_port_task_sched_unlock`.
+#[must_use]
+pub(crate) struct PortSchedGuard<'a> {
+    queues: &'a UnsafeCell<PortTaskInQueue>,
+    _guard: EthrMutexGuard<'a>,
+}
+
+impl PortSchedMtx {
+    /// `erts_port_task_sched_lock`.
+    pub(super) fn lock(&self) -> PortSchedGuard<'_> {
+        // SAFETY: the mutex is a field of a `Port`, which lives in an `Arc` and is never moved
+        // once shared; it is not locked before the port is shared.
+        let mtx = unsafe { Pin::new_unchecked(&self.mtx) };
+        PortSchedGuard {
+            _guard: mtx.lock(),
+            queues: &self.queues,
+        }
+    }
+}
+
+impl std::ops::Deref for PortSchedGuard<'_> {
+    type Target = PortTaskInQueue;
+
+    fn deref(&self) -> &PortTaskInQueue {
+        // SAFETY: `_guard` holds `sched.mtx`, the only way to reach `queues`.
+        unsafe { &*self.queues.get() }
+    }
+}
+
+impl std::ops::DerefMut for PortSchedGuard<'_> {
+    fn deref_mut(&mut self) -> &mut PortTaskInQueue {
+        // SAFETY: as for `deref`; `&mut self` makes this the only reference.
+        unsafe { &mut *self.queues.get() }
     }
 }

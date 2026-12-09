@@ -23,7 +23,8 @@ pub const FREASON: i32 = offset_of!(ProcessHeader, exc.freason) as i32;
 pub const FVALUE: i32 = offset_of!(ProcessHeader, exc.fvalue) as i32;
 /// `offsetof(Process, ftrace)`.
 pub const FTRACE: i32 = offset_of!(ProcessHeader, ftrace) as i32;
-/// `offsetof(Process, frame_pointer)` (`ERLANG_FRAME_POINTERS`).
+/// `offsetof(Process, frame_pointer)` (`ERLANG_FRAME_POINTERS`: the x86-64 JIT on Linux).
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub const FRAME_POINTER: i32 = offset_of!(ProcessHeader, frame_pointer) as i32;
 /// `offsetof(Process, i)`.
 pub const I: i32 = offset_of!(ProcessHeader, i) as i32;
@@ -61,8 +62,9 @@ const _: () = assert!(
         && MBUF_SZ as usize == arinsal_term::ProcessHeap::MBUF_SZ_OFFSET
 );
 
-/// erts 29.1.1 x86_64 `struct process` offsets of every field native code addresses
-/// (`erl +JDdump true` `[r13+N]`, gdb `ptype /o`).
+/// erts 29.1.1 x86_64 Linux `struct process` offsets of every field native code addresses
+/// (`erl +JDdump true` `[r13+N]`, gdb `ptype /o`). Without `ERLANG_FRAME_POINTERS` there
+/// is no `frame_pointer` and every later field is [`erts_host_offset`] one word lower.
 pub const ERTS_X86_64_PROCESS_OFFSETS: &[(&str, i32)] = &[
     ("common.id", 0),
     ("htop", 80),
@@ -89,6 +91,16 @@ pub const ERTS_X86_64_PROCESS_OFFSETS: &[(&str, i32)] = &[
     ("state", 624),
 ];
 
+/// The host erts offset of a field at x86-64 Linux offset `x86_64_linux` (after
+/// `frame_pointer` at 96, one word lower without `ERLANG_FRAME_POINTERS`).
+pub const fn erts_host_offset(x86_64_linux: i32) -> i32 {
+    if x86_64_linux > 96 {
+        x86_64_linux - arinsal_term::NO_FRAME_POINTER_SHIFT as i32
+    } else {
+        x86_64_linux
+    }
+}
+
 #[cfg(test)]
 mod erts_layout {
     use super::*;
@@ -98,6 +110,7 @@ mod erts_layout {
             "common.id" => SELF_PID,
             "htop" => HTOP,
             "stop" => STOP,
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             "frame_pointer" => FRAME_POINTER,
             "freason" => FREASON,
             "fvalue" => FVALUE,
@@ -122,11 +135,15 @@ mod erts_layout {
         })
     }
 
-    /// `ProcessHeader` / `process::` offsets versus erts 29.1.1 x86_64.
+    /// `ProcessHeader` / `process::` offsets versus erts 29.1.1 on this host.
     #[test]
     fn process_header_matches_erts_x86_64() {
         let mut mismatches = Vec::new();
         for &(name, erts) in ERTS_X86_64_PROCESS_OFFSETS {
+            if name == "frame_pointer" && !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+                continue;
+            }
+            let erts = erts_host_offset(erts);
             match prefix_offset(name) {
                 None => mismatches.push((name, erts, None)),
                 Some(ours) if ours != erts => mismatches.push((name, erts, Some(ours))),

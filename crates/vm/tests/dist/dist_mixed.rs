@@ -407,6 +407,41 @@ fn dist_mixed_arinsal_fragmented_alias_send() {
     arinsal_eval_with_dist_buffer(&cookie, &host, &expression, Some("1"));
 }
 
+/// A process that exits with a message from another node to its alias still in its signal
+/// queue drops it with its `ErtsDistExternal`, whole or fragmented (erl_proc_sig_queue.c,
+/// erts_proc_sig_handle_exit and erts_proc_sig_cleanup_non_msg_signal). The owner spins until
+/// a message the other node sends after the alias message arrives, then exits.
+#[test]
+fn dist_alias_message_queued_at_exit_is_dropped_like_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Me=self(), ",
+            "One=fun(Size) -> ",
+            "T=ets:new(senyal,[public]), ",
+            "H=spawn(fun() -> receive go -> ets:insert(T,{{go}}) after 10000 -> ok end end), ",
+            "Spin=fun Spin(D) -> case ets:member(T,go) orelse erlang:monotonic_time(millisecond) > D of true -> ok; false -> Spin(D) end end, ",
+            "{{P,M}}=spawn_monitor(fun() -> A=alias(), Me ! {{alias,self(),A}}, Spin(erlang:monotonic_time(millisecond)+5000), exit(adeu) end), ",
+            "A=receive {{alias,P,A0}} -> A0 after 5000 -> exit(no_alias) end, ",
+            "Big=binary:copy(<<\"hola\">>,Size), ",
+            "ok=erpc:cast(N,fun() -> A ! {{hola,Big}}, H ! go end), ",
+            "R=receive {{'DOWN',M,process,P,Reason}} -> Reason after 5000 -> timeout end, ",
+            "true=ets:delete(T), R end, ",
+            "[adeu]=lists:usort([One(S) || S <- lists:duplicate(100,1) ++ lists:duplicate(50,100000)]), ",
+            "io:format(\"DIST_MIXED_OK alias_at_exit~n\")"
+        ),
+        n = n
+    );
+    let otp_output = otp_eval(&cookie, &expression);
+    assert!(
+        otp_output.contains("DIST_MIXED_OK alias_at_exit"),
+        "{otp_output}"
+    );
+    arinsal_eval(&cookie, &host, &expression);
+}
+
 #[test]
 fn dist_fragment_sequences_interleave_and_cleanup_matches_otp() {
     let _serial = serial_test();
@@ -1439,6 +1474,55 @@ fn dist_mixed_spawn_request_message_and_down_order_match_otp() {
         emon_run(true, false, expression, "DIST_SENDER_ORDER"),
         expected
     );
+}
+
+fn huge_arglist_dir() -> arinsal_difftest::ScratchDir {
+    let dir = arinsal_difftest::ScratchDir::new("arinsal_huge_arglist");
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/huge_arglist.erl");
+    let status = Command::new("erlc")
+        .arg("-o")
+        .arg(&dir)
+        .arg(&source)
+        .status_polled()
+        .expect("run erlc");
+    assert!(status.success(), "erlc huge_arglist.erl failed");
+    dir
+}
+
+/// process_SUITE spawn_huge_arglist across a connection: each spawn BIF (spawn_request,
+/// spawn_monitor, spawn_opt, spawn_link, spawn) starts a child with a 255-element, about 10 MB
+/// argument list on the other node, and the child exits with that list. The spawn request
+/// carries the argument list as its payload (dist.c dsig_send_spawn_request), which the sender
+/// encodes from its own heap in slices across `erts_internal:spawn_request_yield/3`; the
+/// request and the exit reasons coming back (`DOP_PAYLOAD_MONITOR_P_EXIT`, `DOP_PAYLOAD_EXIT`)
+/// cross the connection in fragments. A remote spawn of a three million element list returns
+/// a pid. Arinsal is the sending client and the receiving server. Expectation taken from `erl`
+/// 29.1.1 node pairs.
+#[test]
+fn dist_mixed_spawn_huge_arglist_matches_otp() {
+    let _serial = serial_test();
+    let dir = huge_arglist_dir();
+    let dir = dir.to_str().expect("UTF-8 temp path");
+    let expression = format!(
+        r#"
+        Dir = "{dir}",
+        true = code:add_patha(Dir),
+        true = rpc:call(N, code, add_patha, [Dir]),
+        {{module, huge_arglist}} = rpc:call(N, code, ensure_loaded, [huge_arglist]),
+        Result = huge_arglist:run(N),
+        io:format("HUGE_ARGLIST ~p~nDIST_MIXED_OK~n", [Result])
+    "#
+    );
+    let marker = "HUGE_ARGLIST";
+    let expected = emon_run(false, false, &expression, marker);
+    assert_eq!(
+        expected,
+        "HUGE_ARGLIST [{spawn_request,true}, {spawn_monitor,true}, {spawn_opt,true}, \
+         {spawn_link,true}, {spawn,true}, {length,true}]"
+    );
+    assert_eq!(emon_run(true, false, &expression, marker), expected);
+    assert_eq!(emon_run(false, true, &expression, marker), expected);
 }
 
 /// A boxed reply tag survives GC while the prepared reply waits in the message queue.

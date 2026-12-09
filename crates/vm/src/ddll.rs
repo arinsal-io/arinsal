@@ -1056,7 +1056,13 @@ pub(crate) fn format_error(p: &mut crate::CP<'_>, code: Term) -> Term {
             } else {
                 return prep_badarg(p);
             };
-            Cow::Owned(crate::drv::ddll_error(errint))
+            // erts takes `lock_drv_list` around `erts_ddll_error`.
+            let list = driver_list_write();
+            Cow::Owned(
+                crate::drv::ddll_error(&list, errint)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
         }
     };
     text_term(p, &message)

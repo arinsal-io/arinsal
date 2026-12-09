@@ -949,27 +949,16 @@ fn process_info_aux(
             *info_reds = info_reds.saturating_add((p.heap().abi.sig_qs.mq_len / 4) as i32);
             info_uint(factory, p, *reserve, size)
         }
+        // Port of erts/emulator/beam/erl_bif_info.c:2114 (ERTS_PI_IX_REDUCTIONS), OTP-29.1.1:
+        // `rp->reds + erts_current_reductions(c_p, rp)`.
         17 => {
-            // Port of erts/emulator/beam/beam_common.c:2394 (`erts_current_reductions`)
-            // and erl_bif_info.c:2115, OTP-29.1.1: the caller itself adds `REDS_IN - FCALLS`
-            // of the running slice, which the context switch has not folded into `reds` yet.
             let rp = src.read(p.process());
-            let inflight = if matches!(src, InfoSource::Caller | InfoSource::CallerForOther) {
-                // `- virtual_reds`: what ERTS_VBUMP_REDS took is not the process's own work.
-                u64::try_from(
-                    rp.reds_in()
-                        .saturating_sub(rp.heap.abi.fcalls)
-                        .saturating_sub(i32::try_from(rp.sched_virtual_reds()).unwrap_or(i32::MAX)),
-                )
-                .unwrap_or(0)
-            } else {
-                0
-            };
+            let current = crate::proc_create::erts_current_reductions(p.process(), rp);
             Term::small(
                 rp.heap
                     .abi
                     .reds
-                    .saturating_add(inflight)
+                    .wrapping_add_signed(current)
                     .min(i64::MAX as u64) as i64,
             )
             .expect("a small integer")
@@ -1865,168 +1854,6 @@ pub(crate) fn term2list_dsprintf(p: &mut crate::CP<'_>, term: Term) -> Term {
         .into_iter()
         .map(|byte| Term::small(i64::from(byte)).unwrap());
     TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut())).list_from_iter(bytes)
-}
-
-/// Latin-1 integer list to bytes; `None` when longer than `max` or not a proper list.
-fn intlist_to_buf(term: Term, max: usize) -> Option<Vec<u8>> {
-    // Port of erts/emulator/beam/bif.c:4525 (list_to_pid_1), OTP-29.1.1:
-    // erts allocates its fixed 65-byte temporary buffer before walking the list.
-    let mut buf = Vec::with_capacity(max + 1);
-    let mut current = term;
-    while current.classify() == TermKind::List {
-        if buf.len() >= max {
-            return None;
-        }
-        // SAFETY: The charlist remains on the caller's heap for this BIF.
-        let (head, tail) = unsafe { current.cons_ref()? };
-        let byte = head.as_small().filter(|&n| (0..=255).contains(&n))? as u8;
-        buf.push(byte);
-        current = tail;
-    }
-    (current == Term::NIL).then_some(buf)
-}
-
-fn parse_uint(bytes: &[u8], i: &mut usize) -> Option<u64> {
-    if *i >= bytes.len() || !bytes[*i].is_ascii_digit() {
-        return None;
-    }
-    let mut value = 0u64;
-    while *i < bytes.len() && bytes[*i].is_ascii_digit() {
-        // erts parses into Uint, so decimal overflow wraps at the machine-word width.
-        value = value
-            .wrapping_mul(10)
-            .wrapping_add(u64::from(bytes[*i] - b'0'));
-        *i += 1;
-    }
-    Some(value)
-}
-
-// Port of erts/emulator/beam/bif.c:4525 (list_to_pid_1), OTP-29.1.1.
-pub(crate) fn list_to_pid(p: &mut crate::CP<'_>, chars: Term) -> Term {
-    let Some(buf) = intlist_to_buf(chars, 64) else {
-        return badarg(p);
-    };
-    let mut i = 0;
-    if buf.get(i) != Some(&b'<') {
-        return badarg(p);
-    }
-    i += 1;
-    let Some(a) = parse_uint(&buf, &mut i) else {
-        return badarg(p);
-    };
-    if buf.get(i) != Some(&b'.') {
-        return badarg(p);
-    }
-    i += 1;
-    let Some(b) = parse_uint(&buf, &mut i) else {
-        return badarg(p);
-    };
-    if buf.get(i) != Some(&b'.') {
-        return badarg(p);
-    }
-    i += 1;
-    let Some(c) = parse_uint(&buf, &mut i) else {
-        return badarg(p);
-    };
-    if buf.get(i) != Some(&b'>') || i + 1 != buf.len() {
-        return badarg(p);
-    }
-    // Channel 0 is this node. Other channels need a connected dist entry.
-    if a != 0 {
-        return badarg(p);
-    }
-    if b >= (1 << 28) || c > u32::MAX as u64 {
-        return badarg(p);
-    }
-    Term::pid(b as u32, c as u32).unwrap_or_else(|| badarg(p))
-}
-
-// Port of erts/emulator/beam/bif.c:4608 (list_to_port_1), OTP-29.1.1.
-pub(crate) fn list_to_port(p: &mut crate::CP<'_>, chars: Term) -> Term {
-    let Some(buf) = intlist_to_buf(chars, 6 + 11 + 21 + 1) else {
-        return badarg(p);
-    };
-    if !buf.starts_with(b"#Port<") {
-        return badarg(p);
-    }
-    let mut i = 6;
-    let Some(node) = parse_uint(&buf, &mut i) else {
-        return badarg(p);
-    };
-    if buf.get(i) != Some(&b'.') {
-        return badarg(p);
-    }
-    i += 1;
-    let Some(num) = parse_uint(&buf, &mut i) else {
-        return badarg(p);
-    };
-    if buf.get(i) != Some(&b'>') || i + 1 != buf.len() {
-        return badarg(p);
-    }
-    if node != 0 {
-        return badarg(p);
-    }
-    if num >= (1_u64 << 60) {
-        return badarg(p);
-    }
-    Term::port(num).unwrap_or_else(|| badarg(p))
-}
-
-// Port of erts/emulator/beam/bif.c:4705 (list_to_ref_1), OTP-29.1.1.
-pub(crate) fn list_to_ref(p: &mut crate::CP<'_>, chars: Term) -> Term {
-    // `#Ref<` + up to 4×(10 digits + `.`) + `\0` bound from OTP.
-    let Some(buf) = intlist_to_buf(chars, 5 + 4 * 11 + 1) else {
-        return badarg(p);
-    };
-    if !buf.starts_with(b"#Ref<") {
-        return badarg(p);
-    }
-    let mut i = 5;
-    let mut ints = Vec::new();
-    loop {
-        let Some(value) = parse_uint(&buf, &mut i) else {
-            return badarg(p);
-        };
-        if value > u32::MAX as u64 {
-            return badarg(p);
-        }
-        ints.push(value as u32);
-        if buf.get(i) == Some(&b'>') {
-            break;
-        }
-        if buf.get(i) != Some(&b'.') {
-            return badarg(p);
-        }
-        i += 1;
-        if ints.len() > 3 {
-            return badarg(p);
-        }
-    }
-    if i + 1 != buf.len() || ints.len() < 2 {
-        return badarg(p);
-    }
-    let channel = ints[0];
-    if channel != 0 {
-        return badarg(p);
-    }
-    // Print order is reversed; rebuild as `[n0, n1, n2]`.
-    let mut refn = [0u32; 3];
-    let n = ints.len() - 1;
-    if n != 3 {
-        return badarg(p);
-    }
-    for (slot, value) in ints[1..].iter().rev().enumerate() {
-        refn[slot] = *value;
-    }
-    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-    // erts_magic_ref_lookup_bin: numbers of a saved magic reference give that reference.
-    let saved = ((refn[1] & (1 << 17)) != 0)
-        .then(|| arinsal_term::MagicBin::lookup_saved_numbers(refn))
-        .flatten();
-    if let Some(owner) = saved {
-        return TermBuilder::new(&mut heap).magic_ref(owner);
-    }
-    Term::local_ref(&mut heap, refn)
 }
 
 fn dictionary_lookup(selector: Term) -> Option<(Term, Term)> {

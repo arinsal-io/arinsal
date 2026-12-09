@@ -214,3 +214,30 @@ impl Batch {
         }
     }
 }
+
+/// `func(from, to, msg, bp)` for every queued system message that still carries its message:
+/// the pending queue, then the dispatcher's current batch. The caller blocks thread progress,
+/// which stops the dispatcher (a managed thread) between messages.
+// Port of erts/emulator/beam/erl_trace.c:2866 (erts_debug_foreach_sys_msg_in_q), OTP-29.1.1.
+pub(in crate::erl_trace) fn erts_debug_foreach_sys_msg_in_q(
+    queue: &'static SysMessageQueue,
+    mut func: impl FnMut(&SysMsgQ),
+) {
+    assert!(
+        arinsal_thr_progress::erts_thr_progress_is_blocking(),
+        "Not blocking thread progress"
+    );
+    // SAFETY: thread progress is blocked, so no producer holds smq_mtx inside `push` and the
+    // dispatcher is parked at a progress point outside its dispatch of an entry; both lists
+    // and their entries stay unchanged until the block ends.
+    let state = unsafe { &*queue.state.get() };
+    for first in [state.first, state.local] {
+        let mut sm = first;
+        while let Some(entry) = NonNull::new(sm) {
+            // SAFETY: as above; every linked entry is initialized.
+            let entry = unsafe { entry.as_ref() };
+            func(&entry.message);
+            sm = entry.next;
+        }
+    }
+}

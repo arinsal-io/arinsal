@@ -69,22 +69,20 @@ fn atom_from_binary(c_p: *mut ProcessHeader, reg: *mut u64, existing: bool) -> u
     let Some(encoding) = encoding(encoding_term) else {
         return bif_badarg(c_p);
     };
-    let Some(bytes) = arinsal_term::raw::BinRef::try_from(binary)
-        .ok()
-        .and_then(|binary| binary.bytes())
-    else {
-        return bif_badarg(c_p);
-    };
-    if existing {
-        return global_atoms().existing(bytes, encoding).map_or_else(
-            || bif_badarg(c_p),
-            |atom| crate::native_hooks::raw(Term::atom(atom)),
-        );
-    }
-    match global_atoms().put(bytes, encoding, false) {
-        Ok(atom) => crate::native_hooks::raw(Term::atom(atom)),
-        Err(AtomError::TooLong | AtomError::SystemLimit) => bif_system_limit(c_p),
-        Err(AtomError::BadEncoding) => bif_badarg(c_p),
+    // erts_get_aligned_binary_bytes: an unaligned binary is copied; tail bits give NULL.
+    let atom = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
+        if existing {
+            global_atoms()
+                .existing(bytes, encoding)
+                .ok_or(AtomError::BadEncoding)
+        } else {
+            global_atoms().put(bytes, encoding, false)
+        }
+    });
+    match atom {
+        Some(Ok(atom)) => crate::native_hooks::raw(Term::atom(atom)),
+        Some(Err(AtomError::TooLong | AtomError::SystemLimit)) => bif_system_limit(c_p),
+        Some(Err(AtomError::BadEncoding)) | None => bif_badarg(c_p),
     }
 }
 
@@ -92,9 +90,8 @@ fn atom_from_binary(c_p: *mut ProcessHeader, reg: *mut u64, existing: bool) -> u
 // Port of erts/emulator/beam/erl_unicode.c (unicode_bin_is_7bit_1), OTP-29.1.1.
 pub(crate) extern "C" fn bin_is_7bit_1(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [term] = crate::bif_table::bif_args::<1>(reg);
-    let is_7bit = arinsal_term::raw::BinRef::try_from(term)
-        .ok()
-        .and_then(|binary| binary.bytes())
-        .is_some_and(|bytes| bytes.iter().all(u8::is_ascii));
+    let is_7bit =
+        arinsal_term::erl_bits::with_aligned_bytes(term, |bytes| bytes.iter().all(u8::is_ascii))
+            .unwrap_or(false);
     crate::native_hooks::raw(Term::atom(if is_7bit { atoms::TRUE } else { atoms::FALSE }))
 }

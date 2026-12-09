@@ -163,7 +163,8 @@ pub(crate) extern "C" fn hibernate_3(c_p: *mut ProcessHeader, reg: *mut u64, _i:
         p.heap_mut().release_stack(words - keep);
     }
     if arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa {
-        p.heap_mut().abi.frame_pointer = p.heap().abi.stop;
+        let stop = p.heap().abi.stop;
+        p.heap_mut().abi.set_frame_pointer(stop);
     }
     p.heap_mut().abi.return_trace_frames = 0;
     p.heap_mut().abi.catches = 0;
@@ -366,12 +367,21 @@ fn monitor_process_other(
         let pid = crate::register::whereis_proc(Some(p.process()), name);
         return monitor_process(p, pid, target, target, add_oflags, tag);
     }
-    // `is_external_pid` or `{Name, Node}` of another node: the distribution.
+    // `is_external_pid` of another node: the distribution.
     if let Some(dep) = crate::dist::monitor_dist_entry(target) {
         return crate::dist::monitor_remote(p, target, add_oflags, tag, dep);
     }
-    // `{Name, Node}` of this node is a local name.
-    if let Some((name, _node)) = crate::dist::name_node_tuple(target) {
+    // `is_tuple(target)`: `{Name, Node}`. A node other than `nonode@nohost` is badarg while this
+    // node is not alive, before `erts_find_or_insert_dist_entry` can create its entry.
+    if let Some((name, node)) = crate::dist::name_node_tuple(target) {
+        if node != atoms::NONAME && !crate::dist::erts_is_this_node_alive() {
+            return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+        }
+        let dep = crate::node_tables::find_or_insert_dist_entry(node);
+        if !dep.is_this() {
+            return crate::dist::monitor_remote(p, target, add_oflags, tag, dep);
+        }
+        // This node: a local name.
         let pid = crate::register::whereis_proc(Some(p.process()), name);
         return monitor_process(p, pid, Term::atom(name), target, add_oflags, tag);
     }
@@ -2784,20 +2794,209 @@ pub(crate) extern "C" fn fun_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, _
     crate::natives::proc::term2list_dsprintf(p, fun).word()
 }
 
+/// `intlist_to_buf(list, buf, len)` followed by `buf[i] = '\0'`: the bytes of a list of bytes
+/// of at most `len` elements, with the terminator the callers store. `None` for `-1` (not a
+/// list of bytes) and `-2` (more than `len` elements).
+// Port of erts/emulator/beam/utils.c (intlist_to_buf), OTP-29.1.1.
+fn intlist_to_buf(list: Term, len: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(len + 1);
+    arinsal_term::erl_term::for_each_list_term(list, |byte| {
+        if buf.len() >= len {
+            return Err(());
+        }
+        let byte = byte
+            .as_small()
+            .filter(|n| (0..=255).contains(n))
+            .ok_or(())?;
+        buf.push(byte as u8);
+        Ok(())
+    })
+    .ok()?;
+    buf.push(0);
+    Some(buf)
+}
+
+/// The cursor of the `*cp` / `*cp++` walks of bif.c over a NUL-terminated buffer: a read past
+/// the terminator never happens because every walk stops at the first byte that does not match.
+struct CStr<'a> {
+    buf: &'a [u8],
+    at: usize,
+}
+
+impl CStr<'_> {
+    /// `*cp`.
+    fn peek(&self) -> u8 {
+        self.buf[self.at]
+    }
+
+    /// `*cp++ == expected`.
+    fn eat(&mut self, expected: u8) -> bool {
+        let found = self.buf[self.at] == expected;
+        self.at += 1;
+        found
+    }
+
+    /// `*cp >= '0' && *cp <= '9'`.
+    fn at_digit(&self) -> bool {
+        self.peek().is_ascii_digit()
+    }
+
+    /// `while (*cp >= '0' && *cp <= '9') { n = 10*n + (*cp - '0'); cp++; }` in a `Uint`, which
+    /// wraps; the caller has checked `at_digit`.
+    fn uint(&mut self) -> u64 {
+        let mut n = 0u64;
+        while self.at_digit() {
+            n = n
+                .wrapping_mul(10)
+                .wrapping_add(u64::from(self.peek() - b'0'));
+            self.at += 1;
+        }
+        n
+    }
+}
+
 /// `erlang:list_to_port/1`.
 // Port of erts/emulator/beam/bif.c (list_to_port_1), OTP-29.1.1.
 pub(crate) extern "C" fn list_to_port_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let [chars] = bif_args::<1>(reg);
-    crate::natives::proc::list_to_port(p, chars).word()
+    let [list] = bif_args::<1>(reg);
+    // `char buf[6 /* #Port< */ + 11 /* Node. */ + 21 /* Num> */ + 1 /* \0 */]`.
+    let Some(buf) = intlist_to_buf(list, 6 + 11 + 21) else {
+        return bif_badarg(c_p);
+    };
+    if !buf.starts_with(b"#Port<") {
+        return bif_badarg(c_p);
+    }
+    let mut cp = CStr { buf: &buf, at: 6 };
+    if !cp.at_digit() {
+        return bif_badarg(c_p);
+    }
+    // `Uint32 node`: the digits wrap at 32 bits.
+    let node = cp.uint() as u32;
+    if !cp.eat(b'.') || !cp.at_digit() {
+        return bif_badarg(c_p);
+    }
+    let num = cp.uint();
+    if !cp.eat(b'>') || cp.peek() != 0 {
+        return bif_badarg(c_p);
+    }
+    let Some(dep) = crate::node_tables::erts_channel_no_to_dist_entry(u64::from(node)) else {
+        return bif_badarg(c_p);
+    };
+    if dep.is_this() {
+        return match Term::port(num) {
+            Some(port) => port.word(),
+            None => bif_badarg(c_p),
+        };
+    }
+    if dep.cid() == Term::NIL {
+        return bif_badarg(c_p);
+    }
+    let creation = dep.rlock().rest.creation;
+    let node = arinsal_term::Node::new(dep.sysname, creation);
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    TermBuilder::new(&mut heap).external_port(node, num).word()
 }
 
 /// `erlang:list_to_ref/1`.
 // Port of erts/emulator/beam/bif.c (list_to_ref_1), OTP-29.1.1.
 pub(crate) extern "C" fn list_to_ref_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+    const ERTS_REF_NUMBERS: usize = 3;
+    const ERTS_PID_REF_NUMBERS: usize = 5;
+    const ERTS_MAX_REF_NUMBERS: usize = 5;
+    /// `MAX_REFERENCE`: the first reference number of an internal reference has 18 bits.
+    const MAX_REFERENCE: u32 = 1 << 18;
+    /// `ERTS_REF1_MAGIC_MARKER_BIT__` and `ERTS_REF1_PID_MARKER_BIT__` of `ref[1]`.
+    const REF1_MAGIC_MARKER_BIT: u32 = 1 << 17;
+    const REF1_PID_MARKER_BIT: u32 = 1 << 16;
+
     let p = &mut crate::CP::bif_p(c_p);
-    let [chars] = bif_args::<1>(reg);
-    crate::natives::proc::list_to_ref(p, chars).word()
+    let [list] = bif_args::<1>(reg);
+    // `char buf[5 /* #Ref< */ + (1 + ERTS_MAX_REF_NUMBERS)*(10 + 1) /* N.X.Y.Z> */ + 1]`.
+    let Some(buf) = intlist_to_buf(list, 5 + (1 + ERTS_MAX_REF_NUMBERS) * 11) else {
+        return bif_badarg(c_p);
+    };
+    if !buf.starts_with(b"#Ref<") {
+        return bif_badarg(c_p);
+    }
+    let mut cp = CStr { buf: &buf, at: 5 };
+    let mut ints = [0u64; 1 + ERTS_MAX_REF_NUMBERS];
+    let mut parsed = 0;
+    let mut last = 0;
+    for (i, slot) in ints.iter_mut().enumerate() {
+        if !cp.at_digit() {
+            return bif_badarg(c_p);
+        }
+        *slot = cp.uint();
+        parsed += 1;
+        last = i;
+        if *slot > u64::from(u32::MAX) {
+            return bif_badarg(c_p);
+        }
+        if cp.peek() == b'>' {
+            break;
+        }
+        if !cp.eat(b'.') {
+            return bif_badarg(c_p);
+        }
+    }
+    if !cp.eat(b'>') || cp.peek() != 0 || parsed < 2 {
+        return bif_badarg(c_p);
+    }
+    // `refn[n++] = ints[i]` for i = last down to 1: the printed order is reversed.
+    let mut refn = [0u32; ERTS_MAX_REF_NUMBERS];
+    let mut n = 0;
+    for i in (1..=last).rev() {
+        refn[n] = ints[i] as u32;
+        n += 1;
+    }
+    let Some(dep) = crate::node_tables::erts_channel_no_to_dist_entry(ints[0]) else {
+        return bif_badarg(c_p);
+    };
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    if dep.is_this() {
+        if refn[0] >= MAX_REFERENCE || (n != ERTS_REF_NUMBERS && n != ERTS_PID_REF_NUMBERS) {
+            return bif_badarg(c_p);
+        }
+        let numbers = [refn[0], refn[1], refn[2]];
+        if crate::unique::erts_get_ref_numbers_thr_id(numbers)
+            > crate::erl_process::erts_no_schedulers()
+        {
+            return bif_badarg(c_p);
+        }
+        let ordinary = |heap: &mut arinsal_term::ProcessHeapHandle<'_>| {
+            TermBuilder::new(heap).local_ref(numbers)
+        };
+        if numbers[1] & (REF1_MAGIC_MARKER_BIT | REF1_PID_MARKER_BIT) == 0 {
+            return ordinary(&mut heap).word();
+        }
+        // `erts_pid_ref_lookup(refn, n)`: only five numbers with the pid marker carry a pid.
+        if n == ERTS_PID_REF_NUMBERS && numbers[1] & REF1_PID_MARKER_BIT != 0 {
+            let pid = Term::from_immed_word(u64::from(refn[3]) | (u64::from(refn[4]) << 32));
+            return match pid.filter(|pid| pid.classify() == TermKind::Pid) {
+                Some(pid) => TermBuilder::new(&mut heap)
+                    .local_pid_ref(numbers, pid)
+                    .map_or_else(|_| bif_badarg(c_p), Term::word),
+                None => bif_badarg(c_p),
+            };
+        }
+        // `erts_magic_ref_lookup_bin(refn)`.
+        let saved = (numbers[1] & REF1_MAGIC_MARKER_BIT != 0)
+            .then(|| arinsal_term::MagicBin::lookup_saved_numbers(numbers))
+            .flatten();
+        return match saved {
+            Some(owner) => TermBuilder::new(&mut heap).magic_ref(owner).word(),
+            None => ordinary(&mut heap).word(),
+        };
+    }
+    if dep.cid() == Term::NIL {
+        return bif_badarg(c_p);
+    }
+    let creation = dep.rlock().rest.creation;
+    let node = arinsal_term::Node::new(dep.sysname, creation);
+    TermBuilder::new(&mut heap)
+        .external_ref(node, &refn[..n])
+        .map_or_else(|_| bif_badarg(c_p), Term::word)
 }
 
 /// `erts_internal:process_flag/3`.
@@ -2837,12 +3036,54 @@ pub(crate) extern "C" fn erts_internal_group_leader_3(
 }
 
 /// `list_to_pid/1`.
-// Port of erts/emulator/beam/bif.c:4525 (list_to_pid_1), OTP-29.1.1.
+// Port of erts/emulator/beam/bif.c (list_to_pid_1), OTP-29.1.1.
 pub(crate) extern "C" fn list_to_pid_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    let [chars] = bif_args::<1>(reg);
-    // erts `BIF_ERROR(BIF_P, BADARG)` on every parse failure.
-    crate::natives::proc::list_to_pid(p, chars).word()
+    let [list] = bif_args::<1>(reg);
+    // Max 'Uint64' has 20 decimal digits: `<X.Y.Z>` is at most 64 characters.
+    let Some(buf) = intlist_to_buf(list, 64) else {
+        return bif_badarg(c_p);
+    };
+    let mut cp = CStr { buf: &buf, at: 0 };
+    if !cp.eat(b'<') || !cp.at_digit() {
+        return bif_badarg(c_p);
+    }
+    let a = cp.uint();
+    if !cp.eat(b'.') || !cp.at_digit() {
+        return bif_badarg(c_p);
+    }
+    let b = cp.uint();
+    if !cp.eat(b'.') || !cp.at_digit() {
+        return bif_badarg(c_p);
+    }
+    let c = cp.uint();
+    if !cp.eat(b'>') || cp.peek() != 0 {
+        return bif_badarg(c_p);
+    }
+    // <a.b.c>: a = node, b = process number, c = serial.
+    let Some(dep) = crate::node_tables::erts_channel_no_to_dist_entry(a) else {
+        return bif_badarg(c_p);
+    };
+    if dep.is_this() {
+        // `c > ERTS_MAX_INTERNAL_PID_SERIAL || b > ERTS_MAX_INTERNAL_PID_NUMBER`.
+        return match (u32::try_from(b), u32::try_from(c)) {
+            (Ok(number), Ok(serial)) => match Term::pid(number, serial) {
+                Some(pid) => pid.word(),
+                None => bif_badarg(c_p),
+            },
+            _ => bif_badarg(c_p),
+        };
+    }
+    if dep.cid() == Term::NIL {
+        return bif_badarg(c_p);
+    }
+    let creation = dep.rlock().rest.creation;
+    let node = arinsal_term::Node::new(dep.sysname, creation);
+    let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
+    // `etp->data.pid.num = b; etp->data.pid.ser = c`: 32-bit fields.
+    TermBuilder::new(&mut heap)
+        .external_pid(node, b as u32, c as u32)
+        .word()
 }
 
 /// `erts_internal:garbage_collect/1`.
@@ -3432,5 +3673,62 @@ mod process_bif_table_tests {
         let actual = to_owned(table_ok(p, list_to_pid_1, &[local])).unwrap();
         let expected = reference.call("erlang", "list_to_pid", &[OwnedTerm::charlist("<0.0.0>")]);
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+    }
+
+    /// `list_to_port/1` and `list_to_ref/1` accept and reject the same strings as erts.
+    #[test]
+    fn list_to_port_and_ref_accept_set_matches_erts() {
+        let Ok(reference) = RefErl::start() else {
+            eprintln!("erl unavailable; skipping list_to_port/list_to_ref differential");
+            return;
+        };
+        let mut process = crate::boot::test_empty_process();
+        let p = &mut process.c_p();
+        let cases: &[(&str, &[u8])] = &[
+            ("list_to_port", b"#Port<0.0>"),
+            ("list_to_port", b"#Port<0.12345>"),
+            ("list_to_port", b"#Port<1.0>"),
+            ("list_to_port", b"#Port<4294967296.0>"),
+            ("list_to_port", b"#Port<0.0"),
+            ("list_to_port", b"#Port<0.123456789012345678901>"),
+            ("list_to_ref", b"#Ref<0.1.2.3>"),
+            ("list_to_ref", b"#Ref<0.1.2>"),
+            ("list_to_ref", b"#Ref<0.1>"),
+            ("list_to_ref", b"#Ref<0.1.2.3.4>"),
+            ("list_to_ref", b"#Ref<0.1.2.3.4.5>"),
+            ("list_to_ref", b"#Ref<0.1.2.3.4.5.6>"),
+            ("list_to_ref", b"#Ref<0.0.0.0>"),
+            ("list_to_ref", b"#Ref<0.4294967296.0.0>"),
+            ("list_to_ref", b"#Ref<0.1.2.262144>"),
+            ("list_to_ref", b"#Ref<0.1.2.262143>"),
+            ("list_to_ref", b"#Ref<0.1.3.2>"),
+            ("list_to_ref", b"#Ref<1.1.2.3>"),
+            ("list_to_ref", b"#Ref<0>"),
+        ];
+        for &(name, text) in cases {
+            let list = {
+                let mut heap = crate::ProcessHeapHandle(p.heap_mut());
+                TermBuilder::new(&mut heap).bytes_to_list(text)
+            };
+            let bif = if name == "list_to_port" {
+                list_to_port_1
+            } else {
+                list_to_ref_1
+            };
+            let mut regs = [crate::native_hooks::raw(list), 0, 0, 0];
+            let actual =
+                bif(p.as_ptr().cast(), regs.as_mut_ptr(), 0) != arinsal_term::THE_NON_VALUE;
+            let expected = reference.call(
+                "erlang",
+                name,
+                &[OwnedTerm::charlist(std::str::from_utf8(text).unwrap())],
+            );
+            assert_eq!(
+                actual,
+                matches!(expected, CallResult::Ok(_)),
+                "{name}({}) erl={expected:?}",
+                String::from_utf8_lossy(text)
+            );
+        }
     }
 }

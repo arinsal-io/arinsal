@@ -9,7 +9,7 @@ use arinsal_alloc::typed::{erts_alloc_enomem, erts_alloc_fnf, erts_free};
 
 use super::StagedObject;
 use crate::code_ix::{erts_active_code_ix, erts_staging_code_ix};
-use crate::rwmutex::{FrequentReadRwLock, FrequentWriteGuard};
+use crate::raw::rwmtx_data::{RwMtxData, RwMtxWriteGuard};
 use crate::{
     ERTS_NUM_CODE_IX, HashEntry, HashFunctions, HashValue, IndexEntry, IndexSlot, IndexTable,
 };
@@ -123,7 +123,7 @@ impl<S: StagedObject> HashFunctions for Functions<S> {
 /// Per-index hash and index tables with the staged lock from `erl_code_staged.h`.
 pub struct StagedTable<S: StagedObject> {
     tables: [IndexTable<Functions<S>>; ERTS_NUM_CODE_IX],
-    lock: FrequentReadRwLock<()>,
+    lock: RwMtxData<()>,
 }
 
 // SAFETY: the staged lock protects changes to the staging table. Index rotation holds the same
@@ -143,7 +143,7 @@ impl<S: StagedObject> StagedTable<S> {
                     Functions(PhantomData),
                 )
             }),
-            lock: FrequentReadRwLock::new(()),
+            lock: RwMtxData::new(()),
         }
     }
 
@@ -164,7 +164,7 @@ impl<S: StagedObject> StagedTable<S> {
     }
 
     /// Staged write lock, also acquired by code-index rotation.
-    pub fn write_lock(&self) -> FrequentWriteGuard<'_, ()> {
+    pub fn write_lock(&self) -> RwMtxWriteGuard<'_, ()> {
         self.lock.write()
     }
 

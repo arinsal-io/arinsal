@@ -482,6 +482,21 @@ pub(crate) fn find_dist_entry(sysname: Atom) -> Option<DistEntryRef> {
         .map(|dep| DistEntryRef::from_table(dep, 1))
 }
 
+/// `erts_channel_no_to_dist_entry`: this node's entry for channel 0, else the entry of the node
+/// named by the atom with index `cno`, when there is one (one owned reference for the caller;
+/// erts does not increase the reference count).
+// Port of erts/emulator/beam/erl_node_tables.c:316 (erts_channel_no_to_dist_entry), OTP-29.1.1.
+pub(crate) fn erts_channel_no_to_dist_entry(cno: u64) -> Option<DistEntryRef> {
+    if cno == u64::from(arinsal_term::ERST_INTERNAL_CHANNEL_NO) {
+        return erts_this_dist_entry();
+    }
+    let atoms = arinsal_term::global_atoms();
+    if cno >= atoms.len() as u64 || atoms.entry(Atom(cno as u32)).is_none() {
+        return None;
+    }
+    find_dist_entry(Atom(cno as u32))
+}
+
 /// `erts_sysname_to_connected_dist_entry`: this node's entry for its own name, else the entry
 /// of `sysname` when it has a connection (`dep->cid`).
 // Port of erts/emulator/beam/erl_node_tables.c (erts_sysname_to_connected_dist_entry,

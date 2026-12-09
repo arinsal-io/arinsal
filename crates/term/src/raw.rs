@@ -641,6 +641,7 @@ pub(crate) mod atom_table;
 pub mod heap_words;
 pub mod magic_bin;
 pub mod pstack;
+pub(crate) mod rwmtx_data;
 
 /// Copy one self-contained table block word by word, offsetting its pointers and linking its
 /// off-heap things into `dst`. The caller reserves one destination word per source word.

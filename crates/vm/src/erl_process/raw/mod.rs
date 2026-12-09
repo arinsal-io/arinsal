@@ -1,7 +1,11 @@
 pub use crate::proc_ref::raw::with_task_main_lock;
 mod emulator;
 mod ets;
+mod ptab_list;
 pub(crate) use ets::erts_sched_ets_tables;
+pub(crate) use ptab_list::{
+    PtabBifInvocation, PtabListArray, PtabListData, PtabListRead, PtabListWrite,
+};
 
 use super::{DirtySignalHandlers, ErtsGcInfo, ErtsSchedSuspend, SchedulerSuspend};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};

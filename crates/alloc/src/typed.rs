@@ -52,8 +52,13 @@ pub(crate) const ALC_NO_FIXED_SIZES: usize = ALC_N_MAX_A_FIXED_SIZE - ALC_N_MIN_
 // subsystems that own the types. A type defined in a crate above this one is checked against its
 // constant at compile time where it is defined.
 
-/// `sizeof(Process)`; checked in `crates/vm/src/erl_process/mod.rs`.
-pub const PROC_SIZE: usize = 768;
+/// `sizeof(Process)`; checked in `crates/vm/src/erl_process/mod.rs`. One word less without
+/// `ERLANG_FRAME_POINTERS` (anything but the x86-64 JIT on Linux), which drops `frame_pointer`.
+pub const PROC_SIZE: usize = if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+    768
+} else {
+    760
+};
 
 /// `sizeof(ErtsRecvMarkerBlock)`; checked in `crates/term/src/erl_proc_sig_queue.rs`.
 pub const RECV_MARK_BLK_SIZE: usize = 520;
@@ -410,6 +415,16 @@ impl ErtsAlcType {
     /// Port `{line, N}` overflow buffer (`ERTS_ALC_T_LINEBUF`), served by std_alloc.
     // Port of erts/emulator/beam/erl_alloc.types:228, OTP-29.1.1.
     pub const LINEBUF: Self = Self::named("LINEBUF");
+
+    /// Deleted-element and bif-invocation nodes of a ptab list (`ERTS_ALC_T_PTAB_LIST_DEL`).
+    // Port of erts/emulator/beam/erl_alloc.types:214, OTP-29.1.1.
+    pub const PTAB_LIST_DEL: Self = Self::named("PTAB_LIST_DEL");
+    /// Per-chunk intervals of a ptab list BIF (`ERTS_ALC_T_PTAB_LIST_CNKI`).
+    // Port of erts/emulator/beam/erl_alloc.types:215, OTP-29.1.1.
+    pub const PTAB_LIST_CNKI: Self = Self::named("PTAB_LIST_CNKI");
+    /// Identifier array of a ptab list BIF (`ERTS_ALC_T_PTAB_LIST_PIDS`).
+    // Port of erts/emulator/beam/erl_alloc.types:216, OTP-29.1.1.
+    pub const PTAB_LIST_PIDS: Self = Self::named("PTAB_LIST_PIDS");
 
     const fn named(name: &str) -> Self {
         Self(crate::types::type_value(name))

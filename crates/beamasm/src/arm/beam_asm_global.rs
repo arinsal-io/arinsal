@@ -1152,10 +1152,10 @@ mod tests {
             code,
             labels,
             offsets: ProcessOffsets {
-                state: 624,
+                state: crate::common::process::erts_host_offset(624) as u32,
                 sig_qs_save: 0,
                 message_term: 0,
-                def_arg_reg5: 184,
+                def_arg_reg5: crate::common::process::erts_host_offset(184) as u32,
             },
             memory: None,
             code_size: 0,

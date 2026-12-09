@@ -3,6 +3,7 @@
 //! pointers they carry, and the fields protected by `erts_driver_list_lock`.
 
 use std::cell::{Cell, UnsafeCell};
+use std::ffi::{CStr, CString};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -178,6 +179,11 @@ pub(crate) struct DriverLinks {
 }
 
 static ERTS_DRIVER_LIST_LOCK: OnceLock<ErtsRwMtx> = OnceLock::new();
+/// `errcodes` / `num_errcodes` of erl_unix_sys_ddll.c. Every reader and writer runs under
+/// `erts_driver_list_lock` (`do_load_driver_entry` and `format_error_int` under
+/// `lock_drv_list`, `driver_dl_*` under `maybe_lock_driver_list`), so the table is reached
+/// through [`DriverListWrite`] only. The strings are never freed, as `my_strdup` ones.
+static DDLL_ERRCODES: ListCell<Vec<&'static CStr>> = ListCell::new(Vec::new());
 /// `driver_list`: all drivers, static and dynamic.
 static DRIVER_LIST: ListCell<Option<DriverPtr>> = ListCell::new(None);
 
@@ -229,7 +235,7 @@ pub fn driver_list_write() -> DriverListWrite {
 }
 
 // Port of io.c (driver_list_lock_status_key, erts_add_driver_entry, remove_driver_entry).
-pub(super) fn with_driver_entry_lock<R>(f: impl FnOnce(&mut DriverListWrite) -> R) -> R {
+pub(crate) fn with_driver_entry_lock<R>(f: impl FnOnce(&mut DriverListWrite) -> R) -> R {
     DRIVER_LIST_LOCK_STATUS.with(|status| {
         if status.get() {
             return f(&mut DriverListWrite { _lock: None });
@@ -276,6 +282,27 @@ impl DriverListRead {
 }
 
 impl DriverListWrite {
+    /// Index of `text` in `errcodes`, appended when new.
+    // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (find_errcode), OTP-29.1.1.
+    pub(crate) fn find_errcode(&mut self, text: &str) -> usize {
+        // SAFETY: `&mut self` is the write lock (or the thread's own recursive hold of it);
+        // no other reference to `errcodes` is live.
+        let codes = unsafe { &mut *DDLL_ERRCODES.0.get() };
+        if let Some(index) = codes.iter().position(|s| s.to_bytes() == text.as_bytes()) {
+            return index;
+        }
+        let text = CString::new(text).expect("dlerror text has no NUL");
+        codes.push(Box::leak(text.into_boxed_c_str()));
+        codes.len() - 1
+    }
+
+    /// `errcodes[index]`, or `None` past `num_errcodes`.
+    // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_error), OTP-29.1.1.
+    pub(crate) fn errcode(&self, index: usize) -> Option<&'static CStr> {
+        // SAFETY: `&self` is the write lock or a recursive hold of it, so no writer runs.
+        unsafe { &*DDLL_ERRCODES.0.get() }.get(index).copied()
+    }
+
     /// Current head of the driver list.
     pub fn first(&self) -> Option<DriverPtr> {
         DRIVER_LIST.read()

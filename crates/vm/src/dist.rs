@@ -2869,10 +2869,6 @@ pub(crate) fn monitor_remote(
     let caller = p.process().pid();
     let named = name_node_tuple(target);
     let priority = add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0;
-    // bif.c monitor: `{Name, Node}` on a node that is not alive is badarg.
-    if named.is_some() && !node_tables::is_alive() {
-        return badarg(p);
-    }
     let reference = if add_oflags & crate::monitor_link::node_flag::STATE_ALIAS_MASK != 0 {
         crate::natives::erl_bif_unique::erts_make_pid_ref(p)
     } else {
@@ -2935,14 +2931,32 @@ pub(crate) fn monitor_remote(
     reference
 }
 
-/// Resolve the remote branch of `monitor` to the distribution entry `bif.c` uses.
+/// `erts_is_this_node_alive()`: the same result as `erlang:is_alive()`. `erts_is_alive` is only
+/// set once a node name is set, not when a dynamic node name is enabled; that case is the
+/// persistent term `{erts_internal, dynamic_node_name}` not being `false`.
+// Port of erts/emulator/beam/dist.c:5073 (erts_is_this_node_alive), OTP-29.1.1.
+pub(crate) fn erts_is_this_node_alive() -> bool {
+    if node_tables::is_alive() {
+        return true;
+    }
+    let mut tmp_heap = [0u64; 3];
+    let dyn_name_key = arinsal_term::tuple2_at(
+        tmp_heap.as_mut_ptr(),
+        Term::atom(arinsal_term::atoms::ERTS_INTERNAL),
+        Term::atom(arinsal_term::atoms::DYNAMIC_NODE_NAME),
+    );
+    arinsal_pterm::global_store()
+        .get(dyn_name_key)
+        .is_some_and(|value| value != Term::atom(arinsal_term::atoms::FALSE))
+}
+
+/// The distribution entry of an external pid of another node, as `monitor` in bif.c takes it.
+// Port of erts/emulator/beam/bif.c (monitor, is_external_pid), OTP-29.1.1.
 pub(crate) fn monitor_dist_entry(term: Term) -> Option<node_tables::DistEntryRef> {
-    let dep = if term.classify() == TermKind::Pid {
-        node_tables::external_dist_entry(term)?
-    } else {
-        let (_, node) = name_node_tuple(term)?;
-        node_tables::find_or_insert_dist_entry(node)
-    };
+    if term.classify() != TermKind::Pid {
+        return None;
+    }
+    let dep = node_tables::external_dist_entry(term)?;
     (!dep.is_this()).then_some(dep)
 }
 

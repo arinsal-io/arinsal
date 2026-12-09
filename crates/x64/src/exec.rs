@@ -971,13 +971,6 @@ fn macos_x86_dual_mapping(size: usize) -> Result<DualMapping, ExecError> {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-// Port of asmjit `VirtMem::alloc` / `map_memory`, virtmem.cpp:857-905.
-fn macos_x86_single_mapping(size: usize) -> Result<DualMapping, ExecError> {
-    let rx = anonymous_mapping(size, ProtFlags::READ | ProtFlags::WRITE | ProtFlags::EXEC)?;
-    Ok(DualMapping { rx, rw: rx, size })
-}
-
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 // Port of asmjit `alloc_dual_mapping_using_mach_vm_remap`, virtmem.cpp:999-1083.
 fn anonymous_mapping(size: usize, protection: ProtFlags) -> Result<*mut u8, ExecError> {
     // SAFETY: a fresh private mapping is requested at any address and retained until unmapping.
@@ -986,13 +979,6 @@ fn anonymous_mapping(size: usize, protection: ProtFlags) -> Result<*mut u8, Exec
     }
     .map(|pointer| pointer.cast())
     .map_err(|error| ExecError::MappingFailed(error.into()))
-}
-
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-// Port of asmjit `VirtMem::alloc` / `map_memory`, virtmem.cpp:857-905.
-fn macos_x86_single_mapping(size: usize) -> Result<DualMapping, ExecError> {
-    let rx = anonymous_mapping(size, ProtFlags::READ | ProtFlags::WRITE | ProtFlags::EXEC)?;
-    Ok(DualMapping { rx, rw: rx, size })
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]

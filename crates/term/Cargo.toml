@@ -22,7 +22,6 @@ arinsal_alloc = { path = "../alloc" }
 arinsal_erts_process = { path = "../erts_process" }
 arinsal_etf.workspace = true
 arinsal_thr_progress.workspace = true
-parking_lot = "0.12.5"
 arrayvec = "0.7.6"
 smallvec = "1.15.1"
 

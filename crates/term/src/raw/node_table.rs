@@ -254,7 +254,7 @@ impl DistEntryHead {
 // Port of erts/emulator/beam/erl_node_tables.c (erts_node_table_info, erts_print_node_info),
 // OTP-29.1.1.
 pub(crate) fn node_table_crash_dumping(
-    table: &crate::rwmutex::FrequentReadRwLock<crate::Hash>,
+    table: &crate::raw::rwmtx_data::RwMtxData<crate::Hash>,
 ) -> &crate::Hash {
     debug_assert!(arinsal_thr_progress::erl_init::erts_is_crash_dumping());
     // SAFETY: the crash-dumping thread has blocked every other managed thread

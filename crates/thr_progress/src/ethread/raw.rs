@@ -10,8 +10,9 @@ use std::ffi::{c_int, c_void};
 use std::marker::{PhantomData, PhantomPinned};
 use std::mem::MaybeUninit;
 use std::pin::Pin;
-use std::sync::OnceLock;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Once;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering::{Relaxed, Release};
 
 use super::{AlignedTsEvent, EthrTsEvent};
 
@@ -222,27 +223,29 @@ pub(super) fn ethr_std_malloc(size: usize) -> *mut c_void {
     unsafe { libc::malloc(size) }
 }
 
-// Port of erts/lib_src/pthread/ethread.c (ethr_ts_event_key__), OTP-29.1.1.
-static ETHR_TS_EVENT_KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
+// Port of erts/lib_src/pthread/ethread.c (ethr_ts_event_key__), OTP-29.1.1: a plain global
+// written once by ethr_init and read with no check by ethr_lookup_ts_event__.
+static ETHR_TS_EVENT_KEY: AtomicU32 = AtomicU32::new(0);
+static ETHR_TS_EVENT_KEY_CREATE: Once = Once::new();
 
+#[inline(always)]
 fn ethr_ts_event_key() -> libc::pthread_key_t {
-    *ETHR_TS_EVENT_KEY
-        .get()
-        .expect("ethr_init creates ethr_ts_event_key__")
+    ETHR_TS_EVENT_KEY.load(Relaxed)
 }
 
 /// `pthread_key_create(&ethr_ts_event_key__, ethr_ts_event_destructor__)`.
 pub(super) fn ts_event_key_create() {
-    ETHR_TS_EVENT_KEY.get_or_init(|| {
+    ETHR_TS_EVENT_KEY_CREATE.call_once(|| {
         let mut key = MaybeUninit::uninit();
         // SAFETY: pthread initializes the key on success.
-        unsafe {
+        let key = unsafe {
             assert_eq!(
                 libc::pthread_key_create(key.as_mut_ptr(), Some(ts_event_destructor)),
                 0
             );
             key.assume_init()
-        }
+        };
+        ETHR_TS_EVENT_KEY.store(key, Release);
     });
 }
 

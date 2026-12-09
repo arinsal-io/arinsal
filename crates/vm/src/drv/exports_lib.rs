@@ -4,10 +4,8 @@
 //! erl_time_sup.c named in each doc comment (OTP-29.1.1).
 
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
 
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::exports::driver_output2;
@@ -191,24 +189,6 @@ thread_local! {
     /// The slot erts calls `driver_list_lock_status_key`: `driver_dl_sym` stores its
     /// error there and `driver_dl_error` reads it (io.c:7393, 7422).
     static DL_ERROR: Cell<Option<c_int>> = const { Cell::new(None) };
-}
-
-/// Message text of a `ddll` error code that lives for the process.
-fn error_text(code: c_int) -> *mut c_char {
-    static TEXTS: OnceLock<Mutex<HashMap<String, &'static CStr>>> = OnceLock::new();
-    let message = ddll_error(code);
-    let mut texts = TEXTS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap();
-    let text = texts.entry(message.clone()).or_insert_with(|| {
-        Box::leak(
-            CString::new(message.replace('\0', "?"))
-                .expect("no NUL")
-                .into_boxed_c_str(),
-        )
-    });
-    text.as_ptr().cast_mut()
 }
 
 export! {
@@ -782,7 +762,8 @@ export! {
             return std::ptr::null_mut();
         };
         // erts stores this error in a thread-local nothing reads (io.c:7384).
-        dl_open(path.to_bytes()).map_or(std::ptr::null_mut(), |handle| handle as *mut c_void)
+        crate::drv::io::with_driver_entry_lock(|list| dl_open(list, path.to_bytes()))
+            .map_or(std::ptr::null_mut(), |handle| handle as *mut c_void)
     }
 
     /// Port of io.c:7393 (driver_dl_sym).
@@ -790,7 +771,7 @@ export! {
         let Some(name) = mem::cstr(name) else {
             return std::ptr::null_mut();
         };
-        match dl_sym(handle as usize, name) {
+        match crate::drv::io::with_driver_entry_lock(|list| dl_sym(list, handle as usize, name)) {
             Ok(symbol) => symbol,
             Err(code) => {
                 DL_ERROR.with(|error| error.set(Some(code)));
@@ -801,16 +782,15 @@ export! {
 
     /// Port of io.c:7413 (driver_dl_close).
     fn driver_dl_close(handle: *mut c_void) -> c_int {
-        dl_close(handle as usize)
+        crate::drv::io::with_driver_entry_lock(|list| dl_close(list, handle as usize))
     }
 
     /// Port of io.c:7422 (driver_dl_error).
     fn driver_dl_error() -> *mut c_char {
-        error_text(
-            DL_ERROR
-                .with(Cell::get)
-                .unwrap_or(crate::drv::ERL_DE_ERROR_UNSPECIFIED),
-        )
+        let code = DL_ERROR
+            .with(Cell::get)
+            .unwrap_or(crate::drv::ERL_DE_ERROR_UNSPECIFIED);
+        crate::drv::io::with_driver_entry_lock(|list| ddll_error(list, code)).as_ptr().cast_mut()
     }
 
     /// Port of io.c:7732 (erl_drv_putenv) over erl_osenv.c:360 (put_native).

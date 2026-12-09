@@ -18,7 +18,11 @@ pub(super) fn zlib_sum(
     mut value: std::ffi::c_ulong,
     bytes: &[u8],
 ) -> std::ffi::c_ulong {
-    for chunk in bytes.chunks(u32::MAX as usize) {
+    // erts calls the zlib function once per piece, also for an empty one: `adler32(sum, buf, 0)`
+    // still reduces a seed above BASE modulo 65521. Only a piece beyond `uInt` is split.
+    let mut rest = bytes;
+    loop {
+        let (chunk, tail) = rest.split_at(rest.len().min(u32::MAX as usize));
         // SAFETY: `chunk` remains readable through the call, and zlib does not retain its pointer.
         value = unsafe {
             if adler {
@@ -27,6 +31,10 @@ pub(super) fn zlib_sum(
                 z::crc32(value, chunk.as_ptr(), chunk.len() as u32)
             }
         };
+        if tail.is_empty() {
+            break;
+        }
+        rest = tail;
     }
     value
 }

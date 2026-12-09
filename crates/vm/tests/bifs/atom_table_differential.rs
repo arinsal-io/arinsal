@@ -127,6 +127,35 @@ fn atom_limit_encoding_and_order_match_erl() {
     assert_eq!(err, erl_err);
 }
 
+/// `binary_to_atom/2`, `binary_to_existing_atom/2` and `unicode:bin_is_7bit/1` take their bytes
+/// through `erts_get_aligned_binary_bytes`: a binary that starts inside a byte is copied, a
+/// bitstring with tail bits is a `badarg` (`false` for `bin_is_7bit/1`).
+const UNALIGNED_PROBE: &str = "\
+Un = fun(B) -> S = byte_size(B), B1 = id(<<7:3,B/binary,32:5>>), <<_:3,U:S/binary,_:5>> = B1, U end,\
+T = fun(F) -> try F() of A -> erlang:phash2(A) catch C:E -> {C,E} end end,\
+Bins = [<<>>, <<255>>, <<195,191>>, <<195>>, list_to_binary(lists:seq(0,127)), list_to_binary(lists:seq(0,254)), <<0:2048>>],\
+R = [{T(fun() -> binary_to_atom(Un(B), Enc) end), T(fun() -> binary_to_existing_atom(Un(B), Enc) end), \
+      T(fun() -> binary_to_atom(<<B/binary,1:3>>, Enc) end), unicode:bin_is_7bit(Un(B)), unicode:bin_is_7bit(<<B/binary,1:3>>)} \
+     || B <- Bins, Enc <- [latin1, utf8]],\
+io:format(\"~w~n\", [R]),\
+halt().\
+";
+
+#[test]
+fn unaligned_binary_atoms_match_erl() {
+    let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
+    assert!(arinsal.is_file(), "build target/debug/arinsal first");
+    let probe = format!(
+        "Id = fun(X) -> X end, {}",
+        UNALIGNED_PROBE.replace("id(", "Id(")
+    );
+    let (erl_ok, erl_out, erl_err) = run(Path::new("erl"), &["-noshell", "-eval", &probe]);
+    assert!(erl_ok, "erl failed: {erl_err}");
+    let (ok, out, err) = run(&arinsal, &["-noshell", "-eval", &probe]);
+    assert!(ok, "arinsal failed: {err}\n{out}");
+    assert_eq!(out, erl_out, "stderr {err}");
+}
+
 const MEMORY_DELTA_PROBE: &str = "\
 M0 = erlang:memory([atom, atom_used]),\
 AA0 = [{K, V} || E <- erlang:system_info(allocated_areas), K <- [element(1, E)], K =:= atom_space orelse K =:= atom_table, V <- [element(2, E)]],\

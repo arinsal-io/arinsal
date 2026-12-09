@@ -46,6 +46,5 @@ mod unit_raw_heap_frag;
 mod unit_raw_magic_bin;
 mod unit_raw_pstack;
 mod unit_raw_word_stack_tests;
-mod unit_rwmutex;
 mod unit_stack;
 mod unit_validate;

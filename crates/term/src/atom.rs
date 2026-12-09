@@ -174,7 +174,7 @@ impl HashFunctions for AtomFns {
 /// Global, append-only atom table.
 pub struct AtomTable {
     /// `erts_atom_table`, with `atom_table_lock` as its lock.
-    index: IndexTable<AtomFns, crate::rwmutex::FrequentReadRwLock<crate::Hash>>,
+    index: IndexTable<AtomFns, crate::raw::rwmtx_data::RwMtxData<crate::Hash>>,
 }
 
 /// The encoding fields read directly from one stable `atom_tab` entry.
@@ -196,7 +196,7 @@ impl AtomTable {
     // Port of atom.c:430 (init_atom_table).
     pub fn new(limit: usize) -> Self {
         let limit = i32::try_from(limit).unwrap_or(i32::MAX);
-        let table = Self {
+        let mut table = Self {
             index: IndexTable::new_locked(
                 ErtsAlcType::ATOM_TABLE,
                 ATOM_TAB,
@@ -208,7 +208,12 @@ impl AtomTable {
             ),
         };
         for name in atoms::PREDEFINED {
-            table.intern(name).expect("predefined atoms fit");
+            // `init_atom_table` puts these before the table is shared, without the lock.
+            debug_assert!(name.is_ascii() && name.len() <= MAX_ATOM_CHARACTERS);
+            table.index.put_entry_unshared(&AtomTemplate {
+                name: name.as_bytes(),
+                latin1_chars: name.len() as i16,
+            });
         }
         table
     }

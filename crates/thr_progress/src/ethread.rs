@@ -94,6 +94,24 @@ impl EthrTsEvent {
         }
     }
 
+    /// `iflgs |= flags`. The flags belong to the thread that owns the event and C updates them
+    /// with plain stores, so no read-modify-write is needed.
+    // Port of erts/include/internal/ethread.h (ethr_ts_event.iflgs updates), OTP-29.1.1.
+    #[inline(always)]
+    pub fn iflgs_or(&self, flags: u32) -> u32 {
+        let old = self.iflgs.load(Relaxed);
+        self.iflgs.store(old | flags, Relaxed);
+        old
+    }
+
+    /// `iflgs &= !flags`, as [`Self::iflgs_or`]; the flags before the update.
+    #[inline(always)]
+    pub fn iflgs_clear(&self, flags: u32) -> u32 {
+        let old = self.iflgs.load(Relaxed);
+        self.iflgs.store(old & !flags, Relaxed);
+        old
+    }
+
     /// The event `next` links to.
     pub fn next(&self) -> Option<&'static Self> {
         tse_load(&self.next)
@@ -285,7 +303,7 @@ fn ethr_make_ts_event__(src: Option<&EthrTsEvent>, tmp: bool) -> &'static EthrTs
         tsep.rgix.store(0, Relaxed);
         tsep.mtix.store(0, Relaxed);
         if tmp {
-            tsep.iflgs.fetch_or(ETHR_TS_EV_TMP, Relaxed);
+            tsep.iflgs_or(ETHR_TS_EV_TMP);
         } else {
             raw::ethr_set_tse__(Some(tsep));
         }
@@ -297,7 +315,9 @@ fn ethr_make_ts_event__(src: Option<&EthrTsEvent>, tmp: bool) -> &'static EthrTs
     tsep
 }
 
-// Port of erts/lib_src/common/ethr_aux.c (ethr_free_ts_event__), OTP-29.1.1.
+// Port of erts/lib_src/common/ethr_aux.c (ethr_free_ts_event__), OTP-29.1.1. A call into the
+// library in erts, never inlined into the lock paths that reach it through ethr_unpeek_ts_event.
+#[inline(never)]
 fn ethr_free_ts_event__(tsep: &'static EthrTsEvent) {
     ts_event_free(tsep);
 }
@@ -320,7 +340,7 @@ pub fn ethr_lookup_ts_event__(busy_dup: bool) -> &'static EthrTsEvent {
 pub fn ethr_get_ts_event() -> &'static EthrTsEvent {
     let tsep = ethr_lookup_ts_event__(true);
     debug_assert_eq!(tsep.iflgs.load(Relaxed) & ETHR_TS_EV_BUSY, 0);
-    tsep.iflgs.fetch_or(ETHR_TS_EV_BUSY, Relaxed);
+    tsep.iflgs_or(ETHR_TS_EV_BUSY);
     tsep
 }
 
@@ -330,7 +350,7 @@ pub fn ethr_get_ts_event() -> &'static EthrTsEvent {
 pub fn ethr_peek_ts_event() -> &'static EthrTsEvent {
     let tsep = ethr_lookup_ts_event__(false);
     debug_assert_eq!(tsep.iflgs.load(Relaxed) & ETHR_TS_EV_PEEK, 0);
-    tsep.iflgs.fetch_or(ETHR_TS_EV_PEEK, Relaxed);
+    tsep.iflgs_or(ETHR_TS_EV_PEEK);
     tsep
 }
 
@@ -338,7 +358,7 @@ pub fn ethr_peek_ts_event() -> &'static EthrTsEvent {
 // Port of erts/include/internal/ethread.h (ethr_unpeek_ts_event), OTP-29.1.1.
 #[inline]
 pub fn ethr_unpeek_ts_event(tsep: &'static EthrTsEvent) {
-    let iflgs = tsep.iflgs.fetch_and(!ETHR_TS_EV_PEEK, Relaxed);
+    let iflgs = tsep.iflgs_clear(ETHR_TS_EV_PEEK);
     debug_assert_ne!(iflgs & ETHR_TS_EV_PEEK, 0);
     if iflgs & (ETHR_TS_EV_TMP | ETHR_TS_EV_BUSY) == ETHR_TS_EV_TMP {
         ethr_free_ts_event__(tsep);
@@ -355,7 +375,7 @@ pub fn ethr_use_ts_event(tsep: &'static EthrTsEvent) -> &'static EthrTsEvent {
         tsep
     };
     debug_assert_eq!(tmp_tsep.iflgs.load(Relaxed) & ETHR_TS_EV_BUSY, 0);
-    tmp_tsep.iflgs.fetch_or(ETHR_TS_EV_BUSY, Relaxed);
+    tmp_tsep.iflgs_or(ETHR_TS_EV_BUSY);
     tmp_tsep
 }
 
@@ -363,7 +383,7 @@ pub fn ethr_use_ts_event(tsep: &'static EthrTsEvent) -> &'static EthrTsEvent {
 // Port of erts/include/internal/ethread.h (ethr_leave_ts_event), OTP-29.1.1.
 #[inline]
 pub fn ethr_leave_ts_event(tsep: &'static EthrTsEvent) {
-    let iflgs = tsep.iflgs.fetch_and(!ETHR_TS_EV_BUSY, Relaxed);
+    let iflgs = tsep.iflgs_clear(ETHR_TS_EV_BUSY);
     debug_assert_ne!(iflgs & ETHR_TS_EV_BUSY, 0);
     if iflgs & (ETHR_TS_EV_TMP | ETHR_TS_EV_PEEK) == ETHR_TS_EV_TMP {
         ethr_free_ts_event__(tsep);

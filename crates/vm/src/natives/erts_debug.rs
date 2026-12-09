@@ -2015,26 +2015,7 @@ pub(crate) fn internal_state_get(
             debug_assert_eq!(hp.cursor(), hp.limit());
             res
         }
-        // Port of erts/emulator/beam/erl_ptab.c (erts_debug_ptab_list_bif_info), OTP-29.1.1.
-        Some("processes_bif_info") => {
-            let mut hp = HeapReservation::new(p.heap_mut(), 11);
-            let res = TermBuilder::new(&mut hp)
-                .tuple(&[
-                    crate::atom_cache::put("ptab_list_bif_info"),
-                    Term::make_small(40),
-                    Term::make_small(1049),
-                    Term::make_small(1000),
-                    Term::make_small(25),
-                    Term::make_small(1),
-                    Term::make_small(10),
-                    Term::make_small(40),
-                    Term::make_small(75),
-                    Term::make_small(0),
-                ])
-                .expect("10-tuple arity fits");
-            debug_assert_eq!(hp.cursor(), hp.limit());
-            res
-        }
+        Some("processes_bif_info") => crate::natives::erl_ptab::erts_debug_ptab_list_bif_info(p),
         // Port of erts/emulator/beam/erl_bif_info.c:4361-4372 (next_pid, next_port), OTP-29.1.1.
         Some("next_pid") => {
             let next = crate::erl_process::erts_scheduler_if_started()
@@ -2400,12 +2381,14 @@ pub(crate) fn internal_state_set(
             std::process::abort();
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4967-4974,5266-5269 (broken_halt), OTP-29.1.1:
-        // `erts_exit(ERTS_DUMP_EXIT, "%T", bif_arg_2)`.
+        // `erts_exit(ERTS_DUMP_EXIT, "%T", bif_arg_2)`: the slogan, then the crash dump
+        // bif_SUITE:erlang_halt/1 reads back. erts sets the scheduler's `run_queue` to NULL first
+        // so the dump's scheduler block faults and the SEGV handler resumes it; the Rust dump
+        // never dereferences it, so there is nothing to fault.
         Some("broken_halt") => {
             let mut text = Vec::new();
             arinsal_arith::printf_term::erts_printf_t(&mut text, value, -1);
-            eprintln!("{}", String::from_utf8_lossy(&text));
-            std::process::exit(1);
+            crate::natives::node::erts_exit_dump(&text);
         }
         // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_set_internal_state_2,
         // "kill_dist_connection") and dist.c (erts_kill_dist_connection), OTP-29.1.1.

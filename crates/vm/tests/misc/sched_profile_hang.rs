@@ -72,7 +72,15 @@ fn monitor_demonitor_loop_with_msacc_does_not_hang() {
     if child() {
         return;
     }
+    // erl_init.c order: erts_thr_init, allocators, erts_thr_late_init, then init_atom_table,
+    // whose lock is an erts_rwmtx_t.
+    arinsal_alloc::ethread::erts_thr_init(&arinsal_alloc::ethread::ErtsThrInitData::default());
     arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::ethread::erts_thr_late_init(&arinsal_alloc::ethread::ErtsThrLateInitData {
+        mem: None,
+        reader_groups: 0,
+        main_threads: 1,
+    });
     arinsal_term::init_global_literals();
     arinsal_term::init_atom_table();
     let Ok(reference) = RefErl::start() else {

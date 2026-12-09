@@ -281,6 +281,31 @@ pub(crate) fn erts_queue_error_logger_message(from: Term, (term, heap): SysMsg) 
     );
 }
 
+/// `func(from, to, bp->off_heap.first)` for every queued system message still carrying its
+/// message buffer; `to` is the receiver the dispatcher would pick now. The caller blocks thread
+/// progress.
+// Port of erts/emulator/beam/erl_trace.c:2866 (erts_debug_foreach_sys_msg_in_q), OTP-29.1.1.
+pub(crate) fn erts_debug_foreach_sys_msg_in_q(mut func: impl FnMut(Term, Term, usize)) {
+    raw::erts_debug_foreach_sys_msg_in_q(&SYS_MESSAGE_QUEUE, |sm| {
+        let to = match sm.ty {
+            SysMsgType::Sysmon => sm
+                .session
+                .as_ref()
+                .expect("system monitor queue session")
+                .get()
+                .system_monitor
+                .receiver_unlocked(),
+            SysMsgType::Sysprof => erts_get_system_profile(),
+            SysMsgType::Errlgr => erts_get_system_logger(),
+            SysMsgType::ProcMsg => Term::NIL,
+        };
+        // `is_value(sm->msg)`: the dispatcher moves the buffer out when it queues the message.
+        if let Some(heap) = &sm.heap {
+            func(sm.from, to, heap.off_heap_first());
+        }
+    });
+}
+
 /// Port of erl_trace.c `erts_send_sys_msg_proc`: `SYS_MSG_TYPE_PROC_MSG` to a pid, delivered by
 /// the dispatcher thread.
 pub(crate) fn send_sys_msg_proc(from: Pid, to: Pid, msg: SysMsg) {

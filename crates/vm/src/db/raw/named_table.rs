@@ -6,7 +6,9 @@ use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
 use arinsal_term::{Atom, Term};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
+use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
 use std::mem::{offset_of, size_of};
+use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -50,7 +52,7 @@ struct Bucket {
 
 // Port of erts/emulator/beam/erl_db.c:374 (meta_name_tab_locks): cache-line padded mutexes.
 #[repr(align(64))]
-struct BucketLock(parking_lot::Mutex<()>);
+struct BucketLock(ErtsMtx);
 
 /// `meta_name_tab`: the bucket array, allocated once by [`init_db`] before any scheduler runs.
 // Port of erts/emulator/beam/erl_db.c:395 (meta_name_tab), OTP-29.1.1.
@@ -61,7 +63,7 @@ static META_NAME_TAB_MASK: AtomicUsize = AtomicUsize::new(0);
 
 // Port of erts/emulator/beam/erl_db.c:378 (meta_name_tab_locks), OTP-29.1.1.
 static META_NAME_TAB_LOCKS: [BucketLock; META_NAME_TAB_LOCK_COUNT] =
-    [const { BucketLock(parking_lot::const_mutex(())) }; META_NAME_TAB_LOCK_COUNT];
+    [const { BucketLock(ErtsMtx::new()) }; META_NAME_TAB_LOCK_COUNT];
 
 /// `init_db(db_spin_count)`: the ETS rwlock spin count, then `meta_name_tab` sized from
 /// `db_max_tabs`. The emulator calls this once from `erl_init` before the schedulers start.
@@ -140,16 +142,17 @@ fn meta_name_tab_bucket(name: Atom) -> (&'static Bucket, usize) {
     (unsafe { &*base.add(index) }, index)
 }
 
-pub(in crate::db) fn meta_name_tab_lock(name: Atom) -> &'static parking_lot::Mutex<()> {
+// Port of erts/emulator/beam/erl_db.c:428 (meta_name_tab_lock: `erts_mtx_t *`), OTP-29.1.1.
+pub(in crate::db) fn meta_name_tab_lock(name: Atom) -> Pin<&'static ErtsMtx> {
     debug_assert_ne!(arinsal_erts_process::erts_get_scheduler_id(), 0);
-    &META_NAME_TAB_LOCKS[name.0 as usize & (META_NAME_TAB_LOCK_COUNT - 1)].0
+    Pin::static_ref(&META_NAME_TAB_LOCKS[name.0 as usize & (META_NAME_TAB_LOCK_COUNT - 1)].0)
 }
 
 /// The ordered name-bucket write locks held by `ets:rename/2`.
 // Port of erts/emulator/beam/erl_db.c (ets_rename_2), OTP-29.1.1.
 pub struct RenameNameLocks {
-    _first: Option<parking_lot::MutexGuard<'static, ()>>,
-    _second: Option<parking_lot::MutexGuard<'static, ()>>,
+    _first: Option<EthrMutexGuard<'static>>,
+    _second: Option<EthrMutexGuard<'static>>,
 }
 
 impl RenameNameLocks {
@@ -166,14 +169,14 @@ impl RenameNameLocks {
         };
         let old = meta_name_tab_lock(old);
         let new = meta_name_tab_lock(new);
-        let (first, second) = if ptr::from_ref(old) <= ptr::from_ref(new) {
+        let (first, second) = if ptr::from_ref(old.get_ref()) <= ptr::from_ref(new.get_ref()) {
             (old, new)
         } else {
             (new, old)
         };
         Self {
             _first: Some(first.lock()),
-            _second: (!ptr::eq(first, second)).then(|| second.lock()),
+            _second: (!ptr::eq(first.get_ref(), second.get_ref())).then(|| second.lock()),
         }
     }
 }
