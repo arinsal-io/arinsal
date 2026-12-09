@@ -491,10 +491,12 @@ fn crash_dump_memory_counts_signals_in_transit_like_otp_29() {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// A dump line with its addresses (runs of eight or more upper-case hex digits, and `%p`'s
-/// `0x` + 16 digits) replaced by `@`, and the base64 of an `E` (external format) object cut:
-/// references and funs encode node-local numbers.
+/// A dump line with its addresses (runs of eight or more upper-case hex digits, `%p`'s `0x` +
+/// 16 digits, and the `0x%X` of a return address or catch, whose low 32 bits can have fewer
+/// digits) replaced by `@`, and the base64 of an `E` (external format) object cut: references
+/// and funs encode node-local numbers.
 fn deep_shape(line: &str) -> String {
+    let upper_hex = |b: &u8| b.is_ascii_digit() || (b'A'..=b'F').contains(b);
     let bytes = line.as_bytes();
     let mut out = String::new();
     let mut i = 0;
@@ -508,6 +510,14 @@ fn deep_shape(line: &str) -> String {
             out.push('@');
             i += 18;
             continue;
+        }
+        if bytes[i..].starts_with(b"0x") {
+            let digits = bytes[i + 2..].iter().take_while(|b| upper_hex(b)).count();
+            if digits > 0 {
+                out.push_str("0x@");
+                i += 2 + digits;
+                continue;
+            }
         }
         let run = bytes[i..]
             .iter()
