@@ -236,6 +236,11 @@ static GATHER_GC_INFO_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_term::Ex
 // Port of erts/emulator/beam/erl_bif_info.c:78 (gather_io_bytes_trap), OTP-29.1.1.
 static GATHER_IO_BYTES_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
+/// `get_internal_state_blocked`: `erts_internal:get_internal_state_blocked/1`, which blocks
+/// multi-scheduling around `erts_debug:get_internal_state({Arg, blocked})`.
+// Port of erts/emulator/beam/erl_bif_info.c:86 (get_internal_state_blocked), OTP-29.1.1.
+static GET_INTERNAL_STATE_BLOCKED: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
 
 /// Initialize the exported continuations owned by `erts_bif_info_init`.
 // Port of erts/emulator/beam/erl_bif_info.c:6462-6465, OTP-29.1.1.
@@ -261,6 +266,21 @@ pub(crate) fn init_trap_exports() {
         "gather_system_check_result",
         1,
     );
+    // Port of erl_bif_info.c:6467-6469 (erts_bif_info_init), OTP-29.1.1.
+    crate::bif_traps::init_export_ref(
+        &GET_INTERNAL_STATE_BLOCKED,
+        "erts_internal",
+        "get_internal_state_blocked",
+        1,
+    );
+}
+
+/// The `get_internal_state_blocked` export that `erts_debug:get_internal_state/1` traps to.
+pub(crate) fn get_internal_state_blocked_export() -> &'static arinsal_term::ExportEntry {
+    GET_INTERNAL_STATE_BLOCKED
+        .get()
+        .copied()
+        .expect("get_internal_state_blocked export initialized by erl_init")
 }
 
 fn is_process_alive_trap_export() -> &'static arinsal_term::ExportEntry {

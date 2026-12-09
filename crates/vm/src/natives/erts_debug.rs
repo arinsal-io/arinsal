@@ -1379,8 +1379,9 @@ fn internal_state_tuple_get(
         // Port of erts/emulator/beam/erl_bif_info.c:4881-4886 ({native_record_def, Rec}), OTP-29.1.1.
         "native_record_def" => value.record_snapshot().map(|record| record.definition),
         // Port of erts/emulator/beam/erl_bif_info.c:4595-4601, OTP-29.1.1.
+        // `erts_is_multi_scheduling_blocked() > 0`: a full block, not only normal schedulers.
         "node_and_dist_references" if arg_name(value) == Some("blocked") => {
-            if crate::erts_is_multi_scheduling_blocked() == "enabled" {
+            if crate::erts_is_multi_scheduling_blocked() != "blocked" {
                 return Some(erts_bif_prep_error(p, EXC_BADARG));
             }
             Some(crate::node_tables::references::erts_get_node_and_dist_references(p))
@@ -1956,9 +1957,13 @@ pub(crate) fn internal_state_get(
             TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(checks)
         }
         Some("monitoring_nodes") => crate::node_tables::erts_processes_monitoring_nodes(p),
-        Some("node_and_dist_references") => {
-            crate::node_tables::references::erts_get_node_and_dist_references(p)
-        }
+        // Port of erts/emulator/beam/erl_bif_info.c:4354-4357, OTP-29.1.1: the table is built
+        // by `{node_and_dist_references, blocked}` with multi-scheduling blocked.
+        Some("node_and_dist_references") => crate::natives::bif::erts_bif_prep_trap_ret(
+            p,
+            crate::natives::erl_bif_info::get_internal_state_blocked_export(),
+            &[selector],
+        ),
         // Port of erts/emulator/beam/erl_bif_info.c:4454-4462 (erts_debug_get_internal_state_1,
         // memory) and erts_memory, OTP-29.1.1.
         Some("memory") => {
