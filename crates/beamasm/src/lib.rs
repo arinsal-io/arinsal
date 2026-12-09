@@ -44,10 +44,17 @@ pub struct ErtsMessage {
     _opaque: [u8; 0],
 }
 
-const _: () = assert!(std::mem::offset_of!(ProcessHeader, fcalls) == 120);
-const _: () = assert!(std::mem::offset_of!(ProcessHeader, exc) == 104);
-const _: () = assert!(std::mem::offset_of!(ProcessHeader, catches) == 256);
-const _: () = assert!(std::mem::offset_of!(ProcessHeader, high_water) == 488);
+const _: () = assert!(
+    std::mem::offset_of!(ProcessHeader, fcalls) == 120 - arinsal_term::NO_FRAME_POINTER_SHIFT
+);
+const _: () =
+    assert!(std::mem::offset_of!(ProcessHeader, exc) == 104 - arinsal_term::NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(
+    std::mem::offset_of!(ProcessHeader, catches) == 256 - arinsal_term::NO_FRAME_POINTER_SHIFT
+);
+const _: () = assert!(
+    std::mem::offset_of!(ProcessHeader, high_water) == 488 - arinsal_term::NO_FRAME_POINTER_SHIFT
+);
 /// `ERTS_TEMP_MEM_SIZE`: erts `aux_regs.d.TMP_MEM` length.
 // Port of erts/emulator/beam/erl_process.h:649 (`UWord TMP_MEM[5]`), OTP-29.1.1.
 pub const ERTS_TEMP_MEM_SIZE: usize = 5;
@@ -215,23 +222,47 @@ impl Default for SchedulerRegisters {
     }
 }
 
-// ProcessHeader is a fixed prefix copied from the OTP Process offsets used by BeamAsm.
+// ProcessHeader is a fixed prefix copied from the OTP Process offsets used by BeamAsm
+// (x86-64 Linux numbers, one word lower after `frame_pointer` elsewhere).
 const _: () = {
     assert!(core::mem::offset_of!(ProcessHeader, self_pid) == 0);
     assert!(core::mem::offset_of!(ProcessHeader, htop) == 80);
     assert!(core::mem::offset_of!(ProcessHeader, stop) == 88);
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     assert!(core::mem::offset_of!(ProcessHeader, frame_pointer) == 96);
-    assert!(core::mem::offset_of!(ProcessHeader, heap) == 192);
-    assert!(core::mem::offset_of!(ProcessHeader, hend) == 200);
-    assert!(core::mem::offset_of!(ProcessHeader, fcalls) == 120);
-    assert!(core::mem::offset_of!(ProcessHeader, exc.freason) == 104);
-    assert!(core::mem::offset_of!(ProcessHeader, exc.fvalue) == 112);
-    assert!(core::mem::offset_of!(ProcessHeader, ftrace) == 288);
-    assert!(core::mem::offset_of!(ProcessHeader, catches) == 256);
-    assert!(core::mem::offset_of!(ProcessHeader, i) == 248);
-    assert!(core::mem::offset_of!(ProcessHeader, arity) == 133);
-    assert!(core::mem::offset_of!(ProcessHeader, current) == 464);
-    assert!(core::mem::offset_of!(ProcessHeader, flags) == 124);
+    assert!(
+        core::mem::offset_of!(ProcessHeader, heap) == 192 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
+    assert!(
+        core::mem::offset_of!(ProcessHeader, hend) == 200 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
+    assert!(
+        core::mem::offset_of!(ProcessHeader, fcalls) == 120 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
+    assert!(
+        core::mem::offset_of!(ProcessHeader, exc.freason)
+            == 104 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
+    assert!(
+        core::mem::offset_of!(ProcessHeader, exc.fvalue)
+            == 112 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
+    assert!(
+        core::mem::offset_of!(ProcessHeader, ftrace) == 288 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
+    assert!(
+        core::mem::offset_of!(ProcessHeader, catches) == 256 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
+    assert!(core::mem::offset_of!(ProcessHeader, i) == 248 - arinsal_term::NO_FRAME_POINTER_SHIFT);
+    assert!(
+        core::mem::offset_of!(ProcessHeader, arity) == 133 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
+    assert!(
+        core::mem::offset_of!(ProcessHeader, current) == 464 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
+    assert!(
+        core::mem::offset_of!(ProcessHeader, flags) == 124 - arinsal_term::NO_FRAME_POINTER_SHIFT
+    );
     assert!(core::mem::offset_of!(SchedulerRegisters, x_reg_array) == 64);
     assert!(core::mem::offset_of!(SchedulerRegisters, f_reg_array) == 8320);
     assert!(core::mem::offset_of!(SchedulerRegisters, tmp_mem) == 8);

@@ -158,7 +158,7 @@ impl crate::CP<'_> {
                 {
                     return Err(VmError::Unsupported("new process stack".into()));
                 }
-                heap.abi.frame_pointer = heap.abi.stop;
+                heap.abi.set_frame_pointer(heap.abi.stop);
             }
         }
         Ok(())

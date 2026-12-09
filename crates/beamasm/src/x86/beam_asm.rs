@@ -683,7 +683,10 @@ impl BeamAssembler {
             }
         } else {
             if spec.contains(Update::STACK) {
-                const { assert!(process::FRAME_POINTER - process::STOP == 8) };
+                #[cfg(target_os = "linux")]
+                const {
+                    assert!(process::FRAME_POINTER - process::STOP == 8)
+                };
                 let stop_fp = enc::xmmword_ptr(C_P, process::STOP);
                 if avx {
                     self.emit(|e| e.vmovq_xr(xmm1, E))?;
@@ -868,6 +871,8 @@ impl BeamAssembler {
             }
         } else {
             self.emit(|e| e.mov_rm(E, process_ref(process::STOP, 8)))?;
+            // `ERLANG_FRAME_POINTERS` (Linux): elsewhere the layout is always RA.
+            #[cfg(target_os = "linux")]
             if spec.contains(Update::STACK) {
                 self.emit(|e| e.mov_rm(FRAME_POINTER, process_ref(process::FRAME_POINTER, 8)))?;
             }
@@ -1286,6 +1291,8 @@ mod tests {
         }
     }
 
+    /// FP_RA exists only with `ERLANG_FRAME_POINTERS` (Linux).
+    #[cfg(target_os = "linux")]
     #[test]
     fn frame_layout_fp_ra_emits_frame_pointer_instructions() {
         assert_eq!(erts_frame_layout(), FrameLayout::Ra);

@@ -653,29 +653,31 @@ pub fn beam_register(operand: &str) -> Option<crate::common::args::ArgVal> {
 
 /// erts 29.1.1 x86-64 `Process` field offsets in the dumps (`[r13+N]`), with Arinsal's
 /// `ProcessHeader` offset of the same field.
-pub const ERTS_PROCESS_OFFSETS: [(i32, i32); 20] = {
+pub const ERTS_PROCESS_OFFSETS: &[(i32, i32)] = {
+    use crate::common::process::erts_host_offset;
     use crate::x86::beam_asm::process;
-    [
+    &[
         (0, process::SELF_PID),
         (80, process::HTOP),
         (88, process::STOP),
+        #[cfg(target_os = "linux")]
         (96, process::FRAME_POINTER),
-        (104, process::FREASON),
-        (112, process::FVALUE),
-        (120, process::FCALLS),
-        (133, process::ARITY),
-        (192, process::HEAP),
-        (200, process::HEND),
-        (248, process::I),
-        (256, process::CATCHES),
-        (288, process::FTRACE),
-        (464, process::CURRENT),
-        (124, process::FLAGS),
-        (528, process::OFF_HEAP_OVERHEAD),
-        (544, process::MBUF),
-        (568, process::MBUF_SZ),
-        (584, process::BIN_VHEAP_SZ),
-        (488, process::HIGH_WATER),
+        (erts_host_offset(104), process::FREASON),
+        (erts_host_offset(112), process::FVALUE),
+        (erts_host_offset(120), process::FCALLS),
+        (erts_host_offset(133), process::ARITY),
+        (erts_host_offset(192), process::HEAP),
+        (erts_host_offset(200), process::HEND),
+        (erts_host_offset(248), process::I),
+        (erts_host_offset(256), process::CATCHES),
+        (erts_host_offset(288), process::FTRACE),
+        (erts_host_offset(464), process::CURRENT),
+        (erts_host_offset(124), process::FLAGS),
+        (erts_host_offset(528), process::OFF_HEAP_OVERHEAD),
+        (erts_host_offset(544), process::MBUF),
+        (erts_host_offset(568), process::MBUF_SZ),
+        (erts_host_offset(584), process::BIN_VHEAP_SZ),
+        (erts_host_offset(488), process::HIGH_WATER),
     ]
 };
 
@@ -800,7 +802,7 @@ pub fn erts_to_arinsal(line: &str) -> String {
         // an MFA (`foo/2`) from `aligned_label`.
         line = format!("{{disp32}} {line}");
     }
-    for (erts, ours) in ERTS_PROCESS_OFFSETS {
+    for &(erts, ours) in ERTS_PROCESS_OFFSETS {
         let from = if erts == 0 {
             "[r13]".to_string()
         } else {
@@ -1916,7 +1918,8 @@ mod tests {
         let allowed: std::collections::BTreeSet<i32> =
             crate::common::process::ERTS_X86_64_PROCESS_OFFSETS
                 .iter()
-                .map(|(_, offset)| *offset)
+                .filter(|(name, _)| *name != "frame_pointer" || cfg!(target_os = "linux"))
+                .map(|(_, offset)| crate::common::process::erts_host_offset(*offset))
                 .collect();
         let mut unknown = std::collections::BTreeSet::new();
         let mut seen = std::collections::BTreeSet::new();

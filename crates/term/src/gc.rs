@@ -1271,7 +1271,8 @@ impl ProcessHeap {
                 };
                 store(stack_move.new_start + i * 8, val);
             }
-            self.abi.frame_pointer = offset_frame_pointer(self.abi.frame_pointer, stack_move);
+            self.abi
+                .set_frame_pointer(offset_frame_pointer(self.abi.frame_pointer(), stack_move));
         }
         let already_abandoned = self.has_abandoned_heap();
         let saved_high_water = if already_abandoned {
@@ -1815,7 +1816,8 @@ impl ProcessHeap {
                 };
                 store(stack_move.new_start + i * 8, val);
             }
-            self.abi.frame_pointer = offset_frame_pointer(self.abi.frame_pointer, stack_move);
+            self.abi
+                .set_frame_pointer(offset_frame_pointer(self.abi.frame_pointer(), stack_move));
         }
         self.abi.stop = to_stop;
         let promoted = ((copier.old_htop.at - tenured_from) / 8) as u64;
@@ -2260,7 +2262,8 @@ impl ProcessHeap {
         // Port of erl_gc.c:2840-2842 (resize_new_heap) and :3368 (offset_stack):
         // frame_pointer and on-stack frame pointers move with the stack under FP_RA.
         if erts_frame_layout() == ErtsFrameLayout::FpRa {
-            self.abi.frame_pointer = offset_frame_pointer(self.abi.frame_pointer, stack_move);
+            self.abi
+                .set_frame_pointer(offset_frame_pointer(self.abi.frame_pointer(), stack_move));
         }
         offset_stack_slots(self.abi.stop, stack, heap_move, stack_move);
         if new_heap != prev_heap {
@@ -2281,7 +2284,7 @@ impl ProcessHeap {
             // Port of erts/emulator/beam/erl_gc.c:3876 (erts_validate_stack), OTP-29.1.1:
             // under FP_RA, `frame_pointer` heads a strictly ascending chain of on-stack frame
             // pointers ending at NULL.
-            let mut fp = self.abi.frame_pointer as usize;
+            let mut fp = self.abi.frame_pointer() as usize;
             while fp != 0 {
                 assert!(
                     fp >= stack_start && fp < stack_end && crate::is_cp(fp as u64),
