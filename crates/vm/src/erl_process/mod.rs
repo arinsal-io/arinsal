@@ -1366,8 +1366,15 @@ impl From<DirtyKind> for SchedulerType {
 
 /// `erts_is_scheduler_bound(esdp)`: `esdp->cpu_id >= 0`.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_is_scheduler_bound), OTP-29.1.1.
+#[cfg(target_os = "linux")]
 fn erts_is_scheduler_bound(esdp: &ErtsSchedulerData) -> bool {
     esdp.cpu_id.get().is_some_and(|cpu| cpu.is_some())
+}
+
+/// Without thread affinity no scheduler is bound to a CPU.
+#[cfg(not(target_os = "linux"))]
+fn erts_is_scheduler_bound(_esdp: &ErtsSchedulerData) -> bool {
+    false
 }
 
 /// Whether a thread created now must unbind itself: the creator is a bound scheduler.

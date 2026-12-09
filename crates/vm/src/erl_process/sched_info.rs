@@ -246,7 +246,8 @@ fn print_current_process_info(to: &mut impl Write, esdp: &ErtsSchedulerData) {
 
 /// `ERTS_DIRTY_CPU_RUNQ` / `ERTS_DIRTY_IO_RUNQ`.
 // Port of erts/emulator/beam/erl_process.h (ERTS_DIRTY_CPU_RUNQ, ERTS_DIRTY_IO_RUNQ),
-// OTP-29.1.1.
+// OTP-29.1.1. Only the crash dump's scheduler section uses it, which Darwin skips.
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) fn erts_dirty_runq(kind: super::DirtyKind) -> &'static ErtsRunQueue {
     super::run_queue::dirty_run_queue(kind)
 }

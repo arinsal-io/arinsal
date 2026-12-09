@@ -17,9 +17,7 @@ use arinsal_packet::{
 use arinsal_term::Term;
 use std::collections::VecDeque;
 
-#[cfg(target_os = "linux")]
-use std::os::fd::IntoRawFd;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
@@ -145,6 +143,8 @@ const OPT_RAW: u8 = 34;
 const OPT_SEND_TIMEOUT_CLOSE: u8 = 35;
 const OPT_MSGQ_HIGH: u8 = 36;
 const OPT_MSGQ_LOW: u8 = 37;
+// HAVE_SETNS: Linux only.
+#[cfg(target_os = "linux")]
 const OPT_NETNS: u8 = 38;
 const OPT_SHOW_ECONNRESET: u8 = 39;
 const OPT_LINE: u8 = 40;
