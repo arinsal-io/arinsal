@@ -25,7 +25,11 @@ fn lists_stp() -> Option<LoaderState> {
         .ok()?;
     let path = String::from_utf8(output.stdout).ok()?;
     let bytes = std::fs::read(path.trim()).ok()?;
-    LoaderState::read_outside_node(&bytes, false).ok()
+    let mut stp = LoaderState::new();
+    crate::beamfile_read(&bytes, &mut stp.beam).ok()?;
+    stp.prepare_code_tables(false, crate::CoverageMode::None)
+        .ok()?;
+    Some(stp)
 }
 
 /// An operation with the given operands, as a rule leaves it for a generator.

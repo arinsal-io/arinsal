@@ -313,8 +313,17 @@ impl std::ops::DerefMut for InstanceGuard {
     }
 }
 
+/// Every owner of a scheduler instance is blocked: thread progress is blocked, as
+/// erl_alloc.c erts_allocator_info requires (`ERTS_LC_ASSERT(erts_thr_progress_is_blocking())`),
+/// or the crash dump blocked it (erts_thr_progress_fatal_error_block).
+fn owner_blocked() -> bool {
+    arinsal_thr_progress::erts_thr_progress_is_blocking()
+        || arinsal_thr_progress::erl_init::erts_is_crash_dumping()
+}
+
 /// Takes the `Allctr_t` at `owner` for the calling thread, locking `allctr->mutex` iff
-/// `allctr->thread_safe`; a scheduler instance is only taken by its owner.
+/// `allctr->thread_safe`; a scheduler instance is only taken by its owner, or by any thread
+/// while its owner is blocked ([`owner_blocked`]).
 // Port of the `allctr->thread_safe` guard of erl_alloc_util.c (erts_alcu_alloc_thr_pref,
 // erts_alcu_check_delayed_dealloc), OTP-29.1.1.
 #[inline(always)]
@@ -323,7 +332,7 @@ fn lock_allctr(owner: usize) -> InstanceGuard {
         Some(crate::raw::allctr_mutex(owner).lock())
     } else {
         debug_assert!(
-            owns_instance(crate::raw::allctr(owner).ix),
+            owns_instance(crate::raw::allctr(owner).ix) || owner_blocked(),
             "scheduler instance {} touched by a thread that does not own it",
             crate::raw::allctr(owner).ix
         );
@@ -517,7 +526,7 @@ impl ThreadSpecificAllocators {
                     (pooled && !thread_specific_free).then_some(cpool),
                     states + instance * crate::raw::ALLCTR_STATE_SIZE,
                 );
-                allocator.set_tspec(thread_specific);
+                allocator.set_tspec(if thread_specific { count } else { 0 });
                 // Port of the `ix != 0 || init->mmbc0` condition in `erts_alcu_start`,
                 // erl_alloc_util.c:6927-6944, OTP-29.1.1. `mmbc0` defaults on in
                 // `ERTS_AU_INIT__`; `set_default_ets_alloc_opts` alone clears it (erl_alloc.c:402-412).
@@ -694,12 +703,8 @@ impl ThreadSpecificAllocators {
         let fix = crate::raw::allctr_fix(owner);
         let ptr = if !fix.is_empty() {
             let fix = fix.get(fix_ix).ok_or(AllocError::InvalidAllocation)?;
-            if fix.type_size.get() == 0 {
-                fix.type_size.set(size);
-            }
-            if fix.type_size.get() != size {
-                return Err(AllocError::InvalidAllocation);
-            }
+            // fix_cpool_alloc / fix_nocpool_alloc: ASSERT(size == fix->type_size).
+            debug_assert_eq!(fix.type_size.get(), size, "{allocation_type:?} block size");
             allctr.inc_alloc_calls();
             if allctr.cpool_enabled() {
                 fix_cpool_alloc(&mut allctr, fix_ix, fix, size)?
@@ -1156,18 +1161,18 @@ impl ThreadSpecificAllocators {
         (instance, self.allctr[instance])
     }
 
-    /// Bytes of blocks of allocator number `alloc_ix` in this allocator's instances, from the
+    /// Bytes of blocks of allocator number `alloc_no` in this allocator's instances, from the
     /// last instance down as `alcu_size` visits `tspec->allctr[i]`: `erts_alcu_current_size` on
     /// the allocator's own instances, `erts_alcu_foreign_size` on another's. Thread-safe
     /// instances are read under their mutex, scheduler-local ones on their owner or while it
     /// is stopped.
     // Port of erts/emulator/beam/erl_alloc.c (alcu_size) and erl_alloc_util.c
     // (erts_alcu_foreign_size, erts_alcu_current_size), OTP-29.1.1.
-    pub(crate) fn alcu_blocks_size(&self, alloc_ix: usize) -> usize {
+    pub(crate) fn alcu_blocks_size(&self, alloc_no: usize) -> usize {
         self.allctr
             .iter()
             .rev()
-            .map(|&allctr| crate::alloc_util::erts_alcu_foreign_size(allctr, alloc_ix).blocks)
+            .map(|&allctr| crate::alloc_util::erts_alcu_foreign_size(allctr, alloc_no).blocks)
             .sum()
     }
 
@@ -1184,9 +1189,14 @@ impl ThreadSpecificAllocators {
 
     /// Returns allocator information with the shared `{mbcs_pool, ...}` section.
     ///
-    /// Gathered on the owner of `instance`; see [`ThreadSpecificAllocators::drain_deallocations`].
+    /// Gathered on the owner of `instance` (see
+    /// [`ThreadSpecificAllocators::drain_deallocations`]), or on any thread while thread
+    /// progress is blocked, as erl_alloc.c erts_allocator_info reads every instance for the
+    /// crash dump and `system_info(info)`: the owner is then blocked and does not touch it.
+    // Port of erts/emulator/beam/erl_alloc.c (erts_allocator_info:
+    // ERTS_LC_ASSERT(erts_thr_progress_is_blocking())), OTP-29.1.1.
     pub fn info(&self, instance: usize, begin_max_period: bool) -> AllocatorInfo {
-        assert!(!self.lock_free(instance) || owns_instance(instance));
+        assert!(!self.lock_free(instance) || owns_instance(instance) || owner_blocked());
         self.lock_instance(instance).info(begin_max_period)
     }
 
@@ -1343,14 +1353,14 @@ pub(crate) fn fix_lists(allocator: &str) -> Box<[FixList]> {
     if allocator != "fix_alloc" {
         return Box::default();
     }
-    let fix: Box<[FixList]> = (0..FIX_TYPES).map(|_| FixList::default()).collect();
-    fix[crate::typed::ErtsAlcType::MONITOR.fix_type_ix()]
-        .type_size
-        .set(crate::typed::MONITOR_SIZE);
-    fix[crate::typed::ErtsAlcType::MINDIRECTION.fix_type_ix()]
-        .type_size
-        .set(crate::typed::MAGIC_INDIRECTION_SIZE);
-    fix
+    crate::typed::FIX_TYPE_SIZES
+        .iter()
+        .map(|&type_size| {
+            let fix = FixList::default();
+            fix.type_size.set(type_size);
+            fix
+        })
+        .collect()
 }
 
 /// `allctr->fix[fix_ix]` of the instance `allctr`.

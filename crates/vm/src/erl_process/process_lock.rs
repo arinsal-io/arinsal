@@ -268,8 +268,10 @@ impl Scheduler {
         *p.rcount_mut(held.status.as_mut().expect("STATUS held")) += 1;
         pause_receive_timer(&mut held.c_p(&p));
         let btm = held.btm.as_mut().expect("BTM held");
-        crate::erts_get_scheduler_data(|esdp| crate::pause_bif_timers(esdp, &p, btm))
-            .expect("suspend runs on a scheduler thread");
+        crate::erts_get_scheduler_data(|esdp| {
+            crate::erl_process::timer::erts_pause_bif_timers(esdp, &p, Some(btm))
+        })
+        .expect("suspend runs on a scheduler thread");
         activate_monitor(&mut held.c_p(&p));
         held.unlock(keep);
         Ok(())

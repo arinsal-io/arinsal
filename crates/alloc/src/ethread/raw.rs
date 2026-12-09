@@ -13,7 +13,9 @@ mod cond;
 #[path = "thread/raw.rs"]
 mod thread;
 
-pub use arinsal_thr_progress::ethread::{ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set};
+pub use arinsal_thr_progress::ethread::{
+    erts_mtx_lock, erts_mtx_unlock, ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
+};
 pub use cond::{EthrCond, ethr_cond_destroy, ethr_cond_wait};
 pub use thread::{
     ETHR_THR_NAME_MAX, EthrInitData, EthrThrOpts, ThrFunc, ethr_install_exit_handler,
@@ -44,36 +46,9 @@ const WAITERS: u32 = W_WAIT | R_WAIT;
 const MAX_FLAGS_SPIN: i32 = 10;
 const YIELD_AFTER_BUSY_LOOPS: i32 = 50;
 
-#[inline]
-pub(super) fn erts_mtx(lock: Pin<&super::ErtsMtx>) -> Pin<&EthrMutex> {
-    // SAFETY: the wrapper has one field and never moves it after pinning.
-    unsafe { lock.map_unchecked(|lock| &lock.0) }
-}
-
 pub(super) fn erts_cnd(condition: Pin<&super::ErtsCnd>) -> Pin<&EthrCond> {
     // SAFETY: the wrapper has one field and never moves it after pinning.
     unsafe { condition.map_unchecked(|condition| &condition.0) }
-}
-
-/// Acquire a raw mutex lock, as `erts_mtx_lock` does.
-///
-/// The caller should pair this with `erts_mtx_unlock` on the same thread before destroying the
-/// mutex.
-// Port of erts/emulator/beam/erl_threads.h (erts_mtx_lock), OTP-29.1.1.
-#[inline]
-pub fn erts_mtx_lock(lock: Pin<&super::ErtsMtx>) {
-    std::mem::forget(erts_mtx(lock).lock());
-}
-
-/// `erts_mtx_unlock` of an acquisition whose guard was forgotten.
-///
-/// # Safety
-/// The calling thread owns the mutex, and no guard of that acquisition is dropped later.
-// Port of erts/emulator/beam/erl_threads.h (erts_mtx_unlock), OTP-29.1.1.
-#[inline]
-pub unsafe fn erts_mtx_unlock(lock: Pin<&super::ErtsMtx>) {
-    // SAFETY: forwarded from the caller.
-    unsafe { erts_mtx(lock).unlock() }
 }
 
 pub(super) fn erts_rwmtx(lock: Pin<&super::ErtsRwMtx>) -> Pin<&EthrRwMutex> {

@@ -190,7 +190,12 @@ pub(super) fn park() -> ! {
         // SAFETY: read_fd is a valid descriptor created by initialize.
         unsafe {
             libc::FD_ZERO(&mut read_set);
-            libc::FD_SET(read_fd, &mut read_set);
+            // Darwin's FD_SET leaves a descriptor past FD_SETSIZE out of the set
+            // (__darwin_check_fd_set), so select fails with EINVAL and the loop gives up the pipe
+            // as sys.c does, for example when the emulator starts with over 1024 files open.
+            if (read_fd as usize) < libc::FD_SETSIZE {
+                libc::FD_SET(read_fd, &mut read_set);
+            }
         }
         // SAFETY: select waits on the initialized pipe descriptor.
         let selected = unsafe {

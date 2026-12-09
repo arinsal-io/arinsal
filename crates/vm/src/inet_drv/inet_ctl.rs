@@ -1348,7 +1348,7 @@ fn put_opt_int32(dest: &mut Vec<u8>, opt: u8, ival: i32) {
 }
 
 /// `{ok, [Opt, Value]..}` of the requested options; a socket option `getsockopt` fails on is
-/// left out (`TRUNCATE_TO(0)`). `None` is the C `RETURN_ERROR()`.
+/// left out (`TRUNCATE_TO(0)`), except `multicast_if` whose `ptr` is past the reserved places. `None` is the C `RETURN_ERROR()`.
 // Port of erts/emulator/drivers/common/inet_drv.c:9071 (inet_fill_opts), OTP-29.1.1.
 pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option<Vec<u8>> {
     let desc = d.inet_ref();
@@ -1593,15 +1593,17 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
                 } else {
                     return None;
                 };
-                // C writes the family into the 4 extra places and `mif` past `dest_used`,
-                // so erl replies uninitialised bytes as the value (`{ok,[{multicast_if,
-                // {162,235,232,89}}]}`); the value goes into its 4 places here, which is the
-                // layout prim_inet decodes (`dec_value(mif, [A,B,C,D, Domain..])`).
-                if let Some(mif) = sock_getopt_int(s, proto, ty) {
-                    dest.push(opt);
-                    put_i32(&mut dest, mif);
-                    put_i32(&mut dest, i32::from(family));
-                }
+                // C: `*ptr++ = opt; PLACE_FOR(4,ptr);` moves `ptr` past the 4 value places to
+                // the family, so `TRUNCATE_TO(0,ptr)` after a failed getsockopt keeps `dest_used`
+                // at the end of the family: the entry is replied whether or not getsockopt works
+                // (`mif` is written past `dest_used`). The 4 value places are never written in
+                // C (erl replies indeterminate bytes there, `{multicast_if,{162,235,232,89}}`);
+                // they hold `mif` here (0 when getsockopt fails), which is the layout prim_inet
+                // decodes (`dec_value(mif, [A,B,C,D, Domain..])`).
+                let mif = sock_getopt_int(s, proto, ty).unwrap_or(0);
+                dest.push(opt);
+                put_i32(&mut dest, mif);
+                put_i32(&mut dest, i32::from(family));
                 continue;
             }
             OPT_LINGER => {

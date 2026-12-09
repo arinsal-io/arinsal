@@ -22,6 +22,47 @@ struct LiteralArea {
     end: *mut u64,
 }
 
+/// The literal areas one `erts_debug_foreach_persistent_term_off_heap` walk has reported, so a
+/// area reachable from the table, the delete queue and the release queue is reported once.
+// Port of erts/emulator/beam/erl_bif_persistent.c (accessed_literal_areas,
+// erts_debug_have_accessed_literal_area, erts_debug_save_accessed_literal_area), OTP-29.1.1.
+#[derive(Default)]
+pub struct AccessedLiteralAreas(Vec<usize>);
+
+impl AccessedLiteralAreas {
+    /// `func(lap->off_heap)` unless the area at `area` was reported before.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (debug_area_off_heap), OTP-29.1.1.
+    pub(super) fn debug_area_off_heap(&mut self, area: usize, func: &mut impl FnMut(usize)) {
+        if !self.0.contains(&area) {
+            // `area` is the address of a live literal-area header: the caller reached it from a
+            // table bucket, a queued delete op or a release queue entry while thread progress
+            // is blocked.
+            func(
+                literal_area(NonNull::new(area as *mut LiteralArea).expect("literal area address"))
+                    .off_heap,
+            );
+            self.0.push(area);
+        }
+    }
+
+    /// `ref->literal_area` of a release-queue entry, `lareas[i]` of the collector's areas.
+    pub(super) fn literal_area_off_heap(
+        &mut self,
+        area: &LiteralAreaOwner,
+        func: &mut impl FnMut(usize),
+    ) {
+        self.debug_area_off_heap(area.address(), func);
+    }
+
+    /// `ERTS_COPY_LITERAL_AREA()`, a published area the collector still owns.
+    pub(super) fn copy_literal_area_off_heap(&mut self, func: &mut impl FnMut(usize)) {
+        let area = arinsal_term::raw::copy_literal_area_ptr();
+        if !area.is_null() {
+            self.debug_area_off_heap(area.addr(), func);
+        }
+    }
+}
+
 /// One occupied bucket, pointing at the tuple at the head of its literal area.
 #[derive(Clone, Copy)]
 pub struct Bucket(Term);
@@ -46,10 +87,9 @@ impl Bucket {
     }
 
     fn range(self) -> (usize, usize) {
-        let area = self.area().as_ptr();
-        // SAFETY: the live bucket keeps its literal area allocated.
-        let end = unsafe { (*area).end };
-        (area.wrapping_add(1).addr(), end.addr())
+        let area = self.area();
+        let end = literal_area(area).end;
+        (area.as_ptr().wrapping_add(1).addr(), end.addr())
     }
 }
 
@@ -162,6 +202,23 @@ impl ReleaseLiteralAreaQueue {
         Some(node)
     }
 
+    // Port of erts/emulator/beam/beam_bif_load.c (erts_debug_foreach_release_literal_area_off_heap:
+    // the `release_literal_areas.first` loop under `release_literal_areas.mtx`), OTP-29.1.1.
+    pub(super) fn debug_foreach_off_heap(
+        &self,
+        accessed: &mut AccessedLiteralAreas,
+        func: &mut impl FnMut(usize),
+    ) {
+        let links = self.links.lock().expect("literal release queue poisoned");
+        let mut node = links.first;
+        while node != 0 {
+            // SAFETY: the queue lock keeps every linked node live.
+            let node_ref = unsafe { &*(node as *const ErtsLiteralAreaRef) };
+            accessed.literal_area_off_heap(&node_ref.literal_area, func);
+            node = node_ref.next;
+        }
+    }
+
     pub(super) fn switch_area(&self) -> bool {
         let Some(node) = self.pop() else {
             return set_copy_literal_area(None);
@@ -198,11 +255,18 @@ fn set_copy_literal_area(area: Option<LiteralAreaOwner>) -> bool {
     !area.is_null()
 }
 
+/// The header of a live literal area.
+fn literal_area<'a>(area: NonNull<LiteralArea>) -> &'a LiteralArea {
+    // SAFETY: every caller holds a live literal area: a bucket, its unique owner, an
+    // OldLiteral, or a walk that blocks thread progress.
+    unsafe { &*area.as_ptr() }
+}
+
 impl Drop for Stored {
     fn drop(&mut self) {
         let area = self.0.area();
         // SAFETY: this is the unique owner of the live literal area and its off-heap chain.
-        unsafe { cleanup_off_heap(area.as_ref().off_heap) };
+        unsafe { cleanup_off_heap(literal_area(area).off_heap) };
         arinsal_term::validate::forget_stable_range(area.as_ptr().wrapping_add(1).addr());
         erts_free(ErtsAlcType::LITERAL, area.cast());
     }
@@ -301,6 +365,51 @@ impl Store {
     ) -> Option<(*mut (), *mut ErtsThrPrgrLaterOp, Option<usize>)> {
         self.apply_update(data.cast())
             .map(|op| self.delete_queue.append(op))
+    }
+
+    /// The off-heap list of every literal area of the active table, then of the tables and
+    /// literals the delete queue holds, each once.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (erts_debug_foreach_persistent_term_off_heap:
+    // `the_hash_table` and `delete_queue_head`), OTP-29.1.1.
+    pub fn debug_foreach_table_off_heap(
+        &self,
+        accessed: &mut AccessedLiteralAreas,
+        mut func: impl FnMut(usize),
+    ) {
+        self.active_table()
+            .debug_foreach_off_heap(accessed, &mut func);
+        self.delete_queue.debug_foreach(|op| {
+            op.debug_foreach_off_heap(accessed, &mut func);
+        });
+    }
+
+    /// The off-heap lists of the areas of the table a queued `table_updater` later op carries
+    /// as `data` ([`Store::schedule_update`]); the caller blocks thread progress, so the table
+    /// is live.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (debug_handle_table), OTP-29.1.1.
+    pub fn debug_handle_table(
+        &self,
+        data: *mut (),
+        accessed: &mut AccessedLiteralAreas,
+        mut func: impl FnMut(usize),
+    ) {
+        TableRef::from_ptr(data.cast()).debug_foreach_off_heap(accessed, &mut func);
+    }
+
+    /// The off-heap lists of the literal areas waiting for release, then of the area the
+    /// collector copies from and the one it blocks on.
+    // Port of erts/emulator/beam/beam_bif_load.c (erts_debug_foreach_release_literal_area_off_heap),
+    // OTP-29.1.1.
+    pub fn debug_foreach_release_literal_area_off_heap(
+        &self,
+        accessed: &mut AccessedLiteralAreas,
+        mut func: impl FnMut(usize),
+    ) {
+        self.retired.debug_foreach_off_heap(accessed, &mut func);
+        accessed.copy_literal_area_off_heap(&mut func);
+        if let Some(area) = &self.lock_collector().block_area {
+            accessed.literal_area_off_heap(area, &mut func);
+        }
     }
 
     /// Delete the ready prefix and return the number of literal areas queued for release.
@@ -428,9 +537,21 @@ impl DeleteOp {
         }
     }
 
+    fn kind(&self) -> &DeleteType {
+        // SAFETY: the handle owns the node, or the caller holds the delete queue lock, and the
+        // node is not freed before its own delete runs.
+        unsafe { &self.0.as_ref().kind }
+    }
+
+    /// The area of a Tuple node's `OldLiteral`.
+    fn old_area(&self) -> NonNull<LiteralArea> {
+        // SAFETY: a Tuple node is embedded in a live OldLiteral that owns its area until the
+        // delete op runs.
+        unsafe { (*self.old_literal()).area }
+    }
+
     pub(super) fn delete(self, mut visit: impl FnMut(Stored)) {
-        // SAFETY: neither the delete queue nor thread progress holds the detached node.
-        match unsafe { &self.0.as_ref().kind } {
+        match self.kind() {
             DeleteType::Table => {
                 let old = Table::from_raw(self.table_ref().as_ptr());
                 old.as_ref().literals_to_delete().for_each(visit);
@@ -448,9 +569,23 @@ impl DeleteOp {
         }
     }
 
+    // Port of erts/emulator/beam/erl_bif_persistent.c (debug_delete_op_foreach_off_heap),
+    // OTP-29.1.1.
+    pub(super) fn debug_foreach_off_heap(
+        &self,
+        accessed: &mut AccessedLiteralAreas,
+        func: &mut impl FnMut(usize),
+    ) {
+        match self.kind() {
+            DeleteType::Table => self.table_ref().debug_foreach_off_heap(accessed, func),
+            DeleteType::Tuple => {
+                accessed.debug_area_off_heap(self.old_area().as_ptr().addr(), func)
+            }
+        }
+    }
+
     pub(super) fn cleanup_bytes(&self) -> Option<usize> {
-        // SAFETY: cleanup size is computed before scheduling, while the object is owned here.
-        match unsafe { &self.0.as_ref().kind } {
+        match self.kind() {
             DeleteType::Table => {
                 let table = self.table_ref();
                 let (first, count) = table.deletion_range();
@@ -461,10 +596,8 @@ impl DeleteOp {
                 }
             }
             DeleteType::Tuple => {
-                // SAFETY: this is a Tuple node in a live OldLiteral.
-                let area = unsafe { (*self.old_literal()).area };
-                // SAFETY: the OldLiteral owns this area until the delete op runs.
-                let end = unsafe { area.as_ref().end };
+                let area = self.old_area();
+                let end = literal_area(area).end;
                 Some(end.addr() - area.as_ptr().addr() + size_of::<OldLiteral>())
             }
         }
@@ -527,6 +660,14 @@ impl DeleteQueue {
             }
             DeleteList(Some(first))
         }
+    }
+
+    /// Every table or literal a queued op holds, for `debug_delete_op_foreach_off_heap`.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (erts_debug_foreach_persistent_term_off_heap:
+    // the `delete_queue_head` loop under `delete_queue_mtx`), OTP-29.1.1.
+    pub(super) fn debug_foreach(&self, f: impl FnMut(DeleteOp)) {
+        let queue = self.0.lock().unwrap();
+        DeleteList(queue.head).for_each(f);
     }
 
     /// Every queued op, for a store dropped with no reader left.
@@ -596,6 +737,20 @@ impl TableRef {
             .find_map(|index| self.bucket(index).map(|bucket| (index + 1, bucket)))
     }
 
+    // Port of erts/emulator/beam/erl_bif_persistent.c (debug_table_foreach_off_heap),
+    // OTP-29.1.1.
+    pub(super) fn debug_foreach_off_heap(
+        self,
+        accessed: &mut AccessedLiteralAreas,
+        func: &mut impl FnMut(usize),
+    ) {
+        for index in 0..self.allocated() {
+            if let Some(bucket) = self.bucket(index) {
+                accessed.debug_area_off_heap(bucket.area().as_ptr().addr(), func);
+            }
+        }
+    }
+
     pub(super) fn add_entry(self) {
         // SAFETY: the caller holds update permission for this live table.
         unsafe { (*self.as_ptr()).num_entries.fetch_add(1, Ordering::Relaxed) };
@@ -629,6 +784,28 @@ impl TableRef {
     fn set_bucket(self, index: usize, value: Term) {
         // SAFETY: the bucket has been initialized and the table is live.
         unsafe { (*self.bucket_ptr(index)).store(value.tagged_word(), Ordering::Release) };
+    }
+
+    /// `erts_init_persistent_dumping`: overwrite the bucket words of this table with the
+    /// `ErtsLiteralArea` addresses of its occupied buckets, packed at the front, and return
+    /// them. The table is unusable afterwards; only a crash dump, with every other thread
+    /// blocked, calls this.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (erts_init_persistent_dumping),
+    // OTP-29.1.1.
+    pub(super) fn init_persistent_dumping(self) -> &'static mut [usize] {
+        let mut n = 0;
+        for index in 0..self.allocated() {
+            let bucket = self.get_bucket(index);
+            if bucket.tagged_word() & 3 == 2 {
+                let area = Bucket(bucket).area().as_ptr().addr();
+                // SAFETY: slot `n <= index` was read already; the crash dump owns the table.
+                unsafe { (*self.bucket_ptr(n)).store(area as u64, Ordering::Relaxed) };
+                n += 1;
+            }
+        }
+        // SAFETY: the first `n` bucket words now hold area addresses; the table is never freed
+        // or read again as a table once the crash dump runs.
+        unsafe { std::slice::from_raw_parts_mut(self.bucket_ptr(0).cast::<usize>(), n) }
     }
 
     pub(super) fn bucket(self, index: usize) -> Option<Bucket> {

@@ -87,8 +87,13 @@ impl BeamModuleAssembler {
             e.mov_const(Gpr::x(9), header)?;
             e.str_uoff(Gpr::x(9), Gpr::x(23), 0)
         })?;
-        let relocation = self.code.ldr_literal_reloc(Gpr::x(9))?;
-        self.lambdas.entry(lambda).or_default().push(relocation);
+        if let Some(relocation) = self.code.ldr_patched_constant(
+            Gpr::x(9),
+            super::module::constant_kind::FUN_ENTRY,
+            u64::from(lambda),
+        )? {
+            self.lambdas.entry(lambda).or_default().push(relocation);
+        }
         self.code.emit(|e| e.str_uoff(Gpr::x(9), Gpr::x(23), 8))?;
         for (index, source) in env.iter().copied().enumerate() {
             let value = self.source_reg(source)?;

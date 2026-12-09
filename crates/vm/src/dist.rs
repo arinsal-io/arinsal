@@ -1893,12 +1893,8 @@ fn info_dist_entry(to: &mut Vec<u8>, dep: &node_tables::DistEntry, visible: bool
     to.extend_from_slice(b"Name: ");
     to.extend(&sysname);
     to.push(b'\n');
-    // erts reads `dep->mld` with no lock; only the crash-dumping thread may here.
-    let mld = if crate::erl_crash_dump::erts_is_crash_dumping() {
-        dep.rw_crash_dumping().mld.clone()
-    } else {
-        dep.rlock().mld.clone()
-    };
+    // erts reads `dep->mld` with no lock.
+    let mld = dep.rw_unlocked().mld.as_deref();
     if !connected && cid == Term::NIL {
         if mld.is_some() {
             to.extend_from_slice(b"Error: Got links/monitors to not connected node:");
@@ -1912,8 +1908,8 @@ fn info_dist_entry(to: &mut Vec<u8>, dep: &node_tables::DistEntry, visible: bool
     to.push(b'\n');
     erts_print_node_info(to, dep.sysname);
     if let Some(mld) = mld {
-        print_monitor_info(to, &mld);
-        print_link_info(to, &mld);
+        print_monitor_info(to, mld);
+        print_link_info(to, mld);
     }
 }
 
@@ -2000,9 +1996,9 @@ pub(crate) fn distribution_info() -> Vec<u8> {
         return to;
     }
     let this_dep = node_tables::erts_this_dist_entry();
-    // erts walks the lists with no lock. The crash-dumping thread has every other managed
-    // thread blocked; `system_info(dist)` runs with the system live and takes the read lock.
-    let table = node_tables::erts_dist_table_read(!crate::erl_crash_dump::erts_is_crash_dumping());
+    // erts walks the lists with no lock: the crash dump and `system_info(dist)` both run with
+    // every other managed thread blocked.
+    let table = node_tables::erts_dist_table_read(false);
     table.walk(DeList::Visible, |dep| {
         info_dist_entry(&mut to, dep, true, true)
     });
@@ -3318,6 +3314,16 @@ fn dist_port_commandv(port: &crate::port::Port, obuf: ErtsDistOutputBuf) -> usiz
 /// busy entry are resumed. The bytes taken off the queues are subtracted from `qsize` and
 /// `total_qsize` (`update_qsizes`). Returns the reductions used, `initial_reds - reds`.
 // Port of erts/emulator/beam/dist.c (erts_dist_command), OTP-29.1.1.
+/// One buffer written to the distribution port: `erts_atomic64_inc_nob(&dep->out)` and
+/// `esdp->io.out += size` on the scheduler running the port task.
+// Port of erts/emulator/beam/dist.c:4057-4059, 4132-4134 (erts_dist_command), OTP-29.1.1.
+#[inline]
+fn erts_dist_cmd_written(dep: &node_tables::DistEntry, size: usize) {
+    dep.out.fetch_add(1, Ordering::Relaxed);
+    crate::erts_get_scheduler_data(|esdp| esdp.io.add_out(size as u64))
+        .expect("erts_dist_command runs on a scheduler");
+}
+
 pub(crate) fn dist_cmd(port: &crate::port::Port, initial_reds: i32) -> i32 {
     let port_id = port.id();
     let initial = i64::from(initial_reds);
@@ -3353,8 +3359,6 @@ pub(crate) fn dist_cmd(port: &crate::port::Port, initial_reds: i32) -> i32 {
     // `obufsize` / `ignore_obufsize`: bytes removed from the queues, subtracted from
     // `total_qsize` / `qsize` before returning; negative when a finalize grew a buffer.
     let (mut obufsize, mut ignore_obufsize) = (0i64, 0i64);
-    // `erts_atomic64_inc_nob(&dep->out)` per buffer written.
-    let mut out = 0u64;
     let mut sched_flags = port.sched_flags();
     let busy_port = |flags: u32| flags & crate::drv::port_task::PTS_FLG_BUSY_PORT != 0;
     let exit_port = |flags: u32| flags & crate::drv::port_task::PTS_FLG_EXIT != 0;
@@ -3397,7 +3401,7 @@ pub(crate) fn dist_cmd(port: &crate::port::Port, initial_reds: i32) -> i32 {
         while let Some(fob) = foq.pop_front() {
             add_obuf_sizes(&fob, &mut obufsize, &mut ignore_obufsize);
             let size = send.expect("a connected port has dep->send")(port, fob);
-            out += 1;
+            erts_dist_cmd_written(&dep, size);
             reds -= erts_port_reds_dist_cmd_data(size);
             sched_flags = port.sched_flags();
             preempt = reds < 0 || exit_port(sched_flags);
@@ -3431,7 +3435,7 @@ pub(crate) fn dist_cmd(port: &crate::port::Port, initial_reds: i32) -> i32 {
                 }
                 let ob = oq.pop_front().expect("the front buffer was finalized");
                 let size = send.expect("a connected port has dep->send")(port, ob);
-                out += 1;
+                erts_dist_cmd_written(&dep, size);
                 reds -= erts_port_reds_dist_cmd_data(size);
                 sched_flags = port.sched_flags();
                 preempt = reds <= 0 || exit_port(sched_flags);
@@ -3509,7 +3513,6 @@ pub(crate) fn dist_cmd(port: &crate::port::Port, initial_reds: i32) -> i32 {
             *finalized_out_queue = foq;
         });
     });
-    dep.out.fetch_add(out, Ordering::Relaxed);
     if obufsize != 0 {
         let q = dep.qlock();
         update_qsizes(&dep, &q, None, None, -obufsize, -ignore_obufsize);

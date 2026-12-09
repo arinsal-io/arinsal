@@ -19,7 +19,7 @@ use std::sync::{Mutex, OnceLock};
 use std::task::Poll;
 
 use arinsal_term::{LiteralAreaOwner, Term, TermError, exact_eq, internal_hash};
-pub use raw::{Bucket, TableRef};
+pub use raw::{AccessedLiteralAreas, Bucket, TableRef};
 use raw::{
     CopyTableCtx, CopyType, DeleteOp, DeleteQueue, FastUpdate, HashTable, ReleaseLiteralAreaQueue,
     Stored, Table,
@@ -336,6 +336,16 @@ impl Store {
             .lookup(key)
             .1
             .map(|tuple| tuple.pair().1)
+    }
+
+    /// `erts_init_persistent_dumping()`: the `ErtsLiteralArea` addresses of every stored
+    /// term (`erts_persistent_areas`, `erts_num_persistent_areas`), written over the active
+    /// table's own bucket array. Only the crash dump calls this, with every other thread
+    /// blocked; the table is not read as a table again.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (erts_init_persistent_dumping),
+    // OTP-29.1.1.
+    pub fn erts_init_persistent_dumping(&self) -> &'static mut [usize] {
+        self.active_table().init_persistent_dumping()
     }
 
     fn active_table(&self) -> TableRef {

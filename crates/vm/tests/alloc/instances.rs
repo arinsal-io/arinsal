@@ -189,7 +189,10 @@ fn cross_thread_handle_bench() {
                 let blocks: Vec<_> = (0..batch)
                     .map(|_| {
                         if fixed {
-                            producer.fix_alloc_with_ptr_at(1, 0, 80).unwrap().0
+                            producer
+                                .fix_alloc_with_ptr_at(1, 0, arinsal_alloc::typed::PROC_SIZE)
+                                .unwrap()
+                                .0
                         } else {
                             producer.alloc(80).unwrap()
                         }
@@ -226,13 +229,17 @@ fn same_thread_fix_cycle_bench() {
     let allocators = four_fix_instances();
     on_owner(&allocators, 1, |allocators| {
         for _ in 0..10_000 {
-            let (handle, _) = allocators.fix_alloc_with_ptr_at(1, 0, 80).unwrap();
+            let (handle, _) = allocators
+                .fix_alloc_with_ptr_at(1, 0, arinsal_alloc::typed::PROC_SIZE)
+                .unwrap();
             allocators.fix_free_at(1, 0, handle).unwrap();
         }
         let cycles = 10_000_000usize;
         let started = std::time::Instant::now();
         for index in 0..cycles {
-            let (handle, payload) = allocators.fix_alloc_with_ptr_at(1, 0, 80).unwrap();
+            let (handle, payload) = allocators
+                .fix_alloc_with_ptr_at(1, 0, arinsal_alloc::typed::PROC_SIZE)
+                .unwrap();
             std::hint::black_box(payload);
             allocators.fix_free_at(1, 0, handle).unwrap();
             std::hint::black_box(index);
@@ -260,7 +267,12 @@ fn cross_thread_cycle_bench() {
         let (blocks, took) = on_owner(&allocators, 1, move |producer| {
             let started = std::time::Instant::now();
             let blocks: Vec<_> = (0..batch)
-                .map(|_| producer.fix_alloc_with_ptr_at(1, 0, 80).unwrap().0)
+                .map(|_| {
+                    producer
+                        .fix_alloc_with_ptr_at(1, 0, arinsal_alloc::typed::PROC_SIZE)
+                        .unwrap()
+                        .0
+                })
                 .collect();
             (blocks, started.elapsed())
         });
@@ -529,7 +541,11 @@ fn fixed_size_frees_from_many_threads_all_reach_the_owner() {
         (0..3)
             .map(|_| {
                 (0..per_thread)
-                    .map(|_| a.fix_alloc_with_ptr_at(1, 0, 80).unwrap().0)
+                    .map(|_| {
+                        a.fix_alloc_with_ptr_at(1, 0, arinsal_alloc::typed::PROC_SIZE)
+                            .unwrap()
+                            .0
+                    })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>()
@@ -587,7 +603,10 @@ fn fixed_size_frees_from_many_threads_all_reach_the_owner() {
     similar_asserts::assert_eq!(used, 0);
     // The free list keeps at most ERTS_ALCU_FIX_MAX_LIST_SZ blocks; the others went back to
     // the carrier.
-    similar_asserts::assert_eq!(allocated, 80 * ERTS_ALCU_FIX_MAX_LIST_SZ);
+    similar_asserts::assert_eq!(
+        allocated,
+        arinsal_alloc::typed::PROC_SIZE * ERTS_ALCU_FIX_MAX_LIST_SZ
+    );
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 0);
 }
 
@@ -813,8 +832,13 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
     ));
     let carrier = |payload: usize| erts_ablk_to_mbc(payload - ABLK_HDR_SZ);
     let live = on_owner(&fixed, 1, move |fixed| {
-        let mut blocks: Vec<_> = (0..256)
-            .map(|_| fixed.fix_alloc_with_ptr_at(1, fix_ix, 4096).unwrap())
+        // 1 MiB of `PROC` blocks, which spans several carriers.
+        let mut blocks: Vec<_> = (0..(1 << 20) / arinsal_alloc::typed::PROC_SIZE)
+            .map(|_| {
+                fixed
+                    .fix_alloc_with_ptr_at(1, fix_ix, arinsal_alloc::typed::PROC_SIZE)
+                    .unwrap()
+            })
             .collect();
         let main = carrier(blocks[0].1 as usize);
         let ix = blocks
@@ -834,7 +858,8 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
         similar_asserts::assert_eq!(fixed.info(1, false).mbcs_pool.unwrap().carriers, 1);
         live.0
     });
-    let alloc_ix = |name: &str| ALLOCATOR_NAMES.iter().position(|n| *n == name).unwrap();
+    // The statistics slot is `alloc_no - ERTS_ALC_A_MIN`: `sys_alloc` is slot 0.
+    let alloc_ix = |name: &str| 1 + ALLOCATOR_NAMES.iter().position(|n| *n == name).unwrap();
     let (fix_alloc, std_alloc) = (alloc_ix("fix_alloc"), alloc_ix("std_alloc"));
     let (new_block, foreign_allctr) = on_owner(&foreign, 1, move |foreign| {
         similar_asserts::assert_eq!(foreign.info(1, false).mbcs.carriers, 0);

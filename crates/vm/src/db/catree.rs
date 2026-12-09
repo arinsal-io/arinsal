@@ -21,6 +21,7 @@ use arinsal_term::{MagicBin, ProcessHeapHandle, TermBuilder};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 mod raw;
+pub(in crate::db) use raw::erts_db_foreach_thr_prgr_offheap_catree;
 use raw::{
     BaseNodeRoot, CATreeRoot, ERL_DB_CATREE_HIGH_CONTENTION_LIMIT,
     ERL_DB_CATREE_LOCK_GRAVITY_CONTRIBUTION, ERL_DB_CATREE_LOCK_GRAVITY_PATTERN,

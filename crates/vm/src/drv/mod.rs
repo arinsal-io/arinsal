@@ -79,6 +79,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 pub use binary::ErlDrvBinary;
 pub use ext::{BUSY_MSGQ_DISABLED, ErlDrvMonitor, InitAck};
+pub(crate) use ext::{BUSY_MSGQ_LIM_MAX, BUSY_MSGQ_LIM_MIN};
 use linebuf::LineBuf;
 pub use native::{SELECT_READ, SELECT_USE, SELECT_USE_NO_CALLBACK, SELECT_WRITE};
 pub(crate) use select::{ErtsResource, nif_select};
@@ -109,6 +110,8 @@ pub const ERL_DE_DYNAMIC_ERROR_OFFSET: i32 = -10;
 /// `PORT_CONTROL_FLAG_BINARY`.
 pub const PORT_CONTROL_FLAG_BINARY: i32 = layout::PORT_CONTROL_FLAG_BINARY as i32;
 const ERL_DRV_FLAG_USE_PORT_LOCKING: i32 = layout::ERL_DRV_FLAG_USE_PORT_LOCKING as i32;
+/// `ERL_DRV_FLAG_NO_BUSY_MSGQ` (erl_driver.h).
+pub(crate) const ERL_DRV_FLAG_NO_BUSY_MSGQ: i32 = 1 << 2;
 const DRIVER_CALL_KEEP_BUFFER: c_uint = layout::DRIVER_CALL_KEEP_BUFFER as c_uint;
 /// `ERL_ONHEAP_BINARY_LIMIT` (erl_bits.h): binaries above it are reference counted.
 pub const ERL_ONHEAP_BINARY_LIMIT: usize = 64;
@@ -907,7 +910,11 @@ impl Port {
             cold: PortLocked::new(None),
             msgq_low: AtomicUsize::new(ext::MSGQ_LIMITS_DEFAULT.low),
             msgq_high: AtomicUsize::new(ext::MSGQ_LIMITS_DEFAULT.high),
-            bpq_off: std::sync::atomic::AtomicBool::new(false),
+            // io.c:317-321 (create_port): a driver with ERL_DRV_FLAG_NO_BUSY_MSGQ gets no busy
+            // port queue (`prt->sched.taskq.bpq` stays NULL).
+            bpq_off: std::sync::atomic::AtomicBool::new(
+                driver.flags() & ERL_DRV_FLAG_NO_BUSY_MSGQ != 0,
+            ),
         }
     }
 
@@ -942,20 +949,25 @@ impl Port {
         self.id.store(id.tagged_word(), Ordering::Relaxed);
     }
 
-    /// Account driver output to the connected process while holding the port lock.
-    // Port of erts/emulator/beam/io.c (driver_output2, driver_outputv), OTP-29.1.1.
+    /// Account driver output to the connected process while holding the port lock:
+    /// `prt->bytes_in` and the scheduler's `esdp->io.in`.
+    // Port of erts/emulator/beam/io.c (driver_output2, driver_output_binary, driver_outputv),
+    // OTP-29.1.1.
     fn add_bytes_in(&self, count: usize) {
         let total = self.bytes_in.load(Ordering::Relaxed);
         self.bytes_in
             .store(total.wrapping_add(count as u64), Ordering::Relaxed);
+        crate::port::io::erts_io_bytes_in(count);
     }
 
-    /// Account command data sent to the driver while holding the port lock.
+    /// Account command data sent to the driver while holding the port lock:
+    /// `prt->bytes_out` and the scheduler's `esdp->io.out`.
     // Port of erts/emulator/beam/io.c (call_driver_output, call_driver_outputv), OTP-29.1.1.
     fn add_bytes_out(&self, count: usize) {
         let total = self.bytes_out.load(Ordering::Relaxed);
         self.bytes_out
             .store(total.wrapping_add(count as u64), Ordering::Relaxed);
+        crate::port::io::erts_io_bytes_out(count);
     }
 
     /// `prt->bytes_in` as read by `port_info` under the port lock.

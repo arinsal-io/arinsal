@@ -183,6 +183,14 @@ pub(crate) const TERM_TO_BINARY_LOOP_FACTOR: i64 = 32;
 pub(super) const DSIG_FRAGMENT_REDS: i64 = 10;
 
 impl ErtsDSigSendContext {
+    /// `ctx->dep` when `ctx->deref_dep`: the address of the entry the context keeps referenced.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_offheap: IsSendCtxBinary), OTP-29.1.1.
+    pub(crate) fn dist_entry_addr(&self) -> Option<usize> {
+        self.dep.as_ref().map(node_tables::DistEntryRef::addr)
+    }
+}
+
+impl ErtsDSigSendContext {
     /// `ctx->ctl = TUPLEn(&ctx->ctl_heap[0], make_small(op), fields...)` of an
     /// `erts_dsig_send_*` sender.
     // Port of erts/emulator/beam/dist.c (erts_dsig_send_link .. erts_dsig_send_spawn_reply,

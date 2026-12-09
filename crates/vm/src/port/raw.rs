@@ -346,6 +346,18 @@ impl PortDataCell {
         port_data_alloc_size(hsize) as u64
     }
 
+    /// `erts_port_data_offheap(prt)->first`: the off-heap list of the stored term's heap block,
+    /// 0 for an immediate or unset data word.
+    // Port of erts/emulator/beam/erl_bif_port.c (erts_port_data_offheap), OTP-29.1.1.
+    pub(crate) fn off_heap_first(&self) -> usize {
+        let word = self.0.load(Ordering::Acquire);
+        if word == 0 || word & 3 != 0 {
+            return 0;
+        }
+        // SAFETY: as for `read`: the caller blocks thread progress, which keeps the block alive.
+        unsafe { (*(word as *const PortDataBlock))._owners.first() }
+    }
+
     /// Atomically replace the immediate or heap-block pointer, matching `erts_atomic_xchg_wb`.
     // Port of erts/emulator/beam/erl_bif_port.c:720 (`port_set_data_2`), OTP-29.1.1.
     pub(super) fn swap(&self, new_word: u64) -> u64 {

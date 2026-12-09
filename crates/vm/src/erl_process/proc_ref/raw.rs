@@ -318,6 +318,20 @@ impl Process {
         unsafe { &(*self.native_abi_ptr()).sig_inq }
     }
 
+    /// The nodes of `p->sig_inq.first`, unlocked: the caller blocks thread progress, so no
+    /// sender or receiver changes the queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig),
+    // OTP-29.1.1.
+    pub(crate) fn erts_debug_foreach_sig_inq(
+        &self,
+        mut f: impl FnMut(std::ptr::NonNull<arinsal_term::message::SignalNode<crate::Event>>),
+    ) {
+        debug_assert!(arinsal_thr_progress::erts_thr_progress_is_blocking());
+        // SAFETY: thread progress is blocked, so this is the only access to the queue.
+        let queue = unsafe { &mut *self.sig_inq_cell().get() };
+        queue.nodes::<crate::Event>().for_each(&mut f);
+    }
+
     /// `p->sig_inq_buffers`.
     #[inline(always)]
     pub(crate) fn sig_inq_buffers(&self) -> &BufferArraySlot {

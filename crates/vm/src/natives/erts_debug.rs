@@ -1232,8 +1232,11 @@ fn gather_cinfo_finish(
     data: &mut GatherCinfoData,
 ) -> bool {
     if data.finish.is_none() {
-        let alloc_atoms =
-            std::array::from_fn(|ix| crate::atom_cache::put(arinsal_alloc::ALLOCATOR_NAMES[ix]));
+        // `ERTS_ALC_A2AD(ix + ERTS_ALC_A_MIN)`: slot 0 is `sys_alloc`.
+        let mut names = std::iter::once("sys_alloc").chain(arinsal_alloc::ALLOCATOR_NAMES);
+        let alloc_atoms = std::array::from_fn(|_| {
+            crate::atom_cache::put(names.next().expect("one name per statistics slot"))
+        });
         let mut hsz = 3 + iref.heap_size();
         for info in &data.info_list {
             // Free block histogram (empty tuple uses static global_empty_tuple = 0 heap words).

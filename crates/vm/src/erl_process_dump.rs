@@ -1,5 +1,14 @@
 // Port of erts/emulator/beam/erl_process_dump.c (erts_process_memory), OTP-29.1.1.
-//! The memory a process occupies, as `process_info(P, memory)` and the process dump report it.
+//! The memory a process occupies, as `process_info(P, memory)` and the process dump report it,
+//! the process state words, and the deep process dump of a crash dump. `erl_term`, `erl_bits`,
+//! `heap_dump` and `literals` hold the raw-word constants, the bitstring view and the
+//! `heap_dump` and literal sections of `erl_process_dump.c`.
+
+mod erl_bits;
+mod erl_term;
+mod heap_dump;
+mod literals;
+mod raw;
 
 /// `erts_process_memory(p, include_sigs_in_transit)`: bytes of the process structure, its
 /// links and monitors (unless it is exiting), its heaps, its message queue, a grown `arg_reg`,
@@ -219,4 +228,278 @@ pub(crate) fn erts_dump_extended_process_state(to: &mut impl std::io::Write, psf
         i += 1;
     }
     let _ = to.write_all(b"\n");
+}
+
+use erl_term::*;
+
+/// The state of one deep process dump: `all_binaries` and `lit_areas` of
+/// erl_process_dump.c, `erts_persistent_areas` of erl_bif_persistent.c.
+struct DeepDump {
+    /// `all_binaries`: the Binaries met so far, chained through `intern.flags`.
+    all_binaries: usize,
+    /// `lit_areas[0..num_lit_areas]`: the module literal areas, sorted by address, in the array
+    /// `erts_dump_lit_areas` preallocated by `erts_init_ranges`.
+    lit_areas: &'static mut [usize],
+    /// `erts_persistent_areas`, sorted by address.
+    persistent_areas: &'static mut [usize],
+}
+
+/// `erts_deep_process_dump(to, to_arg)`: the messages, dictionary, stack and heap of every
+/// live process, then the persistent terms, the literals they reach and the Binaries.
+// Port of erts/emulator/beam/erl_process_dump.c (erts_deep_process_dump), OTP-29.1.1.
+pub(crate) fn erts_deep_process_dump(to: &mut impl std::io::Write) {
+    use crate::erl_process::psflg;
+    use std::sync::atomic::Ordering;
+
+    let mut dd = DeepDump {
+        all_binaries: 0,
+        lit_areas: &mut [],
+        persistent_areas: &mut [],
+    };
+    dd.init_literal_areas();
+    dd.persistent_areas = arinsal_pterm::global_store().erts_init_persistent_dumping();
+
+    let current =
+        crate::erl_process::sched_data_key::erts_get_scheduler_data(|esdp| esdp.current_process())
+            .flatten();
+    crate::erl_process::erts_pix2proc_foreach(|p| {
+        if p.heap.abi.i.addr() == 0 {
+            return;
+        }
+        let state = p.proc_state().load(Ordering::Acquire);
+        if state & psflg::EXITING != 0 {
+            return;
+        }
+        let ptr = p.ptr();
+        // "We want to dump the garbing process that caused the dump".
+        if state & psflg::GC != 0
+            && current.is_none_or(|cur| cur.as_non_null() != ptr.as_non_null())
+        {
+            return;
+        }
+        dd.dump_process_info(to, ptr);
+    });
+
+    dd.dump_persistent_terms(to);
+    dd.dump_literals(to);
+    dd.dump_binaries(to);
+}
+
+type SigNode = std::ptr::NonNull<arinsal_term::message::SignalNode<crate::Event>>;
+
+impl DeepDump {
+    /// `dump_process_info(to, to_arg, p)`.
+    // Port of erts/emulator/beam/erl_process_dump.c (dump_process_info), OTP-29.1.1.
+    fn dump_process_info(&mut self, to: &mut impl std::io::Write, p: crate::erl_process::ProcPtr) {
+        let process = p.process();
+        if crate::trace::is_sensitive(process, process.pid()) {
+            return;
+        }
+        let pid = crate::natives::sys::printf_t(arinsal_term::Term::from(process.pid()), -1);
+        let section = |to: &mut dyn std::io::Write, tag: &[u8]| {
+            let _ = to.write_all(tag);
+            let _ = to.write_all(&pid);
+            let _ = to.write_all(b"\n");
+        };
+        p.with_main_held(|c_p| {
+            // `!(p->sig_qs.flags & FS_FLUSHING_SIGS) || ERTS_IS_CRASH_DUMPING`: always true
+            // while crash dumping.
+            crate::proc_create::raw::fetch_signals(c_p);
+            let privqs = crate::SigContRef::<crate::Event>::new(&c_p.heap().abi.sig_qs);
+            let has_sigs = privqs.privqs_nonempty();
+            if has_sigs {
+                section(to, b"=proc_messages:");
+                privqs.foreach_sig_privqs(|mp| dump_msg(to, mp));
+            }
+            let dictionary = c_p.process().dictionary();
+            if let Some(pd) = dictionary {
+                section(to, b"=proc_dictionary:");
+                // erts_deep_dictionary_dump(to, to_arg, p->dictionary, dump_element_nl).
+                for t in pd.tuples() {
+                    dump_element_nl(to, t.word());
+                }
+            }
+
+            let abi = &c_p.heap().abi;
+            // `p->stop` .. `STACK_START(p)` (`p->hend`).
+            let (stop, start) = (abi.stop as usize, abi.hend as usize);
+            section(to, b"=proc_stack:");
+            let mut yreg = 0;
+            for sp in (stop..start).step_by(W) {
+                yreg = stack_element_dump(to, sp, yreg);
+            }
+
+            section(to, b"=proc_heap:");
+            for sp in (stop..start).step_by(W) {
+                let term = raw::word(sp);
+                if !crate::beam_catches::is_catch(term) && !stack_word_is_cp(term as usize) {
+                    self.heap_dump(to, term);
+                }
+            }
+
+            if has_sigs {
+                privqs.foreach_sig_privqs(|mp| self.heap_dump_msg(to, mp));
+            }
+            if let Some(pd) = dictionary {
+                // erts_deep_dictionary_dump(to, to_arg, p->dictionary, heap_dump).
+                for t in pd.tuples() {
+                    self.heap_dump(to, t.word());
+                }
+            }
+        });
+    }
+
+    /// `heap_dump_msg(to, to_arg, mp)`.
+    // Port of erts/emulator/beam/erl_process_dump.c (heap_dump_msg), OTP-29.1.1.
+    fn heap_dump_msg(&mut self, to: &mut impl std::io::Write, mp: SigNode) {
+        if let Some(words) = crate::OwnedSignal::<crate::Event>::message_of(mp) {
+            let (mesg, token) = (words.term, words.token);
+            if !mesg.is_non_value() {
+                self.heap_dump(to, mesg.word());
+            }
+            self.heap_dump(to, token.word());
+        }
+    }
+}
+
+/// `dump_msg(to, to_arg, mp)`: the message term (or its undecoded external data) and its
+/// seq-trace token.
+// Port of erts/emulator/beam/erl_process_dump.c (dump_msg), OTP-29.1.1.
+fn dump_msg(to: &mut impl std::io::Write, mp: SigNode) {
+    // ERTS_SIG_IS_MSG(mp)
+    if crate::OwnedSignal::<crate::Event>::message_of(mp).is_none() {
+        return;
+    }
+    let words = crate::OwnedSignal::<crate::Event>::message_words_mut_of(mp);
+    if !words.term.is_non_value() {
+        // ERTS_SIG_IS_INTERNAL_MSG(mp)
+        dump_element(to, words.term.word());
+    } else {
+        dump_dist_ext(to, words.dist_ext_mut().map(|edep| &**edep));
+    }
+    let _ = to.write_all(b":");
+    dump_element(to, words.token.word());
+    let _ = to.write_all(b"\n");
+}
+
+/// `dump_dist_ext(to, to_arg, edep)`: the atom cache translations, then the external data
+/// with its version byte, base64.
+// Port of erts/emulator/beam/erl_process_dump.c (dump_dist_ext), OTP-29.1.1.
+fn dump_dist_ext(
+    to: &mut impl std::io::Write,
+    edep: Option<&arinsal_term::dist_ext::ErtsDistExternal<'static>>,
+) {
+    use arinsal_term::dist_ext::{ERTS_DIST_EXT_ATOM_TRANS_TAB, ERTS_DIST_EXT_DFLAG_HDR};
+    let Some(edep) = edep else {
+        let _ = to.write_all(b"D0:E0:");
+        return;
+    };
+    if edep.flags() & ERTS_DIST_EXT_ATOM_TRANS_TAB == 0 {
+        let _ = to.write_all(b"D0:");
+    } else {
+        let atoms = edep.attab.atoms();
+        let _ = write!(to, "D{:X}:", atoms.len());
+        for &atom in atoms {
+            dump_element(to, arinsal_term::Term::atom(atom).word());
+        }
+    }
+    let data = edep.data_array();
+    let mut e = data[0].ext();
+    let dflag_hdr = edep.flags() & ERTS_DIST_EXT_DFLAG_HDR != 0;
+    let sz = e.len() + usize::from(dflag_hdr);
+    let _ = write!(to, "E{sz:X}:");
+    if dflag_hdr {
+        let mut sbuf = [VERSION_MAGIC; 3];
+        let n = 1 + e.len().min(2);
+        sbuf[1..n].copy_from_slice(&e[..n - 1]);
+        e = &e[n - 1..];
+        crate::r#break::erts_print_base64(to, &sbuf[..n]);
+    }
+    crate::r#break::erts_print_base64(to, e);
+    let frag_id = data[0].frag_id as usize;
+    for frag in data.iter().take(frag_id).skip(1) {
+        crate::r#break::erts_print_base64(to, frag.ext());
+    }
+}
+
+/// `dump_element(to, to_arg, x)`: a reference to a heap object, or an immediate.
+// Port of erts/emulator/beam/erl_process_dump.c (dump_element), OTP-29.1.1.
+fn dump_element(to: &mut impl std::io::Write, x: u64) {
+    if is_list(x) {
+        let _ = write!(to, "H{:X}", x - 1);
+    } else if is_boxed(x) {
+        let _ = write!(to, "H{:X}", x - 2);
+    } else if is_immed(x) {
+        let t = raw::term(x);
+        if let Some(atom) = t.as_atom() {
+            let name = arinsal_term::global_atoms().text(atom).unwrap_or_default();
+            let _ = write!(to, "A{:X}:", name.len());
+            let _ = to.write_all(name.as_bytes());
+        } else if t.as_small().is_some() {
+            let _ = to.write_all(b"I");
+            let _ = to.write_all(&crate::natives::sys::printf_t(t, -1));
+        } else if t.is_pid() {
+            let _ = to.write_all(b"P");
+            let _ = to.write_all(&crate::natives::sys::printf_t(t, -1));
+        } else if t.is_port() {
+            dump_port(to, x);
+        } else if t == arinsal_term::Term::NIL {
+            let _ = to.write_all(b"N");
+        }
+    }
+}
+
+/// `p<%beu.%b64u>` of `port_channel_no(x)` and `port_number(x)`: channel 0 for this node,
+/// the atom index of the node name for another (`dist_entry_channel_no`).
+// Port of erts/emulator/beam/erl_node_container_utils.h (port_channel_no, port_number,
+// dist_entry_channel_no), OTP-29.1.1.
+fn dump_port(to: &mut impl std::io::Write, x: u64) {
+    let t = raw::term(x);
+    let (channel, number) = match t.as_port() {
+        Some(number) => (0, number),
+        None => match t.identity() {
+            Some(arinsal_term::Identity::Port { node, id, .. }) => {
+                let local = node == arinsal_term::this_node().0;
+                (if local { 0 } else { node.0 }, id)
+            }
+            _ => unreachable!("dump_port of a non-port"),
+        },
+    };
+    let _ = write!(to, "p<{channel}.{number}>");
+}
+
+/// `dump_element_nl(to, to_arg, x)`.
+// Port of erts/emulator/beam/erl_process_dump.c (dump_element_nl), OTP-29.1.1.
+fn dump_element_nl(to: &mut impl std::io::Write, x: u64) {
+    dump_element(to, x);
+    let _ = to.write_all(b"\n");
+}
+
+/// `stack_element_dump(to, to_arg, sp, yreg)`: a return address, a catch, or a `y` register.
+// Port of erts/emulator/beam/erl_process_dump.c (stack_element_dump), OTP-29.1.1.
+fn stack_element_dump(to: &mut impl std::io::Write, sp: usize, mut yreg: usize) -> usize {
+    let x = raw::word(sp);
+    let cp = stack_word_is_cp(x as usize);
+    if cp {
+        let _ = write!(to, "{sp:#018x}:");
+    } else {
+        let _ = write!(to, "y{yreg}:");
+        yreg += 1;
+    }
+    if cp {
+        // `0x%X` prints the CP as an `unsigned int`.
+        let _ = write!(to, "SReturn addr 0x{:X} (", x as u32);
+        crate::natives::proc::print_function_from_pc(to, x as usize);
+        let _ = to.write_all(b")\n");
+        yreg = 0;
+    } else if crate::beam_catches::is_catch(x) {
+        let pc = crate::beam_catches::catch_pc(x);
+        let _ = write!(to, "SCatch 0x{:X} (", pc as u32);
+        crate::natives::proc::print_function_from_pc(to, pc);
+        let _ = to.write_all(b")\n");
+    } else {
+        dump_element(to, x);
+        let _ = to.write_all(b"\n");
+    }
+    yreg
 }

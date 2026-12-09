@@ -590,6 +590,9 @@ pub struct ReceiveMarkers {
     pub set_save_ix: i8,
 }
 
+// erl_alloc.c erts_alloc_init: fix_type_sizes[RECV_MARK_BLK] = sizeof(ErtsRecvMarkerBlock).
+const _: () = assert!(size_of::<ReceiveMarkers>() == arinsal_alloc::typed::RECV_MARK_BLK_SIZE);
+
 impl ReceiveMarkers {
     /// A block with marker 0 available and the rest on the free list.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4102 (recv_marker_alloc_block),

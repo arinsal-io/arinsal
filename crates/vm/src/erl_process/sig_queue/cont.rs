@@ -104,6 +104,13 @@ impl<'a, T: SignalHost> SigContRef<'a, T> {
         raw::value_of(raw::privq_cont(NonNull::from(self.qs)).cont?)
     }
 
+    /// `c_p->sig_qs.first || c_p->sig_qs.cont`: a signal in the inner or middle queue.
+    // Port of erts/emulator/beam/erl_process_dump.c (dump_process_info), OTP-29.1.1.
+    pub fn privqs_nonempty(&self) -> bool {
+        raw::privq_inner(self.qs).first.is_some()
+            || raw::privq_cont(NonNull::from(self.qs)).cont.is_some()
+    }
+
     /// `ERTS_FOREACH_SIG_PRIVQS(c_p, mp, CODE)`: `f` on each node of the inner queue
     /// (`sig_qs.first`), then on each node of the middle queue (`sig_qs.cont`).
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_FOREACH_SIG_PRIVQS), OTP-29.1.1.

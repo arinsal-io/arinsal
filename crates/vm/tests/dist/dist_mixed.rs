@@ -788,6 +788,139 @@ fn dist_node_references_of_links_monitors_timers_and_ets_match_otp() {
     );
 }
 
+/// The node and dist references of a connection: an external pid on a process heap (`heap`),
+/// the net_kernel controller of the dist entry (`control`), the node entry's own reference
+/// (`node`) and the local entry's `system` reference, as setup_reference_table counts them
+/// through insert_process, insert_erl_node, the `erts_this_dist_entry` insert and the ETS table
+/// that keeps the connection's dhandle (net_kernel's `sys_dist`).
+#[test]
+fn dist_references_of_heap_controller_and_node_entries_match_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Me=self(), ",
+            "erts_debug:set_internal_state(available_internal_state,true), ",
+            "R=spawn(N,fun() -> receive stop -> ok end end), ",
+            "P=spawn(fun() -> Held=R, Me ! ready, receive stop -> ok end, Held end), ",
+            "receive ready -> ok end, ",
+            "{{{{node_references,Nodes}},{{dist_references,Dists}}}}=",
+            "erts_debug:get_internal_state(node_and_dist_references), ",
+            "Heap=[Count || {{{{Node,_}},_,Referrers}} <- Nodes, Node =:= N, ",
+            "{{{{process,Pid}},Refs}} <- Referrers, Pid =:= P, {{heap,Count}} <- Refs], ",
+            "Ctrl=lists:sort([{{Kind,Type}} || {{Node,_,Referrers}} <- Dists, Node =:= N, ",
+            "{{{{Kind,_}},Refs}} <- Referrers, Kind =/= node, Kind =/= system, ",
+            "{{Type,_}} <- Refs]), ",
+            "NodeRef=[Refs || {{Node,_,Referrers}} <- Dists, Node =:= N, ",
+            "{{{{node,{{Node,_}}}},Refs}} <- Referrers], ",
+            "Local=[Refs || {{Node,_,Referrers}} <- Dists, Node =:= node(), ",
+            "{{{{system,undefined}},Refs}} <- Referrers], ",
+            "io:format(\"DIST_MIXED_OK dist_refs ~w~n\", [{{Heap,Ctrl,NodeRef,Local}}])"
+        ),
+        n = n
+    );
+    let line = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK dist_refs"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no result line: {output}"))
+    };
+    let expected = line(&otp_eval(&cookie, &expression));
+    let actual = line(&arinsal_eval(&cookie, &host, &expression));
+    similar_asserts::assert_eq!(expected, actual);
+    assert_eq!(
+        actual,
+        "DIST_MIXED_OK dist_refs {[1],[{ets,ets},{port,control},{process,heap},{process,heap}],[[{node,1}]],[[{system,1}]]}"
+    );
+}
+
+/// An external pid in a persistent term keeps a `system` reference of `{system,
+/// persistent_term}` (`erts_debug_foreach_persistent_term_off_heap` with
+/// `insert_persistent_term`). Once the node is disconnected and the term is erased, the node
+/// and dist entries of the lost connection are held by the delayed-delete timers
+/// (`erts_debug_callback_timer_foreach` with `try_delete_node` and
+/// `prepare_try_delete_dist_entry`), as `{system, delayed_delete_timer}`.
+#[test]
+fn persistent_term_and_delayed_delete_references_match_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), ",
+            "erts_debug:set_internal_state(available_internal_state,true), ",
+            "R=spawn(N,fun() -> receive stop -> ok end end), ",
+            "ok=persistent_term:put(node_refs_pt_key,R), ",
+            "Refs=fun() -> {{{{node_references,Nodes}},{{dist_references,Dists}}}}=",
+            "erts_debug:get_internal_state(node_and_dist_references), ",
+            "{{lists:sort([{{Id,lists:sort(Rs)}} || {{{{Node,_}},_,Referrers}} <- Nodes, Node =:= N, ",
+            "{{{{system,Id}},Rs}} <- Referrers]), ",
+            "lists:sort([{{Id,lists:sort(Rs)}} || {{Node,_,Referrers}} <- Dists, Node =:= N, ",
+            "{{{{system,Id}},Rs}} <- Referrers])}} end, ",
+            "Persistent=Refs(), ",
+            "true=persistent_term:erase(node_refs_pt_key), ",
+            "true=erlang:disconnect_node(N), timer:sleep(500), ",
+            "Delayed=Refs(), ",
+            "io:format(\"DIST_MIXED_OK pt_delayed ~w~n\", [{{Persistent,Delayed}}])"
+        ),
+        n = n
+    );
+    let line = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK pt_delayed"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no result line: {output}"))
+    };
+    let expected = line(&otp_eval(&cookie, &expression));
+    let actual = line(&arinsal_eval(&cookie, &host, &expression));
+    similar_asserts::assert_eq!(expected, actual);
+    assert_eq!(
+        actual,
+        "DIST_MIXED_OK pt_delayed {{[{delayed_delete_timer,[{system,1}]},{persistent_term,[{system,1}]}],[]},{[{delayed_delete_timer,[{system,1}]}],[]}}"
+    );
+}
+
+/// A message that holds an external pid and stays in the receiver's queue is a `signal`
+/// reference of the receiver (`erts_proc_sig_debug_foreach_sig` over the queues, `insert_message`
+/// with `SIGNAL_REF`). The receiver keeps its messages off heap, so the message sits in its
+/// own heap fragment in both runtimes.
+#[test]
+fn dist_references_of_a_queued_message_match_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Me=self(), ",
+            "erts_debug:set_internal_state(available_internal_state,true), ",
+            "R=spawn(N,fun() -> receive stop -> ok end end), ",
+            "P=spawn(fun() -> process_flag(message_queue_data,off_heap), Me ! ready, ",
+            "receive stop -> ok end end), ",
+            "receive ready -> ok end, P ! {{held,R}}, P ! {{held,R}}, ",
+            "{{{{node_references,Nodes}},_}}=",
+            "erts_debug:get_internal_state(node_and_dist_references), ",
+            "Held=[Refs || {{{{Node,_}},_,Referrers}} <- Nodes, Node =:= N, ",
+            "{{{{process,Pid}},Refs}} <- Referrers, Pid =:= P], ",
+            "io:format(\"DIST_MIXED_OK queued_refs ~w~n\", [Held])"
+        ),
+        n = n
+    );
+    let line = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK queued_refs"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no result line: {output}"))
+    };
+    let expected = line(&otp_eval(&cookie, &expression));
+    let actual = line(&arinsal_eval(&cookie, &host, &expression));
+    similar_asserts::assert_eq!(expected, actual);
+    assert_eq!(actual, "DIST_MIXED_OK queued_refs [[{signal,2}]]");
+}
+
 /// An exiting process's monitors are in its exit state, not its process struct: a remote
 /// watcher's monitor is still counted for it while the exit walk, which takes the 200000
 /// origin monitors first, has not reached the local target monitors

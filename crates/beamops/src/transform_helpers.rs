@@ -9,9 +9,12 @@
 
 use crate::beam_op::*;
 use crate::erts_tables::*;
-use crate::loader_state::{INVALID_LAMBDA_INDEX, LoaderState, NO_LAMBDA_LITERAL, RestArgs, am};
+use crate::loader_state::{
+    INVALID_LAMBDA_INDEX, LoaderState, NO_LAMBDA_LITERAL, RestArgs, am, bif_table,
+    erts_active_export_entry,
+};
 use arinsal_spec::BifKind;
-use arinsal_term::{Atom, Term, TermBuilder, flat_key_cmp, global_atoms, internal_hash};
+use arinsal_term::{Atom, Term, TermBuilder, flat_key_cmp, internal_hash};
 
 /// `MAP_SMALL_MAP_LIMIT` (erl_map.h).
 const MAP_SMALL_MAP_LIMIT: u64 = 32;
@@ -269,14 +272,21 @@ pub(crate) mod predicates {
         is_erlang_function_of_arity_2(st, bif, AM_GE)
     }
 
+    // Port of erts/emulator/beam/predicates.tab:124-143 (is_heavy_bif), OTP-29.1.1.
     pub(crate) fn is_heavy_bif(st: &mut LoaderState, bif: BeamOpArg) -> bool {
-        // `erts_active_export_entry(...)->bif_number`, which `bif_imports` caches per import.
-        if import_of(st, bif).is_none() {
+        if bif.ty != TAG_U || bif.val as usize >= st.beam.imports.count() {
             return false;
         }
-        match st.bif_imports()[bif.val as usize] {
-            Some(bif) => arinsal_spec::BIFS[usize::from(bif.number)].kind == BifKind::Hbif,
-            None => false,
+        let import = &st.beam.imports.entries()[bif.val as usize];
+        let export = erts_active_export_entry((
+            import.module.as_atom().expect("import module atom"),
+            import.function.as_atom().expect("import function atom"),
+            import.arity as u32,
+        ))
+        .expect("active export of a u$is_bif import");
+        match usize::try_from(export.bif_number()) {
+            Ok(number) => bif_table[number].kind == BifKind::Hbif,
+            Err(_) => false,
         }
     }
 
@@ -284,6 +294,8 @@ pub(crate) mod predicates {
         is_erlang_function_of_arity_2(st, bif, AM_LT)
     }
 
+    // Port of erts/emulator/beam/jit/x86/predicates.tab:24-35 and jit/arm/predicates.tab
+    // (is_mfa_bif), OTP-29.1.1.
     pub(crate) fn is_mfa_bif(
         _st: &mut LoaderState,
         m: BeamOpArg,
@@ -291,15 +303,8 @@ pub(crate) mod predicates {
         a: BeamOpArg,
     ) -> bool {
         debug_assert!(m.ty == TAG_A && f.ty == TAG_A && a.ty == TAG_U);
-        let table = global_atoms();
-        let (Some(module), Some(function), Ok(arity)) = (
-            table.text(Atom(m.val as u32)),
-            table.text(Atom(f.val as u32)),
-            u8::try_from(a.val),
-        ) else {
-            return false;
-        };
-        arinsal_spec::bif_lookup(module, function, arity).is_some()
+        erts_active_export_entry((Atom(m.val as u32), Atom(f.val as u32), a.val as u32))
+            .is_some_and(|e| e.bif_number() != -1)
     }
 
     pub(crate) fn is_ne_exact_bif(st: &mut LoaderState, bif: BeamOpArg) -> bool {

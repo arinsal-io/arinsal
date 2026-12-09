@@ -126,7 +126,7 @@ pub(crate) extern "Rust" fn active_export_entry(mfa: Mfa) -> Option<&'static Exp
     find_export_entry(&export_template(mfa), erts_active_code_ix())
 }
 const _: arinsal_external::ErtsActiveExportEntryFn = active_export_entry;
-const _: arinsal_beamjit::ErtsActiveExportEntryFn = active_export_entry;
+const _: arinsal_beamops::ErtsActiveExportEntryFn = active_export_entry;
 
 /// Link-time table entry point called by term and ETF construction.
 // Port of erts/emulator/beam/export.c:228-242 (erts_export_get_or_make_stub), OTP-29.1.1.

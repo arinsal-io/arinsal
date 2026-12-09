@@ -925,6 +925,16 @@ pub(crate) fn message_fragment_next(
     load(header as usize) as *mut crate::message::HeapFragment
 }
 
+/// `bp->off_heap.first` of a message-owned heap fragment.
+#[inline(always)]
+pub(crate) fn message_fragment_off_heap_first(header: *mut crate::message::HeapFragment) -> usize {
+    load(
+        header as usize
+            + std::mem::offset_of!(crate::message::HeapFragment, off_heap)
+            + std::mem::offset_of!(crate::ErlOffHeap, first),
+    ) as usize
+}
+
 /// Set `bp->next` of a message-owned heap fragment.
 #[inline(always)]
 pub(crate) fn message_fragment_set_next(

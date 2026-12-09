@@ -22,6 +22,18 @@ struct ErtsSigGroupLeader {
     off_heap: ErlOffHeap,
 }
 
+/// `group_leader`, `reference` and `off_heap.first` of the queued signal at `header`.
+///
+/// Contract: `header` is a queued group-leader signal, not taken out while the call runs.
+fn read_queued(header: NonNull<u8>) -> (Term, Term, usize) {
+    // SAFETY: the contract; both terms and the off-heap list are written before the signal is
+    // queued and stay unchanged while it is.
+    unsafe {
+        let sgl = header.cast::<ErtsSigGroupLeader>().as_ptr();
+        ((*sgl).group_leader, (*sgl).reference, (*sgl).off_heap.first)
+    }
+}
+
 const HEADER_WORDS: usize = size_of::<ErtsSigGroupLeader>() / size_of::<u64>();
 
 /// Sender's ownership of the signal until its priority check has completed.
@@ -108,14 +120,18 @@ impl GroupLeaderRequest {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_signal_size,
     // ERTS_SIG_Q_OP_GROUP_LEADER), OTP-29.1.1.
     pub fn signal_size(header: NonNull<u8>) -> usize {
-        // SAFETY: the contract; both terms are written before the signal is queued and stay
-        // unchanged while it is.
-        let (group_leader, reference) = unsafe {
-            let sgl = header.cast::<ErtsSigGroupLeader>().as_ptr();
-            ((*sgl).group_leader, (*sgl).reference)
-        };
+        let (group_leader, reference, _) = read_queued(header);
         let words = arinsal_term::size_object(group_leader) + arinsal_term::size_object(reference);
         words * size_of::<Term>() + size_of::<ErtsSigGroupLeader>() - size_of::<Term>()
+    }
+
+    /// `sgl->oh.first` of the signal at `header`.
+    ///
+    /// Contract: `header` is a queued group-leader signal, not taken out while the call runs.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig,
+    // ERTS_SIG_Q_OP_GROUP_LEADER), OTP-29.1.1.
+    pub fn off_heap_first(header: NonNull<u8>) -> usize {
+        read_queued(header).2
     }
 
     /// The signal header this request owns.

@@ -577,6 +577,20 @@ fn table_updater(data: *mut ()) {
     UPDATE_TABLE_PERMISSION.release(true);
 }
 
+/// `func(off_heap)` for the off-heap list of every literal area the persistent terms hold: the
+/// active table, the delete queue, the tables of queued `table_updater` later ops and the
+/// literal areas waiting for release. The caller blocks thread progress.
+// Port of erts/emulator/beam/erl_bif_persistent.c (erts_debug_foreach_persistent_term_off_heap),
+// OTP-29.1.1.
+pub(crate) fn erts_debug_foreach_persistent_term_off_heap(mut func: impl FnMut(usize)) {
+    let mut accessed = arinsal_pterm::AccessedLiteralAreas::default();
+    raw::debug_foreach_table_off_heap(&mut accessed, &mut func);
+    crate::erl_process::erts_debug_later_op_foreach(table_updater, |_later, data| {
+        raw::debug_handle_table(data, &mut accessed, &mut func);
+    });
+    raw::debug_foreach_release_literal_area_off_heap(&mut accessed, &mut func);
+}
+
 // Port of erl_bif_persistent.c (scheduled_deleter, delete_tuple) and beam_bif_load.c
 // (erts_queue_release_literals with c_p == NULL).
 fn scheduled_deleter(data: *mut ()) {

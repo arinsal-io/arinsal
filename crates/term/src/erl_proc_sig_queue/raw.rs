@@ -8,9 +8,12 @@ use super::{ErtsSignalInQueue, InqField, NodePtr, RecvMarker, into_node};
 use crate::message::{ErtsMessageRef as Sig, OwnedSignal, SignalHost};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_thr_progress::erts_thr_progress_unmanaged_delay;
-use arinsal_thr_progress::raw::{ErtsThrPrgrLaterOp, LaterOpArgs, RqMutex};
+use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
+use arinsal_thr_progress::raw::{ErtsThrPrgrLaterOp, LaterOpArgs};
 use std::cell::UnsafeCell;
 use std::mem::{MaybeUninit, align_of, size_of};
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -49,11 +52,61 @@ impl RecvMarker {
 // The C union pads the size to a cache line without raising the allocator alignment.
 // Port of erts/emulator/beam/erl_message.h (ErtsSignalInQueueBuffer), OTP-29.1.1.
 const CACHE_LINE_SIZE: usize = 64;
-const SLOT_SIZE: usize = size_of::<RqMutex<SignalBuffer>>();
+const SLOT_SIZE: usize = size_of::<ErtsSignalInQueueBuffer>();
+
+/// `ErtsSignalInQueueBuffer`: the slot's `erts_mtx_t lock` followed by the fields it guards.
+/// Only `install_locked` creates one, in place in its array block, which is never moved.
+// Port of erts/emulator/beam/erl_message.h (ErtsSignalInQueueBuffer), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsSignalInQueueBuffer {
+    lock: ErtsMtx,
+    fields: UnsafeCell<SignalBuffer>,
+}
+
+/// A slot whose `lock` is held; dropping it is `erts_mtx_unlock(&buffer->lock)`.
+pub struct SignalBufferGuard<'a> {
+    _held: EthrMutexGuard<'a>,
+    fields: &'a mut SignalBuffer,
+}
+
+impl ErtsSignalInQueueBuffer {
+    /// `erts_mtx_lock(&buffer->lock)`.
+    #[inline]
+    pub fn lock(&self) -> SignalBufferGuard<'_> {
+        // SAFETY: a slot only exists in place in its array block, which is freed (and the lock
+        // destroyed) by `free_array` and never moved.
+        let _held = unsafe { Pin::new_unchecked(&self.lock) }.lock();
+        SignalBufferGuard {
+            _held,
+            // SAFETY: `_held` holds the slot's lock for the guard's lifetime, so this is the
+            // only reference to the fields.
+            fields: unsafe { &mut *self.fields.get() },
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut SignalBuffer {
+        self.fields.get_mut()
+    }
+}
+
+impl Deref for SignalBufferGuard<'_> {
+    type Target = SignalBuffer;
+    #[inline]
+    fn deref(&self) -> &SignalBuffer {
+        self.fields
+    }
+}
+
+impl DerefMut for SignalBufferGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut SignalBuffer {
+        self.fields
+    }
+}
 
 #[repr(C)]
 pub struct PaddedBuffer {
-    pub mutex: RqMutex<SignalBuffer>,
+    pub buffer: ErtsSignalInQueueBuffer,
     padding: MaybeUninit<[u8; SLOT_SIZE.next_multiple_of(CACHE_LINE_SIZE) - SLOT_SIZE]>,
 }
 
@@ -80,6 +133,9 @@ pub struct SignalBuffers {
     pub slots: [PaddedBuffer; SIGNAL_BUFFER_COUNT],
     tail: BufferArrayTail,
 }
+
+// erl_alloc.c erts_alloc_init: fix_type_sizes[SIGQ_BUFFERS] = sizeof(ErtsSignalInQueueBufferArray).
+const _: () = assert!(size_of::<SignalBuffers>() == arinsal_alloc::typed::SIGQ_BUFFERS_SIZE);
 
 // SAFETY: each slot owns its queue under its own mutex. MSGQ serializes stats access;
 // only the normal scheduler that owns the deferred operation accesses free_item.
@@ -151,7 +207,7 @@ impl BufferArraySlot {
         let bytes = size_of::<SignalBuffers>();
         const {
             assert!(align_of::<SignalBuffers>() <= align_of::<usize>());
-            assert!(size_of::<RqMutex<SignalBuffer>>() == SLOT_SIZE);
+            assert!(size_of::<ErtsSignalInQueueBuffer>() == SLOT_SIZE);
         };
         let block = erts_alloc_fnf(ErtsAlcType::SIGQ_BUFFERS, bytes)
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SIGQ_BUFFERS, bytes));
@@ -175,14 +231,17 @@ impl BufferArraySlot {
             for i in 0..SIGNAL_BUFFER_COUNT {
                 let slot = slots.add(i);
                 slot.write(PaddedBuffer {
-                    mutex: RqMutex::new(SignalBuffer {
-                        alive: 1,
-                        enqueues: 0,
-                        queue: ErtsSignalInQueue::new_unbound(),
-                    }),
+                    buffer: ErtsSignalInQueueBuffer {
+                        lock: ErtsMtx::new(),
+                        fields: UnsafeCell::new(SignalBuffer {
+                            alive: 1,
+                            enqueues: 0,
+                            queue: ErtsSignalInQueue::new_unbound(),
+                        }),
+                    },
                     padding: MaybeUninit::uninit(),
                 });
-                (*slot).mutex.get_mut().queue.init();
+                (*slot).buffer.get_mut().queue.init();
             }
         }
         self.0.store(buffers.expose_provenance(), Ordering::Release);
@@ -197,7 +256,7 @@ impl BufferArraySlot {
         if let Some(mut buffers) = NonNull::new(array_at(std::mem::replace(self.0.get_mut(), 0))) {
             // SAFETY: no sender or reader can reach the array any more.
             for slot in unsafe { &mut buffers.as_mut().slots } {
-                slot.mutex.get_mut().queue.erts_cleanup_messages::<T>();
+                slot.buffer.get_mut().queue.erts_cleanup_messages::<T>();
             }
             free_array(buffers);
         }

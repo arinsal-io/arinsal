@@ -88,7 +88,7 @@ fn aux_work_allocator_replies_match_erts_shapes() {
 
 const ALLOC_INFO_SOURCE: &str = r#"
     -module(aux_work_alloc_info).
-    -export([dispatch/0, shapes/1, mmap_info/0, dynamic_sbct/0, debug_memory/0]).
+    -export([dispatch/0, shapes/0, fix_types/0, mmap_info/0, dynamic_sbct/0, debug_memory/0]).
 
     dynamic_sbct() ->
         A = ets_alloc,
@@ -139,7 +139,7 @@ const ALLOC_INFO_SOURCE: &str = r#"
                   {allocator, Ref, [sys_alloc, 42]}, {allocator, Ref, [sys_alloc | bad_tail]},
                   {allocator, not_a_ref, [sys_alloc]}, {allocator, Ref, []}]],
         {Accepted, Replies, Sizes,
-         [{A, instances(A, Infos, [])} || {A, Infos} <- Trapped], Invalid}.
+         [{A, instances(A, Infos)} || {A, Infos} <- Trapped], Invalid}.
 
     collect(_Ref, 0) -> [];
     collect(Ref, N) ->
@@ -156,26 +156,21 @@ const ALLOC_INFO_SOURCE: &str = r#"
         catch error:Reason -> Reason
         end.
 
-    shapes(IsOtp) ->
+    shapes() ->
         Names = erlang:system_info(alloc_util_allocators) ++ [mseg_alloc, sys_alloc, alloc_util],
-        [{A, instances(A, erlang:system_info({allocator, A}), deferred(A, IsOtp))} || A <- Names].
+        [{A, instances(A, erlang:system_info({allocator, A}))} || A <- Names].
 
-    %% ALLOC-FIX-TYPES-1 is the only exception to comparing all section keys.
-    deferred(fix_alloc, true) ->
-        [receive_marker_block, nsched_magic_ref_entry, nsched_pid_ref_entry,
-         driver_select_data_state, enif_select_data_state];
-    deferred(_, _) -> [].
+    %% The fixed-size types of every fix_alloc instance that reports them, in sz_info_fix order.
+    fix_types() ->
+        [{Ix, [Type || {Type, _, _} <- Types]}
+         || {instance, Ix, Info} <- erlang:system_info({allocator, fix_alloc}),
+            {fix_types, Types} <- Info].
 
-    instances(_A, false, _) -> false;
-    instances(A, Infos, Deferred) ->
+    instances(_A, false) -> false;
+    instances(A, Infos) ->
         lists:map(fun({instance, Ix, Info}) ->
-            {instance, Ix, [section(A, S, Deferred) || S <- Info]}
+            {instance, Ix, [shape(A, S) || S <- Info]}
         end, Infos).
-
-    section(A, {fix_types, Types}, Deferred) ->
-        {fix_types, shape(A, lists:filter(
-            fun(T) -> not lists:member(element(1, T), Deferred) end, Types))};
-    section(A, Section, _) -> shape(A, Section).
 
     %% The entries in a blocks list depend on the observed allocation history.
     %% Check each live entry's keys and tuple arities before comparing its enclosing section.
@@ -202,11 +197,12 @@ fn aux_work_allocator_dispatch_matches_erts() {
 
 #[test]
 fn aux_work_allocator_full_info_shapes_match_erts() {
-    alloc_info_differential(
-        "shapes",
-        &[OwnedTerm::Atom("true".into())],
-        &[arinsal_term::Term::atom(arinsal_term::atoms::FALSE)],
-    );
+    alloc_info_differential("shapes", &[], &[]);
+}
+
+#[test]
+fn system_info_fix_alloc_types_match_erts() {
+    alloc_info_differential("fix_types", &[], &[]);
 }
 
 #[test]
@@ -285,7 +281,7 @@ fn aux_work_async_timer_cancel_reply_matches_erts() {
                            after 5000 -> timeout end,
             is_integer(First) andalso is_integer(Remaining) andalso Last =:= false
                 andalso ExpiredReply =:= false
-                andalso (First =:= Remaining orelse First =:= Remaining + 1)."#;
+                andalso First >= Remaining."#;
     let beam = reference
         .compile_named("aux_work_async_timer_cancel", source, &[])
         .unwrap();

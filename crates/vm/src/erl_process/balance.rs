@@ -262,7 +262,7 @@ fn calc_sched_worktime(
 
 impl ErtsRunQueue {
     // Port of erts/emulator/beam/erl_process.c:955 (erts_get_sched_util), OTP-29.1.1.
-    fn get_sched_util(&self, initially_locked: bool, short_interval: bool) -> i32 {
+    fn get_sched_util(&'static self, initially_locked: bool, short_interval: bool) -> i32 {
         let util = &self.sched_util;
         let (old_worktime, interval) = if short_interval {
             (&util.short_interval, SCHED_UTIL_SHORT_INTERVAL)
@@ -981,7 +981,7 @@ impl BalanceInfo {
 /// Port of erts/emulator/beam/erl_process.h:2486 (erts_check_emigration_need), OTP-29.1.1.
 #[inline]
 pub(crate) fn erts_check_emigration_need(
-    current: &ErtsRunQueue,
+    current: &'static ErtsRunQueue,
     prio: usize,
 ) -> Option<&'static ErtsRunQueue> {
     let path = &erts_get_migration_paths()?[current.ix];
@@ -992,7 +992,7 @@ pub(crate) fn erts_check_emigration_need(
 // Port of erts/emulator/beam/erl_process.h:2470, 2486, OTP-29.1.1.
 #[inline]
 pub(crate) fn erts_check_emigration_need_managed(
-    current: &ErtsRunQueue,
+    current: &'static ErtsRunQueue,
     prio: usize,
 ) -> Option<&'static ErtsRunQueue> {
     let path = &erts_get_migration_paths_managed()[current.ix];
@@ -1001,7 +1001,7 @@ pub(crate) fn erts_check_emigration_need_managed(
 
 #[inline]
 fn check_emigration_path(
-    current: &ErtsRunQueue,
+    current: &'static ErtsRunQueue,
     path: &MigrationPath,
     prio: usize,
 ) -> Option<&'static ErtsRunQueue> {
@@ -1407,7 +1407,7 @@ mod tests {
 
     /// `check_balance(c_rq)` as erts_schedule calls it: with `c_rq` locked, which it is again
     /// on return.
-    fn locked_check_balance(c_rq: &ErtsRunQueue) {
+    fn locked_check_balance(c_rq: &'static ErtsRunQueue) {
         let mut rq = RqHold::new(c_rq);
         rq.lock();
         check_balance(&mut rq);

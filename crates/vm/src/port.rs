@@ -28,20 +28,6 @@ pub(crate) static ERTS_PORT_SCHEDULE_ALL_OPS: AtomicBool = AtomicBool::new(false
 /// `erts_port_parallelism` (io.c), set by erl_start's `-spp`.
 pub(crate) static ERTS_PORT_PARALLELISM: AtomicBool = AtomicBool::new(false);
 
-// Port of erts/emulator/beam/erl_bif_port.c:824 (open_port defaults), OTP-29.1.1.
-const DEFAULT_HIGH: usize = 8192;
-const DEFAULT_LOW: usize = 4096;
-/// Output-queue and message-queue busy limits from `open_port` options.
-#[derive(Clone, Copy)]
-struct BusyLimits {
-    port_low: usize,
-    port_high: usize,
-    port_enabled: bool,
-    msgq_low: usize,
-    msgq_high: usize,
-    msgq_enabled: bool,
-}
-
 /// Inspect or move the next local port id for `erts_debug` table tests.
 /// Port of erts/emulator/beam/erl_ptab.c:1356-1460 (`erts_ptab_test_next_id`), OTP-29.1.1.
 pub(crate) fn test_next_port_id(set: bool, next_id: u64) -> i64 {
@@ -502,9 +488,6 @@ fn append_binary(term: Term, out: &mut Vec<u8>) -> Option<()> {
     out.resize(start + bits / 8, 0);
     arinsal_term::erl_bits::copy_binary_range(term, 0, &mut out[start..]).ok()
 }
-fn string_bytes(t: Term) -> Option<Vec<u8>> {
-    filename_bytes(t, true, true)
-}
 /// A name in the runtime's native file name encoding: an atom (`allow_atom`), a (deep) list of
 /// code points or `[]` (`allow_empty`) through `erts_native_filename_need`/`put`; a binary's bytes
 /// as they are.
@@ -557,186 +540,6 @@ fn tuple(t: Term) -> Option<Vec<Term>> {
 // Port of erts/emulator/beam/big.c:3505 (term_to_Uint), OTP-29.1.1.
 fn unsigned_term(term: Term) -> Option<u64> {
     arinsal_arith::big::term_to_uint(term)
-}
-struct PortOptions {
-    binary: bool,
-    framing: Option<(u8, usize)>,
-    exit_status: bool,
-    eof: bool,
-    args: Vec<Vec<u8>>,
-    args_set: bool,
-    arg0: Option<Vec<u8>>,
-    cwd: Option<Vec<u8>>,
-    env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    stderr_to_stdout: bool,
-    use_stdio: bool,
-    rw: u8,
-    parallelism: bool,
-    limits: BusyLimits,
-    port_watermarks_set: bool,
-    msgq_watermarks_set: bool,
-}
-fn options(t: Term) -> Option<PortOptions> {
-    let mut opts = PortOptions {
-        binary: false,
-        framing: None,
-        exit_status: false,
-        eof: false,
-        args: Vec::new(),
-        args_set: false,
-        arg0: None,
-        cwd: None,
-        env: Vec::new(),
-        stderr_to_stdout: false,
-        use_stdio: true,
-        rw: 0,
-        parallelism: false,
-        limits: BusyLimits {
-            port_low: DEFAULT_LOW,
-            port_high: DEFAULT_HIGH,
-            port_enabled: true,
-            msgq_low: DEFAULT_LOW,
-            msgq_high: DEFAULT_HIGH,
-            msgq_enabled: true,
-        },
-        port_watermarks_set: false,
-        msgq_watermarks_set: false,
-    };
-    for item in list(t)? {
-        if item == Term::atom(arinsal_term::atoms::BINARY) {
-            opts.binary = true;
-        } else if item == Term::atom(arinsal_term::atoms::EXIT_STATUS) {
-            opts.exit_status = true;
-        } else if item == Term::atom(arinsal_term::atoms::EOF) {
-            opts.eof = true;
-        } else if item == Term::atom(arinsal_term::atoms::LINE) {
-            // Port of erts/emulator/beam/erl_bif_port.c:985, OTP-29.1.1.
-            if opts.framing.is_some_and(|(mode, _)| mode != 1) {
-                return None;
-            }
-            opts.framing = Some((1, 512));
-        } else if item == Term::atom(arinsal_term::atoms::STREAM)
-            || item == Term::atom(arinsal_term::atoms::HIDE)
-            || item == Term::atom(arinsal_term::atoms::OVERLAPPED_IO)
-        {
-        } else if item == Term::atom(arinsal_term::atoms::USE_STDIO) {
-            opts.use_stdio = true;
-        } else if item == Term::atom(arinsal_term::atoms::NOUSE_STDIO) {
-            opts.use_stdio = false;
-        } else if item == Term::atom(arinsal_term::atoms::STDERR_TO_STDOUT) {
-            opts.stderr_to_stdout = true;
-        } else if item == Term::atom(arinsal_term::atoms::IN) {
-            opts.rw |= 1;
-        } else if item == Term::atom(arinsal_term::atoms::OUT) {
-            opts.rw |= 2;
-        } else {
-            let pair = tuple(item)?;
-            if pair.len() == 2
-                && pair[0] == Term::atom(arinsal_term::atoms::PACKET)
-                && matches!(pair[1].as_small(), Some(1 | 2 | 4))
-            {
-                // Port of erts/emulator/beam/erl_bif_port.c (open_port packet 1|2|4), OTP-29.1.1.
-                let n = pair[1].as_small().unwrap() as u8;
-                if opts.framing.is_some_and(|(mode, _)| mode == 1) {
-                    return None;
-                }
-                opts.framing = Some((2, n as usize));
-            } else if pair.len() == 2 && pair[0] == Term::atom(arinsal_term::atoms::LINE) {
-                let n = pair[1].as_small()?;
-                if n <= 0 {
-                    return None;
-                }
-                if opts.framing.is_some_and(|(mode, _)| mode != 1) {
-                    return None;
-                }
-                opts.framing = Some((1, n as usize));
-            } else if pair.len() == 2 && pair[0] == Term::atom(arinsal_term::atoms::ARGS) {
-                opts.args = list(pair[1])?
-                    .into_iter()
-                    .map(string_bytes)
-                    .collect::<Option<Vec<_>>>()?;
-                opts.args_set = true;
-            } else if pair.len() == 2 && pair[0] == Term::atom(arinsal_term::atoms::ARG0) {
-                opts.arg0 = Some(filename_bytes(pair[1], true, true)?);
-            } else if pair.len() == 2 && pair[0] == Term::atom(arinsal_term::atoms::CD) {
-                opts.cwd = Some(filename_bytes(pair[1], false, true)?);
-            } else if pair.len() == 2 && pair[0] == Term::atom(arinsal_term::atoms::ENV) {
-                opts.env.clear();
-                for entry in list(pair[1])? {
-                    let env = tuple(entry)?;
-                    if env.len() != 2 {
-                        return None;
-                    }
-                    // merge_global_environment: erts_osenv_put_term, or erts_osenv_unset_term
-                    // for `[]` and `false`.
-                    let name = crate::erl_osenv::convert_to_native(env[0], true)?;
-                    let value = if env[1] == Term::NIL
-                        || env[1] == Term::atom(arinsal_term::atoms::FALSE)
-                    {
-                        None
-                    } else {
-                        Some(crate::erl_osenv::convert_to_native(env[1], false)?)
-                    };
-                    opts.env.push((name, value));
-                }
-            } else if pair.len() == 2 && pair[0] == Term::atom(arinsal_term::atoms::PARALLELISM) {
-                // Port of erts/emulator/beam/erl_bif_port.c:913 (open_port parallelism), OTP-29.1.1.
-                if pair[1] == Term::atom(arinsal_term::atoms::TRUE) {
-                    opts.parallelism = true;
-                } else if pair[1] == Term::atom(arinsal_term::atoms::FALSE) {
-                    opts.parallelism = false;
-                } else {
-                    return None;
-                }
-            } else if pair.len() == 2
-                && (pair[0] == Term::atom(arinsal_term::atoms::BUSY_LIMITS_PORT)
-                    || pair[0] == Term::atom(arinsal_term::atoms::BUSY_LIMITS_MSGQ))
-            {
-                // Port of erts/emulator/beam/erl_bif_port.c:920 (busy_limits_port / busy_limits_msgq), OTP-29.1.1.
-                let port_limit = pair[0] == Term::atom(arinsal_term::atoms::BUSY_LIMITS_PORT);
-                let (low, high, enabled) = if pair[1] == Term::atom(arinsal_term::atoms::DISABLED) {
-                    (0, 0, false)
-                } else {
-                    let limits = tuple(pair[1])?;
-                    if limits.len() != 2 {
-                        return None;
-                    }
-                    // Port of term_to_Uint in erl_bif_port.c:928-930, OTP-29.1.1.
-                    let mut low = usize::try_from(unsigned_term(limits[0])?).ok()?;
-                    let high = usize::try_from(unsigned_term(limits[1])?).ok()?;
-                    // ERL_DRV_BUSY_MSGQ_LIM_MAX is Uint max minus one; Uint max is reserved.
-                    if low == 0 || high == 0 || low == usize::MAX || high == usize::MAX {
-                        return None;
-                    }
-                    if low > high {
-                        low = high;
-                    }
-                    (low, high, true)
-                };
-                if port_limit {
-                    opts.port_watermarks_set = true;
-                    opts.limits.port_low = low;
-                    opts.limits.port_high = high;
-                    opts.limits.port_enabled = enabled;
-                } else {
-                    opts.msgq_watermarks_set = true;
-                    opts.limits.msgq_low = low;
-                    opts.limits.msgq_high = high;
-                    opts.limits.msgq_enabled = enabled;
-                }
-            } else {
-                return None;
-            }
-        }
-    }
-    // Port of erts/emulator/beam/erl_bif_port.c:1014 (default read_write), OTP-29.1.1.
-    if opts.rw == 0 {
-        opts.rw = 3;
-    }
-    if opts.stderr_to_stdout && !opts.use_stdio {
-        return None;
-    }
-    Some(opts)
 }
 // Port of erts/emulator/beam/io.c:3304 (deliver_result), OTP-29.1.1.
 fn deliver_result(
@@ -808,109 +611,231 @@ fn trace_port_send(trace_scope: &Port, receiver: Pid, message: Term, exists: boo
     }
 }
 
-pub(crate) fn start(p: &mut crate::CP<'_>, spec: Term, opts: Term) -> Term {
-    let badarg = Term::atom(arinsal_term::atoms::BADARG);
-    let parsed_opts = match options(opts) {
-        Some(opts) => opts,
-        None => return Term::atom(arinsal_term::atoms::BADOPT),
-    };
-    let Some(spec) = tuple(spec) else {
-        return badarg;
-    };
-    // Port of erts/emulator/beam/erl_bif_port.c:1086-1091, OTP-29.1.1.
-    // An argv vector is valid only for an explicit spawn_executable port.
-    if (parsed_opts.args_set || parsed_opts.arg0.is_some())
-        && !spec
-            .first()
-            .is_some_and(|kind| *kind == Term::atom(arinsal_term::atoms::SPAWN_EXECUTABLE))
+/// Merge the global environment and the given `{Key, Value}` list into `env`, unsetting the keys
+/// whose value is `false` or `[]`. `None` when the list or a pair is malformed.
+// Port of erts/emulator/beam/erl_bif_port.c:1176 (merge_global_environment), OTP-29.1.1.
+fn merge_global_environment(
+    env: &mut crate::erl_osenv::ErlOsEnv,
+    key_value_pairs: Term,
+) -> Option<()> {
     {
-        return badarg;
+        let global_env = crate::erl_osenv::read();
+        env.merge(&global_env, false);
     }
-    let PortOptions {
-        binary,
-        framing,
-        exit_status,
-        eof,
-        args,
-        args_set,
-        arg0,
-        cwd,
-        env,
-        stderr_to_stdout,
-        use_stdio,
-        rw,
-        parallelism,
-        limits,
-        port_watermarks_set,
-        msgq_watermarks_set,
-    } = parsed_opts;
-    // Port of erts/emulator/beam/erl_bif_port.c:812-828 (open_port: SysDriverOpts), with
-    // the argument vector of :883-910 (`args`, `arg0`) and the environment of :1027.
+    for entry in list(key_value_pairs)? {
+        let pair = tuple(entry).filter(|pair| pair.len() == 2)?;
+        let key = crate::erl_osenv::convert_to_native(pair[0], true)?;
+        if pair[1] == Term::NIL || pair[1] == Term::atom(arinsal_term::atoms::FALSE) {
+            env.unset(&key);
+        } else {
+            env.put(&key, &crate::erl_osenv::convert_to_native(pair[1], false)?);
+        }
+    }
+    Some(())
+}
+
+/// The argument vector `[erts_default_arg0, Arg, ...]`; `None` is `erts_default_arg0`.
+// Port of erts/emulator/beam/erl_bif_port.c:1214 (convert_args), OTP-29.1.1.
+fn convert_args(l: Term) -> Option<Vec<Option<Vec<u8>>>> {
+    let mut av = vec![None];
+    for arg in list(l)? {
+        av.push(Some(filename_bytes(arg, true, true)?));
+    }
+    Some(av)
+}
+
+/// `open_port` failing on its settings: `erts_internal_open_port_2` answers `badopt`.
+const OPEN_PORT_BAD_SETTINGS: Term = Term::atom(arinsal_term::atoms::BADOPT);
+
+/// Parse the settings into one `SysDriverOpts` and the first argument into the driver, then
+/// `erts_open_driver`.
+// Port of erts/emulator/beam/erl_bif_port.c:795 (open_port), OTP-29.1.1.
+pub(crate) fn open_port(p: &mut crate::CP<'_>, name: Term, settings: Term) -> Term {
+    use crate::spawn_drv::{
+        DO_READ, DO_WRITE, ERTS_SPAWN_ANY, ERTS_SPAWN_DRIVER, ERTS_SPAWN_EXECUTABLE,
+    };
+    use arinsal_term::atoms;
+    let badarg = Term::atom(atoms::BADARG);
+    let mut merged_environment = false;
+    let mut edir = Term::NIL;
+    let mut linebuf = 0usize;
+    let mut binary = false;
+    let mut soft_eof = false;
+    // These are the defaults.
     let mut opts = crate::spawn_drv::SysDriverOpts {
         ifd: 0,
         ofd: 0,
-        packet_bytes: framing
-            .and_then(|(mode, n)| (mode == 2).then_some(n))
-            .unwrap_or(0),
-        read_write: rw,
-        use_stdio,
-        redir_stderr: stderr_to_stdout,
-        exit_status,
-        envir: crate::erl_osenv::port_env(&env),
-        argv: (args_set || arg0.is_some()).then(|| {
-            std::iter::once(arg0)
-                .chain(args.into_iter().map(Some))
-                .collect()
-        }),
+        packet_bytes: 0,
+        use_stdio: true,
+        redir_stderr: false,
+        read_write: 0,
+        exit_status: false,
+        envir: crate::erl_osenv::ErlOsEnv::new(),
+        argv: None,
         wd: None,
-        spawn_type: crate::spawn_drv::ERTS_SPAWN_ANY,
-        high_watermark: if limits.port_enabled {
-            limits.port_high
-        } else {
-            crate::drv::BUSY_MSGQ_DISABLED
-        },
-        low_watermark: if limits.port_enabled {
-            limits.port_low
-        } else {
-            crate::drv::BUSY_MSGQ_DISABLED
-        },
+        spawn_type: ERTS_SPAWN_ANY,
+        parallelism: ERTS_PORT_PARALLELISM.load(Ordering::Relaxed),
+        high_watermark: 8192,
+        low_watermark: 8192 / 2,
+        high_msgq_watermark: 0,
+        low_msgq_watermark: 0,
+        port_watermarks_set: false,
+        msgq_watermarks_set: false,
     };
-    // Port of erl_bif_port.c:1031-1080 (open_port: the first argument picks the driver).
+    // Parse the settings.
+    let Some(settings) = list(settings) else {
+        return OPEN_PORT_BAD_SETTINGS;
+    };
+    for item in settings {
+        if let Some([option, value]) = tuple(item).as_deref() {
+            let (option, value) = (*option, *value);
+            if option == Term::atom(atoms::PACKET) {
+                let Some(bytes @ (1 | 2 | 4)) = value.as_small() else {
+                    return OPEN_PORT_BAD_SETTINGS;
+                };
+                opts.packet_bytes = bytes as usize;
+            } else if option == Term::atom(atoms::LINE) {
+                let Some(size) = value.as_small().filter(|size| *size > 0) else {
+                    return OPEN_PORT_BAD_SETTINGS;
+                };
+                linebuf = size as usize;
+            } else if option == Term::atom(atoms::ENV) {
+                if merged_environment {
+                    // Ignore previous env option.
+                    opts.envir.clear();
+                }
+                merged_environment = true;
+                if merge_global_environment(&mut opts.envir, value).is_none() {
+                    return OPEN_PORT_BAD_SETTINGS;
+                }
+            } else if option == Term::atom(atoms::ARGS) {
+                let Some(mut av) = convert_args(value) else {
+                    return OPEN_PORT_BAD_SETTINGS;
+                };
+                if let Some(mut oav) = opts.argv.take() {
+                    av[0] = oav[0].take();
+                }
+                opts.argv = Some(av);
+            } else if option == Term::atom(atoms::ARG0) {
+                let Some(a0) = filename_bytes(value, true, true) else {
+                    return OPEN_PORT_BAD_SETTINGS;
+                };
+                match opts.argv.as_mut() {
+                    None => opts.argv = Some(vec![Some(a0)]),
+                    Some(argv) => argv[0] = Some(a0),
+                }
+            } else if option == Term::atom(atoms::CD) {
+                edir = value;
+            } else if option == Term::atom(atoms::PARALLELISM) {
+                if value == Term::atom(atoms::TRUE) {
+                    opts.parallelism = true;
+                } else if value == Term::atom(atoms::FALSE) {
+                    opts.parallelism = false;
+                } else {
+                    return OPEN_PORT_BAD_SETTINGS;
+                }
+            } else if option == Term::atom(atoms::BUSY_LIMITS_PORT) {
+                let Some((low, high)) = busy_limits(value) else {
+                    return OPEN_PORT_BAD_SETTINGS;
+                };
+                opts.low_watermark = low;
+                opts.high_watermark = high;
+                opts.port_watermarks_set = true;
+            } else if option == Term::atom(atoms::BUSY_LIMITS_MSGQ) {
+                let Some((low, high)) = busy_limits(value) else {
+                    return OPEN_PORT_BAD_SETTINGS;
+                };
+                opts.low_msgq_watermark = low;
+                opts.high_msgq_watermark = high;
+                opts.msgq_watermarks_set = true;
+            } else {
+                return OPEN_PORT_BAD_SETTINGS;
+            }
+        } else if item == Term::atom(atoms::STREAM) {
+            opts.packet_bytes = 0;
+        } else if item == Term::atom(atoms::USE_STDIO) {
+            opts.use_stdio = true;
+        } else if item == Term::atom(atoms::STDERR_TO_STDOUT) {
+            opts.redir_stderr = true;
+        } else if item == Term::atom(atoms::LINE) {
+            linebuf = 512;
+        } else if item == Term::atom(atoms::NOUSE_STDIO) {
+            opts.use_stdio = false;
+        } else if item == Term::atom(atoms::BINARY) {
+            binary = true;
+        } else if item == Term::atom(atoms::IN) {
+            opts.read_write |= DO_READ;
+        } else if item == Term::atom(atoms::OUT) {
+            opts.read_write |= DO_WRITE;
+        } else if item == Term::atom(atoms::EOF) {
+            soft_eof = true;
+        } else if item == Term::atom(atoms::EXIT_STATUS) {
+            opts.exit_status = true;
+        } else if item != Term::atom(atoms::HIDE) && item != Term::atom(atoms::OVERLAPPED_IO) {
+            // `hide` and `overlapped_io` only have an effect on Windows.
+            return OPEN_PORT_BAD_SETTINGS;
+        }
+    }
+    if opts.read_write == 0 {
+        // Implement default.
+        opts.read_write = DO_READ | DO_WRITE;
+    }
+    // Mutually exclusive arguments.
+    if (linebuf != 0 && opts.packet_bytes != 0) || (opts.redir_stderr && !opts.use_stdio) {
+        return OPEN_PORT_BAD_SETTINGS;
+    }
+    // If we lacked an env option, fill in the global environment without changes.
+    if !merged_environment {
+        let _ = merge_global_environment(&mut opts.envir, Term::NIL);
+    }
+    // Parse the first argument and start the appropriate driver.
+    let Some(spec) = tuple(name) else {
+        // Not a process or fd port.
+        return badarg;
+    };
     let (driver, name) = match spec.as_slice() {
         [kind, cmd]
-            if *kind == Term::atom(arinsal_term::atoms::SPAWN)
-                || *kind == Term::atom(arinsal_term::atoms::SPAWN_DRIVER)
-                || *kind == Term::atom(arinsal_term::atoms::SPAWN_EXECUTABLE) =>
+            if *kind == Term::atom(atoms::SPAWN)
+                || *kind == Term::atom(atoms::SPAWN_DRIVER)
+                || *kind == Term::atom(atoms::SPAWN_EXECUTABLE) =>
         {
             // erts_convert_filename_to_encoding: an atom or a list in the native encoding.
             let Some(name) = filename_bytes(*cmd, false, true) else {
                 return badarg;
             };
-            if *kind == Term::atom(arinsal_term::atoms::SPAWN_DRIVER) {
-                opts.spawn_type = crate::spawn_drv::ERTS_SPAWN_DRIVER;
-            } else if *kind == Term::atom(arinsal_term::atoms::SPAWN_EXECUTABLE) {
-                opts.spawn_type = crate::spawn_drv::ERTS_SPAWN_EXECUTABLE;
+            if *kind == Term::atom(atoms::SPAWN_DRIVER) {
+                opts.spawn_type = ERTS_SPAWN_DRIVER;
+            } else if *kind == Term::atom(atoms::SPAWN_EXECUTABLE) {
+                opts.spawn_type = ERTS_SPAWN_EXECUTABLE;
             }
             (crate::drv::io::spawn_driver(), name)
         }
-        [kind, input, output] if *kind == Term::atom(arinsal_term::atoms::FD) => {
-            let (Some(input), Some(output)) = (
-                input.as_small().filter(|fd| *fd >= 0),
-                output.as_small().filter(|fd| *fd >= 0),
-            ) else {
+        [kind, input, output] if *kind == Term::atom(atoms::FD) => {
+            let (Some(input), Some(output)) = (input.as_small(), output.as_small()) else {
                 return badarg;
             };
+            // `unsigned_val` stored in an `int`.
             opts.ifd = input as RawFd;
             opts.ofd = output as RawFd;
             // Synthesize the name from the input and output descriptors.
-            let name = format!("{input}/{output}").into_bytes();
-            (crate::drv::io::fd_driver(), name)
+            (
+                crate::drv::io::fd_driver(),
+                format!("{}/{}", opts.ifd, opts.ofd).into_bytes(),
+            )
         }
         _ => return badarg,
     };
-    // Port of erl_bif_port.c:1093-1102: `cd`, and an exit status only for the spawn driver.
-    if let Some(cwd) = cwd {
-        opts.wd = Some(cwd);
+    if opts.argv.is_some()
+        && (driver != crate::drv::io::spawn_driver() || opts.spawn_type != ERTS_SPAWN_EXECUTABLE)
+    {
+        // Argument vector only if explicit spawn_executable.
+        return badarg;
+    }
+    if edir != Term::NIL {
+        let Some(wd) = filename_bytes(edir, false, true) else {
+            return badarg;
+        };
+        opts.wd = Some(wd);
     }
     if driver != crate::drv::io::spawn_driver() && opts.exit_status {
         return badarg;
@@ -920,29 +845,46 @@ pub(crate) fn start(p: &mut crate::CP<'_>, spec: Term, opts: Term) -> Term {
         driver,
         name,
         &mut opts,
-        msgq_watermarks_set,
-        port_watermarks_set,
-        limits,
         DriverIoFlags {
             binary,
-            eof,
-            line: framing.and_then(|(mode, n)| (mode == 1).then_some(n)),
-            parallelism,
+            eof: soft_eof,
+            line: (linebuf != 0).then_some(linebuf),
         },
     )
 }
 
-/// `open_port` options that become driver port state flags.
+/// `{busy_limits_port, Limits}` and `{busy_limits_msgq, Limits}`: `disabled` or `{Low, High}`.
+/// The `(low, high)` limits, `None` for bad settings.
+// Port of erts/emulator/beam/erl_bif_port.c:920-975 (open_port, busy_limits_port and
+// busy_limits_msgq), OTP-29.1.1.
+fn busy_limits(value: Term) -> Option<(usize, usize)> {
+    use crate::drv::{BUSY_MSGQ_DISABLED, BUSY_MSGQ_LIM_MAX, BUSY_MSGQ_LIM_MIN};
+    if value == Term::atom(arinsal_term::atoms::DISABLED) {
+        return Some((BUSY_MSGQ_DISABLED, BUSY_MSGQ_DISABLED));
+    }
+    let [low, high] = tuple(value)?.try_into().ok()?;
+    let mut low = usize::try_from(unsigned_term(low)?).ok()?;
+    let high = usize::try_from(unsigned_term(high)?).ok()?;
+    if !(BUSY_MSGQ_LIM_MIN..=BUSY_MSGQ_LIM_MAX).contains(&high)
+        || !(BUSY_MSGQ_LIM_MIN..=BUSY_MSGQ_LIM_MAX).contains(&low)
+    {
+        return None;
+    }
+    if low > high {
+        low = high;
+    }
+    Some((low, high))
+}
+
+/// `sflgs` and `linebuf` of `open_port`: the port state flags set once `erts_open_driver`
+/// returned.
 struct DriverIoFlags {
     binary: bool,
     eof: bool,
     line: Option<usize>,
-    parallelism: bool,
 }
-
 /// `ERL_DRV_FLAG_USE_INIT_ACK`.
 const ERL_DRV_FLAG_USE_INIT_ACK: i32 = 1 << 3;
-const ERL_DRV_FLAG_NO_BUSY_MSGQ: i32 = 1 << 2;
 /// `ERL_DRV_FLAG_USE_PORT_LOCKING` (erl_driver.h).
 const ERL_DRV_FLAG_USE_PORT_LOCKING: i32 = 1 << 0;
 
@@ -983,15 +925,11 @@ pub(crate) fn open_sys_driver_port(
 /// the driver's `start` with `opts`; the state flags of erl_bif_port.c:1140 follow.
 // Port of erts/emulator/beam/io.c:542 (erts_open_driver) and erl_bif_port.c:1104-1146
 // (open_port after erts_open_driver), OTP-29.1.1.
-#[allow(clippy::too_many_arguments)]
 fn erts_open_driver(
     p: &mut crate::CP<'_>,
     mut driver: crate::drv::io::DriverPtr,
     name: Vec<u8>,
     opts: &mut crate::spawn_drv::SysDriverOpts,
-    msgq_watermarks_set: bool,
-    port_watermarks_set: bool,
-    limits: BusyLimits,
     io: DriverIoFlags,
 ) -> Term {
     let badarg = Term::atom(arinsal_term::atoms::BADARG);
@@ -1015,10 +953,11 @@ fn erts_open_driver(
         driver = found;
     }
     let is_sys = driver == crate::drv::io::spawn_driver() || driver == crate::drv::io::fd_driver();
-    let no_busy_msgq = driver.flags() & ERL_DRV_FLAG_NO_BUSY_MSGQ != 0;
     if (driver != crate::drv::io::spawn_driver() && opts.exit_status)
-        || (port_watermarks_set && !is_sys)
-        || (msgq_watermarks_set && no_busy_msgq && limits.msgq_enabled)
+        || (opts.port_watermarks_set && !is_sys)
+        || (opts.msgq_watermarks_set
+            && driver.flags() & crate::drv::ERL_DRV_FLAG_NO_BUSY_MSGQ != 0
+            && opts.high_msgq_watermark != crate::drv::BUSY_MSGQ_DISABLED)
     {
         return badarg;
     }
@@ -1027,22 +966,10 @@ fn erts_open_driver(
         handle.reference();
     }
     drop(list);
-    let msgq =
-        (limits.msgq_enabled && !no_busy_msgq).then_some((limits.msgq_low, limits.msgq_high));
     let caller = p.process().self_pid().expect("a port opener has a pid");
     let handle = make_driver_handle(caller, true, name, driver);
     let drv_port: &Port = &handle;
-    // Port of io.c:318 and io.c:683: drivers without ERL_DRV_FLAG_NO_BUSY_MSGQ have a busy
-    // port_id message queue; open_port limits are set before `start`.
-    if let Some((low, high)) = msgq {
-        drv_port.set_msgq_limits(low, high);
-    } else {
-        drv_port.set_msgq_limits(
-            crate::drv::BUSY_MSGQ_DISABLED,
-            crate::drv::BUSY_MSGQ_DISABLED,
-        );
-    }
-    if io.parallelism {
+    if opts.parallelism {
         drv_port.set_parallelism(true);
     }
     // Port of erts/emulator/beam/io.c (erts_open_driver, create_port): the port is created
@@ -1078,6 +1005,12 @@ fn erts_open_driver(
                         )
                         .map_or(Term::NIL, Term::atom),
                 ],
+            );
+        }
+        if opts.msgq_watermarks_set {
+            drv_port.busy_msgq_limits(
+                Some(&mut opts.low_msgq_watermark),
+                Some(&mut opts.high_msgq_watermark),
             );
         }
         let started = drv_port.start(
@@ -1847,9 +1780,10 @@ pub(crate) fn erts_deliver_port_exit(
     // io.c:3887: set_busy_port(prt, 0) resumes the processes suspended on the busy port before
     // the port is flushed; a port that stays CLOSING with queued data must not keep them.
     drv.set_busy_port(false);
-    // io.c:3894: detach all three containers before sending exit signals.
+    // io.c:3897-3902: `ERTS_P_LINKS`, `ERTS_P_MONITORS` and `ERTS_P_LT_MONITORS` are detached
+    // under the port lock alone; only the walk of the detached trees takes the PDL.
     let links = handle.links.with(handle, |links| links.drain());
-    let monitors = handle.with_drv_monitors(|monitors| monitors.drain());
+    let monitors = handle.monitors.with(handle, |monitors| monitors.drain());
     let lt_monitors = handle.lt_monitors.with(handle, |monitors| monitors.drain());
     release_port_name(handle);
     // io.c:3910-3920: a distribution port takes its connection down before its links fire.

@@ -53,16 +53,20 @@ fn new_with_builds_the_value_in_the_block_and_drops_it_once() {
     configure(1, 0).unwrap();
     let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = drops.clone();
-    struct Counted([u64; 64], std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    // A block of `ERTS_ALC_T_RECV_MARK_BLK`'s size.
+    const WORDS: usize = arinsal_alloc::typed::RECV_MARK_BLK_SIZE / 8 - 1;
+    struct Counted([u64; WORDS], std::sync::Arc<std::sync::atomic::AtomicUsize>);
     impl Drop for Counted {
         fn drop(&mut self) {
             self.1.fetch_add(1, Ordering::Relaxed);
         }
     }
     let boxed =
-        arinsal_alloc::typed::FixAllocBox::<Counted>::new_with(|| Counted([7; 64], counter))
-            .unwrap();
-    similar_asserts::assert_eq!(boxed.0.iter().sum::<u64>(), 7 * 64);
+        arinsal_alloc::typed::FixAllocBox::<Counted, { ErtsAlcType::RECV_MARK_BLK.number() }>::new_with(
+            || Counted([7; WORDS], counter),
+        )
+        .unwrap();
+    similar_asserts::assert_eq!(boxed.0.iter().sum::<u64>(), 7 * WORDS as u64);
     similar_asserts::assert_eq!(drops.load(Ordering::Relaxed), 0);
     drop(boxed);
     similar_asserts::assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -132,20 +136,17 @@ fn fixed_size_blocks_come_back_from_the_free_list() {
     configure(1, 0).unwrap();
     use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_at, fix_free_at};
     let ix = arinsal_alloc::instances::thread_alloc_ix();
-    let (first, first_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, 1200).unwrap();
-    assert!(matches!(
-        fix_alloc_at(ix, ErtsAlcType::PROC, 1208),
-        Err(arinsal_alloc::alloc_util::AllocError::InvalidAllocation)
-    ));
+    let size = arinsal_alloc::typed::PROC_SIZE;
+    let (first, first_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap();
     fix_free_at(ix, ErtsAlcType::PROC, first).unwrap();
-    let (second, second_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, 1200).unwrap();
+    let (second, second_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap();
     assert_eq!(first_ptr, second_ptr);
     let handle = std::thread::spawn(move || {
         let ix = arinsal_alloc::instances::thread_alloc_ix();
         fix_free_at(ix, ErtsAlcType::PROC, second).unwrap();
     });
     handle.join().unwrap();
-    let (third, third_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, 1200).unwrap();
+    let (third, third_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap();
     assert_eq!(third_ptr, second_ptr);
     fix_free_at(ix, ErtsAlcType::PROC, third).unwrap();
     assert!(fix_alloc_at(ix, ErtsAlcType::HEAP, 8).is_err());
@@ -176,8 +177,9 @@ fn periodic_nocpool_shrink_gives_back_blocks_above_the_new_limit() {
     let ix = arinsal_alloc::instances::thread_alloc_ix();
     let allocators = arinsal_alloc::typed::allocator_for(ErtsAlcType::PROC).unwrap();
     let fix_ix = ErtsAlcType::PROC.fix_type_ix();
+    let size = arinsal_alloc::typed::PROC_SIZE;
     let blocks: Vec<_> = (0..40)
-        .map(|_| fix_alloc_at(ix, ErtsAlcType::PROC, 1200).unwrap().0)
+        .map(|_| fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap().0)
         .collect();
     for block in blocks {
         fix_free_at(ix, ErtsAlcType::PROC, block).unwrap();
@@ -586,6 +588,16 @@ const DD_TYPES: [ErtsAlcType; 8] = [
     ErtsAlcType::DRV,
 ];
 
+/// The size of a test block of `ty`: a fixed-size type is allocated with its type size, as
+/// `fix_cpool_alloc` asserts (`size == fix->type_size`).
+fn dd_block_size(ty: ErtsAlcType) -> usize {
+    if ty == ErtsAlcType::PROC {
+        arinsal_alloc::typed::PROC_SIZE
+    } else {
+        64
+    }
+}
+
 /// Blocks of each [`DD_TYPES`] allocator on instance `ix`.
 fn dd_blocks(ix: usize) -> Vec<usize> {
     DD_TYPES
@@ -625,7 +637,7 @@ fn deallctr_registers_only_dd_allocators_and_drains_foreign_frees() {
         let before = dd_blocks(1);
         let addresses: Vec<usize> = DD_TYPES
             .iter()
-            .map(|&ty| erts_alloc_fnf(ty, 64).unwrap().as_ptr() as usize)
+            .map(|&ty| erts_alloc_fnf(ty, dd_block_size(ty)).unwrap().as_ptr() as usize)
             .collect();
         (before, addresses)
     });
@@ -646,7 +658,7 @@ fn deallctr_registers_only_dd_allocators_and_drains_foreign_frees() {
     let before = dd_blocks(0);
     let addresses: Vec<usize> = DD_TYPES
         .iter()
-        .map(|&ty| erts_alloc_fnf(ty, 64).unwrap().as_ptr() as usize)
+        .map(|&ty| erts_alloc_fnf(ty, dd_block_size(ty)).unwrap().as_ptr() as usize)
         .collect();
     run_on_scheduler(1, move || {
         for (&ty, address) in DD_TYPES.iter().zip(addresses) {

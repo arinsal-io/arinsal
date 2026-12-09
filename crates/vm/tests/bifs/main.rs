@@ -30,6 +30,7 @@ mod external_decode_trap;
 mod external_encode_trap;
 mod external_identity_differential;
 mod float_format_differential;
+mod fun_creator_pid_differential;
 mod guard_arith;
 mod guard_compare_differential;
 mod guard_fragment_results;

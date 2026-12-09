@@ -490,17 +490,22 @@ fn schedule_delete_node(enp: usize) {
     if delay == 0 {
         try_delete_node(enp);
     } else if delay > 0 {
-        crate::raw::start_timer_callback(delay as u64, try_delete_node_callback, enp);
+        crate::raw::start_timer_callback(delay as u64, try_delete_node, enp);
     }
 }
 
-fn try_delete_node_callback(enp: usize) {
-    try_delete_node(enp);
+/// `(enp->sysname, enp->creation)` of a node entry a delayed-delete timer holds.
+// Port of erts/emulator/beam/erl_node_tables.c (insert_delayed_delete_node: `insert_node` by
+// the entry's address), OTP-29.1.1.
+pub fn node_entry_identity(enp: usize) -> (Atom, u32) {
+    let np = crate::raw::node_entry(enp);
+    (np.sysname(), np.creation)
 }
 
-/// `try_delete_node`.
+/// `try_delete_node`: the callback of the delayed-delete timer `erts_schedule_delete_node`
+/// starts, which `erts_debug_callback_timer_foreach` looks the timers up by.
 // Port of erl_node_tables.c (try_delete_node), OTP-29.1.1.
-fn try_delete_node(enp: usize) {
+pub fn try_delete_node(enp: usize) {
     let refc = {
         let mut table = write_table();
         // Another thread may have looked the node up after refc became zero; it then took two
@@ -576,6 +581,21 @@ pub fn node_table_entries() -> Vec<(Atom, u32)> {
     with_node_table(lock, |table| {
         let mut entries = Vec::new();
         table.foreach::<ErlNode>(|enp| entries.push((enp.sysname(), enp.creation)));
+        entries
+    })
+}
+
+/// `(sysname, creation, dist entry address)` of every entry of `erts_node_table`: the fields
+/// `init_referred_node` and `insert_erl_node` read, under the table lock.
+// Port of erts/emulator/beam/erl_node_tables.c (init_referred_node, insert_erl_node),
+// OTP-29.1.1.
+pub fn node_table_dist_entries() -> Vec<(Atom, u32, usize)> {
+    let lock = !arinsal_thr_progress::erl_init::erts_is_crash_dumping();
+    with_node_table(lock, |table| {
+        let mut entries = Vec::new();
+        table.foreach::<ErlNode>(|enp| {
+            entries.push((enp.sysname(), enp.creation, enp.dist_entry_addr()))
+        });
         entries
     })
 }

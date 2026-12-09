@@ -4,14 +4,34 @@
 // Port of erts/emulator/beam/jit/load.h:29-108 (Label, LineInstr, struct LoaderState_) and
 // jit/asm_load.c:47-195, 221-316 (beam_load_prepare_emit, beam_load_prepared_dtor), OTP-29.1.1.
 
-use super::BifImport;
 use crate::beam_code::{BeamCodeHeader, CoverageMode};
 use crate::beam_op::{BeamOpAllocator, BeamOpArg, OpId};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_beam::{BEAMFILE_EXECUTABLE_LINE, BEAMFILE_FORCE_LINE_COUNTERS, BeamFile};
-use arinsal_term::Term;
+use arinsal_spec::erl_bif_table::{BIF_SIZE, BifEntry};
+use arinsal_term::{Atom, ExportEntry, Term};
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
+
+// Port of erts/emulator/beam/export.h:175-181 (erts_active_export_entry) and
+// erl_bif_table.h (bif_table), OTP-29.1.1: the loader reads the active export table and
+// `bif_table` directly, as `beam_load_prepare_emit` and the transform predicates do.
+// SAFETY: the VM defines both symbols with the types below (checked against the aliases at
+// each definition) and builds the BIF exports in erl_init, before a module is prepared.
+unsafe extern "Rust" {
+    /// `erts_active_export_entry(m, f, a)`.
+    pub safe fn erts_active_export_entry(mfa: (Atom, Atom, u32)) -> Option<&'static ExportEntry>;
+    /// `bif_table`.
+    pub safe static bif_table: [BifEntry; BIF_SIZE];
+}
+
+/// Signature of `erts_active_export_entry`, checked at its definition.
+pub type ErtsActiveExportEntryFn = fn((Atom, Atom, u32)) -> Option<&'static ExportEntry>;
+/// Type of `bif_table`, checked at its definition.
+pub type BifTable = [BifEntry; BIF_SIZE];
+
+const _: ErtsActiveExportEntryFn = erts_active_export_entry;
+const _: fn() -> &'static BifTable = || &bif_table;
 
 /// `INVALID_LAMBDA_INDEX`.
 pub(crate) const INVALID_LAMBDA_INDEX: i32 = -1;
@@ -79,7 +99,7 @@ pub struct LoaderState {
     /// `genop`: the head of the generic instruction chain.
     pub(crate) genop: Option<OpId>,
     /// `bif_imports`, `beam.imports.count` entries.
-    bif_imports: *mut Option<BifImport>,
+    bif_imports: *mut Option<&'static BifEntry>,
     /// `line_instr`.
     line_instr: *mut LineInstr,
     /// `current_li`.
@@ -241,8 +261,23 @@ impl LoaderState {
             }
             label.lambda_index = i as i32;
         }
-        // `stp->bif_imports[i] = NULL`; the caller resolves each import ([`Self::set_bif_import`]).
         self.bif_imports = prepared_new(self.beam.imports.count(), |_| None);
+        for i in 0..self.beam.imports.count() {
+            let import = &self.beam.imports.entries()[i];
+            let mfa = (
+                import.module.as_atom().expect("import module atom"),
+                import.function.as_atom().expect("import function atom"),
+                import.arity as u32,
+            );
+            if let Some(export) = erts_active_export_entry(mfa)
+                && let Ok(bif_number) = usize::try_from(export.bif_number())
+            {
+                if bif_number == usize::from(super::bif_id("load_nif_2")) {
+                    self.may_load_nif = 1;
+                }
+                tables_mut(self).bif_imports[i] = Some(&bif_table[bif_number]);
+            }
+        }
         self.current_li = 0;
         if !self.beam.lines.items().is_empty() {
             self.line_instr = prepared_new(self.beam.lines.instruction_count as usize, |_| {
@@ -251,16 +286,6 @@ impl LoaderState {
             self.func_line = prepared_new(num_functions, |_| 0_u32);
         }
         true
-    }
-
-    /// `stp->bif_imports[index] = &bif_table[bif_number]` for an import whose active export is
-    /// a BIF, noting `may_load_nif` for `erlang:load_nif/2`.
-    // Port of erts/emulator/beam/jit/asm_load.c:166-193 (beam_load_prepare_emit), OTP-29.1.1.
-    pub fn set_bif_import(&mut self, index: usize, bif: BifImport) {
-        if bif.number == super::bif_id("load_nif_2") {
-            self.may_load_nif = 1;
-        }
-        tables_mut(self).bif_imports[index] = Some(bif);
     }
 
     /// `f(tmp_op->op, tmp_op->a, stp)` with `tmp_op = stp->genop`, as `load_code` hands the
@@ -307,7 +332,7 @@ impl LoaderState {
     }
 
     /// `stp->bif_imports`.
-    pub(crate) fn bif_imports(&self) -> &[Option<BifImport>] {
+    pub(crate) fn bif_imports(&self) -> &[Option<&'static BifEntry>] {
         tables(self).bif_imports
     }
 
@@ -525,7 +550,7 @@ struct Tables<'a> {
     load_hdr: Option<&'a BeamCodeHeader>,
     labels: &'a [Label],
     lambda_literals: &'a [i64],
-    bif_imports: &'a [Option<BifImport>],
+    bif_imports: &'a [Option<&'static BifEntry>],
     are_nifs: Option<&'a [u8]>,
     line_instr: &'a [LineInstr],
     func_line: &'a [u32],
@@ -538,7 +563,7 @@ struct TablesMut<'a> {
     loc_index_to_cover_id: &'a mut [u32],
     labels: &'a mut [Label],
     lambda_literals: &'a mut [i64],
-    bif_imports: &'a mut [Option<BifImport>],
+    bif_imports: &'a mut [Option<&'static BifEntry>],
     are_nifs: Option<&'a mut [u8]>,
     line_instr: &'a mut [LineInstr],
     func_line: &'a mut [u32],

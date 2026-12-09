@@ -25,7 +25,8 @@ use crate::{EthrEvent, WaitResult};
 mod raw;
 
 pub use raw::{
-    EthrMutex, EthrMutexGuard, ethr_mutex_destroy, ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
+    ErtsMtx, EthrMutex, EthrMutexGuard, erts_mtx_lock, erts_mtx_unlock, ethr_mutex_destroy,
+    ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
 };
 
 /// `ETHR_CACHE_LINE_SIZE` (ethread.h).

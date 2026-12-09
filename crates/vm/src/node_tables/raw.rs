@@ -373,7 +373,8 @@ pub(super) fn dist_table_rlock() -> DistTableRead {
 
 /// `if (lock) erts_rwmtx_rlock(&erts_dist_table_rwmtx)`: the read lock only when `lock`. erts
 /// passes `!ERTS_IS_CRASH_DUMPING` (erl_node_tables.c erts_dist_table_size), or reads the
-/// lists with no lock while thread progress is blocked (dist.c print_suspended_on_de).
+/// lists with no lock while thread progress is blocked (dist.c print_suspended_on_de and
+/// distribution_info, which `system_info(dist)` runs blocked and the crash dump runs too).
 pub(super) fn dist_table_read(lock: bool) -> DistTableRead {
     debug_assert!(
         lock || crate::erl_crash_dump::erts_is_crash_dumping()

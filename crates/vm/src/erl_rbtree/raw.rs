@@ -453,6 +453,22 @@ impl<T, C: Copy + From<bool> + Into<i32>, const OFFSET: usize> Rbt<T, C, OFFSET>
         }
     }
 
+    /// Visit every node of an intact tree in `foreach_unordered__` order.
+    // Port of erts/emulator/beam/erl_rbtree.h (foreach_unordered__: <prefix>_rbt_foreach),
+    // OTP-29.1.1.
+    /// Contract: the caller holds the tree live and intact, and the callback does not change it.
+    pub(crate) fn foreach(&self, mut f: impl FnMut(*mut T)) {
+        // SAFETY: the contract: every node reached from the root is live, and the node just
+        // visited and its parent are still linked.
+        unsafe {
+            let mut node = Self::first_postorder(self.root);
+            while !node.is_null() {
+                f(node);
+                node = Self::postorder_successor(node);
+            }
+        }
+    }
+
     /// Destroy a detached tree in postorder, saving the next callback on reduction exhaustion.
     // Port of erts/emulator/beam/erl_rbtree.h (foreach_unordered__), OTP-29.1.1.
     // SAFETY: the owner has exclusive access and passes the same state on each resumption.

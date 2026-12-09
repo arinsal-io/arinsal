@@ -96,6 +96,13 @@ impl FunctionInfo {
     }
 }
 
+/// `erts_init_ranges()`: allocates the crash dump's literal area array; `init_load` calls it
+/// after `beam_catches_init`.
+// Port of erts/emulator/beam/beam_ranges.c:98-114 (erts_init_ranges), OTP-29.1.1.
+pub(crate) fn erts_init_ranges() {
+    hdr::RANGES.init();
+}
+
 /// `erts_update_ranges(code, size)`: adds the module image at `code_hdr` to the staging index.
 // Port of erts/emulator/beam/beam_ranges.c:194-219, OTP-29.1.1.
 pub(crate) fn erts_update_ranges(staging: &crate::code_ix::Staging, code_hdr: usize, size: usize) {
@@ -235,6 +242,7 @@ mod tests {
         crate::export::init_export_table();
         crate::module::init_module_table();
         crate::beam_catches::beam_catches_init();
+        erts_init_ranges();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
         crate::trace::init_tracer_nif();
         let start = 0x2000;
@@ -285,6 +293,7 @@ mod tests {
         crate::export::init_export_table();
         crate::module::init_module_table();
         crate::beam_catches::beam_catches_init();
+        erts_init_ranges();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
         crate::trace::init_tracer_nif();
         let (start, end) = (0x1000, 0x1100);

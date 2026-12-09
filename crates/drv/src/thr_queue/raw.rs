@@ -46,6 +46,9 @@ pub struct Element {
     data: UnsafeCell<*mut ()>,
 }
 
+// erl_alloc.c erts_alloc_init: fix_type_sizes[THR_Q_EL_SL] = sizeof(ErtsThrQElement_t).
+const _: () = assert!(size_of::<Element>() == arinsal_alloc::typed::THR_Q_EL_SL_SIZE);
+
 impl Element {
     /// Creates an unlinked node; only its eventual queue owner initializes `data`.
     // Port of erts/emulator/beam/erl_thr_queue.c:element_live_alloc, OTP-29.1.1.

@@ -6,13 +6,17 @@
 //! `global_literal_lock`, is taken in [`global_literal_allocate`] and released in
 //! [`GlobalLiteralBuild::register`]; it protects the bump pointer of the newest chunk while a
 //! literal is built. Readers of the `ERTS_GLOBAL_LIT_*` slots take no lock, and the words of a
-//! chunk are written without any lock through the stable chunk pointer.
+//! chunk are written without any lock through the stable chunk pointer. The chunks form a
+//! linked list, newest first, that the crash dump walks without the lock.
 use crate::bits::RefcBinary;
 use crate::heap::{HeapAlloc, store};
-use crate::literal::{LiteralChunk, allocate_chunk};
 use crate::{ARITY, Term};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// `GLOBAL_LITERAL_INITIAL_SIZE`, in words.
 const GLOBAL_LITERAL_INITIAL_SIZE: usize = 1 << 16;
@@ -26,60 +30,105 @@ static ERTS_GLOBAL_LIT_DFLAGS_RECORD: AtomicU64 = AtomicU64::new(0);
 static ERTS_GLOBAL_LIT_ERL_FILE_SUFFIX: AtomicU64 = AtomicU64::new(0);
 static ERTS_GLOBAL_LIT_EMPTY_TUPLE: AtomicU64 = AtomicU64::new(0);
 
-/// One `struct global_literal_chunk`: `area.start`/`area.end`/`area.off_heap` live in the two
-/// header words of the literal chunk, `end` mirrors `area.end` as a word offset.
-struct GlobalLiteralChunk {
-    chunk: LiteralChunk,
-    end: usize,
+/// `struct global_literal_chunk`: `next`, `chunk_end`, then the `ErtsLiteralArea` (`off_heap`,
+/// `end`, `start[]`) in one `ERTS_ALC_T_LITERAL` block. A chunk is named by its address and
+/// every field is a word of that block.
+mod chunk {
+    use crate::heap::{load, store};
+
+    /// Words before `start[]`.
+    pub(super) const HEADER_WORDS: usize = 4;
+
+    /// `chunk->next`.
+    pub(super) fn next(chunk: usize) -> usize {
+        load(chunk as *const u64) as usize
+    }
+
+    /// `chunk->next = next`.
+    pub(super) fn set_next(chunk: usize, next: usize) {
+        store(chunk as *mut u64, next as u64);
+    }
+
+    /// `chunk->chunk_end`.
+    pub(super) fn chunk_end(chunk: usize) -> usize {
+        load((chunk + 8) as *const u64) as usize
+    }
+
+    /// `chunk->chunk_end = end`.
+    pub(super) fn set_chunk_end(chunk: usize, end: usize) {
+        store((chunk + 8) as *mut u64, end as u64);
+    }
+
+    /// `&chunk->area.off_heap`.
+    pub(super) fn off_heap_slot(chunk: usize) -> *mut u64 {
+        (chunk + 16) as *mut u64
+    }
+
+    /// `chunk->area.end`.
+    pub(super) fn end(chunk: usize) -> usize {
+        load((chunk + 24) as *const u64) as usize
+    }
+
+    /// `chunk->area.end = end`.
+    pub(super) fn set_end(chunk: usize, end: usize) {
+        store((chunk + 24) as *mut u64, end as u64);
+    }
+
+    /// `chunk->area.start`.
+    pub(super) fn start(chunk: usize) -> usize {
+        chunk + 8 * HEADER_WORDS
+    }
 }
 
-impl GlobalLiteralChunk {
-    fn new(words: usize) -> Self {
-        let chunk = allocate_chunk(words).expect("global literal area");
-        #[cfg(any(feature = "validate-terms", debug_assertions))]
-        crate::validate::note_stable_range(chunk.as_ptr() as usize, chunk.capacity() * 8);
-        let this = Self { chunk, end: 0 };
-        this.publish_end();
-        this
-    }
+/// `global_literal_lock`: protects the newest chunk and its bump pointer from concurrent
+/// access from [`global_literal_allocate`] to [`GlobalLiteralBuild::register`].
+static GLOBAL_LITERAL_LOCK: ErtsMtx = ErtsMtx::new();
 
-    /// `area.end = &area.start[end]`.
-    fn publish_end(&self) {
-        store(
-            self.chunk.as_ptr().wrapping_sub(1),
-            self.chunk.as_ptr().wrapping_add(self.end) as u64,
-        );
-    }
+/// `global_literal_chunk`: the newest chunk, 0 before `init_global_literals`; each chunk links
+/// to the next older one. Written under [`GLOBAL_LITERAL_LOCK`], read by the crash dump
+/// without it.
+static GLOBAL_LITERAL_CHUNK: AtomicUsize = AtomicUsize::new(0);
 
-    fn off_heap_slot(&self) -> *mut u64 {
-        self.chunk.as_ptr().wrapping_sub(2)
-    }
+/// `expand_shared_global_literal_area(heap_size)`: link a new chunk of `heap_size` words in
+/// front of the list.
+// Port of erl_global_literals.c (expand_shared_global_literal_area), OTP-29.1.1.
+fn expand_shared_global_literal_area(heap_size: usize) {
+    let bytes = (chunk::HEADER_WORDS + heap_size) * size_of::<u64>();
+    let base = erts_alloc_fnf(ErtsAlcType::LITERAL, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::LITERAL, bytes))
+        .as_ptr() as usize;
+    #[cfg(any(feature = "validate-terms", debug_assertions))]
+    crate::validate::note_stable_range(chunk::start(base), heap_size * size_of::<u64>());
+    chunk::set_end(base, chunk::start(base));
+    chunk::set_chunk_end(base, chunk::start(base) + heap_size * size_of::<u64>());
+    store(chunk::off_heap_slot(base), 0);
+    chunk::set_next(base, GLOBAL_LITERAL_CHUNK.load(Ordering::Relaxed));
+    GLOBAL_LITERAL_CHUNK.store(base, Ordering::Relaxed);
 }
-
-/// `global_literal_chunk` list, newest last, behind `global_literal_lock`.
-static GLOBAL_LITERAL_LOCK: Mutex<Vec<GlobalLiteralChunk>> = Mutex::new(Vec::new());
 
 /// A literal under construction: the words reserved by [`global_literal_allocate`] with the
 /// lock held. Implements [`HeapAlloc`] so terms are built with the ordinary builders.
 pub struct GlobalLiteralBuild {
-    chunks: MutexGuard<'static, Vec<GlobalLiteralChunk>>,
+    _held: EthrMutexGuard<'static>,
+    /// `global_literal_chunk` at allocation time.
+    chunk: usize,
     reserved: usize,
     used: usize,
 }
 
 /// Allocate space for a global literal of at most `heap_size` words; the caller must call
 /// [`GlobalLiteralBuild::register`] when done.
-// Port of erl_global_literals.c (erts_global_literal_allocate, expand_shared_global_literal_area).
+// Port of erl_global_literals.c (erts_global_literal_allocate), OTP-29.1.1.
 pub fn global_literal_allocate(heap_size: usize) -> GlobalLiteralBuild {
-    let mut chunks = GLOBAL_LITERAL_LOCK.lock().expect("global literal lock");
-    let current = chunks.last().expect("init_global_literals ran");
-    if current.chunk.capacity() - current.end < heap_size {
-        chunks.push(GlobalLiteralChunk::new(
-            heap_size + GLOBAL_LITERAL_EXPAND_SIZE,
-        ));
+    let held = Pin::static_ref(&GLOBAL_LITERAL_LOCK).lock();
+    let current = GLOBAL_LITERAL_CHUNK.load(Ordering::Relaxed);
+    assert_ne!(current, 0, "init_global_literals ran");
+    if (chunk::chunk_end(current) - chunk::end(current)) / size_of::<u64>() < heap_size {
+        expand_shared_global_literal_area(heap_size + GLOBAL_LITERAL_EXPAND_SIZE);
     }
     GlobalLiteralBuild {
-        chunks,
+        _held: held,
+        chunk: GLOBAL_LITERAL_CHUNK.load(Ordering::Relaxed),
         reserved: heap_size,
         used: 0,
     }
@@ -90,25 +139,22 @@ impl GlobalLiteralBuild {
     // Port of erl_global_literals.c (erts_global_literal_register). Arinsal literals are
     // recognised by address range, so there is no tag to set; the build size is the words
     // actually used.
-    pub fn register(mut self, term: Term) -> Term {
-        let chunk = self.chunks.last_mut().expect("global literal chunk");
-        let start = chunk.chunk.as_ptr().wrapping_add(chunk.end) as u64;
+    pub fn register(self, term: Term) -> Term {
+        let start = chunk::end(self.chunk) as u64;
         debug_assert!(
             term.is_immed()
                 || (term.bits() & !7 >= start
                     && (term.bits() & !7) < start + (self.used as u64) * 8)
         );
-        chunk.end += self.used;
-        chunk.publish_end();
+        chunk::set_end(self.chunk, start as usize + self.used * size_of::<u64>());
         term
     }
 }
 
 impl HeapAlloc for GlobalLiteralBuild {
     fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
-        let chunk = self.chunks.last().expect("global literal chunk");
-        let base = chunk.chunk.as_ptr().wrapping_add(chunk.end);
-        crate::heap::hrelease_bump(base.cast(), &mut self.used, endp, ptr);
+        let base = chunk::end(self.chunk) as *mut u64;
+        crate::heap::hrelease_bump(base, &mut self.used, endp, ptr);
     }
 
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
@@ -116,8 +162,7 @@ impl HeapAlloc for GlobalLiteralBuild {
         if needed > self.reserved {
             return None;
         }
-        let chunk = self.chunks.last()?;
-        let ptr = chunk.chunk.as_ptr().wrapping_add(chunk.end + self.used);
+        let ptr = (chunk::end(self.chunk) as *mut u64).wrapping_add(self.used);
         self.used = needed;
         Some(ptr)
     }
@@ -134,11 +179,7 @@ impl HeapAlloc for GlobalLiteralBuild {
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
         // `literal_ohp = &area.off_heap`: the chunk's own off-heap list.
-        let slot = self
-            .chunks
-            .last()
-            .expect("global literal chunk")
-            .off_heap_slot();
+        let slot = chunk::off_heap_slot(self.chunk);
         store(bin_ref.wrapping_add(2), crate::heap::load(slot));
         store(slot, bin_ref as u64);
         if let Some(owner) = owner {
@@ -155,11 +196,7 @@ impl HeapAlloc for GlobalLiteralBuild {
     }
 
     fn link_magic_ref(&mut self, thing: *mut u64, owner: crate::MagicBin) {
-        let slot = self
-            .chunks
-            .last()
-            .expect("global literal chunk")
-            .off_heap_slot();
+        let slot = chunk::off_heap_slot(self.chunk);
         let mut head = crate::heap::load(slot) as usize;
         let mut overhead = 0;
         crate::heap::link_magic_thing(&mut head, &mut overhead, thing, owner);
@@ -171,11 +208,7 @@ impl HeapAlloc for GlobalLiteralBuild {
     }
 
     fn link_node(&mut self, thing: *mut u64, node: crate::Node) {
-        let slot = self
-            .chunks
-            .last()
-            .expect("global literal chunk")
-            .off_heap_slot();
+        let slot = chunk::off_heap_slot(self.chunk);
         let mut head = crate::heap::load(slot) as usize;
         crate::heap::link_node_thing(&mut head, thing, node);
         store(slot, head as u64);
@@ -183,19 +216,15 @@ impl HeapAlloc for GlobalLiteralBuild {
 }
 
 /// Iterate the global literal areas newest first as `(start, end)` word addresses; pass the
-/// `start` of the previous area, `None` to begin. For crash dumps.
+/// `start` of the previous area, `None` to begin. Only the crash dump calls this, and takes
+/// no lock: every other managed thread is blocked.
 // Port of erl_global_literals.c (erts_global_literal_iterate_area).
 pub fn global_literal_iterate_area(prev: Option<usize>) -> Option<(usize, usize)> {
-    let chunks = GLOBAL_LITERAL_LOCK.lock().expect("global literal lock");
-    let at = match prev {
-        None => chunks.len(),
-        Some(start) => chunks
-            .iter()
-            .position(|chunk| chunk.chunk.as_ptr() as usize == start)?,
+    let next = match prev {
+        Some(start) => chunk::next(start - 8 * chunk::HEADER_WORDS),
+        None => GLOBAL_LITERAL_CHUNK.load(Ordering::Relaxed),
     };
-    let chunk = chunks.get(at.checked_sub(1)?)?;
-    let start = chunk.chunk.as_ptr() as usize;
-    Some((start, start + chunk.end * 8))
+    (next != 0).then(|| (chunk::start(next), chunk::end(next)))
 }
 
 static INIT: Once = Once::new();
@@ -209,10 +238,7 @@ static INIT: Once = Once::new();
 // Port of erl_global_literals.c (init_global_literals, init_empty_tuple), OTP-29.1.1.
 pub fn init_global_literals() {
     INIT.call_once(|| {
-        GLOBAL_LITERAL_LOCK
-            .lock()
-            .expect("global literal lock")
-            .push(GlobalLiteralChunk::new(GLOBAL_LITERAL_INITIAL_SIZE));
+        expand_shared_global_literal_area(GLOBAL_LITERAL_INITIAL_SIZE);
         let mut build = global_literal_allocate(2);
         let hp = build.alloc(2).expect("empty tuple words");
         store(hp, ARITY);

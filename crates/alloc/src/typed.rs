@@ -48,13 +48,82 @@ const ALC_N_MAX_A_FIXED_SIZE: usize = ErtsAlcType::named("NIF_SEL_D_STATE").type
 /// Number of entries in an allocator's fixed-size list table.
 pub(crate) const ALC_NO_FIXED_SIZES: usize = ALC_N_MAX_A_FIXED_SIZE - ALC_N_MIN_A_FIXED_SIZE + 1;
 
+// The `sizeof` of each fixed-size type, as `erts_alloc_init` reads them from the headers of the
+// subsystems that own the types. A type defined in a crate above this one is checked against its
+// constant at compile time where it is defined.
+
+/// `sizeof(Process)`; checked in `crates/vm/src/erl_process/mod.rs`.
+pub const PROC_SIZE: usize = 768;
+
+/// `sizeof(ErtsRecvMarkerBlock)`; checked in `crates/term/src/erl_proc_sig_queue.rs`.
+pub const RECV_MARK_BLK_SIZE: usize = 520;
+
+/// `sizeof(ErtsMessageRef)`; checked in `crates/term/src/message/raw.rs`.
+pub const MSG_REF_SIZE: usize = 40;
+
+/// `erts_timer_type_size(ERTS_ALC_T_LL_PTIMER)`, `sizeof(ErtsTWTimer)`; checked in
+/// `crates/vm/src/erl_process/timer/raw.rs`.
+pub const LL_PTIMER_SIZE: usize = 72;
+
+/// `erts_timer_type_size(ERTS_ALC_T_HL_PTIMER)`, `sizeof(ErtsHLTimer)`.
+pub const HL_PTIMER_SIZE: usize = 64;
+
+/// `erts_timer_type_size(ERTS_ALC_T_BIF_TIMER)`, `sizeof(ErtsBifTimer)`.
+pub const BIF_TIMER_SIZE: usize = 152;
+
 /// Fixed allocation size of an `ErtsMagicBinary` with an `ErtsMagicIndirectionWord`.
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
 pub const MAGIC_INDIRECTION_SIZE: usize = 8 * std::mem::size_of::<usize>();
 
+/// `sizeof(ErtsSignalInQueueBufferArray)`; checked in
+/// `crates/term/src/erl_proc_sig_queue/raw.rs`.
+pub const SIGQ_BUFFERS_SIZE: usize = 8272;
+
+/// `sizeof(ErtsThrQElement_t)`; checked in `crates/drv/src/thr_queue/raw.rs`.
+pub const THR_Q_EL_SL_SIZE: usize = 2 * std::mem::size_of::<usize>();
+
 /// Fixed allocation size of `ErtsMonitorDataHeap` on the 64-bit emulator.
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
 pub const MONITOR_SIZE: usize = 144;
+
+/// `sizeof(ErtsILink)`; checked in `crates/term/src/monitor_link.rs`.
+pub const LINK_SIZE: usize = 56;
+
+/// `sizeof(ErtsDrvSelectDataState)`; checked in `crates/vm/src/drv/select.rs`.
+pub const DRV_SEL_D_STATE_SIZE: usize = 6 * std::mem::size_of::<usize>();
+
+/// `sizeof(ErtsNifSelectDataState)`; checked in `crates/vm/src/drv/select.rs`.
+pub const NIF_SEL_D_STATE_SIZE: usize = 6 * std::mem::size_of::<usize>();
+
+/// `fix_type_sizes` of `erts_alloc_init`: the block size of each fixed-size type, by
+/// `ERTS_ALC_FIX_TYPE_IX`, which `set_default_fix_alloc_opts` hands to every fix_alloc instance.
+// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
+pub(crate) const FIX_TYPE_SIZES: [usize; ALC_NO_FIXED_SIZES] = {
+    let mut fix_type_sizes = [0; ALC_NO_FIXED_SIZES];
+    fix_type_sizes[ErtsAlcType::PROC.fix_type_ix()] = PROC_SIZE;
+    fix_type_sizes[ErtsAlcType::MONITOR.fix_type_ix()] = MONITOR_SIZE;
+    fix_type_sizes[ErtsAlcType::LINK.fix_type_ix()] = LINK_SIZE;
+    fix_type_sizes[ErtsAlcType::DRV_SEL_D_STATE.fix_type_ix()] = DRV_SEL_D_STATE_SIZE;
+    fix_type_sizes[ErtsAlcType::NIF_SEL_D_STATE.fix_type_ix()] = NIF_SEL_D_STATE_SIZE;
+    fix_type_sizes[ErtsAlcType::MSG_REF.fix_type_ix()] = MSG_REF_SIZE;
+    fix_type_sizes[ErtsAlcType::THR_Q_EL_SL.fix_type_ix()] = THR_Q_EL_SL_SIZE;
+    fix_type_sizes[ErtsAlcType::LL_PTIMER.fix_type_ix()] = LL_PTIMER_SIZE;
+    fix_type_sizes[ErtsAlcType::HL_PTIMER.fix_type_ix()] = HL_PTIMER_SIZE;
+    fix_type_sizes[ErtsAlcType::BIF_TIMER.fix_type_ix()] = BIF_TIMER_SIZE;
+    fix_type_sizes[ErtsAlcType::MREF_NSCHED_ENT.fix_type_ix()] =
+        crate::magic_ref::NSCHED_MAGIC_REF_ENTRY_SIZE;
+    fix_type_sizes[ErtsAlcType::PREF_NSCHED_ENT.fix_type_ix()] =
+        crate::magic_ref::NSCHED_PID_REF_ENTRY_SIZE;
+    fix_type_sizes[ErtsAlcType::MINDIRECTION.fix_type_ix()] = MAGIC_INDIRECTION_SIZE;
+    fix_type_sizes[ErtsAlcType::RECV_MARK_BLK.fix_type_ix()] = RECV_MARK_BLK_SIZE;
+    fix_type_sizes[ErtsAlcType::SIGQ_BUFFERS.fix_type_ix()] = SIGQ_BUFFERS_SIZE;
+    let mut ix = 0;
+    while ix < ALC_NO_FIXED_SIZES {
+        assert!(fix_type_sizes[ix] != 0, "every fixed-size type has a size");
+        ix += 1;
+    }
+    fix_type_sizes
+};
 
 impl ErtsAlcType {
     /// `ERTS_ALC_T_UNDEF` for direct use of a standalone alloc_util instance.
@@ -182,6 +251,8 @@ impl ErtsAlcType {
     pub const RECORD_TABLE: Self = Self::named("RECORD_TABLE");
     /// Per-index module address ranges (`ERTS_ALC_T_MODULE_REFS`).
     pub const MODULE_REFS: Self = Self::named("MODULE_REFS");
+    /// The crash dump's preallocated literal area array (`ERTS_ALC_T_CRASH_DUMP`).
+    pub const CRASH_DUMP: Self = Self::named("CRASH_DUMP");
     /// Atom entries (`ERTS_ALC_T_ATOM`).
     pub const ATOM: Self = Self::named("ATOM");
     /// Atom text (`ERTS_ALC_T_ATOM_TXT`).
@@ -297,6 +368,8 @@ impl ErtsAlcType {
     pub const NIF_SEL_D_STATE: Self = Self::named("NIF_SEL_D_STATE");
     /// Magic reference table entry of a scheduler (`ERTS_ALC_T_MREF_NSCHED_ENT`), served by fix_alloc.
     pub const MREF_NSCHED_ENT: Self = Self::named("MREF_NSCHED_ENT");
+    /// Pid reference table entries of a scheduler (`ERTS_ALC_T_PREF_NSCHED_ENT`).
+    pub const PREF_NSCHED_ENT: Self = Self::named("PREF_NSCHED_ENT");
     /// Magic reference table 0 entry (`ERTS_ALC_T_MREF_ENT`).
     pub const MREF_ENT: Self = Self::named("MREF_ENT");
     /// The permanent array of magic reference tables (`ERTS_ALC_T_MREF_TAB`).
@@ -423,7 +496,7 @@ impl ErtsAlcType {
     }
 
     /// Allocator number (`ERTS_ALC_T2A`).
-    const fn allocator(self) -> usize {
+    pub(crate) const fn allocator(self) -> usize {
         (self.0 & ALC_A_MASK) as usize
     }
 
@@ -486,7 +559,7 @@ pub struct ErasedFixAllocArc {
 }
 
 /// A uniquely owned value allocated through a fixed-size ERTS allocation type.
-pub struct FixAllocBox<T, const TYPE: u32 = { ErtsAlcType::PROC.number() }> {
+pub struct FixAllocBox<T, const TYPE: u32> {
     pointer: std::ptr::NonNull<T>,
 }
 
@@ -2386,22 +2459,24 @@ pub fn allocator_blocks_bytes(name: &str) -> Option<u64> {
     Some(alcu_size(alloc_ix) as u64)
 }
 
-/// Bytes of blocks of allocator number `alloc_ix`. Thread-specific allocators migrate
-/// carriers across types, so every thread-specific allocator is visited for the blocks of
-/// `alloc_ix` it holds.
+/// Bytes of blocks of the allocator `alloc_ix` (an index of `ALLOCATOR_NAMES`).
+/// Thread-specific allocators migrate carriers across types, so every thread-specific
+/// allocator is visited for the blocks of `alloc_ix` it holds.
 // Port of erts/emulator/beam/erl_alloc.c (alcu_size), OTP-29.1.1.
 fn alcu_size(alloc_ix: usize) -> usize {
     let Ok(own) = crate::raw::allocator_entry(alloc_ix) else {
         return 0;
     };
     if !own.thr_spec() {
-        return own.alcu_blocks_size(alloc_ix);
+        return own.alcu_blocks_size(alloc_ix + crate::allocator::ERTS_ALC_A_TEMPORARY);
     }
     // erts visits `ERTS_ALC_A_MIN <= ai < ERTS_ALC_A_MAX`: test_alloc, the last, is skipped.
     (0..ALLOCATOR_NAMES.len() - 1)
         .filter_map(|ai| crate::raw::allocator_entry(ai).ok())
         .filter(|allocators| allocators.thr_spec())
-        .map(|allocators| allocators.alcu_blocks_size(alloc_ix))
+        .map(|allocators| {
+            allocators.alcu_blocks_size(alloc_ix + crate::allocator::ERTS_ALC_A_TEMPORARY)
+        })
         .sum()
 }
 

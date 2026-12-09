@@ -148,7 +148,7 @@ impl CarrierPool {
 
 impl CpoolStat {
     /// `cpool_read_stat(allctr, alloc_no, ...)` of this instance: `(no_carriers, carriers_size,
-    /// no_blocks[ix], blocks_size[ix])` for the allocator number `block_ix`.
+    /// no_blocks[ix], blocks_size[ix])` for the slot `block_ix` (`alloc_no - ERTS_ALC_A_MIN`).
     // Port of erts/emulator/beam/erl_alloc_util.c (cpool_read_stat), OTP-29.1.1.
     pub(crate) fn read_stat(&self, block_ix: usize) -> (usize, usize, usize, usize) {
         let mut previous = (0, 0, 0, 0);
@@ -675,10 +675,11 @@ impl AllctrState {
 
     /// The pool half of stat_cpool_mbc_blk_free: a block freed into a BUSY pooled carrier
     /// leaves its origin's pool statistics.
-    pub(super) fn cpool_blk_free(&mut self, crr: CarrierRef, alloc_ix: usize, size: usize) {
+    pub(super) fn cpool_blk_free(&mut self, crr: CarrierRef, alloc_no: usize, size: usize) {
         let stat = crate::raw::allctr_cpool_stat(crr.orig_allctr());
-        stat.no_blocks[alloc_ix].fetch_sub(1, Ordering::Relaxed);
-        stat.blocks_size[alloc_ix].fetch_sub(size, Ordering::Relaxed);
+        let ix = super::stat_ix(alloc_no);
+        stat.no_blocks[ix].fetch_sub(1, Ordering::Relaxed);
+        stat.blocks_size[ix].fetch_sub(size, Ordering::Relaxed);
     }
 
     /// `erts_atomic_read_nob(&allctr->cpool.stat.no_carriers)`.
@@ -803,7 +804,7 @@ impl AllctrState {
         // Port of STAT_MBC_CPOOL_ABANDON's block half, erl_alloc_util.c, OTP-29.1.1.
         for ix in 0..ALLOCATOR_COUNT {
             let (blocks, blocks_size) = crr.blocks_stat_ix(ix);
-            self.stat_blk_free_1(false, ix, blocks, blocks_size);
+            self.stat_blk_free_1(false, ix + crate::raw::ERTS_ALC_A_MIN, blocks, blocks_size);
         }
         self.carrier_removed(false, mseg, size);
         // `remove_mbc` before `unlink_carrier` (erts: the reverse): the debug link checks of

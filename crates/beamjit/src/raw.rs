@@ -75,27 +75,9 @@ pub(crate) fn emit_with_file<R>(
 }
 
 mod bif {
-    use arinsal_beamops::BifImport;
-    use arinsal_spec::erl_bif_table::{BIF_SEND_2, BIF_SIZE, Bif, BifEntry, bif_trap_exports__};
-    use arinsal_term::{Atom, ExportEntry};
-    use std::num::NonZeroUsize;
-
-    // SAFETY: the VM defines these symbols with the same types and initializes the hidden
-    // exports during erl_init, before a module can be prepared.
-    unsafe extern "Rust" {
-        safe fn erts_active_export_entry(mfa: (Atom, Atom, u32)) -> Option<&'static ExportEntry>;
-        static bif_table: [BifEntry; BIF_SIZE];
-    }
-
-    // Types of the declarations above, checked against the same alias at each definition so
-    // a mismatch fails the build instead of linking a wrong Rust ABI.
-    /// Signature of `erts_active_export_entry`.
-    pub type ErtsActiveExportEntryFn = fn((Atom, Atom, u32)) -> Option<&'static ExportEntry>;
-    /// Type of `bif_table`.
-    pub type BifTable = [BifEntry; BIF_SIZE];
-
-    const _: ErtsActiveExportEntryFn = erts_active_export_entry;
-    const _: fn() -> *const BifTable = || &raw const bif_table;
+    use arinsal_beamops::{bif_table, erts_active_export_entry};
+    use arinsal_spec::erl_bif_table::{BIF_SEND_2, Bif, bif_trap_exports__};
+    use arinsal_term::Atom;
 
     // SAFETY: the bif.c port defines send_2 with the same ABI. Emitters take its address.
     unsafe extern "C" {
@@ -103,23 +85,13 @@ mod bif {
     }
     const _: arinsal_beamasm::common::beam_jit_common_hpp::Send2Fn = send_2;
 
+    /// `bif_table[erts_active_export_entry(m, f, a)->bif_number].f`.
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:912-927 (emit_call_bif_mfa), OTP-29.1.1.
     pub(crate) fn bif_mfa(module: u32, function: u32, arity: u32) -> Result<usize, String> {
-        active_bif_import((Atom(module), Atom(function), arity))
-            .and_then(|bif| bif.function)
-            .map(NonZeroUsize::get)
+        erts_active_export_entry((Atom(module), Atom(function), arity))
+            .and_then(|e| usize::try_from(e.bif_number()).ok())
+            .map(|number| bif_table[number].f as usize)
             .ok_or_else(|| format!("no body for BIF {module}:{function}/{arity}"))
-    }
-
-    // Port of erts/emulator/beam/jit/asm_load.c:168-193 (beam_load_prepare_emit), OTP-29.1.1.
-    pub(crate) fn active_bif_import(mfa: (Atom, Atom, u32)) -> Option<BifImport> {
-        let number = u16::try_from(erts_active_export_entry(mfa)?.bif_number()).ok()?;
-        // SAFETY: the linker supplies the immutable BIF table whose indices are installed on exports.
-        let table = unsafe { &bif_table };
-        Some(BifImport {
-            number,
-            function: NonZeroUsize::new(table[usize::from(number)].f as usize),
-        })
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:687-705 (emit_send), OTP-29.1.1.
@@ -131,8 +103,7 @@ mod bif {
     }
 }
 
-pub use bif::{BifTable, ErtsActiveExportEntryFn};
-pub(crate) use bif::{active_bif_import, bif_mfa, send_target};
+pub(crate) use bif::{bif_mfa, send_target};
 
 // Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1. The module
 // assembler embeds the addresses of these runtime functions.

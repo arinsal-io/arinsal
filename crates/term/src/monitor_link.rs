@@ -81,6 +81,9 @@ pub mod node_flag {
     pub const PRIO_ML: u32 = 1 << (BASE + 12);
     pub const PRIO_ALIAS: u32 = 1 << (BASE + 13);
     pub const SPAWN_LINK_PRIO: u32 = 1 << (BASE + 14);
+    /// `ERTS_ML_FLG_DBG_VISITED`: set by the `node_and_dist_references` walk, in the most
+    /// significant bit.
+    pub const DBG_VISITED: u32 = 1 << (BASE + 24);
     /// `ERTS_ML_FLGS_SPAWN` (erl_monitor_link.h): the flags of a pending distributed spawn.
     pub const SPAWNS: u32 = SPAWN_PENDING
         | SPAWN_MONITOR
@@ -2079,12 +2082,6 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
         node_flags(self.node) & node_flag::SPAWN_PENDING != 0
     }
 
-    /// The address of `erts_monitor_to_data(mon)`, the same for both halves.
-    // Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_to_data), OTP-29.1.1.
-    pub fn data_addr(self) -> usize {
-        node_to_main(self.node).as_ptr() as usize
-    }
-
     /// The terms an extended monitor keeps off any process heap: the reference, both far ends
     /// and a saved tag. Empty for a monitor that is not extended and for a node monitor.
     // Port of erts/emulator/beam/erl_node_tables.c (insert_monitor_data), OTP-29.1.1.
@@ -2110,6 +2107,44 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
             terms.extend(self.info().reply_tag());
         }
         terms
+    }
+
+    /// A monitor half queued as a signal in an intrusive queue, whose header overlays its tree
+    /// links (`(ErtsMonitor *) sig`).
+    ///
+    /// Contract: `header` is the node of a queued signal whose tag has the host bit, written by
+    /// `into_signal_header` of a monitor half of this type, and stays queued for `'a`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig),
+    // OTP-29.1.1.
+    pub fn from_queued_signal(header: NonNull<u8>) -> Self {
+        Self {
+            node: header.cast(),
+            _monitor: PhantomData,
+        }
+    }
+
+    /// `mdp->origin.flags`, the flags of the origin half of the monitor data this half is part
+    /// of.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_monitor_data), OTP-29.1.1.
+    pub fn origin_flags(self) -> u32 {
+        node_flags(raw::origin_node(MonitorData::<I, O, S>::from_node(
+            self.node,
+        )))
+    }
+
+    /// `mdp->origin.flags |= ERTS_ML_FLG_DBG_VISITED`. The caller blocks thread progress, so no
+    /// other thread reads or writes the flags.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_monitor_data), OTP-29.1.1.
+    pub fn set_dbg_visited(self) {
+        let origin = raw::origin_node(MonitorData::<I, O, S>::from_node(self.node));
+        set_node_flags(origin, node_flags(origin) | node_flag::DBG_VISITED);
+    }
+
+    /// `mdp->origin.flags &= ~ERTS_ML_FLG_DBG_VISITED`, as above.
+    // Port of erts/emulator/beam/erl_node_tables.c (clear_visited_monitor), OTP-29.1.1.
+    pub fn clear_dbg_visited(self) {
+        let origin = raw::origin_node(MonitorData::<I, O, S>::from_node(self.node));
+        set_node_flags(origin, node_flags(origin) & !node_flag::DBG_VISITED);
     }
 
     /// `mon->flags`.
@@ -2598,6 +2633,9 @@ struct ILink {
     unlinking: u64,
 }
 
+// erl_alloc.c erts_alloc_init: fix_type_sizes[LINK] = sizeof(ErtsILink).
+const _: () = assert!(size_of::<ILink>() == arinsal_alloc::typed::LINK_SIZE);
+
 /// `ERTS_ALC_T_LINK`, as the fix_alloc type parameter of [`ILink`] blocks.
 const ILINK_ALC_TYPE: u32 = arinsal_alloc::typed::ErtsAlcType::LINK.number();
 
@@ -2798,50 +2836,44 @@ impl MonLnkDist {
         })
     }
     /// `erts_monitor_list_foreach(mld->monitors, ...)` then
-    /// `erts_monitor_tree_foreach(mld->orig_name_monitors, ...)`, not deleting, under `mtx`
-    /// while the connection is alive (a dead connection's roots belong to its cleanup).
+    /// `erts_monitor_tree_foreach(mld->orig_name_monitors, ...)`, not deleting, read without
+    /// `mtx` as dist.c print_monitor_info does.
+    ///
+    /// Contract: the caller has every other managed thread blocked: the crash dump
+    /// (erts_thr_progress_fatal_error_block) or `system_info(dist)` (erts_thr_progress_block).
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_list_foreach,
     // erts_monitor_tree_foreach), OTP-29.1.1, for dist.c print_monitor_info.
     pub fn monitors_foreach<I: MonitorDataPart, O: MonitorDataPart, S>(
         &self,
         mut f: impl FnMut(MonitorRef<'_, I, O, S>),
     ) {
-        let alive = self.lock();
-        if !*alive {
-            return;
-        }
-        self.roots.with_live(&alive, |roots| {
-            list_foreach(roots.monitors, |node| {
-                f(MonitorRef {
-                    node,
-                    _monitor: PhantomData,
-                })
-            });
-            let mut tree = MonLnkTree::<Monitor<I, O, S>> {
-                root: roots.orig_name_monitors.take(),
-                _handles: PhantomData,
-            };
-            tree.iter().for_each(&mut f);
-            roots.orig_name_monitors = tree.root.take();
+        let roots = self.roots.unlocked();
+        list_foreach(roots.monitors, |node| {
+            f(MonitorRef {
+                node,
+                _monitor: PhantomData,
+            })
         });
+        let mut node = roots.orig_name_monitors.map(first_postorder);
+        while let Some(current) = node {
+            node = next_postorder(current);
+            f(MonitorRef {
+                node: current,
+                _monitor: PhantomData,
+            });
+        }
     }
 
-    /// `erts_link_list_foreach(mld->links, ...)`, not deleting, under `mtx` while the
-    /// connection is alive.
+    /// `erts_link_list_foreach(mld->links, ...)`, not deleting, read without `mtx` as dist.c
+    /// print_link_info does (contract of [`Self::monitors_foreach`]).
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_list_foreach), OTP-29.1.1, for
     // dist.c print_link_info.
     pub fn links_foreach(&self, mut f: impl FnMut(LinkRef<'_>)) {
-        let alive = self.lock();
-        if !*alive {
-            return;
-        }
-        self.roots.with_live(&alive, |roots| {
-            list_foreach(roots.links, |node| {
-                f(LinkRef {
-                    node,
-                    _link: PhantomData,
-                })
-            });
+        list_foreach(self.roots.unlocked().links, |node| {
+            f(LinkRef {
+                node,
+                _link: PhantomData,
+            })
         });
     }
 }
@@ -3424,9 +3456,50 @@ impl<'a> LinkRef<'a> {
         }
     }
 
-    /// The address of the `ErtsELink` both halves of an external link are part of.
-    pub fn external_data_addr(self) -> Option<usize> {
-        elink_of(self.node).map(|elink| elink.as_ptr() as usize)
+    /// A link half queued as a signal in an intrusive queue (`(ErtsLink *) sig`).
+    ///
+    /// Contract: `header` is the node of a queued link signal, written by `into_signal_header`
+    /// of a link half, and stays queued for `'a`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig),
+    // OTP-29.1.1.
+    pub fn from_queued_signal(header: NonNull<u8>) -> Self {
+        Self {
+            node: header.cast(),
+            _link: PhantomData,
+        }
+    }
+
+    /// `lnk->flags |= ERTS_ML_FLG_DBG_VISITED` on this half; of both halves of an external link
+    /// when `both` is set (`elnk->ld.proc.flags` and `elnk->ld.dist.flags`). The caller blocks
+    /// thread progress.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_link_data), OTP-29.1.1.
+    pub fn set_dbg_visited(self, both: bool) {
+        self.update_dbg_visited(both, true);
+    }
+
+    /// `ERTS_ML_FLG_DBG_VISITED` cleared on this half, or on both halves of an external link.
+    // Port of erts/emulator/beam/erl_node_tables.c (clear_visited_link), OTP-29.1.1.
+    pub fn clear_dbg_visited(self) {
+        self.update_dbg_visited(self.is_external(), false);
+    }
+
+    fn update_dbg_visited(self, both: bool, set: bool) {
+        let update = |node: NodePtr| {
+            let flags = node_flags(node);
+            set_node_flags(
+                node,
+                if set {
+                    flags | node_flag::DBG_VISITED
+                } else {
+                    flags & !node_flag::DBG_VISITED
+                },
+            );
+        };
+        update(self.node);
+        if both {
+            let elink = elink_of(self.node).expect("ERTS_ML_FLG_EXTENDED link");
+            update(raw::elink_other_half(elink, self.node));
+        }
     }
 
     /// `ERTS_ML_FLG_EXTENDED`: a half of an external link.

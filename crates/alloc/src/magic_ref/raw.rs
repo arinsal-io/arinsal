@@ -20,6 +20,15 @@ pub(super) struct ErtsNSchedMagicRefTableEntry {
     pub(super) value: u64,
 }
 
+/// `sizeof(ErtsNSchedMagicRefTableEntry)`, the `MREF_NSCHED_ENT` fix type size.
+pub(crate) const NSCHED_MAGIC_REF_ENTRY_SIZE: usize = size_of::<ErtsNSchedMagicRefTableEntry>();
+
+/// `sizeof(ErtsNSchedPidRefTableEntry)`: `HashBucket hash; Eterm pid; Uint64 value;`
+/// (erl_bif_unique.h), the `PREF_NSCHED_ENT` fix type size. OTP-29.1.1 declares the type for
+/// `erts_alloc_init` only; no pid reference table allocates it.
+pub(crate) const NSCHED_PID_REF_ENTRY_SIZE: usize =
+    size_of::<HashBucket>() + size_of::<u64>() + size_of::<u64>();
+
 /// `ErtsMagicRefTableEntry`: an entry of table 0, which tells equal values of different
 /// `thr_id`s apart.
 #[repr(C)]

@@ -6,14 +6,10 @@ use super::{ACTIVE, AtomicUsize, Ordering, resume_self, suspend_self};
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (activate_suspend_monitor), OTP-29.1.1.
 pub(crate) fn activate(p: &mut crate::CP<'_>, state: &AtomicUsize) {
     p.erts_pause_proc_timer();
-    let probe = p.proc_ptr();
-    p.process()
-        .scheduler_data()
-        .erts_proc_sched_data(|esdp| {
-            // SAFETY: signal handling holds MAIN for the process whose timers it pauses.
-            unsafe { probe.erts_pause_bif_timers(esdp) };
-        })
-        .expect("suspend runs on a scheduler thread");
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        crate::erl_process::timer::erts_pause_bif_timers(esdp, p.process(), None);
+    })
+    .expect("suspend runs on a scheduler thread");
     let old = state.fetch_or(ACTIVE, Ordering::Acquire);
     debug_assert_eq!(old & ACTIVE, 0);
     suspend_self(p);
@@ -25,13 +21,9 @@ pub(crate) fn release(p: &mut crate::CP<'_>, state: &AtomicUsize) {
     if state.fetch_and(!ACTIVE, Ordering::Acquire) & ACTIVE != 0 {
         resume_self(p);
         p.erts_resume_paused_proc_timer();
-        let probe = p.proc_ptr();
-        p.process()
-            .scheduler_data()
-            .erts_proc_sched_data(|esdp| {
-                // SAFETY: signal handling holds MAIN for the process whose timers it resumes.
-                unsafe { probe.erts_resume_paused_bif_timers(esdp) };
-            })
-            .expect("resume runs on a scheduler thread");
+        crate::erts_proc_sched_data(p, |p, esdp| {
+            crate::erl_process::timer::erts_resume_paused_bif_timers(p, esdp);
+        })
+        .expect("resume runs on a scheduler thread");
     }
 }

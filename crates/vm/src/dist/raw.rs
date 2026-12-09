@@ -71,6 +71,27 @@ impl std::fmt::Debug for DistSeqTree {
 }
 
 impl DistSeqTree {
+    /// `insert_sequence` of each `DistSeqNode`: its heap fragment's `off_heap.first` and the
+    /// address of the dist entry of its `ErtsDistExternal`. The caller blocks thread progress.
+    // Port of erts/emulator/beam/dist.c (erts_debug_dist_seq_tree_foreach), OTP-29.1.1.
+    pub(crate) fn erts_debug_dist_seq_tree_foreach(&self, mut f: impl FnMut(usize, Option<usize>)) {
+        // SAFETY: the caller blocks thread progress, so the entry's tree is intact and no
+        // controller changes it; the callback only reads the nodes.
+        unsafe {
+            self.0.foreach(|node| {
+                let edep = &*ext(node).as_ptr();
+                // The node starts with its `ErlHeapFragment`; the walk only reads it.
+                let hfrag = std::mem::ManuallyDrop::new(from_message_buffer(
+                    NonNull::new_unchecked(node.cast()),
+                ));
+                f(
+                    hfrag.off_heap_first(),
+                    edep.dep().map(|dep| ptr::from_ref(dep) as usize),
+                );
+            });
+        }
+    }
+
     /// Whether `dep->sequences` has a root to clean up.
     pub(super) fn is_empty(&self) -> bool {
         self.0.root.is_null()

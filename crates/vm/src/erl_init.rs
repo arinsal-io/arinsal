@@ -280,7 +280,7 @@ pub(crate) fn erl_init(
     );
     // Port of erts/emulator/beam/erl_init.c:283-308 (erts_code_ix_init, init_export_table,
     // init_module_table, init_register_table, beamasm_init, init_emulator, init_load ->
-    // beam_catches_init), OTP-29.1.1.
+    // beam_catches_init, erts_init_ranges), OTP-29.1.1.
     let vm = crate::Vm::erl_init_code();
     crate::export::init_export_table();
     crate::module::init_module_table();
@@ -288,6 +288,7 @@ pub(crate) fn erl_init(
     crate::beam_jit_main::beamasm_init();
     crate::beam_jit_main::init_emulator();
     crate::beam_catches::beam_catches_init();
+    crate::beam_ranges::erts_init_ranges();
     // init_db, erts_init_bif, erts_init_bif_re, erts_init_unicode, erts_delay_trap.
     crate::process::erl_init_tables(workers, db_spin_count);
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.

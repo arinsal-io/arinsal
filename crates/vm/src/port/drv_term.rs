@@ -259,14 +259,20 @@ pub(super) fn build(
                 (Term::pid_from_data(data), 1)
             }
             BINARY => {
+                // io.c:5974-5977: `esdp->io.in += size`.
+                crate::port::io::erts_io_bytes_in(arg(1));
                 let part = termspec::arg_binary_part(arg(0), arg(2), arg(1));
                 (part_term(heap, &part), 3)
             }
             BUF2BINARY => {
+                // io.c:6010-6014: `esdp->io.in += size`.
+                crate::port::io::erts_io_bytes_in(arg(1));
                 let bytes = termspec::arg_bytes(arg(0), arg(1));
                 (TermBuilder::new(heap).binary(bytes), 2)
             }
             STRING => {
+                // io.c:6027-6030: `esdp->io.in += ptr[1]`.
+                crate::port::io::erts_io_bytes_in(arg(1));
                 let bytes = termspec::arg_bytes(arg(0), arg(1));
                 (TermBuilder::new(heap).bytes_to_list(bytes), 2)
             }

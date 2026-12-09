@@ -116,6 +116,61 @@ impl EthrMutex {
     }
 }
 
+/// `erts_mtx_t` (erl_threads.h) without lock instrumentation: an [`EthrMutex`].
+// Port of erts/emulator/beam/erl_threads.h (erts_mtx_t, erts_mtx_init, erts_mtx_lock,
+// erts_mtx_trylock, erts_mtx_unlock), OTP-29.1.1.
+#[repr(transparent)]
+pub struct ErtsMtx(EthrMutex);
+
+impl Default for ErtsMtx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ErtsMtx {
+    /// `erts_mtx_init`.
+    pub const fn new() -> Self {
+        Self(EthrMutex::new())
+    }
+
+    #[inline(always)]
+    fn ethr(self: Pin<&Self>) -> Pin<&EthrMutex> {
+        // SAFETY: the wrapper has one field and never moves it after pinning.
+        unsafe { self.map_unchecked(|lock| &lock.0) }
+    }
+
+    /// `erts_mtx_lock`. Dropping the guard calls `ethr_mutex_unlock`.
+    #[inline]
+    pub fn lock(self: Pin<&Self>) -> EthrMutexGuard<'_> {
+        self.ethr().lock()
+    }
+
+    /// `erts_mtx_trylock`: `None` is `EBUSY`.
+    #[inline]
+    pub fn try_lock(self: Pin<&Self>) -> Option<EthrMutexGuard<'_>> {
+        self.ethr().try_lock()
+    }
+}
+
+/// `erts_mtx_lock` without a guard; pair it with [`erts_mtx_unlock`] on the same thread.
+// Port of erts/emulator/beam/erl_threads.h (erts_mtx_lock), OTP-29.1.1.
+#[inline]
+pub fn erts_mtx_lock(lock: Pin<&ErtsMtx>) {
+    std::mem::forget(lock.lock());
+}
+
+/// `erts_mtx_unlock` of an acquisition whose guard was forgotten.
+///
+/// # Safety
+/// The calling thread owns the mutex, and no guard of that acquisition is dropped later.
+// Port of erts/emulator/beam/erl_threads.h (erts_mtx_unlock), OTP-29.1.1.
+#[inline]
+pub unsafe fn erts_mtx_unlock(lock: Pin<&ErtsMtx>) {
+    // SAFETY: forwarded from the caller.
+    unsafe { lock.ethr().unlock() }
+}
+
 /// An event link: null or an event in a pool block.
 pub(super) fn tse_from_ptr(event: *mut EthrTsEvent) -> Option<&'static EthrTsEvent> {
     // SAFETY: `EthrTsEvent` has no public constructor; every one lives in a block from

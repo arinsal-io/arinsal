@@ -747,6 +747,20 @@ fn do_free_route_node(vptr: *mut ()) {
     }
 }
 
+/// `func(key.oh)` for the key off-heap list of every route node waiting in a later op to be
+/// freed, which a later-op `do_free_route_node` still holds on to. The caller blocks thread
+/// progress.
+// Port of erts/emulator/beam/erl_db_catree.c (erts_db_foreach_thr_prgr_offheap_catree,
+// debug_free_route_node), OTP-29.1.1.
+pub(in crate::db) fn erts_db_foreach_thr_prgr_offheap_catree(mut func: impl FnMut(usize)) {
+    crate::erl_process::erts_debug_later_op_foreach(do_free_route_node, |_later, vnp| {
+        let oh = NodePtr(vnp.cast()).as_route().key.oh;
+        if oh != 0 {
+            func(oh);
+        }
+    });
+}
+
 // Port of erts/emulator/beam/erl_db_catree.c (free_catree_route_node), OTP-29.1.1.
 fn free_catree_route_node(counters: &FlxCtr, p: NodePtr) {
     let key_size = p.as_route().key.size;

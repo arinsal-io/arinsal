@@ -91,6 +91,16 @@ impl From<ExecError> for ModuleError {
     }
 }
 
+/// `ArgVal::Type` of a patched pool constant (`emit_constant`'s cases): the kind half of its
+/// [`arinsal_a64::buf::Constant::Patched`] identity.
+// Port of erts/emulator/beam/jit/beam_jit_args.hpp (ArgVal::Type), OTP-29.1.1.
+pub(super) mod constant_kind {
+    pub const BYTE_PTR: u8 = 0;
+    pub const EXPORT: u8 = 1;
+    pub const FUN_ENTRY: u8 = 2;
+    pub const LITERAL: u8 = 3;
+}
+
 /// `struct patch { Label where; ... }` of `literals[index].patches`: the word that holds the
 /// literal, resolved against the code holder when the loader patches it.
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp (BeamModuleAssembler::patch),
@@ -469,11 +479,15 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:118-132, OTP-29.1.1.
     fn load_literal(&mut self, dst: Gpr, index: i64) -> Result<(), ModuleError> {
         self.preserve_cache(&[dst], |this| {
-            let relocation = this.code.ldr_literal_reloc(dst)?;
-            this.literals
-                .entry(index)
-                .or_default()
-                .push(Patch::Pool(relocation));
+            if let Some(relocation) =
+                this.code
+                    .ldr_patched_constant(dst, constant_kind::LITERAL, index as u64)?
+            {
+                this.literals
+                    .entry(index)
+                    .or_default()
+                    .push(Patch::Pool(relocation));
+            }
             Ok(())
         })
     }
@@ -1143,8 +1157,12 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:971 (`imports[index].patches`
     // of a moved import), OTP-29.1.1.
     fn load_import(&mut self, dst: Gpr, index: u32) -> Result<(), ModuleError> {
-        let relocation = self.code.ldr_literal_reloc(dst)?;
-        self.imports.entry(index).or_default().push(relocation);
+        if let Some(relocation) =
+            self.code
+                .ldr_patched_constant(dst, constant_kind::EXPORT, u64::from(index))?
+        {
+            self.imports.entry(index).or_default().push(relocation);
+        }
         Ok(())
     }
 
@@ -2117,8 +2135,12 @@ impl BeamModuleAssembler {
             // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:955-958, OTP-29.1.1.
             ArgVal::BytePtr(index) => {
                 self.preserve_cache(&[scratch], |this| {
-                    let relocation = this.code.ldr_literal_reloc(scratch)?;
-                    this.strings.push((index, relocation));
+                    if let Some(relocation) =
+                        this.code
+                            .ldr_patched_constant(scratch, constant_kind::BYTE_PTR, index)?
+                    {
+                        this.strings.push((index, relocation));
+                    }
                     Ok(())
                 })?;
                 Ok(scratch)

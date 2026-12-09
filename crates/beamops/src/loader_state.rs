@@ -5,7 +5,6 @@ use crate::LoadCodeError;
 use crate::beam_op::*;
 use arinsal_beam::{BeamFile, beamfile_add_literal};
 use arinsal_term::{Atom, Term};
-use std::num::NonZeroUsize;
 
 /// `TE_OK`, `TE_FAIL` and `TE_SHORT_WINDOW`: what `erts_transform_engine` returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,21 +43,14 @@ pub(crate) struct ImportEntry {
     pub arity: u32,
 }
 
-/// A resolved `bif_table` entry in `LoaderState::bif_imports`.
-// Port of erts/emulator/beam/jit/asm_load.c (beam_load_prepare_emit), OTP-29.1.1.
-#[derive(Clone, Copy, Debug)]
-pub struct BifImport {
-    /// Number installed on the active export.
-    pub number: u16,
-    /// BIF entry point used by `beam_load_emit_op`, present when loading in a node.
-    pub function: Option<NonZeroUsize>,
-}
-
 #[allow(unsafe_code)]
 mod raw;
 pub(crate) use raw::alloc_new;
+pub use raw::{
+    BifTable, ErtsActiveExportEntryFn, LineInstr, LoaderState, beam_load_purge_aux, bif_table,
+    erts_active_export_entry,
+};
 pub(crate) use raw::{INVALID_LAMBDA_INDEX, NO_LAMBDA_LITERAL};
-pub use raw::{LineInstr, LoaderState, beam_load_purge_aux};
 
 /// `ERTS_DEBUGGER_ENABLED` (erl_debugger.h).
 pub const ERTS_DEBUGGER_ENABLED: u64 = 1;
@@ -66,9 +58,8 @@ pub const ERTS_DEBUGGER_ENABLED: u64 = 1;
 pub const ERTS_DEBUGGER_LINE_BREAKPOINTS: u64 = 1 << 1;
 
 impl LoaderState {
-    /// The code header, coverage tables, labels, lambda literals, line tables and the empty
-    /// `bif_imports` of `beam_load_prepare_emit`, after `beamfile_read` filled `beam`; the
-    /// caller resolves each import with [`Self::set_bif_import`]. `line_breakpoints` is
+    /// The code header, coverage tables, labels, lambda literals, BIF imports and line tables
+    /// of `beam_load_prepare_emit`, after `beamfile_read` filled `beam`. `line_breakpoints` is
     /// `erts_debugger_flags`, and `erts_coverage_mode` the coverage the module's code counts
     /// into.
     // Port of erts/emulator/beam/jit/asm_load.c:54-195 (beam_load_prepare_emit), OTP-29.1.1.
@@ -252,11 +243,10 @@ impl LoaderState {
     // Port of erts/emulator/beam/jit/asm_load.c:539-549 (beam_load_emit_op, case 'b'), OTP-29.1.1.
     #[inline(always)]
     pub fn bif_function(&self, index: usize) -> Result<usize, Box<str>> {
-        self.bif_imports()
-            .get(index)
-            .and_then(|bif| (*bif)?.function)
-            .map(NonZeroUsize::get)
-            .ok_or_else(|| err_not_a_bif(index))
+        match self.bif_imports().get(index) {
+            Some(Some(entry)) => Ok(entry.f as usize),
+            _ => Err(err_not_a_bif(index)),
+        }
     }
 
     /// `stp->beam.imports.entries[index]`, with the atoms as global atom indexes.

@@ -11,6 +11,9 @@ libc = "0.2.189"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 rustix = { version = "1.1.5", features = ["thread"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1.1.5", features = ["event"] }
+
 [dev-dependencies]
 # erl_alloc.c's `erts_alloc` / `erts_free`, which erl_thr_progress.c here links against, and
 # the runtime symbols erl_alloc.c itself links against: the tests run in a whole runtime.

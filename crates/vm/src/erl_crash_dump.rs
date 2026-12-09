@@ -246,6 +246,7 @@ extern "Rust" fn erl_crash_dump_v(slogan: &[u8]) {
     to.to(b"=loaded_modules\n");
     crate::r#break::loaded(&mut to);
     crate::erl_fun::erts_dump_fun_entries(&mut to);
+    crate::erl_process_dump::erts_deep_process_dump(&mut to);
 
     to.to(b"=atoms\n");
     dump_atoms(&mut to);

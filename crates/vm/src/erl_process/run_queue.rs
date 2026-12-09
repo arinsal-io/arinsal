@@ -12,7 +12,10 @@
 
 pub(crate) mod raw;
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, Ordering};
+
+use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
 
 use super::{DirtyKind, first_process_queue, psflg};
 use crate::drv::ports::raw::PortPtr;
@@ -71,7 +74,7 @@ pub(super) fn dirty_run_queue(kind: DirtyKind) -> &'static ErtsRunQueue {
 #[repr(C, align(64))]
 pub(crate) struct ErtsRunQueue {
     /// `rq->mtx`: mutex protecting the intrusive lists and non-atomic balance history.
-    mtx: raw::RawRqMutex,
+    mtx: ErtsMtx,
     /// `rq->flags`: queue occupancy bits, migration flags, and run-queue state flags.
     pub(crate) flags: AtomicU32,
     /// `rq->procs`: per-priority stats, intrusive queues, context switches and reductions.
@@ -115,7 +118,7 @@ impl ErtsRunQueue {
     // Port of erts/emulator/beam/erl_process.c:6122-6198 (`erts_init_scheduling`), OTP-29.1.1.
     fn new(ix: usize, utilization_balancing: bool) -> Self {
         Self {
-            mtx: raw::RawRqMutex::new(),
+            mtx: ErtsMtx::new(),
             flags: AtomicU32::new(crate::balance::FLG_NONEMPTY),
             procs: raw::ErtsRunQueueProcs::new(),
             max_len: AtomicI32::new(0),
@@ -164,7 +167,7 @@ impl ErtsRunQueue {
     /// Wake the most recent dirty sleeper, or this run queue's scheduler 1.
     // Port of erts/emulator/beam/erl_process.c:3746 (wake_dirty_scheduler), OTP-29.1.1.
     #[inline]
-    pub(crate) fn wake_dirty_scheduler(&self) {
+    pub(crate) fn wake_dirty_scheduler(&'static self) {
         if let Some(ssi) = self.sleepers.pop() {
             std::sync::atomic::fence(Ordering::SeqCst);
             arinsal_erts_process::ssi::ssi_wake(ssi);
@@ -176,7 +179,7 @@ impl ErtsRunQueue {
     /// Deliver the queue's wakeup after publishing new work and unlocking its mutex.
     // Port of erts/emulator/beam/erl_process.c:3914 (smp_notify_inc_runq), OTP-29.1.1.
     #[inline]
-    pub(crate) fn erts_notify_inc_runq(&self) {
+    pub(crate) fn erts_notify_inc_runq(&'static self) {
         if crate::balance::runq_ix_is_dirty(self.ix) {
             self.wake_dirty_scheduler();
         } else {
@@ -194,23 +197,23 @@ impl ErtsRunQueue {
         self.flags.load(Ordering::Acquire) & crate::balance::FLG_MISC_OP != 0
     }
 
-    pub(crate) fn schedule_misc_op(&self, op: Box<raw::MiscOp>) {
+    pub(crate) fn schedule_misc_op(&'static self, op: Box<raw::MiscOp>) {
         self.lock().schedule_misc_op(op);
     }
 
     /// `erts_runq_lock`.
     #[inline]
-    pub(crate) fn lock(&self) -> LockedRunQueue<'_> {
+    pub(crate) fn lock(&'static self) -> LockedRunQueue<'static> {
         LockedRunQueue {
             owner: self,
-            guard: self.mtx.lock(),
+            guard: Pin::static_ref(&self.mtx).lock(),
         }
     }
 
     /// `erts_mtx_trylock` on `rq->mtx`: `None` is EBUSY.
     #[inline]
-    pub(crate) fn try_lock(&self) -> Option<LockedRunQueue<'_>> {
-        self.mtx
+    pub(crate) fn try_lock(&'static self) -> Option<LockedRunQueue<'static>> {
+        Pin::static_ref(&self.mtx)
             .try_lock()
             .map(|guard| LockedRunQueue { owner: self, guard })
     }
@@ -219,7 +222,7 @@ impl ErtsRunQueue {
     // Port of erts/emulator/beam/erl_process.c:6868 (add2runq: erts_runq_lock,
     // enqueue_process, erts_runq_unlock), OTP-29.1.1.
     #[inline]
-    pub(crate) fn enqueue_process(&self, prio: usize, p: ProcPtr) {
+    pub(crate) fn enqueue_process(&'static self, prio: usize, p: ProcPtr) {
         self.lock().enqueue_process(prio, p);
     }
 }
@@ -227,13 +230,13 @@ impl ErtsRunQueue {
 /// A run queue whose lock the caller holds: what an erts function that takes `ErtsRunQueue *rq`
 /// documented as locked works on. Dropping it is `erts_runq_unlock`.
 pub(crate) struct LockedRunQueue<'a> {
-    owner: &'a ErtsRunQueue,
-    guard: raw::RawRqGuard<'a>,
+    owner: &'static ErtsRunQueue,
+    guard: EthrMutexGuard<'a>,
 }
 
 impl<'a> LockedRunQueue<'a> {
     #[inline(always)]
-    pub(crate) fn run_queue(&self) -> &'a ErtsRunQueue {
+    pub(crate) fn run_queue(&self) -> &'static ErtsRunQueue {
         self.owner
     }
 
@@ -384,19 +387,19 @@ impl<'a> LockedRunQueue<'a> {
 /// A scheduler's hold on its own run queue across `erts_schedule`: the lock is taken after the
 /// previous process is scheduled out and given up wherever erts calls `erts_runq_unlock`.
 pub(crate) struct RqHold<'a> {
-    rq: &'a ErtsRunQueue,
+    rq: &'static ErtsRunQueue,
     guard: Option<LockedRunQueue<'a>>,
 }
 
 impl<'a> RqHold<'a> {
     /// A hold on `rq` that starts unlocked.
-    pub(crate) fn new(rq: &'a ErtsRunQueue) -> Self {
+    pub(crate) fn new(rq: &'static ErtsRunQueue) -> Self {
         Self { rq, guard: None }
     }
 
     /// The run queue held (`rq`), locked or not.
     #[inline(always)]
-    pub(crate) fn run_queue(&self) -> &'a ErtsRunQueue {
+    pub(crate) fn run_queue(&self) -> &'static ErtsRunQueue {
         self.rq
     }
 

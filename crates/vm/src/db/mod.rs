@@ -58,6 +58,7 @@ pub mod flxctr;
 mod hash;
 mod hash_select;
 mod sched_tables;
+pub(crate) use sched_tables::erts_db_foreach_thr_prgr_offheap;
 pub use sched_tables::{EtsAllCursor, SchedulerTables};
 pub mod match_spec;
 pub use hash_select::{Chunk, HASH_SELECT_ITERATIONS, HashScanEnd, IterSafety, SelectModify};
@@ -2501,7 +2502,11 @@ impl Db {
     }
 }
 
-fn count_external_identities(term: Term, counts: &mut HashMap<(Atom, u32), usize>) {
+fn count_external_identities(
+    term: Term,
+    counts: &mut HashMap<(Atom, u32), usize>,
+    dists: &mut HashMap<usize, usize>,
+) {
     let mut pending = vec![term];
     while let Some(term) = pending.pop() {
         match term.classify() {
@@ -2513,7 +2518,16 @@ fn count_external_identities(term: Term, counts: &mut HashMap<(Atom, u32), usize
                 {
                     *counts.entry((node, creation)).or_default() += 1;
                 }
-                _ => {}
+                // A magic reference to a dist entry (`ErtsIsDistEntryBinary`).
+                _ => {
+                    if let Some(dep) =
+                        term.with_magic_payload::<crate::node_tables::DistEntry, _>(|dep| {
+                            std::ptr::from_ref(dep) as usize
+                        })
+                    {
+                        *dists.entry(dep).or_default() += 1;
+                    }
+                }
             },
             TermKind::Tuple | TermKind::Record | TermKind::List => {
                 if let Some(elements) = term_sequence(term) {

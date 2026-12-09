@@ -5,7 +5,7 @@ use crate::{
     DownFn, DtorFn, DyncallFn, ErlNifEnv, ErlNifResourceTypeInit, ErtsModuleNif, NifMessageEnv,
     StopFn, put, terms,
 };
-use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexLived, EthrRwMutexOptions};
+use arinsal_alloc::ethread::{ErtsMtx, ErtsRwMtx, EthrRwMutexLived, EthrRwMutexOptions};
 use arinsal_term::{MagicBin, Term, TermBuilder, ZeroCountMagicBin};
 use std::ffi::{c_char, c_int, c_void};
 use std::hint::black_box;
@@ -383,7 +383,7 @@ pub const fn resource_magic_orig_size(size: usize, has_down: bool) -> usize {
     }
 }
 
-pub(crate) const MONITORS_SIZE: usize = size_of::<libc::pthread_mutex_t>() + 3 * size_of::<usize>();
+pub(crate) const MONITORS_SIZE: usize = size_of::<ErtsMtx>() + 3 * size_of::<usize>();
 
 /// The resource binary a reference term names, as `enif_get_resource` reads it.
 fn from_reference(reference: Term) -> Option<MagicBin> {
@@ -753,7 +753,7 @@ mod orig_size_tests {
         assert_eq!(resource_magic_orig_size(4, false), 44);
         assert_eq!(resource_magic_orig_size(0, false), 40);
         // The monitors block follows the user data rounded up to 8 bytes.
-        const MONITORS: usize = size_of::<libc::pthread_mutex_t>() + 3 * size_of::<usize>();
+        const MONITORS: usize = size_of::<ErtsMtx>() + 3 * size_of::<usize>();
         assert_eq!(resource_magic_orig_size(4, true), 40 + 8 + MONITORS);
         assert_eq!(resource_magic_orig_size(16, true), 40 + 16 + MONITORS);
     }

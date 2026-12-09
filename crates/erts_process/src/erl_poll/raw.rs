@@ -1,9 +1,12 @@
 //! Raw operations for the non-concurrent fallback `ErtsPollSet`.
-// Port of erts/emulator/sys/common/erl_poll.c (`erts_pollset` nkp/poll layout,
-// `erts_mtx_t`, `poll(2)`), OTP-29.1.1.
+// Port of erts/emulator/sys/common/erl_poll.c (`erts_pollset` nkp layout: poll(2) on Linux,
+// select(2) with `_DARWIN_UNLIMITED_SELECT` on Darwin; `erts_mtx_t`), OTP-29.1.1.
 
+use arinsal_thr_progress::ethread::{ErtsMtx, erts_mtx_lock, erts_mtx_unlock};
 #[cfg(target_os = "macos")]
 use rustix::buffer::spare_capacity;
+#[cfg(target_os = "macos")]
+use rustix::event::FdSetElement;
 #[cfg(target_os = "macos")]
 use rustix::event::Timespec;
 #[cfg(target_os = "macos")]
@@ -18,6 +21,7 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::fd::{BorrowedFd, RawFd};
+use std::pin::Pin;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicI64};
 
@@ -256,16 +260,54 @@ fn kqueue_remove_after_error(queue: &rustix::fd::OwnedFd, fd: RawFd) {
     let _ = kqueue_apply(queue, &changes, 2);
 }
 
-/// One descriptor's lazy-update state in the poll fallback set.
-// Port of `ErtsFdStatus` in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.
+/// One descriptor's lazy-update state in the fallback set.
+// Port of `ErtsFdStatus` in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1: `pix` exists only
+// with `ERTS_POLL_USE_POLL`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct ErtsFdStatus {
+    #[cfg(not(target_os = "macos"))]
     pub pix: i32,
     pub used_events: u32,
     pub events: u32,
     pub flags: u16,
 }
+
+/// `ERTS_fd_set` of a `_DARWIN_UNLIMITED_SELECT` build: an `fd_set` of `sz` bytes at `ptr`.
+// Port of `ERTS_fd_set` in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+pub(super) struct ErtsFdSet {
+    pub sz: usize,
+    pub ptr: *mut FdSetElement,
+}
+
+#[cfg(target_os = "macos")]
+impl ErtsFdSet {
+    const EMPTY: Self = Self {
+        sz: 0,
+        ptr: ptr::null_mut(),
+    };
+}
+
+/// The storage the four `ERTS_fd_set`s of the select set point into (Darwin `fd_mask` words).
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(super) struct SelectFds {
+    pub input: Vec<FdSetElement>,
+    pub res_input: Vec<FdSetElement>,
+    pub output: Vec<FdSetElement>,
+    pub res_output: Vec<FdSetElement>,
+}
+
+/// The arrays the pollset points into besides `fds_status`: the `pollfd` array with poll, the
+/// four fd sets with select.
+#[cfg(not(target_os = "macos"))]
+pub(super) type PollArrays = Vec<libc::pollfd>;
+/// The arrays the pollset points into besides `fds_status`: the `pollfd` array with poll, the
+/// four fd sets with select.
+#[cfg(target_os = "macos")]
+pub(super) type PollArrays = SelectFds;
 
 pub(super) const ERTS_POLLSET_UPDATE_REQ_BLOCK_SIZE: usize = 128;
 
@@ -278,12 +320,13 @@ pub(super) struct ErtsPollSetUpdateRequestsBlock {
     pub fds: [i32; ERTS_POLLSET_UPDATE_REQ_BLOCK_SIZE],
 }
 
-/// The nkp/poll `struct erts_pollset` (fallback compilation of `erl_poll.c`).
+/// The nkp `struct erts_pollset` (fallback compilation of `erl_poll.c`): poll on Linux,
+/// select on Darwin.
 ///
-/// `erts_mtx_t` is `pthread_mutex_t`: 40 bytes on x86_64 glibc, 48 on aarch64, which is
-/// why `memory_size` differs by 8 between those OTP builds.
-// Port of `struct erts_pollset` (`ERTS_POLL_USE_POLL`, `!CONCURRENT_UPDATE`) in
-// erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.
+/// `erts_mtx_t` is `pthread_mutex_t`: 40 bytes on x86_64 glibc, 48 on aarch64 and 64 on
+/// Darwin, which is why `memory_size` differs between those OTP builds.
+// Port of `struct erts_pollset` (`ERTS_POLL_USE_POLL` / `ERTS_POLL_USE_SELECT`,
+// `!CONCURRENT_UPDATE`) in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1.
 #[repr(C)]
 pub(super) struct ErtsPollSetFlbk {
     pub locked: UnsafeCell<PollSetLocked>,
@@ -297,23 +340,40 @@ pub(super) struct PollSetLocked {
     pub id: i32,
     pub internal_fd_limit: i32,
     pub no_of_user_fds: AtomicI64,
+    #[cfg(not(target_os = "macos"))]
     pub next_poll_fds_ix: i32,
+    #[cfg(not(target_os = "macos"))]
     pub no_poll_fds: i32,
+    #[cfg(not(target_os = "macos"))]
     pub poll_fds_len: i32,
+    #[cfg(not(target_os = "macos"))]
     pub poll_fds: *mut libc::pollfd,
+    #[cfg(target_os = "macos")]
+    pub next_sel_fd: i32,
+    #[cfg(target_os = "macos")]
+    pub max_fd: i32,
+    #[cfg(target_os = "macos")]
+    pub input_fds: ErtsFdSet,
+    #[cfg(target_os = "macos")]
+    pub res_input_fds: ErtsFdSet,
+    #[cfg(target_os = "macos")]
+    pub output_fds: ErtsFdSet,
+    #[cfg(target_os = "macos")]
+    pub res_output_fds: ErtsFdSet,
     pub fds_status: *mut ErtsFdStatus,
     pub fds_status_len: i32,
     pub update_requests: ErtsPollSetUpdateRequestsBlock,
     pub curr_upd_req_block: *mut ErtsPollSetUpdateRequestsBlock,
     pub have_update_requests: AtomicI32,
-    pub mtx: libc::pthread_mutex_t,
+    pub mtx: ErtsMtx,
     pub timeout_time: i64,
 }
 
-/// Owner of the C-layout pollset and of the arrays `poll_fds` / `fds_status` point into.
+/// Owner of the C-layout pollset and of the arrays its `poll_fds` (Linux) or fd sets (Darwin)
+/// and `fds_status` point into.
 pub(super) struct FallbackSet {
     pub ps: ErtsPollSetFlbk,
-    pub poll_fds: UnsafeCell<Vec<libc::pollfd>>,
+    pub arrays: UnsafeCell<PollArrays>,
     pub fds_status: UnsafeCell<Vec<ErtsFdStatus>>,
 }
 
@@ -330,10 +390,26 @@ impl FallbackSet {
                     id: -1,
                     internal_fd_limit: 0,
                     no_of_user_fds: AtomicI64::new(0),
+                    #[cfg(not(target_os = "macos"))]
                     next_poll_fds_ix: 0,
+                    #[cfg(not(target_os = "macos"))]
                     no_poll_fds: 0,
+                    #[cfg(not(target_os = "macos"))]
                     poll_fds_len: 0,
+                    #[cfg(not(target_os = "macos"))]
                     poll_fds: ptr::null_mut(),
+                    #[cfg(target_os = "macos")]
+                    next_sel_fd: 0,
+                    #[cfg(target_os = "macos")]
+                    max_fd: -1,
+                    #[cfg(target_os = "macos")]
+                    input_fds: ErtsFdSet::EMPTY,
+                    #[cfg(target_os = "macos")]
+                    res_input_fds: ErtsFdSet::EMPTY,
+                    #[cfg(target_os = "macos")]
+                    output_fds: ErtsFdSet::EMPTY,
+                    #[cfg(target_os = "macos")]
+                    res_output_fds: ErtsFdSet::EMPTY,
                     fds_status: ptr::null_mut(),
                     fds_status_len: 0,
                     update_requests: ErtsPollSetUpdateRequestsBlock {
@@ -343,58 +419,46 @@ impl FallbackSet {
                     },
                     curr_upd_req_block: ptr::null_mut(),
                     have_update_requests: AtomicI32::new(0),
-                    // SAFETY: storage for `pthread_mutex_init`; initialized below.
-                    mtx: unsafe { std::mem::zeroed() },
+                    mtx: ErtsMtx::new(),
                     timeout_time: 0,
                 }),
                 wakeup_state: AtomicI32::new(0),
                 wake_fds: [-1, -1],
             },
-            poll_fds: UnsafeCell::new(Vec::new()),
+            arrays: UnsafeCell::new(PollArrays::default()),
             fds_status: UnsafeCell::new(Vec::new()),
         });
-        // SAFETY: unique owner; mutex and self-pointer are written before the set is shared.
+        // SAFETY: unique owner; the self-pointer is written before the set is shared.
         unsafe {
             let ps = &mut *set.ps.locked.get();
             ps.curr_upd_req_block = ptr::addr_of_mut!(ps.update_requests);
-            mutex_init(&mut ps.mtx);
         }
         set
     }
 }
 
-pub(super) fn lock(set: &FallbackSet) {
-    // SAFETY: the mutex was initialized in FallbackSet::new and outlives the set.
-    mutex_lock(unsafe { ptr::addr_of_mut!((*set.ps.locked.get()).mtx) });
+/// `ps->mtx`, in place in the boxed set, which never moves.
+fn pollset_mtx(set: &FallbackSet) -> Pin<&ErtsMtx> {
+    // SAFETY: `FallbackSet::new` boxes the set before sharing it, and the box is dropped only
+    // with the set, so the mutex stays at this address until it is destroyed.
+    unsafe { Pin::new_unchecked(&*ptr::addr_of!((*set.ps.locked.get()).mtx)) }
 }
 
+/// `erts_mtx_lock(&ps->mtx)`.
+pub(super) fn lock(set: &FallbackSet) {
+    erts_mtx_lock(pollset_mtx(set));
+}
+
+/// `erts_mtx_unlock(&ps->mtx)`.
 pub(super) fn unlock(set: &FallbackSet) {
-    // SAFETY: the calling thread holds the pollset mutex.
-    mutex_unlock(unsafe { ptr::addr_of_mut!((*set.ps.locked.get()).mtx) });
+    // SAFETY: the calling thread holds the pollset mutex, taken by `lock` without a guard.
+    unsafe { erts_mtx_unlock(pollset_mtx(set)) };
 }
 
 #[allow(clippy::mut_from_ref)]
 pub(super) fn locked(set: &FallbackSet) -> &mut PollSetLocked {
     // SAFETY: the caller holds the mutex, or is initializing the unpublished pollset.
     unsafe { &mut *set.ps.locked.get() }
-}
-
-pub(super) fn mutex_init(mtx: &mut libc::pthread_mutex_t) {
-    // SAFETY: `mtx` is uninitialized storage for a pthread mutex; a null attr is default.
-    let rc = unsafe { libc::pthread_mutex_init(mtx, ptr::null()) };
-    assert_eq!(rc, 0, "pthread_mutex_init");
-}
-
-pub(super) fn mutex_lock(mtx: *mut libc::pthread_mutex_t) {
-    // SAFETY: `mtx` is an initialized mutex owned by the fallback set.
-    let rc = unsafe { libc::pthread_mutex_lock(mtx) };
-    assert_eq!(rc, 0, "pthread_mutex_lock");
-}
-
-pub(super) fn mutex_unlock(mtx: *mut libc::pthread_mutex_t) {
-    // SAFETY: the calling thread holds `mtx`.
-    let rc = unsafe { libc::pthread_mutex_unlock(mtx) };
-    assert_eq!(rc, 0, "pthread_mutex_unlock");
 }
 
 /// Wait on the fallback set's `pollfd` array with `ppoll(2)` (`ERTS_POLL_USE_POLL` with
@@ -417,95 +481,21 @@ pub(super) fn ppoll(
     unsafe { libc::ppoll(fds, nfds, tsp, std::ptr::null()) }
 }
 
-/// Wait on the fallback set's `pollfd` array with `select(2)`. erts builds the Darwin fallback
-/// with `ERTS_POLL_USE_SELECT`: its configure finds Darwin's poll(2) broken for devices, which
-/// it reports as POLLNVAL (`/dev/null` as stdin under `-noshell`, ttys). The requested events
-/// go into fd sets and the result comes back as `revents`, so the rest of the set is shared.
-// Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait and check_fd_events, select),
-// OTP-29.1.1.
+/// `ERTS_SELECT` of a `_DARWIN_UNLIMITED_SELECT` build: select(2) over `nfds` descriptors of
+/// the given fd sets, without an except set. rustix calls `select$DARWIN_EXTSN`, which takes
+/// sets longer than `FD_SETSIZE`.
+// Port of erts/emulator/sys/common/erl_poll.c (ERTS_SELECT), OTP-29.1.1.
 #[cfg(target_os = "macos")]
-pub(super) fn select_poll(fds: &mut [libc::pollfd], timeout: Option<Timespec>) -> i32 {
-    for pollfd in fds.iter_mut() {
-        pollfd.revents = 0;
-    }
-    let wanted = |pollfd: &libc::pollfd| pollfd.fd >= 0 && pollfd.events != 0;
-    match select_pollfds(fds.iter().filter(|pollfd| wanted(pollfd)), timeout.as_ref()) {
-        Ok(ready) => {
-            for pollfd in fds.iter_mut() {
-                pollfd.revents = ready_events(&ready, pollfd);
-            }
-        }
-        // check_fd_events with `ebadf`: a descriptor closed under the set. Select each one on
-        // its own without waiting; the ones that still fail are reported invalid.
-        Err(Errno::BADF) => {
-            let zero = Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            for pollfd in fds.iter_mut().filter(|pollfd| wanted(pollfd)) {
-                pollfd.revents = match select_pollfds(std::iter::once(&*pollfd), Some(&zero)) {
-                    Ok(ready) => ready_events(&ready, pollfd),
-                    Err(_) => libc::POLLNVAL,
-                };
-            }
-        }
-        Err(_) => return -1,
-    }
-    fds.iter().filter(|pollfd| pollfd.revents != 0).count() as i32
-}
-
-/// The descriptors `select` found readable and writable.
-#[cfg(target_os = "macos")]
-struct SelectReady {
-    readable: Vec<RawFd>,
-    writable: Vec<RawFd>,
-}
-
-/// `revents` of one `pollfd` from a `select` result, as `pollev2ev` reads them.
-#[cfg(target_os = "macos")]
-fn ready_events(ready: &SelectReady, pollfd: &libc::pollfd) -> i16 {
-    let mut revents = 0;
-    if ready.readable.binary_search(&pollfd.fd).is_ok() {
-        revents |= libc::POLLIN;
-    }
-    if ready.writable.binary_search(&pollfd.fd).is_ok() {
-        revents |= libc::POLLOUT;
-    }
-    revents
-}
-
-/// One `select` over the read and write interest of `pollfds`; EINTR is the caller's.
-#[cfg(target_os = "macos")]
-fn select_pollfds<'a>(
-    pollfds: impl Iterator<Item = &'a libc::pollfd> + Clone,
+pub(super) fn erts_select(
+    nfds: i32,
+    readfds: Option<&mut [FdSetElement]>,
+    writefds: Option<&mut [FdSetElement]>,
     timeout: Option<&Timespec>,
-) -> Result<SelectReady, Errno> {
-    use rustix::event::{FdSetElement, FdSetIter, fd_set_insert, fd_set_num_elements};
-
-    let nfds = pollfds
-        .clone()
-        .map(|pollfd| pollfd.fd + 1)
-        .max()
-        .unwrap_or(0);
-    let len = fd_set_num_elements(pollfds.clone().count(), nfds);
-    let mut read = vec![FdSetElement::default(); len];
-    let mut write = vec![FdSetElement::default(); len];
-    for pollfd in pollfds {
-        if pollfd.events & (libc::POLLIN | libc::POLLRDNORM) != 0 {
-            fd_set_insert(&mut read, pollfd.fd);
-        }
-        if pollfd.events & libc::POLLOUT != 0 {
-            fd_set_insert(&mut write, pollfd.fd);
-        }
-    }
-    // SAFETY: the sets hold only descriptors registered with the fallback set and have
-    // `fd_set_num_elements` entries for them. A descriptor closed meanwhile makes select fail
+) -> Result<i32, Errno> {
+    // SAFETY: the sets cover `nfds` descriptors (erl_poll.c sizes them with ERTS_FD_SIZE for
+    // the highest registered descriptor). A descriptor closed under the set makes select fail
     // with EBADF, which the caller handles as erl_poll.c does.
-    unsafe { rustix::event::select(nfds, Some(&mut read), Some(&mut write), None, timeout) }?;
-    Ok(SelectReady {
-        readable: FdSetIter::new(&read).collect(),
-        writable: FdSetIter::new(&write).collect(),
-    })
+    unsafe { rustix::event::select(nfds, readfds, writefds, None, timeout) }
 }
 
 pub(super) fn wake_write(fd: RawFd) {

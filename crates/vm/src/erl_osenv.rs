@@ -61,24 +61,6 @@ pub(crate) fn put(key: &[u8], value: &[u8]) {
     write().put(key, value);
 }
 
-/// Merge the global environment with port options using `erts_osenv_merge` tree order.
-// Port of erts/emulator/sys/common/erl_osenv.c:200-207 (`erts_osenv_merge`), OTP-29.1.1.
-pub(crate) fn port_env(overrides: &[(Vec<u8>, Option<Vec<u8>>)]) -> ErlOsEnv {
-    let global = read();
-    let mut result = ErlOsEnv::new();
-    result.merge(&global, false);
-    drop(global);
-    for (key, value) in overrides {
-        match value {
-            Some(value) => result.put(key, value),
-            None => {
-                result.unset(key);
-            }
-        }
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::get;

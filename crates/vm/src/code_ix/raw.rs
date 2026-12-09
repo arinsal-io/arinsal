@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef};
 use arinsal_alloc::ethread::ErtsMtx;
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_alloc::typed::{
+    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
+};
 
 use crate::beam_ranges::Range;
 
@@ -176,6 +178,16 @@ pub(crate) struct CodeRanges {
     slots: [CodeRangeSlot; super::ERTS_NUM_CODE_IX],
     mem_used: AtomicUsize,
     write_ptr: UnsafeCell<*mut Range>,
+    /// `erts_dump_lit_areas` and `erts_dump_num_lit_areas`.
+    dump_lit_areas: UnsafeCell<DumpLitAreas>,
+}
+
+/// The crash dump's preallocated array of module literal areas, at least as long as the
+/// number of active ranges.
+// Port of erts/emulator/beam/beam_ranges.c (erts_dump_lit_areas, erts_dump_num_lit_areas), OTP-29.1.1.
+struct DumpLitAreas {
+    base: *mut usize,
+    num: usize,
 }
 
 // SAFETY: the code staging permission serializes structural writes. Readers use only the
@@ -218,6 +230,38 @@ impl CodeRanges {
             }; super::ERTS_NUM_CODE_IX],
             mem_used: AtomicUsize::new(0),
             write_ptr: UnsafeCell::new(ptr::null_mut()),
+            dump_lit_areas: UnsafeCell::new(DumpLitAreas {
+                base: ptr::null_mut(),
+                num: 0,
+            }),
+        }
+    }
+
+    /// Allocates the crash dump's literal area array, as `init_load` does before any module is
+    /// loaded; the slots themselves are initialized by `const fn new`.
+    // Port of erts/emulator/beam/beam_ranges.c:98-114 (erts_init_ranges), OTP-29.1.1.
+    pub(crate) fn init(&self) {
+        let num = 8;
+        let bytes = num * size_of::<usize>();
+        let base = erts_alloc_fnf(ErtsAlcType::CRASH_DUMP, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::CRASH_DUMP, bytes));
+        // SAFETY: startup is single-threaded and nothing reads the array before this call.
+        unsafe {
+            *self.dump_lit_areas.get() = DumpLitAreas {
+                base: base.cast().as_ptr(),
+                num,
+            };
+        }
+    }
+
+    /// `erts_dump_lit_areas[0..erts_dump_num_lit_areas]` for the crash dump to fill.
+    // Port of erts/emulator/beam/erl_process_dump.c (init_literal_areas), OTP-29.1.1.
+    pub(crate) fn dump_lit_areas(&self) -> &'static mut [usize] {
+        // SAFETY: only the crash dumping thread calls this, while every other managed thread
+        // is blocked; `end_staging` (the only writer) cannot run then.
+        unsafe {
+            let areas = &*self.dump_lit_areas.get();
+            std::slice::from_raw_parts_mut(areas.base, areas.num)
         }
     }
 
@@ -314,6 +358,20 @@ impl CodeRanges {
             }
             slot.mid
                 .store(base.wrapping_add(dst.n / 2), Ordering::Relaxed);
+            // The dump needs a slot for every literal area of a module's current and old code.
+            let areas = &mut *self.dump_lit_areas.get();
+            if dst.allocated > areas.num {
+                let num = dst.allocated * 2;
+                let old_bytes = areas.num * size_of::<usize>();
+                let bytes = num * size_of::<usize>();
+                let block = NonNull::new(areas.base.cast::<u8>()).expect("erts_init_ranges ran");
+                let block = erts_realloc(ErtsAlcType::CRASH_DUMP, block, old_bytes, bytes)
+                    .unwrap_or_else(|_| erts_realloc_enomem(ErtsAlcType::CRASH_DUMP, bytes));
+                *areas = DumpLitAreas {
+                    base: block.cast().as_ptr(),
+                    num,
+                };
+            }
         }
     }
 }
@@ -672,6 +730,13 @@ pub(crate) fn code_header_loc_index_to_cover_id(hdr: usize, index: usize) -> u32
     // SAFETY: the module instance owns this table, and callers bound `index` by
     // `line_coverage_len`.
     unsafe { *((*(hdr as *const BeamCodeHeader)).loc_index_to_cover_id as *const u32).add(index) }
+}
+
+/// `hdr->literal_area`: the address of the module's `ErtsLiteralArea`, 0 without one.
+// Port of erts/emulator/beam/erl_process_dump.c (init_literal_areas), OTP-29.1.1.
+pub(crate) fn code_header_literal_area(hdr: usize) -> usize {
+    // SAFETY: as for [`code_header_functions`]; the field is a plain pointer read.
+    unsafe { (*(hdr as *const BeamCodeHeader)).literal_area as usize }
 }
 
 /// `(lit->end - lit->start) * sizeof(Eterm)` of `hdr->literal_area`, 0 without one.

@@ -331,16 +331,16 @@ fn info_reports_mbc_sbc_and_per_instance_calls() {
     assert_eq!(info.mbcs.carriers, 1);
     assert_eq!(info.sbcs.carriers, 0);
     assert_eq!(info.calls.free, 2);
-    let own = info.mbcs.blocks[allocator.alloc_ix()];
+    let own = info.mbcs.blocks[allocator.stat_ix()];
     assert_eq!((own.curr.no, own.max.no, own.max_ever.no), (0, 1, 1));
     assert_eq!(info.calls.free, 2);
     // erts_alcu_info with `begin_max_period` reports the period's max, then reset_max_values
     // starts a new period at the current values; max_ever stays.
     let info = allocator.info(true);
-    assert_eq!(info.mbcs.blocks[allocator.alloc_ix()].max.no, 1);
+    assert_eq!(info.mbcs.blocks[allocator.stat_ix()].max.no, 1);
     assert_eq!(info.sbcs.carriers_max, 1);
     let info = allocator.info(false);
-    let own = info.mbcs.blocks[allocator.alloc_ix()];
+    let own = info.mbcs.blocks[allocator.stat_ix()];
     assert_eq!((own.curr.no, own.max.no, own.max_ever.no), (0, 0, 1));
     assert_eq!(
         (info.sbcs.carriers_max, info.sbcs.carriers_max_ever),
@@ -670,13 +670,14 @@ fn otp_header_layout_matches_arm64_abi() {
     };
     // min_block_size: sizeof(GFFreeBlock_t)/(AFFreeBlock_t) 4 words, RBTree_t 6 words,
     // RBTreeList_t/AOFF_RBTree_t 7 words, plus the footer; MBC_HEADER_SIZE with the aoff
-    // carrier tree node and block root.
+    // carrier tree node and block root. `cpool.blocks` and `cpool.blocks_size` hold
+    // `ERTS_ALC_A_COUNT` (12, `sys_alloc` included) words each.
     for (strategy, min_block, mbc_header) in [
-        (Strategy::GoodFit, 40, 352),
-        (Strategy::Afit, 40, 352),
-        (Strategy::AddressOrderBestFit, 56, 352),
-        (Strategy::BestFit, 64, 352),
-        (Strategy::AoffCbf, 64, 424),
+        (Strategy::GoodFit, 40, 368),
+        (Strategy::Afit, 40, 368),
+        (Strategy::AddressOrderBestFit, 56, 368),
+        (Strategy::BestFit, 64, 368),
+        (Strategy::AoffCbf, 64, 440),
     ] {
         let mut a = AllocUtil::new(strategy, options);
         let allctr = a.owner_address();

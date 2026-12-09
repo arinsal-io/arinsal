@@ -480,3 +480,108 @@ pub(crate) fn create_port(
     install_drv_data(&port);
     Some(port)
 }
+
+mod io_bytes_raw;
+
+/// `bytes_in`: driver input bytes counted on threads without scheduler data; the requesting
+/// scheduler's reply adds it.
+// Port of erts/emulator/beam/io.c:92 (static erts_atomic64_t bytes_in), OTP-29.1.1.
+static BYTES_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `bytes_out`: driver output bytes counted on threads without scheduler data.
+// Port of erts/emulator/beam/io.c:93 (static erts_atomic64_t bytes_out), OTP-29.1.1.
+static BYTES_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `if (esdp) esdp->io.in += size; else erts_atomic64_add_nob(&bytes_in, size);` with
+/// `esdp = erts_get_scheduler_data()`.
+// Port of erts/emulator/beam/io.c (driver_output2, driver_output_binary, driver_outputv,
+// driver_deliver_term), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_io_bytes_in(size: usize) {
+    if crate::erts_get_scheduler_data(|esdp| esdp.io.add_in(size as u64)).is_none() {
+        BYTES_IN.fetch_add(size as u64, Ordering::Relaxed);
+    }
+}
+
+/// `if (esdp) esdp->io.out += size; else erts_atomic64_add_nob(&bytes_out, size);` with
+/// `esdp = erts_get_scheduler_data()`.
+// Port of erts/emulator/beam/io.c:1402-1406, 1514-1518 (call_driver_outputv,
+// call_driver_output), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_io_bytes_out(size: usize) {
+    if crate::erts_get_scheduler_data(|esdp| esdp.io.add_out(size as u64)).is_none() {
+        BYTES_OUT.fetch_add(size as u64, Ordering::Relaxed);
+    }
+}
+
+// Port of erts/emulator/beam/io.c:4932-4937 (ErtsIOBytesReq), OTP-29.1.1.
+struct ErtsIOBytesReq {
+    sched_id: usize,
+    pid: Pid,
+    refn: [u32; 3],
+    refc: std::sync::atomic::AtomicUsize,
+}
+
+/// `erts_request_io_bytes(c_p)`: a reference, and a request to every normal scheduler to send
+/// `{Ref, SchedId, In, Out}` with its `esdp->io` totals to `c_p`; the calling scheduler
+/// answers at once.
+// Port of erts/emulator/beam/io.c:4992-5024 (erts_request_io_bytes), OTP-29.1.1.
+pub(crate) fn erts_request_io_bytes(
+    c_p: &mut crate::CP<'_>,
+    esdp: &crate::ErtsSchedulerData,
+) -> Term {
+    let reference = crate::natives::erl_bif_unique::erts_make_ref(c_p);
+    let refn = reference
+        .local_ref_numbers()
+        .expect("erts_make_ref returns an ordinary local reference");
+    let req = ErtsIOBytesReq {
+        sched_id: esdp.no(),
+        pid: c_p.pid(),
+        refn,
+        refc: std::sync::atomic::AtomicUsize::new(esdp.scheduler_count()),
+    };
+    io_bytes_raw::request_replies(esdp, req, c_p);
+    reference
+}
+
+// Port of erts/emulator/beam/io.c:4938-4990 (reply_io_bytes), OTP-29.1.1.
+fn reply_io_bytes(
+    esdp: &crate::ErtsSchedulerData,
+    req: &ErtsIOBytesReq,
+    requester: Option<*mut Process>,
+) {
+    crate::erts_proc_lookup(esdp, req.pid, |rp| {
+        let sched_id = esdp.no();
+        let (mut input, mut output) = esdp.io.read();
+        // Only the requester's own scheduler holds its main lock (`rp_locks`) and adds the
+        // counts of threads without scheduler data.
+        let current = if req.sched_id == sched_id {
+            input = input.wrapping_add(BYTES_IN.load(Ordering::Relaxed));
+            output = output.wrapping_add(BYTES_OUT.load(Ordering::Relaxed));
+            requester
+        } else {
+            None
+        };
+        // hsz = 5 /* 4-tuple */ + ERTS_REF_THING_SIZE (3 words) + erts_bld_uint64(NULL, &hsz,
+        // ..): a one-digit bignum (2 words) above MAX_SMALL.
+        let big = |value: u64| 2 * usize::from(value > arinsal_term::MAX_SMALL as u64);
+        let words = 5 + 3 + big(input) + big(output);
+        let receiver = rp.proc_ref();
+        Message::alloc_message_heap(
+            receiver,
+            current,
+            Term::atom(arinsal_term::atoms::SYSTEM),
+            words,
+            |heap| {
+                let reference = Term::local_ref(heap, req.refn);
+                let mut builder = TermBuilder::new(heap);
+                let ein = builder.int_from_u64(input);
+                let eout = builder.int_from_u64(output);
+                let sched = Term::small(sched_id as i64).expect("scheduler id is a small integer");
+                builder.tuple4(reference, sched, ein, eout)
+            },
+            |node, locks| {
+                let _ = crate::erts_queue_message(esdp, receiver, locks, node);
+            },
+        );
+    });
+}

@@ -8,14 +8,14 @@ use arinsal_spec::erl_bif_table::{BIF_SIZE, Bif, BifEntry};
 use super::{bif_functions, bif_implementations, predefined_atom};
 
 /// BIF declarations in table order, with the entry points for this runtime.
-// SAFETY: this is the unique definition of the symbol declared by BeamJIT using the shared type.
+// SAFETY: this is the unique definition of the symbol the loader (arinsal_beamops) declares with the shared type.
 #[unsafe(export_name = "bif_table")]
 pub(crate) static BIF_TABLE: [BifEntry; BIF_SIZE] = {
     let implementations = bif_implementations();
     let functions = bif_functions(implementations);
     arinsal_spec::bif_entries!(predefined_atom, functions, implementations)
 };
-const _: &arinsal_beamjit::BifTable = &BIF_TABLE;
+const _: &arinsal_beamops::BifTable = &BIF_TABLE;
 
 /// The [`Bif`] whose address is `address`.
 ///

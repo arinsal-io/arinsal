@@ -4,10 +4,12 @@
 
 use super::{MsAccAction, MsAccSnapshot};
 use crate::{MSACC_STATE_COUNT, MsaccState};
+use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::raw::c_char;
+use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,11 +25,10 @@ unsafe impl Send for ErtsMsAccPtr {}
 unsafe impl Sync for ErtsMsAccPtr {}
 
 #[repr(C)]
-// Field order and scalar representations follow erl_msacc.h. `pthread_mutex_t` is the native
-// lock used by ethr on the supported Unix targets.
+// Field order and scalar representations follow erl_msacc.h.
 struct ErtsMsAcc {
     unmanaged: i32,
-    mtx: MaybeUninit<libc::pthread_mutex_t>,
+    mtx: MaybeUninit<ErtsMtx>,
     next: ErtsMsAccPtr,
     tid: libc::pthread_t,
     id: u64,
@@ -42,17 +43,6 @@ struct ErtsMsAcc {
 unsafe impl Send for ErtsMsAcc {}
 // SAFETY: see the ownership and locking invariant above.
 unsafe impl Sync for ErtsMsAcc {}
-
-struct UnmanagedMutexGuard(*mut libc::pthread_mutex_t);
-
-impl Drop for UnmanagedMutexGuard {
-    fn drop(&mut self) {
-        // SAFETY: this guard is created only after successfully locking this initialized mutex.
-        if unsafe { libc::pthread_mutex_unlock(self.0) } != 0 {
-            std::process::abort();
-        }
-    }
-}
 
 struct MsAccLists {
     managed: ErtsMsAccPtr,
@@ -110,13 +100,13 @@ pub unsafe fn init_thread(
     id: u64,
     managed: bool,
 ) {
-    let mut mtx = MaybeUninit::<libc::pthread_mutex_t>::uninit();
-    if !managed {
-        // SAFETY: mtx points to suitably aligned storage and is initialized once before publication.
-        if unsafe { libc::pthread_mutex_init(mtx.as_mut_ptr(), std::ptr::null()) } != 0 {
-            std::process::abort();
-        }
-    }
+    // Port of erl_msacc.c (erts_msacc_init_thread: `if (!managed) erts_mtx_init(&msacc->mtx,
+    // ...)`), OTP-29.1.1.
+    let mtx = if managed {
+        MaybeUninit::uninit()
+    } else {
+        MaybeUninit::new(ErtsMtx::new())
+    };
     let msacc_node = ErtsMsAcc {
         unmanaged: i32::from(!managed),
         mtx,
@@ -158,16 +148,14 @@ pub(super) fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
 }
 
-fn lock_unmanaged(msacc: *mut ErtsMsAcc) -> Option<UnmanagedMutexGuard> {
+/// `if (msacc->unmanaged) erts_mtx_lock(&msacc->mtx)`; dropping the guard unlocks.
+fn lock_unmanaged(msacc: *mut ErtsMsAcc) -> Option<EthrMutexGuard<'static>> {
     // SAFETY: all ErtsMsAcc nodes are retained for runtime lifetime, and the unmanaged mutex is
     // initialized before the node is linked into a list.
     unsafe {
         if (*msacc).unmanaged != 0 {
-            let mutex = (*msacc).mtx.as_mut_ptr();
-            if libc::pthread_mutex_lock(mutex) != 0 {
-                std::process::abort();
-            }
-            Some(UnmanagedMutexGuard(mutex))
+            let mutex: &'static ErtsMtx = (*msacc).mtx.assume_init_ref();
+            Some(Pin::static_ref(mutex).lock())
         } else {
             None
         }

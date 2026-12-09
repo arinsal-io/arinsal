@@ -67,6 +67,10 @@ pub(crate) const MSGQ_LIMITS_DEFAULT: MsgqLimits = MsgqLimits {
 
 /// `ERL_DRV_BUSY_MSGQ_DISABLED`.
 pub const BUSY_MSGQ_DISABLED: usize = usize::MAX;
+/// `ERL_DRV_BUSY_MSGQ_LIM_MAX`.
+pub(crate) const BUSY_MSGQ_LIM_MAX: usize = BUSY_MSGQ_DISABLED - 1;
+/// `ERL_DRV_BUSY_MSGQ_LIM_MIN`.
+pub(crate) const BUSY_MSGQ_LIM_MIN: usize = 1;
 const BUSY_MSGQ_READ_ONLY: usize = 0;
 
 impl Port {
@@ -494,12 +498,6 @@ impl Port {
         if let Some(high) = high {
             *high = new_high;
         }
-    }
-
-    /// Set the message queue limits from the `{busy_limits_msgq, ...}` option
-    /// of `open_port` (io.c:683).
-    pub fn set_msgq_limits(&self, mut low: usize, mut high: usize) {
-        self.busy_msgq_limits(Some(&mut low), Some(&mut high));
     }
 
     /// Port of io.c:2927 (erl_drv_init_ack): answer the pending `open_port`;

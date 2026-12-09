@@ -7,28 +7,12 @@
 
 use arinsal_beam::BeamFile;
 use arinsal_beamasm::common::args::ArgVal;
+pub use arinsal_beamops::LoaderState;
 use arinsal_beamops::{
     BeamOpArg, TAG_A, TAG_F, TAG_I, TAG_L, TAG_N, TAG_P, TAG_Q, TAG_TO_LETTER, TAG_U, TAG_V, TAG_X,
     TAG_Y,
 };
-pub use arinsal_beamops::{BifImport, LoaderState};
 use arinsal_term::{Atom, Term};
-
-/// `stp->bif_imports[i] = &bif_table[export->bif_number]` for each import whose active export
-/// (`erts_active_export_entry`) is a BIF.
-// Port of erts/emulator/beam/jit/asm_load.c:166-193 (beam_load_prepare_emit), OTP-29.1.1.
-pub fn resolve_bif_imports(stp: &mut LoaderState) {
-    for i in 0..stp.beam.imports.count() {
-        let import = &stp.beam.imports.entries()[i];
-        let (Some(module), Some(function)) = (import.module.as_atom(), import.function.as_atom())
-        else {
-            continue;
-        };
-        if let Some(bif) = crate::raw::active_bif_import((module, function, import.arity as u32)) {
-            stp.set_bif_import(i, bif);
-        }
-    }
-}
 
 /// `beam->types.entries` as the module assembler's types: the module's type table, or
 /// `init_fallback_type_table`'s single "any" entry.

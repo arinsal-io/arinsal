@@ -1173,7 +1173,6 @@ pub fn beam_load_prepare_emit(
     crate::raw::set_ba(stp, ba);
     stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)
         .map_err(|error| CompileError::Assemble(error.to_string()))?;
-    crate::resolve_bif_imports(stp);
     Ok(())
 }
 

@@ -14,6 +14,8 @@
 
 mod raw;
 
+pub(crate) use raw::{NSCHED_MAGIC_REF_ENTRY_SIZE, NSCHED_PID_REF_ENTRY_SIZE};
+
 use std::ptr::NonNull;
 
 use crate::hash::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};

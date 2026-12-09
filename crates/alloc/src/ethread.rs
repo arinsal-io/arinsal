@@ -24,6 +24,8 @@ use std::pin::Pin;
 pub type ErtsTid = libc::pthread_t;
 
 pub use arinsal_thr_progress::erl_init::erts_thr_fatal_error;
+/// `erts_mtx_t`: the one port lives in the thread-progress crate, below every user.
+pub use arinsal_thr_progress::ethread::ErtsMtx;
 
 /// `erts_thr_sigmask`: [`ethr_sigmask`], fatal on failure.
 // Port of erts/emulator/beam/erl_threads.h (erts_thr_sigmask), OTP-29.1.1.
@@ -62,35 +64,6 @@ pub type ErtsThrLateInitData = EthrLateInitData;
 /// Port of `erts_thr_late_init` in erl_threads.h, OTP-29.1.1.
 pub fn erts_thr_late_init(id: &ErtsThrLateInitData) {
     ethr_late_init(id);
-}
-
-/// `erts_mtx_t` without lock instrumentation.
-#[repr(transparent)]
-pub struct ErtsMtx(EthrMutex);
-
-impl Default for ErtsMtx {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ErtsMtx {
-    /// `erts_mtx_init`.
-    pub const fn new() -> Self {
-        Self(EthrMutex::new())
-    }
-
-    /// `erts_mtx_lock`. Dropping the guard calls `ethr_mutex_unlock`.
-    #[inline]
-    pub fn lock(self: Pin<&Self>) -> EthrMutexGuard<'_> {
-        raw::erts_mtx(self).lock()
-    }
-
-    /// `erts_mtx_trylock`.
-    #[inline]
-    pub fn try_lock(self: Pin<&Self>) -> Option<EthrMutexGuard<'_>> {
-        raw::erts_mtx(self).try_lock()
-    }
 }
 
 /// `erts_cnd_t` on pthread builds.

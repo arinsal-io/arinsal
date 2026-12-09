@@ -1279,29 +1279,17 @@ fn process_count() -> usize {
 // Port of erts/emulator/beam/erl_bif_info.c:2950-2979 (system_info_1: info/procs/loaded/dist),
 // OTP-29.1.1.
 pub(crate) fn system_info_dump(p: &mut crate::CP<'_>, selector: &str) -> Term {
-    let dump = match selector {
-        "info" => {
-            let mut dump = Vec::new();
-            crate::r#break::info(&mut dump);
-            String::from_utf8_lossy(&dump).into_owned()
-        }
-        "procs" => {
-            // "Need to be the only thread running...": MAIN released and
-            // `current_process = NULL` while thread progress is blocked.
-            let mut dump = Vec::new();
-            crate::erl_process::erts_info_dump_blocked(p, || {
-                crate::r#break::process_info(&mut dump);
-            });
-            String::from_utf8_lossy(&dump).into_owned()
-        }
-        "loaded" => {
-            let mut dump = Vec::new();
-            crate::r#break::loaded(&mut dump);
-            String::from_utf8_lossy(&dump).into_owned()
-        }
-        "dist" => String::from_utf8_lossy(&crate::dist::distribution_info()).into_owned(),
-        _ => unreachable!("system_info_dump only handles info and procs"),
-    };
+    // "Need to be the only thread running...": MAIN released and `current_process = NULL`
+    // while thread progress is blocked, for every one of the four reports.
+    let mut dump = Vec::new();
+    crate::erl_process::erts_info_dump_blocked(p, || match selector {
+        "info" => crate::r#break::info(&mut dump),
+        "procs" => crate::r#break::process_info(&mut dump),
+        "loaded" => crate::r#break::loaded(&mut dump),
+        "dist" => dump = crate::dist::distribution_info(),
+        _ => unreachable!("system_info_dump handles info, procs, loaded and dist"),
+    });
+    let dump = String::from_utf8_lossy(&dump).into_owned();
     TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).new_binary_from_data(dump.as_bytes())
 }
 
@@ -1321,11 +1309,11 @@ pub(crate) fn reset_system_logger() {
 // erts/emulator/sys/common/erl_mseg.c (erts_mseg_info_options) and
 // erts/emulator/sys/common/erl_mmap.c (erts_mmap_info_options), OTP-29.1.1.
 fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
+    use alloc_info::Bld;
     alloc_atoms::note_allocator_catalog();
     // Port of erl_alloc_util.c (erts_alcu_au_info_options), OTP-29.1.1: the values
     // erts_alcu_init stored.
     let alcu = arinsal_alloc::alloc_util::erts_alcu_au_info_options();
-    let (ycs, mmc, sac) = (alcu.ycs as i64, alcu.mmc as u64, alcu.sac);
     let lock_memory = if arinsal_alloc::typed::lock_all_physical_memory() {
         "all"
     } else {
@@ -1369,18 +1357,19 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
     // settings: sys_alloc, the alloc_util allocators, [mseg_alloc], alloc_util, erts_mmap,
     // lock_physical_memory
     hsz += 5 * (4 + usize::from(use_mseg) + allocators.len());
-    hsz += sys_alloc_options_size(&stat);
-    for (_, opts) in &allocators {
-        hsz += opts.as_ref().map_or(5, allocator_options_size); // [{e, false}]
+    {
+        use alloc_info::Bld;
+        let mut b = Bld::<dyn HeapAlloc>::Sz(&mut hsz);
+        alloc_info::sys_alloc_info_options(&mut b, &stat);
+        for (_, opts) in &allocators {
+            alloc_info::info_options(opts.as_ref(), None, Some(&mut b));
+        }
+        if let Some(cfg) = &mseg {
+            alloc_info::erts_mseg_info_options(cfg, "option ", None, Some(&mut b));
+        }
+        alloc_info::erts_alcu_au_info_options(&alcu, None, Some(&mut b));
+        alloc_info::erts_mmap_info_options(&mmap_opts, "option ", None, Some(&mut b));
     }
-    if let Some(cfg) = &mseg {
-        hsz += 15
-            + uint_words(cfg.absolute_bad_fit as u64)
-            + uint_words(cfg.relative_bad_fit as u64)
-            + uint_words(cfg.max_cache_size as u64);
-    }
-    hsz += 15 + uint_words(mmc) + sint_words(ycs); // alloc_util
-    hsz += mmap_options_size(&mmap_opts);
 
     // Pass 2: single HAlloc and direct build.
     let mut hp = HeapReservation::new(p.heap_mut(), hsz);
@@ -1393,14 +1382,20 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         crate::atom_cache::put(lock_memory),
         settings,
     );
-    let mmap_term = bld_mmap_options(&mut builder, &mmap_opts);
+    let mmap_term = alloc_info::erts_mmap_info_options(
+        &mmap_opts,
+        "option ",
+        None,
+        Some(&mut Bld::Hp(&mut builder)),
+    );
     settings = bld_kv_cons(
         &mut builder,
         crate::atom_cache::put("erts_mmap"),
         mmap_term,
         settings,
     );
-    let au_term = bld_alloc_util_options(&mut builder, ycs, mmc, sac);
+    let au_term =
+        alloc_info::erts_alcu_au_info_options(&alcu, None, Some(&mut Bld::Hp(&mut builder)));
     settings = bld_kv_cons(
         &mut builder,
         crate::atom_cache::put("alloc_util"),
@@ -1408,15 +1403,12 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         settings,
     );
     if let Some(cfg) = &mseg {
-        let mut list = Term::NIL;
-        for (key, value) in [
-            ("mcs", cfg.max_cache_size),
-            ("rmcbf", cfg.relative_bad_fit),
-            ("amcbf", cfg.absolute_bad_fit),
-        ] {
-            let v = builder.int_from_u64(value as u64);
-            list = bld_kv_cons(&mut builder, crate::atom_cache::put(key), v, list);
-        }
+        let list = alloc_info::erts_mseg_info_options(
+            cfg,
+            "option ",
+            None,
+            Some(&mut Bld::Hp(&mut builder)),
+        );
         settings = bld_kv_cons(
             &mut builder,
             crate::atom_cache::put("mseg_alloc"),
@@ -1425,18 +1417,10 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         );
     }
     for (name, opts) in allocators.iter().rev() {
-        let opts = match opts {
-            Some(opts) => bld_allocator_options(&mut builder, opts),
-            None => bld_kv_cons(
-                &mut builder,
-                crate::atom_cache::put("e"),
-                Term::atom(arinsal_term::atoms::FALSE),
-                Term::NIL,
-            ),
-        };
+        let opts = alloc_info::info_options(opts.as_ref(), None, Some(&mut Bld::Hp(&mut builder)));
         settings = bld_kv_cons(&mut builder, crate::atom_cache::put(name), opts, settings);
     }
-    let sys_term = bld_sys_alloc_options(&mut builder, &stat);
+    let sys_term = alloc_info::sys_alloc_info_options(&mut Bld::Hp(&mut builder), &stat);
     settings = bld_kv_cons(
         &mut builder,
         crate::atom_cache::put("sys_alloc"),
@@ -1463,177 +1447,6 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
     let res = builder.tuple4(malloc, malloc_version, features, settings);
     debug_assert_eq!(hp.cursor(), hp.limit());
     res
-}
-
-// Port of erts/emulator/beam/erl_alloc.c:2947-2972 (erts_allocator_options sys_alloc), OTP-29.1.1.
-fn sys_alloc_options_size(stat: &arinsal_alloc::SysAllocStat) -> usize {
-    let mut hsz = 10; // {e, true}, {m, libc}
-    if stat.trim_threshold >= 0 {
-        hsz += 5 + sint_words(i64::from(stat.trim_threshold));
-    }
-    if stat.top_pad >= 0 {
-        hsz += 5 + sint_words(i64::from(stat.top_pad));
-    }
-    hsz
-}
-
-fn bld_sys_alloc_options<H: HeapAlloc + ?Sized>(
-    builder: &mut TermBuilder<'_, H>,
-    stat: &arinsal_alloc::SysAllocStat,
-) -> Term {
-    let mut list = Term::NIL;
-    if stat.top_pad >= 0 {
-        let tp = builder.int_from_i64(i64::from(stat.top_pad));
-        list = bld_kv_cons(builder, crate::atom_cache::put("tp"), tp, list);
-    }
-    if stat.trim_threshold >= 0 {
-        let tt = builder.int_from_i64(i64::from(stat.trim_threshold));
-        list = bld_kv_cons(builder, crate::atom_cache::put("tt"), tt, list);
-    }
-    list = bld_kv_cons(
-        builder,
-        crate::atom_cache::put("m"),
-        crate::atom_cache::put("libc"),
-        list,
-    );
-    bld_kv_cons(
-        builder,
-        crate::atom_cache::put("e"),
-        Term::atom(arinsal_term::atoms::TRUE),
-        list,
-    )
-}
-
-// Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_au_info_options), OTP-29.1.1.
-fn bld_alloc_util_options<H: HeapAlloc + ?Sized>(
-    builder: &mut TermBuilder<'_, H>,
-    ycs: i64,
-    mmc: u64,
-    sac: bool,
-) -> Term {
-    let mut list = Term::NIL;
-    list = bld_kv_cons(builder, crate::atom_cache::put("sac"), bool_atom(sac), list);
-    let ycs_term = builder.int_from_i64(ycs);
-    list = bld_kv_cons(builder, crate::atom_cache::put("ycs"), ycs_term, list);
-    let mmc_term = builder.int_from_u64(mmc);
-    bld_kv_cons(builder, crate::atom_cache::put("mmc"), mmc_term, list)
-}
-
-// Port of erts/emulator/sys/common/erl_mmap.c (erts_mmap_info_options), OTP-29.1.1.
-fn mmap_options_size(options: &arinsal_alloc::mmap::ErtsMmapInfoOptions) -> usize {
-    let mut hsz = 5 + uint_words(options.scs as u64);
-    if options.supercarrier {
-        hsz += 15 + uint_words(options.scrfsd as u64);
-    }
-    hsz
-}
-
-fn bld_mmap_options<H: HeapAlloc + ?Sized>(
-    builder: &mut TermBuilder<'_, H>,
-    options: &arinsal_alloc::mmap::ErtsMmapInfoOptions,
-) -> Term {
-    let mut list = Term::NIL;
-    if options.supercarrier {
-        let scrfsd = builder.int_from_u64(options.scrfsd as u64);
-        list = bld_kv_cons(builder, crate::atom_cache::put("scrfsd"), scrfsd, list);
-        list = bld_kv_cons(
-            builder,
-            crate::atom_cache::put("scrpm"),
-            bool_atom(options.scrpm),
-            list,
-        );
-        list = bld_kv_cons(
-            builder,
-            crate::atom_cache::put("sco"),
-            bool_atom(options.sco),
-            list,
-        );
-    }
-    let scs = builder.int_from_u64(options.scs as u64);
-    bld_kv_cons(builder, crate::atom_cache::put("scs"), scs, list)
-}
-
-// Port of erts/emulator/beam/erl_alloc_util.c (info_options), OTP-29.1.1.
-fn allocator_options_size(opts: &arinsal_alloc::alloc_util::AlcuInfoOptions) -> usize {
-    // e, t, atags, ramv, cp and as, then the 15 integer options and goodfit's mbsd.
-    let mut hsz = 21 * 5;
-    for value in [
-        opts.sbct,
-        opts.asbcst,
-        opts.rsbcst,
-        opts.rsbcmt,
-        opts.rmbcmt,
-        opts.mmbcs,
-        opts.mmmbc,
-        opts.mmsbc,
-        opts.lmbcs,
-        opts.smbcs,
-        opts.mbcgs,
-        opts.acful,
-        opts.acul,
-        opts.acnl,
-        opts.acfml,
-    ] {
-        hsz += uint_words(value as u64);
-    }
-    if let Some(mbsd) = opts.mbsd {
-        hsz += 5 + uint_words(mbsd as u64);
-    }
-    hsz
-}
-
-// Port of erts/emulator/beam/erl_alloc_util.c (info_options), OTP-29.1.1.
-fn bld_allocator_options<H: HeapAlloc + ?Sized>(
-    builder: &mut TermBuilder<'_, H>,
-    opts: &arinsal_alloc::alloc_util::AlcuInfoOptions,
-) -> Term {
-    // The strategy's `allctr->info_options` comes last.
-    let mut list = Term::NIL;
-    list = bld_kv_cons(
-        builder,
-        crate::atom_cache::put("as"),
-        crate::atom_cache::put(opts.strategy.as_name()),
-        list,
-    );
-    if let Some(mbsd) = opts.mbsd {
-        let v = builder.int_from_u64(mbsd as u64);
-        list = bld_kv_cons(builder, crate::atom_cache::put("mbsd"), v, list);
-    }
-    let mut cp_buf = [0u8; 4];
-    let cp_term = opts.cp.map_or_else(
-        || Term::atom(arinsal_term::atoms::UNDEFINED),
-        |cp| crate::atom_cache::put(cp.encode_utf8(&mut cp_buf)),
-    );
-    list = bld_kv_cons(builder, crate::atom_cache::put("cp"), cp_term, list);
-    for (key, value) in [
-        ("acfml", opts.acfml),
-        ("acnl", opts.acnl),
-        ("acul", opts.acul),
-        ("acful", opts.acful),
-        ("mbcgs", opts.mbcgs),
-        ("smbcs", opts.smbcs),
-        ("lmbcs", opts.lmbcs),
-        ("mmsbc", opts.mmsbc),
-        ("mmmbc", opts.mmmbc),
-        ("mmbcs", opts.mmbcs),
-        ("rmbcmt", opts.rmbcmt),
-        ("rsbcmt", opts.rsbcmt),
-        ("rsbcst", opts.rsbcst),
-        ("asbcst", opts.asbcst),
-        ("sbct", opts.sbct),
-    ] {
-        let v = builder.int_from_u64(value as u64);
-        list = bld_kv_cons(builder, crate::atom_cache::put(key), v, list);
-    }
-    for (key, value) in [("ramv", opts.ramv), ("atags", opts.atags), ("t", opts.t)] {
-        list = bld_kv_cons(builder, crate::atom_cache::put(key), bool_atom(value), list);
-    }
-    bld_kv_cons(
-        builder,
-        crate::atom_cache::put("e"),
-        Term::atom(arinsal_term::atoms::TRUE),
-        list,
-    )
 }
 
 /// First two elements of `erts_allocator_options`: `{glibc, [major, minor]}` when the C
@@ -2083,7 +1896,6 @@ pub(crate) fn statistics(
             // Port of erts/emulator/beam/erl_bif_info.c:4230, OTP-29.1.1.
             pair(p, total, 0)
         }
-        "io" => io_counters(p),
         "run_queue" => non_neg(p, crate::erts_run_queues_len(false, false).iter().sum()),
         "total_run_queue_lengths" | "total_run_queue_lengths_all" => {
             let all = name == "total_run_queue_lengths_all";
@@ -2867,13 +2679,6 @@ fn microstate(p: &mut crate::CP<'_>, esdp: Option<&crate::process::ErtsScheduler
         );
     }
     Term::atom(arinsal_term::atoms::UNDEFINED)
-}
-
-fn io_counters(p: &mut crate::CP<'_>) -> Term {
-    // Port byte totals stay zero until port read/write paths publish counters.
-    let input = tagged(p, "input", 0);
-    let output = tagged(p, "output", 0);
-    tuple(p, &[input, output])
 }
 
 fn small(value: i64) -> Term {

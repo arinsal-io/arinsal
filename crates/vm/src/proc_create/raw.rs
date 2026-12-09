@@ -1181,9 +1181,9 @@ fn unblock_release_literal_area(block_rla_ref: u32) {
     }
 }
 
-/// The links and monitors of `process`, for a caller that blocks thread progress. An exiting
-/// process past `FREE` keeps them in its exit state, where the walk in progress has already
-/// destroyed some.
+/// The links and monitors of `process`, for a caller that blocks thread progress. A `FREE`
+/// process keeps them in its exit state (`p->u.terminate`), where the walk in progress has
+/// already destroyed some.
 // Port of erts/emulator/beam/erl_process.c (erts_debug_proc_monitor_link_foreach), OTP-29.1.1.
 pub(crate) fn erts_debug_proc_monitor_link_foreach(
     process: &Process,
@@ -1198,13 +1198,9 @@ pub(crate) fn erts_debug_proc_monitor_link_foreach(
         process.lt_monitors().iter().for_each(&mut monitor_func);
         return;
     }
-    // A finished exit, inactive but still queued, has nothing left, and its `p->u.terminate`
-    // holds `block_rla_ref` instead of the exit state.
-    if state & (psflg::ACTIVE | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) == 0 {
-        return;
-    }
-    // SAFETY: an active FREE process has yielded its exit, whose state is in `p->u.terminate`;
-    // no scheduler runs it while thread progress is blocked, so this is the only reference.
+    // SAFETY: as in erts, a `FREE` process reached by this walk has yielded its exit, whose
+    // state is in `p->u.terminate`; no scheduler runs it while thread progress is blocked, so
+    // this is the only reference.
     let ce_state = unsafe { &mut *process.termination_data().cast::<ExitCont>() };
     match &mut ce_state.yield_state {
         ExitYieldState::LinkTree(ys) if ce_state.phase == ExitPhase::Links => {

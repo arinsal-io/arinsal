@@ -35,6 +35,16 @@ impl MonLnkDistRoots {
         // SAFETY: the caller holds this connection's mutex and the roots are still live.
         f(unsafe { &mut *self.0.get() })
     }
+
+    /// The roots read without `mtx`, as dist.c print_monitor_info / print_link_info read
+    /// `dep->mld->monitors`, `orig_name_monitors` and `links`.
+    // Port of erts/emulator/beam/dist.c (print_monitor_info, print_link_info), OTP-29.1.1.
+    pub(super) fn unlocked(&self) -> &super::MonLnkDistRoots {
+        // SAFETY: every writer of the roots is a managed thread holding `mtx` or the cleanup
+        // owner (a managed thread too); the callers, the crash dump and `system_info(dist)`,
+        // have blocked every other managed thread.
+        unsafe { &*self.0.get() }
+    }
 }
 
 pub(super) fn with_dead_roots<R>(

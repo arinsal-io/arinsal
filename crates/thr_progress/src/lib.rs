@@ -493,6 +493,13 @@ impl AuxWorkLater {
         self.later_op.list_len()
     }
 
+    /// `erts_debug_later_op_foreach` for one scheduler: `func(later, data)` for every queued
+    /// later op whose function is `callback`. Thread progress must be blocked.
+    // Port of erts/emulator/beam/erl_process.c (erts_debug_later_op_foreach), OTP-29.1.1.
+    pub fn debug_later_op_foreach(&self, callback: fn(*mut ()), func: impl FnMut(u64, *mut ())) {
+        self.later_op.list.debug_foreach(callback, func);
+    }
+
     /// The cached progress epoch from the current auxiliary-work pass.
     pub fn current_thr_prgr(&self) -> u64 {
         self.current_thr_prgr

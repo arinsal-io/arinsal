@@ -215,9 +215,14 @@ impl DbTable {
         }
     }
 
-    /// Count external pid, port, and reference terms retained by this table's objects.
+    /// Count the external pid, port, and reference terms (`counts`) and the dist entry magic
+    /// references (`dists`, by entry address) retained by this table's objects.
     // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_offheap), OTP-29.1.1.
-    pub fn count_external_identities(&self, counts: &mut HashMap<(Atom, u32), usize>) {
+    pub(crate) fn count_external_identities(
+        &self,
+        counts: &mut HashMap<(Atom, u32), usize>,
+        dists: &mut HashMap<usize, usize>,
+    ) {
         let table = self.read();
         let keypos = table.keypos();
         let offset = if self.is_tree_table() || self.is_catree_table() {
@@ -227,7 +232,7 @@ impl DbTable {
         };
         (self.common().meth.db_foreach_offheap)(&table, &mut |object| {
             let _ = object.with_term_for_filter(keypos, offset, |term, _| {
-                count_external_identities(term, counts);
+                count_external_identities(term, counts, dists);
                 Ok(())
             });
         });
@@ -245,4 +250,12 @@ pub(crate) fn erts_db_foreach_table(mut f: impl FnMut(&DbTable)) {
     for tables in crate::erl_process::raw::erts_sched_ets_tables() {
         tables.foreach_table(&mut f);
     }
+}
+
+/// `func(off_heap)` for the off-heap list of every term a table keeps alive only through a
+/// pending thread-progress operation. The caller blocks thread progress.
+// Port of erts/emulator/beam/erl_db.c (erts_db_foreach_thr_prgr_offheap), OTP-29.1.1.
+// `erts_db_foreach_thr_prgr_offheap_hash` and `..._tree` have empty bodies there.
+pub(crate) fn erts_db_foreach_thr_prgr_offheap(func: impl FnMut(usize)) {
+    super::catree::erts_db_foreach_thr_prgr_offheap_catree(func);
 }

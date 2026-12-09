@@ -164,8 +164,16 @@ pub(crate) struct SysDriverOpts {
     pub(crate) wd: Option<Vec<u8>>,
     /// `ERTS_SPAWN_DRIVER` / `ERTS_SPAWN_EXECUTABLE` / `ERTS_SPAWN_ANY`.
     pub(crate) spawn_type: u32,
+    /// `{parallelism, Bool}`, default `erts_port_parallelism`.
+    pub(crate) parallelism: bool,
+    /// `{busy_limits_port, ...}`: the output queue limits of the sys drivers.
     pub(crate) high_watermark: usize,
     pub(crate) low_watermark: usize,
+    /// `{busy_limits_msgq, ...}`, applied by `erts_open_driver` when `msgq_watermarks_set`.
+    pub(crate) high_msgq_watermark: usize,
+    pub(crate) low_msgq_watermark: usize,
+    pub(crate) port_watermarks_set: bool,
+    pub(crate) msgq_watermarks_set: bool,
 }
 
 /// `(SysDriverOpts *) opts` of a `start` callback.

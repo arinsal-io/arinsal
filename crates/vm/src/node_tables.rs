@@ -237,6 +237,11 @@ impl DistEntryRef {
         self.0 as *mut DistEntry
     }
 
+    /// The address of the entry, which the reference table walk matches entries by.
+    pub(crate) fn addr(&self) -> usize {
+        self.0
+    }
+
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
@@ -578,26 +583,23 @@ pub(crate) fn erts_schedule_delete_dist_entry(dep: *mut DistEntry) {
 
 /// Start `node_tab_delete_delay` after thread progress has completed.
 // Port of erts/emulator/beam/erl_node_tables.c:459 (start_timer_delete_dist_entry), OTP-29.1.1.
-fn start_timer_delete_dist_entry(vdep: *mut ()) {
+pub(crate) fn start_timer_delete_dist_entry(vdep: *mut ()) {
     let delay = arinsal_term::node_tab_delete_delay();
     if delay == 0 {
-        prepare_try_delete_dist_entry(vdep.cast());
+        prepare_try_delete_dist_entry(vdep.expose_provenance());
     } else if delay > 0 {
         crate::erl_process::timer::erts_start_timer_callback(
             delay as u64,
-            prepare_try_delete_dist_entry_callback,
-            vdep as usize,
+            prepare_try_delete_dist_entry,
+            vdep.expose_provenance(),
         );
     }
 }
 
-fn prepare_try_delete_dist_entry_callback(dep: usize) {
-    prepare_try_delete_dist_entry(dep as *mut DistEntry);
-}
-
 /// Fast-path refc recheck without `erts_dist_table_rwmtx` before attempting deletion.
 // Port of erts/emulator/beam/erl_node_tables.c:473 (prepare_try_delete_dist_entry), OTP-29.1.1.
-fn prepare_try_delete_dist_entry(dep: *mut DistEntry) {
+pub(crate) fn prepare_try_delete_dist_entry(vdep: usize) {
+    let dep = std::ptr::with_exposed_provenance_mut::<DistEntry>(vdep);
     let refc = raw::with_dist_entry(dep, raw::de_refc_read);
     if refc == 0 {
         try_delete_dist_entry(dep);
@@ -1190,7 +1192,7 @@ mod tests {
     fn prepare_try_delete_on_scheduler(dep: *mut super::DistEntry) {
         let addr = dep.expose_provenance();
         run_on_normal_scheduler(move || {
-            prepare_try_delete_dist_entry(std::ptr::with_exposed_provenance_mut(addr));
+            prepare_try_delete_dist_entry(addr);
         });
     }
 
@@ -1371,6 +1373,34 @@ mod tests {
         prepare_try_delete_on_scheduler(raw_dep);
         wait_for_thread_progress();
         assert!(find_dist_entry(peer).is_none());
+    }
+
+    /// A dist entry waiting for its `node_tab_delete_delay` is a callback timer of
+    /// `prepare_try_delete_dist_entry`, which `setup_reference_table` finds through
+    /// `erts_debug_callback_timer_foreach`.
+    #[test]
+    fn delayed_delete_dist_entry_is_found_by_the_callback_timer_walk() {
+        setup(60_000);
+        let peer = atom("timer_walk_peer@host");
+        let dep = super::find_or_insert_dist_entry(peer);
+        let raw_dep = dep.address() as usize;
+        // refc reaches 0: a later op starts the timer once thread progress passed.
+        drop(dep);
+        wait_for_thread_progress();
+        let mut found = Vec::new();
+        let mut other = Vec::new();
+        crate::erl_process::erts_scheduler().with_thread_progress_blocked(|| {
+            crate::erl_process::timer::erts_debug_callback_timer_foreach(
+                prepare_try_delete_dist_entry,
+                |_timeout_pos, arg| found.push(arg),
+            );
+            crate::erl_process::timer::erts_debug_callback_timer_foreach(
+                arinsal_term::try_delete_node,
+                |_timeout_pos, arg| other.push(arg),
+            );
+        });
+        assert_eq!(found, [raw_dep]);
+        assert_eq!(other, Vec::<usize>::new());
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub(crate) fn info(to: &mut impl Write) {
     arinsal_term::erts_node_table_info(to);
     crate::node_tables::erts_dist_table_info(to);
     crate::natives::sys::erts_allocated_areas_print(to);
+    crate::natives::sys::alloc_info::erts_allocator_info(to);
 }
 
 /// `erts_memory(&to, to_arg, NULL, THE_NON_VALUE)`: the `=memory` section, every kind.

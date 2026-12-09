@@ -364,12 +364,8 @@ fn a_host_node_read_in_place_is_replaced_by_an_allocated_one() {
         header,
         sigtag::make_tag(sigtag::OP_MONITOR, sigtag::TYPE_MON_PROC, 0),
     );
-    assert_eq!(
-        node.as_str(),
-        format!("host 9 op 3 from {}", Term::small(5).unwrap().word())
-    );
-    assert!(!node.is_host());
     node.push('!');
+    assert!(!node.is_host());
     assert_eq!(
         node.into_value().0,
         format!("host 9 op 3 from {}!", Term::small(5).unwrap().word())

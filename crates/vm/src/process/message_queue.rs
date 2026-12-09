@@ -4,7 +4,7 @@ use super::*;
 
 mod raw;
 
-pub(crate) use self::raw::MESSAGE_TERM_OFFSET;
+pub(crate) use self::raw::{MESSAGE_TERM_OFFSET, msg_frag_nodes};
 
 /// The message queue (the inner queue of erts `ErtsSignalPrivQueues`) of a process: message
 /// nodes in arrival order, each owning its data when that is not on the process heap. A

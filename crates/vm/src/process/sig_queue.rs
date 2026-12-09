@@ -3,6 +3,7 @@
 use super::*;
 use arinsal_term::message::sigtag;
 
+pub(crate) mod debug;
 pub(crate) mod raw;
 
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c:52 (ERTS_SIG_REDS_CNT_FACTOR), OTP-29.1.1.
@@ -89,7 +90,7 @@ impl crate::CP<'_> {
     pub(super) fn convert_prepared_signal(
         &mut self,
         next: SaveField,
-        node: MessageNode,
+        mut node: MessageNode,
         priority: bool,
         traced: bool,
     ) -> (SaveField, i32) {

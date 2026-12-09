@@ -175,13 +175,17 @@ impl DistEntryHead {
         unsafe { &*std::ptr::from_ref(self).cast::<R>() }
     }
 
-    /// The fields under `dep->rwmtx` read without the lock while crash dumping, as dist.c
-    /// info_dist_entry reads `dep->mld`.
+    /// The fields under `dep->rwmtx` read without the lock, as dist.c info_dist_entry reads
+    /// `dep->mld`: while crash dumping, or under `system_info(dist)`'s thread progress block.
     // Port of erts/emulator/beam/dist.c (info_dist_entry), OTP-29.1.1.
-    pub fn rw_crash_dumping(&self) -> &DistEntryRw {
-        debug_assert!(arinsal_thr_progress::erl_init::erts_is_crash_dumping());
-        // SAFETY: the crash-dumping thread has blocked every other managed thread
-        // (erts_thr_progress_fatal_error_block), each writer of the cell among them.
+    pub fn rw_unlocked(&self) -> &DistEntryRw {
+        debug_assert!(
+            arinsal_thr_progress::erl_init::erts_is_crash_dumping()
+                || arinsal_thr_progress::erts_thr_progress_is_blocking()
+        );
+        // SAFETY: every writer of the cell is a managed thread holding `dep->rwmtx`; the
+        // crash dump (erts_thr_progress_fatal_error_block) or `system_info(dist)`
+        // (erts_thr_progress_block) has blocked every other managed thread.
         unsafe { &*self.rw.0.get() }
     }
 

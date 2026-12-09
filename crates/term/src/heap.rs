@@ -570,6 +570,50 @@ pub(crate) fn off_heap_node_kind(node: usize) -> OffHeapKind {
     }
 }
 
+/// An off-heap list node as `insert_offheap` sees it.
+// Port of erts/emulator/beam/erl_node_tables.c (insert_offheap: `thing_subtag` of each header),
+// OTP-29.1.1.
+pub enum OffHeapThing<'a> {
+    /// `BIN_REF_SUBTAG`: "No need to".
+    BinRef,
+    /// `REF_SUBTAG`: a magic reference and its magic binary.
+    Magic(&'a crate::MagicRef),
+    /// An external pid, port or reference: the node table entry it references.
+    External {
+        /// `u.ext->node->sysname`.
+        sysname: Atom,
+        /// `u.ext->node->creation`.
+        creation: u32,
+    },
+}
+
+/// Visit every node of the off-heap list that starts at `first`, as the walk of `insert_offheap`
+/// does. The caller blocks thread progress, so no collection moves or frees the list.
+// Port of erts/emulator/beam/erl_node_tables.c (insert_offheap), OTP-29.1.1.
+pub fn erts_debug_foreach_off_heap(first: usize, mut f: impl FnMut(OffHeapThing<'_>)) {
+    let mut node = first;
+    while node != 0 {
+        let word = load((node as *const u64).wrapping_add(1));
+        match off_heap_node_kind(node) {
+            OffHeapKind::Magic => {
+                // The list entry owns the counted reference the thing's pointer word names.
+                let owner = std::mem::ManuallyDrop::new(crate::MagicBin::thing_owner(word, false));
+                f(OffHeapThing::Magic(&owner));
+            }
+            OffHeapKind::Node => {
+                // The list entry owns the node reference.
+                let referenced = std::mem::ManuallyDrop::new(Node::from_raw(word));
+                f(OffHeapThing::External {
+                    sysname: referenced.sysname(),
+                    creation: referenced.creation(),
+                });
+            }
+            OffHeapKind::BinRef => f(OffHeapThing::BinRef),
+        }
+        node = load((node as *const u64).wrapping_add(2)) as usize;
+    }
+}
+
 /// Whether an off-heap list node is a `BinRef`.
 #[inline]
 pub(crate) fn off_heap_node_is_bin_ref(node: usize) -> bool {
@@ -3038,6 +3082,14 @@ impl ProcessHeap {
             .mbuf
             .iter()
             .map(|bp| (bp.mem() as usize, bp.used_size()))
+    }
+
+    /// `p->off_heap.first`, then `bp->off_heap.first` of each fragment of `p->mbuf`: the lists
+    /// `insert_process` hands to `insert_offheap` as `HEAP_REF`.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_process), OTP-29.1.1.
+    pub fn debug_off_heap_lists(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.abi.off_heap.first)
+            .chain(self.abi.mbuf.iter().map(|bp| bp.off_heap_first()))
     }
 
     /// Every area of young objects outside the young heap block, as `(start address, used

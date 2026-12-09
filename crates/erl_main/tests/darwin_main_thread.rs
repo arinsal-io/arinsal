@@ -76,3 +76,34 @@ fn stolen_main_thread_matches_otp() {
     assert_eq!(actual.stdout, expected.stdout);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// With over 1024 descriptors inherited, the main-thread pipe lies past `FD_SETSIZE`: Darwin's
+/// `FD_SET` leaves it out and select fails, so the emulator parks its main thread without the
+/// pipe and boots as erl does (driver_SUITE:lots_of_used_fds_on_boot).
+#[test]
+fn boot_with_over_1024_open_files_matches_otp() {
+    let mut files = Vec::new();
+    for _ in 0..1200 {
+        let Ok(file) = std::fs::File::open("/dev/null") else {
+            eprintln!("descriptor limit below 1200; skipping");
+            return;
+        };
+        // Inherited by the emulators, as the open files of a wrapper that execs them.
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).unwrap();
+        files.push(file);
+    }
+    let run = |program: &std::ffi::OsStr| {
+        arinsal_difftest::child::timeout()
+            .arg("60")
+            .arg(program)
+            .args(["-noshell", "-eval", "io:format(\"booted~n\"), halt()."])
+            .output()
+            .expect("run emulator")
+    };
+    let expected = run("erl".as_ref());
+    assert!(expected.status.success(), "erl: {expected:?}");
+    let actual = run(env!("CARGO_BIN_EXE_arinsal").as_ref());
+    assert_eq!(actual.status.code(), expected.status.code(), "{actual:?}");
+    assert_eq!(actual.stdout, expected.stdout);
+    drop(files);
+}

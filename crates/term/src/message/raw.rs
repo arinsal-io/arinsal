@@ -473,6 +473,9 @@ impl ErtsMessageRef {
     pub const HFRAG_OFFSET: usize = std::mem::offset_of!(ErtsMessage, hfrag);
 }
 
+// erl_alloc.c erts_alloc_init: fix_type_sizes[MSG_REF] = sizeof(ErtsMessageRef).
+const _: () = assert!(ErtsMessageRef::HFRAG_OFFSET == arinsal_alloc::typed::MSG_REF_SIZE);
+
 /// An `ErtsMessage **`: a queue head or the `next` word of a node, the slot that links to a
 /// signal. Only this module builds one, from a live node (`next_field`, `specific`) or from a
 /// queue head it is handed by reference, so `load_next`/`store_next` stay safe under the
@@ -750,7 +753,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         crate::raw::node_set_from(node, from);
         std::mem::forget(fragment);
         Self {
-            node: std::cell::Cell::new(node),
+            node,
             _value: std::marker::PhantomData,
         }
     }
@@ -1331,12 +1334,12 @@ impl<T: SignalHost> OwnedSignal<T> {
         let header_offset = super::ErtsMessageRef::HFRAG_OFFSET;
         let memory = arinsal_alloc::typed::erts_realloc(
             super::ErtsAlcType::MSG,
-            self.node.get().cast(),
+            self.node.cast(),
             old_layout.size(),
             layout.size(),
         )
         .expect("message resize");
-        self.node.set(memory.cast());
+        self.node = memory.cast();
         let new_header = memory
             .as_ptr()
             .wrapping_add(header_offset)
@@ -1420,7 +1423,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         let node = Self::alloc_node(message_node_layout(words), false);
         crate::raw::node_write_prefix(node, tag, words);
         let mut node = Self {
-            node: std::cell::Cell::new(node),
+            node,
             _value: std::marker::PhantomData,
         };
         let mut fragment = node
@@ -1606,5 +1609,112 @@ impl<T: SignalHost> PendingSignal<T> {
 impl<T: SignalHost> Drop for PendingSignal<T> {
     fn drop(&mut self) {
         drop(self.take());
+    }
+}
+
+/// A reference a queued message or signal holds, as `erts_proc_sig_debug_foreach_sig` hands
+/// them to its callbacks.
+pub enum DebugSigRef {
+    /// `oh_func(&hfrag->off_heap)`: the `off_heap.first` of one heap fragment.
+    OffHeap(usize),
+    /// `ext_func(edep)`: the address of `edep->dep`.
+    DistEntry(usize),
+}
+
+/// `oh_func` of each fragment of the chain from `header` (`debug_foreach_sig_heap_frags`).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (debug_foreach_sig_heap_frags), OTP-29.1.1.
+fn debug_foreach_heap_frags(mut header: *mut HeapFragment, f: &mut impl FnMut(DebugSigRef)) {
+    while !header.is_null() {
+        f(DebugSigRef::OffHeap(
+            crate::raw::message_fragment_off_heap_first(header),
+        ));
+        header = crate::raw::message_fragment_next(header);
+    }
+}
+
+/// `ext_func(edep)` of the descriptor in the fragment at `header` (`erts_get_dist_ext`).
+fn debug_dist_entry_of(header: NonNull<HeapFragment>, f: &mut impl FnMut(DebugSigRef)) {
+    if let Some(dep) = crate::raw::dist_ext::get_dist_ext(header).dep() {
+        f(DebugSigRef::DistEntry(std::ptr::from_ref(dep) as usize));
+    }
+}
+
+impl<T: SignalHost> OwnedSignal<T> {
+    /// The references of a queued message: its attached fragments, and the dist entry of an
+    /// undecoded distribution message. The caller blocks thread progress.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_message), OTP-29.1.1.
+    pub fn debug_foreach_message_ref(node: NonNull<SignalNode<T>>, mut f: impl FnMut(DebugSigRef)) {
+        let words = Self::message_words_of(node);
+        let Some(data) = &words.data else { return };
+        let header = if data.is_combined() {
+            Some(super::erts_msg_hfrag(node))
+        } else {
+            data.header()
+        };
+        if !data.is_combined()
+            && words.is_external()
+            && let Some(header) = header
+        {
+            debug_dist_entry_of(header, &mut f);
+        }
+        debug_foreach_heap_frags(header.map_or(std::ptr::null_mut(), NonNull::as_ptr), &mut f);
+    }
+
+    /// The `ERTS_SIG_Q_TYPE_GEN_EXIT` case of `erts_proc_sig_debug_foreach_sig`: the fragments
+    /// of an internal exit signal, the first fragment and the dist entry of an undecoded one.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig,
+    // get_external_non_msg_signal), OTP-29.1.1.
+    pub fn debug_foreach_gen_exit_ref(
+        node: NonNull<SignalNode<T>>,
+        mut f: impl FnMut(DebugSigRef),
+    ) {
+        let tag = Self::tag_of(node);
+        let header = super::erts_msg_hfrag(node);
+        if !gen_exit_is_external(header) {
+            debug_foreach_heap_frags(header.as_ptr(), &mut f);
+            return;
+        }
+        f(DebugSigRef::OffHeap(
+            crate::raw::message_fragment_off_heap_first(header.as_ptr()),
+        ));
+        let ext = match NonNull::new(crate::raw::message_fragment_next(header.as_ptr())) {
+            None => crate::raw::dist_ext::get_dist_ext_at(header, ExitSignalData::words(tag)),
+            Some(next) => crate::raw::dist_ext::get_dist_ext(next),
+        };
+        if let Some(dep) = ext.dep() {
+            f(DebugSigRef::DistEntry(std::ptr::from_ref(dep) as usize));
+        }
+    }
+
+    /// `debug_foreach_sig_heap_frags(&sig->hfrag)`: the inline fragment of a signal and its
+    /// chain.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig,
+    // ERTS_SIG_Q_OP_ADJ_MSGQ and ERTS_SIG_Q_OP_PERSISTENT_MON_MSG), OTP-29.1.1.
+    pub fn debug_foreach_inline_hfrag_ref(
+        node: NonNull<SignalNode<T>>,
+        mut f: impl FnMut(DebugSigRef),
+    ) {
+        if Self::has_hfrag_of(node) {
+            debug_foreach_heap_frags(super::erts_msg_hfrag(node).as_ptr(), &mut f);
+        }
+    }
+
+    /// The fragments an alternative-action signal attaches: none on the heap, its inline
+    /// fragment chain for off-heap and distributed ones, the buffer its info tuple names for a
+    /// heap-fragment one.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig,
+    // get_altact_msg_data), OTP-29.1.1.
+    pub fn debug_foreach_altact_ref(node: NonNull<SignalNode<T>>, mut f: impl FnMut(DebugSigRef)) {
+        let tag = Self::tag_of(node);
+        match super::sigtag::ty(tag) {
+            super::sigtag::TYPE_HEAP => {}
+            super::sigtag::TYPE_HEAP_FRAG => {
+                // The fragment stays owned by the signal; only its address is read.
+                let fragment =
+                    std::mem::ManuallyDrop::new(altact_heap_frag(crate::raw::node_from(node)));
+                debug_foreach_heap_frags(fragment.header.as_ptr(), &mut f);
+            }
+            _ => debug_foreach_heap_frags(super::erts_msg_hfrag(node).as_ptr(), &mut f),
+        }
     }
 }

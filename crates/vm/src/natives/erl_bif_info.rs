@@ -91,6 +91,16 @@ pub(crate) extern "C" fn statistics_1(c_p: *mut ProcessHeader, reg: *mut u64, _i
                 .copied()
                 .expect("gather_gc_info_result export initialized by erl_init");
             erts_bif_prep_trap_ret(p, export, &[reference])
+        } else if selector == Term::atom(atoms::IO) {
+            // Port of erl_bif_info.c:4297-4299 (statistics_1), OTP-29.1.1.
+            let reference = crate::port::io::erts_request_io_bytes(p, esdp);
+            let export = GATHER_IO_BYTES_TRAP
+                .get()
+                .copied()
+                .expect("gather_io_bytes export initialized by erl_init");
+            let schedulers = Term::small(esdp.scheduler_count() as i64)
+                .expect("erts_no_schedulers is a small integer");
+            erts_bif_prep_trap_ret(p, export, &[reference, schedulers])
         } else {
             crate::natives::sys::statistics(p, Some(esdp), selector)
         }
@@ -221,6 +231,11 @@ static GATHER_SYSTEM_CHECK_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_ter
     std::sync::OnceLock::new();
 static GATHER_GC_INFO_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
+/// `gather_io_bytes_trap`: `erts_internal:gather_io_bytes/2`, which collects the replies of
+/// `erts_request_io_bytes`.
+// Port of erts/emulator/beam/erl_bif_info.c:78 (gather_io_bytes_trap), OTP-29.1.1.
+static GATHER_IO_BYTES_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
 
 /// Initialize the exported continuations owned by `erts_bif_info_init`.
 // Port of erts/emulator/beam/erl_bif_info.c:6462-6465, OTP-29.1.1.
@@ -232,6 +247,8 @@ pub(crate) fn init_trap_exports() {
         "gather_gc_info_result",
         1,
     );
+    // Port of erl_bif_info.c:6458-6459 (erts_bif_info_init), OTP-29.1.1.
+    crate::bif_traps::init_export_ref(&GATHER_IO_BYTES_TRAP, "erts_internal", "gather_io_bytes", 2);
     crate::bif_traps::init_export_ref(
         &IS_PROCESS_ALIVE_TRAP,
         "erts_internal",

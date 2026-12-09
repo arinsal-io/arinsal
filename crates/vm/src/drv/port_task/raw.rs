@@ -853,15 +853,23 @@ pub(super) fn set_tmp_handle(task: TaskPtr, pthp: Option<&ErtsPortTaskHandle>) {
 /// `reset_executed_io_task_handle(prt, ptp)`.
 // Port of erts/emulator/beam/erl_port_task.c:589 (reset_executed_io_task_handle), OTP-29.1.1.
 pub(super) fn reset_executed_io_task_handle(port: &Port, task: TaskPtr) {
-    let pthp = task.handle.load(Ordering::Relaxed);
-    // SAFETY: the select state keeps the ErtsPortTaskHandle in place while the task is
-    // scheduled (`check_fd_cleanup` waits for `!is_iotask_active`), and only the owner of the
-    // task's state resets it.
-    if let Some(pthp) = unsafe { pthp.as_ref() } {
+    // erl_check_io.c erts_io_notify_port_task_executed: the handle of an I/O task is the
+    // `task` field of the `ErtsIoTask` of its direction (`ErtsContainerStruct(pthp, ErtsIoTask,
+    // task)`; `task` is at offset 0).
+    let itp = task
+        .handle
+        .load(Ordering::Relaxed)
+        .cast::<crate::drv::select::ErtsIoTask>();
+    // SAFETY: an I/O task's handle is `iniotask.task`/`outiotask.task` of the select state
+    // (`iready`/`oready`), which keeps its `ErtsIoTask` in place while the task is scheduled
+    // (`check_fd_cleanup` waits for `!is_iotask_active`); only the owner of the task's state
+    // resets it.
+    if let Some(itp) = unsafe { itp.as_ref() } {
+        let pthp = &itp.task;
         debug_assert!(pthp.handle2task() == Some(task));
         if task.is_scheduler_event() {
             if port.check_fd_cleanup_flag() {
-                crate::drv::select::io_task_executed(task.io_fd(), task.ty() as usize, pthp);
+                crate::drv::select::io_task_executed(task.ty() as usize, itp);
                 port.clear_check_fd_cleanup();
             } else {
                 // Scheduler pollset keeps the fd active; skip fd_mtx + check_io unless
@@ -869,7 +877,7 @@ pub(super) fn reset_executed_io_task_handle(port: &Port, task: TaskPtr) {
                 pthp.reset();
             }
         } else {
-            crate::drv::select::io_task_executed(task.io_fd(), task.ty() as usize, pthp);
+            crate::drv::select::io_task_executed(task.ty() as usize, itp);
         }
     }
 }

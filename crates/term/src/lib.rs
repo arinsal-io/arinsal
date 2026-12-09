@@ -108,13 +108,13 @@ pub use heap::{
     ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap, ErtsFrameLayout, ErtsPTabAlive, ErtsSignalPrivQueues,
     FrameLayout, HAllocReservation, HeapAlloc, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder,
     HeapFactoryMark, HeapFragsFactory, HeapReservation, HeapReservationState, IovecSegment,
-    LiteralArea, LiteralFragments, MfaLocation, NativeAbi, NifCallSaved, ProcessHeap, S_REDZONE,
-    S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder,
-    Tuple3Chain, TupleBuilder, VecHeap, erts_cp_size, erts_extracted_bitstring_size,
-    erts_frame_layout, flat_key_cmp, heap_bits_size, make_tuple, map1_at, map2_at, map3_at,
-    move_literal_entries, native_record_literal_words, neg_bignum_prefix_at, pflags,
-    pos_bignum_prefix_at, psflg, pxsflg, s_redzone, s_reserved, set_erts_frame_layout, tuple_in,
-    tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
+    LiteralArea, LiteralFragments, MfaLocation, NativeAbi, NifCallSaved, OffHeapThing, ProcessHeap,
+    S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory, TemporaryTermBuffer,
+    TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, erts_cp_size, erts_debug_foreach_off_heap,
+    erts_extracted_bitstring_size, erts_frame_layout, flat_key_cmp, heap_bits_size, make_tuple,
+    map1_at, map2_at, map3_at, move_literal_entries, native_record_literal_words,
+    neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, psflg, pxsflg, s_redzone, s_reserved,
+    set_erts_frame_layout, tuple_in, tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
 };
 pub use identity::Identity;
 pub use index_table::{
@@ -130,10 +130,12 @@ pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 pub use node_table::{
     ConnState, DistEntryHead, DistEntryRw, ERL_NODE_SYSNAME_OFFSET, ERST_INTERNAL_CHANNEL_NO,
     ERTS_ATOM_CACHE_SIZE, ErlNode, ErtsAtomCache, ErtsDistCache, Node, erts_this_node_addr,
-    find_node_refc, node_table_entries, node_table_len, set_this_node, this_node,
-    this_node_dist_entry_addr,
+    find_node_refc, node_entry_identity, node_table_dist_entries, node_table_entries,
+    node_table_len, set_this_node, this_node, this_node_dist_entry_addr,
 };
-pub use node_table::{erts_node_table_info, node_tab_delete_delay, set_node_tab_delete_delay};
+pub use node_table::{
+    erts_node_table_info, node_tab_delete_delay, set_node_tab_delete_delay, try_delete_node,
+};
 pub use ops::{
     cmp, cmp_compound, cmp_exact, exact_eq, exact_eq_after_word_mismatch, flat_size,
     integer_magnitude_cmp, loose_eq, size_object, size_object_litopt, small_add, small_mul,

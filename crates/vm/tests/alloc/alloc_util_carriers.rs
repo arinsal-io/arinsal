@@ -697,7 +697,8 @@ fn blockscan_carrier_info_reports_mbc_sbc_free_hist_and_yielding_abort() {
             ..AllocUtilOptions::default()
         },
     );
-    let bin_ix = arinsal_alloc::typed::ALLOCATOR_NAMES
+    // The statistics slot is `alloc_no - ERTS_ALC_A_MIN`: `sys_alloc` is slot 0.
+    let bin_ix = 1 + arinsal_alloc::typed::ALLOCATOR_NAMES
         .iter()
         .position(|&name| name == "binary_alloc")
         .unwrap();

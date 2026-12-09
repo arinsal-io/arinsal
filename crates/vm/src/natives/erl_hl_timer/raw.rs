@@ -3,14 +3,18 @@
 use arinsal_term::{Term, atoms};
 
 // Port of erts/emulator/beam/erl_hl_timer.c (setup_bif_timer: TUPLE3(tmp_hp, ...)), OTP-29.1.1.
-pub(super) fn with_timeout_tuple(reference: Term, message: Term, f: impl FnOnce(Term)) {
+pub(crate) fn with_timeout_tuple<R>(
+    reference: Term,
+    message: Term,
+    f: impl FnOnce(Term) -> R,
+) -> R {
     let tmp_hp = [
         3 << 6, // make_arityval(3)
         Term::atom(atoms::TIMEOUT).word(),
         reference.word(),
         message.word(),
     ];
-    f(arinsal_term::raw::term_at(&tmp_hp, 0, 2));
+    f(arinsal_term::raw::term_at(&tmp_hp, 0, 2))
 }
 
 /// The symbol `arinsal_term` links for `erts_start_timer_callback` (`erts_schedule_delete_node`).

@@ -8,7 +8,6 @@
 //! nodes and of their inline fragments. All raw work on node memory is confined here.
 
 use std::alloc::Layout;
-use std::cell::Cell;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -17,8 +16,8 @@ mod raw;
 
 pub(crate) use raw::MessageHeapFactory;
 pub use raw::{
-    DistSpawnReplySigData, ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET, HeapFragmentTerm,
-    InqField, MessageHeapBuilder, PendingSignal, cleanup_inline_message_fragment,
+    DebugSigRef, DistSpawnReplySigData, ErtsMessageRef, ExitSignalData, HFRAG_MEM_OFFSET,
+    HeapFragmentTerm, InqField, MessageHeapBuilder, PendingSignal, cleanup_inline_message_fragment,
     clear_altact_seq_token, from_message_buffer, init_inline_message_fragment, into_message_buffer,
 };
 
@@ -584,6 +583,13 @@ impl InlineHeapOwners {
     }
 }
 
+impl InlineHeapOwners {
+    /// `oh.first` of the list.
+    pub fn first(&self) -> usize {
+        self.0.0.first
+    }
+}
+
 impl Default for InlineHeapOwners {
     fn default() -> Self {
         Self::new()
@@ -723,7 +729,7 @@ fn fragment_words_ptr(header: NonNull<HeapFragment>) -> *mut u64 {
 pub struct OwnedSignal<T: SignalHost> {
     /// A host-overlaid node is replaced by an allocated one when a reader needs the value in
     /// place.
-    node: Cell<NonNull<SignalNode<T>>>,
+    node: NonNull<SignalNode<T>>,
     _value: PhantomData<T>,
 }
 
@@ -762,7 +768,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         crate::raw::node_write_prefix(node, tag, words);
         crate::raw::node_write_value(node, value);
         Self {
-            node: Cell::new(node),
+            node,
             _value: PhantomData,
         }
     }
@@ -795,7 +801,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         crate::raw::node_write_prefix(node, words.term.word() as usize, frag_words);
         crate::raw::node_write_message_words(node, words);
         Self {
-            node: Cell::new(node),
+            node,
             _value: PhantomData,
         }
     }
@@ -809,7 +815,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         let node = Self::alloc_node(message_node_layout(words), false);
         crate::raw::node_write_prefix(node, tag, words);
         Self {
-            node: Cell::new(node),
+            node,
             _value: PhantomData,
         }
     }
@@ -865,7 +871,7 @@ impl<T: SignalHost> OwnedSignal<T> {
             },
         );
         Self {
-            node: Cell::new(block),
+            node: block,
             _value: PhantomData,
         }
     }
@@ -879,7 +885,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     /// [`OwnedSignal::is_message_of`] of this node.
     #[inline(always)]
     pub fn is_message(&self) -> bool {
-        Self::is_message_of(self.node.get())
+        Self::is_message_of(self.node)
     }
 
     /// Whether `node` is followed by an inline heap fragment: `data ==
@@ -900,14 +906,14 @@ impl<T: SignalHost> OwnedSignal<T> {
     #[inline(always)]
     pub fn message_words(&self) -> &MessageWords {
         debug_assert!(self.is_message());
-        crate::raw::node_message_words(self.node.get())
+        crate::raw::node_message_words(self.node)
     }
 
     /// [`OwnedSignal::message_words`], mutably.
     #[inline(always)]
     pub fn message_words_mut(&mut self) -> &mut MessageWords {
         debug_assert!(self.is_message());
-        crate::raw::node_message_words_mut(self.node.get())
+        crate::raw::node_message_words_mut(self.node)
     }
 
     /// [`OwnedSignal::message_words`] of a message node a queue holds.
@@ -1059,7 +1065,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     #[inline]
     pub fn convert_to_message(&mut self, words: MessageWords) {
         self.realise();
-        Self::convert_to_message_of(self.node.get(), words);
+        Self::convert_to_message_of(self.node, words);
     }
 
     /// Make a message node the local alternative-action signal of `tag` whose info tuple
@@ -1070,7 +1076,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     // OTP-29.1.1.
     pub fn convert_to_altact(&mut self, tag: usize, info: Term) {
         debug_assert!(self.is_message() && sigtag::is_local_altact(tag));
-        let node = self.node.get();
+        let node = self.node;
         let hfrag = Self::has_hfrag_of(node);
         debug_assert_eq!(hfrag, sigtag::ty(tag) == sigtag::TYPE_OFF_HEAP);
         debug_assert_eq!(
@@ -1094,7 +1100,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         debug_assert!(sigtag::is_signal(tag));
         crate::raw::node_header_write::<T>(header, sigtag::with_host(tag, true));
         Self {
-            node: Cell::new(header.cast()),
+            node: header.cast(),
             _value: PhantomData,
         }
     }
@@ -1105,7 +1111,7 @@ impl<T: SignalHost> OwnedSignal<T> {
 
     /// The tag word of the node (`ErtsSignalCommon.tag`).
     pub fn tag(&self) -> usize {
-        Self::tag_word(self.node.get())
+        Self::tag_word(self.node)
     }
 
     /// [`OwnedSignal::tag`] of a node a queue holds.
@@ -1117,20 +1123,20 @@ impl<T: SignalHost> OwnedSignal<T> {
 
     /// Read the node's header, including when it is the start of a host structure.
     pub fn raw_header(&self) -> NonNull<u8> {
-        self.node.get().cast()
+        self.node.cast()
     }
 
     /// Terminate a detached node's link before reusing it as a one-node message.
     #[inline]
     pub fn clear_next(&mut self) {
-        store(self.node.get().as_ptr().cast::<u64>(), 0);
+        store(self.node.as_ptr().cast::<u64>(), 0);
     }
 
     /// Set the tag word of a node not yet queued, keeping its inline-fragment bit: the kind of
     /// a message is known only after its node is allocated (`erts_send_message` makes it an
     /// `ERTS_SIG_Q_OP_ALTACT_MSG` signal once the alias and priority are known).
     pub fn set_tag(&mut self, tag: usize) {
-        Self::set_tag_of(self.node.get(), tag);
+        Self::set_tag_of(self.node, tag);
     }
 
     /// Set the tag without changing the inline-fragment bit.
@@ -1184,15 +1190,15 @@ impl<T: SignalHost> OwnedSignal<T> {
     }
 
     /// `ERL_MESSAGE_FROM` of the node (`m[2]`, word 4 of `ErtsMessageRef`).
-    pub fn from(&self) -> Term {
+    pub fn from(&mut self) -> Term {
         self.realise();
-        crate::raw::node_from(self.node.get())
+        crate::raw::node_from(self.node)
     }
 
     /// Set `ERL_MESSAGE_FROM` of the node.
     pub fn set_from(&mut self, from: Term) {
         self.realise();
-        crate::raw::node_set_from(self.node.get(), from);
+        crate::raw::node_set_from(self.node, from);
     }
 
     /// [`OwnedSignal::from`] of a node a queue holds.
@@ -1288,7 +1294,7 @@ impl<T: SignalHost> OwnedSignal<T> {
             .expect("the dist ext buffer");
         crate::raw::message_fragment_set_next(header, next.as_ptr());
         Self {
-            node: Cell::new(block),
+            node: block,
             _value: PhantomData,
         }
     }
@@ -1329,7 +1335,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         Self::write_dist_altact_words(block, &words[..extra_hsz]);
         crate::raw::dist_ext::place_dist_ext(header, edep);
         Self {
-            node: Cell::new(block),
+            node: block,
             _value: PhantomData,
         }
     }
@@ -1507,25 +1513,24 @@ impl<T: SignalHost> OwnedSignal<T> {
 
     /// Give a host-overlaid node the allocated storage of an ordinary one, for a reader that
     /// needs the value in place. The structure of the node now belongs to the value.
-    fn realise(&self) {
+    fn realise(&mut self) {
         if !self.is_host() {
             return;
         }
         let tag = sigtag::with_host(self.tag(), false);
-        let value = Self::take_host(self.node.get());
+        let value = Self::take_host(self.node);
         let block = Self::new(tag, value);
-        self.node.set(block.into_raw());
+        self.node = block.into_raw();
     }
 
     /// `data.heap_frag` (`ErtsMessage.data` in erl_message.h); `None` when combined.
     pub fn header(&self) -> Option<NonNull<HeapFragment>> {
-        if !Self::has_hfrag_of(self.node.get()) {
+        if !Self::has_hfrag_of(self.node) {
             return None;
         }
         // `ErtsMessage.hfrag`, inside the handle's allocation.
         NonNull::new(
             self.node
-                .get()
                 .as_ptr()
                 .cast::<u8>()
                 .wrapping_add(ErtsMessageRef::HFRAG_OFFSET)
@@ -1565,7 +1570,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     /// `node` is a live node of this type, not written while the returned words are in use.
     pub unsafe fn fragment_words_of<'a>(node: NonNull<SignalNode<T>>) -> Option<&'a [u64]> {
         let handle = std::mem::ManuallyDrop::new(Self {
-            node: Cell::new(node),
+            node,
             _value: PhantomData,
         });
         let header = handle.header()?;
@@ -1604,7 +1609,7 @@ impl<T: SignalHost> OwnedSignal<T> {
             sigtag::has_value(self.tag()),
             "a value-carrying signal node"
         );
-        let value = crate::raw::node_take_value(self.node.get());
+        let value = crate::raw::node_take_value(self.node);
         (value, self.release_node())
     }
 
@@ -1664,13 +1669,13 @@ impl<T: SignalHost> OwnedSignal<T> {
     /// The node (`ErtsMessage *`), still owned by this handle.
     #[inline(always)]
     pub fn as_ptr(&self) -> NonNull<SignalNode<T>> {
-        self.node.get()
+        self.node
     }
 
     /// Give up ownership to a queue.
     #[inline]
     pub fn into_raw(self) -> NonNull<SignalNode<T>> {
-        let node = self.node.get();
+        let node = self.node;
         std::mem::forget(self);
         node
     }
@@ -1683,7 +1688,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     #[inline]
     pub unsafe fn from_raw(node: NonNull<SignalNode<T>>) -> Self {
         Self {
-            node: Cell::new(node),
+            node,
             _value: PhantomData,
         }
     }
@@ -1693,12 +1698,11 @@ impl<T: SignalHost> std::ops::Deref for OwnedSignal<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.realise();
         assert!(
             sigtag::has_value(self.tag()),
             "a value-carrying signal node"
         );
-        crate::raw::node_value(self.node.get())
+        crate::raw::node_value(self.node)
     }
 }
 
@@ -1709,7 +1713,7 @@ impl<T: SignalHost> std::ops::DerefMut for OwnedSignal<T> {
             sigtag::has_value(self.tag()),
             "a value-carrying signal node"
         );
-        crate::raw::node_value_mut(self.node.get())
+        crate::raw::node_value_mut(self.node)
     }
 }
 
@@ -1717,11 +1721,11 @@ impl<T: SignalHost> Drop for OwnedSignal<T> {
     /// `erts_cleanup_messages` of one node: drop the signal and its fragment, then free it.
     fn drop(&mut self) {
         let header = self.header();
-        if sigtag::is_host(Self::tag_word(self.node.get())) {
-            drop(Self::take_host(self.node.get()));
+        if sigtag::is_host(Self::tag_word(self.node)) {
+            drop(Self::take_host(self.node));
             return;
         }
-        let node = self.node.get();
+        let node = self.node;
         let tag = Self::tag_word(node);
         if !sigtag::is_signal(tag) {
             erts_cleanup_message(node);
@@ -2110,6 +2114,12 @@ impl NodeFragment {
             memory: header.cast(),
             header,
         }
+    }
+
+    /// `hfrag->off_heap.first`.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_sequence), OTP-29.1.1.
+    pub fn off_heap_first(&self) -> usize {
+        crate::raw::message_fragment_off_heap_first(self.header.as_ptr())
     }
 
     /// The fragment to allocate message data in.

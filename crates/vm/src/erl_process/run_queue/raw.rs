@@ -616,7 +616,7 @@ pub(crate) struct ErtsRunQueueProcs {
     pub(crate) reductions: AtomicU64,
 }
 
-// SAFETY: `prio` is only accessed through methods taking `&RawRqGuard` (proving `rq->mtx` is held).
+// SAFETY: `prio` is only accessed through methods taking `&EthrMutexGuard` (proving `rq->mtx` is held).
 unsafe impl Send for ErtsRunQueueProcs {}
 // SAFETY: as above; all other fields are atomic.
 unsafe impl Sync for ErtsRunQueueProcs {}
@@ -629,7 +629,7 @@ pub(crate) struct FullRedsHistory {
     history: UnsafeCell<[i64; crate::balance::FULL_REDS_HISTORY_SIZE]>,
 }
 
-// SAFETY: accessed only while holding `rq->mtx` (`&RawRqGuard`).
+// SAFETY: accessed only while holding `rq->mtx` (`&EthrMutexGuard`).
 unsafe impl Send for FullRedsHistory {}
 // SAFETY: as above.
 unsafe impl Sync for FullRedsHistory {}
@@ -649,12 +649,18 @@ impl FullRedsHistory {
         }
     }
 
-    pub(crate) fn sample(&self, _guard: &RawRqGuard<'_>, index: usize) -> (i64, i64) {
+    pub(crate) fn sample(&self, _guard: &EthrMutexGuard<'_>, index: usize) -> (i64, i64) {
         // SAFETY: `_guard` holds `rq->mtx`.
         unsafe { (*self.sum.get(), (*self.history.get())[index]) }
     }
 
-    pub(crate) fn set_sample(&self, _guard: &RawRqGuard<'_>, index: usize, sum: i64, change: i64) {
+    pub(crate) fn set_sample(
+        &self,
+        _guard: &EthrMutexGuard<'_>,
+        index: usize,
+        sum: i64,
+        change: i64,
+    ) {
         // SAFETY: `_guard` holds `rq->mtx`.
         unsafe {
             *self.sum.get() = sum;
@@ -670,7 +676,7 @@ pub(crate) struct ErtsRunQueueMisc {
     list: UnsafeCell<MiscOpList>,
 }
 
-// SAFETY: accessed only while holding `rq->mtx` (`&RawRqGuard`).
+// SAFETY: accessed only while holding `rq->mtx` (`&EthrMutexGuard`).
 unsafe impl Send for ErtsRunQueueMisc {}
 // SAFETY: as above.
 unsafe impl Sync for ErtsRunQueueMisc {}
@@ -682,28 +688,32 @@ impl ErtsRunQueueMisc {
         }
     }
 
-    fn with_list<R>(&self, _guard: &RawRqGuard<'_>, f: impl FnOnce(&mut MiscOpList) -> R) -> R {
+    fn with_list<R>(&self, _guard: &EthrMutexGuard<'_>, f: impl FnOnce(&mut MiscOpList) -> R) -> R {
         // SAFETY: `_guard` holds `rq->mtx`, granting exclusive access to `rq->misc`.
         f(unsafe { &mut *self.list.get() })
     }
 
-    pub(crate) fn enqueue(&self, guard: &RawRqGuard<'_>, op: Box<MiscOp>) {
+    pub(crate) fn enqueue(&self, guard: &EthrMutexGuard<'_>, op: Box<MiscOp>) {
         self.with_list(guard, |list| list.push_back(op));
     }
 
-    pub(crate) fn is_empty(&self, guard: &RawRqGuard<'_>) -> bool {
+    pub(crate) fn is_empty(&self, guard: &EthrMutexGuard<'_>) -> bool {
         self.with_list(guard, |list| list.is_empty())
     }
 
-    pub(crate) fn detach_batch(&self, guard: &RawRqGuard<'_>, max: usize) -> Option<Box<MiscOp>> {
+    pub(crate) fn detach_batch(
+        &self,
+        guard: &EthrMutexGuard<'_>,
+        max: usize,
+    ) -> Option<Box<MiscOp>> {
         self.with_list(guard, |list| list.detach_batch(max))
     }
 
-    pub(crate) fn take_all(&self, guard: &RawRqGuard<'_>) -> Option<MiscOpList> {
+    pub(crate) fn take_all(&self, guard: &EthrMutexGuard<'_>) -> Option<MiscOpList> {
         self.with_list(guard, |list| list.take_all())
     }
 
-    pub(crate) fn append_list(&self, guard: &RawRqGuard<'_>, ops: MiscOpList) {
+    pub(crate) fn append_list(&self, guard: &EthrMutexGuard<'_>, ops: MiscOpList) {
         self.with_list(guard, |list| list.append_list(ops));
     }
 }
@@ -716,7 +726,7 @@ pub(crate) struct ErtsRunQueuePorts {
     list: UnsafeCell<PortList>,
 }
 
-// SAFETY: `list` is accessed only while holding `rq->mtx` (`&RawRqGuard`); `info` is atomic.
+// SAFETY: `list` is accessed only while holding `rq->mtx` (`&EthrMutexGuard`); `info` is atomic.
 unsafe impl Send for ErtsRunQueuePorts {}
 // SAFETY: as above.
 unsafe impl Sync for ErtsRunQueuePorts {}
@@ -729,12 +739,12 @@ impl ErtsRunQueuePorts {
         }
     }
 
-    pub(crate) fn enqueue(&self, _guard: &RawRqGuard<'_>, port: PortPtr) {
+    pub(crate) fn enqueue(&self, _guard: &EthrMutexGuard<'_>, port: PortPtr) {
         // SAFETY: `_guard` holds `rq->mtx` and the port's IN_RUNQ state was claimed.
         unsafe { (*self.list.get()).push_back(port) };
     }
 
-    pub(crate) fn pop(&self, _guard: &RawRqGuard<'_>) -> Option<PortPtr> {
+    pub(crate) fn pop(&self, _guard: &EthrMutexGuard<'_>) -> Option<PortPtr> {
         // SAFETY: `_guard` holds `rq->mtx`.
         unsafe { (*self.list.get()).pop_front() }
     }
@@ -859,7 +869,7 @@ impl ErtsRunQueueProcs {
     // Port of erts/emulator/beam/erl_process.c:3957 (enqueue_process) and :3940
     // (enqueue_process_internal), OTP-29.1.1.
     #[inline]
-    pub(crate) fn enqueue_process(&self, _guard: &RawRqGuard<'_>, prio: usize, p: ProcPtr) {
+    pub(crate) fn enqueue_process(&self, _guard: &EthrMutexGuard<'_>, prio: usize, p: ProcPtr) {
         let schedule_count = if prio == crate::balance::PRIORITY_LOW {
             crate::balance::RESCHEDULE_LOW
         } else {
@@ -877,7 +887,7 @@ impl ErtsRunQueueProcs {
     #[inline]
     pub(crate) fn dequeue_process(
         &self,
-        _guard: &RawRqGuard<'_>,
+        _guard: &EthrMutexGuard<'_>,
         queue: usize,
         state: &mut u32,
     ) -> Option<ProcPtr> {
@@ -894,7 +904,7 @@ impl ErtsRunQueueProcs {
     /// it still has to wait and is not alone. Returns whether it moved.
     // Port of erts/emulator/beam/erl_process.c:4041 (check_requeue_process), OTP-29.1.1.
     #[inline]
-    pub(crate) fn check_requeue_process(&self, _guard: &RawRqGuard<'_>, queue: usize) -> bool {
+    pub(crate) fn check_requeue_process(&self, _guard: &EthrMutexGuard<'_>, queue: usize) -> bool {
         // SAFETY: `_guard` holds `rq->mtx`.
         let rpq = unsafe { &mut (*self.prio.get())[queue] };
         let p = rpq.first.expect("occupied run queue");
@@ -919,7 +929,7 @@ impl ErtsRunQueueProcs {
     // Port of erts/emulator/beam/erl_process.c:4180 (immigrate), OTP-29.1.1.
     pub(crate) fn immigrate(
         &self,
-        _guard: &RawRqGuard<'_>,
+        _guard: &EthrMutexGuard<'_>,
         prio: usize,
         to: &ErtsRunQueue,
     ) -> Option<ProcPtr> {
@@ -943,7 +953,7 @@ impl ErtsRunQueueProcs {
     // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
     pub(crate) fn take_chain(
         &self,
-        _guard: &RawRqGuard<'_>,
+        _guard: &EthrMutexGuard<'_>,
         queue: usize,
         mut max: usize,
         to: &ErtsRunQueue,
@@ -980,7 +990,7 @@ impl ErtsRunQueueProcs {
 
     /// Splice a detached chain at the tail of its priority queue.
     // Port of erts/emulator/beam/erl_process.c (try_steal_task_from_victim), OTP-29.1.1.
-    pub(crate) fn append_chain(&self, _guard: &RawRqGuard<'_>, chain: ProcessChain) {
+    pub(crate) fn append_chain(&self, _guard: &EthrMutexGuard<'_>, chain: ProcessChain) {
         if chain.is_empty() {
             return;
         }
@@ -995,26 +1005,27 @@ impl ErtsRunQueueProcs {
     }
 }
 
-pub(crate) use arinsal_thr_progress::raw::{RawRqGuard, RawRqMutex};
+use arinsal_thr_progress::ethread::{EthrMutexGuard, erts_mtx_lock, erts_mtx_unlock};
+use std::pin::Pin;
 
 // Port of erts/emulator/beam/erl_process.c:534 (ERTS_ATOMIC_FOREACH_RUNQ_X), OTP-29.1.1.
 // The locks are taken, sampled and later released in run-queue index order.
-pub(crate) fn atomic_foreach_runq<'a, A, R>(
-    queues: impl Iterator<Item = &'a super::ErtsRunQueue> + Clone,
+pub(crate) fn atomic_foreach_runq<A, R>(
+    queues: impl Iterator<Item = &'static super::ErtsRunQueue> + Clone,
     mut acc: A,
     mut visit: impl FnMut(A, &super::ErtsRunQueue) -> A,
     finish: impl FnOnce(A) -> R,
 ) -> R {
-    struct Unlock<'a, I: Iterator<Item = &'a super::ErtsRunQueue>> {
+    struct Unlock<I: Iterator<Item = &'static super::ErtsRunQueue>> {
         remaining: I,
         locked: usize,
     }
 
-    impl<'a, I: Iterator<Item = &'a super::ErtsRunQueue>> Drop for Unlock<'a, I> {
+    impl<I: Iterator<Item = &'static super::ErtsRunQueue>> Drop for Unlock<I> {
         fn drop(&mut self) {
             for rq in self.remaining.by_ref().take(self.locked) {
                 // SAFETY: the loop below locked this run queue and forgot its guard.
-                unsafe { rq.mtx.unlock() };
+                unsafe { erts_mtx_unlock(Pin::static_ref(&rq.mtx)) };
             }
         }
     }
@@ -1024,7 +1035,7 @@ pub(crate) fn atomic_foreach_runq<'a, A, R>(
         locked: 0,
     };
     for rq in queues {
-        std::mem::forget(rq.mtx.lock());
+        erts_mtx_lock(Pin::static_ref(&rq.mtx));
         unlock.locked += 1;
         acc = visit(acc, rq);
     }

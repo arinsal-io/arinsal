@@ -400,6 +400,7 @@ mod tests {
         crate::module::init_module_table();
         crate::beam_jit_main::beamasm_init();
         crate::beam_catches::beam_catches_init();
+        crate::beam_ranges::erts_init_ranges();
         // erl_init.c (erts_init_trace -> init_tracer_nif): a commit clears the tracer cache.
         crate::trace::init_tracer_nif();
     }

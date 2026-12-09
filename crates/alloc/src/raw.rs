@@ -32,7 +32,11 @@ pub struct ErtsAllocatorInfo {
 }
 
 pub(crate) const ERTS_ALC_A_SYSTEM: usize = 1;
+/// `ERTS_ALC_A_MIN`: `sys_alloc`, the first allocator number.
+pub(crate) const ERTS_ALC_A_MIN: usize = ERTS_ALC_A_SYSTEM;
 pub(crate) const ERTS_ALC_A_MAX: usize = 12;
+/// `ERTS_ALC_A_COUNT`: the allocator numbers `ERTS_ALC_A_MIN..=ERTS_ALC_A_MAX`.
+pub(crate) const ERTS_ALC_A_COUNT: usize = ERTS_ALC_A_MAX + 1 - ERTS_ALC_A_MIN;
 
 // Bit 0 = enabled, bit 1 = alloc_util, bits 2..32 = thr_spec.
 static ERTS_ALLCTRS_INFO: [AtomicU32; ERTS_ALC_A_MAX + 1] =

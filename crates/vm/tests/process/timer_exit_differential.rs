@@ -4,7 +4,69 @@ use arinsal_etf::OwnedTerm;
 const SOURCE: &str = r#"
 -module(timer_exit_diff).
 -export([run/0, remote_cancel/0, exit_paused/0, dirty_suspend/0, paused_receive/0,
-         exit_paused_receive/0]).
+         exit_paused_receive/0, paused_resume/0, receive_after/0]).
+
+%% Process receive timers (set_proc_timer_common, erts_cancel_proc_timer): a timeout that
+%% fires, a message that cancels a wheel timer (1000 ms) and a high-level one (4000000000 ms),
+%% an exit that cancels the timer, `after 0`, and a ping-pong that sets and cancels a timer on
+%% every round.
+receive_after() ->
+    Parent = self(),
+    Long = 4000000000,
+    Mk = fun(Tmo, Mode) ->
+        spawn(fun() ->
+            R = receive go -> got after Tmo -> timeout end,
+            Parent ! {Mode, Tmo, R}
+        end)
+    end,
+    Fire = [Mk(30 + I, fire) || I <- lists:seq(1, 20)],
+    Wheel = [Mk(1000, wheel) || _ <- lists:seq(1, 20)],
+    High = [Mk(Long, high) || _ <- lists:seq(1, 20)],
+    Killed = [spawn(fun() -> receive never -> ok after Long -> ok end end)
+              || _ <- lists:seq(1, 20)],
+    Zero = receive never -> ok after 0 -> zero end,
+    self() ! queued,
+    Queued = receive queued -> queued after Long -> timeout end,
+    receive after 100 -> ok end,
+    [P ! go || P <- Wheel ++ High],
+    Monitors = [{erlang:monitor(process, P), P} || P <- Killed],
+    [exit(P, kill) || P <- Killed],
+    Downs = [receive {'DOWN', M, process, P, killed} -> killed after 5000 -> timeout end
+             || {M, P} <- Monitors],
+    Replies = lists:sort([receive {_, _, _} = Reply -> Reply after 5000 -> timeout end
+                          || _ <- Fire ++ Wheel ++ High]),
+    Counts = [{Mode, Tmo > 100, R, length([x || {M, _, Rv} <- Replies, M =:= Mode, Rv =:= R])}
+              || {Mode, Tmo, R} <- lists:usort(Replies)],
+    Ping = spawn(fun Loop() -> receive {ping, From, N} -> From ! {pong, N}, Loop()
+                               after Long -> ok end end),
+    Rounds = lists:foldl(fun(N, Acc) ->
+                             Ping ! {ping, self(), N},
+                             receive {pong, N} -> Acc + 1 after 5000 -> Acc end
+                         end, 0, lists:seq(1, 1000)),
+    {Zero, Queued, Downs, Counts, Rounds}.
+
+paused_resume() ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        A = receive a -> a after 3000 -> no_a end,
+        B = receive {timeout, _, b} -> b after 3000 -> no_b end,
+        Parent ! {self(), A, B}
+    end),
+    Short = erlang:send_after(200, Pid, a),
+    Start = erlang:start_timer(300, Pid, b),
+    Long = erlang:send_after(70000, Pid, c),
+    true = erlang:suspend_process(Pid),
+    true = erlang:suspend_process(Pid),
+    During = erlang:send_after(100, Pid, d),
+    Read = {erlang:read_timer(Short), erlang:cancel_timer(Start),
+            erlang:read_timer(Long), erlang:read_timer(During)},
+    receive after 500 -> ok end,
+    {message_queue_len, Held} = process_info(Pid, message_queue_len),
+    true = erlang:resume_process(Pid),
+    receive after 500 -> ok end,
+    {message_queue_len, StillHeld} = process_info(Pid, message_queue_len),
+    true = erlang:resume_process(Pid),
+    receive {Pid, A, B} -> {Read, Held, StillHeld, A, B} after 5000 -> timeout end.
 
 run() ->
     Pid = spawn(fun() -> receive stop -> ok end end),
@@ -196,6 +258,40 @@ fn dirty_suspend_queues_bif_timer_cancellation() {
     similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
 }
 
+// erl_hl_timer.c (erts_pause_bif_timers, erts_resume_paused_bif_timers, setup_bif_timer on a
+// paused receiver): the timers are held until the last resume and then fire.
+#[test]
+fn suspended_receiver_bif_timers_fire_after_the_last_resume() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping paused BIF timer resume differential");
+        return;
+    };
+    let beam = reference
+        .compile_named("timer_exit_diff", SOURCE, &[])
+        .expect("compile paused BIF timer resume differential");
+    reference
+        .load("timer_exit_diff", &beam)
+        .expect("load paused BIF timer resume differential");
+    let expected = reference.call("timer_exit_diff", "paused_resume", &[]);
+
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load paused BIF timer resume differential");
+    let actual = vm
+        .eval_scheduled("timer_exit_diff", "paused_resume", &[], 2)
+        .expect("run paused BIF timer resume differential")
+        .term;
+
+    let result = OwnedTerm::Tuple(vec![
+        OwnedTerm::Tuple(vec![OwnedTerm::atom("false"); 4]),
+        OwnedTerm::Int(0),
+        OwnedTerm::Int(0),
+        OwnedTerm::atom("a"),
+        OwnedTerm::atom("b"),
+    ]);
+    similar_asserts::assert_eq!(expected, CallResult::Ok(result));
+    similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
+}
+
 const RESUME_SOURCE: &str = r#"
 -module(timer_resume_diff).
 -export([run/0]).
@@ -277,4 +373,11 @@ fn suspend_pauses_receive_timer() {
 #[test]
 fn exit_releases_paused_receive_timer() {
     run_diff("exit_paused_receive");
+}
+
+// erl_hl_timer.c (set_proc_timer_common, erts_cancel_proc_timer, continue_cancel_ptimer): the
+// receive timers of processes that time out, get a message, exit or loop through receives.
+#[test]
+fn receive_after_timers_create_fire_and_cancel() {
+    run_diff("receive_after");
 }

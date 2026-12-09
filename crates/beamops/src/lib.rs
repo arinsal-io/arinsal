@@ -26,8 +26,8 @@ mod load_code;
 mod loader_state;
 pub use load_code::{LoadCode, LoadCodeError, TeResult};
 pub use loader_state::{
-    BifImport, ERTS_DEBUGGER_ENABLED, ERTS_DEBUGGER_LINE_BREAKPOINTS, LineInstr, LoaderState,
-    beam_load_purge_aux,
+    BifTable, ERTS_DEBUGGER_ENABLED, ERTS_DEBUGGER_LINE_BREAKPOINTS, ErtsActiveExportEntryFn,
+    LineInstr, LoaderState, beam_load_purge_aux, bif_table, erts_active_export_entry,
 };
 mod beam_code;
 pub use beam_code::{BeamCodeHeader, BeamDebugItem, BeamDebugTab, CoverageMode};
@@ -118,40 +118,6 @@ include!(concat!(env!("OUT_DIR"), "/specific_ops.rs"));
 
 // `beamasm_emit!` and `BEAMASM_PROTOS`: the BeamAsm dispatch glue of the target JIT.
 include!(concat!(env!("OUT_DIR"), "/beamasm_emit.rs"));
-
-impl LoaderState {
-    /// `beamfile_read` and `beam_load_prepare_emit` of a module inspected outside a node: the
-    /// BIF imports are the `bif.tab` identities, without entry points.
-    // Port of erts/emulator/beam/jit/asm_load.c:47-195 (beam_load_prepare_emit), OTP-29.1.1.
-    pub fn read_outside_node(
-        input: &[u8],
-        instrument_line_breakpoints: bool,
-    ) -> Result<Self, LoadCodeError> {
-        let mut stp = LoaderState::new();
-        beamfile_read(input, &mut stp.beam).map_err(|error| LoadCodeError(format!("{error:?}")))?;
-        stp.prepare_code_tables(instrument_line_breakpoints, CoverageMode::None)?;
-        let atoms = arinsal_term::global_atoms();
-        for i in 0..stp.beam.imports.count() {
-            let import = &stp.beam.imports.entries()[i];
-            let bif = (|| {
-                let module = atoms.text(import.module.as_atom()?)?;
-                let function = atoms.text(import.function.as_atom()?)?;
-                let arity = u8::try_from(import.arity).ok()?;
-                arinsal_spec::bif_lookup(module, function, arity)
-            })();
-            if let Some(bif) = bif {
-                stp.set_bif_import(
-                    i,
-                    BifImport {
-                        number: bif.index,
-                        function: None,
-                    },
-                );
-            }
-        }
-        Ok(stp)
-    }
-}
 
 /// The compiled transformation programs as text (see `tests/erts_programs.rs`).
 #[doc(hidden)]

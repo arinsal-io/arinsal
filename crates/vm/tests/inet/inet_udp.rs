@@ -53,6 +53,7 @@ run(Case) ->
         broadcast -> broadcast();
         options -> options();
         options6 -> options6();
+        mifraw -> mifraw();
         stat -> stat();
         anc -> anc();
         header -> header();
@@ -212,6 +213,18 @@ options6() ->
     end,
     gen_udp:close(S),
     {Set, Got, Mif, GetMif}.
+
+%% inet_fill_opts' raw reply of multicast_if: opt, 4 value places (indeterminate in erts),
+%% family, and the next option right behind the family (the interface value is not kept).
+mifraw() ->
+    {ok, S} = gen_udp:open(0, [{ip, {127,0,0,1}}, binary, {active, false}]),
+    {ok, S6} = gen_udp:open(0, [inet6, {ip, {0,0,0,0,0,0,0,1}}, binary, {active, false}]),
+    R = [raw_mif(erlang:port_control(P, 8 + 16#03f1a300, [11, 12, 13])) || P <- [S, S6]],
+    gen_udp:close(S),
+    gen_udp:close(S6),
+    R.
+
+raw_mif([1, 11, _, _, _, _ | Rest]) -> [1, 11 | Rest].
 
 norm_mif(Opts) ->
     [case Opt of
@@ -737,6 +750,7 @@ fn gen_udp_matches_erts() {
         "broadcast",
         "options",
         "options6",
+        "mifraw",
         "stat",
         "anc",
         "header",

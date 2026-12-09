@@ -26,6 +26,25 @@ impl DistLinkHalf {
         Self(std::sync::Mutex::new(Some(link)))
     }
 
+    /// `lnk_func` of the proc half a [`Signal::DistLink`] payload still holds.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig,
+    // ERTS_SIG_Q_OP_LINK), OTP-29.1.1.
+    pub(crate) fn with_view(
+        shared: &crate::SharedPayload,
+        f: impl FnOnce(arinsal_term::monitor_link::LinkRef<'_>),
+    ) {
+        let Some(half) = shared.0.downcast_ref::<Self>() else {
+            return;
+        };
+        let link = half
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(link) = link.as_ref() {
+            f(link.view());
+        }
+    }
+
     /// Take the link half out of a [`Signal::DistLink`] payload.
     pub(crate) fn take(shared: &crate::SharedPayload) -> Option<Link> {
         shared

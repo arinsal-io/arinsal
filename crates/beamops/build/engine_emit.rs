@@ -142,7 +142,7 @@ impl Makeops {
                 } else {
                     bifs.insert(number.clone());
                     format!(
-                        "if entry.map(|bif| bif.number) != Some({}) {{ {fail}; }}\n",
+                        "if !entry.is_some_and(|bif| std::ptr::eq(bif, &bif_table[usize::from({})])) {{ {fail}; }}\n",
                         number.to_uppercase()
                     )
                 };

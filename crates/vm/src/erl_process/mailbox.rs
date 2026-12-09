@@ -255,7 +255,7 @@ impl Process {
         }
         self.sig_inq_buffers().with_locked(|buffers| {
             for slot in &buffers.slots {
-                let mut buffer = slot.mutex.lock();
+                let mut buffer = slot.buffer.lock();
                 if buffer.alive != 0 {
                     for node in buffer.queue.nodes() {
                         clear_token(node);
@@ -452,7 +452,7 @@ impl Process {
         self.sig_inq_buffers()
             .with_reader(|buffers| {
                 let slot = slot() % SIGNAL_BUFFER_COUNT;
-                let mut buffer = buffers.slots[slot].mutex.lock();
+                let mut buffer = buffers.slots[slot].buffer.lock();
                 if buffer.alive == 0 {
                     return None;
                 }
@@ -630,7 +630,7 @@ impl Process {
             if nonempty != 0 {
                 for (slot, buffer) in buffers.slots.iter().enumerate() {
                     if nonempty & (1 << slot) != 0 {
-                        enqueues += Self::take_buffered(&mut buffer.mutex.lock(), queue);
+                        enqueues += Self::take_buffered(&mut buffer.buffer.lock(), queue);
                     }
                 }
             }
@@ -685,7 +685,7 @@ impl Process {
         &self,
         p_state: &AtomicU32,
         values: &mut Vec<OwnedSignal<Event>>,
-        sender_slot: impl Fn(&OwnedSignal<Event>) -> usize,
+        sender_slot: impl Fn(&mut OwnedSignal<Event>) -> usize,
     ) -> Result<(), QueueClosed> {
         if values.is_empty() {
             return Ok(());
@@ -710,7 +710,7 @@ impl Process {
         }
         let mut pending = std::mem::take(values).into_iter();
         while let Some(mut signal) = pending.next() {
-            let slot = sender_slot(&signal);
+            let slot = sender_slot(&mut signal);
             let num_msgs = usize::from(!non_message_signal(&signal));
             ErtsSignalInQueue::prepare_signal_run(&mut signal, None, num_msgs);
             if let Err((signal, _)) = self.try_push_buffer(
@@ -851,7 +851,7 @@ pub(crate) fn erts_proc_sig_queue_flush_and_deinstall_buffers(
     let deinstalled = sig_inq_buffers.deinstall_locked(|buffers| {
         sig_inq_contention_counter.store(0, Ordering::Relaxed);
         for buffer in &buffers.slots {
-            let mut buffer = buffer.mutex.lock();
+            let mut buffer = buffer.buffer.lock();
             if !buffer.queue.is_empty() {
                 queue.append(&mut buffer.queue);
             }

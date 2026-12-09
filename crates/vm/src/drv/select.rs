@@ -61,30 +61,41 @@ enum StopTarget {
     Driver(DriverPtr),
 }
 
-/// `inport`/`outport` and `iniotask`/`outiotask` of one direction of an
-/// `ErtsDrvSelectDataState`.
-struct DrvDir {
-    /// Port id that selected this direction (`select->inport`/`outport`, `Term::NIL` if none).
-    owner: Term,
-    /// `ErtsIoTask.task`; the fix-allocated `ErtsDrvSelectDataState` keeps it in place while a
-    /// task is scheduled.
-    task: ErtsPortTaskHandle,
+/// `ErtsIoTask`: the port task handle of one direction of a driver selection and its
+/// descriptor. `erts_io_notify_port_task_executed` finds the io task from the handle the
+/// executed port task points at (`ErtsContainerStruct(pthp, ErtsIoTask, task)`), so `task` is
+/// the first field.
+// Port of erts/emulator/sys/common/erl_check_io.h (ErtsIoTask), OTP-29.1.1.
+#[repr(C)]
+pub(crate) struct ErtsIoTask {
+    /// The fix-allocated `ErtsDrvSelectDataState` keeps it in place while a task is scheduled.
+    pub(crate) task: ErtsPortTaskHandle,
+    pub(crate) fd: i32,
 }
 
-impl Default for DrvDir {
-    fn default() -> Self {
+const _: () = assert!(std::mem::offset_of!(ErtsIoTask, task) == 0);
+
+impl ErtsIoTask {
+    /// `init_iotask(io_task, fd)`.
+    // Port of erts/emulator/sys/common/erl_check_io.c (init_iotask), OTP-29.1.1.
+    fn new(fd: i32) -> Self {
         Self {
-            owner: Term::NIL,
             task: ErtsPortTaskHandle::new(),
+            fd,
         }
     }
 }
 
-/// `ErtsDrvSelectDataState` (erl_check_io.c): the driver side of a selection, allocated from
-/// `ERTS_ALC_T_DRV_SEL_D_STATE` by `alloc_drv_select_data`.
-#[derive(Default)]
+/// `ErtsDrvSelectDataState` (erl_check_io.h): the driver side of a selection, allocated from
+/// `ERTS_ALC_T_DRV_SEL_D_STATE` by `alloc_drv_select_data`. Direction 0 is `inport` /
+/// `iniotask`, direction 1 `outport` / `outiotask`.
+// Port of erts/emulator/sys/common/erl_check_io.h (ErtsDrvSelectDataState), OTP-29.1.1.
+#[repr(C)]
 struct ErtsDrvSelectDataState {
-    dirs: [DrvDir; 2],
+    /// `inport`, `outport`: the port id that selected each direction, `NIL` if none.
+    ports: [Term; 2],
+    /// `iniotask`, `outiotask`.
+    iotasks: [ErtsIoTask; 2],
 }
 
 const DRV_SEL_D_STATE: u32 = ErtsAlcType::DRV_SEL_D_STATE.number();
@@ -92,6 +103,13 @@ const NIF_SEL_D_STATE: u32 = ErtsAlcType::NIF_SEL_D_STATE.number();
 
 type DrvSelectData = FixAllocBox<ErtsDrvSelectDataState, DRV_SEL_D_STATE>;
 type NifSelectData = FixAllocBox<NifSel, NIF_SEL_D_STATE>;
+
+// erl_alloc.c erts_alloc_init: fix_type_sizes[DRV_SEL_D_STATE, NIF_SEL_D_STATE] =
+// sizeof(ErtsDrvSelectDataState), sizeof(ErtsNifSelectDataState).
+const _: () = {
+    assert!(size_of::<ErtsDrvSelectDataState>() == arinsal_alloc::typed::DRV_SEL_D_STATE_SIZE);
+    assert!(size_of::<NifSel>() == arinsal_alloc::typed::NIF_SEL_D_STATE_SIZE);
+};
 
 /// Deferred fix-allocator frees returned by `check_fd_cleanup` and dropped after
 /// `erts_mtx_unlock(fd_mtx(fd))` (erl_check_io.c:644, 1217, 1536).
@@ -104,9 +122,12 @@ pub(crate) struct CleanupData {
 /// `alloc_drv_select_data`: `erts_alloc(ERTS_ALC_T_DRV_SEL_D_STATE, ...)`, freed by dropping the
 /// box (`free_drv_select_data`).
 // Port of erts/emulator/sys/common/erl_check_io.c (alloc_drv_select_data), OTP-29.1.1.
-fn alloc_drv_select_data() -> DrvSelectData {
-    FixAllocBox::new_with(ErtsDrvSelectDataState::default)
-        .expect("fixed-size driver select data state")
+fn alloc_drv_select_data(fd: i32) -> DrvSelectData {
+    FixAllocBox::new_with(|| ErtsDrvSelectDataState {
+        ports: [Term::NIL; 2],
+        iotasks: [ErtsIoTask::new(fd), ErtsIoTask::new(fd)],
+    })
+    .expect("fixed-size driver select data state")
 }
 
 /// `alloc_nif_select_data`: `erts_alloc(ERTS_ALC_T_NIF_SEL_D_STATE, ...)`, freed by dropping the
@@ -154,21 +175,31 @@ impl ErtsResource {
 }
 
 /// `struct erts_nif_select_event`: the recipient and the message prepared for one direction.
-/// `pid == NIL` (`None`) is an empty event.
-#[derive(Default)]
+/// `pid == NIL` is an empty event (`{NIL}` in erl_check_io.c); `mp` is set whenever `pid` is.
+// Port of erts/emulator/sys/common/erl_check_io.h (struct erts_nif_select_event), OTP-29.1.1.
 pub(crate) struct ErtsNifSelectEvent {
-    pid: Option<crate::Pid>,
+    pid: Term,
     mp: Option<crate::process::MessageNode>,
 }
 
+impl Default for ErtsNifSelectEvent {
+    fn default() -> Self {
+        Self {
+            pid: Term::NIL,
+            mp: None,
+        }
+    }
+}
+
 impl ErtsNifSelectEvent {
+    /// `is_not_nil(e->pid)`.
     pub(crate) fn is_not_nil(&self) -> bool {
-        self.pid.is_some()
+        self.pid != Term::NIL
     }
 
     /// `clear_select_event`: discard the unsent message.
     fn clear(&mut self) {
-        self.pid = None;
+        self.pid = Term::NIL;
         self.mp = None;
     }
 }
@@ -215,7 +246,7 @@ fn prepare_select_msg(
         .expect("enif_select_x: the resource and the message fit the reserved fragment")
     };
     // The caller checked that an `on` recipient is a pid.
-    e.pid = crate::Pid::from_term(recipient);
+    e.pid = recipient;
     e.mp = Some(mp);
 }
 
@@ -223,7 +254,7 @@ fn prepare_select_msg(
 /// set made is sent as a NIF select signal.
 // Port of erts/emulator/sys/common/erl_check_io.c:835 (send_select_msg), OTP-29.1.1.
 pub(crate) fn send_select_msg(e: ErtsNifSelectEvent) {
-    let (Some(pid), Some(mp)) = (e.pid, e.mp) else {
+    let (Some(pid), Some(mp)) = (crate::Pid::from_term(e.pid), e.mp) else {
         return;
     };
     let scheduler = crate::erl_process::erts_scheduler_if_started()
@@ -332,13 +363,13 @@ impl FdSel {
 
     /// `select->inport`/`outport` of direction `dir`.
     fn owner(&self, dir: usize) -> Option<Term> {
-        let id = self.drv.as_ref()?.dirs[dir].owner;
+        let id = self.drv.as_ref()?.ports[dir];
         (id != Term::NIL).then_some(id)
     }
 
     /// `select->iniotask`/`outiotask` of direction `dir`.
     fn task(&self, dir: usize) -> Option<&ErtsPortTaskHandle> {
-        self.drv.as_ref().map(|drv| &drv.dirs[dir].task)
+        self.drv.as_ref().map(|drv| &drv.iotasks[dir].task)
     }
 
     /// Whether the io task of direction `dir` is scheduled (`is_iotask_active`).
@@ -346,14 +377,11 @@ impl FdSel {
         self.task(dir).is_some_and(ErtsPortTaskHandle::is_scheduled)
     }
 
-    /// Set or clear the selecting port id of `dir`; the first selection allocates the driver
-    /// data (`alloc_drv_select_data`).
+    /// Set or clear the selecting port id of `dir` (`select->inport`/`outport`); a selection
+    /// allocated the driver data first (`alloc_drv_select_data`).
     fn set_owner(&mut self, dir: usize, owner: Term) {
-        if owner != Term::NIL && self.drv.is_none() {
-            self.drv = Some(alloc_drv_select_data());
-        }
         if let Some(drv) = self.drv.as_mut() {
-            drv.dirs[dir].owner = owner;
+            drv.ports[dir] = owner;
         }
     }
 
@@ -765,7 +793,7 @@ fn nif_victim_text(state: &FdSel) -> String {
     let mut with = "with";
     if let Some(nif) = &state.nif {
         for (event, label) in nif.events.iter().zip(["in-pid", "out-pid", "err-pid"]) {
-            if let Some(pid) = event.pid {
+            if let Some(pid) = crate::Pid::from_term(event.pid) {
                 text.push_str(&format!(" {with} {label} {pid:?}"));
                 with = "and";
             }
@@ -1086,7 +1114,7 @@ pub(crate) fn driver_select(port: &Port, fd: i32, mut mode: c_int, on: bool) -> 
     if on {
         if ctl_events != 0 {
             if io_state.sel.drv.is_none() {
-                io_state.sel.drv = Some(alloc_drv_select_data());
+                io_state.sel.drv = Some(alloc_drv_select_data(fd));
             }
             if io_state.sel.ty == EventStateType::None {
                 io_state.sel.ty = EventStateType::DrvSel;
@@ -1673,7 +1701,9 @@ pub(crate) fn dispatch_check_event(
 /// OTP-29.1.1: reset the executed I/O task handle under `fd_mtx(fd)`, re-arm the direction if
 /// still selected, migrate frequent read descriptors to the scheduler pollset, and free any
 /// detached select data outside the lock.
-pub(crate) fn io_task_executed(fd: i32, dir: usize, pthp: &ErtsPortTaskHandle) {
+pub(crate) fn io_task_executed(dir: usize, itp: &ErtsIoTask) {
+    let pthp = &itp.task;
+    let fd = itp.fd;
     let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
     let Some(Ok(mut io_state)) = check_io::lock_fd(fd) else {
         pthp.reset();
@@ -1827,7 +1857,7 @@ mod tests {
             active_events: 0,
             ..FdSel::default()
         };
-        state.sel.drv = Some(super::alloc_drv_select_data());
+        state.sel.drv = Some(super::alloc_drv_select_data(999));
         let task = scheduled_io(state.sel.task(0).unwrap());
 
         assert!(state.sel.task_is_scheduled(0));
@@ -1851,7 +1881,7 @@ mod tests {
             active_events: 0,
             ..FdSel::default()
         };
-        state.sel.drv = Some(super::alloc_drv_select_data());
+        state.sel.drv = Some(super::alloc_drv_select_data(999));
         let task = scheduled_io(state.sel.task(0).unwrap());
         assert!(task.claim_for_execution());
 

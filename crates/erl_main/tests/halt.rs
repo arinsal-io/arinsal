@@ -23,7 +23,7 @@ const SOURCE: &str = r#"
 -module(halt_fixture).
 -export([status0/0, status1/0, status255/0, flush_output/0, no_flush/0,
          busy_timeout/0, closing_port_timeout/0, string/0, non_main/0, abort/0,
-         procs/0, process_dump/0, memory_in_transit/0]).
+         procs/0, process_dump/0, memory_in_transit/0, deep/0]).
 status0() -> erlang:halt(0).
 status1() -> erlang:halt(1).
 status255() -> erlang:halt(255).
@@ -62,6 +62,21 @@ memory_in_transit() ->
     _ = erlang:monitor(process, P),
     [P ! Msg || _ <- lists:seq(1, 200)],
     erlang:halt("transit").
+deep() ->
+    Big = 1 bsl 100,
+    Refc = binary:copy(<<"refc">>, 100),
+    Sub = binary:part(Refc, 3, 10),
+    Fun = fun() -> Big end,
+    Terms = {tuple, [1, 2, 3], #{a => 1, b => <<"heap">>}, Refc, Sub, 3.25, Big, Fun,
+             make_ref(), self(), "str"},
+    persistent_term:put(deep_key, {pt, [1, 2]}),
+    Self = self(),
+    P = spawn(fun() -> put(dict_key, {dval, 1.5}), Self ! ready, deep_hold(Terms) end),
+    receive ready -> ok end,
+    P ! {msg, [x, y], 2.5},
+    ok = file:write_file(os:getenv("ERL_CRASH_DUMP") ++ ".pid", pid_to_list(P)),
+    erlang:halt("deep").
+deep_hold(Terms) -> receive stop -> Terms end.
 process_dump() ->
     Self = self(),
     Tracer = spawn(fun() -> receive {trace, _, call, _, Bin} -> Self ! {dump, Bin} end end),
@@ -215,8 +230,9 @@ fn halt_string_writes_slogan_and_crash_dump_like_otp_29() {
 
 /// The sections erl_crash_dump.c writes that this runtime ports: the header, the scheduler
 /// and run-queue blocks, `info`'s `=memory`, `process_info`'s `=proc` and `=port`, `db_info`,
-/// `erts_print_bif_timer_info`, `distribution_info`, `loaded`, `erts_dump_fun_entries` and
-/// `dump_atoms`.
+/// `erts_print_bif_timer_info`, `distribution_info`, `loaded`, `erts_dump_fun_entries`,
+/// `erts_deep_process_dump` (without `=proc_messages` and `=binary`, whose count depends on
+/// what is in flight at the halt) and `dump_atoms`.
 const PORTED_SECTIONS: &[&str] = &[
     "erl_crash_dump",
     "scheduler",
@@ -237,6 +253,11 @@ const PORTED_SECTIONS: &[&str] = &[
     "loaded_modules",
     "mod",
     "fun",
+    "proc_dictionary",
+    "proc_stack",
+    "proc_heap",
+    "persistent_terms",
+    "literals",
     "atoms",
     "end",
 ];
@@ -470,6 +491,181 @@ fn crash_dump_memory_counts_signals_in_transit_like_otp_29() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// A dump line with its addresses (runs of eight or more upper-case hex digits, and `%p`'s
+/// `0x` + 16 digits) replaced by `@`, and the base64 of an `E` (external format) object cut:
+/// references and funs encode node-local numbers.
+fn deep_shape(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"0x")
+            && bytes.len() >= i + 18
+            && bytes[i + 2..i + 18]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        {
+            out.push('@');
+            i += 18;
+            continue;
+        }
+        let run = bytes[i..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(*b))
+            .count();
+        if run >= 8 {
+            out.push('@');
+            i += run;
+        } else if run > 0 {
+            out.push_str(&line[i..i + run]);
+            i += run;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    match out.strip_prefix("@:E") {
+        Some(rest) => format!("@:E{}", rest.split(':').next().unwrap_or_default()),
+        None => out,
+    }
+}
+
+/// The lines of the section `=<tag>` (whole tag line given), up to the next section.
+fn section_body<'a>(lines: &'a [String], tag_line: &str) -> Vec<&'a String> {
+    lines
+        .iter()
+        .skip_while(|line| *line != tag_line)
+        .skip(1)
+        .take_while(|line| !line.starts_with('='))
+        .collect()
+}
+
+/// erl_process_dump.c erts_deep_process_dump: the `=proc_messages`, `=proc_dictionary`,
+/// `=proc_stack` and `=proc_heap` sections of a process holding a tuple, a list, a map, a refc
+/// binary and a sub-binary of it, a float, a bignum, a fun, a reference and a pid, with a
+/// message queued and a dictionary entry; then `=persistent_terms`, `=literals` and the
+/// `=binary` sections, line for line as OTP 29 up to addresses.
+#[test]
+fn crash_dump_deep_process_dump_matches_otp_29() {
+    let dir = fixture();
+    let dump = dir.join("erl_crash.dump");
+    let expected = reference_eval_with_dump(&dir, "deep", &dump);
+    assert_eq!(expected.status.code(), Some(1), "OTP: {expected:?}");
+    let expected_pid = fs::read_to_string(dump.with_extension("dump.pid")).unwrap();
+    let expected_lines = dump_lines(&fs::read(&dump).unwrap());
+    fs::remove_file(&dump).unwrap();
+    let actual = arinsal_boot(&dir, "deep", Some(&dump));
+    assert_eq!(actual.status.code(), Some(1), "{actual:?}");
+    let actual_pid = fs::read_to_string(dump.with_extension("dump.pid")).unwrap();
+    let actual_lines = dump_lines(&fs::read(&dump).unwrap());
+    let _ = fs::remove_dir_all(dir);
+
+    // The four sections of the fixture process, in order, with the same lines.
+    let proc_sections = |lines: &[String], pid: &str| {
+        let mut sections = Vec::new();
+        for tag in [
+            "proc_messages",
+            "proc_dictionary",
+            "proc_stack",
+            "proc_heap",
+        ] {
+            let tag_line = format!("={tag}:{pid}");
+            if lines.contains(&tag_line) {
+                let body = section_body(lines, &tag_line);
+                sections.push((tag, body.iter().map(|l| deep_shape(l)).collect::<Vec<_>>()));
+            }
+        }
+        sections
+    };
+    let expected_sections = proc_sections(&expected_lines, &expected_pid);
+    assert_eq!(expected_sections.len(), 4, "OTP fixture sections");
+    assert_eq!(
+        proc_sections(&actual_lines, &actual_pid),
+        expected_sections,
+        "fixture process sections"
+    );
+
+    // The deep sections in the order erts writes them, consecutive repeats folded.
+    let deep_order = |lines: &[String]| {
+        let mut order: Vec<String> = Vec::new();
+        for tag in lines.iter().filter_map(|line| line.strip_prefix('=')) {
+            let tag = tag.split(':').next().unwrap_or(tag);
+            let deep = tag.starts_with("proc_")
+                || ["persistent_terms", "literals", "binary", "atoms"].contains(&tag);
+            if deep && order.last().is_none_or(|last| last != tag) {
+                order.push(tag.to_owned());
+            }
+        }
+        order
+            .into_iter()
+            .skip_while(|tag| tag != "persistent_terms")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        deep_order(&actual_lines),
+        deep_order(&expected_lines),
+        "persistent_terms, literals, binary, atoms order"
+    );
+
+    // Every persistent term, as `Key|Value` element lines, in any order (areas are sorted by
+    // address).
+    let persistent = |lines: &[String]| {
+        let mut body: Vec<String> = section_body(lines, "=persistent_terms")
+            .iter()
+            .map(|l| deep_shape(l))
+            .collect();
+        body.sort();
+        body
+    };
+    assert_eq!(
+        persistent(&actual_lines),
+        persistent(&expected_lines),
+        "=persistent_terms"
+    );
+    assert!(persistent(&actual_lines).contains(&"A8:deep_key|H@".to_owned()));
+
+    // The persistent term's area is dumped among the literals.
+    for lines in [&expected_lines, &actual_lines] {
+        let literals: Vec<String> = section_body(lines, "=literals")
+            .iter()
+            .map(|l| deep_shape(l))
+            .collect();
+        for line in [
+            "@:t2:A8:deep_key,H@",
+            "@:t2:A2:pt,H@",
+            "@:lI1|H@",
+            "@:lI2|N",
+        ] {
+            assert!(literals.contains(&line.to_owned()), "=literals {line}");
+        }
+    }
+
+    // The refc binary of the fixture: `Yc<Binary>:0:190` on its heap, its bytes in the
+    // `=binary:<Binary>` section.
+    let refc_binary = |lines: &[String], pid: &str| {
+        let heap = section_body(lines, &format!("=proc_heap:{pid}"));
+        let binary = heap
+            .iter()
+            .find_map(|line| {
+                let (_, rest) = line.split_once(":Yc")?;
+                rest.strip_suffix(":0:190").map(str::to_owned)
+            })
+            .expect("Yc line of the refc binary");
+        section_body(lines, &format!("=binary:{binary}"))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let expected_binary = refc_binary(&expected_lines, &expected_pid);
+    assert_eq!(expected_binary.len(), 1);
+    assert!(expected_binary[0].starts_with("190:cmVmY3"));
+    assert_eq!(
+        refc_binary(&actual_lines, &actual_pid),
+        expected_binary,
+        "=binary"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn halt_abort_signal_and_output_match_otp_29() {
@@ -481,5 +677,50 @@ fn halt_abort_signal_and_output_match_otp_29() {
     assert_eq!(actual.status.signal(), expected.status.signal());
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// The `=allocator:<tag>` blocks of a crash dump in file order, each with the key of every
+/// line (the text before `": "`).
+fn allocator_blocks(lines: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
+    let mut inside = false;
+    for line in lines {
+        if let Some(rest) = line.strip_prefix('=') {
+            inside = rest.starts_with("allocator:");
+            if inside {
+                blocks.push((rest.to_owned(), Vec::new()));
+            }
+        } else if inside {
+            let key = line.split(": ").next().unwrap().to_owned();
+            blocks.last_mut().unwrap().1.push(key);
+        }
+    }
+    blocks
+}
+
+/// erl_alloc.c erts_allocator_info: the same `=allocator:` blocks in the same order, each
+/// with the lines `erts_alcu_info`, `erts_mseg_info`, `erts_mmap_info` and
+/// `erts_alcu_au_info_options` print.
+#[test]
+fn crash_dump_allocator_blocks_match_otp_29() {
+    let dir = fixture();
+    let dump_path = dir.join("erl_crash.dump");
+    reference_eval_with_dump(&dir, "string", &dump_path);
+    let expected = dump_lines(&fs::read(&dump_path).unwrap());
+    fs::remove_file(&dump_path).unwrap();
+    arinsal_boot(&dir, "string", Some(&dump_path));
+    let actual = dump_lines(&fs::read(&dump_path).unwrap());
+    let (expected, actual) = (allocator_blocks(&expected), allocator_blocks(&actual));
+    let tags = |blocks: &[(String, Vec<String>)]| {
+        blocks
+            .iter()
+            .map(|(tag, _)| tag.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tags(&actual), tags(&expected), "=allocator: blocks");
+    for ((tag, actual), (_, expected)) in actual.iter().zip(&expected) {
+        assert_eq!(actual, expected, "{tag}");
+    }
     let _ = fs::remove_dir_all(dir);
 }

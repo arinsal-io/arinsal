@@ -66,6 +66,23 @@ impl MessageInfoArray {
 // OTP-29.1.1.
 pub(crate) const MESSAGE_TERM_OFFSET: usize = arinsal_term::message::ErtsMessageRef::TERM_OFFSET;
 
+/// The `ErtsMessage` list `p->msg_frag`, first to last.
+// Port of erts/emulator/beam/erl_node_tables.c (insert_process: `msg_list[] = {proc->msg_frag}`),
+// OTP-29.1.1.
+pub(crate) fn msg_frag_nodes(heap: &ProcessHeap) -> impl Iterator<Item = MessageNodePtr> {
+    let mut next = heap
+        .abi
+        .msg_frag
+        .map(std::ptr::NonNull::cast::<arinsal_term::message::SignalNode<crate::Event>>);
+    std::iter::from_fn(move || {
+        let node = next?;
+        // SAFETY: the caller blocks thread progress; every node of the list is live and linked
+        // by `save_message`, whose `next` is the rest of the list.
+        next = unsafe { node.as_ref().next };
+        Some(node)
+    })
+}
+
 // Port of erts/emulator/beam/erl_message.c:998-999 (erts_save_message_in_proc), OTP-29.1.1.
 pub(super) fn save_message(heap: &mut ProcessHeap, message: MessageNode) {
     let node = message.into_raw();

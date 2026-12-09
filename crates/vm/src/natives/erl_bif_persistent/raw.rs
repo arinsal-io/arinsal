@@ -167,3 +167,25 @@ pub(super) fn delete_ready(data: *mut ()) -> usize {
     // SAFETY: this is the scheduled_deleter callback data after its thread-progress point.
     unsafe { global_store().scheduled_deleter(data) }
 }
+
+pub(super) fn debug_foreach_table_off_heap(
+    accessed: &mut arinsal_pterm::AccessedLiteralAreas,
+    func: impl FnMut(usize),
+) {
+    global_store().debug_foreach_table_off_heap(accessed, func);
+}
+
+pub(super) fn debug_handle_table(
+    data: *mut (),
+    accessed: &mut arinsal_pterm::AccessedLiteralAreas,
+    func: impl FnMut(usize),
+) {
+    global_store().debug_handle_table(data, accessed, func);
+}
+
+pub(super) fn debug_foreach_release_literal_area_off_heap(
+    accessed: &mut arinsal_pterm::AccessedLiteralAreas,
+    func: impl FnMut(usize),
+) {
+    global_store().debug_foreach_release_literal_area_off_heap(accessed, func);
+}

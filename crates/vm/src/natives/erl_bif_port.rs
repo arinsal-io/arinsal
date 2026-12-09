@@ -83,7 +83,7 @@ pub(crate) extern "C" fn erts_internal_open_port_2(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [spec, opts] = crate::bif_table::bif_args::<2>(reg);
-    crate::port::start(p, spec, opts).word()
+    crate::port::open_port(p, spec, opts).word()
 }
 
 /// `erts_internal:port_command/3`.

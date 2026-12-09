@@ -10,9 +10,7 @@ pub use beam_load::{beam_load_emit_genop, load_code};
 
 #[allow(unsafe_code)]
 mod raw;
-pub use raw::{
-    BifTable, ErtsActiveExportEntryFn, beamasm_ba, beamasm_ba_mut, beamasm_delete_assembler,
-};
+pub use raw::{beamasm_ba, beamasm_ba_mut, beamasm_delete_assembler};
 
 #[cfg(target_arch = "aarch64")]
 mod arm;

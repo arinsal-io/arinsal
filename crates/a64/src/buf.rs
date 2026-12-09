@@ -252,12 +252,41 @@ fn literal_is_due(literal: &Literal, range: usize, now: usize) -> bool {
         <= now
 }
 
+/// The identity of a pool constant, as erts keys `_constants` by `ArgVal` (its type and value):
+/// a plain word, or a word the loader patches after code allocation (a literal, an import's
+/// export, a lambda, a string), named by the caller's kind tag and table index.
+// Port of erts/emulator/beam/jit/arm/beam_asm.hpp (BeamModuleAssembler::_constants, Constant),
+// OTP-29.1.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Constant {
+    /// `ArgImmed` / `ArgWord`: the value is the payload.
+    Word(u64),
+    /// `ArgLiteral` / `ArgExport` / `ArgLambda` / `ArgBytePtr`: patched once placed.
+    Patched {
+        /// The caller's `ArgVal::Type` tag.
+        kind: u8,
+        /// The index into the caller's table of that kind.
+        index: u64,
+    },
+}
+
+impl std::hash::Hash for Constant {
+    // One `write_u64`, as `LabelHasher` keeps only the last word it is given.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(match *self {
+            Self::Word(value) => value,
+            Self::Patched { kind, index } => !(index << 3 | u64::from(kind)),
+        });
+    }
+}
+
 /// A pending literal: the loads waiting for its pool entry. Most have one, which needs no
 /// allocation.
 #[derive(Clone, Debug)]
 struct Literal {
     first: (usize, Gpr),
     more: Vec<(usize, Gpr)>,
+    key: Constant,
     value: u64,
     relocation: Option<usize>,
 }
@@ -300,11 +329,11 @@ pub struct CodeBuffer {
     /// BeamModuleAssembler keeps embedded labels separate from constants.
     literal_relocations_pending: Vec<Literal>,
     literal_relocations: Vec<Option<usize>>,
-    /// Absolute index (`literals_base` + position) of the pending literal with a value.
-    pending_literals: HashMap<u64, usize, BuildHasherDefault<LabelHasher>>,
-    /// The offset of the last pool entry emitted for a value: the entries only move forward, so
-    /// when it is out of reach of a load, so are the older ones.
-    literal_sites: HashMap<u64, usize, BuildHasherDefault<LabelHasher>>,
+    /// Absolute index (`literals_base` + position) of the pending literal of a constant.
+    pending_literals: HashMap<Constant, usize, BuildHasherDefault<LabelHasher>>,
+    /// The offset of the last pool entry emitted for a constant: the entries only move forward,
+    /// so when it is out of reach of a load, so are the older ones.
+    literal_sites: HashMap<Constant, usize, BuildHasherDefault<LabelHasher>>,
     last_unreachable_offset: usize,
     last_check: usize,
     binds: u64,
@@ -546,31 +575,64 @@ impl CodeBuffer {
     /// Emits a literal load, deduplicating an identical register/value pair.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:736-769, OTP-29.1.1
     pub fn ldr_literal(&mut self, reg: Gpr, value: u64) -> Result<(), BufferError> {
+        self.ldr_constant(reg, Constant::Word(value), value)
+            .map(|_| ())
+    }
+
+    /// Emits the load of a constant the caller patches once the code is placed
+    /// (`a.ldr(reg, embed_constant(arg, disp32K))` of an `ArgLiteral`, `ArgExport`, `ArgLambda`
+    /// or `ArgBytePtr`). A new pool entry returns its relocation id, whose offset
+    /// [`finish_with_labels_and_relocations`](Self::finish_with_labels_and_relocations) reports
+    /// and whose payload the caller patches; a load reusing a reachable entry returns `None`.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:735-768 (embed_constant) and
+    // 939-981 (emit_constant: the patch is recorded per emitted constant), OTP-29.1.1.
+    pub fn ldr_patched_constant(
+        &mut self,
+        reg: Gpr,
+        kind: u8,
+        index: u64,
+    ) -> Result<Option<usize>, BufferError> {
+        self.ldr_constant(reg, Constant::Patched { kind, index }, 0)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:735-768 (embed_constant),
+    // OTP-29.1.1.
+    fn ldr_constant(
+        &mut self,
+        reg: Gpr,
+        key: Constant,
+        value: u64,
+    ) -> Result<Option<usize>, BufferError> {
         let site = self.offset();
         self.emitter.ldr_literal(reg, 0)?;
         if let Some(&offset) = self
             .literal_sites
-            .get(&value)
+            .get(&key)
             .filter(|&&p| (p as i64 - site as i64).abs() <= LITERAL_RANGE - 4)
         {
             self.patch(site, BranchKind::Literal(reg), offset)?;
-            return Ok(());
+            return Ok(None);
         }
-        if let Some(&index) = self.pending_literals.get(&value) {
+        if let Some(&index) = self.pending_literals.get(&key) {
             self.literals[index - self.literals_base]
                 .more
                 .push((site, reg));
-        } else {
-            self.pending_literals
-                .insert(value, self.literals_base + self.literals.len());
-            self.literals.push_back(Literal {
-                first: (site, reg),
-                more: Vec::new(),
-                value,
-                relocation: None,
-            });
+            return Ok(None);
         }
-        Ok(())
+        let relocation = matches!(key, Constant::Patched { .. }).then(|| {
+            self.literal_relocations.push(None);
+            self.literal_relocations.len() - 1
+        });
+        self.pending_literals
+            .insert(key, self.literals_base + self.literals.len());
+        self.literals.push_back(Literal {
+            first: (site, reg),
+            more: Vec::new(),
+            key,
+            value,
+            relocation,
+        });
+        Ok(relocation)
     }
 
     /// Emits a literal load whose payload is filled after code allocation.
@@ -583,6 +645,7 @@ impl CodeBuffer {
         self.literal_relocations_pending.push(Literal {
             first: (site, reg),
             more: Vec::new(),
+            key: Constant::Word(0),
             value: 0,
             relocation: Some(id),
         });
@@ -753,14 +816,17 @@ impl CodeBuffer {
         {
             let literal = self.literals.pop_front().expect("peeked literal");
             self.literals_base += 1;
-            self.pending_literals.remove(&literal.value);
+            self.pending_literals.remove(&literal.key);
             self.align8();
             let offset = self.offset();
             for (site, reg) in literal.sites() {
                 self.patch(site, BranchKind::Literal(reg), offset)?;
             }
             self.emitter.embed_uint64(literal.value);
-            self.literal_sites.insert(literal.value, offset);
+            if let Some(relocation) = literal.relocation {
+                self.literal_relocations[relocation] = Some(offset);
+            }
+            self.literal_sites.insert(literal.key, offset);
         }
         self.bind(after)?;
         Ok(())
@@ -945,10 +1011,41 @@ mod tests {
         buffer.flush_label_relocations_unreachable().unwrap();
         buffer.ldr_literal(Gpr::x(3), 0x2222).unwrap();
 
-        similar_asserts::assert_eq!(buffer.pending_literals.get(&0x2222), Some(&1));
+        similar_asserts::assert_eq!(
+            buffer.pending_literals.get(&Constant::Word(0x2222)),
+            Some(&1)
+        );
         similar_asserts::assert_eq!(buffer.literals.len(), 2);
         similar_asserts::assert_eq!(buffer.literal_relocations_pending.len(), 0);
         similar_asserts::assert_eq!(buffer.literals[1].more.len(), 1);
+    }
+
+    #[test]
+    fn patched_constants_share_an_entry_and_wait_for_their_deadline() {
+        // `embed_constant`: a second load of the same `ArgVal` reuses the pending constant,
+        // and a stub check before its deadline emits nothing (no stub section between two
+        // instructions, such as `i_debug_line` and its line-breakpoint trampoline).
+        let mut buffer = CodeBuffer::new();
+        let first = buffer.ldr_patched_constant(Gpr::x(0), 3, 7).unwrap();
+        let same = buffer.ldr_patched_constant(Gpr::x(1), 3, 7).unwrap();
+        let other_kind = buffer.ldr_patched_constant(Gpr::x(2), 1, 7).unwrap();
+        assert!(first.is_some());
+        assert_eq!(same, None);
+        assert!(other_kind.is_some() && other_kind != first);
+        while buffer.offset() <= STUB_CHECK_INTERVAL + 4 {
+            buffer.emitter.nop();
+        }
+        let before = buffer.offset();
+        buffer.check_pending_stubs().unwrap();
+        assert_eq!(buffer.offset(), before);
+
+        let (words, _, relocations) = buffer.finish_with_labels_and_relocations().unwrap();
+        let pool = relocations[first.unwrap()];
+        assert_eq!(relocations.len(), 2);
+        for site in [0, 4] {
+            let imm19 = (words[site / 4] >> 5) & 0x7_ffff;
+            assert_eq!(site + imm19 as usize * 4, pool);
+        }
     }
 
     #[test]
