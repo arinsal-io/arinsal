@@ -108,13 +108,14 @@ pub use heap::{
     ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap, ErtsFrameLayout, ErtsPTabAlive, ErtsSignalPrivQueues,
     FrameLayout, HAllocReservation, HeapAlloc, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder,
     HeapFactoryMark, HeapFragsFactory, HeapReservation, HeapReservationState, IovecSegment,
-    LiteralArea, LiteralFragments, MfaLocation, NativeAbi, NifCallSaved, OffHeapThing, ProcessHeap,
-    S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory, TemporaryTermBuffer,
-    TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, erts_cp_size, erts_debug_foreach_off_heap,
-    erts_extracted_bitstring_size, erts_frame_layout, flat_key_cmp, heap_bits_size, make_tuple,
-    map1_at, map2_at, map3_at, move_literal_entries, native_record_literal_words,
-    neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, psflg, pxsflg, s_redzone, s_reserved,
-    set_erts_frame_layout, tuple_in, tuple2_at, tuple3_at, tuple4_at, write_heap_bitstring,
+    LiteralArea, LiteralFragments, MfaLocation, NO_FRAME_POINTER_SHIFT, NativeAbi, NifCallSaved,
+    OffHeapThing, ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap,
+    TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap,
+    erts_cp_size, erts_debug_foreach_off_heap, erts_extracted_bitstring_size, erts_frame_layout,
+    flat_key_cmp, heap_bits_size, make_tuple, map1_at, map2_at, map3_at, move_literal_entries,
+    native_record_literal_words, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, psflg, pxsflg,
+    s_redzone, s_reserved, set_erts_frame_layout, tuple_in, tuple2_at, tuple3_at, tuple4_at,
+    write_heap_bitstring,
 };
 pub use identity::Identity;
 pub use index_table::{

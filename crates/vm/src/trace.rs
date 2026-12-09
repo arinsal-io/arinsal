@@ -1983,13 +1983,13 @@ fn push_frame_words(p: &mut crate::CP<'_>, kind: TraceFrameKind, data: &[Term]) 
             heap.stack_set(0, arinsal_term::make_cp(kind.address()));
         }
         arinsal_term::ErtsFrameLayout::FpRa => {
-            let fp = heap.abi.frame_pointer as usize;
+            let fp = heap.abi.frame_pointer() as usize;
             heap.stack_set(
                 0,
                 arinsal_term::make_cp(arinsal_term::ErtsCodePtr::from_addr(fp)),
             );
             heap.stack_set(1, arinsal_term::make_cp(kind.address()));
-            heap.abi.frame_pointer = heap.abi.stop;
+            heap.abi.set_frame_pointer(heap.abi.stop);
         }
     }
     for (offset, word) in data.iter().enumerate() {

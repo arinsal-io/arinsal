@@ -52,8 +52,13 @@ pub(crate) const ALC_NO_FIXED_SIZES: usize = ALC_N_MAX_A_FIXED_SIZE - ALC_N_MIN_
 // subsystems that own the types. A type defined in a crate above this one is checked against its
 // constant at compile time where it is defined.
 
-/// `sizeof(Process)`; checked in `crates/vm/src/erl_process/mod.rs`.
-pub const PROC_SIZE: usize = 768;
+/// `sizeof(Process)`; checked in `crates/vm/src/erl_process/mod.rs`. One word less without
+/// `ERLANG_FRAME_POINTERS` (anything but the x86-64 JIT on Linux), which drops `frame_pointer`.
+pub const PROC_SIZE: usize = if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+    768
+} else {
+    760
+};
 
 /// `sizeof(ErtsRecvMarkerBlock)`; checked in `crates/term/src/erl_proc_sig_queue.rs`.
 pub const RECV_MARK_BLK_SIZE: usize = 520;

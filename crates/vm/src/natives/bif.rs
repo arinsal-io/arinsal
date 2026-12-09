@@ -151,7 +151,8 @@ pub(crate) extern "C" fn hibernate_3(c_p: *mut ProcessHeader, reg: *mut u64, _i:
         p.heap_mut().release_stack(words - keep);
     }
     if arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa {
-        p.heap_mut().abi.frame_pointer = p.heap().abi.stop;
+        let stop = p.heap().abi.stop;
+        p.heap_mut().abi.set_frame_pointer(stop);
     }
     p.heap_mut().abi.return_trace_frames = 0;
     p.heap_mut().abi.catches = 0;

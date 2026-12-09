@@ -1742,9 +1742,10 @@ pub union ErtsPTabData {
 
 /// The erts `struct process` prefix native code addresses through `c_p`.
 ///
-/// Layout is erts 29.1.1 x86_64 / AArch64 `struct process` (`erl_process.h`) with
-/// `ERLANG_FRAME_POINTERS`, lock-count off and debug off: 768 bytes, same field
-/// order, sizes and padding. Arinsal-only `ProcessHeap` state follows this prefix.
+/// Layout is erts 29.1.1 `struct process` (`erl_process.h`) with lock-count off and debug off,
+/// same field order, sizes and padding. `frame_pointer` exists only with
+/// `ERLANG_FRAME_POINTERS` (the x86-64 JIT on Linux): 768 bytes there, 760 elsewhere, every
+/// field after it one word lower. Arinsal-only `ProcessHeap` state follows this prefix.
 /// Live `def_arg_reg`, `sig_qs`, `off_heap`, `bin_vheap_sz`, `state` and `xstate` sit at the
 /// erts offsets so generated code and the runtime share one word each.
 // Port of erts/emulator/beam/erl_process.h (`struct process`), OTP-29.1.1.
@@ -1776,6 +1777,7 @@ pub struct NativeAbi {
     /// Erlang stack pointer, growing toward lower addresses.
     pub stop: *mut u64,
     /// `p->frame_pointer` (`ERLANG_FRAME_POINTERS`).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub frame_pointer: *mut u64,
     /// `c_p->freason` and `c_p->fvalue`.
     pub exc: crate::exc::ExcFields,
@@ -1954,6 +1956,37 @@ impl NativeAbi {
             .cast::<u32>()
             .cast_mut()
     }
+
+    /// `FRAME_POINTER(p)`: the current frame pointer on the Erlang stack. Without
+    /// `ERLANG_FRAME_POINTERS` the process has no such field and `erts_frame_layout` is always
+    /// `ERTS_FRAME_LAYOUT_RA`, so reaching this is a bug.
+    // Port of erts/emulator/beam/erl_process.h:1001-1012 (FRAME_POINTER), OTP-29.1.1.
+    #[inline(always)]
+    pub fn frame_pointer(&self) -> *mut u64 {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            self.frame_pointer
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        {
+            unreachable!("FRAME_POINTER without ERLANG_FRAME_POINTERS")
+        }
+    }
+
+    /// `FRAME_POINTER(p) = fp`, see [`NativeAbi::frame_pointer`].
+    // Port of erts/emulator/beam/erl_process.h:1001-1012 (FRAME_POINTER), OTP-29.1.1.
+    #[inline(always)]
+    pub fn set_frame_pointer(&mut self, fp: *mut u64) {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            self.frame_pointer = fp;
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        {
+            let _ = fp;
+            unreachable!("FRAME_POINTER without ERLANG_FRAME_POINTERS")
+        }
+    }
 }
 
 impl Default for NativeAbi {
@@ -1976,6 +2009,7 @@ impl Default for NativeAbi {
             first_ref: UnsafeCell::new(std::ptr::null_mut()),
             htop: std::ptr::null_mut(),
             stop: std::ptr::null_mut(),
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
             frame_pointer: std::ptr::null_mut(),
             exc: crate::exc::ExcFields::default(),
             fcalls: 0,
@@ -2055,11 +2089,25 @@ impl Default for NativeAbi {
     }
 }
 
-// erts 29.1.1 x86_64 `struct process` (gdb `ptype /o`, `erl +JDdump true` `[r13+N]`).
-const _: () = assert!(std::mem::size_of::<NativeAbi>() == 768);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, min_heap_size) == 224);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, gen_gcs) == 484);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, max_gen_gcs) == 486);
+/// How far the `struct process` fields after `frame_pointer` sit below their x86-64 Linux
+/// offsets: erts has `frame_pointer` only with `ERLANG_FRAME_POINTERS` (the x86-64 JIT on
+/// Linux), so elsewhere the process is one word smaller.
+// Port of erts/configure.ac (ERLANG_FRAME_POINTERS) and erts/emulator/beam/erl_process.h
+// (`struct process`), OTP-29.1.1.
+pub const NO_FRAME_POINTER_SHIFT: usize = if cfg!(all(target_arch = "x86_64", target_os = "linux"))
+{
+    0
+} else {
+    8
+};
+
+// erts 29.1.1 x86_64 Linux `struct process` (gdb `ptype /o`, `erl +JDdump true` `[r13+N]`),
+// less `NO_FRAME_POINTER_SHIFT` after `frame_pointer`.
+const _: () = assert!(std::mem::size_of::<NativeAbi>() == 768 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, min_heap_size) == 224 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, gen_gcs) == 484 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, max_gen_gcs) == 486 - NO_FRAME_POINTER_SHIFT);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, self_pid) == 0);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, refc) == 8);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, timer) == 16);
@@ -2072,11 +2120,12 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, all_trace_flags) == 64);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, first_ref) == 72);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 80);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, stop) == 88);
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const _: () = assert!(std::mem::offset_of!(NativeAbi, frame_pointer) == 96);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, exc) == 104);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, fcalls) == 120);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, flags) == 124);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, rcount) == 128);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, exc) == 104 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, fcalls) == 120 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, flags) == 124 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, rcount) == 128 - NO_FRAME_POINTER_SHIFT);
 // `NativeAbi` stays `!Unpin`: a blanket impl and an `Unpin` impl of the same trait make the
 // method path ambiguous, so this fails to compile if the prefix ever becomes `Unpin`.
 const _: fn() = || {
@@ -2087,55 +2136,68 @@ const _: fn() = || {
     impl<T: ?Sized + Unpin> AmbiguousIfUnpin<u8> for T {}
     <NativeAbi as AmbiguousIfUnpin<_>>::check();
 };
-const _: () = assert!(std::mem::offset_of!(NativeAbi, schedule_count) == 132);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 133);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, abandoned_heap) == 208);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, heap_sz) == 216);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 248);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, return_trace_frames) == 264);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, reds) == 272);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, ftrace) == 288);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, uniq) == 304);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, u) == 440);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 464);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, static_flags) == 480);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 488);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, old_hend) == 496);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, old_htop) == 504);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, old_heap) == 512);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, max_arg_reg) == 134);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, arg_reg) == 136);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, def_arg_reg) == 144);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, max_heap_size) == 240);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_qs) == 312);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, schedule_count) == 132 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 133 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, abandoned_heap) == 208 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, heap_sz) == 216 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 248 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, return_trace_frames) == 264 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, reds) == 272 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, ftrace) == 288 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, uniq) == 304 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, u) == 440 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 464 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, static_flags) == 480 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 488 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, old_hend) == 496 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, old_htop) == 504 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, old_heap) == 512 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, max_arg_reg) == 134 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, arg_reg) == 136 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, def_arg_reg) == 144 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, max_heap_size) == 240 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_qs) == 312 - NO_FRAME_POINTER_SHIFT);
 const _: () = assert!(std::mem::offset_of!(ErtsSignalPrivQueues, save) == 16);
 const _: () = assert!(std::mem::size_of::<ErtsSignalPrivQueues>() == 88);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, off_heap) == 520);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, off_heap) == 520 - NO_FRAME_POINTER_SHIFT);
 const _: () = assert!(std::mem::offset_of!(ErlOffHeap, overhead) == 8);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf) == 544);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, msg_frag) == 560);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf_sz) == 568);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, bin_vheap_sz) == 584);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, live_hf_end) == 552);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_clock) == 416);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_lastcnt) == 424);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, seq_trace_token) == 432);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, next) == 296);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, sys_task_qs) == 608);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, xstate) == 628);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq_contention_counter) == 632);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq) == 640);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq_buffers) == 680);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, trace_msg_q) == 688);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, lock) == 696);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, run_queue) == 752);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, dictionary) == 408);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, psd) == 576);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, scheduler_data) == 744);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf) == 544 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, msg_frag) == 560 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf_sz) == 568 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, bin_vheap_sz) == 584 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, live_hf_end) == 552 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, seq_trace_clock) == 416 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, seq_trace_lastcnt) == 424 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, seq_trace_token) == 432 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, next) == 296 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sys_task_qs) == 608 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, xstate) == 628 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(
+    std::mem::offset_of!(NativeAbi, sig_inq_contention_counter) == 632 - NO_FRAME_POINTER_SHIFT
+);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq) == 640 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, sig_inq_buffers) == 680 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, trace_msg_q) == 688 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, lock) == 696 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, run_queue) == 752 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, dictionary) == 408 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, psd) == 576 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, scheduler_data) == 744 - NO_FRAME_POINTER_SHIFT);
 const _: () = assert!(pflags::F_DISABLE_GC == 0x800 && pflags::F_FORCE_GC == 0x400);
 const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x40_0000);
 
@@ -2205,11 +2267,11 @@ pub enum ErtsFrameLayout {
     FpRa = 1,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 static ERTS_FRAME_LAYOUT: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(ErtsFrameLayout::Ra as u8);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 static ERTS_REDZONE_BYTES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(S_REDZONE * 8);
 
@@ -2217,14 +2279,14 @@ static ERTS_REDZONE_BYTES: std::sync::atomic::AtomicUsize =
 // Port of erts/emulator/beam/erl_vm.h:80-86, OTP-29.1.1.
 #[inline(always)]
 pub fn erts_frame_layout() -> ErtsFrameLayout {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
         match ERTS_FRAME_LAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
             0 => ErtsFrameLayout::Ra,
             _ => ErtsFrameLayout::FpRa,
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {
         ErtsFrameLayout::Ra
     }
@@ -2233,7 +2295,7 @@ pub fn erts_frame_layout() -> ErtsFrameLayout {
 /// Sets the active Erlang stack frame layout (`erts_frame_layout`) during `beamasm_init`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:276-289 (beamasm_init), OTP-29.1.1.
 pub fn set_erts_frame_layout(layout: ErtsFrameLayout) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
         ERTS_FRAME_LAYOUT.store(layout as u8, std::sync::atomic::Ordering::Relaxed);
         let redzone_bytes = match layout {
@@ -2242,7 +2304,7 @@ pub fn set_erts_frame_layout(layout: ErtsFrameLayout) {
         };
         ERTS_REDZONE_BYTES.store(redzone_bytes, std::sync::atomic::Ordering::Relaxed);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {
         assert_eq!(layout, ErtsFrameLayout::Ra);
     }
@@ -2272,11 +2334,11 @@ pub fn erts_cp_size() -> usize {
 // Port of erts/emulator/beam/erl_process.h:997-999 (HEAP_LIMIT), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn s_redzone_bytes() -> usize {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
         ERTS_REDZONE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {
         S_REDZONE * 8
     }

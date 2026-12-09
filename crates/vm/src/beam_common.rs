@@ -79,9 +79,9 @@ fn apply_bif_error_adjustment(
             write_word(top, i);
         }
         arinsal_term::ErtsFrameLayout::FpRa => {
-            write_word(top, p.heap().abi.frame_pointer as u64);
+            write_word(top, p.heap().abi.frame_pointer() as u64);
             write_word(top.wrapping_add(1), i);
-            p.heap_mut().abi.frame_pointer = top;
+            p.heap_mut().abi.set_frame_pointer(top);
         }
     }
     p.heap_mut().abi.stop = new_stop;
@@ -333,7 +333,7 @@ pub extern "C" fn handle_error(
         if handler != 0 {
             if arinsal_term::erts_frame_layout() == arinsal_term::ErtsFrameLayout::FpRa {
                 let saved_fp = crate::raw::beam_common_ffi::read_word(p.heap().abi.stop, 0);
-                p.heap_mut().abi.frame_pointer = saved_fp as *mut u64;
+                p.heap_mut().abi.set_frame_pointer(saved_fp as *mut u64);
             }
             p.heap_mut().abi.stop = p.heap().abi.stop.wrapping_add(arinsal_term::erts_cp_size());
             p.heap_mut().abi.ftrace = Term::NIL.word();
