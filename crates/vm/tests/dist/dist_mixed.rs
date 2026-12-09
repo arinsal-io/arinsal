@@ -406,6 +406,41 @@ fn dist_mixed_arinsal_fragmented_alias_send() {
     arinsal_eval_with_dist_buffer(&cookie, &host, &expression, Some("1"));
 }
 
+/// A process that exits with a message from another node to its alias still in its signal
+/// queue drops it with its `ErtsDistExternal`, whole or fragmented (erl_proc_sig_queue.c,
+/// erts_proc_sig_handle_exit and erts_proc_sig_cleanup_non_msg_signal). The owner spins until
+/// a message the other node sends after the alias message arrives, then exits.
+#[test]
+fn dist_alias_message_queued_at_exit_is_dropped_like_otp() {
+    let _serial = serial_test();
+    let (_erl, node, cookie, host) = start_erl();
+    let n = node_literal(&node);
+    let expression = format!(
+        concat!(
+            "N={n}, pong=net_adm:ping(N), Me=self(), ",
+            "One=fun(Size) -> ",
+            "T=ets:new(senyal,[public]), ",
+            "H=spawn(fun() -> receive go -> ets:insert(T,{{go}}) after 10000 -> ok end end), ",
+            "Spin=fun Spin(D) -> case ets:member(T,go) orelse erlang:monotonic_time(millisecond) > D of true -> ok; false -> Spin(D) end end, ",
+            "{{P,M}}=spawn_monitor(fun() -> A=alias(), Me ! {{alias,self(),A}}, Spin(erlang:monotonic_time(millisecond)+5000), exit(adeu) end), ",
+            "A=receive {{alias,P,A0}} -> A0 after 5000 -> exit(no_alias) end, ",
+            "Big=binary:copy(<<\"hola\">>,Size), ",
+            "ok=erpc:cast(N,fun() -> A ! {{hola,Big}}, H ! go end), ",
+            "R=receive {{'DOWN',M,process,P,Reason}} -> Reason after 5000 -> timeout end, ",
+            "true=ets:delete(T), R end, ",
+            "[adeu]=lists:usort([One(S) || S <- lists:duplicate(100,1) ++ lists:duplicate(50,100000)]), ",
+            "io:format(\"DIST_MIXED_OK alias_at_exit~n\")"
+        ),
+        n = n
+    );
+    let otp_output = otp_eval(&cookie, &expression);
+    assert!(
+        otp_output.contains("DIST_MIXED_OK alias_at_exit"),
+        "{otp_output}"
+    );
+    arinsal_eval(&cookie, &host, &expression);
+}
+
 #[test]
 fn dist_fragment_sequences_interleave_and_cleanup_matches_otp() {
     let _serial = serial_test();
