@@ -886,13 +886,21 @@ impl DarwinEventFdSets {
         } else {
             (MAX_SELECT_SECONDS, 0, crate::WaitResult::Interrupted)
         };
-        let mut select_timeout = libc::timeval {
+        let select_timeout = libc::timeval {
             tv_sec: libc::time_t::try_from(tv_sec).expect("31-day select timeout fits time_t"),
             tv_usec: libc::suseconds_t::try_from(tv_usec)
                 .expect("microsecond remainder fits suseconds_t"),
         };
 
-        // SAFETY: the allocation gives the sole waiter two nonoverlapping fd sets sized for fd.
+        // ethr_event.c is compiled with _DARWIN_UNLIMITED_SELECT, so its select takes fd sets
+        // past FD_SETSIZE; rustix calls that variant (select$DARWIN_EXTSN). The pipe can lie
+        // past FD_SETSIZE when the emulator starts with over 1024 files open.
+        let select_timeout = rustix::event::Timespec {
+            tv_sec: select_timeout.tv_sec,
+            tv_nsec: i64::from(select_timeout.tv_usec) * 1_000,
+        };
+        // SAFETY: the allocation gives the sole waiter two nonoverlapping fd sets sized for fd,
+        // as `c_int` masks, which on Darwin have the layout of rustix's `FdSetElement`.
         let result = unsafe {
             let n = (*fdsets).size / (2 * size_of::<libc::c_int>());
             let read = (*fdsets).read;
@@ -903,18 +911,18 @@ impl DarwinEventFdSets {
                 let masks = std::slice::from_raw_parts_mut(masks, n);
                 set_fd(masks, fd as usize, libc::c_int::BITS as usize);
             }
-            libc::select(fd + 1, read, ptr::null_mut(), except, &mut select_timeout)
+            rustix::event::select(
+                fd + 1,
+                Some(std::slice::from_raw_parts_mut(read.cast(), n)),
+                None,
+                Some(std::slice::from_raw_parts_mut(except.cast(), n)),
+                Some(&select_timeout),
+            )
         };
-        if result == 0 {
-            select_timeout_res
-        } else {
-            if result < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::EINTR) {
-                    fatal_event_error_with("select", error);
-                }
-            }
-            crate::WaitResult::Interrupted
+        match result {
+            Ok(0) => select_timeout_res,
+            Ok(_) | Err(rustix::io::Errno::INTR) => crate::WaitResult::Interrupted,
+            Err(error) => fatal_event_error_with("select", error.into()),
         }
     }
 }
