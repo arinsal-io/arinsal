@@ -87,6 +87,52 @@ impl ArgType {
     };
 }
 
+impl ArgType {
+    /// `BeamArgType(entry)`: the view of a `beam->types.entries` element the type helpers read.
+    // Port of erts/emulator/beam/jit/beam_jit_types.hpp:119-150 (BeamArgType over BeamType),
+    // OTP-29.1.1.
+    pub fn from_beam_type(entry: &arinsal_beam::BeamType) -> Self {
+        use arinsal_beam::{
+            BEAM_TYPE_HAS_LOWER_BOUND, BEAM_TYPE_HAS_UNIT, BEAM_TYPE_HAS_UPPER_BOUND,
+        };
+        Self {
+            union_bits: entry.type_union as u16,
+            min: (entry.metadata_flags & BEAM_TYPE_HAS_LOWER_BOUND != 0).then_some(entry.min),
+            max: (entry.metadata_flags & BEAM_TYPE_HAS_UPPER_BOUND != 0).then_some(entry.max),
+            unit: if entry.metadata_flags & BEAM_TYPE_HAS_UNIT != 0 {
+                u16::from(entry.size_unit)
+            } else {
+                1
+            },
+        }
+    }
+
+    /// Test support: the `BeamType` a type chunk entry decodes to for this type.
+    #[cfg(test)]
+    pub(crate) fn to_beam_type(self) -> arinsal_beam::BeamType {
+        use arinsal_beam::{
+            BEAM_TYPE_HAS_LOWER_BOUND, BEAM_TYPE_HAS_UNIT, BEAM_TYPE_HAS_UPPER_BOUND,
+        };
+        let mut flags = 0;
+        if self.min.is_some() {
+            flags |= BEAM_TYPE_HAS_LOWER_BOUND;
+        }
+        if self.max.is_some() {
+            flags |= BEAM_TYPE_HAS_UPPER_BOUND;
+        }
+        if self.unit != 1 {
+            flags |= BEAM_TYPE_HAS_UNIT;
+        }
+        arinsal_beam::BeamType {
+            type_union: i32::from(self.union_bits),
+            metadata_flags: flags,
+            min: self.min.unwrap_or(arinsal_term::MAX_SMALL + 1),
+            max: self.max.unwrap_or(arinsal_term::MIN_SMALL - 1),
+            size_unit: self.unit as u8,
+        }
+    }
+}
+
 impl Default for ArgType {
     fn default() -> Self {
         Self::ANY
@@ -245,7 +291,6 @@ impl TypedArg {
         }
     }
 }
-
 /// The type union of a constant operand (`getTypeUnion` on an `ArgImmed` or an `ArgLiteral`):
 /// the `BeamTypeId` of the term's `tag_val_def`.
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp:208-249 (getTypeUnion, constants),
@@ -276,8 +321,8 @@ pub fn constant_type_union(constant: Term) -> u16 {
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp:199-430 (BeamModuleAssemblerCommon,
 // getTypeEntry .. hasUpperBound), OTP-29.1.1.
 pub trait BeamModuleAssemblerCommon {
-    /// `beam->types.entries`.
-    fn beam_types(&self) -> &[ArgType];
+    /// `beam->types.entries[index]`, read through the file being emitted.
+    fn beam_type_entry(&self, index: u32) -> ArgType;
 
     /// `beamfile_get_literal(beam, index)`.
     fn beamfile_get_literal(&self, index: i64) -> u64;
@@ -304,8 +349,7 @@ pub trait BeamModuleAssemblerCommon {
         } else {
             0
         };
-        // `ASSERT(typeIndex < beam->types.count)`: the loader only packs indices of the table.
-        self.beam_types()[type_index as usize]
+        self.beam_type_entry(type_index)
     }
 
     /// `getTypeUnion`.
@@ -495,7 +539,6 @@ pub fn is_bsl_small(lhs: &TypedArg, rhs: &TypedArg) -> bool {
     // _TAG_IMMED1_SIZE is 4.
     max2 < i64::from(max1.leading_zeros()) - 4
 }
-
 #[cfg(test)]
 mod tests {
     use super::{ArgType, BeamModuleAssemblerCommon, MAX_SMALL, type_id};
@@ -505,8 +548,8 @@ mod tests {
     struct Types(Vec<ArgType>);
 
     impl BeamModuleAssemblerCommon for Types {
-        fn beam_types(&self) -> &[ArgType] {
-            &self.0
+        fn beam_type_entry(&self, index: u32) -> ArgType {
+            self.0[index as usize]
         }
 
         fn beamfile_get_literal(&self, _index: i64) -> u64 {
@@ -568,3 +611,46 @@ mod tests {
         );
     }
 }
+
+/// The `std::hash<unsigned>` / `std::hash<void *>` of the `std::unordered_map`s of
+/// `BeamModuleAssemblerCommon` (`ImportMap`, `LambdaMap`, `LiteralMap`) and `_dispatchTable`:
+/// libstdc++ hashes an integral or pointer key to itself, with no keyed or cryptographic
+/// mixing. The key is multiplied by the Fibonacci constant so that hashbrown's 7-bit control
+/// tag, taken from the top bits, varies across the dense small indices.
+// Port of erts/emulator/beam/jit/beam_jit_common.hpp:138-173 (LabelMap, ImportMap, LambdaMap,
+// LiteralMap) and jit/x86/beam_asm.hpp:1248 (_dispatchTable), OTP-29.1.1.
+#[derive(Default)]
+pub struct StdHash(u64);
+
+impl core::hash::Hasher for StdHash {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// `std::unordered_map<K, V>` with the [`StdHash`] of its integral key.
+pub type StdUnorderedMap<K, V> =
+    std::collections::HashMap<K, V, core::hash::BuildHasherDefault<StdHash>>;

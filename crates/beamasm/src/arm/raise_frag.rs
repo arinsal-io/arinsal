@@ -34,60 +34,6 @@ const PROCESS_FVALUE: u32 = crate::common::process::FVALUE as u32;
 const PROCESS_FTRACE: u32 = crate::common::process::FTRACE as u32;
 const PROCESS_CURRENT: u32 = crate::common::process::CURRENT as u32;
 
-/// Addresses of the BIF-call global fragments a module calls (0: not installed).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BifFragments {
-    /// `i_length_body_shared`.
-    pub i_length_body: usize,
-    /// `i_length_guard_shared`.
-    pub i_length_guard: usize,
-    /// `i_bif_body_shared`.
-    pub i_bif_body: usize,
-    /// `i_bif_guard_shared`.
-    pub i_bif_guard: usize,
-    /// Arithmetic fragments (instr_arith.cpp).
-    pub arith: ArithFragments,
-}
-
-/// Addresses of the arithmetic global fragments of instr_arith.cpp (0: not installed).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ArithFragments {
-    /// `plus_body_shared`.
-    pub plus_body: usize,
-    /// `minus_body_shared`.
-    pub minus_body: usize,
-    /// `unary_minus_body_shared`.
-    pub unary_minus_body: usize,
-    /// `mul_body_shared`.
-    pub mul_body: usize,
-    /// `mul_guard_shared`.
-    pub mul_guard: usize,
-    /// `mul_add_body_shared`.
-    pub mul_add_body: usize,
-    /// `mul_add_guard_shared`.
-    pub mul_add_guard: usize,
-    /// `int128_to_big_shared`.
-    pub int128_to_big: usize,
-    /// `int_div_rem_body_shared`.
-    pub int_div_rem_body: usize,
-    /// `int_div_rem_guard_shared`.
-    pub int_div_rem_guard: usize,
-    /// `i_band_body_shared`.
-    pub band_body: usize,
-    /// `i_bor_body_shared`.
-    pub bor_body: usize,
-    /// `i_bxor_body_shared`.
-    pub bxor_body: usize,
-    /// `i_bsl_body_shared`.
-    pub bsl_body: usize,
-    /// `i_bsr_body_shared`.
-    pub bsr_body: usize,
-    /// `i_bnot_body_shared`.
-    pub bnot_body: usize,
-    /// `i_bnot_guard_shared`.
-    pub bnot_guard: usize,
-}
-
 /// Emits every fragment of the exception group, in [`GlobalLabels`] order.
 impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3020-3044 (emit_raise_shared) and
@@ -328,61 +274,6 @@ impl BeamGlobalAssembler {
     }
 }
 
-impl BeamGlobalAssembler {
-    /// The BIF-call fragments a module installs with `set_bif_fragments`.
-    pub fn bif_fragments(&self) -> BifFragments {
-        BifFragments {
-            i_length_body: self.get(GlobalLabels::ILengthBodyShared),
-            i_length_guard: self.get(GlobalLabels::ILengthGuardShared),
-            i_bif_body: self.get(GlobalLabels::IBifBodyShared),
-            i_bif_guard: self.get(GlobalLabels::IBifGuardShared),
-            arith: self.arith_fragments(),
-        }
-    }
-
-    /// The instr_arith.cpp global fragments.
-    pub fn arith_fragments(&self) -> ArithFragments {
-        let at = |index: usize| self.get(ARITH_LABELS[index]);
-        ArithFragments {
-            plus_body: at(0),
-            minus_body: at(1),
-            unary_minus_body: at(2),
-            mul_body: at(3),
-            mul_guard: at(4),
-            mul_add_body: at(5),
-            mul_add_guard: at(6),
-            int128_to_big: at(7),
-            int_div_rem_body: at(8),
-            int_div_rem_guard: at(9),
-            band_body: at(10),
-            bor_body: at(11),
-            bxor_body: at(12),
-            bsl_body: at(13),
-            bsr_body: at(14),
-            bnot_body: at(15),
-            bnot_guard: at(16),
-        }
-    }
-
-    /// `get_handle_map_get_badmap()`: map in X0 (ARG1), key in X1 (ARG2); raises
-    /// `{badmap, Map}` from `erlang:map_get/2`. Never returns.
-    pub fn map_get_badmap(&self) -> usize {
-        self.get(GlobalLabels::HandleMapGetBadmap)
-    }
-
-    /// `get_handle_map_get_badkey()`: map in X0 (ARG1), key in X1 (ARG2); raises
-    /// `{badkey, Key}` from `erlang:map_get/2`. Never returns.
-    pub fn map_get_badkey(&self) -> usize {
-        self.get(GlobalLabels::HandleMapGetBadkey)
-    }
-
-    /// `get_handle_map_size_error()`: the argument is in XREG0; raises `{badmap, Term}` from
-    /// `erlang:map_size/1`. Never returns.
-    pub fn map_size_error(&self) -> usize {
-        self.get(GlobalLabels::HandleMapSizeError)
-    }
-}
-
 const ARG4: Gpr = Gpr::x(3);
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:47-101: both shared i_bif fragments update
 // only FCALLS. Guard BIFs that allocate must use heap fragments, as their erts implementations do.
@@ -576,7 +467,7 @@ fn mfa_address(mfa: &'static crate::bif::ErtsCodeMfa) -> u64 {
     std::ptr::from_ref(mfa) as u64
 }
 
-/// Emits the instr_arith.cpp global fragments in [`ArithFragments`] order.
+/// Emits the instr_arith.cpp global fragments in `ARITH_LABELS` order.
 fn emit_arith_fragments(
     code: &mut CodeBuffer,
     raise_exception: arinsal_a64::buf::Label,

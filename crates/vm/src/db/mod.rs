@@ -995,15 +995,14 @@ impl TableReadGuard<'_> {
         memory_words_of(self.counters().read_approx(MEM_COUNTER_ID)).max(0) as usize
     }
 
-    /// Return one `ets:info/2` value. `node` comes from the owning VM.
+    /// Return one `ets:info/2` value.
     pub fn info_item<H: HeapAlloc>(
         &self,
         common: &DbTableCommon,
         key: Atom,
-        node: Term,
         dst: &mut H,
     ) -> Result<Term, EtsError> {
-        self.info_item_with_counters(common, key, node, dst, None)
+        self.info_item_with_counters(common, key, dst, None)
     }
 
     /// `table_info` of `erl_db.c`, with `size` and `memory` taken from a counter snapshot
@@ -1012,7 +1011,6 @@ impl TableReadGuard<'_> {
         &self,
         common: &DbTableCommon,
         key: Atom,
-        node: Term,
         dst: &mut H,
         counters: Option<CounterValues>,
     ) -> Result<Term, EtsError> {
@@ -1060,7 +1058,8 @@ impl TableReadGuard<'_> {
                 }
                 None => int_term(self.memory_words(), dst),
             },
-            atoms::NODE => Ok(copy_term(node, dst)),
+            // Port of erts/emulator/beam/erl_db.c (table_info: `ret = erts_this_dist_entry->sysname`).
+            atoms::NODE => Ok(Term::atom(arinsal_term::this_node().0)),
             atoms::NAMED_TABLE => Ok(bool_term(self.db_table().is_named())),
             atoms::READ_CONCURRENCY => Ok(bool_term(self.read_concurrency())),
             atoms::WRITE_CONCURRENCY if self.protection() == Protection::Private => {
@@ -1150,7 +1149,6 @@ impl TableReadGuard<'_> {
     pub fn info_list_with_counters<H: HeapAlloc>(
         &self,
         common: &DbTableCommon,
-        node: Term,
         dst: &mut H,
         counters: Option<CounterValues>,
     ) -> Result<Term, EtsError> {
@@ -1174,7 +1172,7 @@ impl TableReadGuard<'_> {
         ];
         let mut items = Vec::with_capacity(names.len());
         for name in names {
-            let value = self.info_item_with_counters(common, name, node, dst, counters)?;
+            let value = self.info_item_with_counters(common, name, dst, counters)?;
             items.push(TermBuilder::new(dst).tuple(&[Term::atom(name), value])?);
         }
         Ok(TermBuilder::new(dst).list_from_iter(items))
@@ -1255,7 +1253,7 @@ impl TableReadGuard<'_> {
             ("Read Concurrency", atoms::READ_CONCURRENCY),
         ] {
             let _ = write!(out, "{label}: ");
-            if let Ok(value) = self.info_item(common, item, Term::NIL, &mut hf) {
+            if let Ok(value) = self.info_item(common, item, &mut hf) {
                 print(out, value, -1);
             }
             out.push(b'\n');

@@ -92,8 +92,12 @@ impl BeamGlobalAssembler {
         emit_is_eq_exact_list_shared(&mut self.code).map_err(fail)?;
         self.bind(GlobalLabels::ArithCompareShared)?;
         emit_arith_compare_shared(&mut self.code).map_err(fail)?;
+        self.bind(GlobalLabels::BifElementBodyShared)?;
+        emit_bif_element_body_shared(&mut self.code, raise_exception).map_err(fail)?;
         self.bind(GlobalLabels::BifElementGuardShared)?;
         emit_bif_element_guard_shared(&mut self.code).map_err(fail)?;
+        self.bind(GlobalLabels::HandleElementErrorShared)?;
+        emit_handle_element_error_shared(&mut self.code, raise_exception).map_err(fail)?;
         self.bind(GlobalLabels::BifExportTrap)?;
         emit_bif_export_trap(&mut self.code).map_err(fail)
     }
@@ -154,11 +158,6 @@ impl BeamGlobalAssembler {
         self.get(GlobalLabels::DispatchBif)
     }
 
-    /// Entry of `call_nif_yield_helper`, jumped to by every `call_nif` sequence.
-    pub fn call_nif_yield_helper(&self) -> usize {
-        self.get(GlobalLabels::CallNifYieldHelper)
-    }
-
     /// Fragment entered by the patchable `i_line_breakpoint_trampoline` call.
     pub fn line_breakpoint(&self) -> usize {
         self.get(GlobalLabels::ILineBreakpointTrampolineShared)
@@ -167,11 +166,6 @@ impl BeamGlobalAssembler {
     /// Return address of the shared breakpoint-handler call's cleanup continuation.
     pub fn line_breakpoint_cleanup(&self) -> usize {
         self.get(GlobalLabels::ILineBreakpointCleanup)
-    }
-
-    /// `apply_fun_shared`: unpacks the `apply/2` argument list in X1 into the X registers.
-    pub fn apply_fun_shared(&self) -> usize {
-        self.get(GlobalLabels::ApplyFunShared)
     }
 
     /// Entry of every code index of a fun entry without loaded code (`beam_unloaded_fun`).
@@ -192,22 +186,6 @@ impl BeamGlobalAssembler {
     /// `bif_is_ne_exact_shared`: terms in x0 and x1, `true` or `false` in x0.
     pub fn bif_is_ne_exact_shared(&self) -> usize {
         self.get(GlobalLabels::BifIsNeExactShared)
-    }
-
-    /// `is_eq_exact_list_shared`: terms in x0 and x1, equality in the Z flag.
-    pub fn is_eq_exact_list_shared(&self) -> usize {
-        self.get(GlobalLabels::IsEqExactListShared)
-    }
-
-    /// `bif_element_guard_shared`: position in x0, tuple in x1. The element is returned in x0,
-    /// or `THE_NON_VALUE` with the arguments copied to x2 and x3 when `element/2` fails.
-    pub fn bif_element_guard_shared(&self) -> usize {
-        self.get(GlobalLabels::BifElementGuardShared)
-    }
-
-    /// `arith_compare_shared`: terms in x0 and x1, the relation left in the flags.
-    pub fn arith_compare_shared(&self) -> usize {
-        self.get(GlobalLabels::ArithCompareShared)
     }
 }
 
@@ -339,15 +317,35 @@ fn emit_is_unequal_based_on_tags(code: &mut CodeBuffer) -> Result<(), BufferErro
     })
 }
 
-// Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_element_helper and
-// emit_bif_element_guard_shared), OTP-29.1.1. ARG1 is the 1-based position and ARG2 the tuple;
-// the arguments are also copied to ARG3 and ARG4 so a body caller can raise `badarg` with them.
-fn emit_bif_element_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
-    let fail = code.new_label();
+/// `XREG0`/`XREG1` of a raising guard BIF (erts `XREG0`, `XREG1`).
+const XREG0: Gpr = Gpr::x(25);
+const XREG1: Gpr = Gpr::x(26);
+
+// Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:52-57 (BeamGlobalAssembler::
+// emit_raise_badarg), OTP-29.1.1: `freason = BADARG`, ARG4 = the MFA, `b raise_exception`.
+fn emit_raise_badarg(
+    code: &mut CodeBuffer,
+    raise_exception: Label,
+    mfa: usize,
+) -> Result<(), BufferError> {
     code.emit(|e| {
-        e.mov_reg(Gpr::x(2), ARG1)?;
-        e.mov_reg(Gpr::x(3), ARG2)
+        e.mov_const(TMP1, arinsal_term::exc::EXC_BADARG)?;
+        e.str_uoff(TMP1, Gpr::x(21), process::FREASON as u32)?;
+        e.mov_const(Gpr::x(3), mfa as u64)
     })?;
+    code.b(raise_exception)
+}
+
+/// `erlang:element/2`, the MFA `emit_raise_badarg` names.
+fn element_mfa() -> usize {
+    crate::bif::guard_bif_mfa(0).expect("element/2 MFA descriptor")
+}
+
+// Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:518-543
+// (emit_bif_element_helper), OTP-29.1.1. ARG1 = position (1-based), ARG2 = tuple; returns the
+// element in ARG1, or jumps to `fail`.
+fn emit_bif_element_helper(code: &mut CodeBuffer, fail: Label) -> Result<(), BufferError> {
+    // emit_is_boxed + emit_ptr_val + lea(TMP1, emit_boxed_val): tagged pointer minus the tag.
     code.tbnz(ARG2, 0, fail)?;
     code.emit(|e| {
         e.sub_imm(TMP1, ARG2, 2, false)?;
@@ -361,6 +359,7 @@ fn emit_bif_element_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferErro
         e.ccmp_imm(ARG1, 0xf, 0b0100, Cond::Eq)
     })?;
     code.b_cond(Cond::Eq, fail)?;
+    // Ensure that the position points within the tuple.
     code.emit(|e| {
         e.asr_imm(TMP3, ARG1, 4)?;
         e.cmp_reg(TMP3, TMP2, Shift::Lsr, 6)
@@ -369,12 +368,49 @@ fn emit_bif_element_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferErro
     code.emit(|e| {
         e.ldr_regoff(ARG1, TMP1, TMP3, 3)?;
         e.ret(Gpr::x(30))
+    })
+}
+
+// Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:545-556
+// (emit_bif_element_body_shared), OTP-29.1.1.
+fn emit_bif_element_body_shared(
+    code: &mut CodeBuffer,
+    raise_exception: Label,
+) -> Result<(), BufferError> {
+    let error = code.new_label();
+    emit_bif_element_helper(code, error)?;
+    code.bind(error)?;
+    code.emit(|e| {
+        e.mov_reg(XREG0, ARG1)?;
+        e.mov_reg(XREG1, ARG2)
     })?;
-    code.bind(fail)?;
+    emit_raise_badarg(code, raise_exception, element_mfa())
+}
+
+// Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:558-568
+// (emit_bif_element_guard_shared), OTP-29.1.1.
+fn emit_bif_element_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
+    let error = code.new_label();
+    emit_bif_element_helper(code, error)?;
+    code.bind(error)?;
+    // mov_imm(ARG1, THE_NON_VALUE)
     code.emit(|e| {
         e.mov_reg(ARG1, Gpr::xzr())?;
         e.ret(Gpr::x(30))
     })
+}
+
+// Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:570-575
+// (emit_handle_element_error_shared), OTP-29.1.1.
+fn emit_handle_element_error_shared(
+    code: &mut CodeBuffer,
+    raise_exception: Label,
+) -> Result<(), BufferError> {
+    code.emit(|e| {
+        e.mov_reg(XREG0, ARG1)?;
+        e.mov_reg(XREG1, ARG2)
+    })?;
+    emit_raise_badarg(code, raise_exception, element_mfa())
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_arith_compare_shared),

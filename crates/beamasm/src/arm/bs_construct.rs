@@ -3,6 +3,7 @@
 use super::beam_asm::{ERL_BITS_STATE_REF, TMP1, load_x_reg_array, tmp_mem_ref};
 use super::bs_match::emit_bs_runtime_call;
 use crate::Update;
+use crate::beam_asm_global::GlobalLabels;
 use crate::common::bs::{
     BscAction, BscInfo, BscReason, BscSegment, BscValue, ERL_ONHEAP_BITS_LIMIT, SMALL_BITS,
     beam_jit_bsc_combine_segments, beam_jit_bsc_init, update_bsc_reason_info,
@@ -71,10 +72,10 @@ fn bsc_put_integer(flags: u64) -> usize {
 
 impl BeamModuleAssembler {
     /// Allocates a writable binary for later appends.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:983-1000, OTP-29.1.1.
-    pub fn emit_bs_init_writable(&mut self, src: ArgVal) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_bs_init_writable), OTP-29.1.1.
+    pub fn emit_bs_init_writable(&mut self) -> Result<(), ModuleError> {
         self.code.emit(|e| e.mov_reg(ARG1, C_P))?;
-        self.mov_arg_to_reg(ARG2, src)?;
+        self.mov_arg_to_reg(ARG2, ArgVal::xreg(0))?;
         let update = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
         emit_bs_runtime_call(
             self,
@@ -120,15 +121,16 @@ impl BeamModuleAssembler {
         Ok(())
     }
     /// Sizes and allocates a bitstring, then builds its segments in order.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1442-2494, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_create_bin), OTP-29.1.1.
     pub fn emit_i_bs_create_bin(
         &mut self,
-        fail: u32,
-        alloc: u32,
-        live: u32,
+        fail: ArgVal,
+        alloc: ArgVal,
+        live0: ArgVal,
         dst: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        let (fail, alloc, live) = (fail.val as u32, alloc.val as u32, live0.val as u32);
         let mut segments = beam_jit_bsc_init(args);
         let mut num_bits = 0u64;
         let mut estimated_num_bits = 0u64;
@@ -184,7 +186,7 @@ impl BeamModuleAssembler {
             let past_error = self.code.new_label();
             self.code.b(past_error)?;
             self.code.bind(error)?;
-            self.fragment_call(self.yield_fragments.bs_create_bin_error_shared)?;
+            self.fragment_call(self.ga(GlobalLabels::BsCreateBinErrorShared))?;
             self.last_error_offset = self.code.offset();
             self.code.bind(past_error)?;
             Some(error)
@@ -490,7 +492,7 @@ impl BeamModuleAssembler {
                 &[],
             )?;
             if self.bsc_compatible_unit(seg) {
-                let schedule = self.fragment_label(self.yield_fragments.do_schedule);
+                let schedule = self.fragment_label(self.ga(GlobalLabels::DoSchedule));
                 self.code.cbz(ARG1, schedule)?;
             } else {
                 let good = self.code.new_label();
@@ -510,7 +512,7 @@ impl BeamModuleAssembler {
                 })?;
                 self.code
                     .b_cond(Cond::Eq, error.expect("append operand error"))?;
-                self.fragment_branch(self.yield_fragments.do_schedule)?;
+                self.fragment_branch(self.ga(GlobalLabels::DoSchedule))?;
                 self.code.bind(good)?;
             }
         } else if seg.type_ == PRIVATE_APPEND {
@@ -561,7 +563,7 @@ impl BeamModuleAssembler {
                 let data_words = num_bits.div_ceil(64);
                 let heap_words = 2 + data_words;
                 allocated_size = (data_words * 8) as i64;
-                self.emit_test_heap(alloc + heap_words as u32, live)?;
+                self.emit_gc_test(0, alloc + heap_words as u32, live)?;
                 self.code.emit(|e| {
                     e.mov_const(TMP1, HEAP_BITS_HEADER_ZERO + data_words * 64)?;
                     e.mov_const(TMP2, num_bits)?;
@@ -585,7 +587,7 @@ impl BeamModuleAssembler {
                 e.mov_const(ARG5, u64::from(alloc))?;
                 e.mov_const(ARG6, u64::from(live))
             })?;
-            self.fragment_call(self.yield_fragments.bs_init_bits_shared)?;
+            self.fragment_call(self.ga(GlobalLabels::BsInitBitsShared))?;
         }
         Ok(allocated_size)
     }
@@ -614,7 +616,7 @@ impl BeamModuleAssembler {
             if src != ARG1 {
                 self.code.emit(|e| e.mov_reg(ARG1, src))?;
             }
-            self.fragment_call(self.yield_fragments.get_sint64_shared)?;
+            self.fragment_call(self.ga(GlobalLabels::GetSint64Shared))?;
             self.code.emit(|e| {
                 if width == 64 {
                     e.mov_reg(ARG8, ARG1)
@@ -691,7 +693,7 @@ impl BeamModuleAssembler {
                     .emit(|e| e.mov_const(ARG3, (bit_offset & 7) as u64))?;
             }
             self.code.emit(|e| e.mov_const(ARG4, size as u64))?;
-            self.fragment_call(self.yield_fragments.store_unaligned)?;
+            self.fragment_call(self.ga(GlobalLabels::StoreUnaligned))?;
             if bit_offset < 0 {
                 self.code.b(done)?;
             }
@@ -1071,7 +1073,7 @@ impl BeamModuleAssembler {
             e.cmp_imm(ARG1, 0x80, false)
         })?;
         self.code.b_cond(Cond::Cc, prepare_store)?;
-        self.fragment_call(self.yield_fragments.construct_utf8_shared)?;
+        self.fragment_call(self.ga(GlobalLabels::ConstructUtf8Shared))?;
         self.code.bind(prepare_store)?;
         self.update_bin_state(ARG3, bit_offset, -1, Some(ARG4))?;
 

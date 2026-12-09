@@ -456,7 +456,7 @@ pub(crate) fn create_port(
     let drv_port = handle.arc();
     let port = raw::publish_created_port(creator, &drv_port, || {
         drv_port.set_parallelism(parallelism);
-        let Some(port_id) = erts_port().insert(handle.clone()) else {
+        let Some(port_id) = erts_port().new_port_element(handle.clone()) else {
             crate::ddll::port_closed(&driver);
             return None;
         };

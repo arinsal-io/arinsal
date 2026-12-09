@@ -334,7 +334,7 @@ fn xports_list_free(block: NonNull<XPort>) {
 
 /// Read `prt->common.id`, assigned before the table publishes the port.
 pub(crate) fn port_id(port: &Port) -> arinsal_term::Term {
-    let word = port.id.load(std::sync::atomic::Ordering::Relaxed);
+    let word = port.common.id.load(std::sync::atomic::Ordering::Relaxed);
     // SAFETY: Port::new and Port::init_id only write tagged Term values.
     unsafe { arinsal_term::Term::from_raw_bits(word) }
 }

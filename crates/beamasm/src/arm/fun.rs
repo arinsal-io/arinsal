@@ -43,6 +43,31 @@ pub enum FunCallTag {
     Lambda(u32),
 }
 
+/// `i_call_fun2`'s `Tag`: the lambda's fun entry (`'F'`), or `am_safe`/`am_unsafe` (`'a'`).
+// Port of erts/emulator/beam/jit/arm/instr_fun.cpp:402-455 (`Tag.isLambda()`,
+// `Tag.as<ArgImmed>().get() == am_safe`), OTP-29.1.1.
+fn fun_call_tag(tag: ArgVal) -> Result<FunCallTag, ModuleError> {
+    const SAFE: u64 = arinsal_term::Term::atom(arinsal_term::atoms::SAFE).word();
+    const UNSAFE: u64 = arinsal_term::Term::atom(arinsal_term::atoms::UNSAFE).word();
+    match tag {
+        ArgVal {
+            ty: Type::FunEntry,
+            val,
+        } => Ok(FunCallTag::Lambda(val as u32)),
+        ArgVal {
+            ty: Type::Immediate,
+            val: SAFE,
+        } => Ok(FunCallTag::DynamicSafe),
+        ArgVal {
+            ty: Type::Immediate,
+            val: UNSAFE,
+        } => Ok(FunCallTag::Dynamic),
+        _ => Err(ModuleError::InvalidOperand(
+            "call_fun2 tag must be safe, unsafe or a fun entry",
+        )),
+    }
+}
+
 /// The register holding the fun of an `i_call_fun`: X registers above the register cache
 /// live in the scheduler's X array.
 fn fun_register(arity: u8) -> ArgVal {
@@ -72,14 +97,17 @@ impl BeamModuleAssembler {
     }
 
     /// Allocates a local fun with an `ArgLambda` slot resolved by the loader.
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:211, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:211-251 (emit_i_make_fun3), OTP-29.1.1.
     pub fn emit_i_make_fun3(
         &mut self,
+        lambda: ArgVal,
         dst: ArgVal,
-        lambda: u32,
-        arity: u8,
+        arity: ArgVal,
+        num_free: ArgVal,
         env: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        debug_assert_eq!(num_free.val as usize, env.len());
+        let (lambda, arity) = (lambda.val as u32, arity.val as u8);
         if env.len() > u8::MAX as usize || arity as usize + env.len() >= 64 {
             return Err(ModuleError::InvalidOperand(
                 "invalid fun arity or environment size",
@@ -116,8 +144,28 @@ impl BeamModuleAssembler {
     }
 
     /// Emits an environment-unpacking entry for a statically known lambda.
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:167-205, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:167-205 (emit_i_lambda_trampoline),
+    // OTP-29.1.1.
     pub fn emit_i_lambda_trampoline(
+        &mut self,
+        lambda: ArgVal,
+        lbl: ArgVal,
+        arity: ArgVal,
+        num_free: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.lambda_trampoline(
+            lambda.val as u32,
+            lbl.val as u32,
+            arity.val.min(u64::from(u8::MAX)) as u8,
+            num_free.val.min(u64::from(u8::MAX)) as u8,
+        )
+    }
+
+    /// The trampoline of lambda `lambda`: unpacks its `num_free` environment values, then
+    /// jumps to `target`.
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:167-205 (emit_i_lambda_trampoline),
+    // OTP-29.1.1.
+    fn lambda_trampoline(
         &mut self,
         lambda: u32,
         target: u32,
@@ -156,42 +204,70 @@ impl BeamModuleAssembler {
         }
         let label = self.label(target);
         self.code.b(label)?;
+        self.code.mark_unreachable();
         Ok(())
     }
 
     /// Calls a fun with arity taken from the `i_call_fun` operand.
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:457-462, OTP-29.1.1
-    pub fn emit_i_call_fun(&mut self, arity: u8) -> Result<(), ModuleError> {
-        self.emit_i_call_fun2(FunCallTag::Dynamic, arity, fun_register(arity))
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:457-462 (emit_i_call_fun), OTP-29.1.1.
+    pub fn emit_i_call_fun(&mut self, arity: ArgVal) -> Result<(), ModuleError> {
+        let arity = arity.val.min(u64::from(u8::MAX)) as u8;
+        self.emit_fun_call(FunCallTag::Dynamic, arity, fun_register(arity), false, 0)
     }
 
     /// Tail-calls a fun with arity taken from the `i_call_fun` operand.
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:464-470, OTP-29.1.1
-    pub fn emit_i_call_fun_last(&mut self, arity: u8, deallocate: u32) -> Result<(), ModuleError> {
-        self.emit_i_call_fun2_last(FunCallTag::Dynamic, arity, fun_register(arity), deallocate)
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:464-470 (emit_i_call_fun_last),
+    // OTP-29.1.1.
+    pub fn emit_i_call_fun_last(
+        &mut self,
+        arity: ArgVal,
+        deallocate: ArgVal,
+    ) -> Result<(), ModuleError> {
+        let arity = arity.val.min(u64::from(u8::MAX)) as u8;
+        let deallocate = deallocate.val as u32;
+        self.emit_fun_call(
+            FunCallTag::Dynamic,
+            arity,
+            fun_register(arity),
+            true,
+            deallocate,
+        )
     }
 
     /// Calls a statically tagged lambda or dynamically resolved fun.
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:402-423, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:402-423 (emit_i_call_fun2), OTP-29.1.1.
     pub fn emit_i_call_fun2(
         &mut self,
-        tag: FunCallTag,
-        arity: u8,
+        tag: ArgVal,
+        arity: ArgVal,
         func: ArgVal,
     ) -> Result<(), ModuleError> {
+        let tag = fun_call_tag(tag)?;
+        let arity = arity.val.min(u64::from(u8::MAX)) as u8;
         self.emit_fun_call(tag, arity, func, false, 0)
     }
 
     /// Deallocates the frame and tail-calls a statically tagged or dynamic fun.
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:425-455, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:425-455 (emit_i_call_fun2_last),
+    // OTP-29.1.1.
     pub fn emit_i_call_fun2_last(
         &mut self,
-        tag: FunCallTag,
-        arity: u8,
+        tag: ArgVal,
+        arity: ArgVal,
         func: ArgVal,
-        deallocate: u32,
+        deallocate: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_fun_call(tag, arity, func, true, deallocate)
+        let tag = fun_call_tag(tag)?;
+        let arity = arity.val.min(u64::from(u8::MAX)) as u8;
+        self.emit_fun_call(tag, arity, func, true, deallocate.val as u32)
+    }
+
+    /// `i_lambda_error Dummy`: a pseudo-instruction that signals a lambda load error and
+    /// never runs.
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:473-475 (emit_i_lambda_error),
+    // OTP-29.1.1.
+    pub fn emit_i_lambda_error(&mut self, _dummy: ArgVal) -> Result<(), ModuleError> {
+        self.emit_nyi(c"emit_i_lambda_error")
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:402-455 (emit_i_call_fun2,
@@ -213,6 +289,7 @@ impl BeamModuleAssembler {
                     self.deallocate(deallocate)?;
                     self.emit_leave_frame()?;
                     self.code.b(trampoline)?;
+                    self.code.mark_unreachable();
                 } else {
                     // erlang_call (beam_asm.hpp:310-332): `bl` keeps the return-address
                     // predictor paired with the callee's `ret`.
@@ -225,7 +302,12 @@ impl BeamModuleAssembler {
                 // with this arity (erts ARG3).
                 self.code
                     .emit(|e| e.mov_const(Gpr::x(2), FUN_SUBTAG | (u64::from(arity) << 8)))?;
-                self.emit_call_fun(tag == FunCallTag::DynamicSafe, tail, deallocate)
+                self.emit_call_fun(tag == FunCallTag::DynamicSafe, tail, deallocate)?;
+                if tail {
+                    // instr_fun.cpp:446 (emit_i_call_fun2_last).
+                    self.code.mark_unreachable();
+                }
+                Ok(())
             }
         }
     }
@@ -248,7 +330,7 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.and_imm(Gpr::x(9), Gpr::x(3), !7))?;
         if !skip_header_test {
             // Load the error fragment into TMP1 so that any failed test lands there.
-            let error = self.fragment_label(self.yield_fragments.handle_call_fun_error);
+            let error = self.fragment_label(self.ga(GlobalLabels::HandleCallFunError));
             self.code.adr(TMP1, error)?;
         }
         // The `handle_call_fun_error` and `unloaded_fun` fragments expect the current pc in

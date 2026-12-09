@@ -344,10 +344,18 @@ fn gather_msacc_res_trap() -> &'static arinsal_term::ExportEntry {
 static GATHER_IO_BYTES_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
 
-/// Initialize the exported continuations owned by `erts_bif_info_init`.
-// Port of erts/emulator/beam/erl_bif_info.c:6462-6465, OTP-29.1.1.
-pub(crate) fn init_trap_exports() {
-    // Port of erl_bif_info.c:6456-6457 (erts_bif_info_init), OTP-29.1.1.
+/// `get_internal_state_blocked`: `erts_internal:get_internal_state_blocked/1`, which
+/// `erts_debug:get_internal_state(node_and_dist_references)` traps to.
+// Port of erts/emulator/beam/erl_bif_info.c:86 (get_internal_state_blocked), OTP-29.1.1.
+static GET_INTERNAL_STATE_BLOCKED: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// The exports `erts_bif_info_init` puts, in its order: the export table lists them in
+/// creation order, so `get_module_info(Mod, exports)` shows the order of erts.
+// Port of erts/emulator/beam/erl_bif_info.c:6447-6474 (erts_bif_info_init), OTP-29.1.1.
+pub(crate) fn erts_bif_info_init() {
+    // alloc_info_trap, alloc_sizes_trap.
+    crate::natives::erl_alloc::alloc_info::init_trap_exports();
     crate::bif_traps::init_export_ref(
         &GATHER_SCHED_WALL_TIME_RES_TRAP,
         "erts_internal",
@@ -360,7 +368,6 @@ pub(crate) fn init_trap_exports() {
         "gather_gc_info_result",
         1,
     );
-    // Port of erl_bif_info.c:6458-6459 (erts_bif_info_init), OTP-29.1.1.
     crate::bif_traps::init_export_ref(&GATHER_IO_BYTES_TRAP, "erts_internal", "gather_io_bytes", 2);
     crate::bif_traps::init_export_ref(
         &GATHER_MSACC_RES_TRAP,
@@ -369,17 +376,31 @@ pub(crate) fn init_trap_exports() {
         2,
     );
     crate::bif_traps::init_export_ref(
+        &GATHER_SYSTEM_CHECK_RESULT_TRAP,
+        "erts_internal",
+        "gather_system_check_result",
+        1,
+    );
+    crate::bif_traps::init_export_ref(
         &IS_PROCESS_ALIVE_TRAP,
         "erts_internal",
         "is_process_alive",
         1,
     );
     crate::bif_traps::init_export_ref(
-        &GATHER_SYSTEM_CHECK_RESULT_TRAP,
+        &GET_INTERNAL_STATE_BLOCKED,
         "erts_internal",
-        "gather_system_check_result",
+        "get_internal_state_blocked",
         1,
     );
+}
+
+/// `get_internal_state_blocked`, the target of `BIF_TRAP1` in `erts_debug_get_internal_state_1`.
+pub(crate) fn get_internal_state_blocked_export() -> &'static arinsal_term::ExportEntry {
+    GET_INTERNAL_STATE_BLOCKED
+        .get()
+        .copied()
+        .expect("get_internal_state_blocked export initialized by erl_init")
 }
 
 fn is_process_alive_trap_export() -> &'static arinsal_term::ExportEntry {

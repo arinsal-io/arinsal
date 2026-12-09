@@ -64,6 +64,12 @@ pub struct ErtsDriverHead {
 pub struct ErtsPortHead {
     /// `prt->common.id`: tagged internal port term.
     pub id: AtomicU64,
+    /// `prt->common.refc`.
+    pub refc: std::sync::atomic::AtomicUsize,
+    /// `prt->common.timer`.
+    pub timer: AtomicU64,
+    /// `prt->common.u.alive.started_interval`.
+    pub started_interval: AtomicU64,
     /// `prt->drv_ptr`: pointer to the port's `erts_driver_t`.
     pub drv_ptr: *const ErtsDriverHead,
 }

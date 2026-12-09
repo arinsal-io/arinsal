@@ -258,7 +258,7 @@ impl Process {
                     // erts_port_exit(NULL, FORCE_SCHED | BROKEN_LINK, prt, c_p->common.id,
                     // reason, NULL) of a port that is not closing or exiting.
                     let from = p.pid();
-                    crate::port::erts_port().lookup(
+                    crate::port::erts_port().lookup_port(
                         lnk.view().other(),
                         crate::drv::SFLGS_INVALID_LOOKUP,
                         |prt| crate::port::drv_sig::exit_for_process_termination(prt, from, reason),

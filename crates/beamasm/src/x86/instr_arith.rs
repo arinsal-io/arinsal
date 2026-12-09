@@ -1854,10 +1854,12 @@ mod tests {
         };
 
         let mut assembler = BeamModuleAssembler::new(1);
-        assembler.beam_types.push(crate::common::types::ArgType {
-            union_bits: type_id::NUMBER,
-            ..crate::common::types::ArgType::ANY
-        });
+        assembler
+            .test_file
+            .push_type(crate::common::types::ArgType {
+                union_bits: type_id::NUMBER,
+                ..crate::common::types::ArgType::ANY
+            });
         let fail = assembler.asm.new_label();
         if emit(&mut assembler, fail).is_err() {
             return false;

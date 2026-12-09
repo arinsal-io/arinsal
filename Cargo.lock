@@ -90,6 +90,7 @@ name = "arinsal_beamops"
 version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
+ "arinsal_arith",
  "arinsal_beam",
  "arinsal_difftest",
  "arinsal_etf",

@@ -6,7 +6,7 @@
     "args": 0,
     "arith": 33,
     "beam": 6,
-    "beamasm": 48,
+    "beamasm": 49,
     "beamjit": 9,
     "beamops": 14,
     "bits": 2,
@@ -33,7 +33,7 @@
     "term": 704,
     "test_child": 3,
     "thr_progress": 104,
-    "vm": 2054,
+    "vm": 2061,
     "x64": 20,
     "zlib-sys": 3
   }

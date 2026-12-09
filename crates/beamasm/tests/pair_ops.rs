@@ -9,7 +9,7 @@ fn assert_size(
     expected: usize,
     emit: impl FnOnce(&mut BeamModuleAssembler) -> Result<(), ModuleError>,
 ) {
-    let mut asm = BeamModuleAssembler::new();
+    let mut asm = BeamModuleAssembler::new(ga());
     let before = asm.code_offset();
     emit(&mut asm).unwrap();
     assert_eq!(asm.code_offset() - before, expected);
@@ -57,14 +57,24 @@ fn swap_of_adjacent_y_registers_is_one_ldp_and_one_stp() {
 #[test]
 fn get_two_tuple_elements_is_one_ldp_from_the_tuple_pointer() {
     assert_size(4, |asm| {
-        asm.emit_get_two_tuple_elements(ArgVal::xreg(0), 8, ArgVal::xreg(1), ArgVal::xreg(2))
+        asm.emit_get_two_tuple_elements(
+            ArgVal::xreg(0),
+            ArgVal::word(8),
+            ArgVal::xreg(1),
+            ArgVal::xreg(2),
+        )
     });
 }
 
 #[test]
 fn get_tuple_element_swap_is_a_move_and_a_load() {
     assert_size(8, |asm| {
-        asm.emit_get_tuple_element_swap(ArgVal::xreg(0), 16, ArgVal::xreg(1), ArgVal::xreg(2))
+        asm.emit_get_tuple_element_swap(
+            ArgVal::xreg(0),
+            ArgVal::word(16),
+            ArgVal::xreg(1),
+            ArgVal::xreg(2),
+        )
     });
 }
 
@@ -116,6 +126,28 @@ fn init_yregs_of_four_slots_is_one_vector_pair_store() {
 #[test]
 fn put_list_deallocate_reads_y0_with_a_post_index_load() {
     assert_size(12, |asm| {
-        asm.emit_put_list_deallocate(ArgVal::yreg(0), ArgVal::xreg(1), ArgVal::xreg(2), 1)
+        asm.emit_put_list_deallocate(
+            ArgVal::yreg(0),
+            ArgVal::xreg(1),
+            ArgVal::xreg(2),
+            ArgVal::word(1),
+        )
     });
+}
+
+/// The process-wide fragments (`ga`) every module assembler calls.
+fn ga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
+    static GA: std::sync::OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
+        std::sync::OnceLock::new();
+    GA.get_or_init(|| {
+        arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::new(
+            arinsal_beamasm::beam_asm_global::ProcessOffsets {
+                state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
+                sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
+                message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
+                def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+            },
+        )
+        .unwrap()
+    })
 }

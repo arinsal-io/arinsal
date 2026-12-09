@@ -13,7 +13,6 @@ use crate::code_ix::{
     release_code_stage_permission, try_seize_code_load_permission, try_seize_code_mod_permission,
     try_seize_code_stage_permission,
 };
-use crate::load::PrepareLoadingError;
 use crate::module::{
     Module, erts_get_module, erts_put_module, erts_rlock_old_code, erts_rwlock_old_code,
 };
@@ -31,10 +30,14 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 // Port of erts/emulator/beam/beam_bif_load.c (sys_proc_outstanding_req_limit), OTP-29.1.1.
 static SYS_PROC_OUTSTANDING_REQ_LIMIT: AtomicU64 = AtomicU64::new(0);
 
-/// Initialize the outstanding request limit in `erts_beam_bif_load_init`.
-pub(crate) fn init_outstanding_system_requests_limit(limit: u64) {
+/// `erts_beam_bif_load_init`: the outstanding request limit, `init_release_literal_areas`
+/// and `init_purge_state`, in that order.
+// Port of erts/emulator/beam/beam_bif_load.c:104-111 (erts_beam_bif_load_init), OTP-29.1.1.
+pub(crate) fn erts_beam_bif_load_init(limit: u64) {
     assert!((1..u64::from(arinsal_term::ptab::PTAB_MAX_SIZE)).contains(&limit));
     SYS_PROC_OUTSTANDING_REQ_LIMIT.store(limit, Ordering::Relaxed);
+    init_release_literal_areas();
+    init_purge_state();
 }
 
 /// `erts_get_outstanding_system_requests_limit` of `beam_bif_load.c`.
@@ -70,9 +73,32 @@ struct CommitterState {
     barrier: crate::code_ix::ErtsCodeBarrier,
 }
 
+/// `purge_state.pending_purge_lambda`: `erts_code_purger:pending_purge_lambda/3`.
+// Port of erts/emulator/beam/beam_bif_load.c:56,86 (purge_state), OTP-29.1.1.
+static PENDING_PURGE_LAMBDA_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> = OnceLock::new();
+
+/// `init_purge_state`: the export of the purger's retry function.
+// Port of erts/emulator/beam/beam_bif_load.c:78-99 (init_purge_state), OTP-29.1.1.
+fn init_purge_state() {
+    crate::bif_traps::init_export_ref(
+        &PENDING_PURGE_LAMBDA_EXPORT,
+        "erts_code_purger",
+        "pending_purge_lambda",
+        3,
+    );
+}
+
+/// `erts_suspend_process_on_pending_purge_lambda` returns this export for the retry.
+pub(crate) fn pending_purge_lambda_export() -> &'static arinsal_term::ExportEntry {
+    PENDING_PURGE_LAMBDA_EXPORT
+        .get()
+        .copied()
+        .expect("pending_purge_lambda export initialized by erl_init")
+}
+
 /// Initialize the `erts_internal` continuation installed by `init_release_literal_areas`.
 // Port of erts/emulator/beam/beam_bif_load.c:1575,1604 (init_release_literal_areas), OTP-29.1.1.
-pub(crate) fn init_trap_exports() {
+fn init_release_literal_areas() {
     crate::bif_traps::init_export_ref(
         &WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT,
         "erts_internal",
@@ -587,7 +613,6 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     let Some(module) = args.first().and_then(|arg| arg.as_atom()) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let name = global_atoms().text(module).expect("atom text").to_string();
     let Some(&binary) = args.get(1) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
@@ -597,56 +622,19 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         let stp = magic
             .downcast_ref::<LoaderState>()
             .expect("allocated loader state");
-        crate::load::erts_prepare_loading(stp, group_leader, module, bytes)?;
-        Ok(magic)
+        crate::load::erts_prepare_loading(stp, group_leader, module, bytes).map(|()| magic)
     }) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    let magic = match prepared {
-        Ok(magic) => magic,
-        Err(error) => {
-            match error {
-                PrepareLoadingError::Load { line, text } => {
-                    report_beam_load_error(p.process(), &name, BeamLoadReason { line, text });
-                }
-                PrepareLoadingError::Compile(
-                    arinsal_beamjit::CompileError::Parse(message)
-                    | arinsal_beamjit::CompileError::Assemble(message),
-                ) if message.contains("opcode") => {
-                    report_beam_load_error(
-                        p.process(),
-                        &name,
-                        BeamLoadReason {
-                            line: 436,
-                            text: "invalid opcode".to_owned(),
-                        },
-                    );
-                }
-                _ => {}
-            }
-            return make_tuple(p, &[Term::atom(atoms::ERROR), Term::atom(atoms::BADFILE)]);
-        }
+    // The loader reported a `BeamLoadError*` at its site (`beam_load_report_error`).
+    let Ok(magic) = prepared else {
+        return make_tuple(p, &[Term::atom(atoms::ERROR), Term::atom(atoms::BADFILE)]);
     };
     // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_prepare_loading_2),
     // OTP-29.1.1: `HAlloc(BIF_P, ERTS_MAGIC_REF_THING_SIZE)` takes a heap fragment when the
     // young heap is full, so no collection happens here. The magic binary charges
     // `orig_size` of `erts_alloc_loader_state` (beam_load.c) to the virtual binary heap.
     TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(magic)
-}
-
-// Port of erts/emulator/beam/beam_load.c:372-414 (beam_load_report_error), OTP-29.1.1.
-fn report_beam_load_error(p: &Process, module: &str, reason: BeamLoadReason) {
-    let group_leader = p.heap.abi.group_leader;
-    let text = format!(
-        "beam/beam_load.c({}): Error loading module {}:\n  {}\n",
-        reason.line, module, reason.text
-    );
-    crate::utils::send_error_to_logger_str(group_leader, &text);
-}
-
-struct BeamLoadReason {
-    line: u16,
-    text: String,
 }
 
 // Port of erts/emulator/beam/beam_bif_load.c:340-372 (finish_loading_1), OTP-29.1.1.

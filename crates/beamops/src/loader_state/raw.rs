@@ -23,7 +23,12 @@ unsafe extern "Rust" {
     pub safe fn erts_active_export_entry(mfa: (Atom, Atom, u32)) -> Option<&'static ExportEntry>;
     /// `bif_table`.
     pub safe static bif_table: [BifEntry; BIF_SIZE];
+    /// `erts_send_error_to_logger(gleader, dsbuf)` of utils.c.
+    pub safe fn erts_send_error_to_logger(gleader: arinsal_term::Term, text: &str);
 }
+
+/// Signature of `erts_send_error_to_logger` (global.h), checked at its definition.
+pub type ErtsSendErrorToLoggerFn = fn(arinsal_term::Term, &str);
 
 /// Signature of `erts_active_export_entry`, checked at its definition.
 pub type ErtsActiveExportEntryFn = fn((Atom, Atom, u32)) -> Option<&'static ExportEntry>;
@@ -31,6 +36,7 @@ pub type ErtsActiveExportEntryFn = fn((Atom, Atom, u32)) -> Option<&'static Expo
 pub type BifTable = [BifEntry; BIF_SIZE];
 
 const _: ErtsActiveExportEntryFn = erts_active_export_entry;
+const _: ErtsSendErrorToLoggerFn = erts_send_error_to_logger;
 const _: fn() -> &'static BifTable = || &bif_table;
 
 /// `INVALID_LAMBDA_INDEX`.
@@ -184,14 +190,15 @@ impl LoaderState {
     }
 
     /// The code header, the labels, the lambda literals, the (empty) BIF imports and the line
-    /// tables of `beam_load_prepare_emit`. `false` when a lambda label is defined twice or is not
-    /// a label of the module; what was allocated is freed by [`Self::beam_load_prepared_dtor`].
+    /// tables of `beam_load_prepare_emit`. `Err(label)` when the label of a lambda is defined
+    /// twice or is not a label of the module; what was allocated is freed by
+    /// [`Self::beam_load_prepared_dtor`].
     // Port of erts/emulator/beam/jit/asm_load.c:47-195 (beam_load_prepare_emit), OTP-29.1.1.
     pub(crate) fn prepare_tables(
         &mut self,
         debugger_flags: u64,
         erts_coverage_mode: CoverageMode,
-    ) -> bool {
+    ) -> Result<(), i32> {
         debug_assert!(self.load_hdr.is_null() && self.labels.is_null());
         let num_functions = self.beam.code.function_count as usize;
         self.codev_size = num_functions as i32 + 1;
@@ -252,12 +259,12 @@ impl LoaderState {
         });
         self.lambda_literals = prepared_new(self.beam.lambdas.count(), |_| NO_LAMBDA_LITERAL);
         for i in 0..self.beam.lambdas.count() {
-            let label = self.beam.lambdas.entries()[i].label as usize;
-            let Some(label) = self.labels_mut().get_mut(label) else {
-                return false;
+            let lambda_label = self.beam.lambdas.entries()[i].label;
+            let Some(label) = self.labels_mut().get_mut(lambda_label as usize) else {
+                return Err(lambda_label);
             };
             if label.lambda_index != INVALID_LAMBDA_INDEX {
-                return false;
+                return Err(lambda_label);
             }
             label.lambda_index = i as i32;
         }
@@ -285,7 +292,7 @@ impl LoaderState {
             });
             self.func_line = prepared_new(num_functions, |_| 0_u32);
         }
-        true
+        Ok(())
     }
 
     /// `f(tmp_op->op, tmp_op->a, stp)` with `tmp_op = stp->genop`, as `load_code` hands the

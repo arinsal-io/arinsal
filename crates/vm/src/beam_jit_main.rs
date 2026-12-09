@@ -242,14 +242,14 @@ pub(crate) fn beamasm_emit_call_nif(
 ) -> Result<(), crate::VmError> {
     #[cfg(target_arch = "aarch64")]
     {
-        let helper = crate::beamasm_integration::call_nif_yield_helper()
-            .ok_or_else(|| crate::VmError::Unsupported("call_nif_yield_helper fragment".into()))?;
+        let bga = crate::beamasm_integration::bga()
+            .ok_or_else(|| crate::VmError::Unsupported("beamasm global assembler".into()))?;
         arinsal_beamasm::module::beamasm_emit_call_nif(
             (info.mfa.module, info.mfa.function, info.mfa.arity as u8),
             normal_fptr as u64,
             lib as u64,
             dirty_fptr as u64,
-            helper,
+            bga,
             buff,
         )
         .map_err(|error| crate::VmError::Unsupported(format!("beamasm_emit_call_nif: {error:?}")))

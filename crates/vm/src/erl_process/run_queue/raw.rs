@@ -12,10 +12,7 @@
 use std::cell::UnsafeCell;
 use std::mem::{align_of, size_of};
 use std::ptr::NonNull;
-use std::sync::OnceLock;
-use std::sync::atomic::{
-    AtomicI32, AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
-};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::drv::Port;
 use crate::drv::ports::raw::{PortList, PortPtr};
@@ -91,28 +88,40 @@ impl ErtsRunQueue {
     }
 }
 
-/// The published contiguous migration path block (`erts_migration_paths`).
-// Port of erts/emulator/beam/erl_process.c (ErtsMigrationPaths), OTP-29.1.1.
+/// `mpaths`: the block size, the free list and the retired list of migration path blocks,
+/// guarded by `balance_info.update_mtx`.
+// Port of erts/emulator/beam/erl_process.c:4787-4794 (mpaths), OTP-29.1.1.
 pub(crate) struct MigrationPaths {
-    len: usize,
     pool: UnsafeCell<MigrationPathPool>,
-    stride: usize,
 }
 
-// Port of erts/emulator/beam/erl_process.c (erts_migration_paths, mpaths), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_process.c:4785 (erts_migration_paths) and 4787 (mpaths),
+// OTP-29.1.1.
 static ERTS_MIGRATION_PATHS: AtomicPtr<MigrationPathBlock> = AtomicPtr::new(std::ptr::null_mut());
-static MPATHS: OnceLock<MigrationPaths> = OnceLock::new();
+static MPATHS: MigrationPaths = MigrationPaths {
+    pool: UnsafeCell::new(MigrationPathPool {
+        size: 0,
+        len: 0,
+        free: std::ptr::null_mut(),
+        retired_first: std::ptr::null_mut(),
+        retired_last: std::ptr::null_mut(),
+    }),
+};
 
+/// Port of erts/emulator/beam/erl_process.c:4797 (init_migration_paths), OTP-29.1.1.
 pub(crate) fn init_migration_paths() {
-    let (pool, current) = MigrationPaths::new(crate::balance::no_run_queues());
-    assert!(MPATHS.set(pool).is_ok());
+    let current = MPATHS.init(crate::balance::no_run_queues());
     ERTS_MIGRATION_PATHS.store(current, Ordering::Release);
 }
 
 #[inline]
 pub(crate) fn migration_paths() -> &'static MigrationPaths {
-    MPATHS.get().expect("migration path pool initialized")
+    &MPATHS
 }
+
+/// The block `publish_with` replaced; [`MigrationPaths::retire_mpaths`] retires it.
+#[must_use]
+pub(crate) struct OldMpaths(*mut MigrationPathBlock);
 
 /// `erts_get_migration_paths_managed()`: read `erts_migration_paths` on a managed
 /// scheduler thread without checking managed status.
@@ -146,6 +155,10 @@ struct MigrationPathBlock {
 }
 
 struct MigrationPathPool {
+    /// `mpaths.size`: the cache-line aligned size of one block.
+    size: usize,
+    /// `erts_no_schedulers` paths per block.
+    len: usize,
     free: *mut MigrationPathBlock,
     retired_first: *mut MigrationPathBlock,
     retired_last: *mut MigrationPathBlock,
@@ -156,15 +169,12 @@ struct MigrationPathPool {
 unsafe impl Send for MigrationPathBlock {}
 // SAFETY: pool links are only accessed while Balance.state is held.
 unsafe impl Send for MigrationPathPool {}
-// SAFETY: the initialized pool moves into MPATHS before threads start, and callers take
-// Balance.state before accessing it.
-unsafe impl Send for MigrationPaths {}
 // SAFETY: published blocks are immutable; pool links are serialized by Balance.state.
 unsafe impl Sync for MigrationPaths {}
 
 impl MigrationPaths {
     /// Install the initial zeroed migration path block.
-    fn new(len: usize) -> (Self, *mut MigrationPathBlock) {
+    fn init(&self, len: usize) -> *mut MigrationPathBlock {
         let stride = align_up(
             block_paths_offset() + len * std::mem::size_of::<crate::balance::MigrationPath>(),
             64,
@@ -205,16 +215,17 @@ impl MigrationPaths {
             free = (*current).next;
             (*current).next = std::ptr::null_mut();
         }
-        let pool = Self {
-            len,
-            pool: UnsafeCell::new(MigrationPathPool {
+        // SAFETY: erts_init_scheduling runs before any scheduler or balance publisher.
+        unsafe {
+            *self.pool.get() = MigrationPathPool {
+                size: stride,
+                len,
                 free,
                 retired_first: std::ptr::null_mut(),
                 retired_last: std::ptr::null_mut(),
-            }),
-            stride,
-        };
-        (pool, current)
+            };
+        }
+        current
     }
 
     /// Copy a block for the serialized balance updater, which excludes other publishers.
@@ -223,14 +234,18 @@ impl MigrationPaths {
         let _delay = crate::thr_progress::erts_thr_progress_unmanaged_delay();
         let block = ERTS_MIGRATION_PATHS.load(Ordering::Acquire);
         // SAFETY: unmanaged delay prevents retirement while the snapshot is copied.
-        unsafe { std::slice::from_raw_parts(block_paths(block), self.len).to_vec() }
+        unsafe { std::slice::from_raw_parts(block_paths(block), (*self.pool.get()).len).to_vec() }
     }
 
-    /// Fill and publish a replacement while the previous block remains readable.
+    /// `alloc_mpaths`, fill the new block from the current one, and publish it
+    /// (`erts_atomic_set_wb(&erts_migration_paths, new_mpaths)`). The caller holds
+    /// `balance_info.update_mtx` and passes the returned old block to `retire_mpaths`.
+    // Port of erts/emulator/beam/erl_process.c:4835 (alloc_mpaths) and the publish steps of
+    // check_balance (:5355-5410) and change_no_used_runqs (:5484-5521), OTP-29.1.1.
     pub(crate) fn publish_with(
         &self,
         fill: impl FnOnce(&mut [crate::balance::MigrationPath], &[crate::balance::MigrationPath]),
-    ) {
+    ) -> OldMpaths {
         // SAFETY: every caller is a balance publisher holding Balance.state, the lock that
         // serializes OTP's alloc_mpaths and retire_mpaths operations.
         let pool = unsafe { &mut *self.pool.get() };
@@ -250,14 +265,22 @@ impl MigrationPaths {
         // Balance.state serializes every writer until publication below.
         unsafe {
             fill(
-                std::slice::from_raw_parts_mut(block_paths(new), self.len),
-                std::slice::from_raw_parts(block_paths(old), self.len),
+                std::slice::from_raw_parts_mut(block_paths(new), pool.len),
+                std::slice::from_raw_parts(block_paths(old), pool.len),
             );
         }
-        let old = ERTS_MIGRATION_PATHS.swap(new, Ordering::AcqRel);
+        OldMpaths(ERTS_MIGRATION_PATHS.swap(new, Ordering::Release))
+    }
+
+    /// Free or recycle the retired blocks every managed thread has passed, then retire `old`
+    /// until the next thread progress value. The caller holds `balance_info.update_mtx`.
+    // Port of erts/emulator/beam/erl_process.c:4858 (retire_mpaths), OTP-29.1.1.
+    pub(crate) fn retire_mpaths(&self, old: OldMpaths) {
+        let old = old.0;
+        // SAFETY: every caller is a balance publisher holding Balance.state.
+        let pool = unsafe { &mut *self.pool.get() };
         self.sweep(pool);
-        // Port of erl_process.c (retire_mpaths): the old block itself carries its progress value
-        // and intrusive next link; no closure or per-publication owner is allocated.
+        // The old block itself carries its progress value and intrusive next link.
         // SAFETY: old was the published block and Balance.state serializes its retirement.
         unsafe {
             (*old).retired_at = crate::thr_progress::later_value();
@@ -302,7 +325,9 @@ impl MigrationPaths {
 
     // Port of erts/emulator/beam/erl_process.c (alloc_mpaths), OTP-29.1.1.
     fn allocate_dynamic(&self) -> *mut MigrationPathBlock {
-        let bytes = self.stride + 64;
+        // SAFETY: the caller holds Balance.state (alloc_mpaths).
+        let (size, len) = unsafe { ((*self.pool.get()).size, (*self.pool.get()).len) };
+        let bytes = size + 64;
         let backing = erts_alloc_fnf(ErtsAlcType::SL_MPATHS, bytes)
             .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SL_MPATHS, bytes))
             .as_ptr();
@@ -316,7 +341,7 @@ impl MigrationPaths {
                 retired_at: 0,
                 backing,
             });
-            for path in 0..self.len {
+            for path in 0..len {
                 block_paths(block)
                     .add(path)
                     .write(crate::balance::MigrationPath::NONE);
@@ -593,7 +618,7 @@ pub(crate) fn execute_misc_ops(mut ops: Option<Box<MiscOp>>) {
 pub(crate) struct ErtsRunQueueInfo {
     pub(crate) len: AtomicI32,
     pub(crate) max_len: AtomicI32,
-    pub(crate) reds: AtomicI64,
+    pub(crate) reds: AtomicI32,
 }
 
 impl ErtsRunQueueInfo {
@@ -601,7 +626,7 @@ impl ErtsRunQueueInfo {
         Self {
             len: AtomicI32::new(0),
             max_len: AtomicI32::new(0),
-            reds: AtomicI64::new(0),
+            reds: AtomicI32::new(0),
         }
     }
 }
@@ -625,8 +650,8 @@ unsafe impl Sync for ErtsRunQueueProcs {}
 // Port of erts/emulator/beam/erl_process.h:498-499, OTP-29.1.1.
 #[repr(C)]
 pub(crate) struct FullRedsHistory {
-    sum: UnsafeCell<i64>,
-    history: UnsafeCell<[i64; crate::balance::FULL_REDS_HISTORY_SIZE]>,
+    sum: UnsafeCell<i32>,
+    history: UnsafeCell<[i32; crate::balance::FULL_REDS_HISTORY_SIZE]>,
 }
 
 // SAFETY: accessed only while holding `rq->mtx` (`&EthrMutexGuard`).
@@ -640,7 +665,7 @@ impl FullRedsHistory {
         Self {
             sum: UnsafeCell::new(
                 crate::balance::CHECK_BALANCE_REDS_PER_SCHED
-                    * crate::balance::FULL_REDS_HISTORY_SIZE as i64,
+                    * crate::balance::FULL_REDS_HISTORY_SIZE as i32,
             ),
             history: UnsafeCell::new(
                 [crate::balance::CHECK_BALANCE_REDS_PER_SCHED;
@@ -649,7 +674,7 @@ impl FullRedsHistory {
         }
     }
 
-    pub(crate) fn sample(&self, _guard: &EthrMutexGuard<'_>, index: usize) -> (i64, i64) {
+    pub(crate) fn sample(&self, _guard: &EthrMutexGuard<'_>, index: usize) -> (i32, i32) {
         // SAFETY: `_guard` holds `rq->mtx`.
         unsafe { (*self.sum.get(), (*self.history.get())[index]) }
     }
@@ -658,8 +683,8 @@ impl FullRedsHistory {
         &self,
         _guard: &EthrMutexGuard<'_>,
         index: usize,
-        sum: i64,
-        change: i64,
+        sum: i32,
+        change: i32,
     ) {
         // SAFETY: `_guard` holds `rq->mtx`.
         unsafe {

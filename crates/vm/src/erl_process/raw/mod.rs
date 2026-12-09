@@ -4,7 +4,7 @@ mod ets;
 mod ptab_list;
 pub(crate) use ets::erts_sched_ets_tables;
 pub(crate) use ptab_list::{
-    PtabBifInvocation, PtabListArray, PtabListData, PtabListRead, PtabListWrite,
+    PtabBifInvocation, PtabListArray, PtabListData, PtabListDeleted, PtabListRead, PtabListWrite,
 };
 
 use super::{DirtySignalHandlers, ErtsGcInfo, ErtsSchedSuspend, SchedulerSuspend};

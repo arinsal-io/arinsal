@@ -1,6 +1,7 @@
 //! Local OS ports backed by child processes.
 // Port of erts/emulator/beam/io.c, erl_bif_port.c and erts/emulator/sys/unix/sys_drivers.c, OTP-29.1.1.
 pub(crate) use crate::drv::Port;
+use crate::erl_ptab::ErtsPTab;
 use crate::monitor_link::UnlinkOp;
 use crate::proc_create::{MonitorInfo, OriginMonitor};
 use crate::process::Message;
@@ -12,7 +13,7 @@ use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, VecHeap, copy_term, g
 pub(crate) use raw::{PortDataCell, PortRelease};
 use std::ffi::CStr;
 use std::os::fd::{OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub(crate) mod drv_sig;
@@ -31,38 +32,15 @@ pub(crate) static ERTS_PORT_PARALLELISM: AtomicBool = AtomicBool::new(false);
 /// Inspect or move the next local port id for `erts_debug` table tests.
 /// Port of erts/emulator/beam/erl_ptab.c:1356-1460 (`erts_ptab_test_next_id`), OTP-29.1.1.
 pub(crate) fn test_next_port_id(set: bool, next_id: u64) -> i64 {
-    let table = erts_port();
-    let _list = table.list.write();
-    if table.ids.is_legacy() {
-        table.ids.test_next_legacy_id(set, next_id)
-    } else {
-        table
-            .ids
-            .test_next_id(set, next_id, |pix| table.occupied(pix)) as i64
-    }
-}
-
-/// The port table (`erts_port` ptab): an array indexed by the port id's table index bits
-/// (`erts_ptab_data2pix`), so a lookup is a shift, a mask and a slot load without hashing.
-/// `list` is `ptab->list.data.rwmtx`: it orders
-/// table-wide scans, `test_next_id`, and insert/remove against each other, as in erts.
-///
-/// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_pix2intptr_ddrb, erts_ptab_new_element,
-/// erts_ptab_delete_element), OTP-29.1.1.
-#[repr(align(64))]
-pub(crate) struct PortTable {
-    list: crate::erl_process::raw::PtabListData<Term>,
-    /// `ptab->r.o.tab` and `ptab->r.o.free_id_data` share one aligned allocation.
-    ids: PtabIdRing,
-    interval: std::sync::atomic::AtomicU64,
+    erts_port().erts_ptab_test_next_id(set, next_id) as i64
 }
 
 // Port of erts/emulator/beam/io.c (erts_port), OTP-29.1.1.
-static ERTS_PORT: OnceLock<PortTable> = OnceLock::new();
+static ERTS_PORT: OnceLock<ErtsPTab> = OnceLock::new();
 
 /// The port identifier table initialized by `erts_init_io`.
 #[inline]
-pub(crate) fn erts_port() -> &'static PortTable {
+pub(crate) fn erts_port() -> &'static ErtsPTab {
     ERTS_PORT.get().expect("erts_init_io has run")
 }
 
@@ -74,50 +52,26 @@ pub(crate) fn port_by_id(id: Term) -> Option<crate::drv::PortRef> {
         .flatten()
 }
 
-impl PortTable {
-    /// The number of positions in `erts_port`.
-    pub(crate) fn table_size(&self) -> u32 {
-        self.ids.layout().max()
+/// `erts_ptab_init_table(&erts_port, ...)` of `erts_init_io`.
+// Port of erts/emulator/beam/io.c (erts_init_io) and erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
+fn init_port_table(layout: PtabLayout, legacy: bool) -> ErtsPTab {
+    let ids = if legacy {
+        PtabIdRing::new_legacy_table(arinsal_alloc::typed::ErtsAlcType::PORT_TABLE, layout.max())
+    } else {
+        PtabIdRing::new_table(arinsal_alloc::typed::ErtsAlcType::PORT_TABLE, layout.max())
+    };
+    if let Some(pix) = ids.invalid_pix() {
+        ids.process_slot_store(
+            pix,
+            arinsal_term::ptab::PTAB_INVALID_SLOT,
+            Ordering::Relaxed,
+        );
     }
+    ErtsPTab::erts_ptab_init_table(ids)
+}
 
-    /// Bytes reported by `erts_ptab_mem_size(&erts_port)`.
-    // Port of erts/emulator/beam/erl_ptab.c:349 (erts_ptab_mem_size), OTP-29.1.1.
-    pub(crate) fn memory_bytes(&self) -> u64 {
-        self.ids.mem_size() as u64
-    }
-
-    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
-    fn init_table(layout: PtabLayout, legacy: bool) -> Self {
-        let ids = if legacy {
-            PtabIdRing::new_legacy_table(
-                arinsal_alloc::typed::ErtsAlcType::PORT_TABLE,
-                layout.max(),
-            )
-        } else {
-            PtabIdRing::new_table(arinsal_alloc::typed::ErtsAlcType::PORT_TABLE, layout.max())
-        };
-        if let Some(pix) = ids.invalid_pix() {
-            ids.process_slot_store(
-                pix,
-                arinsal_term::ptab::PTAB_INVALID_SLOT,
-                Ordering::Relaxed,
-            );
-        }
-        Self {
-            list: crate::erl_process::raw::PtabListData::new(),
-            ids,
-            interval: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    fn slot_at(&self, pix: u32) -> &AtomicPtr<()> {
-        self.ids.process_slot(pix).expect("port table index")
-    }
-
-    fn index(&self, id: Term) -> u32 {
-        self.ids.layout().pixdata2pix(id.tagged_word() >> 4)
-    }
-
+/// The port side of `erl_port.h` and `io.c`: lookups and `erts_ptab_new_element` of `erts_port`.
+impl ErtsPTab {
     /// Borrow the table's port for the current thread progress interval.
     // Port of erts/emulator/beam/erl_port.h (erts_port_lookup_raw), OTP-29.1.1.
     pub(crate) fn lookup_raw<R>(&self, id: Term, f: impl FnOnce(&Port) -> R) -> Option<R> {
@@ -134,14 +88,15 @@ impl PortTable {
     }
 
     fn lookup_in_interval<R>(&self, id: Term, f: impl FnOnce(Option<&Port>) -> R) -> R {
-        raw::with_port_slot(self.slot_at(self.index(id)), |port| {
-            f(port.filter(|port| port.id() == id))
-        })
+        let slot = self
+            .slot(self.erts_ptab_id2pix(id))
+            .expect("port table index");
+        raw::with_port_slot(slot, |port| f(port.filter(|port| port.id() == id)))
     }
 
     /// Borrow a port unless its state matches the caller's invalid-state mask.
     // Port of erts/emulator/beam/erl_port.h (erts_port_lookup), OTP-29.1.1.
-    pub(crate) fn lookup<R>(
+    pub(crate) fn lookup_port<R>(
         &self,
         id: Term,
         invalid_state: u32,
@@ -193,24 +148,19 @@ impl PortTable {
 
     /// Whether port `id` is live.
     pub(crate) fn contains(&self, id: Term) -> bool {
-        self.lookup(id, crate::drv::SFLGS_INVALID_LOOKUP, |_| ())
+        self.lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |_| ())
             .is_some()
-    }
-
-    /// Whether any live port occupies table index `pix`.
-    fn occupied(&self, pix: u32) -> bool {
-        !self.slot_at(pix).load(Ordering::Acquire).is_null()
     }
 
     /// Assign and publish the identifier under the same listing read lock.
     // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
-    fn insert(&self, handle: crate::drv::PortRef) -> Option<Term> {
+    pub(crate) fn new_port_element(&self, handle: crate::drv::PortRef) -> Option<Term> {
         const ERTS_PTAB_NEW_MAX_RESERVE_FAIL: u32 = 1000;
         let list = self.list.read();
         if !self.ids.reserve_count() {
             return None;
         }
-        let started = self.interval.load(Ordering::Relaxed);
+        let started = self.list.interval().load(Ordering::Relaxed);
         if !self.ids.is_legacy() {
             return Some(self.publish(handle, self.ids.next_free_id(), started));
         }
@@ -222,53 +172,26 @@ impl PortTable {
         }
         drop(list);
         let _list = self.list.write();
-        let started = self.interval.load(Ordering::Relaxed);
+        let started = self.list.interval().load(Ordering::Relaxed);
         let data = self.ids.reserve_legacy_slot(None).unwrap();
         Some(self.publish(handle, data, started))
     }
 
     // Port of erts/emulator/beam/io.c (insert_port_struct), OTP-29.1.1.
     fn publish(&self, handle: crate::drv::PortRef, data: u64, started: u64) -> Term {
-        handle.started_interval.store(started, Ordering::Relaxed);
+        handle
+            .common
+            .started_interval
+            .store(started, Ordering::Relaxed);
         let id = Term::port(data).expect("port table yields valid identifier data");
         handle.init_id(id);
         let pix = self.ids.layout().data2pix(data);
-        raw::publish_port(self.slot_at(pix), handle, self.ids.is_legacy());
+        raw::publish_port(
+            self.slot(pix).expect("port table index"),
+            handle,
+            self.ids.is_legacy(),
+        );
         id
-    }
-
-    // Port of erts/emulator/beam/erl_ptab.c:675 (erts_ptab_delete_element), OTP-29.1.1.
-    /// Delete one port and record it if a list scan is active.
-    fn remove(&self, port: &Port) {
-        let id = port.id();
-        let index = self.index(id);
-        let list = self.list.read();
-        let remove = || {
-            raw::unpublish_port(self.slot_at(index), port);
-            self.ids
-                .release(self.ids.layout().pixdata2data(id.tagged_word() >> 4));
-        };
-        if list.has_deleted_end() {
-            drop(list);
-            let mut list = self.list.write();
-            remove();
-            // The list may have emptied between the two locks: erts re-tests `deleted.end`.
-            if list.has_deleted_end() {
-                list.save_deleted_element(crate::PtabListDeleted {
-                    index,
-                    id,
-                    started_interval: port.started_interval.load(Ordering::Acquire),
-                    deleted_interval: self.interval.load(Ordering::Acquire),
-                });
-            }
-        } else {
-            remove();
-        }
-    }
-
-    /// `erts_ptab_count(&erts_port)`: the live ports, the forker port (port 0) among them.
-    pub(crate) fn live_count(&self) -> usize {
-        self.ids.count()
     }
 
     /// Live ports in table order (`erts_ptab_processes` scan order).
@@ -278,110 +201,6 @@ impl PortTable {
             raw::with_port_slot(slot, |port| port.map(&mut f));
         }
     }
-
-    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_list / ptab_list_bif_engine), OTP-29.1.1.
-    pub(crate) fn begin_ptab_list_chunk(
-        &'static self,
-        limit: u32,
-        track_deletions: bool,
-        reserve_ids: impl FnOnce(usize),
-        mut append_id: impl FnMut(Term),
-    ) -> (PortPtabListSnapshot, u64) {
-        let mut list = self.list.write();
-        let count = self.ids.count();
-        let invocation_interval = if track_deletions {
-            self.interval.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
-        } else {
-            self.interval.load(Ordering::Acquire)
-        };
-        let marker = if track_deletions {
-            Some(list.insert_bif_invocation(invocation_interval))
-        } else {
-            None
-        };
-        reserve_ids(count);
-        for slot in self.ids.table_slots().take(limit as usize) {
-            raw::with_port_slot(slot, |handle| {
-                let Some(handle) = handle else { return };
-                if !track_deletions
-                    || handle.started_interval.load(Ordering::Acquire) < invocation_interval
-                {
-                    append_id(handle.id());
-                }
-            });
-        }
-        (
-            PortPtabListSnapshot {
-                table: self,
-                marker,
-                invocation_interval,
-            },
-            invocation_interval,
-        )
-    }
-}
-
-/// State shared by one trapping `ports/0` table scan.
-pub(crate) struct PortPtabListSnapshot {
-    table: &'static PortTable,
-    /// `ptlbdp->bif_invocation`: only when the table has more than one chunk.
-    marker: Option<crate::erl_process::raw::PtabBifInvocation<Term>>,
-    invocation_interval: u64,
-}
-
-impl PortPtabListSnapshot {
-    // Port of erts/emulator/beam/erl_ptab.c:888 (ptab_list_bif_engine), OTP-29.1.1.
-    pub(crate) fn scan_chunk_with(
-        &self,
-        first: u32,
-        limit: u32,
-        mut append_id: impl FnMut(Term),
-    ) -> u64 {
-        let _list = self.table.list.write();
-        let chunk_interval = self
-            .table
-            .interval
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        for index in first..limit.min(self.table.ids.layout().max()) {
-            let slot = self.table.slot_at(index);
-            // The table write lock excludes insert/remove until this scan chunk completes.
-            raw::with_port_slot(slot, |handle| {
-                let Some(handle) = handle else { return };
-                if handle.started_interval.load(Ordering::Acquire) < self.invocation_interval {
-                    append_id(handle.id());
-                }
-            });
-        }
-        chunk_interval
-    }
-
-    // Port of erts/emulator/beam/erl_ptab.c:1046 (ptab_list_bif_engine, INSPECTING_DELETED),
-    // OTP-29.1.1.
-    pub(crate) fn inspect_deleted_with(
-        &mut self,
-        chunk_intervals: &[u64],
-        max_reds: u32,
-        append_id: impl FnMut(Term),
-    ) -> (u32, bool) {
-        let reds = self.table.list.inspect_deleted(
-            &mut self.marker,
-            chunk_intervals,
-            crate::natives::erl_ptab::CHUNK_SIZE,
-            max_reds,
-            append_id,
-        );
-        (reds, self.marker.is_none())
-    }
-}
-
-impl Drop for PortPtabListSnapshot {
-    // Port of erts/emulator/beam/erl_ptab.c:780-875 (cleanup_ptab_list_bif_data), OTP-29.1.1.
-    fn drop(&mut self) {
-        if let Some(marker) = self.marker.take() {
-            self.table.list.cleanup_bif_invocation(marker);
-        }
-    }
 }
 
 /// `internal_port_index(id)`: the port table index of a local port id.
@@ -389,7 +208,7 @@ impl Drop for PortPtabListSnapshot {
 // (erts_ptab_id2pix), OTP-29.1.1.
 pub(crate) fn internal_port_index(id: Term) -> u32 {
     debug_assert!(id.is_port());
-    erts_port().index(id)
+    erts_port().erts_ptab_id2pix(id)
 }
 
 /// `internal_port_data(id)`: the identifier data of a local port id, as the free id ring and
@@ -723,7 +542,7 @@ pub(crate) fn erts_open_driver(
     }
     // io.c (create_port): the port is created locked, and its opener releases it.
     let port = crate::drv::ports::raw::LockedPort::new(handle.clone());
-    if erts_port().insert(handle.clone()).is_none() {
+    if erts_port().new_port_element(handle.clone()).is_none() {
         crate::ddll::port_closed(&driver);
         return Err((ERR_TYPE_ARGS, SYSTEM_LIMIT));
     }
@@ -822,7 +641,7 @@ pub(crate) fn erts_init_io(
     arinsal_term::ptab::set_port_table_layout(layout);
     assert!(
         ERTS_PORT
-            .set(PortTable::init_table(layout, legacy_port_tab))
+            .set(init_port_table(layout, legacy_port_tab))
             .is_ok()
     );
     crate::drv::io::init_static_drivers();
@@ -1038,7 +857,7 @@ pub(crate) fn is_live(id: Term) -> bool {
 /// Look up the internal port for `do_send` with its synchronous or asynchronous state mask.
 // Port of erts/emulator/beam/bif.c (do_send) and erl_port.h (erts_port_lookup), OTP-29.1.1.
 pub(crate) fn erts_port_lookup<R>(id: Term, f: impl FnOnce(&Port) -> R) -> Option<R> {
-    erts_port().lookup(id, send_invalid_state(), f)
+    erts_port().lookup_port(id, send_invalid_state(), f)
 }
 
 fn send_invalid_state() -> u32 {
@@ -1086,7 +905,7 @@ pub(crate) fn port_get_data(p: &mut crate::CP<'_>, port: Term) -> Term {
     };
     let heap = p.heap_mut();
     let value = erts_port()
-        .lookup(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+        .lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
             let mut heap = arinsal_term::ProcessHeapHandle(heap);
             handle.data.copy_term(&mut heap).ok()
         })
@@ -1104,7 +923,7 @@ pub(crate) fn port_set_data(p: &mut crate::CP<'_>, port: Term, data: Term) -> Te
         return Term::NON_VALUE;
     };
     let value = erts_port()
-        .lookup(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+        .lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
             let new_data = if let Some(word) = port_data_word(data) {
                 word
             } else {
@@ -1398,7 +1217,7 @@ fn trace_port_receive_indexed_rt_slow(
 // Port of erts/emulator/beam/io.c:209 (kill_port), OTP-29.1.1.
 fn kill_port(handle: &Port) {
     crate::trace::port_closed(handle);
-    erts_port().remove(handle);
+    erts_port().erts_ptab_delete_element(handle.id());
     // erl_port_task.c (erts_port_task_free_port): publish EXIT/FREE under the run-queue
     // lock and clean up immediately only if the port has no queue or executor reference.
     let runq = crate::run_queue::erts_port_runq(handle);
@@ -1747,7 +1566,7 @@ pub(crate) fn demonitor_port(
     port_id: Term,
     origin: crate::proc_create::ProcessMonitor,
 ) {
-    erts_port().lookup(port_id, crate::drv::SFLGS_DEAD, |handle| {
+    erts_port().lookup_port(port_id, crate::drv::SFLGS_DEAD, |handle| {
         drv_sig::demonitor(p, handle, handle, origin);
     });
 }

@@ -272,7 +272,7 @@ pub(crate) fn monitor_port(
         let (origin, target_half) = crate::proc_create::ProcessMonitor::create_with_oflags(
             crate::monitor_link::node_type::MONITOR_DIST_PORT,
             reference_term,
-            add_oflags & !crate::monitor_link::node_flag::PRIO_ML,
+            add_oflags,
             me.into(),
             target,
             Term::NIL,
@@ -280,6 +280,7 @@ pub(crate) fn monitor_port(
         );
         p.monitors_mut().insert(origin);
         send_port_noproc_down(me, target, target_half);
+        port_monitor_done(p, add_oflags);
         return reference_term;
     } else {
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
@@ -289,7 +290,7 @@ pub(crate) fn monitor_port(
     let (origin, target_half) = crate::proc_create::ProcessMonitor::create_with_oflags(
         crate::monitor_link::node_type::MONITOR_PORT,
         reference_term,
-        add_oflags & !crate::monitor_link::node_flag::PRIO_ML,
+        add_oflags,
         me.into(),
         port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED)),
         name.map_or(Term::NIL, Term::atom),
@@ -298,7 +299,7 @@ pub(crate) fn monitor_port(
     p.monitors_mut().insert(origin);
     let mut target_half = Some(target_half);
     let registered = port_id.and_then(|id| {
-        crate::port::erts_port().lookup(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+        crate::port::erts_port().lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
             crate::port::drv_sig::monitor(
                 p,
                 me,
@@ -313,7 +314,16 @@ pub(crate) fn monitor_port(
         let from = port_id.unwrap_or(Term::atom(arinsal_term::atoms::UNDEFINED));
         send_port_noproc_down(me, from, target_half);
     }
+    port_monitor_done(p, add_oflags);
     reference_term
+}
+
+/// The `done:` label of `monitor`: a priority monitor is a priority item until its DOWN.
+// Port of erts/emulator/beam/bif.c:976-978 (monitor: done), OTP-29.1.1.
+fn port_monitor_done(p: &mut crate::CP<'_>, add_oflags: u32) {
+    if add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0 {
+        p.prio_item_added(crate::receive::PrioItemType::Monitor);
+    }
 }
 
 /// The `noproc` DOWN of a port monitor whose port is gone, sent to the monitoring process

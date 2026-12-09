@@ -87,13 +87,13 @@ pub fn beamasm_delete_assembler(stp: &mut arinsal_beamops::LoaderState) {
     }
 }
 
-pub(crate) fn emit_with_file<R>(
-    assembler: &mut BeamModuleAssembler,
-    file: &arinsal_beam::BeamFile,
-    emit: impl FnOnce(&mut BeamModuleAssembler) -> R,
-) -> R {
-    // SAFETY: both emitters mutate the assembler in place while producing a single instruction.
-    unsafe { assembler.with_beam_file(file, emit) }
+/// `file` of `beamasm_new_assembler(..., &stp->beam)`: the constructor's `beam`.
+// Port of erts/emulator/beam/jit/asm_load.c:50-53 (beam_load_prepare_emit), OTP-29.1.1.
+pub(crate) fn stp_beam(stp: &arinsal_beamops::LoaderState) -> arinsal_beamasm::common::BeamFileRef {
+    // SAFETY: `stp` is the loader state's own block (`erts_alloc_loader_state`: the node's
+    // magic binary, or a box), so `stp->beam` stays in place; `beam_load_prepared_dtor` runs
+    // `beamasm_delete_assembler` before it frees `stp->beam`.
+    unsafe { arinsal_beamasm::common::BeamFileRef::new(&stp.beam) }
 }
 
 mod bif {
@@ -126,29 +126,3 @@ mod bif {
 }
 
 pub(crate) use bif::{bif_mfa, send_target};
-
-// Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1. The module
-// assembler embeds the addresses of these runtime functions.
-#[cfg(target_arch = "aarch64")]
-unsafe extern "C" {
-    pub(crate) safe fn erts_pd_hash_get(c_p: *mut arinsal_beamasm::ProcessHeader, key: u64) -> u64;
-    pub(crate) safe fn raw_raise(
-        trace: u64,
-        class: u64,
-        value: u64,
-        c_p: *mut arinsal_beamasm::ProcessHeader,
-    ) -> i32;
-    pub(crate) safe fn build_stacktrace(
-        c_p: *mut arinsal_beamasm::ProcessHeader,
-        trace: u64,
-    ) -> u64;
-    pub(crate) safe fn big_to_double(term: u64, result: *mut f64) -> i32;
-}
-#[cfg(target_arch = "aarch64")]
-const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsPdHashGetFn = erts_pd_hash_get;
-#[cfg(target_arch = "aarch64")]
-const _: arinsal_beamasm::common::beam_jit_common_hpp::RawRaiseFn = raw_raise;
-#[cfg(target_arch = "aarch64")]
-const _: arinsal_beamasm::common::beam_jit_common_hpp::BuildStacktraceFn = build_stacktrace;
-#[cfg(target_arch = "aarch64")]
-const _: arinsal_beamasm::common::beam_jit_common_hpp::BigToDoubleFn = big_to_double;

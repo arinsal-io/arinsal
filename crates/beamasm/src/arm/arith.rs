@@ -1,6 +1,7 @@
 //! Port of erts/emulator/beam/jit/arm/instr_arith.cpp, OTP-29.1.1.
 
 use super::beam_asm::NUM_REGISTER_BACKED_XREGS;
+use crate::beam_asm_global::GlobalLabels;
 use crate::common::args::Type;
 use arinsal_a64::buf::Label;
 use arinsal_a64::enc::{Cond, Gpr, Shift, Shifted, is_logical_immediate};
@@ -8,8 +9,8 @@ use arinsal_a64::enc::{Cond, Gpr, Shift, Shifted, is_logical_immediate};
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
 use crate::types::{
-    ArgType, TypedArg, is_bsl_small, is_diff_small_if_args_are_small,
-    is_product_small_if_args_are_small, is_sum_small_if_args_are_small, type_id,
+    TypedArg, is_bsl_small, is_diff_small_if_args_are_small, is_product_small_if_args_are_small,
+    is_sum_small_if_args_are_small, type_id,
 };
 
 // erts publishes only `Update::eReductions` around the arithmetic runtime (erl_arith.c uses
@@ -61,136 +62,69 @@ fn small_factor(src: &TypedArg) -> (i64, i32) {
 }
 
 impl BeamModuleAssembler {
-    /// Emits `i_plus`; non-small operands and small overflow call the erts runtime.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:145-244, OTP-29.1.1
+    /// Emits `i_plus`.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:145-244 (emit_i_plus), OTP-29.1.1.
     pub fn emit_i_plus(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_plus_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_plus`, branching to the BEAM failure label when guard arithmetic fails.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:145-244, OTP-29.1.1.
-    pub fn emit_i_plus_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_add_sub(true, lhs, rhs, dst, fail)
     }
 
-    /// Emits `i_minus`; non-small operands and small overflow call the erts runtime.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:334-456, OTP-29.1.1
+    /// Emits `i_minus`.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:334-456 (emit_i_minus), OTP-29.1.1.
     pub fn emit_i_minus(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_minus_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_minus` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:334-456, OTP-29.1.1.
-    pub fn emit_i_minus_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_add_sub(false, lhs, rhs, dst, fail)
     }
 
-    /// Emits `i_times` with a 60-bit result check.
-    // Port of erts/emulator/beam/jit/arm/ops.tab (`stimes` → `i_mul_add` with increment 0)
-    // and instr_arith.cpp:542-731 (emit_i_mul_add), OTP-29.1.1.
-    pub fn emit_i_times(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-    ) -> Result<(), ModuleError> {
-        self.emit_i_times_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_times` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:542-731 (emit_i_mul_add), OTP-29.1.1.
-    pub fn emit_i_times_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        // `i_mul_add Fail S1 S2 Dst i Dst`: the addend is the small integer 0.
-        self.emit_i_mul_add_with_fail(
-            lhs,
-            rhs,
-            TypedArg::new(dst, ArgType::ANY),
-            TypedArg::new(ArgVal::immed(0xf), ArgType::ANY),
-            dst,
-            fail,
-        )
-    }
-
     /// Emits `i_mul_add`: `Dst = Src1 * Src2 + Src4`, with `Src3` used for the sum type check.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:542-731, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:542-731 (emit_i_mul_add), OTP-29.1.1.
     pub fn emit_i_mul_add(
         &mut self,
-        src1: TypedArg,
-        src2: TypedArg,
-        src3: TypedArg,
-        src4: TypedArg,
+        fail: ArgVal,
+        src1: ArgVal,
+        src2: ArgVal,
+        src3: ArgVal,
+        src4: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_mul_add_with_fail(src1, src2, src3, src4, dst, 0)
-    }
-
-    /// Emits `i_mul_add` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:542-731, OTP-29.1.1.
-    #[allow(clippy::too_many_arguments)]
-    pub fn emit_i_mul_add_with_fail(
-        &mut self,
-        src1: TypedArg,
-        src2: TypedArg,
-        src3: TypedArg,
-        src4: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (src1, src2) = (self.typed_arg(src1), self.typed_arg(src2));
+        let (src3, src4) = (self.typed_arg(src3), self.typed_arg(src4));
         self.emit_mul_add(src1, src2, src3, src4, dst, fail)
     }
 
-    /// Emits `i_int_div`, including divide-by-zero and minimum-value overflow fallback.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1076, OTP-29.1.1
+    /// Emits `i_int_div`.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1076 (emit_i_int_div), OTP-29.1.1.
     pub fn emit_i_int_div(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        quotient: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_int_div_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_int_div` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1076, OTP-29.1.1.
-    pub fn emit_i_int_div_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_div_rem(
             lhs,
             rhs,
-            dst,
+            quotient,
             ArgVal::xreg(0),
             fail,
             true,
@@ -200,27 +134,18 @@ impl BeamModuleAssembler {
     }
 
     /// Emits fused `i_div_rem`: quotient and remainder from one division.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1055-1065, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1055-1065 (emit_i_div_rem), OTP-29.1.1.
     pub fn emit_i_div_rem(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         quotient: ArgVal,
         remainder: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_div_rem_with_fail(lhs, rhs, quotient, remainder, 0)
-    }
-
-    /// Emits fused `i_div_rem` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1055-1065, OTP-29.1.1.
-    pub fn emit_i_div_rem_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        quotient: ArgVal,
-        remainder: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         let need_div = quotient != remainder;
         self.emit_div_rem(
             lhs,
@@ -234,28 +159,19 @@ impl BeamModuleAssembler {
         )
     }
 
-    /// Emits fused `i_rem_div`: remainder and quotient from one division.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1053, OTP-29.1.1.
+    /// Emits fused `i_rem_div`: quotient and remainder from one division.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1053 (emit_i_rem_div), OTP-29.1.1.
     pub fn emit_i_rem_div(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         remainder: ArgVal,
         quotient: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_rem_div_with_fail(lhs, rhs, remainder, quotient, 0)
-    }
-
-    /// Emits fused `i_rem_div` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1053, OTP-29.1.1.
-    pub fn emit_i_rem_div_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        remainder: ArgVal,
-        quotient: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         let need_rem = quotient != remainder;
         self.emit_div_rem(
             lhs,
@@ -270,25 +186,17 @@ impl BeamModuleAssembler {
     }
 
     /// Emits `i_m_div` (`/`): always a runtime call, like erts.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1089-1125 (emit_i_m_div), OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1089-1125 (emit_i_m_div), OTP-29.1.1.
     pub fn emit_i_m_div(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_m_div_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_m_div` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1089-1125 (emit_i_m_div), OTP-29.1.1.
-    pub fn emit_i_m_div_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         let next = self.code.new_label();
         let (left, right) = self.load_sources(&lhs, &rhs)?;
         let update = crate::Update::HEAP_ALLOC;
@@ -317,31 +225,23 @@ impl BeamModuleAssembler {
         self.store_result(dst, ARG1)
     }
 
-    /// Emits `i_rem` with the Erlang remainder sign rule.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1088, OTP-29.1.1
+    /// Emits `i_rem`.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1088 (emit_i_rem), OTP-29.1.1.
     pub fn emit_i_rem(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        remainder: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_rem_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_rem` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1088, OTP-29.1.1.
-    pub fn emit_i_rem_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_div_rem(
             lhs,
             rhs,
             ArgVal::xreg(0),
-            dst,
+            remainder,
             fail,
             false,
             true,
@@ -350,167 +250,104 @@ impl BeamModuleAssembler {
     }
 
     /// Emits `i_band`.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1172-1249, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1172-1249 (emit_i_band), OTP-29.1.1.
     pub fn emit_i_band(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_band_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_band` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1172-1249, OTP-29.1.1.
-    pub fn emit_i_band_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_band(lhs, rhs, dst, fail)
     }
 
     /// Emits `i_bor`.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1268-1323, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1268-1323 (emit_i_bor), OTP-29.1.1.
     pub fn emit_i_bor(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_bor_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_bor` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1268-1323, OTP-29.1.1.
-    pub fn emit_i_bor_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_bor(lhs, rhs, dst, fail)
     }
 
     /// Emits `i_bxor`.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1343-1388, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1343-1388 (emit_i_bxor), OTP-29.1.1.
     pub fn emit_i_bxor(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_bxor_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_bxor` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1343-1388, OTP-29.1.1.
-    pub fn emit_i_bxor_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_bxor(lhs, rhs, dst, fail)
     }
 
-    /// Emits `i_bsl`; the runtime (`erts_bsl`) handles arbitrary precision shifts.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1628-1771, OTP-29.1.1
+    /// Emits `i_bsl`.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1628-1771 (emit_i_bsl), OTP-29.1.1.
     pub fn emit_i_bsl(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_bsl_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_bsl` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1628-1771, OTP-29.1.1.
-    pub fn emit_i_bsl_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_bsl(lhs, rhs, dst, fail)
     }
 
-    /// Emits `i_bsr`; the runtime (`erts_bsr`) handles non-small operands.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1507-1608, OTP-29.1.1
+    /// Emits `i_bsr`.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1507-1608 (emit_i_bsr), OTP-29.1.1.
     pub fn emit_i_bsr(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        fail: ArgVal,
+        _live: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_i_bsr_with_fail(lhs, rhs, dst, 0)
-    }
-
-    /// Emits `i_bsr` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1507-1608, OTP-29.1.1.
-    pub fn emit_i_bsr_with_fail(
-        &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        dst: ArgVal,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_bsr(lhs, rhs, dst, fail)
     }
 
-    /// Emits `i_bnot`; non-small operands call `erts_bnot`.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1456-1490, OTP-29.1.1
-    pub fn emit_i_bnot(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
-        self.emit_i_bnot_with_fail(src, dst, 0)
-    }
-
-    /// Emits `i_bnot` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1456-1490, OTP-29.1.1.
-    pub fn emit_i_bnot_with_fail(
+    /// Emits `i_bnot`.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1456-1490 (emit_i_bnot), OTP-29.1.1.
+    pub fn emit_i_bnot(
         &mut self,
+        fail: ArgVal,
+        _live: ArgVal,
         src: ArgVal,
         dst: ArgVal,
-        fail: u32,
     ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
         self.emit_unary_small(src, dst, false, fail)
     }
 
-    /// Emits `i_unary_minus` with small-integer overflow fallback.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:246-333, OTP-29.1.1
-    pub fn emit_i_unary_minus(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
-        self.emit_i_unary_minus_with_fail(src, dst, 0)
-    }
-
-    /// Emits `i_unary_minus` with the BEAM guard failure behavior.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:246-333, OTP-29.1.1.
-    pub fn emit_i_unary_minus_with_fail(
+    /// Emits `i_unary_minus`.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:246-333 (emit_i_unary_minus), OTP-29.1.1.
+    pub fn emit_i_unary_minus(
         &mut self,
+        fail: ArgVal,
+        _live: ArgVal,
         src: ArgVal,
         dst: ArgVal,
-        fail: u32,
     ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
         self.emit_unary_small(src, dst, true, fail)
-    }
-
-    /// Emits `i_increment` for a source and immediate BEAM small integer.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:145-244, OTP-29.1.1
-    pub fn emit_i_increment(
-        &mut self,
-        src: ArgVal,
-        amount: i64,
-        dst: ArgVal,
-    ) -> Result<(), ModuleError> {
-        self.emit_i_plus(
-            TypedArg::new(src, ArgType::ANY),
-            TypedArg::new(ArgVal::immed(((amount as u64) << 4) | 15), ArgType::ANY),
-            dst,
-        )
     }
 
     /// `load_sources(LHS, ARG2, RHS, ARG3)`, pairing adjacent memory operands with `ldp`.
@@ -646,25 +483,12 @@ impl BeamModuleAssembler {
         }
     }
 
-    /// The failure label of a guard instruction, or of the enclosing guard context.
+    /// `Fail.get() != 0`: the label a guard instruction branches to instead of raising.
     fn arith_fail_label(&self, fail: u32) -> Option<u32> {
-        if fail != 0 {
-            Some(fail)
-        } else {
-            (self.arith_fail != 0).then_some(self.arith_fail)
-        }
+        (fail != 0).then_some(fail)
     }
 
     /// An installed global fragment address, or an error when the VM installed none.
-    fn arith_fragment_address(address: usize) -> Result<usize, ModuleError> {
-        if address == 0 {
-            return Err(ModuleError::InvalidOperand(
-                "arithmetic fragments are not installed",
-            ));
-        }
-        Ok(address)
-    }
-
     /// The slow path of a binary arithmetic instruction: with a failure label the runtime
     /// function is called inline and THE_NON_VALUE branches to the label; otherwise the body
     /// fragment raises from the instruction's BIF. The result is in ARG1.
@@ -684,7 +508,6 @@ impl BeamModuleAssembler {
             let fail = self.label(fail);
             self.code.cbz(ARG1, fail)?;
         } else {
-            let body = Self::arith_fragment_address(body)?;
             crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE)?;
             self.mov_if_needed(ARG2, lhs)?;
             self.mov_if_needed(ARG3, rhs)?;
@@ -766,12 +589,12 @@ impl BeamModuleAssembler {
         let (function, body) = if add {
             (
                 addr(crate::rt::erts_mixed_plus as *const ()),
-                self.bif_fragments.arith.plus_body,
+                self.ga(GlobalLabels::PlusBodyShared),
             )
         } else {
             (
                 addr(crate::rt::erts_mixed_minus as *const ()),
-                self.bif_fragments.arith.minus_body,
+                self.ga(GlobalLabels::MinusBodyShared),
             )
         };
         self.emit_binary_fallback(left, right, fail, function, body)?;
@@ -843,7 +666,7 @@ impl BeamModuleAssembler {
             right,
             fail,
             addr(crate::rt::erts_band as *const ()),
-            self.bif_fragments.arith.band_body,
+            self.ga(GlobalLabels::BandBodyShared),
         )?;
         self.code.bind(next)?;
         self.store_result_via(dst, d, ARG1)
@@ -903,7 +726,7 @@ impl BeamModuleAssembler {
             right,
             fail,
             addr(crate::rt::erts_bor as *const ()),
-            self.bif_fragments.arith.bor_body,
+            self.ga(GlobalLabels::BorBodyShared),
         )?;
         self.code.bind(next)?;
         self.store_result_via(dst, d, ARG1)
@@ -956,7 +779,7 @@ impl BeamModuleAssembler {
             right,
             fail,
             addr(crate::rt::erts_bxor as *const ()),
-            self.bif_fragments.arith.bxor_body,
+            self.ga(GlobalLabels::BxorBodyShared),
         )?;
         self.code.bind(next)?;
         self.store_result_via(dst, d, ARG1)
@@ -1049,7 +872,7 @@ impl BeamModuleAssembler {
                 right,
                 fail,
                 addr(crate::rt::erts_bsr as *const ()),
-                self.bif_fragments.arith.bsr_body,
+                self.ga(GlobalLabels::BsrBodyShared),
             )?;
             self.mov_if_needed(d, ARG1)?;
         }
@@ -1188,7 +1011,7 @@ impl BeamModuleAssembler {
             right,
             fail,
             addr(crate::rt::erts_bsl as *const ()),
-            self.bif_fragments.arith.bsl_body,
+            self.ga(GlobalLabels::BslBodyShared),
         )?;
         self.mov_if_needed(d, ARG1)?;
         self.code.bind(next)?;
@@ -1281,12 +1104,12 @@ impl BeamModuleAssembler {
         self.mov_if_needed(ARG2, lhs)?;
         self.mov_if_needed(ARG3, rhs)?;
         if let Some(fail) = self.arith_fail_label(fail) {
-            let guard = Self::arith_fragment_address(self.bif_fragments.arith.int_div_rem_guard)?;
+            let guard = self.ga(GlobalLabels::IntDivRemGuardShared);
             self.fragment_call(guard)?;
             let fail = self.label(fail);
             self.code.b_cond(Cond::Eq, fail)?;
         } else {
-            let body = Self::arith_fragment_address(self.bif_fragments.arith.int_div_rem_body)?;
+            let body = self.ga(GlobalLabels::IntDivRemBodyShared);
             self.code
                 .emit(|e| e.mov_const(ARG4, std::ptr::from_ref(bif_mfa) as u64))?;
             self.fragment_call(body)?;
@@ -1549,15 +1372,14 @@ impl BeamModuleAssembler {
             if !is_increment_zero {
                 self.mov_if_needed(ARG4, increment)?;
             }
-            let arith = self.bif_fragments.arith;
             let fail = self.arith_fail_label(fail);
             let fragment = match (fail.is_some(), is_increment_zero) {
-                (true, true) => arith.mul_guard,
-                (true, false) => arith.mul_add_guard,
-                (false, true) => arith.mul_body,
-                (false, false) => arith.mul_add_body,
+                (true, true) => self.ga(GlobalLabels::MulGuardShared),
+                (true, false) => self.ga(GlobalLabels::MulAddGuardShared),
+                (false, true) => self.ga(GlobalLabels::MulBodyShared),
+                (false, false) => self.ga(GlobalLabels::MulAddBodyShared),
             };
-            self.fragment_call(Self::arith_fragment_address(fragment)?)?;
+            self.fragment_call(fragment)?;
             if let Some(fail) = fail {
                 let fail = self.label(fail);
                 self.code.cbz(ARG1, fail)?;
@@ -1655,7 +1477,7 @@ impl BeamModuleAssembler {
             e.cmp_reg(M_TMP2, M_TMP3, Shift::Lsl, 0)
         })?;
         self.code.b_cond(Cond::Eq, store_result)?;
-        let int128_to_big = Self::arith_fragment_address(self.bif_fragments.arith.int128_to_big)?;
+        let int128_to_big = self.ga(GlobalLabels::Int128ToBigShared);
         self.fragment_call(int128_to_big)
     }
 
@@ -1719,7 +1541,6 @@ impl BeamModuleAssembler {
         fail: u32,
     ) -> Result<(), ModuleError> {
         let fail = self.arith_fail_label(fail);
-        let arith = self.bif_fragments.arith;
         if negate {
             if let Some(fail) = fail {
                 self.emit_runtime_hook(
@@ -1731,7 +1552,7 @@ impl BeamModuleAssembler {
                 let fail = self.label(fail);
                 return Ok(self.code.cbz(ARG1, fail)?);
             }
-            let body = Self::arith_fragment_address(arith.unary_minus_body)?;
+            let body = self.ga(GlobalLabels::UnaryMinusBodyShared);
             crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE)?;
             self.mov_if_needed(ARG2, value)?;
             self.fragment_call(body)?;
@@ -1739,11 +1560,11 @@ impl BeamModuleAssembler {
             return Ok(());
         }
         // Invert everything except the tag, as the module code of erts does before the test.
-        let fragment = Self::arith_fragment_address(if fail.is_some() {
-            arith.bnot_guard
+        let fragment = if fail.is_some() {
+            self.ga(GlobalLabels::BnotGuardShared)
         } else {
-            arith.bnot_body
-        })?;
+            self.ga(GlobalLabels::BnotBodyShared)
+        };
         self.code.emit(|e| e.eor_imm(ARG1, value, !15u64))?;
         crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE)?;
         self.fragment_call(fragment)?;

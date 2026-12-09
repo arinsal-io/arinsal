@@ -16,7 +16,6 @@ use super::jdump::{
     matches_with_global_jumps, matches_with_global_jumps_at, module_code_lines,
 };
 use crate::common::args::ArgVal;
-use crate::common::types::ArgType;
 
 fn atom_word(name: &str) -> u64 {
     Term::atom(arinsal_term::global_atoms().intern(name).unwrap()).word()
@@ -115,8 +114,7 @@ fn trace_emitters_match_erts_boot_dump() {
             .iter()
             .find(|(name, _)| name == op)
             .unwrap_or_else(|| panic!("erts dump did not contain {op}"));
-        let mut module =
-            BeamModuleAssembler::new_module(&ga, 2, 0, vec![ArgType::ANY], []).unwrap();
+        let mut module = BeamModuleAssembler::new_module(&ga, 2, 0, []).unwrap();
         let start = module.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
         emit(&mut module).unwrap();
         let code = module.asm.a.bytes(arinsal_x64::buf::Section::Code);
@@ -146,8 +144,7 @@ fn bif_entry_emitters_match_erts_dump() {
     let module_atom = ArgVal::immed(atom_word("atomics"));
     let function_atom = ArgVal::immed(atom_word("put"));
     for use_mfa in [false, true] {
-        let mut module =
-            BeamModuleAssembler::new_module(&ga, 3, 1, vec![ArgType::ANY], []).unwrap();
+        let mut module = BeamModuleAssembler::new_module(&ga, 3, 1, []).unwrap();
         module.emit_i_func_label(ArgVal::label(1)).unwrap();
         module
             .emit_i_func_info(ArgVal::word(1), module_atom, function_atom, ArgVal::word(3))
@@ -203,7 +200,7 @@ fn call_nif_emitter_matches_erts_dump() {
         .asm
         .get_code(ga.label(super::beam_asm_global::GlobalLabels::CallNifYieldHelper))
         .unwrap();
-    let mut module = BeamModuleAssembler::new_module(&ga, 2, 1, vec![ArgType::ANY], []).unwrap();
+    let mut module = BeamModuleAssembler::new_module(&ga, 2, 1, []).unwrap();
     // `call_nif` addresses its function's `current_label` (instr_bif.cpp:1089).
     module.emit_label(ArgVal::label(1)).unwrap();
     let start = module.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
@@ -297,8 +294,7 @@ fn call_nif_global_fragments_match_erts_dump() {
 fn patches_reach_the_generated_code() {
     crate::init_test_runtime();
     let (ga, _global) = global_assembler();
-    let mut m =
-        BeamModuleAssembler::new_module(&ga, 3, 1, vec![ArgType::ANY], [(0, 2, 0)]).unwrap();
+    let mut m = BeamModuleAssembler::new_module(&ga, 3, 1, [(0, 2, 0)]).unwrap();
     let (module, function) = (atom_word("x86_first"), atom_word("loaded"));
     m.emit_i_func_label(ArgVal::label(1)).unwrap();
     m.emit_i_func_info(
@@ -316,7 +312,8 @@ fn patches_reach_the_generated_code() {
     let mut file = arinsal_beam::BeamFile::default();
     let first = arinsal_beam::beamfile_add_literal(&mut file, arinsal_term::Term::NIL, false);
     let second = arinsal_beam::beamfile_add_literal(&mut file, arinsal_term::Term::NIL, false);
-    crate::common::raw::assemble_with_literals(&mut m, &file, |m| {
+    crate::common::raw::set_test_beam_file(&mut m, &file);
+    {
         for (x, arg) in [
             ArgVal::export(3),
             ArgVal::literal(first),
@@ -332,7 +329,7 @@ fn patches_reach_the_generated_code() {
             m.mov_arg_from_reg(ArgVal::xreg(x as u32), super::beam_asm::register::ARG1)
                 .unwrap();
         }
-    });
+    }
     m.emit_return().unwrap();
     m.emit_int_code_end().unwrap();
 
@@ -501,7 +498,7 @@ fn function_prologues_match_erts_dump() {
             return;
         };
 
-        let mut m = BeamModuleAssembler::new_module(&ga, 3, 1, vec![ArgType::ANY], []).unwrap();
+        let mut m = BeamModuleAssembler::new_module(&ga, 3, 1, []).unwrap();
         let at = m.asm.a.offset();
         emit_prologue(&mut m, mfa);
         let mut ours = m.asm.a.bytes(arinsal_x64::buf::Section::Code)[at..].to_vec();
@@ -625,7 +622,7 @@ init() -> erlang:load_nif(\"nonexistent\", 0).
     let header_zeros = lines[2].matches("0x00").count();
     let functions = lines.iter().filter(|l| **l == "# i_func_info_IaaI").count();
     let (ga, _global) = global_assembler();
-    let m = BeamModuleAssembler::new_module(&ga, 3, functions, vec![ArgType::ANY], []).unwrap();
+    let m = BeamModuleAssembler::new_module(&ga, 3, functions, []).unwrap();
     assert_eq!(m.asm.a.offset(), header_zeros);
     assert_eq!(
         header_zeros,
@@ -647,7 +644,7 @@ init() -> erlang:load_nif(\"nonexistent\", 0).
         return;
     };
 
-    let mut m = BeamModuleAssembler::new_module(&ga, 3, functions, vec![ArgType::ANY], []).unwrap();
+    let mut m = BeamModuleAssembler::new_module(&ga, 3, functions, []).unwrap();
     let at = m.asm.a.offset();
     emit_prologue(&mut m, block_mfa(block));
     m.emit_return().unwrap();
@@ -705,7 +702,7 @@ f(X) ->
             return;
         };
 
-        let mut m = BeamModuleAssembler::new_module(&ga, 1, 0, vec![ArgType::ANY], []).unwrap();
+        let mut m = BeamModuleAssembler::new_module(&ga, 1, 0, []).unwrap();
         // `i_debug_line` ends 8-byte aligned.
         m.asm.align_code(8).unwrap();
         let at = m.asm.a.offset();

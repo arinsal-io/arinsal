@@ -1067,7 +1067,7 @@ mod tests {
     }
 
     fn add_type(module: &mut BeamModuleAssembler, bits: u16, min: Option<i64>, max: Option<i64>) {
-        module.beam_types.push(crate::common::types::ArgType {
+        module.test_file.push_type(crate::common::types::ArgType {
             union_bits: bits,
             min,
             max,

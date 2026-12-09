@@ -3,6 +3,7 @@
 //! Port of erts/emulator/beam/jit/arm/instr_msg.cpp, OTP-29.1.1: the runtime functions are
 //! called by address (`runtime_call`), the shared fragments through the global assembler.
 
+use crate::beam_asm_global::GlobalLabels;
 use arinsal_a64::enc::{Cond, Gpr};
 
 use crate::arm::rt::{self, addr};
@@ -70,13 +71,13 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:106-238 (emit_i_loop_rec_shared,
     // emit_i_loop_rec), OTP-29.1.1. The reduction test, the receive helper, the four-reduction
     // charge per fetch and the schedule-out live in the process-wide fragment.
-    pub fn emit_i_loop_rec(&mut self, wait: u32) -> Result<(), ModuleError> {
+    pub fn emit_i_loop_rec(&mut self, wait: ArgVal) -> Result<(), ModuleError> {
         let entry = self.code.new_label();
         self.code.bind(entry)?;
         self.code.adr(Gpr::x(0), entry)?;
-        let wait = self.label(wait);
+        let wait = self.label(wait.val as u32);
         self.code.adr(Gpr::x(1), wait)?;
-        self.fragment_call(self.yield_fragments.i_loop_rec_shared)
+        self.fragment_call(self.ga(GlobalLabels::ILoopRecShared))
     }
 
     /// Removes the current message and updates the reduction count.
@@ -97,7 +98,7 @@ impl BeamModuleAssembler {
 
     /// Advances the saved position and branches to the next receive loop pass.
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:151-164, OTP-29.1.1
-    pub fn emit_loop_rec_end(&mut self, dest: u32) -> Result<(), ModuleError> {
+    pub fn emit_loop_rec_end(&mut self, dest: ArgVal) -> Result<(), ModuleError> {
         self.emit_runtime_hook(
             addr(rt::erts_msgq_set_save_next as *const ()),
             &[],
@@ -105,21 +106,27 @@ impl BeamModuleAssembler {
             crate::Update::NONE,
         )?;
         self.code.emit(|e| e.sub_imm(FCALLS, FCALLS, 1, false))?;
-        let dest = self.label(dest);
+        let dest = self.label(dest.val as u32);
         self.code.b(dest)?;
+        self.code.mark_unreachable();
         Ok(())
     }
 
     /// Waits with the queue unlocked, then returns to the scheduler.
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:166-180, OTP-29.1.1
-    pub fn emit_wait_unlocked(&mut self, dest: u32) -> Result<(), ModuleError> {
-        self.emit_wait(self.yield_fragments.wait_unlocked_shared, dest)
+    pub fn emit_wait_unlocked(&mut self, dest: ArgVal) -> Result<(), ModuleError> {
+        self.emit_wait(self.ga(GlobalLabels::WaitUnlockedShared), dest.val as u32)?;
+        self.code.mark_unreachable();
+        Ok(())
     }
 
     /// Waits with the queue lock held, then returns to the scheduler.
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:182-198, OTP-29.1.1
-    pub fn emit_wait_locked(&mut self, dest: u32) -> Result<(), ModuleError> {
-        self.emit_wait(self.yield_fragments.wait_locked_shared, dest)
+    pub fn emit_wait_locked(&mut self, dest: ArgVal) -> Result<(), ModuleError> {
+        self.emit_wait(self.ga(GlobalLabels::WaitLockedShared), dest.val as u32)?;
+        // Must check stubs here because this branch is followed by a label when part of
+        // `wait_timeout_locked`.
+        self.mark_unreachable_check_pending_stubs()
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:166-198 (emit_wait_unlocked,
@@ -136,21 +143,21 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:200-210, OTP-29.1.1
     pub fn emit_wait_timeout_unlocked(
         &mut self,
-        timeout: ArgVal,
-        dest: u32,
+        src: ArgVal,
+        dest: ArgVal,
     ) -> Result<(), ModuleError> {
         self.emit_receive_runtime_call(addr(rt::beam_jit_take_receive_lock as *const ()), &[])?;
-        self.emit_wait_timeout_at(timeout, dest)
+        self.emit_wait_timeout_at(src, dest.val as u32)
     }
 
     /// Waits for a message or timeout while holding the receive lock.
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:212-243, OTP-29.1.1
     pub fn emit_wait_timeout_locked(
         &mut self,
-        timeout: ArgVal,
-        dest: u32,
+        src: ArgVal,
+        dest: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_wait_timeout_at(timeout, dest)
+        self.emit_wait_timeout_at(src, dest.val as u32)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_msg.cpp:312-334, OTP-29.1.1.
@@ -170,7 +177,7 @@ impl BeamModuleAssembler {
         self.code.b_cond(Cond::Lt, next)?;
         self.branch_error()?;
         self.code.bind(wait)?;
-        self.emit_wait(self.yield_fragments.wait_locked_shared, dest)?;
+        self.emit_wait_locked(ArgVal::label(dest))?;
         self.code.bind(next)?;
         Ok(())
     }

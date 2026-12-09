@@ -1990,8 +1990,7 @@ pub(crate) extern "C" fn ets_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             },
         };
         let mut heap = ProcessHeapHandle(p.heap_mut());
-        let node = Term::atom(atoms::NONAME);
-        let cret = tb.info_list_with_counters(tb.common(), node, &mut heap, Some(counters));
+        let cret = tb.info_list_with_counters(tb.common(), &mut heap, Some(counters));
         db_unlock(tb);
         db_switch_cret(c_p, reg, cret, BIF_IX)
     })
@@ -2025,13 +2024,12 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             }
             return db_bif_fail(c_p, reg, freason, BIF_IX);
         };
-        let node = Term::atom(atoms::NONAME);
         let cret = if item == Term::atom(atoms::SIZE) || item == Term::atom(atoms::MEMORY) {
             match flxctr_snapshot(p, esdp, &tb) {
                 FlxctrSnapshot::Done(counters) => {
                     let mut heap = ProcessHeapHandle(p.heap_mut());
                     let key = item.as_atom().expect("size or memory");
-                    tb.info_item_with_counters(tb.common(), key, node, &mut heap, Some(counters))
+                    tb.info_item_with_counters(tb.common(), key, &mut heap, Some(counters))
                 }
                 FlxctrSnapshot::GetResultAfterTrap(state) => {
                     db_unlock(tb);
@@ -2056,7 +2054,7 @@ pub(crate) extern "C" fn ets_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             match item.as_atom() {
                 Some(key) => {
                     let mut heap = ProcessHeapHandle(p.heap_mut());
-                    tb.info_item(tb.common(), key, node, &mut heap)
+                    tb.info_item(tb.common(), key, &mut heap)
                 }
                 None => Err(EtsError::BadArg),
             }

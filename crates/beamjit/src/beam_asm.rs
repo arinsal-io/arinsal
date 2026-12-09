@@ -5,7 +5,6 @@
 //! erts/emulator/beam/jit/beam_jit_main.cpp, OTP-29.1.1. The module assembler driver itself is
 //! per target (`arm`, `x86`), as erts builds jit/ with exactly one of jit/arm or jit/x86.
 
-use arinsal_beam::BeamFile;
 use arinsal_beamasm::common::args::ArgVal;
 pub use arinsal_beamops::LoaderState;
 use arinsal_beamops::{
@@ -13,37 +12,6 @@ use arinsal_beamops::{
     TAG_Y,
 };
 use arinsal_term::{Atom, Term};
-
-/// `beam->types.entries` as the module assembler's types: the module's type table, or
-/// `init_fallback_type_table`'s single "any" entry.
-// Port of erts/emulator/beam/jit/beam_jit_types.hpp:119-150 (BeamArgType over BeamType),
-// OTP-29.1.1.
-pub(crate) fn beam_types(beam: &BeamFile) -> Vec<arinsal_beamasm::common::types::ArgType> {
-    beam.types().iter().map(beam_arg_type).collect()
-}
-
-/// `BeamArgType(beam->types.entries[index])`.
-// Port of erts/emulator/beam/jit/beam_jit_types.hpp:119-150 (BeamArgType), OTP-29.1.1.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-pub(crate) fn beam_type(beam: &BeamFile, index: u32) -> arinsal_beamasm::common::types::ArgType {
-    beam.types()
-        .get(index as usize)
-        .map_or(arinsal_beamasm::common::types::ArgType::ANY, beam_arg_type)
-}
-
-fn beam_arg_type(entry: &arinsal_beam::BeamType) -> arinsal_beamasm::common::types::ArgType {
-    use arinsal_beam::{BEAM_TYPE_HAS_LOWER_BOUND, BEAM_TYPE_HAS_UNIT, BEAM_TYPE_HAS_UPPER_BOUND};
-    arinsal_beamasm::common::types::ArgType {
-        union_bits: entry.type_union as u16,
-        min: (entry.metadata_flags & BEAM_TYPE_HAS_LOWER_BOUND != 0).then_some(entry.min),
-        max: (entry.metadata_flags & BEAM_TYPE_HAS_UPPER_BOUND != 0).then_some(entry.max),
-        unit: if entry.metadata_flags & BEAM_TYPE_HAS_UNIT != 0 {
-            u16::from(entry.size_unit)
-        } else {
-            1
-        },
-    }
-}
 
 /// Error returned for invalid input files or module-wide emission failures.
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +25,9 @@ pub enum CompileError {
     /// Coverage traversal or file loading failed.
     #[error("I/O at {0}: {1}")]
     Io(String, String),
+    /// A `BeamLoadError*` of the loader, already reported to the logger at its site.
+    #[error("{0}")]
+    Load(#[from] arinsal_beamops::LoadCodeError),
 }
 
 /// `NIL`.

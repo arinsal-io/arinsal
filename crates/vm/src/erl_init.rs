@@ -259,10 +259,17 @@ pub(crate) fn erl_init(
     crate::module::init_module_table();
     crate::register::init_register_table();
     crate::beam_jit_main::beamasm_init();
+    // erts_bif_info_init puts its exports before init_emulator installs the BIFs: the export
+    // table lists exports in creation order.
+    crate::natives::erl_bif_info::erts_bif_info_init();
     crate::beam_jit_main::init_emulator();
     crate::beam_catches::beam_catches_init();
     crate::beam_ranges::erts_init_ranges();
-    // init_db, erts_init_bif, erts_init_bif_re, erts_init_unicode, erts_delay_trap.
+    // Port of erl_init.c:297-299 (erts_ptab_init, erts_init_binary, erts_init_iolist),
+    // OTP-29.1.1.
+    crate::natives::erl_ptab::init_trap_exports();
+    crate::natives::binary::init_trap_exports();
+    crate::natives::erl_iolist::init_trap_exports();
     crate::process::erl_init_tables(workers, db_spin_count);
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
     let scheduler = crate::process::erts_init_scheduling(workers, scheduler_counts);
@@ -272,8 +279,6 @@ pub(crate) fn erl_init(
     crate::natives::erl_cpu_topology::erts_init_cpu_topology(scheduler)?;
     init_heap_defaults();
     crate::natives::erl_debugger::erts_init_debugger();
-    // Port of erts/emulator/beam/erl_init.c (erl_start, erl_init -> erts_beam_bif_load_init).
-    crate::natives::code::init_outstanding_system_requests_limit(sys_proc_outst_req_lim);
     // Port of erts/emulator/beam/erl_init.c:306 (erts_init_async, after erts_init_scheduling),
     // OTP-29.1.1: async ready queues snapshot the initialized thread-progress value.
     // Port of erl_init.c:303-304 (erts_init_node_tables, init_dist), OTP-29.1.1.
@@ -289,6 +294,21 @@ pub(crate) fn erl_init(
         legacy_port_tab,
         workers,
     );
+    // Port of erl_init.c:309-319 (erts_init_bif, erts_init_bif_chksum, erts_init_bif_binary,
+    // erts_init_bif_guard, erts_init_bif_persistent_term, erts_init_bif_re, erts_init_unicode,
+    // erts_init_external, erts_init_map, erts_beam_bif_load_init, erts_delay_trap),
+    // OTP-29.1.1: the exports are created in this order.
+    crate::natives::bif::init_trap_exports();
+    crate::natives::erl_bif_chksum::init_trap_exports();
+    crate::natives::erl_bif_binary::init_trap_exports();
+    crate::natives::erl_bif_guard::init_trap_exports();
+    crate::natives::erl_bif_persistent::init_trap_exports();
+    crate::natives::erl_bif_re::init_trap_exports();
+    crate::natives::erl_unicode::init_trap_exports();
+    crate::natives::external::init_trap_exports();
+    crate::natives::erl_map::init_trap_exports();
+    crate::natives::code::erts_beam_bif_load_init(sys_proc_outst_req_lim);
+    crate::natives::bif::init_delay_trap();
     // Port of erl_init.c (erl_start -> erl_init -> erts_init_trace), OTP-29.1.1.
     crate::erl_trace::erts_init_trace();
     // Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.

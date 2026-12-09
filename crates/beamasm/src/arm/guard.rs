@@ -12,27 +12,12 @@ use arinsal_term::{
 };
 
 use super::beam_asm::SUPER_TMP;
+use crate::beam_asm_global::GlobalLabels;
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::{self, addr};
 use crate::types::{ArgType, TypedArg, type_id};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
-
-/// Addresses of the process-wide comparison fragments.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CompareShared {
-    /// `bif_is_eq_exact_shared`: terms in x0/x1, `true` or `false` in x0.
-    pub eq_exact: usize,
-    /// `bif_is_ne_exact_shared`: terms in x0/x1, `true` or `false` in x0.
-    pub ne_exact: usize,
-    /// `arith_compare_shared`: terms in x0/x1, the relation in the flags.
-    pub arith: usize,
-    /// `bif_element_guard_shared`: position in x0, tuple in x1, the element or `THE_NON_VALUE`
-    /// in x0.
-    pub element_guard: usize,
-    /// `is_eq_exact_list_shared`: terms in x0/x1, equality in the Z flag.
-    pub eq_exact_list: usize,
-}
 
 /// Compile-time shape erts reads from the module's literal word for exact comparisons.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,7 +399,9 @@ impl BeamModuleAssembler {
                     "arity operand must be an immediate small",
                 ))?)?;
                 if !(0..=255).contains(&arity) {
+                    // Arity is negative or too large (instr_common.cpp:1287-1292).
                     self.code.b(fail)?;
+                    self.code.mark_unreachable();
                     return Ok(());
                 }
                 self.emit_boxed_check(source, src, fail)?;
@@ -522,62 +509,57 @@ impl BeamModuleAssembler {
     }
 
     /// Emits an integer type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1308-1357, OTP-29.1.1
-    pub fn emit_is_integer(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Integer, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1308-1357 (emit_is_integer), OTP-29.1.1.
+    pub fn emit_is_integer(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Integer, src, None, None, fail.val as u32)
     }
 
     /// Emits an atom type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1132-1143, OTP-29.1.1
-    pub fn emit_is_atom(&mut self, src: impl Into<TypedArg>, fail: u32) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Atom, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1132-1143 (emit_is_atom), OTP-29.1.1.
+    pub fn emit_is_atom(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Atom, src, None, None, fail.val as u32)
     }
 
     /// Emits a list-or-nil type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1359-1364, OTP-29.1.1
-    pub fn emit_is_list(&mut self, src: impl Into<TypedArg>, fail: u32) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::List, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1359-1364 (emit_is_list), OTP-29.1.1.
+    pub fn emit_is_list(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::List, src, None, None, fail.val as u32)
     }
 
     /// Emits a nonempty-list type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1121-1129, OTP-29.1.1
-    pub fn emit_is_nonempty_list(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::NonemptyList, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1121-1129 (emit_is_nonempty_list), OTP-29.1.1.
+    pub fn emit_is_nonempty_list(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::NonemptyList, src, None, None, fail.val as u32)
     }
 
     /// Emits an empty-list test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1389-1401, OTP-29.1.1
-    pub fn emit_is_nil(&mut self, src: impl Into<TypedArg>, fail: u32) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Nil, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1389-1401 (emit_is_nil), OTP-29.1.1.
+    pub fn emit_is_nil(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Nil, src, None, None, fail.val as u32)
     }
 
     /// Emits a tuple type test.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1590-1609, OTP-29.1.1
-    pub fn emit_is_tuple(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Tuple, src.into(), None, None, fail)
+    pub fn emit_i_is_tuple(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Tuple, src, None, None, fail.val as u32)
     }
 
     /// Emits an exact tuple arity test.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1655-1664, OTP-29.1.1
-    pub fn emit_test_arity(
+    pub fn emit_i_test_arity(
         &mut self,
-        src: impl Into<TypedArg>,
+        fail: ArgVal,
+        src: ArgVal,
         arity: ArgVal,
-        fail: u32,
     ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Arity, src.into(), Some(arity), None, fail)
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Arity, src, Some(arity), None, fail.val as u32)
     }
 
     /// Emits the fused `is_tuple` + `test_arity` test: one boxed check and one header load,
@@ -585,14 +567,37 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1611-1664 (emit_i_is_tuple_of_arity,
     // emit_i_is_tuple_of_arity_ff), OTP-29.1.1. The arity operand is the loader's small
     // integer transformed to `make_arityval`; compare the header word directly.
-    pub fn emit_is_tuple_of_arity(
+    pub fn emit_i_is_tuple_of_arity(
         &mut self,
-        src: impl Into<TypedArg>,
+        fail: ArgVal,
+        src: ArgVal,
+        arity: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.is_tuple_of_arity(src, arity, fail.val as u32, fail.val as u32)
+    }
+
+    /// `i_is_tuple_of_arity_ff`: fails to `not_tuple` for a non-tuple, to `bad_arity` for a
+    /// tuple of another arity.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1627-1653
+    // (emit_i_is_tuple_of_arity_ff), OTP-29.1.1.
+    pub fn emit_i_is_tuple_of_arity_ff(
+        &mut self,
+        not_tuple: ArgVal,
+        bad_arity: ArgVal,
+        src: ArgVal,
+        arity: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.is_tuple_of_arity(src, arity, not_tuple.val as u32, bad_arity.val as u32)
+    }
+
+    fn is_tuple_of_arity(
+        &mut self,
+        src: ArgVal,
         arity: ArgVal,
         not_tuple: u32,
         bad_arity: u32,
     ) -> Result<(), ModuleError> {
-        let source = src.into();
+        let source = self.typed_arg(src);
         let header = arity_header(arity)?;
         let not_tuple = self.label(not_tuple);
         let bad_arity = self.label(bad_arity);
@@ -611,36 +616,37 @@ impl BeamModuleAssembler {
 
     /// Emits an exact tuple arity and tag test.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1529-1551, OTP-29.1.1
-    pub fn emit_is_tagged_tuple(
+    pub fn emit_i_is_tagged_tuple(
         &mut self,
-        src: impl Into<TypedArg>,
+        fail: ArgVal,
+        src: ArgVal,
         arity: ArgVal,
         tag: ArgVal,
-        fail: u32,
     ) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
         self.emit_inline_type(
             InlineType::TaggedTuple,
-            src.into(),
+            src,
             Some(arity),
             Some(tag),
-            fail,
+            fail.val as u32,
         )
     }
 
     /// Emits the tagged tuple test with separate non-tuple and record failures.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1554-1587, OTP-29.1.1.
-    pub fn emit_is_tagged_tuple_ff(
+    pub fn emit_i_is_tagged_tuple_ff(
         &mut self,
-        src: impl Into<TypedArg>,
+        not_tuple: ArgVal,
+        not_record: ArgVal,
+        src: ArgVal,
         arity: ArgVal,
         tag: ArgVal,
-        not_tuple: u32,
-        not_record: u32,
     ) -> Result<(), ModuleError> {
-        let source = src.into();
+        let source = self.typed_arg(src);
         let src_reg = self.source_reg_into(source.val, Gpr::x(11))?;
-        let not_tuple = self.label(not_tuple);
-        let not_record = self.label(not_record);
+        let not_tuple = self.label(not_tuple.val as u32);
+        let not_record = self.label(not_record.val as u32);
         let header = arity_header(arity)?;
         self.emit_boxed_check(source, src_reg, not_tuple)?;
         self.code.emit(|e| e.and_imm(Gpr::x(0), src_reg, !7))?;
@@ -659,91 +665,73 @@ impl BeamModuleAssembler {
     }
 
     /// Emits a boolean atom test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1145-1156, OTP-29.1.1
-    pub fn emit_is_boolean(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Boolean, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1145-1156 (emit_is_boolean), OTP-29.1.1.
+    pub fn emit_is_boolean(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Boolean, src, None, None, fail.val as u32)
     }
 
     /// Emits a byte-aligned bitstring test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1186-1227, OTP-29.1.1
-    pub fn emit_is_binary(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Binary, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1186-1227 (emit_is_binary), OTP-29.1.1.
+    pub fn emit_is_binary(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Binary, src, None, None, fail.val as u32)
     }
 
     /// Emits a bitstring test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1158-1184, OTP-29.1.1
-    pub fn emit_is_bitstring(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Bitstring, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1158-1184 (emit_is_bitstring), OTP-29.1.1.
+    pub fn emit_is_bitstring(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Bitstring, src, None, None, fail.val as u32)
     }
 
     /// Emits a float type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1229-1244, OTP-29.1.1
-    pub fn emit_is_float(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Float, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1229-1244 (emit_is_float), OTP-29.1.1.
+    pub fn emit_is_float(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Float, src, None, None, fail.val as u32)
     }
 
     /// Emits a number type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1403-1444, OTP-29.1.1
-    pub fn emit_is_number(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Number, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1403-1444 (emit_is_number), OTP-29.1.1.
+    pub fn emit_is_number(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Number, src, None, None, fail.val as u32)
     }
 
     /// Emits a process identifier type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1446-1474, OTP-29.1.1
-    pub fn emit_is_pid(&mut self, src: impl Into<TypedArg>, fail: u32) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Pid, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1446-1474 (emit_is_pid), OTP-29.1.1.
+    pub fn emit_is_pid(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Pid, src, None, None, fail.val as u32)
     }
 
     /// Emits a port type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1476-1504, OTP-29.1.1
-    pub fn emit_is_port(&mut self, src: impl Into<TypedArg>, fail: u32) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Port, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1476-1504 (emit_is_port), OTP-29.1.1.
+    pub fn emit_is_port(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Port, src, None, None, fail.val as u32)
     }
 
     /// Emits a reference type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1506-1527, OTP-29.1.1
-    pub fn emit_is_reference(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Reference, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1506-1527 (emit_is_reference), OTP-29.1.1.
+    pub fn emit_is_reference(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Reference, src, None, None, fail.val as u32)
     }
 
     /// Emits a map type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1366-1387, OTP-29.1.1
-    pub fn emit_is_map(&mut self, src: impl Into<TypedArg>, fail: u32) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Map, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1366-1387 (emit_is_map), OTP-29.1.1.
+    pub fn emit_is_map(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Map, src, None, None, fail.val as u32)
     }
 
     /// Emits a function type test.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1246-1261, OTP-29.1.1
-    pub fn emit_is_function(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_inline_type(InlineType::Function, src.into(), None, None, fail)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1246-1261 (emit_is_function), OTP-29.1.1.
+    pub fn emit_is_function(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_inline_type(InlineType::Function, src, None, None, fail.val as u32)
     }
 
     /// Emits a function type and arity test.
@@ -757,16 +745,18 @@ impl BeamModuleAssembler {
         self.emit_inline_type(InlineType::Function2, src.into(), Some(arity), None, fail)
     }
 
-    /// Emits `is_function2` with a non-literal arity: `erl_is_function` decides.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1263-1283 (emit_is_function2,
-    // `!Arity.isSmall()`), OTP-29.1.1.
-    pub fn emit_is_function2_dynamic(
+    /// Emits `is_function2`: a small arity is tested inline, any other `erl_is_function`
+    /// decides.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1263-1306 (emit_is_function2),
+    // OTP-29.1.1.
+    pub fn emit_is_function2(
         &mut self,
-        src: impl Into<TypedArg>,
+        fail: ArgVal,
+        src: ArgVal,
         arity: ArgVal,
-        fail: u32,
     ) -> Result<(), ModuleError> {
-        let src = src.into();
+        let src = self.typed_arg(src);
+        let fail = fail.val as u32;
         if TypedArg::from(arity).is_small() {
             return self.emit_is_function2_guard(src, arity, fail);
         }
@@ -789,11 +779,12 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_is_eq_exact(
         &mut self,
-        lhs: impl Into<TypedArg>,
-        rhs: impl Into<TypedArg>,
-        fail: u32,
+        fail: ArgVal,
+        x: ArgVal,
+        y: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_exact_eq(lhs.into(), rhs.into(), fail, false)
+        let (x, y) = (self.typed_arg(x), self.typed_arg(y));
+        self.emit_exact_eq(x, y, fail.val as u32, false)
     }
 
     /// Emits an exact inequality guard; see [`Self::emit_is_eq_exact`].
@@ -801,11 +792,12 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_is_ne_exact(
         &mut self,
-        lhs: impl Into<TypedArg>,
-        rhs: impl Into<TypedArg>,
-        fail: u32,
+        fail: ArgVal,
+        x: ArgVal,
+        y: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_exact_eq(lhs.into(), rhs.into(), fail, true)
+        let (x, y) = (self.typed_arg(x), self.typed_arg(y));
+        self.emit_exact_eq(x, y, fail.val as u32, true)
     }
 
     /// Shared body of `=:=` (`fail_on_equal == false`) and `=/=`.
@@ -931,13 +923,13 @@ impl BeamModuleAssembler {
                         "an empty list literal is nil, not a list shape",
                     ));
                 }
-                if words.len() > 1 && self.eq_exact_list_shared != 0 {
+                if words.len() > 1 {
                     let right = self.source_reg_into(rhs, Gpr::x(17))?;
                     self.code.emit(|e| {
                         e.mov_reg(Gpr::x(0), value)?;
                         e.mov_reg(Gpr::x(1), right)
                     })?;
-                    self.fragment_call(self.eq_exact_list_shared)?;
+                    self.fragment_call(self.ga(GlobalLabels::IsEqExactListShared))?;
                     self.code
                         .b_cond(if fail_on_equal { Cond::Eq } else { Cond::Ne }, fail_label)?;
                     return Ok(());
@@ -1101,123 +1093,209 @@ impl BeamModuleAssembler {
 
     /// Emits a loose equality guard.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_eq), OTP-29.1.1.
-    pub fn emit_is_eq(
-        &mut self,
-        lhs: impl Into<TypedArg>,
-        rhs: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_is_eq_shared(lhs.into(), rhs.into(), fail)
+    pub fn emit_is_eq(&mut self, fail: ArgVal, x: ArgVal, y: ArgVal) -> Result<(), ModuleError> {
+        let (x, y) = (self.typed_arg(x), self.typed_arg(y));
+        self.emit_is_eq_shared(x, y, fail.val as u32)
     }
 
     /// Emits a loose inequality guard.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_ne), OTP-29.1.1.
-    pub fn emit_is_ne(
-        &mut self,
-        lhs: impl Into<TypedArg>,
-        rhs: impl Into<TypedArg>,
-        fail: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_is_ne_shared(lhs.into(), rhs.into(), fail)
+    pub fn emit_is_ne(&mut self, fail: ArgVal, x: ArgVal, y: ArgVal) -> Result<(), ModuleError> {
+        let (x, y) = (self.typed_arg(x), self.typed_arg(y));
+        self.emit_is_ne_shared(x, y, fail.val as u32)
     }
 
     /// Emits a less-than guard.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_lt), OTP-29.1.1.
     pub fn emit_is_lt(
         &mut self,
-        lhs: impl Into<TypedArg>,
-        rhs: impl Into<TypedArg>,
-        fail: u32,
+        fail: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_is_lt_shared(lhs.into(), rhs.into(), fail)
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
+        self.emit_is_lt_shared(lhs, rhs, fail.val as u32)
     }
 
     /// Emits a greater-or-equal guard.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_ge), OTP-29.1.1.
     pub fn emit_is_ge(
         &mut self,
-        lhs: impl Into<TypedArg>,
-        rhs: impl Into<TypedArg>,
-        fail: u32,
+        fail: ArgVal,
+        lhs: ArgVal,
+        rhs: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_is_ge_shared(lhs.into(), rhs.into(), fail)
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
+        self.emit_is_ge_shared(lhs, rhs, fail.val as u32)
     }
 
     /// Emits `is_int_ge`: fails unless the source is an integer not below `min`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_int_ge), OTP-29.1.1.
     pub fn emit_is_int_ge(
         &mut self,
-        src: TypedArg,
+        fail: ArgVal,
+        src: ArgVal,
         min: ArgVal,
-        fail: u32,
     ) -> Result<(), ModuleError> {
-        self.emit_is_int_ge_shared(src, min, fail)
+        let src = self.typed_arg(src);
+        self.emit_is_int_ge_shared(src, min, fail.val as u32)
     }
 
     /// Emits `is_int_in_range`: fails unless the source is a small integer in `min..=max`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_int_in_range), OTP-29.1.1.
     pub fn emit_is_int_in_range(
         &mut self,
-        src: TypedArg,
+        fail: ArgVal,
+        src: ArgVal,
         min: ArgVal,
         max: ArgVal,
-        fail: u32,
     ) -> Result<(), ModuleError> {
-        self.emit_is_int_in_range_shared(src, min, max, fail)
+        let src = self.typed_arg(src);
+        self.emit_is_int_in_range_shared(src, min, max, fail.val as u32)
     }
 
-    /// Emits a value-producing comparison BIF (`bif_is_eq_exact`, `bif_is_ne_exact`,
-    /// `bif_is_lt`, `bif_is_ge`; `op` is the runtime helper's operation code 19, 20, 23 or 24)
-    /// into its decoded destination.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:157-262 (emit_bif_is_eq_exact,
-    // emit_bif_is_ne_exact, emit_bif_is_ge_lt, emit_bif_is_ge, emit_bif_is_lt), OTP-29.1.1.
-    pub fn emit_bif_compare(
+    /// Emits `is_in_range`: `Src >= Min` or fail to `small`, then `Max >= Src` or fail to
+    /// `large`.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2537-2634 (emit_is_in_range),
+    // OTP-29.1.1.
+    pub fn emit_is_in_range(
         &mut self,
-        op: u32,
-        lhs: TypedArg,
-        rhs: TypedArg,
-        destination: ArgVal,
-        shared: CompareShared,
+        small: ArgVal,
+        large: ArgVal,
+        src: ArgVal,
+        min: ArgVal,
+        max: ArgVal,
     ) -> Result<(), ModuleError> {
-        match op {
-            19 | 20 => {
-                let cc = if op == 19 { Cond::Eq } else { Cond::Ne };
-                if lhs.always_immediate() || rhs.always_immediate() {
-                    return self.emit_cmp_immed_to_bool(cc, lhs, rhs, destination);
-                }
-                // Port of instr_guard_bifs.cpp:165-174 and 185-194, OTP-29.1.1.
-                let fragment = if op == 19 {
-                    shared.eq_exact
-                } else {
-                    shared.ne_exact
-                };
-                let left = self.source_reg_into(lhs.val, Gpr::x(11))?;
-                let right = self.source_reg_into(rhs.val, Gpr::x(12))?;
-                self.code.emit(|e| {
-                    e.mov_reg(Gpr::x(0), left)?;
-                    e.mov_reg(Gpr::x(1), right)
-                })?;
-                self.fragment_call(fragment)?;
-                let dst = self.guard_destination(destination)?;
-                self.code.emit(|e| e.mov_reg(dst, Gpr::x(0)))?;
-                self.store_guard_result(destination, dst)
-            }
-            24 => {
-                // Port of instr_guard_bifs.cpp:238-256 (emit_bif_is_ge).
-                if lhs.always_small() && rhs.is_small() {
-                    let left = self.source_reg_into(lhs.val, Gpr::x(11))?;
-                    self.emit_cmp_immediate_or_register(left, rhs.word())?;
-                    return self.emit_cond_to_bool(Cond::Ge, destination);
-                } else if lhs.is_small() && rhs.always_small() {
-                    let right = self.source_reg_into(rhs.val, Gpr::x(11))?;
-                    self.emit_cmp_immediate_or_register(right, lhs.word())?;
-                    return self.emit_cond_to_bool(Cond::Le, destination);
-                }
-                self.emit_bif_is_ge_lt(Cond::Ge, lhs, rhs, destination, shared.arith)
-            }
-            23 => self.emit_bif_is_ge_lt(Cond::Lt, lhs, rhs, destination, shared.arith),
-            _ => Err(ModuleError::InvalidOperand("unknown comparison BIF")),
+        let src = self.typed_arg(src);
+        self.emit_is_ge_shared(src, TypedArg::from(min), small.val as u32)?;
+        self.emit_is_ge_shared(TypedArg::from(max), src, large.val as u32)
+    }
+
+    /// Emits `is_ge_lt`: `Src >= A` or fail to `fail1`, then `B < Src` or fail to `fail2`.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2696-2731 (emit_is_ge_lt),
+    // OTP-29.1.1.
+    pub fn emit_is_ge_lt(
+        &mut self,
+        fail1: ArgVal,
+        fail2: ArgVal,
+        src: ArgVal,
+        a: ArgVal,
+        b: ArgVal,
+    ) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_is_ge_shared(src, TypedArg::from(a), fail1.val as u32)?;
+        self.emit_is_lt_shared(TypedArg::from(b), src, fail2.val as u32)
+    }
+
+    /// Emits `is_ge_ge`: `Src >= A` or fail to `fail1`, then `Src >= B` or fail to `fail2`.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2733-2764 (emit_is_ge_ge),
+    // OTP-29.1.1.
+    pub fn emit_is_ge_ge(
+        &mut self,
+        fail1: ArgVal,
+        fail2: ArgVal,
+        src: ArgVal,
+        a: ArgVal,
+        b: ArgVal,
+    ) -> Result<(), ModuleError> {
+        let src = self.typed_arg(src);
+        self.emit_is_ge_shared(src, TypedArg::from(a), fail1.val as u32)?;
+        self.emit_is_ge_shared(src, TypedArg::from(b), fail2.val as u32)
+    }
+
+    /// Emits `jump`.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1127-1129 (emit_jump), OTP-29.1.1.
+    pub fn emit_jump(&mut self, fail: ArgVal) -> Result<(), ModuleError> {
+        self.jump(fail.val as u32)
+    }
+
+    /// Emits `bif_is_eq_exact`.
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:157-175 (emit_bif_is_eq_exact),
+    // OTP-29.1.1.
+    pub fn emit_bif_is_eq_exact(
+        &mut self,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        let shared = self.ga(GlobalLabels::BifIsEqExactShared);
+        self.bif_is_eq_ne_exact(Cond::Eq, lhs, rhs, dst, shared)
+    }
+
+    /// Emits `bif_is_ne_exact`.
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:177-195 (emit_bif_is_ne_exact),
+    // OTP-29.1.1.
+    pub fn emit_bif_is_ne_exact(
+        &mut self,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        let shared = self.ga(GlobalLabels::BifIsNeExactShared);
+        self.bif_is_eq_ne_exact(Cond::Ne, lhs, rhs, dst, shared)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:157-195 (emit_bif_is_eq_exact,
+    // emit_bif_is_ne_exact), OTP-29.1.1.
+    fn bif_is_eq_ne_exact(
+        &mut self,
+        cc: Cond,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        destination: ArgVal,
+        fragment: usize,
+    ) -> Result<(), ModuleError> {
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
+        if lhs.always_immediate() || rhs.always_immediate() {
+            return self.emit_cmp_immed_to_bool(cc, lhs, rhs, destination);
         }
+        let left = self.source_reg_into(lhs.val, Gpr::x(11))?;
+        let right = self.source_reg_into(rhs.val, Gpr::x(12))?;
+        self.code.emit(|e| {
+            e.mov_reg(Gpr::x(0), left)?;
+            e.mov_reg(Gpr::x(1), right)
+        })?;
+        self.fragment_call(fragment)?;
+        let dst = self.guard_destination(destination)?;
+        self.code.emit(|e| e.mov_reg(dst, Gpr::x(0)))?;
+        self.store_guard_result(destination, dst)
+    }
+
+    /// Emits `bif_is_ge`.
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:254-276 (emit_bif_is_ge),
+    // OTP-29.1.1.
+    pub fn emit_bif_is_ge(
+        &mut self,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
+        if lhs.always_small() && rhs.is_small() {
+            let left = self.source_reg_into(lhs.val, Gpr::x(11))?;
+            self.emit_cmp_immediate_or_register(left, rhs.word())?;
+            return self.emit_cond_to_bool(Cond::Ge, dst);
+        } else if lhs.is_small() && rhs.always_small() {
+            let right = self.source_reg_into(rhs.val, Gpr::x(11))?;
+            self.emit_cmp_immediate_or_register(right, lhs.word())?;
+            return self.emit_cond_to_bool(Cond::Le, dst);
+        }
+        let shared = self.ga(GlobalLabels::ArithCompareShared);
+        self.emit_bif_is_ge_lt(Cond::Ge, lhs, rhs, dst, shared)
+    }
+
+    /// Emits `bif_is_lt`.
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:278-282 (emit_bif_is_lt),
+    // OTP-29.1.1.
+    pub fn emit_bif_is_lt(
+        &mut self,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
+        let shared = self.ga(GlobalLabels::ArithCompareShared);
+        self.emit_bif_is_ge_lt(Cond::Lt, lhs, rhs, dst, shared)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:135-142 (emit_cond_to_bool),
@@ -1316,79 +1394,16 @@ impl BeamModuleAssembler {
 
     /// Emits the `element/2` BIF.
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_element), OTP-29.1.1.
-    // Without the process-wide `bif_element_guard_shared` fragment the whole test stays inline.
     pub fn emit_bif_element(
         &mut self,
-        fail: u32,
-        index: impl Into<TypedArg>,
-        tuple: impl Into<TypedArg>,
-        destination: ArgVal,
-    ) -> Result<(), ModuleError> {
-        let (index, tuple) = (index.into(), tuple.into());
-        if self.element_guard_shared != 0 {
-            return self.emit_bif_element_shared(fail, index, tuple, destination);
-        }
-        self.emit_bif_element_inline(fail, index.val, tuple.val, destination)
-    }
-
-    /// Emits `element/2` without the shared fragment (assemblers without a VM).
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:522-543 (emit_bif_element_helper)
-    // and 579-767 (emit_bif_element), OTP-29.1.1: a non-tuple, a non-small or non-positive
-    // position, or a position past the arity fails (branch to `fail`, or badarg).
-    fn emit_bif_element_inline(
-        &mut self,
-        fail: u32,
-        index: ArgVal,
+        fail: ArgVal,
+        pos: ArgVal,
         tuple: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
-        let output = self.guard_destination(destination)?;
-        let index = self.source_reg(index)?;
-        let tuple = self.source_reg_into(tuple, Gpr::x(17))?;
-        let bad = self.code.new_label();
-        let ok = self.code.new_label();
-        self.code.emit(|e| {
-            e.and_imm(Gpr::x(12), tuple, 3)?;
-            e.cmp_imm(Gpr::x(12), 2, false)
-        })?;
-        self.code.b_cond(Cond::Ne, bad)?;
-        self.code.emit(|e| {
-            e.and_imm(Gpr::x(10), tuple, !7)?;
-            e.ldur(Gpr::x(13), Gpr::x(10), 0)?;
-            e.tst_imm(Gpr::x(13), 0x3f)
-        })?;
-        self.code.b_cond(Cond::Ne, bad)?;
-        self.code.emit(|e| {
-            e.and_imm(Gpr::x(12), index, 0xf)?;
-            e.cmp_imm(Gpr::x(12), 0xf, false)
-        })?;
-        self.code.b_cond(Cond::Ne, bad)?;
-        self.code.emit(|e| {
-            e.asr_imm(Gpr::x(12), index, 4)?;
-            e.cmp_imm(Gpr::x(12), 0, false)
-        })?;
-        self.code.b_cond(Cond::Le, bad)?;
-        self.code
-            .emit(|e| e.cmp_reg(Gpr::x(12), Gpr::x(13), arinsal_a64::enc::Shift::Lsr, 6))?;
-        self.code.b_cond(Cond::Hi, bad)?;
-        self.code
-            .emit(|e| e.ldr_regoff(output, Gpr::x(10), Gpr::x(12), 3))?;
-        self.code.b(ok)?;
-        self.code.bind(bad)?;
-        if fail == 0 {
-            // Port of instr_guard_bifs.cpp:572-577 (emit_handle_element_error_shared).
-            self.code.emit(|e| {
-                e.mov_reg(Gpr::x(12), index)?;
-                e.mov_reg(Gpr::x(13), tuple)?;
-                e.mov_reg(Gpr::x(25), Gpr::x(12))?;
-                e.mov_reg(Gpr::x(26), Gpr::x(13))
-            })?;
-        }
-        let mfa = if fail == 0 { self.guard_mfa(0)? } else { 0 };
-        self.emit_guard_fail(fail, mfa)?;
-        self.code.bind(ok)?;
-        self.store_guard_result(destination, output)?;
-        Ok(())
+        let fail = fail.val as u32;
+        let (index, tuple) = (self.typed_arg(pos), self.typed_arg(tuple));
+        self.emit_bif_element_shared(fail, index, tuple, destination)
     }
 
     /// `emit_raise_badarg(&mfa)` of a guard BIF without a failure label: the operands go to X0
@@ -1467,10 +1482,11 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:1335-1364, OTP-29.1.1
     pub fn emit_bif_tuple_size(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         tuple: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
         let output = self.guard_destination(destination)?;
         let tuple = self.source_reg(tuple)?;
         let bad = self.code.new_label();
@@ -1509,28 +1525,18 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:947-997, OTP-29.1.1
     pub fn emit_bif_map_size(
         &mut self,
-        fail: u32,
-        map: ArgVal,
+        fail: ArgVal,
+        src: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_bif_map_size_typed(fail, TypedArg::new(map, ArgType::ANY), destination)
-    }
-
-    /// Emits `map_size/1`, eliding checks proven redundant by the `Type` chunk.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:947-997, OTP-29.1.1.
-    pub fn emit_bif_map_size_typed(
-        &mut self,
-        fail: u32,
-        map: TypedArg,
-        destination: ArgVal,
-    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
+        let map = self.typed_arg(src);
         let output = self.guard_destination(destination)?;
         let map_reg = self.source_reg(map.val)?;
         let needs_map_check = map.masked_types(type_id::MAYBE_BOXED) != type_id::MAP;
         let needs_box_check = !map.always_one_of(type_id::ALWAYS_BOXED);
-        if (needs_map_check || needs_box_check)
-            && let Some((_, _, size_error)) = self.map_error_fragments
-        {
+        if needs_map_check || needs_box_check {
+            let size_error = self.ga(GlobalLabels::HandleMapSizeError);
             // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_map_size), OTP-29.1.1: a
             // failing guard branches to its label from the tests, the error path is a call of
             // `handle_map_size_error` with the argument in XREG0.
@@ -1573,43 +1579,11 @@ impl BeamModuleAssembler {
             })?;
             return self.store_guard_result(destination, output);
         }
-        let bad = (needs_map_check || needs_box_check).then(|| self.code.new_label());
-        if needs_box_check {
-            self.code.tbnz(map_reg, 0, bad.expect("check label"))?;
-        }
-        if needs_map_check {
-            self.code.emit(|e| {
-                e.ldur(Gpr::x(12), map_reg, -2)?;
-                e.and_imm(Gpr::x(12), Gpr::x(12), 0x3f)?;
-                e.cmp_imm(Gpr::x(12), 0x2c, false)
-            })?;
-            self.code.b_cond(Cond::Ne, bad.expect("check label"))?;
-        }
         self.code.emit(|e| {
             e.ldur(Gpr::x(12), map_reg, 6)?;
             e.mov_const(output, 15)?;
             e.bfi(output, Gpr::x(12), 4, 60)
         })?;
-        if let Some(bad) = bad {
-            let ok = self.code.new_label();
-            self.code.b(ok)?;
-            self.code.bind(bad)?;
-            if fail == 0 {
-                // Port of instr_guard_bifs.cpp:938-945 (emit_handle_map_size_error): BADMAP
-                // with the map in `fvalue` and erlang:map_size/1 as the top frame.
-                self.code.emit(|e| {
-                    e.mov_reg(Gpr::x(25), map_reg)?;
-                    e.mov_const(Gpr::x(9), EXC_BADMAP)?;
-                    e.str_uoff(Gpr::x(9), Gpr::x(21), process::FREASON as u32)?;
-                    e.str_uoff(Gpr::x(25), Gpr::x(21), process::FVALUE as u32)
-                })?;
-                let mfa = self.guard_mfa(5)?;
-                self.branch_error_with_mfa(mfa)?;
-            } else {
-                self.emit_guard_fail(fail, 0)?;
-            }
-            self.code.bind(ok)?;
-        }
         self.store_guard_result(destination, output)?;
         Ok(())
     }
@@ -1618,24 +1592,28 @@ impl BeamModuleAssembler {
     /// the `i_bif2` call of the loader (`emit_bif_by_identity`).
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:799-825 (emit_bif_is_map_key),
     // OTP-29.1.1.
-    pub fn emit_bif_is_map_key_typed(
+    pub fn emit_bif_is_map_key(
         &mut self,
-        key: TypedArg,
-        map: TypedArg,
+        bif: ArgVal,
+        fail: ArgVal,
+        key: ArgVal,
+        src: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
-        if !map.exact_type(type_id::MAP) {
-            return Err(ModuleError::InvalidOperand(
-                "is_map_key/2 on a source not known to be a map is an i_bif2 call",
-            ));
+        let map = self.typed_arg(src);
+        if map.ty.union_bits != type_id::MAP {
+            // A source not known to be a map goes through `emit_i_bif2`, so the operands and
+            // the BIF's MFA are in place for `handle_error`.
+            return self.emit_i_bif2(key, src, fail, bif, destination);
         }
+        let key = self.typed_arg(key);
         let output = self.guard_destination(destination)?;
         let map_reg = self.source_reg(map.val)?;
         self.code.emit(|e| e.mov_reg(Gpr::x(0), map_reg))?;
         let key_reg = self.source_reg_into(key.val, Gpr::x(17))?;
         self.code.emit(|e| e.mov_reg(Gpr::x(1), key_reg))?;
         if key.maybe_one_of(type_id::MAYBE_IMMEDIATE) {
-            self.fragment_call(self.yield_fragments.i_get_map_element_shared)?;
+            self.fragment_call(self.ga(GlobalLabels::IGetMapElementShared))?;
             self.code.emit(|e| {
                 e.mov_const(Gpr::x(10), 0x4b)?;
                 e.mov_const(Gpr::x(11), 0x0b)?;
@@ -1657,38 +1635,16 @@ impl BeamModuleAssembler {
     /// through the process-wide `handle_map_get_badmap` / `handle_map_get_badkey` fragments.
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:854-936 (emit_bif_map_get),
     // OTP-29.1.1.
-    #[allow(clippy::too_many_arguments)]
     pub fn emit_bif_map_get(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         key: ArgVal,
         map: ArgVal,
         destination: ArgVal,
-        exact_map: bool,
-        key_maybe_immediate: bool,
     ) -> Result<(), ModuleError> {
-        let (badmap, badkey, _) = self.map_error_fragments.ok_or(ModuleError::InvalidOperand(
-            "map_get/2 needs the map error fragments",
-        ))?;
-        self.emit_bif_map_get_fragments(
-            fail,
-            (key, map, destination),
-            (exact_map, key_maybe_immediate),
-            (badmap, badkey),
-        )
-    }
-
-    /// `map_get/2` with the process-wide `handle_map_get_badmap` and `handle_map_get_badkey`
-    /// fragments: a failing guard branches to its label, a failing body call raises through
-    /// the fragments.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_map_get), OTP-29.1.1.
-    fn emit_bif_map_get_fragments(
-        &mut self,
-        fail: u32,
-        (key, map, destination): (ArgVal, ArgVal, ArgVal),
-        (exact_map, key_maybe_immediate): (bool, bool),
-        (badmap, badkey): (usize, usize),
-    ) -> Result<(), ModuleError> {
+        use crate::types::BeamModuleAssemblerCommon as _;
+        let fail = fail.val as u32;
+        let badkey = self.ga(GlobalLabels::HandleMapGetBadkey);
         let map_reg = self.source_reg_into(map, Gpr::x(0))?;
         if map_reg != Gpr::x(0) {
             self.code.emit(|e| e.mov_reg(Gpr::x(0), map_reg))?;
@@ -1699,27 +1655,43 @@ impl BeamModuleAssembler {
         }
         let good_key = self.code.new_label();
         let fail_label = (fail != 0).then(|| self.label(fail));
-        if !exact_map {
+        if self.exact_type(map, type_id::MAP) {
+            self.comment("skipped test for map for known map argument");
+        } else {
+            let bad_map = self.code.new_label();
             let good_map = self.code.new_label();
-            let bad_map = fail_label.unwrap_or_else(|| self.code.new_label());
-            self.code.tbnz(Gpr::x(0), 0, bad_map)?;
-            self.code.emit(|e| {
-                e.ldur(Gpr::x(8), Gpr::x(0), -2)?;
-                e.and_imm(Gpr::x(8), Gpr::x(8), 0x3f)?;
-                e.cmp_imm(Gpr::x(8), 0x2c, false)
-            })?;
-            match fail_label {
-                Some(label) => self.code.b_cond(Cond::Ne, label)?,
-                None => {
-                    self.code.b_cond(Cond::Eq, good_map)?;
-                    self.code.bind(bad_map)?;
-                    self.fragment_call(badmap)?;
+            // `emit_is_boxed(Fail, Src, ARG1)`: no test when the argument is always boxed.
+            if self.always_one_of(map, type_id::ALWAYS_BOXED) {
+                self.comment("skipped box test since argument is always boxed");
+            } else {
+                self.emit_is_boxed(fail_label.unwrap_or(bad_map), Gpr::x(0))?;
+            }
+            // As an optimization for the `error | #{}` case, skip checking the header word when
+            // we know that the only possible boxed type is a map.
+            if self.masked_types(map, type_id::MAYBE_BOXED) == type_id::MAP {
+                self.comment("skipped header test since we know it's a map when boxed");
+                if fail_label.is_none() {
+                    self.code.b(good_map)?;
                 }
+            } else {
+                self.code.emit(|e| {
+                    e.ldur(Gpr::x(8), Gpr::x(0), -2)?;
+                    e.and_imm(Gpr::x(8), Gpr::x(8), 0x3f)?;
+                    e.cmp_imm(Gpr::x(8), 0x2c, false)
+                })?;
+                match fail_label {
+                    Some(label) => self.code.b_cond(Cond::Ne, label)?,
+                    None => self.code.b_cond(Cond::Eq, good_map)?,
+                }
+            }
+            self.code.bind(bad_map)?;
+            if fail_label.is_none() {
+                self.fragment_call(self.ga(GlobalLabels::HandleMapGetBadmap))?;
             }
             self.code.bind(good_map)?;
         }
-        if key_maybe_immediate {
-            self.fragment_call(self.yield_fragments.i_get_map_element_shared)?;
+        if self.maybe_one_of(key, type_id::MAYBE_IMMEDIATE) {
+            self.fragment_call(self.ga(GlobalLabels::IGetMapElementShared))?;
             match fail_label {
                 Some(label) => self.code.b_cond(Cond::Ne, label)?,
                 None => self.code.b_cond(Cond::Eq, good_key)?,
@@ -1751,11 +1723,11 @@ impl BeamModuleAssembler {
     // OTP-29.1.1: the bit size is rounded up to whole bytes.
     pub fn emit_bif_byte_size(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         term: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_bitstring_size(fail, term, destination, true)
+        self.emit_bitstring_size(fail.val as u32, term, destination, true)
     }
 
     /// Emits `bit_size/1`.
@@ -1763,11 +1735,11 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_bif_bit_size(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         term: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_bitstring_size(fail, term, destination, false)
+        self.emit_bitstring_size(fail.val as u32, term, destination, false)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:339-516, OTP-29.1.1.
@@ -1828,9 +1800,9 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Emits `self/0` through the runtime hook.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:844-857, OTP-29.1.1
-    pub fn emit_bif_self(&mut self, destination: ArgVal) -> Result<(), ModuleError> {
+    /// Emits `self/0`.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:844-857 (emit_self), OTP-29.1.1.
+    pub fn emit_self(&mut self, destination: ArgVal) -> Result<(), ModuleError> {
         let output = self.guard_destination(destination)?;
         self.code
             .emit(|e| e.ldr_uoff(output, Gpr::x(21), process::SELF_PID as u32))?;
@@ -1844,10 +1816,11 @@ impl BeamModuleAssembler {
     // emit_bif_node), OTP-29.1.1.
     pub fn emit_bif_node(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         term: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
         const TAG_HEADER_MASK: u64 = 0x3f;
         const TAG_HEADER_REF: u16 = 0x10;
         const TAG_HEADER_EXTERNAL_PID: u16 = 0x30;
@@ -1931,10 +1904,11 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:198-228 (emit_i_length_setup), OTP-29.1.1.
     pub fn emit_i_length_setup(
         &mut self,
-        fail: u32,
-        live: u32,
+        fail: ArgVal,
+        live: ArgVal,
         source: ArgVal,
     ) -> Result<(), ModuleError> {
+        let (fail, live) = (fail.val as u32, live.val as u32);
         let reg = self.source_reg(source)?;
         self.code.emit(|e| {
             e.mov_reg(Gpr::x(10), reg)?;
@@ -1951,15 +1925,16 @@ impl BeamModuleAssembler {
     /// `erts_trapping_length_1`, which walks the trap state above the live registers; on TRAP
     /// it yields through `context_switch_simplified` and the instruction runs again at `entry`.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:323-339 (emit_i_length), OTP-29.1.1.
-    pub fn emit_bif_length(
+    pub fn emit_i_length(
         &mut self,
-        fail: u32,
-        live: u32,
+        fail: ArgVal,
+        live: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
+        let (fail, live) = (fail.val as u32, live.val as u32);
         let (body_shared, guard_shared) = (
-            self.bif_fragments.i_length_body,
-            self.bif_fragments.i_length_guard,
+            self.ga(GlobalLabels::ILengthBodyShared),
+            self.ga(GlobalLabels::ILengthGuardShared),
         );
         if body_shared == 0 || guard_shared == 0 {
             return Err(ModuleError::InvalidOperand(
@@ -1987,10 +1962,11 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_bif_min(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        lhs: ArgVal,
+        rhs: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_bif_min_max(Cond::Gt, lhs, rhs, destination)
     }
 
@@ -1999,10 +1975,11 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_bif_max(
         &mut self,
-        lhs: TypedArg,
-        rhs: TypedArg,
+        lhs: ArgVal,
+        rhs: ArgVal,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
+        let (lhs, rhs) = (self.typed_arg(lhs), self.typed_arg(rhs));
         self.emit_bif_min_max(Cond::Lt, lhs, rhs, destination)
     }
 }

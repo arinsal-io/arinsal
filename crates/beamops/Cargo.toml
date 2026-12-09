@@ -15,6 +15,7 @@ workspace = true
 test-support = ["dep:arinsal_etf", "arinsal_term/test-support"]
 
 [dependencies]
+arinsal_arith.workspace = true
 arinsal_alloc = { path = "../alloc" }
 arinsal_beam.workspace = true
 arinsal_etf = { workspace = true, optional = true }

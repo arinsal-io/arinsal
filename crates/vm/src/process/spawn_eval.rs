@@ -384,14 +384,15 @@ impl Vm {
 }
 
 /// The node's runtime-system tables, built once by `erl_init` before the preloaded
-/// modules load: ETS, the trap exports and the statistics state. The scheduler is installed by
+/// modules load: ETS and the statistics state. The scheduler is installed by
 /// [`erts_init_scheduling`].
-// Port of erts/emulator/beam/erl_init.c:248 (erl_init: init_db,
-// erts_init_bif), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_init.c:301 (erl_init: init_db), OTP-29.1.1.
 pub(crate) fn erl_init_tables(schedulers: usize, db_spin_count: crate::db::ErtsDbSpinCount) {
-    crate::bif_traps::init_bif_c_trap_exports();
-    crate::natives::init_trap_exports();
     crate::db::init_db(schedulers, db_spin_count);
+    // Port of erts/emulator/beam/erl_db.c:4817-4846 (init_db: the select/delete traps and
+    // `ets_info_binary_trap`), erl_db_tree.c (db_initialize_tree).
+    crate::natives::erl_db::init_trap_exports();
+    crate::natives::ets::init_trap_exports();
     arinsal_pterm::init_global_store(schedulers);
 }
 

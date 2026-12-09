@@ -4,10 +4,12 @@
 use crate::common::args::Type;
 use arinsal_a64::enc::Gpr;
 
+use crate::beam_asm_global::GlobalLabels;
 use crate::{
     common::process,
     module::{ArgVal, BeamModuleAssembler, ModuleError},
 };
+use arinsal_term::atoms;
 
 const E: Gpr = Gpr::x(20);
 const C_P: Gpr = Gpr::x(21);
@@ -39,8 +41,9 @@ pub const fn make_catch(number: u32) -> u64 {
 
 impl BeamModuleAssembler {
     /// Registers a catch handler and stores its `make_catch` tag in the supplied Y slot.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2855-2862 and beam_jit_common.cpp:507-530, OTP-29.1.1
-    pub fn emit_catch(&mut self, y: ArgVal, handler: u32) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2855-2862 (emit_catch) and
+    // beam_jit_common.cpp:507-530, OTP-29.1.1.
+    pub fn emit_catch(&mut self, y: ArgVal, handler: ArgVal) -> Result<(), ModuleError> {
         let ArgVal {
             ty: Type::YReg,
             val: slot,
@@ -53,7 +56,7 @@ impl BeamModuleAssembler {
         let offset = slot
             .checked_mul(8)
             .ok_or(ModuleError::InvalidOperand("catch Y offset overflow"))?;
-        let code_label = self.label(handler);
+        let code_label = self.label(handler.val as u32);
 
         // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2855-2862, OTP-29.1.1.
         self.code.emit(|e| {
@@ -71,24 +74,16 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Begins a `try` region using the same catch record format as `catch`.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2855-2862, OTP-29.1.1
-    pub fn emit_try(&mut self, y: ArgVal, handler: u32) -> Result<(), ModuleError> {
-        self.emit_catch(y, handler)
-    }
-
     /// Ends a catch expression after removing its catch record.
     ///
     /// `X0` is the value of the catch body, or `THE_NON_VALUE` when an exception was
     /// caught, with the reason in `X1`, the raw stacktrace in `X2` and the class in `X3`.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2937-2949, OTP-29.1.1.
-    pub fn emit_catch_end(
-        &mut self,
-        y: ArgVal,
-        catch_end_shared: usize,
-    ) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2937-2949 (emit_catch_end),
+    // OTP-29.1.1.
+    pub fn emit_catch_end(&mut self, catch_tag: ArgVal) -> Result<(), ModuleError> {
+        let catch_end_shared = self.ga(GlobalLabels::CatchEndShared);
         let done = self.code.new_label();
-        self.emit_try_end(y)?;
+        self.emit_try_end(catch_tag)?;
         self.code.cbnz(XREGS[0], done)?;
         self.fragment_call(catch_end_shared)?;
         self.code.bind(done)?;
@@ -122,13 +117,13 @@ impl BeamModuleAssembler {
 
     /// Removes a catch record and releases the requested Y frame words.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2958-2978, OTP-29.1.1
-    pub fn emit_try_end_deallocate(&mut self, words: u32) -> Result<(), ModuleError> {
+    pub fn emit_try_end_deallocate(&mut self, deallocate: ArgVal) -> Result<(), ModuleError> {
         self.code.emit(|e| {
             e.ldr_uoff(TMP, C_P, process::CATCHES as u32)?;
             e.sub_imm(TMP, TMP, 1, false)?;
             e.str_uoff(TMP, C_P, process::CATCHES as u32)
         })?;
-        self.deallocate(words)
+        self.deallocate(deallocate.val as u32)
     }
 
     /// Removes a catch record, moves `src` to `dst` and releases the Y frame.
@@ -137,7 +132,7 @@ impl BeamModuleAssembler {
         &mut self,
         src: ArgVal,
         dst: ArgVal,
-        words: u32,
+        deallocate: ArgVal,
     ) -> Result<(), ModuleError> {
         self.code.emit(|e| {
             e.ldr_uoff(TMP, C_P, process::CATCHES as u32)?;
@@ -145,7 +140,7 @@ impl BeamModuleAssembler {
             e.str_uoff(TMP, C_P, process::CATCHES as u32)
         })?;
         self.move_(src, dst)?;
-        self.deallocate(words)
+        self.deallocate(deallocate.val as u32)
     }
 
     /// Completes exception dispatch by discarding the active catch record.
@@ -171,12 +166,10 @@ impl BeamModuleAssembler {
     }
 
     /// Calls the runtime stacktrace builder and places its result in X0.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3046-3055, OTP-29.1.1
-    pub fn emit_build_stacktrace(
-        &mut self,
-        helper: BuildStacktraceHook,
-    ) -> Result<(), ModuleError> {
-        let helper_address = helper as usize;
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3046-3055 (emit_build_stacktrace),
+    // OTP-29.1.1.
+    pub fn emit_build_stacktrace(&mut self) -> Result<(), ModuleError> {
+        let helper_address = crate::rt::addr(crate::raw::build_stacktrace as *const ());
         // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3049-3054, OTP-29.1.1.
         let update = crate::Update::HEAP_ALLOC;
         crate::emit_enter_runtime(&mut self.code, 0, update)?;
@@ -193,12 +186,13 @@ impl BeamModuleAssembler {
     /// `raise Trace Value`: the value and the stacktrace go to ARG1 and ARG2 and the shared
     /// fragment raises; it never returns here.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3032-3044 (emit_raise), OTP-29.1.1.
-    pub fn emit_i_raise(&mut self, trace: ArgVal, value: ArgVal) -> Result<(), ModuleError> {
+    pub fn emit_raise(&mut self, trace: ArgVal, value: ArgVal) -> Result<(), ModuleError> {
         let value = self.source_reg_into(value, Gpr::x(0))?;
         self.code.emit(|e| e.mov_reg(Gpr::x(0), value))?;
         let trace = self.source_reg_into(trace, Gpr::x(1))?;
         self.code.emit(|e| e.mov_reg(Gpr::x(1), trace))?;
-        self.fragment_call(self.yield_fragments.raise_shared)?;
+        self.fragment_call(self.ga(GlobalLabels::Raise))?;
+        self.code.mark_unreachable();
         // `line` instructions need the latest offset that may throw an exception.
         self.last_error_offset = self.code.offset();
         Ok(())
@@ -208,10 +202,8 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3057-3076 (emit_raw_raise)
     // and erts/emulator/beam/beam_common.c:1148-1178 (raw_raise), OTP-29.1.1: an invalid
     // class leaves `badarg` in X0 and execution continues.
-    pub fn emit_raw_raise(&mut self, raw_raise_helper: usize) -> Result<(), ModuleError> {
-        if raw_raise_helper == 0 {
-            return Err(ModuleError::InvalidOperand("raw raise helper is missing"));
-        }
+    pub fn emit_raw_raise(&mut self) -> Result<(), ModuleError> {
+        let raw_raise_helper = crate::rt::addr(crate::raw::raw_raise as *const ());
         let next = self.code.new_label();
         self.code.emit(|e| {
             // `raw_raise(stacktrace, exc_class, value, c_p)`
@@ -227,32 +219,40 @@ impl BeamModuleAssembler {
         self.branch_error()?;
         self.code.bind(next)?;
         self.code
-            .emit(|e| e.mov_const(XREGS[0], atom_word("badarg")))?;
+            .emit(|e| e.mov_const(XREGS[0], arinsal_term::Term::atom(atoms::BADARG).word()))?;
         Ok(())
     }
 
     /// Raises `badmatch` with the supplied value.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2830-2833, OTP-29.1.1
     pub fn emit_badmatch(&mut self, value: ArgVal) -> Result<(), ModuleError> {
-        self.emit_error(value, EXC_BADMATCH)
+        self.emit_error(value, EXC_BADMATCH)?;
+        self.code.mark_unreachable();
+        Ok(())
     }
 
     /// Raises `case_clause` with the supplied value.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2835-2838, OTP-29.1.1
     pub fn emit_case_end(&mut self, value: ArgVal) -> Result<(), ModuleError> {
-        self.emit_error(value, EXC_CASE_CLAUSE)
+        self.emit_error(value, EXC_CASE_CLAUSE)?;
+        self.code.mark_unreachable();
+        Ok(())
     }
 
     /// Raises `if_clause`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2845-2847, OTP-29.1.1
     pub fn emit_if_end(&mut self) -> Result<(), ModuleError> {
-        self.emit_error(ArgVal::immed(NIL), EXC_IF_CLAUSE)
+        self.emit_error(ArgVal::immed(NIL), EXC_IF_CLAUSE)?;
+        self.code.mark_unreachable();
+        Ok(())
     }
 
     /// Raises `badrecord` with the supplied value.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2850-2853, OTP-29.1.1
     pub fn emit_badrecord(&mut self, value: ArgVal) -> Result<(), ModuleError> {
-        self.emit_error(value, EXC_BADRECORD)
+        self.emit_error(value, EXC_BADRECORD)?;
+        self.code.mark_unreachable();
+        Ok(())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:81-87 (`emit_error`) and
@@ -267,13 +267,4 @@ impl BeamModuleAssembler {
         })?;
         self.branch_error()
     }
-}
-
-fn atom_word(name: &str) -> u64 {
-    arinsal_term::Term::atom(
-        arinsal_term::global_atoms()
-            .get(name)
-            .unwrap_or_else(|| panic!("{name} atom is preloaded")),
-    )
-    .tagged_word()
 }

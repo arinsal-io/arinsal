@@ -14,13 +14,12 @@ fn call_nif_stub_layout() {
     };
     use arinsal_beamasm::module::beamasm_emit_call_nif;
     let mut buf = [0u8; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES];
-    let helper = 0x1234_5678_9abc_usize;
     beamasm_emit_call_nif(
         (0x11, 0x22, 3),
         0xaaaa_0000,
         0xbbbb_0000,
         0xcccc_0000,
-        helper,
+        ga(),
         &mut buf,
     )
     .expect("stub");
@@ -54,4 +53,21 @@ fn call_nif_stub_layout() {
         .step_by(4)
         .find(|&offset| insn(offset) == 0xd61f_01c0);
     assert!(br.is_some());
+}
+
+/// The process-wide fragments (`ga`) every module assembler calls.
+fn ga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
+    static GA: std::sync::OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
+        std::sync::OnceLock::new();
+    GA.get_or_init(|| {
+        arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::new(
+            arinsal_beamasm::beam_asm_global::ProcessOffsets {
+                state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
+                sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
+                message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
+                def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+            },
+        )
+        .unwrap()
+    })
 }

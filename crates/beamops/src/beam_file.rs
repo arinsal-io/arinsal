@@ -80,11 +80,7 @@ fn check_item_count(count: i32, minimum: i32, item_size: usize) -> bool {
 
 /// `LoadAssert`.
 fn load_assert(condition: bool) -> Result<(), ReadError> {
-    if condition {
-        Ok(())
-    } else {
-        Err(ReadError("LoadAssert"))
-    }
+    if condition { Ok(()) } else { Err(ReadError) }
 }
 
 /// `TaggedNumber`: a tagged value of a compact-term stream. `big` is the payload (`ptr_value`
@@ -126,10 +122,7 @@ impl<'a> BeamReader<'a> {
     /// `beamreader_read_u8`.
     #[inline(always)]
     pub(crate) fn read_u8(&mut self) -> Result<u8, ReadError> {
-        let byte = *self
-            .data
-            .get(self.head)
-            .ok_or(ReadError("truncated data"))?;
+        let byte = *self.data.get(self.head).ok_or(ReadError)?;
         self.head += 1;
         Ok(byte)
     }
@@ -138,7 +131,7 @@ impl<'a> BeamReader<'a> {
     #[inline(always)]
     pub(crate) fn read_bytes(&mut self, count: usize) -> Result<&'a [u8], ReadError> {
         if !self.test(count) {
-            return Err(ReadError("truncated data"));
+            return Err(ReadError);
         }
         let bytes = &self.data[self.head..self.head + count];
         self.head += count;
@@ -192,11 +185,11 @@ impl<'a> BeamReader<'a> {
         } else {
             let prefix = self.read_tagged()?;
             if prefix.tag != TAG_U || prefix.big.is_some() {
-                return Err(ReadError("bad size prefix"));
+                return Err(ReadError);
             }
             // LoadAssert(unpacked_size < (ERTS_SINT32_MAX - size_base))
             if prefix.value >= (i32::MAX as u64) - 9 {
-                return Err(ReadError("size prefix too large"));
+                return Err(ReadError);
             }
             prefix.value as usize + 9
         };
@@ -276,7 +269,7 @@ fn parse_atom_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), Read
             usize::from(reader.read_u8()?)
         };
         let string = reader.read_bytes(length)?;
-        names.push(std::str::from_utf8(string).map_err(|_| ReadError("atom encoding"))?);
+        names.push(std::str::from_utf8(string).map_err(|_| ReadError)?);
     }
     // erts_atom_put(string, length, ERTS_ATOM_ENC_UTF8, 1) of each name, under one lock.
     let atoms = match global_atoms().intern_all(names.iter().copied()) {
@@ -287,7 +280,7 @@ fn parse_atom_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), Read
                 atoms.push(
                     global_atoms()
                         .put(name.as_bytes(), AtomEncoding::Utf8, true)
-                        .map_err(|_| ReadError("atom"))?,
+                        .map_err(|_| ReadError)?,
                 );
             }
             atoms
@@ -471,7 +464,7 @@ fn parse_line_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), Read
                 };
                 i += 1;
             }
-            _ => return Err(ReadError("Illegal line item tag")),
+            _ => return Err(ReadError),
         }
     }
     // The implicit "module_name.erl" entry, followed by the rest of the name table.
@@ -491,7 +484,7 @@ fn parse_line_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), Read
         load_assert(name_length >= 0)?;
         let name_data = reader.read_bytes(name_length as usize)?;
         let index = if name_length > 0 {
-            let text = std::str::from_utf8(name_data).map_err(|_| ReadError("file name"))?;
+            let text = std::str::from_utf8(name_data).map_err(|_| ReadError)?;
             let num_chars = text.chars().count();
             let mut name_heap = if num_chars < MAX_ATOM_CHARACTERS {
                 TemporaryHeapFactory::tmp_init(&mut default_name_buf, ErtsAlcType::LOADER_TMP)
@@ -555,7 +548,7 @@ fn parse_type_chunk_data(
             }
             [upper_type_bits | extra_bits, type_data[1]]
         };
-        let extra = BeamType::decode_type(type_bits, entry).ok_or(ReadError("type"))?;
+        let extra = BeamType::decode_type(type_bits, entry).ok_or(ReadError)?;
         let extra_data = reader.read_bytes(extra)?;
         BeamType::decode_extra(extra_data, entry);
     }
@@ -597,16 +590,14 @@ fn parse_debug_chunk_frame_size(
         TAG_N => BEAMFILE_FRAMESIZE_NONE,
         TAG_A if arg.val == am("entry") => BEAMFILE_FRAMESIZE_ENTRY,
         TAG_U if arg.val <= i32::MAX as u64 => arg.val as i32,
-        _ => return Err(ReadError("frame size")),
+        _ => return Err(ReadError),
     };
     Ok(())
 }
 
 /// `make_small(val)`.
 fn small(val: u64) -> Result<u64, ReadError> {
-    Term::small(val as i64)
-        .map(Term::word)
-        .ok_or(ReadError("small"))
+    Term::small(val as i64).map(Term::word).ok_or(ReadError)
 }
 
 /// The term of an atom operand (`TAG_a`, whose value is a global atom index here).
@@ -639,7 +630,7 @@ fn parse_debug_chunk_var_mappings(
                 tp[0] = pair[0].val;
                 lp[0] = 1;
             }
-            _ => return Err(ReadError("variable name")),
+            _ => return Err(ReadError),
         }
         lp[1] = 0;
         tp[1] = match pair[1].ty {
@@ -652,7 +643,7 @@ fn parse_debug_chunk_var_mappings(
                 lp[1] = 1;
                 pair[1].val
             }
-            _ => return Err(ReadError("variable value")),
+            _ => return Err(ReadError),
         };
     }
     Ok((args.len() / 2) as i32)
@@ -694,7 +685,7 @@ fn parse_debug_chunk_calls(
                 // With nothing expected, this is a call to a variable.
                 expected = expected.saturating_sub(1);
             }
-            _ => return Err(ReadError("call term")),
+            _ => return Err(ReadError),
         }
     }
     load_assert(expected == 0)
@@ -757,7 +748,7 @@ fn parse_debug_items(
             parse_debug_chunk_frame_size(args[1], item)?;
         } else {
             load_assert(last_entry == u64::MAX || entry_type >= last_entry)?;
-            let index = i.ok_or(ReadError("debug entry before its frame size"))?;
+            let index = i.ok_or(ReadError)?;
             last_entry = entry_type;
             // Get and check the number of extra arguments.
             load_assert(args[1].ty == TAG_U)?;
@@ -831,7 +822,7 @@ fn parse_record_chunk_data(
             let is_exported = match args[1].val {
                 val if val == am("true") => true,
                 val if val == am("false") => false,
-                _ => return Err(ReadError("exported flag")),
+                _ => return Err(ReadError),
             };
             // Get and check the number of extra arguments.
             load_assert(args[2].ty == TAG_U)?;
@@ -847,9 +838,9 @@ fn parse_record_chunk_data(
                     TAG_U => None,
                     TAG_A => Some(atom_term(pair[1].val)),
                     TAG_N => Some(Term::NIL),
-                    TAG_I => Some(Term::small(pair[1].val as i64).ok_or(ReadError("small"))?),
+                    TAG_I => Some(Term::small(pair[1].val as i64).ok_or(ReadError)?),
                     TAG_Q => Some(beamfile_get_literal(beam, pair[1].val as i64)),
-                    _ => return Err(ReadError("field value")),
+                    _ => return Err(ReadError),
                 };
                 fields.push((key, value));
             }
@@ -862,7 +853,7 @@ fn parse_record_chunk_data(
             );
             let def = TermBuilder::new(&mut temporary)
                 .native_record_literal(module, name, is_exported, &fields)
-                .map_err(|_| ReadError("record definition"))?;
+                .map_err(|_| ReadError)?;
             let def_literal = beamfile_add_literal(beam, def, false);
             beam.record.entries_mut()[i] = BeamFileRecord {
                 name: Term::atom(name),
@@ -902,12 +893,12 @@ fn parse_decompressed_literals(beam: &mut BeamFile, data: &[u8]) -> Result<(), R
         let ext_size = reader.read_i32()?;
         load_assert(ext_size >= 0)?;
         let ext_data = reader.read_bytes(ext_size as usize)?;
-        let (term_size, body) = erts_decode_ext_size(ext_data).ok_or(ReadError("size"))?;
+        let (term_size, body) = erts_decode_ext_size(ext_data).ok_or(ReadError)?;
         if term_size > 0 {
             let mut factory = arinsal_term::HeapFragsFactory::new_literal_fragment(term_size);
             let (value, _) =
                 erts_decode_ext(&mut HeapReservation::new(&mut factory, term_size), body, 0)
-                    .ok_or(ReadError("literal"))?;
+                    .ok_or(ReadError)?;
             beam.set_static_literal(i, factory.close(), value);
         } else {
             // erts_decode_ext may return global literals (export funs, the empty tuple), which
@@ -919,7 +910,7 @@ fn parse_decompressed_literals(beam: &mut BeamFile, data: &[u8]) -> Result<(), R
                 body,
                 0,
             )
-            .ok_or(ReadError("literal"))?;
+            .ok_or(ReadError)?;
             beam.set_static_literal(i, arinsal_term::LiteralFragments::NULL, value);
         }
     }
@@ -943,7 +934,7 @@ fn parse_literal_chunk(beam: &mut BeamFile, chunk: IffChunk<'_>) -> Result<(), R
             flate2::FlushDecompress::Finish,
         ) {
             Ok(flate2::Status::StreamEnd) => parse_decompressed_literals(beam, &uncompressed),
-            _ => Err(ReadError("zlib")),
+            _ => Err(ReadError),
         }
     }
 }
@@ -1011,7 +1002,7 @@ fn read_beam_chunks<'a>(
     let mut reader = BeamReader::new(file.data);
     let beam_id = reader.read_i32()?;
     if beam_id as u32 != make_iff_id(b"BEAM") {
-        return Err(ReadError("not a BEAM file: IFF form type is not 'BEAM'"));
+        return Err(ReadError);
     }
     while !reader.eof() {
         let chunk_id = reader.read_i32()? as u32;

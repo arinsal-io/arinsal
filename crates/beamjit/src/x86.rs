@@ -14,13 +14,11 @@
 #![allow(non_upper_case_globals)]
 
 use crate::beam_asm::{CompileError, beam_load_massage_op};
-use arinsal_beam::BeamFile;
 use arinsal_beamasm::beam_asm::{AsmError, FrameLayout, set_erts_frame_layout};
 use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
 use arinsal_beamasm::beam_asm_module::{BeamCodeHeader, BeamModuleAssembler};
 use arinsal_beamasm::common::args::ArgVal;
 use arinsal_beamasm::common::args::Type;
-use arinsal_beamasm::common::types::ArgType;
 use arinsal_beamops::beam_opcodes::{
     op_aligned_label_Lt, op_call_bif_mfa_aaI, op_empty_func_line, op_executable_line_II,
     op_func_line_I, op_i_debug_line_IIt, op_i_func_info_IaaI, op_i_test_yield, op_int_code_end,
@@ -109,9 +107,9 @@ pub fn beamasm_init(
         &bga,
         1 + operands.len() as u32 * 2,
         operands.len(),
-        vec![ArgType::ANY],
         [],
         Some(mod_name),
+        Default::default(),
         dump.then_some("erts_beamasm.asm"),
         None,
     )?;
@@ -182,9 +180,10 @@ pub fn beamasm_init(
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:508-517 (beamasm_new_assembler), OTP-29.1.1.
 pub fn beamasm_new_assembler(
     jit: &BeamAsm,
-    beam: &BeamFile,
+    stp: &beamops::LoaderState,
     logger_file: Option<&str>,
 ) -> Result<BeamModuleAssembler, AsmError> {
+    let beam = &stp.beam;
     let module = beam.module_atom();
     let named_labels = logger_file.map(|_| {
         let mut names = std::collections::HashMap::new();
@@ -202,13 +201,13 @@ pub fn beamasm_new_assembler(
         &jit.bga,
         beam.code.label_count as u32,
         beam.code.function_count as usize,
-        crate::beam_asm::beam_types(beam),
         beam.lambdas
             .entries()
             .iter()
             .enumerate()
             .map(|(index, lambda)| (index as u32, lambda.label as u32, lambda.num_free as u32)),
         Some(module),
+        crate::raw::stp_beam(stp),
         logger_file,
         named_labels.as_ref(),
     )
@@ -339,11 +338,10 @@ pub fn beam_load_prepare_emit(
     line_breakpoints: bool,
     erts_coverage_mode: CoverageMode,
 ) -> Result<(), CompileError> {
-    let ba = beamasm_new_assembler(jit, &stp.beam, logger_file)
+    let ba = beamasm_new_assembler(jit, stp, logger_file)
         .map_err(|error| CompileError::Assemble(error.to_string()))?;
     crate::raw::set_ba(stp, ba);
-    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)
-        .map_err(|error| CompileError::Assemble(error.to_string()))?;
+    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)?;
     Ok(())
 }
 
@@ -444,10 +442,8 @@ fn emit_specific(
         _ => {}
     }
 
-    crate::raw::emit_with_file(ba, state.beam(), |ba| {
-        beamasm_emit(ba, usize::from(specific), args)
-    })
-    .map_err(|error| emit_err(format!("failed to emit asm for {specific}: {error:?}")))?;
+    beamasm_emit(ba, usize::from(specific), args)
+        .map_err(|error| emit_err(format!("failed to emit asm for {specific}: {error:?}")))?;
 
     match specific {
         // The beginning of a new function: insert the line entry even if it repeats the

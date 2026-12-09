@@ -191,18 +191,14 @@ fn pending_purge_lambda(
         // Port of erts/emulator/beam/beam_bif_load.c:2004 (ERTS_VBUMP_ALL_REDS), OTP-29.1.1.
         crate::bif_traps::vbump_all_reds(p);
     }
-    let (Ok(purger), Ok(function)) = (
-        arinsal_term::global_atoms().intern("erts_code_purger"),
-        arinsal_term::global_atoms().intern("pending_purge_lambda"),
-    ) else {
-        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
-        return 0;
-    };
-    let Some(export) = crate::export::active_export_entry((purger, function, 3)) else {
-        p.heap_mut().abi.exc.freason = arinsal_beamasm::exc::EXC_UNDEF;
-        return 0;
-    };
-    lambda_handler_call(p, registers, export, module, fun, arity)
+    lambda_handler_call(
+        p,
+        registers,
+        crate::natives::code::pending_purge_lambda_export(),
+        module,
+        fun,
+        arity,
+    )
 }
 
 /// X0..X3 = Module, Fun, Args, [] for `handler(Module, Fun, Args)` and its address.

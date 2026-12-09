@@ -852,6 +852,66 @@ pub(crate) fn signal_flags(c_p: *const Process) -> u32 {
     unsafe { (*c_p).heap.abi.sig_qs.flags }
 }
 
+/// The schedule-out fetch of `c_p`, whose state word was `state`: a process with signals in
+/// its outer queue and a message-queue-length monitor or receive trace (`trace_flags`) fetches
+/// them when it is inactive, or on every eighth schedule-out while it stays active, so the
+/// monitor and the trace see the queue without waiting for a receive.
+// Port of erts/emulator/beam/erl_process.c:9696-9713 (erts_schedule, internal_sched_out_proc:
+// FS_NON_FETCH_CNT1 and `sched_out_fetch_signals:`), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn sched_out_fetch_signals(c_p: &mut crate::CP<'_>, state: u32, trace_flags: u32) {
+    use crate::receive::{
+        FS_FLUSHING_SIGS, FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW, FS_NON_FETCH_CNT_MASK,
+        FS_NON_FETCH_CNT1,
+    };
+    if state & crate::psflg::MSG_SIG_IN_Q == 0 {
+        return;
+    }
+    let flags = signal_flags(c_p.as_ptr());
+    if (flags & (FS_MON_MSGQ_LEN_HIGH | FS_MON_MSGQ_LEN_LOW) == 0
+        && !crate::trace::is_traced_word(trace_flags, crate::trace::RECEIVE))
+        || flags & FS_FLUSHING_SIGS != 0
+    {
+        return;
+    }
+    if state & (crate::psflg::ACTIVE | crate::psflg::ACTIVE_SYS) != 0
+        && flags & FS_NON_FETCH_CNT_MASK != FS_NON_FETCH_CNT_MASK
+    {
+        // SAFETY: MAIN covers `c_p->sig_qs.flags`.
+        unsafe { (*c_p.as_ptr()).heap.abi.sig_qs.flags += FS_NON_FETCH_CNT1 };
+        return;
+    }
+    fetch_signals(c_p);
+}
+
+/// The fetch of a process the scheduler dequeued but does not run, its outer queue not empty:
+/// with a message-queue-length monitor or receive trace the signals are fetched under
+/// `MAIN|MSGQ`.
+// Port of erts/emulator/beam/erl_process.c:10155-10167 (erts_schedule, execute_process: the
+// `!run_process` fetch), OTP-29.1.1.
+pub(crate) fn execute_process_fetch_signals(process: &crate::erl_process::proc_ref::ProcRef) {
+    use crate::receive::{FS_FLUSHING_SIGS, FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW};
+    let mut main = process.lock_main();
+    let mut msgq = process.erts_proc_lock_msgq();
+    let c_p = crate::CP::new(process, &mut main);
+    let flags = signal_flags(c_p.as_ptr());
+    let trace_flags = process.trace_flags_word();
+    if (flags & (FS_MON_MSGQ_LEN_HIGH | FS_MON_MSGQ_LEN_LOW) != 0
+        || crate::trace::is_traced_word(trace_flags.load(Ordering::Relaxed), crate::trace::RECEIVE))
+        && flags & FS_FLUSHING_SIGS == 0
+    {
+        // SAFETY: MAIN and MSGQ are held for the whole fetch.
+        unsafe {
+            crate::process::sig_queue::raw::erts_proc_sig_fetch(
+                c_p.as_ptr(),
+                process,
+                trace_flags,
+                process.sig_inq(&mut msgq),
+            );
+        }
+    }
+}
+
 /// Fetch incoming signals unless the caller already did so. Only dispatch a nonempty
 /// middle queue, and leave an exiting process's signals for its exit continuation.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6229-6289 (erts_proc_sig_handle_incoming),

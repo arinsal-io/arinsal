@@ -26,8 +26,12 @@ static SET_CPU_TOPOLOGY_TRAP: OnceLock<&'static arinsal_term::ExportEntry> = Onc
 static ERTS_FORMAT_CPU_TOPOLOGY_TRAP: OnceLock<&'static arinsal_term::ExportEntry> =
     OnceLock::new();
 
-/// Initialize the hidden and public continuation exports owned by `bif.c`.
-// Port of erts/emulator/beam/bif.c (erts_init_bif), OTP-29.1.1.
+/// `await_port_send_result_trap` (bif.c): `erts_internal:await_port_send_result/3`.
+static AWAIT_PORT_SEND_RESULT_TRAP: OnceLock<&'static arinsal_term::ExportEntry> = OnceLock::new();
+
+/// Initialize the hidden and public continuation exports owned by `bif.c`, in the order
+/// `erts_init_bif` creates them (the export table lists exports in creation order).
+// Port of erts/emulator/beam/bif.c:5527-5578 (erts_init_bif), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
     crate::bif_traps::init_hidden_export(
         &BIF_RETURN_TRAP_EXPORT,
@@ -43,6 +47,8 @@ pub(crate) fn init_trap_exports() {
         2,
         crate::bif_table::bif!(bif_handle_signals_return_2),
     );
+    crate::bif_traps::init_export_ref(&AWAIT_RESULT_EXPORT, "erts_internal", "await_result", 1);
+    crate::bif_traps::init_bif_c_trap_exports();
     crate::bif_traps::init_hidden_export(
         &AWAIT_EXIT_TRAP_EXPORT,
         "erts_internal",
@@ -50,9 +56,22 @@ pub(crate) fn init_trap_exports() {
         0,
         crate::bif_table::bif!(await_exit_trap_0),
     );
-    // Port of erts/emulator/beam/erl_init.c:319 (`erts_export_put(erlang, delay_trap, 2)`),
-    // OTP-29.1.1. This is the preloaded Erlang trap target, not a native BIF export.
-    crate::bif_traps::init_export_ref(&DELAY_TRAP_EXPORT, "erlang", "delay_trap", 2);
+    // flush_monitor_messages_trap, erts_convert_time_unit_trap.
+    crate::signals::init_trap_exports();
+    crate::natives::erl_time_sup::init_trap_exports();
+    crate::bif_traps::init_export_ref(&SET_CPU_TOPOLOGY_TRAP, "erlang", "set_cpu_topology", 1);
+    crate::bif_traps::init_export_ref(
+        &ERTS_FORMAT_CPU_TOPOLOGY_TRAP,
+        "erlang",
+        "format_cpu_topology",
+        1,
+    );
+    crate::bif_traps::init_export_ref(
+        &AWAIT_PORT_SEND_RESULT_TRAP,
+        "erts_internal",
+        "await_port_send_result",
+        3,
+    );
     crate::bif_traps::init_export_ref(
         &SYSTEM_FLAG_SCHEDULER_WALL_TIME_EXPORT,
         "erts_internal",
@@ -71,15 +90,20 @@ pub(crate) fn init_trap_exports() {
         "await_microstate_accounting_modifications",
         3,
     );
-    crate::bif_traps::init_export_ref(&AWAIT_RESULT_EXPORT, "erts_internal", "await_result", 1);
-    // Port of erts/emulator/beam/bif.c:5561-5566 (erts_init_bif), OTP-29.1.1.
-    crate::bif_traps::init_export_ref(&SET_CPU_TOPOLOGY_TRAP, "erlang", "set_cpu_topology", 1);
-    crate::bif_traps::init_export_ref(
-        &ERTS_FORMAT_CPU_TOPOLOGY_TRAP,
-        "erlang",
-        "format_cpu_topology",
-        1,
-    );
+}
+
+/// `erts_delay_trap = erts_export_put(am_erlang, am_delay_trap, 2)`: the preloaded Erlang trap
+/// target, not a native BIF export.
+// Port of erts/emulator/beam/erl_init.c:319 (erl_init), OTP-29.1.1.
+pub(crate) fn init_delay_trap() {
+    crate::bif_traps::init_export_ref(&DELAY_TRAP_EXPORT, "erlang", "delay_trap", 2);
+}
+
+pub(crate) fn await_port_send_result_trap() -> &'static arinsal_term::ExportEntry {
+    AWAIT_PORT_SEND_RESULT_TRAP
+        .get()
+        .copied()
+        .expect("await_port_send_result_trap initialized by erl_init")
 }
 
 pub(crate) fn set_cpu_topology_trap() -> &'static arinsal_term::ExportEntry {

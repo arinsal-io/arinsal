@@ -31,8 +31,8 @@ static ALLOC_INFO_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry
 /// Initialize the allocator-info result continuations.
 // Port of erts/emulator/beam/erl_bif_info.c (erts_bif_info_init), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_export_ref(&ALLOC_SIZES_EXPORT, "erlang", "alloc_sizes", 1);
     crate::bif_traps::init_export_ref(&ALLOC_INFO_EXPORT, "erlang", "alloc_info", 1);
+    crate::bif_traps::init_export_ref(&ALLOC_SIZES_EXPORT, "erlang", "alloc_sizes", 1);
 }
 
 /// `alloc_sizes_trap`: `erlang:alloc_sizes/1`, which `system_info({allocator_sizes, A})` traps to.

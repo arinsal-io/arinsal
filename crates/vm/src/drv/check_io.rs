@@ -722,28 +722,13 @@ fn poll_thread_main(thread_data: &'static PollThread) {
     let id = thread_data.id();
     crate::drv::erts_msacc_init_thread("poll", id, false);
     let tpd = raw::register_poll_thread(thread_data);
-    // erl_check_io.c:erts_create_pollset_thread. Each dedicated thread owns its result array.
+    // erl_check_io.c:erts_create_pollset_thread.
     let psi = erts_create_pollset_thread(id as i32, erts_sched_poll_enabled(), Some(tpd))
         .expect("dedicated poll thread");
-    let io = check_io();
-    let mut buffers = psi
-        .buffers
-        .lock()
-        .unwrap()
-        .take()
-        .expect("poll result array");
     erts_msacc_set_state(MsaccState::Other);
     loop {
         psi.erts_check_io_interrupt(false);
-        let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
-        check_kernel_io(
-            psi,
-            &io.states,
-            &mut buffers,
-            ERTS_POLL_INF_TIMEOUT,
-            true,
-            PollSetKind::Main,
-        );
+        erts_check_io(psi, ERTS_POLL_INF_TIMEOUT, true);
     }
 }
 

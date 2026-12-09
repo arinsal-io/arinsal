@@ -6,12 +6,14 @@
 
 use crate::bif_table::{bif_args, set_bif_arg};
 use crate::bif_traps::TrapContext;
-use crate::erl_process::raw::PtabListArray;
+use crate::erl_process::raw::{PtabBifInvocation, PtabListArray};
+use crate::erl_ptab::ErtsPTab;
 use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermError};
+use std::sync::atomic::Ordering;
 
 static PTAB_LIST_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
@@ -56,7 +58,7 @@ fn list_chunks(max: u32) -> u32 {
 /// `erts_debug:get_internal_state(processes_bif_info)` on `erts_proc`.
 // Port of erts/emulator/beam/erl_ptab.c:1577 (erts_debug_ptab_list_bif_info), OTP-29.1.1.
 pub(crate) fn erts_debug_ptab_list_bif_info(p: &mut crate::CP<'_>) -> Term {
-    let chunks = list_chunks(arinsal_term::ptab::process_table_layout().max());
+    let chunks = list_chunks(crate::erl_process::erts_proc().erts_ptab_max());
     let elements = [
         crate::atom_cache::put("ptab_list_bif_info"),
         Term::make_small(i64::from(MIN_START_REDS)),
@@ -86,21 +88,15 @@ enum PtabListBifState {
     ReturnResult,
 }
 
-enum PtabListTable {
-    Processes,
-    Ports,
-}
-
-enum PtabListSnapshot {
-    Processes(crate::PtabListSnapshot),
-    Ports(crate::port::PortPtabListSnapshot),
-}
-
 /// Per-call `ErtsPTabListBifData` stored in the trapping magic binary.
 struct PtabListBifData {
-    ptab: Option<PtabListTable>,
+    ptab: &'static ErtsPTab,
     state: PtabListBifState,
-    snapshot: Option<PtabListSnapshot>,
+    /// `ptlbdp->bif_invocation`: this invocation's marker in the deleted list, only when the
+    /// table has more than one chunk.
+    bif_invocation: Option<PtabBifInvocation>,
+    /// `ptlbdp->interval`.
+    interval: u64,
     /// `ptlbdp->chunk` (`ERTS_ALC_T_PTAB_LIST_CNKI`), allocated in `INITIALIZING`.
     chunk: Option<PtabListArray<u64>>,
     tix: u32,
@@ -109,70 +105,51 @@ struct PtabListBifData {
 }
 
 impl PtabListBifData {
-    fn new(ptab: PtabListTable) -> Self {
+    fn new(ptab: &'static ErtsPTab) -> Self {
         Self {
-            ptab: Some(ptab),
+            ptab,
             state: PtabListBifState::Initializing,
-            snapshot: None,
+            bif_invocation: None,
+            interval: 0,
             chunk: None,
             tix: 0,
             pid: None,
         }
     }
 
-    fn table_max(&self) -> u32 {
-        match self.ptab.as_ref().expect("active ptab list owns its table") {
-            PtabListTable::Processes => arinsal_term::ptab::process_table_layout().max(),
-            PtabListTable::Ports => crate::port::erts_port().table_size(),
-        }
-    }
-
     /// Initialize the table state and inspect chunk zero without releasing its list lock.
     // Port of erts/emulator/beam/erl_ptab.c (ptab_list_bif_engine, INITIALIZING), OTP-29.1.1.
     fn initialize(&mut self) -> u32 {
-        let table_max = self.table_max();
+        let ptab = self.ptab;
+        let list = ptab.list();
+        let table_max = ptab.erts_ptab_max();
         let end = table_max.min(CHUNK_SIZE);
         let chunk_count = list_chunks(table_max) as usize;
         let mut chunk = PtabListArray::filled(ErtsAlcType::PTAB_LIST_CNKI, chunk_count, 0);
         let track_deletions = chunk_count > 1;
-        let pid = std::cell::RefCell::new(None::<PtabListArray<Term>>);
-        let alloc_pids = |count: usize| {
-            *pid.borrow_mut() = Some(PtabListArray::new(ErtsAlcType::PTAB_LIST_PIDS, count));
-        };
-        let push = |term: Term| {
-            pid.borrow_mut()
-                .as_mut()
-                .expect("pid array allocated before the scan")
-                .push(term);
-        };
 
-        let (snapshot, invocation_interval) =
-            match self.ptab.as_ref().expect("active ptab list owns its table") {
-                PtabListTable::Processes => {
-                    let (snapshot, interval) = crate::erl_process::erts_proc()
-                        .begin_ptab_list_chunk(end, track_deletions, alloc_pids, |process_id| {
-                            if let Some(term) = process_id.to_term() {
-                                push(term);
-                            }
-                        });
-                    (PtabListSnapshot::Processes(snapshot), interval)
-                }
-                PtabListTable::Ports => {
-                    let (snapshot, interval) = crate::port::erts_port().begin_ptab_list_chunk(
-                        end,
-                        track_deletions,
-                        alloc_pids,
-                        push,
-                    );
-                    (PtabListSnapshot::Ports(snapshot), interval)
-                }
-            };
+        let mut guard = list.write();
+        let interval = if track_deletions {
+            list.interval()
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1)
+        } else {
+            list.interval().load(Ordering::Acquire)
+        };
+        self.bif_invocation = track_deletions.then(|| guard.insert_bif_invocation(interval));
+        let mut pid = PtabListArray::new(ErtsAlcType::PTAB_LIST_PIDS, ptab.erts_ptab_count());
+        ptab.scan_ptab_list_locked(0, end, |id, started_interval| {
+            if !track_deletions || started_interval < interval {
+                pid.push(id);
+            }
+        });
+        drop(guard);
 
-        chunk.as_mut_slice()[0] = invocation_interval;
+        chunk.as_mut_slice()[0] = interval;
+        self.interval = interval;
         self.chunk = Some(chunk);
-        self.pid = pid.into_inner();
+        self.pid = Some(pid);
         self.tix = end;
-        self.snapshot = Some(snapshot);
         self.state = if chunk_count == 1 {
             PtabListBifState::BuildingResult
         } else {
@@ -186,32 +163,30 @@ impl PtabListBifData {
     fn inspect_table_chunk(&mut self, end: u32) -> u32 {
         let first = self.tix;
         let chunk_index = (first / CHUNK_SIZE) as usize;
+        let ptab = self.ptab;
+        let list = ptab.list();
+        let invocation_interval = self.interval;
         let pid = self
             .pid
             .as_mut()
             .expect("pid array allocated in INITIALIZING");
-        let interval = match (
-            self.ptab.as_ref().expect("active ptab list owns its table"),
-            self.snapshot.as_ref().unwrap(),
-        ) {
-            (PtabListTable::Processes, PtabListSnapshot::Processes(snapshot)) => snapshot
-                .scan_chunk_with(first, end, |process_id| {
-                    if let Some(term) = process_id.to_term() {
-                        pid.push(term);
-                    }
-                }),
-            (PtabListTable::Ports, PtabListSnapshot::Ports(snapshot)) => {
-                snapshot.scan_chunk_with(first, end, |id| pid.push(id))
+        let guard = list.write();
+        let interval = list
+            .interval()
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        ptab.scan_ptab_list_locked(first, end, |id, started_interval| {
+            if started_interval < invocation_interval {
+                pid.push(id);
             }
-            _ => unreachable!("ptab list table and snapshot kinds match"),
-        };
+        });
+        drop(guard);
         self.chunk
             .as_mut()
             .expect("chunk array allocated in INITIALIZING")
             .as_mut_slice()[chunk_index] = interval;
         self.tix = end;
-        let table_max = self.table_max();
-        if end == table_max {
+        if end == ptab.erts_ptab_max() {
             self.state = PtabListBifState::InspectingDeleted;
         }
         (end - first) / INDICES_PER_RED
@@ -219,7 +194,7 @@ impl PtabListBifData {
 
     /// Reconcile elements deleted between their table chunk's interval and the scan.
     // Port of erts/emulator/beam/erl_ptab.c (ptab_list_bif_engine, INSPECTING_DELETED), OTP-29.1.1.
-    fn inspect_deleted(&mut self, max_reds: u32) -> (u32, bool) {
+    fn inspect_deleted(&mut self, max_reds: u32) -> u32 {
         let chunks = self
             .chunk
             .as_ref()
@@ -229,22 +204,27 @@ impl PtabListBifData {
             .pid
             .as_mut()
             .expect("pid array allocated in INITIALIZING");
-        let (spent, done) = match self.snapshot.as_mut().unwrap() {
-            PtabListSnapshot::Processes(snapshot) => {
-                snapshot.inspect_deleted_with(chunks, max_reds, |process_id| {
-                    if let Some(term) = process_id.to_term() {
-                        pid.push(term);
-                    }
-                })
-            }
-            PtabListSnapshot::Ports(snapshot) => {
-                snapshot.inspect_deleted_with(chunks, max_reds, |id| pid.push(id))
-            }
-        };
-        if done {
+        let reds = self.ptab.list().inspect_deleted(
+            &mut self.bif_invocation,
+            chunks,
+            CHUNK_SIZE,
+            max_reds,
+            |id| pid.push(id),
+        );
+        if self.bif_invocation.is_none() {
             self.state = PtabListBifState::BuildingResult;
         }
-        (spent, done)
+        reds
+    }
+}
+
+impl Drop for PtabListBifData {
+    /// The marker of an abandoned invocation; the arrays free themselves.
+    // Port of erts/emulator/beam/erl_ptab.c:780-875 (cleanup_ptab_list_bif_data), OTP-29.1.1.
+    fn drop(&mut self) {
+        if let Some(invocation) = self.bif_invocation.take() {
+            self.ptab.list().cleanup_bif_invocation(invocation);
+        }
     }
 }
 
@@ -300,9 +280,9 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, processes: bool) -
     let reds_left = p.heap().abi.fcalls.max(0) as u32;
 
     let ptab = if processes {
-        PtabListTable::Processes
+        crate::erl_process::erts_proc()
     } else {
-        PtabListTable::Ports
+        crate::port::erts_port()
     };
     let state = MagicBin::with_erts_payload_size_and_refn(
         TrapContext::new(PtabListBifData::new(ptab)),
@@ -365,7 +345,9 @@ fn ptab_list_bif_engine(
             PtabListBifState::Initializing => state.initialize(),
             PtabListBifState::InspectingTable => {
                 let first = state.tix;
-                let end = first.saturating_add(CHUNK_SIZE).min(state.table_max());
+                let end = first
+                    .saturating_add(CHUNK_SIZE)
+                    .min(state.ptab.erts_ptab_max());
                 let chunk_reds = (end - first) / INDICES_PER_RED;
                 if charged_reds != 0 && chunk_reds > have_reds {
                     break;
@@ -373,11 +355,7 @@ fn ptab_list_bif_engine(
                 state.inspect_table_chunk(end)
             }
             PtabListBifState::InspectingDeleted => {
-                let (reds, done) = state.inspect_deleted(have_reds.min(MAX_DELETED_REDS));
-                if done {
-                    state.state = PtabListBifState::BuildingResult;
-                }
-                reds
+                state.inspect_deleted(have_reds.min(MAX_DELETED_REDS))
             }
             PtabListBifState::BuildingResult => {
                 let (done, reds) = build_ptab_result(
@@ -396,11 +374,9 @@ fn ptab_list_bif_engine(
                 reds
             }
             PtabListBifState::ReturnResult => {
-                state.snapshot.take();
                 state.pid = None;
                 state.chunk = None;
                 state.tix = 0;
-                state.ptab.take();
                 crate::natives::bif::bump_reds(p, charged_reds.min(i32::MAX as u32) as i32);
                 return Ok(true);
             }
@@ -409,7 +385,7 @@ fn ptab_list_bif_engine(
         have_reds = have_reds.saturating_sub(reds);
         charged_reds = charged_reds.saturating_add(reds);
         if state.state == PtabListBifState::InspectingTable {
-            let next_len = (state.table_max() - state.tix).min(CHUNK_SIZE);
+            let next_len = (state.ptab.erts_ptab_max() - state.tix).min(CHUNK_SIZE);
             let next_reds = next_len / INDICES_PER_RED;
             if next_reds > have_reds {
                 have_reds = 0;

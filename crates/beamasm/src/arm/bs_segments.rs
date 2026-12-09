@@ -5,9 +5,9 @@
 //! `emit_i_bs_match_test_heap`), OTP-29.1.1.
 
 use super::beam_asm::SUPER_TMP;
+use crate::beam_asm_global::GlobalLabels;
 use crate::bs_match::emit_bs_runtime_call;
-pub use crate::common::bs::BsmCommand;
-use crate::common::bs::{Action, SMALL_BITS, bsm_init, heap_bits_size, opt_bsm_segments};
+use crate::common::bs::{Action, SMALL_BITS, beam_jit_bsm_init, heap_bits_size, opt_bsm_segments};
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
 use arinsal_a64::enc::{Cond, Gpr, Shift, Shifted};
@@ -591,22 +591,31 @@ impl BeamModuleAssembler {
         self.store_register(dst, dst_reg)
     }
 
-    /// Emits `i_bs_match` / `i_bs_match_test_heap`.
-    ///
-    /// `need`/`live` are the `Need` and `Live` operands of `i_bs_match_test_heap` (zero for
-    /// plain `i_bs_match`).
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2910-3210
-    // (emit_i_bs_match, emit_i_bs_match_test_heap), OTP-29.1.1.
-    #[allow(clippy::too_many_arguments)]
-    pub fn emit_i_bs_match_segments(
+    /// `i_bs_match Fail Ctx {commands}`: `i_bs_match_test_heap` without a heap test.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_match), OTP-29.1.1.
+    pub fn emit_i_bs_match(
         &mut self,
+        fail: ArgVal,
         ctx: ArgVal,
-        fail: u32,
-        need: u64,
-        live: u32,
-        commands: &[BsmCommand],
+        list: &[ArgVal],
     ) -> Result<(), ModuleError> {
-        let segments = bsm_init(commands);
+        self.emit_i_bs_match_test_heap(fail, ctx, ArgVal::word(0), ArgVal::word(0), list)
+    }
+
+    /// `i_bs_match_test_heap Fail Ctx Need Live {commands}`: the segments of a binary match,
+    /// planned by `beam_jit_bsm_init` and `beam_jit_opt_bsm_segments`.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_match_test_heap), OTP-29.1.1.
+    pub fn emit_i_bs_match_test_heap(
+        &mut self,
+        fail: ArgVal,
+        ctx: ArgVal,
+        need: ArgVal,
+        live: ArgVal,
+        list: &[ArgVal],
+    ) -> Result<(), ModuleError> {
+        let (fail, need, live) = (fail.val as u32, need.val, live.val as u32);
+        let segments = beam_jit_bsm_init(list, |index| self.beamfile_get_literal(index))
+            .map_err(ModuleError::InvalidOperand)?;
         let segments = opt_bsm_segments(&segments, need, live);
 
         let mut position_is_valid = false;
@@ -691,7 +700,7 @@ impl BeamModuleAssembler {
                     self.code.b_cond(Cond::Ne, fail_label)?;
                 }
                 Action::TestHeap => {
-                    self.emit_test_heap(seg.size as u32, seg.live.unwrap_or(0))?;
+                    self.emit_gc_test(0, seg.size as u32, seg.live.unwrap_or(0))?;
                     position_is_valid = false;
                     small_tag_valid = false;
                 }
@@ -767,14 +776,17 @@ impl BeamModuleAssembler {
                             Gpr::x(0),
                         )?;
                     } else {
-                        self.emit_bs_build_sub_bitstring(ctx, seg.dst, live, Some(seg.size))?;
+                        self.emit_bs_build_sub_bitstring(ctx, seg.dst, live, seg.size)?;
                     }
                     position_is_valid = false;
                     small_tag_valid = false;
                 }
                 Action::GetTail => {
-                    let live = seg.live.unwrap_or(0);
-                    self.emit_bs_build_sub_bitstring(ctx, seg.dst, live, None)?;
+                    self.mov_arg_to_reg(ARG1, ctx)?;
+                    self.fragment_call(self.ga(GlobalLabels::BsGetTailShared))?;
+                    if let Some(dst) = seg.dst {
+                        self.store_register(dst, ARG1)?;
+                    }
                     position_is_valid = false;
                     small_tag_valid = false;
                 }

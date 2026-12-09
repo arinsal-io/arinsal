@@ -46,6 +46,13 @@ pub fn erts_msacc_set_state(state: MsaccState) {
     raw::set_current_state(state);
 }
 
+/// Save the current state until the returned guard is dropped; the caller sets the new
+/// state with `erts_msacc_set_state`.
+// Port of erts/emulator/beam/erl_msacc.h (ERTS_MSACC_PUSH_STATE / POP_STATE), OTP-29.1.1.
+pub fn erts_msacc_push_state() -> MsAccStateGuard {
+    MsAccStateGuard(raw::push_state())
+}
+
 /// Save the current state and switch to state until the returned guard is dropped.
 // Port of erts/emulator/beam/erl_msacc.h (ERTS_MSACC_PUSH_AND_SET_STATE / POP_STATE), OTP-29.1.1.
 pub fn erts_msacc_push_and_set_state(state: MsaccState) -> MsAccStateGuard {

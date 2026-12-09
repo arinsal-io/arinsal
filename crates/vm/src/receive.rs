@@ -33,6 +33,11 @@ pub(crate) const FS_PRIO_MQ: u32 = 1 << 17;
 pub(crate) const FS_FLUSHING_SIGS: u32 = 1 << 7;
 /// `FS_FLUSHED_SIGS`: flushing of signals completed (erl_process.h:1667).
 pub(crate) const FS_FLUSHED_SIGS: u32 = 1 << 8;
+/// `FS_NON_FETCH_CNT1`: one schedule-out of an active, monitored or receive-traced process
+/// that did not fetch its outer signal queue (erl_process.h:1668).
+pub(crate) const FS_NON_FETCH_CNT1: u32 = 1 << 9;
+/// `FS_NON_FETCH_CNT_MASK`: the three-bit non-fetch counter (erl_process.h:1724).
+pub(crate) const FS_NON_FETCH_CNT_MASK: u32 = 7 << 9;
 /// `FS_MON_MSGQ_LEN_HIGH`: a system monitor session has a long_message_queue limit this
 /// process has not reached (erl_process.h:1671).
 pub(crate) const FS_MON_MSGQ_LEN_HIGH: u32 = 1 << 12;

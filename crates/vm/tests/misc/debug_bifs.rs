@@ -18,7 +18,7 @@ const SOURCE: &str = r#"
          internal_state_inconsistent/0, internal_state_abort/0, internal_state_broken_halt/0,
          reader_group_maps/0,
          monitor_long_schedule/0, monitor_long_gc/0, monitor_long_message_queue/0,
-         monitor_long_message_queue_cycle/0,
+         monitor_long_message_queue_cycle/0, monitor_long_message_queue_busy/0,
          allocator_info/0,
          internal_state_heap_terms/0]).
 
@@ -362,6 +362,23 @@ monitor_long_message_queue() ->
     end,
     erlang:system_monitor(undefined),
     Result.
+
+%% A target that never receives: only the schedule-out fetch of a monitored process
+%% (erl_process.c FS_NON_FETCH_CNT) moves its outer queue where the monitor sees it.
+monitor_long_message_queue_busy() ->
+    Parent = self(),
+    Receiver = spawn(fun() -> receive M -> Parent ! {monitor_event, M} end end),
+    erlang:system_monitor(Receiver, [{long_message_queue, {10, 50}}]),
+    Target = spawn(fun() -> busy_loop(0) end),
+    [Target ! {data, N} || N <- lists:seq(1, 100)],
+    Result = receive {monitor_event, {monitor, Target, long_message_queue, true}} -> long_message_queue
+    after 2000 -> no_event
+    end,
+    erlang:system_monitor(undefined),
+    exit(Target, kill),
+    Result.
+
+busy_loop(N) -> busy_loop(N + 1).
 
 %% Up past the upper limit, down to the lower one, twice; then no event while the monitor is
 %% off, and the cycle again once it is back. The monitor is system wide: only the events of
@@ -779,6 +796,8 @@ fn debug_bifs_system_monitor_matches_otp() {
     let (expected, actual) = run(&reference, "monitor_long_message_queue");
     assert_reference(expected, actual);
     let (expected, actual) = run(&reference, "monitor_long_message_queue_cycle");
+    assert_reference(expected, actual);
+    let (expected, actual) = run(&reference, "monitor_long_message_queue_busy");
     assert_reference(expected, actual);
 }
 

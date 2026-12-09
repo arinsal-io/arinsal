@@ -670,15 +670,31 @@ pub(crate) const ERL_REFC_BITS_SIZE: usize = 3 + 5;
 static DIST_CTRL_PUT_DATA_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
     std::sync::OnceLock::new();
 
-/// `dist_ctrl_put_data_trap = erts_export_put(am_erts_internal, am_dist_ctrl_put_data, 2)`.
-// Port of erts/emulator/beam/dist.c:1149 (init_dist), OTP-29.1.1.
+/// `dmonitor_node_trap`: `erlang:dmonitor_node/3`, which `monitor_node/3` traps to when the
+/// connection must be set up first.
+// Port of erts/emulator/beam/dist.c:1146 (dmonitor_node_trap), OTP-29.1.1.
+static DMONITOR_NODE_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
+    std::sync::OnceLock::new();
+
+/// `dmonitor_node_trap = trap_function(am_dmonitor_node, 3)`.
+pub(crate) fn dmonitor_node_trap() -> &'static arinsal_term::ExportEntry {
+    DMONITOR_NODE_TRAP
+        .get()
+        .copied()
+        .expect("dmonitor_node_trap initialized by init_dist")
+}
+
+/// The trap exports `init_dist` puts, in its order, then its hidden `spawn_request_yield`.
+// Port of erts/emulator/beam/dist.c:1146-1152 (init_dist), OTP-29.1.1.
 pub(crate) fn init_dist_trap_exports() {
+    crate::bif_traps::init_export_ref(&DMONITOR_NODE_TRAP, "erlang", "dmonitor_node", 3);
     crate::bif_traps::init_export_ref(
         &DIST_CTRL_PUT_DATA_TRAP,
         "erts_internal",
         "dist_ctrl_put_data",
         2,
     );
+    crate::natives::erl_bif_dist::init_trap_exports();
 }
 
 // Port of erts/emulator/beam/dist.c (dist_ctrl_put_data_2), OTP-29.1.1.

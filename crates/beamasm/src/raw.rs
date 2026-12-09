@@ -795,3 +795,41 @@ const _: crate::common::beam_jit_common_hpp::BeamCatchesConsFn = beam_catches_co
 pub fn beam_catches_cons_nil(cp: usize, cdr: u32) -> u32 {
     beam_catches_cons(cp, cdr, core::ptr::null_mut())
 }
+
+// Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_get_hash, emit_raw_raise,
+// emit_build_stacktrace) and instr_float.cpp (emit_fconv), OTP-29.1.1: the runtime functions
+// whose addresses the arm module emitters embed.
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    /// `Eterm erts_pd_hash_get(Process *p, Eterm id)`.
+    pub safe fn erts_pd_hash_get(c_p: *mut crate::ProcessHeader, id: u64) -> u64;
+    /// `Eterm erts_pd_hash_get_with_hx(Process *p, erts_ihash_t hx, Eterm id)`.
+    pub safe fn erts_pd_hash_get_with_hx(c_p: *mut crate::ProcessHeader, hx: u64, id: u64) -> u64;
+    /// `int raw_raise(Eterm stacktrace, Eterm exc_class, Eterm value, Process *c_p)`.
+    pub safe fn raw_raise(
+        trace: u64,
+        class: u64,
+        value: u64,
+        c_p: *mut crate::ProcessHeader,
+    ) -> i32;
+    /// `Eterm build_stacktrace(Process *c_p, Eterm exc)`.
+    pub safe fn build_stacktrace(c_p: *mut crate::ProcessHeader, exc: u64) -> u64;
+    /// `int big_to_double(Eterm x, double *resp)`.
+    pub safe fn big_to_double(x: u64, resp: *mut f64) -> i32;
+    /// `static void i_emit_nyi(char *msg)` (arm/beam_asm_module.cpp:433-435): halts the
+    /// emulator with `NYI: <msg>`. erts defines it static around `erts_exit`, which belongs to
+    /// the VM, so the VM defines it.
+    pub safe fn i_emit_nyi(msg: *const core::ffi::c_char);
+}
+#[cfg(target_arch = "aarch64")]
+const _: crate::common::beam_jit_common_hpp::ErtsPdHashGetFn = erts_pd_hash_get;
+#[cfg(target_arch = "aarch64")]
+const _: crate::common::beam_jit_common_hpp::ErtsPdHashGetWithHxFn = erts_pd_hash_get_with_hx;
+#[cfg(target_arch = "aarch64")]
+const _: crate::common::beam_jit_common_hpp::RawRaiseFn = raw_raise;
+#[cfg(target_arch = "aarch64")]
+const _: crate::common::beam_jit_common_hpp::BuildStacktraceFn = build_stacktrace;
+#[cfg(target_arch = "aarch64")]
+const _: crate::common::beam_jit_common_hpp::BigToDoubleFn = big_to_double;
+#[cfg(target_arch = "aarch64")]
+const _: crate::common::beam_jit_common_hpp::IEmitNyiFn = i_emit_nyi;

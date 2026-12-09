@@ -345,16 +345,11 @@ fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term)
                         p.monitors_mut().monitor_node(caller.into(), node, dist);
                     }
                     _ => {
-                        let export = crate::export::erts_export_get_or_make_stub(
-                            crate::atom_cache::put("erlang")
-                                .as_atom()
-                                .expect("module atom"),
-                            crate::atom_cache::put("dmonitor_node")
-                                .as_atom()
-                                .expect("function atom"),
-                            3,
+                        return erts_bif_prep_trap_ret(
+                            p,
+                            crate::dist::dmonitor_node_trap(),
+                            &[node, enabled, options],
                         );
-                        return erts_bif_prep_trap_ret(p, export, &[node, enabled, options]);
                     }
                 }
             }

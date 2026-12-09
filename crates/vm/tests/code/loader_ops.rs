@@ -144,3 +144,53 @@ stamp() -> <<"file literal result">>.
     );
     compare(&CallResult::Ok(actual), &expected, CompareMode::Exact).unwrap();
 }
+
+/// The `beam_load_report_error` reports of `BeamLoadError*` sites in `erts_prepare_loading` and
+/// `load_code`: the text the logger receives, against `erl`'s.
+#[test]
+fn prepare_loading_load_error_reports_match_erl() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping load error report differential test");
+        return;
+    };
+    let module = "load_error_probe";
+    let source = r#"
+-module(load_error_probe).
+-export([run/0, log/2]).
+log(#{msg := {Format, Args}}, #{config := #{to := To}}) ->
+    To ! {report, lists:flatten(io_lib:format(Format, Args))};
+log(_, _) -> ok.
+run() ->
+    {ok, Tokens, _} = erl_scan:string("-module(lem). -export([f/1]). f(X) -> X + 1."),
+    Forms = split(Tokens, []),
+    {ok, lem, Beam} = compile:forms([begin {ok, F} = erl_parse:parse_form(T), F end || T <- Forms]),
+    {ok, _, Chunks} = beam_lib:all_chunks(Beam),
+    <<Info:32, Rest/binary>> = proplists:get_value("Code", Chunks),
+    %% Opcode 0 after `func_info`: the chain holds the `int_func_start` the transformations
+    %% are waiting on, so the report names it.
+    <<Header:Info/binary, Pre:10/binary, _, Ops/binary>> = Rest,
+    Code = <<Info:32, Header/binary, Pre/binary, 0, Ops/binary>>,
+    {ok, Bad} = beam_lib:build_module([{K, if K =:= "Code" -> Code; true -> V end} || {K, V} <- Chunks]),
+    ok = logger:add_handler(load_error_probe, load_error_probe, #{config => #{to => self()}}),
+    %% The default handler would print the reports into the caller's output.
+    Default = [L || {ok, #{level := L}} <- [logger:get_handler_config(default)]],
+    [ok = logger:set_handler_config(default, level, none) || _ <- Default],
+    %% The reference node runs with `-kernel logger_level emergency`.
+    #{level := Primary} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, error),
+    Results = [erlang:prepare_loading(lem, Bad), erlang:prepare_loading(other_name, Beam)],
+    Reports = [receive {report, R} -> R after 5000 -> timeout end || _ <- Results],
+    ok = logger:remove_handler(load_error_probe),
+    ok = logger:set_primary_config(level, Primary),
+    [ok = logger:set_handler_config(default, level, L) || L <- Default],
+    {Results, Reports}.
+split([], []) -> [];
+split([{dot, _} = Dot | Rest], Acc) -> [lists:reverse([Dot | Acc]) | split(Rest, [])];
+split([Token | Rest], Acc) -> split(Rest, [Token | Acc]).
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let actual = crate::common::peer_eval(&[], &[&beam], "load_error_probe:run()");
+    compare(&CallResult::Ok(actual), &expected, CompareMode::Exact).unwrap();
+}

@@ -203,15 +203,35 @@ impl QueueLock {
 pub(in crate::erl_trace) struct Batch(*mut ErtsSysMsgQ);
 
 impl Batch {
-    pub(in crate::erl_trace) fn for_each(self, mut dispatch: impl FnMut(&mut SysMsgQ)) {
-        let mut current = self.0;
-        while let Some(mut entry) = NonNull::new(current) {
-            // SAFETY: the sole dispatcher owns the detached queue until its next mutex
-            // acquisition. No producer's first or last pointer reaches these entries.
-            let entry = unsafe { entry.as_mut() };
-            dispatch(&mut entry.message);
-            current = entry.next;
-        }
+    /// `progress` before each entry, then `dispatch` of the entry.
+    pub(in crate::erl_trace) fn for_each(
+        self,
+        progress: impl FnMut(),
+        dispatch: impl FnMut(&mut SysMsgQ),
+    ) {
+        foreach_entry(self.0, progress, dispatch);
+    }
+}
+
+/// `f` of each entry of the list from `current`, in order, with `before` run before an entry
+/// is borrowed.
+fn foreach_entry(
+    mut current: *mut ErtsSysMsgQ,
+    mut before: impl FnMut(),
+    mut f: impl FnMut(&mut SysMsgQ),
+) {
+    while let Some(mut entry) = NonNull::new(current) {
+        before();
+        // SAFETY: the entries stay initialized and allocated while they are walked, and no
+        // other thread uses them. The sole dispatcher walks its detached batch, which no
+        // producer's first or last pointer reaches, and frees it only at its next mutex
+        // acquisition. `debug_foreach` holds smq_mtx, which keeps producers off the pending
+        // list, and thread progress is blocked, which stops the dispatcher in `before` (its
+        // thread progress update), in a wait, or in the block of sys_msg_disp_failure; it
+        // touches no entry until the walk has ended.
+        let entry = unsafe { entry.as_mut() };
+        f(&mut entry.message);
+        current = entry.next;
     }
 }
 

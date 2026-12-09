@@ -10,22 +10,110 @@ use crate::loader_state::{LoaderState, erts_transform_engine};
 
 pub use crate::loader_state::TeResult;
 
-/// Why a module cannot be loaded: the `BeamLoadError*` messages of `load_code`.
+/// Why a module cannot be loaded: a `BeamLoadError*` of `load_code`, already reported to the
+/// logger by `beam_load_report_error` at its site; the caller only frees and returns
+/// `{error, badfile}` (`goto load_error`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoadCodeError(pub String);
+pub struct LoadCodeError {
+    /// `__LINE__` of the `BeamLoadError*` site.
+    pub line: u32,
+    /// The formatted message.
+    pub text: String,
+}
 
 impl std::fmt::Display for LoadCodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
 impl std::error::Error for LoadCodeError {}
 
+/// `PLEASE_RECOMPILE`.
+// Port of erts/emulator/beam/beam_load.c:52 (PLEASE_RECOMPILE), OTP-29.1.1.
+pub const PLEASE_RECOMPILE: &str = concat!(
+    "please re-compile this module with an Erlang/OTP ",
+    env!("ARINSAL_OTP_RELEASE"),
+    " compiler or update your Erlang/OTP version"
+);
+
+/// A failed selection of the specific instruction: the `beam_load.c` line of its
+/// `BeamLoadError*` and the message, reported once the chain head is freed.
+struct SelectError {
+    line: u32,
+    text: String,
+}
+
 #[cold]
 #[inline(never)]
-fn error(message: impl Into<String>) -> LoadCodeError {
-    LoadCodeError(message.into())
+fn select_error(line: u32, text: impl Into<String>) -> SelectError {
+    SelectError {
+        line,
+        text: text.into(),
+    }
+}
+
+impl LoaderState {
+    /// `BeamLoadError*(stp, fmt, ...)`: `beam_load_report_error(__LINE__, stp, fmt, ...)`, then
+    /// `goto load_error`.
+    // Port of erts/emulator/beam/beam_load.h:77-99 (BeamLoadError0..3), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    pub fn beam_load_error(&self, line: u32, text: impl Into<String>) -> LoadCodeError {
+        let text = text.into();
+        self.beam_load_report_error(line, &text);
+        LoadCodeError { line, text }
+    }
+
+    /// `beam_load_report_error(line, context, fmt, ...)`: the message with the module, the
+    /// function being loaded, the generic instruction and the specific instruction's operand
+    /// types (or the generic operands' tags), sent to the logger with the loading process's
+    /// group leader. `__FILE__` is beam_load.c's, whichever file the error site is in.
+    // Port of erts/emulator/beam/beam_load.c:372-415 (beam_load_report_error), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    pub fn beam_load_report_error(&self, line: u32, text: &str) {
+        use arinsal_arith::printf_term::erts_printf_t;
+        use arinsal_term::Term;
+        let module = arinsal_term::raw::term_from_bits(self.module);
+        if module == Term::NON_VALUE {
+            // Suppressed by code:get_chunk/2.
+            return;
+        }
+        let mut dsbuf = format!("beam/beam_load.c({line}): Error loading ").into_bytes();
+        let function = arinsal_term::raw::term_from_bits(self.function);
+        if function.as_atom().is_some() {
+            dsbuf.extend_from_slice(b"function ");
+            erts_printf_t(&mut dsbuf, module, -1);
+            dsbuf.push(b':');
+            erts_printf_t(&mut dsbuf, function, -1);
+            dsbuf.extend_from_slice(format!("/{}", self.arity).as_bytes());
+        } else {
+            dsbuf.extend_from_slice(b"module ");
+            erts_printf_t(&mut dsbuf, module, -1);
+        }
+        let genop = self.genop.map(|id| self.ops.op(id));
+        if let Some(genop) = genop {
+            dsbuf.extend_from_slice(format!(": op {}", GEN_OPC[genop.op as usize].name).as_bytes());
+        }
+        if self.specific_op != -1 {
+            dsbuf
+                .extend_from_slice(format!(": {}", OPC[self.specific_op as usize].sign).as_bytes());
+        } else if let Some(genop) = genop {
+            for arg in genop.args() {
+                dsbuf.extend_from_slice(
+                    format!(" {}", TAG_TO_LETTER[usize::from(arg.ty)]).as_bytes(),
+                );
+            }
+        }
+        dsbuf.extend_from_slice(b":\n  ");
+        dsbuf.extend_from_slice(text.as_bytes());
+        dsbuf.push(b'\n');
+        crate::loader_state::erts_send_error_to_logger(
+            arinsal_term::raw::term_from_bits(self.group_leader),
+            &String::from_utf8_lossy(&dsbuf),
+        );
+    }
 }
 
 /// The locals of `load_code` that hold the chain: the code reader (`beamcodereader_new`) and
@@ -56,7 +144,9 @@ impl<'a> LoadCode<'a> {
         let last_op = self
             .reader
             .next(&mut st.beam, &mut st.ops)
-            .map_err(|ReadError(message)| error(message))?;
+            // `beamcodereader_next` fails on any malformed operation: `BeamLoadError0(stp,
+            // "invalid opcode")`.
+            .map_err(|ReadError| st.beam_load_error(436, "invalid opcode"))?;
         // Create a new generic operation and put it last in the chain.
         if self.tail_unknown {
             self.tail = None;
@@ -142,8 +232,19 @@ impl LoaderState {
     pub fn select_specific(&mut self) -> Result<(), LoadCodeError> {
         let genop = self.genop.expect("the chain has an instruction");
         let o = self.ops.op(genop);
-        self.specific_op = select_specific(o.op, o.args())? as i32;
-        Ok(())
+        match select_specific(o.op, o.args()) {
+            Ok(specific) => {
+                self.specific_op = specific as i32;
+                Ok(())
+            }
+            Err(SelectError { line, text }) => {
+                // `beamopallocator_free_op(&stp->op_allocator, stp->genop); stp->genop = NULL;`
+                // before the report: the message names no generic instruction.
+                self.ops.free_op(genop);
+                self.genop = None;
+                Err(self.beam_load_error(line, text))
+            }
+        }
     }
 
     /// `beamopallocator_dtor(&stp->op_allocator)`: every generic instruction freed.
@@ -157,7 +258,7 @@ impl LoaderState {
 /// specific instruction whose operand masks accept the operands). Returns its index in `OPC`.
 // Port of erts/emulator/beam/beam_load.c:498-648 (load_code, specific selection), OTP-29.1.1.
 #[inline(always)]
-fn select_specific(op: i32, args: &[BeamOpArg]) -> Result<usize, LoadCodeError> {
+fn select_specific(op: i32, args: &[BeamOpArg]) -> Result<usize, SelectError> {
     let entry = &GEN_OPC[op as usize];
     let num_specific = entry.num_specific;
     if num_specific == 1 {
@@ -172,7 +273,7 @@ fn select_specific_multi(
     op: i32,
     entry: &GenOpEntry,
     args: &[BeamOpArg],
-) -> Result<usize, LoadCodeError> {
+) -> Result<usize, SelectError> {
     let num_specific = entry.num_specific;
     if num_specific != 0 {
         // Use bit masks to quickly find the most specific of the possible specific instructions
@@ -203,44 +304,52 @@ fn select_specific_error(
     op: i32,
     entry: &GenOpEntry,
     args: &[BeamOpArg],
-) -> Result<usize, LoadCodeError> {
+) -> Result<usize, SelectError> {
+    use arinsal_arith::printf_term::erts_printf_t;
+    // `%T` of an atom operand.
+    let atom = |arg: BeamOpArg| {
+        let mut out = Vec::new();
+        erts_printf_t(
+            &mut out,
+            arinsal_term::Term::atom(arinsal_term::Atom(arg.val as u32)),
+            -1,
+        );
+        String::from_utf8_lossy(&out).into_owned()
+    };
     // No specific instruction found. No specific instructions and no transformations means that
     // the instruction is obsolete.
     if entry.num_specific == 0 && !entry.transform {
-        return Err(error(
-            "please recompile this module with an OTP 29 compiler",
-        ));
+        return Err(select_error(604, PLEASE_RECOMPILE));
     }
     // Some generic instructions have a special error message.
     match op {
-        GENOP_UNSUPPORTED_GUARD_BIF_3 => {
-            let text = |index: usize| {
-                arinsal_term::global_atoms()
-                    .text(arinsal_term::Atom(args[index].val as u32))
-                    .unwrap_or("?")
-                    .to_owned()
-            };
-            Err(error(format!(
+        GENOP_UNSUPPORTED_GUARD_BIF_3 => Err(select_error(
+            622,
+            format!(
                 "unsupported guard BIF: {}:{}/{}\n",
-                text(0),
-                text(1),
+                atom(args[0]),
+                atom(args[1]),
                 args[2].val
-            )))
-        }
+            ),
+        )),
         GENOP_BAD_BS_MATCH_1 => {
             let sub_command = args[0];
             if sub_command.ty == TAG_A {
-                Err(error(format!(
-                    "bs_match: invalid sub instruction '{}' (is this BEAM file generated by a future version of Erlang/OTP?)\n",
-                    arinsal_term::global_atoms()
-                        .text(arinsal_term::Atom(sub_command.val as u32))
-                        .unwrap_or("?")
-                )))
+                Err(select_error(
+                    632,
+                    format!(
+                        "bs_match: invalid sub instruction '{}' (is this BEAM file generated by a future version of Erlang/OTP?)\n",
+                        atom(sub_command)
+                    ),
+                ))
             } else {
-                Err(error("bs_match: invalid operands (corrupt BEAM file?)\n"))
+                Err(select_error(
+                    636,
+                    "bs_match: invalid operands (corrupt BEAM file?)\n",
+                ))
             }
         }
-        _ => Err(error("no specific operation found")),
+        _ => Err(select_error(643, "no specific operation found")),
     }
 }
 
@@ -250,8 +359,12 @@ mod tests {
 
     #[test]
     fn select_specific_handles_zero_specific_ops_without_panicking() {
-        let err = select_specific(GENOP_BAD_BS_MATCH_1, &[BeamOpArg::new(TAG_U, 0)])
-            .expect_err("bad_bs_match has no specific op");
-        assert!(err.0.contains("bs_match: invalid operands"), "{err}");
+        let Err(err) = select_specific(GENOP_BAD_BS_MATCH_1, &[BeamOpArg::new(TAG_U, 0)]) else {
+            panic!("bad_bs_match has no specific op");
+        };
+        assert_eq!(
+            (err.line, err.text.as_str()),
+            (636, "bs_match: invalid operands (corrupt BEAM file?)\n")
+        );
     }
 }

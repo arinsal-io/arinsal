@@ -6,34 +6,8 @@
 
 use crate::common::args::Type;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
-/// Fast non-cryptographic pointer hasher matching C++ `std::hash<void *>` for
-/// `BeamModuleAssembler::_dispatchTable` (Fibonacci-mixed so hashbrown's high-bit H2 tag gets
-/// full entropy from aligned fragment addresses).
-#[derive(Default)]
-struct PtrHasher(u64);
-
-impl Hasher for PtrHasher {
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
-        }
-    }
-
-    #[inline(always)]
-    fn write_usize(&mut self, value: usize) {
-        self.0 = (value as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-type DispatchTable = HashMap<usize, Label, BuildHasherDefault<PtrHasher>>;
+type DispatchTable = StdUnorderedMap<usize, Label>;
 
 use arinsal_term::Atom;
 use arinsal_x64::buf::{Label, Section};
@@ -48,6 +22,7 @@ use super::beam_asm::{
 use super::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS, GlobalLabels};
 use super::raw;
 pub use super::rt::{addr, beam_catches_cons, beam_catches_cons_nil, i_emit_nyi};
+use crate::common::BeamFileRef;
 use crate::common::args::{ArgVal, REG_MASK};
 use crate::common::beam_asm_h::{
     BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_NATIVE_MIN_FUNC_SZ, ERTS_ASM_BP_FLAG_BP,
@@ -55,7 +30,7 @@ use crate::common::beam_asm_h::{
     ErtsCodeInfo,
 };
 use crate::common::register_cache::{CacheMem, RegisterCache};
-use crate::common::types::{ArgType, BeamModuleAssemblerCommon};
+use crate::common::types::{ArgType, BeamModuleAssemblerCommon, StdUnorderedMap};
 
 /// `struct patch`: a word in the code to fill in once the value is known, `ptr_offs` bytes
 /// after the label `where`, with `val_offs` added to the value.
@@ -305,11 +280,11 @@ pub struct BeamModuleAssembler {
     /// `rawLabels`: the asmjit label of every BEAM label `1..num_labels`, indexed by `label - 1`.
     raw_labels: Vec<Label>,
     /// `imports[index].patches`.
-    pub imports: HashMap<u32, Vec<Patch>>,
+    pub imports: StdUnorderedMap<u32, Vec<Patch>>,
     /// `lambdas[index].patches` and `lambdas[index].trampoline`.
-    pub lambdas: HashMap<u32, LambdaPatch>,
+    pub lambdas: StdUnorderedMap<u32, LambdaPatch>,
     /// `literals[index].patches`.
-    pub literals: HashMap<i64, Vec<Patch>>,
+    pub literals: StdUnorderedMap<i64, Vec<Patch>>,
     /// `beam`: the file the assembler is currently emitting.
     pub(crate) beam_file: crate::common::raw::BeamFileRef,
     /// `strings`: every string patch.
@@ -341,9 +316,9 @@ pub struct BeamModuleAssembler {
     on_load: Option<Label>,
     /// `code_end`: the end of the last function; the dispatch table and data may follow.
     code_end: Option<Label>,
-    /// `beam->types.entries`: the module's type table, which the type index of a register
-    /// operand points into (`BeamModuleAssemblerCommon::getTypeEntry`).
-    pub beam_types: Vec<ArgType>,
+    /// Test support: the file `beam` points at when a test supplies none.
+    #[cfg(test)]
+    pub(crate) test_file: crate::common::raw::TestBeamFile,
     /// `mod`: the atom of the module being assembled; used by `auto_local` record access.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp (`BeamModuleAssembler::mod`),
     // OTP-29.1.1.
@@ -356,8 +331,8 @@ pub struct BeamModuleAssembler {
 }
 
 impl BeamModuleAssemblerCommon for BeamModuleAssembler {
-    fn beam_types(&self) -> &[ArgType] {
-        &self.beam_types
+    fn beam_type_entry(&self, index: u32) -> ArgType {
+        self.beam_file.type_entry(index)
     }
 
     fn beamfile_get_literal(&self, index: i64) -> u64 {
@@ -370,8 +345,7 @@ impl BeamModuleAssembler {
     /// Test support: appends `ty` to the type table and returns the register `arg` carrying
     /// its type index, as the loader packs a typed register; constants keep their own type.
     pub(crate) fn typed_arg(&mut self, arg: ArgVal, ty: ArgType) -> ArgVal {
-        let index = self.beam_types.len() as u32;
-        self.beam_types.push(ty);
+        let index = self.test_file.push_type(ty);
         match (arg, arg.reg()) {
             (ArgVal { ty: Type::XReg, .. }, Some(reg)) => ArgVal::typed_x(reg, index),
             (ArgVal { ty: Type::YReg, .. }, Some(reg)) => ArgVal::typed_y(reg, index),
@@ -475,15 +449,18 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:275-355
     // (BeamModuleAssembler::BeamModuleAssembler, the unnamed-label branch), OTP-29.1.1.
     pub fn new(num_labels: u32) -> Self {
-        Self::new_with_label_names(num_labels, false, None)
+        Self::new_with_label_names(num_labels, false, None, BeamFileRef::default())
     }
 
     fn new_with_label_names(
         num_labels: u32,
         logger_enabled: bool,
         named_labels: Option<&HashMap<u32, String>>,
+        beam: BeamFileRef,
     ) -> Self {
         let mut asm = BeamAssembler::new();
+        #[cfg(test)]
+        let test_file = crate::common::raw::TestBeamFile::new();
         let count = num_labels.saturating_sub(1) as usize;
         let mut raw_labels = Vec::with_capacity(count);
         if logger_enabled {
@@ -502,10 +479,20 @@ impl BeamModuleAssembler {
         Self {
             asm,
             raw_labels,
-            imports: HashMap::new(),
-            lambdas: HashMap::new(),
-            literals: HashMap::new(),
-            beam_file: Default::default(),
+            imports: StdUnorderedMap::default(),
+            lambdas: StdUnorderedMap::default(),
+            literals: StdUnorderedMap::default(),
+            // Test support: a test assembler without a file emits against its own.
+            #[cfg(test)]
+            beam_file: if beam.is_null() {
+                test_file.beam_file_ref()
+            } else {
+                beam
+            },
+            #[cfg(not(test))]
+            beam_file: beam,
+            #[cfg(test)]
+            test_file,
             strings: Vec::new(),
             rodata_labels: HashMap::new(),
             reg_cache: RegisterCache::with_temporaries(
@@ -531,7 +518,6 @@ impl BeamModuleAssembler {
             code_header: None,
             on_load: None,
             code_end: None,
-            beam_types: vec![ArgType::ANY],
             module: None,
             current_bif_mfa_function: None,
             send_target: None,
@@ -548,10 +534,9 @@ impl BeamModuleAssembler {
         ga: &BeamGlobalAssembler,
         num_labels: u32,
         num_functions: usize,
-        beam_types: Vec<ArgType>,
         lambdas: impl IntoIterator<Item = (u32, u32, u32)>,
     ) -> Result<Self, AsmError> {
-        Self::new_module_with_module(ga, num_labels, num_functions, beam_types, lambdas, None)
+        Self::new_module_with_module(ga, num_labels, num_functions, lambdas, None)
     }
 
     /// Assembles a module with its `mod` atom, as the loader passes to erts' constructor.
@@ -561,7 +546,6 @@ impl BeamModuleAssembler {
         ga: &BeamGlobalAssembler,
         num_labels: u32,
         num_functions: usize,
-        beam_types: Vec<ArgType>,
         lambdas: impl IntoIterator<Item = (u32, u32, u32)>,
         module: Option<Atom>,
     ) -> Result<Self, AsmError> {
@@ -569,9 +553,9 @@ impl BeamModuleAssembler {
             ga,
             num_labels,
             num_functions,
-            beam_types,
             lambdas,
             module,
+            BeamFileRef::default(),
             None,
             None,
         )
@@ -584,23 +568,19 @@ impl BeamModuleAssembler {
         ga: &BeamGlobalAssembler,
         num_labels: u32,
         num_functions: usize,
-        beam_types: Vec<ArgType>,
         lambdas: impl IntoIterator<Item = (u32, u32, u32)>,
         module: Option<Atom>,
+        beam: BeamFileRef,
         logger_file: Option<&str>,
         named_labels: Option<&HashMap<u32, String>>,
     ) -> Result<Self, AsmError> {
-        let mut m = Self::with_fragment_addresses_named(
-            num_labels,
-            ga.ptrs().to_vec(),
-            logger_file.is_some(),
-            named_labels,
-        );
+        let mut m =
+            Self::new_with_label_names(num_labels, logger_file.is_some(), named_labels, beam);
+        m.ga = ga.ptrs().to_vec();
         if let Some(path) = logger_file {
             m.asm.set_logger_file(path);
         }
         m.offsets = ga.offsets;
-        m.beam_types = beam_types;
         for (index, label, num_free) in lambdas {
             let trampoline = if num_free > 0 {
                 m.asm.new_label()
@@ -667,16 +647,7 @@ impl BeamModuleAssembler {
     /// A module assembler whose `ga->get_<fragment>()` is `addresses[fragment]`, indexed by
     /// [`GlobalLabels`].
     pub fn with_fragment_addresses(num_labels: u32, addresses: Vec<Option<usize>>) -> Self {
-        Self::with_fragment_addresses_named(num_labels, addresses, false, None)
-    }
-
-    fn with_fragment_addresses_named(
-        num_labels: u32,
-        addresses: Vec<Option<usize>>,
-        logger_enabled: bool,
-        named_labels: Option<&HashMap<u32, String>>,
-    ) -> Self {
-        let mut m = Self::new_with_label_names(num_labels, logger_enabled, named_labels);
+        let mut m = Self::new_with_label_names(num_labels, false, None, BeamFileRef::default());
         m.ga = addresses;
         m
     }
@@ -1823,9 +1794,9 @@ mod tests {
             &ga,
             2,
             0,
-            vec![ArgType::ANY],
             [],
             None,
+            BeamFileRef::default(),
             Some(output_path),
             Some(&names),
         )
@@ -1907,8 +1878,7 @@ mod tests {
             BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64)
                 .unwrap();
         ga.codegen().unwrap();
-        let mut module =
-            BeamModuleAssembler::new_module(&ga, 1, 0, vec![ArgType::ANY], []).unwrap();
+        let mut module = BeamModuleAssembler::new_module(&ga, 1, 0, []).unwrap();
         module.embed_rodata("str", &[0, 1, 2, 255]).unwrap();
         module.embed_rodata("empty", &[]).unwrap();
 
@@ -1927,8 +1897,7 @@ mod tests {
             BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64)
                 .unwrap();
         ga.codegen().unwrap();
-        let mut module =
-            BeamModuleAssembler::new_module(&ga, 1, 0, vec![ArgType::ANY], []).unwrap();
+        let mut module = BeamModuleAssembler::new_module(&ga, 1, 0, []).unwrap();
         module.embed_bss("line", 16).unwrap();
         let (memory, _) = module.codegen(&BeamCodeHeader::default()).unwrap();
         let base = memory.as_ptr() as usize;

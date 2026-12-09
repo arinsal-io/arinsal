@@ -2,9 +2,10 @@
 //!
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
+use crate::beam_asm_global::GlobalLabels;
 use arinsal_a64::enc::Gpr;
 
-use super::module::{BeamModuleAssembler, ModuleError};
+use super::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
 
 const C_P: Gpr = Gpr::x(21);
@@ -42,7 +43,7 @@ impl BeamModuleAssembler {
             crate::raw::erts_do_exit_process as *const (),
         ))?;
         emit_leave_runtime(&mut self.code, 6, update)?;
-        self.fragment_branch(self.yield_fragments.do_schedule)
+        self.fragment_branch(self.ga(GlobalLabels::DoSchedule))
     }
 
     /// `continue_exit`: where an exit that yielded (`p->u.terminate`) resumes
@@ -57,6 +58,43 @@ impl BeamModuleAssembler {
             crate::raw::erts_continue_exit_process as *const (),
         ))?;
         emit_leave_runtime(&mut self.code, 0, update)?;
-        self.fragment_branch(self.yield_fragments.do_schedule)
+        self.fragment_branch(self.ga(GlobalLabels::DoSchedule))
+    }
+
+    /// `emit_nyi(msg)`: a call to `i_emit_nyi`, which halts the emulator.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:437-444 (emit_nyi), OTP-29.1.1.
+    pub(crate) fn emit_nyi(&mut self, msg: &'static core::ffi::CStr) -> Result<(), ModuleError> {
+        emit_enter_runtime(&mut self.code, 0, Update::NONE)?;
+        self.code.emit(|e| e.mov_const(ARG1, msg.as_ptr() as u64))?;
+        self.fragment_call(crate::rt::addr(crate::raw::i_emit_nyi as *const ()))
+        // Never returns.
+    }
+
+    /// `i_debug_breakpoint`: only ever used as an address, never executed.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:634-636 (emit_i_debug_breakpoint),
+    // OTP-29.1.1.
+    pub fn emit_i_debug_breakpoint(&mut self) -> Result<(), ModuleError> {
+        self.emit_nyi(c"i_debug_breakpoint should never be called")
+    }
+
+    /// `i_generic_breakpoint`: only ever used as an address, never executed.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:638-640
+    // (emit_i_generic_breakpoint), OTP-29.1.1.
+    pub fn emit_i_generic_breakpoint(&mut self) -> Result<(), ModuleError> {
+        self.emit_nyi(c"i_generic_breakpoint should never be called")
+    }
+
+    /// `trace_jump`: only ever used as an address, never executed.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:642-644 (emit_trace_jump),
+    // OTP-29.1.1.
+    pub fn emit_trace_jump(&mut self, _arg: ArgVal) -> Result<(), ModuleError> {
+        self.emit_nyi(c"trace_jump should never be called")
+    }
+
+    /// `call_error_handler`: only ever used as an address, never executed.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:646-648
+    // (emit_call_error_handler), OTP-29.1.1.
+    pub fn emit_call_error_handler(&mut self) -> Result<(), ModuleError> {
+        self.emit_nyi(c"call_error_handler should never be called")
     }
 }

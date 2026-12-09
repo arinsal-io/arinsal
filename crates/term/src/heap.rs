@@ -2112,6 +2112,23 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, self_pid) == 0);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, refc) == 8);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, timer) == 16);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, ptab_data) == 24);
+// The process prefix is an `ErtsPTabElementCommon` as the table code reads any element.
+const _: () = assert!(
+    std::mem::offset_of!(crate::ptab::ErtsPTabElementCommon, id)
+        == std::mem::offset_of!(NativeAbi, self_pid)
+);
+const _: () = assert!(
+    std::mem::offset_of!(crate::ptab::ErtsPTabElementCommon, refc)
+        == std::mem::offset_of!(NativeAbi, refc)
+);
+const _: () = assert!(
+    std::mem::offset_of!(crate::ptab::ErtsPTabElementCommon, timer)
+        == std::mem::offset_of!(NativeAbi, timer)
+);
+const _: () = assert!(
+    std::mem::offset_of!(crate::ptab::ErtsPTabElementCommon, started_interval)
+        == std::mem::offset_of!(NativeAbi, ptab_data)
+);
 const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, reg) == 8);
 const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, links) == 16);
 const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, lt_monitors) == 24);

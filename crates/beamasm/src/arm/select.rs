@@ -107,15 +107,17 @@ impl BeamModuleAssembler {
     }
 
     /// Emits BeamAsm's linear search, including its contiguous run and two-way shortcuts.
-    // Port of erts/emulator/beam/jit/arm/instr_select.cpp (emit_i_select_val_lins), OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_select.cpp:283-336 (emit_i_select_val_lins),
+    // OTP-29.1.1.
     pub fn emit_i_select_val_lins(
         &mut self,
-        src: impl Into<TypedArg>,
+        src: ArgVal,
         fail: ArgVal,
-        size: usize,
+        size: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
-        let src = src.into();
+        let src = self.typed_arg(src);
+        let size = size.val as usize;
         let count = Self::validate_pairs(size, args)?;
         if count >= 128 {
             return Err(ModuleError::InvalidOperand(
@@ -378,23 +380,13 @@ impl BeamModuleAssembler {
     // emit_binsearch_nodes), OTP-29.1.1
     pub fn emit_i_select_val_bins(
         &mut self,
-        src: impl Into<TypedArg>,
+        src: ArgVal,
         fail: ArgVal,
-        size: usize,
+        size: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
-        self.select_val_bins(src.into(), fail, size, args, BINS_UNTAG)
-    }
-
-    /// [`Self::emit_i_select_val_bins`] with the untag + rebase plan forced on.
-    pub fn emit_i_select_val_bins_untagged(
-        &mut self,
-        src: impl Into<TypedArg>,
-        fail: ArgVal,
-        size: usize,
-        args: &[ArgVal],
-    ) -> Result<(), ModuleError> {
-        self.select_val_bins(src.into(), fail, size, args, true)
+        let src = self.typed_arg(src);
+        self.select_val_bins(src, fail, size.val as usize, args, BINS_UNTAG)
     }
 
     fn select_val_bins(
@@ -493,50 +485,6 @@ impl BeamModuleAssembler {
         self.binsearch(reg, mid + 1, right, args, fail)
     }
 
-    /// Emits the specialized two-value select with optional fail fallthrough.
-    // Port of erts/emulator/beam/jit/arm/instr_select.cpp:533-582, OTP-29.1.1
-    pub fn emit_i_select_val2(
-        &mut self,
-        src: ArgVal,
-        fail: ArgVal,
-        first: ArgVal,
-        first_label: ArgVal,
-        second: ArgVal,
-        second_label: ArgVal,
-    ) -> Result<(), ModuleError> {
-        let reg = self.source_reg(src)?;
-        let ArgVal {
-            ty: Type::Label,
-            val: first_id,
-        } = first_label
-        else {
-            return Err(ModuleError::InvalidOperand(
-                "select destination must be label",
-            ));
-        };
-        let ArgVal {
-            ty: Type::Label,
-            val: second_id,
-        } = second_label
-        else {
-            return Err(ModuleError::InvalidOperand(
-                "select destination must be label",
-            ));
-        };
-        if first_label == second_label {
-            self.emit_two_way(reg, first, second, first_id as u32)?;
-        } else {
-            self.emit_compare(reg, first)?;
-            self.branch_cond(Cond::Eq, first_id as u32)?;
-            self.emit_compare(reg, second)?;
-            self.branch_cond(Cond::Eq, second_id as u32)?;
-        }
-        let done = self.code.new_label();
-        self.branch_fail(fail, done)?;
-        self.code.bind(done)?;
-        Ok(())
-    }
-
     /// Emits tuple validation followed by the sorted arity search.
     // Port of erts/emulator/beam/jit/arm/instr_select.cpp:258-281
     // (emit_i_select_tuple_arity), OTP-29.1.1.
@@ -544,25 +492,10 @@ impl BeamModuleAssembler {
         &mut self,
         src: ArgVal,
         fail: ArgVal,
-        size: usize,
+        size: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
-        self.emit_tuple_arity(src, fail, size, args)
-    }
-
-    /// Emits the two-entry tuple-arity specialization.
-    // Port of erts/emulator/beam/jit/arm/instr_select.cpp:258-281
-    // (emit_i_select_tuple_arity), OTP-29.1.1.
-    pub fn emit_i_select_tuple_arity2(
-        &mut self,
-        src: ArgVal,
-        fail: ArgVal,
-        first: ArgVal,
-        first_label: ArgVal,
-        second: ArgVal,
-        second_label: ArgVal,
-    ) -> Result<(), ModuleError> {
-        self.emit_tuple_arity(src, fail, 4, &[first, second, first_label, second_label])
+        self.emit_tuple_arity(src, fail, size.val as usize, args)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_select.cpp:258-281
@@ -614,23 +547,11 @@ impl BeamModuleAssembler {
         &mut self,
         src: ArgVal,
         fail: ArgVal,
-        base: u64,
-        size: usize,
-        targets: &[ArgVal],
+        base: ArgVal,
+        size: ArgVal,
+        args: &[ArgVal],
     ) -> Result<(), ModuleError> {
-        self.emit_jump_table(src, fail, base, size, targets)
-    }
-
-    /// Emits a zero-based table indexed by an untagged small integer.
-    // Port of erts/emulator/beam/jit/arm/instr_select.cpp:448-518, OTP-29.1.1
-    pub fn emit_i_jump_on_val_zero(
-        &mut self,
-        src: ArgVal,
-        fail: ArgVal,
-        size: usize,
-        targets: &[ArgVal],
-    ) -> Result<(), ModuleError> {
-        self.emit_jump_table(src, fail, 0, size, targets)
+        self.emit_jump_table(src, fail, base.val, size.val as usize, args)
     }
 
     fn emit_jump_table(
@@ -832,7 +753,7 @@ mod tests {
             "fixture must reverse atom literal order"
         );
 
-        let mut assembler = BeamModuleAssembler::new();
+        let mut assembler = BeamModuleAssembler::blank();
         let mut file = arinsal_beam::BeamFile::default();
         let first = arinsal_beam::beamfile_add_literal(&mut file, aaa, false);
         let second = arinsal_beam::beamfile_add_literal(&mut file, zzz, false);
@@ -842,10 +763,9 @@ mod tests {
             ArgVal::label(10),
             ArgVal::label(20),
         ];
+        crate::common::raw::set_test_beam_file(&mut assembler, &file);
         assert_eq!(
-            crate::common::raw::assemble_with_literals(&mut assembler, &file, |assembler| {
-                sorted_select_pairs(assembler, 2, &args).unwrap()
-            }),
+            sorted_select_pairs(&assembler, 2, &args).unwrap(),
             [
                 ArgVal::literal(second),
                 ArgVal::literal(first),

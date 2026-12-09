@@ -613,14 +613,12 @@ pub const SFLGS_INVALID_TRACER_LOOKUP: u32 = SFLGS_INVALID_LOOKUP | SFLG_DISTRIB
 #[repr(C)]
 pub struct Port {
     // --- common (ErtsPTabElementCommon) ---
-    /// `prt->common.id`.
-    id: AtomicU64,
+    /// `prt->common`: `id`, `timer` and `u.alive.started_interval`, laid out as the process
+    /// struct's prefix so the table reads both alike. `refc` is unused: the count of a port is
+    /// the `Arc` of its [`PortRef`].
+    pub(crate) common: arinsal_term::ptab::ErtsPTabElementCommon,
     /// `prt->drv_ptr`, kept alive by the port's DDLL reference until `erts_port_free`.
     driver: io::DriverPtr,
-    /// `prt->common.timer`.
-    pub(crate) timer: AtomicU64,
-    /// `prt->common.u.alive.started_interval`.
-    pub(crate) started_interval: AtomicU64,
     /// `prt->common.u.alive.reg`, protected by `prt->lock`.
     pub(crate) reg: std::sync::atomic::AtomicPtr<crate::register::RegProc>,
     /// `prt->common.u.release`, used after the port has left the table.
@@ -688,7 +686,7 @@ const _: () = {
             == std::mem::offset_of!(arinsal_erts_process::ErtsDriverHead, name_atom)
     );
     assert!(
-        std::mem::offset_of!(Port, id)
+        std::mem::offset_of!(Port, common.id)
             == std::mem::offset_of!(arinsal_erts_process::ErtsPortHead, id)
     );
     assert!(
@@ -862,9 +860,12 @@ impl Port {
             .is_none()
             .then(|| Box::pin(ports::raw::PortMtx::new()));
         Port {
-            id: AtomicU64::new(arinsal_term::Term::NON_VALUE.tagged_word()),
-            timer: AtomicU64::new(crate::erl_process::PTMR_NONE),
-            started_interval: AtomicU64::new(0),
+            common: arinsal_term::ptab::ErtsPTabElementCommon {
+                id: AtomicU64::new(arinsal_term::Term::NON_VALUE.tagged_word()),
+                refc: std::sync::atomic::AtomicUsize::new(0),
+                timer: AtomicU64::new(crate::erl_process::PTMR_NONE),
+                started_interval: AtomicU64::new(0),
+            },
             reg: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             release: crate::port::PortRelease::default(),
             links: PortLocked::new({
@@ -939,7 +940,7 @@ impl Port {
     /// Assign `prt->common.id` before publication in `erts_port`.
     // Port of erts/emulator/beam/io.c (insert_port_struct), OTP-29.1.1.
     pub(crate) fn init_id(&self, id: arinsal_term::Term) {
-        self.id.store(id.tagged_word(), Ordering::Relaxed);
+        self.common.id.store(id.tagged_word(), Ordering::Relaxed);
     }
 
     /// Account driver output to the connected process while holding the port lock:
@@ -1366,7 +1367,7 @@ impl Port {
 
     /// Port of io.c:3725 (terminate_port): cancel the timer before the driver's stop callback.
     pub fn stop(&self) {
-        if self.timer.load(Ordering::Relaxed) != crate::erl_process::PTMR_NONE {
+        if self.common.timer.load(Ordering::Relaxed) != crate::erl_process::PTMR_NONE {
             crate::erl_process::timer::erts_cancel_port_timer(self);
         }
         debug_assert!(self.live());

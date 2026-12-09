@@ -557,7 +557,9 @@ impl Dmc<'_> {
                 self.stack_used += 1;
                 stack.push(c);
             }
-            TermKind::Ref => self.emit_inline_object(MATCH_EQ_REF, c),
+            // `_TAG_HEADER_REF` is the internal ref header only: an external ref takes the
+            // `default:` arm (matchEqBin with a private copy).
+            TermKind::Ref if c.is_internal_ref() => self.emit_inline_object(MATCH_EQ_REF, c),
             TermKind::Number if is_float_term(c) => {
                 self.emit1(MATCH_EQ_FLOAT, super::float_bits(c)?);
             }

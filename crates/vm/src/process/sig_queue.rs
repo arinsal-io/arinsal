@@ -1141,18 +1141,17 @@ fn send_gen_exit_signal(
         crate::seq_trace::do_seq_trace_output(c_p.process(), pid, to, s_token, s_message);
     }
 
-    // erl_proc_sig_queue.c:1833: ensure we're ordered relative to the sender entity if one
-    // exists, and not `from` as it may be a name instead of a pid.
+    // erl_proc_sig_queue.c:1833-1840: ensure we're ordered relative to the sender process if
+    // one exists, and not `from` as it may be a name instead of a pid. A signal whose order
+    // key is not a pid or port (a monitored `{Name, Node}`) flushes the signal buffers.
     let sender_ref = sender.as_deref().map(|c_p| c_p.process());
-    let order_by = if let Some(c_p) = sender_ref {
-        c_p.pid().into()
-    } else if from_tag.is_port() {
-        from_tag
-    } else {
-        from
-    };
+    let order_by = sender_ref.map_or(from, |c_p| c_p.pid().into());
+    let force_flush = !matches!(
+        order_by.classify(),
+        arinsal_term::TermKind::Pid | arinsal_term::TermKind::Port
+    );
     let op = arinsal_term::message::sigtag::op(node.tag());
-    let _ = crate::proc_queue_signal(sender_ref, order_by, pid, node, false, op);
+    let _ = crate::proc_queue_signal(sender_ref, order_by, pid, node, force_flush, op);
 }
 
 /// Send an `ERTS_SIG_Q_OP_EXIT` signal from `from` to `to` (internal pid or alias ref).

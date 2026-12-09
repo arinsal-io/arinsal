@@ -138,7 +138,7 @@ pub(crate) fn system_info(p: &mut crate::CP<'_>, arg1: Term) -> Term {
             u64::from(arinsal_term::ptab::process_table_layout().max()),
         )
     } else if arg1 == am(atoms::PORT_COUNT) {
-        non_neg(p, crate::port::erts_port().live_count() as u64)
+        non_neg(p, crate::port::erts_port().erts_ptab_count() as u64)
     } else if arg1 == am(atoms::PORT_LIMIT) {
         integer(
             &mut hp(p),

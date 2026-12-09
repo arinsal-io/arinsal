@@ -299,6 +299,14 @@ impl ArgVal {
         }
     }
 
+    /// `ArgSmall::getSigned` of an operand known to be a small.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:380-390 (ArgSmall::getSigned),
+    // OTP-29.1.1.
+    pub const fn get_signed(self) -> i64 {
+        debug_assert!(self.is_small());
+        (self.val as i64) >> TAG_IMMED1_SIZE
+    }
+
     /// `ArgLabel::get`.
     pub const fn as_label(self) -> Option<u32> {
         match self.ty {

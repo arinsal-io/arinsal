@@ -21,8 +21,10 @@ enum Referrer {
     /// `{system, persistent_term}`, `{system, delayed_delete_timer}` and `{process, Name}` of a
     /// BIF timer set to a registered name.
     Tuple(Atom, Atom),
-    /// `{dist, Sysname}` in the node table, `{node, {Sysname, Creation}}` in the dist table.
-    Dist(Atom),
+    /// `{dist, Id}` in the node table, `{node, {Id, Creation}}` in the dist table, the last
+    /// case of `reference_table_term`: the sysname of a dist entry, or the immediate receiver
+    /// of a queued system message that is no pid or port (`logger`, `undefined` or `[]`).
+    Dist(Term),
     /// A table, by name when it is named, else by its tid.
     Ets(Result<Atom, crate::db::Tid>),
 }
@@ -38,6 +40,18 @@ impl Referrer {
             (Self::Ets(Ok(a)), Self::Ets(Ok(b))) => a == b,
             (Self::Ets(Err(a)), Self::Ets(Err(b))) => a.address() == b.address(),
             _ => false,
+        }
+    }
+
+    /// The referrer `reference_table_term` shows for the immediate id `to` of `insert_sys_msg`:
+    /// `{process, Pid}` (also for `error_logger`), `{port, Port}`, else its last case.
+    fn of_receiver(to: Term) -> Self {
+        if to.is_pid() || to == Term::atom(atoms::ERROR_LOGGER) {
+            Self::Process(to)
+        } else if to.is_port() {
+            Self::Port(to)
+        } else {
+            Self::Dist(to)
         }
     }
 
@@ -443,15 +457,15 @@ fn setup_reference_table() -> ReferenceTable {
     // Insert all processes, then the exiting ones that are only in run queues.
     crate::erl_process::erts_debug_process_foreach(|process| table.insert_process(process));
 
-    // erl_node_tables.c (insert_sys_msg): each queued system message's buffer, referred by
-    // its receiver. reference_table_term shows an atom receiver other than error_logger as
-    // `{dist, Atom}`.
-    crate::erl_trace::erts_debug_foreach_sys_msg_in_q(|_from, to, first| {
-        let id = match to.as_atom() {
-            Some(atom) if atom != atoms::ERROR_LOGGER => Referrer::Dist(atom),
-            _ => Referrer::Process(to),
-        };
-        table.insert_offheap(first, RefType::Heap, &id);
+    // insert_sys_msg: the messages the system message dispatcher has not delivered yet.
+    crate::erl_trace::erts_debug_foreach_sys_msg_in_q(|_from, to, _msg, bp| {
+        if let Some(bp) = bp {
+            table.insert_offheap(
+                bp.off_heap_first(),
+                RefType::Heap,
+                &Referrer::of_receiver(to),
+            );
+        }
     });
 
     // Insert all ports.
@@ -492,7 +506,7 @@ fn setup_reference_table() -> ReferenceTable {
     // the four lists.
     for list in lists {
         dist_table.walk(list, |dep| {
-            let id = Referrer::Dist(dep.sysname);
+            let id = Referrer::Dist(Term::atom(dep.sysname));
             if let Some(mld) = dep.rlock().mld.clone() {
                 mld.links_foreach(|link| table.insert_link_data(link, RefType::Link, &id));
                 mld.monitors_foreach(|monitor| {
@@ -573,7 +587,12 @@ fn setup_reference_table() -> ReferenceTable {
         .map(|node| (node.dist_entry, node.sysname, node.creation))
         .collect::<Vec<_>>();
     for (dist, sysname, creation) in nodes {
-        table.insert_dist_entry(dist, RefType::Node, &Referrer::Dist(sysname), creation);
+        table.insert_dist_entry(
+            dist,
+            RefType::Node,
+            &Referrer::Dist(Term::atom(sysname)),
+            creation,
+        );
     }
     table
 }
@@ -746,7 +765,7 @@ fn reference_table_term(p: &mut crate::CP<'_>, table: &ReferenceTable) -> Term {
                 Referrer::Process(id) => builder.tuple2(process, *id),
                 Referrer::Port(id) => builder.tuple2(port, *id),
                 Referrer::Tuple(a, b) => builder.tuple2(Term::atom(*a), Term::atom(*b)),
-                Referrer::Dist(name) => builder.tuple2(dist, Term::atom(*name)),
+                Referrer::Dist(id) => builder.tuple2(dist, *id),
                 Referrer::Ets(Ok(name)) => builder.tuple2(ets, Term::atom(*name)),
                 Referrer::Ets(Err(tid)) => {
                     let tid = tid.to_term(&mut hp);
@@ -780,9 +799,9 @@ fn reference_table_term(p: &mut crate::CP<'_>, table: &ReferenceTable) -> Term {
                 Referrer::Process(id) => builder.tuple2(process, *id),
                 Referrer::Port(id) => builder.tuple2(port, *id),
                 Referrer::Tuple(a, b) => builder.tuple2(Term::atom(*a), Term::atom(*b)),
-                Referrer::Dist(name) => {
+                Referrer::Dist(id) => {
                     let creation = builder.int_from_u64(u64::from(referrer.creation));
-                    let node_id = builder.tuple2(Term::atom(*name), creation);
+                    let node_id = builder.tuple2(*id, creation);
                     builder.tuple2(dist_node, node_id)
                 }
                 Referrer::Ets(Ok(name)) => builder.tuple2(ets, Term::atom(*name)),

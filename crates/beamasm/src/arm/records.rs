@@ -43,10 +43,15 @@ const fn logical_xreg(index: u8) -> Gpr {
 
 impl BeamModuleAssembler {
     /// Tests whether a boxed term has OTP's native record header.
-    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:29-45, OTP-29.1.1.
-    pub fn emit_is_any_native_record(&mut self, fail: u32, src: ArgVal) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:29-45 (emit_is_any_native_record),
+    // OTP-29.1.1.
+    pub fn emit_is_any_native_record(
+        &mut self,
+        fail: ArgVal,
+        src: ArgVal,
+    ) -> Result<(), ModuleError> {
         let source = self.source_reg(src)?;
-        let fail = self.label(fail);
+        let fail = self.label(fail.val as u32);
         self.code.emit(|e| {
             e.and_imm(TMP, source, 7)?;
             e.cmp_imm(TMP, TAG_BOXED, false)
@@ -62,10 +67,11 @@ impl BeamModuleAssembler {
     }
 
     /// Tests a native record's module and name atoms.
-    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:47-71, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:47-71 (emit_is_native_record),
+    // OTP-29.1.1.
     pub fn emit_is_native_record(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         src: ArgVal,
         module: ArgVal,
         name: ArgVal,
@@ -78,7 +84,7 @@ impl BeamModuleAssembler {
         let module = self.source_reg(module)?;
         self.code
             .emit(|e| e.cmp_reg(TMP2, module, arinsal_a64::enc::Shift::Lsl, 0))?;
-        let fail = self.label(fail);
+        let fail = self.label(fail.val as u32);
         self.code.b_cond(Cond::Ne, fail)?;
         let name = self.source_reg(name)?;
         self.code
@@ -88,14 +94,18 @@ impl BeamModuleAssembler {
     }
 
     /// Tests whether a record is accessible from an external or local operation.
-    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:73-115, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:73-115 (emit_is_record_accessible),
+    // OTP-29.1.1.
     pub fn emit_is_record_accessible(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         src: ArgVal,
-        external: bool,
-        current_module: ArgVal,
+        scope: ArgVal,
     ) -> Result<(), ModuleError> {
+        // `Scope.as<ArgAtom>().get() == am_external`.
+        let external = scope.val == arinsal_term::Term::atom(arinsal_term::atoms::EXTERNAL).word();
+        let current_module = ArgVal::immed(arinsal_term::Term::atom(self.module_atom()).word());
+        let fail = fail.val as u32;
         let source = self.source_reg(src)?;
         self.code.emit(|e| e.and_imm(TMP, source, !7))?;
         self.code.emit(|e| e.ldr_uoff(TMP, TMP, 8))?;
@@ -128,12 +138,13 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_get_record_field(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         src: ArgVal,
         id: ArgVal,
         name: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
         self.mov_arg(ARG2, src)?;
         self.mov_arg(ARG3, id)?;
         self.mov_arg(ARG4, name)?;
@@ -164,14 +175,17 @@ impl BeamModuleAssembler {
     }
 
     /// `i_create_local_native_record`.
-    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:145-180, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:145-180
+    // (emit_i_create_local_native_record), OTP-29.1.1.
     pub fn emit_i_create_local_native_record(
         &mut self,
-        definition: ArgVal,
+        def: ArgVal,
         dst: ArgVal,
-        live: u32,
+        live: ArgVal,
+        _size: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        let (definition, live) = (def, live.val as u32);
         self.emit_create(
             addr(crate::rt::erl_create_local_native_record as *const ()),
             definition,
@@ -182,14 +196,17 @@ impl BeamModuleAssembler {
     }
 
     /// `i_create_native_record`.
-    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:182-207, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:182-207 (emit_i_create_native_record),
+    // OTP-29.1.1.
     pub fn emit_i_create_native_record(
         &mut self,
         id: ArgVal,
         dst: ArgVal,
-        live: u32,
+        live: ArgVal,
+        _size: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        let live = live.val as u32;
         self.emit_create(
             addr(crate::rt::erl_create_native_record as *const ()),
             id,
@@ -200,13 +217,16 @@ impl BeamModuleAssembler {
     }
 
     /// `i_get_record_elements`: `args` are the loader-sorted `{Key, Dst}` pairs, flattened.
-    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:117-143, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:117-143 (emit_i_get_record_elements),
+    // OTP-29.1.1.
     pub fn emit_i_get_record_elements(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         src: ArgVal,
+        _size: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
         self.mov_arg(ARG3, src)?;
         self.code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
@@ -226,14 +246,17 @@ impl BeamModuleAssembler {
     }
 
     /// `i_update_native_record`.
-    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:209-239, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_records.cpp:209-239 (emit_i_update_native_record),
+    // OTP-29.1.1.
     pub fn emit_i_update_native_record(
         &mut self,
         src: ArgVal,
         dst: ArgVal,
-        live: u32,
+        live: ArgVal,
+        _size: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        let live = live.val as u32;
         self.mov_arg(ARG3, src)?;
         self.emit_vector_args(live, args)?;
         let update = Update::HEAP_ALLOC

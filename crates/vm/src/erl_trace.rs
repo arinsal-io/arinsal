@@ -281,11 +281,13 @@ pub(crate) fn erts_queue_error_logger_message(from: Term, (term, heap): SysMsg) 
     );
 }
 
-/// `func(from, to, bp->off_heap.first)` for every queued system message still carrying its
-/// message buffer; `to` is the receiver the dispatcher would pick now. The caller blocks thread
-/// progress.
+/// `func(from, to, msg, bp)` of each system message the dispatcher has not delivered yet: those
+/// still queued and those left of the batch it delivers. `to` is the receiver the dispatcher
+/// reads, `NIL` for a `SYS_MSG_TYPE_PROC_MSG`. The caller blocks thread progress.
 // Port of erts/emulator/beam/erl_trace.c:2866 (erts_debug_foreach_sys_msg_in_q), OTP-29.1.1.
-pub(crate) fn erts_debug_foreach_sys_msg_in_q(mut func: impl FnMut(Term, Term, usize)) {
+pub(crate) fn erts_debug_foreach_sys_msg_in_q(
+    mut func: impl FnMut(Term, Term, Term, Option<&arinsal_term::message::MessageHeap>),
+) {
     raw::erts_debug_foreach_sys_msg_in_q(&SYS_MESSAGE_QUEUE, |sm| {
         let to = match sm.ty {
             SysMsgType::Sysmon => sm
@@ -299,9 +301,8 @@ pub(crate) fn erts_debug_foreach_sys_msg_in_q(mut func: impl FnMut(Term, Term, u
             SysMsgType::Errlgr => erts_get_system_logger(),
             SysMsgType::ProcMsg => Term::NIL,
         };
-        // `is_value(sm->msg)`: the dispatcher moves the buffer out when it queues the message.
-        if let Some(heap) = &sm.heap {
-            func(sm.from, to, heap.off_heap_first());
+        if !sm.term.is_non_value() {
+            func(sm.from, to, sm.term, sm.heap.as_ref());
         }
     });
 }
@@ -353,13 +354,19 @@ extern "C" fn sys_msg_dispatcher_func(_unused: *mut std::ffi::c_void) -> *mut st
             erts_thr_progress_finalize_wait(tpd);
             erts_thr_progress_active(tpd, true);
         }
-        batch.for_each(|smqp| {
-            if crate::thr_progress::erts_thr_progress_update(tpd) {
-                crate::thr_progress::erts_thr_progress_leader_update(tpd);
-            }
-            dispatch(smqp);
-            drop(smqp.heap.take());
-        });
+        batch.for_each(
+            || {
+                if crate::thr_progress::erts_thr_progress_update(tpd) {
+                    crate::thr_progress::erts_thr_progress_leader_update(tpd);
+                }
+            },
+            |smqp| {
+                debug_assert!(!smqp.term.is_non_value());
+                dispatch(smqp);
+                drop(smqp.heap.take());
+                smqp.term = Term::NON_VALUE;
+            },
+        );
     }
 }
 

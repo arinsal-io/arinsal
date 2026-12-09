@@ -258,41 +258,6 @@ pub(crate) const ERL_SUB_BITS_SIZE: u64 = 5;
 /// `BUILD_SUB_BITSTRING_HEAP_NEED`: `MAX(ERL_SUB_BITS_SIZE, heap_bits_size(ERL_ONHEAP_BITS_LIMIT))`.
 pub(crate) const BUILD_SUB_BITSTRING_HEAP_NEED: u64 = 2 + 64 / 8;
 
-/// One command of a `bs_match` list, decoded from the loader operands.
-#[derive(Clone, Copy, Debug)]
-pub enum BsmCommand {
-    /// `{ensure_at_least, Size, Unit}`.
-    EnsureAtLeast { size: u64, unit: u64 },
-    /// `{ensure_exactly, Size}`.
-    EnsureExactly { size: u64 },
-    /// `{integer, Live, Flags, Size, Unit, Dst}`; `live` is `None` for `nil`.
-    Integer {
-        live: Option<u32>,
-        flags: u64,
-        size: u64,
-        unit: u64,
-        dst: ArgVal,
-    },
-    /// `{binary, Live, Flags, Size, Unit, Dst}`.
-    Binary {
-        live: Option<u32>,
-        flags: u64,
-        size: u64,
-        unit: u64,
-        dst: ArgVal,
-    },
-    /// `{get_tail, Live, Unit, Dst}`.
-    GetTail { live: Option<u32>, dst: ArgVal },
-    /// `{skip, Size}`.
-    Skip { size: u64 },
-    /// `{'=:=', Live, Size, Value}`.
-    Eq {
-        live: Option<u32>,
-        size: u64,
-        value: u64,
-    },
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
     EnsureAtLeast,
@@ -350,70 +315,6 @@ fn extracted_bitstring_size(bits: u64) -> u64 {
     }
 }
 
-/// The segments of the arm64 loader's decoded `bs_match` commands (`BsmCommand`); the
-/// x86-64 emitter reads the loader's `ArgVal` list with [`beam_jit_bsm_init`] as erts does.
-// Port of erts/emulator/beam/jit/beam_jit_bs.cpp:287-364 (beam_jit_bsm_init), OTP-29.1.1.
-#[cfg(target_arch = "aarch64")]
-pub(crate) fn bsm_init(commands: &[BsmCommand]) -> Vec<Segment> {
-    commands
-        .iter()
-        .map(|command| match *command {
-            BsmCommand::EnsureAtLeast { size, unit } => Segment {
-                size,
-                unit,
-                ..Segment::new(Action::EnsureAtLeast)
-            },
-            BsmCommand::EnsureExactly { size } => Segment {
-                size,
-                ..Segment::new(Action::EnsureExactly)
-            },
-            BsmCommand::Integer {
-                live,
-                flags,
-                size,
-                unit,
-                dst,
-            } => Segment {
-                live,
-                size: size * unit,
-                unit,
-                flags,
-                dst: Some(dst),
-                ..Segment::new(Action::GetInteger)
-            },
-            BsmCommand::Binary {
-                live,
-                flags,
-                size,
-                unit,
-                dst,
-            } => Segment {
-                live,
-                size: size * unit,
-                unit,
-                flags,
-                dst: Some(dst),
-                ..Segment::new(Action::GetBitstring)
-            },
-            BsmCommand::GetTail { live, dst } => Segment {
-                live,
-                dst: Some(dst),
-                ..Segment::new(Action::GetTail)
-            },
-            BsmCommand::Skip { size } => Segment {
-                size,
-                ..Segment::new(Action::Skip)
-            },
-            BsmCommand::Eq { live, size, value } => Segment {
-                live,
-                size,
-                unit: value,
-                ..Segment::new(Action::Eq)
-            },
-        })
-        .collect()
-}
-
 /// `BSF_LITTLE`, `BSF_SIGNED` (erl_bits.h).
 const BSF_LITTLE: u64 = 2;
 const BSF_SIGNED: u64 = 4;
@@ -457,7 +358,6 @@ pub(crate) fn beam_jit_bs_get_flags(
 }
 
 /// `seg.live = current[0]`: NIL or a word.
-#[cfg(target_arch = "x86_64")]
 fn bsm_live(val: ArgVal) -> Result<Option<u32>, &'static str> {
     if val.is_nil() {
         Ok(None)
@@ -471,7 +371,6 @@ fn bsm_live(val: ArgVal) -> Result<Option<u32>, &'static str> {
 /// `beam_jit_bsm_init(beam, List)`: the segments of an `i_bs_match` command list, as the
 /// loader hands it to the emitter (`{atom, operands...}` flattened).
 // Port of erts/emulator/beam/jit/beam_jit_bs.cpp:287-364 (beam_jit_bsm_init), OTP-29.1.1.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn beam_jit_bsm_init(
     list: &[ArgVal],
     beamfile_get_literal: impl Fn(i64) -> u64,

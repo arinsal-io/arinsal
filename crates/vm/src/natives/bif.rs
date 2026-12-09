@@ -33,7 +33,7 @@ pub(crate) use display::{display_1, display_string_2, term_to_string_2};
 pub(crate) use system_flag::{scheduler_wall_time_1, system_flag_2};
 pub(crate) use trap::{
     await_exit_trap_export, await_result_export, bif_return_trap_export, delay_trap_export,
-    erts_format_cpu_topology_trap, handle_signals_from_return, init_trap_exports,
+    erts_format_cpu_topology_trap, handle_signals_from_return, init_delay_trap, init_trap_exports,
 };
 
 /// Trap a successful spawn-family result to the preloaded `erlang:delay_trap/2` export.
@@ -1076,13 +1076,11 @@ pub(crate) fn erts_bif_prep_yield_return(p: &mut crate::CP<'_>, value: Term) -> 
 #[cold]
 #[inline(never)]
 fn send_await_result(p: &mut crate::CP<'_>, reference: Term, busy: Term, ok: Term) -> Term {
-    let entry = crate::export::active_export_entry((
-        atoms::ERTS_INTERNAL,
-        atoms::AWAIT_PORT_SEND_RESULT,
-        3,
-    ))
-    .expect("erts_internal:await_port_send_result/3 is preloaded");
-    erts_bif_prep_trap_ret(p, entry, &[reference, busy, ok])
+    erts_bif_prep_trap_ret(
+        p,
+        trap::await_port_send_result_trap(),
+        &[reference, busy, ok],
+    )
 }
 
 const SEND_NOCONNECT: isize = -1;

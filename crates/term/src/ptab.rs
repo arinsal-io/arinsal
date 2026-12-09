@@ -13,6 +13,21 @@ mod raw;
 use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+/// The head of `ErtsPTabElementCommon`: the words a table reads from any element, process or
+/// port, without knowing its kind. `u.alive.started_interval` is the first word of `u`.
+// Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsPTabElementCommon {
+    /// `common.id`: the tagged pid or port word.
+    pub id: AtomicU64,
+    /// `common.refc`.
+    pub refc: std::sync::atomic::AtomicUsize,
+    /// `common.timer`.
+    pub timer: AtomicU64,
+    /// `common.u.alive.started_interval`: the table interval at creation.
+    pub started_interval: AtomicU64,
+}
+
 /// Bits of identifier data in a local pid or port word.
 // Port of erts/emulator/beam/erl_ptab.h:171 (ERTS_PTAB_ID_DATA_SIZE), OTP-29.1.1.
 pub const PTAB_ID_DATA_SIZE: u32 = 60;

@@ -4,7 +4,6 @@
 // (ErtsPTabDeletedElement, save_deleted_element, cleanup_ptab_list_bif_data,
 // ptab_list_bif_engine INITIALIZING / INSPECTING_DELETED), OTP-29.1.1.
 
-use super::super::PtabListDeleted;
 use arinsal_alloc::ethread::{
     ErtsRwMtx, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType,
     EthrRwMutexWriteGuard,
@@ -12,30 +11,32 @@ use arinsal_alloc::ethread::{
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
 };
+use arinsal_term::Term;
 use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::AtomicU64;
 
 /// `struct ErtsPTabDeletedElement_`: a deleted table element (`ix >= 0`) or the marker of one
 /// list BIF invocation (`ix == -1`), allocated as `ERTS_ALC_T_PTAB_LIST_DEL`.
 #[repr(C)]
-struct ErtsPTabDeletedElement<T: Copy> {
-    next: *mut ErtsPTabDeletedElement<T>,
-    prev: *mut ErtsPTabDeletedElement<T>,
+struct ErtsPTabDeletedElement {
+    next: *mut ErtsPTabDeletedElement,
+    prev: *mut ErtsPTabDeletedElement,
     ix: i32,
-    u: ErtsPTabDeletedElementU<T>,
+    u: ErtsPTabDeletedElementU,
 }
 
 #[repr(C)]
-union ErtsPTabDeletedElementU<T: Copy> {
-    element: DeletedElementData<T>,
+union ErtsPTabDeletedElementU {
+    element: DeletedElementData,
     bif_invocation: BifInvocationData,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DeletedElementData<T: Copy> {
-    id: T,
+struct DeletedElementData {
+    id: Term,
     inserted: u64,
     deleted: u64,
 }
@@ -47,14 +48,14 @@ struct BifInvocationData {
 }
 
 /// `ptab->list.data.deleted`.
-struct ErtsPTabDeletedList<T: Copy> {
-    start: *mut ErtsPTabDeletedElement<T>,
-    end: *mut ErtsPTabDeletedElement<T>,
+struct ErtsPTabDeletedList {
+    start: *mut ErtsPTabDeletedElement,
+    end: *mut ErtsPTabDeletedElement,
 }
 
 /// `erts_alloc(ERTS_ALC_T_PTAB_LIST_DEL, sizeof(ErtsPTabDeletedElement))`.
-fn alloc_deleted_element<T: Copy>() -> *mut ErtsPTabDeletedElement<T> {
-    let size = size_of::<ErtsPTabDeletedElement<T>>();
+fn alloc_deleted_element() -> *mut ErtsPTabDeletedElement {
+    let size = size_of::<ErtsPTabDeletedElement>();
     erts_alloc_fnf(ErtsAlcType::PTAB_LIST_DEL, size)
         .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PTAB_LIST_DEL, size))
         .as_ptr()
@@ -65,51 +66,68 @@ fn alloc_deleted_element<T: Copy>() -> *mut ErtsPTabDeletedElement<T> {
 ///
 /// # Safety
 /// `ptdep` came from [`alloc_deleted_element`] and is linked from nowhere.
-unsafe fn free_deleted_element<T: Copy>(ptdep: *mut ErtsPTabDeletedElement<T>) {
+unsafe fn free_deleted_element(ptdep: *mut ErtsPTabDeletedElement) {
     erts_free(
         ErtsAlcType::PTAB_LIST_DEL,
         NonNull::new(ptdep.cast()).expect("deleted element is non-null"),
     );
 }
 
+/// A table element deleted while a list BIF invocation is in progress: the fields
+/// `save_deleted_element` copies into its `ErtsPTabDeletedElement`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PtabListDeleted {
+    /// Table index the element occupied.
+    pub(crate) index: u32,
+    /// Its identifier (`common.id`).
+    pub(crate) id: Term,
+    /// Table interval when this incarnation was inserted (`common.started_interval`).
+    pub(crate) started_interval: u64,
+    /// Table interval when it was deleted.
+    pub(crate) deleted_interval: u64,
+}
+
 /// `ptab->list.data.rwmtx` and `ptab->list.data.deleted`: erts guards the deleted list with
 /// this rwmtx alone (write lock to change it, any lock to test `deleted.end != NULL`).
-pub(crate) struct PtabListData<T: Copy> {
+pub(crate) struct PtabListData {
     rwmtx: ErtsRwMtx,
-    deleted: UnsafeCell<ErtsPTabDeletedList<T>>,
+    /// `ptab->list.data.interval`: read into each new element's `started_interval`, stepped by
+    /// a list BIF invocation and by each chunk it inspects.
+    interval: AtomicU64,
+    deleted: UnsafeCell<ErtsPTabDeletedList>,
 }
 
 // SAFETY: `deleted` and the nodes it links are reached only under `rwmtx`: shared for the
 // `deleted.end` test, exclusive for every change.
-unsafe impl<T: Copy + Send> Sync for PtabListData<T> {}
+unsafe impl Sync for PtabListData {}
 // SAFETY: as above; the nodes are erts_alloc blocks owned by the list, not by a thread.
-unsafe impl<T: Copy + Send> Send for PtabListData<T> {}
+unsafe impl Send for PtabListData {}
 
 /// `ptlbdp->bif_invocation`: this invocation's marker node in the deleted list. Only
 /// [`PtabListData::inspect_deleted`] (done) and [`PtabListData::cleanup_bif_invocation`]
 /// release it.
-pub(crate) struct PtabBifInvocation<T: Copy>(NonNull<ErtsPTabDeletedElement<T>>);
+pub(crate) struct PtabBifInvocation(NonNull<ErtsPTabDeletedElement>);
 
 // SAFETY: the node is linked into the table's deleted list and touched only under its rwmtx.
-unsafe impl<T: Copy + Send> Send for PtabBifInvocation<T> {}
+unsafe impl Send for PtabBifInvocation {}
 // SAFETY: as for `Send`; the handle has no `&self` access to the node.
-unsafe impl<T: Copy + Send> Sync for PtabBifInvocation<T> {}
+unsafe impl Sync for PtabBifInvocation {}
 
 /// `erts_rwmtx_rlock(&ptab->list.data.rwmtx)` held; dropping it is `erts_rwmtx_runlock`.
 #[must_use]
-pub(crate) struct PtabListRead<'a, T: Copy> {
-    deleted: &'a UnsafeCell<ErtsPTabDeletedList<T>>,
+pub(crate) struct PtabListRead<'a> {
+    deleted: &'a UnsafeCell<ErtsPTabDeletedList>,
     _guard: EthrRwMutexReadGuard<'a>,
 }
 
 /// `erts_rwmtx_rwlock(&ptab->list.data.rwmtx)` held; dropping it is `erts_rwmtx_rwunlock`.
 #[must_use]
-pub(crate) struct PtabListWrite<'a, T: Copy> {
-    deleted: &'a UnsafeCell<ErtsPTabDeletedList<T>>,
+pub(crate) struct PtabListWrite<'a> {
+    deleted: &'a UnsafeCell<ErtsPTabDeletedList>,
     _guard: EthrRwMutexWriteGuard<'a>,
 }
 
-impl<T: Copy> PtabListData<T> {
+impl PtabListData {
     /// `erts_rwmtx_init_opt` with `ERTS_RWMTX_TYPE_EXTREMELY_FREQUENT_READ` and
     /// `ERTS_RWMTX_LONG_LIVED`, and an empty deleted list.
     // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
@@ -120,11 +138,17 @@ impl<T: Copy> PtabListData<T> {
                 lived: EthrRwMutexLived::Long,
                 ..Default::default()
             }),
+            interval: AtomicU64::new(0),
             deleted: UnsafeCell::new(ErtsPTabDeletedList {
                 start: ptr::null_mut(),
                 end: ptr::null_mut(),
             }),
         }
+    }
+
+    /// `&ptab->list.data.interval`.
+    pub(crate) fn interval(&self) -> &AtomicU64 {
+        &self.interval
     }
 
     fn rwmtx(&self) -> Pin<&ErtsRwMtx> {
@@ -134,7 +158,7 @@ impl<T: Copy> PtabListData<T> {
     }
 
     /// `erts_rwmtx_rlock(&ptab->list.data.rwmtx)`.
-    pub(crate) fn read(&self) -> PtabListRead<'_, T> {
+    pub(crate) fn read(&self) -> PtabListRead<'_> {
         PtabListRead {
             _guard: self.rwmtx().read(),
             deleted: &self.deleted,
@@ -142,7 +166,7 @@ impl<T: Copy> PtabListData<T> {
     }
 
     /// `erts_rwmtx_rwlock(&ptab->list.data.rwmtx)`.
-    pub(crate) fn write(&self) -> PtabListWrite<'_, T> {
+    pub(crate) fn write(&self) -> PtabListWrite<'_> {
         PtabListWrite {
             _guard: self.rwmtx().write(),
             deleted: &self.deleted,
@@ -158,11 +182,11 @@ impl<T: Copy> PtabListData<T> {
     // INSPECTING_DELETED), OTP-29.1.1.
     pub(crate) fn inspect_deleted(
         &self,
-        invocation: &mut Option<PtabBifInvocation<T>>,
+        invocation: &mut Option<PtabBifInvocation>,
         chunk: &[u64],
         chunk_size: u32,
         max_reds: u32,
-        mut append_id: impl FnMut(T),
+        mut append_id: impl FnMut(Term),
     ) -> u32 {
         const INSPECT_DELETED_PER_RED: u32 = 10;
         const TAB_FREE_DELETED_REDS: u32 = 1;
@@ -173,7 +197,7 @@ impl<T: Copy> PtabListData<T> {
             .as_ptr();
         let mut reds = 0_u32;
         let mut free_deleted = false;
-        let mut free_list: *mut ErtsPTabDeletedElement<T> = ptr::null_mut();
+        let mut free_list: *mut ErtsPTabDeletedElement = ptr::null_mut();
         let guard = self.write();
         // SAFETY: `guard` holds the rwmtx exclusively; every node linked from the list, and
         // this invocation's marker, is a live PTAB_LIST_DEL block that only this section
@@ -273,7 +297,7 @@ impl<T: Copy> PtabListData<T> {
 
     /// `cleanup_ptab_list_bif_data` for an invocation that still owns its marker.
     // Port of erts/emulator/beam/erl_ptab.c:821-871 (cleanup_ptab_list_bif_data), OTP-29.1.1.
-    pub(crate) fn cleanup_bif_invocation(&self, invocation: PtabBifInvocation<T>) {
+    pub(crate) fn cleanup_bif_invocation(&self, invocation: PtabBifInvocation) {
         let guard = self.write();
         // SAFETY: `guard` holds the rwmtx exclusively; `invocation` is linked into the list and
         // every node reached from it is a live PTAB_LIST_DEL block.
@@ -311,7 +335,7 @@ impl<T: Copy> PtabListData<T> {
     }
 }
 
-impl<T: Copy> PtabListRead<'_, T> {
+impl PtabListRead<'_> {
     /// `ptab->list.data.deleted.end != NULL`: a list BIF invocation is in progress.
     pub(crate) fn has_deleted_end(&self) -> bool {
         // SAFETY: `_guard` holds the rwmtx shared; no writer runs.
@@ -319,7 +343,7 @@ impl<T: Copy> PtabListRead<'_, T> {
     }
 }
 
-impl<T: Copy> PtabListWrite<'_, T> {
+impl PtabListWrite<'_> {
     /// `ptab->list.data.deleted.end != NULL`.
     pub(crate) fn has_deleted_end(&self) -> bool {
         // SAFETY: `_guard` holds the rwmtx exclusively.
@@ -329,8 +353,8 @@ impl<T: Copy> PtabListWrite<'_, T> {
     /// Appends this invocation's marker, `ix = -1` at `interval`, to the deleted list.
     // Port of erts/emulator/beam/erl_ptab.c:923-950 (ptab_list_bif_engine, INITIALIZING),
     // OTP-29.1.1.
-    pub(crate) fn insert_bif_invocation(&mut self, interval: u64) -> PtabBifInvocation<T> {
-        let ptdep = alloc_deleted_element::<T>();
+    pub(crate) fn insert_bif_invocation(&mut self, interval: u64) -> PtabBifInvocation {
+        let ptdep = alloc_deleted_element();
         // SAFETY: `_guard` holds the rwmtx exclusively; `ptdep` is a fresh block of the node's
         // size, written in full before it is linked.
         unsafe {
@@ -355,8 +379,8 @@ impl<T: Copy> PtabListWrite<'_, T> {
 
     /// Appends a deleted element; the list is non-empty (`deleted.end` was tested).
     // Port of erts/emulator/beam/erl_ptab.c:644 (save_deleted_element), OTP-29.1.1.
-    pub(crate) fn save_deleted_element(&mut self, deleted: PtabListDeleted<T>) {
-        let ptdep = alloc_deleted_element::<T>();
+    pub(crate) fn save_deleted_element(&mut self, deleted: PtabListDeleted) {
+        let ptdep = alloc_deleted_element();
         // SAFETY: `_guard` holds the rwmtx exclusively; `ptdep` is a fresh block of the node's
         // size, written in full before it is linked after the non-null `end`.
         unsafe {

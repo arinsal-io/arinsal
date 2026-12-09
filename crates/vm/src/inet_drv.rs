@@ -827,7 +827,9 @@ fn tcp_send_or_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> i32
             tcp_desc_close(handle, inner);
         }
     } else {
-        // tcp_close_check: a connected socket has no accept to fail.
+        // Fails the queued operations (a blocked receiver gets {error, closed}) and cancels
+        // the multi timers, before the busy sender is answered.
+        tcp_close_check(handle, inner);
         if inner.inet.caller.is_none() {
             // No blocking send op to reply to right now: the next send returns
             // {error, closed} rather than {error, enotconn}.

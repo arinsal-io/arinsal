@@ -89,7 +89,7 @@ macro_rules! global_labels {
         }
 
         /// Every [`GlobalLabels`] in declaration order.
-        const GLOBAL_LABELS: &[GlobalLabels] = &[$(GlobalLabels::$name,)*];
+        pub(crate) const GLOBAL_LABELS: &[GlobalLabels] = &[$(GlobalLabels::$name,)*];
     };
 }
 
@@ -100,6 +100,7 @@ global_labels! {
     ConstructUtf8Shared = "construct_utf8_shared",
     GetSint64Shared = "get_sint64_shared",
     StoreUnaligned = "store_unaligned",
+    BsGetTailShared = "bs_get_tail_shared",
     DoSchedule = "do_schedule",
     DispatchReturn = "dispatch_return",
     ITestYieldShared = "i_test_yield_shared",
@@ -157,7 +158,9 @@ global_labels! {
     BifIsNeExactShared = "bif_is_ne_exact_shared",
     IsEqExactListShared = "is_eq_exact_list_shared",
     ArithCompareShared = "arith_compare_shared",
+    BifElementBodyShared = "bif_element_body_shared",
     BifElementGuardShared = "bif_element_guard_shared",
+    HandleElementErrorShared = "handle_element_error_shared",
     BifExportTrap = "bif_export_trap",
     NewMapShared = "new_map_shared",
     IGetMapElementShared = "i_get_map_element_shared",
@@ -175,7 +178,7 @@ global_labels! {
     // global code here as `beam_run_process` is.
 }
 
-/// The arithmetic fragments, in the order [`crate::raise_frag::ArithFragments`] lists them.
+/// The arithmetic fragments of instr_arith.cpp, in emission order.
 pub(crate) const ARITH_LABELS: [GlobalLabels; 17] = [
     GlobalLabels::PlusBodyShared,
     GlobalLabels::MinusBodyShared,
@@ -195,70 +198,6 @@ pub(crate) const ARITH_LABELS: [GlobalLabels; 17] = [
     GlobalLabels::BnotBodyShared,
     GlobalLabels::BnotGuardShared,
 ];
-
-/// `ga->get_*()` entries every module calls: `dispatch_return`, `i_test_yield_shared`,
-/// `context_switch_simplified`, `do_schedule`, `garbage_collect`, `bs_init_bits_shared`
-/// and the exception fragments (`raise_shared`, `raise_exception`,
-/// `raise_exception_null_exp`, `raise_exception_shared`, `i_func_info_shared`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct YieldEntries {
-    /// `dispatch_return`.
-    pub dispatch_return: usize,
-    /// `i_test_yield_shared`.
-    pub i_test_yield_shared: usize,
-    /// `context_switch_simplified`.
-    pub context_switch: usize,
-    /// `garbage_collect`.
-    pub garbage_collect: usize,
-    /// `do_schedule`, used when a runtime helper exits the current process.
-    pub do_schedule: usize,
-    /// `bs_init_bits_shared`, including the exiting-state handoff.
-    pub bs_init_bits_shared: usize,
-    /// `bs_create_bin_error_shared`.
-    pub bs_create_bin_error_shared: usize,
-    /// `construct_utf8_shared`.
-    pub construct_utf8_shared: usize,
-    /// `get_sint64_shared`.
-    pub get_sint64_shared: usize,
-    /// `store_unaligned`.
-    pub store_unaligned: usize,
-    /// `raise_shared`: value in ARG1, stacktrace in ARG2.
-    pub raise_shared: usize,
-    /// `raise_exception`: x30 is the error address, ARG4 the BIF MFA.
-    pub raise_exception: usize,
-    /// `raise_exception_null_exp`: x30 is the error address.
-    pub raise_exception_null_exp: usize,
-    /// `raise_exception_shared`: ARG2 is the error address, ARG4 the BIF MFA.
-    pub raise_exception_shared: usize,
-    /// `i_func_info_shared`: x30 points four bytes into `ErtsCodeInfo`.
-    pub i_func_info_shared: usize,
-    /// `i_loop_rec_shared`: x0 the restart address, x1 the wait label.
-    pub i_loop_rec_shared: usize,
-    /// `wait_unlocked_shared`: x0 the resume address.
-    pub wait_unlocked_shared: usize,
-    /// `wait_locked_shared`: x0 the resume address.
-    pub wait_locked_shared: usize,
-    /// `new_map_shared`.
-    pub new_map_shared: usize,
-    /// `update_map_single_exact_body_shared`.
-    pub update_map_single_exact_body_shared: usize,
-    /// `update_map_single_assoc_shared`.
-    pub update_map_single_assoc_shared: usize,
-    /// `update_map_assoc_shared`.
-    pub update_map_assoc_shared: usize,
-    /// `update_map_exact_guard_shared`.
-    pub update_map_exact_guard_shared: usize,
-    /// `update_map_exact_body_shared`.
-    pub update_map_exact_body_shared: usize,
-    /// `i_get_map_element_shared`.
-    pub i_get_map_element_shared: usize,
-    /// `i_get_map_element_hash_shared`.
-    pub i_get_map_element_hash_shared: usize,
-    /// `apply_fun_shared`: unpacks the `apply/2` argument list.
-    pub apply_fun_shared: usize,
-    /// `handle_call_fun_error`: raises `badfun` / `badarity` for a failed `call_fun` test.
-    pub handle_call_fun_error: usize,
-}
 
 /// erts `class BeamGlobalAssembler`: the one assembler of every global fragment.
 // Port of erts/emulator/beam/jit/arm/beam_asm_global.hpp.pl (class BeamGlobalAssembler),
@@ -299,6 +238,7 @@ impl BeamGlobalAssembler {
         ga.emit_construct_utf8_shared()?;
         ga.emit_get_sint64_shared()?;
         ga.emit_store_unaligned()?;
+        ga.emit_bs_get_tail_shared()?;
         ga.emit_dispatch_return()?;
         ga.emit_i_test_yield_shared()?;
         ga.emit_raise_fragments()?;
@@ -433,41 +373,6 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_main.cpp:395 (beam_exit), OTP-29.1.1.
     pub fn get_process_exit(&self) -> usize {
         self.get(GlobalLabels::ProcessExit)
-    }
-
-    /// The entries a module assembler calls (`BeamModuleAssembler::set_yield_fragments`).
-    pub fn yield_entries(&self) -> YieldEntries {
-        YieldEntries {
-            dispatch_return: self.get(GlobalLabels::DispatchReturn),
-            i_test_yield_shared: self.get(GlobalLabels::ITestYieldShared),
-            context_switch: self.get(GlobalLabels::ContextSwitchSimplified),
-            garbage_collect: self.get(GlobalLabels::GarbageCollect),
-            do_schedule: self.get(GlobalLabels::DoSchedule),
-            bs_init_bits_shared: self.get(GlobalLabels::BsInitBitsShared),
-            bs_create_bin_error_shared: self.get(GlobalLabels::BsCreateBinErrorShared),
-            construct_utf8_shared: self.get(GlobalLabels::ConstructUtf8Shared),
-            get_sint64_shared: self.get(GlobalLabels::GetSint64Shared),
-            store_unaligned: self.get(GlobalLabels::StoreUnaligned),
-            raise_shared: self.get(GlobalLabels::Raise),
-            raise_exception: self.get(GlobalLabels::RaiseException),
-            raise_exception_null_exp: self.get(GlobalLabels::RaiseExceptionNullExp),
-            raise_exception_shared: self.get(GlobalLabels::RaiseExceptionShared),
-            i_func_info_shared: self.get(GlobalLabels::FuncInfoShared),
-            i_loop_rec_shared: self.get(GlobalLabels::ILoopRecShared),
-            wait_unlocked_shared: self.get(GlobalLabels::WaitUnlockedShared),
-            wait_locked_shared: self.get(GlobalLabels::WaitLockedShared),
-            new_map_shared: self.get(GlobalLabels::NewMapShared),
-            update_map_single_exact_body_shared: self
-                .get(GlobalLabels::UpdateMapSingleExactBodyShared),
-            update_map_single_assoc_shared: self.get(GlobalLabels::UpdateMapSingleAssocShared),
-            update_map_assoc_shared: self.get(GlobalLabels::UpdateMapAssocShared),
-            update_map_exact_guard_shared: self.get(GlobalLabels::UpdateMapExactGuardShared),
-            update_map_exact_body_shared: self.get(GlobalLabels::UpdateMapExactBodyShared),
-            i_get_map_element_shared: self.get(GlobalLabels::IGetMapElementShared),
-            i_get_map_element_hash_shared: self.get(GlobalLabels::IGetMapElementHashShared),
-            apply_fun_shared: self.apply_fun_shared(),
-            handle_call_fun_error: self.get(GlobalLabels::HandleCallFunError),
-        }
     }
 
     /// `get_do_schedule()`: `c_p->i` is where the process continues; no X register is live.
@@ -877,6 +782,46 @@ impl BeamGlobalAssembler {
 }
 
 impl BeamGlobalAssembler {
+    /// `bs_get_tail_shared`: ARG1 is the match context; returns the rest of its bits as a
+    /// sub-bitstring in ARG1, built on the heap the caller's GC test reserved.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:407-437 (emit_bs_get_tail_shared),
+    // OTP-29.1.1.
+    fn emit_bs_get_tail_shared(&mut self) -> Result<(), ExecError> {
+        const ERL_SUB_BITS_BASE_FLAGS: u32 = 8;
+        const ERL_SUB_BITS_START: i16 = 16;
+        const ERL_SUB_BITS_ORIG: u32 = 32;
+        const ERL_SUB_BITS_FLAG_MASK: u64 = 3;
+        const TAG_PTR_MASK: u64 = 3;
+        let tmp1 = Gpr::x(8);
+        let (arg4, arg5, arg6) = (Gpr::x(3), Gpr::x(4), Gpr::x(5));
+        self.bind(GlobalLabels::BsGetTailShared)?;
+        self.code
+            .emit(|e| {
+                e.and_imm(tmp1, ARG1, !7)?;
+                e.ldr_uoff(arg4, tmp1, ERL_SUB_BITS_BASE_FLAGS)?;
+                e.ldr_uoff(ARG2, tmp1, ERL_SUB_BITS_ORIG)?;
+                e.and_imm(arg4, arg4, !ERL_SUB_BITS_FLAG_MASK)?;
+                e.and_imm(ARG3, ARG2, !TAG_PTR_MASK)?;
+                e.and_imm(ARG2, ARG2, TAG_PTR_MASK)?;
+                // Extracted size = sb->end - sb->start.
+                e.ldp(arg5, tmp1, tmp1, ERL_SUB_BITS_START)?;
+                e.sub_reg(arg6, tmp1, arg5, Shift::Lsl, 0)?;
+                e.add_imm(ARG1, C_P, crate::common::process::HTOP as u16, false)
+            })
+            .map_err(fail)?;
+        crate::raise_frag::enter_runtime_frame(&mut self.code).map_err(fail)?;
+        // `emit_enter_runtime<eHeapOnlyAlloc>()`: erts' default `live` is
+        // `num_register_backed_xregs`, so X4/X5 (caller-saved x15/x16) survive the C call.
+        let live = super::beam_asm::NUM_REGISTER_BACKED_XREGS as usize;
+        emit_enter_runtime(&mut self.code, live, Update::HEAP).map_err(fail)?;
+        self.code
+            .emit(|e| runtime_call(e, addr(crate::raw::erts_build_sub_bitstring as *const ())))
+            .map_err(fail)?;
+        emit_leave_runtime(&mut self.code, live, Update::HEAP).map_err(fail)?;
+        crate::raise_frag::leave_runtime_frame(&mut self.code).map_err(fail)?;
+        self.code.emit(|e| e.ret(Gpr::x(30))).map_err(fail)
+    }
+
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1362-1401, OTP-29.1.1.
     // TMP1 addresses the current byte, ARG3 holds its occupied bit count, ARG4
     // holds the field width, and ARG8 holds the bytes in little-endian order.

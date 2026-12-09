@@ -4,27 +4,18 @@
 //! (jit/asm_load.c), which emits it into `stp->ba`.
 
 use crate::beam_asm::CompileError;
-#[cfg(target_arch = "aarch64")]
-use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
-use arinsal_beamops::{LoadCode, LoadCodeError, LoaderState, TeResult};
+use arinsal_beamops::{LoadCode, LoaderState, TeResult};
 
 /// `load_code(stp)`: the code of the module of `stp` (read from `input` by `beamfile_read`,
 /// prepared by `beam_load_prepare_emit`) emitted into `stp->ba`, one specific instruction at a
 /// time as the transformation engine produces them.
 // Port of erts/emulator/beam/beam_load.c:417-680 (load_code), OTP-29.1.1.
-pub fn load_code(
-    stp: &mut LoaderState,
-    input: &[u8],
-    #[cfg(target_arch = "aarch64")] ga: &BeamGlobalAssembler,
-) -> Result<(), CompileError> {
+pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), CompileError> {
     let module = stp.module_atom();
-    #[cfg(target_arch = "aarch64")]
-    let strings = stp.strings(input);
     let mut lc = LoadCode::new(stp, input);
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<(), CompileError> {
         'get_next_instr: loop {
-            lc.get_next_instr(stp)
-                .map_err(|LoadCodeError(error)| error)?;
+            lc.get_next_instr(stp)?;
             'do_transform: loop {
                 if stp.genop_transform() {
                     if stp.genop_is_last() {
@@ -46,16 +37,14 @@ pub fn load_code(
                 }
 
                 // From the collected generic instruction, find the specific instruction.
-                stp.select_specific()
-                    .map_err(|LoadCodeError(error)| error)?;
+                stp.select_specific()?;
 
-                beam_load_emit_genop(
-                    stp,
-                    #[cfg(target_arch = "aarch64")]
-                    ga,
-                    #[cfg(target_arch = "aarch64")]
-                    strings,
-                )?;
+                beam_load_emit_genop(stp).map_err(|error| {
+                    let name = arinsal_term::global_atoms()
+                        .text(module)
+                        .unwrap_or_default();
+                    CompileError::Assemble(format!("{name}: {error}"))
+                })?;
 
                 if stp.specific_op != -1 {
                     // Delete the generic instruction just loaded.
@@ -70,31 +59,22 @@ pub fn load_code(
         }
     })();
     stp.beamopallocator_dtor();
-    result.map_err(|error| {
-        let name = arinsal_term::global_atoms()
-            .text(module)
-            .unwrap_or_default();
-        CompileError::Assemble(format!("{name}: {error}"))
-    })
+    result
 }
 
 /// `beam_load_emit_op(stp, tmp_op)` with `tmp_op = stp->genop`, the instruction `load_code`
 /// selected `stp->specific_op` for: its operands are massaged in place and emitted into
-/// `stp->ba`. On arm, `ga` is the global assembler and `strings` is `stp->beam.strings` in the bytes the module was read from.
+/// `stp->ba`.
 // Port of erts/emulator/beam/beam_load.c:648-650 (load_code) and jit/asm_load.c:357-772
 // (beam_load_emit_op), OTP-29.1.1.
 #[inline]
-pub fn beam_load_emit_genop(
-    stp: &mut LoaderState,
-    #[cfg(target_arch = "aarch64")] ga: &BeamGlobalAssembler,
-    #[cfg(target_arch = "aarch64")] strings: &[u8],
-) -> Result<(), String> {
+pub fn beam_load_emit_genop(stp: &mut LoaderState) -> Result<(), String> {
     #[cfg(target_arch = "x86_64")]
     return crate::raw::with_genop(stp, |op, operands, stp| {
         crate::x86::beam_load_emit_op(stp, op, operands)
     });
     #[cfg(target_arch = "aarch64")]
     return crate::raw::with_genop(stp, |op, operands, stp| {
-        crate::arm::beam_load_emit_op(stp, op, operands, ga, strings)
+        crate::arm::beam_load_emit_op(stp, op, operands)
     });
 }

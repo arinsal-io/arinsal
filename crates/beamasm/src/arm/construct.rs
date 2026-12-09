@@ -29,7 +29,6 @@ const SCRATCH: [Gpr; 6] = [
     Gpr::x(12),
     Gpr::x(13),
 ];
-const NIL: u64 = 0x3b;
 const TAG_BOXED: u64 = 2;
 const RESERVED_WORDS: u32 = arinsal_term::S_RESERVED as u32;
 // Port of erts/emulator/beam/jit/arm/instr_common.cpp:137-149 and erl_vm.h:120, OTP-29.1.1.
@@ -65,8 +64,9 @@ impl BeamModuleAssembler {
         head: ArgVal,
         tail: ArgVal,
         dst: ArgVal,
-        words: u32,
+        deallocate: ArgVal,
     ) -> Result<(), ModuleError> {
+        let words = deallocate.val as u32;
         let mut dealloc = i64::from(words) * 8;
         let dst = self.pair_destination(dst, SCRATCH[2])?;
         let fits = dealloc > 0 && dealloc < 256;
@@ -143,8 +143,14 @@ impl BeamModuleAssembler {
     }
 
     /// Builds a tuple whose elements are supplied in source order.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:794-872, OTP-29.1.1
-    pub fn emit_put_tuple2(&mut self, dst: ArgVal, elements: &[ArgVal]) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:794-872 (emit_put_tuple2),
+    // OTP-29.1.1. `Arity` is `make_arityval(elements.len())`.
+    pub fn emit_put_tuple2(
+        &mut self,
+        dst: ArgVal,
+        _arity: ArgVal,
+        elements: &[ArgVal],
+    ) -> Result<(), ModuleError> {
         let arity = u64::try_from(elements.len())
             .map_err(|_| ModuleError::InvalidOperand("tuple arity overflow"))?;
         // The header word, then the elements: `data` of the C version without the copy.
@@ -261,8 +267,9 @@ impl BeamModuleAssembler {
     }
 
     /// Loads an untagged tuple data pointer into ARG1 without clobbering `src`.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:351-355, OTP-29.1.1
-    pub fn emit_load_tuple_ptr(&mut self, src: ArgVal, _dst: ArgVal) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:351-355 (emit_load_tuple_ptr),
+    // OTP-29.1.1.
+    pub fn emit_load_tuple_ptr(&mut self, src: ArgVal) -> Result<(), ModuleError> {
         let tuple = self.load_source_any(src, SCRATCH[0], &[])?;
         // OTP stores the untagged pointer in ARG1 (x0) and keeps the tagged term
         // in the source register. Overwriting X with an untagged pointer corrupts
@@ -291,12 +298,12 @@ impl BeamModuleAssembler {
     pub fn emit_get_tuple_element_swap(
         &mut self,
         _src: ArgVal,
-        element: u32,
+        element: ArgVal,
         dst: ArgVal,
         other_dst: ArgVal,
     ) -> Result<(), ModuleError> {
         self.move_(other_dst, dst)?;
-        self.emit_tuple_element_load(Gpr::x(0), element, other_dst)
+        self.emit_tuple_element_load(Gpr::x(0), element.val as u32, other_dst)
     }
 
     /// Loads two consecutive tuple words from the untagged tuple pointer in ARG1 with one `ldp`.
@@ -305,13 +312,13 @@ impl BeamModuleAssembler {
     pub fn emit_get_two_tuple_elements(
         &mut self,
         _src: ArgVal,
-        element: u32,
+        element: ArgVal,
         dst1: ArgVal,
         dst2: ArgVal,
     ) -> Result<(), ModuleError> {
         let first = self.pair_destination(dst1, Gpr::x(9))?;
         let second = self.pair_destination(dst2, Gpr::x(10))?;
-        self.safe_ldp(first.reg, second.reg, Gpr::x(0), element)?;
+        self.safe_ldp(first.reg, second.reg, Gpr::x(0), element.val as u32)?;
         self.flush_vars(first, second)
     }
 
@@ -362,13 +369,15 @@ impl BeamModuleAssembler {
     }
 
     /// Replaces a tuple word at its byte offset for legacy OTP bytecode.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1105-1119, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1105-1119 (emit_set_tuple_element),
+    // OTP-29.1.1.
     pub fn emit_set_tuple_element(
         &mut self,
         element: ArgVal,
         tuple: ArgVal,
-        offset: u32,
+        offset: ArgVal,
     ) -> Result<(), ModuleError> {
+        let offset = offset.val as u32;
         let tuple_reg = self.source_reg(tuple)?;
         self.code.emit(|e| e.and_imm(SCRATCH[0], tuple_reg, !7))?;
         let value = self.source_reg_into(element, Gpr::x(17))?;
@@ -434,33 +443,20 @@ impl BeamModuleAssembler {
     /// Copies a tuple and applies one-based field updates inline. With the `reuse` hint and a
     /// single update that stores the value already in the field, the source tuple is the result
     /// and nothing is allocated.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_update_record), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:893-998 (emit_update_record),
+    // OTP-29.1.1.
     pub fn emit_update_record(
         &mut self,
-        reuse: bool,
+        hint: ArgVal,
+        tuple_size: ArgVal,
         src: ArgVal,
         dst: ArgVal,
-        arity: u32,
-        updates: &[(u32, ArgVal)],
+        _update_count: ArgVal,
+        updates: &[ArgVal],
     ) -> Result<(), ModuleError> {
-        let size_on_heap = arity
-            .checked_add(1)
-            .ok_or(ModuleError::InvalidOperand("tuple allocation overflow"))?
-            as usize;
-        if size_on_heap <= 2 {
-            return Err(ModuleError::InvalidOperand(
-                "tuple update requires arity above one",
-            ));
-        }
-        let mut previous = 0;
-        for (index, _) in updates {
-            if *index <= previous || *index > arity {
-                return Err(ModuleError::InvalidOperand(
-                    "tuple update indices must be ordered and in range",
-                ));
-            }
-            previous = *index;
-        }
+        let reuse = hint.val == arinsal_term::Term::atom(arinsal_term::atoms::REUSE).word();
+        let updates = record_updates(updates);
+        let size_on_heap = tuple_size.val as usize + 1;
         let tmp1 = SCRATCH[2];
         let tmp2 = SCRATCH[3];
         let tmp3 = SCRATCH[4];
@@ -539,28 +535,18 @@ impl BeamModuleAssembler {
     }
 
     /// Updates tuple fields in place when the heap boundary makes mutation safe.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1000-1096, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1000-1096
+    // (emit_update_record_in_place), OTP-29.1.1.
     pub fn emit_update_record_in_place(
         &mut self,
+        tuple_size: ArgVal,
         src: ArgVal,
         dst: ArgVal,
-        arity: u32,
-        updates: &[(u32, ArgVal)],
+        _update_count: ArgVal,
+        updates: &[ArgVal],
     ) -> Result<(), ModuleError> {
-        if arity < 2 {
-            return Err(ModuleError::InvalidOperand(
-                "in-place tuple update requires arity above one",
-            ));
-        }
-        let mut previous = 0;
-        for (index, _) in updates {
-            if *index <= previous || *index > arity {
-                return Err(ModuleError::InvalidOperand(
-                    "in-place tuple update indices must be ordered and in range",
-                ));
-            }
-            previous = *index;
-        }
+        let arity = tuple_size.val as u32;
+        let updates = &record_updates(updates);
 
         let tuple = self.source_reg(src)?;
         self.code.emit(|e| e.and_imm(SCRATCH[0], tuple, !7))?;
@@ -627,10 +613,9 @@ impl BeamModuleAssembler {
     /// and tags its value, boxing it as a one-digit bignum when it is not a small.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3126-3164 (emit_i_perf_counter),
     // OTP-29.1.1.
-    pub fn emit_i_perf_counter(&mut self, clock: usize) -> Result<(), ModuleError> {
-        if clock == 0 {
-            return Err(ModuleError::InvalidOperand("perf counter clock is missing"));
-        }
+    pub fn emit_i_perf_counter(&mut self) -> Result<(), ModuleError> {
+        let clock =
+            crate::rt::addr(arinsal_erts_process::sys_time::erts_sys_perf_counter as *const ());
         let next = self.code.new_label();
         let small = self.code.new_label();
         // No X register is live after a call, and the clock touches no process state.
@@ -648,7 +633,7 @@ impl BeamModuleAssembler {
         // X register live.
         self.code.emit(|e| e.mov_reg(XREGS[0], Gpr::x(0)))?;
         // ERTS_MAX_UINT64_HEAP_SIZE: a header and one digit.
-        self.emit_heap_check(0, 2, 0)?;
+        self.emit_gc_test(0, 2, 0)?;
         self.code.emit(|e| {
             // make_pos_bignum_header(1)
             e.mov_const(SCRATCH[0], (1 << 6) | 0x08)?;
@@ -666,20 +651,23 @@ impl BeamModuleAssembler {
     }
 
     /// Checks available heap space and calls `garbage_collect` on the slow path.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:90-122 and beam_asm_global.cpp:102-140, OTP-29.1.1
-    pub fn emit_test_heap(&mut self, words: u32, live: u32) -> Result<(), ModuleError> {
-        self.emit_heap_check(0, words, live)
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:231-234 (emit_test_heap),
+    // OTP-29.1.1.
+    pub fn emit_test_heap(&mut self, nh: ArgVal, live: ArgVal) -> Result<(), ModuleError> {
+        self.emit_gc_test(0, nh.val as u32, live.val as u32)
     }
 
     /// Checks heap space, allocates heap words inline, and reserves stack words.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:206-218 and beam_asm_global.cpp:102-140, OTP-29.1.1
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:206-218 (emit_allocate_heap),
+    // OTP-29.1.1.
     pub fn emit_allocate_heap(
         &mut self,
-        stack_words: u32,
-        heap_words: u32,
-        live: u32,
+        need_stack: ArgVal,
+        need_heap: ArgVal,
+        live: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_heap_check(stack_words, heap_words, live)?;
+        let stack_words = need_stack.val as u32;
+        self.emit_gc_test(stack_words, need_heap.val as u32, live.val as u32)?;
         if stack_words != 0 {
             let bytes = stack_words
                 .checked_mul(8)
@@ -689,27 +677,10 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Allocates heap and stack space, then initializes each new stack slot to nil.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:206-218 and erts/emulator/beam/emu/instrs.tab:53, OTP-29.1.1
-    pub fn emit_allocate_heap_zero(
-        &mut self,
-        stack_words: u32,
-        heap_words: u32,
-        live: u32,
-    ) -> Result<(), ModuleError> {
-        self.emit_allocate_heap(stack_words, heap_words, live)?;
-        self.code.emit(|e| e.mov_const(SCRATCH[0], NIL))?;
-        for index in 0..stack_words {
-            let offset = index
-                .checked_mul(8)
-                .ok_or(ModuleError::InvalidOperand("stack offset overflow"))?;
-            self.code.emit(|e| e.str_uoff(SCRATCH[0], E, offset))?;
-        }
-        Ok(())
-    }
-
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:90-120, OTP-29.1.1.
-    fn emit_heap_check(
+    /// `emit_gc_test(Stack, Heap, Live)`: calls `garbage_collect` unless `Stack + Heap` words
+    /// (and `S_RESERVED`) fit between `HTOP` and `E`.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:90-120 (emit_gc_test), OTP-29.1.1.
+    pub(crate) fn emit_gc_test(
         &mut self,
         stack_words: u32,
         heap_words: u32,
@@ -747,7 +718,7 @@ impl BeamModuleAssembler {
         stack_words: u32,
         live: u32,
     ) -> Result<(), ModuleError> {
-        self.emit_heap_check(stack_words, 0, live)
+        self.emit_gc_test(stack_words, 0, live)
     }
 
     fn destination_reg(&self, dst: ArgVal) -> Result<Gpr, ModuleError> {
@@ -803,4 +774,14 @@ impl BeamModuleAssembler {
     fn store_arg(&mut self, dst: ArgVal, src: Gpr) -> Result<(), ModuleError> {
         self.store_operand(dst, src)
     }
+}
+
+/// The `Index Value` pairs of `update_record`: each index an untagged word (`ArgWord`).
+fn record_updates(pairs: &[ArgVal]) -> Vec<(u32, ArgVal)> {
+    pairs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[index, value]| (index.val as u32, value))
+        .collect()
 }

@@ -17,12 +17,17 @@ pub(super) struct BalanceArray<T: Copy>(NonNull<[T]>);
 // SAFETY: the array owns its records and the balance update mutex serializes access.
 unsafe impl<T: Copy + Send> Send for BalanceArray<T> {}
 
+impl<T: Copy> BalanceArray<T> {
+    /// No records: the static state before `erts_init_scheduling`, and a single run queue.
+    pub(super) const EMPTY: Self = Self(NonNull::slice_from_raw_parts(NonNull::dangling(), 0));
+}
+
 impl<T: Copy + Default> BalanceArray<T> {
     // Port of erts/emulator/beam/erl_process.c:6201-6207 (erts_init_scheduling), OTP-29.1.1.
     pub(super) fn new(run_queues: usize) -> Self {
         const { assert!(size_of::<T>() != 0 && align_of::<T>() <= align_of::<u64>()) };
         if run_queues == 1 {
-            return Self(NonNull::slice_from_raw_parts(NonNull::dangling(), 0));
+            return Self::EMPTY;
         }
         let bytes = size_of::<T>() * run_queues;
         let base = erts_alloc_fnf(ErtsAlcType::RUNQ_BLNS, bytes)

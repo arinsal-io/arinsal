@@ -25,10 +25,11 @@ pub mod erts_tables;
 pub use erts_tables::beam_opcodes;
 mod load_code;
 mod loader_state;
-pub use load_code::{LoadCode, LoadCodeError, TeResult};
+pub use load_code::{LoadCode, LoadCodeError, PLEASE_RECOMPILE, TeResult};
 pub use loader_state::{
     BifTable, ERTS_DEBUGGER_ENABLED, ERTS_DEBUGGER_LINE_BREAKPOINTS, ErtsActiveExportEntryFn,
-    LineInstr, LoaderState, beam_load_purge_aux, bif_table, erts_active_export_entry,
+    ErtsSendErrorToLoggerFn, LineInstr, LoaderState, beam_load_purge_aux, bif_table,
+    erts_active_export_entry,
 };
 mod beam_code;
 pub use beam_code::{BeamCodeHeader, BeamDebugItem, BeamDebugTab, CoverageMode};
@@ -59,20 +60,6 @@ pub struct SpecificOpInfo {
 /// Returns the number of specific operation entries in OTP's generated `opc[]` table.
 pub fn specific_op_count() -> usize {
     erts_tables::NUM_SPECIFIC_OPS
-}
-
-// `OPC_GENERICS_ARM`, `OPC_GENERICS_X86`.
-include!(concat!(env!("OUT_DIR"), "/opc_generics.rs"));
-
-/// The `opc[]` of the JIT architecture `jit` (`"arm"` or `"x86"`, erts' `JIT_ARCH`) as
-/// `(generic name, generic number)` per specific instruction, whatever architecture this crate
-/// was built for: a build script runs on the host but generates code for the target.
-pub fn opc_generics(jit: &str) -> Option<&'static [(&'static str, u16)]> {
-    match jit {
-        "arm" => Some(OPC_GENERICS_ARM),
-        "x86" => Some(OPC_GENERICS_X86),
-        _ => None,
-    }
 }
 
 /// `opc[specific]` of OTP's generated table: the operation's print name and operand signature,

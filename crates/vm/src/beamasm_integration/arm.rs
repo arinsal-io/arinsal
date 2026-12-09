@@ -4,7 +4,7 @@
 
 use super::*;
 use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
-use arinsal_beamasm::module::BeamCodeHeader;
+use arinsal_beamasm::module::{ArgVal, BeamCodeHeader};
 use arinsal_term::{Term, global_atoms};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -78,7 +78,7 @@ fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
         CallTraceReturn,
     }
     let operands = [
-        (atoms::RUN_PROCESS, 3, Op::IApplyOnly),
+        (atoms::RUN_PROCESS, 3_u64, Op::IApplyOnly),
         (atoms::NORMAL_EXIT, 0, Op::NormalExit),
         (atoms::CONTINUE_EXIT, 0, Op::ContinueExit),
         (atoms::EXCEPTION_TRACE, 0, Op::ReturnTrace),
@@ -90,9 +90,9 @@ fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
     let mod_name = global_atoms()
         .intern("erts_beamasm")
         .expect("beamasm_init: the erts_beamasm atom");
-    let mut bma = BeamModuleAssembler::with_code_header(operands.len())
-        .unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm assembler: {error:?}"));
-    bma.set_yield_fragments(fragments.yield_entries());
+    let mut bma =
+        BeamModuleAssembler::with_code_header(fragments, operands.len(), Default::default())
+            .unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm assembler: {error:?}"));
     let mut label = 1;
     let mut entries = [0_u32; 7];
     for (entry, &(name, arity, op)) in entries.iter_mut().zip(&operands) {
@@ -100,13 +100,13 @@ fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
         let entry_label = label + 1;
         label += 2;
         let emitted = bma
-            .emit_i_func_label(func_label)
+            .emit_i_func_label(ArgVal::label(func_label))
             .and_then(|()| {
                 bma.emit_i_func_info(
-                    func_label,
-                    raw_word(Term::atom(mod_name)),
-                    raw_word(Term::atom(name)),
-                    arity,
+                    ArgVal::word(u64::from(func_label)),
+                    ArgVal::immed(raw_word(Term::atom(mod_name))),
+                    ArgVal::immed(raw_word(Term::atom(name))),
+                    ArgVal::word(arity),
                 )
             })
             .and_then(|()| bma.emit_i_entry_label(entry_label))
@@ -122,6 +122,8 @@ fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
         emitted.unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm stub: {error:?}"));
         *entry = entry_label;
     }
+    bma.emit_int_code_end()
+        .unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm int_code_end: {error:?}"));
     let load_header = arinsal_beamasm::module::BeamCodeHeader {
         num_functions: operands.len() as u64,
         ..Default::default()
@@ -155,9 +157,9 @@ pub(crate) fn process_main_ptr() -> usize {
         .get_process_main()
 }
 
-/// The `call_nif_yield_helper` global fragment, which `call_nif` code jumps to.
-pub(crate) fn call_nif_yield_helper() -> Option<usize> {
-    global_assembler().map(BeamGlobalAssembler::call_nif_yield_helper)
+/// `bga`: the global fragments a NIF stub assembler calls (`beamasm_emit_call_nif`).
+pub(crate) fn bga() -> Option<&'static BeamGlobalAssembler> {
+    global_assembler()
 }
 
 /// The one `BeamGlobalAssembler`: every global fragment (yield, raise, receive, arithmetic,
@@ -517,7 +519,7 @@ pub(crate) fn compile(
         line_breakpoints,
         crate::erl_init::erts_coverage_mode(),
     )?;
-    arinsal_beamjit::load_code(state, input, ga)?;
+    arinsal_beamjit::load_code(state, input)?;
     let beam = &state.beam;
     // Port of erts/emulator/beam/jit/asm_load.c:947-984 (beam_load_finish_emit): the room of
     // the line and debug tables.

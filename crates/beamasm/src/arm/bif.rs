@@ -3,7 +3,7 @@
 use arinsal_a64::enc::{Cond, Gpr};
 use std::sync::OnceLock;
 
-use super::beam_asm::{SUPER_TMP, TMP1};
+use crate::beam_asm_global::GlobalLabels;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::rt::addr;
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
@@ -226,10 +226,6 @@ pub const EXPORT_IS_BIF_TRACED_OFFSET: u32 =
 pub const EXPORT_BIF_NUMBER_OFFSET: u32 = core::mem::offset_of!(ExportEntry, bif_number) as u32;
 const _: () = assert!(EXPORT_BIF_NUMBER_OFFSET.is_multiple_of(4));
 
-const E: Gpr = Gpr::x(20);
-/// The process's code index (`active_code_ix`), loaded on every entry into native code.
-const ACTIVE_CODE_IX: Gpr = Gpr::x(24);
-
 impl BeamModuleAssembler {
     /// Loads the current module's NIF library and resumes this instruction after a permission
     /// yield.
@@ -259,7 +255,7 @@ impl BeamModuleAssembler {
 
         self.code.bind(schedule)?;
         self.code.adr(Gpr::x(2), entry)?;
-        self.fragment_branch(self.yield_fragments.context_switch)?;
+        self.fragment_branch(self.ga(GlobalLabels::ContextSwitchSimplified))?;
         self.code.bind(next)?;
         Ok(())
     }
@@ -297,92 +293,151 @@ impl BeamModuleAssembler {
         self.code.adr(Gpr::x(1), instruction)?;
         self.code
             .emit(|e| e.mov_const(Gpr::x(3), mfa as *const ErtsCodeMfa as u64))?;
-        self.fragment_branch(self.yield_fragments.raise_exception_shared)
+        self.fragment_branch(self.ga(GlobalLabels::RaiseExceptionShared))
     }
 
-    /// Emits an external call through the current address in an export entry.
-    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:150-155, OTP-29.1.1
-    pub fn emit_i_call_ext(&mut self, export: &'static ExportEntry) -> Result<(), ModuleError> {
-        self.emit_export_call(export, false)
+    /// `i_call_ext Exp`: calls the export of import `Exp` through its current address.
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:150-155 (emit_i_call_ext), OTP-29.1.1.
+    pub fn emit_i_call_ext(&mut self, exp: ArgVal) -> Result<(), ModuleError> {
+        self.dispatch_import(exp.val as u32, false)
     }
 
-    /// Emits an external tail call through the current export-entry address.
-    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:157-164, OTP-29.1.1
-    pub fn emit_i_call_ext_only(
-        &mut self,
-        export: &'static ExportEntry,
-    ) -> Result<(), ModuleError> {
-        self.emit_export_call(export, true)
+    /// `i_call_ext_only Exp`: tail-calls the export of import `Exp`.
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:157-164 (emit_i_call_ext_only),
+    // OTP-29.1.1.
+    pub fn emit_i_call_ext_only(&mut self, exp: ArgVal) -> Result<(), ModuleError> {
+        self.dispatch_import(exp.val as u32, true)
     }
 
-    /// Deallocates a Y frame and tail-calls an external export.
-    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:166-170, OTP-29.1.1
+    /// `i_call_ext_last Exp Deallocate`: deallocates the Y frame and tail-calls the export.
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:166-170 (emit_i_call_ext_last),
+    // OTP-29.1.1.
     pub fn emit_i_call_ext_last(
         &mut self,
-        export: &'static ExportEntry,
-        deallocate: u32,
+        exp: ArgVal,
+        deallocate: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.deallocate(deallocate)?;
-        self.emit_i_call_ext_only(export)
+        self.deallocate(deallocate.val as u32)?;
+        self.emit_i_call_ext_only(exp)
     }
 
-    /// Emits `i_bif1/2/3` and `nofail_bif1/2`: `bif` is `bif_table[].f` of a guard BIF.
-    ///
-    /// With a nonzero `fail` label a failure branches there (`i_bif_guard_shared`), otherwise
-    /// `i_bif_body_shared` raises with the MFA `ubif2mfa` finds for `bif`.
-    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:103-170 (emit_i_bif1/2/3, emit_i_bif),
-    // OTP-29.1.1: the operands are stored in X0..X2 of the register array, which holds no live
-    // value (X0..X3 live in callee-saved machine registers).
-    pub fn emit_i_bif(
+    /// `call_light_bif Bif Exp`: the BIF `bif_imports[i]->f` called through
+    /// `call_light_bif_shared` with the export of import `Exp`.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:595-610 (emit_call_light_bif), OTP-29.1.1.
+    pub fn emit_call_light_bif(&mut self, bif: ArgVal, exp: ArgVal) -> Result<(), ModuleError> {
+        let shared = self.ga(GlobalLabels::CallLightBifShared);
+        self.dispatch_light_bif(shared, exp.val as u32, bif.val as usize)
+    }
+
+    /// `call_bif Func`: only for opcode compatibility with the interpreter; never emitted.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:813-817 (emit_call_bif), OTP-29.1.1.
+    pub fn emit_call_bif(&mut self, _func: ArgVal) -> Result<(), ModuleError> {
+        self.emit_nyi(c"emit_call_bif")
+    }
+
+    /// `i_bif1 Src1 Fail Bif Dst`.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:110-120 (emit_i_bif1), OTP-29.1.1.
+    pub fn emit_i_bif1(
         &mut self,
-        bif: usize,
-        args: &[ArgVal],
-        fail: u32,
+        src1: ArgVal,
+        fail: ArgVal,
+        bif: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        if args.len() > 3 {
-            return Err(ModuleError::InvalidOperand("BIF arity exceeds three"));
-        }
-        let fragments = self.bif_fragments;
-        if fragments.i_bif_body == 0 || fragments.i_bif_guard == 0 {
-            return Err(ModuleError::InvalidOperand(
-                "i_bif without the i_bif_*_shared fragments",
-            ));
-        }
+        self.store_bif_args(&[src1])?;
+        self.emit_i_bif(fail, bif, dst)
+    }
+
+    /// `i_bif2 Src1 Src2 Fail Bif Dst`.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:122-133 (emit_i_bif2), OTP-29.1.1.
+    pub fn emit_i_bif2(
+        &mut self,
+        src1: ArgVal,
+        src2: ArgVal,
+        fail: ArgVal,
+        bif: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.store_bif_args(&[src1, src2])?;
+        self.emit_i_bif(fail, bif, dst)
+    }
+
+    /// `i_bif3 Src1 Src2 Src3 Fail Bif Dst`.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:135-148 (emit_i_bif3), OTP-29.1.1.
+    pub fn emit_i_bif3(
+        &mut self,
+        src1: ArgVal,
+        src2: ArgVal,
+        src3: ArgVal,
+        fail: ArgVal,
+        bif: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.store_bif_args(&[src1, src2, src3])?;
+        self.emit_i_bif(fail, bif, dst)
+    }
+
+    /// `nofail_bif1 Src1 Bif Dst`: a guard BIF that cannot fail.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:171-182 (emit_nofail_bif1), OTP-29.1.1.
+    pub fn emit_nofail_bif1(
+        &mut self,
+        src1: ArgVal,
+        bif: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.store_bif_args(&[src1])?;
+        self.emit_nofail_bif(bif, dst)
+    }
+
+    /// `nofail_bif2 Src1 Src2 Bif Dst`: a guard BIF that cannot fail.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:184-196 (emit_nofail_bif2), OTP-29.1.1.
+    pub fn emit_nofail_bif2(
+        &mut self,
+        src1: ArgVal,
+        src2: ArgVal,
+        bif: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.store_bif_args(&[src1, src2])?;
+        self.emit_nofail_bif(bif, dst)
+    }
+
+    /// Stores the BIF operands in X0..X2 of the register array, which holds no live value
+    /// (X0..X3 live in callee-saved machine registers).
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:110-148 (`a.str(src1.reg,
+    // getXRef(0))` of emit_i_bif1/2/3), OTP-29.1.1.
+    fn store_bif_args(&mut self, args: &[ArgVal]) -> Result<(), ModuleError> {
         for (i, arg) in args.iter().copied().enumerate() {
             let source = self.source_reg(arg)?;
             self.code
                 .emit(|e| e.str_uoff(source, Gpr::x(19), crate::arm::beam_asm::x_ref(i as u32)))?;
         }
+        Ok(())
+    }
+
+    /// `bif` (`bif_table[].f`) of a guard BIF on the stored operands: with a nonzero `fail`
+    /// label a failure branches there (`i_bif_guard_shared`), otherwise `i_bif_body_shared`
+    /// raises with the MFA `ubif2mfa` finds for `bif`.
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:150-163 (emit_i_bif), OTP-29.1.1.
+    fn emit_i_bif(&mut self, fail: ArgVal, bif: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
         // ARG4 = the BIF function pointer.
-        self.code.emit(|e| e.mov_const(Gpr::x(3), bif as u64))?;
-        if fail != 0 {
-            self.fragment_call(fragments.i_bif_guard)?;
-            let label = self.label(fail);
+        self.code.emit(|e| e.mov_const(Gpr::x(3), bif.val))?;
+        if fail.val != 0 {
+            self.fragment_call(self.ga(GlobalLabels::IBifGuardShared))?;
+            let label = self.label(fail.val as u32);
             self.code.cbz(Gpr::x(0), label)?;
         } else {
-            self.fragment_call(fragments.i_bif_body)?;
+            self.fragment_call(self.ga(GlobalLabels::IBifBodyShared))?;
         }
         self.store_operand(dst, Gpr::x(0))
     }
 
-    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:150-170, OTP-29.1.1
-    fn emit_export_call(
-        &mut self,
-        export: &'static ExportEntry,
-        tail: bool,
-    ) -> Result<(), ModuleError> {
-        self.code.emit(|e| {
-            e.mov_const(Gpr::x(0), export as *const ExportEntry as u64)?;
-            if tail {
-                e.ldr_post(Gpr::x(30), E, 8)?;
-                e.ldr_regoff(SUPER_TMP, Gpr::x(0), ACTIVE_CODE_IX, 3)?;
-                e.br(SUPER_TMP)
-            } else {
-                e.ldr_regoff(TMP1, Gpr::x(0), ACTIVE_CODE_IX, 3)?;
-                e.blr(TMP1)
-            }
-        })?;
-        Ok(())
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:171-196 (emit_nofail_bif1/2: `mov_arg(ARG4,
+    // Bif)`, `i_bif_guard_shared`, `mov_arg(Dst, ARG1)`), OTP-29.1.1.
+    fn emit_nofail_bif(&mut self, bif: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+        let guard = self.ga(GlobalLabels::IBifGuardShared);
+        self.code.emit(|e| e.mov_const(Gpr::x(3), bif.val))?;
+        self.fragment_call(guard)?;
+        self.store_operand(dst, Gpr::x(0))
     }
 }

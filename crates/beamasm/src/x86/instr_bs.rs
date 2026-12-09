@@ -3741,25 +3741,6 @@ zero_large() -> <<0:1024>>.
         blocks
     }
 
-    fn fixture_arg_types(beam: &arinsal_beam::BeamFile) -> Vec<ArgType> {
-        use arinsal_beam::{
-            BEAM_TYPE_HAS_LOWER_BOUND, BEAM_TYPE_HAS_UNIT, BEAM_TYPE_HAS_UPPER_BOUND,
-        };
-        beam.types()
-            .iter()
-            .map(|ty| ArgType {
-                union_bits: ty.type_union as u16,
-                min: (ty.metadata_flags & BEAM_TYPE_HAS_LOWER_BOUND != 0).then_some(ty.min),
-                max: (ty.metadata_flags & BEAM_TYPE_HAS_UPPER_BOUND != 0).then_some(ty.max),
-                unit: if ty.metadata_flags & BEAM_TYPE_HAS_UNIT != 0 {
-                    u16::from(ty.size_unit)
-                } else {
-                    1
-                },
-            })
-            .collect()
-    }
-
     #[test]
     fn bs_create_bin_segments_match_erts_dump() {
         crate::init_test_runtime();
@@ -3824,11 +3805,11 @@ zero_large() -> <<0:1024>>.
                     .expect("GNU binutils must assemble erts block");
                 let mut module =
                     BeamModuleAssembler::with_fragment_addresses(4096, fragment_addresses());
-                module.beam_types = fixture_arg_types(&beam.beam);
                 for _ in 0..pad {
                     module.asm.emit(|e| e.nop()).unwrap();
                 }
                 let start = module.asm.a.offset();
+                crate::common::raw::set_test_beam_file(&mut module, &beam.beam);
                 module
                     .emit_i_bs_create_bin(fail, alloc, live, dst, &segments)
                     .unwrap();

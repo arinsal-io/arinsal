@@ -122,12 +122,24 @@ fn length_run(
             erlang_length_trap_export(),
             &[args[0], args[1], original],
         ),
+        // `ERTS_BIF_ERROR_TRAPPED1(BIF_P, BIF_P->freason, BIF_TRAP_EXPORT(BIF_length_1),
+        // BIF_ARG_3)`: c_p->current becomes length/1 and reg[0] the original argument; after a
+        // trap c_p->current is still the hidden length/3 export.
         LengthOutcome::BadArg => {
-            crate::bif_table::set_bif_arg(reg, 0, original);
-            bif_badarg(c_p)
+            length_error_trapped(p, reg, original, arinsal_term::exc::EXC_BADARG)
         }
-        LengthOutcome::SystemLimit => bif_system_limit(c_p),
+        LengthOutcome::SystemLimit => {
+            length_error_trapped(p, reg, original, arinsal_term::exc::EXC_SYSTEM_LIMIT)
+        }
     }
+}
+
+/// `ERTS_BIF_ERROR_TRAPPED1` naming `length/1`.
+// Port of erts/emulator/beam/erl_bif_guard.c (erlang_length_trap), OTP-29.1.1.
+fn length_error_trapped(p: &mut crate::CP<'_>, reg: *mut u64, original: Term, freason: u64) -> u64 {
+    let bif =
+        crate::bif_table::trap_export(const { crate::bif_table::bif_index("erlang", "length", 1) });
+    crate::natives::bif::bif_error_trapped(p, reg, bif, &[original], freason)
 }
 
 /// Trappable native-code length helper.

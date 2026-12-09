@@ -39,15 +39,6 @@ pub(super) fn with_port_slot<R>(slot: &AtomicPtr<()>, f: impl FnOnce(Option<&Por
     f(unsafe { port.cast::<Port>().as_ref() })
 }
 
-// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_delete_element), OTP-29.1.1.
-pub(super) fn unpublish_port(slot: &AtomicPtr<()>, port: &Port) {
-    debug_assert_eq!(
-        slot.load(Ordering::Relaxed).cast::<Port>().cast_const(),
-        std::ptr::from_ref(port)
-    );
-    slot.store(std::ptr::null_mut(), Ordering::Release);
-}
-
 /// `Port.common.u.release`, used after the port has been removed from the table.
 #[derive(Default)]
 pub(crate) struct PortRelease(UnsafeCell<crate::ErtsThrPrgrLaterOp>);

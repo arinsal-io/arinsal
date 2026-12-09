@@ -20,7 +20,7 @@ const MAX_FINITE_BITS: u64 = 0x7fefffffffffffff;
 /// bignum does not fit a double.
 pub use crate::raw::BigToFloat;
 
-/// Selects an operation emitted by [`BeamModuleAssembler::emit_float_instr`].
+/// Selects the operation of `emit_float_instr`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FloatOp {
     /// IEEE-754 addition.
@@ -127,12 +127,9 @@ impl BeamModuleAssembler {
     }
 
     /// Loads the payload of a boxed float into a d8-d15 float register.
-    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:71-79, OTP-29.1.1
-    pub fn emit_fload_native(
-        &mut self,
-        source: ArgVal,
-        destination: u32,
-    ) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:71-79 (emit_fload), OTP-29.1.1.
+    pub fn emit_fload(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+        let (source, destination) = (src, dst.val as u32);
         let loc = freg(destination)?;
         let dst = Self::float_target(loc, VecReg(0));
         let source = self.source_reg(source)?;
@@ -144,12 +141,9 @@ impl BeamModuleAssembler {
     }
 
     /// Boxes a d8-d15 value in the process young heap and stores its term.
-    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:81-94, OTP-29.1.1
-    pub fn emit_fstore_native(
-        &mut self,
-        source: u32,
-        destination: ArgVal,
-    ) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:81-94 (emit_fstore), OTP-29.1.1.
+    pub fn emit_fstore(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+        let (source, destination) = (src.val as u32, dst);
         let loc = freg(source)?;
         let src = self.float_source(loc, VecReg(0))?;
         let boxed = match destination {
@@ -188,13 +182,9 @@ impl BeamModuleAssembler {
     }
 
     /// Converts a small integer inline and delegates validated bignums to the runtime hook.
-    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:103-195, OTP-29.1.1
-    pub fn emit_fconv_native(
-        &mut self,
-        source: ArgVal,
-        destination: u32,
-        big_to_float: BigToFloat,
-    ) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:103-195 (emit_fconv), OTP-29.1.1.
+    pub fn emit_fconv(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+        let (source, destination) = (src, dst.val as u32);
         let loc = freg(destination)?;
         let dst = Self::float_target(loc, VecReg(1));
         let source = self.source_reg(source)?;
@@ -250,7 +240,7 @@ impl BeamModuleAssembler {
             e.mov_reg(Gpr::x(0), source)?;
             e.add_imm(Gpr::x(1), SCHEDULER_REGS, tmp_mem1 as u16, false)
         })?;
-        self.fragment_call(big_to_float as usize)?;
+        self.fragment_call(crate::raw::big_to_double as BigToFloat as usize)?;
         crate::emit_leave_runtime(&mut self.code, 6, update)?;
         let converted = self.code.new_label();
         self.code
@@ -265,17 +255,17 @@ impl BeamModuleAssembler {
     }
 
     /// Emits one native float arithmetic instruction, rejecting non-finite results.
-    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:55-69,198-220, OTP-29.1.1
-    pub fn emit_float_instr(
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:55-69 (emit_float_instr), OTP-29.1.1.
+    fn emit_float_instr(
         &mut self,
         op: FloatOp,
-        lhs: u32,
-        rhs: u32,
-        destination: u32,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        let left = self.float_source(freg(lhs)?, VecReg(1))?;
-        let right = self.float_source(freg(rhs)?, VecReg(2))?;
-        let loc = freg(destination)?;
+        let left = self.float_source(freg(lhs.val as u32)?, VecReg(1))?;
+        let right = self.float_source(freg(rhs.val as u32)?, VecReg(2))?;
+        let loc = freg(dst.val as u32)?;
         let dst = Self::float_target(loc, VecReg(0));
         self.code.emit(|e| match op {
             FloatOp::Add => e.fadd(VecReg(0), left, right),
@@ -291,69 +281,58 @@ impl BeamModuleAssembler {
     }
 
     /// Emits floating point addition (`i_fadd`).
-    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:198-202, OTP-29.1.1
-    pub fn emit_i_fadd(&mut self, lhs: u32, rhs: u32, dst: u32) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:198-202 (emit_i_fadd), OTP-29.1.1.
+    pub fn emit_i_fadd(
+        &mut self,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
         self.emit_float_instr(FloatOp::Add, lhs, rhs, dst)
     }
 
     /// Emits floating point subtraction (`i_fsub`).
-    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:204-208, OTP-29.1.1
-    pub fn emit_i_fsub(&mut self, lhs: u32, rhs: u32, dst: u32) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:204-208 (emit_i_fsub), OTP-29.1.1.
+    pub fn emit_i_fsub(
+        &mut self,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
         self.emit_float_instr(FloatOp::Sub, lhs, rhs, dst)
     }
 
     /// Emits floating point multiplication (`i_fmul`).
-    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:210-214, OTP-29.1.1
-    pub fn emit_i_fmul(&mut self, lhs: u32, rhs: u32, dst: u32) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:210-214 (emit_i_fmul), OTP-29.1.1.
+    pub fn emit_i_fmul(
+        &mut self,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
         self.emit_float_instr(FloatOp::Mul, lhs, rhs, dst)
     }
 
     /// Emits floating point division (`i_fdiv`).
-    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:216-220, OTP-29.1.1
-    pub fn emit_i_fdiv(&mut self, lhs: u32, rhs: u32, dst: u32) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:216-220 (emit_i_fdiv), OTP-29.1.1.
+    pub fn emit_i_fdiv(
+        &mut self,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
         self.emit_float_instr(FloatOp::Div, lhs, rhs, dst)
     }
 
     /// Negates a finite floating point register without an arithmetic error check.
-    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:222-232, OTP-29.1.1
-    pub fn emit_i_fnegate(&mut self, source: u32, destination: u32) -> Result<(), ModuleError> {
-        let src = self.float_source(freg(source)?, VecReg(1))?;
-        let loc = freg(destination)?;
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:222-232 (emit_i_fnegate), OTP-29.1.1.
+    pub fn emit_i_fnegate(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+        let src = self.float_source(freg(src.val as u32)?, VecReg(1))?;
+        let loc = freg(dst.val as u32)?;
         self.code.emit(|e| e.fneg(VecReg(0), src))?;
         if let FloatLoc::Reg(dst) = loc {
             self.code.emit(|e| e.fmov_d(dst, VecReg(0)))?;
         }
         self.float_flush(loc, VecReg(0))
     }
-}
-
-/// Emits the native boxed-float load path.
-// Port of erts/emulator/beam/jit/arm/instr_float.cpp:71-79, OTP-29.1.1
-pub fn emit_fload(
-    assembler: &mut BeamModuleAssembler,
-    source: ArgVal,
-    destination: u32,
-) -> Result<(), ModuleError> {
-    assembler.emit_fload_native(source, destination)
-}
-
-/// Emits the native young-heap boxed-float store path.
-// Port of erts/emulator/beam/jit/arm/instr_float.cpp:81-94, OTP-29.1.1
-pub fn emit_fstore(
-    assembler: &mut BeamModuleAssembler,
-    source: u32,
-    destination: ArgVal,
-) -> Result<(), ModuleError> {
-    assembler.emit_fstore_native(source, destination)
-}
-
-/// Emits native small conversion and the bignum conversion runtime path.
-// Port of erts/emulator/beam/jit/arm/instr_float.cpp:97-195, OTP-29.1.1
-pub fn emit_fconv(
-    assembler: &mut BeamModuleAssembler,
-    source: ArgVal,
-    destination: u32,
-    big_to_float: BigToFloat,
-) -> Result<(), ModuleError> {
-    assembler.emit_fconv_native(source, destination, big_to_float)
 }

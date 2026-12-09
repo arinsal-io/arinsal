@@ -120,9 +120,9 @@ impl BeamOp {
     }
 }
 
-/// Why an instruction could not be read: the `LoadAssert` and `LoadError` of beam_file.c.
+/// A failed `LoadAssert` or `LoadError` of beam_file.c: `beamcodereader_next` returns 0.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ReadError(pub &'static str);
+pub(crate) struct ReadError;
 
 /// `BeamCodeReader`.
 pub(crate) struct BeamCodeReader<'a> {
@@ -177,7 +177,7 @@ impl<'a> BeamCodeReader<'a> {
         }
         let magnitude = if bytes[0] == 0 {
             if bytes[1] == 0 {
-                return Err(ReadError("unnormalized bignum"));
+                return Err(ReadError);
             }
             &bytes[1..]
         } else {
@@ -197,25 +197,25 @@ impl<'a> BeamCodeReader<'a> {
     fn marshal_allocation_list(&mut self) -> Result<u64, ReadError> {
         let count = self.read_tagged()?;
         if count.tag != TAG_U || count.big.is_some() || count.value > 3 {
-            return Err(ReadError("bad allocation list"));
+            return Err(ReadError);
         }
         let mut sum: u64 = 0;
         for _ in 0..count.value {
             let kind = self.read_tagged()?;
             if kind.tag != TAG_U || kind.big.is_some() || kind.value > i32::MAX as u64 {
-                return Err(ReadError("bad allocation list"));
+                return Err(ReadError);
             }
             let number = self.read_tagged()?;
             if number.tag != TAG_U || number.big.is_some() || number.value > (i32::MAX as u64) / 3 {
-                return Err(ReadError("bad allocation list"));
+                return Err(ReadError);
             }
             sum += match kind.value {
                 0 => number.value,
                 1 | 2 => 2 * number.value,
-                _ => return Err(ReadError("Invalid allocation tag")),
+                _ => return Err(ReadError),
             };
             if sum > i32::MAX as u64 {
-                return Err(ReadError("allocation list too large"));
+                return Err(ReadError);
             }
         }
         Ok(sum)
@@ -230,7 +230,7 @@ impl<'a> BeamCodeReader<'a> {
         // LoadAssert(opcode > 0 && opcode <= MAX_GENERIC_OPCODE);
         let opcode = usize::from(self.read_u8()?);
         if opcode == 0 || opcode > MAX_GENERIC_OPCODE {
-            return Err(ReadError("invalid opcode"));
+            return Err(ReadError);
         }
         let mut arity = GEN_OPC[opcode].arity;
         debug_assert!(arity <= ERTS_BEAM_MAX_OPARGS);
@@ -248,9 +248,7 @@ impl<'a> BeamCodeReader<'a> {
                     if raw.value == 0 {
                         arg = BeamOpArg::new(TAG_N, NIL);
                     } else {
-                        let atom = file
-                            .atom(raw.value as usize)
-                            .ok_or(ReadError("atom index out of range"))?;
+                        let atom = file.atom(raw.value as usize).ok_or(ReadError)?;
                         arg = BeamOpArg::new(TAG_A, u64::from(atom.0));
                     }
                 }
@@ -258,7 +256,7 @@ impl<'a> BeamCodeReader<'a> {
                     if raw.value == 0 {
                         arg = BeamOpArg::new(TAG_P, 0);
                     } else if raw.value >= self.label_count {
-                        return Err(ReadError("label index out of range"));
+                        return Err(ReadError);
                     }
                 }
                 TAG_I => {
@@ -268,26 +266,26 @@ impl<'a> BeamCodeReader<'a> {
                 }
                 TAG_X | TAG_Y => {
                     if raw.value >= MAX_REG {
-                        return Err(ReadError("register out of range"));
+                        return Err(ReadError);
                     }
                 }
                 // Extended tags.
                 TAG_Z => match raw.value {
                     // Floating point number superseded in OTP R16B.
-                    0 => return Err(ReadError("Floating point number superseded in OTP R16B")),
+                    0 => return Err(ReadError),
                     // Argument list.
                     1 => {
                         // Lists may only be the last argument.
                         if i + 1 != arity {
-                            return Err(ReadError("a list that is not the last operand"));
+                            return Err(ReadError);
                         }
                         let extra = self.read_tagged()?;
                         if extra.tag != TAG_U || extra.big.is_some() {
-                            return Err(ReadError("bad list count"));
+                            return Err(ReadError);
                         }
                         // Every element takes at least a byte.
                         if extra.value as usize > self.reader.rest().len() {
-                            return Err(ReadError("list count exceeds code"));
+                            return Err(ReadError);
                         }
                         arity += extra.value as usize;
                         // Expand the argument array if necessary.
@@ -302,7 +300,7 @@ impl<'a> BeamCodeReader<'a> {
                     2 => {
                         let index = self.read_tagged()?;
                         if index.tag != TAG_U || index.big.is_some() || index.value >= MAX_REG {
-                            return Err(ReadError("register out of range"));
+                            return Err(ReadError);
                         }
                         arg = BeamOpArg::new(TAG_L, index.value);
                     }
@@ -317,7 +315,7 @@ impl<'a> BeamCodeReader<'a> {
                             || index.big.is_some()
                             || index.value >= file.static_literals.count() as u64
                         {
-                            return Err(ReadError("literal index out of range"));
+                            return Err(ReadError);
                         }
                         arg = BeamOpArg::new(TAG_Q, index.value);
                     }
@@ -325,32 +323,32 @@ impl<'a> BeamCodeReader<'a> {
                     5 => {
                         raw = self.read_tagged()?;
                         if (raw.tag != TAG_X && raw.tag != TAG_Y) || raw.big.is_some() {
-                            return Err(ReadError("a type hint on a non-register"));
+                            return Err(ReadError);
                         }
                         if raw.value >= MAX_REG {
-                            return Err(ReadError("register out of range"));
+                            return Err(ReadError);
                         }
                         let index = self.read_tagged()?;
                         if index.tag != TAG_U || index.big.is_some() {
-                            return Err(ReadError("bad type index"));
+                            return Err(ReadError);
                         }
                         arg = BeamOpArg::new(raw.tag, raw.value);
                         // A module whose type table was stripped treats these as ordinary
                         // registers.
                         if file.types.fallback == 0 {
                             if index.value >= file.types.count() as u64 {
-                                return Err(ReadError("type index out of range"));
+                                return Err(ReadError);
                             }
                             arg.val |= index.value << REG_TYPE_SHIFT;
                         }
                     }
-                    _ => return Err(ReadError("Unrecognized extended tag")),
+                    _ => return Err(ReadError),
                 },
-                _ => return Err(ReadError("Unrecognized tag")),
+                _ => return Err(ReadError),
             }
             // All arguments must be words except for TAG_o, which is valueless.
             if raw.big.is_some() && arg.ty != TAG_O && arg.ty != TAG_Q {
-                return Err(ReadError("operand wider than a word"));
+                return Err(ReadError);
             }
             op.set_a(i, arg);
             i += 1;
@@ -413,7 +411,7 @@ impl<'a> BeamCodeReader<'a> {
 
                     // The code must not end abruptly after a label.
                     if alloc.op(op).op == GENOP_INT_CODE_END_0 {
-                        return Err(ReadError("code ends after a label"));
+                        return Err(ReadError);
                     }
 
                     // If the current instruction is a func_info instruction, we have found a
@@ -424,11 +422,11 @@ impl<'a> BeamCodeReader<'a> {
                         // The func_info/3 instruction must be followed by its entry label.
                         let entry_op = self.read_next(file, alloc)?;
                         if alloc.op(entry_op).op != GENOP_LABEL_1 {
-                            return Err(ReadError("func_info without an entry label"));
+                            return Err(ReadError);
                         }
                         let entry_label = alloc.op(entry_op).a(0);
                         if entry_label.ty != TAG_U {
-                            return Err(ReadError("bad entry label"));
+                            return Err(ReadError);
                         }
                         alloc.op_mut(entry_op).next = None;
 
@@ -438,7 +436,7 @@ impl<'a> BeamCodeReader<'a> {
                         // Pick up the label from the first label/1 instruction.
                         let func_label = alloc.op(op).a(0);
                         if func_label.ty != TAG_U {
-                            return Err(ReadError("bad function label"));
+                            return Err(ReadError);
                         }
 
                         let next = alloc.op(op).next;

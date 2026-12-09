@@ -3,6 +3,7 @@
 //! flags.
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
+use crate::beam_asm_global::GlobalLabels;
 use crate::common::args::Type;
 use arinsal_a64::{
     buf::Label,
@@ -10,7 +11,6 @@ use arinsal_a64::{
 };
 
 use super::beam_asm::SUPER_TMP;
-use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
 use crate::types::{TypedArg, type_id};
 use arinsal_term::raw::{Tuple, term_from_bits};
@@ -54,7 +54,7 @@ impl BeamModuleAssembler {
     fn call_arith_compare(&mut self, lhs: Gpr, rhs: Gpr) -> Result<(), ModuleError> {
         self.mov_var(ARG1, lhs)?;
         self.mov_var(ARG2, rhs)?;
-        let target = self.arith_compare_shared;
+        let target = self.ga(GlobalLabels::ArithCompareShared);
         self.fragment_call(target)
     }
 
@@ -526,53 +526,6 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    // The module's shared `element/2` error raisers: `from_guard` first restores the arguments
-    // the guard fragment copied to x2 and x3.
-    fn element_error_labels(&mut self) -> (Label, Label) {
-        if let Some(labels) = self.element_error {
-            return labels;
-        }
-        let labels = (self.code.new_label(), self.code.new_label());
-        self.element_error = Some(labels);
-        labels
-    }
-
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_handle_element_error_shared),
-    // OTP-29.1.1: raises `badarg` with erlang:element/2 as the top frame and the position and
-    // tuple as the arguments. The return address of the calling `bl` names the source line.
-    pub(crate) fn emit_element_error_stubs(
-        &mut self,
-        from_guard: Label,
-        direct: Label,
-    ) -> Result<(), ModuleError> {
-        let badarg = arinsal_term::Term::atom(
-            arinsal_term::global_atoms()
-                .intern("badarg")
-                .map_err(|_| ModuleError::InvalidOperand("badarg atom"))?,
-        )
-        .tagged_word();
-        self.code.bind(from_guard)?;
-        self.code.emit(|e| {
-            e.mov_reg(ARG1, Gpr::x(2))?;
-            e.mov_reg(ARG2, Gpr::x(3))
-        })?;
-        self.code.bind(direct)?;
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(25), ARG1)?;
-            e.mov_reg(Gpr::x(26), ARG2)
-        })?;
-        let mfa = self.guard_mfa(0)?;
-        self.code.emit(|e| {
-            e.mov_const(TMP2, crate::exc::EXC_BADARG)?;
-            e.str_uoff(TMP2, Gpr::x(21), process::FREASON as u32)?;
-            e.mov_const(TMP2, badarg)?;
-            e.str_uoff(TMP2, Gpr::x(21), process::FVALUE as u32)?;
-            // `emit_raise_exception(&element_mfa)`: the MFA travels in ARG4.
-            e.mov_const(Gpr::x(3), mfa as u64)
-        })?;
-        self.branch_error_from_lr_preserving_bif()
-    }
-
     /// Emits `element/2` with the position test and tuple walk in the shared guard fragment.
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_element), OTP-29.1.1.
     pub(crate) fn emit_bif_element_shared(
@@ -582,7 +535,6 @@ impl BeamModuleAssembler {
         tuple: TypedArg,
         destination: ArgVal,
     ) -> Result<(), ModuleError> {
-        let (from_guard, direct) = self.element_error_labels();
         // Port of instr_guard_bifs.cpp:585-640: a lookup table in a literal tuple indexed by an
         // integer needs neither a tuple test nor, for a known range, a bounds test.
         if pos.exact_type(type_id::INTEGER)
@@ -625,7 +577,7 @@ impl BeamModuleAssembler {
                 } else {
                     self.mov_var(ARG1, p)?;
                     self.mov_var(ARG2, t)?;
-                    self.code.bl(direct)?;
+                    self.fragment_call(self.ga(GlobalLabels::HandleElementErrorShared))?;
                 }
             }
             self.code.bind(next)?;
@@ -666,7 +618,7 @@ impl BeamModuleAssembler {
                 self.code.bind(local_fail)?;
                 self.mov_arg_to_reg(ARG1, pos.val)?;
                 self.mov_var(ARG2, tuple_reg)?;
-                self.code.bl(direct)?;
+                self.fragment_call(self.ga(GlobalLabels::HandleElementErrorShared))?;
                 self.code.bind(good)?;
             }
             let offset = (position << 3) as i64 - 2;
@@ -711,22 +663,22 @@ impl BeamModuleAssembler {
             self.code.bind(bad)?;
             self.mov_var(ARG1, p)?;
             self.mov_var(ARG2, t)?;
-            self.code.bl(direct)?;
+            self.fragment_call(self.ga(GlobalLabels::HandleElementErrorShared))?;
             self.code.bind(good)?;
             self.code
                 .emit(|e| e.ldr_regoff(output, TMP1, Gpr::x(10), 3))?;
             return self.store_guard_result(destination, output);
         }
+        // Too much code to inline: call a helper fragment.
         let (p, t) = self.load_two_sources(pos.val, ARG1, tuple.val, ARG2)?;
         self.mov_var(ARG1, p)?;
         self.mov_var(ARG2, t)?;
-        let target = self.element_guard_shared;
-        self.fragment_call(target)?;
         if fail != 0 {
+            self.fragment_call(self.ga(GlobalLabels::BifElementGuardShared))?;
             let fail_label = self.label(fail);
             self.code.cbz(ARG1, fail_label)?;
         } else {
-            self.code.cbz(ARG1, from_guard)?;
+            self.fragment_call(self.ga(GlobalLabels::BifElementBodyShared))?;
         }
         self.store_guard_result(destination, ARG1)
     }

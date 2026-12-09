@@ -13,7 +13,7 @@
 pub(crate) mod raw;
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
 use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
 
@@ -96,7 +96,7 @@ pub(crate) struct ErtsRunQueue {
     /// `rq->woken`: cleared when entering `scheduler_wait` (`erl_process.c:2940`).
     pub(crate) woken: AtomicI32,
     /// `rq->check_balance_reds`: countdown to the next balance check.
-    pub(crate) check_balance_reds: AtomicI64,
+    pub(crate) check_balance_reds: AtomicI32,
     /// `rq->full_reds_history_sum` and `rq->full_reds_history[]`, guarded by `mtx`.
     full_reds_history: raw::FullRedsHistory,
     /// `rq->out_of_work_count`: cleared on balance statistics reset (`erl_process.c:5450`).
@@ -128,7 +128,7 @@ impl ErtsRunQueue {
             scheduler: AtomicPtr::new(std::ptr::null_mut()),
             waiting: AtomicI32::new(0),
             woken: AtomicI32::new(0),
-            check_balance_reds: AtomicI64::new(crate::balance::CALL_CHECK_BALANCE_REDS),
+            check_balance_reds: AtomicI32::new(crate::balance::CALL_CHECK_BALANCE_REDS),
             full_reds_history: raw::FullRedsHistory::new(),
             out_of_work_count: AtomicI32::new(0),
             wakeup_other: AtomicI32::new(0),
@@ -248,13 +248,13 @@ impl<'a> LockedRunQueue<'a> {
 
     /// Read the run queue's history sum and selected slot while holding `rq->mtx`.
     // Port of erts/emulator/beam/erl_process.c:4988-4991 (check_balance), OTP-29.1.1.
-    pub(crate) fn full_reds_history_sample(&self, index: usize) -> (i64, i64) {
+    pub(crate) fn full_reds_history_sample(&self, index: usize) -> (i32, i32) {
         self.owner.full_reds_history.sample(&self.guard, index)
     }
 
     /// Write the run queue's history sum and selected slot while holding `rq->mtx`.
     // Port of erts/emulator/beam/erl_process.c:5443-5446 (check_balance), OTP-29.1.1.
-    pub(crate) fn set_full_reds_history_sample(&mut self, index: usize, sum: i64, change: i64) {
+    pub(crate) fn set_full_reds_history_sample(&mut self, index: usize, sum: i32, change: i32) {
         self.owner
             .full_reds_history
             .set_sample(&self.guard, index, sum, change);
@@ -345,6 +345,11 @@ impl<'a> LockedRunQueue<'a> {
         }
     }
 
+    /// `rq->ports.start != NULL`: `ports.info.len` counts the listed ports under `rq->mtx`.
+    pub(crate) fn has_ports(&self) -> bool {
+        self.owner.len(crate::balance::PORT_PRIO_LEVEL) != 0
+    }
+
     pub(crate) fn pop_port(&mut self) -> Option<PortPtr> {
         let port = self.owner.ports.pop(&self.guard)?;
         self.owner.sub_len(crate::balance::PORT_PRIO_LEVEL, 1);
@@ -368,11 +373,12 @@ impl<'a> LockedRunQueue<'a> {
         Some(ops)
     }
 
+    /// Append misc ops evacuated from another run queue. erts marks the queue non-empty here but
+    /// leaves `ERTS_RUNQ_FLG_MISC_OP` alone.
     // Port of erts/emulator/beam/erl_process.c:4337-4345 (evacuate_run_queue), OTP-29.1.1.
     pub(crate) fn append_misc_ops(&mut self, ops: raw::MiscOpList) {
         self.owner.misc.append_list(&self.guard, ops);
         self.owner.non_empty_runq();
-        self.owner.set_rq_flag(crate::balance::FLG_MISC_OP);
     }
 
     pub(crate) fn detach_misc_ops(&mut self, max: usize) -> Option<Box<raw::MiscOp>> {

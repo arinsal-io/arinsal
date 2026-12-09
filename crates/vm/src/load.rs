@@ -4,7 +4,7 @@
 use super::*;
 use crate::code_ix::erts_active_code_ix;
 use crate::module::{erts_put_module, module_table_sz};
-use arinsal_term::global_atoms;
+use arinsal_beamops::PLEASE_RECOMPILE;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod raw;
@@ -25,11 +25,8 @@ pub(crate) fn erts_alloc_loader_state() -> arinsal_term::MagicBin {
 
 /// Failure while preparing BEAM code before staging.
 pub(crate) enum PrepareLoadingError {
-    /// `BeamLoadError` of `erts_prepare_loading`: the `beam_load.c` line and the message.
-    Load {
-        line: u16,
-        text: String,
-    },
+    /// `BeamLoadError` of `erts_prepare_loading`, already reported at its site.
+    Load(arinsal_beamops::LoadCodeError),
     Compile(arinsal_beamjit::CompileError),
 }
 
@@ -37,7 +34,7 @@ impl PrepareLoadingError {
     /// Converts a host loader failure to the VM's module-load error.
     pub(crate) fn into_vm_error(self) -> VmError {
         match self {
-            Self::Load { text, .. } => VmError::Load(text),
+            Self::Load(error) => VmError::Load(error.text),
             Self::Compile(error) => VmError::Load(error.to_string()),
         }
     }
@@ -95,16 +92,12 @@ fn install_record_definitions(beam: &BeamFile) {
     }
 }
 
-/// `PLEASE_RECOMPILE`.
-const PLEASE_RECOMPILE: &str = concat!(
-    "please re-compile this module with an Erlang/OTP ",
-    env!("ARINSAL_OTP_RELEASE"),
-    " compiler or update your Erlang/OTP version"
-);
-
 /// The `BeamLoadError0` `erts_prepare_loading` makes of a `beamfile_read` failure.
 // Port of erts/emulator/beam/beam_load.c:143-179 (erts_prepare_loading), OTP-29.1.1.
-fn beamfile_read_error(error: arinsal_beamops::BeamFileReadError) -> PrepareLoadingError {
+fn beamfile_read_error(
+    stp: &arinsal_beamops::LoaderState,
+    error: arinsal_beamops::BeamFileReadError,
+) -> PrepareLoadingError {
     use arinsal_beamops::BeamFileReadError as E;
     let (line, text) = match error {
         E::CorruptFileHeader => (146, "corrupt file header"),
@@ -125,10 +118,7 @@ fn beamfile_read_error(error: arinsal_beamops::BeamFileReadError) -> PrepareLoad
         E::CorruptDebugTable => (176, "corrupt BEAM debug information table"),
         E::CorruptRecordTable => (178, "corrupt record table"),
     };
-    PrepareLoadingError::Load {
-        line,
-        text: text.to_owned(),
-    }
+    PrepareLoadingError::Load(stp.beam_load_error(line, text))
 }
 
 // VM load implementation.
@@ -175,35 +165,33 @@ pub(crate) fn erts_prepare_loading(
 ) -> Result<(), PrepareLoadingError> {
     stp.set_module(module, group_leader);
     let state = stp.stp_mut();
-    arinsal_beamops::beamfile_read(bytes, &mut state.beam).map_err(beamfile_read_error)?;
+    if let Err(error) = arinsal_beamops::beamfile_read(bytes, &mut state.beam) {
+        return Err(beamfile_read_error(state, error));
+    }
     let beam = &state.beam;
     if beam.module != Term::atom(module) {
-        let name = global_atoms().text(beam.module_atom()).unwrap_or_default();
-        return Err(PrepareLoadingError::Load {
-            line: 186,
-            text: format!("module name in object code is {name}"),
-        });
+        let mut text = b"module name in object code is ".to_vec();
+        text.extend(crate::erl_printf::printf_t(beam.module, -1));
+        let text = String::from_utf8_lossy(&text).into_owned();
+        return Err(PrepareLoadingError::Load(state.beam_load_error(186, text)));
     }
     let max_opcode = beam.code.max_opcode;
     if max_opcode as usize > arinsal_beamops::MAX_GENERIC_OPCODE {
-        return Err(PrepareLoadingError::Load {
-            line: 190,
-            text: format!(
-                "This BEAM file was compiled for a later version of the runtime system than the \
-                 current (Erlang/OTP {}).\n  To fix this, {PLEASE_RECOMPILE}.\n  (Use of opcode \
-                 {max_opcode}; this emulator supports only up to {}.)",
-                env!("ARINSAL_OTP_RELEASE"),
-                arinsal_beamops::MAX_GENERIC_OPCODE
-            ),
-        });
+        let text = format!(
+            "This BEAM file was compiled for a later version of the runtime system than the \
+             current (Erlang/OTP {}).\n  To fix this, {PLEASE_RECOMPILE}.\n  (Use of opcode \
+             {max_opcode}; this emulator supports only up to {}.)",
+            env!("ARINSAL_OTP_RELEASE"),
+            arinsal_beamops::MAX_GENERIC_OPCODE
+        );
+        return Err(PrepareLoadingError::Load(state.beam_load_error(190, text)));
     } else if max_opcode < arinsal_beamops::erts_tables::GENOP_SWAP_2 {
         // A file of OTP 22 or earlier: OTP 23 to 29 set the highest opcode to at least `swap`.
-        return Err(PrepareLoadingError::Load {
-            line: 220,
-            text: "This BEAM file was compiled for an old version of the runtime system.\n  To \
-                   fix this, please re-compile this module with Erlang/OTP 25 or later.\n"
-                .to_owned(),
-        });
+        return Err(PrepareLoadingError::Load(state.beam_load_error(
+            220,
+            "This BEAM file was compiled for an old version of the runtime system.\n  To fix \
+             this, please re-compile this module with Erlang/OTP 25 or later.\n",
+        )));
     }
     crate::beam_load::load_code(state, bytes)
 }

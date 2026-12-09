@@ -77,6 +77,14 @@ pub(crate) fn send_error_to_logger_str(gleader: Term, text: &str) {
     do_send_to_logger(Term::atom(atoms::ERROR), gleader, text);
 }
 
+/// `erts_send_error_to_logger(gleader, dsbuf)`: the text with the caller's group leader.
+// Port of erts/emulator/beam/utils.c (erts_send_error_to_logger), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "Rust" fn erts_send_error_to_logger(gleader: Term, text: &str) {
+    send_error_to_logger_str(gleader, text);
+}
+const _: arinsal_beamops::ErtsSendErrorToLoggerFn = erts_send_error_to_logger;
+
 /// `erts_send_error_to_logger_nogl`: no group leader.
 // Port of erts/emulator/beam/utils.c (erts_send_error_to_logger_nogl), OTP-29.1.1.
 #[unsafe(no_mangle)]

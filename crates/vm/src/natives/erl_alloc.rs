@@ -293,7 +293,7 @@ fn allocated_area_values() -> [(&'static str, usize, [u64; 2]); 19] {
         (
             "port_table",
             1,
-            [crate::port::erts_port().memory_bytes(), 0],
+            [crate::port::erts_port().erts_ptab_mem_size(), 0],
         ),
         (
             "ets_misc",

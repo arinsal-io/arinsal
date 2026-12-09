@@ -4,6 +4,7 @@
 use super::beam_asm::{
     NUM_REGISTER_BACKED_XREGS, NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP, TMP1, is_register_backed,
 };
+use crate::beam_asm_global::GlobalLabels;
 use crate::common::args::Type;
 pub use crate::common::beam_code::BeamCodeHeader;
 use crate::common::types::{ArgType, BeamModuleAssemblerCommon};
@@ -181,27 +182,32 @@ pub struct BeamModuleAssembler {
     /// Literal relocations to read-only words: (literal id, word index).
     pub(super) rodata_pointer_patches: Vec<(usize, usize)>,
     /// `literals[index].patches`: literal table index to the words holding the literal.
-    pub(super) literals: std::collections::HashMap<i64, Vec<Patch>>,
+    pub(super) literals: crate::common::types::StdUnorderedMap<i64, Vec<Patch>>,
     /// `strings` patch offsets and their literal-pool relocation IDs.
     strings: Vec<(u64, usize)>,
     /// `imports[index].patches`: import table index to literal-pool relocation IDs.
-    pub(super) imports: std::collections::HashMap<u32, Vec<usize>>,
+    pub(super) imports: crate::common::types::StdUnorderedMap<u32, Vec<usize>>,
     pub(super) lambdas: IdMap<Vec<usize>>,
-    /// `beam`: the file the assembler is currently emitting.
+    /// `beam`: the file the assembler emits, set by the constructor.
     pub(crate) beam_file: crate::common::raw::BeamFileRef,
-    /// `beam->types.entries`, indexed by the type index carried in typed register operands.
-    beam_types: Vec<ArgType>,
+    /// Test support: the file `beam` points at when a test supplies none.
+    #[cfg(test)]
+    pub(crate) test_file: crate::common::raw::TestBeamFile,
     /// Inline text-data relocations to module code labels.
     pub(super) code_label_patches: Vec<(usize, Label)>,
     pub(super) reg_cache: crate::regcache::RegCache,
-    /// Failure label of the arithmetic instruction being emitted (0: raise the error).
-    pub(super) arith_fail: u32,
+    /// `ga`: the address of every global fragment (`ga->get_<fragment>()`), indexed by
+    /// [`GlobalLabels`].
+    ga: Vec<Option<usize>>,
+    /// `bif_table[e->bif_number].f` of the `call_bif_mfa` being emitted, resolved by the loader.
+    current_bif_mfa_function: Option<usize>,
+    /// The `send/2` trap export and BIF of the `send` being emitted, resolved by the loader.
+    send_target: Option<(usize, usize)>,
     labels: LabelIds,
     defined: DefinedLabels,
     lambda_labels: IdMap<Label>,
     lambda_specs: IdMap<(u32, u8, u8)>,
     pub(super) defined_lambdas: IdMap<()>,
-    pub(crate) yield_label: Label,
     /// Arity of the function being emitted: the live X registers at its `i_test_yield`.
     function_arity: u8,
     /// Whether this host can execute AArch64 Large System Extension atomics.
@@ -211,28 +217,8 @@ pub struct BeamModuleAssembler {
     /// Shared fragment call targets in first-use order: the stubs are emitted in that order, so
     /// the layout does not depend on hash order.
     dispatch_fragments: Vec<(usize, Label)>,
-    /// Address of the process-wide `arith_compare_shared` fragment (0: not installed).
-    pub(crate) arith_compare_shared: usize,
-    /// Address of the process-wide exact-list comparison fragment (0: not installed).
-    pub(crate) eq_exact_list_shared: usize,
-    /// Address of the process-wide `bif_element_guard_shared` fragment (0: not installed).
-    pub(crate) element_guard_shared: usize,
     /// Shared `element/2` error raisers (entered after the guard fragment failed, entered with
     /// the arguments in x0 and x1), bound in `finalize` when used.
-    pub(crate) element_error: Option<(Label, Label)>,
-    /// Out-of-line `i_test_yield` continuations (stub, continuation, live X registers).
-    yield_stubs: Vec<(Label, Label, u8)>,
-    /// Process-wide yield fragments: `dispatch_return`, `i_test_yield_shared` and
-    /// `context_switch_simplified`. Zero addresses are used only by standalone assembler tests.
-    pub(super) yield_fragments: crate::beam_asm_global::YieldEntries,
-    /// Address of the process-wide `call_nif_yield_helper` fragment that `call_nif` jumps to
-    /// (0: not installed).
-    call_nif_yield_helper: usize,
-    /// Process-wide `handle_map_get_badmap`, `handle_map_get_badkey` and
-    /// `handle_map_size_error` fragments. Unset in assemblers that run without a VM.
-    pub(super) map_error_fragments: Option<(usize, usize, usize)>,
-    /// Process-wide `i_length_*_shared` and `i_bif_*_shared` fragments (0: not installed).
-    pub(super) bif_fragments: crate::raise_frag::BifFragments,
     /// Offset right after the current function's entry label (its `i_breakpoint_trampoline`).
     entry_offset: Option<usize>,
     entry_label: Option<Label>,
@@ -245,8 +231,6 @@ pub struct BeamModuleAssembler {
     rodata: Vec<(&'static str, Vec<u8>)>,
     /// Return address of the latest emitted native exception branch, as used by `emit_line`.
     pub(super) last_error_offset: usize,
-    /// Line, live count and word offset recorded by `i_debug_line` until its trampoline.
-    pending_debug_line: Option<(u32, u16)>,
     next_fresh_label: u32,
     /// `logger`: the `+JDdump` listing (`setLogger(<module>.asm)`), written at codegen.
     logger: Option<(std::path::PathBuf, String)>,
@@ -257,6 +241,8 @@ pub struct BeamModuleAssembler {
     current_label: u32,
     /// `on_load`: the entry label of the `-on_load` function.
     on_load: Option<u32>,
+    /// `code_end`: bound by `int_code_end` at the end of the last function.
+    code_end: Option<Label>,
     /// The code holder after `codegen`: where the module was placed, which the `getCode` and
     /// `patch*` calls of the loader resolve labels and patch sites against.
     placed: Option<Placed>,
@@ -300,8 +286,8 @@ pub fn emit_dispatch_stub(
 }
 
 impl BeamModuleAssemblerCommon for BeamModuleAssembler {
-    fn beam_types(&self) -> &[ArgType] {
-        &self.beam_types
+    fn beam_type_entry(&self, index: u32) -> ArgType {
+        self.beam_file.type_entry(index)
     }
 
     fn beamfile_get_literal(&self, index: i64) -> u64 {
@@ -324,19 +310,26 @@ pub fn beamasm_emit_call_nif(
     normal_fptr: u64,
     lib: u64,
     dirty_fptr: u64,
-    call_nif_yield_helper: usize,
+    ga: &crate::beam_asm_global::BeamGlobalAssembler,
     buf: &mut [u8; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES],
 ) -> Result<(), ModuleError> {
-    let mut ba = BeamModuleAssembler::new();
-    ba.set_call_nif_yield_helper(call_nif_yield_helper);
-    ba.emit_i_func_label(1)?;
+    let mut ba = BeamModuleAssembler::new(ga);
+    ba.emit_i_func_label(ArgVal::label(1))?;
     // The stub starts at the aligned label; a fresh assembler pads before it.
     let start = ba.code.offset();
-    ba.emit_i_func_info(1, module, function, arity)?;
-    ba.emit_i_entry_label(2)?;
-    ba.emit_i_breakpoint_trampoline(0)?;
-    ba.emit_call_nif(normal_fptr, lib, dirty_fptr)?;
-    ba.flush_dispatch_fragments()?;
+    ba.emit_i_func_info(
+        ArgVal::word(1),
+        ArgVal::immed(module),
+        ArgVal::immed(function),
+        ArgVal::word(u64::from(arity)),
+    )?;
+    ba.emit_aligned_label(ArgVal::label(2), ArgVal::word(8))?;
+    ba.emit_i_breakpoint_trampoline()?;
+    ba.emit_call_nif(
+        ArgVal::word(normal_fptr),
+        ArgVal::word(lib),
+        ArgVal::word(dirty_fptr),
+    )?;
     let words = ba.code.finish()?;
     let size = words.len() * 4 - start;
     if size > buf.len() {
@@ -359,19 +352,83 @@ pub fn beamasm_emit_call_nif(
 /// erts `EXC_FUNCTION_CLAUSE` (error.h: `(6 << EXC_OFFSET) | EXC_ERROR`), OTP-29.1.1.
 pub use crate::exc::EXC_FUNCTION_CLAUSE;
 
-impl Default for BeamModuleAssembler {
-    fn default() -> Self {
-        Self::new()
+impl BeamModuleAssembler {
+    /// `BeamModuleAssembler::emit(specific_op, args)`: the generated `beamasm_emit.h` switch
+    /// calls the `emit_<name>` of `opc[specific_op]` with its massaged operands.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:443-463 (BeamModuleAssembler::emit),
+    // OTP-29.1.1.
+    pub fn emit(&mut self, specific_op: usize, args: &[ArgVal]) -> Result<(), ModuleError> {
+        if self.has_logger()
+            && let Some((name, _)) = arinsal_beamops::specific_op(specific_op as u16)
+        {
+            self.comment(name);
+        }
+        // `tbz`/`tbnz` reach only ±32KB: each instruction flushes the veneers of forward short
+        // branches before they fall out of range.
+        self.check_pending_stubs()?;
+        arinsal_beamops::beamasm_emit!(self, specific_op, args)
+    }
+
+    /// `ga->get_<fragment>()`.
+    pub(crate) fn ga(&self, label: crate::beam_asm_global::GlobalLabels) -> usize {
+        self.ga
+            .get(label as usize)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| panic!("global fragment {label:?} is not emitted"))
+    }
+
+    /// The `call_bif_mfa` BIF the loader resolved for the next `emit_call_bif_mfa`.
+    pub fn set_call_bif_mfa_function(&mut self, function: usize) {
+        self.current_bif_mfa_function = Some(function);
+    }
+
+    /// The `send/2` trap export and BIF the loader resolved for the next `emit_send`.
+    pub fn set_send_target(&mut self, export: usize, function: usize) {
+        self.send_target = Some((export, function));
+    }
+
+    /// `current_bif_mfa_function`, taken by `emit_call_bif_mfa`.
+    pub(crate) fn take_call_bif_mfa_function(&mut self) -> Result<usize, ModuleError> {
+        self.current_bif_mfa_function
+            .take()
+            .ok_or(ModuleError::InvalidOperand(
+                "call_bif_mfa was not resolved by the loader",
+            ))
+    }
+
+    /// `send_target`, taken by `emit_send`.
+    pub(crate) fn take_send_target(&mut self) -> Result<(usize, usize), ModuleError> {
+        self.send_target.take().ok_or(ModuleError::InvalidOperand(
+            "send target was not resolved by the loader",
+        ))
+    }
+
+    /// An operand with its compiler type: `getTypeEntry` of a typed register, the
+    /// `getTypeUnion` of a literal, otherwise any type.
+    // Port of erts/emulator/beam/jit/beam_jit_common.hpp:229-282 (getTypeEntry, getTypeUnion),
+    // OTP-29.1.1.
+    pub(crate) fn typed_arg(&self, arg: ArgVal) -> crate::types::TypedArg {
+        let ty = match arg.ty {
+            Type::XReg | Type::YReg if arg.type_index() != 0 => self.get_type_entry(arg),
+            Type::Literal => ArgType {
+                union_bits: self.get_type_union(arg),
+                min: None,
+                max: None,
+                unit: 1,
+            },
+            _ => ArgType::ANY,
+        };
+        crate::types::TypedArg::new(arg, ty)
+    }
+
+    /// `beam->checksum`'s module: the module atom of the file being emitted.
+    pub(crate) fn module_atom(&self) -> arinsal_term::Atom {
+        self.beam_file.module_atom()
     }
 }
 
 impl BeamModuleAssembler {
-    /// Installs the module's compiler type table for range based instruction selection.
-    // Port of erts/emulator/beam/jit/beam_asm_module.cpp:84-104, OTP-29.1.1.
-    pub fn set_beam_types(&mut self, beam_types: Vec<ArgType>) {
-        self.beam_types = beam_types;
-    }
-
     /// `beamfile_get_literal(beam, index)`.
     // Port of erts/emulator/beam/beam_file.c:1977-1990 (beamfile_get_literal), OTP-29.1.1.
     pub fn beamfile_get_literal(&self, index: i64) -> u64 {
@@ -516,14 +573,10 @@ impl BeamModuleAssembler {
         })
     }
 
-    /// Loads `erts_this_node->sysname`; `this_node` is the address of `erts_this_node`.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:701-705, OTP-29.1.1.
-    pub fn emit_node(&mut self, dst: ArgVal, this_node: usize) -> Result<(), ModuleError> {
-        if this_node == 0 {
-            return Err(ModuleError::InvalidOperand(
-                "erts_this_node address is missing",
-            ));
-        }
+    /// Loads `erts_this_node->sysname`.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_node), OTP-29.1.1.
+    pub fn emit_node(&mut self, dst: ArgVal) -> Result<(), ModuleError> {
+        let this_node = arinsal_term::erts_this_node_addr();
         self.code.emit(|e| {
             e.mov_const(Gpr::x(8), this_node as u64)?;
             e.ldr_uoff(Gpr::x(8), Gpr::x(8), 0)?;
@@ -536,22 +589,37 @@ impl BeamModuleAssembler {
         self.store_register(dst, Gpr::x(8))
     }
 
-    /// Creates an empty module assembler.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:84-104, OTP-29.1.1
-    pub fn new() -> Self {
-        let mut code = CodeBuffer::new();
-        let yield_label = code.new_label();
-        Self {
+    /// `BeamModuleAssembler(ga, mod, num_labels)`: a module assembler without a code header
+    /// (the NIF stub of `beamasm_emit_call_nif`), whose code calls the fragments of `ga`.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:275-280 (BeamModuleAssembler::
+    // BeamModuleAssembler, `ga(_ga)`), OTP-29.1.1.
+    pub fn new(ga: &crate::beam_asm_global::BeamGlobalAssembler) -> Self {
+        let mut this = Self::blank();
+        this.ga = crate::beam_asm_global::GLOBAL_LABELS
+            .iter()
+            .map(|&label| ga.get_ptr(label))
+            .collect();
+        this
+    }
+
+    /// The members of a module assembler before `ga` and the code header are set.
+    pub(crate) fn blank() -> Self {
+        let code = CodeBuffer::new();
+        let assembler = Self {
             code,
             rodata_words: Vec::new(),
             rodata_label_patches: Vec::new(),
             rodata_pointer_patches: Vec::new(),
-            literals: std::collections::HashMap::new(),
+            literals: Default::default(),
             strings: Vec::new(),
-            imports: std::collections::HashMap::new(),
+            imports: Default::default(),
             lambdas: IdMap::default(),
             beam_file: Default::default(),
-            beam_types: vec![ArgType::ANY],
+            #[cfg(test)]
+            test_file: crate::common::raw::TestBeamFile::new(),
+            ga: Vec::new(),
+            current_bif_mfa_function: None,
+            send_target: None,
             code_label_patches: Vec::new(),
             reg_cache: crate::regcache::RegCache::new(SCHEDULER_REGS, E),
             labels: LabelIds::default(),
@@ -559,34 +627,33 @@ impl BeamModuleAssembler {
             lambda_labels: IdMap::default(),
             lambda_specs: IdMap::default(),
             defined_lambdas: IdMap::default(),
-            yield_label,
             function_arity: 0,
             coverage_lse: has_lse_at_runtime(),
             catch_patches: Vec::new(),
             dispatch_fragments: Vec::new(),
-            yield_stubs: Vec::new(),
-            yield_fragments: crate::beam_asm_global::YieldEntries::default(),
-            call_nif_yield_helper: 0,
-            arith_compare_shared: 0,
-            eq_exact_list_shared: 0,
-            element_guard_shared: 0,
-            element_error: None,
-            map_error_fragments: None,
-            bif_fragments: crate::raise_frag::BifFragments::default(),
             entry_offset: None,
             entry_label: None,
             code_header: None,
             rodata: Vec::new(),
             last_error_offset: 0,
-            arith_fail: 0,
-            pending_debug_line: None,
             next_fresh_label: 0x7000_0000,
             logger: None,
             functions: Vec::new(),
             current_label: 0,
             on_load: None,
+            code_end: None,
             placed: None,
-        }
+        };
+        #[cfg(test)]
+        let assembler = assembler.with_test_file();
+        assembler
+    }
+
+    /// Test support: `beam` points at the assembler's own file until a test supplies one.
+    #[cfg(test)]
+    fn with_test_file(mut self) -> Self {
+        self.beam_file = self.test_file.beam_file_ref();
+        self
     }
 
     /// `setLogger(path)`: the listing of the module goes to `path` when the file can be
@@ -645,8 +712,21 @@ impl BeamModuleAssembler {
     /// bound as `code_header`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:84-102 (BeamModuleAssembler::
     // BeamModuleAssembler), OTP-29.1.1.
-    pub fn with_code_header(num_functions: usize) -> Result<Self, ModuleError> {
-        let mut this = Self::new();
+    pub fn with_code_header(
+        ga: &crate::beam_asm_global::BeamGlobalAssembler,
+        num_functions: usize,
+        beam: crate::common::BeamFileRef,
+    ) -> Result<Self, ModuleError> {
+        let mut this = Self::new(ga);
+        // `beam(file)`; a test assembler without a file keeps its own.
+        #[cfg(test)]
+        if !beam.is_null() {
+            this.beam_file = beam;
+        }
+        #[cfg(not(test))]
+        {
+            this.beam_file = beam;
+        }
         let code_header = this.code.new_label();
         this.code.emit(|e| e.align(2))?;
         this.code.bind(code_header)?;
@@ -731,7 +811,12 @@ impl BeamModuleAssembler {
         specs.sort_unstable_by_key(|spec| spec.0);
         for (index, target, arity, free) in specs {
             if free != 0 && !self.defined_lambdas.contains_key(&index) {
-                self.emit_i_lambda_trampoline(index, target, arity, free)?;
+                self.emit_i_lambda_trampoline(
+                    ArgVal::fun_entry(index),
+                    ArgVal::label(target),
+                    ArgVal::word(u64::from(arity)),
+                    ArgVal::word(u64::from(free)),
+                )?;
             }
         }
         Ok(())
@@ -745,21 +830,27 @@ impl BeamModuleAssembler {
     /// `i_func_info` slot.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:550-559 (emit_aligned_label and
     // emit_i_func_label), OTP-29.1.1.
-    pub fn emit_i_func_label(&mut self, id: u32) -> Result<(), ModuleError> {
+    pub fn emit_i_func_label(&mut self, label: ArgVal) -> Result<(), ModuleError> {
         self.flush_last_error()?;
-        while !self.code.offset().is_multiple_of(8) {
+        self.align_code(8)?;
+        self.emit_label(label)
+    }
+
+    /// `a.align(AlignMode::kCode, alignment)`: NOP padding up to `alignment` bytes.
+    fn align_code(&mut self, alignment: usize) -> Result<(), ModuleError> {
+        while !self.code.offset().is_multiple_of(alignment) {
             self.code.emit(|e| {
                 e.nop();
                 Ok(())
             })?;
         }
-        self.emit_label(id)?;
         Ok(())
     }
 
     /// Binds a BEAM label at the current offset.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:541-548 (emit_label), OTP-29.1.1.
-    pub fn emit_label(&mut self, id: u32) -> Result<(), ModuleError> {
+    pub fn emit_label(&mut self, label: ArgVal) -> Result<(), ModuleError> {
+        let id = label.val as u32;
         if self.defined.insert(id) {
             return Err(ModuleError::DuplicateLabel(id));
         }
@@ -773,14 +864,28 @@ impl BeamModuleAssembler {
     /// function.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:561-563 (emit_on_load),
     // OTP-29.1.1.
-    pub fn emit_on_load(&mut self) {
+    pub fn emit_on_load(&mut self) -> Result<(), ModuleError> {
         self.on_load = Some(self.current_label);
+        Ok(())
     }
 
     /// Returns a label id that no BEAM label uses, for code the compiler synthesizes.
     pub fn fresh_label_id(&mut self) -> u32 {
         self.next_fresh_label += 1;
         self.next_fresh_label
+    }
+
+    /// `aligned_label Label Alignment`: the function entry (ops.tab rewrites `func_prologue`
+    /// to it), bound after `Alignment` bytes of padding.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:550-554 (emit_aligned_label),
+    // OTP-29.1.1.
+    pub fn emit_aligned_label(
+        &mut self,
+        label: ArgVal,
+        alignment: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.align_code(alignment.val as usize)?;
+        self.emit_i_entry_label(label.val as u32)
     }
 
     /// Binds the aligned entry label without changing the owning function label.
@@ -795,41 +900,6 @@ impl BeamModuleAssembler {
         self.entry_label = Some(label);
         self.entry_offset = Some(self.code.offset());
         Ok(())
-    }
-
-    /// Installs the process-wide `arith_compare_shared` fragment, so relational and loose
-    /// equality tests keep only their small fast path inline.
-    pub fn set_arith_compare_shared(&mut self, fragment: usize) {
-        self.arith_compare_shared = fragment;
-    }
-
-    /// Installs the process-wide exact-list comparison fragment used for immediate-list literals.
-    pub fn set_eq_exact_list_shared(&mut self, fragment: usize) {
-        self.eq_exact_list_shared = fragment;
-    }
-
-    /// Installs the process-wide `bif_element_guard_shared` fragment, so `element/2` keeps only
-    /// its constant-position fast path inline.
-    pub fn set_element_guard_shared(&mut self, fragment: usize) {
-        self.element_guard_shared = fragment;
-    }
-
-    /// Installs the process-wide `i_length_*_shared` and `i_bif_*_shared` fragments.
-    pub fn set_bif_fragments(&mut self, fragments: crate::raise_frag::BifFragments) {
-        self.bif_fragments = fragments;
-    }
-
-    /// Installs the process-wide `handle_map_get_badmap`, `handle_map_get_badkey` and
-    /// `handle_map_size_error` fragments so a failing `map_get/2` or `map_size/1` calls them
-    /// instead of carrying the runtime call inline.
-    pub fn set_map_error_fragments(&mut self, badmap: usize, badkey: usize, size_error: usize) {
-        self.map_error_fragments = Some((badmap, badkey, size_error));
-    }
-
-    /// Installs the process-wide fragments (`dispatch_return`, `i_test_yield_shared`,
-    /// `context_switch_simplified`, `garbage_collect`) so the module keeps no copy of them.
-    pub fn set_yield_fragments(&mut self, entries: crate::beam_asm_global::YieldEntries) {
-        self.yield_fragments = entries;
     }
 
     /// Emits `b.cond` to this module's dispatch stub of the process-wide fragment `target`.
@@ -889,11 +959,12 @@ impl BeamModuleAssembler {
     /// branch becomes a NOP and the fragment runs the breakpoint, then returns to `next`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:231-250
     // (emit_i_breakpoint_trampoline), OTP-29.1.1.
-    pub fn emit_i_breakpoint_trampoline(&mut self, fragment: usize) -> Result<(), ModuleError> {
+    pub fn emit_i_breakpoint_trampoline(&mut self) -> Result<(), ModuleError> {
         self.emit_enter_frame()?;
         let next = self.code.new_label();
         self.code.b(next)?;
-        if fragment != 0 {
+        if self.code_header.is_some() {
+            let fragment = self.ga(GlobalLabels::IBreakpointTrampolineShared);
             self.fragment_call(fragment)?;
         } else {
             // A NIF stub (no code header): the trampoline is never used as-is, but its space
@@ -916,17 +987,15 @@ impl BeamModuleAssembler {
     /// line-breakpoint trampoline so its branch can be rewritten atomically.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3203-3222 (emit_i_debug_line),
     // OTP-29.1.1.
-    pub fn emit_i_debug_line(&mut self, line: u32, live: u16) -> Result<(), ModuleError> {
-        self.pending_debug_line = Some((line, live));
-        self.code
-            .emit(|e| e.mov_const(Gpr::x(8), u64::from(live)))?;
-        while !self.code.offset().is_multiple_of(8) {
-            self.code.emit(|e| {
-                e.nop();
-                Ok(())
-            })?;
-        }
-        Ok(())
+    pub fn emit_i_debug_line(
+        &mut self,
+        _loc: ArgVal,
+        _index: ArgVal,
+        live: ArgVal,
+    ) -> Result<(), ModuleError> {
+        // `emit_validate(Live)` only emits code in DEBUG builds.
+        self.code.emit(|e| e.mov_const(Gpr::x(8), live.val))?;
+        self.align_code(8)
     }
 
     /// Emits the patchable line-breakpoint prologue that follows `i_debug_line`.
@@ -935,15 +1004,8 @@ impl BeamModuleAssembler {
     /// becomes a NOP and the fragment calls `erts_internal:breakpoint/4` in native code.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:337-348
     // (emit_i_line_breakpoint_trampoline), OTP-29.1.1.
-    pub fn emit_i_line_breakpoint_trampoline(
-        &mut self,
-        fragment: usize,
-    ) -> Result<(), ModuleError> {
-        let Some(_) = self.pending_debug_line.take() else {
-            return Err(ModuleError::InvalidOperand(
-                "line breakpoint trampoline without i_debug_line",
-            ));
-        };
+    pub fn emit_i_line_breakpoint_trampoline(&mut self) -> Result<(), ModuleError> {
+        let fragment = self.ga(GlobalLabels::ILineBreakpointTrampolineShared);
         let next = self.code.new_label();
         self.code.b(next)?;
         self.fragment_call(fragment)?;
@@ -974,30 +1036,23 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// Installs the process-wide `call_nif_yield_helper` fragment that `call_nif` jumps to.
-    pub fn set_call_nif_yield_helper(&mut self, fragment: usize) {
-        self.call_nif_yield_helper = fragment;
-    }
-
     /// Emits `call_bif_mfa M F A`, the body of a BIF export: ARG3 = this function's entry,
     /// ARG2 = its `ErtsCodeMFA`, ARG4 = `func` (`bif_table[e->bif_number].f` of the active
     /// export), then a branch to `call_bif_shared`.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:820-838 (emit_call_bif_mfa), OTP-29.1.1.
     pub fn emit_call_bif_mfa(
         &mut self,
-        func: usize,
-        call_bif_shared: usize,
+        _m: ArgVal,
+        _f: ArgVal,
+        _a: ArgVal,
     ) -> Result<(), ModuleError> {
+        let func = self.take_call_bif_mfa_function()?;
+        let call_bif_shared = self.ga(GlobalLabels::CallBifShared);
         let Some(current) = self.entry_label else {
             return Err(ModuleError::InvalidOperand(
                 "call_bif_mfa has no function entry",
             ));
         };
-        if func == 0 || call_bif_shared == 0 {
-            return Err(ModuleError::InvalidOperand(
-                "call_bif_mfa without a BIF function or call_bif_shared",
-            ));
-        }
         self.code.adr(Gpr::x(2), current)?;
         self.code.emit(|e| {
             e.sub_imm(
@@ -1018,20 +1073,16 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:956-992 (emit_call_nif), OTP-29.1.1.
     pub fn emit_call_nif(
         &mut self,
-        func: u64,
-        nif_mod: u64,
-        dirty_func: u64,
+        func: ArgVal,
+        nif_mod: ArgVal,
+        dirty_func: ArgVal,
     ) -> Result<(), ModuleError> {
+        let (func, nif_mod, dirty_func) = (func.val, nif_mod.val, dirty_func.val);
         let (Some(current), Some(entry)) = (self.entry_label, self.entry_offset) else {
             return Err(ModuleError::InvalidOperand(
                 "call_nif has no function entry",
             ));
         };
-        if self.call_nif_yield_helper == 0 {
-            return Err(ModuleError::InvalidOperand(
-                "call_nif without the call_nif_yield_helper fragment",
-            ));
-        }
         let dispatch = self.code.new_label();
         self.code.b(dispatch)?;
         // Everything before this, including the breakpoint trampoline, is the
@@ -1048,7 +1099,7 @@ impl BeamModuleAssembler {
         self.code.bind(dispatch)?;
         self.code.adr(Gpr::x(2), current)?;
         // pic_jmp (beam_asm.hpp): an absolute jump, the copy runs from another address.
-        let helper = self.call_nif_yield_helper as u64;
+        let helper = self.ga(GlobalLabels::CallNifYieldHelper) as u64;
         self.code.emit(|e| {
             e.mov_const(SUPER_TMP, helper)?;
             e.br(SUPER_TMP)
@@ -1063,23 +1114,24 @@ impl BeamModuleAssembler {
     // into the slot, where the global fragment derives the MFA and sets `c_p->current`.
     pub fn emit_i_func_info(
         &mut self,
-        label: u32,
-        module: u64,
-        function: u64,
-        arity: u8,
+        label: ArgVal,
+        module: ArgVal,
+        function: ArgVal,
+        arity: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.functions.push(label);
+        let (module, function) = (module.val, function.val);
+        let arity = arity.val as u8;
+        self.functions.push(label.val as u32);
         self.function_arity = arity;
-        let func_info_shared = self.yield_fragments.i_func_info_shared;
         let start = self.code.offset();
-        if func_info_shared == 0 {
+        if self.code_header.is_some() {
+            self.fragment_call(self.ga(GlobalLabels::FuncInfoShared))?;
+        } else {
             // `code_header.is_valid()` is false when erts builds the temporary NIF stub.
             self.code.emit(|encoder| {
                 encoder.udf(0xF1F0);
                 Ok(())
             })?;
-        } else {
-            self.fragment_call(func_info_shared)?;
         }
         self.code.emit(|e| {
             e.embed_uint32(0);
@@ -1172,10 +1224,13 @@ impl BeamModuleAssembler {
         self.call_last(target, deallocate)
     }
 
+    // `a.b(resolve_beam_label(CallTarget, disp128MB)); mark_unreachable();` of
+    // instr_call.cpp:95-96,108-109 (emit_move_call_last).
     fn branch_to_label(&mut self, target: u32) -> Result<(), ModuleError> {
         crate::emit_validate_native_cursor(&mut self.code)?;
         let target = self.label(target);
         self.code.b(target)?;
+        self.code.mark_unreachable();
         Ok(())
     }
 
@@ -1217,6 +1272,10 @@ impl BeamModuleAssembler {
                 e.blr(TMP1)
             }
         })?;
+        if tail {
+            // instr_call.cpp:163 (emit_i_call_ext_only).
+            self.code.mark_unreachable();
+        }
         Ok(())
     }
 
@@ -1286,67 +1345,6 @@ impl BeamModuleAssembler {
         self.store_register(destination, Gpr::x(0))
     }
 
-    /// Records the live X registers of a yielding continuation in `c_p->arity`, which the
-    /// scheduler keeps across the context switch.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3097-3115 (i_test_yield) and
-    // beam_asm_global.cpp (dispatch_bif, context_switch), OTP-29.1.1.
-    pub(crate) fn emit_yield_live(&mut self, live: u8) -> Result<(), ModuleError> {
-        self.code.emit(|e| {
-            e.mov_const(Gpr::x(9), u64::from(live))?;
-            e.strb_uoff(Gpr::x(9), C_P, process::ARITY as u16)
-        })?;
-        Ok(())
-    }
-
-    /// Emits the out-of-line yield sequences of the function just ended, so that the
-    /// `i_test_yield` branches stay within conditional-branch range.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_i_flush_stubs), OTP-29.1.1.
-    pub fn flush_yield_stubs(&mut self) -> Result<(), ModuleError> {
-        for (stub, continuation, live) in std::mem::take(&mut self.yield_stubs) {
-            self.code.bind(stub)?;
-            self.code.adr(Gpr::x(8), continuation)?;
-            self.code.emit(|e| {
-                e.str_uoff(Gpr::x(8), C_P, process::I as u32)?;
-                e.mov_reg(Gpr::x(2), Gpr::x(8))
-            })?;
-            self.emit_yield_live(live)?;
-            self.code.b(self.yield_label)?;
-        }
-        // erts flushes the stubs due within two check intervals here: the next function's
-        // `ErtsCodeInfo` must sit right before its entry, where `i_test_yield_shared` reads the
-        // MFA arity as the live X register count.
-        self.code.flush_stubs_before_function()?;
-        Ok(())
-    }
-
-    /// Checks reductions and saves the native continuation before yielding.
-    pub fn test_yield(&mut self) -> Result<(), ModuleError> {
-        // The yield sequence is out of line so the fall-through path has no taken branch,
-        // like erts' `b.le` to the shared context-switch fragment.
-        if self.yield_fragments.i_test_yield_shared != 0
-            && let (Some(entry), Some(after_entry)) = (self.entry_label, self.entry_offset)
-            && self.code.offset() == after_entry + crate::beam_asm_global::FUNC_PROLOGUE_SIZE
-        {
-            let test_yield_shared = self.yield_fragments.i_test_yield_shared;
-            self.code.adr(Gpr::x(2), entry)?;
-            if arinsal_alloc::erts_alcu_enable_code_atags() {
-                self.code
-                    .emit(|e| e.str_uoff(Gpr::x(2), C_P, process::I as u32))?;
-            }
-            self.code.emit(|e| e.subs_imm(FCALLS, FCALLS, 1, false))?;
-            self.fragment_branch_cond(Cond::Le, test_yield_shared)?;
-            return Ok(());
-        }
-        let continuation = self.code.new_label();
-        let stub = self.code.new_label();
-        self.code.emit(|e| e.subs_imm(FCALLS, FCALLS, 1, false))?;
-        self.code.b_cond(Cond::Le, stub)?;
-        self.code.bind(continuation)?;
-        self.yield_stubs
-            .push((stub, continuation, self.function_arity));
-        Ok(())
-    }
-
     /// Emits one OTP function or line coverage update.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3172 (`emit_coverage`), OTP-29.1.1.
     pub fn emit_coverage(&mut self, address: usize, flags: bool) -> Result<(), ModuleError> {
@@ -1381,22 +1379,13 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
-    /// `erlang:yield/0`: returns `true` after a context switch at the next instruction.
-    // Port of erts/emulator/beam/emu/trace_instrs.tab:110 (i_yield) and
-    // erts/emulator/beam/jit/arm/instr_common.cpp:3121 (emit_i_yield), OTP-29.1.1.
+    /// `erlang:yield/0`: `true` in XREG0, then a context switch through `dispatch_return`.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3121-3124 (emit_i_yield),
+    // OTP-29.1.1.
     pub fn emit_i_yield(&mut self) -> Result<(), ModuleError> {
-        let continuation = self.code.new_label();
         let true_word = arinsal_term::Term::atom(arinsal_term::atoms::TRUE).tagged_word();
         self.code.emit(|e| e.mov_const(XREGS[0], true_word))?;
-        self.code.adr(Gpr::x(8), continuation)?;
-        self.code.emit(|e| {
-            e.str_uoff(Gpr::x(8), C_P, process::I as u32)?;
-            e.mov_reg(Gpr::x(2), Gpr::x(8))
-        })?;
-        self.emit_yield_live(1)?;
-        self.code.b(self.yield_label)?;
-        self.code.bind(continuation)?;
-        Ok(())
+        self.fragment_call(self.ga(GlobalLabels::DispatchReturn))
     }
 
     /// `erlang:hibernate/0`: `erts_hibernate` shrinks the process, then it schedules out
@@ -1404,12 +1393,6 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_trace.cpp:222-239 (emit_i_hibernate),
     // OTP-29.1.1.
     pub fn emit_i_hibernate(&mut self) -> Result<(), ModuleError> {
-        let dispatch_return = self.yield_fragments.dispatch_return;
-        if dispatch_return == 0 {
-            return Err(ModuleError::InvalidOperand(
-                "dispatch_return fragment is missing",
-            ));
-        }
         let update = crate::Update::REDUCTIONS
             .union(crate::Update::HEAP)
             .union(crate::Update::STACK);
@@ -1434,7 +1417,7 @@ impl BeamModuleAssembler {
             e.str_uoff(Gpr::w(9), C_P, process::FLAGS as u32)?;
             e.mov_const(XREGS[0], ok)
         })?;
-        self.fragment_call(dispatch_return)
+        self.fragment_call(self.ga(GlobalLabels::DispatchReturn))
     }
 
     /// Emits a local tail call without pushing another continuation.
@@ -1444,6 +1427,7 @@ impl BeamModuleAssembler {
         self.emit_leave_frame()?;
         let target = self.label(target);
         self.code.b(target)?;
+        self.code.mark_unreachable();
         Ok(())
     }
 
@@ -1452,6 +1436,7 @@ impl BeamModuleAssembler {
     pub fn jump(&mut self, target: u32) -> Result<(), ModuleError> {
         let target = self.label(target);
         self.code.b(target)?;
+        self.code.mark_unreachable();
         Ok(())
     }
 
@@ -1511,26 +1496,11 @@ impl BeamModuleAssembler {
             self.code
                 .emit(|e| e.str_uoff(Gpr::x(30), C_P, process::I as u32))?;
         }
-        // The yield path is the forward `b.mi`, so a return with reductions left falls
-        // through to `ret`. erts keeps that sequence in the shared dispatch_return fragment.
+        // The reduction test stays in module code (a shared fragment cost dialyzer dearly).
         self.code.emit(|e| e.subs_imm(FCALLS, FCALLS, 1, false))?;
-        if self.yield_fragments.dispatch_return != 0 {
-            let dispatch_return = self.yield_fragments.dispatch_return;
-            self.fragment_branch_cond(Cond::Mi, dispatch_return)?;
-            self.code.emit(|e| e.ret(Gpr::x(30)))?;
-            self.code.mark_unreachable();
-            return Ok(());
-        }
-        let stub = self.code.new_label();
-        self.code.b_cond(Cond::Mi, stub)?;
+        self.fragment_branch_cond(Cond::Mi, self.ga(GlobalLabels::DispatchReturn))?;
         self.code.emit(|e| e.ret(Gpr::x(30)))?;
-        self.code.bind(stub)?;
-        self.code.emit(|e| {
-            e.str_uoff(Gpr::x(30), C_P, process::I as u32)?;
-            e.mov_reg(Gpr::x(2), Gpr::x(30))
-        })?;
-        self.emit_yield_live(1)?;
-        self.code.b(self.yield_label)?;
+        self.code.mark_unreachable();
         Ok(())
     }
 
@@ -2146,7 +2116,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:150-157 (emit_gc_test:
     // `fragment_call(ga->get_garbage_collect())`), OTP-29.1.1.
     pub(super) fn gc_fragment_call(&mut self) -> Result<(), ModuleError> {
-        let garbage_collect = self.yield_fragments.garbage_collect;
+        let garbage_collect = self.ga(GlobalLabels::GarbageCollect);
         if garbage_collect == 0 {
             return Err(ModuleError::InvalidOperand(
                 "heap check needs the process-wide garbage_collect fragment",
@@ -2278,14 +2248,6 @@ impl BeamModuleAssembler {
         self.branch_error_with_mfa(mfa)
     }
 
-    /// Selects the failure label that arithmetic emitted next branches to instead of raising
-    /// (guard context); 0 restores raising.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp (`Fail.get() != 0` guard variants),
-    // OTP-29.1.1.
-    pub fn set_arith_fail(&mut self, fail: u32) {
-        self.arith_fail = fail;
-    }
-
     /// The label of the shared slow-path fragment calling `helper` with operation `op`
     /// (ARG2 = left, ARG3 = right, result in ARG1, pending exception flag in x9), created on
     /// first use and emitted by `finalize`.
@@ -2307,7 +2269,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:239-254
     // (BeamModuleAssembler::emit_raise_exception), OTP-29.1.1.
     pub(super) fn branch_error(&mut self) -> Result<(), ModuleError> {
-        self.fragment_call(self.yield_fragments.raise_exception_null_exp)?;
+        self.fragment_call(self.ga(GlobalLabels::RaiseExceptionNullExp))?;
         // `line` instructions need the latest offset that may throw an exception.
         self.last_error_offset = self.code.offset();
         Ok(())
@@ -2318,16 +2280,9 @@ impl BeamModuleAssembler {
     // (BeamModuleAssembler::emit_raise_exception), OTP-29.1.1.
     pub(super) fn branch_error_with_mfa(&mut self, mfa: usize) -> Result<(), ModuleError> {
         self.code.emit(|e| e.mov_const(Gpr::x(3), mfa as u64))?;
-        self.fragment_call(self.yield_fragments.raise_exception)?;
+        self.fragment_call(self.ga(GlobalLabels::RaiseException))?;
         self.last_error_offset = self.code.offset();
         Ok(())
-    }
-
-    /// `b raise_exception` with x30 holding the error address and ARG4 the BIF MFA.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:294-298 (emit_raise_exception),
-    // OTP-29.1.1.
-    pub(super) fn branch_error_from_lr_preserving_bif(&mut self) -> Result<(), ModuleError> {
-        self.fragment_branch(self.yield_fragments.raise_exception)
     }
 
     /// `emit_enter_runtime; runtime_call(helper, c_p, args...); emit_leave_runtime`: the
@@ -2534,6 +2489,15 @@ impl BeamModuleAssembler {
         Ok(())
     }
 
+    /// Marks this point unreachable and flushes stubs about to fall out of range; used
+    /// within BEAM instructions that end in a branch followed by a label.
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:877-880
+    // (mark_unreachable_check_pending_stubs), OTP-29.1.1.
+    pub(crate) fn mark_unreachable_check_pending_stubs(&mut self) -> Result<(), ModuleError> {
+        self.code.mark_unreachable();
+        self.check_pending_stubs()
+    }
+
     /// Emits an encoded instruction sequence for specialized operations not yet wrapped here.
     pub fn emit_raw(
         &mut self,
@@ -2562,18 +2526,6 @@ impl BeamModuleAssembler {
                 "more functions than the code header holds",
             ));
         }
-        self.flush_yield_stubs()?;
-        if let Some((from_guard, direct)) = self.element_error.take() {
-            self.emit_element_error_stubs(from_guard, direct)?;
-        }
-        let entry_label = self.yield_label;
-        self.code.bind(entry_label)?;
-        let context_switch = self.yield_fragments.context_switch;
-        self.code.emit(|e| {
-            e.mov_const(Gpr::x(17), context_switch as u64)?;
-            e.br(Gpr::x(17))
-        })?;
-        self.flush_dispatch_fragments()?;
         let (mut words, labels, literal_relocations) =
             std::mem::take(&mut self.code).finish_with_labels_and_relocations()?;
         let code_bytes_len = words.len() * 4;
@@ -2854,18 +2806,372 @@ fn has_lse_at_runtime() -> bool {
     }
 }
 
+/// The emitters of erts' `BEAMASM_PROTOS` that `beamasm_emit!` calls with the massaged
+/// operands of their specific instruction.
+impl BeamModuleAssembler {
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_line), OTP-29.1.1.
+    pub fn emit_line(&mut self, _loc: ArgVal) -> Result<(), ModuleError> {
+        self.flush_last_error()
+    }
+
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_func_line), OTP-29.1.1.
+    pub fn emit_func_line(&mut self, _loc: ArgVal) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_empty_func_line),
+    // OTP-29.1.1.
+    pub fn emit_empty_func_line(&mut self) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (emit_executable_line),
+    // OTP-29.1.1.
+    pub fn emit_executable_line(
+        &mut self,
+        _loc: ArgVal,
+        _index: ArgVal,
+    ) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
+    /// `int_code_end`: binds `code_end` (the end of the last function), then the dispatch
+    /// table of the fragments the module calls and every remaining stub.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:583-609 (emit_int_code_end),
+    // OTP-29.1.1.
+    pub fn emit_int_code_end(&mut self) -> Result<(), ModuleError> {
+        let code_end = self.code.new_label();
+        self.code.bind(code_end)?;
+        self.code_end = Some(code_end);
+        self.emit_nyi(c"int_code_end")?;
+        self.flush_dispatch_fragments()?;
+        // Emit all remaining stubs.
+        self.code.flush_pending_stubs(usize::MAX)?;
+        Ok(())
+    }
+
+    /// `code_end` after codegen: the end of the last function.
+    pub fn get_code_end(&self) -> Option<usize> {
+        let placed = self.placed.as_ref()?;
+        Some(placed.base + *placed.labels.get(&self.code_end?)?)
+    }
+
+    /// Flushes the stubs due within the next two check intervals, so none lands inside the
+    /// function prologue or NIF padding that follows.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:788-794 (emit_i_flush_stubs),
+    // OTP-29.1.1.
+    pub fn emit_i_flush_stubs(&mut self) -> Result<(), ModuleError> {
+        self.code.flush_stubs_before_function()?;
+        Ok(())
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3168-3170 (emit_mark_unreachable),
+    // OTP-29.1.1.
+    pub fn emit_mark_unreachable(&mut self) -> Result<(), ModuleError> {
+        self.code.mark_unreachable();
+        Ok(())
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_bif.cpp (emit_nif_start), OTP-29.1.1.
+    pub fn emit_nif_start(&mut self) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
+    /// `emit_validate(Arity)` only emits code in DEBUG builds.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_validate), OTP-29.1.1.
+    pub fn emit_i_validate(&mut self, _arity: ArgVal) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
+    /// `i_test_yield`: the reduction test of a function prologue, right after its breakpoint
+    /// trampoline; out of reductions, `i_test_yield_shared` switches out with the function's
+    /// entry in ARG3.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3097-3119 (emit_i_test_yield),
+    // OTP-29.1.1.
+    pub fn emit_i_test_yield(&mut self) -> Result<(), ModuleError> {
+        let current = self.entry_label.ok_or(ModuleError::InvalidOperand(
+            "i_test_yield outside a function",
+        ))?;
+        debug_assert_eq!(
+            self.entry_offset.map(|entry| self.code.offset() - entry),
+            Some(crate::beam_asm_global::FUNC_PROLOGUE_SIZE)
+        );
+        self.code.adr(Gpr::x(2), current)?;
+        if arinsal_alloc::erts_alcu_enable_code_atags() {
+            // Point-of-origin allocation tags improve when `c_p->i` is updated often.
+            self.code
+                .emit(|e| e.str_uoff(Gpr::x(2), C_P, process::I as u32))?;
+        }
+        self.code.emit(|e| e.subs_imm(FCALLS, FCALLS, 1, false))?;
+        self.fragment_branch_cond(Cond::Le, self.ga(GlobalLabels::ITestYieldShared))
+    }
+
+    /// `emit_error(SYSTEM_LIMIT)`: `c_p->freason`, then the shared raise.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_system_limit_body,
+    // emit_error), OTP-29.1.1.
+    pub fn emit_system_limit_body(&mut self) -> Result<(), ModuleError> {
+        self.code.emit(|e| {
+            e.mov_const(TMP1, crate::exc::EXC_SYSTEM_LIMIT)?;
+            e.str_uoff(TMP1, C_P, process::FREASON as u32)
+        })?;
+        self.branch_error()?;
+        self.code.mark_unreachable();
+        Ok(())
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_allocate), OTP-29.1.1.
+    pub fn emit_allocate(&mut self, need_stack: ArgVal, live: ArgVal) -> Result<(), ModuleError> {
+        self.allocate_checked(need_stack.val as u32, live.val as u32)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_deallocate), OTP-29.1.1.
+    pub fn emit_deallocate(&mut self, deallocate: ArgVal) -> Result<(), ModuleError> {
+        self.deallocate(deallocate.val as u32)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_trim), OTP-29.1.1.
+    pub fn emit_trim(&mut self, words: ArgVal, remaining: ArgVal) -> Result<(), ModuleError> {
+        self.trim(words.val as u32, remaining.val as u32)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_init_yregs), OTP-29.1.1.
+    pub fn emit_init_yregs(&mut self, _size: ArgVal, args: &[ArgVal]) -> Result<(), ModuleError> {
+        let registers: Vec<u32> = args.iter().map(|arg| arg.untyped().val as u32).collect();
+        self.init_yregs_list(&registers)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_move), OTP-29.1.1.
+    pub fn emit_i_move(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+        self.move_(src, dst)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_move_trim), OTP-29.1.1.
+    pub fn emit_move_trim(
+        &mut self,
+        src: ArgVal,
+        dst: ArgVal,
+        words: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.move_trim(src, dst, words.val as u32)
+    }
+
+    /// Both Y sources are read before either destination is written, then the frame is
+    /// trimmed.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_move_two_trim), OTP-29.1.1.
+    pub fn emit_move_two_trim(
+        &mut self,
+        src1: ArgVal,
+        dst1: ArgVal,
+        src2: ArgVal,
+        dst2: ArgVal,
+        words: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.move_two_trim(
+            src1.untyped().val as u32,
+            dst1,
+            src2.untyped().val as u32,
+            dst2,
+            words.val as u32,
+        )
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap), OTP-29.1.1.
+    pub fn emit_swap(&mut self, r1: ArgVal, r2: ArgVal) -> Result<(), ModuleError> {
+        self.swap(r1, r2)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap2), OTP-29.1.1.
+    pub fn emit_swap2(&mut self, r1: ArgVal, r2: ArgVal, r3: ArgVal) -> Result<(), ModuleError> {
+        self.swap(r1, r2)?;
+        self.swap(r2, r3)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap3), OTP-29.1.1.
+    pub fn emit_swap3(
+        &mut self,
+        r1: ArgVal,
+        r2: ArgVal,
+        r3: ArgVal,
+        r4: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.swap(r1, r2)?;
+        self.swap(r2, r3)?;
+        self.swap(r3, r4)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_swap4), OTP-29.1.1.
+    pub fn emit_swap4(
+        &mut self,
+        r1: ArgVal,
+        r2: ArgVal,
+        r3: ArgVal,
+        r4: ArgVal,
+        r5: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.swap(r1, r2)?;
+        self.swap(r2, r3)?;
+        self.swap(r3, r4)?;
+        self.swap(r4, r5)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_get_tuple_element),
+    // OTP-29.1.1.
+    pub fn emit_i_get_tuple_element(
+        &mut self,
+        src: ArgVal,
+        element: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.emit_get_tuple_element(src, element.val as u32, dst)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_get), OTP-29.1.1.
+    pub fn emit_i_get(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+        self.mov_arg_to_reg(Gpr::x(1), src)?;
+        crate::emit_enter_runtime(&mut self.code, 6, crate::Update::NONE)?;
+        self.code.emit(|e| e.mov_reg(Gpr::x(0), C_P))?;
+        self.fragment_call(crate::rt::addr(crate::raw::erts_pd_hash_get as *const ()))?;
+        crate::emit_leave_runtime(&mut self.code, 6, crate::Update::NONE)?;
+        self.store_register(dst, Gpr::x(0))
+    }
+
+    /// `erts_pd_hash_get_with_hx(c_p, Hash, Src)`: the loader computed the key's hash.
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_get_hash), OTP-29.1.1.
+    pub fn emit_i_get_hash(
+        &mut self,
+        src: ArgVal,
+        hash: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.mov_arg_to_reg(Gpr::x(1), hash)?;
+        self.mov_arg_to_reg(Gpr::x(2), src)?;
+        crate::emit_enter_runtime(&mut self.code, 6, crate::Update::NONE)?;
+        self.code.emit(|e| e.mov_reg(Gpr::x(0), C_P))?;
+        self.fragment_call(crate::rt::addr(
+            crate::raw::erts_pd_hash_get_with_hx as *const (),
+        ))?;
+        crate::emit_leave_runtime(&mut self.code, 6, crate::Update::NONE)?;
+        self.store_register(dst, Gpr::x(0))
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_return), OTP-29.1.1.
+    pub fn emit_return(&mut self) -> Result<(), ModuleError> {
+        self.return_()
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_move_deallocate_return),
+    // OTP-29.1.1.
+    pub fn emit_move_deallocate_return(&mut self) -> Result<(), ModuleError> {
+        self.move_deallocate_return(ArgVal::yreg(0), ArgVal::xreg(0), 1)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_i_call), OTP-29.1.1.
+    pub fn emit_i_call(&mut self, call_target: ArgVal) -> Result<(), ModuleError> {
+        self.call(call_target.val as u32)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_i_call_last), OTP-29.1.1.
+    pub fn emit_i_call_last(
+        &mut self,
+        call_target: ArgVal,
+        deallocate: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.call_last(call_target.val as u32, deallocate.val as u32)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_i_call_only), OTP-29.1.1.
+    pub fn emit_i_call_only(&mut self, call_target: ArgVal) -> Result<(), ModuleError> {
+        self.call_only(call_target.val as u32)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_move_call_last), OTP-29.1.1.
+    pub fn emit_move_call_last(
+        &mut self,
+        src: ArgVal,
+        dst: ArgVal,
+        call_target: ArgVal,
+        deallocate: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.move_call_last(src, dst, call_target.val as u32, deallocate.val as u32)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:172-207 (emit_move_call_ext_last),
+    // OTP-29.1.1.
+    pub fn emit_move_call_ext_last(
+        &mut self,
+        src: ArgVal,
+        dst: ArgVal,
+        exp: ArgVal,
+        deallocate: ArgVal,
+    ) -> Result<(), ModuleError> {
+        let import = exp.val as u32;
+        let deallocate = deallocate.val as u32;
+        if let ArgVal {
+            ty: Type::YReg,
+            val: src_index,
+        } = src.untyped()
+            && matches!(dst, ArgVal { ty: Type::XReg, .. })
+        {
+            let bytes = u64::from(deallocate) * 8;
+            if src_index == 0 && deallocate == 1 {
+                let var = self.pair_destination(dst, TMP)?;
+                self.load_import(Gpr::x(0), import)?;
+                self.code.emit(|e| e.ldp_post(var.reg, Gpr::x(30), E, 16))?;
+                self.flush_var(var)?;
+                return self.branch_dispatchable_arg1();
+            } else if src_index == 0 && bytes < 256 {
+                let var = self.pair_destination(dst, TMP)?;
+                self.code.emit(|e| e.ldr_post(var.reg, E, bytes as i16))?;
+                self.flush_var(var)?;
+                return self.dispatch_import(import, true);
+            } else if src_index + 1 == u64::from(deallocate) {
+                let var = self.pair_destination(dst, TMP)?;
+                self.load_import(Gpr::x(0), import)?;
+                self.safe_ldp(var.reg, Gpr::x(30), E, (src_index * 8) as u32)?;
+                self.flush_var(var)?;
+                let frame = (deallocate + 1) * 8;
+                let imm = u16::try_from(frame).map_err(|_| {
+                    ModuleError::InvalidOperand("stack deallocation exceeds immediate range")
+                })?;
+                self.code.emit(|e| e.add_imm(E, E, imm, false))?;
+                return self.branch_dispatchable_arg1();
+            }
+        }
+        self.move_(src, dst)?;
+        self.deallocate(deallocate)?;
+        self.dispatch_import(import, true)
+    }
+
+    /// `branch(emit_setup_dispatchable_call(ARG1)); mark_unreachable();`: tail-calls
+    /// `Export.dispatch.addresses[active_code_ix]` of the export in ARG1.
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:315-318,388-403 (branch,
+    // emit_setup_dispatchable_call), OTP-29.1.1.
+    fn branch_dispatchable_arg1(&mut self) -> Result<(), ModuleError> {
+        self.code.emit(|e| {
+            e.ldr_regoff(SUPER_TMP, Gpr::x(0), Gpr::x(24), 3)?;
+            e.br(SUPER_TMP)
+        })?;
+        self.code.mark_unreachable();
+        Ok(())
+    }
+}
+
 #[cfg(all(test, target_arch = "aarch64"))]
 mod runtime_sync_tests {
     use super::*;
 
     #[test]
     fn disabled_line_breakpoint_branches_past_the_fragment_call() {
-        let mut assembler = BeamModuleAssembler::new();
-        assembler.emit_i_debug_line(7, 9).unwrap();
+        let mut assembler = BeamModuleAssembler::blank();
+        let mut ga = vec![None; crate::beam_asm_global::GLOBAL_LABELS.len()];
+        ga[GlobalLabels::ILineBreakpointTrampolineShared as usize] = Some(0x1000);
+        assembler.ga = ga;
+        assembler
+            .emit_i_debug_line(ArgVal::word(7), ArgVal::word(1), ArgVal::word(9))
+            .unwrap();
         let branch = assembler.code.offset();
-        assembler.emit_i_line_breakpoint_trampoline(0x1000).unwrap();
+        assembler.emit_i_line_breakpoint_trampoline().unwrap();
         let next = assembler.code.offset();
-        assert!(assembler.emit_i_line_breakpoint_trampoline(0x1000).is_err());
         assert_eq!(branch % 8, 0);
         assert!(next - branch > 4);
         // The fragment call goes through a dispatch stub, bound when the stubs are flushed.

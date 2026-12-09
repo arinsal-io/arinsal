@@ -1243,21 +1243,23 @@ fn execute(port: &Port, scheduler_id: usize) -> PortExecution {
             ErtsPortTaskType::Timeout => {
                 reset_handle(task);
                 // ERTS_PTMR_IS_TIMED_OUT: a timeout canceled or set anew runs nothing.
-                let reds =
-                    if port.timer.load(Ordering::Relaxed) != crate::erl_process::PTMR_TIMEDOUT {
-                        0
-                    } else {
-                        port.timer
-                            .store(crate::erl_process::PTMR_NONE, Ordering::Relaxed);
-                        if port.live() {
-                            crate::port::io::trace_timeout(port);
-                            // A driver without `timeout` has no_timeout_callback (io.c).
-                            if let Some(callback) = port.driver.callbacks.timeout {
-                                crate::drv::task::call1(callback, port.data());
-                            }
+                let reds = if port.common.timer.load(Ordering::Relaxed)
+                    != crate::erl_process::PTMR_TIMEDOUT
+                {
+                    0
+                } else {
+                    port.common
+                        .timer
+                        .store(crate::erl_process::PTMR_NONE, Ordering::Relaxed);
+                    if port.live() {
+                        crate::port::io::trace_timeout(port);
+                        // A driver without `timeout` has no_timeout_callback (io.c).
+                        if let Some(callback) = port.driver.callbacks.timeout {
+                            crate::drv::task::call1(callback, port.data());
                         }
-                        crate::drv::REDS_TIMEOUT
-                    };
+                    }
+                    crate::drv::REDS_TIMEOUT
+                };
                 (reds, "timeout")
             }
             ty @ (ErtsPortTaskType::Input | ErtsPortTaskType::Output) => {

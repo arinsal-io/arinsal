@@ -1973,9 +1973,13 @@ pub(crate) fn internal_state_get(
             TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).int_from_u64(checks)
         }
         Some("monitoring_nodes") => crate::node_tables::erts_processes_monitoring_nodes(p),
-        Some("node_and_dist_references") => {
-            crate::node_tables::references::erts_get_node_and_dist_references(p)
-        }
+        // Port of erts/emulator/beam/erl_bif_info.c:4354-4357 (node_and_dist_references):
+        // `BIF_TRAP1(get_internal_state_blocked, ...)` blocks multi scheduling first.
+        Some("node_and_dist_references") => crate::natives::bif::erts_bif_prep_trap_ret(
+            p,
+            crate::natives::erl_bif_info::get_internal_state_blocked_export(),
+            &[selector],
+        ),
         // Port of erts/emulator/beam/erl_bif_info.c:4454-4462 (erts_debug_get_internal_state_1,
         // memory) and erts_memory, OTP-29.1.1.
         Some("memory") => {

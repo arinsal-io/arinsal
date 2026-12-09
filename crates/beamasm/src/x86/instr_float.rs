@@ -567,7 +567,7 @@ mod tests {
         let lines = first_complete_block("erl_scan", "fconv_sl");
         let mut module = fragment_module();
         let source = ArgVal::typed_y(0, 1);
-        module.beam_types.push(ArgType {
+        module.test_file.push_type(ArgType {
             union_bits: type_id::INTEGER,
             min: None,
             max: None,

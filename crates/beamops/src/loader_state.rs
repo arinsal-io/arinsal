@@ -46,9 +46,10 @@ pub(crate) struct ImportEntry {
 #[allow(unsafe_code)]
 mod raw;
 pub(crate) use raw::alloc_new;
+pub(crate) use raw::erts_send_error_to_logger;
 pub use raw::{
-    BifTable, ErtsActiveExportEntryFn, LineInstr, LoaderState, beam_load_purge_aux, bif_table,
-    erts_active_export_entry,
+    BifTable, ErtsActiveExportEntryFn, ErtsSendErrorToLoggerFn, LineInstr, LoaderState,
+    beam_load_purge_aux, bif_table, erts_active_export_entry,
 };
 pub(crate) use raw::{INVALID_LAMBDA_INDEX, NO_LAMBDA_LITERAL};
 
@@ -73,11 +74,17 @@ impl LoaderState {
         } else {
             0
         };
-        if self.prepare_tables(debugger_flags, erts_coverage_mode) {
-            Ok(())
-        } else {
-            Err(LoadCodeError("the module's tables cannot be loaded".into()))
-        }
+        self.prepare_tables(debugger_flags, erts_coverage_mode)
+            .map_err(|label| {
+                self.beam_load_error(
+                    157,
+                    format!(
+                        "lambda already defined for label {label}. To fix this, please \
+                         recompile this module with an OTP {} compiler.",
+                        env!("ARINSAL_OTP_RELEASE")
+                    ),
+                )
+            })
     }
 
     /// `stp->beam`.

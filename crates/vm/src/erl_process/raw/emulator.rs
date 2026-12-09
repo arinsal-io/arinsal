@@ -181,6 +181,9 @@ mod tests {
         let fake_drv = ErtsDriverHead { name_atom: 42 };
         let fake_port = ErtsPortHead {
             id: AtomicU64::new(fake_port_id),
+            refc: std::sync::atomic::AtomicUsize::new(0),
+            timer: AtomicU64::new(0),
+            started_interval: AtomicU64::new(0),
             drv_ptr: &raw const fake_drv,
         };
         let fake_nif_mod = ErtsNifModHead {

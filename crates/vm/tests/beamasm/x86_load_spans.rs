@@ -26,7 +26,7 @@ pub(crate) struct OpSpan {
 
 /// A prepared module: `stp` with its module assembler (`stp->ba`), before codegen.
 pub(crate) struct Loaded {
-    pub stp: LoaderState,
+    pub stp: Box<LoaderState>,
     pub spans: Vec<OpSpan>,
 }
 
@@ -66,7 +66,7 @@ fn offsets(stp: &LoaderState) -> (usize, usize) {
 /// must be up: the BIF imports and the send trap export are the node's).
 pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let mut loaded = Loaded {
-        stp: LoaderState::new(),
+        stp: Box::new(LoaderState::new()),
         spans: Vec::new(),
     };
     let stp = &mut loaded.stp;
@@ -88,7 +88,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
     let spans = &mut loaded.spans;
     let result = (|| -> Result<(), String> {
         'get_next_instr: loop {
-            lc.get_next_instr(stp).map_err(|error| error.0)?;
+            lc.get_next_instr(stp).map_err(|error| error.text)?;
             'do_transform: loop {
                 if stp.genop_transform() {
                     if stp.genop_is_last() {
@@ -101,7 +101,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
                         TeResult::ShortWindow => continue 'get_next_instr,
                     }
                 }
-                stp.select_specific().map_err(|error| error.0)?;
+                stp.select_specific().map_err(|error| error.text)?;
                 let (name, _) = arinsal_beamops::specific_op(stp.specific_op as u16)
                     .ok_or("no specific instruction")?;
                 let (code, data) = offsets(stp);

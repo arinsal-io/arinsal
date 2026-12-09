@@ -536,7 +536,7 @@ fn schedule_ready(id: Term, fd: i32, dir: usize, state: &FdSel, in_scheduler: bo
         return true;
     }
     crate::port::erts_port()
-        .lookup(id, SFLGS_DEAD, |port| {
+        .lookup_port(id, SFLGS_DEAD, |port| {
             port.schedule_io(fd, dir, dir == 0 && in_scheduler, task)
         })
         .unwrap_or(false)

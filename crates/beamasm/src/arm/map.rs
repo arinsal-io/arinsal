@@ -369,14 +369,15 @@ fn emit_flatmap_get_element(code: &mut CodeBuffer) -> Result<(), BufferError> {
 
 impl BeamModuleAssembler {
     /// Emits one flatmap or HAMT lookup and branches to `fail` when absent.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:362-390, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_i_get_map_element), OTP-29.1.1.
     pub fn emit_i_get_map_element(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         src: ArgVal,
         key: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
         // erts' `maybe_one_of<BeamTypeId::MaybeImmediate>(Key)`: only a boxed literal is
         // known not to be an immediate. Any other key goes through the shared fragment.
         let key_is_immediate = self.constant_word(key).is_none_or(|word| word & 3 == 3);
@@ -387,7 +388,7 @@ impl BeamModuleAssembler {
         let fail = self.label(fail);
         if key_is_immediate {
             return self.emit_get_element_fragment_call(
-                self.yield_fragments.i_get_map_element_shared,
+                self.ga(GlobalLabels::IGetMapElementShared),
                 fail,
                 dst,
             );
@@ -398,15 +399,16 @@ impl BeamModuleAssembler {
     }
 
     /// Emits lookup using a precomputed key hash, as generated map code does.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:511-542, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_i_get_map_element_hash), OTP-29.1.1.
     pub fn emit_i_get_map_element_hash(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         src: ArgVal,
         key: ArgVal,
         hash: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
         let fail = self.label(fail);
         // erts calls the shared fragment only for an immediate key (`Key.isImmed()`); any
         // other constant goes straight to the runtime lookup.
@@ -429,7 +431,7 @@ impl BeamModuleAssembler {
                 }
             }
             return self.emit_get_element_fragment_call(
-                self.yield_fragments.i_get_map_element_hash_shared,
+                self.ga(GlobalLabels::IGetMapElementHashShared),
                 fail,
                 dst,
             );
@@ -494,13 +496,16 @@ impl BeamModuleAssembler {
     }
 
     /// Emits multi-key lookup; the operands are flattened `{key, dst, hash}` triplets.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:391-490, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_i_get_map_elements), OTP-29.1.1.
     pub fn emit_i_get_map_elements(
         &mut self,
-        fail: u32,
+        fail: ArgVal,
         src: ArgVal,
+        size: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        debug_assert_eq!(size.val as usize, args.len());
+        let fail = fail.val as u32;
         if !args.len().is_multiple_of(3) {
             return Err(ModuleError::InvalidOperand(
                 "map get operands must be triplets",
@@ -577,13 +582,18 @@ impl BeamModuleAssembler {
     }
 
     /// Emits a small literal flatmap in OTP's header, size, keys, values layout.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:151-201, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_i_new_small_map_lit), OTP-29.1.1.
     pub fn emit_i_new_small_map_lit(
         &mut self,
         dst: ArgVal,
+        live: ArgVal,
         keys: ArgVal,
+        size: ArgVal,
         values: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        debug_assert_eq!(size.val as usize, values.len());
+        // `emit_gc_test(ArgWord(0), ArgWord(args.size() + MAP_HEADER_FLATMAP_SZ + 1), Live)`.
+        self.emit_gc_test(0, values.len() as u32 + 3, live.val as u32)?;
         let count = u64::try_from(values.len())
             .map_err(|_| ModuleError::InvalidOperand("map size overflow"))?;
         let words = count
@@ -608,13 +618,16 @@ impl BeamModuleAssembler {
     }
 
     /// Emits construction through the runtime map allocation helper.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:228-265, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_new_map), OTP-29.1.1.
     pub fn emit_new_map(
         &mut self,
         dst: ArgVal,
-        live: u32,
+        live: ArgVal,
+        size: ArgVal,
         args: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        debug_assert_eq!(size.val as usize, args.len());
+        let live = live.val as u32;
         if !args.len().is_multiple_of(2) {
             return Err(ModuleError::InvalidOperand(
                 "new map operands must be key/value pairs",
@@ -625,19 +638,22 @@ impl BeamModuleAssembler {
             e.mov_const(ARG3, u64::from(live))?;
             e.mov_const(ARG4, args.len() as u64)
         })?;
-        self.fragment_call(self.yield_fragments.new_map_shared)?;
+        self.fragment_call(self.ga(GlobalLabels::NewMapShared))?;
         self.store_map_result(dst, ARG1)
     }
 
     /// Emits associative map update through the runtime helper.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:542-602, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_update_map_assoc), OTP-29.1.1.
     pub fn emit_update_map_assoc(
         &mut self,
         src: ArgVal,
         dst: ArgVal,
-        live: u32,
+        live: ArgVal,
+        size: ArgVal,
         updates: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        debug_assert_eq!(size.val as usize, updates.len());
+        let live = live.val as u32;
         if !updates.len().is_multiple_of(2) {
             return Err(ModuleError::InvalidOperand(
                 "map update operands must be key/value pairs",
@@ -652,7 +668,7 @@ impl BeamModuleAssembler {
                 let reg = self.source_reg(value)?;
                 self.code.emit(|e| e.mov_reg(target, reg))?;
             }
-            self.fragment_call(self.yield_fragments.update_map_single_assoc_shared)?;
+            self.fragment_call(self.ga(GlobalLabels::UpdateMapSingleAssocShared))?;
             return self.store_map_result(dst, Gpr::x(0));
         }
         let source = self.source_reg_into(src, TMP1)?;
@@ -662,20 +678,23 @@ impl BeamModuleAssembler {
             e.mov_const(ARG3, u64::from(live))?;
             e.mov_const(ARG4, updates.len() as u64)
         })?;
-        self.fragment_call(self.yield_fragments.update_map_assoc_shared)?;
+        self.fragment_call(self.ga(GlobalLabels::UpdateMapAssocShared))?;
         self.store_map_result(dst, ARG1)
     }
 
     /// Emits exact map update and routes missing keys to `fail` when supplied.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:604-720, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_update_map_exact), OTP-29.1.1.
     pub fn emit_update_map_exact(
         &mut self,
         src: ArgVal,
-        fail: u32,
+        fail: ArgVal,
         dst: ArgVal,
-        live: u32,
+        live: ArgVal,
+        size: ArgVal,
         updates: &[ArgVal],
     ) -> Result<(), ModuleError> {
+        debug_assert_eq!(size.val as usize, updates.len());
+        let (fail, live) = (fail.val as u32, live.val as u32);
         if !updates.len().is_multiple_of(2) {
             return Err(ModuleError::InvalidOperand(
                 "map update operands must be key/value pairs",
@@ -690,7 +709,7 @@ impl BeamModuleAssembler {
                 let reg = self.source_reg(value)?;
                 self.code.emit(|e| e.mov_reg(target, reg))?;
             }
-            self.fragment_call(self.yield_fragments.update_map_single_exact_body_shared)?;
+            self.fragment_call(self.ga(GlobalLabels::UpdateMapSingleExactBodyShared))?;
             return self.store_map_result(dst, Gpr::x(0));
         }
         let source = self.source_reg_into(src, ARG4)?;
@@ -701,42 +720,50 @@ impl BeamModuleAssembler {
             e.mov_const(ARG4, updates.len() as u64)
         })?;
         if fail != 0 {
-            self.fragment_call(self.yield_fragments.update_map_exact_guard_shared)?;
+            self.fragment_call(self.ga(GlobalLabels::UpdateMapExactGuardShared))?;
             let fail_label = self.label(fail);
             self.code.cbz(ARG1, fail_label)?;
         } else {
-            self.fragment_call(self.yield_fragments.update_map_exact_body_shared)?;
+            self.fragment_call(self.ga(GlobalLabels::UpdateMapExactBodyShared))?;
         }
         self.store_map_result(dst, ARG1)
     }
 
     /// Emits Erlang's strict boolean `and/2` BIF.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:294-340, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_and), OTP-29.1.1.
     pub fn emit_bif_and(
         &mut self,
-        fail: u32,
-        lhs: ArgVal,
-        rhs: ArgVal,
+        fail: ArgVal,
+        src1: ArgVal,
+        src2: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_boolean_binary(fail, lhs, rhs, dst, false)
+        let fail = fail.val as u32;
+        self.emit_boolean_binary(fail, src1, src2, dst, false)
     }
 
     /// Emits Erlang's strict boolean `or/2` BIF.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:1215-1250, OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_or), OTP-29.1.1.
     pub fn emit_bif_or(
         &mut self,
-        fail: u32,
-        lhs: ArgVal,
-        rhs: ArgVal,
+        fail: ArgVal,
+        src1: ArgVal,
+        src2: ArgVal,
         dst: ArgVal,
     ) -> Result<(), ModuleError> {
-        self.emit_boolean_binary(fail, lhs, rhs, dst, true)
+        let fail = fail.val as u32;
+        self.emit_boolean_binary(fail, src1, src2, dst, true)
     }
 
     /// Emits Erlang's strict boolean `not/1` BIF.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:1177-1213, OTP-29.1.1.
-    pub fn emit_bif_not(&mut self, fail: u32, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_not), OTP-29.1.1.
+    pub fn emit_bif_not(
+        &mut self,
+        fail: ArgVal,
+        src: ArgVal,
+        dst: ArgVal,
+    ) -> Result<(), ModuleError> {
+        let fail = fail.val as u32;
         let value = self.source_reg(src)?;
         self.code.emit(|e| e.and_imm(Gpr::x(8), value, !0x40))?;
         self.code.emit(|e| e.cmp_imm(Gpr::x(8), ATOM_TAG, false))?;

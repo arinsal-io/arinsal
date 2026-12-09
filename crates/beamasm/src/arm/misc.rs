@@ -13,81 +13,25 @@ const ACTIVE_CODE_IX: Gpr = Gpr::x(24);
 impl BeamModuleAssembler {
     /// `send`: `call_light_bif_shared` with `BIF_TRAP_EXPORT(BIF_send_2)` and `send_2`.
     // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:612-624 (emit_send), OTP-29.1.1.
-    pub fn emit_send(
-        &mut self,
-        fragment: usize,
-        send_export: usize,
-        send_2: usize,
-    ) -> Result<(), ModuleError> {
+    pub fn emit_send(&mut self) -> Result<(), ModuleError> {
+        let (send_export, send_2) = self.take_send_target()?;
+        let fragment = self.ga(crate::beam_asm_global::GlobalLabels::CallLightBifShared);
         self.dispatch_light_bif_export(fragment, send_export, send_2)
     }
 
-    /// Restores the saved bit offset in an `ErlSubBits` match context.
-    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:371-384, OTP-29.1.1
+    /// Restores the saved bit offset (`ErlSubBits.start`) of a match context.
+    // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:371-384 (emit_bs_set_position),
+    // OTP-29.1.1.
     pub fn emit_bs_set_position(&mut self, ctx: ArgVal, pos: ArgVal) -> Result<(), ModuleError> {
-        let ctx = self.source_reg(ctx)?;
-        self.code.emit(|e| e.and_imm(Gpr::x(9), ctx, !7))?;
-        let pos = self.source_reg_into(pos, Gpr::x(17))?;
+        const TMP2: Gpr = Gpr::x(9);
+        let ctx = self.source_reg_into(ctx, TMP1)?;
+        let pos = self.source_reg_into(pos, TMP2)?;
         self.code.emit(|e| {
-            e.asr_imm(Gpr::x(10), pos, 4)?;
-            e.str_uoff(Gpr::x(10), Gpr::x(9), 16)
+            // `_TAG_IMMED1_SIZE`; `emit_boxed_val(ctx, offsetof(ErlSubBits, start))`.
+            e.lsr_imm(TMP2, pos, 4)?;
+            e.stur(TMP2, ctx, 14)
         })?;
         Ok(())
-    }
-}
-
-/// Which apply form an instruction implements.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApplyKind {
-    /// `apply Arity`: arguments in X0.., module and function in `x[Arity]`, `x[Arity+1]`.
-    Fixed(u32),
-    /// `apply/3` (`i_apply`): module, function and argument list in X0..X2.
-    Apply3,
-    /// `apply/2` (`i_apply_fun`): fun and argument list in X0, X1.
-    Apply2,
-}
-
-/// Calls the target of an apply form.
-// Port of erts/emulator/beam/jit/arm/instr_call.cpp:246-249,263-266, OTP-29.1.1
-pub fn emit_apply_call(asm: &mut BeamModuleAssembler, kind: ApplyKind) -> Result<(), ModuleError> {
-    emit_apply_common(asm, kind, false)
-}
-
-/// Tail-calls the target of an apply form after releasing `deallocate` Y slots.
-// Port of erts/emulator/beam/jit/arm/instr_call.cpp:251-260,301-309, OTP-29.1.1
-pub fn emit_apply_tail(
-    asm: &mut BeamModuleAssembler,
-    kind: ApplyKind,
-    deallocate: u32,
-) -> Result<(), ModuleError> {
-    asm.deallocate(deallocate)?;
-    emit_apply_common(asm, kind, true)
-}
-
-fn emit_apply_common(
-    asm: &mut BeamModuleAssembler,
-    kind: ApplyKind,
-    tail: bool,
-) -> Result<(), ModuleError> {
-    match kind {
-        ApplyKind::Apply2 => emit_apply_fun(asm, tail),
-        // Port of erts/emulator/beam/jit/arm/instr_call.cpp:246-260 (emit_i_apply,
-        // emit_i_apply_last), OTP-29.1.1.
-        ApplyKind::Apply3 if tail => asm.emit_i_apply_only(),
-        ApplyKind::Apply3 => {
-            asm.emit_variable_apply(false)?;
-            asm.emit_dispatch_call()
-        }
-        // Port of erts/emulator/beam/jit/arm/instr_call.cpp:302-316 (emit_apply,
-        // emit_apply_last), OTP-29.1.1.
-        ApplyKind::Fixed(arity) => {
-            asm.emit_fixed_apply(arity, tail)?;
-            if tail {
-                asm.emit_dispatch_branch()
-            } else {
-                asm.emit_dispatch_call()
-            }
-        }
     }
 }
 
@@ -111,6 +55,60 @@ impl BeamModuleAssembler {
     pub fn emit_i_apply_only(&mut self) -> Result<(), ModuleError> {
         self.emit_variable_apply(true)?;
         self.emit_dispatch_branch()
+    }
+
+    /// `i_apply`: `apply/3` with module, function and argument list in X0..X2.
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:246-249 (emit_i_apply), OTP-29.1.1.
+    pub fn emit_i_apply(&mut self) -> Result<(), ModuleError> {
+        self.emit_variable_apply(false)?;
+        self.emit_dispatch_call()
+    }
+
+    /// `i_apply_last Deallocate`.
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:251-254 (emit_i_apply_last), OTP-29.1.1.
+    pub fn emit_i_apply_last(&mut self, deallocate: ArgVal) -> Result<(), ModuleError> {
+        self.deallocate(deallocate.val as u32)?;
+        self.emit_i_apply_only()
+    }
+
+    /// `apply Arity`: arguments in X0.., module and function in `x[Arity]`, `x[Arity+1]`.
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:302-305 (emit_apply), OTP-29.1.1.
+    pub fn emit_apply(&mut self, arity: ArgVal) -> Result<(), ModuleError> {
+        self.emit_fixed_apply(arity.val as u32, false)?;
+        self.emit_dispatch_call()
+    }
+
+    /// `apply_last Arity Deallocate`.
+    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:307-316 (emit_apply_last), OTP-29.1.1.
+    pub fn emit_apply_last(
+        &mut self,
+        arity: ArgVal,
+        deallocate: ArgVal,
+    ) -> Result<(), ModuleError> {
+        self.deallocate(deallocate.val as u32)?;
+        self.emit_fixed_apply(arity.val as u32, true)?;
+        self.emit_dispatch_branch()
+    }
+
+    /// `i_apply_fun`: `apply/2` with the fun and the argument list in X0, X1.
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:330-333 (emit_i_apply_fun), OTP-29.1.1.
+    pub fn emit_i_apply_fun(&mut self) -> Result<(), ModuleError> {
+        emit_apply_fun(self, false)
+    }
+
+    /// `i_apply_fun_last Deallocate`.
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:335-338 (emit_i_apply_fun_last),
+    // OTP-29.1.1.
+    pub fn emit_i_apply_fun_last(&mut self, deallocate: ArgVal) -> Result<(), ModuleError> {
+        self.deallocate(deallocate.val as u32)?;
+        self.emit_i_apply_fun_only()
+    }
+
+    /// `i_apply_fun_only`.
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:340-344 (emit_i_apply_fun_only),
+    // OTP-29.1.1.
+    pub fn emit_i_apply_fun_only(&mut self) -> Result<(), ModuleError> {
+        emit_apply_fun(self, true)
     }
 
     /// `apply(c_p, reg, I, 0)` on X0..X2; a null Export* raises with `apply3_mfa` at the
@@ -194,6 +192,8 @@ impl BeamModuleAssembler {
             e.ldr_regoff(SUPER_TMP, Gpr::x(0), ACTIVE_CODE_IX, 3)?;
             e.br(SUPER_TMP)
         })?;
+        // instr_call.cpp:261,315 (emit_i_apply_only, emit_apply_last).
+        self.code.mark_unreachable();
         Ok(())
     }
 }
@@ -203,10 +203,7 @@ impl BeamModuleAssembler {
 // X registers and leaves the arity in x2 and the fun in x4 for `call_fun`. A malformed or too
 // long list raises with erlang:apply/2 as the current MFA.
 fn emit_apply_fun(asm: &mut BeamModuleAssembler, tail: bool) -> Result<(), ModuleError> {
-    let apply_fun_shared = asm.yield_fragments.apply_fun_shared;
-    if apply_fun_shared == 0 {
-        return Err(ModuleError::InvalidOperand("apply/2 fragment is missing"));
-    }
+    let apply_fun_shared = asm.ga(crate::beam_asm_global::GlobalLabels::ApplyFunShared);
     let unpacked = asm.code.new_label();
     asm.fragment_call(apply_fun_shared)?;
     asm.code.cbz(Gpr::x(0), unpacked)?;

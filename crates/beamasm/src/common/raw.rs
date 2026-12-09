@@ -1,60 +1,114 @@
 //! `BeamModuleAssembler::beam`, the file it is currently emitting.
 //! Port of erts/emulator/beam/jit/{arm,x86}/beam_asm_module.cpp, OTP-29.1.1.
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 use crate::arm::module::BeamModuleAssembler;
-#[cfg(target_arch = "x86_64")]
+use crate::common::types::ArgType;
+#[cfg(all(test, target_arch = "x86_64"))]
 use crate::x86::beam_asm_module::BeamModuleAssembler;
 use arinsal_beam::BeamFile;
 
-#[derive(Debug, Default)]
-pub(crate) struct BeamFileRef(usize);
+/// `BeamModuleAssembler::beam`: the file the module assembler emits, set once by its
+/// constructor; null for the `erts_beamasm` module, which has no file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BeamFileRef(usize);
 
 impl BeamFileRef {
-    pub(crate) fn literal(&self, index: i64) -> u64 {
-        assert_ne!(self.0, 0, "literal access requires a BEAM file");
-        // SAFETY: the module emitter borrows the file for the duration of emission.
-        let file = unsafe { &*std::ptr::with_exposed_provenance::<BeamFile>(self.0) };
-        arinsal_beam::beamfile_get_literal(file, index).tagged_word()
-    }
-}
-
-struct ClearBeamFile(*mut BeamModuleAssembler);
-
-impl Drop for ClearBeamFile {
-    fn drop(&mut self) {
-        // SAFETY: the scope owns the exclusive assembler borrow, which outlives this guard.
-        unsafe { (*self.0).beam_file = BeamFileRef::default() };
-    }
-}
-
-impl BeamModuleAssembler {
-    /// Borrows the file (`BeamModuleAssembler::beam`) for emission. Patch-only operations use indices.
+    /// `this->beam = file`.
     ///
     /// # Safety
-    /// `emit` must leave the assembler in place and may not transfer it out of the scope.
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp (beamasm_new_assembler), OTP-29.1.1.
-    pub unsafe fn with_beam_file<R>(
-        &mut self,
-        file: &BeamFile,
-        emit: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        self.beam_file = BeamFileRef(std::ptr::from_ref(file).expose_provenance());
-        let assembler = std::ptr::from_mut(self);
-        let scope = ClearBeamFile(assembler);
-        // SAFETY: this is a temporary reborrow, and the guard clears the pointer on return.
-        let result = emit(unsafe { &mut *assembler });
-        drop(scope);
-        result
+    /// `file` stays at its address and alive for as long as an assembler holding the result
+    /// emits: erts' `stp->beam`, inside the loader state's own block, which
+    /// `beam_load_prepared_dtor` frees only after `beamasm_delete_assembler`.
+    pub unsafe fn new(file: &BeamFile) -> Self {
+        Self(std::ptr::from_ref(file).expose_provenance())
+    }
+
+    /// `this->beam = file` for a file that lives for the rest of the program.
+    pub fn from_static(file: &'static BeamFile) -> Self {
+        // SAFETY: a `'static` file is never moved or freed.
+        unsafe { Self::new(file) }
+    }
+
+    /// A null `beam` (`nullptr`).
+    pub fn is_null(self) -> bool {
+        self.0 == 0
+    }
+
+    fn file(&self) -> &BeamFile {
+        assert_ne!(self.0, 0, "emission requires a BEAM file");
+        // SAFETY: `BeamFileRef::new`'s contract: the file outlives the assembler's emission.
+        unsafe { &*std::ptr::with_exposed_provenance::<BeamFile>(self.0) }
+    }
+
+    pub(crate) fn literal(&self, index: i64) -> u64 {
+        arinsal_beam::beamfile_get_literal(self.file(), index).tagged_word()
+    }
+
+    /// `beam->checksum`'s module: the module atom of the file being emitted.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn module_atom(&self) -> arinsal_term::Atom {
+        self.file().module_atom()
+    }
+
+    /// `getTypeEntry`'s `beam->types.entries[typeIndex]`.
+    // Port of erts/emulator/beam/jit/beam_jit_common.hpp (BeamModuleAssemblerCommon::
+    // getTypeEntry), OTP-29.1.1.
+    pub(crate) fn type_entry(&self, index: u32) -> ArgType {
+        // `ASSERT(typeIndex < beam->types.count)`: the loader only packs indices of the table.
+        ArgType::from_beam_type(&self.file().types()[index as usize])
+    }
+}
+
+/// Test support: points `beam` at `file` for the rest of the assembler's life.
+#[cfg(test)]
+pub(crate) fn set_test_beam_file(assembler: &mut BeamModuleAssembler, file: &BeamFile) {
+    // SAFETY: the tests keep `file` alive and in place while they emit with `assembler`.
+    assembler.beam_file = unsafe { BeamFileRef::new(file) };
+}
+
+/// Test support: the file a test assembler emits against when a test does not supply one,
+/// starting with `init_fallback_type_table`'s single "any" entry; `push_type` appends the
+/// types a test packs into its registers.
+#[cfg(test)]
+pub(crate) struct TestBeamFile(Box<BeamFile>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestBeamFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TestBeamFile")
+            .field(&self.0.types())
+            .finish()
     }
 }
 
 #[cfg(test)]
-pub(crate) fn assemble_with_literals<R>(
-    assembler: &mut BeamModuleAssembler,
-    file: &BeamFile,
-    emit: impl FnOnce(&mut BeamModuleAssembler) -> R,
-) -> R {
-    // SAFETY: the module-assembler tests borrow the assembler only to emit or sort operands.
-    unsafe { assembler.with_beam_file(file, emit) }
+impl TestBeamFile {
+    pub(crate) fn new() -> Self {
+        // The type table is an `erts_alloc(ERTS_ALC_T_PREPARED_CODE)` block.
+        crate::init_test_runtime();
+        let mut file = Box::<BeamFile>::default();
+        file.types.alloc(1, ArgType::ANY.to_beam_type());
+        file.types.fallback = 1;
+        Self(file)
+    }
+
+    /// The `beam` pointer of an assembler that owns this file.
+    pub(crate) fn beam_file_ref(&self) -> BeamFileRef {
+        // SAFETY: the box keeps the file in place, and the assembler owns this test file.
+        unsafe { BeamFileRef::new(&self.0) }
+    }
+
+    /// Appends `ty` to the type table and returns its index.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn push_type(&mut self, ty: ArgType) -> u32 {
+        let mut entries = self.0.types.entries().to_vec();
+        entries.push(ty.to_beam_type());
+        self.0
+            .types
+            .alloc(entries.len(), arinsal_beam::BeamType::ZERO);
+        self.0.types.entries_mut().copy_from_slice(&entries);
+        self.0.types.fallback = 0;
+        (entries.len() - 1) as u32
+    }
 }

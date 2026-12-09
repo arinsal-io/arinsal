@@ -208,6 +208,20 @@ pub(super) fn set_current_state(state: MsaccState) {
     }
 }
 
+pub(super) fn push_state() -> Option<CachedMsAccState> {
+    if !enabled() {
+        return None;
+    }
+    let msacc = tsd();
+    if msacc.is_null() {
+        return None;
+    }
+    Some(CachedMsAccState {
+        msacc,
+        previous: current_state(msacc),
+    })
+}
+
 pub(super) fn push_and_set_state(state: MsaccState) -> Option<CachedMsAccState> {
     if !enabled() {
         return None;
