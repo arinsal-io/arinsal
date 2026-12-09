@@ -783,7 +783,12 @@ fn check_event(states: &'static FdStateTable, fd: RawFd, event: ErtsPollEvent, f
 fn sync_pollset(fd: RawFd, state: &mut FdState, keep_nif_read: bool) -> io::Result<()> {
     let sel_mask = select::wanted(&state.sel) as u8;
     let nif = select::has_nif_selection(&state.sel);
-    let selected = sel_mask != 0 || nif || state.sel.is_used();
+    // Port of erl_check_io.c (driver_select: ERTS_POLL_OP_DEL only once `state->events` is
+    // empty; erts_check_io: a fired event only clears `active_events`), OTP-29.1.1. Deleting
+    // a fallback descriptor here would also clear ERTS_EV_FLAG_FALLBACK, and the descriptor
+    // would then count towards the move to the scheduler pollset that epoll rejects.
+    let selected =
+        sel_mask != 0 || nif || state.sel.is_used() || select::has_selected_events(&state.sel);
     #[cfg(test)]
     let next_mask = watch_mask(&state.watches) | sel_mask;
     #[cfg(not(test))]
