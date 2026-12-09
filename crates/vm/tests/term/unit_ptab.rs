@@ -5,20 +5,24 @@ use arinsal_term::ptab::{PTAB_INVALID_DATA, PTAB_MAX_SIZE, PtabIdRing, PtabLayou
 use similar_asserts::assert_eq;
 use std::sync::atomic::Ordering;
 
-/// Block bytes of `ll_alloc` instance 0, the instance of the test thread, which is not a
-/// scheduler (`erlang:system_info({allocator, ll_alloc})` per instance).
+/// Block bytes of `ll_alloc` instance 1, the instance of normal scheduler 1
+/// (`erlang:system_info({allocator, ll_alloc})` per instance). Only that scheduler allocates
+/// from it; instance 0 also serves every thread that is not a normal scheduler, such as a dirty
+/// scheduler registering with thread progress while the test measures.
 fn ll_alloc_blocks_size() -> usize {
-    let info = allocator_info("ll_alloc", 0, false).unwrap();
+    let info = allocator_info("ll_alloc", 1, false).unwrap();
     info.mbcs.blocks_size() + info.sbcs.blocks_size()
 }
 
-/// `ll_alloc` block bytes a table creation added: the one `erts_alloc_permanent_cache_aligned`
-/// block of `erts_ptab_init_table`, at most one cache line of alignment and the block header
-/// above its `alloc_sz`.
-fn table_block_bytes(create: impl FnOnce() -> PtabIdRing) -> (PtabIdRing, usize) {
-    let before = ll_alloc_blocks_size();
-    let table = create();
-    (table, ll_alloc_blocks_size() - before)
+/// `ll_alloc` block bytes a table creation on normal scheduler 1 added: the one
+/// `erts_alloc_permanent_cache_aligned` block of `erts_ptab_init_table`, at most one cache line
+/// of alignment and the block header above its `alloc_sz`.
+fn table_block_bytes(create: impl FnOnce() -> PtabIdRing + Send + 'static) -> (PtabIdRing, usize) {
+    arinsal_vm::nif_test_support::run_on_scheduler(1, move || {
+        let before = ll_alloc_blocks_size();
+        let table = create();
+        (table, ll_alloc_blocks_size() - before)
+    })
 }
 
 #[test]
