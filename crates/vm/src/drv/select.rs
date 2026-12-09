@@ -381,6 +381,13 @@ pub fn wanted(slot: &SelSlot) -> u32 {
     slot.active_events & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR)
 }
 
+/// Whether the driver or NIF still selects any direction (`state->events != 0`). A fired
+/// one-shot direction only leaves `active_events`; the descriptor stays in its pollset.
+#[inline]
+pub fn has_selected_events(slot: &SelSlot) -> bool {
+    slot.events != 0
+}
+
 /// Whether `state->events` currently requests read readiness (`state->events & ERTS_POLL_EV_IN`).
 #[inline]
 pub fn wants_read_event(slot: &SelSlot) -> bool {
