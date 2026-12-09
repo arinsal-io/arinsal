@@ -271,13 +271,12 @@ fn mseg_test_ops_follow_erl_mseg_c() {
     });
 }
 
-/// Whether `address` lies in a live mapping: `mincore` fails with `ENOMEM` on an unmapped page.
+/// Whether `address` lies in a live mapping: `msync` fails with `ENOMEM` on an unmapped page, on
+/// Linux and on macOS (whose `mincore` succeeds there).
 fn mapped(address: *mut u8) -> bool {
-    let mut residency = [0u8; 1];
-    // SAFETY: `mincore` only writes the residency byte of the one page it is asked about, and
-    // reports an unmapped page as an error instead of touching it.
-    let result =
-        unsafe { libc::mincore(address.cast(), page_size(), residency.as_mut_ptr().cast()) };
+    // SAFETY: `MS_ASYNC` on one page only schedules a write-back; an unmapped page is reported
+    // as an error, not touched.
+    let result = unsafe { libc::msync(address.cast(), page_size(), libc::MS_ASYNC) };
     result == 0
 }
 
