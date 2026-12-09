@@ -109,7 +109,10 @@ pub fn erts_proclist_create(p: &super::ProcRef) -> ErtsProcListEntry {
 impl super::Scheduler {
     /// `erts_resume_processes(list)`: release one suspend of every process the list still
     /// names (`resume_process` under its STATUS lock), destroying the elements. Returns how
-    /// many were resumed.
+    /// many were resumed. An element naming a pid finds its process with
+    /// `erts_pid2proc(NULL, 0, pid, ERTS_PROC_LOCK_STATUS)`, which gives no process once it is
+    /// exiting: its suspends are then dropped by the exit (`p->rcount = 0`), and resuming it
+    /// here would release a suspend the exit takes later, in its distribution send.
     // Port of erts/emulator/beam/erl_process.c:9413 (erts_resume_processes), OTP-29.1.1.
     pub fn erts_resume_processes<P: ProcListP>(
         &self,
@@ -118,17 +121,29 @@ impl super::Scheduler {
         let mut nresumed = 0;
         while let Some(plp) = list.fetch_first() {
             let started_interval = plp.started_interval;
-            let proc = match plp.u {
-                ErtsProcListU::Pid(pid) => erts_proc().lookup(Pid::from_data(pid)),
-                ErtsProcListU::P(p) => Some(p.into_proc_ref()),
-            };
-            if let Some(proc) = proc {
-                let mut status = proc.lock_status();
-                // `erts_proclist_same`: the pid named this incarnation, or `u.p` is `proc`.
-                if started_interval == proc.started_interval() {
-                    proc.erts_resume_locked(&mut status);
-                    nresumed += 1;
+            // `if (erts_proclist_same(plp, proc)) resume_process(proc, ERTS_PROC_LOCK_STATUS)`:
+            // the pid named this incarnation, or `u.p` is `proc`.
+            let resume = |proc: &ProcRef, status: &mut super::StatusLock<'_>| {
+                let same = started_interval == proc.started_interval();
+                if same {
+                    proc.erts_resume_locked(status);
                 }
+                same
+            };
+            let resumed = match plp.u {
+                ErtsProcListU::Pid(pid) => {
+                    super::process_lock::erts_pid2proc_status(Pid::from_data(pid), resume)
+                        .unwrap_or(false)
+                }
+                ErtsProcListU::P(p) => {
+                    // `proc = plp->u.p; erts_proc_lock(proc, ERTS_PROC_LOCK_STATUS)`.
+                    let proc = p.into_proc_ref();
+                    let mut status = proc.lock_status();
+                    resume(&proc, &mut status)
+                }
+            };
+            if resumed {
+                nresumed += 1;
             }
         }
         nresumed

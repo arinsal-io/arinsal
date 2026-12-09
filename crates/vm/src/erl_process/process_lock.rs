@@ -461,7 +461,7 @@ pub(crate) fn erts_pid2proc_opt<R>(
     body: impl FnOnce(Option<&mut crate::CP<'_>>, &ProcRef, ErtsProcLocks) -> R,
 ) -> Result<R, Pid2ProcError> {
     pid2proc_opt(
-        esdp,
+        Some(esdp),
         Some(&c_p),
         c_p_have_locks,
         pid,
@@ -491,7 +491,7 @@ pub(crate) fn erts_pid2proc<R>(
     body: impl FnOnce(&Process) -> R,
 ) -> Result<R, Pid2ProcError> {
     pid2proc_opt(
-        esdp,
+        Some(esdp),
         Some(&c_p),
         c_p_locks,
         pid,
@@ -499,6 +499,29 @@ pub(crate) fn erts_pid2proc<R>(
         flags,
         |proc, _, _| body(proc),
     )
+}
+
+/// `erts_pid2proc(NULL, 0, pid, ERTS_PROC_LOCK_STATUS)`: `body` on `pid`'s process with its
+/// STATUS lock held, from any thread. `None` when no process has the pid or it is exiting,
+/// which is looked at with the lock held.
+// Port of erts/emulator/beam/erl_process_lock.h (erts_pid2proc) and erl_process_lock.c:824
+// (erts_pid2proc_opt), OTP-29.1.1.
+pub(crate) fn erts_pid2proc_status<R>(
+    pid: Pid,
+    body: impl FnOnce(&ProcRef, &mut super::StatusLock<'_>) -> R,
+) -> Option<R> {
+    super::sched_data_key::with_scheduler_data(|esdp| {
+        pid2proc_opt(
+            esdp,
+            None,
+            0,
+            pid,
+            ERTS_PROC_LOCK_STATUS,
+            0,
+            |proc, held, _| body(proc, held.status.as_mut().expect("STATUS held")),
+        )
+    })
+    .ok()
 }
 
 /// Look up a BIF timer receiver with BTM locked and retain its process reference.
@@ -516,7 +539,7 @@ pub(crate) fn pid2proc_btm<R>(
         0
     };
     pid2proc_opt(
-        esdp,
+        Some(esdp),
         c_p,
         c_p_locks,
         pid,
@@ -526,9 +549,12 @@ pub(crate) fn pid2proc_btm<R>(
     )
 }
 
+/// `esdp` is the calling thread's scheduler data, `None` on a thread without one: a
+/// scheduler looks the process up as a managed thread, any other thread takes a reference
+/// under `erts_thr_progress_unmanaged_delay()`.
 // Port of erts/emulator/beam/erl_process_lock.c (erts_pid2proc_opt), OTP-29.1.1.
 fn pid2proc_opt<R>(
-    esdp: &ErtsSchedulerData,
+    esdp: Option<&ErtsSchedulerData>,
     c_p: Option<&ProcRef>,
     c_p_have_locks: ErtsProcLocks,
     pid: Pid,
@@ -598,7 +624,7 @@ fn pid2proc_opt<R>(
         held.unlock(need_locks);
         result
     };
-    if esdp.worker.is_some() {
+    if esdp.is_some_and(|esdp| esdp.worker.is_some()) {
         table
             .erts_proc_lookup_raw(pid, lock_and_use)
             .ok_or(Pid2ProcError::NoProcess)?
@@ -657,7 +683,7 @@ impl ProcRef {
     ) -> Result<R, Pid2ProcError> {
         let current = self.ptr();
         pid2proc_opt(
-            esdp,
+            Some(esdp),
             Some(&current),
             ERTS_PROC_LOCK_MAIN,
             pid,
@@ -679,7 +705,7 @@ impl ProcRef {
     ) -> Result<R, Pid2ProcError> {
         let current = self.ptr();
         pid2proc_opt(
-            esdp,
+            Some(esdp),
             Some(&current),
             ERTS_PROC_LOCK_MAIN,
             pid,

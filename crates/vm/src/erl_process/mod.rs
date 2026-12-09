@@ -3818,11 +3818,14 @@ fn schdlr_sspnd_resume_procs(mut resume: ErtsSchdlrSspndResume) {
     }
 }
 
+/// Resume the process a scheduler suspend change waited for: `erts_pid2proc_opt(NULL, 0,
+/// pid, ERTS_PROC_LOCK_STATUS, ...)`, which gives no process once it is exiting, then
+/// `resume_process` under that STATUS lock.
 // Port of erts/emulator/beam/erl_process.c:7483 (schdlr_sspnd_resume_proc), OTP-29.1.1.
 fn schdlr_sspnd_resume_proc(pid: Pid) {
-    if let Some(process) = erts_proc().lookup(pid) {
-        resume_process(&process);
-    }
+    let _ = process_lock::erts_pid2proc_status(pid, |process, status| {
+        process.erts_resume_locked(status);
+    });
 }
 
 /// `erts_resume(p, 0)`: release one suspend of `process` (`--p->rcount` under its lock)
