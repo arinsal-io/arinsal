@@ -434,6 +434,27 @@ fn check_enqueue(word: &mut u32) -> Enqueue {
     Enqueue::Real
 }
 
+/// Port of erts/emulator/beam/erl_process.c:6570 (check_enqueue_in_prio_queue), OTP-29.1.1: a
+/// process with dirty work and no system tasks goes to the dirty run queue of its kind
+/// ([`check_dirty_enqueue`]), unless it is exiting, which a normal scheduler does; any other
+/// goes to a normal run queue ([`check_enqueue`]). `actual` is the word the change replaces.
+fn check_enqueue_in_prio_queue(word: &mut u32, actual: u32) -> (Enqueue, Option<DirtyKind>) {
+    if *word & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) == psflg::SUSPENDED
+    {
+        return (Enqueue::Not, None);
+    }
+    if *word & psflg::SYS_TASKS == 0 && *word & psflg::DIRTY_WORK != 0 {
+        if *word & psflg::EXITING != 0 {
+            // Termination should be done on an ordinary scheduler.
+            *word &= !psflg::DIRTY_WORK;
+        } else {
+            let (enqueue, kind) = check_dirty_enqueue(word, actual);
+            return (enqueue, Some(kind));
+        }
+    }
+    (check_enqueue(word), None)
+}
+
 // Port of erts/emulator/beam/erl_process.c:6489 (check_dirty_enqueue_in_prio_queue),
 // OTP-29.1.1. The dirty priority-queue bit is reserved in xstate after the state CAS.
 fn check_dirty_enqueue(word: &mut u32, actual: u32) -> (Enqueue, DirtyKind) {
@@ -458,6 +479,8 @@ fn check_dirty_enqueue(word: &mut u32, actual: u32) -> (Enqueue, DirtyKind) {
 #[derive(Clone, Copy)]
 struct StateChange {
     enqueue: Option<Enqueue>,
+    /// The dirty run queue of the entry (`ERTS_ENQUEUE_DIRTY_*_QUEUE`), `None` for a normal one.
+    dirty: Option<DirtyKind>,
     before: u32,
     after: u32,
     /// `a & fail_state` when `active_sys_enqueue` refused the change, else zero.
@@ -465,9 +488,10 @@ struct StateChange {
 }
 
 impl StateChange {
-    fn new(enqueue: Enqueue, before: u32, after: u32) -> Self {
+    fn new((enqueue, dirty): (Enqueue, Option<DirtyKind>), before: u32, after: u32) -> Self {
         Self {
             enqueue: (enqueue != Enqueue::Not).then_some(enqueue),
+            dirty,
             before,
             after,
             failed: 0,
@@ -484,7 +508,7 @@ impl StateChange {
 
     /// Nothing was stored: the word `state` was already as the change wants it.
     fn unchanged(state: u32) -> Self {
-        Self::new(Enqueue::Not, state, state)
+        Self::new((Enqueue::Not, None), state, state)
     }
 
     /// `*enq_prio_p`: the priority of the entry, the actual priority of the stored word
@@ -583,12 +607,12 @@ impl RunStateWord<'_> {
                 return StateChange::unchanged(a);
             }
             let mut n = (a & !clear) | set;
-            let mut enqueue = Enqueue::Not;
+            let mut enqueue = (Enqueue::Not, None);
             if (n & (psflg::SUSPENDED | ANY_RUNNING | psflg::IN_RUNQ | psflg::ACTIVE))
                 == psflg::ACTIVE
                 || (n & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::EXITING)) == psflg::EXITING
             {
-                enqueue = check_enqueue(&mut n);
+                enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
             match self
                 .0
@@ -596,7 +620,7 @@ impl RunStateWord<'_> {
             {
                 Ok(_) => return StateChange::new(enqueue, a, n),
                 Err(current) => {
-                    if enqueue == Enqueue::Not && n == current {
+                    if enqueue.0 == Enqueue::Not && n == current {
                         return StateChange::new(enqueue, current, n);
                     }
                     a = current;
@@ -626,9 +650,9 @@ impl RunStateWord<'_> {
                 return StateChange::unchanged(a);
             }
             let mut n = a | psflg::ACTIVE;
-            let mut enqueue = Enqueue::Not;
+            let mut enqueue = (Enqueue::Not, None);
             if n & (ANY_RUNNING | psflg::IN_RUNQ | psflg::ACTIVE) == psflg::ACTIVE {
-                enqueue = check_enqueue(&mut n);
+                enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
             match self
                 .0
@@ -673,12 +697,12 @@ impl RunStateWord<'_> {
                 // Elevate the priority for the system task.
                 n = (n & !psflg::ACT_PRIO_MASK) | (task_prio << psflg::ACT_PRIO_OFFSET);
             }
-            let mut enqueue = Enqueue::Not;
+            let mut enqueue = (Enqueue::Not, None);
             if a & ANY_RUNNING == 0 {
-                // check_enqueue_in_prio_queue: the entry goes to the actual priority of `n`.
-                enqueue = check_enqueue(&mut n);
+                // The entry goes to the actual priority of `n`.
+                enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
-            if n == a && enqueue == Enqueue::Not {
+            if n == a && enqueue.0 == Enqueue::Not {
                 return StateChange::unchanged(a);
             }
             match self
@@ -718,21 +742,10 @@ impl RunStateWord<'_> {
                 n &= !psflg::ACTIVE_SYS;
             }
             n = (n | set) & !unset;
-            let (enqueue, dirty) = if n & (ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS) == 0
-                || n & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS)
-                    == psflg::SUSPENDED
-            {
+            let (enqueue, dirty) = if n & (ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS) == 0 {
                 (Enqueue::Not, None)
-            } else if n & psflg::SYS_TASKS == 0 && n & psflg::DIRTY_WORK != 0 {
-                if n & psflg::EXITING != 0 {
-                    n &= !psflg::DIRTY_WORK;
-                    (check_enqueue(&mut n), None)
-                } else {
-                    let (enqueue, kind) = check_dirty_enqueue(&mut n, a);
-                    (enqueue, Some(kind))
-                }
             } else {
-                (check_enqueue(&mut n), None)
+                check_enqueue_in_prio_queue(&mut n, a)
             };
             match self
                 .0
@@ -4850,7 +4863,7 @@ impl ProcRef {
         }
         drop(status);
         let queued = change.enqueue.is_some();
-        self.add2runq(change.enqueue, change.enq_prio());
+        self.add2runq(&change);
         queued
     }
 }
@@ -5640,8 +5653,7 @@ impl ProcRef {
         if !runnable_procs {
             status = None;
         }
-        let enq_prio = psflg::act_prio(change.after) as usize;
-        self.add2runq(change.enqueue, enq_prio);
+        self.add2runq(&change);
         drop(status);
         SysEnqueued {
             state: change.after,
@@ -5711,7 +5723,7 @@ impl ProcRef {
         *rcount -= 1;
         if *rcount == 0 {
             let change = self.change_proc_schedule_state(psflg::SUSPENDED, 0, true);
-            self.add2runq(change.enqueue, change.enq_prio());
+            self.add2runq(&change);
         }
     }
 
@@ -5720,11 +5732,21 @@ impl ProcRef {
     /// (`enqueue_process`), then `smp_notify_inc_runq` wakes its scheduler if it sleeps.
     // Port of erts/emulator/beam/erl_process.c:6868 (add2runq), OTP-29.1.1.
     #[inline]
-    fn add2runq(&self, enqueue: Option<Enqueue>, prio: usize) {
-        let Some(kind) = enqueue else {
+    fn add2runq(&self, change: &StateChange) {
+        let Some(kind) = change.enqueue else {
             return;
         };
-        let rq = self.select_enqueue_run_queue(prio, false);
+        let prio = change.enq_prio();
+        // select_enqueue_run_queue: a dirty entry needs its priority-queue bit in xstate.
+        let rq = match change.dirty {
+            Some(dirty) => {
+                if !self.fin_dirty_enq_s_change(kind == Enqueue::Real, prio, dirty) {
+                    return;
+                }
+                dirty_run_queue(dirty)
+            }
+            None => self.select_enqueue_run_queue(prio, false),
+        };
         // `enqueue > 0` the process itself, else `make_proxy_proc(NULL, proc, prio)`.
         let process = self.ptr();
         let sched_p = if kind == Enqueue::Proxy {
@@ -5732,6 +5754,10 @@ impl ProcRef {
         } else {
             process
         };
+        if change.dirty.is_some() {
+            // A dirty run queue entry holds a reference of its own.
+            std::mem::forget(process.inc_refc());
+        }
         rq.enqueue_process(prio, sched_p);
         rq.erts_notify_inc_runq();
     }
@@ -11665,7 +11691,7 @@ impl CP<'_> {
         );
         setup(self);
         erts_proc_unlock(lock, minor);
-        p.add2runq(change.enqueue, change.enq_prio());
+        p.add2runq(&change);
     }
 }
 
