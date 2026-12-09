@@ -158,7 +158,7 @@ extern "Rust" fn erl_crash_dump_v(slogan: &[u8]) {
     crate::sys_signals::sys_init_suspend_handler();
     for esdp in crate::erl_process::sched_data_key::erts_normal_schedulers() {
         let tid = esdp.tid.get();
-        if tid as usize != self_tid {
+        if tid != self_tid {
             crate::sys_signals::sys_thr_suspend(tid);
         }
     }
@@ -220,7 +220,7 @@ extern "Rust" fn erl_crash_dump_v(slogan: &[u8]) {
     // of the crash dump".
     for esdp in crate::erl_process::sched_data_key::erts_normal_schedulers() {
         let tid = esdp.tid.get();
-        if tid as usize != self_tid {
+        if tid != self_tid {
             crate::sys_signals::sys_thr_resume(tid);
         }
     }

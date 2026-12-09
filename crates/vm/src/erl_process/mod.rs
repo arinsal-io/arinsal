@@ -5956,7 +5956,6 @@ pub struct ErtsSchedulerData {
     pub virtual_reds: Cell<u32>,
     /// `cpu_id`: the CPU binding erts_sched_check_cpu_bind applied (`Some(None)` unbound),
     /// `None` before the first check.
-    #[cfg(target_os = "linux")]
     cpu_id: Cell<Option<Option<usize>>>,
     /// `esdp->aux_work_data`: scheduler-owned auxiliary work.
     pub aux_work_data: ErtsAuxWorkData,
@@ -10939,7 +10938,6 @@ fn build_normal_scheduler_data(
         dirty_nif_halt_info: AtomicU32::new(0),
         run_queue: runq(id),
         registers: crate::process::SchedulerData::default(),
-        #[cfg(target_os = "linux")]
         cpu_id: Cell::new(None),
     }
 }
@@ -11385,7 +11383,6 @@ fn build_dirty_scheduler_data(
         dirty_nif_halt_info: AtomicU32::new(0),
         run_queue: dirty_run_queue(kind),
         registers: crate::process::schedule::dirty_scheduler_data(),
-        #[cfg(target_os = "linux")]
         cpu_id: Cell::new(None),
     }
 }
