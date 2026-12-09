@@ -3631,6 +3631,11 @@ impl VecHeap {
         self.chunk_words & !LITERAL_HEAP_BIT
     }
     /// Number of allocated words.
+    /// `off_heap.first` of the heap: the chain of its off-heap things.
+    pub fn off_heap_first(&self) -> usize {
+        self.off_heap.first
+    }
+
     pub fn used_words(&self) -> usize {
         self.total_used
     }
