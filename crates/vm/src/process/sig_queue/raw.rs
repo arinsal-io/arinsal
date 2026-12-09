@@ -247,6 +247,13 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     drop(signal);
                     continue;
                 }
+                // erl_proc_sig_queue.c (erts_proc_sig_handle_exit): NIF_SELECT,
+                // PERSISTENT_MON_MSG and ALTACT_MSG signals are `erts_cleanup_messages(sig)`. An
+                // ALTACT_MSG signal carries no value: its data is its info tuple and fragment.
+                sigtag::OP_NIF_SELECT | sigtag::OP_PERSISTENT_MON_MSG | sigtag::OP_ALTACT_MSG => {
+                    drop(signal);
+                    continue;
+                }
                 sigtag::OP_SYNC_SUSPEND if matches!(signal.payload, Signal::SyncSuspend) => {
                     sync_suspend_reply(c_p, signal, (*c_p).heap.abi.state.load(Ordering::Relaxed));
                     continue;
