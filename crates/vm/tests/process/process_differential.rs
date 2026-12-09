@@ -1047,7 +1047,10 @@ scheduled(Port, Seen) ->
 /// The child is `sleep`: it keeps its pipes open and never reads or writes, so no port input
 /// races the opener's commands (`cat >/dev/null` drops the port's output pipe and the port reads
 /// EOF and closes; `cat` echoes, and input contending with `port_command` schedules the opener
-/// out and in a timing-dependent number of times, in `erl` as well).
+/// out and in a timing-dependent number of times, in `erl` as well). The spawn driver's init ack
+/// comes from the forker once the child runs (sys_drivers.c), so whether the opener's receive
+/// for it schedules it out, and how often the ack wakes it, is timing too, in `erl` as well:
+/// the opener calls `erts_internal:open_port/2` and stops its `running` trace while it waits.
 #[test]
 fn port_calls_of_a_traced_opener_match_otp() {
     let Ok(reference) = RefErl::start() else {
@@ -1059,10 +1062,14 @@ fn port_calls_of_a_traced_opener_match_otp() {
 -export([run/0]).
 run() -> {events(running), events(running_procs)}.
 events(Running) ->
+    Tester = self(),
     {Owner, Ref} = spawn_monitor(fun() ->
         receive go -> ok end,
         erlang:yield(),
-        Port = open_port({spawn, "sleep 2"}, []),
+        AckRef = erts_internal:open_port({spawn, "sleep 2"}, []),
+        1 = erlang:trace(self(), false, [Running]),
+        Port = receive {AckRef, P} when is_port(P) -> P after 10000 -> exit(no_init_ack) end,
+        1 = erlang:trace(self(), true, [Running, {tracer, Tester}]),
         _ = [begin
                  erlang:yield(),
                  try port_command(Port, <<"x">>)
