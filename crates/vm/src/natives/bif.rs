@@ -354,6 +354,14 @@ fn monitor_process_other(
         let pid = crate::register::whereis_proc(Some(p.process()), name);
         return monitor_process(p, pid, target, target, add_oflags, tag);
     }
+    // bif.c monitor: `{Name, Node}` on a node that is not alive is badarg, before the
+    // distribution entry is looked up.
+    if let Some((_, node)) = crate::dist::name_node_tuple(target)
+        && node != arinsal_term::atoms::NONAME
+        && !crate::dist::erts_is_this_node_alive()
+    {
+        return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
+    }
     // `is_external_pid` or `{Name, Node}` of another node: the distribution.
     if let Some(dep) = crate::dist::monitor_dist_entry(target) {
         return crate::dist::monitor_remote(p, target, add_oflags, tag, dep);
