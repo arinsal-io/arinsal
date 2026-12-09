@@ -1,0 +1,39 @@
+name: x86_64 distribution cases
+
+on:
+  push:
+    branches: [ci/x86-dist-check]
+
+permissions:
+  contents: read
+
+jobs:
+  cases:
+    name: Issue 97 cases on x86_64 Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: docker build --build-arg OTP=$(./tools/otp_version.sh --otp) -t arinsal-ci-amd64 tools/docker
+      - run: |
+          docker run --rm -e CASES -v "$PWD:/work" -w /work arinsal-ci-amd64 bash -c '
+            set -u
+            git config --global --add safe.directory /work
+            git config --global --add safe.directory /work/third_party/otp
+            ./tools/otp_sources.sh dev
+            cargo build --release -p arinsal_erl_main -p arinsal_vm --bin arinsal --bin erl_child_setup || exit 1
+            fail=0
+            for round in 1 2 3; do
+              for spec in ${CASES}; do
+                suite=${spec%%:*}; suite=${suite/\~/:}; c=${spec#*:}
+                out=$(python3 tools/otp_suites/run_suite.py "$suite" --case "$c" --timeout 900 --arinsal target/release/arinsal 2>&1)
+                line=$(grep -E "^(OK|BAD) " <<<"$out" | head -1)
+                echo "round $round: ${line:-NO RESULT ($c) $(tail -3 <<<"$out" | tr "\n" " ")}"
+                grep -q "^OK " <<<"$line" || fail=1
+              done
+            done
+            exit $fail'
+        env:
+          CASES: erts~distribution:async_dist_flag erts~distribution:async_dist_port_dctrlr erts~distribution:dyn_node_name_monitor erts~distribution:dyn_node_name_monitor_node erts~distribution:exit_dist_fragments erts~distribution:huge_iovec erts~process:dist_frag_alias erts~process:dist_frag_unaliased erts~process:dist_spawn_arg_list_mixup erts~process:dist_spawn_monitor erts~process:process_info_other_dist_msg erts~process:spawn_huge_arglist
