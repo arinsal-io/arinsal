@@ -1440,6 +1440,55 @@ fn dist_mixed_spawn_request_message_and_down_order_match_otp() {
     );
 }
 
+fn huge_arglist_dir() -> arinsal_difftest::ScratchDir {
+    let dir = arinsal_difftest::ScratchDir::new("arinsal_huge_arglist");
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/huge_arglist.erl");
+    let status = Command::new("erlc")
+        .arg("-o")
+        .arg(&dir)
+        .arg(&source)
+        .status_polled()
+        .expect("run erlc");
+    assert!(status.success(), "erlc huge_arglist.erl failed");
+    dir
+}
+
+/// process_SUITE spawn_huge_arglist across a connection: each spawn BIF (spawn_request,
+/// spawn_monitor, spawn_opt, spawn_link, spawn) starts a child with a 255-element, about 10 MB
+/// argument list on the other node, and the child exits with that list. The spawn request
+/// carries the argument list as its payload (dist.c dsig_send_spawn_request), which the sender
+/// encodes from its own heap in slices across `erts_internal:spawn_request_yield/3`; the
+/// request and the exit reasons coming back (`DOP_PAYLOAD_MONITOR_P_EXIT`, `DOP_PAYLOAD_EXIT`)
+/// cross the connection in fragments. A remote spawn of a three million element list returns
+/// a pid. Arinsal is the sending client and the receiving server. Expectation taken from `erl`
+/// 29.1.1 node pairs.
+#[test]
+fn dist_mixed_spawn_huge_arglist_matches_otp() {
+    let _serial = serial_test();
+    let dir = huge_arglist_dir();
+    let dir = dir.to_str().expect("UTF-8 temp path");
+    let expression = format!(
+        r#"
+        Dir = "{dir}",
+        true = code:add_patha(Dir),
+        true = rpc:call(N, code, add_patha, [Dir]),
+        {{module, huge_arglist}} = rpc:call(N, code, ensure_loaded, [huge_arglist]),
+        Result = huge_arglist:run(N),
+        io:format("HUGE_ARGLIST ~p~nDIST_MIXED_OK~n", [Result])
+    "#
+    );
+    let marker = "HUGE_ARGLIST";
+    let expected = emon_run(false, false, &expression, marker);
+    assert_eq!(
+        expected,
+        "HUGE_ARGLIST [{spawn_request,true}, {spawn_monitor,true}, {spawn_opt,true}, \
+         {spawn_link,true}, {spawn,true}, {length,true}]"
+    );
+    assert_eq!(emon_run(true, false, &expression, marker), expected);
+    assert_eq!(emon_run(false, true, &expression, marker), expected);
+}
+
 /// A boxed reply tag survives GC while the prepared reply waits in the message queue.
 #[test]
 fn dist_mixed_boxed_spawn_reply_tag_survives_gc_match_otp() {
