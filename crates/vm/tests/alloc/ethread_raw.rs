@@ -526,9 +526,11 @@ fn ethread_matches_installed_otp_on_single_main_thread() {
 }
 
 /// CPU count of the last thread `report_affinity` ran on.
+#[cfg(target_os = "linux")]
 static CHILD_AFFINITY: (std::sync::Mutex<Option<usize>>, std::sync::Condvar) =
     (std::sync::Mutex::new(None), std::sync::Condvar::new());
 
+#[cfg(target_os = "linux")]
 extern "C" fn report_affinity(_arg: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
     let count = rustix::thread::sched_getaffinity(None).unwrap().count() as usize;
     *CHILD_AFFINITY.0.lock().unwrap() = Some(count);
