@@ -121,7 +121,6 @@ use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 // vm_binparse2
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{ProcessHeap, Term};
-use std::path::PathBuf;
 
 pub(crate) use erl_gc::gc_stress_enabled;
 pub use erl_process::EmptyProcess;

@@ -23,13 +23,45 @@ pub(crate) fn write(fd: RawFd, buf: &[u8]) -> Result<usize, i32> {
     rustix::io::write(fd, buf).map_err(|errno| errno.raw_os_error())
 }
 
-pub(crate) fn writev2(fd: RawFd, first: &[u8], second: &[u8]) -> Result<usize, i32> {
+/// `writev(fd, iov, iov_len)`.
+pub(crate) fn writev(fd: RawFd, iov: &[std::io::IoSlice<'_>]) -> Result<usize, i32> {
     let fd = borrow(fd).ok_or(libc::EBADF)?;
-    rustix::io::writev(
-        fd,
-        &[std::io::IoSlice::new(first), std::io::IoSlice::new(second)],
-    )
-    .map_err(|errno| errno.raw_os_error())
+    rustix::io::writev(fd, iov).map_err(|errno| errno.raw_os_error())
+}
+
+/// `dup(fd)`: no close-on-exec, as spawn_start dups stderr.
+pub(crate) fn dup(fd: RawFd) -> Result<RawFd, i32> {
+    let fd = borrow(fd).ok_or(libc::EBADF)?;
+    rustix::io::dup(fd)
+        .map(std::os::fd::IntoRawFd::into_raw_fd)
+        .map_err(|errno| errno.raw_os_error())
+}
+
+/// `access(path, X_OK)`.
+pub(crate) fn access_exec(path: &[u8]) -> Result<(), i32> {
+    rustix::fs::access(path, rustix::fs::Access::EXEC_OK).map_err(|errno| errno.raw_os_error())
+}
+
+/// `getcwd(wd_buff, MAXPATHLEN+1)`.
+pub(crate) fn getcwd() -> Result<Vec<u8>, i32> {
+    rustix::process::getcwd(Vec::new())
+        .map(std::ffi::CString::into_bytes)
+        .map_err(|errno| errno.raw_os_error())
+}
+
+/// `errno = err`: what `start` leaves for `ERL_DRV_ERROR_ERRNO` (io.c reads it right after).
+pub(crate) fn set_errno(err: i32) {
+    // SAFETY: the errno location is this thread's own errno variable.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            *libc::__errno_location() = err;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            *libc::__error() = err;
+        }
+    }
 }
 
 /// `writev(fd, iov, vsize)` over the segments of an `ErlIOVec` (at most `N`).

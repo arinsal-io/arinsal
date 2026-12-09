@@ -9,8 +9,8 @@ term share the same cursor.
 
 ## Installed BEAM corpus census
 
-`target/debug/arinsal disasm <file.beam> --format erl` was run on all 1,934
-`.beam` files under the installed OTP 29.1.1 and Elixir 1.20.4-otp-29 roots.
+The disassembly of all 1,934 `.beam` files under the installed OTP 29.1.1 and
+Elixir 1.20.4-otp-29 roots was counted.
 The count includes top-level instructions only, excluding nested operand terms
 and functions whose names begin with `bs_`. No files failed disassembly.
 

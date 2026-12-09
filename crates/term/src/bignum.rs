@@ -1,4 +1,5 @@
-//! In-place multiplication of the little-endian digits stored in boxed integers.
+//! In-place multiplication of the little-endian digits stored in boxed integers, and the
+//! conversions between bignum digits and doubles that term comparison and arithmetic share.
 
 use crate::heap::{load, store};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
@@ -34,6 +35,87 @@ impl Digits {
         debug_assert!(start <= self.len && len <= self.len - start);
         Self::from_raw(self.ptr.wrapping_add(start), len)
     }
+}
+
+/// `BIG_ARITY_FLOAT_MAX`: the digits of the largest finite double as a bignum.
+pub const BIG_ARITY_FLOAT_MAX: usize = 1024 / 64;
+
+/// The nearest double (ties to even) of a bignum's magnitude and sign; `None` when it is not
+/// finite. `v` is a bignum's digits: the top one is nonzero and the value is wider than the
+/// double mantissa (callers convert a small integer themselves).
+// Port of erts/emulator/beam/big.c (big_to_double, `D_EXP == 64`), OTP-29.1.1.
+pub fn big_to_double(v: &[u64], negative: bool) -> Option<f64> {
+    let xl = v.len();
+    let msd = v[xl - 1];
+    debug_assert_ne!(msd, 0);
+    let bitlen = (xl - 1) * 64 + (64 - msd.leading_zeros() as usize);
+    debug_assert!(bitlen > 53);
+    // More than 1024 bits is at least 2^1024, above the largest finite double.
+    if bitlen > 1024 {
+        return None;
+    }
+    // The top 54 bits (53 of mantissa plus one half bit), then as few lower words as the
+    // rounding needs.
+    let guard = bitlen - 54;
+    let mut mant = 0_u64;
+    let mut i = xl - 1;
+    let mut lesser_bits;
+    loop {
+        let dig = v[i];
+        let lsb = i * 64;
+        if lsb > guard {
+            mant |= dig << (lsb - guard);
+            i -= 1;
+        } else {
+            let k = guard - lsb;
+            lesser_bits = dig & ((1_u64 << k) - 1);
+            mant |= dig >> k;
+            break;
+        }
+    }
+    let half_bit = mant & 1 != 0;
+    mant >>= 1;
+    let mut exp = guard as i32 + 1;
+    // Round to nearest, ties to even.
+    let round_up = half_bit
+        && (mant & 1 != 0 || {
+            while lesser_bits == 0 && i != 0 {
+                i -= 1;
+                lesser_bits = v[i];
+            }
+            lesser_bits != 0
+        });
+    if round_up {
+        mant += 1;
+        if mant == 1_u64 << 53 {
+            mant >>= 1;
+            exp += 1;
+        }
+    }
+    let d = (mant as f64) * 2f64.powi(exp);
+    d.is_finite().then(|| if negative { -d } else { d })
+}
+
+/// The magnitude digits of the integer part of a finite `x`, written to `xp`; the number of
+/// digits (0 for `|x| < 1`). The sign is the caller's.
+// Port of erts/emulator/beam/big.c (double_to_big), OTP-29.1.1.
+pub fn double_to_big(x: f64, xp: &mut [u64; BIG_ARITY_FLOAT_MAX]) -> usize {
+    debug_assert!(x.is_finite());
+    let mut x = x.abs();
+    let dbase = (u64::MAX as f64) + 1.0;
+    let mut ds = 0;
+    // Unscale and calculate the exponent.
+    while x >= 1.0 {
+        x /= dbase;
+        ds += 1;
+    }
+    for i in (0..ds).rev() {
+        x *= dbase;
+        let d = x as u64;
+        xp[i] = d;
+        x -= d as f64;
+    }
+    ds
 }
 
 // Port of erts/emulator/beam/big.c (DSUMc), OTP-29.1.1.

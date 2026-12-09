@@ -210,7 +210,8 @@ fn bestfit_uses_smallest_fit_and_aobf_breaks_ties_by_address() {
 #[test]
 fn literal_allocator_returns_empty_carriers_to_the_reserved_range() {
     arinsal_alloc::typed::configure(1, 0).unwrap();
-    let (start, end) = arinsal_alloc::mmap::literal_mapper().range();
+    let (start, size) = arinsal_alloc::mmap::literals_range();
+    let end = start + size;
     let options = arinsal_alloc::allocator::allocator("literal_alloc", 1)
         .unwrap()
         .options;

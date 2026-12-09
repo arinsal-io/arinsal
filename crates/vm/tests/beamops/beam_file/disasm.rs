@@ -714,40 +714,6 @@ pub(crate) fn functions(beam: &BeamFile) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-pub(crate) fn command(args: &[String]) -> Result<(), String> {
-    if args.first().is_some_and(|arg| arg == "--check-all") {
-        return check_all(&args[1..]);
-    }
-    let files: Vec<_> = args
-        .iter()
-        .filter(|arg| arg.as_str() != "--format" && arg.as_str() != "erl")
-        .collect();
-    if files.len() != 1
-        || (args.len() != 1 && !(args.len() == 3 && args[1] == "--format" && args[2] == "erl"))
-    {
-        return Err("usage: arinsal disasm <file.beam> [--format erl]".into());
-    }
-    let bytes = fs::read(files[0]).map_err(|e| e.to_string())?;
-    let beam = arinsal_beamops::disasm::read(&bytes)?;
-    let terms = functions(&beam)?;
-    let rendered =
-        std::env::temp_dir().join(format!("arinsal-disasm-render-{}.erl", std::process::id()));
-    fs::write(&rendered, terms.join("\n") + "\n").map_err(|e| e.to_string())?;
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/disasm/expand.escript");
-    let output = Command::new("escript")
-        .arg(script)
-        .arg(files[0])
-        .arg(&rendered)
-        .output()
-        .map_err(|e| e.to_string())?;
-    fs::remove_file(rendered).map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-    }
-    print!("{}", String::from_utf8_lossy(&output.stdout));
-    Ok(())
-}
-
 fn collect(path: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String> {
     if path.is_file() {
         if path.extension().is_some_and(|ext| ext == "beam") {
@@ -767,29 +733,24 @@ fn collect(path: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-fn check_all(dirs: &[String]) -> Result<(), String> {
-    let dirs: Vec<String> = if dirs.is_empty() {
-        let mut roots = Vec::new();
-        if let Some(otp) = runtime_path("erl", "io:format(\"~s\",[code:root_dir()]),halt().") {
-            roots.push(otp.join("lib").display().to_string());
-            if let Ok(entries) = fs::read_dir(&otp) {
-                roots.extend(
-                    entries
-                        .flatten()
-                        .filter(|entry| entry.file_name().to_string_lossy().starts_with("erts-"))
-                        .map(|entry| entry.path().display().to_string()),
-                );
-            }
+pub(crate) fn check_all() -> Result<(), String> {
+    let mut dirs = Vec::new();
+    if let Some(otp) = runtime_path("erl", "io:format(\"~s\",[code:root_dir()]),halt().") {
+        dirs.push(otp.join("lib").display().to_string());
+        if let Ok(entries) = fs::read_dir(&otp) {
+            dirs.extend(
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("erts-"))
+                    .map(|entry| entry.path().display().to_string()),
+            );
         }
-        if let Some(elixir_ebin) = runtime_path("elixir", "IO.write(:code.lib_dir(:elixir))")
-            && let Some(lib) = elixir_ebin.parent().and_then(Path::parent)
-        {
-            roots.push(lib.display().to_string());
-        }
-        roots
-    } else {
-        dirs.to_vec()
-    };
+    }
+    if let Some(elixir_ebin) = runtime_path("elixir", "IO.write(:code.lib_dir(:elixir))")
+        && let Some(lib) = elixir_ebin.parent().and_then(Path::parent)
+    {
+        dirs.push(lib.display().to_string());
+    }
     let mut paths = Vec::new();
     for dir in &dirs {
         collect(Path::new(dir), &mut paths)?;

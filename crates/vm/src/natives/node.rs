@@ -6,7 +6,6 @@ use crate::ErtsSchedulerData;
 use crate::natives::bif::{badarg_ext, erts_bif_prep_error, erts_bif_prep_trap_ret};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{Term, TermBuilder, atoms, exc, global_atoms, pflags};
-use std::io::Write;
 
 use crate::node_tables::{self, DeList};
 
@@ -538,12 +537,10 @@ fn halt_slogan(mut list: Term) -> Result<String, ()> {
 }
 
 fn combined_flush_timeout(option: Option<u32>) -> Option<u64> {
-    let command_line = arinsal_args::active_emulator_flags()
-        .ignored
-        .into_iter()
-        .find(|flag| flag.name == "+zhft")
-        .and_then(|flag| flag.value)
-        .and_then(|value| value.parse::<u64>().ok());
+    let command_line = u64::try_from(
+        crate::erl_init::ERTS_HALT_FLUSH_TIMEOUT.load(std::sync::atomic::Ordering::Relaxed),
+    )
+    .ok();
     [command_line, option.map(u64::from)]
         .into_iter()
         .flatten()
@@ -559,35 +556,14 @@ fn halt_flush_timeout_callback(_arg: usize) {
 /// `erts_exit(ERTS_DUMP_EXIT, ...)`: write the slogan and a crash dump, then end the node.
 // Port of erts/emulator/beam/erl_init.c (erts_exit_vv with ERTS_DUMP_EXIT), OTP-29.1.1.
 pub(crate) fn erts_exit_dump(text: &(impl AsRef<[u8]> + ?Sized)) -> ! {
-    let text = text.as_ref();
     // erl_crash_dump_v → erts_sys_prepare_crash_dump → prepare_crash_dump (sys.c:519):
     // close all viable sockets via emergency close callbacks.
     crate::drv::io::erts_emergency_close_ports();
-    let dump_path =
-        write_halt_crash_dump(text).unwrap_or_else(|_| std::path::PathBuf::from("erl_crash.dump"));
-    let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(text);
-    let _ = write!(
-        stderr,
-        "\r\n\r\nCrash dump is being written to: {}...done\r\n",
-        dump_path.display()
+    arinsal_thr_progress::erl_init::erts_exit_vv_report(
+        arinsal_thr_progress::erl_init::ExitMode::Dump,
+        text.as_ref(),
     );
-    let _ = stderr.flush();
-    drop(stderr);
     crate::erts_exit(1)
-}
-
-fn write_halt_crash_dump(message: &[u8]) -> std::io::Result<std::path::PathBuf> {
-    let path = std::env::var_os("ERL_CRASH_DUMP")
-        .filter(|path| !path.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("erl_crash.dump"));
-    let mut dump = std::fs::File::create(&path)?;
-    // Port of erts/emulator/beam/erl_crash_dump.c (dump header and slogan), OTP-29.1.1.
-    dump.write_all(b"=erl_crash_dump:0.5\nSlogan: ")?;
-    dump.write_all(message)?;
-    dump.write_all(b"\n")?;
-    Ok(path)
 }
 
 fn badopt(p: &mut crate::CP<'_>) -> Term {

@@ -23,7 +23,7 @@ mod gc_roots;
 mod layout_tests;
 mod links;
 pub(crate) use links::erts_proc_sig_send_unlink;
-mod max_heap;
+pub(crate) mod max_heap;
 mod message;
 mod message_queue;
 mod receive;

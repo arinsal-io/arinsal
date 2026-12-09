@@ -52,6 +52,13 @@ pub struct MonLnkListYieldState(pub(super) Option<NodePtr>);
 // SAFETY: after a yield only the cleanup owner can use the cursor or the dead list.
 unsafe impl Send for MonLnkListYieldState {}
 
+impl MonLnkListYieldState {
+    /// `*vyspp == NULL`: no walk is suspended.
+    pub fn is_null(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// The `ERTS_ALC_T_ML_YIELD_STATE` continuation of an intrusive tree delete walk.
 pub struct MonLnkTreeYieldState<H: NodeHandle>(AllocBlock, std::marker::PhantomData<H>);
 
@@ -79,18 +86,6 @@ impl<H: NodeHandle> MonLnkTreeYieldState<H> {
     pub(super) fn state_mut(&mut self) -> &mut super::TreeDeleteYieldState<H> {
         // SAFETY: the typed cursor was initialized on allocation and is borrowed exclusively.
         unsafe { &mut *self.0.as_mut_ptr().cast::<super::TreeDeleteYieldState<H>>() }
-    }
-}
-
-impl<H: NodeHandle> Drop for MonLnkTreeYieldState<H> {
-    fn drop(&mut self) {
-        // SAFETY: the cursor is still initialized and has this sole owner.
-        unsafe {
-            self.0
-                .as_mut_ptr()
-                .cast::<super::TreeDeleteYieldState<H>>()
-                .drop_in_place()
-        };
     }
 }
 

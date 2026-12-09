@@ -289,7 +289,7 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapProxy<'_, H> {
 fn construction_error(error: TermError) -> ArithError {
     match error {
         TermError::SystemLimit => ArithError::SystemLimit,
-        TermError::BadArg | TermError::Unsupported(_) => ArithError::Badarg,
+        TermError::BadArg => ArithError::Badarg,
     }
 }
 fn floating<H: HeapAlloc + ?Sized>(value: f64, heap: &mut H) -> ArithResult {

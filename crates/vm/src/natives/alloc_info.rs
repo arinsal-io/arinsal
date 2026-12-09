@@ -269,7 +269,10 @@ enum AllocEntry {
     AllocUtil(Option<(i64, u64, bool)>),
     ErtsMmap {
         name: &'static str,
-        info: Option<arinsal_alloc::mmap::MmapInfo>,
+        info: Option<(
+            &'static arinsal_alloc::mmap::ErtsMemMapper,
+            arinsal_alloc::mmap::ErtsMmapInfoStruct,
+        )>,
     },
     Mseg {
         index: usize,
@@ -306,27 +309,35 @@ fn gather_allocator_entries(
             "mseg_alloc" => {
                 entries.push(AllocEntry::Mseg {
                     index: ix,
-                    info: arinsal_alloc::mseg::erts_mseg_info(ix),
+                    info: arinsal_alloc::mseg::erts_mseg_info(ix, true),
                     only_sizes,
                 });
                 if global_instances {
                     entries.push(AllocEntry::Mseg {
                         index: 0,
-                        info: arinsal_alloc::mseg::erts_mseg_info(0),
+                        info: arinsal_alloc::mseg::erts_mseg_info(0, true),
                         only_sizes,
                     });
                 }
             }
             "erts_mmap" => {
                 if global_instances {
-                    use arinsal_alloc::mmap::{default_mapper, literal_mapper};
+                    use arinsal_alloc::mmap::{
+                        ERTS_DFLT_MMAPPER, ERTS_LITERAL_MMAPPER, ErtsMemMapper, ErtsMmapInfoStruct,
+                        erts_mmap_info,
+                    };
+                    let info = |mm: &'static ErtsMemMapper| {
+                        let mut emis = ErtsMmapInfoStruct::default();
+                        erts_mmap_info(mm, &mut emis);
+                        (mm, emis)
+                    };
                     entries.push(AllocEntry::ErtsMmap {
                         name: "literal_mmap",
-                        info: (!only_sizes).then(|| literal_mapper().info()),
+                        info: (!only_sizes).then(|| info(&ERTS_LITERAL_MMAPPER)),
                     });
                     entries.push(AllocEntry::ErtsMmap {
                         name: "default_mmap",
-                        info: (!only_sizes).then(|| default_mapper().info()),
+                        info: (!only_sizes).then(|| info(&ERTS_DFLT_MMAPPER)),
                     });
                 }
             }
@@ -424,7 +435,11 @@ fn alloc_entry_size(entry: &AllocEntry) -> usize {
         AllocEntry::AllocUtil(opts) => {
             6 + opts.map_or(0, |(ycs, mmc, _)| 15 + uint_words(mmc) + sint_words(ycs))
         }
-        AllocEntry::ErtsMmap { info, .. } => 6 + info.as_ref().map_or(0, mmap_info_size),
+        AllocEntry::ErtsMmap { info, .. } => {
+            6 + info
+                .as_ref()
+                .map_or(0, |(mm, emis)| mmap_info_size(mm, emis))
+        }
         AllocEntry::Mseg {
             index,
             info,
@@ -486,7 +501,7 @@ fn bld_alloc_entry<H: HeapAlloc + ?Sized>(
         }
         AllocEntry::ErtsMmap { name, info } => {
             let details = match info {
-                Some(info) => bld_mmap_info(builder, info),
+                Some((mm, emis)) => bld_mmap_info(builder, mm, emis),
                 None => Term::NIL,
             };
             let item = builder.tuple3(
@@ -570,25 +585,31 @@ fn bld_call_entry<H: HeapAlloc + ?Sized>(
 }
 
 // Port of erts/emulator/sys/common/erl_mmap.c:2462 (erts_mmap_info), OTP-29.1.1.
-fn mmap_info_size(info: &arinsal_alloc::mmap::MmapInfo) -> usize {
-    let mut hsz = 5 + mmap_options_size(&info.options);
-    if let Some(sc) = info.supercarrier {
+fn mmap_info_size(
+    mm: &'static arinsal_alloc::mmap::ErtsMemMapper,
+    emis: &arinsal_alloc::mmap::ErtsMmapInfoStruct,
+) -> usize {
+    let options = arinsal_alloc::mmap::erts_mmap_info_options(mm);
+    let mut hsz = 5 + mmap_options_size(&options);
+    if arinsal_alloc::mmap::erts_mmap_supercarrier(mm) {
         hsz += 5; // {supercarrier, ...}
         hsz += 5
             + 6 * 5
-            + sc.sizes
+            + emis
+                .sizes
                 .iter()
                 .map(|&v| uint_words(v as u64))
                 .sum::<usize>();
         hsz += 5
             + 6 * 5
-            + sc.free_segs
+            + emis
+                .segs
                 .iter()
                 .map(|&v| uint_words(v as u64))
                 .sum::<usize>();
     }
-    if let Some(used) = info.os_used {
-        hsz += 15 + uint_words(used as u64);
+    if !arinsal_alloc::mmap::erts_mmap_no_os_mmap(mm) {
+        hsz += 15 + uint_words(emis.os_used as u64);
     }
     hsz
 }
@@ -596,7 +617,8 @@ fn mmap_info_size(info: &arinsal_alloc::mmap::MmapInfo) -> usize {
 // Port of erts/emulator/sys/common/erl_mmap.c:2462 (erts_mmap_info), OTP-29.1.1.
 fn bld_mmap_info<H: HeapAlloc + ?Sized>(
     builder: &mut TermBuilder<'_, H>,
-    info: &arinsal_alloc::mmap::MmapInfo,
+    mm: &'static arinsal_alloc::mmap::ErtsMemMapper,
+    emis: &arinsal_alloc::mmap::ErtsMmapInfoStruct,
 ) -> Term {
     const SIZES: [&str; 6] = [
         "total",
@@ -615,8 +637,8 @@ fn bld_mmap_info<H: HeapAlloc + ?Sized>(
         "used_sua",
     ];
     let mut groups = Term::NIL;
-    if let Some(used) = info.os_used {
-        let used_term = builder.int_from_u64(used as u64);
+    if !arinsal_alloc::mmap::erts_mmap_no_os_mmap(mm) {
+        let used_term = builder.int_from_u64(emis.os_used as u64);
         let used_list = bld_kv_cons(
             builder,
             crate::atom_cache::put("used"),
@@ -631,14 +653,14 @@ fn bld_mmap_info<H: HeapAlloc + ?Sized>(
         );
         groups = bld_kv_cons(builder, crate::atom_cache::put("os"), sizes_list, groups);
     }
-    if let Some(sc) = info.supercarrier {
+    if arinsal_alloc::mmap::erts_mmap_supercarrier(mm) {
         let mut free_segs = Term::NIL;
-        for (tag, value) in SEGMENTS.into_iter().zip(sc.free_segs).rev() {
+        for (tag, value) in SEGMENTS.into_iter().zip(emis.segs).rev() {
             let v = builder.int_from_u64(value as u64);
             free_segs = bld_kv_cons(builder, crate::atom_cache::put(tag), v, free_segs);
         }
         let mut sizes = Term::NIL;
-        for (tag, value) in SIZES.into_iter().zip(sc.sizes).rev() {
+        for (tag, value) in SIZES.into_iter().zip(emis.sizes).rev() {
             let v = builder.int_from_u64(value as u64);
             sizes = bld_kv_cons(builder, crate::atom_cache::put(tag), v, sizes);
         }
@@ -657,7 +679,7 @@ fn bld_mmap_info<H: HeapAlloc + ?Sized>(
             groups,
         );
     }
-    let options = bld_mmap_options(builder, &info.options);
+    let options = bld_mmap_options(builder, &arinsal_alloc::mmap::erts_mmap_info_options(mm));
     bld_kv_cons(builder, crate::atom_cache::put("options"), options, groups)
 }
 

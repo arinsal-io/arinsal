@@ -1,8 +1,6 @@
 // Port of erts/emulator/sys/common/erl_osenv.c, OTP-29.1.1.
 //! The process-wide OS environment and the per-port merged environment.
 
-use std::ffi::OsString;
-
 mod raw;
 pub(crate) use raw::ErlOsEnv;
 use raw::{GlobalOsEnvRead, GlobalOsEnvWrite};
@@ -81,15 +79,9 @@ pub(crate) fn port_env(overrides: &[(Vec<u8>, Option<Vec<u8>>)]) -> ErlOsEnv {
     result
 }
 
-/// Preserve native environment bytes as `OsString` for Rust process APIs.
-pub(crate) fn os_string(bytes: &[u8]) -> OsString {
-    use std::os::unix::ffi::OsStringExt;
-    OsString::from_vec(bytes.to_vec())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{erts_sys_env_init, get};
+    use super::get;
 
     #[test]
     fn osenv_inherited_duplicate_keys_match_otp() {
@@ -99,9 +91,8 @@ mod tests {
             // erl_init.c (early_init): erts_thr_init and erts_thr_late_init precede
             // erl_sys_args.
             let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
-            crate::boot::early_init(1, 1).expect("early_init");
-            crate::boot::early_init_thread_topology(1, pre);
-            erts_sys_env_init(&[]);
+            let mut argv = vec!["arinsal".to_owned(), "-S".into(), "1".into(), "--".into()];
+            crate::erl_init::early_init(&mut argv, pre, &[]).expect("early_init");
             let value = get(KEY.as_bytes()).expect("startup imported the duplicate key");
             println!("OSENV_VALUE={}", String::from_utf8(value).unwrap());
             return;

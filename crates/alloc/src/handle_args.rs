@@ -370,21 +370,28 @@ pub(crate) fn handle_au_arg(
     }
 }
 
-/// `handle_args(argc, argv, init)` over the emulator arguments `argv` (`-M...` switches with
-/// the values erlexec left after them), up to a `--`.
+/// `handle_args(argc, argv, init)` over the emulator arguments `argv` up to a `--`: it handles
+/// the `-M...` switches (with the values erlexec left after them) and removes them from
+/// `argv`, as erts NULLs them and compacts the vector.
 ///
 /// A bad switch or value prints its diagnostic and `erts_usage` and exits, as in erts.
 pub(crate) fn handle_args(
-    argv: &[&str],
+    argv: &mut Vec<String>,
     init: &mut ErtsAlcHndlArgsInit,
     erts_no_dirty_cpu_schedulers: usize,
 ) {
-    let mut i = 0;
-    while i < argv.len() {
-        let arg = argv[i];
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut handled = vec![false; args.len()];
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i];
         if at(arg, 0) == b'-' {
             match at(arg, 1) {
-                b'M' => handle_m_arg(argv, &mut i, init, erts_no_dirty_cpu_schedulers),
+                b'M' => {
+                    let start = i;
+                    handle_m_arg(&args, &mut i, init, erts_no_dirty_cpu_schedulers);
+                    handled[start..=i].fill(true);
+                }
                 // End of system flags reached.
                 b'-' if at(arg, 2) == 0 => break,
                 _ => {}
@@ -395,6 +402,11 @@ pub(crate) fn handle_args(
     if init.dirty_alloc_insts > erts_no_dirty_cpu_schedulers {
         init.dirty_alloc_insts = erts_no_dirty_cpu_schedulers;
     }
+    let mut ix = 0;
+    argv.retain(|_| {
+        ix += 1;
+        !handled[ix - 1]
+    });
 }
 
 /// The `case 'M':` arm of `handle_args`.

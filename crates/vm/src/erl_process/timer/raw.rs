@@ -23,9 +23,7 @@ use arinsal_term::{Atom, Term};
 
 use crate::thr_progress::ErtsThrPrgrLaterOp;
 use crate::{
-    ProcRef, Scheduler, TimerCallback,
-    thr_progress::{ManagedThread, ThrProgress},
-    twheel::TWheelTimer,
+    ProcRef, Scheduler, TimerCallback, thr_progress::ErtsThrPrgrData, twheel::TWheelTimer,
 };
 
 use super::cq::{CanceledQueueHead, CanceledTimerQueue};
@@ -54,11 +52,12 @@ impl crate::Process {
         // SAFETY: BTM was held when EXITING was set. Insertion and unlink check EXITING
         // under BTM before borrowing these fields, and pause/resume require MAIN.
         unsafe {
-            let mut tree = BifTimerTree::new(&mut *self.bif_timers_ptr());
-            if !tree.is_empty()
-                && !crate::erl_process::erts_cancel_bif_timers(esdp, &mut tree, reds, yield_state)
-            {
-                return false;
+            let btm = &mut *self.bif_timers_ptr();
+            if !btm.is_null() {
+                if !crate::erl_process::erts_cancel_bif_timers(esdp, *btm, reds, yield_state) {
+                    return false;
+                }
+                *btm = std::ptr::null_mut();
             }
             if !(*self.paused_bif_timers_ptr()).is_null() {
                 // erl_hl_timer.c (erts_destroy_paused_bif_timers).
@@ -1189,8 +1188,7 @@ fn cq_dequeue(cq: &CanceledTimerQueue, owner: &crate::TimerService) -> Option<Ti
 fn cq_check_incoming(
     cq: &CanceledTimerQueue,
     owner: &crate::TimerService,
-    progress: &ThrProgress,
-    managed: &ManagedThread,
+    managed: &ErtsThrPrgrData,
 ) -> bool {
     let mut ilast = cq.tail.last.load(Ordering::Relaxed);
     let mut has_incoming = true;
@@ -1200,7 +1198,9 @@ fn cq_check_incoming(
             return;
         }
 
-        if head.next.thr_progress_reached != 0 || progress.reached(head.next.thr_progress) {
+        if head.next.thr_progress_reached != 0
+            || crate::thr_progress::has_reached_value(head.next.thr_progress)
+        {
             head.next.thr_progress_reached = 1;
             fence(Ordering::Acquire);
             head.unref_end = head.next.unref_end;
@@ -1237,8 +1237,7 @@ fn store_earliest_thr_prgr(
 pub(crate) fn handle_canceled_queue(
     cq: &CanceledTimerQueue,
     owner: &crate::TimerService,
-    progress: &ThrProgress,
-    managed: &ManagedThread,
+    managed: &ErtsThrPrgrData,
     use_limit: bool,
     ops_limit: usize,
     mut cleanup: impl FnMut(TimerPtr),
@@ -1256,7 +1255,7 @@ pub(crate) fn handle_canceled_queue(
             if have_checked_incoming {
                 break;
             }
-            let need_progress = cq_check_incoming(cq, owner, progress, managed);
+            let need_progress = cq_check_incoming(cq, owner, managed);
             need_thr_progress |= need_progress;
             if need_progress {
                 store_earliest_thr_prgr(&mut earliest_thr_progress, cq, owner);
@@ -1279,7 +1278,7 @@ pub(crate) fn handle_canceled_queue(
     }
 
     if !need_thr_progress && !more_work {
-        let need_progress = cq_check_incoming(cq, owner, progress, managed);
+        let need_progress = cq_check_incoming(cq, owner, managed);
         need_thr_progress |= need_progress;
         if need_progress {
             store_earliest_thr_prgr(&mut earliest_thr_progress, cq, owner);
@@ -1665,31 +1664,37 @@ pub(crate) struct BifTimerYieldCursor {
 pub struct BifTimerYieldState(AllocBlock);
 
 impl BifTimerYieldState {
-    const WORDS: usize = 2;
+    const WORDS: usize = 3;
 
-    pub(crate) fn new(cursor: BifTimerYieldCursor) -> Self {
+    pub(crate) fn new(bif_timers: *mut ErtsBifTimers, cursor: BifTimerYieldCursor) -> Self {
         let mut block = AllocBlock::new(ErtsAlcType::BTM_YIELD_STATE, Self::WORDS)
             .expect("erts_alloc ERTS_ALC_T_BTM_YIELD_STATE");
-        Self::write_cursor(&mut block, cursor);
+        Self::write(&mut block, bif_timers, cursor);
         Self(block)
+    }
+
+    /// `ys->bif_timers`: the root of the tree being destroyed.
+    pub(crate) fn bif_timers(&self) -> *mut ErtsBifTimers {
+        self.0.as_slice()[0] as usize as *mut ErtsBifTimers
     }
 
     pub(crate) fn cursor(&self) -> BifTimerYieldCursor {
         let words = self.0.as_slice();
         BifTimerYieldCursor {
-            x: words[0] as usize as *mut (),
-            up: words[1] != 0,
+            x: words[1] as usize as *mut (),
+            up: words[2] != 0,
         }
     }
 
-    pub(crate) fn set_cursor(&mut self, cursor: BifTimerYieldCursor) {
-        Self::write_cursor(&mut self.0, cursor);
+    pub(crate) fn set(&mut self, bif_timers: *mut ErtsBifTimers, cursor: BifTimerYieldCursor) {
+        Self::write(&mut self.0, bif_timers, cursor);
     }
 
-    fn write_cursor(block: &mut AllocBlock, cursor: BifTimerYieldCursor) {
+    fn write(block: &mut AllocBlock, bif_timers: *mut ErtsBifTimers, cursor: BifTimerYieldCursor) {
         let words = block.as_mut_slice();
-        words[0] = cursor.x as usize as u64;
-        words[1] = u64::from(cursor.up);
+        words[0] = bif_timers as usize as u64;
+        words[1] = cursor.x as usize as u64;
+        words[2] = u64::from(cursor.up);
     }
 }
 
@@ -2050,11 +2055,6 @@ impl<'r, I: RbtInstance> Rbt<'r, I> {
 }
 
 impl Rbt<'_, ProcBtmRbt> {
-    /// Whether `p->bif_timers` has a root to destroy.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.root().is_null()
-    }
-
     pub(crate) fn len(&self) -> usize {
         let mut len = 0;
         self.for_each(|_| len += 1);
@@ -2537,7 +2537,7 @@ mod tests {
             }) > 0;
         }
         similar_asserts::assert_eq!(actual, expected);
-        assert!(tree.is_empty());
+        assert!(tree.root().is_null());
         assert!(state.x.is_null());
         assert!(!state.up);
         for timer in timers {

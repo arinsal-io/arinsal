@@ -7,7 +7,6 @@ use crate::alloc_util::{AllctrState, AllocError, CpoolStat};
 use crate::ddq::DdTail;
 use crate::instances::ThreadSpecificAllocators;
 use std::cell::{Cell, UnsafeCell};
-use std::fmt;
 use std::marker::PhantomData;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -109,18 +108,32 @@ pub(crate) fn mlockall_physical_memory() -> Result<(), (i32, String)> {
 
 // Port of erts/emulator/beam/erl_alloc.c:770-772,886-888 (`erts_sys_alloc`, `erts_sys_realloc`,
 // `erts_sys_free`), OTP-29.1.1.
+// Port of erts/emulator/sys/unix/sys.c (erts_sys_alloc, erts_sys_realloc, erts_sys_free):
+// on failure the mseg caches are cleared and the call is retried once.
 #[inline]
 pub(crate) fn erts_sys_alloc(bytes: usize) -> *mut u8 {
     // SAFETY: `libc::malloc` returns an aligned allocation of at least `bytes.max(1)` bytes
     // (or null on OOM).
-    unsafe { libc::malloc(bytes.max(1)).cast::<u8>() }
+    let res = unsafe { libc::malloc(bytes.max(1)).cast::<u8>() };
+    if res.is_null() {
+        crate::mseg::erts_mseg_clear_cache();
+        // SAFETY: as above.
+        return unsafe { libc::malloc(bytes.max(1)).cast::<u8>() };
+    }
+    res
 }
 
 #[inline]
 pub(crate) fn erts_sys_realloc(ptr: *mut u8, bytes: usize) -> *mut u8 {
     // SAFETY: `ptr` is null or a live `libc::malloc` allocation; `libc::realloc` resizes it
-    // preserving the prefix or returns null on OOM.
-    unsafe { libc::realloc(ptr.cast(), bytes.max(1)).cast::<u8>() }
+    // preserving the prefix or returns null on OOM, leaving `ptr` live.
+    let res = unsafe { libc::realloc(ptr.cast(), bytes.max(1)).cast::<u8>() };
+    if res.is_null() {
+        crate::mseg::erts_mseg_clear_cache();
+        // SAFETY: as above; the failed call left `ptr` untouched.
+        return unsafe { libc::realloc(ptr.cast(), bytes.max(1)).cast::<u8>() };
+    }
+    res
 }
 
 #[inline]
@@ -129,6 +142,46 @@ pub(crate) fn erts_sys_free(ptr: *mut u8) {
         // SAFETY: `ptr` is a live `libc::malloc`/`libc::realloc` allocation owned by the caller.
         unsafe { libc::free(ptr.cast()) };
     }
+}
+
+// Port of erts/emulator/sys/unix/sys.c (erts_sys_aligned_alloc, erts_sys_aligned_free,
+// erts_sys_aligned_realloc), OTP-29.1.1: `posix_memalign`.
+pub(crate) fn erts_sys_aligned_alloc(alignment: usize, size: usize) -> *mut u8 {
+    debug_assert!(alignment.is_power_of_two());
+    let mut ptr = std::ptr::null_mut();
+    // SAFETY: `ptr` is a valid out-pointer; `alignment` is a power of two multiple of
+    // `sizeof(void *)`.
+    let mut error = unsafe { libc::posix_memalign(&mut ptr, alignment, size) };
+    if error != 0 || ptr.is_null() {
+        crate::mseg::erts_mseg_clear_cache();
+        // SAFETY: as above.
+        error = unsafe { libc::posix_memalign(&mut ptr, alignment, size) };
+    }
+    if error != 0 {
+        return std::ptr::null_mut();
+    }
+    ptr.cast()
+}
+
+pub(crate) fn erts_sys_aligned_free(alignment: usize, ptr: *mut u8) {
+    debug_assert!(alignment.is_power_of_two());
+    // SAFETY: `ptr` is a live `posix_memalign` allocation owned by the caller.
+    unsafe { libc::free(ptr.cast()) };
+}
+
+pub(crate) fn erts_sys_aligned_realloc(
+    alignment: usize,
+    ptr: *mut u8,
+    size: usize,
+    old_size: usize,
+) -> *mut u8 {
+    let new_ptr = erts_sys_aligned_alloc(alignment, size);
+    if !new_ptr.is_null() {
+        // SAFETY: two distinct live allocations of at least `old_size` and `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(ptr, new_ptr, old_size.min(size)) };
+        erts_sys_aligned_free(alignment, ptr);
+    }
+    new_ptr
 }
 
 // Port of erts/emulator/beam/erl_alloc.c:102 (erts_allctrs), OTP-29.1.1.
@@ -1490,426 +1543,34 @@ pub fn page_size() -> usize {
     if value <= 0 { 4096 } else { value as usize }
 }
 
-/// Protection selected for a mapped region.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Protection {
-    /// Permit reads.
-    pub read: bool,
-    /// Permit writes.
-    pub write: bool,
-    /// Permit instruction execution.
-    pub execute: bool,
+/// `erts_alloc(type, size)` for erl_thr_progress.c, which sits in `arinsal_thr_progress`
+/// below this crate and calls it through its `extern "Rust"` declaration.
+// Port of erts/emulator/beam/erl_alloc.h (erts_alloc), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub extern "Rust" fn erts_alloc(
+    type_: arinsal_thr_progress::raw::ErtsAlcType_t,
+    size: usize,
+) -> std::ptr::NonNull<std::ffi::c_void> {
+    let allocation_type = crate::typed::ErtsAlcType::from_type_value(type_);
+    crate::typed::erts_alloc_fnf(allocation_type, size)
+        .unwrap_or_else(|_| crate::typed::erts_alloc_enomem(allocation_type, size))
+        .cast()
 }
+const _: arinsal_thr_progress::raw::ErtsAllocFn = erts_alloc;
 
-impl Protection {
-    /// Read and write access, matching ERTS `os_mmap`.
-    pub const READ_WRITE: Self = Self {
-        read: true,
-        write: true,
-        execute: false,
-    };
+/// `erts_free(type, ptr)` for erl_thr_progress.c (see [`erts_alloc`]).
+///
+/// # Safety
+/// `ptr` came from [`erts_alloc`] with the same `type_` and is not used again.
+// Port of erts/emulator/beam/erl_alloc.h (erts_free), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn erts_free(
+    type_: arinsal_thr_progress::raw::ErtsAlcType_t,
+    ptr: std::ptr::NonNull<std::ffi::c_void>,
+) {
+    crate::typed::erts_free(
+        crate::typed::ErtsAlcType::from_type_value(type_),
+        ptr.cast(),
+    );
 }
-
-/// Memory mapping error.
-#[derive(Debug)]
-pub struct MapError(pub std::io::Error);
-
-impl fmt::Display for MapError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for MapError {}
-
-/// Owned page aligned mapping with checked byte and machine word access.
-#[derive(Debug)]
-pub struct RawRegion {
-    // Integer storage keeps the unique mapping owner movable behind a Mutex.
-    // Every dereference remains inside this audited module's existing unsafe blocks.
-    ptr: usize,
-    len: usize,
-    protection: Protection,
-}
-
-impl RawRegion {
-    /// Creates a mapping rounded up to a page boundary.
-    /// Port of erts/emulator/sys/common/erl_mmap.c:1304 (os_mmap), OTP-29.1.1.
-    pub fn map(len: usize) -> Result<Self, MapError> {
-        let len = round_pages(len)
-            .ok_or_else(|| MapError(std::io::Error::from(std::io::ErrorKind::InvalidInput)))?;
-        // SAFETY: mmap receives a null hint and a nonzero page multiple; success is checked against MAP_FAILED.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(MapError(std::io::Error::last_os_error()));
-        }
-        if ptr.is_null() {
-            return Err(MapError(std::io::Error::from(std::io::ErrorKind::Other)));
-        }
-        Ok(Self {
-            ptr: ptr as usize,
-            len,
-            protection: Protection::READ_WRITE,
-        })
-    }
-
-    /// Creates a mapping whose start is aligned to `alignment` (a page multiple).
-    /// Port of erts/emulator/sys/common/erl_mmap.c:1351 (os_mmap_aligned), OTP-29.1.1.
-    pub fn map_aligned(len: usize, alignment: usize) -> Result<Self, MapError> {
-        let page = page_size();
-        if alignment < page || !alignment.is_power_of_two() || !alignment.is_multiple_of(page) {
-            return Err(MapError(std::io::Error::from(
-                std::io::ErrorKind::InvalidInput,
-            )));
-        }
-        let len = round_pages(len)
-            .ok_or_else(|| MapError(std::io::Error::from(std::io::ErrorKind::InvalidInput)))?;
-        // Port of erts/emulator/sys/common/erl_mmap.c:1376-1388 (os_mmap_aligned), OTP-29.1.1:
-        // try a plain mapping first before over-reserving and trimming.
-        let candidate = Self::map(len)?;
-        if (candidate.as_ptr() as usize) & (alignment - 1) == 0 {
-            return Ok(candidate);
-        }
-        drop(candidate);
-        let reserve = len
-            .checked_add(alignment)
-            .ok_or_else(|| MapError(std::io::Error::from(std::io::ErrorKind::InvalidInput)))?;
-        let whole = Self::map(reserve)?;
-        let addr = whole.as_ptr() as usize;
-        let aligned = (addr + alignment - 1) & !(alignment - 1);
-        let prefix = aligned - addr;
-        let suffix = reserve - prefix - len;
-        // SAFETY: prefix and suffix are page multiples within this live reservation; unmap preserves exactly the aligned middle range.
-        if prefix > 0 {
-            // SAFETY: prefix is a page multiple inside the live reservation.
-            unsafe {
-                libc::munmap(whole.base_ptr().cast(), prefix);
-            }
-        }
-        if suffix > 0 {
-            // SAFETY: suffix is a page multiple inside the live reservation.
-            unsafe {
-                libc::munmap((aligned + len) as *mut libc::c_void, suffix);
-            }
-        }
-        std::mem::forget(whole);
-        Ok(Self {
-            ptr: aligned,
-            len,
-            protection: Protection::READ_WRITE,
-        })
-    }
-
-    /// Gives up ownership of the mapping without unmapping it: `(address, length)`.
-    pub(crate) fn into_raw_parts(self) -> (usize, usize) {
-        let region = std::mem::ManuallyDrop::new(self);
-        (region.ptr, region.len)
-    }
-
-    /// The read-write mapping at `ptr` of `len` bytes, owned again.
-    ///
-    /// # Safety
-    ///
-    /// `(ptr, len)` must come from [`RawRegion::into_raw_parts`] of a read-write region (or a
-    /// region split from one with the same extent), and no other owner of that mapping may
-    /// exist: the result unmaps it when dropped.
-    pub(crate) unsafe fn from_raw_parts(ptr: usize, len: usize) -> Self {
-        Self {
-            ptr,
-            len,
-            protection: Protection::READ_WRITE,
-        }
-    }
-
-    /// Mapping base address.
-    pub fn as_ptr(&self) -> *mut u8 {
-        self.base_ptr()
-    }
-    /// Mapping length in bytes.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-    /// Whether the mapping is empty.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The whole mapping as bytes, or `None` when it is not readable.
-    pub fn bytes(&self) -> Option<&[u8]> {
-        if !self.protection.read {
-            return None;
-        }
-        // SAFETY: this object owns `len` readable bytes at `ptr` for the lifetime of the borrow.
-        Some(unsafe { std::slice::from_raw_parts(self.base_ptr(), self.len) })
-    }
-
-    /// The whole mapping as mutable bytes, or `None` when it is not readable and writable.
-    pub fn bytes_mut(&mut self) -> Option<&mut [u8]> {
-        if !self.protection.read || !self.protection.write {
-            return None;
-        }
-        // SAFETY: this object uniquely owns `len` writable bytes at `ptr`; `&mut self` makes the borrow exclusive.
-        Some(unsafe { std::slice::from_raw_parts_mut(self.base_ptr(), self.len) })
-    }
-
-    /// Reads one byte at a checked offset.
-    pub fn read_byte(&self, offset: usize) -> Option<u8> {
-        self.bytes()?.get(offset).copied()
-    }
-
-    /// Writes one byte at a checked offset.
-    pub fn write_byte(&mut self, offset: usize, value: u8) -> bool {
-        match self.bytes_mut().and_then(|bytes| bytes.get_mut(offset)) {
-            Some(byte) => {
-                *byte = value;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Reads a native machine word at an aligned, checked byte offset.
-    #[inline]
-    pub fn read_word(&self, offset: usize) -> Option<usize> {
-        if !offset.is_multiple_of(WORD_BYTES) {
-            return None;
-        }
-        let bytes = self.bytes()?.get(offset..offset.checked_add(WORD_BYTES)?)?;
-        Some(usize::from_ne_bytes(bytes.try_into().ok()?))
-    }
-
-    /// Writes a native machine word at an aligned, checked byte offset.
-    #[inline]
-    pub fn write_word(&mut self, offset: usize, value: usize) -> bool {
-        if !offset.is_multiple_of(WORD_BYTES) {
-            return false;
-        }
-        let Some(end) = offset.checked_add(WORD_BYTES) else {
-            return false;
-        };
-        match self
-            .bytes_mut()
-            .and_then(|bytes| bytes.get_mut(offset..end))
-        {
-            Some(word) => {
-                word.copy_from_slice(&value.to_ne_bytes());
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Changes protection on the entire page aligned mapping.
-    pub fn protect(&mut self, protection: Protection) -> Result<(), MapError> {
-        let mut flags = 0;
-        if protection.read {
-            flags |= libc::PROT_READ;
-        }
-        if protection.write {
-            flags |= libc::PROT_WRITE;
-        }
-        if protection.execute {
-            flags |= libc::PROT_EXEC;
-        }
-        // SAFETY: this object owns a page-aligned address and page-multiple size.
-        let result = unsafe { libc::mprotect(self.base_ptr().cast(), self.len, flags) };
-        if result == 0 {
-            self.protection = protection;
-            Ok(())
-        } else {
-            Err(MapError(std::io::Error::last_os_error()))
-        }
-    }
-
-    /// Advises the OS about the entire mapping.
-    pub fn advise(&mut self, advice: i32) -> Result<(), MapError> {
-        self.advise_range(0, self.len, advice)
-    }
-
-    /// Advises a page-aligned range within this mapping.
-    pub fn advise_range(&mut self, offset: usize, len: usize, advice: i32) -> Result<(), MapError> {
-        if !offset.is_multiple_of(page_size())
-            || !len.is_multiple_of(page_size())
-            || offset.checked_add(len).is_none_or(|end| end > self.len)
-        {
-            return Err(MapError(std::io::Error::from(
-                std::io::ErrorKind::InvalidInput,
-            )));
-        }
-        if len == 0 {
-            return Ok(());
-        }
-        // SAFETY: the checked range is page aligned and fully inside this owned mapping.
-        let address = self.base_ptr().wrapping_add(offset).cast();
-        // SAFETY: `address` points to the validated live subrange of this mapping.
-        let result = unsafe { libc::madvise(address, len, advice) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(MapError(std::io::Error::last_os_error()))
-        }
-    }
-
-    /// Resizes a mapping while preserving its prefix.
-    pub fn resize(self, new_len: usize) -> Result<Self, MapError> {
-        self.resize_aligned(new_len, page_size())
-    }
-
-    /// Resizes while preserving the prefix and requested base alignment.
-    pub fn resize_aligned(mut self, new_len: usize, alignment: usize) -> Result<Self, MapError> {
-        self.resize_preserving(new_len, alignment)?;
-        Ok(self)
-    }
-
-    /// Resizes a mapping using erts_mremap's in-place shrink and OS remap paths.
-    // Port of erts/emulator/sys/common/erl_mmap.c:1918 (`erts_mremap`), OTP-29.1.1.
-    pub fn resize_preserving(&mut self, new_len: usize, alignment: usize) -> Result<(), MapError> {
-        if !self.protection.read || !self.protection.write {
-            return Err(MapError(std::io::Error::from(
-                std::io::ErrorKind::PermissionDenied,
-            )));
-        }
-        let page = page_size();
-        let new_len = round_pages(new_len)
-            .ok_or_else(|| MapError(std::io::Error::from(std::io::ErrorKind::InvalidInput)))?;
-        let superaligned = alignment > page;
-        if superaligned && (!alignment.is_power_of_two() || !alignment.is_multiple_of(page)) {
-            return Err(MapError(std::io::Error::from(
-                std::io::ErrorKind::InvalidInput,
-            )));
-        }
-        let aligned = !superaligned || self.ptr.is_multiple_of(alignment);
-
-        if new_len == self.len && aligned {
-            return Ok(());
-        }
-        if new_len < self.len && aligned {
-            let tail = self.base_ptr().wrapping_add(new_len).cast();
-            let tail_len = self.len - new_len;
-            // SAFETY: both the tail address and length are page multiples inside this owned mapping.
-            if unsafe { libc::munmap(tail, tail_len) } != 0 {
-                return Err(MapError(std::io::Error::last_os_error()));
-            }
-            self.len = new_len;
-            return Ok(());
-        }
-
-        if superaligned {
-            self.remap_copy(new_len, alignment)?;
-            return Ok(());
-        }
-
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            // SAFETY: `self` owns this page-aligned mapping exclusively; MREMAP_MAYMOVE permits
-            // the kernel to move it while preserving its contents and mapping protections.
-            let ptr = unsafe {
-                libc::mremap(
-                    self.base_ptr().cast(),
-                    self.len,
-                    new_len,
-                    libc::MREMAP_MAYMOVE,
-                )
-            };
-            if ptr == libc::MAP_FAILED {
-                return Err(MapError(std::io::Error::last_os_error()));
-            }
-            self.ptr = ptr as usize;
-            self.len = new_len;
-            Ok(())
-        }
-
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        self.remap_copy(new_len, page)
-    }
-
-    /// Implements erts' `remap_move` when a resized mapping must retain superalignment or the
-    /// platform has no `mremap` operation.
-    fn remap_copy(&mut self, new_len: usize, alignment: usize) -> Result<(), MapError> {
-        let mut next = if alignment > page_size() {
-            Self::map_aligned(new_len, alignment)?
-        } else {
-            Self::map(new_len)?
-        };
-        let copy_len = self.len.min(next.len);
-        let source = self
-            .bytes()
-            .ok_or_else(|| MapError(std::io::Error::from(std::io::ErrorKind::InvalidData)))?;
-        next.bytes_mut()
-            .ok_or_else(|| MapError(std::io::Error::from(std::io::ErrorKind::InvalidData)))?
-            [..copy_len]
-            .copy_from_slice(&source[..copy_len]);
-        *self = next;
-        Ok(())
-    }
-
-    /// Splits a mapping at a page aligned byte offset without copying.
-    pub fn split_at(self, offset: usize) -> Result<(Self, Self), Self> {
-        if offset == 0 || offset >= self.len || !offset.is_multiple_of(page_size()) {
-            return Err(self);
-        }
-        let base = self.ptr;
-        let len = self.len;
-        let protection = self.protection;
-        std::mem::forget(self);
-        // SAFETY: offset is a page multiple strictly inside the original mapping.
-        let tail = base + offset;
-        Ok((
-            Self {
-                ptr: base,
-                len: offset,
-                protection,
-            },
-            Self {
-                ptr: tail,
-                len: len - offset,
-                protection,
-            },
-        ))
-    }
-
-    /// Joins two adjacent pieces of the same mapping without moving them.
-    pub fn merge_adjacent(self, next: Self) -> Result<Self, (Self, Self)> {
-        if self.ptr.checked_add(self.len) != Some(next.ptr) || self.protection != next.protection {
-            return Err((self, next));
-        }
-        let merged = Self {
-            ptr: self.ptr,
-            len: self.len + next.len,
-            protection: self.protection,
-        };
-        std::mem::forget(self);
-        std::mem::forget(next);
-        Ok(merged)
-    }
-
-    fn base_ptr(&self) -> *mut u8 {
-        self.ptr as *mut u8
-    }
-}
-
-impl Drop for RawRegion {
-    fn drop(&mut self) {
-        // SAFETY: this object uniquely owns the mapping and passes its original page-multiple extent.
-        unsafe {
-            libc::munmap(self.base_ptr().cast(), self.len);
-        }
-    }
-}
-
-fn round_pages(size: usize) -> Option<usize> {
-    let page = page_size();
-    if size == 0 {
-        return Some(page);
-    }
-    size.checked_add(page - 1).map(|n| n & !(page - 1))
-}
+const _: arinsal_thr_progress::raw::ErtsFreeFn = erts_free;

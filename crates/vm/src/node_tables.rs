@@ -476,6 +476,24 @@ pub(crate) fn find_dist_entry(sysname: Atom) -> Option<DistEntryRef> {
         .map(|dep| DistEntryRef::from_table(dep, 1))
 }
 
+/// `erts_sysname_to_connected_dist_entry`: this node's entry for its own name, else the entry
+/// of `sysname` when it has a connection (`dep->cid`).
+// Port of erts/emulator/beam/erl_node_tables.c (erts_sysname_to_connected_dist_entry,
+// find_dist_entry with connected_only), OTP-29.1.1.
+pub(crate) fn erts_sysname_to_connected_dist_entry(sysname: Atom) -> Option<DistEntryRef> {
+    if let Some(this) = erts_this_dist_entry()
+        && this.sysname == sysname
+    {
+        return Some(this);
+    }
+    let table = raw::dist_table_rlock();
+    table
+        .hash
+        .get(&DistTableFunctions, &sysname)
+        .filter(|dep| dep.cid() != Term::NIL)
+        .map(|dep| DistEntryRef::from_table(dep, 1))
+}
+
 /// `ERTS_DHANDLE_SIZE` (`erl_node_tables.h`): 2-tuple (3 words) + `ErtsMRefThing` (3 words).
 pub(crate) const ERTS_DHANDLE_SIZE: usize = 3 + 3;
 
@@ -1113,12 +1131,11 @@ pub(crate) fn test_remove_dflags(value: Option<u64>) -> u64 {
 
 /// Apply `+zdntgc` at boot.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
-pub(crate) fn init_node_tab_delete_delay(flag: Option<arinsal_args::DelayedNodeTableGc>) {
-    use arinsal_args::DelayedNodeTableGc;
-    let milliseconds = match flag {
-        None => 60 * 1000,
-        Some(DelayedNodeTableGc::Infinity) => -1,
-        Some(DelayedNodeTableGc::Seconds(secs)) => i64::from(secs) * 1000,
+pub(crate) fn init_node_tab_delete_delay(dd_sec: i32) {
+    let milliseconds = if dd_sec == crate::erl_init::ERTS_NODE_TAB_DELAY_GC_INFINITY {
+        -1
+    } else {
+        i64::from(dd_sec) * 1000
     };
     arinsal_term::set_node_tab_delete_delay(milliseconds);
 }

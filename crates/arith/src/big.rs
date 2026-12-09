@@ -5,7 +5,7 @@
 mod raw;
 pub use raw::sint_to_buf;
 
-use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, atoms};
+use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, atoms, exc};
 use std::cmp::Ordering;
 
 use crate::{ArithError, ArithResult};
@@ -251,22 +251,33 @@ pub fn to_i128(term: Term) -> Option<i128> {
 }
 
 /// Convert a nonnegative integer term to an unsigned 64-bit value when it fits.
-// Port of erts/emulator/beam/big.c (term_to_Uint64), OTP-29.1.1.
+// Port of erts/emulator/beam/big.c (term_to_Uint64), OTP-29.1.1: `term_to_UWord` on a 64-bit
+// build.
 pub fn to_u64(term: Term) -> Option<u64> {
-    raw::to_u64(term)
+    term_to_uword(term).ok()
 }
 
-/// `term_to_Uint` for the one-digit unsigned word on a 64-bit build.
+/// The unsigned word of an integer term, read from its heap digits. `Err` is the `freason` C
+/// leaves in `*up`: `SYSTEM_LIMIT` for a positive bignum wider than a word, else `BADARG`.
+// Port of erts/emulator/beam/big.c (term_to_UWord, term_to_Uint), OTP-29.1.1.
+#[inline(always)]
+pub fn term_to_uword(term: Term) -> Result<u64, u64> {
+    if let Some(value) = term.as_small() {
+        return u64::try_from(value).map_err(|_| exc::EXC_BADARG);
+    }
+    arinsal_term::raw::with_bignum_digits(term, |digits, negative| match digits {
+        _ if negative => Err(exc::EXC_BADARG),
+        [digit] => Ok(*digit),
+        _ => Err(exc::EXC_SYSTEM_LIMIT),
+    })
+    .unwrap_or(Err(exc::EXC_BADARG))
+}
+
+/// `term_to_Uint` where the caller does not report the `freason`.
 // Port of erts/emulator/beam/big.c (term_to_Uint), OTP-29.1.1.
 #[inline(always)]
 pub fn term_to_uint(term: Term) -> Option<u64> {
-    if let Some(value) = term.as_small() {
-        return u64::try_from(value).ok();
-    }
-    arinsal_term::raw::with_bignum_digits(term, |digits, negative| match digits {
-        [digit] if !negative => Some(*digit),
-        _ => None,
-    })?
+    term_to_uword(term).ok()
 }
 
 /// `term_equals_2pow32` on a 64-bit build.

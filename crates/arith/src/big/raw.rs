@@ -2204,65 +2204,13 @@ pub(super) fn copy_sign<H: HeapAlloc + ?Sized>(
     output.finish(heap, size, negative)
 }
 
-// Port of erts/emulator/beam/big.c (term_to_Sint64), OTP-29.1.1.
-pub(super) fn to_u64(term: Term) -> Option<u64> {
-    with_integer(term, |digits, negative| {
-        if negative || digits.len() > 1 && digits[1..].iter().any(|digit| *digit != 0) {
-            None
-        } else {
-            Some(digits[0])
-        }
-    })?
-}
-
-// Port of erts/emulator/beam/big.c (big_to_double), OTP-29.1.1.
+// Port of erts/emulator/beam/big.c (big_to_double) and its callers' `signed_val` case for a
+// small integer, OTP-29.1.1.
 pub(super) fn to_double(term: Term) -> Option<f64> {
-    with_integer(term, |digits, negative| {
-        let most = *digits.last()?;
-        let bit_len = (digits.len() - 1) * 64 + (64 - most.leading_zeros() as usize);
-        if bit_len > 1024 {
-            return None;
-        }
-        if bit_len <= 53 {
-            let magnitude = digits[0] as f64;
-            return Some(if negative { -magnitude } else { magnitude });
-        }
-        let guard = bit_len - 54;
-        let index = guard / 64;
-        let shift = guard % 64;
-        let mut top = digits[index] >> shift;
-        if shift != 0 {
-            top |= digits
-                .get(index + 1)
-                .copied()
-                .unwrap_or(0)
-                .wrapping_shl((64 - shift) as u32);
-        }
-        let half = top & 1 != 0;
-        let mut mantissa = top >> 1;
-        let full = guard / 64;
-        let trailing = guard % 64;
-        let lesser = digits[..full].iter().any(|digit| *digit != 0)
-            || trailing != 0
-                && digits
-                    .get(full)
-                    .is_some_and(|digit| digit & ((1_u64 << trailing) - 1) != 0);
-        let mut exponent = guard + 1;
-        if half && (mantissa & 1 != 0 || lesser) {
-            mantissa += 1;
-            if mantissa == 1_u64 << 53 {
-                mantissa >>= 1;
-                exponent += 1;
-            }
-        }
-        let biased = exponent.checked_add(52)?.checked_add(1023)?;
-        if biased >= 0x7ff {
-            return None;
-        }
-        let sign = if negative { 1_u64 << 63 } else { 0 };
-        let fraction = mantissa & ((1_u64 << 52) - 1);
-        Some(f64::from_bits(sign | (biased as u64) << 52 | fraction))
-    })?
+    if let Some(small) = term.as_small() {
+        return Some(small as f64);
+    }
+    with_bignum_digits(term, arinsal_term::big_to_double)?
 }
 
 // Port of erts/emulator/beam/big.c (double_to_big), OTP-29.1.1.
@@ -2270,27 +2218,16 @@ pub(super) fn from_double<H: HeapAlloc + ?Sized>(value: f64, heap: &mut H) -> Ar
     if !value.is_finite() {
         return Err(ArithError::Badarg);
     }
-    let negative = value.is_sign_negative();
-    let mut fraction = value.abs();
-    let base = (u64::MAX as f64) + 1.0;
-    let mut size = 0;
-    let mut scaled = fraction;
-    while scaled >= 1.0 {
-        scaled /= base;
-        size += 1;
-    }
+    let mut digits = [0; arinsal_term::BIG_ARITY_FLOAT_MAX];
+    let size = arinsal_term::double_to_big(value, &mut digits);
     if size == 0 {
         return Ok(Term::small(0).unwrap());
     }
-    fraction = scaled;
     let mut output = Output::allocate(heap, size)?;
-    for index in (0..size).rev() {
-        fraction *= base;
-        let digit = fraction as u64;
-        output.write(index, digit);
-        fraction -= digit as f64;
+    for (index, digit) in digits[..size].iter().enumerate() {
+        output.write(index, *digit);
     }
-    output.finish(heap, size, negative)
+    output.finish(heap, size, value.is_sign_negative())
 }
 
 // Port of erts/emulator/beam/big.c (big_bytes), OTP-29.1.1.

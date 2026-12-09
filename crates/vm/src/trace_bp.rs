@@ -1373,43 +1373,51 @@ pub(crate) fn call_trace_return(
     }
 }
 
+/// `ERTS_BP_CALL_TIME_SCHEDULE_*` (beam_bp.h): what happens to the process.
+pub(crate) const ERTS_BP_CALL_TIME_SCHEDULE_IN: u32 = 0;
+pub(crate) const ERTS_BP_CALL_TIME_SCHEDULE_OUT: u32 = 1;
+pub(crate) const ERTS_BP_CALL_TIME_SCHEDULE_EXITING: u32 = 2;
+
 /// A process is scheduled in or out: restart or close the running time slice of its call_time
-/// accounting.
+/// accounting. An exiting process needs no accounting.
 // Port of erts/emulator/beam/beam_bp.c (erts_schedule_time_break), OTP-29.1.1.
-pub(crate) fn schedule_time_break(psd: &mut Psd, pid: Pid, out: bool) {
+pub(crate) fn schedule_time_break(psd: &mut Psd, pid: Pid, schedule: u32) {
     let psd_ix = crate::proc_create::raw::ERTS_PSD_CALL_TIME_BP;
-    let Some(head) =
-        crate::proc_create::raw::erts_psd_get_mut::<ProcessBreakpointTrace>(psd, psd_ix)
-    else {
-        return;
-    };
     let six = raw::acquire_bp_sched_ix();
-    let mut pbt = Some(head);
-    if out {
-        // When a process is scheduled out, add its delta to the previous breakpoint.
-        let pid = Term::from(pid).word();
-        while let Some(entry) = pbt {
-            if let Some(ci) = entry.ci
-                && let Some(pbdt) = get_timem_break(entry.session, ci, psd_ix)
-            {
-                pbdt.accum(
-                    &six,
-                    TimemBucket {
-                        pid,
-                        count: 0,
-                        accumulator: get_mtime() - entry.accumulator,
-                    },
-                );
+    match schedule {
+        ERTS_BP_CALL_TIME_SCHEDULE_EXITING => {}
+        ERTS_BP_CALL_TIME_SCHEDULE_OUT => {
+            // When a process is scheduled out, add its delta to the previous breakpoint.
+            let pid = Term::from(pid).word();
+            let mut pbt =
+                crate::proc_create::raw::erts_psd_get_mut::<ProcessBreakpointTrace>(psd, psd_ix);
+            while let Some(entry) = pbt {
+                if let Some(ci) = entry.ci
+                    && let Some(pbdt) = get_timem_break(entry.session, ci, psd_ix)
+                {
+                    pbdt.accum(
+                        &six,
+                        TimemBucket {
+                            pid,
+                            count: 0,
+                            accumulator: get_mtime() - entry.accumulator,
+                        },
+                    );
+                }
+                pbt = entry.next.as_deref_mut();
             }
-            pbt = entry.next.as_deref_mut();
         }
-    } else {
-        // When a process is scheduled in, remove the previous timestamp.
-        let time = get_mtime();
-        while let Some(entry) = pbt {
-            entry.accumulator = time;
-            pbt = entry.next.as_deref_mut();
+        ERTS_BP_CALL_TIME_SCHEDULE_IN => {
+            // When a process is scheduled in, remove the previous timestamp.
+            let mut time = None;
+            let mut pbt =
+                crate::proc_create::raw::erts_psd_get_mut::<ProcessBreakpointTrace>(psd, psd_ix);
+            while let Some(entry) = pbt {
+                entry.accumulator = *time.get_or_insert_with(get_mtime);
+                pbt = entry.next.as_deref_mut();
+            }
         }
+        _ => unreachable!("ERTS_BP_CALL_TIME_SCHEDULE_*"),
     }
 }
 

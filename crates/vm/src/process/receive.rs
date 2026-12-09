@@ -95,10 +95,6 @@ impl crate::CP<'_> {
         if flags & node_flag::PRIO_ML != 0 {
             self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
         }
-        let pid = self
-            .process()
-            .self_pid()
-            .expect("a running process has a pid");
         match flags & node_flag::TYPE_MASK {
             node_type::MONITOR_PROC => {
                 let c_p = self.process();
@@ -109,7 +105,7 @@ impl crate::CP<'_> {
                 crate::port::demonitor_port(self, port, origin);
             }
             node_type::MONITOR_DIST_PROC => {
-                crate::dist::erts_proc_exit_dist_demonitor(pid, origin);
+                crate::dist::dist_demonitor_origin(self.process(), origin);
             }
             node_type::MONITOR_TIME_OFFSET => {
                 crate::natives::erl_time_sup::erts_demonitor_time_offset(origin);

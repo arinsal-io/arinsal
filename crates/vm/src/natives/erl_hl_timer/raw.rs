@@ -1,6 +1,5 @@
 //! Port of erts/emulator/beam/erl_hl_timer.c, OTP-29.1.1.
 
-use crate::process::Message;
 use arinsal_term::{Term, atoms};
 
 // Port of erts/emulator/beam/erl_hl_timer.c (setup_bif_timer: TUPLE3(tmp_hp, ...)), OTP-29.1.1.
@@ -12,25 +11,6 @@ pub(super) fn with_timeout_tuple(reference: Term, message: Term, f: impl FnOnce(
         message.word(),
     ];
     f(arinsal_term::raw::term_at(&tmp_hp, 0, 2));
-}
-
-/// `send_sync_info`'s `{Rref, Result}` (`tag` is `None`) or `send_async_info`'s
-/// `{Tag, Tref, Result}`, built off any process heap (`write_ref_thing` + the tuple), as the
-/// answering scheduler has no `c_p`.
-// Port of erts/emulator/beam/erl_hl_timer.c (send_sync_info, send_async_info), OTP-29.1.1.
-pub(super) fn ref_tuple_message(
-    tag: Option<Term>,
-    refn: [u32; 3],
-    result: Term,
-) -> crate::process::MessageNode {
-    let mut heap = arinsal_term::VecHeap::new();
-    let reference = Term::local_ref(&mut heap, refn);
-    let tuple = match tag {
-        Some(tag) => arinsal_term::TermBuilder::new(&mut heap).tuple(&[tag, reference, result]),
-        None => arinsal_term::TermBuilder::new(&mut heap).tuple(&[reference, result]),
-    }
-    .expect("a small tuple fits a growable heap");
-    Message::copy_from_infallible(tuple)
 }
 
 /// Start `erts_start_timer_callback` on the runtime's shared timer service.

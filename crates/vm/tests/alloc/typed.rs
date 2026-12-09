@@ -277,7 +277,14 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
         nomem_slogan,
     };
 
-    erts_alloc_init(2, 0, &["-Mea", "min", "-Mlpm", "no"]).unwrap();
+    erts_alloc_init(
+        2,
+        0,
+        &mut ["beam", "-Mea", "min", "-Mlpm", "no"]
+            .map(String::from)
+            .to_vec(),
+    )
+    .unwrap();
     assert!(!lock_all_physical_memory());
     assert!(allocator_is_enabled("sys_alloc"));
     assert!(allocator_is_enabled("temp_alloc"));
@@ -373,7 +380,14 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
 fn erts_alloc_init_respects_flag_order_for_enable_and_disable() {
     use arinsal_alloc::typed::{allocator_is_enabled, erts_alloc_init, instance_count};
 
-    erts_alloc_init(2, 0, &["-Mea", "min", "-MEe", "true", "-MZe", "true"]).unwrap();
+    erts_alloc_init(
+        2,
+        0,
+        &mut ["beam", "-Mea", "min", "-MEe", "true", "-MZe", "true"]
+            .map(String::from)
+            .to_vec(),
+    )
+    .unwrap();
     assert!(allocator_is_enabled("temp_alloc"));
     assert!(allocator_is_enabled("literal_alloc"));
     assert!(allocator_is_enabled("ets_alloc"));

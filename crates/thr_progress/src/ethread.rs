@@ -24,7 +24,9 @@ use crate::{EthrEvent, WaitResult};
 
 mod raw;
 
-pub use raw::{EthrMutex, EthrMutexGuard, ethr_mutex_destroy};
+pub use raw::{
+    EthrMutex, EthrMutexGuard, ethr_mutex_destroy, ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
+};
 
 /// `ETHR_CACHE_LINE_SIZE` (ethread.h).
 pub const CACHE_LINE: usize = 64;
@@ -451,6 +453,33 @@ pub fn erts_tse_twait(ep: &ErtsTse, timeout: std::time::Duration) -> WaitResult 
 // Port of erts/emulator/beam/erl_threads.h (erts_tse_is_tmp), OTP-29.1.1.
 pub fn erts_tse_is_tmp(ep: &ErtsTse) -> bool {
     ep.iflgs.load(Relaxed) & ETHR_TS_EV_TMP == ETHR_TS_EV_TMP
+}
+
+/// `erts_tsd_key_t` (erl_threads.h): `ethr_tsd_key`, the pthread key.
+pub type ErtsTsdKey = libc::pthread_key_t;
+
+/// `erts_tsd_key_create`: [`ethr_tsd_key_create`], fatal on failure.
+// Port of erts/emulator/beam/erl_threads.h (erts_tsd_key_create), OTP-29.1.1.
+pub fn erts_tsd_key_create(_keyname: &str) -> ErtsTsdKey {
+    ethr_tsd_key_create().unwrap_or_else(|res| {
+        crate::erl_init::erts_thr_fatal_error(res, "create thread specific data key")
+    })
+}
+
+/// `erts_tsd_set`: [`ethr_tsd_set`], fatal on failure.
+// Port of erts/emulator/beam/erl_threads.h (erts_tsd_set), OTP-29.1.1.
+pub fn erts_tsd_set(key: ErtsTsdKey, value: *mut c_void) {
+    let res = ethr_tsd_set(key, value);
+    if res != 0 {
+        crate::erl_init::erts_thr_fatal_error(res, "set thread specific data");
+    }
+}
+
+/// `erts_tsd_get`: [`ethr_tsd_get`].
+// Port of erts/emulator/beam/erl_threads.h (erts_tsd_get), OTP-29.1.1.
+#[inline]
+pub fn erts_tsd_get(key: ErtsTsdKey) -> *mut c_void {
+    ethr_tsd_get(key)
 }
 
 #[cfg(test)]

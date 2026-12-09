@@ -877,15 +877,12 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
                 .unwrap_or_else(|| crate::atom_cache::put("undefined")),
         ),
         Some("halt_flush_timeout") => Some(
-            arinsal_args::active_emulator_flags()
-                .ignored
-                .iter()
-                .find(|flag| flag.name == "+zhft")
-                .and_then(|flag| flag.value.as_deref())
-                .and_then(|timeout| timeout.parse::<i64>().ok())
-                .filter(|timeout| *timeout >= 0)
-                .and_then(Term::small)
-                .unwrap_or_else(|| crate::atom_cache::put("infinity")),
+            Some(
+                crate::erl_init::ERTS_HALT_FLUSH_TIMEOUT.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .filter(|timeout| *timeout >= 0)
+            .and_then(Term::small)
+            .unwrap_or_else(|| crate::atom_cache::put("infinity")),
         ),
         // Port of erts/emulator/beam/erl_bif_info.c:3487-3511 (system_info_1, compile_info), OTP-29.1.1.
         Some("compile_info") => Some(compile_info(p)),
@@ -1041,11 +1038,7 @@ pub(crate) fn system_info_process_item(p: &mut crate::CP<'_>, name: &str) -> Opt
         }
         // Port of erts/emulator/beam/erl_bif_info.c:3352-3353, OTP-29.1.1.
         Some("port_parallelism") => Some(Term::atom(
-            if arinsal_args::active_scheduler_options()
-                .0
-                .port_parallelism
-                .unwrap_or(false)
-            {
+            if crate::port::ERTS_PORT_PARALLELISM.load(std::sync::atomic::Ordering::Relaxed) {
                 arinsal_term::atoms::TRUE
             } else {
                 arinsal_term::atoms::FALSE
@@ -1219,7 +1212,7 @@ fn embedded_3pps(p: &mut crate::CP<'_>) -> Term {
 // Port of erts/emulator/beam/erl_bif_info.c:3445-3447 and
 // erts/emulator/beam/utils.c:3261 (erts_get_emu_args), OTP-29.1.1.
 fn emu_args(p: &mut crate::CP<'_>) -> Term {
-    let args = arinsal_args::active_emu_args();
+    let args = crate::utils::erts_get_emu_args();
     let hsz: usize = args
         .iter()
         .map(|value| 2 * (value.chars().count() + 1))
@@ -1340,7 +1333,8 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         "no"
     };
     let stat = arinsal_alloc::sys_alloc_stat();
-    let mmap_opts = arinsal_alloc::mmap::default_mapper().info_options();
+    let mmap_opts =
+        arinsal_alloc::mmap::erts_mmap_info_options(&arinsal_alloc::mmap::ERTS_DFLT_MMAPPER);
     // erts_allctrs_info[a].enabled, then erts_alcu_info_options of the instance a reports.
     let allocators = arinsal_alloc::ALLOCATOR_NAMES
         .iter()
@@ -1348,7 +1342,7 @@ fn all_allocator_options(p: &mut crate::CP<'_>) -> Term {
         .collect::<Vec<_>>();
     let use_mseg = allocators.iter().any(|(_, opts)| opts.is_some());
     // Port of erl_mseg.c (erts_mseg_info_options), OTP-29.1.1.
-    let mseg = use_mseg.then(|| arinsal_alloc::mseg::erts_mseg_info(0).config);
+    let mseg = use_mseg.then(|| arinsal_alloc::mseg::erts_mseg_info_options(0));
 
     // Port of erts/emulator/beam/erl_alloc.c:3010-3027 (`features`), OTP-29.1.1.
     let mut names = Vec::with_capacity(allocators.len() + 4);
@@ -1527,32 +1521,32 @@ fn bld_alloc_util_options<H: HeapAlloc + ?Sized>(
 }
 
 // Port of erts/emulator/sys/common/erl_mmap.c (erts_mmap_info_options), OTP-29.1.1.
-fn mmap_options_size(options: &arinsal_alloc::mmap::MmapOptions) -> usize {
+fn mmap_options_size(options: &arinsal_alloc::mmap::ErtsMmapInfoOptions) -> usize {
     let mut hsz = 5 + uint_words(options.scs as u64);
-    if let Some(sc) = options.supercarrier {
-        hsz += 15 + uint_words(sc.scrfsd as u64);
+    if options.supercarrier {
+        hsz += 15 + uint_words(options.scrfsd as u64);
     }
     hsz
 }
 
 fn bld_mmap_options<H: HeapAlloc + ?Sized>(
     builder: &mut TermBuilder<'_, H>,
-    options: &arinsal_alloc::mmap::MmapOptions,
+    options: &arinsal_alloc::mmap::ErtsMmapInfoOptions,
 ) -> Term {
     let mut list = Term::NIL;
-    if let Some(sc) = options.supercarrier {
-        let scrfsd = builder.int_from_u64(sc.scrfsd as u64);
+    if options.supercarrier {
+        let scrfsd = builder.int_from_u64(options.scrfsd as u64);
         list = bld_kv_cons(builder, crate::atom_cache::put("scrfsd"), scrfsd, list);
         list = bld_kv_cons(
             builder,
             crate::atom_cache::put("scrpm"),
-            bool_atom(sc.scrpm),
+            bool_atom(options.scrpm),
             list,
         );
         list = bld_kv_cons(
             builder,
             crate::atom_cache::put("sco"),
-            bool_atom(sc.sco),
+            bool_atom(options.sco),
             list,
         );
     }
@@ -2470,20 +2464,6 @@ fn multi_scheduling_blockers(p: &mut crate::CP<'_>, normal: bool) -> Term {
     })
 }
 
-#[cfg(test)]
-fn parse_scheduler_pair(value: &str, cpus: usize) -> Option<(usize, usize)> {
-    let (total, online) = value
-        .split_once(':')
-        .map_or((value, None), |(a, b)| (a, Some(b)));
-    arinsal_args::resolve_scheduler_count(
-        Some(arinsal_args::SchedulerCount {
-            total: total.parse().ok()?,
-            online: online.map(str::parse).transpose().ok()?,
-        }),
-        cpus,
-    )
-}
-
 fn multi_scheduling(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, value: Term) -> Term {
     // Port of erts/emulator/beam/bif.c:4976-5010 (system_flag_2) and
     // erl_process.c:8484-8665 (erts_block_multi_scheduling), OTP-29.1.1.
@@ -2563,7 +2543,10 @@ pub(crate) fn release_multi_scheduling_blocks(
     match crate::erts_block_multi_scheduling(p, esdp, false, normal, true) {
         crate::SchedulerSuspendResult::Done
         | crate::SchedulerSuspendResult::DoneMschedBlocked
-        | crate::SchedulerSuspendResult::DoneNmschedBlocked => p.heap_mut().set_flag(flag, false),
+        | crate::SchedulerSuspendResult::DoneNmschedBlocked => {
+            // Both phases clear F_HAVE_BLCKD_MSCHED; the unblock cleared its own flag.
+            p.heap_mut().set_flag(pflags::F_HAVE_BLCKD_MSCHED, false)
+        }
         result => unreachable!("exiting multi-scheduling blocker returned {result:?}"),
     }
     true
@@ -3029,7 +3012,6 @@ mod tests {
     #[test]
     fn scheduler_startup_system_info_matches_otp_on_scheduler_path() {
         let _flags = SCHEDULER_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
-        arinsal_args::configure_scheduler_options(arinsal_args::ActiveSchedulerOptions::default());
         let Ok(reference) = RefErl::start() else {
             eprintln!("erl unavailable; skipping scheduler startup system_info differential test");
             return;
@@ -3341,18 +3323,6 @@ mod tests {
     }
     use arinsal_etf::OwnedTerm;
     use arinsal_term::{VecHeap, from_owned, to_owned};
-
-    #[test]
-    fn sched_acct_scheduler_flag_parser_matches_otp_count_forms() {
-        assert_eq!(parse_scheduler_pair("8:3", 10), Some((8, 3)));
-        assert_eq!(parse_scheduler_pair("8", 10), Some((8, 8)));
-        assert_eq!(parse_scheduler_pair("-1:-2", 10), Some((9, 8)));
-        assert_eq!(parse_scheduler_pair("0:3", 10), Some((10, 3)));
-        assert_eq!(
-            crate::boot::scheduler_counts_from(10, 10, 10, &arinsal_args::EmulatorFlags::default()),
-            (10, 10, 10, 10)
-        );
-    }
 
     #[test]
     fn sched_acct_system_scheduler_facts_match_otp() {

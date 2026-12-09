@@ -10,6 +10,9 @@ rust-version.workspace = true
 workspace = true
 
 [features]
+# `from_owned`/`to_owned` between live terms and `arinsal_etf::OwnedTerm`, for tests only. erts
+# builds terms on the heap directly, so only dev-dependencies enable this.
+test-support = []
 validate-terms = []
 # `ERTS_RBT_HARD_DEBUG`: check the monitor/link trees after each insert and delete.
 rbt-hard-debug = []

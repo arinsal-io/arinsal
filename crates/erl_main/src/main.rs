@@ -1,10 +1,6 @@
-//! `arinsal` developer commands.
+//! The `arinsal` emulator binary.
 
 #![forbid(unsafe_code)]
-
-use arinsal_beam::Operand;
-use arinsal_beamops::disasm::Disassembly as BeamFile;
-mod disasm;
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,34 +45,6 @@ fn main() {
             env!("ARINSAL_OTP_VERSION"),
             env!("ARINSAL_ERTS_VERSION"),
         ),
-        Some("beam-info") => {
-            init_beamfile_reader();
-            let code = args.iter().any(|arg| arg == "--code");
-            let files: Vec<_> = args[1..]
-                .iter()
-                .filter(|arg| arg.as_str() != "--code")
-                .collect();
-            if files.len() != 1 {
-                usage();
-            }
-            let result = std::fs::read(files[0])
-                .map_err(|e| e.to_string())
-                .and_then(|data| arinsal_beamops::disasm::read(&data));
-            match result {
-                Ok(file) => show(&file, code),
-                Err(e) => {
-                    eprintln!("{}: {e}", files[0]);
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some("disasm") => {
-            init_beamfile_reader();
-            if let Err(error) = disasm::command(&args[1..]) {
-                eprintln!("disasm: {error}");
-                std::process::exit(1);
-            }
-        }
         _ if args.first().is_some_and(|arg| arg == "erl") => erl_launch(&args[1..], detached_child),
         _ => erl_launch(&args, detached_child),
     }
@@ -133,9 +101,7 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
     if args.iter().any(|arg| arg == "-emu_args") {
         eprintln!("arinsal: ignoring -emu_args");
     }
-    // erl_init.c (early_init): erts_pre_early_init_cpu_topology before the argument loop.
-    let pre = arinsal_vm::boot::erts_pre_early_init_cpu_topology();
-    let launch = match parse(&argv, &LaunchEnv(environment), &pre.cpus) {
+    let launch = match parse(&argv, &LaunchEnv(environment)) {
         Ok(launch) => launch,
         Err(error) => {
             let (status, text) = error.exit_report();
@@ -143,32 +109,6 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
             std::process::exit(status);
         }
     };
-    arinsal_args::configure_emulator_flags(launch.emulator.clone());
-    // Port of erts/emulator/beam/erl_init.c:801 and utils.c:3215 (`erts_save_emu_args`), OTP-29.1.1.
-    let mut emu_args = vec![
-        std::env::current_exe()
-            .unwrap_or_else(|_| PathBuf::from("arinsal"))
-            .display()
-            .to_string(),
-        "--".to_owned(),
-    ];
-    emu_args.extend(launch.boot_args.iter().cloned());
-    arinsal_args::configure_emu_args(emu_args);
-    let (cpus, cpus_online) = pre.cpus.no_schedulers();
-    let workers =
-        arinsal_args::resolve_scheduler_count_online(launch.emulator.schedulers, cpus, cpus_online)
-            .map_or(cpus, |(total, _)| total);
-    arinsal_args::configure_scheduler_options(arinsal_args::ActiveSchedulerOptions(
-        launch.emulator.scheduler.clone(),
-    ));
-    // Port of erts/emulator/beam/erl_init.c:1874 (+P) and erl_process.c:765
-    // (erts_ptab_init_table), OTP-29.1.1: the table rounds the limit up to a power of two.
-    // `+P legacy` keeps the default size; the legacy id algorithm is not ported.
-    if let Some(arinsal_args::Limit::Value(limit)) = launch.emulator.process_limit {
-        arinsal_term::ptab::set_process_table_layout(arinsal_term::ptab::PtabLayout::new(
-            u32::try_from(limit).unwrap_or(u32::MAX),
-        ));
-    }
     // Port of erts/etc/common/erlexec.c:1131 (start_epmd_daemon), OTP-29.1.1: before the
     // emulator starts or detaches, so a detached child does not start epmd again.
     if let Some(epmd) = launch.epmd_daemon.as_deref().filter(|_| !detached_child) {
@@ -210,95 +150,14 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
     seeded.extend(launch.set_env.iter().map(|(k, v)| (k.clone(), v.clone())));
     let root = PathBuf::from(&launch.root_dir);
     // erl_main.c: `erl_start(argc, argv)` on the main thread, which ends in
-    // `erts_sys_main_thread` and never returns; the node ends through `erts_exit`.
-    let Err(error) = arinsal_vm::boot::run_with_debugger_flags(
-        pre,
-        &root,
-        &launch.boot_args,
-        workers,
-        launch.emulator.debugger_support,
-        launch.emulator.debugger_line_breakpoints.unwrap_or(true),
-        launch.emulator.distribution_buffer_busy_limit,
-        &seeded,
-    );
+    // `erts_sys_main_thread` and never returns; the node ends through `erts_exit`. erlexec
+    // execs the emulator, whose argv[0] is its own path.
+    let mut emu_argv = launch.emu_argv;
+    emu_argv[0] = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("arinsal"))
+        .display()
+        .to_string();
+    let Err(error) = arinsal_vm::boot::erl_main(emu_argv, &root, &seeded);
     eprintln!("arinsal: {error}");
     std::process::exit(1)
-}
-
-/// What `beamfile_read` needs of `erl_init`: the allocators, the atom table and the global
-/// literals, with `ERTS_GLOBAL_LIT_ERL_FILE_SUFFIX` (`beamfile_init`).
-// Port of erts/emulator/beam/erl_init.c (early_init: erts_alloc_init; erl_init:
-// init_global_literals, init_atom_table, beamfile_init), OTP-29.1.1.
-fn init_beamfile_reader() {
-    arinsal_alloc::typed::configure(1, 0).expect("allocators are not started yet");
-    arinsal_term::init_global_literals();
-    arinsal_term::init_atom_table();
-    arinsal_beam::beamfile_init();
-}
-
-fn usage() -> ! {
-    eprintln!(
-        "usage: arinsal --version | beam-info [--code] <file.beam> | disasm <file.beam> [--format erl] | disasm --check-all <dirs...>"
-    );
-    std::process::exit(2)
-}
-fn show(file: &BeamFile, code: bool) {
-    let beam = &file.beam;
-    println!("module: {}", file.module());
-    println!(
-        "atoms: {}  imports: {}  exports: {}  lambdas: {}  literals: {}",
-        beam.atoms.count().saturating_sub(1),
-        beam.imports.count(),
-        beam.exports.count(),
-        beam.lambdas.count(),
-        beam.static_literals.count()
-    );
-    println!(
-        "functions: {}  labels: {}  instructions: {}",
-        beam.code.function_count,
-        beam.code.label_count,
-        file.code.len()
-    );
-    if code {
-        for instr in &file.code {
-            let args = instr
-                .args
-                .iter()
-                .map(|a| format_operand(a, file))
-                .collect::<Vec<_>>()
-                .join(",");
-            if args.is_empty() {
-                println!("{:06x}: {{{}}}.", instr.offset, instr.op.name());
-            } else {
-                println!("{:06x}: {{{},{}}}.", instr.offset, instr.op.name(), args);
-            }
-        }
-    }
-}
-fn format_operand(operand: &Operand, file: &BeamFile) -> String {
-    match operand {
-        Operand::U(n) => n.to_string(),
-        Operand::Int(n) => format!("{{integer,{n}}}"),
-        Operand::BigInt(n) => format!("{{integer,{n}}}"),
-        Operand::Atom(n) => format!("{{atom,{}}}", file.atom(*n).unwrap_or("?")),
-        Operand::Nil => "nil".into(),
-        Operand::X(n) => format!("{{x,{n}}}"),
-        Operand::Y(n) => format!("{{y,{n}}}"),
-        Operand::FR(n) => format!("{{fr,{n}}}"),
-        Operand::Label(n) => format!("{{f,{n}}}"),
-        Operand::Char(n) => format!("{{char,{n}}}"),
-        Operand::Literal(n) => format!("{{literal,{n}}}"),
-        Operand::List(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(|a| format_operand(a, file))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        Operand::Alloc(items) => format!("{{alloc,{items:?}}}"),
-        Operand::TypedReg { reg, type_index } => {
-            format!("{{tr,{},{type_index}}}", format_operand(reg, file))
-        }
-    }
 }

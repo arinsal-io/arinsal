@@ -274,6 +274,7 @@ pub(crate) static TCP_INET_DRIVER_ENTRY: ErlDrvEntry = ErlDrvEntry {
     init: Some(entry::tcp_inet_init),
     start: Some(entry::tcp_inet_start),
     stop: Some(entry::tcp_inet_stop),
+    output: Some(entry::tcp_inet_command),
     ready_input: Some(entry::tcp_inet_drv_input),
     ready_output: Some(entry::tcp_inet_drv_output),
     driver_name: c"tcp_inet".as_ptr(),
@@ -373,12 +374,24 @@ mod entry {
         super::tcp_inet_flush(port, &mut sock.inner);
     }
 
+    // Port of inet_drv.c:12629 (tcp_inet_command).
+    pub(super) extern "C" fn tcp_inet_command(data: DrvData, buf: *mut c_char, len: usize) {
+        let sock = sock_of(data);
+        let port = sock.port();
+        super::tcp_inet_command(
+            port,
+            &mut sock.inner,
+            port.caller_data().map(Pid::from_data),
+            crate::drv::output_bytes(buf, len),
+        );
+    }
+
     // Port of inet_drv.c:12657 (tcp_inet_commandv): refc binaries of the command stay
     // referenced.
     pub(super) extern "C" fn tcp_inet_commandv(data: DrvData, ev: *mut ErlIOVec) {
         let sock = sock_of(data);
         let port = sock.port();
-        super::commandv(
+        super::tcp_inet_commandv(
             port,
             &mut sock.inner,
             port.caller_data().map(Pid::from_data),
@@ -552,42 +565,45 @@ fn control(handle: &Port, inner: &mut Inner, caller: Pid, op: u32, data: &[u8]) 
     tcp_inet_ctl(handle, inner, caller, cmd, data)
 }
 
-/// `tcp_inet_commandv`: the caller reference prefix is in `ev.iov[1]`, the packet is
-/// everything after it, with refc binaries referenced (`tcp_sendv` over an `ErlIOVec`).
-// Port of erts/emulator/drivers/common/inet_drv.c:12657 (tcp_inet_commandv), OTP-29.1.1.
-fn commandv(handle: &Port, inner: &mut Inner, caller: Option<Pid>, ev: &mut ErlIOVec) {
-    // init_caller_iov: a caller that is not an internal pid (`prt->caller = NIL` of
-    // dist.c dist_port_commandv) leaves `desc->caller` and the data as they are.
-    if caller.is_some() {
-        let Some(first) = crate::drv::mem::iovec_first_payload(ev) else {
-            return;
-        };
-        let Some(payload) = init_caller(&mut inner.inet, caller, first) else {
-            handle.failure_posix(libc::EINVAL);
-            return;
-        };
-        let start = first.len() - payload.len();
-        crate::drv::mem::iovec_advance_first(ev, start);
+/// The `output` entry: the caller tag prefix, then one packet sent with `tcp_send`.
+/// Normal sockets use `tcp_inet_commandv`; distribution still uses this one.
+// Port of erts/emulator/drivers/common/inet_drv.c:12629 (tcp_inet_command), OTP-29.1.1.
+fn tcp_inet_command(handle: &Port, inner: &mut Inner, caller: Option<Pid>, buf: &[u8]) {
+    let Some(buf) = init_caller(&mut inner.inet, caller, buf) else {
+        handle.failure_posix(libc::EINVAL);
+        return;
+    };
+    if !is_connected(&inner.inet) {
+        inet_reply_error(handle, &mut inner.inet, libc::ENOTCONN);
+    } else if tcp_send(handle, inner, buf) == 0 {
+        inet_reply_ok(handle, &mut inner.inet);
     }
-    let outcome = accept_send(handle, inner, ev);
-    finish_command(handle, inner, outcome);
 }
 
-/// What a send does once `tcp_sendv` decided: reply, keep the reply pending on the busy
-/// port, or fail the socket.
-///
-/// Port of erts/emulator/drivers/common/inet_drv.c:12657 (tcp_inet_commandv), OTP-29.1.1:
-/// `tcp_sendv` returning 0 replies `ok`; returning 1 leaves `desc->caller` set, and the reply
-/// goes out when the queue drops to the low watermark or the send timer fires.
-fn finish_command(handle: &Port, inner: &mut Inner, outcome: SendOutcome) {
-    match outcome {
-        SendOutcome::Reply(None) => {
-            inet_reply_ok(handle, &mut inner.inet);
+/// The `outputv` entry: the caller tag prefix is in `ev.iov[1]`, the packet is everything
+/// after it, with refc binaries referenced.
+// Port of erts/emulator/drivers/common/inet_drv.c:12657 (tcp_inet_commandv), OTP-29.1.1.
+fn tcp_inet_commandv(handle: &Port, inner: &mut Inner, caller: Option<Pid>, ev: &mut ErlIOVec) {
+    if !init_caller_iov(&mut inner.inet, caller, ev) {
+        handle.failure_posix(libc::EINVAL);
+        return;
+    }
+    if !is_connected(&inner.inet) {
+        if inner.tcp_add_flags & TCP_ADDF_DELAYED_CLOSE_SEND != 0 {
+            inner.tcp_add_flags &= !TCP_ADDF_DELAYED_CLOSE_SEND;
+            if inner.tcp_add_flags & TCP_ADDF_DELAYED_ECONNRESET != 0 {
+                // Don't clear the flag: leave it for the next receive.
+                inet_reply_error(handle, &mut inner.inet, libc::ECONNRESET);
+            } else {
+                inet_reply_error_am(handle, &mut inner.inet, "closed");
+            }
+        } else {
+            inet_reply_error(handle, &mut inner.inet, libc::ENOTCONN);
         }
-        SendOutcome::Reply(Some(reason)) => {
-            inet_reply_error_am(handle, &mut inner.inet, reason);
-        }
-        _ => {}
+    } else if inner.tcp_add_flags & TCP_ADDF_PENDING_SHUTDOWN != 0 {
+        tcp_shutdown_error(handle, inner, libc::EPIPE);
+    } else if tcp_sendv(handle, inner, ev) == 0 {
+        inet_reply_ok(handle, &mut inner.inet);
     }
 }
 
@@ -600,101 +616,86 @@ fn cancel_send_timer(port: &Port, inner: &mut Inner) {
     }
 }
 
-enum SendOutcome {
-    Reply(Option<&'static str>),
-    /// `tcp_sendv` returned 1: the port is busy and the reply waits in `desc->caller`.
-    Busy,
-    /// `tcp_send_error` / `tcp_shutdown_error` ran (`tcp_sendv` returned -1): the socket
-    /// closed, or the port exited.
-    Failed,
-}
-
-// Port of erts/emulator/drivers/common/inet_drv.c:12657 (tcp_inet_commandv) and :13736-13847
-// (tcp_sendv), OTP-29.1.1.
-fn accept_send(handle: &Port, inner: &mut Inner, ev: &mut ErlIOVec) -> SendOutcome {
-    let port = Some(handle);
-    if !is_connected(&inner.inet) {
-        if inner.tcp_add_flags & TCP_ADDF_DELAYED_CLOSE_SEND != 0 {
-            inner.tcp_add_flags &= !TCP_ADDF_DELAYED_CLOSE_SEND;
-            // With a delayed ECONNRESET the flag stays for the next receive.
-            if inner.tcp_add_flags & TCP_ADDF_DELAYED_ECONNRESET != 0 {
-                return SendOutcome::Reply(Some("econnreset"));
-            }
-            return SendOutcome::Reply(Some("closed"));
-        }
-        return SendOutcome::Reply(Some("enotconn"));
-    }
-    if inner.tcp_add_flags & TCP_ADDF_PENDING_SHUTDOWN != 0 {
-        return tcp_shutdown_error(handle, inner, libc::EPIPE);
-    }
-    let len = ev.size;
-    // inet_drv.c:13745-13761: TCP_PB_1/2/4 headers; htype 3 is TCP_PB_4.
-    let mut hdr = [0u8; 4];
-    let h_len = match inner.inet.htype {
+/// The packet header of `len` bytes for `desc->inet.htype` (`TCP_PB_1/2/4`; 3 is
+/// `TCP_PB_4`), and its length.
+fn tcp_packet_header(htype: i32, len: usize) -> ([u8; 4], usize) {
+    let mut buf = [0u8; 4];
+    let h_len = match htype {
         1 => {
-            hdr[0] = len as u8;
+            buf[0] = len as u8;
             1
         }
         2 => {
-            hdr[..2].copy_from_slice(&(len as u16).to_be_bytes());
+            buf[..2].copy_from_slice(&(len as u16).to_be_bytes());
             2
         }
         3 => {
-            hdr.copy_from_slice(&(len as u32).to_be_bytes());
+            buf.copy_from_slice(&(len as u32).to_be_bytes());
             4
         }
         _ => 0,
     };
+    (buf, h_len)
+}
+
+/// Queue behind pending output (or a sendfile in progress); at the high watermark either
+/// reply `{error, timeout}` (send_timeout 0) or mark the port busy and start the send timer.
+/// 1: the reply is pending or was sent; 0: queued below the watermark.
+// Port of erts/emulator/drivers/common/inet_drv.c:13773-13793 (tcp_sendv) and :13883-13903
+// (tcp_send), OTP-29.1.1.
+fn tcp_check_high(handle: &Port, inner: &mut Inner, queued: usize) -> i32 {
+    if queued < inner.high.max(0) as usize {
+        return 0;
+    }
+    if inner.send_timeout == 0 {
+        // Shortcut to speed up polling of the high watermark.
+        inet_reply_error_am(handle, &mut inner.inet, "timeout");
+        return 1;
+    }
+    // Mark for the low watermark.
+    inner.inet.state |= INET_F_BUSY;
+    handle.set_busy_port(true);
+    if inner.send_timeout as u32 != INFINITY {
+        inner.busy_on_send = true;
+        add_multi_timer(
+            handle,
+            inner,
+            None,
+            inner.send_timeout as u32,
+            MultiTimerFunction::SendTimeout,
+        );
+    }
+    1
+}
+
+/// Send an `ErlIOVec` without blocking: 0 when sent or queued, 1 when the port became busy
+/// (the reply waits in `desc->caller`) or `{error, timeout}` was sent, -1 when the send
+/// failed and `tcp_send_error` ran.
+// Port of erts/emulator/drivers/common/inet_drv.c:13736 (tcp_sendv), OTP-29.1.1.
+fn tcp_sendv(handle: &Port, inner: &mut Inner, ev: &mut ErlIOVec) -> i32 {
+    let len = ev.size;
+    let (buf, h_len) = tcp_packet_header(inner.inet.htype, len);
     inet_output_count(&mut inner.inet, len + h_len);
-    crate::drv::mem::iovec_with_header(ev, &hdr[..h_len], |ev| {
+    crate::drv::mem::iovec_with_header(ev, &buf[..h_len], |ev| {
         let sz = handle.sizeq();
         if inner.sendfile.is_some() || sz > 0 {
-            // Port of inet_drv.c:13773-13793, OTP-29.1.1: queue behind pending output, and
-            // behind the file while a sendfile (TCP_ADDF_SENDFILE) is in progress; busy at `high`.
             handle.driver_enqv(ev, 0, false);
-            if sz + ev.size >= inner.high.max(0) as usize {
-                if inner.send_timeout == 0 {
-                    return SendOutcome::Reply(Some("timeout"));
-                }
-                // INET_F_BUSY marks the sender for the low watermark.
-                inner.inet.state |= INET_F_BUSY;
-                if let Some(port) = port {
-                    port.set_busy_port(true);
-                }
-                if inner.send_timeout as u32 != INFINITY {
-                    inner.busy_on_send = true;
-                    add_multi_timer(
-                        handle,
-                        inner,
-                        None,
-                        inner.send_timeout as u32,
-                        MultiTimerFunction::SendTimeout,
-                    );
-                }
-                return SendOutcome::Busy;
-            }
-            return SendOutcome::Reply(None);
+            return tcp_check_high(handle, inner, sz + ev.size);
         }
+        // Shortcut for an empty send.
         if h_len == 0 && len == 0 {
-            return SendOutcome::Reply(None);
+            return 0;
         }
         let n = if inet_ignored(&inner.inet) {
             inner.inet.flags |= INET_IGNORE_WRITE;
             0
         } else if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
-            // inet_drv.c:13810-13814: queue; add_multi_timer(.., 0, tcp_inet_delay_send)
-            // runs tcp_inet_output.
             handle.driver_enqv(ev, 0, false);
             add_multi_timer(handle, inner, None, 0, MultiTimerFunction::DelaySend);
-            return SendOutcome::Reply(None);
+            return 0;
         } else {
-            let Some(fd) = inner.inet.s.as_ref().map(AsRawFd::as_raw_fd) else {
-                return SendOutcome::Reply(Some("enotconn"));
-            };
-            // inet_drv.c:13815-13844: one sock_sendv of header and payload, then queue
-            // whatever was not written (driver_enqv with skip = bytes sent).
-            let iov = crate::drv::mem::iovec_send_slice(ev, max_vsize());
-            let n = sock_sendv(fd, iov);
+            let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+            let n = sock_sendv(fd, crate::drv::mem::iovec_send_slice(ev, max_vsize()));
             if n < 0 {
                 let err = last_errno();
                 if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
@@ -702,7 +703,7 @@ fn accept_send(handle: &Port, inner: &mut Inner, ev: &mut ErlIOVec) -> SendOutco
                 }
                 0
             } else if n as usize == ev.size {
-                return SendOutcome::Reply(None);
+                return 0;
             } else {
                 n as usize
             }
@@ -711,13 +712,75 @@ fn accept_send(handle: &Port, inner: &mut Inner, ev: &mut ErlIOVec) -> SendOutco
         if !inet_ignored(&inner.inet) {
             sock_select(handle, &mut inner.inet, FD_WRITE | FD_CLOSE, true);
         }
-        SendOutcome::Reply(None)
+        0
     })
+}
+
+/// Send one buffer without blocking; returns as `tcp_sendv`.
+// Port of erts/emulator/drivers/common/inet_drv.c:13852 (tcp_send), OTP-29.1.1.
+fn tcp_send(handle: &Port, inner: &mut Inner, ptr: &[u8]) -> i32 {
+    let len = ptr.len();
+    let (buf, h_len) = tcp_packet_header(inner.inet.htype, len);
+    let buf = &buf[..h_len];
+    inet_output_count(&mut inner.inet, len + h_len);
+    let sz = handle.sizeq();
+    if inner.sendfile.is_some() || sz > 0 {
+        if h_len > 0 {
+            handle.enq(buf);
+        }
+        handle.enq(ptr);
+        return tcp_check_high(handle, inner, sz + h_len + len);
+    }
+    // Shortcut for an empty send.
+    if h_len == 0 && len == 0 {
+        return 0;
+    }
+    let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let n = if inet_ignored(&inner.inet) {
+        inner.inet.flags |= INET_IGNORE_WRITE;
+        0
+    } else if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
+        crate::inet_drv_raw::sock_send(fd, &buf[..0]);
+        0
+    } else {
+        let iov = [
+            libc::iovec {
+                iov_base: buf.as_ptr().cast_mut().cast(),
+                iov_len: h_len,
+            },
+            libc::iovec {
+                iov_base: ptr.as_ptr().cast_mut().cast(),
+                iov_len: len,
+            },
+        ];
+        let n = sock_sendv(fd, &iov);
+        if n < 0 {
+            let err = last_errno();
+            if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
+                return tcp_send_error(handle, inner, err);
+            }
+            0
+        } else if n as usize == len + h_len {
+            return 0;
+        } else {
+            n as usize
+        }
+    };
+    if n < h_len {
+        handle.enq(&buf[n..]);
+        handle.enq(ptr);
+    } else {
+        handle.enq(&ptr[n - h_len..]);
+    }
+    if !inet_ignored(&inner.inet) {
+        sock_select(handle, &mut inner.inet, FD_WRITE | FD_CLOSE, true);
+    }
+    0
 }
 
 /// An EPIPE that is not the result of our own shutdown(write) is a reset by the peer.
 // Port of erts/emulator/drivers/common/inet_drv.c:13690 (tcp_send_error), OTP-29.1.1.
-fn tcp_send_error(handle: &Port, inner: &mut Inner, err: i32) -> SendOutcome {
+fn tcp_send_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
     let err = if err == libc::EPIPE && inner.tcp_add_flags & TCP_ADDF_SHUTDOWN_WR_DONE == 0 {
         libc::ECONNRESET
     } else {
@@ -727,7 +790,7 @@ fn tcp_send_error(handle: &Port, inner: &mut Inner, err: i32) -> SendOutcome {
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:13722 (tcp_shutdown_error), OTP-29.1.1.
-fn tcp_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> SendOutcome {
+fn tcp_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
     tcp_send_or_shutdown_error(handle, inner, err)
 }
 
@@ -737,7 +800,7 @@ fn tcp_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> SendOutcome
 /// `desc->caller` (`init_caller`), else the busy sender's.
 // Port of erts/emulator/drivers/common/inet_drv.c:13613 (tcp_send_or_shutdown_error),
 // OTP-29.1.1.
-fn tcp_send_or_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> SendOutcome {
+fn tcp_send_or_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
     let show_econnreset =
         err == libc::ECONNRESET && inner.tcp_add_flags & TCP_ADDF_SHOW_ECONNRESET != 0;
     // If the port is busy, we must do some clean-up before proceeding.
@@ -785,7 +848,7 @@ fn tcp_send_or_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> Sen
             inner.tcp_add_flags |= TCP_ADDF_DELAYED_ECONNRESET;
         }
     }
-    SendOutcome::Failed
+    -1
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:11956 (tcp_inet_ctl), OTP-29.1.1.
@@ -1731,8 +1794,7 @@ fn tcp_inet_sendfile(port: &Port, inner: &mut Inner) -> i32 {
             tcp_sendfile_aborted(port, err);
             // tcp_send_error closes the socket; the sendfile state stays until the port
             // stops, as in erts.
-            tcp_send_error(port, inner, err);
-            -1
+            tcp_send_error(port, inner, err)
         }
     }
 }
@@ -2397,6 +2459,32 @@ pub(crate) fn init_caller<'a>(
     Some(&buf[2 + n..])
 }
 
+/// `init_caller` over an `ErlIOVec`: the 16-bit tag length and the tag are taken from the
+/// front of the segments, wherever they lie. A caller that is not an internal pid
+/// (`prt->caller = NIL` of dist.c dist_port_commandv) leaves `desc->caller` and the data as
+/// they are. `false` when the data is shorter than the prefix.
+// Port of erts/emulator/drivers/common/inet_drv.c:1827 (init_caller_iov), OTP-29.1.1.
+fn init_caller_iov(desc: &mut InetDescriptor, caller: Option<Pid>, ev: &mut ErlIOVec) -> bool {
+    let Some(caller) = caller else {
+        return true;
+    };
+    if ev.size < 2 {
+        return false;
+    }
+    let mut buf = [0u8; 2];
+    crate::drv::mem::iov_memmove(ev, &mut buf);
+    ev.size -= 2;
+    let n = usize::from(u16::from_be_bytes(buf));
+    if ev.size < n {
+        return false;
+    }
+    let mut tag = vec![0u8; n];
+    crate::drv::mem::iov_memmove(ev, &mut tag);
+    ev.size -= n;
+    desc.caller = Some(Box::new((caller, tag.into_boxed_slice())));
+    true
+}
+
 // g_inet_udp
 pub(crate) fn last_errno() -> i32 {
     std::io::Error::last_os_error()
@@ -2793,6 +2881,12 @@ pub(crate) fn inet_reply_error_am(port: &Port, desc: &mut InetDescriptor, reason
     inet_reply_finish(port, desc, spec)
 }
 
+/// `{inet_reply, S, {error, Errno}, CallerTag}` to `desc->caller`.
+// Port of erts/emulator/drivers/common/inet_drv.c:2745 (inet_reply_error), OTP-29.1.1.
+pub(crate) fn inet_reply_error(port: &Port, desc: &mut InetDescriptor, err: i32) -> i32 {
+    inet_reply_error_am(port, desc, errno_name(err))
+}
+
 /// `{tcp_error, S, Error}` to the owner.
 // Port of erts/emulator/drivers/common/inet_drv.c:4079 (tcp_error_message), OTP-29.1.1.
 fn tcp_error_message(port: &Port, reason: &str) -> i32 {
@@ -2981,8 +3075,7 @@ fn tcp_inet_output(handle: &Port, inner: &mut Inner) -> i32 {
         if n < 0 {
             let err = last_errno();
             if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
-                tcp_send_error(handle, inner, err);
-                return -1;
+                return tcp_send_error(handle, inner, err);
             }
             // With delay_send the output may run from the timer without a select, so
             // select to get into the right state.

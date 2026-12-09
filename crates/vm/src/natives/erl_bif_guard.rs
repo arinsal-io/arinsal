@@ -195,20 +195,21 @@ pub(crate) extern "C" fn size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64)
 // Port of erts/emulator/beam/erl_bif_guard.c (is_integer_3), OTP-29.1.1.
 pub(crate) extern "C" fn is_integer_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
     let [term, lower, upper] = crate::bif_table::bif_args::<3>(reg);
-    let (Some(lower), Some(upper)) = (
-        crate::natives::raw::integer(lower),
-        crate::natives::raw::integer(upper),
-    ) else {
+    let is_integer = |t: Term| t.as_small().is_some() || t.is_big();
+    if !is_integer(lower) || !is_integer(upper) {
         return bif_badarg(c_p);
-    };
-    let Some(value) = crate::natives::raw::integer(term) else {
+    }
+    if !is_integer(term) {
         return crate::native_hooks::raw(Term::atom(atoms::FALSE));
-    };
-    crate::native_hooks::raw(Term::atom(if lower <= value && value <= upper {
-        atoms::TRUE
-    } else {
-        atoms::FALSE
-    }))
+    }
+    // `CMP_LE` on both bounds: erts_cmp reads the integers where they are.
+    crate::native_hooks::raw(Term::atom(
+        if arinsal_term::cmp(lower, term) <= 0 && arinsal_term::cmp(term, upper) <= 0 {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        },
+    ))
 }
 
 /// A one-argument number BIF of erl_bif_guard.c: the result on a heap fragment, or

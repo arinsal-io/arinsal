@@ -323,19 +323,12 @@ pub extern "C" fn beam_jit_wait_timeout(
         } else if value == Term::atom(arinsal_term::atoms::INFINITY) {
             p.heap_mut().abi.flags |= F_TIMO;
         } else {
-            // Port of erts/emulator/beam/erl_hl_timer.c:2786-2806 (erts_set_proc_timer_term).
-            let Some(ms) = value.as_small().and_then(|ms| u32::try_from(ms).ok()) else {
+            if !p.erts_set_proc_timer_term(value) {
                 p.process().release_receive_lock();
                 p.heap_mut().abi.exc.freason = arinsal_term::exc::EXC_TIMEOUT_VALUE;
                 p.msgq_set_save_first();
                 return 2; // RET_badarg
-            };
-            p.heap_mut().abi.flags |= F_INSLPQUEUE;
-            crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-                let pos = crate::receive_timeout_pos(esdp, u64::from(ms));
-                p.proc_ptr().erts_set_proc_timer_term(esdp, pos);
-            })
-            .expect("native code runs on its scheduler");
+            }
             // No X register is live while the process waits in receive.
             crate::proc_create::raw::set_receive_timeout_next(p, next);
         }

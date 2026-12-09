@@ -424,8 +424,8 @@ fn bad_fd_in_pollset(state: &mut FdState, fd: i32) -> (Option<ErtsResource>, Cle
     let port_text = |id: Term| {
         crate::port::erts_port()
             .lookup_raw(id, |port| {
-                let name = port.command_name();
-                let name = if name.is_empty() { "<unknown>" } else { name };
+                let name = String::from_utf8_lossy(port.command_name());
+                let name = if name.is_empty() { "<unknown>" } else { &name };
                 (
                     format!("#Port<0.{}>", port.number()),
                     port.driver.name().into_owned(),
@@ -600,7 +600,7 @@ fn deselect(state: &mut FdState, fd: i32, mode: c_int) -> Option<ErtsResource> {
 /// Port of io.c:5463 (print_driver_name), without the port id: the port and driver names
 /// with a trailing space.
 fn name_part(port: &Port) -> String {
-    let name = port.command_name();
+    let name = String::from_utf8_lossy(port.command_name());
     let driver = port.driver.name();
     if name.is_empty() || name == driver {
         format!("{driver} ")
@@ -664,8 +664,8 @@ fn report_stale_port(owner: &Port, mode: c_int) {
         READ => "Input",
         _ => "",
     };
-    let name = owner.command_name();
-    let name = if name.is_empty() { "<unknown>" } else { name };
+    let name = String::from_utf8_lossy(owner.command_name());
+    let name = if name.is_empty() { "<unknown>" } else { &name };
     crate::utils::erts_send_error_to_logger_nogl(&format!(
         "#Port<0.{}>: {name}: {kind} driver gone away without deselecting!\n",
         owner.number()
@@ -1784,7 +1784,7 @@ impl Port {
                     self.number(),
                     self.driver.name(),
                     {
-                        let name = self.command_name();
+                        let name = String::from_utf8_lossy(self.command_name());
                         if name == self.driver.name() || name.is_empty() {
                             String::new()
                         } else {

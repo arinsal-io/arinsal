@@ -48,20 +48,6 @@ const ALC_N_MAX_A_FIXED_SIZE: usize = ErtsAlcType::named("NIF_SEL_D_STATE").type
 /// Number of entries in an allocator's fixed-size list table.
 pub(crate) const ALC_NO_FIXED_SIZES: usize = ALC_N_MAX_A_FIXED_SIZE - ALC_N_MIN_A_FIXED_SIZE + 1;
 
-const fn same_type_name(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 /// Fixed allocation size of an `ErtsMagicBinary` with an `ErtsMagicIndirectionWord`.
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
 pub const MAGIC_INDIRECTION_SIZE: usize = 8 * std::mem::size_of::<usize>();
@@ -116,6 +102,8 @@ impl ErtsAlcType {
     pub const HEAP_FRAG: Self = Self::named("HEAP_FRAG");
     /// Reference counted binaries (`ERTS_ALC_T_BINARY`).
     pub const BINARY: Self = Self::named("BINARY");
+    /// `atomics` and `counters` arrays (`ERTS_ALC_T_ATOMICS`).
+    pub const ATOMICS: Self = Self::named("ATOMICS");
     /// ETS table descriptors (`ERTS_ALC_T_DB_TABLE`).
     pub const DB_TABLE: Self = Self::named("DB_TABLE");
     /// ETS stored terms (`ERTS_ALC_T_DB_TERM`).
@@ -265,6 +253,8 @@ impl ErtsAlcType {
     pub const CML_CLEANUP: Self = Self::named("CML_CLEANUP");
     /// Suspended monitor/link tree destruction (`ERTS_ALC_T_ML_YIELD_STATE`).
     pub const ML_YIELD_STATE: Self = Self::named("ML_YIELD_STATE");
+    /// Suspended ETS cleanup of an exiting process (`ERTS_ALC_T_DB_PROC_CLEANUP`).
+    pub const DB_PROC_CLEANUP: Self = Self::named("DB_PROC_CLEANUP");
     /// Suspended distribution sequence destruction (`ERTS_ALC_T_SEQ_YIELD_STATE`).
     pub const SEQ_YIELD_STATE: Self = Self::named("SEQ_YIELD_STATE");
     /// Saved stack arrays which can outlive the scheduler slice (`ERTS_ALC_T_SAVED_ESTACK`).
@@ -347,15 +337,12 @@ impl ErtsAlcType {
     pub const LINEBUF: Self = Self::named("LINEBUF");
 
     const fn named(name: &str) -> Self {
-        let mut i = 0;
-        while i < crate::types::ALLOCATION_TYPES.len() {
-            let entry = &crate::types::ALLOCATION_TYPES[i];
-            if same_type_name(entry.name.as_bytes(), name.as_bytes()) {
-                return Self(entry.value);
-            }
-            i += 1;
-        }
-        panic!("missing OTP allocation type")
+        Self(crate::types::type_value(name))
+    }
+
+    /// The type of a packed `ErtsAlcType_t` value from [`crate::types`].
+    pub(crate) const fn from_type_value(value: u32) -> Self {
+        Self(value)
     }
 
     pub(crate) const fn type_index(self) -> usize {
@@ -1900,7 +1887,11 @@ pub struct AlreadyConfigured;
 /// also taken as the dirty CPU scheduler count.
 pub fn configure(schedulers: usize, dirty_instances: usize) -> Result<(), AlreadyConfigured> {
     let dai = dirty_instances.to_string();
-    erts_alloc_init(schedulers, dirty_instances, &["-Mdai", &dai])
+    erts_alloc_init(
+        schedulers,
+        dirty_instances,
+        &mut vec!["beam".into(), "-Mdai".into(), dai],
+    )
 }
 
 /// Initializes alloc_util instances from the emulator's `-M` arguments.
@@ -1913,7 +1904,7 @@ pub fn configure(schedulers: usize, dirty_instances: usize) -> Result<(), Alread
 pub fn erts_alloc_init(
     schedulers: usize,
     dirty_cpu_schedulers: usize,
-    argv: &[&str],
+    argv: &mut Vec<String>,
 ) -> Result<(), AlreadyConfigured> {
     let mut init = crate::handle_args::ErtsAlcHndlArgsInit::new();
     crate::handle_args::handle_args(argv, &mut init, dirty_cpu_schedulers);
@@ -1979,7 +1970,9 @@ fn start_allocators(config: InstanceConfig, mut init: crate::handle_args::ErtsAl
         let _ = stderr.flush();
         std::process::exit(1);
     }
-    crate::mseg::erts_mseg_init(config.schedulers, config.dirty_instances, &init.mseg);
+    init.mseg.nos = config.schedulers;
+    init.mseg.ndai = config.dirty_instances;
+    crate::mseg::erts_mseg_init(&init.mseg);
     // Reset `erts_allctrs_info` and mark `sys_alloc` enabled (erl_alloc.c:759-773).
     for alloc_no in 0..=crate::raw::ERTS_ALC_A_MAX {
         crate::raw::set_allocator_info(alloc_no, crate::raw::ErtsAllocatorInfo::default());

@@ -143,7 +143,7 @@ fn dist_halves_enter_and_leave_the_connection_list() {
     let mut cleanup = mld.clone().mark_dead();
     let mut cursor = MonLnkListYieldState::default();
     let mut taken = Vec::new();
-    let mut collect = |link| {
+    let mut collect = |link, _| {
         taken.push(link);
         1
     };
@@ -202,7 +202,7 @@ fn unlinking_link_of_an_old_connection_is_replaced() {
         old.mark_dead().links_foreach_delete_yielding(
             &mut MonLnkListYieldState::default(),
             1,
-            |_| panic!("old link survived replacement"),
+            |_, _| panic!("old link survived replacement"),
         ),
         1
     );
@@ -210,11 +210,14 @@ fn unlinking_link_of_an_old_connection_is_replaced() {
     assert_eq!(view.unlinking(), 0);
     assert_eq!(view.external_dist().map(|d| d.connection_id), Some(2));
     let mut count = 0;
-    new.mark_dead()
-        .links_foreach_delete_yielding(&mut MonLnkListYieldState::default(), 1, |_| {
+    new.mark_dead().links_foreach_delete_yielding(
+        &mut MonLnkListYieldState::default(),
+        1,
+        |_, _| {
             count += 1;
             1
-        });
+        },
+    );
     assert_eq!(count, 1);
     // Not connected: the replacement carries a dead dist and its dist half is the one
     // the `noconnection` exit is built from.
@@ -288,6 +291,77 @@ fn link_tree_matches_a_btree_map_under_random_inserts_and_removes() {
     assert!(tree.is_empty());
 }
 
+/// erl_rbtree.h `foreach_unordered__`: the budget is checked before every node but the one a
+/// yielded walk resumes at, a finished walk never returns zero, and an empty tree returns the
+/// budget as it was.
+#[test]
+fn tree_delete_walk_checks_the_budget_before_each_node_but_the_resumed_one() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    let mut tree = MonLnkTree::<Link>::default();
+    for key in 1..=3 {
+        tree.insert(Link::create(node_type::LINK_PROC, pid(key), 0));
+    }
+    let mut yield_state = None;
+    let mut seen = Vec::new();
+    let mut walk = |tree: &mut MonLnkTree<Link>, yield_state: &mut _, reds| {
+        let left = tree.foreach_delete_yielding(yield_state, reds, |link, reds| {
+            seen.push((link.view().other().word() >> 4, reds));
+            1
+        });
+        (left, std::mem::take(&mut seen))
+    };
+    assert_eq!(walk(&mut tree, &mut yield_state, 0), (0, vec![]));
+    assert!(tree.is_empty() && yield_state.is_some());
+    assert_eq!(walk(&mut tree, &mut yield_state, 0), (0, vec![(1, 0)]));
+    assert_eq!(
+        walk(&mut tree, &mut yield_state, 5),
+        (3, vec![(3, 5), (2, 4)])
+    );
+    assert!(yield_state.is_none());
+    assert_eq!(walk(&mut tree, &mut yield_state, 7), (7, vec![]));
+}
+
+/// `(&arg->root, func, arg, ...)`: the member root is cleared by the first call, the callback
+/// writes its argument, and a resumed walk leaves what the member holds then.
+#[test]
+fn tree_delete_walk_of_a_member_root_clears_it_on_the_first_call_only() {
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    struct Context {
+        links: MonLnkTree<Link>,
+        seen: Vec<u64>,
+    }
+    let mut context = Context {
+        links: MonLnkTree::default(),
+        seen: Vec::new(),
+    };
+    for key in 1..=3 {
+        context
+            .links
+            .insert(Link::create(node_type::LINK_PROC, pid(key), 0));
+    }
+    let mut yield_state = None;
+    let mut walk = |context: &mut Context, reds| {
+        MonLnkTree::foreach_delete_yielding_member(
+            context,
+            |context| &mut context.links,
+            &mut yield_state,
+            reds,
+            |link: Link, context, _| {
+                context.seen.push(link.view().other().word() >> 4);
+                1
+            },
+        )
+    };
+    assert_eq!(walk(&mut context, 1), 0);
+    assert!(context.links.is_empty());
+    context
+        .links
+        .insert(Link::create(node_type::LINK_PROC, pid(4), 0));
+    assert_eq!(walk(&mut context, 5), 3);
+    assert_eq!(context.seen, [1, 3, 2]);
+    assert!(!context.links.is_empty());
+}
+
 #[test]
 fn foreach_visits_both_subtrees_before_the_node() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
@@ -356,11 +430,15 @@ fn monitor_origin_halves_enter_and_leave_the_connection() {
     // Connection down: the list (reference 3), then the name tree (reference 4).
     let mut cleanup = mld.clone().mark_dead();
     let mut taken = Vec::<TestMonitor>::new();
-    cleanup.monitors_foreach_delete_yielding(&mut MonLnkListYieldState::default(), 1, |monitor| {
-        taken.push(monitor);
-        1
-    });
-    cleanup.name_monitors_foreach_delete_yielding(&mut None, 1, |monitor| {
+    cleanup.monitors_foreach_delete_yielding(
+        &mut MonLnkListYieldState::default(),
+        1,
+        |monitor, _| {
+            taken.push(monitor);
+            1
+        },
+    );
+    cleanup.name_monitors_foreach_delete_yielding(&mut None, 1, |monitor, _| {
         taken.push(monitor);
         1
     });
@@ -418,10 +496,14 @@ fn dist_monitor_cleanup_resumes_both_intrusive_trees() {
     let mut seen = Vec::new();
     for (visited, remaining) in [(1, 0), (2, 0), (3, 1)] {
         assert_eq!(
-            cleanup.name_monitors_foreach_delete_yielding(&mut cursor, 40, |half: TestMonitor| {
-                seen.push(half.view().reference());
-                40
-            }),
+            cleanup.name_monitors_foreach_delete_yielding(
+                &mut cursor,
+                40,
+                |half: TestMonitor, _| {
+                    seen.push(half.view().reference());
+                    40
+                }
+            ),
             remaining
         );
         assert_eq!(seen.len(), visited);
@@ -431,10 +513,14 @@ fn dist_monitor_cleanup_resumes_both_intrusive_trees() {
     seen.clear();
     for (visited, remaining) in [(1, 0), (2, 0), (3, 1)] {
         assert_eq!(
-            cleanup.pend_spawn_exit_foreach_delete_yielding(&mut cursor, 1, |half: TestMonitor| {
-                seen.push(half.view().reference());
-                1
-            }),
+            cleanup.pend_spawn_exit_foreach_delete_yielding(
+                &mut cursor,
+                1,
+                |half: TestMonitor, _| {
+                    seen.push(half.view().reference());
+                    1
+                }
+            ),
             remaining
         );
         assert_eq!(seen.len(), visited);
@@ -457,7 +543,7 @@ fn monitor_node_down_removes_the_origin_for_its_connection() {
         dist.mark_dead().monitors_foreach_delete_yielding(
             &mut MonLnkListYieldState::default(),
             40,
-            |monitor: TestMonitor| {
+            |monitor: TestMonitor, _| {
                 assert!(target.replace(monitor).is_none());
                 40
             },

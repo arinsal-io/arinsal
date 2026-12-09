@@ -181,7 +181,7 @@ mod tests {
     use super::{LINEBUF_STRUCT_SIZE, LineBuf};
 
     fn init_alloc() {
-        let _ = arinsal_alloc::typed::erts_alloc_init(1, 0, &[]);
+        let _ = arinsal_alloc::typed::erts_alloc_init(1, 0, &mut vec!["beam".into()]);
     }
 
     #[test]

@@ -6,8 +6,8 @@ mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
 use super::{
-    ErtsSchedulerData, Pid, ProcRef, Process, Scheduler, erts_proc, erts_thr_progress,
-    mailbox::psflg, schedule_generic_sys_task_inner,
+    ErtsSchedulerData, Pid, ProcRef, Process, Scheduler, erts_proc, mailbox::psflg,
+    schedule_generic_sys_task_inner,
 };
 use crate::sig_queue::ErtsSignalInQueue;
 use arinsal_term::Term;
@@ -181,7 +181,11 @@ pub(crate) fn schedule_flush_trace_messages(tracee: &Process, force_on_proc: boo
     let state = tracee.proc_state();
     const DIRTY_RUNNING: u32 = psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS;
     if force_on_proc || state.load(Ordering::Relaxed) & DIRTY_RUNNING == 0 {
+        // A dirty scheduler traces processes too: the lookup runs under
+        // `dhndl = erts_thr_progress_unmanaged_delay()` (erl_process.c:11720-11724).
+        let dhndl = crate::thr_progress::erts_thr_progress_unmanaged_delay();
         schedule_generic_sys_task_inner(pid, None, crate::signals::flush_trace_messages_task);
+        dhndl.continue_();
         if force_on_proc || state.load(Ordering::SeqCst) & DIRTY_RUNNING == 0 {
             return;
         }
@@ -248,13 +252,11 @@ pub(crate) fn flush_trace_messages(tracee: &Process, esdp: Option<&ErtsScheduler
             queue_trace_messages(Some(tracee.pid()), target, messages, num_msgs, None, esdp);
             true
         };
-        if crate::thr_progress::is_managed_thread_of(erts_thr_progress()) {
-            erts_proc()
-                .with_live_managed(receiver, queue)
-                .unwrap_or(false)
-        } else {
-            erts_proc().with_live(receiver, queue).unwrap_or(false)
-        }
+        // erl_nif.c:776 (`rp = erts_proc_lookup(msgq->receiver)`): the flushing thread is a
+        // normal scheduler or the misc aux work of flush_dirty_trace_messages, both managed.
+        erts_proc()
+            .erts_proc_lookup_raw(receiver, queue)
+            .unwrap_or(false)
     })
 }
 

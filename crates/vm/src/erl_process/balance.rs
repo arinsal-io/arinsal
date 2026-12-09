@@ -1762,10 +1762,13 @@ mod tests {
         assert!(runq_got_work_to_execute_flags(FLG_HALTING | PORT_BIT));
         assert!(runq_got_work_to_execute_flags(FLG_HALTING | FLG_MISC_OP));
 
-        crate::boot::early_init(4, 1).expect("early_init");
-        // erl_init.c:1220 (erl_start): check_io before erts_thr_progress_init counts its
+        // early_init: the allocators, then check_io before erts_thr_progress_init counts its
         // poll threads.
-        crate::drv::check_io::erts_init_check_io(true);
+        let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
+        let mut argv = ["arinsal", "-S", "4", "-SDcpu", "1", "--"]
+            .map(String::from)
+            .to_vec();
+        crate::erl_init::early_init(&mut argv, pre, &[]).expect("early_init");
         let _scheduler = crate::Scheduler::build(
             crate::Config {
                 workers: 4,

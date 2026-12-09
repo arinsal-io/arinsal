@@ -36,7 +36,9 @@ pub(super) fn with_system_trace_write<R>(f: impl FnOnce(&mut SystemTraceGlobals)
 }
 
 // Port of erl_trace.c (sys_msg_dispatcher_func), OTP-29.1.1.
-pub(super) fn register_dispatcher(smq: &'static SysMessageQueue) {
+pub(super) fn register_dispatcher(
+    smq: &'static SysMessageQueue,
+) -> &'static crate::thr_progress::ErtsThrPrgrData {
     let callbacks = ErtsThrPrgrCallbacks {
         arg: ptr::from_ref(smq).cast_mut().cast(),
         wakeup: Some(sys_msg_dispatcher_wakeup),
@@ -46,7 +48,7 @@ pub(super) fn register_dispatcher(smq: &'static SysMessageQueue) {
     };
     // SAFETY: The process has one dispatcher and the queue has a static lifetime. Managed
     // threads wait for registration before running work that can wake the dispatcher.
-    unsafe { erts_thr_progress_register_managed_thread(callbacks, false, false) };
+    unsafe { erts_thr_progress_register_managed_thread(None, callbacks, false, false) }
 }
 
 // Port of erl_trace.c (sys_msg_dispatcher_wakeup), OTP-29.1.1.

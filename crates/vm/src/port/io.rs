@@ -431,7 +431,7 @@ pub(crate) fn create_port(
     }
     drop(list);
     let parallelism = creator.sched_flags() & crate::drv::port_task::PTS_FLG_PARALLELISM != 0;
-    let handle = make_driver_handle(owner, true, name.to_owned(), driver);
+    let handle = make_driver_handle(owner, true, name.as_bytes().to_vec(), driver);
     let drv_port = handle.arc();
     let port = raw::publish_created_port(creator, &drv_port, || {
         drv_port.set_parallelism(parallelism);

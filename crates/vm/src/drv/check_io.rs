@@ -349,9 +349,124 @@ pub fn erts_no_poll_threads() -> usize {
     check_io().pollsetv.len()
 }
 
-/// Create the pollsets before scheduler threads start.
+/// `get_arg` of erl_check_io.c: the value glued to the switch, else the next argument; both
+/// are marked handled.
+// Port of erts/emulator/sys/common/erl_check_io.c (get_arg), OTP-29.1.1.
+fn get_arg<'a>(rest: &'a str, argv: &'a [String], handled: &mut [bool], ip: &mut usize) -> &'a str {
+    let mut i = *ip;
+    let mut value = rest;
+    if rest.is_empty() {
+        if i + 1 >= argv.len() {
+            arinsal_alloc::usage::erts_fprintf_stderr_line("too few arguments");
+            arinsal_alloc::usage::erts_usage();
+        }
+        handled[i] = true;
+        i += 1;
+        value = &argv[i];
+    }
+    handled[i] = true;
+    *ip = i;
+    value
+}
+
+/// `parse_args(argc, argv, concurrent_waiters, &use_sched_poll)`: the `-IO` and `-K` switches,
+/// removed from `argv`. Returns `use_sched_poll`.
+// Port of erts/emulator/sys/common/erl_check_io.c:2412 (parse_args), OTP-29.1.1.
+fn parse_args(argv: &mut Vec<String>) -> bool {
+    use crate::erl_init::c_scan::sscanf_d;
+    const ERTS_MAX_NO_OF_POLL_THREADS: i32 = 1024;
+    let usage = |text: String| -> ! {
+        arinsal_alloc::usage::erts_fprintf_stderr_line(&text);
+        arinsal_alloc::usage::erts_usage()
+    };
+    let mut use_sched_poll = true;
+    let (mut no_pollsets, mut no_poll_threads) = (0, 0);
+    let (mut no_pollsets_percentage, mut no_poll_threads_percentage) = (0, 0);
+    let mut handled = vec![false; argv.len()];
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if let Some(rest) = arg.strip_prefix('-') {
+            if rest == "-" || rest.starts_with("--") {
+                break;
+            }
+            if let Some(io) = rest.strip_prefix("I") {
+                if let Some(value) = io.strip_prefix("Ot") {
+                    let value = get_arg(value, argv, &mut handled, &mut i);
+                    match sscanf_d(value) {
+                        Some((n, _)) if (1..=ERTS_MAX_NO_OF_POLL_THREADS).contains(&n) => {
+                            no_poll_threads = n;
+                        }
+                        _ => usage(format!("bad I/O poll threads number: {value}")),
+                    }
+                } else if let Some(value) = io.strip_prefix("Op") {
+                    let value = get_arg(value, argv, &mut handled, &mut i);
+                    match sscanf_d(value) {
+                        Some((n, _)) if n >= 1 => no_pollsets = n,
+                        _ => usage(format!("bad I/O pollset number: {value}")),
+                    }
+                } else if let Some(value) = io.strip_prefix("OPt") {
+                    let value = get_arg(value, argv, &mut handled, &mut i);
+                    match sscanf_d(value) {
+                        Some((n, _)) if (0..=100).contains(&n) => no_poll_threads_percentage = n,
+                        _ => usage(format!("bad I/O poll thread percentage number: {value}")),
+                    }
+                } else if let Some(value) = io.strip_prefix("OPp") {
+                    let value = get_arg(value, argv, &mut handled, &mut i);
+                    match sscanf_d(value) {
+                        Some((n, _)) if (0..=100).contains(&n) => no_pollsets_percentage = n,
+                        _ => usage(format!("bad I/O pollset percentage number: {value}")),
+                    }
+                } else if io == "Os" {
+                    let value = get_arg("", argv, &mut handled, &mut i);
+                    use_sched_poll = match value {
+                        "true" => true,
+                        "false" => false,
+                        _ => usage(format!("bad +IOs boolean argument: {value}")),
+                    };
+                }
+            } else if let Some(value) = rest.strip_prefix('K') {
+                let _ = get_arg(value, argv, &mut handled, &mut i);
+            }
+        }
+        i += 1;
+    }
+    // Concurrent waiters (epoll and kqueue): as many pollsets as poll threads by default.
+    if no_poll_threads == 0 {
+        no_poll_threads = if no_poll_threads_percentage == 0 {
+            1
+        } else {
+            let schedulers =
+                crate::erl_init::NO_SCHEDULERS.load(std::sync::atomic::Ordering::Relaxed) as i32;
+            (schedulers * no_poll_threads_percentage / 100).max(1)
+        };
+    }
+    if no_pollsets == 0 {
+        no_pollsets = if no_pollsets_percentage == 0 {
+            1
+        } else {
+            (no_poll_threads * no_pollsets_percentage / 100).max(1)
+        };
+    }
+    if no_poll_threads < no_pollsets {
+        usage(format!(
+            "number of IO poll threads has to be greater or equal to the number of \nIO \
+             pollsets. Current values are set to: \n  -IOt {no_poll_threads} -IOp {no_pollsets}"
+        ));
+    }
+    let mut ix = 0;
+    argv.retain(|_| {
+        ix += 1;
+        !handled[ix - 1]
+    });
+    use_sched_poll
+}
+
+/// Create the pollsets before scheduler threads start; handles (and removes) the `-IO` and
+/// `-K` switches of `argv`.
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io), OTP-29.1.1.
-pub fn erts_init_check_io(scheduler_polling: bool) {
+pub fn erts_init_check_io(argv: &mut Vec<String>) {
+    let scheduler_polling = parse_args(argv);
     erts_poll_init_flbk();
 
     let (main, main_wait) = erts_poll_init(0).expect("create ERTS poll set");
@@ -569,9 +684,9 @@ pub fn deregister(registration: Registration) {
 fn poll_thread_main(thread_data: &'static PollThread) {
     let id = thread_data.id();
     crate::drv::erts_msacc_init_thread("poll", id, false);
-    raw::register_poll_thread(thread_data);
+    let tpd = raw::register_poll_thread(thread_data);
     // erl_check_io.c:erts_create_pollset_thread. Each dedicated thread owns its result array.
-    let psi = erts_create_pollset_thread(id as i32, erts_sched_poll_enabled())
+    let psi = erts_create_pollset_thread(id as i32, erts_sched_poll_enabled(), Some(tpd))
         .expect("dedicated poll thread");
     let io = check_io();
     let mut buffers = psi
@@ -585,7 +700,7 @@ fn poll_thread_main(thread_data: &'static PollThread) {
         psi.erts_check_io_interrupt(false);
         let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
         check_kernel_io(
-            psi.kernel_pollset(),
+            psi,
             &io.states,
             &mut buffers,
             ERTS_POLL_INF_TIMEOUT,
@@ -602,7 +717,16 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
     let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
     let io = check_io();
     if psi.is_fallback() {
-        for (fd, events) in erts_poll_wait_flbk(timeout_time) {
+        // erl_check_io.c:1950-1966 (erts_check_io): the same `erts_thr_progress_active(psi->tpd,
+        // 0/1)` pair as around `erts_poll_wait`, here around `erts_poll_wait_flbk`.
+        if needs_thread_progress {
+            erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), false);
+        }
+        let ready = erts_poll_wait_flbk(psi.tpd(), timeout_time);
+        if needs_thread_progress {
+            erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), true);
+        }
+        for (fd, events) in ready {
             check_event(
                 &io.states,
                 fd,
@@ -628,7 +752,7 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
     };
     let mut buffers = psi.buffers.lock().unwrap();
     check_kernel_io(
-        pollset,
+        psi,
         &io.states,
         buffers.as_mut().expect("poll result array"),
         timeout_time,
@@ -638,7 +762,7 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
 }
 
 fn check_kernel_io(
-    pollset: &ErtsPollSet,
+    psi: &ErtsPollThread,
     states: &'static FdStateTable,
     buffers: &mut PollThreadBuffers,
     timeout_time: i64,
@@ -647,13 +771,16 @@ fn check_kernel_io(
 ) {
     let PollThreadBuffers { wait, events } = buffers;
     // `restart:` of erts_check_io: EAGAIN polls again with the same absolute timeout.
+    let pollset = psi.kernel_pollset();
     loop {
+        // erl_check_io.c:1950-1966 (erts_check_io): `erts_thr_progress_active(psi->tpd, ...)`
+        // around `erts_poll_wait(psi->ps, ..., psi->tpd, ...)`.
         if needs_thread_progress {
-            erts_thr_progress_active(false);
+            erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), false);
         }
-        let result = erts_poll_wait(pollset, wait, timeout_time, events);
+        let result = erts_poll_wait(pollset, wait, psi.tpd(), timeout_time, events);
         if needs_thread_progress {
-            erts_thr_progress_active(true);
+            erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), true);
         }
         match result {
             Ok(()) => break,
@@ -857,7 +984,7 @@ mod tests {
 
     #[test]
     fn erl_poll_control_reports_invalid_fds_as_nval() {
-        erts_init_check_io(true);
+        erts_init_check_io(&mut vec!["beam".into()]);
         let mut wake = true;
         assert_eq!(
             erts_poll_control(
@@ -873,7 +1000,7 @@ mod tests {
 
     #[test]
     fn check_io_rejects_descriptors_outside_the_table_before_selection() {
-        erts_init_check_io(true);
+        erts_init_check_io(&mut vec!["beam".into()]);
         let fd = RawFd::try_from(erts_poll_max_fds()).unwrap();
         let result = lock_fd(fd).expect("check_io initialized");
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);

@@ -1,9 +1,9 @@
 use super::*;
 
 // Port of erts/emulator/beam/erl_process.h (`MAX_HEAP_SIZE_*`), OTP-29.1.1.
-const MAX_HEAP_KILL: u64 = 1;
-const MAX_HEAP_LOG: u64 = 1 << 1;
-const MAX_HEAP_INCLUDE_SHARED_BINARIES: u64 = 1 << 2;
+pub(crate) const MAX_HEAP_KILL: u64 = 1;
+pub(crate) const MAX_HEAP_LOG: u64 = 1 << 1;
+pub(crate) const MAX_HEAP_INCLUDE_SHARED_BINARIES: u64 = 1 << 2;
 const MAX_HEAP_FLAG_BITS: u32 = 3;
 
 /// Port of erts/emulator/beam/erl_gc.c (ERTS_ABANDON_HEAP_COST), OTP-29.1.1.

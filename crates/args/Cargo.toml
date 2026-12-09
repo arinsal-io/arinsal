@@ -10,7 +10,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-arinsal_alloc = { path = "../alloc" }
 thiserror.workspace = true
 
 [dev-dependencies]

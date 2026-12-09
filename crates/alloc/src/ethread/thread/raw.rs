@@ -272,36 +272,6 @@ pub fn ethr_sigmask(
     }
 }
 
-/// `ethr_tsd_key_create`.
-// Port of pthread/ethread.c (ethr_tsd_key_create).
-pub fn ethr_tsd_key_create() -> Result<libc::pthread_key_t, c_int> {
-    let mut key = std::mem::MaybeUninit::<libc::pthread_key_t>::uninit();
-    // SAFETY: `key` is out storage and the key has no destructor.
-    match unsafe { libc::pthread_key_create(key.as_mut_ptr(), None) } {
-        // SAFETY: success wrote the key.
-        0 => Ok(unsafe { key.assume_init() }),
-        error => Err(error),
-    }
-}
-
-/// `ethr_tsd_set`.
-// Port of pthread/ethread.c (ethr_tsd_set).
-#[expect(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the pointer is only stored"
-)]
-pub fn ethr_tsd_set(key: libc::pthread_key_t, value: *mut c_void) -> c_int {
-    // SAFETY: the system only stores the pointer value; an invalid key is reported.
-    unsafe { libc::pthread_setspecific(key, value) }
-}
-
-/// `ethr_tsd_get`.
-// Port of pthread/ethread.c (ethr_tsd_get).
-pub fn ethr_tsd_get(key: libc::pthread_key_t) -> *mut c_void {
-    // SAFETY: `key` comes from `ethr_tsd_key_create`, which are never deleted.
-    unsafe { libc::pthread_getspecific(key) }
-}
-
 /// `ethr_xhndl_list`.
 struct XhndlList {
     next: *mut XhndlList,

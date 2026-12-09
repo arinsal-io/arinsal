@@ -61,14 +61,11 @@ fn binary<const N: usize>(p: &mut crate::CP<'_>, bytes: &[u8; N]) -> Term {
     TermBuilder::new(&mut heap).binary(bytes)
 }
 
-fn integer(term: Term) -> Option<arinsal_etf::BigInt> {
-    crate::natives::raw::integer(term)
-}
-
+/// `!term_to_Uint(term, &u) || ((u >> 16) >> 16) != 0` is `None`.
+// Port of erts/emulator/beam/erl_bif_chksum.c (crc32_2, crc32_combine_3, adler32_2,
+// adler32_combine_3), OTP-29.1.1.
 fn term_to_u32(term: Term) -> Option<u32> {
-    integer(term)
-        .and_then(|value| value.to_u64())
-        .and_then(|value| u32::try_from(value).ok())
+    u32::try_from(arinsal_arith::big::term_to_uint(term)?).ok()
 }
 
 fn md5_state_arg(term: Term) -> Option<Md5State> {

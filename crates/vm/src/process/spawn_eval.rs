@@ -358,14 +358,10 @@ impl Vm {
 /// [`erts_init_scheduling`].
 // Port of erts/emulator/beam/erl_init.c:248 (erl_init: init_db,
 // erts_init_bif), OTP-29.1.1.
-pub(crate) fn erl_init_tables(schedulers: usize) {
+pub(crate) fn erl_init_tables(schedulers: usize, db_spin_count: &str) {
     crate::bif_traps::init_bif_c_trap_exports();
     crate::natives::init_trap_exports();
-    let flags = arinsal_args::active_emulator_flags();
-    crate::db::init_db(
-        schedulers,
-        flags.ets_busy_wait_threshold.as_deref().unwrap_or("medium"),
-    );
+    crate::db::init_db(schedulers, db_spin_count);
     arinsal_pterm::init_global_store(schedulers);
 }
 
@@ -378,7 +374,7 @@ pub(crate) fn erts_init_scheduling(
     counts: (usize, usize, usize, usize),
 ) -> &'static Scheduler {
     let (online, dirty_cpu_schedulers, dirty_cpu_online, dirty_io_schedulers) = counts;
-    let scheduler_options = arinsal_args::active_scheduler_options().0;
+    use crate::erl_process as ep;
     let config = Config {
         workers,
         // Port of erl_process.c:9633-9638 (erts_schedule's selected context_reds),
@@ -386,18 +382,16 @@ pub(crate) fn erts_init_scheduling(
         reductions: crate::erl_init::modified_timing_context_reds().unwrap_or(4_000),
         dirty_cpu_schedulers,
         dirty_io_schedulers,
-        compact_load: scheduler_options.compact_load.unwrap_or(true),
-        utilization_balancing: scheduler_options.utilization_balancing.unwrap_or(false),
-        busy_wait_thresholds: scheduler_options.busy_wait,
-        wakeup_thresholds: scheduler_options.wakeup,
-        legacy_wakeup: scheduler_options.legacy_wakeup,
-        forced_wakeup_interval: scheduler_options.forced_wakeup_interval,
-        port_parallelism: scheduler_options.port_parallelism,
-        scheduler_bind_type: scheduler_options.bind_type,
-        sched_thread_stack_sizes: std::array::from_fn(|index| {
-            scheduler_options.stack_sizes[index]
-                .unwrap_or(crate::ERTS_DEFAULT_SCHED_STACK_SIZES[index])
-        }),
+        compact_load: ep::ERTS_SCHED_COMPACT_LOAD.load(Ordering::Relaxed),
+        utilization_balancing: ep::ERTS_SCHED_BALANCE_UTIL.load(Ordering::Relaxed),
+        busy_wait_thresholds: std::array::from_fn(ep::sched_busy_wait_threshold),
+        wakeup_thresholds: std::array::from_fn(ep::sched_wakeup_other_threshold),
+        legacy_wakeup: ep::SCHED_WAKEUP_OTHER_LEGACY.load(Ordering::Relaxed),
+        forced_wakeup_interval: Some(ep::ERTS_RUNQ_SUPERVISION_INTERVAL.load(Ordering::Relaxed))
+            .filter(|interval| *interval != 0),
+        port_parallelism: Some(crate::port::ERTS_PORT_PARALLELISM.load(Ordering::Relaxed)),
+        scheduler_bind_type: None,
+        sched_thread_stack_sizes: ep::erts_sched_suggested_stack_sizes(),
         max_processes: arinsal_term::ptab::process_table_layout().max(),
     };
     crate::unique::init_unique_scheduler_count(

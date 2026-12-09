@@ -5,7 +5,6 @@
 //! here are live in the running process and stay unmoved until the accessor returns.
 
 use super::erl_bif_lists::{AppendContext, SubtractContext};
-use arinsal_etf::BigInt;
 use arinsal_term::Term;
 
 /// Save and clear the heap fragment and off-heap lists of a process-bound tracer callback.
@@ -129,16 +128,6 @@ pub(crate) fn tuple_prefix<const N: usize>(term: Term) -> Option<(usize, [Term; 
         *slot = element;
     }
     Some((tuple.len(), prefix))
-}
-
-/// The integer represented by a small integer or live bignum.
-pub(crate) fn integer(term: Term) -> Option<BigInt> {
-    if let Some(value) = term.as_small() {
-        return Some(BigInt::from(value));
-    }
-    arinsal_term::raw::with_bignum_digits(term, |digits, negative| {
-        BigInt::from_digits(digits.to_vec(), negative)
-    })
 }
 
 /// Check the float header before the caller reads the double.

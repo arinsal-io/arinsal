@@ -1,7 +1,7 @@
 //! A BEAM file read for inspection, as OTP's `beam_disasm` reads one: the [`BeamFile`]
 //! `beamfile_read` builds, the bytes it was read from and the generic instructions of its code.
-//! The disassembler (`arinsal disasm`, `beam-info`) and the tests that look at a module's
-//! instructions use it; loading reads the code with `beamcodereader_next`.
+//! Test support: the operand cross-check and the tests that look at a module's instructions use
+//! it; loading reads the code with `beamcodereader_next`.
 
 use crate::beamfile_read;
 use arinsal_beam::{BeamFile, Instr, beamfile_get_literal};

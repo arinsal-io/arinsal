@@ -5,7 +5,34 @@
 //! the VM reads them and never names a backend item.
 
 use arinsal_term::ErtsCodePtr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+/// `BEAMASM_PERF_DUMP`: `+JPperf dump`.
+// Port of erts/emulator/beam/jit/beam_asm.h:41-50 (enum beamasm_perf_flags), OTP-29.1.1.
+pub(crate) const BEAMASM_PERF_DUMP: u32 = 1 << 0;
+/// `BEAMASM_PERF_MAP`: `+JPperf map`.
+pub(crate) const BEAMASM_PERF_MAP: u32 = 1 << 1;
+/// `BEAMASM_PERF_FP`: `+JPperf fp` (`ERTS_FRAME_LAYOUT_FP_RA` on Linux).
+pub(crate) const BEAMASM_PERF_FP: u32 = 1 << 2;
+/// `BEAMASM_PERF_ENABLED`: `+JPperf true`.
+pub(crate) const BEAMASM_PERF_ENABLED: u32 = BEAMASM_PERF_DUMP | BEAMASM_PERF_MAP | BEAMASM_PERF_FP;
+
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp (erts_jit_perf_support, erts_jit_single_map,
+// etrs_jit_perf_directory), OTP-29.1.1: set by erl_start's `-JP` and `-JM` switches.
+pub(crate) static ERTS_JIT_PERF_SUPPORT: AtomicU32 = AtomicU32::new(0);
+pub(crate) static ERTS_JIT_SINGLE_MAP: AtomicBool = AtomicBool::new(false);
+static ETRS_JIT_PERF_DIRECTORY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `sys_strncpy(etrs_jit_perf_directory, arg, ..)` (`+JPperfdirectory`). The buffer is written
+/// once: a repeated switch keeps the first directory, where erts copies the last.
+pub(crate) fn set_etrs_jit_perf_directory(directory: &str) {
+    let _ = ETRS_JIT_PERF_DIRECTORY.set(directory.to_owned());
+}
+
+/// `etrs_jit_perf_directory`, `/tmp` unless `+JPperfdirectory` set it.
+pub(crate) fn etrs_jit_perf_directory() -> &'static str {
+    ETRS_JIT_PERF_DIRECTORY.get().map_or("/tmp", String::as_str)
+}
 
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:56-65 (the `ErtsCodePtr` globals declared
 // in beam_common.h:280-289), OTP-29.1.1. Written once by `beamasm_init` before any code index
@@ -280,9 +307,10 @@ mod x86 {
         let mut first = false;
         let jit = BGA.get_or_init(|| {
             first = true;
-            let flags = arinsal_args::active_emulator_flags();
+            use std::sync::atomic::Ordering;
+            let perf_support = super::ERTS_JIT_PERF_SUPPORT.load(Ordering::Relaxed);
             #[cfg(target_os = "linux")]
-            let frame_layout = if (flags.jit_perf_support & arinsal_args::BEAMASM_PERF_FP) != 0 {
+            let frame_layout = if (perf_support & super::BEAMASM_PERF_FP) != 0 {
                 arinsal_beamasm::beam_asm::FrameLayout::FpRa
             } else {
                 arinsal_beamasm::beam_asm::FrameLayout::Ra
@@ -291,8 +319,8 @@ mod x86 {
             let frame_layout = arinsal_beamasm::beam_asm::FrameLayout::Ra;
             // Port of erts/emulator/beam/jit/beam_jit_main.cpp:198-242,313 (pick_allocator):
             // +JMsingle true, or any +JPperf mode, forces single-mapped RWX memory.
-            let single_map = flags.jit_single_map
-                || (flags.jit_perf_support & arinsal_args::BEAMASM_PERF_ENABLED) != 0;
+            let single_map = super::ERTS_JIT_SINGLE_MAP.load(Ordering::Relaxed)
+                || (perf_support & super::BEAMASM_PERF_ENABLED) != 0;
             arinsal_beamjit::pick_allocator(single_map)
                 .unwrap_or_else(|error| panic!("beamasm_init: {error}"));
             let jit = arinsal_beamjit::beamasm_init(

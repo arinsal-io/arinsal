@@ -433,65 +433,156 @@ pub(crate) struct ExitCont {
     /// Literal-area release hold carried from exit cleanup to `delete_process`.
     pub(crate) block_rla_ref: u32,
     pub(crate) reason: arinsal_term::Term,
-    /// `proc_btm_rbt_yield_state_t` for a suspended timer-tree destruction.
-    pub(crate) timer_yield_state: Option<crate::BifTimerYieldState>,
-    /// The deleting `DbTable` and its storage while `FREE_OWNED_TABLE` yields.
-    pub(crate) free_table: Option<crate::db::DbTablePtr>,
+    /// `trap_state->yield_state`: the suspended step of the phase in progress.
+    pub(crate) yield_state: ExitYieldState,
     /// The exit phase to resume after a reduction or distribution yield.
     pub(crate) phase: ExitPhase,
     /// `trap_state->dep`: the `DistEntry` a distribution process held, taken at FREE and
     /// used by the net exits after `CLEAN_SYS_TASKS_AFTER`.
     pub(crate) dep: Option<crate::node_tables::DistEntryRef>,
-    /// `trap_state->links`, detached at FREE; the drain is the LINKS phase's yield state.
-    pub(crate) links: crate::monitor_link::TreeDrain<crate::monitor_link::Link>,
+    /// `trap_state->links`, detached at FREE; walked by the LINKS phase.
+    pub(crate) links: LinkTree,
     /// `trap_state->monitors`, detached at FREE; walked by the MONITORS phase.
-    pub(crate) monitors: crate::monitor_link::TreeDrain<ProcessMonitor>,
+    pub(crate) monitors: MonitorTree,
     /// `trap_state->lt_monitors`, detached at FREE; walked by the LT_MONITORS phase.
-    pub(crate) lt_monitors: crate::monitor_link::ListDrain<MonitorInfo, OriginMonitor>,
-    /// `pend_spawn_monitors` of `ErtsProcExitContext`: the pending-spawn origin monitors the
-    /// MONITORS phase moved aside (erl_process.c erts_proc_exit_handle_monitor).
-    pub(crate) pend_spawn_monitors: MonitorTree,
-    /// `pectxt.dist_links`: the dist links the LINKS phase left for `DIST_LINKS` (a
-    /// non-immediate reason is sent from process context).
-    pub(crate) dist_links: LinkTree,
-    /// `pectxt.dist_monitors`: the dist target monitors left for `DIST_MONITORS`.
-    pub(crate) dist_monitors: MonitorTree,
-    /// `trap_state->yield_state` of `DIST_LINKS`: the walk of the detached `dist_links`,
-    /// `None` until the phase starts it.
-    pub(crate) dist_links_walk: Option<crate::monitor_link::TreeDrain<crate::monitor_link::Link>>,
-    /// `trap_state->yield_state` of `DIST_MONITORS`.
-    pub(crate) dist_monitors_walk: Option<crate::monitor_link::TreeDrain<ProcessMonitor>>,
-    /// `pectxt.dist_state`: the magic reference of a send continued in `DIST_SEND`, or NIL.
-    /// The process heap holds it; GC is disabled from `CLEAN_SYS_TASKS_AFTER` on.
-    pub(crate) dist_state: arinsal_term::Term,
-    /// `pectxt.yield`: a dist exit handler forced the exit to yield.
-    pub(crate) dist_yield: bool,
-    /// `trap_state->yield_state` of `DIST_PEND_SPAWN_MONITORS`: the walk of the detached
-    /// `pend_spawn_monitors`, `None` until the phase starts it.
-    pub(crate) pend_spawn_monitors_walk: Option<crate::monitor_link::TreeDrain<ProcessMonitor>>,
-    /// `pectxt.wait_pend_spawn_monitor`: the monitor whose spawn reply the suspended exit
-    /// waits for.
-    pub(crate) wait_pend_spawn_monitor: Option<ProcessMonitor>,
+    pub(crate) lt_monitors: TargetMonitorList,
+    /// `trap_state->pectxt`: what the exit handlers work with, assigned by
+    /// `CLEAN_SYS_TASKS_AFTER` and not initialized before.
+    pub(crate) pectxt: std::mem::MaybeUninit<ErtsProcExitContext>,
 }
 
-impl ExitCont {
-    /// Every phase ran to its end: the trees, lists and yield states are empty, so the state
-    /// is abandoned without a destructor, as erts leaves `static_state` or frees `trap_state`.
-    pub(crate) fn is_finished(&self) -> bool {
-        self.timer_yield_state.is_none()
-            && self.free_table.is_none()
-            && self.dep.is_none()
-            && self.links.is_done()
-            && self.monitors.is_done()
-            && self.lt_monitors.is_done()
-            && self.pend_spawn_monitors.is_empty()
-            && self.dist_links.is_empty()
-            && self.dist_monitors.is_empty()
-            && self.dist_links_walk.is_none()
-            && self.dist_monitors_walk.is_none()
-            && self.pend_spawn_monitors_walk.is_none()
-            && self.wait_pend_spawn_monitor.is_none()
+/// The argument of the exit handlers of links and monitors.
+// Port of erts/emulator/beam/erl_process.h (ErtsProcExitContext), OTP-29.1.1.
+pub(crate) struct ErtsProcExitContext {
+    /// The exiting process, whose MAIN lock the user of the context holds.
+    pub(crate) c_p: *mut Process,
+    /// The reason the handlers send. From `CLEAN_SYS_TASKS_AFTER` on GC is disabled, so the
+    /// term stays where it is.
+    pub(crate) reason: arinsal_term::Term,
+    /// The dist links the LINKS phase left for `DIST_LINKS` (a non-immediate reason is sent
+    /// from process context).
+    pub(crate) dist_links: LinkTree,
+    /// The dist target monitors left for `DIST_MONITORS`.
+    pub(crate) dist_monitors: MonitorTree,
+    /// The pending-spawn origin monitors the MONITORS phase moved aside.
+    pub(crate) pend_spawn_monitors: MonitorTree,
+    /// The monitor whose spawn reply the suspended exit waits for.
+    pub(crate) wait_pend_spawn_monitor: Option<ProcessMonitor>,
+    /// The magic reference of a send continued in `DIST_SEND`, or NIL. The process heap
+    /// holds it.
+    pub(crate) dist_state: arinsal_term::Term,
+    /// `yield`: a dist exit handler forced the exit to yield.
+    pub(crate) yield_: bool,
+}
+
+impl ErtsProcExitContext {
+    /// `{c_p, reason, NULL, NULL, NULL, NULL, NIL, 0}`.
+    pub(crate) fn new(c_p: *mut Process, reason: arinsal_term::Term) -> Self {
+        Self {
+            c_p,
+            reason,
+            dist_links: Default::default(),
+            dist_monitors: Default::default(),
+            pend_spawn_monitors: Default::default(),
+            wait_pend_spawn_monitor: None,
+            dist_state: arinsal_term::Term::NIL,
+            yield_: false,
+        }
     }
+}
+
+/// `void *yield_state` of `struct continue_exit_state`: the one slot the timer cancel, the
+/// ETS cleanup and the tree and list walks of an exit take turns in.
+// Port of erts/emulator/beam/erl_process.c (struct continue_exit_state: yield_state),
+// OTP-29.1.1.
+pub(crate) enum ExitYieldState {
+    Null,
+    /// `ErtsBifTimerYieldState` of `erts_cancel_bif_timers`.
+    BifTimers(crate::BifTimerYieldState),
+    /// `CleanupState` of `erts_db_process_exiting`.
+    DbCleanup(raw::DbCleanupState),
+    /// `ErtsMonLnkYieldState` of a link tree walk.
+    LinkTree(crate::monitor_link::MonLnkTreeYieldState<crate::monitor_link::Link>),
+    /// `ErtsMonLnkYieldState` of a monitor tree walk.
+    MonitorTree(crate::monitor_link::MonLnkTreeYieldState<ProcessMonitor>),
+    /// The next node of the `lt_monitors` walk.
+    MonitorList(crate::monitor_link::MonLnkListYieldState),
+}
+
+/// The state one operation keeps in [`ExitYieldState`].
+pub(crate) trait ExitYield: Sized {
+    fn from_slot(slot: ExitYieldState) -> Option<Self>;
+    fn into_slot(self) -> ExitYieldState;
+}
+
+macro_rules! exit_yield {
+    ($variant:ident, $state:ty) => {
+        impl ExitYield for $state {
+            fn from_slot(slot: ExitYieldState) -> Option<Self> {
+                match slot {
+                    ExitYieldState::$variant(state) => Some(state),
+                    ExitYieldState::Null => None,
+                    _ => unreachable!("yield_state of another exit operation"),
+                }
+            }
+            fn into_slot(self) -> ExitYieldState {
+                ExitYieldState::$variant(self)
+            }
+        }
+    };
+}
+exit_yield!(BifTimers, crate::BifTimerYieldState);
+exit_yield!(DbCleanup, raw::DbCleanupState);
+exit_yield!(
+    LinkTree,
+    crate::monitor_link::MonLnkTreeYieldState<crate::monitor_link::Link>
+);
+exit_yield!(
+    MonitorTree,
+    crate::monitor_link::MonLnkTreeYieldState<ProcessMonitor>
+);
+
+impl ExitYieldState {
+    /// `&trap_state->yield_state` as the `void **` of the operation `f` runs.
+    #[inline]
+    pub(crate) fn with<S: ExitYield, R>(&mut self, f: impl FnOnce(&mut Option<S>) -> R) -> R {
+        let mut yspp = match self {
+            Self::Null => None,
+            _ => S::from_slot(std::mem::replace(self, Self::Null)),
+        };
+        let result = f(&mut yspp);
+        if let Some(state) = yspp {
+            *self = state.into_slot();
+        }
+        result
+    }
+
+    /// [`Self::with`] for a list walk, whose state is the next node itself.
+    #[inline]
+    pub(crate) fn with_list<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::monitor_link::MonLnkListYieldState) -> R,
+    ) -> R {
+        let mut yspp = match std::mem::replace(self, Self::Null) {
+            Self::MonitorList(yspp) => yspp,
+            Self::Null => Default::default(),
+            _ => unreachable!("yield_state of another exit operation"),
+        };
+        let result = f(&mut yspp);
+        if !yspp.is_null() {
+            *self = Self::MonitorList(yspp);
+        }
+        result
+    }
+}
+
+/// `CleanupState` of `erts_db_process_exiting`: `op`, and `tb` while it is being freed.
+// Port of erts/emulator/beam/erl_db.c (erts_db_process_exiting), OTP-29.1.1.
+#[derive(Clone, Copy)]
+pub(crate) enum DbCleanup {
+    GetOwnedTable,
+    FreeOwnedTable(crate::db::DbTablePtr),
+    UnfixTables,
 }
 
 // Port of erts/emulator/beam/erl_process.c:14233 (ErtsContinueExitPhase), OTP-29.1.1.

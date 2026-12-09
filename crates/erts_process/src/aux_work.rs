@@ -20,6 +20,10 @@ pub const ERTS_DELAYED_WAKEUP_REDUCTIONS: u64 = (CONTEXT_REDS_SYS / 2) as u64;
 pub struct ErtsAuxWorkData {
     /// Auxiliary work thread ID.
     pub sched_id: usize,
+    /// `awdp->esdp`, as far as code below the emulator crate reads it:
+    /// `&esdp->thr_progress_data` of the owning scheduler, `None` on an auxiliary thread
+    /// (`awdp->esdp == NULL`). Set by `init_aux_work_data` once the scheduler data is in place.
+    esdp_thr_progress_data: Cell<Option<&'static thr_progress::ErtsThrPrgrData>>,
     /// Sleep info of this auxiliary work thread.
     pub ssi: &'static ErtsSchedulerSleepInfo,
     /// `awdp->delayed_wakeup`.
@@ -91,6 +95,7 @@ impl ErtsAuxWorkData {
     ) -> Self {
         Self {
             sched_id,
+            esdp_thr_progress_data: Cell::new(None),
             ssi,
             delayed_wakeup: DelayedAuxWorkWakeup {
                 next: Cell::new(ERTS_DELAYED_WAKEUP_INFINITY),
@@ -115,6 +120,23 @@ impl ErtsAuxWorkData {
         }
     }
 
+    /// `awdp->esdp = esdp` of `init_aux_work_data`: `tpd` is `&esdp->thr_progress_data`.
+    // Port of erts/emulator/beam/erl_process.c:5935 (init_aux_work_data), OTP-29.1.1.
+    pub fn set_esdp(&self, tpd: &'static thr_progress::ErtsThrPrgrData) {
+        self.esdp_thr_progress_data.set(Some(tpd));
+    }
+
+    /// `erts_thr_prgr_data(awdp->esdp)`: the owning scheduler's embedded tpd, or the
+    /// auxiliary thread's from the key.
+    // Port of erts/emulator/beam/erl_thr_progress.h:171 (erts_thr_prgr_data), OTP-29.1.1.
+    #[inline]
+    pub fn erts_thr_prgr_data(&self) -> &'static thr_progress::ErtsThrPrgrData {
+        match self.esdp_thr_progress_data.get() {
+            Some(tpd) => tpd,
+            None => thr_progress::erts_thr_progress_data().expect("aux work on a managed thread"),
+        }
+    }
+
     /// The thread-progress and later operations owned by this auxiliary thread.
     pub fn later_cell(&self) -> &UnsafeCell<thr_progress::AuxWorkLater> {
         &self.later
@@ -134,6 +156,7 @@ impl ErtsAuxWorkData {
         // ERTS_SSI_FLG_WAITING set so scheduler_wait handles the later op before it resumes waiting.
         thr_progress::enqueue_later_op(
             thr_progress::raw::aux_work_later_mut(self.later_cell()),
+            self.erts_thr_prgr_data(),
             || {
                 ssi::set_aux_work_flags_wakeup_nob(
                     ssi,
@@ -147,19 +170,31 @@ impl ErtsAuxWorkData {
     }
 
     /// `haw_thr_prgr_wakeup(awdp, val)`.
-    // Port of erts/emulator/beam/erl_process.c (haw_thr_prgr_wakeup), OTP-29.1.1.
+    // Port of erts/emulator/beam/erl_process.c:1665 (haw_thr_prgr_wakeup), OTP-29.1.1.
     pub fn haw_thr_prgr_wakeup(&self, val: u64) {
-        thr_progress::erts_haw_thr_prgr_wakeup(
+        thr_progress::haw_thr_prgr_wakeup(
+            self.erts_thr_prgr_data(),
             thr_progress::raw::aux_work_later_mut(self.later_cell()),
             val,
         );
     }
 
+    /// `haw_thr_prgr_soft_wakeup(awdp, val)`.
+    // Port of erts/emulator/beam/erl_process.c:1677 (haw_thr_prgr_soft_wakeup), OTP-29.1.1.
+    pub fn haw_thr_prgr_soft_wakeup(&self, val: u64) {
+        thr_progress::haw_thr_prgr_soft_wakeup(
+            thr_progress::raw::aux_work_later_mut(self.later_cell()),
+            self.erts_thr_prgr_data(),
+            val,
+        );
+    }
+
     /// `haw_thr_prgr_later_cleanup_op_wakeup(awdp, val, size)`.
-    // Port of erts/emulator/beam/erl_process.c (haw_thr_prgr_later_cleanup_op_wakeup),
+    // Port of erts/emulator/beam/erl_process.c:1687 (haw_thr_prgr_later_cleanup_op_wakeup),
     // OTP-29.1.1.
     pub fn haw_thr_prgr_later_cleanup_op_wakeup(&self, val: u64, size: usize) {
-        thr_progress::erts_haw_thr_prgr_later_cleanup_op_wakeup(
+        thr_progress::haw_thr_prgr_later_cleanup_op_wakeup(
+            self.erts_thr_prgr_data(),
             thr_progress::raw::aux_work_later_mut(self.later_cell()),
             val,
             size,

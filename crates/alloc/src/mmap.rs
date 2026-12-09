@@ -1,105 +1,272 @@
-//! Port of erts/emulator/sys/common/erl_mmap.c, OTP-29.1.1.
+//! Port of erts/emulator/sys/common/erl_mmap.c and erl_mmap.h, OTP-29.1.1: `ErtsMemMapper`,
+//! `erts_mmap`, `erts_munmap`, `erts_mremap`, `erts_mmap_init`, `erts_mmap_info`,
+//! `erts_mmap_info_options`.
 
+pub use crate::raw::mmap::ErtsMemMapper;
 use crate::raw::mmap::{
-    Descriptor, FreeSegMap, Order, carrier_region, map_descriptor_page, map_virtual, set_physical,
+    Descriptor, ErtsMemMapperGuard, FreeSegMap, Order, os_mmap, os_mmap_aligned, os_mmap_virtual,
+    os_munmap, os_reserve_physical, os_unreserve_physical, sys_memcpy,
 };
-use crate::raw::{ERTS_MMAP_SUPERALIGNED_SIZE as ALIGN, MapError, RawRegion, page_size};
+use crate::raw::{ERTS_MMAP_SUPERALIGNED_SIZE, page_size};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
 
-/// The immutable options reported by `erts_mmap_info_options`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MmapOptions {
-    /// Usable supercarrier reservation size in bytes.
-    pub scs: usize,
-    /// Options that only exist when the mapper has a supercarrier.
-    pub supercarrier: Option<SupercarrierOptions>,
-}
+/// `ERTS_MMAPFLG_OS_ONLY`.
+pub const ERTS_MMAPFLG_OS_ONLY: u32 = 1 << 0;
+/// `ERTS_MMAPFLG_SUPERCARRIER_ONLY`.
+pub const ERTS_MMAPFLG_SUPERCARRIER_ONLY: u32 = 1 << 1;
+/// `ERTS_MMAPFLG_SUPERALIGNED`.
+pub const ERTS_MMAPFLG_SUPERALIGNED: u32 = 1 << 2;
 
-/// The options particular to a mapper with a supercarrier.
+/// `ERTS_LITERAL_VIRTUAL_AREA_SIZE`.
+const ERTS_LITERAL_VIRTUAL_AREA_SIZE: usize = 1024 * 1024 * 1024;
+
+/// `ErtsMMapInit` without `virtual_range` and `predefined_area`, which no OTP 29.1.1 caller
+/// sets (both stay `{NULL, NULL}` in `ERTS_MMAP_INIT_*_INITER`).
+// Port of erts/emulator/sys/common/erl_mmap.h (ErtsMMapInit), OTP-29.1.1.
 #[derive(Clone, Copy, Debug)]
-pub struct SupercarrierOptions {
-    /// Disable allocation outside the supercarrier.
-    pub sco: bool,
-    /// Physically reserve the entire mapping from initialization.
-    pub scrpm: bool,
-    /// Number of free segment descriptors reserved at initialization.
-    pub scrfsd: usize,
-}
-
-/// Snapshot taken under the mapper mutex by `erts_mmap_info`.
-#[derive(Clone, Copy, Debug)]
-pub struct MmapInfo {
-    /// Immutable mapper options.
-    pub options: MmapOptions,
-    /// Supercarrier size and free-segment descriptor counters, in OTP field order.
-    pub supercarrier: Option<SupercarrierInfo>,
-    /// Bytes in OS mappings, when allowed.
-    pub os_used: Option<usize>,
-}
-
-/// Size and descriptor counts for the supercarrier, in OTP field order.
-#[derive(Clone, Copy, Debug)]
-pub struct SupercarrierInfo {
-    /// Total reservation, each area's span, and the total and per-area usage.
-    pub sizes: [usize; 6],
-    /// Current, peak, allocated and reserved descriptors, then each area's free segments.
-    pub free_segs: [usize; 6],
-}
-
-/// `ErtsMMapInit`: the start options of one mapper.
-// Port of erts/emulator/sys/common/erl_mmap.h (ErtsMMapInit, ERTS_MMAP_INIT_DEFAULT_INITER,
-// ERTS_MMAP_INIT_LITERAL_INITER), OTP-29.1.1.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MmapInit {
+pub(crate) struct ErtsMMapInit {
+    /// super carrier size
     pub(crate) scs: usize,
+    /// super carrier only?
     pub(crate) sco: bool,
-    pub(crate) scrpm: bool,
+    /// super carrier reserved free segment descriptors
     pub(crate) scrfsd: usize,
+    /// super carrier reserve physical memory
+    pub(crate) scrpm: bool,
+    /// try to use large pages?
     pub(crate) lp: bool,
 }
 
-pub(crate) const DEFAULT_INIT: MmapInit = MmapInit {
+/// `ERTS_MMAP_INIT_DEFAULT_INITER`.
+pub(crate) const ERTS_MMAP_INIT_DEFAULT_INITER: ErtsMMapInit = ErtsMMapInit {
     scs: 0,
     sco: true,
-    scrpm: true,
     scrfsd: 1 << 16,
+    scrpm: true,
     lp: false,
 };
-pub(crate) const LITERAL_INIT: MmapInit = MmapInit {
-    scs: 1024 * 1024 * 1024,
+/// `ERTS_MMAP_INIT_LITERAL_INITER`.
+pub(crate) const ERTS_MMAP_INIT_LITERAL_INITER: ErtsMMapInit = ErtsMMapInit {
+    scs: ERTS_LITERAL_VIRTUAL_AREA_SIZE,
     sco: true,
-    scrpm: false,
     scrfsd: 1 << 10,
+    scrpm: false,
     lp: false,
 };
 
-/// The state of one of OTP's `ErtsMemMapper` instances.
-pub struct MemMapper {
-    supercarrier: OnceLock<Supercarrier>,
-    os_used: AtomicUsize,
+/// The `ErtsMemMapper` fields `erts_mmap_init` sets and the rest of erl_mmap.c reads without
+/// `mm->mtx`.
+pub(crate) struct ErtsMemMapperFixed {
+    /// `mm->reserve_physical`.
+    pub(crate) reserve_physical: fn(usize, usize) -> bool,
+    /// `mm->unreserve_physical`.
+    pub(crate) unreserve_physical: fn(usize, usize),
+    /// `mm->supercarrier`.
+    pub(crate) supercarrier: bool,
+    /// `mm->no_os_mmap`.
+    pub(crate) no_os_mmap: bool,
+    /// `mm->sa.bot`: start of the supercarrier's segment space.
+    pub(crate) sa_bot: usize,
+    /// `mm->sua.top`: end of the supercarrier.
+    pub(crate) sua_top: usize,
+    /// `mm->desc.reserved`.
+    pub(crate) desc_reserved: usize,
+    /// `mm->size.supercarrier.total`.
+    pub(crate) size_supercarrier_total: usize,
 }
 
-static DEFAULT_MAPPER: MemMapper = MemMapper::new();
-static LITERAL_MAPPER: MemMapper = MemMapper::new();
-// Port of erts/emulator/sys/common/erl_mmap.c:408 (`erts_literals_start`, `erts_literals_size`),
-// OTP-29.1.1.
+impl ErtsMemMapperFixed {
+    pub(crate) const ZERO: Self = Self {
+        reserve_physical: reserve_noop,
+        unreserve_physical: unreserve_noop,
+        supercarrier: false,
+        no_os_mmap: false,
+        sa_bot: 0,
+        sua_top: 0,
+        desc_reserved: 0,
+        size_supercarrier_total: 0,
+    };
+}
+
+/// `mm->desc` without `reserved`.
+pub(crate) struct ErtsMmapDesc {
+    free_list: usize,
+    unused_start: usize,
+    unused_end: usize,
+    new_area_hint: usize,
+}
+
+/// `mm->no`.
+pub(crate) struct ErtsMmapNo {
+    free_seg_descs: usize,
+    free_segs_curr: usize,
+    free_segs_max: usize,
+}
+
+/// `mm->size.supercarrier.used`.
+pub(crate) struct ErtsMmapScUsed {
+    total: usize,
+    sa: usize,
+    sua: usize,
+}
+
+/// The `ErtsMemMapper` fields under `mm->mtx`.
+pub(crate) struct ErtsMemMapperLocked {
+    /// `mm->sua.bot`.
+    sua_bot: usize,
+    /// `mm->sua.map`.
+    sua_map: FreeSegMap,
+    /// `mm->sa.top`.
+    sa_top: usize,
+    /// `mm->sa.map`.
+    sa_map: FreeSegMap,
+    desc: ErtsMmapDesc,
+    no: ErtsMmapNo,
+    /// `mm->size.supercarrier.used`.
+    used: ErtsMmapScUsed,
+}
+
+impl ErtsMemMapperLocked {
+    pub(crate) const ZERO: Self = Self {
+        sua_bot: 0,
+        sua_map: FreeSegMap::new(Order::SizeReverseAddress),
+        sa_top: 0,
+        sa_map: FreeSegMap::new(Order::SuperalignedSizeAddress),
+        desc: ErtsMmapDesc {
+            free_list: 0,
+            unused_start: 0,
+            unused_end: 0,
+            new_area_hint: 0,
+        },
+        no: ErtsMmapNo {
+            free_seg_descs: 0,
+            free_segs_curr: 0,
+            free_segs_max: 0,
+        },
+        used: ErtsMmapScUsed {
+            total: 0,
+            sa: 0,
+            sua: 0,
+        },
+    };
+
+    fn map(&mut self, sa: bool) -> &mut FreeSegMap {
+        if sa {
+            &mut self.sa_map
+        } else {
+            &mut self.sua_map
+        }
+    }
+
+    // ERTS_MMAP_SIZE_SC_SA_INC / ERTS_MMAP_SIZE_SC_SUA_INC
+    fn size_sc_inc(&mut self, sa: bool, sz: usize) {
+        self.used.total += sz;
+        if sa {
+            self.used.sa += sz;
+        } else {
+            self.used.sua += sz;
+        }
+    }
+
+    // ERTS_MMAP_SIZE_SC_SA_DEC / ERTS_MMAP_SIZE_SC_SUA_DEC
+    fn size_sc_dec(&mut self, sa: bool, sz: usize) {
+        debug_assert!(self.used.total >= sz);
+        self.used.total -= sz;
+        if sa {
+            debug_assert!(self.used.sa >= sz);
+            self.used.sa -= sz;
+        } else {
+            debug_assert!(self.used.sua >= sz);
+            self.used.sua -= sz;
+        }
+    }
+
+    // Port of erl_mmap.c (add_free_desc_area), OTP-29.1.1.
+    fn add_free_desc_area(&mut self, start: usize, end: usize) {
+        if Descriptor::SIZE <= end - start {
+            let mut no = 1;
+            let mut prev_desc = Descriptor::at(start);
+            prev_desc.set_start(self.desc.free_list);
+            let mut desc = start + Descriptor::SIZE;
+            let mut desc_end = start + 2 * Descriptor::SIZE;
+            while desc_end <= end {
+                Descriptor::at(desc).set_start(prev_desc.address());
+                prev_desc = Descriptor::at(desc);
+                desc = desc_end;
+                desc_end += Descriptor::SIZE;
+                no += 1;
+            }
+            self.desc.free_list = prev_desc.address();
+            self.no.free_seg_descs += no;
+        }
+    }
+
+    // Port of erl_mmap.c (add_unused_free_desc_area), OTP-29.1.1.
+    fn add_unused_free_desc_area(&mut self) -> Option<Descriptor> {
+        if self.desc.unused_start == 0 {
+            return None;
+        }
+        let page = page_size();
+        let ptr = self.desc.unused_start + page;
+        self.add_free_desc_area(self.desc.unused_start, ptr);
+        if self.desc.unused_end - ptr >= page {
+            self.desc.unused_start = ptr;
+        } else {
+            self.desc.unused_end = 0;
+            self.desc.unused_start = 0;
+        }
+        Some(Descriptor::at(self.desc.free_list))
+    }
+
+    // Port of erl_mmap.c (alloc_desc), OTP-29.1.1.
+    fn alloc_desc(&mut self) -> Option<Descriptor> {
+        let res = if self.desc.free_list != 0 {
+            Descriptor::at(self.desc.free_list)
+        } else {
+            self.add_unused_free_desc_area()?
+        };
+        self.desc.free_list = res.start();
+        debug_assert!(self.no.free_segs_curr < self.no.free_seg_descs);
+        self.no.free_segs_curr += 1;
+        if self.no.free_segs_max < self.no.free_segs_curr {
+            self.no.free_segs_max = self.no.free_segs_curr;
+        }
+        Some(res)
+    }
+
+    // Port of erl_mmap.c (free_desc), OTP-29.1.1.
+    fn free_desc(&mut self, desc: Descriptor) {
+        desc.set_start(self.desc.free_list);
+        self.desc.free_list = desc.address();
+        debug_assert!(self.no.free_segs_curr > 0);
+        self.no.free_segs_curr -= 1;
+    }
+
+    /// `delete_free_seg(map, desc); free_desc(mm, desc);`
+    fn delete_and_free(&mut self, sa: bool, desc: Descriptor) {
+        self.map(sa).delete(desc);
+        self.free_desc(desc);
+    }
+}
+
+// Port of erl_mmap.c (reserve_noop), OTP-29.1.1.
+fn reserve_noop(_ptr: usize, _size: usize) -> bool {
+    true
+}
+
+// Port of erl_mmap.c (unreserve_noop), OTP-29.1.1.
+fn unreserve_noop(_ptr: usize, _size: usize) {}
+
+/// `erts_dflt_mmapper`.
+pub static ERTS_DFLT_MMAPPER: ErtsMemMapper = ErtsMemMapper::new();
+/// `erts_literal_mmapper`.
+pub static ERTS_LITERAL_MMAPPER: ErtsMemMapper = ErtsMemMapper::new();
+// `erts_literals_start`, `erts_literals_size`.
 static ERTS_LITERALS_START: AtomicUsize = AtomicUsize::new(0);
 static ERTS_LITERALS_SIZE: AtomicUsize = AtomicUsize::new(0);
 
-/// `erts_dflt_mmapper`, shared by the mseg allocator instances.
-pub fn default_mapper() -> &'static MemMapper {
-    &DEFAULT_MAPPER
-}
-
-/// `erts_literal_mmapper`, used only by `literal_alloc`.
-pub fn literal_mapper() -> &'static MemMapper {
-    &LITERAL_MAPPER
-}
-
-/// `(erts_literals_start, erts_literals_size)` for `erts_is_in_literal_range` without touching
-/// the mapper's `OnceLock`.
-// Port of erts/emulator/beam/erl_alloc.h:346-348 (`erts_is_in_literal_range`), OTP-29.1.1.
+/// `(erts_literals_start, erts_literals_size)` for `erts_is_in_literal_range`.
+// Port of erts/emulator/beam/erl_alloc.h (erts_is_in_literal_range), OTP-29.1.1.
 #[inline(always)]
 pub fn literals_range() -> (usize, usize) {
     (
@@ -108,24 +275,588 @@ pub fn literals_range() -> (usize, usize) {
     )
 }
 
-// Port of erts/emulator/sys/common/erl_mseg.c (erts_mseg_init: erts_mmap_init of
-// erts_dflt_mmapper and erts_literal_mmapper), OTP-29.1.1.
-pub(crate) fn erts_mmap_init(default: MmapInit, literal: MmapInit) {
-    for (mapper, init) in [(default_mapper(), default), (literal_mapper(), literal)] {
-        if init.scs != 0 {
-            let supercarrier = Supercarrier::init(init).expect("failed to create supercarrier");
-            let (start, size) = (supercarrier.start, supercarrier.end - supercarrier.start);
-            assert!(mapper.supercarrier.set(supercarrier).is_ok());
-            if std::ptr::eq(mapper, literal_mapper()) {
-                ERTS_LITERALS_START.store(start, Relaxed);
-                ERTS_LITERALS_SIZE.store(size, Relaxed);
+/// `ERTS_PAGEALIGNED_CEILING`.
+#[inline]
+fn pagealigned_ceiling(x: usize) -> usize {
+    let mask = page_size() - 1;
+    x.wrapping_add(mask) & !mask
+}
+
+/// `ERTS_SUPERALIGNED_CEILING`.
+#[inline]
+fn superaligned_ceiling(x: usize) -> usize {
+    const MASK: usize = ERTS_MMAP_SUPERALIGNED_SIZE - 1;
+    x.wrapping_add(MASK) & !MASK
+}
+
+/// `ERTS_MMAP_IN_SUPERCARRIER(PTR)`.
+#[inline]
+fn in_supercarrier(mm: &ErtsMemMapper, ptr: usize) -> bool {
+    let fixed = mm.fixed();
+    ptr.wrapping_sub(fixed.sa_bot) < fixed.sua_top.wrapping_sub(fixed.sa_bot)
+}
+
+/// `ERTS_MMAP_IN_SUPERALIGNED_AREA(PTR)`, with `mm->mtx` held.
+#[inline]
+fn in_superaligned_area(mm: &ErtsMemMapper, l: &ErtsMemMapperLocked, ptr: usize) -> bool {
+    let sa_bot = mm.fixed().sa_bot;
+    ptr.wrapping_sub(sa_bot) < l.sa_top.wrapping_sub(sa_bot)
+}
+
+// Port of erl_mmap.c (alloc_desc_insert_free_seg), OTP-29.1.1.
+fn alloc_desc_insert_free_seg(
+    mm: &ErtsMemMapper,
+    l: &mut ErtsMemMapperLocked,
+    sa: bool,
+    start: usize,
+    end: usize,
+) -> usize {
+    if let Some(desc) = l.alloc_desc() {
+        l.map(sa).insert(desc, start, end);
+        return 0;
+    }
+    let fixed = mm.fixed();
+    let page = page_size();
+
+    // Ahh; ran out of free segment descriptors. First try to map a new page...
+    if !fixed.no_os_mmap {
+        let ptr = os_mmap(l.desc.new_area_hint, page);
+        if ptr != 0 {
+            l.desc.new_area_hint = ptr + page;
+            mm.os_used.fetch_add(page, Relaxed);
+            l.add_free_desc_area(ptr, ptr + page);
+            let desc = l.alloc_desc().expect("free segment descriptor");
+            l.map(sa).insert(desc, start, end);
+            return 0;
+        }
+    }
+
+    // ...then try to find a good place in the supercarrier...
+    let mut da_sa = false;
+    let mut desc = l.sua_map.lookup(page);
+    if let Some(d) = desc {
+        if (fixed.reserve_physical)(d.start(), page) {
+            l.size_sc_inc(false, page);
+        } else {
+            desc = None;
+        }
+    } else {
+        da_sa = true;
+        desc = l.sa_map.lookup(page);
+        if let Some(d) = desc {
+            if (fixed.reserve_physical)(d.start(), page) {
+                l.size_sc_inc(true, page);
+            } else {
+                desc = None;
             }
         }
     }
+    if let Some(d) = desc {
+        let da_end = d.start() + page;
+        l.add_free_desc_area(d.start(), da_end);
+        if da_end != d.end() {
+            l.map(da_sa).resize(d, da_end, d.end());
+        } else {
+            l.delete_and_free(da_sa, d);
+        }
+        let desc = l.alloc_desc().expect("free segment descriptor");
+        l.map(sa).insert(desc, start, end);
+        return 0;
+    }
+
+    // ... and then as last resort use the first page of the free segment we are trying to
+    // insert for free descriptors.
+    let ptr = start + page;
+    debug_assert!(ptr <= end);
+    l.add_free_desc_area(start, ptr);
+    if ptr != end {
+        let desc = l.alloc_desc().expect("free segment descriptor");
+        l.map(sa).insert(desc, ptr, end);
+    }
+    page
+}
+
+/// `erts_mmap(mm, flags, sizep)`: a mapping of at least `*sizep` bytes; `*sizep` becomes its
+/// size. 0 (and `*sizep == 0`) on failure.
+// Port of erts/emulator/sys/common/erl_mmap.c (erts_mmap), OTP-29.1.1.
+pub fn erts_mmap(mm: &'static ErtsMemMapper, flags: u32, sizep: &mut usize) -> usize {
+    let fixed = mm.fixed();
+    let mut asize = pagealigned_ceiling(*sizep);
+
+    // Map in premapped supercarrier
+    if fixed.supercarrier && flags & ERTS_MMAPFLG_OS_ONLY == 0 {
+        let superaligned = flags & ERTS_MMAPFLG_SUPERALIGNED != 0;
+        let mut l = mm.lock();
+        match supercarrier_mmap(mm, &mut l, superaligned, &mut asize) {
+            ScMmap::Success(seg) => {
+                drop(l);
+                *sizep = asize;
+                return seg;
+            }
+            ScMmap::ReserveFailure => {
+                drop(l);
+                *sizep = 0;
+                return 0;
+            }
+            ScMmap::NoSpace => drop(l),
+        }
+    }
+
+    // Map using OS primitives
+    if flags & ERTS_MMAPFLG_SUPERCARRIER_ONLY == 0 && !fixed.no_os_mmap {
+        let seg = if flags & ERTS_MMAPFLG_SUPERALIGNED == 0 {
+            os_mmap(0, asize)
+        } else {
+            asize = superaligned_ceiling(*sizep);
+            os_mmap_aligned(asize, ERTS_MMAP_SUPERALIGNED_SIZE)
+        };
+        if seg != 0 {
+            mm.os_used.fetch_add(asize, Relaxed);
+            *sizep = asize;
+            return seg;
+        }
+    }
+    *sizep = 0;
+    0
+}
+
+enum ScMmap {
+    Success(usize),
+    ReserveFailure,
+    NoSpace,
+}
+
+/// The supercarrier half of `erts_mmap`, under `mm->mtx`: `supercarrier_success`,
+/// `supercarrier_reserve_failure`, or falling through to the OS.
+fn supercarrier_mmap(
+    mm: &ErtsMemMapper,
+    l: &mut ErtsMemMapperGuard,
+    superaligned: bool,
+    asizep: &mut usize,
+) -> ScMmap {
+    let fixed = mm.fixed();
+    let mut asize = *asizep;
+    if !superaligned {
+        if let Some(desc) = l.sua_map.lookup(asize) {
+            let seg = desc.start();
+            let end = seg + asize;
+            if !(fixed.reserve_physical)(seg, asize) {
+                return ScMmap::ReserveFailure;
+            }
+            if desc.end() == end {
+                l.delete_and_free(false, desc);
+            } else {
+                debug_assert!(end < desc.end());
+                let desc_end = desc.end();
+                l.sua_map.resize(desc, end, desc_end);
+            }
+            l.size_sc_inc(false, asize);
+            return ScMmap::Success(seg);
+        }
+
+        if asize <= l.sua_bot - l.sa_top {
+            if !(fixed.reserve_physical)(l.sua_bot - asize, asize) {
+                return ScMmap::ReserveFailure;
+            }
+            l.sua_bot -= asize;
+            let seg = l.sua_bot;
+            l.size_sc_inc(false, asize);
+            return ScMmap::Success(seg);
+        }
+    }
+
+    asize = superaligned_ceiling(asize);
+    *asizep = asize;
+
+    if let Some(desc) = l.sa_map.lookup(asize) {
+        let mut start = desc.start();
+        let seg = superaligned_ceiling(start);
+        let end = seg + asize;
+        if !(fixed.reserve_physical)(start, end - start) {
+            return ScMmap::ReserveFailure;
+        }
+        l.size_sc_inc(true, asize);
+        if desc.end() == end {
+            if start != seg {
+                l.sa_map.resize(desc, start, seg);
+            } else {
+                l.delete_and_free(true, desc);
+            }
+        } else {
+            debug_assert!(end < desc.end());
+            let desc_end = desc.end();
+            l.sa_map.resize(desc, end, desc_end);
+            if start != seg {
+                start += alloc_desc_insert_free_seg(mm, l, false, start, seg);
+                if start != seg {
+                    (fixed.unreserve_physical)(start, seg - start);
+                }
+            }
+        }
+        return ScMmap::Success(seg);
+    }
+
+    if superaligned {
+        let mut start = l.sa_top;
+        let seg = superaligned_ceiling(start);
+
+        if asize + (seg - start) <= l.sua_bot - start {
+            let end = seg + asize;
+            if !(fixed.reserve_physical)(start, end - start) {
+                return ScMmap::ReserveFailure;
+            }
+            l.sa_top = end;
+            l.size_sc_inc(true, asize);
+            if start != seg {
+                start += alloc_desc_insert_free_seg(mm, l, false, start, seg);
+                if start != seg {
+                    (fixed.unreserve_physical)(start, seg - start);
+                }
+            }
+            return ScMmap::Success(seg);
+        }
+
+        if let Some(desc) = l.sua_map.lookup(asize + ERTS_MMAP_SUPERALIGNED_SIZE) {
+            let org_start = desc.start();
+            let org_end = desc.end();
+            let mut desc = Some(desc);
+            let seg = superaligned_ceiling(org_start);
+            let mut end = seg + asize;
+            if !(fixed.reserve_physical)(seg, org_end - seg) {
+                return ScMmap::ReserveFailure;
+            }
+            l.size_sc_inc(false, asize);
+            if org_start != seg {
+                debug_assert!(org_start < seg);
+                l.sua_map.resize(desc.take().expect("desc"), org_start, seg);
+            }
+            if end != org_end {
+                debug_assert!(end < org_end);
+                let ad_sz = match desc {
+                    Some(desc) => {
+                        l.sua_map.resize(desc, end, org_end);
+                        0
+                    }
+                    None => alloc_desc_insert_free_seg(mm, l, false, end, org_end),
+                };
+                end += ad_sz;
+                if end != org_end {
+                    (fixed.unreserve_physical)(end, org_end - end);
+                }
+            }
+            return ScMmap::Success(seg);
+        }
+    }
+    ScMmap::NoSpace
+}
+
+/// `erts_munmap(mm, flags, ptr, size)`: release a mapping `erts_mmap`/`erts_mremap` returned.
+// Port of erts/emulator/sys/common/erl_mmap.c (erts_munmap), OTP-29.1.1.
+pub fn erts_munmap(mm: &'static ErtsMemMapper, _flags: u32, ptr: usize, size: usize) {
+    if !in_supercarrier(mm, ptr) {
+        debug_assert!(!mm.fixed().no_os_mmap);
+        debug_assert!(mm.os_used.load(Relaxed) >= size);
+        mm.os_used.fetch_sub(size, Relaxed);
+        os_munmap(ptr, size);
+        return;
+    }
+    let fixed = mm.fixed();
+    let mut start = ptr;
+    let mut end = start + size;
+    let mut ad_sz = 0;
+
+    let mut l = mm.lock();
+    let sa = in_superaligned_area(mm, &l, ptr);
+    let (prev, next) = l.map(sa).adjacent(start, end);
+    l.size_sc_dec(sa, size);
+    let at_edge = if sa {
+        if end == l.sa_top {
+            debug_assert!(next.is_none());
+            if let Some(prev) = prev {
+                start = prev.start();
+                l.delete_and_free(true, prev);
+            }
+            l.sa_top = start;
+            true
+        } else {
+            false
+        }
+    } else if start == l.sua_bot {
+        debug_assert!(prev.is_none());
+        if let Some(next) = next {
+            end = next.end();
+            l.delete_and_free(false, next);
+        }
+        l.sua_bot = end;
+        true
+    } else {
+        false
+    };
+
+    if !at_edge {
+        let mut desc = None;
+        if let Some(next) = next {
+            debug_assert!(end < next.end());
+            end = next.end();
+            if let Some(prev) = prev {
+                l.delete_and_free(sa, next);
+                start = prev.start();
+                desc = Some(prev);
+            } else {
+                desc = Some(next);
+            }
+        } else if let Some(prev) = prev {
+            debug_assert!(prev.start() < start);
+            start = prev.start();
+            desc = Some(prev);
+        }
+        match desc {
+            Some(desc) => l.map(sa).resize(desc, start, end),
+            None => ad_sz = alloc_desc_insert_free_seg(mm, &mut l, sa, start, end),
+        }
+    }
+
+    // supercarrier_success:
+    debug_assert!(size >= ad_sz);
+    let unres_sz = size - ad_sz;
+    if unres_sz != 0 {
+        (fixed.unreserve_physical)(ptr + ad_sz, unres_sz);
+    }
+    drop(l);
+}
+
+// Port of erl_mmap.c (remap_move), OTP-29.1.1.
+fn remap_move(
+    mm: &'static ErtsMemMapper,
+    flags: u32,
+    ptr: usize,
+    old_size: usize,
+    sizep: &mut usize,
+) -> usize {
+    let mut size = *sizep;
+    let new_ptr = erts_mmap(mm, flags, &mut size);
+    if new_ptr == 0 {
+        return 0;
+    }
+    *sizep = size;
+    sys_memcpy(new_ptr, ptr, old_size.min(size));
+    erts_munmap(mm, flags, ptr, old_size);
+    new_ptr
+}
+
+/// `erts_mremap(mm, flags, ptr, old_size, sizep)`: resize in place or move; `*sizep` becomes
+/// the new size. 0 on failure, the old mapping kept.
+// Port of erts/emulator/sys/common/erl_mmap.c (erts_mremap), OTP-29.1.1.
+pub fn erts_mremap(
+    mm: &'static ErtsMemMapper,
+    flags: u32,
+    ptr: usize,
+    old_size: usize,
+    sizep: &mut usize,
+) -> usize {
+    let fixed = mm.fixed();
+    let superaligned = flags & ERTS_MMAPFLG_SUPERALIGNED != 0;
+
+    if !in_supercarrier(mm, ptr) {
+        debug_assert!(!fixed.no_os_mmap);
+
+        if flags & ERTS_MMAPFLG_OS_ONLY == 0 && fixed.supercarrier {
+            let new_ptr = remap_move(
+                mm,
+                ERTS_MMAPFLG_SUPERCARRIER_ONLY | flags,
+                ptr,
+                old_size,
+                sizep,
+            );
+            if new_ptr != 0 {
+                return new_ptr;
+            }
+        }
+
+        if flags & ERTS_MMAPFLG_SUPERCARRIER_ONLY != 0 {
+            return 0;
+        }
+
+        let asize = if superaligned {
+            let asize = superaligned_ceiling(*sizep);
+            if asize == old_size && ptr.is_multiple_of(ERTS_MMAP_SUPERALIGNED_SIZE) {
+                *sizep = asize;
+                return ptr;
+            }
+            asize
+        } else {
+            let asize = pagealigned_ceiling(*sizep);
+            if asize == old_size {
+                *sizep = asize;
+                return ptr;
+            }
+            asize
+        };
+
+        // ERTS_HAVE_GENUINE_OS_MMAP
+        if asize < old_size && (!superaligned || ptr.is_multiple_of(ERTS_MMAP_SUPERALIGNED_SIZE)) {
+            let new_ptr = ptr + asize;
+            let um_sz = ptr + old_size - new_ptr;
+            mm.os_used.fetch_sub(um_sz, Relaxed);
+            os_munmap(new_ptr, um_sz);
+            *sizep = asize;
+            return ptr;
+        }
+
+        // ERTS_HAVE_OS_MREMAP
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if superaligned {
+                return remap_move(mm, flags, ptr, old_size, sizep);
+            }
+            let new_ptr = crate::raw::mmap::os_mremap(ptr, old_size, asize);
+            if new_ptr == 0 {
+                return 0;
+            }
+            if asize > old_size {
+                mm.os_used.fetch_add(asize - old_size, Relaxed);
+            } else {
+                mm.os_used.fetch_sub(old_size - asize, Relaxed);
+            }
+            *sizep = asize;
+            return new_ptr;
+        }
+    } else {
+        // In super carrier
+        if flags & ERTS_MMAPFLG_OS_ONLY != 0 {
+            return remap_move(mm, flags, ptr, old_size, sizep);
+        }
+
+        let asize = if superaligned {
+            superaligned_ceiling(*sizep)
+        } else {
+            pagealigned_ceiling(*sizep)
+        };
+
+        let mut l = mm.lock();
+
+        let in_sa = in_superaligned_area(mm, &l, ptr);
+        if if in_sa {
+            !superaligned && l.sua_map.lookup(asize).is_some()
+        } else {
+            superaligned && l.sa_map.lookup(asize).is_some()
+        } {
+            drop(l);
+            // Segment currently in wrong area (due to a previous memory shortage), move it to
+            // the right area. (remap_move() will succeed)
+            return remap_move(
+                mm,
+                ERTS_MMAPFLG_SUPERCARRIER_ONLY | flags,
+                ptr,
+                old_size,
+                sizep,
+            );
+        }
+
+        match supercarrier_mremap(mm, &mut l, in_sa, ptr, old_size, asize) {
+            ScMremap::Success => {
+                drop(l);
+                *sizep = asize;
+                return ptr;
+            }
+            ScMremap::ReserveFailure => {
+                drop(l);
+                *sizep = old_size;
+                return 0;
+            }
+            // Failed to resize...
+            ScMremap::Failed => drop(l),
+        }
+    }
+
+    remap_move(mm, flags, ptr, old_size, sizep)
+}
+
+enum ScMremap {
+    Success,
+    ReserveFailure,
+    Failed,
+}
+
+/// The in-place supercarrier half of `erts_mremap`, under `mm->mtx`:
+/// `supercarrier_resize_success`, `supercarrier_reserve_failure`, or "Failed to resize".
+fn supercarrier_mremap(
+    mm: &ErtsMemMapper,
+    l: &mut ErtsMemMapperGuard,
+    in_sa: bool,
+    ptr: usize,
+    old_size: usize,
+    asize: usize,
+) -> ScMremap {
+    let fixed = mm.fixed();
+    if asize == old_size {
+        return ScMremap::Success;
+    }
+    let start = ptr;
+    let end = start + old_size;
+    let new_end = start + asize;
+
+    if asize < old_size {
+        if in_sa && end == l.sa_top {
+            l.sa_top = new_end;
+            (fixed.unreserve_physical)(ptr + asize, old_size - asize);
+            return ScMremap::Success;
+        }
+        l.size_sc_dec(in_sa, old_size - asize);
+        let (_prev, next) = l.map(in_sa).adjacent(start, end);
+        let ad_sz = match next {
+            Some(next) => {
+                let next_end = next.end();
+                l.map(in_sa).resize(next, new_end, next_end);
+                0
+            }
+            None => alloc_desc_insert_free_seg(mm, l, in_sa, new_end, end),
+        };
+        debug_assert!(old_size - asize >= ad_sz);
+        let unres_sz = old_size - asize - ad_sz;
+        if unres_sz != 0 {
+            (fixed.unreserve_physical)(ptr + asize + ad_sz, unres_sz);
+        }
+        return ScMremap::Success;
+    }
+
+    if in_sa && end == l.sa_top {
+        if new_end <= l.sua_bot {
+            if !(fixed.reserve_physical)(ptr + old_size, asize - old_size) {
+                return ScMremap::ReserveFailure;
+            }
+            l.sa_top = new_end;
+            l.size_sc_inc(true, asize - old_size);
+            return ScMremap::Success;
+        }
+    } else {
+        let (_prev, next) = l.map(in_sa).adjacent(start, end);
+        if let Some(next) = next
+            && new_end <= next.end()
+        {
+            if !(fixed.reserve_physical)(ptr + old_size, asize - old_size) {
+                return ScMremap::ReserveFailure;
+            }
+            if new_end < next.end() {
+                let next_end = next.end();
+                l.map(in_sa).resize(next, new_end, next_end);
+            } else {
+                l.delete_and_free(in_sa, next);
+            }
+            l.size_sc_inc(in_sa, asize - old_size);
+            return ScMremap::Success;
+        }
+    }
+    ScMremap::Failed
+}
+
+/// `erts_mmap_in_supercarrier`.
+pub fn erts_mmap_in_supercarrier(mm: &'static ErtsMemMapper, ptr: usize) -> bool {
+    in_supercarrier(mm, ptr)
 }
 
 // Port of get_large_page_size, erts/emulator/sys/unix/sys.c, OTP-29.1.1.
-fn large_page_size() -> usize {
+fn sys_large_page_size() -> usize {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
@@ -139,612 +870,172 @@ fn large_page_size() -> usize {
     }
 }
 
-// Port of ErtsMemMapper, erl_mmap.c. Only the bounds that move and the descriptor structures
-// are inside the lock. The reservation bounds and initialization options are immutable.
-struct Supercarrier {
-    reservation: RawRegion,
-    options: SupercarrierOptions,
-    start: usize,
-    end: usize,
-    total: usize,
-    state: Mutex<SupercarrierState>,
+/// `erts_exit(1, ...)` of `erts_mmap_init`.
+fn mmap_init_exit(msg: &str) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(1)
 }
 
-struct Area {
-    top: usize,
-    bot: usize,
-    map: FreeSegMap,
-    used: usize,
-}
+/// `erts_mmap_init(mm, init)`.
+// Port of erts/emulator/sys/common/erl_mmap.c (erts_mmap_init), OTP-29.1.1.
+pub(crate) fn erts_mmap_init(mm: &'static ErtsMemMapper, init: &ErtsMMapInit) {
+    let page = page_size();
+    let mut fixed = ErtsMemMapperFixed::ZERO;
+    let mut l = ErtsMemMapperLocked::ZERO;
+    let mut start = 0;
+    let mut end = 0;
+    let mut virtual_map = false;
 
-struct Descriptors {
-    free_list: usize,
-    unused_start: usize,
-    unused_end: usize,
-    new_area_hint: usize,
-    allocated: usize,
-    current: usize,
-    max: usize,
-}
-
-struct SupercarrierState {
-    sa: Area,
-    sua: Area,
-    desc: Descriptors,
-    used: usize,
-}
-
-impl Descriptors {
-    // Port of add_free_desc_area, erl_mmap.c.
-    fn add_area(&mut self, start: usize, end: usize) {
-        let count = (end - start) / Descriptor::SIZE;
-        for index in 0..count {
-            let desc = Descriptor::at(start + index * Descriptor::SIZE);
-            desc.set_start(self.free_list);
-            self.free_list = desc.address();
-        }
-        self.allocated += count;
-    }
-
-    // Port of alloc_desc and add_unused_free_desc_area, erl_mmap.c.
-    fn alloc(&mut self) -> Option<Descriptor> {
-        if self.free_list == 0 && self.unused_start < self.unused_end {
-            let end = self.unused_start + page_size();
-            self.add_area(self.unused_start, end);
-            self.unused_start = end;
-        }
-        if self.free_list == 0 {
-            return None;
-        }
-        let desc = Descriptor::at(self.free_list);
-        self.free_list = desc.start();
-        self.current += 1;
-        self.max = self.max.max(self.current);
-        Some(desc)
-    }
-
-    // Port of free_desc, erl_mmap.c.
-    fn free(&mut self, desc: Descriptor) {
-        desc.set_start(self.free_list);
-        self.free_list = desc.address();
-        self.current -= 1;
-    }
-}
-
-impl Supercarrier {
-    // Port of erts_mmap_init, erl_mmap.c, OTP-29.1.1.
-    fn init(init: MmapInit) -> Result<Self, MapError> {
-        let size = align_up(init.scs, page_size())?;
-        let region = if init.scrpm {
-            let align = ALIGN.max(page_size());
-            RawRegion::map_aligned(
-                size,
-                if init.lp {
-                    align.max(large_page_size())
-                } else {
-                    align
-                },
-            )?
-        } else {
-            map_virtual(size)?
-        };
-        #[cfg(target_os = "linux")]
-        let region = {
-            let mut region = region;
-            if init.lp {
-                region.advise(libc::MADV_HUGEPAGE)?;
-            }
-            region
-        };
-        let base = region.as_ptr() as usize;
-        let end = base + size;
-        let desc_size = init
-            .scrfsd
-            .max(100)
-            .checked_mul(Descriptor::SIZE)
-            .ok_or_else(no_space)?;
-        if desc_size > size.saturating_sub(ALIGN + page_size()) {
-            return Err(no_space());
-        }
-        let start = align_up(base + desc_size, ALIGN)?;
-        let used = start - base;
+    if init.scs != 0 {
+        let sz = pagealigned_ceiling(init.scs);
         if !init.scrpm {
-            set_physical(&region, base, used, true)?;
-        }
-        Ok(Self {
-            reservation: region,
-            options: SupercarrierOptions {
-                sco: init.sco,
-                scrpm: init.scrpm,
-                scrfsd: used / Descriptor::SIZE,
-            },
-            start,
-            end,
-            total: size,
-            state: Mutex::new(SupercarrierState {
-                sa: Area {
-                    bot: start,
-                    top: start,
-                    map: FreeSegMap::new(Order::SuperalignedSizeAddress),
-                    used: 0,
-                },
-                sua: Area {
-                    bot: end,
-                    top: end,
-                    map: FreeSegMap::new(Order::SizeReverseAddress),
-                    used: 0,
-                },
-                desc: Descriptors {
-                    free_list: 0,
-                    unused_start: base,
-                    unused_end: start,
-                    new_area_hint: end,
-                    allocated: 0,
-                    current: 0,
-                    max: 0,
-                },
-                used,
-            }),
-        })
-    }
-
-    fn contains(&self, start: usize) -> bool {
-        self.start <= start && start < self.end
-    }
-
-    fn reserve(&self, start: usize, end: usize) -> Result<(), MapError> {
-        if !self.options.scrpm {
-            set_physical(&self.reservation, start, end - start, true)?;
-        }
-        Ok(())
-    }
-
-    fn unreserve(&self, start: usize, end: usize) {
-        if start != end && !self.options.scrpm {
-            set_physical(&self.reservation, start, end - start, false)
-                .expect("failed to unreserve memory");
-        }
-    }
-
-    // Port of alloc_desc_insert_free_seg, erl_mmap.c, OTP-29.1.1.
-    fn insert_free(
-        &self,
-        state: &mut SupercarrierState,
-        sa: bool,
-        start: usize,
-        end: usize,
-        os_used: &AtomicUsize,
-    ) -> usize {
-        if let Some(desc) = state.desc.alloc() {
-            state.area(sa).map.insert(desc, start, end);
-            return 0;
-        }
-        let page = page_size();
-        if !self.options.sco
-            && let Ok(region) = map_descriptor_page(state.desc.new_area_hint)
-        {
-            let (address, len) = region.into_raw_parts();
-            state.desc.new_area_hint = address + len;
-            os_used.fetch_add(len, Relaxed);
-            state.desc.add_area(address, address + len);
-            let desc = state.desc.alloc().expect("new descriptor page");
-            state.area(sa).map.insert(desc, start, end);
-            return 0;
-        }
-
-        let descriptor_area = state
-            .sua
-            .map
-            .lookup(page)
-            .map(|desc| (false, desc))
-            .or_else(|| state.sa.map.lookup(page).map(|desc| (true, desc)));
-        if let Some((desc_sa, desc)) = descriptor_area {
-            let desc_start = desc.start();
-            let desc_end = desc_start + page;
-            if self.reserve(desc_start, desc_end).is_ok() {
-                state.used += page;
-                state.area(desc_sa).used += page;
-                state.desc.add_area(desc_start, desc_end);
-                state.consume_free(desc_sa, desc, desc_end);
-                let desc = state.desc.alloc().expect("new descriptor page");
-                state.area(sa).map.insert(desc, start, end);
-                return 0;
-            }
-        }
-        let desc_end = start + page;
-        state.desc.add_area(start, desc_end);
-        if desc_end != end {
-            let desc = state.desc.alloc().expect("new descriptor page");
-            state.area(sa).map.insert(desc, desc_end, end);
-        }
-        page
-    }
-
-    // Port of the supercarrier branch of erts_mmap, erl_mmap.c, OTP-29.1.1.
-    fn map(
-        &self,
-        size: usize,
-        superaligned: bool,
-        os_used: &AtomicUsize,
-    ) -> Result<Option<RawRegion>, MapError> {
-        let mut state = self.state.lock().expect("mmap mutex");
-        if !superaligned {
-            if let Some(desc) = state.sua.map.lookup(size) {
-                let start = desc.start();
-                let end = start + size;
-                self.reserve(start, end)?;
-                state.consume_free(false, desc, end);
-                return Ok(Some(state.mapped(false, start, size)));
-            }
-            if size <= state.sua.bot - state.sa.top {
-                let start = state.sua.bot - size;
-                self.reserve(start, state.sua.bot)?;
-                state.sua.bot = start;
-                return Ok(Some(state.mapped(false, start, size)));
-            }
-        }
-
-        let size = align_up(size, ALIGN)?;
-        if let Some(desc) = state.sa.map.lookup(size) {
-            let start = desc.start();
-            let segment = align_up(start, ALIGN)?;
-            let end = segment + size;
-            self.reserve(start, end)?;
-            let region = state.mapped(true, segment, size);
-            if desc.end() == end && start != segment {
-                state.sa.map.resize(desc, start, segment);
-            } else {
-                state.consume_free(true, desc, end);
-                if start != segment {
-                    let used = self.insert_free(&mut state, false, start, segment, os_used);
-                    self.unreserve(start + used, segment);
-                }
-            }
-            return Ok(Some(region));
-        }
-        if superaligned {
-            let start = state.sa.top;
-            let segment = align_up(start, ALIGN)?;
-            let end = segment.checked_add(size).ok_or_else(no_space)?;
-            if end <= state.sua.bot {
-                self.reserve(start, end)?;
-                state.sa.top = end;
-                let region = state.mapped(true, segment, size);
-                if start != segment {
-                    let used = self.insert_free(&mut state, false, start, segment, os_used);
-                    self.unreserve(start + used, segment);
-                }
-                return Ok(Some(region));
-            }
-            if let Some(desc) = state
-                .sua
-                .map
-                .lookup(size.checked_add(ALIGN).ok_or_else(no_space)?)
-            {
-                let start = desc.start();
-                let original_end = desc.end();
-                let segment = align_up(start, ALIGN)?;
-                let end = segment + size;
-                self.reserve(segment, original_end)?;
-                let region = state.mapped(false, segment, size);
-                if start != segment {
-                    state.sua.map.resize(desc, start, segment);
-                }
-                if end != original_end {
-                    let used = if start == segment {
-                        state.sua.map.resize(desc, end, original_end);
-                        0
-                    } else {
-                        self.insert_free(&mut state, false, end, original_end, os_used)
-                    };
-                    self.unreserve(end + used, original_end);
-                }
-                return Ok(Some(region));
-            }
-        }
-        Ok(None)
-    }
-
-    // Port of the supercarrier branch of erts_munmap, erl_mmap.c, OTP-29.1.1.
-    fn unmap(&self, start: usize, size: usize, os_used: &AtomicUsize) {
-        let mut state = self.state.lock().expect("mmap mutex");
-        let end = start + size;
-        let sa = start < state.sa.top;
-        let (prev, next) = state.area(sa).map.adjacent(start, end);
-        state.used -= size;
-        state.area(sa).used -= size;
-
-        let used = if sa && end == state.sa.top {
-            state.sa.top = prev.map_or(start, Descriptor::start);
-            if let Some(prev) = prev {
-                state.remove_free(true, prev);
-            }
-            0
-        } else if !sa && start == state.sua.bot {
-            state.sua.bot = next.map_or(end, Descriptor::end);
-            if let Some(next) = next {
-                state.remove_free(false, next);
-            }
-            0
+            start = os_mmap_virtual(0, sz);
+            fixed.reserve_physical = os_reserve_physical;
+            fixed.unreserve_physical = os_unreserve_physical;
+            virtual_map = true;
         } else {
-            let free_start = prev.map_or(start, Descriptor::start);
-            let free_end = next.map_or(end, Descriptor::end);
-            if let Some(prev) = prev {
-                if let Some(next) = next {
-                    state.remove_free(sa, next);
-                }
-                state.area(sa).map.resize(prev, free_start, free_end);
-                0
-            } else if let Some(next) = next {
-                state.area(sa).map.resize(next, free_start, free_end);
-                0
+            // The whole supercarrier will by physically reserved all the time.
+            let alignment = if init.lp {
+                sys_large_page_size().max(ERTS_MMAP_SUPERALIGNED_SIZE)
             } else {
-                self.insert_free(&mut state, sa, start, end, os_used)
-            }
-        };
-        self.unreserve(start + used, end);
-    }
-
-    // Port of the in-place supercarrier branch of erts_mremap, erl_mmap.c, OTP-29.1.1.
-    fn resize(
-        &self,
-        state: &mut SupercarrierState,
-        address: usize,
-        old: usize,
-        new: usize,
-        os_used: &AtomicUsize,
-    ) -> Result<bool, MapError> {
-        let sa = address < state.sa.top;
-        if new == old {
-            return Ok(true);
-        }
-        let end = address + old;
-        let new_end = address.checked_add(new).ok_or_else(no_space)?;
-        if new < old {
-            if sa && end == state.sa.top {
-                state.sa.top = new_end;
-                self.unreserve(new_end, end);
-                return Ok(true);
-            }
-            state.used -= old - new;
-            state.area(sa).used -= old - new;
-            let (_, next) = state.area(sa).map.adjacent(address, end);
-            let used = if let Some(next) = next {
-                state.area(sa).map.resize(next, new_end, next.end());
-                0
-            } else {
-                self.insert_free(state, sa, new_end, end, os_used)
+                ERTS_MMAP_SUPERALIGNED_SIZE
             };
-            self.unreserve(new_end + used, end);
-            return Ok(true);
+            start = os_mmap_aligned(sz, alignment);
         }
-        if sa && end == state.sa.top {
-            if new_end > state.sua.bot {
-                return Ok(false);
-            }
-            self.reserve(end, new_end)?;
-            state.sa.top = new_end;
-        } else {
-            let (_, next) = state.area(sa).map.adjacent(address, end);
-            let Some(next) = next.filter(|next| new_end <= next.end()) else {
-                return Ok(false);
-            };
-            self.reserve(end, new_end)?;
-            state.consume_free(sa, next, new_end);
+        if start == 0 {
+            mmap_init_exit(&format!(
+                "erts_mmap: Failed to create super carrier of size {} MB",
+                init.scs / 1024 / 1024
+            ));
         }
-        state.used += new - old;
-        state.area(sa).used += new - old;
-        Ok(true)
+        end = start + sz;
+        #[cfg(target_os = "linux")]
+        if init.lp && !crate::raw::mmap::madvise_hugepage(start, sz) {
+            mmap_init_exit(&format!(
+                "erts_mmap: Failed to enable THP for the super carrier: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
     }
+
+    if start == 0 {
+        fixed.no_os_mmap = false;
+        fixed.supercarrier = false;
+    } else {
+        fixed.no_os_mmap = init.sco;
+
+        let desc_size = init.scrfsd.max(100) * Descriptor::SIZE;
+        if desc_size + ERTS_MMAP_SUPERALIGNED_SIZE + page > end - start {
+            mmap_init_exit("erts_mmap: No space for segments in super carrier");
+        }
+
+        fixed.sa_bot = superaligned_ceiling(start + desc_size);
+        l.sa_top = fixed.sa_bot;
+        fixed.sua_top = end;
+        l.sua_bot = fixed.sua_top;
+
+        l.used.total += fixed.sa_bot - start;
+
+        l.desc.free_list = 0;
+        fixed.desc_reserved = 0;
+
+        fixed.size_supercarrier_total = fixed.sua_top - start;
+
+        // Area before (and after) super carrier will be used for free segment descriptors.
+        if virtual_map && !os_reserve_physical(start, fixed.sa_bot - start) {
+            mmap_init_exit("erts_mmap: Failed to reserve physical memory for descriptors");
+        }
+        l.desc.unused_start = start;
+        l.desc.unused_end = fixed.sa_bot;
+        fixed.desc_reserved += (l.desc.unused_end - start) / Descriptor::SIZE;
+
+        // init_free_seg_map(&mm->sa.map, SA_SZ_ADDR_ORDER), (&mm->sua.map,
+        // SZ_REVERSE_ADDR_ORDER): `ErtsMemMapperLocked::ZERO` holds both.
+        fixed.supercarrier = true;
+
+        l.desc.new_area_hint = end;
+    }
+
+    if std::ptr::eq(mm, &ERTS_LITERAL_MMAPPER) {
+        ERTS_LITERALS_START.store(fixed.sa_bot, Relaxed);
+        ERTS_LITERALS_SIZE.store(fixed.sua_top - fixed.sa_bot, Relaxed);
+    }
+    mm.init_fixed(fixed, l);
 }
 
-impl SupercarrierState {
-    fn area(&mut self, sa: bool) -> &mut Area {
-        if sa { &mut self.sa } else { &mut self.sua }
-    }
-
-    fn remove_free(&mut self, sa: bool, desc: Descriptor) {
-        self.area(sa).map.delete(desc);
-        self.desc.free(desc);
-    }
-
-    fn consume_free(&mut self, sa: bool, desc: Descriptor, used_end: usize) {
-        if used_end == desc.end() {
-            self.remove_free(sa, desc);
-        } else {
-            self.area(sa).map.resize(desc, used_end, desc.end());
-        }
-    }
-
-    fn mapped(&mut self, sa: bool, start: usize, size: usize) -> RawRegion {
-        self.used += size;
-        self.area(sa).used += size;
-        carrier_region(start, size)
-    }
+/// `struct erts_mmap_info_struct`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ErtsMmapInfoStruct {
+    /// total, total_sa, total_sua, used, used_sa, used_sua.
+    pub sizes: [usize; 6],
+    /// used, max, allocated, reserved, used_sa, used_sua.
+    pub segs: [usize; 6],
+    /// `mm->size.os.used`.
+    pub os_used: usize,
 }
 
-fn align_up(size: usize, align: usize) -> Result<usize, MapError> {
-    size.checked_next_multiple_of(align).ok_or_else(no_space)
+/// The `!hpp` half of `erts_mmap_info`: fill `emis` under `mm->mtx`. The term (and print) half
+/// reads `erts_mmap_info_options`, `erts_mmap_supercarrier` and `erts_mmap_no_os_mmap`.
+// Port of erts/emulator/sys/common/erl_mmap.c (erts_mmap_info), OTP-29.1.1.
+pub fn erts_mmap_info(mm: &'static ErtsMemMapper, emis: &mut ErtsMmapInfoStruct) {
+    let fixed = mm.fixed();
+    let l = mm.lock();
+    emis.sizes[0] = fixed.size_supercarrier_total;
+    emis.sizes[1] = l.sa_top - fixed.sa_bot;
+    emis.sizes[2] = fixed.sua_top - l.sua_bot;
+    emis.sizes[3] = l.used.total;
+    emis.sizes[4] = l.used.sa;
+    emis.sizes[5] = l.used.sua;
+
+    emis.segs[0] = l.no.free_segs_curr;
+    emis.segs[1] = l.no.free_segs_max;
+    emis.segs[2] = l.no.free_seg_descs;
+    emis.segs[3] = fixed.desc_reserved;
+    emis.segs[4] = l.sa_map.nseg;
+    emis.segs[5] = l.sua_map.nseg;
+
+    emis.os_used = mm.os_used.load(Relaxed);
+    drop(l);
 }
 
-fn no_space() -> MapError {
-    MapError(std::io::Error::from_raw_os_error(libc::ENOMEM))
+/// `mm->supercarrier`.
+pub fn erts_mmap_supercarrier(mm: &'static ErtsMemMapper) -> bool {
+    mm.fixed().supercarrier
 }
 
-impl MemMapper {
-    const fn new() -> Self {
-        Self {
-            supercarrier: OnceLock::new(),
-            os_used: AtomicUsize::new(0),
-        }
-    }
+/// `mm->no_os_mmap`.
+pub fn erts_mmap_no_os_mmap(mm: &'static ErtsMemMapper) -> bool {
+    mm.fixed().no_os_mmap
+}
 
-    /// Returns the address range reserved for the supercarrier's segments.
-    pub fn range(&self) -> (usize, usize) {
-        self.supercarrier
-            .get()
-            .map_or((0, 0), |sc| (sc.start, sc.end))
-    }
+/// The values `erts_mmap_info_options` prints and builds; `sco`, `scrpm` and `scrfsd` are
+/// reported only when `supercarrier`.
+#[derive(Clone, Copy, Debug)]
+pub struct ErtsMmapInfoOptions {
+    /// `mm->sua.top - mm->sa.bot`.
+    pub scs: usize,
+    /// `mm->supercarrier`.
+    pub supercarrier: bool,
+    /// `mm->no_os_mmap`.
+    pub sco: bool,
+    /// `mm->reserve_physical == reserve_noop`.
+    pub scrpm: bool,
+    /// `mm->desc.reserved`.
+    pub scrfsd: usize,
+}
 
-    /// Reads the initialization options of the mapper.
-    // Port of erts_mmap_info_options, erl_mmap.c, OTP-29.1.1.
-    pub fn info_options(&self) -> MmapOptions {
-        self.supercarrier
-            .get()
-            .map_or(MmapOptions::default(), |sc| MmapOptions {
-                scs: sc.end - sc.start,
-                supercarrier: Some(sc.options),
-            })
-    }
-
-    /// Captures the live state of the mapper for an allocator-info reply.
-    // Port of erts_mmap_info, erl_mmap.c, OTP-29.1.1.
-    pub fn info(&self) -> MmapInfo {
-        let options = self.info_options();
-        let (supercarrier, os_used) = if let Some(sc) = self.supercarrier.get() {
-            let state = sc.state.lock().expect("mmap mutex");
-            let sa = &state.sa;
-            let sua = &state.sua;
-            let desc = &state.desc;
-            let info = SupercarrierInfo {
-                sizes: [
-                    sc.total,
-                    sa.top - sa.bot,
-                    sua.top - sua.bot,
-                    state.used,
-                    sa.used,
-                    sua.used,
-                ],
-                free_segs: [
-                    desc.current,
-                    desc.max,
-                    desc.allocated,
-                    sc.options.scrfsd,
-                    sa.map.nseg,
-                    sua.map.nseg,
-                ],
-            };
-            (
-                Some(info),
-                (!sc.options.sco).then(|| self.os_used.load(Relaxed)),
-            )
-        } else {
-            (None, Some(self.os_used.load(Relaxed)))
-        };
-        MmapInfo {
-            options,
-            supercarrier,
-            os_used,
-        }
-    }
-
-    /// `erts_mmap` (erl_mmap.h): a mapping of at least `size` bytes, superaligned when asked,
-    /// only from the supercarrier when `supercarrier_only` (`ERTS_MMAPFLG_SUPERCARRIER_ONLY`).
-    // Port of erts_mmap, erl_mmap.c, OTP-29.1.1.
-    pub fn map(
-        &self,
-        size: usize,
-        superaligned: bool,
-        supercarrier_only: bool,
-    ) -> Result<RawRegion, MapError> {
-        let size = align_up(size.max(1), page_size())?;
-        if let Some(sc) = self.supercarrier.get() {
-            if let Some(region) = sc.map(size, superaligned, &self.os_used)? {
-                return Ok(region);
-            }
-            if sc.options.sco {
-                return Err(no_space());
-            }
-        }
-        if supercarrier_only {
-            return Err(no_space());
-        }
-        let region = if superaligned {
-            RawRegion::map_aligned(align_up(size, ALIGN)?, ALIGN.max(page_size()))?
-        } else {
-            RawRegion::map(size)?
-        };
-        self.os_used.fetch_add(region.len(), Relaxed);
-        Ok(region)
-    }
-
-    /// `erts_munmap` (erl_mmap.h): release a mapping [`MemMapper::map`] made.
-    // Port of erts_munmap, erl_mmap.c, OTP-29.1.1.
-    pub fn unmap(&self, region: RawRegion) {
-        let address = region.as_ptr() as usize;
-        if let Some(sc) = self.supercarrier.get().filter(|sc| sc.contains(address)) {
-            let (address, size) = region.into_raw_parts();
-            sc.unmap(address, size, &self.os_used);
-        } else {
-            self.os_used.fetch_sub(region.len(), Relaxed);
-            drop(region);
-        }
-    }
-
-    /// `erts_mremap` (erl_mmap.h): resize a mapping in place or move it.
-    // Port of erts_mremap and remap_move, erl_mmap.c, OTP-29.1.1.
-    pub fn resize(
-        &self,
-        region: &mut RawRegion,
-        size: usize,
-        superaligned: bool,
-    ) -> Result<(), MapError> {
-        let address = region.as_ptr() as usize;
-        let alignment = if superaligned {
-            ALIGN.max(page_size())
-        } else {
-            page_size()
-        };
-        let size = align_up(size, alignment)?;
-        let old = region.len();
-        if let Some(sc) = self.supercarrier.get() {
-            if sc.contains(address) {
-                let mut state = sc.state.lock().expect("mmap mutex");
-                let sa = address < state.sa.top;
-                if sa != superaligned && state.area(superaligned).map.lookup(size).is_some() {
-                    drop(state);
-                    return self.remap_move(region, size, superaligned, true);
-                }
-                let resized = sc.resize(&mut state, address, old, size, &self.os_used)?;
-                drop(state);
-                if resized {
-                    let prior = std::mem::replace(region, carrier_region(address, size));
-                    prior.into_raw_parts();
-                    return Ok(());
-                }
-                return self.remap_move(region, size, superaligned, false);
-            }
-            if let Ok(()) = self.remap_move(region, size, superaligned, true) {
-                return Ok(());
-            }
-        }
-        if (size <= old && address.is_multiple_of(alignment))
-            || (cfg!(target_os = "linux") && !superaligned)
-        {
-            region.resize_preserving(size, alignment)?;
-            if size > old {
-                self.os_used.fetch_add(size - old, Relaxed);
-            } else {
-                self.os_used.fetch_sub(old - size, Relaxed);
-            }
-            Ok(())
-        } else {
-            self.remap_move(region, size, superaligned, false)
-        }
-    }
-
-    fn remap_move(
-        &self,
-        region: &mut RawRegion,
-        size: usize,
-        superaligned: bool,
-        supercarrier_only: bool,
-    ) -> Result<(), MapError> {
-        let mut replacement = self.map(size, superaligned, supercarrier_only)?;
-        let len = region.len().min(replacement.len());
-        replacement.bytes_mut().expect("writable segment")[..len]
-            .copy_from_slice(&region.bytes().expect("readable segment")[..len]);
-        self.unmap(std::mem::replace(region, replacement));
-        Ok(())
+/// `erts_mmap_info_options(mm, ...)`.
+// Port of erts/emulator/sys/common/erl_mmap.c (erts_mmap_info_options), OTP-29.1.1.
+pub fn erts_mmap_info_options(mm: &'static ErtsMemMapper) -> ErtsMmapInfoOptions {
+    let fixed = mm.fixed();
+    ErtsMmapInfoOptions {
+        scs: fixed.sua_top - fixed.sa_bot,
+        supercarrier: fixed.supercarrier,
+        sco: fixed.no_os_mmap,
+        scrpm: std::ptr::fn_addr_eq(
+            fixed.reserve_physical,
+            reserve_noop as fn(usize, usize) -> bool,
+        ),
+        scrfsd: fixed.desc_reserved,
     }
 }

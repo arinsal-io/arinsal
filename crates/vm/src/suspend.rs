@@ -247,16 +247,6 @@ pub(crate) fn suspendee_down(
     }
 }
 
-/// Send the target half to the suspender when its suspendee exits.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
-pub(crate) fn send_suspend_down(c_p: &crate::Process, target: ProcessMonitor) {
-    use arinsal_term::message::sigtag;
-    let origin = Pid::from_internal(target.view().other());
-    let signal =
-        ProcessMonitorData::half_down_signal(target, Term::atom(arinsal_term::atoms::UNDEFINED));
-    let _ = crate::erts_proc_sig_send_signal_node(c_p, origin, signal, sigtag::OP_MONITOR_DOWN);
-}
-
 /// `process_info(P, suspending)` rows `{Suspendee, Active, Outstanding}` for this process
 /// (erl_bif_info.c:727): an applied suspend is active, one not yet applied is outstanding.
 pub(crate) fn suspending_of(process: &Process) -> Vec<(Pid, usize, usize)> {

@@ -1,9 +1,20 @@
-//! Heap-independent ETF values, built without calling ETF encoding or decoding.
+//! Test support: converts between live terms and heap-independent `OwnedTerm` values, so tests
+//! can compare with the reference `erl`. Not part of the runtime build.
 use crate::{
     FLOAT, FunEntry, FunRef, HeapAlloc, Identity, MagicBin, Node, Term, TermBuilder, TermError,
     TermKind, global_atoms,
 };
 use arinsal_etf::{BigInt, OwnedTerm};
+
+/// An [`arinsal_etf::MagicHandle`] that keeps `owner` alive.
+fn magic_handle(owner: MagicBin) -> arinsal_etf::MagicHandle {
+    arinsal_etf::MagicHandle::new(owner.id(), std::sync::Arc::new(owner))
+}
+
+/// The magic binary an [`arinsal_etf::MagicHandle`] names.
+fn magic_handle_owner(handle: &arinsal_etf::MagicHandle) -> Option<MagicBin> {
+    handle.owner().downcast_ref::<MagicBin>().cloned()
+}
 
 /// Build a runtime term from an owned ETF value, using an explicit work stack.
 pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term, TermError> {
@@ -61,7 +72,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     }
                 }
                 OwnedTerm::MagicRef(handle) => {
-                    let owner = crate::magic_handle_owner(handle).ok_or(TermError::BadArg)?;
+                    let owner = magic_handle_owner(handle).ok_or(TermError::BadArg)?;
                     values.push(builder.magic_ref(owner));
                 }
                 OwnedTerm::Pid {
@@ -142,7 +153,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                     let function = global_atoms()
                         .intern(function)
                         .map_err(|_| TermError::SystemLimit)?;
-                    values.push(builder.export_fun_by_mfa(module, function, *arity));
+                    values.push(crate::fun::export_lambda(module, function, *arity));
                 }
                 OwnedTerm::Fun { pid, free_vars, .. } => {
                     tasks.push(Task::Fun(value));
@@ -158,8 +169,7 @@ pub fn from_owned<H: HeapAlloc>(input: &OwnedTerm, heap: &mut H) -> Result<Term,
                         tasks.push(Task::Visit(field_value));
                     }
                 }
-                OwnedTerm::Other { .. } => return Err(TermError::Unsupported("ETF other")),
-                _ => return Err(TermError::Unsupported("future ETF variant")),
+                _ => return Err(TermError::BadArg),
             },
             Task::Fun(OwnedTerm::Fun {
                 arity,
@@ -322,7 +332,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                         }),
                         Identity::Ref { .. } if term.is_magic_ref() => {
                             let owner = term.magic_owner().ok_or(TermError::BadArg)?;
-                            values.push(OwnedTerm::MagicRef(crate::magic_handle(owner)));
+                            values.push(OwnedTerm::MagicRef(magic_handle(owner)));
                         }
                         Identity::Ref {
                             node: ref_node,
@@ -463,7 +473,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                         tasks.push(Task::Visit(key));
                     }
                 }
-                _ => return Err(TermError::Unsupported("term kind")),
+                _ => return Err(TermError::BadArg),
             },
             Task::Fun(entry, n) => {
                 let start = values.len() - n - 1;

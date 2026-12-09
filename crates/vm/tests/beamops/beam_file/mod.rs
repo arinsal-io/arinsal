@@ -5,6 +5,7 @@
 mod checksum;
 mod corpus;
 mod differential;
+mod disasm;
 mod disasm_operands;
 mod format;
 mod support;

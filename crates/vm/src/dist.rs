@@ -33,9 +33,9 @@ pub(crate) use elink::{
     send_link_exit_noconnection,
 };
 pub(crate) use emon::{
-    DemonitorRes, RemoteObject, demonitor_dist_proc, erts_proc_exit_dist_demonitor,
-    handle_dist_demonitor, insert_spawn_child_monitor, proc_exit_handle_dist_monitor,
-    proc_exit_handle_target, release_origin, remote_object,
+    DemonitorRes, RemoteObject, demonitor_dist_proc, dist_demonitor_origin,
+    erts_proc_exit_dist_demonitor, handle_dist_demonitor, insert_spawn_child_monitor,
+    proc_exit_handle_dist_monitor, proc_exit_handle_target, release_origin, remote_object,
 };
 
 /// Build the `erts_dflags` global literal.
@@ -330,12 +330,7 @@ fn suspend_nodeup(
 ) -> Term {
     debug_assert!(entry.rest.suspended_nodeup.is_none());
     p.process().erts_suspend();
-    entry.rest.suspended_nodeup = Some(
-        crate::erts_proc_sched_data_ref(p.process(), |esdp| {
-            crate::SuspendedProcess::retain(&p.proc_ptr(), esdp)
-        })
-        .expect("a distribution controller runs on a scheduler"),
-    );
+    entry.rest.suspended_nodeup = Some(crate::SuspendedProcess::retain(&p.proc_ptr()));
     erts_bif_yield_ret(
         p,
         crate::bif_table::BIF_ERTS_INTERNAL_CREATE_DIST_CHANNEL_3,
@@ -1354,15 +1349,6 @@ fn erts_proc_sig_send_dist_altact_msg(
 }
 
 /// The key of a reference with numbers `ids` (in ETF order).
-/// The deferred exit state of `ErtsProcExitContext` that the dist exit handlers write:
-/// `dist_state` (the magic reference of a send that continues in `ERTS_CONTINUE_EXIT_DIST_SEND`,
-/// or NIL) and `yield`.
-// Port of erts/emulator/beam/erl_process.h (ErtsProcExitContext: dist_state, yield), OTP-29.1.1.
-pub(crate) struct ProcExitDistYield<'a> {
-    pub(crate) dist_state: &'a mut Term,
-    pub(crate) yield_: &'a mut bool,
-}
-
 /// The `switch (code)` after `erts_dsig_send_exit_tt` / `erts_dsig_send_m_exit` in the dist
 /// exit handlers, whose context `erts_dsig_prepare` made with the exiting process and
 /// `ctx.reds = reds * TERM_TO_BINARY_LOOP_FACTOR`: a yield or a continuation forces the exit
@@ -1375,22 +1361,22 @@ pub(crate) fn proc_exit_dist_send_result(
     p: &mut crate::CP<'_>,
     ctx: &mut ErtsDSigSendContext,
     code: DsigSendRes,
-    reds: i32,
-    pectxt: &mut ProcExitDistYield<'_>,
+    reds: isize,
+    pectxt: &mut crate::proc_create::ErtsProcExitContext,
 ) -> i32 {
     let consumed = || {
-        (i64::from(reds) - ctx.reds / dsig::TERM_TO_BINARY_LOOP_FACTOR)
-            .clamp(0, i64::from(i32::MAX)) as i32
+        (reds as i64 - ctx.reds / dsig::TERM_TO_BINARY_LOOP_FACTOR).clamp(0, i64::from(i32::MAX))
+            as i32
     };
     match code {
         DsigSendRes::Yield => {
-            *pectxt.yield_ = true;
-            reds
+            pectxt.yield_ = true;
+            reds as i32
         }
         DsigSendRes::Continue => {
-            *pectxt.dist_state = erts_dsend_export_trap_context(p, ctx);
-            *pectxt.yield_ = true;
-            reds
+            pectxt.dist_state = erts_dsend_export_trap_context(p, ctx);
+            pectxt.yield_ = true;
+            reds as i32
         }
         DsigSendRes::TooLarge => {
             ctx.kill_connection();
@@ -1759,7 +1745,9 @@ fn con_monitor_link_seq_cleanup(sched: usize, mut cleanup: raw::CmlCleanup) {
                     .dist
                     .as_mut()
                     .expect("detached mld")
-                    .links_foreach_delete_yielding(cursor, reds, elink::link_connection_down),
+                    .links_foreach_delete_yielding(cursor, reds, |link, _| {
+                        elink::link_connection_down(link)
+                    }),
                 Monitors(MonLnkListYieldState::default()),
             ),
             Monitors(cursor) => (
@@ -1767,7 +1755,9 @@ fn con_monitor_link_seq_cleanup(sched: usize, mut cleanup: raw::CmlCleanup) {
                     .dist
                     .as_mut()
                     .expect("detached mld")
-                    .monitors_foreach_delete_yielding(cursor, reds, emon::monitor_connection_down),
+                    .monitors_foreach_delete_yielding(cursor, reds, |monitor, _| {
+                        emon::monitor_connection_down(monitor)
+                    }),
                 OnameMonitors(None),
             ),
             OnameMonitors(cursor) => (
@@ -1775,11 +1765,9 @@ fn con_monitor_link_seq_cleanup(sched: usize, mut cleanup: raw::CmlCleanup) {
                     .dist
                     .as_mut()
                     .expect("detached mld")
-                    .name_monitors_foreach_delete_yielding(
-                        cursor,
-                        reds,
-                        emon::monitor_connection_down,
-                    ),
+                    .name_monitors_foreach_delete_yielding(cursor, reds, |monitor, _| {
+                        emon::monitor_connection_down(monitor)
+                    }),
                 PendSpawnExitMonitors(None),
             ),
             PendSpawnExitMonitors(cursor) => {
@@ -1787,7 +1775,7 @@ fn con_monitor_link_seq_cleanup(sched: usize, mut cleanup: raw::CmlCleanup) {
                     .dist
                     .as_mut()
                     .expect("detached mld")
-                    .pend_spawn_exit_foreach_delete_yielding(cursor, reds, |monitor| {
+                    .pend_spawn_exit_foreach_delete_yielding(cursor, reds, |monitor, _| {
                         emon::dist_pend_spawn_exit_connection_down(scheduler, monitor)
                     });
                 if remaining > 0 {
@@ -2427,21 +2415,17 @@ fn dist_pend_spawn_exit_delete(
 /// is demonitored and a linked child gets the parent's exit reason, or `abandoned`.
 ///
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c:5927 (handle_dist_spawn_reply_exiting),
-/// OTP-29.1.1, on the `pend_spawn_monitors` of the exit context.
+/// OTP-29.1.1.
 pub(crate) fn handle_dist_spawn_reply_exiting(
     p: &mut crate::CP<'_>,
     signal: MessageNode,
-    exit: &mut crate::proc_create::ExitCont,
+    pectxt: &mut crate::proc_create::ErtsProcExitContext,
 ) -> i32 {
     use crate::monitor_link::node_flag;
-    let parent = p
-        .process()
-        .self_pid()
-        .expect("an exiting process has a pid");
     let node = signal.raw_header().cast();
     let data = MessageNode::dist_spawn_reply_data_of(node);
     let (reference, result) = (data.reference, data.result);
-    let Some(omon) = exit.pend_spawn_monitors.remove(reference) else {
+    let Some(omon) = pectxt.pend_spawn_monitors.remove(reference) else {
         // May happen when the connection concurrently closed.
         drop(signal);
         return 3;
@@ -2453,32 +2437,28 @@ pub(crate) fn handle_dist_spawn_reply_exiting(
     if result.as_atom().is_none() {
         if flags & node_flag::SPAWN_MONITOR != 0 && target.is_some() {
             cnt += 1;
-            // erts_proc_exit_dist_demonitor on the connection the monitor was made on.
-            let connection_id = spawn_target(omon.view()).dist().connection_id;
-            if let Some(dep) = monitor_dist_entry(result) {
-                let mut ctx = ErtsDSigSendContext::default();
-                if elink::dsig_prepare_no_proc(&mut ctx, dep.sysname.0, connection_id, true) {
-                    let code = emon::erts_dsig_send_demonitor(
-                        &mut ctx,
-                        None,
-                        local_pid_term(parent),
-                        result,
-                        reference,
-                    );
-                    debug_assert_eq!(code, DsigSendRes::Ok);
-                }
-            }
+            erts_proc_exit_dist_demonitor(
+                p.process(),
+                node_tables::external_dist_entry(result).as_ref(),
+                spawn_target(omon.view()).dist().connection_id,
+                reference,
+                result,
+            );
         }
         if let Some(link) = MessageNode::take_dist_spawn_reply_link_of(node) {
             cnt += 1;
             // erts_proc_exit_handle_link: the link exit carries the actual reason, unless the
             // operation was abandoned.
-            let reason = if flags & node_flag::SPAWN_ABANDONED != 0 {
-                Term::atom(arinsal_term::atoms::ABANDONED)
+            if flags & node_flag::SPAWN_ABANDONED != 0 {
+                let abandoned = Term::atom(arinsal_term::atoms::ABANDONED);
+                Process::erts_proc_exit_handle_link(
+                    link,
+                    &mut crate::proc_create::ErtsProcExitContext::new(p.as_ptr(), abandoned),
+                    -1,
+                );
             } else {
-                exit.reason
-            };
-            Process::erts_proc_exit_handle_link(p.as_ptr(), link, reason, &mut exit.dist_links);
+                Process::erts_proc_exit_handle_link(link, pectxt, -1);
+            }
         }
     }
     match target {
@@ -2566,22 +2546,20 @@ pub(crate) fn pend_spawn_exit_parent_setup(origin: &crate::proc_create::ProcessM
 
 /// One pending-spawn monitor of an exiting parent: drop one without a link, send the link
 /// exit to a child whose pid is known, or suspend the parent until the spawn reply or the
-/// loss of the connection and keep the monitor in `wait`. Returns the reductions it used.
+/// loss of the connection and keep the monitor in `pectxt.wait_pend_spawn_monitor`. Returns
+/// the reductions it used.
 /// The suspend is recorded under `dist->mtx`, so a reply cannot slip between test and
 /// suspend.
 // Port of erts/emulator/beam/erl_process.c:13647-13780 (proc_exit_handle_pend_spawn_monitors)
 // with dist.c:641 (erts_dist_pend_spawn_exit_delete) and dist.c:758-790
 // (erts_dist_pend_spawn_exit_parent_wait), OTP-29.1.1.
 pub(crate) fn proc_exit_handle_pend_spawn_monitors(
-    p: &mut crate::CP<'_>,
-    esdp: &crate::ErtsSchedulerData,
     omon: crate::proc_create::ProcessMonitor,
-    reason: Term,
-    reds: i32,
-    pectxt: &mut ProcExitDistYield<'_>,
-    wait: &mut Option<crate::proc_create::ProcessMonitor>,
+    pectxt: &mut crate::proc_create::ErtsProcExitContext,
+    reds: isize,
 ) -> i32 {
     use crate::monitor_link::node_flag;
+    let p = &mut crate::CP::bif_p(pectxt.c_p.cast());
     let flags = omon.view().flags();
     if flags & node_flag::SPAWN_LINK == 0 {
         // Just cleanup.
@@ -2603,7 +2581,7 @@ pub(crate) fn proc_exit_handle_pend_spawn_monitors(
         } else {
             // `mdp->u.target.other.ptr = c_p; erts_suspend(c_p, ...)`.
             process.erts_suspend();
-            let waiter = crate::SuspendedProcess::retain(&process, esdp);
+            let waiter = crate::SuspendedProcess::retain(&process);
             let old = raw::swap_spawn_waiter(target, Some(waiter));
             debug_assert!(old.is_none(), "one suspend per pending-spawn wait");
             Err(())
@@ -2611,9 +2589,9 @@ pub(crate) fn proc_exit_handle_pend_spawn_monitors(
     });
     let target_half = match code {
         Some(Err(())) => {
-            *wait = Some(omon);
-            *pectxt.yield_ = true;
-            return reds;
+            pectxt.wait_pend_spawn_monitor = Some(omon);
+            pectxt.yield_ = true;
+            return reds as i32;
         }
         Some(Ok(target_half)) => target_half,
         // Connection closing; cleanup.
@@ -2629,7 +2607,7 @@ pub(crate) fn proc_exit_handle_pend_spawn_monitors(
         let reason = if flags & node_flag::SPAWN_ABANDONED != 0 {
             Term::atom(arinsal_term::atoms::ABANDONED)
         } else {
-            reason
+            pectxt.reason
         };
         reds_consumed =
             elink::proc_exit_send_exit_tt(p, item, Some(dist.connection_id), reason, reds, pectxt);

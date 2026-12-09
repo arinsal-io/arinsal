@@ -184,7 +184,11 @@ fn get_test_mbc_size_is_the_largest_mbc_size() {
     arinsal_alloc::typed::erts_alloc_init(
         1,
         0,
-        &["-MZe", "true", "-MZlmbcs", "512", "-MZsmbcs", "1024"],
+        &mut [
+            "beam", "-MZe", "true", "-MZlmbcs", "512", "-MZsmbcs", "1024",
+        ]
+        .map(String::from)
+        .to_vec(),
     )
     .unwrap();
     let t = erts_alc_test_symbol();
@@ -438,7 +442,12 @@ extern "C" fn my_destroying_mbc(_allctr: usize, _crr: usize) {}
 /// Once a carrier exists the op refuses with `-1`.
 #[test]
 fn set_test_mbc_user_header_hooks_test_alloc_carriers() {
-    arinsal_alloc::typed::erts_alloc_init(1, 0, &["-MZe", "true"]).unwrap();
+    arinsal_alloc::typed::erts_alloc_init(
+        1,
+        0,
+        &mut ["beam", "-MZe", "true"].map(String::from).to_vec(),
+    )
+    .unwrap();
     let t = erts_alc_test_symbol();
     const USER_HDR: usize = 20;
     let mut creating: Option<MbcHook> = Some(my_creating_mbc);
@@ -484,7 +493,14 @@ fn set_test_mbc_user_header_hooks_test_alloc_carriers() {
 /// `+MZramv` selects `erts_alcu_realloc_mv_*` (erl_alloc.c set_au_allocator, handle_au_arg):
 /// a shrinking realloc that fits in place moves the block only with `ramv`.
 fn ramv_realloc_moves(ramv: &str) -> bool {
-    arinsal_alloc::typed::erts_alloc_init(1, 0, &["-MZe", "true", "-MZramv", ramv]).unwrap();
+    arinsal_alloc::typed::erts_alloc_init(
+        1,
+        0,
+        &mut ["beam", "-MZe", "true", "-MZramv", ramv]
+            .map(String::from)
+            .to_vec(),
+    )
+    .unwrap();
     let t = erts_alc_test_symbol();
     let p = t(0xf14, 256, 0, 0);
     assert_ne!(p, 0);

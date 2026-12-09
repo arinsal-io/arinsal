@@ -44,7 +44,7 @@ pub enum AsyncReadyClean {
 }
 
 /// erl_init.c `ERTS_DEFAULT_NO_ASYNC_THREADS`.
-const ERTS_DEFAULT_NO_ASYNC_THREADS: usize = 1;
+pub const ERTS_DEFAULT_NO_ASYNC_THREADS: usize = 1;
 /// erl_async.h `ERTS_MAX_NO_OF_ASYNC_THREADS`.
 pub const ERTS_MAX_NO_OF_ASYNC_THREADS: usize = 1024;
 /// erl_async.h `ERTS_ASYNC_THREAD_MIN_STACK_SIZE`, kilo words.

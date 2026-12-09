@@ -34,6 +34,24 @@ pub(crate) fn topology_counts() -> EarlyTopologyCounts {
         .0
 }
 
+/// The data before `erts_init_cpu_topology` creates `cpuinfo_rwmtx`: erts writes the statics
+/// unlocked from erl_start's argument loop (`erts_init_scheduler_bind_type_string`), on the
+/// main thread before any other emulator thread exists.
+// Port of erts/emulator/beam/erl_cpu_topology.c (cpu_bind_order before erts_init_cpu_topology),
+// OTP-29.1.1.
+pub(super) fn with_early_topology_data<R>(f: impl FnOnce(&mut CpuTopologyData) -> R) -> R {
+    assert!(
+        CPUINFO_RWMTX.get().is_none(),
+        "erts_init_cpu_topology has not run"
+    );
+    let data = CPU_TOPOLOGY
+        .get()
+        .expect("erts_early_init_cpu_topology has run");
+    // SAFETY: before cpuinfo_rwmtx exists only the main thread runs, and nothing else holds a
+    // reference into the data (every guard needs the lock).
+    f(unsafe { &mut *data.1.get() })
+}
+
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_init_cpu_topology), OTP-29.1.1.
 pub(super) fn init_cpuinfo_rwmtx() {
     assert!(CPUINFO_RWMTX.set(ErtsRwMtx::new()).is_ok());

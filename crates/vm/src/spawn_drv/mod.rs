@@ -134,102 +134,336 @@ fn dd_of<'a>(data: DrvData) -> &'a SysDriverData {
     crate::drv::drv_data_mut::<SysDriverData>(data)
 }
 
-/// `erts_alloc(ERTS_ALC_T_DRV_TAB, size)` of create_driver_data: the driver data as the
-/// port's `drv_data`.
-// Port of erts/emulator/sys/unix/sys_drivers.c:356 (create_driver_data), OTP-29.1.1.
-fn create_driver_data(data: SysDriverData) -> DrvData {
+/// `ERTS_SPAWN_DRIVER` (erl_sys_driver.h): `{spawn_driver, Command}`.
+pub(crate) const ERTS_SPAWN_DRIVER: u32 = 1;
+/// `ERTS_SPAWN_EXECUTABLE`: `{spawn_executable, FileName}`.
+pub(crate) const ERTS_SPAWN_EXECUTABLE: u32 = 2;
+/// `ERTS_SPAWN_ANY`: `{spawn, Command}`.
+pub(crate) const ERTS_SPAWN_ANY: u32 = ERTS_SPAWN_DRIVER | ERTS_SPAWN_EXECUTABLE;
+/// `DO_READ` / `DO_WRITE` of `opts->read_write`.
+pub(crate) const DO_READ: u8 = 1;
+pub(crate) const DO_WRITE: u8 = 2;
+
+/// `SysDriverOpts`: what `open_port` hands `erts_open_driver` and the driver's `start`.
+// Port of erts/emulator/beam/erl_sys_driver.h:47 (struct _SysDriverOpts), OTP-29.1.1.
+pub(crate) struct SysDriverOpts {
+    /// Input and output descriptors of an fd port.
+    pub(crate) ifd: RawFd,
+    pub(crate) ofd: RawFd,
+    pub(crate) packet_bytes: usize,
+    /// `DO_READ | DO_WRITE`.
+    pub(crate) read_write: u8,
+    pub(crate) use_stdio: bool,
+    pub(crate) redir_stderr: bool,
+    pub(crate) exit_status: bool,
+    /// The environment of the port program: the global one merged with `{env, Env}`.
+    pub(crate) envir: crate::erl_osenv::ErlOsEnv,
+    /// `{args, Args}` / `{arg0, Arg0}`; a `None` entry is `erts_default_arg0` (the command).
+    pub(crate) argv: Option<Vec<Option<Vec<u8>>>>,
+    /// `{cd, Dir}`.
+    pub(crate) wd: Option<Vec<u8>>,
+    /// `ERTS_SPAWN_DRIVER` / `ERTS_SPAWN_EXECUTABLE` / `ERTS_SPAWN_ANY`.
+    pub(crate) spawn_type: u32,
+    pub(crate) high_watermark: usize,
+    pub(crate) low_watermark: usize,
+}
+
+/// `(SysDriverOpts *) opts` of a `start` callback.
+fn opts_of<'a>(opts: *mut c_void) -> &'a SysDriverOpts {
+    crate::drv::mem::deref(opts.cast_const().cast::<SysDriverOpts>())
+        .expect("erts_open_driver passes the sys drivers their SysDriverOpts")
+}
+
+/// Allocate the driver data (`ERTS_ALC_T_DRV_TAB`), set the port's OS pid, select the input
+/// descriptor and, for a blocking output descriptor, set up the async write state.
+// Port of erts/emulator/sys/unix/sys_drivers.c:336 (create_driver_data), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
+fn create_driver_data(
+    port: &Port,
+    ifd: RawFd,
+    ofd: RawFd,
+    packet_bytes: usize,
+    read_write: u8,
+    exit_status: bool,
+    pid: i32,
+    is_blocking: bool,
+    opts: &SysDriverOpts,
+) -> *mut SysDriverData {
+    port.set_os_pid(i64::from(pid));
+    let same = read_write & DO_READ != 0 && read_write & DO_WRITE != 0 && ifd == ofd && ofd != -1;
+    let dd = Dd {
+        packet_bytes,
+        pid,
+        alive: if exit_status { 1 } else { 0 },
+        status: 0,
+        terminating: 0,
+        ifd: (read_write & DO_READ != 0).then(|| FdData::new(ifd)),
+        ofd: (read_write & DO_WRITE != 0 && !same).then(|| FdData::new(ofd)),
+        ofd_is_ifd: same,
+        busy: false,
+        high_watermark: opts.high_watermark,
+        low_watermark: opts.low_watermark,
+    };
+    if read_write & DO_READ != 0 {
+        port.select(ifd, SELECT_READ | SELECT_USE, true);
+    }
+    // set_blocking_data: only a written descriptor gets the async write state.
+    let blocking = read_write & DO_WRITE != 0 && is_blocking;
+    let data = SysDriverData {
+        dd: PortLocked::new(dd),
+        blocking: blocking.then(|| {
+            Box::new(UnsafeCell::new(Blocking {
+                res: 0,
+                err: 0,
+                pkey: port.async_port_key(),
+            }))
+        }),
+        pdl: blocking.then(|| port.pdl_create().expect("a new fd port has no data lock")),
+        port_num: port.handle(),
+    };
     let dd = crate::drv::drv_data_alloc(ErtsAlcType::DRV_TAB, data);
     if dd.is_null() {
         erts_alloc_enomem(ErtsAlcType::DRV_TAB, size_of::<SysDriverData>());
     }
-    dd
+    dd.cast()
 }
 
-/// What `spawn_start` hands the driver once the forker request is on its way.
-pub(crate) struct SpawnStart {
-    /// Read end of the child's stdout pipe (`ifd[0]`).
-    pub(crate) ifd: RawFd,
-    /// Write end of the child's stdin pipe (`ofd[1]`).
-    pub(crate) ofd: RawFd,
-    /// `{packet, N}`; 0 for a stream.
-    pub(crate) packet_bytes: usize,
-    pub(crate) exit_status: bool,
-    pub(crate) do_read: bool,
-    pub(crate) do_write: bool,
-    pub(crate) high_watermark: usize,
-    pub(crate) low_watermark: usize,
-    /// The part of the command payload the pipe did not take (`driver_enq` in spawn_start).
-    pub(crate) setup_rest: Vec<u8>,
-    /// The child's ends of the pipes, for the forker's Start request.
-    pub(crate) child_fds: crate::child_setup::ChildFds,
+/// `close_pipes(ifd, ofd)`.
+fn close_pipes(ifd: [RawFd; 2], ofd: [RawFd; 2]) {
+    sys::close(ifd[0]);
+    sys::close(ifd[1]);
+    sys::close(ofd[0]);
+    sys::close(ofd[1]);
 }
 
-/// The `start` of the spawn or the fd driver, split at the point the port is registered.
-pub(crate) enum SysStart {
-    Spawn(SpawnStart),
-    Fd(FdStart),
+/// `errno = err; return ERL_DRV_ERROR_ERRNO;`.
+fn error_errno(err: i32) -> DrvData {
+    sys::set_errno(err);
+    crate::drv::ERL_DRV_ERROR_ERRNO
 }
 
-/// `spawn_start(port, name, opts)` past what the opener prepared in `opts`: create the driver
-/// data, select the pipes and send the Start request to the forker port.
+/// `pipe(fds)` as two raw descriptors (`[read, write]`).
+fn pipe() -> Result<[RawFd; 2], i32> {
+    use std::os::fd::IntoRawFd;
+    crate::port::pipe()
+        .map(|(read, write)| [read.into_raw_fd(), write.into_raw_fd()])
+        .map_err(|error| error.raw_os_error().unwrap_or(libc::EMFILE))
+}
+
+/// `FORKER_FLAG_*` of the command payload (erl_child_setup.h).
+const FORKER_FLAG_USE_STDIO: i32 = 1 << 0;
+const FORKER_FLAG_EXIT_STATUS: i32 = 1 << 1;
+const FORKER_FLAG_DO_READ: i32 = 1 << 2;
+const FORKER_FLAG_DO_WRITE: i32 = 1 << 3;
+/// `CMD_LINE_PREFIX_STR`: a `spawn` command runs as `sh -c "exec Command"`.
+const CMD_LINE_PREFIX_STR: &[u8] = b"exec ";
+
+/// Create the pipes to the child, write the command payload for `erl_child_setup` into its
+/// input, create the driver data and send the Start request with the child's ends of the
+/// pipes to the forker port. The forker's `Go` (read by `ready_input`) acks the open.
 // Port of erts/emulator/sys/unix/sys_drivers.c:574 (spawn_start), OTP-29.1.1.
-fn spawn_start(port: &Port, start: SpawnStart) -> SysDriverData {
-    // Port of sys_drivers.c:356 (create_driver_data); the sign of each descriptor carries
-    // DO_READ / DO_WRITE (spawn_start:712-717).
-    let dd = Dd {
-        packet_bytes: start.packet_bytes,
-        pid: 0,
-        alive: if start.exit_status { 1 } else { 0 },
-        status: 0,
-        terminating: 0,
-        ofd_is_ifd: false,
-        ifd: Some(FdData::new(if start.do_read {
-            start.ifd
-        } else {
-            -start.ifd
-        })),
-        ofd: Some(FdData::new(if start.do_write {
-            start.ofd
-        } else {
-            -start.ofd
-        })),
-        busy: false,
-        high_watermark: start.high_watermark,
-        low_watermark: start.low_watermark,
+fn spawn_start(port: &Port, name: &[u8], opts: &SysDriverOpts) -> DrvData {
+    let max_files = crate::erl_poll::erts_poll_max_fds();
+    let ifd = match pipe() {
+        Ok(ifd) => ifd,
+        Err(err) => return error_errno(err),
     };
-    let data = SysDriverData {
-        dd: PortLocked::new(dd),
-        blocking: None,
-        pdl: None,
-        port_num: port.handle(),
-    };
-    begin(port, start);
-    data
-}
-
-/// The selections `spawn_start` makes: the input pipe for the forker's `Go`, and the output
-/// pipe when the command payload did not fit into it; then the Start request goes to the
-/// forker port.
-fn begin(port: &Port, start: SpawnStart) {
-    // Port of sys_drivers.c:678-686 (spawn_start: enqueue the rest of the payload).
-    if !start.setup_rest.is_empty() {
-        port.enq(&start.setup_rest);
-        port.select(start.ofd, SELECT_WRITE | SELECT_USE, true);
+    // errno = EMFILE: the default of the next three conditions.
+    if ifd[0] as usize >= max_files {
+        sys::close(ifd[0]);
+        sys::close(ifd[1]);
+        return error_errno(libc::EMFILE);
     }
-    // Port of sys_drivers.c:378 (create_driver_data: DO_READ selects ifd).
-    port.select(start.ifd, SELECT_READ | SELECT_USE, true);
-    // Port of sys_drivers.c:697-714 (spawn_start: send ofd[0] + ifd[1] + stderrfd to the
-    // forker port).
-    let proto = start
-        .child_fds
-        .into_start(start.exit_status.then(|| port.id()));
+    let ofd = match pipe() {
+        Ok(ofd) => ofd,
+        Err(err) => {
+            sys::close(ifd[0]);
+            sys::close(ifd[1]);
+            return error_errno(err);
+        }
+    };
+    if ofd[1] as usize >= max_files {
+        close_pipes(ifd, ofd);
+        return error_errno(libc::EMFILE);
+    }
+    sys::set_nonblocking(ifd[0]);
+    sys::set_nonblocking(ofd[1]);
+    let stderrfd = if opts.redir_stderr {
+        Ok(ifd[1])
+    } else {
+        sys::dup(2)
+    };
+    let stderrfd = match stderrfd {
+        Ok(fd) if (fd as usize) < max_files => fd,
+        Ok(fd) => {
+            close_pipes(ifd, ofd);
+            sys::close(fd);
+            return error_errno(libc::EMFILE);
+        }
+        Err(err) => {
+            close_pipes(ifd, ofd);
+            return error_errno(err);
+        }
+    };
+    // `cmd_line` without its NUL; `len` counts the NUL.
+    let cmd_line = if opts.spawn_type == ERTS_SPAWN_EXECUTABLE {
+        // erts leaves `stderrfd` open on this and the next two failures.
+        if let Err(err) = sys::access_exec(name) {
+            close_pipes(ifd, ofd);
+            return error_errno(err);
+        }
+        name.to_vec()
+    } else {
+        // make the string suitable for giving to "sh"
+        [CMD_LINE_PREFIX_STR, name].concat()
+    };
+    let cwd = match sys::getcwd() {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            close_pipes(ifd, ofd);
+            return error_errno(err);
+        }
+    };
+    if let Err(err) = write_command_payload(port, opts, &cmd_line, &cwd, ofd[1]) {
+        close_pipes(ifd, ofd);
+        return error_errno(err);
+    }
+    let dd = create_driver_data(
+        port,
+        ifd[0],
+        ofd[1],
+        opts.packet_bytes,
+        DO_WRITE | DO_READ,
+        opts.exit_status,
+        0,
+        false,
+        opts,
+    );
+    // Send ofd[0] + ifd[1] + stderrfd to the forker port.
+    let proto = crate::child_setup::start_frame(
+        [ofd[0], ifd[1], stderrfd],
+        opts.exit_status.then(|| port.id()),
+    );
     if !request_start(proto) {
         // The forker port has been killed: closing both ends makes open_port fail with
         // epipe.
-        let fds = crate::child_setup::start_fds(&proto);
-        sys::close(fds[0]);
-        sys::close(fds[1]);
+        sys::close(ofd[0]);
+        sys::close(ifd[1]);
     }
+    // Negative descriptors are closed after the handshake.
+    let mut fds = crate::drv::drv_data_mut::<SysDriverData>(dd.cast())
+        .dd
+        .borrow_mut(port);
+    if opts.read_write & DO_READ == 0
+        && let Some(ifd) = fds.ifd.as_mut()
+    {
+        ifd.fd = -ifd.fd;
+    }
+    if opts.read_write & DO_WRITE == 0
+        && let Some(ofd) = fds.ofd.as_mut()
+    {
+        ofd.fd = -ofd.fd;
+    }
+    drop(fds);
+    dd.cast()
+}
+
+/// The command payload of spawn_start: `buffsz`, the flags, the command line, the current
+/// and the wanted directory, the environment and, for `spawn_executable`, the argument
+/// vector, written to the child's input with one `writev`; what the pipe does not take is
+/// queued for `ready_output`. `Err(errno)` when the write fails.
+// Port of erts/emulator/sys/unix/sys_drivers.c:657-772 (spawn_start), OTP-29.1.1.
+fn write_command_payload(
+    port: &Port,
+    opts: &SysDriverOpts,
+    cmd_line: &[u8],
+    cwd: &[u8],
+    ofd: RawFd,
+) -> Result<(), i32> {
+    let flags = (if opts.use_stdio {
+        FORKER_FLAG_USE_STDIO
+    } else {
+        0
+    }) | (if opts.exit_status {
+        FORKER_FLAG_EXIT_STATUS
+    } else {
+        0
+    }) | (if opts.read_write & DO_READ != 0 {
+        FORKER_FLAG_DO_READ
+    } else {
+        0
+    }) | (if opts.read_write & DO_WRITE != 0 {
+        FORKER_FLAG_DO_WRITE
+    } else {
+        0
+    });
+    let nul: &[u8] = b"\0";
+    let flags = flags.to_be_bytes();
+    let cmd_line = [cmd_line, nul].concat();
+    let cwd = [cwd, nul].concat();
+    let wd = opts.wd.as_ref().map(|wd| [wd.as_slice(), nul].concat());
+    let env_len = (opts.envir.len() as i32).to_be_bytes();
+    // add_spawn_env_block: one `Key=Value\0` entry per variable in one block.
+    let mut env_block = Vec::with_capacity(opts.envir.spawn_block_size());
+    let mut env_ends = Vec::with_capacity(opts.envir.len());
+    for (key, value) in opts.envir.iter() {
+        env_block.extend_from_slice(key);
+        env_block.push(b'=');
+        env_block.extend_from_slice(value);
+        env_block.push(0);
+        env_ends.push(env_block.len());
+    }
+    // Only a spawn_executable carries its arguments; `erts_default_arg0` is the command.
+    let argv = (opts.spawn_type == ERTS_SPAWN_EXECUTABLE).then(|| match &opts.argv {
+        Some(argv) => argv
+            .iter()
+            .map(|arg| arg.as_ref().map(|arg| [arg.as_slice(), nul].concat()))
+            .collect::<Vec<_>>(),
+        None => vec![None],
+    });
+    let argv_len = argv.as_ref().map(|argv| (argv.len() as i32).to_be_bytes());
+    let mut segments: Vec<&[u8]> = Vec::with_capacity(8 + env_ends.len());
+    segments.extend([&flags[..], &cmd_line, &cwd]);
+    if let Some(wd) = &wd {
+        segments.push(wd);
+    }
+    segments.extend([nul, &env_len[..]]);
+    let mut start = 0;
+    for end in env_ends {
+        segments.push(&env_block[start..end]);
+        start = end;
+    }
+    if let (Some(argv), Some(argv_len)) = (&argv, &argv_len) {
+        segments.push(argv_len);
+        for arg in argv {
+            segments.push(arg.as_deref().unwrap_or(&cmd_line));
+        }
+    }
+    let buffsz = (segments.iter().map(|seg| seg.len()).sum::<usize>() as i32).to_ne_bytes();
+    let iov = std::iter::once(&buffsz[..])
+        .chain(segments)
+        .map(std::io::IoSlice::new)
+        .collect::<Vec<_>>();
+    // We send the request to do the fork.
+    let mut res = match sys::writev(ofd, &iov[..iov.len().min(MAXIOV)]) {
+        Ok(n) => n,
+        Err(err) if err == libc::EAGAIN || err == libc::EINTR => 0,
+        Err(err) => return Err(err),
+    };
+    let total: usize = iov.iter().map(|seg| seg.len()).sum();
+    if res < total {
+        // We only wrote part of the command payload: enqueue the rest.
+        for seg in &iov {
+            if res >= seg.len() {
+                res -= seg.len();
+            } else {
+                port.enq(&seg[res..]);
+                res = 0;
+            }
+        }
+        port.select(ofd, SELECT_WRITE | SELECT_USE, true);
+    }
+    Ok(())
 }
 
 /// `ERTS_SPAWN_DRV_CONTROL_MAGIC_NUMBER` (sys.h): the forker's SigChld for a spawn port.
@@ -260,28 +494,20 @@ fn spawn_control(port: &Port, data: &SysDriverData, command: u32, buf: &[u8]) ->
     0
 }
 
-/// The `SysDriverOpts*` the opener hands `start` (`erts_open_driver(..., opts, ...)`): the
-/// `Option<SysStart>` it prepared, taken by the driver.
-fn take_opts(opts: *mut c_void) -> Option<SysStart> {
-    crate::drv::mem::deref_mut(opts.cast::<Option<SysStart>>()).and_then(Option::take)
-}
-
 /// The `ErlDrvEntry` callbacks of `spawn_driver_entry`; each runs with the port lock held.
 // Port of erts/emulator/sys/unix/sys_drivers.c (spawn_start, stop, output, ready_input,
 // ready_output, spawn_control, stop_select), OTP-29.1.1.
 mod spawn_entry {
     use super::*;
 
-    // Port of sys_drivers.c:574 (spawn_start): `opts` carries what the opener prepared.
+    // Port of sys_drivers.c:574 (spawn_start).
     pub(super) extern "C" fn spawn_start(
         port: DrvPortPtr,
-        _name: *mut c_char,
+        name: *mut c_char,
         opts: *mut c_void,
     ) -> DrvData {
-        let Some(SysStart::Spawn(start)) = take_opts(opts) else {
-            unreachable!("open_port passes spawn_start a spawn SysStart");
-        };
-        create_driver_data(super::spawn_start(crate::drv::drvport2port(port), start))
+        let name = crate::drv::mem::cstr(name).map_or(&[][..], std::ffi::CStr::to_bytes);
+        super::spawn_start(crate::drv::drvport2port(port), name, opts_of(opts))
     }
 
     // Port of sys_drivers.c:1039 (stop).
@@ -419,7 +645,10 @@ fn output(port: &Port, data: &SysDriverData, buf: &[u8]) {
         port.enq(buf);
         qsz + len + pb
     } else {
-        let n = match sys::writev2(ofd, &header, buf) {
+        let n = match sys::writev(
+            ofd,
+            &[std::io::IoSlice::new(&header), std::io::IoSlice::new(buf)],
+        ) {
             Ok(n) if n == pb + len => return,
             Ok(n) => n,
             Err(errno) if errno == libc::EINTR || errno == libc::EAGAIN => 0,
@@ -670,61 +899,37 @@ const FD_CTRL_OP_GET_WINSIZE: u32 = 100;
 /// `MAXIOV` of the async write.
 pub(crate) const MAXIOV: usize = 1024;
 
-/// What `fd_start` is given.
-pub(crate) struct FdStart {
-    pub(crate) ifd: RawFd,
-    pub(crate) ofd: RawFd,
-    pub(crate) packet_bytes: usize,
-    pub(crate) do_read: bool,
-    pub(crate) do_write: bool,
-    pub(crate) high_watermark: usize,
-    pub(crate) low_watermark: usize,
-}
-
-/// Port of sys_drivers.c:817 (fd_start): decide whether output may be non-blocking, then
-/// create the driver data (create_driver_data with `pid = -1`) and select the input.
-fn fd_start(port: &Port, start: &FdStart) -> SysDriverData {
+/// Check the descriptors against the poll set, decide whether output may be non-blocking,
+/// then create the driver data with `pid = -1`.
+// Port of erts/emulator/sys/unix/sys_drivers.c:817 (fd_start), OTP-29.1.1.
+fn fd_start(port: &Port, opts: &SysDriverOpts) -> DrvData {
+    let max_files = crate::erl_poll::erts_poll_max_fds();
+    let do_read = opts.read_write & DO_READ != 0;
+    let do_write = opts.read_write & DO_WRITE != 0;
+    if (do_read && opts.ifd as usize >= max_files) || (do_write && opts.ofd as usize >= max_files) {
+        return crate::drv::ERL_DRV_ERROR_GENERAL;
+    }
     let mut non_blocking = false;
-    if start.do_write && start.do_read && sys::isatty(start.ofd) {
+    if do_write && do_read && sys::isatty(opts.ofd) {
         // When input is not the tty, the output tty is re-opened first so that non-blocking
         // mode does not reach whatever shares the original file description.
-        if sys::isatty(start.ifd) || sys::reopen_tty(start.ofd) {
+        if sys::isatty(opts.ifd) || sys::reopen_tty(opts.ofd) {
             non_blocking = true;
-            sys::set_nonblocking(start.ofd);
+            sys::set_nonblocking(opts.ofd);
         }
     }
-    let same = start.do_read && start.do_write && start.ifd == start.ofd;
-    let dd = Dd {
-        packet_bytes: start.packet_bytes,
-        pid: -1,
-        alive: 0,
-        status: 0,
-        terminating: 0,
-        ifd: start.do_read.then(|| FdData::new(start.ifd)),
-        ofd: (start.do_write && !same).then(|| FdData::new(start.ofd)),
-        ofd_is_ifd: same,
-        busy: false,
-        high_watermark: start.high_watermark,
-        low_watermark: start.low_watermark,
-    };
-    let blocking = start.do_write && !non_blocking;
-    let data = SysDriverData {
-        dd: PortLocked::new(dd),
-        blocking: blocking.then(|| {
-            Box::new(UnsafeCell::new(Blocking {
-                res: 0,
-                err: 0,
-                pkey: port.async_port_key(),
-            }))
-        }),
-        pdl: blocking.then(|| port.pdl_create().expect("a new fd port has no data lock")),
-        port_num: port.handle(),
-    };
-    // Port of sys_drivers.c:378 (create_driver_data: DO_READ selects ifd).
-    if start.do_read {
-        port.select(start.ifd, SELECT_READ | SELECT_USE, true);
-    }
-    data
+    create_driver_data(
+        port,
+        opts.ifd,
+        opts.ofd,
+        opts.packet_bytes,
+        opts.read_write,
+        false,
+        -1,
+        !non_blocking,
+        opts,
+    )
+    .cast()
 }
 
 /// The `ErlDrvEntry` callbacks of `fd_driver_entry`; each runs with the port lock held.
@@ -733,16 +938,13 @@ fn fd_start(port: &Port, start: &FdStart) -> SysDriverData {
 mod fd_entry {
     use super::*;
 
-    // Port of sys_drivers.c:817 (fd_start): `opts` carries what the opener prepared.
+    // Port of sys_drivers.c:817 (fd_start).
     pub(super) extern "C" fn fd_start(
         port: DrvPortPtr,
         _name: *mut c_char,
         opts: *mut c_void,
     ) -> DrvData {
-        let Some(SysStart::Fd(start)) = take_opts(opts) else {
-            unreachable!("open_port passes fd_start an fd SysStart");
-        };
-        create_driver_data(super::fd_start(crate::drv::drvport2port(port), &start))
+        super::fd_start(crate::drv::drvport2port(port), opts_of(opts))
     }
 
     // Port of sys_drivers.c:1002 (fd_stop): the descriptors stay open.

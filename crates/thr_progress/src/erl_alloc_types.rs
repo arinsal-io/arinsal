@@ -1,4 +1,8 @@
 //! OTP-29.1.1 allocation type values generated from `erl_alloc.types` with `beamasm`.
+//!
+//! Port of the generated erts/emulator/<target>/erl_alloc_types.h (make_alloc_types),
+//! OTP-29.1.1: it sits in the lowest runtime crate because erl_thr_progress.c, here, already
+//! allocates with `ERTS_ALC_T_*` types.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// One ERTS allocation type and its packed allocator/class/type value.
@@ -1684,3 +1688,30 @@ pub const ALLOCATION_TYPES: &[AllocationType] = &[
         value: 30572,
     },
 ];
+
+const fn same_type_name(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The packed `ErtsAlcType_t` value of `ERTS_ALC_T_<name>`; a missing name fails the build.
+pub const fn type_value(name: &str) -> u32 {
+    let mut i = 0;
+    while i < ALLOCATION_TYPES.len() {
+        let entry = &ALLOCATION_TYPES[i];
+        if same_type_name(entry.name.as_bytes(), name.as_bytes()) {
+            return entry.value;
+        }
+        i += 1;
+    }
+    panic!("missing OTP allocation type")
+}

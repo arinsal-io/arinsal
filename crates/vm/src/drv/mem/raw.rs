@@ -24,33 +24,47 @@ pub(crate) fn iovec_segments(ev: &ErlIOVec) -> impl Iterator<Item = &[u8]> {
         .map(|entry| super::slice(entry.iov_base.cast(), entry.iov_len))
 }
 
-/// First payload segment (`ev.iov[1]`, after the reserved header slot 0).
-// Port of erts/emulator/drivers/common/inet_drv.c (init_caller_iov), OTP-29.1.1.
-pub(crate) fn iovec_first_payload(ev: &ErlIOVec) -> Option<&[u8]> {
-    if ev.vsize < 2 || ev.iov.is_null() {
-        return None;
+/// Copy the next `buf.len()` bytes of `ev`'s segments into `buf` and advance the segments
+/// past them (emptied segments keep `iov_len == 0`); `ev.size` is the caller's to adjust.
+/// The segments hold at least `buf.len()` bytes.
+// Port of erts/emulator/drivers/common/inet_drv.c:1805 (iov_memmove), OTP-29.1.1.
+pub(crate) fn iov_memmove(ev: &mut ErlIOVec, buf: &mut [u8]) {
+    let count = usize::try_from(ev.vsize).unwrap_or(0);
+    let mut size = buf.len();
+    let mut out = 0;
+    let mut i = 0;
+    while size != 0 {
+        assert!(i < count, "iov_memmove past the end of the ErlIOVec");
+        // SAFETY: `i < ev.vsize`, so `ev.iov[i]` is a live entry whose `iov_len` bytes at
+        // `iov_base` are readable; advancing the base by at most `iov_len` stays in bounds.
+        unsafe {
+            let seg = &mut *ev.iov.add(i);
+            if seg.iov_len < size {
+                if seg.iov_len != 0 {
+                    let len = seg.iov_len;
+                    ptr::copy_nonoverlapping(
+                        seg.iov_base.cast::<u8>(),
+                        buf.as_mut_ptr().add(out),
+                        len,
+                    );
+                    out += len;
+                    size -= len;
+                    seg.iov_base = seg.iov_base.cast::<u8>().add(len).cast();
+                    seg.iov_len = 0;
+                }
+            } else {
+                ptr::copy_nonoverlapping(
+                    seg.iov_base.cast::<u8>(),
+                    buf.as_mut_ptr().add(out),
+                    size,
+                );
+                seg.iov_base = seg.iov_base.cast::<u8>().add(size).cast();
+                seg.iov_len -= size;
+                break;
+            }
+        }
+        i += 1;
     }
-    // SAFETY: `ev.vsize >= 2` guarantees `ev.iov[1]` is valid for the duration of this borrow.
-    let first = unsafe { &*ev.iov.add(1) };
-    Some(super::slice(first.iov_base.cast(), first.iov_len))
-}
-
-/// Advance `ev.iov[1]` by `skip` bytes and subtract `skip` from `ev.size` (skipping the
-/// `inet_drv` caller-ref prefix without mutating `ev.binv` or `ev.vsize`).
-// Port of erts/emulator/drivers/common/inet_drv.c (init_caller_iov), OTP-29.1.1.
-pub(crate) fn iovec_advance_first(ev: &mut ErlIOVec, skip: usize) {
-    if skip == 0 {
-        return;
-    }
-    debug_assert!(ev.vsize >= 2 && !ev.iov.is_null());
-    // SAFETY: `ev.vsize >= 2` guarantees `ev.iov[1]` is valid and `skip <= iov[1].iov_len`.
-    unsafe {
-        let first = &mut *ev.iov.add(1);
-        assert!(skip <= first.iov_len);
-        first.iov_base = first.iov_base.cast::<u8>().add(skip).cast();
-        first.iov_len -= skip;
-    }
-    ev.size -= skip;
 }
 
 /// Temporarily place `hdr` into `ev.iov[0]` (leaving `ev.binv[0] == NULL` so `ErtsIOQueue::enqv`
@@ -80,25 +94,17 @@ pub(crate) fn iovec_with_header<R>(
     result
 }
 
-/// Borrow up to `max` `libc::iovec` entries from `ev`, skipping leading empty entries.
+/// `ev->iov` with `vsize = min(ev->vsize, max)` entries, as `sock_sendv` / `writev` take it.
+// Port of erts/emulator/drivers/common/inet_drv.c:13797 (tcp_sendv: vsize) and
+// erts/emulator/sys/unix/sys_drivers.c (fd_async/outputv: MAX_VSIZE), OTP-29.1.1.
 pub(crate) fn iovec_send_slice(ev: &ErlIOVec, max: usize) -> &[libc::iovec] {
-    let count = usize::try_from(ev.vsize).unwrap_or(0);
-    if count == 0 || ev.iov.is_null() || max == 0 {
+    let count = usize::try_from(ev.vsize).unwrap_or(0).min(max);
+    if count == 0 || ev.iov.is_null() {
         return &[];
     }
-    // SAFETY: `ev.iov` holds `count` valid `SysIOVec` entries (same layout as `libc::iovec`).
-    unsafe {
-        let mut start = 0;
-        while start < count && (*ev.iov.add(start)).iov_len == 0 {
-            start += 1;
-        }
-        let len = (count - start).min(max);
-        if len == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(ev.iov.add(start).cast::<libc::iovec>(), len)
-        }
-    }
+    // SAFETY: `ev.iov` holds `ev.vsize >= count` valid `SysIOVec` entries (same layout as
+    // `libc::iovec`).
+    unsafe { std::slice::from_raw_parts(ev.iov.cast::<libc::iovec>(), count) }
 }
 
 /// Build an inline `ErlIOVec` from live distribution output buffer parts (`(owner, base, len)`)

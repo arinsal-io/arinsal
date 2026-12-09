@@ -23,7 +23,7 @@ fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
 use crate::erl_time_sup;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, global_atoms, tuple2_at, tuple3_at};
+use arinsal_term::{Term, TermBuilder, atoms, global_atoms, tuple2_at, tuple3_at};
 use libc::{time_t, tm};
 
 #[path = "erl_time_sup/raw.rs"]
@@ -235,17 +235,27 @@ fn atom_name(term: Term) -> Option<&'static str> {
     global_atoms().text(term.as_atom()?)
 }
 
-fn positive_integer(term: Term) -> Option<arinsal_etf::BigInt> {
-    let value = crate::natives::raw::integer(term)?;
-    (!value.is_negative() && !value.is_zero()).then_some(value)
+/// The unit check of the `default:` case: `is_small(term) ? signed_val(term) > 0 :
+/// is_big(term) && !big_sign(term)`.
+// Port of erts/emulator/beam/erl_time_sup.c (time_unit_conversion), OTP-29.1.1.
+fn positive_integer(term: Term) -> bool {
+    match term.as_small() {
+        Some(value) => value > 0,
+        None => arinsal_term::raw::with_bignum_digits(term, |_, negative| negative) == Some(false),
+    }
 }
 
+/// The units the `switch (term)` of `time_unit_conversion` converts itself (`ARCH_64`).
+// Port of erts/emulator/beam/erl_time_sup.c (time_unit_conversion), OTP-29.1.1.
 fn known_unit(term: Term) -> Option<i128> {
-    Some(match atom_name(term)? {
-        "native" | "nanosecond" | "nano_seconds" => NATIVE,
-        "microsecond" | "micro_seconds" => 1_000_000,
-        "millisecond" | "milli_seconds" => 1_000,
-        "second" | "seconds" => 1,
+    if let Some(frequency @ (1 | 1_000 | 1_000_000 | 1_000_000_000)) = term.as_small() {
+        return Some(i128::from(frequency));
+    }
+    Some(match term.as_atom()? {
+        atoms::NATIVE | atoms::NANOSECOND | atoms::NANO_SECONDS => NATIVE,
+        atoms::MICROSECOND | atoms::MICRO_SECONDS => 1_000_000,
+        atoms::MILLISECOND | atoms::MILLI_SECONDS => 1_000,
+        atoms::SECOND | atoms::SECONDS => 1,
         _ => return None,
     })
 }
@@ -256,14 +266,8 @@ fn known_unit(term: Term) -> Option<i128> {
 fn convert_native(p: &mut crate::CP<'_>, value: i128, unit: Term, offset_multiplier: i8) -> Term {
     let external_value = value
         + i128::from(offset_multiplier) * i128::from(erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE);
-    if value >= 0 && atom_name(unit) != Some("perf_counter") {
-        let frequency = known_unit(unit).or_else(|| match unit.as_small() {
-            Some(frequency @ (1 | 1_000 | 1_000_000 | 1_000_000_000)) => {
-                Some(i128::from(frequency))
-            }
-            _ => None,
-        });
-        if let Some(frequency) = frequency {
+    if value >= 0 && unit != Term::atom(atoms::PERF_COUNTER) {
+        if let Some(frequency) = known_unit(unit) {
             let result = value * frequency / NATIVE;
             let offset = i128::from(offset_multiplier)
                 * i128::from(erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE)
@@ -271,7 +275,7 @@ fn convert_native(p: &mut crate::CP<'_>, value: i128, unit: Term, offset_multipl
                 / NATIVE;
             return integer(p, result + offset);
         }
-        if positive_integer(unit).is_none() {
+        if !positive_integer(unit) {
             return erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
         }
     }

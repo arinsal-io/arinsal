@@ -8,7 +8,7 @@ use std::io::Write as _;
 pub const ERTS_USAGE: &str = include_str!("otp_29_1_1_usage.txt");
 
 /// Writes `text` and a line end to stderr, as `erts_fprintf(stderr, "<text>\n")` does.
-pub(crate) fn erts_fprintf_stderr_line(text: &str) {
+pub fn erts_fprintf_stderr_line(text: &str) {
     let mut stderr = std::io::stderr().lock();
     let _ = write!(stderr, "{text}\r\n");
     let _ = stderr.flush();

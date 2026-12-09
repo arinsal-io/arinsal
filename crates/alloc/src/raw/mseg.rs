@@ -1,47 +1,92 @@
-//! Port of erts/emulator/sys/common/erl_mseg.c (aligned_mseg_allctr, ERTS_MSEG_LOCK),
-//! OTP-29.1.1.
+//! Port of erts/emulator/sys/common/erl_mseg.c (ErtsMsegAllctr_t, ErtsAlgndMsegAllctr_t,
+//! aligned_mseg_allctr, ERTS_MSEG_ALLCTR_IX, ERTS_MSEG_LOCK/ERTS_MSEG_UNLOCK), OTP-29.1.1.
 
-use crate::instances::thread_alloc_ix;
-use crate::mseg::{ErtsMsegInit, MsegAllocator};
+use crate::ethread::ErtsMtx;
+use crate::mseg::ErtsMsegAllctrState;
 use std::cell::UnsafeCell;
-use std::sync::OnceLock;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-#[repr(align(128))]
-struct AlignedMsegAllocator {
-    allocator: UnsafeCell<MsegAllocator>,
-    lock: parking_lot::Mutex<()>,
-    thread_safe: bool,
+/// `ErtsMsegAllctr_t`: `is_thread_safe` and `mtx`, read before the lock is taken; every other
+/// field is behind `ERTS_MSEG_LOCK` (or owned by the scheduler of index `ix`).
+pub(crate) struct ErtsMsegAllctr {
+    is_thread_safe: bool,
+    mtx: ErtsMtx,
+    state: UnsafeCell<ErtsMsegAllctrState>,
 }
 
-// SAFETY: each normal scheduler index has a single registered owner.
-// The global and dirty indexes all take their per-instance mutex.
-unsafe impl Sync for AlignedMsegAllocator {}
+// SAFETY: `state` is reached only through [`with_mseg_allctr`]: under `mtx` for a thread-safe
+// instance, by the scheduler owning its index otherwise (`ERTS_DBG_MA_CHK_THR_ACCESS`).
+unsafe impl Sync for ErtsMsegAllctr {}
 
-static ALIGNED_MSEG_ALLCTR: OnceLock<Box<[AlignedMsegAllocator]>> = OnceLock::new();
+/// `sizeof(ErtsAlgndMsegAllctr_t)`: `ErtsMsegAllctr_t` in a union with
+/// `char align__[ERTS_ALC_CACHE_LINE_ALIGN_SIZE(sizeof(ErtsMsegAllctr_t))]`.
+const ALGND_MSEG_ALLCTR_SIZE: usize =
+    crate::typed::erts_alc_cache_line_align_size(size_of::<ErtsMsegAllctr>());
 
+const _: () = assert!(align_of::<ErtsMsegAllctr>() <= crate::typed::ERTS_CACHE_LINE_SIZE);
+
+/// `aligned_mseg_allctr`: the cache-line aligned `ErtsAlgndMsegAllctr_t` array.
+static ALIGNED_MSEG_ALLCTR: AtomicUsize = AtomicUsize::new(0);
+/// `no_mseg_allocators`.
+static NO_MSEG_ALLOCATORS: AtomicUsize = AtomicUsize::new(0);
+
+/// The `ErtsAlgndMsegAllctr_t` array of `erts_mseg_init`: `no` instances in one `malloc` block
+/// rounded up to a cache line, never freed; instance `i` is `init(i)`. Thread-safe instances
+/// get their `erts_mtx_init`.
 // Port of erts/emulator/sys/common/erl_mseg.c (erts_mseg_init), OTP-29.1.1.
-pub(crate) fn erts_mseg_init(schedulers: usize, dirty: usize, init: &ErtsMsegInit) {
-    crate::mmap::erts_mmap_init(init.dflt_mmap, init.literal_mmap);
-    let config = init.cache;
-    let instances = (0..=schedulers + dirty)
-        .map(|ix| AlignedMsegAllocator {
-            allocator: UnsafeCell::new(MsegAllocator::new(ix, config)),
-            lock: parking_lot::Mutex::new(()),
-            thread_safe: ix == 0 || ix > schedulers,
-        })
-        .collect();
-    assert!(
-        ALIGNED_MSEG_ALLCTR.set(instances).is_ok(),
-        "mseg already initialized"
-    );
+pub(crate) fn aligned_mseg_allctr_init(
+    no: usize,
+    mut init: impl FnMut(usize) -> (bool, ErtsMsegAllctrState),
+) {
+    use crate::typed::ERTS_CACHE_LINE_SIZE;
+    assert_eq!(ALIGNED_MSEG_ALLCTR.load(Relaxed), 0, "erts_mseg_init ran");
+    let block = crate::raw::erts_sys_alloc(ALGND_MSEG_ALLCTR_SIZE * no + ERTS_CACHE_LINE_SIZE - 1);
+    assert!(!block.is_null(), "erts_mseg_init: out of memory");
+    let mut x = block.expose_provenance();
+    if x & (ERTS_CACHE_LINE_SIZE - 1) != 0 {
+        x = (x & !(ERTS_CACHE_LINE_SIZE - 1)) + ERTS_CACHE_LINE_SIZE;
+    }
+    for i in 0..no {
+        let (is_thread_safe, state) = init(i);
+        let ma =
+            std::ptr::with_exposed_provenance_mut::<ErtsMsegAllctr>(x + i * ALGND_MSEG_ALLCTR_SIZE);
+        // SAFETY: slot `i` lies inside the block allocated above (`no` slots of
+        // `ALGND_MSEG_ALLCTR_SIZE` after the cache-line round-up) and is cache-line aligned;
+        // nothing reads it before `ALIGNED_MSEG_ALLCTR` is published below.
+        unsafe {
+            ma.write(ErtsMsegAllctr {
+                is_thread_safe,
+                mtx: ErtsMtx::new(),
+                state: UnsafeCell::new(state),
+            })
+        };
+    }
+    NO_MSEG_ALLOCATORS.store(no, Relaxed);
+    ALIGNED_MSEG_ALLCTR.store(x, Relaxed);
 }
 
-pub(crate) fn with_mseg_allocator<R>(ix: usize, f: impl FnOnce(&mut MsegAllocator) -> R) -> R {
-    let instances = ALIGNED_MSEG_ALLCTR.get().expect("erts_mseg_init ran");
-    let instance = &instances[ix];
-    let _lock = instance.thread_safe.then(|| instance.lock.lock());
-    assert!(instance.thread_safe || ix == thread_alloc_ix());
-    // SAFETY: an unlocked slot is used only by its registered owner. Locked slots hold
-    // their mutex for the call. Callers never reenter mseg from within the same slot.
-    f(unsafe { &mut *instance.allocator.get() })
+/// `ERTS_MSEG_ALLCTR_IX(IX)`.
+#[inline]
+pub(crate) fn erts_mseg_allctr_ix(ix: usize) -> &'static ErtsMsegAllctr {
+    let base = ALIGNED_MSEG_ALLCTR.load(Relaxed);
+    assert!(base != 0 && ix < NO_MSEG_ALLOCATORS.load(Relaxed));
+    // SAFETY: `aligned_mseg_allctr_init` wrote instance `ix` at this address and the array is
+    // never freed or moved.
+    unsafe {
+        &*std::ptr::with_exposed_provenance::<ErtsMsegAllctr>(base + ix * ALGND_MSEG_ALLCTR_SIZE)
+    }
+}
+
+/// `ERTS_MSEG_LOCK(ma)`, `f` on the instance, `ERTS_MSEG_UNLOCK(ma)`.
+#[inline]
+pub(crate) fn with_mseg_allctr<R>(
+    ma: &'static ErtsMsegAllctr,
+    f: impl FnOnce(&mut ErtsMsegAllctrState) -> R,
+) -> R {
+    let _lock = ma.is_thread_safe.then(|| Pin::static_ref(&ma.mtx).lock());
+    // SAFETY: a thread-safe instance is only touched under its `mtx`, held above; the others
+    // only by the scheduler of their index, the caller (erl_mseg.c ERTS_DBG_MA_CHK_THR_ACCESS).
+    // mseg never reenters itself while `f` runs.
+    f(unsafe { &mut *ma.state.get() })
 }

@@ -1,7 +1,6 @@
 //! Whole-installation operand differential test against OTP's `beam_disasm`.
 
-#[path = "../../../../erl_main/src/disasm.rs"]
-mod disasm;
+use super::disasm;
 
 #[test]
 #[ignore = "slow (~40 s): full operand cross-check of all OTP/Elixir modules; run with --ignored"]
@@ -37,5 +36,5 @@ fn all_installed_modules_match_beam_disasm_operands() {
         return;
     }
     crate::common::init_test_runtime();
-    disasm::command(&["--check-all".into()]).unwrap();
+    disasm::check_all().unwrap();
 }

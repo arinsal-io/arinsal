@@ -21,11 +21,11 @@ const TYPES: [EthrRwMutexType; 3] = [
 /// Boot the runtime with `+S main_threads` and `+rg groups`: erl_start's `erts_thr_late_init`
 /// then sets up ethread with `groups` reader groups and `main_threads` main threads.
 fn boot(groups: u16, main_threads: u16) {
-    arinsal_args::configure_emulator_flags(arinsal_args::EmulatorFlags {
-        reader_groups_limit: Some(usize::from(groups.max(1))),
-        ..Default::default()
-    });
-    arinsal_vm::nif_test_support::start_test_schedulers(usize::from(main_threads));
+    let groups = groups.max(1).to_string();
+    arinsal_vm::nif_test_support::start_test_schedulers_with(
+        usize::from(main_threads),
+        &["-rg", &groups],
+    );
 }
 
 /// The topology of the old `ethr_late_init(3, 8)`.
@@ -546,13 +546,7 @@ fn thread_created_on_a_bound_scheduler_is_unbound() {
         eprintln!("skipped: one CPU, binding cannot be observed");
         return;
     }
-    arinsal_args::configure_scheduler_options(arinsal_args::ActiveSchedulerOptions(
-        arinsal_args::SchedulerOptions {
-            bind_type: Some("db".into()),
-            ..Default::default()
-        },
-    ));
-    arinsal_vm::nif_test_support::start_test_schedulers(2);
+    arinsal_vm::nif_test_support::start_test_schedulers_with(2, &["-sbt", "db"]);
     let deadline = Instant::now() + Duration::from_secs(30);
     let (own, child) = loop {
         let (own, child) = arinsal_vm::nif_test_support::run_on_scheduler(1, || {

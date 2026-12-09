@@ -13,11 +13,11 @@ mod cond;
 #[path = "thread/raw.rs"]
 mod thread;
 
+pub use arinsal_thr_progress::ethread::{ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set};
 pub use cond::{EthrCond, ethr_cond_destroy, ethr_cond_wait};
 pub use thread::{
     ETHR_THR_NAME_MAX, EthrInitData, EthrThrOpts, ThrFunc, ethr_install_exit_handler,
     ethr_run_exit_handlers__, ethr_sigmask, ethr_thr_create, ethr_thr_exit, ethr_thr_join,
-    ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
 };
 
 pub use arinsal_thr_progress::ethread::{

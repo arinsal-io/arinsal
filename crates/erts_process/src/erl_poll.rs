@@ -6,6 +6,7 @@
 
 mod raw;
 
+use arinsal_thr_progress::ErtsThrPrgrData;
 #[cfg(target_os = "linux")]
 use rustix::buffer::spare_capacity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -77,6 +78,9 @@ pub struct PollWaitBuffer {
 // Port of erts/emulator/sys/common/erl_check_io.c (ErtsPollThread), OTP-29.1.1.
 pub struct ErtsPollThread {
     ps: PollSet,
+    /// `psi->tpd`: the managed tpd of the thread that waits on this record, set by
+    /// `erts_create_pollset_thread`; null for scheduler polling (erl_process.c:8767).
+    tpd: raw::PsiTpd,
     /// The native poll results and reusable wait storage owned by this poll thread.
     pub buffers: Mutex<Option<PollThreadBuffers>>,
 }
@@ -99,6 +103,7 @@ impl ErtsPollThread {
     pub fn new(pollset: Arc<ErtsPollSet>, wait: PollWaitBuffer) -> Self {
         Self {
             ps: PollSet::Kernel(pollset),
+            tpd: raw::PsiTpd::new(),
             buffers: Mutex::new(Some(PollThreadBuffers {
                 wait,
                 events: Vec::with_capacity(EVENT_CAPACITY),
@@ -110,6 +115,7 @@ impl ErtsPollThread {
     pub fn fallback() -> Self {
         Self {
             ps: PollSet::Fallback(fallback::set()),
+            tpd: raw::PsiTpd::new(),
             buffers: Mutex::new(None),
         }
     }
@@ -120,6 +126,12 @@ impl ErtsPollThread {
             unreachable!("native poll loop requires a kernel pollset")
         };
         pollset
+    }
+
+    /// `psi->tpd`, read by the thread that waits on this record.
+    #[inline]
+    pub fn tpd(&self) -> Option<&'static ErtsThrPrgrData> {
+        self.tpd.get()
     }
 
     /// Whether this thread waits in the fallback pollset.
@@ -159,13 +171,19 @@ pub fn init_poll_threads(
 }
 
 /// Get the poll thread record at its OTP index. A runtime without I/O has no poll threads.
-// Port of erts/emulator/sys/common/erl_check_io.c (erts_create_pollset_thread), OTP-29.1.1.
+// Port of erts/emulator/sys/common/erl_check_io.c:1927 (erts_create_pollset_thread),
+// OTP-29.1.1: `psiv[id].tpd = tpd`, by the thread that then waits on the record.
 pub fn erts_create_pollset_thread(
     id: i32,
     scheduler_polling: bool,
+    tpd: Option<&'static ErtsThrPrgrData>,
 ) -> Option<&'static ErtsPollThread> {
     let offset = 1 + i32::from(scheduler_polling);
-    PSIV.get().map(|threads| &threads[(id + offset) as usize])
+    PSIV.get().map(|threads| {
+        let psi = &threads[(id + offset) as usize];
+        psi.tpd.set(tpd);
+        psi
+    })
 }
 
 /// Initialize the `select(2)` fallback pollset before the I/O threads start.
@@ -462,6 +480,7 @@ fn erts_poll_control_inner(
 pub fn erts_poll_wait(
     pollset: &ErtsPollSet,
     wait_buffer: &mut PollWaitBuffer,
+    tpd: Option<&'static ErtsThrPrgrData>,
     timeout_time: i64,
     results: &mut Vec<ErtsPollEvent>,
 ) -> io::Result<()> {
@@ -470,8 +489,13 @@ pub fn erts_poll_wait(
     let is_woken = control.wake_read.is_some()
         && control.wakeup_state.load(Ordering::Acquire) != ERTS_POLL_NOT_WOKEN;
     let do_wait = !is_woken && timeout_time != ERTS_POLL_NO_TIMEOUT;
-    let timeout_time = if do_wait {
-        arinsal_thr_progress::erts_thr_progress_prepare_wait();
+    // erl_poll.c:1954: `tpd = tpd ? tpd : erts_thr_prgr_data(NULL)`.
+    let tpd = do_wait.then(|| {
+        tpd.or_else(arinsal_thr_progress::erts_thr_progress_data)
+            .expect("erts_poll_wait on a managed thread")
+    });
+    let timeout_time = if let Some(tpd) = tpd {
+        arinsal_thr_progress::erts_thr_progress_prepare_wait(tpd);
         crate::msacc::erts_msacc_set_state(crate::MsaccState::Sleep);
         timeout_time
     } else {
@@ -486,8 +510,8 @@ pub fn erts_poll_wait(
             break res;
         }
     };
-    if do_wait {
-        arinsal_thr_progress::erts_thr_progress_finalize_wait();
+    if let Some(tpd) = tpd {
+        arinsal_thr_progress::erts_thr_progress_finalize_wait(tpd);
         crate::msacc::erts_msacc_set_state(crate::MsaccState::CheckIo);
     }
     if control.wake_read.is_some() {
@@ -733,8 +757,8 @@ mod wakeup_tests {
         assert_eq!(read_fd(read, &mut bytes).unwrap(), 1);
 
         erts_poll_interrupt(&pollset, false).unwrap();
-        let error =
-            erts_poll_wait(&pollset, &mut wait, ERTS_POLL_NO_TIMEOUT, &mut events).unwrap_err();
+        let error = erts_poll_wait(&pollset, &mut wait, None, ERTS_POLL_NO_TIMEOUT, &mut events)
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(
             pollset.control.wakeup_state.load(Ordering::Relaxed),
@@ -743,8 +767,8 @@ mod wakeup_tests {
 
         erts_poll_interrupt(&pollset, false).unwrap();
         erts_poll_interrupt(&pollset, true).unwrap();
-        let error =
-            erts_poll_wait(&pollset, &mut wait, ERTS_POLL_NO_TIMEOUT, &mut events).unwrap_err();
+        let error = erts_poll_wait(&pollset, &mut wait, None, ERTS_POLL_NO_TIMEOUT, &mut events)
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert!(events.is_empty());
         assert_eq!(
@@ -796,8 +820,11 @@ mod wakeup_tests {
 /// [`erts_poll_wait`]) and return the ready descriptors with their events. Called by the
 /// standard aux thread, which sleeps in it.
 // Port of erts/emulator/sys/common/erl_poll.c (erts_poll_wait_flbk), OTP-29.1.1.
-pub fn erts_poll_wait_flbk(timeout_time: i64) -> Vec<(RawFd, u32)> {
-    fallback::wait(timeout_time)
+pub fn erts_poll_wait_flbk(
+    tpd: Option<&'static ErtsThrPrgrData>,
+    timeout_time: i64,
+) -> Vec<(RawFd, u32)> {
+    fallback::wait(tpd, timeout_time)
 }
 
 /// `erts_poll_info` `memory_size` of the nkp/poll fallback set.
@@ -1215,7 +1242,10 @@ mod fallback {
     // Port of erts_poll_wait (poll) in erts/emulator/sys/common/erl_poll.c, OTP-29.1.1:
     // apply queued updates, poll(2), then collect the results; an interrupted poll returns
     // no events and the caller (the aux thread loop) checks its work and polls again.
-    pub(super) fn wait(timeout_time: i64) -> Vec<(RawFd, u32)> {
+    pub(super) fn wait(
+        tpd: Option<&'static super::ErtsThrPrgrData>,
+        timeout_time: i64,
+    ) -> Vec<(RawFd, u32)> {
         let set = set();
         let mut ready = Vec::new();
         lock(set);
@@ -1243,8 +1273,13 @@ mod fallback {
         };
         // erl_poll.c:1955,2001: only the blocking poll counts as a thread progress wait; the
         // aux thread handles the returned events with a confirmed progress value.
-        if do_wait {
-            arinsal_thr_progress::erts_thr_progress_prepare_wait();
+        // erl_poll.c:1954: `tpd = tpd ? tpd : erts_thr_prgr_data(NULL)`.
+        let tpd = do_wait.then(|| {
+            tpd.or_else(arinsal_thr_progress::erts_thr_progress_data)
+                .expect("erts_poll_wait on a managed thread")
+        });
+        if let Some(tpd) = tpd {
+            arinsal_thr_progress::erts_thr_progress_prepare_wait(tpd);
             crate::msacc::erts_msacc_set_state(crate::MsaccState::Sleep);
         }
         // check_fd_events: ppoll on Linux (HAVE_PPOLL), select on Darwin, with the same
@@ -1265,8 +1300,8 @@ mod fallback {
                 break res;
             }
         };
-        if do_wait {
-            arinsal_thr_progress::erts_thr_progress_finalize_wait();
+        if let Some(tpd) = tpd {
+            arinsal_thr_progress::erts_thr_progress_finalize_wait(tpd);
             crate::msacc::erts_msacc_set_state(crate::MsaccState::CheckIo);
         }
         woke_up(&set.ps.wakeup_state);

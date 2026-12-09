@@ -1,7 +1,9 @@
 //! Iterative comparison and object sizing.
 // Port of erts/emulator/beam/utils.c, OTP-29.1.1.
 use crate::FunRef;
+use crate::bignum::{BIG_ARITY_FLOAT_MAX, big_to_double, double_to_big};
 use crate::raw::estack::{ErtsEStack, read_size_word};
+use crate::raw::with_bignum_digits;
 use crate::raw::{
     Cons, WStackDefault, WordStack, boxed_header, boxed_word, eq_array_words,
     eq_boxed_payload_words, eq_map_arrays, fun_view, hashmap_iterator_init, hashmap_iterator_next,
@@ -12,7 +14,6 @@ use crate::{
     ARITY, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FLOAT, FUN, HEAP_BITS, Identity, MAP,
     NEG_BIG, POS_BIG, RECORD, REF, SUB_BITS, Term, TermKind, global_atoms,
 };
-use smallvec::SmallVec;
 use std::mem::MaybeUninit;
 
 /// Add two small integers, preserving their tag and detecting 60-bit overflow.
@@ -51,76 +52,6 @@ pub fn small_mul(a: Term, b: Term) -> Option<Term> {
         .and_then(Term::small)
 }
 
-fn number(term: Term) -> Option<Number> {
-    if let Some(n) = term.as_small() {
-        return Some(Number::Integer(Integer::Small(n)));
-    }
-    let h = term.header()?;
-    // SAFETY: A live boxed number is laid out according to its header.
-    let p = unsafe { term.raw_ptr() };
-    match h & 63 {
-        FLOAT => {
-            // SAFETY: A float reserves header plus one payload word.
-            Some(Number::Float(f64::from_bits(unsafe { *p.add(1) })))
-        }
-        POS_BIG | NEG_BIG => {
-            let mut digits = SmallVec::new();
-            term.with_bignum_digits_mut(|words| digits.extend_from_slice(words))?;
-            Some(Number::Integer(Integer::Big {
-                negative: h & 63 == NEG_BIG,
-                digits,
-            }))
-        }
-        _ => None,
-    }
-}
-enum Number {
-    Integer(Integer),
-    Float(f64),
-}
-enum Integer {
-    Small(i64),
-    Big {
-        negative: bool,
-        digits: SmallVec<[u64; 4]>,
-    },
-}
-impl Integer {
-    fn negative(&self) -> bool {
-        match self {
-            Self::Small(n) => *n < 0,
-            Self::Big { negative, .. } => *negative,
-        }
-    }
-
-    fn zero(&self) -> bool {
-        match self {
-            Self::Small(n) => *n == 0,
-            Self::Big { digits, .. } => digits.is_empty() || digits.iter().all(|d| *d == 0),
-        }
-    }
-
-    fn magnitude_len(&self) -> usize {
-        match self {
-            Self::Small(n) => usize::from(*n != 0),
-            Self::Big { digits, .. } => digits.len(),
-        }
-    }
-
-    fn magnitude_digit(&self, index: usize) -> u64 {
-        match self {
-            Self::Small(n) => {
-                if index == 0 {
-                    n.unsigned_abs()
-                } else {
-                    0
-                }
-            }
-            Self::Big { digits, .. } => digits.get(index).copied().unwrap_or(0),
-        }
-    }
-}
-
 /// `x < y ? -1 : x > y ? 1 : 0`, the three-way result of erts' `I_comp`, `erts_float_comp` and
 /// the `a < b ? -1 : 1` branches of `erts_cmp_compound`.
 #[inline(always)]
@@ -129,142 +60,41 @@ fn sign3<T: PartialOrd>(x: T, y: T) -> isize {
 }
 
 // Port of erts/emulator/beam/big.c (I_comp), OTP-29.1.1: size first, then digits from the top.
-fn cmp_magnitude(a: &Integer, b: &Integer) -> isize {
-    let alen = a.magnitude_len();
-    let blen = b.magnitude_len();
-    if alen != blen {
-        return sign3(alen, blen);
+fn i_comp(x: &[u64], y: &[u64]) -> isize {
+    if x.len() != y.len() {
+        return sign3(x.len(), y.len());
     }
-    for index in (0..alen).rev() {
-        let (x, y) = (a.magnitude_digit(index), b.magnitude_digit(index));
+    for (x, y) in x.iter().rev().zip(y.iter().rev()) {
         if x != y {
-            return sign3(x, y);
+            return sign3(*x, *y);
         }
     }
     0
+}
+
+// Port of erts/emulator/beam/big.c (big_comp), OTP-29.1.1.
+fn big_comp(x: &[u64], x_negative: bool, y: &[u64], y_negative: bool) -> isize {
+    if x_negative != y_negative {
+        return if x_negative { -1 } else { 1 };
+    }
+    let magnitude = i_comp(x, y);
+    if x_negative { -magnitude } else { magnitude }
 }
 
 /// Compare integer magnitudes without considering signs.
 ///
 /// Port of erts/emulator/beam/erl_arith.c:1208 (`big_ucomp`), OTP-29.1.1.
 pub fn integer_magnitude_cmp(a: Term, b: Term) -> Option<isize> {
-    match (number(a)?, number(b)?) {
-        (Number::Integer(a), Number::Integer(b)) => Some(cmp_magnitude(&a, &b)),
-        _ => None,
+    fn with_magnitude<R>(term: Term, f: impl FnOnce(&[u64]) -> R) -> Option<R> {
+        if let Some(small) = term.as_small() {
+            let digit = [small.unsigned_abs()];
+            return Some(f(&digit[..usize::from(small != 0)]));
+        }
+        with_bignum_digits(term, |digits, _| f(digits))
     }
+    with_magnitude(a, |x| with_magnitude(b, |y| i_comp(x, y)))?
 }
 
-fn integer_cmp(a: &Integer, b: &Integer) -> isize {
-    if a.zero() && b.zero() {
-        return 0;
-    }
-    match (a.negative(), b.negative()) {
-        (true, false) => -1,
-        (false, true) => 1,
-        (negative, _) => {
-            let order = cmp_magnitude(a, b);
-            if negative { -order } else { order }
-        }
-    }
-}
-
-fn integer_float_cmp(n: &Integer, f: f64) -> isize {
-    if f.is_nan() {
-        return -1;
-    }
-    if f.is_infinite() {
-        return if f.is_sign_positive() { -1 } else { 1 };
-    }
-    if f == 0.0 {
-        return if n.zero() {
-            0
-        } else if n.negative() {
-            -1
-        } else {
-            1
-        };
-    }
-    let n_negative = n.negative();
-    let f_negative = f.is_sign_negative();
-    if n_negative != f_negative {
-        return if n_negative { -1 } else { 1 };
-    }
-
-    // Compare unsigned limb magnitudes with the exact IEEE-754 significand.
-    let bits = f.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32;
-    let mantissa = bits & ((1_u64 << 52) - 1);
-    let (significand, shift) = if exponent == 0 {
-        (mantissa, -1074)
-    } else {
-        (mantissa | (1_u64 << 52), exponent - 1023 - 52)
-    };
-    let magnitude_order = if shift >= 0 {
-        let shift = shift as usize;
-        let base = shift / 64;
-        let offset = shift % 64;
-        let shifted = (significand as u128) << offset;
-        let low = shifted as u64;
-        let high = (shifted >> 64) as u64;
-        let high_index = if high != 0 { base + 1 } else { base };
-        let size_order = sign3(n.magnitude_len(), high_index + 1);
-        if size_order != 0 {
-            size_order
-        } else {
-            let mut order = 0;
-            for index in (0..=high_index).rev() {
-                let float_digit = if index == base {
-                    low
-                } else if index == base + 1 {
-                    high
-                } else {
-                    0
-                };
-                let digit = n.magnitude_digit(index);
-                if digit != float_digit {
-                    order = sign3(digit, float_digit);
-                    break;
-                }
-            }
-            order
-        }
-    } else {
-        let fractional_bits = (-shift) as usize;
-        let float_exponent =
-            (63 - significand.leading_zeros() as usize) as i32 - fractional_bits as i32;
-        if n.zero() {
-            -1
-        } else if float_exponent < 0 {
-            1
-        } else {
-            let integer_bits = (n.magnitude_len() - 1) * 64
-                + (64 - n.magnitude_digit(n.magnitude_len() - 1).leading_zeros() as usize);
-            let float_bits = float_exponent as usize + 1;
-            let bits_order = sign3(integer_bits, float_bits);
-            if bits_order != 0 {
-                bits_order
-            } else {
-                let floor = significand >> fractional_bits;
-                let floor_order = cmp_magnitude(n, &Integer::Small(floor as i64));
-                if floor_order != 0 {
-                    floor_order
-                } else {
-                    let fractional_mask = (1_u64 << fractional_bits) - 1;
-                    if significand & fractional_mask == 0 {
-                        0
-                    } else {
-                        -1
-                    }
-                }
-            }
-        }
-    };
-    if n_negative {
-        -magnitude_order
-    } else {
-        magnitude_order
-    }
-}
 // Port of erts/emulator/beam/erl_utils.h (erts_float_exact_sortable, erts_float_comp),
 // OTP-29.1.1: exact order sorts the IEEE bits as unsigned (-0.0 < 0.0), loose order is `<`/`==`.
 #[inline(always)]
@@ -284,54 +114,102 @@ fn float_cmp(a: f64, b: f64, exact: bool) -> isize {
     }
 }
 
+/// Two numbers: the `_NUMBER_CODE` switch, and the same-type bignum and float cases.
+/// Exact order puts every integer before every float without reading the values.
+// Port of erts/emulator/beam/utils.c (erts_cmp_compound: mixed_types, `_NUMBER_CODE`),
+// OTP-29.1.1.
 fn number_cmp(a: Term, b: Term, exact: bool) -> isize {
-    // erts dispatches by the boxed numeric header before decoding either payload.
-    // Exact ordering can therefore resolve integer/float pairs without reading them.
-    // Port of erts/emulator/beam/utils.c:2110-2144 (erts_cmp_compound), OTP-29.1.1.
-    if let (Some(a_header), Some(b_header)) = (a.header(), b.header()) {
-        let (a_tag, b_tag) = (a_header & 63, b_header & 63);
-        if matches!(a_tag, POS_BIG | NEG_BIG) && matches!(b_tag, POS_BIG | NEG_BIG) {
-            return bignum_cmp(a, b, a_tag == NEG_BIG, b_tag == NEG_BIG)
-                .expect("both terms have bignum headers");
-        }
-    }
-    if exact {
-        let a_float = a.header().is_some_and(|header| header & 63 == FLOAT);
-        let b_float = b.header().is_some_and(|header| header & 63 == FLOAT);
-        if a_float != b_float {
-            return if a_float { 1 } else { -1 };
-        }
-    }
-    match (number(a).unwrap(), number(b).unwrap()) {
-        (Number::Integer(a), Number::Integer(b)) => integer_cmp(&a, &b),
-        (Number::Float(a), Number::Float(b)) => float_cmp(a, b, exact),
-        (Number::Integer(_), Number::Float(_)) if exact => -1,
-        (Number::Float(_), Number::Integer(_)) if exact => 1,
-        (Number::Integer(a), Number::Float(b)) => integer_float_cmp(&a, b),
-        (Number::Float(a), Number::Integer(b)) => -integer_float_cmp(&b, a),
+    match (a.as_small(), b.as_small()) {
+        (Some(x), Some(y)) => sign3(x, y),
+        (Some(x), None) => match b.float_value() {
+            // SMALL_FLOAT
+            Some(_) if exact => -1,
+            Some(f) => small_float_cmp(x, f),
+            // SMALL_BIG: a bignum is outside the small range, so its sign decides.
+            None => {
+                if b.is_negative_bignum() {
+                    1
+                } else {
+                    -1
+                }
+            }
+        },
+        (None, Some(y)) => match a.float_value() {
+            // FLOAT_SMALL
+            Some(_) if exact => 1,
+            Some(f) => -small_float_cmp(y, f),
+            // BIG_SMALL
+            None => {
+                if a.is_negative_bignum() {
+                    -1
+                } else {
+                    1
+                }
+            }
+        },
+        (None, None) => match (a.float_value(), b.float_value()) {
+            (Some(x), Some(y)) => float_cmp(x, y, exact),
+            (Some(_), None) if exact => 1,
+            (None, Some(_)) if exact => -1,
+            // FLOAT_BIG
+            (Some(f), None) => -big_float_cmp(b, f),
+            // BIG_FLOAT
+            (None, Some(f)) => big_float_cmp(a, f),
+            (None, None) => with_bignum_digits(a, |x, x_negative| {
+                with_bignum_digits(b, |y, y_negative| big_comp(x, x_negative, y, y_negative))
+            })
+            .flatten()
+            .expect("both numbers are bignums"),
+        },
     }
 }
 
-// Port of erts/emulator/beam/big.c:3375-3391 (big_comp), OTP-29.1.1.
-// Compare the heap digits in place; materializing another digit vector adds two copies.
-fn bignum_cmp(a: Term, b: Term, a_negative: bool, b_negative: bool) -> Option<isize> {
-    if a_negative != b_negative {
-        return Some(if a_negative { -1 } else { 1 });
+const MAX_LOSSLESS_FLOAT: f64 = ((1_i64 << 53) - 2) as f64;
+const MIN_LOSSLESS_FLOAT: f64 = -MAX_LOSSLESS_FLOAT;
+
+// Port of erts/emulator/beam/utils.c (erts_cmp_compound: SMALL_FLOAT, 64-bit words),
+// OTP-29.1.1. FLOAT_SMALL is its mirror image.
+fn small_float_cmp(small: i64, f: f64) -> isize {
+    if f < MAX_LOSSLESS_FLOAT && f > MIN_LOSSLESS_FLOAT {
+        // The float is within the no loss limit.
+        float_cmp(small as f64, f, false)
+    } else if f > (crate::MAX_SMALL + 1) as f64 {
+        -1
+    } else if f < (crate::MIN_SMALL - 1) as f64 {
+        1
+    } else {
+        // The float is an integer of a word, but less precise.
+        sign3(small, f as i64)
     }
-    let magnitude = a.with_bignum_digits_mut(|left| {
-        b.with_bignum_digits_mut(|right| {
-            if left.len() != right.len() {
-                return sign3(left.len(), right.len());
+}
+
+// Port of erts/emulator/beam/utils.c (erts_cmp_compound: BIG_FLOAT), OTP-29.1.1.
+fn big_float_cmp(big: Term, f: f64) -> isize {
+    with_bignum_digits(big, |x, negative| {
+        let sign = if negative { -1 } else { 1 };
+        let arity = x.len();
+        let pow2 = |digits: usize| 2f64.powi((digits * 64) as i32);
+        if f < (crate::MAX_SMALL + 1) as f64 && f > (crate::MIN_SMALL - 1) as f64 {
+            // The float is within the small range.
+            sign
+        } else if arity > BIG_ARITY_FLOAT_MAX || pow2(arity - 1) > f.abs() {
+            // The size of the bignum shows that it is bigger than the absolute float.
+            sign
+        } else if arity < BIG_ARITY_FLOAT_MAX && pow2(arity) - 1.0 < f.abs() {
+            // The size of the bignum shows that it is smaller than the absolute float.
+            if f < 0.0 { 1 } else { -1 }
+        } else if f < MAX_LOSSLESS_FLOAT && f > MIN_LOSSLESS_FLOAT {
+            match big_to_double(x, negative) {
+                Some(d) => float_cmp(d, f, false),
+                None => sign,
             }
-            for (x, y) in left.iter().rev().zip(right.iter().rev()) {
-                if x != y {
-                    return sign3(*x, *y);
-                }
-            }
-            0
-        })
-    })??;
-    Some(if a_negative { -magnitude } else { magnitude })
+        } else {
+            let mut big_buf = [0; BIG_ARITY_FLOAT_MAX];
+            let ds = double_to_big(f, &mut big_buf);
+            big_comp(x, negative, &big_buf[..ds], f < 0.0)
+        }
+    })
+    .expect("BIG_FLOAT has a bignum")
 }
 
 // Port of erts/emulator/beam/erl_bits.h:560 (erts_cmp_bits) and erl_bits.c:2293 (erts_cmp_bits__),

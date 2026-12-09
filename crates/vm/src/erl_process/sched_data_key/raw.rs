@@ -51,6 +51,7 @@ pub(crate) fn erts_init_scheduler_data(
 ) {
     let normal: &'static [ErtsSchedulerData] = Box::leak(normal.into_boxed_slice());
     for esdp in normal {
+        esdp.init_aux_work_data_esdp();
         esdp.initialize_random_state();
         esdp.runq().set_scheduler(esdp);
     }
@@ -65,6 +66,7 @@ pub(crate) fn erts_init_scheduler_data(
     let dirty_slice: &'static [ErtsSchedulerData] = Box::leak(dirty_all.into_boxed_slice());
     let (dcpu, dio) = dirty_slice.split_at(dcpu_len);
     for (ix, esdp) in dcpu.iter().enumerate() {
+        esdp.init_aux_work_data_esdp();
         esdp.initialize_random_state();
         if ix == 0 {
             // erl_process.c:6015-6021: multi-scheduling block finds dirty scheduler 1 here.
@@ -72,6 +74,7 @@ pub(crate) fn erts_init_scheduler_data(
         }
     }
     for (ix, esdp) in dio.iter().enumerate() {
+        esdp.init_aux_work_data_esdp();
         esdp.initialize_random_state();
         if ix == 0 {
             esdp.runq().set_scheduler(esdp);

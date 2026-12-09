@@ -170,8 +170,9 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
     c_p: *mut Process,
     esdp: &ErtsSchedulerData,
     reds: &mut i32,
-    exit: &mut crate::proc_create::ExitCont,
+    pectxt: &mut crate::proc_create::ErtsProcExitContext,
 ) -> bool {
+    use crate::proc_create::ErtsProcExitContext;
     use arinsal_term::atoms::NOPROC;
 
     // SAFETY: the exit continuation holds MAIN. Each field projection ends before a callback
@@ -184,6 +185,11 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
         let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
         let noproc = Term::atom(NOPROC);
         let limit = *reds * SIG_REDS_CNT_FACTOR;
+        // Nothing queued: done at the cost of one reduction, the queue state left as it is.
+        if sig_cont(c_p).next_nm_sig().is_none() {
+            *reds = 1;
+            return true;
+        }
         let mut cnt = 0;
         let mut yield_ = false;
         while cnt <= limit && !yield_ {
@@ -224,7 +230,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     cnt += crate::dist::handle_dist_spawn_reply_exiting(
                         &mut crate::CP::bif_p(c_p.cast()),
                         signal,
-                        exit,
+                        pectxt,
                     );
                     continue;
                 }
@@ -244,7 +250,11 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     let link =
                         crate::monitor_link::Link::from_signal_header(signal.into_raw().cast());
                     // erl_proc_sig_queue.c:7364 uses a local exit context with am_noproc.
-                    Process::erts_proc_exit_handle_link(c_p, link, noproc, &mut Default::default());
+                    Process::erts_proc_exit_handle_link(
+                        link,
+                        &mut ErtsProcExitContext::new(c_p, noproc),
+                        -1,
+                    );
                     continue;
                 }
                 // The in-flight unlink node becomes the acknowledgement, or is freed as-is.
@@ -270,26 +280,23 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 Signal::Monitor { half } => {
                     // The exit callback runs with noproc as its reason (erl_proc_sig_queue.c:7351).
                     Process::erts_proc_exit_handle_monitor(
-                        c_p,
                         half,
-                        noproc,
-                        &mut Default::default(),
-                        &mut Default::default(),
+                        &mut ErtsProcExitContext::new(c_p, noproc),
+                        -1,
                     );
                     cnt += 4;
                 }
                 Signal::DistLink(shared) => {
                     if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
                         Process::erts_proc_exit_handle_link(
-                            c_p,
                             link,
-                            noproc,
-                            &mut Default::default(),
+                            &mut ErtsProcExitContext::new(c_p, noproc),
+                            -1,
                         );
                     }
                 }
                 Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(&op),
-                Signal::PortLink(port) => crate::port::owner_exit(process.pid(), noproc, &[port]),
+                Signal::PortLink(port) => crate::port::owner_exit(process.pid(), noproc, port),
                 Signal::ProcessInfo(request) => {
                     crate::signals::reply_request_failure(esdp, &process, &request);
                 }

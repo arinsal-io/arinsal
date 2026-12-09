@@ -16,8 +16,12 @@ static INITIAL_SIZE: AtomicU32 = AtomicU32::new(8);
 
 /// Apply the positive size accepted by `erl_start -hpds` before starting schedulers.
 // Port of erts/emulator/beam/erl_process_dict.c (erts_pd_set_initial_size), OTP-29.1.1.
-pub(crate) fn erts_pd_set_initial_size(size: u32) {
-    INITIAL_SIZE.store(size.next_power_of_two(), Ordering::Relaxed);
+pub(crate) fn erts_pd_set_initial_size(size: i32) -> bool {
+    if size <= 0 {
+        return false;
+    }
+    INITIAL_SIZE.store((size as u32).next_power_of_two(), Ordering::Relaxed);
+    true
 }
 
 const UNDEFINED: Term = Term::atom(arinsal_term::atoms::UNDEFINED);

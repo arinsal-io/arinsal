@@ -10,10 +10,14 @@ build = "build.rs"
 [lints]
 workspace = true
 
+[features]
+# The inspection reader `disasm` for tests; only dev-dependencies enable it.
+test-support = ["dep:arinsal_etf", "arinsal_term/test-support"]
+
 [dependencies]
 arinsal_alloc = { path = "../alloc" }
 arinsal_beam.workspace = true
-arinsal_etf.workspace = true
+arinsal_etf = { workspace = true, optional = true }
 arinsal_external = { path = "../external" }
 arinsal_spec.workspace = true
 arinsal_term.workspace = true
@@ -21,6 +25,8 @@ flate2.workspace = true
 smallvec = "1.15.1"
 
 [dev-dependencies]
+arinsal_etf.workspace = true
+arinsal_term = { workspace = true, features = ["test-support"] }
 arinsal_test_child.workspace = true
 arinsal_difftest.workspace = true
 arinsal_vm = { path = "../vm" }

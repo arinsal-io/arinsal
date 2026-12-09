@@ -1111,7 +1111,7 @@ pub(super) fn tracer_hash_clear() {
 /// which an unmanaged thread delays with the handle kept here.
 pub(crate) struct TracerNifRef {
     tnif: NonNull<ErtsTracerNif>,
-    _delay: UnmanagedDelay<'static>,
+    _delay: UnmanagedDelay,
 }
 
 impl Deref for TracerNifRef {

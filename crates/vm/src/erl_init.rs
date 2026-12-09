@@ -2,7 +2,33 @@
 // Port of erts/emulator/beam/erl_init.c, OTP-29.1.1.
 
 use arinsal_beamops::CoverageMode;
-use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
+
+pub(crate) mod c_scan;
+mod erl_start;
+
+#[cfg(test)]
+pub(crate) use erl_start::early_init;
+pub use erl_start::erl_start;
+pub(crate) use erl_start::{ERTS_NODE_TAB_DELAY_GC_INFINITY, erl_start_init};
+
+// Port of erts/emulator/beam/erl_init.c (no_schedulers, no_schedulers_online,
+// no_dirty_cpu_schedulers, no_dirty_cpu_schedulers_online, no_dirty_io_schedulers), OTP-29.1.1:
+// the counts `early_init` derives from `-S`, `-SP`, `-SDcpu`, `-SDPcpu` and `-SDio`.
+pub(crate) static NO_SCHEDULERS: AtomicUsize = AtomicUsize::new(1);
+pub(crate) static NO_SCHEDULERS_ONLINE: AtomicUsize = AtomicUsize::new(1);
+pub(crate) static NO_DIRTY_CPU_SCHEDULERS: AtomicUsize = AtomicUsize::new(1);
+pub(crate) static NO_DIRTY_CPU_SCHEDULERS_ONLINE: AtomicUsize = AtomicUsize::new(1);
+pub(crate) static NO_DIRTY_IO_SCHEDULERS: AtomicUsize = AtomicUsize::new(10);
+
+// Port of erts/emulator/sys/unix/sys.c (ignore_break, replace_intr), set by erl_start's `-B`.
+pub(crate) static IGNORE_BREAK: AtomicBool = AtomicBool::new(false);
+pub(crate) static REPLACE_INTR: AtomicBool = AtomicBool::new(false);
+
+/// `erts_halt_flush_timeout` (erl_init.c, `-zhft`): milliseconds, negative for infinity.
+pub(crate) static ERTS_HALT_FLUSH_TIMEOUT: AtomicI64 = AtomicI64::new(-1);
 
 // Port of erts/emulator/beam/erl_init.c (global GC defaults), OTP-29.1.1.
 pub(crate) static H_MIN_SIZE: AtomicI32 = AtomicI32::new(233);
@@ -11,34 +37,13 @@ pub(crate) static H_MAX_SIZE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static H_MAX_FLAGS: AtomicU64 = AtomicU64::new(crate::process::MaxHeap::DEFAULT_FLAGS);
 pub(crate) static ERTS_MAX_GEN_GCS: AtomicU32 = AtomicU32::new(u16::MAX as u32);
 
-// Port of erts/emulator/beam/erl_init.c (erl_start, erl_init), OTP-29.1.1.
+/// `erl_init`'s rounding of the `-hms`/`-hmbs` minimum heap sizes to heap sizes.
+// Port of erts/emulator/beam/erl_init.c (erl_init: H_MIN_SIZE, BIN_VH_MIN_SIZE), OTP-29.1.1.
 fn init_heap_defaults() {
-    let emulator = arinsal_args::active_emulator_flags();
-    if let Some(words) = emulator.min_heap_size {
-        H_MIN_SIZE.store(
-            arinsal_term::erts_next_heap_size(words as usize, 0) as i32,
-            Ordering::Relaxed,
-        );
-    }
-    if let Some(words) = emulator.min_binary_heap_size {
-        BIN_VH_MIN_SIZE.store(
-            arinsal_term::erts_next_heap_size(words as usize, 0) as i32,
-            Ordering::Relaxed,
-        );
-    }
-    if let Some(words) = emulator.max_heap_size {
-        H_MAX_SIZE.store(words, Ordering::Relaxed);
-    }
-    let mut limit = crate::process::MaxHeap::default();
-    limit.kill = emulator.max_heap_kill.unwrap_or(limit.kill);
-    limit.log = emulator.max_heap_error_logger.unwrap_or(limit.log);
-    limit.include_shared_binaries = emulator
-        .max_heap_include_binaries
-        .unwrap_or(limit.include_shared_binaries);
-    H_MAX_FLAGS.store(limit.flags(), Ordering::Relaxed);
-    if let Ok(value) = std::env::var("ERL_FULLSWEEP_AFTER") {
-        ERTS_MAX_GEN_GCS.store(
-            u32::from(arinsal_args::atoi(&value) as u16),
+    for size in [&H_MIN_SIZE, &BIN_VH_MIN_SIZE] {
+        let words = size.load(Ordering::Relaxed) as usize;
+        size.store(
+            arinsal_term::erts_next_heap_size(words, 0) as i32,
             Ordering::Relaxed,
         );
     }
@@ -212,51 +217,23 @@ pub(crate) fn erts_is_initialized() -> bool {
     ERTS_INITIALIZED.load(Ordering::Acquire)
 }
 
-/// The `+fn` and `+pc` switches of `erl_start`'s argument loop, applied before `erl_init`
-/// reads them in `erts_init_sys_common_misc` and `io:printable_range/0`.
-// Port of erts/emulator/beam/erl_init.c:1370-1383, 1405-1468 (erl_start: -pc, -fn), OTP-29.1.1.
-fn set_filename_and_printable_flags(flags: &arinsal_args::EmulatorFlags) {
-    use crate::erl_sys_common_misc as misc;
-    if let Some(unicode) = flags.printable_unicode {
-        misc::erts_set_printable_characters(if unicode {
-            misc::ERL_PRINTABLE_CHARACTERS_UNICODE
-        } else {
-            misc::ERL_PRINTABLE_CHARACTERS_LATIN1
-        });
-    }
-    let Some(arg) = flags.filename_encoding.as_deref() else {
-        return;
-    };
-    let mut chars = arg.chars();
-    let encoding = match chars.next() {
-        Some('u') => misc::ERL_FILENAME_UTF8,
-        Some('l') => misc::ERL_FILENAME_LATIN1,
-        Some('a') => misc::ERL_FILENAME_UNKNOWN,
-        _ => unreachable!("arinsal_args admits only +fnu, +fnl and +fna"),
-    };
-    // `+fnl` takes no warning type: erl_init.c passes the default.
-    let warning = match (encoding, chars.next()) {
-        (misc::ERL_FILENAME_LATIN1, _) | (_, None | Some('w')) => {
-            misc::ERL_FILENAME_WARNING_WARNING
-        }
-        (_, Some('i')) => misc::ERL_FILENAME_WARNING_IGNORE,
-        (_, Some('e')) => misc::ERL_FILENAME_WARNING_ERROR,
-        _ => unreachable!("arinsal_args admits only the w, i and e warning types"),
-    };
-    misc::erts_set_user_requested_filename_encoding(encoding, warning);
-}
-
 /// `erl_init` (erl_init.c): initialises the runtime system in one ordered sequence on the
 /// main thread, before any module is loaded and before any scheduler thread exists. Returns
 /// the `Vm` handle that loads code.
 // Port of erts/emulator/beam/erl_init.c:248 (erl_init), OTP-29.1.1.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn erl_init(
-    root: std::path::PathBuf,
     ncpu: i32,
-    workers: usize,
-    scheduler_counts: (usize, usize, usize, usize),
-    debugger_support: bool,
-    line_breakpoints: bool,
+    proc_tab_sz: i32,
+    legacy_proc_tab: bool,
+    port_tab_sz: i32,
+    port_tab_sz_ignore_files: bool,
+    legacy_port_tab: bool,
+    sys_proc_outst_req_lim: u64,
+    time_correction: bool,
+    time_warp_mode: crate::erl_time_sup::ErtsTimeWarpMode,
+    node_tab_delete_delay: i32,
+    db_spin_count: &'static str,
 ) -> Result<crate::Vm, crate::VmError> {
     use crate::VmError;
     if ERTS_INITIALIZED.swap(true, Ordering::AcqRel) {
@@ -264,26 +241,15 @@ pub(crate) fn erl_init(
             "erl_init: the runtime system is already initialised".into(),
         ));
     }
-    // Port of erts/emulator/beam/erl_init.c:828, 2232-2246 (+T global initialization), OTP-29.1.1.
-    let flags = arinsal_args::active_emulator_flags();
-    // Port of erts/emulator/beam/erl_init.c:1715-1726 (+JDdump: erts_jit_asm_dump),
-    // OTP-29.1.1.
-    arinsal_beamops::ERTS_JIT_ASM_DUMP.store(flags.jit_asm_dump, Ordering::Relaxed);
-    init_modified_timing(flags.modified_timing_level);
-    set_filename_and_printable_flags(&flags);
-    crate::erl_process::init_default_spo_flags(&flags);
+    let workers = NO_SCHEDULERS.load(Ordering::Relaxed);
+    let scheduler_counts = (
+        NO_SCHEDULERS_ONLINE.load(Ordering::Relaxed),
+        NO_DIRTY_CPU_SCHEDULERS.load(Ordering::Relaxed),
+        NO_DIRTY_CPU_SCHEDULERS_ONLINE.load(Ordering::Relaxed),
+        NO_DIRTY_IO_SCHEDULERS.load(Ordering::Relaxed),
+    );
     // Port of erts/emulator/beam/erl_init.c:264 (erts_init_time -> erts_init_time_sup),
     // OTP-29.1.1. `erts_init_sys_time_sup` ran earlier in `early_init`.
-    let time_warp_mode = match flags.time_warp {
-        Some(arinsal_args::TimeWarp::None) => crate::erl_time_sup::ErtsTimeWarpMode::NoTimeWarp,
-        Some(arinsal_args::TimeWarp::Single) => {
-            crate::erl_time_sup::ErtsTimeWarpMode::SingleTimeWarp
-        }
-        Some(arinsal_args::TimeWarp::Multi) | None => {
-            crate::erl_time_sup::ErtsTimeWarpMode::MultiTimeWarp
-        }
-    };
-    let time_correction = flags.time_correction.unwrap_or(true);
     crate::erl_time_sup::erts_init_time_sup(time_correction, time_warp_mode);
     // Port of erts/emulator/beam/erl_init.c:265 (erts_init_sys_common_misc), OTP-29.1.1.
     crate::erl_sys_common_misc::erts_init_sys_common_misc();
@@ -299,16 +265,23 @@ pub(crate) fn erl_init(
     // Port of erl_init.c:262 (erts_bif_unique_init), OTP-29.1.1: its init_magic_ref_tables;
     // the reference counters of init_reference are `crate::unique`'s.
     arinsal_alloc::magic_ref::init_magic_ref_tables(workers);
+    // Port of erl_init.c (erl_init -> erts_init_process(ncpu, proc_tab_sz, legacy_proc_tab)) and
+    // erl_process.c:765 (erts_ptab_init_table), OTP-29.1.1: the table rounds the limit up to a
+    // power of two. The legacy id algorithm of `-P legacy` is not ported: it keeps the size.
+    if !legacy_proc_tab {
+        arinsal_term::ptab::set_process_table_layout(arinsal_term::ptab::PtabLayout::new(
+            u32::try_from(proc_tab_sz).unwrap_or(u32::MAX),
+        ));
+    }
     crate::erl_process::erts_init_process(
         ncpu,
         arinsal_term::ptab::process_table_layout().max(),
         workers.max(1),
     );
-    crate::trace_bp::configure_debugger(debugger_support, line_breakpoints);
     // Port of erts/emulator/beam/erl_init.c:283-308 (erts_code_ix_init, init_export_table,
     // init_module_table, init_register_table, beamasm_init, init_emulator, init_load ->
     // beam_catches_init), OTP-29.1.1.
-    let vm = crate::Vm::new_with_otp_root(root);
+    let vm = crate::Vm::erl_init_code();
     crate::export::init_export_table();
     crate::module::init_module_table();
     crate::register::init_register_table();
@@ -316,7 +289,7 @@ pub(crate) fn erl_init(
     crate::beam_jit_main::init_emulator();
     crate::beam_catches::beam_catches_init();
     // init_db, erts_init_bif, erts_init_bif_re, erts_init_unicode, erts_delay_trap.
-    crate::process::erl_init_tables(workers);
+    crate::process::erl_init_tables(workers, db_spin_count);
     // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
     let scheduler = crate::process::erts_init_scheduling(workers, scheduler_counts);
     // Port of erts/emulator/beam/erl_init.c:274 (erts_late_init_time_sup), OTP-29.1.1.
@@ -326,19 +299,22 @@ pub(crate) fn erl_init(
     init_heap_defaults();
     crate::natives::erl_debugger::erts_init_debugger();
     // Port of erts/emulator/beam/erl_init.c (erl_start, erl_init -> erts_beam_bif_load_init).
-    let outstanding_limit = arinsal_args::active_emulator_flags()
-        .outstanding_system_requests_limit
-        .unwrap_or(2 * workers.max(1) as u64);
-    crate::natives::code::init_outstanding_system_requests_limit(outstanding_limit);
+    crate::natives::code::init_outstanding_system_requests_limit(sys_proc_outst_req_lim);
     // Port of erts/emulator/beam/erl_init.c:306 (erts_init_async, after erts_init_scheduling),
     // OTP-29.1.1: async ready queues snapshot the initialized thread-progress value.
     // Port of erl_init.c:303-304 (erts_init_node_tables, init_dist), OTP-29.1.1.
+    crate::node_tables::init_node_tab_delete_delay(node_tab_delete_delay);
     crate::node_tables::erts_init_node_tables();
     crate::node_tables::init_dist();
     // Port of erl_init.c (erl_init: erl_drv_thr_init), OTP-29.1.1.
     arinsal_drv::erl_drv_thread::erl_drv_thr_init();
     crate::drv::erts_init_async(workers.max(1));
-    crate::port::erts_init_io(workers);
+    crate::port::erts_init_io(
+        port_tab_sz,
+        port_tab_sz_ignore_files,
+        legacy_port_tab,
+        workers,
+    );
     // Port of erl_init.c (erl_start -> erl_init -> erts_init_trace), OTP-29.1.1.
     crate::erl_trace::erts_init_trace();
     // Port of erts/emulator/beam/erl_init.c (erl_init), OTP-29.1.1.
@@ -351,21 +327,4 @@ pub(crate) fn erl_init(
     // Port of erl_init.c:329 (erl_init -> beamfile_init), OTP-29.1.1.
     arinsal_beam::beamfile_init();
     Ok(vm)
-}
-
-/// Release root used by `open_port({spawn, ...})` children.
-static ERTS_ROOT_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
-
-/// Records `ROOTDIR` from erl_start.
-pub(crate) fn erts_set_root_dir(root: std::path::PathBuf) {
-    let root = (!root.as_os_str().is_empty()).then_some(root);
-    *ERTS_ROOT_DIR.write().unwrap_or_else(|e| e.into_inner()) = root;
-}
-
-/// `-root`: the release root, or the one the loaded erts ebin directory implies.
-pub(crate) fn erts_root_dir() -> Option<std::path::PathBuf> {
-    ERTS_ROOT_DIR
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
 }

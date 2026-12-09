@@ -10,6 +10,23 @@ use arinsal_term::message::{MessageHeap, MessageHeapBlock};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, TermError, atoms};
 use std::sync::atomic::{AtomicU8, Ordering};
 
+/// `saved_emu_args`: the emulator's `argv` as `early_init` received it.
+// Port of erts/emulator/beam/utils.c (saved_emu_args), OTP-29.1.1.
+static SAVED_EMU_ARGS: std::sync::OnceLock<Box<[String]>> = std::sync::OnceLock::new();
+
+/// `erts_save_emu_args(argc, argv)`.
+// Port of erts/emulator/beam/utils.c (erts_save_emu_args), OTP-29.1.1.
+pub(crate) fn erts_save_emu_args(argv: &[String]) {
+    let saved = SAVED_EMU_ARGS.set(argv.into());
+    debug_assert!(saved.is_ok(), "emulator arguments saved twice");
+}
+
+/// `erts_get_emu_args`: the saved arguments, empty before `early_init`.
+// Port of erts/emulator/beam/utils.c (erts_get_emu_args), OTP-29.1.1.
+pub(crate) fn erts_get_emu_args() -> &'static [String] {
+    SAVED_EMU_ARGS.get().map_or(&[], |args| args)
+}
+
 /// `erts_error_logger_warnings` as the letter of `+W` that selects it.
 // Port of erts/emulator/beam/erl_init.c:122 and :1352, OTP-29.1.1.
 static ERTS_ERROR_LOGGER_WARNINGS: AtomicU8 = AtomicU8::new(b'w');

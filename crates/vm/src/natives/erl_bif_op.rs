@@ -117,24 +117,20 @@ pub(crate) extern "C" fn is_function_2(c_p: *mut ProcessHeader, reg: *mut u64, _
     }
 }
 
+/// `None` is `BADARG`: the arity is not a non-negative integer.
+// Port of erts/emulator/beam/erl_bif_op.c (erl_is_function), OTP-29.1.1.
 fn function_arity_matches(function: Term, arity: Term) -> Option<bool> {
-    let arity = if let Some(arity) = arity.as_small() {
-        if arity < 0 {
-            return None;
+    let arity = match arity.as_small() {
+        Some(arity) if arity >= 0 => arity,
+        // A positive bignum is OK, but can't possibly match (`bignum_header_is_neg`).
+        None if arinsal_term::raw::with_bignum_digits(arity, |_, negative| negative)
+            == Some(false) =>
+        {
+            -1
         }
-        Some(u8::try_from(arity).ok())
-    } else {
-        let arity = crate::natives::raw::integer(arity)?;
-        if arity.is_negative() {
-            return None;
-        }
-        return Some(false);
+        _ => return None,
     };
-    Some(
-        arity.flatten().is_some_and(|arity| {
-            crate::natives::raw::fun_arity(function) == Some(u32::from(arity))
-        }),
-    )
+    Some(crate::natives::raw::fun_arity(function).is_some_and(|n| i64::from(n) == arity))
 }
 
 /// Dynamic function-arity type check used by x86 BeamAsm.

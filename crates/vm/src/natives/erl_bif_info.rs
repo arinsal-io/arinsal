@@ -502,11 +502,13 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Term
         "end_time" => signed(heap, crate::erl_time_sup::erts_get_monotonic_end_time()),
         // Port of erts/emulator/beam/erl_bif_info.c (system_info_1: break_ignored reads
         // `ignore_break`, +Bi), OTP-29.1.1.
-        "break_ignored" => atom(if arinsal_args::active_emulator_flags().ignore_break {
-            "true"
-        } else {
-            "false"
-        }),
+        "break_ignored" => atom(
+            if crate::erl_init::IGNORE_BREAK.load(std::sync::atomic::Ordering::Relaxed) {
+                "true"
+            } else {
+                "false"
+            },
+        ),
         // Port of erts/emulator/beam/erl_bif_info.c:2980 (system_info_1: async_dist reads
         // `erts_default_spo_flags & SPO_ASYNC_DIST`, +pad), OTP-29.1.1.
         "async_dist" => atom(
@@ -525,15 +527,10 @@ fn system_info_with_heap<H: HeapAlloc + ?Sized>(heap: &mut H, key: &str) -> Term
         "dynamic_trace" => atom("none"),
         // Port of erts/emulator/beam/erl_bif_info.c:3426 (delayed_node_table_gc, +zdntgc),
         // OTP-29.1.1. This is the boot value used by the node table.
-        "delayed_node_table_gc" => {
-            match arinsal_args::active_emulator_flags().delayed_node_table_gc {
-                Some(arinsal_args::DelayedNodeTableGc::Infinity) => atom("infinity"),
-                Some(arinsal_args::DelayedNodeTableGc::Seconds(seconds)) => {
-                    integer(heap, u64::from(seconds))
-                }
-                None => integer(heap, 60),
-            }
-        }
+        "delayed_node_table_gc" => match crate::node_tables::delayed_node_table_gc() {
+            crate::node_tables::NODE_TAB_DELAY_GC_INFINITY => atom("infinity"),
+            seconds => integer(heap, seconds),
+        },
         "c_compiler_used" => c_compiler_used(heap),
         "context_reductions" => integer(heap, 4000),
         // Port of erts/emulator/beam/erl_bif_info.c:3190-3216 (logical_processors*:

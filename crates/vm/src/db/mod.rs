@@ -426,7 +426,7 @@ impl From<TermError> for EtsError {
     fn from(value: TermError) -> Self {
         match value {
             TermError::SystemLimit => Self::SystemLimit,
-            TermError::BadArg | TermError::Unsupported(_) => Self::BadArg,
+            TermError::BadArg => Self::BadArg,
         }
     }
 }

@@ -2,12 +2,12 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use arinsal_thr_progress::{
-    ErtsThrPrgrCallbacks, ManagedThread, ThrProgress, UnmanagedRegistration,
-    register_managed_thread, register_unmanaged_thread,
+    ErtsThrPrgrCallbacks, ErtsThrPrgrData, UnmanagedRegistration,
+    erts_thr_progress_register_managed_thread, erts_thr_progress_register_unmanaged_thread,
 };
 
 use super::{
@@ -169,11 +169,10 @@ unsafe fn finalize_wait(arg: *mut c_void) {
 // Port of erl_process.c (sched_thread_func, aux_thread), OTP-29.1.1.
 /// Register a scheduler or aux thread as a managed thread.
 pub fn register_managed(
-    progress: &Arc<ThrProgress>,
     ssi: &'static ErtsSchedulerSleepInfo,
-    scheduler_id: Option<usize>,
+    esdp: Option<(&'static ErtsThrPrgrData, usize)>,
     pref_wakeup: bool,
-) -> ManagedThread {
+) -> &'static ErtsThrPrgrData {
     let callbacks = ErtsThrPrgrCallbacks {
         arg: ptr::from_ref(ssi).cast_mut().cast(),
         wakeup: Some(wakeup),
@@ -183,16 +182,13 @@ pub fn register_managed(
     };
     // SAFETY: Startup gives each scheduler its unique number and waits at registration
     // before scheduling work. SSI storage remains alive for every callback invocation.
-    unsafe { register_managed_thread(progress, scheduler_id, callbacks, pref_wakeup, false) }
+    unsafe { erts_thr_progress_register_managed_thread(esdp, callbacks, pref_wakeup, false) }
 }
 
 // Port of erl_process.c (sched_dirty_cpu_thread_func, sched_dirty_io_thread_func), OTP-29.1.1.
 /// Register a dirty scheduler as an unmanaged thread.
-pub fn register_unmanaged(
-    progress: &Arc<ThrProgress>,
-    ssi: &'static ErtsSchedulerSleepInfo,
-) -> UnmanagedRegistration {
+pub fn register_unmanaged(ssi: &'static ErtsSchedulerSleepInfo) -> UnmanagedRegistration {
     let callbacks = ErtsThrPrgrCallbacks::unmanaged(ptr::from_ref(ssi).cast_mut().cast(), wakeup);
     // SAFETY: The permanent SSI is valid for outstanding wakeups and wakeup accepts null.
-    unsafe { register_unmanaged_thread(progress, callbacks) }
+    unsafe { erts_thr_progress_register_unmanaged_thread(callbacks) }
 }

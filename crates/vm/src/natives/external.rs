@@ -482,11 +482,6 @@ fn b2t_error(
         p,
         (consumed / B2T_BYTES_PER_REDUCTION).clamp(0, i64::from(i32::MAX)) as i32,
     );
-    // A decoder that cannot read the input is the input's fault.
-    let error = match error {
-        TermError::Unsupported(_) => TermError::BadArg,
-        other => other,
-    };
     if let Some(bif) = trapped_bif {
         let freason = match error {
             TermError::SystemLimit => arinsal_term::exc::EXC_SYSTEM_LIMIT,

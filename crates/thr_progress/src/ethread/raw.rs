@@ -6,7 +6,7 @@
 
 use std::alloc::{Layout, handle_alloc_error};
 use std::cell::UnsafeCell;
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::marker::{PhantomData, PhantomPinned};
 use std::mem::MaybeUninit;
 use std::pin::Pin;
@@ -212,4 +212,34 @@ pub(super) fn ethr_set_tse__(tsep: Option<&'static EthrTsEvent>) {
 pub(super) fn ethr_get_tse__() -> Option<&'static EthrTsEvent> {
     // SAFETY: the key exists and holds null or a pool event set by `ethr_set_tse__`.
     tse_from_ptr(unsafe { libc::pthread_getspecific(ethr_ts_event_key()) }.cast())
+}
+
+/// `ethr_tsd_key_create`.
+// Port of erts/lib_src/pthread/ethread.c (ethr_tsd_key_create), OTP-29.1.1.
+pub fn ethr_tsd_key_create() -> Result<libc::pthread_key_t, c_int> {
+    let mut key = std::mem::MaybeUninit::<libc::pthread_key_t>::uninit();
+    // SAFETY: `key` is out storage and the key has no destructor.
+    match unsafe { libc::pthread_key_create(key.as_mut_ptr(), None) } {
+        // SAFETY: success wrote the key.
+        0 => Ok(unsafe { key.assume_init() }),
+        error => Err(error),
+    }
+}
+
+/// `ethr_tsd_set`.
+// Port of erts/lib_src/pthread/ethread.c (ethr_tsd_set), OTP-29.1.1.
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "the pointer is only stored"
+)]
+pub fn ethr_tsd_set(key: libc::pthread_key_t, value: *mut c_void) -> c_int {
+    // SAFETY: the system only stores the pointer value; an invalid key is reported.
+    unsafe { libc::pthread_setspecific(key, value) }
+}
+
+/// `ethr_tsd_get`.
+// Port of erts/lib_src/pthread/ethread.c (ethr_tsd_get), OTP-29.1.1.
+pub fn ethr_tsd_get(key: libc::pthread_key_t) -> *mut c_void {
+    // SAFETY: `key` comes from `ethr_tsd_key_create`, which are never deleted.
+    unsafe { libc::pthread_getspecific(key) }
 }

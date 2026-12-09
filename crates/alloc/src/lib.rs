@@ -20,7 +20,7 @@ pub mod raw;
 #[allow(unsafe_code)]
 pub mod sspa;
 pub mod typed;
-pub mod types;
+pub use arinsal_thr_progress::erl_alloc_types as types;
 pub mod usage;
 
 pub use alloc_util::{

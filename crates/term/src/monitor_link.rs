@@ -910,6 +910,44 @@ impl<H: NodeHandle> MonLnkTree<H> {
         })
     }
 
+    /// `erts_link_tree_foreach_delete_yielding` / `erts_monitor_tree_foreach_delete_yielding`:
+    /// detach the tree and delete its nodes on `reds`, keeping a yielded walk in `yspp`.
+    /// Returns 0 to yield, else the reductions left (an empty tree returns `reds` as it was).
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_tree_foreach_delete_yielding,
+    // erts_monitor_tree_foreach_delete_yielding), OTP-29.1.1.
+    pub fn foreach_delete_yielding(
+        &mut self,
+        yspp: &mut Option<MonLnkTreeYieldState<H>>,
+        reds: isize,
+        mut f: impl FnMut(H, isize) -> isize,
+    ) -> isize {
+        tree_foreach_delete_yielding(
+            &mut self.root,
+            |root| root,
+            yspp,
+            reds,
+            |handle, _, reds| f(handle, reds),
+        )
+    }
+
+    /// The same walk of a tree that is a member of the callback's argument, as
+    /// `(&arg->root, func, arg, ...)` in C: the first call reads and clears the member root
+    /// before `f` gets `arg`.
+    // Port of erts/emulator/beam/erl_monitor_link.c (ml_rbt_foreach_delete_yielding),
+    // OTP-29.1.1.
+    pub fn foreach_delete_yielding_member<A>(
+        arg: &mut A,
+        root: impl FnOnce(&mut A) -> &mut Self,
+        yspp: &mut Option<MonLnkTreeYieldState<H>>,
+        reds: isize,
+        f: impl FnMut(H, &mut A, isize) -> isize,
+    ) -> isize
+    where
+        H: 'static,
+    {
+        tree_foreach_delete_yielding(arg, |arg| &mut root(arg).root, yspp, reds, f)
+    }
+
     /// `erts_monitor_tree_foreach_delete` / `erts_link_tree_foreach_delete`: empty the tree,
     /// handing out its nodes in foreach order.
     // Port of erts/emulator/beam/erl_monitor_link.c (mon_lnk_rbt_foreach_delete), OTP-29.1.1:
@@ -948,14 +986,6 @@ fn next_postorder(node: NodePtr) -> Option<NodePtr> {
 pub struct TreeDrain<H: NodeHandle> {
     next: Option<NodePtr>,
     _handles: PhantomData<H>,
-}
-
-impl<H: NodeHandle> TreeDrain<H> {
-    /// Whether every node was handed out: the walk has no node left (`*root == NULL` of
-    /// mon_lnk_rbt_foreach_destroy_yielding).
-    pub fn is_done(&self) -> bool {
-        self.next.is_none()
-    }
 }
 
 impl<H: NodeHandle> Iterator for TreeDrain<H> {
@@ -1114,6 +1144,20 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorList<I, O, S> {
         })
     }
 
+    /// `erts_monitor_list_foreach_delete_yielding`: delete from the list on `reds`, at least
+    /// one node a call. The list keeps its first node until the walk ends. Returns 0 to
+    /// yield, with the next node in `yspp`.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_list_foreach_delete_yielding),
+    // OTP-29.1.1.
+    pub fn foreach_delete_yielding(
+        &mut self,
+        yspp: &mut MonLnkListYieldState,
+        reds: isize,
+        f: impl FnMut(Monitor<I, O, S>, isize) -> isize,
+    ) -> isize {
+        list_foreach_delete_yielding(&mut self.first, yspp, reds, f)
+    }
+
     /// `erts_monitor_list_foreach_delete`: empty the list in list order.
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_list_foreach_delete),
     // OTP-29.1.1: the list is detached and walked in place, the next node read before the
@@ -1134,14 +1178,6 @@ pub struct ListDrain<I: MonitorDataPart, O: MonitorDataPart, S = ()> {
     /// The first node handed out; the walk ends when the circle comes back to it.
     first: Option<NodePtr>,
     _handles: PhantomData<Monitor<I, O, S>>,
-}
-
-impl<I: MonitorDataPart, O: MonitorDataPart, S> ListDrain<I, O, S> {
-    /// Whether every half was handed out (`ml == first` of
-    /// ml_dl_list_foreach_delete_yielding).
-    pub fn is_done(&self) -> bool {
-        self.next.is_none()
-    }
 }
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> Iterator for ListDrain<I, O, S> {
@@ -2751,7 +2787,7 @@ impl MonLnkDistCleanup {
         &mut self,
         cursor: &mut MonLnkListYieldState,
         reds: isize,
-        f: impl FnMut(Link) -> isize,
+        f: impl FnMut(Link, isize) -> isize,
     ) -> isize {
         raw::with_dead_roots(self, |roots| {
             list_foreach_delete_yielding(&mut roots.links, cursor, reds, f)
@@ -2764,7 +2800,7 @@ impl MonLnkDistCleanup {
         &mut self,
         cursor: &mut MonLnkListYieldState,
         reds: isize,
-        f: impl FnMut(Monitor<I, O, S>) -> isize,
+        f: impl FnMut(Monitor<I, O, S>, isize) -> isize,
     ) -> isize {
         raw::with_dead_roots(self, |roots| {
             list_foreach_delete_yielding(&mut roots.monitors, cursor, reds, f)
@@ -2777,10 +2813,16 @@ impl MonLnkDistCleanup {
         &mut self,
         cursor: &mut Option<MonLnkTreeYieldState<Monitor<I, O, S>>>,
         reds: isize,
-        f: impl FnMut(Monitor<I, O, S>) -> isize,
+        mut f: impl FnMut(Monitor<I, O, S>, isize) -> isize,
     ) -> isize {
         raw::with_dead_roots(self, |roots| {
-            tree_foreach_delete_yielding(&mut roots.orig_name_monitors, cursor, reds, f)
+            tree_foreach_delete_yielding(
+                &mut roots.orig_name_monitors,
+                |root| root,
+                cursor,
+                reds,
+                |handle, _, reds| f(handle, reds),
+            )
         })
     }
 
@@ -2790,10 +2832,16 @@ impl MonLnkDistCleanup {
         &mut self,
         cursor: &mut Option<MonLnkTreeYieldState<Monitor<I, O, S>>>,
         reds: isize,
-        f: impl FnMut(Monitor<I, O, S>) -> isize,
+        mut f: impl FnMut(Monitor<I, O, S>, isize) -> isize,
     ) -> isize {
         raw::with_dead_roots(self, |roots| {
-            tree_foreach_delete_yielding(&mut roots.dist_pend_spawn_exit, cursor, reds, f)
+            tree_foreach_delete_yielding(
+                &mut roots.dist_pend_spawn_exit,
+                |root| root,
+                cursor,
+                reds,
+                |handle, _, reds| f(handle, reds),
+            )
         })
     }
 }
@@ -2803,17 +2851,18 @@ fn list_foreach_delete_yielding<H: NodeHandle>(
     list: &mut Option<NodePtr>,
     cursor: &mut MonLnkListYieldState,
     mut reds: isize,
-    mut f: impl FnMut(H) -> isize,
+    mut f: impl FnMut(H, isize) -> isize,
 ) -> isize {
     if let Some(first) = *list {
         let mut node = cursor.0.unwrap_or(first);
         loop {
             let next = list_links(node).next.expect("circular list");
             set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
-            reds -= f(H::from_node(ContainedNode {
+            let handle = H::from_node(ContainedNode {
                 node,
                 _handle: PhantomData,
-            }));
+            });
+            reds -= f(handle, reds);
             if next == first {
                 break;
             }
@@ -2830,22 +2879,28 @@ fn list_foreach_delete_yielding<H: NodeHandle>(
 }
 
 // Port of erts/emulator/beam/erl_monitor_link.c (ml_rbt_foreach_delete_yielding), OTP-29.1.1.
-fn tree_foreach_delete_yielding<H: NodeHandle>(
-    root: &mut Option<NodePtr>,
+fn tree_foreach_delete_yielding<H: NodeHandle, A: ?Sized>(
+    arg: &mut A,
+    root: impl FnOnce(&mut A) -> &mut Option<NodePtr>,
     cursor: &mut Option<MonLnkTreeYieldState<H>>,
     reds: isize,
-    f: impl FnMut(H) -> isize,
+    mut func: impl FnMut(H, &mut A, isize) -> isize,
 ) -> isize {
+    let root = root(arg);
     let mut first = TreeDeleteYieldState {
-        root: root.take(),
+        root: *root,
         node: None,
         up: 0,
         _handles: PhantomData,
     };
-    let state = cursor
-        .as_mut()
-        .map_or(&mut first, MonLnkTreeYieldState::state_mut);
-    let remaining = state.foreach_destroy_yielding(reds, f);
+    let state = match cursor {
+        Some(cursor) => cursor.state_mut(),
+        None => {
+            *root = None;
+            &mut first
+        }
+    };
+    let remaining = state.foreach_destroy_yielding(reds, |handle, reds| func(handle, arg, reds));
     if remaining > 0 {
         *cursor = None;
     } else if cursor.is_none() {
@@ -2864,23 +2919,30 @@ struct TreeDeleteYieldState<H: NodeHandle> {
 }
 
 impl<H: NodeHandle> TreeDeleteYieldState<H> {
-    // Port of erts/emulator/beam/erl_rbtree.h (foreach_unordered__, destroying and yielding).
+    // Port of erts/emulator/beam/erl_rbtree.h (foreach_unordered__, destroying and yielding):
+    // the budget is checked before each node except the one a yielded walk resumes at.
     fn foreach_destroy_yielding(
         &mut self,
         mut reds: isize,
-        mut f: impl FnMut(H) -> isize,
+        mut f: impl FnMut(H, isize) -> isize,
     ) -> isize {
-        let mut node = match self.node {
+        let (mut node, mut restart_up) = match self.node {
             Some(node) => {
                 debug_assert_eq!(self.up, 1);
-                node
+                (node, true)
             }
             None => {
                 let Some(root) = self.root else { return reds };
-                first_postorder(root)
+                (first_postorder(root), false)
             }
         };
         loop {
+            if !restart_up && reds <= 0 {
+                self.node = Some(node);
+                self.up = 1;
+                return 0;
+            }
+            restart_up = false;
             let next = next_postorder(node);
             // Record the restart before handing ownership of this node to the callback.
             self.node = next;
@@ -2889,27 +2951,16 @@ impl<H: NodeHandle> TreeDeleteYieldState<H> {
                 self.root = None;
             }
             set_node_flags(node, node_flags(node) & !node_flag::IN_TABLE);
-            reds -= f(H::from_node(ContainedNode {
+            let handle = H::from_node(ContainedNode {
                 node,
                 _handle: PhantomData,
-            }));
+            });
+            reds -= f(handle, reds);
             let Some(next) = next else {
                 return reds.max(1);
             };
-            if reds <= 0 {
-                return 0;
-            }
             node = next;
         }
-    }
-}
-
-impl<H: NodeHandle> Drop for TreeDeleteYieldState<H> {
-    fn drop(&mut self) {
-        self.foreach_destroy_yielding(isize::MAX, |handle| {
-            drop(handle);
-            0
-        });
     }
 }
 

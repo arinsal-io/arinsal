@@ -668,21 +668,6 @@ fn system_info_added_metadata_shapes_match_otp() {
 }
 
 #[test]
-fn system_info_saved_emu_args_keep_root_after_separator() {
-    arinsal_args::configure_emu_args(vec![
-        "arinsal".into(),
-        "--".into(),
-        "-root".into(),
-        "/tmp".into(),
-    ]);
-    assert!(
-        arinsal_args::active_emu_args()
-            .windows(2)
-            .any(|pair| pair == ["--", "-root"])
-    );
-}
-
-#[test]
 fn system_info_light_allocation_across_gc_matches_otp() {
     differential(
         "churn",

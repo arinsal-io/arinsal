@@ -295,10 +295,9 @@ extern "C" fn sys_msg_dispatcher_func(_unused: *mut std::ffi::c_void) -> *mut st
     let smq: &'static SysMessageQueue = &SYS_MESSAGE_QUEUE;
     use crate::{
         erts_thr_progress_active, erts_thr_progress_finalize_wait, erts_thr_progress_prepare_wait,
-        erts_thr_progress_update,
     };
 
-    raw::register_dispatcher(smq);
+    let tpd = raw::register_dispatcher(smq);
     loop {
         let mut state = smq.lock();
         state.free_previous();
@@ -306,8 +305,8 @@ extern "C" fn sys_msg_dispatcher_func(_unused: *mut std::ffi::c_void) -> *mut st
         if end_wait {
             state.set_waiting(true);
             drop(state);
-            erts_thr_progress_active(false);
-            erts_thr_progress_prepare_wait();
+            erts_thr_progress_active(tpd, false);
+            erts_thr_progress_prepare_wait(tpd);
             state = smq.lock();
         }
         while state.is_empty() {
@@ -319,18 +318,20 @@ extern "C" fn sys_msg_dispatcher_func(_unused: *mut std::ffi::c_void) -> *mut st
             }
             state.set_waiting(true);
             drop(state);
-            erts_thr_progress_finalize_wait();
-            erts_thr_progress_prepare_wait();
+            erts_thr_progress_finalize_wait(tpd);
+            erts_thr_progress_prepare_wait(tpd);
             state = smq.lock();
         }
         let batch = state.take_batch();
         drop(state);
         if end_wait {
-            erts_thr_progress_finalize_wait();
-            erts_thr_progress_active(true);
+            erts_thr_progress_finalize_wait(tpd);
+            erts_thr_progress_active(tpd, true);
         }
         batch.for_each(|smqp| {
-            erts_thr_progress_update();
+            if crate::thr_progress::erts_thr_progress_update(tpd) {
+                crate::thr_progress::erts_thr_progress_leader_update(tpd);
+            }
             dispatch(smqp);
             drop(smqp.heap.take());
         });
@@ -349,7 +350,7 @@ fn dispatch(smqp: &mut SysMsgQ) {
         return;
     }
     if let Some(pid) = Pid::from_term(receiver) {
-        let queued = crate::erl_process::erts_proc().with_live_managed(pid, |proc| {
+        let queued = crate::erl_process::erts_proc().erts_proc_lookup_raw(pid, |proc| {
             proc.queue_dispatched_system_message(|| {
                 Message::from_system_message(smqp.term, smqp.heap.take())
             })

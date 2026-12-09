@@ -5997,17 +5997,6 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         crate::fun::export_lambda_entry(entry)
     }
 
-    /// Construct the shared lambda for an MFA through the runtime export table.
-    // Port of erts/emulator/beam/export.c:228-242 (`erts_export_get_or_make_stub`), OTP-29.1.1.
-    pub fn export_fun_by_mfa(
-        &mut self,
-        module: crate::Atom,
-        function: crate::Atom,
-        arity: u32,
-    ) -> Term {
-        crate::fun::export_lambda(module, function, arity)
-    }
-
     /// Build the heap object referenced by a global `Export.lambda` literal.
     pub(crate) fn export_fun_in_heap(&mut self, entry: &ExportEntry) -> Term {
         let p = self.words(2);

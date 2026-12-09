@@ -5,7 +5,7 @@ const MODULE: &str = "open_port_filename_test";
 const SOURCE: &str = r#"
 -module(open_port_filename_test).
 -export([atom_arg/0, unicode_arg/0, unicode_spawn/0, unicode_env/0, binary_arg/0, atom_path/0,
-         spawn_args_invalid/0, fd_exhaustion/0]).
+         spawn_args_invalid/0, fd_exhaustion/0, start_errors/0, default_arg0/0]).
 
 atom_arg() -> run("/usr/bin/printf", ["%s", open_port_filename_test]).
 %% Names go to the child in the native file name encoding: UTF-8, or latin1 under a non-UTF-8
@@ -22,6 +22,26 @@ spawn_args_invalid() ->
     try open_port({spawn, "true"}, [{args, ["ignored"]}])
     catch error:Reason -> Reason
     end.
+
+%% spawn_start: names with a NUL are badarg, the exec check is access(Name, X_OK) relative to
+%% the node's own directory (not `cd`).
+start_errors() ->
+    [try_open(Name, Opts)
+     || {Name, Opts} <- [{{spawn_executable, "/bin/ec\0ho"}, []},
+                         {{spawn_executable, "/bin/echo"}, [{args, ["a\0b"]}]},
+                         {{spawn, "echo a\0b"}, []},
+                         {{spawn_executable, "/bin/echo"}, [{cd, "/tm\0p"}]},
+                         {{spawn_executable, "arinsal_no_such_program"}, []},
+                         {{spawn_executable, "sh"}, [{cd, "/bin"}]},
+                         {{spawn_executable, "/etc/passwd"}, []},
+                         {{fd, 0, 1}, [exit_status]}]].
+try_open(Name, Opts) ->
+    try open_port(Name, Opts) of
+        Port -> port_close(Port), opened
+    catch error:Reason -> {error, Reason}
+    end.
+%% argv[0] is the name as given when only `args` is set (erts_default_arg0).
+default_arg0() -> run("/bin/sh", ["-c", "printf %s \"$0\""]).
 
 fd_exhaustion() -> open_many(128, []).
 open_many(0, Ports) -> close_ports(Ports), none;
@@ -69,6 +89,8 @@ fn spawn_executable_filename_terms_match_otp() {
         "binary_arg",
         "atom_path",
         "spawn_args_invalid",
+        "start_errors",
+        "default_arg0",
     ] {
         let CallResult::Ok(expected) = reference.call(MODULE, function, &[]) else {
             panic!("OTP open_port failed in {function}");

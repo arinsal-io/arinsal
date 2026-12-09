@@ -298,13 +298,17 @@ pub(crate) fn proc_exit_handle_link(p: &mut crate::CP<'_>, link: Link, reason: T
     let view = link.view();
     let remote = view.external_pid();
     let unlinking = view.unlinking() != 0;
-    let dist = view
-        .external_dist()
-        .map(|dist| (dist.nodename, dist.connection_id));
+    let connection_id = view.external_dist().map(|dist| dist.connection_id);
     let deleted = link.dist_delete_other();
-    if !unlinking && let (Some(remote), Some((nodename, connection_id))) = (remote, dist) {
+    if !unlinking
+        && let Some(remote) = remote
+        && let Some(dep) = node_tables::external_dist_entry(remote)
+    {
         let mut ctx = ErtsDSigSendContext::default();
-        if dsig_prepare_no_proc(&mut ctx, nodename, connection_id, true) {
+        let (code, _) = erts_dsig_prepare(&mut ctx, &dep, None, DspLock::NoLock, true, true, false);
+        if matches!(code, DsigPrep::Connected | DsigPrep::Pending)
+            && Some(ctx.connection_id) == connection_id
+        {
             let code = erts_dsig_send_exit_tt(&mut ctx, p, remote, reason);
             debug_assert_eq!(code, DsigSendRes::Ok);
         }
@@ -319,12 +323,12 @@ pub(crate) fn proc_exit_handle_link(p: &mut crate::CP<'_>, link: Link, reason: T
 // Port of erts/emulator/beam/erl_process.c:13981-14066 (erts_proc_exit_handle_dist_link),
 // OTP-29.1.1.
 pub(crate) fn proc_exit_handle_dist_link(
-    p: &mut crate::CP<'_>,
     link: Link,
-    reason: Term,
-    reds: i32,
-    pectxt: &mut super::ProcExitDistYield<'_>,
+    pectxt: &mut crate::proc_create::ErtsProcExitContext,
+    reds: isize,
 ) -> i32 {
+    let p = &mut crate::CP::bif_p(pectxt.c_p.cast());
+    let reason = pectxt.reason;
     let view = link.view();
     let remote = view
         .external_pid()
@@ -346,8 +350,8 @@ pub(super) fn proc_exit_send_exit_tt(
     remote: Term,
     connection_id: Option<u32>,
     reason: Term,
-    reds: i32,
-    pectxt: &mut super::ProcExitDistYield<'_>,
+    reds: isize,
+    pectxt: &mut crate::proc_create::ErtsProcExitContext,
 ) -> i32 {
     let Some(dep) = super::monitor_dist_entry(remote) else {
         return 0;
@@ -362,7 +366,7 @@ pub(super) fn proc_exit_send_exit_tt(
         false,
         false,
     );
-    ctx.reds = i64::from(reds) * super::dsig::TERM_TO_BINARY_LOOP_FACTOR;
+    ctx.reds = reds as i64 * super::dsig::TERM_TO_BINARY_LOOP_FACTOR;
     if !matches!(code, DsigPrep::Connected | DsigPrep::Pending)
         || Some(ctx.connection_id) != connection_id
     {

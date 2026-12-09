@@ -534,3 +534,26 @@ pub(super) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
         Ok(())
     }
 }
+
+/// `psi->tpd` (erl_check_io.c `ErtsPollThread.tpd`): a pointer to a managed thread's tpd, which
+/// lives for the process. It is written by `erts_create_pollset_thread` and read by
+/// `erts_check_io`, both on the thread that owns that tpd.
+pub(super) struct PsiTpd(std::sync::atomic::AtomicPtr<arinsal_thr_progress::ErtsThrPrgrData>);
+
+impl PsiTpd {
+    pub(super) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicPtr::new(ptr::null_mut()))
+    }
+
+    pub(super) fn set(&self, tpd: Option<&'static arinsal_thr_progress::ErtsThrPrgrData>) {
+        let tpd = tpd.map_or(ptr::null_mut(), |tpd| ptr::from_ref(tpd).cast_mut());
+        self.0.store(tpd, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn get(&self) -> Option<&'static arinsal_thr_progress::ErtsThrPrgrData> {
+        // SAFETY: null or a managed tpd, which is never freed; only its owning thread reads it
+        // (`erts_check_io` on the record that thread created), as erts uses `psi->tpd`.
+        unsafe { self.0.load(std::sync::atomic::Ordering::Relaxed).as_ref() }
+    }
+}

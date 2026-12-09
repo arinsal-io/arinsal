@@ -9,13 +9,14 @@ mod raw;
 
 use std::{cell::Cell, pin::Pin, sync::atomic::Ordering};
 
-use crate::twheel::TWheelTimer;
 #[cfg(test)]
-use crate::twheel::{TIMER_WHEEL_MSEC, TimerWheel};
+use crate::twheel::TimerWheel;
+use crate::twheel::{TIMER_WHEEL_MSEC, TWheelTimer};
 
 pub(crate) use cq::CanceledTimerQueue;
 
 pub use crate::drv::PortTimerReceiver;
+use crate::erl_time_sup;
 use arinsal_term::message::{MessageData, MessageWords, NodeFragment, OwnedSignal};
 use arinsal_term::{Term, atoms};
 pub(crate) use raw::BifTimerYieldCursor;
@@ -35,10 +36,10 @@ const TIMEOUT_YIELD_LIMIT: usize = 100;
 // Port of erts/emulator/beam/erl_hl_timer.c (ERTS_BIF_TIMER_SHORT_TIME), OTP-29.1.1.
 pub(crate) const BIF_TIMER_SHORT_TIME: i64 = 5000;
 
-/// A parsed BIF timer timeout: the position, whether it goes to the high-level tree and
-/// whether it is a short timer.
-// Port of erts/emulator/beam/erl_hl_timer.c (parse_timeout_pos: `tposp`, `stimep`;
-// setup_bif_timer: `tmo < ERTS_TIMER_WHEEL_MSEC`), OTP-29.1.1.
+/// The arguments `create_timer` takes for a timeout: the position, whether the timer goes to
+/// the high-level tree (`!(tmo < ERTS_TIMER_WHEEL_MSEC)`) and whether it is a short timer.
+// Port of erts/emulator/beam/erl_hl_timer.c (setup_bif_timer, set_proc_timer_common:
+// the `create_timer` arguments), OTP-29.1.1.
 #[derive(Clone, Copy, Debug)]
 pub struct TimeoutPos {
     /// The absolute position in the timer wheel's millisecond ticks.
@@ -47,28 +48,61 @@ pub struct TimeoutPos {
     pub(crate) short_time: bool,
 }
 
+/// The wheel position `msec` milliseconds after the monotonic time `now`.
+// Port of erts/emulator/beam/erl_hl_timer.c (get_timeout_pos), OTP-29.1.1.
+pub(crate) fn get_timeout_pos(now: u64, msec: i64) -> u64 {
+    if msec <= 0 {
+        return now / 1_000_000;
+    }
+    ((now - 1) / 1_000_000).saturating_add(msec as u64 + 1)
+}
+
+/// Reads the timeout term `arg`, relative to now or absolute (`abs`): what to create the
+/// timer with, and `*conv_arg`, the milliseconds the term holds. `None` is every nonzero
+/// result of erts (no caller there tells 1 from -1).
+// Port of erts/emulator/beam/erl_hl_timer.c (parse_timeout_pos), OTP-29.1.1.
+#[inline]
+pub(crate) fn parse_timeout_pos(
+    esdp: &crate::ErtsSchedulerData,
+    arg: Term,
+    abs: bool,
+) -> Option<(TimeoutPos, i64)> {
+    const BEGIN: i64 = erl_time_sup::ERTS_MONOTONIC_BEGIN / 1_000_000;
+    const END: i64 = erl_time_sup::ERTS_MONOTONIC_END / 1_000_000;
+    let conv_arg = arinsal_arith::big::to_i64(arg)?;
+    let now = erl_time_sup::erts_get_monotonic_time(esdp);
+    // `msec` is `*msp`; for an absolute time it is negative once the time has passed.
+    let (pos, msec, short_time) = if abs {
+        // external to internal
+        let t = conv_arg.checked_sub(erl_time_sup::ERTS_MONOTONIC_OFFSET_MSEC)?;
+        if !(BEGIN..=END).contains(&t) {
+            return None;
+        }
+        let msec = t - (now / 1_000_000) as i64;
+        (t, msec, msec < BIF_TIMER_SHORT_TIME)
+    } else {
+        if conv_arg < 0 {
+            return None;
+        }
+        let ticks = conv_arg.checked_add(((now - 1) / 1_000_000) as i64 + 1)?;
+        if !(BEGIN..=END).contains(&ticks) {
+            return None;
+        }
+        (ticks, conv_arg, conv_arg < BIF_TIMER_SHORT_TIME)
+    };
+    let position = TimeoutPos {
+        pos: pos as u64,
+        hlt: msec >= TIMER_WHEEL_MSEC,
+        short_time,
+    };
+    Some((position, conv_arg))
+}
+
 /// Creates the timer pools; run once, after `erts_thr_progress_init`.
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_hl_timer_init), OTP-29.1.1.
 pub(crate) fn erts_hl_timer_init(schedulers: usize) {
     raw::init_tw_timer_alloc(schedulers);
     raw::init_bif_timer_pre_alloc(schedulers);
-}
-
-impl crate::ProcRef {
-    /// Arm the running process's receive timer at `timeout_pos`. Its callers set it only
-    /// outside the sleep queue (`F_INSLPQUEUE` clear), where the word is `ERTS_PTMR_NONE`.
-    // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_term,
-    // set_proc_timer_common, create_tw_timer, create_hl_timer), OTP-29.1.1.
-    pub fn erts_set_proc_timer_term(&self, esdp: &crate::ErtsSchedulerData, position: TimeoutPos) {
-        let timer = self.receive_timer();
-        // ERTS_HLT_ASSERT(erts_atomic_read_nob(&c_p->common.timer) == ERTS_PTMR_NONE).
-        debug_assert_eq!(timer.load(Ordering::Relaxed), 0);
-        let service = esdp
-            .timer_service()
-            .expect("a receive timer has a normal scheduler");
-        let tmr = service.insert_proc(esdp, position, self.ptr());
-        timer.store(tmr, Ordering::Release);
-    }
 }
 
 impl crate::Process {
@@ -138,18 +172,64 @@ impl crate::CP<'_> {
         pptmr.paused_proc_timer_dec_refc();
     }
 
-    // Port of erts/emulator/beam/erl_hl_timer.c:2809 (erts_set_proc_timer_uword), OTP-29.1.1.
-    fn erts_set_proc_timer_uword(&mut self, tmo: u64) {
+    /// Sets the running process's receive timer, or `F_TIMO` for a zero timeout. Its callers
+    /// call it only outside the sleep queue (`F_INSLPQUEUE` clear), where the timer word is
+    /// `ERTS_PTMR_NONE`.
+    // Port of erts/emulator/beam/erl_hl_timer.c (set_proc_timer_common), OTP-29.1.1.
+    // `check_canceled_queue` is empty there (`ERTS_TMR_CHECK_CANCEL_ON_CREATE` is 0).
+    fn set_proc_timer_common(
+        &mut self,
+        esdp: &crate::ErtsSchedulerData,
+        tmo: i64,
+        position: TimeoutPos,
+    ) {
         use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
-        debug_assert_eq!(self.process().receive_timer().load(Ordering::Relaxed), 0);
         if tmo == 0 {
             self.heap_mut().abi.flags |= F_TIMO;
         } else {
             self.heap_mut().abi.flags |= F_INSLPQUEUE;
-            let c_p = &*self;
-            crate::erts_proc_sched_data_ref(self.process(), |esdp| {
-                let pos = crate::receive_timeout_pos(esdp, tmo);
-                c_p.proc_ptr().erts_set_proc_timer_term(esdp, pos)
+            self.heap_mut().abi.flags &= !F_TIMO;
+            let service = esdp
+                .timer_service()
+                .expect("a receive timer has a normal scheduler");
+            let tmr = service.insert_proc(esdp, position, self.proc_ptr().ptr());
+            self.process().receive_timer().store(tmr, Ordering::Release);
+        }
+    }
+
+    /// Sets the receive timer from the term of an `after` clause; `false` for a bad time.
+    // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_term), OTP-29.1.1.
+    pub(crate) fn erts_set_proc_timer_term(&mut self, etmo: Term) -> bool {
+        // ERTS_HLT_ASSERT(erts_atomic_read_nob(&c_p->common.timer) == ERTS_PTMR_NONE).
+        debug_assert_eq!(self.process().receive_timer().load(Ordering::Relaxed), 0);
+        crate::erts_proc_sched_data(self, |c_p, esdp| {
+            let Some((position, tmo)) = parse_timeout_pos(esdp, etmo, false) else {
+                return false;
+            };
+            if (tmo >> 32) != 0 {
+                return false;
+            }
+            c_p.set_proc_timer_common(esdp, tmo, position);
+            true
+        })
+        .expect("a receive timer is set on a scheduler thread")
+    }
+
+    // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_proc_timer_uword), OTP-29.1.1.
+    fn erts_set_proc_timer_uword(&mut self, tmo: u64) {
+        debug_assert_eq!(self.process().receive_timer().load(Ordering::Relaxed), 0);
+        debug_assert_eq!(tmo >> 32, 0);
+        if tmo == 0 {
+            self.heap_mut().abi.flags |= arinsal_term::pflags::F_TIMO;
+        } else {
+            let tmo = tmo as i64;
+            crate::erts_proc_sched_data(self, |c_p, esdp| {
+                let position = TimeoutPos {
+                    pos: get_timeout_pos(erl_time_sup::erts_get_monotonic_time(esdp), tmo),
+                    hlt: tmo >= TIMER_WHEEL_MSEC,
+                    short_time: tmo < BIF_TIMER_SHORT_TIME,
+                };
+                c_p.set_proc_timer_common(esdp, tmo, position);
             })
             .expect("a suspended process resumes on a scheduler thread");
         }
@@ -1373,10 +1453,9 @@ mod tests {
     // Let the owner's real later-op list reach a reclamation point, then process it.
     fn thread_progress() -> usize {
         crate::erts_get_scheduler_data(|esdp| {
-            let managed = esdp.thr_progress_data.get().unwrap();
-            let progress = crate::erts_thr_progress();
+            let managed = &esdp.thr_progress_data;
             let target = crate::thr_progress::erts_thr_progress_later(managed);
-            while !progress.reached(target) {
+            while !crate::thr_progress::has_reached_value(target) {
                 crate::thr_progress::scheduler_progress(managed);
             }
             drain_cleanup_ops(esdp)
@@ -1391,7 +1470,7 @@ mod tests {
     fn drain_cleanup_ops(esdp: &crate::ErtsSchedulerData) -> usize {
         use crate::thr_progress::{LaterOpHandle, handle_thr_prgr_later_op};
         let count = pending_cleanup_ops(esdp);
-        let current = crate::erts_thr_progress().current_value();
+        let current = crate::thr_progress::current_value();
         loop {
             match handle_thr_prgr_later_op(
                 esdp.aux_work_data.later_cell(),
@@ -1481,13 +1560,9 @@ mod tests {
         let scheduler = test_scheduler(worker + 1);
         let esdp = crate::sched_data_key::erts_scheduler_ix(worker);
         init_test_time_sup(esdp);
-        let progress = crate::erts_thr_progress();
         std::thread::scope(|scope| {
-            park_other_managed_threads(scope, progress, &[worker + 1]);
-            fetch_ssi_event(esdp.ssi);
-            let managed =
-                crate::ssi::raw::register_managed(progress, esdp.ssi, Some(worker + 1), false);
-            assert!(esdp.thr_progress_data.set(managed).is_ok());
+            park_other_managed_threads(scope, &[worker + 1]);
+            register_stand_in(worker + 1);
         });
         TimerTest {
             _key: crate::sched_data_key::SchedDataKey::set(esdp),
@@ -1509,22 +1584,38 @@ mod tests {
         esdp.timer_wheel.set(Some(wheel));
         esdp.next_tmo_ref
             .set(Some(crate::twheel::erts_get_next_timeout_reference(wheel)));
-        let service = erts_create_timer_service(crate::erts_thr_progress().current_value());
+        let service = erts_create_timer_service(crate::thr_progress::current_value());
         esdp.timer_service.set(Some(service));
+    }
+
+    /// Register this thread as the managed thread with aux-work TID `tid`, passing what
+    /// `sched_thread_func` (`esdp->thr_progress_data`) or `aux_thread` (no esdp, preferred
+    /// wakeup) pass: later cleanup ops ask `erts_thr_prgr_data(awdp->esdp)` for the wakeup.
+    // Port of erts/emulator/beam/erl_process.c (sched_thread_func, aux_thread), OTP-29.1.1.
+    fn register_stand_in(tid: usize) -> &'static crate::thr_progress::ErtsThrPrgrData {
+        let ssi = &crate::ssi::aligned_sched_sleep_info()[tid];
+        fetch_ssi_event(ssi);
+        let esdp = (1..=crate::erl_process::erts_no_schedulers())
+            .contains(&tid)
+            .then(|| crate::sched_data_key::erts_scheduler_ix(tid - 1));
+        crate::ssi::raw::register_managed(
+            ssi,
+            esdp.map(|esdp| (&esdp.thr_progress_data, tid)),
+            esdp.is_none(),
+        )
     }
 
     fn park_other_managed_threads<'scope, 'env>(
         scope: &'scope std::thread::Scope<'scope, 'env>,
-        progress: &'scope Arc<crate::thr_progress::ThrProgress>,
         active: &[usize],
     ) {
-        for (id, ssi) in crate::ssi::aligned_sched_sleep_info().iter().enumerate() {
-            if !active.contains(&id) {
+        for tid in 0..crate::ssi::aligned_sched_sleep_info().len() {
+            if !active.contains(&tid) {
                 scope.spawn(move || {
-                    fetch_ssi_event(ssi);
-                    let _managed =
-                        crate::ssi::raw::register_managed(progress, ssi, Some(id), false);
-                    crate::thr_progress::scheduler_prepare_wait();
+                    let managed = register_stand_in(tid);
+                    // erl_process.c:3576-3579 (scheduler_wait).
+                    crate::thr_progress::erts_thr_progress_active(managed, false);
+                    crate::thr_progress::erts_thr_progress_prepare_wait(managed);
                 });
             }
         }
@@ -1533,9 +1624,7 @@ mod tests {
     #[test]
     fn remote_cancellation_waits_for_queue_progress_and_timer_reclamation_progress() {
         let _scheduler = test_scheduler(2);
-        let progress = crate::erts_thr_progress();
         let esdp = crate::sched_data_key::erts_scheduler_ix(0);
-        let source_ssi = crate::sched_data_key::erts_scheduler_ix(1).ssi;
         init_test_time_sup(esdp);
         let _key = crate::sched_data_key::SchedDataKey::set(esdp);
         let freed = Arc::new(AtomicBool::new(false));
@@ -1577,16 +1666,13 @@ mod tests {
         let target = std::sync::atomic::AtomicU64::new(0);
         let (ready_tx, ready_rx) = mpsc::channel();
         std::thread::scope(|scope| {
-            park_other_managed_threads(scope, progress, &[1, 2]);
-            let progress_ref = Arc::clone(progress);
+            park_other_managed_threads(scope, &[1, 2]);
             let queue_ref = &service.canceled_queue;
             let barrier_ref = Arc::clone(&barrier);
             let freed_ref = &freed;
             let target_ref = &target;
             scope.spawn(move || {
-                fetch_ssi_event(source_ssi);
-                let managed =
-                    crate::ssi::raw::register_managed(&progress_ref, source_ssi, Some(2), false);
+                let managed = register_stand_in(2);
                 let timer = TimerPtr::from_word(timer_word);
                 similar_asserts::assert_eq!(timer.access_btm(true, || 0), Some((100, false)));
                 assert!(freed_ref.load(Ordering::SeqCst));
@@ -1595,23 +1681,21 @@ mod tests {
                 for _ in 0..8 {
                     barrier_ref.wait();
                     let target = target_ref.load(Ordering::SeqCst);
-                    while progress_ref.current_value() < target {
-                        crate::thr_progress::scheduler_progress(&managed);
+                    while crate::thr_progress::current_value() < target {
+                        crate::thr_progress::scheduler_progress(managed);
                         std::thread::yield_now();
                     }
                     barrier_ref.wait();
                 }
             });
 
-            fetch_ssi_event(esdp.ssi);
-            let managed = crate::ssi::raw::register_managed(progress, esdp.ssi, Some(1), false);
+            let managed = register_stand_in(1);
             ready_rx.recv().unwrap();
             let handle = || {
                 handle_canceled_queue(
                     &service.canceled_queue,
                     service,
-                    progress,
-                    &managed,
+                    managed,
                     true,
                     100,
                     |timer| service.cleanup_canceled(esdp, timer),
@@ -1625,10 +1709,10 @@ mod tests {
             // with a fixed number of updates can end with the leader done before the other
             // thread confirmed, so each round runs until the value moved two steps.
             for _ in 0..8 {
-                target.store(progress.later_value(), Ordering::SeqCst);
+                target.store(crate::thr_progress::later_value(), Ordering::SeqCst);
                 barrier.wait();
-                while progress.current_value() < target.load(Ordering::SeqCst) {
-                    crate::thr_progress::scheduler_progress(&managed);
+                while crate::thr_progress::current_value() < target.load(Ordering::SeqCst) {
+                    crate::thr_progress::scheduler_progress(managed);
                     std::thread::yield_now();
                 }
                 barrier.wait();

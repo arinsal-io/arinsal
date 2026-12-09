@@ -455,11 +455,32 @@ impl MagicBin {
         trailing: usize,
         trailing_align: usize,
         orig_size: usize,
+        refn: [u32; 3],
+    ) -> Self {
+        Self::with_uninit_trailing_x_and_refn(
+            ErtsAlcType::BINARY,
+            payload,
+            trailing,
+            trailing_align,
+            orig_size,
+            refn,
+        )
+    }
+
+    /// [`Self::with_uninit_trailing_and_refn`] with the `alloc_type` of
+    /// `erts_create_magic_binary_x`.
+    // Port of erts/emulator/beam/erl_binary.h (erts_create_magic_binary_x), OTP-29.1.1.
+    pub fn with_uninit_trailing_x_and_refn<T: MagicPayload>(
+        alloc_type: ErtsAlcType,
+        payload: T,
+        trailing: usize,
+        trailing_align: usize,
+        orig_size: usize,
         mut refn: [u32; 3],
     ) -> Self {
         refn[1] |= 1 << 17;
         Self::create_x(
-            ErtsAlcType::BINARY,
+            alloc_type,
             payload,
             trailing,
             trailing_align,

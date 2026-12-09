@@ -2,7 +2,8 @@
 
 use super::*;
 use arinsal_alloc::typed::{
-    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
+    AllocBlock, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
+    erts_realloc_enomem,
 };
 use arinsal_term::Atom;
 use std::ffi::c_void;
@@ -104,6 +105,32 @@ pub(crate) fn set_process_dist_entry(
     }
 }
 
+/// `erts_alloc(ERTS_ALC_T_DB_PROC_CLEANUP, sizeof(CleanupState))`: the table cleanup of an
+/// exiting process that yielded.
+// Port of erts/emulator/beam/erl_db.c (erts_db_process_exiting), OTP-29.1.1.
+pub(crate) struct DbCleanupState(AllocBlock);
+
+impl DbCleanupState {
+    pub(crate) fn new(state: DbCleanup) -> Self {
+        const { assert!(std::mem::align_of::<DbCleanup>() <= std::mem::align_of::<u64>()) };
+        let words = std::mem::size_of::<DbCleanup>().div_ceil(std::mem::size_of::<u64>());
+        let mut block = AllocBlock::new(ErtsAlcType::DB_PROC_CLEANUP, words)
+            .expect("erts_alloc ERTS_ALC_T_DB_PROC_CLEANUP");
+        // SAFETY: the new word-aligned block is exclusively owned and sized for the state.
+        unsafe { block.as_mut_ptr().cast::<DbCleanup>().write(state) };
+        Self(block)
+    }
+
+    pub(crate) fn state_mut(&mut self) -> &mut DbCleanup {
+        // SAFETY: `new` initialized the state, which is borrowed through its sole owner.
+        unsafe { &mut *self.0.as_mut_ptr().cast::<DbCleanup>() }
+    }
+}
+
+// SAFETY: resumed under the exiting process's MAIN lock; a table being freed stays allocated
+// until this cleanup releases it.
+unsafe impl Send for DbCleanupState {}
+
 /// The owned continuation saved in `p->u.terminate` when an exit yields.
 struct ContinueExitTrap(NonNull<ExitCont>);
 
@@ -123,19 +150,10 @@ impl ContinueExitTrap {
 }
 
 impl ContinueExitTrap {
-    /// `erts_free(ERTS_ALC_T_CONT_EXIT_TRAP, trap_state)` of a finished exit: the state has
-    /// nothing left to release, so only its block is freed.
+    /// `erts_free(ERTS_ALC_T_CONT_EXIT_TRAP, trap_state)` of a finished exit: the phases left
+    /// nothing in the state, so only its block is freed.
     // Port of erts/emulator/beam/erl_process.c:14779 (erts_continue_exit_process), OTP-29.1.1.
-    fn free_finished(self) {
-        // SAFETY: the trap owns one initialized, finished ExitCont.
-        debug_assert!(unsafe { self.0.as_ref() }.is_finished());
-        erts_free(ErtsAlcType::CONT_EXIT_TRAP, self.0.cast());
-    }
-
-    /// Release a continuation whose exit never finished, with what it still holds.
-    fn discard(self) {
-        // SAFETY: the trap owns one initialized ExitCont and frees it exactly once.
-        unsafe { self.0.as_ptr().drop_in_place() };
+    fn free(self) {
         erts_free(ErtsAlcType::CONT_EXIT_TRAP, self.0.cast());
     }
 }
@@ -398,6 +416,7 @@ pub(crate) unsafe fn delete_process(p: *mut Process) {
     // heap free projects only its fields, leaving the process header untouched.
     unsafe {
         let block_rla_ref = (*p).termination_data().addr() as u32;
+        debug_assert!((*p).heap.abi.dirty_sys_tasks.is_null());
         erts_proc_sig_cleanup_queues(&mut (*p).heap.abi.sig_qs);
         destroy_psd(&mut *crate::Process::psd_at(p));
         arinsal_term::raw::cleanup_process_off_heap(&raw mut (*p).heap);
@@ -409,8 +428,6 @@ pub(crate) unsafe fn delete_process(p: *mut Process) {
         arinsal_term::raw::deallocate_process_heap(&raw mut (*p).heap);
         *crate::Process::dictionary_at(p) = None;
         (*p).heap.abi.exc.fvalue = Term::NIL.tagged_word();
-        (*p).heap.abi.seq_trace_token = Term::NIL;
-        drop(take_dirty_tasks(p));
         unblock_release_literal_area(block_rla_ref);
     }
 }
@@ -419,7 +436,6 @@ pub(crate) unsafe fn delete_process(p: *mut Process) {
 // that never ran delete_process still owns), OTP-29.1.1.
 impl Drop for Process {
     fn drop(&mut self) {
-        discard_exit_continuation(self);
         erts_proc_sig_cleanup_queues(&mut self.heap.abi.sig_qs);
         arg_reg_free(
             &mut self.heap.abi.max_arg_reg,
@@ -816,11 +832,15 @@ pub(crate) fn check_dirty_literal_area(c_p: *mut Process) -> bool {
 
 /// Update the call-time breakpoint state of the process under MAIN.
 // Port of erts/emulator/beam/beam_bp.c:2017-2068 (erts_schedule_time_break), OTP-29.1.1.
-pub(crate) fn schedule_time_break(c_p: &crate::process::CP<'_>, out: bool) {
+pub(crate) fn schedule_time_break(c_p: &crate::process::CP<'_>, schedule: u32) {
     let process = c_p.as_ptr();
     // SAFETY: MAIN covers the PSD slot, and the breakpoint state has node lifetime.
     unsafe {
-        crate::trace_bp::schedule_time_break(&mut *crate::Process::psd_at(process), c_p.pid(), out);
+        crate::trace_bp::schedule_time_break(
+            &mut *crate::Process::psd_at(process),
+            c_p.pid(),
+            schedule,
+        );
     }
 }
 
@@ -1161,24 +1181,6 @@ fn unblock_release_literal_area(block_rla_ref: u32) {
     }
 }
 
-/// Release a suspended exit's allocation when the runtime destroys its process table.
-pub(crate) fn discard_exit_continuation(p: &Process) {
-    let process = p;
-    if p.heap.abi.i == crate::beam_jit_main::beam_continue_exit()
-        && process.proc_state().load(Ordering::Relaxed) & crate::psflg::FREE == 0
-    {
-        // SAFETY: shutdown holds MAIN or owns the allocation after its final reference. A
-        // suspended exit with this entry owns the initialized continuation in `p->u`.
-        unsafe {
-            let saved = ContinueExitTrap(NonNull::new_unchecked(process.termination_data().cast()));
-            let block_rla_ref = saved.0.as_ref().block_rla_ref;
-            process.set_termination_data(std::ptr::null_mut());
-            saved.discard();
-            unblock_release_literal_area(block_rla_ref);
-        }
-    }
-}
-
 /// Start process exit on the stack, or resume a yielded exit under MAIN.
 // Port of erts/emulator/beam/erl_process.c:14270-14285 (erts_continue_exit_process), OTP-29.1.1.
 pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData) {
@@ -1195,39 +1197,36 @@ pub(crate) fn continue_exit_process(c_p: *mut Process, esdp: &crate::process::Er
         None => &mut **static_state.insert(std::mem::ManuallyDrop::new(ExitCont {
             reason,
             block_rla_ref: 0,
-            timer_yield_state: None,
-            free_table: None,
+            yield_state: ExitYieldState::Null,
             phase: ExitPhase::Timers,
             dep: None,
-            links: LinkTree::default().drain(),
-            monitors: MonitorTree::default().drain(),
-            lt_monitors: TargetMonitorList::default().drain(),
-            pend_spawn_monitors: Default::default(),
-            dist_links: Default::default(),
-            dist_monitors: Default::default(),
-            dist_links_walk: None,
-            dist_monitors_walk: None,
-            dist_state: arinsal_term::Term::NIL,
-            dist_yield: false,
-            pend_spawn_monitors_walk: None,
-            wait_pend_spawn_monitor: None,
+            links: Default::default(),
+            monitors: Default::default(),
+            lt_monitors: Default::default(),
+            pectxt: std::mem::MaybeUninit::uninit(),
         })),
     };
     state.reason = reason;
     // SAFETY: MAIN covers teardown and the exit state is exclusively owned by this invocation.
     if unsafe { continue_exit(c_p, esdp, state) } {
-        let block = std::ptr::without_provenance_mut(state.block_rla_ref as usize);
-        // SAFETY: the continuation no longer runs; delete_process consumes the block reference.
-        unsafe { process.set_termination_data(block) };
-        match saved {
-            Some(saved) => ContinueExitTrap(saved).free_finished(),
-            None => debug_assert!(static_state.as_deref().is_some_and(ExitCont::is_finished)),
-        }
+        let block_rla_ref = state.block_rla_ref;
+        let release_trap_state = || {
+            // `block_rla_ref needed by delete_process()`.
+            let block = std::ptr::without_provenance_mut(block_rla_ref as usize);
+            // SAFETY: the continuation no longer runs; delete_process consumes the block
+            // reference.
+            unsafe { process.set_termination_data(block) };
+            if let Some(saved) = saved {
+                ContinueExitTrap(saved).free();
+            }
+        };
         // SAFETY: exit is complete and MAIN remains held.
-        unsafe { exit_done(c_p, esdp) };
+        unsafe { exit_done(c_p, esdp, release_trap_state) };
     } else {
-        // `trap_state->pectxt.yield = 0`.
-        state.dist_yield = false;
+        // `trap_state->pectxt.yield = 0`, assigned before CLEAN_SYS_TASKS_AFTER too.
+        // SAFETY: the field is inside the owned MaybeUninit; a raw write of one field needs no
+        // initialized context.
+        unsafe { (&raw mut (*state.pectxt.as_mut_ptr()).yield_).write(false) };
         let past_free = state.phase >= ExitPhase::Free;
         if let Some(initial) = static_state {
             let saved = ContinueExitTrap::new(std::mem::ManuallyDrop::into_inner(initial));
@@ -1263,9 +1262,10 @@ fn exit_free(
             *reds -= process.erts_exit_delete_unalive_trace_refs();
             // SAFETY: every process lock is held and the table deletion comes after this.
             unsafe {
-                state.links = (*Process::links_at(c_p)).drain();
-                state.monitors = (*Process::monitors_at(c_p)).drain();
-                state.lt_monitors = (*Process::lt_monitors_at(c_p)).drain();
+                // The process takes the empty ones of the state.
+                std::ptr::swap(&mut state.links, Process::links_at(c_p));
+                std::ptr::swap(&mut state.monitors, Process::monitors_at(c_p));
+                std::ptr::swap(&mut state.lt_monitors, Process::lt_monitors_at(c_p));
             }
         },
         || {
@@ -1353,7 +1353,9 @@ unsafe fn continue_exit(
         // erl_process.c:14300 (ERTS_CONTINUE_EXIT_TIMERS).
         if state.phase == ExitPhase::Timers {
             let mut timer_reds = reds as isize;
-            if !process.continue_exit_timers(esdp, &mut timer_reds, &mut state.timer_yield_state) {
+            if !state.yield_state.with(|yield_state| {
+                process.continue_exit_timers(esdp, &mut timer_reds, yield_state)
+            }) {
                 return false;
             }
             reds = timer_reds as i32;
@@ -1401,12 +1403,14 @@ unsafe fn continue_exit(
         // on the process's reductions, not on `reds`.
         if state.phase == ExitPhase::UsingDb {
             if (*c_p).heap.has_flag(arinsal_term::pflags::F_USING_DB) {
-                if !Process::exit_ets(
-                    &mut crate::CP::bif_p(c_p.cast()),
-                    &*crate::Process::psd_at(c_p),
-                    esdp,
-                    &mut state.free_table,
-                ) {
+                if !state.yield_state.with(|yield_state| {
+                    Process::exit_ets(
+                        &mut crate::CP::bif_p(c_p.cast()),
+                        &*crate::Process::psd_at(c_p),
+                        esdp,
+                        yield_state,
+                    )
+                }) {
                     return false;
                 }
                 (*c_p)
@@ -1416,8 +1420,11 @@ unsafe fn continue_exit(
             state.phase = ExitPhase::CleanSysTasks;
         }
         if state.phase == ExitPhase::CleanSysTasks {
-            // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS may reply to the literal collector.
-            if state.block_rla_ref == 0 && (!state.reason.is_immed() || process.dirty_running()) {
+            // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS may reply to the literal collector, and a
+            // process still executing dirty may read any literal until it stops.
+            let dirty = process.proc_state().load(Ordering::Acquire)
+                & (crate::psflg::DIRTY_RUNNING | crate::psflg::DIRTY_RUNNING_SYS);
+            if state.block_rla_ref == 0 && (!state.reason.is_immed() || dirty != 0) {
                 state.block_rla_ref = crate::natives::code::erts_block_release_literal_area();
             }
             erts_set_gc_state_enable(c_p);
@@ -1445,13 +1452,24 @@ unsafe fn continue_exit(
                 };
                 crate::dist::erts_do_net_exits(&mut crate::CP::bif_p(c_p.cast()), &dep, reason);
             }
+            // GC is disabled so that the reason does not get moved.
             (*c_p).heap.set_gc_enabled(false);
+            let pectxt = state.pectxt.write(ErtsProcExitContext {
+                c_p,
+                reason: state.reason,
+                dist_links: Default::default(),
+                dist_monitors: Default::default(),
+                pend_spawn_monitors: Default::default(),
+                wait_pend_spawn_monitor: None,
+                dist_state: arinsal_term::Term::NIL,
+                yield_: false,
+            });
             process.erts_exit_clear_rcount();
             if (*c_p)
                 .heap
                 .has_flag(arinsal_term::pflags::F_FRAGMENTED_SEND)
             {
-                state.dist_state = (*c_p).saved_arg_reg(0);
+                pectxt.dist_state = (*c_p).saved_arg_reg(0);
             }
             fetch_exit_signals(&mut crate::CP::bif_p(c_p.cast()));
             state.phase = ExitPhase::Links;
@@ -1464,15 +1482,30 @@ unsafe fn continue_exit(
             state.phase,
             ExitPhase::Links | ExitPhase::Monitors | ExitPhase::LtMonitors
         ) {
-            if !Process::exit_links_and_monitors(c_p, state, &mut reds) {
+            // The context was written by CLEAN_SYS_TASKS_AFTER, which every phase from Links
+            // on follows.
+            let pectxt = state.pectxt.assume_init_mut();
+            if !Process::exit_links_and_monitors(
+                &mut state.phase,
+                &mut state.yield_state,
+                &mut state.links,
+                &mut state.monitors,
+                &mut state.lt_monitors,
+                pectxt,
+                &mut reds,
+            ) {
                 return false;
             }
+            debug_assert!(state.links.is_empty() && state.monitors.is_empty());
+            debug_assert!(state.lt_monitors.is_empty());
             state.phase = ExitPhase::HandleProcSig;
         }
+        // As above: Links or a later phase.
+        let pectxt = state.pectxt.assume_init_mut();
         // erl_process.c:14589 (ERTS_CONTINUE_EXIT_HANDLE_PROC_SIG).
         if state.phase == ExitPhase::HandleProcSig {
             let mut r = reds;
-            if !crate::process::sig_queue::raw::erts_proc_sig_handle_exit(c_p, esdp, &mut r, state)
+            if !crate::process::sig_queue::raw::erts_proc_sig_handle_exit(c_p, esdp, &mut r, pectxt)
             {
                 return false;
             }
@@ -1480,12 +1513,21 @@ unsafe fn continue_exit(
             state.phase = ExitPhase::DistSend;
         }
         // erl_process.c:14600-14697 (ERTS_CONTINUE_EXIT_DIST_SEND .. _DIST_PEND_SPAWN_MONITORS).
-        crate::CP::bif_p(c_p.cast()).exit_dist_phases(esdp, state, &mut reds)
+        crate::CP::bif_p(c_p.cast()).exit_dist_phases(
+            &mut state.phase,
+            &mut state.yield_state,
+            pectxt,
+            &mut reds,
+        )
     }
 }
 
 // Port of erts/emulator/beam/erl_process.c:14747-14793 (ERTS_CONTINUE_EXIT_DONE), OTP-29.1.1.
-unsafe fn exit_done(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData) {
+unsafe fn exit_done(
+    c_p: *mut Process,
+    esdp: &crate::process::ErtsSchedulerData,
+    release_trap_state: impl FnOnce(),
+) {
     use arinsal_term::pflags::F_DELAYED_DEL_PROC;
 
     // `erts_set_gc_state(p, 1)`: GC enabled again, which leaves the process consistent.
@@ -1494,6 +1536,8 @@ unsafe fn exit_done(c_p: *mut Process, esdp: &crate::process::ErtsSchedulerData)
     unsafe {
         let tracee = crate::CP::bif_p(c_p.cast()).proc_ptr();
         tracee.erts_proc_exit_done(esdp, &mut (*c_p).heap.abi.flags);
+        // The end of the phase switch: `p->u.terminate` and the trap state.
+        release_trap_state();
         if crate::trace::is_traced_word(tracee.erts_trace_flags(), crate::trace::EXITING) {
             crate::trace::trace_sched(
                 tracee,

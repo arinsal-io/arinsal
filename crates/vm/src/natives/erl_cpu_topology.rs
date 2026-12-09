@@ -32,7 +32,7 @@ pub struct ErtsPreEarlyCpuTopology {
     /// `*max_rg_p`.
     pub max_reader_groups: usize,
     /// `*conf_p`, `*onln_p`, `*avail_p`, `*quota_p`.
-    pub cpus: arinsal_args::EarlyCpuCounts,
+    pub cpus: EarlyCpuCounts,
 }
 
 /// Creates `cpuinfo` and reads the logical processor counts, before the emulator arguments.
@@ -50,10 +50,8 @@ pub fn erts_pre_early_init_cpu_topology() -> ErtsPreEarlyCpuTopology {
 }
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (get_logical_processors), OTP-29.1.1.
-fn get_logical_processors(
-    cpuinfo: &arinsal_alloc::cpuinfo::ErtsCpuInfo,
-) -> arinsal_args::EarlyCpuCounts {
-    arinsal_args::EarlyCpuCounts {
+fn get_logical_processors(cpuinfo: &arinsal_alloc::cpuinfo::ErtsCpuInfo) -> EarlyCpuCounts {
+    EarlyCpuCounts {
         ncpu: cpuinfo.erts_get_cpu_configured(),
         ncpuonln: cpuinfo.erts_get_cpu_online(),
         ncpuavail: cpuinfo.erts_get_cpu_available(),
@@ -63,8 +61,44 @@ fn get_logical_processors(
 
 /// `erts_get_logical_processors`: the counts under the read lock of `cpuinfo_rwmtx`.
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_logical_processors), OTP-29.1.1.
-pub(crate) fn erts_get_logical_processors() -> arinsal_args::EarlyCpuCounts {
+pub(crate) fn erts_get_logical_processors() -> EarlyCpuCounts {
     get_logical_processors(&read_topology().cpuinfo)
+}
+
+/// The logical processor counts `erts_pre_early_init_cpu_topology` gives `early_init`
+/// (`ncpu`, `ncpuonln`, `ncpuavail`, `ncpuquota`); each is `-ENOTSUP` when unknown.
+// Port of erts/emulator/beam/erl_init.c (early_init: ncpu, ncpuonln, ncpuavail, ncpuquota),
+// OTP-29.1.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EarlyCpuCounts {
+    /// `ncpu`: configured logical processors.
+    pub ncpu: i32,
+    /// `ncpuonln`: online logical processors.
+    pub ncpuonln: i32,
+    /// `ncpuavail`: processors in the affinity set.
+    pub ncpuavail: i32,
+    /// `ncpuquota`: the cgroup CPU quota.
+    pub ncpuquota: i32,
+}
+
+impl EarlyCpuCounts {
+    /// `(no_schedulers, no_schedulers_online)` before any `-S`/`-SP`.
+    // Port of erts/emulator/beam/erl_init.c:848-860 (early_init), OTP-29.1.1.
+    pub fn no_schedulers(&self) -> (usize, usize) {
+        let no_schedulers = if self.ncpu > 0 { self.ncpu } else { 1 };
+        let no_schedulers_online = if self.ncpuavail > 0 {
+            if self.ncpuquota > 0 {
+                self.ncpuquota.min(self.ncpuavail)
+            } else {
+                self.ncpuavail
+            }
+        } else if self.ncpuonln > 0 {
+            self.ncpuonln
+        } else {
+            no_schedulers
+        };
+        (no_schedulers as usize, no_schedulers_online as usize)
+    }
 }
 
 /// `max_main_threads`, `reader_groups` and `decentralized_counter_groups`: the statics
@@ -223,6 +257,7 @@ enum CpuBindOrder {
 }
 
 impl CpuBindOrder {
+    #[cfg(target_os = "linux")]
     fn from_config(value: &str) -> Option<Self> {
         match value {
             "u" => Some(Self::None),
@@ -302,25 +337,52 @@ pub(crate) fn erts_early_init_cpu_topology(
         reader_groups,
         decentralized_counter_groups,
     };
-    let bind_order = arinsal_args::active_scheduler_options()
-        .0
-        .bind_type
-        .as_deref()
-        .and_then(CpuBindOrder::from_config)
-        .unwrap_or(CpuBindOrder::None);
     raw::init_topology_data(
         counts,
         CpuTopologyData {
             cpuinfo,
             user_cpudata: None,
             system_cpudata,
-            cpu_bind_order: bind_order,
+            cpu_bind_order: CpuBindOrder::None,
             scheduler2cpu_map: Vec::new(),
             reader_groups_map: CpuGroupsMap::default(),
             decentralized_counter_groups_map: CpuGroupsMap::default(),
         },
     );
     counts
+}
+
+/// `erts_init_scheduler_bind_type_string(how)` (`-sbt`, `-stbt`): the bind order after
+/// `erts_early_init_cpu_topology`, or the error text erl_start reports.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_init_scheduler_bind_type_string),
+// OTP-29.1.1.
+pub(crate) fn erts_init_scheduler_bind_type_string(how: &str) -> Result<(), &'static str> {
+    let order = match how {
+        "u" => CpuBindOrder::None,
+        "db" | "tnnps" => CpuBindOrder::ThreadNoNodeProcessorSpread,
+        "s" => CpuBindOrder::Spread,
+        "ps" => CpuBindOrder::ProcessorSpread,
+        "ts" => CpuBindOrder::ThreadSpread,
+        "nnps" => CpuBindOrder::NoNodeProcessorSpread,
+        "nnts" => CpuBindOrder::NoNodeThreadSpread,
+        "ns" => CpuBindOrder::NoSpread,
+        _ => return Err("invalid type"),
+    };
+    // erts_bind_to_cpu(cpuinfo, -1) is -ENOTSUP without an affinity API (no
+    // sched_setaffinity on Darwin): only `u` is accepted there.
+    if !cfg!(target_os = "linux") && order != CpuBindOrder::None {
+        return Err("not supported");
+    }
+    raw::with_early_topology_data(|data| {
+        if order != CpuBindOrder::None
+            && data.user_cpudata.is_none()
+            && data.system_cpudata.is_empty()
+        {
+            return Err("no cpu topology available");
+        }
+        data.cpu_bind_order = order;
+        Ok(())
+    })
 }
 
 /// `erts_update_cpu_info`: re-reads `cpuinfo`; on a change replaces the detected topology,

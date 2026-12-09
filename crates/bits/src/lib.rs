@@ -196,7 +196,7 @@ fn size_term(segment: &Segment<'_>) -> Option<Term> {
 fn term_error(error: TermError, segment: usize) -> BitsError {
     match error {
         TermError::SystemLimit => BitsError::SystemLimit { segment },
-        TermError::BadArg | TermError::Unsupported(_) => BitsError::BadArg { segment },
+        TermError::BadArg => BitsError::BadArg { segment },
     }
 }
 

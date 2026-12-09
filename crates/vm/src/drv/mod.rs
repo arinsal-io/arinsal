@@ -38,9 +38,9 @@ mod timer;
 
 pub(crate) use erl_async::erts_async_max_threads;
 pub use erl_async::{
-    AsyncReadyClean, ERTS_MAX_NO_OF_ASYNC_THREADS, erts_async_ready_clean, erts_check_async_ready,
-    erts_exit_flush_async, erts_get_async_ready_queue, erts_init_async,
-    set_async_thread_stack_size, set_async_threads,
+    AsyncReadyClean, ERTS_DEFAULT_NO_ASYNC_THREADS, ERTS_MAX_NO_OF_ASYNC_THREADS,
+    erts_async_ready_clean, erts_check_async_ready, erts_exit_flush_async,
+    erts_get_async_ready_queue, erts_init_async, set_async_thread_stack_size, set_async_threads,
 };
 pub(crate) mod mem;
 pub mod termspec;
@@ -665,7 +665,7 @@ pub struct Port {
     /// `prt->ioq`.
     queue: PortLocked<Option<std::pin::Pin<Box<ErtsIOQueue>>>>,
     /// `open_port` name (`prt->name`), initialized by `create_port`.
-    name: Box<str>,
+    name: Box<[u8]>,
     drv_data: AtomicUsize,
     os_pid: AtomicI64,
     state: AtomicU32,
@@ -858,7 +858,7 @@ impl Port {
     // OTP-29.1.1.
     pub(crate) fn new(
         driver: io::DriverPtr,
-        name: Box<str>,
+        name: Box<[u8]>,
         owner: crate::Pid,
         linked: bool,
     ) -> Self {
@@ -919,7 +919,7 @@ impl Port {
     }
 
     /// The `open_port` name (`prt->name`).
-    pub fn command_name(&self) -> &str {
+    pub fn command_name(&self) -> &[u8] {
         &self.name
     }
 

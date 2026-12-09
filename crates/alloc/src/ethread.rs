@@ -18,41 +18,12 @@ pub use raw::{
 };
 
 use std::ffi::c_void;
-use std::io::Write;
 use std::pin::Pin;
 
 /// `erts_tid_t`.
 pub type ErtsTid = libc::pthread_t;
 
-/// `erts_thr_fatal_error`: report a failed thread-library operation and end the node.
-// Port of erts/emulator/beam/erl_init.c (erts_thr_fatal_error), OTP-29.1.1.
-pub fn erts_thr_fatal_error(err: i32, what: &str) -> ! {
-    let errstr = (err != 0).then(|| std::io::Error::from_raw_os_error(err).to_string());
-    // `strerror` text without the " (os error N)" suffix std appends.
-    let errstr = errstr.map(|text| match text.rfind(" (os error ") {
-        Some(end) => text[..end].to_owned(),
-        None => text,
-    });
-    let slogan = format!(
-        "Failed to {what}: {}{}({err})",
-        errstr.as_deref().unwrap_or(""),
-        if errstr.is_some() { " " } else { "" },
-    );
-    let mut stderr = std::io::stderr().lock();
-    if err == libc::ENOMEM {
-        // erts_exit(ERTS_DUMP_EXIT, ...): the slogan, then the crash dump banner
-        // (erl_crash_dump.c), then exit(1).
-        let _ = write!(
-            stderr,
-            "{slogan}\n\nCrash dump is being written to: erl_crash.dump...done\n"
-        );
-        let _ = stderr.flush();
-        std::process::exit(1)
-    }
-    let _ = writeln!(stderr, "{slogan}");
-    let _ = stderr.flush();
-    std::process::abort()
-}
+pub use arinsal_thr_progress::erl_init::erts_thr_fatal_error;
 
 /// `erts_thr_sigmask`: [`ethr_sigmask`], fatal on failure.
 // Port of erts/emulator/beam/erl_threads.h (erts_thr_sigmask), OTP-29.1.1.

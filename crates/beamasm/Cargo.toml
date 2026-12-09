@@ -23,6 +23,7 @@ arinsal_x64 = { path = "../x64" }
 arinsal_erts_process = { path = "../erts_process" }
 
 [dev-dependencies]
+arinsal_beamops = { path = "../beamops", features = ["test-support"] }
 arinsal_test_child.workspace = true
 similar-asserts = "2"
 

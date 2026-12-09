@@ -46,36 +46,25 @@ fn bindir() -> PathBuf {
 /// and process table exist and no scheduler thread runs. One runtime per OS process, as erts.
 // Port of erts/emulator/beam/erl_init.c (erl_start: early_init, erts_sys_env_init, erl_init),
 // OTP-29.1.1.
-pub(crate) fn erl_init_test_scheduler(workers: usize) -> &'static crate::Scheduler {
+pub(crate) fn erl_init_test_scheduler(
+    workers: usize,
+    emu_flags: &[&str],
+) -> &'static crate::Scheduler {
     static SCHEDULER: OnceLock<&'static crate::Scheduler> = OnceLock::new();
     SCHEDULER.get_or_init(|| {
         let root = otp_root();
         let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
-        let ncpu = pre.cpus.ncpu;
-        let (cpus, cpus_online) = pre.cpus.no_schedulers();
-        crate::boot::early_init(workers, 1).expect("early_init");
-        let counts = crate::boot::scheduler_counts_from(
-            workers,
-            cpus,
-            cpus_online,
-            &arinsal_args::active_emulator_flags(),
-        );
-        // erl_init.c:1220 (erl_start): check_io before the thread topology and erl_init.
-        crate::drv::check_io::erts_init_check_io(
-            arinsal_args::active_emulator_flags()
-                .scheduler_polling
-                .unwrap_or(true),
-        );
-        crate::boot::early_init_thread_topology(workers, pre);
-        crate::erl_osenv::erts_sys_env_init(&[
+        let mut argv = vec!["arinsal".to_owned(), "-S".into(), workers.to_string()];
+        argv.extend(emu_flags.iter().map(|flag| (*flag).to_owned()));
+        argv.push("--".into());
+        let initial_env = [
             ("ROOTDIR".into(), root.display().to_string()),
             ("BINDIR".into(), bindir().display().to_string()),
             ("EMU".into(), "beam".into()),
             ("PROGNAME".into(), "erl".into()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
-        ]);
-        let vm =
-            crate::erl_init::erl_init(root, ncpu, workers, counts, false, false).expect("erl_init");
+        ];
+        let (vm, _) = crate::erl_init::erl_start_init(argv, pre, &initial_env).expect("erl_start");
         // The node's tables live as long as the OS process, as erts never frees them.
         Box::leak(Box::new(vm));
         crate::erl_process::erts_scheduler()
@@ -88,15 +77,21 @@ pub fn start_nif_test_scheduler() {
     start_test_schedulers(1);
 }
 
+/// Start the test runtime with `workers` normal schedulers and the early emulator flags
+/// `emu_flags` (in erlexec's `-` form), which `early_init` reads.
+pub fn start_test_schedulers_with(workers: usize, emu_flags: &[&str]) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = erl_init_test_scheduler(workers, emu_flags);
+        crate::process::erts_start_schedulers().expect("erts_start_schedulers");
+    });
+}
+
 /// Start the test runtime with `workers` normal schedulers (`+S workers`), for a test whose
 /// code runs on several scheduler threads. The first start in the OS process decides the count,
 /// as one runtime runs per OS process.
 pub fn start_test_schedulers(workers: usize) {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
-        let _ = erl_init_test_scheduler(workers);
-        crate::process::erts_start_schedulers().expect("erts_start_schedulers");
-    });
+    start_test_schedulers_with(workers, &[]);
 }
 
 /// A process of the test runtime that no process table entry holds (erl_init.c's `parent`:

@@ -66,6 +66,11 @@ pub(crate) fn erts_sys_pre_init() {
     crate::erl_time_sup::erts_init_sys_time_sup();
 }
 
+/// erl_start's `have_break_handler`: cleared by `-B`/`-Bd`.
+// Port of erts/emulator/beam/erl_init.c (erl_start: have_break_handler), OTP-29.1.1.
+pub(crate) static HAVE_BREAK_HANDLER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
 /// Port of `erts_sys_unix_later_init` and `init_break_handler` in
 /// erts/emulator/sys/unix/sys.c: install the dispatcher before any handled disposition.
 pub(crate) fn install_boot_signals() -> Result<(), VmError> {
@@ -77,10 +82,9 @@ pub(crate) fn install_boot_signals() -> Result<(), VmError> {
     // erl_child_setup reaps port children, so the VM can ignore its own SIGCHLD.
     raw::set_disposition(libc::SIGCHLD, libc::SIG_IGN);
 
-    let flags = arinsal_args::active_emulator_flags();
-    if flags.ignore_break {
+    if crate::erl_init::IGNORE_BREAK.load(std::sync::atomic::Ordering::Relaxed) {
         set_ignore_break();
-    } else if !flags.no_break_handler {
+    } else if HAVE_BREAK_HANDLER.load(std::sync::atomic::Ordering::Relaxed) {
         raw::set_disposition(libc::SIGINT, raw::signal_handler());
         raw::set_disposition(libc::SIGQUIT, raw::signal_handler());
     }

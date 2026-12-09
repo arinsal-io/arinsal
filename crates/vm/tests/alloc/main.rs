@@ -16,7 +16,6 @@ mod layer_bench;
 mod magic_ref;
 mod mmap;
 mod mseg;
-mod raw;
 mod registry;
 mod sspa;
 mod typed;

@@ -1,8 +1,17 @@
 //! Port of erts/emulator/beam/erl_alloc_util.c and erl_ao_firstfit_alloc.c, OTP-29.1.1.
 //! `tn` turns an intrusive allocator tree link into its node pointer.
 
-use crate::mseg::{MsegOptions, Segment, SegmentFlags, with_mseg_opt};
-use crate::raw::{CarrierRef, MapError, NODE_WORDS, NodeRef, RawRegion, WordView, page_size};
+use crate::mmap::{
+    ERTS_MMAPFLG_SUPERALIGNED, ERTS_MMAPFLG_SUPERCARRIER_ONLY, erts_mmap, erts_mremap, erts_munmap,
+};
+use crate::mseg::{
+    ERTS_MSEG_DEFAULT_OPT, ERTS_MSEG_FLG_2POW, ERTS_MSEG_FLG_NONE, ErtsMsegOpt,
+    erts_mseg_alloc_opt, erts_mseg_dealloc_opt, erts_mseg_realloc_opt,
+};
+use crate::raw::{
+    CarrierRef, NODE_WORDS, NodeRef, WordView, erts_sys_aligned_alloc, erts_sys_aligned_free,
+    erts_sys_aligned_realloc, erts_sys_alloc, erts_sys_free, erts_sys_realloc, page_size,
+};
 use std::cell::Cell;
 use std::collections::HashSet as StdHashSet;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -1383,17 +1392,6 @@ pub(crate) struct CarrierList {
     last: usize,
 }
 
-/// The mapping of carrier `crr`, rebuilt from its header (`CARRIER_SZ`) to be released, as erts
-/// frees a carrier from its address and size (`erts_mseg_dealloc(crr, CARRIER_SZ(crr))`,
-/// `sys_dealloc`).
-#[allow(unsafe_code)]
-fn carrier_region(crr: CarrierRef) -> RawRegion {
-    // SAFETY: the caller releases carrier `crr`: it was mapped as one region of `crr.size()`
-    // bytes at `crr.start()` (the header records the length the mapping was created with), it
-    // is unlinked from every list, tree and transfer, and no other owner of the mapping exists.
-    unsafe { RawRegion::from_raw_parts(crr.start(), crr.size()) }
-}
-
 /// A word of `Allctr_t` that a foreign thread may read racily while the owner updates it,
 /// as `erts_alcu_foreign_size` and `erts_memory` read scheduler instances without a lock.
 /// The owner reads and writes it with relaxed loads and stores, the plain word accesses of erts.
@@ -1625,28 +1623,6 @@ pub struct AllocatorCallCounts {
     pub sys_realloc: CallCounter,
 }
 
-enum CarrierMemory {
-    Mapped(RawRegion),
-    Segmented(Segment),
-}
-
-impl CarrierMemory {
-    fn len(&self) -> usize {
-        match self {
-            Self::Mapped(region) => region.len(),
-            Self::Segmented(segment) => segment.len(),
-        }
-    }
-
-    /// Hands the mapping over to the carrier header: `(address, length)`.
-    fn into_raw_parts(self) -> (usize, usize) {
-        match self {
-            Self::Mapped(region) => region.into_raw_parts(),
-            Self::Segmented(segment) => segment.into_region().into_raw_parts(),
-        }
-    }
-}
-
 /// Intrusive GoodFit bucket or AFit free list whose links live in the free blocks.
 #[derive(Clone, Copy)]
 enum FreeListId {
@@ -1736,8 +1712,8 @@ pub struct AllctrState {
     goodfit_interval_d: usize,
     /// `AFAllctr_t.free_list` (erl_afit_alloc.h); 0 is empty.
     pub afit_head: usize,
-    mseg_opt: MsegOptions,
-    mseg_mmapper: Option<&'static crate::mmap::MemMapper>,
+    mseg_opt: ErtsMsegOpt,
+    mseg_mmapper: Option<&'static crate::mmap::ErtsMemMapper>,
     /// `allctr->t`: `init->tspec`, non-zero on every instance of a thread-specific allocator.
     t: bool,
     /// `allctr->fix_shrink_scheduled`: the aux work timeout runs the fix shrink of this
@@ -1914,7 +1890,7 @@ impl AllocUtil {
     pub(crate) fn set_tspec(&mut self, tspec: bool) {
         let state = self.state_mut();
         state.t = tspec;
-        state.mseg_opt.scheduler_specific = tspec;
+        state.mseg_opt.sched_spec = tspec;
     }
 
     /// Stop a standalone allocator on its owning thread.
@@ -2037,9 +2013,6 @@ impl AllctrState {
             options.acfml = 0;
             options.cpool = None;
         }
-        // Port of erts_alcu_start, erl_alloc_util.c, OTP-29.1.1: `mseg_opt.abs_shrink_th` is
-        // capped so that the percent arithmetic on it cannot overflow.
-        options.asbcst = options.asbcst.min(usize::MAX / 100);
         Self {
             ddq_head: DdHead::default(),
             // Port of erts_aoffalc_start, erl_ao_firstfit_alloc.c, OTP-29.1.1.
@@ -2116,10 +2089,17 @@ impl AllctrState {
             goodfit_interval_d: goodfit_interval_d(options.sbct),
             afit_head: 0,
             calls: AllocatorCallCounts::default(),
-            mseg_opt: MsegOptions::default(),
+            // `allctr->mseg_opt`: `erts_mseg_default_opt` with `init->asbcst`/`rsbcst`;
+            // `abs_shrink_th` capped at `~0/100` (erts_alcu_start).
+            mseg_opt: ErtsMsegOpt {
+                abs_shrink_th: options.asbcst.min(usize::MAX / 100),
+                rel_shrink_th: options.rsbcst,
+                ..ERTS_MSEG_DEFAULT_OPT
+            },
             // Port of set_default_literal_alloc_opts and erts_alcu_start,
             // erl_alloc.c and erl_alloc_util.c, OTP-29.1.1.
-            mseg_mmapper: (allocation_type == "literal_alloc").then(crate::mmap::literal_mapper),
+            mseg_mmapper: (allocation_type == "literal_alloc")
+                .then_some(&crate::mmap::ERTS_LITERAL_MMAPPER),
             t: false,
             fix_shrink_scheduled: false,
         }
@@ -3118,10 +3098,7 @@ impl AllctrState {
             return Ok(());
         }
         let blocks = self.carrier_blocks(crr)?;
-        let base = crr.start();
         let page = page_size();
-        // The mapping stays owned by the carrier header; the view only advises on it.
-        let mut region = std::mem::ManuallyDrop::new(carrier_region(crr));
         for block in blocks.iter().filter(|block| !block.allocated) {
             // Free-list links (header, carrier and tree words) stay intact: only whole pages after them go.
             let payload = block.offset + BF_NODE_SIZE;
@@ -3129,13 +3106,11 @@ impl AllctrState {
             let discard_start = payload.div_ceil(page) * page;
             let discard_end = end / page * page;
             if discard_end > discard_start {
-                region
-                    .advise_range(
-                        discard_start - base,
-                        discard_end - discard_start,
-                        ERTS_MADVISE_DISCARD_ADVICE.load(Ordering::Relaxed),
-                    )
-                    .map_err(AllocError::mapped)?;
+                crate::raw::mmap::erts_mem_discard(
+                    discard_start,
+                    discard_end - discard_start,
+                    ERTS_MADVISE_DISCARD_ADVICE.load(Ordering::Relaxed),
+                );
             }
         }
         Ok(())
@@ -3602,8 +3577,8 @@ impl AllctrState {
             ramv: opts.ramv,
             atags: opts.atags != 0,
             sbct: self.sbct(),
-            asbcst: opts.asbcst,
-            rsbcst: opts.rsbcst,
+            asbcst: self.mseg_opt.abs_shrink_th,
+            rsbcst: self.mseg_opt.rel_shrink_th,
             rsbcmt: opts.rsbcmt,
             rmbcmt: opts.rmbcmt,
             mmbcs: opts.mmbcs,
@@ -3918,54 +3893,28 @@ impl AllctrState {
         let requested_size = SBC_HEADER
             .checked_add(new_block_size)
             .ok_or(AllocError::Overflow)?;
-        let region = carrier_region(crr);
-        let (resized, (new_base, new_carrier_size)) = if let Some(mapper) = self.mseg_mmapper {
-            // Port of erts_alcu_mmapper_mseg_realloc, erl_alloc_util.c, OTP-29.1.1.
-            inc_cc(&mut self.calls.mseg_realloc);
-            let mut region = region;
-            let resized = mapper
-                .resize(&mut region, requested_size, false)
-                .map_err(AllocError::mapped);
-            let parts = region.into_raw_parts();
-            if resized.is_err() {
+        let (new_base, new_carrier_size) = if is_mseg {
+            let mut new_crr_sz = align_to_unit(requested_size, SACRR_UNIT_SZ)?;
+            let new_crr = self.mseg_realloc(old_base, old_carrier_size, &mut new_crr_sz);
+            if new_crr == 0 {
+                // since mseg_realloc() failed
                 return self.replace_sbc_carrier(crr, old_block_size, new_block_size, true);
             }
-            (resized, parts)
-        } else if is_mseg {
-            inc_cc(&mut self.calls.mseg_realloc);
-            let mut segment = Segment::from_region(region, SegmentFlags::PageAligned);
-            let mseg_size = align_to_unit(requested_size, SACRR_UNIT_SZ.max(page_size()))?;
-            let resized = with_mseg_opt(self.mseg_opt, |ma| {
-                ma.resize_carrier(
-                    &mut segment,
-                    mseg_size,
-                    SegmentFlags::PageAligned,
-                    MsegOptions {
-                        absolute_shrink_threshold: self.options.asbcst,
-                        relative_shrink_threshold: self.options.rsbcst,
-                        ..MsegOptions::default()
-                    },
-                )
-            })
-            .map_err(AllocError::mapped);
-            let parts = segment.into_region().into_raw_parts();
-            if resized.is_err() {
-                return self.replace_sbc_carrier(crr, old_block_size, new_block_size, true);
-            }
-            (resized, parts)
+            (new_crr, new_crr_sz)
         } else {
-            inc_cc(&mut self.calls.sys_realloc);
-            let mut region = region;
-            let resized = region
-                .resize_preserving(requested_size, page_size())
-                .map_err(AllocError::mapped);
-            let parts = region.into_raw_parts();
-            if resized.is_err() {
+            let unit = align_up(requested_size)?;
+            let mut new_crr_sz = sys_alloc_carrier_ceiling(requested_size)?;
+            let mut new_crr = self.sys_realloc(old_base, &mut new_crr_sz, old_carrier_size, false);
+            if new_crr == 0 && new_crr_sz > unit {
+                new_crr_sz = unit;
+                new_crr = self.sys_realloc(old_base, &mut new_crr_sz, old_carrier_size, false);
+            }
+            if new_crr == 0 {
+                // Since sys_realloc() failed
                 return self.replace_sbc_carrier(crr, old_block_size, new_block_size, false);
             }
-            (resized, parts)
+            (new_crr, new_crr_sz)
         };
-        resized?;
         let flags = SBC | if is_mseg { MSEG_CARRIER } else { 0 };
         let new_crr = Self::crr_unlinked(new_base);
         new_crr.store(new_base, new_carrier_size | flags);
@@ -4026,9 +3975,8 @@ impl AllctrState {
     ) -> Result<usize, AllocError> {
         let total = align_up(SBC_HEADER + size)?;
         self.cpool_alloc_block();
-        let (memory, mseg) =
+        let ((base, total), mseg) =
             self.allocate_carrier(true, total, total, false, force_sys_alloc, force_mseg_alloc)?;
-        let (base, total) = memory.into_raw_parts();
         let flags = SBC | if mseg { MSEG_CARRIER } else { 0 };
         let crr = set_carrier_hdr(base, total, flags, self.owner_address());
         let start = base + SBC_HEADER;
@@ -4075,12 +4023,8 @@ impl AllctrState {
         if mseg_size > MBC_SZ_MAX_LIMIT {
             return Err(AllocError::Overflow);
         }
-        let (memory, mseg) =
+        let ((base, size), mseg) =
             self.allocate_carrier(false, mseg_size, bcrr_sz, is_main, is_main, false)?;
-        if memory.len() > MBC_SZ_MAX_LIMIT {
-            return Err(AllocError::Overflow);
-        }
-        let (base, size) = memory.into_raw_parts();
         let crr = set_carrier_hdr(
             base,
             size,
@@ -4130,11 +4074,6 @@ impl AllctrState {
         if let Some(destroying_mbc) = self.destroying_mbc {
             destroying_mbc(self.owner_address(), crr.start());
         }
-        if crr.is_mseg() {
-            inc_cc(&mut self.calls.mseg_dealloc);
-        } else {
-            inc_cc(&mut self.calls.sys_free);
-        }
         self.release_carrier(crr);
     }
 
@@ -4169,28 +4108,119 @@ impl AllctrState {
         resized.set_next(next);
     }
 
-    /// Releases the mapping of the unlinked carrier `crr` to the literal super-carrier, the
-    /// mseg cache or the OS.
-    ///
-    /// Port of the dealloc half of destroy_carrier, erl_alloc_util.c, OTP-29.1.1
-    /// (`erts_mseg_dealloc` with the carrier size, `sys_dealloc`, the mmapper of literal_alloc).
+    /// `allctr->mseg_alloc`: `erts_alcu_mmapper_mseg_alloc` for an allocator with its own
+    /// mapper (literal_alloc), `erts_alcu_mseg_alloc` otherwise.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_mseg_alloc,
+    // erts_alcu_mmapper_mseg_alloc), OTP-29.1.1.
+    fn mseg_alloc(&mut self, size_p: &mut usize, flags: u32) -> usize {
+        let res = if let Some(mm) = self.mseg_mmapper {
+            let mut mmap_flags = ERTS_MMAPFLG_SUPERCARRIER_ONLY;
+            if flags & ERTS_MSEG_FLG_2POW != 0 {
+                mmap_flags |= ERTS_MMAPFLG_SUPERALIGNED;
+            }
+            erts_mmap(mm, mmap_flags, size_p)
+        } else {
+            erts_mseg_alloc_opt(size_p, flags, &self.mseg_opt)
+        };
+        inc_cc(&mut self.calls.mseg_alloc);
+        res
+    }
+
+    /// `allctr->mseg_realloc`.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_mseg_realloc,
+    // erts_alcu_mmapper_mseg_realloc), OTP-29.1.1.
+    fn mseg_realloc(&mut self, seg: usize, old_size: usize, new_size_p: &mut usize) -> usize {
+        let res = if let Some(mm) = self.mseg_mmapper {
+            erts_mremap(mm, ERTS_MSEG_FLG_NONE, seg, old_size, new_size_p)
+        } else {
+            erts_mseg_realloc_opt(
+                seg,
+                old_size,
+                new_size_p,
+                ERTS_MSEG_FLG_NONE,
+                &self.mseg_opt,
+            )
+        };
+        inc_cc(&mut self.calls.mseg_realloc);
+        res
+    }
+
+    /// `allctr->mseg_dealloc`.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_mseg_dealloc,
+    // erts_alcu_mmapper_mseg_dealloc), OTP-29.1.1.
+    fn mseg_dealloc(&mut self, seg: usize, size: usize, flags: u32) {
+        if let Some(mm) = self.mseg_mmapper {
+            let mut mmap_flags = ERTS_MMAPFLG_SUPERCARRIER_ONLY;
+            if flags & ERTS_MSEG_FLG_2POW != 0 {
+                mmap_flags |= ERTS_MMAPFLG_SUPERALIGNED;
+            }
+            erts_munmap(mm, mmap_flags, seg, size);
+        } else {
+            erts_mseg_dealloc_opt(seg, size, flags, &self.mseg_opt);
+        }
+        inc_cc(&mut self.calls.mseg_dealloc);
+    }
+
+    /// `allctr->sys_alloc`: superaligned (`ERTS_SACRR_UNIT_SZ`) for multiblock carriers.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_sys_alloc), OTP-29.1.1.
+    fn sys_alloc(&mut self, size_p: &mut usize, superalign: bool) -> usize {
+        let size = *size_p;
+        let res = if superalign {
+            erts_sys_aligned_alloc(SACRR_UNIT_SZ, size)
+        } else {
+            erts_sys_alloc(size)
+        };
+        inc_cc(&mut self.calls.sys_alloc);
+        res.expose_provenance()
+    }
+
+    /// `allctr->sys_realloc`.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_sys_realloc), OTP-29.1.1.
+    fn sys_realloc(
+        &mut self,
+        ptr: usize,
+        size_p: &mut usize,
+        old_size: usize,
+        superalign: bool,
+    ) -> usize {
+        let size = *size_p;
+        let ptr = std::ptr::with_exposed_provenance_mut::<u8>(ptr);
+        let res = if superalign {
+            erts_sys_aligned_realloc(SACRR_UNIT_SZ, ptr, size, old_size)
+        } else {
+            erts_sys_realloc(ptr, size)
+        };
+        inc_cc(&mut self.calls.sys_realloc);
+        res.expose_provenance()
+    }
+
+    /// `allctr->sys_dealloc`.
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_sys_dealloc), OTP-29.1.1.
+    fn sys_dealloc(&mut self, ptr: usize, _size: usize, superalign: bool) {
+        let ptr = std::ptr::with_exposed_provenance_mut::<u8>(ptr);
+        if superalign {
+            erts_sys_aligned_free(SACRR_UNIT_SZ, ptr);
+        } else {
+            erts_sys_free(ptr);
+        }
+        inc_cc(&mut self.calls.sys_free);
+    }
+
+    /// Releases the unlinked carrier `crr`: `allctr->mseg_dealloc(allctr, crr, CARRIER_SZ(crr),
+    /// flags)` or `allctr->sys_dealloc(allctr, crr, CARRIER_SZ(crr), superalign)`.
+    // Port of erts/emulator/beam/erl_alloc_util.c (dealloc_carrier), OTP-29.1.1.
     fn release_carrier(&mut self, crr: CarrierRef) {
         let (sbc, mseg) = (crr.is_sbc(), crr.is_mseg());
-        let region = carrier_region(crr);
-        if let Some(mapper) = self.mseg_mmapper {
-            // Port of erts_alcu_mmapper_mseg_dealloc, erl_alloc_util.c, OTP-29.1.1.
-            mapper.unmap(region);
-        } else if mseg {
+        let (seg, size) = (crr.start(), crr.size());
+        if mseg {
             let flags = if sbc {
-                SegmentFlags::PageAligned
+                ERTS_MSEG_FLG_NONE
             } else {
-                SegmentFlags::PowerOfTwo
+                ERTS_MSEG_FLG_2POW
             };
-            with_mseg_opt(self.mseg_opt, |ma| {
-                ma.dealloc(Segment::from_region(region, flags), self.mseg_opt);
-            });
+            self.mseg_dealloc(seg, size, flags);
         } else {
-            drop(region);
+            self.sys_dealloc(seg, size, !sbc);
         }
     }
 
@@ -4207,21 +4237,20 @@ impl AllctrState {
         force_size: bool,
         mut force_sys_alloc: bool,
         mut force_mseg_alloc: bool,
-    ) -> Result<(CarrierMemory, bool), AllocError> {
+    ) -> Result<((usize, usize), bool), AllocError> {
         let mseg_flags = if sbc {
-            SegmentFlags::PageAligned
+            ERTS_MSEG_FLG_NONE
         } else {
-            SegmentFlags::PowerOfTwo
+            ERTS_MSEG_FLG_2POW
         };
-        if let Some(mapper) = self.mseg_mmapper {
-            // Port of erts_alcu_mmapper_mseg_alloc, erl_alloc_util.c, OTP-29.1.1.
-            inc_cc(&mut self.calls.mseg_alloc);
-            return mapper
-                .map(mseg_size, mseg_flags == SegmentFlags::PowerOfTwo, true)
-                .map(|region| (CarrierMemory::Mapped(region), true))
-                .map_err(AllocError::mapped);
-        }
         if !ALLOW_SYS_ALLOC_CARRIERS.load(Ordering::Relaxed) {
+            force_mseg_alloc = true;
+            force_sys_alloc = false;
+        }
+        // `flags |= allctr->crr_set_flgs; flags &= ~allctr->crr_clr_flgs;`: an allocator with
+        // its own `mseg_alloc` and no `sys_alloc` (literal_alloc's mmapper) gets
+        // `CFLG_FORCE_MSEG` set and `CFLG_FORCE_SYS_ALLOC` cleared (erts_alcu_start).
+        if self.mseg_mmapper.is_some() {
             force_mseg_alloc = true;
             force_sys_alloc = false;
         }
@@ -4235,16 +4264,15 @@ impl AllctrState {
                     } else {
                         self.options.mmmbc
                     }
-                    && crate::mseg::erts_mseg_no(self.mseg_opt)
+                    && crate::mseg::erts_mseg_no(&self.mseg_opt)
                         < MAX_MSEG_CARRIERS.load(Ordering::Relaxed)));
         let (mut tried_mseg, mut tried_sys) = (false, false);
         loop {
             if try_mseg {
-                inc_cc(&mut self.calls.mseg_alloc);
-                if let Ok(segment) =
-                    with_mseg_opt(self.mseg_opt, |ma| ma.alloc(mseg_size, mseg_flags))
-                {
-                    return Ok((CarrierMemory::Segmented(segment), true));
+                let mut crr_sz = mseg_size;
+                let crr = self.mseg_alloc(&mut crr_sz, mseg_flags);
+                if crr != 0 {
+                    return Ok(((crr, crr_sz), true));
                 }
                 tried_mseg = true;
                 if tried_sys || force_mseg_alloc {
@@ -4252,33 +4280,24 @@ impl AllctrState {
                 }
             }
             let unit = align_up(bcrr_sz)?;
-            let crr_sz = if force_size {
+            let mut crr_sz = if force_size {
                 unit
             } else {
                 sys_alloc_carrier_ceiling(bcrr_sz)?
             };
-            let map = |size| {
-                if sbc {
-                    RawRegion::map(size)
-                } else {
-                    RawRegion::map_aligned(size, SACRR_UNIT_SZ.max(page_size()))
-                }
-            };
-            inc_cc(&mut self.calls.sys_alloc);
-            let mut mapped = map(crr_sz);
-            if mapped.is_err() && crr_sz > unit {
-                mapped = map(unit);
+            let mut crr = self.sys_alloc(&mut crr_sz, !sbc);
+            if crr == 0 && crr_sz > unit {
+                crr_sz = unit;
+                crr = self.sys_alloc(&mut crr_sz, !sbc);
             }
-            match mapped {
-                Ok(region) => return Ok((CarrierMemory::Mapped(region), false)),
-                Err(error) => {
-                    tried_sys = true;
-                    if tried_mseg || force_sys_alloc {
-                        return Err(AllocError::mapped(error));
-                    }
-                    try_mseg = true;
-                }
+            if crr != 0 {
+                return Ok(((crr, crr_sz), false));
             }
+            tried_sys = true;
+            if tried_mseg || force_sys_alloc {
+                return Err(AllocError::NoSpace);
+            }
+            try_mseg = true;
         }
     }
     /// Writes a block header of carrier `crr` (encoding the superaligned carrier offset for
@@ -5452,17 +5471,12 @@ impl AllctrState {
     /// Unlinks and releases a carrier whose counters have already been updated.
     // Port of `unlink_carrier` and `dealloc_carrier`, erl_alloc_util.c, OTP-29.1.1.
     fn unlink_and_release_carrier(&mut self, crr: CarrierRef) {
-        let (sbc, mseg) = (crr.is_sbc(), crr.is_mseg());
+        let sbc = crr.is_sbc();
         if !sbc && is_aoff(self.strategy) {
             self.aoff_remove_mbc(crr);
         }
         self.unlink_carrier(sbc, crr);
         self.release_carrier(crr);
-        if mseg {
-            inc_cc(&mut self.calls.mseg_dealloc);
-        } else {
-            inc_cc(&mut self.calls.sys_free);
-        }
     }
     /// Port of STAT_BLK_ALLOC_1 (erl_alloc_util.c, OTP-29.1.1).
     #[inline(always)]
@@ -5558,19 +5572,11 @@ impl AllctrState {
 /// Allocation failure with no unsafe or unchecked pointer API.
 #[derive(Debug)]
 pub enum AllocError {
-    Map(std::io::ErrorKind),
     NoSpace,
     InvalidAllocation,
     OutOfBounds,
     Corrupt,
     Overflow,
-}
-impl AllocError {
-    /// Keeps the error `Copy`-like: a payload with drop glue (`io::Error`) makes every eagerly
-    /// built `ok_or(AllocError::..)` on the hot success path call a destructor.
-    fn mapped(error: MapError) -> Self {
-        Self::Map(error.0.kind())
-    }
 }
 impl std::fmt::Display for AllocError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -252,10 +252,10 @@ fn handle_state<'a>(handle: HandlePtr) -> &'a HandleState {
 impl DriverListRead {
     /// Find a name in list order, excluding handles forced down for unload or reload.
     // Port of io.c (erts_open_driver) and erl_bif_ddll.c (erts_ddll_driver_ok).
-    pub fn find_driver(&self, name: &str) -> Option<DriverPtr> {
+    pub fn find_driver(&self, name: &[u8]) -> Option<DriverPtr> {
         let mut cursor = DRIVER_LIST.read();
         while let Some(driver) = cursor {
-            if driver.name_bytes() == name.as_bytes() && self.driver_ok(&driver) {
+            if driver.name_bytes() == name && self.driver_ok(&driver) {
                 return Some(driver);
             }
             cursor = driver.links.read().next;

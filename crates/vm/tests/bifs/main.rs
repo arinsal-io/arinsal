@@ -13,6 +13,7 @@ mod bif_trap_append;
 mod bif_trap_subtract;
 mod big_integer_select_differential;
 mod big_reds_differential;
+mod bignum_args_differential;
 mod binary_bif_edges_differential;
 mod binary_c_differential;
 mod binary_copy_reductions;

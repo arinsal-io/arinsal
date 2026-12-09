@@ -14,7 +14,6 @@ workspace = true
 arinsal_alloc = { path = "../alloc" }
 arinsal_term.workspace = true
 arinsal_erts_process = { path = "../erts_process" }
-arinsal_etf.workspace = true
 
 [build-dependencies]
 cc = "1.2.38"

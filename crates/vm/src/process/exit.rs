@@ -1,33 +1,24 @@
 //! Port of erts/emulator/beam/erl_process.c (process exit), OTP-29.1.1.
 
 use super::*;
-use crate::proc_create::raw::{self, ErtsPSD};
+use crate::monitor_link::{Link, node_type};
+use crate::proc_create::raw::{self, DbCleanupState, ErtsPSD};
+use crate::proc_create::{
+    DbCleanup, ErtsProcExitContext, ExitPhase, ExitYieldState, LinkTree, MonitorTree,
+    ProcessMonitor, TargetMonitorList,
+};
 
 impl Process {
-    /// Process exit up to the release of owned ETS tables.
-    ///
-    /// Port of erts/emulator/beam/erl_process.c:14290-14430 (`erts_continue_exit_process`),
-    /// OTP-29.1.1: each global table is touched only when the process-local word says this
-    /// process has that resource.
-    fn exit_stage1(&self, reason: Term) {
-        let xstate = &self.heap.abi.xstate;
-        crate::code_ix::reject_code_permissions(xstate, xstate.load(Ordering::Relaxed));
-        // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
-        crate::trace::trace_proc(self, arinsal_term::atoms::EXIT, &[reason]);
-        // g_proc_sched: a terminating suspender releases every suspend it acquired.
-        // g_port_fix: close owned ports synchronously on the termination path.
-    }
-
     /// Release the tables this exiting process owns, on the reductions the process has left.
     /// Returns whether all of them are released, with the reductions used bumped on the
-    /// process; otherwise the process yields and calls again.
+    /// process; otherwise the process yields and calls again with `yield_state`.
     ///
     /// Port of erts/emulator/beam/erl_db.c:5031 (erts_db_process_exiting), OTP-29.1.1.
     pub(crate) fn exit_ets(
         p: &mut crate::CP<'_>,
         psd: &std::sync::atomic::AtomicPtr<ErtsPSD>,
         esdp: &crate::ErtsSchedulerData,
-        interrupted: &mut Option<crate::db::DbTablePtr>,
+        yield_state: &mut Option<DbCleanupState>,
     ) -> bool {
         // erl_process.c:14362: erts_db_process_exiting runs only when F_USING_DB is set.
         let c_p = p.proc_ptr();
@@ -35,257 +26,243 @@ impl Process {
         let owner = me.to_term().expect("an exiting process has a local pid");
         let initial_reds = p.heap().abi.fcalls.max(0) as isize;
         let mut reds = initial_reds;
+        let mut state = yield_state
+            .as_mut()
+            .map_or(DbCleanup::GetOwnedTable, |saved| *saved.state_mut());
         loop {
-            if let Some(table) = interrupted.as_ref() {
-                // FREE_OWNED_TABLE
-                crate::natives::ets::free_table_continue(&c_p, table, &mut reds);
-                if reds < 0 {
-                    return false;
+            state = match state {
+                DbCleanup::GetOwnedTable => {
+                    match crate::natives::ets::with_owned_tables(&c_p, |first| *first) {
+                        // Done with owned tables; now fixations.
+                        None => DbCleanup::UnfixTables,
+                        Some(owned_table) => {
+                            let shared = owned_table.table();
+                            let table = shared.write();
+                            if table.owner() == owner
+                                && let Some(mut table) =
+                                    crate::natives::ets::give_away_to_heir(esdp, c_p, shared, table)
+                            {
+                                table.mark_deleted();
+                                let mut table = crate::db::Db::remove_named_tab(shared, table);
+                                table.free_heir_data();
+                                reds -= crate::natives::erl_db::free_fixations_locked(
+                                    psd, esdp, me, &mut table,
+                                ) as isize;
+                                crate::natives::erl_db::tid_clear(esdp, shared);
+                                drop(table);
+                                DbCleanup::FreeOwnedTable(owned_table)
+                            } else {
+                                DbCleanup::GetOwnedTable
+                            }
+                        }
+                    }
                 }
-                *interrupted = None;
-            } else if let Some(owned_table) =
-                crate::natives::ets::with_owned_tables(&c_p, |first| *first)
-            {
-                // GET_OWNED_TABLE
-                let shared = owned_table.table();
-                let table = shared.write();
-                if table.owner() == owner
-                    && let Some(mut table) =
-                        crate::natives::ets::give_away_to_heir(esdp, c_p, shared, table)
-                {
-                    table.mark_deleted();
-                    let mut table = crate::db::Db::remove_named_tab(shared, table);
-                    table.free_heir_data();
-                    reds -= crate::natives::erl_db::free_fixations_locked(psd, esdp, me, &mut table)
-                        as isize;
-                    crate::natives::erl_db::tid_clear(esdp, shared);
-                    drop(table);
-                    *interrupted = Some(owned_table);
+                DbCleanup::FreeOwnedTable(table) => {
+                    crate::natives::ets::free_table_continue(&c_p, &table, &mut reds);
+                    if reds < 0 {
+                        state = DbCleanup::FreeOwnedTable(table);
+                        break;
+                    }
+                    DbCleanup::GetOwnedTable
                 }
-            } else {
-                // UNFIX_TABLES
-                let fix = crate::natives::ets::with_current_fixed_tables(psd, |fixations| {
-                    let fix = fixations.first()?;
-                    fixations.fixed_tabs_delete(fix);
-                    Some(fix)
-                });
-                let Some(fix) = fix else {
-                    crate::natives::bif::bump_reds(p, (initial_reds - reds) as i32);
-                    return true;
-                };
-                reds -= crate::natives::erl_db::proc_cleanup_fixed_table(fix) as isize;
-            }
+                DbCleanup::UnfixTables => {
+                    let fix = crate::natives::ets::with_current_fixed_tables(psd, |fixations| {
+                        let fix = fixations.first()?;
+                        fixations.fixed_tabs_delete(fix);
+                        Some(fix)
+                    });
+                    let Some(fix) = fix else {
+                        *yield_state = None;
+                        crate::natives::bif::bump_reds(p, (initial_reds - reds) as i32);
+                        return true;
+                    };
+                    reds -= crate::natives::erl_db::proc_cleanup_fixed_table(fix) as isize;
+                    DbCleanup::UnfixTables
+                }
+            };
             if reds <= 0 {
-                return false;
+                break;
             }
         }
+        // yield:
+        match yield_state {
+            Some(saved) => *saved.state_mut() = state,
+            None => *yield_state = Some(DbCleanupState::new(state)),
+        }
+        false
     }
 
-    /// `ERTS_CONTINUE_EXIT_LINKS`, `_MONITORS` and `_LT_MONITORS` from the phase in
-    /// `trap_state`: each detached tree or list is deleted with `*reds` as the budget.
-    /// Returns false to yield, with the phase and its drain kept in `trap_state`.
+    /// `ERTS_CONTINUE_EXIT_LINKS`, `_MONITORS` and `_LT_MONITORS` from `phase`
+    /// (`trap_state->phase`): each detached tree or list is deleted with `*reds` as the budget.
+    /// Returns false to yield, with the walk kept in `yield_state`.
     // Port of erts/emulator/beam/erl_process.c:14540-14587 (erts_continue_exit_process,
     // ERTS_CONTINUE_EXIT_LINKS .. ERTS_CONTINUE_EXIT_LT_MONITORS), OTP-29.1.1.
     pub(crate) fn exit_links_and_monitors(
-        c_p: *mut Process,
-        trap_state: &mut crate::proc_create::ExitCont,
+        phase: &mut ExitPhase,
+        yield_state: &mut ExitYieldState,
+        links: &mut LinkTree,
+        monitors: &mut MonitorTree,
+        lt_monitors: &mut TargetMonitorList,
+        pectxt: &mut ErtsProcExitContext,
         reds: &mut i32,
     ) -> bool {
-        use crate::proc_create::ExitPhase;
-        let reason = trap_state.reason;
-        if trap_state.phase == ExitPhase::Links {
-            // erl_monitor_link.c (erts_link_tree_foreach_delete_yielding).
-            let dist_links = &mut trap_state.dist_links;
-            if !rbt_foreach_delete_yielding(&mut trap_state.links, reds, |link, _| {
-                Self::erts_proc_exit_handle_link(c_p, link, reason, dist_links)
-            }) {
-                return false;
-            }
-            trap_state.phase = ExitPhase::Monitors;
-        }
-        if trap_state.phase == ExitPhase::Monitors {
-            let pend_spawn_monitors = &mut trap_state.pend_spawn_monitors;
-            let dist_monitors = &mut trap_state.dist_monitors;
-            // erl_monitor_link.c (erts_monitor_tree_foreach_delete_yielding).
-            if !rbt_foreach_delete_yielding(&mut trap_state.monitors, reds, |monitor, _| {
-                Self::erts_proc_exit_handle_monitor(
-                    c_p,
-                    monitor,
-                    reason,
-                    pend_spawn_monitors,
-                    dist_monitors,
-                )
-            }) {
-                return false;
-            }
-            trap_state.phase = ExitPhase::LtMonitors;
-        }
-        // erl_monitor_link.c (erts_monitor_list_foreach_delete_yielding /
-        // ml_dl_list_foreach_delete_yielding): at least one half per call, then the budget.
-        let pend_spawn_monitors = &mut trap_state.pend_spawn_monitors;
-        let dist_monitors = &mut trap_state.dist_monitors;
-        while let Some(monitor) = trap_state.lt_monitors.next() {
-            *reds -= Self::erts_proc_exit_handle_monitor(
-                c_p,
-                monitor,
-                reason,
-                pend_spawn_monitors,
-                dist_monitors,
-            );
-            if trap_state.lt_monitors.is_done() {
-                break;
-            }
+        if *phase == ExitPhase::Links {
+            *reds = yield_state.with(|yield_state| {
+                links.foreach_delete_yielding(yield_state, *reds as isize, |link, reds| {
+                    Self::erts_proc_exit_handle_link(link, pectxt, reds) as isize
+                })
+            }) as i32;
             if *reds <= 0 {
                 return false;
             }
+            *phase = ExitPhase::Monitors;
         }
-        if *reds <= 0 {
-            *reds = 1;
+        let mut handle_monitor =
+            |monitor, reds| Self::erts_proc_exit_handle_monitor(monitor, pectxt, reds) as isize;
+        if *phase == ExitPhase::Monitors {
+            *reds = yield_state.with(|yield_state| {
+                monitors.foreach_delete_yielding(yield_state, *reds as isize, &mut handle_monitor)
+            }) as i32;
+            if *reds <= 0 {
+                return false;
+            }
+            *phase = ExitPhase::LtMonitors;
         }
-        true
+        *reds = yield_state.with_list(|yield_state| {
+            lt_monitors.foreach_delete_yielding(yield_state, *reds as isize, handle_monitor)
+        }) as i32;
+        *reds > 0
     }
 
-    /// One monitor of an exiting process, of its tree or of its target list; returns the
-    /// reductions it cost. A pending-spawn origin moves to `pend_spawn_monitors`, a dist
-    /// target with a non-immediate reason to `dist_monitors`.
+    /// One monitor of an exiting process, of its tree, of its target list or still queued as a
+    /// signal; returns the reductions it cost. The monitor is released or handed on, except a
+    /// pending-spawn origin, which moves to `pectxt.pend_spawn_monitors`, and a dist target
+    /// with a non-immediate reason, which moves to `pectxt.dist_monitors`.
     // Port of erts/emulator/beam/erl_process.c:13798 (erts_proc_exit_handle_monitor), OTP-29.1.1.
-    pub(super) fn erts_proc_exit_handle_monitor(
-        c_p: *mut Process,
-        monitor: crate::proc_create::ProcessMonitor,
-        reason: Term,
-        pend_spawn_monitors: &mut crate::proc_create::MonitorTree,
-        dist_monitors: &mut crate::proc_create::MonitorTree,
+    pub(crate) fn erts_proc_exit_handle_monitor(
+        mon: ProcessMonitor,
+        pectxt: &mut ErtsProcExitContext,
+        _reds: isize,
     ) -> i32 {
-        use crate::monitor_link::node_type;
-        let kind = monitor.view().kind();
-        if kind == node_type::MONITOR_NODE {
-            monitor.release_node_monitor();
-            return 1;
-        }
-        if kind == node_type::MONITOR_NODES {
-            crate::node_tables::erts_monitor_nodes_delete(monitor);
-            return 1;
-        }
-        if kind == node_type::MONITOR_TIME_OFFSET {
-            crate::natives::erl_time_sup::erts_demonitor_time_offset(monitor);
-            return 1;
-        }
+        let (c_p, reason) = (pectxt.c_p, pectxt.reason);
         let mut p = crate::CP::bif_p(c_p.cast());
-        if monitor.view().is_target() {
-            let half = monitor.view();
-            if kind == node_type::MONITOR_RESOURCE {
-                Self::erts_proc_exit_resource_monitor(p.process(), monitor);
-                return 1;
-            }
-            if kind == node_type::MONITOR_SUSPEND {
-                crate::suspend::send_suspend_down(p.process(), monitor);
-                return 1;
-            }
-            if kind == node_type::MONITOR_PORT {
-                let reference = half.reference_term();
-                crate::port::fire_port_monitor(p.process(), half.other(), reference);
-                return 1;
-            }
-            // ERTS_MON_TYPE_DIST_PROC: an immediate reason goes out at once without a process
-            // (erts_dsig_prepare(.., NULL, ..)); any other waits for DIST_MONITORS.
-            if half.info().external_origin().is_some() {
-                if reason.is_immed() {
-                    crate::dist::proc_exit_handle_target(p.pid(), monitor, reason);
-                } else {
-                    dist_monitors.insert(monitor);
+        let kind = mon.view().kind();
+        if mon.view().is_target() {
+            // We are being watched.
+            match kind {
+                node_type::MONITOR_SUSPEND | node_type::MONITOR_PROC => {
+                    let from = Term::from(p.pid());
+                    crate::process::erts_proc_sig_send_monitor_down(
+                        Some(&mut p),
+                        from,
+                        mon,
+                        reason,
+                    );
                 }
-                return 1;
+                node_type::MONITOR_PORT => {
+                    let half = mon.view();
+                    let reference = half.reference_term();
+                    crate::port::fire_port_monitor(p.process(), half.other(), reference);
+                }
+                node_type::MONITOR_RESOURCE => {
+                    p.process().erts_proc_unlock_main();
+                    arinsal_nif::erts_fire_nif_monitor(mon);
+                    p.process().erts_proc_lock_main();
+                }
+                node_type::MONITOR_DIST_PROC => {
+                    // An immediate reason goes out at once without a process; any other
+                    // waits for DIST_MONITORS.
+                    if reason.is_immed() {
+                        crate::dist::proc_exit_handle_target(p.pid(), mon, reason);
+                    } else {
+                        pectxt.dist_monitors.insert(mon);
+                    }
+                }
+                _ => unreachable!("invalid target monitor type"),
             }
-            let from = Term::from(p.pid());
-            crate::process::erts_proc_sig_send_monitor_down(Some(&mut p), from, monitor, reason);
             return 1;
         }
-        if kind == node_type::MONITOR_SUSPEND {
-            crate::signals::erts_proc_sig_send_demonitor(p.process(), monitor);
-            return 1;
-        }
-        match monitor.state() {
-            Some(crate::proc_create::OriginMonitor::Process(_)) => {
-                crate::signals::erts_proc_sig_send_demonitor(p.process(), monitor);
+        // We are watching someone else.
+        match kind {
+            node_type::MONITOR_SUSPEND | node_type::MONITOR_PROC => {
+                crate::signals::erts_proc_sig_send_demonitor(p.process(), mon);
             }
-            Some(crate::proc_create::OriginMonitor::Port {
-                port_id: Some(port_id),
-                ..
-            }) => {
-                crate::port::demonitor_port(&mut p, port_id, monitor);
+            node_type::MONITOR_TIME_OFFSET => {
+                crate::natives::erl_time_sup::erts_demonitor_time_offset(mon);
             }
-            // Port of erts/emulator/beam/erl_process.c:13931-13935
-            // (erts_proc_exit_handle_monitor, ERTS_ML_FLG_SPAWN_PENDING) with dist.c:665
-            // (erts_dist_pend_spawn_exit_parent_setup), OTP-29.1.1: a pending-spawn
-            // monitor moves aside; a reply that arrives from now on is saved for this
-            // process by the distribution code.
-            Some(crate::proc_create::OriginMonitor::Distributed)
-                if monitor.view().spawn_pending() =>
-            {
-                if crate::dist::pend_spawn_exit_parent_setup(&monitor) {
-                    pend_spawn_monitors.insert(monitor);
+            node_type::MONITOR_NODE => mon.release_node_monitor(),
+            node_type::MONITOR_NODES => crate::node_tables::erts_monitor_nodes_delete(mon),
+            node_type::MONITOR_PORT => {
+                // `am_undefined` when the name the monitor was made with had no port.
+                let port = mon.view().other();
+                if port.is_port() {
+                    crate::port::demonitor_port(&mut p, port, mon);
                 }
             }
-            // Origin ERTS_MON_TYPE_DIST_PROC: erts_proc_exit_dist_demonitor, `res = 100`
-            // when the monitor has its connection (`dist`); without one the target part is
-            // in this process's signal queue.
-            Some(crate::proc_create::OriginMonitor::Distributed) => {
-                let cost = if monitor.view().info().dist_target().is_some() {
-                    100
-                } else {
-                    1
-                };
-                crate::dist::erts_proc_exit_dist_demonitor(p.pid(), monitor);
-                return cost;
+            // Just release it.
+            node_type::MONITOR_DIST_PORT | node_type::MONITOR_ALIAS => {}
+            node_type::MONITOR_DIST_PROC => {
+                if mon.view().spawn_pending() {
+                    // A reply that arrives from now on is saved for this process by the
+                    // distribution code; a monitor it cannot set up is dropped.
+                    if crate::dist::pend_spawn_exit_parent_setup(&mon) {
+                        pectxt.pend_spawn_monitors.insert(mon);
+                    }
+                } else if crate::dist::dist_demonitor_origin(p.process(), mon) {
+                    return 100;
+                }
             }
-            _ => {}
+            _ => unreachable!("invalid origin monitor type"),
         }
         1
     }
 
-    // Port of erts/emulator/beam/erl_process.c:13829 (erts_proc_exit_handle_monitor), OTP-29.1.1.
-    fn erts_proc_exit_resource_monitor(
-        c_p: &crate::Process,
-        target: crate::proc_create::ProcessMonitor,
-    ) {
-        c_p.erts_proc_unlock_main();
-        arinsal_nif::erts_fire_nif_monitor(target);
-        c_p.erts_proc_lock_main();
-    }
-
     /// One link of an exiting process: a link of its tree, with the exit reason, or a link
-    /// signal still queued, with `noproc`. The link is released when this returns, except a
-    /// dist link with a non-immediate reason, which waits in `dist_links` for DIST_LINKS;
+    /// signal still queued, with `noproc`. The link is released or handed on, except a dist
+    /// link with a non-immediate reason, which waits in `pectxt.dist_links` for DIST_LINKS;
     /// returns the reductions it cost.
     // Port of erts/emulator/beam/erl_process.c:14068 (erts_proc_exit_handle_link), OTP-29.1.1.
     pub(crate) fn erts_proc_exit_handle_link(
-        c_p: *mut Process,
-        node: crate::monitor_link::Link,
-        reason: Term,
-        dist_links: &mut crate::proc_create::LinkTree,
+        lnk: Link,
+        pectxt: &mut ErtsProcExitContext,
+        _reds: isize,
     ) -> i32 {
-        let mut p = crate::CP::bif_p(c_p.cast());
-        if node.view().is_external() {
-            if node.view().kind() == crate::monitor_link::node_type::LINK_DIST_PROC
-                && node.view().unlinking() == 0
-                && !reason.is_immed()
-            {
-                dist_links.insert(node);
-            } else {
-                crate::dist::proc_exit_handle_link(&mut p, node, reason);
+        let reason = pectxt.reason;
+        let mut p = crate::CP::bif_p(pectxt.c_p.cast());
+        match lnk.view().kind() {
+            node_type::LINK_PROC => {
+                if lnk.view().unlinking() == 0 {
+                    let from = Term::from(p.pid());
+                    let token = p.heap().abi.seq_trace_token;
+                    crate::process::erts_proc_sig_send_link_exit(
+                        Some(&mut p),
+                        from,
+                        lnk,
+                        reason,
+                        token,
+                    );
+                }
             }
-            return 1;
+            node_type::LINK_PORT => {
+                if lnk.view().unlinking() == 0 {
+                    crate::port::owner_exit(p.pid(), reason, lnk.view().other());
+                }
+            }
+            node_type::LINK_DIST_PROC => {
+                if lnk.view().unlinking() == 0 && !reason.is_immed() {
+                    pectxt.dist_links.insert(lnk);
+                } else {
+                    crate::dist::proc_exit_handle_link(&mut p, lnk, reason);
+                }
+            }
+            // A noproc exit signal for the external port is in the signal queue: just release
+            // the link.
+            node_type::LINK_DIST_PORT => {
+                let deleted = lnk.dist_delete_other();
+                lnk.release_external(deleted);
+            }
+            _ => unreachable!("unexpected link type"),
         }
-        if node.view().unlinking() != 0 {
-            return 1;
-        }
-        if node.view().kind() == crate::monitor_link::node_type::LINK_PORT {
-            crate::port::owner_exit(p.pid(), reason, &[node.view().other()]);
-            return 1;
-        }
-        let from = Term::from(p.pid());
-        let token = p.heap().abi.seq_trace_token;
-        crate::process::erts_proc_sig_send_link_exit(Some(&mut p), from, node, reason, token);
         1
     }
 }
@@ -301,17 +278,16 @@ impl crate::CP<'_> {
     // OTP-29.1.1.
     pub(crate) fn exit_dist_phases(
         &mut self,
-        esdp: &crate::ErtsSchedulerData,
-        trap_state: &mut crate::proc_create::ExitCont,
+        phase: &mut ExitPhase,
+        yield_state: &mut ExitYieldState,
+        pectxt: &mut ErtsProcExitContext,
         reds: &mut i32,
     ) -> bool {
-        use crate::proc_create::ExitPhase;
-        let reason = trap_state.reason;
         // restart:
         loop {
             // continue_dist_send:
-            if trap_state.dist_state != Term::NIL {
-                let result = trap_state
+            if pectxt.dist_state != Term::NIL {
+                let result = pectxt
                     .dist_state
                     .with_magic_payload_mut::<crate::bif_traps::TrapContext<crate::dist::ErtsDSigSendContext>, _>(
                         |send| {
@@ -328,132 +304,85 @@ impl crate::CP<'_> {
                 *reds = self.heap().abi.fcalls.max(0);
                 match result {
                     crate::dist::DsigSendRes::Yield => {
-                        trap_state.dist_state = Term::NIL;
+                        pectxt.dist_state = Term::NIL;
                         return false;
                     }
                     crate::dist::DsigSendRes::Continue => return false,
                     crate::dist::DsigSendRes::Ok | crate::dist::DsigSendRes::TooLarge => {}
                 }
-                trap_state.dist_state = Term::NIL;
+                pectxt.dist_state = Term::NIL;
                 if *reds <= 0 {
                     return false;
                 }
                 continue;
             }
-            let mut pectxt = crate::dist::ProcExitDistYield {
-                dist_state: &mut trap_state.dist_state,
-                yield_: &mut trap_state.dist_yield,
-            };
-            match trap_state.phase {
-                ExitPhase::DistSend => trap_state.phase = ExitPhase::DistLinks,
+            match *phase {
+                ExitPhase::DistSend => *phase = ExitPhase::DistLinks,
                 ExitPhase::DistLinks => {
-                    let dist_links = &mut trap_state.dist_links;
-                    let walk = trap_state
-                        .dist_links_walk
-                        .get_or_insert_with(|| dist_links.drain());
-                    let done = rbt_foreach_delete_yielding(walk, reds, |link, reds| {
-                        crate::dist::proc_exit_handle_dist_link(
-                            self,
-                            link,
-                            reason,
-                            reds,
-                            &mut pectxt,
+                    *reds = yield_state.with(|yield_state| {
+                        LinkTree::foreach_delete_yielding_member(
+                            pectxt,
+                            |pectxt| &mut pectxt.dist_links,
+                            yield_state,
+                            *reds as isize,
+                            |link, pectxt, reds| {
+                                crate::dist::proc_exit_handle_dist_link(link, pectxt, reds) as isize
+                            },
                         )
-                    });
-                    if !done || *reds <= 0 || trap_state.dist_yield {
+                    }) as i32;
+                    if *reds <= 0 || pectxt.yield_ {
                         return false;
                     }
-                    trap_state.dist_links_walk = None;
-                    trap_state.phase = ExitPhase::DistMonitors;
+                    *phase = ExitPhase::DistMonitors;
                 }
                 ExitPhase::DistMonitors => {
-                    let dist_monitors = &mut trap_state.dist_monitors;
-                    let walk = trap_state
-                        .dist_monitors_walk
-                        .get_or_insert_with(|| dist_monitors.drain());
-                    let done = rbt_foreach_delete_yielding(walk, reds, |monitor, reds| {
-                        crate::dist::proc_exit_handle_dist_monitor(
-                            self,
-                            monitor,
-                            reason,
-                            reds,
-                            &mut pectxt,
+                    *reds = yield_state.with(|yield_state| {
+                        MonitorTree::foreach_delete_yielding_member(
+                            pectxt,
+                            |pectxt| &mut pectxt.dist_monitors,
+                            yield_state,
+                            *reds as isize,
+                            |monitor, pectxt, reds| {
+                                crate::dist::proc_exit_handle_dist_monitor(monitor, pectxt, reds)
+                                    as isize
+                            },
                         )
-                    });
-                    if !done || *reds <= 0 || trap_state.dist_yield {
+                    }) as i32;
+                    if *reds <= 0 || pectxt.yield_ {
                         return false;
                     }
-                    trap_state.dist_monitors_walk = None;
-                    trap_state.phase = ExitPhase::DistPendSpawnMonitors;
+                    *phase = ExitPhase::DistPendSpawnMonitors;
                 }
                 ExitPhase::DistPendSpawnMonitors => {
-                    let wait = &mut trap_state.wait_pend_spawn_monitor;
-                    if let Some(monitor) = wait.take() {
+                    if let Some(monitor) = pectxt.wait_pend_spawn_monitor.take() {
                         *reds -= crate::dist::proc_exit_handle_pend_spawn_monitors(
-                            self,
-                            esdp,
                             monitor,
-                            reason,
-                            *reds,
-                            &mut pectxt,
-                            wait,
+                            pectxt,
+                            *reds as isize,
                         );
-                        if *reds <= 0 || *pectxt.yield_ {
+                        if *reds <= 0 || pectxt.yield_ {
                             return false;
                         }
                     }
-                    let pend_spawn_monitors = &mut trap_state.pend_spawn_monitors;
-                    let walk = trap_state
-                        .pend_spawn_monitors_walk
-                        .get_or_insert_with(|| pend_spawn_monitors.drain());
-                    let done = rbt_foreach_delete_yielding(walk, reds, |monitor, reds| {
-                        crate::dist::proc_exit_handle_pend_spawn_monitors(
-                            self,
-                            esdp,
-                            monitor,
-                            reason,
-                            reds,
-                            &mut pectxt,
-                            wait,
+                    *reds = yield_state.with(|yield_state| {
+                        MonitorTree::foreach_delete_yielding_member(
+                            pectxt,
+                            |pectxt| &mut pectxt.pend_spawn_monitors,
+                            yield_state,
+                            *reds as isize,
+                            |monitor, pectxt, reds| {
+                                crate::dist::proc_exit_handle_pend_spawn_monitors(
+                                    monitor, pectxt, reds,
+                                ) as isize
+                            },
                         )
-                    });
-                    if !done || *reds <= 0 || trap_state.dist_yield {
-                        return false;
-                    }
-                    trap_state.pend_spawn_monitors_walk = None;
-                    return true;
+                    }) as i32;
+                    return *reds > 0 && !pectxt.yield_;
                 }
                 _ => unreachable!("the dist phases are the last ones before DONE"),
             }
         }
     }
-}
-
-/// `ml_rbt_foreach_delete_yielding` over a detached tree: the budget is checked before each
-/// node, and a finished walk never reads as a yield (`reds <= 0 ? 1 : reds`). An empty tree
-/// returns the budget as it was, which the caller reads as a yield when nothing is left.
-// Port of erts/emulator/beam/erl_rbtree.h (foreach_unordered__, destroying and yielding) and
-// erl_monitor_link.c (ml_rbt_foreach_delete_yielding), OTP-29.1.1.
-fn rbt_foreach_delete_yielding<H: crate::monitor_link::NodeHandle>(
-    drain: &mut crate::monitor_link::TreeDrain<H>,
-    reds: &mut i32,
-    mut op: impl FnMut(H, i32) -> i32,
-) -> bool {
-    if drain.is_done() {
-        return *reds > 0;
-    }
-    while !drain.is_done() {
-        if *reds <= 0 {
-            return false;
-        }
-        let node = drain.next().expect("a walk that is not done has a node");
-        // rbt_wrap_foreach_delete: the callback gets the reductions left.
-        *reds -= op(node, *reds);
-    }
-    if *reds <= 0 {
-        *reds = 1;
-    }
-    true
 }
 
 impl CP<'_> {
@@ -495,10 +424,9 @@ impl Process {
 }
 
 impl crate::CP<'_> {
-    /// Terminate the process: everything up to the owned ETS tables now, the tables a slice of
-    /// reductions at a time, and the rest once they are released. Ends with the process FREE
-    /// in `p->state`, or yielded with its continuation in `p->u.terminate`; the schedule-out
-    /// reads which from the process.
+    /// Start the exit of the running process and run it on its reductions. Ends with the
+    /// process FREE in `p->state`, or yielded with its continuation in `p->u.terminate`; the
+    /// schedule-out reads which from the process.
     ///
     /// Port of erts/emulator/beam/erl_process.c:14171 (erts_do_exit_process), OTP-29.1.1.
     pub(crate) fn erts_do_exit_process(&mut self, reason: Term) {
@@ -522,6 +450,16 @@ impl crate::CP<'_> {
         // EXITING from here on, as erts_do_exit_process leaves it for the rest of the exit.
         crate::erts_proc_sched_data(self, |process, esdp| {
             process.set_self_exiting(reason, |c_p| {
+                // erl_process.c:14199 (`ERTS_IS_P_TRACED_FL(p, F_TRACE_CALLS)`).
+                if crate::trace::is_traced_word(
+                    c_p.process().erts_trace_flags(),
+                    crate::trace::CALL,
+                ) {
+                    raw::schedule_time_break(
+                        c_p,
+                        crate::trace_bp::ERTS_BP_CALL_TIME_SCHEDULE_EXITING,
+                    );
+                }
                 crate::erl_trace::erts_trace_check_exiting(c_p.pid());
                 // erl_process.c:14208 (`if (ERTS_PTMR_IS_SET(p)) erts_cancel_proc_timer(p)`):
                 // the word, not the receive flags, says whether a timer is set; a suspend
@@ -535,7 +473,10 @@ impl crate::CP<'_> {
                     c_p.erts_cancel_proc_timer();
                 }
             });
-            process.process().exit_stage1(reason);
+            let xstate = &process.process().heap.abi.xstate;
+            crate::code_ix::reject_code_permissions(xstate, xstate.load(Ordering::Relaxed));
+            // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
+            crate::trace::trace_proc(process.process(), arinsal_term::atoms::EXIT, &[reason]);
             // erl_process.c:14227 (`p->u.terminate = NULL`): the continuation state starts on the
             // stack and is allocated only when the exit yields.
             raw::clear_termination_data(process.process());

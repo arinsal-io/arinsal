@@ -186,7 +186,10 @@ pub(crate) fn trace_schedule_in(c_p: &CP<'_>, state: u32) {
         };
     crate::trace::trace_sched_in(c_p.proc_ptr(), flags, name);
     if crate::trace::is_traced_word(c_p.process().erts_trace_flags(), crate::trace::CALL) {
-        crate::proc_create::raw::schedule_time_break(c_p, false);
+        crate::proc_create::raw::schedule_time_break(
+            c_p,
+            crate::trace_bp::ERTS_BP_CALL_TIME_SCHEDULE_IN,
+        );
     }
     delay.continue_();
 }
@@ -196,7 +199,10 @@ pub(crate) fn trace_schedule_in(c_p: &CP<'_>, state: u32) {
 pub(crate) fn trace_schedule_out(c_p: &CP<'_>, state: u32, flags: u32) {
     let delay = crate::erts_thr_progress_unmanaged_delay();
     if crate::trace::is_traced_word(flags, crate::trace::CALL) && state & crate::psflg::FREE == 0 {
-        crate::proc_create::raw::schedule_time_break(c_p, true);
+        crate::proc_create::raw::schedule_time_break(
+            c_p,
+            crate::trace_bp::ERTS_BP_CALL_TIME_SCHEDULE_OUT,
+        );
     }
     let (class, name) =
         if state & crate::psflg::EXITING != 0 && !c_p.process().termination_data().is_null() {

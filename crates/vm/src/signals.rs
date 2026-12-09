@@ -1358,11 +1358,16 @@ live() ->
             .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
         let pid = requester.pid();
-        scheduler
-            .with_proc_state(pid, |state| {
-                state.fetch_or(psflg::EXITING, Ordering::Release)
-            })
-            .unwrap();
+        {
+            // The test thread is not a managed thread: as any such caller of
+            // erts_proc_lookup_raw, it delays thread progress around the lookup.
+            let _delay = crate::erts_thr_progress_unmanaged_delay();
+            scheduler
+                .with_proc_state(pid, |state| {
+                    state.fetch_or(psflg::EXITING, Ordering::Release)
+                })
+                .unwrap();
+        }
         assert!(scheduler.lookup(pid));
         assert!(!scheduler.erts_proc_lookup(pid));
 

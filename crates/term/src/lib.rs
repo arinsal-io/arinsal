@@ -39,6 +39,7 @@ pub mod message;
 pub mod monitor_link;
 mod node_table;
 mod ops;
+#[cfg(any(test, feature = "test-support"))]
 mod owned;
 mod process_heap;
 pub mod ptab;
@@ -56,6 +57,7 @@ pub use atom::{
     Atom, AtomEncoding, AtomEntryRef, AtomError, AtomRec, AtomTable, DEFAULT_ATOM_TABLE_LIMIT,
     HashInfo, IndexInfo, atoms, global_atoms, init_atom_table, set_atom_table_limit,
 };
+pub use bignum::{BIG_ARITY_FLOAT_MAX, big_to_double, double_to_big};
 pub use bits::{
     BinaryOwner, BinarySpan, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, WritableBinary,
     binary_memory_bytes, binary_owner, binary_span, bitstring_magic_binary, is_match_context,
@@ -123,7 +125,6 @@ pub use literal::{
     ErtsLiteralArea, LiteralAreaOwner, LiteralAreas, copy_literal_areas, is_literal_address,
     literal_area,
 };
-pub use magic::{magic_handle, magic_handle_owner};
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
 pub use node_table::{
@@ -138,6 +139,7 @@ pub use ops::{
     integer_magnitude_cmp, loose_eq, size_object, size_object_litopt, small_add, small_mul,
     small_sub, term_contains,
 };
+#[cfg(any(test, feature = "test-support"))]
 pub use owned::{from_owned, to_owned};
 pub use process_heap::{ProcessHeapCursor, ProcessHeapHandle};
 pub use raw::magic_bin::{
@@ -254,8 +256,6 @@ pub enum TermError {
     SystemLimit,
     /// A value is invalid for this constructor.
     BadArg,
-    /// A representation belongs to a future task.
-    Unsupported(&'static str),
 }
 
 impl Term {

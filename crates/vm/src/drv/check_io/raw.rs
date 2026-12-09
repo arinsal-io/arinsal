@@ -25,7 +25,9 @@ pub(super) extern "C" fn poll_thread(arg: *mut std::ffi::c_void) -> *mut std::ff
 }
 
 // Port of erl_process.c (poll_thread), OTP-29.1.1.
-pub(super) fn register_poll_thread(thread_data: &'static PollThread) {
+pub(super) fn register_poll_thread(
+    thread_data: &'static PollThread,
+) -> &'static arinsal_thr_progress::ErtsThrPrgrData {
     let callbacks = ErtsThrPrgrCallbacks {
         arg: ptr::from_ref(thread_data).cast_mut().cast(),
         wakeup: Some(pt_wake),
@@ -35,7 +37,7 @@ pub(super) fn register_poll_thread(thread_data: &'static PollThread) {
     };
     // SAFETY: Block-poll state is permanent. Poll startup completes registration before
     // scheduling either poll work or other managed work that can wake this thread.
-    unsafe { erts_thr_progress_register_managed_thread(callbacks, false, true) };
+    unsafe { erts_thr_progress_register_managed_thread(None, callbacks, false, true) }
 }
 
 /// `ErtsBlockPollThreadData`: the block state of one poll thread under `mtx`.

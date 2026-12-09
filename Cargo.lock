@@ -18,7 +18,6 @@ dependencies = [
  "arinsal_test_child",
  "arinsal_thr_progress",
  "libc",
- "parking_lot",
  "proptest",
  "rustix",
  "similar-asserts",
@@ -29,7 +28,6 @@ dependencies = [
 name = "arinsal_args"
 version = "0.0.0"
 dependencies = [
- "arinsal_alloc",
  "arinsal_difftest",
  "arinsal_etf",
  "similar-asserts",
@@ -41,7 +39,6 @@ name = "arinsal_arith"
 version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
- "arinsal_etf",
  "arinsal_term",
 ]
 
@@ -81,7 +78,6 @@ dependencies = [
  "arinsal_beamasm",
  "arinsal_beamops",
  "arinsal_erts_process",
- "arinsal_etf",
  "arinsal_spec",
  "arinsal_term",
  "arinsal_x64",
@@ -112,7 +108,6 @@ name = "arinsal_bits"
 version = "0.0.0"
 dependencies = [
  "arinsal_arith",
- "arinsal_etf",
  "arinsal_term",
 ]
 
@@ -137,7 +132,6 @@ version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
  "arinsal_erts_process",
- "arinsal_etf",
  "arinsal_term",
  "arinsal_thr_progress",
  "arinsal_vm",
@@ -152,11 +146,8 @@ version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
  "arinsal_args",
- "arinsal_beam",
- "arinsal_beamops",
  "arinsal_difftest",
  "arinsal_drv",
- "arinsal_etf",
  "arinsal_float",
  "arinsal_nif",
  "arinsal_term",
@@ -363,7 +354,6 @@ version = "0.0.0"
 dependencies = [
  "arinsal_alloc",
  "arinsal_erts_process",
- "arinsal_etf",
  "arinsal_term",
  "cc",
 ]
@@ -403,6 +393,8 @@ dependencies = [
 name = "arinsal_thr_progress"
 version = "0.0.0"
 dependencies = [
+ "arinsal_alloc",
+ "arinsal_vm",
  "libc",
  "rustix",
  "similar-asserts",

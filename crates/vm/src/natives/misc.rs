@@ -227,7 +227,7 @@ pub(crate) fn profile_runnable_proc(
     current: usize,
     i: usize,
     active: bool,
-    delay: crate::UnmanagedDelay<'_>,
+    delay: crate::UnmanagedDelay,
 ) {
     // `where`: `p->current`, else the function `p->i` is in; an exiting process has none.
     let cmfa = if exiting {

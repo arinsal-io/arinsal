@@ -18,9 +18,10 @@ mod tests;
 pub(crate) fn beamasm_init() {
     // Port of erts/emulator/beam/jit/beam_jit_main.cpp:198-242,313 (pick_allocator):
     // +JMsingle true, or any +JPperf mode, forces single-mapped RWX memory.
-    let flags = arinsal_args::active_emulator_flags();
-    let single_map =
-        flags.jit_single_map || (flags.jit_perf_support & arinsal_args::BEAMASM_PERF_ENABLED) != 0;
+    use crate::beam_jit_main::{BEAMASM_PERF_ENABLED, ERTS_JIT_PERF_SUPPORT, ERTS_JIT_SINGLE_MAP};
+    use std::sync::atomic::Ordering;
+    let single_map = ERTS_JIT_SINGLE_MAP.load(Ordering::Relaxed)
+        || (ERTS_JIT_PERF_SUPPORT.load(Ordering::Relaxed) & BEAMASM_PERF_ENABLED) != 0;
     arinsal_a64::exec::pick_allocator(single_map)
         .unwrap_or_else(|error| panic!("beamasm_init: {error}"));
     // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.

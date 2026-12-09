@@ -162,7 +162,7 @@ impl Scheduler {
     ) -> Result<R, SignalFreeError> {
         let fail_state = fail_state | psflg::SIG_Q | psflg::SIG_IN_Q;
         erts_proc()
-            .with_live(pid, |p| {
+            .erts_proc_lookup_raw(pid, |p| {
                 let state = p.proc_state();
                 let current = state.load(Ordering::Relaxed);
                 if current & psflg::FREE != 0 {
@@ -579,7 +579,7 @@ fn pid2proc_opt<R>(
         } else {
             // `proc != erts_ptab_pix2intptr_nob(&erts_proc, pix)`.
             table
-                .with_live(pid, |live| !std::ptr::eq(&**live, &**proc))
+                .erts_proc_lookup_raw(pid, |live| !std::ptr::eq(&**live, &**proc))
                 .unwrap_or(true)
         };
         let result = if gone {
@@ -598,11 +598,14 @@ fn pid2proc_opt<R>(
     };
     if esdp.worker.is_some() {
         table
-            .with_live_managed(pid, lock_and_use)
+            .erts_proc_lookup_raw(pid, lock_and_use)
             .ok_or(Pid2ProcError::NoProcess)?
     } else {
-        // A counted reference replaces the unmanaged thread-progress delay while waiting.
-        let proc = table.lookup(pid).ok_or(Pid2ProcError::NoProcess)?;
+        // erts_pid2proc_opt: the unmanaged delay covers the lookup and `erts_proc_inc_refc`;
+        // the counted reference then replaces it while waiting for the locks.
+        let proc = table
+            .lookup_raw_inc_refc(pid)
+            .ok_or(Pid2ProcError::NoProcess)?;
         lock_and_use(&proc)
     }
 }
@@ -728,10 +731,6 @@ impl Process {
             crate::erts_ptab_delete_element(self.pid());
         }
         self.proc_state().fetch_or(psflg::FREE, Ordering::Release);
-        // `p->rcount = 0` (erl_process.c, ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS_AFTER): a suspend
-        // taken before the exit must not outlive a later resume of a pending-spawn wait. Done
-        // here, where STATUS, which guards `rcount`, is already held.
-        *self.rcount_mut(held.status.as_mut().expect("STATUS held")) = 0;
         detach_dist_entry();
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
     }

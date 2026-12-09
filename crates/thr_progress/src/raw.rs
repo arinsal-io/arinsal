@@ -6,23 +6,189 @@
 //! `setup_nonblocking_pipe`) and `erts/include/internal/pthread/ethr_event.h` (`ethr_event_set__`).
 //! Every `unsafe` of the later-op links and Darwin event lives here.
 
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, UnsafeCell};
+use std::alloc::Layout;
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(not(target_os = "macos"))]
 use rustix::thread::futex;
 
 use super::{
-    BC_FLG_NOT_BLOCKING, INTRNL, LFLG_NO_LEADER, MANAGED_OF, ManagedThread, Misc, Slot, TPD,
-    ThrPrgrData, ThrProgress, UNMANAGED_WAKEUP_BM_BITS, UnmanagedRefc, UnmanagedRegistration,
-    UnmanagedWakeupData, WAKEUP_DATA_SIZE, WakeupData, perhaps_thr_prgr_data,
-    return_tmp_thr_prgr_data,
+    BC_FLG_NOT_BLOCKING, ErtsThrPrgrData, LFLG_NO_LEADER, Misc, Slot, TmpThrPrgrData,
+    UNMANAGED_WAKEUP_BM_BITS, UnmanagedRefc, UnmanagedRegistration, UnmanagedThrPrgrData,
+    UnmanagedWakeupData, WAKEUP_DATA_SIZE, WakeupData, managed_no, perhaps_thr_prgr_data,
+    return_tmp_thr_prgr_data, set_thr_prgr_data,
 };
+
+/// `ErtsAlcType_t`: the packed allocation type of [`crate::erl_alloc_types`].
+#[allow(non_camel_case_types)]
+pub type ErtsAlcType_t = u32;
+
+/// Signature of `erts_alloc`: a block of `size` bytes of `type`, word aligned; never null
+/// (`erts_alloc_enomem` exits the node on failure).
+pub type ErtsAllocFn = fn(ErtsAlcType_t, usize) -> NonNull<c_void>;
+/// Signature of `erts_free`: `ptr` came from `erts_alloc` with the same `type`.
+pub type ErtsFreeFn = unsafe fn(ErtsAlcType_t, NonNull<c_void>);
+
+// erl_thr_progress.c calls erts_alloc directly; erl_alloc.c sits in `arinsal_alloc`, above this
+// crate, and defines both symbols with the signatures checked below and at the definitions.
+unsafe extern "Rust" {
+    #[link_name = "erts_alloc"]
+    safe fn erts_alloc(type_: ErtsAlcType_t, size: usize) -> NonNull<c_void>;
+    #[link_name = "erts_free"]
+    fn erts_free(type_: ErtsAlcType_t, ptr: NonNull<c_void>);
+}
+
+const _: ErtsAllocFn = erts_alloc;
+const _: ErtsFreeFn = erts_free;
+
+/// `ERTS_ALC_T_THR_PRGR_DATA`.
+const ERTS_ALC_T_THR_PRGR_DATA: ErtsAlcType_t = crate::erl_alloc_types::type_value("THR_PRGR_DATA");
+/// `ERTS_ALC_T_THR_PRGR_IDATA`.
+const ERTS_ALC_T_THR_PRGR_IDATA: ErtsAlcType_t =
+    crate::erl_alloc_types::type_value("THR_PRGR_IDATA");
+/// `ERTS_CACHE_LINE_SIZE`.
+const ERTS_CACHE_LINE_SIZE: usize = 64;
+/// `ERTS_ALC_T_T_THR_PRGR_DATA`.
+const ERTS_ALC_T_T_THR_PRGR_DATA: ErtsAlcType_t =
+    crate::erl_alloc_types::type_value("T_THR_PRGR_DATA");
+
+/// An `ErtsThrPrgrData *`: the tpd `erts_thr_prgr_data_key__` holds, or the one its
+/// registration owns.
+///
+/// A temporary tpd has only its [`TmpThrPrgrData`] part, an unmanaged one its
+/// [`UnmanagedThrPrgrData`] part, as erts allocates them (`offsetof(ErtsThrPrgrData,
+/// wakeup_request)` / `offsetof(ErtsThrPrgrData, leader)`); `is_temporary` and `is_managed`
+/// say which part exists, and only that part is ever referenced. Every pointer comes from the
+/// `alloc_*` functions below, from a managed tpd that lives for the process (embedded in a
+/// scheduler's `ErtsSchedulerData`, or allocated and never freed), or from the fatal-error
+/// buffer of [`TpdPtr::init_tmp_in`], used until the process exits right after the crash
+/// dump; [`TpdPtr::free`] releases an allocated one once the key no longer holds it and no
+/// reference from it is in use. A tpd is used by its own thread only (it is not `Sync`).
+#[derive(Clone, Copy)]
+pub(super) struct TpdPtr(NonNull<TmpThrPrgrData>);
+
+impl TpdPtr {
+    /// `tmp_thr_prgr_data`: `erts_alloc(ERTS_ALC_T_T_THR_PRGR_DATA,
+    /// offsetof(ErtsThrPrgrData, wakeup_request))`.
+    pub(super) fn alloc_tmp(tpd: TmpThrPrgrData) -> Self {
+        debug_assert!(tpd.is_temporary);
+        Self(alloc_part(
+            ERTS_ALC_T_T_THR_PRGR_DATA,
+            std::mem::offset_of!(UnmanagedThrPrgrData, wakeup_request),
+            tpd,
+        ))
+    }
+
+    /// `erts_thr_progress_register_unmanaged_thread`: `erts_alloc(ERTS_ALC_T_THR_PRGR_DATA,
+    /// offsetof(ErtsThrPrgrData, leader))`.
+    pub(super) fn alloc_unmanaged(tpd: UnmanagedThrPrgrData) -> Self {
+        debug_assert!(!tpd.is_managed.get() && !tpd.is_temporary);
+        Self(
+            alloc_part(
+                ERTS_ALC_T_THR_PRGR_DATA,
+                std::mem::offset_of!(ErtsThrPrgrData, leader),
+                tpd,
+            )
+            .cast(),
+        )
+    }
+
+    /// `erts_thr_progress_register_managed_thread(NULL, ...)`:
+    /// `erts_alloc(ERTS_ALC_T_THR_PRGR_DATA, sizeof(ErtsThrPrgrData))`, never freed.
+    pub(super) fn alloc_managed(tpd: ErtsThrPrgrData) -> &'static ErtsThrPrgrData {
+        debug_assert!(tpd.is_managed.get());
+        let block = alloc_part(ERTS_ALC_T_THR_PRGR_DATA, size_of::<ErtsThrPrgrData>(), tpd);
+        // SAFETY: a fresh, initialized block that is never freed and only read through shared
+        // references.
+        unsafe { block.as_ref() }
+    }
+
+    /// The pointer to a managed tpd.
+    pub(super) fn from_managed(tpd: &ErtsThrPrgrData) -> Self {
+        Self(NonNull::from(tpd).cast())
+    }
+
+    /// `init_tmp_thr_prgr_data` in the caller's buffer (erts_thr_progress_fatal_error_block):
+    /// a temporary tpd that is never returned, so [`TpdPtr::free`] never sees it.
+    pub(super) fn init_tmp_in(
+        buf: &mut std::mem::MaybeUninit<TmpThrPrgrData>,
+        tpd: TmpThrPrgrData,
+    ) -> Self {
+        Self(NonNull::from(buf.write(tpd)))
+    }
+
+    /// `erts_free(ERTS_ALC_T_T_THR_PRGR_DATA)` of a temporary tpd, or
+    /// `erts_free(ERTS_ALC_T_THR_PRGR_DATA)` of an unmanaged one.
+    pub(super) fn free(tpd: Self) {
+        let tmp = tpd.get();
+        debug_assert!(!tmp.is_managed.get());
+        if tmp.is_temporary {
+            // SAFETY: an `alloc_tmp` block (the type's contract): the caller cleared the key
+            // and holds no reference to it, so this drops and releases it once.
+            unsafe {
+                tpd.0.drop_in_place();
+                erts_free(ERTS_ALC_T_T_THR_PRGR_DATA, tpd.0.cast());
+            }
+        } else {
+            let tpd = tpd.0.cast::<UnmanagedThrPrgrData>();
+            // SAFETY: an `alloc_unmanaged` block, released once as above.
+            unsafe {
+                tpd.drop_in_place();
+                erts_free(ERTS_ALC_T_THR_PRGR_DATA, tpd.cast());
+            }
+        }
+    }
+
+    /// The part every tpd has; valid until it is freed, which only its own thread does.
+    #[inline(always)]
+    pub(super) fn get<'a>(self) -> &'a TmpThrPrgrData {
+        // SAFETY: a live tpd (the type's contract); only shared references are ever made,
+        // and its changing fields are `Cell`s.
+        unsafe { self.0.as_ref() }
+    }
+
+    /// The registered part, if the tpd is not temporary.
+    #[inline(always)]
+    pub(super) fn unmanaged<'a>(self) -> Option<&'a UnmanagedThrPrgrData> {
+        // SAFETY: a tpd that is not temporary has its registered part (the type's contract).
+        (!self.get().is_temporary).then(|| unsafe { self.0.cast().as_ref() })
+    }
+
+    /// The whole tpd, if it is a managed thread's.
+    #[inline(always)]
+    pub(super) fn managed<'a>(self) -> Option<&'a ErtsThrPrgrData> {
+        // SAFETY: a managed tpd is a whole `ErtsThrPrgrData` (the type's contract).
+        self.get()
+            .is_managed
+            .get()
+            .then(|| unsafe { self.0.cast().as_ref() })
+    }
+
+    /// The tpd an `erts_tsd_get` of the key returned.
+    #[inline(always)]
+    pub(super) fn from_raw(value: *mut c_void) -> Option<Self> {
+        NonNull::new(value.cast()).map(Self)
+    }
+
+    /// The value `erts_tsd_set` stores for `tpd`.
+    pub(super) fn as_raw(tpd: Option<Self>) -> *mut c_void {
+        tpd.map_or(ptr::null_mut(), |tpd| tpd.0.as_ptr().cast())
+    }
+}
+
+/// `erts_alloc(type, size)` of a tpd part `T` whose first `size` bytes hold it, written in.
+fn alloc_part<T>(type_: ErtsAlcType_t, size: usize, part: T) -> NonNull<T> {
+    debug_assert!(size >= size_of::<T>());
+    let block = erts_alloc(type_, size).cast::<T>();
+    debug_assert!(block.is_aligned(), "erts_alloc blocks are word aligned");
+    // SAFETY: a fresh block of at least `size_of::<T>()` bytes with erts_alloc's word
+    // alignment, which covers the tpd parts' alignment.
+    unsafe { block.write(part) };
+    block
+}
 
 type Callback = unsafe fn(*mut c_void);
 
@@ -117,20 +283,52 @@ struct UnmanagedWakeupHeader {
     low: *const AtomicU32,
 }
 
-/// The cache-aligned allocation of `erts_thr_progress_init`, erl_thr_progress.c, OTP-29.1.1.
+/// `static ErtsThrPrgrInternalData *intrnl` of erl_thr_progress.c, OTP-29.1.1: the one
+/// cache-aligned block `erts_thr_progress_init` allocates for the OS process.
+/// A plain pointer, as in erts: written once by [`erts_thr_progress_init`] before any other
+/// thread exists, then only read.
 pub(super) struct Internal {
-    base: NonNull<u8>,
-    layout: Layout,
+    base: UnsafeCell<*mut u8>,
 }
 
-// SAFETY: The allocation remains stable when its owner moves, and Drop owns every entry.
-unsafe impl Send for Internal {}
+/// `intrnl`: null until [`erts_thr_progress_init`] (erl_start initializes thread progress
+/// before any thread uses it).
+pub(super) static INTRNL: Internal = Internal {
+    base: UnsafeCell::new(ptr::null_mut()),
+};
+
+/// `erts_alloc_permanent_cache_aligned(type, size)`: a never-freed `erts_alloc` block whose
+/// start is moved up to the next cache line.
+// Port of erts/emulator/beam/erl_alloc.h:237 (erts_alloc_permanent_cache_aligned), OTP-29.1.1.
+fn erts_alloc_permanent_cache_aligned(type_: ErtsAlcType_t, size: usize) -> NonNull<u8> {
+    let v = erts_alloc(type_, size + (ERTS_CACHE_LINE_SIZE - 1)).cast::<u8>();
+    let offset = v.as_ptr().align_offset(ERTS_CACHE_LINE_SIZE);
+    // SAFETY: `offset < ERTS_CACHE_LINE_SIZE`, inside the extra bytes allocated above.
+    unsafe { v.add(offset) }
+}
+
+/// Allocate and initialize `intrnl`.
+// Port of erts/emulator/beam/erl_thr_progress.c:395 (erts_thr_progress_init), OTP-29.1.1.
+pub(super) fn erts_thr_progress_init(schedulers: usize, managed: usize, unmanaged: usize) {
+    let (internal, _) = Internal::alloc(schedulers, managed, unmanaged);
+    // SAFETY: erl_start runs erts_thr_progress_init once, before it starts any thread that
+    // reads `intrnl` (thread creation orders this write before their reads).
+    let intrnl = unsafe { &mut *INTRNL.base.get() };
+    assert!(
+        intrnl.is_null(),
+        "thread progress is initialized once per OS process (erts_thr_progress_init): \
+         one runtime per process"
+    );
+    *intrnl = internal.base();
+}
+
 // SAFETY: Each registrant writes its own callback record before publication. The unmanaged
 // argument is atomic once published. Other shared writes use atomics.
 unsafe impl Sync for Internal {}
 
 impl Internal {
-    pub(super) fn new(schedulers: usize, managed: usize, unmanaged: usize) -> Self {
+    /// The initialized block and its size.
+    fn alloc(schedulers: usize, managed: usize, unmanaged: usize) -> (Self, usize) {
         let managed_count = u32::try_from(managed).expect("managed thread count fits in u32");
         let unmanaged_count = u32::try_from(unmanaged).expect("unmanaged thread count fits in u32");
         let schedulers = u32::try_from(schedulers).expect("scheduler count fits in u32");
@@ -163,10 +361,10 @@ impl Internal {
             .unwrap();
         let layout = layout.pad_to_align();
 
-        // SAFETY: The nonempty layout includes an aligned header even with no threads.
-        let base =
-            NonNull::new(unsafe { alloc(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
-        let internal = Self { base, layout };
+        let base = erts_alloc_permanent_cache_aligned(ERTS_ALC_T_THR_PRGR_IDATA, layout.size());
+        let internal = Internal {
+            base: UnsafeCell::new(base.as_ptr()),
+        };
         let thr = internal.at::<Slot>(thr);
         let callbacks_ptr = internal.at::<CallbackSlot>(callbacks);
         let managed_data = std::array::from_fn(|ix| {
@@ -232,15 +430,25 @@ impl Internal {
                 }
             }
         }
-        internal
+        (internal, layout.size())
+    }
+
+    /// The block's address.
+    #[inline(always)]
+    fn base(&self) -> *mut u8 {
+        // SAFETY: only erts_thr_progress_init writes the pointer, before any concurrent read.
+        unsafe { *self.base.get() }
     }
 
     fn at<T>(&self, offset: usize) -> *mut T {
-        self.base.as_ptr().wrapping_add(offset).cast()
+        self.base().wrapping_add(offset).cast()
     }
 
+    #[inline(always)]
     fn header(&self) -> &InternalHeader {
-        // SAFETY: Offset zero is occupied by the initialized header for the allocation's life.
+        debug_assert!(!self.base().is_null(), "erts_thr_progress_init ran");
+        // SAFETY: erl_start runs erts_thr_progress_init before any thread uses thread progress;
+        // from then on offset zero holds the initialized header of the never-freed block.
         unsafe { &*self.at(0) }
     }
 
@@ -318,13 +526,6 @@ impl Internal {
     }
 }
 
-impl Drop for Internal {
-    fn drop(&mut self) {
-        // SAFETY: We own the allocation and its fields have no drop glue.
-        unsafe { dealloc(self.base.as_ptr(), self.layout) }
-    }
-}
-
 /// Register a managed thread and wait for every managed callback record to be published.
 ///
 /// # Safety
@@ -333,52 +534,59 @@ impl Drop for Internal {
 /// The callbacks must accept their argument for as long as the domain can wake the thread.
 // Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_register_managed_thread),
 // OTP-29.1.1.
-pub unsafe fn register_managed_thread(
-    progress: &Arc<ThrProgress>,
-    scheduler_id: Option<usize>,
+pub unsafe fn erts_thr_progress_register_managed_thread(
+    esdp: Option<(&'static ErtsThrPrgrData, usize)>,
     callbacks: ErtsThrPrgrCallbacks,
     pref_wakeup: bool,
     deep_sleeper: bool,
-) -> ManagedThread {
+) -> &'static ErtsThrPrgrData {
     let is_blocking = carry_tmp_thr_prgr_data();
-    let misc = progress.intrnl.misc();
+    let misc = INTRNL.misc();
     let id = if pref_wakeup && misc.pref_wakeup_used.swap(1, Ordering::Relaxed) == 0 {
         0
-    } else if let Some(id) = scheduler_id {
-        id
+    } else if let Some((_, no)) = esdp {
+        no
     } else {
         misc.managed_id.fetch_add(1, Ordering::Relaxed) as usize + 1
     };
-    assert!(id < progress.managed_no(), "too many managed threads");
-    let mut tpd = ThrPrgrData::new(Arc::clone(progress), id, true, is_blocking, false);
-    tpd.deep_sleeper = deep_sleeper;
-    let managed = ManagedThread(Rc::new(RefCell::new(tpd)));
-    TPD.with(|tpd| *tpd.borrow_mut() = Some(managed.clone()));
-    MANAGED_OF.with(|of| of.set(Arc::as_ptr(progress) as usize));
+    assert!(id < managed_no(), "too many managed threads");
+    // `tpd = &esdp->thr_progress_data`, else `erts_alloc(ERTS_ALC_T_THR_PRGR_DATA)`; the
+    // fields are then written in place.
+    let managed = match esdp {
+        Some((tpd, _)) => {
+            tpd.register_managed(id, is_blocking, deep_sleeper);
+            tpd
+        }
+        None => TpdPtr::alloc_managed(ErtsThrPrgrData::new(
+            UnmanagedThrPrgrData::new(TmpThrPrgrData::new(id, true, is_blocking, false)),
+            deep_sleeper,
+        )),
+    };
+    set_thr_prgr_data(Some(TpdPtr::from_managed(managed)));
     misc.lflgs.fetch_add(1, Ordering::Relaxed);
 
     debug_assert!(callbacks.wakeup.is_some());
     debug_assert!(callbacks.prepare_wait.is_some());
     debug_assert!(callbacks.wait.is_some());
     debug_assert!(callbacks.finalize_wait.is_some());
-    let slot = progress.intrnl.header().managed.callback(id);
+    let slot = INTRNL.header().managed.callback(id);
     // SAFETY: This thread owns its slot until it publishes the record via managed_count.
     unsafe { slot.write(callbacks) };
 
     callbacks.prepare_wait();
     let count = misc.managed_count.fetch_add(1, Ordering::AcqRel) as usize + 1;
-    if count != progress.managed_no() {
+    if count != managed_no() {
         loop {
             callbacks.wait();
             callbacks.prepare_wait();
-            if misc.managed_count.load(Ordering::Acquire) as usize == progress.managed_no() {
+            if misc.managed_count.load(Ordering::Acquire) as usize == managed_no() {
                 break;
             }
         }
     } else {
         for registered_id in 0..count {
             if registered_id != id {
-                progress.wakeup_managed(registered_id);
+                INTRNL.wakeup_managed(registered_id);
             }
         }
     }
@@ -390,70 +598,45 @@ pub unsafe fn register_managed_thread(
 /// a registered tpd means a double registration.
 // Port of erl_thr_progress.c:519-529,581-590 (erts_thr_progress_register_*_thread), OTP-29.1.1.
 fn carry_tmp_thr_prgr_data() -> u32 {
-    let Some(tpd) = perhaps_thr_prgr_data() else {
+    let Some(tpdp) = perhaps_thr_prgr_data() else {
         return 0;
     };
-    let tpd = tpd.0.borrow();
+    let tpd = tpdp.get();
     assert!(tpd.is_temporary, "Double register of thread");
-    return_tmp_thr_prgr_data(&tpd);
-    tpd.is_blocking
+    let is_blocking = tpd.is_blocking.get();
+    return_tmp_thr_prgr_data(tpdp);
+    is_blocking
 }
 
-/// Register a managed thread without scheduler data in the process thread-progress domain.
-///
-/// # Safety
-/// The callback lifetime and publication requirements of [`register_managed_thread`] apply.
-pub unsafe fn erts_thr_progress_register_managed_thread(
-    callbacks: ErtsThrPrgrCallbacks,
-    pref_wakeup: bool,
-    deep_sleeper: bool,
-) {
-    let progress = INTRNL.get().expect("thread progress initialized");
-    // SAFETY: There is no scheduler ID. The caller supplies valid callbacks and argument.
-    unsafe { register_managed_thread(progress, None, callbacks, pref_wakeup, deep_sleeper) };
-}
-
-/// Register an unmanaged thread in a thread-progress domain.
+/// Register an unmanaged thread in the process thread-progress domain.
 ///
 /// # Safety
 /// The wakeup function must accept its argument concurrently, and must accept null after
 /// unregistration. The argument must stay valid for any wakeup already in flight.
 // Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_register_unmanaged_thread),
 // OTP-29.1.1.
-pub unsafe fn register_unmanaged_thread(
-    progress: &Arc<ThrProgress>,
+pub unsafe fn erts_thr_progress_register_unmanaged_thread(
     callbacks: ErtsThrPrgrCallbacks,
 ) -> UnmanagedRegistration {
     let is_blocking = carry_tmp_thr_prgr_data();
-    let id = progress
-        .intrnl
-        .misc()
-        .unmanaged_next
-        .fetch_add(1, Ordering::Relaxed) as usize;
-    let slot = progress.intrnl.header().unmanaged.callback(id);
-    let tpd = ThrPrgrData::new(Arc::clone(progress), id, false, is_blocking, false);
-    TPD.with(|key| *key.borrow_mut() = Some(ManagedThread(Rc::new(RefCell::new(tpd)))));
+    let id = INTRNL.misc().unmanaged_next.fetch_add(1, Ordering::Relaxed) as usize;
+    let slot = INTRNL.header().unmanaged.callback(id);
+    let tpd = TpdPtr::alloc_unmanaged(UnmanagedThrPrgrData::new(TmpThrPrgrData::new(
+        id,
+        false,
+        is_blocking,
+        false,
+    )));
+    set_thr_prgr_data(Some(tpd));
     debug_assert!(callbacks.wakeup.is_some());
     // SAFETY: Unmanaged IDs are assigned once. Only the owning thread can publish a
     // request for this slot, after the copy.
     unsafe { slot.write(callbacks) };
     UnmanagedRegistration {
-        progress: Arc::clone(progress),
         id,
+        tpd,
         _same_thread: std::marker::PhantomData,
     }
-}
-
-/// Register an unmanaged thread in the process thread-progress domain.
-///
-/// # Safety
-/// The callback lifetime requirements of [`register_unmanaged_thread`] apply.
-pub unsafe fn erts_thr_progress_register_unmanaged_thread(
-    callbacks: ErtsThrPrgrCallbacks,
-) -> UnmanagedRegistration {
-    let progress = INTRNL.get().expect("thread progress initialized");
-    // SAFETY: The caller supplies a valid wakeup function and argument for this registration.
-    unsafe { register_unmanaged_thread(progress, callbacks) }
 }
 
 #[cfg(test)]
@@ -463,11 +646,12 @@ pub(super) mod test_registrations {
     use crate::tests::{Probe, UNREGISTERED_WAKEUP};
     use std::sync::atomic::AtomicBool;
 
-    pub(crate) fn register_event(
-        progress: &Arc<ThrProgress>,
-        id: Option<usize>,
-        pref_wakeup: bool,
-    ) -> ManagedThread {
+    /// A test scheduler's `esdp->thr_progress_data` and number.
+    fn test_esdp(id: Option<usize>) -> Option<(&'static ErtsThrPrgrData, usize)> {
+        id.map(|id| (&*Box::leak(Box::new(ErtsThrPrgrData::new_esdp())), id))
+    }
+
+    pub(crate) fn register_event(id: Option<usize>, pref_wakeup: bool) -> &'static ErtsThrPrgrData {
         unsafe fn wakeup(arg: *mut c_void) {
             // SAFETY: The argument is the registered thread's permanent event.
             unsafe { &*arg.cast::<EthrEvent>() }.signal();
@@ -485,15 +669,16 @@ pub(super) mod test_registrations {
             finalize_wait: Some(|_| {}),
         };
         // SAFETY: Tests give every thread its own slot, and the event outlives the domain.
-        unsafe { register_managed_thread(progress, id, callbacks, pref_wakeup, false) }
+        unsafe {
+            erts_thr_progress_register_managed_thread(test_esdp(id), callbacks, pref_wakeup, false)
+        }
     }
 
     pub(crate) fn register_probe(
-        progress: &Arc<ThrProgress>,
         probe: &'static Probe,
         id: Option<usize>,
         pref_wakeup: bool,
-    ) -> ManagedThread {
+    ) -> &'static ErtsThrPrgrData {
         unsafe fn wakeup(arg: *mut c_void) {
             // SAFETY: The argument is the permanent probe supplied at registration.
             unsafe { &*arg.cast::<Probe>() }.event.signal();
@@ -512,13 +697,12 @@ pub(super) mod test_registrations {
             finalize_wait: Some(|_| {}),
         };
         // SAFETY: Tests give every thread its own slot, and the probe outlives the domain.
-        unsafe { register_managed_thread(progress, id, callbacks, pref_wakeup, true) }
+        unsafe {
+            erts_thr_progress_register_managed_thread(test_esdp(id), callbacks, pref_wakeup, true)
+        }
     }
 
-    pub(crate) fn register_unmanaged_probe(
-        progress: &Arc<ThrProgress>,
-        woke: &'static AtomicBool,
-    ) -> UnmanagedRegistration {
+    pub(crate) fn register_unmanaged_probe(woke: &'static AtomicBool) -> UnmanagedRegistration {
         unsafe fn wakeup(arg: *mut c_void) {
             // SAFETY: The argument is null or the permanent test flag.
             if let Some(woke) = unsafe { arg.cast::<AtomicBool>().as_ref() } {
@@ -530,17 +714,18 @@ pub(super) mod test_registrations {
         let callbacks =
             ErtsThrPrgrCallbacks::unmanaged(ptr::from_ref(woke).cast_mut().cast(), wakeup);
         // SAFETY: The flag outlives outstanding wakeups and wakeup handles null.
-        unsafe { register_unmanaged_thread(progress, callbacks) }
+        unsafe { erts_thr_progress_register_unmanaged_thread(callbacks) }
     }
 }
 
 #[cfg(test)]
 #[test]
 fn internal_regions_use_erts_cache_line_boundaries() {
-    let internal = Internal::new(16, 31, 1025);
+    crate::test_early_init();
+    let (internal, size) = Internal::alloc(16, 31, 1025);
     let header = internal.header();
-    let base = internal.base.as_ptr().addr();
-    let end = base + internal.layout.size();
+    let base = internal.base().addr();
+    let end = base + size;
     let regions = [
         std::ptr::from_ref(&header.misc).addr(),
         std::ptr::from_ref(&header.umrefc[0]).addr(),
@@ -1430,16 +1615,6 @@ pub(crate) fn aux_work_from_ptr(
     // SAFETY: `awdp` is the `UnsafeCell` the test thread owns for the drain; erts
     // `enqueue_later_op` from `lop->func` mutates the same `ErtsAuxWorkData`.
     unsafe { &mut *awdp }
-}
-
-/// `ThrProgress` pointer stored next to a test later-op node.
-#[cfg(test)]
-pub(crate) fn progress_from_ptr(
-    progress: *const super::ThrProgress,
-) -> &'static super::ThrProgress {
-    debug_assert!(!progress.is_null());
-    // SAFETY: `progress` is the `Arc` the test thread holds until unregister.
-    unsafe { &*progress }
 }
 
 /// Walk `first`/`next` and check it against `list_len`/`last` (tprof-like drain invariant).

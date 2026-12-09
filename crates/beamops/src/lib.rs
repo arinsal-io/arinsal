@@ -10,6 +10,7 @@ use arinsal_vm as _;
 
 mod beam_file;
 mod beam_op;
+#[cfg(any(test, feature = "test-support"))]
 pub mod disasm;
 pub use beam_file::{
     BeamFileReadError, ERTS_JIT_ASM_DUMP, IffFile, beamfile_read, iff_init, iff_read_chunk,

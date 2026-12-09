@@ -1,4 +1,5 @@
-//! Each flag family must deliver the same boot vector `erl -emu_args_exit` prints.
+//! Each flag family must deliver the same emulator argument vector `erl -emu_args_exit`
+//! prints: the emulator switches, `--`, the boot arguments and the init arguments.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -68,12 +69,7 @@ fn erl_boot_vector(args: &[String], env: &BTreeMap<String, String>) -> Result<Ve
         return Err(stderr);
     }
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<String> = stdout.lines().map(str::to_owned).collect();
-    let split = lines
-        .iter()
-        .position(|line| line == "--")
-        .unwrap_or_else(|| panic!("no emulator separator in {lines:?}"));
-    Ok(lines[split + 1..].to_vec())
+    Ok(stdout.lines().map(str::to_owned).collect())
 }
 
 fn erl_failure(args: &[String], env: &BTreeMap<String, String>) -> (bool, String) {
@@ -89,9 +85,9 @@ fn assert_vector(label: &str, args: &[&str], env: &BTreeMap<String, String>) {
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     let mut argv = vec!["erl".to_owned()];
     argv.extend(args.iter().cloned());
-    let launch = parse(&argv, env, &cpus()).unwrap_or_else(|error| panic!("{label}: {error}"));
+    let launch = parse(&argv, env).unwrap_or_else(|error| panic!("{label}: {error}"));
     let expected = erl_boot_vector(&args, env).unwrap_or_else(|error| panic!("{label}: {error}"));
-    assert_eq!(launch.boot_args, expected, "{label}");
+    assert_eq!(launch.emu_argv[1..], expected[..], "{label}");
 }
 
 #[test]
@@ -174,7 +170,7 @@ fn flag_families_match_erl_boot_arguments() {
         ),
         ("-detached", &["-detached"], &env),
         (
-            "accepted emulator flags stay out of init arguments",
+            "emulator flags become emulator switches",
             &[
                 "-noshell",
                 "+A",
@@ -241,21 +237,20 @@ fn flag_family_rejections_match_erl() {
         &["-emu_flavor", "jit"],
         &["-emu_flavor", "emu"],
         &["-emu_flavor", "nosuch"],
-        &["+A", "1025"],
         &["+A"],
-        &["+sbwt", "no"],
-        &["+hms", "0"],
-        &["+hms", "foo"],
-        &["+SDcpu", "1025"],
-        &["+SDcpu", "2:3"],
         &["+SDcpu"],
+        &["+SDfoo", "1"],
+        &["+S"],
+        &["+SP"],
+        &["+IOx"],
+        &["+Bx"],
     ];
     for args in cases {
         let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let (erl_ok, erl_stderr) = erl_failure(&owned, &env);
         let mut argv = vec!["erl".to_owned()];
         argv.extend(owned.iter().cloned());
-        let parsed = parse(&argv, &env, &cpus());
+        let parsed = parse(&argv, &env);
         assert_eq!(parsed.is_ok(), erl_ok, "{args:?}\n{erl_stderr}");
         if !erl_ok {
             let ArgsError::ErlDiagnostic(text) = parsed.unwrap_err() else {
@@ -276,129 +271,5 @@ fn flag_family_rejections_match_erl() {
                 );
             }
         }
-    }
-}
-
-/// `+S`/`+SP` diagnostics: the same exit status and stderr bytes as `erl`.
-#[test]
-fn scheduler_count_rejections_match_erl() {
-    if !erl_available() {
-        eprintln!("skipping scheduler_count_rejections_match_erl: erl is unavailable");
-        return;
-    }
-    let env = setup_env();
-    let cases: &[&[&str]] = &[
-        &["+S", "1025"],
-        &["+S", "1025:2"],
-        &["+S1025"],
-        &["+S", "2000000000"],
-        &["+S", "-100000"],
-        &["+S", "foo"],
-        &["+S", ""],
-        &["+Sx", "4"],
-        &["+S", "4:5"],
-        &["+S", "4:0"],
-        &["+S", ":1025"],
-        &["+S", "1025", "+S", "4"],
-        &["+S"],
-        &["+SP", "100000"],
-        &["+S", "1024", "+SP", "200"],
-        &["+S", "4:2", "+SP", "50:300"],
-        &["+SP", "foo"],
-        &["+SP", "-1"],
-        &["+SP", ":-1"],
-        &["+SP"],
-    ];
-    for args in cases {
-        let mut owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-        let mut argv = vec!["erl".to_owned()];
-        argv.extend(owned.iter().cloned());
-        let mut command = reference_erl();
-        // erlexec takes the argument after a bare `+S`, so a bare one stays last.
-        if owned.len() > 1 {
-            owned.extend(["-noshell", "-eval", "halt()."].map(str::to_owned));
-        }
-        command.args(&owned);
-        apply_env(&mut command, &env);
-        let erl = command.output().unwrap();
-        // An online count of 0 means the online CPUs, so `+S 4:0` is rejected only on a host
-        // with more than four of them; where `erl` accepts a case, Arinsal must too.
-        if erl.status.success() {
-            assert!(
-                parse(&argv, &env, &cpus()).is_ok(),
-                "{args:?}: erl accepts it"
-            );
-            continue;
-        }
-        let (status, text) = parse(&argv, &env, &cpus())
-            .expect_err(&format!("{args:?}: accepted"))
-            .exit_report();
-        assert_eq!(erl.status.code(), Some(status), "{args:?}");
-        similar_asserts::assert_eq!(String::from_utf8_lossy(&erl.stderr), text, "{args:?}");
-    }
-}
-
-/// Accepted `+S`/`+SP`: the parsed counts are the ones `erl` runs with.
-#[test]
-fn scheduler_counts_match_erl() {
-    if !erl_available() {
-        eprintln!("skipping scheduler_counts_match_erl: erl is unavailable");
-        return;
-    }
-    let env = setup_env();
-    let cases: &[&[&str]] = &[
-        &["+S", "1024"],
-        &["+S", "0"],
-        &["+S", "0:0"],
-        &["+S", ":0"],
-        &["+S", "4:3x"],
-        &["+S", "4x"],
-        &["+S:4"],
-        &["+S4:2"],
-        &["+S", "-1:-2"],
-        &["+S", "2", "+S", "4"],
-        &["+S", "8", "+SP", "50"],
-        &["+SP", "50", "+S", "8"],
-        &["+SP", "50:50"],
-        &["+SP50:50"],
-        &["+SP", "0"],
-        &["+SP", ":50"],
-        &["+SP", "150"],
-    ];
-    for args in cases {
-        let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-        let mut argv = vec!["erl".to_owned()];
-        argv.extend(owned.iter().cloned());
-        let mut command = reference_erl();
-        command.args(&owned).args([
-            "-noshell",
-            "-eval",
-            "io:format(\"~b:~b\",[erlang:system_info(schedulers),\
-             erlang:system_info(schedulers_online)]),halt().",
-        ]);
-        apply_env(&mut command, &env);
-        let erl = command.output().unwrap();
-        assert!(erl.status.success(), "{args:?}");
-        let count = parse(&argv, &env, &cpus())
-            .unwrap_or_else(|error| panic!("{args:?}: {error}"))
-            .emulator
-            .schedulers
-            .expect("+S given");
-        assert_eq!(
-            format!("{}:{}", count.total, count.online.expect("resolved online")),
-            String::from_utf8_lossy(&erl.stdout),
-            "{args:?}"
-        );
-    }
-}
-
-/// The counts `erts_pre_early_init_cpu_topology` gives `erl_start` on this machine.
-fn cpus() -> arinsal_args::EarlyCpuCounts {
-    let cpuinfo = arinsal_alloc::cpuinfo::ErtsCpuInfo::erts_cpu_info_create();
-    arinsal_args::EarlyCpuCounts {
-        ncpu: cpuinfo.erts_get_cpu_configured(),
-        ncpuonln: cpuinfo.erts_get_cpu_online(),
-        ncpuavail: cpuinfo.erts_get_cpu_available(),
-        ncpuquota: cpuinfo.erts_get_cpu_quota(),
     }
 }

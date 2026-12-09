@@ -44,13 +44,3 @@ impl crate::Term {
         Some(thing_block(word))
     }
 }
-
-/// An [`arinsal_etf::MagicHandle`] that keeps `owner` alive.
-pub fn magic_handle(owner: MagicBin) -> arinsal_etf::MagicHandle {
-    arinsal_etf::MagicHandle::new(owner.id(), std::sync::Arc::new(owner))
-}
-
-/// The magic binary an [`arinsal_etf::MagicHandle`] names.
-pub fn magic_handle_owner(handle: &arinsal_etf::MagicHandle) -> Option<MagicBin> {
-    handle.owner().downcast_ref::<MagicBin>().cloned()
-}

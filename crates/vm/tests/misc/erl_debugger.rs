@@ -63,14 +63,9 @@ fn erl_debugger_plus_d_enables_otp_support() {
     );
 
     let args = ["erl", "+D", "+Dibpl", "false"];
-    let launch = arinsal_args::parse(
-        &args,
-        &HashMap::new(),
-        &arinsal_vm::boot::erts_pre_early_init_cpu_topology().cpus,
-    )
-    .expect("parse debugger flags");
-    assert!(launch.emulator.debugger_support);
-    similar_asserts::assert_eq!(launch.emulator.debugger_line_breakpoints, Some(false));
+    let launch = arinsal_args::parse(&args, &HashMap::new()).expect("parse debugger flags");
+    // erlexec passes `+D` alone and `+Dibpl` with its value; erl_start reads both.
+    similar_asserts::assert_eq!(launch.emulator_switches(), ["-D", "-Dibpl", "false"]);
 }
 
 #[test]

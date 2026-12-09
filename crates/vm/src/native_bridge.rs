@@ -20,16 +20,13 @@ fn perf_map_file() -> Option<&'static File> {
 
 // Port of erts/emulator/beam/jit/beam_jit_metadata.cpp:470-501 (JitPerfMap), OTP-29.1.1.
 fn open_perf_map() -> Option<File> {
-    let flags = arinsal_args::active_emulator_flags();
-    let enabled = (flags.jit_perf_support & arinsal_args::BEAMASM_PERF_MAP) != 0;
+    use crate::beam_jit_main::{BEAMASM_PERF_MAP, ERTS_JIT_PERF_SUPPORT};
+    let enabled =
+        (ERTS_JIT_PERF_SUPPORT.load(std::sync::atomic::Ordering::Relaxed) & BEAMASM_PERF_MAP) != 0;
     if !enabled {
         return None;
     }
-    let directory = flags
-        .jit_perf_directory
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let directory = PathBuf::from(crate::beam_jit_main::etrs_jit_perf_directory());
     let path = std::env::var_os("ERL_SYM_MAP_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| directory.join(format!("perf-{}.map", std::process::id())));

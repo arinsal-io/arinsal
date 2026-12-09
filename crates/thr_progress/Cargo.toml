@@ -12,6 +12,10 @@ libc = "0.2.189"
 rustix = { version = "1.1.5", features = ["thread"] }
 
 [dev-dependencies]
+# erl_alloc.c's `erts_alloc` / `erts_free`, which erl_thr_progress.c here links against, and
+# the runtime symbols erl_alloc.c itself links against: the tests run in a whole runtime.
+arinsal_alloc = { path = "../alloc" }
+arinsal_vm = { path = "../vm" }
 similar-asserts = "2"
 
 [lints]
