@@ -58,22 +58,28 @@ fn boot_with_flags(extra: &[&str]) -> arinsal_vm::Vm {
     .expect("start VM with flags")
 }
 
+/// Asserts that the JIT allocator single-maps code memory: a span's execute and write
+/// addresses are the same, and no memfd backs a second view. Permissions in `/proc/self/maps` are not
+/// checked because qemu-user lists guest mappings per host VMA, so the RWX region can show up
+/// as `rw-p` or not at all.
 #[cfg(target_os = "linux")]
-fn find_vma(addr: usize) -> Option<(String, String)> {
+fn assert_single_mapped_jit(flags: &str) {
+    #[cfg(target_arch = "aarch64")]
+    use arinsal_a64::exec::CodeMemory;
+    #[cfg(target_arch = "x86_64")]
+    use arinsal_beamjit::CodeMemory;
+
+    let probe = CodeMemory::new(64).expect("allocate a JIT span");
+    assert_eq!(
+        probe.as_ptr(),
+        probe.as_rw_ptr(),
+        "{flags} must single-map JIT memory, but its execute and write addresses differ"
+    );
     let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
-    for line in maps.lines() {
-        let mut parts = line.split_whitespace();
-        let range = parts.next()?;
-        let perms = parts.next()?;
-        let (start, end) = range.split_once('-')?;
-        let start = usize::from_str_radix(start, 16).ok()?;
-        let end = usize::from_str_radix(end, 16).ok()?;
-        if (start..end).contains(&addr) {
-            let pathname = parts.nth(3).unwrap_or("").to_owned();
-            return Some((perms.to_owned(), pathname));
-        }
-    }
-    None
+    assert!(
+        !maps.contains("/memfd:vmem"),
+        "{flags} must not dual-map JIT memory through a memfd"
+    );
 }
 
 #[test]
@@ -132,57 +138,12 @@ fn perf_map_global_ranges_and_single_map() {
     }
 
     #[cfg(target_os = "linux")]
-    {
-        let pm_addr = globals
-            .iter()
-            .find(|(_, _, name)| name == "process_main")
-            .unwrap()
-            .0;
-        let (perms, pathname) = find_vma(pm_addr).expect("VMA containing $global::process_main");
-        assert_eq!(
-            perms, "rwxp",
-            "+JPperf map must force single-mapped RWX JIT memory (got {perms} {pathname})"
-        );
-        assert!(
-            !pathname.contains("memfd"),
-            "+JPperf map must not dual-map a memfd (got {pathname})"
-        );
-    }
+    assert_single_mapped_jit("+JPperf map");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn jmsingle_forces_single_mapped_jit_memory() {
     let _vm = boot_with_flags(&["+JMsingle", "true"]);
-    let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
-    let has_rwx = maps.lines().any(|line| {
-        let mut parts = line.split_whitespace();
-        let Some(range) = parts.next() else {
-            return false;
-        };
-        let Some(perms) = parts.next() else {
-            return false;
-        };
-        if perms != "rwxp" {
-            return false;
-        }
-        let Some((s, e)) = range.split_once('-') else {
-            return false;
-        };
-        let Ok(start) = usize::from_str_radix(s, 16) else {
-            return false;
-        };
-        let Ok(end) = usize::from_str_radix(e, 16) else {
-            return false;
-        };
-        end - start >= 32 * 1024 * 1024
-    });
-    assert!(
-        has_rwx,
-        "+JMsingle true must allocate a single-mapped 32 MiB rwxp JIT region"
-    );
-    assert!(
-        !maps.contains("/memfd:vmem"),
-        "+JMsingle true must not dual-map a memfd"
-    );
+    assert_single_mapped_jit("+JMsingle true");
 }
