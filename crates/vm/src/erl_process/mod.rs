@@ -10573,7 +10573,9 @@ fn suspend_scheduler(
     if crate::natives::misc::profile_scheduler_enabled() {
         crate::natives::misc::profile_scheduler_event(id as u32 + 1, false);
     }
-    own_rq.empty_runq();
+    // The run queue keeps ERTS_RUNQ_FLG_NONEMPTY while suspended, so it stays out of
+    // `no_empty_run_queues`: try_steal_task and the run queue supervisor compare that count
+    // with the run queues in use.
     let mut curr_online = true;
     let mut flgs = scheduler_suspend_check(esdp, &mut curr_online, true);
     // Port of erts/emulator/beam/erl_process.c:7795-8108 (suspend_scheduler: `int
@@ -10662,7 +10664,7 @@ fn suspend_scheduler(
         erts_sched_wall_time_change(esdp, true);
     }
     // Port of erts/emulator/beam/erl_process.c:8110-8118 (suspend_scheduler: lock run queue,
-    // non_empty_runq to balance the empty_runq on suspend, re-enqueue stuck bound processes,
+    // non_empty_runq, re-enqueue stuck bound processes,
     // then erts_sched_check_cpu_bind_post_suspend), OTP-29.1.1.
     rq.lock();
     own_rq.non_empty_runq();
