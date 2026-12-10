@@ -439,6 +439,7 @@ static NEXT_CONN_SEED: AtomicU32 = AtomicU32::new(1);
 // Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
 pub fn erts_init_node_tables() {
     raw::init_dist_table();
+    arinsal_term::erts_init_node_table();
 }
 
 /// Initializes the global `monitor_nodes` subscription list.

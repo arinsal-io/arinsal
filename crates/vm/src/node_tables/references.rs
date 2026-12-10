@@ -553,7 +553,7 @@ fn setup_reference_table() -> ReferenceTable {
                 .for_each(|monitor| table.insert_monitor_data(monitor, RefType::Monitor, &id));
         });
         // Insert port data.
-        let first = port.data.off_heap_first();
+        let first = port.f_data().off_heap_first();
         if first != 0 {
             table.insert_offheap(first, RefType::Heap, &id);
         }

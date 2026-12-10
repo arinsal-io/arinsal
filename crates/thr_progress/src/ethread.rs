@@ -16,11 +16,10 @@
 
 use std::ffi::c_void;
 use std::pin::Pin;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU16, AtomicU32};
 
-use crate::{EthrEvent, WaitResult};
+use crate::{EthrEvent, InitOnceStatic, WaitResult};
 
 mod raw;
 
@@ -200,13 +199,14 @@ const ETHR_MEM_DEFAULT: EthrMemoryAllocators = EthrMemoryAllocators {
     },
 };
 
-// Port of erts/lib_src/common/ethr_aux.c (ethr_mem__), OTP-29.1.1: set once by
-// `ethr_late_init_common__`.
-static ETHR_MEM: OnceLock<EthrMemoryAllocators> = OnceLock::new();
+// Port of erts/lib_src/common/ethr_aux.c (ethr_mem__), OTP-29.1.1: `malloc` until
+// `ethr_late_init_common__` stores the late-init allocators.
+static ETHR_MEM: InitOnceStatic<EthrMemoryAllocators> =
+    InitOnceStatic::with_value(ETHR_MEM_DEFAULT);
 
-/// `ethr_mem__`: the late-init allocators, or the `malloc` defaults before late init.
+/// `ethr_mem__`.
 fn ethr_mem__() -> &'static EthrMemoryAllocators {
-    ETHR_MEM.get().unwrap_or(&ETHR_MEM_DEFAULT)
+    ETHR_MEM.get()
 }
 
 /// The `ethr_mem__ = lid->mem` step of `ethr_late_init_common__`, then the ts event pool
@@ -214,7 +214,7 @@ fn ethr_mem__() -> &'static EthrMemoryAllocators {
 // Port of erts/lib_src/common/ethr_aux.c (ethr_late_init_common__), OTP-29.1.1.
 pub fn ethr_late_init_ts_events(mem: Option<EthrMemoryAllocators>) {
     if let Some(mem) = mem {
-        assert!(ETHR_MEM.set(mem).is_ok(), "ethr_late_init called twice");
+        ETHR_MEM.init(mem);
     }
     init_ts_event_alloc();
 }

@@ -510,16 +510,18 @@ impl Process {
             .flatten()
     }
 
-    /// Publish an already linked run, with MSGQ optionally held by `enif_send`.
+    /// Publish an already linked run. `msgq` is the MSGQ lock the caller holds
+    /// (`receiver_locks & ERTS_PROC_LOCK_MSGQ`): it stays held, as erts unlocks only a lock
+    /// it took itself (`locked_msgq`), so the caller notifies the receiver before it unlocks.
     // Port of erts/emulator/beam/erl_message.c:372 (queue_messages) and
     // erl_proc_sig_queue.c:1192-1240 (proc_queue_signal), OTP-29.1.1.
-    pub(crate) fn queue_messages(
-        &self,
+    pub(crate) fn queue_messages<'p>(
+        &'p self,
         p_state: &AtomicU32,
         from: arinsal_term::Term,
         messages: &mut ErtsSignalInQueue,
         num_msgs: usize,
-        msgq: Option<MsgqLock<'_>>,
+        msgq: Option<&mut MsgqLock<'p>>,
     ) -> Option<u32> {
         let nonmsg = messages.has_non_messages();
         let nmsgs = usize::from(nonmsg);
@@ -538,8 +540,14 @@ impl Process {
         {
             return Some(state);
         }
-        let mut msgq = msgq.unwrap_or_else(|| self.lock_msgq());
-        let queue = self.sig_inq(&mut msgq);
+        // `if (!(receiver_locks & ERTS_PROC_LOCK_MSGQ)) { erts_proc_sig_queue_lock(receiver);
+        // locked_msgq = 1; }`: only a lock taken here is released here.
+        let mut locked_msgq = None;
+        let msgq = match msgq {
+            Some(held) => held,
+            None => locked_msgq.insert(self.lock_msgq()),
+        };
+        let queue = self.sig_inq(msgq);
         let state = p_state.load(Ordering::Relaxed);
         if state & psflg::FREE != 0 || (num_msgs != 0 && state & psflg::EXITING != 0) {
             return None;
@@ -550,7 +558,7 @@ impl Process {
         }
         queue.append(messages);
         let state = Self::set_enqueued_flags(p_state, state, set);
-        drop(msgq);
+        drop(locked_msgq);
         Some(state)
     }
 

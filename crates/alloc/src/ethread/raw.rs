@@ -5,7 +5,6 @@ use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering::*, fence};
 
 #[path = "cond/raw.rs"]
@@ -22,6 +21,7 @@ pub use thread::{
     ethr_run_exit_handlers__, ethr_sigmask, ethr_thr_create, ethr_thr_exit, ethr_thr_join,
 };
 
+use arinsal_thr_progress::InitOnceStatic;
 pub use arinsal_thr_progress::ethread::{
     CACHE_LINE, ETHR_TS_EV_BUSY as BUSY, ETHR_TS_EV_ETHREAD as ETHREAD,
     ETHR_TS_EV_INITED as INITED, ETHR_TS_EV_MAIN_THR as MAIN_THR, ETHR_TS_EV_TMP as TMP, EthrMutex,
@@ -158,8 +158,15 @@ pub unsafe fn erts_rwmtx_rwunlock(lock: Pin<&super::ErtsRwMtx>) {
 }
 
 // Port of ethr_aux.c:ethr_late_init_common__ and ethr_mutex.c:ethr_mutex_lib_init/late_init.
-static NO_SPIN: OnceLock<bool> = OnceLock::new();
-static RWMTX_CONFIG: OnceLock<RwMutexConfig> = OnceLock::new();
+// `static int no_spin;` and the `rwmtx_default_*` / array-size statics, zeroed until their init
+// functions run.
+static NO_SPIN: InitOnceStatic<bool> = InitOnceStatic::with_value(false);
+static RWMTX_CONFIG: InitOnceStatic<RwMutexConfig> = InitOnceStatic::with_value(RwMutexConfig {
+    reader_groups_array_size: 0,
+    main_threads_array_size: 0,
+    main_threads: 0,
+    main_spincount: 0,
+});
 
 struct RwMutexConfig {
     reader_groups_array_size: usize,
@@ -174,15 +181,16 @@ struct RwMutexConfig {
 // (ethr_init_common__), OTP-29.1.1.
 pub fn ethr_init(id: Option<&EthrInitData>) {
     if let Some(id) = id {
-        assert!(
-            thread::ETHR_THR_CREATE_FUNCS.set(*id).is_ok(),
-            "ethr_init called twice"
-        );
+        thread::ETHR_THR_CREATE_FUNCS.init(*id);
     }
+    // ethr_aux.c (ethr_init_common__): `x86_init()`.
+    #[cfg(target_arch = "x86_64")]
+    arinsal_erts_process::raw::sys_time::ethr_x86_init();
     // ethr_aux.c (ethr_init_common__): `ethr_cpu_info__ = erts_cpu_info_create()`; only
     // ethr_init reads it on unix.
     let cpu_conf = crate::cpuinfo::ErtsCpuInfo::erts_cpu_info_create().erts_get_cpu_configured();
-    assert!(NO_SPIN.set(cpu_conf == 1).is_ok(), "ethr_init called twice");
+    // ethr_mutex.c (ethr_mutex_lib_init): `no_spin = cpu_conf == 1;`.
+    NO_SPIN.init(cpu_conf == 1);
     ethr_ts_event_key_create();
 }
 
@@ -208,11 +216,6 @@ pub fn ethr_late_init(id: &EthrLateInitData) {
         reader_groups,
         main_threads,
     } = *id;
-    assert!(
-        NO_SPIN.get().is_some(),
-        "ethr_init must precede ethr_late_init"
-    );
-    let mut initialized = false;
     let array_size = |count: u16| {
         if count <= 1 {
             1
@@ -220,32 +223,27 @@ pub fn ethr_late_init(id: &EthrLateInitData) {
             usize::from(count) + 1
         }
     };
-    RWMTX_CONFIG.get_or_init(|| {
-        ethr_late_init_ts_events(mem);
-        ethr_lookup_ts_event__(false)
-            .iflgs
-            .fetch_or(ETHREAD, Relaxed);
-        initialized = true;
-        RwMutexConfig {
-            reader_groups_array_size: array_size(reader_groups),
-            main_threads_array_size: array_size(main_threads),
-            main_threads,
-            main_spincount: (800 + i32::from(main_threads) * 50).min(2000),
-        }
+    ethr_late_init_ts_events(mem);
+    ethr_lookup_ts_event__(false)
+        .iflgs
+        .fetch_or(ETHREAD, Relaxed);
+    // ethr_mutex.c (ethr_mutex_lib_late_init).
+    RWMTX_CONFIG.init(RwMutexConfig {
+        reader_groups_array_size: array_size(reader_groups),
+        main_threads_array_size: array_size(main_threads),
+        main_threads,
+        main_spincount: (800 + i32::from(main_threads) * 50).min(2000),
     });
-    assert!(initialized, "ethr_late_init called twice");
+    thread::ethr_xhndl_rwmtx_init();
 }
 
 fn configuration() -> &'static RwMutexConfig {
-    RWMTX_CONFIG
-        .get()
-        .expect("ethr_late_init must precede rwmutex initialization")
+    RWMTX_CONFIG.get()
 }
 
 /// Mark the calling thread as an ethread thread after late initialization, as
 /// `ethr_thr_create` does at entry.
 pub fn ethr_register_thread() {
-    configuration();
     ethr_lookup_ts_event__(false)
         .iflgs
         .fetch_or(ETHREAD, Relaxed);
@@ -459,7 +457,7 @@ impl MutexBase {
     fn new(options: EthrRwMutexOptions) -> Self {
         let mut main = 0;
         let mut aux = 0;
-        if !NO_SPIN.get().copied().unwrap() {
+        if !*NO_SPIN.get() {
             let count = |count: i32, default: i32| {
                 if count < 0 {
                     default as i16

@@ -67,7 +67,7 @@ pub fn erl_init_test_runtime() {
 #[cfg(target_arch = "aarch64")]
 pub fn test_bga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
     erl_init_test_runtime();
-    crate::beamasm_integration::bga().expect("beamasm_init creates bga")
+    crate::beamasm_integration::bga()
 }
 
 /// `bga` of the runtime a test already started with `erl_start` (`common::node()`): the one
@@ -75,7 +75,7 @@ pub fn test_bga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssemb
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp (beamasm_init: bga), OTP-29.1.1.
 #[cfg(target_arch = "aarch64")]
 pub fn started_runtime_bga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
-    crate::beamasm_integration::bga().expect("the started runtime's beamasm_init created bga")
+    crate::beamasm_integration::bga()
 }
 
 /// Start the scheduler threads of the test runtime before a standalone test loads a NIF

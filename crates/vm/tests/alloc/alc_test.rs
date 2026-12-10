@@ -189,8 +189,7 @@ fn get_test_mbc_size_is_the_largest_mbc_size() {
         ]
         .map(String::from)
         .to_vec(),
-    )
-    .unwrap();
+    );
     let t = erts_alc_test_symbol();
     assert_eq!(t(0xf18, 0, 0, 0), 1024 * 1024);
 }
@@ -446,8 +445,7 @@ fn set_test_mbc_user_header_hooks_test_alloc_carriers() {
         1,
         0,
         &mut ["beam", "-MZe", "true"].map(String::from).to_vec(),
-    )
-    .unwrap();
+    );
     let t = erts_alc_test_symbol();
     const USER_HDR: usize = 20;
     let mut creating: Option<MbcHook> = Some(my_creating_mbc);
@@ -499,8 +497,7 @@ fn ramv_realloc_moves(ramv: &str) -> bool {
         &mut ["beam", "-MZe", "true", "-MZramv", ramv]
             .map(String::from)
             .to_vec(),
-    )
-    .unwrap();
+    );
     let t = erts_alc_test_symbol();
     let p = t(0xf14, 256, 0, 0);
     assert_ne!(p, 0);
@@ -524,11 +521,7 @@ fn ramv_false_realloc_shrinks_in_place() {
 /// progress pre-init and the aux-work timeout storage of `erts_early_init_scheduling`, then
 /// `erts_alloc_init` with `argv`.
 // Port of erts/emulator/beam/erl_init.c (early_init), OTP-29.1.1.
-fn early_init_alloc(
-    schedulers: usize,
-    dirty_cpu_schedulers: usize,
-    argv: &mut Vec<String>,
-) -> Result<(), arinsal_alloc::typed::AlreadyConfigured> {
+fn early_init_alloc(schedulers: usize, dirty_cpu_schedulers: usize, argv: &mut Vec<String>) {
     arinsal_thr_progress::erts_thr_progress_pre_init();
     arinsal_erts_process::aux_work_tmo::aux_work_timeout_early_init(
         schedulers + 1 + dirty_cpu_schedulers,

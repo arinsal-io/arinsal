@@ -711,7 +711,7 @@ impl ErtsPortTask {
     }
 
     /// Invoke `td.psig.callback` with its inline data, owned by the task's state winner.
-    pub(super) fn invoke_signal(&self, port: Option<&Port>, state: u32, op: SigOp) -> i32 {
+    pub(super) fn invoke_signal(&self, port: Option<Port>, state: u32, op: SigOp) -> i32 {
         let ErtsPortTaskTypeData::Psig { callback, data } = &self.td else {
             unreachable!("process signal callback of a non-signal port task");
         };
@@ -854,7 +854,7 @@ pub(super) fn set_tmp_handle(task: TaskPtr, pthp: Option<&ErtsPortTaskHandle>) {
 
 /// `reset_executed_io_task_handle(prt, ptp)`.
 // Port of erts/emulator/beam/erl_port_task.c:589 (reset_executed_io_task_handle), OTP-29.1.1.
-pub(super) fn reset_executed_io_task_handle(port: &Port, task: TaskPtr) {
+pub(super) fn reset_executed_io_task_handle(port: Port, task: TaskPtr) {
     // erl_check_io.c erts_io_notify_port_task_executed: the handle of an I/O task is the
     // `task` field of the `ErtsIoTask` of its direction (`ErtsContainerStruct(pthp, ErtsIoTask,
     // task)`; `task` is at offset 0).
@@ -985,7 +985,7 @@ fn free_port_task_handle_list(pthlp: *mut ()) {
     }));
 }
 
-impl super::PortSched {
+impl PortSchedMtx {
     /// `prt->suspended` read without `sched.mtx`, as print_port_info reads it while every
     /// managed thread is blocked (crash dump, `system_info(procs)`).
     // Port of erts/emulator/beam/io.c (print_port_info: `p->suspended`), OTP-29.1.1.
@@ -996,7 +996,7 @@ impl super::PortSched {
         );
         // SAFETY: the threads that take `sched.mtx` to change the list are blocked, so the
         // list is not written while it is read.
-        f(unsafe { &(*self.mtx.queues.get()).suspended })
+        f(unsafe { &(*self.queues.get()).suspended })
     }
 }
 
@@ -1005,7 +1005,7 @@ impl super::PortSched {
 // Port of erts/emulator/beam/erl_port_task.h (ErtsPortTaskSched: `erts_mtx_t mtx`,
 // erts_port_task_sched_lock/unlock), OTP-29.1.1.
 #[derive(Default)]
-pub(super) struct PortSchedMtx {
+pub(crate) struct PortSchedMtx {
     mtx: ErtsMtx,
     queues: UnsafeCell<PortTaskInQueue>,
 }

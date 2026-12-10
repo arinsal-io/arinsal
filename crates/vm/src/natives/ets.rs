@@ -198,62 +198,49 @@ pub(crate) fn give_away_to_heir<'a>(
     shared: &'a crate::db::DbTable,
     mut table: crate::db::TableWriteGuard<'a>,
 ) -> Option<crate::db::TableWriteGuard<'a>> {
+    use crate::erl_process::process_lock::ERTS_PROC_LOCK_BUSY;
+
     let owner = c_p.pid().to_term().expect("ETS owner is local");
     loop {
         let Some(heir) = table.heir().filter(|heir| heir.pid != owner) else {
             return Some(table);
         };
         let to = Pid::from_term(heir.pid).expect("ETS heir is local");
-        let mut held = Some(table);
-        let attempt = crate::erts_pid2proc(
-            esdp,
-            c_p,
+        let mut recipient = crate::erts_pid2proc_opt(
+            Some(c_p),
             ERTS_PROC_LOCK_MAIN,
             to,
             ERTS_PROC_LOCK_MAIN,
             crate::ERTS_P2P_FLG_TRY_LOCK,
-            |recipient| {
-                let table = held.take().expect("the table is locked before trying MAIN");
-                transfer_to_heir(esdp, &c_p, recipient, shared, table, owner, heir)
-            },
         );
-        match attempt {
-            Ok(result) => return result,
-            Err(crate::Pid2ProcError::Busy) => drop(held.take()),
-            Err(_) => return held,
+        if recipient == Some(ERTS_PROC_LOCK_BUSY) {
+            drop(table);
+            recipient =
+                crate::erts_pid2proc(Some(c_p), ERTS_PROC_LOCK_MAIN, to, ERTS_PROC_LOCK_MAIN);
+            table = shared.write();
+            if table.owner() != owner {
+                if let Some(recipient) = recipient {
+                    recipient.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+                }
+                return None;
+            }
+            if !table.heir().is_some_and(|current| current.pid == heir.pid) {
+                if let Some(recipient) = recipient {
+                    recipient.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+                }
+                continue;
+            }
         }
 
-        let attempt = crate::erts_pid2proc(
-            esdp,
-            c_p,
-            ERTS_PROC_LOCK_MAIN,
-            to,
-            ERTS_PROC_LOCK_MAIN,
-            0,
-            |recipient| {
-                let table = shared.write();
-                if table.owner() != owner {
-                    return None;
-                }
-                match table.heir() {
-                    Some(current) if current.pid == heir.pid => {
-                        transfer_to_heir(esdp, &c_p, recipient, shared, table, owner, current)
-                    }
-                    _ => Some(table),
-                }
-            },
-        );
-        table = match attempt {
-            Ok(None) => return None,
-            Ok(Some(table)) => table,
-            Err(_) => shared.write(),
-        };
-        if table.owner() != owner {
-            return None;
-        }
-        if table.heir().is_some_and(|current| current.pid == heir.pid) {
+        let Some(recipient) = recipient else {
             return Some(table);
-        }
+        };
+        let heir = table
+            .heir()
+            .expect("table still names the heir whose pid was looked up");
+        let result = transfer_to_heir(esdp, &c_p, &recipient, shared, table, owner, heir);
+        recipient.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+        return result;
     }
 }
 

@@ -2,10 +2,10 @@
 
 mod raw;
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use arinsal_term::{Atom, IndexSlot, global_atoms};
+use arinsal_thr_progress::InitOnceStatic;
 
 use crate::natives::nif::ModuleNif;
 
@@ -13,17 +13,17 @@ use raw::ModuleTables;
 
 // Port of erts/emulator/beam/module.c (module_tables, the_old_code_rwlocks,
 // tot_module_bytes, entries_at_start_staging), OTP-29.1.1.
-static MODULE_TABLES: OnceLock<ModuleTables> = OnceLock::new();
+static MODULE_TABLES: InitOnceStatic<ModuleTables> = InitOnceStatic::new();
 static ENTRIES_AT_START_STAGING: AtomicUsize = AtomicUsize::new(0);
 
 /// Initializes the module tables and old-code locks before preloading code.
 // Port of erts/emulator/beam/module.c (init_module_table), OTP-29.1.1.
 pub(crate) fn init_module_table() {
-    MODULE_TABLES.get_or_init(ModuleTables::new);
+    MODULE_TABLES.init(ModuleTables::new());
 }
 
 fn module_tables() -> &'static ModuleTables {
-    MODULE_TABLES.get().expect("init_module_table has run")
+    MODULE_TABLES.get()
 }
 
 /// `module_info(to, to_arg)`: `index_info` of the active module table.

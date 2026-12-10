@@ -14,6 +14,7 @@ pub mod thr_queue;
 
 use arinsal_erts_process::ssi;
 use arinsal_thr_progress as thr_progress;
+use std::borrow::Cow;
 
 mod errno_table {
     include!(concat!(env!("OUT_DIR"), "/errno.rs"));
@@ -21,9 +22,17 @@ mod errno_table {
 
 /// `erl_errno_id` names for this platform (erts/emulator/beam/erl_errno_str.c:1229).
 pub fn errno_id(eno: i32) -> String {
+    errno_name(eno).into_owned()
+}
+
+/// Borrow the platform name returned by `erl_errno_id` for known errors.
+// Port of erts/emulator/beam/erl_errno_str.c (erl_errno_id), OTP-29.1.1.
+pub fn errno_name(eno: i32) -> Cow<'static, str> {
     errno_table::ERRNO_NAMES
         .iter()
         .find(|(code, _)| *code == eno)
-        .map(|(_, name)| (*name).to_owned())
-        .unwrap_or_else(|| format!("errno_{eno}"))
+        .map_or_else(
+            || Cow::Owned(format!("errno_{eno}")),
+            |&(_, name)| Cow::Borrowed(name),
+        )
 }

@@ -2104,16 +2104,16 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
     // erts publishes no pending signal before the sig-free try-lock
     // (erl_bif_info.c:1381-1417); a held monitor goes out with the next signal to its target.
     if readable {
-        let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
-            return erts_bif_prep_error(p, arinsal_term::exc::EXC_UNDEF);
+        use crate::erl_process::process_lock::{ERTS_PROC_LOCK_BUSY, erts_try_lock_sig_free_proc};
+        let mut state = crate::psflg::RUNNING;
+        let proc_locks = u32::from(locks);
+        let Some(rp) = erts_try_lock_sig_free_proc(pid, proc_locks, Some(&mut state)) else {
+            return Term::atom(arinsal_term::atoms::UNDEFINED);
         };
-        let read =
-            scheduler.erts_try_lock_sig_free_proc(pid, crate::psflg::RUNNING, |target, state| {
-                if state & crate::psflg::EXITING != 0 {
-                    return None;
-                }
-                Some(process_info(
-                    InfoSource::Other(target.process()),
+        if rp != ERTS_PROC_LOCK_BUSY {
+            if state & crate::psflg::EXITING == 0 {
+                let term = process_info(
+                    InfoSource::Other(&rp),
                     p,
                     item_ix,
                     item_extra,
@@ -2122,20 +2122,25 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
                     locks,
                     reserve_size,
                     true,
-                ))
-            });
-        match read {
-            Ok(Some(term)) => {
+                );
+                state = rp.proc_state().load(std::sync::atomic::Ordering::Acquire);
+                if proc_locks != 0 {
+                    rp.erts_proc_unlock(proc_locks);
+                }
+                if state & crate::psflg::FREE != 0 {
+                    debug_assert_eq!(locks, 0);
+                    return Term::atom(arinsal_term::atoms::UNDEFINED);
+                }
                 // Port of erl_bif_info.c:1439-1443: a result about another process is returned
                 // through `ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN` when we have incoming signals.
-                if p.process().has_incoming_signals() {
-                    return crate::natives::bif::handle_signals_from_return(p, target, term);
+                if state & crate::psflg::EXITING == 0 {
+                    if p.process().has_incoming_signals() {
+                        return crate::natives::bif::handle_signals_from_return(p, target, term);
+                    }
+                    return term;
                 }
-                return term;
-            }
-            Ok(None) | Err(crate::SignalFreeError::Busy) => {}
-            Err(crate::SignalFreeError::NoProcess) => {
-                return Term::atom(arinsal_term::atoms::UNDEFINED);
+            } else if proc_locks != 0 {
+                rp.erts_proc_unlock(proc_locks);
             }
         }
     }

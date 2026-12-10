@@ -556,13 +556,8 @@ pub extern "C" fn erts_bs_append_checked(
                 *binary.add(3) as usize
             };
             if new_len > old_capacity {
-                // SAFETY: the BinRef retains the live Binary and its capacity covers the view.
-                let view = unsafe {
-                    BinaryView::from_header(
-                        binary,
-                        ERTS_BINARY_HEADER_WORDS + old_capacity.div_ceil(8),
-                    )
-                };
+                // SAFETY: the BinRef retains the live Binary until reallocation.
+                let view = unsafe { BinaryView::from_header(binary) };
                 let mut allocation = BinaryBlock::borrow_from_view(view)
                     .expect("live writable Binary has allocator metadata");
                 let new_size = grow_proc_bin_size(new_len);
@@ -705,8 +700,7 @@ pub extern "C" fn erts_bs_private_append_checked(
         let used_size = nbytes(new_position) as usize;
         let mut header = br.add(1).read() as *mut u64;
         let orig_size = header.add(3).read() as usize;
-        let view =
-            BinaryView::from_header(header, ERTS_BINARY_HEADER_WORDS + orig_size.div_ceil(8));
+        let view = BinaryView::from_header(header);
         p.heap_mut().update_writable_binary_overhead_at(
             crate::native_hooks::from_raw(bin),
             br as usize,
@@ -726,9 +720,7 @@ pub extern "C" fn erts_bs_private_append_checked(
                 charge_binary_reductions(p, old_position as usize);
             }
             sb.add(3).write(new_position);
-            let capacity = header.add(3).read() as usize;
-            let view =
-                BinaryView::from_header(header, ERTS_BINARY_HEADER_WORDS + capacity.div_ceil(8));
+            let view = BinaryView::from_header(header);
             view.set_flags(ERTS_BINARY_FLAG_ACTIVE_WRITER);
             view.set_apparent_size(used_size);
             (bin, view.bytes_ptr() as u64)

@@ -39,9 +39,11 @@ impl Default for PacketOptions {
 }
 
 /// HTTP parsing state retained between packets on a stream.
+// Port of erts/emulator/beam/packet_parser.c (packet_get_length, packet_parse), OTP-29.1.1.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PacketState {
-    http_headers: bool,
+    http_headers: i32,
 }
 
 /// `http_atom_t`: a known method or header name; `index` is its bit position.
@@ -170,9 +172,9 @@ pub fn packet_get_length(
     state: &mut PacketState,
 ) -> isize {
     if matches!(ty, PacketType::Httph | PacketType::HttphBin) {
-        state.http_headers = true;
+        state.http_headers = 1;
     }
-    match packet_length(ty, bytes, opts, state.http_headers) {
+    match packet_length(ty, bytes, opts, state.http_headers != 0) {
         Ok(Some(n)) => n as isize,
         Ok(None) => 0,
         Err(()) => -1,
@@ -463,7 +465,7 @@ fn packet_parse_http(frame: &[u8], state: &mut PacketState, pcb: &mut impl Packe
     } else if line.last() == Some(&b'\n') {
         line = &line[..line.len() - 1];
     }
-    if state.http_headers {
+    if state.http_headers != 0 {
         parse_header(line, state, pcb)
     } else if line.starts_with(b"HTTP/") {
         parse_response(line, state, pcb)
@@ -491,7 +493,7 @@ fn parse_response(line: &[u8], state: &mut PacketState, pcb: &mut impl PacketCal
     if !spaces(line, &mut pos) && pos < line.len() {
         return -1;
     }
-    state.http_headers = true;
+    state.http_headers = 1;
     pcb.http_response(major, minor, status, &line[pos..])
 }
 
@@ -522,7 +524,7 @@ fn parse_request(line: &[u8], state: &mut PacketState, pcb: &mut impl PacketCall
     let uri = &line[uri_start..pos];
     spaces(line, &mut pos);
     if pos == line.len() {
-        state.http_headers = true;
+        state.http_headers = 1;
         return pcb.http_request(meth.as_ref(), method, &http_parse_uri(uri), 0, 9);
     }
     if line.len() - pos < 8 || !line[pos..].starts_with(b"HTTP/") {
@@ -539,7 +541,7 @@ fn parse_request(line: &[u8], state: &mut PacketState, pcb: &mut impl PacketCall
     let Some(minor) = number(line, &mut pos) else {
         return -1;
     };
-    state.http_headers = true;
+    state.http_headers = 1;
     pcb.http_request(meth.as_ref(), method, &http_parse_uri(uri), major, minor)
 }
 
@@ -549,7 +551,7 @@ const HTTP_MAX_NAME_LEN: usize = 50;
 fn parse_header(line: &[u8], state: &mut PacketState, pcb: &mut impl PacketCallbacks) -> i32 {
     if line.is_empty() {
         // End of headers: reset the state for the next request.
-        state.http_headers = false;
+        state.http_headers = 0;
         return pcb.http_eoh();
     }
     let mut pos = 0;

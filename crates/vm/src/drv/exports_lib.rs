@@ -839,7 +839,7 @@ export! {
     /// Port of io.c:2965 (erl_drv_set_os_pid).
     fn erl_drv_set_os_pid(port: *mut c_void, pid: isize) {
         if let Some(port) = port_of(port) {
-            port.os_pid.store(pid as i64, Ordering::Release);
+            port.f_os_pid().store(pid as i64, Ordering::Release);
         }
     }
 }

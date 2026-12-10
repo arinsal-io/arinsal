@@ -59,10 +59,10 @@ pub use atom::{
 };
 pub use bignum::{BIG_ARITY_FLOAT_MAX, big_to_double, double_to_big};
 pub use bits::{
-    BinaryOwner, BinarySpan, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, WritableBinary,
-    binary_memory_bytes, binary_owner, binary_span, bitstring_magic_binary, is_match_context,
-    is_writable_binary, match_position, set_match_position, sub_bits_flags, writable_bytes_mut,
-    writable_capacity, writable_extend_private, writable_finalize, writable_resize_private,
+    BinaryOwner, BinarySpan, RefcBinary, SUB_BITS_MUTABLE, SUB_BITS_VOLATILE, binary_memory_bytes,
+    binary_owner, binary_span, bitstring_magic_binary, is_match_context, is_writable_binary,
+    match_position, set_match_position, sub_bits_flags, writable_bytes_mut, writable_capacity,
+    writable_extend_private, writable_finalize, writable_resize_private,
 };
 pub use copy::{
     ShCopy, copy_ets_element, copy_flat_tuple, copy_shallow, copy_shared, copy_shared_calculate,
@@ -130,9 +130,9 @@ pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
 pub use node_table::{
     ConnState, DistEntryHead, DistEntryRw, ERL_NODE_SYSNAME_OFFSET, ERST_INTERNAL_CHANNEL_NO,
-    ERTS_ATOM_CACHE_SIZE, ErlNode, ErtsAtomCache, ErtsDistCache, Node, erts_this_node_addr,
-    find_node_refc, node_entry_identity, node_table_dist_entries, node_table_entries,
-    node_table_len, set_this_node, this_node, this_node_dist_entry_addr,
+    ERTS_ATOM_CACHE_SIZE, ErlNode, ErtsAtomCache, ErtsDistCache, Node, erts_init_node_table,
+    erts_this_node_addr, find_node_refc, node_entry_identity, node_table_dist_entries,
+    node_table_entries, node_table_len, set_this_node, this_node, this_node_dist_entry_addr,
 };
 pub use node_table::{
     erts_node_table_info, node_tab_delete_delay, set_node_tab_delete_delay, try_delete_node,
@@ -155,7 +155,8 @@ pub use record::{
     term_sequence_small,
 };
 pub use record_table::{
-    RecordLayout, delete_module_record_definitions, find_record_definition, put_record_definition,
+    RecordLayout, delete_module_record_definitions, erts_record_init_table, find_record_definition,
+    put_record_definition,
 };
 pub use stack::{EStack, WStack};
 pub use views::{BigRef, FlatMapRef, FloatRef, ListIter};
@@ -312,6 +313,11 @@ impl Term {
     #[inline]
     pub const fn pid_from_pixdata(pixdata: u64) -> Self {
         Self((pixdata << 4) | 3)
+    }
+    /// Local port word from its pixdata, as `ERTS_PTAB_INVALID_ID(_TAG_IMMED1_PORT)` builds it.
+    #[inline]
+    pub const fn port_from_pixdata(pixdata: u64) -> Self {
+        Self((pixdata << 4) | 7)
     }
     /// Local port from its 60-bit port number (port-table data).
     ///

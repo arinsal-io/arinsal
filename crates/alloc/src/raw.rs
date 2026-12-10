@@ -1,4 +1,4 @@
-//! Audited OS memory operations and bounded access to mapped memory.
+//! Port of erts/emulator/beam/erl_alloc.c and erl_alloc_util.c.
 
 pub(crate) mod mmap;
 pub(crate) mod mseg;
@@ -6,11 +6,11 @@ pub(crate) mod mseg;
 use crate::alloc_util::{AllctrState, AllocError, CpoolStat};
 use crate::ddq::DdTail;
 use crate::instances::ThreadSpecificAllocators;
+use crate::typed::ErtsAllocatorFunctions;
+use arinsal_thr_progress::InitOnceStatic;
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
-use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 const WORD_BYTES: usize = std::mem::size_of::<usize>();
 const BIN_FLAG_WRITABLE: u64 = 1 << 2;
@@ -22,13 +22,24 @@ static LOCK_ALL_PHYSICAL_MEMORY: AtomicBool = AtomicBool::new(false);
 // erl_alloc.c:103 (`erts_allctrs_info`), OTP-29.1.1.
 /// Runtime allocator info published by `erts_alloc_init` / `set_au_allocator`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
 pub struct ErtsAllocatorInfo {
     /// Whether the allocator uses `alloc_util` (`erts_allctrs_info[i].alloc_util`).
-    pub alloc_util: bool,
+    pub alloc_util: i32,
     /// Whether the allocator is enabled (`erts_allctrs_info[i].enabled`).
-    pub enabled: bool,
+    pub enabled: i32,
     /// Number of thread-specific/preferred instances, or `0` if shared (`erts_allctrs_info[i].thr_spec`).
-    pub thr_spec: usize,
+    pub thr_spec: i32,
+    pub(crate) extra: usize,
+}
+
+impl ErtsAllocatorInfo {
+    pub(crate) const EMPTY: Self = Self {
+        alloc_util: 0,
+        enabled: 0,
+        thr_spec: 0,
+        extra: 0,
+    };
 }
 
 pub(crate) const ERTS_ALC_A_SYSTEM: usize = 1;
@@ -38,33 +49,36 @@ pub(crate) const ERTS_ALC_A_MAX: usize = 12;
 /// `ERTS_ALC_A_COUNT`: the allocator numbers `ERTS_ALC_A_MIN..=ERTS_ALC_A_MAX`.
 pub(crate) const ERTS_ALC_A_COUNT: usize = ERTS_ALC_A_MAX + 1 - ERTS_ALC_A_MIN;
 
-// Bit 0 = enabled, bit 1 = alloc_util, bits 2..32 = thr_spec.
-static ERTS_ALLCTRS_INFO: [AtomicU32; ERTS_ALC_A_MAX + 1] =
-    [const { AtomicU32::new(0) }; ERTS_ALC_A_MAX + 1];
+// Port of erts/emulator/beam/erl_alloc.c (erts_allctrs_info, erts_allctr_thr_spec), OTP-29.1.1.
+static ERTS_ALLCTRS_INFO: InitOnceStatic<[ErtsAllocatorInfo; ERTS_ALC_A_MAX + 1]> =
+    InitOnceStatic::with_value([ErtsAllocatorInfo::EMPTY; ERTS_ALC_A_MAX + 1]);
+static ERTS_ALLCTR_THR_SPEC: InitOnceStatic<[ThreadSpecificAllocators; ERTS_ALC_A_MAX + 1]> =
+    InitOnceStatic::with_value([ThreadSpecificAllocators::EMPTY; ERTS_ALC_A_MAX + 1]);
 
 // Port of erts/emulator/beam/erl_alloc.c:764-785,870-943 (`erts_alloc_init`, `set_au_allocator`),
 // OTP-29.1.1.
-pub(crate) fn set_allocator_info(alloc_no: usize, info: ErtsAllocatorInfo) {
-    let packed =
-        u32::from(info.enabled) | (u32::from(info.alloc_util) << 1) | ((info.thr_spec as u32) << 2);
-    ERTS_ALLCTRS_INFO[alloc_no].store(packed, Ordering::Release);
+pub(crate) fn init_allctr_info(info: [ErtsAllocatorInfo; ERTS_ALC_A_MAX + 1]) {
+    ERTS_ALLCTRS_INFO.init(info);
+}
+
+pub(crate) fn init_allctr_thr_spec(spec: [ThreadSpecificAllocators; ERTS_ALC_A_MAX + 1]) {
+    ERTS_ALLCTR_THR_SPEC.init(spec);
+}
+
+pub(crate) fn allctr_thr_spec(alloc_no: usize) -> &'static ThreadSpecificAllocators {
+    &ERTS_ALLCTR_THR_SPEC.get()[alloc_no]
 }
 
 // Port of erts/emulator/beam/erl_alloc.c:103 (`erts_allctrs_info`), OTP-29.1.1.
 #[inline]
 pub(crate) fn allocator_info_entry(alloc_no: usize) -> ErtsAllocatorInfo {
-    let packed = ERTS_ALLCTRS_INFO[alloc_no].load(Ordering::Acquire);
-    ErtsAllocatorInfo {
-        enabled: (packed & 1) != 0,
-        alloc_util: (packed & 2) != 0,
-        thr_spec: (packed >> 2) as usize,
-    }
+    ERTS_ALLCTRS_INFO.get()[alloc_no]
 }
 
 /// Whether `erts_alloc_init` has enabled `sys_alloc` (the fallback for disabled allocators).
 #[inline]
 pub(crate) fn sys_alloc_enabled() -> bool {
-    (ERTS_ALLCTRS_INFO[ERTS_ALC_A_SYSTEM].load(Ordering::Acquire) & 1) != 0
+    allocator_info_entry(ERTS_ALC_A_SYSTEM).enabled != 0
 }
 
 // Port of erts/emulator/beam/erl_alloc.c:100,1787-1790 (`lock_all_physical_memory`), OTP-29.1.1.
@@ -189,28 +203,42 @@ pub(crate) fn erts_sys_aligned_realloc(
 }
 
 // Port of erts/emulator/beam/erl_alloc.c:102 (erts_allctrs), OTP-29.1.1.
-// Each slot holds the permanent `extra` for one alloc_util family. Typed callers use
-// the corresponding Rust entry points directly.
-static ERTS_ALLCTRS: [AtomicPtr<ThreadSpecificAllocators>; crate::typed::ALLOCATOR_NAMES.len()] =
-    [const { AtomicPtr::new(std::ptr::null_mut()) }; crate::typed::ALLOCATOR_NAMES.len()];
+static ERTS_ALLCTRS: InitOnceStatic<[Option<ErtsAllocatorFunctions>; ERTS_ALC_A_MAX + 1]> =
+    InitOnceStatic::with_value([None; ERTS_ALC_A_MAX + 1]);
 
-// Port of erl_alloc.c (start_au_allocator), OTP-29.1.1.
-pub(crate) fn start_allocator_entry(index: usize, allocators: ThreadSpecificAllocators) {
-    ERTS_ALLCTRS[index].store(Box::into_raw(Box::new(allocators)), Ordering::Release);
+// Port of erl_alloc.c (erts_alloc_init), OTP-29.1.1.
+pub(crate) fn init_allctrs(entries: [Option<ErtsAllocatorFunctions>; ERTS_ALC_A_MAX + 1]) {
+    ERTS_ALLCTRS.init(entries);
 }
 
 // Port of erl_alloc.h (erts_alloc_fnf, erts_realloc, erts_free), OTP-29.1.1.
-#[inline]
+#[inline(always)]
+pub(crate) fn allocator_functions(
+    alloc_no: usize,
+) -> Result<&'static ErtsAllocatorFunctions, AllocError> {
+    ERTS_ALLCTRS.get()[alloc_no]
+        .as_ref()
+        .ok_or(AllocError::InvalidAllocation)
+}
+
+// Port of erl_alloc.c (erts_allctr_thr_spec), OTP-29.1.1.
 pub(crate) fn allocator_entry(
-    index: usize,
+    alloc_no: usize,
 ) -> Result<&'static ThreadSpecificAllocators, AllocError> {
-    let entry = ERTS_ALLCTRS[index].load(Ordering::Acquire);
-    if entry.is_null() {
-        return Err(AllocError::InvalidAllocation);
-    }
-    // SAFETY: startup publishes a fully initialized allocator and retains it for the node's
-    // lifetime. Instance access follows its own scheduler ownership and locking rules.
-    Ok(unsafe { &*entry })
+    let tspec = allctr_thr_spec(alloc_no);
+    tspec
+        .enabled()
+        .then_some(tspec)
+        .ok_or(AllocError::InvalidAllocation)
+}
+
+/// Read `tspec->allctr[ix]` beyond the erased allocator dispatch ABI.
+// Port of erts/emulator/beam/erl_alloc_util.c (get_pref_allctr), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn thr_spec_from_extra(extra: usize) -> &'static ThreadSpecificAllocators {
+    // SAFETY: the thread-specific/preferred dispatch entries alone interpret extra here.
+    // Their extra is the address of an initialized, permanent ERTS_ALLCTR_THR_SPEC entry.
+    unsafe { &*std::ptr::with_exposed_provenance::<ThreadSpecificAllocators>(extra) }
 }
 
 /// Set `ATAG_BLK_HDR_FLG` in the header of the block whose payload starts at `payload` and write
@@ -265,6 +293,8 @@ pub(crate) struct Allctr {
     sbc_threshold: AtomicUsize,
     /// `ERTS_ALC_IS_CPOOL_ENABLED(allctr)`, fixed at start.
     cpool_enabled: bool,
+    /// `allctr->cpool.sentinel`, fixed at start.
+    pub(crate) cpool: Option<&'static crate::alloc_util::CarrierPool>,
     /// `allctr->largest_mbc_size` (`MAX(lmbcs, smbcs)`), `allctr->smallest_mbc_size`
     /// (`smbcs`) and `allctr->mbc_growth_stages` (`MAX(1, mbcgs)`), fixed at start.
     pub(crate) largest_mbc_size: usize,
@@ -286,9 +316,9 @@ impl Allctr {
     pub(crate) fn new(
         ix: usize,
         thread_safe: bool,
-        sbc_threshold: usize,
         try_set_dyn_sbct: fn(&AtomicUsize, usize) -> bool,
         options: &crate::alloc_util::AllocUtilOptions,
+        cpool: Option<&'static crate::alloc_util::CarrierPool>,
         state: AllctrState,
     ) -> Self {
         Self {
@@ -298,8 +328,9 @@ impl Allctr {
             tail: DdTail::new(),
             cpool_stat: CpoolStat::default(),
             try_set_dyn_sbct,
-            sbc_threshold: AtomicUsize::new(sbc_threshold),
+            sbc_threshold: AtomicUsize::new(options.sbct),
             cpool_enabled: state.cpool_enabled(),
+            cpool,
             largest_mbc_size: options.lmbcs.max(options.smbcs),
             smallest_mbc_size: options.smbcs,
             mbc_growth_stages: options.mbcgs.max(1),
@@ -399,6 +430,56 @@ pub(crate) fn with_allctr_ts<R>(
 pub(crate) const ALLCTR_STATE_SIZE: usize =
     crate::typed::erts_alc_cache_line_align_size(size_of::<Allctr>());
 
+// Port of erts/emulator/beam/erl_alloc.c (ErtsAllocatorState_t, allocator state statics),
+// OTP-29.1.1.
+#[repr(align(64))]
+struct GlobalAllocatorState(UnsafeCell<std::mem::MaybeUninit<Allctr>>);
+
+// SAFETY: allocator startup initializes each state once. The initialized Allctr regulates
+// subsequent accesses with scheduler ownership or its mutex.
+unsafe impl Sync for GlobalAllocatorState {}
+
+static GLOBAL_ALLOCATOR_STATES: [GlobalAllocatorState; ERTS_ALC_A_MAX + 1] =
+    [const { GlobalAllocatorState(UnsafeCell::new(std::mem::MaybeUninit::uninit())) };
+        ERTS_ALC_A_MAX + 1];
+
+pub(crate) fn global_allocator_state(alloc_no: usize) -> usize {
+    GLOBAL_ALLOCATOR_STATES[alloc_no]
+        .0
+        .get()
+        .expose_provenance()
+}
+
+// Port of erts/emulator/beam/erl_alloc.c (start_au_allocator), OTP-29.1.1.
+pub(crate) fn allctr_thr_spec_storage(size: usize, name: &str) -> (usize, usize) {
+    let table_bytes = (size + 1) * size_of::<usize>();
+    let block = erts_sys_alloc(
+        table_bytes + size * ALLCTR_STATE_SIZE + crate::typed::ERTS_CACHE_LINE_SIZE - 1,
+    );
+    if block.is_null() {
+        eprintln!("Failed to allocate allocator states for {name}");
+        std::process::abort();
+    }
+    let table = block.expose_provenance();
+    (table, align_allocator_state(table + table_bytes))
+}
+
+pub(crate) fn write_allctr_index(table: usize, ix: usize, owner: usize) {
+    let table = std::ptr::with_exposed_provenance_mut::<usize>(table);
+    // SAFETY: the startup caller owns the table and ix is within its allocated length.
+    unsafe { table.add(ix).write(owner) };
+}
+
+pub(crate) fn allctr_indices(table: usize, size: usize) -> &'static [usize] {
+    if size == 0 {
+        return &[];
+    }
+    let table = std::ptr::with_exposed_provenance::<usize>(table);
+    // SAFETY: descriptor construction initialized size entries before publishing it. The
+    // pointer array is immutable and lives for the lifetime of the allocator states.
+    unsafe { std::slice::from_raw_parts(table, size) }
+}
+
 // `erts_alloc` payloads are word aligned; op 0xf03 places an `Allctr_t` in one.
 const _: () = assert!(align_of::<Allctr>() <= size_of::<usize>());
 
@@ -413,7 +494,11 @@ pub(crate) fn allctr_states_alloc(count: usize, name_prefix: &str) -> usize {
         eprintln!("Failed to allocate allocator states for {name_prefix}alloc");
         std::process::abort();
     }
-    let addr = states.expose_provenance();
+    align_allocator_state(states.expose_provenance())
+}
+
+fn align_allocator_state(addr: usize) -> usize {
+    use crate::typed::ERTS_CACHE_LINE_SIZE;
     if addr & (ERTS_CACHE_LINE_SIZE - 1) != 0 {
         (addr & !(ERTS_CACHE_LINE_SIZE - 1)) + ERTS_CACHE_LINE_SIZE
     } else {
@@ -890,7 +975,6 @@ impl WordView {
         }
         Some(BinaryView {
             ptr: (self.ptr as *const u64).wrapping_add(header_word) as usize,
-            words: self.len - header_word,
             _owner: PhantomData,
         })
     }
@@ -913,26 +997,6 @@ impl WordView {
         };
         word.store(value, order);
         true
-    }
-
-    /// Atomically adds to one aligned header word and returns its previous value.
-    pub(crate) fn atomic_fetch_add(
-        &self,
-        index: usize,
-        value: u64,
-        order: Ordering,
-    ) -> Option<u64> {
-        Some(self.atomic(index)?.fetch_add(value, order))
-    }
-
-    /// Atomically subtracts from one aligned header word and returns its previous value.
-    pub(crate) fn atomic_fetch_sub(
-        &self,
-        index: usize,
-        value: u64,
-        order: Ordering,
-    ) -> Option<u64> {
-        Some(self.atomic(index)?.fetch_sub(value, order))
     }
 
     /// Atomically sets bits in one aligned header word and returns its previous value.
@@ -1007,8 +1071,8 @@ const MAGIC_ATYPE_OFFSET: usize = 52;
 pub unsafe fn erts_bin_release(bp: std::ptr::NonNull<u64>) {
     // SAFETY: the caller's count keeps the header live; `refc` is word 2 of every Binary.
     let refc = unsafe { &*bp.as_ptr().add(2).cast::<AtomicU64>() };
-    // `erts_refc_dectest` is a full barrier, so the freeing release sees every earlier use.
-    if refc.fetch_sub(1, Ordering::AcqRel) == 1 {
+    // sys.h: erts_refc_dectest uses erts_atomic_dec_read_nob.
+    if refc.fetch_sub(1, Ordering::Relaxed) == 1 {
         // SAFETY: the count reached zero here, so this release is the one that frees.
         unsafe { erts_bin_free(bp) }
     }
@@ -1069,25 +1133,22 @@ pub unsafe fn erts_magic_binary_free(bp: std::ptr::NonNull<u64>) {
 }
 
 /// Borrowed view of an erts `Binary` allocation.
+// Port of erts/emulator/beam/erl_binary.h (Binary), OTP-29.1.1.
 #[derive(Clone, Copy)]
 pub struct BinaryView<'a> {
     ptr: usize,
-    words: usize,
-    _owner: PhantomData<&'a [u64]>,
+    _owner: PhantomData<&'a u64>,
 }
 
 impl<'a> BinaryView<'a> {
     /// Rebuild a view from a live `Binary` header address.
     ///
     /// # Safety
-    /// `header` must point at a live, word-aligned `BinaryBlock` header (the allocator payload
-    /// address of an ordinary or driver `Binary`) that remains valid for `'a`, and `words` must
-    /// cover the header and its payload. A magic binary is not an ordinary view: its header has
-    /// `BIN_FLAG_MAGIC` set and no payload bytes of its own.
-    pub unsafe fn from_header(header: *const u64, words: usize) -> Self {
+    /// `header` points to a live, aligned `Binary` for `'a`. For normal and driver binaries,
+    /// `orig_size` bounds the byte payload that follows the header.
+    pub unsafe fn from_header(header: *const u64) -> Self {
         Self {
             ptr: header as usize,
-            words,
             _owner: PhantomData,
         }
     }
@@ -1114,11 +1175,6 @@ impl<'a> BinaryView<'a> {
         self.header_ptr()
             .cast::<u8>()
             .wrapping_add(DRIVER_BINARY_OFFSET)
-    }
-
-    /// Number of words from the binary header through its payload allocation.
-    pub fn allocation_words(&self) -> usize {
-        self.words
     }
 
     /// Address of the first binary payload byte.
@@ -1184,14 +1240,7 @@ impl<'a> BinaryView<'a> {
 
     /// Mutably borrow the payload when this is its only erts reference.
     pub fn bytes_mut_unique(&self, len: usize) -> Option<&'a mut [u8]> {
-        if self.load(2, Ordering::Relaxed)? != 1
-            || len > self.capacity()?
-            || len
-                > self
-                    .words
-                    .checked_mul(WORD_BYTES)?
-                    .saturating_sub(4 * WORD_BYTES)
-        {
+        if self.load(2, Ordering::Relaxed)? != 1 || len > self.payload_capacity()? {
             return None;
         }
         // SAFETY: a refcount of one grants the caller exclusive access to this binary payload.
@@ -1234,20 +1283,23 @@ impl<'a> BinaryView<'a> {
 
     /// Shared view of initialized binary payload bytes.
     pub fn bytes(&self, len: usize) -> Option<&'a [u8]> {
-        if len
-            > self
-                .words
-                .checked_mul(WORD_BYTES)?
-                .saturating_sub(4 * WORD_BYTES)
-        {
+        if len > self.payload_capacity()? {
             return None;
         }
         // SAFETY: the constructor's contract keeps the header and `len` payload bytes live.
         Some(unsafe { std::slice::from_raw_parts(self.bytes_ptr(), len) })
     }
 
+    fn payload_capacity(&self) -> Option<usize> {
+        if self.has_flags(crate::typed::BIN_FLAG_MAGIC) {
+            Some(0)
+        } else {
+            self.capacity()
+        }
+    }
+
     fn atomic(&self, index: usize) -> Option<&AtomicU64> {
-        if index >= 4 || self.words < 4 {
+        if index >= 4 {
             return None;
         }
         let ptr = self.header_ptr().wrapping_add(index);
@@ -1256,46 +1308,32 @@ impl<'a> BinaryView<'a> {
     }
 }
 
-/// One retained reference to an erts `Binary`, owned by a BinRef chain.
-pub struct OwnedBinaryRef {
-    view: BinaryView<'static>,
-    bin_ref: usize,
-    may_reallocate: bool,
-}
+/// An owned `Binary *`. The Binary's embedded refcount keeps its allocation alive.
+// Port of erts/emulator/beam/erl_binary.h (Binary, erts_bin_release), OTP-29.1.1.
+#[repr(transparent)]
+pub struct OwnedBinaryRef(std::ptr::NonNull<u64>);
+
+const _: () = assert!(size_of::<Option<OwnedBinaryRef>>() == size_of::<*const u64>());
+
+// SAFETY: the retained count may be transferred between the same threads as the Binary.
+unsafe impl Send for OwnedBinaryRef {}
+// SAFETY: a shared handle keeps the Binary live and updates its refcount atomically.
+unsafe impl Sync for OwnedBinaryRef {}
 
 impl OwnedBinaryRef {
     pub(crate) fn from_owned_view(view: BinaryView<'_>) -> Self {
-        let may_reallocate = view
-            .flags()
-            .is_some_and(|flags| flags & BIN_FLAG_WRITABLE != 0);
-        Self {
-            view: BinaryView {
-                ptr: view.ptr,
-                words: view.words,
-                _owner: PhantomData,
-            },
-            bin_ref: 0,
-            may_reallocate,
-        }
+        // SAFETY: the view names a live Binary. The caller transfers its count to this handle.
+        unsafe { Self::from_raw_held(view.header_ptr()) }
     }
 
     /// Take over one count the caller already holds on the `Binary` at `header`: the
-    /// `erts_refc_inc` before `erts_wrap_refc_bitstring` was made by the caller. A magic
-    /// Binary has no payload of its own, so its view covers only the header words.
+    /// `erts_refc_inc` before `erts_wrap_refc_bitstring` was made by the caller.
     ///
     /// # Safety
     /// `header` is a live ordinary, driver or magic `Binary` with one count owned by the caller.
     pub unsafe fn from_raw_held(header: *const u64) -> Self {
-        // SAFETY: the caller supplies a live Binary header.
-        let flags = unsafe { *header };
-        let words = if flags & crate::typed::BIN_FLAG_MAGIC != 0 {
-            4
-        } else {
-            // SAFETY: an ordinary Binary stores `orig_size` in header word three.
-            4 + (unsafe { *header.add(3) } as usize).div_ceil(WORD_BYTES)
-        };
-        // SAFETY: the forwarded contract keeps the header and its payload live.
-        Self::from_owned_view(unsafe { BinaryView::from_header(header, words) })
+        // SAFETY: a live Binary with a count held by the caller has a non-null header.
+        Self(unsafe { std::ptr::NonNull::new_unchecked(header.cast_mut()) })
     }
 
     /// `erts_refc_inc(&bin->intern.refc, 2)`: one more count on the `Binary` a live BinRef
@@ -1325,122 +1363,73 @@ impl OwnedBinaryRef {
     }
 
     /// Retain one reference to a binary view and own its eventual release.
-    pub fn clone_from_view(view: BinaryView<'_>) -> Option<Self> {
-        let previous = view.fetch_add(2, 1, Ordering::Relaxed)?;
-        if previous == 0 || previous == u64::MAX {
-            view.fetch_sub(2, 1, Ordering::Relaxed);
-            return None;
-        }
-        let may_reallocate = view
-            .flags()
-            .is_some_and(|flags| flags & BIN_FLAG_WRITABLE != 0);
-        Some(Self {
-            view: BinaryView {
-                ptr: view.ptr,
-                words: view.words,
-                _owner: PhantomData,
-            },
-            bin_ref: 0,
-            may_reallocate,
-        })
+    pub fn retain(view: BinaryView<'_>) -> Self {
+        // SAFETY: a live Binary backs the view for the duration of the increment.
+        unsafe { Self::inc_from_header(view.header_ptr()) }
     }
 
     /// `len` payload bytes from `offset`, valid while this reference is held (the refcount
     /// keeps the Binary allocated). `None` when the range lies outside the allocation.
     // Port of erts/emulator/beam/erl_driver.h (ErlIOVec.iov of a refc binary in binv), OTP-29.1.1.
     pub fn payload(&self, offset: usize, len: usize) -> Option<&[u8]> {
-        let all = self.view.bytes(offset.checked_add(len)?)?;
+        let all = self.view().bytes(offset.checked_add(len)?)?;
         Some(&all[offset..])
     }
 
     /// Address of the first payload byte, to place a slice of the Binary inside it.
     pub fn payload_ptr(&self) -> *const u8 {
-        self.view.bytes_ptr()
+        self.view().bytes_ptr()
     }
 
     /// Whether the Binary is writable and so may be modified or reallocated.
     pub fn is_writable(&self) -> bool {
-        self.may_reallocate
-    }
-
-    /// Another retained reference to the same Binary (`erts_refc_inc`).
-    pub fn try_clone(&self) -> Option<Self> {
-        Self::clone_from_view(self.view)
-    }
-
-    /// Associate this reference with its BinRef so reallocations are followed at release.
-    pub fn attach_to_bin_ref(&mut self, bin_ref: *mut u64) {
-        self.bin_ref = bin_ref as usize;
-    }
-
-    /// Transfer this refcount to the linked erts BinRef, whose sweep releases it.
-    // Port of erts/emulator/beam/erl_bits.h:390 (`erts_bin_release`), OTP-29.1.1.
-    pub fn transfer_to_bin_ref(mut self, bin_ref: *mut u64) {
-        self.attach_to_bin_ref(bin_ref);
-        std::mem::forget(self);
+        self.view().has_flags(BIN_FLAG_WRITABLE)
     }
 
     /// The retained Binary's header and payload.
     pub fn view(&self) -> BinaryView<'_> {
-        self.view
+        BinaryView {
+            ptr: self.0.as_ptr() as usize,
+            _owner: PhantomData,
+        }
     }
 
-    /// Header address stored in the associated BinRef.
+    /// Header address of the retained Binary.
     pub fn header_ptr(&self) -> *const u64 {
-        self.view.header_ptr()
+        self.0.as_ptr()
     }
 
     /// Binary header flags.
     pub fn flags(&self) -> Option<u64> {
-        self.view.flags()
+        self.view().flags()
     }
 
     /// Binary's allocated payload capacity.
     pub fn capacity(&self) -> Option<usize> {
-        self.view.capacity()
+        self.view().capacity()
     }
 
     /// Current erts reference count for this Binary.
     pub fn ref_count(&self) -> Option<usize> {
-        self.view
+        self.view()
             .load(2, Ordering::Relaxed)
             .map(|count| count as usize)
+    }
+}
+
+impl Clone for OwnedBinaryRef {
+    // Port of erts/emulator/beam/erl_binary.h (`Binary.intern.refc`), OTP-29.1.1.
+    fn clone(&self) -> Self {
+        Self::retain(self.view())
     }
 }
 
 impl Drop for OwnedBinaryRef {
     fn drop(&mut self) {
         // Port of erts/emulator/beam/erl_binary.h:390 (erts_bin_release), OTP-29.1.1.
-        // Only writable Binaries can be reallocated, so immutable references release
-        // their stored Binary even when the source BinRef has already been forwarded.
-        let view = if self.may_reallocate {
-            self.current_view().unwrap_or(self.view)
-        } else {
-            self.view
-        };
-        crate::typed::BinaryBlock::release_view(view)
-            .expect("owned Binary reference has allocator metadata");
-    }
-}
-
-impl OwnedBinaryRef {
-    fn current_view(&self) -> Option<BinaryView<'static>> {
-        if self.bin_ref == 0 {
-            return None;
-        }
-        let bin_ref = WordView::new(self.bin_ref as *mut u64, 3);
-        let header = bin_ref.read_word(1)? as usize;
-        let prefix = BinaryView {
-            ptr: header,
-            words: 4,
-            _owner: PhantomData,
-        };
-        let words = 4usize.checked_add(prefix.capacity()?.div_ceil(WORD_BYTES))?;
-        Some(BinaryView {
-            ptr: header,
-            words,
-            _owner: PhantomData,
-        })
+        // SAFETY: this handle owns one count. Reallocations of an exclusive BinRef change
+        // its own pointer after this handle has given up ownership via `into_raw`.
+        unsafe { erts_bin_release(self.0) }
     }
 }
 

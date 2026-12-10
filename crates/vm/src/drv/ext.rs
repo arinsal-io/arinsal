@@ -11,7 +11,6 @@ use crate::drv::{
     ErlIOVec, ExitReason, Port, SFLG_BINARY_IO, SFLG_CLOSING, SFLG_LINEBUF_IO, StartError,
     SysIOVec, layout, threads,
 };
-use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_drv::erl_io_queue::{ErtsIOQueue, ErtsIOVec};
 use std::pin::Pin;
 
@@ -76,7 +75,7 @@ const BUSY_MSGQ_READ_ONLY: usize = 0;
 impl Port {
     /// `prt->port_data_lock`, null when the driver made none.
     fn port_data_lock(&self) -> *mut threads::PortDataLock {
-        self.pdl.load(Ordering::Acquire) as *mut threads::PortDataLock
+        self.f_pdl().load(Ordering::Acquire) as *mut threads::PortDataLock
     }
 
     /// `drvport2ioq`: run `f` on the port's I/O queue (`prt->ioq`), allocated and
@@ -84,11 +83,7 @@ impl Port {
     /// holds the port data lock when the port has one, else `prt->lock`.
     // Port of erts/emulator/beam/io.c (drvport2ioq, initq), OTP-29.1.1.
     pub(crate) fn with_ioq<R>(&self, f: impl FnOnce(Pin<&mut ErtsIOQueue>) -> R) -> R {
-        self.queue.with_lc(self.ioq_locked(), |queue| {
-            f(queue
-                .get_or_insert_with(|| ErtsIOQueue::boxed(ErtsAlcType::IOQ, true))
-                .as_mut())
-        })
+        self.locked_ioq(self.ioq_locked(), f)
     }
 
     /// `driver_enqv` / `driver_pushqv`: `ev` after `skip` bytes at the tail or at the head.
@@ -152,9 +147,7 @@ impl Port {
 
     /// `erts_ioq_size(drvport2ioq(port))` without allocating the queue (`driver_sizeq`).
     pub(crate) fn ioq_size(&self) -> usize {
-        self.queue.with_lc(self.ioq_locked(), |queue| {
-            queue.as_ref().map_or(0, |queue| queue.size())
-        })
+        self.locked_ioq(self.ioq_locked(), |queue| queue.size())
     }
 
     /// The lock checker's view of `drvport2ioq`'s assertion.
@@ -221,7 +214,7 @@ impl Port {
         self.with_drv_monitor_pdl(|| {
             let pdl = self.port_data_lock();
             if pdl.is_null() {
-                self.monitors().with(self, f)
+                self.monitors().with(*self, f)
             } else {
                 self.monitors().with_lc(threads::pdl_is_locked(pdl), f)
             }
@@ -232,7 +225,7 @@ impl Port {
     pub(crate) fn driver_pdl_create(&self) -> Option<*mut threads::PortDataLock> {
         let pdl = threads::pdl_new(self.arc());
         match self
-            .pdl
+            .f_pdl()
             .compare_exchange(0, pdl as usize, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => Some(pdl),
@@ -250,12 +243,12 @@ impl Port {
 
     /// `prt->os_pid` as set by `erl_drv_set_os_pid`, `-1` when unset.
     pub fn os_pid(&self) -> i64 {
-        self.os_pid.load(Ordering::Acquire)
+        self.f_os_pid().load(Ordering::Acquire)
     }
 
     /// Port of io.c:5319 (get_port_flags).
     pub(crate) fn port_flags(&self) -> c_int {
-        let state = self.state.load(Ordering::Acquire);
+        let state = self.f_state().load(Ordering::Acquire);
         let mut flags = 0;
         if state & SFLG_BINARY_IO != 0 {
             flags |= layout::PORT_FLAG_BINARY as c_int;
@@ -274,7 +267,7 @@ impl Port {
         parts: &[crate::drv::VecPart<'_>],
         size: usize,
     ) -> c_int {
-        let state = self.state.load(Ordering::Acquire);
+        let state = self.f_state().load(Ordering::Acquire);
         if state & SFLG_CLOSING != 0 {
             return 0;
         }
@@ -293,7 +286,7 @@ impl Port {
         bin: *mut crate::drv::ErlDrvBinary,
         bytes: &[u8],
     ) -> c_int {
-        let state = self.state.load(Ordering::Acquire);
+        let state = self.f_state().load(Ordering::Acquire);
         if state & SFLG_CLOSING != 0 {
             return 0;
         }
@@ -304,8 +297,7 @@ impl Port {
             let dep = self
                 .dist_entry()
                 .expect("a distribution port has ERTS_PRTSD_DIST_ENTRY");
-            binary::inc_refc(bin);
-            let binp = binary::take_binary(bin);
+            let binp = binary::view(bin);
             crate::dist::ingest_port_data(&dep, self.dist_conn_id(), Some(binp), bytes);
             return 0;
         }
@@ -331,7 +323,7 @@ impl Port {
         offs: usize,
         len: usize,
     ) -> c_int {
-        let state = self.state.load(Ordering::Acquire);
+        let state = self.f_state().load(Ordering::Acquire);
         if state & SFLG_CLOSING != 0 {
             return 0;
         }
@@ -343,8 +335,7 @@ impl Port {
             let dep = self
                 .dist_entry()
                 .expect("a distribution port has ERTS_PRTSD_DIST_ENTRY");
-            let binp = bin.share().expect("a live Binary");
-            crate::dist::ingest_port_data(&dep, self.dist_conn_id(), Some(binp), bytes);
+            crate::dist::ingest_port_data(&dep, self.dist_conn_id(), Some(bin.view()), bytes);
             return 0;
         }
         // deliver_bin_message: one element, `binv[0]` the binary.
@@ -383,7 +374,7 @@ impl Port {
     /// `process_exit` callback, `1` when the process does not exist (or is not
     /// a pid), else `0` with the monitor in `monitor`.
     pub(crate) fn monitor_process(&self, process: usize, monitor: &mut ErlDrvMonitor) -> c_int {
-        if self.driver.callbacks.process_exit.is_none() {
+        if self.f_driver().callbacks.process_exit.is_none() {
             return -1;
         }
         // erts_proc_sig_send_monitor fails for anything but an existing process.
@@ -424,7 +415,7 @@ impl Port {
     // Port of erts/emulator/beam/io.c:7143 (erts_fire_port_monitor), OTP-29.1.1.
     pub(crate) fn process_exit(&self, monitor: u64) {
         let callback = self
-            .driver
+            .f_driver()
             .callbacks
             .process_exit
             .expect("a monitoring driver has process_exit");
@@ -438,12 +429,8 @@ impl Port {
     pub(crate) fn busy_msgq_limits(&self, low: Option<&mut usize>, high: Option<&mut usize>) {
         // erl_port_task.c:790: `erts_port_task_sched_lock` orders writers; readers load the
         // two words.
-        let mut sched_lock = self.sched.queues();
-        let mut local = MsgqLimits {
-            low: self.msgq_low.load(Ordering::Acquire),
-            high: self.msgq_high.load(Ordering::Acquire),
-            enabled: !self.bpq_off.load(Ordering::Acquire),
-        };
+        let mut sched_lock = self.sched_queues();
+        let mut local = self.msgq_limits();
         let limits = &mut local;
         let mut new_low = low.as_deref().copied().unwrap_or(BUSY_MSGQ_READ_ONLY);
         let mut new_high = high.as_deref().copied().unwrap_or(BUSY_MSGQ_READ_ONLY);
@@ -480,12 +467,14 @@ impl Port {
         let (cur_low, cur_high) = (limits.low, limits.high);
         let mut resume = crate::drv::port_task::SuspendedProcs::default();
         if disabled {
-            // erts frees `prt->bpq`; nothing is kept for a port without a busy queue.
-            self.bpq_off.store(true, Ordering::Release);
+            // erl_port_task.c (erl_drv_busy_msgq_limits): `pp->sched.taskq.bpq = NULL`.
+            self.f_sched_bpq()
+                .store(std::ptr::null_mut(), Ordering::Release);
             resume = self.bpq_disabled_locked(&mut sched_lock);
         } else if written {
-            self.msgq_low.store(local.low, Ordering::Release);
-            self.msgq_high.store(local.high, Ordering::Release);
+            let bpq = self.bpq().expect("written limits need a busy port queue");
+            bpq.low.store(local.low, Ordering::Release);
+            bpq.high.store(local.high, Ordering::Release);
             self.bpq_limits_written_locked(cur_low, cur_high);
         }
         drop(sched_lock);
@@ -544,32 +533,30 @@ impl Port {
         if ack != InitAck::Opened {
             self.failure(ExitReason::Normal, false);
         }
-        self.drv_data
+        self.f_drv_data()
             .store(start_result as usize, Ordering::Release);
     }
 
     /// Port of io.c:781 (driver_create_port) after the VM made the port.
     pub(crate) fn create_port(&self, owner: u64, name: &str, drv_data: usize) -> Option<PortRef> {
-        crate::port::io::create_port(self, owner, name, |port| port.adopt(drv_data))
+        crate::port::io::driver_create_port(self, owner, name, drv_data)
     }
 
     /// Install `drv_data` of a port made by `driver_create_port` (no `start` callback runs
     /// for it).
     pub fn adopt(&self, drv_data: usize) {
-        self.drv_data.store(drv_data, Ordering::Release);
+        self.f_drv_data().store(drv_data, Ordering::Release);
     }
 
     /// Release the port's I/O queue, line buffer and driver data lock.
     // Port of erts/emulator/beam/io.c:504-516 (stopq) and io.c:3762-3766 (terminate_port),
     // OTP-29.1.1.
     pub fn cleanup_io(&self) {
-        let pdl = self.pdl.swap(0, Ordering::AcqRel) as *mut threads::PortDataLock;
+        let pdl = self.f_pdl().swap(0, Ordering::AcqRel) as *mut threads::PortDataLock;
         if !pdl.is_null() {
             threads::pdl_lock(pdl);
         }
-        self.queue.with_lc(true, |queue| {
-            queue.as_mut().map(|queue| queue.as_mut().clear())
-        });
+        self.locked_ioq(true, |queue| queue.clear());
         if !pdl.is_null() {
             threads::pdl_unlock(pdl);
             threads::pdl_dec(pdl);

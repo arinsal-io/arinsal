@@ -10,7 +10,7 @@ pub(super) fn retain_literal_bin_ref(node: usize) {
     // still holds its Binary reference and the copy has the same owner pointer.
     let (_, _, _, owner) = unsafe { crate::bits::clone_binary_owner(Term(node as u64 | 2)) };
     debug_assert!(!owner.is_writable());
-    owner.transfer_to_bin_ref(node as *mut u64);
+    let _ = owner.into_raw();
 }
 
 /// One root descriptor: the address and number of words that the collector rewrites.

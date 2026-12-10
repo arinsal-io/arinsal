@@ -560,11 +560,22 @@ fn child_port_round_trip_and_exit_events_match_otp() {
     };
     let source = r#"
 -module(port_diff).
--export([packet/0, line/0, default_stdio/0, status/0, stream_list/0, eof/0, bang_close/0, linked_exit/0, badsig/0, packet_overflow/0, invalid_args/0, nouse_stdio/0, line_chunks/0, large_env/0, block_normal/0]).
+-export([packet/0, packet_split/0, line/0, default_stdio/0, status/0, stream_list/0, eof/0, bang_close/0, linked_exit/0, badsig/0, packet_overflow/0, invalid_args/0, nouse_stdio/0, line_chunks/0, large_env/0, block_normal/0]).
 packet() ->
     P = open_port({spawn_executable, "/bin/cat"}, [binary, {packet, 2}, exit_status]),
     true = port_command(P, <<"hi">>),
     receive {P, {data, <<"hi">>}} -> port_close(P), ok after 5000 -> timeout end.
+packet_split() ->
+    P = open_port({spawn_executable, "/bin/cat"}, [binary, {packet, 4}]),
+    Data = binary:copy(<<"port">>, 32768),
+    true = port_command(P, Data),
+    true = port_command(P, <<"next">>),
+    try
+        receive {P, {data, Data}} -> ok after 5000 -> exit(split_packet_timeout) end,
+        receive {P, {data, <<"next">>}} -> ok after 5000 -> exit(next_packet_timeout) end
+    after
+        port_close(P)
+    end.
 line() ->
     P = open_port({spawn, "printf hello"}, [binary, {line, 5}, eof]),
     receive {P, {data, {noeol, <<"hello">>}}} -> receive {P, eof} -> port_close(P), ok after 5000 -> timeout end;
@@ -661,6 +672,7 @@ block_normal() ->
     crate::common::load_fixture(&mut vm, &beam).unwrap();
     for function in [
         "packet",
+        "packet_split",
         "line",
         "default_stdio",
         "status",

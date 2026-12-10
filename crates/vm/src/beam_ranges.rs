@@ -241,6 +241,7 @@ mod tests {
         erts_code_ix_init();
         crate::erl_fun::erts_init_fun_table();
         crate::export::init_export_table();
+        arinsal_term::erts_record_init_table();
         crate::module::init_module_table();
         crate::beam_catches::beam_catches_init();
         erts_init_ranges();
@@ -293,6 +294,7 @@ mod tests {
         erts_code_ix_init();
         crate::erl_fun::erts_init_fun_table();
         crate::export::init_export_table();
+        arinsal_term::erts_record_init_table();
         crate::module::init_module_table();
         crate::beam_catches::beam_catches_init();
         erts_init_ranges();

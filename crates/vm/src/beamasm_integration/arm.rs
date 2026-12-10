@@ -6,14 +6,11 @@ use super::*;
 use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
 use arinsal_beamasm::module::{ArgVal, BeamCodeHeader};
 use arinsal_term::{Term, global_atoms};
-use std::sync::OnceLock;
+use arinsal_thr_progress::InitOnceStatic;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(test)]
 mod tests;
-
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp (bga), OTP-29.1.1.
-static BGA: OnceLock<BeamGlobalAssembler> = OnceLock::new();
 
 /// The arm `beamasm_init`: the shared fragments and the `erts_beamasm` stub module, whose code pointers
 /// are published as erts' `beam_*` globals.
@@ -27,20 +24,8 @@ pub(crate) fn beamasm_init() {
         || (ERTS_JIT_PERF_SUPPORT.load(Ordering::Relaxed) & BEAMASM_PERF_ENABLED) != 0;
     arinsal_a64::exec::pick_allocator(single_map)
         .unwrap_or_else(|error| panic!("beamasm_init: {error}"));
-    // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
-    let fragments = BGA.get_or_init(|| {
-        let ga = BeamGlobalAssembler::new(arinsal_beamasm::beam_asm_global::ProcessOffsets {
-            state: crate::PROCESS_STATE_OFFSET as u32,
-            sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
-            message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
-            def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
-        })
-        .expect("beamasm_init: the arm fragments");
-        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:85
-        // (beamasm_metadata_insert("global", ...)), OTP-29.1.1.
-        crate::native_bridge::beamasm_metadata_insert_global(&ga.metadata_ranges());
-        ga
-    });
+    init_global_assembler();
+    let fragments = global_assembler();
     let stubs = erts_beamasm_module(fragments);
     crate::beam_jit_main::publish(&crate::beam_jit_main::BeamCodePtrs {
         run_process: stubs.run_process,
@@ -163,14 +148,40 @@ fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
 /// `bga->get_process_main()`: the generated loop called by the normal scheduler thread.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:413-418 (process_main), OTP-29.1.1.
 pub(crate) fn process_main_ptr() -> usize {
-    bga()
-        .expect("beamasm_init emits process_main")
-        .get_process_main()
+    global_assembler().get_process_main()
 }
 
 /// `bga`: the global fragments a NIF stub assembler calls (`beamasm_emit_call_nif`).
-pub(crate) fn bga() -> Option<&'static BeamGlobalAssembler> {
-    BGA.get()
+pub(crate) fn bga() -> &'static BeamGlobalAssembler {
+    global_assembler()
+}
+
+/// The one `BeamGlobalAssembler`: every global fragment (yield, raise, receive, arithmetic,
+/// dispatch, map).
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:49 (`static BeamGlobalAssembler *bga`),
+// OTP-29.1.1.
+static GLOBAL: InitOnceStatic<BeamGlobalAssembler> = InitOnceStatic::new();
+
+fn global_assembler() -> &'static BeamGlobalAssembler {
+    GLOBAL.get()
+}
+
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-290 (beamasm_init: `bga = new
+// BeamGlobalAssembler`), OTP-29.1.1.
+fn init_global_assembler() {
+    // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
+    let ga = BeamGlobalAssembler::new(arinsal_beamasm::beam_asm_global::ProcessOffsets {
+        state: crate::PROCESS_STATE_OFFSET as u32,
+        sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
+        message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
+        def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+    })
+    .unwrap_or_else(|error| panic!("beamasm_init: {error:?}"));
+    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:85
+    // (beamasm_metadata_insert("global", ...)), OTP-29.1.1.
+    let ranges = ga.metadata_ranges();
+    crate::native_bridge::beamasm_metadata_insert_global(&ranges);
+    GLOBAL.init(ga);
 }
 
 static MODULES: AtomicU64 = AtomicU64::new(0);
@@ -203,16 +214,14 @@ impl crate::module::ModuleInstance {
     /// breakpoint is enabled.
     // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
     pub(crate) fn erts_is_line_breakpoint_code(&self, address: usize) -> Option<bool> {
-        let expected_target = bga()?.line_breakpoint();
+        let expected_target = global_assembler().line_breakpoint();
         crate::beamasm_integration::raw::line_breakpoint_state(address, expected_target)
     }
 
     /// Reads and patches each code site, as `line_breakpoint_finisher` does per location.
     // Port of erts/emulator/beam/erl_debugger.c (line_breakpoint_finisher), OTP-29.1.1.
     pub(crate) fn set_line_breakpoint(&self, line: u32, enabled: bool) {
-        let Some(expected_target) = bga().map(|fragments| fragments.line_breakpoint()) else {
-            return;
-        };
+        let expected_target = global_assembler().line_breakpoint();
         let mut index = 0;
         while let Some(address) =
             crate::beam_ranges::erts_find_next_code_for_line(self.code_hdr(), line, &mut index)
@@ -482,7 +491,7 @@ pub(crate) fn compile(
     input: &[u8],
     line_breakpoints: bool,
 ) -> Result<(), arinsal_beamjit::CompileError> {
-    let ga = bga().expect("beamasm_init built the global assembler");
+    let ga = global_assembler();
     let module_name = global_atoms()
         .text(state.beam.module_atom())
         .unwrap_or_default();

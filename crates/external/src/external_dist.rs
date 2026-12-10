@@ -11,6 +11,7 @@ use crate::external_dec_term::{DecFlags, WordPtr, dec_term};
 use crate::raw::{
     erts_kill_dist_connection, erts_send_error_to_logger_nogl, erts_send_warning_to_logger_nogl,
 };
+use arinsal_alloc::raw::BinaryView;
 use arinsal_term::dist_ext::{
     DistExtCopy, ERTS_DIST_EXT_ATOM_TRANS_TAB, ERTS_DIST_EXT_DFLAG_HDR,
     ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES, ErtsAtomTranslationTable, ErtsDistExternal,
@@ -18,8 +19,7 @@ use arinsal_term::dist_ext::{
 };
 use arinsal_term::raw::term_from_bits;
 use arinsal_term::{
-    Atom, ConnState, DistEntryHead, ERTS_ATOM_CACHE_SIZE, HeapAlloc, HeapReservation,
-    OwnedBinaryRef, RefcBinary, Term,
+    Atom, ConnState, DistEntryHead, ERTS_ATOM_CACHE_SIZE, HeapAlloc, HeapReservation, Term,
 };
 use std::mem::MaybeUninit;
 
@@ -57,7 +57,7 @@ pub enum ErtsPrepDistExt<'a> {
 pub fn erts_prepare_dist_ext<'a>(
     ede_data: &'a mut ErtsDistExternalData<'a>,
     ext: &'a [u8],
-    binp: Option<OwnedBinaryRef>,
+    binp: Option<BinaryView<'a>>,
     dep: &'a DistEntryHead,
     conn_id: u32,
 ) -> ErtsPrepDistExt<'a> {
@@ -317,24 +317,8 @@ pub fn erts_decode_dist_ext_size(
     kill_connection: bool,
     payload: bool,
 ) -> isize {
-    if edep.data().frag_id > 1 && payload {
-        let frags = usize::try_from(edep.data().frag_id).expect("frag_id slots of the copy");
-        let data = &edep.data_array()[..frags];
-        let sz = data.iter().map(|data| data.ext().len()).sum();
-        let mut bin = RefcBinary::new_uninit(sz);
-        let buf = bin.bytes_mut_unique().expect("a new Binary is unique");
-        let mut at = 0;
-        for data in data {
-            let ext = data.ext();
-            buf[at..at + ext.len()].copy_from_slice(ext);
-            at += ext.len();
-        }
-        let data = edep.data_array_mut();
-        for data in &mut data[..frags] {
-            data.release();
-        }
-        data[0].frag_id = 1;
-        data[0].set_binary(bin.into_reference());
+    if payload {
+        edep.join_fragments();
     }
     let mut sc = B2tSizeState::default();
     let size = edep.term_bytes().and_then(|(_, bytes)| {
@@ -393,8 +377,7 @@ fn decode_term<H: HeapAlloc + ?Sized>(
         safe: false,
         internal_nc: false,
         attab: (edep.flags() & ERTS_DIST_EXT_ATOM_TRANS_TAB != 0).then_some(edep.attab.atoms()),
-        // `ep` of the term bytes is `extp + magic` in `binp`.
-        binp: edep.data().binp().map(|(binp, extp)| (binp, extp + magic)),
+        binp: edep.data().binary(),
     };
     let mut obj: u64 = 0;
     let ep = dec_term(fac, validated, 0, WordPtr::from_word(&mut obj), &mut flags)

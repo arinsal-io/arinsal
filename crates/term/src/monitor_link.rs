@@ -381,12 +381,19 @@ pub struct MonLnkTree<H: NodeHandle> {
 // SAFETY: the tree owns its nodes as the handles it took in did; it is as `Send` as they are.
 unsafe impl<H: NodeHandle + Send> Send for MonLnkTree<H> {}
 
-impl<H: NodeHandle> Default for MonLnkTree<H> {
-    fn default() -> Self {
+impl<H: NodeHandle> MonLnkTree<H> {
+    /// An empty tree, as a static element's `ERTS_P_LINKS` / `ERTS_P_MONITORS` is NULL.
+    pub const fn new() -> Self {
         Self {
             root: None,
             _handles: PhantomData,
         }
+    }
+}
+
+impl<H: NodeHandle> Default for MonLnkTree<H> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1027,10 +1034,7 @@ unsafe impl<I: MonitorDataPart + Send + Sync, O: MonitorDataPart + Send, S: Send
 
 impl<I: MonitorDataPart, O: MonitorDataPart, S> Default for MonitorList<I, O, S> {
     fn default() -> Self {
-        Self {
-            first: None,
-            _handles: PhantomData,
-        }
+        Self::new()
     }
 }
 

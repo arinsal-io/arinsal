@@ -3,10 +3,10 @@
 //! Port of erts/emulator/beam/erl_bif_unique.c (`init_magic_ref_tables`, `magic_ref_table`),
 //! OTP-29.1.1: the raw memory of the magic reference tables.
 
+use arinsal_thr_progress::InitOnceStatic;
 use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 
 use crate::ethread::{ErtsRwMtx, EthrRwMutexReadGuard, EthrRwMutexWriteGuard};
 use crate::hash::{Hash, HashBucket};
@@ -82,11 +82,12 @@ impl ErtsMagicRefTable {
 
 /// `magic_ref_table`: table 0 for numbers made outside a normal scheduler, then one per
 /// scheduler, so its length is `erts_no_schedulers + 1`.
-static MAGIC_REF_TABLE: OnceLock<&'static [ErtsMagicRefTable]> = OnceLock::new();
+static MAGIC_REF_TABLE: InitOnceStatic<&'static [ErtsMagicRefTable]> =
+    InitOnceStatic::with_value(&[]);
 
-/// The tables `init_magic_ref_tables` made; `None` before it ran.
-pub(super) fn tables() -> Option<&'static [ErtsMagicRefTable]> {
-    MAGIC_REF_TABLE.get().copied()
+/// The tables `init_magic_ref_tables` made; empty before it ran.
+pub(super) fn tables() -> &'static [ErtsMagicRefTable] {
+    MAGIC_REF_TABLE.get()
 }
 
 /// `init_magic_ref_tables`: `magic_ref_table = erts_alloc_permanent_cache_aligned(
@@ -116,10 +117,7 @@ pub(super) fn init_tables(erts_no_schedulers: usize) {
     }
     // SAFETY: all `count` tables are initialized and never move or free.
     let tables = unsafe { std::slice::from_raw_parts(tables, count) };
-    assert!(
-        MAGIC_REF_TABLE.set(tables).is_ok(),
-        "init_magic_ref_tables runs once"
-    );
+    MAGIC_REF_TABLE.init(tables);
 }
 
 /// `mreft_alloc`'s block: `erts_alloc(type, sizeof(E))` holding `entry`, which nobody else sees

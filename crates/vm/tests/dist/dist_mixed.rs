@@ -443,6 +443,38 @@ fn dist_alias_message_queued_at_exit_is_dropped_like_otp() {
 }
 
 #[test]
+fn dist_ctrl_put_data_borrows_aligned_subbinary_like_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        N = dist_binary_controller@localhost,
+        Flags = element(2, erts_internal:get_dflags()) bor 1,
+        Parent = self(),
+        Payload = binary:copy(<<42>>, 512),
+        <<131,Control/binary>> = term_to_binary({2,'',Parent}),
+        <<131,Body/binary>> = term_to_binary(Payload),
+        Packet = <<131,68,0,Control/binary,Body/binary>>,
+        Size = byte_size(Packet),
+        Controller = spawn(fun() ->
+            _ = erts_internal:new_connection(N),
+            D = erlang:setnode(N, self(), {Flags, 1}),
+            ok = erlang:dist_ctrl_input_handler(D, self()),
+            <<_:64,Aligned:Size/binary,_:64>> = <<0:64,Packet/binary,0:64>>,
+            <<_:1,Unaligned:Size/binary,_:7>> = <<0:1,Packet/binary,0:7>>,
+            ok = erlang:dist_ctrl_put_data(D, Aligned),
+            ok = erlang:dist_ctrl_put_data(D, Unaligned),
+            receive stop -> ok end
+        end),
+        Sizes = [receive B when B =:= Payload -> binary:referenced_byte_size(B)
+                 after 10000 -> exit(no_binary) end || _ <- [1,2]],
+        Controller ! stop,
+        io:format("DIST_CTRL_BINARIES ~w~n", [Sizes])
+    "#;
+    let marker = "DIST_CTRL_BINARIES";
+    let expected = local_eval(false, true, expression, marker);
+    assert_eq!(local_eval(true, true, expression, marker), expected);
+}
+
+#[test]
 fn dist_fragment_sequences_interleave_and_cleanup_matches_otp() {
     let _serial = serial_test();
     let expression = r#"

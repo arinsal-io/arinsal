@@ -158,7 +158,7 @@ pub(super) fn ets_binary<H: HeapAlloc + ?Sized>(
     fac: &mut HeapReservation<'_, H>,
     sub_bits: Option<&[u8]>,
     bin_ref: &[u8],
-) -> Result<Term, TermError> {
+) -> Term {
     // SAFETY: the trusted ETS reader is the only source of internal binary records.
     unsafe { arinsal_term::raw::decode_ets_binary(fac, sub_bits, bin_ref) }
 }

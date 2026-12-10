@@ -5,8 +5,8 @@
 // `erts_get_scheduler_data`) and erl_process.c:6276-6316 (`erts_init_scheduling`), OTP-29.1.1.
 
 use crate::ErtsSchedulerData;
+use arinsal_thr_progress::InitOnceStatic;
 use std::cell::Cell;
-use std::sync::OnceLock;
 
 // Port of erts/emulator/beam/erl_process.c (`erts_tsd_key_t erts_sched_data_key`): the
 // `ErtsSchedulerData *` of the calling scheduler thread, NULL on any other thread.
@@ -33,11 +33,12 @@ unsafe impl Sync for ErtsSchedulerData {}
 unsafe impl Send for ErtsSchedulerData {}
 
 // Port of erts/emulator/beam/erl_process.h:757-759, OTP-29.1.1.
-static ERTS_ALIGNED_SCHEDULER_DATA: OnceLock<&'static [ErtsSchedulerData]> = OnceLock::new();
-static ERTS_ALIGNED_DIRTY_CPU_SCHEDULER_DATA: OnceLock<&'static [ErtsSchedulerData]> =
-    OnceLock::new();
-static ERTS_ALIGNED_DIRTY_IO_SCHEDULER_DATA: OnceLock<&'static [ErtsSchedulerData]> =
-    OnceLock::new();
+static ERTS_ALIGNED_SCHEDULER_DATA: InitOnceStatic<&'static [ErtsSchedulerData]> =
+    InitOnceStatic::new();
+static ERTS_ALIGNED_DIRTY_CPU_SCHEDULER_DATA: InitOnceStatic<&'static [ErtsSchedulerData]> =
+    InitOnceStatic::new();
+static ERTS_ALIGNED_DIRTY_IO_SCHEDULER_DATA: InitOnceStatic<&'static [ErtsSchedulerData]> =
+    InitOnceStatic::new();
 
 /// Publish `erts_aligned_scheduler_data`, `erts_aligned_dirty_cpu_scheduler_data`, and
 /// `erts_aligned_dirty_io_scheduler_data` permanently in `erts_init_scheduling`, linking
@@ -55,10 +56,7 @@ pub(crate) fn erts_init_scheduler_data(
         esdp.initialize_random_state();
         esdp.runq().set_scheduler(esdp);
     }
-    assert!(
-        ERTS_ALIGNED_SCHEDULER_DATA.set(normal).is_ok(),
-        "normal scheduler data is initialized once per OS process"
-    );
+    ERTS_ALIGNED_SCHEDULER_DATA.init(normal);
 
     let dcpu_len = dirty_cpu.len();
     let mut dirty_all = dirty_cpu;
@@ -80,38 +78,26 @@ pub(crate) fn erts_init_scheduler_data(
             esdp.runq().set_scheduler(esdp);
         }
     }
-    assert!(
-        ERTS_ALIGNED_DIRTY_CPU_SCHEDULER_DATA.set(dcpu).is_ok(),
-        "dirty CPU scheduler data is initialized once per OS process"
-    );
-    assert!(
-        ERTS_ALIGNED_DIRTY_IO_SCHEDULER_DATA.set(dio).is_ok(),
-        "dirty I/O scheduler data is initialized once per OS process"
-    );
+    ERTS_ALIGNED_DIRTY_CPU_SCHEDULER_DATA.init(dcpu);
+    ERTS_ALIGNED_DIRTY_IO_SCHEDULER_DATA.init(dio);
 }
 
 /// `erts_aligned_scheduler_data[0..erts_no_schedulers]`.
 #[inline(always)]
 pub(crate) fn erts_normal_schedulers() -> &'static [ErtsSchedulerData] {
-    ERTS_ALIGNED_SCHEDULER_DATA
-        .get()
-        .expect("normal scheduler data is initialized")
+    ERTS_ALIGNED_SCHEDULER_DATA.get()
 }
 
 /// `erts_aligned_dirty_cpu_scheduler_data[0..erts_no_dirty_cpu_schedulers]`.
 #[inline(always)]
 pub(crate) fn erts_dirty_cpu_schedulers() -> &'static [ErtsSchedulerData] {
-    ERTS_ALIGNED_DIRTY_CPU_SCHEDULER_DATA
-        .get()
-        .expect("dirty CPU scheduler data is initialized")
+    ERTS_ALIGNED_DIRTY_CPU_SCHEDULER_DATA.get()
 }
 
 /// `erts_aligned_dirty_io_scheduler_data[0..erts_no_dirty_io_schedulers]`.
 #[inline(always)]
 pub(crate) fn erts_dirty_io_schedulers() -> &'static [ErtsSchedulerData] {
-    ERTS_ALIGNED_DIRTY_IO_SCHEDULER_DATA
-        .get()
-        .expect("dirty I/O scheduler data is initialized")
+    ERTS_ALIGNED_DIRTY_IO_SCHEDULER_DATA.get()
 }
 
 /// `ERTS_SCHEDULER_IX(ix)`.

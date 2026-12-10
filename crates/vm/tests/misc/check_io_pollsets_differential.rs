@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use similar_asserts::assert_eq;
+
 // `+IOt` / `+IOp` build `erts_no_pollsets` pollsets served by `erts_no_poll_threads` poll
 // threads (erl_check_io.c erts_init_check_io): `system_info(check_io)` lists every pollset with
 // its poll thread count, msacc lists every poll thread, and descriptors hashed to each pollset
@@ -34,6 +36,36 @@ fn check_io_info_matches_erl() {
             flags,
             "{erlang:system_info(check_io), erlang:system_info(kernel_poll)}",
         );
+    }
+}
+
+#[test]
+fn sys_misc_tracks_unix_driver_data_and_pollsets() {
+    let expr = r#"begin
+        SysMisc = fun() ->
+            {sys_misc, Size} = lists:keyfind(sys_misc, 1, erlang:system_info(allocated_areas)),
+            Size
+        end,
+        Close = fun(P) ->
+            Ref = erlang:monitor(port, P),
+            true = erlang:port_close(P),
+            receive {'DOWN', Ref, port, P, _} -> ok after 5000 -> exit(close_timeout) end
+        end,
+        Before = SysMisc(),
+        Spawn = open_port({spawn_executable, "/bin/cat"}, [in, out, binary]),
+        SpawnOpen = SysMisc(),
+        Close(Spawn),
+        SpawnClosed = SysMisc(),
+        Fd = open_port({fd, 0, 1}, [out, binary]),
+        FdOpen = SysMisc(),
+        Close(Fd),
+        {Before, SpawnOpen, SpawnClosed, FdOpen, SysMisc()}
+    end"#;
+    for flags in [
+        &["+IOs", "true"][..],
+        &["+IOt", "2", "+IOp", "2", "+IOs", "false"][..],
+    ] {
+        compare(flags, expr);
     }
 }
 

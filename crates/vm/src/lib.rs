@@ -100,6 +100,7 @@ mod signals;
 mod spawn_drv;
 mod suspend;
 mod sys_signals;
+mod sys_unix;
 mod trace;
 mod trace_bp;
 mod utils;

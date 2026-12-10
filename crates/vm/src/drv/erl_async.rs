@@ -215,7 +215,7 @@ fn call_async_ready(a: &ErtsAsync) {
         a.port,
         crate::drv::SFLGS_INVALID_DRIVER_LOOKUP,
         |p| {
-            if crate::drv::io::async_ready(p, a.async_data)
+            if crate::drv::io::async_ready(&p, a.async_data)
                 && let Some(async_free) = a.async_free
             {
                 let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
@@ -371,7 +371,7 @@ pub fn erts_async_ready_clean(varq: *mut c_void) -> AsyncReadyClean {
 /// `driver_async_port_key`: `internal_port_data` of the port id spreads ports over the async
 /// queues.
 // Port of erts/emulator/beam/erl_async.c:518 (driver_async_port_key), OTP-29.1.1.
-pub(crate) fn driver_async_port_key(prt: &Port) -> c_uint {
+pub(crate) fn driver_async_port_key(prt: Port) -> c_uint {
     prt.number() as c_uint
 }
 
@@ -380,7 +380,7 @@ pub(crate) fn driver_async_port_key(prt: &Port) -> c_uint {
 /// index). Returns the job id; with no async threads the job runs here and the result is 0.
 // Port of erts/emulator/beam/erl_async.c:541 (driver_async), OTP-29.1.1.
 pub(crate) fn driver_async(
-    prt: &Port,
+    prt: Port,
     key: Option<&mut c_uint>,
     async_invoke: DrvFn1,
     async_data: *mut c_void,
@@ -437,7 +437,7 @@ pub(crate) fn driver_async(
         }
     };
     if max_threads > 0 {
-        let pdl = prt.pdl.load(Ordering::Acquire) as *mut PortDataLock;
+        let pdl = prt.f_pdl().load(Ordering::Acquire) as *mut PortDataLock;
         if !pdl.is_null() {
             threads::pdl_inc(pdl);
             a.pdl = pdl;
@@ -450,7 +450,7 @@ pub(crate) fn driver_async(
         let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
         call1(async_invoke, async_data);
     }
-    if crate::drv::io::async_ready(prt, async_data)
+    if crate::drv::io::async_ready(&prt, async_data)
         && let Some(async_free) = async_free
     {
         let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);

@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 
+use arinsal_thr_progress::InitOnceStatic;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Arc, OnceLock};
 
 pub(super) fn install_on_halt_callback(lib: &Arc<ModuleNif>) {
     // SAFETY: successful publication keeps the Arc allocation and its dynamic library
@@ -126,13 +127,14 @@ struct NifCallTab(UnsafeCell<HashMap<usize, usize>>);
 // SAFETY: every access to the table holds ERTS_NIF_CALL_TAB_LOCK.
 unsafe impl Sync for NifCallTab {}
 
-static ERTS_NIF_CALL_TAB: OnceLock<NifCallTab> = OnceLock::new();
+static ERTS_NIF_CALL_TAB: InitOnceStatic<NifCallTab> = InitOnceStatic::new();
 
 /// Initializes the call table and its long-lived lock.
 // Port of erts/emulator/beam/erl_nif.c (nif_call_table_init), OTP-29.1.1.
 pub(super) fn nif_call_table_init() {
     let table = NifCallTab(UnsafeCell::new(HashMap::with_capacity(100)));
-    assert!(ERTS_NIF_CALL_TAB.set(table).is_ok());
+    arinsal_nif::erts_nif_call_tab_lock_init();
+    ERTS_NIF_CALL_TAB.init(table);
 }
 
 fn erts_nif_call_tab_lock() -> Pin<&'static ErtsRwMtx> {
@@ -140,11 +142,7 @@ fn erts_nif_call_tab_lock() -> Pin<&'static ErtsRwMtx> {
 }
 
 fn erts_nif_call_tab() -> *mut HashMap<usize, usize> {
-    ERTS_NIF_CALL_TAB
-        .get()
-        .expect("erl_nif_init has run")
-        .0
-        .get()
+    ERTS_NIF_CALL_TAB.get().0.get()
 }
 
 /// `erts_nif_call_tab` under the read lock of `erts_nif_call_tab_lock`.

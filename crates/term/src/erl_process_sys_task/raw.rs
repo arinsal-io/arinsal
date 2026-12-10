@@ -10,9 +10,9 @@ use super::{ErtsProcSysTaskQs, ErtsProcSysTaskType};
 use crate::{ErlOffHeap, Term, copy_struct, raw::BlockHeap, size_object};
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_thr_progress::InitOnceStatic;
 use std::mem::MaybeUninit;
 use std::ptr::{NonNull, null_mut};
-use std::sync::OnceLock;
 
 /// `ERTS_MAX_PROC_SYS_TASK_ARGS`.
 pub const ERTS_MAX_PROC_SYS_TASK_ARGS: usize = 2;
@@ -395,7 +395,7 @@ impl Drop for DirtySysTasks {
 /// `proc_sys_task_queues_pre_alloc`: the scheduler-preferred pool of queue sets.
 // Port of erts/emulator/beam/erl_process.c (ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(proc_sys_task_queues,
 // ErtsProcSysTaskQs, 50, ERTS_ALC_T_PROC_SYS_TSK_QS)), OTP-29.1.1.
-static PROC_SYS_TASK_QUEUES_PRE: OnceLock<SspaPool> = OnceLock::new();
+static PROC_SYS_TASK_QUEUES_PRE: InitOnceStatic<SspaPool> = InitOnceStatic::new();
 
 /// `ERTS_PRE_ALLOC_SIZE(50)`.
 // Port of erts/emulator/beam/erl_alloc.h (ERTS_PRE_ALLOC_SIZE), OTP-29.1.1.
@@ -411,10 +411,7 @@ pub fn init_proc_sys_task_queues_alloc(schedulers: usize) {
         schedulers,
     )
     .expect("erts_init_scheduling runs after erts_thr_progress_init");
-    assert!(
-        PROC_SYS_TASK_QUEUES_PRE.set(pool).is_ok(),
-        "erts_init_scheduling runs once"
-    );
+    PROC_SYS_TASK_QUEUES_PRE.init(pool);
 }
 
 /// An `ErtsProcSysTaskQs *` from `proc_sys_task_queues_alloc`: `p->sys_task_qs` or the
@@ -448,10 +445,9 @@ impl SysTaskQsRef {
     // OTP-29.1.1.
     pub fn alloc(prio: usize, st: SysTask) -> Self {
         let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
-        let pre = PROC_SYS_TASK_QUEUES_PRE
-            .get()
-            .filter(|_| scheduler && ix != 0)
-            .and_then(|pool| pool.alloc(ix - 1));
+        let pre = (scheduler && ix != 0)
+            .then(|| PROC_SYS_TASK_QUEUES_PRE.get().alloc(ix - 1))
+            .flatten();
         let bytes = size_of::<ErtsProcSysTaskQs>();
         let block = pre
             .unwrap_or_else(|| {
@@ -492,10 +488,7 @@ impl Drop for SysTaskQsRef {
         let block = self.0.cast::<u8>();
         let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
         let cix = if scheduler { ix as isize - 1 } else { -1 };
-        if !PROC_SYS_TASK_QUEUES_PRE
-            .get()
-            .is_some_and(|pool| pool.free(cix, block))
-        {
+        if !PROC_SYS_TASK_QUEUES_PRE.get().free(cix, block) {
             erts_free(ErtsAlcType::PROC_SYS_TSK_QS, block);
         }
     }

@@ -169,7 +169,7 @@ impl Process {
                         crate::drv::SFLGS_INVALID_LOOKUP,
                         |prt| {
                             let tmon = mon.take().expect("one port lookup");
-                            crate::port::io::erts_fire_port_monitor(prt, tmon);
+                            crate::port::io::erts_fire_port_monitor(&prt, tmon);
                         },
                     );
                     p.process().erts_proc_lock_main();

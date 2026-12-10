@@ -14,11 +14,9 @@ use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{copy_words, load, store};
 use crate::{
     ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, FUN, HEAP_BITS, HeapAlloc, MAP, MagicBin, Node,
-    ProcessHeap, RECORD, RefcBinary, SUB_BITS, StackWord, Term, WritableBinary, erts_frame_layout,
-    s_reserved,
+    ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout, s_reserved,
 };
 use arinsal_alloc::typed::ErtsAlcType;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -183,9 +181,6 @@ impl HeapAlloc for FragmentAlloc<'_> {
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
         Some(self.0.gc_fragment(words))
     }
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        HeapAlloc::retain_binary(self.0, binary);
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -194,16 +189,6 @@ impl HeapAlloc for FragmentAlloc<'_> {
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
         HeapAlloc::link_bin_ref(self.0, bin_ref, writable, overhead_words, owner)
-    }
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        HeapAlloc::retain_writable_binary(self.0, binary)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        HeapAlloc::retain_writable_binary_with_apparent_size(self.0, binary, apparent_size_bits)
     }
     fn update_writable_binary_overhead(
         &mut self,
@@ -336,11 +321,9 @@ pub(crate) fn release_off_heap_node(node: usize) {
 fn release_binary_ref(bin_ref: usize) {
     let ptr = bin_ref as *const u64;
     let header = crate::heap::load(ptr.wrapping_add(1)) as *const u64;
-    let capacity = crate::heap::load(header.wrapping_add(3)) as usize;
     // SAFETY: callers own the live heap or fragment containing this BinRef; its val field
     // names the refcounted Binary kept by that BinRef.
-    let view =
-        unsafe { arinsal_alloc::raw::BinaryView::from_header(header, 4 + capacity.div_ceil(8)) };
+    let view = unsafe { arinsal_alloc::raw::BinaryView::from_header(header) };
     arinsal_alloc::typed::BinaryBlock::release_view(view)
         .expect("live BinRef has allocator metadata");
 }
@@ -803,9 +786,7 @@ fn shrink_writable_binary(br: usize, leave_unused: usize) {
     if new_size + 8 < orig_size {
         // SAFETY: the collected process holds the only reference to its writable Binary,
         // whose header names `orig_size` payload bytes.
-        let view = unsafe {
-            arinsal_alloc::raw::BinaryView::from_header(binary, 4 + orig_size.div_ceil(8))
-        };
+        let view = unsafe { arinsal_alloc::raw::BinaryView::from_header(binary) };
         let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view)
             .expect("live writable Binary has allocator metadata");
         allocation.realloc(new_size);

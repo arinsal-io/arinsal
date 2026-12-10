@@ -211,7 +211,7 @@ pub(super) fn part_term(heap: &mut (impl HeapAlloc + ?Sized), part: &VecPart<'_>
     if bytes.len() > ERL_ONHEAP_BINARY_LIMIT
         && let Some(view) = part.binary()
     {
-        let owner = OwnedBinaryRef::clone_from_view(view).expect("live driver binary");
+        let owner = OwnedBinaryRef::retain(view);
         return TermBuilder::new(heap).wrap_refc_bitstring(
             owner,
             bytes.as_ptr(),

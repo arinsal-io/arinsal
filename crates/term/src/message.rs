@@ -10,7 +10,6 @@
 use std::alloc::Layout;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::sync::Arc;
 
 mod raw;
 
@@ -21,7 +20,6 @@ pub use raw::{
     clear_altact_seq_token, from_message_buffer, init_inline_message_fragment, into_message_buffer,
 };
 
-use crate::bits::{RefcBinary, WritableBinary};
 use crate::heap::{ErlOffHeap, HeapAlloc, link_magic_thing, link_node_thing, store};
 pub use crate::raw::heap_frag::ErlHeapFragment as HeapFragment;
 use crate::raw::heap_frag::{HeapFrag, MbufList};
@@ -518,9 +516,6 @@ impl HeapAlloc for MessageHeapBlock {
     fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
         self.fragment.fragment_mut().hrelease(endp, ptr);
     }
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        self.fragment.fragment_mut().retain_binary(binary);
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -534,18 +529,6 @@ impl HeapAlloc for MessageHeapBlock {
     }
     fn add_bin_vheap(&mut self, words: u64) {
         self.fragment.fragment_mut().add_bin_vheap(words);
-    }
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        self.fragment.fragment_mut().retain_writable_binary(binary);
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<WritableBinary>,
-        bits: usize,
-    ) {
-        self.fragment
-            .fragment_mut()
-            .retain_writable_binary_with_apparent_size(binary, bits);
     }
     fn supports_writable_binary(&self) -> bool {
         true
@@ -634,20 +617,7 @@ impl HeapAlloc for InlineHeapAlloc<'_> {
         self.used = end;
         Some(pointer)
     }
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        drop(binary);
-    }
     fn add_bin_vheap(&mut self, _words: u64) {}
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        self.add_bin_vheap((binary.capacity() / 8) as u64);
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        _binary: Arc<WritableBinary>,
-        bits: usize,
-    ) {
-        self.add_bin_vheap((bits.div_ceil(8) / 8) as u64);
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -659,7 +629,7 @@ impl HeapAlloc for InlineHeapAlloc<'_> {
         store(bin_ref.wrapping_add(2), self.owners.0.0.first as u64);
         self.owners.0.0.first = bin_ref as usize;
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         self.owners.0.0.overhead = self.owners.0.0.overhead.saturating_add(overhead_words);
     }
@@ -2391,8 +2361,6 @@ impl HeapAlloc for FragmentMut<'_> {
         crate::heap::hrelease_bump(base, &mut self.fragment().used_size, endp, ptr);
     }
 
-    fn retain_binary(&mut self, _binary: Arc<RefcBinary>) {}
-
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -2405,7 +2373,7 @@ impl HeapAlloc for FragmentMut<'_> {
         crate::heap::store(bin_ref.wrapping_add(2), *head as u64);
         *head = bin_ref as usize;
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         owners.overhead = owners.overhead.saturating_add(overhead_words);
     }

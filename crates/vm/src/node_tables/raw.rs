@@ -8,13 +8,13 @@ use arinsal_alloc::ethread::{
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::node_table::{DeOwned, Exclusive};
 use arinsal_term::{MagicBin, MagicDestructor, MagicPayload, Term, ZeroCountMagicBin};
+use arinsal_thr_progress::InitOnceStatic;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 /// Build the debug view of the global `monitor_nodes` subscription list.
@@ -250,7 +250,7 @@ struct DistTable(UnsafeCell<DistTables>);
 unsafe impl Sync for DistTable {}
 
 static ERTS_DIST_TABLE_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
-static ERTS_DIST_TABLE: OnceLock<DistTable> = OnceLock::new();
+static ERTS_DIST_TABLE: InitOnceStatic<DistTable> = InitOnceStatic::new();
 
 /// Initializes `erts_dist_table` and its frequent-read lock.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
@@ -265,11 +265,7 @@ pub(super) fn init_dist_table() {
         heads: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
         counts: [0; 4],
     };
-    assert!(
-        ERTS_DIST_TABLE
-            .set(DistTable(UnsafeCell::new(table)))
-            .is_ok()
-    );
+    ERTS_DIST_TABLE.init(DistTable(UnsafeCell::new(table)));
 }
 
 fn erts_dist_table_rwmtx() -> Pin<&'static ErtsRwMtx> {
@@ -277,11 +273,7 @@ fn erts_dist_table_rwmtx() -> Pin<&'static ErtsRwMtx> {
 }
 
 fn erts_dist_table() -> *mut DistTables {
-    ERTS_DIST_TABLE
-        .get()
-        .expect("erts_init_node_tables has run")
-        .0
-        .get()
+    ERTS_DIST_TABLE.get().0.get()
 }
 
 /// `erts_dist_table_info(to, to_arg)`: `hash_info` of `erts_dist_table`, under the read lock
@@ -420,17 +412,13 @@ struct NodesMonitors(UnsafeCell<crate::proc_create::TargetMonitorList>);
 unsafe impl Sync for NodesMonitors {}
 
 static NODES_MONITORS_MTX: ErtsMtx = ErtsMtx::new();
-static NODES_MONITORS: OnceLock<NodesMonitors> = OnceLock::new();
+static NODES_MONITORS: InitOnceStatic<NodesMonitors> = InitOnceStatic::new();
 
 /// Initializes the empty `nodes_monitors` list.
 // Port of erts/emulator/beam/dist.c (init_nodes_monitors), OTP-29.1.1.
 pub(super) fn init_nodes_monitors() {
     let list = crate::proc_create::TargetMonitorList::default();
-    assert!(
-        NODES_MONITORS
-            .set(NodesMonitors(UnsafeCell::new(list)))
-            .is_ok()
-    );
+    NODES_MONITORS.init(NodesMonitors(UnsafeCell::new(list)));
 }
 
 /// `nodes_monitors` under `nodes_monitors_mtx`.
@@ -445,7 +433,7 @@ pub(super) fn lock_nodes_monitors() -> NodesMonitorsLocked {
 }
 
 fn nodes_monitors() -> *mut crate::proc_create::TargetMonitorList {
-    NODES_MONITORS.get().expect("init_dist has run").0.get()
+    NODES_MONITORS.get().0.get()
 }
 
 impl Deref for NodesMonitorsLocked {

@@ -349,7 +349,7 @@ pub(crate) fn async_ready(p: &crate::drv::Port, data: *mut std::ffi::c_void) -> 
     use arinsal_erts_process::MsaccState;
     use arinsal_erts_process::msacc::erts_msacc_push_and_set_state;
     let mut need_free = true;
-    if let Some(ready_async) = p.driver.callbacks.ready_async {
+    if let Some(ready_async) = p.f_driver().callbacks.ready_async {
         let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
         crate::drv::task::call2(ready_async, p.data(), data);
         need_free = false;

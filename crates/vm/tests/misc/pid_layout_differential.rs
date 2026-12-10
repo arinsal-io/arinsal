@@ -270,3 +270,9 @@ fn pid_layout_matches_erl_rounded_process_limit() {
     // +P 5000 rounds the table up to 8192 entries.
     check(&["+P", "5000"], "pid_layout_p5000");
 }
+
+#[test]
+fn pid_layout_matches_erl_legacy_process_table() {
+    // `+P legacy` selects the legacy id search, whose reserved slots hold `erts_invalid_process`.
+    check(&["+P", "legacy"], "pid_layout_legacy");
+}

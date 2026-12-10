@@ -6,6 +6,7 @@ use std::process::Command;
 
 use arinsal_difftest::{CallOptions, CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
+use similar_asserts::assert_eq;
 
 fn otp_include() -> PathBuf {
     let root = std::env::var_os("ARINSAL_OTP_ROOT")
@@ -64,6 +65,87 @@ fn compile_beam(erl: &RefErl, dir: &Path, module: &str, source: &str) {
         .unwrap_or_else(|error| panic!("compile {module}: {error}"));
     std::fs::write(dir.join(format!("{module}.beam")), &bytes).unwrap();
     erl.load(module, &bytes).unwrap();
+}
+
+#[test]
+fn binary_alloc_byte_sizes_match_erts() {
+    let flags = ["+S", "1:1", "+MBsbct", "4", "+MBrsbcmt", "0"];
+    let erl = RefErl::start_with_erl_args(&flags).expect("start OTP reference node");
+    let dir = work_dir("binary-alloc-byte-sizes");
+    let module = "binary_alloc_byte_sizes";
+    compile_so(
+        &dir,
+        module,
+        r#"
+        #include <erl_nif.h>
+        #include <string.h>
+
+        static ERL_NIF_TERM driver_binary(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+            unsigned initial, size;
+            ErlNifBinary bin;
+            if (!enif_get_uint(env, argv[0], &initial) || !enif_get_uint(env, argv[1], &size) ||
+                initial == 0 || initial > size || !enif_alloc_binary(initial, &bin)) {
+                return enif_make_badarg(env);
+            }
+            memset(bin.data, 1, initial);
+            if (initial != size && !enif_realloc_binary(&bin, size)) {
+                enif_release_binary(&bin);
+                return enif_make_badarg(env);
+            }
+            memset(bin.data + initial, 1, size - initial);
+            return enif_make_binary(env, &bin);
+        }
+
+        static ErlNifFunc funcs[] = {{"driver_binary", 2, driver_binary, 0}};
+        ERL_NIF_INIT(binary_alloc_byte_sizes, funcs, NULL, NULL, NULL, NULL)
+        "#,
+    );
+    let source = r#"
+        -module(binary_alloc_byte_sizes).
+        -export([run/0]).
+
+        run() ->
+            ok = erlang:load_nif("LIBRARY", 0),
+            {CopyBelow, B} = sample(fun() -> binary:copy(<<1>>, 4063) end),
+            {CopyAt, C} = sample(fun() -> binary:copy(<<1>>, 4064) end),
+            {DrvBelow, D} = sample(fun() -> driver_binary(4056, 4056) end),
+            {DrvAt, E} = sample(fun() -> driver_binary(4057, 4057) end),
+            {DrvGrowBelow, F} = sample(fun() -> driver_binary(64, 4056) end),
+            {DrvGrowAt, G} = sample(fun() -> driver_binary(64, 4057) end),
+            W = append(<<>>, B),
+            BeforePin = carriers(),
+            1 = first(W),
+            AfterPin = carriers(),
+            {CopyBelow, CopyAt, DrvBelow, DrvAt, DrvGrowBelow, DrvGrowAt,
+             delta(BeforePin, AfterPin),
+             [{byte_size(Bin), binary:first(Bin), binary:last(Bin)} || Bin <- [B,C,D,E,F,G,W]]}.
+
+        driver_binary(_, _) -> erlang:nif_error(nif_not_loaded).
+        append(Acc, Data) -> <<Acc/binary, Data/binary>>.
+        first(<<First, _/binary>>) -> First.
+
+        sample(Make) ->
+            Before = carriers(),
+            Bin = Make(),
+            {delta(Before, carriers()), Bin}.
+
+        delta({M0, S0}, {M1, S1}) -> {M1 - M0, S1 - S0}.
+
+        carriers() ->
+            {instance, 1, Info} = lists:keyfind(1, 2, erlang:system_info({allocator, binary_alloc})),
+            {mbcs, MBC} = lists:keyfind(mbcs, 1, Info),
+            {blocks, Blocks} = lists:keyfind(blocks, 1, MBC),
+            {binary_alloc, Stats} = lists:keyfind(binary_alloc, 1, Blocks),
+            {count, M, _, _} = lists:keyfind(count, 1, Stats),
+            {sbcs, SBC} = lists:keyfind(sbcs, 1, Info),
+            {carriers, S, _, _} = lists:keyfind(carriers, 1, SBC),
+            {M, S}.
+    "#
+    .replace("LIBRARY", &dir.join(module).display().to_string());
+    compile_beam(&erl, &dir, module, &source);
+    let expected = reference(&erl, module);
+    let actual = crate::common::peer_eval_dir(&flags, &dir, &format!("{module}:run()"));
+    assert_eq!(actual, expected);
 }
 
 /// Hang detector for the `timeout`-wrapped CLI children, not a speed limit. The arm gate runs

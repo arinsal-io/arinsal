@@ -2055,24 +2055,22 @@ pub(crate) extern "C" fn ets_give_away_3(c_p: *mut ProcessHeader, reg: *mut u64,
     let [tid, to_pid, gift] = bif_args::<3>(reg);
     crate::erts_proc_sched_data_addr(esdp, |esdp| {
         // The lock of the process must be taken before the lock of the table.
-        let to_proc_locked = match crate::Pid::from_term(to_pid) {
-            Some(to) => crate::erts_pid2proc(
-                esdp,
-                p.proc_ptr(),
-                ERTS_PROC_LOCK_MAIN,
-                to,
-                ERTS_PROC_LOCK_MAIN,
-                0,
-                |to_proc| {
-                    ets_give_away_3_locked(c_p, reg, p, esdp, [tid, to_pid, gift], Some(to_proc))
-                },
-            )
-            .ok(),
-            None => None,
-        };
-        // If the table identifier has a problem, it is reported even if the pid is bad.
-        to_proc_locked
-            .unwrap_or_else(|| ets_give_away_3_locked(c_p, reg, p, esdp, [tid, to_pid, gift], None))
+        let current = p.proc_ptr();
+        let to_proc = crate::Pid::from_term(to_pid).and_then(|to| {
+            crate::erts_pid2proc(Some(current), ERTS_PROC_LOCK_MAIN, to, ERTS_PROC_LOCK_MAIN)
+        });
+        let result = ets_give_away_3_locked(
+            c_p,
+            reg,
+            p,
+            esdp,
+            [tid, to_pid, gift],
+            to_proc.as_deref().map(|proc| &**proc),
+        );
+        if let Some(to_proc) = to_proc.filter(|&to_proc| to_proc != current) {
+            to_proc.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+        }
+        result
     })
     .expect("ets:give_away runs on a normal scheduler")
 }

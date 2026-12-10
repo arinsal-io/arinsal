@@ -66,14 +66,15 @@ pub(crate) fn spawn_mfa_unscheduled(
         .spawn_unscheduled_init(
             // alloc_process: the fields are written into the allocated struct, with the
             // initial heap at its final size.
-            |slot| {
+            |block| {
                 crate::proc_create::raw::initialize_spawned(
-                    slot,
+                    block,
                     3,
                     heap_words,
                     min_heap,
                     min_bin_vheap as u64,
-                )
+                    so.off_heap_msgq,
+                );
             },
             |_, child| {
                 child.heap_mut().set_fullsweep_after(fullsweep_after);
@@ -81,9 +82,6 @@ pub(crate) fn spawn_mfa_unscheduled(
                 child
                     .heap_mut()
                     .set_flag(arinsal_term::pflags::F_ASYNC_DIST, so.async_dist);
-                if so.off_heap_msgq {
-                    child.init_off_heap_msgq();
-                }
                 child.heap_mut().abi.group_leader = if group_leader_words == 0 {
                     group_leader
                 } else {
@@ -117,17 +115,14 @@ pub(crate) fn spawn_mfa_unscheduled(
                     arinsal_term::atoms::DIST_SPAWN_INIT,
                     copied_args,
                     1,
-                )?;
+                );
                 child.set_initial_mfa(m, f, mfa_arity);
-                Ok::<(), VmError>(())
             },
             priority,
             bound,
+            so.off_heap_msgq,
         )
-        .map_err(|error| match error {
-            crate::SpawnInitError::Init(_error) => CreateError::Init,
-            crate::SpawnInitError::Table(_) => CreateError::SystemLimit,
-        })?;
+        .map_err(|_| CreateError::SystemLimit)?;
     let pid = spawned.pid();
     // Port of erts/emulator/beam/erl_process.c:13025-13058 (erl_create_process, distributed spawn):
     // queue the undecoded argument list followed by `dist_spawn_init` and fetch them into the
@@ -211,18 +206,20 @@ impl Vm {
             min_heap,
         );
         let flags = crate::erl_process::ERTS_DEFAULT_SPO_FLAGS.load(Ordering::Relaxed);
+        let off_heap_msgq = off_heap_msgq || flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0;
         // erl_system_process_otp: `so.scheduler = 0`; erl_create_process enqueues on the
         // creating (boot) scheduler's run queue, before the other schedulers exist.
         let pid = crate::erl_process::try_erts_scheduler()?
             .spawn_priority_on_init(
-                |slot| {
+                |block| {
                     crate::proc_create::raw::initialize_spawned(
-                        slot,
+                        block,
                         3,
                         heap_words,
                         min_heap,
                         crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as u64,
-                    )
+                        off_heap_msgq,
+                    );
                 },
                 |_, process| {
                     // erl_create_process: `parent_id = parent->common.id` and
@@ -243,9 +240,6 @@ impl Vm {
                         arinsal_term::pflags::F_ASYNC_DIST,
                         flags & crate::erl_process::SPO_ASYNC_DIST != 0,
                     );
-                    if off_heap_msgq || flags & crate::erl_process::SPO_OFF_HEAP_MSGQ != 0 {
-                        process.init_off_heap_msgq();
-                    }
                     let mut copied = Vec::with_capacity(arity);
                     for &arg in args {
                         let mut heap = arinsal_term::ProcessHeapHandle(process.heap_mut());
@@ -254,19 +248,15 @@ impl Vm {
                     let args =
                         arinsal_term::TermBuilder::new(process.heap_mut()).list_from_slice(&copied);
                     // erl_create_process starts every MFA at beam_run_process.
-                    process.start_at_run_process(module_atom, function_atom, args, arity)
+                    process.start_at_run_process(module_atom, function_atom, args, arity);
                 },
                 priority,
                 0,
                 // erl_system_process_otp: `so.flags |= SPO_SYSTEM_PROC`.
                 crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC,
+                off_heap_msgq,
             )
-            .map_err(|error| match error {
-                crate::SpawnInitError::Init(error) => error,
-                crate::SpawnInitError::Table(error) => {
-                    VmError::Unsupported(format!("system process {module}: {error}"))
-                }
-            })?;
+            .map_err(|error| VmError::Unsupported(format!("system process {module}: {error}")))?;
         Ok(pid)
     }
 

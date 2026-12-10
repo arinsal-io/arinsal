@@ -149,7 +149,7 @@ impl ProcSigData {
         }
     }
 
-    fn reply_atom(&self, port: Option<&Port>, atom: Atom) {
+    fn reply_atom(&self, port: Option<Port>, atom: Atom) {
         if self.flags & SIG_REPLY != 0 && self.caller != INVALID_CALLER {
             let (scheduler, from) = port_reply_source(port);
             port_sched_op_reply(
@@ -171,7 +171,7 @@ pub(crate) fn reference_term(p: &mut crate::CP<'_>, reference: [u32; 3]) -> Term
 }
 
 // Port of erts/emulator/beam/io.c (port_sched_op_reply), OTP-29.1.1.
-fn port_reply_source(port: Option<&Port>) -> (&'static Scheduler, Term) {
+fn port_reply_source(port: Option<Port>) -> (&'static Scheduler, Term) {
     if let Some(port) = port {
         (port.scheduler(), port.id())
     } else {
@@ -241,8 +241,8 @@ fn caller_data(pid: Pid) -> u64 {
 /// Port of erts/emulator/beam/io.c:1468 (call_driver_output): the bang form checks the
 /// connected process first.
 fn call_driver_output(
-    handle: &Port,
-    drv: &Port,
+    handle: Port,
+    drv: Port,
     bang: bool,
     caller: Option<Pid>,
     from: Pid,
@@ -253,7 +253,7 @@ fn call_driver_output(
         return;
     }
     // io.c:1507: trace_port_receive under prt->lock, before the driver callback.
-    if crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
+    if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
         let tracer = if bang { from } else { caller.unwrap_or(from) };
         trace_command_received(tracer, handle, bytes);
     }
@@ -264,8 +264,8 @@ fn call_driver_output(
 /// Port of erts/emulator/beam/io.c:1354 (call_driver_outputv): the bang form checks the
 /// connected process first.
 fn call_driver_outputv(
-    handle: &Port,
-    drv: &Port,
+    handle: Port,
+    drv: Port,
     bang: bool,
     caller: Option<Pid>,
     from: Pid,
@@ -276,7 +276,7 @@ fn call_driver_outputv(
         return;
     }
     // io.c:1379: trace_port_receive under prt->lock, before the driver callback.
-    if crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
+    if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
         let tracer = if bang { from } else { caller.unwrap_or(from) };
         trace_commandv_received(tracer, handle, ev);
     }
@@ -286,7 +286,7 @@ fn call_driver_outputv(
 
 /// Queue a NIF port command as a port task, including when the port is currently idle.
 // Port of erts/emulator/beam/io.c:1578-1690 (erts_port_output_async), OTP-29.1.1.
-pub(crate) fn output_async(from: Pid, drv: &Port, data: Term) -> Option<()> {
+pub(crate) fn output_async(from: Pid, drv: Port, data: Term) -> Option<()> {
     if drv.driver().has_outputv() {
         drv.schedule_outputv_term(
             data,
@@ -317,7 +317,7 @@ pub(crate) fn output_async(from: Pid, drv: &Port, data: Term) -> Option<()> {
 }
 
 // Port of erts/emulator/beam/io.c:1530 (port_sig_output), OTP-29.1.1.
-fn port_sig_output(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_output(port: Option<Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Output { from, buf, .. } = &data.payload else {
         unreachable!("output signal payload")
     };
@@ -339,7 +339,7 @@ fn port_sig_output(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigDat
 }
 
 // Port of erts/emulator/beam/io.c:1423 (port_sig_outputv), OTP-29.1.1.
-fn port_sig_outputv(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_outputv(port: Option<Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Outputv { from, vector, .. } = &data.payload else {
         unreachable!("outputv signal payload")
     };
@@ -362,7 +362,7 @@ fn port_sig_outputv(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigDa
 
 // Port of erts/emulator/beam/io.c:2138-2155 (post-schedule busy/nosuspend check), OTP-29.1.1.
 fn finish_scheduled_output(
-    drv: &Port,
+    drv: Port,
     force: bool,
     ns_pthp: Option<&ErtsPortTaskHandle>,
     reference: Option<[u32; 3]>,
@@ -391,8 +391,8 @@ fn finish_scheduled_output(
 pub(crate) fn output(
     p: &mut crate::CP<'_>,
     caller: Pid,
-    handle: &Port,
-    drv: &Port,
+    handle: Port,
+    drv: Port,
     from: Pid,
     data: Term,
     flags: OutputFlags,
@@ -572,7 +572,7 @@ pub(crate) fn output(
 pub(crate) fn control(
     p: &mut crate::CP<'_>,
     caller: Pid,
-    drv: &Port,
+    drv: Port,
     op: u32,
     bytes: smallvec::SmallVec<[u8; 256]>,
 ) -> Term {
@@ -633,7 +633,7 @@ impl Port {
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_control), OTP-29.1.1.
-fn port_sig_control(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_control(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Control { command, bytes } = &data.payload else {
         unreachable!("control signal payload")
     };
@@ -668,7 +668,7 @@ fn port_sig_control(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigD
 /// Port of erts/emulator/beam/io.c:4018 (call_driver_control) with its receive trace,
 /// the `{Port, {control, Reply}}` send trace and long_schedule accounting.
 fn call_driver_control(
-    drv: &Port,
+    drv: Port,
     caller: Pid,
     op: u32,
     bytes: &[u8],
@@ -689,7 +689,7 @@ fn call_driver_control(
     }
     let reply = reply?;
     let handle = drv;
-    if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
+    if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND) {
         let response = match &reply {
             crate::drv::ControlReply::Nil => &[][..],
             crate::drv::ControlReply::Binary(bytes) | crate::drv::ControlReply::List(bytes) => {
@@ -755,7 +755,7 @@ fn write_port_control_result(
 
 /// Execute or schedule a driver `call` and decode its external term on the result heap.
 // Port of erts/emulator/beam/io.c:4618 (erts_port_call), OTP-29.1.1.
-pub(super) fn call(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, op: u32, data: Term) -> Term {
+pub(super) fn call(p: &mut crate::CP<'_>, handle: Port, drv: Port, op: u32, data: Term) -> Term {
     let badarg = Term::atom(arinsal_term::atoms::BADARG);
     let flags = drv.sched_flags();
     if flags & PTS_FLG_EXIT != 0 {
@@ -809,7 +809,7 @@ pub(super) fn call(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, op: u32, da
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_call), OTP-29.1.1.
-fn port_sig_call(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_call(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Call { command, bytes } = &data.payload else {
         unreachable!("call signal payload")
     };
@@ -842,15 +842,15 @@ fn port_sig_call(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData
 }
 // Port of erts/emulator/beam/io.c:4460 (call_driver_call), OTP-29.1.1.
 fn call_driver_call(
-    handle: &Port,
-    drv: &Port,
+    handle: Port,
+    drv: Port,
     caller: Pid,
     op: u32,
     bytes: &[u8],
 ) -> Option<Vec<u8>> {
     trace_port_receive_indexed_rt(caller, handle, "call", op, bytes);
     let reply = drv.call(op, bytes, caller_data(caller))?;
-    if crate::trace::is_port_handle_traced_fl(handle, crate::trace::SEND) {
+    if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND) {
         let mut heap = VecHeap::new();
         let mut builder = TermBuilder::new(&mut heap);
         let binary = builder.new_binary_from_data(&reply);
@@ -873,7 +873,7 @@ fn decode_port_call_result(
 }
 
 // Port of erts/emulator/beam/io.c:4872 (erts_port_info) and :4826 (port_sig_info), OTP-29.1.1.
-pub(super) fn info(p: &mut crate::CP<'_>, handle: &Port, item: Option<Term>) -> Term {
+pub(super) fn info(p: &mut crate::CP<'_>, handle: Port, item: Option<Term>) -> Term {
     let drv = handle;
     match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "info") {
         Ok(imm) => {
@@ -934,7 +934,7 @@ pub(super) fn info(p: &mut crate::CP<'_>, handle: &Port, item: Option<Term>) -> 
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_info), OTP-29.1.1.
-fn port_sig_info(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_info(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Info { item } = data.payload else {
         unreachable!("info signal payload")
     };
@@ -975,7 +975,7 @@ fn port_sig_info(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData
 /// `Port ! {Pid, close}` and `exit(Port, Reason)`: terminate the port with links and
 /// monitors notified. `bang` checks the connected process.
 fn deliver_exit(
-    handle: &Port,
+    handle: Port,
     bang: bool,
     from: Pid,
     reason: Term,
@@ -998,7 +998,7 @@ fn deliver_exit(
     {
         return false;
     }
-    if trace_close && crate::trace::is_port_handle_traced_fl(handle, crate::trace::RECEIVE) {
+    if trace_close && crate::trace::is_port_handle_traced_fl(&handle, crate::trace::RECEIVE) {
         trace_close_receive(handle, from);
     }
     // io.c:3841 (erts_deliver_port_exit): links and monitors first, then
@@ -1009,7 +1009,7 @@ fn deliver_exit(
 /// `trace_port_receive(prt, from, am_close)` (io.c:2196).
 #[cold]
 #[inline(never)]
-fn trace_close_receive(handle: &Port, from: Pid) {
+fn trace_close_receive(handle: Port, from: Pid) {
     let Some(caller) = from.to_term() else {
         return;
     };
@@ -1018,7 +1018,7 @@ fn trace_close_receive(handle: &Port, from: Pid) {
         TermBuilder::new(&mut heap).tuple(&[caller, Term::atom(arinsal_term::atoms::CLOSE)])
     {
         crate::trace::emit_port_event_scoped(
-            handle,
+            &handle,
             crate::trace::RECEIVE,
             arinsal_term::atoms::RECEIVE,
             &[event],
@@ -1033,8 +1033,8 @@ fn trace_close_receive(handle: &Port, from: Pid) {
 pub(crate) fn exit(
     p: &mut crate::CP<'_>,
     caller: Pid,
-    handle: &Port,
-    drv: &Port,
+    handle: Port,
+    drv: Port,
     bang: bool,
     from: Pid,
     reason: Term,
@@ -1084,7 +1084,7 @@ fn exit_signal_payload(from: Pid, reason: Term) -> ProcSigPayload {
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_exit), OTP-29.1.1.
-fn port_sig_exit(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_exit(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Exit {
         from,
         reason,
@@ -1116,7 +1116,7 @@ fn port_sig_exit(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData
 /// Queue the forced port exit used when a process exits while linked to a driver port.
 /// Port of erts/emulator/beam/erl_process.c:14068 (`erts_proc_exit_handle_link`) and
 /// erts/emulator/beam/io.c:2212 (`port_sig_exit`), OTP-29.1.1.
-pub(crate) fn exit_for_process_termination(drv: &Port, from: Pid, reason: Term) {
+pub(crate) fn exit_for_process_termination(drv: Port, from: Pid, reason: Term) {
     schedule(
         drv,
         from,
@@ -1131,8 +1131,8 @@ pub(crate) fn exit_for_process_termination(drv: &Port, from: Pid, reason: Term) 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn connect(
     p: &mut crate::CP<'_>,
-    handle: &Port,
-    drv: &Port,
+    handle: Port,
+    drv: Port,
     bang: bool,
     from: Pid,
     to: Option<Pid>,
@@ -1168,7 +1168,7 @@ pub(crate) fn connect(
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_connect), OTP-29.1.1.
-fn port_sig_connect(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_connect(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Connect { from, connected } = data.payload else {
         unreachable!("connect signal payload")
     };
@@ -1195,7 +1195,7 @@ fn prepare_port_reply(p: &mut crate::CP<'_>) -> [u32; 3] {
 
 // Port of erts/emulator/beam/io.c (erts_schedule_proc2port_signal), OTP-29.1.1.
 fn schedule(
-    port: &Port,
+    port: Port,
     caller: Pid,
     flags: u32,
     reference: Option<[u32; 3]>,
@@ -1215,8 +1215,8 @@ fn schedule(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bad_port_signal(
     p: &mut crate::CP<'_>,
-    handle: &Port,
-    drv: &Port,
+    handle: Port,
+    drv: Port,
     bang: bool,
     bad_output: bool,
     want_ref: bool,
@@ -1246,7 +1246,7 @@ pub(super) fn bad_port_signal(
 }
 
 // Port of erts/emulator/beam/io.c (badsig_received), OTP-29.1.1.
-fn badsig_received(port: &Port, flags: u32) {
+fn badsig_received(port: Port, flags: u32) {
     if flags & SIG_BAD_OUTPUT != 0 {
         crate::utils::erts_send_error_to_logger_nogl(&format!(
             "Bad value on output port '{}'\n",
@@ -1259,7 +1259,7 @@ fn badsig_received(port: &Port, flags: u32) {
 }
 
 // Port of erts/emulator/beam/io.c (port_badsig), OTP-29.1.1.
-fn port_badsig(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_badsig(port: Option<Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     if op == SigOp::Exec && state & SFLGS_INVALID_LOOKUP == 0 {
         badsig_received(port.expect("executing bad signal has a port"), data.flags);
     }
@@ -1269,7 +1269,7 @@ fn port_badsig(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -
 
 /// Port of erts/emulator/beam/io.c (erts_port_link), OTP-29.1.1.
 /// Returns `false` when the port is gone (`ERTS_PORT_OP_BADARG`).
-pub(crate) fn link(p: &mut crate::CP<'_>, port: &Port, pid: Pid) -> bool {
+pub(crate) fn link(p: &mut crate::CP<'_>, port: Port, pid: Pid) -> bool {
     let link = crate::proc_create::port_peer_link(pid);
     match port.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, "link") {
         Ok(imm) => {
@@ -1295,7 +1295,7 @@ pub(crate) fn link(p: &mut crate::CP<'_>, port: &Port, pid: Pid) -> bool {
 }
 
 // Port of erts/emulator/beam/io.c (port_link), OTP-29.1.1.
-fn port_link_signal(port: &Port, pid: Pid, link: crate::monitor_link::Link) {
+fn port_link_signal(port: Port, pid: Pid, link: crate::monitor_link::Link) {
     if port
         .links()
         .with(port, |links| links.lookup_insert(link))
@@ -1306,7 +1306,7 @@ fn port_link_signal(port: &Port, pid: Pid, link: crate::monitor_link::Link) {
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_link, port_link_failure), OTP-29.1.1.
-fn port_sig_link(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_link(port: Option<Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Link { port_id, link } = &data.payload else {
         unreachable!("link signal payload")
     };
@@ -1330,8 +1330,8 @@ fn port_sig_link(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData)
 // Port of erts/emulator/beam/io.c (erts_port_unlink, port_sig_unlink), OTP-29.1.1.
 pub(super) fn unlink(
     p: &mut crate::CP<'_>,
-    handle: &Port,
-    drv: &Port,
+    handle: Port,
+    drv: Port,
     operation: UnlinkOp,
 ) -> Option<Term> {
     let synchronous = super::ERTS_PORT_SYNCHRONOUS_OPS.load(Ordering::Relaxed);
@@ -1367,7 +1367,7 @@ pub(super) fn unlink(
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_unlink), OTP-29.1.1.
-fn port_sig_unlink(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_unlink(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Unlink { port_id, operation } = &data.payload else {
         unreachable!("unlink signal payload")
     };
@@ -1383,7 +1383,7 @@ fn port_sig_unlink(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigDa
 
 /// Complete a port-originated unlink, immediately or from the port task queue.
 // Port of erts/emulator/beam/io.c (erts_port_unlink_ack, port_sig_unlink_ack), OTP-29.1.1.
-pub(super) fn unlink_ack(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, operation: UnlinkOp) {
+pub(super) fn unlink_ack(p: &mut crate::CP<'_>, handle: Port, drv: Port, operation: UnlinkOp) {
     match drv.try_imm_call(Some(p), SFLGS_DEAD, 0, true, "unlink") {
         Ok(imm) => {
             port_unlink_ack(handle, operation);
@@ -1408,7 +1408,7 @@ pub(super) fn unlink_ack(p: &mut crate::CP<'_>, handle: &Port, drv: &Port, opera
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_unlink_ack), OTP-29.1.1.
-fn port_sig_unlink_ack(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_unlink_ack(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::UnlinkAck { operation } = &data.payload else {
         unreachable!("unlink ack signal payload")
     };
@@ -1424,7 +1424,7 @@ fn port_sig_unlink_ack(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcS
 pub(crate) fn monitor(
     p: &mut crate::CP<'_>,
     caller: Pid,
-    port: &Port,
+    port: Port,
     target: crate::proc_create::ProcessMonitor,
 ) -> Result<(), crate::proc_create::ProcessMonitor> {
     match port.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, "monitor") {
@@ -1451,7 +1451,7 @@ pub(crate) fn monitor(
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_monitor, port_monitor_failure), OTP-29.1.1.
-fn port_sig_monitor(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_monitor(port: Option<Port>, state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Monitor { port_id, target } = &data.payload else {
         unreachable!("monitor signal payload")
     };
@@ -1479,8 +1479,8 @@ fn port_sig_monitor(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigDa
 /// deletes the target half on the port, or drops it when the signal is aborted.
 pub(crate) fn demonitor(
     p: &mut crate::CP<'_>,
-    handle: &Port,
-    drv: &Port,
+    handle: Port,
+    drv: Port,
     origin: crate::proc_create::ProcessMonitor,
 ) {
     match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, "demonitor") {
@@ -1509,7 +1509,7 @@ pub(crate) fn demonitor(
 }
 
 // Port of erts/emulator/beam/io.c (port_sig_demonitor), OTP-29.1.1.
-fn port_sig_demonitor(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
+fn port_sig_demonitor(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData) -> i32 {
     let ProcSigPayload::Demonitor { origin } = &data.payload else {
         unreachable!("demonitor signal payload")
     };

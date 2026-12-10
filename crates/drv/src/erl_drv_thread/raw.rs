@@ -12,11 +12,11 @@ use arinsal_alloc::ethread::{
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
 };
+use arinsal_thr_progress::InitOnceStatic;
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering::*};
 
 const ERL_DRV_TSD_KEYS_INC: c_int = 10;
@@ -263,7 +263,8 @@ pub(super) fn rwlock_rwunlock(drwlck: *mut ErlDrvRWLock) {
     unsafe { ethr_rwmutex_rwunlock(rwmtx(drwlck)) };
 }
 
-static TID_KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
+/// `static ethr_tsd_key tid_key`, created by `erl_drv_thr_init`.
+static TID_KEY: InitOnceStatic<libc::pthread_key_t> = InitOnceStatic::new();
 static NEXT_TSD_KEY: AtomicI32 = AtomicI32::new(0);
 static MAX_USED_TSD_KEY: AtomicI32 = AtomicI32::new(-1);
 static USED_TSD_KEYS_LEN: AtomicI32 = AtomicI32::new(0);
@@ -271,7 +272,7 @@ static USED_TSD_KEYS: AtomicPtr<AtomicPtr<c_char>> = AtomicPtr::new(ptr::null_mu
 static TSD_MTX: ErtsMtx = ErtsMtx::new();
 
 fn tid_key() -> libc::pthread_key_t {
-    *TID_KEY.get().expect("erl_drv_thr_init has run")
+    *TID_KEY.get()
 }
 
 fn tsd_alloc(size: usize) -> NonNull<u8> {
@@ -281,7 +282,7 @@ fn tsd_alloc(size: usize) -> NonNull<u8> {
 
 // Port of erl_drv_thread.c (thread_exit_handler).
 fn thread_exit_handler() {
-    let Some(&key) = TID_KEY.get() else { return };
+    let key = tid_key();
     let dtid = ethr_tsd_get(key).cast::<ErlDrvTid_>();
     if dtid.is_null() {
         return;
@@ -294,7 +295,7 @@ fn thread_exit_handler() {
 
 pub(super) fn thr_init() -> Result<(), c_int> {
     let key = ethr_tsd_key_create()?;
-    assert!(TID_KEY.set(key).is_ok(), "erl_drv_thr_init runs once");
+    TID_KEY.init(key);
     ethr_install_exit_handler(thread_exit_handler);
     let len = ERL_DRV_TSD_KEYS_INC as usize;
     let keys = tsd_alloc(size_of::<AtomicPtr<c_char>>() * len).cast::<AtomicPtr<c_char>>();

@@ -35,7 +35,7 @@ pub(crate) unsafe fn owner_from_handle(handle: *mut c_void) -> OwnedBinaryRef {
 pub(crate) fn handle_clone(handle: *mut c_void) -> *mut c_void {
     // SAFETY: `handle` holds a count, so the header is live while it is borrowed here.
     let held = unsafe { owner_from_handle(handle) };
-    let copy = held.try_clone().expect("retained Binary has a live count");
+    let copy = held.clone();
     let _ = held.into_raw();
     handle_from_owner(copy)
 }

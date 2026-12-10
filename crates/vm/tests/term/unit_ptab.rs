@@ -1,9 +1,13 @@
 //! Unit tests of `arinsal_term::ptab` (erl_ptab.h/.c), on the runtime of the one VM image.
 
 use arinsal_alloc::typed::{ErtsAlcType, allocator_info};
-use arinsal_term::ptab::{PTAB_INVALID_DATA, PTAB_MAX_SIZE, PtabIdRing, PtabLayout};
+use arinsal_term::ptab::{
+    ErtsPTabElementCommon, INVALID_PID, PTAB_INVALID_DATA, PTAB_MAX_SIZE, PtabIdRing, PtabLayout,
+};
 use similar_asserts::assert_eq;
 use std::sync::atomic::Ordering;
+
+static INVALID: ErtsPTabElementCommon = ErtsPTabElementCommon::invalid(INVALID_PID);
 
 /// Block bytes of `ll_alloc`, whose one instance (`thr_spec = 0`, erl_alloc.c
 /// `set_default_ll_alloc_opts`) every thread shares (`erlang:system_info({allocator, ll_alloc})`).
@@ -28,9 +32,10 @@ fn table_block_bytes(create: impl FnOnce() -> PtabIdRing) -> (PtabIdRing, usize)
 fn table_words_match_erts_aligned_allocation_sizes() {
     arinsal_vm::nif_test_support::erl_init_test_runtime();
     let (process, process_bytes) =
-        table_block_bytes(|| PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 1 << 20));
-    let (port, port_bytes) =
-        table_block_bytes(|| PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 1 << 20));
+        table_block_bytes(|| PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 1 << 20, &INVALID));
+    let (port, port_bytes) = table_block_bytes(|| {
+        PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 1 << 20, &INVALID)
+    });
     // `tab` plus the word-sized `free_id_data` ring; the legacy port table has only `tab`.
     assert!(
         (16 << 20..(16 << 20) + 128).contains(&process_bytes),
@@ -52,7 +57,7 @@ fn table_words_match_erts_aligned_allocation_sizes() {
 #[test]
 fn legacy_allocator_restarts_from_last_data_after_slot_contention() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let table = PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 16);
+    let table = PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 16, &INVALID);
     assert!(table.reserve_count());
     assert_eq!(table.reserve_legacy_slot(Some(1)), Some(0));
     table.test_next_legacy_id(true, 15);
@@ -65,7 +70,7 @@ fn legacy_allocator_restarts_from_last_data_after_slot_contention() {
 #[test]
 fn slot_chunks_walk_the_table_words_in_index_order() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 64);
+    let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 64, &INVALID);
     for (marker, pix) in (1_usize..).zip([0, 5, 8, 13, 63]) {
         table.process_slot_store(pix, marker as *mut (), Ordering::Relaxed);
     }
@@ -145,7 +150,7 @@ fn rounding_matches_erts() {
 fn init_table_populates_free_ring_and_zeroes_slots() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     for size in [16, 64, 1024, 1 << 16] {
-        let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, size);
+        let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, size, &INVALID);
         let layout = table.layout();
         for pix in 0..layout.max() {
             assert!(

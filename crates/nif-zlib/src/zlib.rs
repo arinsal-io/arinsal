@@ -6,8 +6,8 @@
 // Port of erts/emulator/nifs/common/zlib_nif.c, OTP-29.1.1.
 #![allow(non_snake_case)]
 
+use arinsal_thr_progress::InitOnceStatic;
 use std::ffi::{CStr, c_int, c_ulong, c_void};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use arinsal_nif::{
@@ -44,10 +44,11 @@ struct Atoms {
     unknown_error: Term,
 }
 
-static ATOMS: OnceLock<Atoms> = OnceLock::new();
+/// The `am_*` atom statics of the zlib NIF, set by its `load` callback.
+static ATOMS: InitOnceStatic<Atoms> = InitOnceStatic::new();
 
 fn atoms() -> &'static Atoms {
-    ATOMS.get().expect("zlib load")
+    ATOMS.get()
 }
 
 /// `INFL_DICT_SZ`.
@@ -113,7 +114,7 @@ extern "C" fn load(env: *mut ErlNifEnv, priv_data: *mut *mut c_void, _load_info:
         version_error: intern(env, c"version_error"),
         unknown_error: intern(env, c"unknown_error"),
     };
-    let _ = ATOMS.set(created);
+    ATOMS.init(created);
     let mut tried = 0;
     let kind = arinsal_nif::enif_open_resource_type(
         env,

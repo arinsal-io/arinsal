@@ -9,7 +9,8 @@
 //! frees (`erts_cleanup_messages`).
 
 use crate::monitor_link::MonLnkDist;
-use crate::{Atom, DistEntryHead, OwnedBinaryRef, RefcBinary};
+use crate::{Atom, DistEntryHead};
+use arinsal_alloc::raw::BinaryView;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -89,41 +90,32 @@ pub const ERTS_DIST_EXT_ATOM_TRANS_TAB: u32 = 0x2;
 const VERSION_MAGIC: u8 = 131;
 
 /// `ErtsDistExternalData`: the part not yet decoded (`extp`..`ext_endp`) and `binp`, the
-/// Binary the bytes lie in. A NULL `binp` (`None`) is the stack `ErtsDistExternal` of
-/// `erts_net_message` over the caller's input buffer, which `'a` borrows; a queued copy always
-/// has a `binp` (`erts_dist_ext_frag`) and is `'static`.
+/// Binary backing the bytes. The stack slot borrows its input and any Binary for `'a`.
+/// Each populated slot in a queued copy owns a count on its Binary (`erts_dist_ext_frag`).
+#[repr(C)]
 pub struct ErtsDistExternalData<'a> {
     /// `seq_id`: the sequence of a fragmented signal, `0` for an unfragmented one.
     pub seq_id: u64,
     /// `frag_id`: the fragments left in the sequence, counting this one.
     pub frag_id: u64,
-    extp: *const u8,
-    ext_endp: *const u8,
-    binp: Option<OwnedBinaryRef>,
-    input: PhantomData<&'a [u8]>,
+    pub(crate) extp: *const u8,
+    pub(crate) ext_endp: *const u8,
+    pub(crate) binp: Option<NonNull<u64>>,
+    pub(crate) input: PhantomData<&'a [u8]>,
 }
 
 impl<'a> ErtsDistExternalData<'a> {
     /// `extp = ext`, `ext_endp = ext + size`, `binp`: the Binary `ext` lies in, `None` for the
     /// caller's buffer. `seq_id = 0`, `frag_id = 1`.
     // Port of erts/emulator/beam/external.c (erts_prepare_dist_ext), OTP-29.1.1.
-    pub fn new(ext: &'a [u8], binp: Option<OwnedBinaryRef>) -> Self {
-        if let Some(binp) = &binp {
-            let start = binp.payload_ptr() as usize;
-            let len = binp.view().len().unwrap_or(0);
-            let at = ext.as_ptr() as usize;
-            assert!(
-                at >= start && at + ext.len() <= start + len,
-                "ext lies in binp"
-            );
-        }
+    pub fn new(ext: &'a [u8], binp: Option<BinaryView<'a>>) -> Self {
         let range = ext.as_ptr_range();
         Self {
             seq_id: 0,
             frag_id: 1,
             extp: range.start,
             ext_endp: range.end,
-            binp,
+            binp: binp.and_then(|binp| NonNull::new(binp.header_ptr().cast_mut())),
             input: PhantomData,
         }
     }
@@ -139,36 +131,6 @@ impl<'a> ErtsDistExternalData<'a> {
         self.extp = self.extp.wrapping_add(n);
     }
 
-    /// `binp` and the offset of `extp` in its bytes.
-    pub fn binp(&self) -> Option<(&OwnedBinaryRef, usize)> {
-        self.binp
-            .as_ref()
-            .map(|binp| (binp, self.extp as usize - binp.payload_ptr() as usize))
-    }
-
-    /// `erts_dist_ext_frag(ede_datap, edep)`: the data a copy keeps, over the same bytes. A
-    /// NULL `binp` gets a new Binary holding the bytes not yet decoded; otherwise the copy
-    /// counts `binp` again (`erts_refc_inc`).
-    // Port of erts/emulator/beam/external.c (erts_dist_ext_frag), OTP-29.1.1.
-    pub fn frag(&self) -> ErtsDistExternalData<'static> {
-        let (binp, extp) = match &self.binp {
-            Some(binp) => (binp.try_clone().expect("a counted binp is live"), self.extp),
-            None => {
-                let binp = new_binary(&[self.ext()]);
-                let extp = binp.payload_ptr();
-                (binp, extp)
-            }
-        };
-        ErtsDistExternalData {
-            seq_id: self.seq_id,
-            frag_id: self.frag_id,
-            extp,
-            ext_endp: extp.wrapping_add(self.ext().len()),
-            binp: Some(binp),
-            input: PhantomData,
-        }
-    }
-
     /// A zeroed `ErtsDistExternalData` (`sys_memzero` of the `data[]` slots of a copy):
     /// no bytes and a NULL `binp`.
     // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy: sys_memzero), OTP-29.1.1.
@@ -182,37 +144,6 @@ impl<'a> ErtsDistExternalData<'a> {
             input: PhantomData,
         }
     }
-
-    /// `extp = bin->orig_bytes`, `ext_endp = extp + size`, `binp = bin`: the data now lies in
-    /// `bin`, the previous `binp` released.
-    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
-    pub fn set_binary(&mut self, bin: OwnedBinaryRef) {
-        let size = bin.view().len().unwrap_or(0);
-        self.extp = bin.payload_ptr();
-        self.ext_endp = self.extp.wrapping_add(size);
-        self.binp = Some(bin);
-    }
-
-    /// `erts_bin_release(binp)`, `binp = extp = ext_endp = NULL`.
-    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
-    pub fn release(&mut self) {
-        self.binp = None;
-        self.extp = NonNull::<u8>::dangling().as_ptr();
-        self.ext_endp = self.extp;
-    }
-}
-
-/// `erts_bin_nrml_alloc(sz)` filled with `parts` in order.
-fn new_binary(parts: &[&[u8]]) -> OwnedBinaryRef {
-    let size = parts.iter().map(|part| part.len()).sum();
-    let mut bin = RefcBinary::new_uninit(size);
-    let bytes = bin.bytes_mut_unique().expect("a new Binary is unique");
-    let mut pos = 0;
-    for part in parts {
-        bytes[pos..pos + part.len()].copy_from_slice(part);
-        pos += part.len();
-    }
-    bin.into_reference()
 }
 
 /// The byte range a completed `decoded_size` pass accepted, which lets `dec_term` read those
@@ -321,9 +252,19 @@ impl<'a, A: ?Sized> ErtsDistExternal<'a, A> {
     }
 
     /// `edep->data[]` to change: the term is sized again (`heap_size = -1`).
-    pub fn data_array_mut(&mut self) -> &mut [ErtsDistExternalData<'a>] {
+    fn data_array_mut(&mut self) -> &mut [ErtsDistExternalData<'a>] {
         self.heap_size = -1;
         crate::raw::dist_ext::data_array_mut(self.data)
+    }
+
+    /// Join the owned fragment slots before sizing the payload.
+    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
+    pub fn join_fragments(&mut self) {
+        if self.data().frag_id <= 1 {
+            return;
+        }
+        let frags = usize::try_from(self.data().frag_id).expect("frag_id slots of the copy");
+        crate::raw::dist_ext::join_fragments(&mut self.data_array_mut()[..frags]);
     }
 
     /// `edep->flags`.

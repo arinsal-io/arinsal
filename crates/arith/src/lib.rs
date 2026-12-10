@@ -6,7 +6,6 @@ pub mod big;
 pub mod printf_term;
 
 use arinsal_term::{HeapAlloc, MAX_SMALL, MIN_SMALL, Term, TermBuilder, TermError};
-use std::sync::Arc;
 
 /// An arithmetic exception returned by an arithmetic BIF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,9 +232,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapProxy<'_, H> {
     fn words_left(&self) -> Option<usize> {
         self.0.words_left()
     }
-    fn retain_binary(&mut self, binary: Arc<arinsal_term::RefcBinary>) {
-        self.0.retain_binary(binary)
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -248,17 +244,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapProxy<'_, H> {
     }
     fn add_bin_vheap(&mut self, words: u64) {
         self.0.add_bin_vheap(words)
-    }
-    fn retain_writable_binary(&mut self, binary: Arc<arinsal_term::WritableBinary>) {
-        self.0.retain_writable_binary(binary)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<arinsal_term::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.0
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
     }
     fn update_writable_binary_overhead(
         &mut self,

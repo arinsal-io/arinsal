@@ -404,7 +404,7 @@ fn dropping_an_undelivered_reply_releases_off_heap_refs_in_both_fragments() {
 
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let binary = RefcBinary::new_uninit(128);
-    let witness = binary.share().unwrap();
+    let witness = binary.share();
     let mut heap = ProcessHeap::new();
     let mut factory = HeapFactory::selfcontained_message_init(8);
     let older = factory.produce(&mut heap, 8, 0, |builder| {

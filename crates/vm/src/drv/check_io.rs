@@ -20,13 +20,13 @@ use arinsal_erts_process::erl_poll::{
 };
 use arinsal_erts_process::msacc::{erts_msacc_push_and_set_state, erts_msacc_set_state};
 use arinsal_term::Term;
-use arinsal_thr_progress::erts_thr_progress_active;
+use arinsal_thr_progress::{InitOnceStatic, erts_thr_progress_active};
 use std::io;
 use std::os::fd::RawFd;
 use std::ptr;
+use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 mod raw;
 
@@ -183,7 +183,7 @@ impl FdState {
             if migrate {
                 let mut wake_poller = false;
                 let new_events = erts_poll_control(
-                    SCHED_POLLSET.get().expect("scheduler pollset is disabled"),
+                    sched_pollset(),
                     fd,
                     ErtsPollOp::Add,
                     ERTS_POLL_EV_IN,
@@ -220,7 +220,7 @@ impl FdState {
                 if self.count > SCHEDULER_MIGRATION_COUNT {
                     let mut wake_poller = false;
                     let new_events = erts_poll_control(
-                        SCHED_POLLSET.get().expect("scheduler pollset is disabled"),
+                        sched_pollset(),
                         fd,
                         ErtsPollOp::Add,
                         ERTS_POLL_EV_IN,
@@ -292,15 +292,21 @@ fn fd_hash(fd: RawFd) -> i32 {
     hash
 }
 
-// The erts pollset globals are initialized before scheduler threads start.
-static CHECK_IO: OnceLock<CheckIoState> = OnceLock::new();
+// The erts pollset globals, written by `erts_init_check_io` before scheduler threads start.
+static CHECK_IO: InitOnceStatic<CheckIoState> = InitOnceStatic::new();
 // Port of erts/emulator/sys/common/erl_check_io.c:167 (sched_pollset), OTP-29.1.1.
-static SCHED_POLLSET: OnceLock<Arc<ErtsPollSet>> = OnceLock::new();
+// `None` is the NULL of `+IOs false`.
+static SCHED_POLLSET: InitOnceStatic<Option<Arc<ErtsPollSet>>> = InitOnceStatic::with_value(None);
 
 fn check_io() -> &'static CheckIoState {
-    CHECK_IO
+    CHECK_IO.get()
+}
+
+fn sched_pollset() -> &'static ErtsPollSet {
+    SCHED_POLLSET
         .get()
-        .expect("erts_init_check_io must run before I/O operations")
+        .as_deref()
+        .expect("scheduler pollset is disabled")
 }
 
 /// Clear an in-flight NIF select before disposing of its undelivered signal.
@@ -508,12 +514,10 @@ pub fn erts_init_check_io(argv: &mut Vec<String>) {
     let scheduler_thread = if use_sched_poll {
         let sched = Arc::new(erts_poll_create_pollset(-1).expect("create scheduler poll set"));
         let psi = ErtsPollThread::new(Arc::clone(&sched));
-        assert!(
-            SCHED_POLLSET.set(sched).is_ok(),
-            "scheduler pollset initialized twice"
-        );
+        SCHED_POLLSET.init(Some(sched));
         Some(psi)
     } else {
+        SCHED_POLLSET.init(None);
         None
     };
     // psiv: the fallback, the scheduler pollset, then poll thread j on pollsetv[j % no_pollsets].
@@ -521,18 +525,13 @@ pub fn erts_init_check_io(argv: &mut Vec<String>) {
         scheduler_thread,
         (0..no_poll_threads).map(|j| ErtsPollThread::new(Arc::clone(&pollsetv[j % no_pollsets]))),
     );
-    assert!(
-        CHECK_IO
-            .set(CheckIoState {
-                #[cfg(test)]
-                next_registration: AtomicUsize::new(1),
-                states: FdStateTable::default(),
-                pollsetv,
-                no_poll_threads,
-            })
-            .is_ok(),
-        "erts_init_check_io called twice"
-    );
+    CHECK_IO.init(CheckIoState {
+        #[cfg(test)]
+        next_registration: AtomicUsize::new(1),
+        states: FdStateTable::default(),
+        pollsetv,
+        no_poll_threads,
+    });
 }
 
 /// Start the managed I/O poll threads with the thread options `erts_start_schedulers` used
@@ -574,13 +573,11 @@ pub fn register(
     register_watch(fd, interests, ready)
 }
 
-/// Lock the descriptor state slot for `fd` (`erts_mtx_lock(fd_mtx(fd))`), or `None` when
-/// check-I/O has not been initialized (standalone driver tests).
+/// Lock the descriptor state slot for `fd` (`erts_mtx_lock(fd_mtx(fd))`).
 // Port of erts/emulator/sys/common/erl_check_io.c (grow_drv_ev_state, fd_mtx), OTP-29.1.1.
 #[inline]
-pub(crate) fn lock_fd(fd: RawFd) -> Option<io::Result<raw::FdStateGuard<'static, FdState>>> {
-    let poller = CHECK_IO.get()?;
-    Some(poller.states.lock_slots(fd))
+pub(crate) fn lock_fd(fd: RawFd) -> io::Result<raw::FdStateGuard<'static, FdState>> {
+    check_io().states.lock_slots(fd)
 }
 
 /// Place a descriptor in its pollset, updating the scheduler pollset and falling back to
@@ -605,13 +602,8 @@ pub(crate) fn erts_io_control_wakeup(
             } else if op == ErtsPollOp::Mod && !in_sched && (pe & ERTS_POLL_EV_IN == 0) {
                 res |= 0;
             } else {
-                res |= erts_poll_control(
-                    SCHED_POLLSET.get().expect("scheduler pollset is disabled"),
-                    fd,
-                    op,
-                    pe & ERTS_POLL_EV_IN,
-                    wake_poller,
-                );
+                res |=
+                    erts_poll_control(sched_pollset(), fd, op, pe & ERTS_POLL_EV_IN, wake_poller);
                 if op == ErtsPollOp::Del {
                     state.flags &= !(ERTS_EV_FLAG_SCHEDULER | ERTS_EV_FLAG_IN_SCHEDULER);
                 } else if pe & ERTS_POLL_EV_IN != 0 {
@@ -723,8 +715,7 @@ fn poll_thread_main(thread_data: &'static PollThread) {
     crate::drv::erts_msacc_init_thread("poll", id, false);
     let tpd = raw::register_poll_thread(thread_data);
     // erl_check_io.c:erts_create_pollset_thread.
-    let psi = erts_create_pollset_thread(id as i32, erts_sched_poll_enabled(), Some(tpd))
-        .expect("dedicated poll thread");
+    let psi = erts_create_pollset_thread(id as i32, erts_sched_poll_enabled(), Some(tpd));
     erts_msacc_set_state(MsaccState::Other);
     loop {
         psi.erts_check_io_interrupt(false);
@@ -766,7 +757,8 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
     let pollset = psi.kernel_pollset();
     let from = if SCHED_POLLSET
         .get()
-        .is_some_and(|set| std::ptr::eq(Arc::as_ref(set), pollset))
+        .as_deref()
+        .is_some_and(|set| std::ptr::eq(set, pollset))
     {
         PollSetKind::Scheduler
     } else {
@@ -847,7 +839,7 @@ fn check_event(states: &'static FdStateTable, fd: RawFd, event: ErtsPollEvent, f
             if from == PollSetKind::Scheduler {
                 let mut wake_poller = false;
                 erts_poll_control(
-                    SCHED_POLLSET.get().expect("scheduler pollset is disabled"),
+                    sched_pollset(),
                     fd,
                     ErtsPollOp::Del,
                     ERTS_POLL_EV_NONE,
@@ -867,7 +859,7 @@ fn check_event(states: &'static FdStateTable, fd: RawFd, event: ErtsPollEvent, f
             if !select::wants_read_event(&state.sel) && state.in_scheduler() {
                 let mut wake_poller = false;
                 erts_poll_control(
-                    SCHED_POLLSET.get().expect("scheduler pollset is disabled"),
+                    sched_pollset(),
                     fd,
                     ErtsPollOp::Del,
                     ERTS_POLL_EV_NONE,
@@ -963,6 +955,22 @@ fn watch_mask(watches: &[Watch]) -> u8 {
             0
         }
     })
+}
+
+/// Pollset and descriptor state bytes for `erts_sys_misc_mem_sz`.
+// Port of erts/emulator/sys/common/erl_check_io.c:2638 (erts_check_io_size), OTP-29.1.1.
+pub(crate) fn erts_check_io_size() -> u64 {
+    let io = check_io();
+    // erts_check_io_size uses the kernel erts_poll_info for the fallback too, so just the
+    // kernel pollset struct size is counted here (erl_poll.c:2256).
+    let mut size = std::mem::size_of::<ErtsPollSet>() as u64;
+    if let Some(sched) = SCHED_POLLSET.get() {
+        size += erts_poll_info(sched).memory_size;
+    }
+    for pollset in &io.pollsetv {
+        size += erts_poll_info(pollset).memory_size;
+    }
+    size + (std::mem::size_of::<FdState>() * io.states.len()) as u64
 }
 
 /// `erlang:system_info(check_io)`: the `ErtsPollInfo` of every pollset, in order: the fallback,
@@ -1099,7 +1107,7 @@ mod tests {
     fn check_io_rejects_descriptors_outside_the_table_before_selection() {
         erts_init_check_io(&mut vec!["beam".into()]);
         let fd = RawFd::try_from(erts_poll_max_fds()).unwrap();
-        let result = lock_fd(fd).expect("check_io initialized");
+        let result = lock_fd(fd);
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
     }
 }

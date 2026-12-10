@@ -68,9 +68,9 @@ pub use res_monitor::{
 pub use resources::{
     LibraryRefs, enif_alloc_resource, enif_get_resource, enif_init_resource_type,
     enif_keep_resource, enif_make_resource, enif_open_resource_type, enif_open_resource_type_x,
-    enif_release_resource, enif_sizeof_resource, erts_nif_call_tab_lock, resource_data_for_type,
-    resource_down, resource_magic_orig_size, resource_stop, resource_stop_data, resource_term,
-    resource_type_atoms,
+    enif_release_resource, enif_sizeof_resource, erts_nif_call_tab_lock,
+    erts_nif_call_tab_lock_init, resource_data_for_type, resource_down, resource_magic_orig_size,
+    resource_stop, resource_stop_data, resource_term, resource_type_atoms,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -132,7 +132,7 @@ pub const C_SHIM_EXPORTS: &[&str] = &[
 
 use crate::raw::{cstr, deref, deref_mut};
 use arinsal_term::exc::ExcFields;
-use arinsal_term::{HeapAlloc, MagicBin, Node, ProcessHeap, Term, WritableBinary};
+use arinsal_term::{HeapAlloc, MagicBin, Node, ProcessHeap, Term};
 pub(crate) use libloading::os::unix::Library;
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -476,9 +476,6 @@ impl HeapAlloc for EnvHeap {
             self.hp = ptr;
         }
     }
-    fn retain_binary(&mut self, x: Arc<arinsal_term::RefcBinary>) {
-        self.proc_mut().retain_binary(x);
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -491,17 +488,6 @@ impl HeapAlloc for EnvHeap {
     }
     fn add_bin_vheap(&mut self, words: u64) {
         self.proc_mut().add_bin_vheap(words);
-    }
-    fn retain_writable_binary(&mut self, x: Arc<WritableBinary>) {
-        self.proc_mut().retain_writable_binary(x);
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        x: Arc<WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.proc_mut()
-            .retain_writable_binary_with_apparent_size(x, apparent_size_bits);
     }
     fn update_writable_binary_overhead(
         &mut self,

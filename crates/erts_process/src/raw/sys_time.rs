@@ -4,6 +4,8 @@
 //! `erts_os_system_time`, `erts_os_times`, `init_perf_counter`) and
 //! erts/emulator/sys/unix/erl_unix_sys.h (`ErtsSysTimeData__`), OTP-29.1.1.
 
+#[cfg(target_arch = "x86_64")]
+use arinsal_thr_progress::InitOnceStatic;
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
 
@@ -290,10 +292,25 @@ fn x86_init() -> EthrX86Conf {
     conf
 }
 
+/// `ethr_runtime__.conf`, zero until `x86_init` ran.
+#[cfg(target_arch = "x86_64")]
+static CONF: InitOnceStatic<EthrX86Conf> = InitOnceStatic::with_value(EthrX86Conf {
+    have_sse2: false,
+    have_dw_cmpxchg: false,
+    have_constant_tsc: false,
+    have_tsc_reliable: false,
+});
+
+/// `x86_init`, run by `ethr_init_common__`: store the CPUID-derived `ethr_runtime__.conf`.
+// Port of erts/lib_src/common/ethr_aux.c (ethr_init_common__ -> x86_init), OTP-29.1.1.
+#[cfg(target_arch = "x86_64")]
+pub fn ethr_x86_init() {
+    CONF.init(x86_init());
+}
+
 #[cfg(target_arch = "x86_64")]
 pub fn ethr_x86_conf() -> EthrX86Conf {
-    static CONF: std::sync::OnceLock<EthrX86Conf> = std::sync::OnceLock::new();
-    *CONF.get_or_init(x86_init)
+    *CONF.get()
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

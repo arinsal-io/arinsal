@@ -6,7 +6,7 @@
 
 mod raw;
 
-use arinsal_thr_progress::ErtsThrPrgrData;
+use arinsal_thr_progress::{ErtsThrPrgrData, InitOnceStatic};
 #[cfg(target_os = "linux")]
 use rustix::buffer::spare_capacity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -23,8 +23,8 @@ use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// No poll events are enabled.
 pub const ERTS_POLL_EV_NONE: u32 = 0;
@@ -214,7 +214,7 @@ impl ErtsPollThread {
 }
 
 // Port of erts/emulator/sys/common/erl_check_io.c (psiv), OTP-29.1.1.
-static PSIV: OnceLock<Box<[ErtsPollThread]>> = OnceLock::new();
+static PSIV: InitOnceStatic<Box<[ErtsPollThread]>> = InitOnceStatic::new();
 
 /// Install the permanent poll records in fallback, scheduler, and dedicated-thread order.
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_init_check_io), OTP-29.1.1.
@@ -226,26 +226,21 @@ pub fn init_poll_threads(
         .chain(scheduler)
         .chain(dedicated)
         .collect();
-    assert!(
-        PSIV.set(poll_threads).is_ok(),
-        "poll thread records are initialized once"
-    );
+    PSIV.init(poll_threads);
 }
 
-/// Get the poll thread record at its OTP index. A runtime without I/O has no poll threads.
+/// Get the poll thread record at its OTP index.
 // Port of erts/emulator/sys/common/erl_check_io.c:1927 (erts_create_pollset_thread),
 // OTP-29.1.1: `psiv[id].tpd = tpd`, by the thread that then waits on the record.
 pub fn erts_create_pollset_thread(
     id: i32,
     scheduler_polling: bool,
     tpd: Option<&'static ErtsThrPrgrData>,
-) -> Option<&'static ErtsPollThread> {
+) -> &'static ErtsPollThread {
     let offset = 1 + i32::from(scheduler_polling);
-    PSIV.get().map(|threads| {
-        let psi = &threads[(id + offset) as usize];
-        psi.tpd.set(tpd);
-        psi
-    })
+    let psi = &PSIV.get()[(id + offset) as usize];
+    psi.tpd.set(tpd);
+    psi
 }
 
 /// Initialize the fallback pollset (select on Darwin, poll on Linux) before the I/O threads
@@ -1025,14 +1020,15 @@ mod fallback {
         ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NONE, ERTS_POLL_EV_NVAL, ERTS_POLL_EV_OUT,
         ERTS_POLL_NOT_WOKEN, ErtsPollOp, wake_poller, woke_up,
     };
+    use arinsal_thr_progress::InitOnceStatic;
     #[cfg(target_os = "macos")]
     use rustix::event::{FdSetElement, FdSetIter, fd_set_insert, fd_set_remove};
     use std::os::fd::{IntoRawFd, RawFd};
     use std::ptr;
-    use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
 
-    static FLBK_POLLSET: OnceLock<Box<FallbackSet>> = OnceLock::new();
+    /// `flbk_pollset`, created by `erts_init_check_io`.
+    static FLBK_POLLSET: InitOnceStatic<Box<FallbackSet>> = InitOnceStatic::new();
 
     const ERTS_POLL_FD_FLG_INURQ: u16 = 1;
     const ERTS_POLL_FD_FLG_RST: u16 = 2;
@@ -1040,16 +1036,11 @@ mod fallback {
     const ERTS_FD_TABLE_EXP_THRESHOLD: i32 = 2048 * 1024;
 
     pub(super) fn set() -> &'static FallbackSet {
-        FLBK_POLLSET
-            .get()
-            .expect("erts_init_check_io has not initialized flbk_pollset")
+        FLBK_POLLSET.get()
     }
 
     pub(super) fn init() {
-        assert!(
-            FLBK_POLLSET.set(create()).is_ok(),
-            "flbk_pollset initialized twice"
-        );
+        FLBK_POLLSET.init(create());
     }
 
     fn create() -> Box<FallbackSet> {

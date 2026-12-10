@@ -9,55 +9,65 @@
 //! `tcp_inet_command`, `tcp_message`, `tcp_closed_message`), OTP-29.1.1.
 
 use crate::Pid;
-use crate::drv::{ControlBytes, DrvData, DrvPortPtr, ErlDrvEntry, ErlIOVec, Port, layout};
+use crate::drv::{DrvData, DrvPortPtr, ErlDrvEntry, ErlDrvMonitor, ErlIOVec, Port, layout};
+use crate::inet_drv_raw::write_control;
+use crate::inet_drv_raw::{BUFFER_STACK_KEY, DrvBinary, InetAsyncTmo, InetDescPtr};
+pub(crate) use crate::inet_drv_raw::{alloc_buffer, release_buffer};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem};
 use arinsal_packet::{
     HttpAtom, PacketCallbacks, PacketHttpUri, PacketOptions, PacketState, PacketType, UriType,
     packet_get_body, packet_get_length, packet_parse,
 };
 use arinsal_term::Term;
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::ffi::c_char;
+use std::mem::MaybeUninit;
+use std::ptr;
 
+use arinsal_thr_progress::InitOnceStatic;
 use std::os::fd::IntoRawFd;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 mod inet_ctl;
 pub(crate) use inet_ctl::{
-    DrvDesc, INET_ADDRESS_SIZE, INET_AF_UNSPEC, InetAddress, inet_ctl, inet_get_address,
-    inet_set_faddress,
+    INET_ADDRESS_SIZE, INET_AF_UNSPEC, InetAddress, inet_ctl, inet_get_address, inet_set_faddress,
 };
 
 // Port of inet_drv.c ERTS_INET_DRV_CONTROL_MAGIC_NUMBER, OTP-29.1.1.
 // g_inet_udp
 pub(crate) const MAGIC: i64 = 0x03f1_a300;
-const INFINITY: u32 = 0xffff_ffff;
+pub(crate) const INFINITY: u32 = 0xffff_ffff;
 const TCP_MAX_PACKET: i32 = 0x400_0000;
 
 // Port of erts/emulator/drivers/common/inet_drv.c:853-866 (tcp_add_flags bits), OTP-29.1.1.
 /// Send through the delayed-send timer.
-const TCP_ADDF_DELAY_SEND: u16 = 1;
+const TCP_ADDF_DELAY_SEND: i32 = 1;
 /// Close sent (active mode only).
-const TCP_ADDF_CLOSE_SENT: u16 = 2;
+const TCP_ADDF_CLOSE_SENT: i32 = 2;
 /// If receive fails, report `{error, closed}` (passive mode).
-const TCP_ADDF_DELAYED_CLOSE_RECV: u16 = 4;
+const TCP_ADDF_DELAYED_CLOSE_RECV: i32 = 4;
 /// If send fails, report `{error, closed}` (passive mode).
-const TCP_ADDF_DELAYED_CLOSE_SEND: u16 = 8;
+const TCP_ADDF_DELAYED_CLOSE_SEND: i32 = 8;
 /// An ECONNRESET error occurred on send or shutdown.
-const TCP_ADDF_DELAYED_ECONNRESET: u16 = 128;
+const TCP_ADDF_DELAYED_ECONNRESET: i32 = 128;
 /// Call shutdown(sock, SHUT_WR) when the queue empties.
-const TCP_ADDF_PENDING_SHUT_WR: u16 = 16;
+const TCP_ADDF_PENDING_SHUT_WR: i32 = 16;
 /// Call shutdown(sock, SHUT_RDWR) when the queue empties.
-const TCP_ADDF_PENDING_SHUT_RDWR: u16 = 32;
-const TCP_ADDF_PENDING_SHUTDOWN: u16 = TCP_ADDF_PENDING_SHUT_WR | TCP_ADDF_PENDING_SHUT_RDWR;
+const TCP_ADDF_PENDING_SHUT_RDWR: i32 = 32;
+const TCP_ADDF_PENDING_SHUTDOWN: i32 = TCP_ADDF_PENDING_SHUT_WR | TCP_ADDF_PENDING_SHUT_RDWR;
 /// Tell the user about an incoming RST.
-const TCP_ADDF_SHOW_ECONNRESET: u16 = 64;
+const TCP_ADDF_SHOW_ECONNRESET: i32 = 64;
 /// A shutdown(sock, SHUT_WR) or SHUT_RDWR was made.
-const TCP_ADDF_SHUTDOWN_WR_DONE: u16 = 256;
+const TCP_ADDF_SHUTDOWN_WR_DONE: i32 = 256;
 /// Discard driver queue on port close.
-const TCP_ADDF_LINGER_ZERO: u16 = 512;
+const TCP_ADDF_LINGER_ZERO: i32 = 512;
+/// Send from the descriptor's duplicated file instead of the port output queue.
+const TCP_ADDF_SENDFILE: i32 = 1024;
 /// Don't read ahead in packet modes.
-const TCP_ADDF_NO_READ_AHEAD: u16 = 2048;
+const TCP_ADDF_NO_READ_AHEAD: i32 = 2048;
+
+const AM_UNDEFINED: Term = Term::atom(arinsal_term::atoms::UNDEFINED);
 // Port of erts/emulator/drivers/common/inet_drv.c:1062-1067, OTP-29.1.1.
 const INET_HIGH_WATERMARK: i32 = 1024 * 8;
 const INET_LOW_WATERMARK: i32 = 1024 * 4;
@@ -65,16 +75,16 @@ const INET_INFINITY: i32 = -1;
 const INET_HIGH_MSGQ_WATERMARK: usize = 1024 * 8;
 const INET_LOW_MSGQ_WATERMARK: usize = 1024 * 4;
 
-const REQ_OPEN: i64 = 1;
-const REQ_CLOSE: i64 = 2;
-const REQ_CONNECT: i64 = 3;
+pub(crate) const REQ_OPEN: i64 = 1;
+pub(crate) const REQ_CLOSE: i64 = 2;
+pub(crate) const REQ_CONNECT: i64 = 3;
 const REQ_PEER: i64 = 4;
 const REQ_NAME: i64 = 5;
 const REQ_BIND: i64 = 6;
 const REQ_SETOPTS: i64 = 7;
 const REQ_GETOPTS: i64 = 8;
 const REQ_GETSTAT: i64 = 11;
-const REQ_FDOPEN: i64 = 13;
+pub(crate) const REQ_FDOPEN: i64 = 13;
 const REQ_GETFD: i64 = 14;
 const REQ_GETTYPE: i64 = 15;
 const REQ_GETSTATUS: i64 = 16;
@@ -85,7 +95,7 @@ const REQ_GETSERVBYNAME: i64 = 17;
 const REQ_GETSERVBYPORT: i64 = 18;
 const REQ_GETIFADDRS: i64 = 25;
 const REQ_ACCEPT: i64 = 26;
-const REQ_LISTEN: i64 = 27;
+pub(crate) const REQ_LISTEN: i64 = 27;
 const TCP_REQ_RECV: i64 = 42;
 const TCP_REQ_UNRECV: i64 = 43;
 const TCP_REQ_SHUTDOWN: i64 = 44;
@@ -95,15 +105,16 @@ const TCP_REQ_SENDFILE: i64 = 45;
 // OTP-29.1.1.
 pub(crate) const INET_TYPE_STREAM: u8 = 1;
 pub(crate) const INET_TYPE_DGRAM: u8 = 2;
-const INET_PROTO_DEFAULT: u8 = 0;
+pub(crate) const INET_PROTO_DEFAULT: u8 = 0;
 const INET_PROTO_TCP: u8 = 1;
+pub(crate) const INET_PROTO_UDP: u8 = 2;
 #[cfg(target_os = "linux")]
 const INET_PROTO_MPTCP: u8 = 4;
-const AF_INET_CODE: u8 = 1;
-const AF_INET6_CODE: u8 = 2;
+pub(crate) const AF_INET_CODE: u8 = 1;
+pub(crate) const AF_INET6_CODE: u8 = 2;
 const AF_ANY: u8 = 3;
 const AF_LOOPBACK: u8 = 4;
-const AF_LOCAL_CODE: u8 = 5;
+pub(crate) const AF_LOCAL_CODE: u8 = 5;
 
 // Port of inet_drv.c:874 (INET_OPT_* / INET_LOPT_* / TCP_OPT_*), OTP-29.1.1.
 const OPT_REUSEADDR: u8 = 0;
@@ -115,7 +126,7 @@ const OPT_OOBINLINE: u8 = 5;
 const OPT_SNDBUF: u8 = 6;
 const OPT_RCVBUF: u8 = 7;
 const OPT_PRIORITY: u8 = 8;
-const OPT_TOS: u8 = 9;
+pub(crate) const OPT_TOS: u8 = 9;
 const OPT_NODELAY: u8 = 10;
 const OPT_MULTICAST_IF: u8 = 11;
 const OPT_MULTICAST_TTL: u8 = 12;
@@ -149,13 +160,13 @@ const OPT_MSGQ_LOW: u8 = 37;
 const OPT_NETNS: u8 = 38;
 const OPT_SHOW_ECONNRESET: u8 = 39;
 const OPT_LINE: u8 = 40;
-const OPT_TCLASS: u8 = 41;
+pub(crate) const OPT_TCLASS: u8 = 41;
 #[cfg(have_so_bindtodevice)]
 const OPT_BIND_TO_DEVICE: u8 = 42;
 const OPT_RECVTOS: u8 = 43;
 const OPT_RECVTCLASS: u8 = 44;
 const OPT_PKTOPTIONS: u8 = 45;
-const OPT_TTL: u8 = 46;
+pub(crate) const OPT_TTL: u8 = 46;
 const OPT_RECVTTL: u8 = 47;
 const OPT_NOPUSH: u8 = 48;
 const OPT_READ_AHEAD: u8 = 49;
@@ -244,10 +255,17 @@ pub(crate) struct InetAtoms {
     pub(crate) sendfile: Term,
 }
 
-/// The inet driver's atoms ([`InetAtoms`]).
+/// The inet driver's atoms ([`InetAtoms`]), written by `inet_init`.
 pub(crate) fn am() -> &'static InetAtoms {
-    static AM: std::sync::OnceLock<InetAtoms> = std::sync::OnceLock::new();
-    AM.get_or_init(|| InetAtoms {
+    AM.get()
+}
+
+// Port of erts/emulator/drivers/common/inet_drv.c (the static `am_*` terms), OTP-29.1.1.
+static AM: InitOnceStatic<InetAtoms> = InitOnceStatic::new();
+
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_init: INIT_ATOM), OTP-29.1.1.
+fn init_atoms() {
+    AM.init(InetAtoms {
         inet_reply: crate::atom_cache::put("inet_reply"),
         udp_passive: crate::atom_cache::put("udp_passive"),
         udp_error: crate::atom_cache::put("udp_error"),
@@ -259,7 +277,7 @@ pub(crate) fn am() -> &'static InetAtoms {
         tcp_passive: crate::atom_cache::put("tcp_passive"),
         empty_out_q: crate::atom_cache::put("empty_out_q"),
         sendfile: crate::atom_cache::put("sendfile"),
-    })
+    });
 }
 
 /// `driver_flags` of `tcp_inet_driver_entry`: `ERL_DRV_FLAG_USE_PORT_LOCKING |
@@ -302,6 +320,9 @@ pub(crate) static INET_DRIVER_ENTRY: ErlDrvEntry = ErlDrvEntry {
 
 // Port of erts/emulator/drivers/common/inet_drv.c:4597-4689 (inet_init), OTP-29.1.1.
 fn inet_init() -> i32 {
+    let n = crate::inet_drv_raw::sysconf_iov_max();
+    IOV_MAX.init(if n > 0 { n as usize } else { 16 });
+    init_atoms();
     let mut key = -1;
     if arinsal_drv::erl_drv_thread::erl_drv_tsd_key_create(
         c"inet_buffer_stack_key".as_ptr().cast_mut(),
@@ -318,7 +339,7 @@ fn inet_init() -> i32 {
 }
 
 /// `(tcp_descriptor *) e`: the descriptor behind `drv_data`.
-fn sock_of<'a>(data: DrvData) -> &'a mut Sock {
+fn sock_of<'a>(data: DrvData) -> &'a mut TcpDescriptor {
     crate::drv::drv_data_mut(data)
 }
 
@@ -326,7 +347,7 @@ fn sock_of<'a>(data: DrvData) -> &'a mut Sock {
 /// `drv_data`; each runs with the port lock held.
 // Port of erts/emulator/drivers/common/inet_drv.c (tcp_inet_*), OTP-29.1.1.
 mod entry {
-    use super::{DrvData, DrvPortPtr, Pid, Sock, sock_of};
+    use super::{DrvData, DrvPortPtr, Pid, TcpDescriptor, sock_of};
     use crate::drv::{ErlDrvMonitor, ErlIOVec, drvport2port};
     use std::ffi::{c_char, c_uint, c_void};
 
@@ -342,18 +363,16 @@ mod entry {
 
     // Port of inet_drv.c:10862 (inet_emergency_close).
     pub(super) extern "C" fn inet_emergency_close(data: DrvData) {
-        super::inet_emergency_close(&sock_of(data).inner.inet);
+        super::inet_emergency_close(&sock_of(data).inet);
     }
 
-    // Port of inet_drv.c:11702 (tcp_inet_start).
+    // Port of inet_drv.c:11785 (tcp_inet_start).
     pub(super) extern "C" fn tcp_inet_start(
         port: DrvPortPtr,
         _args: *mut c_char,
         _opts: *mut c_void,
     ) -> DrvData {
-        // prep_tcp_inet_start: inet_start ALLOCs the descriptor.
-        let mut desc =
-            crate::drv::drv_data_alloc(arinsal_alloc::typed::ErtsAlcType::DRV, Sock::new(port));
+        let mut desc = super::prep_tcp_inet_start(port);
         if desc.is_null() {
             desc = crate::drv::ERL_DRV_ERROR_ERRNO;
         }
@@ -364,25 +383,23 @@ mod entry {
     // Port of inet_drv.c:11895 (tcp_inet_stop) and :10847 (inet_stop: FREE(desc)).
     pub(super) extern "C" fn tcp_inet_stop(data: DrvData) {
         let sock = sock_of(data);
-        let port = sock.port();
-        super::tcp_inet_stop(port, &mut sock.inner);
-        crate::drv::drv_data_free::<Sock>(arinsal_alloc::typed::ErtsAlcType::DRV, data);
+        super::tcp_inet_stop(sock.inet.port(), sock);
+        crate::drv::drv_data_free::<TcpDescriptor>(arinsal_alloc::typed::ErtsAlcType::DRV, data);
     }
 
     // Port of inet_drv.c:12708 (tcp_inet_flush).
     pub(super) extern "C" fn tcp_inet_flush(data: DrvData) {
         let sock = sock_of(data);
-        let port = sock.port();
-        super::tcp_inet_flush(port, &mut sock.inner);
+        super::tcp_inet_flush(sock.inet.port(), sock);
     }
 
     // Port of inet_drv.c:12629 (tcp_inet_command).
     pub(super) extern "C" fn tcp_inet_command(data: DrvData, buf: *mut c_char, len: usize) {
         let sock = sock_of(data);
-        let port = sock.port();
+        let port = sock.inet.port();
         super::tcp_inet_command(
             port,
-            &mut sock.inner,
+            sock,
             port.caller_data().map(Pid::from_data),
             crate::drv::output_bytes(buf, len),
         );
@@ -392,10 +409,10 @@ mod entry {
     // referenced.
     pub(super) extern "C" fn tcp_inet_commandv(data: DrvData, ev: *mut ErlIOVec) {
         let sock = sock_of(data);
-        let port = sock.port();
+        let port = sock.inet.port();
         super::tcp_inet_commandv(
             port,
-            &mut sock.inner,
+            sock,
             port.caller_data().map(Pid::from_data),
             crate::drv::outputv_ev(ev),
         );
@@ -411,36 +428,34 @@ mod entry {
         rsize: usize,
     ) -> isize {
         let sock = sock_of(data);
-        let port = sock.port();
-        let reply = super::control(
+        let port = sock.inet.port();
+        super::tcp_inet_ctl(
             port,
-            &mut sock.inner,
+            sock,
             Pid::from_data(port.caller()),
-            cmd,
+            i64::from(cmd) - super::MAGIC,
             crate::drv::control_bytes(buf, len),
-        );
-        crate::drv::ctl_reply(&reply, rbuf, rsize)
+            crate::drv::mem::deref_mut(rbuf).expect("control reply pointer"),
+            rsize,
+        )
     }
 
     // Port of inet_drv.c (tcp_inet_drv_input).
     pub(super) extern "C" fn tcp_inet_drv_input(data: DrvData, _event: *mut c_void) {
         let sock = sock_of(data);
-        let port = sock.port();
-        super::tcp_inet_input(port, &mut sock.inner);
+        super::tcp_inet_input(sock.inet.port(), sock);
     }
 
     // Port of inet_drv.c (tcp_inet_drv_output).
     pub(super) extern "C" fn tcp_inet_drv_output(data: DrvData, _event: *mut c_void) {
         let sock = sock_of(data);
-        let port = sock.port();
-        super::tcp_inet_drv_output(port, &mut sock.inner);
+        super::tcp_inet_drv_output(sock.inet.port(), sock);
     }
 
     // Port of inet_drv.c (tcp_inet_timeout).
     pub(super) extern "C" fn tcp_inet_timeout(data: DrvData) {
         let sock = sock_of(data);
-        let port = sock.port();
-        super::tcp_inet_timeout(port, &mut sock.inner);
+        super::tcp_inet_timeout(sock.inet.port(), sock);
     }
 
     // Port of inet_drv.c (inet_stop_select).
@@ -451,11 +466,11 @@ mod entry {
     // Port of inet_drv.c:12732 (tcp_inet_process_exit).
     pub(super) extern "C" fn tcp_inet_process_exit(data: DrvData, monitor: *mut ErlDrvMonitor) {
         let sock = sock_of(data);
-        let port = sock.port();
+        let port = sock.inet.port();
         let monitor = crate::drv::mem::deref(monitor.cast_const())
             .expect("process_exit passes its monitor")
             .id();
-        super::tcp_inet_process_exit(port, &mut sock.inner, monitor);
+        super::tcp_inet_process_exit(port, sock, monitor);
     }
 }
 
@@ -500,7 +515,7 @@ pub(crate) fn set_nosigpipe(fd: RawFd) {
 
 /// The busy message queue limits of a new inet port.
 // Port of erts/emulator/drivers/common/inet_drv.c:10875 (set_default_msgq_limits), OTP-29.1.1.
-pub(crate) fn set_default_msgq_limits(port: &Port) {
+pub(crate) fn set_default_msgq_limits(port: Port) {
     let mut q_high = INET_HIGH_MSGQ_WATERMARK;
     let mut q_low = INET_LOW_MSGQ_WATERMARK;
     port.busy_msgq_limits(Some(&mut q_low), Some(&mut q_high));
@@ -511,23 +526,24 @@ pub(crate) fn set_default_msgq_limits(port: &Port) {
 /// discarded (the port waited in `ERTS_PORT_SFLG_CLOSING`, `tcp_inet_flush`).
 // Port of erts/emulator/drivers/common/inet_drv.c:11895 (tcp_inet_stop) and :10847
 // (inet_stop, erl_inet_close), OTP-29.1.1.
-fn tcp_inet_stop(handle: &Port, inner: &mut Inner) {
+fn tcp_inet_stop(handle: Port, inner: &mut TcpDescriptor) {
     tcp_close_check(handle, inner);
     tcp_clear_input(inner);
     // TCP_ADDF_SENDFILE: close the dup'ed file descriptor.
-    inner.sendfile = None;
-    // inet_stop
-    erl_inet_close(handle, &mut inner.inet);
+    if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 {
+        inner.tcp_add_flags &= !TCP_ADDF_SENDFILE;
+        drop(inner.sendfile.dup_file_fd.take());
+    }
+    inet_stop(handle, &mut inner.inet);
 }
 
 /// The port is closing with output queued: discard the queue unless it is being written
 /// (FD_WRITE selected), `{linger, {true, 0}}` is set or a sendfile is in progress.
 // Port of erts/emulator/drivers/common/inet_drv.c:12708 (tcp_inet_flush), OTP-29.1.1.
-fn tcp_inet_flush(handle: &Port, inner: &mut Inner) {
+fn tcp_inet_flush(handle: Port, inner: &mut TcpDescriptor) {
     // Discard send queue to avoid hanging port (OTP-7615).
-    let discard_output = inner.inet.event_mask & FD_WRITE == 0
-        || inner.tcp_add_flags & TCP_ADDF_LINGER_ZERO != 0
-        || inner.sendfile.is_some();
+    let discard_output = inner.inet.event_mask & libc::c_long::from(FD_WRITE) == 0
+        || inner.tcp_add_flags & (TCP_ADDF_LINGER_ZERO | TCP_ADDF_SENDFILE) != 0;
     if discard_output {
         tcp_clear_output(handle, inner);
     }
@@ -536,13 +552,13 @@ fn tcp_inet_flush(handle: &Port, inner: &mut Inner) {
 /// Fail the operations waiting on a socket that closes: the accepts of a listening socket,
 /// a connect, or every queued operation of a connected one.
 // Port of erts/emulator/drivers/common/inet_drv.c:11859 (tcp_close_check), OTP-29.1.1.
-fn tcp_close_check(handle: &Port, inner: &mut Inner) {
+fn tcp_close_check(handle: Port, inner: &mut TcpDescriptor) {
     // XXX:PaN - multiple clients to handle!
     let state = inner.inet.state;
     if state == INET_STATE_ACCEPTING {
         sock_select(handle, &mut inner.inet, FD_ACCEPT, false);
         inner.inet.state = INET_STATE_LISTENING;
-        if let Some(this_op) = &inner.inet.opt {
+        if let Some(this_op) = inner.inet.async_op() {
             demonitor_op(handle, this_op);
         }
         async_error_am(handle, &mut inner.inet, "closed");
@@ -561,16 +577,10 @@ fn tcp_close_check(handle: &Port, inner: &mut Inner) {
     clean_multi_timers(handle, inner);
 }
 
-fn control(handle: &Port, inner: &mut Inner, caller: Pid, op: u32, data: &[u8]) -> ControlBytes {
-    // Port of inet_drv.c:11956 (tcp_inet_ctl subtracts the magic), OTP-29.1.1.
-    let cmd = i64::from(op).wrapping_sub(MAGIC);
-    tcp_inet_ctl(handle, inner, caller, cmd, data)
-}
-
 /// The `output` entry: the caller tag prefix, then one packet sent with `tcp_send`.
 /// Normal sockets use `tcp_inet_commandv`; distribution still uses this one.
 // Port of erts/emulator/drivers/common/inet_drv.c:12629 (tcp_inet_command), OTP-29.1.1.
-fn tcp_inet_command(handle: &Port, inner: &mut Inner, caller: Option<Pid>, buf: &[u8]) {
+fn tcp_inet_command(handle: Port, inner: &mut TcpDescriptor, caller: Option<Pid>, buf: &[u8]) {
     let Some(buf) = init_caller(&mut inner.inet, caller, buf) else {
         handle.failure_posix(libc::EINVAL);
         return;
@@ -585,7 +595,12 @@ fn tcp_inet_command(handle: &Port, inner: &mut Inner, caller: Option<Pid>, buf: 
 /// The `outputv` entry: the caller tag prefix is in `ev.iov[1]`, the packet is everything
 /// after it, with refc binaries referenced.
 // Port of erts/emulator/drivers/common/inet_drv.c:12657 (tcp_inet_commandv), OTP-29.1.1.
-fn tcp_inet_commandv(handle: &Port, inner: &mut Inner, caller: Option<Pid>, ev: &mut ErlIOVec) {
+fn tcp_inet_commandv(
+    handle: Port,
+    inner: &mut TcpDescriptor,
+    caller: Option<Pid>,
+    ev: &mut ErlIOVec,
+) {
     if !init_caller_iov(&mut inner.inet, caller, ev) {
         handle.failure_posix(libc::EINVAL);
         return;
@@ -611,10 +626,10 @@ fn tcp_inet_commandv(handle: &Port, inner: &mut Inner, caller: Option<Pid>, ev: 
 
 /// `if (desc->busy_on_send) { cancel_multi_timer(desc, port, &tcp_inet_send_timeout);
 /// desc->busy_on_send = 0; }`.
-fn cancel_send_timer(port: &Port, inner: &mut Inner) {
-    if inner.busy_on_send {
-        cancel_multi_timer(port, inner, MultiTimerFunction::SendTimeout);
-        inner.busy_on_send = false;
+fn cancel_send_timer(port: Port, inner: &mut TcpDescriptor) {
+    if inner.busy_on_send != 0 {
+        cancel_multi_timer(port, inner, tcp_inet_send_timeout);
+        inner.busy_on_send = 0;
     }
 }
 
@@ -645,7 +660,7 @@ fn tcp_packet_header(htype: i32, len: usize) -> ([u8; 4], usize) {
 /// 1: the reply is pending or was sent; 0: queued below the watermark.
 // Port of erts/emulator/drivers/common/inet_drv.c:13773-13793 (tcp_sendv) and :13883-13903
 // (tcp_send), OTP-29.1.1.
-fn tcp_check_high(handle: &Port, inner: &mut Inner, queued: usize) -> i32 {
+fn tcp_check_high(handle: Port, inner: &mut TcpDescriptor, queued: usize) -> i32 {
     if queued < inner.high.max(0) as usize {
         return 0;
     }
@@ -658,13 +673,13 @@ fn tcp_check_high(handle: &Port, inner: &mut Inner, queued: usize) -> i32 {
     inner.inet.state |= INET_F_BUSY;
     handle.set_busy_port(true);
     if inner.send_timeout as u32 != INFINITY {
-        inner.busy_on_send = true;
+        inner.busy_on_send = 1;
         add_multi_timer(
             handle,
             inner,
-            None,
+            Term::atom(arinsal_term::atoms::UNDEFINED),
             inner.send_timeout as u32,
-            MultiTimerFunction::SendTimeout,
+            tcp_inet_send_timeout,
         );
     }
     1
@@ -674,13 +689,13 @@ fn tcp_check_high(handle: &Port, inner: &mut Inner, queued: usize) -> i32 {
 /// (the reply waits in `desc->caller`) or `{error, timeout}` was sent, -1 when the send
 /// failed and `tcp_send_error` ran.
 // Port of erts/emulator/drivers/common/inet_drv.c:13736 (tcp_sendv), OTP-29.1.1.
-fn tcp_sendv(handle: &Port, inner: &mut Inner, ev: &mut ErlIOVec) -> i32 {
+fn tcp_sendv(handle: Port, inner: &mut TcpDescriptor, ev: &mut ErlIOVec) -> i32 {
     let len = ev.size;
     let (buf, h_len) = tcp_packet_header(inner.inet.htype, len);
     inet_output_count(&mut inner.inet, len + h_len);
     crate::drv::mem::iovec_with_header(ev, &buf[..h_len], |ev| {
         let sz = handle.sizeq();
-        if inner.sendfile.is_some() || sz > 0 {
+        if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 || sz > 0 {
             handle.driver_enqv(ev, 0, false);
             return tcp_check_high(handle, inner, sz + ev.size);
         }
@@ -693,10 +708,16 @@ fn tcp_sendv(handle: &Port, inner: &mut Inner, ev: &mut ErlIOVec) -> i32 {
             0
         } else if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
             handle.driver_enqv(ev, 0, false);
-            add_multi_timer(handle, inner, None, 0, MultiTimerFunction::DelaySend);
+            add_multi_timer(
+                handle,
+                inner,
+                Term::atom(arinsal_term::atoms::UNDEFINED),
+                0,
+                tcp_inet_delay_send,
+            );
             return 0;
         } else {
-            let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+            let fd = inner.inet.s.as_raw_fd();
             let n = sock_sendv(fd, crate::drv::mem::iovec_send_slice(ev, max_vsize()));
             if n < 0 {
                 let err = last_errno();
@@ -720,13 +741,13 @@ fn tcp_sendv(handle: &Port, inner: &mut Inner, ev: &mut ErlIOVec) -> i32 {
 
 /// Send one buffer without blocking; returns as `tcp_sendv`.
 // Port of erts/emulator/drivers/common/inet_drv.c:13852 (tcp_send), OTP-29.1.1.
-fn tcp_send(handle: &Port, inner: &mut Inner, ptr: &[u8]) -> i32 {
+fn tcp_send(handle: Port, inner: &mut TcpDescriptor, ptr: &[u8]) -> i32 {
     let len = ptr.len();
     let (buf, h_len) = tcp_packet_header(inner.inet.htype, len);
     let buf = &buf[..h_len];
     inet_output_count(&mut inner.inet, len + h_len);
     let sz = handle.sizeq();
-    if inner.sendfile.is_some() || sz > 0 {
+    if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 || sz > 0 {
         if h_len > 0 {
             handle.enq(buf);
         }
@@ -737,7 +758,7 @@ fn tcp_send(handle: &Port, inner: &mut Inner, ptr: &[u8]) -> i32 {
     if h_len == 0 && len == 0 {
         return 0;
     }
-    let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let fd = inner.inet.s.as_raw_fd();
     let n = if inet_ignored(&inner.inet) {
         inner.inet.flags |= INET_IGNORE_WRITE;
         0
@@ -782,7 +803,7 @@ fn tcp_send(handle: &Port, inner: &mut Inner, ptr: &[u8]) -> i32 {
 
 /// An EPIPE that is not the result of our own shutdown(write) is a reset by the peer.
 // Port of erts/emulator/drivers/common/inet_drv.c:13690 (tcp_send_error), OTP-29.1.1.
-fn tcp_send_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
+fn tcp_send_error(handle: Port, inner: &mut TcpDescriptor, err: i32) -> i32 {
     let err = if err == libc::EPIPE && inner.tcp_add_flags & TCP_ADDF_SHUTDOWN_WR_DONE == 0 {
         libc::ECONNRESET
     } else {
@@ -792,7 +813,7 @@ fn tcp_send_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:13722 (tcp_shutdown_error), OTP-29.1.1.
-fn tcp_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
+fn tcp_shutdown_error(handle: Port, inner: &mut TcpDescriptor, err: i32) -> i32 {
     tcp_send_or_shutdown_error(handle, inner, err)
 }
 
@@ -802,7 +823,7 @@ fn tcp_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
 /// `desc->caller` (`init_caller`), else the busy sender's.
 // Port of erts/emulator/drivers/common/inet_drv.c:13613 (tcp_send_or_shutdown_error),
 // OTP-29.1.1.
-fn tcp_send_or_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
+fn tcp_send_or_shutdown_error(handle: Port, inner: &mut TcpDescriptor, err: i32) -> i32 {
     let show_econnreset =
         err == libc::ECONNRESET && inner.tcp_add_flags & TCP_ADDF_SHOW_ECONNRESET != 0;
     // If the port is busy, we must do some clean-up before proceeding.
@@ -813,13 +834,13 @@ fn tcp_send_or_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> i32
     }
     if inner.inet.active != INET_PASSIVE {
         let err_atom = if show_econnreset {
-            tcp_error_message(handle, errno_name(err));
-            errno_name(err)
+            tcp_error_message(handle, "econnreset");
+            "econnreset"
         } else {
             "closed"
         };
         tcp_closed_message(handle, inner);
-        if inner.sendfile.is_none() {
+        if inner.tcp_add_flags & TCP_ADDF_SENDFILE == 0 {
             inet_reply_error_am(handle, &mut inner.inet, err_atom);
         }
         if inner.inet.exitf != 0 {
@@ -831,13 +852,13 @@ fn tcp_send_or_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> i32
         // Fails the queued operations (a blocked receiver gets {error, closed}) and cancels
         // the multi timers, before the busy sender is answered.
         tcp_close_check(handle, inner);
-        if inner.inet.caller.is_none() {
+        if !inner.inet.caller.is_pid() {
             // No blocking send op to reply to right now: the next send returns
             // {error, closed} rather than {error, enotconn}.
             inner.tcp_add_flags |= TCP_ADDF_DELAYED_CLOSE_SEND;
-        } else if inner.sendfile.is_none() {
+        } else if inner.tcp_add_flags & TCP_ADDF_SENDFILE == 0 {
             let reason = if show_econnreset {
-                errno_name(err)
+                "econnreset"
             } else {
                 "closed"
             };
@@ -857,118 +878,145 @@ fn tcp_send_or_shutdown_error(handle: &Port, inner: &mut Inner, err: i32) -> i32
 
 // Port of erts/emulator/drivers/common/inet_drv.c:11956 (tcp_inet_ctl), OTP-29.1.1.
 fn tcp_inet_ctl(
-    handle: &Port,
-    inner: &mut Inner,
+    handle: Port,
+    inner: &mut TcpDescriptor,
     caller: Pid,
     cmd: i64,
     data: &[u8],
-) -> ControlBytes {
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     match cmd {
-        REQ_OPEN => open_socket(inner, data).into(),
-        REQ_FDOPEN => fdopen_socket(inner, data).into(),
+        REQ_OPEN => open_socket(inner, data, rbuf, rsize),
+        REQ_FDOPEN => fdopen_socket(inner, data, rbuf, rsize),
         REQ_CLOSE => {
             // Port of inet_drv.c:12259 (INET_REQ_CLOSE: tcp_close_check, tcp_desc_close),
             // OTP-29.1.1.
             tcp_close_check(handle, inner);
             tcp_desc_close(handle, inner);
-            ok_small()
+            ctl_reply_ok(rbuf, rsize)
         }
-        REQ_LISTEN => listen_socket(inner, data).into(),
-        REQ_CONNECT => connect_socket(handle, inner, data).into(),
-        REQ_ACCEPT => accept_socket(handle, inner, caller, data).into(),
-        TCP_REQ_RECV => recv_req(handle, inner, data).into(),
-        TCP_REQ_UNRECV => unrecv_req(handle, inner, data),
-        TCP_REQ_SHUTDOWN => shutdown_sock(handle, inner, data).into(),
-        TCP_REQ_SENDFILE => sendfile_req(handle, inner, data).into(),
-        _ => inet_ctl(handle, DrvDesc::Tcp(inner), caller, cmd, data),
+        REQ_LISTEN => listen_socket(inner, data, rbuf, rsize),
+        REQ_CONNECT => connect_socket(handle, inner, data, rbuf, rsize),
+        REQ_ACCEPT => accept_socket(handle, inner, caller, data, rbuf, rsize),
+        TCP_REQ_RECV => recv_req(handle, inner, data, rbuf, rsize),
+        TCP_REQ_UNRECV => unrecv_req(handle, inner, data, rbuf, rsize),
+        TCP_REQ_SHUTDOWN => shutdown_sock(handle, inner, data, rbuf, rsize),
+        TCP_REQ_SENDFILE => sendfile_req(handle, inner, data, rbuf, rsize),
+        _ => inet_ctl(
+            handle,
+            InetDescPtr::tcp(inner),
+            caller,
+            cmd,
+            data,
+            rbuf,
+            rsize,
+        ),
     }
 }
 
 /// Port of inet_drv.c (inet_ctl INET_REQ_GETSERVBYNAME), OTP-29.1.1: `L1 Name L2 Proto`.
-fn servbyname_req(data: &[u8]) -> Vec<u8> {
+fn servbyname_req(data: &[u8], rbuf: &mut *mut c_char, rsize: usize) -> isize {
     if data.len() < 2 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let n = usize::from(data[0]);
     // The `=` makes the test include the next length byte.
     if n >= data.len() - 1 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let name = &data[1..1 + n];
     let rest = &data[1 + n..];
     let m = usize::from(rest[0]);
     if m > rest.len() - 1 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let proto = &rest[1..1 + m];
     let (Ok(name), Ok(proto)) = (std::ffi::CString::new(name), std::ffi::CString::new(proto))
     else {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     };
     match arinsal_nif_socket::servbyname(&name, &proto) {
-        Some(port) => ok_bytes(&port.to_be_bytes()),
-        None => err_bytes("einval"),
+        Some(port) => ctl_reply(INET_REP_OK, &port.to_be_bytes(), rbuf, rsize),
+        None => ctl_error(libc::EINVAL, rbuf, rsize),
     }
 }
 
 /// Port of inet_drv.c (inet_ctl INET_REQ_GETSERVBYPORT), OTP-29.1.1: `P1 P0 L1 Proto`.
-fn servbyport_req(data: &[u8]) -> Vec<u8> {
+fn servbyport_req(data: &[u8], rbuf: &mut *mut c_char, rsize: usize) -> isize {
     if data.len() < 3 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let port = u16::from_be_bytes([data[0], data[1]]);
     let n = usize::from(data[2]);
     if n > data.len() - 3 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let Ok(proto) = std::ffi::CString::new(&data[3..3 + n]) else {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     };
     match arinsal_nif_socket::servbyport(port, &proto) {
-        Some(name) => ok_bytes(name.as_bytes()),
-        None => err_bytes("einval"),
+        Some(name) => ctl_reply(INET_REP_OK, name.as_bytes(), rbuf, rsize),
+        None => ctl_error(libc::EINVAL, rbuf, rsize),
     }
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:11961 (tcp_inet_ctl INET_REQ_OPEN),
 // OTP-29.1.1.
-fn open_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn open_socket(
+    inner: &mut TcpDescriptor,
+    data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     if data.len() != 3 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let domain = match data[0] {
         AF_INET_CODE => libc::AF_INET,
         AF_INET6_CODE => libc::AF_INET6,
         AF_LOCAL_CODE => libc::AF_UNIX,
-        _ => return err_bytes("eafnosupport"),
+        _ => return ctl_xerror("eafnosupport", rbuf, rsize),
     };
     if data[1] != INET_TYPE_STREAM {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let protocol = match data[2] {
         INET_PROTO_DEFAULT => 0,
         INET_PROTO_TCP => libc::IPPROTO_TCP,
         #[cfg(target_os = "linux")]
         INET_PROTO_MPTCP => libc::IPPROTO_MPTCP,
-        _ => return err_bytes("eprotonosupport"),
+        _ => return ctl_xerror("eprotonosupport", rbuf, rsize),
     };
-    inet_ctl_open(&mut inner.inet, domain, libc::SOCK_STREAM, protocol)
+    inet_ctl_open(
+        &mut inner.inet,
+        domain,
+        libc::SOCK_STREAM,
+        protocol,
+        rbuf,
+        rsize,
+    )
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:12003 (tcp_inet_ctl INET_REQ_FDOPEN),
 // OTP-29.1.1.
-fn fdopen_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn fdopen_socket(
+    inner: &mut TcpDescriptor,
+    data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     if data.len() != 6 && data.len() != 10 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let domain = match data[0] {
         AF_INET_CODE => libc::AF_INET,
         AF_INET6_CODE => libc::AF_INET6,
         AF_LOCAL_CODE => libc::AF_UNIX,
-        _ => return err_bytes("eafnosupport"),
+        _ => return ctl_xerror("eafnosupport", rbuf, rsize),
     };
     if data[1] != INET_TYPE_STREAM {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let bound = data.len() == 6 || get_int32(&data[6..]) != 0;
     inet_ctl_fdopen(
@@ -977,6 +1025,8 @@ fn fdopen_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
         libc::SOCK_STREAM,
         get_int32(&data[2..]),
         bound,
+        rbuf,
+        rsize,
     )
 }
 
@@ -991,26 +1041,28 @@ pub(crate) fn inet_ctl_open(
     domain: i32,
     ty: i32,
     protocol: i32,
-) -> Vec<u8> {
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     if desc.state != INET_STATE_CLOSED {
-        return err_bytes("exbadseq");
+        return ctl_xerror("exbadseq", rbuf, rsize);
     }
-    let fd = match open_inet_socket(
-        domain,
-        ty,
-        protocol,
-        desc.netns.as_deref().map(Vec::as_slice),
-    ) {
+    #[cfg(target_os = "linux")]
+    let netns = crate::drv::mem::cstr(desc.netns).map(std::ffi::CStr::to_bytes);
+    #[cfg(not(target_os = "linux"))]
+    let netns = None;
+    let fd = match open_inet_socket(domain, ty, protocol, netns) {
         Ok(fd) => fd,
-        Err(error) => return err_bytes(errno_name(error)),
+        Err(error) => return ctl_error(error, rbuf, rsize),
     };
     set_nonblock(fd.as_raw_fd());
     set_nosigpipe(fd.as_raw_fd());
-    desc.s = Some(SockFd::new(fd));
+    desc.s = SockFd::new(fd);
+    desc.event = libc::c_long::from(desc.s.as_raw_fd());
     desc.state = INET_STATE_OPEN;
     desc.stype = ty;
     desc.sfamily = domain;
-    ok_bytes(&[])
+    ctl_reply_ok(rbuf, rsize)
 }
 
 /// Take an open (and optionally bound) socket of the right type as the port's socket. The
@@ -1022,28 +1074,30 @@ pub(crate) fn inet_ctl_fdopen(
     ty: i32,
     s: RawFd,
     bound: bool,
-) -> Vec<u8> {
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     if bound {
         // Check that it is a socket and that the socket is bound.
         let mut name: libc::sockaddr_storage = zeroed();
         let rc = crate::inet_drv_raw::sock_name(s, &mut name);
         if rc < 0 {
-            return err_bytes(errno_name(last_errno()));
+            return ctl_error(last_errno(), rbuf, rsize);
         }
         if i32::from(name.ss_family) != domain {
-            return err_bytes("einval");
+            return ctl_error(libc::EINVAL, rbuf, rsize);
         }
     }
     // `desc->s = s` replaces the socket without closing the one before (C keeps no other
     // reference to it).
-    desc.s = None;
+    desc.s = SockFd { fd: s };
+    desc.event = libc::c_long::from(s);
     // sock_create_event: the socket itself, INVALID_EVENT for INVALID_SOCKET.
     if s == -1 {
-        return err_bytes(errno_name(last_errno()));
+        return ctl_error(last_errno(), rbuf, rsize);
     }
     set_nonblock(s);
     set_nosigpipe(s);
-    desc.s = Some(SockFd { fd: s });
     desc.state = INET_STATE_OPEN;
     if ty == libc::SOCK_STREAM {
         // Check if connected.
@@ -1055,91 +1109,102 @@ pub(crate) fn inet_ctl_fdopen(
     }
     // Used to prevent a real close since the fd probably comes from an external wrapper
     // program, so it is not certain that we can open it again.
-    desc.prebound = true;
+    desc.prebound = 1;
     desc.stype = ty;
     desc.sfamily = domain;
-    ok_bytes(&[])
+    ctl_reply_ok(rbuf, rsize)
 }
 
 /// `INET_REQ_GETFD`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11205 (inet_ctl INET_REQ_GETFD), OTP-29.1.1.
-pub(crate) fn inet_getfd(desc: &InetDescriptor) -> Vec<u8> {
+fn inet_getfd(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isize {
     if !is_open(desc) {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
-    let s = desc.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-    ok_bytes(&s.to_be_bytes())
+    let s = desc.s.as_raw_fd();
+    ctl_reply(INET_REP_OK, &s.to_be_bytes(), rbuf, rsize)
 }
 
 /// `INET_REQ_GETTYPE`: the `INET_AF_*` of `sfamily` and the `INET_TYPE_*` of `stype`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11165 (inet_ctl INET_REQ_GETTYPE),
 // OTP-29.1.1.
-pub(crate) fn inet_gettype(desc: &InetDescriptor) -> Vec<u8> {
+fn inet_gettype(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isize {
     let family = match desc.sfamily {
         libc::AF_INET => AF_INET_CODE,
         libc::AF_INET6 => AF_INET6_CODE,
         libc::AF_UNIX => AF_LOCAL_CODE,
-        _ => return err_bytes("einval"),
+        _ => return ctl_error(libc::EINVAL, rbuf, rsize),
     };
     let ty = match desc.stype {
         libc::SOCK_STREAM => INET_TYPE_STREAM,
         libc::SOCK_DGRAM => INET_TYPE_DGRAM,
-        _ => return err_bytes("einval"),
+        _ => return ctl_error(libc::EINVAL, rbuf, rsize),
     };
-    let mut out = Vec::with_capacity(8);
-    put_u32(&mut out, u32::from(family));
-    put_u32(&mut out, u32::from(ty));
-    ok_bytes(&out)
+    let mut out = [0; 8];
+    out[..4].copy_from_slice(&u32::from(family).to_be_bytes());
+    out[4..].copy_from_slice(&u32::from(ty).to_be_bytes());
+    ctl_reply(INET_REP_OK, &out, rbuf, rsize)
 }
 
-fn listen_socket(inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn listen_socket(
+    inner: &mut TcpDescriptor,
+    data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     // Port of inet_drv.c:12042 (INET_REQ_LISTEN), OTP-29.1.1.
     if inner.inet.state == INET_STATE_CLOSED || !is_open(&inner.inet) {
-        return err_bytes("exbadport");
+        return ctl_xerror("exbadport", rbuf, rsize);
     }
     if data.len() != 2 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let backlog = i16::from_be_bytes([data[0], data[1]]) as i32;
     // `desc->inet.s`: an open descriptor has its socket.
-    let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let fd = inner.inet.s.as_raw_fd();
     // SAFETY: fd is the socket this descriptor owns.
     let rc = unsafe { libc::listen(fd, backlog) };
     if rc < 0 {
-        return err_bytes(errno_name(last_errno()));
+        return ctl_error(last_errno(), rbuf, rsize);
     }
     inner.inet.state = INET_STATE_LISTENING;
-    ok_bytes(&[])
+    ctl_reply_ok(rbuf, rsize)
 }
 
-fn connect_socket(handle: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn connect_socket(
+    handle: Port,
+    inner: &mut TcpDescriptor,
+    data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     // Port of inet_drv.c:12064 (INET_REQ_CONNECT), OTP-29.1.1.
     if !is_open(&inner.inet) {
-        return err_bytes("exbadport");
+        return ctl_xerror("exbadport", rbuf, rsize);
     }
     if is_connected(&inner.inet) {
-        return err_bytes("eisconn");
+        return ctl_error(libc::EISCONN, rbuf, rsize);
     }
     if is_connecting(&inner.inet) {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     if data.len() < 6 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let timeout = u32::from_be_bytes(data[0..4].try_into().unwrap());
     let mut buf = &data[4..];
     let len = match inet_set_faddress(inner.inet.sfamily, &mut inner.inet.remote, &mut buf) {
         Ok(len) => len,
-        Err(xerror) => return err_bytes(xerror),
+        Err(xerror) => return ctl_xerror(xerror, rbuf, rsize),
     };
-    let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let fd = inner.inet.s.as_raw_fd();
     let rc = crate::inet_drv_raw::sock_connect(fd, &inner.inet.remote, len);
     if rc == 0 {
         inner.inet.state = INET_STATE_CONNECTED;
         if inner.inet.active != INET_PASSIVE {
             sock_select(handle, &mut inner.inet, FD_READ | FD_CLOSE, true);
         }
-        return ok_bytes(&[]);
+        return ctl_reply_ok(rbuf, rsize);
     }
     let err = last_errno();
     // Port of inet_drv.c:12098-12114 (EINPROGRESS → sock_select FD_CONNECT and
@@ -1149,14 +1214,14 @@ fn connect_socket(handle: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
         sock_select(handle, &mut inner.inet, FD_CONNECT, true);
         inner.inet.state = INET_STATE_CONNECTING;
         if timeout != INFINITY {
-            crate::port::io::driver_set_timer(handle, u64::from(timeout));
+            crate::port::io::driver_set_timer(&handle, u64::from(timeout));
         }
         // erts ignores the result: an open socket that is not connecting has no queued op,
         // so the queue is never full here (C leaves the reply id unset if it were).
-        let id = enq_async(handle, &mut inner.inet).unwrap_or_default();
-        return ok_bytes(&id.to_be_bytes());
+        let id = enq_async(handle, &mut inner.inet, REQ_CONNECT as i32).unwrap_or_default();
+        return ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize);
     }
-    err_bytes(errno_name(err))
+    ctl_error(err, rbuf, rsize)
 }
 
 /// `INET_REQ_ACCEPT`: a listening socket accepts at once or enters `INET_STATE_ACCEPTING`
@@ -1164,108 +1229,121 @@ fn connect_socket(handle: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
 /// queue (`INET_STATE_MULTI_ACCEPTING`), where every further one is appended. Each waiting
 /// acceptor is monitored.
 // Port of erts/emulator/drivers/common/inet_drv.c:12144-12256 (INET_REQ_ACCEPT), OTP-29.1.1.
-fn accept_socket(handle: &Port, inner: &mut Inner, caller: Pid, data: &[u8]) -> Vec<u8> {
+fn accept_socket(
+    handle: Port,
+    inner: &mut TcpDescriptor,
+    caller: Pid,
+    data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     let state = inner.inet.state;
     if (state != INET_STATE_LISTENING
         && state != INET_STATE_ACCEPTING
         && state != INET_STATE_MULTI_ACCEPTING)
         || data.len() != 4
     {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let timeout = u32::from_be_bytes(data[0..4].try_into().unwrap());
     match state {
         INET_STATE_ACCEPTING => {
             let Some(monitor) = handle.monitor(caller.data()) else {
-                return err_bytes("noproc");
+                return ctl_xerror("noproc", rbuf, rsize);
             };
             // deq_async_w_tmo + enq_old_multi_op: the single acceptor heads the queue with
             // the time its driver timer has left as its multi-timer.
             if let Some(mut old) = deq_async(&mut inner.inet) {
-                let mut omtd = None;
-                if old.tmo != Tmo::Value(INFINITY) {
-                    let time_left = crate::port::io::driver_read_timer(handle);
-                    crate::port::io::driver_cancel_timer(handle);
+                let mut omtd = ptr::null_mut();
+                if old.tmo.value() != INFINITY {
+                    let time_left = crate::port::io::driver_read_timer(&handle);
+                    crate::port::io::driver_cancel_timer(&handle);
                     let time_left = if time_left == 0 { 1 } else { time_left };
-                    omtd = Some(add_multi_timer(
+                    omtd = add_multi_timer(
                         handle,
                         inner,
-                        Some(old.caller),
+                        old.caller.into(),
                         u32::try_from(time_left).unwrap_or(u32::MAX),
-                        MultiTimerFunction::MultiTimeout,
-                    ));
+                        tcp_inet_multi_timeout,
+                    );
                 }
-                old.tmo = Tmo::Mtd(omtd);
+                old.tmo = InetAsyncTmo { mtd: omtd };
                 enq_old_multi_op(inner, old);
             }
-            let mut mtd = None;
+            let mut mtd = ptr::null_mut();
             if timeout != INFINITY {
-                mtd = Some(add_multi_timer(
+                mtd = add_multi_timer(
                     handle,
                     inner,
-                    Some(caller),
+                    caller.into(),
                     timeout,
-                    MultiTimerFunction::MultiTimeout,
-                ));
+                    tcp_inet_multi_timeout,
+                );
             }
             let id = enq_multi_op(inner, caller, mtd, monitor);
             inner.inet.state = INET_STATE_MULTI_ACCEPTING;
-            ok_bytes(&id.to_be_bytes())
+            ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize)
         }
         INET_STATE_MULTI_ACCEPTING => {
             let Some(monitor) = handle.monitor(caller.data()) else {
-                return err_bytes("noproc");
+                return ctl_xerror("noproc", rbuf, rsize);
             };
-            let mut mtd = None;
+            let mut mtd = ptr::null_mut();
             if timeout != INFINITY {
-                mtd = Some(add_multi_timer(
+                mtd = add_multi_timer(
                     handle,
                     inner,
-                    Some(caller),
+                    caller.into(),
                     timeout,
-                    MultiTimerFunction::MultiTimeout,
-                ));
+                    tcp_inet_multi_timeout,
+                );
             }
             let id = enq_multi_op(inner, caller, mtd, monitor);
-            ok_bytes(&id.to_be_bytes())
+            ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize)
         }
         _ => match sock_accept(inner) {
             Err(err) if err == libc::EAGAIN || err == libc::EWOULDBLOCK => {
                 let Some(monitor) = handle.monitor(caller.data()) else {
-                    return err_bytes("noproc");
+                    return ctl_xerror("noproc", rbuf, rsize);
                 };
                 // A listening socket has no queued op: the queue is never full here.
-                let id = enq_async_w_tmo(handle, &mut inner.inet, timeout, Some(monitor))
-                    .unwrap_or_default();
+                let id = enq_async_w_tmo(
+                    handle,
+                    &mut inner.inet,
+                    REQ_ACCEPT as i32,
+                    timeout,
+                    Some(monitor),
+                )
+                .unwrap_or_default();
                 inner.inet.state = INET_STATE_ACCEPTING;
                 sock_select(handle, &mut inner.inet, FD_ACCEPT, true);
                 if timeout != INFINITY {
-                    crate::port::io::driver_set_timer(handle, u64::from(timeout));
+                    crate::port::io::driver_set_timer(&handle, u64::from(timeout));
                 }
-                ok_bytes(&id.to_be_bytes())
+                ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize)
             }
-            Err(err) => err_bytes(errno_name(err)),
+            Err(err) => ctl_error(err, rbuf, rsize),
             Ok(fd) => {
                 let Ok(port2) = tcp_inet_copy(handle, inner, fd, caller) else {
-                    return err_bytes("system_limit");
+                    return ctl_error(INET_ERRNO_SYSTEM_LIMIT, rbuf, rsize);
                 };
-                let id = enq_async(handle, &mut inner.inet).unwrap_or_default();
+                let id = enq_async(handle, &mut inner.inet, REQ_ACCEPT as i32).unwrap_or_default();
                 async_ok_port(handle, &mut inner.inet, port2);
-                ok_bytes(&id.to_be_bytes())
+                ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize)
             }
         },
     }
 }
 
 /// `driver_get_monitored_process`: the process a fired driver monitor watched.
-fn monitored_process(handle: &Port, monitor: u64) -> Option<Pid> {
-    crate::port::io::monitored_process(handle, monitor).map(Pid::from_internal)
+fn monitored_process(handle: Port, monitor: u64) -> Option<Pid> {
+    crate::port::io::monitored_process(&handle, monitor).map(Pid::from_internal)
 }
 
 /// A monitored acceptor exited: a multi-acceptor leaves the queue (the listener returns to
 /// `INET_STATE_LISTENING` once it is empty); the single acceptor's op and timer go.
 // Port of erts/emulator/drivers/common/inet_drv.c:12732 (tcp_inet_process_exit), OTP-29.1.1.
-fn tcp_inet_process_exit(handle: &Port, inner: &mut Inner, monitor: u64) {
+fn tcp_inet_process_exit(handle: Port, inner: &mut TcpDescriptor, monitor: u64) {
     let state = inner.inet.state;
     if state & INET_STATE_MULTI_ACCEPTING == INET_STATE_MULTI_ACCEPTING {
         let Some(who) = monitored_process(handle, monitor) else {
@@ -1274,26 +1352,29 @@ fn tcp_inet_process_exit(handle: &Port, inner: &mut Inner, monitor: u64) {
         let Some(op) = remove_multi_op(inner, who) else {
             return;
         };
-        if let Tmo::Mtd(Some(timeout)) = op.tmo {
+        let timeout = op.tmo.mtd();
+        if !timeout.is_null() {
             remove_multi_timer(handle, inner, timeout);
         }
-        if inner.multi.is_none() {
+        if inner.multi_first.is_null() {
             sock_select(handle, &mut inner.inet, FD_ACCEPT, false);
             // Restore state.
             inner.inet.state = INET_STATE_LISTENING;
         }
     } else if state & INET_STATE_ACCEPTING == INET_STATE_ACCEPTING {
         deq_async(&mut inner.inet);
-        crate::port::io::driver_cancel_timer(handle);
+        crate::port::io::driver_cancel_timer(&handle);
         sock_select(handle, &mut inner.inet, FD_ACCEPT, false);
         inner.inet.state = INET_STATE_LISTENING;
     }
 }
 
 /// `sock_accept` on the listening socket, the accepted socket non-blocking.
-fn sock_accept(inner: &Inner) -> Result<OwnedFd, i32> {
-    let listening = inner.inet.s.as_ref().ok_or(libc::EBADF)?;
-    match crate::port::accept_cloexec(listening) {
+fn sock_accept(inner: &TcpDescriptor) -> Result<OwnedFd, i32> {
+    if inner.inet.s.as_raw_fd() == -1 {
+        return Err(libc::EBADF);
+    }
+    match crate::port::accept_cloexec(&inner.inet.s) {
         Ok(accepted) => {
             set_nonblock(accepted.as_raw_fd());
             set_nosigpipe(accepted.as_raw_fd());
@@ -1306,49 +1387,55 @@ fn sock_accept(inner: &Inner) -> Result<OwnedFd, i32> {
 /// A port for an accepted socket, owned by `owner`, with the listener's options; its id.
 /// `Err` is `INET_ERRNO_SYSTEM_LIMIT` (`driver_create_port` failed; the socket closes).
 // Port of erts/emulator/drivers/common/inet_drv.c:11795 (tcp_inet_copy), OTP-29.1.1.
-fn tcp_inet_copy(handle: &Port, inner: &Inner, fd: OwnedFd, owner: Pid) -> Result<Term, ()> {
-    let name = handle.port_name();
-    let mut fd = Some(fd);
-    let created = crate::port::io::create_port(handle, owner.data(), &name, |port| {
-        // prep_tcp_inet_start, then the inherited flags.
-        let mut copy_desc = Inner::default();
-        copy_desc.inet.s = fd.take().map(SockFd::new);
-        copy_desc.inet.state = INET_STATE_CONNECTED;
-        copy_desc.inet.mode = inner.inet.mode;
-        copy_desc.inet.exitf = inner.inet.exitf;
-        copy_desc.inet.deliver = inner.inet.deliver;
-        copy_desc.inet.htype = inner.inet.htype;
-        copy_desc.inet.psize = inner.inet.psize;
-        copy_desc.inet.stype = inner.inet.stype;
-        copy_desc.inet.sfamily = inner.inet.sfamily;
-        copy_desc.inet.hsz = inner.inet.hsz;
-        copy_desc.inet.bufsz = inner.inet.bufsz;
-        copy_desc.high = inner.high;
-        copy_desc.low = inner.low;
-        copy_desc.send_timeout = inner.send_timeout;
-        copy_desc.send_timeout_close = inner.send_timeout_close;
-        copy_desc.tcp_add_flags = inner.tcp_add_flags
-            & (TCP_ADDF_SHOW_ECONNRESET | TCP_ADDF_LINGER_ZERO | TCP_ADDF_NO_READ_AHEAD);
-        // Read the busy msgq limits of the parent, write the same to the child.
-        let (mut q_low, mut q_high) = (0, 0);
-        handle.busy_msgq_limits(Some(&mut q_low), Some(&mut q_high));
-        port.busy_msgq_limits(Some(&mut q_low), Some(&mut q_high));
-        // driver_create_port(..., (ErlDrvData) copy_desc).
-        let desc = crate::drv::drv_data_alloc(
-            arinsal_alloc::typed::ErtsAlcType::DRV,
-            Sock::with_inner(port.handle(), copy_desc),
-        );
-        port.adopt(desc as usize);
-    });
-    created.map(|port| port.id()).ok_or(())
+fn tcp_inet_copy(handle: Port, inner: &TcpDescriptor, fd: OwnedFd, owner: Pid) -> Result<Term, ()> {
+    let desc = prep_tcp_inet_start(inner.inet.port);
+    if desc.is_null() {
+        return Err(());
+    }
+    let copy_desc = sock_of(desc);
+    copy_desc.inet.s = SockFd { fd: fd.as_raw_fd() };
+    copy_desc.inet.event = libc::c_long::from(fd.as_raw_fd());
+    copy_desc.inet.state = INET_STATE_CONNECTED;
+    copy_desc.inet.mode = inner.inet.mode;
+    copy_desc.inet.exitf = inner.inet.exitf;
+    copy_desc.inet.deliver = inner.inet.deliver;
+    copy_desc.inet.htype = inner.inet.htype;
+    copy_desc.inet.psize = inner.inet.psize;
+    copy_desc.inet.stype = inner.inet.stype;
+    copy_desc.inet.sfamily = inner.inet.sfamily;
+    copy_desc.inet.hsz = inner.inet.hsz;
+    copy_desc.inet.bufsz = inner.inet.bufsz;
+    copy_desc.high = inner.high;
+    copy_desc.low = inner.low;
+    copy_desc.send_timeout = inner.send_timeout;
+    copy_desc.send_timeout_close = inner.send_timeout_close;
+    copy_desc.tcp_add_flags = inner.tcp_add_flags
+        & (TCP_ADDF_SHOW_ECONNRESET | TCP_ADDF_LINGER_ZERO | TCP_ADDF_NO_READ_AHEAD);
+
+    let ty = arinsal_alloc::typed::ErtsAlcType::DRV;
+    let Some(port) = handle.create_port(owner.data(), "tcp_inet", desc as usize) else {
+        crate::drv::drv_data_free::<TcpDescriptor>(ty, desc);
+        return Err(());
+    };
+    // The fd now belongs to the accepted port. Its individual lock is still on xports.
+    let _ = fd.into_raw_fd();
+    let (mut q_low, mut q_high) = (0, 0);
+    handle.busy_msgq_limits(Some(&mut q_low), Some(&mut q_high));
+    port.busy_msgq_limits(Some(&mut q_low), Some(&mut q_high));
+    let copy_desc = sock_of(desc);
+    copy_desc.inet.port = port.handle();
+    copy_desc.inet.dport = port.id();
+    Ok(port.id())
 }
 
 /// `INET_REQ_GETSTAT`: `put_int32` keeps the low 32 bits of each `unsigned long`.
 // Port of erts/emulator/drivers/common/inet_drv.c:10732 (inet_fill_stat), OTP-29.1.1.
-pub(crate) fn inet_fill_stat(port: &Port, desc: &InetDescriptor, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+fn inet_fill_stat(port: Port, desc: &InetDescriptor, data: &[u8], dst: *mut c_char) -> isize {
+    let mut used = 1;
+    write_control(dst, 0, &[INET_REP_OK]);
     for &op in data {
-        out.push(op);
+        write_control(dst, used, &[op]);
+        used += 1;
         let val: u64 = match op {
             1 => desc.recv_cnt,
             2 => desc.recv_max,
@@ -1358,55 +1445,115 @@ pub(crate) fn inet_fill_stat(port: &Port, desc: &InetDescriptor, data: &[u8]) ->
             6 => desc.send_max,
             7 => desc.send_avg as u64,
             8 => port.sizeq() as u64,
-            9 => {
-                put_u64(&mut out, desc.recv_oct);
+            9 | 10 => {
+                let val = if op == 9 {
+                    desc.recv_oct
+                } else {
+                    desc.send_oct
+                };
+                write_control(dst, used, &val.to_be_bytes());
+                used += 8;
                 continue;
             }
-            10 => {
-                put_u64(&mut out, desc.send_oct);
-                continue;
-            }
-            _ => return err_bytes("einval"),
+            _ => return -1,
         };
-        put_u32(&mut out, val as u32);
+        write_control(dst, used, &(val as u32).to_be_bytes());
+        used += 4;
     }
-    ok_bytes(&out)
+    used as isize
+}
+
+/// A subscriber list starts in `inet_descriptor`; only later subscribers need a node.
+// Port of erts/emulator/drivers/common/inet_drv.c (subs_list), OTP-29.1.1.
+#[repr(C)]
+struct SubsList {
+    subscriber: Term,
+    next: *mut SubsList,
 }
 
 /// `save_subscriber`: the first subscriber stays at the head, later ones go right behind it.
-fn save_subscriber(subs: &mut Vec<Pid>, pid: Pid) {
-    if subs.is_empty() {
-        subs.push(pid);
+// Port of erts/emulator/drivers/common/inet_drv.c (save_subscriber), OTP-29.1.1.
+fn save_subscriber(subs: &mut SubsList, pid: Pid) -> bool {
+    if subs.subscriber == Term::NON_VALUE {
+        subs.subscriber = pid.into();
+        subs.next = ptr::null_mut();
     } else {
-        subs.insert(1, pid);
+        let next = crate::drv::drv_data_alloc(
+            ErtsAlcType::DRV,
+            SubsList {
+                subscriber: pid.into(),
+                next: subs.next,
+            },
+        );
+        if next.is_null() {
+            return false;
+        }
+        subs.next = next.cast();
     }
+    true
 }
 
-/// `send_empty_out_q_msgs`: `{empty_out_q, S}` to every subscriber, which are then freed
-/// (`send_to_subscribers(.., free_subs = 1, ..)`).
-// Port of erts/emulator/drivers/common/inet_drv.c:10794 (send_empty_out_q_msgs) and
-// send_to_subscribers, OTP-29.1.1.
-fn send_empty_out_q_msgs(handle: &Port, inner: &mut Inner) {
-    let Some(subs) = inner.inet.empty_out_q_subs.take() else {
+// Port of erts/emulator/drivers/common/inet_drv.c (free_subscribers), OTP-29.1.1.
+fn free_subscribers(subs: &mut SubsList) {
+    let mut at = subs.next;
+    while let Some(node) = crate::drv::mem::deref(at) {
+        let next = node.next;
+        crate::drv::drv_data_free::<SubsList>(ErtsAlcType::DRV, at.cast());
+        at = next;
+    }
+    subs.subscriber = Term::NON_VALUE;
+    subs.next = ptr::null_mut();
+}
+
+/// Send `{empty_out_q, S}` to every subscriber and free the list.
+// Port of erts/emulator/drivers/common/inet_drv.c:10794 (send_empty_out_q_msgs), OTP-29.1.1.
+fn send_empty_out_q_msgs(handle: Port, inner: &mut TcpDescriptor) {
+    let subs = &mut inner.inet.empty_out_q_subs;
+    if subs.subscriber == Term::NON_VALUE {
         return;
-    };
+    }
     let mut spec = Spec::new();
-    spec.atom(am().empty_out_q).port(handle.id()).tuple(2);
-    for subscriber in *subs {
-        erl_drv_send_term(handle, subscriber, &spec);
+    spec.atom(am().empty_out_q).port(inner.inet.dport).tuple(2);
+    send_to_subscribers(handle, subs, true, &spec);
+}
+
+// Port of erts/emulator/drivers/common/inet_drv.c:15844 (send_to_subscribers), OTP-29.1.1.
+fn send_to_subscribers(port: Port, subs: &mut SubsList, free_subs: bool, msg: &Spec) {
+    if subs.subscriber == Term::NON_VALUE {
+        return;
+    }
+    erl_drv_send_term(port, Pid::from_internal(subs.subscriber), msg);
+    let mut at = subs.next;
+    while let Some(node) = crate::drv::mem::deref(at) {
+        erl_drv_send_term(port, Pid::from_internal(node.subscriber), msg);
+        let next = node.next;
+        if free_subs {
+            crate::drv::drv_data_free::<SubsList>(ErtsAlcType::DRV, at.cast());
+        }
+        at = next;
+    }
+    if free_subs {
+        subs.subscriber = Term::NON_VALUE;
+        subs.next = ptr::null_mut();
     }
 }
 
 /// `INET_REQ_GETIFLIST`: the names of the interfaces with an IPv4 or IPv6 address, from
 /// `SIOCGIFCONF` on the port's socket.
 // Port of erts/emulator/drivers/common/inet_drv.c:5671 (inet_ctl_getiflist), OTP-29.1.1.
-pub(crate) fn inet_ctl_getiflist(desc: &InetDescriptor) -> Vec<u8> {
-    let s = desc.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-    let buf = match get_ifconf(s) {
+fn inet_ctl_getiflist(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isize {
+    let s = desc.s.as_raw_fd();
+    let (ifbuf, ifc_len) = match get_ifconf(s) {
         Ok(buf) => buf,
-        Err(err) => return err_bytes(errno_name(err)),
+        Err(err) => return ctl_error(err, rbuf, rsize),
     };
-    let mut out = Vec::new();
+    let buf = crate::drv::mem::slice(ifbuf, ifc_len);
+    let sbuf = crate::drv::binary::alloc(ifc_len + 1).cast::<c_char>();
+    if sbuf.is_null() {
+        erts_alloc_enomem(ErtsAlcType::DRV, ifc_len + 1);
+    }
+    write_control(sbuf, 0, &[INET_REP_OK]);
+    let mut used = 1;
     let mut i = 0;
     let ifreq = std::mem::size_of::<libc::ifreq>();
     let name_len = libc::IFNAMSIZ;
@@ -1439,41 +1586,51 @@ pub(crate) fn inet_ctl_getiflist(desc: &InetDescriptor) -> Vec<u8> {
         if family == libc::AF_INET6 || family == libc::AF_INET {
             let name = &buf[i..i + name_len];
             let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
-            out.extend_from_slice(&name[..end]);
-            out.push(0);
+            write_control(sbuf, used, &name[..end]);
+            used += end;
+            write_control(sbuf, used, &[0]);
+            used += 1;
         }
         i += n;
         if i >= buf.len() {
             break;
         }
     }
-    ok_bytes(&out)
+    crate::drv::binary::free(ifbuf.cast());
+    *rbuf = sbuf;
+    used as isize
 }
 
 /// `get_ifconf`: `SIOCGIFCONF` into a buffer grown until the kernel's answer stops growing.
 // Port of erts/emulator/drivers/common/inet_drv.c:5643 (get_ifconf), OTP-29.1.1.
-fn get_ifconf(s: RawFd) -> Result<Vec<u8>, i32> {
+fn get_ifconf(s: RawFd) -> Result<(*mut u8, usize), i32> {
     let mut ifc_len = 0;
     let mut buflen = 100 * std::mem::size_of::<libc::ifreq>();
-    let mut buf = vec![0u8; buflen];
+    let mut buf = crate::drv::binary::alloc(buflen).cast::<u8>();
+    if buf.is_null() {
+        erts_alloc_enomem(ErtsAlcType::DRV, buflen);
+    }
     loop {
-        match crate::inet_drv_raw::sock_ifconf(s, &mut buf) {
+        match crate::inet_drv_raw::sock_ifconf(s, buf, buflen) {
             Err(res) => {
                 if res != libc::EINVAL || ifc_len != 0 {
+                    crate::drv::binary::free(buf.cast());
                     return Err(res);
                 }
             }
             Ok(len) => {
                 if len == ifc_len {
                     // buf large enough
-                    buf.truncate(len);
-                    return Ok(buf);
+                    return Ok((buf, len));
                 }
                 ifc_len = len;
             }
         }
         buflen += 10 * std::mem::size_of::<libc::ifreq>();
-        buf.resize(buflen, 0);
+        buf = crate::drv::binary::realloc(buf.cast(), buflen).cast();
+        if buf.is_null() {
+            erts_alloc_enomem(ErtsAlcType::DRV, buflen);
+        }
     }
 }
 
@@ -1500,44 +1657,56 @@ fn ifget_flags(cflags: u32) -> i32 {
 }
 
 /// `TCP_REQ_RECV`: `enq_async`, then `tcp_recv` (`tcp_inet_recv`).
-fn recv_req(handle: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn recv_req(
+    handle: Port,
+    inner: &mut TcpDescriptor,
+    data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     // Port of inet_drv.c:12268 (TCP_REQ_RECV), OTP-29.1.1.
     if !is_connected(&inner.inet) {
         if inner.tcp_add_flags & TCP_ADDF_DELAYED_CLOSE_RECV != 0 {
             inner.tcp_add_flags &= !(TCP_ADDF_DELAYED_CLOSE_RECV | TCP_ADDF_DELAYED_CLOSE_SEND);
             if inner.tcp_add_flags & TCP_ADDF_DELAYED_ECONNRESET != 0 {
                 inner.tcp_add_flags &= !TCP_ADDF_DELAYED_ECONNRESET;
-                return err_bytes("econnreset");
+                return ctl_error(libc::ECONNRESET, rbuf, rsize);
             }
-            return err_bytes("closed");
+            return ctl_xerror("closed", rbuf, rsize);
         }
-        return err_bytes("enotconn");
+        return ctl_error(libc::ENOTCONN, rbuf, rsize);
     }
     if inner.inet.active != INET_PASSIVE || data.len() != 8 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let timeout = u32::from_be_bytes(data[0..4].try_into().unwrap());
     let length = i32::from_be_bytes(data[4..8].try_into().unwrap());
     if inner.inet.htype != 0 && length != 0 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     if !(0..=TCP_MAX_PACKET).contains(&length) {
-        return err_bytes("enomem");
+        return ctl_error(libc::ENOMEM, rbuf, rsize);
     }
-    let Some(id) = enq_async(handle, &mut inner.inet) else {
-        return err_bytes("ealready");
+    let Some(id) = enq_async(handle, &mut inner.inet, TCP_REQ_RECV as i32) else {
+        return ctl_error(libc::EALREADY, rbuf, rsize);
     };
     tcp_inet_recv(handle, inner, length as usize, timeout);
-    ok_bytes(&id.to_be_bytes())
+    ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize)
 }
 
-fn shutdown_sock(port: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn shutdown_sock(
+    port: Port,
+    inner: &mut TcpDescriptor,
+    data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     // Port of inet_drv.c:12339 (TCP_REQ_SHUTDOWN), OTP-29.1.1.
     if !is_connected(&inner.inet) {
-        return err_bytes("enotconn");
+        return ctl_error(libc::ENOTCONN, rbuf, rsize);
     }
     if data.len() != 1 {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let how = i32::from(data[0]);
     if how != libc::SHUT_RD && port.sizeq() > 0 {
@@ -1546,29 +1715,29 @@ fn shutdown_sock(port: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
         } else if how == libc::SHUT_RDWR {
             inner.tcp_add_flags |= TCP_ADDF_PENDING_SHUT_RDWR;
         }
-        return ok_bytes(&[]);
+        return ctl_reply_ok(rbuf, rsize);
     }
-    let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let fd = inner.inet.s.as_raw_fd();
     // SAFETY: fd is the connected socket this driver owns.
     let rc = unsafe { libc::shutdown(fd, how) };
     if rc < 0 {
         if how != libc::SHUT_RD {
             inner.tcp_add_flags |= TCP_ADDF_SHUTDOWN_WR_DONE;
         }
-        return err_bytes(errno_name(last_errno()));
+        return ctl_error(last_errno(), rbuf, rsize);
     }
-    ok_bytes(&[])
+    ctl_reply_ok(rbuf, rsize)
 }
 
 /// Shutdown on the socket once the queue has emptied.
 // Port of erts/emulator/drivers/common/inet_drv.c (tcp_shutdown_async), OTP-29.1.1.
-fn tcp_shutdown_async(handle: &Port, inner: &mut Inner) {
+fn tcp_shutdown_async(handle: Port, inner: &mut TcpDescriptor) {
     let how = if inner.tcp_add_flags & TCP_ADDF_PENDING_SHUT_WR != 0 {
         libc::SHUT_WR
     } else {
         libc::SHUT_RDWR
     };
-    let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let fd = inner.inet.s.as_raw_fd();
     // SAFETY: fd is the connected socket this driver owns.
     if unsafe { libc::shutdown(fd, how) } < 0 {
         tcp_shutdown_error(handle, inner, last_errno());
@@ -1578,8 +1747,8 @@ fn tcp_shutdown_async(handle: &Port, inner: &mut Inner) {
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:1549 (NEW_ASYNC_ID), OTP-29.1.1.
-pub(crate) fn new_async_id(desc: &mut InetDescriptor) -> u16 {
-    let id = desc.op_ref;
+fn new_async_id(desc: &mut InetDescriptor) -> i32 {
+    let id = desc.op_ref & 0xffff;
     desc.op_ref = desc.op_ref.wrapping_add(1);
     id
 }
@@ -1638,13 +1807,11 @@ fn sock_sendv(fd: RawFd, iov: &[libc::iovec]) -> isize {
 /// Port of erts/emulator/drivers/common/inet_drv.c:1319-1321 and :4532-4537
 /// (`iov_max = sysconf(_SC_IOV_MAX)`, POSIX minimum 16), OTP-29.1.1.
 fn max_vsize() -> usize {
-    static IOV_MAX: OnceLock<usize> = OnceLock::new();
-    *IOV_MAX.get_or_init(|| {
-        // SAFETY: sysconf only reads a system limit.
-        let n = unsafe { libc::sysconf(libc::_SC_IOV_MAX) };
-        if n > 0 { n as usize } else { 16 }
-    })
+    *IOV_MAX.get()
 }
+
+// Port of erts/emulator/drivers/common/inet_drv.c (static int iov_max), OTP-29.1.1.
+static IOV_MAX: InitOnceStatic<usize> = InitOnceStatic::new();
 
 /// The send queue of a socket (`ErtsIOQueue`, allocated on first queued byte; an idle
 /// connection holds only the pointer, matching `prt->ioq` in erts).
@@ -1652,7 +1819,7 @@ fn max_vsize() -> usize {
 ///
 /// Port of erts/emulator/drivers/common/inet_drv.c:14350-14360 (tcp_inet_output) and
 /// :14006-14021 (tcp_sendfile_completed), OTP-29.1.1.
-fn release_unbusy(handle: &Port, inner: &mut Inner) {
+fn release_unbusy(handle: Port, inner: &mut TcpDescriptor) {
     if is_busy(&inner.inet) && handle.sizeq() <= inner.low.max(0) as usize {
         inner.inet.state &= !INET_F_BUSY;
         handle.set_busy_port(false);
@@ -1664,11 +1831,13 @@ fn release_unbusy(handle: &Port, inner: &mut Inner) {
 
 /// Port of erts/emulator/drivers/common/inet_drv.c:1498-1511 (`tcp_descriptor.sendfile`),
 /// OTP-29.1.1.
+#[repr(C)]
+#[derive(Default)]
 struct Sendfile {
     /// Bytes queued when sendfile was issued; they go out before the file.
     ioq_skip: usize,
     /// The file handle to send from, duplicated when sendfile is issued.
-    dup_file_fd: OwnedFd,
+    dup_file_fd: Option<OwnedFd>,
     bytes_sent: u64,
     offset: u64,
     length: u64,
@@ -1677,45 +1846,56 @@ struct Sendfile {
 // Port of erts/emulator/drivers/common/inet_drv.c:12380-12441 (TCP_REQ_SENDFILE with
 // HAVE_SENDFILE), OTP-29.1.1.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn sendfile_req(handle: &Port, inner: &mut Inner, data: &[u8]) -> Vec<u8> {
+fn sendfile_req(
+    handle: Port,
+    inner: &mut TcpDescriptor,
+    data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     const REQUIRED_LEN: usize = std::mem::size_of::<i32>() + std::mem::size_of::<u64>() * 2;
     if data.len() != REQUIRED_LEN {
-        return err_bytes("einval");
-    } else if !is_connected(&inner.inet) || inner.inet.s.is_none() {
-        return err_bytes("enotconn");
-    } else if inner.sendfile.is_some() {
+        return ctl_error(libc::EINVAL, rbuf, rsize);
+    } else if !is_connected(&inner.inet) || inner.inet.s.as_raw_fd() == -1 {
+        return ctl_error(libc::ENOTCONN, rbuf, rsize);
+    } else if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 {
         // prim_inet.erl lets only the controlling process sendfile; erts checks anyway.
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     let raw_file_fd = i32::from_ne_bytes(data[0..4].try_into().unwrap());
     // inet_drv.c:12409 dups the handle with close-on-exec already set.
     let dup_file_fd = match crate::port::duplicate_fd(raw_file_fd) {
         Ok(fd) => fd,
-        Err(error) => return err_bytes(errno_name(error.raw_os_error().unwrap_or(libc::EINVAL))),
+        Err(error) => return ctl_error(error.raw_os_error().unwrap_or(libc::EINVAL), rbuf, rsize),
     };
     let offset = u64::from_be_bytes(data[4..12].try_into().unwrap());
     let length = u64::from_be_bytes(data[12..20].try_into().unwrap());
-    inner.sendfile = Some(Box::new(Sendfile {
+    inner.sendfile = Sendfile {
         ioq_skip: handle.sizeq(),
-        dup_file_fd,
+        dup_file_fd: Some(dup_file_fd),
         bytes_sent: 0,
         offset,
         length,
-    }));
+    };
+    inner.tcp_add_flags |= TCP_ADDF_SENDFILE;
     // See if we can finish sending without selecting & rescheduling.
-    if tcp_inet_sendfile(handle, inner) == 0
-        && inner.sendfile.as_ref().is_some_and(|sf| sf.length > 0)
-    {
+    if tcp_inet_sendfile(handle, inner) == 0 && inner.sendfile.length > 0 {
         sock_select(handle, &mut inner.inet, FD_WRITE, true);
     }
-    ok_bytes(&[])
+    ctl_reply_ok(rbuf, rsize)
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:12442-12444 (TCP_REQ_SENDFILE without
 // HAVE_SENDFILE), OTP-29.1.1: configure checks sendfile only on Linux, the BSDs and Darwin.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn sendfile_req(_handle: &Port, _inner: &mut Inner, _data: &[u8]) -> Vec<u8> {
-    err_bytes("enotsup")
+fn sendfile_req(
+    _handle: Port,
+    _inner: &mut TcpDescriptor,
+    _data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
+    ctl_error(libc::ENOTSUP, rbuf, rsize)
 }
 
 /// Send the queue's head and then the file: 0 while the socket would block, else the
@@ -1723,19 +1903,18 @@ fn sendfile_req(_handle: &Port, _inner: &mut Inner, _data: &[u8]) -> Vec<u8> {
 ///
 /// Port of erts/emulator/drivers/common/inet_drv.c:14077-14227 (tcp_inet_sendfile),
 /// OTP-29.1.1.
-fn tcp_inet_sendfile(port: &Port, inner: &mut Inner) -> i32 {
+fn tcp_inet_sendfile(port: Port, inner: &mut TcpDescriptor) -> i32 {
     enum Step {
         Blocked,
         Completed,
         SocketError(i32),
     }
-    let Some(s) = inner.inet.s.as_ref().map(AsRawFd::as_raw_fd) else {
+    let s = inner.inet.s.as_raw_fd();
+    if s == -1 {
         return 0;
-    };
+    }
     let step = 'done: {
-        let Some(sf) = inner.sendfile.as_mut() else {
-            return 0;
-        };
+        let sf = &mut inner.sendfile;
         // If there was any data in the queue by the time sendfile was issued, it goes
         // first. Busy status is not cleared until the file is sent.
         while sf.ioq_skip > 0 {
@@ -1769,7 +1948,11 @@ fn tcp_inet_sendfile(port: &Port, inner: &mut Inner) -> i32 {
             // 1GB seems to work on all platforms.
             const SENDFILE_CHUNK_SIZE: u64 = (1 << 30) - 1;
             let bytes_to_send = SENDFILE_CHUNK_SIZE.min(sf.length);
-            let (n, err) = sendfile_chunk(s, sf.dup_file_fd.as_raw_fd(), sf.offset, bytes_to_send);
+            let file = sf
+                .dup_file_fd
+                .as_ref()
+                .expect("sendfile owns its duplicate");
+            let (n, err) = sendfile_chunk(s, file.as_raw_fd(), sf.offset, bytes_to_send);
             if n > 0 {
                 sf.bytes_sent += n as u64;
                 sf.offset += n as u64;
@@ -1846,9 +2029,11 @@ fn sendfile_chunk(s: RawFd, file: RawFd, offset: u64, bytes_to_send: u64) -> (i6
 
 /// Port of erts/emulator/drivers/common/inet_drv.c:13987-14046 (tcp_sendfile_completed),
 /// OTP-29.1.1.
-fn tcp_sendfile_completed(handle: &Port, inner: &mut Inner) -> i32 {
+fn tcp_sendfile_completed(handle: Port, inner: &mut TcpDescriptor) -> i32 {
     // Clears TCP_ADDF_SENDFILE and closes the dup'ed descriptor.
-    let bytes_sent = inner.sendfile.take().map_or(0, |sf| sf.bytes_sent);
+    let bytes_sent = inner.sendfile.bytes_sent;
+    inner.tcp_add_flags &= !TCP_ADDF_SENDFILE;
+    drop(inner.sendfile.dup_file_fd.take());
     // Busy status was deferred until now; more data may have been queued meanwhile.
     release_unbusy(handle, inner);
     if handle.sizeq() == 0 {
@@ -1873,46 +2058,25 @@ fn tcp_sendfile_completed(handle: &Port, inner: &mut Inner) -> i32 {
 /// Port of erts/emulator/drivers/common/inet_drv.c:14048-14075 (tcp_sendfile_aborted),
 /// OTP-29.1.1: the reason in `{sendfile, S, {error, Reason}}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:14047 (tcp_sendfile_aborted), OTP-29.1.1.
-fn tcp_sendfile_aborted(handle: &Port, socket_error: i32) -> i32 {
+fn tcp_sendfile_aborted(handle: Port, socket_error: i32) -> i32 {
     let reason = match socket_error {
-        libc::ECONNRESET | libc::ENOTCONN | libc::EPIPE => "closed",
-        _ => errno_name(socket_error),
+        libc::ECONNRESET | libc::ENOTCONN | libc::EPIPE => Cow::Borrowed("closed"),
+        _ => errno_str(socket_error),
     };
     let mut spec = Spec::new();
     spec.atom(am().sendfile)
         .port(handle.id())
         .atom(Term::atom(arinsal_term::atoms::ERROR))
-        .atom(crate::atom_cache::put(reason))
+        .atom(crate::atom_cache::put(&reason))
         .tuple(2)
         .tuple(3);
     erl_drv_output_term(handle, &spec)
 }
 
-/// The `tcp_descriptor` that `tcp_inet_start` allocates as the port's `drv_data`.
-pub(crate) struct Sock {
-    /// `desc->inet.port`.
-    port: DrvPortPtr,
-    inner: Inner,
-}
-
-impl Sock {
-    fn new(port: DrvPortPtr) -> Self {
-        Self::with_inner(port, Inner::default())
-    }
-
-    fn with_inner(port: DrvPortPtr, inner: Inner) -> Self {
-        Self { port, inner }
-    }
-
-    /// `desc->inet.port`, from a callback of this descriptor's port.
-    fn port<'a>(&self) -> &'a Port {
-        crate::drv::drvport2port(self.port)
-    }
-}
-
 /// `desc->s`: the socket of an inet port (`INVALID_SOCKET` is `None`). The descriptor does
 /// not close it: `desc_close` deselects it with `ERL_DRV_USE` and `inet_stop_select` closes
 /// it once check_io lets go of it; a prebound socket (`inet_ctl_fdopen`) is never closed.
+#[repr(transparent)]
 pub(crate) struct SockFd {
     fd: RawFd,
 }
@@ -1943,8 +2107,8 @@ impl AsFd for SockFd {
 /// dump, without deselecting it.
 // Port of erts/emulator/drivers/common/inet_drv.c:10862 (inet_emergency_close), OTP-29.1.1.
 pub(crate) fn inet_emergency_close(desc: &InetDescriptor) {
-    if let Some(s) = &desc.s {
-        crate::inet_drv_raw::sock_close(s.as_raw_fd());
+    if desc.s.as_raw_fd() != -1 {
+        crate::inet_drv_raw::sock_close(desc.s.as_raw_fd());
     }
 }
 
@@ -2000,38 +2164,46 @@ pub(crate) const INET_BUFFER_MIN: i32 = 1;
 
 /// `inet_descriptor`: the part of the driver data common to `tcp_inet` and `udp_inet`,
 /// `desc->inet` of a `tcp_descriptor` / `udp_descriptor` (`INETP(desc)`).
-// Port of erts/emulator/drivers/common/inet_drv.c:1215 (inet_descriptor), OTP-29.1.1.
+// Port of erts/emulator/drivers/common/inet_drv.c:1223 (inet_descriptor), OTP-29.1.1.
+#[repr(C)]
 pub(crate) struct InetDescriptor {
-    /// `s`: the socket, `None` for `INVALID_SOCKET`.
-    pub(crate) s: Option<SockFd>,
+    /// `s`: the socket, `INVALID_SOCKET` before open.
+    pub(crate) s: SockFd,
+    /// Unix uses the socket itself as the poll event.
+    event: libc::c_long,
     /// `event_mask`: the events `sock_select` turned on.
-    pub(crate) event_mask: i32,
+    pub(crate) event_mask: libc::c_long,
+    /// Driver port and its term representation from `driver_mk_port`.
+    port: DrvPortPtr,
+    pub(crate) dport: Term,
     /// `state`: `INET_STATE_*` with `INET_F_BUSY` on top.
     pub(crate) state: u32,
     /// `prebound`: opened by `inet_ctl_fdopen`; the port never closes the socket.
-    pub(crate) prebound: bool,
+    pub(crate) prebound: i32,
     /// `mode`: `INET_MODE_LIST` / `INET_MODE_BINARY`.
     pub(crate) mode: i32,
     /// `exitf`: exit the port when an active socket closes.
     pub(crate) exitf: i32,
     /// `deliver`: `INET_DELIVER_TERM` / `INET_DELIVER_PORT`.
     pub(crate) deliver: i32,
-    /// `caller` and `caller_ref` (allocated, as `caller_ref.tag_buf`) of the sender whose
-    /// reply waits on the busy port; reset by the reply (inet_reply_finish).
-    pub(crate) caller: Option<Box<(Pid, CallerRef)>>,
-    /// `oph` / `opt` over `op_queue[INET_MAX_ASYNC]`: with `INET_MAX_ASYNC` 1 the queue is
-    /// its one op or empty.
-    pub(crate) opt: Option<InetAsyncOp>,
+    /// Sender and tag of a reply waiting on the busy port.
+    caller: Term,
+    caller_ref: CallerRef,
+    /// The one-entry async request queue; both cursors are null while it is empty.
+    oph: *mut InetAsyncOp,
+    opt: *mut InetAsyncOp,
+    op_queue: [MaybeUninit<InetAsyncOp>; 1],
     /// `op_ref`: the last async id (`NEW_ASYNC_ID`).
-    op_ref: u16,
+    op_ref: i32,
     /// `active`: `INET_PASSIVE`, `INET_ACTIVE`, `INET_ONCE`, `INET_MULTI` (any int is kept).
     pub(crate) active: i32,
     /// `active_count`: the counter of `{active, N}`.
     pub(crate) active_count: i16,
     /// `stype`: `SOCK_STREAM` / `SOCK_DGRAM`, -1 before open.
     pub(crate) stype: i32,
-    /// `sprotocol`: `IPPROTO_TCP` / `IPPROTO_UDP`, the driver's protocol from `inet_start`.
-    pub(crate) sprotocol: i32,
+    /// `sprotocol`: `IPPROTO_TCP` / `IPPROTO_UDP`, the driver's protocol from `inet_start`;
+    /// written only there, it tags the enclosing driver descriptor (`InetDescPtr` casts).
+    sprotocol: i32,
     /// `sfamily`: the address family, -1 before open.
     pub(crate) sfamily: i32,
     /// `htype`: the packet type (`enum PacketParseType`).
@@ -2044,10 +2216,9 @@ pub(crate) struct InetDescriptor {
     /// `INET_REQ_SETPEER` / `INET_REQ_SETNAME`.
     pub(crate) peer_addr: InetAddress,
     pub(crate) name_addr: InetAddress,
-    /// `peer_ptr` / `name_ptr`: C points them at `peer_addr` / `name_addr` or leaves them
-    /// NULL; set when the fake address is in use.
-    pub(crate) peer_ptr: bool,
-    pub(crate) name_ptr: bool,
+    /// Points to the corresponding inline address while the override is in use.
+    peer_ptr: *const InetAddress,
+    name_ptr: *const InetAddress,
     /// `peer_addr_len` / `name_addr_len`: the fake addresses' sizes.
     pub(crate) peer_addr_len: u32,
     pub(crate) name_addr_len: u32,
@@ -2067,15 +2238,13 @@ pub(crate) struct InetDescriptor {
     pub(crate) send_cnt: u64,
     pub(crate) send_max: u64,
     pub(crate) send_avg: f64,
-    /// `empty_out_q_subs`, allocated by the first subscriber.
-    // Boxed on purpose: the pointer is 8 bytes where an empty `Vec` is 24.
-    #[allow(clippy::box_collection)]
-    pub(crate) empty_out_q_subs: Option<Box<Vec<Pid>>>,
+    /// Inline head of the `empty_out_q` subscriber list.
+    empty_out_q_subs: SubsList,
     /// `flags`: `INET_FLG_*`.
     pub(crate) flags: i32,
     /// `netns` (`HAVE_SETNS`): the path stored by `INET_LOPT_NETNS`.
-    #[allow(clippy::box_collection)]
-    pub(crate) netns: Option<Box<Vec<u8>>>,
+    #[cfg(target_os = "linux")]
+    netns: *mut std::ffi::c_char,
     /// `recv_cmsgflags`: `INET_CMSG_*`, the ancillary data to expect.
     pub(crate) recv_cmsgflags: i32,
     /// `debug`.
@@ -2083,14 +2252,22 @@ pub(crate) struct InetDescriptor {
 }
 
 impl InetDescriptor {
+    /// `desc->sprotocol`.
+    pub(crate) fn sprotocol(&self) -> i32 {
+        self.sprotocol
+    }
+
     /// The descriptor `inet_start` initialises for a port of `protocol`.
     // Port of erts/emulator/drivers/common/inet_drv.c:10891 (inet_start), OTP-29.1.1.
-    pub(crate) fn inet_start(protocol: i32) -> Self {
+    pub(crate) fn inet_start(port: DrvPortPtr, protocol: i32) -> Self {
         Self {
-            s: None,
+            s: SockFd { fd: -1 },
+            event: -1,
             event_mask: 0,
+            port,
+            dport: crate::drv::drvport2port(port).id(),
             state: INET_STATE_CLOSED,
-            prebound: false,
+            prebound: 0,
             // INET_BUFFER_TCP_DEFAULT and INET_BUFFER_UDP_DEFAULT are both 9216.
             bufsz: INET_BUFFER_DEFAULT,
             hsz: 0,
@@ -2099,8 +2276,8 @@ impl InetDescriptor {
             remote: InetAddress::zeroed(),
             peer_addr: InetAddress::zeroed(),
             name_addr: InetAddress::zeroed(),
-            peer_ptr: false,
-            name_ptr: false,
+            peer_ptr: ptr::null(),
+            name_ptr: ptr::null(),
             peer_addr_len: 0,
             name_addr_len: 0,
             stype: -1,
@@ -2112,9 +2289,12 @@ impl InetDescriptor {
             active: INET_PASSIVE,
             active_count: 0,
             delimiter: b'\n',
-            opt: None,
+            oph: ptr::null_mut(),
+            opt: ptr::null_mut(),
+            op_queue: [MaybeUninit::uninit(); 1],
             op_ref: 0,
-            caller: None,
+            caller: AM_UNDEFINED,
+            caller_ref: CallerRef::default(),
             recv_oct: 0,
             recv_cnt: 0,
             recv_max: 0,
@@ -2124,38 +2304,59 @@ impl InetDescriptor {
             send_cnt: 0,
             send_max: 0,
             send_avg: 0.0,
-            empty_out_q_subs: None,
+            empty_out_q_subs: SubsList {
+                subscriber: Term::NON_VALUE,
+                next: ptr::null_mut(),
+            },
             flags: 0,
-            netns: None,
+            #[cfg(target_os = "linux")]
+            netns: ptr::null_mut(),
             recv_cmsgflags: 0,
             debug: 0,
         }
+    }
+
+    /// The port whose lock serializes callbacks for this descriptor.
+    pub(crate) fn port(&self) -> Port {
+        crate::drv::drvport2port(self.port)
+    }
+
+    // INET_MAX_ASYNC is 1. Borrow the slot from this descriptor instead of borrowing it
+    // through the cursor of an earlier exclusive callback.
+    fn async_op(&self) -> Option<&InetAsyncOp> {
+        if self.opt.is_null() {
+            return None;
+        }
+        crate::drv::mem::deref(self.op_queue[0].as_ptr())
     }
 }
 
 /// One queued async request (connect, accept, recv): its reply id, the caller the
 /// `inet_async` reply goes to, the request, its timeout and the monitor of an acceptor.
 // Port of erts/emulator/drivers/common/inet_drv.c:1194 (inet_async_op), OTP-29.1.1.
+#[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct InetAsyncOp {
-    pub(crate) id: u16,
+    pub(crate) id: i32,
     pub(crate) caller: Pid,
-    // `req` is left out: erts writes it and hands it back on dequeue, but never reads it.
-    tmo: Tmo,
+    req: i32,
+    tmo: InetAsyncTmo,
     /// `driver_monitor_process` of an accepting process.
-    monitor: Option<u64>,
+    monitor: ErlDrvMonitor,
 }
 
-/// `inet_async_op.tmo`: the request timeout of an op in `desc->opt` (`value`), or the
-/// multi-timer of an op in the `multi_first` queue (`mtd`, NULL without a timeout).
-#[derive(Clone, Copy, PartialEq)]
-enum Tmo {
-    Value(u32),
-    Mtd(Option<MultiTimerData>),
+/// A pending multi-accept request in the descriptor's singly linked queue.
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_async_multi_op), OTP-29.1.1.
+#[repr(C)]
+struct InetAsyncMultiOp {
+    op: InetAsyncOp,
+    next: *mut InetAsyncMultiOp,
 }
 
-/// `tcp_descriptor`: `inet` plus the TCP fields.
+/// `tcp_descriptor`, allocated as the port's driver data by `prep_tcp_inet_start`.
 // Port of erts/emulator/drivers/common/inet_drv.c:1480 (tcp_descriptor), OTP-29.1.1.
-pub(crate) struct Inner {
+#[repr(C)]
+pub(crate) struct TcpDescriptor {
     /// `inet`: the common data structure.
     inet: InetDescriptor,
     /// `high` / `low`: the output queue watermarks.
@@ -2165,64 +2366,55 @@ pub(crate) struct Inner {
     send_timeout: i32,
     send_timeout_close: i32,
     /// `busy_on_send`: busy on send with a `tcp_inet_send_timeout` multi-timer.
-    busy_on_send: bool,
-    /// The input buffer fields of `tcp_descriptor`, boxed so the socket record stays in its
-    /// allocator size class (`RefcBinary` is four words where erts keeps one pointer).
-    inp: Box<TcpInput>,
+    busy_on_send: i32,
+    /// Logical capacity, which can be smaller than the cached binary's allocation.
+    i_bufsz: i32,
+    /// Current driver binary and cursors for the next read and packet start.
+    i_buf: Option<DrvBinary>,
+    i_ptr: *mut u8,
+    i_ptr_start: *mut u8,
+    /// Bytes still to read when the packet length is known.
+    i_remain: i32,
     /// `tcp_add_flags`: `TCP_ADDF_*`.
-    tcp_add_flags: u16,
+    tcp_add_flags: i32,
     /// `http_state`.
-    http: PacketState,
-    /// `multi_first` .. `multi_last`: the acceptors of `INET_STATE_MULTI_ACCEPTING`, each
-    /// with its multi-timer and monitor; allocated by the first multi-acceptor.
-    // Boxed on purpose: the pointer is 8 bytes where an empty `VecDeque` is 32.
-    #[allow(clippy::box_collection)]
-    multi: Option<Box<VecDeque<InetAsyncOp>>>,
-    /// `mtd`: the multi-timers sorted by expiry, earliest first. The allocated list
-    /// stays while empty, as the node in `mtd_cache`; `clean_multi_timers` frees it.
-    // Boxed on purpose: the pointer is 8 bytes where an empty `VecDeque` is 32.
-    #[allow(clippy::box_collection)]
-    mtd: Option<Box<VecDeque<MultiTimerData>>>,
-    /// `sendfile`: `Some` while `TCP_ADDF_SENDFILE` is set.
-    sendfile: Option<Box<Sendfile>>,
+    http_state: PacketState,
+    /// The acceptors of `INET_STATE_MULTI_ACCEPTING`, in request order.
+    multi_first: *mut InetAsyncMultiOp,
+    multi_last: *mut InetAsyncMultiOp,
+    /// Multi-timers sorted by expiry and one detached node for reuse.
+    mtd: *mut MultiTimerData,
+    mtd_cache: *mut MultiTimerData,
+    /// State of a `TCP_ADDF_SENDFILE` operation.
+    sendfile: Sendfile,
 }
 
-/// `tcp_descriptor`'s input buffer: `i_buf`, `i_ptr_start`, `i_ptr`, `i_remain`, `i_bufsz`.
-// Port of erts/emulator/drivers/common/inet_drv.c (tcp_descriptor), OTP-29.1.1.
-#[derive(Default)]
-struct TcpInput {
-    /// `i_buf`: the input buffer, a driver binary `tcp_recv` allocates and `tcp_clear_input`
-    /// frees (`None` is NULL).
-    i_buf: Option<arinsal_term::RefcBinary>,
-    /// `i_ptr_start`: offset in `i_buf` of the first byte not delivered yet.
-    i_ptr_start: usize,
-    /// `i_ptr`: offset in `i_buf` where the next read goes.
-    i_ptr: usize,
-    /// `i_remain`: bytes still to read of a packet whose length is known; 0 when unknown.
-    i_remain: usize,
-    /// `i_bufsz`: the "virtual" size of `i_buf` (`tcp_recv` sets it at allocation,
-    /// `tcp_expand_buffer` grows it), 0 without a buffer.
-    i_bufsz: usize,
-}
-
-impl Default for Inner {
-    // Port of erts/emulator/drivers/common/inet_drv.c:11785 (tcp_inet_start), OTP-29.1.1.
-    fn default() -> Self {
-        Self {
-            inet: InetDescriptor::inet_start(libc::IPPROTO_TCP),
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_start, prep_tcp_inet_start),
+// OTP-29.1.1.
+fn prep_tcp_inet_start(port: DrvPortPtr) -> DrvData {
+    crate::drv::drv_data_alloc(
+        arinsal_alloc::typed::ErtsAlcType::DRV,
+        TcpDescriptor {
+            inet: InetDescriptor::inet_start(port, libc::IPPROTO_TCP),
             high: INET_HIGH_WATERMARK,
             low: INET_LOW_WATERMARK,
             send_timeout: INET_INFINITY,
             send_timeout_close: 0,
-            busy_on_send: false,
-            inp: Box::default(),
+            busy_on_send: 0,
+            i_bufsz: 0,
+            i_buf: None,
+            i_ptr: std::ptr::null_mut(),
+            i_ptr_start: std::ptr::null_mut(),
+            i_remain: 0,
             tcp_add_flags: 0,
-            http: PacketState::default(),
-            multi: None,
-            mtd: None,
-            sendfile: None,
-        }
-    }
+            http_state: PacketState::default(),
+            multi_first: ptr::null_mut(),
+            multi_last: ptr::null_mut(),
+            mtd: ptr::null_mut(),
+            mtd_cache: ptr::null_mut(),
+            sendfile: Sendfile::default(),
+        },
+    )
 }
 
 pub(crate) fn sock_getopt_int(fd: RawFd, level: i32, name: i32) -> Option<i32> {
@@ -2397,51 +2589,42 @@ fn io_errno(error: std::io::Error) -> i32 {
     error.raw_os_error().unwrap_or(libc::EIO)
 }
 
-// g_inet_udp
-pub(crate) fn ok_bytes(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + data.len());
-    out.push(1);
-    out.extend_from_slice(data);
-    out
-}
-
-/// `ok_bytes(&[])` in the inline control reply buffer.
-pub(crate) fn ok_small() -> ControlBytes {
-    ControlBytes::from_slice(&[1])
-}
-
-/// `err_bytes` in the inline control reply buffer.
-fn err_small(reason: &str) -> ControlBytes {
-    let mut out = ControlBytes::new();
-    out.push(0);
-    out.extend_from_slice(reason.as_bytes());
-    out
-}
-
-// g_inet_udp
 /// `INET_REP_ERROR`: the first byte of an error reply.
 pub(crate) const INET_REP_ERROR: u8 = 0;
 /// `INET_REP_OK`: the first byte of an ok reply.
 pub(crate) const INET_REP_OK: u8 = 1;
 
-pub(crate) fn err_bytes(reason: &str) -> Vec<u8> {
-    // Port of inet_drv.c:2300 (ctl_error), OTP-29.1.1.
-    let mut out = Vec::with_capacity(1 + reason.len());
-    out.push(0);
-    out.extend_from_slice(reason.as_bytes());
-    out
+/// Write the reply tag followed by the payload.
+// Port of erts/emulator/drivers/common/inet_drv.c:2260 (ctl_reply), OTP-29.1.1.
+pub(crate) fn ctl_reply(rep: u8, data: &[u8], rbuf: &mut *mut c_char, rsize: usize) -> isize {
+    let len = data.len() + 1;
+    if len > rsize {
+        *rbuf = crate::drv::binary::alloc(len).cast();
+        if rbuf.is_null() {
+            erts_alloc_enomem(ErtsAlcType::DRV, len);
+        }
+    }
+    crate::inet_drv_raw::write_control(*rbuf, 0, &[rep]);
+    crate::inet_drv_raw::write_control(*rbuf, 1, data);
+    len as isize
 }
 
-fn put_i32(out: &mut Vec<u8>, val: i32) {
-    out.extend_from_slice(&val.to_be_bytes());
+/// Reply with just `INET_REP_OK`.
+// Port of erts/emulator/drivers/common/inet_drv.c:2280 (ctl_reply_ok), OTP-29.1.1.
+pub(crate) fn ctl_reply_ok(rbuf: &mut *mut c_char, rsize: usize) -> isize {
+    ctl_reply(INET_REP_OK, &[], rbuf, rsize)
 }
 
-fn put_u32(out: &mut Vec<u8>, val: u32) {
-    out.extend_from_slice(&val.to_be_bytes());
+/// Write a control reply with a POSIX error identifier.
+// Port of erts/emulator/drivers/common/inet_drv.c:2300 (ctl_error), OTP-29.1.1.
+pub(crate) fn ctl_error(err: i32, rbuf: &mut *mut c_char, rsize: usize) -> isize {
+    ctl_reply(INET_REP_ERROR, errno_str(err).as_bytes(), rbuf, rsize)
 }
 
-fn put_u64(out: &mut Vec<u8>, val: u64) {
-    out.extend_from_slice(&val.to_be_bytes());
+/// Write a control reply with an explicit error identifier.
+// Port of erts/emulator/drivers/common/inet_drv.c:2307 (ctl_xerror), OTP-29.1.1.
+pub(crate) fn ctl_xerror(err: &str, rbuf: &mut *mut c_char, rsize: usize) -> isize {
+    ctl_reply(INET_REP_ERROR, err.as_bytes(), rbuf, rsize)
 }
 
 /// `init_caller`: for a process caller, `desc->caller` and its tag (`CallerRef.tag_buf`,
@@ -2457,9 +2640,12 @@ pub(crate) fn init_caller<'a>(
     let Some(caller) = caller else {
         return Some(buf);
     };
+    desc.caller = caller.into();
     let n = usize::from(u16::from_be_bytes(buf.get(..2)?.try_into().unwrap()));
     let tag = buf[2..].get(..n)?;
-    desc.caller = Some(Box::new((caller, tag.into())));
+    desc.caller_ref = CallerRef::alloc(n);
+    crate::drv::mem::slice_mut::<MaybeUninit<u8>>(desc.caller_ref.tag_buf.cast(), n)
+        .write_copy_of_slice(tag);
     Some(&buf[2 + n..])
 }
 
@@ -2472,20 +2658,20 @@ fn init_caller_iov(desc: &mut InetDescriptor, caller: Option<Pid>, ev: &mut ErlI
     let Some(caller) = caller else {
         return true;
     };
+    desc.caller = caller.into();
     if ev.size < 2 {
         return false;
     }
     let mut buf = [0u8; 2];
-    crate::drv::mem::iov_memmove(ev, &mut buf);
+    crate::drv::mem::iov_memmove(ev, buf.as_mut_ptr(), buf.len());
     ev.size -= 2;
     let n = usize::from(u16::from_be_bytes(buf));
     if ev.size < n {
         return false;
     }
-    let mut tag = vec![0u8; n];
-    crate::drv::mem::iov_memmove(ev, &mut tag);
+    desc.caller_ref = CallerRef::alloc(n);
+    crate::drv::mem::iov_memmove(ev, desc.caller_ref.tag_buf, n);
     ev.size -= n;
-    desc.caller = Some(Box::new((caller, tag.into_boxed_slice())));
     true
 }
 
@@ -2496,41 +2682,16 @@ pub(crate) fn last_errno() -> i32 {
         .unwrap_or(libc::EINVAL)
 }
 
-// g_inet_udp
-pub(crate) fn errno_name(code: i32) -> &'static str {
-    // Names match erl_errno_id / prim_inet list_to_atom of the driver string.
-    match code {
-        libc::EAGAIN => "eagain",
-        libc::EINPROGRESS => "einprogress",
-        libc::EALREADY => "ealready",
-        libc::EINVAL => "einval",
-        libc::ENOTCONN => "enotconn",
-        libc::EISCONN => "eisconn",
-        libc::EADDRINUSE => "eaddrinuse",
-        libc::EADDRNOTAVAIL => "eaddrnotavail",
-        libc::ECONNREFUSED => "econnrefused",
-        libc::ECONNRESET => "econnreset",
-        libc::ETIMEDOUT => "etimedout",
-        libc::EPIPE => "epipe",
-        libc::EACCES => "eacces",
-        libc::EPERM => "eperm",
-        libc::ENOMEM => "enomem",
-        libc::ENOBUFS => "enobufs",
-        libc::EAFNOSUPPORT => "eafnosupport",
-        libc::EPROTONOSUPPORT => "eprotonosupport",
-        libc::ENETUNREACH => "enetunreach",
-        libc::EHOSTUNREACH => "ehostunreach",
-        libc::EMFILE | libc::ENFILE => "emfile",
-        libc::ENOENT => "enoent",
-        libc::EOPNOTSUPP => "eopnotsupp",
-        libc::ENOPROTOOPT => "enoprotoopt",
-        libc::EDESTADDRREQ => "edestaddrreq",
-        libc::EMSGSIZE => "emsgsize",
-        libc::EBADF => "ebadf",
-        libc::ENOTSOCK => "enotsock",
-        // erl_errno_id names ENOTSUP only where it differs from EOPNOTSUPP.
-        code if code == libc::ENOTSUP => "enotsup",
-        _ => "einval",
+/// The driver reserves this value outside the POSIX errno range.
+// Port of erts/emulator/drivers/common/inet_drv.c (INET_ERRNO_SYSTEM_LIMIT), OTP-29.1.1.
+const INET_ERRNO_SYSTEM_LIMIT: i32 = 15 << 8;
+
+/// The name shared by control errors and asynchronous socket errors.
+// Port of erts/emulator/drivers/common/inet_drv.c:2249 (errno_str), OTP-29.1.1.
+pub(crate) fn errno_str(err: i32) -> Cow<'static, str> {
+    match err {
+        INET_ERRNO_SYSTEM_LIMIT => Cow::Borrowed("system_limit"),
+        _ => arinsal_drv::errno_name(err),
     }
 }
 
@@ -2583,13 +2744,8 @@ impl<'a> Spec<'a> {
     }
 
     /// `LOAD_BINARY(spec, i, bin, offs, len)`: `bin` is the driver binary's `ErlDrvBinary`.
-    pub(crate) fn binary(
-        &mut self,
-        bin: &'a arinsal_term::RefcBinary,
-        offs: usize,
-        len: usize,
-    ) -> &mut Self {
-        let bin = crate::drv::binary::of_refc(bin) as usize;
+    pub(crate) fn binary(&mut self, bin: &'a DrvBinary, offs: usize, len: usize) -> &mut Self {
+        let bin = bin.as_ptr() as usize;
         self.load(layout::ERL_DRV_BINARY as usize, &[bin, len, offs])
     }
 
@@ -2653,23 +2809,48 @@ impl<'a> Spec<'a> {
 
 /// `erl_drv_output_term(desc->dport, spec, i)`: the term to the port owner.
 // Port of erts/emulator/beam/io.c:6248 (erl_drv_output_term), OTP-29.1.1.
-pub(crate) fn erl_drv_output_term(port: &Port, spec: &Spec<'_>) -> i32 {
+pub(crate) fn erl_drv_output_term(port: Port, spec: &Spec<'_>) -> i32 {
     port.send_spec(None, &spec.v)
 }
 
 /// `erl_drv_send_term(desc->dport, to, spec, i)`.
 // Port of erts/emulator/beam/io.c:6283 (erl_drv_send_term), OTP-29.1.1.
-pub(crate) fn erl_drv_send_term(port: &Port, to: Pid, spec: &Spec<'_>) -> i32 {
+pub(crate) fn erl_drv_send_term(port: Port, to: Pid, spec: &Spec<'_>) -> i32 {
     port.send_spec(Some(crate::drv::termspec::mk_pid(to.data())), &spec.v)
 }
 
 /// `CallerRef.tag_buf`: the external format of the caller tag `prim_inet` puts before the
 /// command data (`init_caller`).
-pub(crate) type CallerRef = Box<[u8]>;
+#[repr(C)]
+#[derive(Default)]
+struct CallerRef {
+    tag_len: usize,
+    tag_buf: *mut u8,
+}
+
+impl CallerRef {
+    // Port of erts/emulator/drivers/common/inet_drv.c (init_caller), OTP-29.1.1.
+    fn alloc(tag_len: usize) -> Self {
+        let tag_buf = crate::drv::binary::alloc(tag_len).cast::<u8>();
+        if tag_buf.is_null() {
+            erts_alloc_enomem(ErtsAlcType::DRV, tag_len);
+        }
+        Self { tag_len, tag_buf }
+    }
+}
+
+impl Drop for CallerRef {
+    // Port of erts/emulator/drivers/common/inet_drv.c (end_caller_ref), OTP-29.1.1.
+    fn drop(&mut self) {
+        if !self.tag_buf.is_null() {
+            crate::drv::binary::free(self.tag_buf.cast());
+        }
+    }
+}
 
 /// `{inet_async, Port, Ref, ok}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2492 (send_async_ok), OTP-29.1.1.
-fn send_async_ok(port: &Port, aref: u16, recipient: Pid) -> i32 {
+fn send_async_ok(port: Port, aref: i32, recipient: Pid) -> i32 {
     let mut spec = Spec::new();
     spec.atom(am().inet_async)
         .port(port.id())
@@ -2681,7 +2862,7 @@ fn send_async_ok(port: &Port, aref: u16, recipient: Pid) -> i32 {
 
 /// `{inet_async, Port, Ref, {ok, Port2}}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2514 (send_async_ok_port), OTP-29.1.1.
-fn send_async_ok_port(port: &Port, aref: u16, recipient: Pid, port2: Term) -> i32 {
+fn send_async_ok_port(port: Port, aref: i32, recipient: Pid, port2: Term) -> i32 {
     let mut spec = Spec::new();
     spec.atom(am().inet_async)
         .port(port.id())
@@ -2695,7 +2876,7 @@ fn send_async_ok_port(port: &Port, aref: u16, recipient: Pid, port2: Term) -> i3
 
 /// `{inet_async, Port, Ref, {error, Reason}}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2540 (send_async_error), OTP-29.1.1.
-pub(crate) fn send_async_error(port: &Port, aref: u16, recipient: Pid, reason: &str) -> i32 {
+fn send_async_error(port: Port, aref: i32, recipient: Pid, reason: &str) -> i32 {
     let mut spec = Spec::new();
     spec.atom(am().inet_async)
         .port(port.id())
@@ -2711,38 +2892,46 @@ pub(crate) fn send_async_error(port: &Port, aref: u16, recipient: Pid, reason: &
 /// (`INET_MAX_ASYNC` is 1); `None` when the queue is full.
 // Port of erts/emulator/drivers/common/inet_drv.c:2413 (enq_async_w_tmo), OTP-29.1.1.
 pub(crate) fn enq_async_w_tmo(
-    port: &Port,
+    port: Port,
     desc: &mut InetDescriptor,
+    req: i32,
     timeout: u32,
     monitor: Option<u64>,
 ) -> Option<u16> {
-    if desc.opt.is_some() {
+    let id = new_async_id(desc);
+    if !desc.oph.is_null() {
         // Queue full.
         return None;
     }
-    let id = new_async_id(desc);
-    desc.opt = Some(InetAsyncOp {
+    let slot = desc.op_queue[0].write(InetAsyncOp {
         id,
         caller: Pid::from_data(port.caller()),
-        tmo: Tmo::Value(timeout),
-        monitor,
+        req,
+        tmo: InetAsyncTmo { value: timeout },
+        monitor: ErlDrvMonitor::new(monitor.unwrap_or(0)),
     });
-    Some(id)
+    let slot = ptr::from_mut(slot);
+    desc.oph = slot;
+    desc.opt = slot;
+    Some(id as u16)
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:2448 (enq_async), OTP-29.1.1.
-pub(crate) fn enq_async(port: &Port, desc: &mut InetDescriptor) -> Option<u16> {
-    enq_async_w_tmo(port, desc, INFINITY, None)
+pub(crate) fn enq_async(port: Port, desc: &mut InetDescriptor, req: i32) -> Option<u16> {
+    enq_async_w_tmo(port, desc, req, INFINITY, None)
 }
 
 /// `deq_async` / `deq_async_w_tmo`: the op of `desc->opt`, which leaves the queue.
 // Port of erts/emulator/drivers/common/inet_drv.c:2453 (deq_async_w_tmo), OTP-29.1.1.
 pub(crate) fn deq_async(desc: &mut InetDescriptor) -> Option<InetAsyncOp> {
-    desc.opt.take()
+    let op = *desc.async_op()?;
+    desc.opt = ptr::null_mut();
+    desc.oph = ptr::null_mut();
+    Some(op)
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:2563 (async_ok), OTP-29.1.1.
-pub(crate) fn async_ok(port: &Port, desc: &mut InetDescriptor) -> i32 {
+pub(crate) fn async_ok(port: Port, desc: &mut InetDescriptor) -> i32 {
     match deq_async(desc) {
         Some(op) => send_async_ok(port, op.id, op.caller),
         None => -1,
@@ -2750,7 +2939,7 @@ pub(crate) fn async_ok(port: &Port, desc: &mut InetDescriptor) -> i32 {
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:2574 (async_ok_port), OTP-29.1.1.
-pub(crate) fn async_ok_port(port: &Port, desc: &mut InetDescriptor, port2: Term) -> i32 {
+pub(crate) fn async_ok_port(port: Port, desc: &mut InetDescriptor, port2: Term) -> i32 {
     match deq_async(desc) {
         Some(op) => send_async_ok_port(port, op.id, op.caller, port2),
         None => -1,
@@ -2758,7 +2947,7 @@ pub(crate) fn async_ok_port(port: &Port, desc: &mut InetDescriptor, port2: Term)
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:2585 (async_error_am), OTP-29.1.1.
-pub(crate) fn async_error_am(port: &Port, desc: &mut InetDescriptor, reason: &str) -> i32 {
+pub(crate) fn async_error_am(port: Port, desc: &mut InetDescriptor, reason: &str) -> i32 {
     match deq_async(desc) {
         Some(op) => send_async_error(port, op.id, op.caller, reason),
         None => -1,
@@ -2767,7 +2956,7 @@ pub(crate) fn async_error_am(port: &Port, desc: &mut InetDescriptor, reason: &st
 
 /// Dequeue all operations, each gets `{error, Reason}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2597 (async_error_am_all), OTP-29.1.1.
-pub(crate) fn async_error_am_all(port: &Port, desc: &mut InetDescriptor, reason: &str) -> i32 {
+pub(crate) fn async_error_am_all(port: Port, desc: &mut InetDescriptor, reason: &str) -> i32 {
     while let Some(op) = deq_async(desc) {
         send_async_error(port, op.id, op.caller, reason);
     }
@@ -2775,25 +2964,38 @@ pub(crate) fn async_error_am_all(port: &Port, desc: &mut InetDescriptor, reason:
 }
 
 // Port of erts/emulator/drivers/common/inet_drv.c:2610 (async_error), OTP-29.1.1.
-pub(crate) fn async_error(port: &Port, desc: &mut InetDescriptor, err: i32) -> i32 {
-    async_error_am(port, desc, errno_name(err))
+pub(crate) fn async_error(port: Port, desc: &mut InetDescriptor, err: i32) -> i32 {
+    async_error_am(port, desc, &errno_str(err))
 }
 
 /// Append an op to the `multi_first` .. `multi_last` queue, keeping its id.
 // Port of erts/emulator/drivers/common/inet_drv.c:2320 (enq_old_multi_op), OTP-29.1.1.
-fn enq_old_multi_op(inner: &mut Inner, op: InetAsyncOp) {
-    inner
-        .multi
-        .get_or_insert_with(Default::default)
-        .push_back(op);
+fn enq_old_multi_op(inner: &mut TcpDescriptor, op: InetAsyncOp) {
+    let node = crate::drv::drv_data_alloc(
+        ErtsAlcType::DRV,
+        InetAsyncMultiOp {
+            op,
+            next: ptr::null_mut(),
+        },
+    )
+    .cast::<InetAsyncMultiOp>();
+    if node.is_null() {
+        erts_alloc_enomem(ErtsAlcType::DRV, std::mem::size_of::<InetAsyncMultiOp>());
+    }
+    if let Some(last) = crate::drv::mem::deref_mut(inner.multi_last) {
+        last.next = node;
+    } else {
+        inner.multi_first = node;
+    }
+    inner.multi_last = node;
 }
 
 /// Append an op with a new async id.
 // Port of erts/emulator/drivers/common/inet_drv.c:2343 (enq_multi_op), OTP-29.1.1.
 fn enq_multi_op(
-    inner: &mut Inner,
+    inner: &mut TcpDescriptor,
     caller: Pid,
-    timeout: Option<MultiTimerData>,
+    timeout: *mut MultiTimerData,
     monitor: u64,
 ) -> u16 {
     let id = new_async_id(&mut inner.inet);
@@ -2802,65 +3004,85 @@ fn enq_multi_op(
         InetAsyncOp {
             id,
             caller,
-            tmo: Tmo::Mtd(timeout),
-            monitor: Some(monitor),
+            req: REQ_ACCEPT as i32,
+            tmo: InetAsyncTmo { mtd: timeout },
+            monitor: ErlDrvMonitor::new(monitor),
         },
     );
-    id
+    id as u16
 }
 
 /// The head of the multi queue; the queue is freed once empty (`multi_first == NULL`).
 // Port of erts/emulator/drivers/common/inet_drv.c:2353 (deq_multi_op), OTP-29.1.1.
-fn deq_multi_op(inner: &mut Inner) -> Option<InetAsyncOp> {
-    let queue = inner.multi.as_mut()?;
-    let op = queue.pop_front();
-    if queue.is_empty() {
-        inner.multi = None;
+fn deq_multi_op(inner: &mut TcpDescriptor) -> Option<InetAsyncOp> {
+    let head = inner.multi_first;
+    let node = crate::drv::mem::deref(head)?;
+    inner.multi_first = node.next;
+    if inner.multi_first.is_null() {
+        inner.multi_last = ptr::null_mut();
     }
-    op
+    let op = node.op;
+    crate::drv::drv_data_free::<InetAsyncMultiOp>(ErtsAlcType::DRV, head.cast());
+    Some(op)
 }
 
 /// The first queued op of `caller`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2379 (remove_multi_op), OTP-29.1.1.
-fn remove_multi_op(inner: &mut Inner, caller: Pid) -> Option<InetAsyncOp> {
-    let queue = inner.multi.as_mut()?;
-    let at = queue.iter().position(|op| op.caller == caller)?;
-    let op = queue.remove(at);
-    if queue.is_empty() {
-        inner.multi = None;
+fn remove_multi_op(inner: &mut TcpDescriptor, caller: Pid) -> Option<InetAsyncOp> {
+    let mut at = inner.multi_first;
+    let mut prev = ptr::null_mut::<InetAsyncMultiOp>();
+    while let Some(node) = crate::drv::mem::deref(at) {
+        if node.op.caller == caller {
+            if let Some(prev) = crate::drv::mem::deref_mut(prev) {
+                prev.next = node.next;
+            } else {
+                inner.multi_first = node.next;
+            }
+            if at == inner.multi_last {
+                inner.multi_last = prev;
+            }
+            let op = node.op;
+            crate::drv::drv_data_free::<InetAsyncMultiOp>(ErtsAlcType::DRV, at.cast());
+            return Some(op);
+        }
+        prev = at;
+        at = node.next;
     }
-    op
+    None
 }
 
 /// `driver_demonitor_process` of an op's monitor.
-fn demonitor_op(port: &Port, op: &InetAsyncOp) {
-    if let Some(monitor) = op.monitor {
-        port.demonitor(monitor);
-    }
+fn demonitor_op(port: Port, op: &InetAsyncOp) {
+    debug_assert_eq!(op.req, REQ_ACCEPT as i32);
+    port.demonitor(op.monitor.id());
 }
 
 /// Append the caller tag, then send to `desc->caller`, which is then forgotten
 /// (`desc->caller = am_undefined; end_caller_ref`). No caller: nothing is sent.
 // Port of erts/emulator/drivers/common/inet_drv.c:2618 (inet_reply_finish), OTP-29.1.1.
-fn inet_reply_finish(port: &Port, desc: &mut InetDescriptor, spec: Spec<'_>) -> i32 {
-    // is_not_internal_pid(desc->caller): goto done.
-    let Some(caller) = desc.caller.take() else {
-        return 0;
+fn inet_reply_finish(port: Port, desc: &mut InetDescriptor, mut spec: Spec<'_>) -> i32 {
+    let result = if let Some(caller) = Pid::from_term(desc.caller) {
+        if !desc.caller_ref.tag_buf.is_null() {
+            let tuple_size = spec.last_word();
+            spec.unload(2);
+            let tag = crate::drv::mem::slice(desc.caller_ref.tag_buf, desc.caller_ref.tag_len);
+            spec.ext(tag).tuple(tuple_size + 1);
+        }
+        erl_drv_send_term(port, caller, &spec)
+    } else {
+        0
     };
-    let (caller, tag) = &*caller;
-    let mut spec = spec;
-    let tuple_size = spec.last_word();
-    spec.unload(2);
-    spec.ext(tag).tuple(tuple_size + 1);
-    erl_drv_send_term(port, *caller, &spec)
+    desc.caller = AM_UNDEFINED;
+    desc.caller_ref = CallerRef::default();
+    result
 }
 
 /// `{inet_reply, S, Atom, CallerTag}` to `desc->caller`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2668 (inet_reply_am), OTP-29.1.1.
-fn inet_reply_am(port: &Port, desc: &mut InetDescriptor, atom: Term) -> i32 {
+fn inet_reply_am(port: Port, desc: &mut InetDescriptor, atom: Term) -> i32 {
     let mut spec = Spec::new();
     spec.atom(am().inet_reply)
-        .port(port.id())
+        .port(desc.dport)
         .atom(atom)
         .tuple(3);
     inet_reply_finish(port, desc, spec)
@@ -2868,16 +3090,16 @@ fn inet_reply_am(port: &Port, desc: &mut InetDescriptor, atom: Term) -> i32 {
 
 /// `{inet_reply, S, ok, CallerTag}` to `desc->caller`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2689 (inet_reply_ok), OTP-29.1.1.
-pub(crate) fn inet_reply_ok(port: &Port, desc: &mut InetDescriptor) -> i32 {
+pub(crate) fn inet_reply_ok(port: Port, desc: &mut InetDescriptor) -> i32 {
     inet_reply_am(port, desc, Term::atom(arinsal_term::atoms::OK))
 }
 
 /// `{inet_reply, S, {error, Reason}, CallerTag}` to `desc->caller`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2719 (inet_reply_error_am), OTP-29.1.1.
-pub(crate) fn inet_reply_error_am(port: &Port, desc: &mut InetDescriptor, reason: &str) -> i32 {
+pub(crate) fn inet_reply_error_am(port: Port, desc: &mut InetDescriptor, reason: &str) -> i32 {
     let mut spec = Spec::new();
     spec.atom(am().inet_reply)
-        .port(port.id())
+        .port(desc.dport)
         .atom(Term::atom(arinsal_term::atoms::ERROR))
         .atom(crate::atom_cache::put(reason))
         .tuple(2)
@@ -2887,13 +3109,13 @@ pub(crate) fn inet_reply_error_am(port: &Port, desc: &mut InetDescriptor, reason
 
 /// `{inet_reply, S, {error, Errno}, CallerTag}` to `desc->caller`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2745 (inet_reply_error), OTP-29.1.1.
-pub(crate) fn inet_reply_error(port: &Port, desc: &mut InetDescriptor, err: i32) -> i32 {
-    inet_reply_error_am(port, desc, errno_name(err))
+pub(crate) fn inet_reply_error(port: Port, desc: &mut InetDescriptor, err: i32) -> i32 {
+    inet_reply_error_am(port, desc, &errno_str(err))
 }
 
 /// `{tcp_error, S, Error}` to the owner.
 // Port of erts/emulator/drivers/common/inet_drv.c:4079 (tcp_error_message), OTP-29.1.1.
-fn tcp_error_message(port: &Port, reason: &str) -> i32 {
+fn tcp_error_message(port: Port, reason: &str) -> i32 {
     let mut spec = Spec::new();
     spec.atom(am().tcp_error)
         .port(port.id())
@@ -2904,7 +3126,7 @@ fn tcp_error_message(port: &Port, reason: &str) -> i32 {
 
 /// `{tcp_passive, S}` / `{udp_passive, S}` to the owner, by `sprotocol`.
 // Port of erts/emulator/drivers/common/inet_drv.c:4215 (packet_passive_message), OTP-29.1.1.
-pub(crate) fn packet_passive_message(port: &Port, desc: &InetDescriptor) -> i32 {
+pub(crate) fn packet_passive_message(port: Port, desc: &InetDescriptor) -> i32 {
     let passive = if desc.sprotocol == libc::IPPROTO_TCP {
         am().tcp_passive
     } else {
@@ -2923,7 +3145,7 @@ pub(crate) fn packet_passive_message(port: &Port, desc: &InetDescriptor) -> i32 
 pub(crate) fn load_packet_data<'a>(
     spec: &mut Spec<'a>,
     buf: &'a [u8],
-    bin: Option<(&'a arinsal_term::RefcBinary, usize)>,
+    bin: Option<(&'a DrvBinary, usize)>,
     binary: bool,
     hsz: usize,
 ) {
@@ -2944,7 +3166,7 @@ pub(crate) fn load_packet_data<'a>(
 /// The socket is readable: accept for the waiting acceptor(s) of a listening socket, else
 /// `tcp_recv(desc, 0)` on a connected one.
 // Port of erts/emulator/drivers/common/inet_drv.c:13461 (tcp_inet_input), OTP-29.1.1.
-fn tcp_inet_input(handle: &Port, inner: &mut Inner) -> i32 {
+fn tcp_inet_input(handle: Port, inner: &mut TcpDescriptor) -> i32 {
     debug_assert!(!inet_ignored(&inner.inet));
     match inner.inet.state {
         INET_STATE_ACCEPTING => {
@@ -2956,15 +3178,15 @@ fn tcp_inet_input(handle: &Port, inner: &mut Inner) -> i32 {
             sock_select(handle, &mut inner.inet, FD_ACCEPT, false);
             // Restore state.
             inner.inet.state = INET_STATE_LISTENING;
-            if let Some(this_op) = &inner.inet.opt {
+            if let Some(this_op) = inner.inet.async_op() {
                 demonitor_op(handle, this_op);
             }
             // Possibly cancel a timer.
-            crate::port::io::driver_cancel_timer(handle);
+            crate::port::io::driver_cancel_timer(&handle);
             match s {
                 Err(err) => async_error(handle, &mut inner.inet, err),
                 Ok(fd) => {
-                    let Some(caller) = inner.inet.opt.as_ref().map(|op| op.caller) else {
+                    let Some(caller) = inner.inet.async_op().map(|op| op.caller) else {
                         // No caller setup: the accepted socket closes with `fd`.
                         return async_error(handle, &mut inner.inet, libc::EINVAL);
                     };
@@ -2986,18 +3208,19 @@ fn tcp_inet_input(handle: &Port, inner: &mut Inner) -> i32 {
                 let Some(op) = deq_multi_op(inner) else {
                     return -1;
                 };
-                if inner.multi.is_none() {
+                if inner.multi_first.is_null() {
                     sock_select(handle, &mut inner.inet, FD_ACCEPT, false);
                     // Restore state.
                     inner.inet.state = INET_STATE_LISTENING;
                 }
-                if let Tmo::Mtd(Some(timeout)) = op.tmo {
+                let timeout = op.tmo.mtd();
+                if !timeout.is_null() {
                     remove_multi_timer(handle, inner, timeout);
                 }
                 demonitor_op(handle, &op);
                 match s {
                     Err(err) => {
-                        return send_async_error(handle, op.id, op.caller, errno_name(err));
+                        return send_async_error(handle, op.id, op.caller, &errno_str(err));
                     }
                     Ok(fd) => match tcp_inet_copy(handle, inner, fd, op.caller) {
                         Ok(port2) => ret = send_async_ok_port(handle, op.id, op.caller, port2),
@@ -3020,7 +3243,7 @@ fn tcp_inet_input(handle: &Port, inner: &mut Inner) -> i32 {
 
 /// The socket is writable: a pending connect completes, else queued output is sent.
 // Port of erts/emulator/drivers/common/inet_drv.c:14242 (tcp_inet_output), OTP-29.1.1.
-fn tcp_inet_drv_output(handle: &Port, inner: &mut Inner) -> i32 {
+fn tcp_inet_drv_output(handle: Port, inner: &mut TcpDescriptor) -> i32 {
     match inner.inet.state {
         INET_STATE_CONNECTING => {
             poll_connect(handle, inner);
@@ -3041,16 +3264,17 @@ fn tcp_inet_drv_output(handle: &Port, inner: &mut Inner) -> i32 {
 /// (`tcp_inet_output`, connected branch): send from the driver queue until it is empty
 /// (FD_WRITE off, `empty_out_q` messages, a pending shutdown) or the socket would block,
 /// and drop the busy state at the low watermark (`inet_reply_ok` to the busy sender).
-fn tcp_inet_output(handle: &Port, inner: &mut Inner) -> i32 {
+fn tcp_inet_output(handle: Port, inner: &mut TcpDescriptor) -> i32 {
     debug_assert!(!inet_ignored(&inner.inet));
     // Port of erts/emulator/drivers/common/inet_drv.c:14291-14295, OTP-29.1.1: with
     // TCP_ADDF_SENDFILE set, output continues the file instead of the queue.
-    if inner.sendfile.is_some() {
+    if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 {
         return tcp_inet_sendfile(handle, inner);
     }
-    let Some(fd) = inner.inet.s.as_ref().map(AsRawFd::as_raw_fd) else {
+    let fd = inner.inet.s.as_raw_fd();
+    if fd == -1 {
         return 0;
-    };
+    }
     loop {
         if handle.sizeq() == 0 {
             sock_select(handle, &mut inner.inet, FD_WRITE, false);
@@ -3096,7 +3320,7 @@ fn tcp_inet_output(handle: &Port, inner: &mut Inner) -> i32 {
 /// `TCP_REQ_RECV` after `enq_async`: `tcp_recv(desc, n)`; when that delivers nothing, a zero
 /// timeout answers `{error, timeout}` at once, else the receive waits for input.
 // Port of erts/emulator/drivers/common/inet_drv.c:12309 (TCP_REQ_RECV), OTP-29.1.1.
-fn tcp_inet_recv(handle: &Port, inner: &mut Inner, n: usize, timeout: u32) {
+fn tcp_inet_recv(handle: Port, inner: &mut TcpDescriptor, n: usize, timeout: u32) {
     if inet_ignored(&inner.inet) || tcp_recv(handle, inner, n) == 0 {
         if timeout == 0 {
             async_error_am(handle, &mut inner.inet, "timeout");
@@ -3105,9 +3329,9 @@ fn tcp_inet_recv(handle: &Port, inner: &mut Inner, n: usize, timeout: u32) {
                 add_multi_timer(
                     handle,
                     inner,
-                    None,
+                    Term::atom(arinsal_term::atoms::UNDEFINED),
                     timeout,
-                    MultiTimerFunction::RecvTimeout,
+                    tcp_inet_recv_timeout,
                 );
             }
             if !inet_ignored(&inner.inet) {
@@ -3122,25 +3346,31 @@ fn tcp_inet_recv(handle: &Port, inner: &mut Inner, n: usize, timeout: u32) {
 /// `TCP_REQ_UNRECV`: the data goes back in front of the input, and an active socket gets the
 /// packets it completes.
 // Port of erts/emulator/drivers/common/inet_drv.c:12327 (TCP_REQ_UNRECV), OTP-29.1.1.
-fn unrecv_req(handle: &Port, inner: &mut Inner, data: &[u8]) -> ControlBytes {
+fn unrecv_req(
+    handle: Port,
+    inner: &mut TcpDescriptor,
+    data: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     if !is_connected(&inner.inet) {
-        return err_small("enotconn");
+        return ctl_error(libc::ENOTCONN, rbuf, rsize);
     }
     // erts ignores tcp_push_buffer's result here.
     let _ = tcp_push_buffer(inner, data);
     if inner.inet.active != INET_PASSIVE {
         tcp_deliver(handle, inner, 0);
     }
-    ok_small()
+    ctl_reply_ok(rbuf, rsize)
 }
 
 /// Read what the input buffer needs and deliver the packets it then holds.
 // Port of erts/emulator/drivers/common/inet_drv.c:13130 (tcp_recv), OTP-29.1.1.
-fn tcp_recv(handle: &Port, inner: &mut Inner, request_len: usize) -> i32 {
+fn tcp_recv(handle: Port, inner: &mut TcpDescriptor, request_len: usize) -> i32 {
     // request_len is 0 unless called from TCP_REQ_RECV, and then htype is TCP_PB_RAW and the
     // socket is passive.
     let mut nread;
-    if inner.inp.i_buf.is_none() {
+    if inner.i_buf.is_none() {
         // Allocate a read buffer.
         let sz = if request_len > 0 {
             request_len
@@ -3150,13 +3380,13 @@ fn tcp_recv(handle: &Port, inner: &mut Inner, request_len: usize) -> i32 {
         let Some(bin) = alloc_buffer(sz) else {
             return -1;
         };
-        inner.inp.i_buf = Some(bin);
+        inner.i_ptr_start = bin.bytes_ptr();
+        inner.i_ptr = inner.i_ptr_start;
+        inner.i_buf = Some(bin);
         // Use i_bufsz, not the binary's size.
-        inner.inp.i_bufsz = sz;
-        inner.inp.i_ptr_start = 0;
-        inner.inp.i_ptr = 0;
+        inner.i_bufsz = sz as i32;
         if request_len > 0 {
-            inner.inp.i_remain = request_len;
+            inner.i_remain = request_len as i32;
             nread = request_len;
         } else {
             nread = packet_header_length(inner);
@@ -3164,19 +3394,19 @@ fn tcp_recv(handle: &Port, inner: &mut Inner, request_len: usize) -> i32 {
                 // Read ahead.
                 nread = sz;
             }
-            inner.inp.i_remain = 0;
+            inner.i_remain = 0;
         }
     } else if request_len > 0 {
         // Data in the buffer and a request.
-        let n = inner.inp.i_ptr - inner.inp.i_ptr_start;
+        let n = inner.i_ptr.addr() - inner.i_ptr_start.addr();
         if n >= request_len {
             return tcp_deliver(handle, inner, request_len);
         } else if tcp_expand_buffer(inner, request_len).is_err() {
             return tcp_recv_error(handle, inner, libc::ENOMEM);
         }
         nread = request_len - n;
-        inner.inp.i_remain = nread;
-    } else if inner.inp.i_remain == 0 {
+        inner.i_remain = nread as i32;
+    } else if inner.i_remain == 0 {
         // Poll remain from buffer data.
         let mut len = 0;
         let remain = tcp_remain(inner, &mut len);
@@ -3189,21 +3419,20 @@ fn tcp_recv(handle: &Port, inner: &mut Inner, request_len: usize) -> i32 {
         nread = remain as usize;
         if len > 0 {
             // nread bytes are known to be missing.
-            inner.inp.i_remain = nread;
+            inner.i_remain = nread as i32;
         }
     } else {
-        nread = inner.inp.i_remain;
+        nread = inner.i_remain as usize;
     }
     loop {
         let read = {
-            let Inner { inet, inp, .. } = &mut *inner;
-            let TcpInput { i_buf, i_ptr, .. } = &mut **inp;
-            let fd = inet.s.as_ref().expect("a connected socket has an fd");
-            let buf = i_buf
-                .as_mut()
-                .and_then(|bin| bin.bytes_mut_unique())
-                .expect("tcp_recv reads into its own input buffer");
-            rustix::io::read(fd, &mut buf[*i_ptr..*i_ptr + nread])
+            let fd = &inner.inet.s;
+            let bin = inner.i_buf.as_mut().expect("tcp_recv has an input buffer");
+            let offset = inner.i_ptr.addr() - bin.bytes_ptr().addr();
+            let buf = bin
+                .bytes_mut_unique()
+                .expect("tcp_recv owns its input buffer");
+            rustix::io::read(fd, &mut buf[offset..offset + nread]).map(|(bytes, _)| bytes.len())
         };
         let n = match read {
             Ok(0) => return tcp_recv_closed(handle, inner),
@@ -3220,11 +3449,11 @@ fn tcp_recv(handle: &Port, inner: &mut Inner, request_len: usize) -> i32 {
             Err(rustix::io::Errno::WOULDBLOCK) => return 0,
             Err(err) => return tcp_recv_error(handle, inner, err.raw_os_error()),
         };
-        inner.inp.i_ptr += n;
-        if inner.inp.i_remain > 0 {
-            inner.inp.i_remain -= n;
-            if inner.inp.i_remain == 0 {
-                let len = inner.inp.i_ptr - inner.inp.i_ptr_start;
+        inner.i_ptr = inner.i_ptr.wrapping_add(n);
+        if inner.i_remain > 0 {
+            inner.i_remain -= n as i32;
+            if inner.i_remain == 0 {
+                let len = inner.i_ptr.addr() - inner.i_ptr_start.addr();
                 return tcp_deliver(handle, inner, len);
             }
             // The whole packet was asked for: no point in reading again immediately.
@@ -3239,7 +3468,7 @@ fn tcp_recv(handle: &Port, inner: &mut Inner, request_len: usize) -> i32 {
         }
         nread = remain as usize;
         if len > 0 {
-            inner.inp.i_remain = nread;
+            inner.i_remain = nread as i32;
         }
     }
 }
@@ -3248,7 +3477,7 @@ fn tcp_recv(handle: &Port, inner: &mut Inner, request_len: usize) -> i32 {
 /// receivers get `{error, closed}`, an active one `{tcp_closed, S}`; the socket closes
 /// (`exit_on_close`) or stops reading.
 // Port of erts/emulator/drivers/common/inet_drv.c:12783 (tcp_recv_closed), OTP-29.1.1.
-fn tcp_recv_closed(handle: &Port, inner: &mut Inner) -> i32 {
+fn tcp_recv_closed(handle: Port, inner: &mut TcpDescriptor) -> i32 {
     let mut blocking_send = false;
     if is_busy(&inner.inet) {
         // A send is blocked.
@@ -3259,7 +3488,7 @@ fn tcp_recv_closed(handle: &Port, inner: &mut Inner) -> i32 {
         inet_reply_error_am(handle, &mut inner.inet, "closed");
         blocking_send = true;
     }
-    if inner.sendfile.is_some() {
+    if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 {
         tcp_sendfile_aborted(handle, libc::ENOTCONN);
         blocking_send = true;
     }
@@ -3292,7 +3521,7 @@ fn tcp_recv_closed(handle: &Port, inner: &mut Inner) -> i32 {
 
 /// A read error (or a packet error, EMSGSIZE): reported as the close is, with the error.
 // Port of erts/emulator/drivers/common/inet_drv.c:12849 (tcp_recv_error), OTP-29.1.1.
-fn tcp_recv_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
+fn tcp_recv_error(handle: Port, inner: &mut TcpDescriptor, err: i32) -> i32 {
     if err == libc::EWOULDBLOCK {
         return 0;
     }
@@ -3304,7 +3533,7 @@ fn tcp_recv_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
         handle.set_busy_port(false);
         inet_reply_error_am(handle, &mut inner.inet, "closed");
     }
-    if inner.sendfile.is_some() {
+    if inner.tcp_add_flags & TCP_ADDF_SENDFILE != 0 {
         tcp_sendfile_aborted(handle, err);
     }
     if inner.inet.active == INET_PASSIVE {
@@ -3315,11 +3544,11 @@ fn tcp_recv_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
         } else {
             desc_close_read(handle, inner);
         }
-        async_error_am_all(handle, &mut inner.inet, errno_name(err));
+        async_error_am_all(handle, &mut inner.inet, &errno_str(err));
     } else {
         tcp_clear_input(inner);
         // First the error, then the close.
-        tcp_error_message(handle, errno_name(err));
+        tcp_error_message(handle, &errno_str(err));
         tcp_closed_message(handle, inner);
         if inner.inet.exitf != 0 {
             handle.driver_exit(err);
@@ -3332,7 +3561,7 @@ fn tcp_recv_error(handle: &Port, inner: &mut Inner, err: i32) -> i32 {
 
 /// `{tcp_closed, S}`, once (`TCP_ADDF_CLOSE_SENT`).
 // Port of erts/emulator/drivers/common/inet_drv.c:4058 (tcp_closed_message), OTP-29.1.1.
-fn tcp_closed_message(handle: &Port, inner: &mut Inner) {
+fn tcp_closed_message(handle: Port, inner: &mut TcpDescriptor) {
     if inner.tcp_add_flags & TCP_ADDF_CLOSE_SENT == 0 {
         inner.tcp_add_flags |= TCP_ADDF_CLOSE_SENT;
         let mut spec = Spec::new();
@@ -3343,7 +3572,7 @@ fn tcp_closed_message(handle: &Port, inner: &mut Inner) {
 
 /// `tcp_clear_output`: the output queue is dropped and its empty-queue subscribers told.
 // Port of erts/emulator/drivers/common/inet_drv.c:11718 (tcp_clear_output), OTP-29.1.1.
-fn tcp_clear_output(handle: &Port, inner: &mut Inner) {
+fn tcp_clear_output(handle: Port, inner: &mut TcpDescriptor) {
     handle.deq(handle.sizeq());
     send_empty_out_q_msgs(handle, inner);
 }
@@ -3351,7 +3580,7 @@ fn tcp_clear_output(handle: &Port, inner: &mut Inner) {
 /// `tcp_desc_close`: input and output dropped, the socket closed (`erl_inet_close`).
 // Port of erts/emulator/drivers/common/inet_drv.c (tcp_desc_close, erl_inet_close),
 // OTP-29.1.1.
-fn tcp_desc_close(handle: &Port, inner: &mut Inner) {
+fn tcp_desc_close(handle: Port, inner: &mut TcpDescriptor) {
     tcp_clear_input(inner);
     tcp_clear_output(handle, inner);
     erl_inet_close(handle, &mut inner.inet);
@@ -3359,8 +3588,8 @@ fn tcp_desc_close(handle: &Port, inner: &mut Inner) {
 
 /// `desc_close_read`: stop selecting for input; the socket stays connected for sending.
 // Port of erts/emulator/drivers/common/inet_drv.c:5083 (desc_close_read), OTP-29.1.1.
-fn desc_close_read(handle: &Port, inner: &mut Inner) {
-    if inner.inet.s.is_some() {
+fn desc_close_read(handle: Port, inner: &mut TcpDescriptor) {
+    if inner.inet.s.as_raw_fd() != -1 {
         sock_select(handle, &mut inner.inet, FD_READ | FD_CLOSE, false);
     }
 }
@@ -3369,12 +3598,12 @@ fn desc_close_read(handle: &Port, inner: &mut Inner) {
 /// number of packets delivered, `< 0` on a packet error or when a passive socket has no
 /// receive to answer (`deq_async` fails).
 // Port of erts/emulator/drivers/common/inet_drv.c:13042 (tcp_deliver), OTP-29.1.1.
-fn tcp_deliver(handle: &Port, inner: &mut Inner, mut len: usize) -> i32 {
+fn tcp_deliver(handle: Port, inner: &mut TcpDescriptor, mut len: usize) -> i32 {
     let mut count = 0;
     // Poll for a ready packet.
     if len == 0 {
         // Empty buffer or waiting for more input.
-        if inner.inp.i_buf.is_none() || inner.inp.i_remain > 0 {
+        if inner.i_buf.is_none() || inner.i_remain > 0 {
             return 0;
         }
         let n = tcp_remain(inner, &mut len);
@@ -3382,7 +3611,7 @@ fn tcp_deliver(handle: &Port, inner: &mut Inner, mut len: usize) -> i32 {
             return n as i32;
         } else if n > 0 {
             if len > 0 {
-                inner.inp.i_remain = n as usize;
+                inner.i_remain = n as i32;
             }
             return 0;
         }
@@ -3401,37 +3630,38 @@ fn tcp_deliver(handle: &Port, inner: &mut Inner, mut len: usize) -> i32 {
             DataWho::Async(op.caller, op.id)
         };
         inet_input_count(&mut inner.inet, len);
-        let orig_size = inner.inp.i_buf.as_ref().map_or(0, |bin| bin.len());
+        let orig_size = inner.i_buf.as_ref().map_or(0, |bin| bin.len());
         // Deliver binary? (>= 75% of the buffer.)
         if len >= orig_size - (orig_size >> 2) {
             tcp_reply_data(handle, inner, who, len, true);
-            if inner.inp.i_ptr_start + len == inner.inp.i_ptr {
+            let ptr_end = inner.i_ptr_start.wrapping_add(len);
+            if ptr_end == inner.i_ptr {
                 // Nothing after it.
                 tcp_clear_input(inner);
             } else {
                 // Move the trail to the beginning of a new buffer.
-                let Some(mut bin) = alloc_buffer(inner.inp.i_bufsz) else {
+                let Some(mut bin) = alloc_buffer(inner.i_bufsz as usize) else {
                     return -1;
                 };
-                let ptr_end = inner.inp.i_ptr_start + len;
-                let sz = inner.inp.i_ptr - ptr_end;
-                let old = inner.inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
+                let sz = inner.i_ptr.addr() - ptr_end.addr();
+                let old = inner.i_buf.as_ref().expect("tcp_deliver has a buffer");
+                let offset = ptr_end.addr() - old.bytes_ptr().addr();
                 bin.bytes_mut_unique().expect("a fresh driver binary")[..sz]
-                    .copy_from_slice(&old.bytes()[ptr_end..ptr_end + sz]);
-                if let Some(old) = inner.inp.i_buf.replace(bin) {
+                    .write_copy_of_slice(old.bytes(offset..offset + sz));
+                inner.i_ptr_start = bin.bytes_ptr();
+                inner.i_ptr = inner.i_ptr_start.wrapping_add(sz);
+                if let Some(old) = inner.i_buf.replace(bin) {
                     free_buffer(old);
                 }
-                inner.inp.i_ptr_start = 0;
-                inner.inp.i_ptr = sz;
-                inner.inp.i_remain = 0;
+                inner.i_remain = 0;
             }
         } else {
             tcp_reply_data(handle, inner, who, len, false);
-            inner.inp.i_ptr_start += len;
-            if inner.inp.i_ptr_start == inner.inp.i_ptr {
+            inner.i_ptr_start = inner.i_ptr_start.wrapping_add(len);
+            if inner.i_ptr_start == inner.i_ptr {
                 tcp_clear_input(inner);
             } else {
-                inner.inp.i_remain = 0;
+                inner.i_remain = 0;
             }
         }
         if active {
@@ -3439,13 +3669,13 @@ fn tcp_deliver(handle: &Port, inner: &mut Inner, mut len: usize) -> i32 {
         }
         count += 1;
         if inner.inet.active == INET_PASSIVE {
-            cancel_multi_timer(handle, inner, MultiTimerFunction::RecvTimeout);
+            cancel_multi_timer(handle, inner, tcp_inet_recv_timeout);
             sock_select(handle, &mut inner.inet, FD_READ | FD_CLOSE, false);
-            if inner.inp.i_buf.is_some() {
+            if inner.i_buf.is_some() {
                 tcp_restart_input(inner);
             }
             len = 0;
-        } else if inner.inp.i_buf.is_none() {
+        } else if inner.i_buf.is_none() {
             len = 0;
         } else {
             let n = tcp_remain(inner, &mut len);
@@ -3453,7 +3683,7 @@ fn tcp_deliver(handle: &Port, inner: &mut Inner, mut len: usize) -> i32 {
                 return n as i32;
             } else if n > 0 {
                 if len > 0 {
-                    inner.inp.i_remain = n as usize;
+                    inner.i_remain = n as i32;
                 }
                 len = 0;
             }
@@ -3465,7 +3695,7 @@ fn tcp_deliver(handle: &Port, inner: &mut Inner, mut len: usize) -> i32 {
 #[derive(Clone, Copy)]
 enum DataWho {
     Active,
-    Async(Pid, u16),
+    Async(Pid, i32),
 }
 
 /// Deliver the `len`-byte packet at `i_ptr_start`: the body to a `deliver = port` owner, else
@@ -3473,12 +3703,12 @@ enum DataWho {
 /// no parsing. `binary` is `tcp_reply_binary_data`: the body is a sub-binary of `i_buf`.
 // Port of erts/emulator/drivers/common/inet_drv.c:4279 (tcp_reply_data) and :4305
 // (tcp_reply_binary_data), OTP-29.1.1.
-fn tcp_reply_data(handle: &Port, inner: &mut Inner, who: DataWho, len: usize, binary: bool) {
+fn tcp_reply_data(handle: Port, inner: &mut TcpDescriptor, who: DataWho, len: usize, binary: bool) {
     let ty = packet_type(inner.inet.htype).expect("tcp_remain found a packet");
-    let start = inner.inp.i_ptr_start;
+    let bin = inner.i_buf.as_ref().expect("tcp_deliver has a buffer");
+    let start = inner.i_ptr_start.addr() - bin.bytes_ptr().addr();
     let (offs, bodylen) = {
-        let bin = inner.inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
-        let buf = &bin.bytes()[start..start + len];
+        let buf = bin.bytes(start..start + len);
         let body = packet_get_body(ty, buf);
         (
             start + (body.as_ptr() as usize - buf.as_ptr() as usize),
@@ -3486,24 +3716,26 @@ fn tcp_reply_data(handle: &Port, inner: &mut Inner, who: DataWho, len: usize, bi
         )
     };
     if inner.inet.deliver == DELIVER_PORT {
-        let bin = inner.inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
         if binary {
             let mode = (inner.inet.mode == INET_MODE_BINARY, inner.inet.hsz as usize);
             inet_port_binary_data(handle, mode, bin, offs, bodylen);
         } else {
-            inet_port_data(handle, inner, &bin.bytes()[offs..offs + bodylen]);
+            inet_port_data(handle, inner, bin.bytes(offs..offs + bodylen));
         }
         return;
     }
     let code = {
-        let Inner { inp, http, .. } = &mut *inner;
-        let bin = inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
         let mut desc = TcpPacketCallbacks {
             handle,
             who,
             string_as_bin: matches!(ty, PacketType::HttpBin | PacketType::HttphBin),
         };
-        packet_parse(ty, &bin.bytes()[start..start + len], http, &mut desc)
+        packet_parse(
+            ty,
+            bin.bytes(start..start + len),
+            &mut inner.http_state,
+            &mut desc,
+        )
     };
     if code == 0 {
         // No body parsing, return raw data.
@@ -3514,7 +3746,7 @@ fn tcp_reply_data(handle: &Port, inner: &mut Inner, who: DataWho, len: usize, bi
 /// `inet_port_data`: `driver_output2` of the body, the first `hsz` bytes as list header
 /// (all of it in list mode or when shorter).
 // Port of erts/emulator/drivers/common/inet_drv.c:2753 (inet_port_data), OTP-29.1.1.
-fn inet_port_data(handle: &Port, inner: &Inner, buf: &[u8]) {
+fn inet_port_data(handle: Port, inner: &TcpDescriptor, buf: &[u8]) {
     let hsz = inner.inet.hsz as usize;
     if inner.inet.mode != INET_MODE_BINARY || hsz > buf.len() {
         handle.driver_output2(buf, None);
@@ -3527,17 +3759,17 @@ fn inet_port_data(handle: &Port, inner: &Inner, buf: &[u8]) {
 /// header, referencing `bin`.
 // Port of erts/emulator/drivers/common/inet_drv.c:2772 (inet_port_binary_data), OTP-29.1.1.
 pub(crate) fn inet_port_binary_data(
-    handle: &Port,
+    handle: Port,
     (binary, hsz): (bool, usize),
-    bin: &arinsal_term::RefcBinary,
+    bin: &DrvBinary,
     offs: usize,
     len: usize,
 ) {
-    let buf = &bin.bytes()[offs..offs + len];
+    let buf = bin.bytes(offs..offs + len);
     if !binary || hsz > len {
         handle.driver_output2(buf, None);
     } else {
-        handle.driver_output_binary(&buf[..hsz], bin, offs + hsz, len - hsz);
+        handle.output_drv_binary(&buf[..hsz], bin.as_ptr(), &buf[hsz..]);
     }
 }
 
@@ -3547,15 +3779,22 @@ pub(crate) fn inet_port_binary_data(
 // Port of erts/emulator/drivers/common/inet_drv.c:3987 (tcp_message), :4024
 // (tcp_binary_message), :3162 (inet_async_data) and :3870 (inet_async_binary_data),
 // OTP-29.1.1.
-fn tcp_message(handle: &Port, inner: &Inner, who: DataWho, offs: usize, len: usize, binary: bool) {
-    let bin = inner.inp.i_buf.as_ref().expect("tcp_deliver has a buffer");
-    let buf = &bin.bytes()[offs..offs + len];
+fn tcp_message(
+    handle: Port,
+    inner: &TcpDescriptor,
+    who: DataWho,
+    offs: usize,
+    len: usize,
+    binary: bool,
+) {
+    let bin = inner.i_buf.as_ref().expect("tcp_deliver has a buffer");
+    let buf = bin.bytes(offs..offs + len);
     let source = binary.then_some((bin, offs));
     let hsz = inner.inet.hsz as usize;
     let mut spec = Spec::new();
     match who {
         DataWho::Active => {
-            spec.atom(am().tcp).port(handle.id());
+            spec.atom(am().tcp).port(inner.inet.dport);
             load_packet_data(
                 &mut spec,
                 buf,
@@ -3568,7 +3807,7 @@ fn tcp_message(handle: &Port, inner: &Inner, who: DataWho, offs: usize, len: usi
         }
         DataWho::Async(caller, aref) => {
             spec.atom(am().inet_async)
-                .port(handle.id())
+                .port(inner.inet.dport)
                 .int(i64::from(aref))
                 .atom(Term::atom(arinsal_term::atoms::OK));
             load_packet_data(
@@ -3584,62 +3823,11 @@ fn tcp_message(handle: &Port, inner: &Inner, who: DataWho, offs: usize, len: usi
     }
 }
 
-const BUFFER_STACK_SIZE: usize = 14;
-const BUFFER_STACK_MAX_MEM_SIZE: usize = 1024 * 1024;
-
-/// `buffer_stack_key`: the driver thread-specific data key of the per-thread buffer stack,
-/// created by `inet_init`.
-// Port of erts/emulator/drivers/common/inet_drv.c:2034 (buffer_stack_key), OTP-29.1.1.
-static BUFFER_STACK_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-
-/// `InetDrvBufStk`: released input buffers kept for reuse by the thread that released them.
-// Port of erts/emulator/drivers/common/inet_drv.c:2036 (InetDrvBufStkBase), OTP-29.1.1.
-#[derive(Default)]
-struct InetDrvBufStk {
-    mem_size: usize,
-    /// `stk[0..pos]`.
-    stk: Vec<arinsal_term::RefcBinary>,
-}
-
-fn with_bufstk<R>(f: impl FnOnce(&mut InetDrvBufStk) -> R) -> R {
-    crate::inet_drv_raw::with_bufstk(BUFFER_STACK_KEY.load(Ordering::Relaxed), f)
-}
-
-/// `alloc_buffer`: the last released buffer of this thread when it holds `minsz` bytes, else a
-/// new driver binary.
-// Port of erts/emulator/drivers/common/inet_drv.c:2070 (alloc_buffer), OTP-29.1.1.
-pub(crate) fn alloc_buffer(minsz: usize) -> Option<arinsal_term::RefcBinary> {
-    let reused = with_bufstk(|bs| {
-        let buf = bs.stk.pop()?;
-        let size = buf.len();
-        bs.mem_size -= size;
-        // A smaller one is freed.
-        (size >= minsz).then_some(buf)
-    });
-    reused.or_else(|| arinsal_term::RefcBinary::drv_alloc_fnf(minsz))
-}
-
-/// `release_buffer`: keep `buf` on this thread's stack while it is within the stack's size
-/// limits, else free it.
-// Port of erts/emulator/drivers/common/inet_drv.c:2114 (release_buffer), OTP-29.1.1.
-pub(crate) fn release_buffer(buf: arinsal_term::RefcBinary) {
-    let size = buf.len();
-    if size > BUFFER_STACK_MAX_MEM_SIZE {
-        return;
-    }
-    with_bufstk(|bs| {
-        if bs.mem_size + size <= BUFFER_STACK_MAX_MEM_SIZE && bs.stk.len() < BUFFER_STACK_SIZE {
-            bs.mem_size += size;
-            bs.stk.push(buf);
-        }
-    });
-}
-
 /// `free_buffer`: a buffer nothing else references goes back to the stack; one a delivered
 /// sub-binary still references only loses this reference.
 // Port of erts/emulator/drivers/common/inet_drv.c:2163 (free_buffer), OTP-29.1.1.
-pub(crate) fn free_buffer(mut buf: arinsal_term::RefcBinary) {
-    if buf.bytes_mut_unique().is_some() {
+pub(crate) fn free_buffer(buf: DrvBinary) {
+    if buf.refc() == 1 {
         release_buffer(buf);
     }
 }
@@ -3647,102 +3835,101 @@ pub(crate) fn free_buffer(mut buf: arinsal_term::RefcBinary) {
 /// Grow the buffer so `len` bytes fit from `i_ptr_start`, keeping `i_ptr_start` and the bytes
 /// before it.
 // Port of erts/emulator/drivers/common/inet_drv.c:11631 (tcp_expand_buffer), OTP-29.1.1.
-fn tcp_expand_buffer(inner: &mut Inner, len: usize) -> Result<(), ()> {
-    let used = inner.inp.i_ptr_start;
+fn tcp_expand_buffer(inner: &mut TcpDescriptor, len: usize) -> Result<(), ()> {
+    let bin = inner.i_buf.as_mut().expect("tcp_expand_buffer needs i_buf");
+    let used = inner.i_ptr_start.addr() - bin.bytes_ptr().addr();
     if len > i32::MAX as usize - used {
         return Err(());
     }
     let ulen = used + len;
-    if inner.inp.i_bufsz >= ulen {
+    if inner.i_bufsz as usize >= ulen {
         // The packet fits.
         return Ok(());
     }
-    let bin = inner
-        .inp
-        .i_buf
-        .as_mut()
-        .expect("tcp_expand_buffer needs i_buf");
-    if bin.len() < ulen && !bin.realloc_fnf(ulen) {
-        return Err(());
+    if bin.len() < ulen {
+        let filled = inner.i_ptr.addr() - inner.i_ptr_start.addr();
+        if !bin.realloc_fnf(ulen) {
+            return Err(());
+        }
+        inner.i_ptr_start = bin.bytes_ptr().wrapping_add(used);
+        inner.i_ptr = inner.i_ptr_start.wrapping_add(filled);
     }
     // A large enough buffer only gets its "virtual" size set.
-    inner.inp.i_bufsz = ulen;
+    inner.i_bufsz = ulen as i32;
     Ok(())
 }
 
 /// Put `buf` back in front of the buffered input (`gen_tcp:unrecv/2`).
 // Port of erts/emulator/drivers/common/inet_drv.c:11672 (tcp_push_buffer), OTP-29.1.1.
-fn tcp_push_buffer(inner: &mut Inner, buf: &[u8]) -> Result<(), ()> {
+fn tcp_push_buffer(inner: &mut TcpDescriptor, buf: &[u8]) -> Result<(), ()> {
     let len = buf.len();
-    match inner.inp.i_buf.as_mut() {
+    match inner.i_buf.as_mut() {
         None => {
             let mut bin = alloc_buffer(len).ok_or(())?;
-            bin.bytes_mut_unique().expect("a fresh driver binary")[..len].copy_from_slice(buf);
-            inner.inp.i_buf = Some(bin);
-            inner.inp.i_bufsz = len;
-            inner.inp.i_ptr_start = 0;
-            inner.inp.i_ptr = len;
+            bin.bytes_mut_unique().expect("a fresh driver binary")[..len].write_copy_of_slice(buf);
+            inner.i_bufsz = len as i32;
+            inner.i_ptr_start = bin.bytes_ptr();
+            inner.i_ptr = inner.i_ptr_start.wrapping_add(len);
+            inner.i_buf = Some(bin);
         }
         Some(bin) => {
-            let sz_before = inner.inp.i_ptr_start;
-            let sz_filled = inner.inp.i_ptr - inner.inp.i_ptr_start;
+            let sz_before = inner.i_ptr_start.addr() - bin.bytes_ptr().addr();
+            let sz_filled = inner.i_ptr.addr() - inner.i_ptr_start.addr();
             if len <= sz_before {
                 let bytes = bin.bytes_mut_unique().expect("i_buf is not shared");
-                bytes[sz_before - len..sz_before].copy_from_slice(buf);
-                inner.inp.i_ptr_start -= len;
+                bytes[sz_before - len..sz_before].write_copy_of_slice(buf);
+                inner.i_ptr_start = inner.i_ptr_start.wrapping_sub(len);
             } else {
-                let mut new = alloc_buffer(inner.inp.i_bufsz + len).ok_or(())?;
+                let mut new = alloc_buffer(inner.i_bufsz as usize + len).ok_or(())?;
                 let bytes = new.bytes_mut_unique().expect("a fresh driver binary");
-                bytes[..len].copy_from_slice(buf);
+                bytes[..len].write_copy_of_slice(buf);
                 bytes[len..len + sz_filled]
-                    .copy_from_slice(&bin.bytes()[inner.inp.i_ptr_start..inner.inp.i_ptr]);
-                inner.inp.i_bufsz += len;
-                if let Some(old) = inner.inp.i_buf.replace(new) {
+                    .write_copy_of_slice(bin.bytes(sz_before..sz_before + sz_filled));
+                inner.i_bufsz += len as i32;
+                inner.i_ptr_start = new.bytes_ptr();
+                inner.i_ptr = inner.i_ptr_start.wrapping_add(sz_filled + len);
+                if let Some(old) = inner.i_buf.replace(new) {
                     free_buffer(old);
                 }
-                inner.inp.i_ptr_start = 0;
-                inner.inp.i_ptr = sz_filled + len;
             }
         }
     }
-    inner.inp.i_remain = 0;
+    inner.i_remain = 0;
     Ok(())
 }
 
 /// Clear the current input buffer.
 // Port of erts/emulator/drivers/common/inet_drv.c:11706 (tcp_clear_input), OTP-29.1.1.
-fn tcp_clear_input(inner: &mut Inner) {
-    if let Some(buf) = inner.inp.i_buf.take() {
+fn tcp_clear_input(inner: &mut TcpDescriptor) {
+    if let Some(buf) = inner.i_buf.take() {
         free_buffer(buf);
     }
-    inner.inp.i_remain = 0;
-    inner.inp.i_ptr = 0;
-    inner.inp.i_ptr_start = 0;
-    inner.inp.i_bufsz = 0;
+    inner.i_remain = 0;
+    inner.i_ptr = std::ptr::null_mut();
+    inner.i_ptr_start = std::ptr::null_mut();
+    inner.i_bufsz = 0;
 }
 
 /// Move the buffered bytes so `i_ptr_start` is the start of `i_buf`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11729 (tcp_restart_input), OTP-29.1.1.
-fn tcp_restart_input(inner: &mut Inner) {
-    if inner.inp.i_ptr_start != 0 {
-        let n = inner.inp.i_ptr - inner.inp.i_ptr_start;
-        let bin = inner
-            .inp
-            .i_buf
-            .as_mut()
-            .expect("tcp_restart_input needs i_buf");
+fn tcp_restart_input(inner: &mut TcpDescriptor) {
+    let bin = inner.i_buf.as_mut().expect("tcp_restart_input needs i_buf");
+    let base = bin.bytes_ptr();
+    if inner.i_ptr_start != base {
+        let n = inner.i_ptr.addr() - inner.i_ptr_start.addr();
+        let start = inner.i_ptr_start.addr() - base.addr();
         bin.bytes_mut_unique()
             .expect("i_buf is not shared")
-            .copy_within(inner.inp.i_ptr_start..inner.inp.i_ptr, 0);
-        inner.inp.i_ptr_start = 0;
-        inner.inp.i_ptr = n;
+            .copy_within(start..start + n, 0);
+        inner.i_ptr_start = base;
+        inner.i_ptr = base.wrapping_add(n);
     }
 }
 
 /// How many more bytes make `packet_get_length` return the length when it could not
 /// (`TCP_ADDF_NO_READ_AHEAD`); 0 reads ahead.
 // Port of erts/emulator/drivers/common/inet_drv.c:12895 (packet_header_length), OTP-29.1.1.
-fn packet_header_length(inner: &Inner) -> usize {
+fn packet_header_length(inner: &TcpDescriptor) -> usize {
     if inner.tcp_add_flags & TCP_ADDF_NO_READ_AHEAD == 0 {
         return 0;
     }
@@ -3757,26 +3944,25 @@ fn packet_header_length(inner: &Inner) -> usize {
         Some(PacketType::Fcgi) => 8,
         _ => return 1,
     };
-    let n = inner.inp.i_ptr - inner.inp.i_ptr_start;
+    let n = inner.i_ptr.addr() - inner.i_ptr_start.addr();
     if hlen > n { hlen - n } else { 1 }
 }
 
 /// `packet_get_length` on the buffered input with the socket's options; `i_bufsz` truncates.
-fn tcp_packet_get_length(inner: &Inner, state: &mut PacketState) -> isize {
+fn tcp_packet_get_length(inner: &TcpDescriptor, state: &mut PacketState) -> isize {
     // packet_get_length: an unknown packet type is a packet error.
     let Some(ty) = packet_type(inner.inet.htype) else {
         return -1;
     };
     let opts = PacketOptions {
         packet_size: inner.inet.psize,
-        line_length: inner.inp.i_bufsz as u32,
+        line_length: inner.i_bufsz as u32,
         line_delimiter: inner.inet.delimiter,
     };
-    let inp = &*inner.inp;
-    let bytes = inp
-        .i_buf
-        .as_ref()
-        .map_or(&[][..], |bin| &bin.bytes()[inp.i_ptr_start..inp.i_ptr]);
+    let bytes = inner.i_buf.as_ref().map_or(&[][..], |bin| {
+        let base = bin.bytes_ptr().addr();
+        bin.bytes(inner.i_ptr_start.addr() - base..inner.i_ptr.addr() - base)
+    });
     packet_get_length(ty, bytes, opts, state)
 }
 
@@ -3784,13 +3970,14 @@ fn tcp_packet_get_length(inner: &Inner, state: &mut PacketState) -> isize {
 /// `*len` bytes buffered, `> 0` bytes to read (`*len` is the packet length, or 0 when it is
 /// not known yet), `< 0` on a packet error.
 // Port of erts/emulator/drivers/common/inet_drv.c:12967 (tcp_remain), OTP-29.1.1.
-fn tcp_remain(inner: &mut Inner, len: &mut usize) -> isize {
-    let nfill = inner.inp.i_ptr;
-    let nsz = inner.inp.i_bufsz as isize - nfill as isize;
-    let n = inner.inp.i_ptr - inner.inp.i_ptr_start;
-    let mut state = inner.http;
+fn tcp_remain(inner: &mut TcpDescriptor, len: &mut usize) -> isize {
+    let bin = inner.i_buf.as_ref().expect("tcp_remain needs i_buf");
+    let nfill = inner.i_ptr.addr() - bin.bytes_ptr().addr();
+    let nsz = inner.i_bufsz as isize - nfill as isize;
+    let n = inner.i_ptr.addr() - inner.i_ptr_start.addr();
+    let mut state = inner.http_state;
     let tlen = tcp_packet_get_length(inner, &mut state);
-    inner.http = state;
+    inner.http_state = state;
     if tlen > 0 {
         let tlen = tlen as usize;
         *len = tlen;
@@ -3838,15 +4025,15 @@ fn tcp_remain(inner: &mut Inner, len: &mut usize) -> isize {
 }
 
 /// The `tcp_descriptor` argument of `packet_callbacks_inetdrv`: where a parsed packet goes.
-struct TcpPacketCallbacks<'a> {
-    handle: &'a Port,
+struct TcpPacketCallbacks {
+    handle: Port,
     /// `desc->inet.active == INET_PASSIVE` (the dequeued async caller) or the owner.
     who: DataWho,
     /// `desc->inet.htype >= TCP_PB_HTTP_BIN`: HTTP strings are binaries.
     string_as_bin: bool,
 }
 
-impl<'a> TcpPacketCallbacks<'a> {
+impl TcpPacketCallbacks {
     // Port of erts/emulator/drivers/common/inet_drv.c:2798 (http_load_string), OTP-29.1.1.
     fn http_load_string<'s>(&self, spec: &mut Spec<'s>, s: &'s [u8]) {
         if self.string_as_bin {
@@ -3935,7 +4122,7 @@ impl<'a> TcpPacketCallbacks<'a> {
 // Port of erts/emulator/drivers/common/inet_drv.c:2811-3155 (http_response_inetdrv,
 // http_request_inetdrv, http_eoh_inetdrv, http_header_inetdrv, http_error_inetdrv,
 // ssl_tls_inetdrv, packet_callbacks), OTP-29.1.1.
-impl PacketCallbacks for TcpPacketCallbacks<'_> {
+impl PacketCallbacks for TcpPacketCallbacks {
     fn http_response(&mut self, major: i32, minor: i32, status: i32, phrase: &[u8]) -> i32 {
         let mut spec = Spec::new();
         self.load_head(&mut spec, Some(Term::atom(arinsal_term::atoms::HTTP)));
@@ -4013,10 +4200,10 @@ impl PacketCallbacks for TcpPacketCallbacks<'_> {
     fn ssl_tls(&mut self, ty: u32, major: u32, minor: u32, data: &[u8], prefix: &[u8]) -> i32 {
         // driver_alloc_binary(plen + len) holding the prefix and the record.
         let len = prefix.len() + data.len();
-        let Some(mut bin) = arinsal_term::RefcBinary::drv_alloc_fnf(len) else {
+        let Some(mut bin) = DrvBinary::alloc(len) else {
             // async_error(&desc->inet, ENOMEM)
             if let DataWho::Async(caller, aref) = self.who {
-                return send_async_error(self.handle, aref, caller, errno_name(libc::ENOMEM));
+                return send_async_error(self.handle, aref, caller, &errno_str(libc::ENOMEM));
             }
             return -1;
         };
@@ -4024,8 +4211,8 @@ impl PacketCallbacks for TcpPacketCallbacks<'_> {
             let bytes = bin
                 .bytes_mut_unique()
                 .expect("a new driver binary is unique");
-            bytes[..prefix.len()].copy_from_slice(prefix);
-            bytes[prefix.len()..len].copy_from_slice(data);
+            bytes[..prefix.len()].write_copy_of_slice(prefix);
+            bytes[prefix.len()..len].write_copy_of_slice(data);
         }
         let mut spec = Spec::new();
         self.load_head(&mut spec, None);
@@ -4065,7 +4252,7 @@ fn packet_type(htype: i32) -> Option<PacketType> {
     })
 }
 
-fn note_active(handle: &Port, inner: &mut Inner) {
+fn note_active(handle: Port, inner: &mut TcpDescriptor) {
     // Port of inet_drv.c:1552 (INET_CHECK_ACTIVE_TO_PASSIVE), OTP-29.1.1.
     if inner.inet.active == INET_ONCE {
         inner.inet.active = INET_PASSIVE;
@@ -4089,12 +4276,12 @@ const SO_BINDTODEVICE: i32 = libc::SO_BINDTODEVICE;
 /// Port of inet_drv.c:14242-14287 (`tcp_inet_output` while `INET_STATE_CONNECTING`),
 /// OTP-29.1.1: drop the write selection, cancel the connect timer and read `SO_ERROR`;
 /// the queued connect op gets the result.
-fn poll_connect(port: &Port, inner: &mut Inner) {
+fn poll_connect(port: Port, inner: &mut TcpDescriptor) {
     sock_select(port, &mut inner.inet, FD_CONNECT, false);
     // Possibly cancel a timer.
-    crate::port::io::driver_cancel_timer(port);
+    crate::port::io::driver_cancel_timer(&port);
     // `desc->inet.s`, INVALID_SOCKET (-1) once closed.
-    let fd = inner.inet.s.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+    let fd = inner.inet.s.as_raw_fd();
     let mut err = 0i32;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
     // SAFETY: fd is the connecting socket this driver owns.
@@ -4134,37 +4321,39 @@ const FD_ACCEPT: i32 = crate::drv::SELECT_READ;
 /// Port of erts/emulator/drivers/common/inet_drv.c:670-680 (`sock_select` and
 /// `inet_driver_select`), OTP-29.1.1: `ERL_DRV_USE` only when turning events on. A closed
 /// socket (`desc->event` is gone) only updates the mask.
-pub(crate) fn sock_select(port: &Port, desc: &mut InetDescriptor, flags: i32, on: bool) {
+pub(crate) fn sock_select(port: Port, desc: &mut InetDescriptor, flags: i32, on: bool) {
     if on {
-        desc.event_mask |= flags;
+        desc.event_mask |= libc::c_long::from(flags);
     } else {
-        desc.event_mask &= !flags;
+        desc.event_mask &= !libc::c_long::from(flags);
     }
-    let Some(fd) = desc.s.as_ref() else {
+    if desc.event == -1 {
         return;
-    };
+    }
     // inet_driver_select: ERL_DRV_USE when turning events on.
     let mode = if on {
         flags | crate::drv::SELECT_USE
     } else {
         flags
     };
-    port.select(fd.as_raw_fd(), mode, on);
+    port.select(desc.event as RawFd, mode, on);
 }
 
 /// Close the socket: deselect it with `ERL_DRV_USE` (the stop_select callback closes it),
 /// or for an ignored fd (no longer selected by this driver) `inet_stop_select` at once, and
 /// mark the descriptor disconnected.
 // Port of erts/emulator/drivers/common/inet_drv.c:5053 (desc_close), OTP-29.1.1.
-pub(crate) fn desc_close(port: &Port, desc: &mut InetDescriptor) {
-    if let Some(fd) = desc.s.take() {
+pub(crate) fn desc_close(port: Port, desc: &mut InetDescriptor) {
+    if desc.s.as_raw_fd() != -1 {
         // We should close the fd here, but the other driver might still be selecting on it.
         if !inet_ignored(desc) {
-            port.select(fd.as_raw_fd(), crate::drv::SELECT_USE, false);
+            port.select(desc.event as RawFd, crate::drv::SELECT_USE, false);
         } else {
-            inet_stop_select(fd.as_raw_fd());
+            inet_stop_select(desc.event as RawFd);
         }
         // closed by the stop_select callback
+        desc.event = -1;
+        desc.s = SockFd { fd: -1 };
         desc.event_mask = 0;
         // Mark as disconnected in case the socket is left lingering due to
         // {exit_on_close, false}.
@@ -4174,13 +4363,13 @@ pub(crate) fn desc_close(port: &Port, desc: &mut InetDescriptor) {
 
 /// Close the socket of a descriptor; a prebound one is only deselected, never closed.
 // Port of erts/emulator/drivers/common/inet_drv.c:5101 (erl_inet_close), OTP-29.1.1.
-pub(crate) fn erl_inet_close(port: &Port, desc: &mut InetDescriptor) {
+pub(crate) fn erl_inet_close(port: Port, desc: &mut InetDescriptor) {
     // free_subscribers
-    desc.empty_out_q_subs = None;
-    if !desc.prebound && desc.state & INET_F_OPEN != 0 {
+    free_subscribers(&mut desc.empty_out_q_subs);
+    if desc.prebound == 0 && desc.state & INET_F_OPEN != 0 {
         desc_close(port, desc);
         desc.state = INET_STATE_CLOSED;
-    } else if desc.prebound && desc.s.is_some() {
+    } else if desc.prebound != 0 && desc.s.as_raw_fd() != -1 {
         sock_select(
             port,
             desc,
@@ -4191,11 +4380,21 @@ pub(crate) fn erl_inet_close(port: &Port, desc: &mut InetDescriptor) {
     }
 }
 
+/// Release common descriptor resources before the protocol callback frees its allocation.
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_stop), OTP-29.1.1.
+pub(crate) fn inet_stop(port: Port, desc: &mut InetDescriptor) {
+    erl_inet_close(port, desc);
+    #[cfg(target_os = "linux")]
+    if !desc.netns.is_null() {
+        crate::drv::binary::free(desc.netns.cast());
+    }
+}
+
 /// The port timer expired: by the descriptor's state, the due multi-timers
 /// (`fire_multi_timers`), or the connect or single accept timer.
 ///
 /// Port of erts/emulator/drivers/common/inet_drv.c:12547 (tcp_inet_timeout), OTP-29.1.1.
-fn tcp_inet_timeout(handle: &Port, inner: &mut Inner) {
+fn tcp_inet_timeout(handle: Port, inner: &mut TcpDescriptor) {
     let state = inner.inet.state;
     if state & INET_F_MULTI_CLIENT != 0 {
         // Multi-client always means multi-timers.
@@ -4211,7 +4410,7 @@ fn tcp_inet_timeout(handle: &Port, inner: &mut Inner) {
     } else if state & INET_STATE_ACCEPTING == INET_STATE_ACCEPTING {
         // The timer is set on accept.
         sock_select(handle, &mut inner.inet, FD_ACCEPT, false);
-        if let Some(this_op) = &inner.inet.opt {
+        if let Some(this_op) = inner.inet.async_op() {
             demonitor_op(handle, this_op);
         }
         inner.inet.state = INET_STATE_LISTENING;
@@ -4220,29 +4419,20 @@ fn tcp_inet_timeout(handle: &Port, inner: &mut Inner) {
 }
 
 /// `MultiTimerFunction`: the callback of a multi-timer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MultiTimerFunction {
-    /// `tcp_inet_multi_timeout`.
-    MultiTimeout,
-    /// `tcp_inet_recv_timeout`.
-    RecvTimeout,
-    /// `tcp_inet_send_timeout`.
-    SendTimeout,
-    /// `tcp_inet_delay_send`.
-    DelaySend,
-}
+type MultiTimerFunction = fn(Port, &mut TcpDescriptor, Term) -> i32;
 
-/// One timer of the descriptor's multi-timer list (`desc->mtd`). A multi-acceptor's op keeps
-/// a copy as its handle (`tmo.mtd`): equal entries are interchangeable, so the first equal
-/// one stands for the pointer.
+/// One timer of the descriptor's multi-timer list. A multi-acceptor keeps its address.
 // Port of erts/emulator/drivers/common/inet_drv.c:1174 (MultiTimerData), OTP-29.1.1.
-#[derive(Clone, Copy, PartialEq)]
-struct MultiTimerData {
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct MultiTimerData {
     /// `erl_drv_monotonic_time(ERL_DRV_MSEC)` of expiry; `i64::MIN` for a zero timeout.
     when: i64,
-    /// The waiting process, `am_undefined` (`None`) for the receive, send and delay timers.
-    caller: Option<Pid>,
+    /// The waiting process, `am_undefined` for the receive, send and delay timers.
+    caller: Term,
     timeout_function: MultiTimerFunction,
+    next: *mut MultiTimerData,
+    prev: *mut MultiTimerData,
 }
 
 /// `ERL_DRV_MSEC`.
@@ -4256,26 +4446,26 @@ fn erl_drv_monotonic_time_msec() -> i64 {
 /// driver timer to the next one. A callback that frees the descriptor (`driver_exit`,
 /// result < 0) ends the run without touching it again.
 // Port of erts/emulator/drivers/common/inet_drv.c:15650 (fire_multi_timers), OTP-29.1.1.
-fn fire_multi_timers(port: &Port, inner: &mut Inner) {
+fn fire_multi_timers(port: Port, inner: &mut TcpDescriptor) {
     let mut next_timeout;
     loop {
         // The timer leaves the list first, so the callback may clean_multi_timers.
-        let Some(save) = inner.mtd.as_mut().and_then(|mtd| mtd.pop_front()) else {
+        let Some(&save) = crate::drv::mem::deref(inner.mtd) else {
             return;
         };
-        let result = match save.timeout_function {
-            MultiTimerFunction::MultiTimeout => match save.caller {
-                Some(caller) => tcp_inet_multi_timeout(port, inner, caller),
-                None => 1,
-            },
-            MultiTimerFunction::RecvTimeout => tcp_inet_recv_timeout(port, inner),
-            MultiTimerFunction::SendTimeout => tcp_inet_send_timeout(port, inner),
-            MultiTimerFunction::DelaySend => tcp_inet_drv_output(port, inner),
-        };
-        if result < 0 {
+        if inner.mtd_cache.is_null() {
+            inner.mtd_cache = inner.mtd;
+        } else {
+            crate::drv::drv_data_free::<MultiTimerData>(ErtsAlcType::DRV, inner.mtd.cast());
+        }
+        inner.mtd = save.next;
+        if let Some(head) = crate::drv::mem::deref_mut(inner.mtd) {
+            head.prev = ptr::null_mut();
+        }
+        if (save.timeout_function)(port, inner, save.caller) < 0 {
             return;
         }
-        let Some(head) = inner.mtd.as_ref().and_then(|mtd| mtd.front()) else {
+        let Some(head) = crate::drv::mem::deref(inner.mtd) else {
             return;
         };
         next_timeout = head.when.saturating_sub(erl_drv_monotonic_time_msec());
@@ -4283,51 +4473,63 @@ fn fire_multi_timers(port: &Port, inner: &mut Inner) {
             break;
         }
     }
-    crate::port::io::driver_set_timer(port, next_timeout as u64);
+    crate::port::io::driver_set_timer(&port, next_timeout as u64);
 }
 
 /// Every multi-timer goes, with the driver timer.
 // Port of erts/emulator/drivers/common/inet_drv.c:15692 (clean_multi_timers), OTP-29.1.1.
-fn clean_multi_timers(port: &Port, inner: &mut Inner) {
-    if inner.mtd.as_ref().is_some_and(|mtd| !mtd.is_empty()) {
-        crate::port::io::driver_cancel_timer(port);
+fn clean_multi_timers(port: Port, inner: &mut TcpDescriptor) {
+    if !inner.mtd.is_null() {
+        crate::port::io::driver_cancel_timer(&port);
     }
-    inner.mtd = None;
+    while let Some(timer) = crate::drv::mem::deref(inner.mtd) {
+        let current = inner.mtd;
+        inner.mtd = timer.next;
+        crate::drv::drv_data_free::<MultiTimerData>(ErtsAlcType::DRV, current.cast());
+    }
+    if !inner.mtd_cache.is_null() {
+        let cached = std::mem::replace(&mut inner.mtd_cache, ptr::null_mut());
+        crate::drv::drv_data_free::<MultiTimerData>(ErtsAlcType::DRV, cached.cast());
+    }
 }
 
-/// Unlink the first timer equal to `p`; removing the head re-arms the driver timer for the
-/// new head.
+/// Unlink `p`. Removing the head re-arms the driver timer for its successor.
 // Port of erts/emulator/drivers/common/inet_drv.c:15708 (remove_multi_timer), OTP-29.1.1.
-fn remove_multi_timer(port: &Port, inner: &mut Inner, p: MultiTimerData) {
-    let Some(mtd) = inner.mtd.as_mut() else {
-        return;
-    };
-    let Some(at) = mtd.iter().position(|t| *t == p) else {
-        return;
-    };
-    mtd.remove(at);
-    if at == 0 {
-        crate::port::io::driver_cancel_timer(port);
-        if let Some(head) = mtd.front() {
+fn remove_multi_timer(port: Port, inner: &mut TcpDescriptor, timer: *mut MultiTimerData) {
+    let &MultiTimerData { prev, next, .. } = crate::drv::mem::deref(timer).expect("queued timer");
+    if let Some(prev) = crate::drv::mem::deref_mut(prev) {
+        prev.next = next;
+    } else {
+        crate::port::io::driver_cancel_timer(&port);
+        inner.mtd = next;
+        if let Some(head) = crate::drv::mem::deref(inner.mtd) {
             let ntmo = head
                 .when
                 .saturating_sub(erl_drv_monotonic_time_msec())
                 .max(0);
-            crate::port::io::driver_set_timer(port, ntmo as u64);
+            crate::port::io::driver_set_timer(&port, ntmo as u64);
         }
+    }
+    if let Some(next) = crate::drv::mem::deref_mut(next) {
+        next.prev = prev;
+    }
+    if inner.mtd_cache.is_null() {
+        inner.mtd_cache = timer;
+    } else {
+        crate::drv::drv_data_free::<MultiTimerData>(ErtsAlcType::DRV, timer.cast());
     }
 }
 
 /// Remove the first timer running `timeout_fun`.
 // Port of erts/emulator/drivers/common/inet_drv.c:15732 (cancel_multi_timer), OTP-29.1.1.
-fn cancel_multi_timer(port: &Port, inner: &mut Inner, timeout_fun: MultiTimerFunction) {
-    let timer = inner.mtd.as_ref().and_then(|mtd| {
-        mtd.iter()
-            .find(|t| t.timeout_function == timeout_fun)
-            .copied()
-    });
-    if let Some(timer) = timer {
-        remove_multi_timer(port, inner, timer);
+fn cancel_multi_timer(port: Port, inner: &mut TcpDescriptor, timeout_fun: MultiTimerFunction) {
+    let mut timer = inner.mtd;
+    while let Some(node) = crate::drv::mem::deref(timer) {
+        if ptr::fn_addr_eq(node.timeout_function, timeout_fun) {
+            remove_multi_timer(port, inner, timer);
+            return;
+        }
+        timer = node.next;
     }
 }
 
@@ -4335,28 +4537,53 @@ fn cancel_multi_timer(port: &Port, inner: &mut Inner, timeout_fun: MultiTimerFun
 /// timer.
 // Port of erts/emulator/drivers/common/inet_drv.c:15744 (add_multi_timer), OTP-29.1.1.
 fn add_multi_timer(
-    port: &Port,
-    inner: &mut Inner,
-    caller: Option<Pid>,
+    port: Port,
+    inner: &mut TcpDescriptor,
+    caller: Term,
     timeout: u32,
     timeout_fun: MultiTimerFunction,
-) -> MultiTimerData {
-    let when = if timeout != 0 {
-        erl_drv_monotonic_time_msec() + i64::from(timeout)
-    } else {
-        // Don't have to get the time for 0 msec timeouts.
-        i64::MIN
-    };
-    let timer = MultiTimerData {
-        when,
+) -> *mut MultiTimerData {
+    let data = MultiTimerData {
+        when: i64::MIN,
         caller,
         timeout_function: timeout_fun,
+        next: ptr::null_mut(),
+        prev: ptr::null_mut(),
     };
-    let mtd = inner.mtd.get_or_insert_with(Default::default);
-    let at = mtd.iter().position(|p| p.when >= when).unwrap_or(mtd.len());
-    mtd.insert(at, timer);
-    if at == 0 {
-        crate::port::io::driver_set_timer(port, u64::from(timeout));
+    let timer = if inner.mtd_cache.is_null() {
+        let new = crate::drv::drv_data_alloc(ErtsAlcType::DRV, data).cast::<MultiTimerData>();
+        if new.is_null() {
+            erts_alloc_enomem(ErtsAlcType::DRV, std::mem::size_of::<MultiTimerData>());
+        }
+        new
+    } else {
+        let cached = std::mem::replace(&mut inner.mtd_cache, ptr::null_mut());
+        *crate::drv::drv_data_mut(cached.cast()) = data;
+        cached
+    };
+    let new = crate::drv::drv_data_mut::<MultiTimerData>(timer.cast());
+    if timeout != 0 {
+        new.when = erl_drv_monotonic_time_msec() + i64::from(timeout);
+    }
+    let mut at = inner.mtd;
+    while let Some(node) = crate::drv::mem::deref(at) {
+        if node.when >= new.when {
+            break;
+        }
+        new.prev = at;
+        at = node.next;
+    }
+    if let Some(prev) = crate::drv::mem::deref_mut(new.prev) {
+        prev.next = timer;
+    } else {
+        inner.mtd = timer;
+    }
+    new.next = at;
+    if let Some(next) = crate::drv::mem::deref_mut(at) {
+        next.prev = timer;
+    }
+    if new.prev.is_null() {
+        crate::port::io::driver_set_timer(&port, u64::from(timeout));
     }
     timer
 }
@@ -4364,12 +4591,13 @@ fn add_multi_timer(
 /// A multi-acceptor's timer fired: its op leaves the queue (the listener returns to
 /// `INET_STATE_LISTENING` once it is empty) and it gets `{error, timeout}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:12593 (tcp_inet_multi_timeout), OTP-29.1.1.
-fn tcp_inet_multi_timeout(handle: &Port, inner: &mut Inner, caller: Pid) -> i32 {
+fn tcp_inet_multi_timeout(handle: Port, inner: &mut TcpDescriptor, caller: Term) -> i32 {
+    let caller = Pid::from_internal(caller);
     let Some(op) = remove_multi_op(inner, caller) else {
         return 1;
     };
     demonitor_op(handle, &op);
-    if inner.multi.is_none() {
+    if inner.multi_first.is_null() {
         sock_select(handle, &mut inner.inet, FD_ACCEPT, false);
         // Restore state.
         inner.inet.state = INET_STATE_LISTENING;
@@ -4381,9 +4609,9 @@ fn tcp_inet_multi_timeout(handle: &Port, inner: &mut Inner, caller: Pid) -> i32 
 /// The receive's timer fired: the read of known length is dropped and it gets
 /// `{error, timeout}`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11941 (tcp_inet_recv_timeout), OTP-29.1.1.
-fn tcp_inet_recv_timeout(handle: &Port, inner: &mut Inner) -> i32 {
+fn tcp_inet_recv_timeout(handle: Port, inner: &mut TcpDescriptor, _caller: Term) -> i32 {
     sock_select(handle, &mut inner.inet, FD_READ | FD_CLOSE, false);
-    inner.inp.i_remain = 0;
+    inner.i_remain = 0;
     async_error_am(handle, &mut inner.inet, "timeout");
     1
 }
@@ -4391,9 +4619,9 @@ fn tcp_inet_recv_timeout(handle: &Port, inner: &mut Inner) -> i32 {
 /// The busy sender's timer fired: it gets `{error, timeout}`; with `send_timeout_close` the
 /// socket closes. -1 when the port exited (the descriptor is gone).
 // Port of erts/emulator/drivers/common/inet_drv.c:12458 (tcp_inet_send_timeout), OTP-29.1.1.
-fn tcp_inet_send_timeout(handle: &Port, inner: &mut Inner) -> i32 {
+fn tcp_inet_send_timeout(handle: Port, inner: &mut TcpDescriptor, _caller: Term) -> i32 {
     inner.inet.state &= !INET_F_BUSY;
-    inner.busy_on_send = false;
+    inner.busy_on_send = 0;
     handle.set_busy_port(false);
     inet_reply_error_am(handle, &mut inner.inet, "timeout");
     if inner.send_timeout_close == 0 {
@@ -4410,27 +4638,136 @@ fn tcp_inet_send_timeout(handle: &Port, inner: &mut Inner) -> i32 {
     1
 }
 
+// Port of erts/emulator/drivers/common/inet_drv.c:13727 (tcp_inet_delay_send), OTP-29.1.1.
+fn tcp_inet_delay_send(handle: Port, inner: &mut TcpDescriptor, _caller: Term) -> i32 {
+    tcp_inet_drv_output(handle, inner)
+}
+
 #[cfg(test)]
 mod layout_tests {
+    use super::{
+        CallerRef, InetAsyncMultiOp, InetAsyncOp, InetDescriptor, MultiTimerData, Sendfile,
+        TcpDescriptor,
+    };
+    use std::mem::{offset_of, size_of};
+
     #[test]
     fn reports_tcp_socket_layout() {
         eprintln!(
-            "Sock={} Inner={} SockFd={} Port={} Port={}",
-            std::mem::size_of::<super::Sock>(),
-            std::mem::size_of::<super::Inner>(),
-            std::mem::size_of::<super::SockFd>(),
-            std::mem::size_of::<crate::port::Port>(),
-            std::mem::size_of::<crate::drv::Port>(),
-        );
-        eprintln!(
-            "PacketState={} InetDescriptor={} Option<SockFd>={} Option<RefcBinary>={} \
-             {} Inner={}",
-            std::mem::size_of::<super::PacketState>(),
-            std::mem::size_of::<super::InetDescriptor>(),
-            std::mem::size_of::<Option<super::SockFd>>(),
-            std::mem::size_of::<Option<arinsal_term::RefcBinary>>(),
+            "tcp_descriptor={} inet_descriptor={} {}",
+            size_of::<TcpDescriptor>(),
+            size_of::<InetDescriptor>(),
             crate::port::layout_sizes().join(" "),
-            std::mem::size_of::<super::Inner>(),
         );
+    }
+
+    #[test]
+    fn tcp_descriptor_layout() {
+        // Offsets relative to the common descriptor in 64-bit inet_drv.c.
+        let inet = size_of::<InetDescriptor>();
+        assert_eq!(offset_of!(TcpDescriptor, inet), 0);
+        assert_eq!(offset_of!(TcpDescriptor, high), inet);
+        assert_eq!(offset_of!(TcpDescriptor, low), inet + 4);
+        assert_eq!(offset_of!(TcpDescriptor, send_timeout), inet + 8);
+        assert_eq!(offset_of!(TcpDescriptor, send_timeout_close), inet + 12);
+        assert_eq!(offset_of!(TcpDescriptor, busy_on_send), inet + 16);
+        assert_eq!(offset_of!(TcpDescriptor, i_bufsz), inet + 20);
+        assert_eq!(offset_of!(TcpDescriptor, i_buf), inet + 24);
+        assert_eq!(offset_of!(TcpDescriptor, i_ptr), inet + 32);
+        assert_eq!(offset_of!(TcpDescriptor, i_ptr_start), inet + 40);
+        assert_eq!(offset_of!(TcpDescriptor, i_remain), inet + 48);
+        assert_eq!(offset_of!(TcpDescriptor, tcp_add_flags), inet + 52);
+        assert_eq!(offset_of!(TcpDescriptor, http_state), inet + 56);
+        assert_eq!(offset_of!(TcpDescriptor, multi_first), inet + 64);
+        assert_eq!(offset_of!(TcpDescriptor, multi_last), inet + 72);
+        assert_eq!(offset_of!(TcpDescriptor, mtd), inet + 80);
+        assert_eq!(offset_of!(TcpDescriptor, mtd_cache), inet + 88);
+        assert_eq!(offset_of!(TcpDescriptor, sendfile), inet + 96);
+        assert_eq!(size_of::<TcpDescriptor>(), inet + 136);
+        assert_eq!(offset_of!(Sendfile, ioq_skip), 0);
+        assert_eq!(offset_of!(Sendfile, dup_file_fd), 8);
+        assert_eq!(offset_of!(Sendfile, bytes_sent), 16);
+        assert_eq!(offset_of!(Sendfile, offset), 24);
+        assert_eq!(offset_of!(Sendfile, length), 32);
+        assert_eq!(size_of::<Sendfile>(), 40);
+        assert_eq!(offset_of!(MultiTimerData, when), 0);
+        assert_eq!(offset_of!(MultiTimerData, caller), 8);
+        assert_eq!(offset_of!(MultiTimerData, timeout_function), 16);
+        assert_eq!(offset_of!(MultiTimerData, next), 24);
+        assert_eq!(offset_of!(MultiTimerData, prev), 32);
+        assert_eq!(size_of::<MultiTimerData>(), 40);
+        assert_eq!(offset_of!(InetAsyncMultiOp, op), 0);
+        assert_eq!(offset_of!(InetAsyncMultiOp, next), 64);
+        assert_eq!(size_of::<InetAsyncMultiOp>(), 72);
+        assert_eq!(offset_of!(InetAsyncOp, id), 0);
+        assert_eq!(offset_of!(InetAsyncOp, caller), 8);
+        assert_eq!(offset_of!(InetAsyncOp, req), 16);
+        assert_eq!(offset_of!(InetAsyncOp, tmo), 24);
+        assert_eq!(offset_of!(InetAsyncOp, monitor), 32);
+        assert_eq!(size_of::<InetAsyncOp>(), 64);
+        assert_eq!(offset_of!(CallerRef, tag_len), 0);
+        assert_eq!(offset_of!(CallerRef, tag_buf), 8);
+        assert_eq!(size_of::<CallerRef>(), 16);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inet_descriptor_layout() {
+        // Offsets from the OTP 29.1.1 inet_drv.c record on 64-bit Linux.
+        macro_rules! fields {
+            ($($field:ident = $offset:literal),+ $(,)?) => {
+                $(assert_eq!(offset_of!(InetDescriptor, $field), $offset, stringify!($field));)+
+            };
+        }
+        fields!(
+            s = 0,
+            event = 8,
+            event_mask = 16,
+            port = 24,
+            dport = 32,
+            state = 40,
+            prebound = 44,
+            mode = 48,
+            exitf = 52,
+            deliver = 56,
+            caller = 64,
+            caller_ref = 72,
+            oph = 88,
+            opt = 96,
+            op_queue = 104,
+            op_ref = 168,
+            active = 172,
+            active_count = 176,
+            stype = 180,
+            sprotocol = 184,
+            sfamily = 188,
+            htype = 192,
+            psize = 196,
+            remote = 200,
+            peer_addr = 312,
+            name_addr = 424,
+            peer_ptr = 536,
+            name_ptr = 544,
+            peer_addr_len = 552,
+            name_addr_len = 556,
+            bufsz = 560,
+            hsz = 564,
+            recv_oct = 568,
+            recv_cnt = 576,
+            recv_max = 584,
+            recv_avg = 592,
+            recv_dvi = 600,
+            send_oct = 608,
+            delimiter = 616,
+            send_cnt = 624,
+            send_max = 632,
+            send_avg = 640,
+            empty_out_q_subs = 648,
+            flags = 664,
+            netns = 672,
+            recv_cmsgflags = 680,
+            debug = 684,
+        );
+        assert_eq!(size_of::<InetDescriptor>(), 688);
     }
 }

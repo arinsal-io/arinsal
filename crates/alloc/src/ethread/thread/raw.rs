@@ -8,10 +8,10 @@ use super::{
 };
 use crate::ethr::{ethr_set_stacklimit__, stack_bounds, thread_stack_size};
 use crate::typed::ErtsAlcType;
+use arinsal_thr_progress::InitOnceStatic;
 use std::ffi::{CStr, c_int, c_void};
 use std::pin::Pin;
 use std::ptr;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering::*};
 
 /// `ETHR_THR_NAME_MAX` (ethread.h).
@@ -70,7 +70,12 @@ pub struct EthrInitData {
 
 /// `ethr_thr_prepare_func__`, `ethr_thr_parent_func__` and `ethr_thr_child_func__`
 /// (common/ethr_aux.c), set once by `ethr_init`.
-pub(super) static ETHR_THR_CREATE_FUNCS: OnceLock<EthrInitData> = OnceLock::new();
+pub(super) static ETHR_THR_CREATE_FUNCS: InitOnceStatic<EthrInitData> =
+    InitOnceStatic::with_value(EthrInitData {
+        thread_create_prepare_func: None,
+        thread_create_parent_func: None,
+        thread_create_child_func: None,
+    });
 
 /// `ethr_thr_wrap_data__`.
 struct ThrWrapData<'a> {
@@ -96,10 +101,7 @@ extern "C" fn thr_wrapper(vtwd: *mut c_void) -> *mut c_void {
         twd.stacksize,
     );
     ethr_register_thread();
-    if let Some(child_func) = ETHR_THR_CREATE_FUNCS
-        .get()
-        .and_then(|funcs| funcs.thread_create_child_func)
-    {
+    if let Some(child_func) = ETHR_THR_CREATE_FUNCS.get().thread_create_child_func {
         child_func(twd.prep_func_res);
     }
     // `twd` must not be followed after `result` is set.
@@ -188,7 +190,7 @@ pub fn ethr_thr_create(
     // erts reaches the parent function with an unset `prep_func_res` when an attribute call
     // fails; these calls never fail on the supported systems, and the parent function runs
     // here only after the prepare function did.
-    let funcs = ETHR_THR_CREATE_FUNCS.get().filter(|_| res == 0);
+    let funcs = (res == 0).then(|| ETHR_THR_CREATE_FUNCS.get());
     if let Some(prepare_func) = funcs.and_then(|funcs| funcs.thread_create_prepare_func) {
         twd.prep_func_res = prepare_func();
     }
@@ -205,7 +207,7 @@ pub fn ethr_thr_create(
         };
     }
     if res == 0 {
-        let mut spin_count = if NO_SPIN.get() == Some(&true) {
+        let mut spin_count = if *NO_SPIN.get() {
             0
         } else {
             ETHR_CHILD_WAIT_SPIN_COUNT
@@ -279,16 +281,17 @@ struct XhndlList {
 }
 
 static XHNDL_LIST: AtomicPtr<XhndlList> = AtomicPtr::new(ptr::null_mut());
-static XHNDL_RWMTX: OnceLock<EthrRwMutex> = OnceLock::new();
+static XHNDL_RWMTX: InitOnceStatic<EthrRwMutex> = InitOnceStatic::new();
 
-// `xhndl_rwmtx`, which erts initializes in `ethr_late_init_common__`.
+/// `ethr_rwmutex_init(&xhndl_rwmtx)` of `ethr_late_init_common__`.
+// Port of erts/lib_src/common/ethr_aux.c (ethr_late_init_common__), OTP-29.1.1.
+pub(crate) fn ethr_xhndl_rwmtx_init() {
+    XHNDL_RWMTX.init(EthrRwMutex::with_options(EthrRwMutexOptions::default()));
+}
+
+// `xhndl_rwmtx`.
 fn xhndl_rwmtx() -> Pin<&'static EthrRwMutex> {
-    // SAFETY: a static is never moved or dropped.
-    unsafe {
-        Pin::new_unchecked(
-            XHNDL_RWMTX.get_or_init(|| EthrRwMutex::with_options(EthrRwMutexOptions::default())),
-        )
-    }
+    Pin::static_ref(XHNDL_RWMTX.get())
 }
 
 /// `ethr_install_exit_handler`: call `funcp` when a thread of ethread ends.

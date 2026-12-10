@@ -181,7 +181,7 @@ mod tests {
     use super::{LINEBUF_STRUCT_SIZE, LineBuf};
 
     fn init_alloc() {
-        let _ = arinsal_alloc::typed::configure(1, 0);
+        arinsal_alloc::typed::configure(1, 0);
     }
 
     #[test]

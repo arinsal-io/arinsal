@@ -33,7 +33,6 @@ const _: () =
 const _: () = assert!(DRIVER_BINARY_OFFSET == 3 * size_of::<u64>());
 
 const DATA_OFFSET: usize = layout::OFF_ErlDrvBinary_orig_bytes;
-const HEADER_WORDS: usize = 4;
 
 /// `Binary2ErlDrvBinary`.
 pub(crate) fn driver_binary(header: *const u64) -> *mut ErlDrvBinary {
@@ -55,10 +54,7 @@ pub(crate) fn view<'a>(bin: *mut ErlDrvBinary) -> BinaryView<'a> {
     let header = header_of_driver_binary(bin.cast::<u8>());
     // SAFETY: every ErlDrvBinary the ABI hands out lies DRIVER_BINARY_OFFSET bytes into a live
     // Binary allocation; orig_size bounds its payload.
-    unsafe {
-        let size = usize::try_from((*bin).orig_size).unwrap_or(0);
-        BinaryView::from_header(header, HEADER_WORDS + size.div_ceil(size_of::<u64>()))
-    }
+    unsafe { BinaryView::from_header(header) }
 }
 
 /// Port of erts/emulator/beam/io.c (driver_alloc_binary), OTP-29.1.1.
@@ -103,7 +99,7 @@ pub(crate) fn inc_refc(bin: *mut ErlDrvBinary) -> isize {
 
 /// `driver_binary_dec_refc`: `erts_refc_dectest`, which never frees.
 pub(crate) fn dec_refc(bin: *mut ErlDrvBinary) -> isize {
-    view(bin).fetch_sub(2, 1, Ordering::AcqRel).unwrap_or(0) as isize - 1
+    view(bin).fetch_sub(2, 1, Ordering::Relaxed).unwrap_or(0) as isize - 1
 }
 
 /// Data pointer of a binary from this module.

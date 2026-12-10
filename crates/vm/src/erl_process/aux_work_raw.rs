@@ -5,7 +5,7 @@
 // setup_thr_debug_wait_completed), OTP-29.1.1.
 
 use super::{ErtsAuxWorkData, ErtsSchedulerSleepInfo};
-use std::sync::OnceLock;
+use arinsal_thr_progress::InitOnceStatic;
 
 #[repr(align(64))]
 pub(super) struct AlignedAuxWorkData {
@@ -24,7 +24,7 @@ pub(super) struct AlignedAuxWorkData {
 // auxiliary thread registered for an entry's allocator instance can access the entry.
 unsafe impl Sync for AlignedAuxWorkData {}
 
-static ALIGNED_AUX_WORK_DATA: OnceLock<&'static [AlignedAuxWorkData]> = OnceLock::new();
+static ALIGNED_AUX_WORK_DATA: InitOnceStatic<&'static [AlignedAuxWorkData]> = InitOnceStatic::new();
 
 /// Allocate the standard and dirty allocator auxiliary thread data before starting threads.
 pub(super) fn init(schedulers: usize, sleep_info: &'static [ErtsSchedulerSleepInfo]) {
@@ -36,19 +36,14 @@ pub(super) fn init(schedulers: usize, sleep_info: &'static [ErtsSchedulerSleepIn
             alcu_blockscan: crate::natives::erts_debug::ErtsAlcuBlockscanYieldData::new(),
         })
         .collect();
-    assert!(
-        ALIGNED_AUX_WORK_DATA.set(Box::leak(data)).is_ok(),
-        "auxiliary thread data is initialized once per OS process"
-    );
+    ALIGNED_AUX_WORK_DATA.init(Box::leak(data));
 }
 
 /// Resolve an auxiliary thread's permanent data by its allocator instance index `tid`.
 // Port of erts/emulator/beam/erl_process.c:3180-3181 (`aligned_aux_work_data[id - 1]`),
 // OTP-29.1.1.
 pub(super) fn aux_work_data_for_tid(tid: usize, schedulers: usize) -> &'static AlignedAuxWorkData {
-    let data = ALIGNED_AUX_WORK_DATA
-        .get()
-        .expect("auxiliary thread data is initialized");
+    let data = ALIGNED_AUX_WORK_DATA.get();
     let index = if tid == 0 { 0 } else { tid - schedulers };
     &data[index]
 }

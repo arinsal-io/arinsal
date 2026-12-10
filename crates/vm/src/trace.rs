@@ -329,18 +329,13 @@ fn change_tracee_locked<R>(
     pid: Pid,
     change: impl FnOnce(&mut TracerRefs) -> R,
 ) -> Option<R> {
-    crate::erts_proc_sched_data_ref(&process, |esdp| {
-        process
-            .erts_change_proc_tracee(esdp, pid, F_SENSITIVE, |_, _, refs| change(refs))
-            .ok()
-    })
-    .expect("trace changes run on a scheduler")
+    process.erts_change_proc_tracee(pid, F_SENSITIVE, |_, _, refs| change(refs))
 }
 
 /// `get_tracer_ref` list of a port (`prt->common.tracee.first_ref`), read under `prt->lock`.
 // Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref on `&prt->common`), OTP-29.1.1.
 fn port_handle_tracee_refs(handle: &crate::port::Port) -> Vec<TracerRefSnapshot> {
-    handle.tracee().with(handle, |refs| {
+    handle.tracee().with(*handle, |refs| {
         refs.iter().filter_map(snapshot_tracee_ref).collect()
     })
 }
@@ -358,7 +353,7 @@ fn change_port_tracer_refs<R>(
     port: &crate::port::Port,
     change: impl FnOnce(&mut TracerRefs) -> R,
 ) -> R {
-    port.tracee().with(port, |refs| {
+    port.tracee().with(*port, |refs| {
         let out = change(refs);
         refs.retain(|tracer_ref| tracer_ref.flags() != 0);
         let all = refs.iter().fold(0u64, |all, r| all | r.flags());
@@ -884,19 +879,17 @@ pub(crate) fn start_trace(
     tracer: &ErtsTracer,
 ) -> Option<bool> {
     crate::erts_proc_sched_data_ref(&process, |esdp| {
-        process
-            .erts_change_proc_tracee(esdp, pid, F_SENSITIVE, |tracee, locks, refs| {
-                start_tracee(
-                    session,
-                    tracee.pid().into(),
-                    refs,
-                    how_on,
-                    flags,
-                    tracer,
-                    Some((esdp, tracee, locks)),
-                )
-            })
-            .ok()
+        process.erts_change_proc_tracee(pid, F_SENSITIVE, |tracee, locks, refs| {
+            start_tracee(
+                session,
+                tracee.pid().into(),
+                refs,
+                how_on,
+                flags,
+                tracer,
+                Some((esdp, tracee, locks)),
+            )
+        })
     })
     .expect("trace has scheduler data")
 }
@@ -1021,7 +1014,7 @@ pub(crate) fn port_closed(handle: &crate::port::Port) {
     if handle.trace_flags().load(Ordering::Relaxed) == 0 {
         return;
     }
-    handle.tracee().with(handle, |refs| {
+    handle.tracee().with(*handle, |refs| {
         if !refs.is_empty() {
             refs.clear();
             handle.trace_flags().store(0, Ordering::Release);
@@ -1036,7 +1029,7 @@ pub(crate) fn port_closed(handle: &crate::port::Port) {
 // erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP)), OTP-29.1.1.
 pub(crate) fn port_tracer_ref(session: u64, port: Term) -> Option<Option<(u64, ErtsTracer)>> {
     crate::port::erts_port().id2port_sflgs(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-        let found = port_handle_tracee_refs(handle)
+        let found = port_handle_tracee_refs(&handle)
             .into_iter()
             .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)?;
         if trace_session_alive(&found)
@@ -1050,7 +1043,7 @@ pub(crate) fn port_tracer_ref(session: u64, port: Term) -> Option<Option<(u64, E
         {
             return Some((found.flags, found.tracer));
         }
-        change_port_tracer_refs(handle, |refs| {
+        change_port_tracer_refs(&handle, |refs| {
             refs.retain(|tracer_ref| tracer_ref.session.key() != session);
         });
         None
@@ -1075,7 +1068,7 @@ pub(crate) fn emit_port_event(port: Term, class: u64, name: Atom, fields: &[Term
         return;
     }
     crate::port::erts_port().lookup_raw(port, |handle| {
-        emit_port_event_scoped(handle, class, name, fields);
+        emit_port_event_scoped(&handle, class, name, fields);
     });
 }
 
@@ -1100,7 +1093,7 @@ pub(crate) fn emit_port_event_scoped(
     let extra = fields.get(1).copied();
     // The tracer words stay valid: changing the port's refs takes the port lock held here.
     let refs: SmallVec<[(raw::SessionRef, u64, Term); 2]> =
-        port_handle.tracee().with(port_handle, |refs| {
+        port_handle.tracee().with(*port_handle, |refs| {
             refs.iter()
                 .filter(|reference| reference.flags() & class != 0)
                 .filter_map(|reference| {
@@ -1769,9 +1762,8 @@ pub(crate) fn do_session_breakpoint(
             CallTracer::Ref { session: g.session },
         )?;
     }
-    if bp_flags & BPF_META_TRACE != 0
-        && let Some(meta) = bp.meta_tracer.as_ref()
-    {
+    if bp_flags & BPF_META_TRACE != 0 {
+        let meta = bp.meta_tracer();
         // Meta trace: fixed flags, independent of the process flags.
         let old_tracer = meta.tracer();
         let new_tracer = do_call_trace(
@@ -1788,10 +1780,9 @@ pub(crate) fn do_session_breakpoint(
             meta.clear(old_tracer);
         }
     }
-    if bp_flags & BPF_COUNT_ACTIVE != 0
-        && let Some(count) = &bp.count
-    {
-        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if bp_flags & BPF_COUNT_ACTIVE != 0 {
+        bp.count()
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if bp_flags & acc_flags != 0 {
         let mut prev_info = None;
@@ -1803,7 +1794,7 @@ pub(crate) fn do_session_breakpoint(
                 ci,
                 |_| time,
                 ERTS_PSD_CALL_TIME_BP,
-                bp.time.as_deref().expect("an active call_time breakpoint"),
+                bp.time(),
             );
         }
         if bp_flags & BPF_MEM_TRACE_ACTIVE != 0 {
@@ -1819,9 +1810,7 @@ pub(crate) fn do_session_breakpoint(
                     allocated => words + allocated.unwrap_or(0),
                 },
                 ERTS_PSD_CALL_MEMORY_BP,
-                bp.memory
-                    .as_deref()
-                    .expect("an active call_memory breakpoint"),
+                bp.memory(),
             );
         }
         // No call acc frame on top of another trace frame, so tail recursion does not grow

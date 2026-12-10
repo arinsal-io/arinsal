@@ -131,7 +131,7 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
     if to.is_port() {
         // erl_bif_trace.c:665: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP).
         crate::port::erts_port().id2port_sflgs(to, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
-            crate::trace::delete_unalive_port_refs(port)
+            crate::trace::delete_unalive_port_refs(&port)
         });
         return crate::native_hooks::raw(Term::atom(atoms::FALSE));
     }
@@ -622,11 +622,11 @@ fn trace_info_finisher(_data: *mut ()) {
             0 => trace_bp::erts_commit_staged_bp(),
             1 => {
                 (state.time, state.memory) =
-                    trace_bp::collect_timem_info(state.session.get(), state.code_info);
+                    trace_bp::collect_timem_info(state.session.get(), state.code_info, state.want);
                 trace_bp::erts_commit_staged_bp();
             }
             2 => {
-                trace_bp::consolidate_timem_info(state.session.get(), state.code_info);
+                trace_bp::consolidate_timem_info(state.session.get(), state.code_info, state.want);
                 let bin = state
                     .trap_mbin
                     .take()
@@ -957,7 +957,7 @@ fn trace(
         // erl_bif_trace.c:978: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP).
         crate::port::erts_port()
             .id2port_sflgs(spec, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
-                crate::trace::start_port_trace(trace_session, port, on, mask, &tracer)
+                crate::trace::start_port_trace(trace_session, &port, on, mask, &tracer)
             })
             .flatten()
     } else {
@@ -992,7 +992,7 @@ fn trace(
                 // thread progress blocked; here each port is changed under its prt->lock.
                 crate::port::erts_port().for_each(|port| {
                     if port.serialized(|| {
-                        crate::trace::start_port_trace(trace_session, port, on, mask, &tracer)
+                        crate::trace::start_port_trace(trace_session, &port, on, mask, &tracer)
                     }) == Some(true)
                     {
                         matches += 1;

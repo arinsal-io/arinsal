@@ -7,7 +7,8 @@ use arinsal_term::{Term, VecHeap, from_owned};
 use std::sync::Mutex;
 
 fn source() -> &'static str {
-    r#"
+    concat!(
+        r#"
 -module(inet_tcp_diff).
 -export([run/1]).
 
@@ -39,6 +40,8 @@ run(Case) ->
         sendfile_reset -> sendfile_reset();
         sendfile_active_true -> sendfile_active_true();
         sendfile_active_once -> sendfile_active_once();
+        control_buffers -> control_buffers();
+        control_errno -> control_errno();
         empty_out_q -> empty_out_q();
         close_empty_out_q -> close_empty_out_q()
     end.
@@ -163,11 +166,6 @@ accept_timeout() ->
 
 refused() ->
     gen_tcp:connect({127,0,0,1}, 1, tcp([{active, false}]), 400).
-
-%% 192.0.2.1 is TEST-NET-1 (RFC 5737): the SYN is not answered, so the
-%% connect timer fires. erts closes the socket and returns `{error, timeout}`.
-connect_timeout() ->
-    gen_tcp:connect({192,0,2,1}, 1, tcp([{active, false}]), 200).
 
 names() ->
     {ok, L} = gen_tcp:listen(0, tcp([{ip, {127,0,0,1}}, {active, false}])),
@@ -436,6 +434,47 @@ sendfile_active_true() -> sf_active(true, [{active, true}]).
 
 sendfile_active_once() -> sf_active(once, [{active, once}]).
 
+control_buffers() ->
+    {ok, T} = gen_tcp:listen(0, tcp([binary, {active, false}])),
+    {ok, U} = gen_udp:open(0, [{ip, {127,0,0,1}}, binary, {active, false}]),
+    Replies = [control_buffer_replies(S) || S <- [T, U]],
+    ok = gen_tcp:close(T),
+    ok = gen_udp:close(U),
+    Replies.
+
+control_buffer_replies(S) ->
+    GetOpts = 8,
+    GetStat = 11,
+    Subscribe = 24,
+    Mode = 24,
+    {control(S, GetStat, binary:copy(<<9>>, 7)),
+     control(S, GetStat, <<9, (binary:copy(<<1>>, 11))/binary>>),
+     control(S, Subscribe, binary:copy(<<1>>, 13)),
+     control(S, GetOpts, binary:copy(<<Mode>>, 12)),
+     control(S, GetOpts, binary:copy(<<Mode>>, 40)),
+     control(S, GetOpts, <<(binary:copy(<<Mode>>, 40))/binary, 255>>),
+     control(S, GetOpts, <<Mode>>),
+     control(S, GetStat, <<255>>),
+     control(S, Subscribe, <<255>>),
+     control(S, GetStat, binary:copy(<<9>>, 7282)),
+     control(S, Subscribe, binary:copy(<<1>>, 13108))}.
+
+control(S, Cmd, Data) ->
+    try erlang:port_control(S, 16#03f1a300 + Cmd, Data)
+    catch error:badarg -> badarg
+    end.
+
+control_errno() ->
+    Path = <<"/tmp/arinsal-inet-errno-", (list_to_binary(os:getpid()))/binary>>,
+    {ok, U} = gen_udp:open(0, [local, {ifaddr, {local, Path}}, {active, false}]),
+    try
+        %% A stream socket cannot connect to this local datagram endpoint.
+        gen_tcp:connect({local, Path}, 0, [{tcp_module, local_tcp}, local, {active, false}], 1000)
+    after
+        gen_udp:close(U),
+        file:delete(Path)
+    end.
+
 slow_reader_pair(Size) ->
     {ok, L} = gen_tcp:listen(0, tcp([{ip, {127,0,0,1}}, binary, {active, false}])),
     {ok, Port} = inet:port(L),
@@ -475,15 +514,19 @@ empty_out_q() ->
     {L, C, Reader} = slow_reader_pair(Size),
     ok = gen_tcp:send(C, binary:copy(<<"x">>, Size)),
     {ok, Queued} = subscribe_empty_out_q(C),
+    {ok, Queued2} = subscribe_empty_out_q(C),
+    {ok, Queued3} = subscribe_empty_out_q(C),
     Reader ! go,
     Msg = receive {empty_out_q, C} -> ok after 3000 -> timeout end,
+    Msg2 = receive {empty_out_q, C} -> ok after 3000 -> timeout end,
+    Msg3 = receive {empty_out_q, C} -> ok after 3000 -> timeout end,
     {ok, [{send_pend, Pending}]} = inet:getstat(C, [send_pend]),
     Again = subscribe_empty_out_q(C),
     Stray = receive {empty_out_q, _} = M -> M after 100 -> none end,
     ok = gen_tcp:close(C),
     receive {reader, _, _, _} -> ok after 5000 -> ok end,
     ok = gen_tcp:close(L),
-    {Queued > 0, Msg, Pending, Again, Stray}.
+    {Queued > 0, Msg, Pending, Again, Stray, Queued2 > 0, Queued3 > 0, Msg2, Msg3}.
 
 close_empty_out_q() ->
     Size = 2 * 1024 * 1024,
@@ -497,7 +540,9 @@ close_empty_out_q() ->
     {Received, Eof, EofAt} = receive {reader, G, E, At} -> {G, E, At} after 10000 -> {timeout, timeout, T0} end,
     ok = gen_tcp:close(L),
     {Queued > 0, Received =:= Size, Eof, CloseMs < 3000, EofAt - T0 < 3000}.
-"#
+"#,
+        include_str!("connect_timeout.hrl"),
+    )
 }
 
 /// The inet driver keeps its port table per process, so tests that boot a `Vm` run one at a time.
@@ -538,6 +583,16 @@ fn scheduled_result(vm: &mut Vm, module: &str, function: &str, arg: Term) -> Cal
         },
         Err(error) => CallResult::TransportError(error.to_string()),
     }
+}
+
+#[test]
+fn inet_control_buffers_match_erts() {
+    run_cases(&["control_buffers"]);
+}
+
+#[test]
+fn inet_control_errno_matches_erts() {
+    run_cases(&["control_errno"]);
 }
 
 #[test]
@@ -593,6 +648,10 @@ fn gen_tcp_matches_erts() {
     ] {
         let input = OwnedTerm::Atom(case.into());
         let expected = reference.call("inet_tcp_diff", "run", std::slice::from_ref(&input));
+        assert!(
+            matches!(expected, CallResult::Ok(_)),
+            "{case}: {expected:?}"
+        );
         let mut heap = VecHeap::new();
         let arg = from_owned(&input, &mut heap).unwrap();
         let actual = scheduled_result(&mut vm, "inet_tcp_diff", "run", arg);

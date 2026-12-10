@@ -7,8 +7,8 @@
 //! wait in its driver queue until the socket takes them; the forker's SigChld replies are its
 //! input, handed to the spawn port they name as an asynchronous control.
 
+use arinsal_thr_progress::InitOnceStatic;
 use std::os::fd::IntoRawFd;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::drv::{DrvData, DrvPortPtr, ErlDrvEntry, Port, SELECT_READ, SELECT_USE, SELECT_WRITE};
@@ -19,7 +19,8 @@ use crate::VmError;
 use crate::child_setup::{FORKER_FRAME_LEN, SigChld};
 
 // Port of erts/emulator/sys/unix/sys_drivers.c (forker_port), OTP-29.1.1.
-static FORKER_PORT: OnceLock<arinsal_term::Term> = OnceLock::new();
+static FORKER_PORT: InitOnceStatic<arinsal_term::Term> =
+    InitOnceStatic::with_value(arinsal_term::Term::NON_VALUE);
 
 /// `ERTS_FORKER_DRV_CONTROL_MAGIC_NUMBER` (sys.h).
 const FORKER_DRV_CONTROL_MAGIC_NUMBER: u32 = 0x050a_7800;
@@ -50,9 +51,7 @@ pub(crate) fn open_forker() -> Result<(), VmError> {
     crate::sys_signals::erl_sys_late_init_sigpipe();
     let id = crate::port::open_sys_driver_port(crate::drv::io::forker_driver(), "forker")
         .map_err(|error| VmError::Load(format!("cannot start erl_child_setup: {error}")))?;
-    FORKER_PORT
-        .set(id)
-        .map_err(|_| VmError::Unsupported("forker port already open".into()))?;
+    FORKER_PORT.init(id);
     // Need to be called after forker has been started.
     crate::sys_signals::erts_sys_unix_later_init();
     Ok(())
@@ -62,18 +61,16 @@ pub(crate) fn open_forker() -> Result<(), VmError> {
 /// spawn_start: hand a Start request to the forker port. `false` when the forker port is
 /// gone; the caller then closes the child's ends of the pipes.
 pub(crate) fn request_start(proto: [u8; FORKER_FRAME_LEN]) -> bool {
-    FORKER_PORT.get().is_some_and(|&id| {
-        crate::port::erts_port()
-            .lookup_with_unmanaged_refc(id, |handle| {
-                handle.port_control_async(FORKER_DRV_CONTROL_MAGIC_NUMBER, proto.to_vec())
-            })
-            .unwrap_or(false)
-    })
+    crate::port::erts_port()
+        .lookup_with_unmanaged_refc(*FORKER_PORT.get(), |handle| {
+            handle.port_control_async(FORKER_DRV_CONTROL_MAGIC_NUMBER, proto.to_vec())
+        })
+        .unwrap_or(false)
 }
 
 /// Port of sys_drivers.c:1703 (forker_deq): close the descriptors the request handed over,
 /// then drop it from the queue; the bytes left.
-fn forker_deq(port: &Port, proto: &[u8; FORKER_FRAME_LEN]) -> usize {
+fn forker_deq(port: Port, proto: &[u8; FORKER_FRAME_LEN]) -> usize {
     let fds = crate::child_setup::start_fds(proto);
     sys::close(fds[0]);
     sys::close(fds[1]);

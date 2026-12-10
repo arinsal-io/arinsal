@@ -294,15 +294,16 @@ impl Process {
     /// The fields of a process with the default spawn options and no code to run
     /// yet, written into its allocated block (erl_create_process with `ERTS_SET_DEFAULT_SPAWN_OPTS`).
     #[cfg(test)]
-    pub(crate) fn erl_create_process_fields(slot: &mut std::mem::MaybeUninit<Self>) -> &mut Self {
+    pub(crate) fn erl_create_process_fields(block: raw::ProcessBlock) {
         let min_heap = crate::erl_init::H_MIN_SIZE.load(Ordering::Relaxed) as usize;
         raw::initialize_spawned(
-            slot,
+            block,
             0,
             arinsal_term::spawned_heap_words(arinsal_term::S_RESERVED, min_heap),
             min_heap,
             crate::erl_init::BIN_VH_MIN_SIZE.load(Ordering::Relaxed) as u64,
-        )
+            false,
+        );
     }
     /// A heap of `min_heap` words with the boot GC defaults; 64 builds the zero-word heap.
     fn initial_heap(min_heap: usize) -> ProcessHeap {

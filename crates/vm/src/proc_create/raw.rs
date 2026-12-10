@@ -7,7 +7,6 @@ use arinsal_alloc::typed::{
 };
 use arinsal_term::Atom;
 use std::ffi::c_void;
-use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -452,34 +451,57 @@ impl Drop for Process {
     }
 }
 
-/// Initialize a spawned process in the process block allocated by the scheduler.
+/// The block of a process `alloc_process` published with only the early fields set: every
+/// process lock is held by its creator, who sets the other fields through it.
+// Port of erts/emulator/beam/erl_process.c (alloc_process, erl_create_process), OTP-29.1.1.
+pub(crate) struct ProcessBlock(std::ptr::NonNull<Process>);
+
+impl ProcessBlock {
+    /// The block of the process `alloc_process` returned.
+    pub(crate) fn new(process: std::ptr::NonNull<Process>) -> Self {
+        Self(process)
+    }
+}
+
+/// Set the fields `erl_create_process` writes after `alloc_process`, with the initial heap of
+/// `heap_words`, its stack holding the return to `beam_normal_exit`, and the queues anchored at
+/// their final address.
 // Port of erts/emulator/beam/erl_process.c:erl_create_process, OTP-29.1.1.
 pub(crate) fn initialize_spawned(
-    slot: &mut MaybeUninit<Process>,
+    block: ProcessBlock,
     x_registers: usize,
     heap_words: usize,
     min_heap: usize,
     min_vheap: u64,
-) -> &mut Process {
+    off_heap_msgq: bool,
+) {
     #[cfg(feature = "pf-mem-counters")]
     let started = std::time::Instant::now();
 
-    let process = slot.as_mut_ptr();
-    // SAFETY: the scheduler allocated this slot for exactly one Process and has not made it
-    // reachable. Every field is written exactly once below, and no operation in this write
-    // sequence can panic. Any panic while preparing values above leaves the slot unused.
+    let process = block.0.as_ptr();
+    // SAFETY: `alloc_process` published this block with the creator holding every process lock
+    // and only the early fields written. Each remaining field is written exactly once below,
+    // and no operation in this write sequence can panic.
     unsafe {
-        // The heap is built in its place in the block (erl_create_process sets p->heap,
-        // p->htop, p->stop ... on the allocated Process), the last value that can fail and
-        // the first field written.
-        std::ptr::addr_of_mut!((*process).heap).write(ProcessHeap::spawned_at(
-            heap_words,
-            min_heap,
-            min_vheap,
-            crate::process::CONTEXT_REDS,
-            x_registers.min(usize::from(u8::MAX)) as u8,
-        ));
-        (*process).heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ;
+        arinsal_term::raw::process_create::erl_create_process_fields(
+            std::ptr::addr_of_mut!((*process).heap.abi),
+            arinsal_term::raw::process_create::SpawnedHeap {
+                words: heap_words,
+                min_heap_size: min_heap,
+                min_vheap_size: min_vheap,
+                fcalls: crate::process::CONTEXT_REDS,
+                arity: x_registers.min(usize::from(u8::MAX)) as u8,
+            },
+            arinsal_term::make_cp(crate::beam_jit_main::beam_normal_exit()),
+        );
+        // erl_process.c:12511-12520: `qs_flags` of the spawn options.
+        (*process).heap.abi.sig_qs.flags = if off_heap_msgq {
+            arinsal_term::ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ
+        } else {
+            arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ
+        };
+        // `p->sig_inq.last = &p->sig_inq.first` at the final address.
+        (*process).heap.abi.sig_inq.get_mut().init();
         // Port of erts/emulator/beam/erl_process.c:12630 (`p->arg_reg = p->def_arg_reg`).
         (*process).heap.abi.arg_reg = (&raw mut (*process).heap.abi.def_arg_reg).cast();
 
@@ -494,7 +516,7 @@ pub(crate) fn initialize_spawned(
 
         let process = &mut *process;
         process.set_arity_arg_reg(x_registers);
-        process
+        process.init_in_place();
     }
 }
 

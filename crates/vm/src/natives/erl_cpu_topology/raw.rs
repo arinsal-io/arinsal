@@ -4,13 +4,13 @@ use super::{CpuTopologyData, EarlyTopologyCounts};
 use arinsal_alloc::ethread::{
     ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
 };
+use arinsal_thr_progress::InitOnceStatic;
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::OnceLock;
 
 static CPUINFO_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
-static CPU_TOPOLOGY: OnceLock<TopologyData> = OnceLock::new();
+static CPU_TOPOLOGY: InitOnceStatic<TopologyData> = InitOnceStatic::new();
 
 /// The erl_cpu_topology.c statics: the counts `erts_early_init_cpu_topology` sets once and
 /// never changes, and the data `cpuinfo_rwmtx` protects.
@@ -21,19 +21,12 @@ unsafe impl Sync for TopologyData {}
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_early_init_cpu_topology), OTP-29.1.1.
 pub(super) fn init_topology_data(counts: EarlyTopologyCounts, data: CpuTopologyData) {
-    assert!(
-        CPU_TOPOLOGY
-            .set(TopologyData(counts, UnsafeCell::new(data)))
-            .is_ok()
-    );
+    CPU_TOPOLOGY.init(TopologyData(counts, UnsafeCell::new(data)));
 }
 
 /// `max_main_threads`, `reader_groups`, `decentralized_counter_groups`.
 pub(crate) fn topology_counts() -> EarlyTopologyCounts {
-    CPU_TOPOLOGY
-        .get()
-        .expect("erts_early_init_cpu_topology has run")
-        .0
+    CPU_TOPOLOGY.get().0
 }
 
 /// The data before `erts_init_cpu_topology` creates `cpuinfo_rwmtx`: erts writes the statics
@@ -42,9 +35,7 @@ pub(crate) fn topology_counts() -> EarlyTopologyCounts {
 // Port of erts/emulator/beam/erl_cpu_topology.c (cpu_bind_order before erts_init_cpu_topology),
 // OTP-29.1.1.
 pub(super) fn with_early_topology_data<R>(f: impl FnOnce(&mut CpuTopologyData) -> R) -> R {
-    let data = CPU_TOPOLOGY
-        .get()
-        .expect("erts_early_init_cpu_topology has run");
+    let data = CPU_TOPOLOGY.get();
     // SAFETY: before cpuinfo_rwmtx exists only the main thread runs, and nothing else holds a
     // reference into the data (every guard needs the lock).
     f(unsafe { &mut *data.1.get() })
@@ -66,9 +57,7 @@ impl Deref for TopologyReadGuard {
 
     fn deref(&self) -> &Self::Target {
         let Self(_held) = self;
-        let data = CPU_TOPOLOGY
-            .get()
-            .expect("erts_early_init_cpu_topology has run");
+        let data = CPU_TOPOLOGY.get();
         // SAFETY: a writer cannot access the data while this read guard is live.
         unsafe { &*data.1.get() }
     }
@@ -81,9 +70,7 @@ impl Deref for TopologyWriteGuard {
 
     fn deref(&self) -> &Self::Target {
         let Self(_held) = self;
-        let data = CPU_TOPOLOGY
-            .get()
-            .expect("erts_early_init_cpu_topology has run");
+        let data = CPU_TOPOLOGY.get();
         // SAFETY: this write guard excludes other readers and writers.
         unsafe { &*data.1.get() }
     }
@@ -92,9 +79,7 @@ impl Deref for TopologyWriteGuard {
 impl DerefMut for TopologyWriteGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
         let Self(_held) = self;
-        let data = CPU_TOPOLOGY
-            .get()
-            .expect("erts_early_init_cpu_topology has run");
+        let data = CPU_TOPOLOGY.get();
         // SAFETY: the exclusive guard borrow excludes any other references to the data.
         unsafe { &mut *data.1.get() }
     }

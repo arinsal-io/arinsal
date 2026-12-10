@@ -31,7 +31,6 @@ fn allocators(options: AllocUtilOptions) -> Arc<ThreadSpecificAllocators> {
     start_test_schedulers(SCHEDULERS);
     Arc::new(ThreadSpecificAllocators::new(
         SCHEDULERS + 1,
-        true,
         Strategy::AoffCbf,
         options,
     ))
@@ -476,7 +475,6 @@ fn scanned_allocators(
     start_test_schedulers(SCHEDULERS);
     Box::leak(Box::new(ThreadSpecificAllocators::new_for_type(
         SCHEDULERS + 1,
-        true,
         Strategy::AoffCbf,
         options,
         name,

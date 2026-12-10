@@ -3,6 +3,7 @@
 
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
+use arinsal_term::Term;
 
 const SOURCE: &str = r#"
 -module(call_trace_exc_diff).
@@ -153,28 +154,31 @@ t(F, A, Catch, Flags) ->
 
 "#;
 
-fn run(reference: &RefErl, case: i64) -> (CallResult, OwnedTerm) {
-    let beam = reference
-        .compile_named("call_trace_exc_diff", SOURCE, &[])
-        .expect("compile fixture");
-    reference
-        .load("call_trace_exc_diff", &beam)
-        .expect("load reference");
-    let arguments = [OwnedTerm::Int(case)];
-    let expected = reference.call("call_trace_exc_diff", "c", &arguments);
-    let actual = crate::common::peer_eval(&[], &[&beam], &format!("call_trace_exc_diff:c({case})"));
-    (expected, actual)
-}
-
 #[test]
 fn exception_and_return_to_events_match_erts() {
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping call trace exception test");
         return;
     };
+    let beam = reference
+        .compile_named("call_trace_exc_diff", SOURCE, &[])
+        .expect("compile fixture");
+    reference
+        .load("call_trace_exc_diff", &beam)
+        .expect("load reference");
+
+    // Port of erts/emulator/test/trace_local_SUITE.erl (exception_test/1), OTP-29.1.1.
+    // Each eval request runs in a fresh process, so each case has its own tracer mailbox.
+    let mut vm = crate::common::node();
+    crate::common::load_fixture(&mut vm, &beam).expect("load Arinsal fixture");
     // Case 12 calls an undefined function, which goes through the code server of a booted node.
     for case in (1..=17).filter(|case| *case != 12) {
-        let (expected, actual) = run(&reference, case);
+        let expected = reference.call("call_trace_exc_diff", "c", &[OwnedTerm::Int(case)]);
+        let argument = Term::small(case).expect("small case number");
+        let actual = vm
+            .eval_scheduled("call_trace_exc_diff", "c", &[argument], 1)
+            .unwrap_or_else(|error| panic!("case {case}: {error}"))
+            .term;
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "case {case}");
     }
 }

@@ -5,7 +5,6 @@
 use std::ffi::c_void;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
-use std::sync::OnceLock;
 
 use arinsal_alloc::instances::{get_aux_work_tid, thread_alloc_ix_and_scheduler};
 use arinsal_alloc::sspa::SspaPool;
@@ -14,6 +13,7 @@ use arinsal_erts_process::{
     ErtsAuxWorkData,
     ssi::{self, ErtsSchedulerSleepInfo},
 };
+use arinsal_thr_progress::InitOnceStatic;
 
 use crate::thr_queue::CleanState;
 use crate::thr_queue::raw::{ErtsThrQ, ErtsThrQInit, notify_misc_aux_work};
@@ -28,8 +28,8 @@ struct ErtsMiscAuxWork {
     arg: *mut c_void,
 }
 
-static MISC_AUX_WORK_PRE_ALLOC: OnceLock<SspaPool> = OnceLock::new();
-static MISC_AUX_WORK_QUEUES: OnceLock<&'static [ErtsThrQ]> = OnceLock::new();
+static MISC_AUX_WORK_PRE_ALLOC: InitOnceStatic<SspaPool> = InitOnceStatic::new();
+static MISC_AUX_WORK_QUEUES: InitOnceStatic<&'static [ErtsThrQ]> = InitOnceStatic::new();
 
 /// Initialize the permanent, cache-aligned queue array and the scheduler-preferred item pool.
 // Port of erts/emulator/beam/erl_process.c:1825 (init_misc_aux_work), OTP-29.1.1.
@@ -37,7 +37,7 @@ pub fn init_misc_aux_work(ssi: &'static [ErtsSchedulerSleepInfo], schedulers: us
     let prealloc_size = 200;
     let pool = SspaPool::new(size_of::<ErtsMiscAuxWork>(), prealloc_size, schedulers)
         .expect("init_misc_aux_work runs after erts_thr_progress_init");
-    assert!(MISC_AUX_WORK_PRE_ALLOC.set(pool).is_ok());
+    MISC_AUX_WORK_PRE_ALLOC.init(pool);
 
     let align = align_of::<ErtsThrQ>();
     let size = size_of::<ErtsThrQ>() * ssi.len() + align - 1;
@@ -60,19 +60,17 @@ pub fn init_misc_aux_work(ssi: &'static [ErtsSchedulerSleepInfo], schedulers: us
         }
         std::slice::from_raw_parts(queues, ssi.len())
     };
-    assert!(MISC_AUX_WORK_QUEUES.set(queues).is_ok());
+    MISC_AUX_WORK_QUEUES.init(queues);
 }
 
 fn queues() -> &'static [ErtsThrQ] {
-    MISC_AUX_WORK_QUEUES
-        .get()
-        .expect("misc aux work is initialized")
+    MISC_AUX_WORK_QUEUES.get()
 }
 
 // Port of erts/emulator/beam/erl_process.c:1805 (misc_aux_work_alloc), OTP-29.1.1.
 fn misc_aux_work_alloc() -> NonNull<ErtsMiscAuxWork> {
     let (ix, scheduler) = thread_alloc_ix_and_scheduler();
-    if scheduler && let Some(block) = MISC_AUX_WORK_PRE_ALLOC.get().unwrap().alloc(ix - 1) {
+    if scheduler && let Some(block) = MISC_AUX_WORK_PRE_ALLOC.get().alloc(ix - 1) {
         return block.cast();
     }
     let size = size_of::<ErtsMiscAuxWork>();
@@ -85,11 +83,7 @@ fn misc_aux_work_alloc() -> NonNull<ErtsMiscAuxWork> {
 fn misc_aux_work_free(work: NonNull<ErtsMiscAuxWork>) {
     let (ix, scheduler) = thread_alloc_ix_and_scheduler();
     let cix = if scheduler { (ix - 1) as isize } else { -1 };
-    if !MISC_AUX_WORK_PRE_ALLOC
-        .get()
-        .unwrap()
-        .free(cix, work.cast())
-    {
+    if !MISC_AUX_WORK_PRE_ALLOC.get().free(cix, work.cast()) {
         erts_free(ErtsAlcType::MISC_AUX_WORK, work.cast());
     }
 }

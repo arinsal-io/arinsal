@@ -13,6 +13,10 @@ use crate::{Pid, Signal, psflg};
 use arinsal_term::{Term, TermBuilder, size_object};
 
 use crate::Process;
+use crate::erl_process::process_lock::{
+    ERTS_PROC_LOCK_BTM, ERTS_PROC_LOCK_BUSY, ERTS_PROC_LOCK_MAIN, ERTS_PROC_LOCK_STATUS,
+    erts_try_lock_sig_free_proc, suspend_process,
+};
 use crate::monitor_link::node_type;
 use crate::proc_create::{ProcessMonitor, ProcessMonitorData};
 use crate::process::{Message, MessageNode};
@@ -82,49 +86,47 @@ pub(crate) fn suspend_remote(
         });
     }
 
-    if let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() {
-        match scheduler.suspend_signal_free(
-            target,
-            |rp| rp.erts_pause_proc_timer(),
-            |rp| {
+    let locks = ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_STATUS | ERTS_PROC_LOCK_BTM;
+    let mut fail_state = psflg::EXITING
+        | psflg::RUNNING
+        | psflg::RUNNING_SYS
+        | psflg::DIRTY_RUNNING
+        | psflg::DIRTY_RUNNING_SYS;
+    if let Some(rp) = erts_try_lock_sig_free_proc(target, locks, Some(&mut fail_state)) {
+        if rp != ERTS_PROC_LOCK_BUSY
+            && suspend_process(rp, |rp| {
                 let half = target_half.take().expect("new suspend target half");
                 rp.lt_monitors_mut().insert(half);
                 state.fetch_or(ACTIVE, Ordering::Release);
-            },
+            })
+        {
+            return Ok(SuspendOutcome {
+                changed: true,
+                sync: false,
+                noproc: false,
+            });
+        }
+        let half = target_half.take().expect("new suspend target half");
+        match crate::proc_queue_signal(
+            None,
+            origin.into(),
+            target,
+            ProcessMonitorData::target_monitor_signal(half),
+            false,
+            arinsal_term::message::sigtag::OP_MONITOR,
         ) {
             Ok(()) => {
                 return Ok(SuspendOutcome {
                     changed: true,
-                    sync: false,
+                    sync: !asynchronous,
                     noproc: false,
                 });
             }
-            Err(crate::SignalFreeError::NoProcess) => {}
-            Err(crate::SignalFreeError::Busy) => {
-                let half = target_half.take().expect("new suspend target half");
-                match crate::proc_queue_signal(
-                    None,
-                    origin.into(),
-                    target,
-                    ProcessMonitorData::target_monitor_signal(half),
-                    false,
-                    arinsal_term::message::sigtag::OP_MONITOR,
-                ) {
-                    Ok(()) => {
-                        return Ok(SuspendOutcome {
-                            changed: true,
-                            sync: !asynchronous,
-                            noproc: false,
-                        });
-                    }
-                    Err(error) => {
-                        let Signal::Monitor { half } = error.into_parts().1.into_value().payload
-                        else {
-                            unreachable!("rejected suspend monitor signal")
-                        };
-                        target_half = Some(half);
-                    }
-                }
+            Err(error) => {
+                let Signal::Monitor { half } = error.into_parts().1.into_value().payload else {
+                    unreachable!("rejected suspend monitor signal")
+                };
+                target_half = Some(half);
             }
         }
     }

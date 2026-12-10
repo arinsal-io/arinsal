@@ -10,23 +10,23 @@ use crate::erl_trace::erts_queue_error_logger_message;
 use arinsal_erts_process::sched_random::erts_sched_local_random;
 use arinsal_term::message::{MessageHeap, MessageHeapBlock};
 use arinsal_term::{HeapAlloc, ProcessHeap, Term, TermBuilder, TermError, atoms};
+use arinsal_thr_progress::InitOnceStatic;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// `saved_emu_args`: the emulator's `argv` as `early_init` received it.
 // Port of erts/emulator/beam/utils.c (saved_emu_args), OTP-29.1.1.
-static SAVED_EMU_ARGS: std::sync::OnceLock<Box<[String]>> = std::sync::OnceLock::new();
+static SAVED_EMU_ARGS: InitOnceStatic<Vec<String>> = InitOnceStatic::with_value(Vec::new());
 
 /// `erts_save_emu_args(argc, argv)`.
 // Port of erts/emulator/beam/utils.c (erts_save_emu_args), OTP-29.1.1.
 pub(crate) fn erts_save_emu_args(argv: &[String]) {
-    let saved = SAVED_EMU_ARGS.set(argv.into());
-    debug_assert!(saved.is_ok(), "emulator arguments saved twice");
+    SAVED_EMU_ARGS.init(argv.to_vec());
 }
 
 /// `erts_get_emu_args`: the saved arguments, empty before `early_init`.
 // Port of erts/emulator/beam/utils.c (erts_get_emu_args), OTP-29.1.1.
 pub(crate) fn erts_get_emu_args() -> &'static [String] {
-    SAVED_EMU_ARGS.get().map_or(&[], |args| args)
+    SAVED_EMU_ARGS.get()
 }
 
 /// `erts_error_logger_warnings` as the letter of `+W` that selects it.

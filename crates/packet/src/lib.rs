@@ -9,8 +9,6 @@ pub use parser::{
     UriType, packet_get_body, packet_get_length, packet_parse,
 };
 
-use std::sync::Arc;
-
 use arinsal_term::erl_bits::with_binary_bytes;
 use arinsal_term::erl_term::{for_each_list_term, tuple_pair};
 use arinsal_term::{HeapAlloc, Node, Term, TermBuilder, atoms, global_atoms};
@@ -37,9 +35,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for Heap<'_, H> {
     fn alloc_fragment_only(&mut self, words: usize) -> Option<*mut u64> {
         self.0.alloc_fragment_only(words)
     }
-    fn retain_binary(&mut self, value: Arc<arinsal_term::RefcBinary>) {
-        self.0.retain_binary(value)
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -49,22 +44,11 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for Heap<'_, H> {
     ) {
         HeapAlloc::link_bin_ref(self.0, bin_ref, writable, overhead_words, owner)
     }
-    fn retain_writable_binary(&mut self, value: Arc<arinsal_term::WritableBinary>) {
-        self.0.retain_writable_binary(value)
-    }
     fn supports_writable_binary(&self) -> bool {
         self.0.supports_writable_binary()
     }
     fn add_bin_vheap(&mut self, words: u64) {
         self.0.add_bin_vheap(words)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<arinsal_term::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.0
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
     }
     fn update_writable_binary_overhead(
         &mut self,

@@ -143,6 +143,11 @@ impl<T: Default> Default for FdStateTable<T> {
 }
 
 impl<T: Default> FdStateTable<T> {
+    /// The published length of `drv_ev_state` for `erts_check_io_size`.
+    pub(super) fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
     /// Lock and return the state for one fd. The global grow lock is absent from this path.
     #[inline]
     pub(super) fn lock_slots(&'static self, fd: RawFd) -> io::Result<FdStateGuard<'static, T>> {

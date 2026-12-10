@@ -6,8 +6,8 @@
 // Port of erts/emulator/nifs/common/zstd_nif.c, OTP-29.1.1.
 #![allow(non_snake_case)]
 
+use arinsal_thr_progress::InitOnceStatic;
 use std::ffi::{CStr, c_int, c_uint, c_ulong, c_void};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use arinsal_nif::{
@@ -38,10 +38,11 @@ struct Atoms {
     false_: Term,
 }
 
-static ATOMS: OnceLock<Atoms> = OnceLock::new();
+/// The `am_*` atom statics of the zstd NIF, set by its `load` callback.
+static ATOMS: InitOnceStatic<Atoms> = InitOnceStatic::new();
 
 fn atoms() -> &'static Atoms {
-    ATOMS.get().expect("zstd load")
+    ATOMS.get()
 }
 
 fn intern(env: *mut ErlNifEnv, name: &CStr) -> Term {
@@ -172,7 +173,7 @@ extern "C" fn load(env: *mut ErlNifEnv, priv_data: *mut *mut c_void, _arg: Term)
         open_type(env, c"ZstdCompressDict", raw::decompress_dict_dtor),
         Ordering::Release,
     );
-    let _ = ATOMS.set(Atoms {
+    ATOMS.init(Atoms {
         true_: intern(env, c"true"),
         false_: intern(env, c"false"),
         undefined: intern(env, c"undefined"),

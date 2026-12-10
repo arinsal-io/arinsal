@@ -71,7 +71,7 @@ fn instance_layer(background: bool) -> f64 {
     best_of(|cycles| {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let allocators =
-            ThreadSpecificAllocators::new(4, true, Strategy::AoffCbf, AllocUtilOptions::default());
+            ThreadSpecificAllocators::new(4, Strategy::AoffCbf, AllocUtilOptions::default());
         if background {
             let bg: Vec<_> = (0..2000)
                 .map(|_| {
@@ -106,7 +106,7 @@ fn instance_layer_at(background: bool) -> f64 {
     best_of(|cycles| {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let allocators =
-            ThreadSpecificAllocators::new(4, true, Strategy::AoffCbf, AllocUtilOptions::default());
+            ThreadSpecificAllocators::new(4, Strategy::AoffCbf, AllocUtilOptions::default());
         if background {
             let bg: Vec<_> = (0..2000)
                 .map(|_| {
@@ -250,7 +250,7 @@ fn alloc_util_split(background: bool) -> (f64, f64) {
 #[test]
 #[ignore = "timing: cargo test --release -p arinsal_vm --test alloc -- --ignored --nocapture"]
 fn layer_bench() {
-    arinsal_alloc::typed::configure(3, 0).unwrap();
+    arinsal_alloc::typed::configure(3, 0);
     std::thread::spawn(|| {
         assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
         for background in [false, true] {
@@ -289,7 +289,7 @@ fn layer_bench() {
 #[test]
 #[ignore = "timing: cargo test --release -p arinsal_vm --test alloc pair160 -- --ignored --nocapture"]
 fn pair160() {
-    arinsal_alloc::typed::configure(3, 0).unwrap();
+    arinsal_alloc::typed::configure(3, 0);
     std::thread::spawn(|| {
         assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
         let n: usize = std::env::var("PAIR_N")
@@ -316,7 +316,7 @@ fn pair160() {
             eprintln!("AllocUtil alloc+free         {util:6.2} ns");
         }
         let allocators =
-            ThreadSpecificAllocators::new(4, true, Strategy::AoffCbf, AllocUtilOptions::default());
+            ThreadSpecificAllocators::new(4, Strategy::AoffCbf, AllocUtilOptions::default());
         let inst = best(Box::new(move || {
             let (h, p) = allocators.alloc_with_ptr_at(1, 160).unwrap();
             std::hint::black_box(p);

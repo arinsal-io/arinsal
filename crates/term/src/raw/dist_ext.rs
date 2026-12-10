@@ -7,7 +7,8 @@
 
 use crate::dist_ext::{ErtsAtomTranslationTable, ErtsDistExternal, ErtsDistExternalData};
 use crate::message::{HeapFragment, MessageData, NodeFragment};
-use crate::{Atom, DistEntryHead};
+use crate::{Atom, DistEntryHead, OwnedBinaryRef, RefcBinary};
+use arinsal_alloc::raw::BinaryView;
 use std::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
@@ -32,6 +33,72 @@ pub(crate) fn data_ext<'d>(extp: *const u8, ext_endp: *const u8) -> &'d [u8] {
     // buffer its lifetime borrows, or the Binary its counted `binp` keeps; the caller ties the
     // result to a borrow of that data.
     unsafe { std::slice::from_raw_parts(extp, ext_endp.offset_from_unsigned(extp)) }
+}
+
+impl ErtsDistExternalData<'_> {
+    /// `binp`, live while the data slot is borrowed.
+    // Port of erts/emulator/beam/external.c (dec_term: `edep->data->binp`), OTP-29.1.1.
+    pub fn binary(&self) -> Option<BinaryView<'_>> {
+        let binp = self.binp?;
+        // SAFETY: the stack slot borrows its caller's Binary, or this copy owns a count.
+        Some(unsafe { BinaryView::from_header(binp.as_ptr()) })
+    }
+
+    // Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
+    fn set_binary(&mut self, bin: OwnedBinaryRef, size: usize) {
+        self.extp = bin.payload_ptr();
+        self.ext_endp = self.extp.wrapping_add(size);
+        self.binp = NonNull::new(bin.into_raw().cast_mut());
+    }
+
+    // Port of erts/emulator/beam/external.c (erts_free_dist_ext_copy), OTP-29.1.1.
+    fn release_binary(&mut self) {
+        if let Some(binp) = self.binary() {
+            binp.release_count();
+        }
+        self.binp = None;
+    }
+
+    // Port of erts/emulator/beam/external.c (erts_dist_ext_frag), OTP-29.1.1.
+    fn frag(&self) -> ErtsDistExternalData<'static> {
+        let mut data = ErtsDistExternalData {
+            seq_id: self.seq_id,
+            frag_id: self.frag_id,
+            extp: self.extp,
+            ext_endp: self.ext_endp,
+            binp: None,
+            input: std::marker::PhantomData,
+        };
+        if let Some(binp) = self.binary() {
+            data.binp = NonNull::new(OwnedBinaryRef::retain(binp).into_raw().cast_mut());
+        } else {
+            let ext = self.ext();
+            let mut bin = RefcBinary::new_uninit(ext.len());
+            bin.bytes_mut_unique()
+                .expect("a new Binary is unique")
+                .copy_from_slice(ext);
+            data.set_binary(bin.into_reference(), ext.len());
+        }
+        data
+    }
+}
+
+// Port of erts/emulator/beam/external.c (erts_decode_dist_ext_size, payload), OTP-29.1.1.
+pub(crate) fn join_fragments(data: &mut [ErtsDistExternalData<'_>]) {
+    let size = data.iter().map(|slot| slot.ext().len()).sum();
+    let mut bin = RefcBinary::new_uninit(size);
+    let buf = bin.bytes_mut_unique().expect("a new Binary is unique");
+    let mut at = 0;
+    for slot in &mut *data {
+        let ext = slot.ext();
+        buf[at..at + ext.len()].copy_from_slice(ext);
+        at += ext.len();
+        slot.release_binary();
+        slot.extp = NonNull::<u8>::dangling().as_ptr();
+        slot.ext_endp = slot.extp;
+    }
+    data[0].frag_id = 1;
+    data[0].set_binary(bin.into_reference(), size);
 }
 
 /// `edep->data[0..n]` of an `ErtsDistExternal`.
@@ -100,7 +167,7 @@ impl Drop for DistEntryRef {
 /// `attab.size`.
 pub struct DistExtCopy<'a> {
     dep: Option<DistEntryRef>,
-    data: ErtsDistExternalData<'static>,
+    data: &'a ErtsDistExternalData<'a>,
     flags: u32,
     connection_id: u32,
     heap_size: isize,
@@ -115,7 +182,7 @@ impl<'a> DistExtCopy<'a> {
     pub fn new(edep: &'a ErtsDistExternal<'_>) -> Self {
         Self {
             dep: edep.dep().map(DistEntryRef::retain),
-            data: edep.data().frag(),
+            data: edep.data(),
             flags: edep.flags(),
             connection_id: edep.connection_id,
             heap_size: edep.heap_size(),
@@ -146,8 +213,11 @@ impl<A: ?Sized> Drop for ExternalHeader<A> {
         if let Some(dep) = self.edep.dep {
             crate::raw::deref_dist_entry(dep.as_ptr() as usize);
         }
-        // SAFETY: the copy owns its initialized `data[]` slots, dropped once here.
-        unsafe { ptr::drop_in_place(self.edep.data.as_ptr()) };
+        let data = data_array_mut(self.edep.data);
+        let frags = data[0].frag_id as usize;
+        for slot in &mut data[..frags] {
+            slot.release_binary();
+        }
     }
 }
 
@@ -178,7 +248,7 @@ impl ExternalHeader {
         // SAFETY: the caller guarantees the destination, sized for `size` atoms and the
         // `slots` `data[]` slots; every field is written once before publication.
         unsafe {
-            tail.write(copy.data);
+            tail.write(copy.data.frag());
             for index in 1..slots {
                 tail.add(index).write(ErtsDistExternalData::zeroed());
             }
@@ -233,7 +303,8 @@ impl ExternalHeader {
         if index == 0 {
             self.edep.heap_size = -1;
         }
-        data[index] = ede_datap.frag();
+        let mut previous = std::mem::replace(&mut data[index], ede_datap.frag());
+        previous.release_binary();
         true
     }
 }

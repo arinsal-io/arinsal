@@ -93,11 +93,10 @@ impl crate::CP<'_> {
     /// `p->i = beam_run_process; p->arity = 3`: the process starts like any switched-out one,
     /// resuming at its code address with three live registers.
     // Port of erts/emulator/beam/erl_process.c:12616 (erl_create_process), OTP-29.1.1.
-    pub(crate) fn set_run_process_entry(&mut self) -> Result<(), VmError> {
+    pub(crate) fn set_run_process_entry(&mut self) {
         let abi = &mut self.heap_mut().abi;
         abi.i = crate::beam_jit_main::beam_run_process();
         abi.arity = 3;
-        Ok(())
     }
 
     /// Start the process at beam_run_process: X0..X2 hold the module, the function and the
@@ -110,15 +109,14 @@ impl crate::CP<'_> {
         function: arinsal_term::Atom,
         args: Term,
         arity: usize,
-    ) -> Result<(), VmError> {
+    ) {
         crate::proc_create::set_arity_arg_reg(&mut self.heap_mut().abi, 3);
         let arg_reg = crate::proc_create::arg_reg_mut(&mut self.heap_mut().abi);
         arg_reg[0] = Term::atom(module);
         arg_reg[1] = Term::atom(function);
         arg_reg[2] = args;
         self.set_initial_mfa(module, function, arity);
-        self.erl_create_process_stack()?;
-        self.set_run_process_entry()
+        self.set_run_process_entry();
     }
 
     /// Initialize `p->u.initial` in place and use it as the process's first `current`.
@@ -136,31 +134,5 @@ impl crate::CP<'_> {
             arity,
         };
         abi.current = abi.u.get().cast();
-    }
-
-    /// The stack of a new process: `beam_normal_exit` as the return address of its first
-    /// function (and `NULL` frame pointer + `FRAME_POINTER(p) = stop` under `FP_RA`).
-    // Port of erts/emulator/beam/erl_process.c:12618-12628 (erl_create_process), OTP-29.1.1.
-    pub(crate) fn erl_create_process_stack(&mut self) -> Result<(), VmError> {
-        let heap = self.heap_mut();
-        debug_assert_eq!(heap.stack_words(), 0, "a new process has an empty stack");
-        let exit_cp = arinsal_term::make_cp(crate::beam_jit_main::beam_normal_exit());
-        match arinsal_term::erts_frame_layout() {
-            arinsal_term::ErtsFrameLayout::Ra => {
-                if !heap.reserve_stack(1) || !heap.stack_set(0, exit_cp) {
-                    return Err(VmError::Unsupported("new process stack".into()));
-                }
-            }
-            arinsal_term::ErtsFrameLayout::FpRa => {
-                if !heap.reserve_stack(2)
-                    || !heap.stack_set(0, arinsal_term::make_cp(arinsal_term::ErtsCodePtr::NULL))
-                    || !heap.stack_set(1, exit_cp)
-                {
-                    return Err(VmError::Unsupported("new process stack".into()));
-                }
-                heap.abi.set_frame_pointer(heap.abi.stop);
-            }
-        }
-        Ok(())
     }
 }

@@ -21,15 +21,15 @@ impl Port {
     /// `erts_port_inc_refc(prt)`: a counted reference to this port, for holders that keep
     /// it beyond the callback (`driver_select`, timers).
     pub fn arc(&self) -> PortRef {
-        crate::drv::ports::raw::inc_refc(self)
+        crate::drv::ports::raw::inc_refc(*self)
     }
 }
 
 /// `ERTS_ErlDrvPort2Port(port)` from a callback of the port's own driver: the caller holds
 /// the port lock, so the port outlives the callback.
 // Port of erts/emulator/beam/erl_port.h (ERTS_ErlDrvPort2Port), OTP-29.1.1.
-pub(crate) fn drvport2port<'a>(port: DrvPortPtr) -> &'a Port {
-    mem::deref(port.cast::<Port>().cast_const()).expect("a driver callback names its port")
+pub(crate) fn drvport2port(port: DrvPortPtr) -> Port {
+    Port::from_drv_port(port).expect("a driver callback names its port")
 }
 
 /// The bytes of an `output` callback's buffer.
@@ -86,7 +86,7 @@ pub const SELECT_USE_NO_CALLBACK: i32 = crate::drv::select::USE_NO_CALLBACK;
 impl Port {
     /// `driver_select(port, fd, mode, on)` (erl_check_io.c:988).
     pub fn select(&self, fd: i32, mode: i32, on: bool) -> i32 {
-        crate::drv::select::driver_select(self, fd, mode, on)
+        crate::drv::select::driver_select(*self, fd, mode, on)
     }
 
     /// `driver_exit(port, err)` (io.c:7230): unlink the connected process, then exit
@@ -110,7 +110,7 @@ impl Port {
 
     /// `set_port_control_flags` (io.c:5312).
     pub fn set_control_flags(&self, flags: i32) {
-        self.control_flags
+        self.f_control_flags()
             .store(flags, std::sync::atomic::Ordering::Release);
     }
 
@@ -257,7 +257,7 @@ impl Port {
         async_free: Option<extern "C" fn(*mut c_void)>,
     ) {
         crate::drv::erl_async::driver_async(
-            self,
+            *self,
             Some(key),
             invoke as crate::drv::DrvFn1,
             async_data,
@@ -267,12 +267,13 @@ impl Port {
 
     /// `driver_async_port_key(port)` (erl_async.c:518).
     pub fn async_port_key(&self) -> u32 {
-        crate::drv::erl_async::driver_async_port_key(self)
+        crate::drv::erl_async::driver_async_port_key(*self)
     }
 
     /// `erl_drv_set_os_pid(port, pid)` (io.c:2965).
     pub fn set_os_pid(&self, pid: i64) {
-        self.os_pid.store(pid, std::sync::atomic::Ordering::Release);
+        self.f_os_pid()
+            .store(pid, std::sync::atomic::Ordering::Release);
     }
 
     /// `erl_drv_init_ack(port, drv_data)` with a started driver (io.c:2927): `drv_data`

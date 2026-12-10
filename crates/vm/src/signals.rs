@@ -902,18 +902,8 @@ pub(crate) fn notify_sys_task_executed(
     if esdp.scheduler_type() == crate::SchedulerType::Normal {
         i32::from(crate::erts_proc_lookup(esdp, requester, |rp| reply(rp.proc_ref())).is_some())
     } else {
-        i32::from(
-            crate::erts_pid2proc_opt(
-                esdp,
-                sender,
-                crate::ERTS_PROC_LOCK_MAIN,
-                requester,
-                0,
-                0,
-                |_, receiver, _| reply(receiver),
-            )
-            .is_ok(),
-        )
+        let receiver = crate::erts_proc_lookup(esdp, requester, |rp| rp.proc_ref().clone());
+        i32::from(receiver.as_ref().map(reply).is_some())
     }
 }
 

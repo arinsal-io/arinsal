@@ -2,7 +2,7 @@
 // start_aux_work_timer, aux_work_timeout, erts_set_aux_work_timeout), OTP-29.1.1.
 
 pub use crate::raw::timer_wheel::AuxWorkTimer;
-use std::sync::OnceLock;
+use arinsal_thr_progress::InitOnceStatic;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 /// `ERTS_SSI_AUX_WORK_SET_TMO` from erl_process.h.
@@ -24,13 +24,13 @@ pub struct ErtsAuxWorkTmo {
     pub types: Box<[AtomicU32]>,
 }
 
-static AUX_WORK_TMO: OnceLock<ErtsAuxWorkTmo> = OnceLock::new();
+static AUX_WORK_TMO: InitOnceStatic<ErtsAuxWorkTmo> = InitOnceStatic::new();
 
 /// `aux_work_timeout_early_init`: the timeout storage, set up before the emulator allocators
 /// start. erl_process.c's `erts_early_init_scheduling` calls it first.
 // Port of erts/emulator/beam/erl_process.c:2811 (aux_work_timeout_early_init), OTP-29.1.1.
 pub fn aux_work_timeout_early_init(max_no_aux_work_threads: usize) {
-    AUX_WORK_TMO.get_or_init(|| ErtsAuxWorkTmo {
+    AUX_WORK_TMO.init(ErtsAuxWorkTmo {
         timer: AuxWorkTimer::new(),
         initialized: AtomicBool::new(false),
         refc: AtomicI32::new(0),
@@ -42,7 +42,7 @@ pub fn aux_work_timeout_early_init(max_no_aux_work_threads: usize) {
 
 /// `aux_work_tmo` after `aux_work_timeout_early_init`.
 pub fn aux_work_tmo() -> &'static ErtsAuxWorkTmo {
-    AUX_WORK_TMO.get().expect("aux_work_timeout_early_init ran")
+    AUX_WORK_TMO.get()
 }
 
 /// Enable or disable periodic work for an auxiliary thread and return its previous flags.

@@ -1,6 +1,6 @@
 //! Process heap fields from `erts/emulator/beam/erl_process.h`, OTP-29.1.1.
 //! Heap factory port of `erts/emulator/beam/erl_message.c`, OTP-29.1.1.
-use crate::bits::{RefcBinary, WritableBinary};
+use crate::bits::RefcBinary;
 use crate::identity::check_external_ref;
 use crate::record::RecordSnapshot;
 use crate::record_table::RecordLayout;
@@ -144,8 +144,6 @@ pub trait HeapAlloc {
     fn words_left(&self) -> Option<usize> {
         None
     }
-    /// Keep an off-heap binary alive until GC examines this heap's owners.
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>);
     /// Link a BinRef into this heap's ERTS off-heap or writable-binary chain.
     ///
     /// Port of `erts_wrap_refc_bitstring` in `erts/emulator/beam/erl_bits.c`, OTP-29.1.1:
@@ -158,28 +156,13 @@ pub trait HeapAlloc {
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         store(bin_ref.wrapping_add(2), 0);
     }
     /// Account for one retained Binary reference on the young virtual heap.
     fn add_bin_vheap(&mut self, words: u64) {
         let _ = words;
-    }
-    /// Retain a growable off-heap binary until collection examines its BinRef.
-    ///
-    /// Port of `OH_OVERHEAD` in `erts/emulator/beam/erl_message.h`, OTP-29.1.1: accounting
-    /// cannot fail.
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        drop(binary);
-    }
-    /// Retain a writable binary using erts' apparent size, in bits, for pre-GC overhead.
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<WritableBinary>,
-        _apparent_size_bits: usize,
-    ) {
-        self.retain_writable_binary(binary)
     }
     /// Add the overhead change performed by `update_wb_overhead` before a writable append.
     #[inline(always)]
@@ -274,9 +257,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for &mut H {
     fn words_left(&self) -> Option<usize> {
         (**self).words_left()
     }
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        (**self).retain_binary(binary)
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -288,16 +268,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for &mut H {
     }
     fn add_bin_vheap(&mut self, words: u64) {
         (**self).add_bin_vheap(words)
-    }
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        (**self).retain_writable_binary(binary)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        (**self).retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
     }
     fn update_writable_binary_overhead(
         &mut self,
@@ -1231,13 +1201,6 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
         Some((self.end as usize - self.cur as usize) / 8)
     }
 
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        match &mut self.off_heap {
-            Some(fragment) => fragment.retain_binary(binary),
-            None => self.heap.retain_binary(binary),
-        }
-    }
-
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -1257,28 +1220,6 @@ impl HeapAlloc for HeapFactoryBuilder<'_> {
         match &mut self.off_heap {
             Some(fragment) => fragment.add_bin_vheap(words),
             None => self.heap.add_bin_vheap(words),
-        }
-    }
-
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        match &mut self.off_heap {
-            Some(fragment) => fragment.retain_writable_binary(binary),
-            None => self.heap.retain_writable_binary(binary),
-        }
-    }
-
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        match &mut self.off_heap {
-            Some(fragment) => {
-                fragment.retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
-            }
-            None => self
-                .heap
-                .retain_writable_binary_with_apparent_size(binary, apparent_size_bits),
         }
     }
 
@@ -1391,9 +1332,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
             self.cur = ptr;
         }
     }
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        self.heap.retain_binary(binary)
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -1407,14 +1345,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
     fn add_bin_vheap(&mut self, words: u64) {
         self.heap.add_bin_vheap(words)
     }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        self.heap
-            .retain_writable_binary_with_apparent_size(binary, apparent_size_bits)
-    }
     fn update_writable_binary_overhead(
         &mut self,
         source: Term,
@@ -1423,11 +1353,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
     ) {
         self.heap
             .update_writable_binary_overhead(source, old_size_bits, new_size_bits)
-    }
-    // A reservation is words of its process heap (erts factory `hp` into the same heap), so
-    // every off-heap owner goes to the heap below, as the `&mut H` forwarding does.
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        self.heap.retain_writable_binary(binary)
     }
     fn update_writable_binary_overhead_at(
         &mut self,
@@ -2408,47 +2333,6 @@ impl ProcessHeap {
         heap
     }
 
-    /// The young heap of a process erl_create_process is building: `words` heap words, the
-    /// minimum heap size the spawn options settled (already a heap-size table entry), and the
-    /// native ABI fields of a process that has not run yet.
-    // Port of erts/emulator/beam/erl_process.c (erl_create_process: the heap fields of the
-    // allocated Process are set in place), OTP-29.1.1. Inlined so the caller's write into the
-    // process block constructs the value there.
-    #[inline(always)]
-    pub fn spawned_at(
-        words: usize,
-        min_heap_size: usize,
-        min_vheap_size: u64,
-        fcalls: i32,
-        arity: u8,
-    ) -> Self {
-        // The block is allocated before the value is built: with no call between the field
-        // initializers and the caller's write, the fields are stored in the process block
-        // directly, as erl_create_process sets them on the allocated Process.
-        let base = crate::raw::heap_words::heap_alloc(ErtsAlcType::HEAP, words);
-        Self {
-            abi: NativeAbi {
-                htop: base,
-                stop: base.wrapping_add(words),
-                heap: base,
-                hend: base.wrapping_add(words),
-                heap_sz: words,
-                high_water: base,
-                fcalls,
-                arity,
-                // erl_process.c:12562 (erl_create_process), OTP-29.1.1.
-                min_heap_size,
-                min_vheap_size,
-                // erl_process.c:12606 (`p->bin_vheap_sz = p->min_vheap_size`).
-                bin_vheap_sz: min_vheap_size,
-                // erl_process.c:12563/12569 (`p->min_vheap_size`, the spawn option or
-                // BIN_VH_MIN_SIZE, normalized when parsed) and :12607 (`p->bin_old_vheap_sz`).
-                bin_old_vheap_sz: min_vheap_size,
-                ..NativeAbi::default()
-            },
-        }
-    }
-
     /// The fields of a heap that owns no block, for the constructors.
     #[inline(always)]
     fn empty_fields() -> Self {
@@ -2729,7 +2613,7 @@ impl ProcessHeap {
         crate::raw::store(bin_ref.wrapping_add(2) as usize, self.abi.wrt_bins as u64);
         self.abi.wrt_bins = bin_ref as usize;
         self.abi.off_heap.overhead = self.abi.off_heap.overhead.wrapping_add(overhead_words);
-        owner.transfer_to_bin_ref(bin_ref);
+        let _ = owner.into_raw();
     }
     /// Allocate on the young heap only when `HAlloc` stays below `HEAP_LIMIT`.
     ///
@@ -3383,9 +3267,6 @@ impl HeapAlloc for ProcessHeap {
         bp.set_used_size(bp.used_size() - released);
         self.abi.mbuf_sz -= released;
     }
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        drop(binary);
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -3401,7 +3282,7 @@ impl HeapAlloc for ProcessHeap {
         store(bin_ref.wrapping_add(2), *head as u64);
         *head = bin_ref as usize;
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         self.abi.off_heap.overhead = self.abi.off_heap.overhead.saturating_add(overhead_words);
     }
@@ -3698,9 +3579,6 @@ impl HeapAlloc for VecHeap {
         self.total_used += words;
         Some(ptr)
     }
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        drop(binary);
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -3711,14 +3589,11 @@ impl HeapAlloc for VecHeap {
         store(bin_ref.wrapping_add(2), self.off_heap.first as u64);
         self.off_heap.first = bin_ref as usize;
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
     }
     fn add_bin_vheap(&mut self, _words: u64) {}
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        drop(binary);
-    }
     fn supports_writable_binary(&self) -> bool {
         true
     }
@@ -3832,10 +3707,6 @@ impl HeapAlloc for TemporaryHeap {
         Some(ptr)
     }
 
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        drop(binary);
-    }
-
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -3846,16 +3717,12 @@ impl HeapAlloc for TemporaryHeap {
         store(bin_ref.wrapping_add(2), self.off_heap.first as u64);
         self.off_heap.first = bin_ref as usize;
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         self.off_heap.overhead = self.off_heap.overhead.saturating_add(overhead_words);
     }
 
     fn add_bin_vheap(&mut self, _words: u64) {}
-
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        drop(binary);
-    }
 
     fn supports_writable_binary(&self) -> bool {
         true
@@ -3946,10 +3813,6 @@ impl HeapAlloc for TemporaryTermBuffer {
 
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {
         Some(self.alloc_halloc_with_extra(words, extra))
-    }
-
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        drop(binary);
     }
 
     fn link_node(&mut self, _thing: *mut u64, _node: Node) {
@@ -5300,7 +5163,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         {
             return Err(TermError::BadArg);
         }
-        let owner = binary.share().ok_or(TermError::SystemLimit)?;
+        let owner = binary.share();
         Ok(self.install_refc_owner(
             owner,
             binary.as_ptr(),

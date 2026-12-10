@@ -11,7 +11,6 @@ use std::marker::{PhantomData, PhantomPinned};
 use std::mem::{ManuallyDrop, align_of, offset_of, size_of};
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering, fence};
 
 use crate::drv::{Port, PortRef};
@@ -20,6 +19,7 @@ use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, fix_alloc_payload_at, fix_fr
 use arinsal_term::erl_hl_timer::{ErtsBifTimers, ErtsPausedBifTimers};
 use arinsal_term::message::{HeapFragment, NodeFragment, from_message_buffer, into_message_buffer};
 use arinsal_term::{Atom, Term};
+use arinsal_thr_progress::InitOnceStatic;
 
 use crate::thr_progress::ErtsThrPrgrLaterOp;
 use crate::{
@@ -101,7 +101,7 @@ const PTIMER_PREALC_SZ: usize = 100;
 
 // Port of erts/emulator/beam/erl_hl_timer.c (ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(tw_timer,
 // ErtsTWTimer, PTIMER_PREALC_SZ, ERTS_ALC_T_LL_PTIMER)), OTP-29.1.1.
-static TW_TIMER_PRE: OnceLock<SspaPool> = OnceLock::new();
+static TW_TIMER_PRE: InitOnceStatic<SspaPool> = InitOnceStatic::new();
 
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_hl_timer_init: init_tw_timer_alloc),
 // OTP-29.1.1.
@@ -113,10 +113,7 @@ pub(super) fn init_tw_timer_alloc(schedulers: usize) {
         schedulers,
     )
     .expect("erts_hl_timer_init runs after erts_thr_progress_init");
-    assert!(
-        TW_TIMER_PRE.set(pool).is_ok(),
-        "erts_hl_timer_init runs once"
-    );
+    TW_TIMER_PRE.init(pool);
 }
 
 // Port of erts/emulator/beam/erl_alloc.h (ERTS_PRE_ALLOC_SIZE), OTP-29.1.1, as the release
@@ -128,7 +125,7 @@ const fn pre_alloc_size(size: usize) -> usize {
 /// `bif_timer_pre`: the scheduler-preferred pool of short BIF timers.
 // Port of erts/emulator/beam/erl_hl_timer.c (ERTS_SCHED_PREF_PALLOC_IMPL(bif_timer_pre,
 // ErtsBifTimer, BIF_TIMER_PREALC_SZ)), OTP-29.1.1.
-static BIF_TIMER_PRE: OnceLock<SspaPool> = OnceLock::new();
+static BIF_TIMER_PRE: InitOnceStatic<SspaPool> = InitOnceStatic::new();
 
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_hl_timer_init: init_bif_timer_pre_alloc) and
 // erl_alloc.h (ERTS_PRE_ALLOC_SIZE), OTP-29.1.1.
@@ -139,19 +136,17 @@ pub(super) fn init_bif_timer_pre_alloc(schedulers: usize) {
         schedulers,
     )
     .expect("erts_hl_timer_init runs after erts_thr_progress_init");
-    assert!(
-        BIF_TIMER_PRE.set(pool).is_ok(),
-        "erts_hl_timer_init runs once"
-    );
+    BIF_TIMER_PRE.init(pool);
 }
 
 // Port of erts/emulator/beam/erl_alloc.h (ERTS_SCHED_PREF_PRE_ALLOC_IMPL: NAME##_alloc, NULL
 // off a normal scheduler), OTP-29.1.1.
 fn bif_timer_pre_alloc(bytes: usize) -> Option<NonNull<u8>> {
     let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
-    let pool = BIF_TIMER_PRE
-        .get()
-        .filter(|pool| scheduler && ix != 0 && bytes <= pool.block_size())?;
+    let pool = BIF_TIMER_PRE.get();
+    if !(scheduler && ix != 0 && bytes <= pool.block_size()) {
+        return None;
+    }
     pool.alloc(ix - 1)
 }
 
@@ -160,9 +155,7 @@ fn bif_timer_pre_alloc(bytes: usize) -> Option<NonNull<u8>> {
 fn bif_timer_pre_free(block: NonNull<u8>) -> bool {
     let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
     let cix = if scheduler { ix as isize - 1 } else { -1 };
-    BIF_TIMER_PRE
-        .get()
-        .is_some_and(|pool| pool.free(cix, block))
+    BIF_TIMER_PRE.get().free(cix, block)
 }
 
 // Port of erts/emulator/beam/erl_hl_timer.c (ERTS_HLT_PFLG_RED,
@@ -186,7 +179,7 @@ union TimerReceiver {
     /// `Process *`, holding one reference (`ProcRef::into_raw`).
     proc_: *mut (),
     /// `Port *`, holding one reference (`PortRef::into_raw`).
-    port: NonNull<Port>,
+    port: Port,
     /// The registered name of a BIF timer (`ERTS_TMR_ROFLG_REG_NAME`).
     name: Term,
     /// `void (*callback)(void *)`, called with `u.arg`.
@@ -251,7 +244,7 @@ impl TimerHead {
     /// `receiver.port = port`, holding `port`'s reference.
     pub(super) fn set_receiver_port(&self, port: PortRef) {
         self.receiver.set(TimerReceiver {
-            port: NonNull::new(port.into_raw().cast_mut()).expect("a port is not null"),
+            port: port.into_port(),
         });
     }
 
@@ -267,7 +260,7 @@ impl TimerHead {
         self.receiver.set(TimerReceiver { callback });
     }
 
-    fn receiver_port(&self) -> NonNull<Port> {
+    fn receiver_port(&self) -> Port {
         debug_assert!(self.has(ERTS_TMR_ROFLG_PORT));
         // SAFETY: `ERTS_TMR_ROFLG_PORT` names the `port` member, written with the head.
         unsafe { self.receiver.get().port }
@@ -496,7 +489,7 @@ impl TimerPtr {
     pub(super) fn tw_timer_alloc() -> Self {
         let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
         let pre = if scheduler {
-            TW_TIMER_PRE.get().and_then(|pool| pool.alloc(ix - 1))
+            TW_TIMER_PRE.get().alloc(ix - 1)
         } else {
             None
         };
@@ -645,10 +638,9 @@ impl TimerPtr {
 
     /// `tmr->head.receiver.port` of a port timer, borrowed under the timer's reference.
     // Port of erts/emulator/beam/erl_hl_timer.c (tw_port_timeout, hlt_port_timeout), OTP-29.1.1.
-    pub(super) fn receiver_port<'a>(self) -> &'a Port {
-        let port = self.get().receiver_port();
-        // SAFETY: the timer head retains the port until the expiry releases its reference.
-        unsafe { port.as_ref() }
+    pub(super) fn receiver_port(self) -> Port {
+        // The timer head retains the port until the expiry releases its reference.
+        self.get().receiver_port()
     }
 
     /// `(*tmr->head.receiver.callback)(tmr->head.u.arg)`.
@@ -1231,7 +1223,7 @@ fn scheduled_timer_destroy(data: *mut ()) {
             let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
             let cix = if scheduler { ix as isize - 1 } else { -1 };
             let block = timer.0.cast();
-            if !TW_TIMER_PRE.get().is_some_and(|pool| pool.free(cix, block)) {
+            if !TW_TIMER_PRE.get().free(cix, block) {
                 let _ = fix_free_payload_at(ErtsAlcType::LL_PTIMER, data.cast());
             }
         }
@@ -2355,7 +2347,7 @@ mod tests {
 
     #[test]
     fn process_tree_destroy_walk_resumes_at_the_saved_post_order_cursor() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
+        arinsal_alloc::typed::configure(1, 0);
         let mut root = std::ptr::null_mut();
         let mut tree = BifTimerTree::new(&mut root);
         // exit_cancel reads the containing timer's `roflgs`: the nodes live in timers.
@@ -2400,7 +2392,7 @@ mod tests {
 
     #[test]
     fn wheel_and_process_tree_references_keep_the_embedded_node_alive() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
+        arinsal_alloc::typed::configure(1, 0);
         let timer = bif_timer(17, 1, 1);
         assert!(!timer.get().release_reference());
         assert!(timer.get().release_reference());

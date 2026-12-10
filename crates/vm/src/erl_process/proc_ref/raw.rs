@@ -8,6 +8,7 @@ use crate::process_lock::flags;
 use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
 use arinsal_term::erl_hl_timer::{ErtsBifTimers, ErtsPausedBifTimers};
 use arinsal_term::erl_proc_sig_queue::{BufferArraySlot, ErtsSignalInQueue};
+use arinsal_term::ptab::{ErtsPTabElementCommon, INVALID_PID};
 use arinsal_term::{ErtsCodeMfa, NativeAbi};
 #[cfg(debug_assertions)]
 use std::cell::RefCell;
@@ -16,6 +17,24 @@ use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+/// Static process table element and process lock-busy address.
+// Port of erts/emulator/beam/erl_process.c (erts_invalid_process), OTP-29.1.1.
+pub(crate) static ERTS_INVALID_PROCESS: MaybeUninit<Process> = {
+    let mut process = MaybeUninit::<Process>::zeroed();
+    // SAFETY: this writes the common field without forming a reference to the Process.
+    unsafe {
+        (&raw mut (*process.as_mut_ptr()).heap.abi.common)
+            .write(ErtsPTabElementCommon::invalid(INVALID_PID));
+    }
+    process
+};
+
+/// `&erts_invalid_process.common` for `erts_ptab_init_table`.
+pub(crate) fn invalid_process_common() -> &'static ErtsPTabElementCommon {
+    // SAFETY: the static initializes this field and process lookups only read its id.
+    unsafe { &(*ERTS_INVALID_PROCESS.as_ptr()).heap.abi.common }
+}
 
 impl Process {
     // Port of erts/emulator/beam/erl_process.c:13485 (set_self_exiting), OTP-29.1.1.
@@ -490,70 +509,52 @@ impl ProcStatic {
     }
 }
 
-/// What [`ProcRef::new_with`] returns: `None` when no block or table entry was available,
-/// else the result of building the process (with the main lock its creator keeps) and the
-/// prepared context.
-pub(crate) type AllocProcess<C, E> = Option<(Result<(ProcRef, HeldMainLock), E>, C)>;
-
 impl ProcRef {
-    /// Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
-    /// Allocate the process before reserving its table entry. The new process has one reference.
-    /// `build` writes the fields in place or fails before writing anything. The creator then
-    /// holds the main lock of the unpublished process and `init` writes the rest through its
-    /// `c_p`; the lock stays held in the returned [`HeldMainLock`]. A failing `init` frees the
-    /// written process. Either failure gives the block back.
+    /// Allocate the process struct and enter it into `ptab`: `erts_ptab_new_element` runs the
+    /// early initialization (identifier, state, run queue, every process lock held by the
+    /// caller), sets the table's reference and publishes the struct. Every other field is
+    /// still unwritten: the caller sets them through the [`ProcessBlock`], then
+    /// [`Self::adopt_init_locks`]. `None` when there is no block or the table is full.
+    // Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
     // erl_process.c:12172 (early_init_process_struct: `erts_proc_lock_init(proc); /* All
     // locks locked */`) and :12535 (erl_create_process: "All proc locks are locked by this
     // thread" while the fields are initialized), OTP-29.1.1.
-    pub(crate) fn new_with<C, E>(
-        prepare: impl FnOnce() -> Option<C>,
-        pid: impl FnOnce(&C) -> crate::Pid,
-        build: impl for<'a> FnOnce(&'a mut MaybeUninit<Process>) -> Result<&'a mut Process, E>,
-        init: impl FnOnce(&mut CP<'_>, &C) -> Result<(), E>,
-    ) -> AllocProcess<C, E> {
+    pub(crate) fn alloc_process(
+        ptab: &crate::erl_ptab::ErtsPTab,
+        run_queue: *mut (),
+        state: u32,
+    ) -> Option<Self> {
         const { assert!(std::mem::align_of::<Process>() <= std::mem::align_of::<u64>()) };
-        let size = Process::ALLOCATION_SIZE;
         let ix = arinsal_alloc::thread_alloc_ix();
-        let payload = fix_alloc_payload_at(ix, ErtsAlcType::PROC, size).ok()?;
+        let payload = fix_alloc_payload_at(ix, ErtsAlcType::PROC, Process::ALLOCATION_SIZE).ok()?;
         let process = NonNull::new(payload.cast::<Process>())?;
-        let Some(context) = prepare() else {
+        const { assert!(std::mem::offset_of!(Process, heap.abi.common) == 0) };
+        // SAFETY: the block is a fresh allocation no other thread reads before the table
+        // publishes it; `common` is at offset zero. `early_init_process_struct` runs after
+        // `started_interval` is written and before the slot store.
+        let inserted = unsafe {
+            ptab.erts_ptab_new_element(process.as_ptr().cast(), |data| {
+                let id = crate::Pid::from_data(data)
+                    .to_term()
+                    .map_or(0, arinsal_term::Term::tagged_word);
+                arinsal_term::raw::process_create::early_init_process_struct(
+                    std::ptr::addr_of_mut!((*process.as_ptr()).heap.abi),
+                    id,
+                    state,
+                    run_queue,
+                );
+            })
+        };
+        if !inserted {
             let _ = fix_free_payload_at(ErtsAlcType::PROC, payload);
             return None;
-        };
-        // SAFETY: the allocator returned a live word-aligned block large enough for the
-        // process. Its table slot is reserved but unpublished, so this thread has exclusive
-        // access to the uninitialized block.
-        let slot = unsafe { &mut *process.as_ptr().cast::<MaybeUninit<Process>>() };
-        let task = match build(slot) {
-            Ok(task) => task,
-            Err(error) => {
-                let _ = fix_free_payload_at(ErtsAlcType::PROC, payload);
-                return Some((Err(error), context));
-            }
-        };
-        // The fields were written into this block, not into some other value.
-        assert!(std::ptr::eq(task, process.as_ptr()));
-        early_init_process_struct(task, pid(&context));
-        task.init_in_place();
-        let this = Self { process };
-        let initialized = {
-            // The creator takes over every lock `erts_proc_lock_init` left held.
-            let mut main = this.adopt_init_locks();
-            match init(&mut CP::new(&this, &mut main), &context) {
-                Ok(()) => Ok(main.keep_locked()),
-                Err(error) => {
-                    this.unlock_creator_locks(crate::process_lock::ERTS_PROC_LOCKS_ALL_MINOR);
-                    Err(error)
-                }
-            }
-        };
-        match initialized {
-            Ok(held) => Some((Ok((this, held)), context)),
-            Err(error) => {
-                this.free_unpublished();
-                Some((Err(error), context))
-            }
         }
+        Some(Self { process })
+    }
+
+    /// The block of this process the creator writes its late fields into.
+    pub(crate) fn block(&self) -> crate::proc_create::raw::ProcessBlock {
+        crate::proc_create::raw::ProcessBlock::new(self.process)
     }
 
     /// Take back a reference given up by [`ProcRef::into_raw`].
@@ -811,17 +812,6 @@ pub(super) fn erts_free_proc(reference: &mut ProcRef) {
     let _ = fix_free_payload_at(ErtsAlcType::PROC, process.cast::<u64>());
 }
 
-/// Free a process whose initialization failed before it was published. It never ran, so
-/// no delete_process released what the initialization built: the struct drops it.
-// Port of erts/emulator/beam/erl_process.c (alloc_process: `erts_free(ERTS_ALC_T_PROC, p)`
-// when erts_ptab_new_element fails), OTP-29.1.1.
-pub(super) fn free_unpublished(reference: &mut ProcRef) {
-    let process = reference.process.as_ptr();
-    // SAFETY: the creator is the only holder of the unpublished process.
-    unsafe { std::ptr::drop_in_place(process) };
-    erts_free_proc(reference);
-}
-
 impl Process {
     /// Tear down the prefix fields `alloc_process` or `erts_init_empty_process` set up in
     /// place: `first_ref`, `sig_inq` with its locks, and `sys_task_qs`. erts_free_proc and
@@ -1043,16 +1033,20 @@ pub(crate) fn with_slot_managed_word<R>(
     if raw.is_null() {
         return None;
     }
+    // `proc->common.id != pid`: read through the common header, so the static invalid
+    // process fails the compare before a reference to the complete Process is formed.
+    // SAFETY: a non-null slot holds a process or the invalid element, both starting with an
+    // `ErtsPTabElementCommon`, inside the thread-progress interval that retains them.
+    if unsafe { &*raw.cast::<arinsal_term::ptab::ErtsPTabElementCommon>() }
+        .id
+        .load(Ordering::Relaxed)
+        != id
+    {
+        return None;
+    }
     // SAFETY: a managed scheduler lookup is inside the thread-progress interval that retains
     // the slot's process reference until after this call.
-    unsafe {
-        ProcRef::with_borrowed(raw, |process| {
-            if process.id() != id {
-                return None;
-            }
-            Some(f(process))
-        })
-    }
+    unsafe { ProcRef::with_borrowed(raw, |process| Some(f(process))) }
 }
 
 /// Lock the main lock of a task reached through its `Process *` address.
@@ -1070,24 +1064,6 @@ pub unsafe fn with_task_main_lock<R>(
     let process = unsafe { &*task };
     let _main = process.lock_main();
     f(task)
-}
-
-/// Initialize `p->common.id` and `p->xstate` before publishing the process.
-///
-/// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element: `ptab_el->id = ...` before
-/// the init callback runs), OTP-29.1.1.
-pub(crate) fn early_init_process_struct(task: &mut crate::Process, pid: crate::Pid) {
-    let base = std::ptr::from_mut(task).cast::<u8>();
-    let abi = task.native_abi_mut();
-    // The scheduler reads the prefix at `Process::COMMON_ID_OFFSET`.
-    assert!(std::ptr::eq(
-        std::ptr::from_mut(abi).cast::<u8>(),
-        base.wrapping_add(crate::Process::COMMON_ID_OFFSET)
-    ));
-    *abi.common.id.get_mut() = pid.to_term().map_or(0, arinsal_term::Term::tagged_word);
-    // Port of erts/emulator/beam/erl_process.c (early_init_process_struct), OTP-29.1.1.
-    *abi.xstate.get_mut() = 0;
-    init_sig_inq(abi);
 }
 
 /// `p->common.id`: the tagged pid word at `Process::COMMON_ID_OFFSET` from `c_p`, which is the
@@ -1471,6 +1447,53 @@ fn lc_is_owned<L>(lock: *const L, bit: ErtsProcLocks) -> bool {
     HELD_PROC_LOCKS.with_borrow(|held| held.contains(&(lock.cast(), bit)))
 }
 
+impl Process {
+    /// `erts_proc_lock(p, locks)` for a caller that keeps the lock mask.
+    // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_lock), OTP-29.1.1.
+    pub(crate) fn erts_proc_lock(&self, locks: ErtsProcLocks) {
+        let p = self.native_abi();
+        flags::erts_proc_lock(p, locks);
+        #[cfg(debug_assertions)]
+        for bit in 0..=flags::ERTS_PROC_LOCK_MAX_BIT {
+            let lock = 1 << bit;
+            if lock & locks != 0 {
+                lc_record_lock(p, lock);
+            }
+        }
+    }
+
+    /// `erts_proc_raw_trylock__(p, locks)` acquires the requested bits together.
+    // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_raw_trylock__), OTP-29.1.1.
+    pub(crate) fn erts_proc_trylock(&self, locks: ErtsProcLocks) -> bool {
+        let p = self.native_abi();
+        if !flags::erts_proc_trylock(p, locks) {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        for bit in 0..=flags::ERTS_PROC_LOCK_MAX_BIT {
+            let lock = 1 << bit;
+            if lock & locks != 0 {
+                lc_record_lock(p, lock);
+            }
+        }
+        true
+    }
+
+    /// `erts_proc_unlock(p, locks)` for a caller holding the lock mask.
+    // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_unlock), OTP-29.1.1.
+    pub(crate) fn erts_proc_unlock(&self, locks: ErtsProcLocks) {
+        let p = self.native_abi();
+        #[cfg(debug_assertions)]
+        for bit in (0..=flags::ERTS_PROC_LOCK_MAX_BIT).rev() {
+            let lock = 1 << bit;
+            if lock & locks != 0 {
+                lc_record_unlock(p, lock);
+            }
+        }
+        flags::erts_proc_unlock(p, locks);
+    }
+}
+
 /// A held lock bit `BIT` (one `ERTS_PROC_LOCK_*`) of one process: `erts_proc_lock(p, BIT)`.
 /// The data the bit protects are plain fields of the process, which accessors of `Process`
 /// reach mutably given the guard, as erts code holding the bit reads and writes `p->field`.
@@ -1540,6 +1563,16 @@ impl<'p, const BIT: ErtsProcLocks> ErtsProcLockGuard<'p, BIT> {
         debug_assert_eq!(p.lock.flags_read() & BIT, BIT);
         #[cfg(debug_assertions)]
         lc_record_lock(p, BIT);
+        Self {
+            p,
+            _thread: PhantomData,
+        }
+    }
+
+    /// Borrow the lock bit acquired by a lookup that returned a locked `Process *`.
+    pub(crate) fn from_held(p: &'p NativeAbi) -> Self {
+        #[cfg(debug_assertions)]
+        assert!(lc_is_owned(p, BIT));
         Self {
             p,
             _thread: PhantomData,

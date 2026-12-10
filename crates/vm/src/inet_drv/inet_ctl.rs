@@ -6,34 +6,6 @@
 
 use super::*;
 
-/// The driver descriptor that embeds `INETP(desc)`. inet_drv.c passes the bare
-/// `inet_descriptor*` and casts it back to `tcp_descriptor*` / `udp_descriptor*` after it
-/// checked `stype` or `sprotocol`; here the driver hands its own descriptor in and the cast
-/// is a match.
-// Port of erts/emulator/drivers/common/inet_drv.c:1480 (tcp_descriptor), :1534
-// (udp_descriptor), OTP-29.1.1.
-pub(crate) enum DrvDesc<'a> {
-    Tcp(&'a mut Inner),
-    Udp(&'a mut crate::inet_udp::Inner),
-}
-
-impl DrvDesc<'_> {
-    /// `INETP(desc)`.
-    pub(crate) fn inet(&mut self) -> &mut InetDescriptor {
-        match self {
-            DrvDesc::Tcp(desc) => &mut desc.inet,
-            DrvDesc::Udp(desc) => &mut desc.inet,
-        }
-    }
-
-    fn inet_ref(&self) -> &InetDescriptor {
-        match self {
-            DrvDesc::Tcp(desc) => &desc.inet,
-            DrvDesc::Udp(desc) => &desc.inet,
-        }
-    }
-}
-
 // Port of erts/emulator/drivers/common/inet_drv.c:803-834 (INET_REQ_*), OTP-29.1.1.
 const REQ_GETHOSTNAME: i64 = 12;
 const REQ_SETNAME: i64 = 19;
@@ -47,133 +19,184 @@ const REQ_GETPADDRS: i64 = 30;
 /// through to it.
 // Port of erts/emulator/drivers/common/inet_drv.c:10981 (inet_ctl), OTP-29.1.1.
 pub(crate) fn inet_ctl(
-    port: &Port,
-    mut d: DrvDesc<'_>,
+    port: Port,
+    mut d: InetDescPtr<'_>,
     caller: Pid,
     cmd: i64,
     buf: &[u8],
-) -> ControlBytes {
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     match cmd {
-        REQ_GETSTAT => inet_fill_stat(port, d.inet(), buf).into(),
-        REQ_SUBSCRIBE => inet_subscribe(port, d.inet(), caller, buf).into(),
-        REQ_GETOPTS => match inet_fill_opts(port, &d, buf) {
-            Some(reply) => reply.into(),
-            None => err_small("einval"),
-        },
-        REQ_GETIFLIST | REQ_GETIFADDRS | REQ_IFGET | REQ_IFSET if !is_open(d.inet()) => {
-            err_small("exbadport")
+        REQ_GETSTAT => {
+            let dstlen = 1 + buf
+                .iter()
+                .map(|op| if matches!(op, 9 | 10) { 9 } else { 5 })
+                .sum::<usize>();
+            if dstlen > MAX_OPT_BUFFER {
+                return 0;
+            }
+            if dstlen > rsize {
+                let dst = crate::drv::binary::alloc(dstlen).cast::<c_char>();
+                if dst.is_null() {
+                    return 0;
+                }
+                *rbuf = dst;
+            }
+            inet_fill_stat(port, d.inet(), buf, *rbuf)
         }
-        REQ_GETIFLIST => inet_ctl_getiflist(d.inet()).into(),
-        REQ_GETIFADDRS => inet_ctl_getifaddrs(d.inet()).into(),
-        REQ_IFGET => inet_ctl_ifget(d.inet(), buf),
-        REQ_IFSET => inet_ctl_ifset(d.inet(), buf),
+        REQ_SUBSCRIBE => {
+            let dstlen = 1 + 5 * buf.len();
+            if dstlen > MAX_OPT_BUFFER {
+                return 0;
+            }
+            if dstlen > rsize {
+                let dst = crate::drv::binary::alloc(dstlen).cast::<c_char>();
+                if dst.is_null() {
+                    return 0;
+                }
+                *rbuf = dst;
+            }
+            inet_subscribe(port, d.inet(), caller, buf, *rbuf)
+        }
+        REQ_GETOPTS => {
+            let replen = inet_fill_opts(port, &mut d, buf, rbuf, rsize);
+            if replen < 0 {
+                return ctl_error(libc::EINVAL, rbuf, rsize);
+            }
+            replen
+        }
+        REQ_GETIFLIST | REQ_GETIFADDRS | REQ_IFGET | REQ_IFSET if !is_open(d.inet()) => {
+            ctl_xerror("exbadport", rbuf, rsize)
+        }
+        REQ_GETIFLIST => inet_ctl_getiflist(d.inet(), rbuf, rsize),
+        REQ_GETIFADDRS => inet_ctl_getifaddrs(d.inet(), rbuf, rsize),
+        REQ_IFGET => inet_ctl_ifget(d.inet(), buf, rbuf, rsize),
+        REQ_IFSET => inet_ctl_ifset(d.inet(), buf, rbuf, rsize),
         REQ_SETOPTS => match inet_set_opts(port, &mut d, buf) {
-            -1 => err_small("einval"),
-            0 => ok_small(),
+            -1 => ctl_error(libc::EINVAL, rbuf, rsize),
+            0 => ctl_reply_ok(rbuf, rsize),
             1 => {
                 // Let's hope that the descriptor really is a tcp_descriptor here.
-                if let DrvDesc::Tcp(desc) = d {
+                if let Some(desc) = d.as_tcp() {
                     tcp_deliver(port, desc, 0);
                 }
-                ok_small()
+                ctl_reply_ok(rbuf, rsize)
             }
             _ => {
                 // Same as above, but active changed to once w/o header type change, so try a
                 // read instead of just deliver.
-                if let DrvDesc::Tcp(desc) = d
+                if let Some(desc) = d.as_tcp()
                     && tcp_recv(port, desc, 0) >= 0
                     && desc.inet.active != INET_PASSIVE
                 {
                     sock_select(port, &mut desc.inet, FD_READ | FD_CLOSE, true);
                 }
-                ok_small()
+                ctl_reply_ok(rbuf, rsize)
             }
         },
-        REQ_GETSTATUS => ok_bytes(&d.inet().state.to_be_bytes()).into(),
-        REQ_GETTYPE => inet_gettype(d.inet()).into(),
-        REQ_GETFD => inet_getfd(d.inet()).into(),
-        REQ_GETHOSTNAME => inet_gethostname(buf).into(),
-        REQ_GETPADDRS => inet_getaddrs(d.inet(), buf, crate::inet_drv_raw::sock_peer_addr),
-        REQ_PEER => inet_peer(d.inet()),
+        REQ_GETSTATUS => ctl_reply(INET_REP_OK, &d.inet().state.to_be_bytes(), rbuf, rsize),
+        REQ_GETTYPE => inet_gettype(d.inet(), rbuf, rsize),
+        REQ_GETFD => inet_getfd(d.inet(), rbuf, rsize),
+        REQ_GETHOSTNAME => inet_gethostname(buf, rbuf, rsize),
+        REQ_GETPADDRS => inet_getaddrs(
+            d.inet(),
+            buf,
+            crate::inet_drv_raw::sock_peer_addr,
+            rbuf,
+            rsize,
+        ),
+        REQ_PEER => inet_peer(d.inet(), rbuf, rsize),
         REQ_SETPEER => {
             let desc = d.inet();
             match inet_set_fake_address(desc.sfamily, buf) {
-                Ok(None) => desc.peer_ptr = false,
+                Ok(None) => desc.peer_ptr = ptr::null(),
                 Ok(Some((addr, len))) => {
                     desc.peer_addr = addr;
                     desc.peer_addr_len = len;
-                    desc.peer_ptr = true;
+                    desc.peer_ptr = ptr::from_ref(&desc.peer_addr);
                 }
-                Err(xerror) => return err_small(xerror),
+                Err(xerror) => return ctl_xerror(xerror, rbuf, rsize),
             }
-            ok_small()
+            ctl_reply_ok(rbuf, rsize)
         }
-        REQ_GETLADDRS => inet_getaddrs(d.inet(), buf, crate::inet_drv_raw::sock_name_addr),
-        REQ_NAME => inet_name(d.inet()),
+        REQ_GETLADDRS => inet_getaddrs(
+            d.inet(),
+            buf,
+            crate::inet_drv_raw::sock_name_addr,
+            rbuf,
+            rsize,
+        ),
+        REQ_NAME => inet_name(d.inet(), rbuf, rsize),
         REQ_SETNAME => {
             let desc = d.inet();
             match inet_set_fake_address(desc.sfamily, buf) {
-                Ok(None) => desc.name_ptr = false,
+                Ok(None) => desc.name_ptr = ptr::null(),
                 Ok(Some((addr, len))) => {
                     desc.name_addr = addr;
                     desc.name_addr_len = len;
-                    desc.name_ptr = true;
+                    desc.name_ptr = ptr::from_ref(&desc.name_addr);
                 }
-                Err(xerror) => return err_small(xerror),
+                Err(xerror) => return ctl_xerror(xerror, rbuf, rsize),
             }
-            ok_small()
+            ctl_reply_ok(rbuf, rsize)
         }
-        REQ_BIND => inet_bind(d.inet(), buf),
-        REQ_IGNOREFD => inet_ignorefd(port, d.inet(), buf),
-        REQ_GETSERVBYNAME => servbyname_req(buf).into(),
-        REQ_GETSERVBYPORT => servbyport_req(buf).into(),
-        _ => err_small("exbadport"),
+        REQ_BIND => inet_bind(d.inet(), buf, rbuf, rsize),
+        REQ_IGNOREFD => inet_ignorefd(port, d.inet(), buf, rbuf, rsize),
+        REQ_GETSERVBYNAME => servbyname_req(buf, rbuf, rsize),
+        REQ_GETSERVBYPORT => servbyport_req(buf, rbuf, rsize),
+        _ => ctl_xerror("exbadport", rbuf, rsize),
     }
 }
 
 /// `INET_REQ_PEER`: the fake peer address when set, else `sock_peer`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11272 (inet_ctl INET_REQ_PEER), OTP-29.1.1.
-fn inet_peer(desc: &InetDescriptor) -> ControlBytes {
+fn inet_peer(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isize {
     if desc.state & INET_F_ACTIVE == 0 {
-        return err_small("enotconn");
+        return ctl_error(libc::ENOTCONN, rbuf, rsize);
     }
     let mut peer = InetAddress::zeroed();
-    let (ptr, sz) = if desc.peer_ptr {
+    let (ptr, sz) = if !desc.peer_ptr.is_null() {
         (&desc.peer_addr, desc.peer_addr_len as usize)
     } else {
         let mut sz = 0;
         if crate::inet_drv_raw::sock_peer_addr(desc_fd(desc), &mut peer, &mut sz) < 0 {
-            return err_small(errno_name(last_errno()));
+            return ctl_error(last_errno(), rbuf, rsize);
         }
         (&peer, sz)
     };
-    inet_address_reply(ptr, sz)
+    inet_address_reply(ptr, sz, rbuf, rsize)
 }
 
 /// `INET_REQ_NAME`: the fake local address when set, else `sock_name`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11360 (inet_ctl INET_REQ_NAME), OTP-29.1.1.
-fn inet_name(desc: &InetDescriptor) -> ControlBytes {
+fn inet_name(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isize {
     let mut name = InetAddress::zeroed();
-    let (ptr, sz) = if desc.name_ptr {
+    let (ptr, sz) = if !desc.name_ptr.is_null() {
         (&desc.name_addr, desc.name_addr_len as usize)
     } else {
         let mut sz = 0;
         if crate::inet_drv_raw::sock_name_addr(desc_fd(desc), &mut name, &mut sz) < 0 {
-            return err_small(errno_name(last_errno()));
+            return ctl_error(last_errno(), rbuf, rsize);
         }
         (&name, sz)
     };
-    inet_address_reply(ptr, sz)
+    inet_address_reply(ptr, sz, rbuf, rsize)
 }
 
-fn inet_address_reply(addr: &InetAddress, sz: usize) -> ControlBytes {
-    let mut tbuf = [0u8; 1 + INET_ADDRESS_SIZE];
-    tbuf[0] = 1; // INET_REP_OK
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_ctl INET_REQ_PEER and INET_REQ_NAME), OTP-29.1.1.
+fn inet_address_reply(
+    addr: &InetAddress,
+    sz: usize,
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
+    let mut tbuf = [0u8; INET_ADDRESS_SIZE];
     let mut sz = sz;
-    if inet_get_address(&mut tbuf[1..], addr, &mut sz) < 0 {
-        return err_small("einval");
+    if inet_get_address(&mut tbuf, addr, &mut sz) < 0 {
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
-    ControlBytes::from_slice(&tbuf[..1 + sz])
+    ctl_reply(INET_REP_OK, &tbuf[..sz], rbuf, rsize)
 }
 
 /// `INET_REQ_SETPEER` / `INET_REQ_SETNAME`: an empty request clears the fake address
@@ -198,22 +221,22 @@ fn inet_set_fake_address(
 
 /// `INET_REQ_BIND`: bind, then the bound port (looked up with `sock_name` for port 0).
 // Port of erts/emulator/drivers/common/inet_drv.c:11409 (inet_ctl INET_REQ_BIND), OTP-29.1.1.
-fn inet_bind(desc: &mut InetDescriptor, buf: &[u8]) -> ControlBytes {
+fn inet_bind(desc: &mut InetDescriptor, buf: &[u8], rbuf: &mut *mut c_char, rsize: usize) -> isize {
     if buf.len() < 2 {
-        return err_small("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     if desc.state != INET_STATE_OPEN {
-        return err_small("exbadport");
+        return ctl_xerror("exbadport", rbuf, rsize);
     }
     let mut local = InetAddress::zeroed();
     let mut buf = buf;
     let len = match inet_set_faddress(desc.sfamily, &mut local, &mut buf) {
         Ok(len) => len,
-        Err(xerror) => return err_small(xerror),
+        Err(xerror) => return ctl_xerror(xerror, rbuf, rsize),
     };
     let s = desc_fd(desc);
     if crate::inet_drv_raw::sock_bind(s, &local, len) < 0 {
-        return err_small(errno_name(last_errno()));
+        return ctl_error(last_errno(), rbuf, rsize);
     }
     desc.state = INET_STATE_OPEN;
     let mut port = inet_address_port(&local);
@@ -225,7 +248,7 @@ fn inet_bind(desc: &mut InetDescriptor, buf: &[u8]) -> ControlBytes {
     } else if port == -1 {
         port = 0;
     }
-    ok_bytes(&(port as u16).to_be_bytes()).into()
+    ctl_reply(INET_REP_OK, &(port as u16).to_be_bytes(), rbuf, rsize)
 }
 
 /// `inet_address_port`: the port of an IPv4 / IPv6 address, -1 for any other family.
@@ -248,14 +271,20 @@ fn inet_address_port(addr: &InetAddress) -> i32 {
 /// `INET_IGNORE_*` which events were wanted meanwhile.
 // Port of erts/emulator/drivers/common/inet_drv.c:11456 (inet_ctl INET_REQ_IGNOREFD),
 // OTP-29.1.1.
-fn inet_ignorefd(port: &Port, desc: &mut InetDescriptor, buf: &[u8]) -> ControlBytes {
+fn inet_ignorefd(
+    port: Port,
+    desc: &mut InetDescriptor,
+    buf: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     // FD can only be ignored for connected TCP connections for now, possible to add UDP and
     // SCTP support if needed.
     if !is_connected(desc) {
-        return err_small("enotconn");
+        return ctl_error(libc::ENOTCONN, rbuf, rsize);
     }
     if desc.stype != libc::SOCK_STREAM {
-        return err_small("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     match buf.first() {
         Some(1) if !inet_ignored(desc) => {
@@ -286,9 +315,9 @@ fn inet_ignorefd(port: &Port, desc: &mut InetDescriptor, buf: &[u8]) -> ControlB
                 sock_select(port, desc, flags, true);
             }
         }
-        _ => return err_small("einval"),
+        _ => return ctl_error(libc::EINVAL, rbuf, rsize),
     }
-    ok_small()
+    ctl_reply_ok(rbuf, rsize)
 }
 
 /// `BUFSIZ`: the reply buffer of `inet_ctl_ifget`.
@@ -310,27 +339,40 @@ fn ifreq_head(buf: &[u8]) -> Option<(crate::inet_drv_raw::IfReq, &[u8])> {
 /// `INET_REQ_IFGET`: the requested options of one interface, each read with an ioctl on
 /// the port's socket; one that fails is left out.
 // Port of erts/emulator/drivers/common/inet_drv.c:5821 (inet_ctl_ifget), OTP-29.1.1.
-fn inet_ctl_ifget(desc: &InetDescriptor, buf: &[u8]) -> ControlBytes {
-    match ifget(desc, buf) {
-        Some(sbuf) => ok_bytes(&sbuf).into(),
-        None => err_small("einval"),
+fn inet_ctl_ifget(
+    desc: &InetDescriptor,
+    buf: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
+    let mut sbuf = [0; IFGET_BUFSIZ];
+    match ifget(desc, buf, &mut sbuf) {
+        Some(len) => ctl_reply(INET_REP_OK, &sbuf[..len], rbuf, rsize),
+        None => ctl_error(libc::EINVAL, rbuf, rsize),
     }
 }
 
-fn ifget(desc: &InetDescriptor, buf: &[u8]) -> Option<Vec<u8>> {
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_ctl_ifget), OTP-29.1.1.
+fn ifget(desc: &InetDescriptor, buf: &[u8], sbuf: &mut [u8]) -> Option<usize> {
     let s = desc_fd(desc);
     let (mut ifreq, opts) = ifreq_head(buf)?;
-    let mut sbuf = Vec::new();
-    let buf_check = |sbuf: &Vec<u8>, n: usize| (IFGET_BUFSIZ - sbuf.len() >= n).then_some(());
+    let mut used = 0;
+    let end = sbuf.len();
     for &opt in opts {
         match opt {
-            INET_IFOPT_ADDR => {
-                if ifreq.ioctl(s, libc::SIOCGIFADDR) < 0 {
+            INET_IFOPT_ADDR | INET_IFOPT_BROADADDR | INET_IFOPT_DSTADDR | INET_IFOPT_NETMASK => {
+                let request = match opt {
+                    INET_IFOPT_ADDR => libc::SIOCGIFADDR,
+                    INET_IFOPT_BROADADDR => libc::SIOCGIFBRDADDR,
+                    INET_IFOPT_DSTADDR => libc::SIOCGIFDSTADDR,
+                    _ => libc::SIOCGIFNETMASK,
+                };
+                if ifreq.ioctl(s, request) < 0 {
                     continue;
                 }
-                buf_check(&sbuf, 1)?;
-                sbuf.push(INET_IFOPT_ADDR);
-                sockaddr_to_buf(ifreq.ifru(), &mut sbuf, IFGET_BUFSIZ)?;
+                *sbuf.get_mut(used)? = opt;
+                used += 1;
+                used += sockaddr_to_buf(ifreq.ifru(), sbuf.as_mut_ptr().cast(), used, end)?;
             }
             INET_IFOPT_HWADDR => {
                 #[cfg(target_os = "linux")]
@@ -338,12 +380,13 @@ fn ifget(desc: &InetDescriptor, buf: &[u8]) -> Option<Vec<u8>> {
                     if ifreq.ioctl(s, libc::SIOCGIFHWADDR) < 0 {
                         continue;
                     }
-                    buf_check(&sbuf, 1 + 2 + IFHWADDRLEN)?;
-                    sbuf.push(INET_IFOPT_HWADDR);
-                    sbuf.extend_from_slice(&(IFHWADDRLEN as u16).to_be_bytes());
+                    let row = sbuf.get_mut(used..used + 3 + IFHWADDRLEN)?;
+                    row[0] = INET_IFOPT_HWADDR;
+                    row[1..3].copy_from_slice(&(IFHWADDRLEN as u16).to_be_bytes());
                     // raw memcpy of ifr_hwaddr.sa_data
                     let data = std::mem::offset_of!(libc::sockaddr, sa_data);
-                    sbuf.extend_from_slice(&ifreq.ifru()[data..data + IFHWADDRLEN]);
+                    row[3..].copy_from_slice(&ifreq.ifru()[data..data + IFHWADDRLEN]);
+                    used += row.len();
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -358,45 +401,20 @@ fn ifget(desc: &InetDescriptor, buf: &[u8]) -> Option<Vec<u8>> {
                         continue;
                     };
                     // put_int16(sdl_alen) and sdl_data + sdl_nlen: sockaddr_to_buf's AF_LINK.
-                    buf_check(&sbuf, 1 + sockaddr_bufsz_need(sdlp))?;
-                    sbuf.push(INET_IFOPT_HWADDR);
-                    sockaddr_to_buf(sdlp, &mut sbuf, IFGET_BUFSIZ)?;
+                    *sbuf.get_mut(used)? = INET_IFOPT_HWADDR;
+                    used += 1;
+                    used += sockaddr_to_buf(sdlp, sbuf.as_mut_ptr().cast(), used, end)?;
                 }
-            }
-            INET_IFOPT_BROADADDR => {
-                if ifreq.ioctl(s, libc::SIOCGIFBRDADDR) < 0 {
-                    continue;
-                }
-                buf_check(&sbuf, 1)?;
-                sbuf.push(INET_IFOPT_BROADADDR);
-                sockaddr_to_buf(ifreq.ifru(), &mut sbuf, IFGET_BUFSIZ)?;
-            }
-            INET_IFOPT_DSTADDR => {
-                if ifreq.ioctl(s, libc::SIOCGIFDSTADDR) < 0 {
-                    continue;
-                }
-                buf_check(&sbuf, 1)?;
-                sbuf.push(INET_IFOPT_DSTADDR);
-                sockaddr_to_buf(ifreq.ifru(), &mut sbuf, IFGET_BUFSIZ)?;
-            }
-            INET_IFOPT_NETMASK => {
-                if ifreq.ioctl(s, libc::SIOCGIFNETMASK) < 0 {
-                    continue;
-                }
-                buf_check(&sbuf, 1)?;
-                sbuf.push(INET_IFOPT_NETMASK);
-                // ifr_netmask, or ifr_addr where there is no such member: both at the start
-                // of the union.
-                sockaddr_to_buf(ifreq.ifru(), &mut sbuf, IFGET_BUFSIZ)?;
             }
             INET_IFOPT_MTU => {
                 if ifreq.ioctl(s, libc::SIOCGIFMTU) < 0 {
                     continue;
                 }
-                buf_check(&sbuf, 5)?;
-                sbuf.push(INET_IFOPT_MTU);
+                let row = sbuf.get_mut(used..used + 5)?;
+                row[0] = INET_IFOPT_MTU;
                 let n = i32::from_ne_bytes(ifreq.ifru()[..4].try_into().unwrap());
-                sbuf.extend_from_slice(&n.to_be_bytes());
+                row[1..].copy_from_slice(&n.to_be_bytes());
+                used += row.len();
             }
             INET_IFOPT_FLAGS => {
                 let flags = if ifreq.ioctl(s, libc::SIOCGIFFLAGS) < 0 {
@@ -404,14 +422,15 @@ fn ifget(desc: &InetDescriptor, buf: &[u8]) -> Option<Vec<u8>> {
                 } else {
                     ifr_flags(&ifreq)
                 };
-                buf_check(&sbuf, 5)?;
-                sbuf.push(INET_IFOPT_FLAGS);
-                sbuf.extend_from_slice(&ifget_flags(flags as u32).to_be_bytes());
+                let row = sbuf.get_mut(used..used + 5)?;
+                row[0] = INET_IFOPT_FLAGS;
+                row[1..].copy_from_slice(&ifget_flags(flags as u32).to_be_bytes());
+                used += row.len();
             }
             _ => return None,
         }
     }
-    Some(sbuf)
+    Some(used)
 }
 
 /// `ifreq.ifr_flags` (a `short`), widened as C's `int flags = ifreq.ifr_flags`.
@@ -423,66 +442,99 @@ fn ifr_flags(ifreq: &crate::inet_drv_raw::IfReq) -> i32 {
 /// link address as `[len16, addr]`, any other family as nothing; `None` when it does not
 /// fit before `end` (the size of the buffer `sbuf` fills).
 // Port of erts/emulator/drivers/common/inet_drv.c:5373 (sockaddr_to_buf), OTP-29.1.1.
-fn sockaddr_to_buf(addr: &[u8], sbuf: &mut Vec<u8>, end: usize) -> Option<()> {
+fn sockaddr_to_buf(addr: &[u8], dst: *mut c_char, used: usize, end: usize) -> Option<usize> {
     use std::mem::offset_of;
-    // The union may be shorter than the member read (sockaddr_in6 on Darwin): C reads past
-    // it; the bytes missing here are zero.
-    let at = |off: usize, n: usize| -> Vec<u8> {
-        (off..off + n)
-            .map(|i| addr.get(i).copied().unwrap_or(0))
-            .collect()
-    };
-    let room = |sbuf: &Vec<u8>, n: usize| (end - sbuf.len() >= n).then_some(());
-    let family = sa_family(addr);
-    if family == libc::AF_INET || family == 0 {
-        room(sbuf, 1 + 4)?;
-        sbuf.push(AF_INET_CODE);
-        sbuf.extend_from_slice(&at(offset_of!(libc::sockaddr_in, sin_addr), 4));
-    } else if family == libc::AF_INET6 {
-        room(sbuf, 1 + 16)?;
-        sbuf.push(AF_INET6_CODE);
-        sbuf.extend_from_slice(&at(offset_of!(libc::sockaddr_in6, sin6_addr), 16));
-    } else {
+    let (af, off, len) = match sa_family(addr) {
+        libc::AF_INET | 0 => (
+            Some(AF_INET_CODE),
+            offset_of!(libc::sockaddr_in, sin_addr),
+            4,
+        ),
+        libc::AF_INET6 => (
+            Some(AF_INET6_CODE),
+            offset_of!(libc::sockaddr_in6, sin6_addr),
+            16,
+        ),
         #[cfg(target_os = "linux")]
-        if family == libc::AF_PACKET {
-            let halen = usize::from(at(offset_of!(libc::sockaddr_ll, sll_halen), 1)[0]);
-            room(sbuf, 2 + halen)?;
-            sbuf.extend_from_slice(&(halen as u16).to_be_bytes());
-            sbuf.extend_from_slice(&at(offset_of!(libc::sockaddr_ll, sll_addr), halen));
+        libc::AF_PACKET => {
+            let halen = usize::from(addr[offset_of!(libc::sockaddr_ll, sll_halen)]);
+            (None, offset_of!(libc::sockaddr_ll, sll_addr), halen)
         }
         #[cfg(target_os = "macos")]
-        if family == libc::AF_LINK {
-            let nlen = usize::from(at(offset_of!(libc::sockaddr_dl, sdl_nlen), 1)[0]);
-            let alen = usize::from(at(offset_of!(libc::sockaddr_dl, sdl_alen), 1)[0]);
-            room(sbuf, 2 + alen)?;
-            sbuf.extend_from_slice(&(alen as u16).to_be_bytes());
-            sbuf.extend_from_slice(&at(offset_of!(libc::sockaddr_dl, sdl_data) + nlen, alen));
+        libc::AF_LINK => {
+            let nlen = usize::from(addr[offset_of!(libc::sockaddr_dl, sdl_nlen)]);
+            let alen = usize::from(addr[offset_of!(libc::sockaddr_dl, sdl_alen)]);
+            (None, offset_of!(libc::sockaddr_dl, sdl_data) + nlen, alen)
         }
+        _ => return Some(0),
+    };
+    let prefix = if af.is_some() { 1 } else { 2 };
+    if used + prefix + len > end {
+        return None;
     }
-    Some(())
+    match af {
+        Some(af) => write_control(dst, used, &[af]),
+        None => write_control(dst, used, &(len as u16).to_be_bytes()),
+    }
+    // Darwin's ifreq union may end partway through a sockaddr_in6.
+    let data = &addr[off.min(addr.len())..(off + len).min(addr.len())];
+    write_control(dst, used + prefix, data);
+    write_control(
+        dst,
+        used + prefix + data.len(),
+        &[0; 255][..len - data.len()],
+    );
+    Some(prefix + len)
 }
 
 /// `sockaddr_bufsz_need`: the bytes `sockaddr_to_buf` writes for `addr`.
 // Port of erts/emulator/drivers/common/inet_drv.c:5416 (sockaddr_bufsz_need), OTP-29.1.1.
 fn sockaddr_bufsz_need(addr: &[u8]) -> usize {
-    let mut probe = Vec::new();
-    // Nothing bounds it: the size is what it writes.
-    sockaddr_to_buf(addr, &mut probe, usize::MAX);
-    probe.len()
+    use std::mem::offset_of;
+    match sa_family(addr) {
+        libc::AF_INET | 0 => 5,
+        libc::AF_INET6 => 17,
+        #[cfg(target_os = "linux")]
+        libc::AF_PACKET => 2 + usize::from(addr[offset_of!(libc::sockaddr_ll, sll_halen)]),
+        #[cfg(target_os = "macos")]
+        libc::AF_LINK => 2 + usize::from(addr[offset_of!(libc::sockaddr_dl, sdl_alen)]),
+        _ => 0,
+    }
 }
 
 /// `SOCKADDR_TO_BUF(opt, sa)` of `inet_ctl_getifaddrs`: `opt` and the address, the buffer
 /// grown until it fits; the option is taken back when the family writes nothing.
-fn getifaddrs_sockaddr_to_buf(buf: &mut Vec<u8>, opt: u8, sa: Option<&[u8]>) {
-    let Some(sa) = sa else {
-        return;
-    };
-    buf.push(opt);
-    let at = buf.len();
-    // GETIFADDRS_BUFSZ steps of REALLOC until it fits: never out of room.
-    sockaddr_to_buf(sa, buf, usize::MAX);
-    if buf.len() == at {
-        buf.pop();
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_ctl_getifaddrs SOCKADDR_TO_BUF), OTP-29.1.1.
+fn getifaddrs_sockaddr_to_buf(
+    buf: &mut *mut c_char,
+    size: &mut usize,
+    used: usize,
+    opt: u8,
+    sa: &[u8],
+) -> usize {
+    write_control(*buf, used, &[opt]);
+    loop {
+        if let Some(len) = sockaddr_to_buf(sa, *buf, used + 1, *size) {
+            return if len == 0 { used } else { used + 1 + len };
+        }
+        *size += GETIFADDRS_BUFSZ;
+        *buf = crate::drv::binary::realloc(buf.cast(), *size).cast();
+        if buf.is_null() {
+            erts_alloc_enomem(ErtsAlcType::DRV, *size);
+        }
+    }
+}
+
+const GETIFADDRS_BUFSZ: usize = 512;
+
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_ctl_getifaddrs BUF_ENSURE), OTP-29.1.1.
+fn getifaddrs_buf_ensure(buf: &mut *mut c_char, size: &mut usize, need: usize) {
+    if need > *size {
+        *size = need + GETIFADDRS_BUFSZ;
+        *buf = crate::drv::binary::realloc(buf.cast(), *size).cast();
+        if buf.is_null() {
+            erts_alloc_enomem(ErtsAlcType::DRV, *size);
+        }
     }
 }
 
@@ -490,34 +542,78 @@ fn getifaddrs_sockaddr_to_buf(buf: &mut Vec<u8>, opt: u8, sa: Option<&[u8]>) {
 /// IPv4/IPv6 addresses or its link address, then `\0`.
 // Port of erts/emulator/drivers/common/inet_drv.c:6611 (inet_ctl_getifaddrs,
 // HAVE_GETIFADDRS), OTP-29.1.1.
-fn inet_ctl_getifaddrs(desc: &InetDescriptor) -> Vec<u8> {
+fn inet_ctl_getifaddrs(desc: &InetDescriptor, rbuf: &mut *mut c_char, rsize: usize) -> isize {
     let ifa = match call_getifaddrs(desc) {
         Ok(ifa) => ifa,
-        Err(save_errno) => return err_bytes(errno_name(save_errno)),
+        Err(save_errno) => return ctl_error(save_errno, rbuf, rsize),
     };
-    let mut buf = vec![INET_REP_OK];
+    let mut size = GETIFADDRS_BUFSZ;
+    let mut buf = crate::drv::binary::alloc(size).cast::<c_char>();
+    if buf.is_null() {
+        erts_alloc_enomem(ErtsAlcType::DRV, size);
+    }
+    write_control(buf, 0, &[INET_REP_OK]);
+    let mut used = 1;
     for ifa_p in ifa.iter() {
-        utf8_encode(ifa_p.name, &mut buf);
-        buf.push(0);
-        buf.push(INET_IFOPT_FLAGS);
-        buf.extend_from_slice(&ifget_flags(ifa_p.flags).to_be_bytes());
+        let len = ifa_p.name.len() + ifa_p.name.iter().filter(|c| **c >= 0x80).count();
+        getifaddrs_buf_ensure(&mut buf, &mut size, used + len + 7);
+        utf8_encode(ifa_p.name, buf, used);
+        used += len;
+        write_control(buf, used, &[0, INET_IFOPT_FLAGS]);
+        write_control(buf, used + 2, &ifget_flags(ifa_p.flags).to_be_bytes());
+        used += 6;
         if let Some(addr) = ifa_p.addr {
             let family = sa_family(addr);
             if family == libc::AF_INET || family == libc::AF_INET6 {
-                getifaddrs_sockaddr_to_buf(&mut buf, INET_IFOPT_ADDR, ifa_p.addr);
-                getifaddrs_sockaddr_to_buf(&mut buf, INET_IFOPT_NETMASK, ifa_p.netmask);
-                if ifa_p.dstaddr.is_some() && ifa_p.flags & libc::IFF_POINTOPOINT as u32 != 0 {
-                    getifaddrs_sockaddr_to_buf(&mut buf, INET_IFOPT_DSTADDR, ifa_p.dstaddr);
-                } else if ifa_p.dstaddr.is_some() && ifa_p.flags & libc::IFF_BROADCAST as u32 != 0 {
-                    getifaddrs_sockaddr_to_buf(&mut buf, INET_IFOPT_BROADADDR, ifa_p.dstaddr);
+                used = getifaddrs_sockaddr_to_buf(&mut buf, &mut size, used, INET_IFOPT_ADDR, addr);
+                if let Some(netmask) = ifa_p.netmask {
+                    getifaddrs_buf_ensure(&mut buf, &mut size, used + 1);
+                    used = getifaddrs_sockaddr_to_buf(
+                        &mut buf,
+                        &mut size,
+                        used,
+                        INET_IFOPT_NETMASK,
+                        netmask,
+                    );
                 }
-            } else if family == AF_LINK_LAYER && sockaddr_bufsz_need(addr) > 3 {
-                getifaddrs_sockaddr_to_buf(&mut buf, INET_IFOPT_HWADDR, ifa_p.addr);
+                if let Some(dstaddr) = ifa_p.dstaddr {
+                    let opt = if ifa_p.flags & libc::IFF_POINTOPOINT as u32 != 0 {
+                        Some(INET_IFOPT_DSTADDR)
+                    } else if ifa_p.flags & libc::IFF_BROADCAST as u32 != 0 {
+                        Some(INET_IFOPT_BROADADDR)
+                    } else {
+                        None
+                    };
+                    if let Some(opt) = opt {
+                        getifaddrs_buf_ensure(&mut buf, &mut size, used + 1);
+                        used = getifaddrs_sockaddr_to_buf(&mut buf, &mut size, used, opt, dstaddr);
+                    }
+                }
+            } else if family == AF_LINK_LAYER {
+                let need = sockaddr_bufsz_need(addr);
+                if need > 3 {
+                    getifaddrs_buf_ensure(&mut buf, &mut size, used + 1 + need);
+                    used = getifaddrs_sockaddr_to_buf(
+                        &mut buf,
+                        &mut size,
+                        used,
+                        INET_IFOPT_HWADDR,
+                        addr,
+                    );
+                }
             }
         }
-        buf.push(0);
+        getifaddrs_buf_ensure(&mut buf, &mut size, used + 1);
+        write_control(buf, used, &[0]);
+        used += 1;
     }
-    buf
+    buf = crate::drv::binary::realloc(buf.cast(), used).cast();
+    if buf.is_null() {
+        erts_alloc_enomem(ErtsAlcType::DRV, used);
+    }
+    drop(ifa);
+    *rbuf = buf;
+    used as isize
 }
 
 /// `AF_LINK` (BSD) / `AF_PACKET` (Linux): the link-layer rows of getifaddrs.
@@ -528,13 +624,14 @@ const AF_LINK_LAYER: i32 = libc::AF_PACKET;
 
 /// `utf8_encode(c, -1, p)`: the Latin-1 interface name as UTF-8.
 // Port of erts/emulator/drivers/common/inet_drv.c:6178 (utf8_encode), OTP-29.1.1.
-fn utf8_encode(c: &[u8], p: &mut Vec<u8>) {
+fn utf8_encode(c: &[u8], p: *mut c_char, mut used: usize) {
     for &c in c {
         if c & 0x7f != c {
-            p.push(0xC0 | (0x03 & (c >> 6)));
-            p.push(0x80 | (0x3F & c));
+            write_control(p, used, &[0xC0 | (0x03 & (c >> 6)), 0x80 | (0x3F & c)]);
+            used += 2;
         } else {
-            p.push(c);
+            write_control(p, used, &[c]);
+            used += 1;
         }
     }
 }
@@ -544,11 +641,11 @@ fn utf8_encode(c: &[u8], p: &mut Vec<u8>) {
 // Port of erts/emulator/drivers/common/inet_drv.c:5742 (call_getifaddrs), OTP-29.1.1.
 fn call_getifaddrs(desc: &InetDescriptor) -> Result<crate::inet_drv_raw::IfAddrs, i32> {
     #[cfg(target_os = "linux")]
-    if let Some(netns) = desc.netns.as_deref() {
+    if let Some(netns) = crate::drv::mem::cstr(desc.netns) {
         use crate::inet_drv_raw::{close_eintr, open_rdonly, setns};
         // Temporarily change network namespace for this thread over the getifaddrs() call.
         let current_ns = open_rdonly(b"/proc/self/ns/net")?;
-        let new_ns = match open_rdonly(netns) {
+        let new_ns = match open_rdonly(netns.to_bytes()) {
             Ok(fd) => fd,
             Err(save_errno) => {
                 close_eintr(current_ns);
@@ -606,10 +703,15 @@ fn buf_to_sockaddr<'a>(ptr: &'a [u8], addr: &mut [u8]) -> Option<&'a [u8]> {
 /// `INET_REQ_IFSET`: set the given options of one interface with ioctls on the port's
 /// socket; their results are ignored, a malformed option is einval.
 // Port of erts/emulator/drivers/common/inet_drv.c:6017 (inet_ctl_ifset), OTP-29.1.1.
-fn inet_ctl_ifset(desc: &InetDescriptor, buf: &[u8]) -> ControlBytes {
+fn inet_ctl_ifset(
+    desc: &InetDescriptor,
+    buf: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     match ifset(desc_fd(desc), buf) {
-        Some(()) => ok_small(),
-        None => err_small("einval"),
+        Some(()) => ctl_reply_ok(rbuf, rsize),
+        None => ctl_error(libc::EINVAL, rbuf, rsize),
     }
 }
 
@@ -701,39 +803,44 @@ fn ifset(s: RawFd, buf: &[u8]) -> Option<()> {
 /// `INET_REQ_SUBSCRIBE`: for `INET_SUBS_EMPTY_OUT_Q` the queue size, and the caller saved as
 /// a subscriber while the queue is not empty.
 // Port of erts/emulator/drivers/common/inet_drv.c:10678 (inet_subscribe), OTP-29.1.1.
-fn inet_subscribe(port: &Port, desc: &mut InetDescriptor, caller: Pid, buf: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+fn inet_subscribe(
+    port: Port,
+    desc: &mut InetDescriptor,
+    caller: Pid,
+    buf: &[u8],
+    dst: *mut c_char,
+) -> isize {
+    let mut used = 1;
+    write_control(dst, 0, &[INET_REP_OK]);
     for &code in buf {
+        write_control(dst, used, &[code]);
         if code != 1 {
-            return err_bytes("einval");
+            return -1;
         }
-        out.push(1);
         let val = port.sizeq();
-        if val > 0 {
-            save_subscriber(
-                desc.empty_out_q_subs.get_or_insert_with(Default::default),
-                caller,
-            );
+        if val > 0 && !save_subscriber(&mut desc.empty_out_q_subs, caller) {
+            return 0;
         }
-        put_u32(&mut out, val as u32);
+        write_control(dst, used + 1, &(val as u32).to_be_bytes());
+        used += 5;
     }
-    ok_bytes(&out)
+    used as isize
 }
 
 /// `INET_REQ_GETHOSTNAME`.
 // Port of erts/emulator/drivers/common/inet_drv.c:11219 (inet_ctl INET_REQ_GETHOSTNAME),
 // OTP-29.1.1.
-fn inet_gethostname(buf: &[u8]) -> Vec<u8> {
+fn inet_gethostname(buf: &[u8], rbuf: &mut *mut c_char, rsize: usize) -> isize {
     if !buf.is_empty() {
-        return err_bytes("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     // gethostname requires len to be max(hostname) + 1.
     let mut tbuf = [0u8; INET_MAXHOSTNAMELEN + 1];
     if crate::inet_drv_raw::sock_hostname(&mut tbuf) != 0 {
-        return err_bytes(errno_name(last_errno()));
+        return ctl_error(last_errno(), rbuf, rsize);
     }
     let n = tbuf.iter().position(|b| *b == 0).unwrap_or(tbuf.len());
-    ok_bytes(&tbuf[..n])
+    ctl_reply(INET_REP_OK, &tbuf[..n], rbuf, rsize)
 }
 
 /// `INET_MAXHOSTNAMELEN`.
@@ -748,7 +855,7 @@ const INET_IFNAMSIZ: usize = 16;
 
 /// `desc->s` as the C code passes it to the socket calls: `INVALID_SOCKET` when closed.
 fn desc_fd(desc: &InetDescriptor) -> RawFd {
-    desc.s.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    desc.s.as_raw_fd()
 }
 
 // BSDs spell the IPv6 membership options JOIN/LEAVE_GROUP, Linux ADD/DROP_MEMBERSHIP;
@@ -780,9 +887,9 @@ enum SetoptArg<'a> {
 /// Set socket options: returns -1 on error, 0 if ok, 1 if ok and the queued data has to be
 /// delivered (`tcp_deliver`), 2 if ok and a read has to be tried (`tcp_recv`).
 // Port of erts/emulator/drivers/common/inet_drv.c:6871 (inet_set_opts), OTP-29.1.1.
-pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) -> i32 {
-    let old_htype = d.inet_ref().htype;
-    let old_active = d.inet_ref().active;
+pub(crate) fn inet_set_opts(port: Port, d: &mut InetDescPtr<'_>, mut ptr: &[u8]) -> i32 {
+    let old_htype = d.inet().htype;
+    let old_active = d.inet().active;
     while ptr.len() >= 5 {
         let opt = ptr[0];
         let mut ival = get_int32(&ptr[1..]);
@@ -839,7 +946,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
                 if desc.stype == libc::SOCK_STREAM
                     && desc.active != INET_PASSIVE
                     && desc.state == INET_STATE_CLOSED
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     if tdesc.tcp_add_flags & TCP_ADDF_DELAYED_ECONNRESET != 0 {
                         tdesc.tcp_add_flags &= !TCP_ADDF_DELAYED_ECONNRESET;
@@ -869,7 +976,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
             }
             OPT_HIGH => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     let ival = ival.max(0);
                     if tdesc.low > ival {
@@ -881,7 +988,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
             }
             OPT_LOW => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     let ival = ival.max(0);
                     if tdesc.high < ival {
@@ -906,7 +1013,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
             }
             OPT_SEND_TIMEOUT => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     tdesc.send_timeout = ival;
                 }
@@ -914,7 +1021,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
             }
             OPT_SEND_TIMEOUT_CLOSE => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     tdesc.send_timeout_close = ival;
                 }
@@ -922,7 +1029,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
             }
             OPT_DELAY_SEND => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     if ival != 0 {
                         tdesc.tcp_add_flags |= TCP_ADDF_DELAY_SEND;
@@ -934,7 +1041,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
             }
             OPT_READ_PACKETS => {
                 if desc.stype == libc::SOCK_DGRAM
-                    && let DrvDesc::Udp(udesc) = d
+                    && let Some(udesc) = d.as_udp()
                 {
                     if ival <= 0 {
                         return -1;
@@ -949,14 +1056,23 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
                 if ival < 0 || ptr.len() < ival as usize {
                     return -1;
                 }
-                desc.netns = Some(Box::new(ptr[..ival as usize].to_vec()));
-                ptr = &ptr[ival as usize..];
+                if !desc.netns.is_null() {
+                    crate::drv::binary::free(desc.netns.cast());
+                }
+                let len = ival as usize;
+                desc.netns = crate::drv::binary::alloc(len + 1).cast();
+                if desc.netns.is_null() {
+                    erts_alloc_enomem(ErtsAlcType::DRV, len + 1);
+                }
+                let path =
+                    crate::drv::mem::slice_mut::<MaybeUninit<u8>>(desc.netns.cast(), len + 1);
+                path[..len].write_copy_of_slice(&ptr[..len]);
+                path[len].write(0);
+                ptr = &ptr[len..];
                 continue;
             }
             OPT_SHOW_ECONNRESET => {
-                if desc.sprotocol == libc::IPPROTO_TCP
-                    && let DrvDesc::Tcp(tdesc) = d
-                {
+                if let Some(tdesc) = d.as_tcp() {
                     if ival != 0 {
                         tdesc.tcp_add_flags |= TCP_ADDF_SHOW_ECONNRESET;
                     } else {
@@ -966,9 +1082,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
                 continue;
             }
             OPT_READ_AHEAD => {
-                if desc.sprotocol == libc::IPPROTO_TCP
-                    && let DrvDesc::Tcp(tdesc) = d
-                {
+                if let Some(tdesc) = d.as_tcp() {
                     if ival == 0 {
                         tdesc.tcp_add_flags |= TCP_ADDF_NO_READ_AHEAD;
                     } else {
@@ -1021,9 +1135,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
                 };
                 ptr = &ptr[4..];
                 arg = SetoptArg::Linger(li_val);
-                if desc.sprotocol == libc::IPPROTO_TCP
-                    && let DrvDesc::Tcp(tdesc) = d
-                {
+                if let Some(tdesc) = d.as_tcp() {
                     if li_val.l_onoff != 0 && li_val.l_linger == 0 {
                         tdesc.tcp_add_flags |= TCP_ADDF_LINGER_ZERO;
                     } else {
@@ -1220,7 +1332,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
                 let mut ifname = [0u8; INET_IFNAMSIZ];
                 ifname[..ival as usize].copy_from_slice(&ptr[..ival as usize]);
                 ptr = &ptr[ival as usize..];
-                let fd = desc.s.as_ref().map(AsRawFd::as_raw_fd);
+                let fd = (desc.s.as_raw_fd() != -1).then(|| desc.s.as_raw_fd());
                 // We do want to know if this fails.
                 if !inet_setopt(
                     fd,
@@ -1243,7 +1355,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
             _ => return -1,
         }
         let desc = d.inet();
-        let fd = desc.s.as_ref().map(AsRawFd::as_raw_fd);
+        let fd = (desc.s.as_raw_fd() != -1).then(|| desc.s.as_raw_fd());
         let ok = match &arg {
             SetoptArg::Int(val) => inet_setopt_int(fd, proto, ty, *val, propagate),
             SetoptArg::Linger(li_val) => inet_setopt(
@@ -1302,7 +1414,7 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
         if desc.active != old_active {
             // Need to cancel the read_packet timer if we go from active to passive.
             if desc.active == INET_PASSIVE && desc.stype == libc::SOCK_DGRAM {
-                crate::port::io::driver_cancel_timer(port);
+                crate::port::io::driver_cancel_timer(&port);
             }
             let on = desc.active > 0;
             sock_select(port, desc, FD_READ | FD_CLOSE, on);
@@ -1316,8 +1428,8 @@ pub(crate) fn inet_set_opts(port: &Port, d: &mut DrvDesc<'_>, mut ptr: &[u8]) ->
             if desc.htype != old_htype {
                 // Header type change in active mode: invalidate the calculated packet
                 // remaining length.
-                if let DrvDesc::Tcp(tdesc) = d {
-                    tdesc.inp.i_remain = 0;
+                if let Some(tdesc) = d.as_tcp() {
+                    tdesc.i_remain = 0;
                 }
                 return 1;
             }
@@ -1337,32 +1449,105 @@ fn cmsgflag(flags: i32, flag: i32, ival: i32) -> i32 {
 }
 
 /// The reply buffer of `inet_fill_opts`: `PLACE_FOR` fails once it would pass
-/// `INET_MAX_OPT_BUFFER`.
-fn place_for(dest: &[u8], size: usize) -> Option<()> {
-    (dest.len() + size <= MAX_OPT_BUFFER).then_some(())
+/// The destination pointer, allocated capacity and used length of `inet_fill_opts`.
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_fill_opts), OTP-29.1.1.
+struct OptReply<'a> {
+    dest: &'a mut *mut c_char,
+    destlen: usize,
+    dest_allocated: usize,
+    dest_used: usize,
 }
 
-fn put_opt_int32(dest: &mut Vec<u8>, opt: u8, ival: i32) {
+impl OptReply<'_> {
+    // Port of erts/emulator/drivers/common/inet_drv.c (inet_fill_opts PLACE_FOR), OTP-29.1.1.
+    fn place_for(&mut self, size: usize) -> Option<()> {
+        let need = self.dest_used + size;
+        if need > MAX_OPT_BUFFER {
+            return None;
+        }
+        if need > self.dest_allocated {
+            let newsize = need + 10;
+            let new_buffer = if self.dest_allocated == self.destlen {
+                let new_buffer = crate::drv::binary::alloc(newsize).cast::<c_char>();
+                if new_buffer.is_null() {
+                    erts_alloc_enomem(ErtsAlcType::DRV, newsize);
+                }
+                let used = crate::drv::mem::slice(self.dest.cast::<u8>(), self.dest_used);
+                write_control(new_buffer, 0, used);
+                new_buffer
+            } else {
+                crate::drv::binary::realloc(self.dest.cast(), newsize).cast()
+            };
+            if new_buffer.is_null() {
+                erts_alloc_enomem(ErtsAlcType::DRV, newsize);
+            }
+            *self.dest = new_buffer;
+            self.dest_allocated = newsize;
+        }
+        Some(())
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        write_control(*self.dest, self.dest_used, bytes);
+        self.dest_used += bytes.len();
+    }
+}
+
+fn put_opt_int32(dest: &mut OptReply<'_>, opt: u8, ival: i32) {
     dest.push(opt);
-    put_i32(dest, ival);
+    dest.extend_from_slice(&ival.to_be_bytes());
 }
 
-/// `{ok, [Opt, Value]..}` of the requested options; a socket option `getsockopt` fails on is
-/// left out (`TRUNCATE_TO(0)`), except `multicast_if` whose `ptr` is past the reserved places. `None` is the C `RETURN_ERROR()`.
+/// Fill the reply with the requested options. Restore the caller's buffer on error.
 // Port of erts/emulator/drivers/common/inet_drv.c:9071 (inet_fill_opts), OTP-29.1.1.
-pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option<Vec<u8>> {
-    let desc = d.inet_ref();
-    let s = desc_fd(desc);
-    let mut dest = Vec::with_capacity(1 + 5 * buf.len());
-    place_for(&dest, 1)?;
-    dest.push(1); // INET_REP_OK
+fn inet_fill_opts(
+    port: Port,
+    d: &mut InetDescPtr<'_>,
+    buf: &[u8],
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
+    let orig_dest = *rbuf;
+    let dest = OptReply {
+        dest: rbuf,
+        destlen: rsize,
+        dest_allocated: rsize,
+        dest_used: 0,
+    };
+    match fill_opts(port, d, buf, dest) {
+        Some(len) => len as isize,
+        None => {
+            if *rbuf != orig_dest {
+                crate::drv::binary::free(rbuf.cast());
+                *rbuf = orig_dest;
+            }
+            -1
+        }
+    }
+}
+
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_fill_opts option loop), OTP-29.1.1.
+fn fill_opts(
+    port: Port,
+    d: &mut InetDescPtr<'_>,
+    buf: &[u8],
+    mut dest: OptReply<'_>,
+) -> Option<usize> {
+    let s = desc_fd(d.inet());
+    dest.place_for(1)?;
+    dest.push(INET_REP_OK);
     let mut i = 0;
     while i < buf.len() {
+        let desc = d.inet();
         let opt = buf[i];
         i += 1;
         let mut proto = libc::SOL_SOCKET;
         let ty: i32;
-        place_for(&dest, 5)?;
+        dest.place_for(5)?;
         match opt {
             OPT_BUFFER => {
                 put_opt_int32(&mut dest, opt, desc.bufsz);
@@ -1383,7 +1568,7 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
             OPT_ACTIVE => {
                 put_opt_int32(&mut dest, opt, desc.active);
                 if desc.active == INET_MULTI {
-                    place_for(&dest, 2)?;
+                    dest.place_for(2)?;
                     dest.extend_from_slice(&desc.active_count.to_be_bytes());
                 }
                 continue;
@@ -1402,7 +1587,7 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
             }
             OPT_HIGH => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     put_opt_int32(&mut dest, opt, tdesc.high);
                 }
@@ -1410,7 +1595,7 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
             }
             OPT_LOW => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     put_opt_int32(&mut dest, opt, tdesc.low);
                 }
@@ -1430,7 +1615,7 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
             }
             OPT_SEND_TIMEOUT => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     put_opt_int32(&mut dest, opt, tdesc.send_timeout);
                 }
@@ -1438,7 +1623,7 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
             }
             OPT_SEND_TIMEOUT_CLOSE => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     put_opt_int32(&mut dest, opt, tdesc.send_timeout_close);
                 }
@@ -1446,7 +1631,7 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
             }
             OPT_DELAY_SEND => {
                 if desc.stype == libc::SOCK_STREAM
-                    && let DrvDesc::Tcp(tdesc) = d
+                    && let Some(tdesc) = d.as_tcp()
                 {
                     let ival = i32::from(tdesc.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0);
                     put_opt_int32(&mut dest, opt, ival);
@@ -1455,7 +1640,7 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
             }
             OPT_READ_PACKETS => {
                 if desc.stype == libc::SOCK_DGRAM
-                    && let DrvDesc::Udp(udesc) = d
+                    && let Some(udesc) = d.as_udp()
                 {
                     put_opt_int32(&mut dest, opt, udesc.read_packets);
                 }
@@ -1463,28 +1648,23 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
             }
             #[cfg(target_os = "linux")]
             OPT_NETNS => {
-                if let Some(netns) = desc.netns.as_deref() {
-                    // strlen(desc->netns)
-                    let netns = netns.split(|b| *b == 0).next().unwrap_or(netns);
-                    place_for(&dest, 5 + netns.len())?;
+                if let Some(netns) = crate::drv::mem::cstr(desc.netns) {
+                    let netns = netns.to_bytes();
                     put_opt_int32(&mut dest, opt, netns.len() as i32);
+                    dest.place_for(netns.len())?;
                     dest.extend_from_slice(netns);
                 }
                 continue;
             }
             OPT_SHOW_ECONNRESET => {
-                if desc.sprotocol == libc::IPPROTO_TCP
-                    && let DrvDesc::Tcp(tdesc) = d
-                {
+                if let Some(tdesc) = d.as_tcp() {
                     let ival = i32::from(tdesc.tcp_add_flags & TCP_ADDF_SHOW_ECONNRESET != 0);
                     put_opt_int32(&mut dest, opt, ival);
                 }
                 continue;
             }
             OPT_READ_AHEAD => {
-                if desc.sprotocol == libc::IPPROTO_TCP
-                    && let DrvDesc::Tcp(tdesc) = d
-                {
+                if let Some(tdesc) = d.as_tcp() {
                     let ival = i32::from(tdesc.tcp_add_flags & TCP_ADDF_NO_READ_AHEAD == 0);
                     put_opt_int32(&mut dest, opt, ival);
                 }
@@ -1584,8 +1764,10 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
                 ty = libc::IP_MULTICAST_LOOP;
             }
             OPT_MULTICAST_IF => {
-                // The 4 value places hold the domain/family, so 4 more are needed.
-                place_for(&dest, 5 + 4)?;
+                // OTP leaves these four value bytes unspecified.
+                dest.push(opt);
+                dest.extend_from_slice(&[0; 4]);
+                dest.place_for(4)?;
                 let (family, proto, ty) = if desc.sfamily == libc::AF_INET {
                     (AF_INET_CODE, libc::IPPROTO_IP, libc::IP_MULTICAST_IF)
                 } else if desc.sfamily == libc::AF_INET6 {
@@ -1593,17 +1775,9 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
                 } else {
                     return None;
                 };
-                // C: `*ptr++ = opt; PLACE_FOR(4,ptr);` moves `ptr` past the 4 value places to
-                // the family, so `TRUNCATE_TO(0,ptr)` after a failed getsockopt keeps `dest_used`
-                // at the end of the family: the entry is replied whether or not getsockopt works
-                // (`mif` is written past `dest_used`). The 4 value places are never written in
-                // C (erl replies indeterminate bytes there, `{multicast_if,{162,235,232,89}}`);
-                // they hold `mif` here (0 when getsockopt fails), which is the layout prim_inet
-                // decodes (`dec_value(mif, [A,B,C,D, Domain..])`).
-                let mif = sock_getopt_int(s, proto, ty).unwrap_or(0);
-                dest.push(opt);
-                put_i32(&mut dest, mif);
-                put_i32(&mut dest, i32::from(family));
+                dest.extend_from_slice(&i32::from(family).to_be_bytes());
+                // OTP stores mif after the result length, so only the family is returned.
+                sock_getopt_int(s, proto, ty);
                 continue;
             }
             OPT_LINGER => {
@@ -1620,9 +1794,9 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
                     &mut arg_sz,
                 );
                 if rc == 0 {
-                    place_for(&dest, 5 + 4)?;
+                    dest.place_for(5 + 4)?;
                     put_opt_int32(&mut dest, opt, li_val.l_onoff);
-                    put_i32(&mut dest, li_val.l_linger);
+                    dest.extend_from_slice(&li_val.l_linger.to_be_bytes());
                 }
                 continue;
             }
@@ -1644,47 +1818,53 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
                 if arg_sz > MAX_OPT_BUFFER {
                     return None;
                 }
-                place_for(&dest, 13 + arg_sz)?;
-                let mut arg = vec![0u8; arg_sz];
+                dest.place_for(13 + arg_sz)?;
+                let arg_at = dest.dest_used + 13;
                 if data_provided != 0 {
                     if buf.len() - i < arg_sz {
                         return None;
                     }
-                    arg.copy_from_slice(&buf[i..i + arg_sz]);
+                    write_control(*dest.dest, arg_at, &buf[i..i + arg_sz]);
                     i += arg_sz;
                 }
                 let mut len = arg_sz as libc::socklen_t;
-                let rc = crate::inet_drv_raw::sock_getopt(s, proto, ty, arg.as_mut_ptr(), &mut len);
+                let arg = dest.dest.cast::<u8>().wrapping_add(arg_at);
+                let rc = crate::inet_drv_raw::sock_getopt(s, proto, ty, arg, &mut len);
                 if rc == 0 {
+                    // TRUNCATE_TO rejects a kernel length past the reserved payload.
+                    assert!(
+                        len as usize <= arg_sz,
+                        "miscalculated inet option buffer size"
+                    );
                     dest.push(opt);
-                    put_i32(&mut dest, proto);
-                    put_i32(&mut dest, ty);
-                    put_i32(&mut dest, len as i32);
-                    dest.extend_from_slice(&arg[..len as usize]);
+                    dest.extend_from_slice(&proto.to_be_bytes());
+                    dest.extend_from_slice(&ty.to_be_bytes());
+                    dest.extend_from_slice(&len.to_be_bytes());
+                    dest.dest_used += len as usize;
                 }
                 continue;
             }
             #[cfg(have_so_bindtodevice)]
             OPT_BIND_TO_DEVICE => {
-                place_for(&dest, 5 + INET_IFNAMSIZ)?;
-                let mut ifname = [0u8; INET_IFNAMSIZ];
+                dest.place_for(5 + INET_IFNAMSIZ)?;
+                let ifname = dest.dest.cast::<u8>().wrapping_add(dest.dest_used + 5);
                 let mut arg_sz = INET_IFNAMSIZ as libc::socklen_t;
                 let rc = crate::inet_drv_raw::sock_getopt(
                     s,
                     libc::SOL_SOCKET,
                     SO_BINDTODEVICE,
-                    ifname.as_mut_ptr(),
+                    ifname,
                     &mut arg_sz,
                 );
                 if rc == 0 {
                     let arg_sz = arg_sz as usize;
                     // my_strnlen
-                    let n = ifname[..arg_sz]
+                    let n = crate::drv::mem::slice(ifname, arg_sz)
                         .iter()
                         .position(|b| *b == 0)
                         .unwrap_or(arg_sz);
                     put_opt_int32(&mut dest, opt, n as i32);
-                    dest.extend_from_slice(&ifname[..n]);
+                    dest.dest_used += n;
                 }
                 continue;
             }
@@ -1713,7 +1893,7 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
             put_opt_int32(&mut dest, opt, ival);
         }
     }
-    Some(dest)
+    Some(dest.dest_used)
 }
 
 /// `INET_OPT_PKTOPTIONS` of an IPv4 socket: `Opt, Length/32, [COpt/8, Value/32]..` of the
@@ -1721,7 +1901,7 @@ pub(crate) fn inet_fill_opts(port: &Port, d: &DrvDesc<'_>, buf: &[u8]) -> Option
 // Port of erts/emulator/drivers/common/inet_drv.c:9640-9720 (inet_fill_opts
 // INET_OPT_PKTOPTIONS) and :9038 (put_cmsg_int32), OTP-29.1.1.
 #[cfg(target_os = "linux")]
-fn inet_fill_pktoptions(s: RawFd, opt: u8, dest: &mut Vec<u8>) -> Option<()> {
+fn inet_fill_pktoptions(s: RawFd, opt: u8, dest: &mut OptReply<'_>) -> Option<()> {
     use crate::inet_udp::{cmsg_align, cmsg_space};
     // Room for (IP_TOS | IPV6_TCLASS) + IP_TTL.
     #[repr(C, align(8))]
@@ -1741,10 +1921,10 @@ fn inet_fill_pktoptions(s: RawFd, opt: u8, dest: &mut Vec<u8>) -> Option<()> {
         return Some(());
     }
     let control = &cmsgbuf.0[..cmsg_sz as usize];
-    place_for(dest, 5)?;
+    dest.place_for(5)?;
     dest.push(opt);
-    let len_at = dest.len();
-    put_i32(dest, 0);
+    let len_at = dest.dest_used;
+    dest.extend_from_slice(&[0; 4]);
     let mut arg_sz: i32 = 0;
     let hdr_len = cmsg_align(std::mem::size_of::<libc::cmsghdr>());
     let mut off = 0;
@@ -1773,13 +1953,13 @@ fn inet_fill_pktoptions(s: RawFd, opt: u8, dest: &mut Vec<u8>) -> Option<()> {
             8 => u64::from_ne_bytes(data[..8].try_into().unwrap()) as u32,
             _ => 0,
         };
-        place_for(dest, 5)?;
+        dest.place_for(5)?;
         dest.push(copt);
-        put_u32(dest, value);
+        dest.extend_from_slice(&value.to_be_bytes());
         arg_sz += 5;
     }
     // Put total length.
-    dest[len_at..len_at + 4].copy_from_slice(&arg_sz.to_be_bytes());
+    write_control(*dest.dest, len_at, &arg_sz.to_be_bytes());
     Some(())
 }
 
@@ -1788,7 +1968,7 @@ fn inet_fill_pktoptions(s: RawFd, opt: u8, dest: &mut Vec<u8>) -> Option<()> {
 // Port of erts/emulator/drivers/common/inet_drv.c:1110 (inet_address), OTP-29.1.1.
 /// Kept as the bytes the kernel writes, aligned as the union; `inet_get_address` reads the
 /// members' fields at their C offsets.
-#[repr(C, align(8))]
+#[repr(C, align(4))]
 #[derive(Clone, Copy)]
 pub(crate) struct InetAddress(pub(crate) [u8; INET_ADDRESS_SIZE]);
 
@@ -1813,7 +1993,7 @@ pub(crate) const INET_ADDRESS_SIZE: usize = {
         max = sal;
     }
     // Rounded to the union's alignment.
-    max.div_ceil(8) * 8
+    max.div_ceil(4) * 4
 };
 
 /// `inet_get_address`: `src` in the driver's address format, written to `dst`, with `*len`
@@ -1894,28 +2074,28 @@ fn sun_path_len(src: &[u8], sz: usize) -> Option<usize> {
 /// itself) in the driver's format, written to `dst` when given; `src` moves past the member
 /// read. Returns the encoded size, -1 for a family it does not encode.
 // Port of erts/emulator/drivers/common/inet_drv.c:4955 (inet_address_to_erlang), OTP-29.1.1.
-fn inet_address_to_erlang(dst: Option<&mut [u8]>, src: &mut &[u8], sz: usize) -> i32 {
+fn inet_address_to_erlang(dst: Option<(*mut c_char, usize)>, src: &mut &[u8], sz: usize) -> i32 {
     use std::mem::{offset_of, size_of};
     let a = *src;
     let family = sa_family(a);
     if family == libc::AF_INET {
-        if let Some(dst) = dst {
+        if let Some((dst, at)) = dst {
             let port = offset_of!(libc::sockaddr_in, sin_port);
             let addr = offset_of!(libc::sockaddr_in, sin_addr);
-            dst[0] = AF_INET_CODE;
-            dst[1..3].copy_from_slice(&a[port..port + 2]);
-            dst[3..7].copy_from_slice(&a[addr..addr + 4]);
+            write_control(dst, at, &[AF_INET_CODE]);
+            write_control(dst, at + 1, &a[port..port + 2]);
+            write_control(dst, at + 3, &a[addr..addr + 4]);
         }
         *src = &a[size_of::<libc::sockaddr_in>().min(a.len())..];
         return 1 + 2 + 4;
     }
     if family == libc::AF_INET6 {
-        if let Some(dst) = dst {
+        if let Some((dst, at)) = dst {
             let port = offset_of!(libc::sockaddr_in6, sin6_port);
             let addr = offset_of!(libc::sockaddr_in6, sin6_addr);
-            dst[0] = AF_INET6_CODE;
-            dst[1..3].copy_from_slice(&a[port..port + 2]);
-            dst[3..19].copy_from_slice(&a[addr..addr + 16]);
+            write_control(dst, at, &[AF_INET6_CODE]);
+            write_control(dst, at + 1, &a[port..port + 2]);
+            write_control(dst, at + 3, &a[addr..addr + 16]);
         }
         *src = &a[size_of::<libc::sockaddr_in6>().min(a.len())..];
         return 1 + 2 + 16;
@@ -1924,11 +2104,10 @@ fn inet_address_to_erlang(dst: Option<&mut [u8]>, src: &mut &[u8], sz: usize) ->
         let Some(m) = sun_path_len(a, sz) else {
             return -1;
         };
-        if let Some(dst) = dst {
+        if let Some((dst, at)) = dst {
             let off = offset_of!(libc::sockaddr_un, sun_path);
-            dst[0] = AF_LOCAL_CODE;
-            dst[1] = m as u8;
-            dst[2..2 + m].copy_from_slice(&a[off..off + m]);
+            write_control(dst, at, &[AF_LOCAL_CODE, m as u8]);
+            write_control(dst, at + 2, &a[off..off + m]);
         }
         *src = &a[size_of::<libc::sockaddr_un>().min(a.len())..];
         return (1 + 1 + m) as i32;
@@ -1950,12 +2129,18 @@ fn sa_family(src: &[u8]) -> i32 {
 /// error `n` replies its errno, `n == 0` a bare ok. `sz` is the size `sock_name` /
 /// `sock_peer` reported for the single address.
 // Port of erts/emulator/drivers/common/inet_drv.c:5013 (reply_inet_addrs), OTP-29.1.1.
-fn reply_inet_addrs(n: i32, addrs: &[u8], sz: usize) -> ControlBytes {
+fn reply_inet_addrs(
+    n: i32,
+    addrs: &[u8],
+    sz: usize,
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     if n < 0 {
-        return err_small(errno_name(last_errno()));
+        return ctl_error(last_errno(), rbuf, rsize);
     }
     if n == 0 {
-        return ok_small();
+        return ctl_reply_ok(rbuf, rsize);
     }
     // Calculate result length.
     let mut rlen = 1usize;
@@ -1967,19 +2152,23 @@ fn reply_inet_addrs(n: i32, addrs: &[u8], sz: usize) -> ControlBytes {
         }
         rlen += s as usize;
     }
-    let mut rbuf = vec![0u8; rlen];
-    rbuf[0] = 1; // INET_REP_OK
+    if rlen > rsize {
+        *rbuf = crate::drv::binary::alloc(rlen).cast();
+        if rbuf.is_null() {
+            erts_alloc_enomem(ErtsAlcType::DRV, rlen);
+        }
+    }
+    write_control(*rbuf, 0, &[INET_REP_OK]);
     let mut rlen = 1usize;
     let mut ia = addrs;
     for _ in 0..n {
-        let s = inet_address_to_erlang(Some(&mut rbuf[rlen..]), &mut ia, sz);
+        let s = inet_address_to_erlang(Some((*rbuf, rlen)), &mut ia, sz);
         if s < 0 {
             break;
         }
         rlen += s as usize;
     }
-    rbuf.truncate(rlen);
-    rbuf.into()
+    rlen as isize
 }
 
 /// `INET_REQ_GETLADDRS` / `INET_REQ_GETPADDRS` without SCTP: the fallback to `sock_name` /
@@ -1990,17 +2179,19 @@ fn inet_getaddrs(
     desc: &InetDescriptor,
     buf: &[u8],
     sock_addr: fn(RawFd, &mut InetAddress, &mut usize) -> i32,
-) -> ControlBytes {
+    rbuf: &mut *mut c_char,
+    rsize: usize,
+) -> isize {
     if buf.len() != 4 {
-        return err_small("einval");
+        return ctl_error(libc::EINVAL, rbuf, rsize);
     }
     if !is_open(desc) {
-        return err_small("exbadport");
+        return ctl_xerror("exbadport", rbuf, rsize);
     }
     let mut addr = InetAddress::zeroed();
     let mut sz = 0;
     let i = sock_addr(desc_fd(desc), &mut addr, &mut sz);
-    reply_inet_addrs(if i >= 0 { 1 } else { i }, &addr.0, sz)
+    reply_inet_addrs(if i >= 0 { 1 } else { i }, &addr.0, sz, rbuf, rsize)
 }
 
 /// `inet_set_address`: the `family` address at the head of `*src` (`[P1, P0, A...]`, or

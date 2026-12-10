@@ -1819,3 +1819,45 @@ const _: ErlCrashDumpVFn = erl_crash_dump_v_ffi;
 pub(crate) fn erl_crash_dump_v(slogan: &[u8]) {
     erl_crash_dump_v_ffi(slogan)
 }
+
+/// A C file-static whose value is written once, in place, by the file's init function
+/// (`static T x;` followed by `x = ...` or `init_x(&x)` during `erl_init`/`erl_start`) and read
+/// directly afterwards, with no initialised flag, as in erts.
+// Port of erts/emulator/beam/erl_init.c (erl_init static initialisation order), OTP-29.1.1.
+pub struct InitOnceStatic<T>(UnsafeCell<std::mem::MaybeUninit<T>>);
+
+// SAFETY: `init` runs on the main thread during startup before any other emulator thread that
+// reads the value exists; afterwards the value is only reached through `&T`, which is `Sync`.
+unsafe impl<T: Send + Sync> Sync for InitOnceStatic<T> {}
+
+impl<T> InitOnceStatic<T> {
+    /// Uninitialised storage, as a zeroed C static before its init function runs.
+    pub const fn new() -> Self {
+        Self(UnsafeCell::new(std::mem::MaybeUninit::uninit()))
+    }
+
+    /// Storage with its C initialiser (`static T x = {...};`); `init` may overwrite it once at
+    /// the erts init site (`ethr_mem__` is set by `ethr_late_init_common__`).
+    pub const fn with_value(value: T) -> Self {
+        Self(UnsafeCell::new(std::mem::MaybeUninit::new(value)))
+    }
+
+    /// The init function's write of the static.
+    pub fn init(&self, value: T) {
+        // SAFETY: the single init call precedes every reader (see the `Sync` impl).
+        unsafe { self.0.get().write(std::mem::MaybeUninit::new(value)) };
+    }
+
+    /// The initialised value, at the same address for the emulator lifetime.
+    #[inline(always)]
+    pub fn get(&'static self) -> &'static T {
+        // SAFETY: `init` ran during startup before any reader.
+        unsafe { (*self.0.get()).assume_init_ref() }
+    }
+}
+
+impl<T> Default for InitOnceStatic<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}

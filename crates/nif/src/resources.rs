@@ -5,14 +5,16 @@ use crate::{
     DownFn, DtorFn, DyncallFn, ErlNifEnv, ErlNifResourceTypeInit, ErtsModuleNif, NifMessageEnv,
     StopFn, put, terms,
 };
-use arinsal_alloc::ethread::{ErtsMtx, ErtsRwMtx, EthrRwMutexLived, EthrRwMutexOptions};
+use arinsal_alloc::ethread::{
+    ErtsMtx, ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions,
+};
 use arinsal_term::{MagicBin, Term, TermBuilder, ZeroCountMagicBin};
 use std::ffi::{c_char, c_int, c_void};
 use std::hint::black_box;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// The `dynlib_refc` of the owning library. A type with callbacks holds one reference, so the
 /// library is not closed (`unload` does not run) while a resource of such a type is alive.
@@ -139,13 +141,17 @@ impl ResourceType {
 /// and the load commits `fn_real` under its write lock.
 // Port of erts/emulator/beam/erl_nif.c (erts_nif_call_tab_lock, nif_call_table_init), OTP-29.1.1.
 pub fn erts_nif_call_tab_lock() -> std::pin::Pin<&'static ErtsRwMtx> {
-    static LOCK: OnceLock<ErtsRwMtx> = OnceLock::new();
-    std::pin::Pin::static_ref(LOCK.get_or_init(|| {
-        ErtsRwMtx::with_options(EthrRwMutexOptions {
-            lived: EthrRwMutexLived::Long,
-            ..Default::default()
-        })
-    }))
+    ERTS_NIF_CALL_TAB_LOCK.get()
+}
+static ERTS_NIF_CALL_TAB_LOCK: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+/// `erts_rwmtx_init_opt(&erts_nif_call_tab_lock, ..)` of `nif_call_table_init`; the table that
+/// the lock guards is initialised by the same function in the emulator crate.
+// Port of erts/emulator/beam/erl_nif.c (nif_call_table_init), OTP-29.1.1.
+pub fn erts_nif_call_tab_lock_init() {
+    ERTS_NIF_CALL_TAB_LOCK.init(EthrRwMutexOptions {
+        lived: EthrRwMutexLived::Long,
+        ..Default::default()
+    });
 }
 /// The type of the resource whose user data is `obj` (`DATA_TO_RESOURCE(obj)->type`).
 fn type_of_data(obj: *mut c_void) -> *const ResourceType {

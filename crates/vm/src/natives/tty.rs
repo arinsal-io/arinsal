@@ -9,24 +9,20 @@
 // `erts_replace_intr`, `erl_sys_initial_tty_mode`) and erts/emulator/beam/break.c
 // (`do_break`), OTP-29.1.1.
 
+use arinsal_thr_progress::InitOnceStatic;
 use rustix::termios::Termios;
 use std::os::fd::RawFd;
-use std::sync::OnceLock;
 
 /// `erl_sys_initial_tty_mode`: the tty mode at boot, restored while the break menu runs.
-static ERL_SYS_INITIAL_TTY_MODE: OnceLock<Termios> = OnceLock::new();
+// `None` is erts's zeroed `struct termios` when `tcgetattr` fails (stdin is not a tty).
+static ERL_SYS_INITIAL_TTY_MODE: InitOnceStatic<Option<Termios>> = InitOnceStatic::with_value(None);
 
 /// Save the tty mode of stdin at boot so the break handler can set and reset it.
 // Port of erts/emulator/sys/unix/sys.c:429-432 (erl_sys_init: tcgetattr(0,
 // &erl_sys_initial_tty_mode)), OTP-29.1.1.
 pub(crate) fn erl_sys_init_tty_mode() {
-    use std::io::IsTerminal;
     let stdin = std::io::stdin();
-    if stdin.is_terminal()
-        && let Ok(mode) = rustix::termios::tcgetattr(&stdin)
-    {
-        let _ = ERL_SYS_INITIAL_TTY_MODE.set(mode);
-    }
+    ERL_SYS_INITIAL_TTY_MODE.init(rustix::termios::tcgetattr(&stdin).ok());
 }
 
 /// A SIGINT reached the signal dispatcher: set the break flag and wake the aux thread to

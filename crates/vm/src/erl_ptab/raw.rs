@@ -3,7 +3,7 @@
 // OTP-29.1.1.
 
 use arinsal_term::Term;
-use arinsal_term::ptab::{ErtsPTabElementCommon, PTAB_INVALID_SLOT};
+use arinsal_term::ptab::ErtsPTabElementCommon;
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -72,14 +72,17 @@ impl ElementCommon<'_> {
 }
 
 /// Run `f` on the `ErtsPTabElementCommon` of the element in `slot`, `None` for an empty slot or
-/// the invalid element.
-// Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pix2intptr_ddrb), OTP-29.1.1.
+/// `invalid_element` (`ptab->r.o.invalid_element`, as `el != invalid_element` in
+/// `ptab_list_bif_engine`).
+// Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pix2intptr_ddrb) and erl_ptab.c
+// (ptab_list_bif_engine), OTP-29.1.1.
 pub(crate) fn with_element_common<R>(
     slot: &AtomicPtr<()>,
+    invalid_element: *mut (),
     f: impl FnOnce(Option<ElementCommon<'_>>) -> R,
 ) -> R {
     let element = slot.load(Ordering::Acquire);
-    if element.is_null() || element == PTAB_INVALID_SLOT {
+    if element.is_null() || element == invalid_element {
         return f(None);
     }
     // SAFETY: a table element is a `Process` or `Port`, whose first words are an

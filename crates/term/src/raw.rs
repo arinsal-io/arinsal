@@ -640,6 +640,7 @@ pub use heap_frag::INVALID_HFRAG_PTR;
 pub(crate) mod atom_table;
 pub mod heap_words;
 pub mod magic_bin;
+pub mod process_create;
 pub mod pstack;
 pub(crate) mod rwmtx_data;
 
@@ -736,6 +737,15 @@ pub fn bitstring_br_val(term: Term) -> Option<NonNull<u64>> {
     }
     // SAFETY: a live BinRef holds the address of its Binary in word one.
     NonNull::new(unsafe { *original.raw_ptr().add(1) } as *mut u64)
+}
+
+/// Borrow `br->val` from the live bitstring after `ERTS_PIN_BITSTRING`.
+// Port of erts/emulator/beam/erl_bits.h (ERTS_PIN_BITSTRING: `br->val`), OTP-29.1.1.
+pub fn pinned_bitstring_binary(term: &Term) -> Option<arinsal_alloc::raw::BinaryView<'_>> {
+    let binary = bitstring_br_val(*term)?;
+    // SAFETY: the running process's pinned bitstring holds the BinRef's count and
+    // pinning prevents reallocating its Binary while used.
+    Some(unsafe { arinsal_alloc::raw::BinaryView::from_header(binary.as_ptr()) })
 }
 
 /// Allocate an ordinary local reference before invoking the callback that returns its numbers.
@@ -3030,13 +3040,10 @@ pub unsafe fn decode_ets_binary<H: crate::HeapAlloc + ?Sized>(
     heap: &mut H,
     sub_bits: Option<&[u8]>,
     bin_ref: &[u8],
-) -> Result<Term, crate::TermError> {
+) -> Term {
     let binary = u64::from_ne_bytes(bin_ref[8..16].try_into().unwrap()) as *const u64;
-    // SAFETY: the encoded BinRef owns a count. Borrow it long enough to acquire a new count.
-    let saved = std::mem::ManuallyDrop::new(unsafe {
-        arinsal_alloc::raw::OwnedBinaryRef::from_raw_held(binary)
-    });
-    let owner = saved.try_clone().ok_or(crate::TermError::SystemLimit)?;
+    // SAFETY: the encoded BinRef retains the Binary while we take a count for the copy.
+    let owner = unsafe { arinsal_alloc::raw::OwnedBinaryRef::inc_from_header(binary) };
     let capacity = owner.capacity().expect("live Binary");
     let hp = heap.alloc_halloc(8);
     let br = hp.wrapping_add(5);
@@ -3054,7 +3061,7 @@ pub unsafe fn decode_ets_binary<H: crate::HeapAlloc + ?Sized>(
         init_refc_sub_bits(hp, br_term, owner.payload_ptr() as usize, 0, capacity * 8)
     };
     heap.link_bin_ref(br, false, (capacity / 8) as u64, Some(owner));
-    Ok(result)
+    result
 }
 
 /// Reconstruct an ETS magic reference on the destination off-heap chain.
@@ -3116,13 +3123,11 @@ unsafe fn shrink_refc_binary_term(term: Term, size: usize) {
     debug_assert!(size <= original_size);
     let bin_ref = Term(read_tagged(term.0, 32 - 2));
     let header = read_tagged(bin_ref.0, 8 - 2) as *mut u64;
-    let capacity = read_tagged(header as u64, 24) as usize;
     write_tagged(term.0, 24 - 2, (size * 8) as u64);
 
     // OTP 29.1.1 tests the end offset after assigning it, so it calls erts_bin_realloc.
     // SAFETY: this is the unique owner and the Binary header records its allocation size.
-    let view =
-        unsafe { arinsal_alloc::raw::BinaryView::from_header(header, 4 + capacity.div_ceil(8)) };
+    let view = unsafe { arinsal_alloc::raw::BinaryView::from_header(header) };
     let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view)
         .expect("live Binary has allocator metadata");
     allocation.realloc(size);
@@ -3159,8 +3164,7 @@ pub unsafe fn erts_pin_writable_binary(sub: *mut u64, bin_ref: *mut u64) {
             let apparent_size = *binary.add(1) as usize;
             *binary = 0;
             if capacity.saturating_sub(apparent_size) >= 8 {
-                let view =
-                    arinsal_alloc::raw::BinaryView::from_header(binary, 4 + capacity.div_ceil(8));
+                let view = arinsal_alloc::raw::BinaryView::from_header(binary);
                 let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view)
                     .expect("live writable Binary has allocator metadata");
                 crate::bits::shrink_writable_binary(&mut allocation);

@@ -4,6 +4,7 @@
 //! The raw descriptor access of the drivers of sys_drivers.c: the one place their descriptors,
 //! held as plain integers like `ErtsSysFdData.fd`, become borrowed handles.
 
+use std::mem::MaybeUninit;
 use std::os::fd::{BorrowedFd, RawFd};
 
 fn borrow(fd: RawFd) -> Option<BorrowedFd<'static>> {
@@ -16,6 +17,14 @@ fn borrow(fd: RawFd) -> Option<BorrowedFd<'static>> {
 pub(crate) fn read(fd: RawFd, buf: &mut [u8]) -> Result<usize, i32> {
     let fd = borrow(fd).ok_or(libc::EBADF)?;
     rustix::io::read(fd, buf).map_err(|errno| errno.raw_os_error())
+}
+
+// Port of erts/emulator/sys/unix/sys_drivers.c (ready_input), OTP-29.1.1.
+pub(super) fn read_uninit(fd: RawFd, buf: &mut [MaybeUninit<u8>]) -> Result<&[u8], i32> {
+    let fd = borrow(fd).ok_or(libc::EBADF)?;
+    rustix::io::read(fd, buf)
+        .map(|(initialized, _)| &*initialized)
+        .map_err(|errno| errno.raw_os_error())
 }
 
 pub(crate) fn write(fd: RawFd, buf: &[u8]) -> Result<usize, i32> {

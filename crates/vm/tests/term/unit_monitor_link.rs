@@ -497,10 +497,10 @@ fn dist_monitor_cleanup_resumes_both_intrusive_trees() {
     let dist = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
     let mut live_halves = Vec::<TestMonitor>::new();
     for id in 1..=3 {
-        let reference = InlineReference::ordinary(id).term();
+        let reference = InlineReference::ordinary(id);
         let (origin, target) = TestMonitor::create(
             node_type::MONITOR_DIST_PROC,
-            reference,
+            reference.term(),
             Term::NIL,
             pid(11),
             Term::atom(arinsal_term::atoms::UNDEFINED),
@@ -510,7 +510,7 @@ fn dist_monitor_cleanup_resumes_both_intrusive_trees() {
         live_halves.push(target);
         let (origin, target) = TestMonitor::create(
             node_type::MONITOR_DIST_PROC,
-            reference,
+            reference.term(),
             pid(11),
             Term::atom(arinsal_term::atoms::PENDING),
             Term::NIL,

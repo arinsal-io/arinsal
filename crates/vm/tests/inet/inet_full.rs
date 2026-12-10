@@ -7,7 +7,8 @@ use arinsal_etf::OwnedTerm;
 use arinsal_term::{Term, VecHeap, from_owned};
 
 fn source() -> &'static str {
-    r#"
+    concat!(
+        r#"
 -module(inet_full_diff).
 -export([run/1]).
 
@@ -255,6 +256,11 @@ packet_trunc(P, B) ->
 %% referenced size), a smaller one a copy; `unrecv` puts bytes back in front of it; a raw
 %% receive of known length; a zero timeout with nothing buffered.
 ibuf() ->
+    HeaderOpts = [{buffer, 1000}, {header, 3}],
+    Cold = ibuf(HeaderOpts, [900]),
+    Warm = ibuf(HeaderOpts, [900], warm),
+    {HeaderOpts, _, [[121, 121, 121 | {897, 1000}]]} = Cold,
+    {HeaderOpts, _, [[121, 121, 121 | {897, 897}]]} = Warm,
     [ibuf(Opts, Sends) || {Opts, Sends} <-
         [{[{buffer, 1000}], [900]},
          {[{buffer, 1000}], [2000]},
@@ -263,11 +269,14 @@ ibuf() ->
          {[{buffer, 1000}, {packet, 4}], [700]},
          {[{buffer, 1000}, {packet, 2}], [800, 100]},
          {[{buffer, 100}, {packet, line}], [250]},
-         {[{buffer, 1000}, {header, 3}], [900]},
          {[{recbuf, 4096}], [5000]}]]
-    ++ [ibuf_passive()].
+    ++ [ibuf_passive(), {cold, Cold}, {warm, Warm}].
 
 ibuf(Opts, Sends) ->
+    ibuf(Opts, Sends, cold).
+
+ibuf(Opts, Sends, Cache) ->
+    ibuf_cache(Cache),
     {ok, L} = listen([binary]),
     {ok, Port} = inet:port(L),
     {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
@@ -281,6 +290,24 @@ ibuf(Opts, Sends) ->
     {ok, B} = inet:getopts(S, [buffer]),
     gen_tcp:close(C), gen_tcp:close(S), gen_tcp:close(L),
     {Opts, B, M}.
+
+%% inet_drv.c's buffer_stack_key names a thread-local stack of 14 binaries.
+%% Each unrecv consumes a stack entry. The 1 MiB cap prevents its replacement
+%% from entering the stack after delivery. A passive close can then cache one
+%% 4096-byte buffer with no outstanding references.
+ibuf_cache(State) ->
+    {C, S} = cs_pair([]),
+    Oversized = binary:copy(<<0>>, 1024 * 1024 + 1),
+    lists:foreach(fun(_) ->
+        ok = gen_tcp:unrecv(S, Oversized),
+        {ok, Oversized} = gen_tcp:recv(S, byte_size(Oversized), 2000)
+    end, lists:seq(1, 14)),
+    case State of
+        cold -> ok;
+        warm -> ok = gen_tcp:unrecv(S, binary:copy(<<0>>, 4096))
+    end,
+    ok = gen_tcp:close(S),
+    ok = gen_tcp:close(C).
 
 %% `{deliver, port}`: the packet body goes to the owner as `{S, {data, Data}}`
 %% (inet_port_data / inet_port_binary_data), a packet of at least 75% of the input
@@ -298,6 +325,7 @@ deliver_port() ->
          {[{buffer, 1000}, list], [900]}]].
 
 ibuf_deliver_port(Opts, Sends) ->
+    ibuf_cache(cold),
     {ok, L} = listen([binary]),
     {ok, Port} = inet:port(L),
     {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
@@ -315,6 +343,7 @@ deliver_port_flush(S) ->
     receive {S, {data, D}} -> [ibuf_shape(D) | deliver_port_flush(S)] after 200 -> [] end.
 
 ibuf_passive() ->
+    ibuf_cache(cold),
     {ok, L} = listen([binary]),
     {ok, Port} = inet:port(L),
     {ok, C} = gen_tcp:connect({127,0,0,1}, Port,
@@ -624,9 +653,6 @@ send_timeout() ->
     gen_tcp:close(L),
     {R1, R2}.
 
-connect_timeout() ->
-    gen_tcp:connect({192,0,2,1}, 1, [{tcp_module, inet_tcp}, {ip, {127,0,0,1}}, {active, false}], 200).
-
 refused() ->
     gen_tcp:connect({127,0,0,1}, 1, [{tcp_module, inet_tcp}, {active, false}], 400).
 
@@ -643,7 +669,9 @@ debug_on() ->
     Get = inet:getopts(S, [debug]),
     gen_tcp:close(S),
     {Set, Get}.
-"#
+"#,
+        include_str!("connect_timeout.hrl"),
+    )
 }
 
 /// The TCP registry is process-global and keyed by port id. Two `Vm`s in one
@@ -666,6 +694,10 @@ fn run_case(reference: &RefErl, vm: &mut Vm, case_name: &str) {
             },
         )
         .result;
+    assert!(
+        matches!(expected, CallResult::Ok(_)),
+        "{case_name}: {expected:?}"
+    );
     let mut heap = VecHeap::new();
     let arg = from_owned(&input, &mut heap).unwrap();
     let actual = scheduled_result(vm, "inet_full_diff", "run", arg);
@@ -729,6 +761,26 @@ fn tcp_close_sequences_match_erts() {
 }
 
 #[test]
+fn tcp_input_buffers_match_erts() {
+    let _ports = ports_lock();
+    // Both the setup and the receive callback must use the same driver TSD.
+    let Ok(reference) = RefErl::start_with_erl_args(&["+S", "1:1"]) else {
+        eprintln!("erl unavailable; skipping inet input buffer differential test");
+        return;
+    };
+    let beam = reference
+        .compile_named("inet_full_diff", source(), &[])
+        .expect("compile inet_full_diff");
+    reference
+        .load("inet_full_diff", &beam)
+        .expect("load reference module");
+    let mut vm = crate::common::node_booted_with(&["+S".into(), "1:1".into()]);
+    crate::common::load_fresh(&mut vm, &beam);
+    run_case(&reference, &mut vm, "ibuf");
+    run_case(&reference, &mut vm, "deliver_port");
+}
+
+#[test]
 fn tcp_inet_matches_erts() {
     let _ports = ports_lock();
     let Ok(reference) = RefErl::start() else {
@@ -756,8 +808,6 @@ fn tcp_inet_matches_erts() {
         "http",
         "http_full",
         "packet_trunc",
-        "ibuf",
-        "deliver_port",
         "partial",
         "stats",
         "ifaces",

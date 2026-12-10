@@ -1664,9 +1664,6 @@ pub struct AllctrState {
     link_free_block: UpdateFreeBlock,
     unlink_free_block: fn(&mut AllctrState, usize),
     strategy: Strategy,
-    /// `allctr->cpool.sentinel`: `&firstfit_carrier_pools[cp]` when the pool is enabled for this
-    /// instance (`ERTS_ALC_IS_CPOOL_ENABLED`), and the test pool on every `test_alloc` instance.
-    cpool: Option<&'static CarrierPool>,
     /// `allctr->cpool.pooled_tree`.
     pooled_tree: Cell<usize>,
     /// `allctr->cpool.dc_list`: empty carriers waiting for thread progress before release.
@@ -1792,19 +1789,26 @@ impl AllocUtil {
         // the instances started after this one run the same flavor.
         *strategy = strategy.aoffalc_start(instance_index);
         let strategy = *strategy;
+        let state = AllctrState::new(strategy, options, allocation_type, cpool);
+        // The invasive tests use the test pool even when test_alloc cannot abandon carriers.
+        let cpool = if allocation_type == "test_alloc" {
+            Some(CarrierPool::of(cpool::ERTS_ALC_TEST_CPOOL_IX))
+        } else {
+            cpool.filter(|_| state.cpool_enabled())
+        };
         let allctr = crate::raw::allctr_init_at(
             storage,
             crate::raw::Allctr::new(
                 instance_index,
                 thread_safe,
-                options.sbct,
                 if strategy == Strategy::GoodFit {
                     gfalc_try_set_dyn_sbct
                 } else {
                     try_set_dyn_sbct
                 },
                 &options,
-                AllctrState::new(strategy, options, allocation_type, cpool),
+                cpool,
+                state,
             ),
         );
         let mut allocator = Self {
@@ -2049,13 +2053,6 @@ impl AllctrState {
             // Port of erts_alcu_start, erl_alloc_util.c, OTP-29.1.1 (64-bit: no
             // MBC_SZ_MAX_LIMIT cap).
             abandon: enabled,
-            // Port of erts_alcu_start, erl_alloc_util.c, OTP-29.1.1: the invasive tests use
-            // the test pool whether or not the pool is enabled for `test_alloc`.
-            cpool: if allocation_type == "test_alloc" {
-                Some(CarrierPool::of(cpool::ERTS_ALC_TEST_CPOOL_IX))
-            } else {
-                cpool.filter(|_| enabled)
-            },
             pooled_tree: Cell::new(0),
             dc_list: CarrierList::default(),
             cpool_stat: CarrierPoolStats::default(),
@@ -2202,6 +2199,9 @@ impl AllctrState {
     /// Port of `do_erts_alcu_alloc` / `mbc_alloc`, `erl_alloc_util.c:2377`, OTP-29.1.1.
     #[inline]
     pub(crate) fn alloc_blk(&mut self, size: usize) -> Result<usize, AllocError> {
+        if size > SBC_BLK_SZ_MASK {
+            return Err(AllocError::Overflow);
+        }
         self.inc_alloc_calls();
         self.alloc_block(size)
     }
@@ -2216,7 +2216,7 @@ impl AllctrState {
     #[inline]
     pub(crate) fn alloc_block(&mut self, size: usize) -> Result<usize, AllocError> {
         let block_size = block_size(size, self.strategy, self.options.atags)?;
-        if block_size >= self.sbct() {
+        if size >= self.sbct() {
             return self.alloc_sbc(block_size);
         }
         self.alloc_mbc_blk(block_size)
@@ -3174,6 +3174,9 @@ impl AllctrState {
         size: usize,
         busy: &mut Option<CarrierRef>,
     ) -> Result<Allocation, AllocError> {
+        if size > SBC_BLK_SZ_MASK {
+            return Err(AllocError::Overflow);
+        }
         inc_cc(&mut self.calls.realloc);
         let blk = allocation.id as usize;
         let header = WordView::new(blk as *mut u64, 1)

@@ -12,9 +12,6 @@ use crate::alloc_util::{
 };
 use crate::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
 
-/// `ERTS_ALC_A_TEST` as an index of [`crate::typed::ALLOCATOR_NAMES`].
-const TEST_ALLOC_IX: usize = crate::typed::ALLOCATOR_NAMES.len() - 1;
-
 /// `ERTS_ALC_TEST_ABORT`: `erts_exit(ERTS_ABORT_EXIT, "%s:%d: Internal error\n")`.
 fn alc_test_abort() -> ! {
     eprintln!("{}:{}: Internal error", file!(), line!());
@@ -116,7 +113,7 @@ fn hook_addr(hook: Option<crate::alloc_util::MbcHook>) -> usize {
 /// instances differ or one has a carrier already.
 fn set_test_mbc_user_header(a1: usize, a2: usize, a3: usize) -> usize {
     let extra_hdr_sz = a1.next_multiple_of(crate::alloc_util::UNIT_SZ);
-    let ts = crate::raw::allocator_entry(TEST_ALLOC_IX)
+    let ts = crate::raw::allocator_entry(crate::allocator::ERTS_ALC_A_TEST)
         .expect("erts_alc_test 0xf17: test_alloc is enabled (+Mte true)");
     let allctr0 = crate::raw::allctr_state(ts.allctr(0));
     let (offset, orig_creating_mbc, orig_destroying_mbc) = (
@@ -246,7 +243,7 @@ pub fn erts_alc_test(op: usize, a1: usize, a2: usize, a3: usize) -> usize {
             .expose_provenance(),
             0xf17 => set_test_mbc_user_header(a1, a2, a3),
             // `GET_TEST_MBC_SIZE`: `erts_allctr_thr_spec[ERTS_ALC_A_TEST].allctr[0]`.
-            0xf18 => crate::raw::allocator_entry(TEST_ALLOC_IX)
+            0xf18 => crate::raw::allocator_entry(crate::allocator::ERTS_ALC_A_TEST)
                 .expect("erts_alc_test 0xf18: test_alloc is enabled (+Mte true)")
                 .largest_mbc_size(0),
             _ => 0,

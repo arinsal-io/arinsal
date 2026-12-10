@@ -165,8 +165,7 @@ pub(super) fn set(
                     Term::NIL
                 } else {
                     let pid = Pid::from_term(receiver)?;
-                    erts_pid2proc(esdp, p.proc_ptr(), ERTS_PROC_LOCK_MAIN, pid, 0, 0, |_| ())
-                        .ok()?;
+                    erts_pid2proc(Some(p.proc_ptr()), ERTS_PROC_LOCK_MAIN, pid, 0)?;
                     receiver
                 };
                 (

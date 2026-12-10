@@ -12,8 +12,9 @@
 //! reference on it; the reference is released when the thing's off-heap list is swept.
 
 use crate::raw::rwmtx_data::{RwMtxData, RwMtxReadGuard, RwMtxWriteGuard};
+use arinsal_thr_progress::InitOnceStatic;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexOptions, EthrRwMutexType};
 
@@ -324,17 +325,20 @@ static ERTS_THIS_NODE: AtomicUsize = AtomicUsize::new(0);
 /// `erts_this_dist_entry`, retaining the additional current-node reference.
 static ERTS_THIS_DIST_ENTRY: AtomicUsize = AtomicUsize::new(0);
 
+/// `erts_node_table` and `erts_node_table_rwmtx`, built by [`erts_init_node_table`].
+static ERTS_NODE_TABLE: InitOnceStatic<RwMtxData<Hash>> = InitOnceStatic::new();
+
 /// `erts_node_table` under `erts_node_table_rwmtx`, a frequent-read, long-lived rwmtx
 /// (erl_node_tables.c erts_init_node_tables: `ERTS_RWMTX_TYPE_FREQUENT_READ`).
 fn node_table() -> &'static RwMtxData<Hash> {
-    static TABLE: OnceLock<RwMtxData<Hash>> = OnceLock::new();
-    TABLE.get_or_init(init_node_tables)
+    ERTS_NODE_TABLE.get()
 }
 
 /// The node part of `erts_init_node_tables`: the table and `erts_this_node` for
-/// `nonode@nohost` with creation 0, referenced once by `erts_this_node`.
+/// `nonode@nohost` with creation 0, referenced once by `erts_this_node`. Runs after the dist
+/// table exists, as `node_table_alloc` finds or inserts the dist entry.
 // Port of erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
-fn init_node_tables() -> RwMtxData<Hash> {
+pub fn erts_init_node_table() {
     let mut table = Hash::init(ErtsAlcType::NODE_TABLE, "node_table", 11);
     let addr = table.put(&NodeTableFunctions, &(atoms::NONAME, 0));
     // +1 for erts_this_node (`erts_init_node_entry(erts_this_node, 1)`).
@@ -345,7 +349,7 @@ fn init_node_tables() -> RwMtxData<Hash> {
     crate::raw::ref_dist_entry(dist_entry);
     ERTS_THIS_DIST_ENTRY.store(dist_entry, Ordering::Release);
     ERTS_THIS_NODE.store(addr, Ordering::Release);
-    RwMtxData::new(table)
+    ERTS_NODE_TABLE.init(RwMtxData::new(table));
 }
 
 /// `erts_node_table_info(to, to_arg)`: `hash_info` of `erts_node_table`, under the read lock
@@ -525,13 +529,11 @@ pub fn try_delete_node(enp: usize) {
 /// The address of `erts_this_node`, which generated code loads to reach the local node entry.
 /// Initialises the node tables first, so the word is never null once code can read it.
 pub fn erts_this_node_addr() -> usize {
-    node_table();
     std::ptr::from_ref(&ERTS_THIS_NODE) as usize
 }
 
 /// `erts_this_node`.
 fn this_node_entry() -> &'static ErlNode {
-    node_table();
     crate::raw::node_entry(ERTS_THIS_NODE.load(Ordering::Acquire))
 }
 
@@ -543,7 +545,6 @@ pub fn this_node() -> (Atom, u32) {
 
 /// The `dist_entry` pointer of `erts_this_node`.
 pub fn this_node_dist_entry_addr() -> usize {
-    node_table();
     ERTS_THIS_DIST_ENTRY.load(Ordering::Acquire)
 }
 
@@ -552,7 +553,6 @@ pub fn this_node_dist_entry_addr() -> usize {
 /// the old entry when its reference is released.
 // Port of erl_node_tables.c (erts_set_this_node), OTP-29.1.1.
 pub fn set_this_node(sysname: Atom, creation: u32) {
-    node_table();
     let old = ERTS_THIS_NODE.load(Ordering::Acquire);
     // `erts_refc_dectest(&erts_this_node->refc, 0) == 0` → `try_delete_node`.
     if crate::raw::node_entry(old)

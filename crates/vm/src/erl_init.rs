@@ -240,23 +240,20 @@ pub(crate) fn erl_init(
     arinsal_alloc::magic_ref::init_magic_ref_tables(workers);
     // Port of erl_init.c (erl_init -> erts_init_process(ncpu, proc_tab_sz, legacy_proc_tab)) and
     // erl_process.c:765 (erts_ptab_init_table), OTP-29.1.1: the table rounds the limit up to a
-    // power of two. The legacy id algorithm of `-P legacy` is not ported: it keeps the size.
-    if !legacy_proc_tab {
-        arinsal_term::ptab::set_process_table_layout(arinsal_term::ptab::PtabLayout::new(
-            u32::try_from(proc_tab_sz).unwrap_or(u32::MAX),
-        ));
-    }
+    // power of two and installs the layout every pid word uses.
     crate::erl_process::erts_init_process(
         ncpu,
-        arinsal_term::ptab::process_table_layout().max(),
+        u32::try_from(proc_tab_sz).unwrap_or(u32::MAX),
+        legacy_proc_tab,
         workers.max(1),
     );
     // Port of erts/emulator/beam/erl_init.c:283-308 (erts_code_ix_init, init_export_table,
-    // init_module_table, init_register_table, beamasm_init, init_emulator, init_load ->
+    // erts_record_init_table, init_module_table, init_register_table, beamasm_init, init_emulator, init_load ->
     // beam_catches_init, erts_init_ranges), OTP-29.1.1.
     let vm = crate::Vm::erl_init_code();
     crate::erl_fun::erts_init_fun_table();
     crate::export::init_export_table();
+    arinsal_term::erts_record_init_table();
     crate::module::init_module_table();
     crate::register::init_register_table();
     crate::beam_jit_main::beamasm_init();

@@ -8,14 +8,14 @@ use arinsal_alloc::ethread::{
 };
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{Atom, Hash, HashBucket, HashEntry, HashFunctions, HashValue, Term};
+use arinsal_thr_progress::InitOnceStatic;
 use std::cell::UnsafeCell;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 // register.c: process_reg and regtab_rwmtx have independent static addresses.
-static PROCESS_REG: OnceLock<RegisterHash> = OnceLock::new();
+static PROCESS_REG: InitOnceStatic<RegisterHash> = InitOnceStatic::new();
 static REGTAB_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
 
 struct RegisterHash(UnsafeCell<Hash>);
@@ -31,15 +31,11 @@ pub(crate) fn init_register_table() {
         lived: EthrRwMutexLived::Long,
         ..Default::default()
     });
-    assert!(
-        PROCESS_REG
-            .set(RegisterHash(UnsafeCell::new(Hash::init(
-                ErtsAlcType::REG_TABLE,
-                "process_reg",
-                10
-            ))))
-            .is_ok()
-    );
+    PROCESS_REG.init(RegisterHash(UnsafeCell::new(Hash::init(
+        ErtsAlcType::REG_TABLE,
+        "process_reg",
+        10,
+    ))));
 }
 
 fn regtab_rwmtx() -> Pin<&'static ErtsRwMtx> {
@@ -47,11 +43,7 @@ fn regtab_rwmtx() -> Pin<&'static ErtsRwMtx> {
 }
 
 fn process_reg() -> *mut Hash {
-    PROCESS_REG
-        .get()
-        .expect("init_register_table has run")
-        .0
-        .get()
+    PROCESS_REG.get().0.get()
 }
 
 /// `register_info(to, to_arg)`: `hash_info` of `process_reg`, under the read lock unless
@@ -143,18 +135,18 @@ impl RegWriteLock {
         name: Atom,
         caller: Option<&ErtsProcess>,
         held_main: &mut bool,
-        caller_port: Option<&Port>,
-        pending: Option<(&Port, PortLockGuard<'_>)>,
+        caller_port: Option<Port>,
+        pending: Option<(Port, PortLockGuard<'_>)>,
     ) -> Result<(), Term> {
         let port_ptr = self.get(name).expect("registered port").pt;
         // SAFETY: the registry lock prevents deletion until the port lock is acquired.
         // The port lock then keeps the separate port allocation live through hash_erase.
-        let port = unsafe { &*port_ptr };
+        let port = &unsafe { Port::from_ptr(NonNull::new_unchecked(port_ptr.cast_mut())) };
         let lock = match pending {
-            Some((locked, guard)) if ptr::eq(locked, port) => Some(guard),
+            Some((locked, guard)) if locked == *port => Some(guard),
             other => {
                 drop(other);
-                if caller_port.is_some_and(|locked| ptr::eq(locked, port)) {
+                if caller_port.is_some_and(|locked| locked == *port) {
                     None
                 } else if let Some(guard) = port.lock().try_lock() {
                     Some(guard)
@@ -225,7 +217,7 @@ pub(super) fn reg_safe_write_lock(
 pub(crate) struct RegProc {
     bucket: HashBucket,
     p: *const ErtsProcess,
-    pt: *const Port,
+    pt: *const crate::drv::PortStruct,
     name: Term,
 }
 
@@ -234,7 +226,7 @@ impl HashEntry for RegProc {}
 pub(super) struct RegTemplate {
     pub(super) name: Atom,
     pub(super) p: *const ErtsProcess,
-    pub(super) pt: *const Port,
+    pub(super) pt: *const crate::drv::PortStruct,
 }
 
 impl RegTemplate {
@@ -254,10 +246,10 @@ impl RegProc {
         unsafe { self.p.as_ref() }
     }
 
-    pub(super) fn port(&self) -> Option<&Port> {
+    pub(super) fn port(&self) -> Option<Port> {
         // SAFETY: a registered entry cannot outlive its port, which unregisters under the
         // registry lock before it is deleted from the port table.
-        unsafe { self.pt.as_ref() }
+        NonNull::new(self.pt.cast_mut()).map(|pt| unsafe { Port::from_ptr(pt) })
     }
 
     pub(super) fn id(&self) -> RegId {

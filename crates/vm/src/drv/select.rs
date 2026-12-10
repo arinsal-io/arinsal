@@ -463,7 +463,7 @@ fn bad_fd_in_pollset(state: &mut FdState, fd: i32) -> (Option<ErtsResource>, Cle
                 let name = if name.is_empty() { "<unknown>" } else { &name };
                 (
                     format!("#Port<0.{}>", port.number()),
-                    port.driver.name().into_owned(),
+                    port.f_driver().name().into_owned(),
                     name.to_owned(),
                 )
             })
@@ -634,9 +634,9 @@ fn deselect(state: &mut FdState, fd: i32, mode: c_int) -> Option<ErtsResource> {
 
 /// Port of io.c:5463 (print_driver_name), without the port id: the port and driver names
 /// with a trailing space.
-fn name_part(port: &Port) -> String {
+fn name_part(port: Port) -> String {
     let name = String::from_utf8_lossy(port.command_name());
-    let driver = port.driver.name();
+    let driver = port.f_driver().name();
     if name.is_empty() || name == driver {
         format!("{driver} ")
     } else {
@@ -673,7 +673,7 @@ fn mode_text(mode: c_int, on: bool) -> String {
     )
 }
 
-fn drv_select_op_prefix(port: &Port, fd: i32, mode: c_int, on: bool) -> String {
+fn drv_select_op_prefix(port: Port, fd: i32, mode: c_int, on: bool) -> String {
     format!(
         "driver_select({:#x}, {fd},{}) by {}driver #Port<0.{}> ",
         port.handle() as usize,
@@ -692,7 +692,7 @@ fn nif_select_op_prefix(fd: i32, mode: c_int, resource: ErtsResource) -> String 
 }
 
 /// Port of io.c:5421 (erts_stale_drv_select) for the report only.
-fn report_stale_port(owner: &Port, mode: c_int) {
+fn report_stale_port(owner: Port, mode: c_int) {
     let kind = match mode {
         m if m == READ | WRITE => "Input/Output",
         WRITE => "Output",
@@ -749,7 +749,7 @@ fn need_to_steal(state: &mut FdState, fd: i32, mode: c_int) -> bool {
 /// Port of erl_check_io.c:1711 (drv_select_steal) and :1606 (steal) for a driver victim.
 #[cold]
 #[inline(never)]
-fn steal_drv(state: &mut FdState, fd: i32, port: &Port, mode: c_int, on: bool) {
+fn steal_drv(state: &mut FdState, fd: i32, port: Port, mode: c_int, on: bool) {
     if !need_to_steal(state, fd, mode) {
         return;
     }
@@ -809,7 +809,7 @@ fn nif_victim_text(state: &FdSel) -> String {
 fn steal_from_nif(
     state: &mut FdState,
     fd: i32,
-    port: &Port,
+    port: Port,
     mode: c_int,
     on: bool,
 ) -> Option<ErtsResource> {
@@ -884,7 +884,7 @@ fn steal_drv_for_nif(state: &mut FdState, fd: i32, mode: c_int, resource: ErtsRe
 #[inline(never)]
 fn steal_pending_stop_use(
     state: &mut FdState,
-    port: Option<&Port>,
+    port: Option<Port>,
     mode: c_int,
     on: bool,
     op_prefix: &str,
@@ -957,20 +957,13 @@ fn steal_pending_stop_nif(
 
 /// Port of erl_check_io.c:988 (driver_select). `fd` is the descriptor behind the
 /// `ErlDrvEvent`.
-pub(crate) fn driver_select(port: &Port, fd: i32, mut mode: c_int, on: bool) -> c_int {
+pub(crate) fn driver_select(port: Port, fd: i32, mut mode: c_int, on: bool) -> c_int {
     if fd < 0 {
         return -1;
     }
     // Port of erts/emulator/sys/common/erl_check_io.c:1007 (`driver_select`), OTP-29.1.1.
     let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
-    let Some(lock_res) = check_io::lock_fd(fd) else {
-        // Standalone driver test without initialized check-I/O runtime.
-        if !on && (mode & USE_NO_CALLBACK) == USE {
-            port.stop_select(fd);
-        }
-        return 0;
-    };
-    let mut io_state = match lock_res {
+    let mut io_state = match check_io::lock_fd(fd) {
         Ok(guard) => guard,
         Err(error) => {
             // Port of erl_check_io.c (drv_select_large_fd_error), OTP-29.1.1.
@@ -1221,18 +1214,7 @@ pub(crate) fn nif_select(
         return i32::MIN | INVALID_EVENT;
     }
 
-    let Some(lock_res) = check_io::lock_fd(fd) else {
-        if mode & STOP != 0 {
-            resource.stop(fd, true);
-            return STOP_CALLED;
-        }
-        #[cfg(not(target_os = "linux"))]
-        if mode & ERROR != 0 {
-            return i32::MIN | NOTSUP;
-        }
-        return i32::MIN | FAILED;
-    };
-    let mut io_state = match lock_res {
+    let mut io_state = match check_io::lock_fd(fd) {
         Ok(guard) => guard,
         Err(error) => {
             // Port of erl_check_io.c (nif_select_large_fd_error), OTP-29.1.1.
@@ -1705,7 +1687,7 @@ pub(crate) fn io_task_executed(dir: usize, itp: &ErtsIoTask) {
     let pthp = &itp.task;
     let fd = itp.fd;
     let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
-    let Some(Ok(mut io_state)) = check_io::lock_fd(fd) else {
+    let Ok(mut io_state) = check_io::lock_fd(fd) else {
         pthp.reset();
         return;
     };
@@ -1765,8 +1747,8 @@ pub(crate) fn io_task_executed(dir: usize, itp: &ErtsIoTask) {
 
 // Port of erts/emulator/beam/erl_port_task.c:2036 (begin_port_cleanup) and
 // erts/emulator/sys/common/erl_check_io.c (erts_stale_drv_select), OTP-29.1.1.
-pub(crate) fn stale_io_task(port: &Port, fd: i32, dir: usize) {
-    let Some(Ok(mut io_state)) = check_io::lock_fd(fd) else {
+pub(crate) fn stale_io_task(port: Port, fd: i32, dir: usize) {
+    let Ok(mut io_state) = check_io::lock_fd(fd) else {
         return;
     };
     let bit = DIRS[dir];
@@ -1802,9 +1784,9 @@ impl Port {
     /// The port task executor already holds the port lock and claimed the task.
     pub(crate) fn run_io(&self, dir: usize, fd: i32) {
         let callback = if dir == 0 {
-            self.driver.callbacks.ready_input
+            self.f_driver().callbacks.ready_input
         } else {
-            self.driver.callbacks.ready_output
+            self.f_driver().callbacks.ready_output
         };
         match callback {
             Some(callback) => {
@@ -1819,17 +1801,17 @@ impl Port {
                 crate::utils::erts_send_error_to_logger_nogl(&format!(
                     "#Port<0.{}>: {kind} driver '{}' {}does not implement the {callback} callback!\n",
                     self.number(),
-                    self.driver.name(),
+                    self.f_driver().name(),
                     {
                         let name = String::from_utf8_lossy(self.command_name());
-                        if name == self.driver.name() || name.is_empty() {
+                        if name == self.f_driver().name() || name.is_empty() {
                             String::new()
                         } else {
                             format!("({name}) ")
                         }
                     },
                 ));
-                driver_select(self, fd, bit | USE_NO_CALLBACK, false);
+                driver_select(*self, fd, bit | USE_NO_CALLBACK, false);
             }
         }
     }

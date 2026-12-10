@@ -36,13 +36,6 @@ impl Process {
 }
 
 impl crate::CP<'_> {
-    // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1.
-    pub(crate) fn init_off_heap_msgq(&mut self) {
-        let abi = &mut self.heap_mut().abi;
-        abi.sig_qs.flags = SigQs::FS_OFF_HEAP_MSGQ;
-        abi.state.store(psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
-    }
-
     /// Build the message of a converted signal and link it at the signal position.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3804 (convert_to_msg) and
     // insert_prepared_prio_msg_attached, OTP-29.1.1.

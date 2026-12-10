@@ -669,22 +669,22 @@ fn group_leader_2(p: &mut crate::CP<'_>, leader: Term, target: Term) -> Term {
         return Term::atom(atoms::BADARG);
     }
     if let Some(pid) = Pid::from_term(target) {
-        let result = if Some(pid) == p.process().self_pid() {
-            Ok(erts_set_group_leader(p, leader))
-        } else {
-            let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
-                return erts_bif_prep_error(p, arinsal_term::exc::EXC_UNDEF);
-            };
-            scheduler.erts_try_lock_sig_free_proc(pid, 0, |target, _| {
-                erts_set_group_leader(target, leader)
-            })
+        use crate::erl_process::process_lock::{
+            ERTS_PROC_LOCK_BUSY, ERTS_PROC_LOCK_MAIN, erts_try_lock_sig_free_proc,
         };
-        use crate::SignalFreeError;
-        return Term::atom(match result {
-            Ok(true) => atoms::TRUE,
-            Ok(false) | Err(SignalFreeError::NoProcess) => atoms::BADARG,
-            Err(SignalFreeError::Busy) => atoms::FALSE,
-        });
+        let set = if Some(pid) == p.process().self_pid() {
+            erts_set_group_leader(p, leader)
+        } else {
+            let Some(rp) = erts_try_lock_sig_free_proc(pid, ERTS_PROC_LOCK_MAIN, None) else {
+                return Term::atom(atoms::BADARG);
+            };
+            if rp == ERTS_PROC_LOCK_BUSY {
+                return Term::atom(atoms::FALSE);
+            }
+            let mut main = crate::MainLock::from_held(rp.native_abi());
+            erts_set_group_leader(&mut crate::CP::new(&rp, &mut main), leader)
+        };
+        return Term::atom(if set { atoms::TRUE } else { atoms::BADARG });
     }
     if target.classify() == arinsal_term::TermKind::Pid {
         let dep = crate::node_tables::external_dist_entry(target).expect("external pid node");
@@ -1254,42 +1254,45 @@ fn do_send(
         return SEND_BADARG;
     };
 
-    let sent = crate::port::erts_port_lookup(port_id, |port| {
-        let mut result = 0;
-        // bif.c (do_send, port_common) initializes the reply reference only for a port.
-        let mut reply_ref = Term::NIL;
-        if trace::is_c_p_traced_fl(p.process(), trace::SEND) {
-            trace::trace_send(p.as_ptr(), port_id, msg);
-        }
-        if crate::seq_trace::has_token(p.process()) {
-            crate::seq_trace::on_send(p.as_ptr(), port_id, msg);
-        }
-        use crate::port::PortOp;
-        let command = crate::port::erts_port_command(p, port, msg, opts.nosuspend);
-        match command {
-            PortOp::Busy => {
-                if !opts.nosuspend {
+    let _delay = crate::erts_thr_progress_unmanaged_delay();
+    let sent = crate::port::erts_port()
+        .erts_port_lookup(port_id, crate::port::send_invalid_state())
+        .map(|port| {
+            let mut result = 0;
+            // bif.c (do_send, port_common) initializes the reply reference only for a port.
+            let mut reply_ref = Term::NIL;
+            if trace::is_c_p_traced_fl(p.process(), trace::SEND) {
+                trace::trace_send(p.as_ptr(), port_id, msg);
+            }
+            if crate::seq_trace::has_token(p.process()) {
+                crate::seq_trace::on_send(p.as_ptr(), port_id, msg);
+            }
+            use crate::port::PortOp;
+            let command = crate::port::erts_port_command(p, port, msg, opts.nosuspend);
+            match command {
+                PortOp::Busy => {
+                    if !opts.nosuspend {
+                        crate::port::erts_suspend_on_port(p, port);
+                    }
+                    return Err(SEND_YIELD);
+                }
+                PortOp::BusyScheduled(_) if !opts.nosuspend => {
                     crate::port::erts_suspend_on_port(p, port);
+                    result = SEND_YIELD_RETURN;
                 }
-                return Err(SEND_YIELD);
-            }
-            PortOp::BusyScheduled(_) if !opts.nosuspend => {
-                crate::port::erts_suspend_on_port(p, port);
-                result = SEND_YIELD_RETURN;
-            }
-            PortOp::BusyScheduled(reference) | PortOp::Scheduled(reference) => {
-                if let Some(reference) = reference {
-                    reply_ref = Term::local_ref(
-                        &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
-                        reference,
-                    );
-                    result = SEND_AWAIT_RESULT;
+                PortOp::BusyScheduled(reference) | PortOp::Scheduled(reference) => {
+                    if let Some(reference) = reference {
+                        reply_ref = Term::local_ref(
+                            &mut arinsal_term::ProcessHeapHandle(p.heap_mut()),
+                            reference,
+                        );
+                        result = SEND_AWAIT_RESULT;
+                    }
                 }
+                PortOp::Done | PortOp::Dropped | PortOp::Badarg => {}
             }
-            PortOp::Done | PortOp::Dropped | PortOp::Badarg => {}
-        }
-        Ok((result, reply_ref))
-    });
+            Ok((result, reply_ref))
+        });
     let result = match (sent, registered) {
         (Some(Ok((result, reply_ref))), _) => {
             *refp = reply_ref;

@@ -112,7 +112,7 @@ const REF_MASK: u32 = (1 << 18) - 1;
 /// `tmpl.thr_id > erts_no_schedulers ? &magic_ref_table[0] : &magic_ref_table[tmpl.thr_id]`.
 #[inline]
 fn magic_ref_table(thr_id: u32) -> (&'static ErtsMagicRefTable, bool) {
-    let tables = raw::tables().expect("init_magic_ref_tables precedes every magic binary");
+    let tables = raw::tables();
     if thr_id as usize >= tables.len() {
         (&tables[0], true)
     } else {

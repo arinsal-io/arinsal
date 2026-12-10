@@ -589,7 +589,9 @@ impl AllctrState {
 
     #[inline(always)]
     pub(super) fn pool(&self) -> &'static CarrierPool {
-        self.cpool.expect("allctr->cpool.sentinel set")
+        crate::raw::allctr(self.owner_address())
+            .cpool
+            .expect("allctr->cpool.sentinel set")
     }
 
     /// The owner word of this instance with `flags`.
@@ -1269,11 +1271,7 @@ impl AllctrState {
         if !self.abandon {
             return None;
         }
-        if let Some(carrier) = self
-            .cpool
-            .as_ref()
-            .and_then(|pool| pool.carrier_containing(key))
-        {
+        if let Some(carrier) = self.pool().carrier_containing(key) {
             return Some(carrier);
         }
         let mut next = self.dc_list.first;

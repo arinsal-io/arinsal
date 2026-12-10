@@ -35,15 +35,6 @@ impl ProcRef {
         }
     }
 
-    /// Free a process whose table entry was never published: it has no `refc` yet, its only
-    /// holder is the creator.
-    // Port of erts/emulator/beam/erl_process.c (alloc_process: `erts_free(ERTS_ALC_T_PROC, p)`
-    // when erts_ptab_new_element fails), OTP-29.1.1.
-    pub(crate) fn free_unpublished(self) {
-        let mut this = ManuallyDrop::new(self);
-        raw::free_unpublished(&mut this);
-    }
-
     /// The allocation pointer of this reference (erts `Process *`), without a reference of
     /// its own.
     #[inline(always)]
@@ -97,6 +88,7 @@ impl ProcRef {
 /// erts_proc_inc_refc only for a dirty run queue) and erl_process.h (`esdp->current_process`),
 /// OTP-29.1.1.
 #[repr(transparent)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct ProcPtr {
     pub(super) process: NonNull<Process>,
 }
@@ -110,6 +102,12 @@ impl Clone for ProcPtr {
 impl Copy for ProcPtr {}
 
 impl ProcPtr {
+    /// `&erts_invalid_process`, compared by address before accessing a lookup result.
+    // Port of erts/emulator/beam/erl_process_lock.h (ERTS_PROC_LOCK_BUSY), OTP-29.1.1.
+    pub(crate) const LOCK_BUSY: Self = Self {
+        process: NonNull::from_ref(&raw::ERTS_INVALID_PROCESS).cast(),
+    };
+
     /// `Option<ProcPtr>` as the `Process *` of `esdp->current_process` (`NULL` for `None`).
     #[inline(always)]
     pub(crate) fn into_ptr(ptr: Option<Self>) -> *mut Process {
@@ -169,6 +167,13 @@ impl ProcPtr {
 
     /// Take back the reference from `make_proxy_proc` when freeing or reusing its proxy.
     pub(crate) fn adopt_proxy_refc(self) -> ProcRef {
+        ProcRef {
+            process: self.process,
+        }
+    }
+
+    /// Take the reference returned with `ERTS_P2P_FLG_INC_REFC`.
+    pub(super) fn adopt_pid2proc_refc(self) -> ProcRef {
         ProcRef {
             process: self.process,
         }

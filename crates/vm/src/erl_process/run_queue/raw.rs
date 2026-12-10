@@ -25,10 +25,10 @@ use arinsal_alloc::typed::{
 use arinsal_term::NativeAbi;
 
 /// A port on its run queue, being migrated, or executing on this scheduler.
-pub(crate) fn port_ref(port: &PortPtr) -> &Port {
+pub(crate) fn port_ref(port: &PortPtr) -> Port {
     // SAFETY: The port task's IN_RUNQ/EXEC transition defers release of the table's
     // reference, and its later op cannot run during this scheduler's execution.
-    unsafe { port.as_ref() }
+    unsafe { *port.as_ref() }
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_aligned_run_queues), OTP-29.1.1.

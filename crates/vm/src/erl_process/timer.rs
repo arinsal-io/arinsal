@@ -129,12 +129,15 @@ pub(crate) fn erts_start_timer_callback(tmo: u64, callback: TimerCallback, arg: 
 /// creates no timer: the timeout task is scheduled at once.
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_set_port_timer), OTP-29.1.1.
 // `check_canceled_queue` is empty there (`ERTS_TMR_CHECK_CANCEL_ON_CREATE` is 0).
-pub(crate) fn erts_set_port_timer(c_prt: &Port, tmo: i64) {
-    if c_prt.common.timer.load(Ordering::Relaxed) != PTMR_NONE {
+pub(crate) fn erts_set_port_timer(c_prt: Port, tmo: i64) {
+    if c_prt.f_common().timer.load(Ordering::Relaxed) != PTMR_NONE {
         erts_cancel_port_timer(c_prt);
     }
     if tmo == 0 {
-        c_prt.common.timer.store(PTMR_TIMEDOUT, Ordering::Release);
+        c_prt
+            .f_common()
+            .timer
+            .store(PTMR_TIMEDOUT, Ordering::Release);
         c_prt.schedule_timeout();
         return;
     }
@@ -149,29 +152,32 @@ pub(crate) fn erts_set_port_timer(c_prt: &Port, tmo: i64) {
             esdp,
             timeout_pos,
             false,
-            ErtsTmrType::Port(c_prt),
+            ErtsTmrType::Port(&c_prt),
             c_prt.id(),
         )
     })
     .expect("a port timer is set by the scheduler executing the port");
-    c_prt.common.timer.store(tmr.to_word(), Ordering::Release);
+    c_prt
+        .f_common()
+        .timer
+        .store(tmr.to_word(), Ordering::Release);
 }
 
 /// Cancels the port's timer; an expired one whose timeout task is still queued has the task
 /// aborted.
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_cancel_port_timer), OTP-29.1.1.
-pub(crate) fn erts_cancel_port_timer(c_prt: &Port) {
-    let tval = c_prt.common.timer.swap(PTMR_NONE, Ordering::Acquire);
+pub(crate) fn erts_cancel_port_timer(c_prt: Port) {
+    let tval = c_prt.f_common().timer.swap(PTMR_NONE, Ordering::Acquire);
     if tval == PTMR_NONE {
         return;
     }
     if tval == PTMR_TIMEDOUT {
         // The expiry won the timer word and is publishing the timeout task.
-        while !c_prt.timeout_task.is_scheduled() {
+        while !c_prt.f_timeout_task().is_scheduled() {
             std::thread::yield_now();
         }
-        c_prt.abort_task(&c_prt.timeout_task);
-        c_prt.common.timer.store(PTMR_NONE, Ordering::Relaxed);
+        c_prt.abort_task(c_prt.f_timeout_task());
+        c_prt.f_common().timer.store(PTMR_NONE, Ordering::Relaxed);
         return;
     }
     crate::erts_get_scheduler_data(|esdp| continue_cancel_ptimer(esdp, tval))
@@ -181,12 +187,12 @@ pub(crate) fn erts_cancel_port_timer(c_prt: &Port) {
 /// The milliseconds left on the port's timer, 0 once it expired, -1 without one. The caller
 /// holds the port lock on a scheduler thread, whose thread progress keeps the timer alive.
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
-pub(crate) fn erts_read_port_timer(c_prt: &Port) -> i64 {
+pub(crate) fn erts_read_port_timer(c_prt: Port) -> i64 {
     debug_assert_eq!(
         crate::erts_get_scheduler_data(|esdp| esdp.worker.is_some()),
         Some(true)
     );
-    let itmr = c_prt.common.timer.load(Ordering::Acquire);
+    let itmr = c_prt.f_common().timer.load(Ordering::Acquire);
     if itmr == PTMR_NONE {
         return -1;
     }
@@ -198,9 +204,9 @@ pub(crate) fn erts_read_port_timer(c_prt: &Port) -> i64 {
 
 /// The expiry of `tmr` takes `port->common.timer` if it still names `tmr`.
 // Port of erts/emulator/beam/erl_hl_timer.c (port_timeout_common), OTP-29.1.1.
-fn port_timeout_common(port: &Port, tmr: u64) -> bool {
+fn port_timeout_common(port: Port, tmr: u64) -> bool {
     if port
-        .common
+        .f_common()
         .timer
         .compare_exchange(tmr, PTMR_TIMEDOUT, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -1684,19 +1690,27 @@ pub(crate) fn setup_bif_timer(
         };
 
         if let Some(pid) = pid {
-            let c_p = c_p.proc_ptr();
-            let linked = super::process_lock::pid2proc_btm(esdp, Some(&c_p), pid, |proc, btm| {
-                let (mut tree, mut paused) = proc.btm_fields(btm);
+            let receiver = super::process_lock::erts_pid2proc_opt(
+                Some(c_p.proc_ptr()),
+                crate::ERTS_PROC_LOCK_MAIN,
+                pid,
+                crate::ERTS_PROC_LOCK_BTM,
+                super::process_lock::ERTS_P2P_FLG_INC_REFC,
+            );
+            let linked = receiver.is_some_and(|proc| {
+                let receiver = proc.adopt_pid2proc_refc();
+                let mut btm = super::BtmLock::from_held(proc.native_abi());
+                let (mut tree, mut paused) = proc.btm_fields(&mut btm);
                 if let Some(paused) = paused.get() {
                     create_paused_bif_timer(tmr, paused, esdp);
                     false
                 } else {
                     tree.insert(tmr.btm_mut());
-                    tmr.set_bif_receiver(proc);
+                    tmr.set_bif_receiver(receiver);
                     true
                 }
             });
-            if linked != Ok(true) {
+            if !linked {
                 let srv = esdp
                     .timer_service()
                     .expect("normal scheduler timer service");

@@ -75,14 +75,14 @@ pub(crate) fn erts_register_name(c_p: crate::ProcPtr, name: Term, id: Term) -> R
     let result = if let Some(pid) = pid {
         let table = raw::reg_safe_write_lock(None, &mut false);
         let notalive = global_atoms().get("notalive").expect("predefined atom");
-        use crate::erl_process::process_lock::{ERTS_PROC_LOCK_MAIN, erts_pid2proc_opt};
-        crate::erts_get_scheduler_data(|esdp| {
-            erts_pid2proc_opt(esdp, c_p, 0, pid, ERTS_PROC_LOCK_MAIN, 0, |_, target, _| {
-                register_process(table, target, name)
-            })
-            .unwrap_or(Err(notalive))
-        })
-        .expect("register/2 runs on a scheduler")
+        use crate::erl_process::process_lock::{ERTS_PROC_LOCK_MAIN, erts_pid2proc};
+        if let Some(target) = erts_pid2proc(None, 0, pid, ERTS_PROC_LOCK_MAIN) {
+            let result = register_process(table, &target, name);
+            target.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+            result
+        } else {
+            Err(notalive)
+        }
     } else {
         crate::port::erts_port()
             .id2port_sflgs(id, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
@@ -117,7 +117,7 @@ fn register_process(
     Ok(())
 }
 
-fn register_port(mut table: raw::RegWriteLock, port: &Port, name: Atom) -> Result<(), Atom> {
+fn register_port(mut table: raw::RegWriteLock, port: Port, name: Atom) -> Result<(), Atom> {
     if port.registered_atom().is_some() {
         return Err(global_atoms()
             .get("registered_name")
@@ -126,13 +126,13 @@ fn register_port(mut table: raw::RegWriteLock, port: &Port, name: Atom) -> Resul
     let entry = table.put(&raw::RegTemplate {
         name,
         p: ptr::null(),
-        pt: ptr::from_ref(port),
+        pt: port.as_ptr(),
     });
-    if !entry.port().is_some_and(|p| ptr::eq(p, port)) {
+    if entry.port() != Some(port) {
         return Err(atoms::NONE);
     }
     crate::trace::emit_port_event_scoped(
-        port,
+        &port,
         crate::trace::PORTS,
         arinsal_term::atoms::REGISTER,
         &[Term::atom(name)],
@@ -146,13 +146,13 @@ fn register_port(mut table: raw::RegWriteLock, port: &Port, name: Atom) -> Resul
 // Port of erts/emulator/beam/register.c (erts_unregister_name), OTP-29.1.1.
 pub(crate) fn erts_unregister_name(
     c_p: Option<&ErtsProcess>,
-    c_prt: Option<&Port>,
+    c_prt: Option<Port>,
     name: Option<Atom>,
 ) -> bool {
     use crate::drv::ports::raw::PortLockGuard;
 
     let mut held_main = c_p.is_some();
-    let unregister = |held_main: &mut bool, pending: Option<(&Port, PortLockGuard<'_>)>| {
+    let unregister = |held_main: &mut bool, pending: Option<(Port, PortLockGuard<'_>)>| {
         let mut table = raw::reg_safe_write_lock(c_p, held_main);
         let name = if let Some(name) = name {
             name

@@ -592,7 +592,7 @@ fn create_child(
     // takes the process struct and its table entry first, and the fields are then initialized
     // in place.
     let system_proc = so.system_proc;
-    let init_child = |child_pid: Pid, child: &mut crate::CP<'_>| -> Result<(), VmError> {
+    let init_child = |child_pid: Pid, child: &mut crate::CP<'_>| {
         child.heap_mut().set_fullsweep_after(fullsweep_after);
         // Port of erts/emulator/beam/erl_process.c:12552-12553 (erl_create_process:
         // SPO_ASYNC_DIST sets F_ASYNC_DIST), OTP-29.1.1.
@@ -600,9 +600,6 @@ fn create_child(
             .heap_mut()
             .set_flag(arinsal_term::pflags::F_ASYNC_DIST, so.async_dist);
         child.set_max_heap(max_heap);
-        if so.off_heap_msgq {
-            child.init_off_heap_msgq();
-        }
         // Port of erl_process.c:12614 (`p->current = &p->u.initial`), OTP-29.1.1.
         child.set_initial_mfa(m, f, arity);
         // Port of erts/emulator/beam/erl_process.c:12656 (erl_create_process, STORE_NC).
@@ -628,8 +625,7 @@ fn create_child(
         arg_reg[2] = copied_args;
         // Port of erts/emulator/beam/erl_process.c:12616 (erl_create_process: `p->i =
         // beam_run_process; p->arity = 3`), OTP-29.1.1: the stub applies X0..X2.
-        child.erl_create_process_stack()?;
-        child.set_run_process_entry()?;
+        child.set_run_process_entry();
         // The link must be on the child before it becomes schedulable.
         if so.link {
             child
@@ -655,11 +651,10 @@ fn create_child(
                 p.prio_item_added(crate::receive::PrioItemType::Monitor);
             }
         }
-        Ok(())
     };
-    let spawned = scheduler.spawn_unscheduled_try_prepare_init(
+    let spawned = scheduler.spawn_unscheduled_child_init(
         parent_probe.process(),
-        || {
+        |block| {
             // erts allocates the Process before sizing the copied argument graph and
             // allocating its initial heap.
             let size = arinsal_term::size_object_litopt(args, &literals);
@@ -667,16 +662,14 @@ fn create_child(
             let heap_need = size
                 .saturating_add(arinsal_term::s_reserved())
                 .saturating_add(group_leader_words);
-            Ok(arinsal_term::spawned_heap_words(heap_need, min_heap))
-        },
-        |heap_words, slot| {
             crate::proc_create::raw::initialize_spawned(
-                slot,
+                block,
                 3,
-                heap_words,
+                arinsal_term::spawned_heap_words(heap_need, min_heap),
                 min_heap,
                 min_bin_vheap as u64,
-            )
+                so.off_heap_msgq,
+            );
         },
         init_child,
         priority,
@@ -688,13 +681,13 @@ fn create_child(
         } else {
             0
         },
+        so.off_heap_msgq,
     );
     let mut spawned = match spawned {
         Ok(spawned) => spawned,
-        Err(crate::SpawnInitError::Init(_)) => return Err(CreateError::Init),
         // Port of erts/emulator/beam/erl_process.c (erl_create_process), OTP-29.1.1:
         // alloc_process logs this before setting SYSTEM_LIMIT when the process table is full.
-        Err(crate::SpawnInitError::Table(_)) => {
+        Err(_) => {
             crate::utils::send_error_to_logger_str(group_leader, "Too many processes\n");
             return Err(CreateError::SystemLimit);
         }

@@ -512,8 +512,8 @@ wait_workers(Workers, Timeout) ->
     after Timeout -> timeout
     end.
 
-%% inet_ctl INET_REQ_SETPEER / SETNAME (fake addresses), PEER / NAME, and the options
-%% inet_set_opts / inet_fill_opts take for one protocol on the other.
+%% inet_ctl INET_REQ_SETPEER / SETNAME (fake addresses), PEER / NAME, the options
+%% inet_set_opts / inet_fill_opts take for one protocol on the other, and LISTEN on UDP.
 fakeaddr() ->
     {ok, L} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]),
     {ok, P} = inet:port(L),
@@ -534,7 +534,9 @@ fakeaddr() ->
          inet:getopts(C, [line_delimiter]),
          element(1, inet:getopts(U, [high_watermark, read_packets, show_econnreset, recbuf])),
          inet:setopts(U, [{nodelay, true}, {high_watermark, 5}]),
-         inet:setopts(C, [{read_packets, 3}])],
+         inet:setopts(C, [{read_packets, 3}]),
+         %% packet_inet_ctl INET_REQ_LISTEN: SCTP only.
+         ctl(U, 27, [0, 5])],
     [gen_tcp:close(S) || S <- [C, L]],
     gen_udp:close(U),
     R.

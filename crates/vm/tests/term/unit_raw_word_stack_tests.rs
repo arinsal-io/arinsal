@@ -70,7 +70,7 @@ fn save_restore_transfers_a_grown_stack_block() {
 
 #[test]
 fn saved_word_stack_can_grow_and_be_destroyed_on_another_scheduler() {
-    arinsal_alloc::typed::configure(2, 0).unwrap();
+    arinsal_alloc::typed::configure(2, 0);
     arinsal_erts_process::ssi::init_sched_sleep_info(2, 0);
     register_thread(ThreadKind::Scheduler(1)).unwrap();
     let mut default = WStackDefault::<2>::new();

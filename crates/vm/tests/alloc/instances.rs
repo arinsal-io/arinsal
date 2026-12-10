@@ -38,7 +38,6 @@ fn four_fix_instances() -> Arc<ThreadSpecificAllocators> {
     start();
     Arc::new(ThreadSpecificAllocators::new_for_type(
         4,
-        true,
         Strategy::AoffCbf,
         AllocUtilOptions::default(),
         "fix_alloc",
@@ -50,7 +49,6 @@ fn four_instances() -> Arc<ThreadSpecificAllocators> {
     start();
     Arc::new(ThreadSpecificAllocators::new(
         4,
-        true,
         Strategy::AoffCbf,
         AllocUtilOptions::default(),
     ))
@@ -452,7 +450,6 @@ fn scheduler_beyond_instance_count_falls_back_to_zero() {
     // Instance 0 and the instance of scheduler 1 only.
     let allocators = Arc::new(ThreadSpecificAllocators::new(
         2,
-        true,
         Strategy::AoffCbf,
         AllocUtilOptions::default(),
     ));
@@ -645,7 +642,6 @@ fn cross_instance_free_is_delayed_until_owner_drains() {
     start();
     let allocators = Arc::new(ThreadSpecificAllocators::new(
         2,
-        true,
         Strategy::AoffCbf,
         AllocUtilOptions::default(),
     ));
@@ -770,20 +766,75 @@ fn owner_work_drains_a_bounded_number_of_frees_and_asks_again() {
 }
 
 #[test]
-fn non_thread_specific_mode_uses_instance_zero() {
-    start();
-    let allocators =
-        ThreadSpecificAllocators::new(4, false, Strategy::Afit, AllocUtilOptions::default());
-    assert_eq!(allocators.current_instance(), 0);
-    let allocation = allocators.alloc(32).unwrap();
-    assert_eq!(allocation.instance(), 0);
-    allocators.free(allocation).unwrap();
-    let on_scheduler = run_on_scheduler(2, move || {
-        let allocation = allocators.alloc(32).unwrap();
-        allocators.free(allocation).unwrap();
-        (allocators.current_instance(), allocation.instance())
+fn failed_thread_preferred_allocation_runs_a_second_delayed_free_pass() {
+    let allocators = four_instances();
+    let handles = on_owner(&allocators, 1, |a| {
+        (0..256).map(|_| a.alloc(24).unwrap()).collect::<Vec<_>>()
     });
-    assert_eq!(on_scheduler, (0, 0));
+    for handle in handles {
+        allocators.free(handle).unwrap();
+    }
+
+    // An owner-work pass makes queued nodes eligible once the producers have crossed a
+    // thread-progress point. Exercise allocation in the same scheduler job as the first pass
+    // that leaves eligible work, while the remaining nodes are still on this queue.
+    let mut released = None;
+    for _ in 0..8 {
+        released = on_owner(&allocators, 1, |a| {
+            let mut status = DdStatus::default();
+            a.handle_owner_work(1, &mut status).unwrap();
+            if !status.more_work {
+                return None;
+            }
+            let before = a.info(1, false).mbcs.blocks_no();
+            assert!(matches!(a.alloc(usize::MAX), Err(AllocError::Overflow)));
+            Some(before - a.info(1, false).mbcs.blocks_no())
+        });
+        if released.is_some() {
+            break;
+        }
+        wait_for_thread_progress();
+    }
+    // ERTS_ALCU_DD_OPS_LIM_LOW is two, before allocation and again after failure.
+    similar_asserts::assert_eq!(released, Some(4));
+    drain_on_owner(&allocators, 1);
+    on_owner(&allocators, 1, |a| a.stop(1));
+}
+
+#[test]
+fn sbc_threshold_uses_the_requested_bytes() {
+    let allocators = four_instances();
+    let sbct = AllocUtilOptions::default().sbct;
+    let below = allocators.alloc(sbct - 1).unwrap();
+    let at = allocators.alloc(sbct).unwrap();
+    let info = allocators.info(0, false);
+    similar_asserts::assert_eq!((info.mbcs.blocks_no(), info.sbcs.blocks_no()), (1, 1));
+    allocators.free(below).unwrap();
+    allocators.free(at).unwrap();
+    allocators.stop(0);
+}
+
+#[test]
+fn non_thread_specific_mode_uses_instance_zero() {
+    use arinsal_alloc::typed::{allocator_info, erts_alloc_fnf, erts_free, instance_count};
+
+    start();
+    let blocks = || {
+        let info = allocator_info("literal_alloc", 0, false).unwrap();
+        info.mbcs.blocks_no() + info.sbcs.blocks_no()
+    };
+    similar_asserts::assert_eq!(instance_count("literal_alloc"), Some(1));
+    let initial = blocks();
+    let local = erts_alloc_fnf(ErtsAlcType::LITERAL, 32).unwrap();
+    let on_scheduler = run_on_scheduler(2, move || {
+        let allocation = erts_alloc_fnf(ErtsAlcType::LITERAL, 32).unwrap();
+        let live = blocks();
+        erts_free(ErtsAlcType::LITERAL, allocation);
+        live
+    });
+    similar_asserts::assert_eq!(on_scheduler, initial + 2);
+    erts_free(ErtsAlcType::LITERAL, local);
+    similar_asserts::assert_eq!(blocks(), initial);
 }
 
 fn pooling_allocators(instances: usize) -> Arc<ThreadSpecificAllocators> {
@@ -803,7 +854,6 @@ fn pooling_allocators(instances: usize) -> Arc<ThreadSpecificAllocators> {
     };
     Arc::new(ThreadSpecificAllocators::new(
         instances,
-        true,
         Strategy::AoffCbf,
         options,
     ))
@@ -818,7 +868,6 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
     let fixed = arinsal_alloc::typed::allocator_for(ty).unwrap();
     let foreign = Arc::new(ThreadSpecificAllocators::new_with_pool(
         2,
-        true,
         Strategy::AoffCbf,
         AllocUtilOptions {
             mmbcs: 0,
@@ -1154,16 +1203,16 @@ fn instance_locks_are_taken_only_by_the_owner_paths() {
         [
             "erts_alcu_check_delayed_dealloc",
             "blockscan_step_sweep",
-            "alloc_thr_spec_for",
+            "alcu_alloc",
             "realloc_allocation",
             "free_thr_spec",
             "free_thr_pref",
             "drain_deallocations",
             "flush_deallocations",
             "stop",
-            "fix_shrink_at",
-            "info",
-            "info_options",
+            "fix_shrink",
+            "alcu_info",
+            "alcu_info_options",
             "lock_instance",
         ]
     );

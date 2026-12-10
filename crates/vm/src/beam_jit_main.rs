@@ -242,8 +242,7 @@ pub(crate) fn beamasm_emit_call_nif(
 ) -> Result<(), crate::VmError> {
     #[cfg(target_arch = "aarch64")]
     {
-        let bga = crate::beamasm_integration::bga()
-            .ok_or_else(|| crate::VmError::Unsupported("beamasm global assembler".into()))?;
+        let bga = crate::beamasm_integration::bga();
         arinsal_beamasm::module::beamasm_emit_call_nif(
             (info.mfa.module, info.mfa.function, info.mfa.arity as u8),
             normal_fptr as u64,
@@ -286,24 +285,21 @@ pub(crate) fn process_main_ptr() -> usize {
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use arinsal_beamasm::beam_asm_global::{GlobalLabels, ProcessOffsets};
-    use std::sync::OnceLock;
+    use arinsal_thr_progress::InitOnceStatic;
 
     /// `static BeamGlobalAssembler *bga` of beam_jit_main.cpp:49, with the executable memory
     /// of its code.
-    static BGA: OnceLock<arinsal_beamjit::BeamAsm> = OnceLock::new();
+    static BGA: InitOnceStatic<arinsal_beamjit::BeamAsm> = InitOnceStatic::new();
 
     /// `bga` once `beamasm_init` has run: every module assembler resolves its fragment calls
     /// against it.
     pub(crate) fn bga() -> &'static arinsal_beamjit::BeamAsm {
         BGA.get()
-            .expect("beamasm_init runs before any module is loaded")
     }
 
     // Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-397 (beamasm_init), OTP-29.1.1.
     pub(super) fn beamasm_init() {
-        let mut first = false;
-        let jit = BGA.get_or_init(|| {
-            first = true;
+        let jit = {
             use std::sync::atomic::Ordering;
             let perf_support = super::ERTS_JIT_PERF_SUPPORT.load(Ordering::Relaxed);
             #[cfg(target_os = "linux")]
@@ -336,11 +332,9 @@ mod x86 {
             let global_ranges = jit.bga.metadata_ranges();
             crate::native_bridge::beamasm_metadata_insert_global(&global_ranges);
             crate::native_bridge::update_perf_map(jit.stub_hdr, jit.stub_end);
-            jit
-        });
-        if !first {
-            return;
-        }
+            BGA.init(jit);
+            BGA.get()
+        };
         let get = |label| jit.bga.get_ptr(label).unwrap_or(0);
         super::publish(&super::BeamCodePtrs {
             // `beam_run_process` is code of the `erts_beamasm` stub module, which

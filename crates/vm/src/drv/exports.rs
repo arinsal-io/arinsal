@@ -84,7 +84,7 @@ export! {
     /// Port of io.c:5312 (set_port_control_flags).
     fn set_port_control_flags(port: *mut c_void, flags: c_int) {
         if let Some(port) = port_of(port) {
-            port.control_flags
+            port.f_control_flags()
                 .store(flags, std::sync::atomic::Ordering::Release);
         }
     }
@@ -156,7 +156,7 @@ export! {
         let Some(port) = port_of(port) else {
             return -1;
         };
-        select::driver_select(&port, fd_of(event), mode, on != 0)
+        select::driver_select(*port, fd_of(event), mode, on != 0)
     }
 
     /// Port of io.c:6900 (driver_set_timer). A driver without `timeout` gets the default
@@ -200,7 +200,7 @@ export! {
     /// Port of erl_async.c:518 (driver_async_port_key): `internal_port_data` of the id
     /// spreads ports over the async queues.
     fn driver_async_port_key(port: *mut c_void) -> c_uint {
-        port_of(port).map_or(0, |port| erl_async::driver_async_port_key(&port))
+        port_of(port).map_or(0, |port| erl_async::driver_async_port_key(*port))
     }
 
     /// Port of erl_async.c:541 (driver_async).
@@ -214,7 +214,7 @@ export! {
         let (Some(port), Some(invoke)) = (port_of(port), async_invoke) else {
             return -1;
         };
-        erl_async::driver_async(&port, mem::deref_mut(key), invoke, async_data, async_free)
+        erl_async::driver_async(*port, mem::deref_mut(key), invoke, async_data, async_free)
     }
 }
 

@@ -9,7 +9,7 @@ const SOURCE: &str = r#"
 -export([meta_calls/0, meta_info/0, call_time_info/0, timem_all_snapshot/0, bif_local/0, on_load_info/0,
          call_memory_info/0, timestamps/0, set_on_link_ordering/0, set_on_first_link_sessions/0,
          trace_info_killed/0]).
--export([tik_foo/0]).
+-export([tik_foo/0, breakpoint_payload_lifecycle/0]).
 -export([outer/1, inner/1]).
 
 outer(X) -> inner(X) + 1.
@@ -111,6 +111,33 @@ timem_busy_loop() ->
     receive stop -> ok
     after 0 -> inner(1), timem_busy_loop()
     end.
+
+breakpoint_payload_lifecycle() ->
+    Self = self(),
+    Other = spawn_link(fun() -> receive stop -> ok end end),
+    MFA = {call_trace_meta_diff, inner, 1},
+    1 = erlang:trace_pattern(MFA, true, [call_count, call_time, call_memory, {meta, Self}]),
+    1 = erlang:trace_pattern(MFA, true, [{meta, Other}]),
+    {meta, Other} = erlang:trace_info(MFA, meta),
+    1 = erlang:trace_pattern(MFA, false, [meta]),
+    {meta, false} = erlang:trace_info(MFA, meta),
+    1 = erlang:trace(Self, true, [call]),
+    2 = inner(1),
+    {call_time, [{Self, 1, _, _}]} = erlang:trace_info(MFA, call_time),
+    {call_memory, [{Self, 1, _}]} = erlang:trace_info(MFA, call_memory),
+    1 = erlang:trace_pattern(MFA, pause, [call_count, call_time, call_memory]),
+    4 = inner(2),
+    {call_count, 1} = erlang:trace_info(MFA, call_count),
+    {call_time, [{Self, 1, _, _}]} = erlang:trace_info(MFA, call_time),
+    {call_memory, [{Self, 1, _}]} = erlang:trace_info(MFA, call_memory),
+    1 = erlang:trace_pattern(MFA, restart, [call_count, call_time, call_memory]),
+    6 = inner(3),
+    {call_count, 1} = erlang:trace_info(MFA, call_count),
+    {call_memory, [{Self, 1, _}]} = erlang:trace_info(MFA, call_memory),
+    {call_time, [{Self, 1, _, _}]} = erlang:trace_info(MFA, call_time),
+    1 = erlang:trace_pattern(MFA, false, [call_count, call_time, call_memory]),
+    Other ! stop,
+    [erlang:trace_info(MFA, K) || K <- [call_count, call_time, call_memory, meta]].
 
 bif_local() ->
     Self = self(),
@@ -283,6 +310,11 @@ fn call_memory_info() {
 #[test]
 fn active_call_time_and_memory_share_one_snapshot() {
     check("timem_all_snapshot");
+}
+
+#[test]
+fn breakpoint_payload_replacement_restart_and_clear() {
+    check("breakpoint_payload_lifecycle");
 }
 
 #[test]

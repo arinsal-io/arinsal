@@ -132,9 +132,15 @@ impl RefcBinary {
             .unwrap_or_default()
     }
 
+    /// Borrow the Binary header from its live owner.
+    // Port of erts/emulator/beam/erl_binary.h (Binary), OTP-29.1.1.
+    pub fn view(&self) -> BinaryView<'_> {
+        self.allocation.view()
+    }
+
     /// Another reference to the Binary (`erts_refc_inc`), kept by a message term.
-    pub fn share(&self) -> Option<arinsal_alloc::raw::OwnedBinaryRef> {
-        arinsal_alloc::raw::OwnedBinaryRef::clone_from_view(self.allocation.view())
+    pub fn share(&self) -> arinsal_alloc::raw::OwnedBinaryRef {
+        arinsal_alloc::raw::OwnedBinaryRef::retain(self.allocation.view())
     }
 
     /// Consume this handle into an owned off-heap Binary reference (`BinRef` ownership).
@@ -148,82 +154,28 @@ impl RefcBinary {
     }
 }
 
-/// Off-heap bytes with reserved capacity and one active process writer.
-/// Mutating and borrowing the bytes is unsafe because BEAM terms are copied by value.
-pub struct WritableBinary {
-    allocation: BinaryBlock,
-}
-
-impl WritableBinary {
-    // Port of erts/emulator/beam/erl_binary.h:309 (erts_bin_nrml_alloc), OTP-29.1.1.
-    fn new(bytes: &[u8], capacity: usize, apparent_size: usize) -> Self {
-        Self::from_parts(bytes, &[], capacity, apparent_size)
-    }
-
-    fn from_parts(prefix: &[u8], suffix: &[u8], capacity: usize, apparent_size: usize) -> Self {
-        Self::from_prefix_suffix(
-            prefix,
-            suffix,
-            prefix.len() + suffix.len(),
-            capacity,
-            apparent_size,
-        )
-    }
-
-    fn from_prefix(prefix: &[u8], len: usize, capacity: usize, apparent_size: usize) -> Self {
-        Self::from_prefix_suffix(prefix, &[], len, capacity, apparent_size)
-    }
-
-    fn from_prefix_suffix(
-        prefix: &[u8],
-        suffix: &[u8],
-        len: usize,
-        capacity: usize,
-        apparent_size: usize,
-    ) -> Self {
-        debug_assert!(prefix.len() + suffix.len() <= len);
-        let capacity = capacity.max(len);
-        let mut allocation = BinaryBlock::new(
-            capacity,
-            BINARY_FLAG_WRITABLE | BINARY_FLAG_ACTIVE_WRITER,
-            apparent_size,
-        );
-        let output = allocation
-            .bytes_mut_unique()
-            .expect("a fresh Binary has one reference");
-        // Port of erts/emulator/beam/erl_bits.c:1899-1917, OTP-29.1.1: the
-        // allocator leaves spare Binary capacity uninitialized; only visible
-        // prefix and suffix bytes are copied or emitted.
-        output[..prefix.len()].copy_from_slice(prefix);
-        output[prefix.len()..prefix.len() + suffix.len()].copy_from_slice(suffix);
-        allocation.set_apparent_size(apparent_size);
-        Self { allocation }
-    }
-    /// Current logical length in bytes.
-    pub fn len(&self) -> usize {
-        self.allocation.apparent_size()
-    }
-    /// Whether the current logical byte length is zero.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    /// Capacity reserved for future appends, in bytes.
-    pub fn capacity(&self) -> usize {
-        self.allocation.size()
-    }
-    /// Whether the unique writer may still grow this buffer.
-    #[inline(always)]
-    pub fn has_writer(&self) -> bool {
-        self.allocation.flags() & BINARY_FLAG_WRITABLE != 0
-    }
-
-    fn into_reference(self) -> arinsal_alloc::raw::OwnedBinaryRef {
-        self.allocation.into_reference()
-    }
-
-    fn data_ptr(&self) -> *const u8 {
-        self.allocation.view().bytes_ptr()
-    }
+// Port of erts/emulator/beam/erl_bits.c (build_writable_bitstring, erts_bs_append_checked),
+// OTP-29.1.1.
+fn new_writable_binary(
+    prefix: &[u8],
+    suffix: &[u8],
+    len: usize,
+    capacity: usize,
+    apparent_size: usize,
+) -> BinaryBlock {
+    debug_assert!(prefix.len() + suffix.len() <= len);
+    let mut allocation = BinaryBlock::new(
+        capacity.max(len),
+        BINARY_FLAG_WRITABLE | BINARY_FLAG_ACTIVE_WRITER,
+        apparent_size,
+    );
+    let output = allocation
+        .bytes_mut_unique()
+        .expect("a fresh Binary has one reference");
+    // Spare capacity stays uninitialized until the active writer fills it.
+    output[..prefix.len()].copy_from_slice(prefix);
+    output[prefix.len()..prefix.len() + suffix.len()].copy_from_slice(suffix);
+    allocation
 }
 
 /// Read the two low flag bits from a live `SUB_BITS` term.
@@ -291,9 +243,7 @@ fn owner_any(term: Term) -> Option<(*const u64, BinaryView<'static>)> {
         if *header & BIN_FLAG_MAGIC != 0 {
             return None;
         }
-        let capacity = *header.add(3) as usize;
-        let words = BINARY_HEADER_WORDS + capacity.div_ceil(8);
-        Some((p, BinaryView::from_header(header, words)))
+        Some((p, BinaryView::from_header(header)))
     }
 }
 
@@ -608,8 +558,13 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         if visible_bits > isize::MAX as usize || prefix.len() > capacity {
             return Err(TermError::BadArg);
         }
-        let binary =
-            WritableBinary::from_prefix(prefix, prefix.len(), capacity, visible_bits.div_ceil(8));
+        let binary = new_writable_binary(
+            prefix,
+            &[],
+            prefix.len(),
+            capacity,
+            visible_bits.div_ceil(8),
+        );
         Ok(self.install_writable_binary(binary, visible_bits, visible_bits, true))
     }
 
@@ -692,7 +647,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         if bit_len > isize::MAX as usize {
             return Err(TermError::SystemLimit);
         }
-        let binary = WritableBinary::from_parts(prefix, suffix, capacity, count);
+        let binary = new_writable_binary(prefix, suffix, count, capacity, count);
         Ok(self.install_writable_binary(binary, bit_len, bit_len, false))
     }
 
@@ -711,7 +666,7 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             return Err(TermError::BadArg);
         }
         let visible_bytes = visible_bits / 8;
-        let binary = WritableBinary::from_prefix(prefix, visible_bytes, capacity, visible_bytes);
+        let binary = new_writable_binary(prefix, &[], visible_bytes, capacity, visible_bytes);
         Ok(self.install_writable_binary(binary, visible_bits, visible_bits, false))
     }
 
@@ -739,12 +694,9 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
             return Err(TermError::BadArg);
         }
         let visible_bytes = visible_bits.div_ceil(8);
-        let mut binary = WritableBinary::from_prefix(&[], visible_bytes, capacity, visible_bytes);
+        let mut binary = new_writable_binary(&[], &[], visible_bytes, capacity, visible_bytes);
         if prefix_bits != 0 {
-            let output = binary
-                .allocation
-                .bytes_mut_unique()
-                .ok_or(TermError::BadArg)?;
+            let output = binary.bytes_mut_unique().ok_or(TermError::BadArg)?;
             let byte_offset = source_offset_bits / 8;
             let bit_offset = source_offset_bits % 8;
             let prefix_bytes = prefix_bits / 8;
@@ -777,19 +729,25 @@ impl<H: ?Sized + HeapAlloc> TermBuilder<'_, H> {
         if !bit_len.is_multiple_of(8) && count > 0 {
             initial[count - 1] &= 0xff << (8 - bit_len % 8);
         }
-        let binary = WritableBinary::new(&initial, capacity, apparent_size_bits.div_ceil(8));
+        let binary = new_writable_binary(
+            &initial,
+            &[],
+            count,
+            capacity,
+            apparent_size_bits.div_ceil(8),
+        );
         self.install_writable_binary(binary, bit_len, apparent_size_bits, fragment_only)
             .0
     }
 
     fn install_writable_binary(
         &mut self,
-        binary: WritableBinary,
+        binary: BinaryBlock,
         bit_len: usize,
         apparent_size_bits: usize,
         fragment_only: bool,
     ) -> (Term, usize) {
-        let data_address = binary.data_ptr() as usize;
+        let data_address = binary.view().bytes_ptr() as usize;
         let adjustment = data_address & 3;
         // Port of the HAlloc reservation before build_writable_bitstring in
         // erts/emulator/beam/external.c (erts_term_to_binary_int), OTP-29.1.1.

@@ -24,40 +24,33 @@ pub(crate) fn iovec_segments(ev: &ErlIOVec) -> impl Iterator<Item = &[u8]> {
         .map(|entry| super::slice(entry.iov_base.cast(), entry.iov_len))
 }
 
-/// Copy the next `buf.len()` bytes of `ev`'s segments into `buf` and advance the segments
+/// Copy the next `len` bytes of `ev`'s segments into the writable allocation at `buf` and advance the segments
 /// past them (emptied segments keep `iov_len == 0`); `ev.size` is the caller's to adjust.
 /// The segments hold at least `buf.len()` bytes.
 // Port of erts/emulator/drivers/common/inet_drv.c:1805 (iov_memmove), OTP-29.1.1.
-pub(crate) fn iov_memmove(ev: &mut ErlIOVec, buf: &mut [u8]) {
+pub(crate) fn iov_memmove(ev: &mut ErlIOVec, buf: *mut u8, len: usize) {
     let count = usize::try_from(ev.vsize).unwrap_or(0);
-    let mut size = buf.len();
+    let mut size = len;
     let mut out = 0;
     let mut i = 0;
     while size != 0 {
         assert!(i < count, "iov_memmove past the end of the ErlIOVec");
         // SAFETY: `i < ev.vsize`, so `ev.iov[i]` is a live entry whose `iov_len` bytes at
         // `iov_base` are readable; advancing the base by at most `iov_len` stays in bounds.
+        // `buf` has room for `len` bytes and does not overlap the segments.
         unsafe {
             let seg = &mut *ev.iov.add(i);
             if seg.iov_len < size {
                 if seg.iov_len != 0 {
                     let len = seg.iov_len;
-                    ptr::copy_nonoverlapping(
-                        seg.iov_base.cast::<u8>(),
-                        buf.as_mut_ptr().add(out),
-                        len,
-                    );
+                    ptr::copy_nonoverlapping(seg.iov_base.cast::<u8>(), buf.add(out), len);
                     out += len;
                     size -= len;
                     seg.iov_base = seg.iov_base.cast::<u8>().add(len).cast();
                     seg.iov_len = 0;
                 }
             } else {
-                ptr::copy_nonoverlapping(
-                    seg.iov_base.cast::<u8>(),
-                    buf.as_mut_ptr().add(out),
-                    size,
-                );
+                ptr::copy_nonoverlapping(seg.iov_base.cast::<u8>(), buf.add(out), size);
                 seg.iov_base = seg.iov_base.cast::<u8>().add(size).cast();
                 seg.iov_len -= size;
                 break;

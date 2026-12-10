@@ -764,11 +764,7 @@ pub(crate) extern "C" fn erts_debug_get_internal_state_1(
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    crate::erts_proc_sched_data(p, |p, esdp| {
-        crate::natives::erts_debug::internal_state_get(p, esdp, selector)
-    })
-    .expect("get_internal_state runs on a scheduler")
-    .word()
+    crate::natives::erts_debug::internal_state_get(p, selector).word()
 }
 
 /// `erts_debug:set_internal_state/2`.

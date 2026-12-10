@@ -452,27 +452,14 @@ fn put_word(bytes: &mut [u8], at: usize, value: usize) {
 // transfer of `binv` to the port in dist_port_commandv), OTP-29.1.1.
 unsafe fn binv_reclaim(header: usize) -> arinsal_alloc::raw::OwnedBinaryRef {
     debug_assert!(header != 0 && header.is_multiple_of(8));
-    // SAFETY: by the contract `header` is the header of a live Binary; four words cover the
-    // header to read the capacity.
-    let prefix = unsafe { arinsal_alloc::raw::BinaryView::from_header(header as *const u64, 4) };
-    let capacity = prefix.capacity().expect("a binv Binary has a header");
-    let words = 4 + capacity.div_ceil(8);
-    // SAFETY: as above; `words` covers the header and the payload allocation.
-    let view = unsafe { arinsal_alloc::raw::BinaryView::from_header(header as *const u64, words) };
-    arinsal_alloc::typed::BinaryBlock::borrow_from_view(view)
-        .expect("a binv Binary has allocator metadata")
-        .into_reference()
+    // SAFETY: the binv slot held one count on this live Binary.
+    unsafe { arinsal_alloc::raw::OwnedBinaryRef::from_raw_held(header as *const u64) }
 }
 
 /// The counted reference `binv[ix]` holds, as a slot value (the clone's count is kept by the
 /// slot).
 fn binv_count(bin: &arinsal_alloc::raw::OwnedBinaryRef) -> usize {
-    let owned = bin
-        .try_clone()
-        .expect("a referenced Binary is live while it is referenced");
-    let header = owned.header_ptr() as usize;
-    std::mem::forget(owned);
-    header
+    bin.clone().into_raw() as usize
 }
 
 /// Releases every counted reference of the slots in `meta` and clears them.
@@ -566,10 +553,7 @@ impl ObufBlock {
         debug_assert_eq!(bin.payload_ptr() as usize, base);
         for _ in 0..refs {
             // erts_refc_inc for each slot set above; the slot keeps the count.
-            std::mem::forget(
-                bin.try_clone()
-                    .expect("the signal's buffer is live while referenced"),
-            );
+            let _ = bin.clone().into_raw();
         }
         ObufBin {
             bin,
@@ -768,16 +752,18 @@ pub(crate) struct ObufBin {
     data: std::ops::Range<usize>,
 }
 
-impl ObufBin {
-    /// Another reference for the next fragment (`erts_refc_inc`).
-    pub(crate) fn try_clone(&self) -> Option<Self> {
-        Some(Self {
-            bin: self.bin.try_clone()?,
+impl Clone for ObufBin {
+    // Port of erts/emulator/beam/dist.c (alloc_dist_obufs), OTP-29.1.1.
+    fn clone(&self) -> Self {
+        Self {
+            bin: self.bin.clone(),
             arrays: self.arrays,
             data: self.data.clone(),
-        })
+        }
     }
+}
 
+impl ObufBin {
     /// The payload offset of `iov[0]` (`ctx->iov`).
     pub(crate) fn iov_offset(&self) -> usize {
         self.arrays.iov

@@ -54,7 +54,7 @@ pub(crate) fn erts_alloc_set_dyn_param(p: &mut crate::CP<'_>, value: Term) -> Te
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     let enabled = arinsal_alloc::typed::allocator_info_entry(allocator)
-        .is_some_and(|info| info.enabled && info.alloc_util);
+        .is_some_and(|info| info.enabled != 0 && info.alloc_util != 0);
     if !enabled {
         return Term::atom(arinsal_term::atoms::NOTSUP);
     }
@@ -262,7 +262,7 @@ fn allocated_area_values() -> [(&'static str, usize, [u64; 2]); 19] {
     // `external_alloc` is the data no alloc_util allocator holds, which `erlang:memory/0` adds
     // to `total` (the JIT keeps its code outside the allocators).
     [
-        ("sys_misc", 1, [0, 0]),
+        ("sys_misc", 1, [crate::sys_unix::erts_sys_misc_mem_sz(), 0]),
         ("static", 1, [0, 0]),
         ("atom_space", 2, [reserved_atom_space, atom_space]),
         ("atom_table", 1, [atom_table, 0]),

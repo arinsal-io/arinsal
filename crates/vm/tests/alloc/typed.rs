@@ -5,6 +5,7 @@ use arinsal_alloc::typed::{
     AllocBlock, BinaryBlock, ErtsAlcType, FixAllocArc, FixAllocRefCount, MONITOR_SIZE, configure,
     fix_bytes, is_binary_size_ok, nomem_slogan,
 };
+use similar_asserts::assert_eq;
 use std::sync::atomic::Ordering;
 
 #[repr(C)]
@@ -50,7 +51,7 @@ fn packed_allocation_types_follow_otp_fixed_range() {
 
 #[test]
 fn new_with_builds_the_value_in_the_block_and_drops_it_once() {
-    configure(1, 0).unwrap();
+    configure(1, 0);
     let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = drops.clone();
     // A block of `ERTS_ALC_T_RECV_MARK_BLK`'s size.
@@ -75,7 +76,7 @@ fn new_with_builds_the_value_in_the_block_and_drops_it_once() {
 #[test]
 fn monitor_pair_uses_one_fixed_allocation_and_releases_after_last_owner() {
     const { assert!(std::mem::size_of::<MonitorPayload>() == MONITOR_SIZE) };
-    configure(1, 0).unwrap();
+    configure(1, 0);
     let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (origin, target) = FixAllocArc::new_pair_with(|| MonitorPayload {
         references: std::sync::atomic::AtomicU32::new(0),
@@ -112,7 +113,7 @@ fn monitor_pair_uses_one_fixed_allocation_and_releases_after_last_owner() {
 
 #[test]
 fn typed_block_views_survive_reallocation() {
-    configure(1, 0).unwrap();
+    configure(1, 0);
     let mut block = AllocBlock::new(ErtsAlcType::HEAP, 8).unwrap();
     assert_eq!(block.as_mut_ptr() as usize % std::mem::align_of::<u64>(), 0);
     block
@@ -126,14 +127,14 @@ fn typed_block_views_survive_reallocation() {
 
 #[test]
 fn typed_block_can_be_dropped_on_another_thread() {
-    configure(1, 0).unwrap();
+    configure(1, 0);
     let block = AllocBlock::new(ErtsAlcType::HEAP_FRAG, 8).unwrap();
     std::thread::spawn(move || drop(block)).join().unwrap();
 }
 
 #[test]
 fn fixed_size_blocks_come_back_from_the_free_list() {
-    configure(1, 0).unwrap();
+    configure(1, 0);
     use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_at, fix_free_at};
     let ix = arinsal_alloc::instances::thread_alloc_ix();
     let size = arinsal_alloc::typed::PROC_SIZE;
@@ -154,20 +155,22 @@ fn fixed_size_blocks_come_back_from_the_free_list() {
 
 #[test]
 fn thread_queue_element_type_uses_fix_alloc() {
-    configure(1, 0).unwrap();
+    configure(1, 0);
     use arinsal_alloc::typed::ErtsAlcType;
 
     let ty = ErtsAlcType::THR_Q_EL_SL;
     similar_asserts::assert_eq!(ty.name(), "THR_Q_EL_SL");
     similar_asserts::assert_eq!(ty.allocator_name(), "fix_alloc");
-    let block =
-        arinsal_alloc::typed::thr_q_element_alloc(2 * std::mem::size_of::<usize>()).unwrap();
+    // erts_thr_q_init runs init_sl_element_alloc before any element is allocated.
+    let bytes = 2 * std::mem::size_of::<usize>();
+    assert!(arinsal_alloc::typed::init_thr_q_element_alloc(bytes, 1));
+    let block = arinsal_alloc::typed::thr_q_element_alloc(bytes).unwrap();
     arinsal_alloc::typed::thr_q_element_free(block);
 }
 
 #[test]
 fn periodic_nocpool_shrink_gives_back_blocks_above_the_new_limit() {
-    configure(1, 0).unwrap();
+    configure(1, 0);
     use arinsal_alloc::instances::{
         ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC, ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM,
     };
@@ -221,7 +224,7 @@ fn binary_fnf_rejects_a_size_whose_bit_length_does_not_fit_a_word() {
 
 #[test]
 fn binary_block_alloc_and_realloc_succeed_for_a_live_size() {
-    configure(1, 0).unwrap();
+    configure(1, 0);
     let mut block = BinaryBlock::new(16, 0, 16);
     assert_eq!(block.size(), 16);
     block.realloc(64);
@@ -237,7 +240,7 @@ fn binary_block_alloc_and_realloc_succeed_for_a_live_size() {
 #[test]
 #[allow(unsafe_code)]
 fn driver_binary_overlaps_orig_size() {
-    configure(1, 0).unwrap();
+    configure(1, 0);
     let block = BinaryBlock::drv_alloc(24);
     let view = block.view();
     let driver = view.driver_binary_ptr();
@@ -254,7 +257,7 @@ fn driver_binary_overlaps_orig_size() {
 /// `erts_bin_realloc_fnf` runs only at count one and moves `orig_size` alone.
 #[test]
 fn binary_realloc_needs_count_one_and_keeps_apparent_size() {
-    configure(1, 0).unwrap();
+    configure(1, 0);
     let mut block = BinaryBlock::new(8, 0, 8);
     let other = block.clone();
     assert_eq!(block.reference_count(), 2);
@@ -265,7 +268,7 @@ fn binary_realloc_needs_count_one_and_keeps_apparent_size() {
     block.realloc_fnf(64).unwrap();
     assert_eq!(block.size(), 64);
     assert_eq!(block.apparent_size(), 8);
-    assert_eq!(block.as_slice()[3], 64);
+    assert_eq!(block.view().capacity(), Some(64));
 }
 
 #[test]
@@ -285,15 +288,14 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
         &mut ["beam", "-Mea", "min", "-Mlpm", "no"]
             .map(String::from)
             .to_vec(),
-    )
-    .unwrap();
+    );
     assert!(!lock_all_physical_memory());
     assert!(allocator_is_enabled("sys_alloc"));
     assert!(allocator_is_enabled("temp_alloc"));
     assert!(allocator_is_enabled("literal_alloc"));
-    assert!(!allocator_info_entry("sys_alloc").unwrap().alloc_util);
-    assert!(allocator_info_entry("temp_alloc").unwrap().alloc_util);
-    assert!(allocator_info_entry("literal_alloc").unwrap().alloc_util);
+    similar_asserts::assert_eq!(allocator_info_entry("sys_alloc").unwrap().alloc_util, 0);
+    similar_asserts::assert_eq!(allocator_info_entry("temp_alloc").unwrap().alloc_util, 1);
+    similar_asserts::assert_eq!(allocator_info_entry("literal_alloc").unwrap().alloc_util, 1);
 
     for disabled in [
         "sl_alloc",
@@ -307,8 +309,12 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
         "test_alloc",
     ] {
         let info = allocator_info_entry(disabled).unwrap();
-        assert!(!info.enabled, "{disabled} must be disabled under +Mea min");
-        assert!(!info.alloc_util, "{disabled} must not report alloc_util");
+        similar_asserts::assert_eq!(
+            info.enabled,
+            0,
+            "{disabled} must be disabled under +Mea min"
+        );
+        similar_asserts::assert_eq!(info.alloc_util, 0, "{disabled} must not report alloc_util");
         assert_eq!(info.thr_spec, 0, "{disabled} must have thr_spec == 0");
         assert!(instance_count(disabled).is_none());
     }
@@ -327,17 +333,20 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
     let mut blk = AllocBlock::new(ErtsAlcType::HEAP, 8).unwrap();
     blk.as_mut_slice().fill(0xdead_beef);
     blk.realloc(16).unwrap();
-    assert_eq!(blk.as_slice()[0], 0xdead_beef);
+    similar_asserts::assert_eq!(blk.as_slice()[0], 0xdead_beef);
     drop(blk);
 
-    let heap = AllocBlock::detach_heap(ErtsAlcType::HEAP, 8).unwrap();
-    let heap = AllocBlock::realloc_detached_heap(heap, 16).unwrap();
-    AllocBlock::free_detached_heap(heap);
+    const HEAP_BYTES: usize = size_of::<[u64; 8]>();
+    let heap = erts_alloc_fnf(ErtsAlcType::HEAP, HEAP_BYTES).unwrap();
+    words(heap.as_ptr().cast(), 8).fill(0xdead_beef);
+    let heap = erts_realloc(ErtsAlcType::HEAP, heap, HEAP_BYTES, size_of::<[u64; 16]>()).unwrap();
+    similar_asserts::assert_eq!(&*words(heap.as_ptr().cast(), 8), &[0xdead_beef; 8]);
+    erts_free(ErtsAlcType::HEAP, heap);
 
     let mut bin = BinaryBlock::new(24, 0, 24);
     bin.bytes_mut_unique().unwrap().fill(0x5a);
     bin.realloc(64);
-    assert_eq!(bin.bytes()[0], 0x5a);
+    similar_asserts::assert_eq!(bin.bytes()[0], 0x5a);
     drop(bin);
 
     let (fix_handle, fix_ptr) = fix_alloc_at(0, ErtsAlcType::PROC, 128).unwrap();
@@ -388,8 +397,7 @@ fn erts_alloc_init_respects_flag_order_for_enable_and_disable() {
         &mut ["beam", "-Mea", "min", "-MEe", "true", "-MZe", "true"]
             .map(String::from)
             .to_vec(),
-    )
-    .unwrap();
+    );
     assert!(allocator_is_enabled("temp_alloc"));
     assert!(allocator_is_enabled("literal_alloc"));
     assert!(allocator_is_enabled("ets_alloc"));
@@ -562,7 +570,7 @@ fn binary_header_is_the_allocator_payload() {
             let block = BinaryBlock::new(size, flags, size);
             let header = block.header_ptr();
             assert_eq!(header as usize % 8, 0);
-            let word = |index: usize| block.as_slice()[index];
+            let word = |index: usize| block.view().load(index, Ordering::Relaxed).unwrap();
             assert_eq!(word(0), flags);
             assert_eq!(word(1), size as u64);
             assert_eq!(word(2), 1);

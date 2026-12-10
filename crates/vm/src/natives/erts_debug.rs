@@ -1316,11 +1316,7 @@ fn gather_cinfo_abort(data: &mut GatherCinfoData) {
 
 /// Port of erts/emulator/beam/erl_bif_info.c:4591-4928 (`erts_debug_get_internal_state_1`,
 /// tuple selectors), OTP-29.1.1.
-fn internal_state_tuple_get(
-    p: &mut crate::CP<'_>,
-    esdp: &crate::process::ErtsSchedulerData,
-    selector: Term,
-) -> Option<Term> {
+fn internal_state_tuple_get(p: &mut crate::CP<'_>, selector: Term) -> Option<Term> {
     let (arity, fields) = crate::natives::raw::tuple_prefix::<3>(selector)?;
     let name = arg_name(fields[0])?;
     if arity == 3 {
@@ -1415,7 +1411,7 @@ fn internal_state_tuple_get(
         "link_list" => {
             let pid = crate::Pid::from_term(value)?;
             if Some(pid) != p.process().self_pid() {
-                return match remote_relations(p, esdp, pid) {
+                return match remote_relations(p, pid) {
                     Some(relations) => Some(internal_link_list_from(p, &relations.links)),
                     None => Some(Term::atom(atoms::UNDEFINED)),
                 };
@@ -1429,7 +1425,7 @@ fn internal_state_tuple_get(
         "monitor_list" => {
             let pid = crate::Pid::from_term(value)?;
             if Some(pid) != p.process().self_pid() {
-                return match remote_relations(p, esdp, pid) {
+                return match remote_relations(p, pid) {
                     Some(relations) => Some(internal_monitor_list_from(
                         p,
                         &relations.monitors,
@@ -1684,52 +1680,34 @@ impl Relations {
 /// the target's main lock, fetches its signals and runs `erts_proc_sig_handle_incoming` on it
 /// until all are handled or it is exiting, then reads the relations. A running target holds
 /// the lock for its slice; erts_pid2proc waits for it.
-fn remote_relations(
-    p: &mut crate::CP<'_>,
-    esdp: &crate::process::ErtsSchedulerData,
-    pid: crate::Pid,
-) -> Option<Relations> {
-    let mut relations = None;
-    let locked = crate::erts_pid2proc_opt(
-        esdp,
-        p.proc_ptr(),
+fn remote_relations(p: &mut crate::CP<'_>, pid: crate::Pid) -> Option<Relations> {
+    let remote = crate::erts_pid2proc(
+        Some(p.proc_ptr()),
         crate::ERTS_PROC_LOCK_MAIN,
         pid,
         crate::ERTS_PROC_LOCK_MAIN,
-        0,
-        |task, rp, _| {
-            let Some(target) = task else {
-                return;
-            };
-            // A handled exit signal makes the target exiting (ERTS_PROC_IS_EXITING):
-            // it has no relations to report, and its exit is not the caller's failure.
-            let mut state = rp.proc_state().load(Ordering::Acquire);
-            if state & crate::psflg::EXITING == 0 {
-                crate::proc_create::raw::fetch_signals(target);
-                loop {
-                    let mut reds = crate::process::CONTEXT_REDS;
-                    let done = crate::proc_create::raw::handle_incoming(
-                        target.as_ptr(),
-                        &mut state,
-                        &mut reds,
-                        crate::process::CONTEXT_REDS,
-                        true,
-                    );
-                    if done || state & crate::psflg::EXITING != 0 {
-                        break;
-                    }
-                }
+    )?;
+    let mut main = crate::MainLock::from_held(remote.native_abi());
+    let mut target = crate::CP::new(&remote, &mut main);
+    // Handling pending signals may take the target into exit.
+    let mut state = remote.proc_state().load(Ordering::Acquire);
+    if state & crate::psflg::EXITING == 0 {
+        crate::proc_create::raw::fetch_signals(&mut target);
+        loop {
+            let mut reds = crate::process::CONTEXT_REDS;
+            let done = crate::proc_create::raw::handle_incoming(
+                target.as_ptr(),
+                &mut state,
+                &mut reds,
+                crate::process::CONTEXT_REDS,
+                true,
+            );
+            if done || state & crate::psflg::EXITING != 0 {
+                break;
             }
-            if state & crate::psflg::EXITING == 0 {
-                relations = Some(Relations::of(target.process()));
-            }
-        },
-    );
-    match locked {
-        Ok(()) => relations,
-        Err(crate::Pid2ProcError::NoProcess) => None,
-        Err(crate::Pid2ProcError::Busy) => unreachable!("no ERTS_P2P_FLG_TRY_LOCK"),
+        }
     }
+    (state & crate::psflg::EXITING == 0).then(|| Relations::of(target.process()))
 }
 
 /// Fetch and handle the current process's incoming signals before reading its link tree.
@@ -1831,16 +1809,12 @@ fn monitor_extra(data: crate::proc_create::ProcessMonitorRef<'_>) -> Term {
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:4339-4947, OTP-29.1.1.
-pub(crate) fn internal_state_get(
-    p: &mut crate::CP<'_>,
-    esdp: &crate::process::ErtsSchedulerData,
-    selector: Term,
-) -> Term {
+pub(crate) fn internal_state_get(p: &mut crate::CP<'_>, selector: Term) -> Term {
     if !INTERNAL_STATE.load(Ordering::Relaxed) {
         return erts_bif_prep_error(p, EXC_UNDEF);
     }
     if selector.classify() == arinsal_term::TermKind::Tuple
-        && let Some(result) = internal_state_tuple_get(p, esdp, selector)
+        && let Some(result) = internal_state_tuple_get(p, selector)
     {
         return result;
     }

@@ -8,6 +8,7 @@ mod raw;
 pub use raw::{ErtsActiveExportEntryFn, WordPtr, erts_decode_ext_ets};
 
 use super::external_dec_size::ValidatedBytes;
+use arinsal_alloc::raw::BinaryView;
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::erl_term::BIG_ARITY_MAX;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
@@ -202,9 +203,8 @@ pub struct DecFlags<'e> {
     pub internal_nc: bool,
     /// Atom translation table from the distribution header.
     pub attab: Option<&'e [Atom]>,
-    /// `edep->data->binp` and the offset in its bytes of the input's first byte; `None` for
-    /// `edep == NULL` or a NULL `binp`.
-    pub binp: Option<(&'e arinsal_alloc::raw::OwnedBinaryRef, usize)>,
+    /// `edep->data->binp`, borrowed until a decoded bitstring keeps it.
+    pub binp: Option<BinaryView<'e>>,
 }
 
 /// The parts of `B2TContext` that `dec_term` uses when it is resumable.
@@ -556,7 +556,7 @@ fn dec_rare<H: HeapAlloc + ?Sized>(
                 None
             };
             let bin_ref = r.cur.take(crate::BIN_REF_BYTES);
-            objp.write(raw::ets_binary(fac, sub_bits, bin_ref)?.word());
+            objp.write(raw::ets_binary(fac, sub_bits, bin_ref).word());
             hp = WordPtr::from_ptr(fac.cursor());
         }
         crate::MAGIC_REF_INTERNAL_REF if r.validated.internal_tags() => {
@@ -855,34 +855,27 @@ fn dec_term_body<H: HeapAlloc + ?Sized>(
                         }
                         size_in_bits -= 8 - trailing_bits;
                     }
-                    if let Some((binp, base)) = flags.binp
-                        && let binp_len = binp.view().len().unwrap_or(0)
+                    if let Some(binp) = flags.binp
+                        && let binp_len = binp.capacity().unwrap_or(0)
                         && size_in_bits > ERL_ONHEAP_BITS_LIMIT
                         && nu > binp_len / 4
                     {
                         // A large binary from a distribution data entry references the entry's
                         // Binary, which then lives until this binary goes; only done when it
                         // is more than a quarter of the entry.
-                        let start_bit = (base + r.at()) * 8;
-                        if start_bit
-                            .checked_add(size_in_bits)
-                            .is_none_or(|end| end > binp_len.saturating_mul(8))
-                        {
-                            fail!(TermError::BadArg);
-                        }
-                        let owner = try_dec!(
-                            binp.try_clone()
-                                .ok_or(TermError::SystemLimit)
-                                .map_err(map_term_build_error)
-                        );
+                        let ep = validated.as_slice().as_ptr().wrapping_add(r.at()) as usize;
+                        let start = ep.wrapping_sub(binp.bytes_ptr() as usize);
+                        // ERTS_ASSERT(ErtsInArea(ep, data, refc_binary->orig_size)).
+                        assert!(start <= binp_len && nu <= binp_len - start);
+                        let owner = OwnedBinaryRef::retain(binp);
                         r.cur.skip(nu);
                         objp.write(write_refc_bitstring(
                             fac,
                             &mut hp,
                             owner,
-                            binp.payload_ptr(),
+                            binp.bytes_ptr(),
                             (binp_len / 8) as u64,
-                            start_bit,
+                            start * 8,
                             size_in_bits,
                         ));
                     } else if size_in_bits <= ERL_ONHEAP_BITS_LIMIT {

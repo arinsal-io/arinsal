@@ -7,7 +7,7 @@ use proptest::{prop_assert, prop_assert_eq, proptest, test_runner::Config as Pro
 
 #[test]
 fn bf_and_aobf_allocate_and_coalesce() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     for s in [
         Strategy::BestFit,
         Strategy::AddressOrderBestFit,
@@ -48,7 +48,7 @@ fn carriers(a: &AllocUtil) -> (usize, usize, usize) {
 
 #[test]
 fn sbc_threshold_uses_runtime_option() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let o = AllocUtilOptions {
         sbct: 128,
         ..Default::default()
@@ -72,7 +72,7 @@ fn sbc_threshold_uses_runtime_option() {
 }
 #[test]
 fn sbc_realloc_obeys_shrink_move_threshold_and_updates_calls() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let options = AllocUtilOptions {
         sbct: 512,
         rsbcmt: 100,
@@ -90,7 +90,7 @@ fn sbc_realloc_obeys_shrink_move_threshold_and_updates_calls() {
 }
 #[test]
 fn sbc_mseg_realloc_preserves_payload_and_accounts_resize() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let options = AllocUtilOptions {
         sbct: 512,
         mmsbc: 1,
@@ -109,7 +109,7 @@ fn sbc_mseg_realloc_preserves_payload_and_accounts_resize() {
 }
 #[test]
 fn rmbcmt_controls_mbc_shrink_moves() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let options = AllocUtilOptions {
         sbct: 4096,
         smbcs: 16 * 1024,
@@ -132,7 +132,7 @@ fn rmbcmt_controls_mbc_shrink_moves() {
 }
 #[test]
 fn mbc_main_carrier_uses_sys_alloc_then_mseg_limit_applies() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let options = AllocUtilOptions {
         sbct: 64 * 1024,
         mmbcs: 8192,
@@ -173,7 +173,7 @@ fn mbc_main_carrier_uses_sys_alloc_then_mseg_limit_applies() {
 }
 #[test]
 fn bestfit_uses_smallest_fit_and_aobf_breaks_ties_by_address() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let options = AllocUtilOptions {
         sbct: 4096,
         smbcs: 16 * 1024,
@@ -210,7 +210,7 @@ fn bestfit_uses_smallest_fit_and_aobf_breaks_ties_by_address() {
 
 #[test]
 fn literal_allocator_returns_empty_carriers_to_the_reserved_range() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let (start, size) = arinsal_alloc::mmap::literals_range();
     let end = start + size;
     let options = arinsal_alloc::allocator::allocator("literal_alloc", 1)
@@ -241,7 +241,7 @@ fn literal_allocator_returns_empty_carriers_to_the_reserved_range() {
 
 #[test]
 fn afit_selects_the_largest_block_at_the_free_list_head() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let options = AllocUtilOptions {
         sbct: 32 * 1024,
         smbcs: 16 * 1024,
@@ -267,7 +267,7 @@ fn afit_selects_the_largest_block_at_the_free_list_head() {
 
 #[test]
 fn goodfit_searches_the_requested_bucket_then_larger_buckets() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let options = AllocUtilOptions {
         sbct: 32 * 1024,
         smbcs: 64 * 1024,
@@ -294,7 +294,7 @@ fn goodfit_searches_the_requested_bucket_then_larger_buckets() {
 }
 #[test]
 fn payload_bounds_and_realloc() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let mut a = AllocUtil::new(Strategy::AddressOrderBestFit, AllocUtilOptions::default());
     let x = a.alloc(32).unwrap();
     a.write(x, 0, &[1, 2, 3]).unwrap();
@@ -306,7 +306,7 @@ fn payload_bounds_and_realloc() {
 }
 #[test]
 fn info_reports_mbc_sbc_and_per_instance_calls() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let options = AllocUtilOptions {
         sbct: 256,
         smbcs: 16 * 1024,
@@ -380,7 +380,7 @@ fn erl_eheap_defaults_match() {
 
 #[test]
 fn aoff_block_orders_follow_the_strategy() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     for (strategy, best_fit_block) in [
         (Strategy::Aoff, false),
         (Strategy::AoffCbf, true),
@@ -403,7 +403,7 @@ fn aoff_block_orders_follow_the_strategy() {
 #[test]
 #[ignore = "timing: cargo test --release -p arinsal_alloc fragment_cycle_bench -- --ignored --nocapture"]
 fn fragment_cycle_bench() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     for strategy in [Strategy::AoffCbf, Strategy::Aoff] {
         let mut allocator = AllocUtil::new(strategy, AllocUtilOptions::default());
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -443,7 +443,7 @@ fn fragment_cycle_bench() {
 
 #[test]
 fn randomized_operations_preserve_allocator_invariants() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     proptest!(ProptestConfig::with_cases(96), |(ops in proptest::collection::vec((0u8..3, 1u16..2048), 1..120))| {
         for strategy in [
             Strategy::BestFit,
@@ -504,7 +504,7 @@ fn randomized_operations_preserve_allocator_invariants() {
 /// bestfit trees, which the short proptest sequences rarely reach.
 #[test]
 fn many_blocks_keep_tree_invariants_for_tree_strategies() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     for strategy in [
         Strategy::BestFit,
         Strategy::AddressOrderBestFit,
@@ -579,7 +579,7 @@ fn otp_default_thresholds_are_read_from_erl() {
 
 #[test]
 fn ets_alloc_block_sizes_match_erl_differential() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     let eval = "\
 RowBytes = fun(TupleFn) -> \
 T = ets:new(t, [ordered_set]), \
@@ -658,7 +658,7 @@ fn blk_of(allocation: Allocation) -> usize {
 
 #[test]
 fn otp_header_layout_matches_arm64_abi() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     const WORD: usize = std::mem::size_of::<usize>();
     assert_eq!(erts_alcu_test(ABLK_HDR_SZ, 0, 0), WORD);
     assert_eq!(erts_alcu_test(UNIT_SZ, 0, 0), 8);
@@ -726,7 +726,7 @@ fn otp_header_layout_matches_arm64_abi() {
 
 #[test]
 fn aoff_carrier_header_holds_block_root_and_order() {
-    arinsal_alloc::typed::configure(1, 0).unwrap();
+    arinsal_alloc::typed::configure(1, 0);
     for (strategy, aobf, bf) in [
         (Strategy::Aoff, 0, 0),
         (Strategy::AoffCaobf, 1, 0),

@@ -74,9 +74,21 @@ pub struct ErtsPTabElementCommon {
 }
 
 impl ErtsPTabElementCommon {
+    /// The header of `erts_invalid_process` / `erts_invalid_port`: a static element whose
+    /// `common.id` is the invalid identifier, so a lookup that reaches it fails the id compare.
+    // Port of erts/emulator/beam/erl_process.c (erts_invalid_process) and io.c
+    // (erts_invalid_port), OTP-29.1.1.
+    pub const fn invalid(id: crate::Term) -> Self {
+        let element = Self::new();
+        Self {
+            id: AtomicU64::new(id.tagged_word()),
+            ..element
+        }
+    }
+
     /// A header in the state before `erts_ptab_new_element`: no id, no references, the live
     /// member of `u` empty.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             id: AtomicU64::new(0),
             refc: AtomicUsize::new(0),
@@ -85,9 +97,9 @@ impl ErtsPTabElementCommon {
                 alive: std::mem::ManuallyDrop::new(ErtsPTabAlive {
                     started_interval: AtomicU64::new(0),
                     reg: std::ptr::null_mut(),
-                    links: Default::default(),
-                    lt_monitors: Default::default(),
-                    monitors: Default::default(),
+                    links: crate::monitor_link::LinkTree::new(),
+                    lt_monitors: crate::monitor_link::TargetMonitorList::new(),
+                    monitors: crate::monitor_link::MonitorTree::new(),
                 }),
             }),
             tracee: ErtsTracee {
@@ -131,11 +143,12 @@ pub const PTAB_ID_DATA_SIZE: u32 = 60;
 pub const PTAB_ID_DATA_MASK: u64 = (1 << PTAB_ID_DATA_SIZE) - 1;
 /// Data of the invalid element; never handed out.
 pub const PTAB_INVALID_DATA: u64 = PTAB_ID_DATA_MASK;
-/// Slot value for an invalid element or a slot reserved by legacy insertion.
-pub const PTAB_INVALID_SLOT: *mut () = std::ptr::without_provenance_mut(usize::MAX);
 /// The tagged invalid process identifier, used by a phony process.
 // Port of erts/emulator/beam/erl_node_container_utils.h (ERTS_INVALID_PID), OTP-29.1.1.
 pub const INVALID_PID: crate::Term = crate::Term::pid_from_pixdata(PTAB_INVALID_DATA);
+/// The tagged invalid port identifier.
+// Port of erts/emulator/beam/erl_node_container_utils.h (ERTS_INVALID_PORT), OTP-29.1.1.
+pub const INVALID_PORT: crate::Term = crate::Term::port_from_pixdata(PTAB_INVALID_DATA);
 /// `erts_init_process_id`, assigned once before system processes and schedulers start.
 // Port of erts/emulator/beam/erl_init.c (erts_init_process_id, erl_start), OTP-29.1.1. It lives
 // here because `enc_term` (external.c) encodes it for every local fun and the crates that read
@@ -329,6 +342,9 @@ pub struct PtabIdRing {
     slot_count: u32,
     legacy: bool,
     invalid_pix: Option<u32>,
+    /// `ptab->r.o.invalid_element`: the static `erts_invalid_process` / `erts_invalid_port`
+    /// (null for a ring without slots).
+    invalid_element: Option<&'static ErtsPTabElementCommon>,
 }
 
 // Port of erts/emulator/beam/erl_ptab.c (last_data_cmp), OTP-29.1.1.
@@ -366,20 +382,34 @@ impl PtabIdRing {
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:359 (erts_ptab_init_table), OTP-29.1.1.
     pub fn new(allocation_type: ErtsAlcType, capacity: u32) -> Self {
-        Self::init_table(allocation_type, capacity, false, false)
+        Self::init_table(allocation_type, capacity, false, false, None)
     }
 
     /// Allocate the `tab` and `free_id_data` arrays in a single aligned block.
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:359 (erts_ptab_init_table), OTP-29.1.1.
-    pub fn new_table(allocation_type: ErtsAlcType, capacity: u32) -> Self {
-        Self::init_table(allocation_type, capacity, true, false)
+    pub fn new_table(
+        allocation_type: ErtsAlcType,
+        capacity: u32,
+        invalid_element: &'static ErtsPTabElementCommon,
+    ) -> Self {
+        Self::init_table(
+            allocation_type,
+            capacity,
+            true,
+            false,
+            Some(invalid_element),
+        )
     }
 
     /// Allocate the legacy `tab` array, with `free_id_data` unset.
     // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
-    pub fn new_legacy_table(allocation_type: ErtsAlcType, capacity: u32) -> Self {
-        Self::init_table(allocation_type, capacity, true, true)
+    pub fn new_legacy_table(
+        allocation_type: ErtsAlcType,
+        capacity: u32,
+        invalid_element: &'static ErtsPTabElementCommon,
+    ) -> Self {
+        Self::init_table(allocation_type, capacity, true, true, Some(invalid_element))
     }
 
     fn init_table(
@@ -387,6 +417,7 @@ impl PtabIdRing {
         capacity: u32,
         has_slots: bool,
         legacy: bool,
+        invalid_element: Option<&'static ErtsPTabElementCommon>,
     ) -> Self {
         let layout = PtabLayout::new(capacity);
         let slot_count = if has_slots { layout.max() } else { 0 };
@@ -405,6 +436,19 @@ impl PtabIdRing {
             tab_cache_lines,
             legacy,
         );
+        debug_assert!(invalid_element.is_none_or(|element| {
+            layout.pixdata2data(element.id.load(Ordering::Relaxed) >> 4) == PTAB_INVALID_DATA
+        }));
+        // erts_ptab_init_table: a full-size table points the slot of the invalid data at the
+        // invalid element, which reads as a slot being modified.
+        let invalid = invalid_element.map_or(std::ptr::null_mut(), |element| {
+            std::ptr::from_ref(element).cast_mut().cast()
+        });
+        if let (true, Some(pix)) = (has_slots, invalid_pix) {
+            let slot = &words[pix as usize / IX_PER_CACHE_LINE as usize].0
+                [pix as usize % IX_PER_CACHE_LINE as usize];
+            slot.store(invalid, Ordering::Release);
+        }
         Self {
             layout,
             limit: capacity.clamp(1, layout.max()),
@@ -416,6 +460,7 @@ impl PtabIdRing {
             slot_count,
             legacy,
             invalid_pix,
+            invalid_element,
         }
     }
 
@@ -435,6 +480,14 @@ impl PtabIdRing {
     /// Table geometry.
     pub fn layout(&self) -> PtabLayout {
         self.layout
+    }
+
+    /// `ptab->r.o.invalid_element`, the word a slot holds while it is reserved or parked.
+    pub fn invalid_element(&self) -> *mut () {
+        self.invalid_element
+            .map_or(std::ptr::null_mut(), |element| {
+                std::ptr::from_ref(element).cast_mut().cast()
+            })
     }
 
     /// Slot permanently taken by the invalid element, if any.
@@ -589,7 +642,7 @@ impl PtabIdRing {
                 && slot
                     .compare_exchange(
                         std::ptr::null_mut(),
-                        PTAB_INVALID_SLOT,
+                        self.invalid_element(),
                         Ordering::Release,
                         Ordering::Relaxed,
                     )
@@ -655,29 +708,29 @@ impl PtabIdRing {
     ///
     /// Port of erts/emulator/beam/erl_ptab.c:675 (erts_ptab_delete_element), OTP-29.1.1.
     pub fn release(&self, data: u64) {
-        if self.legacy {
-            self.count.fetch_sub(1, Ordering::Release);
-            return;
-        }
-        let max = u64::from(self.layout.max());
-        let mut data = (data + max) & PTAB_ID_DATA_MASK;
-        if data == PTAB_INVALID_DATA {
-            data = (data + max) & PTAB_ID_DATA_MASK;
-        }
-        loop {
-            let ix = self.fid_ix.fetch_add(1, Ordering::Release).wrapping_add(1);
-            let dix = self.layout.ix_to_free_id_data_ix(ix);
-            if self
-                .compare_exchange_ring_word(
-                    dix,
-                    PTAB_INVALID_DATA,
-                    data,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                break;
+        // `if (ptab->r.o.free_id_data)`: a legacy table has no ring; its slot was cleared
+        // and only `count` drops.
+        if !self.legacy {
+            let max = u64::from(self.layout.max());
+            let mut data = (data + max) & PTAB_ID_DATA_MASK;
+            if data == PTAB_INVALID_DATA {
+                data = (data + max) & PTAB_ID_DATA_MASK;
+            }
+            loop {
+                let ix = self.fid_ix.fetch_add(1, Ordering::Release).wrapping_add(1);
+                let dix = self.layout.ix_to_free_id_data_ix(ix);
+                if self
+                    .compare_exchange_ring_word(
+                        dix,
+                        PTAB_INVALID_DATA,
+                        data,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    break;
+                }
             }
         }
         self.count.fetch_sub(1, Ordering::Release);

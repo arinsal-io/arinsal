@@ -8,6 +8,7 @@ use crate::Process;
 use crate::natives::bif::{erts_bif_prep_error, erts_bif_yield_ret};
 use crate::node_tables;
 use crate::process::{Message, MessageNode};
+use arinsal_alloc::raw::BinaryView;
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_external::dist::{
     DistHeaderFinalize, ErtsDistOutputBuf, erts_encode_ext_dist_header_finalize,
@@ -706,41 +707,35 @@ pub(crate) fn put_data(p: &mut crate::CP<'_>, handle: Term, data: Term) -> Term 
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_NOTSUP);
     }
     dep.in_.fetch_add(1, Ordering::Relaxed);
-    let Ok(bin) = arinsal_term::raw::BinRef::try_from(data) else {
+    if data.classify() != TermKind::Bitstring {
         if data == Term::NIL {
             return Term::atom(arinsal_term::atoms::OK);
         }
         return badarg(p);
-    };
-    if !bin.bit_len().is_multiple_of(8) {
+    }
+    let pinned = arinsal_term::raw::erts_pin_bitstring(data);
+    if !pinned.size.is_multiple_of(8) {
         return badarg(p);
     }
-    // `bin = br ? br->val : NULL` for byte-aligned data; the Binary of a resource binary does
-    // not hold its bytes, so it is no `binp` for them.
-    let (bytes, binp): (std::borrow::Cow<'_, [u8]>, _) = match bin.bytes() {
-        Some(slice) => (
-            std::borrow::Cow::Borrowed(slice),
-            arinsal_term::binary_owner(data).filter(|owner| {
-                owner
-                    .flags()
-                    .is_some_and(|flags| flags & arinsal_alloc::typed::BIN_FLAG_MAGIC == 0)
-            }),
-        ),
-        None => {
-            // erts_get_aligned_binary_bytes.
-            use arinsal_drv::erl_io_queue::{IolistToBuf, erts_iolist_to_buf};
-            let mut buf = vec![0u8; bin.bit_len() >> 3];
-            match erts_iolist_to_buf(data, &mut buf) {
-                IolistToBuf::Ok(_) => (std::borrow::Cow::Owned(buf), None),
-                _ => return badarg(p),
-            }
-        }
+    let binp = if pinned.offset.is_multiple_of(8) {
+        arinsal_term::raw::pinned_bitstring_binary(&data)
+    } else {
+        None
     };
-    // erts_net_message: an empty binary is a tick.
-    if !bytes.is_empty() {
-        net_message_bytes(&dep, conn_id, binp, &bytes);
+    if arinsal_term::erl_bits::with_aligned_bytes(data, |bytes| {
+        let process = p.process();
+        process.erts_proc_unlock_main();
+        // erts_net_message: an empty binary is a tick.
+        if !bytes.is_empty() {
+            net_message_bytes(&dep, conn_id, binp, bytes);
+        }
+        process.erts_proc_lock_main();
+        bump_reds(p, 5);
+    })
+    .is_none()
+    {
+        return badarg(p);
     }
-    bump_reds(p, 5);
     Term::atom(arinsal_term::atoms::OK)
 }
 
@@ -752,7 +747,7 @@ pub(crate) fn put_data(p: &mut crate::CP<'_>, handle: Term, data: Term) -> Term 
 fn net_message_bytes(
     dep: &node_tables::DistEntry,
     connection_id: u32,
-    bin: Option<arinsal_term::OwnedBinaryRef>,
+    bin: Option<BinaryView<'_>>,
     bytes: &[u8],
 ) {
     use arinsal_external::external_dist::{
@@ -1540,7 +1535,7 @@ pub(crate) fn net_kernel_exited(p: &mut crate::CP<'_>, reason: Term) {
 pub(crate) fn ingest_port_data(
     dep: &node_tables::DistEntry,
     conn_id: u32,
-    bin: Option<arinsal_term::OwnedBinaryRef>,
+    bin: Option<BinaryView<'_>>,
     buf: &[u8],
 ) {
     dep.in_.fetch_add(1, Ordering::Relaxed);
@@ -3363,7 +3358,7 @@ pub(crate) fn dist_cmd(port: &crate::port::Port, initial_reds: i32) -> i32 {
     };
     if state == node_tables::ConnState::Exiting {
         crate::port::erts_deliver_port_exit(
-            port,
+            *port,
             port_id,
             Term::atom(arinsal_term::atoms::KILLED),
             false,

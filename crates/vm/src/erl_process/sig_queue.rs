@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn push_pop_and_append_keep_order_and_offsets() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
+        arinsal_alloc::typed::configure(1, 0);
         let mut first = ErtsSignalInQueue::new_unbound();
         first.init();
         let mut second = ErtsSignalInQueue::new_unbound();
@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn cleanup_frees_the_queued_values() {
-        arinsal_alloc::typed::configure(1, 0).unwrap();
+        arinsal_alloc::typed::configure(1, 0);
         let counter = std::sync::Arc::new(());
         struct Counted(#[allow(dead_code)] std::sync::Arc<()>);
         impl SignalHost for Counted {

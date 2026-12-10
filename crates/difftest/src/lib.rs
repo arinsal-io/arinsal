@@ -686,7 +686,7 @@ pub fn compare_with_stack(
     stack: bool,
 ) -> Result<(), Mismatch> {
     match (a, b) {
-        (CallResult::Ok(x), CallResult::Ok(y)) => cmp_term(x, y, mode, "result"),
+        (CallResult::Ok(x), CallResult::Ok(y)) => compare_term(x, y, mode, "result"),
         (
             CallResult::Exception {
                 class: ac,
@@ -702,10 +702,10 @@ pub fn compare_with_stack(
             if ac != bc {
                 return mismatch("exception class", ac, bc);
             }
-            cmp_term(ar, br, CompareMode::Exact, "exception reason")?;
+            compare_term(ar, br, CompareMode::Exact, "exception reason")?;
             if stack {
                 match (ast, bst) {
-                    (Some(x), Some(y)) => cmp_term(x, y, CompareMode::Exact, "stack top"),
+                    (Some(x), Some(y)) => compare_term(x, y, CompareMode::Exact, "stack top"),
                     (None, None) => Ok(()),
                     _ => mismatch("stack top", ast, bst),
                 }
@@ -793,12 +793,12 @@ fn pretty_result(result: &CallResult) -> String {
         CallResult::TransportError(error) => format!("transport error: {error}"),
     }
 }
-fn term_mismatch(path: &str, a: &OwnedTerm, b: &OwnedTerm) -> Result<(), Mismatch> {
-    Err(Mismatch {
+fn term_mismatch(path: Option<&str>, a: &OwnedTerm, b: &OwnedTerm) -> Result<(), Option<Mismatch>> {
+    Err(path.map(|path| Mismatch {
         path: path.into(),
         left: pretty(a),
         right: pretty(b),
-    })
+    }))
 }
 fn mismatch(path: &str, a: impl std::fmt::Debug, b: impl std::fmt::Debug) -> Result<(), Mismatch> {
     Err(Mismatch {
@@ -807,7 +807,29 @@ fn mismatch(path: &str, a: impl std::fmt::Debug, b: impl std::fmt::Debug) -> Res
         right: format!("{b:?}"),
     })
 }
-fn cmp_term(a: &OwnedTerm, b: &OwnedTerm, mode: CompareMode, path: &str) -> Result<(), Mismatch> {
+
+fn compare_term(
+    a: &OwnedTerm,
+    b: &OwnedTerm,
+    mode: CompareMode,
+    path: &str,
+) -> Result<(), Mismatch> {
+    cmp_term(a, b, mode, Some(path))
+        .map_err(|detail| detail.expect("comparison requested a report"))
+}
+
+fn exact_keys_match(a: &OwnedTerm, b: &OwnedTerm) -> bool {
+    cmp_term(a, b, CompareMode::Exact, None).is_ok()
+}
+
+// Match the terms in both cases. A key probe has no report destination because unequal keys
+// are expected during the search.
+fn cmp_term(
+    a: &OwnedTerm,
+    b: &OwnedTerm,
+    mode: CompareMode,
+    path: Option<&str>,
+) -> Result<(), Option<Mismatch>> {
     match (a, b) {
         (OwnedTerm::Int(x), OwnedTerm::Int(y)) if x == y => Ok(()),
         (OwnedTerm::BigInt(x), OwnedTerm::BigInt(y)) if x == y => Ok(()),
@@ -859,28 +881,26 @@ fn cmp_term(a: &OwnedTerm, b: &OwnedTerm, mode: CompareMode, path: &str) -> Resu
             },
         ) => {
             cmp_seq(xs, ys, mode, path, "element")?;
-            cmp_term(xt, yt, mode, path).map_err(|m| rebase(m, path, || format!("{path} → tail")))
+            cmp_term(xt, yt, mode, path)
+                .map_err(|m| rebase(m, path, |path| format!("{path} → tail")))
         }
         (OwnedTerm::Map(xs), OwnedTerm::Map(ys)) if xs.len() == ys.len() => {
             for (position, (k, v)) in xs.iter().enumerate() {
-                // Both maps come from the same term order, so the key is normally at the same
-                // position; a scan (which builds a mismatch report per miss) is only for maps
-                // that differ in order. Keys are unique under exact comparison.
-                let key_matches =
-                    |key: &OwnedTerm| cmp_term(k, key, CompareMode::Exact, "key").is_ok();
+                // Keys normally arrive in the same order. A reordered map needs a key search.
+                let key_matches = |key: &OwnedTerm| exact_keys_match(k, key);
                 let Some((_, other)) = ys
                     .get(position)
                     .filter(|(key, _)| key_matches(key))
                     .or_else(|| ys.iter().find(|(key, _)| key_matches(key)))
                 else {
-                    return Err(Mismatch {
+                    return Err(path.map(|path| Mismatch {
                         path: format!("{path} → key {}", pretty(k)),
                         left: pretty(v),
                         right: "missing".into(),
-                    });
+                    }));
                 };
                 cmp_term(v, other, mode, path)
-                    .map_err(|m| rebase(m, path, || format!("{path} → key {}", pretty(k))))?;
+                    .map_err(|m| rebase(m, path, |path| format!("{path} → key {}", pretty(k))))?;
             }
             Ok(())
         }
@@ -905,28 +925,37 @@ fn float_integer(value: f64) -> Option<arinsal_etf::BigInt> {
 }
 /// Move a mismatch found under `path` below `child`, which is formatted only for a report: a
 /// success must not build a path string per element.
-fn rebase(mut mismatch: Mismatch, path: &str, child: impl FnOnce() -> String) -> Mismatch {
+fn rebase(
+    mismatch: Option<Mismatch>,
+    path: Option<&str>,
+    child: impl FnOnce(&str) -> String,
+) -> Option<Mismatch> {
+    let (mut mismatch, path) = mismatch.zip(path)?;
     let suffix = mismatch
         .path
         .strip_prefix(path)
         .expect("a mismatch path starts with the path it was compared under");
-    mismatch.path = format!("{}{suffix}", child());
-    mismatch
+    mismatch.path = format!("{}{suffix}", child(path));
+    Some(mismatch)
 }
 
 fn cmp_seq(
     xs: &[OwnedTerm],
     ys: &[OwnedTerm],
     mode: CompareMode,
-    path: &str,
+    path: Option<&str>,
     name: &str,
-) -> Result<(), Mismatch> {
+) -> Result<(), Option<Mismatch>> {
     if xs.len() != ys.len() {
-        return mismatch(&format!("{path} → arity/length"), xs.len(), ys.len());
+        return Err(path.map(|path| Mismatch {
+            path: format!("{path} → arity/length"),
+            left: xs.len().to_string(),
+            right: ys.len().to_string(),
+        }));
     }
     for (i, (x, y)) in xs.iter().zip(ys).enumerate() {
         cmp_term(x, y, mode, path)
-            .map_err(|m| rebase(m, path, || format!("{path} → {name} {}", i + 1)))?;
+            .map_err(|m| rebase(m, path, |path| format!("{path} → {name} {}", i + 1)))?;
     }
     Ok(())
 }

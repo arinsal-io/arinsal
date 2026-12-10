@@ -199,7 +199,7 @@ fn queue_trace_messages<'a>(
     target: &'a crate::ProcRef,
     messages: &mut ErtsSignalInQueue,
     num_msgs: usize,
-    msgq: Option<crate::MsgqLock<'a>>,
+    mut msgq: Option<crate::MsgqLock<'a>>,
     esdp: Option<&ErtsSchedulerData>,
 ) {
     if sender == Some(target.pid()) {
@@ -222,9 +222,16 @@ fn queue_trace_messages<'a>(
     };
     let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
     let nonmsg = messages.has_non_messages();
-    match target.queue_messages(target.proc_state(), from, messages, num_msgs, msgq) {
+    // `receiver_locks`: enif_send's MSGQ stays held through the notify and is released at its
+    // `done:` label (erl_nif.c:1082-1086), after queue_messages returned.
+    let receiver_locks = if msgq.is_some() {
+        super::ERTS_PROC_LOCK_MSGQ
+    } else {
+        0
+    };
+    match target.queue_messages(target.proc_state(), from, messages, num_msgs, msgq.as_mut()) {
         Some(state) if nonmsg => target.erts_proc_notify_new_sig(state, psflg::ACTIVE),
-        Some(_) => target.erts_proc_notify_new_message(0),
+        Some(_) => target.erts_proc_notify_new_message(receiver_locks),
         None if nonmsg => {
             // erl_message.c::queue_messages restores the prepended pending signal
             // before cleaning up the messages to an exiting receiver.
@@ -241,6 +248,7 @@ fn queue_trace_messages<'a>(
         // exiting receiver drops.
         None => messages.erts_cleanup_messages::<crate::Event>(),
     }
+    drop(msgq);
 }
 
 pub(crate) fn flush_trace_messages(tracee: &Process, esdp: Option<&ErtsSchedulerData>) -> i32 {

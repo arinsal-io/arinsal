@@ -1394,9 +1394,7 @@ impl ErtsDistObufs {
                 let bin = if fix + 1 == fin.fragments {
                     bin.take().expect("one reference per fragment")
                 } else {
-                    bin.as_ref()
-                        .and_then(|bin| bin.try_clone())
-                        .expect("the signal's buffer is live while referenced")
+                    bin.as_ref().expect("one reference per fragment").clone()
                 };
                 ErtsDistOutputBuf {
                     bin,

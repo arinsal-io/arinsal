@@ -9,11 +9,12 @@ use crate::trace::ErtsTraceSession;
 use crate::trace::raw::SessionPointer;
 use arinsal_beamasm::common::beam_asm_h::ERTS_ASM_BP_FLAG_BP;
 use arinsal_term::{Atom, ErtsCodeMfa, Term};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 
 mod raw;
 pub(crate) use raw::GenericBp;
+use raw::{BpTimemTrace, TimemHash, TimemTrace, bp_calltrace_alloc, bp_calltrace_unref};
 
 // Port of erts/emulator/beam/beam_bp.c:55-66 (ERTS_BPF_*), OTP-29.1.1.
 pub(crate) const BPF_LOCAL_TRACE: u32 = 0x01;
@@ -218,11 +219,13 @@ pub(crate) fn erts_find_local_func(mfa: &ErtsCodeMfa) -> Option<usize> {
 
 /// The mutable tracer held by one function's meta breakpoint data.
 // Port of erts/emulator/beam/beam_bp.h (BpMetaTracer), OTP-29.1.1.
-pub(crate) struct MetaTracer {
+#[repr(C)]
+pub(crate) struct BpMetaTracer {
     tracer: crate::trace::AtomicErtsTracer,
+    refc: AtomicIsize,
 }
 
-impl MetaTracer {
+impl BpMetaTracer {
     /// The tracer word, valid until this thread's next thread progress.
     pub(crate) fn tracer(&self) -> arinsal_term::Term {
         self.tracer.load()
@@ -234,33 +237,21 @@ impl MetaTracer {
     }
 }
 
-fn new_meta_tracer(tracer: crate::trace::ErtsTracer) -> Arc<MetaTracer> {
-    Arc::new(MetaTracer {
-        tracer: crate::trace::AtomicErtsTracer::new(tracer),
-    })
-}
-
-/// Port of erts/emulator/beam/beam_bp.h (bp_pid_timem_hash_t's owner, BpTimemTrace),
-/// OTP-29.1.1: per-process call count and accumulated time or memory for one function, with
-/// one bucket hash per normal scheduler and a shared dirty-scheduler hash.
-pub(crate) struct TimemTrace {
-    threads: raw::TimemThreads,
+// Port of erts/emulator/beam/beam_bp.h (BpCount), OTP-29.1.1.
+#[repr(C)]
+struct BpCount {
+    acount: AtomicUsize,
+    refc: AtomicIsize,
 }
 
 /// `bp_pid_timem_bucket_t`; `pid` is the pid term, `NIL` in an empty bucket.
 // Port of erts/emulator/beam/beam_bp.h (bp_pid_timem_bucket_t), OTP-29.1.1.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct TimemBucket {
     pid: u64,
     count: i64,
     accumulator: i64,
-}
-
-/// `bp_pid_timem_hash_t`: open addressing with linear probing; `n` is `buckets.len()`.
-// Port of erts/emulator/beam/beam_bp.h (bp_pid_timem_hash_t), OTP-29.1.1.
-struct TimemHash {
-    used: usize,
-    buckets: Box<[TimemBucket]>,
 }
 
 // Port of erts/emulator/beam/beam_bp.c (bp_hash_alloc), OTP-29.1.1.
@@ -270,10 +261,7 @@ fn bp_hash_alloc(n: usize) -> TimemHash {
         count: 0,
         accumulator: 0,
     };
-    TimemHash {
-        used: 0,
-        buckets: vec![empty; n].into_boxed_slice(),
-    }
+    TimemHash::new(n, empty)
 }
 
 impl TimemHash {
@@ -287,46 +275,49 @@ impl TimemHash {
     #[cold]
     fn bp_hash_rehash(&mut self, n: usize) {
         let mut dst = bp_hash_alloc(n);
-        for bucket in &self.buckets {
+        let buckets = dst.buckets_mut();
+        for bucket in self.buckets() {
             if bucket.pid != Term::NIL.word() {
                 let mut hval = Self::hval(bucket.pid, n);
-                while dst.buckets[hval].pid != Term::NIL.word() {
+                while buckets[hval].pid != Term::NIL.word() {
                     hval = (hval + 1) % n;
                 }
-                dst.buckets[hval] = *bucket;
+                buckets[hval] = *bucket;
             }
         }
-        dst.used = self.used;
+        dst.set_used(self.used());
         *self = dst;
     }
 
     // Port of erts/emulator/beam/beam_bp.c (bp_hash_get), OTP-29.1.1.
     #[inline(always)]
     fn bp_hash_get(&mut self, pid: u64) -> Option<&mut TimemBucket> {
-        let n = self.buckets.len();
+        let buckets = self.buckets_mut();
+        let n = buckets.len();
         let mut hval = Self::hval(pid, n);
-        while self.buckets[hval].pid != pid {
-            if self.buckets[hval].pid == Term::NIL.word() {
+        while buckets[hval].pid != pid {
+            if buckets[hval].pid == Term::NIL.word() {
                 return None;
             }
             hval = (hval + 1) % n;
         }
-        Some(&mut self.buckets[hval])
+        Some(&mut buckets[hval])
     }
 
     // Port of erts/emulator/beam/beam_bp.c (bp_hash_put), OTP-29.1.1.
     fn bp_hash_put(&mut self, sitem: TimemBucket) {
         // Rehash a saturated hash.
-        if self.used as f32 / self.buckets.len() as f32 > 0.7_f32 {
-            self.bp_hash_rehash(self.buckets.len() * 2);
+        if self.used() as f32 / self.buckets().len() as f32 > 0.7_f32 {
+            self.bp_hash_rehash(self.buckets().len() * 2);
         }
-        let n = self.buckets.len();
+        let buckets = self.buckets_mut();
+        let n = buckets.len();
         let mut hval = Self::hval(sitem.pid, n);
-        while self.buckets[hval].pid != Term::NIL.word() {
+        while buckets[hval].pid != Term::NIL.word() {
             hval = (hval + 1) % n;
         }
-        self.buckets[hval] = sitem;
-        self.used += 1;
+        buckets[hval] = sitem;
+        self.set_used(self.used() + 1);
     }
 }
 
@@ -346,7 +337,7 @@ fn bp_hash_accum(hash: &mut Option<TimemHash>, sitem: TimemBucket) {
 // Port of erts/emulator/beam/beam_bp.c (erts_build_timem_info: the bucket walk), OTP-29.1.1.
 fn timem_items(tot: Option<TimemHash>) -> TimemSnapshot {
     tot.iter()
-        .flat_map(|hash| &hash.buckets)
+        .flat_map(TimemHash::buckets)
         .filter(|item| item.pid != Term::NIL.word())
         .map(|item| {
             let pid = Pid::from_term(arinsal_term::raw::term_from_bits(item.pid))
@@ -356,45 +347,34 @@ fn timem_items(tot: Option<TimemHash>) -> TimemSnapshot {
         .collect()
 }
 
-impl Default for TimemTrace {
-    // Port of erts/emulator/beam/beam_bp.c (bp_calltrace_alloc), OTP-29.1.1: one hash per normal
-    // scheduler plus the dirty-scheduler hash, each allocated on first use.
-    fn default() -> Self {
-        Self {
-            threads: raw::TimemThreads::new(crate::erts_no_schedulers() + 1),
-        }
-    }
-}
-
-impl TimemTrace {
+impl TimemTrace<'_> {
     /// `bp_hash_accum(&bdt->threads[six], &sitem)`: the hash of the scheduler that holds `six`.
     #[inline(always)]
     fn accum(&self, six: &raw::BpSchedIx<'_>, sitem: TimemBucket) {
-        self.threads
-            .with_hash(six, |hash| bp_hash_accum(hash, sitem));
+        self.with_hash(six, |hash| bp_hash_accum(hash, sitem));
     }
 
     /// The per-scheduler hashes collected into one. The caller is behind the thread progress
     /// barrier that ends every scheduler's accumulation, or the counters are paused.
     // Port of erts/emulator/beam/beam_bp.c (collect_timem_info and its callers), OTP-29.1.1.
-    pub(crate) fn snapshot(&self) -> TimemSnapshot {
+    fn snapshot(&self) -> TimemSnapshot {
         let mut tot = None;
-        self.threads
-            .for_each_item(|item| bp_hash_accum(&mut tot, item));
+        self.for_each_item(|item| bp_hash_accum(&mut tot, item));
         timem_items(tot)
     }
 }
 
 /// Port of erts/emulator/beam/beam_bp.h:75-83 (GenericBpData), OTP-29.1.1.
-#[derive(Clone, Default)]
+#[derive(Default)]
+#[repr(C)]
 pub(crate) struct GenericBpData {
     pub(crate) flags: u32,
     pub(crate) local_ms: Option<MatchProgram>,
     pub(crate) meta_ms: Option<MatchProgram>,
-    pub(crate) meta_tracer: Option<Arc<MetaTracer>>,
-    pub(crate) count: Option<Arc<AtomicU64>>,
-    pub(crate) time: Option<Arc<TimemTrace>>,
-    pub(crate) memory: Option<Arc<TimemTrace>>,
+    meta_tracer: Option<NonNull<BpMetaTracer>>,
+    count: Option<NonNull<BpCount>>,
+    time: Option<NonNull<BpTimemTrace>>,
+    memory: Option<NonNull<BpTimemTrace>>,
 }
 
 // Port of erts/emulator/beam/beam_bp.c (erts_bp_init, erts_commit_staged_bp), OTP-29.1.1.
@@ -522,17 +502,16 @@ fn set_function_break(
         let common = break_flags & bp.flags;
         // Only one kind of breakpoint is set per call, so the chain mirrors erts' else-if.
         if common & (BPF_LOCAL_TRACE | BPF_GLOBAL_TRACE) != 0 {
-            // The old match specification is replaced below.
+            bp.local_ms = None;
         } else if common & BPF_META_TRACE != 0 {
-            // The old match specification and tracer are replaced below.
+            bp.meta_ms = None;
+            raw::bp_meta_unref(bp.meta_tracer.take().unwrap());
         } else if common & BPF_COUNT != 0 {
             if count_op == BreakOp::Pause {
                 bp.flags &= !BPF_COUNT_ACTIVE;
             } else {
                 bp.flags |= BPF_COUNT_ACTIVE;
-                if let Some(count) = &bp.count {
-                    count.store(0, Ordering::Relaxed);
-                }
+                bp.count().store(0, Ordering::Relaxed);
             }
             return;
         } else if common & BPF_TIME_TRACE != 0 {
@@ -540,10 +519,7 @@ fn set_function_break(
                 bp.flags &= !BPF_TIME_TRACE_ACTIVE;
             } else {
                 bp.flags |= BPF_TIME_TRACE_ACTIVE;
-                if bp.time.is_some() {
-                    // Port of bp_hash_reset: a restart installs fresh per-scheduler hashes.
-                    bp.time = Some(Arc::new(TimemTrace::default()));
-                }
+                bp_hash_reset(&mut bp.time);
             }
             return;
         } else if common & BPF_MEM_TRACE != 0 {
@@ -551,9 +527,7 @@ fn set_function_break(
                 bp.flags &= !BPF_MEM_TRACE_ACTIVE;
             } else {
                 bp.flags |= BPF_MEM_TRACE_ACTIVE;
-                if bp.memory.is_some() {
-                    bp.memory = Some(Arc::new(TimemTrace::default()));
-                }
+                bp_hash_reset(&mut bp.memory);
             }
             return;
         }
@@ -561,13 +535,13 @@ fn set_function_break(
             bp.local_ms = match_spec.cloned();
         } else if break_flags & BPF_META_TRACE != 0 {
             bp.meta_ms = match_spec.cloned();
-            bp.meta_tracer = Some(new_meta_tracer(tracer.cloned().unwrap_or_default()));
+            bp.meta_tracer = Some(raw::bp_meta_alloc(tracer));
         } else if break_flags & BPF_COUNT != 0 {
-            bp.count = Some(Arc::new(AtomicU64::new(0)));
+            bp.count = Some(raw::bp_count_alloc());
         } else if break_flags & BPF_TIME_TRACE != 0 {
-            bp.time = Some(Arc::new(TimemTrace::default()));
+            bp.time = Some(bp_calltrace_alloc());
         } else if break_flags & BPF_MEM_TRACE != 0 {
-            bp.memory = Some(Arc::new(TimemTrace::default()));
+            bp.memory = Some(bp_calltrace_alloc());
         }
         bp.flags |= break_flags;
     });
@@ -593,18 +567,71 @@ fn clear_function_break_session(g: &raw::GenericBp, break_flags: u32) {
         }
         if common & BPF_META_TRACE != 0 {
             bp.meta_ms = None;
-            bp.meta_tracer = None;
+            raw::bp_meta_unref(bp.meta_tracer.take().unwrap());
         }
         if common & BPF_COUNT != 0 {
-            bp.count = None;
+            raw::bp_count_unref(bp.count.take().unwrap());
         }
         if common & BPF_TIME_TRACE != 0 {
-            bp.time = None;
+            bp_calltrace_unref(bp.time.take().unwrap());
         }
         if common & BPF_MEM_TRACE != 0 {
-            bp.memory = None;
+            bp_calltrace_unref(bp.memory.take().unwrap());
         }
     });
+}
+
+// Port of erts/emulator/beam/beam_bp.c (bp_hash_reset), OTP-29.1.1.
+fn bp_hash_reset(trace: &mut Option<NonNull<BpTimemTrace>>) {
+    bp_calltrace_unref(trace.take().unwrap());
+    *trace = Some(bp_calltrace_alloc());
+}
+
+// Port of erts/emulator/beam/beam_bp.c (consolidate_bp_data_session), OTP-29.1.1.
+fn consolidate_bp_data_session(src: &GenericBpData, dst: &mut GenericBpData) {
+    let flags = dst.flags;
+    if flags & (BPF_LOCAL_TRACE | BPF_GLOBAL_TRACE) != 0 {
+        dst.local_ms = None;
+    }
+    if flags & BPF_META_TRACE != 0 {
+        raw::bp_meta_unref(dst.meta_tracer.take().unwrap());
+        dst.meta_ms = None;
+    }
+    if flags & BPF_COUNT != 0 {
+        raw::bp_count_unref(dst.count.take().unwrap());
+    }
+    if flags & BPF_TIME_TRACE != 0 {
+        bp_calltrace_unref(dst.time.take().unwrap());
+    }
+    if flags & BPF_MEM_TRACE != 0 {
+        bp_calltrace_unref(dst.memory.take().unwrap());
+    }
+
+    let flags = src.flags;
+    dst.flags = flags;
+    if flags == 0 {
+        return;
+    }
+    if flags & (BPF_LOCAL_TRACE | BPF_GLOBAL_TRACE) != 0 {
+        dst.local_ms = src.local_ms.clone();
+    }
+    if flags & BPF_META_TRACE != 0 {
+        dst.meta_tracer = src.meta_tracer;
+        raw::erts_refc_inc(&dst.meta_tracer().refc, 1);
+        dst.meta_ms = src.meta_ms.clone();
+    }
+    if flags & BPF_COUNT != 0 {
+        dst.count = src.count;
+        raw::erts_refc_inc(&dst.bp_count().refc, 1);
+    }
+    if flags & BPF_TIME_TRACE != 0 {
+        dst.time = src.time;
+        raw::erts_refc_inc(dst.time().refc(), 1);
+    }
+    if flags & BPF_MEM_TRACE != 0 {
+        dst.memory = src.memory;
+        raw::erts_refc_inc(dst.memory().refc(), 1);
+    }
 }
 
 /// Make the staged breakpoint data active by advancing the node's breakpoint index.
@@ -904,6 +931,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGenericBreakpointFn =
     erts_generic_breakpoint;
 
 /// What `trace_info` reports about one function of one session.
+#[derive(Default)]
 pub(crate) struct FunctionInfo {
     /// Breakpoint flags of the session restricted to the ones the key asks for.
     pub(crate) got: u32,
@@ -946,35 +974,37 @@ pub(crate) fn prepare_timem_info(session: &ErtsTraceSession, ci: usize, want: u3
     };
     g.with_data_mut(erts_staging_bp_ix(), |data| {
         if want & WANT_TIME != 0 && data.flags & BPF_TIME_TRACE_ACTIVE != 0 {
-            data.time = Some(Arc::new(TimemTrace::default()));
+            bp_hash_reset(&mut data.time);
         }
         if want & WANT_MEMORY != 0 && data.flags & BPF_MEM_TRACE_ACTIVE != 0 {
-            data.memory = Some(Arc::new(TimemTrace::default()));
+            bp_hash_reset(&mut data.memory);
         }
     });
 }
 
 /// Collect the breakpoint's old counters after the active-slot barrier.
 // Port of erts/emulator/beam/beam_bp.c (erts_timem_info_collect), OTP-29.1.1.
-pub(crate) fn collect_timem_info(session: &ErtsTraceSession, ci: usize) -> TimemInfoSnapshot {
+pub(crate) fn collect_timem_info(
+    session: &ErtsTraceSession,
+    ci: usize,
+    want: u32,
+) -> TimemInfoSnapshot {
     let staging = erts_staging_bp_ix();
     let Some(g) = raw::staging_session(ci, SessionPointer::from_ref(session)) else {
         return (None, None);
     };
     let data = g.data(staging);
-    let time = (data.flags & BPF_TIME_TRACE_ACTIVE != 0)
-        .then(|| data.time.as_ref().map(|bdt| bdt.snapshot()))
-        .flatten();
-    let memory = (data.flags & BPF_MEM_TRACE_ACTIVE != 0)
-        .then(|| data.memory.as_ref().map(|bdt| bdt.snapshot()))
-        .flatten();
+    let time = (want & WANT_TIME != 0 && data.flags & BPF_TIME_TRACE_ACTIVE != 0)
+        .then(|| data.time().snapshot());
+    let memory = (want & WANT_MEMORY != 0 && data.flags & BPF_MEM_TRACE_ACTIVE != 0)
+        .then(|| data.memory().snapshot());
     (time, memory)
 }
 
 /// Move the counts of the temporary hashes into the active dirty hash and make both halves of
 /// the breakpoint use the active hashes again. The `trace:info` result does not include them.
 // Port of erts/emulator/beam/beam_bp.c (erts_timem_info_consolidate), OTP-29.1.1.
-pub(crate) fn consolidate_timem_info(session: &ErtsTraceSession, ci: usize) {
+pub(crate) fn consolidate_timem_info(session: &ErtsTraceSession, ci: usize, want: u32) {
     let (active, staging) = (erts_active_bp_ix(), erts_staging_bp_ix());
     let Some(g) = raw::staging_session(ci, SessionPointer::from_ref(session)) else {
         return;
@@ -982,22 +1012,19 @@ pub(crate) fn consolidate_timem_info(session: &ErtsTraceSession, ci: usize) {
     let active_data = g.data(active);
     let dirty = raw::acquire_dirty_bp_ix();
     g.with_data_mut(staging, |data| {
-        let consolidate = |temporary: &mut Option<Arc<TimemTrace>>,
-                           real: &Option<Arc<TimemTrace>>| {
-            if let (Some(temporary), Some(real)) = (temporary.as_mut(), real)
-                && !Arc::ptr_eq(temporary, real)
-            {
-                temporary
-                    .threads
-                    .for_each_item(|item| real.accum(&dirty, item));
-                *temporary = Arc::clone(real);
-            }
-        };
-        if active_data.flags & BPF_TIME_TRACE_ACTIVE != 0 {
-            consolidate(&mut data.time, &active_data.time);
+        if want & WANT_TIME != 0 && data.flags & BPF_TIME_TRACE_ACTIVE != 0 {
+            data.time()
+                .for_each_item(|item| active_data.time().accum(&dirty, item));
+            bp_calltrace_unref(data.time.take().unwrap());
+            data.time = active_data.time;
+            raw::erts_refc_inc(data.time().refc(), 2);
         }
-        if active_data.flags & BPF_MEM_TRACE_ACTIVE != 0 {
-            consolidate(&mut data.memory, &active_data.memory);
+        if want & WANT_MEMORY != 0 && data.flags & BPF_MEM_TRACE_ACTIVE != 0 {
+            data.memory()
+                .for_each_item(|item| active_data.memory().accum(&dirty, item));
+            bp_calltrace_unref(data.memory.take().unwrap());
+            data.memory = active_data.memory;
+            raw::erts_refc_inc(data.memory().refc(), 2);
         }
     });
 }
@@ -1017,44 +1044,49 @@ pub(crate) fn function_info(
         ci.and_then(|ci| {
             raw::chain(ci)
                 .find(|g| g.session == session)
-                .map(|g| g.data(ix).clone())
+                .map(|g| g.data(ix))
         })
-        .unwrap_or_default()
     };
-    // The code's breakpoint data, with the global call trace of the export entry on top.
-    let mut bp = data_of(local_ci);
-    let global = data_of(export_ci);
-    if global.flags & BPF_GLOBAL_TRACE != 0 {
-        bp.flags |= global.flags;
-        bp.local_ms = global.local_ms;
+    if want & BPF_GLOBAL_TRACE != 0
+        && let Some(global) = data_of(export_ci).filter(|data| data.flags & BPF_GLOBAL_TRACE != 0)
+    {
+        return FunctionInfo {
+            got: BPF_GLOBAL_TRACE,
+            local_ms: global.local_ms.clone(),
+            ..Default::default()
+        };
     }
-    let mut got = bp.flags & want;
-    if got & BPF_GLOBAL_TRACE != 0 {
-        got = BPF_GLOBAL_TRACE;
-    }
-    let time = (got & BPF_TIME_TRACE != 0 && bp.flags & BPF_TIME_TRACE_ACTIVE == 0)
-        .then(|| bp.time.as_ref().map(|bdt| bdt.snapshot()))
-        .flatten();
-    let memory = (got & BPF_MEM_TRACE != 0 && bp.flags & BPF_MEM_TRACE_ACTIVE == 0)
-        .then(|| bp.memory.as_ref().map(|bdt| bdt.snapshot()))
-        .flatten();
+    let Some(bp) = data_of(local_ci) else {
+        return FunctionInfo::default();
+    };
+    let flags = bp.flags;
+    let got = flags & want;
+    let time = (got & BPF_TIME_TRACE != 0 && flags & BPF_TIME_TRACE_ACTIVE == 0)
+        .then(|| bp.time().snapshot());
+    let memory = (got & BPF_MEM_TRACE != 0 && flags & BPF_MEM_TRACE_ACTIVE == 0)
+        .then(|| bp.memory().snapshot());
     FunctionInfo {
         got,
-        counters_active: bp.flags
+        counters_active: flags
             & ((BPF_TIME_TRACE_ACTIVE | BPF_MEM_TRACE_ACTIVE)
                 & ((want & BPF_TIME_TRACE) << 1 | (want & BPF_MEM_TRACE) << 1))
             != 0,
-        local_ms: bp.local_ms.clone(),
-        meta_ms: bp.meta_ms.clone(),
-        meta: bp
-            .meta_tracer
-            .as_ref()
-            .map(|meta| crate::trace::ErtsTracer::new(meta.tracer()))
-            .unwrap_or_default(),
-        count: bp
-            .count
-            .as_ref()
-            .map_or(0, |count| count.load(Ordering::Relaxed)),
+        local_ms: (got & BPF_LOCAL_TRACE != 0)
+            .then(|| bp.local_ms.clone())
+            .flatten(),
+        meta_ms: (got & BPF_META_TRACE != 0)
+            .then(|| bp.meta_ms.clone())
+            .flatten(),
+        meta: if got & BPF_META_TRACE != 0 {
+            crate::trace::ErtsTracer::new(bp.meta_tracer().tracer())
+        } else {
+            crate::trace::ErtsTracer::nil()
+        },
+        count: if got & BPF_COUNT != 0 {
+            bp.count().load(Ordering::Relaxed) as u64
+        } else {
+            0
+        },
         time,
         memory,
     }
@@ -1239,13 +1271,13 @@ fn get_timem_break(
     session: SessionPointer,
     ci: usize,
     psd_ix: usize,
-) -> Option<&'static TimemTrace> {
+) -> Option<TimemTrace<'static>> {
     let g = raw::chain(ci).find(|g| g.session == session)?;
     let bp = g.data(erts_active_bp_ix());
     if psd_ix == crate::proc_create::raw::ERTS_PSD_CALL_TIME_BP {
-        (bp.flags & BPF_TIME_TRACE != 0).then_some(bp.time.as_deref())?
+        (bp.flags & BPF_TIME_TRACE != 0).then(|| bp.time())
     } else {
-        (bp.flags & BPF_MEM_TRACE != 0).then_some(bp.memory.as_deref())?
+        (bp.flags & BPF_MEM_TRACE != 0).then(|| bp.memory())
     }
 }
 
@@ -1260,7 +1292,7 @@ pub(crate) fn erts_trace_call_acc(
     info: usize,
     accum: impl FnOnce(Option<i64>) -> i64,
     psd_ix: usize,
-    bdt: &TimemTrace,
+    bdt: TimemTrace<'_>,
 ) -> Option<usize> {
     let pid = p
         .heap()

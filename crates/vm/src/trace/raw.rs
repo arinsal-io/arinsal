@@ -832,6 +832,7 @@ fn free_tracer(data: *mut ()) {
 // Port of erts/emulator/beam/beam_bp.h (BpMetaTracer), beam_bp.c (do_session_breakpoint, the
 // meta tracer cmpxchg) and erl_trace.h (ErtsTraceSession tracer, new_procs_tracer,
 // new_ports_tracer: plain `ErtsTracer` words), OTP-29.1.1.
+#[repr(transparent)]
 pub(crate) struct AtomicErtsTracer(AtomicU64);
 
 impl AtomicErtsTracer {

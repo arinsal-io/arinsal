@@ -73,7 +73,12 @@ fn peek_message(p: &mut crate::CP<'_>) -> (bool, Term) {
 #[test]
 fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
     let mut process = crate::boot::test_empty_process();
-    process.c_p().init_off_heap_msgq();
+    // An off-heap process as erl_create_process sets it: the queue mode and the state bit.
+    process.heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ;
+    process.heap.abi.state.store(
+        crate::psflg::OFF_HEAP_MSGQ,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let heap_words = process.heap.total_heap_size_words();
     process.msgq().push_message(envelope()).unwrap();
 

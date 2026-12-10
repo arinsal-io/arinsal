@@ -208,14 +208,10 @@ pub fn reference_strategy(
 fn unique_map(entries: Vec<(OwnedTerm, OwnedTerm)>) -> OwnedTerm {
     let mut unique: Vec<(OwnedTerm, OwnedTerm)> = Vec::new();
     for (key, value) in entries {
-        if let Some((_, prior)) = unique.iter_mut().find(|(old, _)| {
-            crate::compare(
-                &crate::CallResult::Ok(old.clone()),
-                &crate::CallResult::Ok(key.clone()),
-                crate::CompareMode::Exact,
-            )
-            .is_ok()
-        }) {
+        if let Some((_, prior)) = unique
+            .iter_mut()
+            .find(|(old, _)| crate::exact_keys_match(old, &key))
+        {
             *prior = value;
         } else {
             unique.push((key, value));

@@ -104,7 +104,7 @@ pub(crate) fn deliver_data(
             let node = Message::alloc_message_fragment(port_term, need, false, |fragment| {
                 fragment.build_message_heap(build)
             });
-            trace_port_send(port, owner, node.message_words().term, true);
+            trace_port_send(*port, owner, node.message_words().term, true);
             let _ = scheduler.erts_queue_message(receiver, 0, node);
         } else {
             Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
@@ -122,7 +122,7 @@ pub(crate) fn deliver_eof(port: &crate::drv::Port) {
             port.id(),
             handle.owner_pid(),
             arinsal_term::atoms::EOF,
-            Some(handle),
+            Some(*handle),
         );
     }
 }
@@ -137,18 +137,18 @@ pub(crate) fn exit(port: &crate::drv::Port, reason: crate::drv::ExitReason) {
         crate::drv::ExitReason::Atom(name) => atom_dyn(&name),
     };
     let handle = port;
-    erts_deliver_port_exit(handle, handle.id(), reason, false, false);
+    erts_deliver_port_exit(*handle, handle.id(), reason, false, false);
 }
 
 // Port of erts/emulator/beam/io.c:3792 (erts_terminate_port), OTP-29.1.1.
 pub(crate) fn terminate_port(port: &crate::drv::Port) {
-    super::terminate_port(port);
+    super::terminate_port(*port);
 }
 
 pub(crate) fn unlink_connected(port: &crate::drv::Port) {
     {
         let handle = port;
-        unlink_proc(handle, handle.owner_pid());
+        unlink_proc(*handle, handle.owner_pid());
     }
 }
 
@@ -200,7 +200,7 @@ pub(crate) fn deliver_vec(
             let node = Message::alloc_message_fragment(port_term, need, false, |fragment| {
                 fragment.build_message_heap(build)
             });
-            trace_port_send(port, owner, node.message_words().term, true);
+            trace_port_send(*port, owner, node.message_words().term, true);
             let _ = scheduler.erts_queue_message(receiver, 0, node);
         } else {
             Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
@@ -245,7 +245,7 @@ pub(crate) fn deliver_term(
             |heap| drv_term::build(spec, checked, heap).ok(),
             |node, locks| {
                 if trace_send {
-                    trace_port_send(port, target, node.message_words().term, true);
+                    trace_port_send(*port, target, node.message_words().term, true);
                 }
                 let _ = scheduler.erts_queue_message(receiver, locks, node);
             },
@@ -263,7 +263,7 @@ pub(crate) fn deliver_term(
         let Ok(term) = drv_term::build(spec, checked, &mut factory) else {
             return -1;
         };
-        trace_port_send(port, target, term, false);
+        trace_port_send(*port, target, term, false);
     }
     0
 }
@@ -302,22 +302,22 @@ pub(crate) fn profile_runnable_port(port: &crate::drv::Port, active: bool) {
 /// (`no_timeout_callback` by default), so a valid port never fails.
 // Port of erts/emulator/beam/io.c (driver_set_timer), OTP-29.1.1.
 pub(crate) fn driver_set_timer(prt: &crate::drv::Port, time: u64) {
-    crate::erl_process::timer::erts_set_port_timer(prt, time as i64);
+    crate::erl_process::timer::erts_set_port_timer(*prt, time as i64);
 }
 
 // Port of erts/emulator/beam/io.c (driver_cancel_timer), OTP-29.1.1.
 pub(crate) fn driver_cancel_timer(prt: &crate::drv::Port) {
-    crate::erl_process::timer::erts_cancel_port_timer(prt);
+    crate::erl_process::timer::erts_cancel_port_timer(*prt);
 }
 
 /// `driver_read_timer`: the milliseconds left, 0 without a timer.
 // Port of erts/emulator/beam/io.c (driver_read_timer), OTP-29.1.1.
 pub(crate) fn driver_read_timer(prt: &crate::drv::Port) -> u64 {
-    crate::erl_process::timer::erts_read_port_timer(prt).max(0) as u64
+    crate::erl_process::timer::erts_read_port_timer(*prt).max(0) as u64
 }
 
 pub(crate) fn release_port(port: &crate::drv::Port) {
-    raw::schedule_release_port(port);
+    raw::schedule_release_port(*port);
 }
 
 // `driver_monitor_process`, `driver_demonitor_process` and `driver_get_monitored_process` run
@@ -420,27 +420,24 @@ pub(crate) fn init_ack(port: &crate::drv::Port, reply: crate::drv::InitAck) {
             crate::drv::StartError::Badarg => "badarg".to_owned(),
         })),
     };
-    send_open_reply(handle, result);
+    send_open_reply(*handle, result);
 }
 
 /// `driver_create_port(creator, owner, name, drv_data)`: a port of the creator's driver owned
 /// by and linked to `owner`, locked by this thread until the creator's callback returns
-/// (`erts_port_handle_xports`). `install_drv_data` sets `prt->drv_data`.
+/// (`erts_port_handle_xports`).
 // Port of erts/emulator/beam/io.c:781 (driver_create_port), OTP-29.1.1.
-pub(crate) fn create_port(
+pub(crate) fn driver_create_port(
     creator: &crate::drv::Port,
     owner: u64,
     name: &str,
-    install_drv_data: impl FnOnce(&crate::drv::PortRef),
+    drv_data: usize,
 ) -> Option<crate::drv::PortRef> {
     if arinsal_erts_process::erts_get_scheduler_id() == 0 {
         return None;
     }
-    let scheduler = crate::erl_process::erts_scheduler_if_started()?;
+    let scheduler = crate::erl_process::erts_scheduler();
     let owner = Pid::from_data(owner);
-    if !scheduler.lookup(owner) {
-        return None;
-    }
     let driver = creator.drv_ptr();
     let list = crate::drv::io::driver_list_read();
     if !list.driver_ok(&driver) {
@@ -452,48 +449,43 @@ pub(crate) fn create_port(
     }
     drop(list);
     let parallelism = creator.sched_flags() & crate::drv::port_task::PTS_FLG_PARALLELISM != 0;
-    let Some(handle) = make_driver_handle(owner, name.as_bytes().to_vec(), driver) else {
+    let Some(handle) = make_driver_handle(owner, name.as_bytes(), driver) else {
         crate::ddll::port_closed(&driver);
+        crate::ddll::dereference_referenced(scheduler, &driver);
         return None;
     };
-    let drv_port: &Port = &handle;
-    let port = raw::publish_created_port(
-        creator,
-        &handle,
-        || {
-            drv_port.set_parallelism(parallelism);
-            let id = erts_port().new_port_element(&handle);
-            if id.is_none() {
-                crate::ddll::port_closed(&driver);
-            }
-            id
-        },
-        |port_id| {
-            drv_port.create_port_state();
-            // io.c:838 (driver_create_port): the port's half of the owner link, inserted once the
-            // port is in the table.
-            drv_port.links().with(drv_port, |links| {
-                links.insert(crate::proc_create::port_peer_link(owner));
-            });
-            crate::trace::port_opened(drv_port);
-            // io.c (driver_create_port): a failed link still releases the port's
-            // driver reference through the normal erts_port_free path.
-            let proc_lnk = crate::proc_create::ProcessMonitorData::link_signal(
-                crate::proc_create::port_link(port_id),
-            );
-            if crate::erts_proc_sig_send_link(None, port_id, owner, proc_lnk).is_err() {
-                drv_port
-                    .links()
-                    .with(drv_port, |links| links.remove(owner.into()));
-                crate::ddll::port_closed(&driver);
-                kill_port(drv_port);
-                return None;
-            }
-            Some(drv_port.arc())
-        },
-    )?;
-    install_drv_data(&port);
-    Some(port)
+    let drv_port: Port = *handle;
+    let guard = drv_port
+        .has_port_specific_lock()
+        .then(|| drv_port.lock().lock());
+    let Some(port_id) = create_port(&handle, parallelism) else {
+        drop(guard);
+        handle.free_unpublished();
+        crate::ddll::port_closed(&driver);
+        crate::ddll::dereference_referenced(scheduler, &driver);
+        return None;
+    };
+    // io.c:838 (driver_create_port): the port's half of the owner link, inserted once the
+    // port is in the table.
+    drv_port.links().with(drv_port, |links| {
+        links.insert(crate::proc_create::port_peer_link(owner));
+    });
+    // A failed link releases the port's driver reference through erts_port_free.
+    let proc_lnk =
+        crate::proc_create::ProcessMonitorData::link_signal(crate::proc_create::port_link(port_id));
+    if crate::erts_proc_sig_send_link(None, port_id, owner, proc_lnk).is_err() {
+        drv_port
+            .links()
+            .with(drv_port, |links| links.remove(owner.into()));
+        crate::ddll::port_closed(&driver);
+        kill_port(drv_port);
+        return None;
+    }
+    if let Some(guard) = guard {
+        creator.add_xport(drv_port, guard);
+    }
+    drv_port.adopt(drv_data);
+    Some(drv_port.arc())
 }
 
 mod io_bytes_raw;

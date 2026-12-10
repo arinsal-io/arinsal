@@ -10,13 +10,11 @@ use std::alloc::{Layout, handle_alloc_error};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
-use std::sync::Arc;
 
-use crate::bits::{RefcBinary, WritableBinary};
 use crate::heap::ErlOffHeap;
 use crate::{HeapAlloc, MagicBin, Node};
 use arinsal_alloc::raw::OwnedBinaryRef;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 
 /// erts `ErlHeapFragment`. The words follow the header in the same block.
 #[repr(C)]
@@ -106,20 +104,18 @@ impl HeapFrag {
     // beam_file.c:1350-1359 (new_literal_fragment), OTP-29.1.1.
     fn new_tmp_buffer(size: usize, used: usize, alloc_type: ErtsAlcType) -> Self {
         debug_assert!(used <= size);
-        let words = HEAP_FRAG_MEM_OFFSET
-            .checked_div(std::mem::size_of::<u64>())
-            .and_then(|header| header.checked_add(size))
+        let bytes = size
+            .checked_mul(size_of::<u64>())
+            .and_then(|bytes| HEAP_FRAG_MEM_OFFSET.checked_add(bytes))
             .expect("temporary heap fragment allocation size fits");
-        let mut block = AllocBlock::new(alloc_type, words).expect("temporary heap fragment");
-        let pointer = block.as_mut_ptr().cast::<ErlHeapFragment>();
-        let frag = Self(NonNull::new(pointer).expect("temporary heap fragment is allocated"));
+        let block = erts_alloc_fnf(alloc_type, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(alloc_type, bytes));
+        let frag = Self(block.cast());
         frag.store(NEXT, 0);
         frag.store(OFF_HEAP_FIRST, 0);
         frag.store(OFF_HEAP_OVERHEAD, 0);
         frag.store(ALLOC_SIZE, size as u64);
         frag.store(USED_SIZE, used as u64);
-        let transferred = block.into_raw();
-        assert_eq!(transferred.as_ptr().cast::<ErlHeapFragment>(), pointer);
         frag
     }
 
@@ -128,13 +124,7 @@ impl HeapFrag {
     // Port of erts/emulator/beam/erl_message.c:1618-1627 (`erts_factory_undo`) and
     // beam_file.c:1361-1371 (free_literal_fragment), OTP-29.1.1.
     fn free_tmp_buffer(self, alloc_type: ErtsAlcType) {
-        let words = (HEAP_FRAG_MEM_OFFSET / std::mem::size_of::<u64>())
-            .checked_add(self.alloc_size())
-            .expect("temporary heap fragment allocation size fits");
-        let pointer = self.0.cast::<u8>();
-        // SAFETY: this fragment was transferred from one `AllocBlock::new(alloc_type, words)`,
-        // remains on the unique factory or literal fragment chain, and is removed before freeing.
-        drop(unsafe { AllocBlock::from_raw(pointer, alloc_type, words) });
+        erts_free(alloc_type, self.0.cast());
     }
 
     /// The header word at byte offset `field`; the handle names a live fragment.
@@ -347,10 +337,6 @@ impl HeapAlloc for TemporaryHeapFactory<'_> {
         Some(self.produce(words, extra))
     }
 
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        drop(binary);
-    }
-
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -363,13 +349,9 @@ impl HeapAlloc for TemporaryHeapFactory<'_> {
         crate::heap::store(bin_ref.wrapping_add(2), ohp.first as u64);
         ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         ohp.overhead = ohp.overhead.saturating_add(overhead_words);
-    }
-
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        drop(binary);
     }
 
     fn supports_writable_binary(&self) -> bool {
@@ -580,10 +562,6 @@ impl HeapAlloc for HeapFragsFactory {
         Some(self.produce(words, extra))
     }
 
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        drop(binary);
-    }
-
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -595,13 +573,9 @@ impl HeapAlloc for HeapFragsFactory {
         crate::heap::store(bin_ref.wrapping_add(2), ohp.first as u64);
         ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         ohp.overhead = ohp.overhead.saturating_add(overhead_words);
-    }
-
-    fn retain_writable_binary(&mut self, binary: Arc<WritableBinary>) {
-        drop(binary);
     }
 
     fn supports_writable_binary(&self) -> bool {
@@ -636,10 +610,6 @@ impl HeapAlloc for DummyHeapFactory {
 
     fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
         assert_eq!(endp, ptr, "Invalid factory mode FACTORY_CLOSED");
-    }
-
-    fn retain_binary(&mut self, _binary: Arc<RefcBinary>) {
-        panic!("Invalid factory mode {}", "FACTORY_CLOSED")
     }
 
     fn link_node(&mut self, _thing: *mut u64, _node: Node) {

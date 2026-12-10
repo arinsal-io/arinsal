@@ -12,13 +12,12 @@ use crate::raw::{
     load, message_fragment_alloc_size, message_fragment_mem, message_fragment_used_size, store,
     term_from_bits,
 };
-use crate::{HeapAlloc, MagicBin, Node, OwnedBinaryRef, ProcessHeap, RefcBinary, Term};
+use crate::{HeapAlloc, MagicBin, Node, OwnedBinaryRef, ProcessHeap, Term};
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A reserved `hp` range and its `ErlOffHeap`, as returned by `erts_alloc_message_heap`.
@@ -153,8 +152,6 @@ impl HeapAlloc for MessageHeapBuilder<'_> {
         }
     }
 
-    fn retain_binary(&mut self, _binary: Arc<RefcBinary>) {}
-
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -166,7 +163,7 @@ impl HeapAlloc for MessageHeapBuilder<'_> {
         store(bin_ref.wrapping_add(2).addr(), ohp.first as u64);
         ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         ohp.overhead = ohp.overhead.saturating_add(overhead_words);
     }

@@ -1,8 +1,53 @@
 //! Raw libc wrappers used by `inet_drv` / `inet_udp`.
 // Port of erts/emulator/drivers/common/inet_drv.c (`sock_setopt`, `sock_getopt`,
-// `inet_ctl_open` `HAVE_SETNS`), OTP-29.1.1.
+// `inet_ctl_open`, and binary buffer management), OTP-29.1.1.
 
+use arinsal_drv::erl_drv_thread::{ErlDrvTSDKey, erl_drv_tsd_get, erl_drv_tsd_set};
+use std::ffi::c_char;
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::os::fd::RawFd;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use crate::drv::{ErlDrvBinary, binary, mem};
+use crate::inet_drv::{InetDescriptor, MultiTimerData, TcpDescriptor};
+use crate::inet_udp::UdpDescriptor;
+
+/// Copy a payload into a reserved range of a control buffer, which may be uninitialized.
+// Port of erts/emulator/drivers/common/inet_drv.c (ctl_reply), OTP-29.1.1.
+pub(crate) fn write_control(dst: *mut c_char, offset: usize, bytes: &[u8]) {
+    let at = dst.cast::<MaybeUninit<u8>>().wrapping_add(offset);
+    mem::slice_mut(at, bytes.len()).write_copy_of_slice(bytes);
+}
+
+/// `sysconf(_SC_IOV_MAX)` of `inet_init`.
+pub(crate) fn sysconf_iov_max() -> libc::c_long {
+    // SAFETY: sysconf only reads a system limit.
+    unsafe { libc::sysconf(libc::_SC_IOV_MAX) }
+}
+
+/// A pending async request holds its timeout value until it enters the multi-accept queue.
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_async_op.tmo), OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) union InetAsyncTmo {
+    pub(crate) value: u32,
+    pub(crate) mtd: *mut MultiTimerData,
+}
+
+impl InetAsyncTmo {
+    pub(crate) fn value(self) -> u32 {
+        // SAFETY: the single-op queue initializes `value` until moving the op to multi-accept.
+        unsafe { self.value }
+    }
+
+    pub(crate) fn mtd(self) -> *mut MultiTimerData {
+        // SAFETY: every multi-accept queue insertion initializes the timer pointer.
+        unsafe { self.mtd }
+    }
+}
 
 pub(crate) fn sock_setopt(
     fd: RawFd,
@@ -61,23 +106,173 @@ pub(crate) fn close_eintr(fd: RawFd) {
     }
 }
 
-/// `get_bufstk`: the calling thread's inet buffer stack, stored under `key` in the driver
-/// thread-specific data and allocated on first use; `f` runs with it.
-// Port of erts/emulator/drivers/common/inet_drv.c:2048 (get_bufstk), OTP-29.1.1.
-pub(crate) fn with_bufstk<T: Default, R>(
-    key: arinsal_drv::erl_drv_thread::ErlDrvTSDKey,
-    f: impl FnOnce(&mut T) -> R,
-) -> R {
-    use arinsal_drv::erl_drv_thread::{erl_drv_tsd_get, erl_drv_tsd_set};
-    let mut bs = erl_drv_tsd_get(key).cast::<T>();
-    if bs.is_null() {
-        bs = Box::into_raw(Box::<T>::default());
-        erl_drv_tsd_set(key, bs.cast());
+/// One owned `ErlDrvBinary*`. The descriptor and buffer stack transfer the same reference.
+// Port of erts/emulator/beam/io.c (driver_alloc_binary, driver_realloc_binary,
+// driver_binary_get_refc, driver_free_binary), OTP-29.1.1.
+#[repr(transparent)]
+pub(crate) struct DrvBinary(NonNull<ErlDrvBinary>);
+
+impl DrvBinary {
+    /// `driver_alloc_binary`.
+    pub(crate) fn alloc(size: usize) -> Option<Self> {
+        NonNull::new(binary::alloc_binary(size)).map(Self)
     }
-    // SAFETY: the pointer under `key` is this thread's own stack, set above from a `Box<T>`
-    // and never freed (erts keeps it for the thread's life); only this thread reads it, and
-    // `f` cannot reach `with_bufstk` again, so the borrow is exclusive.
-    f(unsafe { &mut *bs })
+
+    /// `driver_realloc_binary` leaves the old allocation with the caller on failure.
+    pub(crate) fn realloc_fnf(&mut self, size: usize) -> bool {
+        let Some(bin) = NonNull::new(binary::realloc_binary(self.as_ptr(), size)) else {
+            return false;
+        };
+        self.0 = bin;
+        true
+    }
+
+    /// The driver binary address for `LOAD_BINARY` and `driver_output_binary`.
+    pub(crate) fn as_ptr(&self) -> *mut ErlDrvBinary {
+        self.0.as_ptr()
+    }
+
+    /// `ErlDrvBinary.orig_bytes`, the base address for inet's receive cursors.
+    pub(crate) fn bytes_ptr(&self) -> *mut u8 {
+        binary::bytes_ptr(self.as_ptr())
+    }
+
+    /// `ErlDrvBinary.orig_size`.
+    pub(crate) fn len(&self) -> usize {
+        // SAFETY: this owner keeps the binary's initialized header live.
+        unsafe { (*self.as_ptr()).orig_size as usize }
+    }
+
+    /// `driver_binary_get_refc`.
+    pub(crate) fn refc(&self) -> isize {
+        binary::get_refc(self.as_ptr())
+    }
+
+    /// The portion of the payload already filled by the driver.
+    pub(crate) fn bytes(&self, range: Range<usize>) -> &[u8] {
+        // SAFETY: the owned allocation contains orig_size payload bytes. Inet passes its
+        // initialized receive or packet range, and indexing bounds it to that allocation.
+        unsafe {
+            let payload = std::slice::from_raw_parts(
+                binary::bytes_ptr(self.as_ptr()).cast::<MaybeUninit<u8>>(),
+                self.len(),
+            );
+            let bytes = &payload[range];
+            std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), bytes.len())
+        }
+    }
+
+    /// The driver binary payload while this reference is its sole owner.
+    pub(crate) fn bytes_mut_unique(&mut self) -> Option<&mut [MaybeUninit<u8>]> {
+        (self.refc() == 1)
+            .then(|| mem::slice_mut(binary::bytes_ptr(self.as_ptr()).cast(), self.len()))
+    }
+}
+
+impl Drop for DrvBinary {
+    fn drop(&mut self) {
+        binary::free_binary(self.as_ptr());
+    }
+}
+
+const INET_DRV_CACHE_LINE_SIZE: usize = 64;
+const BUFFER_STACK_SIZE: i32 = 14;
+const BUFFER_STACK_MAX_MEM_SIZE: i32 = 1024 * 1024;
+
+/// Driver thread-specific key for the inet buffer stack, created by `inet_init`.
+// Port of erts/emulator/drivers/common/inet_drv.c:2034 (buffer_stack_key), OTP-29.1.1.
+pub(crate) static BUFFER_STACK_KEY: AtomicI32 = AtomicI32::new(-1);
+
+// Port of erts/emulator/drivers/common/inet_drv.c:2036 (InetDrvBufStkBase, InetDrvBufStk),
+// OTP-29.1.1.
+#[repr(C)]
+struct InetDrvBufStkBase {
+    mem_size: i32,
+    pos: i32,
+    stk: [MaybeUninit<DrvBinary>; BUFFER_STACK_SIZE as usize],
+}
+
+#[repr(C)]
+struct InetDrvBufStk {
+    buf: InetDrvBufStkBase,
+    align: MaybeUninit<
+        [u8; size_of::<InetDrvBufStkBase>().next_multiple_of(INET_DRV_CACHE_LINE_SIZE)],
+    >,
+}
+
+const _: () = {
+    assert!(size_of::<DrvBinary>() == size_of::<*mut ErlDrvBinary>());
+    assert!(size_of::<InetDrvBufStkBase>() == 120);
+    assert!(size_of::<InetDrvBufStk>() == 248);
+};
+
+// Port of erts/emulator/drivers/common/inet_drv.c:2048 (get_bufstk), OTP-29.1.1.
+fn get_bufstk() -> Option<NonNull<InetDrvBufStk>> {
+    let key: ErlDrvTSDKey = BUFFER_STACK_KEY.load(Ordering::Relaxed);
+    if let Some(bs) = NonNull::new(erl_drv_tsd_get(key).cast()) {
+        return Some(bs);
+    }
+    let block = NonNull::new(
+        binary::alloc(size_of::<InetDrvBufStk>() + INET_DRV_CACHE_LINE_SIZE - 1).cast::<u8>(),
+    )?;
+    let offset = block.as_ptr().align_offset(INET_DRV_CACHE_LINE_SIZE);
+    // SAFETY: for a byte pointer the offset is at most 63, which the allocation includes.
+    let bs = unsafe { block.add(offset) }.cast::<InetDrvBufStk>();
+    erl_drv_tsd_set(key, bs.as_ptr().cast());
+    // SAFETY: the aligned record fits inside the new allocation. Only the two counters
+    // need initialization because both the empty stack slots and padding are MaybeUninit.
+    unsafe {
+        (*bs.as_ptr()).buf.pos = 0;
+        (*bs.as_ptr()).buf.mem_size = 0;
+    }
+    debug_assert_eq!(bs.as_ptr().cast(), erl_drv_tsd_get(key));
+    Some(bs)
+}
+
+/// Pop only the most recently released buffer, or allocate a new driver binary.
+// Port of erts/emulator/drivers/common/inet_drv.c:2070 (alloc_buffer), OTP-29.1.1.
+pub(crate) fn alloc_buffer(minsz: usize) -> Option<DrvBinary> {
+    if let Some(mut bs) = get_bufstk() {
+        // SAFETY: this thread alone accesses the initialized record under buffer_stack_key.
+        let bufstk = unsafe { &mut bs.as_mut().buf };
+        if bufstk.pos > 0 {
+            bufstk.pos -= 1;
+            // SAFETY: release_buffer initialized every slot below the old pos.
+            let buf = unsafe { bufstk.stk[bufstk.pos as usize].assume_init_read() };
+            let size = buf.len();
+            bufstk.mem_size -= size as i32;
+            debug_assert!((0..=BUFFER_STACK_MAX_MEM_SIZE).contains(&bufstk.mem_size));
+            if size >= minsz {
+                return Some(buf);
+            }
+            drop(buf);
+        }
+        debug_assert!(bufstk.pos != 0 || bufstk.mem_size == 0);
+    }
+    DrvBinary::alloc(minsz)
+}
+
+/// Cache the binary within the byte and entry limits, or release its driver reference.
+// Port of erts/emulator/drivers/common/inet_drv.c:2114 (release_buffer), OTP-29.1.1.
+pub(crate) fn release_buffer(buf: DrvBinary) {
+    let size = buf.len();
+    if size > BUFFER_STACK_MAX_MEM_SIZE as usize {
+        return;
+    }
+    let Some(mut bs) = get_bufstk() else {
+        return;
+    };
+    // SAFETY: this thread alone accesses the initialized record under buffer_stack_key.
+    let bufstk = unsafe { &mut bs.as_mut().buf };
+    let size = size as i32;
+    if bufstk.mem_size + size > BUFFER_STACK_MAX_MEM_SIZE || bufstk.pos >= BUFFER_STACK_SIZE {
+        return;
+    }
+    debug_assert!(bufstk.pos != 0 || bufstk.mem_size == 0);
+    bufstk.mem_size += size;
+    bufstk.stk[bufstk.pos as usize].write(buf);
+    bufstk.pos += 1;
+    debug_assert!((0..=BUFFER_STACK_MAX_MEM_SIZE).contains(&bufstk.mem_size));
 }
 
 /// `desc->s` borrowed for a socket call.
@@ -260,11 +455,11 @@ impl IfReq {
 }
 
 /// `ioctl(s, SIOCGIFCONF, ifcp)` of `get_ifconf` into `buf`; the `ifc_len` it set.
-pub(crate) fn sock_ifconf(s: RawFd, buf: &mut [u8]) -> Result<usize, i32> {
+pub(crate) fn sock_ifconf(s: RawFd, buf: *mut u8, buflen: usize) -> Result<usize, i32> {
     let mut ifc = libc::ifconf {
-        ifc_len: buf.len() as i32,
+        ifc_len: buflen as i32,
         ifc_ifcu: libc::__c_anonymous_ifc_ifcu {
-            ifcu_buf: buf.as_mut_ptr().cast(),
+            ifcu_buf: buf.cast(),
         },
     };
     // SAFETY: `ifc` points at `buf` with its length; the kernel writes at most that much.
@@ -376,4 +571,66 @@ fn sockaddr_bytes<'a>(sa: *const libc::sockaddr) -> Option<&'a [u8]> {
     // SAFETY: getifaddrs allocates each sockaddr with at least `len` bytes (BSD: sa_len;
     // glibc: the family's struct), alive as long as the list.
     Some(unsafe { std::slice::from_raw_parts(sa.cast::<u8>(), len) })
+}
+
+/// `inet_descriptor* desc`: what `tcp_inet_ctl` / `packet_inet_ctl` pass to `inet_ctl`,
+/// `inet_set_opts` and `inet_fill_opts` as `INETP(desc)`. `inet` is the first member of
+/// both `#[repr(C)]` driver descriptors, so the pointer is the descriptor's address; it keeps
+/// the provenance of the whole driver descriptor, so the casts back to `tcp_descriptor*` /
+/// `udp_descriptor*` are valid.
+// Port of erts/emulator/drivers/common/inet_drv.c:1381 (INETP), :1480 (tcp_descriptor),
+// :1534 (udp_descriptor), OTP-29.1.1.
+pub(crate) struct InetDescPtr<'a> {
+    desc: NonNull<InetDescriptor>,
+    _desc: PhantomData<&'a mut InetDescriptor>,
+}
+
+impl<'a> InetDescPtr<'a> {
+    /// `INETP(desc)` of a `tcp_descriptor`.
+    pub(crate) fn tcp(desc: &'a mut TcpDescriptor) -> Self {
+        Self {
+            desc: NonNull::from(desc).cast(),
+            _desc: PhantomData,
+        }
+    }
+
+    /// `INETP(udesc)` of a `udp_descriptor`.
+    pub(crate) fn udp(desc: &'a mut UdpDescriptor) -> Self {
+        Self {
+            desc: NonNull::from(desc).cast(),
+            _desc: PhantomData,
+        }
+    }
+
+    /// `*desc`.
+    pub(crate) fn inet(&mut self) -> &mut InetDescriptor {
+        // SAFETY: `desc` is the first member of the driver descriptor borrowed mutably for
+        // 'a; the returned borrow is tied to `&mut self`, so no other borrow of it is live.
+        unsafe { self.desc.as_mut() }
+    }
+
+    /// `(tcp_descriptor*) desc`: `inet_start` gives a descriptor `sprotocol` `IPPROTO_TCP`
+    /// only from `tcp_inet_start`, so the tag names the enclosing descriptor. inet_drv.c
+    /// casts after an `stype == SOCK_STREAM` check too, which a `udp_inet` stream socket
+    /// also passes; there the cast is declined instead of reading past `udp_descriptor`.
+    pub(crate) fn as_tcp(&mut self) -> Option<&mut TcpDescriptor> {
+        if self.inet().sprotocol() != libc::IPPROTO_TCP {
+            return None;
+        }
+        // SAFETY: `sprotocol` is `IPPROTO_TCP`, so `desc` heads a `#[repr(C)]`
+        // `TcpDescriptor` whose provenance it carries (`InetDescPtr::tcp`); the borrow is
+        // tied to `&mut self`.
+        Some(unsafe { self.desc.cast::<TcpDescriptor>().as_mut() })
+    }
+
+    /// `(udp_descriptor*) desc`: every non-TCP `inet_start` is `packet_inet_start`.
+    pub(crate) fn as_udp(&mut self) -> Option<&mut UdpDescriptor> {
+        if self.inet().sprotocol() == libc::IPPROTO_TCP {
+            return None;
+        }
+        // SAFETY: `sprotocol` is not `IPPROTO_TCP`, so `desc` heads a `#[repr(C)]`
+        // `UdpDescriptor` whose provenance it carries (`InetDescPtr::udp`); the borrow is
+        // tied to `&mut self`.
+        Some(unsafe { self.desc.cast::<UdpDescriptor>().as_mut() })
+    }
 }

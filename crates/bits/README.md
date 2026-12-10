@@ -54,14 +54,11 @@ BEAM dispatch, GC, and list construction.
 context has flags `1`; the active writable handle has flags `3`. The original
 term is in word four. A moved match context must retain its start and end,
 trace and rewrite its original term, and update its base if the original is a
-moved on-heap bitstring. A writable BinRef has kind bit `1` in word two and
-points to a retained `WritableBinary` owner; bits 1–2 record the initial byte
-displacement used to keep the flags separate from a possibly unaligned data
-pointer. The collector must retain that owner exactly once per live BinRef,
-release unreachable owners, and finalize a writable binary before exposing it
-to another process. Call `writable_gc_visit` once per live BinRef during a
-stopped process collection: active writers keep capacity, while inactive
-writers may shrink. `is_match_context`, `sub_bits_flags`, and
+moved on-heap bitstring. A BinRef holds a `Binary *` in word one and its
+off-heap list link in word two. The Binary's flags and apparent size track its
+writable state. Moving a live BinRef transfers its count, and sweeping a dead
+BinRef releases it. Copying a writable bitstring pins the Binary before adding
+the destination BinRef's count. `is_match_context`, `sub_bits_flags`, and
 `writable_finalize` expose the other required state; `copy_term` retains
 owners through the same protocol.
 

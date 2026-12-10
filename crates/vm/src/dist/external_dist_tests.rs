@@ -10,8 +10,9 @@ use arinsal_term::dist_ext::{
     ERTS_DIST_EXT_ATOM_TRANS_TAB, ERTS_DIST_EXT_DFLAG_HDR, ErtsAtomTranslationTable,
     ErtsDistExternal, ErtsDistExternalData, ErtsDistExternalStack,
 };
-use arinsal_term::{Atom, HeapReservation};
+use arinsal_term::{Atom, HeapReservation, RefcBinary};
 use similar_asserts::assert_eq;
+use std::sync::atomic::Ordering;
 
 fn edep<'a>(
     ede_data: &'a mut ErtsDistExternalData<'a>,
@@ -43,6 +44,35 @@ fn decode(edep: &mut ErtsDistExternal) -> Option<(Term, arinsal_term::message::N
         erts_decode_dist_ext(&mut fac, edep, false)
     });
     Some((term?, heap_frags))
+}
+
+#[test]
+fn dist_external_borrows_binary_until_queued_or_decoded() {
+    crate::nif_test_support::start_nif_test_scheduler();
+    let mut packet = vec![109, 0, 0, 1, 0];
+    packet.extend([42; 256]);
+    let mut binary = RefcBinary::new_uninit(packet.len());
+    binary.bytes_mut_unique().unwrap().copy_from_slice(&packet);
+    let refc = || binary.view().load(2, Ordering::Relaxed).unwrap();
+    {
+        let mut data = ErtsDistExternalData::new(binary.bytes(), Some(binary.view()));
+        let mut input = edep(&mut data, &[], None);
+        assert_eq!(refc(), 1);
+        let copy = erts_make_dist_ext_copy(&input);
+        let message = crate::process::MessageNode::new_dist_message(Term::NIL, Term::NIL, copy);
+        assert_eq!(refc(), 2);
+        drop(message);
+        assert_eq!(refc(), 1);
+
+        let (term, heap) = decode(&mut input).unwrap();
+        assert_eq!(refc(), 2);
+        assert_eq!(
+            arinsal_term::raw::bitstring_br_val(term).unwrap().as_ptr(),
+            binary.view().header_ptr().cast_mut(),
+        );
+        drop(heap);
+    }
+    assert_eq!(refc(), 1);
 }
 
 #[test]

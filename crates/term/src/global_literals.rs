@@ -8,13 +8,11 @@
 //! literal is built. Readers of the `ERTS_GLOBAL_LIT_*` slots take no lock, and the words of a
 //! chunk are written without any lock through the stable chunk pointer. The chunks form a
 //! linked list, newest first, that the crash dump walks without the lock.
-use crate::bits::RefcBinary;
 use crate::heap::{HeapAlloc, store};
 use crate::{ARITY, Term};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -167,10 +165,6 @@ impl HeapAlloc for GlobalLiteralBuild {
         Some(ptr)
     }
 
-    fn retain_binary(&mut self, binary: Arc<RefcBinary>) {
-        drop(binary);
-    }
-
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -183,12 +177,8 @@ impl HeapAlloc for GlobalLiteralBuild {
         store(bin_ref.wrapping_add(2), crate::heap::load(slot));
         store(slot, bin_ref as u64);
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
-    }
-
-    fn retain_writable_binary(&mut self, binary: Arc<crate::bits::WritableBinary>) {
-        drop(binary);
     }
 
     fn supports_writable_binary(&self) -> bool {

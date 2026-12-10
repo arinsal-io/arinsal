@@ -10,25 +10,35 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use arinsal_term::ptab::PTAB_INVALID_SLOT;
+use arinsal_term::ptab::ErtsPTabElementCommon;
 use arinsal_term::{HeapAlloc, Term, TermError, copy_struct};
 
 use super::{Port, PortDataBlock};
 
-// Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pix2intptr_ddrb), OTP-29.1.1.
-pub(super) fn with_port_slot<R>(slot: &AtomicPtr<()>, f: impl FnOnce(Option<&Port>) -> R) -> R {
-    let port = slot.load(Ordering::Acquire);
-    if port == PTAB_INVALID_SLOT {
-        return f(None);
-    }
-    // SAFETY: publish_port transfers a PortRef to the table. The caller delays
-    // thread progress or holds the listing lock, so that reference outlives f.
-    f(unsafe { port.cast::<Port>().as_ref() })
+/// `erts_port_lookup_raw`: the port in `slot` when its `common.id` is `id`. The invalid element
+/// has another id, so the compare rejects it before a `Port` is formed over it.
+// Port of erts/emulator/beam/erl_port.h (erts_port_lookup_raw), OTP-29.1.1.
+pub(super) fn port_slot_by_id(slot: &AtomicPtr<()>, id: Term) -> Option<Port> {
+    let element = slot.load(Ordering::Acquire).cast::<ErtsPTabElementCommon>();
+    // SAFETY: a non-null slot holds a port or the static invalid element; both start with an
+    // `ErtsPTabElementCommon`, and the caller delays thread progress or holds the listing lock.
+    let port = unsafe { element.as_ref() }
+        .filter(|common| common.id.load(Ordering::Relaxed) == id.tagged_word());
+    // SAFETY: publish_port transfers a PortRef to the table, which outlives the delay; an element
+    // with this id is a port.
+    port.map(|common| unsafe { Port::from_ptr(std::ptr::NonNull::from(common).cast()) })
+}
+
+/// `erts_pix2port`: convert the reserved table slot to NULL.
+// Port of erts/emulator/beam/erl_port.h (erts_pix2port), OTP-29.1.1.
+pub(super) fn erts_pix2port(slot: &AtomicPtr<()>) -> Option<Port> {
+    let port = Port::from_drv_port(slot.load(Ordering::Acquire).cast())?;
+    (port != Port::ERTS_PORT_LOCK_BUSY).then_some(port)
 }
 
 // Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup), OTP-29.1.1.
-pub(super) fn schedule_release_port(port: &Port) {
-    let ptr = std::ptr::from_ref(port).cast_mut();
+pub(super) fn schedule_release_port(port: Port) {
+    let ptr = port.as_ptr();
     // erts: "We might not be a scheduler, eg. traceing to port we are sys_msg_dispatcher".
     if crate::erl_process::sched_data_key::erts_get_scheduler_data_ref().is_none() {
         // SAFETY: begin_port_cleanup transferred the port table's reference to this release.
@@ -43,7 +53,7 @@ pub(super) fn schedule_release_port(port: &Port) {
 // Port of erts/emulator/beam/erl_port_task.c:1927 (schedule_release_port), OTP-29.1.1.
 unsafe fn schedule_release_port_aux(arg: *mut c_void) {
     // SAFETY: the retained port is live until release_port drops the table reference.
-    let port = unsafe { &*arg.cast::<Port>() };
+    let port = unsafe { Port::from_ptr(std::ptr::NonNull::new_unchecked(arg.cast())) };
     crate::erts_schedule_thr_prgr_later_op(release_port, arg.cast(), port.release_op());
 }
 
@@ -51,7 +61,7 @@ unsafe fn schedule_release_port_aux(arg: *mut c_void) {
 fn release_port(port: *mut ()) {
     // erl_port.h (erts_port_dec_refc) on the table's reference.
     // SAFETY: The table's reference was transferred to this later op exactly once.
-    drop(unsafe { crate::drv::PortRef::from_raw(port.cast::<Port>()) });
+    drop(unsafe { crate::drv::PortRef::from_raw(port.cast::<crate::drv::PortStruct>()) });
 }
 
 // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
@@ -67,7 +77,7 @@ pub(crate) fn erts_port_task_schedule(port: &crate::drv::Port) {
     }
     // SAFETY: Port::activate claimed IN_RUNQ. sched_free leaves the table's
     // reference live while IN_RUNQ or EXEC is set, even after the slot is cleared.
-    queue.enqueue_port(unsafe { crate::drv::ports::raw::PortPtr::scheduled(port) });
+    queue.enqueue_port(unsafe { crate::drv::ports::raw::PortPtr::scheduled(*port) });
     let runq = queue.run_queue();
     drop(queue);
     runq.erts_notify_inc_runq();
@@ -77,21 +87,8 @@ pub(crate) fn erts_port_task_schedule(port: &crate::drv::Port) {
 pub(super) extern "C" fn release_and_flush_exit(port: &crate::drv::Port) -> ! {
     // SAFETY: terminate_port owns the port lock. The VM exits here, and the C ABI
     // prevents unwinding back to the outstanding guard.
-    unsafe { crate::drv::ports::raw::release_for_exit(port) };
+    unsafe { crate::drv::ports::raw::release_for_exit(*port) };
     crate::erl_init::erts_flush_exit()
-}
-
-// Port of erts/emulator/beam/io.c:781 (driver_create_port), OTP-29.1.1.
-pub(super) fn publish_created_port(
-    creator: &crate::drv::Port,
-    port: &crate::drv::ports::raw::NewPort,
-    new_element: impl FnOnce() -> Option<Term>,
-    publish: impl FnOnce(Term) -> Option<crate::drv::PortRef>,
-) -> Option<crate::drv::PortRef> {
-    // SAFETY: Called by driver_create_port inside the creator's locked callback, with
-    // a child just allocated from the creator's driver that is not used after a failed
-    // `new_element`.
-    unsafe { creator.publish_created_port(port, new_element, publish) }
 }
 
 /// `SET_CLOEXEC(fd)`: `fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)`.

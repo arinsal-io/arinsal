@@ -271,8 +271,7 @@ pub(crate) fn early_init(
 
     crate::erl_process::erts_early_init_scheduling((schdlrs + 1 + dirty_cpu_scheds) as usize);
     // erts_alloc_init: handles (and removes) the -M flags.
-    arinsal_alloc::typed::erts_alloc_init(schdlrs as usize, dirty_cpu_scheds as usize, argv)
-        .map_err(|_| VmError::Unsupported("erts_alloc_init: allocators already started".into()))?;
+    arinsal_alloc::typed::erts_alloc_init(schdlrs as usize, dirty_cpu_scheds as usize, argv);
     // erts_init_check_io: handles (and removes) the -IO and -K flags.
     crate::drv::check_io::erts_init_check_io(argv);
     crate::boot::early_init_thread_topology(

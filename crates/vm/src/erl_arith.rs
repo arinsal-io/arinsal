@@ -29,10 +29,6 @@ impl arinsal_term::HeapAlloc for FragmentOnlyHeap<'_> {
         arinsal_term::HeapAlloc::shrink_fragment_tail(self.0, start, allocated, used)
     }
 
-    fn retain_binary(&mut self, binary: std::sync::Arc<arinsal_term::RefcBinary>) {
-        arinsal_term::HeapAlloc::retain_binary(self.0, binary)
-    }
-
     fn link_node(&mut self, thing: *mut u64, node: arinsal_term::Node) {
         arinsal_term::HeapAlloc::link_node(self.0, thing, node)
     }

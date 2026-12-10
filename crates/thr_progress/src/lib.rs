@@ -22,7 +22,7 @@ pub mod ethread;
 /// Thread-event and later-operation pointer primitives.
 pub mod raw;
 pub use raw::{
-    ErtsThrPrgrCallbacks, ErtsThrPrgrLaterOp, LaterOpHandle,
+    ErtsThrPrgrCallbacks, ErtsThrPrgrLaterOp, InitOnceStatic, LaterOpHandle,
     erts_thr_progress_register_managed_thread, erts_thr_progress_register_unmanaged_thread,
 };
 
@@ -570,7 +570,7 @@ impl Drop for LookupScope {
 #[cfg(test)]
 pub(crate) fn test_early_init() {
     static PRE_INIT: std::sync::Once = std::sync::Once::new();
-    let _ = arinsal_alloc::typed::configure(1, 0);
+    arinsal_alloc::typed::configure(1, 0);
     PRE_INIT.call_once(erts_thr_progress_pre_init);
 }
 

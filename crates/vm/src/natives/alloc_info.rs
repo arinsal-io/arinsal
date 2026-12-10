@@ -302,7 +302,7 @@ fn gather_allocator_entries(
             _ => {
                 // erts_allctrs_info[ai]: a disabled allocator replies `{A, false}`.
                 let Some(ai) = arinsal_alloc::typed::allocator_info_entry(name)
-                    .filter(|ai| ai.enabled && ai.alloc_util)
+                    .filter(|ai| ai.enabled != 0 && ai.alloc_util != 0)
                 else {
                     if global_instances {
                         entries.push(AllocEntry::Disabled(name));
@@ -1392,13 +1392,13 @@ pub(crate) fn erts_allocator_info(to: &mut dyn Write) {
         let ai = arinsal_alloc::typed::allocator_info_entry(name).expect("allocator number");
         if ai.thr_spec == 0 {
             let _ = writeln!(to, "=allocator:{name}");
-            let info = (ai.enabled && ai.alloc_util)
+            let info = (ai.enabled != 0 && ai.alloc_util != 0)
                 .then(|| arinsal_alloc::typed::allocator_info(name, 0, false))
                 .flatten();
             print_allocator(to, name, &ai, info);
             continue;
         }
-        for ix in 0..ai.thr_spec {
+        for ix in 0..ai.thr_spec as usize {
             // `if (!erts_allctr_thr_spec[a].allctr[ai]) continue;`
             let Some(info) = arinsal_alloc::typed::allocator_info(name, ix, false) else {
                 continue;
@@ -1441,7 +1441,7 @@ fn print_allocator(
     ai: &arinsal_alloc::raw::ErtsAllocatorInfo,
     info: Option<AllocatorInfo>,
 ) {
-    if !ai.enabled {
+    if ai.enabled == 0 {
         let _ = writeln!(to, "option e: false");
         return;
     }

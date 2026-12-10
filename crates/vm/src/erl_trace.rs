@@ -411,7 +411,7 @@ fn dispatch(smqp: &mut SysMsgQ) {
     } else if !receiver.is_port()
         || crate::port::erts_port()
             .id2port_sflgs(receiver, crate::drv::SFLGS_INVALID_TRACER_LOOKUP, |port| {
-                write_sys_msg_to_port(port, smqp.term);
+                write_sys_msg_to_port(&port, smqp.term);
             })
             .is_none()
     {

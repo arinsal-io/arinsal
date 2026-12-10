@@ -2,8 +2,6 @@
 //!
 //! Port of `HAlloc` / `HAllocX` in `erts/emulator/beam/erl_vm.h`, OTP-29.1.1.
 
-use std::sync::Arc;
-
 use crate::{HeapAlloc, MagicBin, Node, ProcessHeap, Term};
 
 mod raw;
@@ -92,9 +90,6 @@ impl HeapAlloc for ProcessHeapHandle<'_> {
     fn shrink_fragment_tail(&mut self, start: *mut u64, allocated: usize, used: usize) {
         HeapAlloc::shrink_fragment_tail(self.0, start, allocated, used)
     }
-    fn retain_binary(&mut self, binary: Arc<crate::RefcBinary>) {
-        HeapAlloc::retain_binary(self.0, binary)
-    }
     fn link_bin_ref(
         &mut self,
         bin_ref: *mut u64,
@@ -106,16 +101,6 @@ impl HeapAlloc for ProcessHeapHandle<'_> {
     }
     fn add_bin_vheap(&mut self, words: u64) {
         HeapAlloc::add_bin_vheap(self.0, words)
-    }
-    fn retain_writable_binary(&mut self, binary: Arc<crate::WritableBinary>) {
-        HeapAlloc::retain_writable_binary(self.0, binary)
-    }
-    fn retain_writable_binary_with_apparent_size(
-        &mut self,
-        binary: Arc<crate::WritableBinary>,
-        apparent_size_bits: usize,
-    ) {
-        HeapAlloc::retain_writable_binary_with_apparent_size(self.0, binary, apparent_size_bits)
     }
     fn update_writable_binary_overhead(
         &mut self,

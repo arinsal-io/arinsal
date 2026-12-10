@@ -9,7 +9,6 @@ use crate::{
 };
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::sync::Arc;
 
 /// The destination heap cursor and off-heap list of a caller-reserved copy.
 pub struct BlockHeap<'h> {
@@ -99,10 +98,6 @@ impl HeapAlloc for BlockHeap<'_> {
         Some(top)
     }
 
-    fn retain_binary(&mut self, binary: Arc<crate::RefcBinary>) {
-        drop(binary);
-    }
-
     fn supports_writable_binary(&self) -> bool {
         true
     }
@@ -117,7 +112,7 @@ impl HeapAlloc for BlockHeap<'_> {
         store(bin_ref.wrapping_add(2), self.off_heap.first as u64);
         self.off_heap.first = bin_ref as usize;
         if let Some(owner) = owner {
-            owner.transfer_to_bin_ref(bin_ref);
+            let _ = owner.into_raw();
         }
         self.off_heap.overhead += overhead_words;
     }
@@ -210,10 +205,8 @@ fn visit_off_heap_binary(head: usize, visit: &mut impl FnMut(usize, usize, usize
     if crate::heap::off_heap_node_is_bin_ref(head) {
         let binary = load((head as *const u64).wrapping_add(1)) as *const u64;
         let capacity = load(binary.wrapping_add(3)) as usize;
-        // SAFETY: this chain owns the Binary and the length comes from its header.
-        let binary = unsafe {
-            arinsal_alloc::raw::BinaryView::from_header(binary, 4 + capacity.div_ceil(8))
-        };
+        // SAFETY: this chain owns a reference to the Binary.
+        let binary = unsafe { arinsal_alloc::raw::BinaryView::from_header(binary) };
         let refs = binary.load(2, std::sync::atomic::Ordering::Relaxed);
         visit(
             binary.header_ptr() as usize,
