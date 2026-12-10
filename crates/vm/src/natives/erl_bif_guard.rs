@@ -13,11 +13,10 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::Cons;
 use arinsal_term::{Term, TermBuilder, TermKind, atoms};
 
-static ERLANG_LENGTH_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static ERLANG_LENGTH_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &ERLANG_LENGTH_TRAP_EXPORT,
         "erlang",
         "length",
@@ -27,9 +26,7 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn erlang_length_trap_export() -> &'static arinsal_term::ExportEntry {
-    ERLANG_LENGTH_TRAP_EXPORT
-        .get()
-        .expect("erlang_length_export initialized by erl_init")
+    ERLANG_LENGTH_TRAP_EXPORT.get()
 }
 
 /// `erlang:length/1`.

@@ -4,14 +4,13 @@
 //! (jit/asm_load.c), which emits it into `stp->ba`.
 
 use crate::beam_asm::CompileError;
-use arinsal_beamops::{LoadCode, LoaderState, TeResult};
+use arinsal_beamops::{LoadCode, LoadCodeError, LoaderState, TeResult};
 
 /// `load_code(stp)`: the code of the module of `stp` (read from `input` by `beamfile_read`,
 /// prepared by `beam_load_prepare_emit`) emitted into `stp->ba`, one specific instruction at a
 /// time as the transformation engine produces them.
 // Port of erts/emulator/beam/beam_load.c:417-680 (load_code), OTP-29.1.1.
 pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), CompileError> {
-    let module = stp.module_atom();
     let mut lc = LoadCode::new(stp, input);
     let result = (|| -> Result<(), CompileError> {
         'get_next_instr: loop {
@@ -39,12 +38,7 @@ pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), CompileError
                 // From the collected generic instruction, find the specific instruction.
                 stp.select_specific()?;
 
-                beam_load_emit_genop(stp).map_err(|error| {
-                    let name = arinsal_term::global_atoms()
-                        .text(module)
-                        .unwrap_or_default();
-                    CompileError::Assemble(format!("{name}: {error}"))
-                })?;
+                beam_load_emit_genop(stp)?;
 
                 if stp.specific_op != -1 {
                     // Delete the generic instruction just loaded.
@@ -68,10 +62,10 @@ pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), CompileError
 // Port of erts/emulator/beam/beam_load.c:648-650 (load_code) and jit/asm_load.c:357-772
 // (beam_load_emit_op), OTP-29.1.1.
 #[inline]
-pub fn beam_load_emit_genop(stp: &mut LoaderState) -> Result<(), String> {
+pub fn beam_load_emit_genop(stp: &mut LoaderState) -> Result<(), LoadCodeError> {
     #[cfg(target_arch = "x86_64")]
-    return crate::raw::with_genop(stp, |op, operands, stp| {
-        crate::x86::beam_load_emit_op(stp, op, operands)
+    return crate::raw::with_genop(stp, |_, operands, stp| {
+        crate::x86::beam_load_emit_op(stp, operands)
     });
     #[cfg(target_arch = "aarch64")]
     return crate::raw::with_genop(stp, |op, operands, stp| {

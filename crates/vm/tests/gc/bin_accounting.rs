@@ -96,13 +96,16 @@ fn ets_table_id_binary_memory_matches_erts() {
 /// Loads a beam file already held by the caller and returns the exact `memory(binary)` delta
 /// (literal binary plus the prepared `LoaderState` magic binary). The file is read before the
 /// first reading, so the beam binary itself is counted on both sides; deallocations are awaited
-/// as in `table_id/0`.
+/// as in `table_id/0`. Enabling the internal state logs a warning that logger formats
+/// asynchronously (loading modules whose file binaries come and go in `memory(binary)`), also on
+/// erts, so the primary level is raised before it is enabled.
 const LITERAL_PROBE_SOURCE: &str = r#"
 -module(bin_accounting_literal_probe).
 -export([run/1]).
 
 run(Path) ->
     File = binary_to_list(Path),
+    ok = logger:set_primary_config(level, error),
     _ = erts_debug:set_internal_state(available_internal_state, true),
     {ok, Beam} = file:read_file(File),
     _ = erlang:garbage_collect(),

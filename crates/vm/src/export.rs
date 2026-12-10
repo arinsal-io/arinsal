@@ -14,6 +14,9 @@ use crate::code_ix::erts_active_code_ix;
 
 mod raw;
 
+pub(crate) use arinsal_term::raw::ExportStatic;
+pub(crate) use raw::ExportPtr;
+
 type Mfa = (Atom, Atom, u32);
 
 pub(crate) struct Export;
@@ -215,6 +218,15 @@ pub(crate) fn delete_code(module: Atom, ix: usize) {
 // Port of erts/emulator/beam/export.c:204-226 (erts_export_put), OTP-29.1.1.
 pub(crate) fn erts_export_put(mfa: Mfa) -> &'static ExportEntry {
     raw::table().put(&export_template(mfa))
+}
+
+/// `slot = erts_export_put(am_module, am_function, arity)` of a file's init function.
+// Port of erts/emulator/beam/export.c:204-226 (erts_export_put), OTP-29.1.1.
+pub(crate) fn export_put_into(slot: &ExportPtr, module: &str, function: &str, arity: u32) {
+    let atoms = arinsal_term::global_atoms();
+    let module = atoms.intern(module).expect("trap export module atom");
+    let function = atoms.intern(function).expect("trap export function atom");
+    slot.set(erts_export_put((module, function, arity)));
 }
 
 /// The export fix-up of erlang:finish_after_on_load/2. Kept code (`keep`, inside its staging

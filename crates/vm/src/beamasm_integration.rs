@@ -9,6 +9,7 @@ mod export_entry_tests {
     #[test]
     fn export_object_has_its_shared_lambda_before_publication() {
         crate::boot::test_init_atoms();
+        crate::erl_fun::erts_init_fun_table();
         crate::export::init_export_table();
         crate::beam_jit_main::beamasm_init();
         let module = global_atoms()

@@ -21,58 +21,53 @@ use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermKind, atoms};
 use std::sync::atomic::Ordering as AtomicOrdering;
 
-static ETS_DELETE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static ETS_SELECT_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static ETS_COUNT_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static ETS_SELECT_DELETE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static ETS_REPLACE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static ETS_INFO_BINARY_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static ETS_DELETE_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
+static ETS_SELECT_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
+static ETS_COUNT_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
+static ETS_SELECT_DELETE_TRAP_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static ETS_REPLACE_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
+static ETS_INFO_BINARY_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// Initialize the hidden ETS continuation exports and the binary information result export.
 // Port of erts/emulator/beam/erl_db.c:4817-4846 (erts_db_init), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &ETS_SELECT_TRAP_EXPORT,
         "ets",
         "select_trap",
         1,
         crate::bif_table::bif!(ets_select_trap_1),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &ETS_COUNT_TRAP_EXPORT,
         "ets",
         "count_trap",
         1,
         crate::bif_table::bif!(ets_count_trap_1),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &ETS_SELECT_DELETE_TRAP_EXPORT,
         "ets",
         "select_delete_trap",
         1,
         crate::bif_table::bif!(ets_select_delete_trap_1),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &ETS_REPLACE_TRAP_EXPORT,
         "ets",
         "replace_trap",
         1,
         crate::bif_table::bif!(ets_replace_trap_1),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &ETS_DELETE_TRAP_EXPORT,
         "ets",
         "delete_trap",
         1,
         crate::bif_table::bif!(ets_delete_trap_1),
     );
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &ETS_INFO_BINARY_EXPORT,
         "erts_internal",
         "ets_info_binary",
@@ -81,40 +76,27 @@ pub(crate) fn init_trap_exports() {
 }
 
 pub(crate) fn ets_delete_trap_export() -> &'static arinsal_term::ExportEntry {
-    ETS_DELETE_TRAP_EXPORT
-        .get()
-        .expect("ets delete trap initialized")
+    ETS_DELETE_TRAP_EXPORT.get()
 }
 
 pub(crate) fn ets_select_trap_export() -> &'static arinsal_term::ExportEntry {
-    ETS_SELECT_TRAP_EXPORT
-        .get()
-        .expect("ets select trap initialized")
+    ETS_SELECT_TRAP_EXPORT.get()
 }
 
 pub(crate) fn ets_count_trap_export() -> &'static arinsal_term::ExportEntry {
-    ETS_COUNT_TRAP_EXPORT
-        .get()
-        .expect("ets count trap initialized")
+    ETS_COUNT_TRAP_EXPORT.get()
 }
 
 pub(crate) fn ets_select_delete_trap_export() -> &'static arinsal_term::ExportEntry {
-    ETS_SELECT_DELETE_TRAP_EXPORT
-        .get()
-        .expect("ets select_delete trap initialized")
+    ETS_SELECT_DELETE_TRAP_EXPORT.get()
 }
 
 pub(crate) fn ets_replace_trap_export() -> &'static arinsal_term::ExportEntry {
-    ETS_REPLACE_TRAP_EXPORT
-        .get()
-        .expect("ets replace trap initialized")
+    ETS_REPLACE_TRAP_EXPORT.get()
 }
 
 fn ets_info_binary_export() -> &'static arinsal_term::ExportEntry {
-    ETS_INFO_BINARY_EXPORT
-        .get()
-        .copied()
-        .expect("ets_info_binary_trap initialized")
+    ETS_INFO_BINARY_EXPORT.get()
 }
 
 /// `db_bif_fail(p, freason__, bif_ix, NULL)`: `TRAP` is `ERTS_BIF_PREP_TRAP(BIF_TRAP_EXPORT(bif_ix),

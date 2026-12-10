@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 mod tests;
 
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp (bga), OTP-29.1.1.
+static BGA: OnceLock<BeamGlobalAssembler> = OnceLock::new();
+
 /// The arm `beamasm_init`: the shared fragments and the `erts_beamasm` stub module, whose code pointers
 /// are published as erts' `beam_*` globals.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-397 (beamasm_init), OTP-29.1.1.
@@ -25,7 +28,19 @@ pub(crate) fn beamasm_init() {
     arinsal_a64::exec::pick_allocator(single_map)
         .unwrap_or_else(|error| panic!("beamasm_init: {error}"));
     // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
-    let fragments = global_assembler().expect("beamasm_init: the arm fragments");
+    let fragments = BGA.get_or_init(|| {
+        let ga = BeamGlobalAssembler::new(arinsal_beamasm::beam_asm_global::ProcessOffsets {
+            state: crate::PROCESS_STATE_OFFSET as u32,
+            sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
+            message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
+            def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
+        })
+        .expect("beamasm_init: the arm fragments");
+        // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:85
+        // (beamasm_metadata_insert("global", ...)), OTP-29.1.1.
+        crate::native_bridge::beamasm_metadata_insert_global(&ga.metadata_ranges());
+        ga
+    });
     let stubs = erts_beamasm_module(fragments);
     crate::beam_jit_main::publish(&crate::beam_jit_main::BeamCodePtrs {
         run_process: stubs.run_process,
@@ -90,47 +105,43 @@ fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
     let mod_name = global_atoms()
         .intern("erts_beamasm")
         .expect("beamasm_init: the erts_beamasm atom");
-    let mut bma =
-        BeamModuleAssembler::with_code_header(fragments, operands.len(), Default::default())
-            .unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm assembler: {error:?}"));
+    let mut bma = BeamModuleAssembler::with_code_header(
+        fragments,
+        1 + operands.len() as u32 * 2,
+        operands.len(),
+        Default::default(),
+        None,
+    );
     let mut label = 1;
     let mut entries = [0_u32; 7];
     for (entry, &(name, arity, op)) in entries.iter_mut().zip(&operands) {
         let func_label = label;
         let entry_label = label + 1;
         label += 2;
-        let emitted = bma
-            .emit_i_func_label(ArgVal::label(func_label))
-            .and_then(|()| {
-                bma.emit_i_func_info(
-                    ArgVal::word(u64::from(func_label)),
-                    ArgVal::immed(raw_word(Term::atom(mod_name))),
-                    ArgVal::immed(raw_word(Term::atom(name))),
-                    ArgVal::word(arity),
-                )
-            })
-            .and_then(|()| bma.emit_i_entry_label(entry_label))
-            .and_then(|()| match op {
-                Op::IApplyOnly => bma.emit_i_apply_only(),
-                Op::NormalExit => bma.emit_normal_exit(),
-                Op::ContinueExit => bma.emit_continue_exit(),
-                Op::ReturnTrace => bma.emit_return_trace(),
-                Op::ReturnToTrace => bma.emit_i_return_to_trace(),
-                Op::CallTraceReturn => bma.emit_i_call_trace_return(),
-            });
-        // erts_exit(ERTS_ABORT_EXIT, ...) when the stubs cannot be generated.
-        emitted.unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm stub: {error:?}"));
+        bma.emit_i_func_label(ArgVal::label(func_label));
+        bma.emit_i_func_info(
+            ArgVal::word(u64::from(func_label)),
+            ArgVal::immed(raw_word(Term::atom(mod_name))),
+            ArgVal::immed(raw_word(Term::atom(name))),
+            ArgVal::word(arity),
+        );
+        bma.emit_i_entry_label(entry_label);
+        match op {
+            Op::IApplyOnly => bma.emit_i_apply_only(),
+            Op::NormalExit => bma.emit_normal_exit(),
+            Op::ContinueExit => bma.emit_continue_exit(),
+            Op::ReturnTrace => bma.emit_return_trace(),
+            Op::ReturnToTrace => bma.emit_i_return_to_trace(),
+            Op::CallTraceReturn => bma.emit_i_call_trace_return(),
+        }
         *entry = entry_label;
     }
-    bma.emit_int_code_end()
-        .unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm int_code_end: {error:?}"));
+    bma.emit_int_code_end();
     let load_header = arinsal_beamasm::module::BeamCodeHeader {
         num_functions: operands.len() as u64,
         ..Default::default()
     };
-    let (memory, _) = bma
-        .codegen(&load_header)
-        .unwrap_or_else(|error| panic!("beamasm_init: erts_beamasm codegen: {error:?}"));
+    let (memory, _) = bma.codegen(&load_header);
     // erts never frees `bma` nor its code.
     let bma = Box::leak(Box::new(bma));
     std::mem::forget(memory);
@@ -152,41 +163,14 @@ fn erts_beamasm_module(fragments: &BeamGlobalAssembler) -> BeamAsmStubs {
 /// `bga->get_process_main()`: the generated loop called by the normal scheduler thread.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:413-418 (process_main), OTP-29.1.1.
 pub(crate) fn process_main_ptr() -> usize {
-    global_assembler()
+    bga()
         .expect("beamasm_init emits process_main")
         .get_process_main()
 }
 
 /// `bga`: the global fragments a NIF stub assembler calls (`beamasm_emit_call_nif`).
 pub(crate) fn bga() -> Option<&'static BeamGlobalAssembler> {
-    global_assembler()
-}
-
-/// The one `BeamGlobalAssembler`: every global fragment (yield, raise, receive, arithmetic,
-/// dispatch, map).
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-290 (`bga = new BeamGlobalAssembler`),
-// OTP-29.1.1.
-fn global_assembler() -> Option<&'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> {
-    static GLOBAL: OnceLock<Option<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler>> =
-        OnceLock::new();
-    GLOBAL
-        .get_or_init(|| {
-            let ga = arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::new(
-                arinsal_beamasm::beam_asm_global::ProcessOffsets {
-                    state: crate::PROCESS_STATE_OFFSET as u32,
-                    sig_qs_save: crate::PROCESS_SIGQ_SAVE_OFFSET as u32,
-                    message_term: crate::ERTS_MESSAGE_TERM_OFFSET as u32,
-                    def_arg_reg5: crate::PROCESS_DEF_ARG_REG5_OFFSET as u32,
-                },
-            )
-            .ok()?;
-            // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:85
-            // (beamasm_metadata_insert("global", ...)), OTP-29.1.1.
-            let ranges = ga.metadata_ranges();
-            crate::native_bridge::beamasm_metadata_insert_global(&ranges);
-            Some(ga)
-        })
-        .as_ref()
+    BGA.get()
 }
 
 static MODULES: AtomicU64 = AtomicU64::new(0);
@@ -219,15 +203,14 @@ impl crate::module::ModuleInstance {
     /// breakpoint is enabled.
     // Port of erts/emulator/beam/beam_bp.c (erts_is_line_breakpoint_code), OTP-29.1.1.
     pub(crate) fn erts_is_line_breakpoint_code(&self, address: usize) -> Option<bool> {
-        let expected_target = global_assembler()?.line_breakpoint();
+        let expected_target = bga()?.line_breakpoint();
         crate::beamasm_integration::raw::line_breakpoint_state(address, expected_target)
     }
 
     /// Reads and patches each code site, as `line_breakpoint_finisher` does per location.
     // Port of erts/emulator/beam/erl_debugger.c (line_breakpoint_finisher), OTP-29.1.1.
     pub(crate) fn set_line_breakpoint(&self, line: u32, enabled: bool) {
-        let Some(expected_target) = global_assembler().map(|fragments| fragments.line_breakpoint())
-        else {
+        let Some(expected_target) = bga().map(|fragments| fragments.line_breakpoint()) else {
             return;
         };
         let mut index = 0;
@@ -335,69 +318,70 @@ impl crate::module::ModuleInstance {
         // `stp->writable_region`: the span taken back by its executable address to patch it
         // through `beamasm_patch_*`, and given up again below.
         let mut span = super::raw::code_memory_from_region(self.executable_region());
-        let memory = &mut span;
         // erts_update_ranges.
         crate::native_bridge::register_native_module(staging, self.code_hdr(), self.code_range().1);
-        let catches = arinsal_beamjit::beamasm_patch_catches(ba, memory)
-            .expect("catch sites are in the prepared code");
-        self.set_catches(catches);
-        let ix = staging.ix();
-        // Exported functions. A BIF export is no exception: its body is `call_bif_mfa` (ops.tab
-        // is_mfa_bif), so the export enters the module code like any other.
-        let module = beam.module_atom();
-        for entry in beam.exports.entries() {
-            let address = arinsal_beamjit::beamasm_get_code(ba, entry.label as u32)
-                .expect("an export label is defined");
-            let function = entry
-                .function
-                .as_atom()
-                .expect("beamfile_read checked ExpT");
-            let ep = crate::export::erts_export_put((module, function, entry.arity as u32));
-            if deferred {
-                // on_load: don't make any of the exported functions callable yet. Keep any
-                // function in the current code callable.
-                ep.set_trampoline_address(address);
-            } else {
-                ep.set_address(ix, address);
+        // One writable view `rw_base` for all the patches, one icache flush after them.
+        let span_size = span.capacity();
+        span.write(0, span_size, |rw| {
+            let catches = arinsal_beamjit::beamasm_patch_catches(ba, rw);
+            self.set_catches(catches);
+            let ix = staging.ix();
+            // Exported functions. A BIF export is no exception: its body is `call_bif_mfa` (ops.tab
+            // is_mfa_bif), so the export enters the module code like any other.
+            let module = beam.module_atom();
+            for entry in beam.exports.entries() {
+                let address = arinsal_beamjit::beamasm_get_code(ba, entry.label as u32)
+                    .expect("an export label is defined");
+                let function = entry
+                    .function
+                    .as_atom()
+                    .expect("beamfile_read checked ExpT");
+                let ep = crate::export::erts_export_put((module, function, entry.arity as u32));
+                if deferred {
+                    // on_load: don't make any of the exported functions callable yet. Keep any
+                    // function in the current code callable.
+                    ep.set_trampoline_address(address);
+                } else {
+                    ep.set_address(ix, address);
+                }
             }
-        }
-        // Patch external function calls, after exporting the functions as the module may
-        // remote-call itself.
-        for (i, entry) in beam.imports.entries().iter().enumerate() {
-            let atom = |term: Term| term.as_atom().expect("import atom of beamfile_read");
-            let import = crate::export::erts_export_put((
-                atom(entry.module),
-                atom(entry.function),
-                entry.arity as u32,
-            ));
-            let import = std::ptr::from_ref(import) as usize;
-            arinsal_beamjit::beamasm_patch_import(ba, memory, i as u32, import)
-                .expect("import slot is inside the module's code");
-        }
-        for (index, (lambda, literal)) in beam
-            .lambdas
-            .entries()
-            .iter()
-            .zip(stp.lambda_literals())
-            .enumerate()
-        {
-            let index = index as u32;
-            let entry = put_lambda(beam.module_atom(), beam.checksum, index, lambda);
-            if let Some(literal) = literal {
-                let literal = raw_word(arinsal_beam::beamfile_get_literal(beam, literal));
-                raw::bind_lambda_literal(literal, entry);
+            // Patch external function calls, after exporting the functions as the module may
+            // remote-call itself.
+            for (i, entry) in beam.imports.entries().iter().enumerate() {
+                let atom = |term: Term| term.as_atom().expect("import atom of beamfile_read");
+                let import = crate::export::erts_export_put((
+                    atom(entry.module),
+                    atom(entry.function),
+                    entry.arity as u32,
+                ));
+                let import = std::ptr::from_ref(import) as usize;
+                arinsal_beamjit::beamasm_patch_import(ba, rw, i as u32, import);
             }
-            let target =
-                arinsal_beamjit::beamasm_get_lambda(ba, index).expect("prepared lambda trampoline");
-            entry.set_fun_code(ix, target);
-            arinsal_beamjit::beamasm_patch_lambda(
-                ba,
-                memory,
-                index,
-                std::ptr::from_ref(entry) as usize,
-            )
-            .expect("lambda patch sites are in the prepared code");
-        }
+            for (index, (lambda, literal)) in beam
+                .lambdas
+                .entries()
+                .iter()
+                .zip(stp.lambda_literals())
+                .enumerate()
+            {
+                let index = index as u32;
+                let entry = put_lambda(beam.module_atom(), beam.checksum, index, lambda);
+                if let Some(literal) = literal {
+                    let literal = raw_word(arinsal_beam::beamfile_get_literal(beam, literal));
+                    raw::bind_lambda_literal(literal, entry);
+                }
+                let target = arinsal_beamjit::beamasm_get_lambda(ba, index)
+                    .expect("prepared lambda trampoline");
+                entry.set_fun_code(ix, target);
+                arinsal_beamjit::beamasm_patch_lambda(
+                    ba,
+                    rw,
+                    index,
+                    std::ptr::from_ref(entry) as usize,
+                );
+            }
+        })
+        .expect("the span itself");
         let _ = span.into_raw();
     }
 
@@ -498,12 +482,10 @@ pub(crate) fn compile(
     input: &[u8],
     line_breakpoints: bool,
 ) -> Result<(), arinsal_beamjit::CompileError> {
-    let ga = global_assembler().expect("beamasm_init built the global assembler");
+    let ga = bga().expect("beamasm_init built the global assembler");
     let module_name = global_atoms()
         .text(state.beam.module_atom())
         .unwrap_or_default();
-    let fail =
-        |error: String| arinsal_beamjit::CompileError::Assemble(format!("{module_name}: {error}"));
     let trace = crate::calls::trace_boot_enabled();
     if trace {
         eprintln!("arinsal boot: beamasm compiling {module_name}");
@@ -555,8 +537,7 @@ pub(crate) fn compile(
         .expect("load_hdr of beam_load_prepare_emit");
     // Move the code to its final location.
     let ba = arinsal_beamjit::beamasm_ba_mut(state).expect("stp->ba of beam_load_prepare_emit");
-    let (mut memory, code_hdr) = arinsal_beamjit::beamasm_codegen(ba, &load_hdr)
-        .map_err(|error| fail(format!("{error:?}")))?;
+    let (mut memory, code_hdr) = arinsal_beamjit::beamasm_codegen(ba, &load_hdr);
     let code_base = arinsal_beamjit::beamasm_get_base(ba).expect("codegen placed the module");
     let module_size = arinsal_beamjit::beamasm_get_offset(ba);
     let code_start = memory.as_ptr() as usize;
@@ -575,11 +556,6 @@ pub(crate) fn compile(
     let beam = &state.beam;
     let statics = 0..beam.static_literals.count() as i64;
     let dynamics = (0..beam.dynamic_literals.count() as i64).map(|i| !i);
-    for index in statics.chain(dynamics) {
-        let literal = arinsal_beam::beamfile_get_literal(beam, index);
-        arinsal_beamjit::beamasm_patch_literal(ba, &mut memory, index, raw_word(literal))
-            .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
-    }
     let rodata = |label| arinsal_beamjit::beamasm_get_rodata(ba, label).expect("embedded section");
     // Port of erts/emulator/beam/jit/asm_load.c:1081-1117: the chunks and their decoded sizes.
     let decoded_size = |chunk: &[u8], name: &str| {
@@ -658,6 +634,15 @@ pub(crate) fn compile(
     let span = memory.capacity();
     memory
         .write(0, span, |rw| {
+            // `beamasm_patch_literal(stp->ba, rw_base, ...)` for every literal.
+            for index in statics.chain(dynamics) {
+                let literal = arinsal_beam::beamfile_get_literal(beam, index);
+                arinsal_beamjit::beamasm_patch_literal(ba, rw, index, raw_word(literal));
+            }
+            // Patch all instructions that refer to the string table.
+            if beam.strings.size > 0 {
+                arinsal_beamjit::beamasm_patch_strings(ba, rw, rodata("str"));
+            }
             let mut rw = super::raw::ModuleRw::new(rw, code_start);
             for (field_offset, word) in header_words {
                 rw.put(code_hdr + field_offset, word);
@@ -670,11 +655,6 @@ pub(crate) fn compile(
             }
         })
         .expect("the span itself");
-    // Patch all instructions that refer to the string table.
-    if beam.strings.size > 0 {
-        arinsal_beamjit::beamasm_patch_strings(ba, &mut memory, rodata("str"))
-            .map_err(|error| fail(format!("string table: {error:?}")))?;
-    }
     if let Some(directory) = crate::debug_env::beamasm_dump()
         && let Err(error) = arinsal_beamasm::write_global_note(std::path::Path::new(directory))
     {

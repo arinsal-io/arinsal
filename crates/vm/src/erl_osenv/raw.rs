@@ -11,9 +11,10 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::ptr;
 use std::slice;
-use std::sync::OnceLock;
 
-use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexReadGuard, EthrRwMutexWriteGuard};
+use arinsal_alloc::ethread::{
+    ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
+};
 
 use crate::erl_rbtree::raw::{Links, Rbt};
 
@@ -24,16 +25,16 @@ struct SysenvGlobalEnv(UnsafeCell<ErlOsEnv>);
 unsafe impl Sync for SysenvGlobalEnv {}
 
 static SYSENV_GLOBAL_ENV: SysenvGlobalEnv = SysenvGlobalEnv(UnsafeCell::new(ErlOsEnv::new()));
-static SYSENV_RWMTX: OnceLock<ErtsRwMtx> = OnceLock::new();
+static SYSENV_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
 
 /// Initializes `sysenv_rwmtx`.
 // Port of erts/emulator/sys/unix/sys_env.c (erts_sys_env_init), OTP-29.1.1.
 pub(super) fn init_sysenv_rwmtx() {
-    assert!(SYSENV_RWMTX.set(ErtsRwMtx::new()).is_ok());
+    SYSENV_RWMTX.init(EthrRwMutexOptions::default());
 }
 
 fn sysenv_rwmtx() -> Pin<&'static ErtsRwMtx> {
-    Pin::static_ref(SYSENV_RWMTX.get().expect("erts_sys_env_init has run"))
+    SYSENV_RWMTX.get()
 }
 
 /// The global environment under the read lock of `sysenv_rwmtx`.

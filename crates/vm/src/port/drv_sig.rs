@@ -992,7 +992,7 @@ fn deliver_exit(
     }
     if broken_link
         && handle
-            .links
+            .links()
             .with(handle, |links| links.remove(from.into()))
             .is_none()
     {
@@ -1297,7 +1297,7 @@ pub(crate) fn link(p: &mut crate::CP<'_>, port: &Port, pid: Pid) -> bool {
 // Port of erts/emulator/beam/io.c (port_link), OTP-29.1.1.
 fn port_link_signal(port: &Port, pid: Pid, link: crate::monitor_link::Link) {
     if port
-        .links
+        .links()
         .with(port, |links| links.lookup_insert(link))
         .is_ok()
     {
@@ -1429,7 +1429,7 @@ pub(crate) fn monitor(
 ) -> Result<(), crate::proc_create::ProcessMonitor> {
     match port.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, "monitor") {
         Ok(imm) => {
-            port.lt_monitors
+            port.lt_monitors()
                 .with(port, |monitors| monitors.insert(target));
             imm.finalize(Some(p));
             crate::natives::bif::bump_reds(p, REDS_MONITOR);
@@ -1458,7 +1458,7 @@ fn port_sig_monitor(port: Option<&Port>, state: u32, op: SigOp, data: &ProcSigDa
     let target = target.take().expect("unconsumed port monitor");
     if op == SigOp::Exec && state & SFLGS_INVALID_LOOKUP == 0 {
         let port = port.expect("executing monitor signal has a port");
-        port.lt_monitors
+        port.lt_monitors()
             .with(port, |monitors| monitors.insert(target));
     } else {
         let caller = Pid::from_internal(target.view().other());
@@ -1486,7 +1486,7 @@ pub(crate) fn demonitor(
     match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, true, "demonitor") {
         Ok(imm) => {
             let _ = handle
-                .lt_monitors
+                .lt_monitors()
                 .with(handle, |monitors| monitors.remove_target_of(&origin));
             imm.finalize(Some(p));
             crate::natives::bif::bump_reds(p, REDS_DEMONITOR);
@@ -1517,7 +1517,7 @@ fn port_sig_demonitor(port: Option<&Port>, _state: u32, op: SigOp, data: &ProcSi
     if op == SigOp::Exec {
         let port = port.expect("executing demonitor signal has a port");
         let _ = port
-            .lt_monitors
+            .lt_monitors()
             .with(port, |monitors| monitors.remove_target_of(&origin));
     }
     REDS_DEMONITOR

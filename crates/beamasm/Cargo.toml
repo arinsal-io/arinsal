@@ -19,6 +19,7 @@ arinsal_alloc = { path = "../alloc" }
 arinsal_term = { path = "../term" }
 arinsal_beamops = { path = "../beamops" }
 arinsal_beam.workspace = true
+arinsal_spec.workspace = true
 arinsal_x64 = { path = "../x64" }
 arinsal_erts_process = { path = "../erts_process" }
 arinsal_test_child = { workspace = true, optional = true }

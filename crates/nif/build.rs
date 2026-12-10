@@ -1,7 +1,10 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+
+#[path = "../../build_support/c_probe.rs"]
+mod c_probe;
 
 fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -14,6 +17,8 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=layout.c");
+    println!("cargo:rerun-if-changed=../../build_support/c_probe.h");
+    println!("cargo:rerun-if-changed=../../build_support/c_probe.rs");
     println!("cargo:rerun-if-changed=shim.c");
     for header in ["erl_nif.h", "erl_nif_api_funcs.h", "erl_drv_nif.h"] {
         println!(
@@ -23,28 +28,17 @@ fn main() {
     }
     let compiler = cc::Build::new().get_compiler();
     write_int_sizes_config(&compiler, &out);
-    let probe = out.join("nif_layout_probe");
-    let status = compiler
-        .to_command()
-        .arg("-I")
-        .arg(&beam_include)
-        .arg("-I")
-        .arg(&out)
-        .arg("layout.c")
-        .arg("-o")
-        .arg(&probe)
-        .status()
-        .expect("compile layout probe");
-    assert!(status.success(), "layout probe compilation failed");
-    let output = Command::new(probe).output().expect("run layout probe");
-    assert!(output.status.success(), "layout probe failed");
     let mut layout = String::from("// Generated from third_party/otp erl_nif.h.\n");
-    for line in String::from_utf8(output.stdout)
-        .expect("UTF-8 layout")
-        .lines()
-    {
-        let (name, value) = line.split_once('=').expect("layout pair");
-        layout.push_str(&format!("pub const {name}: usize = {value};\n"));
+    for probe in c_probe::read_probe(
+        &compiler,
+        &[&beam_include, &out],
+        "layout.c",
+        &out.join("nif_layout_probe.o"),
+    ) {
+        layout.push_str(&format!(
+            "pub const {}: usize = {};\n",
+            probe.name, probe.value
+        ));
     }
     fs::write(out.join("layout.rs"), layout).expect("write layout");
     let (otp_release, erts_version) = read_otp_versions(&root);

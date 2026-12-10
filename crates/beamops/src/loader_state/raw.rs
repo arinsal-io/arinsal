@@ -303,7 +303,9 @@ impl LoaderState {
     ///
     /// `f` must not change the chain of generic instructions while it holds the operands: it
     /// must not call [`LoadCode`](crate::LoadCode)'s methods, [`Self::select_specific`] or
-    /// [`Self::beamopallocator_dtor`] on `stp`, which free or rewrite operations.
+    /// [`Self::beamopallocator_dtor`] on `stp`, which free or rewrite operations. It may report
+    /// a load error ([`Self::beam_load_error`]): with `specific_op` set the report reads only
+    /// the operation's opcode, by its raw field, never the operands.
     // Port of erts/emulator/beam/beam_load.c:648-650 (load_code), OTP-29.1.1.
     pub unsafe fn with_genop<R>(
         &mut self,

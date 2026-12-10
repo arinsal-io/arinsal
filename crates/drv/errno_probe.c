@@ -1,499 +1,491 @@
 /* Errno names known to erts/emulator/beam/erl_errno_str.c (errno_name and
  * errno_name_fallback), OTP-29.1.1, in source order. The first name compiled
- * for a value wins, as the collision guards in errno_name arrange. */
+ * for a value wins, as the collision guards in errno_name arrange; the dedup is done by the
+ * build script, which reads the records from the object file. */
 #include <errno.h>
-#include <stdio.h>
-#include <ctype.h>
+#include "c_probe.h"
 
-static int seen[4096];
-static void add(int eno, const char *name) {
-    if (eno <= 0 || eno >= 4096 || seen[eno]) return;
-    seen[eno] = 1;
-    printf("%d=", eno);
-    for (const char *p = name; *p; p++) putchar(tolower((unsigned char)*p));
-    putchar('\n');
-}
+#define E(NAME) PROBE_VALUE(#NAME, NAME),
 
-int main(void) {
+PROBE_TABLE(
 #ifdef ENO
-    add(ENO, "ENO");
+    E(ENO)
 #endif
 #ifdef E2BIG
-    add(E2BIG, "E2BIG");
+    E(E2BIG)
 #endif
 #ifdef EACCES
-    add(EACCES, "EACCES");
+    E(EACCES)
 #endif
 #ifdef EADDRINUSE
-    add(EADDRINUSE, "EADDRINUSE");
+    E(EADDRINUSE)
 #endif
 #ifdef EADDRNOTAVAIL
-    add(EADDRNOTAVAIL, "EADDRNOTAVAIL");
+    E(EADDRNOTAVAIL)
 #endif
 #ifdef EAFNOSUPPORT
-    add(EAFNOSUPPORT, "EAFNOSUPPORT");
+    E(EAFNOSUPPORT)
 #endif
 #ifdef EAGAIN
-    add(EAGAIN, "EAGAIN");
+    E(EAGAIN)
 #endif
 #ifdef EALREADY
-    add(EALREADY, "EALREADY");
+    E(EALREADY)
 #endif
 #ifdef EBADF
-    add(EBADF, "EBADF");
+    E(EBADF)
 #endif
 #ifdef EBADMSG
-    add(EBADMSG, "EBADMSG");
+    E(EBADMSG)
 #endif
 #ifdef EBUSY
-    add(EBUSY, "EBUSY");
+    E(EBUSY)
 #endif
 #ifdef ECANCELED
-    add(ECANCELED, "ECANCELED");
+    E(ECANCELED)
 #endif
 #ifdef ECHILD
-    add(ECHILD, "ECHILD");
+    E(ECHILD)
 #endif
 #ifdef ECONNABORTED
-    add(ECONNABORTED, "ECONNABORTED");
+    E(ECONNABORTED)
 #endif
 #ifdef ECONNREFUSED
-    add(ECONNREFUSED, "ECONNREFUSED");
+    E(ECONNREFUSED)
 #endif
 #ifdef ECONNRESET
-    add(ECONNRESET, "ECONNRESET");
+    E(ECONNRESET)
 #endif
 #ifdef EDEADLK
-    add(EDEADLK, "EDEADLK");
+    E(EDEADLK)
 #endif
 #ifdef EDESTADDRREQ
-    add(EDESTADDRREQ, "EDESTADDRREQ");
+    E(EDESTADDRREQ)
 #endif
 #ifdef EDOM
-    add(EDOM, "EDOM");
+    E(EDOM)
 #endif
 #ifdef EDQUOT
-    add(EDQUOT, "EDQUOT");
+    E(EDQUOT)
 #endif
 #ifdef EEXIST
-    add(EEXIST, "EEXIST");
+    E(EEXIST)
 #endif
 #ifdef EFAULT
-    add(EFAULT, "EFAULT");
+    E(EFAULT)
 #endif
 #ifdef EFBIG
-    add(EFBIG, "EFBIG");
+    E(EFBIG)
 #endif
 #ifdef EHOSTUNREACH
-    add(EHOSTUNREACH, "EHOSTUNREACH");
+    E(EHOSTUNREACH)
 #endif
 #ifdef EIDRM
-    add(EIDRM, "EIDRM");
+    E(EIDRM)
 #endif
 #ifdef EILSEQ
-    add(EILSEQ, "EILSEQ");
+    E(EILSEQ)
 #endif
 #ifdef EINPROGRESS
-    add(EINPROGRESS, "EINPROGRESS");
+    E(EINPROGRESS)
 #endif
 #ifdef EINTR
-    add(EINTR, "EINTR");
+    E(EINTR)
 #endif
 #ifdef EINVAL
-    add(EINVAL, "EINVAL");
+    E(EINVAL)
 #endif
 #ifdef EIO
-    add(EIO, "EIO");
+    E(EIO)
 #endif
 #ifdef EISCONN
-    add(EISCONN, "EISCONN");
+    E(EISCONN)
 #endif
 #ifdef EISDIR
-    add(EISDIR, "EISDIR");
+    E(EISDIR)
 #endif
 #ifdef ELOOP
-    add(ELOOP, "ELOOP");
+    E(ELOOP)
 #endif
 #ifdef EMFILE
-    add(EMFILE, "EMFILE");
+    E(EMFILE)
 #endif
 #ifdef EMLINK
-    add(EMLINK, "EMLINK");
+    E(EMLINK)
 #endif
 #ifdef EMSGSIZE
-    add(EMSGSIZE, "EMSGSIZE");
+    E(EMSGSIZE)
 #endif
 #ifdef EMULTIHOP
-    add(EMULTIHOP, "EMULTIHOP");
+    E(EMULTIHOP)
 #endif
 #ifdef ENAMETOOLONG
-    add(ENAMETOOLONG, "ENAMETOOLONG");
+    E(ENAMETOOLONG)
 #endif
 #ifdef ENETDOWN
-    add(ENETDOWN, "ENETDOWN");
+    E(ENETDOWN)
 #endif
 #ifdef ENETRESET
-    add(ENETRESET, "ENETRESET");
+    E(ENETRESET)
 #endif
 #ifdef ENETUNREACH
-    add(ENETUNREACH, "ENETUNREACH");
+    E(ENETUNREACH)
 #endif
 #ifdef ENFILE
-    add(ENFILE, "ENFILE");
+    E(ENFILE)
 #endif
 #ifdef ENOBUFS
-    add(ENOBUFS, "ENOBUFS");
+    E(ENOBUFS)
 #endif
 #ifdef ENODATA
-    add(ENODATA, "ENODATA");
+    E(ENODATA)
 #endif
 #ifdef ENODEV
-    add(ENODEV, "ENODEV");
+    E(ENODEV)
 #endif
 #ifdef ENOENT
-    add(ENOENT, "ENOENT");
+    E(ENOENT)
 #endif
 #ifdef ENOEXEC
-    add(ENOEXEC, "ENOEXEC");
+    E(ENOEXEC)
 #endif
 #ifdef ENOLCK
-    add(ENOLCK, "ENOLCK");
+    E(ENOLCK)
 #endif
 #ifdef ENOLINK
-    add(ENOLINK, "ENOLINK");
+    E(ENOLINK)
 #endif
 #ifdef ENOMEM
-    add(ENOMEM, "ENOMEM");
+    E(ENOMEM)
 #endif
 #ifdef ENOMSG
-    add(ENOMSG, "ENOMSG");
+    E(ENOMSG)
 #endif
 #ifdef ENOPROTOOPT
-    add(ENOPROTOOPT, "ENOPROTOOPT");
+    E(ENOPROTOOPT)
 #endif
 #ifdef ENOSPC
-    add(ENOSPC, "ENOSPC");
+    E(ENOSPC)
 #endif
 #ifdef ENOSR
-    add(ENOSR, "ENOSR");
+    E(ENOSR)
 #endif
 #ifdef ENOSTR
-    add(ENOSTR, "ENOSTR");
+    E(ENOSTR)
 #endif
 #ifdef ENOSYS
-    add(ENOSYS, "ENOSYS");
+    E(ENOSYS)
 #endif
 #ifdef ENOTCONN
-    add(ENOTCONN, "ENOTCONN");
+    E(ENOTCONN)
 #endif
 #ifdef ENOTDIR
-    add(ENOTDIR, "ENOTDIR");
+    E(ENOTDIR)
 #endif
 #ifdef ENOTEMPTY
-    add(ENOTEMPTY, "ENOTEMPTY");
+    E(ENOTEMPTY)
 #endif
 #ifdef ENOTRECOVERABLE
-    add(ENOTRECOVERABLE, "ENOTRECOVERABLE");
+    E(ENOTRECOVERABLE)
 #endif
 #ifdef ENOTSOCK
-    add(ENOTSOCK, "ENOTSOCK");
+    E(ENOTSOCK)
 #endif
 #ifdef ENOTSUP
-    add(ENOTSUP, "ENOTSUP");
+    E(ENOTSUP)
 #endif
 #ifdef ENOTTY
-    add(ENOTTY, "ENOTTY");
+    E(ENOTTY)
 #endif
 #ifdef ENXIO
-    add(ENXIO, "ENXIO");
+    E(ENXIO)
 #endif
 #ifdef EOPNOTSUPP
-    add(EOPNOTSUPP, "EOPNOTSUPP");
+    E(EOPNOTSUPP)
 #endif
 #ifdef EOVERFLOW
-    add(EOVERFLOW, "EOVERFLOW");
+    E(EOVERFLOW)
 #endif
 #ifdef EOWNERDEAD
-    add(EOWNERDEAD, "EOWNERDEAD");
+    E(EOWNERDEAD)
 #endif
 #ifdef EPERM
-    add(EPERM, "EPERM");
+    E(EPERM)
 #endif
 #ifdef EPIPE
-    add(EPIPE, "EPIPE");
+    E(EPIPE)
 #endif
 #ifdef EPROTO
-    add(EPROTO, "EPROTO");
+    E(EPROTO)
 #endif
 #ifdef EPROTONOSUPPORT
-    add(EPROTONOSUPPORT, "EPROTONOSUPPORT");
+    E(EPROTONOSUPPORT)
 #endif
 #ifdef EPROTOTYPE
-    add(EPROTOTYPE, "EPROTOTYPE");
+    E(EPROTOTYPE)
 #endif
 #ifdef ERANGE
-    add(ERANGE, "ERANGE");
+    E(ERANGE)
 #endif
 #ifdef EROFS
-    add(EROFS, "EROFS");
+    E(EROFS)
 #endif
 #ifdef ESPIPE
-    add(ESPIPE, "ESPIPE");
+    E(ESPIPE)
 #endif
 #ifdef ESRCH
-    add(ESRCH, "ESRCH");
+    E(ESRCH)
 #endif
 #ifdef ESTALE
-    add(ESTALE, "ESTALE");
+    E(ESTALE)
 #endif
 #ifdef ETIME
-    add(ETIME, "ETIME");
+    E(ETIME)
 #endif
 #ifdef ETIMEDOUT
-    add(ETIMEDOUT, "ETIMEDOUT");
+    E(ETIMEDOUT)
 #endif
 #ifdef ETXTBSY
-    add(ETXTBSY, "ETXTBSY");
+    E(ETXTBSY)
 #endif
 #ifdef EWOULDBLOCK
-    add(EWOULDBLOCK, "EWOULDBLOCK");
+    E(EWOULDBLOCK)
 #endif
 #ifdef EXDEV
-    add(EXDEV, "EXDEV");
+    E(EXDEV)
 #endif
 #ifdef ENOTBLK
-    add(ENOTBLK, "ENOTBLK");
+    E(ENOTBLK)
 #endif
 #ifdef ESOCKTNOSUPPORT
-    add(ESOCKTNOSUPPORT, "ESOCKTNOSUPPORT");
+    E(ESOCKTNOSUPPORT)
 #endif
 #ifdef EPFNOSUPPORT
-    add(EPFNOSUPPORT, "EPFNOSUPPORT");
+    E(EPFNOSUPPORT)
 #endif
 #ifdef ESHUTDOWN
-    add(ESHUTDOWN, "ESHUTDOWN");
+    E(ESHUTDOWN)
 #endif
 #ifdef ETOOMANYREFS
-    add(ETOOMANYREFS, "ETOOMANYREFS");
+    E(ETOOMANYREFS)
 #endif
 #ifdef EHOSTDOWN
-    add(EHOSTDOWN, "EHOSTDOWN");
+    E(EHOSTDOWN)
 #endif
 #ifdef EPROCLIM
-    add(EPROCLIM, "EPROCLIM");
+    E(EPROCLIM)
 #endif
 #ifdef EUSERS
-    add(EUSERS, "EUSERS");
+    E(EUSERS)
 #endif
 #ifdef EREMOTE
-    add(EREMOTE, "EREMOTE");
+    E(EREMOTE)
 #endif
 #ifdef EBADRPC
-    add(EBADRPC, "EBADRPC");
+    E(EBADRPC)
 #endif
 #ifdef ERPCMISMATCH
-    add(ERPCMISMATCH, "ERPCMISMATCH");
+    E(ERPCMISMATCH)
 #endif
 #ifdef EPROGUNAVAIL
-    add(EPROGUNAVAIL, "EPROGUNAVAIL");
+    E(EPROGUNAVAIL)
 #endif
 #ifdef EPROGMISMATCH
-    add(EPROGMISMATCH, "EPROGMISMATCH");
+    E(EPROGMISMATCH)
 #endif
 #ifdef EPROCUNAVAIL
-    add(EPROCUNAVAIL, "EPROCUNAVAIL");
+    E(EPROCUNAVAIL)
 #endif
 #ifdef EFTYPE
-    add(EFTYPE, "EFTYPE");
+    E(EFTYPE)
 #endif
 #ifdef EAUTH
-    add(EAUTH, "EAUTH");
+    E(EAUTH)
 #endif
 #ifdef ENEEDAUTH
-    add(ENEEDAUTH, "ENEEDAUTH");
+    E(ENEEDAUTH)
 #endif
 #ifdef ENOATTR
-    add(ENOATTR, "ENOATTR");
+    E(ENOATTR)
 #endif
 #ifdef EDOOFUS
-    add(EDOOFUS, "EDOOFUS");
+    E(EDOOFUS)
 #endif
 #ifdef ENOTCAPABLE
-    add(ENOTCAPABLE, "ENOTCAPABLE");
+    E(ENOTCAPABLE)
 #endif
 #ifdef ECAPMODE
-    add(ECAPMODE, "ECAPMODE");
+    E(ECAPMODE)
 #endif
 #ifdef EINTEGRITY
-    add(EINTEGRITY, "EINTEGRITY");
+    E(EINTEGRITY)
 #endif
 #ifdef EIPSEC
-    add(EIPSEC, "EIPSEC");
+    E(EIPSEC)
 #endif
 #ifdef ENOMEDIUM
-    add(ENOMEDIUM, "ENOMEDIUM");
+    E(ENOMEDIUM)
 #endif
 #ifdef EMEDIUMTYPE
-    add(EMEDIUMTYPE, "EMEDIUMTYPE");
+    E(EMEDIUMTYPE)
 #endif
 #ifdef EPWROFF
-    add(EPWROFF, "EPWROFF");
+    E(EPWROFF)
 #endif
 #ifdef EDEVERR
-    add(EDEVERR, "EDEVERR");
+    E(EDEVERR)
 #endif
 #ifdef EBADEXEC
-    add(EBADEXEC, "EBADEXEC");
+    E(EBADEXEC)
 #endif
 #ifdef EBADARCH
-    add(EBADARCH, "EBADARCH");
+    E(EBADARCH)
 #endif
 #ifdef ESHLIBVERS
-    add(ESHLIBVERS, "ESHLIBVERS");
+    E(ESHLIBVERS)
 #endif
 #ifdef EBADMACHO
-    add(EBADMACHO, "EBADMACHO");
+    E(EBADMACHO)
 #endif
 #ifdef ENOPOLICY
-    add(ENOPOLICY, "ENOPOLICY");
+    E(ENOPOLICY)
 #endif
 #ifdef EQFULL
-    add(EQFULL, "EQFULL");
+    E(EQFULL)
 #endif
 #ifdef ECHRNG
-    add(ECHRNG, "ECHRNG");
+    E(ECHRNG)
 #endif
 #ifdef EL2NSYNC
-    add(EL2NSYNC, "EL2NSYNC");
+    E(EL2NSYNC)
 #endif
 #ifdef EL3HLT
-    add(EL3HLT, "EL3HLT");
+    E(EL3HLT)
 #endif
 #ifdef EL3RST
-    add(EL3RST, "EL3RST");
+    E(EL3RST)
 #endif
 #ifdef ELNRNG
-    add(ELNRNG, "ELNRNG");
+    E(ELNRNG)
 #endif
 #ifdef EUNATCH
-    add(EUNATCH, "EUNATCH");
+    E(EUNATCH)
 #endif
 #ifdef ENOCSI
-    add(ENOCSI, "ENOCSI");
+    E(ENOCSI)
 #endif
 #ifdef EL2HLT
-    add(EL2HLT, "EL2HLT");
+    E(EL2HLT)
 #endif
 #ifdef EBADE
-    add(EBADE, "EBADE");
+    E(EBADE)
 #endif
 #ifdef EBADR
-    add(EBADR, "EBADR");
+    E(EBADR)
 #endif
 #ifdef EXFULL
-    add(EXFULL, "EXFULL");
+    E(EXFULL)
 #endif
 #ifdef ENOANO
-    add(ENOANO, "ENOANO");
+    E(ENOANO)
 #endif
 #ifdef EBADRQC
-    add(EBADRQC, "EBADRQC");
+    E(EBADRQC)
 #endif
 #ifdef EBADSLT
-    add(EBADSLT, "EBADSLT");
+    E(EBADSLT)
 #endif
 #ifdef EDEADLOCK
-    add(EDEADLOCK, "EDEADLOCK");
+    E(EDEADLOCK)
 #endif
 #ifdef EBFONT
-    add(EBFONT, "EBFONT");
+    E(EBFONT)
 #endif
 #ifdef ENONET
-    add(ENONET, "ENONET");
+    E(ENONET)
 #endif
 #ifdef ENOPKG
-    add(ENOPKG, "ENOPKG");
+    E(ENOPKG)
 #endif
 #ifdef EADV
-    add(EADV, "EADV");
+    E(EADV)
 #endif
 #ifdef ESRMNT
-    add(ESRMNT, "ESRMNT");
+    E(ESRMNT)
 #endif
 #ifdef ECOMM
-    add(ECOMM, "ECOMM");
+    E(ECOMM)
 #endif
 #ifdef ELOCKUNMAPPED
-    add(ELOCKUNMAPPED, "ELOCKUNMAPPED");
+    E(ELOCKUNMAPPED)
 #endif
 #ifdef ENOTACTIVE
-    add(ENOTACTIVE, "ENOTACTIVE");
+    E(ENOTACTIVE)
 #endif
 #ifdef ENOTUNIQ
-    add(ENOTUNIQ, "ENOTUNIQ");
+    E(ENOTUNIQ)
 #endif
 #ifdef EBADFD
-    add(EBADFD, "EBADFD");
+    E(EBADFD)
 #endif
 #ifdef EREMCHG
-    add(EREMCHG, "EREMCHG");
+    E(EREMCHG)
 #endif
 #ifdef ELIBACC
-    add(ELIBACC, "ELIBACC");
+    E(ELIBACC)
 #endif
 #ifdef ELIBBAD
-    add(ELIBBAD, "ELIBBAD");
+    E(ELIBBAD)
 #endif
 #ifdef ELIBSCN
-    add(ELIBSCN, "ELIBSCN");
+    E(ELIBSCN)
 #endif
 #ifdef ELIBMAX
-    add(ELIBMAX, "ELIBMAX");
+    E(ELIBMAX)
 #endif
 #ifdef ELIBEXEC
-    add(ELIBEXEC, "ELIBEXEC");
+    E(ELIBEXEC)
 #endif
 #ifdef ERESTART
-    add(ERESTART, "ERESTART");
+    E(ERESTART)
 #endif
 #ifdef ESTRPIPE
-    add(ESTRPIPE, "ESTRPIPE");
+    E(ESTRPIPE)
 #endif
 #ifdef EDOTDOT
-    add(EDOTDOT, "EDOTDOT");
+    E(EDOTDOT)
 #endif
 #ifdef EUCLEAN
-    add(EUCLEAN, "EUCLEAN");
+    E(EUCLEAN)
 #endif
 #ifdef ENOTNAM
-    add(ENOTNAM, "ENOTNAM");
+    E(ENOTNAM)
 #endif
 #ifdef ENAVAIL
-    add(ENAVAIL, "ENAVAIL");
+    E(ENAVAIL)
 #endif
 #ifdef EISNAM
-    add(EISNAM, "EISNAM");
+    E(EISNAM)
 #endif
 #ifdef EREMOTEIO
-    add(EREMOTEIO, "EREMOTEIO");
+    E(EREMOTEIO)
 #endif
 #ifdef ENOKEY
-    add(ENOKEY, "ENOKEY");
+    E(ENOKEY)
 #endif
 #ifdef EKEYEXPIRED
-    add(EKEYEXPIRED, "EKEYEXPIRED");
+    E(EKEYEXPIRED)
 #endif
 #ifdef EKEYREVOKED
-    add(EKEYREVOKED, "EKEYREVOKED");
+    E(EKEYREVOKED)
 #endif
 #ifdef EKEYREJECTED
-    add(EKEYREJECTED, "EKEYREJECTED");
+    E(EKEYREJECTED)
 #endif
 #ifdef ERFKILL
-    add(ERFKILL, "ERFKILL");
+    E(ERFKILL)
 #endif
 #ifdef EHWPOISON
-    add(EHWPOISON, "EHWPOISON");
+    E(EHWPOISON)
 #endif
-    return 0;
-}
+);

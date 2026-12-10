@@ -22,10 +22,7 @@ use crate::trace_bp::{self, BpFunction, BreakOp, TimemSnapshot};
 use crate::{Pid, ProcRef};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::Cons;
-use arinsal_term::{
-    Atom, ErtsCodeMfa, ExportEntry, HeapAlloc, MagicBin, Term, TermBuilder, TermKind, atoms,
-};
-use std::sync::OnceLock;
+use arinsal_term::{Atom, ErtsCodeMfa, HeapAlloc, MagicBin, Term, TermBuilder, TermKind, atoms};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "erl_bif_trace/raw.rs"]
@@ -34,7 +31,7 @@ use raw::{FINISH_BP, TRACE_INFO_STATE};
 
 mod system_monitor;
 
-static TRACE_INFO_FINISH_EXPORT: OnceLock<ExportEntry> = OnceLock::new();
+static TRACE_INFO_FINISH_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 /// `ErtsTraceSession erts_trace_session_0`, also the head of the session list.
 // Port of erts/emulator/beam/erl_bif_trace.c (erts_trace_session_0), OTP-29.1.1.
 static ERTS_TRACE_SESSION_0: crate::trace::ErtsTraceSession =
@@ -49,7 +46,7 @@ pub(crate) static ERTS_TRACE_CLEANER_LISTS: crate::trace::raw::TraceCleanerLists
 // Port of erts/emulator/beam/erl_bif_trace.c (erts_bif_trace_init), OTP-29.1.1.
 pub(crate) fn erts_bif_trace_init() {
     erts_trace_session_list_lock().init();
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &TRACE_INFO_FINISH_EXPORT,
         "erlang",
         "trace_info_finish",
@@ -84,7 +81,8 @@ pub(crate) fn erts_is_on_load_trace_enabled() -> bool {
 
 /// The cleaner process retained when `erl_start` creates system processes.
 // Port of erts/emulator/beam/erl_bif_trace.c (erts_trace_cleaner) and erl_init.c (erl_start).
-pub(crate) static ERTS_TRACE_CLEANER: OnceLock<ProcRef> = OnceLock::new();
+pub(crate) static ERTS_TRACE_CLEANER: crate::erl_process::ProcStatic =
+    crate::erl_process::ProcStatic::new();
 
 /// `erts_trace_cleaner:check/0`.
 // Port of erts/emulator/beam/erl_bif_trace.c:605 (erts_trace_cleaner_check_0), OTP-29.1.1.
@@ -589,13 +587,7 @@ fn trace_info_trap(
     let stager = p.proc_ptr();
     let stager_ref = stager.erts_proc_inc_refc();
     stager.erts_suspend_self();
-    erts_bif_prep_yield(
-        p,
-        TRACE_INFO_FINISH_EXPORT
-            .get()
-            .expect("erts_init_trace initialized the trap"),
-        &[arg],
-    );
+    erts_bif_prep_yield(p, TRACE_INFO_FINISH_EXPORT.get(), &[arg]);
     TRACE_INFO_STATE.with_pending(|pending| {
         assert!(pending.is_none());
         *pending = Some(TraceInfoState {
@@ -1307,7 +1299,7 @@ fn trace_info_pid(
                 pid_spec,
                 crate::drv::SFLGS_INVALID_LOOKUP,
                 |port| {
-                    port.tracee.with(port, |refs| {
+                    port.tracee().with(port, |refs| {
                         build_trace_sessions_term(&mut TermBuilder::new(&mut heap), refs)
                     })
                 },

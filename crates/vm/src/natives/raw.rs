@@ -42,7 +42,14 @@ pub(super) fn load_nif_heap<'a>(c_p: *mut crate::Process) -> &'a mut arinsal_ter
 // Port of erts/emulator/beam/erl_nif.c (execution_state, enif_self), OTP-29.1.1.
 pub(super) fn nif_process_id(c_p: *const crate::Process) -> Term {
     // SAFETY: the caller keeps the process alive and common.id is immutable.
-    crate::native_hooks::from_raw(unsafe { (*c_p).heap.abi.self_pid })
+    crate::native_hooks::from_raw(unsafe {
+        (*c_p)
+            .heap
+            .abi
+            .common
+            .id
+            .load(std::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1023 (enif_send, env->tracee), OTP-29.1.1.

@@ -11,7 +11,7 @@ use crate::common::bs::{
 use crate::common::process;
 use crate::common::process_offsets::ERTS_PSFLG_EXITING;
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
-use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
+use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::{raw, rt::addr};
 use arinsal_a64::{
     buf::Label,
@@ -73,9 +73,9 @@ fn bsc_put_integer(flags: u64) -> usize {
 impl BeamModuleAssembler {
     /// Allocates a writable binary for later appends.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_bs_init_writable), OTP-29.1.1.
-    pub fn emit_bs_init_writable(&mut self) -> Result<(), ModuleError> {
-        self.code.emit(|e| e.mov_reg(ARG1, C_P))?;
-        self.mov_arg_to_reg(ARG2, ArgVal::xreg(0))?;
+    pub fn emit_bs_init_writable(&mut self) {
+        self.code.emit(|e| e.mov_reg(ARG1, C_P));
+        self.mov_arg_to_reg(ARG2, ArgVal::xreg(0));
         let update = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
         emit_bs_runtime_call(
             self,
@@ -83,9 +83,8 @@ impl BeamModuleAssembler {
             0,
             update,
             &[],
-        )?;
-        self.code.emit(|e| e.mov_reg(Gpr::x(25), ARG1))?;
-        Ok(())
+        );
+        self.code.emit(|e| e.mov_reg(Gpr::x(25), ARG1));
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1459-1463, OTP-29.1.1.
@@ -95,17 +94,11 @@ impl BeamModuleAssembler {
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1814-1821, OTP-29.1.1.
-    fn emit_bsc_total_size(
-        &mut self,
-        dst: Gpr,
-        reg: Option<Gpr>,
-        num_bits: u64,
-    ) -> Result<(), ModuleError> {
+    fn emit_bsc_total_size(&mut self, dst: Gpr, reg: Option<Gpr>, num_bits: u64) {
         self.code.emit(|e| match reg {
             Some(reg) => e.mov_reg(dst, reg),
             None => e.mov_const(dst, num_bits),
-        })?;
-        Ok(())
+        });
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1599-1605, OTP-29.1.1.
@@ -115,10 +108,9 @@ impl BeamModuleAssembler {
         reason: BscReason,
         info: BscInfo,
         value: BscValue,
-    ) -> Result<(), ModuleError> {
+    ) {
         let packed = update_bsc_reason_info(seg.error_info, reason, info, value);
-        self.code.emit(|e| e.mov_const(ARG4, packed))?;
-        Ok(())
+        self.code.emit(|e| e.mov_const(ARG4, packed));
     }
     /// Sizes and allocates a bitstring, then builds its segments in order.
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_create_bin), OTP-29.1.1.
@@ -129,7 +121,7 @@ impl BeamModuleAssembler {
         live0: ArgVal,
         dst: ArgVal,
         args: &[ArgVal],
-    ) -> Result<(), ModuleError> {
+    ) {
         let (fail, alloc, live) = (fail.val as u32, alloc.val as u32, live0.val as u32);
         let mut segments = beam_jit_bsc_init(args);
         let mut num_bits = 0u64;
@@ -184,16 +176,16 @@ impl BeamModuleAssembler {
         } else {
             let error = self.code.new_label();
             let past_error = self.code.new_label();
-            self.code.b(past_error)?;
-            self.code.bind(error)?;
-            self.fragment_call(self.ga(GlobalLabels::BsCreateBinErrorShared))?;
+            self.code.b(past_error);
+            self.code.bind(error);
+            self.fragment_call(self.ga(GlobalLabels::BsCreateBinErrorShared));
             self.last_error_offset = self.code.offset();
-            self.code.bind(past_error)?;
+            self.code.bind(past_error);
             Some(error)
         };
 
         if let Some(size_reg) = size_reg {
-            self.code.emit(|e| e.mov_const(size_reg, num_bits))?;
+            self.code.emit(|e| e.mov_const(size_reg, num_bits));
             for seg in segments.iter().copied() {
                 if seg.effective_size < 0 && !matches!(seg.type_, APPEND | PRIVATE_APPEND) {
                     self.emit_bsc_size(
@@ -201,8 +193,8 @@ impl BeamModuleAssembler {
                         fail,
                         error.expect("dynamic binary size error"),
                         size_reg,
-                    )?;
-                    self.check_pending_stubs()?;
+                    );
+                    self.check_pending_stubs();
                 }
             }
         }
@@ -216,9 +208,9 @@ impl BeamModuleAssembler {
             size_reg,
             num_bits,
             estimated_num_bits,
-        )?;
+        );
         self.code
-            .emit(|e| e.str_uoff(ARG1, SCHEDULER_REGS, TMP_MEM1))?;
+            .emit(|e| e.str_uoff(ARG1, SCHEDULER_REGS, TMP_MEM1));
 
         let mut bit_offset = 0;
         let mut is_byte_aligned = true;
@@ -226,13 +218,13 @@ impl BeamModuleAssembler {
             match (seg.type_, seg.action) {
                 (APPEND | PRIVATE_APPEND, _) => bit_offset = -1,
                 (INTEGER, BscAction::AccumulateFirst | BscAction::Accumulate) => {
-                    self.emit_bsc_accumulate(seg, fail, error)?;
+                    self.emit_bsc_accumulate(seg, fail, error);
                 }
                 (INTEGER, BscAction::Store) => {
-                    self.emit_bsc_store(seg, bit_offset, is_byte_aligned, allocated_size)?;
+                    self.emit_bsc_store(seg, bit_offset, is_byte_aligned, allocated_size);
                 }
-                (UTF8, _) => self.emit_construct_utf8(seg.src, bit_offset, is_byte_aligned)?,
-                _ => self.emit_bsc_segment(seg, fail, error, live, is_byte_aligned)?,
+                (UTF8, _) => self.emit_construct_utf8(seg.src, bit_offset, is_byte_aligned),
+                _ => self.emit_bsc_segment(seg, fail, error, live, is_byte_aligned),
             }
 
             if bit_offset >= 0 && matches!(seg.action, BscAction::Direct | BscAction::Store) {
@@ -258,154 +250,142 @@ impl BeamModuleAssembler {
             } else if gcd_u64(seg.unit, 8) != 8 {
                 is_byte_aligned = false;
             }
-            self.check_pending_stubs()?;
+            self.check_pending_stubs();
         }
 
         self.code
-            .emit(|e| e.ldr_uoff(ARG1, SCHEDULER_REGS, TMP_MEM1))?;
+            .emit(|e| e.ldr_uoff(ARG1, SCHEDULER_REGS, TMP_MEM1));
         self.store_register(dst, ARG1)
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1576-1808, OTP-29.1.1.
-    fn emit_bsc_size(
-        &mut self,
-        seg: BscSegment,
-        fail: u32,
-        error: Label,
-        size_reg: Gpr,
-    ) -> Result<(), ModuleError> {
+    fn emit_bsc_size(&mut self, seg: BscSegment, fail: u32, error: Label, size_reg: Gpr) {
         if seg.size == ALL && seg.type_ == BINARY {
-            self.mov_arg_to_reg(ARG1, seg.src)?;
+            self.mov_arg_to_reg(ARG1, seg.src);
             if !self.exact_type(seg.src, type_id::BITSTRING) {
                 if fail == 0 {
-                    self.emit_bsc_error_info(
-                        seg,
-                        BscReason::Badarg,
-                        BscInfo::Type,
-                        BscValue::Arg1,
-                    )?;
+                    self.emit_bsc_error_info(seg, BscReason::Badarg, BscInfo::Type, BscValue::Arg1);
                 }
-                self.emit_is_boxed(error, ARG1)?;
+                self.emit_is_boxed(error, ARG1);
             }
             self.code.emit(|e| {
                 e.and_imm(TMP4, ARG1, !3u64)?;
                 e.ldp(TMP1, TMP2, TMP4, 0)
-            })?;
+            });
             if self.masked_types(seg.src, type_id::MAYBE_BOXED) != type_id::BITSTRING {
                 self.code.emit(|e| {
                     e.and_imm(TMP3, TMP1, 0x38)?;
                     e.cmp_imm(TMP3, 0x20, false)
-                })?;
-                self.code.b_cond(Cond::Ne, error)?;
+                });
+                self.code.b_cond(Cond::Ne, error);
             }
             let not_sub_bits = self.code.new_label();
-            self.code
-                .emit(|e| e.cmp_imm(TMP1, HEADER_SUB_BITS, false))?;
-            self.code.b_cond(Cond::Ne, not_sub_bits)?;
+            self.code.emit(|e| e.cmp_imm(TMP1, HEADER_SUB_BITS, false));
+            self.code.b_cond(Cond::Ne, not_sub_bits);
             self.code.emit(|e| {
                 e.ldp(TMP2, TMP3, TMP4, 16)?;
                 e.sub_reg(TMP2, TMP3, TMP2, Shift::Lsl, 0)
-            })?;
-            self.code.bind(not_sub_bits)?;
+            });
+            self.code.bind(not_sub_bits);
             self.code
-                .emit(|e| e.add_reg(size_reg, size_reg, TMP2, Shift::Lsl, 0))?;
+                .emit(|e| e.add_reg(size_reg, size_reg, TMP2, Shift::Lsl, 0));
         } else if seg.unit != 0 {
             let small = self.always_small(seg.size);
             let can_fail = !small || self.get_clamped_range(seg.size).0 < 0;
-            self.mov_arg_to_reg(ARG3, seg.size)?;
+            self.mov_arg_to_reg(ARG3, seg.size);
             if can_fail && fail == 0 {
-                self.emit_bsc_error_info(seg, BscReason::Depends, BscInfo::Size, BscValue::Arg3)?;
+                self.emit_bsc_error_info(seg, BscReason::Depends, BscInfo::Size, BscValue::Arg3);
             }
             if !small {
                 if self.always_one_of(seg.size, type_id::NUMBER) {
-                    self.emit_is_not_boxed(error, ARG3)?;
+                    self.emit_is_not_boxed(error, ARG3);
                 } else {
                     self.code.emit(|e| {
                         e.and_imm(TMP2, ARG3, 15)?;
                         e.cmp_imm(TMP2, 15, false)
-                    })?;
-                    self.code.b_cond(Cond::Ne, error)?;
+                    });
+                    self.code.b_cond(Cond::Ne, error);
                 }
             }
             if can_fail {
-                self.code.tbnz(ARG3, 63, error)?;
+                self.code.tbnz(ARG3, 63, error);
             }
             if seg.unit == 1 {
                 self.code
-                    .emit(|e| e.add_reg(size_reg, size_reg, ARG3, Shift::Asr, 4))?;
+                    .emit(|e| e.add_reg(size_reg, size_reg, ARG3, Shift::Asr, 4));
             } else {
-                self.code.emit(|e| e.asr_imm(TMP1, ARG3, 4))?;
+                self.code.emit(|e| e.asr_imm(TMP1, ARG3, 4));
                 if fail == 0 {
                     self.emit_bsc_error_info(
                         seg,
                         BscReason::SystemLimit,
                         BscInfo::Size,
                         BscValue::Arg3,
-                    )?;
+                    );
                 }
                 self.code
-                    .emit(|e| e.tst_imm(TMP1, 0xfff_u64 << (SMALL_BITS - 8)))?;
-                self.code.b_cond(Cond::Ne, error)?;
+                    .emit(|e| e.tst_imm(TMP1, 0xfff_u64 << (SMALL_BITS - 8)));
+                self.code.b_cond(Cond::Ne, error);
                 self.code.emit(|e| {
                     e.mov_const(TMP2, seg.unit)?;
                     e.madd(size_reg, TMP1, TMP2, size_reg, false)
-                })?;
+                });
             }
         } else {
             match seg.type_ {
                 UTF8 => {
                     let next = self.code.new_label();
-                    self.mov_arg_to_reg(ARG3, seg.src)?;
+                    self.mov_arg_to_reg(ARG3, seg.src);
                     if fail == 0 {
                         self.emit_bsc_error_info(
                             seg,
                             BscReason::Badarg,
                             BscInfo::Type,
                             BscValue::Arg3,
-                        )?;
+                        );
                     }
                     if !self.always_small(seg.src) {
                         if self.always_one_of(seg.src, type_id::INTEGER | type_id::ALWAYS_BOXED) {
-                            self.emit_is_not_boxed(error, ARG3)?;
+                            self.emit_is_not_boxed(error, ARG3);
                         } else {
                             self.code.emit(|e| {
                                 e.and_imm(TMP1, ARG3, 15)?;
                                 e.cmp_imm(TMP1, 15, false)
-                            })?;
-                            self.code.b_cond(Cond::Ne, error)?;
+                            });
+                            self.code.b_cond(Cond::Ne, error);
                         }
                     }
                     self.code.emit(|e| {
                         e.asr_imm(TMP1, ARG3, 4)?;
                         e.mov_const(TMP2, 1)?;
                         e.cmp_imm(TMP1, 0x7f, false)
-                    })?;
-                    self.code.b_cond(Cond::Ls, next)?;
+                    });
+                    self.code.b_cond(Cond::Ls, next);
                     self.code.emit(|e| {
                         e.mov_const(TMP2, 2)?;
                         e.cmp_imm(TMP1, 0x7ff, false)
-                    })?;
-                    self.code.b_cond(Cond::Ls, next)?;
+                    });
+                    self.code.b_cond(Cond::Ls, next);
                     self.code.emit(|e| {
                         e.lsr_imm(TMP3, TMP1, 11)?;
                         e.cmp_imm(TMP3, 0x1b, false)
-                    })?;
-                    self.code.b_cond(Cond::Eq, error)?;
+                    });
+                    self.code.b_cond(Cond::Eq, error);
                     self.code.emit(|e| {
                         e.cmp_imm(TMP1, 0x10, true)?;
                         e.cset(TMP2, Cond::Cs)?;
                         e.add_imm(TMP2, TMP2, 3, false)
-                    })?;
+                    });
                     let (min, max) = self.get_clamped_range(seg.src);
                     if !(min >= 0 && max < 0x110000) {
-                        self.code.emit(|e| e.cmp_imm(TMP1, 0x110, true))?;
-                        self.code.b_cond(Cond::Cs, error)?;
+                        self.code.emit(|e| e.cmp_imm(TMP1, 0x110, true));
+                        self.code.b_cond(Cond::Cs, error);
                     }
-                    self.code.bind(next)?;
+                    self.code.bind(next);
                     self.code
-                        .emit(|e| e.add_reg(size_reg, size_reg, TMP2, Shift::Lsl, 3))?;
+                        .emit(|e| e.add_reg(size_reg, size_reg, TMP2, Shift::Lsl, 3));
                 }
                 UTF16 => {
-                    let src = self.source_reg_into(seg.src, TMP1)?;
+                    let src = self.source_reg_into(seg.src, TMP1);
                     self.code.emit(|e| {
                         e.asr_imm(TMP1, src, 4)?;
                         e.cmp_imm(TMP1, 0x10, true)?;
@@ -413,46 +393,45 @@ impl BeamModuleAssembler {
                         e.mov_const(TMP2, 32)?;
                         e.csel(TMP1, TMP1, TMP2, Cond::Cc)?;
                         e.add_reg(size_reg, size_reg, TMP1, Shift::Lsl, 0)
-                    })?;
+                    });
                 }
                 UTF32 => {
                     let next = self.code.new_label();
-                    self.mov_arg_to_reg(ARG3, seg.src)?;
+                    self.mov_arg_to_reg(ARG3, seg.src);
                     if fail == 0 {
                         self.emit_bsc_error_info(
                             seg,
                             BscReason::Badarg,
                             BscInfo::Type,
                             BscValue::Arg3,
-                        )?;
+                        );
                     }
                     self.code.emit(|e| {
                         e.add_imm(size_reg, size_reg, 32, false)?;
                         e.and_imm(TMP2, ARG3, 15)?;
                         e.cmp_imm(TMP2, 15, false)
-                    })?;
-                    self.code.b_cond(Cond::Ne, error)?;
+                    });
+                    self.code.b_cond(Cond::Ne, error);
                     self.code.emit(|e| {
                         e.mov_const(TMP2, (0xd800 << 4) | 15)?;
                         e.cmp_reg(ARG3, TMP2, Shift::Lsl, 0)
-                    })?;
-                    self.code.b_cond(Cond::Cc, next)?;
+                    });
+                    self.code.b_cond(Cond::Cc, next);
                     self.code.emit(|e| {
                         e.mov_const(TMP2, (0xdfff << 4) | 15)?;
                         e.cmp_reg(ARG3, TMP2, Shift::Lsl, 0)
-                    })?;
-                    self.code.b_cond(Cond::Ls, error)?;
+                    });
+                    self.code.b_cond(Cond::Ls, error);
                     self.code.emit(|e| {
                         e.mov_const(TMP2, (0x10ffff << 4) | 15)?;
                         e.cmp_reg(ARG3, TMP2, Shift::Lsl, 0)
-                    })?;
-                    self.code.b_cond(Cond::Hi, error)?;
-                    self.code.bind(next)?;
+                    });
+                    self.code.b_cond(Cond::Hi, error);
+                    self.code.bind(next);
                 }
-                _ => return Err(ModuleError::InvalidOperand("invalid binary segment unit")),
+                _ => unreachable!("invalid binary segment unit"),
             }
         }
-        Ok(())
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1808-1981, OTP-29.1.1.
     #[allow(clippy::too_many_arguments)]
@@ -466,104 +445,104 @@ impl BeamModuleAssembler {
         size_reg: Option<Gpr>,
         num_bits: u64,
         estimated_num_bits: u64,
-    ) -> Result<i64, ModuleError> {
+    ) -> i64 {
         let mut allocated_size = -1;
         if seg.type_ == APPEND {
             let update = Update::HEAP_ALLOC
                 .union(Update::X_REGS)
                 .union(Update::REDUCTIONS);
-            self.code.emit(|e| e.mov_const(ARG3, u64::from(live)))?;
-            self.emit_bsc_total_size(ARG4, size_reg, num_bits)?;
+            self.code.emit(|e| e.mov_const(ARG3, u64::from(live)));
+            self.emit_bsc_total_size(ARG4, size_reg, num_bits);
             self.code.emit(|e| {
                 e.mov_const(ARG5, u64::from(alloc))?;
                 e.mov_const(ARG6, seg.unit)
-            })?;
-            let source = self.source_reg_into(seg.src, TMP1)?;
-            self.store_register(ArgVal::xreg(live), source)?;
+            });
+            let source = self.source_reg_into(seg.src, TMP1);
+            self.store_register(ArgVal::xreg(live), source);
             self.code.emit(|e| {
                 e.mov_reg(ARG1, C_P)?;
                 load_x_reg_array(e, ARG2)
-            })?;
+            });
             emit_bs_runtime_call(
                 self,
                 addr(raw::erts_bs_append_checked as *const ()),
                 (live + 1) as usize,
                 update,
                 &[],
-            )?;
+            );
             if self.bsc_compatible_unit(seg) {
                 let schedule = self.fragment_label(self.ga(GlobalLabels::DoSchedule));
-                self.code.cbz(ARG1, schedule)?;
+                self.code.cbz(ARG1, schedule);
             } else {
                 let good = self.code.new_label();
-                self.code.cbnz(ARG1, good)?;
+                self.code.cbnz(ARG1, good);
                 if fail == 0 {
-                    self.mov_arg_to_reg(ARG3, ArgVal::xreg(live))?;
+                    self.mov_arg_to_reg(ARG3, ArgVal::xreg(live));
                     self.emit_bsc_error_info(
                         seg,
                         BscReason::Badarg,
                         BscInfo::Fvalue,
                         BscValue::Arg3,
-                    )?;
+                    );
                 }
                 self.code.emit(|e| {
                     e.ldr_uoff(Gpr::w(8), C_P, process::STATE as u32)?;
                     e.tst_imm(Gpr::w(8), u64::from(ERTS_PSFLG_EXITING))
-                })?;
+                });
                 self.code
-                    .b_cond(Cond::Eq, error.expect("append operand error"))?;
-                self.fragment_branch(self.ga(GlobalLabels::DoSchedule))?;
-                self.code.bind(good)?;
+                    .b_cond(Cond::Eq, error.expect("append operand error"));
+                self.fragment_branch(self.ga(GlobalLabels::DoSchedule));
+                self.code.bind(good);
             }
         } else if seg.type_ == PRIVATE_APPEND {
             debug_assert_eq!(alloc, 0);
             self.code.emit(|e| {
                 load_erl_bits_state(e, ARG1)?;
                 e.mov_reg(ARG2, C_P)
-            })?;
-            self.mov_arg_to_reg(ARG3, seg.src)?;
-            self.emit_bsc_total_size(ARG4, size_reg, num_bits)?;
+            });
+            self.mov_arg_to_reg(ARG3, seg.src);
+            self.emit_bsc_total_size(ARG4, size_reg, num_bits);
             emit_bs_runtime_call(
                 self,
                 addr(raw::erts_bs_private_append_checked as *const ()),
                 live as usize,
                 Update::NONE,
                 &[],
-            )?;
+            );
         } else if estimated_num_bits <= ERL_ONHEAP_BITS_LIMIT {
             if let Some(size_reg) = size_reg {
                 let after_gc_check = self.code.new_label();
                 self.code.emit(|e| {
                     e.add_imm(TMP3, size_reg, 63, false)?;
                     e.and_imm(TMP3, TMP3, !63u64)
-                })?;
+                });
                 let need = 2 + u64::from(alloc) + arinsal_term::S_RESERVED as u64;
-                self.add(TMP1, TMP3, need * 64)?;
+                self.add(TMP1, TMP3, need * 64);
                 self.code.emit(|e| {
                     e.add_reg(ARG3, HTOP, TMP1, Shift::Lsr, 3)?;
                     e.cmp_reg(ARG3, E, Shift::Lsl, 0)
-                })?;
-                self.code.b_cond(Cond::Ls, after_gc_check)?;
+                });
+                self.code.b_cond(Cond::Ls, after_gc_check);
                 self.code.emit(|e| {
                     e.stp(size_reg, TMP3, SCHEDULER_REGS, TMP_MEM1 as i16)?;
                     e.mov_const(ARG4, u64::from(live))
-                })?;
-                self.gc_fragment_call()?;
+                });
+                self.gc_fragment_call();
                 self.code
-                    .emit(|e| e.ldp(size_reg, TMP3, SCHEDULER_REGS, TMP_MEM1 as i16))?;
-                self.code.bind(after_gc_check)?;
+                    .emit(|e| e.ldp(size_reg, TMP3, SCHEDULER_REGS, TMP_MEM1 as i16));
+                self.code.bind(after_gc_check);
                 self.code.emit(|e| {
                     e.add_imm(TMP1, TMP3, HEAP_BITS_HEADER_ZERO as u16, false)?;
                     e.add_imm(ARG1, HTOP, 2, false)?;
                     e.stp_post(TMP1, size_reg, HTOP, 16)?;
                     e.stp(HTOP, Gpr::xzr(), SCHEDULER_REGS, ERL_BITS_STATE_REF as i16)?;
                     e.add_reg(HTOP, HTOP, TMP3, Shift::Lsr, 3)
-                })?;
+                });
             } else {
                 let data_words = num_bits.div_ceil(64);
                 let heap_words = 2 + data_words;
                 allocated_size = (data_words * 8) as i64;
-                self.emit_gc_test(0, alloc + heap_words as u32, live)?;
+                self.emit_gc_test(0, alloc + heap_words as u32, live);
                 self.code.emit(|e| {
                     e.mov_const(TMP1, HEAP_BITS_HEADER_ZERO + data_words * 64)?;
                     e.mov_const(TMP2, num_bits)?;
@@ -571,7 +550,7 @@ impl BeamModuleAssembler {
                     e.stp_post(TMP1, TMP2, HTOP, 16)?;
                     e.stp(HTOP, Gpr::xzr(), SCHEDULER_REGS, ERL_BITS_STATE_REF as i16)?;
                     e.add_imm(HTOP, HTOP, allocated_size as u16, false)
-                })?;
+                });
             }
         } else {
             if size_reg.is_none() {
@@ -582,64 +561,54 @@ impl BeamModuleAssembler {
                     bytes as i64
                 };
             }
-            self.emit_bsc_total_size(ARG4, size_reg, num_bits)?;
+            self.emit_bsc_total_size(ARG4, size_reg, num_bits);
             self.code.emit(|e| {
                 e.mov_const(ARG5, u64::from(alloc))?;
                 e.mov_const(ARG6, u64::from(live))
-            })?;
-            self.fragment_call(self.ga(GlobalLabels::BsInitBitsShared))?;
+            });
+            self.fragment_call(self.ga(GlobalLabels::BsInitBitsShared));
         }
-        Ok(allocated_size)
+        allocated_size
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2118-2194, OTP-29.1.1.
-    fn emit_bsc_accumulate(
-        &mut self,
-        seg: BscSegment,
-        fail: u32,
-        error: Option<Label>,
-    ) -> Result<(), ModuleError> {
+    fn emit_bsc_accumulate(&mut self, seg: BscSegment, fail: u32, error: Option<Label>) {
         let value_is_small = self.code.new_label();
         let done = self.code.new_label();
         let offset = seg.offset_in_accumulator as u8;
         let width = seg.effective_size as u8;
-        let src = self.source_reg_into(seg.src, ARG1)?;
+        let src = self.source_reg_into(seg.src, ARG1);
         if !self.always_small(seg.src) {
             if self.always_one_of(seg.src, type_id::INTEGER | type_id::ALWAYS_BOXED) {
-                self.emit_is_boxed(value_is_small, src)?;
+                self.emit_is_boxed(value_is_small, src);
             } else {
                 self.code.emit(|e| {
                     e.and_imm(TMP1, src, 15)?;
                     e.cmp_imm(TMP1, 15, false)
-                })?;
-                self.code.b_cond(Cond::Eq, value_is_small)?;
+                });
+                self.code.b_cond(Cond::Eq, value_is_small);
             }
             if src != ARG1 {
-                self.code.emit(|e| e.mov_reg(ARG1, src))?;
+                self.code.emit(|e| e.mov_reg(ARG1, src));
             }
-            self.fragment_call(self.ga(GlobalLabels::GetSint64Shared))?;
+            self.fragment_call(self.ga(GlobalLabels::GetSint64Shared));
             self.code.emit(|e| {
                 if width == 64 {
                     e.mov_reg(ARG8, ARG1)
                 } else {
                     e.bfi(ARG8, ARG1, offset, width)
                 }
-            })?;
+            });
             if self.exact_type(seg.src, type_id::INTEGER) {
-                self.code.b(done)?;
+                self.code.b(done);
             } else {
-                self.code.b_cond(Cond::Ne, done)?;
+                self.code.b_cond(Cond::Ne, done);
                 if fail == 0 {
-                    self.emit_bsc_error_info(
-                        seg,
-                        BscReason::Badarg,
-                        BscInfo::Type,
-                        BscValue::Arg1,
-                    )?;
+                    self.emit_bsc_error_info(seg, BscReason::Badarg, BscInfo::Type, BscValue::Arg1);
                 }
-                self.code.b(error.expect("noninteger segment error"))?;
+                self.code.b(error.expect("noninteger segment error"));
             }
         }
-        self.code.bind(value_is_small)?;
+        self.code.bind(value_is_small);
         self.code.emit(|e| {
             if width == 64 {
                 e.asr_imm(ARG8, src, 4)
@@ -651,9 +620,8 @@ impl BeamModuleAssembler {
                 e.asr_imm(TMP1, src, 4)?;
                 e.bfi(ARG8, TMP1, offset, width)
             }
-        })?;
-        self.code.bind(done)?;
-        Ok(())
+        });
+        self.code.bind(done);
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2195-2322, OTP-29.1.1.
     fn emit_bsc_store(
@@ -662,43 +630,42 @@ impl BeamModuleAssembler {
         bit_offset: i64,
         is_byte_aligned: bool,
         allocated_size: i64,
-    ) -> Result<(), ModuleError> {
+    ) {
         let store = self.code.new_label();
         let done = self.code.new_label();
         let size = seg.effective_size;
         if seg.flags & BSF_LITTLE == 0 {
-            self.code.emit(|e| e.rev64(ARG8, ARG8))?;
+            self.code.emit(|e| e.rev64(ARG8, ARG8));
         } else {
             let complete_bytes = (size / 8 * 8) as u8;
             let partial = (size % 8) as u8;
             if size < 64 {
-                self.code
-                    .emit(|e| e.lsr_imm(ARG8, ARG8, (64 - size) as u8))?;
+                self.code.emit(|e| e.lsr_imm(ARG8, ARG8, (64 - size) as u8));
             }
             if partial != 0 {
                 self.code.emit(|e| {
                     e.ubfx(TMP1, ARG8, complete_bytes, partial)?;
                     e.bfi(ARG8, TMP1, complete_bytes + 8 - partial, partial)
-                })?;
+                });
             }
         }
 
-        self.update_bin_state(ARG3, bit_offset, size, None)?;
+        self.update_bin_state(ARG3, bit_offset, size, None);
         if !is_byte_aligned {
             if bit_offset < 0 {
-                self.code.emit(|e| e.ands_imm(ARG3, ARG3, 7))?;
-                self.code.b_cond(Cond::Eq, store)?;
+                self.code.emit(|e| e.ands_imm(ARG3, ARG3, 7));
+                self.code.b_cond(Cond::Eq, store);
             } else {
                 self.code
-                    .emit(|e| e.mov_const(ARG3, (bit_offset & 7) as u64))?;
+                    .emit(|e| e.mov_const(ARG3, (bit_offset & 7) as u64));
             }
-            self.code.emit(|e| e.mov_const(ARG4, size as u64))?;
-            self.fragment_call(self.ga(GlobalLabels::StoreUnaligned))?;
+            self.code.emit(|e| e.mov_const(ARG4, size as u64));
+            self.fragment_call(self.ga(GlobalLabels::StoreUnaligned));
             if bit_offset < 0 {
-                self.code.b(done)?;
+                self.code.b(done);
             }
         }
-        self.code.bind(store)?;
+        self.code.bind(store);
 
         if bit_offset < 0 || is_byte_aligned {
             let mut num_bytes = (size + 7) / 8;
@@ -735,10 +702,9 @@ impl BeamModuleAssembler {
                     }
                 }
                 Ok(())
-            })?;
+            });
         }
-        self.code.bind(done)?;
-        Ok(())
+        self.code.bind(done);
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2000-2115,2324-2457, OTP-29.1.1.
     fn emit_bsc_segment(
@@ -748,15 +714,15 @@ impl BeamModuleAssembler {
         error: Option<Label>,
         live: u32,
         is_byte_aligned: bool,
-    ) -> Result<(), ModuleError> {
+    ) {
         match seg.type_ {
             BINARY => {
                 let is_all = seg.effective_size < 0 && seg.size == ALL;
                 let can_fail = !is_all || !self.bsc_compatible_unit(seg);
                 let (target, info) = if is_all {
-                    self.emit_bsc_binary_arguments(seg.src)?;
+                    self.emit_bsc_binary_arguments(seg.src);
                     if can_fail {
-                        self.code.emit(|e| e.mov_const(ARG4, seg.unit))?;
+                        self.code.emit(|e| e.mov_const(ARG4, seg.unit));
                         (raw::erts_bs_put_binary_all as *const (), BscInfo::Unit)
                     } else {
                         (raw::beam_jit_bs_put_binary_all as *const (), BscInfo::Unit)
@@ -764,179 +730,169 @@ impl BeamModuleAssembler {
                 } else {
                     let size_is_static = seg.effective_size >= 0;
                     if size_is_static {
-                        self.emit_bsc_binary_arguments(seg.src)?;
+                        self.emit_bsc_binary_arguments(seg.src);
                         self.code
-                            .emit(|e| e.mov_const(ARG4, seg.effective_size as u64))?;
+                            .emit(|e| e.mov_const(ARG4, seg.effective_size as u64));
                     } else {
-                        self.emit_bsc_dynamic_size(seg.size, seg.unit)?;
-                        self.emit_bsc_binary_arguments(seg.src)?;
+                        self.emit_bsc_dynamic_size(seg.size, seg.unit);
+                        self.emit_bsc_binary_arguments(seg.src);
                     }
                     (raw::erts_bs_put_binary as *const (), BscInfo::Depends)
                 };
-                emit_bs_runtime_call(self, addr(target), live as usize, Update::REDUCTIONS, &[])?;
+                emit_bs_runtime_call(self, addr(target), live as usize, Update::REDUCTIONS, &[]);
                 if can_fail {
                     if fail == 0 {
-                        self.emit_bsc_error_info(seg, BscReason::Badarg, info, BscValue::Fvalue)?;
+                        self.emit_bsc_error_info(seg, BscReason::Badarg, info, BscValue::Fvalue);
                     }
                     self.code
-                        .cbz(ARG1, error.expect("binary segment write error"))?;
+                        .cbz(ARG1, error.expect("binary segment write error"));
                 }
             }
             FLOAT => {
                 if seg.effective_size >= 0 {
                     self.code
-                        .emit(|e| e.mov_const(ARG4, seg.effective_size as u64))?;
+                        .emit(|e| e.mov_const(ARG4, seg.effective_size as u64));
                 } else {
-                    self.emit_bsc_dynamic_size(seg.size, seg.unit)?;
+                    self.emit_bsc_dynamic_size(seg.size, seg.unit);
                 }
-                self.emit_bsc_binary_arguments(seg.src)?;
-                self.code.emit(|e| e.mov_const(ARG5, seg.flags))?;
+                self.emit_bsc_binary_arguments(seg.src);
+                self.code.emit(|e| e.mov_const(ARG5, seg.flags));
                 emit_bs_runtime_call(
                     self,
                     addr(raw::erts_bs_put_float as *const ()),
                     live as usize,
                     Update::NONE,
                     &[],
-                )?;
+                );
                 if fail == 0 {
                     self.emit_bsc_error_info(
                         seg,
                         BscReason::Badarg,
                         BscInfo::Fvalue,
                         BscValue::Arg1,
-                    )?;
+                    );
                 }
                 self.code
-                    .cbnz(ARG1, error.expect("float segment write error"))?;
+                    .cbnz(ARG1, error.expect("float segment write error"));
             }
             INTEGER => {
                 if seg.effective_size >= 0 {
                     self.code
-                        .emit(|e| e.mov_const(ARG3, seg.effective_size as u64))?;
+                        .emit(|e| e.mov_const(ARG3, seg.effective_size as u64));
                 } else {
-                    let size = self.source_reg_into(seg.size, TMP1)?;
-                    self.code.emit(|e| e.lsr_imm(ARG3, size, 4))?;
+                    let size = self.source_reg_into(seg.size, TMP1);
+                    self.code.emit(|e| e.lsr_imm(ARG3, size, 4));
                     if seg.unit.is_power_of_two() {
                         let shift = seg.unit.trailing_zeros() as u8;
                         if shift != 0 {
-                            self.code.emit(|e| e.lsl_imm(ARG3, ARG3, shift))?;
+                            self.code.emit(|e| e.lsl_imm(ARG3, ARG3, shift));
                         }
                     } else {
                         self.code.emit(|e| {
                             e.mov_const(TMP1, seg.unit)?;
                             e.mul(ARG3, ARG3, TMP1)
-                        })?;
+                        });
                     }
                 }
                 if is_byte_aligned && seg.src.small_signed() == Some(0) {
-                    self.set_zero(seg.effective_size)?;
+                    self.set_zero(seg.effective_size);
                 } else {
-                    self.code.emit(|e| load_erl_bits_state(e, ARG1))?;
-                    self.mov_arg_to_reg(ARG2, seg.src)?;
+                    self.code.emit(|e| load_erl_bits_state(e, ARG1));
+                    self.mov_arg_to_reg(ARG2, seg.src);
                     emit_bs_runtime_call(
                         self,
                         bsc_put_integer(seg.flags),
                         live as usize,
                         Update::NONE,
                         &[],
-                    )?;
+                    );
                     if !self.exact_type(seg.src, type_id::INTEGER) {
                         self.emit_bsc_put_failure(
                             seg,
                             fail,
                             error.expect("integer segment write error"),
-                        )?;
+                        );
                     }
                 }
             }
             STRING => {
-                self.code.emit(|e| load_erl_bits_state(e, ARG1))?;
+                self.code.emit(|e| load_erl_bits_state(e, ARG1));
                 self.mov_arg_to_reg(
                     ARG2,
                     ArgVal::byte_ptr(seg.src.as_word().expect("string byte index")),
-                )?;
+                );
                 self.code
-                    .emit(|e| e.mov_const(ARG3, seg.effective_size as u64 / 8))?;
+                    .emit(|e| e.mov_const(ARG3, seg.effective_size as u64 / 8));
                 emit_bs_runtime_call(
                     self,
                     addr(raw::erts_bs_put_string as *const ()),
                     live as usize,
                     Update::NONE,
                     &[],
-                )?;
+                );
             }
             UTF16 => {
-                self.mov_arg_to_reg(ARG2, seg.src)?;
+                self.mov_arg_to_reg(ARG2, seg.src);
                 self.code.emit(|e| {
                     e.mov_const(ARG3, seg.flags)?;
                     load_erl_bits_state(e, ARG1)
-                })?;
+                });
                 emit_bs_runtime_call(
                     self,
                     addr(raw::erts_bs_put_utf16 as *const ()),
                     live as usize,
                     Update::NONE,
                     &[],
-                )?;
-                self.emit_bsc_put_failure(seg, fail, error.expect("UTF-16 segment write error"))?;
+                );
+                self.emit_bsc_put_failure(seg, fail, error.expect("UTF-16 segment write error"));
             }
             UTF32 => {
-                self.code.emit(|e| load_erl_bits_state(e, ARG1))?;
-                self.mov_arg_to_reg(ARG2, seg.src)?;
-                self.code.emit(|e| e.mov_const(ARG3, 32))?;
+                self.code.emit(|e| load_erl_bits_state(e, ARG1));
+                self.mov_arg_to_reg(ARG2, seg.src);
+                self.code.emit(|e| e.mov_const(ARG3, 32));
                 emit_bs_runtime_call(
                     self,
                     bsc_put_integer(seg.flags),
                     live as usize,
                     Update::NONE,
                     &[],
-                )?;
-                self.emit_bsc_put_failure(seg, fail, error.expect("UTF-32 segment write error"))?;
+                );
+                self.emit_bsc_put_failure(seg, fail, error.expect("UTF-32 segment write error"));
             }
             _ => {
-                return Err(ModuleError::InvalidOperand(
-                    "invalid binary construction segment",
-                ));
+                unreachable!("invalid binary construction segment")
             }
         }
-        Ok(())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2051-2059,2090-2097, OTP-29.1.1.
-    fn emit_bsc_dynamic_size(&mut self, size: ArgVal, unit: u64) -> Result<(), ModuleError> {
-        let size = self.source_reg_into(size, ARG4)?;
-        self.code.emit(|e| e.asr_imm(ARG4, size, 4))?;
+    fn emit_bsc_dynamic_size(&mut self, size: ArgVal, unit: u64) {
+        let size = self.source_reg_into(size, ARG4);
+        self.code.emit(|e| e.asr_imm(ARG4, size, 4));
         if unit != 1 {
             self.code.emit(|e| {
                 e.mov_const(TMP1, unit)?;
                 e.mul(ARG4, ARG4, TMP1)
-            })?;
+            });
         }
-        Ok(())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2059-2062,2100-2102, OTP-29.1.1.
-    fn emit_bsc_binary_arguments(&mut self, src: ArgVal) -> Result<(), ModuleError> {
+    fn emit_bsc_binary_arguments(&mut self, src: ArgVal) {
         self.code.emit(|e| {
             load_erl_bits_state(e, ARG1)?;
             e.mov_reg(ARG2, C_P)
-        })?;
+        });
         self.mov_arg_to_reg(ARG3, src)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:2372-2383,2420-2426,2443-2452, OTP-29.1.1.
-    fn emit_bsc_put_failure(
-        &mut self,
-        seg: BscSegment,
-        fail: u32,
-        error: Label,
-    ) -> Result<(), ModuleError> {
+    fn emit_bsc_put_failure(&mut self, seg: BscSegment, fail: u32, error: Label) {
         if fail == 0 {
-            self.mov_arg_to_reg(ARG3, seg.src)?;
-            self.emit_bsc_error_info(seg, BscReason::Badarg, BscInfo::Type, BscValue::Arg3)?;
+            self.mov_arg_to_reg(ARG3, seg.src);
+            self.emit_bsc_error_info(seg, BscReason::Badarg, BscInfo::Type, BscValue::Arg3);
         }
-        self.code.cbz(ARG1, error)?;
-        Ok(())
+        self.code.cbz(ARG1, error);
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1076-1122, OTP-29.1.1.
     // TMP1 is the address of the byte being written. The scheduler owns both the
@@ -947,56 +903,55 @@ impl BeamModuleAssembler {
         bit_offset: i64,
         size: i64,
         size_reg: Option<Gpr>,
-    ) -> Result<(), ModuleError> {
+    ) {
         let base = ERL_BITS_STATE_REF;
         let offset = base + 8;
         if bit_offset % 8 != 0 {
             self.code
-                .emit(|e| e.ldp(TMP2, bin_offset, SCHEDULER_REGS, base as i16))?;
+                .emit(|e| e.ldp(TMP2, bin_offset, SCHEDULER_REGS, base as i16));
             if let Some(size_reg) = size_reg {
                 self.code
-                    .emit(|e| e.add_reg(TMP1, bin_offset, size_reg, Shift::Lsl, 0))?;
+                    .emit(|e| e.add_reg(TMP1, bin_offset, size_reg, Shift::Lsl, 0));
             } else {
-                self.add(TMP1, bin_offset, size as u64)?;
+                self.add(TMP1, bin_offset, size as u64);
             }
             self.code.emit(|e| {
                 e.str_uoff(TMP1, SCHEDULER_REGS, offset)?;
                 e.add_reg(TMP1, TMP2, bin_offset, Shift::Lsr, 3)
-            })?;
+            });
         } else {
-            self.code.emit(|e| e.ldr_uoff(TMP1, SCHEDULER_REGS, base))?;
+            self.code.emit(|e| e.ldr_uoff(TMP1, SCHEDULER_REGS, base));
             if let Some(size_reg) = size_reg {
                 let new_offset = if bit_offset == 0 {
                     size_reg
                 } else {
-                    self.add(TMP2, size_reg, bit_offset as u64)?;
+                    self.add(TMP2, size_reg, bit_offset as u64);
                     TMP2
                 };
                 self.code
-                    .emit(|e| e.str_uoff(new_offset, SCHEDULER_REGS, offset))?;
+                    .emit(|e| e.str_uoff(new_offset, SCHEDULER_REGS, offset));
             } else {
                 self.code.emit(|e| {
                     e.mov_const(TMP2, (bit_offset + size) as u64)?;
                     e.str_uoff(TMP2, SCHEDULER_REGS, offset)
-                })?;
+                });
             }
             if bit_offset != 0 {
-                self.add(TMP1, TMP1, (bit_offset >> 3) as u64)?;
+                self.add(TMP1, TMP1, (bit_offset >> 3) as u64);
             }
         }
-        Ok(())
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1127-1208, OTP-29.1.1.
-    fn set_zero(&mut self, effective_size: i64) -> Result<(), ModuleError> {
+    fn set_zero(&mut self, effective_size: i64) {
         let store_units = self.code.new_label();
         let less_than_a_store_unit = self.code.new_label();
-        self.update_bin_state(ARG2, -1, -1, Some(ARG3))?;
+        self.update_bin_state(ARG2, -1, -1, Some(ARG3));
 
         let zero = Gpr::xzr();
         let zero32 = Gpr::wzr();
         let zero_vec = VecReg(31);
         let store_unit = if effective_size >= 256 {
-            self.code.emit(|e| e.movi_d(zero_vec, 0))?;
+            self.code.emit(|e| e.movi_d(zero_vec, 0));
             4
         } else if effective_size >= 128 {
             2
@@ -1005,10 +960,10 @@ impl BeamModuleAssembler {
         };
         let unit_bits = store_unit * 64;
         if effective_size < i64::from(unit_bits) {
-            self.code.emit(|e| e.cmp_imm(ARG3, unit_bits, false))?;
-            self.code.b_cond(Cond::Lt, less_than_a_store_unit)?;
+            self.code.emit(|e| e.cmp_imm(ARG3, unit_bits, false));
+            self.code.b_cond(Cond::Lt, less_than_a_store_unit);
         }
-        self.code.bind(store_units)?;
+        self.code.bind(store_units);
         self.code.emit(|e| {
             match store_unit {
                 4 => e.stp_q_post(zero_vec, zero_vec, TMP1, 32)?,
@@ -1017,20 +972,20 @@ impl BeamModuleAssembler {
             }
             e.sub_imm(ARG3, ARG3, unit_bits, false)?;
             e.cmp_imm(ARG3, unit_bits, false)
-        })?;
-        self.code.b_cond(Cond::Ge, store_units)?;
-        self.code.bind(less_than_a_store_unit)?;
+        });
+        self.code.b_cond(Cond::Ge, store_units);
+        self.code.bind(less_than_a_store_unit);
         if effective_size < 0 {
             let byte_loop = self.code.new_label();
             let done = self.code.new_label();
-            self.code.cbz(ARG3, done)?;
-            self.code.bind(byte_loop)?;
+            self.code.cbz(ARG3, done);
+            self.code.bind(byte_loop);
             self.code.emit(|e| {
                 e.strb_post(zero32, TMP1, 1)?;
                 e.subs_imm(ARG3, ARG3, 8, false)
-            })?;
-            self.code.b_cond(Cond::Gt, byte_loop)?;
-            self.code.bind(done)?;
+            });
+            self.code.b_cond(Cond::Gt, byte_loop);
+            self.code.bind(done);
         } else if effective_size % i64::from(unit_bits) != 0 {
             self.code.emit(|e| {
                 if store_unit == 4 && effective_size & 255 >= 128 {
@@ -1052,34 +1007,28 @@ impl BeamModuleAssembler {
                     e.strb_uoff(zero32, TMP1, 0)?;
                 }
                 Ok(())
-            })?;
+            });
         }
-        Ok(())
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1266-1354, OTP-29.1.1.
-    fn emit_construct_utf8(
-        &mut self,
-        src: ArgVal,
-        bit_offset: i64,
-        is_byte_aligned: bool,
-    ) -> Result<(), ModuleError> {
+    fn emit_construct_utf8(&mut self, src: ArgVal, bit_offset: i64, is_byte_aligned: bool) {
         let prepare_store = self.code.new_label();
         let store = self.code.new_label();
         let next = self.code.new_label();
-        let src = self.source_reg_into(src, ARG1)?;
+        let src = self.source_reg_into(src, ARG1);
         self.code.emit(|e| {
             e.lsr_imm(ARG1, src, 4)?;
             e.mov_const(ARG4, 8)?;
             e.cmp_imm(ARG1, 0x80, false)
-        })?;
-        self.code.b_cond(Cond::Cc, prepare_store)?;
-        self.fragment_call(self.ga(GlobalLabels::ConstructUtf8Shared))?;
-        self.code.bind(prepare_store)?;
-        self.update_bin_state(ARG3, bit_offset, -1, Some(ARG4))?;
+        });
+        self.code.b_cond(Cond::Cc, prepare_store);
+        self.fragment_call(self.ga(GlobalLabels::ConstructUtf8Shared));
+        self.code.bind(prepare_store);
+        self.update_bin_state(ARG3, bit_offset, -1, Some(ARG4));
 
         if !is_byte_aligned {
-            self.code.emit(|e| e.ands_imm(TMP2, ARG3, 7))?;
-            self.code.b_cond(Cond::Eq, store)?;
+            self.code.emit(|e| e.ands_imm(TMP2, ARG3, 7));
+            self.code.b_cond(Cond::Eq, store);
             self.code.emit(|e| {
                 e.ldrb_uoff(Gpr::w(12), TMP1, 0)?;
                 e.rev64(TMP4, ARG1)?;
@@ -1098,46 +1047,45 @@ impl BeamModuleAssembler {
                     },
                 )?;
                 e.add_imm(ARG4, ARG4, 8, false)
-            })?;
+            });
         }
 
-        self.code.bind(store)?;
+        self.code.bind(store);
         if bit_offset % 32 == 0 {
-            self.code.emit(|e| e.str_uoff(Gpr::w(0), TMP1, 0))?;
+            self.code.emit(|e| e.str_uoff(Gpr::w(0), TMP1, 0));
         } else {
             let do_store_1 = self.code.new_label();
             let do_store_2 = self.code.new_label();
-            self.code.emit(|e| e.cmp_imm(ARG4, 8, false))?;
-            self.code.b_cond(Cond::Ne, do_store_1)?;
-            self.code.emit(|e| e.strb_uoff(Gpr::w(0), TMP1, 0))?;
-            self.code.b(next)?;
+            self.code.emit(|e| e.cmp_imm(ARG4, 8, false));
+            self.code.b_cond(Cond::Ne, do_store_1);
+            self.code.emit(|e| e.strb_uoff(Gpr::w(0), TMP1, 0));
+            self.code.b(next);
 
-            self.code.bind(do_store_1)?;
-            self.code.emit(|e| e.cmp_imm(ARG4, 24, false))?;
-            self.code.b_cond(Cond::Hi, do_store_2)?;
+            self.code.bind(do_store_1);
+            self.code.emit(|e| e.cmp_imm(ARG4, 24, false));
+            self.code.b_cond(Cond::Hi, do_store_2);
             self.code.emit(|e| {
                 e.strh_uoff(Gpr::w(0), TMP1, 0)?;
                 e.cmp_imm(ARG4, 16, false)
-            })?;
-            self.code.b_cond(Cond::Eq, next)?;
+            });
+            self.code.b_cond(Cond::Eq, next);
             self.code.emit(|e| {
                 e.lsr_imm(ARG1, ARG1, 16)?;
                 e.strb_uoff(Gpr::w(0), TMP1, 2)
-            })?;
-            self.code.b(next)?;
+            });
+            self.code.b(next);
 
-            self.code.bind(do_store_2)?;
-            self.code.emit(|e| e.str_uoff(Gpr::w(0), TMP1, 0))?;
+            self.code.bind(do_store_2);
+            self.code.emit(|e| e.str_uoff(Gpr::w(0), TMP1, 0));
             if !is_byte_aligned {
-                self.code.emit(|e| e.cmp_imm(ARG4, 32, false))?;
-                self.code.b_cond(Cond::Eq, next)?;
+                self.code.emit(|e| e.cmp_imm(ARG4, 32, false));
+                self.code.b_cond(Cond::Eq, next);
                 self.code.emit(|e| {
                     e.lsr_imm(ARG1, ARG1, 32)?;
                     e.strb_uoff(Gpr::w(0), TMP1, 4)
-                })?;
+                });
             }
         }
-        self.code.bind(next)?;
-        Ok(())
+        self.code.bind(next);
     }
 }

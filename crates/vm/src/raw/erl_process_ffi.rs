@@ -108,7 +108,12 @@ pub(crate) extern "C" fn check_monitor_long_schedule(
     if elapsed > 0 && elapsed as u64 > erts_system_monitor_long_schedule.load(Ordering::Relaxed) {
         // SAFETY: the generated scheduler holds MAIN for this live process. The event needs
         // only its current PC and immutable common.id.
-        let (i, id) = unsafe { ((*c_p).i.addr(), (*c_p).self_pid) };
+        let (i, id) = unsafe {
+            (
+                (*c_p).i.addr(),
+                (*c_p).common.id.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
         if let Some(pid) = crate::Pid::from_term(crate::native_hooks::from_raw(id)) {
             crate::natives::erts_debug::monitor_long_schedule_proc(
                 pid,

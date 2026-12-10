@@ -29,7 +29,7 @@ impl Process {
     #[inline(always)]
     pub fn receive_timer(&self) -> &AtomicU64 {
         // SAFETY: the initialized task contains its native prefix at the checked offset.
-        unsafe { &(*self.native_abi_ptr()).timer }
+        unsafe { &(*self.native_abi_ptr()).common.timer }
     }
 
     /// `ets:give_away/3` and `give_away_to_heir` mark the recipient under its MAIN lock.
@@ -47,7 +47,7 @@ impl Process {
     pub(super) fn refc(&self) -> &AtomicUsize {
         // SAFETY: a `Process` reference exists only after its prefix was written; the count
         // is atomic and the prefix is `!Unpin`, so no `&mut` to the process excludes this read.
-        unsafe { &(*self.native_abi_ptr()).refc }
+        unsafe { &(*self.native_abi_ptr()).common.refc }
     }
 
     /// `p->common.tracee.all_trace_flags` (`ERTS_P_ALL_TRACE_FLAGS`), at its erts offset in the
@@ -56,7 +56,7 @@ impl Process {
     #[inline(always)]
     pub fn trace_flags_word(&self) -> &AtomicU32 {
         // SAFETY: the initialized task contains its native prefix at the checked offset.
-        unsafe { &(*self.native_abi_ptr()).all_trace_flags }
+        unsafe { &(*self.native_abi_ptr()).common.tracee.all_trace_flags }
     }
 
     /// `p->common.u.alive.started_interval`: the process table interval at creation.
@@ -67,25 +67,28 @@ impl Process {
         // at the first word of the union. Table readers may race with publication of the
         // release operation after removing the slot, as in erts_db.c (set_heir).
         unsafe {
-            (&*(*self.native_abi_ptr()).ptab_data.get().cast::<AtomicU64>()).load(Ordering::Relaxed)
+            (*self.native_abi_ptr())
+                .common
+                .started_interval_word()
+                .load(Ordering::Relaxed)
         }
     }
 
     /// `&p->common.u.release`, used after the EXIT_DONE phase detaches the live data.
     pub(crate) fn release_op(&self) -> *mut arinsal_thr_progress::raw::ErtsThrPrgrLaterOp {
         // SAFETY: the initialized prefix has live storage for both union members.
-        unsafe { (*self.native_abi_ptr()).ptab_data.get().cast() }
+        unsafe { (*self.native_abi_ptr()).common.release_ptr().cast() }
     }
 
     /// Offset of `p->common.u.alive.links` (`ERTS_P_LINKS`) from the process block.
-    pub(crate) const LINKS_OFFSET: usize = std::mem::offset_of!(Process, heap.abi.ptab_data)
-        + std::mem::offset_of!(arinsal_term::ErtsPTabAlive, links);
+    pub(crate) const LINKS_OFFSET: usize = std::mem::offset_of!(Process, heap.abi.common.u)
+        + std::mem::offset_of!(arinsal_term::ptab::ErtsPTabAlive, links);
     /// Offset of `p->common.u.alive.lt_monitors` (`ERTS_P_LT_MONITORS`).
-    pub(crate) const LT_MONITORS_OFFSET: usize = std::mem::offset_of!(Process, heap.abi.ptab_data)
-        + std::mem::offset_of!(arinsal_term::ErtsPTabAlive, lt_monitors);
+    pub(crate) const LT_MONITORS_OFFSET: usize = std::mem::offset_of!(Process, heap.abi.common.u)
+        + std::mem::offset_of!(arinsal_term::ptab::ErtsPTabAlive, lt_monitors);
     /// Offset of `p->common.u.alive.monitors` (`ERTS_P_MONITORS`).
-    pub(crate) const MONITORS_OFFSET: usize = std::mem::offset_of!(Process, heap.abi.ptab_data)
-        + std::mem::offset_of!(arinsal_term::ErtsPTabAlive, monitors);
+    pub(crate) const MONITORS_OFFSET: usize = std::mem::offset_of!(Process, heap.abi.common.u)
+        + std::mem::offset_of!(arinsal_term::ptab::ErtsPTabAlive, monitors);
 
     /// `&ERTS_P_LINKS(p)` from the process address, for code that holds `p` raw.
     #[inline(always)]
@@ -226,8 +229,8 @@ impl Process {
     fn reg_slot(&self) -> *mut *mut () {
         // SAFETY: the initialized prefix has live storage for the union. MAIN protects the
         // caller's access to the register slot in its alive member.
-        unsafe { (*self.native_abi_ptr()).ptab_data.get() }
-            .wrapping_byte_add(std::mem::offset_of!(arinsal_term::ErtsPTabAlive, reg))
+        unsafe { (*self.native_abi_ptr()).common.u.get() }
+            .wrapping_byte_add(std::mem::offset_of!(arinsal_term::ptab::ErtsPTabAlive, reg))
             .cast()
     }
 
@@ -403,13 +406,6 @@ impl Process {
     }
 }
 
-/// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
-pub(crate) fn init_ptab_interval(abi: &mut NativeAbi, interval: u64) {
-    // SAFETY: the ABI initializes the alive member and no release operation exists before
-    // the process table publishes this process.
-    unsafe { *(*abi.ptab_data.get().cast::<AtomicU64>()).get_mut() = interval };
-}
-
 impl Process {
     /// The published `p->common.u.alive.reg`; the caller holds MAIN.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.u.alive.reg), OTP-29.1.1.
@@ -462,6 +458,37 @@ unsafe impl Sync for ProcRef where Process: Send + Sync {}
 unsafe impl Send for ProcPtr where Process: Send + Sync {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for ProcPtr where Process: Send + Sync {}
+
+/// `Process *erts_code_purger = NULL;` and its siblings: a system process pointer that
+/// `erl_start` stores once, before the scheduler threads run, and that stays `NULL` until then.
+// Port of erts/emulator/beam/beam_bif_load.c (erts_code_purger, erts_literal_area_collector),
+// erl_bif_trace.c (erts_trace_cleaner) and erl_init.c (erl_start), OTP-29.1.1.
+pub(crate) struct ProcStatic(AtomicPtr<Process>);
+
+impl ProcStatic {
+    /// A `NULL` pointer, as a C static.
+    pub(crate) const fn new() -> Self {
+        Self(AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    /// `erts_code_purger = proc;`. The static keeps the reference for the emulator lifetime.
+    pub(crate) fn set(&self, process: ProcRef) {
+        let old = self.0.swap(process.into_raw().cast(), Ordering::Release);
+        assert!(old.is_null(), "system process pointer set twice");
+    }
+
+    /// The process, or `None` while the pointer is still `NULL`.
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&ProcRef> {
+        if self.0.load(Ordering::Acquire).is_null() {
+            return None;
+        }
+        // SAFETY: `ProcRef` is `repr(transparent)` over a non-null `Process` pointer, so the
+        // non-null pointer stored in `self.0` is a valid `ProcRef` whose reference is never
+        // released.
+        Some(unsafe { &*self.0.as_ptr().cast::<ProcRef>() })
+    }
+}
 
 /// What [`ProcRef::new_with`] returns: `None` when no block or table entry was available,
 /// else the result of building the process (with the main lock its creator keeps) and the
@@ -818,7 +845,12 @@ impl Process {
         abi.trace_msg_q.get_mut().cleanup::<crate::Event>();
         // SAFETY: the caller owns the set-up prefix exclusively and drops it once.
         unsafe {
-            abi.first_ref.get().cast::<ErtsTracerRefs>().drop_in_place();
+            abi.common
+                .tracee
+                .first_ref
+                .get()
+                .cast::<ErtsTracerRefs>()
+                .drop_in_place();
         }
         drop(abi.sys_task_qs.get_mut().take());
     }
@@ -944,7 +976,7 @@ pub(crate) fn erts_init_empty_process_at(
     let task = build(slot);
     let abi = task.native_abi_mut();
     // `p->common.id = ERTS_INVALID_PID`, read by `ERTS_PID2PIXLOCK` in the lock functions.
-    abi.self_pid = arinsal_term::ptab::INVALID_PID.tagged_word();
+    *abi.common.id.get_mut() = arinsal_term::ptab::INVALID_PID.tagged_word();
     init_sig_inq(abi);
     // `erts_proc_lock_init(p); erts_proc_unlock(p, ERTS_PROC_LOCKS_ALL);`
     flags::erts_proc_unlock(task.native_abi(), crate::process_lock::ERTS_PROC_LOCKS_ALL);
@@ -1052,7 +1084,7 @@ pub(crate) fn early_init_process_struct(task: &mut crate::Process, pid: crate::P
         std::ptr::from_mut(abi).cast::<u8>(),
         base.wrapping_add(crate::Process::COMMON_ID_OFFSET)
     ));
-    abi.self_pid = pid.to_term().map_or(0, arinsal_term::Term::tagged_word);
+    *abi.common.id.get_mut() = pid.to_term().map_or(0, arinsal_term::Term::tagged_word);
     // Port of erts/emulator/beam/erl_process.c (early_init_process_struct), OTP-29.1.1.
     *abi.xstate.get_mut() = 0;
     init_sig_inq(abi);
@@ -1141,7 +1173,7 @@ impl<C> TraceeCell<C> {
 fn tracee_at(native: *const NativeAbi) -> *const TraceeCell<ErtsTracerRefs> {
     // SAFETY: the live ABI slot holds a nullable tracer-list head. `ErtsTracerRefs` and
     // `TraceeCell` are transparent over that pointer and preserve its layout.
-    unsafe { &raw const (*native).first_ref }.cast()
+    unsafe { &raw const (*native).common.tracee.first_ref }.cast()
 }
 
 fn snapshot_tracee(tracee: &TraceeCell<ErtsTracerRefs>) -> ErtsTracerRefOwners {

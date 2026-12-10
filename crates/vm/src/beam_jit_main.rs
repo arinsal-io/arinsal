@@ -251,18 +251,15 @@ pub(crate) fn beamasm_emit_call_nif(
             dirty_fptr as u64,
             bga,
             buff,
-        )
-        .map_err(|error| crate::VmError::Unsupported(format!("beamasm_emit_call_nif: {error:?}")))
+        );
+        Ok(())
     }
     #[cfg(target_arch = "x86_64")]
     {
         bga()
             .bga
-            .beamasm_emit_call_nif(info, normal_fptr, lib, dirty_fptr, buff)
-            .map(drop)
-            .map_err(|error| {
-                crate::VmError::Unsupported(format!("beamasm_emit_call_nif: {error:?}"))
-            })
+            .beamasm_emit_call_nif(info, normal_fptr, lib, dirty_fptr, buff);
+        Ok(())
     }
 }
 
@@ -332,9 +329,7 @@ mod x86 {
                 },
                 arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed),
                 frame_layout,
-            )
-            // erts_exit(ERTS_ABORT_EXIT, ...) when the global code cannot be generated.
-            .unwrap_or_else(|error| panic!("beamasm_init: {error}"));
+            );
             // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:86
             // (beamasm_metadata_insert("global", ...)) and beam_jit_main.cpp:374
             // (bma->register_metadata(code_hdr_ro)), OTP-29.1.1.

@@ -7,12 +7,11 @@ use std::ffi::{CStr, CString};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arinsal_alloc::ethread::{
-    ErtsRwMtx, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType,
-    EthrRwMutexWriteGuard,
+    ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
+    EthrRwMutexType, EthrRwMutexWriteGuard,
 };
 
 use super::{DeHandle, HandleState, Status};
@@ -178,7 +177,7 @@ pub(crate) struct DriverLinks {
     prev: Option<DriverPtr>,
 }
 
-static ERTS_DRIVER_LIST_LOCK: OnceLock<ErtsRwMtx> = OnceLock::new();
+static ERTS_DRIVER_LIST_LOCK: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
 /// `errcodes` / `num_errcodes` of erl_unix_sys_ddll.c. Every reader and writer runs under
 /// `erts_driver_list_lock` (`do_load_driver_entry` and `format_error_int` under
 /// `lock_drv_list`, `driver_dl_*` under `maybe_lock_driver_list`), so the table is reached
@@ -194,20 +193,15 @@ thread_local! {
 /// Initializes `erts_driver_list_lock` before the static drivers are listed.
 // Port of io.c (erts_init_io: erts_rwmtx_init_opt of erts_driver_list_lock), OTP-29.1.1.
 pub(crate) fn init_driver_list_lock() {
-    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
+    ERTS_DRIVER_LIST_LOCK.init(EthrRwMutexOptions {
         kind: EthrRwMutexType::ExtremelyFrequentRead,
         lived: EthrRwMutexLived::Long,
         ..Default::default()
     });
-    assert!(ERTS_DRIVER_LIST_LOCK.set(lock).is_ok());
 }
 
 fn erts_driver_list_lock() -> Pin<&'static ErtsRwMtx> {
-    Pin::static_ref(
-        ERTS_DRIVER_LIST_LOCK
-            .get()
-            .expect("erts_init_io has initialized the driver list lock"),
-    )
+    ERTS_DRIVER_LIST_LOCK.get()
 }
 
 /// Shared access to the driver list.

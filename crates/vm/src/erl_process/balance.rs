@@ -593,10 +593,6 @@ struct BalanceState {
     last_active_runqs: i32,
     prev_rise: PrevRise,
     full_reds_history_index: usize,
-    /// Startup-sized `run_queue_info` workspace from `erl_process.c`.
-    run_queue_info: BalanceArray<QueueBalance>,
-    /// Startup-sized `run_queue_compare` workspace from `erl_process.c`.
-    run_queue_compare: BalanceArray<RunQueueCompare>,
 }
 
 /// One run queue's balance statistics as read by check_balance.
@@ -681,16 +677,17 @@ pub(crate) fn init_balance_info(online: usize, compact_load: bool, utilization_b
         (online as u32 & NO_RUNQS_MASK) | ((online as u32 & NO_RUNQS_MASK) << NO_USED_RUNQS_SHIFT),
         Ordering::Relaxed,
     );
-    let mut state = bi.state.lock();
+    let mut locked = bi.state.lock();
+    let (state, run_queue_info, run_queue_compare) = locked.workspaces();
     if no_schedulers != 1 {
-        state.run_queue_info = BalanceArray::new(no_schedulers);
-        state.run_queue_compare = BalanceArray::new(no_schedulers);
+        *run_queue_info = BalanceArray::new(no_schedulers);
+        *run_queue_compare = BalanceArray::new(no_schedulers);
     }
     state.last_active_runqs = no_schedulers as i32;
     state.forced_check_balance = false;
     state.full_reds_history_index = 0;
     state.prev_rise = PrevRise::INIT;
-    drop(state);
+    drop(locked);
     bi.halftime.store(true, Ordering::Relaxed);
     bi.checking_balance.store(false, Ordering::Relaxed);
     bi.n.store(0, Ordering::Relaxed);
@@ -887,11 +884,12 @@ pub(crate) fn check_balance(rq: &mut RqHold<'_>) {
         rq.lock();
         return;
     }
-    let mut state = bi.state.lock();
+    let mut locked = bi.state.lock();
+    let (state, run_queue_info, run_queue_compare) = locked.workspaces();
     let forced = std::mem::take(&mut state.forced_check_balance);
     let (current_active, blnc_no_rqs) = no_runqs();
     if blnc_no_rqs == 1 {
-        drop(state);
+        drop(locked);
         rq.lock();
         c_rq.check_balance_reds.store(i32::MAX, Ordering::Relaxed);
         bi.checking_balance.store(false, Ordering::Release);
@@ -903,7 +901,7 @@ pub(crate) fn check_balance(rq: &mut RqHold<'_>) {
     let freds_hist_ix = state.advance_full_reds_history_index();
     for (qix, rq) in rqs.iter().take(blnc_no_rqs).enumerate() {
         let queue = rq.lock();
-        let info = &mut state.run_queue_info[qix];
+        let info = &mut run_queue_info[qix];
         info.flags = rq.flags.load(Ordering::Acquire);
         for pix in 0..PRIO_LEVELS {
             let pinfo = rq.prio_info(pix);
@@ -921,17 +919,18 @@ pub(crate) fn check_balance(rq: &mut RqHold<'_>) {
         }
     }
     let (active, sched_util_balancing) = plan(
-        &mut state,
+        state,
+        &mut run_queue_info[..blnc_no_rqs],
+        &mut run_queue_compare[..blnc_no_rqs],
         current_active,
         forced,
         crate::erl_process::ERTS_SCHED_COMPACT_LOAD.load(Ordering::Relaxed),
         utilization_balancing(),
-        blnc_no_rqs,
     );
     state.last_active_runqs = active as i32;
     bi.set_no_active_runqs(active);
     bi.halftime.store(true, Ordering::Release);
-    let info = &state.run_queue_info[..blnc_no_rqs];
+    let info = &run_queue_info[..blnc_no_rqs];
     let old_mpaths = migration_paths().publish_with(|paths, old| {
         write_migration_paths(info, &mut paths[..blnc_no_rqs], sched_util_balancing);
         // Keep offline run queues as is.
@@ -967,7 +966,7 @@ pub(crate) fn check_balance(rq: &mut RqHold<'_>) {
     bi.checking_balance.store(false, Ordering::Release);
     bi.n.fetch_add(1, Ordering::Relaxed);
     migration_paths().retire_mpaths(old_mpaths);
-    drop(state);
+    drop(locked);
     rq.lock();
 }
 
@@ -1035,8 +1034,6 @@ impl BalanceState {
         last_active_runqs: 0,
         prev_rise: PrevRise::INIT,
         full_reds_history_index: 0,
-        run_queue_info: BalanceArray::EMPTY,
-        run_queue_compare: BalanceArray::EMPTY,
     };
 
     /// Select the current history slot and advance the index for the next balance pass.
@@ -1056,14 +1053,15 @@ impl BalanceState {
 /// Port of erts/emulator/beam/erl_process.c:4962-5395 (check_balance), OTP-29.1.1.
 fn plan(
     state: &mut BalanceState,
+    info: &mut [QueueBalance],
+    compare: &mut [RunQueueCompare],
     current_active: usize,
     forced: bool,
     compact_load: bool,
     utilization_balancing: bool,
-    blnc_no_rqs: usize,
 ) -> (usize, bool) {
-    let info = &mut state.run_queue_info[..blnc_no_rqs];
-    let compare = &mut state.run_queue_compare[..blnc_no_rqs];
+    let blnc_no_rqs = info.len();
+    debug_assert_eq!(compare.len(), blnc_no_rqs);
     // Port of erts/emulator/beam/erl_process.c:4756 (ERTS_UPDATE_FULL_REDS), OTP-29.1.1.
     let update_full_reds = |queue: &mut QueueBalance, last_reds: i32| {
         queue.full_reds = (queue.full_reds_history_sum + last_reds) >> FULL_REDS_HISTORY_AVG_SHFT;
@@ -1398,13 +1396,43 @@ fn setup_migration_paths(
 mod tests {
     use super::*;
 
-    /// `balance_info`'s update fields as erts_init_scheduling leaves them for `schedulers`.
-    fn init_state(schedulers: usize) -> BalanceState {
-        BalanceState {
-            last_active_runqs: schedulers as i32,
+    /// `balance_info`'s update fields and the `run_queue_info`/`run_queue_compare` arrays as
+    /// erts_init_scheduling leaves them for `schedulers`.
+    struct InitState {
+        state: BalanceState,
+        run_queue_info: BalanceArray<QueueBalance>,
+        run_queue_compare: BalanceArray<RunQueueCompare>,
+    }
+
+    impl InitState {
+        fn plan(
+            &mut self,
+            current_active: usize,
+            forced: bool,
+            compact_load: bool,
+            utilization_balancing: bool,
+            blnc_no_rqs: usize,
+        ) -> (usize, bool) {
+            plan(
+                &mut self.state,
+                &mut self.run_queue_info[..blnc_no_rqs],
+                &mut self.run_queue_compare[..blnc_no_rqs],
+                current_active,
+                forced,
+                compact_load,
+                utilization_balancing,
+            )
+        }
+    }
+
+    fn init_state(schedulers: usize) -> InitState {
+        InitState {
+            state: BalanceState {
+                last_active_runqs: schedulers as i32,
+                ..BalanceState::INIT
+            },
             run_queue_info: BalanceArray::new(schedulers),
             run_queue_compare: BalanceArray::new(schedulers),
-            ..BalanceState::INIT
         }
     }
     use similar_asserts::assert_eq;
@@ -1438,7 +1466,7 @@ mod tests {
     }
 
     fn run_plan(
-        state: &mut BalanceState,
+        state: &mut InitState,
         samples: &[Sample],
         current_active: usize,
         forced: bool,
@@ -1446,7 +1474,7 @@ mod tests {
     ) -> (usize, Vec<MigrationPath>) {
         let mut paths = vec![MigrationPath::NONE; samples.len()];
         let full_reds_history_sum = CHECK_BALANCE_REDS_PER_SCHED * FULL_REDS_HISTORY_SIZE as i32;
-        let history_index = state.advance_full_reds_history_index();
+        let history_index = state.state.advance_full_reds_history_index();
         let full_reds_history = [CHECK_BALANCE_REDS_PER_SCHED; FULL_REDS_HISTORY_SIZE];
         for (qix, sample) in samples.iter().enumerate() {
             let mut queue = QueueBalance {
@@ -1462,14 +1490,8 @@ mod tests {
             }
             state.run_queue_info[qix] = queue;
         }
-        let (active, sched_util) = plan(
-            state,
-            current_active,
-            forced,
-            compact_load,
-            false,
-            samples.len(),
-        );
+        let (active, sched_util) =
+            state.plan(current_active, forced, compact_load, false, samples.len());
         write_migration_paths(
             &state.run_queue_info[..samples.len()],
             &mut paths,
@@ -1573,7 +1595,7 @@ mod tests {
                 queue.flags = FLG_OUT_OF_WORK;
             }
         }
-        let (active, sched_util) = plan(&mut state, 4, false, false, true, 4);
+        let (active, sched_util) = state.plan(4, false, false, true, 4);
         let mut paths = [MigrationPath::NONE; 4];
         write_migration_paths(&state.run_queue_info, &mut paths, sched_util);
         assert_eq!(active, 4);

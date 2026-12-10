@@ -255,6 +255,7 @@ pub(crate) fn erl_init(
     // init_module_table, init_register_table, beamasm_init, init_emulator, init_load ->
     // beam_catches_init, erts_init_ranges), OTP-29.1.1.
     let vm = crate::Vm::erl_init_code();
+    crate::erl_fun::erts_init_fun_table();
     crate::export::init_export_table();
     crate::module::init_module_table();
     crate::register::init_register_table();

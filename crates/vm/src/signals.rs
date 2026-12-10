@@ -5,17 +5,15 @@ use crate::proc_create::raw;
 use crate::process::{ErtsSchedulerData, Message};
 use crate::{Pid, Priority, Process, Signal, SysTask};
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms};
-use std::sync::OnceLock;
 
 // `static Export *flush_monitor_messages_trap` of erts/emulator/beam/bif.c:66, set once by
 // `erts_init_bif` (bif.c:5553).
-static FLUSH_MONITOR_MESSAGES_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
-    OnceLock::new();
+static FLUSH_MONITOR_MESSAGES_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// Initialize the regular `erts_export_put` target used by `demonitor/2`.
 // Port of erts/emulator/beam/bif.c:5542-5544 (`erts_init_bif`), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &FLUSH_MONITOR_MESSAGES_EXPORT,
         "erts_internal",
         "flush_monitor_messages",
@@ -24,10 +22,7 @@ pub(crate) fn init_trap_exports() {
 }
 
 pub(crate) fn flush_monitor_messages_export() -> &'static arinsal_term::ExportEntry {
-    FLUSH_MONITOR_MESSAGES_EXPORT
-        .get()
-        .copied()
-        .expect("flush_monitor_messages initialized by erl_init")
+    FLUSH_MONITOR_MESSAGES_EXPORT.get()
 }
 
 #[cfg(feature = "pf-mem-counters")]

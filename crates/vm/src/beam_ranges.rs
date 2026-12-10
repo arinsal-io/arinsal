@@ -239,6 +239,7 @@ mod tests {
     fn native_range_becomes_visible_when_its_code_index_commits() {
         crate::boot::test_init_atoms();
         erts_code_ix_init();
+        crate::erl_fun::erts_init_fun_table();
         crate::export::init_export_table();
         crate::module::init_module_table();
         crate::beam_catches::beam_catches_init();
@@ -290,6 +291,7 @@ mod tests {
     fn purge_reload_omits_retired_ranges_at_end_staging() {
         crate::boot::test_init_atoms();
         erts_code_ix_init();
+        crate::erl_fun::erts_init_fun_table();
         crate::export::init_export_table();
         crate::module::init_module_table();
         crate::beam_catches::beam_catches_init();

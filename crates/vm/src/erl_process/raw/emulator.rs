@@ -144,7 +144,12 @@ extern "Rust" fn erts_current_alloc_origin(code_atags: bool, default_id: u32) ->
                     term = if code_atags {
                         (&raw const (*current_process).heap.abi.i).read().addr() as u64
                     } else {
-                        (&raw const (*current_process).heap.abi.self_pid).read()
+                        (*current_process)
+                            .heap
+                            .abi
+                            .common
+                            .id
+                            .load(std::sync::atomic::Ordering::Relaxed)
                     };
                 }
             }
@@ -174,7 +179,7 @@ mod tests {
         let fake_pid: u64 = (1u64 << 4) | 3;
         let fake_cp: u64 = 0x1000_0000;
         let mut process = crate::EmptyProcess::new();
-        process.heap.abi.self_pid = fake_pid;
+        *process.heap.abi.common.id.get_mut() = fake_pid;
         process.heap.abi.i = arinsal_term::ErtsCodePtr::from_addr(fake_cp as usize);
         let current_process = std::ptr::from_mut::<crate::Process>(&mut process);
         let fake_port_id: u64 = (2u64 << 4) | 7;
@@ -183,7 +188,7 @@ mod tests {
             id: AtomicU64::new(fake_port_id),
             refc: std::sync::atomic::AtomicUsize::new(0),
             timer: AtomicU64::new(0),
-            started_interval: AtomicU64::new(0),
+            u_and_tracee: [0; 7],
             drv_ptr: &raw const fake_drv,
         };
         let fake_nif_mod = ErtsNifModHead {

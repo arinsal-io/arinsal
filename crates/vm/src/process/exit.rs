@@ -454,7 +454,13 @@ impl crate::CP<'_> {
             let mut slogan = b"System process ".to_vec();
             arinsal_arith::printf_term::erts_printf_t(
                 &mut slogan,
-                arinsal_term::raw::term_from_bits(self.heap().abi.self_pid),
+                arinsal_term::raw::term_from_bits(
+                    self.heap()
+                        .abi
+                        .common
+                        .id
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                ),
                 -1,
             );
             slogan.extend_from_slice(b" terminated: ");

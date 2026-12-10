@@ -68,8 +68,8 @@ pub struct ErtsPortHead {
     pub refc: std::sync::atomic::AtomicUsize,
     /// `prt->common.timer`.
     pub timer: AtomicU64,
-    /// `prt->common.u.alive.started_interval`.
-    pub started_interval: AtomicU64,
+    /// `prt->common.u` and `prt->common.tracee`, which this head never reads.
+    pub u_and_tracee: [u64; 7],
     /// `prt->drv_ptr`: pointer to the port's `erts_driver_t`.
     pub drv_ptr: *const ErtsDriverHead,
 }

@@ -28,7 +28,7 @@ fn beam_with_types(types: &[u16]) -> BeamFileRef {
 #[test]
 fn guard_arithmetic_emits_fail_label_handling() {
     let code_size = |fail| {
-        let mut asm = BeamModuleAssembler::with_code_header(ga(), 0, beam_with_types(&[])).unwrap();
+        let mut asm = BeamModuleAssembler::with_code_header(ga(), 4, 0, beam_with_types(&[]), None);
         let start = asm.code_offset();
         asm.emit_i_plus(
             ArgVal::label(fail),
@@ -36,26 +36,13 @@ fn guard_arithmetic_emits_fail_label_handling() {
             ArgVal::xreg(0),
             ArgVal::xreg(1),
             ArgVal::xreg(1),
-        )
-        .unwrap();
+        );
         asm.code_offset() - start
     };
     assert!(code_size(2) > code_size(0));
 }
 
-/// The process-wide fragments (`ga`) every module assembler calls.
+/// The process-wide fragments (`bga`) every module assembler calls.
 fn ga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
-    static GA: std::sync::OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
-        std::sync::OnceLock::new();
-    GA.get_or_init(|| {
-        arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::new(
-            arinsal_beamasm::beam_asm_global::ProcessOffsets {
-                state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
-                sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
-                message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
-                def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
-            },
-        )
-        .unwrap()
-    })
+    arinsal_vm::nif_test_support::test_bga()
 }

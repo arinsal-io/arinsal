@@ -3251,3 +3251,41 @@ impl<'heap> UninitBitstringWithAddress<'heap> {
 pub fn finish_iolist_binary_output(term: Term) {
     crate::writable_finalize(term);
 }
+
+/// `static Export x_trap_export` / `Export bif_trap_exports__[i]`: an export struct that erts
+/// fills in place once during `erl_init` (`erts_init_trap_export`, `init_emulator`) and reads
+/// directly afterwards.
+// Port of erts/emulator/beam/export.h (Export), bif.c (erts_init_trap_export) and
+// erl_bif_table.c (bif_trap_exports__), OTP-29.1.1.
+pub struct ExportStatic(UnsafeCell<MaybeUninit<crate::ExportEntry>>);
+
+// SAFETY: `init` writes the storage once on the main thread during `erl_init` before any reader
+// or scheduler thread starts; afterwards it is only read, and `ExportEntry` mutates through
+// atomics.
+unsafe impl Sync for ExportStatic {}
+
+impl ExportStatic {
+    /// Zero-state storage, as a C static.
+    pub const fn new() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::uninit()))
+    }
+
+    /// Fill the struct in place.
+    pub fn init(&self, export: crate::ExportEntry) {
+        // SAFETY: the single init call precedes every reader (see the `Sync` impl).
+        unsafe { self.0.get().write(MaybeUninit::new(export)) };
+    }
+
+    /// The initialized export.
+    #[inline(always)]
+    pub fn get(&self) -> &crate::ExportEntry {
+        // SAFETY: `init` ran during `erl_init` before any reader.
+        unsafe { (*self.0.get()).assume_init_ref() }
+    }
+}
+
+impl Default for ExportStatic {
+    fn default() -> Self {
+        Self::new()
+    }
+}

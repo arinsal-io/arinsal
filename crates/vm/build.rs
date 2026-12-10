@@ -4,6 +4,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[path = "../../build_support/c_probe.rs"]
+mod c_probe;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     system_info_build_constants();
@@ -33,6 +36,8 @@ fn driver_layout() {
     );
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     println!("cargo:rerun-if-changed=drv_layout.c");
+    println!("cargo:rerun-if-changed=../../build_support/c_probe.h");
+    println!("cargo:rerun-if-changed=../../build_support/c_probe.rs");
     for header in [
         "erl_driver.h",
         "erl_drv_nif.h",
@@ -46,33 +51,24 @@ fn driver_layout() {
     }
     let compiler = cc::Build::new().get_compiler();
     write_int_sizes_config(&compiler, &out);
-    let probe = out.join("drv_layout_probe");
-    let status = compiler
-        .to_command()
-        .arg("-I")
-        .arg(&beam_include)
-        .arg("-I")
-        .arg(&out)
-        .arg("drv_layout.c")
-        .arg("-o")
-        .arg(&probe)
-        .status()
-        .expect("compile layout probe");
-    assert!(status.success(), "layout probe compilation failed");
-    let output = Command::new(probe).output().expect("run layout probe");
-    assert!(output.status.success(), "layout probe failed");
     let mut layout = String::from("// Generated from third_party/otp erl_driver.h.\n");
-    for line in String::from_utf8(output.stdout)
-        .expect("UTF-8 layout")
-        .lines()
-    {
-        let (name, value) = line.split_once('=').expect("layout pair");
-        let ty = if name.starts_with("SIZE_") || name.starts_with("OFF_") {
-            "usize"
+    for probe in c_probe::read_probe(
+        &compiler,
+        &[&beam_include, &out],
+        "drv_layout.c",
+        &out.join("drv_layout_probe.o"),
+    ) {
+        if probe.name.starts_with("SIZE_") || probe.name.starts_with("OFF_") {
+            layout.push_str(&format!(
+                "pub const {}: usize = {};\n",
+                probe.name, probe.value
+            ));
         } else {
-            "i64"
-        };
-        layout.push_str(&format!("pub const {name}: {ty} = {value};\n"));
+            layout.push_str(&format!(
+                "pub const {}: i64 = {};\n",
+                probe.name, probe.value
+            ));
+        }
     }
     fs::write(out.join("drv_layout.rs"), layout).expect("write layout");
 }

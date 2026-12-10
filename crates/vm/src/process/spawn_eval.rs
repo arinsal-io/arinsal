@@ -316,14 +316,10 @@ impl Vm {
             Priority::High,
             true,
         )?;
-        assert!(
-            crate::natives::code::ERTS_CODE_PURGER
-                .set(
-                    scheduler
-                        .erts_proc_lookup_ref(code_purger)
-                        .expect("just spawned the purger"),
-                )
-                .is_ok()
+        crate::natives::code::ERTS_CODE_PURGER.set(
+            scheduler
+                .erts_proc_lookup_ref(code_purger)
+                .expect("just spawned the purger"),
         );
         let literal_collector = self.erl_spawn_system_process(
             parent,
@@ -333,14 +329,10 @@ impl Vm {
             Priority::High,
             true,
         )?;
-        assert!(
-            crate::natives::code::ERTS_LITERAL_AREA_COLLECTOR
-                .set(
-                    scheduler
-                        .erts_proc_lookup_ref(literal_collector)
-                        .expect("just spawned the collector"),
-                )
-                .is_ok()
+        crate::natives::code::ERTS_LITERAL_AREA_COLLECTOR.set(
+            scheduler
+                .erts_proc_lookup_ref(literal_collector)
+                .expect("just spawned the collector"),
         );
         // Port of erts/emulator/beam/erl_init.c (erl_start), OTP-29.1.1.
         let mut spawn_handler = |priority| {
@@ -374,11 +366,7 @@ impl Vm {
         let cleaner = scheduler
             .erts_proc_lookup_ref(cleaner)
             .expect("new trace cleaner");
-        assert!(
-            crate::natives::erl_bif_trace::ERTS_TRACE_CLEANER
-                .set(cleaner)
-                .is_ok()
-        );
+        crate::natives::erl_bif_trace::ERTS_TRACE_CLEANER.set(cleaner);
         Ok(())
     }
 }

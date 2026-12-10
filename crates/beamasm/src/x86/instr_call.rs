@@ -5,7 +5,7 @@ use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{CondCode, Mem, dword_ptr, qword_ptr};
 
 use super::beam_asm::register::{ARG1, ARG1D, ARG2, ARG3, ARG4, ARG5, C_P, E, FCALLS, RET};
-use super::beam_asm::{AsmError, Update, process, process_ref, tmp_mem_q};
+use super::beam_asm::{Update, process, process_ref, tmp_mem_q};
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::{BeamModuleAssembler, arg_label};
 use super::rt::addr;
@@ -29,219 +29,210 @@ impl BeamGlobalAssembler {
     /// Schedules out at a return; `ARG3` receives the return address from the Erlang stack.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:30-41 (emit_dispatch_return),
     // OTP-29.1.1.
-    pub(crate) fn emit_dispatch_return(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_dispatch_return(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.pop_r(ARG3))?;
-        a.emit(|e| e.mov_mi(process_ref(process::CURRENT, 8), 0))?;
-        a.emit(|e| e.mov_mi(process_ref(process::ARITY, 1), 1))?;
+        a.emit(|e| e.pop_r(ARG3));
+        a.emit(|e| e.mov_mi(process_ref(process::CURRENT, 8), 0));
+        a.emit(|e| e.mov_mi(process_ref(process::ARITY, 1), 1));
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
-        self.asm.jmp(context_switch)
+        self.asm.jmp(context_switch);
     }
 
     /// Records an export call for `save_calls` and continues with the active code index.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:98-118
     // (emit_dispatch_save_calls_export), OTP-29.1.1.
-    pub(crate) fn emit_dispatch_save_calls_export(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_dispatch_save_calls_export(&mut self) {
         let active = &raw const super::rt::the_active_code_index as i64;
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(tmp_mem_q(0), RET))?;
-        a.emit_enter_runtime(Update::NONE)?;
-        a.emit(|e| e.mov_rr(ARG1, C_P))?;
-        a.emit(|e| e.mov_rr(ARG2, RET))?;
-        a.runtime_call(addr(save_calls as *const ()))?;
-        a.emit_leave_runtime(Update::NONE)?;
-        a.emit(|e| e.mov_rm(RET, tmp_mem_q(0)))?;
-        a.emit(|e| e.mov_ri(ARG1, active))?;
-        a.emit(|e| e.mov_rm(ARG1D, dword_ptr(ARG1, 0)))?;
-        let target = a.emit_setup_dispatchable_call(RET, ARG1)?;
-        a.emit(|e| e.jmp_m(target))
+        a.emit(|e| e.mov_mr(tmp_mem_q(0), RET));
+        a.emit_enter_runtime(Update::NONE);
+        a.emit(|e| e.mov_rr(ARG1, C_P));
+        a.emit(|e| e.mov_rr(ARG2, RET));
+        a.runtime_call(addr(save_calls as *const ()));
+        a.emit_leave_runtime(Update::NONE);
+        a.emit(|e| e.mov_rm(RET, tmp_mem_q(0)));
+        a.emit(|e| e.mov_ri(ARG1, active));
+        a.emit(|e| e.mov_rm(ARG1D, dword_ptr(ARG1, 0)));
+        let target = a.emit_setup_dispatchable_call(RET, ARG1);
+        a.emit(|e| e.jmp_m(target));
     }
 }
 
 impl BeamModuleAssembler {
     /// `return`: leaves the current frame, checks reductions, and returns to its CP.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:43-45 (emit_return), OTP-29.1.1.
-    pub fn emit_return(&mut self) -> Result<(), AsmError> {
+    pub fn emit_return(&mut self) {
         self.emit_return_do(false)
     }
 
     /// `emit_return_do(set_I)`: the reduction test stays in module code as in erts.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:47-80 (emit_return_do), OTP-29.1.1.
-    pub fn emit_return_do(&mut self, set_i: bool) -> Result<(), AsmError> {
-        self.asm.emit_leave_frame()?;
+    pub fn emit_return_do(&mut self, set_i: bool) {
+        self.asm.emit_leave_frame();
         if set_i || arinsal_alloc::erts_alcu_enable_code_atags() {
-            self.asm.emit(|e| e.mov_rm(ARG3, qword_ptr(E, 0)))?;
+            self.asm.emit(|e| e.mov_rm(ARG3, qword_ptr(E, 0)));
             self.asm
-                .emit(|e| e.mov_mr(process_ref(process::I, 8), ARG3))?;
+                .emit(|e| e.mov_mr(process_ref(process::I, 8), ARG3));
         }
-        self.asm.emit(|e| e.dec_r(FCALLS))?;
-        let dispatch_return = self.ga_get(GlobalLabels::DispatchReturn)?;
+        self.asm.emit(|e| e.dec_r(FCALLS));
+        let dispatch_return = self.ga_get(GlobalLabels::DispatchReturn);
         let target = self.resolve_fragment(dispatch_return);
-        self.asm.jcc(CondCode::L, target)?;
-        self.asm.emit(|e| e.ret())
+        self.asm.jcc(CondCode::L, target);
+        self.asm.emit(|e| e.ret());
     }
 
     /// `i_call CallDest`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:80-82 (emit_i_call), OTP-29.1.1.
-    pub fn emit_i_call(&mut self, call_dest: ArgVal) -> Result<(), AsmError> {
-        let target = self.call_label(call_dest)?;
+    pub fn emit_i_call(&mut self, call_dest: ArgVal) {
+        let target = self.call_label(call_dest);
         self.asm.erlang_call(target)
     }
 
     /// `i_call_last CallDest Deallocate`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:84-88 (emit_i_call_last), OTP-29.1.1.
-    pub fn emit_i_call_last(
-        &mut self,
-        call_dest: ArgVal,
-        deallocate: ArgVal,
-    ) -> Result<(), AsmError> {
-        self.emit_deallocate(deallocate)?;
+    pub fn emit_i_call_last(&mut self, call_dest: ArgVal, deallocate: ArgVal) {
+        self.emit_deallocate(deallocate);
         self.emit_i_call_only(call_dest)
     }
 
     /// `i_call_only CallDest`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:90-94 (emit_i_call_only), OTP-29.1.1.
-    pub fn emit_i_call_only(&mut self, call_dest: ArgVal) -> Result<(), AsmError> {
-        self.asm.emit_leave_frame()?;
-        let target = self.call_label(call_dest)?;
-        self.asm.jmp(target)
+    pub fn emit_i_call_only(&mut self, call_dest: ArgVal) {
+        self.asm.emit_leave_frame();
+        let target = self.call_label(call_dest);
+        self.asm.jmp(target);
     }
 
     /// `i_call_ext Exp`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:120-124 (emit_i_call_ext), OTP-29.1.1.
-    pub fn emit_i_call_ext(&mut self, export: ArgVal) -> Result<(), AsmError> {
-        self.mov_arg_to_reg(RET, export)?;
-        let target = self.asm.emit_setup_dispatchable_call_active(RET)?;
+    pub fn emit_i_call_ext(&mut self, export: ArgVal) {
+        self.mov_arg_to_reg(RET, export);
+        let target = self.asm.emit_setup_dispatchable_call_active(RET);
         self.asm.erlang_call_m(target)
     }
 
     /// `i_call_ext_only Exp`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:126-132
     // (emit_i_call_ext_only), OTP-29.1.1.
-    pub fn emit_i_call_ext_only(&mut self, export: ArgVal) -> Result<(), AsmError> {
-        self.mov_arg_to_reg(RET, export)?;
-        let target = self.asm.emit_setup_dispatchable_call_active(RET)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit(|e| e.jmp_m(target))
+    pub fn emit_i_call_ext_only(&mut self, export: ArgVal) {
+        self.mov_arg_to_reg(RET, export);
+        let target = self.asm.emit_setup_dispatchable_call_active(RET);
+        self.asm.emit_leave_frame();
+        self.asm.emit(|e| e.jmp_m(target));
     }
 
     /// `i_call_ext_last Exp Deallocate`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:134-145
     // (emit_i_call_ext_last), OTP-29.1.1.
-    pub fn emit_i_call_ext_last(
-        &mut self,
-        export: ArgVal,
-        deallocate: ArgVal,
-    ) -> Result<(), AsmError> {
-        self.emit_deallocate(deallocate)?;
-        self.mov_arg_to_reg(RET, export)?;
-        let target = self.asm.emit_setup_dispatchable_call_active(RET)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit(|e| e.jmp_m(target))
+    pub fn emit_i_call_ext_last(&mut self, export: ArgVal, deallocate: ArgVal) {
+        self.emit_deallocate(deallocate);
+        self.mov_arg_to_reg(RET, export);
+        let target = self.asm.emit_setup_dispatchable_call_active(RET);
+        self.asm.emit_leave_frame();
+        self.asm.emit(|e| e.jmp_m(target));
     }
 
     /// Builds the variable-arity `apply/3` dispatch before its caller invokes the export.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:147-177 (emit_variable_apply),
     // OTP-29.1.1.
-    fn emit_variable_apply(&mut self, include_i: bool) -> Result<Mem, AsmError> {
+    fn emit_variable_apply(&mut self, include_i: bool) -> Mem {
         let dispatch = self.asm.new_label();
         let entry = self.asm.new_label();
 
-        self.asm.align_erlang_cp()?;
-        self.asm.bind(entry)?;
+        self.asm.align_erlang_cp();
+        self.asm.bind(entry);
         let update = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
-        self.asm.emit_enter_runtime(update)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.load_x_reg_array(ARG2)?;
+        self.asm.emit_enter_runtime(update);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.load_x_reg_array(ARG2);
         if include_i {
             self.asm
                 .a
-                .emit_rip_label(entry, |e| e.lea(ARG3, Mem::rip(0, 8)))?;
+                .emit_rip_label(entry, |e| e.lea(ARG3, Mem::rip(0, 8)));
         } else {
-            self.asm.mov_imm(ARG3, 0)?;
+            self.asm.mov_imm(ARG3, 0);
         }
-        self.asm.mov_imm(ARG4, 0)?;
-        self.asm.runtime_call(addr(apply as *const ()))?;
-        self.asm.emit_leave_runtime(update)?;
-        self.asm.emit(|e| e.test_rr(RET, RET))?;
-        self.asm.short_jcc(CondCode::NE, dispatch)?;
-        self.emit_raise_exception_label(entry, Some(&APPLY3_MFA))?;
-        self.asm.bind(dispatch)?;
+        self.asm.mov_imm(ARG4, 0);
+        self.asm.runtime_call(addr(apply as *const ()));
+        self.asm.emit_leave_runtime(update);
+        self.asm.emit(|e| e.test_rr(RET, RET));
+        self.asm.short_jcc(CondCode::NE, dispatch);
+        self.emit_raise_exception_label(entry, Some(&APPLY3_MFA));
+        self.asm.bind(dispatch);
         self.asm.emit_setup_dispatchable_call_active(RET)
     }
 
     /// `i_apply`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:179-182 (emit_i_apply), OTP-29.1.1.
-    pub fn emit_i_apply(&mut self) -> Result<(), AsmError> {
-        let target = self.emit_variable_apply(false)?;
+    pub fn emit_i_apply(&mut self) {
+        let target = self.emit_variable_apply(false);
         self.asm.erlang_call_m(target)
     }
 
     /// `i_apply_last Deallocate`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:184-187 (emit_i_apply_last), OTP-29.1.1.
-    pub fn emit_i_apply_last(&mut self, deallocate: ArgVal) -> Result<(), AsmError> {
-        self.emit_deallocate(deallocate)?;
+    pub fn emit_i_apply_last(&mut self, deallocate: ArgVal) {
+        self.emit_deallocate(deallocate);
         self.emit_i_apply_only()
     }
 
     /// `i_apply_only`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:189-194 (emit_i_apply_only), OTP-29.1.1.
-    pub fn emit_i_apply_only(&mut self) -> Result<(), AsmError> {
-        let target = self.emit_variable_apply(true)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit(|e| e.jmp_m(target))
+    pub fn emit_i_apply_only(&mut self) {
+        let target = self.emit_variable_apply(true);
+        self.asm.emit_leave_frame();
+        self.asm.emit(|e| e.jmp_m(target));
     }
 
     /// Builds the fixed-arity `apply/3` dispatch before its caller invokes the export.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:196-228 (emit_fixed_apply),
     // OTP-29.1.1.
-    fn emit_fixed_apply(&mut self, arity: ArgVal, include_i: bool) -> Result<Mem, AsmError> {
+    fn emit_fixed_apply(&mut self, arity: ArgVal, include_i: bool) -> Mem {
         let dispatch = self.asm.new_label();
         let entry = self.asm.new_label();
 
-        self.asm.align_erlang_cp()?;
-        self.asm.bind(entry)?;
-        self.mov_arg_to_reg(ARG3, arity)?;
+        self.asm.align_erlang_cp();
+        self.asm.bind(entry);
+        self.mov_arg_to_reg(ARG3, arity);
         let update = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
-        self.asm.emit_enter_runtime(update)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.load_x_reg_array(ARG2)?;
+        self.asm.emit_enter_runtime(update);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.load_x_reg_array(ARG2);
         if include_i {
             self.asm
                 .a
-                .emit_rip_label(entry, |e| e.lea(ARG4, Mem::rip(0, 8)))?;
+                .emit_rip_label(entry, |e| e.lea(ARG4, Mem::rip(0, 8)));
         } else {
-            self.asm.mov_imm(ARG4, 0)?;
+            self.asm.mov_imm(ARG4, 0);
         }
-        self.asm.mov_imm(ARG5, 0)?;
-        self.asm.runtime_call(addr(fixed_apply as *const ()))?;
-        self.asm.emit_leave_runtime(update)?;
-        self.asm.emit(|e| e.test_rr(RET, RET))?;
-        self.asm.short_jcc(CondCode::NE, dispatch)?;
-        self.emit_raise_exception_label(entry, Some(&APPLY3_MFA))?;
-        self.asm.bind(dispatch)?;
+        self.asm.mov_imm(ARG5, 0);
+        self.asm.runtime_call(addr(fixed_apply as *const ()));
+        self.asm.emit_leave_runtime(update);
+        self.asm.emit(|e| e.test_rr(RET, RET));
+        self.asm.short_jcc(CondCode::NE, dispatch);
+        self.emit_raise_exception_label(entry, Some(&APPLY3_MFA));
+        self.asm.bind(dispatch);
         self.asm.emit_setup_dispatchable_call_active(RET)
     }
 
     /// `apply Arity`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:231-234 (emit_apply), OTP-29.1.1.
-    pub fn emit_apply(&mut self, arity: ArgVal) -> Result<(), AsmError> {
-        let target = self.emit_fixed_apply(arity, false)?;
+    pub fn emit_apply(&mut self, arity: ArgVal) {
+        let target = self.emit_fixed_apply(arity, false);
         self.asm.erlang_call_m(target)
     }
 
     /// `apply_last Arity Deallocate`.
     // Port of erts/emulator/beam/jit/x86/instr_call.cpp:236-246 (emit_apply_last), OTP-29.1.1.
-    pub fn emit_apply_last(&mut self, arity: ArgVal, deallocate: ArgVal) -> Result<(), AsmError> {
-        self.emit_deallocate(deallocate)?;
-        let target = self.emit_fixed_apply(arity, true)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit(|e| e.jmp_m(target))
+    pub fn emit_apply_last(&mut self, arity: ArgVal, deallocate: ArgVal) {
+        self.emit_deallocate(deallocate);
+        let target = self.emit_fixed_apply(arity, true);
+        self.asm.emit_leave_frame();
+        self.asm.emit(|e| e.jmp_m(target));
     }
 
-    fn call_label(&self, call_dest: ArgVal) -> Result<Label, AsmError> {
-        self.resolve_beam_label(arg_label(call_dest)?)
-            .ok_or(AsmError::Operand("call to an unknown label"))
+    fn call_label(&self, call_dest: ArgVal) -> Label {
+        self.resolve_beam_label(arg_label(call_dest))
     }
 }
 
@@ -474,25 +465,23 @@ pub(crate) mod differential_tests {
         module: &mut BeamModuleAssembler,
         index: usize,
         rewrite: TargetRewrite,
-    ) -> Result<(String, Label), AsmError> {
+    ) -> (String, Label) {
         let label = match rewrite.target {
-            Target::Beam(index) => module
-                .resolve_beam_label(index)
-                .ok_or(AsmError::Operand("differential BEAM label"))?,
+            Target::Beam(index) => module.resolve_beam_label(index),
             Target::Fragment(fragment) => {
-                let address = module.ga_get(fragment)?;
+                let address = module.ga_get(fragment);
                 module.resolve_fragment(address)
             }
-            Target::Lambda(index) => module.lambda_trampoline(index)?,
+            Target::Lambda(index) => module.lambda_trampoline(index),
         };
-        Ok((format!("__target_{index}"), label))
+        (format!("__target_{index}"), label)
     }
 
     pub(crate) fn assert_matches(
         dump: &str,
         op: &str,
         choose: impl Fn(&[String]) -> bool,
-        emit: impl Fn(&mut BeamModuleAssembler) -> Result<(), AsmError>,
+        emit: impl Fn(&mut BeamModuleAssembler),
         rewrites: &[TargetRewrite],
         pointers: impl Fn(&BeamModuleAssembler) -> Vec<(&'static str, u64)>,
         lambdas: &[u32],
@@ -532,17 +521,16 @@ pub(crate) mod differential_tests {
         let (ga, global_code) = {
             let mut ga = BeamGlobalAssembler::new(
                 crate::common::process_offsets::ProcessOffsets::ERTS_X86_64,
-            )
-            .unwrap();
+            );
             for label in GLOBAL_LABELS {
                 let target = ga.label(label);
                 if ga.asm.a.label_location(target).is_none() {
-                    ga.asm.align_code(8).unwrap();
-                    ga.asm.bind(target).unwrap();
-                    ga.asm.emit(|e| e.ud2()).unwrap();
+                    ga.asm.align_code(8);
+                    ga.asm.bind(target);
+                    ga.asm.emit(|e| e.ud2());
                 }
             }
-            let code = ga.codegen().unwrap();
+            let code = ga.codegen();
             (ga, code)
         };
         let addresses = ga.ptrs().to_vec();
@@ -560,9 +548,9 @@ pub(crate) mod differential_tests {
                 );
             }
             for _ in 0..prefix {
-                module.asm.emit(|e| e.nop()).unwrap();
+                module.asm.emit(|e| e.nop());
             }
-            emit(&mut module).unwrap_or_else(|error| panic!("{op} emission failed: {error:?}"));
+            emit(&mut module);
 
             let pointer_rewrites = pointers(&module);
             let targets = rewrites
@@ -577,14 +565,13 @@ pub(crate) mod differential_tests {
                             target: rewrite.target,
                         },
                     )
-                    .unwrap()
                 })
                 .collect::<Vec<_>>();
             for _ in 0..FAR_LABEL_PADDING {
-                module.asm.emit(|e| e.nop()).unwrap();
+                module.asm.emit(|e| e.nop());
             }
             for (_, label) in &targets {
-                module.asm.bind(*label).unwrap();
+                module.asm.bind(*label);
             }
             let actual = module.asm.a.bytes(Section::Code).to_vec();
 

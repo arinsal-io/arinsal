@@ -27,6 +27,9 @@ enum Referrer {
     Dist(Term),
     /// A table, by name when it is named, else by its tid.
     Ets(Result<Atom, crate::db::Tid>),
+    /// `{match_spec, Id}` of a `BIN_REF`: the address of a match program binary, or the atom
+    /// `match_spec` for the on_load match specifications of the trace sessions.
+    MatchSpec(Term),
 }
 
 impl Referrer {
@@ -39,6 +42,7 @@ impl Referrer {
             (Self::Dist(a), Self::Dist(b)) => a == b,
             (Self::Ets(Ok(a)), Self::Ets(Ok(b))) => a == b,
             (Self::Ets(Err(a)), Self::Ets(Err(b))) => a.address() == b.address(),
+            (Self::MatchSpec(a), Self::MatchSpec(b)) => a == b,
             _ => false,
         }
     }
@@ -62,6 +66,46 @@ impl Referrer {
             Self::Tuple(a, b) => Self::Tuple(*a, *b),
             Self::Dist(name) => Self::Dist(*name),
             Self::Ets(id) => Self::Ets(id.clone()),
+            Self::MatchSpec(id) => Self::MatchSpec(*id),
+        }
+    }
+}
+
+/// One off-heap thing `insert_offheap` inserts, in chain order.
+enum Inserted {
+    Node((Atom, u32)),
+    Dist(usize),
+    /// A match program binary (its address) and the off-heap chains of its heaps.
+    MatchProg(usize, Vec<usize>),
+}
+
+impl Inserted {
+    /// The `switch (thing_subtag(u.hdr->thing_word))` of `insert_offheap`: `BIN_REF_SUBTAG`
+    /// needs nothing; a magic reference counts its dist entry, the off-heap chains of its match
+    /// program or the dist entry its send context holds; an external thing counts its node.
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_offheap), OTP-29.1.1.
+    fn of(thing: OffHeapThing<'_>) -> Option<Self> {
+        match thing {
+            OffHeapThing::BinRef => None,
+            OffHeapThing::Magic(magic) => {
+                if let Some(dep) = magic.downcast_ref::<DistEntry>() {
+                    return Some(Self::Dist(std::ptr::from_ref(dep) as usize));
+                }
+                let mut chains = Vec::new();
+                if let Some(prog) =
+                    crate::db::match_spec::erts_match_prog_foreach_offheap(magic, |first| {
+                        chains.push(first)
+                    })
+                {
+                    return Some(Self::MatchProg(prog, chains));
+                }
+                // `if (ctx->deref_dep) insert_dist_entry(ctx->dep, ...)`.
+                magic
+                    .downcast_ref::<crate::bif_traps::TrapContext<crate::dist::ErtsDSigSendContext>>()
+                    .and_then(|ctx| ctx.dist_entry_addr())
+                    .map(Self::Dist)
+            }
+            OffHeapThing::External { sysname, creation } => Some(Self::Node((sysname, creation))),
         }
     }
 }
@@ -145,6 +189,8 @@ struct ReferredDist {
 struct ReferenceTable {
     nodes: Vec<ReferredNode>,
     dists: Vec<ReferredDist>,
+    /// `inserted_bins`: the match program binaries whose off-heap chains are already in.
+    inserted_bins: Vec<usize>,
 }
 
 impl ReferenceTable {
@@ -199,27 +245,42 @@ impl ReferenceTable {
     /// `insert_offheap` of the off-heap list starting at `first`.
     // erl_node_tables.c (insert_offheap).
     fn insert_offheap(&mut self, first: usize, kind: RefType, id: &Referrer) {
-        let mut nodes = Vec::new();
-        let mut dists = Vec::new();
-        erts_debug_foreach_off_heap(first, |thing| match thing {
-            OffHeapThing::BinRef => {}
-            OffHeapThing::Magic(magic) => {
-                if let Some(dep) = magic.downcast_ref::<DistEntry>() {
-                    dists.push(std::ptr::from_ref(dep) as usize);
-                } else if let Some(ctx) = magic.downcast_ref::<
-                    crate::bif_traps::TrapContext<crate::dist::ErtsDSigSendContext>,
-                >() {
-                    // `if (ctx->deref_dep) insert_dist_entry(ctx->dep, ...)`.
-                    dists.extend(ctx.dist_entry_addr());
+        let mut things = Vec::new();
+        erts_debug_foreach_off_heap(first, |thing| things.extend(Inserted::of(thing)));
+        self.insert_things(things, kind, id);
+    }
+
+    /// `insert_offheap(&oh, kind, id)` of a chain built in place rather than read from a heap.
+    fn insert_offheap_things<'a>(
+        &mut self,
+        chain: impl IntoIterator<Item = OffHeapThing<'a>>,
+        kind: RefType,
+        id: &Referrer,
+    ) {
+        let things: Vec<Inserted> = chain.into_iter().filter_map(Inserted::of).collect();
+        self.insert_things(things, kind, id);
+    }
+
+    fn insert_things(&mut self, things: Vec<Inserted>, kind: RefType, id: &Referrer) {
+        for thing in things {
+            match thing {
+                Inserted::Node(node) => self.insert_node(node, kind, id, 1),
+                Inserted::Dist(dist) => self.insert_dist_entry(dist, kind, id, 0),
+                // `IsMatchProgBinary`: each binary once, its chains as `BIN_REF` with the
+                // binary's address as the id.
+                Inserted::MatchProg(prog, chains) => {
+                    if self.inserted_bins.contains(&prog) {
+                        continue;
+                    }
+                    let bin_id = Referrer::MatchSpec(
+                        Term::small(prog as i64).unwrap_or(Term::atom(atoms::UNDEFINED)),
+                    );
+                    for first in chains {
+                        self.insert_offheap(first, RefType::Bin, &bin_id);
+                    }
+                    self.inserted_bins.push(prog);
                 }
             }
-            OffHeapThing::External { sysname, creation } => nodes.push((sysname, creation)),
-        });
-        for node in nodes {
-            self.insert_node(node, kind, id, 1);
-        }
-        for dist in dists {
-            self.insert_dist_entry(dist, kind, id, 0);
         }
     }
 
@@ -387,6 +448,7 @@ fn setup_reference_table() -> ReferenceTable {
             })
             .collect(),
         dists: Vec::new(),
+        inserted_bins: Vec::new(),
     };
     // init_referred_dist, over the four lists of `erts_dist_table`.
     let dist_table = super::erts_dist_table_rlock();
@@ -475,17 +537,17 @@ fn setup_reference_table() -> ReferenceTable {
             return;
         }
         let id = Referrer::Port(port.id());
-        port.links.with_lc(blocked, |links| {
+        port.links().with_lc(blocked, |links| {
             links
                 .iter()
                 .for_each(|link| table.insert_link_data(link, RefType::Link, &id));
         });
-        port.monitors.with_lc(blocked, |monitors| {
+        port.monitors().with_lc(blocked, |monitors| {
             monitors
                 .iter()
                 .for_each(|monitor| table.insert_monitor_data(monitor, RefType::Monitor, &id));
         });
-        port.lt_monitors.with_lc(blocked, |monitors| {
+        port.lt_monitors().with_lc(blocked, |monitors| {
             monitors
                 .iter()
                 .for_each(|monitor| table.insert_monitor_data(monitor, RefType::Monitor, &id));
@@ -500,6 +562,23 @@ fn setup_reference_table() -> ReferenceTable {
         if dep != 0 {
             table.insert_dist_entry(dep, RefType::Ctrl, &id, 0);
         }
+    });
+
+    // Insert on_load tracing match specs: each one as a `BIN_REF_SUBTAG` thing, which
+    // insert_offheap skips ("No need to").
+    crate::trace::walk_sessions(|session| {
+        let specs = session.on_load.with(|on_load| {
+            [&on_load.match_spec, &on_load.meta_match_spec]
+                .into_iter()
+                .filter(|spec| spec.is_some())
+                .count()
+        });
+        table.insert_offheap_things(
+            (0..specs).map(|_| OffHeapThing::BinRef),
+            RefType::Bin,
+            &Referrer::MatchSpec(crate::atom_cache::put("match_spec")),
+        );
+        true
     });
 
     // insert_dist_links, insert_dist_monitors and insert_dist_suspended_procs of every entry on
@@ -640,15 +719,15 @@ fn clear_system() {
         if port.port_state() & crate::drv::SFLGS_DEAD != 0 {
             return;
         }
-        port.links.with_lc(blocked, |links| {
+        port.links().with_lc(blocked, |links| {
             links.iter().for_each(|link| link.clear_dbg_visited());
         });
-        port.monitors.with_lc(blocked, |monitors| {
+        port.monitors().with_lc(blocked, |monitors| {
             monitors
                 .iter()
                 .for_each(|monitor| monitor.clear_dbg_visited());
         });
-        port.lt_monitors.with_lc(blocked, |monitors| {
+        port.lt_monitors().with_lc(blocked, |monitors| {
             monitors
                 .iter()
                 .for_each(|monitor| monitor.clear_dbg_visited());
@@ -699,7 +778,9 @@ fn uint_words(value: u64) -> usize {
 fn referrer_id_words(id: &Referrer, creation: u32, dist: bool) -> usize {
     match id {
         // `{node, {Sysname, Creation}}`.
-        Referrer::Dist(_) if dist => 3 + 3 + uint_words(u64::from(creation)),
+        Referrer::Dist(_) | Referrer::MatchSpec(_) if dist => {
+            3 + 3 + uint_words(u64::from(creation))
+        }
         // A tid made on the result heap.
         Referrer::Ets(Err(_)) => 3 + 3,
         _ => 3,
@@ -743,6 +824,7 @@ fn reference_table_term(p: &mut crate::CP<'_>, table: &ReferenceTable) -> Term {
     let process = Term::atom(atoms::PROCESS);
     let port = crate::atom_cache::put("port");
     let dist = crate::atom_cache::put("dist");
+    let match_spec = crate::atom_cache::put("match_spec");
     let dist_node = Term::atom(atoms::NODE);
     let node_names = NODE_REF_TYPES.map(|(_, name)| crate::atom_cache::put(name));
     let dist_names = DIST_REF_TYPES.map(|(_, name)| crate::atom_cache::put(name));
@@ -766,6 +848,7 @@ fn reference_table_term(p: &mut crate::CP<'_>, table: &ReferenceTable) -> Term {
                 Referrer::Port(id) => builder.tuple2(port, *id),
                 Referrer::Tuple(a, b) => builder.tuple2(Term::atom(*a), Term::atom(*b)),
                 Referrer::Dist(id) => builder.tuple2(dist, *id),
+                Referrer::MatchSpec(id) => builder.tuple2(match_spec, *id),
                 Referrer::Ets(Ok(name)) => builder.tuple2(ets, Term::atom(*name)),
                 Referrer::Ets(Err(tid)) => {
                     let tid = tid.to_term(&mut hp);
@@ -799,7 +882,7 @@ fn reference_table_term(p: &mut crate::CP<'_>, table: &ReferenceTable) -> Term {
                 Referrer::Process(id) => builder.tuple2(process, *id),
                 Referrer::Port(id) => builder.tuple2(port, *id),
                 Referrer::Tuple(a, b) => builder.tuple2(Term::atom(*a), Term::atom(*b)),
-                Referrer::Dist(id) => {
+                Referrer::Dist(id) | Referrer::MatchSpec(id) => {
                     let creation = builder.int_from_u64(u64::from(referrer.creation));
                     let node_id = builder.tuple2(*id, creation);
                     builder.tuple2(dist_node, node_id)

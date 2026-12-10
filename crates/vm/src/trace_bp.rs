@@ -1262,7 +1262,12 @@ pub(crate) fn erts_trace_call_acc(
     psd_ix: usize,
     bdt: &TimemTrace,
 ) -> Option<usize> {
-    let pid = p.heap().abi.self_pid;
+    let pid = p
+        .heap()
+        .abi
+        .common
+        .id
+        .load(std::sync::atomic::Ordering::Relaxed);
     let six = raw::acquire_bp_sched_ix();
     let count = TimemBucket {
         pid,
@@ -1349,7 +1354,12 @@ pub(crate) fn call_trace_return(
     prev_info: Option<usize>,
 ) {
     use crate::proc_create::raw::{ERTS_PSD_CALL_MEMORY_BP, ERTS_PSD_CALL_TIME_BP};
-    let pid = p.heap().abi.self_pid;
+    let pid = p
+        .heap()
+        .abi
+        .common
+        .id
+        .load(std::sync::atomic::Ordering::Relaxed);
     let six = raw::acquire_bp_sched_ix();
     if bp_flags & BPF_TIME_TRACE_ACTIVE != 0
         && let Some(pbt) = find_pbt(p.psd_mut(), ERTS_PSD_CALL_TIME_BP, session)

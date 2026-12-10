@@ -4,7 +4,7 @@ use crate::common::args::Type;
 use arinsal_a64::enc::{Cond, Gpr, VecReg};
 
 use crate::common::process;
-use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
+use crate::module::{ArgVal, BeamModuleAssembler};
 
 const C_P: Gpr = Gpr::x(21);
 const HTOP: Gpr = Gpr::x(23);
@@ -47,29 +47,26 @@ enum FloatLoc {
     Mem(u32),
 }
 
-fn freg(index: u32) -> Result<FloatLoc, ModuleError> {
+fn freg(index: u32) -> FloatLoc {
     if index < REGISTER_BACKED_FREGS {
-        Ok(FloatLoc::Reg(VecReg(index as u8 + 8)))
-    } else if index < 1024 {
-        let base = crate::arm::beam_asm::F_REG_ARRAY_REF;
-        Ok(FloatLoc::Mem(base + 8 * index))
+        FloatLoc::Reg(VecReg(index as u8 + 8))
     } else {
-        Err(ModuleError::InvalidOperand(
-            "float register index must be below 1024",
-        ))
+        debug_assert!(index < 1024, "float register index must be below 1024");
+        let base = crate::arm::beam_asm::F_REG_ARRAY_REF;
+        FloatLoc::Mem(base + 8 * index)
     }
 }
 
 impl BeamModuleAssembler {
     /// The register holding float register `loc`: itself when register backed, else `tmp`
     /// loaded from memory.
-    fn float_source(&mut self, loc: FloatLoc, tmp: VecReg) -> Result<VecReg, ModuleError> {
+    fn float_source(&mut self, loc: FloatLoc, tmp: VecReg) -> VecReg {
         match loc {
-            FloatLoc::Reg(reg) => Ok(reg),
+            FloatLoc::Reg(reg) => reg,
             FloatLoc::Mem(offset) => {
                 self.code
-                    .emit(|e| e.ldr_d_uoff(tmp, SCHEDULER_REGS, offset))?;
-                Ok(tmp)
+                    .emit(|e| e.ldr_d_uoff(tmp, SCHEDULER_REGS, offset));
+                tmp
             }
         }
     }
@@ -83,21 +80,20 @@ impl BeamModuleAssembler {
     }
 
     /// Stores `value` to a memory-backed float register.
-    fn float_flush(&mut self, loc: FloatLoc, value: VecReg) -> Result<(), ModuleError> {
+    fn float_flush(&mut self, loc: FloatLoc, value: VecReg) {
         if let FloatLoc::Mem(offset) = loc {
             self.code
-                .emit(|e| e.str_d_uoff(value, SCHEDULER_REGS, offset))?;
+                .emit(|e| e.str_d_uoff(value, SCHEDULER_REGS, offset));
         }
-        Ok(())
     }
 
-    fn badarith(&mut self) -> Result<(), ModuleError> {
+    fn badarith(&mut self) {
         // Port of erts BADARITH: `freason = EXC_BADARITH`; the reason atom also goes in
         // `fvalue`, which the stacktrace saver matches the failure by.
         let badarith = arinsal_term::Term::atom(
             arinsal_term::global_atoms()
                 .intern("badarith")
-                .map_err(|_| ModuleError::InvalidOperand("badarith atom"))?,
+                .expect("badarith atom"),
         )
         .tagged_word();
         self.code.emit(|e| {
@@ -107,45 +103,43 @@ impl BeamModuleAssembler {
             e.str_uoff(Gpr::x(9), C_P, process::FVALUE as u32)?;
             e.mov_reg(Gpr::x(0), Gpr::xzr())?;
             Ok(())
-        })?;
-        self.branch_error()?;
-        Ok(())
+        });
+        self.branch_error();
     }
 
-    fn emit_finite_check(&mut self) -> Result<(), ModuleError> {
+    fn emit_finite_check(&mut self) {
         let finite = self.code.new_label();
         self.code.emit(|e| {
             e.fabs(VecReg(30), VecReg(0))?;
             e.mov_const(Gpr::x(9), MAX_FINITE_BITS)?;
             e.fmov_d_from_x(VecReg(31), Gpr::x(9))?;
             e.fcmp(VecReg(30), VecReg(31))
-        })?;
-        self.code.b_cond(Cond::Ls, finite)?;
-        self.badarith()?;
-        self.code.bind(finite)?;
-        Ok(())
+        });
+        self.code.b_cond(Cond::Ls, finite);
+        self.badarith();
+        self.code.bind(finite);
     }
 
     /// Loads the payload of a boxed float into a d8-d15 float register.
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:71-79 (emit_fload), OTP-29.1.1.
-    pub fn emit_fload(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+    pub fn emit_fload(&mut self, src: ArgVal, dst: ArgVal) {
         let (source, destination) = (src, dst.val as u32);
-        let loc = freg(destination)?;
+        let loc = freg(destination);
         let dst = Self::float_target(loc, VecReg(0));
-        let source = self.source_reg(source)?;
+        let source = self.source_reg(source);
         self.code.emit(|e| {
             e.and_imm(Gpr::x(9), source, !7)?;
             e.ldur_d(dst, Gpr::x(9), 8)
-        })?;
+        });
         self.float_flush(loc, dst)
     }
 
     /// Boxes a d8-d15 value in the process young heap and stores its term.
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:81-94 (emit_fstore), OTP-29.1.1.
-    pub fn emit_fstore(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+    pub fn emit_fstore(&mut self, src: ArgVal, dst: ArgVal) {
         let (source, destination) = (src.val as u32, dst);
-        let loc = freg(source)?;
-        let src = self.float_source(loc, VecReg(0))?;
+        let loc = freg(source);
+        let src = self.float_source(loc, VecReg(0));
         let boxed = match destination {
             ArgVal {
                 ty: Type::XReg,
@@ -157,37 +151,34 @@ impl BeamModuleAssembler {
             }),
             ArgVal { ty: Type::YReg, .. } | ArgVal { ty: Type::XReg, .. } => {
                 self.code
-                    .emit(|e| e.add_imm(Gpr::x(9), HTOP, TAG_PRIMARY_BOXED as u16, false))?;
+                    .emit(|e| e.add_imm(Gpr::x(9), HTOP, TAG_PRIMARY_BOXED as u16, false));
                 self.code.emit(|e| {
                     e.mov_const(Gpr::x(10), HEADER_FLONUM)?;
                     e.str_post(Gpr::x(10), HTOP, 8)?;
                     e.str_d_post(src, HTOP, 8)
-                })?;
+                });
                 return self.store_operand(destination, Gpr::x(9));
             }
             _ => {
-                return Err(ModuleError::InvalidOperand(
-                    "float store destination must be X or Y",
-                ));
+                unreachable!("float store destination must be X or Y")
             }
         };
         self.code
-            .emit(|e| e.add_imm(boxed, HTOP, TAG_PRIMARY_BOXED as u16, false))?;
+            .emit(|e| e.add_imm(boxed, HTOP, TAG_PRIMARY_BOXED as u16, false));
         self.code.emit(|e| {
             e.mov_const(Gpr::x(10), HEADER_FLONUM)?;
             e.str_post(Gpr::x(10), HTOP, 8)?;
             e.str_d_post(src, HTOP, 8)
-        })?;
-        Ok(())
+        });
     }
 
     /// Converts a small integer inline and delegates validated bignums to the runtime hook.
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:103-195 (emit_fconv), OTP-29.1.1.
-    pub fn emit_fconv(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
+    pub fn emit_fconv(&mut self, src: ArgVal, dst: ArgVal) {
         let (source, destination) = (src, dst.val as u32);
-        let loc = freg(destination)?;
+        let loc = freg(destination);
         let dst = Self::float_target(loc, VecReg(1));
-        let source = self.source_reg(source)?;
+        let source = self.source_reg(source);
         let small = self.code.new_label();
         let done = self.code.new_label();
         let boxed = self.code.new_label();
@@ -196,142 +187,116 @@ impl BeamModuleAssembler {
         self.code.emit(|e| {
             e.and_imm(Gpr::x(12), source, TAG_IMMED1_MASK)?;
             e.cmp_imm(Gpr::x(12), TAG_IMMED1_SMALL, false)
-        })?;
-        self.code.b_cond(Cond::Eq, small)?;
+        });
+        self.code.b_cond(Cond::Eq, small);
         self.code.emit(|e| {
             e.and_imm(Gpr::x(12), source, 3)?;
             e.cmp_imm(Gpr::x(12), TAG_PRIMARY_BOXED as u16, false)
-        })?;
-        self.code.b_cond(Cond::Eq, boxed)?;
-        self.badarith()?;
-        self.code.bind(small)?;
+        });
+        self.code.b_cond(Cond::Eq, boxed);
+        self.badarith();
+        self.code.bind(small);
         self.code.emit(|e| {
             e.asr_imm(Gpr::x(10), source, 4)?;
             e.scvtf_d_x(dst, Gpr::x(10))
-        })?;
-        self.code.b(done)?;
-        self.code.bind(boxed)?;
+        });
+        self.code.b(done);
+        self.code.bind(boxed);
         self.code.emit(|e| {
             e.and_imm(Gpr::x(10), source, !7)?;
             e.ldr_uoff(Gpr::x(11), Gpr::x(10), 0)?;
             e.cmp_imm(Gpr::x(11), HEADER_FLONUM as u16, false)
-        })?;
-        self.code.b_cond(Cond::Eq, flonum)?;
+        });
+        self.code.b_cond(Cond::Eq, flonum);
         // A bignum header carries its digit count, so only the subtag bits identify it.
         self.code.emit(|e| {
             e.and_imm(Gpr::x(12), Gpr::x(11), 0x3f)?;
             e.cmp_imm(Gpr::x(12), HEADER_POS_BIG as u16 & 0x3f, false)
-        })?;
-        self.code.b_cond(Cond::Eq, bignum)?;
+        });
+        self.code.b_cond(Cond::Eq, bignum);
         self.code
-            .emit(|e| e.cmp_imm(Gpr::x(12), HEADER_NEG_BIG as u16 & 0x3f, false))?;
-        self.code.b_cond(Cond::Eq, bignum)?;
-        self.badarith()?;
-        self.code.bind(flonum)?;
-        self.code.emit(|e| e.ldur_d(dst, Gpr::x(10), 8))?;
-        self.code.b(done)?;
-        self.code.bind(bignum)?;
+            .emit(|e| e.cmp_imm(Gpr::x(12), HEADER_NEG_BIG as u16 & 0x3f, false));
+        self.code.b_cond(Cond::Eq, bignum);
+        self.badarith();
+        self.code.bind(flonum);
+        self.code.emit(|e| e.ldur_d(dst, Gpr::x(10), 8));
+        self.code.b(done);
+        self.code.bind(bignum);
         // Port of erts/emulator/beam/jit/arm/instr_float.cpp:114-124 (emit_fconv_shared),
         // OTP-29.1.1: `big_to_double(ARG1, &TMP_MEM1q)`; a negative result is badarith.
         let update = crate::Update::NONE;
         let tmp_mem1 = crate::arm::beam_asm::tmp_mem_ref(0);
-        crate::emit_enter_runtime(&mut self.code, 6, update)?;
+        crate::emit_enter_runtime(&mut self.code, 6, update);
         self.code.emit(|e| {
             e.mov_reg(Gpr::x(0), source)?;
             e.add_imm(Gpr::x(1), SCHEDULER_REGS, tmp_mem1 as u16, false)
-        })?;
-        self.fragment_call(crate::raw::big_to_double as BigToFloat as usize)?;
-        crate::emit_leave_runtime(&mut self.code, 6, update)?;
+        });
+        self.fragment_call(crate::raw::big_to_double as BigToFloat as usize);
+        crate::emit_leave_runtime(&mut self.code, 6, update);
         let converted = self.code.new_label();
         self.code
-            .emit(|e| e.and_imm(Gpr::x(9), Gpr::x(0), 0xffff_ffff))?;
-        self.code.cbz(Gpr::x(9), converted)?;
-        self.badarith()?;
-        self.code.bind(converted)?;
+            .emit(|e| e.and_imm(Gpr::x(9), Gpr::x(0), 0xffff_ffff));
+        self.code.cbz(Gpr::x(9), converted);
+        self.badarith();
+        self.code.bind(converted);
         self.code
-            .emit(|e| e.ldr_d_uoff(dst, SCHEDULER_REGS, tmp_mem1))?;
-        self.code.bind(done)?;
+            .emit(|e| e.ldr_d_uoff(dst, SCHEDULER_REGS, tmp_mem1));
+        self.code.bind(done);
         self.float_flush(loc, dst)
     }
 
     /// Emits one native float arithmetic instruction, rejecting non-finite results.
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:55-69 (emit_float_instr), OTP-29.1.1.
-    fn emit_float_instr(
-        &mut self,
-        op: FloatOp,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), ModuleError> {
-        let left = self.float_source(freg(lhs.val as u32)?, VecReg(1))?;
-        let right = self.float_source(freg(rhs.val as u32)?, VecReg(2))?;
-        let loc = freg(dst.val as u32)?;
+    fn emit_float_instr(&mut self, op: FloatOp, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
+        let left = self.float_source(freg(lhs.val as u32), VecReg(1));
+        let right = self.float_source(freg(rhs.val as u32), VecReg(2));
+        let loc = freg(dst.val as u32);
         let dst = Self::float_target(loc, VecReg(0));
         self.code.emit(|e| match op {
             FloatOp::Add => e.fadd(VecReg(0), left, right),
             FloatOp::Sub => e.fsub(VecReg(0), left, right),
             FloatOp::Mul => e.fmul(VecReg(0), left, right),
             FloatOp::Div => e.fdiv(VecReg(0), left, right),
-        })?;
-        self.emit_finite_check()?;
+        });
+        self.emit_finite_check();
         if dst != VecReg(0) {
-            self.code.emit(|e| e.fmov_d(dst, VecReg(0)))?;
+            self.code.emit(|e| e.fmov_d(dst, VecReg(0)));
         }
         self.float_flush(loc, VecReg(0))
     }
 
     /// Emits floating point addition (`i_fadd`).
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:198-202 (emit_i_fadd), OTP-29.1.1.
-    pub fn emit_i_fadd(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), ModuleError> {
+    pub fn emit_i_fadd(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
         self.emit_float_instr(FloatOp::Add, lhs, rhs, dst)
     }
 
     /// Emits floating point subtraction (`i_fsub`).
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:204-208 (emit_i_fsub), OTP-29.1.1.
-    pub fn emit_i_fsub(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), ModuleError> {
+    pub fn emit_i_fsub(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
         self.emit_float_instr(FloatOp::Sub, lhs, rhs, dst)
     }
 
     /// Emits floating point multiplication (`i_fmul`).
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:210-214 (emit_i_fmul), OTP-29.1.1.
-    pub fn emit_i_fmul(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), ModuleError> {
+    pub fn emit_i_fmul(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
         self.emit_float_instr(FloatOp::Mul, lhs, rhs, dst)
     }
 
     /// Emits floating point division (`i_fdiv`).
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:216-220 (emit_i_fdiv), OTP-29.1.1.
-    pub fn emit_i_fdiv(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), ModuleError> {
+    pub fn emit_i_fdiv(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
         self.emit_float_instr(FloatOp::Div, lhs, rhs, dst)
     }
 
     /// Negates a finite floating point register without an arithmetic error check.
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:222-232 (emit_i_fnegate), OTP-29.1.1.
-    pub fn emit_i_fnegate(&mut self, src: ArgVal, dst: ArgVal) -> Result<(), ModuleError> {
-        let src = self.float_source(freg(src.val as u32)?, VecReg(1))?;
-        let loc = freg(dst.val as u32)?;
-        self.code.emit(|e| e.fneg(VecReg(0), src))?;
+    pub fn emit_i_fnegate(&mut self, src: ArgVal, dst: ArgVal) {
+        let src = self.float_source(freg(src.val as u32), VecReg(1));
+        let loc = freg(dst.val as u32);
+        self.code.emit(|e| e.fneg(VecReg(0), src));
         if let FloatLoc::Reg(dst) = loc {
-            self.code.emit(|e| e.fmov_d(dst, VecReg(0)))?;
+            self.code.emit(|e| e.fmov_d(dst, VecReg(0)));
         }
         self.float_flush(loc, VecReg(0))
     }

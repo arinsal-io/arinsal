@@ -176,7 +176,9 @@ pub(super) fn sys_init_signal_stack() {
     }
 }
 
-/// `sys_signal(sig, prev_handler)`: reinstall a disposition `sys_signal` returned.
+/// `sys_signal(sig, prev_handler)`: reinstall a disposition `sys_signal` returned; only the
+/// `ERTS_SYS_TRY_CATCH` read, which is not built for Apple targets, puts a disposition back.
+#[cfg(not(target_vendor = "apple"))]
 fn sys_signal_restore(signum: i32, oact: &libc::sigaction) {
     // SAFETY: `oact` is a disposition sigaction itself returned for `signum`.
     unsafe { libc::sigaction(signum, oact, std::ptr::null_mut()) };

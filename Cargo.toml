@@ -122,3 +122,11 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.arinsal_beamjit]
 opt-level = 2
+
+# The persistent_term table copy/rehash and the term hash it calls (make_internal_hash) are plain
+# loops over 10^4-10^5 buckets; unoptimized, a debug VM under qemu-user (arm gate) runs them 10x
+# slower than erts and tests with 20k keys / 4 MiB lists time out.
+[profile.dev.package.arinsal_pterm]
+opt-level = 2
+[profile.dev.package.arinsal_term]
+opt-level = 2

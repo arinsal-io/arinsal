@@ -56,6 +56,47 @@ pub(super) fn erts_rwmtx(lock: Pin<&super::ErtsRwMtx>) -> Pin<&EthrRwMutex> {
     unsafe { lock.map_unchecked(|lock| &lock.0) }
 }
 
+/// `static erts_rwmtx_t x;`: the storage of a file's rwmutex, set up in place by the file's init
+/// function (`erts_rwmtx_init_opt(&x, ..)`) during `erl_init` and used directly afterwards.
+// Port of erts/emulator/beam/erl_threads.h (erts_rwmtx_t, erts_rwmtx_init_opt), OTP-29.1.1.
+pub struct ErtsRwMtxStatic(UnsafeCell<std::mem::MaybeUninit<super::ErtsRwMtx>>);
+
+// SAFETY: `init` writes the storage once on the main thread during `erl_init` before any other
+// emulator thread exists; afterwards the lock is only used through `&ErtsRwMtx`, which is `Sync`.
+unsafe impl Sync for ErtsRwMtxStatic {}
+
+impl ErtsRwMtxStatic {
+    /// Uninitialized storage, as a C static.
+    pub const fn new() -> Self {
+        Self(UnsafeCell::new(std::mem::MaybeUninit::uninit()))
+    }
+
+    /// `erts_rwmtx_init_opt(&x, options)`.
+    pub fn init(&self, options: super::EthrRwMutexOptions) {
+        // SAFETY: the single init call precedes every user (see the `Sync` impl).
+        unsafe {
+            self.0
+                .get()
+                .write(std::mem::MaybeUninit::new(super::ErtsRwMtx::with_options(
+                    options,
+                )));
+        }
+    }
+
+    /// The initialized lock, at the same address for the emulator lifetime.
+    #[inline(always)]
+    pub fn get(&'static self) -> Pin<&'static super::ErtsRwMtx> {
+        // SAFETY: `init` ran during `erl_init` before any user of the lock.
+        Pin::static_ref(unsafe { (*self.0.get()).assume_init_ref() })
+    }
+}
+
+impl Default for ErtsRwMtxStatic {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Acquire a raw rwmutex read lock, as `erts_rwmtx_rlock` does.
 ///
 /// # Safety

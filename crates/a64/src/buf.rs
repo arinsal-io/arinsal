@@ -120,6 +120,14 @@ impl std::ops::Index<&Label> for LabelTable {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Label(u32);
 
+/// `Label()`: the invalid label (`Globals::kInvalidId`); using it goes to the error handler.
+// Port of erts/emulator/asmjit/core/operand.h (Label::Label), OTP-29.1.1.
+impl Default for Label {
+    fn default() -> Self {
+        Self(u32::MAX)
+    }
+}
+
 /// Maximum displacement class used when resolving a BEAM label to a nearby veneer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BranchReach {
@@ -339,6 +347,12 @@ pub struct CodeBuffer {
     binds: u64,
     /// The fixups a flush turns into veneers, kept between flushes.
     due_fixups: Vec<usize>,
+    /// The attached logger's text (asmjit `StringLogger` on the CodeHolder), when the listing
+    /// of the module is requested.
+    logger: Option<String>,
+    /// The names of named labels, filled only by [`Self::new_named_label`] (asmjit's label
+    /// entry name).
+    label_names: Vec<Option<String>>,
 }
 
 impl CodeBuffer {
@@ -364,6 +378,19 @@ impl CodeBuffer {
         self.waiting.push(NO_FIXUP);
         label
     }
+    /// Allocates a new unbound label named `name`; the listing shows the name where it is bound.
+    // Port of erts/emulator/asmjit/core/codeholder.cpp (CodeHolder::new_named_label_id),
+    // OTP-29.1.1.
+    pub fn new_named_label(&mut self, name: impl Into<String>) -> Label {
+        let label = self.new_label();
+        let index = label.0 as usize;
+        if self.label_names.len() <= index {
+            self.label_names.resize(index + 1, None);
+        }
+        self.label_names[index] = Some(name.into());
+        label
+    }
+
     /// Returns a label's bound byte offset, if bound.
     pub fn label_offset(&self, label: Label) -> Option<usize> {
         self.labels.get(&label).copied()
@@ -415,7 +442,7 @@ impl CodeBuffer {
 
     /// Binds a label at the current offset and resolves waiting fixups.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:565-610, OTP-29.1.1
-    pub fn bind(&mut self, label: Label) -> Result<(), BufferError> {
+    fn try_bind(&mut self, label: Label) -> Result<(), BufferError> {
         if label.0 >= self.next_label {
             return Err(BufferError::InvalidLabel(label));
         }
@@ -434,7 +461,7 @@ impl CodeBuffer {
             index += 1;
             if self.label_offset(veneer.anchor).is_none() {
                 assert!(self.offset() <= veneer.latest_offset);
-                self.bind(veneer.anchor)?;
+                self.try_bind(veneer.anchor)?;
             }
         }
         let offset = self.offset();
@@ -504,7 +531,7 @@ impl CodeBuffer {
                 let veneer = self.offset();
                 self.patch(site, kind, veneer)?;
                 self.emit_veneer(label)?;
-                self.bind(after)?;
+                self.try_bind(after)?;
             } else {
                 self.patch(site, kind, target)?;
             }
@@ -533,48 +560,48 @@ impl CodeBuffer {
 
     /// Emits `b label`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:664-723, OTP-29.1.1
-    pub fn b(&mut self, label: Label) -> Result<(), BufferError> {
+    fn try_b(&mut self, label: Label) -> Result<(), BufferError> {
         self.emit_branch(label, BranchKind::B)
     }
     /// Emits `bl label`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:664-723, OTP-29.1.1
-    pub fn bl(&mut self, label: Label) -> Result<(), BufferError> {
+    fn try_bl(&mut self, label: Label) -> Result<(), BufferError> {
         self.emit_branch(label, BranchKind::Bl)
     }
     /// Emits `b.cond label`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:664-723, OTP-29.1.1
-    pub fn b_cond(&mut self, cond: Cond, label: Label) -> Result<(), BufferError> {
+    fn try_b_cond(&mut self, cond: Cond, label: Label) -> Result<(), BufferError> {
         self.emit_branch(label, BranchKind::Cond(cond))
     }
     /// Emits `cbz reg, label`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:664-723, OTP-29.1.1
-    pub fn cbz(&mut self, reg: Gpr, label: Label) -> Result<(), BufferError> {
+    fn try_cbz(&mut self, reg: Gpr, label: Label) -> Result<(), BufferError> {
         self.emit_branch(label, BranchKind::Cbz(reg))
     }
     /// Emits `cbnz reg, label`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:664-723, OTP-29.1.1
-    pub fn cbnz(&mut self, reg: Gpr, label: Label) -> Result<(), BufferError> {
+    fn try_cbnz(&mut self, reg: Gpr, label: Label) -> Result<(), BufferError> {
         self.emit_branch(label, BranchKind::Cbnz(reg))
     }
     /// Emits `tbz reg, bit, label`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:664-723, OTP-29.1.1
-    pub fn tbz(&mut self, reg: Gpr, bit: u8, label: Label) -> Result<(), BufferError> {
+    fn try_tbz(&mut self, reg: Gpr, bit: u8, label: Label) -> Result<(), BufferError> {
         self.emit_branch(label, BranchKind::Tbz(reg, bit))
     }
     /// Emits `tbnz reg, bit, label`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:664-723, OTP-29.1.1
-    pub fn tbnz(&mut self, reg: Gpr, bit: u8, label: Label) -> Result<(), BufferError> {
+    fn try_tbnz(&mut self, reg: Gpr, bit: u8, label: Label) -> Result<(), BufferError> {
         self.emit_branch(label, BranchKind::Tbnz(reg, bit))
     }
     /// Emits `adr reg, label`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:771-780, OTP-29.1.1
-    pub fn adr(&mut self, reg: Gpr, label: Label) -> Result<(), BufferError> {
+    fn try_adr(&mut self, reg: Gpr, label: Label) -> Result<(), BufferError> {
         self.emit_branch(label, BranchKind::Adr(reg))
     }
 
     /// Emits a literal load, deduplicating an identical register/value pair.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:736-769, OTP-29.1.1
-    pub fn ldr_literal(&mut self, reg: Gpr, value: u64) -> Result<(), BufferError> {
+    fn try_ldr_literal(&mut self, reg: Gpr, value: u64) -> Result<(), BufferError> {
         self.ldr_constant(reg, Constant::Word(value), value)
             .map(|_| ())
     }
@@ -586,7 +613,7 @@ impl CodeBuffer {
     /// and whose payload the caller patches; a load reusing a reachable entry returns `None`.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:735-768 (embed_constant) and
     // 939-981 (emit_constant: the patch is recorded per emitted constant), OTP-29.1.1.
-    pub fn ldr_patched_constant(
+    fn try_ldr_patched_constant(
         &mut self,
         reg: Gpr,
         kind: u8,
@@ -637,9 +664,11 @@ impl CodeBuffer {
 
     /// Emits a literal load whose payload is filled after code allocation.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:736-769 (embed_label), OTP-29.1.1.
-    pub fn ldr_literal_reloc(&mut self, reg: Gpr) -> Result<usize, BufferError> {
+    pub fn ldr_literal_reloc(&mut self, reg: Gpr) -> usize {
         let site = self.offset();
-        self.emitter.ldr_literal(reg, 0)?;
+        if let Err(error) = self.emitter.ldr_literal(reg, 0) {
+            self.handle_error(error.into());
+        }
         let id = self.literal_relocations.len();
         self.literal_relocations.push(None);
         self.literal_relocations_pending.push(Literal {
@@ -649,16 +678,206 @@ impl CodeBuffer {
             value: 0,
             relocation: Some(id),
         });
-        Ok(id)
+        id
     }
 
     /// Emits an instruction through the underlying encoder.
-    pub fn emit<F>(&mut self, encode: F) -> Result<(), BufferError>
+    fn try_emit<F>(&mut self, encode: F) -> Result<(), BufferError>
     where
         F: FnOnce(&mut Emitter) -> Result<(), EncodeError>,
     {
         encode(&mut self.emitter)?;
         Ok(())
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn bind(&mut self, label: Label) {
+        match self.try_bind(label) {
+            Ok(()) if self.logger.is_some() => self.log_bound_label(label),
+            Ok(()) => {}
+            Err(error) => self.handle_error(error),
+        }
+    }
+
+    /// The logger's `name:` line for a bound label (`L<id>:` for an unnamed one).
+    // Port of erts/emulator/asmjit/core/formatter.cpp (Formatter::format_label), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    fn log_bound_label(&mut self, label: Label) {
+        let name = self
+            .label_names
+            .get(label.0 as usize)
+            .and_then(Option::as_deref);
+        let line = match name {
+            Some(name) => format!("{name}:\n"),
+            None => format!("L{}:\n", label.0),
+        };
+        if let Some(listing) = &mut self.logger {
+            listing.push_str(&line);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn b(&mut self, label: Label) {
+        if let Err(error) = self.try_b(label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn bl(&mut self, label: Label) {
+        if let Err(error) = self.try_bl(label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn b_cond(&mut self, cond: Cond, label: Label) {
+        if let Err(error) = self.try_b_cond(cond, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn cbz(&mut self, reg: Gpr, label: Label) {
+        if let Err(error) = self.try_cbz(reg, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn cbnz(&mut self, reg: Gpr, label: Label) {
+        if let Err(error) = self.try_cbnz(reg, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn tbz(&mut self, reg: Gpr, bit: u8, label: Label) {
+        if let Err(error) = self.try_tbz(reg, bit, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn tbnz(&mut self, reg: Gpr, bit: u8, label: Label) {
+        if let Err(error) = self.try_tbnz(reg, bit, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn adr(&mut self, reg: Gpr, label: Label) {
+        if let Err(error) = self.try_adr(reg, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn emit<F>(&mut self, encode: F)
+    where
+        F: FnOnce(&mut Emitter) -> Result<(), EncodeError>,
+    {
+        if let Err(error) = self.try_emit(encode) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn check_pending_stubs(&mut self) {
+        if let Err(error) = self.try_check_pending_stubs() {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn flush_stubs_before_function(&mut self) {
+        if let Err(error) = self.try_flush_stubs_before_function() {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn flush_pending_stubs(&mut self, range: usize) {
+        if let Err(error) = self.try_flush_pending_stubs(range) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn ldr_literal(&mut self, reg: Gpr, value: u64) {
+        if let Err(error) = self.try_ldr_literal(reg, value) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn ldr_patched_constant(&mut self, reg: Gpr, kind: u8, index: u64) -> Option<usize> {
+        self.try_ldr_patched_constant(reg, kind, index)
+            .unwrap_or_else(|error| {
+                self.handle_error(error);
+                None
+            })
+    }
+
+    /// The error handler erts installs on its code holder (`code.set_error_handler(this)`):
+    /// asmjit's `report_error` hands every assembler or label error to it, and emission goes
+    /// on. Only a debug build stops on it (`ASSERT`).
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:151-160 (BeamAssemblerCommon::
+    // handleError) and erts/emulator/asmjit/core/emitter.cpp:124-136 (BaseEmitter::
+    // _report_error), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    fn handle_error(&mut self, error: BufferError) {
+        self.comment(&error.to_string());
+        debug_assert!(false, "Failed to encode instruction: {error}");
+    }
+
+    /// Attaches an empty logger: `comment` lines are collected from here on.
+    pub fn enable_logger(&mut self) {
+        self.logger = Some(String::new());
+    }
+
+    /// `logger.file()`: whether a logger is attached.
+    #[inline]
+    pub fn has_logger(&self) -> bool {
+        self.logger.is_some()
+    }
+
+    /// `comment(text)`: a `# text` line in the listing when a logger is attached.
+    // Port of erts/emulator/beam/jit/beam_jit_common.hpp:94-99 (BeamAssemblerCommon::comment),
+    // OTP-29.1.1.
+    pub fn comment(&mut self, text: &str) {
+        if let Some(listing) = &mut self.logger {
+            listing.push_str("# ");
+            listing.push_str(text);
+            listing.push('\n');
+        }
+    }
+
+    /// The text logged so far, taken; the logger stays attached. `None` without a logger.
+    pub fn take_logger_text(&mut self) -> Option<String> {
+        self.logger.as_mut().map(std::mem::take)
+    }
+
+    /// The text logged so far. `None` without a logger.
+    pub fn logger_text(&self) -> Option<&str> {
+        self.logger.as_deref()
     }
 
     /// Emits a raw word.
@@ -690,14 +909,14 @@ impl CodeBuffer {
 
     /// Emits all stubs approaching their architecture reach limits.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:796-814, OTP-29.1.1
-    pub fn check_pending_stubs(&mut self) -> Result<(), BufferError> {
+    fn try_check_pending_stubs(&mut self) -> Result<(), BufferError> {
         let offset = self.offset();
         let elapsed = offset - self.last_check;
         if elapsed > STUB_CHECK_INTERVAL
             || (self.is_unreachable() && elapsed > STUB_CHECK_INTERVAL_UNREACHABLE)
         {
             self.last_check = offset;
-            self.flush_pending_stubs(STUB_CHECK_INTERVAL * 2)?;
+            self.try_flush_pending_stubs(STUB_CHECK_INTERVAL * 2)?;
         }
         if self.is_unreachable() {
             self.flush_label_relocations_unreachable()?;
@@ -709,8 +928,8 @@ impl CodeBuffer {
     /// interval here, so that no stub lands inside the function prologue that follows.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:788-794 (emit_i_flush_stubs),
     // OTP-29.1.1.
-    pub fn flush_stubs_before_function(&mut self) -> Result<(), BufferError> {
-        self.flush_pending_stubs(STUB_CHECK_INTERVAL * 2)?;
+    fn try_flush_stubs_before_function(&mut self) -> Result<(), BufferError> {
+        self.try_flush_pending_stubs(STUB_CHECK_INTERVAL * 2)?;
         self.last_check = self.offset();
         Ok(())
     }
@@ -734,7 +953,7 @@ impl CodeBuffer {
 
     /// Flushes veneers and constants whose remaining reach is within `range` bytes.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:816-900, OTP-29.1.1
-    pub fn flush_pending_stubs(&mut self, range: usize) -> Result<(), BufferError> {
+    fn try_flush_pending_stubs(&mut self, range: usize) -> Result<(), BufferError> {
         let now = self.offset();
         // Nothing is due while even the earliest deadline is out of reach (erts keeps the stubs
         // ordered by deadline and looks at the first one).
@@ -795,7 +1014,7 @@ impl CodeBuffer {
         {
             let veneer = self.pending_veneers.pop().expect("peeked veneer").0;
             if self.label_offset(veneer.anchor).is_none() {
-                self.bind(veneer.anchor)?;
+                self.try_bind(veneer.anchor)?;
                 self.emit_veneer(veneer.target)?;
             }
         }
@@ -828,7 +1047,7 @@ impl CodeBuffer {
             }
             self.literal_sites.insert(literal.key, offset);
         }
-        self.bind(after)?;
+        self.try_bind(after)?;
         Ok(())
     }
 
@@ -848,7 +1067,7 @@ impl CodeBuffer {
         if !self.offset().is_multiple_of(8) {
             self.emitter.nop();
         }
-        self.bind(pointer)?;
+        self.try_bind(pointer)?;
         let site = self.offset();
         self.labels.relocations.push((site, target));
         self.emitter.embed_uint64(0);
@@ -926,7 +1145,7 @@ impl CodeBuffer {
     pub fn finish_with_labels_and_relocations(
         mut self,
     ) -> Result<(Vec<u32>, LabelTable, Vec<usize>), BufferError> {
-        self.flush_pending_stubs(usize::MAX / 2)?;
+        self.try_flush_pending_stubs(usize::MAX / 2)?;
         if let Some(fixup) = self.fixups.iter().find(|fixup| !fixup.resolved) {
             return Err(BufferError::UnboundLabel(fixup.label));
         }
@@ -972,6 +1191,8 @@ impl Default for CodeBuffer {
             last_check: 0,
             binds: 0,
             due_fixups: Vec::new(),
+            logger: None,
+            label_names: Vec::new(),
         }
     }
 }
@@ -1002,14 +1223,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_listing_names_a_bound_named_label() {
+        let mut buffer = CodeBuffer::new();
+        buffer.enable_logger();
+        let named = buffer.new_named_label("foo/2");
+        let unnamed = buffer.new_label();
+        buffer.bind(named);
+        buffer.bind(unnamed);
+        similar_asserts::assert_eq!(
+            buffer.logger_text(),
+            Some(format!("foo/2:\nL{}:\n", unnamed.0).as_str())
+        );
+    }
+
+    #[test]
     fn unreachable_relocated_literal_flush_keeps_pending_constant_indices_valid() {
         let mut buffer = CodeBuffer::new();
-        buffer.ldr_literal(Gpr::x(0), 0x1111).unwrap();
-        buffer.ldr_literal_reloc(Gpr::x(1)).unwrap();
-        buffer.ldr_literal(Gpr::x(2), 0x2222).unwrap();
+        buffer.ldr_literal(Gpr::x(0), 0x1111);
+        buffer.ldr_literal_reloc(Gpr::x(1));
+        buffer.ldr_literal(Gpr::x(2), 0x2222);
 
         buffer.flush_label_relocations_unreachable().unwrap();
-        buffer.ldr_literal(Gpr::x(3), 0x2222).unwrap();
+        buffer.ldr_literal(Gpr::x(3), 0x2222);
 
         similar_asserts::assert_eq!(
             buffer.pending_literals.get(&Constant::Word(0x2222)),
@@ -1026,9 +1261,9 @@ mod tests {
         // and a stub check before its deadline emits nothing (no stub section between two
         // instructions, such as `i_debug_line` and its line-breakpoint trampoline).
         let mut buffer = CodeBuffer::new();
-        let first = buffer.ldr_patched_constant(Gpr::x(0), 3, 7).unwrap();
-        let same = buffer.ldr_patched_constant(Gpr::x(1), 3, 7).unwrap();
-        let other_kind = buffer.ldr_patched_constant(Gpr::x(2), 1, 7).unwrap();
+        let first = buffer.ldr_patched_constant(Gpr::x(0), 3, 7);
+        let same = buffer.ldr_patched_constant(Gpr::x(1), 3, 7);
+        let other_kind = buffer.ldr_patched_constant(Gpr::x(2), 1, 7);
         assert!(first.is_some());
         assert_eq!(same, None);
         assert!(other_kind.is_some() && other_kind != first);
@@ -1036,7 +1271,7 @@ mod tests {
             buffer.emitter.nop();
         }
         let before = buffer.offset();
-        buffer.check_pending_stubs().unwrap();
+        buffer.check_pending_stubs();
         assert_eq!(buffer.offset(), before);
 
         let (words, _, relocations) = buffer.finish_with_labels_and_relocations().unwrap();
@@ -1052,12 +1287,12 @@ mod tests {
     fn emitted_relocated_load_ends_the_unreachable_region() {
         let mut buffer = CodeBuffer::new();
         let target = buffer.new_label();
-        buffer.b(target).unwrap();
+        buffer.b(target);
         buffer.mark_unreachable();
-        buffer.bind(target).unwrap();
+        buffer.bind(target);
 
-        let relocation = buffer.ldr_literal_reloc(Gpr::x(26)).unwrap();
-        buffer.flush_pending_stubs(0).unwrap();
+        let relocation = buffer.ldr_literal_reloc(Gpr::x(26));
+        buffer.flush_pending_stubs(0);
         let (words, _, literal_relocations) = buffer.finish_with_labels_and_relocations().unwrap();
 
         similar_asserts::assert_eq!(literal_relocations[relocation], 16);
@@ -1069,7 +1304,7 @@ mod tests {
         let mut buffer = CodeBuffer::new();
         let target = buffer.new_label();
         buffer.emit_veneer(target).unwrap();
-        buffer.bind(target).unwrap();
+        buffer.bind(target);
         let (words, labels) = buffer.finish_with_labels().unwrap();
 
         assert_eq!(words, [0x5800_0051, 0xd61f_0220, 0, 0]);

@@ -27,66 +27,64 @@ use arinsal_term::{Term, TermBuilder, atoms};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static CHARACTERS_TO_UTF8_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static CHARACTERS_TO_LIST_TRAP_1_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static CHARACTERS_TO_LIST_TRAP_2_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static CHARACTERS_TO_LIST_TRAP_3_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static CHARACTERS_TO_LIST_TRAP_4_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static CHARACTERS_TO_BINARY_INT_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static CHARACTERS_TO_LIST_INT_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static CHARACTERS_TO_UTF8_TRAP_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static CHARACTERS_TO_LIST_TRAP_1_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static CHARACTERS_TO_LIST_TRAP_2_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static CHARACTERS_TO_LIST_TRAP_3_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static CHARACTERS_TO_LIST_TRAP_4_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static CHARACTERS_TO_BINARY_INT_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
+static CHARACTERS_TO_LIST_INT_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// Initialize Unicode's private continuation exports and internal Erlang exports.
 // Port of erts/emulator/beam/erl_unicode.c:79-102 (erts_init_unicode), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &CHARACTERS_TO_UTF8_TRAP_EXPORT,
         "erlang",
         "characters_to_utf8_trap",
         4,
         crate::bif_table::bif!(characters_to_utf8_trap),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &CHARACTERS_TO_LIST_TRAP_1_EXPORT,
         "erlang",
         "characters_to_list_trap_1",
         3,
         crate::bif_table::bif!(characters_to_list_trap_1),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &CHARACTERS_TO_LIST_TRAP_2_EXPORT,
         "erlang",
         "characters_to_list_trap_2",
         3,
         crate::bif_table::bif!(characters_to_list_trap_2),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &CHARACTERS_TO_LIST_TRAP_3_EXPORT,
         "erlang",
         "characters_to_list_trap_3",
         3,
         crate::bif_table::bif!(characters_to_list_trap_3),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &CHARACTERS_TO_LIST_TRAP_4_EXPORT,
         "erlang",
         "characters_to_list_trap_4",
         1,
         crate::bif_table::bif!(characters_to_list_trap_4),
     );
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &CHARACTERS_TO_BINARY_INT_EXPORT,
         "unicode",
         "characters_to_binary_int",
         2,
     );
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &CHARACTERS_TO_LIST_INT_EXPORT,
         "unicode",
         "characters_to_list_int",
@@ -95,47 +93,31 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn characters_to_utf8_trap_export() -> &'static arinsal_term::ExportEntry {
-    CHARACTERS_TO_UTF8_TRAP_EXPORT
-        .get()
-        .expect("characters_to_utf8_trap initialized")
+    CHARACTERS_TO_UTF8_TRAP_EXPORT.get()
 }
 
 fn characters_to_list_trap_1_export() -> &'static arinsal_term::ExportEntry {
-    CHARACTERS_TO_LIST_TRAP_1_EXPORT
-        .get()
-        .expect("characters_to_list_trap_1 initialized")
+    CHARACTERS_TO_LIST_TRAP_1_EXPORT.get()
 }
 
 fn characters_to_list_trap_2_export() -> &'static arinsal_term::ExportEntry {
-    CHARACTERS_TO_LIST_TRAP_2_EXPORT
-        .get()
-        .expect("characters_to_list_trap_2 initialized")
+    CHARACTERS_TO_LIST_TRAP_2_EXPORT.get()
 }
 
 fn characters_to_list_trap_3_export() -> &'static arinsal_term::ExportEntry {
-    CHARACTERS_TO_LIST_TRAP_3_EXPORT
-        .get()
-        .expect("characters_to_list_trap_3 initialized")
+    CHARACTERS_TO_LIST_TRAP_3_EXPORT.get()
 }
 
 fn characters_to_list_trap_4_export() -> &'static arinsal_term::ExportEntry {
-    CHARACTERS_TO_LIST_TRAP_4_EXPORT
-        .get()
-        .expect("characters_to_list_trap_4 initialized")
+    CHARACTERS_TO_LIST_TRAP_4_EXPORT.get()
 }
 
 fn characters_to_binary_int_export() -> &'static arinsal_term::ExportEntry {
-    CHARACTERS_TO_BINARY_INT_EXPORT
-        .get()
-        .copied()
-        .expect("characters_to_binary_int export initialized")
+    CHARACTERS_TO_BINARY_INT_EXPORT.get()
 }
 
 fn characters_to_list_int_export() -> &'static arinsal_term::ExportEntry {
-    CHARACTERS_TO_LIST_INT_EXPORT
-        .get()
-        .copied()
-        .expect("characters_to_list_int export initialized")
+    CHARACTERS_TO_LIST_INT_EXPORT.get()
 }
 
 /// `LOOP_FACTOR` and `LOOP_FACTOR_SIMPLE`.

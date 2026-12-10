@@ -9,7 +9,7 @@
 //! but never bound and never referenced is harmless; a referenced one makes the build fail.
 
 use arinsal_a64::{
-    buf::{BufferError, CodeBuffer, Label},
+    buf::{CodeBuffer, Label},
     enc::{Cond, Emitter, EncodeError, Gpr, Shift, Shifted},
     exec::{CodeMemory, ExecError},
 };
@@ -61,11 +61,6 @@ pub(crate) fn test_yield_return_offset() -> usize {
 
 /// Entry-relative offset of the `i_test_yield` of a function: right after its trampoline.
 pub(crate) const FUNC_PROLOGUE_SIZE: usize = 12;
-
-/// The error of a fragment that cannot be emitted.
-pub(crate) fn fail(_: BufferError) -> ExecError {
-    ExecError::InvalidSize("global fragment")
-}
 
 macro_rules! global_labels {
     ($($name:ident = $erts:literal,)*) => {
@@ -260,7 +255,8 @@ impl BeamGlobalAssembler {
     /// Binds `labels[label]` at the current offset.
     pub(super) fn bind(&mut self, label: GlobalLabels) -> Result<(), ExecError> {
         let label = self.label(label);
-        self.code.bind(label).map_err(fail)
+        self.code.bind(label);
+        Ok(())
     }
 
     /// Places the emitted code in executable memory and publishes `ptrs`.
@@ -269,7 +265,8 @@ impl BeamGlobalAssembler {
     fn codegen(&mut self) -> Result<(), ExecError> {
         let (mut words, table) = std::mem::take(&mut self.code)
             .finish_with_labels()
-            .map_err(fail)?;
+            // ERTS_ASSERT (beam_jit_common.cpp:92-93, BeamAssemblerCommon::codegen).
+            .unwrap_or_else(|error| panic!("Could not flatten code: {error}"));
         // Port of erts/emulator/beam/jit/beam_jit_common.cpp:130-133 (codegen), OTP-29.1.1.
         let size = words.len() * 4;
         let mut memory = CodeMemory::new(size.max(4))?;
@@ -466,7 +463,7 @@ impl BeamGlobalAssembler {
         let offsets = self.offsets;
         let code = &mut self.code;
 
-        code.bind(process_main).map_err(fail)?;
+        code.bind(process_main);
         code.emit(|e| {
             e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
             e.add_imm(tmp1_x, Gpr::sp(), 0, false)?;
@@ -482,28 +479,25 @@ impl BeamGlobalAssembler {
             e.mov_const(C_P, 0)?;
             e.mov_const(FCALLS, 0)?;
             e.mov_const(ARG3, 0)
-        })
-        .map_err(fail)?;
-        code.b(schedule_next).map_err(fail)?;
+        });
+        code.b(schedule_next);
 
-        code.bind(do_schedule_local).map_err(fail)?;
+        code.bind(do_schedule_local);
         code.emit(|e| {
             e.ldr_uoff(tmp1_x, C_P, offsets.def_arg_reg5)?;
             e.sub_reg(Gpr::w(2), TMP1, FCALLS, Shift::Lsl, 0)
-        })
-        .map_err(fail)?;
-        code.b(schedule_next).map_err(fail)?;
+        });
+        code.b(schedule_next);
 
-        code.bind(context_switch_local).map_err(fail)?;
+        code.bind(context_switch_local);
         code.emit(|e| {
             e.ldur(TMP1, ARG3, -8)?;
             e.strb_uoff(TMP1, C_P, PROCESS_ARITY)?;
             e.sub_imm(ARG1, ARG3, CODE_MFA_BYTES, false)?;
             e.str_uoff(ARG1, C_P, PROCESS_CURRENT)
-        })
-        .map_err(fail)?;
+        });
 
-        code.bind(context_switch_simplified_local).map_err(fail)?;
+        code.bind(context_switch_simplified_local);
         code.emit(|e| {
             e.str_uoff(ARG3, C_P, PROCESS_I)?;
             e.ldr_uoff(TMP1, C_P, offsets.state)?;
@@ -511,19 +505,17 @@ impl BeamGlobalAssembler {
                 TMP1,
                 u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
             )
-        })
-        .map_err(fail)?;
-        code.b_cond(Cond::Eq, not_exiting).map_err(fail)?;
-        code.adr(tmp1_x, process_exit).map_err(fail)?;
+        });
+        code.b_cond(Cond::Eq, not_exiting);
+        code.adr(tmp1_x, process_exit);
         code.emit(|e| {
             e.str_uoff(tmp1_x, C_P, PROCESS_I)?;
             e.strb_uoff(Gpr::wzr(), C_P, PROCESS_ARITY)?;
             e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)
-        })
-        .map_err(fail)?;
-        code.b(do_schedule_local).map_err(fail)?;
+        });
+        code.b(do_schedule_local);
 
-        code.bind(not_exiting).map_err(fail)?;
+        code.bind(not_exiting);
         code.emit(|e| {
             e.ldr_uoff(TMP1, C_P, offsets.def_arg_reg5)?;
             e.sub_reg(FCALLS, TMP1, FCALLS, Shift::Lsl, 0)?;
@@ -531,13 +523,11 @@ impl BeamGlobalAssembler {
             crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
             runtime_call(e, addr(rt::copy_out_registers as *const ()))?;
             e.mov_reg(Gpr::w(2), FCALLS)
-        })
-        .map_err(fail)?;
+        });
 
-        code.bind(schedule_next).map_err(fail)?;
-        code.emit(|e| e.ldr_uoff(tmp1_x, SCHEDULER_REGS, start_time))
-            .map_err(fail)?;
-        code.cbz(tmp1_x, skip_long_schedule).map_err(fail)?;
+        code.bind(schedule_next);
+        code.emit(|e| e.ldr_uoff(tmp1_x, SCHEDULER_REGS, start_time));
+        code.cbz(tmp1_x, skip_long_schedule);
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
             e.ldr_uoff(ARG2, SCHEDULER_REGS, start_time)?;
@@ -545,9 +535,8 @@ impl BeamGlobalAssembler {
             e.ldr_uoff(ARG3, SCHEDULER_REGS, start_time_i)?;
             runtime_call(e, addr(rt::check_monitor_long_schedule as *const ()))?;
             e.ldr_uoff(ARG3, SCHEDULER_REGS, start_time)
-        })
-        .map_err(fail)?;
-        code.bind(skip_long_schedule).map_err(fail)?;
+        });
+        code.bind(skip_long_schedule);
         code.emit(|e| {
             e.mov_const(ARG1, 0)?;
             e.mov_reg(ARG2, C_P)?;
@@ -559,17 +548,15 @@ impl BeamGlobalAssembler {
             )?;
             e.ldr_uoff(tmp1_x, ARG1, 0)?;
             e.str_uoff(Gpr::xzr(), SCHEDULER_REGS, start_time)
-        })
-        .map_err(fail)?;
-        code.cbz(tmp1_x, no_long_schedule).map_err(fail)?;
+        });
+        code.cbz(tmp1_x, no_long_schedule);
         code.emit(|e| {
             runtime_call(e, addr(rt::erts_timestamp_millis as *const ()))?;
             e.str_uoff(ARG1, SCHEDULER_REGS, start_time)?;
             e.ldr_uoff(tmp1_x, C_P, PROCESS_I)?;
             e.str_uoff(tmp1_x, SCHEDULER_REGS, start_time_i)
-        })
-        .map_err(fail)?;
-        code.bind(no_long_schedule).map_err(fail)?;
+        });
+        code.bind(no_long_schedule);
 
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
@@ -589,25 +576,21 @@ impl BeamGlobalAssembler {
             e.cmp_reg(ARG1, Gpr::xzr(), Shift::Lsl, 0)?;
             e.csel(Gpr::x(24), tmp1_x, TMP2, Cond::Eq)?;
             Ok(())
-        })
-        .map_err(fail)?;
+        });
         emit_leave_runtime(
             code,
             6,
             Update::STACK.union(Update::HEAP).union(Update::X_REGS),
-        )
-        .map_err(fail)?;
+        );
         code.emit(|e| {
             e.ldr_uoff(ARG1, C_P, PROCESS_I)?;
             e.ldr_uoff(TMP1, ARG1, 0)?;
             e.cmp_imm(TMP1, arinsal_term::OP_CALL_NIF_WWW as u16, false)
-        })
-        .map_err(fail)?;
-        code.b_cond(Cond::Eq, dispatch_nif).map_err(fail)?;
-        code.emit(|e| e.cmp_imm(TMP1, arinsal_term::OP_CALL_BIF_W as u16, false))
-            .map_err(fail)?;
-        code.b_cond(Cond::Eq, dispatch_bif).map_err(fail)?;
-        code.emit(|e| e.br(ARG1)).map_err(fail)?;
+        });
+        code.b_cond(Cond::Eq, dispatch_nif);
+        code.emit(|e| e.cmp_imm(TMP1, arinsal_term::OP_CALL_BIF_W as u16, false));
+        code.b_cond(Cond::Eq, dispatch_bif);
+        code.emit(|e| e.br(ARG1));
 
         // Processes jump to the exported entries below on the Erlang stack; they are separate
         // from the `_local` labels so the loop never has to know which stack it is on.
@@ -616,14 +599,13 @@ impl BeamGlobalAssembler {
             (context_switch_simplified, context_switch_simplified_local),
             (do_schedule, do_schedule_local),
         ] {
-            code.bind(entry).map_err(fail)?;
+            code.bind(entry);
             emit_enter_runtime(
                 code,
                 6,
                 Update::STACK.union(Update::HEAP).union(Update::X_REGS),
-            )
-            .map_err(fail)?;
-            code.b(local).map_err(fail)?;
+            );
+            code.b(local);
         }
         Ok(())
     }
@@ -635,24 +617,21 @@ impl BeamGlobalAssembler {
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         self.bind(GlobalLabels::ProcessExit)?;
         let update = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
-        emit_enter_runtime(&mut self.code, 6, update).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.mov_reg(ARG1, C_P)?;
-                e.mov_const(ARG2, 0)?;
-                e.mov_const(Gpr::x(3), 0)?;
-                crate::arm::beam_asm::load_x_reg_array(e, ARG3)?;
-                runtime_call(e, addr(rt::handle_error as *const ()))
-            })
-            .map_err(fail)?;
-        emit_leave_runtime(&mut self.code, 6, update).map_err(fail)?;
-        self.code.cbz(ARG1, do_schedule).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.udf(0xdead);
-                Ok(())
-            })
-            .map_err(fail)
+        emit_enter_runtime(&mut self.code, 6, update);
+        self.code.emit(|e| {
+            e.mov_reg(ARG1, C_P)?;
+            e.mov_const(ARG2, 0)?;
+            e.mov_const(Gpr::x(3), 0)?;
+            crate::arm::beam_asm::load_x_reg_array(e, ARG3)?;
+            runtime_call(e, addr(rt::handle_error as *const ()))
+        });
+        emit_leave_runtime(&mut self.code, 6, update);
+        self.code.cbz(ARG1, do_schedule);
+        self.code.emit(|e| {
+            e.udf(0xdead);
+            Ok(())
+        });
+        Ok(())
     }
 
     /// Emits `garbage_collect`: ARG3 = HTOP + S_RESERVED + bytes needed, ARG4 = live X
@@ -674,10 +653,9 @@ impl BeamGlobalAssembler {
             e.sub_imm(ARG2, ARG2, arinsal_term::S_RESERVED as u16, false)?;
             // Where the process was if it crashes in the collection.
             e.str_uoff(Gpr::x(30), C_P, PROCESS_I)
-        })
-        .map_err(fail)?;
+        });
         let update = Update::HEAP_ALLOC.union(Update::X_REGS);
-        emit_enter_runtime(code, 6, update).map_err(fail)?;
+        emit_enter_runtime(code, 6, update);
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
             crate::arm::beam_asm::load_x_reg_array(e, ARG3)?;
@@ -685,9 +663,8 @@ impl BeamGlobalAssembler {
             e.mov_reg(ARG5, FCALLS)?;
             runtime_call(e, addr(rt::erts_garbage_collect_nobump as *const ()))?;
             e.sub_reg(FCALLS, FCALLS, Gpr::w(0), Shift::Lsl, 0)
-        })
-        .map_err(fail)?;
-        emit_leave_runtime(code, 6, update).map_err(fail)?;
+        });
+        emit_leave_runtime(code, 6, update);
         code.emit(|e| {
             // emit_leave_runtime_frame.
             e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)?;
@@ -696,10 +673,10 @@ impl BeamGlobalAssembler {
                 TMP1,
                 u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
             )
-        })
-        .map_err(fail)?;
-        code.b_cond(Cond::Ne, do_schedule).map_err(fail)?;
-        code.emit(|e| e.ret(Gpr::x(30))).map_err(fail)
+        });
+        code.b_cond(Cond::Ne, do_schedule);
+        code.emit(|e| e.ret(Gpr::x(30)));
+        Ok(())
     }
 
     /// Emits `bs_init_bits_shared`: size, extra words and live X count in x3-x5.
@@ -722,15 +699,13 @@ impl BeamGlobalAssembler {
                 false,
             )?;
             e.str_uoff(Gpr::x(30), C_P, PROCESS_I)
-        })
-        .map_err(fail)?;
+        });
         let update = Update::HEAP_ALLOC
             .union(Update::X_REGS)
             .union(Update::REDUCTIONS);
-        emit_enter_runtime(code, 6, update).map_err(fail)?;
-        code.emit(|e| runtime_call(e, addr(crate::raw::beam_jit_bs_init_bits as *const ())))
-            .map_err(fail)?;
-        emit_leave_runtime(code, 6, update).map_err(fail)?;
+        emit_enter_runtime(code, 6, update);
+        code.emit(|e| runtime_call(e, addr(crate::raw::beam_jit_bs_init_bits as *const ())));
+        emit_leave_runtime(code, 6, update);
         code.emit(|e| {
             e.mov_reg(Gpr::sp(), Gpr::x(29))?;
             e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)?;
@@ -739,10 +714,10 @@ impl BeamGlobalAssembler {
                 TMP1,
                 u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
             )
-        })
-        .map_err(fail)?;
-        code.b_cond(Cond::Ne, do_schedule).map_err(fail)?;
-        code.emit(|e| e.ret(Gpr::x(30))).map_err(fail)
+        });
+        code.b_cond(Cond::Ne, do_schedule);
+        code.emit(|e| e.ret(Gpr::x(30)));
+        Ok(())
     }
 
     /// Emits `dispatch_return`: the caller's `x30` is the return address to resume at.
@@ -750,16 +725,15 @@ impl BeamGlobalAssembler {
     fn emit_dispatch_return(&mut self) -> Result<(), ExecError> {
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         self.bind(GlobalLabels::DispatchReturn)?;
-        self.code
-            .emit(|e| {
-                // `context_switch_simplified` receives the resume PC in ARG3.
-                e.mov_reg(ARG3, Gpr::x(30))?;
-                e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)?;
-                e.mov_const(TMP2, 1)?;
-                e.strb_uoff(TMP2, C_P, PROCESS_ARITY)
-            })
-            .map_err(fail)?;
-        self.code.b(context_switch).map_err(fail)
+        self.code.emit(|e| {
+            // `context_switch_simplified` receives the resume PC in ARG3.
+            e.mov_reg(ARG3, Gpr::x(30))?;
+            e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)?;
+            e.mov_const(TMP2, 1)?;
+            e.strb_uoff(TMP2, C_P, PROCESS_ARITY)
+        });
+        self.code.b(context_switch);
+        Ok(())
     }
 
     /// Emits `i_test_yield_shared`: x2 holds the function's entry address.
@@ -768,16 +742,15 @@ impl BeamGlobalAssembler {
     fn emit_i_test_yield_shared(&mut self) -> Result<(), ExecError> {
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
         self.bind(GlobalLabels::ITestYieldShared)?;
-        self.code
-            .emit(|e| {
-                e.sub_imm(ARG2, ARG3, CODE_MFA_BYTES, false)?;
-                e.add_imm(ARG3, ARG3, test_yield_return_offset() as u16, false)?;
-                e.str_uoff(ARG2, C_P, PROCESS_CURRENT)?;
-                e.ldr_uoff(Gpr::w(9), ARG2, CODE_MFA_ARITY)?;
-                e.strb_uoff(TMP2, C_P, PROCESS_ARITY)
-            })
-            .map_err(fail)?;
-        self.code.b(context_switch).map_err(fail)
+        self.code.emit(|e| {
+            e.sub_imm(ARG2, ARG3, CODE_MFA_BYTES, false)?;
+            e.add_imm(ARG3, ARG3, test_yield_return_offset() as u16, false)?;
+            e.str_uoff(ARG2, C_P, PROCESS_CURRENT)?;
+            e.ldr_uoff(Gpr::w(9), ARG2, CODE_MFA_ARITY)?;
+            e.strb_uoff(TMP2, C_P, PROCESS_ARITY)
+        });
+        self.code.b(context_switch);
+        Ok(())
     }
 }
 
@@ -795,31 +768,29 @@ impl BeamGlobalAssembler {
         let tmp1 = Gpr::x(8);
         let (arg4, arg5, arg6) = (Gpr::x(3), Gpr::x(4), Gpr::x(5));
         self.bind(GlobalLabels::BsGetTailShared)?;
-        self.code
-            .emit(|e| {
-                e.and_imm(tmp1, ARG1, !7)?;
-                e.ldr_uoff(arg4, tmp1, ERL_SUB_BITS_BASE_FLAGS)?;
-                e.ldr_uoff(ARG2, tmp1, ERL_SUB_BITS_ORIG)?;
-                e.and_imm(arg4, arg4, !ERL_SUB_BITS_FLAG_MASK)?;
-                e.and_imm(ARG3, ARG2, !TAG_PTR_MASK)?;
-                e.and_imm(ARG2, ARG2, TAG_PTR_MASK)?;
-                // Extracted size = sb->end - sb->start.
-                e.ldp(arg5, tmp1, tmp1, ERL_SUB_BITS_START)?;
-                e.sub_reg(arg6, tmp1, arg5, Shift::Lsl, 0)?;
-                e.add_imm(ARG1, C_P, crate::common::process::HTOP as u16, false)
-            })
-            .map_err(fail)?;
-        crate::raise_frag::enter_runtime_frame(&mut self.code).map_err(fail)?;
+        self.code.emit(|e| {
+            e.and_imm(tmp1, ARG1, !7)?;
+            e.ldr_uoff(arg4, tmp1, ERL_SUB_BITS_BASE_FLAGS)?;
+            e.ldr_uoff(ARG2, tmp1, ERL_SUB_BITS_ORIG)?;
+            e.and_imm(arg4, arg4, !ERL_SUB_BITS_FLAG_MASK)?;
+            e.and_imm(ARG3, ARG2, !TAG_PTR_MASK)?;
+            e.and_imm(ARG2, ARG2, TAG_PTR_MASK)?;
+            // Extracted size = sb->end - sb->start.
+            e.ldp(arg5, tmp1, tmp1, ERL_SUB_BITS_START)?;
+            e.sub_reg(arg6, tmp1, arg5, Shift::Lsl, 0)?;
+            e.add_imm(ARG1, C_P, crate::common::process::HTOP as u16, false)
+        });
+        crate::raise_frag::enter_runtime_frame(&mut self.code);
         // `emit_enter_runtime<eHeapOnlyAlloc>()`: erts' default `live` is
         // `num_register_backed_xregs`, so X4/X5 (caller-saved x15/x16) survive the C call.
         let live = super::beam_asm::NUM_REGISTER_BACKED_XREGS as usize;
-        emit_enter_runtime(&mut self.code, live, Update::HEAP).map_err(fail)?;
+        emit_enter_runtime(&mut self.code, live, Update::HEAP);
         self.code
-            .emit(|e| runtime_call(e, addr(crate::raw::erts_build_sub_bitstring as *const ())))
-            .map_err(fail)?;
-        emit_leave_runtime(&mut self.code, live, Update::HEAP).map_err(fail)?;
-        crate::raise_frag::leave_runtime_frame(&mut self.code).map_err(fail)?;
-        self.code.emit(|e| e.ret(Gpr::x(30))).map_err(fail)
+            .emit(|e| runtime_call(e, addr(crate::raw::erts_build_sub_bitstring as *const ())));
+        emit_leave_runtime(&mut self.code, live, Update::HEAP);
+        crate::raise_frag::leave_runtime_frame(&mut self.code);
+        self.code.emit(|e| e.ret(Gpr::x(30)));
+        Ok(())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1362-1401, OTP-29.1.1.
@@ -836,77 +807,69 @@ impl BeamGlobalAssembler {
         let pointer = crate::arm::beam_asm::TMP1;
         let tmp4 = Gpr::x(11);
         let tmp5 = Gpr::x(12);
-        self.code
-            .emit(|e| {
-                e.ldrb_uoff(Gpr::w(12), pointer, 0)?;
-                e.and_imm(tmp4, bitdata, 0xff)?;
-                e.lsr_reg(tmp4, tmp4, left_bit_offset)?;
-                e.lsl_reg(tmp5, tmp5, left_bit_offset)?;
-                e.and_imm(tmp5, tmp5, !0xffu64)?;
-                e.lsr_reg(tmp5, tmp5, left_bit_offset)?;
-                e.orr_reg(
-                    tmp5,
-                    tmp4,
-                    Shifted {
-                        reg: tmp5,
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                )?;
-                e.strb_post(Gpr::w(12), pointer, 1)?;
-                e.mov_const(right_bit_offset, 8)?;
-                e.sub_reg(
-                    right_bit_offset,
-                    right_bit_offset,
-                    left_bit_offset,
-                    Shift::Lsl,
-                    0,
-                )?;
-                e.rev64(bitdata, bitdata)?;
-                e.lsl_reg(bitdata, bitdata, right_bit_offset)?;
-                e.subs_reg(num_bits, num_bits, right_bit_offset, Shift::Lsl, 0)
-            })
-            .map_err(fail)?;
-        self.code.b_cond(Cond::Le, done).map_err(fail)?;
-        self.code.bind(write_next).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.ror_imm(bitdata, bitdata, 56)?;
-                e.strb_post(Gpr::w(7), pointer, 1)?;
-                e.subs_imm(num_bits, num_bits, 8, false)
-            })
-            .map_err(fail)?;
-        self.code.b_cond(Cond::Gt, write_next).map_err(fail)?;
-        self.code.bind(done).map_err(fail)?;
-        self.code.emit(|e| e.ret(Gpr::x(30))).map_err(fail)
+        self.code.emit(|e| {
+            e.ldrb_uoff(Gpr::w(12), pointer, 0)?;
+            e.and_imm(tmp4, bitdata, 0xff)?;
+            e.lsr_reg(tmp4, tmp4, left_bit_offset)?;
+            e.lsl_reg(tmp5, tmp5, left_bit_offset)?;
+            e.and_imm(tmp5, tmp5, !0xffu64)?;
+            e.lsr_reg(tmp5, tmp5, left_bit_offset)?;
+            e.orr_reg(
+                tmp5,
+                tmp4,
+                Shifted {
+                    reg: tmp5,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )?;
+            e.strb_post(Gpr::w(12), pointer, 1)?;
+            e.mov_const(right_bit_offset, 8)?;
+            e.sub_reg(
+                right_bit_offset,
+                right_bit_offset,
+                left_bit_offset,
+                Shift::Lsl,
+                0,
+            )?;
+            e.rev64(bitdata, bitdata)?;
+            e.lsl_reg(bitdata, bitdata, right_bit_offset)?;
+            e.subs_reg(num_bits, num_bits, right_bit_offset, Shift::Lsl, 0)
+        });
+        self.code.b_cond(Cond::Le, done);
+        self.code.bind(write_next);
+        self.code.emit(|e| {
+            e.ror_imm(bitdata, bitdata, 56)?;
+            e.strb_post(Gpr::w(7), pointer, 1)?;
+            e.subs_imm(num_bits, num_bits, 8, false)
+        });
+        self.code.b_cond(Cond::Gt, write_next);
+        self.code.bind(done);
+        self.code.emit(|e| e.ret(Gpr::x(30)));
+        Ok(())
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1002-1019, OTP-29.1.1.
     fn emit_bs_create_bin_error_shared(&mut self) -> Result<(), ExecError> {
         self.bind(GlobalLabels::BsCreateBinErrorShared)?;
         let raise = self.label(GlobalLabels::RaiseExceptionShared);
-        self.code
-            .emit(|e| e.mov_reg(Gpr::x(25), Gpr::x(30)))
-            .map_err(fail)?;
-        emit_enter_runtime(&mut self.code, 0, Update::HEAP_ALLOC).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.mov_reg(ARG2, Gpr::x(3))?;
-                e.mov_reg(Gpr::x(3), ARG1)?;
-                e.mov_reg(ARG1, C_P)?;
-                runtime_call(
-                    e,
-                    addr(crate::raw::beam_jit_bs_construct_fail_info as *const ()),
-                )
-            })
-            .map_err(fail)?;
-        emit_leave_runtime(&mut self.code, 0, Update::HEAP_ALLOC).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.mov_reg(Gpr::x(3), Gpr::xzr())?;
-                e.mov_reg(ARG2, Gpr::x(25))
-            })
-            .map_err(fail)?;
-        self.code.b(raise).map_err(fail)
+        self.code.emit(|e| e.mov_reg(Gpr::x(25), Gpr::x(30)));
+        emit_enter_runtime(&mut self.code, 0, Update::HEAP_ALLOC);
+        self.code.emit(|e| {
+            e.mov_reg(ARG2, Gpr::x(3))?;
+            e.mov_reg(Gpr::x(3), ARG1)?;
+            e.mov_reg(ARG1, C_P)?;
+            runtime_call(
+                e,
+                addr(crate::raw::beam_jit_bs_construct_fail_info as *const ()),
+            )
+        });
+        emit_leave_runtime(&mut self.code, 0, Update::HEAP_ALLOC);
+        self.code.emit(|e| {
+            e.mov_reg(Gpr::x(3), Gpr::xzr())?;
+            e.mov_reg(ARG2, Gpr::x(25))
+        });
+        self.code.b(raise);
+        Ok(())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1024-1058, OTP-29.1.1.
@@ -916,56 +879,48 @@ impl BeamGlobalAssembler {
         let not_bignum = self.code.new_label();
         let tmp1 = crate::arm::beam_asm::TMP1;
         let tmp3 = Gpr::x(10);
-        self.code.tbnz(ARG1, 0, not_bignum).map_err(fail)?;
+        self.code.tbnz(ARG1, 0, not_bignum);
+        self.code.emit(|e| {
+            e.and_imm(tmp3, ARG1, !3u64)?;
+            e.ldr_uoff(tmp1, tmp3, 0)?;
+            e.ldr_uoff(TMP2, tmp3, 8)?;
+            e.and_imm(tmp1, tmp1, 0x3c)?;
+            e.cmp_imm(tmp1, 0x8, false)
+        });
+        self.code.b_cond(Cond::Eq, success);
+        self.code.emit(|e| e.cmp_imm(tmp1, 0xc, false));
+        self.code.b_cond(Cond::Ne, not_bignum);
         self.code
-            .emit(|e| {
-                e.and_imm(tmp3, ARG1, !3u64)?;
-                e.ldr_uoff(tmp1, tmp3, 0)?;
-                e.ldr_uoff(TMP2, tmp3, 8)?;
-                e.and_imm(tmp1, tmp1, 0x3c)?;
-                e.cmp_imm(tmp1, 0x8, false)
-            })
-            .map_err(fail)?;
-        self.code.b_cond(Cond::Eq, success).map_err(fail)?;
-        self.code
-            .emit(|e| e.cmp_imm(tmp1, 0xc, false))
-            .map_err(fail)?;
-        self.code.b_cond(Cond::Ne, not_bignum).map_err(fail)?;
-        self.code
-            .emit(|e| e.sub_reg(TMP2, Gpr::xzr(), TMP2, Shift::Lsl, 0))
-            .map_err(fail)?;
-        self.code.bind(success).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.mov_reg(ARG1, TMP2)?;
-                e.ands_reg(
-                    Gpr::xzr(),
-                    tmp1,
-                    Shifted {
-                        reg: tmp1,
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                )?;
-                e.ret(Gpr::x(30))
-            })
-            .map_err(fail)?;
-        self.code.bind(not_bignum).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                let zero = Gpr::xzr();
-                e.ands_reg(
-                    zero,
-                    zero,
-                    Shifted {
-                        reg: zero,
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                )?;
-                e.ret(Gpr::x(30))
-            })
-            .map_err(fail)
+            .emit(|e| e.sub_reg(TMP2, Gpr::xzr(), TMP2, Shift::Lsl, 0));
+        self.code.bind(success);
+        self.code.emit(|e| {
+            e.mov_reg(ARG1, TMP2)?;
+            e.ands_reg(
+                Gpr::xzr(),
+                tmp1,
+                Shifted {
+                    reg: tmp1,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )?;
+            e.ret(Gpr::x(30))
+        });
+        self.code.bind(not_bignum);
+        self.code.emit(|e| {
+            let zero = Gpr::xzr();
+            e.ands_reg(
+                zero,
+                zero,
+                Shifted {
+                    reg: zero,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )?;
+            e.ret(Gpr::x(30))
+        });
+        Ok(())
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1220-1263, OTP-29.1.1.
@@ -975,110 +930,101 @@ impl BeamGlobalAssembler {
         let four = self.code.new_label();
         let tmp1 = crate::arm::beam_asm::TMP1;
         let num_bits = Gpr::x(3);
-        self.code
-            .emit(|e| e.cmp_imm(ARG1, 0x800, false))
-            .map_err(fail)?;
-        self.code.b_cond(Cond::Cs, more).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.ubfiz(tmp1, ARG1, 8, 6)?;
-                e.mov_const(TMP2, 0x80c0)?;
-                e.orr_reg(
-                    tmp1,
-                    tmp1,
-                    Shifted {
-                        reg: ARG1,
-                        shift: Shift::Lsr,
-                        amount: 6,
-                    },
-                )?;
-                e.mov_const(num_bits, 16)?;
-                e.orr_reg(
-                    ARG1,
-                    tmp1,
-                    Shifted {
-                        reg: TMP2,
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                )?;
-                e.ret(Gpr::x(30))
-            })
-            .map_err(fail)?;
-        self.code.bind(more).map_err(fail)?;
-        self.code
-            .emit(|e| e.lsr_imm(tmp1, ARG1, 16))
-            .map_err(fail)?;
-        self.code.cbnz(tmp1, four).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.lsl_imm(tmp1, ARG1, 2)?;
-                e.ubfiz(TMP2, ARG1, 16, 6)?;
-                e.and_imm(tmp1, tmp1, 0x3f00)?;
-                e.mov_const(num_bits, 24)?;
-                e.orr_reg(
-                    tmp1,
-                    tmp1,
-                    Shifted {
-                        reg: ARG1,
-                        shift: Shift::Lsr,
-                        amount: 12,
-                    },
-                )?;
-                e.orr_reg(
-                    tmp1,
-                    tmp1,
-                    Shifted {
-                        reg: TMP2,
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                )?;
-                e.mov_const(TMP2, 0x8080e0)?;
-                e.orr_reg(
-                    ARG1,
-                    tmp1,
-                    Shifted {
-                        reg: TMP2,
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                )?;
-                e.ret(Gpr::x(30))
-            })
-            .map_err(fail)?;
-        self.code.bind(four).map_err(fail)?;
-        self.code
-            .emit(|e| {
-                e.lsl_imm(tmp1, ARG1, 10)?;
-                e.lsr_imm(TMP2, ARG1, 4)?;
-                e.and_imm(tmp1, tmp1, 0x3f0000)?;
-                e.and_imm(TMP2, TMP2, 0x3f00)?;
-                e.bfxil(tmp1, ARG1, 18, 14)?;
-                e.mov_const(num_bits, 32)?;
-                e.bfi(tmp1, ARG1, 24, 6)?;
-                e.orr_reg(
-                    tmp1,
-                    tmp1,
-                    Shifted {
-                        reg: TMP2,
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                )?;
-                e.mov_const(TMP2, 0x808080f0)?;
-                e.orr_reg(
-                    ARG1,
-                    tmp1,
-                    Shifted {
-                        reg: TMP2,
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                )?;
-                e.ret(Gpr::x(30))
-            })
-            .map_err(fail)
+        self.code.emit(|e| e.cmp_imm(ARG1, 0x800, false));
+        self.code.b_cond(Cond::Cs, more);
+        self.code.emit(|e| {
+            e.ubfiz(tmp1, ARG1, 8, 6)?;
+            e.mov_const(TMP2, 0x80c0)?;
+            e.orr_reg(
+                tmp1,
+                tmp1,
+                Shifted {
+                    reg: ARG1,
+                    shift: Shift::Lsr,
+                    amount: 6,
+                },
+            )?;
+            e.mov_const(num_bits, 16)?;
+            e.orr_reg(
+                ARG1,
+                tmp1,
+                Shifted {
+                    reg: TMP2,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )?;
+            e.ret(Gpr::x(30))
+        });
+        self.code.bind(more);
+        self.code.emit(|e| e.lsr_imm(tmp1, ARG1, 16));
+        self.code.cbnz(tmp1, four);
+        self.code.emit(|e| {
+            e.lsl_imm(tmp1, ARG1, 2)?;
+            e.ubfiz(TMP2, ARG1, 16, 6)?;
+            e.and_imm(tmp1, tmp1, 0x3f00)?;
+            e.mov_const(num_bits, 24)?;
+            e.orr_reg(
+                tmp1,
+                tmp1,
+                Shifted {
+                    reg: ARG1,
+                    shift: Shift::Lsr,
+                    amount: 12,
+                },
+            )?;
+            e.orr_reg(
+                tmp1,
+                tmp1,
+                Shifted {
+                    reg: TMP2,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )?;
+            e.mov_const(TMP2, 0x8080e0)?;
+            e.orr_reg(
+                ARG1,
+                tmp1,
+                Shifted {
+                    reg: TMP2,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )?;
+            e.ret(Gpr::x(30))
+        });
+        self.code.bind(four);
+        self.code.emit(|e| {
+            e.lsl_imm(tmp1, ARG1, 10)?;
+            e.lsr_imm(TMP2, ARG1, 4)?;
+            e.and_imm(tmp1, tmp1, 0x3f0000)?;
+            e.and_imm(TMP2, TMP2, 0x3f00)?;
+            e.bfxil(tmp1, ARG1, 18, 14)?;
+            e.mov_const(num_bits, 32)?;
+            e.bfi(tmp1, ARG1, 24, 6)?;
+            e.orr_reg(
+                tmp1,
+                tmp1,
+                Shifted {
+                    reg: TMP2,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )?;
+            e.mov_const(TMP2, 0x808080f0)?;
+            e.orr_reg(
+                ARG1,
+                tmp1,
+                Shifted {
+                    reg: TMP2,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                },
+            )?;
+            e.ret(Gpr::x(30))
+        });
+        Ok(())
     }
 }
 
@@ -1111,7 +1057,7 @@ mod tests {
         assembler.emit_process_exit().unwrap();
         for label in [GlobalLabels::DispatchNif, GlobalLabels::DispatchBif] {
             assembler.bind(label).unwrap();
-            assembler.code.emit(|e| e.ret(Gpr::x(30))).unwrap();
+            assembler.code.emit(|e| e.ret(Gpr::x(30)));
         }
 
         let main = assembler.label(GlobalLabels::ProcessMain);

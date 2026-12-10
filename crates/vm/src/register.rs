@@ -137,7 +137,7 @@ fn register_port(mut table: raw::RegWriteLock, port: &Port, name: Atom) -> Resul
         arinsal_term::atoms::REGISTER,
         &[Term::atom(name)],
     );
-    port.reg
+    port.reg()
         .store(ptr::from_ref(entry).cast_mut(), Ordering::Relaxed);
     Ok(())
 }

@@ -965,7 +965,11 @@ fn dist_references_of_a_queued_message_match_otp() {
 /// dist entry's refc must equal the references found, as `check_node_dist` of
 /// erts_test_utils.erl checks them. The system logger is `undefined`, so the dispatcher drops
 /// what it delivers. Whether a warning is still queued when the walk runs depends on the
-/// dispatcher thread, so a missing walk fails most runs, not all of them.
+/// dispatcher thread, so a missing walk fails most runs, not all of them. `global:sync()` waits
+/// for the connection set-up traffic of `global`: a dist message still being handled by the
+/// connect-time processes holds a dist entry reference that the walk cannot see, in `erl` as
+/// well (the dist entry's refc is one above the references found, in about 40% of runs on a
+/// loaded host, without any system message involved).
 #[test]
 fn dist_node_references_of_queued_system_messages_match_otp() {
     let _serial = serial_test();
@@ -973,7 +977,7 @@ fn dist_node_references_of_queued_system_messages_match_otp() {
     let n = node_literal(&node);
     let expression = format!(
         concat!(
-            "N={n}, pong=net_adm:ping(N), Me=self(), ",
+            "N={n}, pong=net_adm:ping(N), ok=global:sync(), Me=self(), ",
             "erts_debug:set_internal_state(available_internal_state,true), ",
             "R=spawn(N,fun() -> receive stop -> ok end end), ",
             "Old=erlang:system_flag(system_logger,undefined), ",
@@ -1698,28 +1702,68 @@ fn dist_mixed_spawn_reply_exiting_parent_sends_real_reason() {
 #[test]
 fn dist_mixed_spawn_request_abandon_link() {
     let _serial = serial_test();
-    let (_erl, node, cookie, host) = start_erl();
-    let n = node_literal(&node);
-    arinsal_eval(
-        &cookie,
-        &host,
-        &format!(
-            concat!(
-                "N={n}, pong=net_adm:ping(N), Self=self(), ",
-                "F=fun() -> process_flag(trap_exit,true), receive {{'EXIT',_,Why}} -> Self ! {{why,Why}} after 20000 -> Self ! {{why,timeout}} end end, ",
-                "R=erlang:spawn_request(N,erlang,apply,[F,[]],[link]), true=erlang:spawn_request_abandon(R), false=erlang:spawn_request_abandon(R), ",
-                "receive {{why,abandoned}} -> ok after 20000 -> exit(no_abandoned_exit) end, ",
-                "receive {{spawn_reply,R,_,_}}=Unexpected -> exit({{unexpected,Unexpected}}) after 200 -> ok end, ",
-                "{{links,[Init]}}=process_info(self(),links), Init=whereis(init), ",
-                "R2=erlang:spawn_request(N,erlang,node,[],[{{reply,no}}]), true=erlang:spawn_request_abandon(R2), ",
-                "receive {{spawn_reply,R2,_,_}}=Unexpected2 -> exit({{unexpected,Unexpected2}}) after 500 -> ok end, ",
-                "[_,Host]=string:split(atom_to_list(node()),\"@\"), Bad=list_to_atom(\"dm_nosuch@\" ++ Host), ",
-                "R4=erlang:spawn_request(Bad,erlang,node,[]), receive {{spawn_reply,R4,error,noconnection}} -> ok after 20000 -> exit(no_noconnection) end, ",
-                "R5=erlang:spawn_request(Bad,erlang,node,[],[{{reply,success_only}}]), receive {{spawn_reply,R5,_,_}}=Unexpected5 -> exit({{unexpected,Unexpected5}}) after 3000 -> ok end, ",
-                "io:format(\"DIST_MIXED_OK spawn_request_abandon~n\")"
-            ),
-            n = n
+    let expression = r#"
+        Self = self(),
+        _ = erpc:call(N, fun() ->
+            %% erl_create_process sends the spawn reply before scheduling the child.
+            %% Observe its exit even if the exit signal arrives before it runs.
+            Tracer = spawn(fun() ->
+                (fun AwaitChild() ->
+                    receive
+                        {trace, Child, spawned, Self,
+                            {erts_internal, dist_spawn_init, [{timer, sleep, 1}]}} ->
+                            receive
+                                {trace, Child, exit, Reason} -> Self ! {abandoned_child_exit, Reason}
+                            end;
+                        _ -> AwaitChild()
+                    end
+                end)()
+            end),
+            erlang:trace(new_processes, true, [procs, {tracer, Tracer}])
+        end),
+        true = monitor_node(N, true),
+        true = net_kernel:disconnect(N),
+        receive {nodedown, N} -> ok after 10000 -> exit(no_disconnect) end,
+        %% dist.c erts_auto_connect queues auto_connect to net_kernel. Keep the
+        %% requests pending there until both abandon calls have run.
+        ok = sys:suspend(net_kernel),
+        R = erlang:spawn_request(N, timer, sleep, [infinity], [link]),
+        true = erlang:spawn_request_abandon(R),
+        false = erlang:spawn_request_abandon(R),
+        R2 = erlang:spawn_request(N, erlang, node, [], [{reply, no}]),
+        true = erlang:spawn_request_abandon(R2),
+        ok = sys:resume(net_kernel),
+        receive {abandoned_child_exit, Why} -> abandoned = Why
+        after 20000 -> exit(no_abandoned_exit) end,
+        receive {spawn_reply, R, _, _} = Unexpected -> exit({unexpected, Unexpected})
+        after 200 -> ok end,
+        {links, [Init]} = process_info(self(), links), Init = whereis(init),
+        receive {spawn_reply, R2, _, _} = Unexpected2 -> exit({unexpected, Unexpected2})
+        after 500 -> ok end,
+        [_, Host] = string:split(atom_to_list(node()), "@"),
+        Bad = list_to_atom("dm_nosuch@" ++ Host),
+        R4 = erlang:spawn_request(Bad, erlang, node, []),
+        receive {spawn_reply, R4, error, noconnection} -> ok
+        after 20000 -> exit(no_noconnection) end,
+        R5 = erlang:spawn_request(Bad, erlang, node, [], [{reply, success_only}]),
+        receive {spawn_reply, R5, _, _} = Unexpected5 -> exit({unexpected, Unexpected5})
+        after 3000 -> ok end,
+        io:format("DIST_MIXED_OK spawn_request_abandon~n")
+    "#;
+    let expected = emon_run(
+        false,
+        false,
+        expression,
+        "DIST_MIXED_OK spawn_request_abandon",
+    );
+    assert_eq!(
+        emon_run(
+            true,
+            false,
+            expression,
+            "DIST_MIXED_OK spawn_request_abandon"
         ),
+        expected
     );
 }
 

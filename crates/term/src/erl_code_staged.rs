@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::HashValue;
 
-pub use raw::StagedTable;
+pub use raw::{StagedTable, StagedTableStatic};
 
 /// Object-specific definitions used to specialize `erl_code_staged.h`.
 pub trait StagedObject {

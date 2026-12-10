@@ -2,10 +2,13 @@
 //! the x86 emitters are byte-compared against (priv-docs/design/x86_ibox_guide.md).
 
 use arinsal_test_child::CommandExt as _;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The boot script both the reference `erl` and the vm tests' node boot with:
 /// `start_clean.boot` with one `{progress, Atoms}` instruction first, `Atoms` being every atom
@@ -31,9 +34,13 @@ fn dump_dir() -> Option<&'static PathBuf> {
         if dump_dir_ready(&dir) {
             return Some(dir);
         }
-        let private =
-            dir.with_file_name(format!("x86-jdump-otp29-boot-{}", std::process::id()));
-        std::fs::create_dir_all(&private).ok()?;
+        std::fs::create_dir_all(dir.parent()?).ok()?;
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        let private = dir.with_file_name(format!(
+            "x86-jdump-otp29-boot-{}-{timestamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&private).ok()?;
         let script = format!(
             "erts_debug:set_internal_state(available_internal_state,true),\
              lists:foreach(fun(M)-> code:ensure_loaded(M) end, {DUMP_EXTRA_MODULES}),\
@@ -78,14 +85,11 @@ fn dump_dir() -> Option<&'static PathBuf> {
                 .current_dir(&private)
                 .status_polled()
                 .is_ok_and(|status| status.success());
-        if dumped && dump_dir_ready(&private) {
-            let _ = std::fs::remove_dir_all(&dir);
-            if std::fs::rename(&private, &dir).is_err() {
-                let _ = std::fs::remove_dir_all(&private);
-            }
-        } else {
-            let _ = std::fs::remove_dir_all(&private);
+        // A concurrent winner leaves a nonempty directory, which rename cannot replace.
+        if dumped && dump_dir_ready(&private) && std::fs::rename(&private, &dir).is_ok() {
+            return Some(dir);
         }
+        let _ = std::fs::remove_dir_all(&private);
         dump_dir_ready(&dir).then_some(dir)
     })
     .as_ref()
@@ -595,33 +599,70 @@ fn mfa_ident_at(line: &str, start: usize) -> Option<(usize, String)> {
 /// Assembles erts' Intel-syntax dump `lines` with GNU `as`; `None` without binutils. asmjit's
 /// `long` prefix (forced imm64) is spelled `movabs`.
 pub fn gnu_as(lines: &[String]) -> Option<Vec<u8>> {
+    let mut source = String::from(".intel_syntax noprefix\n.text\n");
+    for line in lines {
+        writeln!(source, "{}", gnu_as_line(line)).ok()?;
+    }
+    assemble_sections(&source, &[".text".into()])?.pop()
+}
+
+fn gnu_as_line(line: &str) -> String {
+    let rewritten = line.replace("long mov ", "movabs ");
+    force_rip_relative_labels(&rewrite_mfa_idents(rewritten.trim_start_matches("rex ")))
+}
+
+/// Each mask variant has its own section and local labels. GNU `as` sees the same offset
+/// and symbol scope as when each variant is assembled in a fresh object file.
+pub(super) fn gnu_as_variants(snippets: &[Vec<String>]) -> Option<Vec<Vec<u8>>> {
+    let mut source = String::from(".intel_syntax noprefix\n");
+    let sections: Vec<String> = (0..snippets.len())
+        .map(|index| format!(".text.variant{index}"))
+        .collect();
+    for (index, (section, lines)) in sections.iter().zip(snippets).enumerate() {
+        writeln!(source, ".section {section},\"ax\"").ok()?;
+        let lines: Vec<String> = lines.iter().map(|line| gnu_as_line(line)).collect();
+        let labels: HashSet<&str> = lines
+            .iter()
+            .filter_map(|line| line.strip_suffix(':')?.split_whitespace().last())
+            .collect();
+        for line in &lines {
+            let delimiter = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '$');
+            for token in line.split_inclusive(delimiter) {
+                if labels.contains(token.trim_end_matches(delimiter)) {
+                    write!(source, ".Lvariant{index}_").ok()?;
+                }
+                source.push_str(token);
+            }
+            source.push('\n');
+        }
+    }
+    assemble_sections(&source, &sections)
+}
+
+fn assemble_sections(source: &str, sections: &[String]) -> Option<Vec<Vec<u8>>> {
     let dir = std::env::temp_dir().join(format!(
         "arinsal-x86-as-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).ok()?;
-    let text: Vec<String> = lines
-        .iter()
-        .map(|l| {
-            let rewritten = l.replace("long mov ", "movabs ");
-            force_rip_relative_labels(&rewrite_mfa_idents(rewritten.trim_start_matches("rex ")))
-        })
-        .collect();
-    let src = format!(".intel_syntax noprefix\n.text\n{}\n", text.join("\n"));
-    let (s, o, bin) = (dir.join("f.s"), dir.join("f.o"), dir.join("f.bin"));
-    std::fs::write(&s, src).ok()?;
-    let ok = |cmd: &mut Command| cmd.status_polled().is_ok_and(|status| status.success());
-    let built = ok(Command::new("as").arg("--64").arg("-o").arg(&o).arg(&s))
-        && ok(Command::new("objcopy")
-            .args(["-O", "binary", "-j", ".text"])
-            .arg(&o)
-            .arg(&bin));
-    let bytes = if built {
-        std::fs::read(&bin).ok()
-    } else {
-        None
-    };
+    let bytes = (|| {
+        let (s, o) = (dir.join("f.s"), dir.join("f.o"));
+        std::fs::write(&s, source).ok()?;
+        let ok = |cmd: &mut Command| cmd.status_polled().is_ok_and(|status| status.success());
+        if !ok(Command::new("as").arg("--64").arg("-o").arg(&o).arg(&s)) {
+            return None;
+        }
+        let mut objcopy = Command::new("objcopy");
+        let bins: Vec<PathBuf> = sections.iter().map(|name| dir.join(name)).collect();
+        for (section, bin) in sections.iter().zip(&bins) {
+            objcopy.args(["--dump-section", &format!("{section}={}", bin.display())]);
+        }
+        if !ok(objcopy.arg(&o).arg(dir.join("dump.o"))) {
+            return None;
+        }
+        bins.iter().map(|bin| std::fs::read(bin).ok()).collect()
+    })();
     let _ = std::fs::remove_dir_all(&dir);
     bytes
 }
@@ -742,15 +783,12 @@ fn asmjit_compact_qword_cmp(line: &str) -> Option<String> {
         "r15" => R15,
         _ => return None,
     };
-    let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
-    assembler
-        .emit(|e| e.cmp_mi(qword_ptr(base, disp), immediate))
-        .ok()?;
+    let assembler = &mut arinsal_x64::enc::Emitter::new();
+    encode(assembler, |e| e.cmp_mi(qword_ptr(base, disp), immediate)).ok()?;
     Some(format!(
         ".byte {}",
         assembler
-            .a
-            .bytes(arinsal_x64::buf::Section::Code)
+            .bytes
             .iter()
             .map(|byte| format!("{byte:#04x}"))
             .collect::<Vec<_>>()
@@ -779,21 +817,21 @@ pub fn erts_to_arinsal(line: &str) -> String {
         .replace(".db ", ".byte ")
         // asmjit's explicit no-base marker has no GNU `as` spelling.
         .replace("[abs ", "[");
-    // A short jump to a local label: GNU `as` picks rel8 itself for a label in reach.
-    if line.starts_with("short j") && !line.contains("global::") {
-        line = line.trim_start_matches("short ").to_string();
-    } else if let Some(jcc) = line.strip_prefix("long j") {
-        // asmjit's `a.long_().jcc` dumps as `long jcc Lnnn`; GNU `as` has no `long` prefix.
-        // Port of the placeholder in dump_first_mismatch (same rewrite as `{disp32} jcc`).
-        line = format!("{{disp32}} j{jcc}");
-    } else if line.starts_with('j')
-        && !line.starts_with("jmp r")
-        && (line.contains(" L") || line.contains(" label_") || line.contains('/'))
+    let (form, instruction) = match line.split_once(' ') {
+        Some((form @ ("short" | "long"), instruction)) => (form, instruction),
+        _ => ("", line.as_str()),
+    };
+    if let Some((mnemonic, target)) = instruction.split_once(' ')
+        && rel32_jump_opcode(mnemonic).is_some()
     {
-        // asmjit's dump marks every rel8 jump `short`; any other local jump is rel32, which
-        // GNU `as` would relax to rel8 when in reach. Beam labels are `L*`, `label_*`, or
-        // an MFA (`foo/2`) from `aligned_label`.
-        line = format!("{{disp32}} {line}");
+        match form {
+            // GNU `as` picks rel8 itself for a local label in reach.
+            "short" if !target.contains("global::") => line = instruction.to_owned(),
+            // GNU `as` has no `long` prefix and relaxes local jumps to rel8 when in reach.
+            "long" => line = format!("{{disp32}} {instruction}"),
+            "" if is_reloc_code_target(target) => line = format!("{{disp32}} {instruction}"),
+            _ => {}
+        }
     }
     for &(erts, ours) in ERTS_PROCESS_OFFSETS {
         let from = if erts == 0 {
@@ -817,7 +855,19 @@ fn asmjit_rel32_jump(line: &str) -> Option<Vec<String>> {
     if target.is_empty() || target.contains(' ') {
         return None;
     }
-    let opcode: &[u8] = match op {
+    let bytes = rel32_jump_opcode(op)?
+        .iter()
+        .map(|byte| format!("{byte:#04x}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(vec![
+        format!(".byte {bytes}"),
+        format!(".long {target} - . - 4"),
+    ])
+}
+
+fn rel32_jump_opcode(mnemonic: &str) -> Option<&'static [u8]> {
+    Some(match mnemonic {
         "jmp" => &[0xe9],
         "jo" => &[0x0f, 0x80],
         "jno" => &[0x0f, 0x81],
@@ -836,16 +886,7 @@ fn asmjit_rel32_jump(line: &str) -> Option<Vec<String>> {
         "jle" | "jng" => &[0x0f, 0x8e],
         "jg" | "jnle" => &[0x0f, 0x8f],
         _ => return None,
-    };
-    let bytes = opcode
-        .iter()
-        .map(|byte| format!("{byte:#04x}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some(vec![
-        format!(".byte {bytes}"),
-        format!(".long {target} - . - 4"),
-    ])
+    })
 }
 
 fn parse_dump_imm(text: &str) -> Option<i64> {
@@ -922,12 +963,21 @@ fn parse_sized_mem(operand: &str) -> Option<arinsal_x64::enc::Mem> {
     Some(Mem::base_disp(gp_from_dump_name(base)?.r64(), disp, size))
 }
 
+/// Encodes one instruction straight through the encoder: the dump comparison needs the
+/// encoder's own verdict on an operand form, which the code holder hands to its error handler.
+fn encode(
+    emitter: &mut arinsal_x64::enc::Emitter,
+    f: impl FnOnce(&mut arinsal_x64::enc::Emitter) -> Result<(), arinsal_x64::enc::EncodeError>,
+) -> Result<(), arinsal_x64::enc::EncodeError> {
+    f(emitter)
+}
+
 fn assembler_bytes(
-    assemble: impl FnOnce(&mut crate::x86::beam_asm::BeamAssembler) -> Option<()>,
+    assemble: impl FnOnce(&mut arinsal_x64::enc::Emitter) -> Option<()>,
 ) -> Option<String> {
-    let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
-    assemble(&mut assembler)?;
-    let bytes = assembler.a.bytes(arinsal_x64::buf::Section::Code);
+    let assembler = &mut arinsal_x64::enc::Emitter::new();
+    assemble(assembler)?;
+    let bytes = &assembler.bytes;
     (!bytes.is_empty()).then(|| {
         format!(
             ".byte {}",
@@ -954,13 +1004,13 @@ fn asmjit_encode_alu_imm(line: &str) -> Option<String> {
     if let Some(mem) = parse_sized_mem(dst) {
         return assembler_bytes(|assembler| {
             match op {
-                "and" => assembler.emit(|e| e.and_mi(mem, imm)).ok()?,
-                "or" => assembler.emit(|e| e.or_mi(mem, imm)).ok()?,
-                "xor" => assembler.emit(|e| e.xor_mi(mem, imm)).ok()?,
-                "cmp" => assembler.emit(|e| e.cmp_mi(mem, imm)).ok()?,
-                "add" => assembler.emit(|e| e.add_mi(mem, imm)).ok()?,
-                "sub" => assembler.emit(|e| e.sub_mi(mem, imm)).ok()?,
-                "test" => assembler.emit(|e| e.test_mi(mem, imm)).ok()?,
+                "and" => encode(assembler, |e| e.and_mi(mem, imm)).ok()?,
+                "or" => encode(assembler, |e| e.or_mi(mem, imm)).ok()?,
+                "xor" => encode(assembler, |e| e.xor_mi(mem, imm)).ok()?,
+                "cmp" => encode(assembler, |e| e.cmp_mi(mem, imm)).ok()?,
+                "add" => encode(assembler, |e| e.add_mi(mem, imm)).ok()?,
+                "sub" => encode(assembler, |e| e.sub_mi(mem, imm)).ok()?,
+                "test" => encode(assembler, |e| e.test_mi(mem, imm)).ok()?,
                 _ => return None,
             };
             Some(())
@@ -969,13 +1019,13 @@ fn asmjit_encode_alu_imm(line: &str) -> Option<String> {
     let gp = gp_from_dump_name(dst)?;
     assembler_bytes(|assembler| {
         match op {
-            "and" => assembler.emit(|e| e.and_ri(gp, imm)).ok()?,
-            "or" => assembler.emit(|e| e.or_ri(gp, imm)).ok()?,
-            "xor" => assembler.emit(|e| e.xor_ri(gp, imm)).ok()?,
-            "cmp" => assembler.emit(|e| e.cmp_ri(gp, imm)).ok()?,
-            "add" => assembler.emit(|e| e.add_ri(gp, imm)).ok()?,
-            "sub" => assembler.emit(|e| e.sub_ri(gp, imm)).ok()?,
-            "test" => assembler.emit(|e| e.test_ri(gp, imm)).ok()?,
+            "and" => encode(assembler, |e| e.and_ri(gp, imm)).ok()?,
+            "or" => encode(assembler, |e| e.or_ri(gp, imm)).ok()?,
+            "xor" => encode(assembler, |e| e.xor_ri(gp, imm)).ok()?,
+            "cmp" => encode(assembler, |e| e.cmp_ri(gp, imm)).ok()?,
+            "add" => encode(assembler, |e| e.add_ri(gp, imm)).ok()?,
+            "sub" => encode(assembler, |e| e.sub_ri(gp, imm)).ok()?,
+            "test" => encode(assembler, |e| e.test_ri(gp, imm)).ok()?,
             _ => return None,
         };
         Some(())
@@ -1051,76 +1101,56 @@ pub fn parse_align_directive(line: &str) -> Option<usize> {
     align.is_power_of_two().then_some(align)
 }
 
-fn counted_dot_byte_len(line: &str) -> Option<usize> {
-    let rest = line.strip_prefix(".byte ")?;
-    let n = rest
-        .split(',')
-        .filter(|part| !part.trim().is_empty())
-        .count();
-    (n > 0).then_some(n)
-}
-
-/// GNU `as` `.balign` uses a different NOP mix than asmjit's `kOptimizedAlign` after `jmp`
-/// / `add` (`90 90` vs `66 90`; `90 66 90` vs `0F 1F 00`). Replace aligns with asmjit NOPs
-/// once the offset is known from `.byte` / `.long` / `nop` / labels, recovering the offset
-/// with GNU `as` of the prefix when an earlier untracked instruction broke the walk.
-fn rewrite_align_directives(lines: &mut [String], start: usize) {
-    let mut offset = start;
-    let mut tracking = true;
-    for index in 0..lines.len() {
-        let line = lines[index].clone();
-        if line.is_empty() || line.ends_with(':') || line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix(".fill ") {
-            if let Some(count) = rest
-                .split(',')
-                .next()
-                .and_then(|count| count.trim().parse::<usize>().ok())
-            {
-                offset += count;
-            } else {
-                tracking = false;
-            }
-            continue;
-        }
-        if let Some(align) = parse_align_directive(&line) {
-            if !tracking {
-                let mut prefix = Vec::new();
-                if start != 0 {
-                    prefix.push(format!(".fill {start}, 1, 0"));
-                }
-                prefix.extend(lines[..index].iter().map(|line| sizing_line(line)));
-                match gnu_as(&prefix) {
-                    Some(bytes) => {
-                        offset = bytes.len();
-                        tracking = true;
-                    }
-                    None => continue,
-                }
-            }
-            let padding = (align - offset % align) % align;
-            offset += padding;
-            lines[index] = asmjit_align_nop_bytes(padding);
-            continue;
-        }
-        if !tracking {
-            continue;
-        }
-        if line == "nop" {
-            offset += 1;
-            continue;
-        }
-        if let Some(len) = counted_dot_byte_len(&line) {
-            offset += len;
-            continue;
-        }
-        if line.starts_with(".long ") {
-            offset += 4;
-            continue;
-        }
-        tracking = false;
+/// Ask GNU `as` for the padding at every alignment in one sizing pass. Like the preceding
+/// individual prefix probes, the pass uses fixed-width branch placeholders from `sizing_line`.
+/// The real assembly pass substitutes asmjit's `kOptimizedAlign` NOPs for that padding.
+fn rewrite_align_directives(variants: &mut [Vec<String>]) -> Option<()> {
+    let alignments: Vec<Vec<_>> = variants
+        .iter()
+        .map(|lines| {
+            lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, line)| parse_align_directive(line).map(|align| (i, align)))
+                .collect()
+        })
+        .collect();
+    if alignments.iter().all(Vec::is_empty) {
+        return Some(());
     }
+    let sizing: Vec<Vec<String>> = variants
+        .iter()
+        .zip(&alignments)
+        .map(|(lines, alignments)| {
+            let mut probe = Vec::new();
+            let mut start = 0;
+            for &(index, align) in alignments {
+                probe.extend(lines[start..index].iter().map(|line| sizing_line(line)));
+                probe.push(format!(".Lbefore_align{index}:"));
+                probe.push(format!(".balign {align}, 0x90"));
+                probe.push(format!(".Lafter_align{index}:"));
+                start = index + 1;
+            }
+            for &(index, _) in alignments {
+                probe.push(format!(
+                    ".long .Lafter_align{index} - .Lbefore_align{index}"
+                ));
+            }
+            probe
+        })
+        .collect();
+    for ((lines, alignments), bytes) in variants
+        .iter_mut()
+        .zip(alignments)
+        .zip(gnu_as_variants(&sizing)?)
+    {
+        let padding_table = bytes.get(bytes.len().checked_sub(4 * alignments.len())?..)?;
+        for ((index, _), &padding) in alignments.into_iter().zip(padding_table.as_chunks::<4>().0) {
+            let padding = u32::from_le_bytes(padding) as usize;
+            lines[index] = asmjit_align_nop_bytes(padding);
+        }
+    }
+    Some(())
 }
 
 /// A dump line whose assembled size matches the original, without undefined labels.
@@ -1170,11 +1200,12 @@ fn lea_forward_placeholder(
     }
     let gp = gp_from_dump_name(reg)?;
     let disp = if fill == 0 { 0 } else { -1 };
-    let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
-    assembler
-        .emit(|e| e.lea(gp, arinsal_x64::enc::Mem::rip(disp, 8)))
-        .ok()?;
-    let bytes = assembler.a.bytes(arinsal_x64::buf::Section::Code);
+    let assembler = &mut arinsal_x64::enc::Emitter::new();
+    encode(assembler, |e| {
+        e.lea(gp, arinsal_x64::enc::Mem::rip(disp, 8))
+    })
+    .ok()?;
+    let bytes = &assembler.bytes;
     (!bytes.is_empty()).then(|| {
         format!(
             ".byte {}",
@@ -1291,27 +1322,60 @@ pub fn matches_with_global_jumps_at(
     unbound: &[&str],
     code_offset: usize,
 ) -> Option<bool> {
-    Some(dump_first_mismatch(lines, ours, unbound, code_offset)?.is_none())
+    let comparison = DumpComparison {
+        lines,
+        ours,
+        unbound,
+        code_offset,
+    };
+    Some(compare_dump_group(&[comparison]).pop()??.is_none())
 }
 
-/// First unmasked byte that differs from erts' dump (`Some(None)` if the snippet matches).
-pub fn first_mismatch_with_global_jumps_at(
-    lines: &[String],
-    ours: &[u8],
-    unbound: &[&str],
-    code_offset: usize,
-) -> Option<Option<usize>> {
-    dump_first_mismatch(lines, ours, unbound, code_offset)
+/// One comparison against a function from the erts assembler dump.
+pub struct DumpComparison<'a> {
+    /// Normalized assembly lines from `+JDdump`.
+    pub lines: &'a [String],
+    /// Generated bytes for this function.
+    pub ours: &'a [u8],
+    /// Runtime fragments that are unbound in the generated code.
+    pub unbound: &'a [&'a str],
+    /// Start of the function in the original code section, including leading alignment.
+    pub code_offset: usize,
 }
 
-fn dump_first_mismatch(
-    lines: &[String],
-    ours: &[u8],
-    unbound: &[&str],
-    code_offset: usize,
-) -> Option<Option<usize>> {
-    let stripped = strip_aligned_call_probes(lines);
+impl DumpComparison<'_> {
+    fn assembly_offset(&self) -> usize {
+        // The prefix sets the alignment of the snippet. Relocatable addresses and
+        // distances within the section are independent of any whole alignment units.
+        let alignment = self
+            .lines
+            .iter()
+            .filter_map(|line| parse_align_directive(line))
+            .max()
+            .unwrap_or(1);
+        self.code_offset % alignment
+    }
+}
+
+/// First unmasked byte that differs for each input. A result of `Some(None)` is a match.
+pub fn first_dump_mismatches(comparisons: &[DumpComparison<'_>]) -> Vec<Option<Option<usize>>> {
+    // Bound the size of the object containing the variants and their alignment prefixes.
+    comparisons
+        .chunks(32)
+        .flat_map(compare_dump_group)
+        .collect()
+}
+
+const MASK_VARIANTS: usize = 6;
+
+fn dump_variants(
+    comparison: &DumpComparison<'_>,
+    all_near: bool,
+    short_external: bool,
+) -> (Vec<Vec<String>>, bool) {
+    let stripped = strip_aligned_call_probes(comparison.lines);
     let lines = stripped.as_slice();
+    let unbound = comparison.unbound;
     // `emit_leave_runtime<eCodeIndex>` loads `the_active_code_index` by its process-local
     // address. This symbol moves between the short-lived reference `erl` and this test process.
     let active_code_index = &raw const crate::x86::rt::the_active_code_index as u64;
@@ -1341,11 +1405,7 @@ fn dump_first_mismatch(
         };
         !label_line.contains_key(target) && is_reloc_code_target(target)
     });
-    let placeholder = |fill: u8,
-                       all_near: bool,
-                       short_external: bool,
-                       atom_variant: usize|
-     -> Vec<String> {
+    let placeholder = |fill: u8, atom_variant: usize| -> Vec<String> {
         normalized
             .iter()
             .map(|line| {
@@ -1468,52 +1528,89 @@ fn dump_first_mismatch(
             .flat_map(|line| asmjit_rel32_jump(&line).unwrap_or_else(|| vec![line]))
             .collect()
     };
-    let mismatch_at = |all_near: bool, short_external: bool| -> Option<Option<usize>> {
-        let assemble = |fill, atom_variant| {
-            let mut lines = placeholder(fill, all_near, short_external, atom_variant);
-            rewrite_align_directives(&mut lines, code_offset);
+    let code_offset = comparison.assembly_offset();
+    let mut variants = Vec::with_capacity(MASK_VARIANTS);
+    for atom_variant in 0..3 {
+        for fill in [0, 0xff] {
+            let mut lines = placeholder(fill, atom_variant);
             if code_offset != 0 {
                 lines.insert(0, format!(".fill {code_offset}, 1, 0"));
             }
-            let bytes = gnu_as(&lines)?;
-            Some(bytes.get(code_offset..)?.to_vec())
-        };
-        let baseline = assemble(0, 0)?;
-        let mut varying_bits = vec![0; baseline.len()];
-        for atom_variant in 0..3 {
-            for fill in [0, 0xff] {
-                let bytes = assemble(fill, atom_variant)?;
-                if bytes.len() != baseline.len() {
-                    return Some(Some(0));
-                }
-                for (mask, (base, byte)) in varying_bits.iter_mut().zip(baseline.iter().zip(bytes))
-                {
-                    *mask |= base ^ byte;
-                }
-            }
+            variants.push(lines);
         }
-        let n = ours.len().min(baseline.len());
-        for index in 0..n {
-            if (ours[index] ^ baseline[index]) & !varying_bits[index] != 0 {
-                return Some(Some(index));
-            }
-        }
-        if ours.len() != baseline.len() {
-            return Some(Some(n));
-        }
-        Some(None)
+    }
+    (variants, external_label)
+}
+
+fn compare_dump_group(comparisons: &[DumpComparison<'_>]) -> Vec<Option<Option<usize>>> {
+    let mut variants = Vec::with_capacity(comparisons.len() * MASK_VARIANTS);
+    let external_labels: Vec<bool> = comparisons
+        .iter()
+        .map(|comparison| {
+            let (inputs, external_label) = dump_variants(comparison, false, false);
+            variants.extend(inputs);
+            external_label
+        })
+        .collect();
+    let Some(assembled) = assemble_variants(variants) else {
+        return vec![None; comparisons.len()];
     };
-    let primary = mismatch_at(false, false)?;
-    if primary.is_none() {
-        return Some(None);
+    comparisons
+        .iter()
+        .zip(external_labels)
+        .zip(assembled.as_chunks::<MASK_VARIANTS>().0)
+        .map(|((comparison, external_label), variants)| {
+            let primary = variant_mismatch(comparison, variants)?;
+            if primary.is_none() {
+                return Some(None);
+            }
+            let mismatch_at = |all_near, short_external| {
+                let (inputs, _) = dump_variants(comparison, all_near, short_external);
+                variant_mismatch(comparison, &assemble_variants(inputs)?)
+            };
+            if (!comparison.unbound.is_empty() || external_label)
+                && mismatch_at(true, false)?.is_none()
+            {
+                return Some(None);
+            }
+            if external_label && mismatch_at(false, true)?.is_none() {
+                return Some(None);
+            }
+            Some(primary)
+        })
+        .collect()
+}
+
+fn assemble_variants(mut variants: Vec<Vec<String>>) -> Option<Vec<Vec<u8>>> {
+    rewrite_align_directives(&mut variants)?;
+    gnu_as_variants(&variants)
+}
+
+fn variant_mismatch(
+    comparison: &DumpComparison<'_>,
+    variants: &[Vec<u8>],
+) -> Option<Option<usize>> {
+    let code_offset = comparison.assembly_offset();
+    let mut variants = variants.iter().map(|bytes| bytes.get(code_offset..));
+    let baseline = variants.next()??;
+    let mut varying_bits = vec![0; baseline.len()];
+    for bytes in variants {
+        let bytes = bytes?;
+        if bytes.len() != baseline.len() {
+            return Some(Some(0));
+        }
+        for (mask, (base, byte)) in varying_bits.iter_mut().zip(baseline.iter().zip(bytes)) {
+            *mask |= base ^ byte;
+        }
     }
-    if (!unbound.is_empty() || external_label) && mismatch_at(true, false)?.is_none() {
-        return Some(None);
+    let ours = comparison.ours;
+    let n = ours.len().min(baseline.len());
+    for index in 0..n {
+        if (ours[index] ^ baseline[index]) & !varying_bits[index] != 0 {
+            return Some(Some(index));
+        }
     }
-    if external_label && mismatch_at(false, true)?.is_none() {
-        return Some(None);
-    }
-    Some(primary)
+    Some((ours.len() != baseline.len()).then_some(n))
 }
 
 /// True when any `.asm` in the erts dump directory contains a `[rbx±disp]` operand.
@@ -1576,27 +1673,27 @@ fn scheduler_register_displacements_match_erts_dump() {
     similar_asserts::assert_eq!(x1026, 1026 * 8);
     // `getXRef(1026)` is the last allocated X slot; boot dumps may not mention it as a
     // literal, so compare our encoding to GNU `as` of erts' dump spelling.
-    let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
-    assembler
-        .emit(|e| {
-            e.mov_rm(
-                arinsal_x64::enc::RAX,
-                crate::x86::beam_asm::get_x_ref(1026, 8),
-            )
-        })
-        .unwrap();
-    let ours = assembler.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
+    let assembler = &mut arinsal_x64::enc::Emitter::new();
+    encode(assembler, |e| {
+        e.mov_rm(
+            arinsal_x64::enc::RAX,
+            crate::x86::beam_asm::get_x_ref(1026, 8),
+        )
+    })
+    .unwrap();
+    let ours = assembler.bytes.to_vec();
     if let Some(expected) = gnu_as(&[format!("mov rax, qword ptr [rbx+{x1026}]")]) {
         similar_asserts::assert_eq!(ours, expected);
     }
 
     let f0 = f_ref_disp(0);
     similar_asserts::assert_eq!(f0, F_REG_ARRAY_DISP);
-    let mut assembler = crate::x86::beam_asm::BeamAssembler::new();
-    assembler
-        .emit(|e| e.mov_rm(arinsal_x64::enc::RAX, crate::x86::beam_asm::get_f_ref(0, 8)))
-        .unwrap();
-    let ours = assembler.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
+    let assembler = &mut arinsal_x64::enc::Emitter::new();
+    encode(assembler, |e| {
+        e.mov_rm(arinsal_x64::enc::RAX, crate::x86::beam_asm::get_f_ref(0, 8))
+    })
+    .unwrap();
+    let ours = assembler.bytes.to_vec();
     if let Some(expected) = gnu_as(&[format!("mov rax, qword ptr [rbx+{f0}]")]) {
         similar_asserts::assert_eq!(ours, expected);
     }
@@ -1837,14 +1934,55 @@ mod tests {
             asmjit_align_nop_bytes(6),
             ".byte 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00"
         );
-        let mut lines = vec![".balign 8".to_string(), "nop".to_string()];
-        rewrite_align_directives(&mut lines, 2);
-        similar_asserts::assert_eq!(lines[0], asmjit_align_nop_bytes(6));
-        similar_asserts::assert_eq!(lines[1], "nop");
-        let mut pad3 = vec!["nop".to_string(), ".balign 4".to_string()];
-        rewrite_align_directives(&mut pad3, 0);
-        similar_asserts::assert_eq!(pad3[1], asmjit_align_nop_bytes(3));
-        similar_asserts::assert_eq!(pad3[1], ".byte 0x0f, 0x1f, 0x00");
+        let mut variants = [
+            [".fill 2, 1, 0", ".balign 8", "nop"]
+                .map(str::to_owned)
+                .to_vec(),
+            ["nop", ".balign 4", "mov rax, rbx", ".balign 8"]
+                .map(str::to_owned)
+                .to_vec(),
+        ];
+        rewrite_align_directives(&mut variants).expect("measure GNU as padding");
+        similar_asserts::assert_eq!(variants[0][1], asmjit_align_nop_bytes(6));
+        similar_asserts::assert_eq!(variants[0][2], "nop");
+        similar_asserts::assert_eq!(variants[1][1], ".byte 0x0f, 0x1f, 0x00");
+        similar_asserts::assert_eq!(variants[1][3], ".byte 0x90");
+    }
+
+    #[test]
+    fn gnu_as_variants_preserve_local_label_offsets() {
+        let variants = [
+            ["jmp join/2", ".byte 0", "{disp32} join/2:", "ret"],
+            ["jmp join/2", ".byte 0, 0", "{disp32} join/2:", "ret"],
+        ]
+        .map(|lines| lines.map(str::to_owned).to_vec());
+        let assembled = gnu_as_variants(&variants).expect("assemble variants in separate sections");
+        for (bytes, lines) in assembled.into_iter().zip(&variants) {
+            similar_asserts::assert_eq!(bytes, gnu_as(lines).expect("assemble variant alone"));
+        }
+    }
+
+    #[test]
+    fn grouped_dump_comparison_keeps_alignment_and_mismatch_offsets() {
+        let lines = ["label_1:", "nop", ".balign 8", "jmp label_1"].map(str::to_owned);
+        let mut original = vec![".fill 12346, 1, 0".to_owned()];
+        original.extend_from_slice(&lines);
+        let mut original = [original];
+        rewrite_align_directives(&mut original).expect("measure padding at the original offset");
+        let bytes = gnu_as(&original[0]).expect("assemble at the original offset");
+        let bytes = &bytes[12346..];
+        let mut mismatched = bytes.to_vec();
+        mismatched[0] = 0xcc;
+        let comparisons = [bytes, &mismatched].map(|ours| DumpComparison {
+            lines: &lines,
+            ours,
+            unbound: &[],
+            code_offset: 12346,
+        });
+        similar_asserts::assert_eq!(
+            first_dump_mismatches(&comparisons),
+            [Some(None), Some(Some(0))]
+        );
     }
 
     #[test]
@@ -1863,6 +2001,21 @@ mod tests {
             0xf6, 0x03, 0x02, 0x0f, 0x85, 0x01, 0x00, 0x00, 0x00, 0x90, 0xc3,
         ];
         similar_asserts::assert_eq!(matches_with_global_jumps(&lines, &ours, &[]), Some(true));
+    }
+
+    #[test]
+    fn jdump_prefixes_jump_mnemonics_and_preserves_mfa_labels() {
+        for (dump, rewritten) in [
+            ("join/2:", "join/2:"),
+            ("jmp/1:", "jmp/1:"),
+            ("jmp join/2", "{disp32} jmp join/2"),
+            ("long jnz label_1", "{disp32} jnz label_1"),
+            ("short jnz label_1", "jnz label_1"),
+            ("short jmp global::error", "short jmp global::error"),
+            ("jmp rax", "jmp rax"),
+        ] {
+            similar_asserts::assert_eq!(erts_to_arinsal(dump), rewritten);
+        }
     }
 
     #[test]
@@ -1971,13 +2124,16 @@ mod tests {
             return;
         };
         // start≡2, `mov rbp, rsp` (3) + `add rsp, 16` (4) → offset 9 ≡ 1, 3-byte asmjit NOP.
-        let mut lines = vec![
-            "mov rbp, rsp".into(),
-            ".byte 0x48, 0x83, 0xc4, 0x10".into(),
-            ".balign 4".into(),
-        ];
-        rewrite_align_directives(&mut lines, 2);
-        similar_asserts::assert_eq!(lines[2], asmjit_align_nop_bytes(3));
+        let mut variants = [[
+            ".fill 2, 1, 0",
+            "mov rbp, rsp",
+            ".byte 0x48, 0x83, 0xc4, 0x10",
+            ".balign 4",
+        ]
+        .map(str::to_owned)
+        .to_vec()];
+        rewrite_align_directives(&mut variants).expect("measure GNU as padding");
+        similar_asserts::assert_eq!(variants[0][3], asmjit_align_nop_bytes(3));
     }
 
     #[test]

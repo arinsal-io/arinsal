@@ -6,15 +6,15 @@
 pub mod raw;
 
 pub use raw::{
-    ETHR_THR_NAME_MAX, EthrCond, EthrInitData, EthrLateInitData, EthrMemoryAllocator,
-    EthrMemoryAllocators, EthrMutex, EthrMutexGuard, EthrRwMutex, EthrRwMutexLived,
-    EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType, EthrRwMutexWriteGuard, EthrThrOpts,
-    ThrFunc, erts_thr_get_main_status, ethr_cond_destroy, ethr_cond_wait, ethr_init,
-    ethr_install_exit_handler, ethr_late_init, ethr_mutex_destroy, ethr_no_used_tse,
-    ethr_register_thread, ethr_run_exit_handlers__, ethr_rwmutex_destroy, ethr_rwmutex_runlock,
-    ethr_rwmutex_rwunlock, ethr_rwmutex_set_reader_group, ethr_set_main_thread_status,
-    ethr_sigmask, ethr_thr_create, ethr_thr_exit, ethr_thr_join, ethr_tsd_get, ethr_tsd_key_create,
-    ethr_tsd_set,
+    ETHR_THR_NAME_MAX, ErtsRwMtxStatic, EthrCond, EthrInitData, EthrLateInitData,
+    EthrMemoryAllocator, EthrMemoryAllocators, EthrMutex, EthrMutexGuard, EthrRwMutex,
+    EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType,
+    EthrRwMutexWriteGuard, EthrThrOpts, ThrFunc, erts_thr_get_main_status, ethr_cond_destroy,
+    ethr_cond_wait, ethr_init, ethr_install_exit_handler, ethr_late_init, ethr_mutex_destroy,
+    ethr_no_used_tse, ethr_register_thread, ethr_run_exit_handlers__, ethr_rwmutex_destroy,
+    ethr_rwmutex_runlock, ethr_rwmutex_rwunlock, ethr_rwmutex_set_reader_group,
+    ethr_set_main_thread_status, ethr_sigmask, ethr_thr_create, ethr_thr_exit, ethr_thr_join,
+    ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
 };
 
 use std::ffi::c_void;

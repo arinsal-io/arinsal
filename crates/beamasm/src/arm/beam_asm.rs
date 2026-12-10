@@ -4,7 +4,7 @@
 
 use crate::common::args::Type;
 use arinsal_a64::{
-    buf::{BufferError, CodeBuffer},
+    buf::CodeBuffer,
     enc::{Emitter, EncodeError, Gpr, Shift},
 };
 
@@ -167,11 +167,7 @@ fn cached_x_regs(live: usize, update: Update) -> impl Iterator<Item = (usize, Op
     })
 }
 
-pub fn emit_enter_runtime(
-    code: &mut CodeBuffer,
-    live: usize,
-    update: Update,
-) -> Result<(), BufferError> {
+pub fn emit_enter_runtime(code: &mut CodeBuffer, live: usize, update: Update) {
     code.emit(|e| {
         if update.contains(Update::STACK) && update.contains(Update::HEAP) {
             e.stp(Gpr::x(23), Gpr::x(20), Gpr::x(21), process::HTOP as i16)?;
@@ -199,16 +195,12 @@ pub fn emit_enter_runtime(
             }
         }
         Ok(())
-    })
+    });
 }
 
 /// Reloads state changed by a runtime or scheduler call.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:539-601, OTP-29.1.1
-pub fn emit_leave_runtime(
-    code: &mut CodeBuffer,
-    live: usize,
-    update: Update,
-) -> Result<(), BufferError> {
+pub fn emit_leave_runtime(code: &mut CodeBuffer, live: usize, update: Update) {
     code.emit(|e| {
         if update.contains(Update::STACK) && update.contains(Update::HEAP) {
             e.ldp(Gpr::x(23), Gpr::x(20), Gpr::x(21), process::HTOP as i16)?;
@@ -253,7 +245,7 @@ pub fn emit_leave_runtime(
             }
         }
         Ok(())
-    })?;
+    });
     emit_validate_native_cursor(code)
 }
 
@@ -274,9 +266,9 @@ fn validate_trace_instructions() -> &'static [u16] {
 
 /// Emits the JIT_HARD_DEBUG heap and stack cursor invariant check when requested.
 // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_validate), OTP-29.1.1.
-pub fn emit_validate_native_cursor(code: &mut CodeBuffer) -> Result<(), BufferError> {
+pub fn emit_validate_native_cursor(code: &mut CodeBuffer) {
     if !native_cursor_validation_enabled() {
-        return Ok(());
+        return;
     }
 
     let failed = code.new_label();
@@ -313,21 +305,21 @@ pub fn emit_validate_native_cursor(code: &mut CodeBuffer) -> Result<(), BufferEr
             e.ldp(Gpr::x(2), Gpr::x(3), Gpr::sp(), 16)?;
             e.ldp(Gpr::x(5), Gpr::x(6), Gpr::sp(), 48)?;
             e.ldp_post(Gpr::x(0), Gpr::x(1), Gpr::sp(), 144)
-        })?;
+        });
     }
-    code.emit(|e| e.tst_imm(Gpr::x(20), 7))?;
-    code.b_cond(arinsal_a64::enc::Cond::Ne, failed)?;
-    code.emit(|e| e.cmp_reg(Gpr::x(20), Gpr::x(23), arinsal_a64::enc::Shift::Lsl, 0))?;
-    code.b_cond(arinsal_a64::enc::Cond::Cc, failed)?;
+    code.emit(|e| e.tst_imm(Gpr::x(20), 7));
+    code.b_cond(arinsal_a64::enc::Cond::Ne, failed);
+    code.emit(|e| e.cmp_reg(Gpr::x(20), Gpr::x(23), arinsal_a64::enc::Shift::Lsl, 0));
+    code.b_cond(arinsal_a64::enc::Cond::Cc, failed);
     // As with beam_asm.hpp:291-306 (emit_assert_redzone_unused), only SUPER_TMP is scratch.
-    code.emit(|e| e.ldr_uoff(SUPER_TMP, Gpr::x(21), process::HEAP as u32))?;
-    code.emit(|e| e.cmp_reg(Gpr::x(23), SUPER_TMP, arinsal_a64::enc::Shift::Lsl, 0))?;
-    code.b_cond(arinsal_a64::enc::Cond::Cc, failed)?;
-    code.emit(|e| e.ldr_uoff(SUPER_TMP, Gpr::x(21), process::HEND as u32))?;
-    code.emit(|e| e.cmp_reg(Gpr::x(20), SUPER_TMP, arinsal_a64::enc::Shift::Lsl, 0))?;
-    code.b_cond(arinsal_a64::enc::Cond::Hi, failed)?;
-    code.b(valid)?;
-    code.bind(failed)?;
+    code.emit(|e| e.ldr_uoff(SUPER_TMP, Gpr::x(21), process::HEAP as u32));
+    code.emit(|e| e.cmp_reg(Gpr::x(23), SUPER_TMP, arinsal_a64::enc::Shift::Lsl, 0));
+    code.b_cond(arinsal_a64::enc::Cond::Cc, failed);
+    code.emit(|e| e.ldr_uoff(SUPER_TMP, Gpr::x(21), process::HEND as u32));
+    code.emit(|e| e.cmp_reg(Gpr::x(20), SUPER_TMP, arinsal_a64::enc::Shift::Lsl, 0));
+    code.b_cond(arinsal_a64::enc::Cond::Hi, failed);
+    code.b(valid);
+    code.bind(failed);
     code.emit(|e| {
         e.mov_const(Gpr::x(0), u64::from(instruction))?;
         e.mov_reg(Gpr::x(1), Gpr::x(20))?;
@@ -341,8 +333,8 @@ pub fn emit_validate_native_cursor(code: &mut CodeBuffer) -> Result<(), BufferEr
         e.blr(TMP1)?;
         e.udf(instruction);
         Ok(())
-    })?;
-    code.bind(valid)
+    });
+    code.bind(valid);
 }
 
 /// Reports whether optional native cursor checks are enabled for this process.

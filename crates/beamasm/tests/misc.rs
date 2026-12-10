@@ -21,8 +21,7 @@ fn call_nif_stub_layout() {
         0xcccc_0000,
         ga(),
         &mut buf,
-    )
-    .expect("stub");
+    );
     let word = |offset: usize| u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap());
     let insn = |offset: usize| u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
     // ErtsCodeInfo: flag word clear, MFA at 16/24/32.
@@ -55,19 +54,7 @@ fn call_nif_stub_layout() {
     assert!(br.is_some());
 }
 
-/// The process-wide fragments (`ga`) every module assembler calls.
+/// The process-wide fragments (`bga`) every module assembler calls.
 fn ga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
-    static GA: std::sync::OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
-        std::sync::OnceLock::new();
-    GA.get_or_init(|| {
-        arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::new(
-            arinsal_beamasm::beam_asm_global::ProcessOffsets {
-                state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
-                sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
-                message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
-                def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
-            },
-        )
-        .unwrap()
-    })
+    arinsal_vm::nif_test_support::test_bga()
 }

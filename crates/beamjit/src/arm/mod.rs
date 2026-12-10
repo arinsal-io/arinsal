@@ -6,18 +6,18 @@
 //! The instruction dispatch is `arinsal_beamops::beamasm_emit!`, generated from the arm
 //! specific-op table (`beamasm_emit.h`).
 
-use crate::beam_asm::CompileError;
+use crate::beam_asm::{CompileError, debug_line_out_of_range, failed_to_emit};
 pub use arinsal_a64::exec::{
     CodeMemory, beamasm_flush_icache, beamasm_seal_module, beamasm_unseal_module, write_code,
 };
-use arinsal_beam::{self as beam, BeamFile};
+use arinsal_beam as beam;
 use arinsal_beamasm::{
     beam_asm_global::BeamGlobalAssembler,
-    module::{ArgVal, BeamCodeHeader, BeamModuleAssembler, ModuleError},
+    module::{ArgVal, BeamCodeHeader, BeamModuleAssembler},
 };
 use arinsal_beamops::CoverageMode;
+use arinsal_beamops::LoadCodeError;
 use arinsal_beamops::{self as beamops, BeamOpArg, erts_tables};
-use arinsal_term::Term;
 
 /// `beamasm_new_assembler(mod, num_labels, num_functions, file)`: the module assembler the
 /// load emits into, with the module's type and lambda tables and the shared fragments its
@@ -28,37 +28,15 @@ pub fn beamasm_new_assembler(
     ga: &BeamGlobalAssembler,
     stp: &beamops::LoaderState,
     logger_file: Option<&str>,
-) -> Result<BeamModuleAssembler, CompileError> {
+) -> BeamModuleAssembler {
     let beam = &stp.beam;
-    let name = module_name(beam);
-    let fail = |error: String| CompileError::Assemble(format!("{name}: {error}"));
-    let mut assembler = BeamModuleAssembler::with_code_header(
+    BeamModuleAssembler::with_code_header(
         ga,
+        beam.code.label_count as u32,
         beam.code.function_count as usize,
         crate::raw::stp_beam(stp),
+        logger_file.map(std::path::Path::new),
     )
-    .map_err(|error| fail(format!("{error:?}")))?;
-    if let Some(path) = logger_file {
-        assembler.set_logger_file(path);
-    }
-    for (index, lambda) in beam.lambdas.entries().iter().enumerate() {
-        let total_arity = u8::try_from(lambda.arity).map_err(|_| {
-            fail(format!(
-                "lambda {} has invalid total arity {}",
-                lambda.index, lambda.arity
-            ))
-        })?;
-        let num_free = u8::try_from(lambda.num_free).map_err(|_| {
-            fail(format!(
-                "lambda {} has invalid free variable count {}",
-                lambda.index, lambda.num_free
-            ))
-        })?;
-        assembler
-            .register_lambda(index as u32, lambda.label as u32, total_arity, num_free)
-            .map_err(|error| fail(format!("lambda {index}: {error:?}")))?;
-    }
-    Ok(assembler)
 }
 
 /// `beam_load_prepare_emit(stp)`: `stp->ba = beamasm_new_assembler(...)`, then the code
@@ -73,7 +51,7 @@ pub fn beam_load_prepare_emit(
     line_breakpoints: bool,
     erts_coverage_mode: CoverageMode,
 ) -> Result<(), CompileError> {
-    let ba = beamasm_new_assembler(ga, stp, logger_file)?;
+    let ba = beamasm_new_assembler(ga, stp, logger_file);
     crate::raw::set_ba(stp, ba);
     stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)?;
     Ok(())
@@ -96,60 +74,51 @@ pub fn compile_module(
         .map_err(|error| CompileError::Parse(format!("{error:?}")))?;
     beam_load_prepare_emit(ga, &mut stp, None, false, CoverageMode::None)?;
     crate::load_code(&mut stp, beam_bytes)?;
-    let name = module_name(&stp.beam);
-    let fail = |error: String| CompileError::Assemble(format!("{name}: {error}"));
     let strings = stp.strings(beam_bytes);
     let ba = crate::raw::beamasm_ba_mut(&mut stp).expect("stp->ba of beam_load_prepare_emit");
     ba.embed_rodata("str", strings);
     let in_hdr = *stp.load_hdr().expect("load_hdr of beam_load_prepare_emit");
     let ba = crate::raw::beamasm_ba_mut(&mut stp).expect("stp->ba of beam_load_prepare_emit");
-    let (mut memory, _) =
-        beamasm_codegen(ba, &in_hdr).map_err(|error| fail(format!("{error:?}")))?;
+    let (mut memory, _) = beamasm_codegen(ba, &in_hdr);
     let area = beam::beamfile_move_literals(&mut stp.beam);
     let ba = crate::raw::beamasm_ba(&stp).expect("stp->ba of beam_load_prepare_emit");
     let beam = &stp.beam;
     let statics = 0..beam.static_literals.count() as i64;
     let dynamics = (0..beam.dynamic_literals.count() as i64).map(|i| !i);
-    for index in statics.chain(dynamics) {
-        let literal = beam::beamfile_get_literal(beam, index);
-        beamasm_patch_literal(ba, &mut memory, index, literal.tagged_word())
-            .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
-    }
-    if beam.strings.size > 0 {
-        let string_table = beamasm_get_rodata(ba, "str").expect("embedded string table");
-        beamasm_patch_strings(ba, &mut memory, string_table)
-            .map_err(|error| fail(format!("string table: {error:?}")))?;
-    }
+    let span = memory.capacity();
+    // One writable view of the span for all the patches, one icache flush after them.
+    memory
+        .write(0, span, |rw| {
+            for index in statics.chain(dynamics) {
+                let literal = beam::beamfile_get_literal(beam, index);
+                beamasm_patch_literal(ba, rw, index, literal.tagged_word());
+            }
+            if beam.strings.size > 0 {
+                let string_table = beamasm_get_rodata(ba, "str").expect("embedded string table");
+                beamasm_patch_strings(ba, rw, string_table);
+            }
+        })
+        .expect("the span itself");
     stp.set_literal_area(area);
     Ok((stp, memory))
 }
 
-/// The text of the module atom of `beam`.
-fn module_name(beam: &BeamFile) -> &'static str {
-    arinsal_term::global_atoms()
-        .text(beam.module_atom())
-        .unwrap_or_default()
-}
-
 /// `beam_load_emit_op(stp, tmp_op)` into `stp->ba`: the specific instruction
 /// `stp->specific_op` with the generic instruction `op` and its `operands`, which the
-/// massage rewrites in place into the `ArgVal`s `beamasm_emit` reads.
+/// massage rewrites in place into the `ArgVal`s `beamasm_emit` reads. A failure is reported
+/// at its site.
 // Port of erts/emulator/beam/jit/asm_load.c:357-772 (beam_load_emit_op), OTP-29.1.1.
 #[inline]
 pub(crate) fn beam_load_emit_op(
     state: &mut beamops::LoaderState,
     op: u16,
     operands: &mut [BeamOpArg],
-) -> Result<(), String> {
+) -> Result<(), LoadCodeError> {
     let specific = state.specific_op as u16;
-    let Some((name, sign)) = beamops::specific_op(specific) else {
-        return Err(format!("no specific instruction {specific}"));
-    };
-    let args = crate::beam_load_massage_op(state, sign, operands)
-        .map_err(|error| format!("{name}: {error}"))?;
+    let (_, sign) = beamops::specific_op(specific).expect("opc[stp->specific_op]");
+    let args = crate::beam_load_massage_op(state, sign, operands)?;
     crate::raw::with_ba(state, |assembler, state| {
         beam_load_emit(assembler, state, op, specific, args)
-            .map_err(|error| format!("{name}: {error}; operands {args:?}"))
     })
 }
 
@@ -163,37 +132,20 @@ fn beam_load_emit(
     op: u16,
     specific: u16,
     args: &[ArgVal],
-) -> Result<(), String> {
+) -> Result<(), LoadCodeError> {
     let id = i32::from(op);
     if id == erts_tables::GENOP_I_FUNC_INFO_4 {
-        state
-            .enter_function(args[2].val, args[3].val)
-            .map_err(String::from)?;
+        state.enter_function(args[2].val, args[3].val)?;
     } else if id == erts_tables::GENOP_NIF_START_0 {
-        state.mark_nif().map_err(String::from)?;
+        state.mark_nif();
     } else if id == erts_tables::GENOP_FUNC_LINE_1 || id == erts_tables::GENOP_EMPTY_FUNC_LINE_0 {
         // The first line instruction of a function, preceding the func_info instruction.
         state.set_func_line();
-    } else if id == erts_tables::GENOP_CALL_BIF_MFA_3 {
-        // `emit_call_bif_mfa`: `bif_table[erts_active_export_entry(m, f, a)->bif_number].f`.
-        let atom = |arg: ArgVal| {
-            Term::from_immed_word(arg.val)
-                .and_then(Term::as_atom)
-                .map(|atom| atom.0)
-                .ok_or_else(|| "call_bif_mfa atom".to_owned())
-        };
-        let (module, function) = (atom(args[0])?, atom(args[1])?);
-        let function = crate::raw::bif_mfa(module, function, args[2].val as u32)?;
-        assembler.set_call_bif_mfa_function(function);
-    } else if id == erts_tables::GENOP_SEND_0 {
-        // `emit_send`: the `send/2` trap export and its BIF.
-        let (export, function) = crate::raw::send_target();
-        assembler.set_send_target(export, function);
     }
 
-    assembler
-        .emit(usize::from(specific), args)
-        .map_err(|error| format!("{error:?}"))?;
+    if !assembler.emit(usize::from(specific), args) {
+        return Err(failed_to_emit(state));
+    }
     // Port of erts/emulator/beam/jit/asm_load.c:663-772 (beam_load_emit_op after
     // `beamasm_emit`): the line entries, the coverage counters and the debug locations.
     let coverage_mode = CoverageMode::from_word(
@@ -224,9 +176,7 @@ fn beam_load_emit(
         let index = args[1].val.wrapping_sub(1) as usize;
         let item_count = state.beam().debug.item_count();
         if index >= item_count {
-            return Err(format!(
-                "debug_line index {index} out of range (only {item_count} entries)"
-            ));
+            return Err(debug_line_out_of_range(state, index, item_count));
         }
         // Each i_debug_line is a distinct instrumentation point and none may be missed (so
         // they all can be selected): keep duplicates.
@@ -249,9 +199,7 @@ fn beam_load_emit(
         // `beamasm_emit_coverage(stp->ba, stp->coverage, index, size)`.
         let stores_flags = matches!(coverage_mode, CoverageMode::Function | CoverageMode::Line);
         let size = if stores_flags { 1 } else { 8 };
-        assembler
-            .emit_coverage(state.coverage() + slot * size, stores_flags)
-            .map_err(|error| format!("{error:?}"))?;
+        assembler.emit_coverage(state.coverage() + slot * size, stores_flags);
     }
     Ok(())
 }
@@ -262,8 +210,7 @@ fn beam_load_emit(
 pub fn beamasm_codegen(
     ba: &mut BeamModuleAssembler,
     in_hdr: &BeamCodeHeader,
-) -> Result<(CodeMemory, usize), ModuleError> {
-    ba.emit_missing_lambda_trampolines()?;
+) -> (CodeMemory, usize) {
     ba.codegen(in_hdr)
 }
 
@@ -305,52 +252,30 @@ pub fn beamasm_get_on_load(ba: &BeamModuleAssembler) -> Option<usize> {
 
 /// `beamasm_patch_catches(instance, rw_base)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:665-668 (beamasm_patch_catches), OTP-29.1.1.
-pub fn beamasm_patch_catches(
-    ba: &BeamModuleAssembler,
-    rw: &mut CodeMemory,
-) -> Result<u32, ModuleError> {
+pub fn beamasm_patch_catches(ba: &BeamModuleAssembler, rw: &mut [u8]) -> u32 {
     ba.patch_catches(rw)
 }
 
 /// `beamasm_patch_import(instance, rw_base, index, import)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:670-676 (beamasm_patch_import), OTP-29.1.1.
-pub fn beamasm_patch_import(
-    ba: &BeamModuleAssembler,
-    rw: &mut CodeMemory,
-    index: u32,
-    import: usize,
-) -> Result<(), ModuleError> {
+pub fn beamasm_patch_import(ba: &BeamModuleAssembler, rw: &mut [u8], index: u32, import: usize) {
     ba.patch_import(rw, index, import)
 }
 
 /// `beamasm_patch_literal(instance, rw_base, index, lit)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:678-684 (beamasm_patch_literal), OTP-29.1.1.
-pub fn beamasm_patch_literal(
-    ba: &BeamModuleAssembler,
-    rw: &mut CodeMemory,
-    index: i64,
-    lit: u64,
-) -> Result<(), ModuleError> {
+pub fn beamasm_patch_literal(ba: &BeamModuleAssembler, rw: &mut [u8], index: i64, lit: u64) {
     ba.patch_literal(rw, index, lit)
 }
 
 /// `beamasm_patch_lambda(instance, rw_base, index, fe)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:686-692 (beamasm_patch_lambda), OTP-29.1.1.
-pub fn beamasm_patch_lambda(
-    ba: &BeamModuleAssembler,
-    rw: &mut CodeMemory,
-    index: u32,
-    fe: usize,
-) -> Result<(), ModuleError> {
+pub fn beamasm_patch_lambda(ba: &BeamModuleAssembler, rw: &mut [u8], index: u32, fe: usize) {
     ba.patch_lambda(rw, index, fe)
 }
 
 /// `beamasm_patch_strings(instance, rw_base, string_table)`.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:694-699 (beamasm_patch_strings), OTP-29.1.1.
-pub fn beamasm_patch_strings(
-    ba: &BeamModuleAssembler,
-    rw: &mut CodeMemory,
-    string_table: usize,
-) -> Result<(), ModuleError> {
+pub fn beamasm_patch_strings(ba: &BeamModuleAssembler, rw: &mut [u8], string_table: usize) {
     ba.patch_strings(rw, string_table)
 }

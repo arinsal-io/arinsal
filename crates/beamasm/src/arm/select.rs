@@ -6,8 +6,8 @@ use arinsal_a64::{
     enc::{Cond, Gpr, Shift},
 };
 
-use crate::module::{ArgVal, BeamModuleAssembler, ModuleError};
-use crate::types::{TypedArg, type_id};
+use crate::module::{ArgVal, BeamModuleAssembler};
+use crate::types::{BeamModuleAssemblerCommon, type_id};
 
 const TMP0: Gpr = Gpr::x(8);
 const TMP1: Gpr = Gpr::x(9);
@@ -48,62 +48,56 @@ impl BeamModuleAssembler {
             .collect()
     }
 
-    fn emit_compare(&mut self, reg: Gpr, value: ArgVal) -> Result<(), ModuleError> {
+    fn emit_compare(&mut self, reg: Gpr, value: ArgVal) {
         if let Some(value) = self.constant_value(value) {
             if value <= 4095 {
-                self.code.emit(|e| e.cmp_imm(reg, value as u16, false))?;
+                self.code.emit(|e| e.cmp_imm(reg, value as u16, false));
             } else if value.wrapping_neg() <= 4095 {
                 // Rebased values below the base wrap around; `cmn` keeps the unsigned
                 // `hs`/`lo` meaning of `cmp`.
                 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (cmp_arg/cmp), OTP-29.1.1.
                 self.code
-                    .emit(|e| e.cmn_imm(reg, value.wrapping_neg() as u16, false))?;
+                    .emit(|e| e.cmn_imm(reg, value.wrapping_neg() as u16, false));
             } else {
-                self.code.emit(|e| e.mov_const(TMP3, value))?;
-                self.code.emit(|e| e.cmp_reg(reg, TMP3, Shift::Lsl, 0))?;
+                self.code.emit(|e| e.mov_const(TMP3, value));
+                self.code.emit(|e| e.cmp_reg(reg, TMP3, Shift::Lsl, 0));
             }
         } else {
-            let rhs = self.source_reg(value)?;
-            self.code.emit(|e| e.cmp_reg(reg, rhs, Shift::Lsl, 0))?;
+            let rhs = self.source_reg(value);
+            self.code.emit(|e| e.cmp_reg(reg, rhs, Shift::Lsl, 0));
         }
-        Ok(())
     }
 
-    fn branch_cond(&mut self, cond: Cond, id: u32) -> Result<(), ModuleError> {
+    fn branch_cond(&mut self, cond: Cond, id: u32) {
         let target = self.label(id);
-        self.code.b_cond(cond, target)?;
-        Ok(())
+        self.code.b_cond(cond, target);
     }
 
-    fn branch_fail(&mut self, fail: ArgVal, fallthrough: Label) -> Result<(), ModuleError> {
+    fn branch_fail(&mut self, fail: ArgVal, fallthrough: Label) {
         match fail {
             ArgVal {
                 ty: Type::Label,
                 val: id,
             } => {
                 let target = self.label(id as u32);
-                self.code.b(target)?;
+                self.code.b(target);
             }
             _ => {
                 if self.is_nil(fail) {
-                    self.code.b(fallthrough)?;
+                    self.code.b(fallthrough);
                 } else {
-                    return Err(ModuleError::InvalidOperand(
-                        "select fail must be label or nil",
-                    ));
+                    unreachable!("select fail must be label or nil")
                 }
             }
         }
-        Ok(())
     }
 
-    fn validate_pairs(size: usize, args: &[ArgVal]) -> Result<usize, ModuleError> {
-        if !size.is_multiple_of(2) || size != args.len() {
-            return Err(ModuleError::InvalidOperand(
-                "select size does not match pair table",
-            ));
-        }
-        Ok(size / 2)
+    fn validate_pairs(size: usize, args: &[ArgVal]) -> usize {
+        debug_assert!(
+            size.is_multiple_of(2) && size == args.len(),
+            "select size does not match pair table"
+        );
+        size / 2
     }
 
     /// Emits BeamAsm's linear search, including its contiguous run and two-way shortcuts.
@@ -115,15 +109,10 @@ impl BeamModuleAssembler {
         fail: ArgVal,
         size: ArgVal,
         args: &[ArgVal],
-    ) -> Result<(), ModuleError> {
-        let src = self.typed_arg(src);
+    ) {
         let size = size.val as usize;
-        let count = Self::validate_pairs(size, args)?;
-        if count >= 128 {
-            return Err(ModuleError::InvalidOperand(
-                "linear select has 128 or more values",
-            ));
-        }
+        let count = Self::validate_pairs(size, args);
+        debug_assert!(count < 128, "linear select has 128 or more values");
         // With a nil fail the search falls through; `next` follows the search so the tag
         // test of the untagged form can skip it.
         let (fail_label, next) = match fail {
@@ -136,33 +125,26 @@ impl BeamModuleAssembler {
             }
             _ => {
                 let label = self.code.new_label();
-                self.branch_fail_check(fail)?;
+                self.branch_fail_check(fail);
                 (None, label)
             }
         };
-        let reg = self.source_reg_into(src.val, ARG1)?;
+        let reg = self.source_reg_into(src, ARG1);
         let (base, shift) = plan_untag(&self.select_values(&args[..count]));
         if base == 0 && shift == 0 {
-            self.emit_linear_search(reg, fail_label, args)?;
+            self.emit_linear_search(reg, fail_label, args);
         } else {
             let untagged =
-                self.emit_select_untag(reg, &src, &args[..count], args, next, base, shift)?;
-            self.emit_linear_search(ARG1, fail_label, &untagged)?;
+                self.emit_select_untag(reg, src, &args[..count], args, next, base, shift);
+            self.emit_linear_search(ARG1, fail_label, &untagged);
         }
         if fail_label.is_none() {
-            self.code.bind(next)?;
+            self.code.bind(next);
         }
-        Ok(())
     }
 
-    fn branch_fail_check(&self, fail: ArgVal) -> Result<(), ModuleError> {
-        if self.is_nil(fail) {
-            Ok(())
-        } else {
-            Err(ModuleError::InvalidOperand(
-                "select fail must be label or nil",
-            ))
-        }
+    fn branch_fail_check(&self, fail: ArgVal) {
+        debug_assert!(self.is_nil(fail), "select fail must be label or nil");
     }
 
     /// Emits the type test and rebasing of `emit_select_untag` and returns the rewritten
@@ -172,13 +154,13 @@ impl BeamModuleAssembler {
     fn emit_select_untag(
         &mut self,
         comparand: Gpr,
-        src: &TypedArg,
+        src: ArgVal,
         values: &[ArgVal],
         args: &[ArgVal],
         fail: Label,
         base: u64,
         shift: u32,
-    ) -> Result<Vec<ArgVal>, ModuleError> {
+    ) -> Vec<ArgVal> {
         let count = values.len();
         let first = self.select_values(values)[0];
         let (mask, tag) = if first & 0xf == 0xf {
@@ -188,20 +170,19 @@ impl BeamModuleAssembler {
         };
         // The compiler's type for the source can prove the tag already.
         let known = if tag == 0xf {
-            src.always_small()
+            self.always_small(src)
         } else {
-            src.exact_type(type_id::ATOM)
+            self.exact_type(src, type_id::ATOM)
         };
         if !known {
-            self.code.emit(|e| e.and_imm(TMP1, comparand, mask))?;
-            self.code.emit(|e| e.cmp_imm(TMP1, tag, false))?;
-            self.code.b_cond(Cond::Ne, fail)?;
+            self.code.emit(|e| e.and_imm(TMP1, comparand, mask));
+            self.code.emit(|e| e.cmp_imm(TMP1, tag, false));
+            self.code.b_cond(Cond::Ne, fail);
         }
         let mut comparand = comparand;
         let mut base = base;
         if shift != 0 {
-            self.code
-                .emit(|e| e.lsr_imm(ARG1, comparand, shift as u8))?;
+            self.code.emit(|e| e.lsr_imm(ARG1, comparand, shift as u8));
             base >>= shift;
             comparand = ARG1;
         }
@@ -212,20 +193,20 @@ impl BeamModuleAssembler {
         if base != 0 {
             if base <= 4095 {
                 self.code
-                    .emit(|e| e.sub_imm(ARG1, comparand, base as u16, false))?;
+                    .emit(|e| e.sub_imm(ARG1, comparand, base as u16, false));
             } else if base < (1 << 24) {
                 // erts' `sub(ARG1, comparand, base)`: two immediate subtractions.
                 let (low, high) = ((base & 0xfff) as u16, (base >> 12) as u16);
                 let mut from = comparand;
                 if low != 0 {
-                    self.code.emit(|e| e.sub_imm(ARG1, from, low, false))?;
+                    self.code.emit(|e| e.sub_imm(ARG1, from, low, false));
                     from = ARG1;
                 }
-                self.code.emit(|e| e.sub_imm(ARG1, from, high, true))?;
+                self.code.emit(|e| e.sub_imm(ARG1, from, high, true));
             } else {
-                self.code.emit(|e| e.mov_const(TMP0, base))?;
+                self.code.emit(|e| e.mov_const(TMP0, base));
                 self.code
-                    .emit(|e| e.sub_reg(ARG1, comparand, TMP0, Shift::Lsl, 0))?;
+                    .emit(|e| e.sub_reg(ARG1, comparand, TMP0, Shift::Lsl, 0));
             }
             // The order changes after rebasing: values below the base wrap to large words.
             entries.sort_by_key(|(value, _)| *value);
@@ -233,21 +214,16 @@ impl BeamModuleAssembler {
         let mut result = Vec::with_capacity(count * 2);
         result.extend(entries.iter().map(|(value, _)| ArgVal::immed(*value)));
         result.extend(entries.iter().map(|(_, label)| *label));
-        Ok(result)
+        result
     }
 
     /// Linear search over `args` (values then labels). `fail` is the branch after the
     /// last test; `None` falls through.
     // Port of erts/emulator/beam/jit/arm/instr_select.cpp (emit_linear_search), OTP-29.1.1
-    fn emit_linear_search(
-        &mut self,
-        reg: Gpr,
-        fail: Option<Label>,
-        args: &[ArgVal],
-    ) -> Result<(), ModuleError> {
+    fn emit_linear_search(&mut self, reg: Gpr, fail: Option<Label>, args: &[ArgVal]) {
         // Port of erts/emulator/beam/jit/arm/instr_select.cpp:199-205 (emit_linear_search),
         // OTP-29.1.1: keep the branch stubs in range before emitting the search.
-        self.check_pending_stubs()?;
+        self.check_pending_stubs();
         let count = args.len() / 2;
         let mut i = 0;
         while i < count {
@@ -258,9 +234,7 @@ impl BeamModuleAssembler {
                 val: target_id,
             } = target
             else {
-                return Err(ModuleError::InvalidOperand(
-                    "select destinations must be labels",
-                ));
+                unreachable!("select destinations must be labels")
             };
             let mut end = i + 1;
             while end < count && args[end + count] == target {
@@ -282,69 +256,56 @@ impl BeamModuleAssembler {
             if run > 2 {
                 let first = self
                     .constant_value(value)
-                    .ok_or(ModuleError::InvalidOperand(
-                        "contiguous select values must be words",
-                    ))?;
+                    .expect("contiguous select values must be words");
                 if first == 0 {
-                    self.code.emit(|e| e.cmp_imm(reg, run as u16, false))?;
+                    self.code.emit(|e| e.cmp_imm(reg, run as u16, false));
                 } else {
-                    self.code.emit(|e| e.mov_const(TMP0, first))?;
+                    self.code.emit(|e| e.mov_const(TMP0, first));
                     self.code
-                        .emit(|e| e.sub_reg(TMP0, reg, TMP0, Shift::Lsl, 0))?;
-                    self.code.emit(|e| e.cmp_imm(TMP0, run as u16, false))?;
+                        .emit(|e| e.sub_reg(TMP0, reg, TMP0, Shift::Lsl, 0));
+                    self.code.emit(|e| e.cmp_imm(TMP0, run as u16, false));
                 }
-                self.branch_cond(Cond::Cc, target_id as u32)?;
+                self.branch_cond(Cond::Cc, target_id as u32);
                 i += run;
             } else if end - i >= 2 {
-                self.emit_two_way(reg, value, args[i + 1], target_id as u32)?;
+                self.emit_two_way(reg, value, args[i + 1], target_id as u32);
                 i += 2;
             } else {
-                self.emit_compare(reg, value)?;
-                self.branch_cond(Cond::Eq, target_id as u32)?;
+                self.emit_compare(reg, value);
+                self.branch_cond(Cond::Eq, target_id as u32);
                 i += 1;
             }
         }
         if let Some(fail) = fail {
-            self.code.b(fail)?;
+            self.code.b(fail);
             // Port of erts/emulator/beam/jit/arm/instr_select.cpp:254
             // (mark_unreachable_check_pending_stubs), OTP-29.1.1.
             self.code.mark_unreachable();
-            self.check_pending_stubs()?;
+            self.check_pending_stubs();
         }
-        Ok(())
     }
 
-    fn emit_two_way(
-        &mut self,
-        reg: Gpr,
-        first: ArgVal,
-        second: ArgVal,
-        target: u32,
-    ) -> Result<(), ModuleError> {
+    fn emit_two_way(&mut self, reg: Gpr, first: ArgVal, second: ArgVal, target: u32) {
         // Port of erts/emulator/beam/jit/arm/instr_select.cpp:533-582, OTP-29.1.1
         let x = self
             .constant_value(first)
-            .ok_or(ModuleError::InvalidOperand(
-                "two-value select needs constants",
-            ))?;
+            .expect("two-value select needs constants");
         let y = self
             .constant_value(second)
-            .ok_or(ModuleError::InvalidOperand(
-                "two-value select needs constants",
-            ))?;
+            .expect("two-value select needs constants");
         let diff = x ^ y;
         if x.checked_add(1) == Some(y) {
             if x == 0 {
-                self.code.emit(|e| e.cmp_imm(reg, 2, false))?;
+                self.code.emit(|e| e.cmp_imm(reg, 2, false));
             } else {
-                self.code.emit(|e| e.mov_const(TMP0, x))?;
+                self.code.emit(|e| e.mov_const(TMP0, x));
                 self.code
-                    .emit(|e| e.sub_reg(TMP0, reg, TMP0, Shift::Lsl, 0))?;
-                self.code.emit(|e| e.cmp_imm(TMP0, 2, false))?;
+                    .emit(|e| e.sub_reg(TMP0, reg, TMP0, Shift::Lsl, 0));
+                self.code.emit(|e| e.cmp_imm(TMP0, 2, false));
             }
             self.branch_cond(Cond::Cc, target)
         } else if diff != 0 && diff & (diff - 1) == 0 {
-            self.code.emit(|e| e.mov_const(TMP0, diff))?;
+            self.code.emit(|e| e.mov_const(TMP0, diff));
             self.code.emit(|e| {
                 e.orr_reg(
                     TMP0,
@@ -355,21 +316,21 @@ impl BeamModuleAssembler {
                         amount: 0,
                     },
                 )
-            })?;
-            self.emit_compare(TMP0, ArgVal::immed(x | y))?;
+            });
+            self.emit_compare(TMP0, ArgVal::immed(x | y));
             self.branch_cond(Cond::Eq, target)
         } else {
             if x < 32 {
-                self.emit_compare(reg, second)?;
-                self.code.emit(|e| e.ccmp_imm(reg, x as u8, 4, Cond::Ne))?;
+                self.emit_compare(reg, second);
+                self.code.emit(|e| e.ccmp_imm(reg, x as u8, 4, Cond::Ne));
             } else if y.wrapping_neg() < 32 {
-                self.emit_compare(reg, first)?;
+                self.emit_compare(reg, first);
                 self.code
-                    .emit(|e| e.ccmn_imm(reg, y.wrapping_neg() as u8, 4, Cond::Ne))?;
+                    .emit(|e| e.ccmn_imm(reg, y.wrapping_neg() as u8, 4, Cond::Ne));
             } else {
-                self.emit_compare(reg, first)?;
-                self.code.emit(|e| e.mov_const(TMP0, y))?;
-                self.code.emit(|e| e.ccmp_reg(reg, TMP0, 4, Cond::Ne))?;
+                self.emit_compare(reg, first);
+                self.code.emit(|e| e.mov_const(TMP0, y));
+                self.code.emit(|e| e.ccmp_reg(reg, TMP0, 4, Cond::Ne));
             }
             self.branch_cond(Cond::Eq, target)
         }
@@ -384,75 +345,64 @@ impl BeamModuleAssembler {
         fail: ArgVal,
         size: ArgVal,
         args: &[ArgVal],
-    ) -> Result<(), ModuleError> {
-        let src = self.typed_arg(src);
+    ) {
         self.select_val_bins(src, fail, size.val as usize, args, BINS_UNTAG)
     }
 
     fn select_val_bins(
         &mut self,
-        src: TypedArg,
+        src: ArgVal,
         fail: ArgVal,
         size: usize,
         args: &[ArgVal],
         untag: bool,
-    ) -> Result<(), ModuleError> {
-        let count = Self::validate_pairs(size, args)?;
+    ) {
+        let count = Self::validate_pairs(size, args);
         if count == 0 {
             let done = self.code.new_label();
-            self.branch_fail(fail, done)?;
-            self.code.bind(done)?;
-            return Ok(());
+            self.branch_fail(fail, done);
+            self.code.bind(done);
+            return;
         }
-        let reg = self.source_reg_into(src.val, ARG1)?;
-        let fail_label = self.fail_label(fail)?;
-        let sorted = sorted_select_pairs(self, count, args)?;
+        let reg = self.source_reg_into(src, ARG1);
+        let fail_label = self.fail_label(fail);
+        let sorted = sorted_select_pairs(self, count, args);
         let (base, shift) = if untag {
             plan_untag(&self.select_values(&sorted[..count]))
         } else {
             (0, 0)
         };
         if base == 0 && shift == 0 {
-            self.binsearch(reg, 0, count, &sorted, fail_label)?;
+            self.binsearch(reg, 0, count, &sorted, fail_label);
         } else {
             let untagged = self.emit_select_untag(
                 reg,
-                &src,
+                src,
                 &sorted[..count],
                 &sorted,
                 fail_label,
                 base,
                 shift,
-            )?;
-            self.binsearch(ARG1, 0, count, &untagged, fail_label)?;
+            );
+            self.binsearch(ARG1, 0, count, &untagged, fail_label);
         }
         if self.is_nil(fail) {
-            self.code.bind(fail_label)?;
+            self.code.bind(fail_label);
         }
-        Ok(())
     }
 
-    fn fail_label(&mut self, fail: ArgVal) -> Result<Label, ModuleError> {
+    fn fail_label(&mut self, fail: ArgVal) -> Label {
         match fail {
             ArgVal {
                 ty: Type::Label,
                 val: id,
-            } => Ok(self.label(id as u32)),
-            _ if self.is_nil(fail) => Ok(self.code.new_label()),
-            _ => Err(ModuleError::InvalidOperand(
-                "select fail must be label or nil",
-            )),
+            } => self.label(id as u32),
+            _ if self.is_nil(fail) => self.code.new_label(),
+            _ => unreachable!("select fail must be label or nil"),
         }
     }
 
-    fn binsearch(
-        &mut self,
-        reg: Gpr,
-        left: usize,
-        right: usize,
-        args: &[ArgVal],
-        fail: Label,
-    ) -> Result<(), ModuleError> {
+    fn binsearch(&mut self, reg: Gpr, left: usize, right: usize, args: &[ArgVal], fail: Label) {
         // Port of erts/emulator/beam/jit/arm/instr_select.cpp (emit_binsearch_nodes), OTP-29.1.1
         let count = args.len() / 2;
         let remaining = right - left;
@@ -465,23 +415,21 @@ impl BeamModuleAssembler {
         }
         // Port of erts/emulator/beam/jit/arm/instr_select.cpp:386-425 (emit_binsearch_nodes),
         // OTP-29.1.1: flush veneers before emitting another subtree's branches.
-        self.check_pending_stubs()?;
+        self.check_pending_stubs();
         let mid = (left + right) / 2;
         let ArgVal {
             ty: Type::Label,
             val: target,
         } = args[mid + count]
         else {
-            return Err(ModuleError::InvalidOperand(
-                "select destinations must be labels",
-            ));
+            unreachable!("select destinations must be labels")
         };
-        self.emit_compare(reg, args[mid])?;
-        self.branch_cond(Cond::Eq, target as u32)?;
+        self.emit_compare(reg, args[mid]);
+        self.branch_cond(Cond::Eq, target as u32);
         let right_tree = self.code.new_label();
-        self.code.b_cond(Cond::Cs, right_tree)?;
-        self.binsearch(reg, left, mid, args, fail)?;
-        self.code.bind(right_tree)?;
+        self.code.b_cond(Cond::Cs, right_tree);
+        self.binsearch(reg, left, mid, args, fail);
+        self.code.bind(right_tree);
         self.binsearch(reg, mid + 1, right, args, fail)
     }
 
@@ -494,32 +442,26 @@ impl BeamModuleAssembler {
         fail: ArgVal,
         size: ArgVal,
         args: &[ArgVal],
-    ) -> Result<(), ModuleError> {
+    ) {
         self.emit_tuple_arity(src, fail, size.val as usize, args)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_select.cpp:258-281
     // (emit_i_select_tuple_arity), OTP-29.1.1: compare make_arityval header words.
-    fn emit_tuple_arity(
-        &mut self,
-        src: ArgVal,
-        fail: ArgVal,
-        size: usize,
-        args: &[ArgVal],
-    ) -> Result<(), ModuleError> {
+    fn emit_tuple_arity(&mut self, src: ArgVal, fail: ArgVal, size: usize, args: &[ArgVal]) {
         // Port of erts/emulator/beam/jit/arm/instr_select.cpp:258-281, OTP-29.1.1
-        let count = Self::validate_pairs(size, args)?;
+        let count = Self::validate_pairs(size, args);
         let fallthrough = self.is_nil(fail);
-        let fail = self.fail_label(fail)?;
-        let reg = self.source_reg(src)?;
-        self.code.emit(|e| e.and_imm(TMP0, reg, 3))?;
-        self.code.emit(|e| e.cmp_imm(TMP0, 2, false))?;
-        self.code.b_cond(Cond::Ne, fail)?;
-        self.code.emit(|e| e.and_imm(TMP0, reg, !7))?;
-        self.code.emit(|e| e.ldr_uoff(TMP1, TMP0, 0))?;
-        self.code.emit(|e| e.and_imm(TMP2, TMP1, 0x3f))?;
-        self.code.emit(|e| e.cmp_imm(TMP2, 0, false))?;
-        self.code.b_cond(Cond::Ne, fail)?;
+        let fail = self.fail_label(fail);
+        let reg = self.source_reg(src);
+        self.code.emit(|e| e.and_imm(TMP0, reg, 3));
+        self.code.emit(|e| e.cmp_imm(TMP0, 2, false));
+        self.code.b_cond(Cond::Ne, fail);
+        self.code.emit(|e| e.and_imm(TMP0, reg, !7));
+        self.code.emit(|e| e.ldr_uoff(TMP1, TMP0, 0));
+        self.code.emit(|e| e.and_imm(TMP2, TMP1, 0x3f));
+        self.code.emit(|e| e.cmp_imm(TMP2, 0, false));
+        self.code.b_cond(Cond::Ne, fail);
         let pairs = [args[..count].to_vec(), args[count..].to_vec()].concat();
         for (value, label) in pairs[..count].iter().zip(&pairs[count..]) {
             let ArgVal {
@@ -527,18 +469,15 @@ impl BeamModuleAssembler {
                 val: id,
             } = label
             else {
-                return Err(ModuleError::InvalidOperand(
-                    "tuple arity destinations must be labels",
-                ));
+                unreachable!("tuple arity destinations must be labels")
             };
-            self.emit_compare(TMP1, *value)?;
-            self.branch_cond(Cond::Eq, (*id) as u32)?;
+            self.emit_compare(TMP1, *value);
+            self.branch_cond(Cond::Eq, (*id) as u32);
         }
-        self.code.b(fail)?;
+        self.code.b(fail);
         if fallthrough {
-            self.code.bind(fail)?;
+            self.code.bind(fail);
         }
-        Ok(())
     }
 
     /// Emits a table indexed by an untagged small integer with a nonzero base.
@@ -550,7 +489,7 @@ impl BeamModuleAssembler {
         base: ArgVal,
         size: ArgVal,
         args: &[ArgVal],
-    ) -> Result<(), ModuleError> {
+    ) {
         self.emit_jump_table(src, fail, base.val, size.val as usize, args)
     }
 
@@ -561,47 +500,45 @@ impl BeamModuleAssembler {
         base: u64,
         size: usize,
         targets: &[ArgVal],
-    ) -> Result<(), ModuleError> {
+    ) {
         // Port of erts/emulator/beam/jit/arm/instr_select.cpp:448-518, OTP-29.1.1
-        if size == 0 || targets.len() != size {
-            return Err(ModuleError::InvalidOperand(
-                "jump table size does not match destinations",
-            ));
-        }
-        let reg = self.source_reg(src)?;
+        debug_assert!(
+            !(size == 0 || targets.len() != size),
+            "jump table size does not match destinations"
+        );
+        let reg = self.source_reg(src);
         let fallthrough = self.is_nil(fail);
-        let fail = self.fail_label(fail)?;
-        self.code.emit(|e| e.and_imm(TMP0, reg, SMALL_MASK))?;
-        self.code
-            .emit(|e| e.cmp_imm(TMP0, SMALL_TAG as u16, false))?;
-        self.code.b_cond(Cond::Ne, fail)?;
-        self.code.emit(|e| e.asr_imm(TMP1, reg, SMALL_SHIFT))?;
+        let fail = self.fail_label(fail);
+        self.code.emit(|e| e.and_imm(TMP0, reg, SMALL_MASK));
+        self.code.emit(|e| e.cmp_imm(TMP0, SMALL_TAG as u16, false));
+        self.code.b_cond(Cond::Ne, fail);
+        self.code.emit(|e| e.asr_imm(TMP1, reg, SMALL_SHIFT));
         if base != 0 {
-            self.code.emit(|e| e.mov_const(TMP2, base))?;
+            self.code.emit(|e| e.mov_const(TMP2, base));
             self.code
-                .emit(|e| e.sub_reg(TMP1, TMP1, TMP2, Shift::Lsl, 0))?;
+                .emit(|e| e.sub_reg(TMP1, TMP1, TMP2, Shift::Lsl, 0));
         }
         if size <= 4095 {
-            self.code.emit(|e| e.cmp_imm(TMP1, size as u16, false))?;
+            self.code.emit(|e| e.cmp_imm(TMP1, size as u16, false));
         } else {
-            self.code.emit(|e| e.mov_const(TMP2, size as u64))?;
-            self.code.emit(|e| e.cmp_reg(TMP1, TMP2, Shift::Lsl, 0))?;
+            self.code.emit(|e| e.mov_const(TMP2, size as u64));
+            self.code.emit(|e| e.cmp_reg(TMP1, TMP2, Shift::Lsl, 0));
         }
-        self.code.b_cond(Cond::Cs, fail)?;
+        self.code.b_cond(Cond::Cs, fail);
         // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:104-135
         // (embed_vararg_rodata), OTP-29.1.1.
         let inline_data = size <= 6;
         let data = inline_data.then(|| self.code.new_label());
         if let Some(data) = data {
-            self.code.adr(TMP2, data)?;
+            self.code.adr(TMP2, data);
             let next = self.code.new_label();
-            self.code.b(next)?;
+            self.code.b(next);
             self.code.align_data_u64();
-            self.code.bind(data)?;
-            self.emit_jump_table_data(targets)?;
-            self.code.bind(next)?;
+            self.code.bind(data);
+            self.emit_jump_table_data(targets);
+            self.code.bind(next);
         } else {
-            let relocation = self.code.ldr_literal_reloc(TMP2)?;
+            let relocation = self.code.ldr_literal_reloc(TMP2);
             self.rodata_pointer_patches
                 .push((relocation, self.rodata_words.len()));
             for target in targets {
@@ -610,9 +547,7 @@ impl BeamModuleAssembler {
                     val: id,
                 } = target
                 else {
-                    return Err(ModuleError::InvalidOperand(
-                        "jump table destinations must be labels",
-                    ));
+                    unreachable!("jump table destinations must be labels")
                 };
                 let label = self.label((*id) as u32);
                 let word = self.rodata_words.len();
@@ -620,33 +555,29 @@ impl BeamModuleAssembler {
                 self.rodata_label_patches.push((word, label));
             }
         }
-        self.code.emit(|e| e.ldr_regoff(TMP3, TMP2, TMP1, 3))?;
-        self.code.emit(|e| e.br(TMP3))?;
+        self.code.emit(|e| e.ldr_regoff(TMP3, TMP2, TMP1, 3));
+        self.code.emit(|e| e.br(TMP3));
         self.code.mark_unreachable();
-        self.check_pending_stubs()?;
+        self.check_pending_stubs();
         if fallthrough {
-            self.code.bind(fail)?;
+            self.code.bind(fail);
         }
-        Ok(())
     }
 
-    fn emit_jump_table_data(&mut self, targets: &[ArgVal]) -> Result<(), ModuleError> {
+    fn emit_jump_table_data(&mut self, targets: &[ArgVal]) {
         for target in targets {
             let ArgVal {
                 ty: Type::Label,
                 val: id,
             } = target
             else {
-                return Err(ModuleError::InvalidOperand(
-                    "jump table destinations must be labels",
-                ));
+                unreachable!("jump table destinations must be labels")
             };
             let label = self.label((*id) as u32);
             let site = self.code.offset();
             self.code.data_u64(0);
             self.code_label_patches.push((site, label));
         }
-        Ok(())
     }
 }
 
@@ -713,28 +644,22 @@ fn plan_untag(values: &[u64]) -> (u64, u32) {
     (values[best_left + distance / 2], shift)
 }
 
-fn sorted_select_pairs(
-    module: &BeamModuleAssembler,
-    count: usize,
-    args: &[ArgVal],
-) -> Result<Vec<ArgVal>, ModuleError> {
+fn sorted_select_pairs(module: &BeamModuleAssembler, count: usize, args: &[ArgVal]) -> Vec<ArgVal> {
     let mut pairs = (0..count)
         .map(|index| {
             let raw = module
                 .constant_value(args[index])
-                .ok_or(ModuleError::InvalidOperand(
-                    "binary select values must be constants",
-                ))?;
-            Ok::<_, ModuleError>((raw, args[index], args[index + count]))
+                .expect("binary select values must be constants");
+            (raw, args[index], args[index + count])
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>();
     // Port of erts/emulator/beam/beam_transform_helpers.c:135-155
     // (beam_load_sort_select_vals/oparg_compare), OTP-29.1.1.
     pairs.sort_by_key(|(raw, _, _)| *raw);
     let mut sorted = Vec::with_capacity(args.len());
     sorted.extend(pairs.iter().map(|(_, value, _)| *value));
     sorted.extend(pairs.iter().map(|(_, _, target)| *target));
-    Ok(sorted)
+    sorted
 }
 
 #[cfg(test)]
@@ -765,7 +690,7 @@ mod tests {
         ];
         crate::common::raw::set_test_beam_file(&mut assembler, &file);
         assert_eq!(
-            sorted_select_pairs(&assembler, 2, &args).unwrap(),
+            sorted_select_pairs(&assembler, 2, &args),
             [
                 ArgVal::literal(second),
                 ArgVal::literal(first),

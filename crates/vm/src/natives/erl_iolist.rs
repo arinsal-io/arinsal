@@ -20,31 +20,31 @@ use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::Cons;
 use arinsal_term::{MagicBin, Term, TermBuilder};
 
-static IOLIST_SIZE_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static LIST_TO_BITSTRING_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static IOLIST_TO_IOVEC_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static IOLIST_SIZE_CONTINUE_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static LIST_TO_BITSTRING_CONTINUE_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static IOLIST_TO_IOVEC_CONTINUE_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
 
 /// Initialize the private continuation exports owned by `erl_iolist.c`.
 // Port of erts/emulator/beam/erl_iolist.c (`erts_init_iolist`), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &IOLIST_SIZE_CONTINUE_EXPORT,
         "erts_internal",
         "iolist_size_continue",
         1,
         crate::bif_table::bif!(iolist_size_continue_1),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &LIST_TO_BITSTRING_CONTINUE_EXPORT,
         "erts_internal",
         "list_to_bitstring_continue",
         1,
         crate::bif_table::bif!(list_to_bitstring_continue_1),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &IOLIST_TO_IOVEC_CONTINUE_EXPORT,
         "erts_internal",
         "iolist_to_iovec_continue",
@@ -54,21 +54,15 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn iolist_size_continue_export() -> &'static arinsal_term::ExportEntry {
-    IOLIST_SIZE_CONTINUE_EXPORT
-        .get()
-        .expect("iolist_size_continue initialized")
+    IOLIST_SIZE_CONTINUE_EXPORT.get()
 }
 
 fn list_to_bitstring_continue_export() -> &'static arinsal_term::ExportEntry {
-    LIST_TO_BITSTRING_CONTINUE_EXPORT
-        .get()
-        .expect("list_to_bitstring_continue initialized")
+    LIST_TO_BITSTRING_CONTINUE_EXPORT.get()
 }
 
 fn iolist_to_iovec_continue_export() -> &'static arinsal_term::ExportEntry {
-    IOLIST_TO_IOVEC_CONTINUE_EXPORT
-        .get()
-        .expect("iolist_to_iovec_continue initialized")
+    IOLIST_TO_IOVEC_CONTINUE_EXPORT.get()
 }
 
 /// `CONTEXT_REDS`.

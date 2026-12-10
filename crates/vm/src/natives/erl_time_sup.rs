@@ -6,19 +6,16 @@ use crate::Process;
 use crate::bif_table::bif_args;
 use crate::natives::bif::{bif_badarg, erts_bif_prep_error, erts_bif_prep_trap_ret};
 
-static CONVERT_TIME_UNIT_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static CONVERT_TIME_UNIT_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// Cache the export used when the C time conversion helper delegates to `erlang.erl`.
 // Port of erts/emulator/beam/erl_time_sup.c (init_time), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_export_ref(&CONVERT_TIME_UNIT_EXPORT, "erlang", "convert_time_unit", 3);
+    crate::export::export_put_into(&CONVERT_TIME_UNIT_EXPORT, "erlang", "convert_time_unit", 3);
 }
 
 fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
-    CONVERT_TIME_UNIT_EXPORT
-        .get()
-        .expect("convert_time_unit export initialized by erl_init")
+    CONVERT_TIME_UNIT_EXPORT.get()
 }
 use crate::erl_time_sup;
 use arinsal_beamasm::ProcessHeader;

@@ -221,9 +221,9 @@ impl Port {
         self.with_drv_monitor_pdl(|| {
             let pdl = self.port_data_lock();
             if pdl.is_null() {
-                self.monitors.with(self, f)
+                self.monitors().with(self, f)
             } else {
-                self.monitors.with_lc(threads::pdl_is_locked(pdl), f)
+                self.monitors().with_lc(threads::pdl_is_locked(pdl), f)
             }
         })
     }

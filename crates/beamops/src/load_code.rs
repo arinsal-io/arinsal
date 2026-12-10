@@ -92,15 +92,17 @@ impl LoaderState {
             dsbuf.extend_from_slice(b"module ");
             erts_printf_t(&mut dsbuf, module, -1);
         }
-        let genop = self.genop.map(|id| self.ops.op(id));
-        if let Some(genop) = genop {
-            dsbuf.extend_from_slice(format!(": op {}", GEN_OPC[genop.op as usize].name).as_bytes());
+        if let Some(id) = self.genop {
+            let name = GEN_OPC[self.ops.opcode(id) as usize].name;
+            dsbuf.extend_from_slice(format!(": op {name}").as_bytes());
         }
         if self.specific_op != -1 {
             dsbuf
                 .extend_from_slice(format!(": {}", OPC[self.specific_op as usize].sign).as_bytes());
-        } else if let Some(genop) = genop {
-            for arg in genop.args() {
+        } else if let Some(id) = self.genop {
+            // `beam_load_emit_op` reports with `specific_op` set, so its operand view is not
+            // live here.
+            for arg in self.ops.op(id).args() {
                 dsbuf.extend_from_slice(
                     format!(" {}", TAG_TO_LETTER[usize::from(arg.ty)]).as_bytes(),
                 );

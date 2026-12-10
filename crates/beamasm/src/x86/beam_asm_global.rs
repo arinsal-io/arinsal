@@ -17,7 +17,7 @@ use arinsal_x64::enc::qword_ptr;
 use arinsal_x64::enc::CondCode;
 
 use super::beam_asm::register::{ARG1, ARG2, ARG2D, ARG3, ARG4, C_P, RET};
-use super::beam_asm::{AsmError, BeamAssembler, Update, get_x_ref, process, process_ref};
+use super::beam_asm::{BeamAssembler, Update, get_x_ref, process, process_ref};
 use super::rt::addr;
 pub use super::rt::{call_error_handler, erts_garbage_collect_nobump, handle_error};
 pub use crate::common::process_offsets::ProcessOffsets;
@@ -441,7 +441,7 @@ impl GlobalLabels {
 }
 
 /// An emitter of `emitPtrs`.
-pub type EmitFn = fn(&mut BeamGlobalAssembler) -> Result<(), AsmError>;
+pub type EmitFn = fn(&mut BeamGlobalAssembler);
 
 /// erts `class BeamGlobalAssembler : public BeamAssembler`.
 // Port of erts/emulator/beam/jit/x86/beam_asm_global.hpp.pl (class BeamGlobalAssembler),
@@ -637,25 +637,25 @@ impl BeamGlobalAssembler {
     /// bytes and bound to its predeclared label. Fragments not ported yet are absent.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:35-55
     // (BeamGlobalAssembler::BeamGlobalAssembler, up to codegen), OTP-29.1.1.
-    pub fn new(offsets: ProcessOffsets) -> Result<Self, AsmError> {
+    pub fn new(offsets: ProcessOffsets) -> Self {
         Self::new_with_logger(offsets, false)
     }
 
     /// Emits the global fragment table, optionally logging to `beam_asm_global.asm`.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:35-55, OTP-29.1.1.
-    pub fn new_with_logger(offsets: ProcessOffsets, dump: bool) -> Result<Self, AsmError> {
+    pub fn new_with_logger(offsets: ProcessOffsets, dump: bool) -> Self {
         let mut ga = Self::declare_labels(offsets);
         if dump {
             ga.asm.set_logger_file("beam_asm_global.asm");
         }
         for label in &GLOBAL_LABELS[..GLOBAL_FRAGMENT_COUNT] {
             if let Some(emit) = Self::emit_ptr(*label) {
-                ga.asm.align_code(8)?;
-                ga.asm.bind(ga.label(*label))?;
-                emit(&mut ga)?;
+                ga.asm.align_code(8);
+                ga.asm.bind(ga.label(*label));
+                emit(&mut ga);
             }
         }
-        Ok(ga)
+        ga
     }
 
     /// Moves the emitted fragments into executable memory and publishes `ptrs`, last so that
@@ -664,16 +664,16 @@ impl BeamGlobalAssembler {
     /// afterwards to report the `$global::<fragment>` ranges to `beamasm_metadata_insert`.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:57-100
     // (BeamGlobalAssembler::BeamGlobalAssembler, from codegen), OTP-29.1.1.
-    pub fn codegen(&mut self) -> Result<arinsal_x64::exec::CodeMemory, AsmError> {
+    pub fn codegen(&mut self) -> arinsal_x64::exec::CodeMemory {
         // `VirtMem::flush_instruction_cache` is a no-op on x86-64 and the dual mapping keeps
         // the RX view executable, so `protect_jit_memory` has nothing to change.
-        let memory = self.asm.codegen()?;
+        let memory = self.asm.codegen();
         self.ptrs = self
             .labels
             .iter()
             .map(|label| self.asm.get_code(*label))
             .collect();
-        Ok(memory)
+        memory
     }
 
     /// `get_<fragment>()` after [`Self::codegen`]: `ptrs[label]`.
@@ -750,130 +750,130 @@ impl BeamGlobalAssembler {
     /// export entry; continues at its dispatch address as `call_ext` would.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:143-154 (emit_bif_export_trap),
     // OTP-29.1.1.
-    fn emit_bif_export_trap(&mut self) -> Result<(), AsmError> {
+    fn emit_bif_export_trap(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_rm(RET, process_ref(process::CURRENT, 8)))?;
-        a.emit(|e| e.sub_ri(RET, i64::from(arinsal_term::EXPORT_MFA_OFFSET)))?;
-        a.emit_leave_frame()?;
-        let target = a.emit_setup_dispatchable_call_active(RET)?;
-        a.emit(|e| e.jmp_m(target))
+        a.emit(|e| e.mov_rm(RET, process_ref(process::CURRENT, 8)));
+        a.emit(|e| e.sub_ri(RET, i64::from(arinsal_term::EXPORT_MFA_OFFSET)));
+        a.emit_leave_frame();
+        let target = a.emit_setup_dispatchable_call_active(RET);
+        a.emit(|e| e.jmp_m(target));
     }
 
     /// `ARG3` = HTOP + S_RESERVED + bytes needed, `ARG4` = live registers: collects garbage,
     /// returning to the caller, or schedules out when the process is exiting.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:100-155 (emit_garbage_collect),
     // OTP-29.1.1.
-    fn emit_garbage_collect(&mut self) -> Result<(), AsmError> {
+    fn emit_garbage_collect(&mut self) {
         use super::beam_asm::register::{ARG1D, ARG5D, FCALLS, HTOP, RETD};
         use super::process_main::ERTS_PSFLG_EXITING;
         let state = arinsal_x64::enc::dword_ptr(C_P, self.offsets.state as i32);
         let a = &mut self.asm;
         let exiting = a.new_label();
-        a.emit_enter_frame()?;
+        a.emit_enter_frame();
         // ARG3 to words needed, cancelling the S_RESERVED of the GC check (the GC adds it).
-        a.emit(|e| e.sub_rr(ARG3, HTOP))?;
-        a.emit(|e| e.shr_ri(ARG3, 3))?;
-        a.emit(|e| e.lea(ARG2, qword_ptr(ARG3, -(arinsal_term::s_reserved() as i32))))?;
+        a.emit(|e| e.sub_rr(ARG3, HTOP));
+        a.emit(|e| e.shr_ri(ARG3, 3));
+        a.emit(|e| e.lea(ARG2, qword_ptr(ARG3, -(arinsal_term::s_reserved() as i32))));
         // Our return address in c_p->i, to tell where we crashed during GC.
         let ra_disp = match super::beam_asm::erts_frame_layout() {
             super::beam_asm::FrameLayout::Ra => 0,
             super::beam_asm::FrameLayout::FpRa => 8,
         };
-        a.emit(|e| e.mov_rm(RET, qword_ptr(arinsal_x64::enc::RSP, ra_disp)))?;
-        a.emit(|e| e.mov_mr(process_ref(process::I, 8), RET))?;
-        a.emit_enter_runtime(Update::STACK.union(Update::HEAP))?;
-        a.emit(|e| e.mov_rr(ARG1, C_P))?;
-        a.load_x_reg_array(ARG3)?;
-        a.emit(|e| e.mov_rr(ARG5D, FCALLS))?;
-        a.runtime_call(addr(erts_garbage_collect_nobump as *const ()))?;
-        a.emit(|e| e.sub_rr(FCALLS, RETD))?;
-        a.emit_leave_runtime(Update::STACK.union(Update::HEAP))?;
-        a.emit(|e| e.mov_rm(ARG1D, state))?;
-        a.emit(|e| e.test_ri(ARG1D, i64::from(ERTS_PSFLG_EXITING)))?;
-        a.short_jcc(CondCode::NE, exiting)?;
-        a.emit_leave_frame()?;
-        a.emit(|e| e.ret())?;
-        a.bind(exiting)?;
-        a.emit_unwind_frame()?;
+        a.emit(|e| e.mov_rm(RET, qword_ptr(arinsal_x64::enc::RSP, ra_disp)));
+        a.emit(|e| e.mov_mr(process_ref(process::I, 8), RET));
+        a.emit_enter_runtime(Update::STACK.union(Update::HEAP));
+        a.emit(|e| e.mov_rr(ARG1, C_P));
+        a.load_x_reg_array(ARG3);
+        a.emit(|e| e.mov_rr(ARG5D, FCALLS));
+        a.runtime_call(addr(erts_garbage_collect_nobump as *const ()));
+        a.emit(|e| e.sub_rr(FCALLS, RETD));
+        a.emit_leave_runtime(Update::STACK.union(Update::HEAP));
+        a.emit(|e| e.mov_rm(ARG1D, state));
+        a.emit(|e| e.test_ri(ARG1D, i64::from(ERTS_PSFLG_EXITING)));
+        a.short_jcc(CondCode::NE, exiting);
+        a.emit_leave_frame();
+        a.emit(|e| e.ret());
+        a.bind(exiting);
+        a.emit_unwind_frame();
         let do_schedule = self.label(GlobalLabels::DoSchedule);
-        self.asm.jmp(do_schedule)
+        self.asm.jmp(do_schedule);
     }
 
     /// `raise_exception_null_exp`: `raise_exception` without an MFA.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:338-341
     // (emit_raise_exception_null_exp), OTP-29.1.1.
-    fn emit_raise_exception_null_exp(&mut self) -> Result<(), AsmError> {
-        self.asm.mov_imm(ARG4, 0)?;
+    fn emit_raise_exception_null_exp(&mut self) {
+        self.asm.mov_imm(ARG4, 0);
         let label = self.label(GlobalLabels::RaiseException);
-        self.asm.jmp(label)
+        self.asm.jmp(label);
     }
 
     /// Throws from a global fragment: the return address on the machine stack, aligned to a
     /// CP, becomes the error address of a fake call frame.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:343-366 (emit_raise_exception),
     // OTP-29.1.1.
-    fn emit_raise_exception(&mut self) -> Result<(), AsmError> {
+    fn emit_raise_exception(&mut self) {
         const CPMASK: i64 = 3;
         let a = &mut self.asm;
-        a.emit(|e| e.pop_r(ARG2))?;
-        a.emit(|e| e.and_ri(ARG2, !CPMASK))?;
-        a.emit(|e| e.push_r(ARG2))?;
+        a.emit(|e| e.pop_r(ARG2));
+        a.emit(|e| e.and_ri(ARG2, !CPMASK));
+        a.emit(|e| e.push_r(ARG2));
         if super::beam_asm::erts_frame_layout() == super::beam_asm::FrameLayout::FpRa {
-            a.emit(|e| e.push_r(super::beam_asm::register::FRAME_POINTER))?;
+            a.emit(|e| e.push_r(super::beam_asm::register::FRAME_POINTER));
         }
         let label = self.label(GlobalLabels::RaiseExceptionShared);
-        self.asm.jmp(label)
+        self.asm.jmp(label);
     }
 
     /// Ends a process whose exception has no handler: `handle_error` with no error address
     /// and no MFA; a null handler schedules out.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:304-323 (emit_process_exit),
     // OTP-29.1.1.
-    fn emit_process_exit(&mut self) -> Result<(), AsmError> {
+    fn emit_process_exit(&mut self) {
         let spec = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
         let a = &mut self.asm;
-        a.emit_enter_runtime(spec)?;
-        a.emit(|e| e.mov_rr(ARG1, C_P))?;
-        a.mov_imm(ARG2, 0)?;
-        a.mov_imm(ARG4, 0)?;
-        a.load_x_reg_array(ARG3)?;
-        a.runtime_call(addr(handle_error as *const ()))?;
-        a.emit_leave_runtime(spec)?;
-        a.emit(|e| e.test_rr(RET, RET))?;
+        a.emit_enter_runtime(spec);
+        a.emit(|e| e.mov_rr(ARG1, C_P));
+        a.mov_imm(ARG2, 0);
+        a.mov_imm(ARG4, 0);
+        a.load_x_reg_array(ARG3);
+        a.runtime_call(addr(handle_error as *const ()));
+        a.emit_leave_runtime(spec);
+        a.emit(|e| e.test_rr(RET, RET));
         let do_schedule = self.label(GlobalLabels::DoSchedule);
-        self.asm.jcc(CondCode::E, do_schedule)?;
+        self.asm.jcc(CondCode::E, do_schedule);
         // End of process.
-        self.asm.emit(|e| e.ud2())
+        self.asm.emit(|e| e.ud2());
     }
 
     /// Resolves the exception of `c_p` at error address `ARG2` (a CP or null) with MFA `ARG4`
     /// to its handler and continues there, or schedules out without one.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:356-385
     // (emit_raise_exception_shared), OTP-29.1.1.
-    fn emit_raise_exception_shared(&mut self) -> Result<(), AsmError> {
+    fn emit_raise_exception_shared(&mut self) {
         const CPMASK: i64 = 3;
         let a = &mut self.asm;
         let crash = a.new_label();
-        a.emit_enter_runtime(Update::HEAP_ALLOC)?;
+        a.emit_enter_runtime(Update::HEAP_ALLOC);
         // The error address must be a valid CP or NULL.
-        a.emit(|e| e.test_ri(ARG2D, CPMASK))?;
-        a.short_jcc(CondCode::NE, crash)?;
+        a.emit(|e| e.test_ri(ARG2D, CPMASK));
+        a.short_jcc(CondCode::NE, crash);
         // ARG2 and ARG4 must be set prior to jumping here.
-        a.emit(|e| e.mov_rr(ARG1, C_P))?;
-        a.load_x_reg_array(ARG3)?;
-        a.runtime_call(addr(handle_error as *const ()))?;
-        a.emit_leave_runtime(Update::HEAP_ALLOC)?;
-        a.emit(|e| e.test_rr(RET, RET))?;
+        a.emit(|e| e.mov_rr(ARG1, C_P));
+        a.load_x_reg_array(ARG3);
+        a.runtime_call(addr(handle_error as *const ()));
+        a.emit_leave_runtime(Update::HEAP_ALLOC);
+        a.emit(|e| e.test_rr(RET, RET));
         let do_schedule = self.label(GlobalLabels::DoSchedule);
-        self.asm.jcc(CondCode::E, do_schedule)?;
-        self.asm.emit(|e| e.jmp_r(RET))?;
-        self.asm.bind(crash)?;
+        self.asm.jcc(CondCode::E, do_schedule);
+        self.asm.emit(|e| e.jmp_r(RET));
+        self.asm.bind(crash);
         // Error address is not a CP or NULL or ARG2 and ARG4 are unset.
-        self.asm.emit(|e| e.ud2())
+        self.asm.emit(|e| e.ud2());
     }
 
     /// `a.jmp(labels[target])`.
-    fn jmp_later_fragment(&mut self, target: GlobalLabels) -> Result<(), AsmError> {
+    fn jmp_later_fragment(&mut self, target: GlobalLabels) {
         let label = self.label(target);
         self.asm.jmp(label)
     }
@@ -881,82 +881,82 @@ impl BeamGlobalAssembler {
     /// ARG3 = return address, `current_label + TEST_YIELD_RETURN_OFFSET`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3204-3215
     // (emit_i_test_yield_shared), OTP-29.1.1.
-    pub fn emit_i_test_yield_shared(&mut self) -> Result<(), AsmError> {
+    pub fn emit_i_test_yield_shared(&mut self) {
         let mfa_offset =
             -(test_yield_return_offset() as i32) - core::mem::size_of::<ErtsCodeMfa>() as i32;
         let arity_offset = core::mem::offset_of!(ErtsCodeMfa, arity) as i32;
         let a = &mut self.asm;
-        a.emit(|e| e.lea(ARG2, qword_ptr(ARG3, mfa_offset)))?;
-        a.emit(|e| e.mov_mr(process_ref(process::CURRENT, 8), ARG2))?;
-        a.emit(|e| e.movzx_rm(ARG2D, arinsal_x64::enc::byte_ptr(ARG2, arity_offset)))?;
-        a.emit(|e| e.mov_mr(process_ref(process::ARITY, 1), ARG2.r8()))?;
-        self.jmp_later_fragment(GlobalLabels::ContextSwitchSimplified)
+        a.emit(|e| e.lea(ARG2, qword_ptr(ARG3, mfa_offset)));
+        a.emit(|e| e.mov_mr(process_ref(process::CURRENT, 8), ARG2));
+        a.emit(|e| e.movzx_rm(ARG2D, arinsal_x64::enc::byte_ptr(ARG2, arity_offset)));
+        a.emit(|e| e.mov_mr(process_ref(process::ARITY, 1), ARG2.r8()));
+        self.jmp_later_fragment(GlobalLabels::ContextSwitchSimplified);
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:275-284
     // (emit_handle_element_error), OTP-29.1.1.
-    fn emit_handle_element_error(&mut self) -> Result<(), AsmError> {
+    fn emit_handle_element_error(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1))?;
-        a.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG2))?;
-        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARG as i64))?;
-        a.emit(|e| e.mov_ri(ARG4, mfa_address(&ELEMENT_MFA) as i64))?;
-        self.jmp_later_fragment(GlobalLabels::RaiseException)
+        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1));
+        a.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG2));
+        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARG as i64));
+        a.emit(|e| e.mov_ri(ARG4, mfa_address(&ELEMENT_MFA) as i64));
+        self.jmp_later_fragment(GlobalLabels::RaiseException);
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:513-520 (emit_handle_hd_error),
     // OTP-29.1.1.
-    fn emit_handle_hd_error(&mut self) -> Result<(), AsmError> {
+    fn emit_handle_hd_error(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET))?;
-        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARG as i64))?;
-        a.emit(|e| e.mov_ri(ARG4, mfa_address(&HD_MFA) as i64))?;
-        self.jmp_later_fragment(GlobalLabels::RaiseException)
+        a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARG as i64));
+        a.emit(|e| e.mov_ri(ARG4, mfa_address(&HD_MFA) as i64));
+        self.jmp_later_fragment(GlobalLabels::RaiseException);
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:598-606
     // (emit_handle_map_get_badkey), OTP-29.1.1.
-    fn emit_handle_map_get_badkey(&mut self) -> Result<(), AsmError> {
+    fn emit_handle_map_get_badkey(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG2))?;
-        a.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG1))?;
-        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADKEY as i64))?;
-        a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), ARG2))?;
-        a.emit(|e| e.mov_ri(ARG4, mfa_address(&MAP_GET_BADKEY_MFA) as i64))?;
-        self.jmp_later_fragment(GlobalLabels::RaiseException)
+        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG2));
+        a.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG1));
+        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADKEY as i64));
+        a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), ARG2));
+        a.emit(|e| e.mov_ri(ARG4, mfa_address(&MAP_GET_BADKEY_MFA) as i64));
+        self.jmp_later_fragment(GlobalLabels::RaiseException);
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:588-596
     // (emit_handle_map_get_badmap), OTP-29.1.1.
-    fn emit_handle_map_get_badmap(&mut self) -> Result<(), AsmError> {
+    fn emit_handle_map_get_badmap(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG2))?;
-        a.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG1))?;
-        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADMAP as i64))?;
-        a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), ARG1))?;
-        a.emit(|e| e.mov_ri(ARG4, mfa_address(&MAP_GET_BADMAP_MFA) as i64))?;
-        self.jmp_later_fragment(GlobalLabels::RaiseException)
+        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG2));
+        a.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG1));
+        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADMAP as i64));
+        a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), ARG1));
+        a.emit(|e| e.mov_ri(ARG4, mfa_address(&MAP_GET_BADMAP_MFA) as i64));
+        self.jmp_later_fragment(GlobalLabels::RaiseException);
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:693-701
     // (emit_handle_map_size_error), OTP-29.1.1.
-    fn emit_handle_map_size_error(&mut self) -> Result<(), AsmError> {
+    fn emit_handle_map_size_error(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET))?;
-        a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), RET))?;
-        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADMAP as i64))?;
-        a.emit(|e| e.mov_ri(ARG4, mfa_address(&MAP_SIZE_MFA) as i64))?;
-        self.jmp_later_fragment(GlobalLabels::RaiseException)
+        a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+        a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), RET));
+        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADMAP as i64));
+        a.emit(|e| e.mov_ri(ARG4, mfa_address(&MAP_SIZE_MFA) as i64));
+        self.jmp_later_fragment(GlobalLabels::RaiseException);
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_guard_bifs.cpp:842-849 (emit_handle_node_error),
     // OTP-29.1.1.
-    fn emit_handle_node_error(&mut self) -> Result<(), AsmError> {
+    fn emit_handle_node_error(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1))?;
-        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARG as i64))?;
-        a.emit(|e| e.mov_ri(ARG4, mfa_address(&NODE_MFA) as i64))?;
-        self.jmp_later_fragment(GlobalLabels::RaiseException)
+        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1));
+        a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARG as i64));
+        a.emit(|e| e.mov_ri(ARG4, mfa_address(&NODE_MFA) as i64));
+        self.jmp_later_fragment(GlobalLabels::RaiseException);
     }
 }
 
@@ -1132,7 +1132,7 @@ mod tests {
             eprintln!("skipping byte comparison: GNU binutils unavailable");
             return;
         }
-        let ga = BeamGlobalAssembler::new(ProcessOffsets::ERTS_X86_64).unwrap();
+        let ga = BeamGlobalAssembler::new(ProcessOffsets::ERTS_X86_64);
         let code = ga.asm.a.bytes(Section::Code);
         let mut ranges = ga.ranges();
         let line_bp_index = ranges
@@ -1297,9 +1297,8 @@ mod tests {
         std::env::set_current_dir(&output_dir).unwrap();
         let _restore = RestoreCurrentDir(previous_dir);
 
-        let mut ga =
-            BeamGlobalAssembler::new_with_logger(ProcessOffsets::ERTS_X86_64, true).unwrap();
-        ga.codegen().unwrap();
+        let mut ga = BeamGlobalAssembler::new_with_logger(ProcessOffsets::ERTS_X86_64, true);
+        ga.codegen();
         let dump = std::fs::read_to_string("beam_asm_global.asm").unwrap();
         assert!(dump.starts_with("    align 8\nglobal::apply_fun_shared:\n"));
         assert!(dump.contains("global::handle_element_error:"));
@@ -1374,7 +1373,7 @@ mod tests {
             eprintln!("skipping byte comparison: GNU binutils unavailable");
             return;
         };
-        let ga = BeamGlobalAssembler::new(ProcessOffsets::ERTS_X86_64).unwrap();
+        let ga = BeamGlobalAssembler::new(ProcessOffsets::ERTS_X86_64);
         let code = ga.asm.a.bytes(Section::Code);
         let (_, range) = ga
             .ranges()
@@ -1459,7 +1458,7 @@ mod tests {
             eprintln!("skipping byte comparison: GNU binutils unavailable");
             return;
         };
-        let ga = BeamGlobalAssembler::new(ProcessOffsets::ERTS_X86_64).unwrap();
+        let ga = BeamGlobalAssembler::new(ProcessOffsets::ERTS_X86_64);
         let code = ga.asm.a.bytes(Section::Code);
         let (_, range) = ga
             .ranges()

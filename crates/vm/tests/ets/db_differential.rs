@@ -63,7 +63,15 @@ fn match_self_pushes_the_process_id() {
         .unwrap()
         .unwrap();
     // `self->common.id`: the empty process has the invalid pid.
-    assert_eq!(result.word(), process.heap.abi.self_pid);
+    assert_eq!(
+        result.word(),
+        process
+            .heap
+            .abi
+            .common
+            .id
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
 }
 
 #[test]

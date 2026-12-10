@@ -368,7 +368,13 @@ pub(crate) struct EnvHeap {
 impl EnvHeap {
     // Port of erts/emulator/beam/erl_nif.c (enif_self), OTP-29.1.1.
     fn process_pid(&self) -> Option<Term> {
-        let id = term(self.proc_ref().abi.self_pid);
+        let id = term(
+            self.proc_ref()
+                .abi
+                .common
+                .id
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         (id.is_pid() && id != arinsal_term::ptab::INVALID_PID).then_some(id)
     }
 

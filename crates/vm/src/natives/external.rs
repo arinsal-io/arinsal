@@ -26,22 +26,20 @@ use arinsal_term::dist_ext::{
 use arinsal_term::raw::BinRef;
 use arinsal_term::{HeapReservation, MagicBin, Term, TermBuilder, TermError, atoms};
 
-static TERM_TO_BINARY_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static BINARY_TO_TERM_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static TERM_TO_BINARY_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
+static BINARY_TO_TERM_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
 /// Initialize `term_to_binary_trap_export` and `binary_to_term_trap_export`.
 // Port of erts/emulator/beam/external.c:124-133 (`erts_init_external`), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &TERM_TO_BINARY_TRAP_EXPORT,
         "erts_internal",
         "term_to_binary_trap",
         1,
         crate::bif_table::bif!(term_to_binary_trap_1),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &BINARY_TO_TERM_TRAP_EXPORT,
         "erts_internal",
         "binary_to_term_trap",
@@ -51,15 +49,11 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn term_to_binary_trap_export() -> &'static arinsal_term::ExportEntry {
-    TERM_TO_BINARY_TRAP_EXPORT
-        .get()
-        .expect("term_to_binary_trap_export initialized by erl_init")
+    TERM_TO_BINARY_TRAP_EXPORT.get()
 }
 
 fn binary_to_term_trap_export() -> &'static arinsal_term::ExportEntry {
-    BINARY_TO_TERM_TRAP_EXPORT
-        .get()
-        .expect("binary_to_term_trap_export initialized by erl_init")
+    BINARY_TO_TERM_TRAP_EXPORT.get()
 }
 
 /// The BIF error of a failure of either layer.

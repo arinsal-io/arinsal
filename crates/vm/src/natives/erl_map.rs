@@ -24,13 +24,12 @@ use arinsal_term::{
 mod raw;
 use raw::MapBuildWalk;
 
-static MAPS_MERGE_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static MAPS_MERGE_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
 /// Initialize the private map merge continuation export.
 // Port of erts/emulator/beam/erl_map.c (hashmap_merge_trap_export initialization), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &MAPS_MERGE_TRAP_EXPORT,
         "maps",
         "merge_trap",
@@ -40,9 +39,7 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn maps_merge_trap_export() -> &'static arinsal_term::ExportEntry {
-    MAPS_MERGE_TRAP_EXPORT
-        .get()
-        .expect("hashmap_merge_trap_export initialized by erl_init")
+    MAPS_MERGE_TRAP_EXPORT.get()
 }
 
 /// `sizeof(erts_ycf_trap_driver_state_holder)` on a 64-bit build: the magic binary's

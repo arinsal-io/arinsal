@@ -109,6 +109,15 @@ impl BeamOpAllocator {
         self.free = Some(id);
     }
 
+    /// `op->op` alone, read without a reference to the operation: `beam_load_report_error`
+    /// names the generic instruction while `beam_load_emit_op` holds its operands.
+    #[inline(always)]
+    pub(crate) fn opcode(&self, id: OpId) -> i32 {
+        // SAFETY: `id` was made by this allocator, whose blocks stay until `dtor`; the field is
+        // read through the raw pointer, so no reference overlaps a live view of the operands.
+        unsafe { std::ptr::addr_of!((*id.0.as_ptr()).op).read() }
+    }
+
     /// `*op`.
     #[inline(always)]
     pub(crate) fn op(&self, id: OpId) -> &BeamOp {

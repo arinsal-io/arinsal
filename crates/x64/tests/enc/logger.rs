@@ -8,14 +8,13 @@ fn emission_logger_matches_asmjit_text() {
     asm.enable_logger();
     let label = asm.new_label();
     asm.comment("test comment");
-    asm.bind(label).unwrap();
-    asm.emit(|emitter| emitter.mov_rr(RAX, RBX)).unwrap();
-    asm.emit(|emitter| emitter.mov_rm(RCX, qword_ptr(RBX, 16)))
-        .unwrap();
-    asm.emit(|emitter| emitter.test_ri(DIL, 2)).unwrap();
-    asm.jcc_short(4, label).unwrap();
-    asm.embed(&[0x66, 0x90]).unwrap();
-    asm.align(8).unwrap();
+    asm.bind(label);
+    asm.emit(|emitter| emitter.mov_rr(RAX, RBX));
+    asm.emit(|emitter| emitter.mov_rm(RCX, qword_ptr(RBX, 16)));
+    asm.emit(|emitter| emitter.test_ri(DIL, 2));
+    asm.jcc_short(4, label);
+    asm.embed(&[0x66, 0x90]);
+    asm.align(8);
 
     assert_eq!(
         asm.logger_text(),

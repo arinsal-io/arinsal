@@ -23,6 +23,15 @@ pub enum Section {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Label(u32);
 
+/// asmjit's `Label()`: a label no code holder allocated (`Globals::kInvalidId`); binding or
+/// using it is an error for the error handler.
+// Port of erts/emulator/asmjit/core/operand.h (Label::Label()), OTP-29.1.1.
+impl Default for Label {
+    fn default() -> Self {
+        Self(u32::MAX)
+    }
+}
+
 /// A section-relative label position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LabelLocation {
@@ -323,6 +332,9 @@ pub enum BufferError {
     InvalidRelocation,
     /// Arithmetic overflow while laying out sections.
     LayoutOverflow,
+    /// An argument is out of range (asmjit `kErrorInvalidArgument`), e.g. a `set_offset`
+    /// past the end of the section.
+    InvalidArgument,
 }
 
 impl fmt::Display for BufferError {
@@ -559,7 +571,7 @@ impl CodeBuffer {
 
     /// Binds a label at the current section offset and resolves its pending local references.
     // Port of erts/emulator/asmjit/core/codeholder.cpp:874 (CodeHolder::bind_label), OTP-29.1.1.
-    pub fn bind(&mut self, label: Label) -> Result<(), BufferError> {
+    fn try_bind(&mut self, label: Label) -> Result<(), BufferError> {
         let index = label.0 as usize;
         let state = *self
             .labels
@@ -617,8 +629,7 @@ impl CodeBuffer {
     }
 
     /// Emits an instruction or sequence of instructions through the one x86 [`Emitter`].
-    #[inline(always)]
-    pub fn emit<F>(&mut self, encode: F) -> Result<(), BufferError>
+    fn try_emit<F>(&mut self, encode: F) -> Result<(), BufferError>
     where
         F: FnOnce(&mut Emitter) -> Result<(), EncodeError>,
     {
@@ -631,6 +642,255 @@ impl CodeBuffer {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn bind(&mut self, label: Label) {
+        if let Err(error) = self.try_bind(label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// `set_offset(offset)`: moves the cursor of the code section back to `offset`; the next
+    /// instruction is written there.
+    // Port of erts/emulator/asmjit/core/assembler.cpp (BaseAssembler::set_offset),
+    // OTP-29.1.1.
+    pub fn set_offset(&mut self, offset: usize) {
+        if self.active != Section::Code {
+            self.handle_error(BufferError::CodeSectionRequired);
+        } else if offset > self.code.len() {
+            self.handle_error(BufferError::InvalidArgument);
+        } else {
+            self.code.truncate(offset);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline(always)]
+    pub fn emit<F>(&mut self, encode: F)
+    where
+        F: FnOnce(&mut Emitter) -> Result<(), EncodeError>,
+    {
+        if let Err(error) = self.try_emit(encode) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn emit_rip_label<F>(&mut self, label: Label, encode: F)
+    where
+        F: FnOnce(&mut Emitter) -> Result<(), EncodeError>,
+    {
+        if let Err(error) = self.try_emit_rip_label(label, encode) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn jmp(&mut self, label: Label) {
+        if let Err(error) = self.try_jmp(label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn jmp_near(&mut self, label: Label) {
+        if let Err(error) = self.try_jmp_near(label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn jmp_short(&mut self, label: Label) {
+        if let Err(error) = self.try_jmp_short(label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn call(&mut self, label: Label) {
+        if let Err(error) = self.try_call(label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn jcc(&mut self, condition: u8, label: Label) {
+        if let Err(error) = self.try_jcc(condition, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn jcc_near(&mut self, condition: u8, label: Label) {
+        if let Err(error) = self.try_jcc_near(condition, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn jcc_short(&mut self, condition: u8, label: Label) {
+        if let Err(error) = self.try_jcc_short(condition, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn call_external(&mut self, address: u64) -> usize {
+        let at = self.offset();
+        self.try_call_external(address).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn jmp_external(&mut self, address: u64) -> usize {
+        let at = self.offset();
+        self.try_jmp_external(address).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn jcc_external(&mut self, condition: u8, address: u64) -> usize {
+        let at = self.offset();
+        self.try_jcc_external(condition, address)
+            .unwrap_or_else(|error| {
+                self.handle_error(error);
+                at
+            })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn embed(&mut self, bytes: &[u8]) -> usize {
+        let at = self.offset();
+        self.try_embed(bytes).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn embed_u8(&mut self, value: u8) -> usize {
+        let at = self.offset();
+        self.try_embed_u8(value).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn embed_u16(&mut self, value: u16) -> usize {
+        let at = self.offset();
+        self.try_embed_u16(value).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn embed_u32(&mut self, value: u32) -> usize {
+        let at = self.offset();
+        self.try_embed_u32(value).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn embed_u64(&mut self, value: u64) -> usize {
+        let at = self.offset();
+        self.try_embed_u64(value).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    #[inline]
+    pub fn embed_f64(&mut self, value: f64) -> usize {
+        let at = self.offset();
+        self.try_embed_f64(value).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn embed_label(&mut self, label: Label) -> usize {
+        let at = self.offset();
+        self.try_embed_label(label).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn embed_external(&mut self, address: u64) -> usize {
+        let at = self.offset();
+        self.try_embed_external(address).unwrap_or_else(|error| {
+            self.handle_error(error);
+            at
+        })
+    }
+
+    /// Reports a failure to [`Self::handle_error`] instead of returning it (asmjit
+    /// `report_error` with erts' error handler installed).
+    pub fn align(&mut self, alignment: usize) {
+        if let Err(error) = self.try_align(alignment) {
+            self.handle_error(error);
+        }
+    }
+
+    /// The error handler erts installs on its code holder (`code.set_error_handler(this)`):
+    /// asmjit's `report_error` hands every assembler or label error to it, and emission goes
+    /// on. The failure is written into the logged text as a comment, and only a debug build
+    /// stops on it (`ASSERT`).
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:151-160 (BeamAssemblerCommon::
+    // handleError) and erts/emulator/asmjit/core/emitter.cpp:124-136 (BaseEmitter::
+    // _report_error), OTP-29.1.1.
+    #[cold]
+    #[inline(never)]
+    fn handle_error(&mut self, error: BufferError) {
+        self.comment(&error.to_string());
+        debug_assert!(false, "Failed to encode instruction: {error}");
     }
 
     /// Attaches a fresh AsmJit-format logger to this buffer's emitter.
@@ -659,7 +919,7 @@ impl CodeBuffer {
     /// The callback must emit a RIP-relative memory operand using `Mem::rip`; the displacement
     /// and end offsets come from [`Emitter::last_rip_fixup`], including a trailing immediate.
     // Port of asmjit x86assembler.cpp `EmitModSib`, kX86MemInfo_BaseLabel, OTP-29.1.1.
-    pub fn emit_rip_label<F>(&mut self, label: Label, encode: F) -> Result<(), BufferError>
+    fn try_emit_rip_label<F>(&mut self, label: Label, encode: F) -> Result<(), BufferError>
     where
         F: FnOnce(&mut Emitter) -> Result<(), EncodeError>,
     {
@@ -668,7 +928,7 @@ impl CodeBuffer {
             return Err(BufferError::CodeSectionRequired);
         }
         let old_len = self.code.len();
-        self.emit(encode)?;
+        self.try_emit(encode)?;
         let Some(RipFixup { disp_at, end }) = self.code.last_rip_fixup() else {
             self.code.truncate(old_len);
             return Err(BufferError::MissingRipFixup);
@@ -701,26 +961,22 @@ impl CodeBuffer {
 
     /// Emits a `jmp` to a label, selecting short only for a bound in-range target.
     // Port of asmjit `EmitJmpCall`, OTP-29.1.1. Unbound labels are emitted as rel32.
-    #[inline]
-    pub fn jmp(&mut self, label: Label) -> Result<(), BufferError> {
+    fn try_jmp(&mut self, label: Label) -> Result<(), BufferError> {
         self.branch(BranchKind::Jump, BranchWidth::Auto, label)
     }
 
     /// Emits a near `jmp rel32` to a label.
-    #[inline]
-    pub fn jmp_near(&mut self, label: Label) -> Result<(), BufferError> {
+    fn try_jmp_near(&mut self, label: Label) -> Result<(), BufferError> {
         self.branch(BranchKind::Jump, BranchWidth::Near, label)
     }
 
     /// Emits a short `jmp rel8` to a label.
-    #[inline]
-    pub fn jmp_short(&mut self, label: Label) -> Result<(), BufferError> {
+    fn try_jmp_short(&mut self, label: Label) -> Result<(), BufferError> {
         self.branch(BranchKind::Jump, BranchWidth::Short, label)
     }
 
     /// Emits a `call rel32` to a label.
-    #[inline]
-    pub fn call(&mut self, label: Label) -> Result<(), BufferError> {
+    fn try_call(&mut self, label: Label) -> Result<(), BufferError> {
         self.branch(BranchKind::Call, BranchWidth::Near, label)
     }
 
@@ -728,22 +984,19 @@ impl CodeBuffer {
     ///
     /// `condition` is the x86 condition-code nibble (the `CondCode` enum is being added with the
     /// condition instruction family).
-    #[inline]
-    pub fn jcc(&mut self, condition: u8, label: Label) -> Result<(), BufferError> {
+    fn try_jcc(&mut self, condition: u8, label: Label) -> Result<(), BufferError> {
         self.check_condition(condition)?;
         self.branch(BranchKind::Conditional(condition), BranchWidth::Auto, label)
     }
 
     /// Emits a near conditional branch (`0F 8x rel32`).
-    #[inline]
-    pub fn jcc_near(&mut self, condition: u8, label: Label) -> Result<(), BufferError> {
+    fn try_jcc_near(&mut self, condition: u8, label: Label) -> Result<(), BufferError> {
         self.check_condition(condition)?;
         self.branch(BranchKind::Conditional(condition), BranchWidth::Near, label)
     }
 
     /// Emits a short conditional branch (`7x rel8`).
-    #[inline]
-    pub fn jcc_short(&mut self, condition: u8, label: Label) -> Result<(), BufferError> {
+    fn try_jcc_short(&mut self, condition: u8, label: Label) -> Result<(), BufferError> {
         self.check_condition(condition)?;
         self.branch(
             BranchKind::Conditional(condition),
@@ -754,15 +1007,13 @@ impl CodeBuffer {
 
     /// `a.call(imm(address))` with the base address unknown: `REX call rel32` (6 bytes),
     /// relocated to a rel32 or to `call [rip+slot]` of the address table.
-    #[inline]
-    pub fn call_external(&mut self, address: u64) -> Result<usize, BufferError> {
+    fn try_call_external(&mut self, address: u64) -> Result<usize, BufferError> {
         self.address_entry_branch(0xe8, address)
     }
 
     /// `a.jmp(imm(address))` with the base address unknown: `REX jmp rel32` (6 bytes),
     /// relocated to a rel32 or to `jmp [rip+slot]` of the address table.
-    #[inline]
-    pub fn jmp_external(&mut self, address: u64) -> Result<usize, BufferError> {
+    fn try_jmp_external(&mut self, address: u64) -> Result<usize, BufferError> {
         self.address_entry_branch(0xe9, address)
     }
 
@@ -796,7 +1047,7 @@ impl CodeBuffer {
     }
 
     /// Emits an external near conditional branch and records its base-dependent relocation.
-    pub fn jcc_external(&mut self, condition: u8, address: u64) -> Result<usize, BufferError> {
+    fn try_jcc_external(&mut self, condition: u8, address: u64) -> Result<usize, BufferError> {
         self.check_condition(condition)?;
         self.external_branch(
             &[0x0f, 0x80 | condition],
@@ -1000,8 +1251,7 @@ impl CodeBuffer {
     // Port of asmjit core/assembler.cpp (BaseAssembler::embed) as used by
     // erts/emulator/beam/jit/x86/beam_asm.hpp (aligned_call, make_word_patch) and
     // beam_asm_module.cpp:108-141 (embed_vararg_rodata), OTP-29.1.1.
-    #[inline]
-    pub fn embed(&mut self, bytes: &[u8]) -> Result<usize, BufferError> {
+    fn try_embed(&mut self, bytes: &[u8]) -> Result<usize, BufferError> {
         let offset = self.store_bytes(bytes);
         if self.code.has_logger() {
             self.code.log_data("db", bytes);
@@ -1010,40 +1260,35 @@ impl CodeBuffer {
     }
 
     /// Embeds a byte in the active section.
-    #[inline]
-    pub fn embed_u8(&mut self, value: u8) -> Result<usize, BufferError> {
-        self.embed(&[value])
+    fn try_embed_u8(&mut self, value: u8) -> Result<usize, BufferError> {
+        self.try_embed(&[value])
     }
 
     /// Embeds a little-endian 16-bit value in the active section.
-    #[inline]
-    pub fn embed_u16(&mut self, value: u16) -> Result<usize, BufferError> {
+    fn try_embed_u16(&mut self, value: u16) -> Result<usize, BufferError> {
         self.embed_typed(&value.to_le_bytes(), "dw")
     }
 
     /// Embeds a little-endian 32-bit value in the active section.
-    #[inline]
-    pub fn embed_u32(&mut self, value: u32) -> Result<usize, BufferError> {
+    fn try_embed_u32(&mut self, value: u32) -> Result<usize, BufferError> {
         self.embed_typed(&value.to_le_bytes(), "dd")
     }
 
     /// Embeds a little-endian 64-bit value in the active section.
     // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:116-133 (`embed_uint64`), OTP-29.1.1.
-    #[inline]
-    pub fn embed_u64(&mut self, value: u64) -> Result<usize, BufferError> {
+    fn try_embed_u64(&mut self, value: u64) -> Result<usize, BufferError> {
         self.embed_typed(&value.to_le_bytes(), "dq")
     }
 
     /// Embeds an IEEE-754 double in the active section.
     // Port of erts/emulator/beam/jit/x86/instr_float.cpp:59-63 (`embed_double`), OTP-29.1.1.
-    #[inline]
-    pub fn embed_f64(&mut self, value: f64) -> Result<usize, BufferError> {
-        self.embed_u64(value.to_bits())
+    fn try_embed_f64(&mut self, value: f64) -> Result<usize, BufferError> {
+        self.try_embed_u64(value.to_bits())
     }
 
     /// Embeds an absolute 64-bit label address and records its relocation.
     // Port of x86 `BeamModuleAssembler::embed_vararg_rodata`, beam_asm_module.cpp:126-128.
-    pub fn embed_label(&mut self, label: Label) -> Result<usize, BufferError> {
+    fn try_embed_label(&mut self, label: Label) -> Result<usize, BufferError> {
         self.ensure_label(label)?;
         let offset = self.store_bytes(&[0; 8]);
         if self.code.has_logger() {
@@ -1062,7 +1307,7 @@ impl CodeBuffer {
     }
 
     /// Embeds an external absolute 64-bit address and records its relocation.
-    pub fn embed_external(&mut self, address: u64) -> Result<usize, BufferError> {
+    fn try_embed_external(&mut self, address: u64) -> Result<usize, BufferError> {
         let offset = self.store_bytes(&[0; 8]);
         if self.code.has_logger() {
             self.code
@@ -1081,7 +1326,7 @@ impl CodeBuffer {
 
     /// Aligns the active section using asmjit's code-NOP or data-`0xCC` fill pattern.
     // Port of erts/emulator/asmjit/x86/x86assembler.cpp:5025-5080 (Assembler::align), OTP-29.1.1.
-    pub fn align(&mut self, alignment: usize) -> Result<(), BufferError> {
+    fn try_align(&mut self, alignment: usize) -> Result<(), BufferError> {
         if alignment <= 1 {
             return Ok(());
         }
@@ -1259,13 +1504,13 @@ mod tests {
     fn bound_backward_jumps_shorten_and_unbound_forward_jumps_stay_near() {
         let mut buffer = CodeBuffer::new();
         let back = buffer.new_label();
-        buffer.emit(|emitter| emitter.mov_ri(EAX, 1)).unwrap();
-        buffer.bind(back).unwrap();
-        buffer.jmp(back).unwrap();
+        buffer.emit(|emitter| emitter.mov_ri(EAX, 1));
+        buffer.bind(back);
+        buffer.jmp(back);
         let forward = buffer.new_label();
-        buffer.jmp(forward).unwrap();
-        buffer.emit(|emitter| emitter.mov_ri(EAX, 2)).unwrap();
-        buffer.bind(forward).unwrap();
+        buffer.jmp(forward);
+        buffer.emit(|emitter| emitter.mov_ri(EAX, 2));
+        buffer.bind(forward);
         similar_asserts::assert_eq!(&buffer.bytes(Section::Code)[5..7], &[0xeb, 0xfe]);
         similar_asserts::assert_eq!(&buffer.bytes(Section::Code)[7..12], &[0xe9, 5, 0, 0, 0]);
     }
@@ -1274,17 +1519,17 @@ mod tests {
     fn local_condition_and_call_fixups_use_rel8_and_rel32() {
         let mut buffer = CodeBuffer::new();
         let target = buffer.new_label();
-        buffer.jcc(4, target).unwrap();
-        buffer.call(target).unwrap();
-        buffer.bind(target).unwrap();
+        buffer.jcc(4, target);
+        buffer.call(target);
+        buffer.bind(target);
         similar_asserts::assert_eq!(
             buffer.bytes(Section::Code),
             &[0x0f, 0x84, 5, 0, 0, 0, 0xe8, 0, 0, 0, 0]
         );
         let mut backwards = CodeBuffer::new();
         let target = backwards.new_label();
-        backwards.bind(target).unwrap();
-        backwards.jcc(5, target).unwrap();
+        backwards.bind(target);
+        backwards.jcc(5, target);
         similar_asserts::assert_eq!(backwards.bytes(Section::Code), &[0x75, 0xfe]);
     }
 
@@ -1292,10 +1537,8 @@ mod tests {
     fn rip_fixup_uses_emitter_offsets_and_mem_addend() {
         let mut buffer = CodeBuffer::new();
         let target = buffer.new_label();
-        buffer
-            .emit_rip_label(target, |emitter| emitter.mov_rm(RAX, Mem::rip(4, 8)))
-            .unwrap();
-        buffer.bind(target).unwrap();
+        buffer.emit_rip_label(target, |emitter| emitter.mov_rm(RAX, Mem::rip(4, 8)));
+        buffer.bind(target);
         similar_asserts::assert_eq!(&buffer.bytes(Section::Code)[3..7], &[4, 0, 0, 0]);
     }
 
@@ -1303,12 +1546,10 @@ mod tests {
     fn rip_fixup_resolves_across_code_and_data_sections() {
         let mut buffer = CodeBuffer::new();
         let target = buffer.new_label();
-        buffer
-            .emit_rip_label(target, |emitter| emitter.mov_rm(RAX, Mem::rip(3, 8)))
-            .unwrap();
+        buffer.emit_rip_label(target, |emitter| emitter.mov_rm(RAX, Mem::rip(3, 8)));
         buffer.select(Section::Data);
-        buffer.bind(target).unwrap();
-        buffer.embed_u64(9).unwrap();
+        buffer.bind(target);
+        buffer.embed_u64(9);
         let finalized = buffer.finish().unwrap();
         similar_asserts::assert_eq!(&finalized.code[3..7], &[3, 0, 0, 0]);
     }
@@ -1319,17 +1560,15 @@ mod tests {
         let data = buffer.new_label();
         let local = buffer.new_label();
         let next = buffer.new_label();
-        buffer
-            .emit_rip_label(data, |emitter| emitter.mov_rm(RAX, Mem::rip(0, 8)))
-            .unwrap();
-        buffer.jmp(local).unwrap();
-        buffer.bind(local).unwrap();
-        buffer.jmp(next).unwrap();
-        buffer.bind(next).unwrap();
+        buffer.emit_rip_label(data, |emitter| emitter.mov_rm(RAX, Mem::rip(0, 8)));
+        buffer.jmp(local);
+        buffer.bind(local);
+        buffer.jmp(next);
+        buffer.bind(next);
         similar_asserts::assert_eq!(buffer.fixups.len(), 2);
 
         buffer.select(Section::Data);
-        buffer.bind(data).unwrap();
+        buffer.bind(data);
         let finalized = buffer.finish().unwrap();
         similar_asserts::assert_eq!(
             finalized.code,
@@ -1343,15 +1582,15 @@ mod tests {
     fn sections_align_and_embed_integer_double_and_label_data() {
         let mut buffer = CodeBuffer::new();
         let label = buffer.new_label();
-        buffer.emit(|emitter| emitter.mov_ri(EAX, 1)).unwrap();
+        buffer.emit(|emitter| emitter.mov_ri(EAX, 1));
         buffer.select(Section::Data);
-        buffer.embed_u8(0xaa).unwrap();
-        buffer.align(8).unwrap();
-        buffer.embed_f64(1.5).unwrap();
-        buffer.embed_u64(9).unwrap();
-        buffer.embed_label(label).unwrap();
+        buffer.embed_u8(0xaa);
+        buffer.align(8);
+        buffer.embed_f64(1.5);
+        buffer.embed_u64(9);
+        buffer.embed_label(label);
         buffer.select(Section::Code);
-        buffer.bind(label).unwrap();
+        buffer.bind(label);
         let finalized = buffer.finish().unwrap();
         similar_asserts::assert_eq!(finalized.data_offset, 8);
         similar_asserts::assert_eq!(
@@ -1368,11 +1607,11 @@ mod tests {
     #[test]
     fn external_branch_and_address_relocations_use_final_image_base() {
         let mut buffer = CodeBuffer::new();
-        buffer.call_external(0x1010).unwrap();
-        buffer.jmp_external(0x1020).unwrap();
-        buffer.jcc_external(4, 0x1030).unwrap();
+        buffer.call_external(0x1010);
+        buffer.jmp_external(0x1020);
+        buffer.jcc_external(4, 0x1030);
         buffer.select(Section::Data);
-        buffer.embed_external(0x1040).unwrap();
+        buffer.embed_external(0x1040);
         let mut finalized = buffer.finish().unwrap();
         finalized.relocate(0x1000).unwrap();
         // asmjit keeps the REX prefix of a call/jmp whose target is within rel32 reach.
@@ -1389,9 +1628,9 @@ mod tests {
     fn far_external_calls_use_the_address_table() {
         let far = 0x7f00_0000_0000_u64;
         let mut buffer = CodeBuffer::new();
-        buffer.call_external(far).unwrap();
-        buffer.jmp_external(far).unwrap();
-        buffer.call_external(0x2000).unwrap();
+        buffer.call_external(far);
+        buffer.jmp_external(far);
+        buffer.call_external(0x2000);
         let mut finalized = buffer.finish().unwrap();
         assert_eq!(finalized.address_table, [far, 0x2000]);
         assert_eq!(finalized.address_table_offset, 24);
@@ -1411,12 +1650,12 @@ mod tests {
     fn alignment_and_section_errors_leave_bytes_unchanged() {
         let mut buffer = CodeBuffer::new();
         assert!(matches!(
-            buffer.align(128),
+            buffer.try_align(128),
             Err(BufferError::InvalidAlignment(128))
         ));
         buffer.select(Section::Data);
         assert!(matches!(
-            buffer.emit(|emitter| emitter.mov_ri(EAX, 1)),
+            buffer.try_emit(|emitter| emitter.mov_ri(EAX, 1)),
             Err(BufferError::CodeSectionRequired)
         ));
         assert!(buffer.bytes(Section::Code).is_empty());
@@ -1427,13 +1666,13 @@ mod tests {
     #[test]
     fn embed_writes_the_active_section() {
         let mut buffer = CodeBuffer::new();
-        buffer.emit(|emitter| emitter.nop()).unwrap();
-        assert_eq!(buffer.embed(&[0x66, 0x90]).unwrap(), 1);
+        buffer.emit(|emitter| emitter.nop());
+        assert_eq!(buffer.embed(&[0x66, 0x90]), 1);
         let label = buffer.new_label();
-        buffer.bind(label).unwrap();
-        assert_eq!(buffer.embed_label(label).unwrap(), 3);
+        buffer.bind(label);
+        assert_eq!(buffer.embed_label(label), 3);
         buffer.select(Section::Data);
-        assert_eq!(buffer.embed_u8(7).unwrap(), 0);
+        assert_eq!(buffer.embed_u8(7), 0);
         let mut finalized = buffer.finish().unwrap();
         finalized.relocate(0x1000).unwrap();
         assert_eq!(&finalized.code[..3], &[0x90, 0x66, 0x90]);
@@ -1444,8 +1683,8 @@ mod tests {
     #[test]
     fn code_alignment_uses_asmjit_optimized_nop_sequences() {
         let mut buffer = CodeBuffer::new();
-        buffer.emit(|emitter| emitter.mov_ri(EAX, 1)).unwrap();
-        buffer.align(8).unwrap();
+        buffer.emit(|emitter| emitter.mov_ri(EAX, 1));
+        buffer.align(8);
         similar_asserts::assert_eq!(&buffer.bytes(Section::Code)[5..], &[0x0f, 0x1f, 0x00]);
     }
 
@@ -1453,13 +1692,13 @@ mod tests {
     fn bound_short_branch_range_is_checked_before_emission() {
         let mut buffer = CodeBuffer::new();
         let target = buffer.new_label();
-        buffer.jmp_short(target).unwrap();
+        buffer.jmp_short(target);
         for value in 0..26 {
-            buffer.emit(|emitter| emitter.mov_ri(EAX, value)).unwrap();
+            buffer.emit(|emitter| emitter.mov_ri(EAX, value));
         }
         let before_bind = buffer.bytes(Section::Code).to_vec();
         assert!(matches!(
-            buffer.bind(target),
+            buffer.try_bind(target),
             Err(BufferError::DisplacementOutOfRange { width: 1, .. })
         ));
         similar_asserts::assert_eq!(buffer.bytes(Section::Code), before_bind);
@@ -1470,10 +1709,10 @@ mod tests {
         let mut buffer = CodeBuffer::new();
         let label = buffer.new_label();
         buffer.select(Section::Data);
-        buffer.embed_label(label).unwrap();
-        buffer.embed_external(0x1234).unwrap();
+        buffer.embed_label(label);
+        buffer.embed_external(0x1234);
         buffer.select(Section::Code);
-        buffer.bind(label).unwrap();
+        buffer.bind(label);
         let finalized = buffer.finish().unwrap();
         assert!(matches!(
             finalized.relocations[0].kind,

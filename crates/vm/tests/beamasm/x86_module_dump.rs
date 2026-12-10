@@ -28,9 +28,9 @@ use std::sync::OnceLock;
 use arinsal_beamasm::beam_asm_module::BeamModuleAssembler;
 use arinsal_beamasm::common::args::ArgVal;
 use arinsal_beamasm::jdump::{
-    DumpFunction, TEST_FUNCTION_POINTER, asmjit_align_nop_bytes, dump_functions,
-    erts_boot_atom_names, erts_dump, erts_dump_boot_args, erts_to_arinsal,
-    first_mismatch_with_global_jumps_at, gnu_as, parse_align_directive,
+    DumpComparison, DumpFunction, TEST_FUNCTION_POINTER, asmjit_align_nop_bytes, dump_functions,
+    erts_boot_atom_names, erts_dump, erts_dump_boot_args, erts_to_arinsal, first_dump_mismatches,
+    gnu_as, parse_align_directive,
 };
 use arinsal_term::{Term, global_atoms};
 
@@ -224,8 +224,7 @@ fn assemble_nif_stub(dump_function: &DumpFunction) -> Result<(Vec<u8>, Vec<OpSpa
         });
     };
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-    ba.emit_aligned_label(ArgVal::label(1), ArgVal::word(8))
-        .map_err(|error| format!("aligned_label: {error:?}"))?;
+    ba.emit_aligned_label(ArgVal::label(1), ArgVal::word(8));
     push(&ba, "aligned_label_Lt", start);
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
     ba.emit_i_func_info(
@@ -233,24 +232,20 @@ fn assemble_nif_stub(dump_function: &DumpFunction) -> Result<(Vec<u8>, Vec<OpSpa
         ArgVal::immed(atom_word(module.0)),
         ArgVal::immed(atom_word(function.0)),
         ArgVal::word(arity),
-    )
-    .map_err(|error| format!("i_func_info: {error:?}"))?;
+    );
     push(&ba, "i_func_info_IaaI", start);
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-    ba.emit_aligned_label(ArgVal::label(2), ArgVal::word(8))
-        .map_err(|error| format!("aligned_label: {error:?}"))?;
+    ba.emit_aligned_label(ArgVal::label(2), ArgVal::word(8));
     push(&ba, "aligned_label_Lt", start);
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-    ba.emit_i_breakpoint_trampoline()
-        .map_err(|error| format!("i_breakpoint_trampoline: {error:?}"))?;
+    ba.emit_i_breakpoint_trampoline();
     push(&ba, "i_breakpoint_trampoline", start);
     let start = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
     ba.emit_call_nif(
         ArgVal::word(words[0]),
         ArgVal::word(words[1]),
         ArgVal::word(words[2]),
-    )
-    .map_err(|error| format!("call_nif: {error:?}"))?;
+    );
     push(&ba, "call_nif_WWW", start);
     let code = ba.asm.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
     Ok((code, spans))
@@ -306,11 +301,7 @@ struct FirstDiff {
     offset: Option<usize>,
 }
 
-fn first_differing_op(
-    dump_ops: &[(String, Vec<String>)],
-    ours: &[OpSpan],
-    code: &[u8],
-) -> Option<FirstDiff> {
+fn first_differing_op(dump_ops: &[(String, Vec<String>)], ours: &[OpSpan]) -> Option<FirstDiff> {
     let n = dump_ops.len().max(ours.len());
     for index in 0..n {
         match (dump_ops.get(index), ours.get(index)) {
@@ -339,15 +330,18 @@ fn first_differing_op(
             (None, None) => break,
         }
     }
-    let start = ours.first().map_or(0, |span| span.code.start);
-    let end = ours.last().map_or(start, |span| span.code.end);
-    let starts: Vec<usize> = ours.iter().map(|span| span.code.start).collect();
-    let expected = function_dump_lines(dump_ops, &starts);
-    let ours_bytes = code.get(start..end).unwrap_or(&[]);
-    match first_mismatch_with_global_jumps_at(&expected, ours_bytes, &[], start) {
+    None
+}
+
+fn first_byte_difference(
+    dump_ops: &[(String, Vec<String>)],
+    ours: &[OpSpan],
+    result: Option<Option<usize>>,
+) -> Option<FirstDiff> {
+    match result {
         Some(None) => None,
         Some(Some(offset)) => {
-            let at = start + offset;
+            let at = ours.first().map_or(0, |span| span.code.start) + offset;
             for (index, (dump_op, span)) in dump_ops.iter().zip(ours).enumerate() {
                 if at < span.code.end {
                     return Some(FirstDiff {
@@ -526,6 +520,50 @@ fn compare_module(module: &'static str) -> ModuleReport {
     if let Some(function) = current.take() {
         by_function.push(function);
     }
+    let spans_for = |index: usize| {
+        by_function
+            .get(index)
+            .map(|(_, ops)| ops.as_slice())
+            .unwrap_or(&[])
+    };
+    let mut differences: Vec<Option<FirstDiff>> = dump_functions
+        .iter()
+        .enumerate()
+        .map(|(index, function)| first_differing_op(&function.ops, spans_for(index)))
+        .collect();
+    let comparable: Vec<_> = dump_functions
+        .iter()
+        .zip(&differences)
+        .enumerate()
+        .filter_map(|(index, (function, difference))| {
+            if difference.is_some() {
+                return None;
+            }
+            let spans = spans_for(index);
+            let starts: Vec<usize> = spans.iter().map(|span| span.code.start).collect();
+            let start = starts.first().copied().unwrap_or(0);
+            let end = spans.last().map_or(start, |span| span.code.end);
+            Some((
+                index,
+                function_dump_lines(&function.ops, &starts),
+                start..end,
+            ))
+        })
+        .collect();
+    let inputs: Vec<_> = comparable
+        .iter()
+        .map(|(_, lines, range)| DumpComparison {
+            lines,
+            ours: code.get(range.clone()).unwrap_or(&[]),
+            unbound: &[],
+            code_offset: range.start,
+        })
+        .collect();
+    let byte_differences = first_dump_mismatches(&inputs);
+    for ((index, _, _), result) in comparable.into_iter().zip(byte_differences) {
+        differences[index] =
+            first_byte_difference(&dump_functions[index].ops, spans_for(index), result);
+    }
     let total = dump_functions.len();
     let mut equal = 0;
     let mut diffs = Vec::new();
@@ -533,12 +571,9 @@ fn compare_module(module: &'static str) -> ModuleReport {
     let mut layout = 0;
     let mut not_layout = 0;
     let mut not_layout_diffs = Vec::new();
-    for (index, dump_function) in dump_functions.iter().enumerate() {
-        let ours = by_function
-            .get(index)
-            .map(|(_, ops)| ops.as_slice())
-            .unwrap_or(&[]);
-        if let Some(diff) = first_differing_op(&dump_function.ops, ours, &code) {
+    for (index, (dump_function, difference)) in dump_functions.iter().zip(differences).enumerate() {
+        if let Some(diff) = difference {
+            let ours = spans_for(index);
             if dump_uses_erts_catches(&dump_function.ops) {
                 layout += 1;
             } else {
@@ -745,10 +780,7 @@ fn boot_modules_match_erts_dump_function_by_function() {
 #[test]
 fn extra_stdlib_modules_match_erts_dump_function_by_function() {
     // `erl` runs before this process's node starts: the node ignores SIGCHLD as erts does.
-    let Some(_) = erts_dump("compile") else {
-        eprintln!("skipping: `erl +JDdump true` unavailable");
-        return;
-    };
+    erts_dump("compile").expect("OTP 29 must dump the compile module");
     otp_root();
     let boot = erts_dump_boot_args().expect("`erl +JDdump true` boot script");
     let _node = crate::common::node_booted_with(&boot);
@@ -773,6 +805,7 @@ fn extra_stdlib_modules_match_erts_dump_function_by_function() {
     let mut equal = 0usize;
     let mut total = 0usize;
     let mut diffs = Vec::new();
+    let mut examples = Vec::new();
     for module in EXTRA_MODULES {
         let report = compare_module(module);
         if let Some(error) = &report.error {
@@ -786,6 +819,7 @@ fn extra_stdlib_modules_match_erts_dump_function_by_function() {
         for diff in report.diffs {
             diffs.push(format!("{module} {diff}"));
         }
+        examples.extend(report.examples);
     }
     eprintln!("extra-module equality (functions equal / total):");
     for line in &counts {
@@ -807,4 +841,5 @@ fn extra_stdlib_modules_match_erts_dump_function_by_function() {
         report.push('\n');
     }
     let _ = std::fs::write(dump_dir.join("dump_diff_extra.txt"), &report);
+    assert!(diffs.is_empty(), "{report}\n{}", examples.join("\n"));
 }

@@ -4,7 +4,56 @@
 
 use arinsal_term::Term;
 use arinsal_term::ptab::{ErtsPTabElementCommon, PTAB_INVALID_SLOT};
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicPtr, Ordering};
+
+use super::ErtsPTab;
+
+/// A global `ErtsPTab` (`erts_proc`, `erts_port`): storage that `erts_ptab_init_table` fills
+/// once during startup, as erts' zero-initialized `ErtsPTab erts_proc;`.
+// Port of erts/emulator/beam/erl_process.c (ErtsPTab erts_proc), io.c (ErtsPTab erts_port) and
+// erl_ptab.h (erts_ptab_initialized: `ptab->r.o.tab != NULL`), OTP-29.1.1.
+pub(crate) struct ErtsPTabStatic {
+    /// Zero until `erts_ptab_init_table` fills it, as a C global.
+    tab: UnsafeCell<MaybeUninit<ErtsPTab>>,
+}
+
+// SAFETY: `init` writes `tab` once during single-threaded startup, before any scheduler or
+// other thread reads it; afterwards `tab` is never reassigned and `ErtsPTab` synchronizes its
+// own mutations.
+unsafe impl Sync for ErtsPTabStatic {}
+
+impl ErtsPTabStatic {
+    pub(crate) const fn new() -> Self {
+        Self {
+            tab: UnsafeCell::new(MaybeUninit::zeroed()),
+        }
+    }
+
+    /// `erts_ptab_init_table(&erts_*, ...)`.
+    pub(crate) fn init(&self, tab: ErtsPTab) {
+        assert!(!self.initialized(), "table initialized twice");
+        // SAFETY: startup is single-threaded and the zeroed table is not initialized, so
+        // nothing reads it.
+        unsafe { self.tab.get().write(MaybeUninit::new(tab)) };
+    }
+
+    /// `erts_ptab_initialized(&erts_*)`: `ptab->r.o.tab != NULL`.
+    pub(crate) fn initialized(&self) -> bool {
+        // SAFETY: the storage is all zeros or a whole `ErtsPTab`, so reading the `usize` field
+        // is valid in both states; `init` runs before any other thread exists.
+        unsafe { (&raw const (*self.tab.get().cast::<ErtsPTab>()).tab).read() != 0 }
+    }
+
+    /// `&erts_*`.
+    #[inline(always)]
+    pub(crate) fn get(&self) -> &ErtsPTab {
+        debug_assert!(self.initialized());
+        // SAFETY: the erts init functions run `init` before any code that names the table.
+        unsafe { (*self.tab.get()).assume_init_ref() }
+    }
+}
 
 /// `ErtsPTabElementCommon` as the table reads it from a slot.
 pub(crate) struct ElementCommon<'a>(&'a ErtsPTabElementCommon);
@@ -18,7 +67,7 @@ impl ElementCommon<'_> {
 
     /// `common.u.alive.started_interval`.
     pub(crate) fn started_interval(&self) -> u64 {
-        self.0.started_interval.load(Ordering::Acquire)
+        self.0.started_interval_word().load(Ordering::Acquire)
     }
 }
 

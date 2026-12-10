@@ -452,31 +452,46 @@ pub(crate) fn create_port(
     }
     drop(list);
     let parallelism = creator.sched_flags() & crate::drv::port_task::PTS_FLG_PARALLELISM != 0;
-    let handle = make_driver_handle(owner, true, name.as_bytes().to_vec(), driver);
-    let drv_port = handle.arc();
-    let port = raw::publish_created_port(creator, &drv_port, || {
-        drv_port.set_parallelism(parallelism);
-        let Some(port_id) = erts_port().new_port_element(handle.clone()) else {
-            crate::ddll::port_closed(&driver);
-            return None;
-        };
-        drv_port.create_port_state();
-        crate::trace::port_opened(&drv_port);
-        // io.c (driver_create_port): a failed link still releases the port's
-        // driver reference through the normal erts_port_free path.
-        let proc_lnk = crate::proc_create::ProcessMonitorData::link_signal(
-            crate::proc_create::port_link(port_id),
-        );
-        if crate::erts_proc_sig_send_link(None, port_id, owner, proc_lnk).is_err() {
-            drv_port
-                .links
-                .with(&drv_port, |links| links.remove(owner.into()));
-            crate::ddll::port_closed(&driver);
-            kill_port(&handle);
-            return None;
-        }
-        Some(drv_port.arc())
-    })?;
+    let Some(handle) = make_driver_handle(owner, name.as_bytes().to_vec(), driver) else {
+        crate::ddll::port_closed(&driver);
+        return None;
+    };
+    let drv_port: &Port = &handle;
+    let port = raw::publish_created_port(
+        creator,
+        &handle,
+        || {
+            drv_port.set_parallelism(parallelism);
+            let id = erts_port().new_port_element(&handle);
+            if id.is_none() {
+                crate::ddll::port_closed(&driver);
+            }
+            id
+        },
+        |port_id| {
+            drv_port.create_port_state();
+            // io.c:838 (driver_create_port): the port's half of the owner link, inserted once the
+            // port is in the table.
+            drv_port.links().with(drv_port, |links| {
+                links.insert(crate::proc_create::port_peer_link(owner));
+            });
+            crate::trace::port_opened(drv_port);
+            // io.c (driver_create_port): a failed link still releases the port's
+            // driver reference through the normal erts_port_free path.
+            let proc_lnk = crate::proc_create::ProcessMonitorData::link_signal(
+                crate::proc_create::port_link(port_id),
+            );
+            if crate::erts_proc_sig_send_link(None, port_id, owner, proc_lnk).is_err() {
+                drv_port
+                    .links()
+                    .with(drv_port, |links| links.remove(owner.into()));
+                crate::ddll::port_closed(&driver);
+                kill_port(drv_port);
+                return None;
+            }
+            Some(drv_port.arc())
+        },
+    )?;
     install_drv_data(&port);
     Some(port)
 }

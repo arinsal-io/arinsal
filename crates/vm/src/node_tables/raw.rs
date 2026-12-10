@@ -2,8 +2,8 @@
 
 use super::{DeList, DistEntry, DistEntryRef, find_or_insert_dist_entry};
 use arinsal_alloc::ethread::{
-    ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
-    EthrRwMutexType, EthrRwMutexWriteGuard,
+    ErtsMtx, ErtsRwMtx, ErtsRwMtxStatic, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions,
+    EthrRwMutexReadGuard, EthrRwMutexType, EthrRwMutexWriteGuard,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::node_table::{DeOwned, Exclusive};
@@ -249,18 +249,17 @@ struct DistTable(UnsafeCell<DistTables>);
 // SAFETY: every access to the table holds ERTS_DIST_TABLE_RWMTX.
 unsafe impl Sync for DistTable {}
 
-static ERTS_DIST_TABLE_RWMTX: OnceLock<ErtsRwMtx> = OnceLock::new();
+static ERTS_DIST_TABLE_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
 static ERTS_DIST_TABLE: OnceLock<DistTable> = OnceLock::new();
 
 /// Initializes `erts_dist_table` and its frequent-read lock.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
 pub(super) fn init_dist_table() {
-    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
+    ERTS_DIST_TABLE_RWMTX.init(EthrRwMutexOptions {
         kind: EthrRwMutexType::FrequentRead,
         lived: EthrRwMutexLived::Long,
         ..Default::default()
     });
-    assert!(ERTS_DIST_TABLE_RWMTX.set(lock).is_ok());
     let table = DistTables {
         hash: arinsal_term::Hash::init(ErtsAlcType::DIST_TABLE, "dist_table", 11),
         heads: std::array::from_fn(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())),
@@ -274,11 +273,7 @@ pub(super) fn init_dist_table() {
 }
 
 fn erts_dist_table_rwmtx() -> Pin<&'static ErtsRwMtx> {
-    Pin::static_ref(
-        ERTS_DIST_TABLE_RWMTX
-            .get()
-            .expect("erts_init_node_tables has run"),
-    )
+    ERTS_DIST_TABLE_RWMTX.get()
 }
 
 fn erts_dist_table() -> *mut DistTables {

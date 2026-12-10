@@ -772,15 +772,16 @@ pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progr
     } else {
         PollSetKind::Main
     };
-    let mut buffers = psi.buffers.lock().unwrap();
-    check_kernel_io(
-        psi,
-        &io.states,
-        buffers.as_mut().expect("poll result array"),
-        timeout_time,
-        needs_thread_progress,
-        from,
-    );
+    psi.with_pollres(|pollres| {
+        check_kernel_io(
+            psi,
+            &io.states,
+            pollres,
+            timeout_time,
+            needs_thread_progress,
+            from,
+        );
+    });
 }
 
 fn check_kernel_io(

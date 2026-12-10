@@ -106,7 +106,10 @@ impl crate::CP<'_> {
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 psd,
                 &mut heap.abi.sig_qs,
-                heap.abi.self_pid,
+                heap.abi
+                    .common
+                    .id
+                    .load(std::sync::atomic::Ordering::Relaxed),
             );
             (field, cnt)
         } else {
@@ -117,7 +120,10 @@ impl crate::CP<'_> {
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                     psd,
                     &mut heap.abi.sig_qs,
-                    heap.abi.self_pid,
+                    heap.abi
+                        .common
+                        .id
+                        .load(std::sync::atomic::Ordering::Relaxed),
                 );
             }
             (next, 0)
@@ -147,7 +153,10 @@ impl crate::CP<'_> {
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                     psd,
                     &mut heap.abi.sig_qs,
-                    heap.abi.self_pid,
+                    heap.abi
+                        .common
+                        .id
+                        .load(std::sync::atomic::Ordering::Relaxed),
                 );
             }
             (next, 0)
@@ -188,7 +197,10 @@ impl crate::CP<'_> {
                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                     psd,
                     &mut heap.abi.sig_qs,
-                    heap.abi.self_pid,
+                    heap.abi
+                        .common
+                        .id
+                        .load(std::sync::atomic::Ordering::Relaxed),
                 );
                 crate::trace::trace_receive(self.process(), from, term);
                 *cursor = self.msgq().next_of(*cursor).expect("queued message");

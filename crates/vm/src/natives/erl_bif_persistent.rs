@@ -10,12 +10,12 @@ use arinsal_term::{
     exc,
 };
 use raw::UpdatePermission;
-use std::sync::{OnceLock, atomic::Ordering};
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 
-static GET_ALL_EXPORT: OnceLock<ExportEntry> = OnceLock::new();
-static INFO_EXPORT: OnceLock<ExportEntry> = OnceLock::new();
-static PUT_COMMON_EXPORT: OnceLock<ExportEntry> = OnceLock::new();
+static GET_ALL_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
+static INFO_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
+static PUT_COMMON_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
 // Port of erts/emulator/beam/erl_bif_persistent.c (update_table_permission_mtx, update_queue,
 // updater_process and thr_prog_op), OTP-29.1.1.
@@ -47,21 +47,21 @@ where
 /// Initialize the private exports of the persistent-term BIFs.
 // Port of erl_bif_persistent.c (erts_init_bif_persistent_term).
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &GET_ALL_EXPORT,
         "persistent_term",
         "get_all_trap",
         2,
         crate::bif_table::bif!(get_all_trap),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &INFO_EXPORT,
         "persistent_term",
         "info_trap",
         1,
         crate::bif_table::bif!(info_trap),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &PUT_COMMON_EXPORT,
         "persistent_term",
         "put_common_trap",
@@ -203,13 +203,7 @@ fn continue_get_all(p: &mut crate::CP<'_>, mref: Term, result: Term) -> Term {
         }
         // Port of erts/emulator/beam/erl_bif_persistent.c:353,820 (BUMP_ALL_REDS), OTP-29.1.1.
         bif::bump_all_reds(p);
-        bif::erts_bif_prep_trap_ret(
-            p,
-            GET_ALL_EXPORT
-                .get()
-                .expect("get_all_trap export initialized"),
-            &[mref, result],
-        )
+        bif::erts_bif_prep_trap_ret(p, GET_ALL_EXPORT.get(), &[mref, result])
     })
     .expect("get_all_trap has its TrapData magic reference")
 }
@@ -309,11 +303,7 @@ fn do_info(p: &mut crate::CP<'_>, mref: Term) -> Term {
         if state.remaining != 0 {
             // Port of erts/emulator/beam/erl_bif_persistent.c:599,916 (BUMP_ALL_REDS), OTP-29.1.1.
             bif::bump_all_reds(p);
-            return bif::erts_bif_prep_trap_ret(
-                p,
-                INFO_EXPORT.get().expect("info_trap export initialized"),
-                &[mref],
-            );
+            return bif::erts_bif_prep_trap_ret(p, INFO_EXPORT.get(), &[mref]);
         }
         let count = state.table.len();
         let memory = state.table.bytes() + state.memory;
@@ -451,9 +441,7 @@ fn put_copy(
 }
 
 fn put_export() -> &'static ExportEntry {
-    PUT_COMMON_EXPORT
-        .get()
-        .expect("put_common_trap export initialized")
+    PUT_COMMON_EXPORT.get()
 }
 
 // Port of erl_bif_persistent.c (ErtsPersistentTermErase1Context).

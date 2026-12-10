@@ -1679,10 +1679,10 @@ pub(crate) fn receive_timeout_schedule_in(c_p: &mut crate::process::CP<'_>, stat
     unsafe {
         if state & crate::psflg::EXITING == 0 {
             let abi = &raw mut (*process).heap.abi;
-            if (*abi).timer.load(Ordering::Acquire) == crate::erl_process::PTMR_TIMEDOUT {
+            if (*abi).common.timer.load(Ordering::Acquire) == crate::erl_process::PTMR_TIMEDOUT {
                 (*abi).i = arinsal_term::cp_val((*abi).def_arg_reg[0]);
                 (*abi).flags = ((*abi).flags & !F_INSLPQUEUE) | F_TIMO;
-                (*abi).timer.store(0, Ordering::Relaxed);
+                (*abi).common.timer.store(0, Ordering::Relaxed);
             }
         }
     }

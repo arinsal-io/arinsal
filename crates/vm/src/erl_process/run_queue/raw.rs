@@ -413,7 +413,7 @@ pub(crate) fn make_proxy_proc(previous: Option<ProcPtr>, process: ProcPtr, prio:
     // are written directly without creating a reference to the partial Process.
     unsafe {
         let abi = proxy.native_abi_ptr();
-        (&raw mut (*abi).self_pid).write(id);
+        (&raw mut (*abi).common.id).cast::<u64>().write(id);
         let u = std::cell::UnsafeCell::raw_get(&raw const (*abi).u);
         (&raw mut (*u).real_proc).write(process.process.as_ptr().cast());
     }

@@ -33,7 +33,7 @@ pub const ARITY: i32 = offset_of!(ProcessHeader, arity) as i32;
 /// `offsetof(Process, current)`.
 pub const CURRENT: i32 = offset_of!(ProcessHeader, current) as i32;
 /// `offsetof(Process, common.id)`.
-pub const SELF_PID: i32 = offset_of!(ProcessHeader, self_pid) as i32;
+pub const SELF_PID: i32 = offset_of!(ProcessHeader, common.id) as i32;
 /// `offsetof(Process, flags)`.
 pub const FLAGS: i32 = offset_of!(ProcessHeader, flags) as i32;
 /// `offsetof(Process, catches)`.

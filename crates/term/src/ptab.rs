@@ -11,22 +11,118 @@
 mod raw;
 
 use arinsal_alloc::typed::ErtsAlcType;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// The head of `ErtsPTabElementCommon`: the words a table reads from any element, process or
-/// port, without knowing its kind. `u.alive.started_interval` is the first word of `u`.
+/// `ErtsPTabElementCommon.u.alive`, used up to table deletion.
+// Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsPTabAlive {
+    /// Creation interval. The same word becomes `u.release.later` at exit.
+    pub started_interval: AtomicU64,
+    /// `RegProc *reg`, written with MAIN (or the port lock) and the registry lock held.
+    pub reg: *mut (),
+    /// `ERTS_P_LINKS`, under MAIN or the port lock; the exit path detaches it before the
+    /// release operation reuses the storage.
+    pub links: crate::monitor_link::LinkTree,
+    /// `ERTS_P_LT_MONITORS`, detached like `links`.
+    pub lt_monitors: crate::monitor_link::TargetMonitorList,
+    /// `ERTS_P_MONITORS`, detached like `links`.
+    pub monitors: crate::monitor_link::MonitorTree,
+}
+
+/// `ErtsPTabElementCommon.u`: the live fields and the thread-progress release node.
+// Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon), OTP-29.1.1.
+#[repr(C)]
+pub union ErtsPTabData {
+    /// Field storage while the element is in the table.
+    pub alive: std::mem::ManuallyDrop<ErtsPTabAlive>,
+    /// The release operation, initialized by `enqueue_later_op` at exit.
+    pub release: [std::mem::MaybeUninit<usize>; 4],
+}
+
+/// `ErtsPTabElementCommon.tracee` (`ErtsTracee`).
+// Port of erts/emulator/beam/erl_ptab.h (ErtsTracee), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsTracee {
+    /// `all_trace_flags`: the summary of the trace flags over every session, written under the
+    /// TRACE lock (the port lock for a port) and read by any thread without a lock.
+    pub all_trace_flags: AtomicU32,
+    /// Alignment of `first_ref`.
+    pub _pad: [u8; 4],
+    /// `first_ref`: the head of the tracer references.
+    pub first_ref: UnsafeCell<*mut ()>,
+}
+
+/// `ErtsPTabElementCommon`: the first member of `Process` and `Port`, which the table reads
+/// from any element without knowing its kind.
 // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon), OTP-29.1.1.
 #[repr(C)]
 pub struct ErtsPTabElementCommon {
-    /// `common.id`: the tagged pid or port word.
+    /// `common.id`: the tagged pid or port word. The one copy of the identifier: the table
+    /// writes it before the element is published (`erts_ptab_new_element`).
     pub id: AtomicU64,
-    /// `common.refc`.
-    pub refc: std::sync::atomic::AtomicUsize,
-    /// `common.timer`.
+    /// `common.refc.atmc`: references to the element, changed by any thread. Set to 1 when the
+    /// element is entered into the table.
+    pub refc: AtomicUsize,
+    /// `common.timer`: the receive timer or port timeout timer.
     pub timer: AtomicU64,
-    /// `common.u.alive.started_interval`: the table interval at creation.
-    pub started_interval: AtomicU64,
+    /// `common.u`: live table data overlaid with the release operation.
+    pub u: UnsafeCell<ErtsPTabData>,
+    /// `common.tracee`.
+    pub tracee: ErtsTracee,
 }
+
+impl ErtsPTabElementCommon {
+    /// A header in the state before `erts_ptab_new_element`: no id, no references, the live
+    /// member of `u` empty.
+    pub fn new() -> Self {
+        Self {
+            id: AtomicU64::new(0),
+            refc: AtomicUsize::new(0),
+            timer: AtomicU64::new(0),
+            u: UnsafeCell::new(ErtsPTabData {
+                alive: std::mem::ManuallyDrop::new(ErtsPTabAlive {
+                    started_interval: AtomicU64::new(0),
+                    reg: std::ptr::null_mut(),
+                    links: Default::default(),
+                    lt_monitors: Default::default(),
+                    monitors: Default::default(),
+                }),
+            }),
+            tracee: ErtsTracee {
+                all_trace_flags: AtomicU32::new(0),
+                _pad: [0; 4],
+                first_ref: UnsafeCell::new(std::ptr::null_mut()),
+            },
+        }
+    }
+}
+
+impl Default for ErtsPTabElementCommon {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// erl_ptab.h layout (gdb `ptype /o ErtsPTabElementCommon`, x86-64): the process prefix and the
+// port head are this struct.
+const _: () = assert!(std::mem::offset_of!(ErtsPTabElementCommon, id) == 0);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabElementCommon, refc) == 8);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabElementCommon, timer) == 16);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabElementCommon, u) == 24);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabElementCommon, tracee) == 64);
+const _: () = assert!(std::mem::offset_of!(ErtsTracee, first_ref) == 8);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, reg) == 8);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, links) == 16);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, lt_monitors) == 24);
+const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, monitors) == 32);
+
+// SAFETY: the fields behind `UnsafeCell` are protected by the process locks or the port lock
+// of the element that owns this header; the rest are atomics.
+unsafe impl Send for ErtsPTabElementCommon {}
+// SAFETY: as Send.
+unsafe impl Sync for ErtsPTabElementCommon {}
 
 /// Bits of identifier data in a local pid or port word.
 // Port of erts/emulator/beam/erl_ptab.h:171 (ERTS_PTAB_ID_DATA_SIZE), OTP-29.1.1.

@@ -194,3 +194,121 @@ split([Token | Rest], Acc) -> split(Rest, [Token | Acc]).
     let actual = crate::common::peer_eval(&[], &[&beam], "load_error_probe:run()");
     compare(&CallResult::Ok(actual), &expected, CompareMode::Exact).unwrap();
 }
+
+/// The `beam_load_report_error` reports of the `BeamLoadError*` sites inside
+/// `beam_load_emit_op` (jit/asm_load.c) and the labels it defines, on a module whose code
+/// bytes are patched: the fail label of `i_plus` given the tags `u` and `x` (asm_load.c:503)
+/// and the entry label defined again as 1 (asm_load.c:525), against `erl`'s.
+#[test]
+fn emit_op_load_error_reports_match_erl() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping emit_op load error differential test");
+        return;
+    };
+    let module = "emit_error_probe";
+    let source = r#"
+-module(emit_error_probe).
+-export([run/0, log/2]).
+log(#{msg := {Format, Args}}, #{config := #{to := To}}) ->
+    To ! {report, lists:flatten(io_lib:format(Format, Args))};
+log(_, _) -> ok.
+patch(Chunks, From, To) ->
+    Code = proplists:get_value("Code", Chunks),
+    [{Pos, _} | _] = binary:matches(Code, From),
+    <<Pre:Pos/binary, _:(byte_size(From))/binary, Post/binary>> = Code,
+    New = <<Pre/binary, To/binary, Post/binary>>,
+    {ok, Bad} = beam_lib:build_module([{K, if K =:= "Code" -> New; true -> V end} || {K, V} <- Chunks]),
+    Bad.
+run() ->
+    {ok, Tokens, _} = erl_scan:string("-module(lem). -export([f/1]). f(X) -> X + 1."),
+    Forms = split(Tokens, []),
+    {ok, lem, Beam} = compile:forms([begin {ok, F} = erl_parse:parse_form(T), F end || T <- Forms]),
+    {ok, _, Chunks} = beam_lib:all_chunks(Beam),
+    %% `gc_bif2` (125) with the fail label `{f,0}` (5) and live `{u,1}` (16); `label` (1) of
+    %% the entry label `{u,2}` (32).
+    Patches = [{<<125, 5, 16>>, <<125, 0, 16>>}, {<<125, 5, 16>>, <<125, 3, 16>>},
+               {<<1, 32>>, <<1, 16>>}],
+    ok = logger:add_handler(emit_error_probe, emit_error_probe, #{config => #{to => self()}}),
+    Default = [L || {ok, #{level := L}} <- [logger:get_handler_config(default)]],
+    [ok = logger:set_handler_config(default, level, none) || _ <- Default],
+    #{level := Primary} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, error),
+    Results = [begin
+                   R = erlang:prepare_loading(lem, patch(Chunks, From, To)),
+                   Report = receive {report, Text} -> Text after 1000 -> none end,
+                   {is_reference(R) orelse R, Report}
+               end || {From, To} <- Patches],
+    ok = logger:remove_handler(emit_error_probe),
+    ok = logger:set_primary_config(level, Primary),
+    [ok = logger:set_handler_config(default, level, L) || L <- Default],
+    Results.
+split([], []) -> [];
+split([{dot, _} = Dot | Rest], Acc) -> [lists:reverse([Dot | Acc]) | split(Rest, [])];
+split([Token | Rest], Acc) -> split(Rest, [Token | Acc]).
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let actual = crate::common::peer_eval(&[], &[&beam], "emit_error_probe:run()");
+    compare(&CallResult::Ok(actual), &expected, CompareMode::Exact).unwrap();
+}
+
+/// A module whose entry label is patched to 0: `emit_label` binds `rawLabels[0]`, a default
+/// `Label()`; the code holder hands the bind error to the error handler
+/// (`BeamAssemblerCommon::handleError`), which only `ASSERT`s, so release erl loads the module
+/// with no report. A debug build stops at that `ASSERT`, as erts' debug emulator does.
+#[cfg_attr(
+    debug_assertions,
+    ignore = "erts ASSERTs in handleError in a debug build; the reference erl is a release build"
+)]
+#[test]
+fn label_zero_loads_as_erl() {
+    let Ok(reference) = RefErl::start() else {
+        eprintln!("erl unavailable; skipping label 0 differential test");
+        return;
+    };
+    let module = "label_zero_probe";
+    let source = r#"
+-module(label_zero_probe).
+-export([run/0, log/2]).
+log(#{msg := {Format, Args}}, #{config := #{to := To}}) ->
+    To ! {report, lists:flatten(io_lib:format(Format, Args))};
+log(_, _) -> ok.
+patch(Chunks, From, To) ->
+    Code = proplists:get_value("Code", Chunks),
+    [{Pos, _} | _] = binary:matches(Code, From),
+    <<Pre:Pos/binary, _:(byte_size(From))/binary, Post/binary>> = Code,
+    New = <<Pre/binary, To/binary, Post/binary>>,
+    {ok, Bad} = beam_lib:build_module([{K, if K =:= "Code" -> New; true -> V end} || {K, V} <- Chunks]),
+    Bad.
+run() ->
+    {ok, Tokens, _} = erl_scan:string("-module(lem). -export([f/1]). f(X) -> X + 1."),
+    Forms = split(Tokens, []),
+    {ok, lem, Beam} = compile:forms([begin {ok, F} = erl_parse:parse_form(T), F end || T <- Forms]),
+    {ok, _, Chunks} = beam_lib:all_chunks(Beam),
+    %% `label` (1) of the entry label `{u,2}` (32) patched to `{u,0}` (0).
+    Patches = [{<<1, 32>>, <<1, 0>>}],
+    ok = logger:add_handler(label_zero_probe, label_zero_probe, #{config => #{to => self()}}),
+    Default = [L || {ok, #{level := L}} <- [logger:get_handler_config(default)]],
+    [ok = logger:set_handler_config(default, level, none) || _ <- Default],
+    #{level := Primary} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, error),
+    Results = [begin
+                   R = erlang:prepare_loading(lem, patch(Chunks, From, To)),
+                   Report = receive {report, Text} -> Text after 1000 -> none end,
+                   {is_reference(R) orelse R, Report}
+               end || {From, To} <- Patches],
+    ok = logger:remove_handler(label_zero_probe),
+    ok = logger:set_primary_config(level, Primary),
+    [ok = logger:set_handler_config(default, level, L) || L <- Default],
+    Results.
+split([], []) -> [];
+split([{dot, _} = Dot | Rest], Acc) -> [lists:reverse([Dot | Acc]) | split(Rest, [])];
+split([Token | Rest], Acc) -> split(Rest, [Token | Acc]).
+"#;
+    let beam = reference.compile_named(module, source, &[]).unwrap();
+    reference.load(module, &beam).unwrap();
+    let expected = reference.call(module, "run", &[]);
+    let actual = crate::common::peer_eval(&[], &[&beam], "label_zero_probe:run()");
+    compare(&CallResult::Ok(actual), &expected, CompareMode::Exact).unwrap();
+}

@@ -225,7 +225,7 @@ impl Default for SchedulerRegisters {
 // ProcessHeader is a fixed prefix copied from the OTP Process offsets used by BeamAsm
 // (x86-64 Linux numbers, one word lower after `frame_pointer` elsewhere).
 const _: () = {
-    assert!(core::mem::offset_of!(ProcessHeader, self_pid) == 0);
+    assert!(core::mem::offset_of!(ProcessHeader, common.id) == 0);
     assert!(core::mem::offset_of!(ProcessHeader, htop) == 80);
     assert!(core::mem::offset_of!(ProcessHeader, stop) == 88);
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

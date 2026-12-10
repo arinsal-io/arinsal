@@ -53,7 +53,7 @@ pub fn call_as_process(
     terms: &[Term],
     pid: Option<Term>,
 ) -> Term {
-    heap.abi.self_pid = pid.map_or(0, Term::word);
+    *heap.abi.common.id.get_mut() = pid.map_or(0, Term::word);
     function.call(heap, terms)
 }
 

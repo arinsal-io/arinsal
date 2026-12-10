@@ -11,14 +11,13 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::erl_term::tuple_pair;
 use arinsal_term::raw::{Cons, Tuple, proper_list_len};
 use arinsal_term::{ExportEntry, ProcessHeapHandle, Term, TermBuilder, atoms};
-use std::sync::OnceLock;
 
-static SPAWN_REQUEST_YIELD_EXPORT: OnceLock<ExportEntry> = OnceLock::new();
+static SPAWN_REQUEST_YIELD_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
 /// Installs the hidden distributed spawn continuation.
 // Port of erts/emulator/beam/dist.c:1152 (erts_init_dist), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &SPAWN_REQUEST_YIELD_EXPORT,
         "erts_internal",
         "spawn_request_yield",
@@ -28,9 +27,7 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn spawn_request_yield_export() -> &'static ExportEntry {
-    SPAWN_REQUEST_YIELD_EXPORT
-        .get()
-        .expect("spawn_request_yield_export initialized by erts_init_dist")
+    SPAWN_REQUEST_YIELD_EXPORT.get()
 }
 
 /// `erlang:dist_ctrl_get_data/1` returns the next framed controller packet.

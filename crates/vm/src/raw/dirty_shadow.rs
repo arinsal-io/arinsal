@@ -39,7 +39,14 @@ impl ProcessLink {
     pub(crate) fn pid(self) -> Option<crate::Pid> {
         // SAFETY: the scheduler retains the process block across the dirty shadow job, and the
         // process identifier is written before publication and never changes.
-        let word = unsafe { (*self.as_ptr()).heap.abi.self_pid };
+        let word = unsafe {
+            (*self.as_ptr())
+                .heap
+                .abi
+                .common
+                .id
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
         crate::Pid::from_term(crate::native_hooks::from_raw(word))
     }
 }
@@ -101,7 +108,11 @@ pub(crate) fn cache_shadow_heap(c_p: *mut Process, shadow: *mut Process) {
 pub(crate) fn erts_cache_dirty_shadow_proc(sproc: &mut CP<'_>, c_p: &CP<'_>) {
     let heap = c_p.heap();
     let shadow = sproc.heap_mut();
-    shadow.abi.self_pid = heap.abi.self_pid;
+    *shadow.abi.common.id.get_mut() = heap
+        .abi
+        .common
+        .id
+        .load(std::sync::atomic::Ordering::Relaxed);
     shadow.cache_dirty_shadow(heap);
 }
 

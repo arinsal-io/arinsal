@@ -396,6 +396,7 @@ mod tests {
     fn private_indexes() {
         crate::boot::test_init_atoms();
         erts_code_ix_init();
+        crate::erl_fun::erts_init_fun_table();
         crate::export::init_export_table();
         crate::module::init_module_table();
         crate::beam_jit_main::beamasm_init();

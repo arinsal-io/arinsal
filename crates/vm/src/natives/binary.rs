@@ -20,13 +20,13 @@ use arinsal_term::{
     Term, cons_at, erts_bin_bytes_to_list, erts_extracted_bitstring_size, heap_bits_size, tuple2_at,
 };
 
-static BINARY_TO_LIST_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static BINARY_TO_LIST_CONTINUE_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
 
 /// Initialize `binary_to_list_continue_export`.
 // Port of erts/emulator/beam/binary.c:51 (`erts_init_binary`), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &BINARY_TO_LIST_CONTINUE_EXPORT,
         "erts_internal",
         "binary_to_list_continue",
@@ -36,9 +36,7 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn binary_to_list_continue_export() -> &'static arinsal_term::ExportEntry {
-    BINARY_TO_LIST_CONTINUE_EXPORT
-        .get()
-        .expect("binary_to_list_continue_export initialized by erl_init")
+    BINARY_TO_LIST_CONTINUE_EXPORT.get()
 }
 
 /// `ERTS_B2L_BYTES_PER_REDUCTION`.

@@ -24,7 +24,6 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::exc::{EXC_BADARG, EXC_NOTSUP, EXC_SYSTEM_LIMIT};
 use arinsal_term::{Atom, HeapReservation, Term, TermBuilder, atoms, global_atoms};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 // Port of erts/emulator/beam/beam_bif_load.c (sys_proc_outstanding_req_limit), OTP-29.1.1.
@@ -52,13 +51,15 @@ pub(crate) fn erts_set_outstanding_system_requests_limit(limit: u64) -> Option<u
         .then(|| SYS_PROC_OUTSTANDING_REQ_LIMIT.swap(limit, Ordering::Relaxed))
 }
 
-static WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> =
-    OnceLock::new();
+static WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT: crate::export::ExportPtr =
+    crate::export::ExportPtr::new();
 
 // Port of erts/emulator/beam/beam_bif_load.c (erts_code_purger, erts_literal_area_collector,
 // purger_lop_data, later_literal_area_switch), OTP-29.1.1.
-pub(crate) static ERTS_CODE_PURGER: OnceLock<crate::ProcRef> = OnceLock::new();
-pub(crate) static ERTS_LITERAL_AREA_COLLECTOR: OnceLock<crate::ProcRef> = OnceLock::new();
+pub(crate) static ERTS_CODE_PURGER: crate::erl_process::ProcStatic =
+    crate::erl_process::ProcStatic::new();
+pub(crate) static ERTS_LITERAL_AREA_COLLECTOR: crate::erl_process::ProcStatic =
+    crate::erl_process::ProcStatic::new();
 static PURGER_LOP_DATA: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
 static LATER_LITERAL_AREA_SWITCH: crate::ErtsThrPrgrLaterOp = crate::ErtsThrPrgrLaterOp::new();
 
@@ -75,12 +76,12 @@ struct CommitterState {
 
 /// `purge_state.pending_purge_lambda`: `erts_code_purger:pending_purge_lambda/3`.
 // Port of erts/emulator/beam/beam_bif_load.c:56,86 (purge_state), OTP-29.1.1.
-static PENDING_PURGE_LAMBDA_EXPORT: OnceLock<&'static arinsal_term::ExportEntry> = OnceLock::new();
+static PENDING_PURGE_LAMBDA_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// `init_purge_state`: the export of the purger's retry function.
 // Port of erts/emulator/beam/beam_bif_load.c:78-99 (init_purge_state), OTP-29.1.1.
 fn init_purge_state() {
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &PENDING_PURGE_LAMBDA_EXPORT,
         "erts_code_purger",
         "pending_purge_lambda",
@@ -90,16 +91,13 @@ fn init_purge_state() {
 
 /// `erts_suspend_process_on_pending_purge_lambda` returns this export for the retry.
 pub(crate) fn pending_purge_lambda_export() -> &'static arinsal_term::ExportEntry {
-    PENDING_PURGE_LAMBDA_EXPORT
-        .get()
-        .copied()
-        .expect("pending_purge_lambda export initialized by erl_init")
+    PENDING_PURGE_LAMBDA_EXPORT.get()
 }
 
 /// Initialize the `erts_internal` continuation installed by `init_release_literal_areas`.
 // Port of erts/emulator/beam/beam_bif_load.c:1575,1604 (init_release_literal_areas), OTP-29.1.1.
 fn init_release_literal_areas() {
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT,
         "erts_internal",
         "wait_release_literal_area_switch",
@@ -108,10 +106,7 @@ fn init_release_literal_areas() {
 }
 
 fn wait_release_literal_area_switch_export() -> &'static arinsal_term::ExportEntry {
-    WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT
-        .get()
-        .copied()
-        .expect("wait_release_literal_area_switch export initialized by erl_init")
+    WAIT_RELEASE_LITERAL_AREA_SWITCH_EXPORT.get()
 }
 
 /// Port of erts/emulator/beam/beam_bif_load.c (`erts_schedule_code_barrier` of

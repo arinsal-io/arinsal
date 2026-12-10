@@ -208,7 +208,13 @@ impl Process {
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.id) and erl_process.c
     // (erl_create_process: `p->common.id` from erts_ptab_new_element), OTP-29.1.1.
     pub(crate) fn self_pid(&self) -> Option<crate::Pid> {
-        crate::Pid::from_term(arinsal_term::raw::term_from_bits(self.heap.abi.self_pid))
+        crate::Pid::from_term(arinsal_term::raw::term_from_bits(
+            self.heap
+                .abi
+                .common
+                .id
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ))
     }
 
     /// Words of the Erlang stack as erts counts them, with the frames of a trapped call.

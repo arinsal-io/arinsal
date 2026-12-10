@@ -17,40 +17,38 @@ use arinsal_term::{HeapAlloc, HeapFactory, MagicBin, Term, TermBuilder, atoms, t
 mod raw;
 use raw::{AhoCorasick, BoyerMoore, NodePtr};
 
-static BINARY_FIND_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static BINARY_LONGEST_PREFIX_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static BINARY_LONGEST_SUFFIX_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static BINARY_COPY_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static BINARY_FIND_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
+static BINARY_LONGEST_PREFIX_TRAP_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static BINARY_LONGEST_SUFFIX_TRAP_EXPORT: crate::export::ExportStatic =
+    crate::export::ExportStatic::new();
+static BINARY_COPY_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
 /// Initialize the hidden exports used by the binary BIF continuations.
 // Port of erts/emulator/beam/erl_bif_binary.c (erts_init_bif_binary), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &BINARY_FIND_TRAP_EXPORT,
         "erlang",
         "binary_find_trap",
         3,
         crate::bif_table::bif!(binary_find_trap),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &BINARY_LONGEST_PREFIX_TRAP_EXPORT,
         "erlang",
         "binary_longest_prefix_trap",
         4,
         crate::bif_table::bif!(binary_longest_prefix_trap),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &BINARY_LONGEST_SUFFIX_TRAP_EXPORT,
         "erlang",
         "binary_longest_suffix_trap",
         4,
         crate::bif_table::bif!(binary_longest_suffix_trap),
     );
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &BINARY_COPY_TRAP_EXPORT,
         "erlang",
         "binary_copy_trap",
@@ -60,27 +58,19 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn binary_find_trap_export() -> &'static arinsal_term::ExportEntry {
-    BINARY_FIND_TRAP_EXPORT
-        .get()
-        .expect("binary_find trap initialized")
+    BINARY_FIND_TRAP_EXPORT.get()
 }
 
 fn binary_longest_prefix_trap_export() -> &'static arinsal_term::ExportEntry {
-    BINARY_LONGEST_PREFIX_TRAP_EXPORT
-        .get()
-        .expect("binary_longest_prefix trap initialized")
+    BINARY_LONGEST_PREFIX_TRAP_EXPORT.get()
 }
 
 fn binary_longest_suffix_trap_export() -> &'static arinsal_term::ExportEntry {
-    BINARY_LONGEST_SUFFIX_TRAP_EXPORT
-        .get()
-        .expect("binary_longest_suffix trap initialized")
+    BINARY_LONGEST_SUFFIX_TRAP_EXPORT.get()
 }
 
 fn binary_copy_trap_export() -> &'static arinsal_term::ExportEntry {
-    BINARY_COPY_TRAP_EXPORT
-        .get()
-        .expect("binary_copy trap initialized")
+    BINARY_COPY_TRAP_EXPORT.get()
 }
 
 // ---- The search functionality ------------------------------------------------------------

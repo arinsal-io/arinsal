@@ -33,7 +33,8 @@ pub(crate) use display::{display_1, display_string_2, term_to_string_2};
 pub(crate) use system_flag::{scheduler_wall_time_1, system_flag_2};
 pub(crate) use trap::{
     await_exit_trap_export, await_result_export, bif_return_trap_export, delay_trap_export,
-    erts_format_cpu_topology_trap, handle_signals_from_return, init_delay_trap, init_trap_exports,
+    dsend_continue_export, erts_format_cpu_topology_trap, erts_init_trap_export,
+    handle_signals_from_return, init_delay_trap, init_trap_export, init_trap_exports,
 };
 
 /// Trap a successful spawn-family result to the preloaded `erlang:delay_trap/2` export.
@@ -636,7 +637,11 @@ pub(crate) extern "C" fn make_fun_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
 // Port of erts/emulator/beam/bif.c (self_0), OTP-29.1.1.
 pub(crate) extern "C" fn self_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
-    p.heap().abi.self_pid
+    p.heap()
+        .abi
+        .common
+        .id
+        .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `group_leader/0`: `BIF_RET(BIF_P->group_leader)`.
@@ -986,7 +991,7 @@ fn erl_send(c_p: *mut ProcessHeader, reg: *mut u64) -> u64 {
 fn send_yield_continue(p: &mut crate::CP<'_>, ctx: Term) -> Term {
     // Port of erts/emulator/beam/bif.c:2789,2898 (BUMP_ALL_REDS), OTP-29.1.1.
     bump_all_reds(p);
-    erts_bif_prep_trap_ret(p, crate::bif_traps::dsend_continue_export(), &[ctx])
+    erts_bif_prep_trap_ret(p, crate::natives::bif::dsend_continue_export(), &[ctx])
 }
 
 /// `erts_internal:dsend_continue_trap/1`, the hidden trap export a fragmented distributed send
@@ -1034,7 +1039,7 @@ pub(crate) extern "C" fn dsend_continue_trap_1(
         crate::dist::DsigSendRes::Continue => {
             // Port of erts/emulator/beam/bif.c:2830 (BUMP_ALL_REDS), OTP-29.1.1.
             bump_all_reds(p);
-            bif_trap_export(p, crate::bif_traps::dsend_continue_export(), &[context])
+            bif_trap_export(p, crate::natives::bif::dsend_continue_export(), &[context])
         }
     }
 }

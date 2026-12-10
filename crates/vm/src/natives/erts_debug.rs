@@ -325,7 +325,11 @@ fn monitor_long_msgq_on(psd: &mut AtomicPtr<ErtsPSD>, qs: &mut ErtsSignalPrivQue
 #[inline(never)]
 fn monitor_long_msgq_off(p: &mut crate::CP<'_>) {
     let (heap, _, psd) = p.rootset_mut();
-    let id = heap.abi.self_pid;
+    let id = heap
+        .abi
+        .common
+        .id
+        .load(std::sync::atomic::Ordering::Relaxed);
     let qs = &mut heap.abi.sig_qs;
     let len = qs.mq_len as i64;
     let flags = &mut qs.flags;

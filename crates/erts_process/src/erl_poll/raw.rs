@@ -547,3 +547,26 @@ impl PsiTpd {
         unsafe { self.0.load(std::sync::atomic::Ordering::Relaxed).as_ref() }
     }
 }
+
+/// `psi->pollres`: the poll result array of one poll thread record. erts reads and writes it
+/// without a lock: only the thread that waits on the record (`erts_check_io(psi, ...)`) uses it.
+// Port of erts/emulator/sys/common/erl_check_io.c:151-156 (`ErtsPollThread.pollres`),
+// OTP-29.1.1.
+pub(super) struct PsiPollres(UnsafeCell<super::PollThreadBuffers>);
+
+// SAFETY: only the thread that waits on the owning record touches the array (see `with`).
+unsafe impl Sync for PsiPollres {}
+
+impl PsiPollres {
+    pub(super) fn new(buffers: super::PollThreadBuffers) -> Self {
+        Self(UnsafeCell::new(buffers))
+    }
+
+    /// Run `f` on the array; called only by the thread that waits on the record.
+    #[inline]
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut super::PollThreadBuffers) -> R) -> R {
+        // SAFETY: as erts' `psi->pollres`, only the one thread that waits on this record calls
+        // `erts_check_io` on it, and `f` does not re-enter it, so this is the only reference.
+        f(unsafe { &mut *self.0.get() })
+    }
+}

@@ -5,10 +5,53 @@
 
 use crate::erl_process::raw::{PtabListData, PtabListDeleted};
 use arinsal_term::Term;
-use arinsal_term::ptab::PtabIdRing;
+use arinsal_term::ptab::{ErtsPTabElementCommon, PtabIdRing};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 pub(crate) mod raw;
+
+/// An element slot and identifier reserved by [`ErtsPTab::erts_ptab_new_element`].
+pub(crate) struct ErtsPTabReservation<'a> {
+    /// `ptab->list.data.rwmtx`, read-locked by `erts_ptab_new_element`.
+    _read: Option<crate::erl_process::raw::PtabListRead<'a>>,
+    /// `ptab->list.data.rwmtx`, write-locked after the legacy slot search missed too often.
+    _write: Option<crate::erl_process::raw::PtabListWrite<'a>>,
+    /// The identifier data `init_ptab_el` receives.
+    pub(crate) data: u64,
+    /// `erts_ptab_data2pix(ptab, data)`.
+    pub(crate) pix: u32,
+    /// `ptab_el->u.alive.started_interval`, read when the count was reserved.
+    pub(crate) started_interval: u64,
+}
+
+impl ErtsPTabReservation<'_> {
+    /// The part of `erts_ptab_new_element` after `init_ptab_el` wrote the identifier:
+    /// `ptab_el->u.alive.started_interval` and `refc = 1`, the table's reference.
+    // Port of erts/emulator/beam/erl_ptab.c:500 (erts_ptab_new_element), OTP-29.1.1.
+    pub(crate) fn init_common(&self, common: &ErtsPTabElementCommon) {
+        common
+            .started_interval_word()
+            .store(self.started_interval, Ordering::Relaxed);
+        common.refc.store(1, Ordering::Relaxed);
+    }
+
+    /// The tail of `erts_ptab_new_element`: move the element into the reserved slot
+    /// (`erts_atomic_set_relb(&ptab->r.o.tab[pix], ptab_el)`); the list lock drops with the
+    /// reservation.
+    // Port of erts/emulator/beam/erl_ptab.c:500 (erts_ptab_new_element), OTP-29.1.1.
+    pub(crate) fn publish(self, ptab: &ErtsPTab, element: *mut ()) {
+        let slot = ptab.slot(self.pix).expect("reserved table index");
+        debug_assert_eq!(
+            slot.load(Ordering::Relaxed),
+            if ptab.ids.is_legacy() {
+                arinsal_term::ptab::PTAB_INVALID_SLOT
+            } else {
+                std::ptr::null_mut()
+            }
+        );
+        slot.store(element, Ordering::Release);
+    }
+}
 
 /// `ErtsPTab`: the element array with its free identifier ring and `list.data`, the rwmtx that
 /// orders table-wide scans, `test_next_id` and element insert/delete against each other (every
@@ -103,6 +146,51 @@ impl ErtsPTab {
                 }
             });
         }
+    }
+
+    /// The first half of `erts_ptab_new_element`, shared by `erts_proc` and `erts_port`:
+    /// reserve a count and an identifier under `list.data.rwmtx`, which stays held (read, or
+    /// write after the legacy slot search missed too often) until
+    /// [`ErtsPTabReservation::publish`] stores the element in its slot. `None` when the table
+    /// is full.
+    // Port of erts/emulator/beam/erl_ptab.c:500 (erts_ptab_new_element), OTP-29.1.1.
+    pub(crate) fn erts_ptab_new_element(&self) -> Option<ErtsPTabReservation<'_>> {
+        const ERTS_PTAB_NEW_MAX_RESERVE_FAIL: u32 = 1000;
+        let list = self.list.read();
+        if !self.ids.reserve_count() {
+            return None;
+        }
+        let started_interval = self.list.interval().load(Ordering::Relaxed);
+        let data = if !self.ids.is_legacy() {
+            self.ids.next_free_id()
+        } else if let Some(data) = self
+            .ids
+            .reserve_legacy_slot(Some(ERTS_PTAB_NEW_MAX_RESERVE_FAIL))
+        {
+            data
+        } else {
+            drop(list);
+            let list = self.list.write();
+            let started_interval = self.list.interval().load(Ordering::Relaxed);
+            let data = self
+                .ids
+                .reserve_legacy_slot(None)
+                .expect("an unlimited legacy slot search finds a slot");
+            return Some(ErtsPTabReservation {
+                _read: None,
+                _write: Some(list),
+                data,
+                pix: self.ids.layout().data2pix(data),
+                started_interval,
+            });
+        };
+        Some(ErtsPTabReservation {
+            _read: Some(list),
+            _write: None,
+            data,
+            pix: self.ids.layout().data2pix(data),
+            started_interval,
+        })
     }
 
     /// Remove the element of `id`, saving it for a running list BIF as erts does.

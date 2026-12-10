@@ -667,28 +667,23 @@ pub(crate) const ERL_REFC_BITS_SIZE: usize = 3 + 5;
 /// `dist_ctrl_put_data_trap`: `erts_internal:dist_ctrl_put_data/2`, which flattens an I/O
 /// list and calls `dist_ctrl_put_data/2` again with a binary.
 // Port of erts/emulator/beam/dist.c:193 (dist_ctrl_put_data_trap), OTP-29.1.1.
-static DIST_CTRL_PUT_DATA_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static DIST_CTRL_PUT_DATA_TRAP: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// `dmonitor_node_trap`: `erlang:dmonitor_node/3`, which `monitor_node/3` traps to when the
 /// connection must be set up first.
 // Port of erts/emulator/beam/dist.c:1146 (dmonitor_node_trap), OTP-29.1.1.
-static DMONITOR_NODE_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static DMONITOR_NODE_TRAP: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// `dmonitor_node_trap = trap_function(am_dmonitor_node, 3)`.
 pub(crate) fn dmonitor_node_trap() -> &'static arinsal_term::ExportEntry {
-    DMONITOR_NODE_TRAP
-        .get()
-        .copied()
-        .expect("dmonitor_node_trap initialized by init_dist")
+    DMONITOR_NODE_TRAP.get()
 }
 
 /// The trap exports `init_dist` puts, in its order, then its hidden `spawn_request_yield`.
 // Port of erts/emulator/beam/dist.c:1146-1152 (init_dist), OTP-29.1.1.
 pub(crate) fn init_dist_trap_exports() {
-    crate::bif_traps::init_export_ref(&DMONITOR_NODE_TRAP, "erlang", "dmonitor_node", 3);
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(&DMONITOR_NODE_TRAP, "erlang", "dmonitor_node", 3);
+    crate::export::export_put_into(
         &DIST_CTRL_PUT_DATA_TRAP,
         "erts_internal",
         "dist_ctrl_put_data",
@@ -700,10 +695,7 @@ pub(crate) fn init_dist_trap_exports() {
 // Port of erts/emulator/beam/dist.c (dist_ctrl_put_data_2), OTP-29.1.1.
 pub(crate) fn put_data(p: &mut crate::CP<'_>, handle: Term, data: Term) -> Term {
     if data.classify() == TermKind::List {
-        let trap = DIST_CTRL_PUT_DATA_TRAP
-            .get()
-            .copied()
-            .expect("dist_ctrl_put_data_trap initialized by init_dist");
+        let trap = DIST_CTRL_PUT_DATA_TRAP.get();
         return crate::natives::bif::erts_bif_prep_trap_ret(p, trap, &[handle, data]);
     }
     let Some((dep, conn_id)) = parse_dhandle(handle) else {
@@ -2815,7 +2807,7 @@ pub(crate) fn exit2_remote(
                     let state = erts_dsend_export_trap_context(p, &mut ctx);
                     crate::natives::bif::erts_bif_prep_trap_ret(
                         p,
-                        crate::bif_traps::dsend_continue_export(),
+                        crate::natives::bif::dsend_continue_export(),
                         &[state],
                     )
                 }

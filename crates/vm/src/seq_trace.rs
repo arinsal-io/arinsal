@@ -104,7 +104,13 @@ pub(crate) fn update_serial(c_p: *mut Process) {
         if !has_token(p.process()) {
             return;
         }
-        crate::native_hooks::from_raw(p.heap().abi.self_pid)
+        crate::native_hooks::from_raw(
+            p.heap()
+                .abi
+                .common
+                .id
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     };
     let tracer = crate::erl_trace::erts_get_system_seq_tracer();
     if tracer != Term::NIL && !wants_seq_trace(tracer, pid) {

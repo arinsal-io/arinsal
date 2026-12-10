@@ -8,13 +8,12 @@ use crate::process::Message;
 use crate::{ERTS_PROC_LOCK_MAIN, ErtsSchedulerData, Pid};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, copy_term};
 
-static ETS_REVERSE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static ETS_REVERSE_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
 /// Initialize the ETS reverse continuation export.
 // Port of erts/emulator/beam/erl_db_tree.c (db_initialize_tree), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &ETS_REVERSE_EXPORT,
         "ets",
         "reverse",
@@ -24,9 +23,7 @@ pub(crate) fn init_trap_exports() {
 }
 
 pub(crate) fn ets_reverse_export() -> &'static arinsal_term::ExportEntry {
-    ETS_REVERSE_EXPORT
-        .get()
-        .expect("ets reverse trap initialized")
+    ETS_REVERSE_EXPORT.get()
 }
 
 /// `p->flags & F_ETS_SUPER_USER` of the calling process (db_get_table_aux).
@@ -89,7 +86,14 @@ pub(crate) fn badarg_cause(heap: &mut ProcessHeap, cause: arinsal_term::Atom) ->
 /// `p->common.id`.
 #[inline(always)]
 pub(crate) fn c_p_id(process: &Process) -> Term {
-    crate::native_hooks::from_raw(process.heap.abi.self_pid)
+    crate::native_hooks::from_raw(
+        process
+            .heap
+            .abi
+            .common
+            .id
+            .load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// `p->fvalue == EXI_ID`: the lookup in `db_get_table_aux` found no table.
@@ -364,7 +368,12 @@ pub(crate) fn tuple_items(term: Term) -> Option<smallvec::SmallVec<[Term; 8]>> {
 // Port of erts/emulator/beam/erl_db.c (db_get_table_aux, handle_lacking_permission), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn direct_caller(process: &Process) -> Option<Term> {
-    let id = process.heap.abi.self_pid;
+    let id = process
+        .heap
+        .abi
+        .common
+        .id
+        .load(std::sync::atomic::Ordering::Relaxed);
     (id & 15 == 3).then(|| crate::native_hooks::from_raw(id))
 }
 

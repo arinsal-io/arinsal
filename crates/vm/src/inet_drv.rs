@@ -150,6 +150,7 @@ const OPT_NETNS: u8 = 38;
 const OPT_SHOW_ECONNRESET: u8 = 39;
 const OPT_LINE: u8 = 40;
 const OPT_TCLASS: u8 = 41;
+#[cfg(have_so_bindtodevice)]
 const OPT_BIND_TO_DEVICE: u8 = 42;
 const OPT_RECVTOS: u8 = 43;
 const OPT_RECVTCLASS: u8 = 44;

@@ -340,7 +340,7 @@ fn change_tracee_locked<R>(
 /// `get_tracer_ref` list of a port (`prt->common.tracee.first_ref`), read under `prt->lock`.
 // Port of erts/emulator/beam/erl_trace.c:3637 (get_tracer_ref on `&prt->common`), OTP-29.1.1.
 fn port_handle_tracee_refs(handle: &crate::port::Port) -> Vec<TracerRefSnapshot> {
-    handle.tracee.with(handle, |refs| {
+    handle.tracee().with(handle, |refs| {
         refs.iter().filter_map(snapshot_tracee_ref).collect()
     })
 }
@@ -358,11 +358,11 @@ fn change_port_tracer_refs<R>(
     port: &crate::port::Port,
     change: impl FnOnce(&mut TracerRefs) -> R,
 ) -> R {
-    port.tracee.with(port, |refs| {
+    port.tracee().with(port, |refs| {
         let out = change(refs);
         refs.retain(|tracer_ref| tracer_ref.flags() != 0);
         let all = refs.iter().fold(0u64, |all, r| all | r.flags());
-        port.trace_flags.store(
+        port.trace_flags().store(
             u32::try_from(all).expect("trace flags are F_TRACE_FLAG bits below 32"),
             Ordering::Release,
         );
@@ -521,7 +521,7 @@ pub(crate) fn is_self_traced_fl(process: &Process, class: u64) -> bool {
 /// `IS_TRACED_FL(prt, class)` on a port's summary word.
 // Port of erts/emulator/beam/io.c (IS_TRACED_FL(port, ...)), OTP-29.1.1.
 pub(crate) fn is_port_handle_traced_fl(handle: &crate::port::Port, class: u64) -> bool {
-    u64::from(handle.trace_flags.load(Ordering::Acquire)) & class != 0
+    u64::from(handle.trace_flags().load(Ordering::Acquire)) & class != 0
 }
 
 /// Whether one port tracer accepts sends before a message to a dead pid is built.
@@ -1018,13 +1018,13 @@ pub(crate) fn port_opened(port: &crate::port::Port) {
 /// references of other tracees it traced with are dropped lazily by the enabled-checks.
 // Port of erts/emulator/beam/io.c (terminate_port: delete_all_trace_refs), OTP-29.1.1.
 pub(crate) fn port_closed(handle: &crate::port::Port) {
-    if handle.trace_flags.load(Ordering::Relaxed) == 0 {
+    if handle.trace_flags().load(Ordering::Relaxed) == 0 {
         return;
     }
-    handle.tracee.with(handle, |refs| {
+    handle.tracee().with(handle, |refs| {
         if !refs.is_empty() {
             refs.clear();
-            handle.trace_flags.store(0, Ordering::Release);
+            handle.trace_flags().store(0, Ordering::Release);
         }
     });
 }
@@ -1100,7 +1100,7 @@ pub(crate) fn emit_port_event_scoped(
     let extra = fields.get(1).copied();
     // The tracer words stay valid: changing the port's refs takes the port lock held here.
     let refs: SmallVec<[(raw::SessionRef, u64, Term); 2]> =
-        port_handle.tracee.with(port_handle, |refs| {
+        port_handle.tracee().with(port_handle, |refs| {
             refs.iter()
                 .filter(|reference| reference.flags() & class != 0)
                 .filter_map(|reference| {

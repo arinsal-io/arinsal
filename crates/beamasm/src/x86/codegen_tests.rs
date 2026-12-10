@@ -25,17 +25,16 @@ fn atom_word(name: &str) -> u64 {
 /// that the labels the ported fragments jump to resolve. None of them is reached here.
 fn global_assembler() -> (BeamGlobalAssembler, arinsal_x64::exec::CodeMemory) {
     let mut ga =
-        BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64)
-            .unwrap();
+        BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64);
     for label in GLOBAL_LABELS {
         let l = ga.label(label);
         if ga.asm.a.label_location(l).is_none() {
-            ga.asm.align_code(8).unwrap();
-            ga.asm.bind(l).unwrap();
-            ga.asm.emit(|e| e.ud2()).unwrap();
+            ga.asm.align_code(8);
+            ga.asm.bind(l);
+            ga.asm.emit(|e| e.ud2());
         }
     }
-    let memory = ga.codegen().unwrap();
+    let memory = ga.codegen();
     (ga, memory)
 }
 
@@ -44,14 +43,13 @@ fn global_assembler_code() -> (
     Vec<(super::beam_asm_global::GlobalLabels, Range<usize>)>,
 ) {
     let mut ga =
-        BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64)
-            .unwrap();
+        BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64);
     for label in GLOBAL_LABELS {
         let label_id = ga.label(label);
         if ga.asm.a.label_location(label_id).is_none() {
-            ga.asm.align_code(8).unwrap();
-            ga.asm.bind(label_id).unwrap();
-            ga.asm.emit(|e| e.ud2()).unwrap();
+            ga.asm.align_code(8);
+            ga.asm.bind(label_id);
+            ga.asm.emit(|e| e.ud2());
         }
     }
     let ranges = ga.ranges();
@@ -86,7 +84,7 @@ fn trace_emitters_match_erts_boot_dump() {
         return;
     };
     let (ga, _global) = global_assembler();
-    type Emit = fn(&mut BeamModuleAssembler) -> Result<(), super::beam_asm::AsmError>;
+    type Emit = fn(&mut BeamModuleAssembler);
     for (dump, op, emit) in [
         (
             &erts,
@@ -114,9 +112,9 @@ fn trace_emitters_match_erts_boot_dump() {
             .iter()
             .find(|(name, _)| name == op)
             .unwrap_or_else(|| panic!("erts dump did not contain {op}"));
-        let mut module = BeamModuleAssembler::new_module(&ga, 2, 0, []).unwrap();
+        let mut module = BeamModuleAssembler::new_module(&ga, 2, 0);
         let start = module.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-        emit(&mut module).unwrap();
+        emit(&mut module);
         let code = module.asm.a.bytes(arinsal_x64::buf::Section::Code);
         let expected = module_code_lines(&reference.1, op, start);
         assert_eq!(
@@ -144,29 +142,34 @@ fn bif_entry_emitters_match_erts_dump() {
     let module_atom = ArgVal::immed(atom_word("atomics"));
     let function_atom = ArgVal::immed(atom_word("put"));
     for use_mfa in [false, true] {
-        let mut module = BeamModuleAssembler::new_module(&ga, 3, 1, []).unwrap();
-        module.emit_i_func_label(ArgVal::label(1)).unwrap();
-        module
-            .emit_i_func_info(ArgVal::word(1), module_atom, function_atom, ArgVal::word(3))
-            .unwrap();
-        module
-            .emit_aligned_label(ArgVal::label(2), ArgVal::word(4))
-            .unwrap();
-        if use_mfa {
-            module.set_call_bif_mfa_function(TEST_FUNCTION_POINTER);
-        }
+        let mut module = BeamModuleAssembler::new_module(&ga, 3, 1);
+        module.emit_i_func_label(ArgVal::label(1));
+        module.emit_i_func_info(ArgVal::word(1), module_atom, function_atom, ArgVal::word(3));
+        module.emit_aligned_label(ArgVal::label(2), ArgVal::word(4));
         let start = module.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
         if use_mfa {
-            module
-                .emit_call_bif_mfa(module_atom, function_atom, ArgVal::word(3))
-                .unwrap();
+            module.emit_call_bif_mfa(module_atom, function_atom, ArgVal::word(3));
         } else {
-            module
-                .emit_call_bif(ArgVal::word(TEST_FUNCTION_POINTER as u64))
-                .unwrap();
+            module.emit_call_bif(ArgVal::word(TEST_FUNCTION_POINTER as u64));
         }
         let code = module.asm.a.bytes(arinsal_x64::buf::Section::Code);
-        let expected = module_code_lines(&reference.1, &reference.0, start);
+        let mut expected = module_code_lines(&reference.1, &reference.0, start);
+        if use_mfa {
+            // `bif_table[erts_active_export_entry(atomics, put, 3)->bif_number].f`.
+            let atom = |word: ArgVal| Term::from_immed_word(word.val).unwrap().as_atom().unwrap();
+            let export = arinsal_beamops::erts_active_export_entry((
+                atom(module_atom),
+                atom(function_atom),
+                3,
+            ))
+            .unwrap();
+            let func = arinsal_beamops::bif_table[export.bif_number() as usize].f as usize;
+            for line in &mut expected {
+                if let Some(op) = line.strip_suffix(&format!(", {TEST_FUNCTION_POINTER}")) {
+                    *line = format!("{op}, {func}");
+                }
+            }
+        }
         assert_eq!(
             matches_with_global_jumps_at(&expected, &code[start..], &[], start),
             Some(true),
@@ -200,17 +203,15 @@ fn call_nif_emitter_matches_erts_dump() {
         .asm
         .get_code(ga.label(super::beam_asm_global::GlobalLabels::CallNifYieldHelper))
         .unwrap();
-    let mut module = BeamModuleAssembler::new_module(&ga, 2, 1, []).unwrap();
+    let mut module = BeamModuleAssembler::new_module(&ga, 2, 1);
     // `call_nif` addresses its function's `current_label` (instr_bif.cpp:1089).
-    module.emit_label(ArgVal::label(1)).unwrap();
+    module.emit_label(ArgVal::label(1));
     let start = module.asm.a.bytes(arinsal_x64::buf::Section::Code).len();
-    module
-        .emit_call_nif(
-            ArgVal::word(words[0]),
-            ArgVal::word(words[1]),
-            ArgVal::word(words[2]),
-        )
-        .unwrap();
+    module.emit_call_nif(
+        ArgVal::word(words[0]),
+        ArgVal::word(words[1]),
+        ArgVal::word(words[2]),
+    );
     let code = module.asm.a.bytes(arinsal_x64::buf::Section::Code);
     let mut expected = module_code_lines(&reference.1, &reference.0, start);
     for line in &mut expected {
@@ -294,25 +295,41 @@ fn call_nif_global_fragments_match_erts_dump() {
 fn patches_reach_the_generated_code() {
     crate::init_test_runtime();
     let (ga, _global) = global_assembler();
-    let mut m = BeamModuleAssembler::new_module(&ga, 3, 1, [(0, 2, 0)]).unwrap();
     let (module, function) = (atom_word("x86_first"), atom_word("loaded"));
-    m.emit_i_func_label(ArgVal::label(1)).unwrap();
+    let mut file = arinsal_beam::BeamFile::default();
+    let first = arinsal_beam::beamfile_add_literal(&mut file, Term::NIL, false);
+    let second = arinsal_beam::beamfile_add_literal(&mut file, Term::NIL, false);
+    file.lambdas.alloc(
+        2,
+        arinsal_beam::BeamFileLambdaEntry {
+            index: 0,
+            old_uniq: 0,
+            function: Term::from_immed_word(function).unwrap(),
+            num_free: 0,
+            arity: 0,
+            label: 2,
+        },
+    );
+    let closure = &mut file.lambdas.entries_mut()[1];
+    closure.index = 1;
+    closure.num_free = 1;
+    closure.arity = 1;
+    let file = crate::common::raw::TestBeamFile::from_file(file);
+    let mut m =
+        BeamModuleAssembler::new_module_with_logger(&ga, 3, 1, None, file.beam_file_ref(), None);
+    assert_eq!(m.lambda_trampoline(0), m.resolve_beam_label(2));
+    assert!(m.lambda_trampoline(1) != m.resolve_beam_label(2));
+    m.emit_i_func_label(ArgVal::label(1));
     m.emit_i_func_info(
         ArgVal::word(1),
         ArgVal::immed(module),
         ArgVal::immed(function),
         ArgVal::word(0),
-    )
-    .unwrap();
-    m.emit_aligned_label(ArgVal::label(2), ArgVal::word(4))
-        .unwrap();
-    m.emit_on_load().unwrap();
-    m.emit_i_breakpoint_trampoline().unwrap();
-    m.emit_i_test_yield().unwrap();
-    let mut file = arinsal_beam::BeamFile::default();
-    let first = arinsal_beam::beamfile_add_literal(&mut file, arinsal_term::Term::NIL, false);
-    let second = arinsal_beam::beamfile_add_literal(&mut file, arinsal_term::Term::NIL, false);
-    crate::common::raw::set_test_beam_file(&mut m, &file);
+    );
+    m.emit_aligned_label(ArgVal::label(2), ArgVal::word(4));
+    m.emit_on_load();
+    m.emit_i_breakpoint_trampoline();
+    m.emit_i_test_yield();
     {
         for (x, arg) in [
             ArgVal::export(3),
@@ -324,21 +341,19 @@ fn patches_reach_the_generated_code() {
         .into_iter()
         .enumerate()
         {
-            m.mov_arg_to_reg(super::beam_asm::register::ARG1, arg)
-                .unwrap();
-            m.mov_arg_from_reg(ArgVal::xreg(x as u32), super::beam_asm::register::ARG1)
-                .unwrap();
+            m.mov_arg_to_reg(super::beam_asm::register::ARG1, arg);
+            m.mov_arg_from_reg(ArgVal::xreg(x as u32), super::beam_asm::register::ARG1);
         }
     }
-    m.emit_return().unwrap();
-    m.emit_int_code_end().unwrap();
+    m.emit_return();
+    m.emit_int_code_end();
 
-    let (mut memory, code_hdr) = m.codegen(&BeamCodeHeader::default()).unwrap();
-    m.patch_import(&mut memory, 3, 0x1000).unwrap();
-    m.patch_literal(&mut memory, first, 0x2002).unwrap();
-    m.patch_literal(&mut memory, second, 0x2222).unwrap();
-    m.patch_strings(&mut memory, 0x3000).unwrap();
-    m.patch_lambda(&mut memory, 0, 0x4000).unwrap();
+    let (mut memory, code_hdr) = m.codegen(&BeamCodeHeader::default());
+    m.patch_import(&mut memory, 3, 0x1000);
+    m.patch_literal(&mut memory, first, 0x2002);
+    m.patch_literal(&mut memory, second, 0x2222);
+    m.patch_strings(&mut memory, 0x3000);
+    m.patch_lambda(&mut memory, 0, 0x4000);
 
     // `on_load` is the `ErtsCodeInfo` in front of the entry, also the first function.
     let entry = m.get_code(2).unwrap();
@@ -413,19 +428,17 @@ fn block_mfa(block: &[&str]) -> [u64; 3] {
 /// `i_func_label`, `func_line`, `i_func_info`, `aligned_label`, `i_breakpoint_trampoline` and
 /// `i_test_yield` of function label 1 (entry label 2) with `mfa`, as the loader emits them.
 fn emit_prologue(m: &mut BeamModuleAssembler, mfa: [u64; 3]) {
-    m.emit_i_func_label(ArgVal::label(1)).unwrap();
-    m.emit_func_line(ArgVal::word(0)).unwrap();
+    m.emit_i_func_label(ArgVal::label(1));
+    m.emit_func_line(ArgVal::word(0));
     m.emit_i_func_info(
         ArgVal::word(1),
         ArgVal::immed(mfa[0]),
         ArgVal::immed(mfa[1]),
         ArgVal::word(mfa[2]),
-    )
-    .unwrap();
-    m.emit_aligned_label(ArgVal::label(2), ArgVal::word(4))
-        .unwrap();
-    m.emit_i_breakpoint_trampoline().unwrap();
-    m.emit_i_test_yield().unwrap();
+    );
+    m.emit_aligned_label(ArgVal::label(2), ArgVal::word(4));
+    m.emit_i_breakpoint_trampoline();
+    m.emit_i_test_yield();
 }
 
 /// Zeroes the thunk rel32s of a prologue from [`emit_prologue`]: `call i_func_info_shared` at
@@ -498,7 +511,7 @@ fn function_prologues_match_erts_dump() {
             return;
         };
 
-        let mut m = BeamModuleAssembler::new_module(&ga, 3, 1, []).unwrap();
+        let mut m = BeamModuleAssembler::new_module(&ga, 3, 1);
         let at = m.asm.a.offset();
         emit_prologue(&mut m, mfa);
         let mut ours = m.asm.a.bytes(arinsal_x64::buf::Section::Code)[at..].to_vec();
@@ -533,7 +546,7 @@ fn int_code_end_matches_erts_dump() {
         return;
     };
     let mut m = BeamModuleAssembler::with_fragment_addresses(1, Vec::new());
-    m.emit_int_code_end().unwrap();
+    m.emit_int_code_end();
     let ours = m.asm.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
     assert_eq!(&ours[..theirs.len()], &theirs[..]);
     let rest = &ours[theirs.len()..];
@@ -566,7 +579,7 @@ fn nyi_instruction_emitters_match_erts_emit_nyi() {
         return;
     };
 
-    type Emit = fn(&mut BeamModuleAssembler) -> Result<(), super::beam_asm::AsmError>;
+    type Emit = fn(&mut BeamModuleAssembler);
     for (name, emit) in [
         (
             "call_error_handler",
@@ -587,7 +600,7 @@ fn nyi_instruction_emitters_match_erts_emit_nyi() {
         // These four erts emitters delegate to the same emit_nyi() body as int_code_end;
         // only the diagnostic string differs.
         let mut module = BeamModuleAssembler::with_fragment_addresses(1, Vec::new());
-        emit(&mut module).unwrap();
+        emit(&mut module);
         let code = module.asm.a.bytes(arinsal_x64::buf::Section::Code);
         similar_asserts::assert_eq!(&code[..reference_prefix.len()], &reference_prefix, "{name}");
         let message = &code[reference_prefix.len()..];
@@ -622,7 +635,7 @@ init() -> erlang:load_nif(\"nonexistent\", 0).
     let header_zeros = lines[2].matches("0x00").count();
     let functions = lines.iter().filter(|l| **l == "# i_func_info_IaaI").count();
     let (ga, _global) = global_assembler();
-    let m = BeamModuleAssembler::new_module(&ga, 3, functions, []).unwrap();
+    let m = BeamModuleAssembler::new_module(&ga, 3, functions);
     assert_eq!(m.asm.a.offset(), header_zeros);
     assert_eq!(
         header_zeros,
@@ -644,11 +657,11 @@ init() -> erlang:load_nif(\"nonexistent\", 0).
         return;
     };
 
-    let mut m = BeamModuleAssembler::new_module(&ga, 3, functions, []).unwrap();
+    let mut m = BeamModuleAssembler::new_module(&ga, 3, functions);
     let at = m.asm.a.offset();
     emit_prologue(&mut m, block_mfa(block));
-    m.emit_return().unwrap();
-    m.emit_i_nif_padding().unwrap();
+    m.emit_return();
+    m.emit_i_nif_padding();
     let mut ours = m.asm.a.bytes(arinsal_x64::buf::Section::Code)[at..].to_vec();
     zero_prologue_rel32(&mut ours);
     // `jl dispatch_return` after the 24-byte trampoline and test, and `dec`.
@@ -702,19 +715,19 @@ f(X) ->
             return;
         };
 
-        let mut m = BeamModuleAssembler::new_module(&ga, 1, 0, []).unwrap();
+        let mut m = BeamModuleAssembler::new_module(&ga, 1, 0);
         // `i_debug_line` ends 8-byte aligned.
-        m.asm.align_code(8).unwrap();
+        m.asm.align_code(8);
         let at = m.asm.a.offset();
-        m.emit_i_line_breakpoint_trampoline().unwrap();
+        m.emit_i_line_breakpoint_trampoline();
         let mut ours = m.asm.a.bytes(arinsal_x64::buf::Section::Code)[at..].to_vec();
         ours[4..8].fill(0);
         assert_eq!(ours, theirs, "{block:#?}");
 
         // `is_line_breakpoint_trampoline`: the call goes to a thunk `REX jmp rel32` to the
         // shared fragment.
-        m.emit_int_code_end().unwrap();
-        let (memory, _) = m.codegen(&BeamCodeHeader::default()).unwrap();
+        m.emit_int_code_end();
+        let (memory, _) = m.codegen(&BeamCodeHeader::default());
         let base = memory.as_ptr() as usize;
         // SAFETY: every address read is inside the module image `memory` keeps mapped.
         let byte = |address: usize| unsafe { *memory.as_ptr().add(address - base) };

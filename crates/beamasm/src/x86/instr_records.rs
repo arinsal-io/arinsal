@@ -9,7 +9,7 @@ use arinsal_x64::enc::CondCode;
 use crate::common::args::ArgVal;
 
 use super::beam_asm::register::{ARG1, ARG2, ARG3, ARG4, ARG5, ARG6, C_P, RET};
-use super::beam_asm::{AsmError, Distance, Update, emit_boxed_val};
+use super::beam_asm::{Distance, Update, emit_boxed_val};
 use super::beam_asm_module::{BeamModuleAssembler, arg_label};
 use super::rt::{
     addr, erl_create_local_native_record, erl_create_native_record, erl_get_local_record_field,
@@ -29,19 +29,19 @@ impl BeamModuleAssembler {
     /// Tests whether `src` has the native record header.
     // Port of erts/emulator/beam/jit/x86/instr_records.cpp:30-45 (emit_is_any_native_record),
     // OTP-29.1.1.
-    pub fn emit_is_any_native_record(&mut self, fail: ArgVal, src: ArgVal) -> Result<(), AsmError> {
-        let fail = self
-            .resolve_beam_label(arg_label(fail)?)
-            .ok_or(AsmError::Operand("record test to an unknown label"))?;
-        self.mov_arg_to_reg(ARG3, src)?;
-        self.emit_is_boxed(fail, ARG3, Distance::Long)?;
+    pub fn emit_is_any_native_record(&mut self, fail: ArgVal, src: ArgVal) {
+        let fail = self.resolve_beam_label(arg_label(fail));
+        self.mov_arg_to_reg(ARG3, src);
+        self.emit_is_boxed(fail, ARG3, Distance::Long);
         let boxed_ptr = self.asm.emit_ptr_val(RET, ARG3);
         self.preserve_cache(&[RET], &[], |m| {
             m.asm
-                .emit(|e| e.mov_rm(RET.r32(), emit_boxed_val(boxed_ptr, 0, 4)))?;
-            m.asm.emit(|e| e.and_ri(RET.r8(), TAG_HEADER_MASK))?;
-            m.asm.emit(|e| e.cmp_ri(RET.r8(), TAG_HEADER_RECORD))?;
-            m.asm.jcc(CondCode::NE, fail)
+                .emit(|e| e.mov_rm(RET.r32(), emit_boxed_val(boxed_ptr, 0, 4)));
+            m.asm.emit(|e| e.and_ri(RET.r8(), TAG_HEADER_MASK));
+            m.asm.emit(|e| e.cmp_ri(RET.r8(), TAG_HEADER_RECORD));
+            {
+                m.asm.jcc(CondCode::NE, fail);
+            }
         })
     }
 
@@ -54,68 +54,69 @@ impl BeamModuleAssembler {
         src: ArgVal,
         module: ArgVal,
         name: ArgVal,
-    ) -> Result<(), AsmError> {
-        let fail = self
-            .resolve_beam_label(arg_label(fail)?)
-            .ok_or(AsmError::Operand("record test to an unknown label"))?;
-        self.mov_arg_to_reg(ARG3, src)?;
+    ) {
+        let fail = self.resolve_beam_label(arg_label(fail));
+        self.mov_arg_to_reg(ARG3, src);
         let mut boxed_ptr = self.asm.emit_ptr_val(RET, ARG3);
         let definition = emit_boxed_val(boxed_ptr, RECORD_INSTANCE_DEFINITION, 8);
-        self.mov_preserve_cache_load(RET, definition)?;
+        self.mov_preserve_cache_load(RET, definition);
         boxed_ptr = self.asm.emit_ptr_val(RET, RET);
         self.cmp_arg_mem(
             emit_boxed_val(boxed_ptr, RECORD_DEFINITION_MODULE, 8),
             module,
             ARG1,
-        )?;
-        self.preserve_cache(&[], &[], |m| m.asm.jcc(CondCode::NE, fail))?;
+        );
+        self.preserve_cache(&[], &[], |m| {
+            m.asm.jcc(CondCode::NE, fail);
+        });
         self.cmp_arg_mem(
             emit_boxed_val(boxed_ptr, RECORD_DEFINITION_NAME, 8),
             name,
             ARG1,
-        )?;
-        self.preserve_cache(&[], &[], |m| m.asm.jcc(CondCode::NE, fail))
+        );
+        self.preserve_cache(&[], &[], |m| {
+            m.asm.jcc(CondCode::NE, fail);
+        })
     }
 
     /// Tests whether a native record may be accessed from `scope`.
     // Port of erts/emulator/beam/jit/x86/instr_records.cpp:74-112 (emit_is_record_accessible),
     // OTP-29.1.1.
-    pub fn emit_is_record_accessible(
-        &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        scope: ArgVal,
-    ) -> Result<(), AsmError> {
-        let fail = self
-            .resolve_beam_label(arg_label(fail)?)
-            .ok_or(AsmError::Operand("record access test to an unknown label"))?;
-        self.mov_arg_to_reg(ARG3, src)?;
+    pub fn emit_is_record_accessible(&mut self, fail: ArgVal, src: ArgVal, scope: ArgVal) {
+        let fail = self.resolve_beam_label(arg_label(fail));
+        self.mov_arg_to_reg(ARG3, src);
         let boxed_ptr = self.asm.emit_ptr_val(RET, ARG3);
         let definition = emit_boxed_val(boxed_ptr, RECORD_INSTANCE_DEFINITION, 8);
-        self.mov_preserve_cache_load(RET, definition)?;
+        self.mov_preserve_cache_load(RET, definition);
         let boxed_ptr = self.asm.emit_ptr_val(RET, RET);
         let exported = Term::atom(atoms::TRUE).word();
         self.cmp_arg_mem(
             emit_boxed_val(boxed_ptr, RECORD_DEFINITION_IS_EXPORTED, 8),
             ArgVal::immed(exported),
             ARG1,
-        )?;
+        );
 
         if scope == ArgVal::immed(Term::atom(atoms::EXTERNAL).word()) {
-            self.preserve_cache(&[], &[], |m| m.asm.jcc(CondCode::NE, fail))
+            self.preserve_cache(&[], &[], |m| {
+                m.asm.jcc(CondCode::NE, fail);
+            })
         } else {
             let next = self.asm.new_label();
-            self.preserve_cache(&[], &[], |m| m.asm.short_jcc(CondCode::E, next))?;
-            let module = self
-                .module
-                .ok_or(AsmError::Operand("record access without module atom"))?;
+            self.preserve_cache(&[], &[], |m| {
+                m.asm.short_jcc(CondCode::E, next);
+            });
+            let module = self.module.expect("record access without module atom");
             self.cmp_arg_mem(
                 emit_boxed_val(boxed_ptr, RECORD_DEFINITION_MODULE, 8),
                 ArgVal::immed(Term::atom(module).word()),
                 ARG1,
-            )?;
-            self.preserve_cache(&[], &[], |m| m.asm.jcc(CondCode::NE, fail))?;
-            self.asm.bind(next)
+            );
+            self.preserve_cache(&[], &[], |m| {
+                m.asm.jcc(CondCode::NE, fail);
+            });
+            {
+                self.asm.bind(next);
+            }
         }
     }
 
@@ -128,21 +129,19 @@ impl BeamModuleAssembler {
         src: ArgVal,
         _size: ArgVal,
         args: &[ArgVal],
-    ) -> Result<(), AsmError> {
-        let fail = self
-            .resolve_beam_label(arg_label(fail)?)
-            .ok_or(AsmError::Operand("record elements to an unknown label"))?;
-        self.mov_arg_to_reg(ARG3, src)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.load_x_reg_array(ARG2)?;
-        self.asm.mov_imm(ARG4, args.len() as u64)?;
-        self.embed_vararg_rodata(args, ARG5, 0)?;
-        self.asm.emit_enter_runtime(Update::STACK)?;
+    ) {
+        let fail = self.resolve_beam_label(arg_label(fail));
+        self.mov_arg_to_reg(ARG3, src);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.load_x_reg_array(ARG2);
+        self.asm.mov_imm(ARG4, args.len() as u64);
+        self.embed_vararg_rodata(args, ARG5, 0);
+        self.asm.emit_enter_runtime(Update::STACK);
         self.asm
-            .runtime_call(addr(erl_get_record_elements as *const ()))?;
-        self.asm.emit_leave_runtime(Update::STACK)?;
-        self.asm.emit(|e| e.test_rr(RET.r8(), RET.r8()))?;
-        self.asm.jcc(CondCode::E, fail)
+            .runtime_call(addr(erl_get_record_elements as *const ()));
+        self.asm.emit_leave_runtime(Update::STACK);
+        self.asm.emit(|e| e.test_rr(RET.r8(), RET.r8()));
+        self.asm.jcc(CondCode::E, fail);
     }
 
     /// Constructs a local native record from its embedded definition.
@@ -155,23 +154,23 @@ impl BeamModuleAssembler {
         live: ArgVal,
         _size: ArgVal,
         args: &[ArgVal],
-    ) -> Result<(), AsmError> {
+    ) {
         let next = self.asm.new_label();
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.load_x_reg_array(ARG2)?;
-        self.mov_arg_to_reg(ARG3, definition)?;
-        self.mov_arg_to_reg(ARG4, live)?;
-        self.asm.mov_imm(ARG5, args.len() as u64)?;
-        self.embed_vararg_rodata(args, ARG6, 0)?;
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.load_x_reg_array(ARG2);
+        self.mov_arg_to_reg(ARG3, definition);
+        self.mov_arg_to_reg(ARG4, live);
+        self.asm.mov_imm(ARG5, args.len() as u64);
+        self.embed_vararg_rodata(args, ARG6, 0);
         let spec = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
-        self.asm.emit_enter_runtime(spec)?;
+        self.asm.emit_enter_runtime(spec);
         self.asm
-            .runtime_call(addr(erl_create_local_native_record as *const ()))?;
-        self.asm.emit_leave_runtime(spec)?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::NE, next)?;
-        self.emit_raise_exception_current()?;
-        self.asm.bind(next)?;
+            .runtime_call(addr(erl_create_local_native_record as *const ()));
+        self.asm.emit_leave_runtime(spec);
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::NE, next);
+        self.emit_raise_exception_current();
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
@@ -185,23 +184,23 @@ impl BeamModuleAssembler {
         live: ArgVal,
         _size: ArgVal,
         args: &[ArgVal],
-    ) -> Result<(), AsmError> {
+    ) {
         let next = self.asm.new_label();
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.load_x_reg_array(ARG2)?;
-        self.mov_arg_to_reg(ARG3, id)?;
-        self.mov_arg_to_reg(ARG4, live)?;
-        self.asm.mov_imm(ARG5, args.len() as u64)?;
-        self.embed_vararg_rodata(args, ARG6, 0)?;
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.load_x_reg_array(ARG2);
+        self.mov_arg_to_reg(ARG3, id);
+        self.mov_arg_to_reg(ARG4, live);
+        self.asm.mov_imm(ARG5, args.len() as u64);
+        self.embed_vararg_rodata(args, ARG6, 0);
         let spec = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
-        self.asm.emit_enter_runtime(spec)?;
+        self.asm.emit_enter_runtime(spec);
         self.asm
-            .runtime_call(addr(erl_create_native_record as *const ()))?;
-        self.asm.emit_leave_runtime(spec)?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::NE, next)?;
-        self.emit_raise_exception_current()?;
-        self.asm.bind(next)?;
+            .runtime_call(addr(erl_create_native_record as *const ()));
+        self.asm.emit_leave_runtime(spec);
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::NE, next);
+        self.emit_raise_exception_current();
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
@@ -215,23 +214,23 @@ impl BeamModuleAssembler {
         live: ArgVal,
         _size: ArgVal,
         args: &[ArgVal],
-    ) -> Result<(), AsmError> {
+    ) {
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG3, src)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.load_x_reg_array(ARG2)?;
-        self.mov_arg_to_reg(ARG4, live)?;
-        self.asm.mov_imm(ARG5, args.len() as u64)?;
-        self.embed_vararg_rodata(args, ARG6, 0)?;
+        self.mov_arg_to_reg(ARG3, src);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.load_x_reg_array(ARG2);
+        self.mov_arg_to_reg(ARG4, live);
+        self.asm.mov_imm(ARG5, args.len() as u64);
+        self.embed_vararg_rodata(args, ARG6, 0);
         let spec = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
-        self.asm.emit_enter_runtime(spec)?;
+        self.asm.emit_enter_runtime(spec);
         self.asm
-            .runtime_call(addr(erl_update_native_record as *const ()))?;
-        self.asm.emit_leave_runtime(spec)?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::NE, next)?;
-        self.emit_raise_exception_current()?;
-        self.asm.bind(next)?;
+            .runtime_call(addr(erl_update_native_record as *const ()));
+        self.asm.emit_leave_runtime(spec);
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::NE, next);
+        self.emit_raise_exception_current();
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
@@ -245,12 +244,12 @@ impl BeamModuleAssembler {
         id: ArgVal,
         name: ArgVal,
         dst: ArgVal,
-    ) -> Result<(), AsmError> {
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.mov_arg_to_reg(ARG2, src)?;
-        self.mov_arg_to_reg(ARG3, id)?;
-        self.mov_arg_to_reg(ARG4, name)?;
-        self.asm.emit_enter_runtime(Update::HEAP_ALLOC)?;
+    ) {
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.mov_arg_to_reg(ARG2, src);
+        self.mov_arg_to_reg(ARG3, id);
+        self.mov_arg_to_reg(ARG4, name);
+        self.asm.emit_enter_runtime(Update::HEAP_ALLOC);
         let function = if matches!(
             id,
             ArgVal {
@@ -262,22 +261,20 @@ impl BeamModuleAssembler {
         } else {
             addr(erl_get_record_field as *const ())
         };
-        self.asm.runtime_call(function)?;
-        self.asm.emit_leave_runtime(Update::HEAP_ALLOC)?;
+        self.asm.runtime_call(function);
+        self.asm.emit_leave_runtime(Update::HEAP_ALLOC);
 
-        let fail_label = arg_label(fail)?;
+        let fail_label = arg_label(fail);
         if fail_label != 0 {
-            let fail = self
-                .resolve_beam_label(fail_label)
-                .ok_or(AsmError::Operand("record field to an unknown label"))?;
-            self.asm.emit_test_the_non_value(RET)?;
-            self.asm.jcc(CondCode::E, fail)?;
+            let fail = self.resolve_beam_label(fail_label);
+            self.asm.emit_test_the_non_value(RET);
+            self.asm.jcc(CondCode::E, fail);
         } else {
             let next = self.asm.new_label();
-            self.asm.emit_test_the_non_value(RET)?;
-            self.asm.short_jcc(CondCode::NE, next)?;
-            self.emit_raise_exception_current()?;
-            self.asm.bind(next)?;
+            self.asm.emit_test_the_non_value(RET);
+            self.asm.short_jcc(CondCode::NE, next);
+            self.emit_raise_exception_current();
+            self.asm.bind(next);
         }
         self.mov_arg_from_reg(dst, RET)
     }

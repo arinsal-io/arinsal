@@ -5,7 +5,7 @@
 use arinsal_a64::enc::Gpr;
 
 use super::beam_asm::SUPER_TMP;
-use crate::module::{BeamModuleAssembler, ModuleError};
+use crate::module::BeamModuleAssembler;
 
 const CACHE_SIZE: usize = 16;
 
@@ -62,17 +62,16 @@ impl BeamModuleAssembler {
     /// cache valid if it was valid before.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1052-1063 (trim_preserve_cache) and
     // beam_jit_register_cache.hpp (trim_yregs), OTP-29.1.1.
-    pub(crate) fn trim_preserve_cache(&mut self, words: u32) -> Result<(), ModuleError> {
+    pub(crate) fn trim_preserve_cache(&mut self, words: u32) {
         if words == 0 {
-            return Ok(());
+            return;
         }
         let valid = self.cache_valid();
-        self.deallocate(words)?;
+        self.deallocate(words);
         if valid {
             self.reg_cache.trim_yregs(words * 8);
             self.cache_update();
         }
-        Ok(())
     }
 
     /// Forgets the entries that live in `reg`.
@@ -102,65 +101,55 @@ impl BeamModuleAssembler {
     pub(crate) fn preserve_cache<T>(
         &mut self,
         clobber: &[Gpr],
-        generate: impl FnOnce(&mut Self) -> Result<T, ModuleError>,
-    ) -> Result<T, ModuleError> {
+        generate: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let valid = self.cache_valid();
-        let result = generate(self)?;
+        let result = generate(self);
         if valid {
             for reg in clobber {
                 self.reg_cache.invalidate_reg(*reg);
             }
             self.cache_update();
         }
-        Ok(result)
+        result
     }
 
     /// `ldr` that looks in the cache first.
     // Port of beam_asm.hpp:1023-1045 (ldr_cached), OTP-29.1.1.
-    pub(crate) fn ldr_cached(&mut self, dst: Gpr, slot: Slot) -> Result<(), ModuleError> {
+    pub(crate) fn ldr_cached(&mut self, dst: Gpr, slot: Slot) {
         match self.cache_find(slot) {
             Some(reg) if reg == dst => {}
             Some(reg) => {
-                self.code.emit(|e| e.mov_reg(dst, reg))?;
+                self.code.emit(|e| e.mov_reg(dst, reg));
                 self.reg_cache.invalidate_reg(dst);
                 self.cache_update();
             }
             None => {
-                self.code
-                    .emit(|e| e.ldr_uoff(dst, slot.base, slot.offset))?;
+                self.code.emit(|e| e.ldr_uoff(dst, slot.base, slot.offset));
                 self.reg_cache.invalidate_reg(dst);
                 self.cache_put(slot, dst);
                 self.cache_update();
             }
         }
-        Ok(())
     }
 
     /// `str` that records the stored register in the cache.
     // Port of beam_asm.hpp:994-1003 (str_cache), OTP-29.1.1.
-    pub(crate) fn str_cache(&mut self, src: Gpr, slot: Slot) -> Result<(), ModuleError> {
+    pub(crate) fn str_cache(&mut self, src: Gpr, slot: Slot) {
         self.cache_consolidate();
         self.reg_cache.invalidate_reg(src);
-        self.code
-            .emit(|e| e.str_uoff(src, slot.base, slot.offset))?;
+        self.code.emit(|e| e.str_uoff(src, slot.base, slot.offset));
         self.cache_put(slot, src);
         self.cache_update();
-        Ok(())
     }
 
     /// `stp` that records both stored registers in the cache.
     // Port of beam_asm.hpp:1005-1021 (stp_cache), OTP-29.1.1.
-    pub(crate) fn stp_cache(
-        &mut self,
-        first: Gpr,
-        second: Gpr,
-        base: Gpr,
-        offset: u32,
-    ) -> Result<(), ModuleError> {
+    pub(crate) fn stp_cache(&mut self, first: Gpr, second: Gpr, base: Gpr, offset: u32) {
         self.cache_consolidate();
         self.reg_cache.invalidate_reg(first);
         self.reg_cache.invalidate_reg(second);
-        self.safe_stp(first, second, base, offset)?;
+        self.safe_stp(first, second, base, offset);
         self.cache_put(Slot { base, offset }, first);
         self.cache_put(
             Slot {
@@ -170,6 +159,5 @@ impl BeamModuleAssembler {
             second,
         );
         self.cache_update();
-        Ok(())
     }
 }

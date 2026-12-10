@@ -153,8 +153,7 @@ impl crate::module::ModuleInstance {
         // through `beamasm_patch_*`, and given up again below.
         let mut memory = super::raw::code_memory_from_region(self.executable_region());
         let rw = &mut memory;
-        let catches = arinsal_beamjit::beamasm_patch_catches(ba, rw)
-            .expect("catch sites are in the prepared code");
+        let catches = arinsal_beamjit::beamasm_patch_catches(ba, rw);
         self.set_catches(catches);
         let ix = staging.ix();
         // Exported functions. A BIF export is no exception: its body is `call_bif_mfa` (ops.tab
@@ -186,8 +185,7 @@ impl crate::module::ModuleInstance {
                 entry.arity as u32,
             ));
             let import = std::ptr::from_ref(import) as usize;
-            arinsal_beamjit::beamasm_patch_import(ba, rw, i as u32, import)
-                .expect("import slot is inside the module's code");
+            arinsal_beamjit::beamasm_patch_import(ba, rw, i as u32, import);
         }
         for (index, (lambda, literal)) in beam
             .lambdas
@@ -210,8 +208,7 @@ impl crate::module::ModuleInstance {
                 rw,
                 index,
                 std::ptr::from_ref(entry) as usize,
-            )
-            .expect("lambda patch sites are in the prepared code");
+            );
         }
         let _ = memory.into_raw();
     }
@@ -398,10 +395,8 @@ pub(crate) fn compile(
     );
     let ba = arinsal_beamjit::beamasm_ba_mut(state).expect("stp->ba of beam_load_prepare_emit");
     for (label, size) in [("line", line_size), ("debug", debug_size)] {
-        if let Some(size) = size
-            && let Err(error) = ba.embed_bss(label, size)
-        {
-            return Err(fail(error.to_string()));
+        if let Some(size) = size {
+            ba.embed_bss(label, size);
         }
     }
     // Port of erts/emulator/beam/jit/asm_load.c:987-1000: copy the string table, optional
@@ -412,9 +407,7 @@ pub(crate) fn compile(
         ("compile", compile_info),
         ("md5", checksum.as_slice()),
     ] {
-        if let Err(error) = ba.embed_rodata(label, bytes) {
-            return Err(fail(error.to_string()));
-        }
+        ba.embed_rodata(label, bytes);
     }
     // Transfer ownership of the coverage tables to the prepared code.
     state.transfer_coverage();
@@ -423,12 +416,7 @@ pub(crate) fn compile(
         .expect("load_hdr of beam_load_prepare_emit");
     // Move the code to its final location.
     let ba = arinsal_beamjit::beamasm_ba_mut(state).expect("stp->ba of beam_load_prepare_emit");
-    let (mut memory, code_hdr) = match arinsal_beamjit::beamasm_codegen(ba, &load_hdr) {
-        Ok(generated) => generated,
-        Err(error) => {
-            return Err(fail(error.to_string()));
-        }
-    };
+    let (mut memory, code_hdr) = arinsal_beamjit::beamasm_codegen(ba, &load_hdr);
     let code_start = arinsal_beamjit::beamasm_get_base(ba).expect("codegen placed the module");
     let module_size = arinsal_beamjit::beamasm_get_offset(ba);
     let code_end = code_start + module_size;
@@ -448,8 +436,7 @@ pub(crate) fn compile(
     let dynamics = (0..beam.dynamic_literals.count() as i64).map(|i| !i);
     for index in statics.chain(dynamics) {
         let literal = arinsal_beam::beamfile_get_literal(beam, index);
-        arinsal_beamjit::beamasm_patch_literal(ba, &mut memory, index, raw_word(literal))
-            .map_err(|error| fail(format!("literal {index}: {error:?}")))?;
+        arinsal_beamjit::beamasm_patch_literal(ba, &mut memory, index, raw_word(literal));
     }
     // The writable view `beamasm_codegen` hands back with the executable one.
     let span = memory.capacity();
@@ -548,8 +535,7 @@ pub(crate) fn compile(
     // Patch all instructions that refer to the string table.
     if beam.strings.size > 0 {
         let string_table = rodata(ba, "str");
-        arinsal_beamjit::beamasm_patch_strings(ba, &mut memory, string_table)
-            .map_err(|error| fail(format!("string table: {error:?}")))?;
+        arinsal_beamjit::beamasm_patch_strings(ba, &mut memory, string_table);
     }
     // `stp->executable_region` and `stp->writable_region` of `beamasm_codegen`: the loader
     // state owns the span until `beam_load_finalize_code` gives it to the module instance.

@@ -9,7 +9,7 @@
 //! [`CodeBuffer`], whose instructions are encoded by [`Emitter`] one asmjit call at a time.
 
 use crate::common::args::Type;
-use arinsal_x64::buf::{BufferError, CodeBuffer, FinalizedCode, Label};
+use arinsal_x64::buf::{CodeBuffer, FinalizedCode, Label};
 use arinsal_x64::enc::{self, CondCode, Emitter, EncodeError, Gp, Mem};
 use arinsal_x64::exec::CodeMemory;
 use std::path::{Path, PathBuf};
@@ -282,41 +282,6 @@ pub const fn process_ref(offset: i32, size: u8) -> Mem {
     Mem::base_disp(C_P, offset, size)
 }
 
-/// An assembly failure: an operand asmjit would reject, or a label/layout error of the
-/// code holder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AsmError {
-    /// The encoder rejected an instruction.
-    Encode(EncodeError),
-    /// Label binding, fixup or layout failed.
-    Buffer(BufferError),
-    /// An operand the instruction does not take (erts `ASSERT`s it at load time).
-    Operand(&'static str),
-    /// The JIT allocator could not allocate or write the code (erts `ERTS_ASSERT`s "Failed
-    /// to allocate module code").
-    AllocCode,
-}
-
-impl From<EncodeError> for AsmError {
-    fn from(error: EncodeError) -> Self {
-        Self::Encode(error)
-    }
-}
-
-impl From<BufferError> for AsmError {
-    fn from(error: BufferError) -> Self {
-        Self::Buffer(error)
-    }
-}
-
-impl std::fmt::Display for AsmError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for AsmError {}
-
 /// erts `struct BeamAssembler`: the code holder and the helpers shared by the global and
 /// module assemblers.
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:84-1126 (struct BeamAssembler), OTP-29.1.1.
@@ -339,10 +304,7 @@ impl BeamAssembler {
     pub fn new() -> Self {
         let mut assembler = Self::default();
         assembler.a.select(arinsal_x64::buf::Section::Data);
-        assembler
-            .a
-            .align(8)
-            .expect("an empty data section takes an alignment");
+        assembler.a.align(8);
         assembler.a.select(arinsal_x64::buf::Section::Code);
         assembler
     }
@@ -358,12 +320,18 @@ impl BeamAssembler {
         }
     }
 
+    /// Writes the listing collected so far to the logger's file. asmjit's logger writes
+    /// every line to the unbuffered file as it is emitted; the text is complete before
+    /// `code.flatten()`, which is where both codegens call this.
+    pub(crate) fn write_logger(&mut self) {
+        if let (Some(path), Some(text)) = (self.logger_file.as_ref(), self.a.take_logger_text()) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
     /// Emits one asmjit instruction call into the active section.
-    pub fn emit(
-        &mut self,
-        f: impl FnOnce(&mut Emitter) -> Result<(), EncodeError>,
-    ) -> Result<(), AsmError> {
-        Ok(self.a.emit(f)?)
+    pub fn emit(&mut self, f: impl FnOnce(&mut Emitter) -> Result<(), EncodeError>) {
+        self.a.emit(f);
     }
 
     /// Flattens the code, resolves every label, allocates executable memory from the JIT
@@ -373,25 +341,29 @@ impl BeamAssembler {
     /// [`Self::get_code`] and [`Self::get_offset`].
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:87-140 (BeamAssemblerCommon::codegen),
     // OTP-29.1.1.
-    pub fn codegen(&mut self) -> Result<CodeMemory, AsmError> {
-        if let (Some(path), Some(text)) = (self.logger_file.as_ref(), self.a.take_logger_text()) {
-            let _ = std::fs::write(path, text);
-        }
-        // `code.flatten()`, `code.resolve_cross_section_fixups()`; an unresolved label fails
-        // here as erts' "Could not resolve all labels" assertion.
-        let mut code = std::mem::take(&mut self.a).finish()?;
-        // `allocator->alloc(out, code.code_size() + 16)`.
-        let mut memory = CodeMemory::new(code.code_size() + 16).map_err(|_| AsmError::AllocCode)?;
+    pub fn codegen(&mut self) -> CodeMemory {
+        self.write_logger();
+        // `code.flatten()`, `code.resolve_cross_section_fixups()`; an unresolved label is
+        // erts' `ERTS_ASSERT(err == kErrorOk && "Could not resolve all labels")`.
+        let mut code = std::mem::take(&mut self.a)
+            .finish()
+            .expect("Could not resolve all labels");
+        // `allocator->alloc(out, code.code_size() + 16)`;
+        // `ERTS_ASSERT(... && "Failed to allocate module code")`.
+        let mut memory =
+            CodeMemory::new(code.code_size() + 16).expect("Failed to allocate module code");
         let base = memory.as_ptr() as usize;
         // `code.relocate_to_base(executable)`, `code.copy_flattened_data(writable, ...)`.
-        code.relocate(base as u64)?;
+        code.relocate(base as u64)
+            .expect("Failed to relocate module code");
         let writable = memory
             .writable(0, code.code_size())
-            .map_err(|_| AsmError::AllocCode)?;
-        code.copy_flattened_data(writable)?;
+            .expect("Failed to allocate module code");
+        code.copy_flattened_data(writable)
+            .expect("Failed to copy module code");
         self.code = Some(code);
         self.base_address = Some(base);
-        Ok(memory)
+        memory
     }
 
     /// `getBaseAddress()`: the address the code was relocated to; `None` before codegen.
@@ -429,9 +401,8 @@ impl BeamAssembler {
 
     /// `embed_zeros(size)`.
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:185-197 (embed_zeros), OTP-29.1.1.
-    pub fn embed_zeros(&mut self, size: usize) -> Result<(), AsmError> {
-        self.a.embed(&vec![0; size])?;
-        Ok(())
+    pub fn embed_zeros(&mut self, size: usize) {
+        self.a.embed(&vec![0; size]);
     }
 
     /// `a.new_label()`.
@@ -440,20 +411,20 @@ impl BeamAssembler {
     }
 
     /// `a.bind(label)`.
-    pub fn bind(&mut self, label: Label) -> Result<(), AsmError> {
-        Ok(self.a.bind(label)?)
+    pub fn bind(&mut self, label: Label) {
+        self.a.bind(label);
     }
 
     /// `load_x_reg_array(reg)`: `registers` points at `x_reg_array` by definition.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:287-290 (load_x_reg_array), OTP-29.1.1.
-    pub fn load_x_reg_array(&mut self, reg: Gp) -> Result<(), AsmError> {
+    pub fn load_x_reg_array(&mut self, reg: Gp) {
         self.emit(|e| e.mov_rr(reg, REGISTERS))
     }
 
     /// `load_erl_bits_state(reg)`: the address of `aux_regs.d.erl_bits_state`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:292-297 (load_erl_bits_state),
     // OTP-29.1.1.
-    pub fn load_erl_bits_state(&mut self, reg: Gp) -> Result<(), AsmError> {
+    pub fn load_erl_bits_state(&mut self, reg: Gp) {
         let offset = core::mem::offset_of!(SchedulerRegisters, erl_bits_state);
         self.emit(|e| e.lea(reg, get_scheduler_reg_ref(offset, 8)))
     }
@@ -461,33 +432,31 @@ impl BeamAssembler {
     /// `emit_enter_frame()`. Under `RA` an Erlang frame is only its return address, pushed by
     /// the `call`, so nothing is emitted; under `FP_RA`, pushes and links `frame_pointer`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:669-680 (emit_enter_frame), OTP-29.1.1.
-    pub fn emit_enter_frame(&mut self) -> Result<(), AsmError> {
+    pub fn emit_enter_frame(&mut self) {
         if erts_frame_layout() == FrameLayout::FpRa {
-            self.emit(|e| e.push_r(FRAME_POINTER))?;
-            self.emit(|e| e.mov_rr(FRAME_POINTER, E))?;
+            self.emit(|e| e.push_r(FRAME_POINTER));
+            self.emit(|e| e.mov_rr(FRAME_POINTER, E));
         }
-        Ok(())
     }
 
     /// `emit_leave_frame()`: nothing under `RA`; `leave` under `FP_RA`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:682-690 (emit_leave_frame), OTP-29.1.1.
-    pub fn emit_leave_frame(&mut self) -> Result<(), AsmError> {
+    pub fn emit_leave_frame(&mut self) {
         if erts_frame_layout() == FrameLayout::FpRa {
-            self.emit(|e| e.leave())?;
+            self.emit(|e| e.leave());
         }
-        Ok(())
     }
 
     /// `emit_unwind_frame()`: leaves the frame and drops its return address.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:692-697 (emit_unwind_frame), OTP-29.1.1.
-    pub fn emit_unwind_frame(&mut self) -> Result<(), AsmError> {
-        self.emit_leave_frame()?;
-        self.emit(|e| e.add_ri(enc::RSP, 8))
+    pub fn emit_unwind_frame(&mut self) {
+        self.emit_leave_frame();
+        self.emit(|e| e.add_ri(enc::RSP, 8));
     }
 
     /// `emit_test(Src, mask)`: the shortest `test` of the low byte(s) of `src`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:870-879 (emit_test), OTP-29.1.1.
-    pub fn emit_test(&mut self, src: Gp, mask: u8) -> Result<(), AsmError> {
+    pub fn emit_test(&mut self, src: Gp, mask: u8) {
         let src = src.r64();
         if src == enc::RAX
             || src == enc::RDI
@@ -503,13 +472,13 @@ impl BeamAssembler {
 
     /// `emit_test_cons(Src)`: ZF is set when `src` is a list cell.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:881-883 (emit_test_cons), OTP-29.1.1.
-    pub fn emit_test_cons(&mut self, src: Gp) -> Result<(), AsmError> {
+    pub fn emit_test_cons(&mut self, src: Gp) {
         self.emit_test(src, TAG_PRIMARY_MASK - TAG_PRIMARY_LIST)
     }
 
     /// `emit_test_boxed(Src)`: ZF is set when `src` is boxed.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:903-905 (emit_test_boxed), OTP-29.1.1.
-    pub fn emit_test_boxed(&mut self, src: Gp) -> Result<(), AsmError> {
+    pub fn emit_test_boxed(&mut self, src: Gp) {
         self.emit_test(src, TAG_PRIMARY_MASK - TAG_PRIMARY_BOXED)
     }
 
@@ -525,14 +494,14 @@ impl BeamAssembler {
     /// `emit_test_the_non_value(Reg)`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:951-957 (emit_test_the_non_value),
     // OTP-29.1.1.
-    pub fn emit_test_the_non_value(&mut self, reg: Gp) -> Result<(), AsmError> {
+    pub fn emit_test_the_non_value(&mut self, reg: Gp) {
         const { assert!(THE_NON_VALUE == 0) };
         self.emit(|e| e.test_rr(reg.r32(), reg.r32()))
     }
 
     /// `mov_imm(to, value)`: the shortest instruction setting `to`; may clear flags.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:963-995 (mov_imm), OTP-29.1.1.
-    pub fn mov_imm(&mut self, to: Gp, value: u64) -> Result<(), AsmError> {
+    pub fn mov_imm(&mut self, to: Gp, value: u64) {
         if value != 0 {
             if u32::try_from(value).is_ok() {
                 self.emit(|e| e.mov_ri(to.r32(), value as i64))
@@ -549,25 +518,21 @@ impl BeamAssembler {
     /// returns its dispatch address for `CodeIndex`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:578-595 (emit_setup_dispatchable_call),
     // OTP-29.1.1.
-    pub fn emit_setup_dispatchable_call(
-        &mut self,
-        src: Gp,
-        code_index: Gp,
-    ) -> Result<Mem, AsmError> {
+    pub fn emit_setup_dispatchable_call(&mut self, src: Gp, code_index: Gp) -> Mem {
         if RET != src {
-            self.emit(|e| e.mov_rr(RET, src))?;
+            self.emit(|e| e.mov_rr(RET, src));
         }
         // `dispatch` is the first field of both Export and ErlFunEntry, and
         // `ErtsDispatchable.addresses` is its first field.
         const {
             assert!(core::mem::offset_of!(arinsal_term::ExportEntry, dispatch) == 0);
         }
-        Ok(Mem::base_index(RET, code_index, 3, 0, 8))
+        Mem::base_index(RET, code_index, 3, 0, 8)
     }
 
     /// `emit_setup_dispatchable_call(Src)` with the local `active_code_ix`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:578-580, OTP-29.1.1.
-    pub fn emit_setup_dispatchable_call_active(&mut self, src: Gp) -> Result<Mem, AsmError> {
+    pub fn emit_setup_dispatchable_call_active(&mut self, src: Gp) -> Mem {
         self.emit_setup_dispatchable_call(src, ACTIVE_CODE_IX)
     }
 
@@ -575,29 +540,29 @@ impl BeamAssembler {
     /// `jmp rel8` and every other label jump as `jmp rel32`.
     // Port of erts/emulator/asmjit/x86/x86assembler.cpp (kEncodingX86Jmp, label target),
     // OTP-29.1.1.
-    pub fn jmp(&mut self, label: Label) -> Result<(), AsmError> {
-        Ok(self.a.jmp(label)?)
+    pub fn jmp(&mut self, label: Label) {
+        self.a.jmp(label);
     }
 
     /// `a.short_().jmp(label)`.
-    pub fn short_jmp(&mut self, label: Label) -> Result<(), AsmError> {
-        Ok(self.a.jmp_short(label)?)
+    pub fn short_jmp(&mut self, label: Label) {
+        self.a.jmp_short(label);
     }
 
     /// `a.j<cc>(label)`: `jcc rel8` to a bound label within reach, `jcc rel32` otherwise.
     // Port of erts/emulator/asmjit/x86/x86assembler.cpp (kEncodingX86Jcc, label target),
     // OTP-29.1.1.
-    pub fn jcc(&mut self, cc: CondCode, label: Label) -> Result<(), AsmError> {
-        Ok(self.a.jcc(cc as u8, label)?)
+    pub fn jcc(&mut self, cc: CondCode, label: Label) {
+        self.a.jcc(cc as u8, label);
     }
 
     /// `a.short_().j<cc>(label)`.
-    pub fn short_jcc(&mut self, cc: CondCode, label: Label) -> Result<(), AsmError> {
-        Ok(self.a.jcc_short(cc as u8, label)?)
+    pub fn short_jcc(&mut self, cc: CondCode, label: Label) {
+        self.a.jcc_short(cc as u8, label);
     }
 
     /// `j<cc>` with the reach a tag test asks for (`dShort` / `dLong`).
-    pub fn jcc_dist(&mut self, cc: CondCode, label: Label, dist: Distance) -> Result<(), AsmError> {
+    pub fn jcc_dist(&mut self, cc: CondCode, label: Label, dist: Distance) {
         match dist {
             Distance::Short => self.short_jcc(cc, label),
             Distance::Long => self.jcc(cc, label),
@@ -625,19 +590,19 @@ impl BeamAssembler {
 
     /// `a.align(AlignMode::kCode, alignment)`: asmjit's optimized NOP fill up to the next
     /// multiple of `alignment` of the section offset.
-    pub fn align_code(&mut self, alignment: u32) -> Result<(), AsmError> {
-        Ok(self.a.align(alignment as usize)?)
+    pub fn align_code(&mut self, alignment: u32) {
+        self.a.align(alignment as usize);
     }
 
     /// `align_erlang_cp()`: aligns so that the current address forms a valid CP.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:280-285 (align_erlang_cp), OTP-29.1.1.
-    pub fn align_erlang_cp(&mut self) -> Result<(), AsmError> {
+    pub fn align_erlang_cp(&mut self) {
         self.align_code(4)
     }
 
     /// `vmovups(dst, src)` to memory: `vmovups` with AVX, `movups` otherwise.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1002-1009 (vmovups), OTP-29.1.1.
-    pub fn vmovups_mx(&mut self, dst: Mem, src: enc::Xmm) -> Result<(), AsmError> {
+    pub fn vmovups_mx(&mut self, dst: Mem, src: enc::Xmm) {
         if Self::has_cpu_feature(CpuFeature::Avx) {
             self.emit(|e| e.vmovups_mx(dst, src))
         } else {
@@ -647,7 +612,7 @@ impl BeamAssembler {
 
     /// `vmovups(dst, src)` from memory.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1002-1009 (vmovups), OTP-29.1.1.
-    pub fn vmovups_xm(&mut self, dst: enc::Xmm, src: Mem) -> Result<(), AsmError> {
+    pub fn vmovups_xm(&mut self, dst: enc::Xmm, src: Mem) {
         if Self::has_cpu_feature(CpuFeature::Avx) {
             self.emit(|e| e.vmovups_xm(dst, src))
         } else {
@@ -659,7 +624,7 @@ impl BeamAssembler {
     /// publishes what `Spec` names and switches to the runtime stack.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:699-816 (emit_enter_runtime),
     // OTP-29.1.1.
-    pub fn emit_enter_runtime(&mut self, spec: Update) -> Result<(), AsmError> {
+    pub fn emit_enter_runtime(&mut self, spec: Update) {
         assert!(!spec.contains(Update::CODE_INDEX));
         let avx = Self::has_cpu_feature(CpuFeature::Avx);
         let (xmm0, xmm1) = (enc::Xmm(0), enc::Xmm(1));
@@ -668,25 +633,25 @@ impl BeamAssembler {
                 // Both heap and stack with one 16-byte store, as gcc -O3 does.
                 let htop_stop = enc::xmmword_ptr(C_P, process::HTOP);
                 if avx {
-                    self.emit(|e| e.vmovq_xr(xmm1, HTOP))?;
-                    self.emit(|e| e.vpinsrq_xxri(xmm0, xmm1, E, 1))?;
-                    self.emit(|e| e.vmovdqu_mx(htop_stop, xmm0))?;
+                    self.emit(|e| e.vmovq_xr(xmm1, HTOP));
+                    self.emit(|e| e.vpinsrq_xxri(xmm0, xmm1, E, 1));
+                    self.emit(|e| e.vmovdqu_mx(htop_stop, xmm0));
                 } else {
-                    self.emit(|e| e.movq_xr(xmm0, HTOP))?;
-                    self.emit(|e| e.movq_xr(xmm1, E))?;
-                    self.emit(|e| e.punpcklqdq_xx(xmm0, xmm1))?;
-                    self.emit(|e| e.movups_mx(htop_stop, xmm0))?;
+                    self.emit(|e| e.movq_xr(xmm0, HTOP));
+                    self.emit(|e| e.movq_xr(xmm1, E));
+                    self.emit(|e| e.punpcklqdq_xx(xmm0, xmm1));
+                    self.emit(|e| e.movups_mx(htop_stop, xmm0));
                 }
             } else {
                 if spec.contains(Update::HEAP) {
-                    self.emit(|e| e.mov_mr(process_ref(process::HTOP, 8), HTOP))?;
+                    self.emit(|e| e.mov_mr(process_ref(process::HTOP, 8), HTOP));
                 }
                 if spec.contains(Update::STACK) {
-                    self.emit(|e| e.mov_mr(process_ref(process::STOP, 8), E))?;
+                    self.emit(|e| e.mov_mr(process_ref(process::STOP, 8), E));
                 }
             }
             if !spec.contains(Update::STACK) {
-                self.emit(|e| e.mov_rr(E_SAVED, E))?;
+                self.emit(|e| e.mov_rr(E_SAVED, E));
             }
         } else {
             if spec.contains(Update::STACK) {
@@ -696,75 +661,70 @@ impl BeamAssembler {
                 };
                 let stop_fp = enc::xmmword_ptr(C_P, process::STOP);
                 if avx {
-                    self.emit(|e| e.vmovq_xr(xmm1, E))?;
-                    self.emit(|e| e.vpinsrq_xxri(xmm0, xmm1, FRAME_POINTER, 1))?;
-                    self.emit(|e| e.vmovdqu_mx(stop_fp, xmm0))?;
+                    self.emit(|e| e.vmovq_xr(xmm1, E));
+                    self.emit(|e| e.vpinsrq_xxri(xmm0, xmm1, FRAME_POINTER, 1));
+                    self.emit(|e| e.vmovdqu_mx(stop_fp, xmm0));
                 } else {
-                    self.emit(|e| e.movq_xr(xmm0, E))?;
-                    self.emit(|e| e.movq_xr(xmm1, FRAME_POINTER))?;
-                    self.emit(|e| e.punpcklqdq_xx(xmm0, xmm1))?;
-                    self.emit(|e| e.movups_mx(stop_fp, xmm0))?;
+                    self.emit(|e| e.movq_xr(xmm0, E));
+                    self.emit(|e| e.movq_xr(xmm1, FRAME_POINTER));
+                    self.emit(|e| e.punpcklqdq_xx(xmm0, xmm1));
+                    self.emit(|e| e.movups_mx(stop_fp, xmm0));
                 }
             } else {
-                self.emit(|e| e.mov_mr(process_ref(process::STOP, 8), E))?;
+                self.emit(|e| e.mov_mr(process_ref(process::STOP, 8), E));
             }
             if spec.contains(Update::HEAP) {
-                self.emit(|e| e.mov_mr(process_ref(process::HTOP, 8), HTOP))?;
+                self.emit(|e| e.mov_mr(process_ref(process::HTOP, 8), HTOP));
             }
         }
         if spec.contains(Update::REDUCTIONS) {
-            self.emit(|e| e.mov_mr(process_ref(process::FCALLS, 4), FCALLS))?;
+            self.emit(|e| e.mov_mr(process_ref(process::FCALLS, 4), FCALLS));
         }
-        self.emit(|e| e.lea(E, get_runtime_stack_ref()))?;
+        self.emit(|e| e.lea(E, get_runtime_stack_ref()));
         // The emulator is not built with AVX, so clear the upper halves to avoid AVX/SSE
         // transition penalties.
         if avx {
-            self.emit(|e| e.vzeroupper())?;
+            self.emit(|e| e.vzeroupper());
         }
-        Ok(())
     }
 
     /// `aligned_call(target, size)`: pads with erts' canned NOPs so the return address of the
     /// `size`-byte call that follows forms a valid CP (4-byte aligned).
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:417-439 (aligned_call(target, size)) and
     // jit/x86/process_main.cpp:33-36 (nops), OTP-29.1.1.
-    fn pad_for_call(&mut self, size: usize) -> Result<(), AsmError> {
+    fn pad_for_call(&mut self, size: usize) {
         const NOPS: [&[u8]; 3] = [&[0x90], &[0x66, 0x90], &[0x0F, 0x1F, 0x00]];
         let next_address = self.a.offset() + size;
         if !next_address.is_multiple_of(4) {
             let nop_count = 4 - next_address % 4;
-            self.a.embed(NOPS[nop_count - 1])?;
+            self.a.embed(NOPS[nop_count - 1]);
         }
-        Ok(())
     }
 
     /// `aligned_call(Label)`: relative calls are always 5 bytes long.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:395-398, OTP-29.1.1.
-    pub fn aligned_call_label(&mut self, target: Label) -> Result<(), AsmError> {
-        self.pad_for_call(5)?;
-        self.a.call(target)?;
+    pub fn aligned_call_label(&mut self, target: Label) {
+        self.pad_for_call(5);
+        self.a.call(target);
         debug_assert!(self.a.offset().is_multiple_of(4));
-        Ok(())
     }
 
-    /// `aligned_call(OperandType)` for a register or memory target: measures the call, then
-    /// pads and emits it.
+    /// `aligned_call(OperandType)` for a register or memory target: emits the call, measures
+    /// it, moves the cursor back over it, then pads and emits it.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:400-415, OTP-29.1.1.
-    pub fn aligned_call_with(
-        &mut self,
-        call: impl Fn(&mut Emitter) -> Result<(), EncodeError>,
-    ) -> Result<(), AsmError> {
-        let mut probe = Emitter::new();
-        call(&mut probe)?;
-        self.pad_for_call(probe.len())?;
-        self.emit(call)?;
+    pub fn aligned_call_with(&mut self, call: impl Fn(&mut Emitter) -> Result<(), EncodeError>) {
+        let call_offset = self.a.offset();
+        self.emit(&call);
+        let call_size = self.a.offset() - call_offset;
+        self.a.set_offset(call_offset);
+        self.pad_for_call(call_size);
+        self.emit(call);
         debug_assert!(self.a.offset().is_multiple_of(4));
-        Ok(())
     }
 
     /// `fragment_call(Label)`: calls a shared fragment with a return address that is a CP.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:355-370 (fragment_call), OTP-29.1.1.
-    pub fn fragment_call(&mut self, target: Label) -> Result<(), AsmError> {
+    pub fn fragment_call(&mut self, target: Label) {
         self.emit_assert_redzone_unused();
         self.aligned_call_label(target)
     }
@@ -774,7 +734,7 @@ impl BeamAssembler {
     /// to `aligned_call(FuncPtr *)`).
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:355-370 (fragment_call) and 388-393
     // (aligned_call(FuncPtr *)), OTP-29.1.1.
-    pub fn fragment_call_abs(&mut self, target: usize) -> Result<(), AsmError> {
+    pub fn fragment_call_abs(&mut self, target: usize) {
         self.emit_assert_redzone_unused();
         self.aligned_call_abs(target)
     }
@@ -782,21 +742,21 @@ impl BeamAssembler {
     /// `erlang_call(Label, spill)`: with `NATIVE_ERLANG_STACK` an Erlang call is a native
     /// `call` whose return address is the CP.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:327-348 (erlang_call), OTP-29.1.1.
-    pub fn erlang_call(&mut self, target: Label) -> Result<(), AsmError> {
+    pub fn erlang_call(&mut self, target: Label) {
         self.emit_assert_redzone_unused();
         self.aligned_call_label(target)
     }
 
     /// `erlang_call(Mem, spill)`, e.g. through `emit_setup_dispatchable_call`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:327-348 (erlang_call), OTP-29.1.1.
-    pub fn erlang_call_m(&mut self, target: Mem) -> Result<(), AsmError> {
+    pub fn erlang_call_m(&mut self, target: Mem) {
         self.emit_assert_redzone_unused();
         self.aligned_call_with(|e| e.call_m(target))
     }
 
     /// `erlang_call(Gp, spill)`: calls a register target with a CP-aligned return address.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:327-348 (erlang_call), OTP-29.1.1.
-    pub fn erlang_call_r(&mut self, target: Gp) -> Result<(), AsmError> {
+    pub fn erlang_call_r(&mut self, target: Gp) {
         self.emit_assert_redzone_unused();
         self.aligned_call_with(|e| e.call_r(target))
     }
@@ -805,16 +765,15 @@ impl BeamAssembler {
     /// as a 6-byte `REX call rel32`, relocated to a rel32 or to an address-table call. `func`
     /// is the address of an erts-named runtime function (`x86::rt`), taken with [`super::rt::addr`].
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:488-530 (runtime_call), OTP-29.1.1.
-    pub fn runtime_call(&mut self, func: usize) -> Result<(), AsmError> {
+    pub fn runtime_call(&mut self, func: usize) {
         self.emit_assert_runtime_stack();
-        self.a.call_external(func as u64)?;
-        Ok(())
+        self.a.call_external(func as u64);
     }
 
     /// `dynamic_runtime_call<Arity>(func)`: a call through a register.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:532-546 (dynamic_runtime_call),
     // OTP-29.1.1.
-    pub fn dynamic_runtime_call(&mut self, func: Gp) -> Result<(), AsmError> {
+    pub fn dynamic_runtime_call(&mut self, func: Gp) {
         self.emit_assert_runtime_stack();
         self.emit(|e| e.call_r(func))
     }
@@ -822,28 +781,25 @@ impl BeamAssembler {
     /// `abs_jmp(addr)`: `jmp imm(addr)`, a 6-byte `REX jmp rel32` relocated like a runtime
     /// call.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:548-551 (abs_jmp), OTP-29.1.1.
-    pub fn abs_jmp(&mut self, addr: usize) -> Result<(), AsmError> {
-        self.a.jmp_external(addr as u64)?;
-        Ok(())
+    pub fn abs_jmp(&mut self, addr: usize) {
+        self.a.jmp_external(addr as u64);
     }
 
     /// `safe_fragment_call(Target)` of the global assembler: `call imm(Target)`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:383-386 (safe_fragment_call),
     // OTP-29.1.1.
-    pub fn safe_fragment_call_abs(&mut self, target: usize) -> Result<(), AsmError> {
+    pub fn safe_fragment_call_abs(&mut self, target: usize) {
         self.emit_assert_redzone_unused();
-        self.a.call_external(target as u64)?;
-        Ok(())
+        self.a.call_external(target as u64);
     }
 
     /// `aligned_call(FuncPtr *target)`: calls to absolute addresses (encoded through the
     /// address table) are always 6 bytes long.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:388-393, OTP-29.1.1.
-    pub fn aligned_call_abs(&mut self, target: usize) -> Result<(), AsmError> {
-        self.pad_for_call(6)?;
-        self.a.call_external(target as u64)?;
+    pub fn aligned_call_abs(&mut self, target: usize) {
+        self.pad_for_call(6);
+        self.a.call_external(target as u64);
         debug_assert!(self.a.offset().is_multiple_of(4));
-        Ok(())
     }
 
     /// `emit_assert_runtime_stack()`: emits nothing outside `JIT_HARD_DEBUG`.
@@ -860,8 +816,8 @@ impl BeamAssembler {
 
     /// `pic_jmp(addr)`: a position-independent absolute jump through `ARG6`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:553-559 (pic_jmp), OTP-29.1.1.
-    pub fn pic_jmp(&mut self, address: usize) -> Result<(), AsmError> {
-        self.emit(|e| e.mov_ri(ARG6, address as i64))?;
+    pub fn pic_jmp(&mut self, address: usize) {
+        self.emit(|e| e.mov_ri(ARG6, address as i64));
         self.emit(|e| e.jmp_r(ARG6))
     }
 
@@ -869,74 +825,63 @@ impl BeamAssembler {
     /// back to the Erlang stack and reload what `Spec` names.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:818-868 (emit_leave_runtime),
     // OTP-29.1.1.
-    pub fn emit_leave_runtime(&mut self, spec: Update) -> Result<(), AsmError> {
+    pub fn emit_leave_runtime(&mut self, spec: Update) {
         if erts_frame_layout() == FrameLayout::Ra {
             if spec.contains(Update::STACK) {
-                self.emit(|e| e.mov_rm(E, process_ref(process::STOP, 8)))?;
+                self.emit(|e| e.mov_rm(E, process_ref(process::STOP, 8)));
             } else {
-                self.emit(|e| e.mov_rr(E, E_SAVED))?;
+                self.emit(|e| e.mov_rr(E, E_SAVED));
             }
         } else {
-            self.emit(|e| e.mov_rm(E, process_ref(process::STOP, 8)))?;
+            self.emit(|e| e.mov_rm(E, process_ref(process::STOP, 8)));
             // `ERLANG_FRAME_POINTERS` (Linux): elsewhere the layout is always RA.
             #[cfg(target_os = "linux")]
             if spec.contains(Update::STACK) {
-                self.emit(|e| e.mov_rm(FRAME_POINTER, process_ref(process::FRAME_POINTER, 8)))?;
+                self.emit(|e| e.mov_rm(FRAME_POINTER, process_ref(process::FRAME_POINTER, 8)));
             }
         }
         if spec.contains(Update::HEAP) {
-            self.emit(|e| e.mov_rm(HTOP, process_ref(process::HTOP, 8)))?;
+            self.emit(|e| e.mov_rm(HTOP, process_ref(process::HTOP, 8)));
         }
         if spec.contains(Update::REDUCTIONS) {
-            self.emit(|e| e.mov_rm(FCALLS, process_ref(process::FCALLS, 4)))?;
+            self.emit(|e| e.mov_rm(FCALLS, process_ref(process::FCALLS, 4)));
         }
         if spec.contains(Update::CODE_INDEX) {
             // Updates the local copy of the active code index, retaining save_calls.
             let active = &raw const super::rt::the_active_code_index as i64;
-            self.emit(|e| e.mov_ri(ARG1, active))?;
-            self.emit(|e| e.mov_rm(ARG1D, enc::dword_ptr(ARG1, 0)))?;
-            self.emit(|e| e.cmp_ri(ACTIVE_CODE_IX, ERTS_SAVE_CALLS_CODE_IX as i64))?;
-            self.emit(|e| e.cmovcc_rr(CondCode::NE, ACTIVE_CODE_IX, ARG1))?;
+            self.emit(|e| e.mov_ri(ARG1, active));
+            self.emit(|e| e.mov_rm(ARG1D, enc::dword_ptr(ARG1, 0)));
+            self.emit(|e| e.cmp_ri(ACTIVE_CODE_IX, ERTS_SAVE_CALLS_CODE_IX as i64));
+            self.emit(|e| e.cmovcc_rr(CondCode::NE, ACTIVE_CODE_IX, ARG1));
         }
-        Ok(())
     }
 
     /// `emit_is_cons(Fail, Src, dist)`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:885-892 (emit_is_cons), OTP-29.1.1.
-    pub fn emit_is_cons(&mut self, fail: Label, src: Gp, dist: Distance) -> Result<(), AsmError> {
-        self.emit_test_cons(src)?;
-        self.jcc_dist(CondCode::NE, fail, dist)
+    pub fn emit_is_cons(&mut self, fail: Label, src: Gp, dist: Distance) {
+        self.emit_test_cons(src);
+        self.jcc_dist(CondCode::NE, fail, dist);
     }
 
     /// `emit_is_not_cons(Fail, Src, dist)`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:894-901 (emit_is_not_cons), OTP-29.1.1.
-    pub fn emit_is_not_cons(
-        &mut self,
-        fail: Label,
-        src: Gp,
-        dist: Distance,
-    ) -> Result<(), AsmError> {
-        self.emit_test_cons(src)?;
-        self.jcc_dist(CondCode::E, fail, dist)
+    pub fn emit_is_not_cons(&mut self, fail: Label, src: Gp, dist: Distance) {
+        self.emit_test_cons(src);
+        self.jcc_dist(CondCode::E, fail, dist);
     }
 
     /// `emit_is_boxed(Fail, Src, dist)`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:907-914 (emit_is_boxed), OTP-29.1.1.
-    pub fn emit_is_boxed(&mut self, fail: Label, src: Gp, dist: Distance) -> Result<(), AsmError> {
-        self.emit_test_boxed(src)?;
-        self.jcc_dist(CondCode::NE, fail, dist)
+    pub fn emit_is_boxed(&mut self, fail: Label, src: Gp, dist: Distance) {
+        self.emit_test_boxed(src);
+        self.jcc_dist(CondCode::NE, fail, dist);
     }
 
     /// `emit_is_not_boxed(Fail, Src, dist)`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:916-923 (emit_is_not_boxed), OTP-29.1.1.
-    pub fn emit_is_not_boxed(
-        &mut self,
-        fail: Label,
-        src: Gp,
-        dist: Distance,
-    ) -> Result<(), AsmError> {
-        self.emit_test_boxed(src)?;
-        self.jcc_dist(CondCode::E, fail, dist)
+    pub fn emit_is_not_boxed(&mut self, fail: Label, src: Gp, dist: Distance) {
+        self.emit_test_boxed(src);
+        self.jcc_dist(CondCode::E, fail, dist);
     }
 }
 
@@ -972,13 +917,7 @@ pub const ERTS_SAVE_CALLS_CODE_IX: u32 = arinsal_term::ERTS_SAVE_CALLS_CODE_IX a
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1032-1110 (emit_copy_words), OTP-29.1.1.
 impl BeamAssembler {
     /// Copies words through erts' ordered vector feature choices, then its scalar tail.
-    pub fn emit_copy_words(
-        &mut self,
-        mut from: Mem,
-        mut to: Mem,
-        mut count: i32,
-        spill: Gp,
-    ) -> Result<(), AsmError> {
+    pub fn emit_copy_words(&mut self, mut from: Mem, mut to: Mem, mut count: i32, spill: Gp) {
         debug_assert!(from.index.is_none() && to.index.is_none());
         debug_assert!((0..(i32::MAX / 8)).contains(&count));
         debug_assert!(from.disp < i32::MAX - count * 8);
@@ -1003,7 +942,7 @@ impl BeamAssembler {
 
             if count <= vector_words * 4 {
                 while count >= vector_words {
-                    self.emit_copy_words_vector(from, to, vector_words, use_vmovups)?;
+                    self.emit_copy_words_vector(from, to, vector_words, use_vmovups);
                     let offset = vector_words * 8;
                     from = from.adjusted(offset);
                     to = to.adjusted(offset);
@@ -1017,12 +956,12 @@ impl BeamAssembler {
                 from.index = Some(spill.r64());
                 to.index = Some(spill.r64());
 
-                self.mov_imm(spill, (-i64::from(loop_size)) as u64)?;
+                self.mov_imm(spill, (-i64::from(loop_size)) as u64);
                 let copy_next = self.new_label();
-                self.bind(copy_next)?;
-                self.emit_copy_words_vector(from, to, vector_words, use_vmovups)?;
-                self.emit(|e| e.add_ri(spill, i64::from(vector_words * 8)))?;
-                self.short_jcc(CondCode::NE, copy_next)?;
+                self.bind(copy_next);
+                self.emit_copy_words_vector(from, to, vector_words, use_vmovups);
+                self.emit(|e| e.add_ri(spill, i64::from(vector_words * 8)));
+                self.short_jcc(CondCode::NE, copy_next);
 
                 from.index = None;
                 to.index = None;
@@ -1031,42 +970,34 @@ impl BeamAssembler {
         }
 
         if count == 1 {
-            self.emit(|e| e.mov_rm(spill, from))?;
-            self.emit(|e| e.mov_mr(to, spill))?;
+            self.emit(|e| e.mov_rm(spill, from));
+            self.emit(|e| e.mov_mr(to, spill));
             count -= 1;
         }
 
         debug_assert_eq!(count, 0);
-        Ok(())
     }
 
-    fn emit_copy_words_vector(
-        &mut self,
-        from: Mem,
-        to: Mem,
-        vector_words: i32,
-        use_vmovups: bool,
-    ) -> Result<(), AsmError> {
+    fn emit_copy_words_vector(&mut self, from: Mem, to: Mem, vector_words: i32, use_vmovups: bool) {
         match (vector_words, use_vmovups) {
             (8, true) => {
-                self.emit(|e| e.vmovups_zm(enc::Zmm(0), from))?;
-                self.emit(|e| e.vmovups_mz(to, enc::Zmm(0)))?;
+                self.emit(|e| e.vmovups_zm(enc::Zmm(0), from));
+                self.emit(|e| e.vmovups_mz(to, enc::Zmm(0)));
             }
             (4, true) => {
-                self.emit(|e| e.vmovups_ym(enc::Ymm(0), from))?;
-                self.emit(|e| e.vmovups_my(to, enc::Ymm(0)))?;
+                self.emit(|e| e.vmovups_ym(enc::Ymm(0), from));
+                self.emit(|e| e.vmovups_my(to, enc::Ymm(0)));
             }
             (2, true) => {
-                self.emit(|e| e.vmovups_xm(enc::Xmm(0), from))?;
-                self.emit(|e| e.vmovups_mx(to, enc::Xmm(0)))?;
+                self.emit(|e| e.vmovups_xm(enc::Xmm(0), from));
+                self.emit(|e| e.vmovups_mx(to, enc::Xmm(0)));
             }
             (2, false) => {
-                self.emit(|e| e.movups_xm(enc::Xmm(0), from))?;
-                self.emit(|e| e.movups_mx(to, enc::Xmm(0)))?;
+                self.emit(|e| e.movups_xm(enc::Xmm(0), from));
+                self.emit(|e| e.movups_mx(to, enc::Xmm(0)));
             }
             _ => unreachable!("emit_copy_words vector specification"),
         }
-        Ok(())
     }
 }
 
@@ -1098,9 +1029,9 @@ mod tests {
     use super::register::*;
     use super::*;
 
-    fn bytes(f: impl FnOnce(&mut BeamAssembler) -> Result<(), AsmError>) -> Vec<u8> {
+    fn bytes(f: impl FnOnce(&mut BeamAssembler)) -> Vec<u8> {
         let mut asm = BeamAssembler::new();
-        f(&mut asm).unwrap();
+        f(&mut asm);
         asm.a.bytes(arinsal_x64::buf::Section::Code).to_vec()
     }
 
@@ -1184,8 +1115,8 @@ mod tests {
         // emit_setup_dispatchable_call(ARG2) then `mov rdi, [rax + r12*8]`.
         assert_eq!(
             bytes(|a| {
-                let target = a.emit_setup_dispatchable_call_active(ARG2)?;
-                a.emit(|e| e.mov_rm(ARG1, target))
+                let target = a.emit_setup_dispatchable_call_active(ARG2);
+                a.emit(|e| e.mov_rm(ARG1, target));
             }),
             [0x48, 0x89, 0xf0, 0x4a, 0x8b, 0x3c, 0xe0]
         );
@@ -1236,13 +1167,13 @@ mod tests {
         let mut asm = BeamAssembler::new();
         let back = asm.new_label();
         let forward = asm.new_label();
-        asm.bind(back).unwrap();
-        asm.jcc(CondCode::NE, back).unwrap(); // bound, in reach: rel8
-        asm.jcc(CondCode::NE, forward).unwrap(); // unbound: rel32
-        asm.jmp(back).unwrap(); // rel8
-        asm.a.embed(&[0x90; 200]).unwrap();
-        asm.jmp(back).unwrap(); // out of rel8 reach: rel32
-        asm.bind(forward).unwrap();
+        asm.bind(back);
+        asm.jcc(CondCode::NE, back); // bound, in reach: rel8
+        asm.jcc(CondCode::NE, forward); // unbound: rel32
+        asm.jmp(back); // rel8
+        asm.a.embed(&[0x90; 200]);
+        asm.jmp(back); // out of rel8 reach: rel32
+        asm.bind(forward);
         let code = asm.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
         assert_eq!(&code[..2], &[0x75, 0xfe]);
         assert_eq!(&code[2..4], &[0x0f, 0x85]);
@@ -1255,13 +1186,12 @@ mod tests {
     fn aligned_calls_return_to_a_cp() {
         let mut asm = BeamAssembler::new();
         let target = asm.new_label();
-        asm.a.embed(&[0x90]).unwrap();
+        asm.a.embed(&[0x90]);
         // 1 + 5 = 6: two NOP bytes (`66 90`) put the return address at 8.
-        asm.aligned_call_label(target).unwrap();
-        asm.bind(target).unwrap();
+        asm.aligned_call_label(target);
+        asm.bind(target);
         // `call [rax + r12*8]` is 4 bytes: at 8 its end is already 4-byte aligned, no padding.
-        asm.aligned_call_with(|e| e.call_m(Mem::base_index(enc::RAX, enc::R12, 3, 0, 8)))
-            .unwrap();
+        asm.aligned_call_with(|e| e.call_m(Mem::base_index(enc::RAX, enc::R12, 3, 0, 8)));
         let code = asm.a.bytes(arinsal_x64::buf::Section::Code).to_vec();
         assert_eq!(&code[1..4], &[0x66, 0x90, 0xe8]);
         assert_eq!(code.len(), 12);

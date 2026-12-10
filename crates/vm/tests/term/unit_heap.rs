@@ -25,7 +25,7 @@ fn clear_for_exit_releases_heap_storage_and_preserves_the_process_prefix() {
     // erl_gc.c:2101 (erts_deallocate_young_generation): heap ownership ends, while the
     // process prefix remains available to the post-exit scheduler path.
     let mut heap = ProcessHeap::with_words(64);
-    heap.abi.self_pid = 0x1234;
+    *heap.abi.common.id.get_mut() = 0x1234;
     heap.abi.fcalls = 3882;
     heap.abi.i = arinsal_term::ErtsCodePtr::from_addr(0x1111);
     heap.abi.current = 0x2222_usize as *const core::ffi::c_void;
@@ -37,7 +37,13 @@ fn clear_for_exit_releases_heap_storage_and_preserves_the_process_prefix() {
         .state
         .store(0x4444, std::sync::atomic::Ordering::Relaxed);
     heap.clear_for_exit();
-    similar_asserts::assert_eq!(heap.abi.self_pid, 0x1234);
+    similar_asserts::assert_eq!(
+        heap.abi
+            .common
+            .id
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0x1234
+    );
     similar_asserts::assert_eq!(heap.abi.fcalls, 3882);
     similar_asserts::assert_eq!(heap.abi.i, arinsal_term::ErtsCodePtr::from_addr(0x1111));
     similar_asserts::assert_eq!(heap.abi.current, 0x2222_usize as *const core::ffi::c_void);

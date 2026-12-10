@@ -62,6 +62,7 @@ dependencies = [
  "arinsal_beam",
  "arinsal_beamops",
  "arinsal_erts_process",
+ "arinsal_spec",
  "arinsal_term",
  "arinsal_test_child",
  "arinsal_vm",
@@ -74,6 +75,7 @@ name = "arinsal_beamjit"
 version = "0.0.0"
 dependencies = [
  "arinsal_a64",
+ "arinsal_arith",
  "arinsal_beam",
  "arinsal_beamasm",
  "arinsal_beamops",

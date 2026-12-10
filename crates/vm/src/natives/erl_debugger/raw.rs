@@ -2,14 +2,15 @@
 
 use crate::Pid;
 use crate::code_ix::ErtsCodeBarrier;
-use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexReadGuard, EthrRwMutexWriteGuard};
+use arinsal_alloc::ethread::{
+    ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
+};
 use arinsal_term::Term;
 use std::cell::UnsafeCell;
 use std::pin::Pin;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-static DEBUGGER_RWMTX: OnceLock<ErtsRwMtx> = OnceLock::new();
+static DEBUGGER_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
 // erl_debugger_whereis_0 and erts_internal_notify_breakpoint_hit_3 read this tagged word
 // outside the lock. A relaxed atomic preserves that access in Rust.
 static DEBUGGER_PID: AtomicU64 = AtomicU64::new(Term::NIL.word());
@@ -18,13 +19,11 @@ static DEBUGGER_REF: AtomicU32 = AtomicU32::new(0);
 /// Initializes the lock protecting the debugger PID and reference.
 // Port of erts/emulator/beam/erl_debugger.c (erts_init_debugger), OTP-29.1.1.
 pub(crate) fn erts_init_debugger() {
-    assert!(DEBUGGER_RWMTX.set(ErtsRwMtx::new()).is_ok());
+    DEBUGGER_RWMTX.init(EthrRwMutexOptions::default());
 }
 
 fn debugger_rwmtx() -> Pin<&'static ErtsRwMtx> {
-    let lock = DEBUGGER_RWMTX.get().expect("erts_init_debugger has run");
-    // SAFETY: the initialized lock lives at the same address for the emulator lifetime.
-    unsafe { Pin::new_unchecked(lock) }
+    DEBUGGER_RWMTX.get()
 }
 
 pub(super) fn debugger_rlock() -> EthrRwMutexReadGuard<'static> {

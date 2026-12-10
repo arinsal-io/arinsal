@@ -42,18 +42,16 @@ pub(crate) use {
 /// Initialize the hidden export paired with a generated BIF.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp (install_bifs), OTP-29.1.1.
 pub(crate) fn init_trap_export(number: usize, bif: &BifEntry) {
-    arinsal_spec::erl_bif_table::bif_trap_exports__[number].get_or_init(|| {
-        let (module, function, arity) = bif.mfa();
-        crate::bif_traps::init_trap_export(module, function, arity, bif.f as usize)
-    });
+    let (module, function, arity) = bif.mfa();
+    arinsal_spec::erl_bif_table::bif_trap_exports__[number].init(
+        crate::natives::bif::init_trap_export(module, function, arity, bif.f as usize),
+    );
 }
 
 /// `BIF_TRAP_EXPORT(bif_number)`.
 // Port of erts/emulator/beam/bif.h (`BIF_TRAP_EXPORT`), OTP-29.1.1.
 pub(crate) fn trap_export(bif_number: usize) -> &'static ExportEntry {
-    arinsal_spec::erl_bif_table::bif_trap_exports__[bif_number]
-        .get()
-        .expect("BIF trap exports initialized by erl_init")
+    arinsal_spec::erl_bif_table::bif_trap_exports__[bif_number].get()
 }
 
 const fn predefined_atom(name: &str) -> Term {

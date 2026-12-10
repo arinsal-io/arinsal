@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 
-use super::RunQueueCompare;
+use super::{QueueBalance, RunQueueCompare};
 
 /// One of the two fixed arrays allocated during `erts_init_scheduling`.
 pub(super) struct BalanceArray<T: Copy>(NonNull<[T]>);
@@ -87,6 +87,24 @@ extern "C" fn rqc_len_cmp(x: *const c_void, y: *const c_void) -> c_int {
     unsafe { (*x.cast::<RunQueueCompare>()).len - (*y.cast::<RunQueueCompare>()).len }
 }
 
+/// A startup-sized balance array kept in a file static; only check_balance and
+/// erts_init_scheduling touch it, both with `balance_info.update_mtx` held.
+pub(super) struct BalanceStatic<T: Copy>(UnsafeCell<BalanceArray<T>>);
+
+// SAFETY: every access goes through `BalanceLocked::workspaces`, which holds `update_mtx`.
+unsafe impl<T: Copy + Send> Sync for BalanceStatic<T> {}
+
+impl<T: Copy> BalanceStatic<T> {
+    const fn empty() -> Self {
+        Self(UnsafeCell::new(BalanceArray::EMPTY))
+    }
+}
+
+// Port of erts/emulator/beam/erl_process.c:4738 (`static ErtsRunQueueBalance *run_queue_info`)
+// and :4744 (`static ErtsRunQueueCompare *run_queue_compare`), OTP-29.1.1.
+static RUN_QUEUE_INFO: BalanceStatic<QueueBalance> = BalanceStatic::empty();
+static RUN_QUEUE_COMPARE: BalanceStatic<RunQueueCompare> = BalanceStatic::empty();
+
 /// `balance_info.update_mtx` and the balance fields it protects.
 // Port of erts/emulator/beam/erl_process.c:310 (balance_info.update_mtx), OTP-29.1.1.
 pub(super) struct BalanceUpdate {
@@ -120,6 +138,28 @@ impl BalanceUpdate {
         BalanceLocked {
             _held: update_mtx.lock(),
             state: self.state.get(),
+        }
+    }
+}
+
+impl BalanceLocked<'_> {
+    /// The fields under `update_mtx` together with the `run_queue_info` and
+    /// `run_queue_compare` statics, which erts also reads and writes only with it held.
+    pub(super) fn workspaces(
+        &mut self,
+    ) -> (
+        &mut super::BalanceState,
+        &mut BalanceArray<QueueBalance>,
+        &mut BalanceArray<RunQueueCompare>,
+    ) {
+        // SAFETY: `_held` excludes every other access to the balance fields and both statics,
+        // and the exclusive guard borrow makes these the only references.
+        unsafe {
+            (
+                &mut *self.state,
+                &mut *RUN_QUEUE_INFO.0.get(),
+                &mut *RUN_QUEUE_COMPARE.0.get(),
+            )
         }
     }
 }

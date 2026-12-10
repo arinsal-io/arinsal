@@ -11,8 +11,7 @@ use std::marker::{PhantomData, PhantomPinned};
 use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::Once;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::Ordering::{Relaxed, Release};
+use std::sync::atomic::Ordering::Relaxed;
 
 use super::{AlignedTsEvent, EthrTsEvent};
 
@@ -225,12 +224,21 @@ pub(super) fn ethr_std_malloc(size: usize) -> *mut c_void {
 
 // Port of erts/lib_src/pthread/ethread.c (ethr_ts_event_key__), OTP-29.1.1: a plain global
 // written once by ethr_init and read with no check by ethr_lookup_ts_event__.
-static ETHR_TS_EVENT_KEY: AtomicU32 = AtomicU32::new(0);
+// `pthread_key_t` is `unsigned int` on Linux and `unsigned long` on Darwin, so the global holds
+// the OS type itself, as erts' `ethr_tsd_key`.
+struct TsEventKey(UnsafeCell<libc::pthread_key_t>);
+
+// SAFETY: written once by `ts_event_key_create` (ethr_init) before any thread that reads it
+// runs, read-only afterwards.
+unsafe impl Sync for TsEventKey {}
+
+static ETHR_TS_EVENT_KEY: TsEventKey = TsEventKey(UnsafeCell::new(0));
 static ETHR_TS_EVENT_KEY_CREATE: Once = Once::new();
 
 #[inline(always)]
 fn ethr_ts_event_key() -> libc::pthread_key_t {
-    ETHR_TS_EVENT_KEY.load(Relaxed)
+    // SAFETY: see `TsEventKey`; no writer runs concurrently with a reader.
+    unsafe { *ETHR_TS_EVENT_KEY.0.get() }
 }
 
 /// `pthread_key_create(&ethr_ts_event_key__, ethr_ts_event_destructor__)`.
@@ -245,7 +253,8 @@ pub(super) fn ts_event_key_create() {
             );
             key.assume_init()
         };
-        ETHR_TS_EVENT_KEY.store(key, Release);
+        // SAFETY: `call_once` is the only writer; readers run after ethr_init.
+        unsafe { *ETHR_TS_EVENT_KEY.0.get() = key };
     });
 }
 

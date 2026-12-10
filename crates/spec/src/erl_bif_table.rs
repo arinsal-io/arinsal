@@ -64,5 +64,5 @@ include!(concat!(env!("OUT_DIR"), "/erl_bif_table.rs"));
 /// installed in table order by `install_bifs` and read by `BIF_TRAP_EXPORT`. A Rust item, not
 /// an exported C symbol, so the VM and BeamAsm reach it with direct loads.
 #[allow(non_upper_case_globals)]
-pub static bif_trap_exports__: [std::sync::OnceLock<arinsal_term::ExportEntry>; BIF_SIZE] =
-    [const { std::sync::OnceLock::new() }; BIF_SIZE];
+pub static bif_trap_exports__: [arinsal_term::raw::ExportStatic; BIF_SIZE] =
+    [const { arinsal_term::raw::ExportStatic::new() }; BIF_SIZE];

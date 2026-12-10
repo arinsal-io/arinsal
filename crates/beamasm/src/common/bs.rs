@@ -4,7 +4,7 @@
 //! construction emitters read the loader's `ArgVal` lists through `beam_jit_bsc_init`.
 
 use crate::common::args::ArgVal;
-use crate::common::args::Type;
+
 use arinsal_term::{Term, atoms};
 
 /// `BscSegment` (beam_jit_bs.hpp): one six-operand binary-construction segment.
@@ -325,18 +325,12 @@ const BSF_SIGNED: u64 = 4;
 pub(crate) fn beam_jit_bs_get_flags(
     val: ArgVal,
     beamfile_get_literal: &impl Fn(i64) -> u64,
-) -> Result<u64, &'static str> {
+) -> u64 {
     use arinsal_term::raw::Cons;
     if val.is_nil() {
-        Ok(0)
-    } else if let ArgVal {
-        ty: Type::Literal,
-        val: index,
-    } = val
-    {
-        // Port of erts/emulator/beam/jit/beam_jit_bs.cpp:255-285 (bs_get_flags), OTP-29.1.1.
-        let word = beamfile_get_literal(index as i64);
-        let mut term = arinsal_term::raw::term_from_bits(word);
+        0
+    } else if val.is_literal() {
+        let mut term = arinsal_term::raw::term_from_bits(beamfile_get_literal(val.val as i64));
         let mut flags = 0;
         while let Ok(cell) = Cons::try_from(term) {
             let elem = cell.head();
@@ -348,23 +342,34 @@ pub(crate) fn beam_jit_bs_get_flags(
             term = cell.tail();
         }
         debug_assert!(term == Term::NIL);
-        Ok(flags)
-    } else if let Some(word) = val.as_word() {
+        flags
+    } else if val.is_word() {
         // Originates from the bs_get_integer2 instruction.
-        Ok(word)
+        val.val
     } else {
-        Err("bs_match flags")
+        debug_assert!(false, "bs_match flags");
+        0
     }
 }
 
+/// `ArgVal::as<ArgWord>().get()`: `ASSERT(isWord())`, then the value.
+fn as_word(val: ArgVal) -> u64 {
+    debug_assert!(val.is_word(), "bs_match word operand");
+    val.val
+}
+
+/// `ArgVal::as<ArgRegister>()`: `ASSERT(isRegister())`.
+fn as_register(val: ArgVal) -> ArgVal {
+    debug_assert!(val.is_register(), "bs_match destination");
+    val
+}
+
 /// `seg.live = current[0]`: NIL or a word.
-fn bsm_live(val: ArgVal) -> Result<Option<u32>, &'static str> {
+fn bsm_live(val: ArgVal) -> Option<u32> {
     if val.is_nil() {
-        Ok(None)
+        None
     } else {
-        val.as_word()
-            .map(|live| Some(live as u32))
-            .ok_or("bs_match live")
+        Some(as_word(val) as u32)
     }
 }
 
@@ -374,86 +379,75 @@ fn bsm_live(val: ArgVal) -> Result<Option<u32>, &'static str> {
 pub(crate) fn beam_jit_bsm_init(
     list: &[ArgVal],
     beamfile_get_literal: impl Fn(i64) -> u64,
-) -> Result<Vec<Segment>, &'static str> {
+) -> Vec<Segment> {
     use arinsal_term::{Term, atoms};
     let atom = |a| Term::atom(a).word();
-    let word = |val: ArgVal| val.as_word().ok_or("bs_match word operand");
     let mut segments = Vec::new();
     let mut current = 0;
-    let arg = |index: usize| list.get(index).copied().ok_or("bs_match list too short");
     while current < list.len() {
-        let cmd = arg(current)?.as_immed().ok_or("bs_match command")?;
+        debug_assert!(list[current].is_immed(), "bs_match command");
+        let cmd = list[current].val;
         current += 1;
+        let c = &list[current..];
         let seg = if cmd == atom(atoms::ENSURE_AT_LEAST) {
             current += 2;
             Segment {
-                size: word(arg(current - 2)?)?,
-                unit: word(arg(current - 1)?)?,
+                size: as_word(c[0]),
+                unit: as_word(c[1]),
                 ..Segment::new(Action::EnsureAtLeast)
             }
         } else if cmd == atom(atoms::ENSURE_EXACTLY) {
             current += 1;
             Segment {
-                size: word(arg(current - 1)?)?,
+                size: as_word(c[0]),
                 ..Segment::new(Action::EnsureExactly)
             }
         } else if cmd == atom(atoms::BINARY) || cmd == atom(atoms::INTEGER) {
-            let size = word(arg(current + 2)?)?;
-            let unit = word(arg(current + 3)?)?;
+            let size = as_word(c[2]);
+            let unit = as_word(c[3]);
             let action = if cmd == atom(atoms::INTEGER) {
                 Action::GetInteger
             } else {
                 Action::GetBitstring
             };
-            let dst = arg(current + 4)?;
-            if !dst.is_register() {
-                return Err("bs_match destination");
-            }
-            let seg = Segment {
-                live: bsm_live(arg(current)?)?,
+            current += 5;
+            Segment {
+                live: bsm_live(c[0]),
                 size: size * unit,
                 unit,
-                flags: beam_jit_bs_get_flags(arg(current + 1)?, &beamfile_get_literal)?,
-                dst: Some(dst),
+                flags: beam_jit_bs_get_flags(c[1], &beamfile_get_literal),
+                dst: Some(as_register(c[4])),
                 ..Segment::new(action)
-            };
-            current += 5;
-            seg
-        } else if cmd == atom(atoms::GET_TAIL) {
-            let dst = arg(current + 2)?;
-            if !dst.is_register() {
-                return Err("bs_match destination");
             }
-            let seg = Segment {
-                live: Some(word(arg(current)?)? as u32),
-                dst: Some(dst),
-                ..Segment::new(Action::GetTail)
-            };
+        } else if cmd == atom(atoms::GET_TAIL) {
             current += 3;
-            seg
+            Segment {
+                live: Some(as_word(c[0]) as u32),
+                dst: Some(as_register(c[2])),
+                ..Segment::new(Action::GetTail)
+            }
         } else if cmd == atom(atoms::SKIP) {
             current += 1;
             Segment {
-                size: word(arg(current - 1)?)?,
+                size: as_word(c[0]),
                 flags: 0,
                 ..Segment::new(Action::Skip)
             }
         } else if cmd == atom(atoms::EQ) {
-            let seg = Segment {
-                live: bsm_live(arg(current)?)?,
-                size: word(arg(current + 1)?)?,
-                unit: word(arg(current + 2)?)?,
-                ..Segment::new(Action::Eq)
-            };
             current += 3;
-            seg
+            Segment {
+                live: bsm_live(c[0]),
+                size: as_word(c[1]),
+                unit: as_word(c[2]),
+                ..Segment::new(Action::Eq)
+            }
         } else {
             // `abort()`.
-            return Err("unknown bs_match command");
+            panic!("unknown bs_match command {cmd:#x}");
         };
         segments.push(seg);
     }
-    Ok(segments)
+    segments
 }
 
 /// `heap_bits_size` (erl_bits.h:155-161).

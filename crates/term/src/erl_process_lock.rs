@@ -191,7 +191,12 @@ pub fn erts_proc_lock(p: &NativeAbi, locks: ErtsProcLocks) {
     debug_assert_eq!(locks & !ERTS_PROC_LOCKS_ALL, 0);
     let old_lflgs = erts_proc_raw_trylock(p, locks);
     if old_lflgs != 0 {
-        erts_proc_lock_failed(p, erts_pid2pixlock(p.self_pid), locks, old_lflgs);
+        erts_proc_lock_failed(
+            p,
+            erts_pid2pixlock(p.common.id.load(std::sync::atomic::Ordering::Relaxed)),
+            locks,
+            old_lflgs,
+        );
     }
 }
 
@@ -237,7 +242,11 @@ pub fn erts_proc_unlock(p: &NativeAbi, locks: ErtsProcLocks) {
             continue;
         }
         if want_lflgs & locks != 0 {
-            erts_proc_unlock_failed(p, erts_pid2pixlock(p.self_pid), want_lflgs & locks);
+            erts_proc_unlock_failed(
+                p,
+                erts_pid2pixlock(p.common.id.load(std::sync::atomic::Ordering::Relaxed)),
+                want_lflgs & locks,
+            );
         }
         return;
     }

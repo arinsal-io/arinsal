@@ -6,7 +6,7 @@ use crate::arm::module::BeamModuleAssembler;
 use crate::common::types::ArgType;
 #[cfg(all(test, target_arch = "x86_64"))]
 use crate::x86::beam_asm_module::BeamModuleAssembler;
-use arinsal_beam::BeamFile;
+use arinsal_beam::{BeamFile, BeamFileLambdaEntry};
 
 /// `BeamModuleAssembler::beam`: the file the module assembler emits, set once by its
 /// constructor; null for the `erts_beamasm` module, which has no file.
@@ -51,6 +51,30 @@ impl BeamFileRef {
         self.file().module_atom()
     }
 
+    /// `beam->exports` and `beam->locals` as `(label, "F/A")`: the label names of a listing.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:284-332 (BeamModuleAssembler::
+    // BeamModuleAssembler, the named-label branch), OTP-29.1.1.
+    pub(crate) fn named_labels(&self) -> Vec<(u32, String)> {
+        let file = self.file();
+        let atoms = arinsal_term::global_atoms();
+        file.exports
+            .entries()
+            .iter()
+            .chain(file.locals.entries())
+            .filter_map(|entry| {
+                let function = atoms.text(entry.function.as_atom()?)?;
+                Some((entry.label as u32, format!("{function}/{}", entry.arity)))
+            })
+            .collect()
+    }
+
+    /// `beam->lambdas.entries`: the parsed table the constructor reads in order.
+    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:355-366 (BeamModuleAssembler::
+    // BeamModuleAssembler, the trampoline labels), OTP-29.1.1.
+    pub(crate) fn lambdas(&self) -> &[BeamFileLambdaEntry] {
+        self.file().lambdas.entries()
+    }
+
     /// `getTypeEntry`'s `beam->types.entries[typeIndex]`.
     // Port of erts/emulator/beam/jit/beam_jit_common.hpp (BeamModuleAssemblerCommon::
     // getTypeEntry), OTP-29.1.1.
@@ -58,6 +82,25 @@ impl BeamFileRef {
         // `ASSERT(typeIndex < beam->types.count)`: the loader only packs indices of the table.
         ArgType::from_beam_type(&self.file().types()[index as usize])
     }
+}
+
+// Port of erts/emulator/beam/bif.c (send_2), OTP-29.1.1.
+unsafe extern "C" {
+    /// `send_2`, the BIF `emit_send` calls through its trap export.
+    safe fn send_2(c_p: *mut crate::ProcessHeader, reg: *mut u64, i: u64) -> u64;
+}
+const _: crate::common::beam_jit_common_hpp::Send2Fn = send_2;
+
+/// `(BIF_TRAP_EXPORT(BIF_send_2), send_2)`: the export and BIF `emit_send` embeds.
+// Port of erts/emulator/beam/jit/{x86,arm}/instr_bif.cpp (emit_send), OTP-29.1.1.
+pub(crate) fn send_2_trap() -> (usize, usize) {
+    let export = arinsal_spec::erl_bif_table::bif_trap_exports__
+        [arinsal_spec::erl_bif_table::BIF_SEND_2]
+        .get();
+    (
+        std::ptr::from_ref(export) as usize,
+        send_2 as *const () as usize,
+    )
 }
 
 /// Test support: points `beam` at `file` for the rest of the assembler's life.
@@ -93,9 +136,15 @@ impl TestBeamFile {
         Self(file)
     }
 
-    /// The `beam` pointer of an assembler that owns this file.
+    /// Places a populated test file at a stable address.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn from_file(file: BeamFile) -> Self {
+        Self(Box::new(file))
+    }
+
+    /// The `beam` pointer of an assembler using this file.
     pub(crate) fn beam_file_ref(&self) -> BeamFileRef {
-        // SAFETY: the box keeps the file in place, and the assembler owns this test file.
+        // SAFETY: the box keeps the file in place, and the test keeps it alive during emission.
         unsafe { BeamFileRef::new(&self.0) }
     }
 

@@ -14,55 +14,40 @@ use arinsal_term::{Term, TermError, atoms};
 
 const CONTEXT_REDS: i32 = 4_000;
 
-static RE_RUN_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static RE_GRUN_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static RE_URUN_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static RE_UCOMPILE_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static RE_RUN_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
+static RE_GRUN_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
+static RE_URUN_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
+static RE_UCOMPILE_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// Initialize the regex module's continuation and export entries.
 // Port of erts/emulator/beam/erl_bif_re.c:220-224 (`erts_init_bif_re`), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &RE_RUN_TRAP_EXPORT,
         "erlang",
         "re_run_trap",
         3,
         crate::bif_table::bif!(re_run_trap_3),
     );
-    crate::bif_traps::init_export_ref(&RE_GRUN_EXPORT, "re", "grun", 3);
-    crate::bif_traps::init_export_ref(&RE_URUN_EXPORT, "re", "urun", 3);
-    crate::bif_traps::init_export_ref(&RE_UCOMPILE_EXPORT, "re", "ucompile", 2);
+    crate::export::export_put_into(&RE_GRUN_EXPORT, "re", "grun", 3);
+    crate::export::export_put_into(&RE_URUN_EXPORT, "re", "urun", 3);
+    crate::export::export_put_into(&RE_UCOMPILE_EXPORT, "re", "ucompile", 2);
 }
 
 fn re_run_trap_export() -> &'static arinsal_term::ExportEntry {
-    RE_RUN_TRAP_EXPORT
-        .get()
-        .expect("re_run_trap_export initialized by erl_init")
+    RE_RUN_TRAP_EXPORT.get()
 }
 
 fn re_grun_export() -> &'static arinsal_term::ExportEntry {
-    RE_GRUN_EXPORT
-        .get()
-        .copied()
-        .expect("re:grun/3 initialized by erl_init")
+    RE_GRUN_EXPORT.get()
 }
 
 fn re_urun_export() -> &'static arinsal_term::ExportEntry {
-    RE_URUN_EXPORT
-        .get()
-        .copied()
-        .expect("re:urun/3 initialized by erl_init")
+    RE_URUN_EXPORT.get()
 }
 
 fn re_ucompile_export() -> &'static arinsal_term::ExportEntry {
-    RE_UCOMPILE_EXPORT
-        .get()
-        .copied()
-        .expect("re:ucompile/2 initialized by erl_init")
+    RE_UCOMPILE_EXPORT.get()
 }
 
 /// `re:run/2`.

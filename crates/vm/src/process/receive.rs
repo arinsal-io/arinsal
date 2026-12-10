@@ -189,7 +189,10 @@ impl crate::CP<'_> {
                     crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                         psd,
                         &mut heap.abi.sig_qs,
-                        heap.abi.self_pid,
+                        heap.abi
+                            .common
+                            .id
+                            .load(std::sync::atomic::Ordering::Relaxed),
                     );
                 }
             }
@@ -252,7 +255,10 @@ impl crate::CP<'_> {
                     crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                         psd,
                         &mut heap.abi.sig_qs,
-                        heap.abi.self_pid,
+                        heap.abi
+                            .common
+                            .id
+                            .load(std::sync::atomic::Ordering::Relaxed),
                     );
                 }
             }

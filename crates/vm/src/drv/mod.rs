@@ -73,8 +73,8 @@ pub mod layout {
 use ports::raw::PortLocked;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::mem::offset_of;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
 
 pub use binary::ErlDrvBinary;
 pub use ext::{BUSY_MSGQ_DISABLED, ErlDrvMonitor, InitAck};
@@ -606,33 +606,19 @@ pub const SFLGS_INVALID_LOOKUP: u32 = SFLGS_INVALID_DRIVER_LOOKUP | SFLG_EXITING
 pub const SFLGS_INVALID_TRACER_LOOKUP: u32 = SFLGS_INVALID_LOOKUP | SFLG_DISTRIBUTION;
 
 /// `Port` (`struct _erl_drv_port`): the one port record, with `ErtsPTabElementCommon` first
-/// and the driver fields after it. Ports are allocated in an `Arc` whose count is
-/// `common.refc` ([`PortRef`]).
+/// and the driver fields after it. The count of its [`PortRef`]s is `common.refc`.
 // Port of erts/emulator/beam/erl_port.h:146 (struct _erl_drv_port) and erl_ptab.h:79
 // (ErtsPTabElementCommon), OTP-29.1.1.
 #[repr(C)]
 pub struct Port {
     // --- common (ErtsPTabElementCommon) ---
-    /// `prt->common`: `id`, `timer` and `u.alive.started_interval`, laid out as the process
-    /// struct's prefix so the table reads both alike. `refc` is unused: the count of a port is
-    /// the `Arc` of its [`PortRef`].
+    /// `prt->common`: the same `ErtsPTabElementCommon` as the process prefix. `refc` counts the
+    /// [`PortRef`]s; `u.alive` holds `reg`, `ERTS_P_LINKS`, `ERTS_P_LT_MONITORS` and
+    /// `ERTS_P_MONITORS` ([`Port::links`] and friends), `u.release` the later op that frees
+    /// the port, and `tracee` the tracer references.
     pub(crate) common: arinsal_term::ptab::ErtsPTabElementCommon,
     /// `prt->drv_ptr`, kept alive by the port's DDLL reference until `erts_port_free`.
     driver: io::DriverPtr,
-    /// `prt->common.u.alive.reg`, protected by `prt->lock`.
-    pub(crate) reg: std::sync::atomic::AtomicPtr<crate::register::RegProc>,
-    /// `prt->common.u.release`, used after the port has left the table.
-    pub(crate) release: crate::port::PortRelease,
-    /// `ERTS_P_LINKS`: an intrusive link tree, including the pending-unlink id on each node.
-    pub(crate) links: PortLocked<crate::monitor_link::MonLnkTree<crate::monitor_link::Link>>,
-    /// `ERTS_P_LT_MONITORS`: process-origin monitor target halves, in insertion order.
-    pub(crate) lt_monitors: PortLocked<crate::proc_create::TargetMonitorList>,
-    /// `ERTS_P_MONITORS`: driver monitor origin halves.
-    pub(crate) monitors: PortLocked<crate::proc_create::MonitorTree>,
-    /// `prt->common.tracee.first_ref`: the tracer references of the port.
-    pub(crate) tracee: PortLocked<crate::trace::TracerRefs>,
-    /// `ERTS_P_ALL_TRACE_FLAGS(prt)`: the sum of the references' flags, read without a lock.
-    pub(crate) trace_flags: std::sync::atomic::AtomicU32,
     // --- Port ---
     /// `prt->sched`: the port's task queues and scheduling flags.
     sched: port_task::PortSched,
@@ -694,6 +680,7 @@ const _: () = {
             == std::mem::offset_of!(arinsal_erts_process::ErtsPortHead, drv_ptr)
     );
     assert!(std::mem::size_of::<io::DriverPtr>() == std::mem::size_of::<*const ()>());
+    assert!(std::mem::size_of::<crate::trace::TracerRefs>() == std::mem::size_of::<*mut ()>());
 };
 
 /// `ErtsPrtSD`, allocated only when a port-specific value is first set.
@@ -717,65 +704,7 @@ impl PortSpecificData {
     }
 }
 
-/// A counted reference to a port: one count of `prt->common.refc`
-/// (`erts_port_inc_refc` / `erts_port_dec_refc`).
-// Port of erts/emulator/beam/erl_port.h (erts_port_inc_refc, erts_port_dec_refc), OTP-29.1.1.
-#[derive(Clone)]
-pub struct PortRef(Arc<Port>);
-
-impl PortRef {
-    /// Take the reference that a newly allocated port starts with.
-    pub(crate) fn new(port: Arc<Port>) -> Self {
-        Self(port)
-    }
-
-    /// A reference that does not keep the port alive.
-    pub fn downgrade(&self) -> WeakPortRef {
-        WeakPortRef(Arc::downgrade(&self.0))
-    }
-
-    /// Hand the count to a raw holder (`erts_port_inc_refc` already done by the caller).
-    pub(crate) fn into_raw(self) -> *const Port {
-        Arc::into_raw(self.0)
-    }
-
-    /// Take back a count handed out by [`PortRef::into_raw`].
-    ///
-    /// # Safety
-    /// `port` must come from `into_raw`, and its count is taken back once.
-    pub(crate) unsafe fn from_raw(port: *const Port) -> Self {
-        // SAFETY: the caller transfers one count from into_raw.
-        Self(unsafe { Arc::from_raw(port) })
-    }
-
-    /// Whether both references name the same port.
-    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        Arc::ptr_eq(&a.0, &b.0)
-    }
-}
-
-impl std::ops::Deref for PortRef {
-    type Target = Port;
-    fn deref(&self) -> &Port {
-        &self.0
-    }
-}
-
-/// A [`PortRef`] that does not keep the port alive.
-#[derive(Clone)]
-pub struct WeakPortRef(Weak<Port>);
-
-impl WeakPortRef {
-    /// The port when it is still alive.
-    pub fn upgrade(&self) -> Option<PortRef> {
-        self.0.upgrade().map(PortRef)
-    }
-
-    /// Live references to the port.
-    pub fn strong_count(&self) -> usize {
-        self.0.strong_count()
-    }
-}
+pub use ports::raw::PortRef;
 
 /// The parts of a [`Port`] most ports never use.
 #[derive(Default)]
@@ -843,43 +772,27 @@ pub(crate) fn port_of(handle: DrvPortPtr) -> Option<PortRef> {
 }
 
 impl Port {
-    /// A port of `driver`, connected to `owner` and linked with it when
-    /// `linked` (`open_port` and `driver_create_port`; `erts_open_driver` links nobody);
-    /// [`Port::start`] runs the driver.
+    /// A port of `driver`, connected to `owner`; [`Port::start`] runs the driver.
     // Port of erts/emulator/beam/io.c:352 (create_port, the allocation and field init),
     // OTP-29.1.1.
-    pub(crate) fn new(
-        driver: io::DriverPtr,
-        name: Box<[u8]>,
-        owner: crate::Pid,
-        linked: bool,
-    ) -> Self {
+    pub(crate) fn new(driver: io::DriverPtr, name: Box<[u8]>, owner: crate::Pid) -> Self {
         // io.c:381-390 (create_port): a driver lock is shared, else the port gets its own.
         let lock = driver
             .lock
             .is_none()
             .then(|| Box::pin(ports::raw::PortMtx::new()));
         Port {
-            common: arinsal_term::ptab::ErtsPTabElementCommon {
-                id: AtomicU64::new(arinsal_term::Term::NON_VALUE.tagged_word()),
-                refc: std::sync::atomic::AtomicUsize::new(0),
-                timer: AtomicU64::new(crate::erl_process::PTMR_NONE),
-                started_interval: AtomicU64::new(0),
+            common: {
+                let common = arinsal_term::ptab::ErtsPTabElementCommon::new();
+                common.id.store(
+                    arinsal_term::Term::NON_VALUE.tagged_word(),
+                    Ordering::Relaxed,
+                );
+                common
+                    .timer
+                    .store(crate::erl_process::PTMR_NONE, Ordering::Relaxed);
+                common
             },
-            reg: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
-            release: crate::port::PortRelease::default(),
-            links: PortLocked::new({
-                // erl_bif_port.c:100 and io.c:838: the port's half of the owner link.
-                let mut links = crate::proc_create::LinkTree::default();
-                if linked {
-                    links.insert(crate::proc_create::port_peer_link(owner));
-                }
-                links
-            }),
-            lt_monitors: PortLocked::default(),
-            monitors: PortLocked::default(),
-            tracee: PortLocked::default(),
-            trace_flags: std::sync::atomic::AtomicU32::new(0),
             sched: port_task::PortSched::default(),
             timeout_task: port_task::ErtsPortTaskHandle::new(),
             lock,
@@ -910,11 +823,6 @@ impl Port {
                 driver.flags() & ERL_DRV_FLAG_NO_BUSY_MSGQ != 0,
             ),
         }
-    }
-
-    /// A reference to this port that does not keep it alive.
-    pub fn weak(&self) -> WeakPortRef {
-        self.arc().downgrade()
     }
 
     /// The `open_port` name (`prt->name`).
@@ -1197,7 +1105,7 @@ impl Port {
     /// link, under the port lock the opener holds.
     // Port of erts/emulator/beam/erl_bif_port.c:100 (erts_internal_open_port_2), OTP-29.1.1.
     pub(crate) fn add_owner_link(&self, owner: crate::Pid) {
-        self.links.with(self, |links| {
+        self.links().with(self, |links| {
             links.insert(crate::proc_create::port_peer_link(owner))
         });
     }
@@ -1516,26 +1424,4 @@ impl Port {
 /// Keep the C driver API in the final executable.
 pub fn ensure_exports() {
     exports::retain_exports();
-}
-
-#[cfg(test)]
-mod layout_tests {
-    use super::*;
-
-    #[test]
-    fn reports_driver_port_layout() {
-        use std::mem::size_of;
-        eprintln!(
-            "Port={} PortMtx={} AtomicU64={} PortLocked<Option<Box<IoQueue>>>={} PortLocked<Option<Box<PortCold>>>={} \
-             PortSched={} WeakPortRef={} OnceLock<Arc<dyn Any>>={}",
-            size_of::<Port>(),
-            size_of::<ports::raw::PortMtx>(),
-            size_of::<AtomicU64>(),
-            size_of::<PortLocked<Option<std::pin::Pin<Box<ErtsIOQueue>>>>>(),
-            size_of::<PortLocked<Option<Box<PortCold>>>>(),
-            size_of::<port_task::PortSched>(),
-            size_of::<WeakPortRef>(),
-            size_of::<OnceLock<Arc<dyn std::any::Any + Send + Sync>>>(),
-        );
-    }
 }

@@ -14,12 +14,12 @@ use arinsal_term::{Term, TermBuilder, TermKind, exc};
 
 mod raw;
 
-static MD5_TRAP_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> = std::sync::OnceLock::new();
+static MD5_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
 /// Initialize `chksum_md5_2_exp`.
 // Port of erts/emulator/beam/erl_bif_chksum.c:48 (`erts_init_bif_chksum`), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &MD5_TRAP_EXPORT,
         "erlang",
         "md5_trap",
@@ -29,9 +29,7 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn md5_trap_export() -> &'static arinsal_term::ExportEntry {
-    MD5_TRAP_EXPORT
-        .get()
-        .expect("chksum_md5_2_exp initialized by erl_init")
+    MD5_TRAP_EXPORT.get()
 }
 
 /// Bytes of a checksum charged as one reduction.

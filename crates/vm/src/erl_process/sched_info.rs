@@ -55,22 +55,19 @@ pub(crate) fn erts_print_scheduler_info(
     esdp: &ErtsSchedulerData,
 ) -> Result<(), ErtsSysCaught> {
     let no_schedulers = super::erts_no_schedulers();
-    match (esdp.sched_type, esdp.dirty_no) {
-        (SchedulerType::Normal, _) => {
+    match esdp.sched_type {
+        SchedulerType::Normal => {
             let _ = writeln!(to, "=scheduler:{}", esdp.no());
         }
-        (SchedulerType::DirtyCpu, Some((_, ix))) => {
-            let _ = writeln!(to, "=dirty_cpu_scheduler:{}", ix + 1 + no_schedulers);
+        SchedulerType::DirtyCpu => {
+            let _ = writeln!(to, "=dirty_cpu_scheduler:{}", esdp.dirty_no + no_schedulers);
         }
-        (SchedulerType::DirtyIo, Some((_, ix))) => {
+        SchedulerType::DirtyIo => {
             let _ = writeln!(
                 to,
                 "=dirty_io_scheduler:{}",
-                ix + 1 + no_schedulers + super::erts_dirty_cpu_schedulers().len()
+                esdp.dirty_no + no_schedulers + super::erts_dirty_cpu_schedulers().len()
             );
-        }
-        (sched_type, None) => {
-            let _ = writeln!(to, "=unknown_scheduler_type:{}", sched_type as u32);
         }
     }
 

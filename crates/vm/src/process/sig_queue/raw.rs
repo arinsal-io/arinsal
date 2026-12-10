@@ -387,12 +387,26 @@ unsafe fn erts_proc_sig_fetch__(
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 &mut *crate::Process::psd_at(c_p),
                 &mut (*c_p).heap.abi.sig_qs,
-                (*c_p).heap.abi.self_pid,
+                (*c_p)
+                    .heap
+                    .abi
+                    .common
+                    .id
+                    .load(std::sync::atomic::Ordering::Relaxed),
             );
         }
         let notify = input.publish_fetch(state, queue, buffers, set);
         crate::erts_schedule_sched_sig_notify(
-            || Pid::from_internal(crate::native_hooks::from_raw((*c_p).heap.abi.self_pid)),
+            || {
+                Pid::from_internal(crate::native_hooks::from_raw(
+                    (*c_p)
+                        .heap
+                        .abi
+                        .common
+                        .id
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                ))
+            },
             notify,
         );
     }
@@ -434,7 +448,14 @@ pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5480 (sync_suspend_reply), OTP-29.1.1.
 unsafe fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
     // SAFETY: the live target holds MAIN for the pending request.
-    let sender = unsafe { (*c_p).heap.abi.self_pid };
+    let sender = unsafe {
+        (*c_p)
+            .heap
+            .abi
+            .common
+            .id
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
     let (requester, reply) =
         crate::suspend::sync_reply_node(node, crate::native_hooks::from_raw(sender), state);
     let scheduler = crate::erl_process::erts_scheduler();
@@ -485,7 +506,12 @@ pub(crate) unsafe fn handle_cont_signals(
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 &mut *crate::Process::psd_at(c_p),
                 &mut (*c_p).heap.abi.sig_qs,
-                (*c_p).heap.abi.self_pid,
+                (*c_p)
+                    .heap
+                    .abi
+                    .common
+                    .id
+                    .load(std::sync::atomic::Ordering::Relaxed),
             );
             let op = sigtag::op(tag);
             let cost = match op {
@@ -818,7 +844,12 @@ pub(crate) unsafe fn handle_cont_signals(
                                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                                     &mut *crate::Process::psd_at(c_p),
                                     &mut (*c_p).heap.abi.sig_qs,
-                                    (*c_p).heap.abi.self_pid,
+                                    (*c_p)
+                                        .heap
+                                        .abi
+                                        .common
+                                        .id
+                                        .load(std::sync::atomic::Ordering::Relaxed),
                                 );
                             }
                             probe.erts_proc_notify_new_message(
@@ -849,7 +880,12 @@ pub(crate) unsafe fn handle_cont_signals(
                         crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                             &mut *crate::Process::psd_at(c_p),
                             &mut (*c_p).heap.abi.sig_qs,
-                            (*c_p).heap.abi.self_pid,
+                            (*c_p)
+                                .heap
+                                .abi
+                                .common
+                                .id
+                                .load(std::sync::atomic::Ordering::Relaxed),
                         );
                     }
                     probe.erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
@@ -909,7 +945,12 @@ pub(crate) unsafe fn handle_cont_signals(
             crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
                 &mut *crate::Process::psd_at(c_p),
                 &mut (*c_p).heap.abi.sig_qs,
-                (*c_p).heap.abi.self_pid,
+                (*c_p)
+                    .heap
+                    .abi
+                    .common
+                    .id
+                    .load(std::sync::atomic::Ordering::Relaxed),
             );
         }
         let no_non_messages = sig_cont(c_p).finish_non_messages();

@@ -60,6 +60,24 @@ pub fn erl_init_test_runtime() {
     let _ = erl_init_test_scheduler(1, &[]);
 }
 
+/// `bga` of the test runtime: erl_init runs `init_atom_table` and then `beamasm_init`, which
+/// creates the one global assembler a module assembler calls.
+// Port of erts/emulator/beam/erl_init.c (erl_init: init_atom_table before beamasm_init) and
+// jit/beam_jit_main.cpp (beamasm_init: bga), OTP-29.1.1.
+#[cfg(target_arch = "aarch64")]
+pub fn test_bga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
+    erl_init_test_runtime();
+    crate::beamasm_integration::bga().expect("beamasm_init creates bga")
+}
+
+/// `bga` of the runtime a test already started with `erl_start` (`common::node()`): the one
+/// runtime of the OS process, so no second `early_init` runs.
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp (beamasm_init: bga), OTP-29.1.1.
+#[cfg(target_arch = "aarch64")]
+pub fn started_runtime_bga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
+    crate::beamasm_integration::bga().expect("the started runtime's beamasm_init created bga")
+}
+
 /// Start the scheduler threads of the test runtime before a standalone test loads a NIF
 /// library or uses a table.
 pub fn start_nif_test_scheduler() {

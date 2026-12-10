@@ -105,7 +105,7 @@ pub(crate) fn load(bytes: &[u8]) -> Result<Loaded, String> {
                 let (name, _) = arinsal_beamops::specific_op(stp.specific_op as u16)
                     .ok_or("no specific instruction")?;
                 let (code, data) = offsets(stp);
-                arinsal_beamjit::beam_load_emit_genop(stp)?;
+                arinsal_beamjit::beam_load_emit_genop(stp).map_err(|error| error.text)?;
                 if name.starts_with("i_func_info") {
                     let name = Term::from_immed_word(stp.function)
                         .and_then(Term::as_atom)

@@ -3,8 +3,8 @@
 use super::{ErtsProcess, Port, RegId};
 use crate::drv::ports::raw::PortLockGuard;
 use arinsal_alloc::ethread::{
-    ErtsRwMtx, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexType,
-    EthrRwMutexWriteGuard,
+    ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
+    EthrRwMutexType, EthrRwMutexWriteGuard,
 };
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::{Atom, Hash, HashBucket, HashEntry, HashFunctions, HashValue, Term};
@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 
 // register.c: process_reg and regtab_rwmtx have independent static addresses.
 static PROCESS_REG: OnceLock<RegisterHash> = OnceLock::new();
-static REGTAB_RWMTX: OnceLock<ErtsRwMtx> = OnceLock::new();
+static REGTAB_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
 
 struct RegisterHash(UnsafeCell<Hash>);
 
@@ -26,12 +26,11 @@ unsafe impl Sync for RegisterHash {}
 /// Initializes the registry's frequent-read lock and chained hash during `erl_init`.
 // Port of erts/emulator/beam/register.c (init_register_table), OTP-29.1.1.
 pub(crate) fn init_register_table() {
-    let lock = ErtsRwMtx::with_options(EthrRwMutexOptions {
+    REGTAB_RWMTX.init(EthrRwMutexOptions {
         kind: EthrRwMutexType::FrequentRead,
         lived: EthrRwMutexLived::Long,
         ..Default::default()
     });
-    assert!(REGTAB_RWMTX.set(lock).is_ok());
     assert!(
         PROCESS_REG
             .set(RegisterHash(UnsafeCell::new(Hash::init(
@@ -44,9 +43,7 @@ pub(crate) fn init_register_table() {
 }
 
 fn regtab_rwmtx() -> Pin<&'static ErtsRwMtx> {
-    let lock = REGTAB_RWMTX.get().expect("init_register_table has run");
-    // SAFETY: the initialized lock lives at the same address for the emulator lifetime.
-    unsafe { Pin::new_unchecked(lock) }
+    REGTAB_RWMTX.get()
 }
 
 fn process_reg() -> *mut Hash {
@@ -170,7 +167,7 @@ impl RegWriteLock {
                 }
             }
         };
-        port.reg.store(ptr::null_mut(), Ordering::Relaxed);
+        port.reg().store(ptr::null_mut(), Ordering::Relaxed);
         if crate::trace::is_port_handle_traced_fl(port, crate::trace::PORTS) {
             if let Some(caller) = caller.filter(|_| *held_main) {
                 caller.erts_proc_unlock_main();
@@ -279,6 +276,21 @@ impl RegProc {
 pub(crate) unsafe fn registered_atom(reg: *const RegProc) -> Option<Atom> {
     // SAFETY: only unregister clears and frees a published entry and it needs the endpoint lock.
     unsafe { reg.as_ref() }.map(RegProc::name)
+}
+
+/// Read `common.u.alive.reg->name` as the raw word, without requiring an atom.
+///
+/// `handle_reap_ports` reads it with the port lock held but before it rechecks the port state,
+/// so a port that was killed after the slot was read has `u.release` in place of `u.alive`:
+/// `reg` is then the later-op's `func` and the word read is whatever lies at that offset.
+/// erts compares the word with `am_heart_port` and goes on to the state recheck; it never
+/// assumes an atom here (erl_process.c handle_reap_ports).
+// Port of erts/emulator/beam/erl_process.c (handle_reap_ports, `reg->name == am_heart_port`),
+// OTP-29.1.1.
+pub(crate) unsafe fn registered_name_word(reg: *const RegProc) -> Option<Term> {
+    // SAFETY: `reg` is null, a registry entry, or the code address of the release op's `func`,
+    // which is mapped for the life of the node; `name` is a plain word.
+    (!reg.is_null()).then(|| unsafe { (&raw const (*reg).name).read() })
 }
 
 struct RegHashFunctions;

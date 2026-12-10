@@ -127,13 +127,19 @@ impl LoaderState {
     /// Marks a label as defined (`stp->labels[label].value = 1`) in `beam_load_emit_op`.
     // Port of erts/emulator/beam/jit/asm_load.c:511-531 (beam_load_emit_op, case 'L'), OTP-29.1.1.
     #[inline(always)]
-    pub fn define_label(&mut self, label: u64) -> Result<u32, Box<str>> {
+    pub fn define_label(&mut self, label: u64) -> Result<u32, LoadCodeError> {
         let count = self.beam.code.label_count as u64;
         if label >= count {
-            return Err(err_invalid_label(label, count));
+            return Err(self.beam_load_error(
+                519,
+                format!("invalid label num {} (0 < label < {count})", label as u32),
+            ));
         }
         if std::mem::replace(&mut self.labels_mut()[label as usize].value, 1) != 0 {
-            return Err(err_duplicate_label(label));
+            return Err(self.beam_load_error(
+                525,
+                format!("label {} defined more than once", label as i32),
+            ));
         }
         Ok(label as u32)
     }
@@ -145,17 +151,22 @@ impl LoaderState {
     // Port of erts/emulator/beam/jit/asm_load.c:624-640 (beam_load_emit_op, op_i_func_info_IaaI),
     // OTP-29.1.1.
     #[inline(always)]
-    pub fn enter_function(&mut self, function: u64, arity: u64) -> Result<usize, Box<str>> {
+    pub fn enter_function(&mut self, function: u64, arity: u64) -> Result<usize, LoadCodeError> {
         let count = self.beam.code.function_count as usize;
         if self.function_number() >= count {
-            return Err(err_too_many_functions(count));
+            return Err(self.beam_load_error(
+                616,
+                format!("too many functions in module (header said {count})"),
+            ));
         }
         self.function_number += 1;
         // Save context for error messages.
         self.function = function;
         self.arity = arity as u32;
         if u64::from(self.arity) > MAX_ARG {
-            return Err(err_too_many_arguments(self.arity));
+            return Err(
+                self.beam_load_error(638, format!("too many arguments: {}", self.arity as i32))
+            );
         }
         Ok(self.function_number())
     }
@@ -164,14 +175,11 @@ impl LoaderState {
     // Port of erts/emulator/beam/jit/asm_load.c:651-661 (beam_load_emit_op, op_nif_start),
     // OTP-29.1.1.
     #[inline(always)]
-    pub fn mark_nif(&mut self) -> Result<(), Box<str>> {
+    pub fn mark_nif(&mut self) {
         let n = self.function_number();
-        let count = self.beam.code.function_count as usize;
-        if n == 0 || n > count {
-            return Err(err_nif_start_outside_function());
-        }
-        self.set_are_nif(n - 1);
-        Ok(())
+        // `ASSERT(stp->function_number > 0)`, `ASSERT(... <= function_count)`.
+        debug_assert!(n > 0 && n <= self.beam.code.function_count as usize);
+        self.set_are_nif(n.wrapping_sub(1));
     }
 
     /// The `op_int_code_end` case of `beam_load_emit_op`: every function the header declared
@@ -179,10 +187,16 @@ impl LoaderState {
     /// and a line coverage table covers the line instructions recorded.
     // Port of erts/emulator/beam/jit/asm_load.c:738-754 (beam_load_emit_op, op_int_code_end),
     // OTP-29.1.1.
-    pub fn beam_load_code_end(&mut self) -> Result<(), Box<str>> {
+    pub fn beam_load_code_end(&mut self) -> Result<(), LoadCodeError> {
         let count = self.beam.code.function_count as usize;
         if self.function_number() != count {
-            return Err(err_too_few_functions(self.function_number(), count));
+            return Err(self.beam_load_error(
+                742,
+                format!(
+                    "too few functions ({}) in module (header said {count})",
+                    self.function_number()
+                ),
+            ));
         }
         self.function = Term::NON_VALUE.word();
         self.genop = None;
@@ -206,18 +220,30 @@ impl LoaderState {
         pos: usize,
         item: u64,
         insert_duplicates: bool,
-    ) -> Result<(), Box<str>> {
+    ) -> Result<(), LoadCodeError> {
         let item_count = self.beam.lines.items().len() as u64;
         if item_count == 0 {
             return Ok(());
         }
         if item >= item_count {
-            return Err(err_line_index_overflow(item, item_count));
+            return Err(self.beam_load_error(
+                329,
+                format!(
+                    "line instruction index overflow ({}/{})",
+                    item as u32, item_count as u32
+                ),
+            ));
         }
         let li = self.current_li as usize;
         let instruction_count = self.beam.lines.instruction_count as usize;
         if li >= instruction_count {
-            return Err(err_line_table_overflow(li, instruction_count));
+            return Err(self.beam_load_error(
+                337,
+                format!(
+                    "line instruction table overflow ({}/{})",
+                    li as u32, instruction_count as u32
+                ),
+            ));
         }
         let line_instr = self.line_instr_slots_mut();
         let is_duplicate = li > 0 && line_instr[li - 1].loc as u64 == item;
@@ -250,10 +276,10 @@ impl LoaderState {
     /// `stp->bif_imports[index]->f` for a specific instruction's BIF operand.
     // Port of erts/emulator/beam/jit/asm_load.c:539-549 (beam_load_emit_op, case 'b'), OTP-29.1.1.
     #[inline(always)]
-    pub fn bif_function(&self, index: usize) -> Result<usize, Box<str>> {
-        match self.bif_imports().get(index) {
-            Some(Some(entry)) => Ok(entry.f as usize),
-            _ => Err(err_not_a_bif(index)),
+    pub fn bif_function(&self, index: usize) -> Result<usize, LoadCodeError> {
+        match self.bif_imports()[index] {
+            Some(entry) => Ok(entry.f as usize),
+            None => Err(self.beam_load_error(545, format!("import {} not a BIF", index as i32))),
         }
     }
 
@@ -305,63 +331,9 @@ impl LoaderState {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn err_invalid_label(label: u64, count: u64) -> Box<str> {
-    format!("invalid label num {label} (0 < label < {count})").into_boxed_str()
-}
-
-#[cold]
-#[inline(never)]
-fn err_duplicate_label(label: u64) -> Box<str> {
-    format!("label {label} defined more than once").into_boxed_str()
-}
-
-#[cold]
-#[inline(never)]
-fn err_too_many_functions(count: usize) -> Box<str> {
-    format!("too many functions in module (header said {count})").into_boxed_str()
-}
-
 /// `MAX_ARG`.
 // Port of erts/emulator/beam/beam_load.h (MAX_ARG), OTP-29.1.1.
 const MAX_ARG: u64 = 255;
-
-#[cold]
-#[inline(never)]
-fn err_too_many_arguments(arity: u32) -> Box<str> {
-    format!("too many arguments: {arity}").into_boxed_str()
-}
-
-#[cold]
-#[inline(never)]
-fn err_too_few_functions(seen: usize, count: usize) -> Box<str> {
-    format!("too few functions ({seen}) in module (header said {count})").into_boxed_str()
-}
-
-#[cold]
-#[inline(never)]
-fn err_nif_start_outside_function() -> Box<str> {
-    "nif_start outside a function".into()
-}
-
-#[cold]
-#[inline(never)]
-fn err_line_index_overflow(item: u64, count: u64) -> Box<str> {
-    format!("line instruction index overflow ({item}/{count})").into_boxed_str()
-}
-
-#[cold]
-#[inline(never)]
-fn err_line_table_overflow(li: usize, count: usize) -> Box<str> {
-    format!("line instruction table overflow ({li}/{count})").into_boxed_str()
-}
-
-#[cold]
-#[inline(never)]
-fn err_not_a_bif(index: usize) -> Box<str> {
-    format!("import {index} not a BIF").into_boxed_str()
-}
 
 /// The index of an atom of `atom.names` or the `bif.tab` atoms, as the `am_*` constants of erts.
 pub(crate) const fn am(name: &str) -> u64 {

@@ -24,7 +24,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 /// No poll events are enabled.
 pub const ERTS_POLL_EV_NONE: u32 = 0;
@@ -124,8 +124,9 @@ pub struct ErtsPollThread {
     /// `psi->tpd`: the managed tpd of the thread that waits on this record, set by
     /// `erts_create_pollset_thread`; null for scheduler polling (erl_process.c:8767).
     tpd: raw::PsiTpd,
-    /// The native poll results and reusable wait storage owned by this poll thread.
-    pub buffers: Mutex<Option<PollThreadBuffers>>,
+    /// `psi->pollres`: the poll results and reusable wait storage of the thread that waits
+    /// on this record.
+    pollres: raw::PsiPollres,
 }
 
 enum PollSet {
@@ -141,6 +142,18 @@ pub struct PollThreadBuffers {
     pub events: Vec<ErtsPollEvent>,
 }
 
+impl PollThreadBuffers {
+    // Port of erts/emulator/sys/common/erl_check_io.c:2575-2591 (erts_init_check_io:
+    // `psiv[i].pollres = erts_alloc(..., sizeof(ErtsPollResFd) * ERTS_CHECK_IO_POLL_RES_LEN)`),
+    // OTP-29.1.1.
+    fn new() -> Self {
+        Self {
+            wait: PollWaitBuffer::new(),
+            events: Vec::with_capacity(EVENT_CAPACITY),
+        }
+    }
+}
+
 impl ErtsPollThread {
     /// Create the poll thread record for a kernel pollset, with its own result array
     /// (`psiv[j].pollres`).
@@ -149,10 +162,7 @@ impl ErtsPollThread {
         Self {
             ps: PollSet::Kernel(pollset),
             tpd: raw::PsiTpd::new(),
-            buffers: Mutex::new(Some(PollThreadBuffers {
-                wait: PollWaitBuffer::new(),
-                events: Vec::with_capacity(EVENT_CAPACITY),
-            })),
+            pollres: raw::PsiPollres::new(PollThreadBuffers::new()),
         }
     }
 
@@ -161,7 +171,8 @@ impl ErtsPollThread {
         Self {
             ps: PollSet::Fallback(fallback::set()),
             tpd: raw::PsiTpd::new(),
-            buffers: Mutex::new(None),
+            // erl_check_io.c:2575-2577 (erts_init_check_io: psiv[0].pollres).
+            pollres: raw::PsiPollres::new(PollThreadBuffers::new()),
         }
     }
 
@@ -171,6 +182,12 @@ impl ErtsPollThread {
             unreachable!("native poll loop requires a kernel pollset")
         };
         pollset
+    }
+
+    /// `psi->pollres`, used only by the thread that waits on this record.
+    #[inline]
+    pub fn with_pollres<R>(&self, f: impl FnOnce(&mut PollThreadBuffers) -> R) -> R {
+        self.pollres.with(f)
     }
 
     /// `psi->tpd`, read by the thread that waits on this record.

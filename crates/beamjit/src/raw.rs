@@ -95,34 +95,3 @@ pub(crate) fn stp_beam(stp: &arinsal_beamops::LoaderState) -> arinsal_beamasm::c
     // `beamasm_delete_assembler` before it frees `stp->beam`.
     unsafe { arinsal_beamasm::common::BeamFileRef::new(&stp.beam) }
 }
-
-mod bif {
-    use arinsal_beamops::{bif_table, erts_active_export_entry};
-    use arinsal_spec::erl_bif_table::{BIF_SEND_2, Bif, bif_trap_exports__};
-    use arinsal_term::Atom;
-
-    // SAFETY: the bif.c port defines send_2 with the same ABI. Emitters take its address.
-    unsafe extern "C" {
-        safe fn send_2(c_p: *mut arinsal_beamasm::ProcessHeader, reg: *mut u64, i: u64) -> u64;
-    }
-    const _: arinsal_beamasm::common::beam_jit_common_hpp::Send2Fn = send_2;
-
-    /// `bif_table[erts_active_export_entry(m, f, a)->bif_number].f`.
-    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:912-927 (emit_call_bif_mfa), OTP-29.1.1.
-    pub(crate) fn bif_mfa(module: u32, function: u32, arity: u32) -> Result<usize, String> {
-        erts_active_export_entry((Atom(module), Atom(function), arity))
-            .and_then(|e| usize::try_from(e.bif_number()).ok())
-            .map(|number| bif_table[number].f as usize)
-            .ok_or_else(|| format!("no body for BIF {module}:{function}/{arity}"))
-    }
-
-    // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:687-705 (emit_send), OTP-29.1.1.
-    pub(crate) fn send_target() -> (usize, usize) {
-        let export = bif_trap_exports__[BIF_SEND_2]
-            .get()
-            .expect("send trap export initialized before loading code");
-        (std::ptr::from_ref(export) as usize, send_2 as Bif as usize)
-    }
-}
-
-pub(crate) use bif::{bif_mfa, send_target};

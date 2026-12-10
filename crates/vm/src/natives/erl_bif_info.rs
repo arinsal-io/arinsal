@@ -135,10 +135,7 @@ fn statistics(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, arg1: Term
         pair(p, total, 0)
     } else if arg1 == am(atoms::GARBAGE_COLLECTION) {
         let reference = crate::erl_gc::erts_gc_info_request(p, esdp);
-        let export = GATHER_GC_INFO_RESULT_TRAP
-            .get()
-            .copied()
-            .expect("gather_gc_info_result export initialized by erl_init");
+        let export = GATHER_GC_INFO_RESULT_TRAP.get();
         erts_bif_prep_trap_ret(p, export, &[reference])
     } else if arg1 == am(atoms::REDUCTIONS) {
         let (total, delta) = crate::erts_get_total_reductions_with_diff();
@@ -157,10 +154,7 @@ fn statistics(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, arg1: Term
     } else if arg1 == am(atoms::IO) {
         // Port of erl_bif_info.c:4297-4299 (statistics_1), OTP-29.1.1.
         let reference = crate::port::io::erts_request_io_bytes(p, esdp);
-        let export = GATHER_IO_BYTES_TRAP
-            .get()
-            .copied()
-            .expect("gather_io_bytes export initialized by erl_init");
+        let export = GATHER_IO_BYTES_TRAP.get();
         let schedulers = Term::small(esdp.scheduler_count() as i64)
             .expect("erts_no_schedulers is a small integer");
         erts_bif_prep_trap_ret(p, export, &[reference, schedulers])
@@ -312,43 +306,30 @@ pub(crate) extern "C" fn erts_internal_gather_carrier_info_1(
 /// waits for the answer.
 // Port of erts/emulator/beam/erl_bif_info.c (erts_bif_info_init: is_process_alive_trap),
 // OTP-29.1.1.
-static IS_PROCESS_ALIVE_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static GATHER_SYSTEM_CHECK_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static GATHER_GC_INFO_RESULT_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static IS_PROCESS_ALIVE_TRAP: crate::export::ExportPtr = crate::export::ExportPtr::new();
+static GATHER_SYSTEM_CHECK_RESULT_TRAP: crate::export::ExportPtr = crate::export::ExportPtr::new();
+static GATHER_GC_INFO_RESULT_TRAP: crate::export::ExportPtr = crate::export::ExportPtr::new();
 /// `gather_sched_wall_time_res_trap` (erl_bif_info.c).
-static GATHER_SCHED_WALL_TIME_RES_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static GATHER_SCHED_WALL_TIME_RES_TRAP: crate::export::ExportPtr = crate::export::ExportPtr::new();
 /// `gather_msacc_res_trap` (erl_bif_info.c).
-static GATHER_MSACC_RES_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static GATHER_MSACC_RES_TRAP: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 fn gather_sched_wall_time_res_trap() -> &'static arinsal_term::ExportEntry {
-    GATHER_SCHED_WALL_TIME_RES_TRAP
-        .get()
-        .copied()
-        .expect("gather_sched_wall_time_result export initialized by erl_init")
+    GATHER_SCHED_WALL_TIME_RES_TRAP.get()
 }
 
 fn gather_msacc_res_trap() -> &'static arinsal_term::ExportEntry {
-    GATHER_MSACC_RES_TRAP
-        .get()
-        .copied()
-        .expect("gather_microstate_accounting_result export initialized by erl_init")
+    GATHER_MSACC_RES_TRAP.get()
 }
 /// `gather_io_bytes_trap`: `erts_internal:gather_io_bytes/2`, which collects the replies of
 /// `erts_request_io_bytes`.
 // Port of erts/emulator/beam/erl_bif_info.c:78 (gather_io_bytes_trap), OTP-29.1.1.
-static GATHER_IO_BYTES_TRAP: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static GATHER_IO_BYTES_TRAP: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// `get_internal_state_blocked`: `erts_internal:get_internal_state_blocked/1`, which
 /// `erts_debug:get_internal_state(node_and_dist_references)` traps to.
 // Port of erts/emulator/beam/erl_bif_info.c:86 (get_internal_state_blocked), OTP-29.1.1.
-static GET_INTERNAL_STATE_BLOCKED: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static GET_INTERNAL_STATE_BLOCKED: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// The exports `erts_bif_info_init` puts, in its order: the export table lists them in
 /// creation order, so `get_module_info(Mod, exports)` shows the order of erts.
@@ -356,38 +337,38 @@ static GET_INTERNAL_STATE_BLOCKED: std::sync::OnceLock<&'static arinsal_term::Ex
 pub(crate) fn erts_bif_info_init() {
     // alloc_info_trap, alloc_sizes_trap.
     crate::natives::erl_alloc::alloc_info::init_trap_exports();
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &GATHER_SCHED_WALL_TIME_RES_TRAP,
         "erts_internal",
         "gather_sched_wall_time_result",
         1,
     );
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &GATHER_GC_INFO_RESULT_TRAP,
         "erlang",
         "gather_gc_info_result",
         1,
     );
-    crate::bif_traps::init_export_ref(&GATHER_IO_BYTES_TRAP, "erts_internal", "gather_io_bytes", 2);
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(&GATHER_IO_BYTES_TRAP, "erts_internal", "gather_io_bytes", 2);
+    crate::export::export_put_into(
         &GATHER_MSACC_RES_TRAP,
         "erts_internal",
         "gather_microstate_accounting_result",
         2,
     );
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &GATHER_SYSTEM_CHECK_RESULT_TRAP,
         "erts_internal",
         "gather_system_check_result",
         1,
     );
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &IS_PROCESS_ALIVE_TRAP,
         "erts_internal",
         "is_process_alive",
         1,
     );
-    crate::bif_traps::init_export_ref(
+    crate::export::export_put_into(
         &GET_INTERNAL_STATE_BLOCKED,
         "erts_internal",
         "get_internal_state_blocked",
@@ -397,17 +378,11 @@ pub(crate) fn erts_bif_info_init() {
 
 /// `get_internal_state_blocked`, the target of `BIF_TRAP1` in `erts_debug_get_internal_state_1`.
 pub(crate) fn get_internal_state_blocked_export() -> &'static arinsal_term::ExportEntry {
-    GET_INTERNAL_STATE_BLOCKED
-        .get()
-        .copied()
-        .expect("get_internal_state_blocked export initialized by erl_init")
+    GET_INTERNAL_STATE_BLOCKED.get()
 }
 
 fn is_process_alive_trap_export() -> &'static arinsal_term::ExportEntry {
-    IS_PROCESS_ALIVE_TRAP
-        .get()
-        .copied()
-        .expect("is_process_alive trap export initialized by erl_init")
+    IS_PROCESS_ALIVE_TRAP.get()
 }
 
 /// `is_process_alive/1`.
@@ -420,7 +395,13 @@ pub(crate) extern "C" fn is_process_alive_1(
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     if Pid::from_term(arg).is_some() {
-        if arg.tagged_word() == p.heap().abi.self_pid {
+        if arg.tagged_word()
+            == p.heap()
+                .abi
+                .common
+                .id
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return crate::native_hooks::raw(Term::atom(atoms::TRUE));
         }
         // erts_proc_lookup_raw, then `rp->state`: an exiting process or one with signals in
@@ -710,14 +691,7 @@ fn erts_system_check_request(p: &mut crate::CP<'_>) -> Term {
         system_check_raw::request_replies(esdp, reference);
     })
     .expect("system check runs on a scheduler");
-    erts_bif_prep_trap_ret(
-        p,
-        GATHER_SYSTEM_CHECK_RESULT_TRAP
-            .get()
-            .copied()
-            .expect("system check result trap initialized by erl_init"),
-        &[reference],
-    )
+    erts_bif_prep_trap_ret(p, GATHER_SYSTEM_CHECK_RESULT_TRAP.get(), &[reference])
 }
 
 #[cfg(test)]

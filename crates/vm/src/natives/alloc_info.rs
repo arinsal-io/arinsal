@@ -23,34 +23,26 @@ use std::sync::atomic::AtomicUsize;
 #[path = "alloc_info/raw.rs"]
 mod raw;
 
-static ALLOC_SIZES_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
-static ALLOC_INFO_EXPORT: std::sync::OnceLock<&'static arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static ALLOC_SIZES_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
+static ALLOC_INFO_EXPORT: crate::export::ExportPtr = crate::export::ExportPtr::new();
 
 /// Initialize the allocator-info result continuations.
 // Port of erts/emulator/beam/erl_bif_info.c (erts_bif_info_init), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_export_ref(&ALLOC_INFO_EXPORT, "erlang", "alloc_info", 1);
-    crate::bif_traps::init_export_ref(&ALLOC_SIZES_EXPORT, "erlang", "alloc_sizes", 1);
+    crate::export::export_put_into(&ALLOC_INFO_EXPORT, "erlang", "alloc_info", 1);
+    crate::export::export_put_into(&ALLOC_SIZES_EXPORT, "erlang", "alloc_sizes", 1);
 }
 
 /// `alloc_sizes_trap`: `erlang:alloc_sizes/1`, which `system_info({allocator_sizes, A})` traps to.
 // Port of erts/emulator/beam/erl_bif_info.c (erts_bif_info_init: alloc_sizes_trap), OTP-29.1.1.
 pub(crate) fn alloc_sizes_export() -> &'static arinsal_term::ExportEntry {
-    ALLOC_SIZES_EXPORT
-        .get()
-        .copied()
-        .expect("alloc_sizes export initialized by erl_init")
+    ALLOC_SIZES_EXPORT.get()
 }
 
 /// `alloc_info_trap`: `erlang:alloc_info/1`, which `system_info({allocator, A})` traps to.
 // Port of erts/emulator/beam/erl_bif_info.c (erts_bif_info_init: alloc_info_trap), OTP-29.1.1.
 pub(crate) fn alloc_info_export() -> &'static arinsal_term::ExportEntry {
-    ALLOC_INFO_EXPORT
-        .get()
-        .copied()
-        .expect("alloc_info export initialized by erl_init")
+    ALLOC_INFO_EXPORT.get()
 }
 
 /// Thread-safe storage for an internal reference copied into each reply.

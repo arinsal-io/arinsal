@@ -8,7 +8,7 @@ use super::beam_asm::register::{
     ARG1, ARG2, ARG2D, ARG3, ARG4, ARG5, C_P, E, FCALLS, HTOP, RET, RETD,
 };
 use super::beam_asm::{
-    AsmError, THE_NON_VALUE, Update, get_x_ref, process, process_ref, tmp_mem_d, tmp_mem_q,
+    THE_NON_VALUE, Update, get_x_ref, process, process_ref, tmp_mem_d, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::{BeamModuleAssembler, arg_label};
@@ -36,193 +36,177 @@ const fn flags_ref() -> Mem {
 
 impl BeamModuleAssembler {
     /// `resolve_beam_label(Label)` of a label operand.
-    fn msg_label(&self, label: ArgVal) -> Result<arinsal_x64::buf::Label, AsmError> {
-        self.resolve_beam_label(arg_label(label)?)
-            .ok_or(AsmError::Operand("label number"))
+    fn msg_label(&self, label: ArgVal) -> arinsal_x64::buf::Label {
+        self.resolve_beam_label(arg_label(label))
     }
 
     /// `a.lea(reg, x86::qword_ptr(label))`.
-    fn lea_label(
-        &mut self,
-        reg: arinsal_x64::enc::Gp,
-        label: arinsal_x64::buf::Label,
-    ) -> Result<(), AsmError> {
-        Ok(self
-            .asm
+    fn lea_label(&mut self, reg: arinsal_x64::enc::Gp, label: arinsal_x64::buf::Label) {
+        self.asm
             .a
-            .emit_rip_label(label, |e| e.lea(reg, Mem::rip(0, 8)))?)
+            .emit_rip_label(label, |e| e.lea(reg, Mem::rip(0, 8)));
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:34-43 (emit_recv_marker_reserve),
     // OTP-29.1.1.
-    pub fn emit_recv_marker_reserve(&mut self, dst: ArgVal) -> Result<(), AsmError> {
-        self.asm.emit_enter_runtime(Update::HEAP_ALLOC)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
+    pub fn emit_recv_marker_reserve(&mut self, dst: ArgVal) {
+        self.asm.emit_enter_runtime(Update::HEAP_ALLOC);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
-            .runtime_call(addr(erts_msgq_recv_marker_insert as *const ()))?;
-        self.asm.emit_leave_runtime(Update::HEAP_ALLOC)?;
+            .runtime_call(addr(erts_msgq_recv_marker_insert as *const ()));
+        self.asm.emit_leave_runtime(Update::HEAP_ALLOC);
         self.mov_arg_from_reg(dst, RET)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:45-56 (emit_recv_marker_bind),
     // OTP-29.1.1.
-    pub fn emit_recv_marker_bind(
-        &mut self,
-        marker: ArgVal,
-        reference: ArgVal,
-    ) -> Result<(), AsmError> {
-        self.mov_arg_to_reg(ARG2, marker)?;
-        self.mov_arg_to_reg(ARG3, reference)?;
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
+    pub fn emit_recv_marker_bind(&mut self, marker: ArgVal, reference: ArgVal) {
+        self.mov_arg_to_reg(ARG2, marker);
+        self.mov_arg_to_reg(ARG3, reference);
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
-            .runtime_call(addr(erts_msgq_recv_marker_bind as *const ()))?;
+            .runtime_call(addr(erts_msgq_recv_marker_bind as *const ()));
         self.asm.emit_leave_runtime(Update::NONE)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:58-66 (emit_recv_marker_clear),
     // OTP-29.1.1.
-    pub fn emit_recv_marker_clear(&mut self, reference: ArgVal) -> Result<(), AsmError> {
-        self.mov_arg_to_reg(ARG2, reference)?;
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
+    pub fn emit_recv_marker_clear(&mut self, reference: ArgVal) {
+        self.mov_arg_to_reg(ARG2, reference);
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
-            .runtime_call(addr(erts_msgq_recv_marker_clear as *const ()))?;
+            .runtime_call(addr(erts_msgq_recv_marker_clear as *const ()));
         self.asm.emit_leave_runtime(Update::NONE)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:68-76 (emit_recv_marker_use),
     // OTP-29.1.1.
-    pub fn emit_recv_marker_use(&mut self, reference: ArgVal) -> Result<(), AsmError> {
-        self.mov_arg_to_reg(ARG2, reference)?;
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
+    pub fn emit_recv_marker_use(&mut self, reference: ArgVal) {
+        self.mov_arg_to_reg(ARG2, reference);
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
-            .runtime_call(addr(erts_msgq_recv_marker_set_save as *const ()))?;
+            .runtime_call(addr(erts_msgq_recv_marker_set_save as *const ()));
         self.asm.emit_leave_runtime(Update::NONE)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:236-245 (emit_i_loop_rec), OTP-29.1.1.
-    pub fn emit_i_loop_rec(&mut self, wait: ArgVal) -> Result<(), AsmError> {
+    pub fn emit_i_loop_rec(&mut self, wait: ArgVal) {
         let entry = self.asm.new_label();
-        self.asm.align_erlang_cp()?;
-        self.asm.bind(entry)?;
-        self.lea_label(ARG1, entry)?;
-        let wait = self.msg_label(wait)?;
-        self.lea_label(ARG2, wait)?;
-        let fragment = self.ga_get(GlobalLabels::ILoopRecShared)?;
+        self.asm.align_erlang_cp();
+        self.asm.bind(entry);
+        self.lea_label(ARG1, entry);
+        let wait = self.msg_label(wait);
+        self.lea_label(ARG2, wait);
+        let fragment = self.ga_get(GlobalLabels::ILoopRecShared);
         self.asm.fragment_call_abs(fragment)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:247-263 (emit_remove_message),
     // OTP-29.1.1.
-    pub fn emit_remove_message(&mut self) -> Result<(), AsmError> {
+    pub fn emit_remove_message(&mut self) {
         use super::beam_asm::register::{ACTIVE_CODE_IX, ARG2D};
         // HTOP and E are passed explicitly and only read from, so they need no swap.
-        self.asm.emit(|e| e.mov_rr(ARG3, HTOP))?;
-        self.asm.emit(|e| e.mov_rr(ARG4, E))?;
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.emit(|e| e.mov_rr(ARG2D, FCALLS))?;
-        self.asm.emit(|e| e.mov_rr(ARG5, ACTIVE_CODE_IX))?;
+        self.asm.emit(|e| e.mov_rr(ARG3, HTOP));
+        self.asm.emit(|e| e.mov_rr(ARG4, E));
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.emit(|e| e.mov_rr(ARG2D, FCALLS));
+        self.asm.emit(|e| e.mov_rr(ARG5, ACTIVE_CODE_IX));
         self.asm
-            .runtime_call(addr(beam_jit_remove_message as *const ()))?;
-        self.asm.emit(|e| e.mov_rr(FCALLS, RETD))?;
+            .runtime_call(addr(beam_jit_remove_message as *const ()));
+        self.asm.emit(|e| e.mov_rr(FCALLS, RETD));
         self.asm.emit_leave_runtime(Update::NONE)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:265-275 (emit_loop_rec_end), OTP-29.1.1.
-    pub fn emit_loop_rec_end(&mut self, dest: ArgVal) -> Result<(), AsmError> {
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
+    pub fn emit_loop_rec_end(&mut self, dest: ArgVal) {
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
-            .runtime_call(addr(erts_msgq_set_save_next as *const ()))?;
-        self.asm.emit_leave_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.dec_r(FCALLS))?;
-        let dest = self.msg_label(dest)?;
-        self.asm.jmp(dest)
+            .runtime_call(addr(erts_msgq_set_save_next as *const ()));
+        self.asm.emit_leave_runtime(Update::NONE);
+        self.asm.emit(|e| e.dec_r(FCALLS));
+        let dest = self.msg_label(dest);
+        self.asm.jmp(dest);
     }
 
     /// `emit_wait_unlocked` / `emit_wait_locked`: `wait` is the runtime function.
-    fn emit_wait(&mut self, dest: ArgVal, wait: usize) -> Result<(), AsmError> {
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        let dest = self.msg_label(dest)?;
-        self.lea_label(ARG2, dest)?;
-        self.asm.runtime_call(wait)?;
-        self.asm.emit_leave_runtime(Update::NONE)?;
-        let fragment = self.ga_get(GlobalLabels::DoSchedule)?;
+    fn emit_wait(&mut self, dest: ArgVal, wait: usize) {
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        let dest = self.msg_label(dest);
+        self.lea_label(ARG2, dest);
+        self.asm.runtime_call(wait);
+        self.asm.emit_leave_runtime(Update::NONE);
+        let fragment = self.ga_get(GlobalLabels::DoSchedule);
         let label = self.resolve_fragment(fragment);
-        self.asm.jmp(label)
+        self.asm.jmp(label);
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:277-288 (emit_wait_unlocked),
     // OTP-29.1.1.
-    pub fn emit_wait_unlocked(&mut self, dest: ArgVal) -> Result<(), AsmError> {
+    pub fn emit_wait_unlocked(&mut self, dest: ArgVal) {
         self.emit_wait(dest, addr(beam_jit_wait_unlocked as *const ()))
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:290-301 (emit_wait_locked), OTP-29.1.1.
-    pub fn emit_wait_locked(&mut self, dest: ArgVal) -> Result<(), AsmError> {
+    pub fn emit_wait_locked(&mut self, dest: ArgVal) {
         self.emit_wait(dest, addr(beam_jit_wait_locked as *const ()))
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:303-313 (emit_wait_timeout_unlocked),
     // OTP-29.1.1.
-    pub fn emit_wait_timeout_unlocked(
-        &mut self,
-        src: ArgVal,
-        dest: ArgVal,
-    ) -> Result<(), AsmError> {
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
+    pub fn emit_wait_timeout_unlocked(&mut self, src: ArgVal, dest: ArgVal) {
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
-            .runtime_call(addr(beam_jit_take_receive_lock as *const ()))?;
-        self.asm.emit_leave_runtime(Update::NONE)?;
+            .runtime_call(addr(beam_jit_take_receive_lock as *const ()));
+        self.asm.emit_leave_runtime(Update::NONE);
         self.emit_wait_timeout_locked(src, dest)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:315-345 (emit_wait_timeout_locked),
     // OTP-29.1.1.
-    pub fn emit_wait_timeout_locked(&mut self, src: ArgVal, dest: ArgVal) -> Result<(), AsmError> {
+    pub fn emit_wait_timeout_locked(&mut self, src: ArgVal, dest: ArgVal) {
         let wait = self.asm.new_label();
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, src)?;
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.lea_label(ARG3, next)?;
+        self.mov_arg_to_reg(ARG2, src);
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.lea_label(ARG3, next);
         self.asm
-            .runtime_call(addr(beam_jit_wait_timeout as *const ()))?;
-        self.asm.emit_leave_runtime(Update::NONE)?;
+            .runtime_call(addr(beam_jit_wait_timeout as *const ()));
+        self.asm.emit_leave_runtime(Update::NONE);
         // RET_next < RET_wait < RET_badarg.
-        self.asm.emit(|e| e.cmp_ri(RET, RET_WAIT))?;
-        self.asm.short_jcc(CondCode::E, wait)?;
-        self.asm.short_jcc(CondCode::L, next)?;
-        let current = self
-            .current_label()
-            .ok_or(AsmError::Operand("wait_timeout outside a label"))?;
-        self.emit_raise_exception_label(current, None)?;
-        self.asm.bind(wait)?;
-        self.emit_wait_locked(dest)?;
-        self.asm.align_erlang_cp()?;
-        self.asm.bind(next)
+        self.asm.emit(|e| e.cmp_ri(RET, RET_WAIT));
+        self.asm.short_jcc(CondCode::E, wait);
+        self.asm.short_jcc(CondCode::L, next);
+        let current = self.current_label().expect("wait_timeout outside a label");
+        self.emit_raise_exception_label(current, None);
+        self.asm.bind(wait);
+        self.emit_wait_locked(dest);
+        self.asm.align_erlang_cp();
+        self.asm.bind(next);
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:347-355 (emit_timeout_locked),
     // OTP-29.1.1.
-    pub fn emit_timeout_locked(&mut self) -> Result<(), AsmError> {
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
+    pub fn emit_timeout_locked(&mut self) {
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
-            .runtime_call(addr(beam_jit_timeout_locked as *const ()))?;
+            .runtime_call(addr(beam_jit_timeout_locked as *const ()));
         self.asm.emit_leave_runtime(Update::NONE)
     }
 
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:357-365 (emit_timeout), OTP-29.1.1.
-    pub fn emit_timeout(&mut self) -> Result<(), AsmError> {
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(beam_jit_timeout as *const ()))?;
+    pub fn emit_timeout(&mut self) {
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(beam_jit_timeout as *const ()));
         self.asm.emit_leave_runtime(Update::NONE)
     }
 }
@@ -233,7 +217,7 @@ impl BeamGlobalAssembler {
     /// (out of reductions or an exit signal).
     // Port of erts/emulator/beam/jit/x86/instr_msg.cpp:100-234 (emit_i_loop_rec_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_i_loop_rec_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_loop_rec_shared(&mut self) {
         use super::beam_asm::register::ARG5;
         let sig_qs_save = qword_ptr(C_P, self.offsets.sig_qs_save as i32);
         let message_term = self.offsets.message_term as i32;
@@ -246,78 +230,78 @@ impl BeamGlobalAssembler {
         let done = a.new_label();
         let (await_addr, message_ptr, get_out) = (tmp_mem_q(0), tmp_mem_q(1), tmp_mem_d(2));
 
-        a.emit_enter_frame()?;
-        a.emit(|e| e.or_mi(flags_ref(), i64::from(F_DELAY_GC)))?;
-        a.emit(|e| e.mov_mr(process_ref(process::I, 8), ARG1))?;
-        a.emit(|e| e.mov_mr(await_addr, ARG2))?;
+        a.emit_enter_frame();
+        a.emit(|e| e.or_mi(flags_ref(), i64::from(F_DELAY_GC)));
+        a.emit(|e| e.mov_mr(process_ref(process::I, 8), ARG1));
+        a.emit(|e| e.mov_mr(await_addr, ARG2));
 
-        a.bind(restart)?;
-        a.emit(|e| e.test_rr(FCALLS, FCALLS))?;
-        a.jcc(CondCode::LE, schedule_out)?;
+        a.bind(restart);
+        a.emit(|e| e.test_rr(FCALLS, FCALLS));
+        a.jcc(CondCode::LE, schedule_out);
         // !! FALL THROUGH !!
 
         // Peek next message.
-        a.bind(peek_message)?;
-        a.emit(|e| e.mov_rm(ARG1, sig_qs_save))?;
-        a.emit(|e| e.mov_rm(ARG1, qword_ptr(ARG1, 0)))?;
-        a.emit(|e| e.test_rr(ARG1, ARG1))?;
-        a.jcc(CondCode::NE, check_is_distributed)?;
+        a.bind(peek_message);
+        a.emit(|e| e.mov_rm(ARG1, sig_qs_save));
+        a.emit(|e| e.mov_rm(ARG1, qword_ptr(ARG1, 0)));
+        a.emit(|e| e.test_rr(ARG1, ARG1));
+        a.jcc(CondCode::NE, check_is_distributed);
 
         // Inner queue empty, fetch more from the outer/middle queues.
-        a.emit_enter_runtime(Update::REDUCTIONS.union(Update::HEAP_ALLOC))?;
-        a.emit(|e| e.mov_mi(message_ptr, 0))?;
-        a.emit(|e| e.mov_rr(ARG1, C_P))?;
-        a.emit(|e| e.mov_rr(ARG2D, FCALLS))?;
-        a.mov_imm(ARG3, 0)?;
-        a.emit(|e| e.lea(ARG4, message_ptr))?;
-        a.emit(|e| e.lea(ARG5, get_out))?;
-        a.runtime_call(addr(erts_proc_sig_receive_helper as *const ()))?;
+        a.emit_enter_runtime(Update::REDUCTIONS.union(Update::HEAP_ALLOC));
+        a.emit(|e| e.mov_mi(message_ptr, 0));
+        a.emit(|e| e.mov_rr(ARG1, C_P));
+        a.emit(|e| e.mov_rr(ARG2D, FCALLS));
+        a.mov_imm(ARG3, 0);
+        a.emit(|e| e.lea(ARG4, message_ptr));
+        a.emit(|e| e.lea(ARG5, get_out));
+        a.runtime_call(addr(erts_proc_sig_receive_helper as *const ()));
         // The helper merely inspects FCALLS. Another process may have loaded new code and
         // told us so, so the active code index is reloaded.
-        a.emit_leave_runtime(Update::HEAP_ALLOC.union(Update::CODE_INDEX))?;
-        a.emit(|e| e.sub_rr(FCALLS, RETD))?;
+        a.emit_leave_runtime(Update::HEAP_ALLOC.union(Update::CODE_INDEX));
+        a.emit(|e| e.sub_rr(FCALLS, RETD));
         // check_is_distributed reads the message from ARG1.
-        a.emit(|e| e.mov_rm(ARG1, message_ptr))?;
-        a.emit(|e| e.test_rr(ARG1, ARG1))?;
-        a.jcc(CondCode::NE, check_is_distributed)?;
+        a.emit(|e| e.mov_rm(ARG1, message_ptr));
+        a.emit(|e| e.test_rr(ARG1, ARG1));
+        a.jcc(CondCode::NE, check_is_distributed);
         // Did we receive a signal or run out of reductions?
-        a.emit(|e| e.cmp_mi(get_out, 0))?;
-        a.short_jcc(CondCode::NE, schedule_out)?;
+        a.emit(|e| e.cmp_mi(get_out, 0));
+        a.short_jcc(CondCode::NE, schedule_out);
         // The queue is empty and we neither yield nor exit: on to the wait/timeout
         // instruction, with the message queue lock still held.
-        a.emit(|e| e.and_mi(flags_ref(), i64::from(!F_DELAY_GC as i32)))?;
-        a.emit_unwind_frame()?;
-        a.emit(|e| e.jmp_m(await_addr))?;
+        a.emit(|e| e.and_mi(flags_ref(), i64::from(!F_DELAY_GC as i32)));
+        a.emit_unwind_frame();
+        a.emit(|e| e.jmp_m(await_addr));
 
-        a.bind(schedule_out)?;
+        a.bind(schedule_out);
         // Out of reductions or an exit signal: schedule out. The yield address (`c_p->i`) was
         // set on ingress.
-        a.emit(|e| e.and_mi(flags_ref(), i64::from(!F_DELAY_GC as i32)))?;
-        a.emit(|e| e.mov_mi(process_ref(process::ARITY, 1), 0))?;
-        a.emit(|e| e.mov_mi(process_ref(process::CURRENT, 8), 0))?;
-        a.emit_unwind_frame()?;
-        a.jmp(do_schedule)?;
+        a.emit(|e| e.and_mi(flags_ref(), i64::from(!F_DELAY_GC as i32)));
+        a.emit(|e| e.mov_mi(process_ref(process::ARITY, 1), 0));
+        a.emit(|e| e.mov_mi(process_ref(process::CURRENT, 8), 0));
+        a.emit_unwind_frame();
+        a.jmp(do_schedule);
 
         // Check if the message is distributed: `ErtsSignal.common.tag` is `m[0]`.
-        a.bind(check_is_distributed)?;
-        a.emit(|e| e.cmp_mi(qword_ptr(ARG1, message_term), THE_NON_VALUE as i64))?;
-        a.jcc(CondCode::NE, done)?;
-        a.emit(|e| e.sub_ri(FCALLS, 10))?;
-        a.emit_enter_runtime(Update::NONE)?;
-        a.emit(|e| e.mov_rr(ARG2, ARG1))?;
-        a.emit(|e| e.mov_rr(ARG1, C_P))?;
-        a.runtime_call(addr(beam_jit_decode_dist as *const ()))?;
-        a.emit_leave_runtime(Update::NONE)?;
-        a.emit(|e| e.test_rr(RET, RET))?;
-        a.jcc(CondCode::E, restart)?;
-        a.emit(|e| e.mov_rr(ARG1, RET))?;
+        a.bind(check_is_distributed);
+        a.emit(|e| e.cmp_mi(qword_ptr(ARG1, message_term), THE_NON_VALUE as i64));
+        a.jcc(CondCode::NE, done);
+        a.emit(|e| e.sub_ri(FCALLS, 10));
+        a.emit_enter_runtime(Update::NONE);
+        a.emit(|e| e.mov_rr(ARG2, ARG1));
+        a.emit(|e| e.mov_rr(ARG1, C_P));
+        a.runtime_call(addr(beam_jit_decode_dist as *const ()));
+        a.emit_leave_runtime(Update::NONE);
+        a.emit(|e| e.test_rr(RET, RET));
+        a.jcc(CondCode::E, restart);
+        a.emit(|e| e.mov_rr(ARG1, RET));
         // !! FALL THROUGH !!
 
-        a.bind(done)?;
-        a.emit(|e| e.mov_rm(ARG1, qword_ptr(ARG1, message_term)))?;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1))?;
-        a.emit_leave_frame()?;
-        a.emit(|e| e.ret())
+        a.bind(done);
+        a.emit(|e| e.mov_rm(ARG1, qword_ptr(ARG1, message_term)));
+        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1));
+        a.emit_leave_frame();
+        a.emit(|e| e.ret());
     }
 }
 
@@ -381,7 +365,7 @@ mod tests {
     /// displacements [`masked`] hides.
     fn matches(
         block: &[String],
-        emit: &dyn Fn(&mut BeamModuleAssembler) -> Result<(), AsmError>,
+        emit: &dyn Fn(&mut BeamModuleAssembler),
         relative_fragment_call: bool,
     ) -> bool {
         let lines = |fill: u8| -> Vec<String> {
@@ -424,8 +408,8 @@ mod tests {
             .map(|i| Some(0x7000_0000 + 64 * i))
             .collect();
         let mut m = BeamModuleAssembler::with_fragment_addresses(4096, addresses);
-        m.emit_label(ArgVal::label(4095)).unwrap();
-        emit(&mut m).unwrap();
+        m.emit_label(ArgVal::label(4095));
+        emit(&mut m);
         let ours = m.asm.a.bytes(Section::Code);
         ours.len() >= zeros.len()
             && ours
@@ -487,7 +471,7 @@ mod tests {
         assert!(compared >= min, "{op}: compared {compared}");
     }
 
-    type EmitFn = dyn Fn(&mut BeamModuleAssembler) -> Result<(), AsmError>;
+    type EmitFn = dyn Fn(&mut BeamModuleAssembler);
 
     #[test]
     fn receive_instructions_match_erts_dump() {

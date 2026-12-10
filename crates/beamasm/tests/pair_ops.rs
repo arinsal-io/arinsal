@@ -2,16 +2,14 @@
 //! jit/arm/instr_common.cpp and jit/arm/instr_call.cpp.
 #![cfg(target_arch = "aarch64")]
 
-use arinsal_beamasm::module::{ArgVal, BeamModuleAssembler, ModuleError};
+use arinsal_beamasm::module::{ArgVal, BeamModuleAssembler};
 use similar_asserts::assert_eq;
 
-fn assert_size(
-    expected: usize,
-    emit: impl FnOnce(&mut BeamModuleAssembler) -> Result<(), ModuleError>,
-) {
-    let mut asm = BeamModuleAssembler::new(ga());
+fn assert_size(expected: usize, emit: impl FnOnce(&mut BeamModuleAssembler)) {
+    // Labels 1..=2: `move_call_last` branches to BEAM label 2.
+    let mut asm = BeamModuleAssembler::new(ga(), 3);
     let before = asm.code_offset();
-    emit(&mut asm).unwrap();
+    emit(&mut asm);
     assert_eq!(asm.code_offset() - before, expected);
 }
 
@@ -135,19 +133,7 @@ fn put_list_deallocate_reads_y0_with_a_post_index_load() {
     });
 }
 
-/// The process-wide fragments (`ga`) every module assembler calls.
+/// The process-wide fragments (`bga`) every module assembler calls.
 fn ga() -> &'static arinsal_beamasm::beam_asm_global::BeamGlobalAssembler {
-    static GA: std::sync::OnceLock<arinsal_beamasm::beam_asm_global::BeamGlobalAssembler> =
-        std::sync::OnceLock::new();
-    GA.get_or_init(|| {
-        arinsal_beamasm::beam_asm_global::BeamGlobalAssembler::new(
-            arinsal_beamasm::beam_asm_global::ProcessOffsets {
-                state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
-                sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
-                message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
-                def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
-            },
-        )
-        .unwrap()
-    })
+    arinsal_vm::nif_test_support::test_bga()
 }

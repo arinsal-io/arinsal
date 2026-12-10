@@ -1,8 +1,57 @@
 //! Port of erts/emulator/beam/erl_port_task.c (enqueue_port, pop_port), OTP-29.1.1.
 
-use crate::drv::{Port, PortRef};
+use crate::drv::Port;
 
 impl Port {
+    /// `prt->common.u.alive.reg`, protected by `prt->lock`.
+    // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.u.alive.reg), OTP-29.1.1.
+    pub(crate) fn reg(&self) -> &std::sync::atomic::AtomicPtr<crate::register::RegProc> {
+        // SAFETY: `u.alive` is the live member until the port's release operation is written,
+        // after which nothing registers or reads a name; `reg` is a pointer-sized word.
+        unsafe {
+            std::sync::atomic::AtomicPtr::from_ptr(
+                (&raw mut (*self.common.alive_ptr()).reg).cast::<*mut crate::register::RegProc>(),
+            )
+        }
+    }
+
+    /// `ERTS_P_LINKS(prt)`.
+    pub(crate) fn links(&self) -> PortField<'_, crate::proc_create::LinkTree> {
+        // SAFETY: the field lives in `u.alive`, which the port owns until its release
+        // operation is written.
+        unsafe { PortField::new((&raw mut (*self.common.alive_ptr()).links).cast()) }
+    }
+
+    /// `ERTS_P_LT_MONITORS(prt)`.
+    pub(crate) fn lt_monitors(&self) -> PortField<'_, crate::proc_create::TargetMonitorList> {
+        // SAFETY: as in `links`.
+        unsafe { PortField::new((&raw mut (*self.common.alive_ptr()).lt_monitors).cast()) }
+    }
+
+    /// `ERTS_P_MONITORS(prt)`.
+    pub(crate) fn monitors(&self) -> PortField<'_, crate::proc_create::MonitorTree> {
+        // SAFETY: as in `links`.
+        unsafe { PortField::new((&raw mut (*self.common.alive_ptr()).monitors).cast()) }
+    }
+
+    /// `prt->common.tracee.first_ref`: the tracer references of the port.
+    pub(crate) fn tracee(&self) -> PortField<'_, crate::trace::TracerRefs> {
+        // SAFETY: `TracerRefs` is a nullable list head with the layout of the word
+        // (asserted next to `Port`), as the process side reads it.
+        unsafe { PortField::new(self.common.tracee.first_ref.get().cast()) }
+    }
+
+    /// `prt->common.tracee.all_trace_flags`: the sum of the references' flags, read without a
+    /// lock.
+    pub(crate) fn trace_flags(&self) -> &std::sync::atomic::AtomicU32 {
+        &self.common.tracee.all_trace_flags
+    }
+
+    /// `&prt->common.u.release`, used after the port has been removed from the table.
+    pub(crate) fn release_op(&self) -> *mut crate::ErtsThrPrgrLaterOp {
+        self.common.release_ptr().cast()
+    }
+
     /// `prt->common.u.alive.reg->name`, read with the port lock held.
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.u.alive.reg), OTP-29.1.1.
     pub(crate) fn registered_atom(&self) -> Option<arinsal_term::Atom> {
@@ -15,11 +64,74 @@ impl Port {
         // SAFETY: the port lock excludes both a change to the entry and its freeing.
         unsafe {
             crate::register::raw::registered_atom(
-                self.reg.load(std::sync::atomic::Ordering::Relaxed),
+                self.reg().load(std::sync::atomic::Ordering::Relaxed),
             )
         }
     }
+
+    /// `prt->common.u.alive.reg->name` as the raw word: `handle_reap_ports` reads it before it
+    /// rechecks the port state, when the port may already be released.
+    // Port of erts/emulator/beam/erl_process.c (handle_reap_ports), OTP-29.1.1.
+    pub(crate) fn registered_name_word(&self) -> Option<arinsal_term::Term> {
+        debug_assert!(self.lock().is_locked());
+        // SAFETY: the port lock is held; see `register::raw::registered_name_word`.
+        unsafe {
+            crate::register::raw::registered_name_word(
+                self.reg().load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }
+    }
+
+    /// The port's tracer references are freed with the port (`erts_port_free`).
+    pub(crate) fn free_tracee(&mut self) {
+        // SAFETY: the last reference is gone, so nothing reads the list.
+        unsafe {
+            self.common
+                .tracee
+                .first_ref
+                .get()
+                .cast::<crate::trace::TracerRefs>()
+                .drop_in_place()
+        };
+    }
 }
+
+/// A `struct _erl_drv_port` field that lives in the port's `ErtsPTabElementCommon` and is
+/// protected by `prt->lock` (`ERTS_P_LINKS`, `ERTS_P_LT_MONITORS`, `ERTS_P_MONITORS`,
+/// `common.tracee.first_ref`).
+// Port of erts/emulator/beam/erl_port.h (struct _erl_drv_port, "Protected by port lock"),
+// OTP-29.1.1.
+pub(crate) struct PortField<'a, T> {
+    ptr: *mut T,
+    _port: std::marker::PhantomData<&'a Port>,
+}
+
+impl<T> PortField<'_, T> {
+    /// # Safety
+    /// `ptr` is the live field of the port that lends this view.
+    unsafe fn new(ptr: *mut T) -> Self {
+        Self {
+            ptr,
+            _port: std::marker::PhantomData,
+        }
+    }
+
+    /// Run `f` on the field of `port`, whose lock this thread holds
+    /// (`ERTS_LC_ASSERT(erts_lc_is_port_locked(prt))`).
+    pub(crate) fn with<R>(&self, port: &Port, f: impl FnOnce(&mut T) -> R) -> R {
+        self.with_lc(port.lock().is_locked(), f)
+    }
+
+    /// Run `f` on the field when the lock checker's `locked` holds for its protecting lock
+    /// (`prt->lock`, or the port data lock).
+    pub(crate) fn with_lc<R>(&self, locked: bool, f: impl FnOnce(&mut T) -> R) -> R {
+        debug_assert!(locked, "port field accessed without its lock");
+        // SAFETY: the port lock serializes all accesses of this field, and `f` is the only
+        // one running.
+        f(unsafe { &mut *self.ptr })
+    }
+}
+
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
@@ -34,7 +146,9 @@ use std::sync::OnceLock;
 pub(crate) struct XPorts(UnsafeCell<Option<NonNull<XPort>>>);
 
 struct XPort {
-    port: PortRef,
+    /// `ErtsXPortsList.port`: a plain `Port *`; the child's lock, held by the creator's
+    /// thread, keeps it from being terminated until `erts_port_handle_xports` releases it.
+    port: NonNull<Port>,
     next: Option<NonNull<XPort>>,
 }
 
@@ -161,21 +275,24 @@ impl PortMtx {
 // Port of erts/emulator/beam/io.c (create_port, erts_open_driver) and erl_port.h
 // (erts_port_release), OTP-29.1.1.
 #[must_use]
-pub(crate) struct LockedPort(PortRef);
+pub(crate) struct LockedPort(NonNull<Port>);
 
 impl LockedPort {
-    /// `erts_port_lock` on a port that is not yet published, as `create_port` does.
-    pub(crate) fn new(port: PortRef) -> Self {
+    /// `erts_port_lock` on a port that is not yet published, as `create_port` does. Like `Port *`
+    /// in erts, it holds no reference: the table's reference keeps the port until a later op
+    /// after thread progress, which the opener's thread does not pass meanwhile.
+    pub(crate) fn new(port: &NewPort) -> Self {
         std::mem::forget(port.lock().lock());
-        Self(port)
+        Self(port.0)
     }
 }
 
 impl std::ops::Deref for LockedPort {
-    type Target = PortRef;
+    type Target = Port;
 
-    fn deref(&self) -> &PortRef {
-        &self.0
+    fn deref(&self) -> &Port {
+        // SAFETY: see `new`: the table's reference outlives the opener's lock.
+        unsafe { self.0.as_ref() }
     }
 }
 
@@ -184,7 +301,7 @@ impl Drop for LockedPort {
     fn drop(&mut self) {
         // SAFETY: `new` locked this mutex on the opener's thread and forgot the guard; the BIF
         // runs to its end on that thread.
-        unsafe { self.0.lock().unlock() };
+        unsafe { self.lock().unlock() };
     }
 }
 
@@ -341,23 +458,33 @@ pub(crate) fn port_id(port: &Port) -> arinsal_term::Term {
 
 impl Port {
     /// Publish a port from the creator's driver callback, retaining the child's individual
-    /// lock until `erts_port_handle_xports`.
+    /// lock until `erts_port_handle_xports`. `new_element` is `erts_ptab_new_element`: when it
+    /// fails the port is freed (`create_port`: `erts_free(ERTS_ALC_T_PORT, prt)`); `publish`
+    /// runs with the new identifier.
     ///
     /// # Safety
-    /// The caller holds the creator's lock, and the child has the same driver as the creator.
+    /// The caller holds the creator's lock, the child has the same driver as the creator and
+    /// is not used after a `None` from `new_element`.
     // Port of erts/emulator/beam/io.c:781 (driver_create_port), OTP-29.1.1.
-    pub unsafe fn publish_created_port(
+    pub(crate) unsafe fn publish_created_port(
         &self,
-        port: &PortRef,
-        publish: impl FnOnce() -> Option<PortRef>,
+        port: &NewPort,
+        new_element: impl FnOnce() -> Option<arinsal_term::Term>,
+        publish: impl FnOnce(arinsal_term::Term) -> Option<PortRef>,
     ) -> Option<PortRef> {
         let guard = port.lock.as_ref().map(|lock| lock.as_ref().lock());
-        let published = publish()?;
+        let Some(id) = new_element() else {
+            drop(guard);
+            // The caller does not use the port after a failed `new_element`.
+            NewPort(port.0).free_unpublished();
+            return None;
+        };
+        let published = publish(id)?;
         if let Some(guard) = guard {
             // SAFETY: this callback holds the creator's mutex exclusively.
             let list = unsafe { &mut *self.xports.0.get() };
             *list = Some(xports_list_alloc(XPort {
-                port: port.clone(),
+                port: NonNull::from(&**port),
                 next: list.take(),
             }));
             std::mem::forget(guard);
@@ -381,9 +508,12 @@ impl Port {
             let Some((block, port)) = child else {
                 return reds;
             };
+            // SAFETY: the child's lock, taken by `publish_created_port` on this thread, is
+            // still held, so nothing has terminated or released the port.
+            let port = unsafe { port.as_ref() };
             reds += port.erts_port_handle_xports();
             if port.closing() && port.queue_len() == 0 {
-                crate::port::io::terminate_port(&port);
+                crate::port::io::terminate_port(port);
                 reds += crate::drv::CONTEXT_REDS / 50;
             }
             // SAFETY: this child entered xports with its own mutex locked by this thread.
@@ -397,12 +527,138 @@ impl Port {
 /// `erts_port_inc_refc(prt)`.
 // Port of erts/emulator/beam/erl_port.h (erts_port_inc_refc), OTP-29.1.1.
 pub(crate) fn inc_refc(port: &Port) -> PortRef {
-    let ptr = std::ptr::from_ref(port);
-    // SAFETY: every Port is allocated in the Arc of PortRef::new (make_driver_handle), and
-    // the caller borrows the live port, so the count is above zero during the increment.
-    unsafe {
-        std::sync::Arc::increment_strong_count(ptr);
-        PortRef::from_raw(ptr)
+    // erl_ptab.h (erts_ptab_atmc_inc_refc): the caller borrows a live port, so the count is
+    // above zero during the increment.
+    let before = port
+        .common
+        .refc
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    debug_assert!(before > 0);
+    PortRef(NonNull::from(port))
+}
+
+/// A counted reference to a port: one count of `prt->common.refc`
+/// (`erts_port_inc_refc` / `erts_port_dec_refc`). The last drop frees the port
+/// (`erts_port_free`).
+// Port of erts/emulator/beam/erl_port.h (erts_port_inc_refc, erts_port_dec_refc) and
+// erl_ptab.h (erts_ptab_atmc_inc_refc, erts_ptab_atmc_dec_test_refc), OTP-29.1.1.
+pub struct PortRef(NonNull<Port>);
+
+// SAFETY: a Port is shared between threads (its fields are atomics or locked) and lives until
+// the last PortRef drops.
+unsafe impl Send for PortRef {}
+// SAFETY: as Send; a PortRef only hands out `&Port`.
+unsafe impl Sync for PortRef {}
+
+/// `Port *prt` of `create_port`: allocated (`erts_alloc(ERTS_ALC_T_PORT)`), and holding no
+/// reference. `erts_ptab_new_element` sets the table's `refc` 1 when the port is published; the
+/// creator keeps using the pointer under the port lock, as erts does.
+// Port of erts/emulator/beam/io.c:352 (create_port), OTP-29.1.1.
+pub(crate) struct NewPort(NonNull<Port>);
+
+impl NewPort {
+    /// `erts_alloc_fnf(ERTS_ALC_T_PORT, size)` and the initialization of the block; `None`
+    /// when the allocation fails (`create_port` returns NULL with `*enop = ENOMEM`).
+    pub(crate) fn new(port: Port) -> Option<Self> {
+        const { assert!(std::mem::align_of::<Port>() <= std::mem::align_of::<u64>()) };
+        let block = erts_alloc_fnf(ErtsAlcType::PORT, std::mem::size_of::<Port>()).ok()?;
+        let block = block.cast::<Port>();
+        // SAFETY: the block is a fresh allocation of the size of a `Port`, aligned to a
+        // machine word, which `Port` does not exceed (asserted above).
+        unsafe { block.as_ptr().write(port) };
+        Some(Self(block))
+    }
+
+    /// The address `erts_ptab_new_element` stores in the table slot: the slot owns the
+    /// reference that `refc` 1 counts.
+    pub(crate) fn as_slot_word(&self) -> *mut () {
+        self.0.as_ptr().cast()
+    }
+
+    /// `erts_free(ERTS_ALC_T_PORT, prt)` after `erts_ptab_new_element` failed: the port never
+    /// had a reference. No lock guard of the port may be alive.
+    pub(crate) fn free_unpublished(self) {
+        // SAFETY: the port was allocated by `new` and never published, so `self` is the
+        // creator's only handle of it.
+        unsafe { erts_port_free(self.0) };
+    }
+}
+
+impl std::ops::Deref for NewPort {
+    type Target = Port;
+    fn deref(&self) -> &Port {
+        // SAFETY: allocated by `new`; freed only by `free_unpublished` or after the table's
+        // reference was released.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+/// The memory release of `erts_port_free`: `erts_free(ERTS_ALC_T_PORT, prt)`, after the fields
+/// are dropped.
+///
+/// # Safety
+/// `port` came from [`NewPort::new`] and nothing refers to it any more.
+// Port of erts/emulator/beam/io.c (erts_port_free), OTP-29.1.1.
+unsafe fn erts_port_free(port: NonNull<Port>) {
+    // SAFETY: forwarded from the caller: the last holder drops the fields once.
+    unsafe { port.as_ptr().drop_in_place() };
+    erts_free(ErtsAlcType::PORT, port.cast());
+}
+
+impl PortRef {
+    /// Hand the count to a raw holder (`erts_port_inc_refc` already done by the caller).
+    pub(crate) fn into_raw(self) -> *const Port {
+        let ptr = self.0.as_ptr().cast_const();
+        std::mem::forget(self);
+        ptr
+    }
+
+    /// Take back a count handed out by [`PortRef::into_raw`].
+    ///
+    /// # Safety
+    /// `port` must come from `into_raw`, and its count is taken back once.
+    pub(crate) unsafe fn from_raw(port: *const Port) -> Self {
+        // SAFETY: the caller transfers one count from into_raw, so the port is live.
+        Self(unsafe { NonNull::new_unchecked(port.cast_mut()) })
+    }
+
+    /// Whether both references name the same port.
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        a.0 == b.0
+    }
+}
+
+impl Clone for PortRef {
+    fn clone(&self) -> Self {
+        inc_refc(self)
+    }
+}
+
+impl Drop for PortRef {
+    fn drop(&mut self) {
+        // erl_ptab.h (erts_ptab_atmc_dec_test_refc): release ordering, then free on zero.
+        let port = self.0;
+        // SAFETY: this reference keeps the port live until the decrement below.
+        let referred = unsafe { port.as_ref() }
+            .common
+            .refc
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        debug_assert!(referred > 0);
+        if referred == 1 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            // erl_port.h (erts_port_dec_refc) calls erts_port_free (io.c): no reference is
+            // left, so no thread can reach the port.
+            // SAFETY: the port was allocated by `NewPort::new` and this was its last count.
+            unsafe { erts_port_free(port) };
+        }
+    }
+}
+
+impl std::ops::Deref for PortRef {
+    type Target = Port;
+    fn deref(&self) -> &Port {
+        // SAFETY: this reference holds a count, so the port is live.
+        unsafe { self.0.as_ref() }
     }
 }
 

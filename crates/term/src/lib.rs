@@ -105,8 +105,8 @@ pub use hash::{
 };
 pub use heap::{
     BinaryRef, CP_WORDS, ConsHeapChain, ConsListBuilder, DummyHeapFactory,
-    ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap, ErtsFrameLayout, ErtsPTabAlive, ErtsSignalPrivQueues,
-    FrameLayout, HAllocReservation, HeapAlloc, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder,
+    ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap, ErtsFrameLayout, ErtsSignalPrivQueues, FrameLayout,
+    HAllocReservation, HeapAlloc, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder,
     HeapFactoryMark, HeapFragsFactory, HeapReservation, HeapReservationState, IovecSegment,
     LiteralArea, LiteralFragments, MfaLocation, NO_FRAME_POINTER_SHIFT, NativeAbi, NifCallSaved,
     OffHeapThing, ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap,

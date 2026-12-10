@@ -12,7 +12,7 @@ use crate::{
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use std::cell::UnsafeCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::AtomicU32;
 
 const LITERAL_HEAP_BIT: usize = MAPPED_WORDS;
 const MAPPED_WORDS: usize = 1 << (usize::BITS - 1);
@@ -1713,33 +1713,6 @@ pub union ProcessU {
     pub terminate: *mut (),
 }
 
-/// `ErtsPTabElementCommon.u.alive`, used up to process-table deletion.
-// Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon), OTP-29.1.1.
-#[repr(C)]
-pub struct ErtsPTabAlive {
-    /// Creation interval. The same word becomes `u.release.later` at exit.
-    pub started_interval: AtomicU64,
-    /// `RegProc *reg`, written with MAIN and the registry lock held.
-    pub reg: *mut (),
-    /// `ERTS_P_LINKS(p)`, under MAIN; the exit path detaches it before the release operation
-    /// reuses the storage.
-    pub links: crate::monitor_link::LinkTree,
-    /// `ERTS_P_LT_MONITORS(p)`, under MAIN; detached like `links`.
-    pub lt_monitors: crate::monitor_link::TargetMonitorList,
-    /// `ERTS_P_MONITORS(p)`, under MAIN; detached like `links`.
-    pub monitors: crate::monitor_link::MonitorTree,
-}
-
-/// `ErtsPTabElementCommon.u`: the live fields and the thread-progress release node.
-// Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon), OTP-29.1.1.
-#[repr(C)]
-pub union ErtsPTabData {
-    /// Field storage while the process is in the table.
-    pub alive: std::mem::ManuallyDrop<ErtsPTabAlive>,
-    /// The release operation, initialized by `enqueue_later_op` at exit.
-    pub release: [std::mem::MaybeUninit<usize>; 4],
-}
-
 /// The erts `struct process` prefix native code addresses through `c_p`.
 ///
 /// Layout is erts 29.1.1 `struct process` (`erl_process.h`) with lock-count off and debug off,
@@ -1751,27 +1724,8 @@ pub union ErtsPTabData {
 // Port of erts/emulator/beam/erl_process.h (`struct process`), OTP-29.1.1.
 #[repr(C)]
 pub struct NativeAbi {
-    /// `p->common.id`: the tagged pid, offset 0 of erts `ErtsPTabElementCommon`. The one
-    /// copy of the identifier: the process table writes it before the process is published
-    /// (`erts_ptab_new_element`) and reads it here for every lookup.
-    pub self_pid: u64,
-    /// `p->common.refc.atmc`: references to the process struct, changed by any thread. Set to
-    /// 1 when the process is entered into the process table.
-    // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.refc), OTP-29.1.1.
-    pub refc: std::sync::atomic::AtomicUsize,
-    /// `p->common.timer`: the receive timer, NONE or TIMEDOUT.
-    // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.timer), OTP-29.1.1.
-    pub timer: AtomicU64,
-    /// `p->common.u`: live process-table data overlaid with the release operation.
-    pub ptab_data: UnsafeCell<ErtsPTabData>,
-    /// `p->common.tracee.all_trace_flags`: the summary of the trace flags over every session,
-    /// written under the TRACE lock and read by any thread without a lock.
-    // Port of erts/emulator/beam/erl_ptab.h (ErtsTracee.all_trace_flags), OTP-29.1.1.
-    pub all_trace_flags: AtomicU32,
-    /// Alignment of `p->common.tracee.first_ref`.
-    pub _pad_68_72: [u8; 4],
-    /// `p->common.tracee.first_ref`: the head of the tracer references.
-    pub first_ref: UnsafeCell<*mut ()>,
+    /// `p->common`: `id`, `refc`, `timer`, `u` and `tracee` at their erts offsets.
+    pub common: crate::ptab::ErtsPTabElementCommon,
     /// Current young heap allocation pointer.
     pub htop: *mut u64,
     /// Erlang stack pointer, growing toward lower addresses.
@@ -1992,21 +1946,7 @@ impl NativeAbi {
 impl Default for NativeAbi {
     fn default() -> Self {
         Self {
-            self_pid: 0,
-            refc: std::sync::atomic::AtomicUsize::new(0),
-            timer: AtomicU64::new(0),
-            ptab_data: UnsafeCell::new(ErtsPTabData {
-                alive: std::mem::ManuallyDrop::new(ErtsPTabAlive {
-                    started_interval: AtomicU64::new(0),
-                    reg: std::ptr::null_mut(),
-                    links: Default::default(),
-                    lt_monitors: Default::default(),
-                    monitors: Default::default(),
-                }),
-            }),
-            all_trace_flags: AtomicU32::new(0),
-            _pad_68_72: [0; 4],
-            first_ref: UnsafeCell::new(std::ptr::null_mut()),
+            common: crate::ptab::ErtsPTabElementCommon::new(),
             htop: std::ptr::null_mut(),
             stop: std::ptr::null_mut(),
             #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -2108,33 +2048,8 @@ const _: () =
     assert!(std::mem::offset_of!(NativeAbi, min_heap_size) == 224 - NO_FRAME_POINTER_SHIFT);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, gen_gcs) == 484 - NO_FRAME_POINTER_SHIFT);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, max_gen_gcs) == 486 - NO_FRAME_POINTER_SHIFT);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, self_pid) == 0);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, refc) == 8);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, timer) == 16);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, ptab_data) == 24);
-// The process prefix is an `ErtsPTabElementCommon` as the table code reads any element.
-const _: () = assert!(
-    std::mem::offset_of!(crate::ptab::ErtsPTabElementCommon, id)
-        == std::mem::offset_of!(NativeAbi, self_pid)
-);
-const _: () = assert!(
-    std::mem::offset_of!(crate::ptab::ErtsPTabElementCommon, refc)
-        == std::mem::offset_of!(NativeAbi, refc)
-);
-const _: () = assert!(
-    std::mem::offset_of!(crate::ptab::ErtsPTabElementCommon, timer)
-        == std::mem::offset_of!(NativeAbi, timer)
-);
-const _: () = assert!(
-    std::mem::offset_of!(crate::ptab::ErtsPTabElementCommon, started_interval)
-        == std::mem::offset_of!(NativeAbi, ptab_data)
-);
-const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, reg) == 8);
-const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, links) == 16);
-const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, lt_monitors) == 24);
-const _: () = assert!(std::mem::offset_of!(ErtsPTabAlive, monitors) == 32);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, all_trace_flags) == 64);
-const _: () = assert!(std::mem::offset_of!(NativeAbi, first_ref) == 72);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, common) == 0);
+const _: () = assert!(std::mem::size_of::<crate::ptab::ErtsPTabElementCommon>() == 80);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 80);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, stop) == 88);
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -2421,7 +2336,7 @@ impl ProcessHeap {
         std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, bin_vheap_sz);
     /// Byte offset of `c_p->common.id` in the heap, which starts `c_p`.
     pub const COMMON_ID_OFFSET: usize =
-        std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, self_pid);
+        std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, common.id);
     /// Byte offset of `c_p->state` in the heap, which starts `c_p`.
     pub const STATE_OFFSET: usize =
         std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, state);
@@ -2549,7 +2464,7 @@ impl ProcessHeap {
         let start = PHONY_HEAP.as_ptr().cast_mut();
         let end = start.wrapping_add(s_redzone());
         let mut process = Self::empty_fields();
-        process.abi.self_pid = crate::ptab::INVALID_PID.tagged_word();
+        *process.abi.common.id.get_mut() = crate::ptab::INVALID_PID.tagged_word();
         process.abi.heap = start;
         process.abi.htop = start;
         process.abi.hend = end;
@@ -2612,7 +2527,11 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_cache_dirty_shadow_proc), OTP-29.1.1.
     pub fn dirty_shadow_view(&self) -> Self {
         let mut shadow = Self::empty_dirty_shadow();
-        shadow.abi.self_pid = self.abi.self_pid;
+        *shadow.abi.common.id.get_mut() = self
+            .abi
+            .common
+            .id
+            .load(std::sync::atomic::Ordering::Relaxed);
         shadow.cache_dirty_shadow(self);
         shadow
     }
@@ -3648,6 +3567,11 @@ impl VecHeap {
         self.chunk_words & !LITERAL_HEAP_BIT
     }
     /// Number of allocated words.
+    /// `off_heap.first` of the heap: the chain of its off-heap things.
+    pub fn off_heap_first(&self) -> usize {
+        self.off_heap.first
+    }
+
     pub fn used_words(&self) -> usize {
         self.total_used
     }

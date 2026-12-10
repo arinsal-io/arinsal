@@ -3,14 +3,14 @@
 //! (emit_raise_shared), instr_bif.cpp, instr_arith.cpp and instr_guard_bifs.cpp, OTP-29.1.1.
 
 use arinsal_a64::{
-    buf::{BufferError, CodeBuffer},
+    buf::CodeBuffer,
     enc::{Cond, Gpr},
     exec::ExecError,
 };
 
 use crate::{
     Update,
-    beam_asm_global::{ARITH_LABELS, BeamGlobalAssembler, GlobalLabels, fail, runtime_call},
+    beam_asm_global::{ARITH_LABELS, BeamGlobalAssembler, GlobalLabels, runtime_call},
     emit_enter_runtime, emit_leave_runtime,
     guard::{EXC_BADKEY, EXC_BADMAP, LENGTH_MFA_INDEX, MAP_GET_MFA_INDEX, MAP_SIZE_MFA_INDEX},
     rt::{self, addr},
@@ -56,32 +56,29 @@ impl BeamGlobalAssembler {
         let arith_labels = ARITH_LABELS.map(|label| self.label(label));
         let code = &mut self.code;
 
-        code.bind(raise).map_err(fail)?;
+        code.bind(raise);
         code.emit(|e| {
             e.mov_reg(TRACE, ARG2)?;
             e.mov_reg(VALUE, ARG1)?;
             e.str_uoff(VALUE, C_P, PROCESS_FVALUE)?;
             e.str_uoff(TRACE, C_P, PROCESS_FTRACE)
-        })
-        .map_err(fail)?;
-        emit_enter_runtime(code, 0, Update::NONE).map_err(fail)?;
+        });
+        emit_enter_runtime(code, 0, Update::NONE);
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
             runtime_call(e, addr(rt::erts_sanitize_freason as *const ()))
-        })
-        .map_err(fail)?;
-        emit_leave_runtime(code, 0, Update::NONE).map_err(fail)?;
+        });
+        emit_leave_runtime(code, 0, Update::NONE);
         code.emit(|e| {
             e.mov_reg(Gpr::x(3), Gpr::xzr())?;
             e.mov_reg(ARG2, Gpr::x(30))
-        })
-        .map_err(fail)?;
-        code.b(raise_exception_shared).map_err(fail)?;
+        });
+        code.b(raise_exception_shared);
 
         // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:484-497
         // (emit_i_func_info_shared), OTP-29.1.1: the link register points four bytes into
         // ErtsCodeInfo, so derive and publish its MFA before raising function_clause.
-        code.bind(func_info_shared).map_err(fail)?;
+        code.bind(func_info_shared);
         code.emit(|e| {
             e.add_imm(
                 ARG1,
@@ -94,50 +91,46 @@ impl BeamGlobalAssembler {
             e.str_uoff(ARG1, C_P, PROCESS_CURRENT)?;
             e.mov_reg(ARG2, Gpr::xzr())?;
             e.mov_reg(Gpr::x(3), Gpr::xzr())
-        })
-        .map_err(fail)?;
-        code.b(raise_exception_shared).map_err(fail)?;
+        });
+        code.b(raise_exception_shared);
 
         // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:295-298
         // (emit_raise_exception), OTP-29.1.1. Map-error fragments pass their MFA in ARG4.
-        code.bind(raise_exception).map_err(fail)?;
-        code.emit(|e| e.mov_reg(ARG2, Gpr::x(30))).map_err(fail)?;
-        code.b(raise_exception_shared).map_err(fail)?;
+        code.bind(raise_exception);
+        code.emit(|e| e.mov_reg(ARG2, Gpr::x(30)));
+        code.b(raise_exception_shared);
 
         // Port of beam_asm_global.cpp:288-292 (emit_raise_exception_null_exp), OTP-29.1.1.
-        code.bind(raise_exception_null_exp).map_err(fail)?;
+        code.bind(raise_exception_null_exp);
         code.emit(|e| {
             e.mov_reg(Gpr::x(3), Gpr::xzr())?;
             e.mov_reg(ARG2, Gpr::x(30))
-        })
-        .map_err(fail)?;
-        code.b(raise_exception_shared).map_err(fail)?;
+        });
+        code.b(raise_exception_shared);
 
-        code.bind(raise_exception_shared).map_err(fail)?;
+        code.bind(raise_exception_shared);
         // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:295-330
         // (emit_raise_exception_shared), OTP-29.1.1.
         // The fake CP makes a catch in the raising frame visible to handle_error.
-        code.emit(|e| e.str_pre(ARG2, E, -8)).map_err(fail)?;
+        code.emit(|e| e.str_pre(ARG2, E, -8));
         let update = Update::HEAP_ALLOC.union(Update::X_REGS);
-        emit_enter_runtime(code, 6, update).map_err(fail)?;
+        emit_enter_runtime(code, 6, update);
         let crash = code.new_label();
-        code.emit(|e| e.tst_imm(ARG2, 3)).map_err(fail)?;
-        code.b_cond(Cond::Ne, crash).map_err(fail)?;
+        code.emit(|e| e.tst_imm(ARG2, 3));
+        code.b_cond(Cond::Ne, crash);
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
             crate::arm::beam_asm::load_x_reg_array(e, ARG3)?;
             runtime_call(e, addr(rt::handle_error as *const ()))
-        })
-        .map_err(fail)?;
-        emit_leave_runtime(code, 6, update).map_err(fail)?;
-        code.cbz(ARG1, do_schedule).map_err(fail)?;
-        code.emit(|e| e.br(ARG1)).map_err(fail)?;
-        code.bind(crash).map_err(fail)?;
+        });
+        emit_leave_runtime(code, 6, update);
+        code.cbz(ARG1, do_schedule);
+        code.emit(|e| e.br(ARG1));
+        code.bind(crash);
         code.emit(|e| {
             e.udf(0xbad);
             Ok(())
-        })
-        .map_err(fail)?;
+        });
 
         let bif_error = code.new_label();
         let map_get_mfa = crate::bif::guard_bif_mfa(usize::from(MAP_GET_MFA_INDEX))
@@ -147,53 +140,50 @@ impl BeamGlobalAssembler {
 
         // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_handle_map_get_badmap):
         // map in ARG1, key in ARG2; fvalue is the map.
-        code.bind(map_get_badmap).map_err(fail)?;
+        code.bind(map_get_badmap);
         code.emit(|e| {
             e.mov_const(TMP1, EXC_BADMAP)?;
             e.stp(TMP1, ARG1, C_P, PROCESS_FREASON as i16)?;
             e.mov_reg(XREG0, ARG2)?;
             e.mov_reg(XREG1, ARG1)?;
             e.mov_const(TMP2, map_get_mfa as u64)
-        })
-        .map_err(fail)?;
-        code.b(bif_error).map_err(fail)?;
+        });
+        code.b(bif_error);
 
         // Port of instr_guard_bifs.cpp (emit_handle_map_get_badkey): fvalue is the key.
-        code.bind(map_get_badkey).map_err(fail)?;
+        code.bind(map_get_badkey);
         code.emit(|e| {
             e.mov_const(TMP1, EXC_BADKEY)?;
             e.stp(TMP1, ARG2, C_P, PROCESS_FREASON as i16)?;
             e.mov_reg(XREG0, ARG2)?;
             e.mov_reg(XREG1, ARG1)?;
             e.mov_const(TMP2, map_get_mfa as u64)
-        })
-        .map_err(fail)?;
-        code.b(bif_error).map_err(fail)?;
+        });
+        code.b(bif_error);
 
         // Port of instr_guard_bifs.cpp (emit_handle_map_size_error): the argument is in XREG0.
-        code.bind(map_size_error).map_err(fail)?;
+        code.bind(map_size_error);
         code.emit(|e| {
             e.mov_const(TMP1, EXC_BADMAP)?;
             e.stp(TMP1, XREG0, C_P, PROCESS_FREASON as i16)?;
             e.mov_const(TMP2, map_size_mfa as u64)
-        })
-        .map_err(fail)?;
+        });
 
         // Port of instr_guard_bifs.cpp:832-858: the failure words are already in Process, while
         // ARG4 carries the BIF MFA through `emit_raise_exception`.
-        code.bind(bif_error).map_err(fail)?;
-        code.emit(|e| e.mov_reg(Gpr::x(3), TMP2)).map_err(fail)?;
-        code.b(raise_exception).map_err(fail)?;
+        code.bind(bif_error);
+        code.emit(|e| e.mov_reg(Gpr::x(3), TMP2));
+        code.b(raise_exception);
 
-        code.bind(i_length_body).map_err(fail)?;
-        emit_i_length_body_shared(code, context_switch, raise_exception).map_err(fail)?;
-        code.bind(i_length_guard).map_err(fail)?;
-        emit_i_length_guard_shared(code, context_switch).map_err(fail)?;
-        code.bind(i_bif_guard).map_err(fail)?;
-        emit_i_bif_guard_shared(code).map_err(fail)?;
-        code.bind(i_bif_body).map_err(fail)?;
-        emit_i_bif_body_shared(code, raise_exception).map_err(fail)?;
-        emit_arith_fragments(code, raise_exception, &arith_labels).map_err(fail)?;
+        code.bind(i_length_body);
+        emit_i_length_body_shared(code, context_switch, raise_exception);
+        code.bind(i_length_guard);
+        emit_i_length_guard_shared(code, context_switch);
+        code.bind(i_bif_guard);
+        emit_i_bif_guard_shared(code);
+        code.bind(i_bif_body);
+        emit_i_bif_body_shared(code, raise_exception);
+        emit_arith_fragments(code, raise_exception, &arith_labels);
         Ok(())
     }
 
@@ -214,33 +204,29 @@ impl BeamGlobalAssembler {
         code.emit(|e| {
             e.mov_reg(XREG0, XREG1)?;
             e.cmp_imm(xreg3, Term::atom(atoms::THROW).word() as u16, false)
-        })
-        .map_err(fail)?;
-        code.b_cond(Cond::Ne, not_throw).map_err(fail)?;
-        code.emit(|e| e.ret(lr)).map_err(fail)?;
+        });
+        code.b_cond(Cond::Ne, not_throw);
+        code.emit(|e| e.ret(lr));
 
-        code.bind(not_throw).map_err(fail)?;
-        enter_runtime_frame(code).map_err(fail)?;
+        code.bind(not_throw);
+        enter_runtime_frame(code);
         code.emit(|e| {
             e.mov_reg(ARG1, XREG0)?;
             e.cmp_imm(xreg3, Term::atom(atoms::ERROR).word() as u16, false)
-        })
-        .map_err(fail)?;
-        code.b_cond(Cond::Ne, not_error).map_err(fail)?;
+        });
+        code.b_cond(Cond::Ne, not_error);
         code.emit(|e| {
             e.mov_reg(ARG2, XREG0)?;
             e.mov_reg(ARG3, TRACE)
-        })
-        .map_err(fail)?;
-        emit_enter_runtime(code, 2, Update::HEAP_ALLOC).map_err(fail)?;
+        });
+        emit_enter_runtime(code, 2, Update::HEAP_ALLOC);
         code.emit(|e| {
             e.mov_reg(ARG1, C_P)?;
             runtime_call(e, addr(rt::add_stacktrace as *const ()))
-        })
-        .map_err(fail)?;
-        emit_leave_runtime(code, 2, Update::HEAP_ALLOC).map_err(fail)?;
+        });
+        emit_leave_runtime(code, 2, Update::HEAP_ALLOC);
 
-        code.bind(not_error).map_err(fail)?;
+        code.bind(not_error);
         code.emit(|e| {
             e.add_imm(
                 ARG3,
@@ -249,28 +235,26 @@ impl BeamGlobalAssembler {
                 false,
             )?;
             e.cmp_reg(ARG3, E, arinsal_a64::enc::Shift::Lsl, 0)
-        })
-        .map_err(fail)?;
-        code.b_cond(Cond::Ls, after_gc).map_err(fail)?;
+        });
+        code.b_cond(Cond::Ls, after_gc);
         code.emit(|e| {
             e.mov_reg(XREG0, ARG1)?;
             e.mov_const(arg4, 1)
-        })
-        .map_err(fail)?;
-        code.bl(garbage_collect).map_err(fail)?;
-        code.emit(|e| e.mov_reg(ARG1, XREG0)).map_err(fail)?;
+        });
+        code.bl(garbage_collect);
+        code.emit(|e| e.mov_reg(ARG1, XREG0));
 
-        code.bind(after_gc).map_err(fail)?;
+        code.bind(after_gc);
         code.emit(|e| {
             e.add_imm(XREG0, HTOP, 2, false)?;
             e.mov_const(TMP1, 2 << 6)?;
             e.mov_const(TMP2, Term::atom(atoms::EXIT_2).word())?;
             e.stp_post(TMP1, TMP2, HTOP, 16)?;
             e.str_post(ARG1, HTOP, 8)
-        })
-        .map_err(fail)?;
-        leave_runtime_frame(code).map_err(fail)?;
-        code.emit(|e| e.ret(lr)).map_err(fail)
+        });
+        leave_runtime_frame(code);
+        code.emit(|e| e.ret(lr));
+        Ok(())
     }
 }
 
@@ -282,30 +266,27 @@ const I_BIF_UPDATE: Update = Update::REDUCTIONS;
 /// ARG2 = argument vector, ARG4 (!) = BIF function pointer; the result is returned in ARG1
 /// (THE_NON_VALUE if the BIF call failed).
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:44-63 (emit_i_bif_guard_shared), OTP-29.1.1.
-fn emit_i_bif_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
-    enter_runtime_frame(code)?;
-    emit_enter_runtime(code, 6, I_BIF_UPDATE)?;
+fn emit_i_bif_guard_shared(code: &mut CodeBuffer) {
+    enter_runtime_frame(code);
+    emit_enter_runtime(code, 6, I_BIF_UPDATE);
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
         crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
         // ARG3 is never used by guard BIFs.
         e.mov_reg(ARG3, Gpr::xzr())?;
         e.blr(ARG4)
-    })?;
-    emit_leave_runtime(code, 6, I_BIF_UPDATE)?;
-    leave_runtime_frame(code)?;
-    code.emit(|e| e.ret(Gpr::x(30)))
+    });
+    emit_leave_runtime(code, 6, I_BIF_UPDATE);
+    leave_runtime_frame(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 }
 
 /// ARG2 = argument vector, ARG4 (!) = BIF function pointer; the result is returned in ARG1.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:65-101 (emit_i_bif_body_shared), OTP-29.1.1.
-fn emit_i_bif_body_shared(
-    code: &mut CodeBuffer,
-    raise_exception: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+fn emit_i_bif_body_shared(code: &mut CodeBuffer, raise_exception: arinsal_a64::buf::Label) {
     let error = code.new_label();
-    enter_runtime_frame(code)?;
-    emit_enter_runtime(code, 6, I_BIF_UPDATE)?;
+    enter_runtime_frame(code);
+    emit_enter_runtime(code, 6, I_BIF_UPDATE);
     // Save the current BIF for the error path.
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
@@ -314,42 +295,42 @@ fn emit_i_bif_body_shared(
         // ARG3 is never used by guard BIFs.
         e.mov_reg(ARG3, Gpr::xzr())?;
         e.blr(ARG4)
-    })?;
-    code.cbz(ARG1, error)?;
-    emit_leave_runtime(code, 6, I_BIF_UPDATE)?;
-    leave_runtime_frame(code)?;
-    code.emit(|e| e.ret(Gpr::x(30)))?;
+    });
+    code.cbz(ARG1, error);
+    emit_leave_runtime(code, 6, I_BIF_UPDATE);
+    leave_runtime_frame(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 
-    code.bind(error)?;
+    code.bind(error);
     // Find the correct MFA from the BIF's function address.
     code.emit(|e| {
         e.ldr_uoff(ARG1, SCHEDULER_REGS, TMP_MEM1)?;
         runtime_call(e, addr(rt::ubif2mfa as *const ()))
-    })?;
+    });
     // The argument registers must be reloaded on error, as the machine registers may contain
     // garbage, which `raise_exception` would swap into the register array.
-    emit_leave_runtime(code, 3, I_BIF_UPDATE.union(Update::X_REGS))?;
-    leave_runtime_frame(code)?;
-    code.emit(|e| e.mov_reg(ARG4, ARG1))?;
-    code.b(raise_exception)
+    emit_leave_runtime(code, 3, I_BIF_UPDATE.union(Update::X_REGS));
+    leave_runtime_frame(code);
+    code.emit(|e| e.mov_reg(ARG4, ARG1));
+    code.b(raise_exception);
 }
 
 /// `emit_enter_runtime_frame`.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_enter_runtime_frame), OTP-29.1.1.
-pub(super) fn enter_runtime_frame(code: &mut CodeBuffer) -> Result<(), BufferError> {
+pub(super) fn enter_runtime_frame(code: &mut CodeBuffer) {
     code.emit(|e| {
         e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
         e.mov_reg(Gpr::x(29), Gpr::sp())
-    })
+    });
 }
 
 /// `emit_leave_runtime_frame`.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (emit_leave_runtime_frame), OTP-29.1.1.
-pub(super) fn leave_runtime_frame(code: &mut CodeBuffer) -> Result<(), BufferError> {
+pub(super) fn leave_runtime_frame(code: &mut CodeBuffer) {
     code.emit(|e| {
         e.mov_reg(Gpr::sp(), Gpr::x(29))?;
         e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)
-    })
+    });
 }
 
 const LENGTH_UPDATE: Update = Update::REDUCTIONS.union(Update::X_REGS);
@@ -365,44 +346,44 @@ fn emit_i_length_common(
     fail: arinsal_a64::buf::Label,
     state_size: u16,
     context_switch: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+) {
     let trap_or_error = code.new_label();
     // Save arguments for error/trapping path.
     code.emit(|e| {
         e.str_uoff(ARG2, SCHEDULER_REGS, TMP_MEM1)?;
         e.str_uoff(ARG3, SCHEDULER_REGS, TMP_MEM2)
-    })?;
-    enter_runtime_frame(code)?;
-    emit_enter_runtime(code, 6, LENGTH_UPDATE)?;
+    });
+    enter_runtime_frame(code);
+    emit_enter_runtime(code, 6, LENGTH_UPDATE);
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
         crate::arm::beam_asm::load_x_reg_array(e, TMP1)?;
         e.add_reg(ARG2, TMP1, ARG2, arinsal_a64::enc::Shift::Lsl, 3)?;
         runtime_call(e, addr(rt::erts_trapping_length_1 as *const ()))
-    })?;
-    code.cbz(ARG1, trap_or_error)?;
-    emit_leave_runtime(code, 6, LENGTH_UPDATE)?;
-    leave_runtime_frame(code)?;
-    code.emit(|e| e.ret(Gpr::x(30)))?;
+    });
+    code.cbz(ARG1, trap_or_error);
+    emit_leave_runtime(code, 6, LENGTH_UPDATE);
+    leave_runtime_frame(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 
-    code.bind(trap_or_error)?;
+    code.bind(trap_or_error);
     code.emit(|e| {
         e.ldr_uoff(ARG2, SCHEDULER_REGS, TMP_MEM1)?;
         e.ldr_uoff(ARG3, SCHEDULER_REGS, TMP_MEM2)?;
         e.ldr_uoff(TMP1, C_P, PROCESS_FREASON)?;
         e.cmp_imm(TMP1, arinsal_term::exc::TRAP as u16, false)
-    })?;
-    code.b_cond(Cond::Ne, fail)?;
-    emit_leave_runtime(code, 6, LENGTH_UPDATE)?;
-    leave_runtime_frame(code)?;
+    });
+    code.b_cond(Cond::Ne, fail);
+    emit_leave_runtime(code, 6, LENGTH_UPDATE);
+    leave_runtime_frame(code);
     // The trap state is stored in the registers above the current live ones, so the state
     // size (in words) is added to keep it alive. The entry address (ARG3) resumes here.
     code.emit(|e| {
         e.add_imm(ARG2, ARG2, state_size, false)?;
         e.str_uoff(Gpr::xzr(), C_P, PROCESS_CURRENT)?;
         e.strb_uoff(Gpr::w(1), C_P, PROCESS_ARITY)
-    })?;
-    code.b(context_switch)
+    });
+    code.b(context_switch);
 }
 
 /// ARG2 = live registers, ARG3 = entry address; the result is returned in ARG1.
@@ -412,11 +393,11 @@ fn emit_i_length_body_shared(
     code: &mut CodeBuffer,
     context_switch: arinsal_a64::buf::Label,
     raise_exception: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+) {
     let error = code.new_label();
     // `state_size = 3` to include the original argument.
-    emit_i_length_common(code, error, 3, context_switch)?;
-    code.bind(error)?;
+    emit_i_length_common(code, error, 3, context_switch);
+    code.bind(error);
     let length_mfa =
         crate::bif::guard_bif_mfa(usize::from(LENGTH_MFA_INDEX)).expect("length MFA descriptor");
     // Move the original argument to x0. It's stored in the third word of the trap state.
@@ -424,30 +405,27 @@ fn emit_i_length_body_shared(
         crate::arm::beam_asm::load_x_reg_array(e, TMP1)?;
         e.add_reg(ARG2, TMP1, ARG2, arinsal_a64::enc::Shift::Lsl, 3)?;
         e.ldr_uoff(TMP1, ARG2, 16)
-    })?;
-    emit_leave_runtime(code, 6, LENGTH_UPDATE)?;
-    leave_runtime_frame(code)?;
+    });
+    emit_leave_runtime(code, 6, LENGTH_UPDATE);
+    leave_runtime_frame(code);
     code.emit(|e| {
         e.mov_reg(XREG0, TMP1)?;
         e.mov_const(Gpr::x(3), length_mfa as u64)
-    })?;
-    code.b(raise_exception)
+    });
+    code.b(raise_exception);
 }
 
 /// ARG2 = live registers, ARG3 = entry address; the result is returned in ARG1, an error is
 /// THE_NON_VALUE.
 // Port of erts/emulator/beam/jit/arm/instr_bif.cpp:307-322 (emit_i_length_guard_shared),
 // OTP-29.1.1.
-fn emit_i_length_guard_shared(
-    code: &mut CodeBuffer,
-    context_switch: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+fn emit_i_length_guard_shared(code: &mut CodeBuffer, context_switch: arinsal_a64::buf::Label) {
     let error = code.new_label();
-    emit_i_length_common(code, error, 2, context_switch)?;
-    code.bind(error)?;
-    emit_leave_runtime(code, 6, LENGTH_UPDATE)?;
-    leave_runtime_frame(code)?;
-    code.emit(|e| e.ret(Gpr::x(30)))
+    emit_i_length_common(code, error, 2, context_switch);
+    code.bind(error);
+    emit_leave_runtime(code, 6, LENGTH_UPDATE);
+    leave_runtime_frame(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 }
 
 // erts calls the arithmetic runtime with `Update::eReductions` alone because erl_arith.c
@@ -472,51 +450,51 @@ fn emit_arith_fragments(
     code: &mut CodeBuffer,
     raise_exception: arinsal_a64::buf::Label,
     labels: &[arinsal_a64::buf::Label; 17],
-) -> Result<(), BufferError> {
+) {
     use crate::bif::{
         ERLANG_BAND_MFA, ERLANG_BNOT_MFA, ERLANG_BOR_MFA, ERLANG_BSL_MFA, ERLANG_BSR_MFA,
         ERLANG_BXOR_MFA, ERLANG_MINUS_MFA, ERLANG_NEGATE_MFA, ERLANG_PLUS_MFA,
     };
     let rt = addr;
-    code.bind(labels[0])?;
+    code.bind(labels[0]);
     emit_binary_body_shared(
         code,
         rt(crate::rt::erts_mixed_plus as *const ()),
         &ERLANG_PLUS_MFA,
         raise_exception,
-    )?;
-    code.bind(labels[1])?;
+    );
+    code.bind(labels[1]);
     emit_binary_body_shared(
         code,
         rt(crate::rt::erts_mixed_minus as *const ()),
         &ERLANG_MINUS_MFA,
         raise_exception,
-    )?;
-    code.bind(labels[2])?;
+    );
+    code.bind(labels[2]);
     emit_unary_body_shared(
         code,
         rt(crate::rt::erts_unary_minus as *const ()),
         &ERLANG_NEGATE_MFA,
         false,
         raise_exception,
-    )?;
+    );
     // Port of instr_arith.cpp:526-540 (emit_mul_body_shared, emit_mul_guard_shared).
-    code.bind(labels[3])?;
-    code.emit(|e| e.mov_const(ARG4, MAKE_SMALL_0))?;
-    code.b(labels[5])?;
-    code.bind(labels[4])?;
-    code.emit(|e| e.mov_const(ARG4, MAKE_SMALL_0))?;
-    code.b(labels[6])?;
-    code.bind(labels[5])?;
-    emit_mul_add_body_shared(code, raise_exception)?;
-    code.bind(labels[6])?;
-    emit_mul_add_guard_shared(code)?;
-    code.bind(labels[7])?;
-    emit_int128_to_big_shared(code)?;
-    code.bind(labels[8])?;
-    emit_int_div_rem_body_shared(code, raise_exception)?;
-    code.bind(labels[9])?;
-    emit_int_div_rem_guard_shared(code)?;
+    code.bind(labels[3]);
+    code.emit(|e| e.mov_const(ARG4, MAKE_SMALL_0));
+    code.b(labels[5]);
+    code.bind(labels[4]);
+    code.emit(|e| e.mov_const(ARG4, MAKE_SMALL_0));
+    code.b(labels[6]);
+    code.bind(labels[5]);
+    emit_mul_add_body_shared(code, raise_exception);
+    code.bind(labels[6]);
+    emit_mul_add_guard_shared(code);
+    code.bind(labels[7]);
+    emit_int128_to_big_shared(code);
+    code.bind(labels[8]);
+    emit_int_div_rem_body_shared(code, raise_exception);
+    code.bind(labels[9]);
+    emit_int_div_rem_guard_shared(code);
     // Port of instr_arith.cpp:1166-1170, 1262-1266, 1337-1341, 1501-1505, 1612-1616
     // (emit_i_band/bor/bxor/bsr/bsl_body_shared via emit_bitwise_fallback_body).
     for (label, (f, mfa)) in labels[10..15].iter().zip([
@@ -526,20 +504,19 @@ fn emit_arith_fragments(
         (rt(crate::rt::erts_bsl as *const ()), &ERLANG_BSL_MFA),
         (rt(crate::rt::erts_bsr as *const ()), &ERLANG_BSR_MFA),
     ]) {
-        code.bind(*label)?;
-        emit_binary_body_shared(code, f, mfa, raise_exception)?;
+        code.bind(*label);
+        emit_binary_body_shared(code, f, mfa, raise_exception);
     }
-    code.bind(labels[15])?;
+    code.bind(labels[15]);
     emit_unary_body_shared(
         code,
         rt(crate::rt::erts_bnot as *const ()),
         &ERLANG_BNOT_MFA,
         true,
         raise_exception,
-    )?;
-    code.bind(labels[16])?;
-    emit_i_bnot_guard_shared(code)?;
-    Ok(())
+    );
+    code.bind(labels[16]);
+    emit_i_bnot_guard_shared(code);
 }
 
 /// ARG2 = LHS, ARG3 = RHS; the module code has executed `emit_enter_runtime`. The result is
@@ -551,27 +528,27 @@ fn emit_binary_body_shared(
     function: usize,
     mfa: &'static crate::bif::ErtsCodeMfa,
     raise_exception: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+) {
     let error = code.new_label();
     // Save original arguments for the error path.
-    code.emit(|e| e.stp(ARG2, ARG3, SCHEDULER_REGS, TMP_MEM1 as i16))?;
-    enter_runtime_frame(code)?;
+    code.emit(|e| e.stp(ARG2, ARG3, SCHEDULER_REGS, TMP_MEM1 as i16));
+    enter_runtime_frame(code);
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
         runtime_call(e, function)
-    })?;
-    leave_runtime_frame(code)?;
-    code.cbz(ARG1, error)?;
-    code.emit(|e| e.ret(Gpr::x(30)))?;
-    code.bind(error)?;
+    });
+    leave_runtime_frame(code);
+    code.cbz(ARG1, error);
+    code.emit(|e| e.ret(Gpr::x(30)));
+    code.bind(error);
     // emit_enter_runtime() was done in the module code.
-    emit_leave_runtime(code, 0, ARITH_UPDATE)?;
+    emit_leave_runtime(code, 0, ARITH_UPDATE);
     // Place the original arguments in X registers.
     code.emit(|e| {
         e.ldp(XREG0, XREG1, SCHEDULER_REGS, TMP_MEM1 as i16)?;
         e.mov_const(ARG4, mfa_address(mfa))
-    })?;
-    code.b(raise_exception)
+    });
+    code.b(raise_exception);
 }
 
 /// ARG2 = Src (`unary_minus`), ARG1 = Src with its value bits inverted (`bnot`); the module code
@@ -584,9 +561,9 @@ fn emit_unary_body_shared(
     mfa: &'static crate::bif::ErtsCodeMfa,
     undo_inversion: bool,
     raise_exception: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+) {
     let error = code.new_label();
-    enter_runtime_frame(code)?;
+    enter_runtime_frame(code);
     code.emit(|e| {
         if undo_inversion {
             // Undo the speculative inversion in module code.
@@ -596,119 +573,116 @@ fn emit_unary_body_shared(
         e.str_uoff(ARG2, SCHEDULER_REGS, TMP_MEM1)?;
         e.mov_reg(ARG1, C_P)?;
         runtime_call(e, function)
-    })?;
-    leave_runtime_frame(code)?;
-    code.cbz(ARG1, error)?;
-    code.emit(|e| e.ret(Gpr::x(30)))?;
-    code.bind(error)?;
-    emit_leave_runtime(code, 0, ARITH_UPDATE)?;
+    });
+    leave_runtime_frame(code);
+    code.cbz(ARG1, error);
+    code.emit(|e| e.ret(Gpr::x(30)));
+    code.bind(error);
+    emit_leave_runtime(code, 0, ARITH_UPDATE);
     code.emit(|e| {
         e.ldr_uoff(XREG0, SCHEDULER_REGS, TMP_MEM1)?;
         e.mov_const(ARG4, mfa_address(mfa))
-    })?;
-    code.b(raise_exception)
+    });
+    code.b(raise_exception);
 }
 
 /// ARG1 = Src with its value bits inverted; the module code has executed
 /// `emit_enter_runtime`. The result is returned in ARG1 (THE_NON_VALUE on failure).
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1401-1414 (emit_i_bnot_guard_shared),
 // OTP-29.1.1.
-fn emit_i_bnot_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
-    enter_runtime_frame(code)?;
+fn emit_i_bnot_guard_shared(code: &mut CodeBuffer) {
+    enter_runtime_frame(code);
     code.emit(|e| {
         e.eor_imm(ARG2, ARG1, !15u64)?;
         e.mov_reg(ARG1, C_P)?;
         runtime_call(e, addr(rt::erts_bnot as *const ()))
-    })?;
-    leave_runtime_frame(code)?;
-    code.emit(|e| e.ret(Gpr::x(30)))
+    });
+    leave_runtime_frame(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 }
 
 /// ARG2 = Src1, ARG3 = Src2, ARG4 = Src4; the result is returned in ARG1.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:437-489 (emit_mul_add_body_shared),
 // OTP-29.1.1.
-fn emit_mul_add_body_shared(
-    code: &mut CodeBuffer,
-    raise_exception: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+fn emit_mul_add_body_shared(code: &mut CodeBuffer, raise_exception: arinsal_a64::buf::Label) {
     let mul_only = code.new_label();
     let error = code.new_label();
     let mul_error = code.new_label();
     let do_error = code.new_label();
-    enter_runtime_frame(code)?;
-    emit_enter_runtime(code, 6, ARITH_UPDATE)?;
+    enter_runtime_frame(code);
+    emit_enter_runtime(code, 6, ARITH_UPDATE);
     // Save original arguments.
     code.emit(|e| {
         e.stp(ARG2, ARG3, SCHEDULER_REGS, TMP_MEM1 as i16)?;
         e.mov_reg(ARG1, C_P)?;
         e.cmp_imm(ARG4, MAKE_SMALL_0 as u16, false)
-    })?;
-    code.b_cond(Cond::Eq, mul_only)?;
+    });
+    code.b_cond(Cond::Eq, mul_only);
     code.emit(|e| {
         e.str_uoff(ARG4, SCHEDULER_REGS, TMP_MEM4)?;
         crate::arm::beam_asm::lea_sched_ref(e, ARG5, TMP_MEM3)?;
         runtime_call(e, addr(rt::erts_mul_add as *const ()))
-    })?;
-    emit_leave_runtime(code, 6, ARITH_UPDATE)?;
-    leave_runtime_frame(code)?;
-    code.cbz(ARG1, error)?;
-    code.emit(|e| e.ret(Gpr::x(30)))?;
+    });
+    emit_leave_runtime(code, 6, ARITH_UPDATE);
+    leave_runtime_frame(code);
+    code.cbz(ARG1, error);
+    code.emit(|e| e.ret(Gpr::x(30)));
 
-    code.bind(mul_only)?;
-    code.emit(|e| runtime_call(e, addr(rt::erts_mixed_times as *const ())))?;
-    emit_leave_runtime(code, 6, ARITH_UPDATE)?;
-    leave_runtime_frame(code)?;
-    code.cbz(ARG1, mul_error)?;
-    code.emit(|e| e.ret(Gpr::x(30)))?;
+    code.bind(mul_only);
+    code.emit(|e| runtime_call(e, addr(rt::erts_mixed_times as *const ())));
+    emit_leave_runtime(code, 6, ARITH_UPDATE);
+    leave_runtime_frame(code);
+    code.cbz(ARG1, mul_error);
+    code.emit(|e| e.ret(Gpr::x(30)));
 
-    code.bind(error)?;
+    code.bind(error);
     code.emit(|e| {
         e.ldr_uoff(XREG0, SCHEDULER_REGS, TMP_MEM3)?;
         e.ldr_uoff(XREG1, SCHEDULER_REGS, TMP_MEM4)?;
         e.mov_const(ARG4, mfa_address(&crate::bif::ERLANG_PLUS_MFA))
-    })?;
+    });
     // The product is a value: the addition failed.
-    code.cbnz(XREG0, do_error)?;
-    code.bind(mul_error)?;
+    code.cbnz(XREG0, do_error);
+    code.bind(mul_error);
     code.emit(|e| {
         e.ldp(XREG0, XREG1, SCHEDULER_REGS, TMP_MEM1 as i16)?;
         e.mov_const(ARG4, mfa_address(&crate::bif::ERLANG_TIMES_MFA))
-    })?;
-    code.bind(do_error)?;
-    code.b(raise_exception)
+    });
+    code.bind(do_error);
+    code.b(raise_exception);
 }
 
 /// ARG2 = Src1, ARG3 = Src2, ARG4 = Src4; the result is returned in ARG1 (THE_NON_VALUE if the
 /// call failed).
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:497-519 (emit_mul_add_guard_shared),
 // OTP-29.1.1.
-fn emit_mul_add_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
+fn emit_mul_add_guard_shared(code: &mut CodeBuffer) {
     let mul_failed = code.new_label();
-    code.emit(|e| e.str_uoff(ARG4, SCHEDULER_REGS, TMP_MEM1))?;
-    enter_runtime_frame(code)?;
-    emit_enter_runtime(code, 6, ARITH_UPDATE)?;
+    code.emit(|e| e.str_uoff(ARG4, SCHEDULER_REGS, TMP_MEM1));
+    enter_runtime_frame(code);
+    emit_enter_runtime(code, 6, ARITH_UPDATE);
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
         runtime_call(e, addr(rt::erts_mixed_times as *const ()))
-    })?;
-    code.cbz(ARG1, mul_failed)?;
+    });
+    code.cbz(ARG1, mul_failed);
     code.emit(|e| {
         e.ldr_uoff(ARG3, SCHEDULER_REGS, TMP_MEM1)?;
         e.mov_reg(ARG2, ARG1)?;
         e.mov_reg(ARG1, C_P)?;
         runtime_call(e, addr(rt::erts_mixed_plus as *const ()))
-    })?;
-    code.bind(mul_failed)?;
-    emit_leave_runtime(code, 6, ARITH_UPDATE)?;
-    leave_runtime_frame(code)?;
-    code.emit(|e| e.ret(Gpr::x(30)))
+    });
+    code.bind(mul_failed);
+    emit_leave_runtime(code, 6, ARITH_UPDATE);
+    leave_runtime_frame(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 }
 
 /// ARG1 = low 64 bits, TMP2 = high 64 bits of a tagged 128-bit product; the bignum is returned
 /// in ARG1.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:403-428 (emit_int128_to_big_shared),
 // OTP-29.1.1.
-fn emit_int128_to_big_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
+fn emit_int128_to_big_shared(code: &mut CodeBuffer) {
     let positive = code.new_label();
     code.emit(|e| {
         e.extr(ARG3, TMP2, ARG1, 4)?;
@@ -716,19 +690,19 @@ fn emit_int128_to_big_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
         e.mov_reg(ARG1, C_P)?;
         e.cmp_imm(ARG4, 0, false)?;
         e.cset(ARG2, Cond::Mi)
-    })?;
-    code.b_cond(Cond::Pl, positive)?;
+    });
+    code.b_cond(Cond::Pl, positive);
     code.emit(|e| {
         e.negs(ARG3, ARG3)?;
         e.ngc(ARG4, ARG4)
-    })?;
-    code.bind(positive)?;
-    enter_runtime_frame(code)?;
-    emit_enter_runtime(code, 6, ARITH_UPDATE)?;
-    code.emit(|e| runtime_call(e, addr(rt::beam_jit_int128_to_big as *const ())))?;
-    emit_leave_runtime(code, 6, ARITH_UPDATE)?;
-    leave_runtime_frame(code)?;
-    code.emit(|e| e.ret(Gpr::x(30)))
+    });
+    code.bind(positive);
+    enter_runtime_frame(code);
+    emit_enter_runtime(code, 6, ARITH_UPDATE);
+    code.emit(|e| runtime_call(e, addr(rt::beam_jit_int128_to_big as *const ())));
+    emit_leave_runtime(code, 6, ARITH_UPDATE);
+    leave_runtime_frame(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 }
 
 /// The speculative small division shared by both `int_div_rem` fragments: quotient in TMP3,
@@ -739,7 +713,7 @@ fn emit_int_div_rem_small(
     code: &mut CodeBuffer,
     zero: arinsal_a64::buf::Label,
     generic: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+) {
     use arinsal_a64::enc::{Shift, Shifted};
     // Speculatively go ahead with the division.
     code.emit(|e| {
@@ -748,8 +722,8 @@ fn emit_int_div_rem_small(
         e.sdiv(TMP3, TMP1, TMP2)?;
         e.msub(TMP4, TMP3, TMP2, TMP1)?;
         e.cmp_imm(ARG3, MAKE_SMALL_0 as u16, false)
-    })?;
-    code.b_cond(Cond::Eq, zero)?;
+    });
+    code.b_cond(Cond::Eq, zero);
     // Check whether both operands are small integers.
     code.emit(|e| {
         e.and_reg(
@@ -763,15 +737,15 @@ fn emit_int_div_rem_small(
         )?;
         e.and_imm(TMP1, TMP1, 15)?;
         e.cmp_imm(TMP1, 15, false)
-    })?;
-    code.b_cond(Cond::Ne, generic)?;
+    });
+    code.b_cond(Cond::Ne, generic);
     // MIN_SMALL divided by -1 will overflow, and we'll need to fall back to the generic handler
     // in that case.
     code.emit(|e| {
         e.asr_imm(TMP1, TMP3, SMALL_BITS - 1)?;
         e.cmp_imm(TMP1, 1, false)
-    })?;
-    code.b_cond(Cond::Ge, generic)?;
+    });
+    code.b_cond(Cond::Ge, generic);
     // The Z flag is now clear (meaning no error).
     code.emit(|e| {
         e.mov_const(TMP1, 15)?;
@@ -793,7 +767,7 @@ fn emit_int_div_rem_small(
                 amount: 4,
             },
         )
-    })
+    });
 }
 
 /// `erts_int_div_rem(c_p, ARG2, ARG3, &q, &r)`; leaves `tst` of its result in the flags (Z set
@@ -801,80 +775,77 @@ fn emit_int_div_rem_small(
 /// and TMP_MEM3q here (erts: TMP_MEM4q/TMP_MEM5q); `erts_int_div_rem` writes them only on
 /// success, so the body fragment's saved MFA in TMP_MEM3q survives an error.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:777-797 and :841-857, OTP-29.1.1.
-fn emit_int_div_rem_generic(code: &mut CodeBuffer) -> Result<(), BufferError> {
+fn emit_int_div_rem_generic(code: &mut CodeBuffer) {
     use arinsal_a64::enc::Shift;
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
         crate::arm::beam_asm::lea_sched_ref(e, ARG4, TMP_MEM4)?;
         crate::arm::beam_asm::lea_sched_ref(e, ARG5, TMP_MEM3)?;
         runtime_call(e, addr(rt::erts_int_div_rem as *const ()))
-    })?;
-    emit_leave_runtime(code, 6, ARITH_UPDATE)?;
-    leave_runtime_frame(code)?;
+    });
+    emit_leave_runtime(code, 6, ARITH_UPDATE);
+    leave_runtime_frame(code);
     code.emit(|e| {
         // The result is a C `int`: only w0 is defined.
         e.tst_reg(Gpr::w(0), Gpr::w(0), Shift::Lsl, 0)?;
         e.ldr_uoff(ARG1, SCHEDULER_REGS, TMP_MEM4)?;
         e.ldr_uoff(ARG2, SCHEDULER_REGS, TMP_MEM3)
-    })
+    });
 }
 
 /// ARG2 = LHS, ARG3 = RHS. Quotient is returned in ARG1, remainder in ARG2; an error is
 /// indicated by the Z flag.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:740-800 (emit_int_div_rem_guard_shared),
 // OTP-29.1.1.
-fn emit_int_div_rem_guard_shared(code: &mut CodeBuffer) -> Result<(), BufferError> {
+fn emit_int_div_rem_guard_shared(code: &mut CodeBuffer) {
     let exit = code.new_label();
     let generic = code.new_label();
-    emit_int_div_rem_small(code, exit, generic)?;
-    code.bind(exit)?;
-    code.emit(|e| e.ret(Gpr::x(30)))?;
-    code.bind(generic)?;
-    enter_runtime_frame(code)?;
-    emit_enter_runtime(code, 6, ARITH_UPDATE)?;
-    emit_int_div_rem_generic(code)?;
-    code.emit(|e| e.ret(Gpr::x(30)))
+    emit_int_div_rem_small(code, exit, generic);
+    code.bind(exit);
+    code.emit(|e| e.ret(Gpr::x(30)));
+    code.bind(generic);
+    enter_runtime_frame(code);
+    emit_enter_runtime(code, 6, ARITH_UPDATE);
+    emit_int_div_rem_generic(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 }
 
 /// ARG2 = LHS, ARG3 = RHS, ARG4 = error MFA. Quotient is returned in ARG1, remainder in ARG2.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:802-875 (emit_int_div_rem_body_shared),
 // OTP-29.1.1.
-fn emit_int_div_rem_body_shared(
-    code: &mut CodeBuffer,
-    raise_exception: arinsal_a64::buf::Label,
-) -> Result<(), BufferError> {
+fn emit_int_div_rem_body_shared(code: &mut CodeBuffer, raise_exception: arinsal_a64::buf::Label) {
     let div_zero = code.new_label();
     let generic_div = code.new_label();
     let generic_error = code.new_label();
-    emit_int_div_rem_small(code, div_zero, generic_div)?;
-    code.emit(|e| e.ret(Gpr::x(30)))?;
+    emit_int_div_rem_small(code, div_zero, generic_div);
+    code.emit(|e| e.ret(Gpr::x(30)));
 
-    code.bind(generic_div)?;
-    enter_runtime_frame(code)?;
-    emit_enter_runtime(code, 6, ARITH_UPDATE)?;
+    code.bind(generic_div);
+    enter_runtime_frame(code);
+    emit_enter_runtime(code, 6, ARITH_UPDATE);
     // Save MFA and original arguments for the error path.
     code.emit(|e| {
         e.stp(ARG2, ARG3, SCHEDULER_REGS, TMP_MEM1 as i16)?;
         e.str_uoff(ARG4, SCHEDULER_REGS, TMP_MEM3)
-    })?;
-    emit_int_div_rem_generic(code)?;
-    code.b_cond(Cond::Eq, generic_error)?;
-    code.emit(|e| e.ret(Gpr::x(30)))?;
+    });
+    emit_int_div_rem_generic(code);
+    code.b_cond(Cond::Eq, generic_error);
+    code.emit(|e| e.ret(Gpr::x(30)));
 
-    code.bind(div_zero)?;
+    code.bind(div_zero);
     code.emit(|e| {
         e.mov_const(TMP1, arinsal_term::exc::EXC_BADARITH)?;
         e.str_uoff(TMP1, C_P, PROCESS_FREASON)?;
         e.mov_reg(XREG0, ARG2)?;
         e.mov_reg(XREG1, ARG3)
-    })?;
-    code.b(raise_exception)?;
+    });
+    code.b(raise_exception);
 
-    code.bind(generic_error)?;
+    code.bind(generic_error);
     code.emit(|e| {
         e.ldp(XREG0, XREG1, SCHEDULER_REGS, TMP_MEM1 as i16)?;
         // MFA.
         e.ldr_uoff(ARG4, SCHEDULER_REGS, TMP_MEM3)
-    })?;
-    code.b(raise_exception)
+    });
+    code.b(raise_exception);
 }

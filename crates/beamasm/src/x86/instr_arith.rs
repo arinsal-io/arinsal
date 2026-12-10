@@ -6,7 +6,6 @@ use arinsal_term::{ErtsCodeMfa, Term, atoms};
 use arinsal_x64::buf::Label;
 use arinsal_x64::enc::{self, CondCode, Gp, Mem, qword_ptr};
 
-use super::beam_asm::AsmError;
 use super::beam_asm::register::{
     ARG1, ARG1D, ARG2, ARG2D, ARG3, ARG3D, ARG4, ARG4D, ARG5, ARG6, C_P, RET, RETB, RETD,
 };
@@ -63,14 +62,12 @@ fn fits_i32(value: i64) -> bool {
 }
 
 /// `ArgLabel` of an arithmetic instruction: label 0 means no fail label (body context).
-fn beam_label(m: &BeamModuleAssembler, fail: ArgVal) -> Result<Option<Label>, AsmError> {
-    let index = arg_label(fail)?;
+fn beam_label(m: &BeamModuleAssembler, fail: ArgVal) -> Option<Label> {
+    let index = arg_label(fail);
     if index == 0 {
-        Ok(None)
+        None
     } else {
-        m.resolve_beam_label(index)
-            .map(Some)
-            .ok_or(AsmError::Operand("arithmetic fail label"))
+        Some(m.resolve_beam_label(index))
     }
 }
 
@@ -100,184 +97,172 @@ fn is_power_of_two(value: i64) -> bool {
     value > 0 && (value as u64).is_power_of_two()
 }
 
-fn safe_arith_fragment_call(
-    m: &mut BeamModuleAssembler,
-    label: GlobalLabels,
-) -> Result<(), AsmError> {
-    let address = m.ga_get(label)?;
-    m.safe_fragment_call(address)
+fn safe_arith_fragment_call(m: &mut BeamModuleAssembler, label: GlobalLabels) {
+    let address = m.ga_get(label);
+    m.safe_fragment_call(address);
 }
 
 impl BeamGlobalAssembler {
     /// Runs the common bitwise fallback guard body for one erts runtime function.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1218-1235
     // (emit_bitwise_fallback_guard), OTP-29.1.1.
-    fn emit_bitwise_fallback_guard(&mut self, function: usize) -> Result<(), AsmError> {
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.emit(|e| e.mov_rr(ARG3, RET))?;
-        self.asm.runtime_call(function)?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.emit(|e| e.ret())?;
-        Ok(())
+    fn emit_bitwise_fallback_guard(&mut self, function: usize) {
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.emit(|e| e.mov_rr(ARG3, RET));
+        self.asm.runtime_call(function);
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.emit(|e| e.ret());
     }
 
     /// Runs the common bitwise fallback body and raises with the operation's MFA on failure.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1238-1270
     // (emit_bitwise_fallback_body), OTP-29.1.1.
-    fn emit_bitwise_fallback_body(
-        &mut self,
-        function: usize,
-        mfa: &'static ErtsCodeMfa,
-    ) -> Result<(), AsmError> {
+    fn emit_bitwise_fallback_body(&mut self, function: usize, mfa: &'static ErtsCodeMfa) {
         let error = self.asm.a.new_label();
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2))?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), RET))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.emit(|e| e.mov_rr(ARG3, RET))?;
-        self.asm.runtime_call(function)?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::E, error)?;
-        self.asm.emit(|e| e.ret())?;
-        self.asm.bind(error)?;
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)))?;
-        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)))?;
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2));
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), RET));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.emit(|e| e.mov_rr(ARG3, RET));
+        self.asm.runtime_call(function);
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::E, error);
+        self.asm.emit(|e| e.ret());
+        self.asm.bind(error);
+        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
+        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1))?;
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2))?;
-        self.asm.mov_imm(ARG4, mfa_address(mfa))?;
-        self.asm.jmp(self.label(GlobalLabels::RaiseException))?;
-        Ok(())
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+        self.asm.mov_imm(ARG4, mfa_address(mfa));
+        self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
 
     /// Shared body for mixed integer/float addition.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:124-157 (emit_plus_body_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_plus_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_plus_body_shared(&mut self) {
         let error = self.asm.a.new_label();
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2))?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG3))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_mixed_plus as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::E, error)?;
-        self.asm.emit(|e| e.ret())?;
-        self.asm.bind(error)?;
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)))?;
-        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)))?;
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2));
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG3));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_mixed_plus as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::E, error);
+        self.asm.emit(|e| e.ret());
+        self.asm.bind(error);
+        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
+        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1))?;
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2))?;
-        self.asm.mov_imm(ARG4, mfa_address(&PLUS_MFA))?;
-        self.asm.jmp(self.label(GlobalLabels::RaiseException))
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+        self.asm.mov_imm(ARG4, mfa_address(&PLUS_MFA));
+        self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
 
     /// Shared guard body for mixed integer/float addition.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:159-173 (emit_plus_guard_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_plus_guard_shared(&mut self) -> Result<(), AsmError> {
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_mixed_plus as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.emit(|e| e.ret())?;
-        Ok(())
+    pub(crate) fn emit_plus_guard_shared(&mut self) {
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_mixed_plus as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.emit(|e| e.ret());
     }
 
     /// Shared body for mixed integer/float subtraction.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:261-294 (emit_minus_body_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_minus_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_minus_body_shared(&mut self) {
         let error = self.asm.a.new_label();
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2))?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG3))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_mixed_minus as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::E, error)?;
-        self.asm.emit(|e| e.ret())?;
-        self.asm.bind(error)?;
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)))?;
-        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)))?;
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2));
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG3));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_mixed_minus as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::E, error);
+        self.asm.emit(|e| e.ret());
+        self.asm.bind(error);
+        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
+        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1))?;
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2))?;
-        self.asm.mov_imm(ARG4, mfa_address(&MINUS_MFA))?;
-        self.asm.jmp(self.label(GlobalLabels::RaiseException))
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+        self.asm.mov_imm(ARG4, mfa_address(&MINUS_MFA));
+        self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
 
     /// Shared guard body for mixed integer/float subtraction.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:296-310 (emit_minus_guard_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_minus_guard_shared(&mut self) -> Result<(), AsmError> {
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_mixed_minus as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.emit(|e| e.ret())?;
-        Ok(())
+    pub(crate) fn emit_minus_guard_shared(&mut self) {
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_mixed_minus as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.emit(|e| e.ret());
     }
 
     /// Shared body for unary mixed negation.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:394-424
     // (emit_unary_minus_body_shared), OTP-29.1.1.
-    pub(crate) fn emit_unary_minus_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_unary_minus_body_shared(&mut self) {
         let error = self.asm.a.new_label();
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_unary_minus as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::E, error)?;
-        self.asm.emit(|e| e.ret())?;
-        self.asm.bind(error)?;
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)))?;
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_unary_minus as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::E, error);
+        self.asm.emit(|e| e.ret());
+        self.asm.bind(error);
+        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1))?;
-        self.asm.mov_imm(ARG4, mfa_address(&UNARY_MINUS_MFA))?;
-        self.asm.jmp(self.label(GlobalLabels::RaiseException))
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+        self.asm.mov_imm(ARG4, mfa_address(&UNARY_MINUS_MFA));
+        self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
 
     /// Shared guard body for unary mixed negation.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:426-440
     // (emit_unary_minus_guard_shared), OTP-29.1.1.
-    pub(crate) fn emit_unary_minus_guard_shared(&mut self) -> Result<(), AsmError> {
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_unary_minus as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.emit(|e| e.ret())?;
-        Ok(())
+    pub(crate) fn emit_unary_minus_guard_shared(&mut self) {
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_unary_minus as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.emit(|e| e.ret());
     }
 }
 
@@ -285,394 +270,381 @@ impl BeamGlobalAssembler {
     /// Shared integer div/rem fragment used by guard instructions.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:498-575
     // (emit_int_div_rem_guard_shared), OTP-29.1.1.
-    pub(crate) fn emit_int_div_rem_guard_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_int_div_rem_guard_shared(&mut self) {
         let exit = self.asm.a.new_label();
         let generic = self.asm.a.new_label();
-        self.asm.emit_enter_frame()?;
-        self.asm.emit(|e| e.cmp_ri(ARG4, SMALL_ZERO))?;
-        self.asm.jcc(CondCode::E, exit)?;
-        self.asm.emit(|e| e.mov_rr(ARG2D, ARG1D))?;
-        self.asm.emit(|e| e.and_rr(ARG2D, ARG4D))?;
-        self.asm.emit(|e| e.and_ri(ARG2D, TAG_IMMED1_MASK))?;
-        self.asm.emit(|e| e.cmp_ri(ARG2D, TAG_IMMED1_SMALL))?;
-        self.asm.jcc(CondCode::NE, generic)?;
-        self.asm.emit(|e| e.mov_rr(ARG5, ARG4))?;
-        self.asm.emit(|e| e.sar_ri(ARG5, TAG_IMMED1_SIZE))?;
-        self.asm.emit(|e| e.mov_rr(enc::RAX, ARG1))?;
-        self.asm.emit(|e| e.sar_ri(enc::RAX, TAG_IMMED1_SIZE))?;
-        self.asm.emit(|e| e.cqo())?;
-        self.asm.emit(|e| e.idiv_r(ARG5))?;
-        self.asm.emit(|e| e.mov_rr(ARG5, enc::RAX))?;
-        self.asm.emit(|e| e.shl_ri(enc::RAX, TAG_IMMED1_SIZE))?;
-        self.asm.emit(|e| e.shl_ri(enc::RDX, TAG_IMMED1_SIZE))?;
-        self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL))?;
-        self.asm.emit(|e| e.or_ri(enc::RDX, TAG_IMMED1_SMALL))?;
-        self.asm
-            .emit(|e| e.sar_ri(ARG5, i64::from(SMALL_BITS - 1)))?;
-        self.asm.emit(|e| e.cmp_ri(ARG5, 1))?;
-        self.asm.jcc(CondCode::L, exit)?;
-        self.asm.bind(generic)?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_rr(ARG2, ARG1))?;
-        self.asm.emit(|e| e.mov_rr(ARG3, ARG4))?;
-        self.asm.emit(|e| e.lea(ARG4, tmp_mem_q(0)))?;
-        self.asm.emit(|e| e.lea(ARG5, tmp_mem_q(1)))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_int_div_rem as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.test_rr(RETD, RETD))?;
-        self.asm.emit(|e| e.mov_rm(enc::RAX, tmp_mem_q(0)))?;
-        self.asm.emit(|e| e.mov_rm(enc::RDX, tmp_mem_q(1)))?;
-        self.asm.bind(exit)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit(|e| e.ret())
+        self.asm.emit_enter_frame();
+        self.asm.emit(|e| e.cmp_ri(ARG4, SMALL_ZERO));
+        self.asm.jcc(CondCode::E, exit);
+        self.asm.emit(|e| e.mov_rr(ARG2D, ARG1D));
+        self.asm.emit(|e| e.and_rr(ARG2D, ARG4D));
+        self.asm.emit(|e| e.and_ri(ARG2D, TAG_IMMED1_MASK));
+        self.asm.emit(|e| e.cmp_ri(ARG2D, TAG_IMMED1_SMALL));
+        self.asm.jcc(CondCode::NE, generic);
+        self.asm.emit(|e| e.mov_rr(ARG5, ARG4));
+        self.asm.emit(|e| e.sar_ri(ARG5, TAG_IMMED1_SIZE));
+        self.asm.emit(|e| e.mov_rr(enc::RAX, ARG1));
+        self.asm.emit(|e| e.sar_ri(enc::RAX, TAG_IMMED1_SIZE));
+        self.asm.emit(|e| e.cqo());
+        self.asm.emit(|e| e.idiv_r(ARG5));
+        self.asm.emit(|e| e.mov_rr(ARG5, enc::RAX));
+        self.asm.emit(|e| e.shl_ri(enc::RAX, TAG_IMMED1_SIZE));
+        self.asm.emit(|e| e.shl_ri(enc::RDX, TAG_IMMED1_SIZE));
+        self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL));
+        self.asm.emit(|e| e.or_ri(enc::RDX, TAG_IMMED1_SMALL));
+        self.asm.emit(|e| e.sar_ri(ARG5, i64::from(SMALL_BITS - 1)));
+        self.asm.emit(|e| e.cmp_ri(ARG5, 1));
+        self.asm.jcc(CondCode::L, exit);
+        self.asm.bind(generic);
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_rr(ARG2, ARG1));
+        self.asm.emit(|e| e.mov_rr(ARG3, ARG4));
+        self.asm.emit(|e| e.lea(ARG4, tmp_mem_q(0)));
+        self.asm.emit(|e| e.lea(ARG5, tmp_mem_q(1)));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_int_div_rem as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.test_rr(RETD, RETD));
+        self.asm.emit(|e| e.mov_rm(enc::RAX, tmp_mem_q(0)));
+        self.asm.emit(|e| e.mov_rm(enc::RDX, tmp_mem_q(1)));
+        self.asm.bind(exit);
+        self.asm.emit_leave_frame();
+        self.asm.emit(|e| e.ret());
     }
 
     /// Shared integer div/rem fragment used by body instructions.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:578-679
     // (emit_int_div_rem_body_shared), OTP-29.1.1.
-    pub(crate) fn emit_int_div_rem_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_int_div_rem_body_shared(&mut self) {
         let div_zero = self.asm.a.new_label();
         let generic_div = self.asm.a.new_label();
         let generic_error = self.asm.a.new_label();
-        self.asm.emit_enter_frame()?;
-        self.asm.emit(|e| e.cmp_ri(ARG4, SMALL_ZERO))?;
-        self.asm.jcc(CondCode::E, div_zero)?;
-        self.asm.emit(|e| e.mov_rr(ARG2D, ARG1D))?;
-        self.asm.emit(|e| e.and_rr(ARG2D, ARG4D))?;
-        self.asm.emit(|e| e.and_ri(ARG2D, TAG_IMMED1_MASK))?;
-        self.asm.emit(|e| e.cmp_ri(ARG2D, TAG_IMMED1_SMALL))?;
-        self.asm.jcc(CondCode::NE, generic_div)?;
-        self.asm.emit(|e| e.mov_rr(ARG6, ARG4))?;
-        self.asm.emit(|e| e.sar_ri(ARG6, TAG_IMMED1_SIZE))?;
-        self.asm.emit(|e| e.mov_rr(enc::RAX, ARG1))?;
-        self.asm.emit(|e| e.sar_ri(enc::RAX, TAG_IMMED1_SIZE))?;
-        self.asm.emit(|e| e.cqo())?;
-        self.asm.emit(|e| e.idiv_r(ARG6))?;
-        self.asm.emit(|e| e.mov_rr(ARG6, enc::RAX))?;
-        self.asm.emit(|e| e.shl_ri(enc::RAX, TAG_IMMED1_SIZE))?;
-        self.asm.emit(|e| e.shl_ri(enc::RDX, TAG_IMMED1_SIZE))?;
-        self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL))?;
-        self.asm.emit(|e| e.or_ri(enc::RDX, TAG_IMMED1_SMALL))?;
-        self.asm
-            .emit(|e| e.sar_ri(ARG6, i64::from(SMALL_BITS - 1)))?;
-        self.asm.emit(|e| e.cmp_ri(ARG6, 1))?;
-        self.asm.short_jcc(CondCode::GE, generic_div)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit(|e| e.ret())?;
+        self.asm.emit_enter_frame();
+        self.asm.emit(|e| e.cmp_ri(ARG4, SMALL_ZERO));
+        self.asm.jcc(CondCode::E, div_zero);
+        self.asm.emit(|e| e.mov_rr(ARG2D, ARG1D));
+        self.asm.emit(|e| e.and_rr(ARG2D, ARG4D));
+        self.asm.emit(|e| e.and_ri(ARG2D, TAG_IMMED1_MASK));
+        self.asm.emit(|e| e.cmp_ri(ARG2D, TAG_IMMED1_SMALL));
+        self.asm.jcc(CondCode::NE, generic_div);
+        self.asm.emit(|e| e.mov_rr(ARG6, ARG4));
+        self.asm.emit(|e| e.sar_ri(ARG6, TAG_IMMED1_SIZE));
+        self.asm.emit(|e| e.mov_rr(enc::RAX, ARG1));
+        self.asm.emit(|e| e.sar_ri(enc::RAX, TAG_IMMED1_SIZE));
+        self.asm.emit(|e| e.cqo());
+        self.asm.emit(|e| e.idiv_r(ARG6));
+        self.asm.emit(|e| e.mov_rr(ARG6, enc::RAX));
+        self.asm.emit(|e| e.shl_ri(enc::RAX, TAG_IMMED1_SIZE));
+        self.asm.emit(|e| e.shl_ri(enc::RDX, TAG_IMMED1_SIZE));
+        self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL));
+        self.asm.emit(|e| e.or_ri(enc::RDX, TAG_IMMED1_SMALL));
+        self.asm.emit(|e| e.sar_ri(ARG6, i64::from(SMALL_BITS - 1)));
+        self.asm.emit(|e| e.cmp_ri(ARG6, 1));
+        self.asm.short_jcc(CondCode::GE, generic_div);
+        self.asm.emit_leave_frame();
+        self.asm.emit(|e| e.ret());
 
-        self.asm.bind(generic_div)?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG1))?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG4))?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(2), ARG5))?;
-        self.asm.emit(|e| e.mov_rr(ARG2, ARG1))?;
-        self.asm.emit(|e| e.mov_rr(ARG3, ARG4))?;
-        self.asm.emit(|e| e.lea(ARG4, tmp_mem_q(3)))?;
-        self.asm.emit(|e| e.lea(ARG5, tmp_mem_q(4)))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_int_div_rem as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit(|e| e.test_rr(RETD, RETD))?;
-        self.asm.emit(|e| e.mov_rm(enc::RAX, tmp_mem_q(3)))?;
-        self.asm.emit(|e| e.mov_rm(enc::RDX, tmp_mem_q(4)))?;
-        self.asm.short_jcc(CondCode::E, generic_error)?;
-        self.asm.emit(|e| e.ret())?;
+        self.asm.bind(generic_div);
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG1));
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG4));
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(2), ARG5));
+        self.asm.emit(|e| e.mov_rr(ARG2, ARG1));
+        self.asm.emit(|e| e.mov_rr(ARG3, ARG4));
+        self.asm.emit(|e| e.lea(ARG4, tmp_mem_q(3)));
+        self.asm.emit(|e| e.lea(ARG5, tmp_mem_q(4)));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_int_div_rem as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit(|e| e.test_rr(RETD, RETD));
+        self.asm.emit(|e| e.mov_rm(enc::RAX, tmp_mem_q(3)));
+        self.asm.emit(|e| e.mov_rm(enc::RDX, tmp_mem_q(4)));
+        self.asm.short_jcc(CondCode::E, generic_error);
+        self.asm.emit(|e| e.ret());
 
-        self.asm.bind(div_zero)?;
-        self.asm.emit_leave_frame()?;
+        self.asm.bind(div_zero);
+        self.asm.emit_leave_frame();
         self.asm
-            .emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARITH as i64))?;
+            .emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARITH as i64));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1))?;
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG4))?;
-        self.asm.emit(|e| e.mov_rr(ARG4, ARG5))?;
-        self.asm.jmp(self.label(GlobalLabels::RaiseException))?;
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG4));
+        self.asm.emit(|e| e.mov_rr(ARG4, ARG5));
+        self.asm.jmp(self.label(GlobalLabels::RaiseException));
 
-        self.asm.bind(generic_error)?;
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)))?;
-        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)))?;
+        self.asm.bind(generic_error);
+        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
+        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1))?;
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2))?;
-        self.asm.emit(|e| e.mov_rm(ARG4, tmp_mem_q(2)))?;
-        self.asm.jmp(self.label(GlobalLabels::RaiseException))
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+        self.asm.emit(|e| e.mov_rm(ARG4, tmp_mem_q(2)));
+        self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
 
     /// Shared guard body for multiplication plus addition.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:915-947
     // (emit_mul_add_guard_shared), OTP-29.1.1.
-    pub(crate) fn emit_mul_add_guard_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_mul_add_guard_shared(&mut self) {
         let done = self.asm.a.new_label();
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG4))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_mixed_times as *const ()))?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::E, done)?;
-        self.asm.emit(|e| e.mov_rm(ARG3, tmp_mem_q(0)))?;
-        self.asm.emit(|e| e.mov_rr(ARG2, RET))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.emit(|e| e.cmp_ri(ARG3, tagged_small(0)))?;
-        self.asm.short_jcc(CondCode::E, done)?;
-        self.asm.runtime_call(addr(erts_mixed_plus as *const ()))?;
-        self.asm.bind(done)?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.emit(|e| e.ret())
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG4));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_mixed_times as *const ()));
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::E, done);
+        self.asm.emit(|e| e.mov_rm(ARG3, tmp_mem_q(0)));
+        self.asm.emit(|e| e.mov_rr(ARG2, RET));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.emit(|e| e.cmp_ri(ARG3, tagged_small(0)));
+        self.asm.short_jcc(CondCode::E, done);
+        self.asm.runtime_call(addr(erts_mixed_plus as *const ()));
+        self.asm.bind(done);
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.emit(|e| e.ret());
     }
 
     /// Shared body for multiplication plus addition.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:949-1015
     // (emit_mul_add_body_shared), OTP-29.1.1.
-    pub(crate) fn emit_mul_add_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_mul_add_body_shared(&mut self) {
         let mul_only = self.asm.a.new_label();
         let error = self.asm.a.new_label();
         let mul_error = self.asm.a.new_label();
         let do_error = self.asm.a.new_label();
-        self.asm.emit_enter_frame()?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2))?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG3))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.emit(|e| e.cmp_ri(ARG4, tagged_small(0)))?;
-        self.asm.short_jcc(CondCode::E, mul_only)?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(3), ARG4))?;
-        self.asm.emit(|e| e.lea(ARG5, tmp_mem_q(2)))?;
-        self.asm.runtime_call(addr(erts_mul_add as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::E, error)?;
-        self.asm.emit(|e| e.ret())?;
+        self.asm.emit_enter_frame();
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), ARG2));
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(1), ARG3));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.emit(|e| e.cmp_ri(ARG4, tagged_small(0)));
+        self.asm.short_jcc(CondCode::E, mul_only);
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(3), ARG4));
+        self.asm.emit(|e| e.lea(ARG5, tmp_mem_q(2)));
+        self.asm.runtime_call(addr(erts_mul_add as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::E, error);
+        self.asm.emit(|e| e.ret());
 
-        self.asm.bind(mul_only)?;
-        self.asm.runtime_call(addr(erts_mixed_times as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::E, mul_error)?;
-        self.asm.emit(|e| e.ret())?;
+        self.asm.bind(mul_only);
+        self.asm.runtime_call(addr(erts_mixed_times as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::E, mul_error);
+        self.asm.emit(|e| e.ret());
 
-        self.asm.bind(error)?;
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(2)))?;
-        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(3)))?;
-        self.asm.mov_imm(ARG4, mfa_address(&PLUS_MFA))?;
-        self.asm.emit_test_the_non_value(ARG1)?;
-        self.asm.short_jcc(CondCode::NE, do_error)?;
-        self.asm.bind(mul_error)?;
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)))?;
-        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)))?;
-        self.asm.mov_imm(ARG4, mfa_address(&TIMES_MFA))?;
-        self.asm.bind(do_error)?;
+        self.asm.bind(error);
+        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(2)));
+        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(3)));
+        self.asm.mov_imm(ARG4, mfa_address(&PLUS_MFA));
+        self.asm.emit_test_the_non_value(ARG1);
+        self.asm.short_jcc(CondCode::NE, do_error);
+        self.asm.bind(mul_error);
+        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
+        self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
+        self.asm.mov_imm(ARG4, mfa_address(&TIMES_MFA));
+        self.asm.bind(do_error);
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1))?;
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2))?;
-        self.asm.jmp(self.label(GlobalLabels::RaiseException))
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+        self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
 
     /// Shared multiplication body, tail-calling multiply-add with a zero increment.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1017-1025 (emit_mul_body_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_mul_body_shared(&mut self) -> Result<(), AsmError> {
-        self.asm.mov_imm(ARG4, tagged_small(0) as u64)?;
-        self.asm.jmp(self.label(GlobalLabels::MulAddBodyShared))
+    pub(crate) fn emit_mul_body_shared(&mut self) {
+        self.asm.mov_imm(ARG4, tagged_small(0) as u64);
+        self.asm.jmp(self.label(GlobalLabels::MulAddBodyShared));
     }
 
     /// Shared multiplication guard, tail-calling multiply-add with a zero increment.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1027-1030 (emit_mul_guard_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_mul_guard_shared(&mut self) -> Result<(), AsmError> {
-        self.asm.mov_imm(ARG4, tagged_small(0) as u64)?;
-        self.asm.jmp(self.label(GlobalLabels::MulAddGuardShared))
+    pub(crate) fn emit_mul_guard_shared(&mut self) {
+        self.asm.mov_imm(ARG4, tagged_small(0) as u64);
+        self.asm.jmp(self.label(GlobalLabels::MulAddGuardShared));
     }
 }
 
 impl BeamModuleAssembler {
     /// Emits tagged-small addition and its mixed-number fragment path.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:175-258 (emit_i_plus), OTP-29.1.1.
-    pub fn emit_i_plus(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        fail: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    pub fn emit_i_plus(&mut self, lhs: ArgVal, rhs: ArgVal, fail: ArgVal, dst: ArgVal) {
         let small_result = self.is_sum_small_if_args_are_small(lhs, rhs);
         let rhs_term = arg_term(self, rhs);
         let rhs_untagged = arg_small_value(rhs) << TAG_IMMED1_SIZE;
         let rhs_is_literal = rhs.is_small() && fits_i32(rhs_untagged);
 
         if self.always_small(lhs) && self.always_small(rhs) && small_result {
-            self.mov_arg_to_reg(RET, lhs)?;
+            self.mov_arg_to_reg(RET, lhs);
             if rhs_is_literal {
-                self.preserve_cache(&[RET], &[], |m| m.asm.emit(|e| e.add_ri(RET, rhs_untagged)))?;
+                self.preserve_cache(&[RET], &[], |m| {
+                    m.asm.emit(|e| e.add_ri(RET, rhs_untagged));
+                });
             } else if rhs.is_small() {
                 self.preserve_cache(&[RET, ARG2], &[], |m| {
-                    m.asm.mov_imm(ARG2, rhs_term & !(TAG_IMMED1_MASK as u64))?;
-                    m.asm.emit(|e| e.add_rr(RET, ARG2))
-                })?;
+                    m.asm.mov_imm(ARG2, rhs_term & !(TAG_IMMED1_MASK as u64));
+                    {
+                        m.asm.emit(|e| e.add_rr(RET, ARG2));
+                    }
+                });
             } else {
-                self.mov_arg_to_reg(ARG2, rhs)?;
+                self.mov_arg_to_reg(ARG2, rhs);
                 self.preserve_cache(&[RET], &[], |m| {
                     m.asm.emit(|e| {
                         e.lea(
                             RET,
                             Mem::base_index(RET, ARG2, 0, -TAG_IMMED1_SMALL as i32, 8),
                         )
-                    })
-                })?;
+                    });
+                });
             }
             return self.mov_arg_from_reg(dst, RET);
         }
 
         let next = self.asm.new_label();
         let mixed = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, lhs)?;
-        self.mov_arg_to_reg(ARG3, rhs)?;
+        self.mov_arg_to_reg(ARG2, lhs);
+        self.mov_arg_to_reg(ARG3, rhs);
         if !lhs.is_literal() && !rhs.is_literal() {
-            self.emit_are_both_small(mixed, lhs, ARG2, rhs, ARG3)?;
+            self.emit_are_both_small(mixed, lhs, ARG2, rhs, ARG3);
             if small_result {
                 self.asm.emit(|e| {
                     e.lea(
                         RET,
                         Mem::base_index(ARG2, ARG3, 0, -TAG_IMMED1_SMALL as i32, 8),
                     )
-                })?;
-                self.asm.short_jmp(next)?;
+                });
+                self.asm.short_jmp(next);
             } else {
                 self.asm
-                    .emit(|e| e.lea(RET, qword_ptr(ARG2, -TAG_IMMED1_SMALL as i32)))?;
-                self.asm.emit(|e| e.add_rr(RET, ARG3))?;
-                self.asm.short_jcc(CondCode::NO, next)?;
+                    .emit(|e| e.lea(RET, qword_ptr(ARG2, -TAG_IMMED1_SMALL as i32)));
+                self.asm.emit(|e| e.add_rr(RET, ARG3));
+                self.asm.short_jcc(CondCode::NO, next);
             }
         }
-        self.asm.bind(mixed)?;
-        if let Some(fail_label) = beam_label(self, fail)? {
-            safe_arith_fragment_call(self, GlobalLabels::PlusGuardShared)?;
-            self.asm.jcc(CondCode::E, fail_label)?;
+        self.asm.bind(mixed);
+        if let Some(fail_label) = beam_label(self, fail) {
+            safe_arith_fragment_call(self, GlobalLabels::PlusGuardShared);
+            self.asm.jcc(CondCode::E, fail_label);
         } else {
-            safe_arith_fragment_call(self, GlobalLabels::PlusBodyShared)?;
+            safe_arith_fragment_call(self, GlobalLabels::PlusBodyShared);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
     /// Emits tagged-small subtraction and its mixed-number fragment path.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:312-391 (emit_i_minus), OTP-29.1.1.
-    pub fn emit_i_minus(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        fail: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    pub fn emit_i_minus(&mut self, lhs: ArgVal, rhs: ArgVal, fail: ArgVal, dst: ArgVal) {
         let small_result = self.is_diff_small_if_args_are_small(lhs, rhs);
         let rhs_untagged = arg_small_value(rhs) << TAG_IMMED1_SIZE;
         let rhs_is_literal = rhs.is_small() && fits_i32(rhs_untagged);
 
         if self.always_small(lhs) && self.always_small(rhs) && small_result {
-            self.mov_arg_to_reg(RET, lhs)?;
+            self.mov_arg_to_reg(RET, lhs);
             if rhs_is_literal {
-                self.preserve_cache(&[RET], &[], |m| m.asm.emit(|e| e.sub_ri(RET, rhs_untagged)))?;
+                self.preserve_cache(&[RET], &[], |m| {
+                    m.asm.emit(|e| e.sub_ri(RET, rhs_untagged));
+                });
             } else if rhs.is_small() {
                 self.asm
-                    .mov_imm(ARG2, arg_term(self, rhs) & !(TAG_IMMED1_MASK as u64))?;
-                self.asm.emit(|e| e.sub_rr(RET, ARG2))?;
+                    .mov_imm(ARG2, arg_term(self, rhs) & !(TAG_IMMED1_MASK as u64));
+                self.asm.emit(|e| e.sub_rr(RET, ARG2));
             } else {
-                self.mov_arg_to_reg(ARG2, rhs)?;
-                self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK))?;
-                self.asm.emit(|e| e.sub_rr(RET, ARG2))?;
+                self.mov_arg_to_reg(ARG2, rhs);
+                self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK));
+                self.asm.emit(|e| e.sub_rr(RET, ARG2));
             }
             return self.mov_arg_from_reg(dst, RET);
         }
 
         let next = self.asm.new_label();
         let mixed = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, lhs)?;
-        self.mov_arg_to_reg(ARG3, rhs)?;
+        self.mov_arg_to_reg(ARG2, lhs);
+        self.mov_arg_to_reg(ARG3, rhs);
         if !lhs.is_literal() && !rhs.is_literal() {
-            self.emit_are_both_small(mixed, lhs, ARG2, rhs, ARG3)?;
-            self.asm.emit(|e| e.mov_rr(RET, ARG2))?;
+            self.emit_are_both_small(mixed, lhs, ARG2, rhs, ARG3);
+            self.asm.emit(|e| e.mov_rr(RET, ARG2));
             if small_result {
                 if rhs_is_literal {
-                    self.asm.emit(|e| e.sub_ri(RET, rhs_untagged))?;
+                    self.asm.emit(|e| e.sub_ri(RET, rhs_untagged));
                 } else {
-                    self.asm.emit(|e| e.and_ri(ARG3, !TAG_IMMED1_MASK))?;
-                    self.asm.emit(|e| e.sub_rr(RET, ARG3))?;
+                    self.asm.emit(|e| e.and_ri(ARG3, !TAG_IMMED1_MASK));
+                    self.asm.emit(|e| e.sub_rr(RET, ARG3));
                 }
-                self.asm.short_jmp(next)?;
+                self.asm.short_jmp(next);
             } else {
                 if rhs_is_literal {
-                    self.asm.emit(|e| e.sub_ri(RET, rhs_untagged))?;
+                    self.asm.emit(|e| e.sub_ri(RET, rhs_untagged));
                 } else {
                     self.asm
-                        .emit(|e| e.lea(ARG4, qword_ptr(ARG3, -TAG_IMMED1_SMALL as i32)))?;
-                    self.asm.emit(|e| e.sub_rr(RET, ARG4))?;
+                        .emit(|e| e.lea(ARG4, qword_ptr(ARG3, -TAG_IMMED1_SMALL as i32)));
+                    self.asm.emit(|e| e.sub_rr(RET, ARG4));
                 }
-                self.asm.short_jcc(CondCode::NO, next)?;
+                self.asm.short_jcc(CondCode::NO, next);
             }
         }
-        self.asm.bind(mixed)?;
-        if let Some(fail_label) = beam_label(self, fail)? {
-            safe_arith_fragment_call(self, GlobalLabels::MinusGuardShared)?;
-            self.asm.jcc(CondCode::E, fail_label)?;
+        self.asm.bind(mixed);
+        if let Some(fail_label) = beam_label(self, fail) {
+            safe_arith_fragment_call(self, GlobalLabels::MinusGuardShared);
+            self.asm.jcc(CondCode::E, fail_label);
         } else {
-            safe_arith_fragment_call(self, GlobalLabels::MinusBodyShared)?;
+            safe_arith_fragment_call(self, GlobalLabels::MinusBodyShared);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
     /// Emits tagged-small unary negation and its mixed-number fragment path.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:442-495
     // (emit_i_unary_minus), OTP-29.1.1.
-    pub fn emit_i_unary_minus(
-        &mut self,
-        src: ArgVal,
-        fail: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    pub fn emit_i_unary_minus(&mut self, src: ArgVal, fail: ArgVal, dst: ArgVal) {
         let small_result =
             self.is_diff_small_if_args_are_small(ArgVal::immed(SMALL_ZERO as u64), src);
         if self.always_small(src) && small_result {
-            self.mov_arg_to_reg(ARG2, src)?;
-            self.asm.emit(|e| e.mov_ri(RETD, TAG_IMMED1_SMALL))?;
-            self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK))?;
-            self.asm.emit(|e| e.sub_rr(RET, ARG2))?;
+            self.mov_arg_to_reg(ARG2, src);
+            self.asm.emit(|e| e.mov_ri(RETD, TAG_IMMED1_SMALL));
+            self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK));
+            self.asm.emit(|e| e.sub_rr(RET, ARG2));
             return self.mov_arg_from_reg(dst, RET);
         }
 
         let next = self.asm.new_label();
         let mixed = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, src)?;
-        self.asm.emit(|e| e.mov_rr(RETD, ARG2D))?;
-        self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK))?;
-        self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL))?;
-        self.asm.short_jcc(CondCode::NE, mixed)?;
-        self.asm.emit(|e| e.movzx_rr(RET, RETB))?;
-        self.asm.emit(|e| e.mov_rr(ARG3, ARG2))?;
-        self.asm.emit(|e| e.and_ri(ARG3, !TAG_IMMED1_MASK))?;
-        self.asm.emit(|e| e.sub_rr(RET, ARG3))?;
+        self.mov_arg_to_reg(ARG2, src);
+        self.asm.emit(|e| e.mov_rr(RETD, ARG2D));
+        self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK));
+        self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL));
+        self.asm.short_jcc(CondCode::NE, mixed);
+        self.asm.emit(|e| e.movzx_rr(RET, RETB));
+        self.asm.emit(|e| e.mov_rr(ARG3, ARG2));
+        self.asm.emit(|e| e.and_ri(ARG3, !TAG_IMMED1_MASK));
+        self.asm.emit(|e| e.sub_rr(RET, ARG3));
         if small_result {
-            self.asm.short_jmp(next)?;
+            self.asm.short_jmp(next);
         } else {
-            self.asm.short_jcc(CondCode::NO, next)?;
+            self.asm.short_jcc(CondCode::NO, next);
         }
-        self.asm.bind(mixed)?;
-        if let Some(fail_label) = beam_label(self, fail)? {
-            safe_arith_fragment_call(self, GlobalLabels::UnaryMinusGuardShared)?;
-            self.asm.jcc(CondCode::E, fail_label)?;
+        self.asm.bind(mixed);
+        if let Some(fail_label) = beam_label(self, fail) {
+            safe_arith_fragment_call(self, GlobalLabels::UnaryMinusGuardShared);
+            self.asm.jcc(CondCode::E, fail_label);
         } else {
-            safe_arith_fragment_call(self, GlobalLabels::UnaryMinusBodyShared)?;
+            safe_arith_fragment_call(self, GlobalLabels::UnaryMinusBodyShared);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 }
@@ -680,89 +652,79 @@ impl BeamModuleAssembler {
 impl BeamModuleAssembler {
     /// Emits the small-integer test used by arithmetic fast paths.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:39-60 (emit_is_small), OTP-29.1.1.
-    pub fn emit_is_small(&mut self, fail: Label, arg: ArgVal, reg: Gp) -> Result<(), AsmError> {
+    pub fn emit_is_small(&mut self, fail: Label, arg: ArgVal, reg: Gp) {
         assert_ne!(ARG1, reg);
 
         if self.always_small(arg) {
             // The type range proves the check.
         } else if self.always_one_of(arg, type_id::NUMBER) {
-            self.asm.emit(|e| e.test_ri(reg.r8(), TAG_PRIMARY_LIST))?;
-            self.asm.short_jcc(arinsal_x64::enc::CondCode::E, fail)?;
+            self.asm.emit(|e| e.test_ri(reg.r8(), TAG_PRIMARY_LIST));
+            self.asm.short_jcc(arinsal_x64::enc::CondCode::E, fail);
         } else {
-            self.asm.emit(|e| e.mov_rr(ARG1D, reg.r32()))?;
-            self.asm.emit(|e| e.and_ri(ARG1D, TAG_IMMED1_MASK))?;
-            self.asm.emit(|e| e.cmp_ri(ARG1D, TAG_IMMED1_SMALL))?;
-            self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail)?;
+            self.asm.emit(|e| e.mov_rr(ARG1D, reg.r32()));
+            self.asm.emit(|e| e.and_ri(ARG1D, TAG_IMMED1_MASK));
+            self.asm.emit(|e| e.cmp_ri(ARG1D, TAG_IMMED1_SMALL));
+            self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail);
         }
-        Ok(())
     }
 
     /// Emits a single small-integer test for two arithmetic operands.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:62-121
     // (emit_are_both_small), OTP-29.1.1.
-    pub fn emit_are_both_small(
-        &mut self,
-        fail: Label,
-        lhs: ArgVal,
-        a: Gp,
-        rhs: ArgVal,
-        b: Gp,
-    ) -> Result<(), AsmError> {
+    pub fn emit_are_both_small(&mut self, fail: Label, lhs: ArgVal, a: Gp, rhs: ArgVal, b: Gp) {
         assert_ne!(ARG1, a);
         assert_ne!(ARG1, b);
 
         if self.always_small(lhs) && self.always_small(rhs) {
-            return Ok(());
+            return;
         }
 
         if self.always_one_of(lhs, type_id::NUMBER) && self.always_one_of(rhs, type_id::NUMBER) {
             if self.always_small(rhs) {
-                self.asm.emit(|e| e.test_ri(a.r8(), TAG_PRIMARY_LIST))?;
+                self.asm.emit(|e| e.test_ri(a.r8(), TAG_PRIMARY_LIST));
             } else if self.always_small(lhs) {
-                self.asm.emit(|e| e.test_ri(b.r8(), TAG_PRIMARY_LIST))?;
+                self.asm.emit(|e| e.test_ri(b.r8(), TAG_PRIMARY_LIST));
             } else if a != RET && b != RET {
-                self.asm.emit(|e| e.mov_rr(RETD, a.r32()))?;
-                self.asm.emit(|e| e.and_rr(RETD, b.r32()))?;
-                self.asm.emit(|e| e.test_ri(RETB, TAG_PRIMARY_LIST))?;
+                self.asm.emit(|e| e.mov_rr(RETD, a.r32()));
+                self.asm.emit(|e| e.and_rr(RETD, b.r32()));
+                self.asm.emit(|e| e.test_ri(RETB, TAG_PRIMARY_LIST));
             } else {
-                self.asm.emit(|e| e.mov_rr(ARG1D, a.r32()))?;
-                self.asm.emit(|e| e.and_rr(ARG1D, b.r32()))?;
-                self.asm.emit(|e| e.test_ri(ARG1.r8(), TAG_PRIMARY_LIST))?;
+                self.asm.emit(|e| e.mov_rr(ARG1D, a.r32()));
+                self.asm.emit(|e| e.and_rr(ARG1D, b.r32()));
+                self.asm.emit(|e| e.test_ri(ARG1.r8(), TAG_PRIMARY_LIST));
             }
-            self.asm.short_jcc(arinsal_x64::enc::CondCode::E, fail)?;
+            self.asm.short_jcc(arinsal_x64::enc::CondCode::E, fail);
         } else if self.always_small(lhs) {
             if a == RET || b == RET {
-                self.emit_is_small(fail, rhs, b)?;
+                self.emit_is_small(fail, rhs, b);
             } else {
-                self.asm.emit(|e| e.mov_rr(RETD, b.r32()))?;
-                self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK))?;
-                self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL))?;
-                self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail)?;
+                self.asm.emit(|e| e.mov_rr(RETD, b.r32()));
+                self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK));
+                self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL));
+                self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail);
             }
         } else if self.always_small(rhs) {
             if a == RET || b == RET {
-                self.emit_is_small(fail, lhs, a)?;
+                self.emit_is_small(fail, lhs, a);
             } else {
-                self.asm.emit(|e| e.mov_rr(RETD, a.r32()))?;
-                self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK))?;
-                self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL))?;
-                self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail)?;
+                self.asm.emit(|e| e.mov_rr(RETD, a.r32()));
+                self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK));
+                self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL));
+                self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail);
             }
         } else if a != RET && b != RET {
-            self.asm.emit(|e| e.mov_rr(RETD, a.r32()))?;
-            self.asm.emit(|e| e.and_rr(RETD, b.r32()))?;
-            self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK))?;
-            self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL))?;
-            self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail)?;
+            self.asm.emit(|e| e.mov_rr(RETD, a.r32()));
+            self.asm.emit(|e| e.and_rr(RETD, b.r32()));
+            self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK));
+            self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL));
+            self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail);
         } else {
-            self.asm.emit(|e| e.mov_rr(ARG1D, a.r32()))?;
-            self.asm.emit(|e| e.and_rr(ARG1D, b.r32()))?;
-            self.asm.emit(|e| e.and_ri(ARG1D, TAG_IMMED1_MASK))?;
-            self.asm.emit(|e| e.cmp_ri(ARG1D, TAG_IMMED1_SMALL))?;
-            self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail)?;
+            self.asm.emit(|e| e.mov_rr(ARG1D, a.r32()));
+            self.asm.emit(|e| e.and_rr(ARG1D, b.r32()));
+            self.asm.emit(|e| e.and_ri(ARG1D, TAG_IMMED1_MASK));
+            self.asm.emit(|e| e.cmp_ri(ARG1D, TAG_IMMED1_SMALL));
+            self.asm.short_jcc(arinsal_x64::enc::CondCode::NE, fail);
         }
-
-        Ok(())
     }
 }
 
@@ -777,7 +739,7 @@ impl BeamModuleAssembler {
         error_mfa: &'static ErtsCodeMfa,
         need_div: bool,
         need_rem: bool,
-    ) -> Result<(), AsmError> {
+    ) {
         let generic_div = self.asm.new_label();
         let next = self.asm.new_label();
         let mut need_generic = true;
@@ -786,102 +748,101 @@ impl BeamModuleAssembler {
         } else {
             0
         };
-        self.mov_arg_to_reg(enc::RAX, lhs)?;
+        self.mov_arg_to_reg(enc::RAX, lhs);
 
         if divisor != 0 && divisor != -1 {
             if self.always_small(lhs) {
                 need_generic = false;
             } else if self.always_one_of(lhs, type_id::NUMBER) {
-                self.asm.emit(|e| e.test_ri(enc::AL, TAG_PRIMARY_LIST))?;
-                self.asm.short_jcc(CondCode::E, generic_div)?;
+                self.asm.emit(|e| e.test_ri(enc::AL, TAG_PRIMARY_LIST));
+                self.asm.short_jcc(CondCode::E, generic_div);
             } else {
-                self.asm.emit(|e| e.mov_rr(ARG2D, enc::EAX))?;
-                self.asm.emit(|e| e.and_ri(ARG2D, TAG_IMMED1_MASK))?;
-                self.asm.emit(|e| e.cmp_ri(ARG2D, TAG_IMMED1_SMALL))?;
-                self.asm.short_jcc(CondCode::NE, generic_div)?;
+                self.asm.emit(|e| e.mov_rr(ARG2D, enc::EAX));
+                self.asm.emit(|e| e.and_ri(ARG2D, TAG_IMMED1_MASK));
+                self.asm.emit(|e| e.cmp_ri(ARG2D, TAG_IMMED1_SMALL));
+                self.asm.short_jcc(CondCode::NE, generic_div);
             }
 
             if is_power_of_two(divisor) && self.get_clamped_range(lhs).0 >= 0 {
                 let trailing_bits = (divisor as u64).trailing_zeros() as i64;
                 if need_rem {
                     let mask = (1_u64 << (trailing_bits + TAG_IMMED1_SIZE)) - 1;
-                    self.asm.mov_imm(enc::RDX, mask)?;
-                    self.asm.emit(|e| e.and_rr(enc::RDX, enc::RAX))?;
+                    self.asm.mov_imm(enc::RDX, mask);
+                    self.asm.emit(|e| e.and_rr(enc::RDX, enc::RAX));
                 }
                 if need_div {
-                    self.asm.emit(|e| e.shr_ri(enc::RAX, trailing_bits))?;
-                    self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL))?;
+                    self.asm.emit(|e| e.shr_ri(enc::RAX, trailing_bits));
+                    self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL));
                 }
             } else if is_power_of_two(divisor) {
                 let shift = (divisor as u64).trailing_zeros() as i64;
                 let offset = (divisor - 1) << TAG_IMMED1_SIZE;
                 if need_rem {
-                    self.asm.emit(|e| e.mov_rr(enc::RDX, enc::RAX))?;
+                    self.asm.emit(|e| e.mov_rr(enc::RDX, enc::RAX));
                 }
                 // The bias toward zero feeds both results: the remainder is the
                 // dividend minus the biased, masked quotient.
                 if divisor == 2 {
-                    self.asm.emit(|e| e.mov_rr(ARG1, enc::RAX))?;
-                    self.asm.emit(|e| e.shr_ri(ARG1, 63))?;
-                    self.asm.emit(|e| e.add_rr(enc::RAX, ARG1))?;
+                    self.asm.emit(|e| e.mov_rr(ARG1, enc::RAX));
+                    self.asm.emit(|e| e.shr_ri(ARG1, 63));
+                    self.asm.emit(|e| e.add_rr(enc::RAX, ARG1));
                 } else {
                     if fits_i32(offset) {
                         self.asm
-                            .emit(|e| e.lea(ARG1, qword_ptr(enc::RAX, offset as i32)))?;
+                            .emit(|e| e.lea(ARG1, qword_ptr(enc::RAX, offset as i32)));
                     } else {
-                        self.asm.mov_imm(ARG1, offset as u64)?;
-                        self.asm.emit(|e| e.add_rr(ARG1, enc::RAX))?;
+                        self.asm.mov_imm(ARG1, offset as u64);
+                        self.asm.emit(|e| e.add_rr(ARG1, enc::RAX));
                     }
-                    self.asm.emit(|e| e.test_rr(enc::RAX, enc::RAX))?;
-                    self.asm
-                        .emit(|e| e.cmovcc_rr(CondCode::S, enc::RAX, ARG1))?;
+                    self.asm.emit(|e| e.test_rr(enc::RAX, enc::RAX));
+                    self.asm.emit(|e| e.cmovcc_rr(CondCode::S, enc::RAX, ARG1));
                 }
                 if need_rem {
                     let mask = u64::MAX << (shift + TAG_IMMED1_SIZE);
-                    self.asm.mov_imm(ARG1, mask)?;
-                    self.asm.emit(|e| e.and_rr(ARG1, enc::RAX))?;
-                    self.asm.emit(|e| e.sub_rr(enc::RDX, ARG1))?;
+                    self.asm.mov_imm(ARG1, mask);
+                    self.asm.emit(|e| e.and_rr(ARG1, enc::RAX));
+                    self.asm.emit(|e| e.sub_rr(enc::RDX, ARG1));
                 }
                 if need_div {
-                    self.asm.emit(|e| e.sar_ri(enc::RAX, shift))?;
-                    self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL))?;
+                    self.asm.emit(|e| e.sar_ri(enc::RAX, shift));
+                    self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL));
                 }
             } else {
-                self.asm.mov_imm(ARG6, divisor as u64)?;
-                self.asm.emit(|e| e.sar_ri(enc::RAX, TAG_IMMED1_SIZE))?;
-                self.asm.emit(|e| e.cqo())?;
-                self.asm.emit(|e| e.idiv_r(ARG6))?;
+                self.asm.mov_imm(ARG6, divisor as u64);
+                self.asm.emit(|e| e.sar_ri(enc::RAX, TAG_IMMED1_SIZE));
+                self.asm.emit(|e| e.cqo());
+                self.asm.emit(|e| e.idiv_r(ARG6));
                 if need_div {
-                    self.asm.emit(|e| e.shl_ri(enc::RAX, TAG_IMMED1_SIZE))?;
+                    self.asm.emit(|e| e.shl_ri(enc::RAX, TAG_IMMED1_SIZE));
                 }
                 if need_rem {
-                    self.asm.emit(|e| e.shl_ri(enc::RDX, TAG_IMMED1_SIZE))?;
+                    self.asm.emit(|e| e.shl_ri(enc::RDX, TAG_IMMED1_SIZE));
                 }
                 if need_div {
-                    self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL))?;
+                    self.asm.emit(|e| e.or_ri(enc::RAX, TAG_IMMED1_SMALL));
                 }
                 if need_rem {
-                    self.asm.emit(|e| e.or_ri(enc::RDX, TAG_IMMED1_SMALL))?;
+                    self.asm.emit(|e| e.or_ri(enc::RDX, TAG_IMMED1_SMALL));
                 }
             }
             if need_generic {
-                self.asm.short_jmp(next)?;
+                self.asm.short_jmp(next);
             }
         }
 
-        self.asm.bind(generic_div)?;
+        self.asm.bind(generic_div);
         if need_generic {
-            self.mov_arg_to_reg(ARG4, rhs)?;
-            self.asm.emit(|e| e.mov_rr(ARG1, enc::RAX))?;
-            if let Some(fail_label) = beam_label(self, fail)? {
-                safe_arith_fragment_call(self, GlobalLabels::IntDivRemGuardShared)?;
-                self.asm.jcc(CondCode::E, fail_label)?;
+            self.mov_arg_to_reg(ARG4, rhs);
+            self.asm.emit(|e| e.mov_rr(ARG1, enc::RAX));
+            if let Some(fail_label) = beam_label(self, fail) {
+                safe_arith_fragment_call(self, GlobalLabels::IntDivRemGuardShared);
+                self.asm.jcc(CondCode::E, fail_label);
             } else {
-                self.asm.mov_imm(ARG5, mfa_address(error_mfa))?;
-                safe_arith_fragment_call(self, GlobalLabels::IntDivRemBodyShared)?;
+                self.asm.mov_imm(ARG5, mfa_address(error_mfa));
+                safe_arith_fragment_call(self, GlobalLabels::IntDivRemBodyShared);
             }
         }
-        self.asm.bind(next)
+        self.asm.bind(next);
     }
 
     /// Emits Erlang `rem` and `div` into their two destination registers.
@@ -893,9 +854,9 @@ impl BeamModuleAssembler {
         fail: ArgVal,
         remainder: ArgVal,
         quotient: ArgVal,
-    ) -> Result<(), AsmError> {
-        self.emit_div_rem(fail, lhs, rhs, &REM_MFA, true, true)?;
-        self.mov_arg_from_reg(remainder, enc::RDX)?;
+    ) {
+        self.emit_div_rem(fail, lhs, rhs, &REM_MFA, true, true);
+        self.mov_arg_from_reg(remainder, enc::RDX);
         self.mov_arg_from_reg(quotient, enc::RAX)
     }
 
@@ -908,66 +869,48 @@ impl BeamModuleAssembler {
         fail: ArgVal,
         quotient: ArgVal,
         remainder: ArgVal,
-    ) -> Result<(), AsmError> {
-        self.emit_div_rem(fail, lhs, rhs, &DIV_MFA, true, true)?;
-        self.mov_arg_from_reg(quotient, enc::RAX)?;
+    ) {
+        self.emit_div_rem(fail, lhs, rhs, &DIV_MFA, true, true);
+        self.mov_arg_from_reg(quotient, enc::RAX);
         self.mov_arg_from_reg(remainder, enc::RDX)
     }
 
     /// Emits integer division, omitting the remainder result when unused.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:850-859 (emit_i_int_div), OTP-29.1.1.
-    pub fn emit_i_int_div(
-        &mut self,
-        fail: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        quotient: ArgVal,
-    ) -> Result<(), AsmError> {
-        self.emit_div_rem(fail, lhs, rhs, &DIV_MFA, true, false)?;
+    pub fn emit_i_int_div(&mut self, fail: ArgVal, lhs: ArgVal, rhs: ArgVal, quotient: ArgVal) {
+        self.emit_div_rem(fail, lhs, rhs, &DIV_MFA, true, false);
         self.mov_arg_from_reg(quotient, enc::RAX)
     }
 
     /// Emits integer remainder, omitting the quotient result when unused.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:861-870 (emit_i_rem), OTP-29.1.1.
-    pub fn emit_i_rem(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        fail: ArgVal,
-        remainder: ArgVal,
-    ) -> Result<(), AsmError> {
-        self.emit_div_rem(fail, lhs, rhs, &REM_MFA, false, true)?;
+    pub fn emit_i_rem(&mut self, lhs: ArgVal, rhs: ArgVal, fail: ArgVal, remainder: ArgVal) {
+        self.emit_div_rem(fail, lhs, rhs, &REM_MFA, false, true);
         self.mov_arg_from_reg(remainder, enc::RDX)
     }
 
     /// Emits mixed integer/float division using `erts_mixed_div`.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:872-913 (emit_i_m_div), OTP-29.1.1.
-    pub fn emit_i_m_div(
-        &mut self,
-        fail: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    pub fn emit_i_m_div(&mut self, fail: ArgVal, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, lhs)?;
-        self.mov_arg_to_reg(ARG3, rhs)?;
-        self.asm.emit_enter_runtime(Update::NONE)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.runtime_call(addr(erts_mixed_div as *const ()))?;
-        self.asm.emit_leave_runtime(Update::NONE)?;
-        self.asm.emit_test_the_non_value(RET)?;
-        if let Some(fail_label) = beam_label(self, fail)? {
-            self.asm.jcc(CondCode::E, fail_label)?;
+        self.mov_arg_to_reg(ARG2, lhs);
+        self.mov_arg_to_reg(ARG3, rhs);
+        self.asm.emit_enter_runtime(Update::NONE);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.runtime_call(addr(erts_mixed_div as *const ()));
+        self.asm.emit_leave_runtime(Update::NONE);
+        self.asm.emit_test_the_non_value(RET);
+        if let Some(fail_label) = beam_label(self, fail) {
+            self.asm.jcc(CondCode::E, fail_label);
         } else {
-            self.asm.short_jcc(CondCode::NE, next)?;
-            self.mov_arg_to_reg(ARG2, lhs)?;
-            self.mov_arg_to_reg(ARG3, rhs)?;
-            self.mov_arg_from_reg(ArgVal::xreg(0), ARG2)?;
-            self.mov_arg_from_reg(ArgVal::xreg(1), ARG3)?;
-            self.emit_raise_exception_mfa(&DIV2_MFA)?;
+            self.asm.short_jcc(CondCode::NE, next);
+            self.mov_arg_to_reg(ARG2, lhs);
+            self.mov_arg_to_reg(ARG3, rhs);
+            self.mov_arg_from_reg(ArgVal::xreg(0), ARG2);
+            self.mov_arg_from_reg(ArgVal::xreg(1), ARG3);
+            self.emit_raise_exception_mfa(&DIV2_MFA);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 }
@@ -976,111 +919,111 @@ impl BeamGlobalAssembler {
     /// Shared guard fragment for band.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1273-1276
     // (emit_i_band_guard_shared), OTP-29.1.1.
-    pub(crate) fn emit_i_band_guard_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_band_guard_shared(&mut self) {
         self.emit_bitwise_fallback_guard(addr(erts_band as *const ()))
     }
 
     /// Shared body fragment for band.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1278-1282
     // (emit_i_band_body_shared), OTP-29.1.1.
-    pub(crate) fn emit_i_band_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_band_body_shared(&mut self) {
         self.emit_bitwise_fallback_body(addr(erts_band as *const ()), &BAND_MFA)
     }
 
     /// Shared guard fragment for bor.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1344-1349
     // (emit_i_bor_guard_shared), OTP-29.1.1.
-    pub(crate) fn emit_i_bor_guard_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_bor_guard_shared(&mut self) {
         self.emit_bitwise_fallback_guard(addr(erts_bor as *const ()))
     }
 
     /// Shared body fragment for bor.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1351-1355
     /// (emit_i_bor_body_shared), OTP-29.1.1.
-    pub(crate) fn emit_i_bor_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_bor_body_shared(&mut self) {
         self.emit_bitwise_fallback_body(addr(erts_bor as *const ()), &BOR_MFA)
     }
 
     /// Shared guard fragment for bxor.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1403-1408
     // (emit_i_bxor_guard_shared), OTP-29.1.1.
-    pub(crate) fn emit_i_bxor_guard_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_bxor_guard_shared(&mut self) {
         self.emit_bitwise_fallback_guard(addr(erts_bxor as *const ()))
     }
 
     /// Shared body fragment for bxor.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1411-1415
     // (emit_i_bxor_body_shared), OTP-29.1.1.
-    pub(crate) fn emit_i_bxor_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_bxor_body_shared(&mut self) {
         self.emit_bitwise_fallback_body(addr(erts_bxor as *const ()), &BXOR_MFA)
     }
 
     /// Shared guard fragment for bnot.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1476-1495
     // (emit_i_bnot_guard_shared), OTP-29.1.1.
-    pub(crate) fn emit_i_bnot_guard_shared(&mut self) -> Result<(), AsmError> {
-        self.asm.emit_enter_frame()?;
-        self.asm.emit(|e| e.xor_ri(RET, !TAG_IMMED1_MASK))?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.emit(|e| e.mov_rr(ARG2, RET))?;
-        self.asm.runtime_call(addr(erts_bnot as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.emit(|e| e.ret())
+    pub(crate) fn emit_i_bnot_guard_shared(&mut self) {
+        self.asm.emit_enter_frame();
+        self.asm.emit(|e| e.xor_ri(RET, !TAG_IMMED1_MASK));
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.emit(|e| e.mov_rr(ARG2, RET));
+        self.asm.runtime_call(addr(erts_bnot as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.emit(|e| e.ret());
     }
 
     /// Shared body fragment for bnot.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1498-1532
     // (emit_i_bnot_body_shared), OTP-29.1.1.
-    pub(crate) fn emit_i_bnot_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_bnot_body_shared(&mut self) {
         let error = self.asm.a.new_label();
-        self.asm.emit_enter_frame()?;
-        self.asm.emit(|e| e.xor_ri(RET, !TAG_IMMED1_MASK))?;
-        self.asm.emit_enter_runtime(Update::REDUCTIONS)?;
-        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), RET))?;
-        self.asm.emit(|e| e.mov_rr(ARG1, C_P))?;
-        self.asm.emit(|e| e.mov_rr(ARG2, RET))?;
-        self.asm.runtime_call(addr(erts_bnot as *const ()))?;
-        self.asm.emit_leave_runtime(Update::REDUCTIONS)?;
-        self.asm.emit_leave_frame()?;
-        self.asm.emit_test_the_non_value(RET)?;
-        self.asm.short_jcc(CondCode::E, error)?;
-        self.asm.emit(|e| e.ret())?;
-        self.asm.bind(error)?;
-        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)))?;
+        self.asm.emit_enter_frame();
+        self.asm.emit(|e| e.xor_ri(RET, !TAG_IMMED1_MASK));
+        self.asm.emit_enter_runtime(Update::REDUCTIONS);
+        self.asm.emit(|e| e.mov_mr(tmp_mem_q(0), RET));
+        self.asm.emit(|e| e.mov_rr(ARG1, C_P));
+        self.asm.emit(|e| e.mov_rr(ARG2, RET));
+        self.asm.runtime_call(addr(erts_bnot as *const ()));
+        self.asm.emit_leave_runtime(Update::REDUCTIONS);
+        self.asm.emit_leave_frame();
+        self.asm.emit_test_the_non_value(RET);
+        self.asm.short_jcc(CondCode::E, error);
+        self.asm.emit(|e| e.ret());
+        self.asm.bind(error);
+        self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1))?;
-        self.asm.mov_imm(ARG4, mfa_address(&BNOT_MFA))?;
-        self.asm.jmp(self.label(GlobalLabels::RaiseException))
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+        self.asm.mov_imm(ARG4, mfa_address(&BNOT_MFA));
+        self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
 
     /// Shared guard/body fragment for bsr.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1572-1577 (emit_i_bsr_guard_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_i_bsr_guard_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_bsr_guard_shared(&mut self) {
         self.emit_bitwise_fallback_guard(addr(erts_bsr as *const ()))
     }
 
     /// Shared body fragment for bsr.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1579-1583 (emit_i_bsr_body_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_i_bsr_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_bsr_body_shared(&mut self) {
         self.emit_bitwise_fallback_body(addr(erts_bsr as *const ()), &BSR_MFA)
     }
 
     /// Shared guard fragment for bsl.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1663-1668 (emit_i_bsl_guard_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_i_bsl_guard_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_bsl_guard_shared(&mut self) {
         self.emit_bitwise_fallback_guard(addr(erts_bsl as *const ()))
     }
 
     /// Shared body fragment for bsl.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1670-1684 (emit_i_bsl_body_shared),
     // OTP-29.1.1.
-    pub(crate) fn emit_i_bsl_body_shared(&mut self) -> Result<(), AsmError> {
+    pub(crate) fn emit_i_bsl_body_shared(&mut self) {
         self.emit_bitwise_fallback_body(addr(erts_bsl as *const ()), &BSL_MFA)
     }
 }
@@ -1097,7 +1040,7 @@ impl BeamModuleAssembler {
         src3: ArgVal,
         src4: ArgVal,
         dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    ) {
         let product_small = self.is_product_small_if_args_are_small(src1, src2);
         let sum_small = self.is_sum_small_if_args_are_small(src3, src4);
         let sometimes_small = !(src2.is_literal() || src4.is_literal());
@@ -1146,10 +1089,10 @@ impl BeamModuleAssembler {
             if fits_i32(increment)
                 && let Some(lea) = lea
             {
-                self.mov_arg_to_reg(RET, src1)?;
-                self.asm.emit(|e| e.lea(RET, lea))?;
-                self.mov_arg_from_reg(dst, RET)?;
-                return Ok(());
+                self.mov_arg_to_reg(RET, src1);
+                self.asm.emit(|e| e.lea(RET, lea));
+                self.mov_arg_from_reg(dst, RET);
+                return;
             }
         }
 
@@ -1160,84 +1103,84 @@ impl BeamModuleAssembler {
             && sum_small
         {
             if src2.is_small() {
-                self.mov_arg_to_reg(RET, src1)?;
-                self.asm.emit(|e| e.and_ri(RET, !TAG_IMMED1_MASK))?;
+                self.mov_arg_to_reg(RET, src1);
+                self.asm.emit(|e| e.and_ri(RET, !TAG_IMMED1_MASK));
                 if is_power_of_two(factor) {
-                    self.asm.emit(|e| e.shl_ri(RET, left_shift))?;
+                    self.asm.emit(|e| e.shl_ri(RET, left_shift));
                 } else {
-                    self.asm.mov_imm(ARG2, factor as u64)?;
-                    self.asm.emit(|e| e.imul_rr(RET, ARG2))?;
+                    self.asm.mov_imm(ARG2, factor as u64);
+                    self.asm.emit(|e| e.imul_rr(RET, ARG2));
                 }
             } else {
-                self.mov_arg_to_reg(RET, src1)?;
-                self.mov_arg_to_reg(ARG2, src2)?;
-                self.asm.emit(|e| e.and_ri(RET, !TAG_IMMED1_MASK))?;
-                self.asm.emit(|e| e.sar_ri(ARG2, TAG_IMMED1_SIZE))?;
-                self.asm.emit(|e| e.imul_rr(RET, ARG2))?;
+                self.mov_arg_to_reg(RET, src1);
+                self.mov_arg_to_reg(ARG2, src2);
+                self.asm.emit(|e| e.and_ri(RET, !TAG_IMMED1_MASK));
+                self.asm.emit(|e| e.sar_ri(ARG2, TAG_IMMED1_SIZE));
+                self.asm.emit(|e| e.imul_rr(RET, ARG2));
             }
             if increment_zero {
-                self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL))?;
+                self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
             } else {
-                self.mov_arg_to_reg(ARG2, src4)?;
-                self.asm.emit(|e| e.add_rr(RET, ARG2))?;
+                self.mov_arg_to_reg(ARG2, src4);
+                self.asm.emit(|e| e.add_rr(RET, ARG2));
             }
             return self.mov_arg_from_reg(dst, RET);
         }
 
         let next = self.asm.new_label();
         let mixed = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, src1)?;
-        self.mov_arg_to_reg(ARG3, src2)?;
+        self.mov_arg_to_reg(ARG2, src1);
+        self.mov_arg_to_reg(ARG3, src2);
         if !increment_zero {
-            self.mov_arg_to_reg(ARG4, src4)?;
+            self.mov_arg_to_reg(ARG4, src4);
         }
         if sometimes_small {
             if src2.is_small() {
-                self.emit_are_both_small(mixed, src1, ARG2, src4, ARG4)?;
-                self.asm.emit(|e| e.mov_rr(RET, ARG2))?;
-                self.asm.mov_imm(ARG5, factor as u64)?;
+                self.emit_are_both_small(mixed, src1, ARG2, src4, ARG4);
+                self.asm.emit(|e| e.mov_rr(RET, ARG2));
+                self.asm.mov_imm(ARG5, factor as u64);
             } else {
                 if increment_zero {
-                    self.emit_are_both_small(mixed, src1, ARG2, src2, ARG3)?;
+                    self.emit_are_both_small(mixed, src1, ARG2, src2, ARG3);
                 } else if self.always_small(src1) {
-                    self.emit_are_both_small(mixed, src2, ARG3, src4, ARG4)?;
+                    self.emit_are_both_small(mixed, src2, ARG3, src4, ARG4);
                 } else {
-                    self.asm.emit(|e| e.mov_rr(RETD, ARG2D))?;
-                    self.asm.emit(|e| e.and_rr(RETD, ARG3D))?;
-                    self.asm.emit(|e| e.and_rr(RETD, ARG4D))?;
+                    self.asm.emit(|e| e.mov_rr(RETD, ARG2D));
+                    self.asm.emit(|e| e.and_rr(RETD, ARG3D));
+                    self.asm.emit(|e| e.and_rr(RETD, ARG4D));
                     if self.always_one_of(src1, type_id::INTEGER | type_id::ALWAYS_BOXED)
                         && self.always_one_of(src2, type_id::INTEGER | type_id::ALWAYS_BOXED)
                         && self.always_one_of(src4, type_id::INTEGER | type_id::ALWAYS_BOXED)
                     {
-                        self.asm.emit_is_not_boxed(mixed, RET, Distance::Short)?;
+                        self.asm.emit_is_not_boxed(mixed, RET, Distance::Short);
                     } else {
-                        self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK))?;
-                        self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL))?;
-                        self.asm.short_jcc(CondCode::NE, mixed)?;
+                        self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK));
+                        self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL));
+                        self.asm.short_jcc(CondCode::NE, mixed);
                     }
                 }
-                self.asm.emit(|e| e.mov_rr(RET, ARG2))?;
-                self.asm.emit(|e| e.mov_rr(ARG5, ARG3))?;
-                self.asm.emit(|e| e.sar_ri(ARG5, TAG_IMMED1_SIZE))?;
+                self.asm.emit(|e| e.mov_rr(RET, ARG2));
+                self.asm.emit(|e| e.mov_rr(ARG5, ARG3));
+                self.asm.emit(|e| e.sar_ri(ARG5, TAG_IMMED1_SIZE));
             }
-            self.asm.emit(|e| e.and_ri(RET, !TAG_IMMED1_MASK))?;
-            self.asm.emit(|e| e.imul_rr(RET, ARG5))?;
+            self.asm.emit(|e| e.and_ri(RET, !TAG_IMMED1_MASK));
+            self.asm.emit(|e| e.imul_rr(RET, ARG5));
             if !product_small {
-                self.asm.short_jcc(CondCode::O, mixed)?;
+                self.asm.short_jcc(CondCode::O, mixed);
             }
             if increment_zero {
-                self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL))?;
+                self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
             } else {
-                self.asm.emit(|e| e.add_rr(RET, ARG4))?;
+                self.asm.emit(|e| e.add_rr(RET, ARG4));
                 if !sum_small {
-                    self.asm.short_jcc(CondCode::O, mixed)?;
+                    self.asm.short_jcc(CondCode::O, mixed);
                 }
             }
-            self.asm.short_jmp(next)?;
+            self.asm.short_jmp(next);
         }
 
-        self.asm.bind(mixed)?;
-        let fail_index = arg_label(fail)?;
+        self.asm.bind(mixed);
+        let fail_index = arg_label(fail);
         let guard = fail_index != 0;
         let fragment = match (guard, increment_zero) {
             (true, true) => GlobalLabels::MulGuardShared,
@@ -1245,256 +1188,230 @@ impl BeamModuleAssembler {
             (false, true) => GlobalLabels::MulBodyShared,
             (false, false) => GlobalLabels::MulAddBodyShared,
         };
-        safe_arith_fragment_call(self, fragment)?;
+        safe_arith_fragment_call(self, fragment);
         if guard {
-            let fail_label = self
-                .resolve_beam_label(fail_index)
-                .ok_or(AsmError::Operand("arithmetic fail label"))?;
-            self.asm.jcc(CondCode::E, fail_label)?;
+            let fail_label = self.resolve_beam_label(fail_index);
+            self.asm.jcc(CondCode::E, fail_label);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
     /// Emits tagged-small bitwise and with the generic runtime fragment.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1284-1342 (emit_i_band), OTP-29.1.1.
-    pub fn emit_i_band(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        fail: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    pub fn emit_i_band(&mut self, lhs: ArgVal, rhs: ArgVal, fail: ArgVal, dst: ArgVal) {
         if self.always_small(lhs) && self.always_small(rhs) {
-            self.mov_arg_to_reg(RET, lhs)?;
+            self.mov_arg_to_reg(RET, lhs);
             let raw = arg_term(self, rhs) as i64;
             if rhs.is_small() && arg_term(self, rhs) <= i32::MAX as u64 {
-                self.preserve_cache(&[RET], &[], |m| m.asm.emit(|e| e.and_ri(RETD, raw)))?;
+                self.preserve_cache(&[RET], &[], |m| {
+                    m.asm.emit(|e| e.and_ri(RETD, raw));
+                });
             } else if rhs.is_small() && fits_i32(raw) {
-                self.preserve_cache(&[RET], &[], |m| m.asm.emit(|e| e.and_ri(RET, raw)))?;
+                self.preserve_cache(&[RET], &[], |m| {
+                    m.asm.emit(|e| e.and_ri(RET, raw));
+                });
             } else {
-                self.mov_arg_to_reg(ARG2, rhs)?;
-                self.asm.emit(|e| e.and_rr(RET, ARG2))?;
+                self.mov_arg_to_reg(ARG2, rhs);
+                self.asm.emit(|e| e.and_rr(RET, ARG2));
             }
             return self.mov_arg_from_reg(dst, RET);
         }
 
         let generic = self.asm.new_label();
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, lhs)?;
-        self.mov_arg_to_reg(RET, rhs)?;
+        self.mov_arg_to_reg(ARG2, lhs);
+        self.mov_arg_to_reg(RET, rhs);
         if !rhs.is_literal() {
-            self.emit_are_both_small(generic, lhs, ARG2, rhs, RET)?;
-            self.asm.emit(|e| e.and_rr(RET, ARG2))?;
-            self.asm.short_jmp(next)?;
+            self.emit_are_both_small(generic, lhs, ARG2, rhs, RET);
+            self.asm.emit(|e| e.and_rr(RET, ARG2));
+            self.asm.short_jmp(next);
         }
-        self.asm.bind(generic)?;
-        if let Some(fail_label) = beam_label(self, fail)? {
-            safe_arith_fragment_call(self, GlobalLabels::IBandGuardShared)?;
-            self.asm.jcc(CondCode::E, fail_label)?;
+        self.asm.bind(generic);
+        if let Some(fail_label) = beam_label(self, fail) {
+            safe_arith_fragment_call(self, GlobalLabels::IBandGuardShared);
+            self.asm.jcc(CondCode::E, fail_label);
         } else {
-            safe_arith_fragment_call(self, GlobalLabels::IBandBodyShared)?;
+            safe_arith_fragment_call(self, GlobalLabels::IBandBodyShared);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
     /// Emits tagged-small bitwise or with the generic runtime fragment.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1357-1401 (emit_i_bor), OTP-29.1.1.
-    pub fn emit_i_bor(
-        &mut self,
-        fail: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    pub fn emit_i_bor(&mut self, fail: ArgVal, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
         if self.always_small(lhs) && self.always_small(rhs) {
-            self.mov_arg_to_reg(RET, lhs)?;
+            self.mov_arg_to_reg(RET, lhs);
             let raw = arg_term(self, rhs) as i64;
             if rhs.is_immed() && fits_i32(raw) {
-                self.asm.emit(|e| e.or_ri(RET, raw))?;
+                self.asm.emit(|e| e.or_ri(RET, raw));
             } else {
-                self.mov_arg_to_reg(ARG2, rhs)?;
-                self.asm.emit(|e| e.or_rr(RET, ARG2))?;
+                self.mov_arg_to_reg(ARG2, rhs);
+                self.asm.emit(|e| e.or_rr(RET, ARG2));
             }
             return self.mov_arg_from_reg(dst, RET);
         }
 
         let generic = self.asm.new_label();
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, lhs)?;
-        self.mov_arg_to_reg(RET, rhs)?;
-        self.emit_are_both_small(generic, lhs, ARG2, rhs, RET)?;
-        self.asm.emit(|e| e.or_rr(RET, ARG2))?;
-        self.asm.short_jmp(next)?;
-        self.asm.bind(generic)?;
-        if let Some(fail_label) = beam_label(self, fail)? {
-            safe_arith_fragment_call(self, GlobalLabels::IBorGuardShared)?;
-            self.asm.jcc(CondCode::E, fail_label)?;
+        self.mov_arg_to_reg(ARG2, lhs);
+        self.mov_arg_to_reg(RET, rhs);
+        self.emit_are_both_small(generic, lhs, ARG2, rhs, RET);
+        self.asm.emit(|e| e.or_rr(RET, ARG2));
+        self.asm.short_jmp(next);
+        self.asm.bind(generic);
+        if let Some(fail_label) = beam_label(self, fail) {
+            safe_arith_fragment_call(self, GlobalLabels::IBorGuardShared);
+            self.asm.jcc(CondCode::E, fail_label);
         } else {
-            safe_arith_fragment_call(self, GlobalLabels::IBorBodyShared)?;
+            safe_arith_fragment_call(self, GlobalLabels::IBorBodyShared);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
     /// Emits tagged-small bitwise xor with the generic runtime fragment.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1417-1473 (emit_i_bxor), OTP-29.1.1.
-    pub fn emit_i_bxor(
-        &mut self,
-        fail: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    pub fn emit_i_bxor(&mut self, fail: ArgVal, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
         if self.always_small(lhs) && self.always_small(rhs) {
-            self.mov_arg_to_reg(RET, lhs)?;
+            self.mov_arg_to_reg(RET, lhs);
             let raw = arg_term(self, rhs) as i64;
             if rhs.is_immed() && fits_i32(raw) {
                 self.preserve_cache(&[RET], &[], |m| {
-                    m.asm.emit(|e| e.xor_ri(RET, raw & !TAG_IMMED1_SMALL))
-                })?;
+                    m.asm.emit(|e| e.xor_ri(RET, raw & !TAG_IMMED1_SMALL));
+                });
             } else {
-                self.mov_arg_to_reg(ARG2, rhs)?;
+                self.mov_arg_to_reg(ARG2, rhs);
                 self.preserve_cache(&[RET], &[], |m| {
-                    m.asm.emit(|e| e.xor_rr(RET, ARG2))?;
-                    m.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL))
-                })?;
+                    m.asm.emit(|e| e.xor_rr(RET, ARG2));
+                    {
+                        m.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
+                    }
+                });
             }
             return self.mov_arg_from_reg(dst, RET);
         }
 
         let generic = self.asm.new_label();
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, lhs)?;
-        self.mov_arg_to_reg(RET, rhs)?;
-        self.emit_are_both_small(generic, lhs, ARG2, rhs, RET)?;
-        self.asm.emit(|e| e.xor_rr(RET, ARG2))?;
-        self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL))?;
-        self.asm.short_jmp(next)?;
-        self.asm.bind(generic)?;
-        if let Some(fail_label) = beam_label(self, fail)? {
-            safe_arith_fragment_call(self, GlobalLabels::IBxorGuardShared)?;
-            self.asm.jcc(CondCode::E, fail_label)?;
+        self.mov_arg_to_reg(ARG2, lhs);
+        self.mov_arg_to_reg(RET, rhs);
+        self.emit_are_both_small(generic, lhs, ARG2, rhs, RET);
+        self.asm.emit(|e| e.xor_rr(RET, ARG2));
+        self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
+        self.asm.short_jmp(next);
+        self.asm.bind(generic);
+        if let Some(fail_label) = beam_label(self, fail) {
+            safe_arith_fragment_call(self, GlobalLabels::IBxorGuardShared);
+            self.asm.jcc(CondCode::E, fail_label);
         } else {
-            safe_arith_fragment_call(self, GlobalLabels::IBxorBodyShared)?;
+            safe_arith_fragment_call(self, GlobalLabels::IBxorBodyShared);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
     /// Emits tagged-small bitwise not with the generic runtime fragment.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1535-1570 (emit_i_bnot), OTP-29.1.1.
-    pub fn emit_i_bnot(&mut self, fail: ArgVal, src: ArgVal, dst: ArgVal) -> Result<(), AsmError> {
+    pub fn emit_i_bnot(&mut self, fail: ArgVal, src: ArgVal, dst: ArgVal) {
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(RET, src)?;
-        self.asm.emit(|e| e.xor_ri(RET, !TAG_IMMED1_MASK))?;
+        self.mov_arg_to_reg(RET, src);
+        self.asm.emit(|e| e.xor_ri(RET, !TAG_IMMED1_MASK));
         if self.always_one_of(src, type_id::NUMBER) {
-            self.asm.emit(|e| e.test_ri(RETB, TAG_PRIMARY_LIST))?;
-            self.asm.short_jcc(CondCode::NE, next)?;
+            self.asm.emit(|e| e.test_ri(RETB, TAG_PRIMARY_LIST));
+            self.asm.short_jcc(CondCode::NE, next);
         } else {
-            self.asm.emit(|e| e.mov_rr(ARG1D, RETD))?;
-            self.asm.emit(|e| e.and_ri(ARG1D, TAG_IMMED1_MASK))?;
-            self.asm.emit(|e| e.cmp_ri(ARG1D, TAG_IMMED1_SMALL))?;
-            self.asm.short_jcc(CondCode::E, next)?;
+            self.asm.emit(|e| e.mov_rr(ARG1D, RETD));
+            self.asm.emit(|e| e.and_ri(ARG1D, TAG_IMMED1_MASK));
+            self.asm.emit(|e| e.cmp_ri(ARG1D, TAG_IMMED1_SMALL));
+            self.asm.short_jcc(CondCode::E, next);
         }
-        if let Some(fail_label) = beam_label(self, fail)? {
-            safe_arith_fragment_call(self, GlobalLabels::IBnotGuardShared)?;
-            self.asm.jcc(CondCode::E, fail_label)?;
+        if let Some(fail_label) = beam_label(self, fail) {
+            safe_arith_fragment_call(self, GlobalLabels::IBnotGuardShared);
+            self.asm.jcc(CondCode::E, fail_label);
         } else {
-            safe_arith_fragment_call(self, GlobalLabels::IBnotBodyShared)?;
+            safe_arith_fragment_call(self, GlobalLabels::IBnotBodyShared);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
     /// Emits tagged-small arithmetic right shift with the BMI2 path and generic fallback.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1585-1661 (emit_i_bsr), OTP-29.1.1.
-    pub fn emit_i_bsr(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        fail: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    pub fn emit_i_bsr(&mut self, lhs: ArgVal, rhs: ArgVal, fail: ArgVal, dst: ArgVal) {
         let generic = self.asm.new_label();
         let next = self.asm.new_label();
         let mut need_generic = true;
         let mut need_register_load = true;
-        self.mov_arg_to_reg(ARG2, lhs)?;
+        self.mov_arg_to_reg(ARG2, lhs);
         if rhs.is_small() {
             let shift = arg_small_value(rhs);
             if shift >= 0 {
                 if self.always_small(lhs) {
                     need_generic = false;
                 } else {
-                    self.emit_is_small(generic, lhs, ARG2)?;
+                    self.emit_is_small(generic, lhs, ARG2);
                 }
-                self.asm.emit(|e| e.mov_rr(RET, ARG2))?;
-                self.asm.emit(|e| e.sar_ri(RET, shift.min(63)))?;
-                self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL))?;
+                self.asm.emit(|e| e.mov_rr(RET, ARG2));
+                self.asm.emit(|e| e.sar_ri(RET, shift.min(63)));
+                self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
                 if need_generic {
-                    self.asm.short_jmp(next)?;
+                    self.asm.short_jmp(next);
                 }
             }
         } else if BeamAssembler::has_cpu_feature(CpuFeature::Bmi2) {
-            self.mov_arg_to_reg(RET, rhs)?;
+            self.mov_arg_to_reg(RET, rhs);
             need_register_load = false;
-            self.emit_are_both_small(generic, lhs, ARG2, rhs, RET)?;
-            self.asm.emit(|e| e.mov_rr(ARG1, RET))?;
-            self.asm.emit(|e| e.sar_ri(ARG1, TAG_IMMED1_SIZE))?;
-            self.asm.jcc(CondCode::S, generic)?;
-            self.asm.mov_imm(RET, 63)?;
-            self.asm.emit(|e| e.cmp_rr(ARG1, RET))?;
-            self.asm.emit(|e| e.cmovcc_rr(CondCode::A, ARG1, RET))?;
-            self.asm.emit(|e| e.sarx_rrr(RET, ARG2, ARG1))?;
-            self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL))?;
-            self.asm.short_jmp(next)?;
+            self.emit_are_both_small(generic, lhs, ARG2, rhs, RET);
+            self.asm.emit(|e| e.mov_rr(ARG1, RET));
+            self.asm.emit(|e| e.sar_ri(ARG1, TAG_IMMED1_SIZE));
+            self.asm.jcc(CondCode::S, generic);
+            self.asm.mov_imm(RET, 63);
+            self.asm.emit(|e| e.cmp_rr(ARG1, RET));
+            self.asm.emit(|e| e.cmovcc_rr(CondCode::A, ARG1, RET));
+            self.asm.emit(|e| e.sarx_rrr(RET, ARG2, ARG1));
+            self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
+            self.asm.short_jmp(next);
         }
-        self.asm.bind(generic)?;
+        self.asm.bind(generic);
         if need_generic {
             if need_register_load {
-                self.mov_arg_to_reg(RET, rhs)?;
+                self.mov_arg_to_reg(RET, rhs);
             }
-            if let Some(fail_label) = beam_label(self, fail)? {
-                safe_arith_fragment_call(self, GlobalLabels::IBsrGuardShared)?;
-                self.asm.jcc(CondCode::E, fail_label)?;
+            if let Some(fail_label) = beam_label(self, fail) {
+                safe_arith_fragment_call(self, GlobalLabels::IBsrGuardShared);
+                self.asm.jcc(CondCode::E, fail_label);
             } else {
-                safe_arith_fragment_call(self, GlobalLabels::IBsrBodyShared)?;
+                safe_arith_fragment_call(self, GlobalLabels::IBsrBodyShared);
             }
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 
     /// Emits tagged-small left shift with the LZCNT overflow analysis and generic fallback.
     // Port of erts/emulator/beam/jit/x86/instr_arith.cpp:1686-1817 (emit_i_bsl), OTP-29.1.1.
-    pub fn emit_i_bsl(
-        &mut self,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        fail: ArgVal,
-        dst: ArgVal,
-    ) -> Result<(), AsmError> {
+    pub fn emit_i_bsl(&mut self, lhs: ArgVal, rhs: ArgVal, fail: ArgVal, dst: ArgVal) {
         if self.is_bsl_small(lhs, rhs) {
-            self.mov_arg_to_reg(RET, lhs)?;
-            self.asm.emit(|e| e.xor_ri(RET, TAG_IMMED1_MASK))?;
+            self.mov_arg_to_reg(RET, lhs);
+            self.asm.emit(|e| e.xor_ri(RET, TAG_IMMED1_MASK));
             if rhs.is_small() {
-                self.asm.emit(|e| e.shl_ri(RET, arg_small_value(rhs)))?;
+                self.asm.emit(|e| e.shl_ri(RET, arg_small_value(rhs)));
             } else {
-                self.mov_arg_to_reg(enc::RCX, rhs)?;
-                self.asm.emit(|e| e.shr_ri(enc::RCX, TAG_IMMED1_SIZE))?;
-                self.asm.emit(|e| e.shl_rr(RET, enc::CL))?;
+                self.mov_arg_to_reg(enc::RCX, rhs);
+                self.asm.emit(|e| e.shr_ri(enc::RCX, TAG_IMMED1_SIZE));
+                self.asm.emit(|e| e.shl_rr(RET, enc::CL));
             }
-            self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL))?;
+            self.asm.emit(|e| e.or_ri(RET, TAG_IMMED1_SMALL));
             return self.mov_arg_from_reg(dst, RET);
         }
 
         let mut inline_shift = BeamAssembler::has_cpu_feature(CpuFeature::Lzcnt);
         let generic = self.asm.new_label();
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(ARG2, lhs)?;
-        self.mov_arg_to_reg(RET, rhs)?;
+        self.mov_arg_to_reg(ARG2, lhs);
+        self.mov_arg_to_reg(RET, rhs);
         if lhs.is_immed() && rhs.is_immed()
             || lhs.is_literal()
             || rhs.is_literal()
@@ -1509,15 +1426,15 @@ impl BeamModuleAssembler {
 
         if inline_shift {
             let shift_limit = if lhs.is_register() {
-                self.asm.emit(|e| e.mov_rr(ARG1, ARG2))?;
-                self.asm.emit(|e| e.mov_rr(ARG3, ARG2))?;
-                self.asm.emit(|e| e.xor_ri(ARG3, !TAG_IMMED1_MASK))?;
-                self.asm.emit(|e| e.cmovcc_rr(CondCode::NS, ARG1, ARG3))?;
-                self.asm.emit(|e| e.lzcnt_rr(ARG3, ARG1))?;
+                self.asm.emit(|e| e.mov_rr(ARG1, ARG2));
+                self.asm.emit(|e| e.mov_rr(ARG3, ARG2));
+                self.asm.emit(|e| e.xor_ri(ARG3, !TAG_IMMED1_MASK));
+                self.asm.emit(|e| e.cmovcc_rr(CondCode::NS, ARG1, ARG3));
+                self.asm.emit(|e| e.lzcnt_rr(ARG3, ARG1));
                 if !self.always_small(lhs) {
-                    self.asm.emit(|e| e.and_ri(ARG1D, TAG_IMMED1_MASK))?;
-                    self.asm.emit(|e| e.cmp_ri(ARG1D, TAG_IMMED1_SMALL))?;
-                    self.asm.short_jcc(CondCode::NE, generic)?;
+                    self.asm.emit(|e| e.and_ri(ARG1D, TAG_IMMED1_MASK));
+                    self.asm.emit(|e| e.cmp_ri(ARG1D, TAG_IMMED1_SMALL));
+                    self.asm.short_jcc(CondCode::NE, generic);
                 }
                 ARG3
             } else {
@@ -1531,58 +1448,58 @@ impl BeamModuleAssembler {
                     value.leading_zeros()
                 };
                 if rhs.is_register() {
-                    self.mov_arg_to_reg(enc::RCX, rhs)?;
-                    self.asm.emit(|e| e.xor_ri(enc::RCX, TAG_IMMED1_SMALL))?;
-                    self.asm.emit(|e| e.ror_ri(enc::RCX, TAG_IMMED1_SIZE))?;
-                    self.asm.emit(|e| e.cmp_ri(enc::RCX, i64::from(leading)))?;
-                    self.asm.short_jcc(CondCode::AE, generic)?;
-                    self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK))?;
-                    self.asm.emit(|e| e.shl_rr(ARG2, enc::CL))?;
+                    self.mov_arg_to_reg(enc::RCX, rhs);
+                    self.asm.emit(|e| e.xor_ri(enc::RCX, TAG_IMMED1_SMALL));
+                    self.asm.emit(|e| e.ror_ri(enc::RCX, TAG_IMMED1_SIZE));
+                    self.asm.emit(|e| e.cmp_ri(enc::RCX, i64::from(leading)));
+                    self.asm.short_jcc(CondCode::AE, generic);
+                    self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK));
+                    self.asm.emit(|e| e.shl_rr(ARG2, enc::CL));
                 } else {
                     unreachable!("only register RHS reaches inline constant LHS")
                 }
                 self.asm
-                    .emit(|e| e.lea(RET, qword_ptr(ARG2, TAG_IMMED1_SMALL as i32)))?;
-                self.asm.short_jmp(next)?;
-                self.asm.bind(generic)?;
-                if let Some(fail_label) = beam_label(self, fail)? {
-                    safe_arith_fragment_call(self, GlobalLabels::IBslGuardShared)?;
-                    self.asm.jcc(CondCode::E, fail_label)?;
+                    .emit(|e| e.lea(RET, qword_ptr(ARG2, TAG_IMMED1_SMALL as i32)));
+                self.asm.short_jmp(next);
+                self.asm.bind(generic);
+                if let Some(fail_label) = beam_label(self, fail) {
+                    safe_arith_fragment_call(self, GlobalLabels::IBslGuardShared);
+                    self.asm.jcc(CondCode::E, fail_label);
                 } else {
-                    safe_arith_fragment_call(self, GlobalLabels::IBslBodyShared)?;
+                    safe_arith_fragment_call(self, GlobalLabels::IBslBodyShared);
                 }
-                self.asm.bind(next)?;
+                self.asm.bind(next);
                 return self.mov_arg_from_reg(dst, RET);
             };
 
             if rhs.is_register() {
-                self.mov_arg_to_reg(enc::RCX, rhs)?;
-                self.asm.emit(|e| e.xor_ri(enc::RCX, TAG_IMMED1_SMALL))?;
-                self.asm.emit(|e| e.ror_ri(enc::RCX, TAG_IMMED1_SIZE))?;
-                self.asm.emit(|e| e.cmp_rr(enc::RCX, shift_limit))?;
-                self.asm.short_jcc(CondCode::AE, generic)?;
-                self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK))?;
-                self.asm.emit(|e| e.shl_rr(ARG2, enc::CL))?;
+                self.mov_arg_to_reg(enc::RCX, rhs);
+                self.asm.emit(|e| e.xor_ri(enc::RCX, TAG_IMMED1_SMALL));
+                self.asm.emit(|e| e.ror_ri(enc::RCX, TAG_IMMED1_SIZE));
+                self.asm.emit(|e| e.cmp_rr(enc::RCX, shift_limit));
+                self.asm.short_jcc(CondCode::AE, generic);
+                self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK));
+                self.asm.emit(|e| e.shl_rr(ARG2, enc::CL));
             } else {
                 let shift_count = arg_small_value(rhs);
-                self.asm.emit(|e| e.cmp_ri(shift_limit, shift_count))?;
-                self.asm.short_jcc(CondCode::BE, generic)?;
-                self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK))?;
-                self.asm.emit(|e| e.shl_ri(ARG2, shift_count))?;
+                self.asm.emit(|e| e.cmp_ri(shift_limit, shift_count));
+                self.asm.short_jcc(CondCode::BE, generic);
+                self.asm.emit(|e| e.and_ri(ARG2, !TAG_IMMED1_MASK));
+                self.asm.emit(|e| e.shl_ri(ARG2, shift_count));
             }
             self.asm
-                .emit(|e| e.lea(RET, qword_ptr(ARG2, TAG_IMMED1_SMALL as i32)))?;
-            self.asm.short_jmp(next)?;
+                .emit(|e| e.lea(RET, qword_ptr(ARG2, TAG_IMMED1_SMALL as i32)));
+            self.asm.short_jmp(next);
         }
 
-        self.asm.bind(generic)?;
-        if let Some(fail_label) = beam_label(self, fail)? {
-            safe_arith_fragment_call(self, GlobalLabels::IBslGuardShared)?;
-            self.asm.jcc(CondCode::E, fail_label)?;
+        self.asm.bind(generic);
+        if let Some(fail_label) = beam_label(self, fail) {
+            safe_arith_fragment_call(self, GlobalLabels::IBslGuardShared);
+            self.asm.jcc(CondCode::E, fail_label);
         } else {
-            safe_arith_fragment_call(self, GlobalLabels::IBslBodyShared)?;
+            safe_arith_fragment_call(self, GlobalLabels::IBslBodyShared);
         }
-        self.asm.bind(next)?;
+        self.asm.bind(next);
         self.mov_arg_from_reg(dst, RET)
     }
 }
@@ -1754,16 +1671,16 @@ mod tests {
     fn module_block_matches(
         block: &[String],
         mfa: Option<&'static ErtsCodeMfa>,
-        emit: impl FnOnce(&mut BeamModuleAssembler) -> Result<(), AsmError>,
+        emit: impl FnOnce(&mut BeamModuleAssembler),
     ) -> bool {
-        module_block_matches_after(block, mfa, |_| Ok(()), emit)
+        module_block_matches_after(block, mfa, |_| {}, emit)
     }
 
     fn module_block_matches_after(
         block: &[String],
         mfa: Option<&'static ErtsCodeMfa>,
-        setup: impl FnOnce(&mut BeamModuleAssembler) -> Result<(), AsmError>,
-        emit: impl FnOnce(&mut BeamModuleAssembler) -> Result<(), AsmError>,
+        setup: impl FnOnce(&mut BeamModuleAssembler),
+        emit: impl FnOnce(&mut BeamModuleAssembler),
     ) -> bool {
         let Some(expected) = expected_arith_bytes(block, mfa) else {
             return false;
@@ -1774,21 +1691,13 @@ mod tests {
             .map(|(index, _)| Some(0x10000 + index * 16))
             .collect();
         let mut assembler = BeamModuleAssembler::with_fragment_addresses(4, addresses);
-        if setup(&mut assembler).is_err() {
-            return false;
-        }
+        setup(&mut assembler);
         let start = assembler.asm.a.offset();
-        if emit(&mut assembler).is_err() {
-            return false;
-        }
+        emit(&mut assembler);
         let body_len = assembler.asm.a.offset();
         for index in 1..4 {
-            let Some(label) = assembler.resolve_beam_label(index) else {
-                return false;
-            };
-            if assembler.asm.bind(label).is_err() {
-                return false;
-            }
+            let label = assembler.resolve_beam_label(index);
+            assembler.asm.bind(label);
         }
         for (index, _) in crate::x86::beam_asm_global::GLOBAL_LABELS
             .iter()
@@ -1796,9 +1705,7 @@ mod tests {
         {
             let address = 0x10000 + index * 16;
             let label = assembler.resolve_fragment(address);
-            if assembler.asm.bind(label).is_err() {
-                return false;
-            }
+            assembler.asm.bind(label);
         }
         let actual = &assembler.asm.a.bytes(Section::Code)[start..body_len];
         if actual != expected {
@@ -1812,7 +1719,7 @@ mod tests {
     fn verify_helper_prefix(
         block: &[String],
         helper_start: usize,
-        emit: impl FnOnce(&mut BeamModuleAssembler, Label) -> Result<(), AsmError>,
+        emit: impl FnOnce(&mut BeamModuleAssembler, Label),
     ) -> bool {
         let Some(branch) = block.get(helper_start..).and_then(|tail| {
             tail.iter()
@@ -1861,9 +1768,7 @@ mod tests {
                 ..crate::common::types::ArgType::ANY
             });
         let fail = assembler.asm.new_label();
-        if emit(&mut assembler, fail).is_err() {
-            return false;
-        }
+        emit(&mut assembler, fail);
         let helper_len = assembler.asm.a.offset();
         let displacement = expected[prefix_bytes.len() + helper_len - 1] as i8 as isize;
         let target_offset = helper_len as isize + displacement;
@@ -1871,13 +1776,9 @@ mod tests {
             return false;
         }
         for _ in 0..(target_offset as usize - helper_len) {
-            if assembler.asm.emit(|e| e.nop()).is_err() {
-                return false;
-            }
+            assembler.asm.emit(|e| e.nop());
         }
-        if assembler.asm.bind(fail).is_err() {
-            return false;
-        }
+        assembler.asm.bind(fail);
 
         assembler.asm.a.bytes(Section::Code)[..helper_len]
             == expected[prefix_bytes.len()..prefix_bytes.len() + helper_len]

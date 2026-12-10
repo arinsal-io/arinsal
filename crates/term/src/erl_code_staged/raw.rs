@@ -1,5 +1,6 @@
 //! Port of erts/emulator/beam/erl_code_staged.h, OTP-29.1.1.
 
+use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::{self, NonNull};
@@ -117,6 +118,43 @@ impl<S: StagedObject> HashFunctions for Functions<S> {
                 bytes.fetch_sub(size_of::<Blob<S::Object>>(), Ordering::Relaxed);
             }
         }
+    }
+}
+
+/// `static ErtsStagedTable export_tables / fun_tables`: the storage of a file's staged table,
+/// built in place by its `*_init` function during `erl_init` and read directly afterwards.
+// Port of erts/emulator/beam/erl_code_staged.h (ERTS_CODE_STAGED_FUNC__(init), the
+// `export_tables`/`fun_tables` statics of export.c and erl_fun.c), OTP-29.1.1.
+pub struct StagedTableStatic<S: StagedObject>(UnsafeCell<MaybeUninit<StagedTable<S>>>);
+
+// SAFETY: `init` writes the storage once on the main thread during `erl_init` before any reader
+// or scheduler thread starts. After initialization the storage is never reassigned, and
+// `StagedTable` synchronizes mutations.
+unsafe impl<S: StagedObject> Sync for StagedTableStatic<S> {}
+
+impl<S: StagedObject> StagedTableStatic<S> {
+    /// Uninitialized storage, as a C static.
+    pub const fn new() -> Self {
+        Self(UnsafeCell::new(MaybeUninit::uninit()))
+    }
+
+    /// `staged_init`: build the tables in place.
+    pub fn init(&self) {
+        // SAFETY: the single init call runs in single-threaded `erl_init` before any reader.
+        unsafe { self.0.get().write(MaybeUninit::new(StagedTable::new())) };
+    }
+
+    /// The initialized table.
+    #[inline(always)]
+    pub fn get(&self) -> &StagedTable<S> {
+        // SAFETY: `init` ran during `erl_init` before any lookup or staging operation.
+        unsafe { (*self.0.get()).assume_init_ref() }
+    }
+}
+
+impl<S: StagedObject> Default for StagedTableStatic<S> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

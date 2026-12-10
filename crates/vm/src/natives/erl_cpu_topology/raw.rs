@@ -1,13 +1,15 @@
 //! Port of erts/emulator/beam/erl_cpu_topology.c, OTP-29.1.1.
 
 use super::{CpuTopologyData, EarlyTopologyCounts};
-use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexReadGuard, EthrRwMutexWriteGuard};
+use arinsal_alloc::ethread::{
+    ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexOptions, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
+};
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::OnceLock;
 
-static CPUINFO_RWMTX: OnceLock<ErtsRwMtx> = OnceLock::new();
+static CPUINFO_RWMTX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
 static CPU_TOPOLOGY: OnceLock<TopologyData> = OnceLock::new();
 
 /// The erl_cpu_topology.c statics: the counts `erts_early_init_cpu_topology` sets once and
@@ -40,10 +42,6 @@ pub(crate) fn topology_counts() -> EarlyTopologyCounts {
 // Port of erts/emulator/beam/erl_cpu_topology.c (cpu_bind_order before erts_init_cpu_topology),
 // OTP-29.1.1.
 pub(super) fn with_early_topology_data<R>(f: impl FnOnce(&mut CpuTopologyData) -> R) -> R {
-    assert!(
-        CPUINFO_RWMTX.get().is_none(),
-        "erts_init_cpu_topology has not run"
-    );
     let data = CPU_TOPOLOGY
         .get()
         .expect("erts_early_init_cpu_topology has run");
@@ -54,13 +52,11 @@ pub(super) fn with_early_topology_data<R>(f: impl FnOnce(&mut CpuTopologyData) -
 
 // Port of erts/emulator/beam/erl_cpu_topology.c (erts_init_cpu_topology), OTP-29.1.1.
 pub(super) fn init_cpuinfo_rwmtx() {
-    assert!(CPUINFO_RWMTX.set(ErtsRwMtx::new()).is_ok());
+    CPUINFO_RWMTX.init(EthrRwMutexOptions::default());
 }
 
 fn cpuinfo_rwmtx() -> Pin<&'static ErtsRwMtx> {
-    let lock = CPUINFO_RWMTX.get().expect("erts_init_cpu_topology has run");
-    // SAFETY: the initialized lock lives at the same address for the emulator lifetime.
-    unsafe { Pin::new_unchecked(lock) }
+    CPUINFO_RWMTX.get()
 }
 
 pub(crate) struct TopologyReadGuard(EthrRwMutexReadGuard<'static>);

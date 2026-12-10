@@ -1,10 +1,7 @@
-use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
+use arinsal_beamasm::beam_asm_global::BeamGlobalAssembler;
 use arinsal_beamjit::compile_module;
 use arinsal_difftest::child::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-
-static GLOBAL_ASSEMBLER: OnceLock<BeamGlobalAssembler> = OnceLock::new();
 
 #[cfg(feature = "bench-alloc-count")]
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
@@ -275,15 +272,8 @@ fn beamasm_compile_time_per_module() {
     }
 }
 
-/// The process-wide fragments (`ga`), built once as the VM builds them.
+/// The process-wide fragments (`bga`) that `beamasm_init` of the node `common::node()` started
+/// created; the caller holds that node (one runtime per OS process).
 pub(super) fn global_assembler() -> &'static BeamGlobalAssembler {
-    GLOBAL_ASSEMBLER.get_or_init(|| {
-        BeamGlobalAssembler::new(ProcessOffsets {
-            state: arinsal_vm::PROCESS_STATE_OFFSET as u32,
-            sig_qs_save: arinsal_vm::PROCESS_SIGQ_SAVE_OFFSET as u32,
-            message_term: arinsal_vm::ERTS_MESSAGE_TERM_OFFSET as u32,
-            def_arg_reg5: arinsal_vm::PROCESS_DEF_ARG_REG5_OFFSET as u32,
-        })
-        .unwrap()
-    })
+    arinsal_vm::nif_test_support::started_runtime_bga()
 }

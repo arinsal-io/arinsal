@@ -15,13 +15,12 @@ use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{MagicBin, Term, TermBuilder, TermError};
 use std::sync::atomic::Ordering;
 
-static PTAB_LIST_CONTINUE_EXPORT: std::sync::OnceLock<arinsal_term::ExportEntry> =
-    std::sync::OnceLock::new();
+static PTAB_LIST_CONTINUE_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
 /// Initialize the ptab module's hidden continuation export.
 // Port of erts/emulator/beam/erl_ptab.c:1319 (`erts_init_ptab`), OTP-29.1.1.
 pub(crate) fn init_trap_exports() {
-    crate::bif_traps::init_hidden_export(
+    crate::natives::bif::erts_init_trap_export(
         &PTAB_LIST_CONTINUE_EXPORT,
         "erlang",
         "ptab_list_continue",
@@ -31,9 +30,7 @@ pub(crate) fn init_trap_exports() {
 }
 
 fn ptab_list_continue_export() -> &'static arinsal_term::ExportEntry {
-    PTAB_LIST_CONTINUE_EXPORT
-        .get()
-        .expect("ptab_list_continue_export initialized by erl_init")
+    PTAB_LIST_CONTINUE_EXPORT.get()
 }
 const ERTS_PTAB_LIST_STATE_SIZE: usize = 64;
 /// `ERTS_PTAB_LIST_BIF_TAB_CHUNK_SIZE`.

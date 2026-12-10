@@ -4,11 +4,9 @@
 
 use rustix::fd::AsFd;
 use std::alloc::Layout;
-use std::cell::UnsafeCell;
 use std::ffi::{CStr, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
@@ -16,17 +14,6 @@ use arinsal_term::ptab::PTAB_INVALID_SLOT;
 use arinsal_term::{HeapAlloc, Term, TermError, copy_struct};
 
 use super::{Port, PortDataBlock};
-
-// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
-pub(super) fn publish_port(slot: &AtomicPtr<()>, port: crate::drv::PortRef, legacy: bool) {
-    let reserved = if legacy {
-        PTAB_INVALID_SLOT
-    } else {
-        std::ptr::null_mut()
-    };
-    debug_assert_eq!(slot.load(Ordering::Relaxed), reserved);
-    slot.store(port.into_raw().cast_mut().cast(), Ordering::Release);
-}
 
 // Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pix2intptr_ddrb), OTP-29.1.1.
 pub(super) fn with_port_slot<R>(slot: &AtomicPtr<()>, f: impl FnOnce(Option<&Port>) -> R) -> R {
@@ -39,13 +26,6 @@ pub(super) fn with_port_slot<R>(slot: &AtomicPtr<()>, f: impl FnOnce(Option<&Por
     f(unsafe { port.cast::<Port>().as_ref() })
 }
 
-/// `Port.common.u.release`, used after the port has been removed from the table.
-#[derive(Default)]
-pub(crate) struct PortRelease(UnsafeCell<crate::ErtsThrPrgrLaterOp>);
-
-// SAFETY: The port task's exit state gives one caller ownership of its release node.
-unsafe impl Sync for PortRelease {}
-
 // Port of erts/emulator/beam/erl_port_task.c (begin_port_cleanup), OTP-29.1.1.
 pub(super) fn schedule_release_port(port: &Port) {
     let ptr = std::ptr::from_ref(port).cast_mut();
@@ -56,7 +36,7 @@ pub(super) fn schedule_release_port(port: &Port) {
             crate::erts_schedule_misc_aux_work(1, schedule_release_port_aux, ptr.cast());
         }
     } else {
-        crate::erts_schedule_thr_prgr_later_op(release_port, ptr.cast(), port.release.0.get());
+        crate::erts_schedule_thr_prgr_later_op(release_port, ptr.cast(), port.release_op());
     }
 }
 
@@ -64,13 +44,14 @@ pub(super) fn schedule_release_port(port: &Port) {
 unsafe fn schedule_release_port_aux(arg: *mut c_void) {
     // SAFETY: the retained port is live until release_port drops the table reference.
     let port = unsafe { &*arg.cast::<Port>() };
-    crate::erts_schedule_thr_prgr_later_op(release_port, arg.cast(), port.release.0.get());
+    crate::erts_schedule_thr_prgr_later_op(release_port, arg.cast(), port.release_op());
 }
 
 // Port of erts/emulator/beam/erl_port_task.c (release_port), OTP-29.1.1.
 fn release_port(port: *mut ()) {
+    // erl_port.h (erts_port_dec_refc) on the table's reference.
     // SAFETY: The table's reference was transferred to this later op exactly once.
-    unsafe { Arc::decrement_strong_count(port.cast::<Port>()) };
+    drop(unsafe { crate::drv::PortRef::from_raw(port.cast::<Port>()) });
 }
 
 // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
@@ -103,12 +84,14 @@ pub(super) extern "C" fn release_and_flush_exit(port: &crate::drv::Port) -> ! {
 // Port of erts/emulator/beam/io.c:781 (driver_create_port), OTP-29.1.1.
 pub(super) fn publish_created_port(
     creator: &crate::drv::Port,
-    port: &crate::drv::PortRef,
-    publish: impl FnOnce() -> Option<crate::drv::PortRef>,
+    port: &crate::drv::ports::raw::NewPort,
+    new_element: impl FnOnce() -> Option<Term>,
+    publish: impl FnOnce(Term) -> Option<crate::drv::PortRef>,
 ) -> Option<crate::drv::PortRef> {
     // SAFETY: Called by driver_create_port inside the creator's locked callback, with
-    // a child just allocated from the creator's driver.
-    unsafe { creator.publish_created_port(port, publish) }
+    // a child just allocated from the creator's driver that is not used after a failed
+    // `new_element`.
+    unsafe { creator.publish_created_port(port, new_element, publish) }
 }
 
 /// `SET_CLOEXEC(fd)`: `fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)`.

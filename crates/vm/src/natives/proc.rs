@@ -822,7 +822,12 @@ impl<'a> InfoSource<'a> {
     /// Read `rp->common.id` for the items that need a process identifier.
     fn pid(self, caller: &Process) -> Pid {
         Pid::from_internal(arinsal_term::raw::term_from_bits(
-            self.read(caller).heap.abi.self_pid,
+            self.read(caller)
+                .heap
+                .abi
+                .common
+                .id
+                .load(std::sync::atomic::Ordering::Relaxed),
         ))
     }
 }
@@ -2045,7 +2050,12 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
     }
     // Port of erts/emulator/beam/erl_bif_info.c:1355 (`c_p->common.id == pid`), OTP-29.1.1.
     // The BIF process is `c_p`, not `esdp->current_process`.
-    let caller_is_target = target.tagged_word() == p.heap().abi.self_pid;
+    let caller_is_target = target.tagged_word()
+        == p.heap()
+            .abi
+            .common
+            .id
+            .load(std::sync::atomic::Ordering::Relaxed);
     if caller_is_target {
         match p.pi_maybe_flush_signals() {
             crate::process::FlushSignals::Done => {}

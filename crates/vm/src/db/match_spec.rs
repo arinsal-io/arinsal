@@ -58,7 +58,7 @@ pub struct MatchProgram(MagicBin);
 #[repr(C)]
 struct MatchProg {
     // Clauses point into this stable, private heap.
-    _heap: Box<VecHeap>,
+    heap: Box<VecHeap>,
     clauses: Vec<Clause>,
     num_bindings: u32,
     stack_need: u32,
@@ -74,6 +74,23 @@ const _: () = assert!(std::mem::size_of::<MatchProg>() == 56);
 
 // Port of erts/emulator/beam/erl_db_util.c (erts_db_match_prog_destructor), OTP-29.1.1.
 arinsal_term::magic_payload!(MatchProg => erts_db_match_prog_destructor);
+
+/// `IsMatchProgBinary(bin)`, then `erts_match_prog_foreach_offheap(bin, func, arg)`: `func` of
+/// the off-heap chain of each heap the program owns, the heap of its constants (`term_save`)
+/// and then the copy of its match specification (`saved_program_buf`). `None` when `magic`
+/// holds no match program, else the program's address.
+// Port of erts/emulator/beam/erl_db_util.c:2133 (erts_match_prog_foreach_offheap), OTP-29.1.1.
+pub(crate) fn erts_match_prog_foreach_offheap(
+    magic: &arinsal_term::MagicRef,
+    mut func: impl FnMut(usize),
+) -> Option<usize> {
+    let prog = magic.downcast_ref::<MatchProg>()?;
+    func(prog.heap.off_heap_first());
+    if let Some(first) = prog.saved_program.off_heap_first() {
+        func(first);
+    }
+    Some(std::ptr::from_ref(prog) as usize)
+}
 
 /// The match pseudo process taken for one whole table traversal.
 // Port of erts/emulator/beam/erl_db_hash.c (match_traverse reuses the process
@@ -710,7 +727,7 @@ impl MatchProgram {
             rest = tail;
         }
         let payload = MatchProg {
-            _heap: Box::new(heap),
+            heap: Box::new(heap),
             clauses,
             num_bindings: compiled.num_bindings as u32,
             stack_need: compiled.stack_need as u32,
@@ -934,7 +951,13 @@ impl MatchRunner<'_> {
         stored: Option<&StoredTerm>,
         args: &[Term],
     ) -> Result<Option<Term>, EtsError> {
-        let self_ = crate::native_hooks::from_raw(c_p.heap().abi.self_pid);
+        let self_ = crate::native_hooks::from_raw(
+            c_p.heap()
+                .abi
+                .common
+                .id
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         let (result, mpsp) = self.run_program(
             Some(c_p),
             self_,
@@ -954,7 +977,13 @@ impl MatchRunner<'_> {
         args: &[Term],
         in_flags: u32,
     ) -> Result<Option<Term>, EtsError> {
-        let self_ = crate::native_hooks::from_raw(c_p.heap().abi.self_pid);
+        let self_ = crate::native_hooks::from_raw(
+            c_p.heap()
+                .abi
+                .common
+                .id
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         let (result, mpsp) = self.run_program(
             Some(c_p),
             self_,

@@ -770,7 +770,12 @@ fn peek_xreg(
 
 fn inspect_pid(process: &Process, term: Term) -> Option<Pid> {
     let pid = Pid::from_term(term)?;
-    let self_pid = process.heap.abi.self_pid;
+    let self_pid = process
+        .heap
+        .abi
+        .common
+        .id
+        .load(std::sync::atomic::Ordering::Relaxed);
     if term.tagged_word() == self_pid {
         return None;
     }

@@ -1,11 +1,10 @@
 //! Port of erts/emulator/beam/erl_fun.c, OTP-29.1.1.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::FunEntry;
-use arinsal_term::erl_code_staged::{StagedObject, StagedTable};
+use arinsal_term::erl_code_staged::{StagedObject, StagedTable, StagedTableStatic};
 
 mod raw;
 
@@ -14,6 +13,8 @@ pub(crate) use raw::erts_get_fun_mfa;
 pub(crate) struct Fun;
 
 static TOTAL_ENTRIES_BYTES: AtomicUsize = AtomicUsize::new(0);
+// Port of erts/emulator/beam/erl_fun.c (fun_tables, fun_rwmutex), OTP-29.1.1.
+static FUN_TABLES: StagedTableStatic<Fun> = StagedTableStatic::new();
 
 impl StagedObject for Fun {
     type Object = FunEntry;
@@ -66,9 +67,15 @@ pub(crate) fn erts_fun_info(to: &mut impl std::io::Write) {
 }
 
 /// Persistent `fun_tables` and `fun_rwmutex`.
+#[inline(always)]
 pub(crate) fn table() -> &'static StagedTable<Fun> {
-    static TABLE: OnceLock<StagedTable<Fun>> = OnceLock::new();
-    TABLE.get_or_init(StagedTable::new)
+    FUN_TABLES.get()
+}
+
+/// `erts_init_fun_table`: `fun_staged_init`.
+// Port of erts/emulator/beam/erl_fun.c (erts_init_fun_table), OTP-29.1.1.
+pub(crate) fn erts_init_fun_table() {
+    FUN_TABLES.init();
 }
 
 /// Bytes occupied by shared fun blobs (`erts_fun_entries_sz`).

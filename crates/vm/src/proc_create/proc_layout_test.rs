@@ -5,7 +5,8 @@
 //! `frame_pointer` and every later field is one word lower.
 
 use super::Process;
-use arinsal_term::{ErtsPTabAlive, NO_FRAME_POINTER_SHIFT, NativeAbi, ProcessHeap};
+use arinsal_term::ptab::ErtsPTabAlive;
+use arinsal_term::{NO_FRAME_POINTER_SHIFT, NativeAbi, ProcessHeap};
 use similar_asserts::assert_eq;
 use std::mem::{align_of, offset_of, size_of};
 
@@ -41,14 +42,14 @@ fn process_allocation_layout() {
     );
     eprintln!("{:<36} {:>8} {:>8}", "Field", "OTP", "Arinsal");
 
-    let common_data = offset_of!(Process, heap.abi.ptab_data);
+    let common_data = offset_of!(Process, heap.abi.common.u);
     let placed = native_fields! {
-        "common.id", self_pid => 0;
-        "common.refc", refc => 8;
-        "common.timer", timer => 16;
-        "common.u.release", ptab_data => 24;
-        "common.tracee.all_trace_flags", all_trace_flags => 64;
-        "common.tracee.first_ref", first_ref => 72;
+        "common.id", common.id => 0;
+        "common.refc", common.refc => 8;
+        "common.timer", common.timer => 16;
+        "common.u.release", common.u => 24;
+        "common.tracee.all_trace_flags", common.tracee.all_trace_flags => 64;
+        "common.tracee.first_ref", common.tracee.first_ref => 72;
         "htop", htop => 80;
         "stop", stop => 88;
         "freason", exc.freason => 104;
