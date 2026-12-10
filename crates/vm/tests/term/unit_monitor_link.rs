@@ -115,66 +115,69 @@ fn external_links_share_the_link_tree_with_internal_ones() {
 
 #[test]
 fn dist_halves_enter_and_leave_the_connection_list() {
-    arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let mut heap = arinsal_term::VecHeap::default();
-    let mld = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
-    let mut tree = MonLnkTree::<Link>::default();
-    for number in [1_u32, 2, 3] {
-        let (_, dist) = tree.lookup_create_external(
-            node_type::LINK_DIST_PROC,
-            pid(11),
-            external(&mut heap, number),
+    arinsal_vm::nif_test_support::run_on_normal_scheduler(|| {
+        let mut heap = arinsal_term::VecHeap::default();
+        let mld = MonLnkDistPtr::new(42);
+        mld.set_connection_id(7);
+        let mut tree = MonLnkTree::<Link>::default();
+        for number in [1_u32, 2, 3] {
+            let (_, dist) = tree.lookup_create_external(
+                node_type::LINK_DIST_PROC,
+                pid(11),
+                external(&mut heap, number),
+            );
+            assert!(dist.expect("created").dist_insert(mld).is_ok());
+        }
+        // erts_link_dist_delete through the proc half: removed once, then not in the list.
+        let link = tree
+            .remove_external(external(&mut heap, 2))
+            .expect("present");
+        assert_eq!(
+            link.view().external_dist().map(|d| d.connection_id),
+            Some(7)
         );
-        assert!(dist.expect("created").dist_insert(&mld).is_ok());
-    }
-    // erts_link_dist_delete through the proc half: removed once, then not in the list.
-    let link = tree
-        .remove_external(external(&mut heap, 2))
-        .expect("present");
-    assert_eq!(
-        link.view().external_dist().map(|d| d.connection_id),
-        Some(7)
-    );
-    assert!(link.dist_delete_other());
-    assert!(!link.dist_delete_other());
-    link.release_external(true);
-    // Connection down: the remaining dist halves come out in insertion order, and a
-    // later delete through a proc half finds the connection dead.
-    let mut cleanup = mld.clone().mark_dead();
-    let mut cursor = MonLnkListYieldState::default();
-    let mut taken = Vec::new();
-    let mut collect = |link, _| {
-        taken.push(link);
-        1
-    };
-    assert_eq!(
-        cleanup.links_foreach_delete_yielding(&mut cursor, 1, &mut collect),
-        0
-    );
-    assert_eq!(
-        cleanup.links_foreach_delete_yielding(&mut cursor, 1, collect),
-        1
-    );
-    let pids = taken
-        .iter()
-        .map(
-            |half| match half.view().external_pid().and_then(Term::identity) {
-                Some(arinsal_term::Identity::Pid { index, .. }) => Some(index),
-                _ => None,
-            },
-        )
-        .collect::<Vec<_>>();
-    assert_eq!(pids, [Some(1), Some(3)]);
-    assert!(!mld.is_alive());
-    let link = tree
-        .remove_external(external(&mut heap, 1))
-        .expect("present");
-    assert!(!link.dist_delete_other());
-    link.release_external(false);
-    let (_, dist) =
-        tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), external(&mut heap, 9));
-    assert!(dist.expect("created").dist_insert(&mld).is_err());
-    drop(taken);
+        assert!(link.dist_delete_other());
+        assert!(!link.dist_delete_other());
+        link.release_external(true);
+        // Connection down: the remaining dist halves come out in insertion order, and a
+        // later delete through a proc half finds the connection dead.
+        let mut cleanup = mld.mark_dead();
+        let mut cursor = MonLnkListYieldState::default();
+        let mut taken = Vec::new();
+        let mut collect = |link, _| {
+            taken.push(link);
+            1
+        };
+        assert_eq!(
+            cleanup.links_foreach_delete_yielding(&mut cursor, 1, &mut collect),
+            0
+        );
+        assert_eq!(
+            cleanup.links_foreach_delete_yielding(&mut cursor, 1, collect),
+            1
+        );
+        let pids = taken
+            .iter()
+            .map(
+                |half| match half.view().external_pid().and_then(Term::identity) {
+                    Some(arinsal_term::Identity::Pid { index, .. }) => Some(index),
+                    _ => None,
+                },
+            )
+            .collect::<Vec<_>>();
+        assert_eq!(pids, [Some(1), Some(3)]);
+        assert!(!mld.is_alive());
+        let link = tree
+            .remove_external(external(&mut heap, 1))
+            .expect("present");
+        assert!(!link.dist_delete_other());
+        link.release_external(false);
+        let (_, dist) =
+            tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), external(&mut heap, 9));
+        assert!(dist.expect("created").dist_insert(mld).is_err());
+        cleanup.release();
+        drop(taken);
+    });
 }
 
 /// bif.c link_opt `replace`: an unlinking link of an old connection is replaced in the
@@ -182,77 +185,88 @@ fn dist_halves_enter_and_leave_the_connection_list() {
 /// list, and a replacement on a dead connection gets a dead dist of its own.
 #[test]
 fn unlinking_link_of_an_old_connection_is_replaced() {
-    arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let mut heap = arinsal_term::VecHeap::default();
-    let remote = external(&mut heap, 5);
-    let old = std::sync::Arc::new(MonLnkDist::with_connection(42, 1));
-    let new = std::sync::Arc::new(MonLnkDist::with_connection(42, 2));
-    let mut tree = MonLnkTree::<Link>::default();
-    let (mut link, dist) = tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), remote);
-    link.set_unlinking(7);
-    assert!(dist.expect("created").dist_insert(&old).is_ok());
-    let (proc_half, dist_half) = Link::create_external(node_type::LINK_DIST_PROC, pid(11), remote);
-    let replaced = tree.remove_external(remote).expect("present");
-    let deleted = replaced.dist_delete_other();
-    assert!(deleted);
-    replaced.release_external(deleted);
-    tree.insert(proc_half);
-    assert!(dist_half.dist_insert(&new).is_ok());
-    assert_eq!(
-        old.mark_dead().links_foreach_delete_yielding(
+    arinsal_vm::nif_test_support::run_on_normal_scheduler(|| {
+        let mut heap = arinsal_term::VecHeap::default();
+        let remote = external(&mut heap, 5);
+        let old = MonLnkDistPtr::new(42);
+        old.set_connection_id(1);
+        let new = MonLnkDistPtr::new(42);
+        new.set_connection_id(2);
+        let mut tree = MonLnkTree::<Link>::default();
+        let (mut link, dist) =
+            tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), remote);
+        link.set_unlinking(7);
+        assert!(dist.expect("created").dist_insert(old).is_ok());
+        let (proc_half, dist_half) =
+            Link::create_external(node_type::LINK_DIST_PROC, pid(11), remote);
+        let replaced = tree.remove_external(remote).expect("present");
+        let deleted = replaced.dist_delete_other();
+        assert!(deleted);
+        replaced.release_external(deleted);
+        tree.insert(proc_half);
+        assert!(dist_half.dist_insert(new).is_ok());
+        let mut old_cleanup = old.mark_dead();
+        assert_eq!(
+            old_cleanup.links_foreach_delete_yielding(
+                &mut MonLnkListYieldState::default(),
+                1,
+                |_, _| panic!("old link survived replacement"),
+            ),
+            1
+        );
+        old_cleanup.release();
+        let view = tree.get_external(remote).expect("replaced");
+        assert_eq!(view.unlinking(), 0);
+        assert_eq!(view.external_dist().map(|d| d.connection_id), Some(2));
+        let mut count = 0;
+        let mut new_cleanup = new.mark_dead();
+        new_cleanup.links_foreach_delete_yielding(
             &mut MonLnkListYieldState::default(),
             1,
-            |_, _| panic!("old link survived replacement"),
-        ),
-        1
-    );
-    let view = tree.get_external(remote).expect("replaced");
-    assert_eq!(view.unlinking(), 0);
-    assert_eq!(view.external_dist().map(|d| d.connection_id), Some(2));
-    let mut count = 0;
-    new.mark_dead().links_foreach_delete_yielding(
-        &mut MonLnkListYieldState::default(),
-        1,
-        |_, _| {
-            count += 1;
-            1
-        },
-    );
-    assert_eq!(count, 1);
-    // Not connected: the replacement carries a dead dist and its dist half is the one
-    // the `noconnection` exit is built from.
-    let other = external(&mut heap, 6);
-    let (proc_half, mut dist_half) =
-        Link::create_external(node_type::LINK_DIST_PROC, pid(11), other);
-    dist_half.view_mut().set_dead_dist(42);
-    tree.insert(proc_half);
-    let view = dist_half.view();
-    assert_eq!(view.external_dist().map(|d| d.connection_id), Some(!0));
-    assert_eq!(view.external_local(), Some(pid(11)));
-    drop(dist_half);
-    let link = tree.remove_external(other).expect("present");
-    assert!(!link.dist_delete_other());
-    link.release_external(false);
+            |_, _| {
+                count += 1;
+                1
+            },
+        );
+        new_cleanup.release();
+        assert_eq!(count, 1);
+        // Not connected: the replacement carries a dead dist and its dist half is the one
+        // the `noconnection` exit is built from.
+        let other = external(&mut heap, 6);
+        let (proc_half, mut dist_half) =
+            Link::create_external(node_type::LINK_DIST_PROC, pid(11), other);
+        dist_half.view_mut().set_dead_dist(42);
+        tree.insert(proc_half);
+        let view = dist_half.view();
+        assert_eq!(view.external_dist().map(|d| d.connection_id), Some(!0));
+        assert_eq!(view.external_local(), Some(pid(11)));
+        drop(dist_half);
+        let link = tree.remove_external(other).expect("present");
+        assert!(!link.dist_delete_other());
+        link.release_external(false);
+    });
 }
 
 #[test]
 fn dead_dist_and_unlinking_live_in_the_external_link() {
-    arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let mut heap = arinsal_term::VecHeap::default();
-    let remote = external(&mut heap, 1);
-    let mut tree = MonLnkTree::<Link>::default();
-    let (mut link, dist) = tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), remote);
-    link.set_dead_dist(42);
-    link.set_unlinking(99);
-    let mut dist = dist.expect("created");
-    let view = dist.view();
-    let mld = view.external_dist().expect("dead dist");
-    assert_eq!(mld.nodename, 42);
-    assert_eq!(mld.connection_id, !0);
-    assert!(!mld.is_alive());
-    assert_eq!(view.unlinking(), 99);
-    dist.view_mut().set_unlinking(0);
-    assert_eq!(tree.get_external(remote).expect("present").unlinking(), 0);
+    arinsal_vm::nif_test_support::run_on_normal_scheduler(|| {
+        let mut heap = arinsal_term::VecHeap::default();
+        let remote = external(&mut heap, 1);
+        let mut tree = MonLnkTree::<Link>::default();
+        let (mut link, dist) =
+            tree.lookup_create_external(node_type::LINK_DIST_PROC, pid(11), remote);
+        link.set_dead_dist(42);
+        link.set_unlinking(99);
+        let mut dist = dist.expect("created");
+        let view = dist.view();
+        let mld = view.external_dist().expect("dead dist");
+        assert_eq!(mld.nodename(), 42);
+        assert_eq!(mld.connection_id, !0);
+        assert!(!mld.is_alive());
+        assert_eq!(view.unlinking(), 99);
+        dist.view_mut().set_unlinking(0);
+        assert_eq!(tree.get_external(remote).expect("present").unlinking(), 0);
+    });
 }
 
 #[test]
@@ -425,179 +439,193 @@ fn lookup_insert_returns_the_duplicate() {
 /// connection keeps nothing.
 #[test]
 fn monitor_origin_halves_enter_and_leave_the_connection() {
-    arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let mld = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
-    let mut targets = Vec::new();
-    let named = Term::atom(arinsal_term::atoms::UNDEFINED);
-    for (reference, name) in [(1_u64, Term::NIL), (2, named), (3, Term::NIL), (4, named)] {
-        let (origin, target) = TestMonitor::create(
-            node_type::MONITOR_DIST_PROC,
-            InlineReference::ordinary(reference).term(),
-            Term::NIL,
-            pid(11),
-            name,
-            None,
+    arinsal_vm::nif_test_support::run_on_normal_scheduler(|| {
+        let mld = MonLnkDistPtr::new(42);
+        mld.set_connection_id(7);
+        let mut targets = Vec::new();
+        let named = Term::atom(arinsal_term::atoms::UNDEFINED);
+        for (reference, name) in [(1_u64, Term::NIL), (2, named), (3, Term::NIL), (4, named)] {
+            let (origin, target) = TestMonitor::create(
+                node_type::MONITOR_DIST_PROC,
+                InlineReference::ordinary(reference).term(),
+                Term::NIL,
+                pid(11),
+                name,
+                None,
+            );
+            assert!(mld.monitor_insert(origin).is_ok());
+            targets.push(target);
+        }
+        // DOP_DEMONITOR_P by name: looked up in the name tree only.
+        assert!(
+            mld.name_monitor_remove::<u32, u32, ()>(InlineReference::ordinary(1).term())
+                .is_none()
         );
-        assert!(mld.monitor_insert(origin).is_ok());
-        targets.push(target);
-    }
-    // DOP_DEMONITOR_P by name: looked up in the name tree only.
-    assert!(
-        mld.name_monitor_remove::<u32, u32, ()>(InlineReference::ordinary(1).term())
-            .is_none()
-    );
-    let named = mld
-        .name_monitor_remove::<u32, u32, ()>(InlineReference::ordinary(2).term())
-        .expect("named");
-    assert_eq!(named.view().other(), pid(11));
-    assert!(mld.monitor_delete_other(&targets[1]).is_none());
-    TestMonitor::release_both(named, targets.remove(1));
-    // Demonitor through the target half: removed once.
-    let origin = mld.monitor_delete_other(&targets[0]).expect("in the list");
-    assert!(mld.monitor_delete_other(&targets[0]).is_none());
-    TestMonitor::release_both(origin, targets.remove(0));
-    // Connection down: the list (reference 3), then the name tree (reference 4).
-    let mut cleanup = mld.clone().mark_dead();
-    let mut taken = Vec::<TestMonitor>::new();
-    cleanup.monitors_foreach_delete_yielding(
-        &mut MonLnkListYieldState::default(),
-        1,
-        |monitor, _| {
+        let named = mld
+            .name_monitor_remove::<u32, u32, ()>(InlineReference::ordinary(2).term())
+            .expect("named");
+        assert_eq!(named.view().other(), pid(11));
+        assert!(mld.monitor_delete_other(&targets[1]).is_none());
+        TestMonitor::release_both(named, targets.remove(1));
+        // Demonitor through the target half: removed once.
+        let origin = mld.monitor_delete_other(&targets[0]).expect("in the list");
+        assert!(mld.monitor_delete_other(&targets[0]).is_none());
+        TestMonitor::release_both(origin, targets.remove(0));
+        // Connection down: the list (reference 3), then the name tree (reference 4).
+        let mut cleanup = mld.mark_dead();
+        let mut taken = Vec::<TestMonitor>::new();
+        cleanup.monitors_foreach_delete_yielding(
+            &mut MonLnkListYieldState::default(),
+            1,
+            |monitor, _| {
+                taken.push(monitor);
+                1
+            },
+        );
+        cleanup.name_monitors_foreach_delete_yielding(&mut None, 1, |monitor, _| {
             taken.push(monitor);
             1
-        },
-    );
-    cleanup.name_monitors_foreach_delete_yielding(&mut None, 1, |monitor, _| {
-        taken.push(monitor);
-        1
+        });
+        let references = taken
+            .iter()
+            .map(|half| half.view().reference())
+            .collect::<Vec<_>>();
+        assert_eq!(references, [3, 4]);
+        assert!(!mld.is_alive());
+        assert!(mld.monitor_delete_other(&targets[0]).is_none());
+        let (origin, _target) = TestMonitor::create(
+            node_type::MONITOR_DIST_PROC,
+            InlineReference::ordinary(5).term(),
+            Term::NIL,
+            pid(11),
+            Term::NIL,
+            None,
+        );
+        assert!(mld.monitor_insert(origin).is_err());
+        cleanup.release();
+        drop(taken);
     });
-    let references = taken
-        .iter()
-        .map(|half| half.view().reference())
-        .collect::<Vec<_>>();
-    assert_eq!(references, [3, 4]);
-    assert!(!mld.is_alive());
-    assert!(mld.monitor_delete_other(&targets[0]).is_none());
-    let (origin, _target) = TestMonitor::create(
-        node_type::MONITOR_DIST_PROC,
-        InlineReference::ordinary(5).term(),
-        Term::NIL,
-        pid(11),
-        Term::NIL,
-        None,
-    );
-    assert!(mld.monitor_insert(origin).is_err());
-    drop(taken);
 }
 
 #[test]
 fn dist_monitor_cleanup_resumes_both_intrusive_trees() {
     use similar_asserts::assert_eq;
-    arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let dist = std::sync::Arc::new(MonLnkDist::with_connection(42, 7));
-    let mut live_halves = Vec::<TestMonitor>::new();
-    for id in 1..=3 {
-        let reference = InlineReference::ordinary(id);
-        let (origin, target) = TestMonitor::create(
-            node_type::MONITOR_DIST_PROC,
-            reference.term(),
-            Term::NIL,
-            pid(11),
-            Term::atom(arinsal_term::atoms::UNDEFINED),
-            None,
-        );
-        assert!(dist.monitor_insert(origin).is_ok());
-        live_halves.push(target);
-        let (origin, target) = TestMonitor::create(
-            node_type::MONITOR_DIST_PROC,
-            reference.term(),
-            pid(11),
-            Term::atom(arinsal_term::atoms::PENDING),
-            Term::NIL,
-            None,
-        );
-        dist.with_pend_spawn_exit(|tree| tree.insert(target))
-            .unwrap();
-        live_halves.push(origin);
-    }
-    let mut cleanup = dist.mark_dead();
-    let mut cursor = None;
-    let mut seen = Vec::new();
-    for (visited, remaining) in [(1, 0), (2, 0), (3, 1)] {
-        assert_eq!(
-            cleanup.name_monitors_foreach_delete_yielding(
-                &mut cursor,
-                40,
-                |half: TestMonitor, _| {
-                    seen.push(half.view().reference());
-                    40
-                }
-            ),
-            remaining
-        );
-        assert_eq!(seen.len(), visited);
-    }
-    assert!(cursor.is_none());
-    assert_eq!(seen, [1, 3, 2]);
-    seen.clear();
-    for (visited, remaining) in [(1, 0), (2, 0), (3, 1)] {
-        assert_eq!(
-            cleanup.pend_spawn_exit_foreach_delete_yielding(
-                &mut cursor,
-                1,
-                |half: TestMonitor, _| {
-                    seen.push(half.view().reference());
-                    1
-                }
-            ),
-            remaining
-        );
-        assert_eq!(seen.len(), visited);
-    }
-    assert!(cursor.is_none());
-    assert_eq!(seen, [1, 3, 2]);
+    arinsal_vm::nif_test_support::run_on_normal_scheduler(|| {
+        let dist = MonLnkDistPtr::new(42);
+        dist.set_connection_id(7);
+        let mut live_halves = Vec::<TestMonitor>::new();
+        for id in 1..=3 {
+            let reference = InlineReference::ordinary(id);
+            let (origin, target) = TestMonitor::create(
+                node_type::MONITOR_DIST_PROC,
+                reference.term(),
+                Term::NIL,
+                pid(11),
+                Term::atom(arinsal_term::atoms::UNDEFINED),
+                None,
+            );
+            assert!(dist.monitor_insert(origin).is_ok());
+            live_halves.push(target);
+            let (origin, target) = TestMonitor::create(
+                node_type::MONITOR_DIST_PROC,
+                reference.term(),
+                pid(11),
+                Term::atom(arinsal_term::atoms::PENDING),
+                Term::NIL,
+                None,
+            );
+            origin.set_dist(dist);
+            dist.with_pend_spawn_exit(|tree| tree.insert(target))
+                .unwrap();
+            live_halves.push(origin);
+        }
+        let mut cleanup = dist.mark_dead();
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        for (visited, remaining) in [(1, 0), (2, 0), (3, 1)] {
+            assert_eq!(
+                cleanup.name_monitors_foreach_delete_yielding(
+                    &mut cursor,
+                    40,
+                    |half: TestMonitor, _| {
+                        seen.push(half.view().reference());
+                        40
+                    }
+                ),
+                remaining
+            );
+            assert_eq!(seen.len(), visited);
+        }
+        assert!(cursor.is_none());
+        assert_eq!(seen, [1, 3, 2]);
+        seen.clear();
+        for (visited, remaining) in [(1, 0), (2, 0), (3, 1)] {
+            assert_eq!(
+                cleanup.pend_spawn_exit_foreach_delete_yielding(
+                    &mut cursor,
+                    1,
+                    |half: TestMonitor, _| {
+                        seen.push(half.view().reference());
+                        1
+                    }
+                ),
+                remaining
+            );
+            assert_eq!(seen.len(), visited);
+        }
+        assert!(cursor.is_none());
+        assert_eq!(seen, [1, 3, 2]);
+        cleanup.release();
+    });
 }
 
 #[test]
 fn monitor_node_down_removes_the_origin_for_its_connection() {
     use similar_asserts::assert_eq;
-    arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let node = Term::atom(arinsal_term::Atom(42));
-    let mut origins = MonLnkTree::<TestMonitor>::default();
-    let first = std::sync::Arc::new(MonLnkDist::with_connection(42, 1));
-    let second = std::sync::Arc::new(MonLnkDist::with_connection(42, 2));
-    let third = std::sync::Arc::new(MonLnkDist::with_connection(42, 3));
-    let take_target = |dist: std::sync::Arc<MonLnkDist>| {
-        let mut target = None;
-        dist.mark_dead().monitors_foreach_delete_yielding(
-            &mut MonLnkListYieldState::default(),
-            40,
-            |monitor: TestMonitor, _| {
-                assert!(target.replace(monitor).is_none());
-                40
-            },
-        );
-        target.unwrap()
-    };
-    origins.monitor_node(pid(11), node, &first);
-    origins.monitor_node(pid(11), node, &first);
-    let first_target = take_target(first);
-    origins.monitor_node(pid(11), node, &second);
-    let (first_origin, cost) = origins.remove_node_monitor_down(&first_target);
-    assert_eq!(cost, 4);
-    assert_eq!(first_origin.view().node_monitor_count(), 2);
-    TestMonitor::release_both(first_origin, first_target);
-    assert_eq!(origins.get(node).unwrap().dist().connection_id, 2);
+    arinsal_vm::nif_test_support::run_on_normal_scheduler(|| {
+        let node = Term::atom(arinsal_term::Atom(42));
+        let mut origins = MonLnkTree::<TestMonitor>::default();
+        let first = MonLnkDistPtr::new(42);
+        first.set_connection_id(1);
+        let second = MonLnkDistPtr::new(42);
+        second.set_connection_id(2);
+        let third = MonLnkDistPtr::new(42);
+        third.set_connection_id(3);
+        let take_target = |dist: MonLnkDistPtr| {
+            let mut target = None;
+            let mut cleanup = dist.mark_dead();
+            cleanup.monitors_foreach_delete_yielding(
+                &mut MonLnkListYieldState::default(),
+                40,
+                |monitor: TestMonitor, _| {
+                    assert!(target.replace(monitor).is_none());
+                    40
+                },
+            );
+            cleanup.release();
+            target.unwrap()
+        };
+        origins.monitor_node(pid(11), node, first);
+        origins.monitor_node(pid(11), node, first);
+        let first_target = take_target(first);
+        origins.monitor_node(pid(11), node, second);
+        let (first_origin, cost) = origins.remove_node_monitor_down(&first_target);
+        assert_eq!(cost, 4);
+        assert_eq!(first_origin.view().node_monitor_count(), 2);
+        TestMonitor::release_both(first_origin, first_target);
+        assert_eq!(origins.get(node).unwrap().dist().connection_id, 2);
 
-    let second_target = take_target(second);
-    origins.monitor_node(pid(11), node, &third);
-    origins.demonitor_node(node);
-    assert_eq!(origins.get(node).unwrap().dist().connection_id, 2);
-    let (second_origin, cost) = origins.remove_node_monitor_down(&second_target);
-    assert_eq!(cost, 1);
-    assert_eq!(second_origin.view().node_monitor_count(), 1);
-    TestMonitor::release_both(second_origin, second_target);
-    assert!(origins.is_empty());
+        let second_target = take_target(second);
+        origins.monitor_node(pid(11), node, third);
+        origins.demonitor_node(node);
+        third.mark_dead().release();
+        assert_eq!(origins.get(node).unwrap().dist().connection_id, 2);
+        let (second_origin, cost) = origins.remove_node_monitor_down(&second_target);
+        assert_eq!(cost, 1);
+        assert_eq!(second_origin.view().node_monitor_count(), 1);
+        TestMonitor::release_both(second_origin, second_target);
+        assert!(origins.is_empty());
+    });
 }
 
 #[test]
@@ -661,7 +689,10 @@ fn monitor_tree_and_list_hold_the_two_halves() {
                 && target.view().is_target() != origin.view().is_target()
         );
         assert_eq!(target.view().tag(), Term::small(index as i64));
-        assert_ne!(origin.view().flags() & node_flag::PRIO_ML, 0);
+        assert_eq!(
+            origin.view().flags() & node_flag::PRIO_ML,
+            node_flag::PRIO_ML
+        );
         assert_eq!(target.view().flags() & node_flag::PRIO_ML, 0);
         assert!(targets.remove_target_of(&origin).is_none());
         if index % 2 == 0 {

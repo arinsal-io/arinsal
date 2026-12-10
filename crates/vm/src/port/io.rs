@@ -455,11 +455,7 @@ pub(crate) fn driver_create_port(
         return None;
     };
     let drv_port: Port = *handle;
-    let guard = drv_port
-        .has_port_specific_lock()
-        .then(|| drv_port.lock().lock());
-    let Some(port_id) = create_port(&handle, parallelism) else {
-        drop(guard);
+    let Some((port_id, guard)) = create_port(&handle, parallelism) else {
         handle.free_unpublished();
         crate::ddll::port_closed(&driver);
         crate::ddll::dereference_referenced(scheduler, &driver);

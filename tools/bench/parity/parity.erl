@@ -169,6 +169,7 @@ setup(Op) ->
         binary_to_integer -> <<"1234567">>;
         bignum_mul -> 1 bsl 200;
         setelement_10 -> list_to_tuple(seq(10)); element_10 -> list_to_tuple(seq(10));
+        record_update -> #r{a = 1, b = 2, c = 3};
         list_to_tuple_10 -> seq(10); tuple_to_list_10 -> list_to_tuple(seq(10));
         string_split -> "alpha,beta,gamma,delta";
         unicode_chars_to_bin -> "héllo wörld ünïcode";
@@ -273,7 +274,7 @@ op(bignum_mul, X) -> X * X;
 op(float_arith, F) -> (F * 2.25 + 0.75) / 1.125;
 op(setelement_10, T) -> setelement(5, T, x);
 op(element_10, T) -> element(7, T);
-op(record_update, _) -> R = #r{a = 1, b = 2, c = 3}, R#r{b = 5};
+op(record_update, R) -> R#r{b = 5};
 op(fun_call, _) -> F = fun(X) -> X + 1 end, F(1);
 op(apply_mfa, _) -> M = lists, M:reverse([1, 2, 3]);
 op(erlang_apply, _) -> erlang:apply(lists, reverse, [[1, 2, 3]]);

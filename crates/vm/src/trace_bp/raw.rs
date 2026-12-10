@@ -341,13 +341,13 @@ pub(super) struct BpSchedIx<'a> {
 /// scheduler takes `erts_dirty_bp_ix_mtx`. Dropping the result is `release_bp_sched_ix`.
 // Port of erts/emulator/beam/beam_bp.c (acquire_bp_sched_ix, release_bp_sched_ix), OTP-29.1.1.
 pub(super) fn acquire_bp_sched_ix() -> BpSchedIx<'static> {
-    match crate::current_normal_scheduler() {
-        Some(ix) => BpSchedIx {
-            normal: Some(ix),
+    match crate::erts_get_scheduler_id() {
+        0 => acquire_dirty_bp_ix(),
+        no => BpSchedIx {
+            normal: Some(no - 1),
             _dirty: None,
             _not_send: PhantomData,
         },
-        None => acquire_dirty_bp_ix(),
     }
 }
 

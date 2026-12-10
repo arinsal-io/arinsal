@@ -85,6 +85,8 @@ pub struct HashStats {
 /// `Hash` (hash.h). `bucket` is the address of `1 << (MAX_SHIFT - shift)` chain-head addresses
 /// allocated from `ty`.
 pub struct Hash {
+    meta_alloc: fn(ErtsAlcType, usize) -> usize,
+    meta_free: fn(ErtsAlcType, usize, usize),
     ty: ErtsAlcType,
     /// `Hash.name` (hash.h): printed by `hash_info`.
     name: &'static str,
@@ -123,8 +125,24 @@ impl Hash {
         };
     }
 
-    /// Port of hash.c:121 (hash_init), without the `is_allocated` / meta allocator parts.
+    /// Port of hash.c:121 (hash_init), with the typed allocator for the buckets.
     pub fn init(ty: ErtsAlcType, name: &'static str, size: i32) -> Self {
+        Self::init_with_meta_allocator(ty, name, size, alloc_zeroed, free_words)
+    }
+
+    /// `hash_init` with malloc and free for errno lookups before `erts_alloc_init`.
+    pub fn init_malloc(ty: ErtsAlcType, name: &'static str, size: i32) -> Self {
+        Self::init_with_meta_allocator(ty, name, size, raw::alloc_buckets, raw::free_buckets)
+    }
+
+    // Port of hash.c:121 (hash_init), HashFunctions.meta_alloc and meta_free.
+    fn init_with_meta_allocator(
+        ty: ErtsAlcType,
+        name: &'static str,
+        size: i32,
+        meta_alloc: fn(ErtsAlcType, usize) -> usize,
+        meta_free: fn(ErtsAlcType, usize, usize),
+    ) -> Self {
         let mut shift = 1;
         while (1_i64 << shift) < i64::from(size) {
             shift += 1;
@@ -132,6 +150,8 @@ impl Hash {
         let shift = MAX_SHIFT - shift;
         let mut hash = Self {
             ty,
+            meta_alloc,
+            meta_free,
             name,
             shift,
             max_shift: shift,
@@ -141,7 +161,7 @@ impl Hash {
             bucket: 0,
         };
         hash.set_thresholds();
-        hash.bucket = alloc_zeroed(ty, hash.slots());
+        hash.bucket = (meta_alloc)(ty, hash.slots());
         hash
     }
 
@@ -233,7 +253,7 @@ impl Hash {
             }
             self.shift += 1;
         }
-        let new_bucket = alloc_zeroed(self.ty, self.slots());
+        let new_bucket = (self.meta_alloc)(self.ty, self.slots());
         let old_bucket = std::mem::replace(&mut self.bucket, new_bucket);
         for ix in 0..old_size {
             let mut b = raw::head(old_bucket, ix);
@@ -246,7 +266,7 @@ impl Hash {
                 b = b_next;
             }
         }
-        free_words(self.ty, old_bucket, old_size);
+        (self.meta_free)(self.ty, old_bucket, old_size);
         self.set_thresholds();
     }
 
@@ -302,7 +322,7 @@ impl Hash {
                 b = next;
             }
         }
-        free_words(self.ty, self.bucket, self.slots());
+        (self.meta_free)(self.ty, self.bucket, self.slots());
     }
 
     /// Port of hash.c (hash_remove): unlink the object matching `tmpl` and return its address,

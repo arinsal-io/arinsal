@@ -1,9 +1,12 @@
 //! Tests for executable memory, JIT allocation, W^X toggling, and cache invalidation.
 
 use arinsal_a64::exec::{CODE_ALIGNMENT, CodeMemory, ExecError};
+#[cfg(target_arch = "aarch64")]
+use similar_asserts::assert_eq;
 
 #[test]
 fn code_memory_spans_share_allocator_block() {
+    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
     let first = CodeMemory::new(4096).expect("allocate first code span");
     let second = CodeMemory::new(4096).expect("allocate second code span");
     let first_ptr = first.as_ptr() as usize;
@@ -26,6 +29,7 @@ fn code_memory_spans_share_allocator_block() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn test_exec_add_execute_patch_sub() {
+    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
     let mut mem = CodeMemory::new(4096).expect("allocate CodeMemory");
 
     // 1. Allocate block 1 with 16-byte alignment.
@@ -96,6 +100,7 @@ fn test_exec_add_execute_patch_sub() {
 
 #[test]
 fn test_bump_allocation_alignment() {
+    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
     let mut mem = CodeMemory::new(4096).expect("allocate CodeMemory");
 
     // Request blocks of odd sizes; each should be padded to 16-byte alignment.
@@ -123,6 +128,7 @@ fn test_bump_allocation_alignment() {
 
 #[test]
 fn test_out_of_memory() {
+    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
     let mut mem = CodeMemory::new(4096).expect("allocate CodeMemory");
     let cap = mem.capacity();
 
@@ -144,6 +150,7 @@ fn test_out_of_memory() {
 
 #[test]
 fn test_out_of_bounds_write() {
+    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
     let mut mem = CodeMemory::new(4096).expect("allocate CodeMemory");
     let cap = mem.capacity();
 
@@ -165,6 +172,7 @@ fn test_out_of_bounds_write() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn test_write_helpers() {
+    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
     let mut mem = CodeMemory::new(4096).expect("allocate CodeMemory");
     let b = mem.alloc(8).expect("alloc block");
 
@@ -195,6 +203,7 @@ fn test_write_helpers() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn test_multithreaded_execution() {
+    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
     use std::sync::Arc;
     use std::thread;
 
@@ -236,6 +245,7 @@ fn test_multithreaded_execution() {
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 #[test]
 fn code_on_a_page_runs_while_the_page_is_written() {
+    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
     let mut mem = CodeMemory::new(4096).expect("allocate CodeMemory");
     let add = mem.alloc(8).expect("alloc add block");
     let patched = mem.alloc(8).expect("alloc patched block");

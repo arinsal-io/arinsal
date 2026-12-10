@@ -50,7 +50,7 @@ pub(crate) fn decode_control(
 ) -> Option<arinsal_term::Term> {
     let control = external.decode_control(|target, edep| {
         let mut factory = arinsal_term::HeapReservation::new(target, ctl_len);
-        arinsal_external::external_dist::erts_decode_dist_ext(&mut factory, edep, false)
+        arinsal_external::external_dist::erts_decode_dist_ext(&mut factory, edep, true)
     })?;
     external.close_control_area(ctl_len.max(NODE_WORDS));
     Some(control)

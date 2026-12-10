@@ -1274,7 +1274,7 @@ pub struct MonitorDataExtended<I: MonitorDataPart, O: MonitorDataPart, S> {
     md: MonitorData<I, O, S>,
     u: MonitorExtendedData,
     uptr: UnsafeCell<MonitorExtendedPointer>,
-    dist: Option<std::sync::Arc<MonLnkDist>>,
+    dist: Option<MonLnkDistPtr>,
     heap: [std::mem::MaybeUninit<u64>; 0],
 }
 
@@ -1339,16 +1339,12 @@ impl crate::monitor_link::MonitorDataPart for MonitorInfo {}
 pub struct DistOrigin {
     pub watcher: Term,
     pub reference: Term,
-    pub dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
+    pub dist: MonLnkDistPtr,
 }
 
 impl DistOrigin {
     /// Copy both external terms into the monitor's heap (erts_monitor_create).
-    pub fn new(
-        watcher: Term,
-        reference: Term,
-        dist: std::sync::Arc<crate::monitor_link::MonLnkDist>,
-    ) -> Self {
+    pub fn new(watcher: Term, reference: Term, dist: MonLnkDistPtr) -> Self {
         Self {
             watcher,
             reference,
@@ -1704,13 +1700,12 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> MonitorData<I, O, S> {
         }
     }
 
-    /// Queue a local link allocation as its link signal.
+    /// Queue a link half as its link signal.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link), OTP-29.1.1.
     pub fn link_signal<H>(link: Link) -> arinsal_term::message::OwnedSignal<H>
     where
         H: HalfSignal<I, O, S>,
     {
-        // `ERTS_ML_GET_TYPE(lnk)`: a process or a port link.
         let tag = sigtag::make_tag(sigtag::OP_LINK, link.view().kind(), 0);
         arinsal_term::message::OwnedSignal::host_node(link.into_signal_header(), tag)
     }
@@ -1860,11 +1855,23 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         )
     }
 
-    /// `mdep->dist = dist` on a just created extended monitor (dist.c, bif.c after
-    /// `erts_monitor_create`).
-    pub fn set_dist(&self, dist: std::sync::Arc<MonLnkDist>) {
+    /// Attach the connection to an extended monitor.
+    // Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_dist_insert) and
+    // dist.c (dist_pend_spawn_exit_save_child_result), OTP-29.1.1.
+    pub fn set_dist(&self, dist: MonLnkDistPtr) {
         debug_assert!(node_flags(self.node) & node_flag::EXTENDED != 0);
         raw::set_monitor_dist::<I, O, S>(self.node, dist);
+        dist.inc_refc();
+    }
+
+    /// Transfer the initial reference of a dead distribution record to this monitor.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_set_dead_dist), OTP-29.1.1.
+    pub fn set_dead_dist(&self, nodename: u32) {
+        debug_assert_eq!(
+            node_flags(self.node) & node_flag::TYPE_MASK,
+            node_type::MONITOR_DIST_PROC
+        );
+        raw::set_monitor_dist::<I, O, S>(self.node, MonLnkDistPtr::dead(nodename));
     }
 
     /// `erts_monitor_create(ERTS_MON_TYPE_ALIAS, ref, creator, NIL, NIL, THE_NON_VALUE)`
@@ -2198,10 +2205,10 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
         Some(arinsal_term::global_atoms().entry(self.port_name()?)?.name)
     }
 
-    pub fn dist(self) -> &'a std::sync::Arc<MonLnkDist> {
+    /// The connection pointer held by this extended monitor.
+    pub fn dist(self) -> MonLnkDistPtr {
         raw::monitor_ext::<I, O, S>(self.node)
             .dist
-            .as_ref()
             .expect("distributed monitor")
     }
 
@@ -2311,18 +2318,16 @@ type NodesMonitorLookup<'a, I, O, S> = (MonitorMut<'a, I, O, S>, Option<Monitor<
 impl<I: MonitorDataPart, O: MonitorDataPart, S> MonLnkTree<Monitor<I, O, S>> {
     /// Register the origin under the process MAIN lock and the target on the prepared connection.
     // Port of erts/emulator/beam/dist.c (monitor_node, am_true), OTP-29.1.1.
-    pub fn monitor_node(&mut self, pid: Term, node: Term, dist: &std::sync::Arc<MonLnkDist>) {
+    pub fn monitor_node(&mut self, pid: Term, node: Term, dist: MonLnkDistPtr) {
         let create = || {
-            let (origin, target) = Monitor::create(
+            Monitor::create(
                 node_type::MONITOR_NODE,
                 Term::NIL,
                 pid,
                 node,
                 Term::NIL,
                 None,
-            );
-            origin.set_dist(dist.clone());
-            (origin, target)
+            )
         };
         let mut target = None;
         let (mut current, _) = self.lookup_create_node(node, || {
@@ -2646,18 +2651,22 @@ const ILINK_ALC_TYPE: u32 = arinsal_alloc::typed::ErtsAlcType::LINK.number();
 /// Distribution state attached to an external link or monitor (`ErtsMonLnkDist`): the
 /// connection the dist half was inserted in, or the dead-dist record of a link made while the
 /// node was not alive or not connected.
+// Port of erts/emulator/beam/erl_monitor_link.h (ErtsMonLnkDist), OTP-29.1.1.
+#[repr(C)]
 pub struct MonLnkDist {
-    /// `nodename`: the node name atom index.
-    pub nodename: u32,
+    nodename: Term,
     /// `connection_id`; `!0` until a connection sets it.
     pub connection_id: u32,
-    /// `mtx` protecting the live connection and its roots.
-    alive: std::sync::Mutex<bool>,
+    refc: std::sync::atomic::AtomicIsize,
+    mtx: arinsal_alloc::ethread::ErtsMtx,
+    alive: UnsafeCell<i32>,
     roots: raw::MonLnkDistRoots,
+    cleanup_lop: UnsafeCell<arinsal_thr_progress::ErtsThrPrgrLaterOp>,
 }
 
 /// The roots of `ErtsMonLnkDist`, accessed under `mtx` until cleanup takes ownership.
 #[derive(Default)]
+#[repr(C)]
 struct MonLnkDistRoots {
     /// `links`: a circular list of dist halves, each owning one reference to its `ELink`.
     links: Option<NodePtr>,
@@ -2671,60 +2680,43 @@ struct MonLnkDistRoots {
     dist_pend_spawn_exit: Option<NodePtr>,
 }
 
-pub use raw::{MonLnkListYieldState, MonLnkTreeYieldState};
+pub use raw::{
+    ErtsScheduleThrPrgrLaterCleanupOpFn, MonLnkDistPtr, MonLnkListYieldState, MonLnkTreeYieldState,
+};
 
 /// The detached `ErtsMonLnkDist` reference owned by the connection cleanup callback.
-pub struct MonLnkDistCleanup(std::sync::Arc<MonLnkDist>);
+pub struct MonLnkDistCleanup(MonLnkDistPtr);
 
 impl std::fmt::Debug for MonLnkDist {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MonLnkDist")
-            .field("nodename", &self.nodename)
+            .field("nodename", &self.nodename())
             .field("connection_id", &self.connection_id)
             .finish_non_exhaustive()
     }
 }
 
 impl MonLnkDist {
-    /// Port of erts/emulator/beam/erl_monitor_link.c (erts_mon_link_dist_create), OTP-29.1.1.
-    pub fn new(nodename: u32) -> Self {
-        Self::with_connection(nodename, !0)
-    }
-
-    /// `erts_mon_link_dist_create` followed by `mld->connection_id = dep->connection_id`
-    /// (erl_node_tables.c, erts_set_dist_entry_pending).
-    pub fn with_connection(nodename: u32, connection_id: u32) -> Self {
-        Self {
-            nodename,
-            connection_id,
-            alive: std::sync::Mutex::new(true),
-            roots: raw::MonLnkDistRoots::default(),
-        }
-    }
-
-    /// The dead-dist record of a monitor made while the node is not alive or not connected.
-    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_set_dead_dist), OTP-29.1.1.
-    pub fn dead(nodename: u32) -> Self {
-        let dist = Self::new(nodename);
-        *dist.lock() = false;
-        dist
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
-        self.alive
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Atom index of `mld->nodename`.
+    pub fn nodename(&self) -> u32 {
+        self.nodename.as_atom().expect("distribution node atom").0
     }
 
     /// `mld->alive` (`ErtsMonLnkDist.alive` in erl_monitor_link.h).
     pub fn is_alive(&self) -> bool {
-        *self.lock()
+        self.lock().is_alive()
     }
 
+    fn lock(&self) -> raw::MonLnkDistGuard<'_> {
+        raw::MonLnkDistGuard::lock(self)
+    }
+}
+
+impl MonLnkDistPtr {
     /// Close the detached connection to further monitor and link insertions.
     // Port of erts/emulator/beam/dist.c (schedule_con_monitor_link_seq_cleanup), OTP-29.1.1.
-    pub fn mark_dead(self: std::sync::Arc<Self>) -> MonLnkDistCleanup {
-        assert!(std::mem::replace(&mut *self.lock(), false));
+    pub fn mark_dead(self) -> MonLnkDistCleanup {
+        self.lock().mark_dead();
         MonLnkDistCleanup(self)
     }
 
@@ -2732,13 +2724,14 @@ impl MonLnkDist {
     /// put a monitor half into the connection unless it is dead, in which case the half comes
     /// back. An origin half by name goes into `orig_name_monitors`, any other into `monitors`.
     pub fn monitor_insert<I: MonitorDataPart, O: MonitorDataPart, S>(
-        &self,
+        self,
         monitor: Monitor<I, O, S>,
     ) -> Result<(), Monitor<I, O, S>> {
         let alive = self.lock();
-        if !*alive {
+        if !alive.is_alive() {
             return Err(monitor);
         }
+        monitor.set_dist(self);
         self.roots.with_live(&alive, |roots| {
             if node_flags(monitor.node) & (node_flag::NAME | node_flag::TARGET) == node_flag::NAME {
                 let mut tree = MonLnkTree::<Monitor<I, O, S>> {
@@ -2755,7 +2748,9 @@ impl MonLnkDist {
             Ok(())
         })
     }
+}
 
+impl MonLnkDist {
     /// Port of erts/emulator/beam/erl_monitor_link.h (erts_monitor_dist_delete), OTP-29.1.1,
     /// on the other half of `monitor`: when the connection is alive and holds that half, it
     /// comes out and passes to the caller.
@@ -2770,7 +2765,7 @@ impl MonLnkDist {
             raw::target_node(data)
         };
         let alive = self.lock();
-        if !*alive {
+        if !alive.is_alive() {
             return None;
         }
         let flags = node_flags(other);
@@ -2803,7 +2798,7 @@ impl MonLnkDist {
         reference: Term,
     ) -> Option<Monitor<I, O, S>> {
         let alive = self.lock();
-        if !*alive {
+        if !alive.is_alive() {
             return None;
         }
         self.roots.with_live(&alive, |roots| {
@@ -2826,7 +2821,7 @@ impl MonLnkDist {
         f: impl FnOnce(&mut MonLnkTree<Monitor<I, O, S>>) -> R,
     ) -> Option<R> {
         let alive = self.lock();
-        if !*alive {
+        if !alive.is_alive() {
             return None;
         }
         self.roots.with_live(&alive, |roots| {
@@ -2899,6 +2894,12 @@ fn list_foreach(list: Option<NodePtr>, mut f: impl FnMut(NodePtr)) {
 }
 
 impl MonLnkDistCleanup {
+    /// Release the detached entry's reference after draining the four roots.
+    // Port of erts/emulator/beam/dist.c (con_monitor_link_seq_cleanup), OTP-29.1.1.
+    pub fn release(self) {
+        self.0.dec_refc();
+    }
+
     /// Walk `mld->links` after the connection marked `mld` dead.
     // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_list_foreach_delete_yielding).
     pub fn links_foreach_delete_yielding(
@@ -3165,7 +3166,7 @@ struct ELink {
     /// `ld.refc`.
     reference_count: AtomicU32,
     /// `dist`.
-    dist: Option<std::sync::Arc<MonLnkDist>>,
+    dist: Option<MonLnkDistPtr>,
     /// `unlinking`.
     unlinking: u64,
     /// `heap`: the key of `proc_half`.
@@ -3286,21 +3287,18 @@ impl Link {
     /// Port of erts/emulator/beam/erl_monitor_link.h (erts_link_dist_insert), OTP-29.1.1:
     /// put this dist half into the connection's link list unless the connection is dead, in
     /// which case the half comes back.
-    pub fn dist_insert(self, dist: &std::sync::Arc<MonLnkDist>) -> Result<(), Self> {
+    pub fn dist_insert(self, dist: MonLnkDistPtr) -> Result<(), Self> {
         let elink = elink_of(self.node).expect("dist insert of an external link");
         debug_assert_eq!(
             node_flags(self.node) & node_flag::TYPE_MASK,
             node_type::LINK_DIST_PROC
         );
         let alive = dist.lock();
-        if !*alive {
+        if !alive.is_alive() {
             return Err(self);
         }
-        // SAFETY: the dist half is not published yet, so nothing reads `dist` meanwhile.
-        unsafe {
-            debug_assert!((*elink.as_ptr()).dist.is_none());
-            (*elink.as_ptr()).dist = Some(dist.clone());
-        }
+        raw::set_link_dist(elink, dist);
+        dist.inc_refc();
         let node = self.into_node();
         dist.roots.with_live(&alive, |roots| {
             dl_list_insert(&mut roots.links, node);
@@ -3323,7 +3321,7 @@ impl Link {
         let node =
             unsafe { NonNull::new_unchecked(std::ptr::addr_of_mut!((*elink.as_ptr()).dist_half)) };
         let alive = dist.lock();
-        let delete = *alive && node_flags(node) & node_flag::IN_TABLE != 0;
+        let delete = alive.is_alive() && node_flags(node) & node_flag::IN_TABLE != 0;
         if delete {
             dist.roots.with_live(&alive, |roots| {
                 dl_list_delete(&mut roots.links, node);
@@ -3358,7 +3356,6 @@ impl Link {
     /// Give this half's allocation to an intrusive signal queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link), OTP-29.1.1.
     pub fn into_signal_header(self) -> NonNull<u8> {
-        debug_assert_eq!(node_flags(self.node) & node_flag::EXTENDED, 0);
         self.into_node().cast()
     }
 
@@ -3570,14 +3567,7 @@ impl LinkMut<'_> {
             node_flags(self.node) & node_flag::TYPE_MASK,
             node_type::LINK_DIST_PROC
         );
-        let dist = MonLnkDist::new(nodename);
-        *dist.lock() = false;
-        // SAFETY: the view borrows this half exclusively; the other half is not yet
-        // published, as erts sets dead dist before the link reaches a dist entry.
-        unsafe {
-            debug_assert!((*elink.as_ptr()).dist.is_none());
-            (*elink.as_ptr()).dist = Some(std::sync::Arc::new(dist));
-        }
+        raw::set_link_dist(elink, MonLnkDistPtr::dead(nodename));
     }
 }
 

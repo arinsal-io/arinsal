@@ -49,8 +49,8 @@ fn reply_sched_wall_time(esdp: &crate::ErtsSchedulerData, request: &ErtsSchedWal
     }
 
     const REF_WORDS: usize = 3; // ERTS_REF_THING_SIZE
-    let current = (esdp.scheduler_id() == Some(request.req_sched))
-        .then(|| request.proc.ptr().as_non_null().as_ptr());
+    let current =
+        (esdp.no() == request.req_sched).then(|| request.proc.ptr().as_non_null().as_ptr());
     let from = Term::atom(arinsal_term::atoms::SYSTEM);
     let queue = |node, locks| {
         let _ = crate::erts_queue_message(esdp, &request.proc, locks, node);
@@ -80,9 +80,7 @@ fn reply_sched_wall_time(esdp: &crate::ErtsSchedulerData, request: &ErtsSchedWal
         );
     } else {
         let snapshot = esdp.scheduler_wall_time_snapshot();
-        if esdp.scheduler_id() == Some(request.req_sched)
-            && (request.want_dirty_cpu || request.want_dirty_io)
-        {
+        if esdp.no() == request.req_sched && (request.want_dirty_cpu || request.want_dirty_io) {
             let dirty = esdp.dirty_scheduler_wall_time_snapshots(request.want_dirty_io);
             let sz = REF_WORDS
                 + 3
@@ -155,9 +153,7 @@ pub(crate) fn erts_sched_wall_time_request(
         enable,
         proc: crate::erts_current_proc_ref(esdp),
         ref_ids,
-        req_sched: esdp
-            .scheduler_id()
-            .expect("scheduler wall-time request runs on a normal scheduler"),
+        req_sched: esdp.no(),
         want_dirty_cpu,
         want_dirty_io,
     };

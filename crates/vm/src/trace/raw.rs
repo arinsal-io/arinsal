@@ -4,7 +4,7 @@
 
 use super::tracer_nif::TracerFuncs;
 use super::{ErtsTraceSession, ErtsTracingEvent};
-use crate::natives::erl_nif::ModuleNif;
+use crate::natives::erl_nif::ModuleNifPtr;
 use crate::trace_bp::OnLoadPattern;
 use arinsal_alloc::ethread::{
     ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexType,
@@ -20,7 +20,6 @@ use std::mem::{ManuallyDrop, MaybeUninit, offset_of};
 use std::ops::Deref;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Walk the running process's tracer refs under MAIN.
@@ -894,7 +893,7 @@ impl Drop for AtomicErtsTracer {
 pub(crate) struct ErtsTracerNif {
     hb: HashBucket,
     module: Atom,
-    pub(super) nif_mod: Arc<ModuleNif>,
+    pub(super) nif_mod: ModuleNifPtr,
     /// `tracers[].cb->fptr`; the arity is the template's.
     pub(super) tracers: TracerFuncs,
     /// Frees the entry after `erts_tracer_nif_clear` (see [`TracerNifRef`]).
@@ -908,7 +907,7 @@ const TRACER_NIF_WORDS: usize = size_of::<ErtsTracerNif>().div_ceil(size_of::<u6
 /// `tracer_hash` is keyed by the module; `load` is the rest of the template `hash_put` copies.
 struct TracerTmpl<'a> {
     module: Atom,
-    load: Option<(&'a Arc<ModuleNif>, &'a TracerFuncs)>,
+    load: Option<(ModuleNifPtr, &'a TracerFuncs)>,
 }
 
 // Port of erts/emulator/beam/erl_trace.c (tracer_hash_fun, tracer_cmp_fun, tracer_alloc_fun,
@@ -938,7 +937,7 @@ impl HashFunctions for TracerHashFunctions {
             ErtsTracerNif {
                 hb: HashBucket::new(),
                 module: tmpl.module,
-                nif_mod: Arc::clone(nif_mod),
+                nif_mod,
                 tracers: *tracers,
                 lop: ErtsThrPrgrLaterOp::new(),
             },
@@ -1081,7 +1080,7 @@ pub(super) fn tracer_hash_get(module: Atom) -> Option<TracerNifRef> {
 }
 
 /// `hash_put(tracer_hash, &tnif_tmpl)`.
-pub(super) fn tracer_hash_put(module: Atom, nif_mod: &Arc<ModuleNif>, tracers: &TracerFuncs) {
+pub(super) fn tracer_hash_put(module: Atom, nif_mod: ModuleNifPtr, tracers: &TracerFuncs) {
     let tmpl = TracerTmpl {
         module,
         load: Some((nif_mod, tracers)),

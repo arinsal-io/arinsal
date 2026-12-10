@@ -8,6 +8,11 @@
 #define E(NAME) PROBE_VALUE(#NAME, NAME),
 
 PROBE_TABLE(
+#ifdef __GLIBC_PREREQ
+#if __GLIBC_PREREQ(2, 32)
+    PROBE_VALUE("HAVE_STRERRORNAME_NP", 1),
+#endif
+#endif
 #ifdef ENO
     E(ENO)
 #endif

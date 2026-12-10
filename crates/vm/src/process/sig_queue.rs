@@ -267,26 +267,6 @@ impl crate::CP<'_> {
             crate::Signal::Rpc(_) => {
                 unreachable!("rpc signals are handled with the loop's cnt and limit")
             }
-            crate::Signal::DistLink(shared) => {
-                // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_LINK,
-                // ERTS_LNK_TYPE_DIST_PROC), OTP-29.1.1: a duplicate takes its dist half out of
-                // the connection.
-                if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
-                    let remote = link.view().external_pid();
-                    match self.links_mut().lookup_insert(link) {
-                        Ok(()) => {
-                            if let Some(remote) = remote {
-                                self.trace_link_signal(arinsal_term::atoms::GETTING_LINKED, remote);
-                            }
-                        }
-                        Err(duplicate) => {
-                            let deleted = duplicate.dist_delete_other();
-                            duplicate.release_external(deleted);
-                        }
-                    }
-                }
-                0
-            }
             crate::Signal::DistUnlink(op) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK,
                 // ERTS_SIG_Q_TYPE_DIST_LINK), OTP-29.1.1.
@@ -388,8 +368,7 @@ impl crate::CP<'_> {
                 .info()
                 .dist_target()
                 .expect("a pending spawn has a distribution monitor")
-                .dist()
-                .clone();
+                .dist();
             if let Some(link) = link {
                 let deleted = link.dist_delete_other();
                 link.release_external(deleted);
@@ -1030,7 +1009,7 @@ fn send_gen_exit_signal(
         extra |= sigtag::ALTACT_PRIO;
     }
 
-    debug_assert!(reason.is_non_value() == dist_ext.is_some());
+    debug_assert!(!reason.is_non_value() || dist_ext.is_some());
     debug_assert!(from_tag.is_immed());
     debug_assert!(
         from_type == Term::atom(arinsal_term::atoms::PROCESS)
@@ -1139,14 +1118,19 @@ fn send_gen_exit_signal(
         has_token.then_some(s_token),
     );
     match dist_ext {
-        None => {}
-        Some(crate::dist::DistInput::Stack(_, edep)) => heap.place_exit_dist_ext(
-            tag,
-            arinsal_external::external_dist::erts_make_dist_ext_copy(&edep),
-        ),
+        Some(crate::dist::DistInput::Stack(_, edep)) if reason.is_non_value() => heap
+            .place_exit_dist_ext(
+                tag,
+                arinsal_external::external_dist::erts_make_dist_ext_copy(&edep),
+            ),
         Some(crate::dist::DistInput::Fragmented { external, .. }) => {
-            heap.set_exit_dist_ext_hfrag(external);
+            if reason.is_non_value() {
+                heap.set_exit_dist_ext_hfrag(external);
+            } else {
+                heap.attach_message_buffer(external.into_control_fragment());
+            }
         }
+        _ => {}
     }
 
     if seq_trace && let Some(c_p) = sender.as_deref() {

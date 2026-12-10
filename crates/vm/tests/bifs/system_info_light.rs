@@ -5,6 +5,15 @@
 use arinsal_difftest::{CallResult, RefErl};
 use similar_asserts::assert_eq;
 
+#[test]
+fn saved_emu_args_preserve_utf8_bytes_at_init() {
+    let flags = &["+S", "1:1", "-pa", "ä"];
+    let expr = "[A || A <- erlang:system_info(emu_args), A =:= [195,164] orelse A =:= [228]]";
+    let expected = crate::common::erl_peer_eval(flags, &[], expr).expect("OTP startup arguments");
+    let actual = crate::common::peer_eval(flags, &[], expr);
+    assert_eq!(actual, expected);
+}
+
 const SOURCE: &str = r#"
 -module(system_info_light).
 -export([items/0, one/1, errors/0, tags/0, churn/1, constants/0, shapes/0, added_keys/0, added_shapes/0, snifs/0, clock_sources/0, time_sup_info/0, scheduler_wall_time_shape/0, monitor_time_offset_basic/0, monitor_time_offset_finalize/0]).

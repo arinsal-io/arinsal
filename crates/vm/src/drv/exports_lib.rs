@@ -3,17 +3,13 @@
 //! Ports of the functions of erts/emulator/beam/io.c, erl_drv_thread.c and
 //! erl_time_sup.c named in each doc comment (OTP-29.1.1).
 
-use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use std::sync::atomic::Ordering;
 
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::exports::driver_output2;
 use crate::drv::termspec::{self, NIL};
-use crate::drv::{
-    ErlDrvMonitor, ErlIOVec, SysIOVec, VecPart, ddll_error, dl_close, dl_open, dl_sym, layout, mem,
-    port_of, threads,
-};
+use crate::drv::{ErlDrvMonitor, ErlIOVec, SysIOVec, VecPart, layout, mem, port_of, threads};
 use arinsal_drv::erl_drv_thread::{
     self, ErlDrvCond, ErlDrvMutex, ErlDrvRWLock, ErlDrvThreadFunc, ErlDrvThreadOpts, ErlDrvTid,
 };
@@ -185,15 +181,7 @@ fn system_info(sip: *mut ErlDrvSysInfo, si_size: usize) {
     }
 }
 
-thread_local! {
-    /// The slot erts calls `driver_list_lock_status_key`: `driver_dl_sym` stores its
-    /// error there and `driver_dl_error` reads it (io.c:7393, 7422).
-    static DL_ERROR: Cell<Option<c_int>> = const { Cell::new(None) };
-}
-
 export! {
-    table lib_table;
-
     /// Port of erl_port_task.c:772 (erl_drv_busy_msgq_limits).
     fn erl_drv_busy_msgq_limits(port: *mut c_void, lowp: *mut usize, highp: *mut usize) {
         match port_of(port) {
@@ -423,17 +411,6 @@ export! {
     /// Port of io.c:6791 (driver_pushqv).
     fn driver_pushqv(port: *mut c_void, ev: *mut ErlIOVec, skip: usize) -> c_int {
         enq_vec(port, ev, skip, true)
-    }
-
-    /// Port of io.c:7626 (add_driver_entry): the init result is ignored for drivers
-    /// added by drivers, as in erts.
-    fn add_driver_entry(entry: *mut c_void) {
-        crate::drv::io::add_driver_entry(entry.cast());
-    }
-
-    /// Port of io.c:7684 (remove_driver_entry).
-    fn remove_driver_entry(entry: *mut c_void) -> c_int {
-        crate::drv::io::remove_driver_entry(entry.cast())
     }
 
     /// Port of io.c:7438 (driver_system_info).
@@ -756,43 +733,6 @@ export! {
         crate::erl_time_sup::erts_napi_convert_time_unit(val, from, to)
     }
 
-    /// Port of io.c:7373 (driver_dl_open).
-    fn driver_dl_open(path: *mut c_char) -> *mut c_void {
-        let Some(path) = mem::cstr(path) else {
-            return std::ptr::null_mut();
-        };
-        // erts stores this error in a thread-local nothing reads (io.c:7384).
-        crate::drv::io::with_driver_entry_lock(|list| dl_open(list, path.to_bytes()))
-            .map_or(std::ptr::null_mut(), |handle| handle as *mut c_void)
-    }
-
-    /// Port of io.c:7393 (driver_dl_sym).
-    fn driver_dl_sym(handle: *mut c_void, name: *mut c_char) -> *mut c_void {
-        let Some(name) = mem::cstr(name) else {
-            return std::ptr::null_mut();
-        };
-        match crate::drv::io::with_driver_entry_lock(|list| dl_sym(list, handle as usize, name)) {
-            Ok(symbol) => symbol,
-            Err(code) => {
-                DL_ERROR.with(|error| error.set(Some(code)));
-                std::ptr::null_mut()
-            }
-        }
-    }
-
-    /// Port of io.c:7413 (driver_dl_close).
-    fn driver_dl_close(handle: *mut c_void) -> c_int {
-        crate::drv::io::with_driver_entry_lock(|list| dl_close(list, handle as usize))
-    }
-
-    /// Port of io.c:7422 (driver_dl_error).
-    fn driver_dl_error() -> *mut c_char {
-        let code = DL_ERROR
-            .with(Cell::get)
-            .unwrap_or(crate::drv::ERL_DE_ERROR_UNSPECIFIED);
-        crate::drv::io::with_driver_entry_lock(|list| ddll_error(list, code)).as_ptr().cast_mut()
-    }
-
     /// Port of io.c:7732 (erl_drv_putenv) over erl_osenv.c:360 (put_native).
     fn erl_drv_putenv(key: *const c_char, value: *mut c_char) -> c_int {
         let (Some(key), Some(value)) = (mem::cstr(key), mem::cstr(value.cast_const())) else {
@@ -847,12 +787,4 @@ export! {
 export! {
     /// Port of io.c:78 (driver_term_nil).
     static driver_term_nil: usize = NIL;
-}
-
-/// `driver_term_nil` for the export table.
-pub(crate) fn lib_statics() -> Vec<(&'static str, usize)> {
-    vec![(
-        "driver_term_nil",
-        std::ptr::addr_of!(driver_term_nil) as usize,
-    )]
 }

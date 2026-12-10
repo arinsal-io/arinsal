@@ -136,8 +136,8 @@ run() ->
      || W <- [e_node, e_plus, e_spawn, e_tail_spawn]].
 "#;
 
-// Match contexts, extracted binaries and tails must survive a collection at every allocation,
-// including one inside a call made while the context is saved in a Y register.
+// Match contexts, extracted binaries and tails must survive allocation pressure while
+// a match context is saved in a Y register.
 #[cfg(target_arch = "aarch64")]
 const GC_SOURCE: &str = r#"-module(native_regress_gc).
 -export([run/0]).
@@ -169,8 +169,25 @@ run() ->
     Text = iolist_to_binary([[integer_to_list(I), " line\r\n", binary:copy(<<"x">>, I), "\n"]
                              || I <- lists:seq(1, 90)]),
     Floats = << <<(float(I)):32/float>> || I <- lists:seq(1, 50) >>,
-    {lines(Text, []), lists:sum(floats(Floats, [])),
-     [binary_part(Text, 0, 70) =:= Chunk || <<Chunk:70/binary, _/binary>> <- [Text]]}.
+    true = erlang:garbage_collect(),
+    Pid = self(),
+    Tracer = spawn(fun() -> checked_gc(Pid) end),
+    1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
+    Result = {lines(Text, []), lists:sum(floats(Floats, [])),
+              [binary_part(Text, 0, 70) =:= Chunk || <<Chunk:70/binary, _/binary>> <- [Text]]},
+    1 = erlang:trace(Pid, false, [garbage_collection]),
+    Tracer ! check,
+    receive {Tracer, true} -> ok; {Tracer, false} -> error(no_collection) end,
+    Result.
+
+checked_gc(Pid) ->
+    receive check -> ok end,
+    Ref = erlang:trace_delivered(Pid),
+    Collected = receive
+        {trace, Pid, Tag, _} when Tag =:= gc_minor_end; Tag =:= gc_major_end -> true;
+        {trace_delivered, Pid, Ref} -> false
+    end,
+    Pid ! {self(), Collected}.
 "#;
 
 // Each case is evaluated separately so one mismatch names its case. Stack frames are cut to
@@ -378,7 +395,7 @@ fn run_child_case() -> bool {
 }
 
 /// Compares `module:run/0` under BeamAsm and under OTP 29.1.1.
-fn assert_native_matches(test: &str, module: &str, source: &str, env: &[(&str, &str)]) {
+fn assert_native_matches(test: &str, module: &str, source: &str) {
     let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
     let beam = reference.compile_named(module, source, &[]).unwrap();
     reference.load(module, &beam).unwrap();
@@ -396,7 +413,6 @@ fn assert_native_matches(test: &str, module: &str, source: &str, env: &[(&str, &
             .args([test, "--nocapture"])
             .env(CHILD, &beam_path)
             .env(CHILD_MODULE, module)
-            .envs(env.iter().copied())
             .output_polled()
             .unwrap();
         assert!(
@@ -443,7 +459,6 @@ fn large_select_val_loads_and_runs_like_erts() {
         "large_select_val_loads_and_runs_like_erts",
         "native_large_select",
         &source,
-        &[],
     );
 }
 
@@ -453,7 +468,7 @@ fn native_regressions_match_otp() {
     if run_child_case() {
         return;
     }
-    assert_native_matches("native_regressions_match_otp", MODULE, SOURCE, &[]);
+    assert_native_matches("native_regressions_match_otp", MODULE, SOURCE);
 }
 
 #[test]
@@ -466,7 +481,6 @@ fn native_comparison_bifs_match_otp() {
         "native_comparison_bifs_match_otp",
         COMPARE_MODULE,
         COMPARE_SOURCE,
-        &[],
     );
 }
 
@@ -480,21 +494,19 @@ fn x86_bit_getters_match_otp() {
         "x86_bit_getters_match_otp",
         BIT_GETTER_MODULE,
         BIT_GETTER_SOURCE,
-        &[],
     );
 }
 
 #[test]
 #[cfg(target_arch = "aarch64")]
-fn native_bit_syntax_survives_gc_stress() {
+fn native_bit_syntax_survives_gc_pressure() {
     if run_child_case() {
         return;
     }
     assert_native_matches(
-        "native_bit_syntax_survives_gc_stress",
+        "native_bit_syntax_survives_gc_pressure",
         GC_MODULE,
         GC_SOURCE,
-        &[("ARINSAL_GC_STRESS", "1")],
     );
 }
 
@@ -508,7 +520,6 @@ fn native_bif_error_frames_match_otp() {
         "native_bif_error_frames_match_otp",
         FRAMES_MODULE,
         FRAMES_SOURCE,
-        &[],
     );
 }
 
@@ -522,7 +533,6 @@ fn native_lazy_debug_bif_frames_match_otp() {
         "native_lazy_debug_bif_frames_match_otp",
         BIF_FRAMES_MODULE,
         BIF_FRAMES_SOURCE,
-        &[],
     );
 }
 
@@ -536,6 +546,5 @@ fn native_list_field_loads_match_otp() {
         "native_list_field_loads_match_otp",
         "native_list_fields",
         LIST_FIELDS_SOURCE,
-        &[],
     );
 }

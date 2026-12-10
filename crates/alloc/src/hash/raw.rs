@@ -29,6 +29,20 @@ pub fn free_words(ty: ErtsAlcType, addr: usize, words: usize) {
     drop(unsafe { AllocBlock::from_raw(ptr, ty, words) });
 }
 
+// Port of erts/emulator/beam/erl_errno_str.c (errno_meta_alloc), OTP-29.1.1.
+pub(super) fn alloc_buckets(_ty: ErtsAlcType, words: usize) -> usize {
+    // SAFETY: calloc initializes a suitably aligned array of `words` bucket heads.
+    let array = unsafe { libc::calloc(words, size_of::<usize>()) };
+    assert!(!array.is_null(), "allocate errno hash buckets");
+    array as usize
+}
+
+// Port of erts/emulator/beam/erl_errno_str.c (errno_meta_free), OTP-29.1.1.
+pub(super) fn free_buckets(_ty: ErtsAlcType, addr: usize, _words: usize) {
+    // SAFETY: the hash owns the old bucket allocation from alloc_buckets.
+    unsafe { libc::free(addr as *mut libc::c_void) };
+}
+
 /// The entry at `addr`, whose first field is its `HashBucket`.
 #[inline(always)]
 pub fn entry_ref<'a, E>(addr: usize) -> &'a E {

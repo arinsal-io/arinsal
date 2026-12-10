@@ -35,6 +35,7 @@ pub(crate) fn early_init(
     super::ERTS_COMPAT_REL.store(THIS_REL, Ordering::Relaxed);
     crate::sys_signals::erts_sys_pre_init();
     arinsal_thr_progress::erts_thr_progress_pre_init();
+    crate::erl_process::sched_data_key::erts_pre_init_process();
 
     let (no_schedulers, no_schedulers_online) = pre.cpus.no_schedulers();
     let no_schedulers = no_schedulers as i32;
@@ -272,8 +273,19 @@ pub(crate) fn early_init(
     crate::erl_process::erts_early_init_scheduling((schdlrs + 1 + dirty_cpu_scheds) as usize);
     // erts_alloc_init: handles (and removes) the -M flags.
     arinsal_alloc::typed::erts_alloc_init(schdlrs as usize, dirty_cpu_scheds as usize, argv);
+    // erl_init.c:1218 initializes the dense errno map before check-I/O.
+    arinsal_drv::erts_errno_init();
     // erts_init_check_io: handles (and removes) the -IO and -K flags.
     crate::drv::check_io::erts_init_check_io(argv);
+    // Port of erts/emulator/beam/erl_init.c:1235 (early_init), OTP-29.1.1.
+    let workers = schdlrs as usize;
+    let aux_threads = 1 + arinsal_alloc::typed::dirty_alloc_instances();
+    arinsal_thr_progress::erts_thr_progress_init(
+        workers,
+        workers + aux_threads + 1 + crate::drv::check_io::erts_no_poll_threads(),
+        async_max_threads as usize + dirty_cpu_scheds as usize + dirty_io_scheds as usize,
+    );
+    arinsal_drv::thr_queue::erts_thr_q_init(workers);
     crate::boot::early_init_thread_topology(
         schdlrs as usize,
         pre,
@@ -281,6 +293,10 @@ pub(crate) fn early_init(
         max_decentralized_counter_groups.max(0) as usize,
         skip_read_topology,
     );
+    arinsal_drv::erts_errno_late_init();
+    arinsal_erts_process::msacc::erts_msacc_early_init();
+    #[cfg(debug_assertions)]
+    crate::erl_lock_check::erts_lc_late_init();
     // erl_sys_args: init_smp_sig_notify, init_smp_sig_suspend, then erts_sys_env_init; after
     // erts_thr_late_init (the dispatcher is an ethread thread, sysenv_rwmtx an ethread rwmutex).
     crate::sys_signals::init_smp_sig_notify()?;

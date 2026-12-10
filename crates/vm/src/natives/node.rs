@@ -340,7 +340,7 @@ fn monitor_node(p: &mut crate::CP<'_>, node: Term, enabled: Term, options: Term)
                 );
                 match entry {
                     Some(entry) if async_connect || code == crate::dist::DsigPrep::Connected => {
-                        let dist = entry.mld.as_ref().expect("prepared connection owns mld");
+                        let dist = entry.mld.expect("prepared connection owns mld");
                         let caller = p.process().self_pid().expect("monitor_node has a pid");
                         p.monitors_mut().monitor_node(caller.into(), node, dist);
                     }

@@ -610,9 +610,14 @@ linked_exit() ->
     receive {'EXIT', P, normal} -> ok after 5000 -> timeout end.
 badsig() ->
     process_flag(trap_exit, true),
-    P = open_port({spawn_executable, "/usr/bin/true"}, []),
-    P ! {a, b},
-    receive {'EXIT', P, badsig} -> ok after 5000 -> timeout end.
+    %% Hold the child on stdin until the malformed signal has been handled.
+    P = open_port({spawn_executable, "/bin/cat"}, [use_stdio, in, out]),
+    try
+        P ! {a, b},
+        receive {'EXIT', P, badsig} -> ok after 5000 -> timeout end
+    after
+        true = port_close(P)
+    end.
 packet_overflow() ->
     process_flag(trap_exit, true),
     P = open_port({spawn, "cat"}, [{packet, 1}]),
@@ -981,23 +986,52 @@ run() ->
 
 /// erts_proc_exit_handle_link looks a linked port up with ERTS_PORT_SFLGS_INVALID_LOOKUP: an
 /// open port gets the exit as a port task (`{trace,Port,in,0}`), a port that is closing with
-/// queued output gets none. `sleep` never reads, so the 4 MB command stays in the port's
-/// queue. `Port ! {self(), close}` returns without handling signals (`port_close/1` handles
+/// queued output gets none. The child waits on a separate FIFO, leaving the 4 MB command in the
+/// port's output queue. `Port ! {self(), close}` returns without handling signals (`port_close/1` handles
 /// them), so the owner exits with its link to the closing port still in its tree.
 #[test]
 fn exit_of_a_linked_process_schedules_nothing_on_a_closing_port() {
+    use rustix::fs::{Mode, OFlags, open};
+
     let Ok(reference) = RefErl::start() else {
         eprintln!("erl unavailable; skipping closing port exit differential test");
         return;
     };
+    let scratch = arinsal_difftest::ScratchDir::new("arinsal-closing-port");
+    let fifo = scratch.join("hold");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Open the writer before spawning the child. Closing it on test exit releases the child.
+    let reader = open(
+        &fifo,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let _writer = open(
+        &fifo,
+        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    drop(reader);
+    let args = [OwnedTerm::Binary(
+        fifo.as_os_str().as_encoded_bytes().to_vec(),
+    )];
     let source = r#"
 -module(port_closing_link_exit).
--export([run/0]).
-run() -> {tasks(open), tasks(closing)}.
-tasks(Kind) ->
+-export([run/1]).
+run(Fifo) -> {tasks(open, Fifo), tasks(closing, Fifo)}.
+tasks(Kind, Fifo) ->
     Parent = self(),
     {Owner, Ref} = spawn_monitor(fun() ->
-        Port = open_port({spawn, "sleep 5"}, []),
+        Port = open_port({spawn_executable, "/bin/sh"},
+                         [{args, ["-c", "read -r _ < \"$1\"", "port-test", binary_to_list(Fifo)]}]),
         Parent ! {port, Port, erlang:port_info(Port, os_pid)},
         receive go -> ok end,
         case Kind of
@@ -1015,7 +1049,7 @@ tasks(Kind) ->
     {Port, OsPid} = receive {port, P, {os_pid, O}} -> {P, O} end,
     1 = erlang:trace(Port, true, [running_ports]),
     Owner ! go,
-    receive {'DOWN', Ref, process, Owner, boom} -> ok end,
+    boom = receive {'DOWN', Ref, process, Owner, Reason} -> Reason end,
     timer:sleep(300),
     Listed = lists:member(Port, erlang:ports()),
     Delivered = erlang:trace_delivered(all),
@@ -1034,13 +1068,11 @@ scheduled(Port, Seen) ->
         .compile_named("port_closing_link_exit", source, &[])
         .unwrap();
     reference.load("port_closing_link_exit", &beam).unwrap();
-    let expected = reference.call("port_closing_link_exit", "run", &[]);
+    let expected = reference.call("port_closing_link_exit", "run", &args);
     let mut vm = crate::common::node();
     crate::common::load_fixture(&mut vm, &beam).unwrap();
-    let actual = vm
-        .eval_scheduled("port_closing_link_exit", "run", &[], 1)
-        .unwrap_or_else(|error| panic!("closing linked port exit: {error}"));
-    similar_asserts::assert_eq!(expected, CallResult::Ok(actual.term));
+    let actual = arinsal_difftest::Vm::call(&mut *vm, "port_closing_link_exit", "run", &args);
+    similar_asserts::assert_eq!(expected, actual);
     let outcome = |listed: &str, scheduled: &str| {
         OwnedTerm::Tuple(vec![OwnedTerm::atom(listed), OwnedTerm::atom(scheduled)])
     };

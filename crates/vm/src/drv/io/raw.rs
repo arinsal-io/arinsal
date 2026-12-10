@@ -2,20 +2,24 @@
 //! `driver_list`: `erts_driver_t` entries linked through raw pointers, the `DE_Handle`
 //! pointers they carry, and the fields protected by `erts_driver_list_lock`.
 
-use std::cell::{Cell, UnsafeCell};
-use std::ffi::{CStr, CString};
+use std::cell::UnsafeCell;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::pin::Pin;
+use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arinsal_alloc::ethread::{
     ErtsRwMtx, ErtsRwMtxStatic, EthrRwMutexLived, EthrRwMutexOptions, EthrRwMutexReadGuard,
     EthrRwMutexType, EthrRwMutexWriteGuard,
 };
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
+use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::ethread::{ErtsTsdKey, erts_tsd_get, erts_tsd_key_create, erts_tsd_set};
 
 use super::{DeHandle, HandleState, Status};
-use crate::drv::{Driver, InitFn};
+use crate::drv::{Driver, ERL_DE_ERROR_UNSPECIFIED, InitFn, ddll_error, dl_close, dl_open, dl_sym};
 
 /// The address of a boxed value, its provenance exposed so that the pointer can be
 /// shared between threads as `erts_alloc` memory is.
@@ -156,18 +160,20 @@ impl<T> ListCell<T> {
         T: Copy,
     {
         // SAFETY: Callers in this module hold the driver list lock (read or write), so no
-        // write runs concurrently, and no reference to the contents outlives the copy.
+        // write runs concurrently. Legacy driver calls that bypass acquisition supply
+        // serialization under their ABI contract. The read leaves no live reference.
         unsafe { *self.0.get() }
     }
 
     fn write(&self, value: T) {
-        // SAFETY: Callers in this module hold the write lock (or run within the thread's
-        // own driver-entry write lock), and no reference to the contents is live.
+        // SAFETY: The caller has exclusive access under the list lock or under the
+        // serialization contract of a legacy driver ABI call. No reference is live.
         unsafe { *self.0.get() = value }
     }
 }
 
-// SAFETY: All accesses to the cell's contents go through the driver list lock.
+// SAFETY: Rust callers access the cell through the driver list lock. The legacy driver
+// ABI calls require the caller to serialize accesses when they bypass lock acquisition.
 unsafe impl<T: Send + Sync> Sync for ListCell<T> {}
 
 /// `erts_driver_t.next` and `.prev`.
@@ -178,17 +184,15 @@ pub(crate) struct DriverLinks {
 }
 
 static ERTS_DRIVER_LIST_LOCK: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
-/// `errcodes` / `num_errcodes` of erl_unix_sys_ddll.c. Every reader and writer runs under
-/// `erts_driver_list_lock` (`do_load_driver_entry` and `format_error_int` under
-/// `lock_drv_list`, `driver_dl_*` under `maybe_lock_driver_list`), so the table is reached
-/// through [`DriverListWrite`] only. The strings are never freed, as `my_strdup` ones.
+/// `errcodes` / `num_errcodes` of erl_unix_sys_ddll.c. The DDLL BIFs take the driver-list
+/// lock. The legacy driver ABI's `maybe_lock_driver_list` can bypass acquisition.
+/// The strings have program lifetime, as the `my_strdup` strings do.
 static DDLL_ERRCODES: ListCell<Vec<&'static CStr>> = ListCell::new(Vec::new());
 /// `driver_list`: all drivers, static and dynamic.
 static DRIVER_LIST: ListCell<Option<DriverPtr>> = ListCell::new(None);
 
-thread_local! {
-    static DRIVER_LIST_LOCK_STATUS: Cell<bool> = const { Cell::new(false) };
-}
+static DRIVER_LIST_LOCK_STATUS_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
+static DRIVER_LIST_LAST_ERROR_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
 
 /// Initializes `erts_driver_list_lock` before the static drivers are listed.
 // Port of io.c (erts_init_io: erts_rwmtx_init_opt of erts_driver_list_lock), OTP-29.1.1.
@@ -198,6 +202,8 @@ pub(crate) fn init_driver_list_lock() {
         lived: EthrRwMutexLived::Long,
         ..Default::default()
     });
+    DRIVER_LIST_LOCK_STATUS_KEY.init(erts_tsd_key_create("erts_driver_list_lock_status_key"));
+    DRIVER_LIST_LAST_ERROR_KEY.init(erts_tsd_key_create("erts_driver_list_last_error_key"));
 }
 
 fn erts_driver_list_lock() -> Pin<&'static ErtsRwMtx> {
@@ -209,7 +215,8 @@ pub struct DriverListRead {
     _lock: EthrRwMutexReadGuard<'static>,
 }
 
-/// Exclusive access to the driver list.
+/// Exclusive access to the driver list. `None` represents the native driver ABI's
+/// non-null status key, for which the caller must supply serialization.
 pub struct DriverListWrite {
     _lock: Option<EthrRwMutexWriteGuard<'static>>,
 }
@@ -228,18 +235,150 @@ pub fn driver_list_write() -> DriverListWrite {
     }
 }
 
-// Port of io.c (driver_list_lock_status_key, erts_add_driver_entry, remove_driver_entry).
-pub(crate) fn with_driver_entry_lock<R>(f: impl FnOnce(&mut DriverListWrite) -> R) -> R {
-    DRIVER_LIST_LOCK_STATUS.with(|status| {
-        if status.get() {
-            return f(&mut DriverListWrite { _lock: None });
+// Port of io.c (erts_init_io, erts_add_driver_entry), OTP-29.1.1.
+pub(super) fn set_driver_list_lock_status(locked: bool) {
+    let status = ptr::without_provenance_mut(usize::from(locked));
+    erts_tsd_set(*DRIVER_LIST_LOCK_STATUS_KEY.get(), status);
+}
+
+// Port of io.c:7341 (maybe_lock_driver_list), OTP-29.1.1.
+pub(super) fn maybe_lock_driver_list() -> DriverListWrite {
+    if erts_tsd_get(*DRIVER_LIST_LOCK_STATUS_KEY.get()).is_null() {
+        driver_list_write()
+    } else {
+        DriverListWrite { _lock: None }
+    }
+}
+
+// Port of io.c:7626 (add_driver_entry), OTP-29.1.1.
+pub(super) fn locked_driver_list() -> Option<DriverListWrite> {
+    (!erts_tsd_get(*DRIVER_LIST_LOCK_STATUS_KEY.get()).is_null())
+        .then_some(DriverListWrite { _lock: None })
+}
+
+// Port of io.c:7351 (maybe_unlock_driver_list), OTP-29.1.1.
+fn maybe_unlock_driver_list(list: DriverListWrite) {
+    drop(list);
+}
+
+/// Add a linked-in entry from a driver. The entry's `init` result is ignored.
+///
+/// # Safety
+/// `entry` names a live driver entry. If the status slot is non-null, the driver
+/// must have serialized access to the list.
+// Port of io.c:7626 (add_driver_entry), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn add_driver_entry(entry: *mut c_void) {
+    super::add_driver_entry(entry.cast());
+}
+
+/// Remove a linked-in driver entry.
+///
+/// # Safety
+/// The driver no longer has users. If the status slot is non-null, the driver
+/// must have serialized access to the list.
+// Port of io.c:7684 (remove_driver_entry), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remove_driver_entry(entry: *mut c_void) -> c_int {
+    super::remove_driver_entry(entry.cast())
+}
+
+// Port of io.c:7382 and :7402 (driver_dl_open, driver_dl_sym), OTP-29.1.1.
+fn set_ddll_error(key: ErtsTsdKey, mut error: *mut c_int, code: c_int) {
+    if error.is_null() {
+        let size = size_of::<c_int>();
+        error = erts_alloc_fnf(ErtsAlcType::DDLL_ERRCODES, size)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DDLL_ERRCODES, size))
+            .cast::<c_int>()
+            .as_ptr();
+        erts_tsd_set(key, error.cast());
+    }
+    // SAFETY: the legacy driver caller must use an error slot containing either NULL or
+    // its thread's live error allocation. The driver-init marker belongs to list recursion.
+    unsafe { error.write(code) };
+}
+
+/// Open the DSO named by `path` and save a failure in the open-error slot.
+///
+/// # Safety
+/// `path` is NUL terminated. Legacy driver calls that bypass acquisition must have
+/// serialized access to the driver list and the system DDLL table.
+// Port of io.c:7373 (driver_dl_open), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn driver_dl_open(path: *mut c_char) -> *mut c_void {
+    let key = *DRIVER_LIST_LAST_ERROR_KEY.get();
+    let error = erts_tsd_get(key).cast::<c_int>();
+    let mut list = maybe_lock_driver_list();
+    // SAFETY: the driver supplies a live, NUL-terminated path.
+    let path = unsafe { CStr::from_ptr(path) };
+    let result = match dl_open(&mut list, path.to_bytes()) {
+        Ok(handle) => handle as *mut c_void,
+        Err(code) => {
+            set_ddll_error(key, error, code);
+            ptr::null_mut()
         }
-        let mut list = driver_list_write();
-        status.set(true);
-        let result = f(&mut list);
-        status.set(false);
-        result
-    })
+    };
+    maybe_unlock_driver_list(list);
+    result
+}
+
+/// Look up a symbol, storing a failure through the lock-status key.
+///
+/// # Safety
+/// `handle` is open and `name` is NUL terminated. Calls bypassing list acquisition must
+/// have serialized DDLL access. On error the status slot must be NULL or an error pointer.
+// Port of io.c:7393 (driver_dl_sym), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn driver_dl_sym(handle: *mut c_void, name: *mut c_char) -> *mut c_void {
+    let key = *DRIVER_LIST_LOCK_STATUS_KEY.get();
+    let error = erts_tsd_get(key).cast::<c_int>();
+    let mut list = maybe_lock_driver_list();
+    // SAFETY: the driver supplies a live, NUL-terminated symbol name.
+    let name = unsafe { CStr::from_ptr(name) };
+    let result = match dl_sym(&mut list, handle as usize, name) {
+        Ok(symbol) => symbol,
+        Err(code) => {
+            set_ddll_error(key, error, code);
+            ptr::null_mut()
+        }
+    };
+    maybe_unlock_driver_list(list);
+    result
+}
+
+/// Close the library.
+///
+/// # Safety
+/// `handle` is open and no code from it is active. Calls bypassing list acquisition must
+/// have serialized DDLL access.
+// Port of io.c:7413 (driver_dl_close), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn driver_dl_close(handle: *mut c_void) -> c_int {
+    let mut list = maybe_lock_driver_list();
+    let result = dl_close(&mut list, handle as usize);
+    maybe_unlock_driver_list(list);
+    result
+}
+
+/// Translate the error code from the lock-status slot for the calling thread.
+///
+/// # Safety
+/// A non-null status slot must be an error pointer. Calls bypassing list acquisition
+/// must have serialized DDLL access.
+// Port of io.c:7422 (driver_dl_error), OTP-29.1.1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn driver_dl_error() -> *mut c_char {
+    let error = erts_tsd_get(*DRIVER_LIST_LOCK_STATUS_KEY.get()).cast::<c_int>();
+    let list = maybe_lock_driver_list();
+    let code = if error.is_null() {
+        ERL_DE_ERROR_UNSPECIFIED
+    } else {
+        // SAFETY: the caller supplies a live integer error slot for this read.
+        unsafe { error.read() }
+    };
+    let result = ddll_error(&list, code).as_ptr().cast_mut();
+    maybe_unlock_driver_list(list);
+    result
 }
 
 /// The fields of a handle protected by the list lock, for a caller that holds it.
@@ -279,8 +418,8 @@ impl DriverListWrite {
     /// Index of `text` in `errcodes`, appended when new.
     // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (find_errcode), OTP-29.1.1.
     pub(crate) fn find_errcode(&mut self, text: &str) -> usize {
-        // SAFETY: `&mut self` is the write lock (or the thread's own recursive hold of it);
-        // no other reference to `errcodes` is live.
+        // SAFETY: The acquired lock or the legacy caller's serialization gives exclusive
+        // access. No other reference to `errcodes` is live.
         let codes = unsafe { &mut *DDLL_ERRCODES.0.get() };
         if let Some(index) = codes.iter().position(|s| s.to_bytes() == text.as_bytes()) {
             return index;
@@ -293,7 +432,7 @@ impl DriverListWrite {
     /// `errcodes[index]`, or `None` past `num_errcodes`.
     // Port of erts/emulator/sys/unix/erl_unix_sys_ddll.c (erts_sys_ddll_error), OTP-29.1.1.
     pub(crate) fn errcode(&self, index: usize) -> Option<&'static CStr> {
-        // SAFETY: `&self` is the write lock or a recursive hold of it, so no writer runs.
+        // SAFETY: The lock or the legacy caller's serialization excludes writers.
         unsafe { &*DDLL_ERRCODES.0.get() }.get(index).copied()
     }
 

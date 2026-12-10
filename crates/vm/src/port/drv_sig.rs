@@ -574,7 +574,7 @@ pub(crate) fn control(
     caller: Pid,
     drv: Port,
     op: u32,
-    bytes: smallvec::SmallVec<[u8; 256]>,
+    mut bytes: smallvec::SmallVec<[u8; 256]>,
 ) -> Term {
     let sched_flags = drv.sched_flags();
     if sched_flags & PTS_FLG_EXIT != 0 {
@@ -583,7 +583,7 @@ pub(crate) fn control(
     if sched_flags & PTS_FLGS_FORCE_SCHEDULE_OP == 0 {
         match drv.try_imm_call(Some(p), SFLGS_INVALID_LOOKUP, 0, false, "control") {
             Ok(imm) => {
-                let reply = call_driver_control(drv, caller, op, &bytes);
+                let reply = call_driver_control(drv, caller, op, &mut bytes);
                 imm.finalize(Some(p));
                 let Some(reply) = reply else {
                     return Term::atom(arinsal_term::atoms::BADARG);
@@ -637,15 +637,15 @@ fn port_sig_control(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigDa
     let ProcSigPayload::Control { command, bytes } = &data.payload else {
         unreachable!("control signal payload")
     };
-    let bytes = bytes.take();
+    let mut bytes = bytes.take();
     if op == SigOp::Exec {
         let port = port.expect("executing control signal has a port");
         if data.caller == INVALID_CALLER {
-            let _ = port.control(*command, &bytes, INVALID_CALLER);
+            let _ = port.control(*command, &mut bytes, INVALID_CALLER);
             return REDS_CONTROL;
         }
         let caller = Pid::from_data(data.caller);
-        if let Some(result) = call_driver_control(port, caller, *command, &bytes) {
+        if let Some(result) = call_driver_control(port, caller, *command, &mut bytes) {
             let scheduler = port.scheduler();
             scheduler.with_proc_lookup_raw(caller, |receiver| {
                 let words = port_control_result_size(&result);
@@ -671,7 +671,7 @@ fn call_driver_control(
     drv: Port,
     caller: Pid,
     op: u32,
-    bytes: &[u8],
+    bytes: &mut [u8],
 ) -> Option<crate::drv::ControlReply> {
     let id = drv.id();
     trace_port_receive_indexed_rt(caller, drv, "control", op, bytes);

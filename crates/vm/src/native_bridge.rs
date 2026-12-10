@@ -478,10 +478,3 @@ extern "C" fn crash_dump_handler(
         libc::_exit(139);
     }
 }
-
-/// `ARINSAL_BEAMASM_LIFETIME=1`: log native code memory lifetimes.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-pub(crate) fn lifetime_trace_enabled() -> bool {
-    crate::debug_env::slice::get() & crate::debug_env::slice::LIFETIME_TRACE != 0
-}

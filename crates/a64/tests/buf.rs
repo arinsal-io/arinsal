@@ -208,6 +208,7 @@ fn generated_function_executes_forward_branch_loop_and_literal() {
     b.ldr_literal(Gpr::x(1), 1);
     b.b(loop_label);
     let words = b.finish().unwrap();
+    arinsal_a64::exec::pick_allocator(false).expect("pick_allocator");
     let mut memory = CodeMemory::new(words.len() * 4).unwrap();
     let offset = memory.alloc(words.len() * 4).unwrap();
     memory

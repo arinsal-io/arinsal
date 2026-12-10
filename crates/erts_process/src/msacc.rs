@@ -28,6 +28,8 @@ pub struct MsAccSnapshot {
     pub counters: [u64; crate::MSACC_STATE_COUNT],
 }
 
+pub use raw::erts_msacc_early_init;
+
 /// Whether the VM-wide microstate accounting switch is on.
 pub fn erts_msacc_enabled() -> bool {
     raw::enabled()

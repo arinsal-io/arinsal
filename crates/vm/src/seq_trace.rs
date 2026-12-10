@@ -63,22 +63,6 @@ fn make_small(value: u64) -> Term {
     Term::small(value as i64).expect("a seq_trace counter is a small")
 }
 
-/// `is_tuple(token) && arityval == 5` with small flags, serial and lastcnt: the shape a `*_TT`
-/// control message must carry.
-// Port of erts/emulator/beam/dist.c (erts_net_message: the token of the *_TT operations),
-// OTP-29.1.1.
-pub(crate) fn is_token(token: Term) -> bool {
-    Tuple::try_from(token).ok().is_some_and(|tuple| {
-        tuple.arity() == 5
-            && [T_FLAGS, T_SERIAL, T_LASTCNT].into_iter().all(|index| {
-                tuple
-                    .get(index)
-                    .and_then(Term::as_small)
-                    .is_some_and(|value| value >= 0)
-            })
-    })
-}
-
 /// `SEQ_TRACE_T_SERIAL(token)`: the element itself, a tagged small.
 pub(crate) fn token_serial(token: Term) -> Term {
     t_elem(token, T_SERIAL)

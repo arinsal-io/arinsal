@@ -257,7 +257,7 @@ fn doit_print_monitor(
     } else if let Some(name) = mon.port_name() {
         // `ERTS_ML_FLG_NAME`: `{to,{Name,Node},Ref}`.
         let node = if matches!(kind, MONITOR_DIST_PROC | MONITOR_DIST_PORT) {
-            arinsal_term::Term::atom(arinsal_term::Atom(mon.dist().nodename))
+            arinsal_term::Term::atom(arinsal_term::Atom(mon.dist().nodename()))
         } else {
             crate::atom_cache::put(crate::node_tables::this_node().0)
         };

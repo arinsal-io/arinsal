@@ -92,14 +92,17 @@ impl crate::CP<'_> {
 impl MessageQueue<'_> {
     /// Words the on-heap GC reserves for attached data in both private queues.
     // Port of erts/emulator/beam/erl_gc.c:606-642 (young_gen_usage), OTP-29.1.1.
-    pub(super) fn gc_attached_words(&mut self) -> usize {
-        let inner = self.iter_mut().map(gc_attached_words).sum::<usize>();
+    pub(super) fn gc_attached_words(&mut self, ext_msg_usage: &mut usize) -> usize {
+        let inner = self
+            .iter_mut()
+            .map(|message| gc_attached_words(message, ext_msg_usage))
+            .sum::<usize>();
         inner
             + self
                 .middle_queue()
                 .nodes()
                 .filter_map(MessageNode::message_mut_of)
-                .map(gc_attached_words)
+                .map(|message| gc_attached_words(message, ext_msg_usage))
                 .sum::<usize>()
     }
 
@@ -277,14 +280,16 @@ fn data_attached(message: &MessageWords) -> bool {
 /// `erts_msg_attached_data_size` of a message whose data is attached and not the node's
 /// combined fragment (the messages erl_gc.c young_gen_usage counts).
 // Port of erts/emulator/beam/erl_message.h (erts_msg_attached_data_size), OTP-29.1.1.
-fn gc_attached_words(message: &mut MessageWords) -> usize {
+fn gc_attached_words(message: &mut MessageWords, ext_msg_usage: &mut usize) -> usize {
     if message.combined() || message.data.is_none() {
         return 0;
     }
     if !message.is_external() {
         return message.heap_frag_size();
     }
-    erts_msg_attached_data_size_aux(message)
+    let words = erts_msg_attached_data_size_aux(message);
+    *ext_msg_usage += words;
+    words
 }
 
 /// The attached size of an undecoded distribution message: the heap its payload decodes to

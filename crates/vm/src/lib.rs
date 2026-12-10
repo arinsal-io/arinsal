@@ -34,8 +34,6 @@ mod code_ix;
 // erl_db_util.c and erl_flxctr.c, OTP-29.1.1.
 pub mod db;
 mod ddll;
-mod debug_env;
-mod dirty;
 mod dist;
 #[doc(hidden)]
 pub mod drv;
@@ -45,6 +43,8 @@ mod erl_crash_dump;
 mod erl_fun;
 mod erl_gc;
 mod erl_init;
+#[cfg(debug_assertions)]
+mod erl_lock_check;
 mod erl_map;
 mod erl_nfunc_sched;
 mod erl_osenv;
@@ -127,11 +127,9 @@ use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{ProcessHeap, Term};
 
-pub(crate) use erl_gc::gc_stress_enabled;
 pub use erl_process::EmptyProcess;
 pub use native_bridge::arinsal_native_raise;
 pub use proc_create::Process;
-pub(crate) use process::{XREG_POISON, xreg_poison_enabled};
 
 #[cfg(test)]
 mod boot_loop1_shared_tests {
@@ -247,11 +245,8 @@ fn cli_help_non_pollable_registration_fires_once() {
     assert!(rx.try_recv().is_err());
 }
 
-/// Port of erts/emulator/beam/erl_init.c (erts_exit): the one place a node's OS process ends,
-/// where the BeamAsm statistics are printed before `exit`.
+/// Port of erts/emulator/beam/erl_init.c (erts_exit): terminate the node's OS process.
 pub fn erts_exit(status: i32) -> ! {
-    #[cfg(target_arch = "aarch64")]
-    beamasm_integration::print_stats();
     std::process::exit(status)
 }
 

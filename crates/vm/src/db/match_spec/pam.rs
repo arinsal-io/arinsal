@@ -3,7 +3,7 @@
 //! Port of erts/emulator/beam/erl_db_util.c:2172 (db_prog_match), OTP-29.1.1.
 
 use super::dmc;
-use super::raw::{ErtsMatchPseudoProcess, Esdp};
+use super::raw::ErtsMatchPseudoProcess;
 use super::{bool_term, float_bits, is_float_term};
 use super::{cons, tuple_view};
 use crate::db::{EtsError, StoredTerm};
@@ -66,7 +66,6 @@ pub(crate) const ERTS_PAM_IGNORE_TRACE_SILENT: u32 = 4;
 pub(super) fn db_prog_match(
     c_p: Option<&mut crate::CP<'_>>,
     self_: Term,
-    esdp: Esdp,
     program: *const u64,
     mpsp: &mut ErtsMatchPseudoProcess,
     (num_bindings, trace_session): (usize, u64),
@@ -75,7 +74,8 @@ pub(super) fn db_prog_match(
     in_flags: u32,
 ) -> Result<Option<Outcome>, EtsError> {
     debug_assert!(c_p.is_some() || in_flags & ERTS_PAM_COPY_RESULT == 0);
-    let current_scheduled = esdp.current_process();
+    let esdp = crate::sched_data_key::erts_get_scheduler_data_ref();
+    let current_scheduled = esdp.and_then(crate::ErtsSchedulerData::current_process);
     let psp = mpsp.proc_ptr();
     let outcome = run_program(
         (c_p, self_),
@@ -88,7 +88,9 @@ pub(super) fn db_prog_match(
         in_flags,
     );
     // `if (esdp) esdp->current_process = current_scheduled;`
-    esdp.set_current_process(current_scheduled);
+    if let Some(esdp) = esdp {
+        esdp.set_current_process(current_scheduled);
+    }
     outcome
 }
 
@@ -98,7 +100,10 @@ pub(super) fn db_prog_match(
 #[inline(always)]
 fn run_program(
     (mut c_p, self_): (Option<&mut crate::CP<'_>>, Term),
-    (esdp, psp): (Esdp, crate::erl_process::ProcPtr),
+    (esdp, psp): (
+        Option<&crate::ErtsSchedulerData>,
+        crate::erl_process::ProcPtr,
+    ),
     program: *const u64,
     mpsp: &mut ErtsMatchPseudoProcess,
     (num_bindings, trace_session): (usize, u64),
@@ -108,7 +113,7 @@ fn run_program(
 ) -> Result<Option<Outcome>, EtsError> {
     let arity = array.len();
     let copy_result = in_flags & ERTS_PAM_COPY_RESULT != 0;
-    let (heap, variables, stack_base) = mpsp.parts(num_bindings);
+    let (heap, mut variables, stack_base) = mpsp.parts(num_bindings);
     // Port of erts/emulator/beam/erl_db_util.c (db_prog_match): the pseudo-process retains
     // its variable and stack arrays across objects, and matchBind initializes each binding.
     let true_term = bool_term(true);
@@ -127,7 +132,9 @@ fn run_program(
         let mut fail_label = -1_isize;
         let mut build_on_c_p = false;
         // `esdp->current_process = psp;`
-        esdp.set_current_process(Some(psp));
+        if let Some(esdp) = esdp {
+            esdp.set_current_process(Some(psp));
+        }
         // `FAIL()`: leave the instruction loop with `false`.
         let success = 'exec: loop {
             let op = super::raw::word_at(pc);
@@ -209,7 +216,7 @@ fn run_program(
                 }
                 dmc::MATCH_ARRAY_BIND => {
                     let n = operand!() as usize;
-                    variables[n] = array_to_list(array, build_proc!())?
+                    variables.write(n, array_to_list(array, build_proc!())?)
                 }
                 dmc::MATCH_TUPLE => {
                     let n = operand!() as usize;
@@ -293,12 +300,12 @@ fn run_program(
                 }
                 dmc::MATCH_BIND => {
                     let n = operand!() as usize;
-                    variables[n] = deref!();
+                    variables.write(n, deref!());
                     ep = ep.wrapping_add(1);
                 }
                 dmc::MATCH_CMP => {
                     let n = operand!() as usize;
-                    if !exact_eq(variables[n], deref!()) {
+                    if !exact_eq(variables.read(n), deref!()) {
                         fail!();
                     }
                     ep = ep.wrapping_add(1);
@@ -458,13 +465,13 @@ fn run_program(
                     let n = operand!() as usize;
                     if copy_result {
                         // Build copy on callers heap.
-                        variables[n] = copy_term(variables[n], build_proc!());
+                        variables.write(n, copy_term(variables.read(n), build_proc!()));
                     }
-                    push_esp!(variables[n]);
+                    push_esp!(variables.read(n));
                 }
                 dmc::MATCH_PUSH_V => {
                     let n = operand!() as usize;
-                    push_esp!(variables[n]);
+                    push_esp!(variables.read(n));
                 }
                 dmc::MATCH_PUSH_EXPR => {
                     if copy_result {
@@ -721,7 +728,9 @@ fn run_program(
                     do_catch = true;
                     if copy_result && let Some(c_p) = c_p.as_deref() {
                         build_on_c_p = true;
-                        esdp.set_current_process(Some(c_p.proc_ptr()));
+                        if let Some(esdp) = esdp {
+                            esdp.set_current_process(Some(c_p.proc_ptr()));
+                        }
                     }
                 }
                 dmc::MATCH_HALT => break 'exec true,

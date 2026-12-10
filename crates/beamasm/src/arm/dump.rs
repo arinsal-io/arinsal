@@ -1,17 +1,11 @@
-//! Optional machine-code dump support for assembled BeamAsm modules.
+//! Disassembly of assembled BeamAsm code for encoder tests.
 
-#[cfg(test)]
 use std::{
     collections::BTreeMap,
+    fs, io,
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
-};
-use std::{
-    fs::{self, OpenOptions},
-    io,
-    io::Write,
-    path::Path,
 };
 
 #[cfg(test)]
@@ -33,19 +27,6 @@ impl From<io::Error> for DumpError {
     fn from(error: io::Error) -> Self {
         Self(error.to_string())
     }
-}
-
-/// Creates the required shared-fragment note once when no read-only code image is exposed.
-pub fn write_global_note(directory: &Path) -> Result<(), DumpError> {
-    fs::create_dir_all(directory)?;
-    let path = directory.join("global.asm");
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    file.write_all(b"# Shared runtime fragments are not exposed as a read-only code image; only their executable entry addresses are available.\n")?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -185,14 +166,6 @@ impl Drop for TempDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-/// `ARINSAL_BEAMASM_DUMP`, read once. Module emission consults it per load.
-pub(crate) fn dump_directory() -> Option<&'static std::ffi::OsStr> {
-    static DIRECTORY: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
-    DIRECTORY
-        .get_or_init(|| std::env::var_os("ARINSAL_BEAMASM_DUMP"))
-        .as_deref()
 }
 
 #[cfg(test)]

@@ -1,13 +1,17 @@
 //! `open_port` settings parsing and the busy message queue limits against OTP 29.1.1:
 //! the errors of `open_port/2` (`badopt` for bad settings, `badarg` for the rest of
 //! `erts_open_driver`) and the effect of `{busy_limits_msgq, ...}` on the queue of a port.
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::{CallResult, RefErl, ScratchDir};
 use arinsal_etf::OwnedTerm;
+use rustix::fd::OwnedFd;
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
 
 const MODULE: &str = "open_port_options_test";
 const SOURCE: &str = r#"
 -module(open_port_options_test).
--export([settings/0, names/0, drivers/0, msgq_limits/0]).
+-export([settings/1, names/0, drivers/0, msgq_limits/0]).
 
 try_open(Spec, Opts) ->
     try open_port(Spec, Opts) of
@@ -15,13 +19,14 @@ try_open(Spec, Opts) ->
     catch error:Reason -> Reason
     end.
 
-cat() -> {spawn_executable, "/bin/cat"}.
-
 %% One line per case, so a mismatch names the case.
 fmt(Cases) -> iolist_to_binary([io_lib:format("~0p~n", [Case]) || Case <- Cases]).
 
-settings() -> fmt(settings_()).
-settings_() ->
+settings(Executable) ->
+    Path = binary_to_list(Executable),
+    Directory = list_to_atom(filename:dirname(Path)),
+    fmt(settings_({spawn_executable, Path}, Directory)).
+settings_(Child, Directory) ->
     Limits = [disabled, {1, 2}, {0, 1}, {1, 0}, {5, 3}, {a, b}, {1, 2, 3}, {-1, 5}, 5, {1.0, 2},
               {1, 16#ffffffffffffffff}, {1, 16#fffffffffffffffe}, {16#ffffffffffffffff, 1},
               {1, 1 bsl 64}, {16#fffffffffffffffe, 16#fffffffffffffffe}],
@@ -38,15 +43,15 @@ settings_() ->
            [{args, x}], [{args, [a]}], [{args, [1]}], [{args, [<<"x">>]}], [{args, ["x" | y]}],
            [{args, []}], [{arg0, 1}], [{arg0, "n"}], [{arg0, a}], [{args, ["x"]}, {arg0, "n"}],
            [{arg0, "n"}, {args, ["x"]}], [{args, ["x"]}, {args, ["y"]}], [{arg0, bad__}, {arg0, 1}],
-           [{cd, []}], [{cd, 1}], [{cd, "/"}], [{cd, a}], [{cd, <<"/">>}], [{cd, "/"}, {cd, 1}],
+           [{cd, []}], [{cd, 1}], [{cd, "/"}], [{cd, Directory}], [{cd, <<"/">>}], [{cd, "/"}, {cd, 1}],
            [{cd, 1}, {cd, []}], [{cd, foo}, {env, foo}],
            [{parallelism, x}], [{parallelism, true}], [{parallelism, false}],
            [binary, eof, hide, overlapped_io, in, out, stream, use_stdio, stderr_to_stdout],
            [nouse_stdio, stderr_to_stdout], [stderr_to_stdout, nouse_stdio], [nouse_stdio],
            [foo], [{foo, 1}], [{packet, 1, 2}], [in], [out], [exit_status], [binary | foo],
            [{busy_limits_port, {1, 2}}, {busy_limits_port, disabled}]],
-    [{Opts, try_open(cat(), Opts)} || Opts <- All ++ Busy] ++
-    [{not_a_list, try_open(cat(), binary)}, {not_a_list, try_open(cat(), {packet, 1})}].
+    [{Opts, try_open(Child, Opts)} || Opts <- All ++ Busy] ++
+    [{not_a_list, try_open(Child, binary)}, {not_a_list, try_open(Child, {packet, 1})}].
 
 names() -> fmt(names_()).
 names_() ->
@@ -119,33 +124,77 @@ fn text(result: CallResult) -> String {
     }
 }
 
-fn check(function: &str) {
+fn check(function: &str, args: &[OwnedTerm]) {
     let reference = RefErl::start().expect("OTP 29.1.1 is required for this test");
     let beam = reference.compile_named(MODULE, SOURCE, &[]).unwrap();
     reference.load(MODULE, &beam).unwrap();
-    let expected = text(reference.call(MODULE, function, &[]));
+    let expected = text(reference.call(MODULE, function, args));
     let mut vm = crate::common::node();
     crate::common::load_fresh(&mut vm, &beam);
-    let actual = vm.eval_scheduled(MODULE, function, &[], 1).unwrap();
+    let mut heap = arinsal_term::VecHeap::new();
+    let args: Vec<_> = args
+        .iter()
+        .map(|arg| arinsal_term::from_owned(arg, &mut heap).unwrap())
+        .collect();
+    let actual = vm.eval_scheduled(MODULE, function, &args, 1).unwrap();
     similar_asserts::assert_eq!(expected, text(CallResult::Ok(actual.term)), "{function}");
+}
+
+struct HeldChild {
+    // Unlink the FIFO before dropping the writer, including on panic.
+    dir: ScratchDir,
+    _hold: OwnedFd,
+}
+
+impl HeldChild {
+    fn new() -> Self {
+        let dir = ScratchDir::new("arinsal-port-options");
+        let fifo = dir.join("hold");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "create the port settings fixture FIFO");
+        let flags = OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let reader = openat(CWD, &fifo, flags | OFlags::RDONLY, Mode::empty()).unwrap();
+        let hold = openat(CWD, &fifo, flags | OFlags::WRONLY, Mode::empty()).unwrap();
+        drop(reader);
+        // The child's own FIFO keeps it alive across options that change its stdio or argv.
+        let executable = dir.join("child");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nIFS= read -r line < \"${0%/*}/hold\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self { dir, _hold: hold }
+    }
+
+    fn executable(&self) -> OwnedTerm {
+        OwnedTerm::Binary(
+            self.dir
+                .join("child")
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+        )
+    }
 }
 
 #[test]
 fn open_port_settings_match_otp() {
-    check("settings");
+    let child = HeldChild::new();
+    check("settings", &[child.executable()]);
 }
 
 #[test]
 fn open_port_names_match_otp() {
-    check("names");
+    check("names", &[]);
 }
 
 #[test]
 fn open_port_driver_watermarks_match_otp() {
-    check("drivers");
+    check("drivers", &[]);
 }
 
 #[test]
 fn busy_limits_msgq_effect_matches_otp() {
-    check("msgq_limits");
+    check("msgq_limits", &[]);
 }

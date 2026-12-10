@@ -7,6 +7,8 @@
 use arinsal_vm as _;
 
 pub mod aux_work_tmo;
+#[path = "erl_alloc/raw.rs"]
+pub mod erl_alloc;
 pub mod erl_poll;
 pub mod msacc;
 pub mod proc_list;

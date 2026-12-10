@@ -1,4 +1,4 @@
-//! Port of erts/emulator/beam/erl_alloc_util.c (allocator instances and delayed frees).
+//! Port of erts/emulator/beam/erl_alloc.c and erl_alloc_util.c (allocator instances and delayed frees).
 
 use crate::alloc_util::StatWord;
 use crate::alloc_util::{
@@ -10,16 +10,9 @@ use crate::ddq::{DdStatus, node_info, set_node_info};
 use crate::raw::WordView;
 use crate::typed::ErtsAlcType;
 use arinsal_erts_process::aux_work_tmo::erts_set_aux_work_timeout;
+pub use arinsal_erts_process::erl_alloc::ErtsThrAllocData;
 use arinsal_erts_process::erts_alloc_notify_delayed_dealloc;
 use std::cell::Cell;
-
-thread_local! {
-    /// The allocator instance of this thread, shared by every allocator family.
-    ///
-    /// Port of the per-thread `alc_ix` word of erts (`erts_get_thr_alloc_ix` in
-    /// erl_alloc.c), OTP-29.1.1: zero until the thread registers.
-    static ALC_IX: Cell<usize> = const { Cell::new(0) };
-}
 
 /// `ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC`: the fix lists still hold blocks to give back.
 // Port of erts/emulator/beam/erl_process.h (ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC_IX), OTP-29.1.1.
@@ -28,66 +21,6 @@ pub const ERTS_SSI_AUX_WORK_FIX_ALLOC_DEALLOC: u32 = 1 << 3;
 // Port of erts/emulator/beam/erl_process.h (ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM_IX),
 // OTP-29.1.1.
 pub const ERTS_SSI_AUX_WORK_FIX_ALLOC_LOWER_LIM: u32 = 1 << 4;
-
-/// Per-thread allocator data (`ErtsThrAllocData`), embedded in scheduler and auxiliary-thread
-/// auxiliary work data (`esdp->aux_work_data.alloc_data` / `awdp->alloc_data`) and passed
-/// directly into [`erts_alloc_handle_delayed_dealloc`].
-// Port of erts/emulator/beam/erl_alloc.h:110-114 (`ErtsThrAllocData`), OTP-29.1.1.
-pub struct ErtsThrAllocData {
-    /// `Allctr_t *deallctr[]`: the instance this thread drains per allocator, 0 for none.
-    deallctr: [Cell<usize>; crate::typed::ALLOCATOR_NAMES.len()],
-    delayed_dealloc_handler: Cell<bool>,
-    alc_ix: Cell<usize>,
-}
-
-impl ErtsThrAllocData {
-    /// Unregistered allocator data (`deallctr[] = NULL`, `delayed_dealloc_handler = false`,
-    /// `alc_ix = 0`).
-    pub const fn new() -> Self {
-        Self {
-            deallctr: [const { Cell::new(0) }; crate::typed::ALLOCATOR_NAMES.len()],
-            delayed_dealloc_handler: Cell::new(false),
-            alc_ix: Cell::new(0),
-        }
-    }
-
-    /// Allocator instance index populated when the thread registered (`alc_ix`).
-    #[inline]
-    pub fn alc_ix(&self) -> usize {
-        self.alc_ix.get()
-    }
-
-    /// Whether this thread handles delayed deallocations (`delayed_dealloc_handler`).
-    #[inline]
-    pub fn is_delayed_dealloc_handler(&self) -> bool {
-        self.delayed_dealloc_handler.get()
-    }
-
-    // Port of erts/emulator/beam/erl_alloc.c:1925-1941,1961-1971
-    // (erts_alloc_register_scheduler, erts_alloc_register_delayed_dealloc_handler_thread),
-    // OTP-29.1.1.
-    fn populate(&self, ix: usize, delayed_dealloc_handler: bool) {
-        self.delayed_dealloc_handler.set(delayed_dealloc_handler);
-        self.alc_ix.set(ix);
-        for (aix, deallctr) in self.deallctr.iter().enumerate() {
-            let allctr = if delayed_dealloc_handler {
-                crate::raw::allocator_entry(crate::allocator::ERTS_ALC_A_TEMPORARY + aix)
-                    .ok()
-                    .filter(|allocators| allocators.has_delayed_dealloc())
-                    .and_then(|allocators| allocators.allctrs().get(ix).copied())
-            } else {
-                None
-            };
-            deallctr.set(allctr.unwrap_or(0));
-        }
-    }
-}
-
-impl Default for ErtsThrAllocData {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// The kind of thread that registers with the allocator, numbered as erts numbers its schedulers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,15 +42,13 @@ pub enum RegisterError {
     InvalidNumber,
 }
 
-/// Binds the calling thread to its allocator instance and returns the instance index.
-///
-/// Port of `erts_alloc_register_scheduler` in erl_alloc.c, OTP-29.1.1: normal scheduler `no` gets
-/// instance `no`. A dirty scheduler gets instance 0 unless dirty allocator instances (`+Mdai`) are
-/// configured; then dirty scheduler `no` of its type gets `schedulers + (no - 1) % dirty + 1`. Every
-/// thread that never registers (aux, async, poll, main, NIF and driver threads) uses instance 0.
-/// Scheduler `no` is its instance's one owner, as in erts.
-pub fn register_thread(kind: ThreadKind) -> Result<usize, RegisterError> {
-    if ALC_IX.with(Cell::get) != 0 {
+/// Register a scheduler thread and publish its populated scheduler-owned allocator data.
+// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_scheduler), OTP-29.1.1.
+pub fn erts_alloc_register_scheduler(
+    kind: ThreadKind,
+    alloc_data: &'static ErtsThrAllocData,
+) -> Result<usize, RegisterError> {
+    if crate::raw::erts_get_thr_alloc_data().is_some() {
         return Err(RegisterError::AlreadyRegistered);
     }
     let (schedulers, dirty) = crate::typed::configured();
@@ -130,57 +61,24 @@ pub fn register_thread(kind: ThreadKind) -> Result<usize, RegisterError> {
         ThreadKind::DirtyCpu(_) | ThreadKind::DirtyIo(_) if dirty == 0 => 0,
         ThreadKind::DirtyCpu(no) | ThreadKind::DirtyIo(no) => schedulers + (no - 1) % dirty + 1,
     };
-    let scheduler = if matches!(kind, ThreadKind::Scheduler(_)) {
-        NORMAL_SCHEDULER_BIT
-    } else {
-        0
-    };
-    let delayed_dealloc_handler = if scheduler != 0 {
-        DELAYED_DEALLOC_HANDLER_BIT
-    } else {
-        0
-    };
-    ALC_IX.with(|current| current.set(ix | scheduler | delayed_dealloc_handler));
+    crate::raw::set_thr_alloc_data(alloc_data, ix, matches!(kind, ThreadKind::Scheduler(_)));
     Ok(ix)
 }
 
-/// Register a scheduler thread and populate its `ErtsThrAllocData` (`esdp->aux_work_data.alloc_data`).
-///
-/// Normal schedulers populate `deallctr[]` with all `tspec->enabled && tspec->dd` allocators;
-/// dirty schedulers leave `deallctr[]` empty and `delayed_dealloc_handler` false.
-// Port of erts/emulator/beam/erl_alloc.c:1896 (`erts_alloc_register_scheduler`), OTP-29.1.1.
-pub fn erts_alloc_register_scheduler(
-    kind: ThreadKind,
-    alloc_data: &ErtsThrAllocData,
-) -> Result<usize, RegisterError> {
-    let ix = register_thread(kind)?;
-    alloc_data.populate(ix, matches!(kind, ThreadKind::Scheduler(_)));
-    Ok(ix)
-}
-
-/// Register the aux thread that drains the shared allocator instance at `ix`.
+/// Populate and publish the auxiliary thread's allocator data (`awdp->alloc_data`).
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_delayed_dealloc_handler_thread),
 // OTP-29.1.1.
-pub fn register_delayed_dealloc_handler_thread(ix: usize) {
+pub fn erts_alloc_register_delayed_dealloc_handler_thread(
+    alloc_data: &'static ErtsThrAllocData,
+    ix: usize,
+) {
     debug_assert!(
         ix == 0 || {
             let (normal, dirty) = crate::typed::configured();
             normal < ix && ix <= normal + dirty
         }
     );
-    ALC_IX.with(|current| current.set(ix | DELAYED_DEALLOC_HANDLER_BIT));
-}
-
-/// Register an auxiliary delayed-deallocation handler thread for allocator instance `ix` and
-/// populate its `ErtsThrAllocData` (`awdp->alloc_data`).
-// Port of erts/emulator/beam/erl_alloc.c:1946 (`erts_alloc_register_delayed_dealloc_handler_thread`),
-// OTP-29.1.1.
-pub fn erts_alloc_register_delayed_dealloc_handler_thread(
-    alloc_data: &ErtsThrAllocData,
-    ix: usize,
-) {
-    register_delayed_dealloc_handler_thread(ix);
-    alloc_data.populate(ix, true);
+    crate::raw::set_thr_alloc_data(alloc_data, ix, true);
 }
 
 /// Runs a bounded delayed-deallocation pass across every delayed-dealloc allocator registered in
@@ -191,8 +89,7 @@ pub fn erts_alloc_register_delayed_dealloc_handler_thread(
 /// calls `erts_alcu_check_delayed_dealloc` on each instance directly.
 pub fn erts_alloc_handle_delayed_dealloc(thr_alloc_data: &ErtsThrAllocData) -> DdStatus {
     let mut status = DdStatus::default();
-    for deallctr in &thr_alloc_data.deallctr {
-        let allctr = deallctr.get();
+    for allctr in thr_alloc_data.deallctr() {
         if allctr != 0 {
             let _ = erts_alcu_check_delayed_dealloc(allctr, &mut status);
         }
@@ -204,8 +101,8 @@ pub fn erts_alloc_handle_delayed_dealloc(thr_alloc_data: &ErtsThrAllocData) -> D
 // Port of erts/emulator/beam/erl_process.c (get_aux_work_tid), OTP-29.1.1.
 #[inline]
 pub fn get_aux_work_tid() -> Option<usize> {
-    let word = ALC_IX.with(Cell::get);
-    (word & DELAYED_DEALLOC_HANDLER_BIT != 0).then_some(word & ALC_IX_MASK)
+    let data = crate::raw::erts_get_thr_alloc_data()?;
+    data.is_delayed_dealloc_handler().then(|| data.alc_ix())
 }
 
 /// The allocator instance index the calling thread registered, 0 for a thread that did not.
@@ -215,26 +112,8 @@ pub fn get_aux_work_tid() -> Option<usize> {
 /// looking the scheduler up on every allocation.
 #[inline]
 pub fn thread_alloc_ix() -> usize {
-    ALC_IX.with(Cell::get) & ALC_IX_MASK
+    crate::raw::erts_get_thr_alloc_data().map_or(0, ErtsThrAllocData::alc_ix)
 }
-
-/// Whether the calling thread is a normal scheduler eligible for scheduler-preferred pools.
-pub fn thread_is_scheduler() -> bool {
-    ALC_IX.with(Cell::get) & NORMAL_SCHEDULER_BIT != 0
-}
-
-/// [`thread_alloc_ix`] and [`thread_is_scheduler`] from one read of the thread's word, for the
-/// message-reference paths that need both on every call.
-#[inline]
-pub fn thread_alloc_ix_and_scheduler() -> (usize, bool) {
-    let word = ALC_IX.with(Cell::get);
-    (word & ALC_IX_MASK, word & NORMAL_SCHEDULER_BIT != 0)
-}
-
-/// Set in a normal scheduler's thread word, above any allocator index.
-const NORMAL_SCHEDULER_BIT: usize = 1 << 32;
-const DELAYED_DEALLOC_HANDLER_BIT: usize = 1 << 33;
-const ALC_IX_MASK: usize = !(NORMAL_SCHEDULER_BIT | DELAYED_DEALLOC_HANDLER_BIT);
 
 /// Number of fixed-size allocation types (`ERTS_ALC_NO_FIXED_SIZES`) the port knows.
 pub const FIX_TYPES: usize = crate::typed::ALC_NO_FIXED_SIZES;
@@ -378,11 +257,7 @@ fn copy_payload(from: Allocation, to: Allocation, size: usize) {
 /// True when the calling thread registered as normal scheduler `instance`, the owner of that
 /// scheduler instance.
 fn owns_instance(instance: usize) -> bool {
-    ALC_IX
-        .try_with(|word| {
-            word.get() == instance | NORMAL_SCHEDULER_BIT | DELAYED_DEALLOC_HANDLER_BIT
-        })
-        .unwrap_or(false)
+    get_aux_work_tid() == Some(instance)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

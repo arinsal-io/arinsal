@@ -3,11 +3,8 @@
 //! backend needs the kernel application (inet_db, socket registry).
 
 use arinsal_difftest::RefErl;
-use arinsal_difftest::child::ChildExt as _;
-use arinsal_difftest::child::CommandExt as _;
+use arinsal_difftest::child::{CommandExt as _, timeout};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 const SOURCE: &str = r#"
 -module(gen_tcp_socket_compat).
@@ -591,54 +588,36 @@ dirty_wait(Pid) ->
 fn run(program: &Path, dir: &Path, module: &str, function: &str) -> (bool, String) {
     let eval = format!("io:format(\"~p~n\", [{module}:{function}()]), halt().");
     let root = arinsal_difftest::reference::otp_root();
-    let mut command = if program == Path::new("erl") {
-        match &root {
-            Some(root) => Command::new(root.join("bin/erl")),
-            None => Command::new("erl"),
-        }
-    } else {
-        let mut command = Command::new(program);
-        if let Some(root) = &root {
-            command.env("ERL_ROOTDIR", root);
-        }
-        command
+    let executable = match &root {
+        Some(root) if program == Path::new("erl") => root.join("bin/erl"),
+        _ => program.to_path_buf(),
     };
-    command
+    let mut command = timeout();
+    if program != Path::new("erl")
+        && let Some(root) = root
+    {
+        command.env("ERL_ROOTDIR", root);
+    }
+    // The packet cases can print more bytes than fit in a pipe before exiting.
+    let output = command
+        .args(["-s", "KILL", "60"])
+        .arg(executable)
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", &eval])
         .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn_reaped()
-        .unwrap_or_else(|error| panic!("spawn {}: {error}", program.display()));
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child.wait_with_output_polled().expect("output");
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return (
-                    output.status.success(),
-                    if output.status.success() || stderr.is_empty() {
-                        stdout
-                    } else {
-                        format!("{stdout}\n{stderr}").trim().to_string()
-                    },
-                );
-            }
-            Ok(None) if started.elapsed() > Duration::from_secs(60) => {
-                let _ = child.kill();
-                let _ = child.wait_polled();
-                panic!("{} timed out in {function}", program.display());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(error) => panic!("wait {}: {error}", program.display()),
-        }
-    }
+        .output_polled()
+        .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    (
+        output.status.success(),
+        if output.status.success() || stderr.is_empty() {
+            stdout
+        } else {
+            format!("{stdout}\n{stderr}").trim().to_string()
+        },
+    )
 }
 
 fn compare(function: &str) {

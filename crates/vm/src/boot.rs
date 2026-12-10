@@ -97,9 +97,6 @@ pub(crate) fn load_preloaded(erts_ebin: &Path) -> Result<(), VmError> {
     let staging = crate::code_ix::erts_start_staging_code_ix(PRELOADED.len());
     for module in PRELOADED {
         let path = erts_ebin.join(format!("{module}.beam"));
-        if crate::calls::trace_boot_enabled() {
-            eprintln!("arinsal boot: load {}", path.display());
-        }
         let name = global_atoms()
             .intern(module)
             .map_err(|error| VmError::Load(format!("cannot intern {module}: {error:?}")))?;

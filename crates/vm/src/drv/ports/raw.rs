@@ -188,20 +188,8 @@ unsafe impl Sync for XPorts {}
 // erts_lc_is_port_locked) and erl_lock_check.c, OTP-29.1.1.
 pub(crate) struct PortMtx {
     mtx: ErtsMtx,
-    /// The lock checker's owner: the locking thread's checker id, zero when unlocked.
     #[cfg(debug_assertions)]
-    owner: std::sync::atomic::AtomicUsize,
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    /// erl_lock_check.c `locks_key`: this thread's identity in the lock checker.
-    static LC_THREAD: u8 = const { 0 };
-}
-
-#[cfg(debug_assertions)]
-fn lc_thread() -> usize {
-    LC_THREAD.with(|id| std::ptr::from_ref(id) as usize)
+    lc: crate::erl_lock_check::ErtsLcMtx,
 }
 
 /// An acquisition of `prt->lock`; dropping it is `erts_port_unlock`.
@@ -225,7 +213,17 @@ impl PortMtx {
         Self {
             mtx: ErtsMtx::new(),
             #[cfg(debug_assertions)]
-            owner: std::sync::atomic::AtomicUsize::new(0),
+            lc: crate::erl_lock_check::ErtsLcMtx::port(),
+        }
+    }
+
+    /// `init_driver` initializes the shared mutex with the driver's name.
+    // Port of erts/emulator/beam/io.c (init_driver), OTP-29.1.1.
+    pub(crate) fn new_driver(_name: arinsal_term::Atom) -> Self {
+        Self {
+            mtx: ErtsMtx::new(),
+            #[cfg(debug_assertions)]
+            lc: crate::erl_lock_check::ErtsLcMtx::driver(_name),
         }
     }
 
@@ -248,12 +246,7 @@ impl PortMtx {
 
     fn locked<'a>(self: Pin<&'a Self>, guard: EthrMutexGuard<'a>) -> PortLockGuard<'a> {
         #[cfg(debug_assertions)]
-        {
-            let previous = self
-                .owner
-                .swap(lc_thread(), std::sync::atomic::Ordering::Relaxed);
-            debug_assert_eq!(previous, 0, "port lock acquired twice");
-        }
+        crate::erl_lock_check::erts_lc_lock(self.lc.get());
         PortLockGuard {
             #[cfg(debug_assertions)]
             lock: self.get_ref(),
@@ -263,11 +256,9 @@ impl PortMtx {
 
     #[cfg(debug_assertions)]
     fn lc_unlock(&self) {
-        let previous = self.owner.swap(0, std::sync::atomic::Ordering::Relaxed);
-        debug_assert_eq!(
-            previous,
-            lc_thread(),
-            "port lock released by another thread"
+        crate::erl_lock_check::erts_lc_unlock(
+            self.lc.get(),
+            "port lock released by another thread",
         );
     }
 
@@ -286,7 +277,7 @@ impl PortMtx {
     pub(crate) fn is_locked(&self) -> bool {
         #[cfg(debug_assertions)]
         {
-            self.owner.load(std::sync::atomic::Ordering::Relaxed) == lc_thread()
+            crate::erl_lock_check::erts_lc_have_locks([self.lc.get()])[0]
         }
         #[cfg(not(debug_assertions))]
         {
@@ -303,11 +294,11 @@ impl PortMtx {
 pub(crate) struct LockedPort(Port);
 
 impl LockedPort {
-    /// `erts_port_lock` on a port that is not yet published, as `create_port` does. Like `Port *`
-    /// in erts, it holds no reference: the table's reference keeps the port until a later op
+    /// Keep the lock acquired by `create_port` until `erts_port_release`. Like `Port *` in
+    /// erts, it holds no reference: the table's reference keeps the port until a later op
     /// after thread progress, which the opener's thread does not pass meanwhile.
-    pub(crate) fn new(port: &NewPort) -> Self {
-        std::mem::forget(port.lock().lock());
+    pub(crate) fn new(port: &NewPort, guard: PortLockGuard<'_>) -> Self {
+        std::mem::forget(guard);
         Self(port.0)
     }
 }
@@ -697,6 +688,23 @@ impl NewPort {
             Port(NonNull::new_unchecked(port))
         };
         Some(Self(port))
+    }
+
+    /// Hold a shared driver lock before assigning the port its table identifier.
+    // Port of erts/emulator/beam/io.c:342 (create_port), OTP-29.1.1.
+    pub(crate) fn lock_driver(&self) -> Option<PortLockGuard<'_>> {
+        (!self.has_port_specific_lock()).then(|| self.lock().lock())
+    }
+
+    /// Initialize and acquire an individual port lock once its table ID is known.
+    // Port of erts/emulator/beam/io.c:241 (port_init_instr), OTP-29.1.1.
+    pub(crate) fn port_init_instr(&self, _id: arinsal_term::Term) -> Option<PortLockGuard<'_>> {
+        self.has_port_specific_lock().then(|| {
+            let lock = self.lock();
+            #[cfg(debug_assertions)]
+            lock.lc.init_port(_id);
+            lock.lock()
+        })
     }
 
     /// `&prt->common`, the element address `erts_ptab_new_element` stores in the table slot:

@@ -7,7 +7,7 @@ use crate::res_monitor::ResourceMonitors;
 use crate::resources::{MONITORS_SIZE, Resource};
 use crate::{
     ERTS_MOD_NIF_FLG_LOADING, ERTS_MOD_NIF_FLG_ON_HALT, EnvOptions, ErlNifEnv, ErtsModuleNif,
-    ErtsNifOnHaltData, NifError, NifMessageEnv, StandaloneRefs,
+    ErtsNifOnHaltData, Library, NifError, NifFunction, NifImage, NifLibrary, NifMessageEnv,
 };
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
@@ -18,6 +18,7 @@ use arinsal_term::{
 };
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// `struct enif_tmp_obj_t`: the header of a temporary object, which follows it.
@@ -277,32 +278,6 @@ pub(crate) fn call_dyncall(
 ) {
     // SAFETY: the callback and its resource are live under the call table lock.
     unsafe { dyncall(env, obj, call_data) }
-}
-
-/// The counts `type->owner` stands for, in the type: `lib->refc` and `lib->dynlib_refc`. erts
-/// assigns `type->owner` as a plain field under the load's code modification permission; the
-/// swap is the same store, and a count is released by exactly the one swap that takes it out.
-#[derive(Default)]
-pub(crate) struct OwnerRefs(std::sync::atomic::AtomicPtr<crate::resources::TypeOwner>);
-
-impl OwnerRefs {
-    /// Store `owner` (or nothing) and return the counts it replaces.
-    pub(crate) fn replace(
-        &self,
-        owner: Option<crate::resources::TypeOwner>,
-    ) -> Option<crate::resources::TypeOwner> {
-        let new = owner.map_or(std::ptr::null_mut(), |o| Box::into_raw(Box::new(o)));
-        let old = self.0.swap(new, std::sync::atomic::Ordering::AcqRel);
-        // SAFETY: a non-null pointer was made by `Box::into_raw` above, and the swap hands
-        // it to this caller only.
-        (!old.is_null()).then(|| *unsafe { Box::from_raw(old) })
-    }
-}
-
-impl Drop for OwnerRefs {
-    fn drop(&mut self) {
-        drop(self.replace(None));
-    }
 }
 
 /// `resource_type_list` (erl_nif.c): every created type, newest first. erts reads and links it
@@ -582,14 +557,23 @@ pub(crate) fn pin_mut<'a, T>(p: *mut T) -> std::pin::Pin<&'a mut T> {
 }
 
 impl ErtsModuleNif {
-    /// Link the resource types the load callback opened; `refs` is this library's
-    /// `dynlib_refc`.
+    /// Link the resource types the load callback opened.
     ///
     /// # Safety
-    /// `refs` retains this library at its current address for the lifetime of those types.
+    /// This library is in its final NIF allocation and the caller holds code modification permission.
     // Port of erts/emulator/beam/erl_nif.c:2807 (prepare_opened_rt), OTP-29.1.1.
-    pub unsafe fn prepare_opened_rt(&self, refs: &Arc<dyn crate::LibraryRefs>) {
-        crate::resources::prepare_opened_rt(&self.opened_rt_list.lock().unwrap(), self, refs);
+    pub unsafe fn prepare_opened_rt(&self) {
+        crate::resources::prepare_opened_rt(&self.opened_rt_list.lock().unwrap(), self);
+    }
+
+    /// Acquire `lib->load_mtx` while using `lib->finish`.
+    ///
+    /// # Safety
+    /// The caller must borrow the library at its permanent address.
+    // Port of erts/emulator/beam/erl_nif.c:5288-5291 (release_beam_stubs), OTP-29.1.1.
+    pub unsafe fn lock_load(&self) -> arinsal_alloc::ethread::EthrMutexGuard<'_> {
+        // SAFETY: the library has reached its permanent address, which keeps the mutex pinned.
+        unsafe { std::pin::Pin::new_unchecked(&self.load_mtx) }.lock()
     }
 
     /// Switch taken-over types to the new callbacks. The caller holds the write lock of
@@ -618,6 +602,169 @@ impl ErtsModuleNif {
         } else {
             *flags &= !ERTS_MOD_NIF_FLG_LOADING;
         }
+    }
+}
+
+// These are direct references to code_ix.c/erl_process.c functions in the emulator.
+type AuxFn = arinsal_drv::misc_aux_work::ErtsMiscAuxWorkFunction;
+unsafe extern "Rust" {
+    safe fn erts_try_seize_code_mod_permission_aux(func: AuxFn, arg: usize) -> bool;
+    safe fn erts_release_code_mod_permission();
+    safe fn erts_no_schedulers() -> usize;
+}
+
+/// Signature of `erts_try_seize_code_mod_permission_aux`.
+pub type ErtsTrySeizeCodeModPermissionAuxFn = fn(AuxFn, usize) -> bool;
+/// Signature of `erts_release_code_mod_permission`.
+pub type ErtsReleaseCodeModPermissionFn = fn();
+/// Signature of `erts_no_schedulers`.
+pub type ErtsNoSchedulersFn = fn() -> usize;
+const _: ErtsTrySeizeCodeModPermissionAuxFn = erts_try_seize_code_mod_permission_aux;
+const _: ErtsReleaseCodeModPermissionFn = erts_release_code_mod_permission;
+const _: ErtsNoSchedulersFn = erts_no_schedulers;
+
+impl ErtsModuleNif {
+    /// Release one reference from the module instance, load finisher or native code.
+    ///
+    /// # Safety
+    /// The caller transfers one live `refc` reference and cannot borrow through it afterwards.
+    // Port of erts/emulator/beam/erl_nif.c:2528-2535 (deref_nifmod), OTP-29.1.1.
+    pub unsafe fn deref_nifmod(lib: *mut Self) {
+        // SAFETY: the caller holds one live reference which this operation consumes.
+        let last = unsafe { (*lib).refc.fetch_sub(1, Ordering::Relaxed) == 1 };
+        if last {
+            // SAFETY: no other reference can access the library after the last decrement.
+            unsafe {
+                debug_assert!((*lib).handle.load(Ordering::Relaxed).is_null());
+                debug_assert_eq!(
+                    (*lib).head.module_atom.load(Ordering::Relaxed),
+                    arinsal_erts_process::ERTS_NIF_MOD_UNLOADED
+                );
+                free_lib(lib);
+            }
+        }
+    }
+
+    /// Release one reference to native code and schedule its close when it is the last.
+    ///
+    /// # Safety
+    /// The caller transfers one live `dynlib_refc` reference.
+    // Port of erts/emulator/beam/erl_nif.c:2624-2628,3365-3366,5369-5370, OTP-29.1.1.
+    pub unsafe fn deref_dynlib(lib: *mut Self) {
+        // SAFETY: native code retains the structure until really_close_dynlib.
+        let last = unsafe { (*lib).dynlib_refc.fetch_sub(1, Ordering::Relaxed) == 1 };
+        if last {
+            close_dynlib(lib);
+        }
+    }
+
+    /// Free an unpublished library after load or upgrade failed.
+    ///
+    /// # Safety
+    /// The caller owns the allocation and has already removed any pending stubs and resources.
+    // Port of erts/emulator/beam/erl_nif.c:5019-5031 (erts_load_nif error), OTP-29.1.1.
+    pub unsafe fn abort_load(lib: *mut Self) {
+        // SAFETY: the unpublished allocation belongs to the failing load alone.
+        let handle = unsafe { (*lib).take_handle() };
+        // SAFETY: the allocation has no published references.
+        unsafe { free_lib(lib) };
+        drop(handle);
+    }
+
+    // Port of erts/emulator/beam/erl_nif.c:2611-2614 (really_close_dynlib), OTP-29.1.1.
+    fn take_handle(&self) -> Option<Library> {
+        let handle = self.handle.swap(ptr::null_mut(), Ordering::Relaxed);
+        // SAFETY: the unique non-null handle comes from Library::into_raw.
+        (!handle.is_null()).then(|| unsafe { Library::from_raw(handle) })
+    }
+}
+
+impl Drop for ErtsModuleNif {
+    fn drop(&mut self) {
+        drop(self.take_handle());
+    }
+}
+
+// Port of erts/emulator/beam/erl_nif.c:2533 (deref_nifmod), OTP-29.1.1.
+unsafe fn free_lib(lib: *mut ErtsModuleNif) {
+    // SAFETY: only the last owner or failing loader calls this. The NIF allocation starts
+    // with ErtsModuleNif and any tail has no Rust destructor.
+    unsafe { ptr::drop_in_place(lib) };
+    erts_free(ErtsAlcType::NIF, NonNull::new(lib).unwrap().cast());
+}
+
+// Port of erts/emulator/beam/erl_nif.c:2620-2629 (steal_resource_type), OTP-29.1.1.
+pub(crate) fn steal_resource_type(lib: *mut ErtsModuleNif, callbacks: bool) {
+    // SAFETY: a committed type holds one structure reference and, when it has callbacks,
+    // one native code reference. Takeover or destruction releases them exactly once.
+    unsafe {
+        if callbacks {
+            ErtsModuleNif::deref_dynlib(lib);
+        }
+        ErtsModuleNif::deref_nifmod(lib);
+    }
+}
+
+// Port of erts/emulator/beam/erl_nif.c:2542-2557 (close_dynlib), OTP-29.1.1.
+fn close_dynlib(lib: *mut ErtsModuleNif) {
+    let sched_id = arinsal_erts_process::erts_get_scheduler_id().max(1);
+    // SAFETY: the native-code reference keeps lib live until really_close_dynlib,
+    // and only the last dynlib_refc release may uninstall the on-halt callback.
+    unsafe {
+        (*lib).uninstall_on_halt_callback();
+        arinsal_drv::misc_aux_work::erts_schedule_misc_aux_work(
+            sched_id,
+            close_dynlib_aux,
+            lib.cast(),
+        );
+    }
+}
+
+// Port of erts/emulator/beam/erl_nif.c:2559-2586 (close_dynlib_aux), OTP-29.1.1.
+unsafe fn close_dynlib_aux(data: *mut c_void) {
+    if !erts_try_seize_code_mod_permission_aux(close_dynlib_aux, data.expose_provenance()) {
+        return;
+    }
+    // SAFETY: native code retains lib until the last unload job completes.
+    let lib = unsafe { &*data.cast::<ErtsModuleNif>() };
+    if on_unload_thread(lib).is_none() {
+        really_close_dynlib(data.cast());
+        return;
+    }
+    let schedulers = erts_no_schedulers();
+    lib.unload_thr_counter
+        .store(schedulers as isize, Ordering::Relaxed);
+    // SAFETY: the counter includes all queued invocations before the first can run.
+    unsafe {
+        arinsal_drv::misc_aux_work::erts_schedule_multi_misc_aux_work(
+            false,
+            1,
+            schedulers,
+            call_on_unload_thr,
+            data,
+        );
+    }
+}
+
+// Port of erts/emulator/beam/erl_nif.c:2588-2599 (call_on_unload_thr), OTP-29.1.1.
+unsafe fn call_on_unload_thr(data: *mut c_void) {
+    // SAFETY: this invocation is included in unload_thr_counter, which keeps lib live.
+    let lib = unsafe { &*data.cast::<ErtsModuleNif>() };
+    on_unload_thread(lib).expect("scheduled unload thread callback")(lib.priv_data());
+    if lib.unload_thr_counter.fetch_sub(1, Ordering::Relaxed) == 1 {
+        really_close_dynlib(data.cast());
+    }
+}
+
+// Port of erts/emulator/beam/erl_nif.c:2602-2618 (really_close_dynlib), OTP-29.1.1.
+fn really_close_dynlib(lib: *mut ErtsModuleNif) {
+    // SAFETY: code modification permission is seized by close_dynlib_aux and the
+    // last unload job owns the handle and the native code's structure reference.
+    unsafe {
+        (*lib).call_unload();
+        drop((*lib).take_handle());
+        erts_release_code_mod_permission();
+        ErtsModuleNif::deref_nifmod(lib);
     }
 }
 
@@ -745,6 +892,34 @@ pub(crate) fn call_unload(func: crate::NifUnloadFn, env: &mut ErlNifEnv, data: *
 }
 
 pub(crate) fn load_standalone(
+    image: NifImage,
+    old: Option<&ErtsModuleNif>,
+    term: Term,
+) -> Result<NifLibrary, NifError> {
+    let bytes = size_of::<ErtsModuleNif>();
+    let ptr = erts_alloc_fnf(ErtsAlcType::NIF, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::NIF, bytes))
+        .cast::<ErtsModuleNif>();
+    let mut lib = image.create_lib();
+    for function in &mut lib.functions {
+        function.standalone = ptr.as_ptr();
+    }
+    // SAFETY: this is a fresh NIF allocation with the size and alignment of ErtsModuleNif.
+    unsafe { ptr.as_ptr().write(lib) };
+    // SAFETY: the two initial references retain the allocation through its load callback.
+    let lib = unsafe { ptr.as_ref() };
+    if let Err(error) = load_standalone_callbacks(lib, old, term) {
+        lib.rollback_resource_types();
+        // SAFETY: the callback failed before publication, and opened types were rolled back.
+        unsafe { ErtsModuleNif::abort_load(ptr.as_ptr()) };
+        return Err(error);
+    }
+    // SAFETY: the callback succeeded and the allocation is fixed until it is unlinked.
+    unsafe { lib.install_on_halt_callback() };
+    Ok(NifLibrary(ptr))
+}
+
+fn load_standalone_callbacks(
     lib: &ErtsModuleNif,
     old: Option<&ErtsModuleNif>,
     term: Term,
@@ -783,25 +958,45 @@ pub(crate) fn load_standalone(
     };
     // SAFETY: this library has not been published.
     unsafe { lib.set_loading(false) };
-    if result.is_err() {
-        lib.rollback_resource_types();
-    }
     result
 }
 
 // Port of erts/emulator/beam/erl_nif.c (erts_load_nif: prepare_opened_rt, commit_opened_rt under
 // the call table lock, cleanup_opened_rt), OTP-29.1.1.
-pub(crate) fn commit_standalone_types(lib: &Arc<ErtsModuleNif>) {
-    let refs: Arc<dyn crate::LibraryRefs> = Arc::new(StandaloneRefs {
-        _library: Arc::clone(lib),
-    });
-    // SAFETY: the resource types keep a reference to the allocation they borrow.
-    unsafe { lib.prepare_opened_rt(&refs) };
+pub(crate) fn commit_standalone_types(lib: &ErtsModuleNif) {
+    // SAFETY: the standalone caller keeps this NIF allocation live and owns publication.
+    unsafe { lib.prepare_opened_rt() };
     {
         let _tab = crate::resources::erts_nif_call_tab_lock().write();
         lib.commit_opened_rt();
     }
     lib.cleanup_opened_rt();
+}
+
+// SAFETY: the standalone owner retains the same immutable and synchronized fields as a
+// module instance, and transferring the handle does not move the allocation.
+unsafe impl Send for NifLibrary {}
+// SAFETY: shared access borrows the library, whose published fields are Sync.
+unsafe impl Sync for NifLibrary {}
+
+pub(crate) fn standalone_library(lib: &NifLibrary) -> &ErtsModuleNif {
+    // SAFETY: lib owns the standalone instance reference to this fixed NIF allocation.
+    unsafe { lib.0.as_ref() }
+}
+
+pub(crate) fn standalone_module(function: &NifFunction) -> &ErtsModuleNif {
+    // SAFETY: a function with a standalone owner is borrowed from that live library's table.
+    unsafe { function.standalone.as_ref() }.expect("a loaded standalone NIF")
+}
+
+pub(crate) fn unload_standalone(lib: &mut NifLibrary) {
+    lib.unload_resource_types();
+    lib.clear_module_atom();
+    // SAFETY: dropping lib consumes the standalone instance's two references.
+    unsafe {
+        ErtsModuleNif::deref_dynlib(lib.0.as_ptr());
+        ErtsModuleNif::deref_nifmod(lib.0.as_ptr());
+    }
 }
 
 pub(crate) fn alloc_message_env() -> *mut ErlNifEnv {

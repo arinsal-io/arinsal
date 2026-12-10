@@ -127,15 +127,6 @@ pub(crate) fn dirty_bif_call_state(sproc: &mut CP<'_>, c_p: &CP<'_>) {
     shadow.ftrace = abi.ftrace;
 }
 
-/// Copy the dirty BIF's exception fields back into the real process after reacquiring MAIN.
-// Port of erts/emulator/beam/bif.c:5838-5844 (erts_call_dirty_bif), OTP-29.1.1.
-pub(crate) fn dirty_bif_exception(c_p: &mut CP<'_>, freason: u64, fvalue: u64, ftrace: u64) {
-    let abi = &mut c_p.heap_mut().abi;
-    abi.exc.freason = freason;
-    abi.exc.fvalue = fvalue;
-    abi.ftrace = ftrace;
-}
-
 /// Store the dirty native call's continuation and live argument count with MAIN held.
 // Port of erts/emulator/beam/erl_nif.c:543-549 and bif.c:5842-5844, OTP-29.1.1.
 pub(crate) fn dirty_continuation(c_p: &mut CP<'_>, i: arinsal_term::ErtsCodePtr, arity: u8) {

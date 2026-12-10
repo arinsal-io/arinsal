@@ -9,10 +9,6 @@
 //!
 //! `prim_net` still binds through the name-matched `lookup` path until its own static
 //! library lands.
-// The erts functions the unit-tested helpers reach are the VM's.
-#[cfg(test)]
-use arinsal_vm as _;
-
 mod net;
 pub use net::{servbyname, servbyport};
 mod socket;
@@ -36,8 +32,11 @@ pub const SELECT_WRITE_CANCELLED: i32 = 1 << 5;
 
 #[cfg(test)]
 mod tests {
+    use similar_asserts::assert_eq;
+
     #[test]
     fn errno_atoms_cover_the_erts_table() {
+        arinsal_vm::nif_test_support::erl_init_test_runtime();
         for (code, text) in [
             (libc::ECONNABORTED, "econnaborted"),
             (libc::ENETDOWN, "enetdown"),

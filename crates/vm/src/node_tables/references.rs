@@ -586,7 +586,7 @@ fn setup_reference_table() -> ReferenceTable {
     for list in lists {
         dist_table.walk(list, |dep| {
             let id = Referrer::Dist(Term::atom(dep.sysname));
-            if let Some(mld) = dep.rlock().mld.clone() {
+            if let Some(mld) = dep.rlock().mld {
                 mld.links_foreach(|link| table.insert_link_data(link, RefType::Link, &id));
                 mld.monitors_foreach(|monitor| {
                     table.insert_monitor_data(monitor, RefType::Monitor, &id)
@@ -743,7 +743,7 @@ fn clear_system() {
         DeList::NotConnected,
     ] {
         dist_table.walk(list, |dep| {
-            if let Some(mld) = dep.rlock().mld.clone() {
+            if let Some(mld) = dep.rlock().mld {
                 mld.links_foreach(|link| link.clear_dbg_visited());
                 mld.monitors_foreach(|monitor: crate::proc_create::ProcessMonitorRef<'_>| {
                     monitor.clear_dbg_visited()

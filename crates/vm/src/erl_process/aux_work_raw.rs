@@ -5,15 +5,32 @@
 // setup_thr_debug_wait_completed), OTP-29.1.1.
 
 use super::{ErtsAuxWorkData, ErtsSchedulerSleepInfo};
-use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::{ErtsThrPrgrLaterOp, InitOnceStatic};
+
+/// Schedule a release after thread progress advances past the calling scheduler.
+// Port of erts/emulator/beam/erl_process.c:2361 (erts_schedule_thr_prgr_later_cleanup_op),
+// OTP-29.1.1.
+// SAFETY: this is the sole definition of the symbol used directly by erl_monitor_link.
+#[unsafe(no_mangle)]
+pub extern "Rust" fn erts_schedule_thr_prgr_later_cleanup_op(
+    later_func: fn(*mut ()),
+    later_data: *mut (),
+    lop: *mut ErtsThrPrgrLaterOp,
+    size: usize,
+) {
+    let esdp = super::sched_data_key::erts_get_scheduler_data_ref()
+        .expect("erts_schedule_thr_prgr_later_cleanup_op on a normal scheduler");
+    let later = super::enqueue_later_op(esdp, later_func, later_data, lop);
+    esdp.aux_work_data
+        .haw_thr_prgr_later_cleanup_op_wakeup(later, size);
+}
+
+const _: arinsal_term::monitor_link::ErtsScheduleThrPrgrLaterCleanupOpFn =
+    erts_schedule_thr_prgr_later_cleanup_op;
 
 #[repr(align(64))]
 pub(super) struct AlignedAuxWorkData {
     pub(super) data: ErtsAuxWorkData,
-    /// `awdp->alloc_data`: per-thread delayed-dealloc allocator table.
-    // Port of erts/emulator/beam/erl_process.h:566 (`ErtsAuxWorkData.alloc_data`), OTP-29.1.1:
-    // stored beside `ErtsAuxWorkData` because `arinsal_erts_process` sits below `arinsal_alloc`.
-    pub(super) alloc_data: arinsal_alloc::ErtsThrAllocData,
     /// `awdp->yield.alcu_blockscan`: per-thread yielding allocator blockscan queue.
     // Port of erts/emulator/beam/erl_process.h:600 (`ErtsAuxWorkData.yield.alcu_blockscan`),
     // OTP-29.1.1.
@@ -32,7 +49,6 @@ pub(super) fn init(schedulers: usize, sleep_info: &'static [ErtsSchedulerSleepIn
         .chain(schedulers + 1..sleep_info.len())
         .map(|tid| AlignedAuxWorkData {
             data: ErtsAuxWorkData::new(tid, &sleep_info[tid], 0),
-            alloc_data: arinsal_alloc::ErtsThrAllocData::new(),
             alcu_blockscan: crate::natives::erts_debug::ErtsAlcuBlockscanYieldData::new(),
         })
         .collect();

@@ -1712,6 +1712,7 @@ mod tests {
 
     #[test]
     fn module_logger_uses_module_label_names() {
+        crate::init_test_runtime();
         let output_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/jdump_generated");
         std::fs::create_dir_all(&output_dir).unwrap();
@@ -1801,6 +1802,7 @@ mod tests {
 
     #[test]
     fn named_rodata_round_trips_through_codegen() {
+        crate::init_test_runtime();
         let mut ga =
             BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64);
         ga.codegen();
@@ -1819,6 +1821,7 @@ mod tests {
 
     #[test]
     fn named_bss_is_zeroed_through_codegen() {
+        crate::init_test_runtime();
         let mut ga =
             BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64);
         ga.codegen();
@@ -1834,6 +1837,7 @@ mod tests {
 
     #[test]
     fn nif_stub_copies_the_three_loader_words_after_its_prologue() {
+        crate::init_test_runtime();
         use arinsal_term::{ErtsCodeMfa, Term, atoms};
 
         let info = ErtsCodeInfo {

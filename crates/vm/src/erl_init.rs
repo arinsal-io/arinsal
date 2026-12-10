@@ -247,6 +247,12 @@ pub(crate) fn erl_init(
         legacy_proc_tab,
         workers.max(1),
     );
+    // Port of erts/emulator/beam/erl_init.c:267 (erts_init_scheduling), OTP-29.1.1.
+    let scheduler = crate::process::erts_init_scheduling(workers, scheduler_counts);
+    crate::erl_time_sup::erts_late_init_time_sup();
+    crate::natives::erl_cpu_topology::erts_init_cpu_topology(scheduler)?;
+    init_heap_defaults();
+    crate::natives::erl_debugger::erts_init_debugger();
     // Port of erts/emulator/beam/erl_init.c:283-308 (erts_code_ix_init, init_export_table,
     // erts_record_init_table, init_module_table, init_register_table, beamasm_init, init_emulator, init_load ->
     // beam_catches_init, erts_init_ranges), OTP-29.1.1.
@@ -256,6 +262,7 @@ pub(crate) fn erl_init(
     arinsal_term::erts_record_init_table();
     crate::module::init_module_table();
     crate::register::init_register_table();
+    arinsal_term::message::erts_init_message::<crate::Event>(workers);
     crate::beam_jit_main::beamasm_init();
     // erts_bif_info_init puts its exports before init_emulator installs the BIFs: the export
     // table lists exports in creation order.
@@ -269,14 +276,6 @@ pub(crate) fn erl_init(
     crate::natives::binary::init_trap_exports();
     crate::natives::erl_iolist::init_trap_exports();
     crate::process::erl_init_tables(workers, db_spin_count);
-    // erts_init_scheduling: run queues and scheduler data; the threads start in erl_start.
-    let scheduler = crate::process::erts_init_scheduling(workers, scheduler_counts);
-    // Port of erts/emulator/beam/erl_init.c:274 (erts_late_init_time_sup), OTP-29.1.1.
-    crate::erl_time_sup::erts_late_init_time_sup();
-    // Must be after erts_init_scheduling and before the trace list lock is initialized.
-    crate::natives::erl_cpu_topology::erts_init_cpu_topology(scheduler)?;
-    init_heap_defaults();
-    crate::natives::erl_debugger::erts_init_debugger();
     // Port of erts/emulator/beam/erl_init.c:306 (erts_init_async, after erts_init_scheduling),
     // OTP-29.1.1: async ready queues snapshot the initialized thread-progress value.
     // Port of erl_init.c:303-304 (erts_init_node_tables, init_dist), OTP-29.1.1.

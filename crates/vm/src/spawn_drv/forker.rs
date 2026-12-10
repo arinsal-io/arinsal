@@ -49,9 +49,8 @@ static FIRST_CALL: AtomicBool = AtomicBool::new(true);
 pub(crate) fn open_forker() -> Result<(), VmError> {
     // Ignore - we'll handle the write failure.
     crate::sys_signals::erl_sys_late_init_sigpipe();
-    let id = crate::port::open_sys_driver_port(crate::drv::io::forker_driver(), "forker")
+    crate::port::open_sys_driver_port(crate::drv::io::forker_driver(), "forker")
         .map_err(|error| VmError::Load(format!("cannot start erl_child_setup: {error}")))?;
-    FORKER_PORT.init(id);
     // Need to be called after forker has been started.
     crate::sys_signals::erts_sys_unix_later_init();
     Ok(())
@@ -99,6 +98,7 @@ fn forker_sigchld(port_id: Option<arinsal_term::Term>, error: i32) {
 // on end of file of its socket when the node's OS process ends.
 // The driver data is the port itself (`return (ErlDrvData)port_num`).
 extern "C" fn forker_start(port: DrvPortPtr, _name: *mut c_char, _opts: *mut c_void) -> DrvData {
+    FORKER_PORT.init(crate::drv::drvport2port(port).id());
     let fd = match crate::child_setup::start() {
         Ok(fd) => fd.into_raw_fd(),
         Err(_) => return crate::drv::ERL_DRV_ERROR_GENERAL,

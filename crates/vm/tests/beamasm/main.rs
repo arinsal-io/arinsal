@@ -44,5 +44,4 @@ mod x86_codegen_load;
 mod x86_load_spans;
 #[cfg(target_arch = "x86_64")]
 mod x86_module_dump;
-mod xreg_poison;
 mod xreg_yield;

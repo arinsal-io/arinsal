@@ -334,7 +334,6 @@ impl BeamModuleAssembler {
         self.code
             .emit(|e| e.ldr_regoff(TMP1, Gpr::x(0), ACTIVE_CODE_IX, 3));
         self.code.bind(next);
-        crate::emit_validate_native_cursor(&mut self.code);
         if tail {
             self.deallocate(deallocate);
             self.emit_leave_frame();
@@ -343,7 +342,6 @@ impl BeamModuleAssembler {
             // erlang_call (beam_asm.hpp:310-332): `blr` keeps the return-address
             // predictor paired with the callee's `ret`.
             self.code.emit(|e| e.blr(TMP1));
-            crate::emit_validate_native_cursor(&mut self.code);
         }
     }
 

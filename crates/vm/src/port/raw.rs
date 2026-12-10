@@ -91,6 +91,28 @@ pub(super) extern "C" fn release_and_flush_exit(port: &crate::drv::Port) -> ! {
     crate::erl_init::erts_flush_exit()
 }
 
+// Port of erts/emulator/beam/io.c (create_port, insert_port_struct), OTP-29.1.1.
+pub(super) fn insert_port_struct(
+    port: &crate::drv::ports::raw::NewPort,
+) -> Option<(Term, Option<crate::drv::ports::raw::PortLockGuard<'_>>)> {
+    #[cfg(debug_assertions)]
+    let mut lock = None;
+    #[cfg(not(debug_assertions))]
+    let lock = port.port_init_instr(Term::NIL);
+    // SAFETY: `common` is the first member of this unpublished port. The table keeps
+    // its reference after publishing the initialized element.
+    let inserted = unsafe {
+        super::erts_port().erts_ptab_new_element(port.as_common_ptr(), |data| {
+            let id = Term::port(data).expect("port table yields valid identifier data");
+            #[cfg(debug_assertions)]
+            {
+                lock = port.port_init_instr(id);
+            }
+            port.init_id(id);
+        })
+    };
+    inserted.then(|| (crate::drv::ports::raw::port_id(**port), lock))
+}
 /// `SET_CLOEXEC(fd)`: `fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC)`.
 // Port of erts/emulator/sys/unix/erl_child_setup.c (`SET_CLOEXEC`), OTP-29.1.1.
 pub(super) fn set_cloexec(fd: RawFd) -> io::Result<()> {

@@ -10,13 +10,176 @@ use super::{
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::Term;
 use arinsal_term::message::{HeapFragmentTerm, InlineHeapAlloc, InlineHeapOwners};
+use arinsal_thr_progress::ErtsThrPrgrLaterOp;
+use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
 use std::cell::UnsafeCell;
 use std::mem::{ManuallyDrop, MaybeUninit};
+use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+
+/// `ErtsMonLnkDist *`. Copying the pointer borrows the record. A dist entry, extended
+/// monitor, extended link, or detached cleanup must hold it live, or the calling
+/// scheduler must still be in the thread-progress interval in which it was read.
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct MonLnkDistPtr(NonNull<super::MonLnkDist>);
+
+// SAFETY: the owner transfers a counted ERTS reference or borrows under the distribution
+// locks and thread progress. Shared live mutations take the pinned distribution mutex.
+unsafe impl Send for MonLnkDistPtr {}
+// SAFETY: as for Send. The allocation stays in place until the thread-progress callback.
+unsafe impl Sync for MonLnkDistPtr {}
+
+impl std::ops::Deref for MonLnkDistPtr {
+    type Target = super::MonLnkDist;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: callers hold an owner or the thread-progress protection of the dist entry read.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl MonLnkDistPtr {
+    /// Allocate a live distribution record with its initial reference.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_mon_link_dist_create), OTP-29.1.1.
+    pub fn new(nodename: u32) -> Self {
+        let size = std::mem::size_of::<super::MonLnkDist>();
+        let mld = arinsal_alloc::typed::erts_alloc_fnf(ErtsAlcType::ML_DIST, size)
+            .unwrap_or_else(|_| arinsal_alloc::typed::erts_alloc_enomem(ErtsAlcType::ML_DIST, size))
+            .cast::<super::MonLnkDist>();
+        // SAFETY: ML_DIST supplies word-aligned, exclusively owned storage for the record.
+        unsafe {
+            mld.write(super::MonLnkDist {
+                nodename: Term::atom(arinsal_term::Atom(nodename)),
+                connection_id: !0,
+                refc: AtomicIsize::new(1),
+                mtx: ErtsMtx::new(),
+                alive: UnsafeCell::new(1),
+                roots: MonLnkDistRoots::default(),
+                cleanup_lop: UnsafeCell::new(ErtsThrPrgrLaterOp::new()),
+            });
+        }
+        Self(mld)
+    }
+
+    /// Initialize the connection id before publishing `dep->mld`.
+    // Port of erts/emulator/beam/erl_node_tables.c (erts_set_dist_entry_pending), OTP-29.1.1.
+    pub fn set_connection_id(self, connection_id: u32) {
+        // SAFETY: the dist entry holds its write lock and has yet to publish the record.
+        unsafe { std::ptr::addr_of_mut!((*self.0.as_ptr()).connection_id).write(connection_id) };
+    }
+
+    /// Allocate a dead record whose first reference goes to the extended monitor or link.
+    // Port of erts/emulator/beam/erl_monitor_link.c (erts_monitor_set_dead_dist,
+    // erts_link_set_dead_dist), OTP-29.1.1.
+    pub(super) fn dead(nodename: u32) -> Self {
+        let mld = Self::new(nodename);
+        // SAFETY: the allocation has not been published and its caller owns the initial ref.
+        unsafe { mld.alive.get().write(0) };
+        mld
+    }
+
+    /// `erts_mon_link_dist_inc_refc`: acquire the reference of an extended monitor or link.
+    // Port of erts/emulator/beam/erl_monitor_link.h (erts_mon_link_dist_inc_refc), OTP-29.1.1.
+    pub(super) fn inc_refc(self) {
+        let previous = self.refc.fetch_add(1, Ordering::Relaxed);
+        debug_assert!(previous > 0);
+    }
+
+    /// Release a monitor, link or disconnected entry's reference on the normal scheduler.
+    // Port of erts/emulator/beam/erl_monitor_link.h (erts_mon_link_dist_dec_refc), OTP-29.1.1.
+    pub(super) fn dec_refc(self) {
+        let previous = self.refc.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(previous > 0);
+        if previous == 1 {
+            schedule_mon_link_dist_destruction(self);
+        }
+    }
+}
+
+/// Signature of the emulator's scheduler-owned later cleanup operation.
+pub type ErtsScheduleThrPrgrLaterCleanupOpFn =
+    fn(fn(*mut ()), *mut (), *mut ErtsThrPrgrLaterOp, usize);
+
+// SAFETY: the definition in erl_process supplies the same Rust ABI and signature. Only
+// the normal scheduler dropping the final reference calls it with an unqueued embedded lop.
+unsafe extern "Rust" {
+    safe fn erts_schedule_thr_prgr_later_cleanup_op(
+        later_func: fn(*mut ()),
+        later_data: *mut (),
+        lop: *mut ErtsThrPrgrLaterOp,
+        size: usize,
+    );
+}
+
+const _: ErtsScheduleThrPrgrLaterCleanupOpFn = erts_schedule_thr_prgr_later_cleanup_op;
+
+// Port of erts/emulator/beam/erl_monitor_link.c (erts_schedule_mon_link_dist_destruction__),
+// OTP-29.1.1.
+fn schedule_mon_link_dist_destruction(mld: MonLnkDistPtr) {
+    erts_schedule_thr_prgr_later_cleanup_op(
+        mon_link_dist_destroy,
+        mld.0.as_ptr().cast(),
+        mld.cleanup_lop.get(),
+        std::mem::size_of::<super::MonLnkDist>(),
+    );
+}
+
+// Port of erts/emulator/beam/erl_monitor_link.c (mon_link_dist_destroy), OTP-29.1.1.
+fn mon_link_dist_destroy(data: *mut ()) {
+    // SAFETY: thread progress has passed every borrowed read of the zero-refc record and
+    // removed its later op from the list. This callback exclusively owns the allocation.
+    unsafe {
+        let mld = NonNull::new_unchecked(data.cast::<super::MonLnkDist>());
+        let dist = mld.as_ptr();
+        debug_assert_eq!((*dist).refc.load(Ordering::Relaxed), 0);
+        debug_assert_eq!(*(*dist).alive.get(), 0);
+        let roots = &*(*dist).roots.0.get();
+        debug_assert!(roots.links.is_none());
+        debug_assert!(roots.monitors.is_none());
+        debug_assert!(roots.orig_name_monitors.is_none());
+        debug_assert!(roots.dist_pend_spawn_exit.is_none());
+        dist.drop_in_place();
+        arinsal_alloc::typed::erts_free(ErtsAlcType::ML_DIST, mld.cast());
+    }
+}
+
+// SAFETY: all mutation of a published live record is serialized by mtx or atomic. Only
+// disconnect cleanup mutates the roots once alive has been cleared under mtx.
+unsafe impl Sync for super::MonLnkDist {}
+
+/// The pinned distribution mutex and the record whose live roots it protects.
+pub(super) struct MonLnkDistGuard<'a> {
+    dist: &'a super::MonLnkDist,
+    _guard: EthrMutexGuard<'a>,
+}
+
+impl<'a> MonLnkDistGuard<'a> {
+    pub(super) fn lock(dist: &'a super::MonLnkDist) -> Self {
+        // SAFETY: the distribution record is allocated in place until the progress callback.
+        let mtx = unsafe { Pin::new_unchecked(&dist.mtx) };
+        Self {
+            dist,
+            _guard: mtx.lock(),
+        }
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        // SAFETY: this guard holds dist->mtx.
+        unsafe { *self.dist.alive.get() != 0 }
+    }
+
+    pub(super) fn mark_dead(&mut self) {
+        assert!(self.is_alive());
+        // SAFETY: this guard holds dist->mtx.
+        unsafe { self.dist.alive.get().write(0) };
+    }
+}
 
 /// Connection roots move from the entry mutex's protection to the sole cleanup owner.
 #[derive(Default)]
+#[repr(transparent)]
 pub(super) struct MonLnkDistRoots(UnsafeCell<super::MonLnkDistRoots>);
 
 // SAFETY: live roots are serialized by the connection mutex. Once it marks the connection
@@ -28,10 +191,10 @@ unsafe impl Sync for MonLnkDistRoots {}
 impl MonLnkDistRoots {
     pub(super) fn with_live<R>(
         &self,
-        alive: &std::sync::MutexGuard<'_, bool>,
+        alive: &MonLnkDistGuard<'_>,
         f: impl FnOnce(&mut super::MonLnkDistRoots) -> R,
     ) -> R {
-        assert!(**alive);
+        assert!(alive.is_alive());
         // SAFETY: the caller holds this connection's mutex and the roots are still live.
         f(unsafe { &mut *self.0.get() })
     }
@@ -198,8 +361,24 @@ pub(super) fn alloc_external_link(link: super::ELink) -> (NodePtr, NodePtr) {
 // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_destroy_elink__), OTP-29.1.1.
 pub(super) fn free_external_link(link: NonNull<super::ELink>) {
     // SAFETY: the final link release owns this allocation exclusively.
-    unsafe { link.as_ptr().drop_in_place() };
+    unsafe {
+        let dist = (*link.as_ptr()).dist;
+        link.as_ptr().drop_in_place();
+        if let Some(dist) = dist {
+            dist.dec_refc();
+        }
+    }
     arinsal_alloc::typed::erts_free(ErtsAlcType::LINK_EXT, link.cast());
+}
+
+// Port of erts/emulator/beam/erl_monitor_link.h (erts_link_dist_insert) and
+// erl_monitor_link.c (erts_link_set_dead_dist), OTP-29.1.1.
+pub(super) fn set_link_dist(link: NonNull<super::ELink>, dist: MonLnkDistPtr) {
+    // SAFETY: the caller holds the link's unpublished halves and initializes dist once.
+    unsafe {
+        debug_assert!((*link.as_ptr()).dist.is_none());
+        (*link.as_ptr()).dist = Some(dist);
+    }
 }
 
 /// Decode the boxed term in a live external link key.
@@ -475,11 +654,14 @@ unsafe fn create_monitor_extended<I: MonitorDataPart, O: MonitorDataPart, S>(
 /// `erts_monitor_create`.
 pub(super) fn set_monitor_dist<I: MonitorDataPart, O: MonitorDataPart, S>(
     node: NodePtr,
-    dist: std::sync::Arc<super::MonLnkDist>,
+    dist: MonLnkDistPtr,
 ) {
     let ext = super::node_to_main(node).cast::<MonitorDataExtended<I, O, S>>();
     // SAFETY: the creator still owns both halves exclusively; the field was initialized to None.
-    unsafe { *std::ptr::addr_of_mut!((*ext.as_ptr()).dist) = Some(dist) };
+    unsafe {
+        debug_assert!((*ext.as_ptr()).dist.is_none());
+        (*ext.as_ptr()).dist = Some(dist);
+    }
 }
 
 pub(super) const EXTERNAL_PID_HEAP_SIZE: usize = 4;
@@ -635,7 +817,9 @@ unsafe fn destroy_monitor_slow<I: MonitorDataPart, O: MonitorDataPart, S>(
                     (*(*ext).uptr.get()).off_heap,
                 )),
             }
-            std::ptr::addr_of_mut!((*ext).dist).drop_in_place();
+            if let Some(dist) = (*ext).dist {
+                dist.dec_refc();
+            }
             if !matches!(
                 flags & node_flag::TYPE_MASK,
                 node_type::MONITOR_NODE | node_type::MONITOR_NODES

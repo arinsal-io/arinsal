@@ -1167,6 +1167,135 @@ fn load_nif_rejects_a_function_missing_from_nifs_like_erts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Port of erts/emulator/beam/erl_nif.c:4896-4901,5022-5029 (erts_load_nif), OTP-29.1.1.
+#[test]
+fn load_nif_erases_hashed_stubs_after_duplicate_entry() {
+    let erl = RefErl::start().expect("start OTP reference node");
+    let dir = work_dir("duplicate_entry");
+    let module = "nifdyn_duplicate_entry";
+    let library_source = r#"
+        #include "erl_nif.h"
+        static ERL_NIF_TERM value(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+            (void)argc; (void)argv;
+            return enif_make_int(env, 42);
+        }
+        static ErlNifFunc funcs[] = {{"value", 0, value, 0} EXTRA};
+        ERL_NIF_INIT(nifdyn_duplicate_entry, funcs, NULL, NULL, NULL, NULL)
+    "#;
+    let bad = compile_so(
+        &dir,
+        "duplicate",
+        &library_source.replace("EXTRA", r#", {"value", 0, value, 0}"#),
+    );
+    let good = compile_so(&dir, "valid", &library_source.replace("EXTRA", ""));
+    let source = r#"
+        -module(nifdyn_duplicate_entry).
+        -export([run/0]).
+        -nifs([value/0]).
+        run() ->
+            {error, {bad_lib, Message}} = erlang:load_nif("BAD_LIBRARY", []),
+            ok = erlang:load_nif("GOOD_LIBRARY", []),
+            {Message, value()}.
+        value() -> erlang:nif_error(undef).
+    "#
+    .replace("BAD_LIBRARY", bad.to_str().unwrap())
+    .replace("GOOD_LIBRARY", good.to_str().unwrap());
+    compile_beam(&erl, &dir, module, &source);
+    assert_same(&dir, &erl, module);
+}
+
+// Port of erts/emulator/beam/erl_nif.c:2542-2629,3022-3029,5334-5373, OTP-29.1.1.
+#[test]
+fn nif_resource_keeps_purged_library_until_destructor_and_thread_unload() {
+    let erl = RefErl::start().expect("start OTP reference node");
+    let dir = work_dir("resource_retains_nif");
+    let library = compile_so(
+        &dir,
+        "nifdyn_resource_owner",
+        r#"
+        #include "erl_nif.h"
+        #include <stdatomic.h>
+        static ErlNifResourceType* type;
+        static ErlNifPid observer;
+        static atomic_int threads;
+
+        static void destructor(ErlNifEnv* env, void* object) {
+            (void)object;
+            enif_send(NULL, &observer, env, enif_make_atom(env, "destroyed"));
+        }
+        static void on_unload_thread(void* priv) {
+            (void)priv;
+            atomic_fetch_add_explicit(&threads, 1, memory_order_relaxed);
+        }
+        static void unload(ErlNifEnv* env, void* priv) {
+            (void)priv;
+            int count = atomic_load_explicit(&threads, memory_order_relaxed);
+            enif_send(NULL, &observer, env,
+                      enif_make_tuple2(env, enif_make_atom(env, "unloaded"), enif_make_int(env, count)));
+        }
+        static int load(ErlNifEnv* env, void** priv, ERL_NIF_TERM info) {
+            (void)priv;
+            if (!enif_get_local_pid(env, info, &observer))
+                return 1;
+            type = enif_open_resource_type(env, NULL, "retained", destructor, ERL_NIF_RT_CREATE, NULL);
+            return type == NULL || enif_set_option(env, ERL_NIF_OPT_ON_UNLOAD_THREAD, on_unload_thread);
+        }
+        static ERL_NIF_TERM make(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]) {
+            (void)argc; (void)argv;
+            void* data = enif_alloc_resource(type, 1);
+            ERL_NIF_TERM result = enif_make_resource(env, data);
+            enif_release_resource(data);
+            return result;
+        }
+        static ErlNifFunc funcs[] = {{"make", 0, make, 0}};
+        ERL_NIF_INIT(nifdyn_resource_owner, funcs, load, NULL, NULL, unload)
+        "#,
+    );
+    let owner = r#"
+        -module(nifdyn_resource_owner).
+        -export([load/0, make/0]).
+        -nifs([make/0]).
+        load() -> erlang:load_nif("LIBRARY", self()).
+        make() -> erlang:nif_error(undef).
+    "#
+    .replace("LIBRARY", library.to_str().unwrap());
+    compile_beam(&erl, &dir, "nifdyn_resource_owner", &owner);
+    let module = "nifdyn_resource_retains_owner";
+    compile_beam(
+        &erl,
+        &dir,
+        module,
+        r#"
+        -module(nifdyn_resource_retains_owner).
+        -export([run/0]).
+        run() ->
+            ok = nifdyn_resource_owner:load(),
+            undefined = put(retained, nifdyn_resource_owner:make()),
+            true = code:delete(nifdyn_resource_owner),
+            false = code:purge(nifdyn_resource_owner),
+            receive Any -> error({early_callback, Any}) after 0 -> ok end,
+            release(),
+            true = erlang:garbage_collect(),
+            Schedulers = erlang:system_info(schedulers),
+            First = receive Event -> Event after 30000 -> error(no_destructor) end,
+            receive {unloaded, Schedulers} -> {First, unloaded};
+                    Other -> error({wrong_unload, Other})
+            after 30000 -> error(no_unload)
+            end.
+        release() -> erase(retained), ok.
+        "#,
+    );
+    let expected = reference(&erl, module);
+    assert_eq!(
+        expected,
+        OwnedTerm::Tuple(vec![
+            OwnedTerm::atom("destroyed"),
+            OwnedTerm::atom("unloaded")
+        ])
+    );
+    assert_eq!(scheduled(&dir, module), expected);
+}
+
 #[test]
 fn load_nif_errors_and_roundtrip_match_erts() {
     let Ok(erl) = RefErl::start() else {

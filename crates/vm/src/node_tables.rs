@@ -6,11 +6,10 @@ pub(crate) mod references;
 
 use crate::Pid;
 use arinsal_alloc::ethread::ErtsMtx;
-use arinsal_external::dist::{DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, ErtsDistOutputBuf};
+use arinsal_external::dist::{DFLAG_DIST_HOPEFULLY, DFLAG_PENDING_CONNECT, ErtsDistOutputQueue};
 pub(crate) use arinsal_term::raw::node_table::DeOwned;
 use arinsal_term::{Atom, DistEntryHead, HashEntry, HashFunctions, HashValue, Term};
 pub(crate) use raw::{DeReadLock, DeWriteLock, DistTables, erts_dist_table_info};
-use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -35,10 +34,10 @@ pub(crate) struct NodeEntry {
     pub(crate) opts: DeOwned<u32>,
     /// `dep->tmp_out_queue`: the out queue `dist_ctrl_get_data` took over, handed out
     /// buffer by buffer.
-    pub(crate) tmp_out_queue: DeOwned<VecDeque<ErtsDistOutputBuf>>,
+    pub(crate) tmp_out_queue: DeOwned<ErtsDistOutputQueue>,
     /// `dep->finalized_out_queue`: buffers `erts_dist_command` finalized while the port was
     /// busy, written first when it is not.
-    pub(crate) finalized_out_queue: DeOwned<VecDeque<ErtsDistOutputBuf>>,
+    pub(crate) finalized_out_queue: DeOwned<ErtsDistOutputQueue>,
     /// `dep->send`: `dist_port_commandv` or `dist_port_command` of a port controller.
     pub(crate) send: Option<crate::dist::DistSend>,
     /// `dep->sequences`: incomplete incoming signals for this connection.
@@ -116,7 +115,7 @@ pub(crate) struct DistEntry {
 #[derive(Debug, Default)]
 pub(crate) struct DistOutQueue {
     /// `dep->out_queue`: encoded signals waiting for the controller.
-    pub(crate) out_queue: VecDeque<ErtsDistOutputBuf>,
+    pub(crate) out_queue: ErtsDistOutputQueue,
     /// `dep->suspended`: the senders suspended on the busy entry.
     pub(crate) suspended: crate::ErtsProcList,
 }
@@ -784,18 +783,6 @@ pub(crate) fn erts_this_dist_entry() -> Option<DistEntryRef> {
 
 const CON_ID_MASK: u32 = 0x00ff_ffff;
 
-/// Port of erts/emulator/beam/erl_node_tables.c (erts_set_dist_entry_pending: the new
-/// connection's `ErtsMonLnkDist`), OTP-29.1.1.
-pub(crate) fn new_mld(
-    sysname: Atom,
-    connection_id: u32,
-) -> std::sync::Arc<crate::monitor_link::MonLnkDist> {
-    std::sync::Arc::new(crate::monitor_link::MonLnkDist::with_connection(
-        sysname.0,
-        connection_id,
-    ))
-}
-
 fn fresh_entry() -> NodeEntry {
     NodeEntry {
         creation: 0,
@@ -854,6 +841,7 @@ fn connected_list(dflags: u64) -> DeList {
 /// The caller holds the entry lock.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_set_dist_entry_pending), OTP-29.1.1.
 pub(crate) fn erts_set_dist_entry_pending(dep: &DistEntry, entry: &mut DeWriteLock<'_>) {
+    let mld = crate::monitor_link::MonLnkDistPtr::new(dep.sysname.0);
     let mut table = raw::dist_table_rwlock();
     debug_assert!(!dep.is_this_entry());
     debug_assert_eq!(entry.state, ConnState::Idle);
@@ -864,7 +852,8 @@ pub(crate) fn erts_set_dist_entry_pending(dep: &DistEntry, entry: &mut DeWriteLo
     let connection_id = (dep.connection_id() + 1) & CON_ID_MASK;
     dep.set_connection_id(connection_id);
     debug_assert!(entry.mld.is_none());
-    entry.mld = Some(new_mld(dep.sysname, connection_id));
+    mld.set_connection_id(connection_id);
+    entry.mld = Some(mld);
     table.link(DeList::Pending, dep);
 }
 
@@ -1291,13 +1280,27 @@ mod tests {
         assert_eq!(dep.connection_id(), id);
         assert!(on_list(DeList::Visible, &dep));
         assert!(!on_list(DeList::Pending, &dep));
-        {
+        let mld = {
             let mut entry = dep.rwlock();
+            let mld = entry.mld.take().expect("connected entry owns mld");
             erts_set_dist_entry_not_connected(&dep, &mut entry);
             assert_eq!(entry.state, ConnState::Idle);
             assert_eq!(entry.dflags, 0);
-            entry.mld = None;
-        }
+            mld
+        };
+        run_on_normal_scheduler(move || {
+            crate::erl_process::erts_get_scheduler_data(|esdp| {
+                let later_ops = esdp.aux_work_data.later_cell();
+                let before = arinsal_thr_progress::raw::aux_work_later_ref(later_ops).list_len();
+                mld.mark_dead().release();
+                assert_eq!(
+                    arinsal_thr_progress::raw::aux_work_later_ref(later_ops).list_len(),
+                    before + 1
+                );
+            })
+            .expect("normal scheduler");
+        });
+        wait_for_thread_progress();
         assert_eq!(dep.cid(), arinsal_term::Term::NIL);
         assert!(on_list(DeList::NotConnected, &dep));
         assert!(!on_list(DeList::Visible, &dep));
@@ -1338,7 +1341,9 @@ mod tests {
         setup(-1);
         set_this_node(atom("a@host"), 4);
         let (dep, id) = new_connection(atom("b@host")).unwrap();
-        let (aborted, reds) = crate::dist::abort_pending_connection_locally(&dep, id);
+        let (aborted, reds) = run_on_normal_scheduler(move || {
+            crate::dist::abort_pending_connection_locally(&dep, id)
+        });
         assert!(aborted);
         assert_eq!(reds, 0);
         let found = entry("b@host");

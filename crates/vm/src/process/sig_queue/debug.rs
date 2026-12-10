@@ -96,14 +96,7 @@ fn debug_foreach_sig(sig: MessageNodePtr, visitor: &mut impl SigVisitor) {
                 visitor.fake_off_heap(unlink.remote.term());
             }
         }
-        sigtag::OP_LINK => match value {
-            Some(Signal::DistLink(shared)) => {
-                crate::dist::DistLinkHalf::with_view(shared, |link| visitor.link(link));
-            }
-            _ => {
-                visitor.link(crate::monitor_link::LinkRef::from_queued_signal(header));
-            }
-        },
+        sigtag::OP_LINK => visitor.link(crate::monitor_link::LinkRef::from_queued_signal(header)),
         sigtag::OP_GROUP_LEADER => {
             let header = match value {
                 Some(Signal::GroupLeader(request)) => request.header(),

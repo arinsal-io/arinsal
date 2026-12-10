@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 pub(crate) mod raw;
 use raw::{CodePermission, RANGES};
 pub(crate) use raw::{magic_from_later_data, magic_payload as raw_magic_payload};
+pub(crate) use raw::{release_code_mod_permission, try_seize_code_mod_permission_aux};
 
 use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, psflg, pxsflg};
 pub(crate) use arinsal_term::code_ix::{erts_active_code_ix, erts_staging_code_ix};
@@ -98,11 +99,8 @@ impl CodePermission {
                     }
                 } else {
                     let (func, arg) = waiter.aux_job();
-                    let scheduler_id = crate::erts_get_scheduler_data(|esdp| {
-                        esdp.scheduler_id()
-                            .expect("permission release runs on a normal scheduler")
-                    })
-                    .expect("permission release runs on a scheduler");
+                    let scheduler_id = crate::erts_get_scheduler_data(|esdp| esdp.no())
+                        .expect("permission release runs on a scheduler");
                     perm.seized = true;
                     perm.aux_func = Some(func);
                     perm.aux_arg = arg;
@@ -122,18 +120,6 @@ static CODE_STAGE_PERMISSION: CodePermission =
 // Port of erts/emulator/beam/code_ix.c:378 (erts_try_seize_code_mod_permission), OTP-29.1.1.
 pub(crate) fn try_seize_code_mod_permission(c_p: crate::ProcPtr) -> bool {
     CODE_MOD_PERMISSION.try_seize(Some(c_p), None, 0)
-}
-
-/// Seize code modification permission from an auxiliary job.
-// Port of erts/emulator/beam/code_ix.c:363 (erts_try_seize_code_mod_permission_aux), OTP-29.1.1.
-pub(crate) fn try_seize_code_mod_permission_aux(func: ErtsMiscAuxWorkFunction, arg: usize) -> bool {
-    CODE_MOD_PERMISSION.try_seize(None, Some(func), arg)
-}
-
-/// Release code modification permission and hand it to the next eligible waiter.
-// Port of erts/emulator/beam/code_ix.c:388 (erts_release_code_mod_permission), OTP-29.1.1.
-pub(crate) fn release_code_mod_permission() {
-    CODE_MOD_PERMISSION.release();
 }
 
 /// Seize code staging permission or suspend the caller in its FIFO.

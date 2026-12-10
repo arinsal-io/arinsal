@@ -113,7 +113,7 @@ fn load_tracer_nif(module: Atom) -> Option<()> {
     }
     tracers[ErtsTracerOpt::Default as usize]?;
     tracers[ErtsTracerOpt::Enabled as usize]?;
-    raw::tracer_hash_put(module, &nif_mod, &tracers);
+    raw::tracer_hash_put(module, nif_mod, &tracers);
     Some(())
 }
 

@@ -150,10 +150,6 @@ impl ErtsAlcType {
     pub const DEBUG: Self = Self::named("DEBUG");
     /// Standard ethread allocations (`ERTS_ALC_T_ETHR_STD`, erl_alloc_types.h).
     pub const ETHR_STD: Self = Self::named("ETHR_STD");
-    /// Short-lived ethread allocations (`ERTS_ALC_T_ETHR_SL`).
-    pub(crate) const ETHR_SL: Self = Self::named("ETHR_SL");
-    /// Long-lived ethread allocations (`ERTS_ALC_T_ETHR_LL`).
-    pub(crate) const ETHR_LL: Self = Self::named("ETHR_LL");
     /// Run queue balance and comparison arrays (`ERTS_ALC_T_RUNQ_BLNS`).
     pub const RUNQ_BLNS: Self = Self::named("RUNQ_BLNS");
     /// Permanent normal and dirty run queues (`ERTS_ALC_T_RUNQS`).
@@ -225,6 +221,9 @@ impl ErtsAlcType {
     pub const BUSY_CALLER: Self = Self::named("BUSY_CALLER");
     /// Driver instances (`ERTS_ALC_T_DRIVER`).
     pub const DRIVER: Self = Self::named("DRIVER");
+
+    /// Driver dynamic-loader error codes (`ERTS_ALC_T_DDLL_ERRCODES`).
+    pub const DDLL_ERRCODES: Self = Self::named("DDLL_ERRCODES");
     /// Extra ports locked by a driver callback (`ERTS_ALC_T_XPORTS_LIST`).
     pub const XPORTS_LIST: Self = Self::named("XPORTS_LIST");
     /// Driver binary payloads (`ERTS_ALC_T_DRV_BINARY`).
@@ -336,6 +335,8 @@ impl ErtsAlcType {
     pub const DIST_ENTRY: Self = Self::named("DIST_ENTRY");
     /// Connection monitor, link and sequence cleanup (`ERTS_ALC_T_CML_CLEANUP`).
     pub const CML_CLEANUP: Self = Self::named("CML_CLEANUP");
+    /// Connection monitor and link roots (`ERTS_ALC_T_ML_DIST`).
+    pub const ML_DIST: Self = Self::named("ML_DIST");
     /// Suspended monitor/link tree destruction (`ERTS_ALC_T_ML_YIELD_STATE`).
     pub const ML_YIELD_STATE: Self = Self::named("ML_YIELD_STATE");
     /// Suspended ETS cleanup of an exiting process (`ERTS_ALC_T_DB_PROC_CLEANUP`).
@@ -422,6 +423,15 @@ impl ErtsAlcType {
     /// Port `{line, N}` overflow buffer (`ERTS_ALC_T_LINEBUF`), served by std_alloc.
     // Port of erts/emulator/beam/erl_alloc.types:228, OTP-29.1.1.
     pub const LINEBUF: Self = Self::named("LINEBUF");
+
+    /// Dense pointer array and strings of `erts_errno_init`.
+    pub const ENO_MAP: Self = Self::named("ENO_MAP");
+    /// Individual entry for an errno outside the dense array.
+    pub const ENO_ENTRY: Self = Self::named("ENO_ENTRY");
+    /// Permanent hash header for errno outside the dense array.
+    pub const ENO_TAB: Self = Self::named("ENO_TAB");
+    /// Bucket arrays for the errno hash.
+    pub const ENO_TAB_BKTS: Self = Self::named("ENO_TAB_BKTS");
 
     /// Deleted-element and bif-invocation nodes of a ptab list (`ERTS_ALC_T_PTAB_LIST_DEL`).
     // Port of erts/emulator/beam/erl_alloc.types:214, OTP-29.1.1.
@@ -1823,6 +1833,7 @@ pub fn configure(schedulers: usize, dirty_instances: usize) {
 /// `argv` holds the emulator arguments as erlexec passes them (`-M<switch>` with the value
 /// attached or in the next argument).
 pub fn erts_alloc_init(schedulers: usize, dirty_cpu_schedulers: usize, argv: &mut Vec<String>) {
+    crate::raw::init_thr_alloc_data_key();
     let mut init = crate::handle_args::ErtsAlcHndlArgsInit::new();
     crate::handle_args::handle_args(argv, &mut init, dirty_cpu_schedulers);
     let config = InstanceConfig {
@@ -2496,59 +2507,58 @@ pub fn msg_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
 // erl_message.c, OTP-29.1.1.
 #[inline]
 pub fn msg_ref_alloc(bytes: usize) -> Result<MessageRefBlock, AllocError> {
-    let (ix, scheduler) = crate::instances::thread_alloc_ix_and_scheduler();
-    if scheduler && let Some(block) = MSG_REF_POOL.get().alloc(ix - 1) {
+    let no = arinsal_erts_process::erts_get_scheduler_id();
+    if no != 0
+        && let Some(block) = MSG_REF_POOL.get().alloc(no - 1)
+    {
         return Ok(MessageRefBlock(block));
     }
-    msg_ref_fix_alloc(ix, bytes)
+    msg_ref_fix_alloc(bytes)
 }
 
 /// The `erts_alloc(ERTS_ALC_T_MSG_REF, ...)` fallback of [`msg_ref_alloc`].
 #[inline(never)]
-fn msg_ref_fix_alloc(ix: usize, bytes: usize) -> Result<MessageRefBlock, AllocError> {
-    erts_alloc_fnf_at(ix, ErtsAlcType::MSG_REF, bytes).map(MessageRefBlock)
+fn msg_ref_fix_alloc(bytes: usize) -> Result<MessageRefBlock, AllocError> {
+    erts_alloc_fnf(ErtsAlcType::MSG_REF, bytes).map(MessageRefBlock)
 }
 
 /// Free an empty message node to its SSPA chunk or to MSG_REF fix_alloc.
 // Port of `message_ref_free`, erl_message.c, OTP-29.1.1.
 #[inline]
 pub fn msg_ref_free(block: MessageRefBlock) {
-    let (ix, scheduler) = crate::instances::thread_alloc_ix_and_scheduler();
-    let cix = if scheduler { (ix - 1) as isize } else { -1 };
+    let cix = arinsal_erts_process::erts_get_scheduler_id() as isize - 1;
     if MSG_REF_POOL.get().free(cix, block.0) {
         return;
     }
-    msg_ref_fix_free(ix, block);
+    msg_ref_fix_free(block);
 }
 
 /// The `erts_free(ERTS_ALC_T_MSG_REF, ...)` fallback of [`msg_ref_free`].
 #[inline(never)]
-fn msg_ref_fix_free(ix: usize, block: MessageRefBlock) {
-    let _ = erts_free_at(ix, ErtsAlcType::MSG_REF, block.0);
+fn msg_ref_fix_free(block: MessageRefBlock) {
+    erts_free(ErtsAlcType::MSG_REF, block.0);
 }
 
 /// Allocate an `ErtsThrQElement_t` from the scheduler-preferred pool, then `THR_Q_EL_SL` fix_alloc.
 // Port of `ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(sl_element, ...)`, erl_thr_queue.c, OTP-29.1.1.
 pub fn thr_q_element_alloc(bytes: usize) -> Result<std::ptr::NonNull<u8>, AllocError> {
-    let (ix, scheduler) = crate::instances::thread_alloc_ix_and_scheduler();
-    if ix != 0
-        && scheduler
-        && let Some(block) = THR_Q_ELEMENT_POOL.get().alloc(ix - 1)
+    let no = arinsal_erts_process::erts_get_scheduler_id();
+    if no != 0
+        && let Some(block) = THR_Q_ELEMENT_POOL.get().alloc(no - 1)
     {
         return Ok(block);
     }
-    erts_alloc_fnf_at(ix, ErtsAlcType::THR_Q_EL_SL, bytes)
+    erts_alloc_fnf(ErtsAlcType::THR_Q_EL_SL, bytes)
 }
 
 /// Free an element to its scheduler pool or to the `THR_Q_EL_SL` fix_alloc free list.
 // Port of `sl_element_free`, erl_thr_queue.c, OTP-29.1.1.
 pub fn thr_q_element_free(block: std::ptr::NonNull<u8>) {
-    let (ix, scheduler) = crate::instances::thread_alloc_ix_and_scheduler();
-    let cix = if scheduler { (ix - 1) as isize } else { -1 };
+    let cix = arinsal_erts_process::erts_get_scheduler_id() as isize - 1;
     if THR_Q_ELEMENT_POOL.get().free(cix, block) {
         return;
     }
-    let _ = erts_free_at(ix, ErtsAlcType::THR_Q_EL_SL, block);
+    erts_free(ErtsAlcType::THR_Q_EL_SL, block);
 }
 
 pub(crate) fn pre_alloc_data_alloc(

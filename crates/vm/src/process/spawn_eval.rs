@@ -1,6 +1,5 @@
 // Port of erts/emulator/beam/erl_init.c (erl_init and erl_first_process_otp), OTP-29.1.1.
 use super::*;
-use std::sync::Arc;
 
 /// Create a distributed child starting at `erts_internal:dist_spawn_init([MFA])`, with its
 /// undecoded argument list and `dist_spawn_init` queued on its private queue and its remote
@@ -13,7 +12,7 @@ pub(crate) fn spawn_mfa_unscheduled(
     so: &crate::natives::erl_process::ErlSpawnOpts,
     edep: &mut Option<crate::dist::DistInput<'_>>,
     token: Term,
-    link_dist: Option<&Arc<crate::monitor_link::MonLnkDist>>,
+    link_dist: Option<crate::monitor_link::MonLnkDistPtr>,
     monitor: Option<(crate::proc_create::DistOrigin, Option<Term>)>,
     parent: Term,
     group_leader: Term,

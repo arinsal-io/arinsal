@@ -1365,7 +1365,8 @@ fn rla_resume(_data: *mut ()) {
 /// Block literal-area release on the current normal scheduler.
 // Port of erts/emulator/beam/beam_bif_load.c:1654 (erts_block_release_literal_area), OTP-29.1.1.
 pub(crate) fn erts_block_release_literal_area() -> u32 {
-    let sched_ix = crate::current_normal_scheduler()
+    let sched_ix = crate::erts_get_scheduler_id()
+        .checked_sub(1)
         .expect("erts_block_release_literal_area requires a normal scheduler");
     arinsal_pterm::global_store().block_release(sched_ix)
 }
@@ -1375,7 +1376,10 @@ pub(crate) fn erts_block_release_literal_area() -> u32 {
 pub(crate) fn erts_unblock_release_literal_area(sched_block_ix: u32) {
     if arinsal_pterm::global_store().unblock_release(sched_block_ix) {
         let scheduler = crate::erl_process::erts_scheduler();
-        let sched_id = crate::current_normal_scheduler().map_or(1, |worker| worker + 1);
+        let sched_id = match crate::erts_get_scheduler_id() {
+            0 => 1,
+            id => id,
+        };
         scheduler.erts_schedule_misc_aux_work(sched_id, wakeup_literal_area_collector);
     }
 }

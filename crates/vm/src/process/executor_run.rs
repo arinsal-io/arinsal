@@ -3,24 +3,6 @@
 
 use super::*;
 
-/// `ARINSAL_XREG_POISON=1` (debug builds only): at schedule-in, every X register above the
-/// registers the process saved is filled with [`XREG_POISON`] instead of a stale or NIL value,
-/// so code that reads a dead register faults or is caught by the root walk.
-///
-/// erts copies exactly `c_p->arity` registers into the scheduler array at schedule-in
-/// (jit/arm/process_main.cpp, copy_in_registers) and leaves the rest of the array dirty.
-#[inline]
-pub(crate) fn xreg_poison_enabled() -> bool {
-    // debug_env sets the switch only under `debug_assertions`; a release build has no check.
-    cfg!(debug_assertions)
-        && crate::debug_env::slice::get() & crate::debug_env::slice::XREG_POISON != 0
-}
-
-/// A catch-tagged immediate with the largest index: no valid register value looks like it, a
-/// dead register used as a list, tuple or `[]` takes the wrong branch, and the root walk can
-/// recognize it.
-pub(crate) const XREG_POISON: Term = Term::catch(u64::MAX >> 6);
-
 /// Run the collection and answer the pending dirty system tasks with MAIN held.
 // Port of erts/emulator/beam/erl_process.c:11094-11238 (erts_execute_dirty_system_task),
 // OTP-29.1.1.
@@ -34,30 +16,6 @@ pub(crate) fn erts_execute_dirty_system_task(c_p: &mut CP<'_>, esdp: &ErtsSchedu
     crate::signals::execute_dirty_sys_tasks(c_p.as_ptr(), esdp);
 }
 
-/// Prepare the native call on the scheduler's dirty shadow while the real process holds MAIN.
-// Port of erts/emulator/beam/beam_common.c:214-285 (erts_dirty_process_main), OTP-29.1.1.
-pub(crate) fn take_dirty_job(
-    c_p: &mut CP<'_>,
-    _kind: crate::DirtyKind,
-    esdp: &SchedulerData,
-) -> crate::DirtyJob {
-    use crate::{erl_nfunc_sched as nfunc, proc_create::raw};
-    raw::verify_dirty_gc_roots(
-        c_p.as_ptr(),
-        usize::from(raw::saved_arity(c_p)),
-        "dirty job entry",
-    );
-    let i = raw::code_i(c_p).addr();
-    let codemfa = nfunc::trampoline_codemfa(raw::psd(c_p), i)
-        .expect("dirty execution starts at its native trampoline");
-    raw::set_current(c_p, codemfa);
-    if nfunc::i_is_call_bif(raw::psd(c_p), i) {
-        crate::natives::bif::erts_call_dirty_bif(c_p, i, esdp)
-    } else {
-        crate::natives::nif::DirtyNifJob::new(i).prepare(c_p, esdp)
-    }
-}
-
 /// `schedule_next` after `erts_schedule` returned, up to `jmp c_p->i`.
 // Port of erts/emulator/beam/jit/arm/process_main.cpp:223-267 (schedule_next:
 // copy_in_registers, REDS_IN, code index, `br c_p->i`), OTP-29.1.1.
@@ -65,16 +23,12 @@ pub(crate) fn take_dirty_job(
 pub(super) fn schedule_in_native(
     esdp: &ErtsSchedulerData,
     reg: &mut SchedulerRegisters,
-    arity: u8,
     psd: &std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>,
 ) {
     let data = crate::erts_sched_registers(esdp);
     // `esdp->registers` of this scheduler: the VM paths the slice runs reach `reg` here.
     data.registers_addr
         .set(std::ptr::from_mut(&mut *reg) as usize);
-    if crate::xreg_poison_enabled() {
-        reg.x_reg_array[usize::from(arity)..].fill(crate::XREG_POISON);
-    }
     // Port of jit/arm/process_main.cpp:236-247 and jit/x86/process_main.cpp:289-300,
     // OTP-29.1.1: resolve once per schedule_next. x86 generated process_main then loads the
     // same value into `active_code_ix` (r12) from `erts_psd_get` / `the_active_code_index`.

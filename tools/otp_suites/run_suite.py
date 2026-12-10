@@ -333,7 +333,11 @@ def parse_results(logdir: pathlib.Path, suite: str) -> tuple[dict[str, tuple[str
             m = re.match(r"(ok|passed|failed|skipped|auto_skipped):?\s*(.*)", pending)
             if m:
                 status, reason = m.groups()
-                cases[current] = ("ok" if status in ("ok", "passed") else status, reason.strip())
+                # A case run in several groups (gen_tcp_misc's inet and socket backends) keeps
+                # the result of a group that ran it over a group that skipped it.
+                skip = status in ("skipped", "auto_skipped")
+                if not (skip and current in cases):
+                    cases[current] = ("ok" if status in ("ok", "passed") else status, reason.strip())
         pending = None
         current = None
         current_module = None

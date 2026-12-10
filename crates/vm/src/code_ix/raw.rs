@@ -17,6 +17,25 @@ use arinsal_alloc::typed::{
 
 use crate::beam_ranges::Range;
 
+/// Seize code modification permission from an auxiliary job.
+// Port of erts/emulator/beam/code_ix.c:363 (erts_try_seize_code_mod_permission_aux), OTP-29.1.1.
+#[unsafe(export_name = "erts_try_seize_code_mod_permission_aux")]
+pub(crate) extern "Rust" fn try_seize_code_mod_permission_aux(
+    func: ErtsMiscAuxWorkFunction,
+    arg: usize,
+) -> bool {
+    super::CODE_MOD_PERMISSION.try_seize(None, Some(func), arg)
+}
+const _: arinsal_nif::ErtsTrySeizeCodeModPermissionAuxFn = try_seize_code_mod_permission_aux;
+
+/// Release code modification permission and hand it to the next eligible waiter.
+// Port of erts/emulator/beam/code_ix.c:388 (erts_release_code_mod_permission), OTP-29.1.1.
+#[unsafe(export_name = "erts_release_code_mod_permission")]
+pub(crate) extern "Rust" fn release_code_mod_permission() {
+    super::CODE_MOD_PERMISSION.release();
+}
+const _: arinsal_nif::ErtsReleaseCodeModPermissionFn = release_code_mod_permission;
+
 /// Static code modification or staging permission and its wait queue.
 // Port of erts/emulator/beam/code_ix.c:51-93 (code_permission), OTP-29.1.1.
 #[repr(C)]

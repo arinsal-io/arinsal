@@ -1,9 +1,6 @@
-//! C driver API implemented by the core host (see `api::DRIVER_API`).
+//! C driver API from erts/emulator/beam/io.c and erl_async.c, OTP-29.1.1.
 
-use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
-use std::hint::black_box;
-use std::sync::{Mutex, OnceLock};
+use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 
 use crate::drv::binary::{self, ErlDrvBinary};
 use crate::drv::task::fd_of;
@@ -14,8 +11,6 @@ fn c_string(ptr: *const c_char) -> String {
 }
 
 export! {
-    table core_table;
-
     /// Port of erts/emulator/beam/io.c:6436 (driver_output), OTP-29.1.1.
     fn driver_output(port: *mut c_void, buf: *mut c_char, len: usize) -> c_int {
         driver_output2(port, std::ptr::null_mut(), 0, buf, len)
@@ -92,18 +87,7 @@ export! {
     /// Port of erts/emulator/beam/erl_errno_str.c:1229 (erl_errno_id): strings live
     /// for the runtime's lifetime.
     fn erl_errno_id(error: c_int) -> *const c_char {
-        static NAMES: OnceLock<Mutex<HashMap<c_int, &'static CStr>>> = OnceLock::new();
-        let mut names = NAMES
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap();
-        names
-            .entry(error)
-            .or_insert_with(|| {
-                let name = CString::new(errno_id(error)).expect("errno names have no NUL");
-                Box::leak(name.into_boxed_c_str())
-            })
-            .as_ptr()
+        arinsal_drv::erl_errno_id(error).as_ptr()
     }
 
     /// `driver_alloc` (io.c, erts_alloc_fnf ERTS_ALC_T_DRV).
@@ -216,19 +200,4 @@ export! {
         };
         erl_async::driver_async(*port, mem::deref_mut(key), invoke, async_data, async_free)
     }
-}
-
-/// Exported symbol addresses by name, for `api` checks.
-pub(crate) fn exported() -> &'static [(&'static str, usize)] {
-    static EXPORTS: OnceLock<Vec<(&'static str, usize)>> = OnceLock::new();
-    EXPORTS.get_or_init(|| {
-        let mut all = core_table();
-        all.extend(crate::drv::exports_lib::lib_table());
-        all.extend(crate::drv::exports_lib::lib_statics());
-        all
-    })
-}
-
-pub(crate) fn retain_exports() {
-    black_box(exported());
 }

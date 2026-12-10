@@ -291,8 +291,8 @@ pub fn erts_encode_dist_ext_size(
 /// driver Binary (64-bit layout of the C structs).
 // Port of erts/emulator/beam/erl_node_tables.h (ErtsDistOutputBuf), erl_driver.h (SysIOVec,
 // ErlIOVec, ErlDrvBinary *), OTP-29.1.1.
-const OBUF_SZ: usize = 8; // ErtsDistOutputBuf: eiov (`next`/`bin` are the queue and the handle)
-use raw::{BINV_SZ, SYSIOVEC_SZ};
+use raw::{BINV_SZ, OBUF_BIN, OBUF_EIOV, OBUF_IGNORE_BUSY, OBUF_SZ, SYSIOVEC_SZ};
+pub use raw::{ErtsDistOutputBufs, ErtsDistOutputQueue};
 const ERLIOVEC_PTR_SZ: usize = 8; // ErlIOVec *
 const ERLIOVEC_SZ: usize = 32; // ErlIOVec: vsize, size, iov, binv
 
@@ -309,10 +309,10 @@ pub(crate) fn erts_ttb_iov_size(use_termv: bool, vlen: usize, fragments: usize) 
 }
 
 /// Field offsets inside an `ErlIOVec` record.
-const EIOV_VSIZE: usize = 0;
+pub(crate) const EIOV_VSIZE: usize = 0;
 const EIOV_SIZE: usize = 8;
-const EIOV_IOV: usize = 16;
-const EIOV_BINV: usize = 24;
+pub(crate) const EIOV_IOV: usize = 16;
+pub(crate) const EIOV_BINV: usize = 24;
 
 /// `TTBEncodeContext` of a dist encode. The I/O vector (`iov`, `binv`) and the fragments'
 /// `ErlIOVec`s are records in the signal's driver Binary in front of the data
@@ -789,15 +789,12 @@ pub use raw::DistIov;
 /// `ErtsDistOutputBuf`: one fragment of an encoded signal in a distribution output queue.
 /// The buffer record, its `ErlIOVec` and the `iov`/`binv` arrays are in the signal's driver
 /// Binary (`alloc_dist_obufs`), which every fragment holds one reference to (`obuf->bin`);
-/// this handle is that reference and the record's offset. `eiov->iov[0]` is reserved for the
+/// this handle owns the buffer after it is unlinked. `eiov->iov[0]` is reserved for the
 /// driver, `iov[1]` is the dist header and `iov[2..vsize]` the data; every element with a
 /// `binv` slot holds a reference to its Binary.
 // Port of erts/emulator/beam/erl_node_tables.h (ErtsDistOutputBuf), OTP-29.1.1.
 pub struct ErtsDistOutputBuf {
     bin: raw::ObufBin,
-    obuf: usize,
-    /// `obuf->ignore_busy`: the bytes of this buffer are kept out of `dep->qsize`.
-    ignore_busy: bool,
 }
 
 impl std::fmt::Debug for ErtsDistOutputBuf {
@@ -809,6 +806,10 @@ impl std::fmt::Debug for ErtsDistOutputBuf {
 }
 
 impl ErtsDistOutputBuf {
+    pub(crate) fn new(bin: raw::ObufBin) -> Self {
+        Self { bin }
+    }
+
     fn record(&self, at: usize) -> usize {
         self.bin.word(at)
     }
@@ -817,29 +818,23 @@ impl ErtsDistOutputBuf {
         self.bin.set_word(at, value);
     }
 
-    /// `obuf->eiov`: the payload offset of the buffer's `ErlIOVec`.
+    /// `obuf->eiov`: the address of the buffer's `ErlIOVec`.
     fn eiov(&self) -> usize {
-        self.record(self.obuf)
+        self.bin.eiov()
     }
 
     fn vsize(&self) -> usize {
         self.record(self.eiov() + EIOV_VSIZE)
     }
 
-    /// The index in the signal's `iov`/`binv` arrays of `eiov->iov[ix]`.
-    fn slot(&self, ix: usize) -> usize {
-        (self.record(self.eiov() + EIOV_IOV) - self.bin.iov_offset()) / SYSIOVEC_SZ + ix
-    }
-
     /// The bytes of `eiov->iov[ix]`.
     fn iov(&self, ix: usize) -> &[u8] {
-        self.bin.iov_bytes(self.slot(ix))
+        self.bin.iov_bytes(ix)
     }
 
     /// `eiov->iov[ix]` with the reference `binv[ix]` holds, taken out of the slot.
     fn take_binv(&mut self, ix: usize) -> Option<DistIov> {
-        let slot = self.slot(ix);
-        self.bin.take_ref(slot)
+        self.bin.take_ref(ix)
     }
 
     /// The signal dropped by `transcode_dist_obuf`: the `binv` references of `iov[1..]`
@@ -864,18 +859,12 @@ impl ErtsDistOutputBuf {
     pub fn size_obuf(&self) -> usize {
         // sizeof(ErtsDistOutputBuf) + sizeof(ErlIOVec), then per element sizeof(SysIOVec)
         // and sizeof(ErlDrvBinary*), on a 64-bit build.
-        const ERTS_DIST_OUTPUT_BUF_SZ: usize = 32;
-        const SYS_IOVEC_SZ: usize = 16;
-        const ERL_DRV_BINARY_PTR_SZ: usize = 8;
-        ERTS_DIST_OUTPUT_BUF_SZ
-            + ERLIOVEC_SZ
-            + self.size()
-            + (SYS_IOVEC_SZ + ERL_DRV_BINARY_PTR_SZ) * self.vsize()
+        OBUF_SZ + ERLIOVEC_SZ + self.size() + (SYSIOVEC_SZ + BINV_SZ) * self.vsize()
     }
 
     /// `obuf->ignore_busy`.
     pub fn ignore_busy(&self) -> bool {
-        self.ignore_busy
+        self.bin.ignore_busy()
     }
 
     /// The I/O vector the buffer is output as (`eiov->iov[1..vsize]`): the header, then the
@@ -887,10 +876,18 @@ impl ErtsDistOutputBuf {
             .collect()
     }
 
-    /// The I/O vector for output, `eiov->iov[1..vsize]` with the references of `binv`
-    /// handed over to the elements (dist_port_commandv / dist_ctrl_get_data, then
-    /// `free_dist_obuf(obuf, 0)`). An empty vector is a tick.
-    pub fn into_iov(mut self) -> Vec<DistIov> {
+    /// The port callback borrows the I/O vector and its `binv` references until it returns.
+    // Port of erts/emulator/beam/dist.c (dist_port_commandv), OTP-29.1.1.
+    pub fn iov_with_binaries(&self) -> impl Iterator<Item = (&[u8], *const u64)> {
+        (1..self.vsize()).filter_map(|ix| {
+            let bytes = self.iov(ix);
+            (!bytes.is_empty()).then(|| (bytes, self.bin.iov_binary(ix)))
+        })
+    }
+
+    /// Transfers `binv` references to the process controller's returned I/O vector.
+    // Port of erts/emulator/beam/dist.c (dist_ctrl_get_data_1), OTP-29.1.1.
+    pub fn take_iov(&mut self) -> Vec<DistIov> {
         let mut iov = Vec::with_capacity(self.vsize());
         for ix in 1..self.vsize() {
             if let Some(entry) = self.take_binv(ix)
@@ -912,7 +909,7 @@ impl ErtsDistOutputBuf {
     #[cfg(test)]
     fn data_elements(&self) -> Vec<(usize, std::ops::Range<usize>)> {
         (2..self.vsize())
-            .map(|ix| self.bin.slot_parts(self.slot(ix)))
+            .map(|ix| self.bin.slot_parts(ix))
             .collect()
     }
 }
@@ -924,6 +921,42 @@ impl Drop for ErtsDistOutputBuf {
         for ix in 0..self.vsize() {
             drop(self.take_binv(ix));
         }
+        self.bin.release();
+    }
+}
+
+/// Exclusive access to a linked buffer while its queue retains ownership of the node.
+// Port of erts/emulator/beam/dist.c (dist_ctrl_get_data_1, erts_dist_command), OTP-29.1.1.
+pub struct ErtsDistOutputBufMut<'a> {
+    buf: std::mem::ManuallyDrop<ErtsDistOutputBuf>,
+    queue: std::marker::PhantomData<&'a mut ErtsDistOutputQueue>,
+}
+
+impl<'a> ErtsDistOutputBufMut<'a> {
+    pub(crate) fn new(buf: ErtsDistOutputBuf, _queue: &'a mut ErtsDistOutputQueue) -> Self {
+        Self {
+            buf: std::mem::ManuallyDrop::new(buf),
+            queue: std::marker::PhantomData,
+        }
+    }
+
+    /// Finalizes a queued buffer without transferring its ownership.
+    // Port of erts/emulator/beam/external.c (erts_encode_ext_dist_header_finalize), OTP-29.1.1.
+    pub fn finalize(
+        &mut self,
+        cache: Option<&mut ErtsAtomCache>,
+        dflags: u64,
+        reds: &mut i64,
+    ) -> DistHeaderFinalize {
+        erts_encode_ext_dist_header_finalize(&mut self.buf, cache, dflags, reds)
+    }
+}
+
+impl std::ops::Deref for ErtsDistOutputBufMut<'_> {
+    type Target = ErtsDistOutputBuf;
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf
     }
 }
 
@@ -1063,8 +1096,7 @@ pub fn erts_encode_ext_dist_header_finalize(
     let eiov = ob.eiov();
     let size = ob.size();
     ob.set_record(eiov + EIOV_SIZE, size - hdr_len + wire_len);
-    let slot = ob.slot(1);
-    ob.bin.set_own(slot, start, wire_len);
+    ob.bin.set_own(1, start, wire_len);
     *reds = (*reds).max(0);
     DistHeaderFinalize::Done
 }
@@ -1167,7 +1199,6 @@ fn transcode_dist_obuf(
             return DistHeaderFinalize::Done;
         }
         let ep_len = ep.len();
-        let slot2 = ob.slot(2);
         let ep_off = ob.bin.data_offset(ep.as_ptr() as usize);
         let ctl = ob.bin.bytes_mut(ep_off, ep_len);
         // `ptr`: the last byte before SenderPid.
@@ -1232,7 +1263,7 @@ fn transcode_dist_obuf(
         ptr -= 3;
         ctl[ptr] = SMALL_TUPLE_EXT;
         *reds -= 1;
-        ob.bin.set_own(slot2, ep_off + ptr, ep_len - ptr);
+        ob.bin.set_own(2, ep_off + ptr, ep_len - ptr);
         let eiov = ob.eiov();
         let size = ob.size();
         ob.set_record(eiov + EIOV_SIZE, size - ptr);
@@ -1256,8 +1287,7 @@ fn transcode_dist_obuf(
             let len = payload.len();
             let off = ob.bin.data_offset(payload.as_ptr() as usize) - 1;
             ob.bin.bytes_mut(off, 1)[0] = VERSION_MAGIC;
-            let slot = ob.slot(payload_ix);
-            ob.bin.set_own(slot, off, len + 1);
+            ob.bin.set_own(payload_ix, off, len + 1);
             size += 1;
             r -= 1;
         }
@@ -1266,8 +1296,7 @@ fn transcode_dist_obuf(
     ob.bin
         .bytes_mut(hdr_off, header.len())
         .copy_from_slice(header);
-    let slot1 = ob.slot(1);
-    ob.bin.set_own(slot1, hdr_off, header.len());
+    ob.bin.set_own(1, hdr_off, header.len());
     size += header.len();
     ob.set_record(eiov + EIOV_SIZE, size);
     r -= 1;
@@ -1281,8 +1310,6 @@ fn transcode_dist_obuf(
 // Port of erts/emulator/beam/dist.c (alloc_dist_obufs), OTP-29.1.1.
 pub struct ErtsDistObufs {
     block: raw::ObufBlock,
-    /// `obuf[ix].ignore_busy` of every fragment.
-    ignore_busy: bool,
 }
 
 impl std::fmt::Debug for ErtsDistObufs {
@@ -1309,6 +1336,7 @@ pub fn alloc_dist_obufs(
     let size = obsz + iov_sz + data_size;
     let data_off = obsz + iov_sz;
     let mut block = raw::ObufBlock::alloc(size, obsz, vlen, data_off);
+    let header = block.header();
     let (mut meta, _) = block.split();
     let fragment_size = if fragments > 1 {
         ERTS_DIST_FRAGMENT_SIZE
@@ -1318,10 +1346,13 @@ pub fn alloc_dist_obufs(
     let data_base = meta.data_base();
     let ec = TtbDistEncodeContext::new(obsz, false, vlen, fragment_size, data_base);
     for ix in 0..fragments {
-        // obuf[ix].eiov = &ctx->fragment_eiovs[ix].
-        meta.set_word(OBUF_SZ * ix, ec.fragment_eiovs + ERLIOVEC_SZ * ix);
+        let obuf = OBUF_SZ * ix;
+        let eiov = meta.base() + ec.fragment_eiovs + ERLIOVEC_SZ * ix;
+        meta.set_word(obuf + OBUF_BIN, header);
+        meta.set_word(obuf + OBUF_EIOV, eiov);
+        meta.set_word(obuf + OBUF_IGNORE_BUSY, usize::from(ignore_busy));
     }
-    (ErtsDistObufs { block, ignore_busy }, ec)
+    (ErtsDistObufs { block }, ec)
 }
 
 /// The fields of the send context the `ERTS_DSIG_SEND_PHASE_FIN` buffer setup reads.
@@ -1357,8 +1388,7 @@ impl ErtsDistObufs {
         ec: TtbDistEncodeContext,
         fin: DsigFin,
         extp: &mut usize,
-    ) -> Vec<ErtsDistOutputBuf> {
-        let ignore_busy = self.ignore_busy;
+    ) -> ErtsDistOutputBufs {
         let (mut meta, bin) = self.block.split();
         let data_base = meta.data_base();
         let mut fid = fin.fragments as u64;
@@ -1384,25 +1414,15 @@ impl ErtsDistObufs {
             let slot = (meta.word(eiov + EIOV_IOV) - ec.iov) / SYSIOVEC_SZ + 1;
             debug_assert_eq!(meta.iov_len(slot), 0);
             meta.set_own(slot, data_base + hdr, sz);
+            let iov = meta.base() + meta.word(eiov + EIOV_IOV);
+            let binv = meta.base() + meta.word(eiov + EIOV_BINV);
+            meta.set_word(eiov + EIOV_IOV, iov);
+            meta.set_word(eiov + EIOV_BINV, binv);
         }
         debug_assert!(fid == 1);
         // binv[1] and the data elements of the signal's own buffer get their references
         // now that the buffer is complete.
-        let mut bin = Some(self.block.into_shared());
-        (0..fin.fragments)
-            .map(|fix| {
-                let bin = if fix + 1 == fin.fragments {
-                    bin.take().expect("one reference per fragment")
-                } else {
-                    bin.as_ref().expect("one reference per fragment").clone()
-                };
-                ErtsDistOutputBuf {
-                    bin,
-                    obuf: OBUF_SZ * fix,
-                    ignore_busy,
-                }
-            })
-            .collect()
+        self.block.into_shared(fin.fragments)
     }
 }
 
@@ -1486,7 +1506,10 @@ mod tests {
             dhdr_ext_size,
             from,
         };
-        obuf.fin(ec, fin, &mut extp)
+        let mut queue = ErtsDistOutputQueue::default();
+        let mut obufs = obuf.fin(ec, fin, &mut extp);
+        obufs.enqueue(obufs.len(), &mut queue);
+        std::iter::from_fn(|| queue.pop_front()).collect()
     }
 
     /// `CONTEXT_REDS` (erl_vm.h).

@@ -23,6 +23,9 @@ use crate::{EthrEvent, InitOnceStatic, WaitResult};
 
 mod raw;
 
+/// The ethread rwmutex port shared by the runtime and allocator.
+pub mod rwmutex;
+
 pub use raw::{
     ErtsMtx, EthrMutex, EthrMutexGuard, erts_mtx_lock, erts_mtx_unlock, ethr_mutex_destroy,
     ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,

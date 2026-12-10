@@ -8,13 +8,12 @@
 //! decoder's (`arinsal_external::external_dist`); this module is the data the message layer
 //! frees (`erts_cleanup_messages`).
 
-use crate::monitor_link::MonLnkDist;
+use crate::monitor_link::MonLnkDistPtr;
 use crate::{Atom, DistEntryHead};
 use arinsal_alloc::raw::BinaryView;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
-use std::sync::Arc;
 
 pub use crate::raw::dist_ext::{
     DistEntryRef, DistExtCopy, DistExtFragment, ExternalHeader, dist_ext_words,
@@ -179,10 +178,9 @@ impl B2tValidation {
 pub struct ErtsDistExternal<'a, A: ?Sized = [MaybeUninit<Atom>]> {
     /// `dep`: the `DistEntry *` the signal arrived on, NULL for `erts_debug_dist_ext_to_term`.
     pub(crate) dep: Option<NonNull<DistEntryHead>>,
-    /// `mld`: `dep->mld` of the connection when `erts_prepare_dist_ext` ran. A copy does not
-    /// carry it: erts copies the pointer, but only the stack `ede` of `erts_net_message`
-    /// reads it.
-    pub mld: Option<Arc<MonLnkDist>>,
+    /// `mld`: borrowed under the entry lock by `erts_prepare_dist_ext`. Only the stack
+    /// `ede` of `erts_net_message` reads it, before its scheduler advances thread progress.
+    pub(crate) mld: Option<MonLnkDistPtr>,
     /// `data`: `data[0]` holds the bytes not yet decoded; a copy of a fragmented signal's
     /// first fragment has `data[0].frag_id` slots, the continuations stored at
     /// `data[data[0].frag_id - frag_id]` (`erts_dist_ext_frag`). A stack `ErtsDistExternal`
@@ -204,13 +202,19 @@ pub type ErtsDistExternalStack<'a> =
     ErtsDistExternal<'a, [MaybeUninit<Atom>; ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES]>;
 
 impl<'a> ErtsDistExternalStack<'a> {
+    /// Connection pointer borrowed by the scheduler handling the input packet.
+    // Port of erts/emulator/beam/dist.c (erts_net_message, ede.mld), OTP-29.1.1.
+    pub fn mld(&self) -> Option<MonLnkDistPtr> {
+        self.mld
+    }
+
     /// A stack `ErtsDistExternal` over the caller's `ede_data` (`ede.data = &ede_data`)
     /// received on `dep`: `heap_size = -1`, not yet sized.
     // Port of erts/emulator/beam/external.c (erts_prepare_dist_ext, erts_debug_dist_ext_to_term:
     // the `edep` fields), OTP-29.1.1.
     pub fn new(
         dep: Option<&'a DistEntryHead>,
-        mld: Option<Arc<MonLnkDist>>,
+        mld: Option<MonLnkDistPtr>,
         data: &'a mut ErtsDistExternalData<'a>,
         flags: u32,
         connection_id: u32,

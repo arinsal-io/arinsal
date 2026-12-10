@@ -1,6 +1,5 @@
 //! Unit tests of `arinsal_term` (`crates/term/src/raw.rs`), on the runtime of the one VM image.
 
-use arinsal_alloc::instances::{ThreadKind, register_thread};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::{SavedWordStack, WStackDefault, WordStack};
 use similar_asserts::assert_eq;
@@ -70,26 +69,28 @@ fn save_restore_transfers_a_grown_stack_block() {
 
 #[test]
 fn saved_word_stack_can_grow_and_be_destroyed_on_another_scheduler() {
-    arinsal_alloc::typed::configure(2, 0);
-    arinsal_erts_process::ssi::init_sched_sleep_info(2, 0);
-    register_thread(ThreadKind::Scheduler(1)).unwrap();
-    let mut default = WStackDefault::<2>::new();
-    let mut stack = WordStack::declare(&mut default);
-    stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
-    stack.push2(10, 20);
-    stack.push2(30, 40);
-    let mut saved = SavedWordStack::new();
-    stack.save(&mut saved);
+    use arinsal_vm::nif_test_support::{run_on_scheduler, start_test_schedulers};
 
-    let mut inline_default = WStackDefault::<2>::new();
-    let mut inline = WordStack::declare(&mut inline_default);
-    inline.change_allocator(ErtsAlcType::SAVED_ESTACK);
-    inline.push(7);
-    let mut saved_inline = SavedWordStack::new();
-    inline.save(&mut saved_inline);
+    start_test_schedulers(2);
+    let (mut saved, saved_inline) = run_on_scheduler(1, || {
+        let mut default = WStackDefault::<2>::new();
+        let mut stack = WordStack::declare(&mut default);
+        stack.change_allocator(ErtsAlcType::SAVED_ESTACK);
+        stack.push2(10, 20);
+        stack.push2(30, 40);
+        let mut saved = SavedWordStack::new();
+        stack.save(&mut saved);
 
-    std::thread::spawn(move || {
-        register_thread(ThreadKind::Scheduler(2)).unwrap();
+        let mut inline_default = WStackDefault::<2>::new();
+        let mut inline = WordStack::declare(&mut inline_default);
+        inline.change_allocator(ErtsAlcType::SAVED_ESTACK);
+        inline.push(7);
+        let mut saved_inline = SavedWordStack::new();
+        inline.save(&mut saved_inline);
+        (saved, saved_inline)
+    });
+
+    run_on_scheduler(2, move || {
         drop(saved_inline);
         let mut default = WStackDefault::<2>::new();
         let mut stack = WordStack::declare(&mut default);
@@ -99,9 +100,7 @@ fn saved_word_stack_can_grow_and_be_destroyed_on_another_scheduler() {
         for expected in [80, 70, 60, 50, 40, 30, 20, 10] {
             similar_asserts::assert_eq!(stack.pop_word(), expected);
         }
-    })
-    .join()
-    .unwrap();
+    });
 }
 
 #[test]

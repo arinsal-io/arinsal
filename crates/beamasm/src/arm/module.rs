@@ -1008,13 +1008,11 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:429-433, OTP-29.1.1
     pub fn emit_leave_frame(&mut self) {
         self.code.emit(|e| e.ldr_post(Gpr::x(30), E, 8));
-        crate::emit_validate_native_cursor(&mut self.code);
     }
 
     /// Emits a direct local call with an Erlang continuation on the stack.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:71-74, OTP-29.1.1
     pub fn call(&mut self, target: u32) {
-        crate::emit_validate_native_cursor(&mut self.code);
         let target_label = self.label(target);
         self.code.bl(target_label);
     }
@@ -1069,7 +1067,6 @@ impl BeamModuleAssembler {
     // `a.b(resolve_beam_label(CallTarget, disp128MB)); mark_unreachable();` of
     // instr_call.cpp:95-96,108-109 (emit_move_call_last).
     fn branch_to_label(&mut self, target: u32) {
-        crate::emit_validate_native_cursor(&mut self.code);
         let target = self.label(target);
         self.code.b(target);
         self.code.mark_unreachable();
@@ -1245,7 +1242,6 @@ impl BeamModuleAssembler {
     /// Emits a local tail call without pushing another continuation.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:118-123, OTP-29.1.1
     pub fn call_only(&mut self, target: u32) {
-        crate::emit_validate_native_cursor(&mut self.code);
         self.emit_leave_frame();
         let target = self.label(target);
         self.code.b(target);
@@ -1302,7 +1298,6 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:38-66 (emit_dispatch_return,
     // emit_return_do), OTP-29.1.1.
     pub fn emit_return_do(&mut self, set_i: bool) {
-        crate::emit_validate_native_cursor(&mut self.code);
         self.emit_leave_frame();
         if set_i || arinsal_alloc::erts_alcu_enable_code_atags() {
             // See emit_i_test_yield.

@@ -3,6 +3,7 @@
  * -DDRV_NAME / -DDRV_MAJOR overrides for load error cases. */
 #include <erl_driver.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -147,6 +148,15 @@ static ErlDrvSSizeT smoke_control(ErlDrvData data, unsigned int cmd, char *buf,
     case 8:
         set_port_control_flags(st->port, 0);
         return 0;
+    case 9: {
+        const char *known = erl_errno_id(EACCES);
+        const char *unknown = erl_errno_id(INT_MIN);
+        for (int eno = 2000; eno < 2016; eno++)
+            erl_errno_id(eno);
+        return snprintf(*rbuf, rlen, "%s,%s,%s,%s,%d,%d",
+                        known, erl_errno_id(0), erl_errno_id(ENOTSUP), unknown,
+                        known == erl_errno_id(EACCES), unknown == erl_errno_id(INT_MIN));
+    }
     default:
         return -1;
     }

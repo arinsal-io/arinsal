@@ -8,7 +8,7 @@ mod shadow;
 
 use crate::proc_create::raw::ErtsPSD;
 pub(crate) use arinsal_term::erl_nfunc_sched::{
-    ErtsNativeFunc, NativeFuncBox, NfuncPtr, code_word, container_func, i_beam_op_to_nfunc,
+    ErtsNativeFunc, NativeFuncBox, code_word, container_func, i_beam_op_to_nfunc,
 };
 use arinsal_term::{ErtsCodeMfa, ErtsCodePtr, Term};
 pub(crate) use raw::{nfunc_argv, nfunc_at};
@@ -160,17 +160,6 @@ pub(crate) fn i_is_call_nif(psd: &AtomicPtr<ErtsPSD>, i: usize) -> bool {
     nfunc_trap_wrapper(psd)
         .is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i().addr() == i)
         && code_word(i) == arinsal_term::OP_CALL_NIF_WWW
-}
-
-/// `erts_code_to_codemfa(c_p->i)` for `c_p->i` at the trampoline of the wrapper in use: the
-/// trampoline's own `info.mfa`, which a later erts_nfunc_schedule rewrites in place.
-pub(crate) fn trampoline_codemfa(psd: &AtomicPtr<ErtsPSD>, i: usize) -> Option<*const ErtsCodeMfa> {
-    if !i_is_call_nif(psd, i) && !i_is_call_bif(psd, i) {
-        return None;
-    }
-    Some(std::ptr::from_ref(
-        &nfunc_trap_wrapper(psd)?.get().trampoline.info.mfa,
-    ))
 }
 
 /// Whether `c_p->i` is the trampoline of the process's wrapper in use:

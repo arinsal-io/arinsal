@@ -11,8 +11,6 @@ use arinsal_term::{Atom, HashEntry, HashFunctions, HashValue, IndexEntry, IndexS
 
 use super::{Module, ModuleInstance};
 use crate::code_ix::ERTS_NUM_CODE_IX;
-use crate::natives::nif::ModuleNif;
-use std::sync::Arc;
 
 const MODULE_SIZE: i32 = 50;
 const MODULE_LIMIT: i32 = 64 * 1024;
@@ -88,24 +86,10 @@ pub(super) fn take_on_load(module: &Module) -> Option<ModuleInstance> {
     Some(instance)
 }
 
-pub(super) fn nif(instance: &ModuleInstance) -> Option<Arc<ModuleNif>> {
-    let lib = instance.nif.load(Ordering::Acquire);
-    if lib.is_null() {
-        return None;
-    }
-    // SAFETY: the caller holds the code permissions or reads the active current instance.
-    // The instance owns the raw strong reference until the old instance is purged.
-    unsafe {
-        Arc::increment_strong_count(lib);
-        Some(Arc::from_raw(lib))
-    }
-}
-
 pub(super) fn unload_nif(instance: &ModuleInstance) {
-    let lib = instance.nif.swap(std::ptr::null_mut(), Ordering::Relaxed);
-    if !lib.is_null() {
-        // SAFETY: purge owns the old-code write lock and consumes the instance's raw reference.
-        crate::natives::nif::unload_nif(unsafe { Arc::from_raw(lib) });
+    if let Some(lib) = instance.nif() {
+        crate::natives::nif::unload_nif(lib);
+        instance.nif.store(std::ptr::null_mut(), Ordering::Relaxed);
     }
 }
 

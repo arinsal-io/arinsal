@@ -85,6 +85,7 @@ pub fn init_db(schedulers: usize, db_spin_count: ErtsDbSpinCount) {
     if !META_NAME_TAB.load(Ordering::Acquire).is_null() {
         return;
     }
+    crate::db::match_spec::db_initialize_util();
     let user_requested = crate::db::USER_REQUESTED_DB_MAX_TABS.load(Ordering::Relaxed);
     let db_max_tabs = user_requested.max(DB_DEF_MAX_TABS);
     crate::db::DB_MAX_TABS.store(db_max_tabs, Ordering::Relaxed);

@@ -27,9 +27,7 @@ struct ErtsSystemCheckReq {
 pub(super) fn request_replies(esdp: &ErtsSchedulerData, reference: Term) {
     debug_assert_eq!(nc_heap_size(reference), REF_WORDS);
     let schedulers = esdp.scheduler_count();
-    let req_sched = esdp
-        .scheduler_id()
-        .expect("system check runs on a normal scheduler");
+    let req_sched = esdp.no();
     let req_ptr = Box::into_raw(Box::new(ErtsSystemCheckReq {
         proc: crate::erts_current_proc_ref(esdp),
         reference: Term::NON_VALUE,
@@ -66,8 +64,8 @@ unsafe fn reply_system_check(arg: *mut c_void) {
     // SAFETY: request_replies gives each recipient one reference to the shared request.
     let request = unsafe { &*ptr };
     crate::erts_get_scheduler_data(|esdp| {
-        let current = (esdp.scheduler_id() == Some(request.req_sched))
-            .then(|| request.proc.ptr().as_non_null().as_ptr());
+        let current =
+            (esdp.no() == request.req_sched).then(|| request.proc.ptr().as_non_null().as_ptr());
         Message::alloc_message_heap(
             &request.proc,
             current,

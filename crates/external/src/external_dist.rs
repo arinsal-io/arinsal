@@ -91,7 +91,7 @@ pub fn erts_prepare_dist_ext<'a>(
     match parsed {
         Ok(hdr_ext) => {
             // `edep->mld = dep->mld`, set while the entry is pending or connected.
-            let mld = entry.mld.clone();
+            let mld = entry.mld;
             debug_assert!(mld.is_some(), "a pending or connected entry has dep->mld");
             drop(entry);
             let mut flags = if hdr { ERTS_DIST_EXT_DFLAG_HDR } else { 0 };

@@ -15,7 +15,6 @@ use std::sync::atomic::Ordering;
 
 mod executor;
 pub(crate) mod executor_run;
-pub(crate) use executor_run::{XREG_POISON, xreg_poison_enabled};
 mod exit;
 mod gc;
 mod gc_roots;

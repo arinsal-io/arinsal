@@ -4,15 +4,16 @@
 //! macOS single-mapping path (task 3 of `priv-docs/arch/beamasm-port.md`).
 
 use core::fmt;
-#[cfg(not(target_os = "macos"))]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
+
+mod raw;
 
 const JIT_BLOCK_SIZE: usize = DEFAULT_CAPACITY;
-type JitPool = Arc<Mutex<Vec<Option<CodeMemory>>>>;
-static JIT_BLOCKS: OnceLock<JitPool> = OnceLock::new();
-#[cfg(not(target_os = "macos"))]
-static SINGLE_MAPPED: AtomicBool = AtomicBool::new(false);
+
+struct JitAllocator {
+    blocks: Vec<Option<CodeMemory>>,
+    single_mapped: bool,
+}
 
 unsafe extern "C" {
     #[cfg(target_os = "macos")]
@@ -143,7 +144,7 @@ pub struct CodeMemory {
     blocks: Vec<CodeBlock>,
     base_offset: usize,
     backing_index: usize,
-    backing: Option<JitPool>,
+    backing: Option<&'static Mutex<JitAllocator>>,
     free_ranges: Vec<CodeBlock>,
 }
 
@@ -164,12 +165,12 @@ impl CodeMemory {
 
         let page_size = get_page_size();
         let mapped_size = (capacity + (page_size - 1)) & !(page_size - 1);
-        let pools = JIT_BLOCKS
-            .get_or_init(|| Arc::new(Mutex::new(Vec::new())))
-            .clone();
-        let mut blocks = pools
+        let pool = raw::allocator();
+        let mut allocator = pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let single_mapped = allocator.single_mapped;
+        let blocks = &mut allocator.blocks;
         for (index, backing) in blocks.iter_mut().enumerate() {
             let Some(backing) = backing else {
                 continue;
@@ -179,7 +180,7 @@ impl CodeMemory {
                 Ok(block) => {
                     let ptr = backing.ptr.wrapping_add(block.offset);
                     let rw = backing.rw.wrapping_add(block.offset);
-                    return Ok(Self::from_shared(pools.clone(), index, block, ptr, rw));
+                    return Ok(Self::from_shared(pool, index, block, ptr, rw));
                 }
                 Err(ExecError::OutOfMemory { .. }) => continue,
                 Err(error) => return Err(error),
@@ -189,21 +190,27 @@ impl CodeMemory {
         // Port of erts/emulator/beam/jit/beam_jit_main.cpp:216 and
         // erts/emulator/asmjit/core/jitallocator.cpp (JitAllocator_new_block), OTP-29.1.1.
         let index = if let Some(index) = blocks.iter().position(Option::is_none) {
-            blocks[index] = Some(Self::new_mapping(JIT_BLOCK_SIZE.max(mapped_size))?);
+            blocks[index] = Some(Self::new_mapping(
+                JIT_BLOCK_SIZE.max(mapped_size),
+                single_mapped,
+            )?);
             index
         } else {
-            blocks.push(Some(Self::new_mapping(JIT_BLOCK_SIZE.max(mapped_size))?));
+            blocks.push(Some(Self::new_mapping(
+                JIT_BLOCK_SIZE.max(mapped_size),
+                single_mapped,
+            )?));
             blocks.len() - 1
         };
         let region = blocks[index].as_mut().expect("new JIT block was inserted");
         let block = region.allocate(mapped_size)?;
         let ptr = region.ptr.wrapping_add(block.offset);
         let rw = region.rw.wrapping_add(block.offset);
-        Ok(Self::from_shared(pools.clone(), index, block, ptr, rw))
+        Ok(Self::from_shared(pool, index, block, ptr, rw))
     }
 
     fn from_shared(
-        backing: JitPool,
+        backing: &'static Mutex<JitAllocator>,
         backing_index: usize,
         block: CodeBlock,
         ptr: *mut u8,
@@ -222,7 +229,7 @@ impl CodeMemory {
         }
     }
 
-    fn new_mapping(capacity: usize) -> Result<Self, ExecError> {
+    fn new_mapping(capacity: usize, single_mapped: bool) -> Result<Self, ExecError> {
         let page_size = get_page_size();
         let mapped_size = (capacity + (page_size - 1)) & !(page_size - 1);
 
@@ -242,16 +249,14 @@ impl CodeMemory {
 
         #[cfg(target_os = "macos")]
         let rw = ptr;
+        #[cfg(target_os = "macos")]
+        debug_assert!(single_mapped);
 
         #[cfg(not(target_os = "macos"))]
-        let (ptr, rw) = if SINGLE_MAPPED.load(Ordering::Relaxed) {
+        let (ptr, rw) = if single_mapped {
             linux_single_mapping(mapped_size)?
         } else {
-            linux_dual_mapping(mapped_size).or_else(|_| {
-                let mapped = linux_single_mapping(mapped_size)?;
-                SINGLE_MAPPED.store(true, Ordering::Relaxed);
-                Ok(mapped)
-            })?
+            linux_dual_mapping(mapped_size)?
         };
 
         Ok(Self {
@@ -522,7 +527,6 @@ impl CodeMemory {
         );
         let mut span = core::mem::ManuallyDrop::new(self);
         // The span itself stays with the allocator; its handle's own allocations go.
-        drop(span.backing.take());
         drop(core::mem::take(&mut span.blocks));
         drop(core::mem::take(&mut span.free_ranges));
         (span.ptr, span.rw)
@@ -536,14 +540,12 @@ impl CodeMemory {
     // Port of erts/emulator/asmjit/core/jitallocator.cpp:1128-1160 (JitAllocator::query),
     // OTP-29.1.1.
     pub unsafe fn from_raw(ptr: *const u8) -> Result<Self, ExecError> {
-        let pools = JIT_BLOCKS
-            .get()
-            .ok_or(ExecError::BlockNotFound(ptr as usize))?
-            .clone();
-        let blocks = pools
+        let pool = raw::allocator();
+        let allocator = pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (index, region) = blocks
+        let (index, region) = allocator
+            .blocks
             .iter()
             .enumerate()
             .find_map(|(index, region)| {
@@ -559,9 +561,8 @@ impl CodeMemory {
             .block_size(offset)
             .ok_or(ExecError::BlockNotFound(ptr as usize))?;
         let rw = region.rw.wrapping_add(offset);
-        drop(blocks);
         Ok(Self::from_shared(
-            pools,
+            pool,
             index,
             CodeBlock { offset, size },
             ptr.cast_mut(),
@@ -608,9 +609,10 @@ impl<F: Copy> Entry<'_, F> {
 impl Drop for CodeMemory {
     fn drop(&mut self) {
         if let Some(backing) = &self.backing {
-            let mut blocks = backing
+            let mut allocator = backing
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let blocks = &mut allocator.blocks;
             if let Some(region) = blocks[self.backing_index].as_mut() {
                 region.release(self.base_offset, self.capacity);
             }
@@ -674,52 +676,32 @@ impl Drop for JitWriteGuard {
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:155-243 (create_allocator, pick_allocator),
 // OTP-29.1.1.
 pub fn pick_allocator(single_map: bool) -> Result<(), ExecError> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = single_map;
-        Ok(())
+    let single_map = single_map || cfg!(target_os = "macos");
+    let (allocator, actual_single) = if single_map {
+        create_allocator(true).map_err(|_| ExecError::SingleMappingFailed)?
+    } else {
+        create_allocator(false).or_else(|_| create_allocator(true))?
+    };
+    if single_map && !actual_single {
+        return Err(ExecError::SingleMappingFailed);
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let pools = JIT_BLOCKS
-            .get_or_init(|| Arc::new(Mutex::new(Vec::new())))
-            .clone();
-        let mut blocks = pools
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !blocks.is_empty() {
-            return Ok(());
-        }
-        let page_size = get_page_size();
-        let mapped_size = (JIT_BLOCK_SIZE + (page_size - 1)) & !(page_size - 1);
-        let mapped = if single_map {
-            linux_single_mapping(mapped_size).map_err(|_| ExecError::SingleMappingFailed)?
-        } else {
-            linux_dual_mapping(mapped_size).or_else(|_| linux_single_mapping(mapped_size))?
-        };
-        let actual_single = mapped.0 == mapped.1;
-        if single_map && !actual_single {
-            // SAFETY: both views were just mapped with `mapped_size`.
-            unsafe {
-                libc::munmap(mapped.0.cast(), mapped_size);
-                libc::munmap(mapped.1.cast(), mapped_size);
-            }
-            return Err(ExecError::SingleMappingFailed);
-        }
-        SINGLE_MAPPED.store(actual_single, Ordering::Relaxed);
-        blocks.push(Some(CodeMemory {
-            ptr: mapped.0,
-            rw: mapped.1,
-            capacity: mapped_size,
-            used: 0,
-            blocks: Vec::new(),
-            base_offset: 0,
-            backing_index: 0,
-            backing: None,
-            free_ranges: Vec::new(),
-        }));
-        Ok(())
-    }
+    raw::init_allocator(allocator);
+    Ok(())
+}
+
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:155 (create_allocator), OTP-29.1.1.
+fn create_allocator(single_mapped: bool) -> Result<(JitAllocator, bool), ExecError> {
+    let mut block = CodeMemory::new_mapping(JIT_BLOCK_SIZE, single_mapped)?;
+    let span = block.allocate(1)?;
+    let actual_single = block.ptr == block.rw;
+    block.release(span.offset, span.size);
+    Ok((
+        JitAllocator {
+            blocks: vec![Some(block)],
+            single_mapped,
+        },
+        actual_single,
+    ))
 }
 
 /// One single-mapped anonymous RWX region of `size` bytes.

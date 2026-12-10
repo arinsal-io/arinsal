@@ -21,6 +21,7 @@ use super::{
     UnmanagedWakeupData, WAKEUP_DATA_SIZE, WakeupData, managed_no, perhaps_thr_prgr_data,
     return_tmp_thr_prgr_data, set_thr_prgr_data,
 };
+use crate::ethread::{ErtsTsdKey, erts_tsd_key_create};
 
 /// `ErtsAlcType_t`: the packed allocation type of [`crate::erl_alloc_types`].
 #[allow(non_camel_case_types)]
@@ -35,10 +36,15 @@ pub type ErtsFreeFn = unsafe fn(ErtsAlcType_t, NonNull<c_void>);
 // erl_thr_progress.c calls erts_alloc directly; erl_alloc.c sits in `arinsal_alloc`, above this
 // crate, and defines both symbols with the signatures checked below and at the definitions.
 unsafe extern "Rust" {
+    /// Allocate a word-aligned ERTS block of the given type.
     #[link_name = "erts_alloc"]
-    safe fn erts_alloc(type_: ErtsAlcType_t, size: usize) -> NonNull<c_void>;
+    pub safe fn erts_alloc(type_: ErtsAlcType_t, size: usize) -> NonNull<c_void>;
+    /// Free an ERTS block.
+    ///
+    /// # Safety
+    /// The block must come from `erts_alloc` with the same type and be unused after this call.
     #[link_name = "erts_free"]
-    fn erts_free(type_: ErtsAlcType_t, ptr: NonNull<c_void>);
+    pub fn erts_free(type_: ErtsAlcType_t, ptr: NonNull<c_void>);
 }
 
 const _: ErtsAllocFn = erts_alloc;
@@ -297,6 +303,21 @@ pub(super) static INTRNL: Internal = Internal {
     base: UnsafeCell::new(ptr::null_mut()),
 };
 
+static ERTS_THR_PRGR_DATA_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
+
+// Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_pre_init), OTP-29.1.1.
+pub(super) fn erts_thr_progress_pre_init() {
+    // SAFETY: erl_start calls pre-init before any thread can read intrnl.
+    unsafe { INTRNL.base.get().write(ptr::null_mut()) };
+    ERTS_THR_PRGR_DATA_KEY.init(erts_tsd_key_create("erts_thr_prgr_data_key"));
+    super::CURRENT.store(0, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub(super) fn erts_thr_prgr_data_key__() -> ErtsTsdKey {
+    *ERTS_THR_PRGR_DATA_KEY.get()
+}
+
 /// `erts_alloc_permanent_cache_aligned(type, size)`: a never-freed `erts_alloc` block whose
 /// start is moved up to the next cache line.
 // Port of erts/emulator/beam/erl_alloc.h:237 (erts_alloc_permanent_cache_aligned), OTP-29.1.1.
@@ -309,26 +330,17 @@ fn erts_alloc_permanent_cache_aligned(type_: ErtsAlcType_t, size: usize) -> NonN
 
 /// Allocate and initialize `intrnl`.
 // Port of erts/emulator/beam/erl_thr_progress.c:395 (erts_thr_progress_init), OTP-29.1.1.
-pub(super) fn erts_thr_progress_init(schedulers: usize, managed: usize, unmanaged: usize) {
-    let (internal, _) = Internal::alloc(schedulers, managed, unmanaged);
-    // SAFETY: erl_start runs erts_thr_progress_init once, before it starts any thread that
-    // reads `intrnl` (thread creation orders this write before their reads).
-    let intrnl = unsafe { &mut *INTRNL.base.get() };
-    assert!(
-        intrnl.is_null(),
-        "thread progress is initialized once per OS process (erts_thr_progress_init): \
-         one runtime per process"
-    );
-    *intrnl = internal.base();
+pub(super) fn erts_thr_progress_init(schedulers: usize, managed: usize, unmanaged: usize) -> usize {
+    INTRNL.init(schedulers, managed, unmanaged)
 }
 
-// SAFETY: Each registrant writes its own callback record before publication. The unmanaged
-// argument is atomic once published. Other shared writes use atomics.
+// SAFETY: erl_start initializes the pointer before creating any readers. Each registrant writes
+// its callback record before publication. Shared writes after publication use atomics.
 unsafe impl Sync for Internal {}
 
 impl Internal {
-    /// The initialized block and its size.
-    fn alloc(schedulers: usize, managed: usize, unmanaged: usize) -> (Self, usize) {
+    /// Initialize the block in place and return its size.
+    fn init(&self, schedulers: usize, managed: usize, unmanaged: usize) -> usize {
         let managed_count = u32::try_from(managed).expect("managed thread count fits in u32");
         let unmanaged_count = u32::try_from(unmanaged).expect("unmanaged thread count fits in u32");
         let schedulers = u32::try_from(schedulers).expect("scheduler count fits in u32");
@@ -362,21 +374,20 @@ impl Internal {
         let layout = layout.pad_to_align();
 
         let base = erts_alloc_permanent_cache_aligned(ERTS_ALC_T_THR_PRGR_IDATA, layout.size());
-        let internal = Internal {
-            base: UnsafeCell::new(base.as_ptr()),
-        };
-        let thr = internal.at::<Slot>(thr);
-        let callbacks_ptr = internal.at::<CallbackSlot>(callbacks);
+        // SAFETY: No reader exists until erl_start has initialized the entire block.
+        unsafe { self.base.get().write(base.as_ptr()) };
+        let thr = self.at::<Slot>(thr);
+        let callbacks_ptr = self.at::<CallbackSlot>(callbacks);
         let managed_data = std::array::from_fn(|ix| {
-            internal.at::<AtomicU32>(managed_wakeup + ix * managed_wakeup_stride)
+            self.at::<AtomicU32>(managed_wakeup + ix * managed_wakeup_stride)
         });
         let unmanaged_data = std::array::from_fn(|ix| {
-            internal.at::<UnmanagedWakeupHeader>(unmanaged_wakeup + ix * unmanaged_wakeup_stride)
+            self.at::<UnmanagedWakeupHeader>(unmanaged_wakeup + ix * unmanaged_wakeup_stride)
         });
         // SAFETY: The regions were laid out for these exact types and counts. No view has
         // escaped. Each pointer is initialized before it can be read or dropped.
         unsafe {
-            internal.at::<InternalHeader>(0).write(InternalHeader {
+            self.at::<InternalHeader>(0).write(InternalHeader {
                 misc: Misc {
                     lflgs: AtomicU32::new(LFLG_NO_LEADER),
                     block_count: AtomicU32::new(BC_FLG_NOT_BLOCKING | managed_count),
@@ -430,7 +441,7 @@ impl Internal {
                 }
             }
         }
-        (internal, layout.size())
+        layout.size()
     }
 
     /// The block's address.
@@ -446,7 +457,6 @@ impl Internal {
 
     #[inline(always)]
     fn header(&self) -> &InternalHeader {
-        debug_assert!(!self.base().is_null(), "erts_thr_progress_init ran");
         // SAFETY: erl_start runs erts_thr_progress_init before any thread uses thread progress;
         // from then on offset zero holds the initialized header of the never-freed block.
         unsafe { &*self.at(0) }
@@ -722,7 +732,8 @@ pub(super) mod test_registrations {
 #[test]
 fn internal_regions_use_erts_cache_line_boundaries() {
     crate::test_early_init();
-    let (internal, size) = Internal::alloc(16, 31, 1025);
+    let size = erts_thr_progress_init(16, 31, 1025);
+    let internal = &INTRNL;
     let header = internal.header();
     let base = internal.base().addr();
     let end = base + size;
@@ -1831,7 +1842,7 @@ pub struct InitOnceStatic<T>(UnsafeCell<std::mem::MaybeUninit<T>>);
 unsafe impl<T: Send + Sync> Sync for InitOnceStatic<T> {}
 
 impl<T> InitOnceStatic<T> {
-    /// Uninitialised storage, as a zeroed C static before its init function runs.
+    /// Storage written by the owning erts init function before its first read.
     pub const fn new() -> Self {
         Self(UnsafeCell::new(std::mem::MaybeUninit::uninit()))
     }
@@ -1842,13 +1853,13 @@ impl<T> InitOnceStatic<T> {
         Self(UnsafeCell::new(std::mem::MaybeUninit::new(value)))
     }
 
-    /// The init function's write of the static.
+    /// Write the static during its owning init function, before creating reader threads.
     pub fn init(&self, value: T) {
         // SAFETY: the single init call precedes every reader (see the `Sync` impl).
         unsafe { self.0.get().write(std::mem::MaybeUninit::new(value)) };
     }
 
-    /// The initialised value, at the same address for the emulator lifetime.
+    /// Read the static after its owning init function has run.
     #[inline(always)]
     pub fn get(&'static self) -> &'static T {
         // SAFETY: `init` ran during startup before any reader.

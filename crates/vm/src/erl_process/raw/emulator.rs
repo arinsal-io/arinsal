@@ -18,6 +18,13 @@ extern "Rust" fn erts_get_scheduler_id() -> usize {
 }
 const _: arinsal_erts_process::raw::emulator::ErtsGetSchedulerIdFn = erts_get_scheduler_id;
 
+// Port of erts/emulator/beam/erl_process.c (erts_no_schedulers), OTP-29.1.1.
+#[unsafe(no_mangle)]
+extern "Rust" fn erts_no_schedulers() -> usize {
+    crate::erl_process::erts_no_schedulers()
+}
+const _: arinsal_nif::ErtsNoSchedulersFn = erts_no_schedulers;
+
 #[unsafe(no_mangle)]
 extern "Rust" fn erts_current_scheduler_type() -> SchedulerType {
     sched_data_key::current_scheduler_type()
@@ -201,7 +208,7 @@ mod tests {
         // A thread without scheduler data: `am_system`, THE_NON_VALUE.
         assert_eq!(erts_current_alloc_origin(false, AM_SYSTEM), (AM_SYSTEM, 0));
 
-        let _key = crate::sched_data_key::SchedDataKey::set(esdp);
+        crate::sched_data_key::set_sched_data(esdp);
         assert_eq!(erts_current_alloc_origin(false, AM_SYSTEM), (AM_SYSTEM, 0));
         esdp.current_process.set(current_process);
         assert_eq!(

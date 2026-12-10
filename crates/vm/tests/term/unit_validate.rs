@@ -1,24 +1,20 @@
 //! Unit tests of `arinsal_term::validate` (the heap pointer checks), on the runtime of the one VM
 //! image.
 
+#[cfg(feature = "validate-terms")]
+use arinsal_term::VecHeap;
 use arinsal_term::validate::{active, check_if_active, check_term};
-use arinsal_term::{ProcessHeap, Term, TermBuilder, VecHeap};
+use arinsal_term::{ProcessHeap, Term, TermBuilder};
 
-/// Turn the checker on (`ARINSAL_VALIDATE=1`) before the runtime boots, so the stable literal
-/// areas the runtime creates are recorded.
+/// Boot with the checker on so the runtime's stable literal areas are recorded.
+#[cfg(feature = "validate-terms")]
 fn start_with_active_checker() {
-    // SAFETY: the variable is set before the runtime starts any thread of this test process
-    // (nextest runs one test per process) and before the checker first reads it.
-    unsafe { std::env::set_var("ARINSAL_VALIDATE", "1") };
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     assert!(active());
 }
 
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "the checker exists in debug builds or with the validate-terms feature"
-)]
+#[cfg(feature = "validate-terms")]
 fn immediates_and_heap_pointers_pass() {
     start_with_active_checker();
     let mut heap = ProcessHeap::with_words(64);
@@ -31,10 +27,7 @@ fn immediates_and_heap_pointers_pass() {
 }
 
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "the checker exists in debug builds or with the validate-terms feature"
-)]
+#[cfg(feature = "validate-terms")]
 fn literal_and_fragment_pointers_pass() {
     start_with_active_checker();
     let mut literals = VecHeap::new();

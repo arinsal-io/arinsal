@@ -167,6 +167,7 @@ impl Drop for DistEntryRef {
 /// `attab.size`.
 pub struct DistExtCopy<'a> {
     dep: Option<DistEntryRef>,
+    mld: Option<crate::monitor_link::MonLnkDistPtr>,
     data: &'a ErtsDistExternalData<'a>,
     flags: u32,
     connection_id: u32,
@@ -182,6 +183,7 @@ impl<'a> DistExtCopy<'a> {
     pub fn new(edep: &'a ErtsDistExternal<'_>) -> Self {
         Self {
             dep: edep.dep().map(DistEntryRef::retain),
+            mld: edep.mld,
             data: edep.data(),
             flags: edep.flags(),
             connection_id: edep.connection_id,
@@ -261,7 +263,7 @@ impl ExternalHeader {
             ptr::addr_of_mut!((*edep).flags).write(copy.flags);
             ptr::addr_of_mut!((*edep).connection_id).write(copy.connection_id);
             ptr::addr_of_mut!((*edep).heap_size).write(copy.heap_size);
-            ptr::addr_of_mut!((*edep).mld).write(None);
+            ptr::addr_of_mut!((*edep).mld).write(copy.mld);
             let attab = ptr::addr_of_mut!((*edep).attab);
             ptr::addr_of_mut!((*attab).size).write(size as u32);
             ptr::addr_of_mut!((*attab).atom)
@@ -478,15 +480,29 @@ impl DistExtFragment {
     /// `erts_get_dist_ext(hfrag)` from now on.
     // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
     pub fn into_message_data(self) -> MessageData {
+        MessageData::heap_frag(self.into_fragment())
+    }
+
+    /// Transfer the control heap to an inline-reason exit signal. The external descriptor
+    /// is no longer used once the reason has been decoded from the control tuple.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (send_gen_exit_signal: hfrag->next),
+    // OTP-29.1.1.
+    pub fn into_control_fragment(self) -> NodeFragment {
+        let fragment = self.into_fragment();
+        free_dist_ext_copy(fragment.header_ptr());
+        fragment
+    }
+
+    fn into_fragment(self) -> NodeFragment {
         let mut this = ManuallyDrop::new(self);
-        // SAFETY: this owner is suppressed; the buffer moves to the message data once.
+        // SAFETY: this owner is suppressed; the buffer and descriptor move together once.
         let fragment = unsafe { ManuallyDrop::take(&mut this.fragment) };
         assert_eq!(
             dist_ext_ptr(fragment.header_ptr()),
             this.edep.cast::<u64>(),
             "the descriptor follows the used words"
         );
-        MessageData::heap_frag(fragment)
+        fragment
     }
 }
 

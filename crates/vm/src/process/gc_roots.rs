@@ -26,7 +26,7 @@ impl CP<'_> {
         live_hf_end: usize,
         objv: arinsal_term::GcRootRange<'_>,
         extra: &mut [Term],
-        min_free: usize,
+        need_and_max_young_gen_usage: (usize, usize),
         hibernate: bool,
         fcalls: i32,
     ) -> arinsal_term::GcStats {
@@ -39,7 +39,14 @@ impl CP<'_> {
                 false,
             );
         }
-        let stats = self.collect_roots_inner(live_hf_end, objv, extra, min_free, hibernate, fcalls);
+        let stats = self.collect_roots_inner(
+            live_hf_end,
+            objv,
+            extra,
+            need_and_max_young_gen_usage,
+            hibernate,
+            fcalls,
+        );
         // Port of erts/emulator/beam/erl_gc.c:851-864 (garbage_collect), OTP-29.1.1.
         if dirty {
             if stats.major_collections != 0 {
@@ -61,19 +68,10 @@ impl CP<'_> {
         live_hf_end: usize,
         objv: arinsal_term::GcRootRange<'_>,
         extra: &mut [Term],
-        min_free: usize,
+        (min_free, max_young_gen_usage): (usize, usize),
         hibernate: bool,
         fcalls: i32,
     ) -> arinsal_term::GcStats {
-        if crate::xreg_poison_enabled() {
-            let terms = objv.terms(&self.heap().abi.def_arg_reg);
-            if let Some(register) = terms.iter().position(|term| *term == crate::XREG_POISON) {
-                panic!(
-                    "xreg poison: GC roots dead register x{register} (live_x={})",
-                    terms.len()
-                );
-            }
-        }
         // Port of erts/emulator/beam/erl_gc.c:780-785 (garbage_collect delays when disabled,
         // delayed or exiting), OTP-29.1.1.
         if !hibernate
@@ -85,31 +83,30 @@ impl CP<'_> {
                 ..arinsal_term::GcStats::default()
             };
         }
-        if !hibernate && let Some(reds_left) = self.delay_for_dirty_gc(min_free, fcalls) {
-            return arinsal_term::GcStats {
-                reductions: reds_left,
-                ..arinsal_term::GcStats::default()
+        // Port of erts/emulator/beam/erl_gc.c:787-792 (garbage_collect), OTP-29.1.1.
+        // The dirty decision and the collector use the same young-generation usage.
+        // Sizing an attached external message can log corrupt data and kill the connection.
+        let mut ext_msg_usage = 0;
+        let ygen_usage = if hibernate {
+            self.heap().young_gen_usage()
+        } else {
+            let size = if max_young_gen_usage == 0 {
+                Process::young_gen_usage(self.heap_mut(), &mut ext_msg_usage)
+            } else {
+                max_young_gen_usage
             };
-        }
+            if let Some(reds_left) = self.delay_for_dirty_gc(size, min_free, fcalls) {
+                return arinsal_term::GcStats {
+                    reductions: reds_left,
+                    ..arinsal_term::GcStats::default()
+                };
+            }
+            size
+        };
         // Port of erts/emulator/beam/erl_gc.c:800-937 (garbage_collect switches to GC before
         // collection setup and restores the saved state after the collection), OTP-29.1.1.
         let _msacc = crate::erts_msacc_push_and_set_state(crate::MsaccState::Gc);
         crate::proc_create::raw::set_proc_state_gc(self.as_ptr(), true);
-        // Port of erts/emulator/beam/erl_gc.c:790 (`garbage_collect`:
-        // `ygen_usage = young_gen_usage(p, &ext_msg_usage)`), OTP-29.1.1: the usage is taken
-        // before `trace_gc`, so the words a tracer call leaves in `p->mbuf_sz` do not size the
-        // new heap. With `FS_ON_HEAP_MSGQ` it counts the attached data of the queued messages
-        // (erl_gc.c:616), which the collection moves onto the heap (erl_gc.c:1500-1501 and
-        // 1947-1948).
-        let on_heap_msgq = !hibernate
-            && self.heap().abi.sig_qs.flags & arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ
-                != 0;
-        let message_words = if on_heap_msgq {
-            MessageQueue::new(&mut self.heap_mut().abi.sig_qs).gc_attached_words()
-        } else {
-            0
-        };
-        let ygen_usage = self.heap().young_gen_usage() + message_words;
         // Port of erts/emulator/beam/erl_gc.c:832-901 (`trace_gc` around minor/major collections), OTP-29.1.1.
         let traced = self
             .process()
@@ -155,7 +152,9 @@ impl CP<'_> {
             } else {
                 0
             };
-            let checks = self.heap().max_heap_collection_checks(min_free, ygen_usage);
+            let checks = self
+                .heap()
+                .max_heap_collection_checks(min_free + ext_msg_usage, ygen_usage);
             let exceeded = [Some(checks.0), checks.1]
                 .into_iter()
                 .flatten()
@@ -191,7 +190,7 @@ impl CP<'_> {
             heap.collect_with_root_slots(
                 &mut roots,
                 &mut extra_rootset,
-                min_free,
+                min_free + ext_msg_usage,
                 (live_hf_end, ygen_usage),
             )
         };
@@ -210,12 +209,11 @@ impl CP<'_> {
     /// reduction check (`i_test_yield`, a light BIF entry, a call).
     // Port of erts/emulator/beam/erl_gc.c:780-792 (garbage_collect), 688-715
     // (check_for_possibly_long_gc) and 500-603 (delay_garbage_collection), OTP-29.1.1.
-    fn delay_for_dirty_gc(&mut self, need: usize, fcalls: i32) -> Option<u32> {
+    fn delay_for_dirty_gc(&mut self, size: usize, need: usize, fcalls: i32) -> Option<u32> {
         // A dirty scheduler collects in place.
         if crate::current_scheduler_type().is_dirty() {
             return None;
         }
-        let size = Process::young_gen_usage(self.heap_mut());
         let major = self.heap().collection_is_major();
         if self.check_for_possibly_long_gc(size, major) {
             return Some(self.delay_garbage_collection(need, fcalls));
@@ -240,10 +238,10 @@ impl CP<'_> {
 
 impl Process {
     // Port of erts/emulator/beam/erl_gc.c:606 (young_gen_usage), OTP-29.1.1.
-    pub(crate) fn young_gen_usage(heap: &mut ProcessHeap) -> usize {
+    pub(crate) fn young_gen_usage(heap: &mut ProcessHeap, ext_msg_usage: &mut usize) -> usize {
         let msg_words =
             if heap.abi.sig_qs.flags & arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ != 0 {
-                MessageQueue::new(&mut heap.abi.sig_qs).gc_attached_words()
+                MessageQueue::new(&mut heap.abi.sig_qs).gc_attached_words(ext_msg_usage)
             } else {
                 0
             };

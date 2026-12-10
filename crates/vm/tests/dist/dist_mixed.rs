@@ -531,6 +531,96 @@ fn dist_fragment_sequences_interleave_and_cleanup_matches_otp() {
     assert!(arinsal.contains(expected), "{arinsal}");
 }
 
+/// dist.c erts_net_message accepts the token field as supplied and keeps the original
+/// control fragment when dispatching an exit with an inline reason.
+#[test]
+fn dist_inline_exit_and_trace_token_match_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        N = inline_exit_controller@localhost,
+        Flags = element(2, erts_internal:get_dflags()) bor 1,
+        Me = self(),
+        process_flag(trap_exit, true),
+        NodeBin = atom_to_binary(N),
+        NodeSize = byte_size(NodeBin),
+        Remote = binary_to_term(<<131,88,100,NodeSize:16,NodeBin/binary,7:32,0:32,1:32>>),
+        Reason = {inline_reason, lists:seq(1,128)},
+        {Dead, Ref} = spawn_monitor(fun() -> ok end),
+        receive {'DOWN',Ref,process,Dead,normal} -> ok after 10000 -> exit(no_down) end,
+        C = spawn(fun() ->
+            _ = erts_internal:new_connection(N),
+            D = erlang:setnode(N,self(),{Flags,1}),
+            ok = erlang:dist_ctrl_input_handler(D,self()),
+            Send = fun(Seq, To) ->
+                <<131,Body/binary>> = term_to_binary({8,Remote,To,Reason}),
+                ok = erlang:dist_ctrl_put_data(D, <<131,69,Seq:64,1:64,0,Body/binary>>)
+            end,
+            Send(1, Dead),
+            Send(2, Me),
+            <<131,Control/binary>> = term_to_binary({12,'',Me,undefined}),
+            <<131,Payload/binary>> = term_to_binary(token_field_consumed),
+            ok = erlang:dist_ctrl_put_data(D, <<131,68,0,Control/binary,Payload/binary>>),
+            receive stop -> ok end
+        end),
+        receive {'EXIT',Remote,Reason} -> ok after 10000 -> exit(no_inline_exit) end,
+        receive token_field_consumed -> ok after 10000 -> exit(no_traced_message) end,
+        C ! stop,
+        io:format("DIST_MIXED_OK inline exit and trace token~n")
+    "#;
+    let expected = "DIST_MIXED_OK inline exit and trace token";
+    let otp = otp_eval("inline_exit_cookie", expression);
+    assert!(otp.contains(expected), "{otp}");
+    let arinsal = arinsal_eval("inline_exit_cookie", &short_hostname(), expression);
+    assert!(arinsal.contains(expected), "{arinsal}");
+}
+
+/// dist.c erts_net_message logs the decoded control with %.200T before taking the
+/// connection down. Exercise a fragmented control so the formatter needs the live fragment.
+#[test]
+fn dist_invalid_control_logs_and_disconnects_like_otp() {
+    let _serial = serial_test();
+    let expression = r#"
+        N = invalid_ctl_controller@localhost,
+        Flags = element(2, erts_internal:get_dflags()) bor 1,
+        ok = logger:add_primary_filter(capture_invalid_control,
+            {fun(#{level := error, msg := {"~s~n",[Text]}}, To) ->
+                    case lists:prefix("Invalid distribution message: ",Text) of
+                        true -> To ! {logged,Text}, stop;
+                        false -> ignore
+                    end;
+                (_,_) -> ignore end, self()}),
+        ok = net_kernel:monitor_nodes(true),
+        C = spawn(fun() ->
+            _ = erts_internal:new_connection(N),
+            D = erlang:setnode(N,self(),{Flags,1}),
+            ok = erlang:dist_ctrl_input_handler(D,self()),
+            Control = {0,lists:seq(100,400)},
+            <<131,Body/binary>> = term_to_binary(Control),
+            ok = erlang:dist_ctrl_put_data(D, <<131,69,1:64,1:64,0,Body/binary>>),
+            receive stop -> ok end
+        end),
+        receive {nodeup,N} -> ok after 10000 -> exit(no_nodeup) end,
+        receive {nodedown,N} -> ok after 10000 -> exit(no_nodedown) end,
+        receive {logged,Text} -> io:format("DIST_MIXED_OK ~w~n", [Text])
+        after 10000 -> exit(no_invalid_control_log) end,
+        C ! stop
+    "#;
+    let result = |output: String| {
+        output
+            .lines()
+            .find(|line| line.starts_with("DIST_MIXED_OK "))
+            .expect("the logger captured the invalid control")
+            .to_owned()
+    };
+    let otp = result(otp_eval("invalid_ctl_cookie", expression));
+    let arinsal = result(arinsal_eval(
+        "invalid_ctl_cookie",
+        &short_hostname(),
+        expression,
+    ));
+    assert_eq!(arinsal, otp);
+}
+
 /// A corrupted payload (with and without an atom translation table), a corrupted
 /// distribution header and a packet without `VERSION_MAGIC` from a process controller log the
 /// warning and error texts of external.c (`bad_dist_ext`, `erts_prepare_dist_ext`) and take the
@@ -2023,6 +2113,69 @@ fn local_eval(arinsal: bool, distributed: bool, expression: &str, marker: &str) 
             String::from_utf8_lossy(&output.stderr)
         ),
     }
+}
+
+#[test]
+fn dist_ctrl_get_data_preserves_fifo_across_queue_handoffs() {
+    let _serial = serial_test();
+    let expression = r#"
+        N = dist_fifo_controller@localhost,
+        %% Disable atom-cache headers and fragmentation to decode the pass-through packets.
+        Flags = element(2, erts_internal:get_dflags()) band bnot 16#802000,
+        Parent = self(),
+        Controller = spawn(fun() ->
+            Kernel = whereis(net_kernel),
+            Kernel ! {self(), {accept_pending, node(), N, hidden}},
+            receive {Kernel, {accept_pending, ok}} -> ok
+            after 10000 -> exit(no_pending_connection) end,
+            D = erlang:setnode(N, self(), {Flags, 1}),
+            ok = erlang:dist_ctrl_input_handler(D, self()),
+            Address = {net_address, undefined, "localhost", tcp, inet},
+            Kernel ! {self(), {nodeup, N, Address, hidden, false}},
+            receive {Kernel, inserted, _} -> ok
+            after 10000 -> exit(no_inserted_connection) end,
+            false = erlang:dist_ctrl_set_opt(D, get_size, true),
+            Parent ! {controller_ready, self()},
+            (fun Drain() ->
+                receive
+                    {take, Ref} ->
+                        Data = case erlang:dist_ctrl_get_data(D) of
+                            none -> none;
+                            {Size, Iovec} ->
+                                <<112, Terms/binary>> = iolist_to_binary(Iovec),
+                                Size = 1 + byte_size(Terms),
+                                {_, Used} = binary_to_term(Terms, [used]),
+                                binary_to_term(binary:part(Terms, Used, byte_size(Terms) - Used))
+                        end,
+                        Parent ! {Ref, Data},
+                        Drain();
+                    stop -> ok
+                end
+            end)()
+        end),
+        receive {controller_ready, Controller} -> ok
+        after 10000 -> exit(no_controller) end,
+        Take = fun() ->
+            Ref = make_ref(),
+            Controller ! {take, Ref},
+            receive {Ref, Data} -> Data after 10000 -> exit(no_data) end
+        end,
+        {sink, N} ! 1,
+        {sink, N} ! 2,
+        A = Take(),
+        {sink, N} ! 3,
+        B = Take(),
+        C = Take(),
+        Empty = Take(),
+        {sink, N} ! 4,
+        D = Take(),
+        Last = Take(),
+        Controller ! stop,
+        io:format("QUEUE_FIFO ~w~n", [{A, B, C, Empty, D, Last}])
+    "#;
+    let expected = local_eval(false, true, expression, "QUEUE_FIFO");
+    assert_eq!(expected, "QUEUE_FIFO {1,2,3,none,4,none}");
+    assert_eq!(local_eval(true, true, expression, "QUEUE_FIFO"), expected);
 }
 
 #[test]

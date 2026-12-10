@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::drv::ports::{PortExecution, PortRunQueue};
 
 use crate::drv::{CALLBACK_VREDS, CONTEXT_REDS, Port, REDS_EXECUTE};
+use crate::erl_process::sched_data_key::erts_proc_sched_data_addr;
 use crate::port::drv_sig::ProcSigData;
 
 mod intrusive;
@@ -240,7 +241,7 @@ impl ImmCall<'_> {
         // erts_port_release(prt).
         drop(self);
         if let Some(c_p) = c_p {
-            crate::erts_get_scheduler_data(|esdp| {
+            erts_proc_sched_data_addr(c_p.process().scheduler_data().addr(), |esdp| {
                 debug_assert_eq!(esdp.current_port.get(), port);
                 esdp.current_port.set(std::ptr::null());
             });
@@ -839,7 +840,7 @@ impl Port {
                 let reds_left_in = crate::natives::erl_bif_lists::bif_reds_left(c_p) as i32;
                 c_p.process().erts_proc_unlock_main();
                 // Port of erts/emulator/beam/io.c:995-996 (`try_imm_drv_call`), OTP-29.1.1.
-                crate::erts_get_scheduler_data(|esdp| {
+                erts_proc_sched_data_addr(c_p.process().scheduler_data().addr(), |esdp| {
                     debug_assert!(esdp.current_port.get().is_null());
                     esdp.current_port.set(self.as_port_head());
                 });

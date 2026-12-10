@@ -289,7 +289,7 @@ fn is_tracer_ref_enabled(
 // Port of erts/emulator/beam/erl_trace.c (is_tracer_ref_enabled: `esdp &&
 // !ERTS_SCHEDULER_IS_DIRTY(esdp)`), OTP-29.1.1.
 fn may_remove_tracer_ref() -> bool {
-    crate::current_normal_scheduler().is_some()
+    crate::erts_get_scheduler_id() != 0
 }
 
 /// The references of `pid` whose tracer is still there. A dead tracer's reference is deleted on

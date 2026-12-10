@@ -8,6 +8,7 @@ use arinsal_term::{
     Atom, EStack, HeapAlloc, Identity, MagicBin, Term, TermBuilder, TermKind, VecHeap, atoms, cmp,
     copy_term, exact_eq, global_atoms,
 };
+use arinsal_thr_progress::InitOnceStatic;
 use std::collections::HashMap;
 mod dmc;
 mod pam;
@@ -508,23 +509,46 @@ fn variable(term: Term) -> Option<usize> {
 // Port of erts/emulator/beam/erl_db_util.c (ERTS_DB_STACK_MARGIN), OTP-29.1.1.
 const ERTS_DB_STACK_MARGIN: usize = std::mem::size_of::<usize>() * 1024;
 
+static STACK_GUARD: InitOnceStatic<fn(usize) -> bool> = InitOnceStatic::new();
+
+// Port of erts/emulator/beam/erl_db_util.c (db_initialize_util), OTP-29.1.1.
+pub(in crate::db) fn db_initialize_util() {
+    use arinsal_alloc::ethr;
+    raw::match_pseudo_process_init();
+    STACK_GUARD.init(
+        if ethr::erts_check_if_stack_grows_downwards(ethr::stack_marker()) {
+            stack_guard_downwards
+        } else {
+            stack_guard_upwards
+        },
+    );
+}
+
 /// Whether the native stack of the current thread is within `ERTS_DB_STACK_MARGIN` of
 /// `limit` (`erts_get_stacklimit()`), at which point the compiler gives up with
 /// `system_limit`.
-// Port of erts/emulator/beam/erl_db_util.c (stack_guard_downwards, stack_guard_upwards and
-// the choice between them in db_initialize_util), OTP-29.1.1.
-#[inline(never)]
 pub(in crate::db) fn stack_guard(limit: usize) -> bool {
+    STACK_GUARD.get()(limit)
+}
+
+// Port of erts/emulator/beam/erl_db_util.c (stack_guard_downwards), OTP-29.1.1.
+#[inline(never)]
+fn stack_guard_downwards(limit: usize) -> bool {
     use arinsal_alloc::ethr;
-    static DOWNWARDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let downwards =
-        *DOWNWARDS.get_or_init(|| ethr::erts_check_if_stack_grows_downwards(ethr::stack_marker()));
-    let c = ethr::stack_marker();
-    if downwards {
-        ethr::erts_check_below_limit(c, limit.wrapping_add(ERTS_DB_STACK_MARGIN))
-    } else {
-        ethr::erts_check_above_limit(c, limit.wrapping_sub(ERTS_DB_STACK_MARGIN))
-    }
+    ethr::erts_check_below_limit(
+        ethr::stack_marker(),
+        limit.wrapping_add(ERTS_DB_STACK_MARGIN),
+    )
+}
+
+// Port of erts/emulator/beam/erl_db_util.c (stack_guard_upwards), OTP-29.1.1.
+#[inline(never)]
+fn stack_guard_upwards(limit: usize) -> bool {
+    use arinsal_alloc::ethr;
+    ethr::erts_check_above_limit(
+        ethr::stack_marker(),
+        limit.wrapping_sub(ERTS_DB_STACK_MARGIN),
+    )
 }
 
 impl MatchProgram {
@@ -1022,12 +1046,10 @@ impl MatchRunner<'_> {
         Result<Option<Term>, EtsError>,
         &mut raw::ErtsMatchPseudoProcess,
     ) {
-        let esdp = self.mpsp.esdp();
         let mpsp = self.mpsp.get_mut();
         let outcome = pam::db_prog_match(
             c_p,
             self_,
-            esdp,
             self.text,
             mpsp,
             (

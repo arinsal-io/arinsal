@@ -266,15 +266,15 @@ static AM: InitOnceStatic<InetAtoms> = InitOnceStatic::new();
 // Port of erts/emulator/drivers/common/inet_drv.c (inet_init: INIT_ATOM), OTP-29.1.1.
 fn init_atoms() {
     AM.init(InetAtoms {
-        inet_reply: crate::atom_cache::put("inet_reply"),
-        udp_passive: crate::atom_cache::put("udp_passive"),
-        udp_error: crate::atom_cache::put("udp_error"),
-        inet_async: crate::atom_cache::put("inet_async"),
-        udp: crate::atom_cache::put("udp"),
         tcp: crate::atom_cache::put("tcp"),
+        udp: crate::atom_cache::put("udp"),
+        inet_async: crate::atom_cache::put("inet_async"),
+        inet_reply: crate::atom_cache::put("inet_reply"),
+        tcp_passive: crate::atom_cache::put("tcp_passive"),
         tcp_closed: crate::atom_cache::put("tcp_closed"),
         tcp_error: crate::atom_cache::put("tcp_error"),
-        tcp_passive: crate::atom_cache::put("tcp_passive"),
+        udp_passive: crate::atom_cache::put("udp_passive"),
+        udp_error: crate::atom_cache::put("udp_error"),
         empty_out_q: crate::atom_cache::put("empty_out_q"),
         sendfile: crate::atom_cache::put("sendfile"),
     });
@@ -322,7 +322,6 @@ pub(crate) static INET_DRIVER_ENTRY: ErlDrvEntry = ErlDrvEntry {
 fn inet_init() -> i32 {
     let n = crate::inet_drv_raw::sysconf_iov_max();
     IOV_MAX.init(if n > 0 { n as usize } else { 16 });
-    init_atoms();
     let mut key = -1;
     if arinsal_drv::erl_drv_thread::erl_drv_tsd_key_create(
         c"inet_buffer_stack_key".as_ptr().cast_mut(),
@@ -332,6 +331,7 @@ fn inet_init() -> i32 {
         return -1;
     }
     BUFFER_STACK_KEY.store(key, Ordering::Relaxed);
+    init_atoms();
     crate::drv::io::add_driver_entry(&TCP_INET_DRIVER_ENTRY);
     crate::drv::io::add_driver_entry(&crate::inet_udp::UDP_INET_DRIVER_ENTRY);
     crate::drv::io::remove_driver_entry(&INET_DRIVER_ENTRY);
@@ -2691,7 +2691,11 @@ const INET_ERRNO_SYSTEM_LIMIT: i32 = 15 << 8;
 pub(crate) fn errno_str(err: i32) -> Cow<'static, str> {
     match err {
         INET_ERRNO_SYSTEM_LIMIT => Cow::Borrowed("system_limit"),
-        _ => arinsal_drv::errno_name(err),
+        _ => Cow::Borrowed(
+            arinsal_drv::erl_errno_id(err)
+                .to_str()
+                .expect("errno names are ASCII"),
+        ),
     }
 }
 

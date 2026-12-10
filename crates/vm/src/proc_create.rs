@@ -352,10 +352,7 @@ impl crate::CP<'_> {
     /// Port of erts/emulator/beam/erl_bits.c:1769-1840 (`erts_bs_append_checked`), OTP-29.1.1.
     pub(crate) fn ensure_native_roots(&mut self, words: usize, objv: &mut [Term]) -> bool {
         let allocation_words = words + arinsal_term::S_RESERVED;
-        if self.heap().free_words() >= allocation_words
-            && !self.heap().bin_vheap_gc_due()
-            && !gc_stress_enabled()
-        {
+        if self.heap().free_words() >= allocation_words && !self.heap().bin_vheap_gc_due() {
             return false;
         }
         self.ensure_objv(words, objv);
@@ -376,10 +373,7 @@ impl crate::CP<'_> {
     fn ensure_objv_cost(&mut self, words: usize, objv: &mut [Term]) -> u32 {
         let allocation_words = words + arinsal_term::S_RESERVED;
         // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1.
-        if self.heap().free_words() >= allocation_words
-            && !self.heap().bin_vheap_gc_due()
-            && !gc_stress_enabled()
-        {
+        if self.heap().free_words() >= allocation_words && !self.heap().bin_vheap_gc_due() {
             return 0;
         }
         // Port of erts/emulator/beam/jit/arm/instr_common.cpp:94-99, OTP-29.1.1:

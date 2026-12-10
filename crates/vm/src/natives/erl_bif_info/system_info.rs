@@ -366,7 +366,7 @@ pub(crate) fn system_info(p: &mut crate::CP<'_>, arg1: Term) -> Term {
         // erts/lib_src/common/ethr_aux.c (ethr_no_used_tse).
         non_neg(p, arinsal_thr_progress::ethread::ethr_no_used_tse() as u64)
     } else if is_str("emu_args") {
-        emu_args(p)
+        crate::utils::erts_get_emu_args(p)
     } else if is_str("beam_jump_table") {
         // The loaded select instructions use jump-table dispatch.
         am(atoms::TRUE)
@@ -796,28 +796,6 @@ fn embedded_3pps(p: &mut crate::CP<'_>) -> Term {
     );
     debug_assert_eq!(hp.cursor(), hp.limit());
     map
-}
-
-// Port of erts/emulator/beam/erl_bif_info.c:3445-3447 and
-// erts/emulator/beam/utils.c:3261 (erts_get_emu_args), OTP-29.1.1.
-fn emu_args(p: &mut crate::CP<'_>) -> Term {
-    let args = crate::utils::erts_get_emu_args();
-    let hsz: usize = args
-        .iter()
-        .map(|value| 2 * (value.chars().count() + 1))
-        .sum();
-    if hsz == 0 {
-        return Term::NIL;
-    }
-    let mut hp = HeapReservation::new(p.heap_mut(), hsz);
-    let mut builder = TermBuilder::new(&mut hp);
-    let mut res = Term::NIL;
-    for value in args.iter().rev() {
-        let arg = bld_char_list(&mut builder, value);
-        res = builder.cons(arg, res);
-    }
-    debug_assert_eq!(hp.cursor(), hp.limit());
-    res
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:2943 (system_info process_count), OTP-29.1.1.

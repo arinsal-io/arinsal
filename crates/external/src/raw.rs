@@ -4,6 +4,7 @@
 //! Port of erts/emulator/beam/external.c (`enc_term_int`), OTP-29.1.1. The size pass computed
 //! the required output length before `enc_term_int` writes through its byte pointer.
 
+use crate::dist::{ErtsDistOutputBuf, ErtsDistOutputBufMut};
 use arinsal_term::Term;
 
 /// Initialize `TTBContext c_buff` inside its final stack storage.
@@ -510,6 +511,16 @@ impl ObufBlock {
         }
     }
 
+    /// The driver Binary each output buffer will reference.
+    // Port of erts/emulator/beam/dist.c (alloc_dist_obufs), OTP-29.1.1.
+    pub(crate) fn header(&self) -> usize {
+        self.block
+            .as_ref()
+            .expect("the send owns the Binary until FIN")
+            .view()
+            .header_ptr() as usize
+    }
+
     /// The records and the data, borrowed for one phase of the encode.
     pub(crate) fn split(&mut self) -> (ObufMeta<'_>, &mut [u8]) {
         let payload = self
@@ -532,15 +543,15 @@ impl ObufBlock {
 
     /// `FIN`: every element of the signal's own buffer gets its `binv` reference
     /// (`binv[i] = bin` with `erts_refc_inc`), and the Binary becomes shared by the output
-    /// buffers; the returned reference is the first one.
-    pub(crate) fn into_shared(mut self) -> ObufBin {
+    /// buffers.
+    // Port of erts/emulator/beam/dist.c (erts_dsig_send, ERTS_DSIG_SEND_PHASE_FIN), OTP-29.1.1.
+    pub(crate) fn into_shared(mut self, fragments: usize) -> ErtsDistOutputBufs {
         let mut block = self.block.take().expect("the buffer is owned until FIN");
         let header = block.view().header_ptr() as usize;
         let payload = block
             .bytes_mut_unique()
             .expect("the buffer is unique until FIN");
         let base = payload.as_ptr() as usize;
-        let data = self.data_off..payload.len();
         let mut refs = 0;
         for ix in 0..self.arrays.vlen {
             let (_, len, binv) = self.arrays.slot(ix);
@@ -549,16 +560,81 @@ impl ObufBlock {
                 refs += 1;
             }
         }
+        for ix in 0..fragments - 1 {
+            put_word(payload, OBUF_SZ * ix, base + OBUF_SZ * (ix + 1));
+        }
+        let last = OBUF_SZ * (fragments - 1);
+        put_word(payload, last, 0);
         let bin = block.into_reference();
         debug_assert_eq!(bin.payload_ptr() as usize, base);
-        for _ in 0..refs {
-            // erts_refc_inc for each slot set above; the slot keeps the count.
-            let _ = bin.clone().into_raw();
+        for _ in 0..refs + fragments - 1 {
+            // Each populated slot and each fragment owns a count on the Binary.
+            binv_count(&bin);
         }
-        ObufBin {
-            bin,
-            arrays: self.arrays,
-            data,
+        bin.into_raw();
+        ErtsDistOutputBufs {
+            first: base,
+            fragments,
+        }
+    }
+}
+
+/// `ctx->obuf` and `ctx->fragments`: the contiguous output buffers the send still owns.
+// Port of erts/emulator/beam/dist.c (erts_dsig_send, ERTS_DSIG_SEND_PHASE_SEND), OTP-29.1.1.
+#[derive(Default)]
+pub struct ErtsDistOutputBufs {
+    first: usize,
+    fragments: usize,
+}
+
+impl ErtsDistOutputBufs {
+    /// The number of fragments still owned by the send.
+    pub fn len(&self) -> usize {
+        self.fragments
+    }
+
+    /// Whether all fragments have been enqueued.
+    pub fn is_empty(&self) -> bool {
+        self.fragments == 0
+    }
+
+    /// Counts the contiguous prefix the send can enqueue in this slice.
+    // Port of erts/emulator/beam/dist.c (erts_dsig_send, ERTS_DSIG_SEND_PHASE_SEND), OTP-29.1.1.
+    pub fn count_while(&self, mut accept: impl FnMut(&ErtsDistOutputBuf) -> bool) -> usize {
+        for ix in 0..self.fragments {
+            let obuf = ObufBin(self.first + OBUF_SZ * ix);
+            let buf = std::mem::ManuallyDrop::new(ErtsDistOutputBuf::new(obuf));
+            if !accept(&buf) {
+                return ix;
+            }
+        }
+        self.fragments
+    }
+
+    /// Terminates the accepted fragment chain, links it under the destination's queue lock,
+    /// and advances the send to the remaining fragments.
+    // Port of erts/emulator/beam/dist.c (erts_dsig_send, ERTS_DSIG_SEND_PHASE_SEND), OTP-29.1.1.
+    pub fn enqueue(&mut self, fragments: usize, dst: &mut ErtsDistOutputQueue) {
+        if fragments == 0 {
+            return;
+        }
+        assert!(fragments <= self.fragments);
+        let last = self.first + OBUF_SZ * (fragments - 1);
+        ObufBin(last).set_next(0);
+        dst.append(&mut ErtsDistOutputQueue {
+            first: self.first,
+            last,
+        });
+        self.fragments -= fragments;
+        self.first += OBUF_SZ * fragments;
+    }
+}
+
+impl Drop for ErtsDistOutputBufs {
+    // Port of erts/emulator/beam/dist.c (erts_dsend_context_dtor), OTP-29.1.1.
+    fn drop(&mut self) {
+        for ix in 0..self.fragments {
+            drop(ErtsDistOutputBuf::new(ObufBin(self.first + OBUF_SZ * ix)));
         }
     }
 }
@@ -677,6 +753,11 @@ impl ObufMeta<'_> {
         self.data.start
     }
 
+    /// The start of the driver Binary's payload.
+    pub(crate) fn base(&self) -> usize {
+        self.meta.as_ptr() as usize
+    }
+
     /// `iov[ix].iov_len`.
     pub(crate) fn iov_len(&self, ix: usize) -> usize {
         get_word(self.meta, self.arrays.slot(ix).1)
@@ -740,90 +821,102 @@ impl ObufMeta<'_> {
     }
 }
 
-/// One reference to the driver Binary of a signal's output buffers after `FIN`
-/// (`obuf->bin`), shared by every fragment. Every non-empty slot holds a counted `binv`
-/// reference.
-// Port of erts/emulator/beam/erl_node_tables.h (ErtsDistOutputBuf.bin), dist.c
-// (free_dist_obuf), OTP-29.1.1.
-pub(crate) struct ObufBin {
-    bin: arinsal_alloc::raw::OwnedBinaryRef,
-    arrays: IovArrays,
-    /// The payload offsets of the data.
-    data: std::ops::Range<usize>,
-}
+/// `ErtsDistOutputBuf` in the driver Binary's payload. Pointer fields are stored as
+/// addresses. The last word contains `ignore_busy` and padding.
+// Port of erts/emulator/beam/erl_node_tables.h (ErtsDistOutputBuf), OTP-29.1.1.
+pub(crate) const OBUF_SZ: usize = 32;
+pub(crate) const OBUF_BIN: usize = 8;
+pub(crate) const OBUF_EIOV: usize = 16;
+pub(crate) const OBUF_IGNORE_BUSY: usize = 24;
 
-impl Clone for ObufBin {
-    // Port of erts/emulator/beam/dist.c (alloc_dist_obufs), OTP-29.1.1.
-    fn clone(&self) -> Self {
-        Self {
-            bin: self.bin.clone(),
-            arrays: self.arrays,
-            data: self.data.clone(),
-        }
-    }
-}
+/// A pointer to an output buffer, kept alive by the count in `obuf->bin`.
+// Port of erts/emulator/beam/erl_node_tables.h (ErtsDistOutputBuf), OTP-29.1.1.
+pub(crate) struct ObufBin(usize);
 
 impl ObufBin {
-    /// The payload offset of `iov[0]` (`ctx->iov`).
-    pub(crate) fn iov_offset(&self) -> usize {
-        self.arrays.iov
+    fn next(&self) -> usize {
+        self.word(self.0)
+    }
+
+    fn set_next(&mut self, next: usize) {
+        self.set_word(self.0, next);
+    }
+
+    fn header(&self) -> usize {
+        self.word(self.0 + OBUF_BIN)
+    }
+
+    fn binary(&self) -> arinsal_alloc::raw::BinaryView<'_> {
+        // SAFETY: this live buffer owns a count on the driver Binary stored in its record.
+        unsafe { arinsal_alloc::raw::BinaryView::from_header(self.header() as *const u64) }
+    }
+
+    /// Releases the count held in `obuf->bin` after the `binv` references are gone.
+    // Port of erts/emulator/beam/dist.c (free_dist_obuf), OTP-29.1.1.
+    pub(crate) fn release(&mut self) {
+        // SAFETY: the owner calls this once, after releasing this buffer's I/O slots.
+        drop(unsafe {
+            arinsal_alloc::raw::OwnedBinaryRef::from_raw_held(self.header() as *const u64)
+        });
+    }
+
+    /// `obuf->eiov`.
+    pub(crate) fn eiov(&self) -> usize {
+        self.word(self.0 + OBUF_EIOV)
+    }
+
+    /// `obuf->ignore_busy`.
+    pub(crate) fn ignore_busy(&self) -> bool {
+        (self.word(self.0 + OBUF_IGNORE_BUSY) as u32) != 0
+    }
+
+    fn slot(&self, ix: usize) -> (usize, usize, usize) {
+        use crate::dist::{EIOV_BINV, EIOV_IOV, EIOV_VSIZE};
+        let eiov = self.eiov();
+        assert!(ix < self.word(eiov + EIOV_VSIZE));
+        let iov = self.word(eiov + EIOV_IOV) + SYSIOVEC_SZ * ix;
+        let binv = self.word(eiov + EIOV_BINV) + BINV_SZ * ix;
+        (iov, iov + 8, binv)
     }
 
     /// The payload offset of an address in the data.
     pub(crate) fn data_offset(&self, addr: usize) -> usize {
-        let offset = addr - self.bin.payload_ptr() as usize;
-        assert!(self.data.contains(&offset) || offset == self.data.end);
+        let binary = self.binary();
+        let offset = addr - binary.bytes_ptr() as usize;
+        assert!(offset <= binary.capacity().expect("a driver Binary has a size"));
         offset
     }
 
-    /// A record word at payload offset `at`.
+    /// A word in this buffer's record, I/O vector, or slots.
     pub(crate) fn word(&self, at: usize) -> usize {
-        get_word(
-            self.bin
-                .payload(at, 8)
-                .expect("an output buffer record lies inside its Binary"),
-            0,
-        )
+        // SAFETY: callers address only aligned words in this live buffer's records.
+        unsafe { (at as *const usize).read() }
     }
 
-    /// Writes a record word outside the arrays.
+    /// Writes a word in this buffer's record, I/O vector, or slots.
     pub(crate) fn set_word(&mut self, at: usize, value: usize) {
-        self.arrays.check_outside(at, 8);
-        put_word(self.bytes_mut(at, 8), 0, value);
+        // SAFETY: callers address only aligned words owned exclusively by this buffer.
+        unsafe { (at as *mut usize).write(value) }
     }
 
     /// `len` bytes at payload offset `offset` written by the holder of one output buffer:
     /// `erts_encode_ext_dist_header_finalize` rewrites the buffer's dist header and its
-    /// `ErlIOVec` in place although every fragment references the same Binary. Panics when
-    /// the range lies outside the payload or touches the arrays.
+    /// `ErlIOVec` in place although every fragment references the same Binary.
     // Port of erts/emulator/beam/external.c (erts_encode_ext_dist_header_finalize: the header
     // is written backwards into `ob->eiov->iov[1]`), OTP-29.1.1.
     pub(crate) fn bytes_mut(&mut self, offset: usize, len: usize) -> &mut [u8] {
-        self.arrays.check_outside(offset, len);
-        self.payload_mut(offset, len)
-    }
-
-    /// `len` bytes at payload offset `offset`, records or slots of the buffer the caller
-    /// holds.
-    fn payload_mut(&mut self, offset: usize, len: usize) -> &mut [u8] {
-        assert!(
-            self.bin.payload(offset, len).is_some(),
-            "an output buffer record lies inside its Binary"
-        );
-        let ptr = self.bin.payload_ptr().cast_mut();
-        // SAFETY: the range is inside the live payload (checked above, the held reference
-        // keeps it allocated). The Binary is a driver Binary, never writable, so it does not
-        // move. Each range written belongs to one output buffer (its header, its ErlIOVec
-        // record and its iov/binv slots); the caller holds that buffer exclusively (`&mut`),
-        // and the other fragments of the signal only read and write their own disjoint
-        // ranges.
+        let binary = self.binary();
+        let ptr = binary.bytes_ptr().cast_mut();
+        assert!(offset + len <= binary.capacity().expect("a driver Binary has a size"));
+        // SAFETY: the finalizer writes only its fragment's header or reserved bytes of its
+        // encoded data. The driver Binary is pinned and other fragments have disjoint ranges.
         unsafe { std::slice::from_raw_parts_mut(ptr.add(offset), len) }
     }
 
     /// The bytes of `iov[ix]`, borrowed for as long as this reference (which keeps the
     /// slot's `binv` count, released only through `&mut self`).
     pub(crate) fn iov_bytes(&self, ix: usize) -> &[u8] {
-        let (b, l, _) = self.arrays.slot(ix);
+        let (b, l, _) = self.slot(ix);
         let len = self.word(l);
         if len == 0 {
             return &[];
@@ -834,15 +927,21 @@ impl ObufBin {
         unsafe { std::slice::from_raw_parts(base as *const u8, len) }
     }
 
+    /// The Binary retained by `binv[ix]`, borrowed by the port's output callback.
+    pub(crate) fn iov_binary(&self, ix: usize) -> *const u64 {
+        self.word(self.slot(ix).2) as *const u64
+    }
+
     /// `iov[ix]` with the reference `binv[ix]` holds, taken out of the slot (the slot is
     /// cleared).
     pub(crate) fn take_ref(&mut self, ix: usize) -> Option<DistIov> {
-        let (b, l, binv) = self.arrays.slot(ix);
+        let (b, l, binv) = self.slot(ix);
         let header = self.word(binv);
         let base = self.word(b);
         let len = self.word(l);
-        self.payload_mut(b, SYSIOVEC_SZ).fill(0);
-        self.payload_mut(binv, BINV_SZ).fill(0);
+        self.set_word(b, 0);
+        self.set_word(l, 0);
+        self.set_word(binv, 0);
         if header == 0 {
             debug_assert_eq!(len, 0);
             return None;
@@ -856,26 +955,144 @@ impl ObufBin {
     /// `iov[ix]` = `len` bytes at payload offset `offset` of this Binary; the slot already
     /// holds its reference to this Binary (the header of `iov[1]` moved by finalize).
     pub(crate) fn set_own(&mut self, ix: usize, offset: usize, len: usize) {
-        let (b, l, binv) = self.arrays.slot(ix);
+        let (b, l, binv) = self.slot(ix);
         assert_eq!(
             self.word(binv),
-            self.bin.header_ptr() as usize,
+            self.header(),
             "the slot holds its reference to this Binary"
         );
-        assert!(len != 0 && self.data.start <= offset && offset + len <= self.data.end);
-        let base = self.bin.payload_ptr() as usize + offset;
-        put_word(self.payload_mut(b, 8), 0, base);
-        put_word(self.payload_mut(l, 8), 0, len);
+        let binary = self.binary();
+        assert!(len != 0 && offset + len <= binary.capacity().expect("a driver Binary has a size"));
+        let base = binary.bytes_ptr() as usize + offset;
+        self.set_word(b, base);
+        self.set_word(l, len);
     }
 
     /// The Binary `binv[ix]` references (header address) and the element's payload range in
     /// it.
     #[cfg(test)]
     pub(crate) fn slot_parts(&self, ix: usize) -> (usize, std::ops::Range<usize>) {
-        let (b, l, binv) = self.arrays.slot(ix);
+        let (b, l, binv) = self.slot(ix);
         let header = self.word(binv);
         let start = self.word(b) - (header + 4 * 8);
         (header, start..start + self.word(l))
+    }
+}
+
+/// The first and last output buffers. Each node's Binary count belongs to this queue until
+/// the node is unlinked. The owner supplies the lock of the containing DistEntry queue.
+// Port of erts/emulator/beam/erl_node_tables.h (ErtsDistOutputQueue), OTP-29.1.1.
+#[derive(Debug, Default)]
+#[repr(C)]
+pub struct ErtsDistOutputQueue {
+    first: usize,
+    last: usize,
+}
+
+impl ErtsDistOutputQueue {
+    /// Whether the first buffer is null.
+    pub fn is_empty(&self) -> bool {
+        self.first == 0
+    }
+
+    /// Borrows the first buffer while its queue still owns it.
+    // Port of erts/emulator/beam/dist.c (dist_ctrl_get_data_1, erts_dist_command), OTP-29.1.1.
+    pub fn front_mut(&mut self) -> Option<ErtsDistOutputBufMut<'_>> {
+        (!self.is_empty()).then(|| self.borrow(self.first))
+    }
+
+    fn borrow(&mut self, addr: usize) -> ErtsDistOutputBufMut<'_> {
+        ErtsDistOutputBufMut::new(ErtsDistOutputBuf::new(ObufBin(addr)), self)
+    }
+
+    /// Advances to `first->next` and transfers the former first buffer to the caller.
+    // Port of erts/emulator/beam/dist.c (dist_ctrl_get_data_1, erts_dist_command), OTP-29.1.1.
+    pub fn pop_front(&mut self) -> Option<ErtsDistOutputBuf> {
+        if self.is_empty() {
+            return None;
+        }
+        let buf = ObufBin(self.first);
+        self.first = buf.next();
+        if self.is_empty() {
+            self.last = 0;
+        }
+        Some(ErtsDistOutputBuf::new(buf))
+    }
+
+    /// Links the incoming chain at the tail and empties its queue.
+    // Port of erts/emulator/beam/dist.c (clear_de_out_queues, erts_dist_command), OTP-29.1.1.
+    pub fn append(&mut self, queue: &mut Self) {
+        if queue.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.first = queue.first;
+        } else {
+            ObufBin(self.last).set_next(queue.first);
+        }
+        self.last = queue.last;
+        queue.first = 0;
+        queue.last = 0;
+    }
+
+    /// Walks the leading buffers, retaining the last accepted buffer for a single splice.
+    // Port of erts/emulator/beam/dist.c (erts_dist_command: finalize_only), OTP-29.1.1.
+    pub fn prefix_while(
+        &mut self,
+        mut accept: impl FnMut(ErtsDistOutputBufMut<'_>) -> bool,
+    ) -> ErtsDistOutputQueuePrefix<'_> {
+        let mut next = self.first;
+        let mut last = 0;
+        while next != 0 && accept(self.borrow(next)) {
+            last = next;
+            next = ObufBin(next).next();
+        }
+        ErtsDistOutputQueuePrefix {
+            queue: self,
+            last,
+            next,
+        }
+    }
+}
+
+impl Drop for ErtsDistOutputQueue {
+    // Port of erts/emulator/beam/dist.c (free_de_out_queues, erts_dsend_context_dtor),
+    // OTP-29.1.1.
+    fn drop(&mut self) {
+        while let Some(buf) = self.pop_front() {
+            drop(buf);
+        }
+    }
+}
+
+/// The split point in the source queue, held until the caller can link the accepted buffers.
+// Port of erts/emulator/beam/dist.c (erts_dist_command: finalize_only), OTP-29.1.1.
+pub struct ErtsDistOutputQueuePrefix<'a> {
+    queue: &'a mut ErtsDistOutputQueue,
+    last: usize,
+    next: usize,
+}
+
+impl ErtsDistOutputQueuePrefix<'_> {
+    /// Splices the accepted chain into the destination, leaving the remainder in its source.
+    // Port of erts/emulator/beam/dist.c (erts_dist_command: finalize_only), OTP-29.1.1.
+    pub fn append_to(self, dst: &mut ErtsDistOutputQueue) {
+        if self.last == 0 {
+            return;
+        }
+        if dst.is_empty() {
+            dst.first = self.queue.first;
+        } else {
+            ObufBin(dst.last).set_next(self.queue.first);
+        }
+        dst.last = self.last;
+        if self.next == 0 {
+            self.queue.first = 0;
+            self.queue.last = 0;
+        } else {
+            ObufBin(self.last).set_next(0);
+            self.queue.first = self.next;
+        }
     }
 }
 

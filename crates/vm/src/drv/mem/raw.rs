@@ -100,11 +100,11 @@ pub(crate) fn iovec_send_slice(ev: &ErlIOVec, max: usize) -> &[libc::iovec] {
     unsafe { std::slice::from_raw_parts(ev.iov.cast::<libc::iovec>(), count) }
 }
 
-/// Build an inline `ErlIOVec` from live distribution output buffer parts (`(owner, base, len)`)
+/// Build an inline `ErlIOVec` from live distribution output buffer parts (`(bytes, binary)`)
 /// on the stack for `< SMALL_WRITE_VEC` entries, invoking `f` while the caller owns the binaries.
 // Port of erts/emulator/beam/dist.c (dist_port_commandv), OTP-29.1.1.
 pub(crate) fn with_dist_iovec<R>(
-    parts: &[(arinsal_alloc::raw::OwnedBinaryRef, *const u8, usize)],
+    parts: &[(&[u8], *const u64)],
     size: usize,
     f: impl FnOnce(&mut ErlIOVec) -> R,
 ) -> R {
@@ -112,12 +112,12 @@ pub(crate) fn with_dist_iovec<R>(
     if entries <= SMALL_WRITE_VEC {
         let mut iov = [SysIOVec::EMPTY; SMALL_WRITE_VEC];
         let mut binv = [ptr::null_mut::<ErlDrvBinary>(); SMALL_WRITE_VEC];
-        for (idx, (owner, base, len)) in parts.iter().enumerate() {
+        for (idx, (bytes, header)) in parts.iter().enumerate() {
             iov[idx + 1] = SysIOVec {
-                iov_base: base.cast_mut().cast(),
-                iov_len: *len,
+                iov_base: bytes.as_ptr().cast_mut().cast(),
+                iov_len: bytes.len(),
             };
-            binv[idx + 1] = binary::driver_binary(owner.header_ptr());
+            binv[idx + 1] = binary::driver_binary(*header);
         }
         let mut ev = ErlIOVec {
             vsize: entries as c_int,
@@ -131,12 +131,12 @@ pub(crate) fn with_dist_iovec<R>(
         let mut binv = Vec::with_capacity(entries);
         iov.push(SysIOVec::EMPTY);
         binv.push(ptr::null_mut());
-        for (owner, base, len) in parts {
+        for (bytes, header) in parts {
             iov.push(SysIOVec {
-                iov_base: base.cast_mut().cast(),
-                iov_len: *len,
+                iov_base: bytes.as_ptr().cast_mut().cast(),
+                iov_len: bytes.len(),
             });
-            binv.push(binary::driver_binary(owner.header_ptr()));
+            binv.push(binary::driver_binary(*header));
         }
         let mut ev = ErlIOVec {
             vsize: entries as c_int,

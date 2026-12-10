@@ -338,11 +338,7 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
         tag,
         monitor_tag,
     );
-    let mld = entry
-        .mld
-        .clone()
-        .expect("a connected or pending entry has its mld");
-    origin.set_dist(mld.clone());
+    let mld = entry.mld.expect("a connected or pending entry has its mld");
     p.monitors_mut().insert(origin);
     // erts_monitor_dist_insert(&mdp->u.target, dep->mld) under the entry lock.
     let inserted = mld.monitor_insert(target);

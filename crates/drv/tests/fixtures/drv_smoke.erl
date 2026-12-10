@@ -137,6 +137,7 @@ body(Dir) ->
                port_control(P, 7, []),
                port_control(P, 5, []),
                port_control(P, 8, []),
+               port_control(P, 9, []),
                port_control(P, 5, []),
                catch port_control(P, 4, ""),
                catch port_control(P, 99, ""),

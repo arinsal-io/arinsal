@@ -299,15 +299,6 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     );
                     cnt += 4;
                 }
-                Signal::DistLink(shared) => {
-                    if let Some(link) = crate::dist::DistLinkHalf::take(&shared) {
-                        Process::erts_proc_exit_handle_link(
-                            link,
-                            &mut ErtsProcExitContext::new(c_p, noproc),
-                            -1,
-                        );
-                    }
-                }
                 Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(&op),
                 Signal::ProcessInfo(request) => {
                     crate::signals::reply_request_failure(esdp, &process, &request);
@@ -636,10 +627,12 @@ pub(crate) unsafe fn handle_cont_signals(
                     let node = sig_cont(c_p).remove_nm_sig(signal, None);
                     let link =
                         crate::monitor_link::Link::from_signal_header(node.into_raw().cast());
-                    // The pid or the port the link is to.
                     let from = link.view().other();
                     if let Err(duplicate) = (*Process::links_at(c_p)).lookup_insert(link) {
-                        drop(duplicate);
+                        if sigtag::ty(tag) == sigtag::TYPE_LNK_DIST_PROC {
+                            let deleted = duplicate.dist_delete_other();
+                            duplicate.release_external(deleted);
+                        }
                     } else if crate::trace::is_traced_word(
                         probe.erts_trace_flags(),
                         crate::trace::PROCS,

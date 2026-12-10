@@ -12,30 +12,12 @@ mod raw;
 pub use raw::{ProcSchedData, SchedDataAddr};
 pub(crate) use raw::{
     erts_dirty_cpu_scheduler_ix, erts_dirty_cpu_schedulers, erts_dirty_io_scheduler_ix,
-    erts_dirty_io_schedulers, erts_init_scheduler_data, erts_normal_schedulers, erts_scheduler_ix,
+    erts_dirty_io_schedulers, erts_init_scheduler_data, erts_normal_schedulers,
+    erts_pre_init_process, erts_scheduler_ix, set_sched_data,
 };
 
 use crate::ErtsSchedulerData;
 use arinsal_erts_process::{SchedulerType, sched_random, ssi, unique};
-
-/// The binding of one scheduler thread's data to the thread; dropping it clears the key, as
-/// a scheduler thread's data is torn down with the thread.
-pub(crate) struct SchedDataKey(raw::Previous);
-
-impl SchedDataKey {
-    /// `erts_tsd_set(erts_sched_data_key, esdp)`: `esdp` stays bound until the returned
-    /// guard drops; the caller keeps `esdp` in place and reaches it only through shared
-    /// references for that time.
-    pub(crate) fn set(esdp: &'static ErtsSchedulerData) -> Self {
-        Self(raw::set(esdp))
-    }
-}
-
-impl Drop for SchedDataKey {
-    fn drop(&mut self) {
-        raw::restore(&self.0);
-    }
-}
 
 /// `erts_get_scheduler_data()`: runs `f` on the calling scheduler thread's data, or returns
 /// `None` on a thread that is not a scheduler (erts: NULL).
@@ -49,10 +31,10 @@ pub fn erts_get_scheduler_data<R>(f: impl for<'a> FnOnce(&'a ErtsSchedulerData) 
 #[inline]
 pub fn erts_get_scheduler_id() -> usize {
     erts_get_scheduler_data(|esdp| {
-        if esdp.sched_type == SchedulerType::Normal {
-            esdp.worker.map_or(0, |worker| worker + 1)
-        } else {
+        if esdp.sched_type.is_dirty() {
             0
+        } else {
+            esdp.no
         }
     })
     .unwrap_or(0)
@@ -62,20 +44,6 @@ pub fn erts_get_scheduler_id() -> usize {
 #[inline]
 pub fn current_scheduler_type() -> SchedulerType {
     erts_get_scheduler_data(|esdp| esdp.sched_type).unwrap_or(SchedulerType::Normal)
-}
-
-/// Zero-based index of the normal scheduler running on the calling thread (`esdp->no - 1`).
-// Port of erts/emulator/beam/erl_process.h (`erts_get_scheduler_data`, `erts_get_scheduler_id`),
-// OTP-29.1.1.
-#[inline]
-pub fn current_normal_scheduler() -> Option<usize> {
-    erts_get_scheduler_data(|esdp| esdp.worker).flatten()
-}
-
-/// `erts_no_schedulers` as seen from a scheduler thread.
-// Port of erts/emulator/beam/erl_process.c (`erts_init_scheduling`), OTP-29.1.1.
-pub fn current_normal_scheduler_count() -> Option<usize> {
-    erts_get_scheduler_data(|_| unique::normal_scheduler_count() as usize)
 }
 
 /// `erts_sched_local_random(additional_seed)`: hash of the calling scheduler's advancing

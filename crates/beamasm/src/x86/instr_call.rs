@@ -618,6 +618,7 @@ pub(crate) mod differential_tests {
 
     #[test]
     fn call_and_apply_emitters_match_erts_dump() {
+        crate::init_test_runtime();
         let calls = erts_dump("erl_internal").expect("erl_internal +JDdump");
         let c = erts_dump("c").expect("c +JDdump");
         let raw_file_io = erts_dump("raw_file_io").expect("raw_file_io +JDdump");

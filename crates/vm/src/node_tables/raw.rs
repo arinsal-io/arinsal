@@ -513,7 +513,7 @@ impl DistEntry {
         &self,
         f: impl FnOnce(
             Option<&super::ErtsDistCache>,
-            &DeOwned<std::collections::VecDeque<arinsal_external::dist::ErtsDistOutputBuf>>,
+            &DeOwned<arinsal_external::dist::ErtsDistOutputQueue>,
         ) -> R,
     ) -> R {
         let entry = self.entry.as_ptr();

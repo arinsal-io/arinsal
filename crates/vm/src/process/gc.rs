@@ -90,6 +90,7 @@ impl CP<'_> {
             extra,
             min_free,
             fcalls,
+            0,
         )
     }
 
@@ -102,8 +103,16 @@ impl CP<'_> {
         extra: &mut [Term],
         min_free: usize,
         fcalls: i32,
+        max_young_gen_usage: usize,
     ) -> arinsal_term::GcStats {
-        let stats = self.collect_roots(live_hf_end, objv, extra, min_free, false, fcalls);
+        let stats = self.collect_roots(
+            live_hf_end,
+            objv,
+            extra,
+            (min_free, max_young_gen_usage),
+            false,
+            fcalls,
+        );
         if stats.collections != 0 {
             crate::erts_proc_sched_data_ref(self.process(), |esdp| {
                 esdp.record_garbage_collection(stats.words_reclaimed);
@@ -129,6 +138,7 @@ impl CP<'_> {
             &mut [],
             need,
             fcalls,
+            0,
         );
         (stats.reductions as i32).min(fcalls)
     }

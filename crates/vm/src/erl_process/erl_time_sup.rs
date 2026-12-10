@@ -223,6 +223,8 @@ pub fn erts_init_time_sup(
     time_correction: bool,
     time_warp_mode: ErtsTimeWarpMode,
 ) -> ErtsMonotonicTime {
+    let schedulers = crate::erl_init::NO_SCHEDULERS.load(std::sync::atomic::Ordering::Relaxed);
+    super::timer::erts_hl_timer_init(schedulers);
     raw::erts_init_time_sup(time_correction, time_warp_mode)
 }
 
@@ -525,6 +527,13 @@ mod tests {
         ErtsMonotonicCorrection, ErtsMonotonicCorrectionInstance, calc_corrected_erl_mtime,
         debug_config,
     };
+    use similar_asserts::assert_eq;
+
+    fn early_init() {
+        let pre = crate::natives::erl_cpu_topology::erts_pre_early_init_cpu_topology();
+        let mut argv = ["arinsal", "-S", "1:1"].map(String::from).to_vec();
+        crate::erl_init::early_init(&mut argv, pre, &[]).expect("early_init");
+    }
 
     #[test]
     fn constants_match_otp29_64bit_nanosecond() {
@@ -545,7 +554,7 @@ mod tests {
 
     #[test]
     fn default_init_and_sources() {
-        erts_init_sys_time_sup();
+        early_init();
         assert!(erts_check_time_adj_support(
             true,
             ErtsTimeWarpMode::MultiTimeWarp
@@ -661,7 +670,7 @@ mod tests {
 
     #[test]
     fn single_time_warp_mode_finalization() {
-        erts_init_sys_time_sup();
+        early_init();
         assert_eq!(
             erts_init_time_sup(true, ErtsTimeWarpMode::SingleTimeWarp),
             1
@@ -685,7 +694,7 @@ mod tests {
 
     #[test]
     fn no_time_correction_mode() {
-        erts_init_sys_time_sup();
+        early_init();
         assert_eq!(
             erts_init_time_sup(false, ErtsTimeWarpMode::MultiTimeWarp),
             1

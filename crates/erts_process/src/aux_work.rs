@@ -20,6 +20,8 @@ pub const ERTS_DELAYED_WAKEUP_REDUCTIONS: u64 = (CONTEXT_REDS_SYS / 2) as u64;
 pub struct ErtsAuxWorkData {
     /// Auxiliary work thread ID.
     pub sched_id: usize,
+    /// `awdp->alloc_data`: this thread's allocator registration.
+    pub alloc_data: crate::erl_alloc::ErtsThrAllocData,
     /// `awdp->esdp`, as far as code below the emulator crate reads it:
     /// `&esdp->thr_progress_data` of the owning scheduler, `None` on an auxiliary thread
     /// (`awdp->esdp == NULL`). Set by `init_aux_work_data` once the scheduler data is in place.
@@ -95,6 +97,7 @@ impl ErtsAuxWorkData {
     ) -> Self {
         Self {
             sched_id,
+            alloc_data: crate::erl_alloc::ErtsThrAllocData::new(),
             esdp_thr_progress_data: Cell::new(None),
             ssi,
             delayed_wakeup: DelayedAuxWorkWakeup {

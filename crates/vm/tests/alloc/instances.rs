@@ -8,10 +8,14 @@ use arinsal_alloc::alloc_util::{
 };
 use arinsal_alloc::instances::{InstanceAllocation, ThreadSpecificAllocators};
 use arinsal_alloc::typed::{ALLOCATOR_NAMES, ErtsAlcType};
-use arinsal_alloc::{DdStatus, RegisterError, ThreadKind, register_thread, thread_alloc_ix};
+use arinsal_alloc::{
+    DdStatus, ErtsThrAllocData, RegisterError, ThreadKind, erts_alloc_register_scheduler,
+    thread_alloc_ix,
+};
 use arinsal_vm::nif_test_support::{
     run_on_scheduler, start_test_schedulers, wait_for_thread_progress,
 };
+use similar_asserts::assert_eq;
 use std::sync::mpsc;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -432,7 +436,10 @@ fn registered_scheduler_thread_gets_its_own_instance() {
             let handle = a.alloc(24).unwrap();
             a.free(handle).unwrap();
             (
-                register_thread(ThreadKind::Scheduler(no)),
+                erts_alloc_register_scheduler(
+                    ThreadKind::Scheduler(no),
+                    Box::leak(Box::new(ErtsThrAllocData::new())),
+                ),
                 thread_alloc_ix(),
                 a.current_instance(),
                 handle.instance(),
@@ -466,11 +473,21 @@ fn scheduler_beyond_instance_count_falls_back_to_zero() {
 fn duplicate_scheduler_registration_is_rejected() {
     start();
     // A registered scheduler cannot register again.
-    let again = run_on_scheduler(2, || register_thread(ThreadKind::Scheduler(3)));
+    let again = run_on_scheduler(2, || {
+        erts_alloc_register_scheduler(
+            ThreadKind::Scheduler(3),
+            Box::leak(Box::new(ErtsThrAllocData::new())),
+        )
+    });
     assert_eq!(again, Err(RegisterError::AlreadyRegistered));
-    let zero = thread::spawn(|| register_thread(ThreadKind::Scheduler(0)))
-        .join()
-        .unwrap();
+    let zero = thread::spawn(|| {
+        erts_alloc_register_scheduler(
+            ThreadKind::Scheduler(0),
+            Box::leak(Box::new(ErtsThrAllocData::new())),
+        )
+    })
+    .join()
+    .unwrap();
     assert_eq!(zero, Err(RegisterError::InvalidNumber));
 }
 
@@ -486,7 +503,9 @@ fn dirty_threads_share_instance_zero() {
     .map(|kind| {
         let worker_allocators = Arc::clone(&allocators);
         thread::spawn(move || {
-            assert_eq!(register_thread(kind), Ok(0));
+            let data = Box::leak(Box::new(ErtsThrAllocData::new()));
+            assert_eq!(erts_alloc_register_scheduler(kind, data), Ok(0));
+            assert_eq!(thread_alloc_ix(), data.alc_ix());
             let handle = worker_allocators.alloc(24).unwrap();
             worker_allocators.free(handle).unwrap();
             handle.instance()

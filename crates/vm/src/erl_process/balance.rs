@@ -775,16 +775,12 @@ pub(crate) fn migration_path_managed(ix: usize) -> &'static MigrationPath {
 /// Resolve target run queue for `erts_schedule_misc_op`: unmanaged threads fall back to
 /// `ERTS_RUNQ_IX(0)`, managed threads redirect through `mpaths->mpath[rq->ix].misc_evac_runq`.
 // Port of erts/emulator/beam/erl_process.c:12021-12032 (erts_schedule_misc_op), OTP-29.1.1.
-pub(crate) fn misc_op_run_queue(current_normal_ix: Option<usize>) -> &'static ErtsRunQueue {
+pub(crate) fn misc_op_run_queue(rq: &'static ErtsRunQueue) -> &'static ErtsRunQueue {
     match erts_get_migration_paths() {
         None => runq(0),
-        Some(mpaths) => {
-            let ix = current_normal_ix.unwrap_or(0);
-            mpaths[ix]
-                .misc_evac_runq
-                .map(|rq| runq_from_ptr(rq.as_ptr()))
-                .unwrap_or_else(|| runq(ix))
-        }
+        Some(mpaths) => mpaths[rq.ix]
+            .misc_evac_runq
+            .map_or(rq, |evac| runq_from_ptr(evac.as_ptr())),
     }
 }
 
@@ -1715,7 +1711,7 @@ mod tests {
         // erts_get_migration_paths returns null to unmanaged callers.
         assert!(erts_check_emigration_need(runq(3), 1).is_none());
         assert!(erts_check_emigration_need(runq(1), 1).is_none());
-        assert!(std::ptr::eq(misc_op_run_queue(Some(3)), runq(0)));
+        assert!(std::ptr::eq(misc_op_run_queue(runq(3)), runq(0)));
     }
 
     #[test]

@@ -529,6 +529,8 @@ static void op_env_time(void) {
 static void op_dl(char *path, ErlDrvSizeT len) {
     char file[512];
     snprintf(file, sizeof(file), "%.*s", (int)len, path);
+    void *absent = driver_dl_open("/nonexistent/lib_nothing");
+    say("first_open_bad=%d;first_error=%s;", absent == NULL, driver_dl_error());
     void *h = driver_dl_open(file);
     say("open=%d;", h != NULL);
     say("sym=%d;", driver_dl_sym(h, "driver_init") != NULL);

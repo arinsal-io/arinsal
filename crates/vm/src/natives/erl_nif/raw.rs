@@ -1,42 +1,104 @@
 // Port of erts/emulator/beam/erl_nif.c, OTP-29.1.1.
 
-use super::ModuleNif;
+use super::{FUNC_INFO_BYTES, ModuleNif, NIF_STUB_CODE_BYTES};
 use arinsal_alloc::ethread::{
-    ErtsMtx, ErtsRwMtx, EthrMutexGuard, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
+    ErtsRwMtx, EthrMutexGuard, EthrRwMutexReadGuard, EthrRwMutexWriteGuard,
 };
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_nif::{ErlNifEnv, NifError};
-use arinsal_term::Term;
+use arinsal_term::{Hash, HashBucket, HashEntry, HashFunctions, HashValue, Term};
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
+use std::ptr::{self, NonNull};
 
 use arinsal_thr_progress::InitOnceStatic;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-pub(super) fn install_on_halt_callback(lib: &Arc<ModuleNif>) {
-    // SAFETY: successful publication keeps the Arc allocation and its dynamic library
-    // alive until the last dynlib reference uninstalls the callback.
-    unsafe { lib.library.install_on_halt_callback() };
+/// An `erl_module_nif*` whose lifetime is managed by the instance, resources and finishers.
+// Port of erts/emulator/beam/erl_nif.c:93-124 (struct erl_module_nif), OTP-29.1.1.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct ModuleNifPtr(NonNull<ModuleNif>);
+
+// SAFETY: the module's fields are immutable or synchronized after publication. Transferring
+// the address requires the caller to keep the corresponding erts reference live.
+unsafe impl Send for ModuleNifPtr {}
+// SAFETY: the native call site, tracer or finisher guards the lifetime of the shared allocation.
+unsafe impl Sync for ModuleNifPtr {}
+
+impl ModuleNifPtr {
+    /// Recover the module pointer protected by the code instance or pending finisher.
+    pub(crate) fn from_ptr(ptr: *mut ModuleNif) -> Option<Self> {
+        NonNull::new(ptr).map(Self)
+    }
+
+    /// Recover the pointer in a live `call_nif` sequence or scheduled native function.
+    pub(super) fn from_address(addr: usize) -> Self {
+        Self::from_ptr(ptr::with_exposed_provenance_mut(addr)).expect("live NIF code")
+    }
+
+    /// The pointer stored in `erl_module_instance.nif` and native code.
+    pub(crate) fn as_ptr(self) -> *mut ModuleNif {
+        self.0.as_ptr()
+    }
+
+    // Port of erts/emulator/beam/erl_nif.c:2528-2535 (deref_nifmod), OTP-29.1.1.
+    pub(super) fn deref_nifmod(self) {
+        // SAFETY: the instance or finisher transfers its explicit module reference.
+        unsafe { arinsal_nif::ErtsModuleNif::deref_nifmod(self.as_ptr().cast()) }
+    }
+
+    // Port of erts/emulator/beam/erl_nif.c:3362-3368,5369-5370, OTP-29.1.1.
+    pub(super) fn deref_dynlib(self) {
+        // SAFETY: the instance or native function transfers its native-code reference.
+        unsafe { arinsal_nif::ErtsModuleNif::deref_dynlib(self.as_ptr().cast()) }
+    }
+
+    // Port of erts/emulator/beam/erl_nif.c:5019-5031 (erts_load_nif error), OTP-29.1.1.
+    pub(super) fn abort_load(self) {
+        // SAFETY: the loader has disposed of the failed load's resources and finish record.
+        unsafe { arinsal_nif::ErtsModuleNif::abort_load(self.as_ptr().cast()) }
+    }
 }
 
-pub(super) fn uninstall_on_halt_callback(lib: &ModuleNif) {
-    // SAFETY: this is the last dynamic library reference of a published library;
-    // close_dynlib unlinks the callback once, before unloading.
-    unsafe { lib.library.uninstall_on_halt_callback() };
+impl Deref for ModuleNifPtr {
+    type Target = ModuleNif;
+
+    fn deref(&self) -> &ModuleNif {
+        // SAFETY: a live code instance, scheduled function or later operation keeps the
+        // module allocated for the duration of this borrow.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+// Port of erts/emulator/beam/erl_nif.c:4565-4577 (create_lib), OTP-29.1.1.
+pub(super) fn create_lib(lib: ModuleNif) -> ModuleNifPtr {
+    let bytes = size_of::<ModuleNif>();
+    let block = erts_alloc_fnf(ErtsAlcType::NIF, bytes)
+        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::NIF, bytes))
+        .cast::<ModuleNif>();
+    // SAFETY: the fresh allocation has the size and alignment of ModuleNif.
+    unsafe { block.as_ptr().write(lib) };
+    ModuleNifPtr(block)
+}
+
+pub(super) fn install_on_halt_callback(lib: &ModuleNif) {
+    // SAFETY: successful publication keeps the NIF allocation and its dynamic library
+    // alive until the last dynlib reference uninstalls the callback.
+    unsafe { lib.library.install_on_halt_callback() };
 }
 
 /// Cache heap cursors for a callback on a MAIN-locked process.
 // Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
 pub(super) fn erts_pre_nif(
     c_p: *mut crate::Process,
-    lib: &Arc<ModuleNif>,
+    lib: &ModuleNif,
     tracee: *const std::ffi::c_void,
 ) -> arinsal_nif::ErlNifEnv {
     // SAFETY: the live, MAIN-locked Process and the library have their ABI fields at offset zero
     // and both remain live for the callback.
-    unsafe { ErlNifEnv::from_process(c_p.cast(), Arc::as_ptr(lib).cast(), tracee) }
+    unsafe { ErlNifEnv::from_process(c_p.cast(), ptr::from_ref(lib).cast(), tracee) }
 }
 
 /// Read `env->proc`, returning null for an independent message environment.
@@ -55,7 +117,7 @@ pub(super) fn env_module_nif(env: *const ErlNifEnv) -> usize {
 // Port of erts/emulator/beam/erl_nif.c:4956-4988 (erts_load_nif), OTP-29.1.1.
 pub(super) fn load_callbacks(
     c_p: *mut crate::Process,
-    lib: &Arc<ModuleNif>,
+    lib: &ModuleNif,
     previous: Option<&ModuleNif>,
     info: Term,
 ) -> Result<(), NifError> {
@@ -110,19 +172,52 @@ pub(super) fn load_callbacks(
 }
 
 // Port of erts/emulator/beam/erl_nif.c (erts_load_nif: prepare_opened_rt), OTP-29.1.1.
-pub(super) fn prepare_opened_rt(lib: &Arc<ModuleNif>) {
+pub(super) fn prepare_opened_rt(lib: &ModuleNif) {
     // SAFETY: the type's reference retains the ModuleNif and its library fields in this allocation.
-    unsafe {
-        lib.library
-            .prepare_opened_rt(&(Arc::new(super::ModuleRefs(Arc::clone(lib))) as Arc<_>))
-    };
+    unsafe { lib.library.prepare_opened_rt() };
 }
 
 /// `erts_nif_call_tab`: the stub of every function of a library being loaded, keyed by its
 /// `code_info_ptr`. `erts_call_nif_early` reads it until the `call_nif` code is in place.
 // Port of erts/emulator/beam/erl_nif.c:4654-4700 (erts_nif_call_tab, erts_nif_call_tab_lock,
 // nif_call_hash, nif_call_cmp), OTP-29.1.1.
-struct NifCallTab(UnsafeCell<HashMap<usize, usize>>);
+struct NifCallTab(UnsafeCell<Hash>);
+
+/// One pending `call_nif` sequence, with its intrusive hash bucket.
+// Port of erts/emulator/beam/erl_nif.c:4628-4641 (ErtsNifBeamStub), OTP-29.1.1.
+#[repr(C)]
+pub(super) struct ErtsNifBeamStub {
+    bucket: HashBucket,
+    pub(super) code_info_ptr: usize,
+    /// The copied `ErtsCodeInfo` followed by the `call_nif` code.
+    pub(super) info: [u8; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES],
+}
+
+impl HashEntry for ErtsNifBeamStub {}
+
+/// The hash table borrows stubs directly from the load finisher.
+// Port of erts/emulator/beam/erl_nif.c:4659-4676 (nif_call_hash, nif_call_cmp,
+// nif_call_alloc, nif_call_free), OTP-29.1.1.
+struct NifCallHashFunctions;
+
+impl HashFunctions for NifCallHashFunctions {
+    type Entry = ErtsNifBeamStub;
+    type Template<'a> = (usize, *mut ErtsNifBeamStub);
+
+    fn hash(&self, (ci, _): &Self::Template<'_>) -> HashValue {
+        (ci / size_of::<usize>()) as HashValue
+    }
+
+    fn cmp(&self, (ci, _): &Self::Template<'_>, obj: &ErtsNifBeamStub) -> bool {
+        *ci == obj.code_info_ptr
+    }
+
+    fn alloc(&self, (_, stub): &Self::Template<'_>) -> *mut ErtsNifBeamStub {
+        *stub
+    }
+
+    fn free(&self, _addr: usize) {}
+}
 
 // SAFETY: every access to the table holds ERTS_NIF_CALL_TAB_LOCK.
 unsafe impl Sync for NifCallTab {}
@@ -132,8 +227,12 @@ static ERTS_NIF_CALL_TAB: InitOnceStatic<NifCallTab> = InitOnceStatic::new();
 /// Initializes the call table and its long-lived lock.
 // Port of erts/emulator/beam/erl_nif.c (nif_call_table_init), OTP-29.1.1.
 pub(super) fn nif_call_table_init() {
-    let table = NifCallTab(UnsafeCell::new(HashMap::with_capacity(100)));
     arinsal_nif::erts_nif_call_tab_lock_init();
+    let table = NifCallTab(UnsafeCell::new(Hash::init(
+        ErtsAlcType::NIF,
+        "nif_call_tab",
+        100,
+    )));
     ERTS_NIF_CALL_TAB.init(table);
 }
 
@@ -141,7 +240,7 @@ fn erts_nif_call_tab_lock() -> Pin<&'static ErtsRwMtx> {
     arinsal_nif::erts_nif_call_tab_lock()
 }
 
-fn erts_nif_call_tab() -> *mut HashMap<usize, usize> {
+fn erts_nif_call_tab() -> *mut Hash {
     ERTS_NIF_CALL_TAB.get().0.get()
 }
 
@@ -167,68 +266,157 @@ pub(super) fn nif_call_tab_rwlock() -> NifCallTabWrite {
     }
 }
 
-impl Deref for NifCallTabRead {
-    type Target = HashMap<usize, usize>;
-
-    fn deref(&self) -> &Self::Target {
+impl NifCallTabRead {
+    /// Find a pending sequence by its original code-info address.
+    // Port of erts/emulator/beam/erl_nif.c:5109-5122 (erts_call_nif_early), OTP-29.1.1.
+    pub(super) fn call_nif_code(&self, ci: usize) -> usize {
         // SAFETY: the read lock excludes writers for the guard's lifetime.
-        unsafe { &*erts_nif_call_tab() }
+        let tab = unsafe { &*erts_nif_call_tab() };
+        let stub = tab
+            .get(&NifCallHashFunctions, &(ci, ptr::null_mut()))
+            .expect("call_nif_early breakpoint has a hashed stub");
+        stub.info.as_ptr().wrapping_add(FUNC_INFO_BYTES) as usize
     }
 }
 
-impl Deref for NifCallTabWrite {
-    type Target = HashMap<usize, usize>;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: the write lock excludes every other reader and writer.
-        unsafe { &*erts_nif_call_tab() }
-    }
-}
-
-impl DerefMut for NifCallTabWrite {
-    fn deref_mut(&mut self) -> &mut Self::Target {
+impl NifCallTabWrite {
+    fn table(&mut self) -> &mut Hash {
         // SAFETY: the write lock and the exclusive guard borrow make this the only reference.
         unsafe { &mut *erts_nif_call_tab() }
+    }
+}
+
+/// `ErtsNifFinish`: a header and the trailing array of stubs in one NIF allocation.
+// Port of erts/emulator/beam/erl_nif.c:4643-4649 (ErtsNifFinish, sizeof_ErtsNifFinish),
+// OTP-29.1.1.
+#[repr(C)]
+struct NifFinish {
+    nstubs_hashed: i32,
+    beam_stubv: [ErtsNifBeamStub; 0],
+}
+
+pub(super) struct ErtsNifFinish(NonNull<NifFinish>);
+
+// SAFETY: load_mtx serializes access to the published finish pointer. The call table lock
+// protects the bucket links, and a code barrier protects code readers from reclamation.
+unsafe impl Send for ErtsNifFinish {}
+
+impl ErtsNifFinish {
+    // Port of erts/emulator/beam/erl_nif.c:4840-4842 (erts_load_nif), OTP-29.1.1.
+    pub(super) fn alloc(nstubs: usize) -> Self {
+        let bytes = Self::size(nstubs);
+        let block = erts_alloc_fnf(ErtsAlcType::NIF, bytes)
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::NIF, bytes))
+            .cast::<NifFinish>();
+        // SAFETY: the NIF allocation is aligned and includes the header and trailing array.
+        unsafe {
+            block.as_ptr().write(NifFinish {
+                nstubs_hashed: 0,
+                beam_stubv: [],
+            });
+        }
+        Self(block)
+    }
+
+    // Port of erts/emulator/beam/erl_nif.c:4648-4649 (sizeof_ErtsNifFinish), OTP-29.1.1.
+    pub(super) fn size(nstubs: usize) -> usize {
+        size_of::<NifFinish>() + nstubs * size_of::<ErtsNifBeamStub>()
+    }
+
+    fn stubv(&self) -> *mut ErtsNifBeamStub {
+        self.0.as_ptr().wrapping_add(1).cast()
+    }
+
+    pub(super) fn stubs(&self) -> &[ErtsNifBeamStub] {
+        // SAFETY: each counted stub was initialized before insertion. The allocation lives
+        // with self; the call table can change the atomic bucket fields independently.
+        unsafe { std::slice::from_raw_parts(self.stubv(), self.0.as_ref().nstubs_hashed as usize) }
+    }
+
+    // Port of erts/emulator/beam/erl_nif.c:4893-4910 (erts_load_nif), OTP-29.1.1.
+    pub(super) fn put(
+        &mut self,
+        tab: &mut NifCallTabWrite,
+        ci: usize,
+    ) -> Option<&mut [u8; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES]> {
+        let index = self.stubs().len();
+        let stub = self.stubv().wrapping_add(index);
+        // SAFETY: the caller allocated a slot for each entry and invokes put once per entry,
+        // stopping at the first failure. The write lock excludes table readers during emission.
+        unsafe {
+            stub.write(ErtsNifBeamStub {
+                bucket: HashBucket::new(),
+                code_info_ptr: ci,
+                info: [0; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES],
+            });
+            if tab.table().put(&NifCallHashFunctions, &(ci, stub)) != stub as usize {
+                return None;
+            }
+            (*self.0.as_ptr()).nstubs_hashed += 1;
+            Some(&mut (*stub).info)
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_nif.c:5284-5308 (release_beam_stubs, erase_hashed_stubs),
+    // OTP-29.1.1.
+    pub(super) fn release(self) {
+        let mut tab = nif_call_tab_rwlock();
+        for stub in self.stubs() {
+            tab.table()
+                .erase(&NifCallHashFunctions, ptr::from_ref(stub) as usize);
+        }
+        drop(tab);
+        erts_free(ErtsAlcType::NIF, self.0.cast());
     }
 }
 
 /// `load_mtx` and the `finish` field it protects (`struct erl_module_nif`).
 // Port of erts/emulator/beam/erl_nif.c:93-124 (erl_module_nif: load_mtx, finish), OTP-29.1.1.
 pub(super) struct NifLoadFinish {
-    load_mtx: ErtsMtx,
-    finish: UnsafeCell<Option<super::ErtsNifFinish>>,
+    finish: UnsafeCell<Option<ErtsNifFinish>>,
 }
 
-// SAFETY: every access to `finish` holds `load_mtx`.
+// SAFETY: the loader initializes `finish` under code modification permission. Once the first
+// finisher is queued, `load_mtx` protects all accesses.
 unsafe impl Sync for NifLoadFinish {}
 
 /// `lib->finish` under `lib->load_mtx`.
 pub(super) struct NifLoadFinishLocked<'a> {
     _held: EthrMutexGuard<'a>,
-    finish: *mut Option<super::ErtsNifFinish>,
+    finish: *mut Option<ErtsNifFinish>,
 }
 
 impl NifLoadFinish {
     pub(super) const fn new() -> Self {
         Self {
-            load_mtx: ErtsMtx::new(),
             finish: UnsafeCell::new(None),
         }
     }
 }
 
+/// Access `lib->finish` before scheduling its first later operation.
+// Port of erts/emulator/beam/erl_nif.c:4840-4942,4992-5031 (erts_load_nif), OTP-29.1.1.
+pub(super) fn with_initial_finish<T>(
+    lib: &ModuleNif,
+    f: impl FnOnce(&mut Option<ErtsNifFinish>) -> T,
+) -> T {
+    // SAFETY: the loader holds code modification permission and has not queued the first
+    // finisher. Only that loader can use the finish pointer during this phase.
+    f(unsafe { &mut *lib.finish.finish.get() })
+}
+
 /// `erts_mtx_lock(&lib->load_mtx)`.
 pub(super) fn lock_load_finish(lib: &ModuleNif) -> NifLoadFinishLocked<'_> {
-    // SAFETY: load_nif creates every library in an Arc allocation, which never moves it.
-    let load_mtx = unsafe { Pin::new_unchecked(&lib.finish.load_mtx) };
+    // SAFETY: create_lib establishes the library's permanent address in its NIF allocation.
+    let held = unsafe { lib.library.lock_load() };
     NifLoadFinishLocked {
-        _held: load_mtx.lock(),
+        _held: held,
         finish: lib.finish.finish.get(),
     }
 }
 
 impl Deref for NifLoadFinishLocked<'_> {
-    type Target = Option<super::ErtsNifFinish>;
+    type Target = Option<ErtsNifFinish>;
 
     fn deref(&self) -> &Self::Target {
         // SAFETY: `_held` excludes every other access to `finish`.

@@ -5,9 +5,9 @@
 //! OTP-29.1.1. Recursive erts code (the match-spec compiler, PCRE compile) bounds its
 //! recursion by this limit instead of a fixed depth.
 
-use std::cell::Cell;
+use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::ethread::{ErtsTsdKey, erts_tsd_key_create, ethr_tsd_get, ethr_tsd_set};
 use std::hint::spin_loop;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering, compiler_fence};
 
 /// Result of destroying a spinlock that is still held.
@@ -164,11 +164,11 @@ pub fn erts_spin_unlock(lock: &ErtsSpinlock) {
     lock.unlock();
 }
 
-thread_local! {
-    /// `ethr_stacklimit_key__`: the lowest usable stack address of an ethr-created thread,
-    /// or 0 on a thread that was not created by
-    /// [`crate::ethread::ethr_thr_create`].
-    static STACKLIMIT: Cell<usize> = const { Cell::new(0) };
+static ETHR_STACKLIMIT_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
+
+// Port of erts/lib_src/common/ethr_aux.c (ethr_init_common__), OTP-29.1.1.
+pub(crate) fn init_stacklimit_key() {
+    ETHR_STACKLIMIT_KEY.init(erts_tsd_key_create("stacklimit"));
 }
 
 /// Bytes per kilo word (`ETHR_KW2B(1)`).
@@ -180,26 +180,29 @@ pub(crate) struct StackBounds {
     max: usize,
 }
 
+static BOUNDS: InitOnceStatic<StackBounds> = InitOnceStatic::new();
+
 fn page_align(size: usize, page: usize) -> usize {
     // Port of erts/include/internal/ethr_internal.h (ETHR_PAGE_ALIGN), OTP-29.1.1.
     (size.saturating_sub(1) / page + 1) * page
 }
 
 // Port of erts/lib_src/common/ethr_aux.c (ethr_init_common__ stack sizes), OTP-29.1.1.
+pub(crate) fn init_stack_bounds() {
+    let page = crate::raw::page_size();
+    // At least 4 KB for the user, doubled on 64-bit, about 4 KB for the system, and room
+    // for signal handlers.
+    let mut min = 4 * 1024 * 2 + 4 * 1024 + libc::SIGSTKSZ;
+    min = min.max(libc::PTHREAD_STACK_MIN);
+    // ETHR_STACK_GUARD_SIZE: the guard page counts in the requested size.
+    min += page;
+    let min = page_align(min, page);
+    let max = page_align(32 * 1024 * 1024 * 2, page);
+    BOUNDS.init(StackBounds { page, min, max });
+}
+
 pub(crate) fn stack_bounds() -> &'static StackBounds {
-    static BOUNDS: OnceLock<StackBounds> = OnceLock::new();
-    BOUNDS.get_or_init(|| {
-        let page = crate::raw::page_size();
-        // At least 4 KB for the user, doubled on 64-bit, about 4 KB for the system, and room
-        // for signal handlers.
-        let mut min = 4 * 1024 * 2 + 4 * 1024 + libc::SIGSTKSZ;
-        min = min.max(libc::PTHREAD_STACK_MIN);
-        // ETHR_STACK_GUARD_SIZE: the guard page counts in the requested size.
-        min += page;
-        let min = page_align(min, page);
-        let max = page_align(32 * 1024 * 1024 * 2, page);
-        StackBounds { page, min, max }
-    })
+    BOUNDS.get()
 }
 
 /// Stack size in bytes requested for a thread suggested `suggested_kw` kilo words, and the
@@ -229,14 +232,20 @@ pub(crate) fn ethr_set_stacklimit__(prev_c: usize, stacksize: usize) {
             limit = ((prev_c - 1) / page + 1) * page - stacksize;
         }
     }
-    STACKLIMIT.with(|cell| cell.set(limit));
+    if ethr_tsd_set(
+        *ETHR_STACKLIMIT_KEY.get(),
+        std::ptr::without_provenance_mut(limit),
+    ) != 0
+    {
+        std::process::abort();
+    }
 }
 
 /// The stack limit of the current thread, or 0 when it was not created by
 /// [`crate::ethread::ethr_thr_create`] with a stack size.
 // Port of erts/lib_src/common/ethr_aux.c (ethr_get_stacklimit), OTP-29.1.1.
 pub fn ethr_get_stacklimit() -> usize {
-    STACKLIMIT.with(Cell::get)
+    ethr_tsd_get(*ETHR_STACKLIMIT_KEY.get()).addr()
 }
 
 /// `erts_get_stacklimit`.

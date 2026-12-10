@@ -7,7 +7,8 @@
 use arinsal_alloc::alloc_util::{AllocUtil, AllocUtilOptions, Strategy};
 use arinsal_alloc::instances::ThreadSpecificAllocators;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
-use arinsal_alloc::{ThreadKind, register_thread};
+use arinsal_alloc::{ErtsThrAllocData, ThreadKind, erts_alloc_register_scheduler};
+use similar_asserts::assert_eq;
 use std::time::Instant;
 
 struct Rng(u64);
@@ -252,7 +253,11 @@ fn alloc_util_split(background: bool) -> (f64, f64) {
 fn layer_bench() {
     arinsal_alloc::typed::configure(3, 0);
     std::thread::spawn(|| {
-        assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+        let data = Box::leak(Box::new(ErtsThrAllocData::new()));
+        assert_eq!(
+            erts_alloc_register_scheduler(ThreadKind::Scheduler(1), data),
+            Ok(1)
+        );
         for background in [false, true] {
             eprintln!("background fragmentation: {background}");
             eprintln!(
@@ -291,7 +296,11 @@ fn layer_bench() {
 fn pair160() {
     arinsal_alloc::typed::configure(3, 0);
     std::thread::spawn(|| {
-        assert_eq!(register_thread(ThreadKind::Scheduler(1)), Ok(1));
+        let data = Box::leak(Box::new(ErtsThrAllocData::new()));
+        assert_eq!(
+            erts_alloc_register_scheduler(ThreadKind::Scheduler(1), data),
+            Ok(1)
+        );
         let n: usize = std::env::var("PAIR_N")
             .ok()
             .and_then(|v| v.parse().ok())

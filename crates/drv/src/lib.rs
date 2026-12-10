@@ -8,31 +8,20 @@
 use arinsal_vm as _;
 
 pub mod erl_drv_thread;
+mod erl_errno_str;
 pub mod erl_io_queue;
 pub mod misc_aux_work;
 pub mod thr_queue;
 
 use arinsal_erts_process::ssi;
 use arinsal_thr_progress as thr_progress;
-use std::borrow::Cow;
 
-mod errno_table {
-    include!(concat!(env!("OUT_DIR"), "/errno.rs"));
-}
+pub use erl_errno_str::{erl_errno_id, erts_errno_init, erts_errno_late_init};
 
 /// `erl_errno_id` names for this platform (erts/emulator/beam/erl_errno_str.c:1229).
 pub fn errno_id(eno: i32) -> String {
-    errno_name(eno).into_owned()
-}
-
-/// Borrow the platform name returned by `erl_errno_id` for known errors.
-// Port of erts/emulator/beam/erl_errno_str.c (erl_errno_id), OTP-29.1.1.
-pub fn errno_name(eno: i32) -> Cow<'static, str> {
-    errno_table::ERRNO_NAMES
-        .iter()
-        .find(|(code, _)| *code == eno)
-        .map_or_else(
-            || Cow::Owned(format!("errno_{eno}")),
-            |&(_, name)| Cow::Borrowed(name),
-        )
+    erl_errno_id(eno)
+        .to_str()
+        .expect("errno names are ASCII")
+        .to_owned()
 }

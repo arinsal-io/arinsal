@@ -57,8 +57,9 @@ pub use iterators::{
 };
 pub use raw::{
     ErtsGetNowCpuFn, ErtsGetNowMicrosFn, ErtsNapiConvertTimeUnitFn, ErtsNapiMonotonicTimeFn,
-    ErtsNapiTimeOffsetFn, ErtsProcSigSendDemonitorFn, ErtsProcSigSendMonitorFn,
-    adopt_allocated_resource, enif_self, erts_nif_execute_on_halt, with_callback_resource,
+    ErtsNapiTimeOffsetFn, ErtsNoSchedulersFn, ErtsProcSigSendDemonitorFn, ErtsProcSigSendMonitorFn,
+    ErtsReleaseCodeModPermissionFn, ErtsTrySeizeCodeModPermissionAuxFn, adopt_allocated_resource,
+    enif_self, erts_nif_execute_on_halt, with_callback_resource,
 };
 pub use res_monitor::{
     ResourceMonitor, enif_demonitor_process, enif_monitor_process, erts_fire_nif_monitor,
@@ -66,11 +67,11 @@ pub use res_monitor::{
     resource_monitor, resource_monitor_not_sent,
 };
 pub use resources::{
-    LibraryRefs, enif_alloc_resource, enif_get_resource, enif_init_resource_type,
-    enif_keep_resource, enif_make_resource, enif_open_resource_type, enif_open_resource_type_x,
-    enif_release_resource, enif_sizeof_resource, erts_nif_call_tab_lock,
-    erts_nif_call_tab_lock_init, resource_data_for_type, resource_down, resource_magic_orig_size,
-    resource_stop, resource_stop_data, resource_term, resource_type_atoms,
+    enif_alloc_resource, enif_get_resource, enif_init_resource_type, enif_keep_resource,
+    enif_make_resource, enif_open_resource_type, enif_open_resource_type_x, enif_release_resource,
+    enif_sizeof_resource, erts_nif_call_tab_lock, erts_nif_call_tab_lock_init,
+    resource_data_for_type, resource_down, resource_magic_orig_size, resource_stop,
+    resource_stop_data, resource_term, resource_type_atoms,
 };
 
 // C ABI entry points implemented by shim.c and resolved by dynamically loaded NIFs.
@@ -139,8 +140,8 @@ use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
 
 #[allow(non_upper_case_globals)]
 mod layout {
@@ -773,14 +774,13 @@ impl std::fmt::Display for NifError {
 impl std::error::Error for NifError {}
 
 /// A library callback with the same input and output contract as a BIF.
-#[derive(Clone)]
 pub struct NifFunction {
     pub name: String,
     pub arity: u32,
     pub fptr: NifFn,
     pub flags: u32,
     /// The owner when the function table is used by a standalone NIF caller.
-    standalone: Weak<ErtsModuleNif>,
+    standalone: *const ErtsModuleNif,
 }
 impl NifFunction {
     /// Invoke on the process heap `p`. An exception returns `THE_NON_VALUE` with the reason in
@@ -792,8 +792,8 @@ impl NifFunction {
             p.abi.exc.freason = arinsal_term::exc::EXC_BADARG;
             return Term::NON_VALUE;
         }
-        let lib = self.standalone.upgrade().expect("a loaded standalone NIF");
-        let mut env = raw::pre_nif_standalone(&lib, p);
+        let lib = raw::standalone_module(self);
+        let mut env = raw::pre_nif_standalone(lib, p);
         let result = lib.call(&mut env, self.fptr, (args.as_ptr(), args.len()));
         if env.post_nif() {
             return Term::NON_VALUE;
@@ -830,9 +830,15 @@ pub struct ErtsModuleNif {
     head: arinsal_erts_process::ErtsNifModHead,
     /// Flags and halt callbacks set by `enif_set_option` during load.
     options: UnsafeCell<EnvOptions>,
-    /// The `dlopen` handle, released by [`ErtsModuleNif::close`].
-    library: Mutex<Option<Arc<Library>>>,
-    closed: AtomicBool,
+    /// References from the code instance, native code, load finisher and resource types.
+    refc: AtomicIsize,
+    /// References to native code from the instance, resource callbacks and scheduled calls.
+    dynlib_refc: AtomicIsize,
+    /// Serializes access to the pending load finisher.
+    load_mtx: arinsal_alloc::ethread::ErtsMtx,
+    /// The `dlopen` handle is cleared by `really_close_dynlib` before dropping its reference.
+    handle: AtomicPtr<c_void>,
+    unload_thr_counter: AtomicIsize,
     module: String,
     functions: Vec<NifFunction>,
     load: Option<LoadFn>,
@@ -848,6 +854,19 @@ const _: () = assert!(std::mem::offset_of!(ErtsModuleNif, head) == 0);
 const _: () = assert!(std::mem::offset_of!(ErtsModuleNif, options) == 8);
 
 impl ErtsModuleNif {
+    /// Retain the module structure independently of the mapped library.
+    // Port of erts/emulator/beam/erl_nif.c:2839,5016 (prepare_opened_rt, erts_load_nif),
+    // OTP-29.1.1.
+    pub fn ref_nifmod(&self) {
+        self.refc.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Retain the mapped native code for a resource type or a scheduled call.
+    // Port of erts/emulator/beam/erl_nif.c:2838 and erts_schedule_nif, OTP-29.1.1.
+    pub fn ref_dynlib(&self) {
+        self.dynlib_refc.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Clear the owning module atom once the module instance is unloaded (`nif->mod = NULL`).
     // Port of erts/emulator/beam/erl_nif.c:5350 (`erts_unload_nif`), OTP-29.1.1.
     pub fn clear_module_atom(&self) {
@@ -951,27 +970,13 @@ impl ErtsModuleNif {
         }
         result
     }
-    /// Run the unload callbacks and release the `dlopen` handle, once. No function of the
-    /// library may be called afterwards.
-    // Port of erts/emulator/beam/erl_nif.c:2602-2618 (really_close_dynlib), OTP-29.1.1.
-    pub fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    // Port of erts/emulator/beam/erl_nif.c:2602-2614 (really_close_dynlib), OTP-29.1.1.
+    fn call_unload(&self) {
         let priv_data = self.priv_data.load(Ordering::Acquire);
-        if let Some(callback) = raw::on_unload_thread(self) {
-            callback(priv_data);
-        }
         if let Some(unload) = self.unload {
             let mut message = NifMessageEnv::with_module(self, ptr::null());
             raw::call_unload(unload, message.env(), priv_data);
         }
-        drop(
-            self.library
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take(),
-        );
     }
 }
 /// A loaded NIF image whose `load` callback has not run yet.
@@ -979,7 +984,7 @@ impl ErtsModuleNif {
 /// Dropping it closes the dynamic library without calling `unload`.
 pub struct NifImage {
     /// The `dlopen` handle; `None` for a static library linked into the executable.
-    library: Option<Arc<Library>>,
+    library: Option<Library>,
     module: String,
     functions: Vec<NifFunction>,
     load: Option<LoadFn>,
@@ -1002,8 +1007,11 @@ impl NifImage {
                 module_atom: std::sync::atomic::AtomicU32::new(module_atom),
             },
             options: UnsafeCell::new(EnvOptions::default()),
-            library: Mutex::new(self.library),
-            closed: AtomicBool::new(false),
+            refc: AtomicIsize::new(2),
+            dynlib_refc: AtomicIsize::new(1),
+            load_mtx: arinsal_alloc::ethread::ErtsMtx::new(),
+            handle: AtomicPtr::new(self.library.map_or(ptr::null_mut(), Library::into_raw)),
+            unload_thr_counter: AtomicIsize::new(-1),
             module: self.module,
             functions: self.functions,
             load: self.load,
@@ -1024,51 +1032,42 @@ impl NifImage {
         term: Term,
         old: Option<&ErtsModuleNif>,
     ) -> Result<NifLibrary, NifError> {
-        let lib = Arc::new_cyclic(|weak| {
-            let mut lib = self.create_lib();
-            for function in &mut lib.functions {
-                function.standalone = weak.clone();
-            }
-            lib
-        });
-        raw::load_standalone(&lib, old, term)?;
-        Ok(NifLibrary(lib))
+        raw::load_standalone(self, old, term)
     }
 }
 
 /// A library loaded by a standalone caller without a VM module instance.
-pub struct NifLibrary(Arc<ErtsModuleNif>);
+pub struct NifLibrary(std::ptr::NonNull<ErtsModuleNif>);
 
 impl std::ops::Deref for NifLibrary {
     type Target = ErtsModuleNif;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        raw::standalone_library(self)
     }
 }
 
 impl NifLibrary {
     /// Make the resource types of this standalone library live.
     pub fn commit_standalone_types(&self) {
-        raw::commit_standalone_types(&self.0);
+        raw::commit_standalone_types(self);
     }
 }
 
 impl Drop for NifLibrary {
     fn drop(&mut self) {
         self.rollback_resource_types();
-        self.unload_resource_types();
-        self.close();
+        raw::unload_standalone(self);
     }
 }
 /// A library opened by `dlopen`, before its init function is looked up.
 pub struct DdllHandle {
-    library: Arc<Library>,
+    library: Library,
 }
 
 /// A library whose `nif_init` function was found but not yet called.
 pub struct NifInitFunc {
-    library: Arc<Library>,
+    library: Library,
     init: unsafe extern "C" fn() -> *const EntryVersion,
 }
 
@@ -1077,15 +1076,13 @@ pub struct NifInitFunc {
 pub fn erts_sys_ddll_open(path: &Path) -> Result<DdllHandle, NifError> {
     ensure_exports();
     // SAFETY: the opened code remains loaded in the returned handle.
-    let library = Arc::new(
-        unsafe {
-            Library::open(
-                Some(path),
-                libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_LOCAL,
-            )
-        }
-        .map_err(|error| NifError::Link(error.to_string()))?,
-    );
+    let library = unsafe {
+        Library::open(
+            Some(path),
+            libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_LOCAL,
+        )
+    }
+    .map_err(|error| NifError::Link(error.to_string()))?;
     Ok(DdllHandle { library })
 }
 
@@ -1143,7 +1140,7 @@ pub fn static_nif_image(entry: &'static ErlNifEntry, module: &str) -> Result<Nif
 // checks, create_lib, function table checks), OTP-29.1.1.
 fn nif_image(
     entry: *const ErlNifEntry,
-    library: Option<Arc<Library>>,
+    library: Option<Library>,
     module: &str,
 ) -> Result<NifImage, NifError> {
     // SAFETY: a non-null entry points to static data while the library stays loaded.
@@ -1246,7 +1243,7 @@ fn nif_image(
             arity,
             fptr,
             flags,
-            standalone: Weak::new(),
+            standalone: ptr::null(),
         });
     }
     Ok(NifImage {
@@ -1273,14 +1270,6 @@ pub fn upgrade_nif(
     let library = open_nif(path, info.module)?.finish_standalone(info.term, Some(old))?;
     library.commit_standalone_types();
     Ok(library)
-}
-/// `dynlib_refc` of a library that is not bound to a module instance: nothing to count.
-struct StandaloneRefs {
-    _library: Arc<ErtsModuleNif>,
-}
-impl LibraryRefs for StandaloneRefs {
-    fn dynlib_inc(&self) {}
-    fn dynlib_dec(&self) {}
 }
 unsafe extern "C" {
     fn arinsal_nif_shim_anchor();

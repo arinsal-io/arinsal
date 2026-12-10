@@ -126,12 +126,7 @@ pub(crate) fn schedule_in(
     // on a dirty scheduler `erts_execute_dirty_system_task` runs the job.
     if !dirty {
         crate::erts_sched_registers(esdp).registers.with(|reg| {
-            super::executor_run::schedule_in_native(
-                esdp,
-                reg,
-                crate::proc_create::raw::saved_arity(c_p),
-                crate::proc_create::raw::psd(c_p),
-            )
+            super::executor_run::schedule_in_native(esdp, reg, crate::proc_create::raw::psd(c_p))
         });
     }
     true

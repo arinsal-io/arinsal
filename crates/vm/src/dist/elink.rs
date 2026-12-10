@@ -10,66 +10,10 @@ use super::{
     erts_dsig_send, local_pid_term,
 };
 use crate::Process;
-use crate::monitor_link::{Link, node_type};
+use crate::monitor_link::{Link, MonLnkDistPtr, node_type};
 use crate::node_tables;
 use crate::{Pid, Signal, plain_event_node};
 use arinsal_term::Term;
-use std::sync::Arc;
-
-/// The proc half of an external link in transit as a [`Signal::DistLink`] (erts queues
-/// `&ldp->proc` itself). A half dropped without reaching a link tree takes its dist half out of
-/// the connection, as erts does when the signal cannot be queued.
-pub(crate) struct DistLinkHalf(std::sync::Mutex<Option<Link>>);
-
-impl DistLinkHalf {
-    fn new(link: Link) -> Self {
-        Self(std::sync::Mutex::new(Some(link)))
-    }
-
-    /// `lnk_func` of the proc half a [`Signal::DistLink`] payload still holds.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_debug_foreach_sig,
-    // ERTS_SIG_Q_OP_LINK), OTP-29.1.1.
-    pub(crate) fn with_view(
-        shared: &crate::SharedPayload,
-        f: impl FnOnce(arinsal_term::monitor_link::LinkRef<'_>),
-    ) {
-        let Some(half) = shared.0.downcast_ref::<Self>() else {
-            return;
-        };
-        let link = half
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(link) = link.as_ref() {
-            f(link.view());
-        }
-    }
-
-    /// Take the link half out of a [`Signal::DistLink`] payload.
-    pub(crate) fn take(shared: &crate::SharedPayload) -> Option<Link> {
-        shared
-            .0
-            .downcast_ref::<Self>()?
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-}
-
-impl Drop for DistLinkHalf {
-    fn drop(&mut self) {
-        let link = self
-            .0
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(link) = link {
-            let deleted = link.dist_delete_other();
-            link.release_external(deleted);
-        }
-    }
-}
 
 /// `ERTS_MAX_UINT64_HEAP_SIZE` (big.h, 64-bit): a one-digit bignum.
 const ERTS_MAX_UINT64_HEAP_SIZE: usize = 1 + 1;
@@ -173,39 +117,34 @@ pub(super) fn erts_dsig_send_exit_tt(
 /// dist half into the connection and queue its proc half to the local process; an old
 /// incarnation of this node or a dead process gets a `noproc` exit back.
 // Port of erts/emulator/beam/dist.c (erts_net_message, DOP_LINK), OTP-29.1.1.
-pub(super) fn incoming_link(
-    mld: &std::sync::Arc<crate::monitor_link::MonLnkDist>,
-    remote: Term,
-    to: Term,
-) -> Option<()> {
+pub(super) fn incoming_link(mld: MonLnkDistPtr, remote: Term, to: Term) -> Option<()> {
     let connection_id = mld.connection_id;
     if let Some(to) = Pid::from_term(to) {
         let (proc_half, dist_half) =
             Link::create_external(node_type::LINK_DIST_PROC, to.into(), remote);
         let not_inserted = dist_half.dist_insert(mld).err();
-        let signal = Signal::DistLink(crate::SharedPayload(Arc::new(DistLinkHalf::new(proc_half))));
-        if crate::proc_queue_signal(
-            None,
-            remote,
-            to,
-            plain_event_node(signal),
-            false,
-            arinsal_term::message::sigtag::OP_LINK,
-        )
-        .is_ok()
-        {
-            if let Some(dist_half) = not_inserted {
-                // Race: connection already down => send link exit.
-                send_link_exit_noconnection(dist_half);
+        let signal = crate::proc_create::ProcessMonitorData::link_signal(proc_half);
+        match crate::erts_proc_sig_send_link(None, remote, to, signal) {
+            Ok(()) => {
+                if let Some(dist_half) = not_inserted {
+                    send_link_exit_noconnection(dist_half);
+                }
+                return Some(());
             }
-            return Some(());
+            Err(signal) => {
+                let proc_half = Link::from_signal_header(signal.into_raw().cast());
+                if let Some(dist_half) = not_inserted {
+                    Link::release_both(proc_half, dist_half);
+                } else {
+                    let deleted = proc_half.dist_delete_other();
+                    proc_half.release_external(deleted);
+                }
+            }
         }
-        // The dropped signal took the dist half out of the connection and released both.
-        drop(not_inserted);
     }
     // Failed to send signal or old incarnation: reply noproc.
     let mut ctx = ErtsDSigSendContext::default();
-    if dsig_prepare_no_proc(&mut ctx, mld.nodename, connection_id, false) {
+    if dsig_prepare_no_proc(&mut ctx, mld.nodename(), connection_id, false) {
         let code = erts_dsig_send_exit(
             &mut ctx,
             None,
@@ -239,7 +178,7 @@ pub(super) fn queue_link_exit_noconnection(
     let view = dist_half.view();
     let from = view.external_pid().expect("distributed link pid");
     let local = view.external_local().expect("distributed link local pid");
-    let from_tag = Term::atom(arinsal_term::Atom(dist.nodename));
+    let from_tag = Term::atom(arinsal_term::Atom(dist.nodename()));
     crate::process::erts_proc_sig_send_link_exit_noconnection(
         from_tag,
         from,
@@ -485,10 +424,7 @@ pub(super) fn link_external(
         DsigPrep::Connected | DsigPrep::Pending => {
             let entry = entry.expect("ERTS_DSP_RLOCK keeps the prepared entry locked");
             let connection_id = ctx.connection_id;
-            let mld = entry
-                .mld
-                .clone()
-                .expect("a connected or pending entry has its mld");
+            let mld = entry.mld.expect("a connected or pending entry has its mld");
             let inserting = match (dist_half, prepared) {
                 (Some(dist_half), _) => Some(dist_half),
                 (None, Some((proc_half, dist_half))) if old_connection != Some(connection_id) => {
@@ -509,7 +445,7 @@ pub(super) fn link_external(
                 }
             };
             if let Some(dist_half) = inserting
-                && let Err(dist_half) = dist_half.dist_insert(&mld)
+                && let Err(dist_half) = dist_half.dist_insert(mld)
             {
                 // The connection went down after the prepare.
                 send_link_exit_noconnection(dist_half);

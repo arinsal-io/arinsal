@@ -97,7 +97,6 @@ fn bs_create_bin_helpers_reserve_the_alloc_words() {
             "--nocapture",
         ])
         .env(CHILD, &path)
-        .env("ARINSAL_BEAMASM_VALIDATE", "1")
         .output_polled()
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);

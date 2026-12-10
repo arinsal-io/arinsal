@@ -159,20 +159,6 @@ impl ErtsPTab {
             .is_some()
     }
 
-    /// Assign and publish the identifier under the same listing read lock.
-    // Port of erts/emulator/beam/erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
-    fn new_port_element(&self, port: &crate::drv::ports::raw::NewPort) -> Option<Term> {
-        // `init_ptab_el` of io.c (insert_port_struct): the identifier is written before the
-        // element is published; the table sets `started_interval` and `refc` 1.
-        // SAFETY: the port is unpublished and `common` is its first member.
-        let inserted = unsafe {
-            self.erts_ptab_new_element(port.as_common_ptr(), |data| {
-                port.init_id(Term::port(data).expect("port table yields valid identifier data"));
-            })
-        };
-        inserted.then(|| crate::drv::ports::raw::port_id(**port))
-    }
-
     /// Live ports in table order (`erts_ptab_processes` scan order).
     pub(crate) fn for_each(&self, mut f: impl FnMut(Port)) {
         let _delay = crate::erts_thr_progress_unmanaged_delay();
@@ -515,17 +501,21 @@ pub(crate) fn erts_open_driver(
     };
     let drv_port: Port = *handle;
     // io.c (create_port): the port is created locked, and its opener releases it.
-    let port = crate::drv::ports::raw::LockedPort::new(&handle);
-    if create_port(&handle, opts.parallelism).is_none() {
+    let driver_lock = handle.lock_driver();
+    let Some((_, port_lock)) = create_port(&handle, opts.parallelism) else {
+        drop(driver_lock);
         // erts_free(ERTS_ALC_T_PORT, prt): the port never had a reference.
-        drop(port);
         handle.free_unpublished();
         crate::ddll::port_closed(&driver);
         if let Some(handle) = driver.handle() {
             crate::ddll::erts_ddll_dereference_driver(handle);
         }
         return Err((ERR_TYPE_ARGS, SYSTEM_LIMIT));
-    }
+    };
+    let port = crate::drv::ports::raw::LockedPort::new(
+        &handle,
+        driver_lock.or(port_lock).expect("port or driver lock"),
+    );
     // The open trace follows publication and precedes start.
     if crate::trace::is_port_handle_traced_fl(&drv_port, crate::trace::PORTS)
         && let Some(caller) = pid.to_term()
@@ -747,10 +737,13 @@ fn make_driver_handle(
 
 /// Publish the locked port in INITIALIZING, then finish the fields needed by its driver.
 // Port of erts/emulator/beam/io.c:398-452 (create_port), OTP-29.1.1.
-fn create_port(port: &crate::drv::ports::raw::NewPort, parallelism: bool) -> Option<Term> {
+fn create_port(
+    port: &crate::drv::ports::raw::NewPort,
+    parallelism: bool,
+) -> Option<(Term, Option<crate::drv::ports::raw::PortLockGuard<'_>>)> {
     use crate::drv::port_task::{PTS_FLG_FORCE_SCHED, PTS_FLG_PARALLELISM};
 
-    let id = erts_port().new_port_element(port)?;
+    let (id, lock) = raw::insert_port_struct(port)?;
     crate::trace::port_opened(port);
     port.initq();
 
@@ -765,7 +758,7 @@ fn create_port(port: &crate::drv::ports::raw::NewPort, parallelism: bool) -> Opt
         port.f_sched_flags().fetch_or(flags, Ordering::Relaxed);
     }
     port.create_port_state();
-    Some(id)
+    Some((id, lock))
 }
 
 /// Port of erts/emulator/beam/io.c:1203 (erts_schedule_proc2port_signal, the caller side of a

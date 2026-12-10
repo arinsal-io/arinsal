@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use arinsal_term::{Atom, IndexSlot, global_atoms};
 use arinsal_thr_progress::InitOnceStatic;
 
-use crate::natives::nif::ModuleNif;
+use crate::natives::nif::{ModuleNif, ModuleNifPtr};
 
 use raw::ModuleTables;
 
@@ -401,15 +401,14 @@ impl ModuleInstance {
     }
 
     /// The NIF bound to this instance, read under the code permissions or an active-index read.
-    pub(crate) fn nif(&self) -> Option<std::sync::Arc<ModuleNif>> {
-        raw::nif(self)
+    pub(crate) fn nif(&self) -> Option<ModuleNifPtr> {
+        ModuleNifPtr::from_ptr(self.nif.load(Ordering::Acquire))
     }
 
     /// Binds the NIF library while the code modification permission is held.
-    pub(crate) fn bind_nif(&self, lib: std::sync::Arc<ModuleNif>) {
+    pub(crate) fn bind_nif(&self, lib: ModuleNifPtr) {
         debug_assert!(self.nif.load(Ordering::Relaxed).is_null());
-        self.nif
-            .store(std::sync::Arc::into_raw(lib).cast_mut(), Ordering::Release);
+        self.nif.store(lib.as_ptr(), Ordering::Release);
     }
 
     /// Releases the library bound to the old instance under the old-code write lock.

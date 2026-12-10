@@ -489,7 +489,10 @@ fn resume_trace_process(process: ProcRef) {
 /// Schedule the zero-reference session destructor on a normal scheduler.
 // Port of erts/emulator/beam/erl_bif_trace.c:1189 (tracer_session_destructor), OTP-29.1.1.
 pub(crate) fn schedule_trace_session_destroy_aux(session: &crate::trace::ErtsTraceSession) {
-    let scheduler_id = crate::current_normal_scheduler().map_or(1, |id| id + 1);
+    let scheduler_id = match crate::erts_get_scheduler_id() {
+        0 => 1,
+        id => id,
+    };
     crate::code_ix::raw::schedule_code_mod_aux(
         scheduler_id,
         trace_session_destroy_aux,

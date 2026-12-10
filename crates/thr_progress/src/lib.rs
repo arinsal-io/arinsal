@@ -311,16 +311,13 @@ static CURRENT: AtomicU64 = AtomicU64::new(0);
 /// Initialize the shared progress word and the main thread's progress-data slot.
 // Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_pre_init), OTP-29.1.1.
 pub fn erts_thr_progress_pre_init() {
-    let key = ethread::erts_tsd_key_create("erts_thr_prgr_data_key");
-    ERTS_THR_PRGR_DATA_KEY.store(key as usize, Ordering::Relaxed);
-    CURRENT.store(0, Ordering::Relaxed);
+    raw::erts_thr_progress_pre_init();
 }
 
 /// Allocate `intrnl`: the indexed progress, callback and wakeup arrays.
 ///
-/// Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_init), OTP-29.1.1, which
-/// `erl_start` runs once: erts has one runtime per OS process, so a second runtime in the same
-/// process is refused here instead of getting a thread progress of its own.
+/// Port of erts/emulator/beam/erl_thr_progress.c (erts_thr_progress_init), OTP-29.1.1.
+/// `erl_start` calls it once on the main thread, before starting its readers.
 pub fn erts_thr_progress_init(no_schedulers: usize, managed: usize, unmanaged: usize) {
     raw::erts_thr_progress_init(no_schedulers, managed, unmanaged);
 }
@@ -521,16 +518,6 @@ impl AuxWorkLater {
     pub fn current_thr_prgr(&self) -> u64 {
         self.current_thr_prgr
     }
-}
-
-/// erts `erts_thr_prgr_data_key__`: the `ErtsThrPrgrData *` of a managed, a registered
-/// unmanaged, or a temporary thread; a plain global that [`erts_thr_progress_pre_init`]
-/// creates before any thread reads it (a relaxed atomic is a plain load).
-static ERTS_THR_PRGR_DATA_KEY: AtomicUsize = AtomicUsize::new(0);
-
-#[inline(always)]
-fn erts_thr_prgr_data_key__() -> ethread::ErtsTsdKey {
-    ERTS_THR_PRGR_DATA_KEY.load(Ordering::Relaxed) as ethread::ErtsTsdKey
 }
 
 thread_local! {
@@ -1115,7 +1102,7 @@ fn thr_progress_unblock(tpdp: raw::TpdPtr) {
 /// `perhaps_thr_prgr_data(NULL)`: the tpd in `erts_thr_prgr_data_key__`, if any.
 // Port of erl_thr_progress.c:290 (perhaps_thr_prgr_data), OTP-29.1.1.
 fn perhaps_thr_prgr_data() -> Option<raw::TpdPtr> {
-    raw::TpdPtr::from_raw(ethread::erts_tsd_get(erts_thr_prgr_data_key__()))
+    raw::TpdPtr::from_raw(ethread::erts_tsd_get(raw::erts_thr_prgr_data_key__()))
 }
 
 /// `tmp_thr_prgr_data(NULL)`: the calling thread's tpd, or a temporary one set in the key.
@@ -1131,7 +1118,7 @@ fn tmp_thr_prgr_data() -> raw::TpdPtr {
 
 /// `erts_tsd_set(erts_thr_prgr_data_key__, tpd)`.
 fn set_thr_prgr_data(tpd: Option<raw::TpdPtr>) {
-    ethread::erts_tsd_set(erts_thr_prgr_data_key__(), raw::TpdPtr::as_raw(tpd));
+    ethread::erts_tsd_set(raw::erts_thr_prgr_data_key__(), raw::TpdPtr::as_raw(tpd));
 }
 
 /// Clear a temporary tpd from `erts_thr_prgr_data_key__` and free it.

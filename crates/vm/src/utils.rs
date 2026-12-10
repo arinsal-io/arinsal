@@ -9,24 +9,26 @@
 use crate::erl_trace::erts_queue_error_logger_message;
 use arinsal_erts_process::sched_random::erts_sched_local_random;
 use arinsal_term::message::{MessageHeap, MessageHeapBlock};
-use arinsal_term::{HeapAlloc, ProcessHeap, Term, TermBuilder, TermError, atoms};
-use arinsal_thr_progress::InitOnceStatic;
+use arinsal_term::{HeapAlloc, HeapReservation, ProcessHeap, Term, TermBuilder, TermError, atoms};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// `saved_emu_args`: the emulator's `argv` as `early_init` received it.
-// Port of erts/emulator/beam/utils.c (saved_emu_args), OTP-29.1.1.
-static SAVED_EMU_ARGS: InitOnceStatic<Vec<String>> = InitOnceStatic::with_value(Vec::new());
+mod raw;
+pub(crate) use raw::erts_save_emu_args;
 
-/// `erts_save_emu_args(argc, argv)`.
-// Port of erts/emulator/beam/utils.c (erts_save_emu_args), OTP-29.1.1.
-pub(crate) fn erts_save_emu_args(argv: &[String]) {
-    SAVED_EMU_ARGS.init(argv.to_vec());
-}
-
-/// `erts_get_emu_args`: the saved arguments, empty before `early_init`.
+/// `erts_get_emu_args`: build the saved emulator argv as a list of byte lists.
 // Port of erts/emulator/beam/utils.c (erts_get_emu_args), OTP-29.1.1.
-pub(crate) fn erts_get_emu_args() -> &'static [String] {
-    SAVED_EMU_ARGS.get()
+pub(crate) fn erts_get_emu_args(p: &mut crate::CP<'_>) -> Term {
+    let args = raw::saved_emu_args();
+    let words = 2 * (args.no_bytes() + args.args().len());
+    let mut hp = HeapReservation::new(p.heap_mut(), words);
+    let mut builder = TermBuilder::new(&mut hp);
+    let mut result = Term::NIL;
+    for arg in args.args().iter().rev() {
+        let arg = bld_bytes_list(&mut builder, arg.as_bytes(), Term::NIL);
+        result = builder.cons(arg, result);
+    }
+    debug_assert_eq!(hp.cursor(), hp.limit());
+    result
 }
 
 /// `erts_error_logger_warnings` as the letter of `+W` that selects it.
@@ -61,7 +63,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::EqFn = eq;
 
 /// Port of utils.c `erts_send_warning_to_logger_str`.
 pub(crate) fn send_warning_to_logger_str(gleader: Term, text: &str) {
-    do_send_to_logger(erts_error_logger_warnings(), gleader, text);
+    do_send_to_logger(erts_error_logger_warnings(), gleader, text.as_bytes());
 }
 
 /// `erts_send_warning_to_logger_nogl`: no group leader.
@@ -74,7 +76,7 @@ const _: arinsal_external::ErtsSendWarningToLoggerNoglFn = erts_send_warning_to_
 
 /// Port of utils.c `erts_send_error_to_logger_str` with the caller's group leader.
 pub(crate) fn send_error_to_logger_str(gleader: Term, text: &str) {
-    do_send_to_logger(Term::atom(atoms::ERROR), gleader, text);
+    do_send_to_logger(Term::atom(atoms::ERROR), gleader, text.as_bytes());
 }
 
 /// `erts_send_error_to_logger(gleader, dsbuf)`: the text with the caller's group leader.
@@ -89,9 +91,15 @@ const _: arinsal_beamops::ErtsSendErrorToLoggerFn = erts_send_error_to_logger;
 // Port of erts/emulator/beam/utils.c (erts_send_error_to_logger_nogl), OTP-29.1.1.
 #[unsafe(no_mangle)]
 pub extern "Rust" fn erts_send_error_to_logger_nogl(text: &str) {
-    send_error_to_logger_str(Term::NIL, text);
+    send_error_to_logger_bytes_nogl(text.as_bytes());
 }
 const _: arinsal_external::ErtsSendErrorToLoggerNoglFn = erts_send_error_to_logger_nogl;
+
+/// Send the `erts_dsprintf` buffer bytes to the logger with no group leader.
+// Port of erts/emulator/beam/utils.c (erts_send_error_to_logger_nogl), OTP-29.1.1.
+pub(crate) fn send_error_to_logger_bytes_nogl(text: &[u8]) {
+    do_send_to_logger(Term::atom(atoms::ERROR), Term::NIL, text);
+}
 
 /// Port of utils.c `erts_send_error_term_to_logger` (`do_send_term_to_logger`): `format` is
 /// the dsprintf buffer, `args` a list on the caller's live heap.
@@ -101,9 +109,9 @@ pub(crate) fn send_error_term_to_logger(gleader: Term, format: &str, args: Term)
 
 /// `do_send_to_logger`: use format `~s~n` and the text as its single argument.
 // Port of erts/emulator/beam/utils.c (do_send_to_logger), OTP-29.1.1.
-fn do_send_to_logger(tag: Term, gleader: Term, text: &str) {
+fn do_send_to_logger(tag: Term, gleader: Term, text: &[u8]) {
     do_send_logger_message(tag, gleader, "~s~n", |builder| {
-        let text = builder.string_to_list(text);
+        let text = builder.bytes_to_list(text);
         builder.list_from_iter([text])
     });
 }

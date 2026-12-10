@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
 
-use arinsal_alloc::instances::{get_aux_work_tid, thread_alloc_ix_and_scheduler};
+use arinsal_alloc::instances::get_aux_work_tid;
 use arinsal_alloc::sspa::SspaPool;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_erts_process::{
@@ -69,8 +69,10 @@ fn queues() -> &'static [ErtsThrQ] {
 
 // Port of erts/emulator/beam/erl_process.c:1805 (misc_aux_work_alloc), OTP-29.1.1.
 fn misc_aux_work_alloc() -> NonNull<ErtsMiscAuxWork> {
-    let (ix, scheduler) = thread_alloc_ix_and_scheduler();
-    if scheduler && let Some(block) = MISC_AUX_WORK_PRE_ALLOC.get().alloc(ix - 1) {
+    let no = arinsal_erts_process::erts_get_scheduler_id();
+    if no != 0
+        && let Some(block) = MISC_AUX_WORK_PRE_ALLOC.get().alloc(no - 1)
+    {
         return block.cast();
     }
     let size = size_of::<ErtsMiscAuxWork>();
@@ -81,8 +83,7 @@ fn misc_aux_work_alloc() -> NonNull<ErtsMiscAuxWork> {
 
 // Port of erts/emulator/beam/erl_process.c:1805 (misc_aux_work_free), OTP-29.1.1.
 fn misc_aux_work_free(work: NonNull<ErtsMiscAuxWork>) {
-    let (ix, scheduler) = thread_alloc_ix_and_scheduler();
-    let cix = if scheduler { (ix - 1) as isize } else { -1 };
+    let cix = arinsal_erts_process::erts_get_scheduler_id() as isize - 1;
     if !MISC_AUX_WORK_PRE_ALLOC.get().free(cix, work.cast()) {
         erts_free(ErtsAlcType::MISC_AUX_WORK, work.cast());
     }

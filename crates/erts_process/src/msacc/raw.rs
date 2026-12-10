@@ -4,14 +4,17 @@
 
 use super::{MsAccAction, MsAccSnapshot};
 use crate::{MSACC_STATE_COUNT, MsaccState};
-use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
-use std::cell::Cell;
+use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::ethread::rwmutex::ErtsRwMtxStatic;
+use arinsal_thr_progress::ethread::{
+    ErtsMtx, ErtsTsdKey, EthrMutexGuard, erts_tsd_get, erts_tsd_key_create, erts_tsd_set,
+};
+use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::raw::c_char;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[repr(transparent)]
@@ -50,16 +53,25 @@ struct MsAccLists {
     unmanaged_count: usize,
 }
 
-static MSACC_LISTS: RwLock<MsAccLists> = RwLock::new(MsAccLists {
+struct MsAccListsCell(UnsafeCell<MsAccLists>);
+
+// SAFETY: all accesses to the lists are protected by MSACC_MUTEX.
+unsafe impl Sync for MsAccListsCell {}
+
+static MSACC_MUTEX: ErtsRwMtxStatic = ErtsRwMtxStatic::new();
+static MSACC_LISTS: MsAccListsCell = MsAccListsCell(UnsafeCell::new(MsAccLists {
     managed: ErtsMsAccPtr(std::ptr::null_mut()),
     unmanaged: ErtsMsAccPtr(std::ptr::null_mut()),
     unmanaged_count: 0,
-});
+}));
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static ERTS_MSACC_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
 
-thread_local! {
-    /// `ERTS_MSACC_TSD_GET()` / `ERTS_MSACC_TSD_SET()`.
-    static MSACC_KEY: Cell<*mut ErtsMsAcc> = const { Cell::new(std::ptr::null_mut()) };
+/// Initialize the MSACC list rwmutex and TSD before any thread registers a record.
+// Port of erts/emulator/beam/erl_msacc.c (erts_msacc_early_init), OTP-29.1.1.
+pub fn erts_msacc_early_init() {
+    MSACC_MUTEX.init(Default::default());
+    ERTS_MSACC_KEY.init(erts_tsd_key_create("erts_msacc_key"));
 }
 
 fn current_tid() -> libc::pthread_t {
@@ -73,11 +85,11 @@ fn tids_equal(left: libc::pthread_t, right: libc::pthread_t) -> bool {
 }
 
 fn set_tsd(msacc: *mut ErtsMsAcc) {
-    MSACC_KEY.with(|key| key.set(msacc));
+    erts_tsd_set(*ERTS_MSACC_KEY.get(), msacc.cast());
 }
 
 fn tsd() -> *mut ErtsMsAcc {
-    MSACC_KEY.with(Cell::get)
+    erts_tsd_get(*ERTS_MSACC_KEY.get()).cast()
 }
 
 pub(super) fn tsd_is_set() -> bool {
@@ -100,16 +112,9 @@ pub unsafe fn init_thread(
     id: u64,
     managed: bool,
 ) {
-    // Port of erl_msacc.c (erts_msacc_init_thread: `if (!managed) erts_mtx_init(&msacc->mtx,
-    // ...)`), OTP-29.1.1.
-    let mtx = if managed {
-        MaybeUninit::uninit()
-    } else {
-        MaybeUninit::new(ErtsMtx::new())
-    };
     let msacc_node = ErtsMsAcc {
         unmanaged: i32::from(!managed),
-        mtx,
+        mtx: MaybeUninit::uninit(),
         next: ErtsMsAccPtr(std::ptr::null_mut()),
         tid: current_tid(),
         id,
@@ -125,13 +130,15 @@ pub unsafe fn init_thread(
     // exactly once and retained for the runtime lifetime like `erts_alloc(ERTS_ALC_T_MSACC)`.
     unsafe { msacc.write(msacc_node) };
 
-    let mut lists = MSACC_LISTS.write().unwrap();
-    // SAFETY: this allocation has not yet been published to another thread.
+    let _guard = MSACC_MUTEX.get().write();
+    // SAFETY: the list write lock is held and this record has not yet been linked.
     unsafe {
+        let lists = &mut *MSACC_LISTS.0.get();
         if managed {
             (*msacc).next = lists.managed;
             lists.managed = ErtsMsAccPtr(msacc);
         } else {
+            (*msacc).mtx.write(ErtsMtx::new());
             (*msacc).next = lists.unmanaged;
             lists.unmanaged = ErtsMsAccPtr(msacc);
             lists.unmanaged_count += 1;
@@ -274,7 +281,9 @@ pub(super) fn apply_managed(msacc: ErtsMsAccPtr, action: MsAccAction) {
 
 fn find_current_managed() -> *mut ErtsMsAcc {
     let tid = current_tid();
-    let lists = MSACC_LISTS.read().unwrap();
+    let _guard = MSACC_MUTEX.get().read();
+    // SAFETY: the list is protected by the read lock.
+    let lists = unsafe { &*MSACC_LISTS.0.get() };
     let mut ptr = lists.managed.0;
     while !ptr.is_null() {
         // SAFETY: the read lock protects list links and nodes remain allocated for runtime lifetime.
@@ -328,7 +337,9 @@ pub(super) fn gather_current_managed() -> MsAccSnapshot {
 /// Apply the unmanaged-thread action while holding the list lock and each entry lock.
 // Port of erts/emulator/beam/erl_msacc.c (unmanaged action branches of erts_msacc_request), OTP-29.1.1.
 pub(super) fn request_unmanaged(action: MsAccAction) {
-    let lists = MSACC_LISTS.read().unwrap();
+    let _guard = MSACC_MUTEX.get().read();
+    // SAFETY: the list is protected by the read lock.
+    let lists = unsafe { &*MSACC_LISTS.0.get() };
     let mut ptr = lists.unmanaged.0;
     while !ptr.is_null() {
         let _guard = lock_unmanaged(ptr);
@@ -368,7 +379,9 @@ fn state_from_index(state: usize) -> MsaccState {
 /// Read unmanaged counters after dropping the global list lock.
 pub(super) fn gather_unmanaged() -> Vec<MsAccSnapshot> {
     let entries = {
-        let lists = MSACC_LISTS.read().unwrap();
+        let _guard = MSACC_MUTEX.get().read();
+        // SAFETY: the list is protected by the read lock.
+        let lists = unsafe { &*MSACC_LISTS.0.get() };
         let mut entries = Vec::with_capacity(lists.unmanaged_count);
         let mut ptr = lists.unmanaged.0;
         while !ptr.is_null() {

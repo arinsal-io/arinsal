@@ -32,7 +32,7 @@ pub use ddq::DdStatus;
 pub use instances::{
     ErtsThrAllocData, RegisterError, ThreadKind, erts_alloc_handle_delayed_dealloc,
     erts_alloc_register_delayed_dealloc_handler_thread, erts_alloc_register_scheduler,
-    register_delayed_dealloc_handler_thread, register_thread, thread_alloc_ix,
+    thread_alloc_ix,
 };
 pub use raw::{ErtsAllocatorInfo, SysAllocStat, apply_default_sys_alloc_opts, sys_alloc_stat};
 pub use typed::ALLOCATOR_NAMES;

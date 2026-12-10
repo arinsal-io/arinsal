@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use arinsal_term::Term;
 
 use crate::drv::{Driver, DriverEntry, ERL_DE_LOAD_ERROR_FAILED_INIT, dl_close};
-pub(crate) use raw::{DriverLinks, ListCell, init_driver_list_lock, with_driver_entry_lock};
+pub(crate) use raw::{DriverLinks, ListCell, init_driver_list_lock};
 pub use raw::{
     DriverListRead, DriverListWrite, DriverPtr, HandlePtr, driver_list_read, driver_list_write,
 };
@@ -207,33 +207,34 @@ pub(crate) fn forker_driver() -> DriverPtr {
 /// `driver_tab` in order, with the list write-locked and the recursion flag set.
 // Port of erts/emulator/beam/io.c (erts_init_io), OTP-29.1.1.
 pub(crate) fn init_static_drivers() {
-    raw::with_driver_entry_lock(|list| {
-        for (slot, de) in [
-            (&FD_DRIVER, &crate::spawn_drv::FD_DRIVER_ENTRY),
-            (&SPAWN_DRIVER, &crate::spawn_drv::SPAWN_DRIVER_ENTRY),
-            (
-                &FORKER_DRIVER,
-                &crate::spawn_drv::forker::FORKER_DRIVER_ENTRY,
-            ),
-        ] {
-            let (driver, init) = Driver::init_driver(de, None).expect("static driver entry");
-            slot.set(DriverPtr::alloc(driver));
-            if let Some(init) = init {
-                call_c_init(init);
-            }
+    raw::set_driver_list_lock_status(true);
+    let mut list = driver_list_write();
+    for (slot, de) in [
+        (&FD_DRIVER, &crate::spawn_drv::FD_DRIVER_ENTRY),
+        (&SPAWN_DRIVER, &crate::spawn_drv::SPAWN_DRIVER_ENTRY),
+        (
+            &FORKER_DRIVER,
+            &crate::spawn_drv::forker::FORKER_DRIVER_ENTRY,
+        ),
+    ] {
+        let (driver, init) = Driver::init_driver(de, None).expect("static driver entry");
+        slot.set(DriverPtr::alloc(driver));
+        if let Some(init) = init {
+            call_c_init(init);
         }
-        for dp in driver_tab() {
-            erts_add_driver_entry(list, dp.de, None, dp.taint);
-        }
-    });
+    }
+    for dp in driver_tab() {
+        erts_add_driver_entry(Some(&mut list), dp.de, None, dp.taint);
+    }
+    raw::set_driver_list_lock_status(false);
 }
 
 /// Allocate a driver for `de`, add it to the head of the list and run the entry's
-/// `init`; a failing `init` takes the head off again. The caller holds the write lock
-/// and has set the recursion flag when the entry may add or remove entries itself.
+/// `init`; a failing `init` takes the head off again. If taking the write lock here,
+/// publish the recursion marker before invoking the driver.
 // Port of erts/emulator/beam/io.c (erts_add_driver_entry, init_driver), OTP-29.1.1.
-pub(crate) fn erts_add_driver_entry(
-    list: &mut DriverListWrite,
+fn erts_add_driver_entry(
+    list: Option<&mut DriverListWrite>,
     de: DriverEntry,
     handle: Option<HandlePtr>,
     taint: bool,
@@ -243,7 +244,19 @@ pub(crate) fn erts_add_driver_entry(
     };
     let name_atom = driver.name_atom();
     let dp = DriverPtr::alloc(driver);
+    let locked_here = list.is_none();
+    let mut acquired;
+    let list = match list {
+        Some(list) => list,
+        None => {
+            acquired = driver_list_write();
+            &mut acquired
+        }
+    };
     list.insert(dp);
+    if locked_here {
+        raw::set_driver_list_lock_status(true);
+    }
     // `init` may remove this entry (inet_init removes the dummy inet driver), so `dp` is
     // read again only when `init` failed.
     let err = init.map_or(0, call_c_init);
@@ -254,15 +267,17 @@ pub(crate) fn erts_add_driver_entry(
         list.pop_through(dp);
         raw::erts_destroy_driver(dp);
     }
+    if locked_here {
+        raw::set_driver_list_lock_status(false);
+    }
     err
 }
 
-/// `add_driver_entry`: the result of the entry's `init` is ignored.
+/// Add a linked-in entry and ignore its initialization result.
 // Port of erts/emulator/beam/io.c (add_driver_entry), OTP-29.1.1.
 pub(crate) fn add_driver_entry(de: DriverEntry) {
-    raw::with_driver_entry_lock(|list| {
-        erts_add_driver_entry(list, de, None, false);
-    });
+    let mut existing = raw::locked_driver_list();
+    erts_add_driver_entry(existing.as_mut(), de, None, false);
 }
 
 /// `remove_driver_entry`: `1` when removed, `0` when not listed, `-1` for a
@@ -270,17 +285,16 @@ pub(crate) fn add_driver_entry(de: DriverEntry) {
 // Port of erts/emulator/beam/io.c (remove_driver_entry), OTP-29.1.1.
 pub(crate) fn remove_driver_entry(de: DriverEntry) -> i32 {
     let entry = de as usize;
-    raw::with_driver_entry_lock(|list| {
-        let Some(dp) = list.find(|driver| driver.entry_addr() == entry) else {
-            return 0;
-        };
-        if dp.handle().is_some() {
-            return -1;
-        }
-        list.unlink(dp);
-        raw::erts_destroy_driver(dp);
-        1
-    })
+    let mut list = raw::maybe_lock_driver_list();
+    let Some(dp) = list.find(|driver| driver.entry_addr() == entry) else {
+        return 0;
+    };
+    if dp.handle().is_some() {
+        return -1;
+    }
+    list.unlink(dp);
+    raw::erts_destroy_driver(dp);
+    1
 }
 
 /// Intern the driver entry's C name using `init_driver`'s Latin-1 encoding.
@@ -315,7 +329,7 @@ impl DriverListWrite {
         state.flags = 0;
         state.status = Status::Ok;
 
-        if erts_add_driver_entry(self, entry, Some(handle), true) != 0 {
+        if erts_add_driver_entry(Some(self), entry, Some(handle), true) != 0 {
             let state = self.state_mut(handle);
             state.full_path = None;
             state.library = 0;

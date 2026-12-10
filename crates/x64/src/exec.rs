@@ -19,15 +19,14 @@ use rustix::param::page_size;
 use rustix::{shm, system};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 mod raw;
+use raw::allocator;
 
 const GRANULARITY: usize = 64;
 const CONFIGURED_BLOCK_SIZE: usize = 32 * 1024 * 1024;
 const MAX_BLOCK_SIZE: usize = 64 * 1024 * 1024;
 const MAX_REQUEST_SIZE: usize = u32::MAX as usize / 2;
-static ALLOCATOR: OnceLock<Mutex<JitAllocator>> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static MEMFD_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
@@ -328,23 +327,13 @@ impl AllocatorBlock {
 
 struct JitAllocator {
     blocks: Vec<AllocatorBlock>,
-    initialized: bool,
     single_mapped: bool,
 }
 
 impl JitAllocator {
-    fn new() -> Self {
-        Self {
-            blocks: Vec::new(),
-            initialized: false,
-            single_mapped: false,
-        }
-    }
-
     // Port of `beam_jit_main.cpp:create_allocator`: probe alloc(1), report whether the
     // mapping is single-mapped (`rx == rw`), then release its RX span.
-    fn probe(&mut self, single_mapped: bool) -> Result<bool, ExecError> {
-        self.single_mapped = single_mapped;
+    fn probe(&mut self) -> Result<bool, ExecError> {
         let (rx, _) = self.allocate(1)?;
         let actual_single = self
             .blocks
@@ -356,44 +345,6 @@ impl JitAllocator {
             .is_some_and(|block| block.mapping.rx == block.mapping.rw);
         self.release(rx)?;
         Ok(actual_single)
-    }
-
-    // Port of `beam_jit_main.cpp:181-243` (`pick_allocator`), OTP-29.1.1.
-    fn pick(&mut self, request_single_map: bool) -> Result<(), ExecError> {
-        if self.initialized {
-            return Ok(());
-        }
-        if !request_single_map {
-            if let Ok(actual_single) = self.probe(false) {
-                self.single_mapped = actual_single;
-                self.initialized = true;
-                return Ok(());
-            }
-            self.blocks.clear();
-        }
-        match self.probe(true) {
-            Ok(actual_single) => {
-                if request_single_map && !actual_single {
-                    self.blocks.clear();
-                    return Err(ExecError::SingleMappingFailed);
-                }
-                self.single_mapped = actual_single;
-                self.initialized = true;
-                Ok(())
-            }
-            Err(error) => {
-                self.blocks.clear();
-                if request_single_map {
-                    Err(ExecError::SingleMappingFailed)
-                } else {
-                    Err(error)
-                }
-            }
-        }
-    }
-
-    fn initialize(&mut self) -> Result<(), ExecError> {
-        self.pick(false)
     }
 
     // Port of erts/emulator/asmjit/core/jitallocator.cpp:888-1000 for ERTS's default single
@@ -508,8 +459,14 @@ impl JitAllocator {
     }
 }
 
-fn allocator() -> &'static Mutex<JitAllocator> {
-    ALLOCATOR.get_or_init(|| Mutex::new(JitAllocator::new()))
+// Port of erts/emulator/beam/jit/beam_jit_main.cpp:155 (create_allocator), OTP-29.1.1.
+fn create_allocator(single_mapped: bool) -> Result<(JitAllocator, bool), ExecError> {
+    let mut allocator = JitAllocator {
+        blocks: Vec::new(),
+        single_mapped,
+    };
+    let actual_single = allocator.probe()?;
+    Ok((allocator, actual_single))
 }
 
 /// Selects the process-wide JIT allocator mapping mode: dual-mapped W^X by default (falling back
@@ -518,10 +475,16 @@ fn allocator() -> &'static Mutex<JitAllocator> {
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:155-243 (create_allocator, pick_allocator),
 // OTP-29.1.1.
 pub fn pick_allocator(single_map: bool) -> Result<(), ExecError> {
-    let mut allocator = allocator()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    allocator.pick(single_map)
+    let (allocator, actual_single) = if single_map {
+        create_allocator(true).map_err(|_| ExecError::SingleMappingFailed)?
+    } else {
+        create_allocator(false).or_else(|_| create_allocator(true))?
+    };
+    if single_map && !actual_single {
+        return Err(ExecError::SingleMappingFailed);
+    }
+    raw::init_allocator(allocator);
+    Ok(())
 }
 
 /// A span allocated from ERTS's process-wide 32 MiB configured JIT allocator.
@@ -549,7 +512,6 @@ impl CodeMemory {
         let mut allocator = allocator()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        allocator.initialize()?;
         let (rx, size) = allocator.allocate(capacity)?;
         let block = allocator
             .blocks
@@ -1041,6 +1003,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn writes_through_rw_alias_and_executes_through_rx_alias() {
+        super::pick_allocator(false).unwrap();
         let mut memory = CodeMemory::new(16).unwrap();
         similar_asserts::assert_eq!(memory.as_ptr() == memory.as_rw_ptr(), false);
         memory.write(0, &[0xb8, 42, 0, 0, 0, 0xc3]).unwrap();
@@ -1054,6 +1017,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn write_execute_patch_execute() {
+        super::pick_allocator(false).unwrap();
         let mut memory = CodeMemory::new(16).unwrap();
         memory.write(0, &[0xb8, 42, 0, 0, 0, 0xc3]).unwrap();
         let function: extern "C" fn() -> u32 = enter(&memory);
@@ -1066,6 +1030,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn multithreaded_execution() {
+        super::pick_allocator(false).unwrap();
         use std::sync::Arc;
         use std::thread;
 
@@ -1091,6 +1056,7 @@ mod tests {
 
     #[test]
     fn allocator_reuses_a_released_span() {
+        super::pick_allocator(false).unwrap();
         let first = CodeMemory::new(16).unwrap();
         let address = first.as_ptr();
         drop(first);
@@ -1101,32 +1067,19 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn single_mapped_allocator_shares_rx_and_rw_and_executes() {
-        let mut allocator = super::JitAllocator::new();
-        allocator.pick(true).unwrap();
-        assert!(allocator.single_mapped);
-        let (rx, _) = allocator.allocate(16).unwrap();
-        let block = allocator
-            .blocks
-            .iter()
-            .find(|b| {
-                let start = b.mapping.rx as usize;
-                (start..start + b.mapping.size).contains(&(rx as usize))
-            })
-            .unwrap();
-        similar_asserts::assert_eq!(block.mapping.rx, block.mapping.rw);
-        // SAFETY: `rx` is a live single-mapped RWX span of at least 16 bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping([0xb8_u8, 42, 0, 0, 0, 0xc3].as_ptr(), rx, 6);
-            let f: extern "C" fn() -> u32 = core::mem::transmute_copy(&rx);
-            similar_asserts::assert_eq!(f(), 42);
-            core::ptr::copy_nonoverlapping([0xb8_u8, 9, 0, 0, 0, 0xc3].as_ptr(), rx, 6);
-            similar_asserts::assert_eq!(f(), 9);
-        }
-        allocator.release(rx).unwrap();
+        super::pick_allocator(true).unwrap();
+        let mut memory = CodeMemory::new(16).unwrap();
+        similar_asserts::assert_eq!(memory.as_ptr(), memory.as_rw_ptr());
+        memory.write(0, &[0xb8, 42, 0, 0, 0, 0xc3]).unwrap();
+        let function: extern "C" fn() -> u32 = enter(&memory);
+        similar_asserts::assert_eq!(function(), 42);
+        memory.write(0, &[0xb8, 9, 0, 0, 0, 0xc3]).unwrap();
+        similar_asserts::assert_eq!(function(), 9);
     }
 
     #[test]
     fn rejects_empty_mapping_and_out_of_bounds_write() {
+        super::pick_allocator(false).unwrap();
         assert!(matches!(CodeMemory::new(0), Err(ExecError::InvalidSize)));
         let mut memory = CodeMemory::new(1).unwrap();
         similar_asserts::assert_eq!(memory.capacity(), 64);

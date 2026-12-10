@@ -109,7 +109,7 @@ pub(crate) fn erts_start_timer_callback(tmo: u64, callback: TimerCallback, arg: 
     let timeout_pos = get_timeout_pos(now, tmo as i64);
     let twt = tmo < TIMER_WHEEL_MSEC as u64;
     let started = crate::erts_get_scheduler_data(|esdp| {
-        let normal = esdp.worker.is_some();
+        let normal = !esdp.sched_type.is_dirty();
         if normal {
             start_callback_timer(esdp, twt, timeout_pos, callback, arg);
         }
@@ -189,7 +189,7 @@ pub(crate) fn erts_cancel_port_timer(c_prt: Port) {
 // Port of erts/emulator/beam/erl_hl_timer.c (erts_read_port_timer), OTP-29.1.1.
 pub(crate) fn erts_read_port_timer(c_prt: Port) -> i64 {
     debug_assert_eq!(
-        crate::erts_get_scheduler_data(|esdp| esdp.worker.is_some()),
+        crate::erts_get_scheduler_data(|esdp| !esdp.sched_type.is_dirty()),
         Some(true)
     );
     let itmr = c_prt.f_common().timer.load(Ordering::Acquire);
@@ -228,7 +228,7 @@ fn continue_cancel_ptimer(esdp: &crate::ErtsSchedulerData, tmr: u64) {
         return;
     }
     let sid = timer.sid();
-    if esdp.worker == Some(sid - 1) {
+    if esdp.no == sid {
         let service = esdp
             .timer_service()
             .expect("the current scheduler owns a timer service");
@@ -1495,7 +1495,7 @@ impl TimerService {
         esdp: &crate::ErtsSchedulerData,
         index: TimerPtr,
     ) {
-        debug_assert_eq!(Some(index.sid() - 1), esdp.worker);
+        debug_assert_eq!(index.sid(), esdp.no);
         if index.is_bif_timer() {
             self.btm_tree.tree().delete_timer(index);
         }
@@ -2019,9 +2019,8 @@ impl crate::CP<'_> {
 mod tests {
     use super::*;
     use crate::unique::ordinary_ref_words;
-    use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier, mpsc};
+    use std::sync::{Arc, Barrier, Mutex, mpsc};
 
     struct DropMessage(Arc<AtomicBool>);
 
@@ -2031,15 +2030,16 @@ mod tests {
         }
     }
 
-    struct ObservedMessage(u64);
+    type Deliveries = Mutex<Vec<(u64, Option<u64>)>>;
+
+    struct ObservedMessage {
+        id: u64,
+        deliveries: Arc<Deliveries>,
+    }
     arinsal_term::magic_payload!(
         DropMessage => drop_canceled_timer_message,
         ObservedMessage => drop_expired_timer_message,
     );
-
-    thread_local! {
-        static DELIVERED: RefCell<Vec<(u64, Option<u64>)>> = const { RefCell::new(Vec::new()) };
-    }
 
     impl Drop for ObservedMessage {
         fn drop(&mut self) {
@@ -2052,7 +2052,7 @@ mod tests {
                     .map(|t| t.refn_value())
             })
             .flatten();
-            DELIVERED.with_borrow_mut(|delivered| delivered.push((self.0, root)));
+            self.deliveries.lock().unwrap().push((self.id, root));
         }
     }
 
@@ -2089,7 +2089,7 @@ mod tests {
         };
         let mut heap = arinsal_term::VecHeap::new();
         let message = arinsal_term::TermBuilder::new(&mut heap)
-            .magic_ref(arinsal_term::MagicBin::new(ObservedMessage(refn)));
+            .magic_ref(arinsal_term::MagicBin::new(wheel.observed_message(refn)));
         create_timer(
             wheel.esdp,
             deadline,
@@ -2163,9 +2163,9 @@ mod tests {
     }
 
     struct TimerTest {
-        _key: crate::sched_data_key::SchedDataKey,
         scheduler: &'static crate::Scheduler,
         esdp: &'static crate::ErtsSchedulerData,
+        deliveries: Arc<Deliveries>,
     }
 
     impl std::ops::Deref for TimerTest {
@@ -2177,6 +2177,17 @@ mod tests {
     }
 
     impl TimerTest {
+        fn observed_message(&self, id: u64) -> ObservedMessage {
+            ObservedMessage {
+                id,
+                deliveries: self.deliveries.clone(),
+            }
+        }
+
+        fn take_deliveries(&self) -> Vec<(u64, Option<u64>)> {
+            std::mem::take(&mut *self.deliveries.lock().unwrap())
+        }
+
         fn service(&self) -> &'static TimerService {
             self.esdp.timer_service().unwrap()
         }
@@ -2248,10 +2259,11 @@ mod tests {
             park_other_managed_threads(scope, &[worker + 1]);
             register_stand_in(worker + 1);
         });
+        crate::sched_data_key::set_sched_data(esdp);
         TimerTest {
-            _key: crate::sched_data_key::SchedDataKey::set(esdp),
             scheduler,
             esdp,
+            deliveries: Arc::default(),
         }
     }
 
@@ -2310,7 +2322,7 @@ mod tests {
         let _scheduler = test_scheduler(2);
         let esdp = crate::sched_data_key::erts_scheduler_ix(0);
         init_test_time_sup(esdp);
-        let _key = crate::sched_data_key::SchedDataKey::set(esdp);
+        crate::sched_data_key::set_sched_data(esdp);
         let freed = Arc::new(AtomicBool::new(false));
         let timer_id = refn(77);
         let service = esdp.timer_service().unwrap();
@@ -2417,9 +2429,13 @@ mod tests {
     }
 
     fn drain(wheel: &TimerTest, now: u64) -> Vec<u64> {
-        DELIVERED.take();
+        wheel.take_deliveries();
         wheel.bump_timers(now);
-        DELIVERED.take().into_iter().map(|(id, _)| id).collect()
+        wheel
+            .take_deliveries()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
     }
 
     fn bump(wheel: &TimerTest, now: u64) -> Vec<u64> {
@@ -2492,7 +2508,7 @@ mod tests {
     #[test]
     fn read_timer_ignores_a_canceled_timer_awaiting_owner_cleanup() {
         let wheel = test_wheel(0);
-        insert_to_process(wheel.esdp, refn(1), 10, ObservedMessage(1));
+        insert_to_process(wheel.esdp, refn(1), 10, wheel.observed_message(1));
         let index = wheel.lookup_bif_timer(ordinary_ref_words(refn(1))).unwrap();
         assert!(index.btm().cancel());
 
@@ -2508,7 +2524,7 @@ mod tests {
         // A BIF timer: in `btm_tree` by its reference until the cancel takes it out.
         let id = refn(1);
         let wheel = test_wheel(0);
-        insert_to_process(wheel.esdp, id, 10, ObservedMessage(1));
+        insert_to_process(wheel.esdp, id, 10, wheel.observed_message(1));
         let index = wheel.lookup_bif_timer(ordinary_ref_words(id)).unwrap();
 
         similar_asserts::assert_eq!(wheel.cancel(id), Some(10));
@@ -2680,7 +2696,7 @@ mod tests {
         }
 
         wheel.bump_timers(deadline);
-        let deliveries = DELIVERED.take();
+        let deliveries = wheel.take_deliveries();
         let fired: Vec<_> = deliveries.iter().map(|&(id, _)| id).collect();
         similar_asserts::assert_eq!(fired, (2..=205).chain([1]).map(refn).collect::<Vec<_>>(),);
         assert!(

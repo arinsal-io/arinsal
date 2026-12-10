@@ -487,6 +487,7 @@ mod differential_tests {
 
     #[test]
     fn fun_emitters_match_erts_dump() {
+        crate::init_test_runtime();
         let erl_eval = crate::x86::jdump::erts_dump("erl_eval").expect("erl_eval +JDdump");
         let purger =
             crate::x86::jdump::erts_dump("erts_code_purger").expect("erts_code_purger +JDdump");

@@ -5,9 +5,10 @@ pub(crate) mod mseg;
 
 use crate::alloc_util::{AllctrState, AllocError, CpoolStat};
 use crate::ddq::DdTail;
-use crate::instances::ThreadSpecificAllocators;
+use crate::instances::{ErtsThrAllocData, ThreadSpecificAllocators};
 use crate::typed::ErtsAllocatorFunctions;
 use arinsal_thr_progress::InitOnceStatic;
+use arinsal_thr_progress::ethread::{ErtsTsdKey, erts_tsd_get, erts_tsd_key_create, erts_tsd_set};
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -45,9 +46,51 @@ impl ErtsAllocatorInfo {
 pub(crate) const ERTS_ALC_A_SYSTEM: usize = 1;
 /// `ERTS_ALC_A_MIN`: `sys_alloc`, the first allocator number.
 pub(crate) const ERTS_ALC_A_MIN: usize = ERTS_ALC_A_SYSTEM;
-pub(crate) const ERTS_ALC_A_MAX: usize = 12;
+pub(crate) use arinsal_erts_process::erl_alloc::ERTS_ALC_A_MAX;
 /// `ERTS_ALC_A_COUNT`: the allocator numbers `ERTS_ALC_A_MIN..=ERTS_ALC_A_MAX`.
 pub(crate) const ERTS_ALC_A_COUNT: usize = ERTS_ALC_A_MAX + 1 - ERTS_ALC_A_MIN;
+
+static ERTS_THR_ALLOC_DATA_KEY: InitOnceStatic<ErtsTsdKey> = InitOnceStatic::new();
+
+// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_init), OTP-29.1.1.
+pub(crate) fn init_thr_alloc_data_key() {
+    ERTS_THR_ALLOC_DATA_KEY.init(erts_tsd_key_create("erts_alc_data_key"));
+}
+
+// Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_scheduler,
+// erts_alloc_register_delayed_dealloc_handler_thread), OTP-29.1.1.
+pub(crate) fn set_thr_alloc_data(data: &'static ErtsThrAllocData, ix: usize, handler: bool) {
+    // sys_alloc has no delayed-deallocation queue. The alloc_util table begins at temp_alloc.
+    let first_alloc_util = ERTS_ALC_A_SYSTEM + 1;
+    // SAFETY: scheduler and aux thread entry register their own permanent record. Each
+    // published instance address is from the permanent allocator table for that record's ix.
+    unsafe {
+        data.set_registration(ix, handler);
+        for aix in first_alloc_util..=ERTS_ALC_A_MAX {
+            let allctr = if handler {
+                allocator_entry(aix)
+                    .ok()
+                    .filter(|entry| entry.has_delayed_dealloc() && ix < entry.instance_count())
+                    .map_or(0, |entry| entry.allctr(ix))
+            } else {
+                0
+            };
+            data.set_deallctr(aix, allctr);
+        }
+    }
+    erts_tsd_set(
+        *ERTS_THR_ALLOC_DATA_KEY.get(),
+        std::ptr::from_ref(data).cast_mut().cast(),
+    );
+}
+
+// Port of erts/emulator/beam/erl_alloc.h (erts_get_thr_alloc_data), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_get_thr_alloc_data() -> Option<&'static ErtsThrAllocData> {
+    let data = erts_tsd_get(*ERTS_THR_ALLOC_DATA_KEY.get()).cast::<ErtsThrAllocData>();
+    // SAFETY: only this thread's registration publishes its permanent allocator record.
+    unsafe { data.as_ref() }
+}
 
 // Port of erts/emulator/beam/erl_alloc.c (erts_allctrs_info, erts_allctr_thr_spec), OTP-29.1.1.
 static ERTS_ALLCTRS_INFO: InitOnceStatic<[ErtsAllocatorInfo; ERTS_ALC_A_MAX + 1]> =

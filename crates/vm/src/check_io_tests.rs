@@ -48,7 +48,7 @@ mod tests {
         .unwrap();
         drop(writer);
         let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(event.readable || event.closed || event.error);
+        assert!(event.readable || event.error);
         assert!(rx.try_recv().is_err());
     }
 

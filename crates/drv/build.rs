@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=errno_probe.c");
     println!("cargo:rerun-if-changed=../../build_support/c_probe.h");
     println!("cargo:rerun-if-changed=../../build_support/c_probe.rs");
+    println!("cargo:rustc-check-cfg=cfg(erts_have_strerrorname_np)");
     let mut errno = String::from(
         "// Generated from errno_probe.c (erl_errno_str.c names on this platform).\n\
          pub(crate) const ERRNO_NAMES: &[(i32, &str)] = &[\n",
@@ -24,6 +25,10 @@ fn main() {
         "errno_probe.c",
         &out.join("drv_errno_probe.o"),
     ) {
+        if probe.name == "HAVE_STRERRORNAME_NP" {
+            println!("cargo:rustc-cfg=erts_have_strerrorname_np");
+            continue;
+        }
         let code = probe.value;
         if code <= 0 || code >= 4096 || !seen.insert(code) {
             continue;

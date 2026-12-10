@@ -1,5 +1,4 @@
 //! C resource headers and magic reference ownership.
-use crate::Library;
 use crate::raw::{deref, deref_mut};
 use crate::{
     DownFn, DtorFn, DyncallFn, ErlNifEnv, ErlNifResourceTypeInit, ErtsModuleNif, NifMessageEnv,
@@ -16,22 +15,6 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-/// The `dynlib_refc` of the owning library. A type with callbacks holds one reference, so the
-/// library is not closed (`unload` does not run) while a resource of such a type is alive.
-pub trait LibraryRefs: Send + Sync {
-    /// `erts_refc_inc(&lib->dynlib_refc)`.
-    fn dynlib_inc(&self);
-    /// `erts_refc_dectest(&lib->dynlib_refc)`; the last reference closes the library.
-    fn dynlib_dec(&self);
-}
-/// What `type->owner` stands for beyond its address: `lib->refc` and `lib->dynlib_refc`
-/// (`steal_resource_type`), and the mapped code of a dynamic library.
-pub(crate) struct TypeOwner {
-    /// `lib->refc`: keeps the library struct alive while it owns the type.
-    pub(crate) refs: Arc<dyn LibraryRefs>,
-    /// Keep a dynamic callback's code mapped while the type has an owner.
-    _library: Option<Arc<Library>>,
-}
 /// `ErlNifResourceTypeInit` as the plain words of `type->fn` and `type->fn_real`: the callbacks
 /// are read directly, as erts does, and rewritten only by the load that owns code modification
 /// permission.
@@ -96,9 +79,6 @@ pub(crate) struct ResourceType {
     fn_real: TypeCallbacks,
     /// `owner`: the `erl_module_nif` of the library; null once the type is stolen.
     owner: AtomicPtr<ErtsModuleNif>,
-    /// The counts `type->owner` stands for (`lib->refc`, `lib->dynlib_refc`), released by
-    /// `steal_resource_type`.
-    owner_refs: crate::raw::OwnerRefs,
     /// `module`: the atom of the module that created the type.
     module: Term,
     /// `name`: the atom of the type's name.
@@ -107,7 +87,10 @@ pub(crate) struct ResourceType {
 impl Drop for ResourceType {
     // Port of erts/emulator/beam/erl_nif.c:3022-3029 (nif_resource_dtor), 5359-5363.
     fn drop(&mut self) {
-        steal_resource_type(self);
+        let owner = *self.owner.get_mut();
+        if !owner.is_null() {
+            crate::raw::steal_resource_type(owner, self.fn_real.dtor().is_some());
+        }
     }
 }
 /// `erts_refc_inc(&type->refc, 2)` on the `ErlNifResourceType*` a NIF passes, as
@@ -121,7 +104,6 @@ pub(crate) struct OpenedType {
     op: c_int,
     ty: Arc<ResourceType>,
     callbacks: ErlNifResourceTypeInit,
-    library: Option<Arc<Library>>,
 }
 fn type_address(ty: &Arc<ResourceType>) -> *mut c_void {
     Arc::as_ptr(ty).cast_mut().cast()
@@ -212,13 +194,8 @@ extern "C" fn resource_dyncall_during_takeover(
 }
 /// Port of erts/emulator/beam/erl_nif.c:2620 (steal_resource_type): the type leaves its owner.
 fn steal_resource_type(ty: &ResourceType) {
-    ty.owner.store(ptr::null_mut(), Ordering::Relaxed);
-    let owner = ty.owner_refs.replace(None);
-    if let Some(owner) = owner
-        && ty.fn_real.dtor().is_some()
-    {
-        owner.refs.dynlib_dec();
-    }
+    let owner = ty.owner.load(Ordering::Relaxed);
+    crate::raw::steal_resource_type(owner, ty.fn_real.dtor().is_some());
 }
 /// Port of erts/emulator/beam/erl_nif.c:2879 (rollback_opened_resource_types).
 pub(crate) fn rollback_opened(opened: Vec<OpenedType>) {
@@ -227,11 +204,7 @@ pub(crate) fn rollback_opened(opened: Vec<OpenedType>) {
 }
 /// Port of erts/emulator/beam/erl_nif.c:2807 (prepare_opened_rt), OTP-29.1.1: link created
 /// types, steal taken-over ones and route their callbacks through the lock wrappers.
-pub(crate) fn prepare_opened_rt(
-    opened: &[OpenedType],
-    owner: &ErtsModuleNif,
-    refs: &Arc<dyn LibraryRefs>,
-) {
+pub(crate) fn prepare_opened_rt(opened: &[OpenedType], owner: &ErtsModuleNif) {
     for entry in opened.iter().rev() {
         let ty = &entry.ty;
         if entry.op == 1 {
@@ -248,13 +221,10 @@ pub(crate) fn prepare_opened_rt(
         }
         ty.owner
             .store(ptr::from_ref(owner).cast_mut(), Ordering::Relaxed);
-        ty.owner_refs.replace(Some(TypeOwner {
-            refs: Arc::clone(refs),
-            _library: entry.library.clone(),
-        }));
         if have_callbacks(&entry.callbacks) {
-            refs.dynlib_inc();
+            owner.ref_dynlib();
         }
+        owner.ref_nifmod();
     }
 }
 /// Port of erts/emulator/beam/erl_nif.c:2848 (commit_opened_rt), OTP-29.1.1: the atomic change
@@ -278,20 +248,10 @@ pub(crate) fn cleanup_opened_rt(opened: Vec<OpenedType>) {
 /// Port of erts/emulator/beam/erl_nif.c:5345-5366 (erts_unload_nif): the purged library's
 /// types leave the type list; those without resources are freed.
 pub(crate) fn unload_types(owner: &ErtsModuleNif) {
-    let removed: Vec<Arc<ResourceType>> = crate::raw::with_resource_type_list(|list| {
-        let mut i = 0;
-        let mut removed = Vec::new();
-        while i < list.len() {
-            if ptr::eq(list[i].owner.load(Ordering::Relaxed), owner) {
-                removed.push(list.remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        removed
+    // The instance still owns both references while unlinked types drop theirs.
+    crate::raw::with_resource_type_list(|list| {
+        list.retain(|ty| !ptr::eq(ty.owner.load(Ordering::Relaxed), owner));
     });
-    // The list reference goes away; a type without resources is freed here.
-    drop(removed);
 }
 
 /// Alignment of a resource's user data (`ErtsResource.data`): the allocator payload alignment, as
@@ -565,7 +525,6 @@ fn open_resource_type_op(
                 fn_: TypeCallbacks::default(),
                 fn_real: TypeCallbacks::default(),
                 owner: AtomicPtr::new(ptr::null_mut()),
-                owner_refs: crate::raw::OwnerRefs::default(),
                 module: module_am,
                 name: name_am,
             });
@@ -594,13 +553,11 @@ fn open_resource_type_op(
         callbacks.dtor = Some(resource_dtor_nop);
     }
     let address = type_address(&ty);
-    let library = owner.library.lock().unwrap().clone();
-    owner.opened_rt_list.lock().unwrap().push(OpenedType {
-        op,
-        ty,
-        callbacks,
-        library,
-    });
+    owner
+        .opened_rt_list
+        .lock()
+        .unwrap()
+        .push(OpenedType { op, ty, callbacks });
     (op, address)
 }
 /// `ERL_NIF_RT_CREATE` and `ERL_NIF_RT_TAKEOVER` (erl_nif.h).

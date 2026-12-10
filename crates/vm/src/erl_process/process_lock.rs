@@ -704,3 +704,57 @@ impl Process {
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use similar_asserts::assert_eq;
+    use std::sync::mpsc;
+
+    // erl_process_lock.c:640-651 (proc_safelock, `a_proc == b_proc`) reached from
+    // erts_pid2proc_opt when `c_p` looks itself up (erlang:trace(self(), ..)) and the quick
+    // trylock fails because another thread holds one of `c_p`'s minor locks (a sender's MSGQ).
+    // The caller keeps MAIN and takes the union of both lock sets on the one process.
+    #[test]
+    fn safelock_c_p_is_proc_with_a_minor_lock_held_elsewhere() {
+        let _scheduler = crate::boot::test_scheduler_unstarted(1);
+        let process = crate::EmptyProcess::new();
+        let p: &Process = &process;
+        let c_p = ProcPtr::from_ptr(std::ptr::from_ref(p).cast_mut()).expect("non-null");
+        p.erts_proc_lock(ERTS_PROC_LOCK_MAIN);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                p.erts_proc_lock(ERTS_PROC_LOCK_MSGQ);
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                p.erts_proc_unlock(ERTS_PROC_LOCK_MSGQ);
+            });
+            locked_rx.recv().unwrap();
+            // erts_pid2proc_opt's `erts_proc_raw_trylock__` fails on the held MSGQ.
+            assert!(!p.erts_proc_trylock(ERTS_PROC_LOCKS_ALL_MINOR));
+            assert_eq!(
+                p.native_abi().lock.flags_read() & ERTS_PROC_LOCKS_ALL,
+                ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ
+            );
+            release_tx.send(()).unwrap();
+            proc_safelock(
+                true,
+                Some(c_p),
+                ERTS_PROC_LOCK_MAIN,
+                ERTS_PROC_LOCK_MAIN,
+                c_p,
+                0,
+                ERTS_PROC_LOCKS_ALL_MINOR,
+            );
+            assert!(p.lc_owns(ERTS_PROC_LOCKS_ALL));
+            assert_eq!(
+                p.native_abi().lock.flags_read() & ERTS_PROC_LOCKS_ALL,
+                ERTS_PROC_LOCKS_ALL
+            );
+            p.erts_proc_unlock(ERTS_PROC_LOCKS_ALL_MINOR);
+        });
+        p.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+        assert_eq!(p.native_abi().lock.flags_read(), 0);
+    }
+}

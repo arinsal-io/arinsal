@@ -1,14 +1,12 @@
-//! The driver API table matches the installed OTP 29.1.1 `erl_driver.h`, and every
-//! `Core` entry is a dynamic symbol of the executable.
+//! The linked-in driver ABI is available directly from the executable.
 use arinsal_difftest::child::CommandExt as _;
-use std::collections::BTreeSet;
+use arinsal_vm as _;
+use similar_asserts::assert_eq;
 use std::ffi::CString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use arinsal_vm::drv::api::{DRIVER_API, Owner, exported_symbol};
-
-fn header() -> String {
+fn otp_include() -> PathBuf {
     let output = Command::new("erl")
         .args([
             "-noshell",
@@ -18,13 +16,12 @@ fn header() -> String {
         .output_polled()
         .expect("erl on PATH");
     assert!(output.status.success());
-    let dir = PathBuf::from(String::from_utf8(output.stdout).unwrap());
-    std::fs::read_to_string(dir.join("erl_driver.h")).unwrap()
+    PathBuf::from(String::from_utf8(output.stdout).unwrap())
 }
 
 /// Names of all `EXTERN` declarations; a declaration may span lines.
-fn declared(header: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
+fn declared(header: &str) -> Vec<String> {
+    let mut names = Vec::new();
     let mut pending = String::new();
     for line in header.lines() {
         if pending.is_empty() && !line.starts_with("EXTERN") {
@@ -44,42 +41,67 @@ fn declared(header: &str) -> BTreeSet<String> {
             .next()
             .unwrap()
             .to_owned();
-        names.insert(name);
+        names.push(name);
     }
     names
 }
 
 #[test]
-fn table_covers_erl_driver_h() {
-    let declared = declared(&header());
-    let table = DRIVER_API
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
-        .collect::<BTreeSet<_>>();
-    assert_eq!(table.len(), DRIVER_API.len(), "duplicate table entries");
-    assert_eq!(
-        declared.difference(&table).collect::<Vec<_>>(),
-        Vec::<&String>::new(),
-        "missing from DRIVER_API"
-    );
-    assert_eq!(
-        table.difference(&declared).collect::<Vec<_>>(),
-        Vec::<&String>::new(),
-        "not in erl_driver.h"
-    );
+fn erl_driver_header_entries_are_dynamic_symbols() {
+    let header = std::fs::read_to_string(otp_include().join("erl_driver.h")).unwrap();
+    let names = declared(&header);
+    assert!(names.len() > 100, "erl_driver.h ABI declarations");
+    for name in names {
+        let symbol = CString::new(name.as_str()).unwrap();
+        // SAFETY: dlsym with RTLD_DEFAULT only reads the symbol tables.
+        let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) };
+        assert!(
+            !address.is_null(),
+            "{name} missing from the dynamic symbol table"
+        );
+    }
 }
 
 #[test]
-fn core_entries_are_dynamic_symbols() {
-    arinsal_vm::drv::ensure_exports();
-    for (name, owner) in DRIVER_API {
-        let symbol = CString::new(*name).unwrap();
-        // SAFETY: dlsym with RTLD_DEFAULT only reads the symbol tables.
-        let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr()) } as usize;
-        if *owner == Owner::Core {
-            assert_eq!(Some(address), exported_symbol(name), "{name} not exported");
-        } else {
-            assert_eq!(address, 0, "{name} exported but not marked Core");
-        }
-    }
+fn otp_ddll_echo_driver_matches_erl() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../third_party/otp/erts/emulator/test/ddll_SUITE_data/echo_drv.c");
+    let dir = std::env::temp_dir().join(format!("arinsal-otp-ddll-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let status = Command::new("cc")
+        .args([
+            "-shared",
+            "-fPIC",
+            #[cfg(target_os = "macos")]
+            "-undefined",
+            #[cfg(target_os = "macos")]
+            "dynamic_lookup",
+            "-I",
+        ])
+        .arg(otp_include())
+        .arg(source)
+        .arg("-o")
+        .arg(dir.join("echo_drv.so"))
+        .status_polled()
+        .expect("cc");
+    assert!(status.success(), "compile OTP echo_drv.c");
+
+    let expr = format!(
+        r#"begin
+           ok = erl_ddll:load_driver({:?}, "echo_drv"),
+           P = open_port({{spawn_driver, "echo_drv"}}, [binary]),
+           true = port_command(P, <<"OTP driver">>),
+           <<"OTP driver">> = Data =
+               receive {{P, {{data, Bytes}}}} -> Bytes after 5000 -> timeout end,
+           true = port_close(P),
+           ok = erl_ddll:unload_driver("echo_drv"),
+           {{Data, driver_unloaded}}
+           end"#,
+        dir.to_str().unwrap()
+    );
+    let expected =
+        crate::common::eval_once(Path::new("erl"), &[], &dir, &expr).expect("OTP ddll echo driver");
+    let actual = crate::common::peer_eval_dir(&[], &dir, &expr);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(actual, expected);
 }

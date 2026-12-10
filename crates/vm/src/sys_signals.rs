@@ -77,6 +77,8 @@ pub(crate) fn erts_sys_pre_init() {
         thread_create_parent_func: Some(thr_create_cleanup),
     };
     arinsal_alloc::ethread::erts_thr_init(&eid);
+    #[cfg(debug_assertions)]
+    crate::erl_lock_check::erts_lc_init();
     crate::erl_time_sup::erts_init_sys_time_sup();
 }
 

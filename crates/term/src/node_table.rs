@@ -13,7 +13,6 @@
 
 use crate::raw::rwmtx_data::{RwMtxData, RwMtxReadGuard, RwMtxWriteGuard};
 use arinsal_thr_progress::InitOnceStatic;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 
 use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexOptions, EthrRwMutexType};
@@ -23,7 +22,7 @@ use arinsal_alloc::typed::ErtsAlcType;
 use crate::index_table::{
     Hash, HashBucket, HashEntry, HashFunctions, HashValue, alloc_entry, free_entry, init_entry,
 };
-use crate::monitor_link::MonLnkDist;
+use crate::monitor_link::MonLnkDistPtr;
 use crate::raw::node_table::DeOwned;
 use crate::{Atom, Term, atoms};
 
@@ -154,7 +153,7 @@ pub struct DistEntryRw {
     /// while connected.
     pub dflags: u64,
     /// `dep->mld`: the links and monitors of the current (pending or up) connection.
-    pub mld: Option<Arc<MonLnkDist>>,
+    pub mld: Option<MonLnkDistPtr>,
     /// `dep->cache`: the atom cache, created at setup when the connection uses
     /// `DFLAG_DIST_HDR_ATOM_CACHE`.
     pub cache: Option<Box<ErtsDistCache>>,

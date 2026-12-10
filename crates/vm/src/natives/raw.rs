@@ -249,34 +249,6 @@ pub(crate) fn nif_fptr(fp: usize) -> Option<NifFptr> {
     unsafe { std::mem::transmute::<usize, Option<NifFptr>>(fp) }
 }
 
-/// A reference to the `struct erl_module_nif` a `call_nif` sequence was built with.
-pub(crate) fn nif_mod(nif_mod: usize) -> std::sync::Arc<crate::natives::nif::ModuleNif> {
-    let pointer = nif_mod as *const crate::natives::nif::ModuleNif;
-    // SAFETY: `call_nif` code carries `Arc::as_ptr` of the library loaded into its module
-    // instance, which MODULE_NIFS keeps until the instance is purged; purged code is not run,
-    // so the count is above zero while the code calls in.
-    unsafe {
-        std::sync::Arc::increment_strong_count(pointer);
-        std::sync::Arc::from_raw(pointer)
-    }
-}
-
-/// Take back the `dynlib_refc` reference an `ErtsNativeFunc.m` holds (`nfunc_cleanup_nif_mod`).
-pub(crate) fn nif_mod_from_raw(m: usize) -> std::sync::Arc<crate::natives::nif::ModuleNif> {
-    // SAFETY: `m` was produced by `Arc::into_raw` in erl_nif.c `schedule()` and is taken back
-    // once, when the wrapper is restored or destroyed (the caller zeroes `m`).
-    unsafe { std::sync::Arc::from_raw(m as *const crate::natives::nif::ModuleNif) }
-}
-
-/// Take the `Arc<ModuleNif>` reference owned by one pending NIF load finisher.
-pub(crate) fn nif_mod_from_code_barrier(
-    data: *mut (),
-) -> std::sync::Arc<crate::natives::nif::ModuleNif> {
-    // SAFETY: `data` is the strong reference transferred with `Arc::into_raw` when this code
-    // barrier finisher was scheduled; each finisher takes that reference exactly once.
-    unsafe { std::sync::Arc::from_raw(data.cast()) }
-}
-
 /// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)`.
 // Port of erts/emulator/beam/erl_nif.c:3466 (static_schedule_dirty_nif), OTP-29.1.1.
 pub(crate) fn bset_proc_dirty_psflg(c_p: *mut crate::Process, flag: u32) {

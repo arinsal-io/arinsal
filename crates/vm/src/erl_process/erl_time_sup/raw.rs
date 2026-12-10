@@ -980,7 +980,7 @@ pub(crate) fn erts_late_init_time_sup() {
 pub(crate) fn late_init_time_correction_plan(
     esdp: &ErtsSchedulerData,
 ) -> Option<LateInitTimeCorrectionPlan> {
-    if esdp.worker != Some(0) {
+    if esdp.no != 1 {
         return None;
     }
     // SAFETY: `r_o` is read-only after single-threaded `erts_init_time_sup`.

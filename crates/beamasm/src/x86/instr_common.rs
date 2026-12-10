@@ -1742,6 +1742,7 @@ mod tests {
     /// table `hdr->coverage` the BIF reads. Relocate must leave that heap address intact.
     #[test]
     fn emit_coverage_lock_inc_updates_table_after_codegen() {
+        crate::init_test_runtime();
         let table = vec![0u64; 1].into_boxed_slice();
         let ptr = table.as_ptr() as u64;
         let mut m = BeamModuleAssembler::new(1);

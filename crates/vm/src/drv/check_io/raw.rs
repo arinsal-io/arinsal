@@ -143,11 +143,6 @@ impl<T: Default> Default for FdStateTable<T> {
 }
 
 impl<T: Default> FdStateTable<T> {
-    /// The published length of `drv_ev_state` for `erts_check_io_size`.
-    pub(super) fn len(&self) -> usize {
-        self.len.load(Ordering::Relaxed)
-    }
-
     /// Lock and return the state for one fd. The global grow lock is absent from this path.
     #[inline]
     pub(super) fn lock_slots(&'static self, fd: RawFd) -> io::Result<FdStateGuard<'static, T>> {
@@ -167,6 +162,13 @@ impl<T: Default> FdStateTable<T> {
             state,
             _guard: guard,
         })
+    }
+
+    /// `drv_ev_state_len()`: the number of descriptor slots.
+    // Port of erts/emulator/sys/common/erl_check_io.c (drv_ev_state_len), OTP-29.1.1.
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
     }
 
     pub(super) fn with_all_states<R>(&'static self, f: impl FnOnce(&[T]) -> R) -> R {

@@ -706,35 +706,6 @@ pub(crate) fn psd<'a>(c_p: &'a crate::process::CP<'_>) -> &'a AtomicPtr<ErtsPSD>
     c_p.process().psd()
 }
 
-/// Prepare the MAIN-owned heap for a literal collection.
-// Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals), OTP-29.1.1.
-fn prepare_literal_gc(c_p: *mut Process, literal_words: usize, hibernated: bool) -> bool {
-    use arinsal_term::pflags::{F_DELAY_GC, F_DIRTY_CLA, F_DIRTY_MAJOR_GC, F_DISABLE_GC};
-
-    assert_eq!(process_flags_word(c_p) & (F_DISABLE_GC | F_DELAY_GC), 0);
-    // SAFETY: MAIN covers the flag; end the heap access before taking MSGQ.
-    unsafe { (*c_p).heap.request_full_sweep() };
-    fetch_outer_queue_for_gc(c_p);
-    if crate::current_scheduler_type().is_dirty() {
-        set_process_flag(c_p, F_DIRTY_CLA, false);
-        return false;
-    }
-
-    let mut process = crate::CP::bif_p(c_p.cast());
-    let young_words = Process::young_gen_usage(process.heap_mut());
-    let size = if hibernated {
-        2 * literal_words + 3 * young_words
-    } else {
-        literal_words + 2 * young_words
-    };
-    process.check_for_possibly_long_gc(size, true);
-    let deferred = process_flags_word(c_p) & F_DIRTY_MAJOR_GC != 0;
-    if deferred {
-        set_process_flag(c_p, F_DIRTY_CLA, true);
-    }
-    deferred
-}
-
 /// Publish or clear the process's GC state while its MAIN lock is held.
 // Port of erts/emulator/beam/erl_gc.c:718-748 (set_proc_state_gc), OTP-29.1.1.
 pub(crate) fn set_proc_state_gc(c_p: *mut Process, collecting: bool) {
@@ -753,7 +724,9 @@ pub(crate) fn set_proc_state_gc(c_p: *mut Process, collecting: bool) {
 /// Run the major collection, then move the live literal interval into the old generation.
 // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals), OTP-29.1.1.
 pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
-    use arinsal_term::pflags::{F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_HIBERNATED};
+    use arinsal_term::pflags::{
+        F_DELAY_GC, F_DIRTY_CLA, F_DIRTY_MAJOR_GC, F_DIRTY_MINOR_GC, F_DISABLE_GC, F_HIBERNATED,
+    };
 
     // SAFETY: this task is executing for the current collector request. The collector
     // waits for its reply before switching the area.
@@ -762,11 +735,30 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
     };
     let hibernated = process_flags_word(c_p) & F_HIBERNATED != 0;
     let literal_words = area.used_words();
-    if prepare_literal_gc(c_p, literal_words, hibernated) {
-        return 10;
+    assert_eq!(process_flags_word(c_p) & (F_DISABLE_GC | F_DELAY_GC), 0);
+    crate::CP::bif_p(c_p.cast()).heap_mut().request_full_sweep();
+    fetch_outer_queue_for_gc(c_p);
+    // Port of erts/emulator/beam/erl_gc.c:1164-1190 (erts_garbage_collect_literals), OTP-29.1.1.
+    let mut ext_msg_usage = 0;
+    let mut ygen_usage = 0;
+    if crate::current_scheduler_type().is_dirty() {
+        set_process_flag(c_p, F_DIRTY_CLA, false);
+    } else {
+        let mut process = crate::CP::bif_p(c_p.cast());
+        ygen_usage = Process::young_gen_usage(process.heap_mut(), &mut ext_msg_usage);
+        let size = if hibernated {
+            2 * literal_words + 3 * ygen_usage
+        } else {
+            literal_words + 2 * ygen_usage
+        };
+        process.check_for_possibly_long_gc(size, true);
+        if process_flags_word(c_p) & F_DIRTY_MAJOR_GC != 0 {
+            set_process_flag(c_p, F_DIRTY_CLA, true);
+            return 10;
+        }
     }
     let live = process_arity(c_p);
-    let stats = garbage_collect_arg_reg(c_p, live, &mut [], 0, fcalls);
+    let stats = garbage_collect_arg_reg(c_p, live, &mut [], ext_msg_usage, fcalls, ygen_usage);
     if crate::CP::bif_p(c_p.cast())
         .proc_ptr()
         .proc_state()
@@ -1117,7 +1109,7 @@ pub(crate) fn scheduler_gc_proc(c_p: *mut Process, reds_left: i32) -> i32 {
     // SAFETY: the caller holds MAIN, and the process's live registers have been saved.
     let live = unsafe { usize::from((*c_p).heap.abi.arity) };
     fetch_outer_queue_for_gc(c_p);
-    let reductions = garbage_collect_arg_reg(c_p, live, &mut [], 0, reds_left).reductions;
+    let reductions = garbage_collect_arg_reg(c_p, live, &mut [], 0, reds_left, 0).reductions;
     (reductions as i32).min(reds_left)
 }
 
@@ -1127,7 +1119,7 @@ pub(crate) fn collect_arg_reg(c_p: *mut Process, live: usize) -> arinsal_term::G
     fetch_outer_queue_for_gc(c_p);
     // SAFETY: MAIN covers the saved reduction budget.
     let fcalls = unsafe { (*c_p).heap.abi.fcalls };
-    garbage_collect_arg_reg(c_p, live, &mut [], 0, fcalls)
+    garbage_collect_arg_reg(c_p, live, &mut [], 0, fcalls, 0)
 }
 
 /// Verify the saved roots of a dirty call or system task under MAIN.
@@ -1171,6 +1163,7 @@ pub(crate) fn garbage_collect_arg_reg(
     extra: &mut [Term],
     need: usize,
     fcalls: i32,
+    max_young_gen_usage: usize,
 ) -> arinsal_term::GcStats {
     // SAFETY: MAIN covers the collector and the register vector. Its descriptor is
     // used only in this call, and resolves inline registers through the collector's heap.
@@ -1182,6 +1175,7 @@ pub(crate) fn garbage_collect_arg_reg(
             extra,
             need,
             fcalls,
+            max_young_gen_usage,
         )
     }
 }
@@ -1228,7 +1222,7 @@ pub(crate) fn garbage_collect_hibernate_arg_reg(
             arinsal_term::raw::INVALID_HFRAG_PTR,
             objv,
             &mut [],
-            0,
+            (0, 0),
             true,
             fcalls,
         )

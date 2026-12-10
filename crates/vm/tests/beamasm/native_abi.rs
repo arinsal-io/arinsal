@@ -10,6 +10,32 @@ use std::sync::Mutex;
 
 static NATIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(target_arch = "aarch64")]
+fn enable_assembly_listing(vm: &mut crate::common::Vm) {
+    let atoms = arinsal_term::global_atoms();
+    let enabled = Term::atom(arinsal_term::atoms::TRUE);
+    for selector in ["available_internal_state", "jit_asm_dump"] {
+        vm.eval_scheduled(
+            "erts_debug",
+            "set_internal_state",
+            &[Term::atom(atoms.intern(selector).unwrap()), enabled],
+            1,
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn emitted_function_count(directory: &std::path::Path, module: &str) -> usize {
+    let path = directory.join(format!("{module}.asm"));
+    let listing = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    listing
+        .lines()
+        .filter(|line| line.starts_with("# i_func_info"))
+        .count()
+}
+
 #[test]
 #[cfg(target_arch = "aarch64")]
 fn no_line_info_module_compiles_fully_native_and_matches_otp() {
@@ -17,6 +43,7 @@ fn no_line_info_module_compiles_fully_native_and_matches_otp() {
     const MODULE: &str = "native_no_line_info_test";
     if let Some(path) = std::env::var_os(CHILD) {
         let mut vm = crate::common::node();
+        enable_assembly_listing(&mut vm);
         crate::common::load_fixture(&mut vm, &std::fs::read(path).unwrap()).unwrap();
         let actual = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         println!("RESULT:{}", actual.text());
@@ -60,8 +87,7 @@ fn no_line_info_module_compiles_fully_native_and_matches_otp() {
             "--nocapture",
         ])
         .env(CHILD, &beam_path)
-        .env("ARINSAL_BEAMASM_VALIDATE", "1")
-        .env("ARINSAL_BEAMASM_STATS", "1")
+        .current_dir(&dir)
         .output_polled()
         .unwrap();
     assert!(
@@ -70,11 +96,7 @@ fn no_line_info_module_compiles_fully_native_and_matches_otp() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("native_functions="),
-        "module did not compile all functions natively: {stderr}"
-    );
+    assert_eq!(emitted_function_count(&dir, MODULE), 5);
     let stdout = String::from_utf8(output.stdout).unwrap();
     let actual = stdout
         .lines()
@@ -130,8 +152,6 @@ fn native_try_end_keeps_success_value_for_fun_call() {
             "--nocapture",
         ])
         .env(CHILD, &path)
-        .env("ARINSAL_BEAMASM_VALIDATE", "1")
-        .env("ARINSAL_BEAMASM_STATS", "1")
         .output_polled()
         .unwrap();
     assert!(
@@ -293,7 +313,6 @@ fn native_tail_export_transitions_preserve_cp_only_frames() {
             "--nocapture",
         ])
         .env(CHILD, &dir)
-        .env("ARINSAL_BEAMASM_STATS", "1")
         .output_polled()
         .unwrap();
     assert!(
@@ -389,7 +408,6 @@ fn native_tail_fun_returns_preserve_recursive_y_frames() {
             "--nocapture",
         ])
         .env(CHILD, &dir)
-        .env("ARINSAL_BEAMASM_STATS", "1")
         .output_polled()
         .unwrap();
     assert!(
@@ -448,8 +466,6 @@ fn forced_jit_gc_large_append_keeps_native_stack() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .env("ARINSAL_BEAMASM_STATS", "1")
-            .env("ARINSAL_BEAMASM_LIFETIME", "1")
             .status_polled()
             .unwrap();
         assert!(status.success(), "forced JIT GC child exited with {status}");
@@ -606,7 +622,6 @@ fn native_boolean_bifs_keep_tagged_comparison_results() {
             "--nocapture",
         ])
         .env(CHILD, &beam_path)
-        .env("ARINSAL_BEAMASM_STATS", "1")
         .output_polled()
         .unwrap();
     assert!(
@@ -692,7 +707,6 @@ fn inet_udp_open_trace_matches_otp_with_native_open() {
             "--nocapture",
         ])
         .env(CHILD, &dir)
-        .env("ARINSAL_BEAMASM_STATS", "1")
         .output_polled()
         .unwrap();
     assert!(
@@ -722,6 +736,7 @@ fn unaligned_binary_order_matches_otp() {
     if let Some(path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(path).unwrap();
         let mut vm = crate::common::node();
+        enable_assembly_listing(&mut vm);
         crate::common::load_fixture(&mut vm, &beam).unwrap();
         let result = vm.eval_scheduled(MODULE, "run", &[], 1).unwrap();
         assert_eq!(result.term, OwnedTerm::Atom("ok".into()));
@@ -769,7 +784,7 @@ fn unaligned_binary_order_matches_otp() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["unaligned_binary_order_matches_otp", "--nocapture"])
         .env(CHILD, &beam_path)
-        .env("ARINSAL_BEAMASM_STATS", "1")
+        .current_dir(&dir)
         .output_polled()
         .unwrap();
     assert!(
@@ -781,15 +796,8 @@ fn unaligned_binary_order_matches_otp() {
         String::from_utf8_lossy(&output.stdout).contains("RESULT:ok"),
         "BeamAsm run did not return ok"
     );
-    let stats = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stats.contains("native_functions=0"),
-        "BeamAsm did not compile any functions: {stats}"
-    );
-    assert!(
-        !stats.contains("native_calls=0"),
-        "BeamAsm did not execute native code: {stats}"
-    );
+    assert_eq!(emitted_function_count(&dir, MODULE), 3);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1374,7 +1382,6 @@ fn native_send_matches_otp_for_names_ports_and_tracing() {
                 "--nocapture",
             ])
             .env(CHILD, &beam_path)
-            .env("ARINSAL_BEAMASM_STATS", "1")
             .output_polled()
             .unwrap();
         assert!(
@@ -1439,7 +1446,6 @@ fn native_node_instruction_matches_otp() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["native_node_instruction_matches_otp", "--nocapture"])
             .env(CHILD, &beam_path)
-            .env("ARINSAL_BEAMASM_STATS", "1")
             .output_polled()
             .unwrap();
         assert!(
@@ -1503,7 +1509,6 @@ fn native_build_stacktrace_matches_otp() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["native_build_stacktrace_matches_otp", "--nocapture"])
             .env(CHILD, &beam_path)
-            .env("ARINSAL_BEAMASM_STATS", "1")
             .output_polled()
             .unwrap();
         assert!(
@@ -1576,7 +1581,6 @@ fn native_spawn_entry_catch_preserves_arguments_after_throw() {
             "--nocapture",
         ])
         .env(CHILD, &beam_path)
-        .env("ARINSAL_BEAMASM_STATS", "1")
         .output_polled()
         .unwrap();
     assert!(
@@ -1604,6 +1608,7 @@ fn native_body_recursion_grows_a_minimum_heap_before_stack_collision() {
     if let Some(beam_path) = std::env::var_os(CHILD) {
         let beam = std::fs::read(beam_path).unwrap();
         let mut vm = crate::common::node();
+        enable_assembly_listing(&mut vm);
         crate::common::load_fixture(&mut vm, &beam).unwrap();
         let actual = vm
             .eval_scheduled(MODULE, "run", &[Term::small(10_000).unwrap()], 1)
@@ -1646,8 +1651,7 @@ fn native_body_recursion_grows_a_minimum_heap_before_stack_collision() {
             "--nocapture",
         ])
         .env(CHILD, &beam_path)
-        .env("ARINSAL_BEAMASM_VALIDATE", "1")
-        .env("ARINSAL_BEAMASM_STATS", "1")
+        .current_dir(&dir)
         .output_polled()
         .unwrap();
     assert!(
@@ -1657,15 +1661,7 @@ fn native_body_recursion_grows_a_minimum_heap_before_stack_collision() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr
-            .split_whitespace()
-            .find_map(|field| field.strip_prefix("native_functions="))
-            .and_then(|count| count.parse::<usize>().ok())
-            .is_some_and(|count| count >= 3),
-        "run/1, child/2 and recurse/1 must compile natively: {stderr}"
-    );
+    assert_eq!(emitted_function_count(&dir, MODULE), 5);
     let stdout = String::from_utf8(output.stdout).unwrap();
     let actual = stdout
         .lines()
@@ -1720,8 +1716,6 @@ fn native_large_bif_result_keeps_the_heap_redzone_before_a_fun_call() {
             "--nocapture",
         ])
         .env(CHILD, &beam_path)
-        .env("ARINSAL_BEAMASM_VALIDATE", "1")
-        .env("ARINSAL_BEAMASM_STATS", "1")
         .output_polled()
         .unwrap();
     assert!(

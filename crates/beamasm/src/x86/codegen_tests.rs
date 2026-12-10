@@ -24,6 +24,7 @@ fn atom_word(name: &str) -> u64 {
 /// The global code as erts emits it, with every fragment not ported yet bound to `ud2`, so
 /// that the labels the ported fragments jump to resolve. None of them is reached here.
 fn global_assembler() -> (BeamGlobalAssembler, arinsal_x64::exec::CodeMemory) {
+    crate::init_test_runtime();
     let mut ga =
         BeamGlobalAssembler::new(crate::common::process_offsets::ProcessOffsets::ERTS_X86_64);
     for label in GLOBAL_LABELS {

@@ -105,7 +105,7 @@ impl crate::CP<'_> {
             | crate::monitor_link::node_type::MONITOR_DIST_PORT => {
                 origin.dist_target().map_or_else(
                     || crate::atom_cache::put(crate::node_tables::this_node().0),
-                    |remote| Term::atom(arinsal_term::Atom(remote.dist().nodename)),
+                    |remote| Term::atom(arinsal_term::Atom(remote.dist().nodename())),
                 )
             }
             _ if origin.other() == Term::atom(arinsal_term::atoms::UNDEFINED) => {
@@ -134,7 +134,7 @@ impl crate::CP<'_> {
         let (origin, cost) = self.monitors_mut().remove_node_monitor_down(&target);
         let view = origin.view();
         let count = view.node_monitor_count();
-        let node = Term::atom(Atom(view.dist().nodename));
+        let node = Term::atom(Atom(view.dist().nodename()));
         let nodedown = Term::atom(arinsal_term::atoms::NODEDOWN);
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         let state = self.heap().abi.state.load(Ordering::Relaxed);
@@ -345,7 +345,7 @@ impl crate::CP<'_> {
         let named = origin.port_name().map(|name| {
             let node = origin.dist_target().map_or_else(
                 || crate::atom_cache::put(crate::node_tables::this_node().0),
-                |remote| Term::atom(arinsal_term::Atom(remote.dist().nodename)),
+                |remote| Term::atom(arinsal_term::Atom(remote.dist().nodename())),
             );
             (Term::atom(name), node)
         });

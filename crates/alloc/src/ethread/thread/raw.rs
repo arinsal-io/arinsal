@@ -3,7 +3,7 @@
 //! (`ethr_install_exit_handler`, `ethr_run_exit_handlers__`), OTP-29.1.1.
 
 use super::{
-    EthrRwMutex, EthrRwMutexOptions, NO_SPIN, TsEvent, ethr_alloc, ethr_register_thread,
+    EthrRwMutex, EthrRwMutexOptions, TsEvent, ethr_alloc, ethr_register_thread,
     ethr_rwmutex_runlock, ethr_rwmutex_rwunlock, get_ts_event,
 };
 use crate::ethr::{ethr_set_stacklimit__, stack_bounds, thread_stack_size};
@@ -18,6 +18,16 @@ use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering::*};
 pub const ETHR_THR_NAME_MAX: usize = 15;
 /// `ETHR_CHILD_WAIT_SPIN_COUNT` (pthread/ethread.c).
 const ETHR_CHILD_WAIT_SPIN_COUNT: i32 = 4000;
+static CHILD_WAIT_SPIN_COUNT: InitOnceStatic<i32> = InitOnceStatic::new();
+
+// Port of erts/lib_src/pthread/ethread.c (ethr_init), OTP-29.1.1.
+pub(super) fn init_child_wait_spin_count(cpu_conf: i32) {
+    CHILD_WAIT_SPIN_COUNT.init(if cpu_conf == 1 {
+        0
+    } else {
+        ETHR_CHILD_WAIT_SPIN_COUNT
+    });
+}
 
 /// `ethr_thr_opts`.
 #[derive(Clone, Copy, Debug)]
@@ -207,11 +217,7 @@ pub fn ethr_thr_create(
         };
     }
     if res == 0 {
-        let mut spin_count = if *NO_SPIN.get() {
-            0
-        } else {
-            ETHR_CHILD_WAIT_SPIN_COUNT
-        };
+        let mut spin_count = *CHILD_WAIT_SPIN_COUNT.get();
         loop {
             tse.0.event.reset();
             if twd.result.load(Acquire) == 0 {

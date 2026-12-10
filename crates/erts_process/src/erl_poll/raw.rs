@@ -3,8 +3,7 @@
 // select(2) with `_DARWIN_UNLIMITED_SELECT` on Darwin; `erts_mtx_t`), OTP-29.1.1.
 
 use arinsal_thr_progress::ethread::{ErtsMtx, erts_mtx_lock, erts_mtx_unlock};
-#[cfg(target_os = "macos")]
-use rustix::buffer::spare_capacity;
+use arinsal_thr_progress::raw::{erts_alloc, erts_free};
 #[cfg(target_os = "macos")]
 use rustix::event::FdSetElement;
 #[cfg(target_os = "macos")]
@@ -18,22 +17,107 @@ use rustix::io::Errno;
 use rustix::io::Errno as KqueueErrno;
 use std::cell::UnsafeCell;
 use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::fd::{BorrowedFd, RawFd};
 use std::pin::Pin;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicI32, AtomicI64};
 
-// SAFETY: the Linux epoll event buffer only carries opaque numeric descriptor tokens; no event
-// contains a pointer that is dereferenced after the buffer moves to its dedicated poll thread.
-#[cfg(target_os = "linux")]
-unsafe impl Send for super::PollWaitBuffer {}
+use super::ErtsPollResFd;
 
-// SAFETY: the kqueue event buffer stores copied event records. Its `udata` values are integer
-// ERTS event masks cast to pointers and are never dereferenced after the buffer moves.
-#[cfg(target_os = "macos")]
-unsafe impl Send for super::PollWaitBuffer {}
+const ERTS_ALC_T_POLLSET: u32 = arinsal_thr_progress::erl_alloc_types::type_value("POLLSET");
+
+/// The native `psi->pollres` array and `psi->pollres_len`.
+// Port of erts/emulator/sys/common/erl_check_io.c (ErtsPollThread, erts_init_check_io),
+// OTP-29.1.1.
+pub struct PollWaitBuffer {
+    pollres: NonNull<ErtsPollResFd>,
+    pollres_len: usize,
+}
+
+// SAFETY: the buffer moves with its owning poll thread and event data carries only integers.
+unsafe impl Send for PollWaitBuffer {}
+
+impl PollWaitBuffer {
+    pub(super) fn new(pollres_len: usize) -> Self {
+        Self {
+            pollres: erts_alloc(ERTS_ALC_T_POLLSET, size_of::<ErtsPollResFd>() * pollres_len)
+                .cast(),
+            pollres_len,
+        }
+    }
+
+    /// Number of result slots allocated for the poll thread.
+    pub fn capacity(&self) -> usize {
+        self.pollres_len
+    }
+
+    /// Replace the full result array after check_io has processed the batch.
+    // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io), OTP-29.1.1.
+    pub fn grow(&mut self, drv_ev_state_len: usize) {
+        let len = (self.pollres_len * 2).min(drv_ev_state_len);
+        // SAFETY: the thread owns the old array and the dispatched batch is no longer borrowed.
+        unsafe { erts_free(ERTS_ALC_T_POLLSET, self.pollres.cast()) };
+        self.pollres = erts_alloc(ERTS_ALC_T_POLLSET, size_of::<ErtsPollResFd>() * len).cast();
+        self.pollres_len = len;
+    }
+
+    pub(super) fn slots(&mut self) -> &mut [MaybeUninit<ErtsPollResFd>] {
+        // SAFETY: the poll thread exclusively owns this array of pollres_len writable slots.
+        unsafe { std::slice::from_raw_parts_mut(self.pollres.cast().as_ptr(), self.pollres_len) }
+    }
+
+    /// Wait into this record's native array and expose the initialized result batch.
+    pub fn wait(
+        &mut self,
+        psi: &super::ErtsPollThread,
+        timeout_time: i64,
+    ) -> io::Result<&[ErtsPollResFd]> {
+        let slots = self.slots();
+        let count = psi.wait(slots, timeout_time)?;
+        // SAFETY: a successful poll initializes exactly the returned result prefix.
+        Ok(unsafe { slots[..count].assume_init_ref() })
+    }
+}
+
+impl Drop for PollWaitBuffer {
+    fn drop(&mut self) {
+        // SAFETY: this buffer owns the allocation for its entire lifetime.
+        unsafe { erts_free(ERTS_ALC_T_POLLSET, self.pollres.cast()) };
+    }
+}
+
+// Port of erts/emulator/sys/common/erl_poll.c (save_result, kernel poll), OTP-29.1.1.
+pub(super) fn save_kernel_result(
+    control: &super::PollControl,
+    results: &mut [MaybeUninit<ErtsPollResFd>],
+    polled: usize,
+) -> io::Result<usize> {
+    // SAFETY: the kernel wait just initialized the first polled slots.
+    let results = unsafe { results[..polled].assume_init_mut() };
+    let mut count = polled;
+    for result in results {
+        let fd = super::erts_poll_res_get_fd(result);
+        if let Some(wake_read) = &control.wake_read
+            && fd == wake_read.as_raw_fd()
+        {
+            super::cleanup_wakeup_pipe(wake_read, &control.wakeup_state)?;
+        } else {
+            #[cfg(target_os = "linux")]
+            if fd != control.timer_fd.as_raw_fd() {
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            continue;
+        }
+        *result = super::erts_poll_res(super::ERTS_SYS_FD_INVALID, super::ERTS_POLL_EV_NONE);
+        count -= 1;
+    }
+    Ok(if count == 0 { 0 } else { polled })
+}
 
 /// Add or rearm one descriptor in the Linux poll set.
 // Port of erts/emulator/sys/common/erl_poll.c (`concurrent_update_pollset`), OTP-29.1.1.
@@ -193,16 +277,15 @@ pub(super) fn kqueue_update(
 /// Wait for kqueue results into the reusable ERTS poll buffer.
 // Port of erts/emulator/sys/common/erl_poll.c (`check_fd_events`), OTP-29.1.1.
 #[cfg(target_os = "macos")]
-pub(super) fn kqueue_wait(
+pub(super) fn kqueue_wait<'a>(
     queue: &rustix::fd::OwnedFd,
-    events: &mut Vec<kqueue::Event>,
+    events: &'a mut [MaybeUninit<kqueue::Event>],
     timeout: Option<&Timespec>,
-) -> io::Result<()> {
+) -> io::Result<&'a mut [kqueue::Event]> {
     // SAFETY: kqueue removes filters when the registered descriptor closes; no Rust
-    // reference is stored in the queue (`udata` is an integer event mask). `spare_capacity`
-    // provides writable event slots for the kernel results.
-    unsafe { kqueue::kevent_timespec(queue.as_fd(), &[], spare_capacity(events), timeout) }
-        .map(|_| ())
+    // reference is stored in the queue (`udata` is an integer event mask).
+    unsafe { kqueue::kevent_timespec(queue.as_fd(), &[], events, timeout) }
+        .map(|(results, _)| results)
         .map_err(Into::into)
 }
 
@@ -461,24 +544,56 @@ pub(super) fn locked(set: &FallbackSet) -> &mut PollSetLocked {
     unsafe { &mut *set.ps.locked.get() }
 }
 
+pub(super) fn have_update_requests(set: &FallbackSet) -> bool {
+    // SAFETY: this atomic field is live for the lifetime of the pollset.
+    unsafe { &(*set.ps.locked.get()).have_update_requests }
+        .load(std::sync::atomic::Ordering::Relaxed)
+        != 0
+}
+
+#[allow(clippy::mut_from_ref)]
+pub(super) fn update_request_block(
+    _set: &FallbackSet,
+    block: *mut ErtsPollSetUpdateRequestsBlock,
+) -> &mut ErtsPollSetUpdateRequestsBlock {
+    // SAFETY: the caller holds the pollset mutex or owns the unpublished pollset, and the block
+    // is still in its update request chain. No reference is kept across other pollset accesses.
+    unsafe { &mut *block }
+}
+
 /// Wait on the fallback set's `pollfd` array with `ppoll(2)` (`ERTS_POLL_USE_POLL` with
 /// `HAVE_PPOLL`, nanosecond timeout).
 // Port of erts/emulator/sys/common/erl_poll.c (check_fd_events, ppoll), OTP-29.1.1.
 #[cfg(not(target_os = "macos"))]
 pub(super) fn ppoll(
-    fds: *mut libc::pollfd,
-    nfds: libc::nfds_t,
+    set: &FallbackSet,
     timeout: Option<&rustix::event::Timespec>,
-) -> i32 {
+) -> Result<i32, Errno> {
     let ts = timeout.map(|t| libc::timespec {
         tv_sec: t.tv_sec as _,
         tv_nsec: t.tv_nsec as _,
     });
     let tsp = ts.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-    // SAFETY: `fds` is the live `poll_fds` array of length `nfds`, not mutated by other
-    // threads while the waiter is in `ppoll` (updates only enqueue and write the wake pipe);
+    // SAFETY: the waiter is the only thread that changes the pollfd array or its length.
+    // Other threads enqueue updates and write the wake pipe while the waiter is in `ppoll`;
     // `tsp` is null or points at `ts`, alive for the call; a null sigmask keeps the mask.
-    unsafe { libc::ppoll(fds, nfds, tsp, std::ptr::null()) }
+    let count = unsafe {
+        let ps = set.ps.locked.get();
+        libc::ppoll(
+            (*ps).poll_fds,
+            (*ps).no_poll_fds as libc::nfds_t,
+            tsp,
+            std::ptr::null(),
+        )
+    };
+    if count < 0 {
+        let error = io::Error::last_os_error()
+            .raw_os_error()
+            .expect("ppoll errno");
+        Err(Errno::from_raw_os_error(error))
+    } else {
+        Ok(count)
+    }
 }
 
 /// `ERTS_SELECT` of a `_DARWIN_UNLIMITED_SELECT` build: select(2) over `nfds` descriptors of
@@ -552,19 +667,19 @@ impl PsiTpd {
 /// without a lock: only the thread that waits on the record (`erts_check_io(psi, ...)`) uses it.
 // Port of erts/emulator/sys/common/erl_check_io.c:151-156 (`ErtsPollThread.pollres`),
 // OTP-29.1.1.
-pub(super) struct PsiPollres(UnsafeCell<super::PollThreadBuffers>);
+pub(super) struct PsiPollres(UnsafeCell<PollWaitBuffer>);
 
 // SAFETY: only the thread that waits on the owning record touches the array (see `with`).
 unsafe impl Sync for PsiPollres {}
 
 impl PsiPollres {
-    pub(super) fn new(buffers: super::PollThreadBuffers) -> Self {
-        Self(UnsafeCell::new(buffers))
+    pub(super) fn new(pollres_len: usize) -> Self {
+        Self(UnsafeCell::new(PollWaitBuffer::new(pollres_len)))
     }
 
     /// Run `f` on the array; called only by the thread that waits on the record.
     #[inline]
-    pub(super) fn with<R>(&self, f: impl FnOnce(&mut super::PollThreadBuffers) -> R) -> R {
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut PollWaitBuffer) -> R) -> R {
         // SAFETY: as erts' `psi->pollres`, only the one thread that waits on this record calls
         // `erts_check_io` on it, and `f` does not re-enter it, so this is the only reference.
         f(unsafe { &mut *self.0.get() })

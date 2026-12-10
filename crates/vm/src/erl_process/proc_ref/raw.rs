@@ -10,8 +10,6 @@ use arinsal_term::erl_hl_timer::{ErtsBifTimers, ErtsPausedBifTimers};
 use arinsal_term::erl_proc_sig_queue::{BufferArraySlot, ErtsSignalInQueue};
 use arinsal_term::ptab::{ErtsPTabElementCommon, INVALID_PID};
 use arinsal_term::{ErtsCodeMfa, NativeAbi};
-#[cfg(debug_assertions)]
-use std::cell::RefCell;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -1301,11 +1299,14 @@ impl Process {
     /// `erts_proc_lc_my_proc_locks`.
     #[cfg(debug_assertions)]
     pub(crate) fn lc_owns(&self, locks: ErtsProcLocks) -> bool {
-        let lock = std::ptr::from_ref(self.native_abi()).cast::<()>();
-        (0..ErtsProcLocks::BITS)
-            .map(|bit| 1 << bit)
-            .filter(|bit| locks & bit != 0)
-            .all(|bit| lc_is_owned(lock, bit))
+        use crate::process_lock::ERTS_PROC_LOCK_MAX_BIT;
+        let p = self.native_abi();
+        let held = crate::erl_lock_check::erts_lc_have_locks::<
+            { ERTS_PROC_LOCK_MAX_BIT as usize + 1 },
+        >(std::array::from_fn(|index| lc_process_lock(p, 1 << index)));
+        held.into_iter()
+            .enumerate()
+            .all(|(index, held)| locks & (1 << index) == 0 || held)
     }
 
     pub(crate) fn snapshot_tracee(&self) -> ErtsTracerRefOwners {
@@ -1418,33 +1419,32 @@ impl Process {
     }
 }
 
-// Port of erts/emulator/beam/erl_lock_check.c (get_my_locked_locks, erts_lc_have_locks),
-// OTP-29.1.1. The records belong to the locking thread, including across a kept guard.
+/// Record that this thread took lock bit `bit` of process `p`.
+// Port of erts/emulator/beam/erl_process_lock.c (erts_proc_lc_trylock), OTP-29.1.1.
 #[cfg(debug_assertions)]
-thread_local! {
-    static HELD_PROC_LOCKS: RefCell<Vec<(*const (), ErtsProcLocks)>> = const { RefCell::new(Vec::new()) };
+fn lc_record_lock(p: &NativeAbi, bit: ErtsProcLocks) {
+    crate::erl_lock_check::erts_lc_lock(lc_process_lock(p, bit));
 }
 
-/// Record that this thread took lock bit `bit` of the lock word at `lock`.
+// Port of erts/emulator/beam/erl_process_lock.c (erts_proc_lc_unlock), OTP-29.1.1.
 #[cfg(debug_assertions)]
-fn lc_record_lock<L>(lock: *const L, bit: ErtsProcLocks) {
-    HELD_PROC_LOCKS.with_borrow_mut(|held| held.push((lock.cast(), bit)));
+fn lc_record_unlock(p: &NativeAbi, bit: ErtsProcLocks) {
+    crate::erl_lock_check::erts_lc_unlock(
+        lc_process_lock(p, bit),
+        "process lock is held by this thread",
+    );
 }
 
+// Port of erts/emulator/beam/erl_process_lock.c (erts_proc_lc_my_proc_locks), OTP-29.1.1.
 #[cfg(debug_assertions)]
-fn lc_record_unlock<L>(lock: *const L, bit: ErtsProcLocks) {
-    HELD_PROC_LOCKS.with_borrow_mut(|held| {
-        let index = held
-            .iter()
-            .rposition(|&entry| entry == (lock.cast(), bit))
-            .expect("process lock is held by this thread");
-        held.remove(index);
-    });
+fn lc_is_owned(p: &NativeAbi, bit: ErtsProcLocks) -> bool {
+    crate::erl_lock_check::erts_lc_have_locks([lc_process_lock(p, bit)])[0]
 }
 
+// Port of erts/emulator/beam/erl_process_lock.c (ERTS_LC_LOCK_INIT for proc locks), OTP-29.1.1.
 #[cfg(debug_assertions)]
-fn lc_is_owned<L>(lock: *const L, bit: ErtsProcLocks) -> bool {
-    HELD_PROC_LOCKS.with_borrow(|held| held.contains(&(lock.cast(), bit)))
+fn lc_process_lock(p: &NativeAbi, bit: ErtsProcLocks) -> crate::erl_lock_check::ErtsLcLock {
+    crate::erl_lock_check::ErtsLcLock::process(bit, p.common.id.load(Ordering::Relaxed))
 }
 
 impl Process {
@@ -1659,7 +1659,10 @@ pub(crate) fn current_process_held(
     esdp: &crate::ErtsSchedulerData,
     p: *mut crate::Process,
 ) -> (crate::ProcPtr, HeldMainLock) {
-    debug_assert!(esdp.worker.is_some(), "erts_schedule: a normal scheduler");
+    debug_assert!(
+        !esdp.sched_type.is_dirty(),
+        "erts_schedule: a normal scheduler"
+    );
     let current = esdp
         .current_process()
         .or_else(|| esdp.free_process())
@@ -1699,6 +1702,7 @@ mod tests {
 
     #[test]
     fn pid2proc_safelock_rejects_another_threads_main_lock() {
+        crate::boot::test_scheduler_unstarted(1);
         let heap = arinsal_term::ProcessHeap::empty_process();
         let word = &heap.abi;
         crate::process_lock::flags::erts_proc_unlock(

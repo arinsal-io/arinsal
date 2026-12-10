@@ -239,7 +239,7 @@ pub(crate) fn beamasm_emit_call_nif(
     (normal_fptr, lib, dirty_fptr): (usize, usize, usize),
     buff: &mut [u8; arinsal_beamasm::common::beam_asm_h::FUNC_INFO_BYTES
              + arinsal_beamasm::common::beam_asm_h::NIF_STUB_CODE_BYTES],
-) -> Result<(), crate::VmError> {
+) {
     #[cfg(target_arch = "aarch64")]
     {
         let bga = crate::beamasm_integration::bga();
@@ -251,14 +251,12 @@ pub(crate) fn beamasm_emit_call_nif(
             bga,
             buff,
         );
-        Ok(())
     }
     #[cfg(target_arch = "x86_64")]
     {
         bga()
             .bga
             .beamasm_emit_call_nif(info, normal_fptr, lib, dirty_fptr, buff);
-        Ok(())
     }
 }
 

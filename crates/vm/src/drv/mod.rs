@@ -5,14 +5,12 @@
 //! `control`, `call` and `stop`. Message delivery, exits and scheduling call
 //! `crate::port::io` directly, as io.c does. [`io`] owns the driver list.
 //!
-//! The final executable must link this crate, call [`ensure_exports`], and export
-//! its symbols (`-Wl,-export_dynamic` on macOS, `-rdynamic` on Linux).
+//! The emulator exports the `erl_driver.h` symbols to the Unix dynamic loader.
 // Port of erts/emulator/beam/io.c, OTP-29.1.1.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 #[macro_use]
 mod export_macro;
-pub mod api;
 pub(crate) mod binary;
 pub mod check_io;
 mod erl_async;
@@ -409,7 +407,6 @@ pub(crate) fn sys_ddll_load(
     path: &[u8],
     name: &[u8],
 ) -> Result<(usize, *const ErlDrvEntry), i32> {
-    ensure_exports();
     let handle = dl_open(list, path)?;
     let fail = |list: &mut io::DriverListWrite, code: i32| {
         dl_close(list, handle);
@@ -476,15 +473,16 @@ impl Driver {
             emergency_close: entry.emergency_close,
         };
         let flags = entry.driver_flags;
+        let name_atom = io::driver_name_atom(name);
         let driver = Self {
             links: io::ListCell::new(io::DriverLinks::default()),
-            name_atom: io::driver_name_atom(name),
+            name_atom,
             name: name.into(),
             flags,
             callbacks,
             handle,
             lock: (flags & ERL_DRV_FLAG_USE_PORT_LOCKING == 0)
-                .then(|| Box::pin(ports::raw::PortMtx::new())),
+                .then(|| Box::pin(ports::raw::PortMtx::new_driver(name_atom))),
             entry_addr: de as usize,
         };
         Some((driver, entry.init))
@@ -1185,10 +1183,9 @@ impl Port {
     }
 
     /// Port of io.c:4018 (call_driver_control) and io.c:4268 (erts_port_control).
-    /// The caller holds the port lock. `None` is `badarg`.
-    pub fn control(&self, command: u32, data: &[u8], caller: u64) -> Option<ControlReply> {
+    /// The caller holds the port lock and supplies the writable input buffer. `None` is `badarg`.
+    pub fn control(&self, command: u32, data: &mut [u8], caller: u64) -> Option<ControlReply> {
         let control = self.f_driver().callbacks.control?;
-        let mut input = data.to_vec();
         let mut resp_buf = [0u8; ERL_ONHEAP_BINARY_LIMIT];
         let pre: *mut c_char = resp_buf.as_mut_ptr().cast();
         let mut rbuf = pre;
@@ -1198,8 +1195,8 @@ impl Port {
             control(
                 self.data(),
                 command,
-                input.as_mut_ptr().cast(),
-                input.len(),
+                data.as_mut_ptr().cast(),
+                data.len(),
                 &mut rbuf,
                 resp_buf.len(),
             )
@@ -1418,9 +1415,4 @@ impl Port {
         }
         0
     }
-}
-
-/// Keep the C driver API in the final executable.
-pub fn ensure_exports() {
-    exports::retain_exports();
 }

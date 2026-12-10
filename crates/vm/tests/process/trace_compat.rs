@@ -1,7 +1,8 @@
 //! Call tracing of exports with global breakpoints, of trapping BIFs and the session form of
 //! `system_monitor` behave like erts (differential against the reference `erl`).
 
-use arinsal_difftest::{CallResult, RefErl};
+use arinsal_difftest::child::{CommandExt as _, timeout};
+use arinsal_difftest::{CallResult, RefErl, ScratchDir};
 use arinsal_etf::OwnedTerm;
 
 const SOURCE: &str = r#"
@@ -599,6 +600,58 @@ fn check(function: &str) {
 #[test]
 fn trace_control_bifs_resume_after_code_permission_handoff() {
     check("trace_control_yields");
+}
+
+#[test]
+fn trace_self_toggle_and_flush_finish_under_send_contention() {
+    let otp = arinsal_difftest::reference::otp_root().expect("OTP 29.1.1 is required");
+    let code = ScratchDir::new("arinsal-trace-toggle-flush");
+    let vm_crate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let compiler = timeout()
+        .args(["-s", "KILL", "60"])
+        .arg(otp.join("bin/erlc"))
+        .arg("-o")
+        .arg(code.path())
+        .arg(vm_crate.join("tests/fixtures/trace_toggle_flush.erl"))
+        .output_polled()
+        .expect("run erlc");
+    assert!(compiler.status.success(), "{compiler:?}");
+
+    let arinsal = vm_crate.join("../../target/release/arinsal");
+    assert!(arinsal.is_file(), "build target/release/arinsal first");
+    let time_args: &[&str] = if cfg!(target_os = "macos") {
+        &["-l"]
+    } else {
+        &["-f", "elapsed=%es maxrss=%M KiB"]
+    };
+    for runtime in [otp.join("bin/erl"), arinsal] {
+        // The sender's rate is unconstrained, so the bound must also cover a stalled VM.
+        let output = timeout()
+            .args(["-s", "KILL", "60", "bash", "-c"])
+            .arg("ulimit -c 0 && ulimit -v 8388608 && exec \"$@\"")
+            .arg("trace-toggle-flush")
+            .arg("/usr/bin/time")
+            .args(time_args)
+            .arg(&runtime)
+            .args(["+S", "6:6", "-noshell", "-noinput", "-pa"])
+            .arg(code.path())
+            .args([
+                "-eval",
+                "ok = trace_toggle_flush:run(), io:format(\"trace_toggle_flush_ok~n\"), halt().",
+            ])
+            .env("ARINSAL_OTP_ROOT", &otp)
+            .output_polled()
+            .expect("run bounded trace repro");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!("{}\n{stdout}{stderr}", runtime.display());
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == "trace_toggle_flush_ok"),
+            "{} exited {}",
+            runtime.display(),
+            output.status,
+        );
+    }
 }
 
 #[test]

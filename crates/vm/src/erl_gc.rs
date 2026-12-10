@@ -216,15 +216,6 @@ pub extern "C" fn erts_garbage_collect_nobump(
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGarbageCollectNobumpFn =
     erts_garbage_collect_nobump;
 
-/// `ARINSAL_GC_STRESS=1`: every process is spawned with the smallest heap, so collections
-/// run as often as possible (erts' `ERTS_GC_DEBUG` builds force the same pressure).
-pub(crate) fn gc_stress_enabled() -> bool {
-    static GC_STRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *GC_STRESS.get_or_init(|| {
-        std::env::var_os("ARINSAL_GC_STRESS").as_deref() == Some(std::ffi::OsStr::new("1"))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

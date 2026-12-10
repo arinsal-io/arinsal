@@ -272,14 +272,9 @@ impl BeamGlobalAssembler {
         let mut memory = CodeMemory::new(size.max(4))?;
         let offset = memory.alloc(size.max(4))?;
         table.relocate(&mut words, memory.ptr_at(offset) as usize);
-        let dump_directory = crate::dump::dump_directory().map(std::path::Path::new);
         memory.write(offset, size, |dst| {
             for (chunk, word) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&words) {
                 *chunk = word.to_le_bytes();
-            }
-            if let Some(directory) = dump_directory {
-                let _ = std::fs::create_dir_all(directory);
-                let _ = std::fs::write(directory.join("fragments.bin"), dst);
             }
         })?;
         self.ptrs = self
@@ -287,26 +282,6 @@ impl BeamGlobalAssembler {
             .iter()
             .map(|label| table.get(label).copied())
             .collect();
-        // `ARINSAL_BEAMASM_DUMP`: the global fragments' code image and entry offsets, so the
-        // fragments a profile samples can be listed like a module's code.
-        if let Some(directory) = dump_directory {
-            let map = GLOBAL_LABELS
-                .iter()
-                .zip(&self.ptrs)
-                .filter_map(|(label, offset)| {
-                    Some(format!(
-                        "{} {offset}\n",
-                        label.erts_name(),
-                        offset = (*offset)?
-                    ))
-                })
-                .collect::<String>();
-            let _ = std::fs::write(
-                directory.join("fragments.base"),
-                format!("{:x}", memory.ptr_at(0) as usize),
-            );
-            let _ = std::fs::write(directory.join("fragments.map"), map);
-        }
         self.code_size = size;
         self.memory = Some(memory);
         Ok(())

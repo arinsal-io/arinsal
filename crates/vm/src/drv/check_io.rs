@@ -3,6 +3,7 @@
 //! The descriptor-indexed state and one-shot scheduling follow
 //! `erts/emulator/sys/common/erl_check_io.c` (OTP-29.1.1). `erl_poll` owns only
 //! the epoll/kqueue syscall adapter; registrations are changed by their caller thread.
+// Port of erts/emulator/sys/common/erl_check_io.c, OTP-29.1.1.
 
 use crate::drv::port_task::erts_port_task_dec_outstanding_io_tasks;
 use crate::drv::select::{self, SelSlot};
@@ -12,11 +13,11 @@ use arinsal_erts_process::MsaccState;
 #[cfg(test)]
 use arinsal_erts_process::erl_poll::ERTS_POLL_EV_OUT;
 use arinsal_erts_process::erl_poll::{
-    ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NONE, ERTS_POLL_EV_NVAL, ERTS_POLL_INF_TIMEOUT,
-    ErtsPollEvent, ErtsPollOp, ErtsPollSet, ErtsPollThread, PollThreadBuffers,
-    erts_create_pollset_thread, erts_poll_control, erts_poll_control_flbk,
-    erts_poll_create_pollset, erts_poll_info, erts_poll_info_flbk, erts_poll_init,
-    erts_poll_init_flbk, erts_poll_max_fds, erts_poll_wait, erts_poll_wait_flbk, init_poll_threads,
+    ERTS_POLL_EV_ERR, ERTS_POLL_EV_IN, ERTS_POLL_EV_NVAL, ERTS_POLL_INF_TIMEOUT,
+    ERTS_SYS_FD_INVALID, ErtsPollOp, ErtsPollSet, ErtsPollThread, erts_create_pollset_thread,
+    erts_poll_control, erts_poll_control_flbk, erts_poll_create_pollset, erts_poll_info,
+    erts_poll_info_flbk, erts_poll_init, erts_poll_init_flbk, erts_poll_max_fds,
+    erts_poll_res_get_evts, erts_poll_res_get_fd, init_poll_threads,
 };
 use arinsal_erts_process::msacc::{erts_msacc_push_and_set_state, erts_msacc_set_state};
 use arinsal_term::Term;
@@ -38,8 +39,6 @@ pub struct Ready {
     pub readable: bool,
     /// A write would not block.
     pub writable: bool,
-    /// The other end closed the descriptor.
-    pub closed: bool,
     /// Polling reported an error.
     pub error: bool,
 }
@@ -93,7 +92,6 @@ pub(crate) const ERTS_EV_FLAG_IN_SCHEDULER: u8 = 0x04;
 pub(crate) const ERTS_EV_FLAG_NIF_SELECT: u8 = 0x08;
 pub(crate) const ERTS_EV_FLAG_FALLBACK: u8 = 0x10;
 pub(crate) const ERTS_EV_FLAG_WANT_ERROR: u8 = 0x20;
-const ERTS_SYS_FD_INVALID: RawFd = -1;
 
 #[cfg(not(test))]
 const _: () = assert!(std::mem::size_of::<FdState>() == 64);
@@ -728,123 +726,78 @@ fn poll_thread_main(thread_data: &'static PollThread) {
 // Port of erts/emulator/sys/common/erl_check_io.c (erts_check_io), OTP-29.1.1.
 pub fn erts_check_io(psi: &ErtsPollThread, timeout_time: i64, needs_thread_progress: bool) {
     let _msacc = erts_msacc_push_and_set_state(MsaccState::CheckIo);
-    let io = check_io();
-    if psi.is_fallback() {
-        // erl_check_io.c:1950-1966 (erts_check_io): the same `erts_thr_progress_active(psi->tpd,
-        // 0/1)` pair as around `erts_poll_wait`, here around `erts_poll_wait_flbk`.
-        if needs_thread_progress {
-            erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), false);
+    let states = &check_io().states;
+    let from = match psi.kernel_pollset() {
+        None => PollSetKind::Fallback,
+        Some(ps)
+            if SCHED_POLLSET
+                .get()
+                .as_deref()
+                .is_some_and(|set| ptr::eq(set, ps)) =>
+        {
+            PollSetKind::Scheduler
         }
-        let ready = erts_poll_wait_flbk(psi.tpd(), timeout_time);
-        if needs_thread_progress {
-            erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), true);
-        }
-        for (fd, events) in ready {
-            check_event(
-                &io.states,
-                fd,
-                ErtsPollEvent {
-                    fd: Some(fd),
-                    events,
-                    closed: false,
-                    error: false,
-                },
-                PollSetKind::Fallback,
-            );
-        }
-        return;
-    }
-    let pollset = psi.kernel_pollset();
-    let from = if SCHED_POLLSET
-        .get()
-        .as_deref()
-        .is_some_and(|set| std::ptr::eq(set, pollset))
-    {
-        PollSetKind::Scheduler
-    } else {
-        PollSetKind::Main
+        Some(_) => PollSetKind::Main,
     };
     psi.with_pollres(|pollres| {
-        check_kernel_io(
-            psi,
-            &io.states,
-            pollres,
-            timeout_time,
-            needs_thread_progress,
-            from,
-        );
+        // `restart:` of erts_check_io: EAGAIN polls again with the same absolute timeout.
+        loop {
+            if needs_thread_progress {
+                erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), false);
+            }
+            let result = pollres.wait(psi, timeout_time);
+            if needs_thread_progress {
+                erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), true);
+            }
+            let ready = match result {
+                Ok(ready) => ready,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return;
+                }
+                Err(error) => {
+                    let errno = error.raw_os_error().expect("poll errno");
+                    let reason = crate::drv::errno_id(errno);
+                    crate::utils::erts_send_error_to_logger_nogl(&format!(
+                        "erts_poll_wait() failed: {reason} ({errno})\n"
+                    ));
+                    return;
+                }
+            };
+            let count = ready.len();
+            for result in ready {
+                let fd = erts_poll_res_get_fd(result);
+                if fd != ERTS_SYS_FD_INVALID {
+                    check_event(states, fd, erts_poll_res_get_evts(result), from);
+                }
+            }
+            if count == pollres.capacity() {
+                pollres.grow(states.len());
+            }
+            return;
+        }
     });
 }
 
-fn check_kernel_io(
-    psi: &ErtsPollThread,
-    states: &'static FdStateTable,
-    buffers: &mut PollThreadBuffers,
-    timeout_time: i64,
-    needs_thread_progress: bool,
-    from: PollSetKind,
-) {
-    let PollThreadBuffers { wait, events } = buffers;
-    // `restart:` of erts_check_io: EAGAIN polls again with the same absolute timeout.
-    let pollset = psi.kernel_pollset();
-    loop {
-        // erl_check_io.c:1950-1966 (erts_check_io): `erts_thr_progress_active(psi->tpd, ...)`
-        // around `erts_poll_wait(psi->ps, ..., psi->tpd, ...)`.
-        if needs_thread_progress {
-            erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), false);
-        }
-        let result = erts_poll_wait(pollset, wait, psi.tpd(), timeout_time, events);
-        if needs_thread_progress {
-            erts_thr_progress_active(psi.tpd().expect("psi->tpd of a poll thread"), true);
-        }
-        match result {
-            Ok(()) => break,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return;
-            }
-            Err(error) => {
-                let errno = error.raw_os_error().expect("poll errno");
-                let reason = crate::drv::errno_id(errno);
-                crate::utils::erts_send_error_to_logger_nogl(&format!(
-                    "erts_poll_wait() failed: {reason} ({errno})\n"
-                ));
-                return;
-            }
-        }
-    }
-    for event in events.drain(..) {
-        if let Some(fd) = event.fd {
-            check_event(states, fd, event, from);
-        }
-    }
-}
-
-fn check_event(states: &'static FdStateTable, fd: RawFd, event: ErtsPollEvent, from: PollSetKind) {
+fn check_event(states: &'static FdStateTable, fd: RawFd, revents_in: u32, from: PollSetKind) {
     let mut state = match states.lock_slots(fd) {
         Ok(state) => state,
         Err(_) => return,
     };
 
     // Port of erts/emulator/sys/common/erl_check_io.c:2018-2094 (erts_check_io), OTP-29.1.1.
-    let mut revents = if event.events & ERTS_POLL_EV_ERR != 0 && !state.wants_error() {
+    let mut revents = if revents_in & ERTS_POLL_EV_ERR != 0 && !state.wants_error() {
         let revents = state.sel.active_events();
         state.sel.set_active_events(0);
         if state.in_scheduler() {
             if from == PollSetKind::Scheduler {
                 let mut wake_poller = false;
-                erts_poll_control(
-                    sched_pollset(),
-                    fd,
-                    ErtsPollOp::Del,
-                    ERTS_POLL_EV_NONE,
-                    &mut wake_poller,
-                );
+                erts_poll_control(sched_pollset(), fd, ErtsPollOp::Del, 0, &mut wake_poller);
                 state.flags &= !(ERTS_EV_FLAG_SCHEDULER | ERTS_EV_FLAG_IN_SCHEDULER);
                 state.count = 0;
                 state.last_select_pid = Term::NIL;
@@ -854,17 +807,11 @@ fn check_event(states: &'static FdStateTable, fd: RawFd, event: ErtsPollEvent, f
         }
         revents
     } else {
-        let mut revents = event.events & (state.sel.active_events() | ERTS_POLL_EV_NVAL);
+        let mut revents = revents_in & (state.sel.active_events() | ERTS_POLL_EV_NVAL);
         if from == PollSetKind::Scheduler {
             if !select::wants_read_event(&state.sel) && state.in_scheduler() {
                 let mut wake_poller = false;
-                erts_poll_control(
-                    sched_pollset(),
-                    fd,
-                    ErtsPollOp::Del,
-                    ERTS_POLL_EV_NONE,
-                    &mut wake_poller,
-                );
+                erts_poll_control(sched_pollset(), fd, ErtsPollOp::Del, 0, &mut wake_poller);
                 state.flags &= !(ERTS_EV_FLAG_IN_SCHEDULER | ERTS_EV_FLAG_SCHEDULER);
                 state.sel.clear_active_read();
                 state.count = 0;
@@ -893,10 +840,10 @@ fn check_event(states: &'static FdStateTable, fd: RawFd, event: ErtsPollEvent, f
     let mut callbacks = Vec::new();
     #[cfg(test)]
     if !state.watches.is_empty() {
-        let watch_readable = event.events & ERTS_POLL_EV_IN != 0
+        let watch_readable = revents_in & ERTS_POLL_EV_IN != 0
             && !(from == PollSetKind::Main && state.in_scheduler());
-        let watch_writable = event.events & ERTS_POLL_EV_OUT != 0;
-        let watch_error = event.events & (ERTS_POLL_EV_ERR | ERTS_POLL_EV_NVAL) != 0;
+        let watch_writable = revents_in & ERTS_POLL_EV_OUT != 0;
+        let watch_error = revents_in & (ERTS_POLL_EV_ERR | ERTS_POLL_EV_NVAL) != 0;
         state.watches.retain_mut(|watch| {
             let fired = watch_error
                 || (watch.interests.readable && watch_readable)
@@ -908,8 +855,7 @@ fn check_event(states: &'static FdStateTable, fd: RawFd, event: ErtsPollEvent, f
                         Ready {
                             readable: watch.interests.readable && (watch_readable || watch_error),
                             writable: watch.interests.writable && (watch_writable || watch_error),
-                            closed: event.closed,
-                            error: event.error || watch_error,
+                            error: watch_error,
                         },
                     ));
                 }
@@ -1089,6 +1035,7 @@ mod tests {
 
     #[test]
     fn erl_poll_control_reports_invalid_fds_as_nval() {
+        arinsal_alloc::typed::configure(1, 0);
         erts_init_check_io(&mut vec!["beam".into()]);
         let mut wake = true;
         assert_eq!(
@@ -1105,6 +1052,7 @@ mod tests {
 
     #[test]
     fn check_io_rejects_descriptors_outside_the_table_before_selection() {
+        arinsal_alloc::typed::configure(1, 0);
         erts_init_check_io(&mut vec!["beam".into()]);
         let fd = RawFd::try_from(erts_poll_max_fds()).unwrap();
         let result = lock_fd(fd);

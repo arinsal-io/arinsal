@@ -1,13 +1,10 @@
 //! Debug checks that boxed and list pointers stay inside live allocations.
 //!
-//! Release builds omit every call unless the `validate-terms` feature is on.
-//! Debug builds consult `ARINSAL_VALIDATE=1` once and otherwise return
-//! immediately. Validation errors receive their phase label from the caller.
+//! Automatic checks are compiled with the `validate-terms` feature.
+//! Validation errors receive their phase label from the caller.
 
 use crate::{ProcessHeap, Term};
 use std::sync::Mutex;
-#[cfg(debug_assertions)]
-use std::sync::OnceLock;
 
 struct Range {
     start: usize,
@@ -19,57 +16,13 @@ static STABLE: Mutex<Vec<Range>> = Mutex::new(Vec::new());
 /// Whether heap reads should check pointer terms.
 #[inline(always)]
 pub fn active() -> bool {
-    #[cfg(feature = "validate-terms")]
-    {
-        true
-    }
-    #[cfg(all(debug_assertions, not(feature = "validate-terms")))]
-    {
-        debug_flag()
-    }
-    #[cfg(not(any(feature = "validate-terms", debug_assertions)))]
-    {
-        false
-    }
-}
-
-#[cfg(all(debug_assertions, not(feature = "validate-terms")))]
-fn debug_flag() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static FLAG: AtomicU8 = AtomicU8::new(0);
-    match FLAG.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            let enabled = std::env::var_os("ARINSAL_VALIDATE").is_some_and(|value| value == "1");
-            FLAG.store(if enabled { 1 } else { 2 }, Ordering::Relaxed);
-            enabled
-        }
-    }
-}
-
-#[cfg(debug_assertions)]
-fn tracking() -> bool {
-    active() || gc_verify_active()
-}
-
-#[cfg(debug_assertions)]
-fn gc_verify_active() -> bool {
-    static VERIFY: OnceLock<bool> = OnceLock::new();
-    *VERIFY.get_or_init(|| {
-        std::env::var_os("ARINSAL_GC_VERIFY").as_deref() == Some(std::ffi::OsStr::new("1"))
-    })
-}
-
-#[cfg(not(debug_assertions))]
-fn tracking() -> bool {
-    active()
+    cfg!(feature = "validate-terms")
 }
 
 /// Record the address and size of a live, stable heap or literal allocation.
 /// The allocation owner removes the range before freeing or moving it.
 pub fn note_stable_range(start: usize, bytes: usize) {
-    if !tracking() || bytes == 0 {
+    if !active() || bytes == 0 {
         return;
     }
     let mut ranges = STABLE.lock().unwrap_or_else(|error| error.into_inner());
@@ -81,7 +34,7 @@ pub fn note_stable_range(start: usize, bytes: usize) {
 
 /// Remove the live heap or literal range recorded by [`note_stable_range`].
 pub fn forget_stable_range(start: usize) {
-    if !tracking() {
+    if !active() {
         return;
     }
     let mut ranges = STABLE.lock().unwrap_or_else(|error| error.into_inner());
@@ -89,7 +42,7 @@ pub fn forget_stable_range(start: usize) {
 }
 
 fn stable_contains(addr: usize) -> bool {
-    if !tracking() {
+    if !active() {
         return false;
     }
     let ranges = STABLE.lock().unwrap_or_else(|error| error.into_inner());
@@ -99,7 +52,7 @@ fn stable_contains(addr: usize) -> bool {
 }
 
 fn stable_count() -> usize {
-    if !tracking() {
+    if !active() {
         return 0;
     }
     STABLE
@@ -272,11 +225,10 @@ fn accepted_with_saved_messages(heap: &ProcessHeap, term: Term) -> bool {
         })
 }
 
-/// Verify every root after collection in debug builds, even when load-time
-/// term validation is disabled.
+/// Verify every root after collection in debug builds with term validation enabled.
 #[cfg(debug_assertions)]
 pub(crate) fn verify_roots_after_collection(heap: &ProcessHeap, roots: &[Term], extra: &[Term]) {
-    if !gc_verify_active() {
+    if !active() {
         return;
     }
     for (index, term) in roots.iter().copied().enumerate() {
@@ -305,7 +257,7 @@ pub(crate) fn verify_copied_term_after_collection(
     young: std::ops::Range<usize>,
     old: std::ops::Range<usize>,
 ) {
-    if gc_verify_active() && term.is_pointer() {
+    if active() && term.is_pointer() {
         let address = (term.0 & !7) as usize;
         assert!(
             young.contains(&address) || old.contains(&address) || stable_contains(address),

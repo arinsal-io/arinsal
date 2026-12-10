@@ -444,9 +444,9 @@ impl SysTaskQsRef {
     // active_sys_enqueue and save_gc_task allocating the queue set with the first task),
     // OTP-29.1.1.
     pub fn alloc(prio: usize, st: SysTask) -> Self {
-        let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
-        let pre = (scheduler && ix != 0)
-            .then(|| PROC_SYS_TASK_QUEUES_PRE.get().alloc(ix - 1))
+        let no = arinsal_erts_process::erts_get_scheduler_id();
+        let pre = (no != 0)
+            .then(|| PROC_SYS_TASK_QUEUES_PRE.get().alloc(no - 1))
             .flatten();
         let bytes = size_of::<ErtsProcSysTaskQs>();
         let block = pre
@@ -486,8 +486,7 @@ impl Drop for SysTaskQsRef {
         // SAFETY: the block is owned here and dropped once; its lists free any task left.
         unsafe { std::ptr::drop_in_place(self.0.as_ptr()) };
         let block = self.0.cast::<u8>();
-        let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
-        let cix = if scheduler { ix as isize - 1 } else { -1 };
+        let cix = arinsal_erts_process::erts_get_scheduler_id() as isize - 1;
         if !PROC_SYS_TASK_QUEUES_PRE.get().free(cix, block) {
             erts_free(ErtsAlcType::PROC_SYS_TSK_QS, block);
         }

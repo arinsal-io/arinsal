@@ -1283,6 +1283,7 @@ mod tests {
 
     #[test]
     fn global_logger_writes_asmjit_dump() {
+        crate::init_test_runtime();
         struct RestoreCurrentDir(std::path::PathBuf);
         impl Drop for RestoreCurrentDir {
             fn drop(&mut self) {

@@ -7,11 +7,10 @@
 //! ERTS_DSIG_PREP_*, ERTS_DSIG_SEND_*) and dist.c (erts_dsig_prepare, erts_dsig_send,
 //! erts_dsend_export_trap_context, erts_dsend_context_dtor), OTP-29.1.1.
 
-use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
 use arinsal_external::dist::{
-    DFLAG_DIST_HDR_ATOM_CACHE, DsigFin, ErtsAtomCacheMap, ErtsDistObufs, ErtsDistOutputBuf,
+    DFLAG_DIST_HDR_ATOM_CACHE, DsigFin, ErtsAtomCacheMap, ErtsDistObufs, ErtsDistOutputBufs,
     ErtsExtSzRes, TtbDistEncodeContext, TtbDistSizeContext, alloc_dist_obufs, erts_encode_dist_ext,
     erts_encode_dist_ext_size, erts_encode_ext_dist_header_setup, erts_encode_ext_dist_header_size,
 };
@@ -120,7 +119,7 @@ pub(crate) struct ErtsDSigSendContext {
     /// `ctx->obuf` from `ALLOC` to `FIN`: the signal's buffer, uniquely owned.
     obuf: Option<ErtsDistObufs>,
     /// `ctx->obuf[0..ctx->fragments]` from `FIN`: the output buffers still to be enqueued.
-    obufs: VecDeque<ErtsDistOutputBuf>,
+    obufs: ErtsDistOutputBufs,
     alloced_fragments: usize,
     fragments: usize,
     vlen: isize,
@@ -164,7 +163,7 @@ impl Default for ErtsDSigSendContext {
             acmp: false,
             acm: None,
             obuf: None,
-            obufs: VecDeque::new(),
+            obufs: ErtsDistOutputBufs::default(),
             alloced_fragments: 0,
             fragments: 0,
             vlen: 0,
@@ -538,13 +537,13 @@ fn dsig_send_encode(
                     unreachable!("the encode context is set up in ALLOC");
                 };
                 let fin = DsigFin {
-                    fragments: ctx.fragments,
+                    fragments: std::mem::take(&mut ctx.fragments),
                     alloced_fragments: ctx.alloced_fragments,
                     dhdrp: ctx.dhdrp,
                     dhdr_ext_size: ctx.dhdr_ext_size,
                     from: ctx.from,
                 };
-                ctx.obufs = obuf.fin(ec, fin, &mut ctx.extp).into();
+                ctx.obufs = obuf.fin(ec, fin, &mut ctx.extp);
                 ctx.phase = DsigSendPhase::Send;
                 if ctx.reds <= 0 && !ctx.no_trap {
                     return Some(DsigSendRes::Continue);
@@ -574,7 +573,7 @@ fn dsig_send_phase_send(
     {
         // Not the same connection as when we started; drop message.
         drop(entry);
-        ctx.obufs.clear();
+        drop(std::mem::take(&mut ctx.obufs));
         if let Some(p) = c_p {
             p.heap_mut().abi.flags &= !F_FRAGMENTED_SEND;
         }
@@ -583,19 +582,20 @@ fn dsig_send_phase_send(
     let limit = super::erts_dist_buf_busy_limit();
     let mut qsize = dep.qsize.load(Ordering::Relaxed);
     // How many fragments to send: depends on the space left in the queue and the reductions.
-    let mut fragments = 0;
     let mut obsz = 0i64;
-    while fragments < ctx.obufs.len()
-        && ((ctx.reds > 0 && (ctx.ignore_busy || qsize + obsz < limit))
+    let fragments = ctx.obufs.count_while(|obuf| {
+        if !((ctx.reds > 0 && (ctx.ignore_busy || qsize + obsz < limit))
             || ctx.no_trap
             || ctx.no_suspend)
-    {
+        {
+            return false;
+        }
         if !ctx.no_trap && !ctx.no_suspend {
             ctx.reds -= DSIG_FRAGMENT_REDS;
         }
-        obsz += ctx.obufs[fragments].size_obuf() as i64;
-        fragments += 1;
-    }
+        obsz += obuf.size_obuf() as i64;
+        true
+    });
     debug_assert!(fragments == ctx.obufs.len() || (!ctx.no_trap && !ctx.no_suspend));
     let cid = dep.cid();
     let mut notify_proc = None;
@@ -620,7 +620,7 @@ fn dsig_send_phase_send(
         // Previously empty queue and notification requested.
         notify_proc = Pid::from_term(cid);
     }
-    q.out_queue.extend(ctx.obufs.drain(..fragments));
+    ctx.obufs.enqueue(fragments, &mut q.out_queue);
     if qflgs & node_tables::ERTS_DE_QFLG_BUSY != 0 && !ctx.ignore_busy && !ctx.no_suspend {
         drop(q);
         let p = c_p
@@ -761,13 +761,15 @@ impl ErtsDSigSendContext {
         &mut self,
         dflags: u64,
         acmp: Option<&ErtsAtomCacheMap>,
-    ) -> VecDeque<ErtsDistOutputBuf> {
+    ) -> arinsal_external::dist::ErtsDistOutputQueue {
         self.dflags = dflags;
         self.no_trap = true;
         self.no_suspend = true;
         self.from = dsig_from(None);
         self.acmp = acmp.is_some();
         assert_eq!(dsig_send_encode(self, acmp), None);
-        std::mem::take(&mut self.obufs)
+        let mut queue = arinsal_external::dist::ErtsDistOutputQueue::default();
+        self.obufs.enqueue(self.obufs.len(), &mut queue);
+        queue
     }
 }

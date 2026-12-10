@@ -366,8 +366,8 @@ fn counters_add(p: &mut crate::CP<'_>, x: &[Term]) -> Term {
         let index = get_ref_cnt(array, index_term)?;
         let increment = get_incr(increment_term)?;
         // Port of erts/emulator/beam/erl_bif_counters.c (get_ref_my_cnt: `esdp->no`).
-        let slot =
-            crate::current_normal_scheduler().expect("counters:add runs on a normal scheduler") + 1;
+        let slot = crate::erts_get_scheduler_id();
+        debug_assert!(slot > 0 && slot < slots);
         let cell = counter_cell(cells, index, slot, slots);
         let value = cell.load(Ordering::Relaxed).wrapping_add(increment);
         cell.store(value, Ordering::Relaxed);

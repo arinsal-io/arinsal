@@ -142,19 +142,18 @@ pub(super) fn init_bif_timer_pre_alloc(schedulers: usize) {
 // Port of erts/emulator/beam/erl_alloc.h (ERTS_SCHED_PREF_PRE_ALLOC_IMPL: NAME##_alloc, NULL
 // off a normal scheduler), OTP-29.1.1.
 fn bif_timer_pre_alloc(bytes: usize) -> Option<NonNull<u8>> {
-    let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
+    let no = crate::erts_get_scheduler_id();
     let pool = BIF_TIMER_PRE.get();
-    if !(scheduler && ix != 0 && bytes <= pool.block_size()) {
+    if no == 0 || bytes > pool.block_size() {
         return None;
     }
-    pool.alloc(ix - 1)
+    pool.alloc(no - 1)
 }
 
 // Port of erts/emulator/beam/erl_alloc.h (ERTS_SCHED_PREF_PRE_ALLOC_IMPL: NAME##_free),
 // OTP-29.1.1.
 fn bif_timer_pre_free(block: NonNull<u8>) -> bool {
-    let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
-    let cix = if scheduler { ix as isize - 1 } else { -1 };
+    let cix = crate::erts_get_scheduler_id() as isize - 1;
     BIF_TIMER_PRE.get().free(cix, block)
 }
 
@@ -487,17 +486,21 @@ impl TimerPtr {
     // Port of erts/emulator/beam/erl_hl_timer.c (ERTS_SCHED_PREF_QUICK_ALLOC_IMPL(tw_timer)),
     // OTP-29.1.1.
     pub(super) fn tw_timer_alloc() -> Self {
-        let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
-        let pre = if scheduler {
-            TW_TIMER_PRE.get().alloc(ix - 1)
+        let no = crate::erts_get_scheduler_id();
+        let pre = if no != 0 {
+            TW_TIMER_PRE.get().alloc(no - 1)
         } else {
             None
         };
         let raw = match pre {
             Some(block) => block.as_ptr().cast::<TwTimer>(),
-            None => fix_alloc_payload_at(ix, ErtsAlcType::LL_PTIMER, size_of::<TwTimer>())
-                .expect("ERTS_ALC_T_LL_PTIMER allocation")
-                .cast::<TwTimer>(),
+            None => fix_alloc_payload_at(
+                arinsal_alloc::thread_alloc_ix(),
+                ErtsAlcType::LL_PTIMER,
+                size_of::<TwTimer>(),
+            )
+            .expect("ERTS_ALC_T_LL_PTIMER allocation")
+            .cast::<TwTimer>(),
         };
         // SAFETY: the block has the timer's size; it is initialized before its address is
         // published.
@@ -1220,8 +1223,7 @@ fn scheduled_timer_destroy(data: *mut ()) {
         if hlt {
             let _ = fix_free_payload_at(ErtsAlcType::HL_PTIMER, data.cast());
         } else {
-            let (ix, scheduler) = arinsal_alloc::instances::thread_alloc_ix_and_scheduler();
-            let cix = if scheduler { ix as isize - 1 } else { -1 };
+            let cix = crate::erts_get_scheduler_id() as isize - 1;
             let block = timer.0.cast();
             if !TW_TIMER_PRE.get().free(cix, block) {
                 let _ = fix_free_payload_at(ErtsAlcType::LL_PTIMER, data.cast());

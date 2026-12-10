@@ -3,7 +3,7 @@
 // This binary links without the VM.
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, configure, instance_count};
-use arinsal_alloc::{RegisterError, ThreadKind, register_thread};
+use arinsal_alloc::{ErtsThrAllocData, RegisterError, ThreadKind, erts_alloc_register_scheduler};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::thread;
@@ -24,7 +24,10 @@ fn instance_of_new_block() -> usize {
 
 fn on_thread(kind: Option<ThreadKind>) -> (Option<Result<usize, RegisterError>>, usize) {
     thread::spawn(move || {
-        let registered = kind.map(register_thread);
+        let registered = kind.map(|kind| {
+            let data = Box::leak(Box::new(ErtsThrAllocData::new()));
+            erts_alloc_register_scheduler(kind, data)
+        });
         (registered, instance_of_new_block())
     })
     .join()
