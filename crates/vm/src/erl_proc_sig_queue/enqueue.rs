@@ -1,12 +1,12 @@
 // Port of erts/emulator/beam/erl_proc_sig_queue.c, OTP-29.1.1.
 
-use crate::erl_process::{
-    PendingSlot, erl_trace, in_dirty_state_word, need_dirty_sig_handling, raw, sched_data_key,
-};
+use super::handle::raw;
+use crate::erl_process::{erl_trace, in_dirty_state_word, need_dirty_sig_handling, sched_data_key};
 use crate::*;
 use arinsal_term::PsFlg;
 use arinsal_term::erl_proc_sig_queue::ErtsSignalRun;
 use arinsal_term::message::sigtag;
+use std::cell::Cell;
 
 /// Run `f` on the pending signal slot of the normal scheduler running the caller.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:1081-1082 (proc_queue_signal), OTP-29.1.1.
@@ -518,6 +518,157 @@ impl Process {
                     priority,
                 });
             });
+        }
+    }
+}
+
+/// `esdp->pending_signal`: the held process monitor signal (`ErtsSignal *`) and its target's
+/// tagged id word (`Eterm`). `to` is [`Self::NO_TARGET`] exactly while `sig` is empty, so the
+/// check every send makes is one load.
+// Port of erts/emulator/beam/erl_process.h:729-735 (ErtsSchedulerData_.pending_signal: `sig`,
+// `to`), OTP-29.1.1.
+pub(crate) struct PendingSlot {
+    pub(crate) sig: arinsal_term::message::PendingSignal<Event>,
+    /// `Eterm to`.
+    pub(crate) to: Cell<u64>,
+}
+
+const _: () = assert!(std::mem::size_of::<PendingSlot>() == 16);
+
+impl Default for PendingSlot {
+    fn default() -> Self {
+        Self {
+            sig: arinsal_term::message::PendingSignal::default(),
+            to: Cell::new(Self::NO_TARGET),
+        }
+    }
+}
+
+impl PendingSlot {
+    /// `THE_NON_VALUE`: no pid word is zero.
+    pub(crate) const NO_TARGET: u64 = 0;
+
+    /// Take the held signal and its target (`sig = NULL; to = THE_NON_VALUE`).
+    #[inline(always)]
+    pub(crate) fn take(&self) -> Option<(Pid, OwnedSignal<Event>)> {
+        let to = self.to.replace(Self::NO_TARGET);
+        if to == Self::NO_TARGET {
+            return None;
+        }
+        self.sig.take().map(|sig| (Pid::from_pixdata(to >> 4), sig))
+    }
+
+    /// Hold `sig` for `to`, returning the signal it replaces with its target.
+    #[inline(always)]
+    pub(crate) fn replace(
+        &self,
+        to: Pid,
+        sig: OwnedSignal<Event>,
+    ) -> Option<(Pid, OwnedSignal<Event>)> {
+        let previous = self.to.replace(to.word());
+        let sig = self.sig.replace(sig)?;
+        Some((Pid::from_pixdata(previous >> 4), sig))
+    }
+}
+
+/// Normal, high and max priority dirty signal handler processes.
+///
+/// Port of erts/emulator/beam/erl_proc_sig_queue.c:84-86
+/// (`erts_dirty_process_signal_handler`, `_high`, `_max`), OTP-29.1.1.
+pub(crate) struct DirtySignalHandlers {
+    normal: ProcRef,
+    high: ProcRef,
+    max: ProcRef,
+}
+
+impl DirtySignalHandlers {
+    pub(crate) fn for_priority(&self, priority: Priority) -> &ProcRef {
+        match priority {
+            Priority::Max => &self.max,
+            Priority::High => &self.high,
+            Priority::Normal | Priority::Low => &self.normal,
+        }
+    }
+}
+
+// Port of erts/emulator/beam/erl_init.c:2570-2597 (erl_start), OTP-29.1.1.
+pub(crate) fn init_dirty_signal_handlers(normal: ProcRef, high: ProcRef, max: ProcRef) {
+    raw::init_dirty_signal_handlers(DirtySignalHandlers { normal, high, max });
+}
+
+impl Process {
+    /// `ERTS_PXSFLG_MAYBE_SELF_SIGS`: this process may have signals outstanding to itself.
+    // Port of erts/emulator/beam/erl_process.h:1404-1406, OTP-29.1.1.
+    pub(crate) fn set_maybe_self_sigs(&self) {
+        self.proc_xstate().read_bor_nob(pxsflg::MAYBE_SELF_SIGS);
+    }
+}
+
+impl Process {
+    /// Force installation of parallel sender buffers for runtime regression tests.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10700-10718, OTP-29.1.1.
+    pub fn force_parallel_signal_buffers(&self) -> bool {
+        self.force_buffers_enabled(self.proc_state())
+    }
+}
+
+impl Process {
+    /// Whether `ERTS_PXSFLG_MAYBE_SELF_SIGS` is set.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_queue_signal), OTP-29.1.1.
+    pub fn maybe_self_sigs(&self) -> bool {
+        self.proc_xstate()
+            .read_nob()
+            .intersects(pxsflg::MAYBE_SELF_SIGS)
+    }
+
+    /// Clear `ERTS_PXSFLG_MAYBE_SELF_SIGS`.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:7114-7122, OTP-29.1.1.
+    pub fn clear_maybe_self_sigs(&self) {
+        self.proc_xstate().read_band_nob(!pxsflg::MAYBE_SELF_SIGS);
+    }
+
+    /// Whether `ERTS_PROC_HAS_INCOMING_SIGNALS` sees signals in either queue.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.h:396-400, OTP-29.1.1.
+    pub fn has_incoming_signals(&self) -> bool {
+        self.proc_state()
+            .read_acqb()
+            .intersects(psflg::SIG_Q | psflg::SIG_IN_Q)
+    }
+}
+
+impl ErtsSchedulerData {
+    /// Whether the current process is one of the retained dirty signal handlers.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_internal_dirty_process_handle_signals_1),
+    // OTP-29.1.1.
+    pub fn is_dirty_signal_handler(&self) -> bool {
+        let Some(current) = self.current_process() else {
+            return false;
+        };
+        let Some(handlers) = raw::dirty_signal_handlers() else {
+            return false;
+        };
+        [&handlers.normal, &handlers.high, &handlers.max]
+            .into_iter()
+            .any(|handler| std::ptr::eq(&**handler, &**current))
+    }
+}
+
+impl ErtsSchedulerData {
+    /// The dirty process signal handler of the requested priority.
+    // Port of erts/emulator/beam/erl_process.c (dispatch_system_task), OTP-29.1.1.
+    pub fn dirty_signal_handler(&self, prio: Priority) -> Option<&ProcRef> {
+        let handlers = raw::dirty_signal_handlers()?;
+        Some(handlers.for_priority(prio))
+    }
+
+    /// Ensure incoming signals of a dirty process are handled at the raised priority.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (maybe_elevate_sig_handling_prio),
+    // OTP-29.1.1.
+    pub fn erts_ensure_dirty_proc_signals_handled(&self, rp: &RawProc<'_>, prio: Priority) {
+        let state = rp.state();
+        if need_dirty_sig_handling(state) {
+            rp.process
+                .erts_ensure_dirty_proc_signals_handled(state, Some(prio), 0);
         }
     }
 }

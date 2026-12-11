@@ -1,3 +1,5 @@
+// Port of erts/emulator/beam/erl_process.c, OTP-29.1.1.
+
 pub use crate::proc_ref::raw::with_task_main_lock;
 mod emulator;
 mod ets;
@@ -7,9 +9,8 @@ pub(crate) use ptab_list::{
     PtabBifInvocation, PtabListArray, PtabListData, PtabListDeleted, PtabListWrite,
 };
 
-use super::{DirtySignalHandlers, ErtsGcInfo, ErtsSchedSuspend, SchedulerSuspend};
+use super::{ErtsGcInfo, ErtsSchedSuspend, SchedulerSuspend};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
-use arinsal_thr_progress::InitOnceStatic;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
@@ -97,19 +98,6 @@ static SCHDLR_SSPND: ErtsSchedSuspend = ErtsSchedSuspend::new();
 
 pub(super) fn schdlr_sspnd() -> &'static ErtsSchedSuspend {
     &SCHDLR_SSPND
-}
-
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:84-86 (dirty signal handlers), OTP-29.1.1.
-// `None` is the NULL of `erts_dirty_process_signal_handler*` until the handlers are spawned.
-static ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS: InitOnceStatic<Option<DirtySignalHandlers>> =
-    InitOnceStatic::with_value(None);
-
-pub(super) fn init_dirty_signal_handlers(handlers: DirtySignalHandlers) {
-    ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS.init(Some(handlers));
-}
-
-pub(crate) fn dirty_signal_handlers() -> Option<&'static DirtySignalHandlers> {
-    ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS.get().as_ref()
 }
 
 // Port of erts/emulator/beam/erl_threads.h (erts_rwmtx_set_reader_group), OTP-29.1.1.

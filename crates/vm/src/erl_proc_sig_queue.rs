@@ -14,6 +14,7 @@ mod requests;
 pub(crate) use requests::{erts_proc_sig_check_wait_dirty_handle_signals, wake_handle_signals};
 mod types;
 
+pub(crate) use enqueue::{PendingSlot, init_dirty_signal_handlers};
 pub use enqueue::{
     erts_internal_dirty_process_handle_signals_1, erts_proc_notify_new_message,
     erts_proc_sig_send_link, erts_proc_sig_send_monitor, erts_proc_sig_send_nif_select,

@@ -1,11 +1,27 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c, OTP-29.1.1.
 
 use super::*;
+use crate::erl_proc_sig_queue::enqueue::DirtySignalHandlers;
 use crate::{SigCont, SigContRef, psflg};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_term::message::NODE_HEADER_BYTES;
+use arinsal_thr_progress::InitOnceStatic;
 use std::mem::{MaybeUninit, size_of};
 use std::ptr::NonNull;
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:84-86 (dirty signal handlers), OTP-29.1.1.
+// `None` is the NULL of `erts_dirty_process_signal_handler*` until the handlers are spawned.
+static ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS: InitOnceStatic<Option<DirtySignalHandlers>> =
+    InitOnceStatic::with_value(None);
+
+pub(in crate::erl_proc_sig_queue) fn init_dirty_signal_handlers(handlers: DirtySignalHandlers) {
+    ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS.init(Some(handlers));
+}
+
+pub(in crate::erl_proc_sig_queue) fn dirty_signal_handlers() -> Option<&'static DirtySignalHandlers>
+{
+    ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS.get().as_ref()
+}
 
 pub(super) const OREF_WORDS: usize = 3;
 

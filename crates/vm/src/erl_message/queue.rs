@@ -1,6 +1,6 @@
 // Port of erts/emulator/beam/erl_message.c, OTP-29.1.1.
 
-use crate::erl_proc_sig_queue::with_pending_slot;
+use crate::erl_proc_sig_queue::{PendingSlot, with_pending_slot};
 use crate::*;
 use arinsal_term::{ErtsSignalPrivQueues as SigQs, Term, erl_proc_sig_queue::ErtsSignalRun};
 
@@ -271,5 +271,18 @@ impl Scheduler {
         process.link_message(process.sig_inq(&mut msgq), &mut messages, state);
         drop(msgq);
         process.erts_proc_notify_new_message(0);
+    }
+}
+
+impl PendingSlot {
+    /// Take the held signal when it is for `to` (`esdp->pending_signal.to != receiver->common.id`).
+    // Port of erts/emulator/beam/erl_message.c:469-476 (prepend_pending_sig_maybe), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn take_for(&self, to: u64) -> Option<OwnedSignal<Event>> {
+        if self.to.get() != to {
+            return None;
+        }
+        self.to.set(Self::NO_TARGET);
+        self.sig.take()
     }
 }

@@ -5,10 +5,11 @@
 //! system messages (`system_monitor`, `system_profile` and logger events); one dispatcher
 //! thread delivers them in order. `SYS_MSG_TYPE_PROC_MSG` is sent by `erts_send_sys_msg_proc`.
 
-use crate::Pid;
 use crate::erl_printf::{printf_t, write_f_add_cr};
+use crate::erl_process::proc_ref;
 use crate::process::Message;
 use crate::trace::ErtsTracer;
+use crate::{MessageNode, Pid, ProcRef, Process, erts_thr_progress_unmanaged_delay, psflg};
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Term, atoms};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -492,5 +493,42 @@ fn disp_failure(smqp: &SysMsgQ, receiver: Term) {
                 }
             }
         }
+    }
+}
+
+impl ProcRef {
+    /// Queue the dispatcher's `am_system` message while holding the receiver's MSGQ lock.
+    // Port of erts/emulator/beam/erl_trace.c (sys_msg_dispatcher_func, queue_proc_msg) and
+    // erl_message.c (erts_queue_message), OTP-29.1.1.
+    pub(crate) fn queue_dispatched_system_message(
+        &self,
+        new_message: impl FnOnce() -> (MessageNode, Term),
+    ) -> bool {
+        // `erts_pid2proc(NULL, 0, receiver, ERTS_PROC_LOCKS_MSG_SEND)`.
+        let mut msgq = self.lock_msgq();
+        if self
+            .proc_state()
+            .read_nob()
+            .intersects(psflg::FREE | psflg::EXITING)
+        {
+            return false;
+        }
+        let (mp, msg) = new_message();
+        let from = Term::atom(atoms::SYSTEM);
+        crate::erts_queue_message(self, 0, mp, msg, from, Some(&mut msgq));
+        drop(msgq);
+        true
+    }
+}
+
+impl Process {
+    /// `profile_runnable_proc(p, status)` of `process`: reads `p->current` and `p->i` without
+    /// the main lock, as the callers hold at most `ERTS_PROC_LOCK_STATUS`.
+    // Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc), OTP-29.1.1.
+    pub(crate) fn profile_runnable_proc(&self, active: bool) {
+        let delay = erts_thr_progress_unmanaged_delay();
+        let exiting = self.proc_state().read_nob().intersects(psflg::EXITING);
+        let (current, i) = proc_ref::raw::code_location(self);
+        crate::natives::misc::profile_runnable_proc(self.pid(), exiting, current, i, active, delay);
     }
 }
