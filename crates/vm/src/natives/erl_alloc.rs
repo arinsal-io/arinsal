@@ -4,7 +4,6 @@
 //! erts_allocated_areas, erts_memory, erts_alloc_set_dyn_param), OTP-29.1.1. The `erlang:alloc_info/1` reply protocol
 //! (`erts_request_alloc_info`, `reply_alloc_info`) is the `alloc_info` child module.
 
-use crate::process::Message;
 use crate::utils::{
     bld_char_list, bld_kv_cons, bld_tuple, cons_list, non_neg, sint_words, tuple, uint_words,
 };

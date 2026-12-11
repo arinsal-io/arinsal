@@ -148,9 +148,12 @@ pub(super) fn restore_rpc_save(c_p: *mut Process) {
 /// Handle incoming signals for a dirty process with the signal handler's reductions.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8947-8953
 // (erts_internal_dirty_process_handle_signals_1), OTP-29.1.1.
-pub(crate) fn handle_dirty_signals(target: &mut CP<'_>, mut state: u32, reds: &mut i32) -> bool {
+pub(crate) fn handle_dirty_signals(
+    target: &mut CP<'_>,
+    mut state: arinsal_term::PsFlg,
+    reds: &mut i32,
+) -> bool {
     let max_reds = *reds;
-    let gc = target.set_gc_enabled(false);
     let done = crate::proc_create::raw::handle_incoming(
         target.as_ptr(),
         &mut state,
@@ -158,8 +161,7 @@ pub(crate) fn handle_dirty_signals(target: &mut CP<'_>, mut state: u32, reds: &m
         max_reds,
         false,
     );
-    target.set_gc_enabled(gc);
-    done || state & psflg::EXITING != 0
+    done || state.intersects(psflg::EXITING)
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (accesses to p->sig_qs.cont), OTP-29.1.1.
@@ -255,7 +257,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     continue;
                 }
                 sigtag::OP_SYNC_SUSPEND if matches!(signal.payload, Signal::SyncSuspend) => {
-                    sync_suspend_reply(c_p, signal, (*c_p).heap.abi.state.load(Ordering::Relaxed));
+                    sync_suspend_reply(c_p, signal, (*c_p).heap.abi.state.read_nob());
                     continue;
                 }
                 sigtag::OP_LINK if sigtag::is_host(tag) => {
@@ -361,14 +363,15 @@ unsafe fn erts_proc_sig_fetch__(
     // SAFETY: the caller holds both MAIN and MSGQ for this process. The monitor sees the
     // new private length before the in-queue state bits are published.
     unsafe {
+        let state = &(*c_p).heap.abi.state;
         if buffers {
             input.flush_buffers_locked(queue);
         }
         let (spliced, set) = if queue.is_empty() {
-            if (*c_p).heap.abi.state.load(Ordering::Relaxed) & psflg::SIG_IN_Q == 0 {
+            if !state.read_nob().intersects(psflg::SIG_IN_Q) {
                 return;
             }
-            (false, 0)
+            (false, arinsal_term::PsFlg::EMPTY)
         } else {
             MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).splice_fetched(queue, trace_flags)
         };
@@ -377,7 +380,7 @@ unsafe fn erts_proc_sig_fetch__(
                 c_p.cast(),
             ));
         }
-        let notify = input.publish_fetch(&(*c_p).heap.abi.state, queue, buffers, set);
+        let notify = input.publish_fetch(state, queue, buffers, set);
         crate::erts_schedule_sched_sig_notify(|| (*c_p).pid(), notify);
     }
 }
@@ -398,16 +401,16 @@ pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
         else {
             return;
         };
-        let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
+        let state = (*c_p).heap.abi.state.read_nob();
         while let Some(monitor) = pop_pending_suspend(&mut (*pending).mon) {
-            if state & psflg::EXITING == 0 && monitor.in_table() {
+            if !state.intersects(psflg::EXITING) && monitor.in_table() {
                 crate::suspend::activate(
                     &mut crate::CP::bif_p(c_p.cast()),
                     monitor.view().suspend_state(),
                 );
             }
         }
-        let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
+        let state = (*c_p).heap.abi.state.read_nob();
         while let Some(node) = crate::OwnedSignal::pop_pending(&mut (*pending).sync) {
             sync_suspend_reply(c_p, node, state);
         }
@@ -416,13 +419,13 @@ pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
 }
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5480 (sync_suspend_reply), OTP-29.1.1.
-fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
+fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: arinsal_term::PsFlg) {
     let c_p = crate::CP::bif_p(c_p.cast()).proc_ptr();
     let (mut reply, requester, asynchronous) = Message::prepare_sync_suspend_reply(node);
     crate::erts_get_scheduler_data(|esdp| {
         let queue = |rp: &crate::ProcRef| {
             if state & (psflg::EXITING | psflg::SUSPENDED) != psflg::SUSPENDED {
-                let result = if state & psflg::EXITING != 0 {
+                let result = if state.intersects(psflg::EXITING) {
                     if asynchronous { "exited" } else { "badarg" }
                 } else if asynchronous {
                     "not_suspended"
@@ -431,7 +434,8 @@ fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
                 };
                 Message::patch_sync_suspend_reply(&mut reply, crate::atom_cache::put(result));
             }
-            crate::erts_queue_proc_message(esdp, c_p.process(), rp, 0, reply, None);
+            let msg = reply.message_words().term;
+            crate::erts_queue_proc_message(c_p.process(), rp, 0, reply, msg, None);
         };
         if arinsal_thr_progress::is_managed_thread() {
             crate::erts_proc_lookup(esdp, requester, |rp| queue(rp.proc_ref()));
@@ -452,7 +456,7 @@ fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
 #[inline(always)]
 pub(crate) unsafe fn handle_cont_signals(
     c_p: *mut Process,
-    statep: &mut u32,
+    statep: &mut arinsal_term::PsFlg,
     reds: &mut i32,
     limit_in: i32,
     max_reds: i32,
@@ -697,11 +701,7 @@ pub(crate) unsafe fn handle_cont_signals(
                     {
                         node.push_pending(&mut pending.sync);
                     } else {
-                        sync_suspend_reply(
-                            c_p,
-                            node,
-                            (*c_p).heap.abi.state.load(Ordering::Relaxed),
-                        );
+                        sync_suspend_reply(c_p, node, (*c_p).heap.abi.state.read_nob());
                     }
                     2
                 }
@@ -793,29 +793,19 @@ pub(crate) unsafe fn handle_cont_signals(
                                 .next_of(next)
                                 .expect("converted message");
                             let words = arinsal_term::size_object(term);
-                            let state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
                             let from = Term::atom(arinsal_term::atoms::SYSTEM);
+                            let pp = crate::CP::bif_p(c_p.cast()).proc_ptr();
                             for _ in 1..count {
-                                let copy = |heap: &mut arinsal_term::message::FragmentMut<'_>| {
+                                // `erts_alloc_message_heap(c_p, &locks, hsz, ..)`, MAIN held.
+                                let mut locks = crate::process_lock::ERTS_PROC_LOCK_MAIN;
+                                let (mut node, mut hp) =
+                                    crate::erts_alloc_message_heap(&pp, &mut locks, words);
+                                let msg = hp.build(&mut node, words, |heap| {
                                     arinsal_term::copy_struct(term, heap, words)
-                                };
-                                let node = if crate::erl_message::erts_try_alloc_message_on_heap(
-                                    &*c_p, state, words,
-                                ) {
-                                    let mut heap =
-                                        arinsal_term::ProcessHeapHandle(&mut (*c_p).heap);
-                                    let message = arinsal_term::copy_struct(term, &mut heap, words);
-                                    let mut mp = crate::erts_alloc_message_term(message);
-                                    mp.set_from(from);
-                                    mp
-                                } else {
-                                    Message::alloc_message_fragment(
-                                        from,
-                                        words,
-                                        state & psflg::OFF_HEAP_MSGQ != 0,
-                                        copy,
-                                    )
-                                };
+                                });
+                                drop(hp);
+                                node.message_words_mut().term = msg;
+                                node.set_from(from);
                                 sig_cont(c_p).insert_converted_message(field, node, traced);
                             }
                             if !traced {
@@ -915,26 +905,16 @@ pub(crate) unsafe fn handle_cont_signals(
         let done = SigContRef::<Event>::new(&(*c_p).heap.abi.sig_qs).is_empty();
         // Port of erl_proc_sig_queue.c:7013-7112: only clear SIG_Q at the end of the chain.
         let mut state = if !no_non_messages {
-            (*c_p).heap.abi.state.load(Ordering::Relaxed)
+            (*c_p).heap.abi.state.read_nob()
         } else {
-            (*c_p)
-                .heap
-                .abi
-                .state
-                .fetch_and(!psflg::SIG_Q, Ordering::Relaxed)
-                & !psflg::SIG_Q
+            (*c_p).heap.abi.state.read_band_nob(!psflg::SIG_Q) & !psflg::SIG_Q
         };
         // Port of erl_proc_sig_queue.c:7114-7122: no outstanding signals from ourselves.
-        if state & (psflg::SIG_Q | psflg::SIG_IN_Q) == 0 {
+        if !state.intersects(psflg::SIG_Q | psflg::SIG_IN_Q) {
             probe.clear_maybe_self_sigs();
         }
         if sig_cont(c_p).restore_delayed_nm_signals(&mut delayed) {
-            state = (*c_p)
-                .heap
-                .abi
-                .state
-                .fetch_or(psflg::SIG_Q, Ordering::Relaxed)
-                | psflg::SIG_Q;
+            state = (*c_p).heap.abi.state.read_bor_nob(psflg::SIG_Q) | psflg::SIG_Q;
         }
         *statep = state;
         // Port of erl_proc_sig_queue.c:7146-7150: the save pointer does not stay at a marker.
@@ -942,7 +922,11 @@ pub(crate) unsafe fn handle_cont_signals(
             .pass_markers_at_save(&mut *crate::Process::psd_at(c_p));
         // Port of erl_proc_sig_queue.c:7151-7153: a hibernated process with messages is made active.
         if !MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).is_empty()
-            && (*c_p).heap.abi.flags & arinsal_term::pflags::F_HIBERNATED != 0
+            && (*c_p)
+                .heap
+                .abi
+                .flags
+                .intersects(arinsal_term::pflags::F_HIBERNATED)
         {
             probe.erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
         }

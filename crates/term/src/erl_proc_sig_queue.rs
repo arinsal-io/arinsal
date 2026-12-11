@@ -290,7 +290,7 @@ impl ErtsSignalInQueue {
     /// Append a prepared sender run and return its in-queue state flags.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:826-975 (enqueue_signals), OTP-29.1.1.
     #[inline]
-    pub fn enqueue_signals<T: SignalHost>(&mut self, run: &mut ErtsSignalRun<T>) -> u32 {
+    pub fn enqueue_signals<T: SignalHost>(&mut self, run: &mut ErtsSignalRun<T>) -> crate::PsFlg {
         use crate::psflg;
 
         let nmsig = run.has_non_messages();
@@ -302,7 +302,7 @@ impl ErtsSignalInQueue {
         let mut set = if run.num_msgs != 0 {
             psflg::MSG_SIG_IN_Q
         } else {
-            0
+            crate::PsFlg::EMPTY
         };
         if nmsig {
             if !self.nmsigs_next.is_null() {
@@ -622,7 +622,7 @@ type Marker = RecvMarker;
 /// `ErtsRecvMarkerBlock`: the receive markers of a process, allocated when the first is.
 // Port of erts/emulator/beam/erl_message.h:324-332 (ErtsRecvMarkerBlock), OTP-29.1.1.
 #[repr(C)]
-pub struct ReceiveMarkers {
+pub struct ErtsRecvMarkerBlock {
     /// `ref`: the reference of each marker, GC roots (erl_gc.c setup_rootset).
     pub refs: [Term; MARKER_SLOTS],
     /// `marker`.
@@ -640,9 +640,9 @@ pub struct ReceiveMarkers {
 }
 
 // erl_alloc.c erts_alloc_init: fix_type_sizes[RECV_MARK_BLK] = sizeof(ErtsRecvMarkerBlock).
-const _: () = assert!(size_of::<ReceiveMarkers>() == arinsal_alloc::typed::RECV_MARK_BLK_SIZE);
+const _: () = assert!(size_of::<ErtsRecvMarkerBlock>() == arinsal_alloc::typed::RECV_MARK_BLK_SIZE);
 
-impl ReceiveMarkers {
+impl ErtsRecvMarkerBlock {
     /// A block with marker 0 available and the rest on the free list.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4102 (recv_marker_alloc_block),
     // OTP-29.1.1.

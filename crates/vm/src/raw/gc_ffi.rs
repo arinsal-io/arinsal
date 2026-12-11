@@ -33,7 +33,7 @@ pub(crate) fn gc_after_bif_desired(p: *const ProcessHeader) -> bool {
 #[inline(always)]
 pub(crate) fn is_gc_desired_at(p: *const ProcessHeader, htop: *const u64, e: *const u64) -> bool {
     // SAFETY: the receive helper holds MAIN and supplies both live cursor values.
-    unsafe { arinsal_term::raw::is_gc_desired_internal(p, htop, e, 0) }
+    unsafe { arinsal_term::raw::is_gc_desired_internal(p, htop, e, arinsal_term::PFlags::EMPTY) }
 }
 
 /// `Eterm erts_gc_after_bif_call_lhf(Process *p, ErlHeapFragment *live_hf_end, Eterm result,

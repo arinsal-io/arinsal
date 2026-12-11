@@ -332,13 +332,12 @@ mod tests {
         let combined_node = combined.raw_header();
         process.c_p().erts_save_message_in_proc(combined);
         assert_eq!(process.heap.abi.msg_frag, Some(combined_node));
-        let separate = Message::node_heap_frag(
-            Pid::from_data(0).into(),
-            combined_term,
-            arinsal_term::size_object(combined_term),
-            &arinsal_term::copy_literal_areas(),
-        );
-        let separate_term = separate.message_words().term;
+        let words = arinsal_term::size_object(combined_term);
+        let (mut separate, separate_term) = Message::alloc_message_fragment(words, false, |hp| {
+            arinsal_term::copy_struct(combined_term, hp, words)
+        });
+        separate.set_from(Pid::from_data(0).into());
+        separate.message_words_mut().term = separate_term;
         let separate_node = separate.raw_header();
         process.c_p().erts_save_message_in_proc(separate);
         assert_eq!(process.heap.abi.msg_frag, Some(separate_node));

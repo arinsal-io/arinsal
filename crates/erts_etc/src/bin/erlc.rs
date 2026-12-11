@@ -1,5 +1,7 @@
 // Port of erts/etc/common/erlc.c, OTP-29.1.1.
 
+#![allow(clippy::let_underscore_must_use)]
+
 use arinsal_erts_etc::raw;
 use std::ffi::{OsStr, OsString};
 use std::fs;

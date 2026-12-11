@@ -6,10 +6,8 @@ mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
 use super::{
-    ErtsSchedulerData, Pid, ProcRef, Process, Scheduler, erts_proc, mailbox::psflg,
-    schedule_generic_sys_task_inner,
+    Pid, ProcRef, Process, Scheduler, erts_proc, mailbox::psflg, schedule_generic_sys_task_inner,
 };
-use crate::sig_queue::ErtsSignalInQueue;
 use arinsal_term::{Term, erl_proc_sig_queue::ErtsSignalRun};
 
 /// `F_SENSITIVE` in the all-trace-flags word.
@@ -130,21 +128,21 @@ impl Scheduler {
         self.with_proc_lookup_raw(pid, |proc| f(proc))
     }
 
-    /// Queue one trace NIF message on the receiver `enif_send` looked up. A failed MSGQ
-    /// trylock or an existing queue for the receiver appends the message to the tracee's
-    /// FIFO for that receiver.
-    // Port of erts/emulator/beam/erl_nif.c:998-1083 (enif_send, the `env->tracee` branch),
+    /// The `env->tracee` branch of `enif_send`: a message that cannot take the receiver's
+    /// MSGQ lock now (a FIFO for the receiver exists, or the trylock fails) goes to the
+    /// tracee's FIFO for that receiver; otherwise the message comes back with the MSGQ lock
+    /// for `enif_send` to queue it.
+    // Port of erts/emulator/beam/erl_nif.c:1016-1074 (enif_send, the `env->tracee` branch),
     // OTP-29.1.1.
-    pub fn enif_send_trace(
+    pub(crate) fn enif_send_trace<'p>(
         &self,
         tracee: &Process,
         sender: Option<Pid>,
-        target: &ProcRef,
+        target: &'p ProcRef,
         mut message: crate::MessageNode,
-    ) {
+        msg: Term,
+    ) -> Option<(crate::MessageNode, crate::MsgqLock<'p>)> {
         let receiver = target.pid();
-        let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
-        message.set_from(from);
         let mut queue = tracee.lock_trace();
         let pending = tracee
             .trace_msg_q(&mut queue)
@@ -153,15 +151,15 @@ impl Scheduler {
             && let Some(msgq) = target.try_lock_msgq()
         {
             drop(queue);
-            let mut messages = ErtsSignalInQueue::new_unbound();
-            messages.init();
-            messages.push_back_node(message);
-            erts_queue_proc_messages(sender, target, &mut messages, 1, Some(msgq), None);
-            return;
+            return Some((message, msgq));
         }
-        // erl_nif.c (enif_send): `ERL_MESSAGE_TOKEN(mp) = am_undefined`.
-        message.message_words_mut().token =
-            arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED);
+        // `ERL_MESSAGE_TERM(mp) = msg; ERL_MESSAGE_FROM(mp) = from;
+        // ERL_MESSAGE_TOKEN(mp) = am_undefined`.
+        let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
+        let words = message.message_words_mut();
+        words.term = msg;
+        words.token = Term::atom(arinsal_term::atoms::UNDEFINED);
+        message.set_from(from);
         if let Some(messages) = pending {
             messages.push_back_node(message);
         } else {
@@ -171,6 +169,7 @@ impl Scheduler {
             drop(queue);
             schedule_flush_trace_messages(tracee, false);
         }
+        None
     }
 }
 
@@ -179,63 +178,18 @@ impl Scheduler {
 pub(crate) fn schedule_flush_trace_messages(tracee: &Process, force_on_proc: bool) {
     let pid = tracee.pid();
     let state = tracee.proc_state();
-    const DIRTY_RUNNING: u32 = psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS;
-    if force_on_proc || state.load(Ordering::Relaxed) & DIRTY_RUNNING == 0 {
+    const DIRTY_RUNNING: arinsal_term::PsFlg = psflg::DIRTY_RUNNING.union(psflg::DIRTY_RUNNING_SYS);
+    if force_on_proc || !state.read_nob().intersects(DIRTY_RUNNING) {
         // A dirty scheduler traces processes too: the lookup runs under
         // `dhndl = erts_thr_progress_unmanaged_delay()` (erl_process.c:11720-11724).
         let dhndl = crate::thr_progress::erts_thr_progress_unmanaged_delay();
         schedule_generic_sys_task_inner(pid, None, crate::signals::flush_trace_messages_task);
         dhndl.continue_();
-        if force_on_proc || state.load(Ordering::SeqCst) & DIRTY_RUNNING == 0 {
+        if force_on_proc || !state.read_mb().intersects(DIRTY_RUNNING) {
             return;
         }
     }
     raw::schedule_flush_dirty_trace_messages(pid);
-}
-
-// Port of erts/emulator/beam/erl_message.c:528-560 (erts_queue_proc_message[s]), OTP-29.1.1.
-fn erts_queue_proc_messages<'a>(
-    sender: Option<Pid>,
-    target: &'a crate::ProcRef,
-    messages: &mut ErtsSignalInQueue,
-    num_msgs: usize,
-    mut msgq: Option<crate::MsgqLock<'a>>,
-    esdp: Option<&ErtsSchedulerData>,
-) {
-    if sender == Some(target.pid()) {
-        target.set_maybe_self_sigs();
-    }
-    let pending = if msgq.is_some() && sender.is_some() {
-        crate::erl_proc_sig_queue::with_pending_slot(esdp, |slot| slot.take_for(target.id().word()))
-            .flatten()
-    } else {
-        esdp.and_then(|esdp| esdp.pending_signal.take_for(target.id().word()))
-    };
-    let mut messages = messages.take_run(num_msgs);
-    if let Some(pending) = pending {
-        messages.prepend_non_message(pending);
-    }
-    let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
-    // enif_send releases its MSGQ lock after queue_messages has notified the receiver.
-    target.queue_messages(from, messages, msgq.as_mut(), 0, esdp);
-    drop(msgq);
-}
-
-pub(crate) fn flush_trace_messages(tracee: &Process, esdp: Option<&ErtsSchedulerData>) -> i32 {
-    raw::flush(tracee, |receiver, messages, num_msgs| {
-        let queue = |target: &crate::ProcRef| {
-            if target.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
-                return false;
-            }
-            erts_queue_proc_messages(Some(tracee.pid()), target, messages, num_msgs, None, esdp);
-            true
-        };
-        // erl_nif.c:776 (`rp = erts_proc_lookup(msgq->receiver)`): the flushing thread is a
-        // normal scheduler or the misc aux work of flush_dirty_trace_messages, both managed.
-        erts_proc()
-            .erts_proc_lookup_raw(receiver, queue)
-            .unwrap_or(false)
-    })
 }
 
 // Port of erts/emulator/beam/erl_process.c:11684 (flush_dirty_trace_messages), OTP-29.1.1.
@@ -243,16 +197,42 @@ fn flush_dirty_trace_messages(arg: *mut std::ffi::c_void) {
     let pid = Pid::from_pixdata(arg.addr() as u64 >> 4);
     if let Some(proc) = erts_proc().lookup(pid) {
         let _main = proc.lock_main();
-        if proc.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
-            flush_trace_messages(&proc, None);
+        if !proc.proc_state().read_nob().intersects(psflg::EXITING) {
+            proc.erts_flush_trace_messages();
         }
     }
 }
 
 impl Process {
-    /// Drain `p->trace_msg_q` with MAIN held.
-    // Port of erts/emulator/beam/erl_nif.c (erts_flush_trace_messages), OTP-29.1.1.
-    pub fn flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData) -> i32 {
-        flush_trace_messages(self, esdp.as_normal())
+    /// Drain `p->trace_msg_q` with only MAIN held; returns the reductions spent.
+    // Port of erts/emulator/beam/erl_nif.c:747 (erts_flush_trace_messages), OTP-29.1.1.
+    pub fn erts_flush_trace_messages(&self) -> i32 {
+        raw::flush(self, |receiver, messages, num_msgs| {
+            // `rp = erts_proc_lookup(msgq->receiver)`: an exiting receiver is not found. The
+            // flushing thread is a normal scheduler or the misc aux work of
+            // flush_dirty_trace_messages, both managed.
+            let queue = |rp: &ProcRef| {
+                if rp.proc_state().read_nob().intersects(psflg::EXITING) {
+                    return false;
+                }
+                // `rp_locks = c_p_locks` (MAIN) when the tracee sends to itself.
+                let rp_locks = if std::ptr::eq(self, &**rp) {
+                    crate::ERTS_PROC_LOCK_MAIN
+                } else {
+                    0
+                };
+                crate::erl_message::erts_queue_proc_messages(
+                    self,
+                    rp,
+                    rp_locks,
+                    messages.take_run(num_msgs),
+                    None,
+                );
+                true
+            };
+            erts_proc()
+                .erts_proc_lookup_raw(receiver, queue)
+                .unwrap_or(false)
+        })
     }
 }

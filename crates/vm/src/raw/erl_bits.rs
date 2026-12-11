@@ -6,7 +6,7 @@ use arinsal_alloc::raw::BinaryView;
 use arinsal_alloc::typed::BinaryBlock;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_bits::{SegFlags, SegSize, SegType, Segment, SegmentValue};
-use arinsal_term::{HeapAlloc, Term, TermBuilder, map3_at, tuple4_at};
+use arinsal_term::{HeapAlloc, Term, TermBuilder};
 
 const ERTS_ON_HEAP_BITS_LIMIT: usize = 64 * 8;
 const ERTS_HEAP_BITS_TAG: u64 = 0x20;
@@ -120,33 +120,6 @@ fn binary_segment(value: Term, size: SegSize) -> Segment<'static> {
 fn charge_binary_reductions(p: &mut crate::CP<'_>, bits: usize) {
     let reductions = (bits / (8 * 1024)).min(i32::MAX as usize) as i32;
     crate::natives::bif::bump_reds(p, reductions);
-}
-
-/// Copies a source range with erts' forward bit-copy order.
-// Port of erts/emulator/beam/erl_bits.h:535-557 (`copy_binary_to_buffer` and `erts_copy_bits_fwd`), OTP-29.1.1.
-fn copy_binary_to_buffer(
-    dst: &mut [u8],
-    dst_offset: usize,
-    src: &[u8],
-    src_offset: usize,
-    size: usize,
-) {
-    if size == 0 {
-        return;
-    }
-    if (dst_offset | src_offset | size) & 7 == 0 {
-        let count = size / 8;
-        dst[dst_offset / 8..dst_offset / 8 + count]
-            .copy_from_slice(&src[src_offset / 8..src_offset / 8 + count]);
-        return;
-    }
-    for bit in 0..size {
-        let source = (src[(src_offset + bit) / 8] >> (7 - (src_offset + bit) % 8)) & 1;
-        let position = dst_offset + bit;
-        let mask = 1 << (7 - position % 8);
-        let byte = &mut dst[position / 8];
-        *byte = (*byte & !mask) | (source << (7 - position % 8));
-    }
 }
 
 /// `erts_bs_put_integer_be`: write the integer and advance `ErlBitsState` on success.
@@ -580,21 +553,9 @@ pub extern "C" fn erts_bs_append_checked(
                 }
             };
             let owner = x[live];
-            let term = {
-                let (p, _) = reservation.allocate_with_heap();
-                let adjustment = data_address & 3;
-                let flags = ERTS_SUB_BITS_FLAG_MUTABLE | ERTS_SUB_BITS_FLAG_VOLATILE;
-                // SAFETY: `reservation` covers five words; the payload belongs to the rooted
-                // writable BinRef and remains stable while the new sub-bits term is initialized.
-                unsafe {
-                    p.write(ERTS_SUB_BITS_HEADER);
-                    p.add(1).write((data_address as u64 & !3) | flags);
-                    p.add(2).write((adjustment * 8) as u64);
-                    p.add(3).write((new_bits + adjustment * 8) as u64);
-                    p.add(4).write(owner.tagged_word());
-                }
-                arinsal_term::raw::make_boxed(p)
-            };
+            let term = reservation
+                .allocate()
+                .writable_sub_bitstring(owner, data_address, new_bits);
             arinsal_term::validate::check_heap_bits_if_active(
                 p.heap(),
                 "bs_append_checked writable exit",
@@ -754,61 +715,17 @@ pub extern "C" fn erts_build_sub_bitstring(
     offset: u64,
     size: u64,
 ) -> Term {
-    let (offset, size) = (offset as usize, size as usize);
-    // `hp` is the caller's heap-top pointer, not a Process pointer. `erts_build_sub_bitstring`
-    // advances precisely this pointer and does not consult process state.
-    // SAFETY: the C ABI supplies a live writable heap-top slot for this allocation.
-    let heap = unsafe { hp.read() };
-    if size <= ERTS_ON_HEAP_BITS_LIMIT {
-        let source_len = (offset + size).div_ceil(8);
-        let bytes = size.div_ceil(8);
-        let words = 2 + bytes.div_ceil(core::mem::size_of::<u64>());
-        // SAFETY: `heap` has the BUILD_SUB_BITSTRING_HEAP_NEED words reserved by its caller;
-        // the source range names `offset + size` live bits in the source binary.
-        unsafe {
-            heap.write((((words - 1) as u64) << 6) | ERTS_HEAP_BITS_TAG);
-            heap.add(1).write(size as u64);
-            let destination = std::slice::from_raw_parts_mut(heap.add(2).cast::<u8>(), bytes);
-            if bytes != 0 {
-                let source = std::slice::from_raw_parts(base, source_len);
-                copy_binary_to_buffer(destination, 0, source, offset, size);
-            }
-            hp.write(heap.add(words));
-            return Term::from_raw_bits(heap as u64 | ERTS_BOXED_TAG);
-        }
-    }
-    // `ASSERT(br && ((br_flags & _TAG_PRIMARY_MASK) == TAG_PRIMARY_BOXED))`.
-    debug_assert!(!br.is_null() && br_flags & 3 == ERTS_BOXED_TAG);
-    let bin_ref = br.cast::<u64>();
-    // SAFETY: the C caller supplies a live BinRef; word one is its Binary pointer/tag.
-    let binary = unsafe { bin_ref.add(1).read() };
-    let writable = if binary & 1 == 0 {
-        // SAFETY: non-resource BinRef word one points at a live Binary, whose first word is
-        // `intern.flags` in erl_binary.h.
-        unsafe { (binary as *const u64).read() & ERTS_BINARY_FLAG_WRITABLE != 0 }
-    } else {
-        false
-    };
-    let adjustment = (base as usize) & 3;
-    let start = offset + adjustment * 8;
-    let end = start + size;
-    let object = heap;
-    let base_flags = ((base as usize - adjustment) as u64)
-        | if writable {
-            ERTS_SUB_BITS_FLAG_VOLATILE
-        } else {
-            0
-        };
-    // SAFETY: `alloc(5)` reserved the complete five-word ErlSubBits. The BinRef remains
-    // reachable from the caller's live source term, and flags/offsets match erl_sub_bits_init.
+    // SAFETY: BeamAsm passes a live reserved cursor and the source's ERTS_GET_BITSTRING_REF
+    // outputs, and holds the running process's MAIN lock.
     unsafe {
-        object.write(ERTS_SUB_BITS_HEADER);
-        object.add(1).write(base_flags);
-        object.add(2).write(start as u64);
-        object.add(3).write(end as u64);
-        object.add(4).write((br as u64) | br_flags);
-        hp.write(heap.add(5));
-        Term::from_raw_bits(object as u64 | ERTS_BOXED_TAG)
+        arinsal_term::raw::erts_build_sub_bitstring(
+            &mut *hp,
+            br_flags,
+            br,
+            base,
+            offset as usize,
+            size as usize,
+        )
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBuildSubBitstringFn =
@@ -990,16 +907,14 @@ pub extern "C" fn beam_jit_bs_construct_fail_info(
         }),
     };
     // HAlloc(c_p, MAP3_SZ + 5): the cause tuple and the three-key flatmap.
-    let hp = p.heap_mut().alloc_halloc(10 + 5);
-    let cause = tuple4_at(
-        hp,
+    let (cause, error_info) = p.heap_mut().halloc(10 + 5).split_at(5);
+    let cause = cause.tuple4_at(
         Term::small(segment).expect("a bit-syntax segment index is a small"),
         Term::atom(op),
         info,
         value,
     );
-    let error_info = map3_at(
-        hp.wrapping_add(5),
+    let error_info = error_info.map3_at(
         [
             Term::atom(atoms::CAUSE),
             Term::atom(atoms::FUNCTION),

@@ -19,8 +19,6 @@ use super::rt::addr;
 pub use super::rt::copy_out_registers;
 use crate::{SchedulerRegisters, X_REG_ARRAY_OFFSET};
 
-pub use crate::common::process_offsets::ERTS_PSFLG_EXITING;
-
 /// `ERTS_CACHE_LINE_SIZE`.
 const CACHE_LINE_SIZE: i64 = 64;
 
@@ -100,7 +98,7 @@ impl BeamGlobalAssembler {
             }
             a.emit(|e| e.mov_mr(process_ref(process::I, 8), ARG3));
             a.emit(|e| e.mov_rm(ARG1D, state));
-            a.emit(|e| e.test_ri(ARG1D, i64::from(ERTS_PSFLG_EXITING)));
+            a.emit(|e| e.test_ri(ARG1D, i64::from(arinsal_term::psflg::EXITING.bits())));
             a.short_jcc(CondCode::E, not_exiting);
             {
                 // Process exiting.

@@ -79,7 +79,7 @@ impl FunctionInfo {
 
     /// The `ErtsCodeMfa` of a found function.
     pub(crate) fn mfa(&self) -> &'static ErtsCodeMfa {
-        crate::natives::raw::code_mfa(self.mfa as usize)
+        crate::natives::raw::code_mfa(self.mfa)
     }
 
     /// The encoded source location or `LINE_INVALID_LOCATION`.

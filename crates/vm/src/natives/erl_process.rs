@@ -16,7 +16,7 @@ use crate::Process;
 use crate::erl_init::{BIN_VH_MIN_SIZE, ERTS_MAX_GEN_GCS, H_MIN_SIZE};
 use crate::erl_process::{ERTS_DEFAULT_SPO_FLAGS, SPO_ASYNC_DIST, SPO_OFF_HEAP_MSGQ};
 use crate::natives::bif::{bif_badarg, erts_bif_prep_error};
-use crate::process::{MaxHeap, Message};
+use crate::process::MaxHeap;
 use crate::{Pid, Priority};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_beamasm::ProcessHeader;
@@ -521,60 +521,53 @@ pub(crate) fn erts_send_local_spawn_reply(
     let token_words = arinsal_term::size_object(token);
     let ref_words = arinsal_term::size_object(reference);
     let tag_words = arinsal_term::size_object(tag);
-    let token_copy = std::cell::Cell::new(Term::NIL);
-    let from = if let Some(child) = child {
-        debug_assert_eq!(Term::from(child.pid()), result);
-        result
-    } else {
-        debug_assert!(result.is_atom());
-        Term::atom(arinsal_term::this_node().0)
-    };
     p.with_proc_ref(|parent| {
-        Message::alloc_message_heap(
-            parent,
-            Some(p.as_ptr()),
-            from,
-            5 + ref_words + tag_words + token_words,
-            |heap| {
-                let mut builder = TermBuilder::new(heap);
-                let reference = builder.copy_struct(reference, ref_words);
-                let tag = if tag.is_immed() {
-                    tag
-                } else {
-                    builder.copy_struct(tag, tag_words)
-                };
-                let message = builder.tuple4(tag, reference, status, result);
-                if token != Term::NIL {
-                    token_copy.set(builder.copy_struct(token, token_words));
-                }
-                message
-            },
-            |mut message, locks| {
-                let token = token_copy.get();
-                if token != Term::NIL {
-                    crate::seq_trace::seq_trace_output(
-                        token,
-                        message.message_words().term,
-                        crate::seq_trace::SEND,
-                        p.process().pid().into(),
-                        p.process(),
-                    );
-                }
-                if let Some(child) = child {
-                    message.message_words_mut().set_token(token);
-                    child.with_process(|sender| {
-                        crate::erl_process::sched_data_key::erts_get_scheduler_data(|esdp| {
-                            crate::erts_queue_proc_message(
-                                esdp, sender, parent, locks, message, None,
-                            );
-                        })
-                        .expect("spawn runs on a scheduler");
-                    });
-                } else {
-                    crate::erl_process::erts_scheduler().erts_queue_message(parent, locks, message);
-                }
-            },
-        );
+        // `locks = parent_locks`: the parent is `c_p`, MAIN held.
+        let mut locks = crate::ERTS_PROC_LOCK_MAIN;
+        let sz = 5 + ref_words + tag_words + token_words;
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(parent, &mut locks, sz);
+        let (msg, token_copy) = hp.build(&mut mp, sz, |heap| {
+            let mut builder = TermBuilder::new(heap);
+            let reference = builder.copy_struct(reference, ref_words);
+            let tag = if tag.is_immed() {
+                tag
+            } else {
+                builder.copy_struct(tag, tag_words)
+            };
+            let msg = builder.tuple4(tag, reference, status, result);
+            let token_copy = if token != Term::NIL {
+                builder.copy_struct(token, token_words)
+            } else {
+                Term::NIL
+            };
+            (msg, token_copy)
+        });
+        if token != Term::NIL {
+            crate::seq_trace::seq_trace_output(
+                token_copy,
+                msg,
+                crate::seq_trace::SEND,
+                p.process().pid().into(),
+                p.process(),
+            );
+        }
+        match child {
+            // error reply
+            None => {
+                debug_assert!(result.is_atom());
+                let sysname = Term::atom(arinsal_term::this_node().0);
+                crate::erts_queue_message(parent, locks, mp, msg, sysname, None);
+            }
+            // success reply
+            Some(child) => {
+                debug_assert_eq!(Term::from(child.pid()), result);
+                mp.message_words_mut().set_token(token_copy);
+                child.with_process(|sender| {
+                    crate::erts_queue_proc_message(sender, parent, locks, mp, msg, None);
+                });
+            }
+        }
+        drop(hp);
     });
 }
 
@@ -682,7 +675,7 @@ fn create_child(
         if system_proc {
             crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC
         } else {
-            0
+            arinsal_term::StcFlags::EMPTY
         },
         so.off_heap_msgq,
     );
@@ -802,9 +795,7 @@ fn request_system_task(
     }
     let priority = match priority.as_atom() {
         Some(atoms::INHERIT) => crate::Priority::from_index(crate::psflg::usr_prio(
-            p.process()
-                .proc_state()
-                .load(std::sync::atomic::Ordering::Relaxed),
+            p.process().proc_state().read_nob(),
         ) as u8),
         Some(atoms::MAX) => crate::Priority::Max,
         Some(atoms::HIGH) => crate::Priority::High,

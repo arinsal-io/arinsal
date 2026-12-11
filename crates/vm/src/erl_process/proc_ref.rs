@@ -11,7 +11,7 @@ use raw::MainLock;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::atomic::{Ordering, fence};
 
 pub(crate) mod raw;
 pub use raw::EmptyProcess;
@@ -138,7 +138,7 @@ impl ProcPtr {
         self.process
     }
 
-    /// The process address, for an intrusive run queue node.
+    /// The process address as an untyped owner or wait key.
     pub(crate) fn into_raw(self) -> *mut () {
         self.process.as_ptr().cast()
     }
@@ -232,7 +232,7 @@ impl<'a> CP<'a> {
 
     /// `c_p->state` ([`crate::psflg`]).
     #[inline(always)]
-    pub fn state(&self) -> &'a AtomicU32 {
+    pub fn state(&self) -> &'a arinsal_term::ErtsPsState {
         self.process().proc_state()
     }
 

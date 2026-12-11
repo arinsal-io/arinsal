@@ -4,7 +4,6 @@ use crate::Process;
 use crate::process::*;
 use arinsal_term::ErtsSignalPrivQueues as SigQs;
 use arinsal_term::Term;
-use std::sync::atomic::Ordering;
 
 mod raw;
 

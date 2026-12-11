@@ -21,7 +21,6 @@ use super::beam_asm::{
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::{BeamModuleAssembler, arg_word};
-use super::process_main::ERTS_PSFLG_EXITING;
 use super::rt::addr;
 pub use super::rt::{
     beam_jit_bs_construct_fail_info, beam_jit_bs_field_size_argument_error,
@@ -1927,7 +1926,7 @@ impl BeamModuleAssembler {
                     )
                 });
                 self.asm
-                    .emit(|e| e.test_ri(ARG2D, i64::from(ERTS_PSFLG_EXITING)));
+                    .emit(|e| e.test_ri(ARG2D, i64::from(arinsal_term::psflg::EXITING.bits())));
                 self.asm.jcc(CondCode::E, error);
                 self.bs_maybe_leave_runtime(runtime_entered);
                 self.asm.jmp(schedule);
@@ -2702,7 +2701,6 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_bs.cpp:1593-1637 (emit_bs_init_bits_shared),
     // OTP-29.1.1.
     pub(crate) fn emit_bs_init_bits_shared(&mut self) {
-        use super::process_main::ERTS_PSFLG_EXITING;
         let disp =
             Disp::try_from(u64::from(self.offsets.state)).expect("Process.state fits disp32");
         let state = dword_ptr(C_P, disp.get());
@@ -2720,7 +2718,7 @@ impl BeamGlobalAssembler {
         a.emit(|e| {
             e.test_ri(
                 super::beam_asm::register::ARG1D,
-                i64::from(ERTS_PSFLG_EXITING),
+                i64::from(arinsal_term::psflg::EXITING.bits()),
             )
         });
         a.short_jcc(CondCode::NE, exiting);

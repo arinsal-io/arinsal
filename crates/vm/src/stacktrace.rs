@@ -5,10 +5,9 @@
 
 use crate::Process;
 use arinsal_term::exc::Class;
-use arinsal_term::raw::{set_stacktrace_freason, with_bignum_digits};
+use arinsal_term::raw::{Uninit, set_stacktrace_freason, with_bignum_digits};
 use arinsal_term::{
     Atom, ErtsCodeMfa, HeapAlloc, HeapFactory, TemporaryHeapFactory, Term, TermKind, atoms,
-    cons_at, tuple2_at, tuple4_at,
 };
 
 /// `struct StackTrace` words after the bignum header: `freason`, `pc`, `current`, and `depth`
@@ -24,12 +23,11 @@ fn stacktrace_depths(word: u64) -> (usize, usize) {
 /// else a heap fragment; never fails).
 // Port of erts/emulator/beam/beam_common.c:1186 (make_arglist), OTP-29.1.1.
 pub(crate) fn make_arglist(p: &mut crate::CP<'_>, registers: *const u64, arity: usize) -> Term {
-    let mut hp = p.heap_mut().alloc_halloc(arity * 2);
+    let mut hp = p.heap_mut().halloc(arity * 2);
     let mut args = Term::NIL;
     for index in (0..arity).rev() {
         let value = crate::raw::beam_common_ffi::read_term(registers.cast(), index);
-        args = cons_at(hp, value, args);
-        hp = hp.wrapping_add(2);
+        args = hp.take(2).cons_at(value, args);
     }
     args
 }
@@ -144,10 +142,10 @@ pub(super) fn save_stacktrace(
     let max_depth = (crate::erl_init::erts_backtrace_depth() - 1).max(0) as usize;
     let freason = p.heap().abi.exc.freason;
     let words = STACKTRACE_TRACE_OFFSET_WORDS + max_depth;
-    let saved_trace = StackTrace::initialize(p.heap_mut().alloc_halloc(words), freason, max_depth);
+    let saved_trace = StackTrace::initialize(p.heap_mut().halloc(words), freason, max_depth);
     let mut error_info = Term::NON_VALUE;
 
-    let mfa = (!bif_mfa.is_null()).then(|| crate::natives::raw::code_mfa(bif_mfa as usize));
+    let mfa = (!bif_mfa.is_null()).then(|| crate::natives::raw::code_mfa(bif_mfa));
     if let Some(mfa) = mfa.filter(|mfa| !is_non_bif_exception(mfa)) {
         saved_trace.set_current(bif_mfa);
         if max_depth > 0 {
@@ -170,10 +168,10 @@ pub(super) fn save_stacktrace(
                 error_info = value;
             }
         }
-        saved_trace.set_current(p.heap().abi.current.cast());
+        saved_trace.set_current(p.heap().abi.current);
         if is_function_clause(freason) {
-            let current = p.heap().abi.current as usize;
-            let arity = if current == 0 {
+            let current = p.heap().abi.current;
+            let arity = if current.is_null() {
                 0
             } else {
                 crate::natives::raw::code_mfa(current).arity
@@ -189,8 +187,8 @@ pub(super) fn save_stacktrace(
     }
 
     let package_words = 4 + if error_info.is_non_value() { 0 } else { 5 };
-    let mut hp = p.heap_mut().alloc_halloc(package_words);
-    let ftrace = crate::raw::stacktrace::package(&mut hp, saved_trace.boxed(), args, error_info);
+    let hp = p.heap_mut().halloc(package_words);
+    let ftrace = crate::raw::stacktrace::package(hp, saved_trace.boxed(), args, error_info);
     p.heap_mut().abi.ftrace = ftrace;
     gather_stacktrace(p.process(), saved_trace);
 }
@@ -271,28 +269,23 @@ pub(super) fn set_raw_class(_p: &mut crate::CP<'_>, term: Term, class: Class) {
 
 use crate::beam_ranges::{FunctionInfo, erts_lookup_function_info, erts_set_current_function};
 
-/// Write one MFA tuple and its location at `hp`, returning the next heap word.
+/// Write one MFA tuple and its location at the heap cursor.
 // Port of erts/emulator/beam/utils.c:3430 (`erts_build_mfa_item`), OTP-29.1.1.
 pub(super) fn erts_build_mfa_item(
     fi: &FunctionInfo,
-    mut hp: *mut u64,
+    hp: &mut Uninit<'_>,
     args: Term,
-    frame: &mut Term,
     mut location: Term,
-) -> *mut u64 {
+) -> Term {
     let loc = fi.loc();
     if loc != crate::beam_ranges::LINE_INVALID_LOCATION {
         let line = Term::small(i64::from(crate::beam_ranges::loc_line(loc)))
             .expect("line number fits a small integer");
         let file = fi.file();
-        let tuple = tuple2_at(hp, Term::atom(arinsal_term::atoms::LINE), line);
-        hp = hp.wrapping_add(3);
-        location = cons_at(hp, tuple, location);
-        hp = hp.wrapping_add(2);
-        let tuple = tuple2_at(hp, Term::atom(arinsal_term::atoms::FILE), file);
-        hp = hp.wrapping_add(3);
-        location = cons_at(hp, tuple, location);
-        hp = hp.wrapping_add(2);
+        let tuple = hp.take(3).tuple2_at(Term::atom(atoms::LINE), line);
+        location = hp.take(2).cons_at(tuple, location);
+        let tuple = hp.take(3).tuple2_at(Term::atom(atoms::FILE), file);
+        location = hp.take(2).cons_at(tuple, location);
     }
     let mfa = fi.mfa();
     let arity_or_args = if matches!(args.classify(), TermKind::List | TermKind::Nil) {
@@ -300,8 +293,8 @@ pub(super) fn erts_build_mfa_item(
     } else {
         Term::small(mfa.arity as i64).expect("arity fits a small integer")
     };
-    *frame = tuple4_at(hp, mfa.module, mfa.function, arity_or_args, location);
-    hp.wrapping_add(5)
+    hp.take(5)
+        .tuple4_at(mfa.module, mfa.function, arity_or_args, location)
 }
 
 /// Materialize a saved exception trace on the process heap.
@@ -343,12 +336,11 @@ pub(super) fn build_stacktrace(p: &mut crate::CP<'_>, exc: Term) -> Term {
     let mut stk = crate::raw::tmp::TmpBuf::with_capacity(depth);
     let mut heap_size = if fi.present() { fi.needed + 2 } else { 0 };
     let frames = stk.lookup_stacktrace_functions(|index| trace.trace(index), &mut heap_size);
-    let mut hp = p.heap_mut().alloc_halloc(heap_size);
+    let mut hp = p.heap_mut().halloc(heap_size);
     let mut res = build_stacktrace_frames(&mut hp, frames);
     if fi.present() {
-        let mut frame = Term::NIL;
-        hp = erts_build_mfa_item(fi, hp, args, &mut frame, error_info);
-        res = cons_at(hp, frame, res);
+        let frame = erts_build_mfa_item(fi, &mut hp, args, error_info);
+        res = hp.take(2).cons_at(frame, res);
     }
     res
 }
@@ -379,29 +371,30 @@ fn erts_build_stacktrace(
     let frames = stk.lookup_stacktrace_functions(|index| trace.trace(index), &mut heap_size);
     if factory.is_none() && temporary_heap.is_none() {
         // Match-spec callers materialize their trace directly on the process heap.
-        let mut hp = c_p.heap_mut().alloc_halloc(heap_size - 3);
+        let mut hp = c_p.heap_mut().halloc(heap_size - 3);
         return build_stacktrace_frames(&mut hp, frames);
     }
 
     let mut reserve_size = reserve.as_deref().copied().unwrap_or(0) + heap_size;
     let mut result = Term::NIL;
-    let mut frame = Term::NIL;
     let args = Term::atom(arinsal_term::atoms::TRUE);
     for info in frames.iter().rev() {
         let words = info.needed + 2;
         reserve_size -= words;
-        let hp = if let Some(factory) = factory.as_deref_mut() {
+        result = if let Some(factory) = factory.as_deref_mut() {
             factory.produce(c_p.heap_mut(), words, reserve_size, |block| {
-                block.heap_alloc().alloc_halloc(words)
+                let mut hp = block.heap_alloc().halloc(words);
+                let frame = erts_build_mfa_item(info, &mut hp, args, Term::NIL);
+                hp.cons_at(frame, result)
             })
         } else {
-            temporary_heap
+            let mut hp = temporary_heap
                 .as_deref_mut()
                 .expect("stacktrace heap factory")
-                .alloc_halloc_with_extra(words, reserve_size)
+                .halloc_with_extra(words, reserve_size);
+            let frame = erts_build_mfa_item(info, &mut hp, args, Term::NIL);
+            hp.cons_at(frame, result)
         };
-        let hp = erts_build_mfa_item(info, hp, args, &mut frame, Term::NIL);
-        result = cons_at(hp, frame, result);
     }
     if let Some(reserve) = reserve {
         *reserve = reserve_size;
@@ -411,14 +404,12 @@ fn erts_build_stacktrace(
 
 /// Write the saved continuation frames in reverse order into an HAlloc block.
 // Port of erts/emulator/beam/beam_common.c:1276 (build_stacktrace), OTP-29.1.1.
-fn build_stacktrace_frames(hp: &mut *mut u64, frames: &[FunctionInfo]) -> Term {
+fn build_stacktrace_frames(hp: &mut Uninit<'_>, frames: &[FunctionInfo]) -> Term {
     let mut result = Term::NIL;
-    let mut frame = Term::NIL;
     let args = Term::atom(arinsal_term::atoms::TRUE);
     for info in frames.iter().rev() {
-        *hp = erts_build_mfa_item(info, *hp, args, &mut frame, Term::NIL);
-        result = cons_at(*hp, frame, result);
-        *hp = hp.wrapping_add(2);
+        let frame = erts_build_mfa_item(info, hp, args, Term::NIL);
+        result = hp.take(2).cons_at(frame, result);
     }
     result
 }
@@ -467,12 +458,12 @@ mod tests {
     fn erts_ftrace_uses_stacktrace_bignum_fields_and_three_tuple() {
         let freason = arinsal_beamasm::exc::EXC_ERROR;
         let mut words = [0; 11];
-        let trace = StackTrace::initialize(words.as_mut_ptr(), freason, 2);
+        let trace = StackTrace::initialize(Uninit::from(&mut words[..7]), freason, 2);
         trace.set_pc(0x1000);
         trace.set_current(std::ptr::null());
         trace.push(0x2000);
-        let mut hp = words[7..].as_mut_ptr();
-        let ftrace = package(&mut hp, trace.boxed(), Term::make_small(7), Term::NON_VALUE);
+        let hp = Uninit::from(&mut words[7..]);
+        let ftrace = package(hp, trace.boxed(), Term::make_small(7), Term::NON_VALUE);
         similar_asserts::assert_eq!(
             &words[1..7],
             &[freason, 0x1000, 0, 1 | (2 << 32), 0x2000, 0]

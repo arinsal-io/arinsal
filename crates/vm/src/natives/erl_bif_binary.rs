@@ -11,9 +11,10 @@ use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export, bump_re
 use crate::natives::erl_bif_lists::bif_reds_left;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::raw::{Cons, Tuple};
+use arinsal_term::raw::{BinRef, Cons, Tuple};
 use arinsal_term::{
-    ErtsCodePtr, HeapAlloc, HeapFactory, MagicBin, Term, TermBuilder, atoms, tuple2_at,
+    ErtsCodePtr, HeapFactory, HeapReservation, MagicBin, Term, TermBuilder, atoms,
+    erts_extracted_bitstring_size,
 };
 
 mod raw;
@@ -783,9 +784,9 @@ pub(crate) extern "C" fn binary_compile_pattern_1(
     let Some((tag, bin)) = do_binary_match_compile(arg) else {
         return bif_badarg(c_p);
     };
-    let ret = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(bin);
-    let hp = p.heap_mut().alloc_halloc(3);
-    tuple2_at(hp, tag, ret)
+    let mut heap = HeapReservation::new(p.heap_mut(), 6);
+    let ret = TermBuilder::new(&mut heap).magic_ref(bin);
+    heap.take(3).tuple2_at(tag, ret)
 }
 
 /// `BF_FLAG_GLOBAL`.
@@ -1330,8 +1331,7 @@ fn do_match_single_result(
     let ff = &ctxp.ff;
     let erlen = erts_make_integer(ff.len, p);
     let ret = erts_make_integer(ff.pos, p);
-    let hp = p.heap_mut().alloc_halloc(3);
-    tuple2_at(hp, ret, erlen)
+    p.heap_mut().halloc(3).tuple2_at(ret, erlen)
 }
 
 /// The `fa->data = fa->d.{ac,bm}.out` and `fa->size = fa->d.{ac,bm}.m` of a result phase.
@@ -1413,11 +1413,9 @@ fn do_match_global_result(
         if reds == 0 {
             break;
         }
-        let hp = block.cursor();
+        let (tpl, cell) = block.take(5).split_at(3);
         let FindallData { epos, elen, .. } = fad[i as usize];
-        let tpl = tuple2_at(hp, epos, elen);
-        term = arinsal_term::raw::cons_at(hp.wrapping_add(3), tpl, term);
-        block.set_cursor(hp.wrapping_add(5));
+        term = cell.cons_at(tpl.tuple2_at(epos, elen), term);
         i -= 1;
     }
     factory.park(block);
@@ -1445,8 +1443,7 @@ fn do_split_not_found_result(
     {
         return Term::NIL;
     }
-    let hp = p.heap_mut().alloc_halloc(2);
-    arinsal_term::raw::cons_at(hp, subject, Term::NIL)
+    p.heap_mut().halloc(2).cons_at(subject, Term::NIL)
 }
 
 /// `NBITS(x)`.
@@ -1465,58 +1462,39 @@ fn do_split_single_result(
     let ctx = &**ctxp;
     let pos = ctx.ff.pos;
     let len = ctx.ff.len;
-    let b = arinsal_term::raw::erts_get_bitstring_ref(subject).expect("is_bitstring(subject)");
+    let source = BinRef::try_from(subject).expect("is_bitstring(subject)");
+    let size = source.bit_len();
 
-    if ctx.flags & (BF_FLAG_SPLIT_TRIM | BF_FLAG_SPLIT_TRIM_ALL) != 0 && b.size == nbits(pos + len)
-    {
+    if ctx.flags & (BF_FLAG_SPLIT_TRIM | BF_FLAG_SPLIT_TRIM_ALL) != 0 && size == nbits(pos + len) {
         if pos > 0 {
-            let mut hp = p
-                .heap_mut()
-                .alloc_halloc(arinsal_term::erts_extracted_bitstring_size(nbits(pos)) + 2);
-            let extracted = crate::raw::erl_bits::erts_build_sub_bitstring(
-                &raw mut hp,
-                b.br_flags,
-                b.br,
-                b.base,
-                b.offset as u64,
-                nbits(pos) as u64,
-            );
-            arinsal_term::raw::cons_at(hp, extracted, Term::NIL)
+            let words = erts_extracted_bitstring_size(nbits(pos));
+            let (extracted, cell) = p.heap_mut().halloc(words + 2).split_at(words);
+            let extracted = extracted.build_sub_bitstring(source, 0, nbits(pos));
+            cell.cons_at(extracted, Term::NIL)
         } else {
             Term::NIL
         }
     } else {
         let hp_need = (BUILD_SUB_BITSTRING_HEAP_NEED + 2) * 2;
-        let mut hp = p.heap_mut().alloc_halloc(hp_need);
-        let hp_end = hp.wrapping_add(hp_need);
+        let mut heap = HeapReservation::new(p.heap_mut(), hp_need);
 
         let first = if ctx.flags & BF_FLAG_SPLIT_TRIM_ALL != 0 && pos == 0 {
             Term::NIL
         } else {
-            crate::raw::erl_bits::erts_build_sub_bitstring(
-                &raw mut hp,
-                b.br_flags,
-                b.br,
-                b.base,
-                b.offset as u64,
-                nbits(pos) as u64,
-            )
+            let size = nbits(pos);
+            heap.take(erts_extracted_bitstring_size(size))
+                .build_sub_bitstring(source, 0, size)
         };
-        let rest = crate::raw::erl_bits::erts_build_sub_bitstring(
-            &raw mut hp,
-            b.br_flags,
-            b.br,
-            b.base,
-            (b.offset + nbits(pos + len)) as u64,
-            (b.size - nbits(pos + len)) as u64,
-        );
-        let mut ret = arinsal_term::raw::cons_at(hp, rest, Term::NIL);
-        hp = hp.wrapping_add(2);
+        let offset = nbits(pos + len);
+        let size = size - offset;
+        let rest = heap
+            .take(erts_extracted_bitstring_size(size))
+            .build_sub_bitstring(source, offset, size);
+        let mut ret = heap.take(2).cons_at(rest, Term::NIL);
         if first != Term::NIL {
-            ret = arinsal_term::raw::cons_at(hp, first, ret);
-            hp = hp.wrapping_add(2);
+            ret = heap.take(2).cons_at(first, ret);
         }
-        p.heap_mut().hrelease(hp_end, hp);
+        heap.finish();
         ret
     }
 }
@@ -1551,8 +1529,8 @@ fn do_split_global_result(
         ctxp.state = BinaryFindState::Result;
     }
 
-    let b = arinsal_term::raw::erts_get_bitstring_ref(subject).expect("is_bitstring(subject)");
-    debug_assert!(b.size.is_multiple_of(8));
+    let source = BinRef::try_from(subject).expect("is_bitstring(subject)");
+    debug_assert!(source.bit_len().is_multiple_of(8));
 
     let ctx = &mut **ctxp;
     let mut do_trim = ctx.flags & (BF_FLAG_SPLIT_TRIM | BF_FLAG_SPLIT_TRIM_ALL);
@@ -1562,7 +1540,6 @@ fn do_split_global_result(
         .take()
         .expect("erts_factory_proc_prealloc_init");
     let mut block = factory.open(p.heap_mut());
-    let mut hp = block.cursor();
     let mut term = ctx.fa.term;
     let mut end_pos = ctx.fa.end_pos;
     let mut i = ctx.fa.head;
@@ -1580,20 +1557,14 @@ fn do_split_global_result(
             break;
         }
         let FindallData { pos, len, .. } = fad[i as usize];
-        let extracted_offset = nbits(pos + len) + b.offset;
+        let extracted_offset = nbits(pos + len);
         let extracted_size = nbits(end_pos - (pos + len));
 
         if !(extracted_size == 0 && do_trim != 0) {
-            let extracted = crate::raw::erl_bits::erts_build_sub_bitstring(
-                &raw mut hp,
-                b.br_flags,
-                b.br,
-                b.base,
-                extracted_offset as u64,
-                extracted_size as u64,
-            );
-            term = arinsal_term::raw::cons_at(hp, extracted, term);
-            hp = hp.wrapping_add(2);
+            let extracted = block
+                .take(erts_extracted_bitstring_size(extracted_size))
+                .build_sub_bitstring(source, extracted_offset, extracted_size);
+            term = block.take(2).cons_at(extracted, term);
             do_trim &= !BF_FLAG_SPLIT_TRIM;
         }
         end_pos = pos;
@@ -1603,20 +1574,13 @@ fn do_split_global_result(
     if !trapped {
         let extracted_size = nbits(fad[0].pos);
         if !(extracted_size == 0 && do_trim != 0) {
-            let extracted = crate::raw::erl_bits::erts_build_sub_bitstring(
-                &raw mut hp,
-                b.br_flags,
-                b.br,
-                b.base,
-                b.offset as u64,
-                extracted_size as u64,
-            );
-            term = arinsal_term::raw::cons_at(hp, extracted, term);
-            hp = hp.wrapping_add(2);
+            let extracted = block
+                .take(erts_extracted_bitstring_size(extracted_size))
+                .build_sub_bitstring(source, 0, extracted_size);
+            term = block.take(2).cons_at(extracted, term);
         }
     }
 
-    block.set_cursor(hp);
     factory.park(block);
     ctx.fa.head = i;
     ctx.fa.term = term;
@@ -2342,8 +2306,8 @@ pub(crate) fn erts_binary_part(
     elen: Term,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let (Some(b), Some(mut pos), Some(mut len)) = (
-        arinsal_term::raw::erts_get_bitstring_ref(binary),
+    let (Ok(source), Some(mut pos), Some(mut len)) = (
+        BinRef::try_from(binary),
         term_to_uint(epos),
         arinsal_arith::big::to_i64(elen),
     ) else {
@@ -2366,21 +2330,16 @@ pub(crate) fn erts_binary_part(
     if pos.wrapping_add(len) < pos || (len > 0 && pos.wrapping_add(len) == pos) {
         return bif_badarg(c_p);
     }
-    if b.size % 8 != 0 || b.size / 8 < pos + len {
+    let size = source.bit_len();
+    if size % 8 != 0 || size / 8 < pos + len {
         return bif_badarg(c_p);
     }
-    let mut hp = HeapAlloc::alloc_fragment_only(p.heap_mut(), BUILD_SUB_BITSTRING_HEAP_NEED)
-        .expect("HeapFragOnlyAlloc");
-    let hp_end = hp.wrapping_add(BUILD_SUB_BITSTRING_HEAP_NEED);
-    let result = crate::raw::erl_bits::erts_build_sub_bitstring(
-        &raw mut hp,
-        b.br_flags,
-        b.br,
-        b.base,
-        (b.offset + pos * 8) as u64,
-        (len * 8) as u64,
-    );
-    p.heap_mut().hrelease(hp_end, hp);
+    let mut heap = HeapReservation::fragment_only(p.heap_mut(), BUILD_SUB_BITSTRING_HEAP_NEED);
+    let size = nbits(len);
+    let result = heap
+        .take(erts_extracted_bitstring_size(size))
+        .build_sub_bitstring(source, nbits(pos), size);
+    heap.finish();
     result
 }
 

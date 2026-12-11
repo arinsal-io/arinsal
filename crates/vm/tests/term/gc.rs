@@ -1,8 +1,8 @@
 use arinsal_term::MagicBin;
 use arinsal_term::raw::{BinRef, Cons, Tuple, bitstring_br_val};
 use arinsal_term::{
-    ExportEntry, FunEntry, Node, ProcessHeap, S_REDZONE, S_RESERVED, Term, TermBuilder, VecHeap,
-    binary_owner, copy_term, exact_eq, global_atoms, make_hash2, size_object, to_owned,
+    ExportEntry, FunEntry, HeapAlloc, Node, ProcessHeap, S_REDZONE, S_RESERVED, Term, TermBuilder,
+    VecHeap, binary_owner, copy_term, exact_eq, global_atoms, make_hash2, size_object, to_owned,
     writable_bytes_mut, writable_capacity, writable_extend_private,
 };
 use similar_asserts::assert_eq;
@@ -93,7 +93,7 @@ type QueuedNode = arinsal_term::message::OwnedSignal<NoHost>;
 /// Link `node` as the only message of the inner queue of `heap` (`sig_qs.first`), on-heap
 /// message queue (`FS_ON_HEAP_MSGQ`). The caller keeps owning the node.
 fn queue_one_message(heap: &mut ProcessHeap, node: &QueuedNode) {
-    heap.abi.sig_qs.first = node.raw_header().as_ptr() as usize;
+    heap.abi.sig_qs.first = Some(node.raw_header().cast());
     heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_ON_HEAP_MSGQ;
 }
 
@@ -127,7 +127,7 @@ fn gc_leaves_a_combined_message_in_its_node_fragment() {
     assert_eq!(words.term, message);
     assert_eq!(receiver.off_heap_count(), 0);
     assert_eq!(to_owned(words.term).unwrap(), expected);
-    receiver.abi.sig_qs.first = 0;
+    receiver.abi.sig_qs.first = None;
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn gc_moves_a_heap_frag_message_onto_the_heap_and_roots_it() {
     assert_eq!(receiver.off_heap_count(), 1);
     assert!(receiver.owns_term(rooted));
     assert_eq!(to_owned(rooted).unwrap(), expected);
-    receiver.abi.sig_qs.first = 0;
+    receiver.abi.sig_qs.first = None;
 }
 
 #[test]

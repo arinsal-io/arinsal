@@ -28,7 +28,7 @@ pub(crate) fn set_nif_current(
     codemfa: *const arinsal_term::ErtsCodeMfa,
 ) {
     // SAFETY: BeamAsm passes the live, MAIN-locked process with its register state spilled.
-    unsafe { (*c_p).current = codemfa.cast() };
+    unsafe { (*c_p).current = codemfa };
 }
 
 /// MAIN-protected heap used to build the load error term after the NIF callback returns.
@@ -197,10 +197,12 @@ pub(crate) fn fun_env_at(funp: *const u64, index: usize) -> Term {
 /// The `ErtsCodeMFA` at `address`: inside the `ErtsCodeInfo` of loaded native code or of an
 /// `ErtsNifBeamStub`.
 // Port of erts/emulator/beam/code_ix.h (erts_code_to_codemfa), OTP-29.1.1.
-pub(crate) fn code_mfa(address: usize) -> &'static arinsal_term::ErtsCodeMfa {
+pub(crate) fn code_mfa(
+    mfa: *const arinsal_term::ErtsCodeMfa,
+) -> &'static arinsal_term::ErtsCodeMfa {
     // SAFETY: callers pass the MFA of an `ErtsCodeInfo` that stays allocated while its code
     // runs: module code until purge, an `ErtsNifBeamStub` until load_nif_3rd_finisher.
-    unsafe { &*(address as *const arinsal_term::ErtsCodeMfa) }
+    unsafe { &*mfa }
 }
 
 /// The `ErtsCodeInfo` at `ci`: in front of loaded native code.
@@ -231,27 +233,23 @@ pub(crate) fn nif_fptr(fp: usize) -> Option<NifFptr> {
 
 /// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)`.
 // Port of erts/emulator/beam/erl_nif.c:3466 (static_schedule_dirty_nif), OTP-29.1.1.
-pub(crate) fn bset_proc_dirty_psflg(c_p: *mut crate::Process, flag: u32) {
+pub(crate) fn bset_proc_dirty_psflg(c_p: *mut crate::Process, flag: arinsal_term::PsFlg) {
     use crate::psflg;
     // SAFETY: `PROCESS_STATE_OFFSET` is `offsetof(Process, state)`; `c_p` is a live process.
     let state = unsafe {
         &*c_p
             .cast::<u8>()
             .add(crate::PROCESS_STATE_OFFSET)
-            .cast::<std::sync::atomic::AtomicU32>()
+            .cast::<arinsal_term::ErtsPsState>()
     };
-    state.update(
-        std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Relaxed,
-        |word| (word & !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC)) | flag,
-    );
+    state.read_bset_nob(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC, flag);
 }
 
 /// `c_p->current` while MAIN is held.
 // Port of erts/emulator/beam/erl_nif.c:386 (schedule), OTP-29.1.1.
 pub(crate) fn nfunc_current(c_p: *const crate::Process) -> *const arinsal_term::ErtsCodeMfa {
     // SAFETY: the live caller holds MAIN and reads only the current MFA.
-    unsafe { (*c_p).heap.abi.current.cast() }
+    unsafe { (*c_p).heap.abi.current }
 }
 
 /// `ERTS_PSD_NFUNC_TRAP_WRAPPER` is part of the real process's specific data.

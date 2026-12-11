@@ -1,8 +1,8 @@
 //! Port of erts/emulator/beam/erl_gc.c, OTP-29.1.1: the collection entry points BeamAsm
 //! generated code and the BIF return path call by symbol, and `erts_heap_sizes`.
 
+use crate::Process;
 use crate::{ErtsSchedulerData, ProcRef};
-use crate::{Process, process::Message};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{HeapAlloc, MAX_SMALL, Term, TermBuilder, atoms, exc};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -117,16 +117,17 @@ fn reply_gc_info(
         + 2 * usize::from(collections > MAX_SMALL as u64)
         + 2 * usize::from(reclaimed > MAX_SMALL as u64);
     let from = Term::atom(atoms::SYSTEM);
-    Message::alloc_message_heap(
-        receiver,
-        requester,
-        from,
-        words,
-        |heap| build_gc_info_reply(heap, request.reference, esdp.no(), collections, reclaimed),
-        |node, locks| {
-            crate::erts_queue_message(esdp, receiver, locks, node);
-        },
-    );
+    let mut rp_locks = if requester.is_some() {
+        crate::ERTS_PROC_LOCK_MAIN
+    } else {
+        0
+    };
+    let (mut mp, mut hp) = crate::erts_alloc_message_heap(receiver, &mut rp_locks, words);
+    let msg = hp.build(&mut mp, words, |heap| {
+        build_gc_info_reply(heap, request.reference, esdp.no(), collections, reclaimed)
+    });
+    crate::erts_queue_message(receiver, rp_locks, mp, msg, from, None);
+    drop(hp);
 }
 
 // Port of erts/emulator/beam/erl_gc.c:3583-3594 (reply_gc_info), OTP-29.1.1.

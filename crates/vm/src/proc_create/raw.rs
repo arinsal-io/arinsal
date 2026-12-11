@@ -49,9 +49,14 @@ pub(crate) fn set_saved_calls(c_p: *mut Process, redsp: Option<&mut i32>, len: u
                 let state = crate::CP::bif_p(c_p.cast())
                     .proc_ptr()
                     .proc_state()
-                    .load(Ordering::Relaxed);
-                if state & crate::psflg::RUNNING != 0 {
-                    if (*c_p).heap.abi.flags & arinsal_term::pflags::F_DELAY_GC != 0 {
+                    .read_nob();
+                if state.intersects(crate::psflg::RUNNING) {
+                    if (*c_p)
+                        .heap
+                        .abi
+                        .flags
+                        .intersects(arinsal_term::pflags::F_DELAY_GC)
+                    {
                         *reds = -1;
                     } else {
                         // Port of erts/emulator/beam/bif.c:1949 (ERTS_VBUMP_ALL_REDS), OTP-29.1.1.
@@ -430,7 +435,7 @@ pub(crate) unsafe fn delete_process(p: *mut Process) {
     // heap free projects only its fields, leaving the process header untouched.
     unsafe {
         let block_rla_ref = (*p).termination_data().addr() as u32;
-        debug_assert!((*p).heap.abi.dirty_sys_tasks.is_null());
+        debug_assert!((*(*p).heap.abi.dirty_sys_tasks.get()).is_empty());
         erts_proc_sig_cleanup_queues(&mut (*p).heap.abi.sig_qs);
         destroy_psd(&mut *crate::Process::psd_at(p));
         arinsal_term::raw::cleanup_process_off_heap(&raw mut (*p).heap);
@@ -594,27 +599,27 @@ pub(crate) fn code_i(c_p: &crate::process::CP<'_>) -> arinsal_term::ErtsCodePtr 
 /// Publish the MFA of the dirty call to process inspection and profiling.
 // Port of erts/emulator/beam/beam_common.c:272 (erts_dirty_process_main), OTP-29.1.1.
 pub(crate) fn set_current(c_p: &mut crate::process::CP<'_>, mfa: *const arinsal_term::ErtsCodeMfa) {
-    c_p.heap_mut().abi.current = mfa.cast();
+    c_p.heap_mut().abi.current = mfa;
 }
 
 /// `p->flags` while the process's MAIN lock is held.
 // Port of erts/emulator/beam/erl_process.c:10352-10372 (erts_schedule), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn process_flags(c_p: &crate::process::CP<'_>) -> u32 {
+pub(crate) fn process_flags(c_p: &crate::process::CP<'_>) -> arinsal_term::PFlags {
     process_flags_word(c_p.as_ptr())
 }
 
 /// The live process flags under MAIN.
 // Port of erts/emulator/beam/erl_process.c (execute_sys_tasks), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn process_flags_word(c_p: *const Process) -> u32 {
+pub(crate) fn process_flags_word(c_p: *const Process) -> arinsal_term::PFlags {
     // SAFETY: MAIN covers the live process's flags.
     unsafe { (*c_p).heap.abi.flags }
 }
 
 /// Update the process's flags under MAIN.
 // Port of erts/emulator/beam/erl_process.c (execute_sys_tasks), OTP-29.1.1.
-pub(crate) fn set_process_flag(c_p: *mut Process, flag: u32, on: bool) {
+pub(crate) fn set_process_flag(c_p: *mut Process, flag: arinsal_term::PFlags, on: bool) {
     // SAFETY: MAIN covers the flags word.
     unsafe { (*c_p).heap.set_flag(flag, on) };
 }
@@ -622,9 +627,8 @@ pub(crate) fn set_process_flag(c_p: *mut Process, flag: u32, on: bool) {
 /// The owned list at `p->dirty_sys_tasks`, reached with MAIN held.
 // Port of erts/emulator/beam/erl_process.h (struct process), OTP-29.1.1.
 unsafe fn dirty_sys_tasks<'a>(c_p: *mut Process) -> &'a mut crate::DirtySysTasks {
-    // SAFETY: the live slot holds the nullable pointer represented by DirtySysTasks.
-    // The caller holds MAIN or owns the process and keeps the borrow exclusive.
-    unsafe { &mut *(&raw mut (*c_p).heap.abi.dirty_sys_tasks).cast() }
+    // SAFETY: the caller holds MAIN or owns the process and keeps the borrow exclusive.
+    unsafe { &mut *(*c_p).heap.abi.dirty_sys_tasks.get() }
 }
 
 /// Push a task onto the MAIN-owned dirty system tasks.
@@ -711,7 +715,14 @@ pub(crate) fn check_process_code(c_p: *mut Process, module: Atom) -> (bool, i32)
 pub(crate) fn is_gc_desired(c_p: &crate::process::CP<'_>) -> bool {
     let p = c_p.as_ptr().cast::<arinsal_term::NativeAbi>();
     // SAFETY: c_p holds MAIN, and the locked process has spilled both cursors.
-    unsafe { arinsal_term::raw::is_gc_desired_internal(p, (*p).htop, (*p).stop, 0) }
+    unsafe {
+        arinsal_term::raw::is_gc_desired_internal(
+            p,
+            (*p).htop,
+            (*p).stop,
+            arinsal_term::PFlags::EMPTY,
+        )
+    }
 }
 
 /// Publish or clear the process's GC state while its MAIN lock is held.
@@ -720,12 +731,12 @@ pub(crate) fn set_proc_state_gc(c_p: *mut Process, collecting: bool) {
     // SAFETY: MAIN keeps the live process stable for these field reads.
     let (state, xstate) = unsafe { (&(*c_p).heap.abi.state, &(*c_p).heap.abi.xstate) };
     if collecting {
-        let handover = xstate.fetch_or(crate::pxsflg::GC, Ordering::Relaxed);
-        state.fetch_or(crate::psflg::GC, Ordering::Relaxed);
+        let handover = xstate.read_bor_nob(crate::pxsflg::GC);
+        state.read_bor_nob(crate::psflg::GC);
         crate::code_ix::reject_code_permissions(xstate, handover);
     } else {
-        xstate.fetch_and(!crate::pxsflg::GC, Ordering::Relaxed);
-        state.fetch_and(!crate::psflg::GC, Ordering::Relaxed);
+        xstate.read_band_nob(!crate::pxsflg::GC);
+        state.read_band_nob(!crate::psflg::GC);
     }
 }
 
@@ -741,9 +752,9 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
     let Some(area) = (unsafe { arinsal_term::raw::current_copy_literal_area() }) else {
         return 0;
     };
-    let hibernated = process_flags_word(c_p) & F_HIBERNATED != 0;
+    let hibernated = process_flags_word(c_p).intersects(F_HIBERNATED);
     let literal_words = area.used_words();
-    assert_eq!(process_flags_word(c_p) & (F_DISABLE_GC | F_DELAY_GC), 0);
+    assert!(!process_flags_word(c_p).intersects(F_DISABLE_GC | F_DELAY_GC));
     crate::CP::bif_p(c_p.cast()).heap_mut().request_full_sweep();
     fetch_outer_queue_for_gc(c_p);
     // Port of erts/emulator/beam/erl_gc.c:1164-1190 (erts_garbage_collect_literals), OTP-29.1.1.
@@ -760,7 +771,7 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
             literal_words + 2 * ygen_usage
         };
         process.check_for_possibly_long_gc(size, true);
-        if process_flags_word(c_p) & F_DIRTY_MAJOR_GC != 0 {
+        if process_flags_word(c_p).intersects(F_DIRTY_MAJOR_GC) {
             set_process_flag(c_p, F_DIRTY_CLA, true);
             return 10;
         }
@@ -770,16 +781,12 @@ pub(crate) fn garbage_collect_literals(c_p: *mut Process, fcalls: i32) -> i32 {
     if crate::CP::bif_p(c_p.cast())
         .proc_ptr()
         .proc_state()
-        .load(Ordering::Relaxed)
-        & crate::psflg::EXITING
-        != 0
+        .read_nob()
+        .intersects(crate::psflg::EXITING)
     {
         return 0;
     }
-    debug_assert_eq!(
-        process_flags_word(c_p) & (F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC),
-        0
-    );
+    debug_assert!(!process_flags_word(c_p).intersects(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC));
 
     let old_words = arinsal_term::erts_next_heap_size(literal_words, 0);
     // SAFETY: MAIN covers the heap fields and the max-heap reporting and exit paths.
@@ -881,12 +888,16 @@ pub(crate) fn signal_flags(c_p: *const Process) -> u32 {
 // Port of erts/emulator/beam/erl_process.c:9696-9713 (erts_schedule, internal_sched_out_proc:
 // FS_NON_FETCH_CNT1 and `sched_out_fetch_signals:`), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn sched_out_fetch_signals(c_p: &mut crate::CP<'_>, state: u32, trace_flags: u32) {
+pub(crate) fn sched_out_fetch_signals(
+    c_p: &mut crate::CP<'_>,
+    state: arinsal_term::PsFlg,
+    trace_flags: u32,
+) {
     use crate::receive::{
         FS_FLUSHING_SIGS, FS_MON_MSGQ_LEN_HIGH, FS_MON_MSGQ_LEN_LOW, FS_NON_FETCH_CNT_MASK,
         FS_NON_FETCH_CNT1,
     };
-    if state & crate::psflg::MSG_SIG_IN_Q == 0 {
+    if !state.intersects(crate::psflg::MSG_SIG_IN_Q) {
         return;
     }
     let flags = signal_flags(c_p.as_ptr());
@@ -896,7 +907,7 @@ pub(crate) fn sched_out_fetch_signals(c_p: &mut crate::CP<'_>, state: u32, trace
     {
         return;
     }
-    if state & (crate::psflg::ACTIVE | crate::psflg::ACTIVE_SYS) != 0
+    if state.intersects(crate::psflg::ACTIVE | crate::psflg::ACTIVE_SYS)
         && flags & FS_NON_FETCH_CNT_MASK != FS_NON_FETCH_CNT_MASK
     {
         // SAFETY: MAIN covers `c_p->sig_qs.flags`.
@@ -940,7 +951,7 @@ pub(crate) fn execute_process_fetch_signals(process: &crate::erl_process::proc_r
 // OTP-29.1.1.
 pub(crate) fn handle_incoming(
     c_p: *mut Process,
-    state: &mut u32,
+    state: &mut arinsal_term::PsFlg,
     reds: &mut i32,
     max_reds: i32,
     local_only: bool,
@@ -954,7 +965,7 @@ pub(crate) fn handle_incoming(
     );
     if !local_only
         && signal_flags(c_p) & crate::receive::FS_FLUSHING_SIGS == 0
-        && *state & psflg::SIG_IN_Q != 0
+        && (*state).intersects(psflg::SIG_IN_Q)
     {
         fetch_signals(&mut crate::CP::bif_p(c_p.cast()));
     }
@@ -965,7 +976,7 @@ pub(crate) fn handle_incoming(
         crate::CP::bif_p(c_p.cast()).heap_mut().abi.sig_qs.flags &= !FS_HANDLING_SIGS;
         return true;
     }
-    if *state & psflg::EXITING != 0 {
+    if (*state).intersects(psflg::EXITING) {
         crate::CP::bif_p(c_p.cast()).heap_mut().abi.sig_qs.flags &= !FS_HANDLING_SIGS;
         return false;
     }
@@ -1079,8 +1090,8 @@ pub(crate) fn execute_dirty_hibernate(c_p: *mut Process) {
         erts_garbage_collect_hibernate(c_p);
         process.with_msgq_status(|_| {
             debug_assert_eq!(
-                process.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING,
-                0
+                process.proc_state().read_nob() & crate::psflg::EXITING,
+                arinsal_term::PsFlg::EMPTY
             );
         });
     }
@@ -1292,8 +1303,8 @@ pub(crate) fn erts_debug_proc_monitor_link_foreach(
     mut link_func: impl FnMut(crate::monitor_link::LinkRef<'_>),
 ) {
     debug_assert!(arinsal_thr_progress::erts_thr_progress_is_blocking());
-    let state = process.proc_state().load(Ordering::Relaxed);
-    if state & psflg::FREE == 0 {
+    let state = process.proc_state().read_nob();
+    if !state.intersects(psflg::FREE) {
         process.links().iter().for_each(&mut link_func);
         process.monitors().iter().for_each(&mut monitor_func);
         process.lt_monitors().iter().for_each(&mut monitor_func);
@@ -1393,7 +1404,7 @@ fn exit_free(
     reds: &mut i32,
 ) {
     let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
-    if process_flags_word(c_p) & arinsal_term::pflags::F_USING_DDLL != 0 {
+    if process_flags_word(c_p).intersects(arinsal_term::pflags::F_USING_DDLL) {
         crate::ddll::proc_dead(crate::erl_process::erts_scheduler(), &process);
         set_process_flag(c_p, arinsal_term::pflags::F_USING_DDLL, false);
     }
@@ -1413,7 +1424,7 @@ fn exit_free(
             }
         },
         || {
-            if process_flags_word(c_p) & arinsal_term::pflags::F_DISTRIBUTION != 0 {
+            if process_flags_word(c_p).intersects(arinsal_term::pflags::F_DISTRIBUTION) {
                 // SAFETY: MAIN covers the distribution slot, detached from the exiting process.
                 state.dep = unsafe {
                     erts_psd_set_dist_entry(
@@ -1468,9 +1479,10 @@ fn exit_cleanup_sys_tasks(
     let state = crate::CP::bif_p(c_p.cast())
         .proc_ptr()
         .proc_state()
-        .load(Ordering::Acquire);
-    // SAFETY: MAIN covers the dirty tasks.
-    if state & crate::psflg::SYS_TASKS == 0 && unsafe { (*c_p).heap.abi.dirty_sys_tasks.is_null() }
+        .read_acqb();
+    if !state.intersects(crate::psflg::SYS_TASKS)
+        // SAFETY: MAIN covers the dirty tasks.
+        && unsafe { dirty_sys_tasks(c_p).is_empty() }
     {
         return true;
     }
@@ -1563,9 +1575,9 @@ unsafe fn continue_exit(
         if state.phase == ExitPhase::CleanSysTasks {
             // ERTS_CONTINUE_EXIT_CLEAN_SYS_TASKS may reply to the literal collector, and a
             // process still executing dirty may read any literal until it stops.
-            let dirty = process.proc_state().load(Ordering::Acquire)
+            let dirty = process.proc_state().read_acqb()
                 & (crate::psflg::DIRTY_RUNNING | crate::psflg::DIRTY_RUNNING_SYS);
-            if state.block_rla_ref == 0 && (!state.reason.is_immed() || dirty != 0) {
+            if state.block_rla_ref == 0 && (!state.reason.is_immed() || !dirty.is_empty()) {
                 state.block_rla_ref = crate::natives::code::erts_block_release_literal_area();
             }
             erts_set_gc_state_enable(c_p);
@@ -1687,9 +1699,9 @@ unsafe fn exit_done(
                 arinsal_term::atoms::OUT_EXITED,
             );
         }
-        tracee.flush_trace_messages(esdp);
+        tracee.erts_flush_trace_messages();
         tracee.erts_exit_delete_all_trace_refs();
-        if (*c_p).heap.abi.flags & F_DELAYED_DEL_PROC == 0 {
+        if !(*c_p).heap.abi.flags.intersects(F_DELAYED_DEL_PROC) {
             delete_process(c_p);
         }
     }
@@ -1712,14 +1724,17 @@ fn yield_exit(c_p: *mut Process) {
 /// Schedule-in of a process whose receive timer fired: clear it and restore the timeout PC.
 // Port of erts/emulator/beam/erl_process.c:10451-10459 (erts_schedule), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn receive_timeout_schedule_in(c_p: &mut crate::process::CP<'_>, state: u32) {
+pub(crate) fn receive_timeout_schedule_in(
+    c_p: &mut crate::process::CP<'_>,
+    state: arinsal_term::PsFlg,
+) {
     use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
 
     let process = c_p.as_ptr();
     // SAFETY: MAIN covers the receive continuation and instruction pointer. The
     // probe's state and timer have their own synchronization.
     unsafe {
-        if state & crate::psflg::EXITING == 0 {
+        if !state.intersects(crate::psflg::EXITING) {
             let abi = &raw mut (*process).heap.abi;
             if (*abi).common.timer.load(Ordering::Acquire) == crate::erl_process::PTMR_TIMEDOUT {
                 (*abi).i = arinsal_term::cp_val((*abi).def_arg_reg[0]);

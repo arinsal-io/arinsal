@@ -1543,16 +1543,19 @@ fn do_update_counter(
     if !tb.is_set_status() {
         return Err(EtsError::BadArgCause(atoms::TABLE_TYPE));
     }
-    let mut cell = std::mem::MaybeUninit::<[u64; 5]>::uninit();
-    let cell = cell.as_mut_ptr().cast::<u64>();
+    let mut cell = [std::mem::MaybeUninit::<u64>::uninit(); 5];
     let (operations, return_list) =
         if operation.as_small().is_some() || operation.bignum_digit_count().is_some() {
             let position = Term::small((tb.keypos() + 1) as i64)
                 .expect("the counter position is a small integer");
-            let tuple = arinsal_term::tuple2_at(cell.wrapping_add(2), position, operation);
-            (arinsal_term::cons_at(cell, tuple, Term::NIL), false)
+            let (cell, tuple) = arinsal_term::raw::Uninit::from(&mut cell[..]).split_at(2);
+            let tuple = tuple.tuple2_at(position, operation);
+            (cell.cons_at(tuple, Term::NIL), false)
         } else if operation.classify() == TermKind::Tuple {
-            (arinsal_term::cons_at(cell, operation, Term::NIL), false)
+            (
+                arinsal_term::raw::Uninit::from(&mut cell[..2]).cons_at(operation, Term::NIL),
+                false,
+            )
         } else {
             (operation, true)
         };
@@ -1865,7 +1868,7 @@ pub(crate) extern "C" fn ets_setopts_2(
     let mut tb = db_bif_get_table!(c_p, p, tid, DB_WRITE, DbLockKind::Write, BIF_IX);
     let mut fakelist = [0_u64; 2];
     let mut tail = if options.classify() == TermKind::Tuple {
-        arinsal_term::cons_at(fakelist.as_mut_ptr(), options, Term::NIL)
+        arinsal_term::raw::Uninit::from(&mut fakelist[..]).cons_at(options, Term::NIL)
     } else {
         options
     };
@@ -2101,21 +2104,17 @@ pub(crate) extern "C" fn ets_give_away_3(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let esdp = p.process().scheduler_data().addr();
     let [tid, to_pid, gift] = bif_args::<3>(reg);
-    crate::erts_proc_sched_data_addr(esdp, |esdp| {
-        // The lock of the process must be taken before the lock of the table.
-        let current = p.proc_ptr();
-        let to_proc = crate::Pid::from_term(to_pid).and_then(|to| {
-            crate::erts_pid2proc(Some(current), ERTS_PROC_LOCK_MAIN, to, ERTS_PROC_LOCK_MAIN)
-        });
-        let result = ets_give_away_3_locked(c_p, p, esdp, [tid, to_pid, gift], to_proc.as_deref());
-        if let Some(to_proc) = to_proc.filter(|&to_proc| to_proc != current) {
-            to_proc.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
-        }
-        result
-    })
-    .expect("ets:give_away runs on a normal scheduler")
+    // The lock of the process must be taken before the lock of the table.
+    let current = p.proc_ptr();
+    let to_proc = crate::Pid::from_term(to_pid).and_then(|to| {
+        crate::erts_pid2proc(Some(current), ERTS_PROC_LOCK_MAIN, to, ERTS_PROC_LOCK_MAIN)
+    });
+    let result = ets_give_away_3_locked(c_p, p, [tid, to_pid, gift], to_proc.as_deref());
+    if let Some(to_proc) = to_proc.filter(|&to_proc| to_proc != current) {
+        to_proc.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
+    }
+    result
 }
 
 /// The body of `ets_give_away_3` after `erts_pid2proc(BIF_P, MAIN, to_pid, MAIN)`.
@@ -2123,7 +2122,6 @@ pub(crate) extern "C" fn ets_give_away_3(
 fn ets_give_away_3_locked(
     c_p: *mut ProcessHeader,
     p: &mut crate::CP<'_>,
-    esdp: &crate::ErtsSchedulerData,
     [tid, to_pid, gift]: [Term; 3],
     to_proc: Option<&crate::ProcRef>,
 ) -> Term {
@@ -2152,14 +2150,7 @@ fn ets_give_away_3_locked(
     let mut table = tb.into_write();
     ets::transfer_owned_table_locked(p.process(), to_proc, shared, &mut table, to_pid);
     table.unlock();
-    ets::send_ets_transfer_message(
-        esdp,
-        p.process(),
-        to_proc,
-        ERTS_PROC_LOCK_MAIN,
-        shared,
-        gift,
-    );
+    ets::send_ets_transfer_message(p.process(), to_proc, ERTS_PROC_LOCK_MAIN, shared, gift);
     Term::atom(atoms::TRUE)
 }
 
@@ -2377,10 +2368,10 @@ pub(crate) extern "C" fn ets_select_reverse_3(
 /// `ets:match/2,3` (`'$$'`) and `ets:match_object/2,3` (`'$_'`).
 // Port of erts/emulator/beam/erl_db.c (ets_match_2, ets_match_object_2), OTP-29.1.1.
 fn match_ms(buff: &mut [u64; 8], pattern: Term, result: arinsal_term::Atom) -> Term {
-    let hp = buff.as_mut_ptr();
-    let body = arinsal_term::cons_at(hp, Term::atom(result), Term::NIL);
-    let clause = arinsal_term::tuple3_at(hp.wrapping_add(2), pattern, Term::NIL, body);
-    arinsal_term::cons_at(hp.wrapping_add(6), clause, Term::NIL)
+    let mut hp = arinsal_term::raw::Uninit::from(&mut buff[..]);
+    let body = hp.take(2).cons_at(Term::atom(result), Term::NIL);
+    let clause = hp.take(4).tuple3_at(pattern, Term::NIL, body);
+    hp.cons_at(clause, Term::NIL)
 }
 
 /// `ets:match/1`.
@@ -2617,11 +2608,9 @@ fn ets_all_reply(
     let mut reply = TermBuilder::new(&mut heap).tuple2(reference, list);
     heap.resize_to_used(&mut reply);
     let recipient = request.take_recipient(esdp.no() - 1);
-    crate::erts_queue_system_message(
-        esdp,
-        &recipient,
-        crate::process::Message::from_heap_block(reply, heap),
-    );
+    let mp = crate::process::Message::from_heap_block(heap);
+    let from = Term::atom(arinsal_term::atoms::SYSTEM);
+    crate::erts_queue_message(&recipient, 0, mp, reply, from, None);
     state.tab = crate::db::EtsAllCursor::default();
     false
 }

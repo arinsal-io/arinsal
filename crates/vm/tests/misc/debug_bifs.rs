@@ -22,7 +22,18 @@ const SOURCE: &str = r#"
          monitor_long_schedule/0, monitor_long_gc/0, monitor_long_message_queue/0,
          monitor_long_message_queue_cycle/0, monitor_long_message_queue_busy/0,
          allocator_info/0,
-         internal_state_heap_terms/0]).
+         internal_state_heap_terms/0, persistent_term_table/0]).
+
+persistent_term_table() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    Before = erts_debug:get_internal_state(persistent_term),
+    Indices = lists:seq(1, 128),
+    lists:foreach(fun(I) -> persistent_term:put({debug_bifs_diff, I}, I) end, Indices),
+    Grown = erts_debug:get_internal_state(persistent_term),
+    lists:foreach(fun(I) -> persistent_term:erase({debug_bifs_diff, I}) end, Indices),
+    Shrunk = erts_debug:get_internal_state(persistent_term),
+    erts_debug:set_internal_state(available_internal_state, false),
+    {Before, Grown, Shrunk}.
 
 map_layout() ->
     Flat = #{1 => 1, 2 => 2, 3 => 3},
@@ -730,6 +741,13 @@ fn internal_state_proc_sig_block_runs_on_target() {
 fn internal_state_ets_and_magic_ref_dispatch_matches_otp() {
     let reference = RefErl::start().expect("reference Erlang runtime");
     let (expected, actual) = run(&reference, "internal_state_ets_and_magic_ref");
+    assert_reference(expected, actual);
+}
+
+#[test]
+fn persistent_term_active_table_capacity_matches_otp() {
+    let reference = RefErl::start().expect("reference Erlang runtime");
+    let (expected, actual) = run(&reference, "persistent_term_table");
     assert_reference(expected, actual);
 }
 

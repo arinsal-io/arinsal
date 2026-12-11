@@ -127,7 +127,7 @@ fn commit_code_ix(_data: *mut ()) {
     let stager = COMMITTER_STATE.take_stager();
     release_code_load_permission();
     let mut status = stager.lock_status();
-    if stager.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+    if !stager.proc_state().read_nob().intersects(psflg::EXITING) {
         stager.erts_resume_locked(&mut status);
     }
 }
@@ -247,7 +247,7 @@ impl PurgeState {
         for pid in inner.sprocs.drain(..) {
             if let Some(p) = scheduler.erts_proc_lookup_ref(pid) {
                 let mut status = p.lock_status();
-                if p.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+                if !p.proc_state().read_nob().intersects(psflg::EXITING) {
                     scheduler.erts_resume_process_locked(&p, &mut status);
                 }
             }
@@ -1273,7 +1273,7 @@ fn check_dirty_process_code_2_body(p: &mut crate::CP<'_>, args: &[Term]) -> Term
             }
             target
                 .try_lock_main(|target, state| {
-                    let (references, reds) = if state & psflg::EXITING != 0 {
+                    let (references, reds) = if state.intersects(psflg::EXITING) {
                         (false, 0)
                     } else {
                         crate::proc_create::raw::check_process_code(target.as_ptr(), module)
@@ -1397,11 +1397,14 @@ fn wakeup_literal_area_collector() {
     let collector = ERTS_LITERAL_AREA_COLLECTOR
         .get()
         .expect("the system collector");
-    let message = crate::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
-    crate::erts_get_scheduler_data(|esdp| {
-        crate::erts_queue_system_message(esdp, collector, message);
-    })
-    .expect("the collector wakeup runs on a scheduler");
+    crate::erts_queue_message(
+        collector,
+        0,
+        crate::erts_alloc_message(0),
+        Term::atom(atoms::COPY_LITERALS),
+        Term::atom(atoms::SYSTEM),
+        None,
+    );
 }
 
 /// Queue a `copy_literals` message to `erts_literal_area_collector` after pushing a retired area.
@@ -1410,24 +1413,21 @@ pub(crate) fn notify_release_literals(c_p: Option<&Process>) {
     let Some(collector) = ERTS_LITERAL_AREA_COLLECTOR.get() else {
         return;
     };
-    let message = crate::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
+    let mut mp = crate::erts_alloc_message(0);
+    mp.message_words_mut()
+        .set_token(Term::atom(atoms::UNDEFINED));
+    let msg = Term::atom(atoms::COPY_LITERALS);
     match c_p {
         None => {
-            crate::erts_get_scheduler_data(|esdp| {
-                crate::erts_queue_system_message(esdp, collector, message);
-            })
-            .expect("erts_queue_release_literals(NULL) runs on a scheduler");
+            crate::erts_queue_message(collector, 0, mp, msg, Term::atom(atoms::SYSTEM), None);
         }
         Some(c_p) => {
-            crate::erts_proc_sched_data_ref(c_p, |esdp| {
-                let locks = if std::ptr::eq(c_p, &**collector) {
-                    crate::ERTS_PROC_LOCK_MAIN
-                } else {
-                    0
-                };
-                crate::erts_queue_proc_message(esdp, c_p, collector, locks, message, None);
-            })
-            .expect("erts_queue_release_literals(c_p) runs on a scheduler");
+            let locks = if std::ptr::eq(c_p, &**collector) {
+                crate::ERTS_PROC_LOCK_MAIN
+            } else {
+                0
+            };
+            crate::erts_queue_proc_message(c_p, collector, locks, mp, msg, None);
         }
     }
 }
@@ -1455,7 +1455,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
     let mut tmp_heap = [0; 4];
-    let req_id = arinsal_term::tuple3_at(tmp_heap.as_mut_ptr(), area, how, to);
+    let req_id = arinsal_term::raw::Uninit::from(&mut tmp_heap[..]).tuple3_at(area, how, to);
     raw::with_proc_sched_data(c_p, |esdp| {
         let how = how.as_atom();
         if how == Some(atoms::INIT) {

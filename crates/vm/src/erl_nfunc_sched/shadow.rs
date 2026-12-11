@@ -25,15 +25,18 @@ pub(crate) fn shadow_next(p: &Process) -> Option<crate::raw::dirty_shadow::Proce
 /// `erts_init_empty_process(shadow_proc)`, `static_flags = ERTS_STC_FLG_SHADOW_PROC`),
 /// OTP-29.1.1.
 pub(crate) fn erts_init_dirty_shadow_proc() -> EmptyProcess {
-    let mut sproc = EmptyProcess::shadow(ProcessHeap::empty_dirty_shadow());
-    *sproc.heap.abi.state.get_mut() =
-        crate::psflg::ACTIVE | crate::psflg::DIRTY_RUNNING | crate::psflg::PROXY;
+    let sproc = EmptyProcess::shadow(ProcessHeap::empty_dirty_shadow());
+    sproc
+        .heap
+        .abi
+        .state
+        .init_nob(crate::psflg::ACTIVE | crate::psflg::DIRTY_RUNNING | crate::psflg::PROXY);
     sproc
 }
 
 /// Whether `p` is a dirty shadow process (`p->static_flags & ERTS_STC_FLG_SHADOW_PROC`).
 pub(crate) fn is_dirty_shadow_proc(p: &Process) -> bool {
-    p.heap.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC != 0
+    p.heap.abi.static_flags.intersects(ERTS_STC_FLG_SHADOW_PROC)
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_make_dirty_shadow_proc), OTP-29.1.1:
@@ -49,7 +52,7 @@ pub(crate) fn erts_make_dirty_shadow_proc(esdp: &SchedulerData, c_p: &CP<'_>) ->
         .heap
         .abi
         .next
-        .store(c_p.as_ptr().cast(), Ordering::Relaxed);
+        .store(Process::abi_ptr(c_p.as_ptr()), Ordering::Relaxed);
     crate::raw::dirty_shadow::erts_cache_dirty_shadow_proc(&mut sproc.c_p(), c_p);
     sproc
 }

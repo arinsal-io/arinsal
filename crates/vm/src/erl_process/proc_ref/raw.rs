@@ -267,7 +267,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.c:14531 (erts_continue_exit_process,
     // `p->rcount = 0`), OTP-29.1.1.
     pub(crate) fn erts_exit_clear_rcount(&self) {
-        debug_assert!(self.proc_state().load(Ordering::Acquire) & crate::psflg::FREE != 0);
+        debug_assert!(self.proc_state().read_acqb().intersects(crate::psflg::FREE));
         // SAFETY: the process is FREE: erts_pid2proc no longer finds it, so only the exiting
         // process's own thread, which holds MAIN, writes `rcount`, and a self-suspend of the
         // pending-spawn phase comes after this write on the same thread.
@@ -297,7 +297,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.c:14789 (erts_continue_exit_process) and
     // erl_trace.c:3774 (delete_all_trace_refs), OTP-29.1.1.
     pub(crate) fn erts_exit_delete_all_trace_refs(&self) {
-        debug_assert!(self.proc_state().load(Ordering::Acquire) & crate::psflg::FREE != 0);
+        debug_assert!(self.proc_state().read_acqb().intersects(crate::psflg::FREE));
         #[cfg(debug_assertions)]
         assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
         // MAIN excludes the MAIN readers and no other reader finds the FREE process.
@@ -377,7 +377,7 @@ impl Process {
 
     /// The process state word (`c_p->state`, [`crate::psflg`]).
     #[inline(always)]
-    pub fn proc_state(&self) -> &AtomicU32 {
+    pub fn proc_state(&self) -> &arinsal_term::ErtsPsState {
         // SAFETY: the initialized task contains its native prefix at the checked offset.
         unsafe { &(*self.native_abi_ptr()).state }
     }
@@ -385,7 +385,7 @@ impl Process {
     /// The process extra state word (`c_p->xstate`, [`crate::pxsflg`]).
     // Port of erts/emulator/beam/erl_process.h (Process.xstate), OTP-29.1.1.
     #[inline(always)]
-    pub fn proc_xstate(&self) -> &AtomicU32 {
+    pub fn proc_xstate(&self) -> &arinsal_term::ErtsPxsState {
         // SAFETY: the initialized task contains its native prefix at the checked offset.
         unsafe { &(*self.native_abi_ptr()).xstate }
     }
@@ -393,14 +393,14 @@ impl Process {
     /// `c_p->static_flags` (`ERTS_STC_FLG_*`), fixed at creation.
     // Port of erts/emulator/beam/erl_process.h (Process.static_flags), OTP-29.1.1.
     #[inline(always)]
-    pub fn static_flags(&self) -> u32 {
+    pub fn static_flags(&self) -> arinsal_term::StcFlags {
         // SAFETY: the live process initialized this word before publication and never writes it again.
         unsafe { (*self.native_abi_ptr()).static_flags }
     }
 
     /// The atomic `p->run_queue` at its offset from the native process prefix.
     #[inline(always)]
-    pub(crate) fn run_queue_word(&self) -> &AtomicPtr<()> {
+    pub(crate) fn run_queue_word(&self) -> &AtomicPtr<arinsal_term::ErtsRunQueueHead> {
         // SAFETY: the initialized task contains its native prefix at the checked offset.
         unsafe { &(*self.native_abi_ptr()).run_queue }
     }
@@ -528,8 +528,8 @@ impl ProcRef {
     // thread" while the fields are initialized), OTP-29.1.1.
     pub(crate) fn alloc_process(
         ptab: &crate::erl_ptab::ErtsPTab,
-        run_queue: *mut (),
-        state: u32,
+        run_queue: *mut arinsal_term::ErtsRunQueueHead,
+        state: arinsal_term::PsFlg,
     ) -> Option<Self> {
         const { assert!(std::mem::align_of::<Process>() <= std::mem::align_of::<u64>()) };
         let ix = arinsal_alloc::thread_alloc_ix();
@@ -810,14 +810,6 @@ impl<'a> CP<'a> {
     }
 }
 
-impl Process {
-    /// Flush postponed trace messages with MAIN held.
-    // Port of erts/emulator/beam/erl_trace.c (erts_flush_trace_messages), OTP-29.1.1.
-    pub fn erts_flush_trace_messages(&self, esdp: &crate::ErtsSchedulerData) -> i32 {
-        crate::erl_process::erl_trace::flush_trace_messages(self, esdp.as_normal())
-    }
-}
-
 /// Port of erts/emulator/beam/erl_process.c:12142-12150 (erts_free_proc), OTP-29.1.1.
 /// The final reference finishes the process locks, releases a dirty-exited process's heap and
 /// then its allocation.
@@ -827,7 +819,7 @@ pub(super) fn erts_free_proc(reference: &mut ProcRef) {
     // No thread holds a reference or process lock now, and this path destroys the process once.
     unsafe {
         (*process).erts_proc_lock_fin();
-        if p_flags(reference.ptr()) & arinsal_term::pflags::F_DELAYED_DEL_PROC != 0 {
+        if p_flags(reference.ptr()).intersects(arinsal_term::pflags::F_DELAYED_DEL_PROC) {
             crate::proc_create::raw::delete_process(process);
         }
     }
@@ -1027,12 +1019,12 @@ fn init_sig_inq(abi: &mut NativeAbi) {
 /// Read `p->flags` while MAIN is held or when the last reference owns the allocation.
 // Port of erts/emulator/beam/erl_process.h (`Process.flags`), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn p_flags(p: ProcPtr) -> u32 {
+pub(crate) fn p_flags(p: ProcPtr) -> arinsal_term::PFlags {
     let word = p
         .task_ptr()
         .cast::<u8>()
         .wrapping_add(crate::Process::P_FLAGS_OFFSET)
-        .cast::<u32>();
+        .cast::<arinsal_term::PFlags>();
     // SAFETY: `p->flags` is an aligned word of the process struct, and the calling scheduler
     // holds MAIN or owns the allocation after its final reference.
     unsafe { word.read() }
@@ -1332,7 +1324,7 @@ impl Process {
     #[inline(always)]
     pub(crate) fn sig_qs_cont_is_empty(&self, main: &MainLock<'_>) -> bool {
         main.check_owner(self);
-        self.heap.abi.sig_qs.cont == 0
+        self.heap.abi.sig_qs.cont.is_none()
     }
 
     // Port of erts/emulator/beam/erl_process.c:9726-9735 (erts_schedule), OTP-29.1.1.

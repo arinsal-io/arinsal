@@ -1535,15 +1535,16 @@ pub(crate) fn erts_heap_altact_from_mut<'a>(mp: ErtsMessagePtr) -> Option<&'a mu
 }
 
 /// `ERTS_FOREACH_SIG_PRIVQS(p, mp, code)`: each node of the inner queue from `sig_qs.first`,
-/// then of the middle queue from `sig_qs.cont`.
+/// then of the middle queue from `sig_qs.cont`. The macro reads both heads before it walks;
+/// `heads` is `[sig_qs.first, sig_qs.cont]`, so `code` may change the rest of the process.
 // Port of erts/emulator/beam/erl_message.h:669-680 (ERTS_FOREACH_SIG_PRIVQS), OTP-29.1.1.
 #[inline]
 pub(crate) fn erts_foreach_sig_privqs(
-    qs: &crate::ErtsSignalPrivQueues,
+    heads: [Option<NonNull<ErtsMessageRef>>; 2],
     mut code: impl FnMut(ErtsMessagePtr),
 ) {
-    for first in [qs.first, qs.cont] {
-        let mut mp = NonNull::new(first as *mut SignalNode<()>);
+    for first in heads {
+        let mut mp = first.map(NonNull::cast::<SignalNode<()>>);
         while let Some(node) = mp {
             code(node);
             mp = erts_msg_next(node);

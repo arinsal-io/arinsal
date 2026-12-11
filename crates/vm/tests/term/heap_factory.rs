@@ -5,7 +5,6 @@ use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::message::NodeFragment;
 use arinsal_term::{
     HeapAlloc, HeapFactory, HeapReservation, ProcessHeap, TemporaryHeapFactory, Term, TermBuilder,
-    cons_at, tuple2_at,
 };
 use similar_asserts::assert_eq;
 use std::mem::MaybeUninit;
@@ -33,12 +32,12 @@ fn release_inside_a_heap_fragment_leaves_contiguous_objects() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     let mut heap = ProcessHeap::with_words(8);
     let mut reservation = HeapReservation::new(&mut heap, 100);
-    let first = reservation.alloc_halloc(4);
-    let tuple = tuple2_at(first, Term::NIL, Term::NIL);
+    let first = reservation.cursor();
+    let (tuple, _) = reservation.take(4).split_at(3);
+    let tuple = tuple.tuple2_at(Term::NIL, Term::NIL);
     reservation.hrelease(first.wrapping_add(4), first.wrapping_add(3));
-    let second = reservation.alloc_halloc(2);
-    assert_eq!(second, first.wrapping_add(3));
-    cons_at(second, tuple, Term::NIL);
+    let second = reservation.take(2).cons_at(tuple, Term::NIL);
+    assert_eq!(second.tagged_word() - 1, first.wrapping_add(3) as u64);
     drop(reservation);
     assert_eq!(heap.fragment_words(), 5);
 }

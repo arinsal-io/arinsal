@@ -1,5 +1,5 @@
-//! Raw access of the signal queues: the overlays of `ErtsSignalPrivQueues` (the message queue
-//! and the middle queue words) and the `next` links of their nodes.
+//! Raw access of the signal queues: `c_p->sig_qs` of a queue view and the `next` links of
+//! their nodes.
 //!
 //! Port of erts/emulator/beam/erl_message.h (`ErtsSignalPrivQueues`), OTP-29.1.1.
 
@@ -149,77 +149,19 @@ impl Drop for YieldAdjMsgQOwner {
     }
 }
 
-/// First four words of `ErtsSignalPrivQueues` (`first`/`last`/`save`/`mq_len`).
-#[repr(C)]
-pub(super) struct PrivQInner {
-    pub first: Option<NodePtr>,
-    pub last: InqField,
-    pub save: InqField,
-    pub len: usize,
+/// `c_p->sig_qs` of a queue view.
+#[inline(always)]
+pub(super) fn privq<'a>(qs: NonNull<ErtsSignalPrivQueues>) -> &'a ErtsSignalPrivQueues {
+    // SAFETY: a queue view holds `qs` from `&mut c_p->sig_qs` (or MAIN) for its lifetime and
+    // makes one borrow of the struct at a time.
+    unsafe { qs.as_ref() }
 }
 
-/// Overlay the inner-queue words of `qs`.
-pub(super) fn privq_inner<'a>(qs: *const ErtsSignalPrivQueues) -> &'a PrivQInner {
-    debug_assert!(!qs.is_null());
-    // SAFETY: `qs` is a live `ErtsSignalPrivQueues`; its first four words match `PrivQInner`.
-    unsafe { &*qs.cast() }
-}
-
-/// Overlay the inner-queue words of `qs`, mutably.
-pub(super) fn privq_inner_mut<'a>(qs: *mut ErtsSignalPrivQueues) -> &'a mut PrivQInner {
-    debug_assert!(!qs.is_null());
-    // SAFETY: as `privq_inner`; the caller holds exclusive access to those words.
-    unsafe { &mut *qs.cast() }
-}
-
-/// `c_p->sig_qs.recv_mrk_blk` of `qs`.
-pub(super) fn privq_recv_mrk_blk_mut<'a>(
-    qs: *mut ErtsSignalPrivQueues,
-) -> &'a mut *mut std::ffi::c_void {
-    debug_assert!(!qs.is_null());
-    // SAFETY: as `privq_inner_mut`; the field is apart from the queue words the overlays name.
-    unsafe { &mut (*qs).recv_mrk_blk }
-}
-
-/// `sig_qs.flags`.
-pub(super) fn privq_flags<'a>(qs: *const ErtsSignalPrivQueues) -> &'a u32 {
-    debug_assert!(!qs.is_null());
-    // SAFETY: `qs` is a live `ErtsSignalPrivQueues`.
-    unsafe { &(*qs).flags }
-}
-
-/// `sig_qs.flags`, mutably.
-pub(super) fn privq_flags_mut<'a>(qs: *mut ErtsSignalPrivQueues) -> &'a mut u32 {
-    debug_assert!(!qs.is_null());
-    // SAFETY: `qs` is a live `ErtsSignalPrivQueues`.
-    unsafe { &mut (*qs).flags }
-}
-
-/// `sig_qs.cont` / `sig_qs.cont_last`: the middle queue's `first` and the `next` field its
-/// end is linked at (`ErtsMessage **cont_last`).
-#[repr(C)]
-pub(super) struct PrivQCont {
-    pub cont: Option<NodePtr>,
-    pub cont_last: InqField,
-    /// `sig_qs.nmsigs.next`: the field that points at the first non-message signal.
-    pub nmsigs_next: InqField,
-    /// `sig_qs.nmsigs.last`: the field that points at the last non-message signal.
-    pub nmsigs_last: InqField,
-    /// `sig_qs.mlenoffs`: messages after the last non-message signal.
-    pub mlenoffs: isize,
-}
-
-/// Overlay the middle-queue words of `qs`.
-pub(super) fn privq_cont<'a>(qs: NonNull<ErtsSignalPrivQueues>) -> &'a PrivQCont {
-    // SAFETY: `qs` is a live `ErtsSignalPrivQueues`; `cont`, `cont_last`, `nmsigs` and
-    // `mlenoffs` are adjacent words that match `PrivQCont`.
-    unsafe { &*std::ptr::addr_of!((*qs.as_ptr()).cont).cast() }
-}
-
-/// Overlay the middle-queue words of `qs`, mutably.
-pub(super) fn privq_cont_mut<'a>(qs: NonNull<ErtsSignalPrivQueues>) -> &'a mut PrivQCont {
-    // SAFETY: as `privq_cont`; the view holding `qs` has exclusive access to those words.
-    unsafe { &mut *std::ptr::addr_of_mut!((*qs.as_ptr()).cont).cast() }
+/// `c_p->sig_qs` of a queue view, mutably.
+#[inline(always)]
+pub(super) fn privq_mut<'a>(qs: NonNull<ErtsSignalPrivQueues>) -> &'a mut ErtsSignalPrivQueues {
+    // SAFETY: as `privq`; the view has exclusive use of the queue words.
+    unsafe { &mut *qs.as_ptr() }
 }
 
 /// Lend a live node to a handler that updates its message without unlinking it.
@@ -272,11 +214,3 @@ pub(super) fn set_prev_next(marker: NonNull<RecvMarker>, field: InqField) {
 pub(super) fn deref_field(field: InqField) -> Option<NodePtr> {
     Sig::load_next(field)
 }
-
-const _: () = {
-    let cont = std::mem::offset_of!(ErtsSignalPrivQueues, cont);
-    assert!(std::mem::offset_of!(ErtsSignalPrivQueues, cont_last) == cont + 8);
-    assert!(std::mem::offset_of!(ErtsSignalPrivQueues, nmsigs_next) == cont + 16);
-    assert!(std::mem::offset_of!(ErtsSignalPrivQueues, nmsigs_last) == cont + 24);
-    assert!(std::mem::offset_of!(ErtsSignalPrivQueues, mlenoffs) == cont + 32);
-};

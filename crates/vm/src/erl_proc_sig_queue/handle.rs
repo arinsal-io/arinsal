@@ -4,7 +4,6 @@ use crate::process::*;
 use crate::{Event, Pid, Process, Signal};
 use arinsal_term::message::sigtag;
 use arinsal_term::{Term, TermBuilder, size_object};
-use std::sync::atomic::Ordering;
 
 pub(crate) mod adj_msgq;
 pub(crate) mod debug;
@@ -420,7 +419,13 @@ impl crate::CP<'_> {
     ) {
         use crate::monitor_link::raw;
         use crate::proc_create::raw::{init_pending_suspend, pending_suspend};
-        if self.heap().abi.state.load(Ordering::Relaxed) & crate::psflg::DIRTY_RUNNING == 0 {
+        if !self
+            .heap()
+            .abi
+            .state
+            .read_nob()
+            .intersects(crate::psflg::DIRTY_RUNNING)
+        {
             crate::suspend::activate(self, raw::suspend_state(monitor));
             *yield_ = true;
         } else {
@@ -627,10 +632,10 @@ impl crate::CP<'_> {
             self.set_gc_enabled(true);
             return FlushSignals::Done;
         }
-        let state = self.heap().abi.state.load(Ordering::Relaxed);
+        let state = self.heap().abi.state.read_nob();
         let start_flush = flags & FS_FLUSHING_SIGS == 0;
         if start_flush && !self.proc_ptr().maybe_self_sigs() {
-            if state & crate::psflg::MSG_SIG_IN_Q != 0 {
+            if state.intersects(crate::psflg::MSG_SIG_IN_Q) {
                 crate::proc_create::raw::fetch_signals(self);
             }
             return FlushSignals::Done;
@@ -662,7 +667,7 @@ impl crate::CP<'_> {
                 true,
             );
             crate::natives::bif::bump_reds(self, sreds);
-            if state & crate::psflg::EXITING != 0 {
+            if state.intersects(crate::psflg::EXITING) {
                 return FlushSignals::Exiting;
             }
             if self.heap().abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
@@ -702,7 +707,7 @@ impl crate::CP<'_> {
         }
         debug_assert!(self.heap().abi.sig_qs.flags & FS_FLUSHING_SIGS != 0);
         let mut reds_left = self.heap().abi.fcalls;
-        let mut state = self.heap().abi.state.load(Ordering::Relaxed);
+        let mut state = self.heap().abi.state.read_nob();
         while reds_left > 0 {
             let mut sreds = reds_left;
             let max = sreds;
@@ -714,7 +719,7 @@ impl crate::CP<'_> {
                 true,
             );
             crate::natives::bif::bump_reds(self, sreds);
-            if state & crate::psflg::EXITING != 0 {
+            if state.intersects(crate::psflg::EXITING) {
                 return self.erts_bif_exited();
             }
             if self.heap().abi.sig_qs.flags & FS_FLUSHED_SIGS != 0 {
@@ -910,15 +915,16 @@ fn handle_rpc(
         crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
             crate::erts_proc_lookup(esdp, requester, |rp| {
                 let words = raw::OREF_WORDS;
-                let msg =
-                    Message::alloc_message_fragment(sender.pid().into(), 3 + words, true, |hp| {
-                        let msg = rpc.reply(hp, res);
-                        if let Some(bp) = bp {
-                            hp.attach_message_buffer(bp.into_fragment());
-                        }
-                        msg
-                    });
-                crate::erts_queue_proc_message(esdp, &sender, rp.proc_ref(), 0, msg, None);
+                let (mut mp, msg) = Message::alloc_message_fragment(3 + words, true, |hp| {
+                    let msg = rpc.reply(hp, res);
+                    if let Some(bp) = bp {
+                        hp.attach_message_buffer(bp.into_fragment());
+                    }
+                    msg
+                });
+                mp.message_words_mut()
+                    .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+                crate::erts_queue_proc_message(&sender, rp.proc_ref(), 0, mp, msg, None);
             });
         });
     }
@@ -1320,7 +1326,7 @@ pub(crate) fn erts_proc_sig_send_dist_monitor_down(
     let node = Term::atom(sysname);
     let mut heap = [0; 3];
     let monitored = if from.as_atom().is_some() {
-        arinsal_term::tuple2_at(heap.as_mut_ptr(), from, node)
+        arinsal_term::raw::Uninit::from(&mut heap[..]).tuple2_at(from, node)
     } else {
         from
     };
@@ -1398,7 +1404,7 @@ pub(crate) fn erts_proc_sig_send_monitor_down(
     let mut scratch = [0; 3];
     let monitored = name.map_or(from, |name| {
         let node = crate::atom_cache::put(crate::node_tables::this_node().0);
-        arinsal_term::tuple2_at(scratch.as_mut_ptr(), Term::atom(name), node)
+        arinsal_term::raw::Uninit::from(&mut scratch[..]).tuple2_at(Term::atom(name), node)
     });
     send_gen_exit_signal(
         sender,

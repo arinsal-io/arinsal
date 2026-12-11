@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c (receive helper), OTP-29.1.1.
 
-use super::{Ordering, Process, ReceiveHelper, SIG_HANDLE_REDS_MAX_PREFERED};
+use super::{Process, ReceiveHelper, SIG_HANDLE_REDS_MAX_PREFERED};
 use crate::psflg;
 
 impl Process {
@@ -19,7 +19,7 @@ impl Process {
         unsafe {
             let probe = crate::CP::bif_p(c_p.cast()).proc_ptr();
             loop {
-                if (*c_p).heap.abi.sig_qs.cont == 0 {
+                if (*c_p).heap.abi.sig_qs.cont.is_none() {
                     consumed_reds += 4;
                     left_reds -= 4;
                     let input = &*probe;
@@ -35,7 +35,7 @@ impl Process {
                     {
                         return (consumed_reds, ReceiveHelper::Message(message));
                     }
-                    if (*c_p).heap.abi.sig_qs.cont == 0 {
+                    if (*c_p).heap.abi.sig_qs.cont.is_none() {
                         // The wait or timeout instruction inherits ERTS_PROC_LOCK_MSGQ.
                         input.keep_receive_lock(queue);
                         return (consumed_reds, ReceiveHelper::Wait);
@@ -48,17 +48,17 @@ impl Process {
 
                 let mut reds = SIG_HANDLE_REDS_MAX_PREFERED;
                 let max_reds = left_reds.max(reds);
-                let mut state = (*c_p).heap.abi.state.load(Ordering::Relaxed);
+                let mut state = (*c_p).heap.abi.state.read_nob();
                 crate::proc_create::raw::handle_incoming(
                     c_p, &mut state, &mut reds, max_reds, true,
                 );
                 consumed_reds += reds;
                 left_reds -= reds;
 
-                if state & psflg::SUSPENDED != 0 {
+                if state.intersects(psflg::SUSPENDED) {
                     break;
                 }
-                if state & psflg::EXITING != 0 {
+                if state.intersects(psflg::EXITING) {
                     (*c_p).heap.abi.flags &= !arinsal_term::pflags::F_DELAY_GC;
                     (*c_p).heap.abi.arity = 0;
                     (*c_p).heap.abi.current = std::ptr::null();

@@ -4,9 +4,9 @@ use crate::erl_process::{
     PendingSlot, erl_trace, in_dirty_state_word, need_dirty_sig_handling, raw, sched_data_key,
 };
 use crate::*;
+use arinsal_term::PsFlg;
 use arinsal_term::erl_proc_sig_queue::ErtsSignalRun;
 use arinsal_term::message::sigtag;
-use std::sync::atomic::Ordering;
 
 /// Run `f` on the pending signal slot of the normal scheduler running the caller.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:1081-1082 (proc_queue_signal), OTP-29.1.1.
@@ -223,17 +223,17 @@ fn queue_signal_first_last_done(
     }
     let mut msgq = process.lock_msgq();
     let p_state = process.proc_state();
-    let state = p_state.load(Ordering::Relaxed);
+    let state = p_state.read_nob();
     let queue = process.sig_inq(&mut msgq);
     if force_flush {
         process.flush_buffers_locked(queue);
     } else {
         process.maybe_install_buffers_locked(state);
     }
-    if state & psflg::FREE == 0 {
+    if !state.intersects(psflg::FREE) {
         let state = process.enqueue_signals(p_state, queue, &mut run, state);
         drop(msgq);
-        process.erts_proc_notify_new_sig(state, 0);
+        process.erts_proc_notify_new_sig(state, PsFlg::EMPTY);
         return true;
     }
     drop(msgq);
@@ -349,22 +349,22 @@ pub fn erts_schedule_sched_sig_notify(pid: impl FnOnce() -> Pid, notify: SigNoti
 fn sched_sig_notify(ssnp: ErtsSchedSignalNotify) {
     sched_data_key::erts_get_scheduler_data(|esdp| {
         erts_proc_lookup_raw(esdp, ssnp.pid, |proc| {
-            let state = proc.proc_ref().proc_state().load(Ordering::Acquire);
+            let state = proc.proc_ref().proc_state().read_acqb();
             let mut nmsig = ssnp.nmsig;
             let mut msig = ssnp.msig;
             if nmsig
-                && (state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) == 0
-                    || state & psflg::ACTIVE_SYS != 0)
+                && (!state.intersects(psflg::SIG_Q | psflg::NMSG_SIG_IN_Q)
+                    || state.intersects(psflg::ACTIVE_SYS))
             {
                 // Either already handled or someone else set the active-sys flag.
                 nmsig = false;
             }
-            if msig && state & psflg::ACTIVE != 0 {
+            if msig && state.intersects(psflg::ACTIVE) {
                 // Someone else set the active flag.
                 msig = false;
             }
             if nmsig {
-                let enable = if msig { psflg::ACTIVE } else { 0 };
+                let enable = if msig { psflg::ACTIVE } else { PsFlg::EMPTY };
                 proc.proc_ref().erts_proc_notify_new_sig(state, enable);
             } else if msig {
                 proc.proc_ref().erts_proc_notify_new_message(0);
@@ -391,7 +391,7 @@ struct ErtsDirtySignalHandlerNotification {
 fn delayed_notify_dirty_signal_handler(notification: ErtsDirtySignalHandlerNotification) {
     sched_data_key::erts_get_scheduler_data(|esdp| {
         erts_proc_lookup(esdp, notification.pid, |proc| {
-            let state = proc.proc_ref().proc_state().load(Ordering::Acquire);
+            let state = proc.proc_ref().proc_state().read_acqb();
             if need_dirty_sig_handling(state) {
                 notify_dirty_signal_handler(notification.pid, state, notification.priority);
             }
@@ -405,21 +405,21 @@ fn delayed_notify_dirty_signal_handler(notification: ErtsDirtySignalHandlerNotif
 // taken with a try-lock.
 pub fn erts_internal_dirty_process_handle_signals_1(
     pid: Pid,
-    handle: impl FnOnce(&mut CP<'_>, u32) -> bool,
+    handle: impl FnOnce(&mut CP<'_>, PsFlg) -> bool,
 ) -> arinsal_term::Term {
     use arinsal_term::atoms::{BUSY, MORE, NOPROC, NORMAL, OK};
     let res = erts_proc()
         .erts_proc_lookup_raw(pid, |process| {
-            let state = process.proc_state().load(Ordering::Acquire);
+            let state = process.proc_state().read_acqb();
             if !in_dirty_state_word(state) {
                 return NORMAL;
             }
-            if state & (psflg::SIG_Q | psflg::SIG_IN_Q) == 0 {
+            if !state.intersects(psflg::SIG_Q | psflg::SIG_IN_Q) {
                 return OK;
             }
             let cell = process.try_lock_main();
-            let state = process.proc_state().load(Ordering::SeqCst);
-            let noproc = state & psflg::FREE != 0;
+            let state = process.proc_state().read_mb();
+            let noproc = state.intersects(psflg::FREE);
             let dirty = need_dirty_sig_handling(state);
             let Some(mut cell) = cell else {
                 return if noproc {
@@ -450,10 +450,14 @@ pub fn erts_internal_dirty_process_handle_signals_1(
 impl ProcRef {
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2063 (erts_proc_notify_new_sig), OTP-29.1.1.
     #[inline]
-    pub(crate) fn erts_proc_notify_new_sig(&self, mut state: u32, enable: u32) {
-        if state & (psflg::EXITING | psflg::ACTIVE_SYS) == 0 || !state & enable != 0 {
+    pub(crate) fn erts_proc_notify_new_sig(
+        &self,
+        mut state: arinsal_term::PsFlg,
+        enable: arinsal_term::PsFlg,
+    ) {
+        if !state.intersects(psflg::EXITING | psflg::ACTIVE_SYS) || (!state).intersects(enable) {
             state = self
-                .active_sys_enqueue(None, enable, Some(state), psflg::FREE)
+                .active_sys_enqueue(None, enable, state, psflg::FREE)
                 .state;
         }
         if in_dirty_state_word(state) {
@@ -465,9 +469,9 @@ impl ProcRef {
     // OTP-29.1.1. MSGQ orders the state load after a receiver that cleared ACTIVE to wait.
     #[inline]
     pub(crate) fn erts_proc_notify_new_message(&self, locks: ErtsProcLocks) {
-        let state = self.proc_state().load(Ordering::Relaxed);
-        if state & psflg::ACTIVE == 0 {
-            self.schedule_process(Some(state), locks);
+        let state = self.proc_state().read_nob();
+        if !state.intersects(psflg::ACTIVE) {
+            self.schedule_process(state, locks);
         }
         if need_dirty_sig_handling(state) {
             self.erts_ensure_dirty_proc_signals_handled(state, None, locks);
@@ -477,24 +481,29 @@ impl ProcRef {
 
 /// Send the target pid to the dirty sys process for its priority.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:979 (notify_dirty_signal_handler), OTP-29.1.1.
-fn notify_dirty_signal_handler(pid: Pid, state: u32, priority: Option<Priority>) {
-    debug_assert_ne!(state & (psflg::DIRTY_WORK | psflg::DIRTY_RUNNING), 0);
+fn notify_dirty_signal_handler(pid: Pid, state: arinsal_term::PsFlg, priority: Option<Priority>) {
+    debug_assert!(state.intersects(psflg::DIRTY_WORK | psflg::DIRTY_RUNNING));
     let Some(handlers) = raw::dirty_signal_handlers() else {
         return;
     };
     let priority = priority.unwrap_or_else(|| Priority::from_index(psflg::usr_prio(state) as u8));
     let handler = handlers.for_priority(priority);
     let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
-    let mut message = erts_alloc_message_term(pid.into());
-    message.set_from(from);
-    handler.erts_queue_proc_message(0, from, message, None, None);
+    crate::erts_queue_message(
+        handler,
+        0,
+        crate::erts_alloc_message(0),
+        pid.into(),
+        from,
+        None,
+    );
 }
 impl Process {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:1039
     // (erts_ensure_dirty_proc_signals_handled), OTP-29.1.1.
     pub(crate) fn erts_ensure_dirty_proc_signals_handled(
         &self,
-        state: u32,
+        state: arinsal_term::PsFlg,
         priority: Option<Priority>,
         locks: ErtsProcLocks,
     ) {

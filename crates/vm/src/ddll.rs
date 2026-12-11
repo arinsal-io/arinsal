@@ -21,7 +21,6 @@ use arinsal_term::{HeapReservation, Term, TermBuilder, TermKind, atoms, global_a
 
 use crate::Process;
 use crate::natives::bif::erts_bif_prep_error;
-use crate::process::Message;
 
 const FL_KILL_PORTS: u32 = 1;
 /// `ERL_FL_CONSISTENT_MASK`.
@@ -379,32 +378,27 @@ fn notify_proc(
     let words =
         6 + 3 + name_words + error.map_or(0, |(_, atom)| if atom.is_some() { 3 } else { 6 });
     scheduler.with_proc_lookup_raw(to, |receiver| {
-        Message::alloc_message_heap(
-            receiver,
-            None,
-            from,
-            words,
-            |heap| {
-                let name = arinsal_term::copy_struct(name, heap, name_words);
-                let mut builder = TermBuilder::new(heap);
-                let reference = builder.local_ref(crate::unique::ordinary_ref_words(reference));
-                let tag = if let Some((code, atom)) = error {
-                    let error = atom.unwrap_or_else(|| {
-                        builder.tuple2(
-                            Term::atom(atoms::OPEN_ERROR),
-                            Term::small(i64::from(code)).expect("driver error code fits a small"),
-                        )
-                    });
-                    builder.tuple2(tag, error)
-                } else {
-                    tag
-                };
-                builder.tuple5(kind, reference, Term::atom(atoms::DRIVER), name, tag)
-            },
-            |node, locks| {
-                scheduler.erts_queue_message(receiver, locks, node);
-            },
-        );
+        let mut rp_locks = 0;
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(receiver, &mut rp_locks, words);
+        let msg = hp.build(&mut mp, words, |heap| {
+            let name = arinsal_term::copy_struct(name, heap, name_words);
+            let mut builder = TermBuilder::new(heap);
+            let reference = builder.local_ref(crate::unique::ordinary_ref_words(reference));
+            let tag = if let Some((code, atom)) = error {
+                let error = atom.unwrap_or_else(|| {
+                    builder.tuple2(
+                        Term::atom(atoms::OPEN_ERROR),
+                        Term::small(i64::from(code)).expect("driver error code fits a small"),
+                    )
+                });
+                builder.tuple2(tag, error)
+            } else {
+                tag
+            };
+            builder.tuple5(kind, reference, Term::atom(atoms::DRIVER), name, tag)
+        });
+        crate::erts_queue_message(receiver, rp_locks, mp, msg, from, None);
+        drop(hp);
     });
 }
 

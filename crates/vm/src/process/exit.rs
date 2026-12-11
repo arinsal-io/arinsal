@@ -40,7 +40,7 @@ impl Process {
                             let table = shared.write();
                             if table.owner() == owner
                                 && let Some(mut table) =
-                                    crate::natives::ets::give_away_to_heir(esdp, c_p, shared, table)
+                                    crate::natives::ets::give_away_to_heir(c_p, shared, table)
                             {
                                 table.mark_deleted();
                                 let mut table = crate::db::Db::remove_named_tab(shared, table);
@@ -435,13 +435,19 @@ impl Process {
     // Port of erts/emulator/beam/erl_gc.c:780-782 (garbage_collect: `state & ERTS_PSFLG_EXITING`),
     // OTP-29.1.1.
     pub(crate) fn erts_c_p_state_exiting(&self) -> bool {
-        self.heap.abi.state.load(Ordering::Relaxed) & crate::psflg::EXITING != 0
+        self.heap
+            .abi
+            .state
+            .read_nob()
+            .intersects(crate::psflg::EXITING)
     }
 
     /// `ERTS_PROC_IS_EXITING(c_p)`: EXITING or FREE in `c_p->state`.
     // Port of erts/emulator/beam/erl_process.h (ERTS_PROC_IS_EXITING), OTP-29.1.1.
     pub(crate) fn erts_proc_is_exiting(c_p: &crate::Process) -> bool {
-        c_p.proc_state().load(Ordering::Acquire) & (crate::psflg::EXITING | crate::psflg::FREE) != 0
+        c_p.proc_state()
+            .read_acqb()
+            .intersects(crate::psflg::EXITING | crate::psflg::FREE)
     }
 }
 
@@ -455,7 +461,12 @@ impl crate::CP<'_> {
         debug_assert!(reason.is_pointer() || (reason.is_immed() && !reason.is_non_value()));
         // erl_process.c:14186: a system process (the first process and the
         // erl_system_process_otp ones) that terminates brings the node down.
-        if self.heap().abi.static_flags & crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC != 0 {
+        if self
+            .heap()
+            .abi
+            .static_flags
+            .intersects(crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC)
+        {
             let mut slogan = b"System process ".to_vec();
             arinsal_arith::printf_term::erts_printf_t(&mut slogan, self.process().id(), -1);
             slogan.extend_from_slice(b" terminated: ");
@@ -492,7 +503,7 @@ impl crate::CP<'_> {
                 }
             });
             let xstate = &process.process().heap.abi.xstate;
-            crate::code_ix::reject_code_permissions(xstate, xstate.load(Ordering::Relaxed));
+            crate::code_ix::reject_code_permissions(xstate, xstate.read_nob());
             // erl_process.c:14221: the exit trace is emitted only when F_TRACE_PROCS is set.
             crate::trace::trace_proc(process.process(), arinsal_term::atoms::EXIT, &[reason]);
             // erl_process.c:14227 (`p->u.terminate = NULL`): the continuation state starts on the

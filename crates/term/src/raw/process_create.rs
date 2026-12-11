@@ -8,7 +8,7 @@ use crate::Term;
 use crate::heap::{ErtsFrameLayout, NativeAbi, erts_frame_layout};
 use crate::ptab::ErtsPTabElementCommon;
 use arinsal_alloc::typed::ErtsAlcType;
-use std::sync::atomic::{AtomicPtr, AtomicU32};
+use std::sync::atomic::AtomicPtr;
 
 /// `CP_SIZE`: the words `erl_create_process` reserves at the top of the new stack.
 // Port of erts/emulator/beam/erl_process.c:12599 (`p->stop = p->hend - CP_SIZE`), OTP-29.1.1.
@@ -45,17 +45,19 @@ pub struct SpawnedHeap {
 pub unsafe fn early_init_process_struct(
     abi: *mut NativeAbi,
     id: u64,
-    state: u32,
-    run_queue: *mut (),
+    state: crate::PsFlg,
+    run_queue: *mut crate::ErtsRunQueueHead,
 ) {
     // SAFETY: the caller owns the unpublished block; every field is written once, in place.
     unsafe {
         ErtsPTabElementCommon::init_id(&raw mut (*abi).common, id);
-        (&raw mut (*abi).xstate).write(AtomicU32::new(0));
-        (&raw mut (*abi).dirty_sys_tasks).write(std::ptr::null_mut());
+        (&raw mut (*abi).xstate).write(crate::ErtsPxsState::new(crate::PxsFlg::EMPTY));
+        (&raw mut (*abi).dirty_sys_tasks).write(std::cell::UnsafeCell::new(
+            crate::erl_process_sys_task::DirtySysTasks::EMPTY,
+        ));
         (&raw mut (*abi).run_queue).write(AtomicPtr::new(run_queue));
         (&raw mut (*abi).sig_inq_buffers).write(crate::erl_proc_sig_queue::BufferArraySlot::new());
-        (&raw mut (*abi).state).write(AtomicU32::new(state));
+        (&raw mut (*abi).state).write(crate::ErtsPsState::new(state));
         // `erts_proc_lock_init(proc)`: every lock is held by the creator.
         (&raw mut (*abi).lock).write(crate::erl_process_lock::ErtsProcLock::new());
     }

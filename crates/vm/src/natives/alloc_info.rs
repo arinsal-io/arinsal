@@ -151,22 +151,28 @@ fn send_alloc_info_reply(request: &ErtsAllocInfoReq) {
         + reply_entries_words(&entries);
     // Pass 2: single message heap via erts_alloc_message_heap and direct build.
     let current = (ix == request.requester).then(|| request.proc.ptr().as_non_null().as_ptr());
-    super::Message::alloc_message_heap(
+    let mut rp_locks = if current.is_some() {
+        crate::ERTS_PROC_LOCK_MAIN
+    } else {
+        0
+    };
+    let (mut mp, mut hp) = crate::erts_alloc_message_heap(&request.proc, &mut rp_locks, hsz);
+    let msg = hp.build(&mut mp, hsz, |hp| {
+        let mut builder = TermBuilder::new(hp);
+        let reference = request.iref.make_ref(&mut builder);
+        let ai_list = bld_allocator_entries(&mut builder, &entries);
+        let ix_term = builder.int_from_u64(ix as u64);
+        builder.tuple3(reference, ix_term, ai_list)
+    });
+    crate::erts_queue_message(
         &request.proc,
-        current,
+        rp_locks,
+        mp,
+        msg,
         Term::atom(atoms::SYSTEM),
-        hsz,
-        |hp| {
-            let mut builder = TermBuilder::new(hp);
-            let reference = request.iref.make_ref(&mut builder);
-            let ai_list = bld_allocator_entries(&mut builder, &entries);
-            let ix_term = builder.int_from_u64(ix as u64);
-            builder.tuple3(reference, ix_term, ai_list)
-        },
-        |node, locks| {
-            crate::erl_process::erts_scheduler().erts_queue_message(&request.proc, locks, node);
-        },
+        None,
     );
+    drop(hp);
 }
 
 // Port of erts/emulator/beam/erl_alloc.c:3381-3426 (erts_request_alloc_info), OTP-29.1.1.

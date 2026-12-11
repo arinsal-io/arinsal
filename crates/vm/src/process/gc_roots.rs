@@ -318,10 +318,10 @@ impl Process {
         use crate::proc_create::raw;
 
         let flags = raw::process_flags_word(c_p);
-        if flags & (F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) == 0 {
+        if !flags.intersects(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
             return;
         }
-        if flags & F_DIRTY_MAJOR_GC != 0 {
+        if flags.intersects(F_DIRTY_MAJOR_GC) {
             // F_NEED_FULLSWEEP.
             raw::set_process_flag(c_p, arinsal_term::pflags::F_NEED_FULLSWEEP, true);
         }

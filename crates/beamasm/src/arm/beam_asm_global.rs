@@ -503,10 +503,7 @@ impl BeamGlobalAssembler {
         code.emit(|e| {
             e.str_uoff(ARG3, C_P, PROCESS_I)?;
             e.ldr_uoff(TMP1, C_P, offsets.state)?;
-            e.tst_imm(
-                TMP1,
-                u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
-            )
+            e.tst_imm(TMP1, u64::from(arinsal_term::psflg::EXITING.bits()))
         });
         code.b_cond(Cond::Eq, not_exiting);
         code.adr(tmp1_x, process_exit);
@@ -669,10 +666,7 @@ impl BeamGlobalAssembler {
             // emit_leave_runtime_frame.
             e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)?;
             e.ldr_uoff(TMP1, C_P, state)?;
-            e.tst_imm(
-                TMP1,
-                u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
-            )
+            e.tst_imm(TMP1, u64::from(arinsal_term::psflg::EXITING.bits()))
         });
         code.b_cond(Cond::Ne, do_schedule);
         code.emit(|e| e.ret(Gpr::x(30)));
@@ -706,10 +700,7 @@ impl BeamGlobalAssembler {
         crate::raise_frag::leave_runtime_frame(code);
         code.emit(|e| {
             e.ldr_uoff(TMP1, C_P, state)?;
-            e.tst_imm(
-                TMP1,
-                u64::from(crate::common::process_offsets::ERTS_PSFLG_EXITING),
-            )
+            e.tst_imm(TMP1, u64::from(arinsal_term::psflg::EXITING.bits()))
         });
         code.b_cond(Cond::Ne, do_schedule);
         code.emit(|e| e.ret(Gpr::x(30)));

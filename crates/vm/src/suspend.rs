@@ -32,9 +32,7 @@ const COUNT_MASK: usize = ACTIVE - 1;
 pub(crate) fn suspended_bit(pid: Pid) -> bool {
     crate::erl_process::erts_scheduler_if_started()
         .and_then(|scheduler| {
-            scheduler.with_proc_state(pid, |state| {
-                state.load(Ordering::Acquire) & psflg::SUSPENDED != 0
-            })
+            scheduler.with_proc_state(pid, |state| state.read_acqb().intersects(psflg::SUSPENDED))
         })
         .unwrap_or(false)
 }
@@ -175,9 +173,9 @@ pub(crate) fn erts_proc_sig_send_sync_suspend(
                 arinsal_term::atoms::EXITED
             }),
         );
-        reply.set_from(from);
-        p.proc_ptr()
-            .erts_queue_proc_message(crate::ERTS_PROC_LOCK_MAIN, from, reply, None, None);
+        let msg = reply.message_words().term;
+        let c_p = p.proc_ptr();
+        crate::erts_queue_message(&c_p, crate::ERTS_PROC_LOCK_MAIN, reply, msg, from, None);
     }
 }
 
@@ -250,7 +248,7 @@ pub(crate) fn resume_self(p: &mut crate::CP<'_>) -> bool {
 // (debug_bp_finisher), OTP-29.1.1.
 pub(crate) fn erts_resume_kept(p: crate::ProcRef) {
     let mut status = p.lock_status();
-    if p.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+    if !p.proc_state().read_nob().intersects(psflg::EXITING) {
         crate::erl_process::erts_scheduler().erts_resume_process_locked(&p, &mut status);
     }
 }

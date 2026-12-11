@@ -19,6 +19,7 @@ pub mod erl_iolist;
 pub mod erl_nfunc_sched;
 pub mod erl_proc_sig_queue;
 pub mod erl_process_dict;
+pub mod erl_process_h;
 pub mod erl_process_lock;
 pub mod erl_process_psd;
 pub mod erl_process_sys_task;
@@ -73,6 +74,10 @@ pub use copy::{
 };
 pub use erl_init::{ExitMode, erts_exit, intern_erl_init_atoms, intern_erl_init_atoms_into};
 pub use erl_init_nif_atoms::{intern_erl_init_on_load_atoms, intern_erl_init_on_load_atoms_into};
+pub use erl_process_h::{
+    ERTS_STC_FLG_SHADOW_PROC, ERTS_STC_FLG_SYSTEM_PROC, ErtsPsState, ErtsPxsState, PFlags, PsFlg,
+    PxsFlg, StcFlags, pflags, psflg, pxsflg,
+};
 pub use fun::{
     ERTS_ADDRESSV_SIZE, ERTS_NUM_CODE_IX, ERTS_SAVE_CALLS_CODE_IX, EXPORT_INFO_OFFSET,
     EXPORT_MFA_OFFSET, EXPORT_TRAMPOLINE_OP_OFFSET, ErtsCodeInfo, ErtsCodeMfa, ErtsDispatchable,
@@ -105,17 +110,16 @@ pub use hash::{
     phash2_range, trapping_make_hash2,
 };
 pub use heap::{
-    CP_WORDS, ConsHeapChain, ConsListBuilder, DummyHeapFactory, ERTS_STC_FLG_SHADOW_PROC,
-    ErlOffHeap, ErtsFrameLayout, ErtsSignalPrivQueues, FrameLayout, HAllocReservation, HeapAlloc,
-    HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark, HeapFragsFactory,
-    HeapReservation, HeapReservationState, IovecSegment, LiteralArea, LiteralFragments,
-    MfaLocation, NO_FRAME_POINTER_SHIFT, NativeAbi, NifCallSaved, OffHeapThing, ProcessHeap,
-    S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory, TemporaryTermBuffer,
-    TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, erts_cp_size, erts_debug_foreach_off_heap,
-    erts_extracted_bitstring_size, erts_frame_layout, flat_key_cmp, heap_bits_size, make_tuple,
-    map1_at, map2_at, map3_at, move_literal_entries, native_record_literal_words,
-    neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, psflg, pxsflg, s_redzone, s_reserved,
-    set_erts_frame_layout, tuple_in, tuple2_at, tuple3_at, tuple4_at,
+    CP_WORDS, ConsHeapChain, ConsListBuilder, DummyHeapFactory, ErlOffHeap, ErtsFrameLayout,
+    ErtsRunQueueHead, ErtsSchedulerDataHead, ErtsSignalPrivQueues, FrameLayout, HAllocReservation,
+    HeapAlloc, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark,
+    HeapFragsFactory, HeapReservation, HeapReservationState, IovecSegment, LiteralArea,
+    LiteralFragments, MfaLocation, NO_FRAME_POINTER_SHIFT, NativeAbi, NifCallSaved, OffHeapThing,
+    ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory,
+    TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, erts_cp_size,
+    erts_debug_foreach_off_heap, erts_extracted_bitstring_size, erts_frame_layout, flat_key_cmp,
+    heap_bits_size, make_tuple, move_literal_entries, native_record_literal_words, s_redzone,
+    s_reserved, set_erts_frame_layout, tuple_in,
 };
 pub use identity::{Identity, RefKind};
 pub use index_table::{
@@ -127,7 +131,6 @@ pub use literal::{
     literal_area,
 };
 pub use raw::writable_bytes_mut;
-pub use raw::write_heap_bitstring;
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 
 pub use node_table::{
@@ -152,7 +155,7 @@ pub use raw::magic_bin::{
     ExclusiveMagicPayload, MAGIC_BIN_DATA_OFFSET, MagicBin, MagicBinPtr, MagicDestructor,
     MagicPayload, MagicRef, ZeroCountMagicBin,
 };
-pub use raw::{boxed_object_words, cons_at, erts_bin_bytes_to_list};
+pub use raw::{boxed_object_words, erts_bin_bytes_to_list};
 pub use record::{
     RecordRef, RecordSnapshot, record_map_pairs, term_sequence, term_sequence_frames,
     term_sequence_small,

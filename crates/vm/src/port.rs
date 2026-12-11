@@ -330,26 +330,23 @@ fn deliver_result(
             && crate::trace::is_port_handle_traced_fl(&scope, crate::trace::SEND)
         {
             let mut hp = [0; 3];
-            let message = arinsal_term::tuple2_at(hp.as_mut_ptr(), port, result);
+            let message = arinsal_term::raw::Uninit::from(&mut hp[..]).tuple2_at(port, result);
             trace_port_send(scope, to, message, receiver.is_some());
         }
         if let Some(receiver) = receiver {
-            Message::alloc_message_heap(
-                receiver,
-                None,
-                port,
-                3,
-                |heap| TermBuilder::new(heap).tuple2(port, result),
-                |node, locks| {
-                    scheduler.erts_queue_message(receiver, locks, node);
-                },
-            );
+            let mut rp_locks = 0;
+            let (mut mp, mut hp) = crate::erts_alloc_message_heap(receiver, &mut rp_locks, 3);
+            let msg = hp.build(&mut mp, 3, |heap| {
+                TermBuilder::new(heap).tuple2(port, result)
+            });
+            crate::erts_queue_message(receiver, rp_locks, mp, msg, port, None);
+            drop(hp);
         }
     };
     if scheduler
         .with_proc_lookup_raw(to, |receiver| {
-            let state = receiver.proc_state().load(Ordering::Acquire);
-            deliver((state & crate::psflg::EXITING == 0).then_some(receiver));
+            let state = receiver.proc_state().read_acqb();
+            deliver((!state.intersects(crate::psflg::EXITING)).then_some(receiver));
         })
         .is_none()
     {
@@ -365,7 +362,8 @@ fn connected_message(handle: Port, to: Pid, deliver: bool) {
         deliver_result(scheduler, handle.id(), to, connected, Some(handle));
     } else if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND) {
         let mut hp = [0; 3];
-        let message = arinsal_term::tuple2_at(hp.as_mut_ptr(), handle.id(), Term::atom(connected));
+        let message = arinsal_term::raw::Uninit::from(&mut hp[..])
+            .tuple2_at(handle.id(), Term::atom(connected));
         trace_port_send(handle, to, message, true);
     }
 }
@@ -744,7 +742,11 @@ pub(crate) fn driver_report_exit(handle: Port, id: Term, status: i64) {
     let scheduler = handle.scheduler();
     let to = handle.owner_pid();
     scheduler.with_proc_lookup_raw(to, |receiver| {
-        if receiver.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
+        if receiver
+            .proc_state()
+            .read_acqb()
+            .intersects(crate::psflg::EXITING)
+        {
             return;
         }
         let build = |heap: &mut MessageHeapBuilder<'_>| {
@@ -755,18 +757,24 @@ pub(crate) fn driver_report_exit(handle: Port, id: Term, status: i64) {
             );
             builder.tuple2(id, event)
         };
-        let queue = |node, locks| {
-            scheduler.erts_queue_message(receiver, locks, node);
-        };
-        if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND) {
-            let node = Message::alloc_message_fragment(id, 6, false, |fragment| {
-                fragment.build_message_heap(build)
-            });
-            trace_port_send(handle, to, node.message_words().term, true);
-            queue(node, 0);
+        // `erts_alloc_message_heap(trace_send ? NULL : rp, &rp_locks, 6, ..)`: no receiver
+        // selects a message buffer.
+        let trace_send = crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND);
+        let mut rp_locks = 0;
+        let (mut mp, mut hp) = if trace_send {
+            (
+                crate::erl_message::in_message_fragment(6, false),
+                crate::MessageHp::InMessage,
+            )
         } else {
-            Message::alloc_message_heap(receiver, None, id, 6, build, queue);
+            crate::erts_alloc_message_heap(receiver, &mut rp_locks, 6)
+        };
+        let msg = hp.build(&mut mp, 6, build);
+        if trace_send {
+            trace_port_send(handle, to, msg, true);
         }
+        crate::erts_queue_message(receiver, rp_locks, mp, msg, id, None);
+        drop(hp);
     });
 }
 

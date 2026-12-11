@@ -7,7 +7,6 @@
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ErtsCodePtr;
 use arinsal_term::Term;
-use std::sync::atomic::Ordering;
 
 /// `dsend_continue_trap_export` (bif.c).
 static DSEND_CONTINUE_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
@@ -193,10 +192,10 @@ pub(crate) extern "C" fn await_exit_trap_0(
     let p = &mut crate::CP::bif_p(c_p);
     let mut reds = p.heap().abi.fcalls;
     let max_reds = reds;
-    let mut state = p.heap().abi.state.load(Ordering::Relaxed);
+    let mut state = p.heap().abi.state.read_nob();
     crate::proc_create::raw::handle_incoming(p.as_ptr(), &mut state, &mut reds, max_reds, true);
     crate::natives::bif::bump_reds(p, reds.max(0));
-    if state & crate::psflg::EXITING != 0 {
+    if state.intersects(crate::psflg::EXITING) {
         return p.erts_bif_exited();
     }
     crate::bif_traps::vbump_all_reds(p);

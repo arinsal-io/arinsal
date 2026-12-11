@@ -9,7 +9,6 @@ use crate::common::bs::{
     beam_jit_bsc_combine_segments, beam_jit_bsc_init, update_bsc_reason_info,
 };
 use crate::common::process;
-use crate::common::process_offsets::ERTS_PSFLG_EXITING;
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::{raw, rt::addr};
@@ -483,7 +482,7 @@ impl BeamModuleAssembler {
                 }
                 self.code.emit(|e| {
                     e.ldr_uoff(Gpr::w(8), C_P, process::STATE as u32)?;
-                    e.tst_imm(Gpr::w(8), u64::from(ERTS_PSFLG_EXITING))
+                    e.tst_imm(Gpr::w(8), u64::from(arinsal_term::psflg::EXITING.bits()))
                 });
                 self.code
                     .b_cond(Cond::Eq, error.expect("append operand error"));

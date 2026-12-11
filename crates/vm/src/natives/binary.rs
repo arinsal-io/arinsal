@@ -15,10 +15,9 @@ use crate::natives::bif::{bif_badarg, bif_trap_export, bif_yield, erts_bif_prep_
 use crate::natives::erl_arith::is_integer;
 use crate::natives::erl_bif_lists::{bif_reds_left, create_trap_state};
 use arinsal_beamasm::ProcessHeader;
+use arinsal_term::raw::BinRef;
 use arinsal_term::{ErtsCodePtr, ProcessHeapHandle, TermBuilder};
-use arinsal_term::{
-    Term, cons_at, erts_bin_bytes_to_list, erts_extracted_bitstring_size, heap_bits_size, tuple2_at,
-};
+use arinsal_term::{Term, erts_bin_bytes_to_list, erts_extracted_bitstring_size, heap_bits_size};
 
 static BINARY_TO_LIST_CONTINUE_EXPORT: crate::export::ExportStatic =
     crate::export::ExportStatic::new();
@@ -63,13 +62,6 @@ struct ErtsB2LState {
 }
 
 type B2lHolder = TrapContext<ErtsB2LState>;
-
-/// `HAlloc(p, words)`: young heap, else a heap fragment (`erts_heap_alloc`).
-// Port of erts/emulator/beam/erl_vm.h:154-162 (HAlloc), OTP-29.1.1.
-#[inline(always)]
-fn halloc(p: &mut crate::CP<'_>, words: usize) -> *mut u64 {
-    p.heap_mut().alloc_halloc(words)
-}
 
 /// `term_to_Uint`: a non-negative small or big integer that fits a word.
 fn term_to_uint(term: Term) -> Option<usize> {
@@ -262,7 +254,7 @@ pub(crate) extern "C" fn binary_to_list_1(
     if yield_now {
         return bif_yield(p, crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_1, &[bin]);
     }
-    let hp = halloc(p, 2 * size);
+    let hp = p.heap_mut().halloc(2 * size).into_bin_list_cursor(size);
     binary_to_list(p, hp, Term::NIL, base, size, bitoffs, reds_left, one_chunk)
 }
 
@@ -301,7 +293,10 @@ pub(crate) extern "C" fn binary_to_list_3(
     }
     let extracted = stop - start + 1;
     let base = base.wrapping_add(offset / 8).wrapping_add(start - 1);
-    let hp = halloc(p, 2 * extracted);
+    let hp = p
+        .heap_mut()
+        .halloc(2 * extracted)
+        .into_bin_list_cursor(extracted);
     binary_to_list(
         p,
         hp,
@@ -323,9 +318,10 @@ pub(crate) extern "C" fn bitstring_to_list_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
-    let Some((bytes, offset, size)) = arinsal_term::raw::erts_get_bitstring(bin) else {
+    let Ok(source) = BinRef::try_from(bin) else {
         return bif_badarg(c_p);
     };
+    let size = source.bit_len();
     if size == 0 {
         return Term::NIL;
     }
@@ -337,20 +333,20 @@ pub(crate) extern "C" fn bitstring_to_list_1(
     }
     let last_size = size % 8;
     let (hp, tail) = if last_size == 0 {
-        (halloc(p, 2 * cells), Term::NIL)
+        (p.heap_mut().halloc(2 * cells), Term::NIL)
     } else {
-        let mut hp = halloc(p, heap_bits_size(last_size) + 2 * cells);
-        let last = arinsal_term::raw::erts_build_heap_sub_bitstring(
-            hp as usize,
-            bytes as usize,
-            offset + size - last_size,
-            last_size,
-        );
-        hp = hp.wrapping_add(heap_bits_size(last_size));
-        let tail = cons_at(hp, last, Term::NIL);
-        hp = hp.wrapping_add(2);
-        (hp, tail)
+        let last_words = heap_bits_size(last_size);
+        let (last, hp) = p
+            .heap_mut()
+            .halloc(last_words + 2 * cells)
+            .split_at(last_words);
+        let last = last.build_sub_bitstring(source, size - last_size, last_size);
+        let (tail, hp) = hp.split_at(2);
+        (hp, tail.cons_at(last, Term::NIL))
     };
+    let hp = hp.into_bin_list_cursor(size / 8);
+    let offset = source.start_bit();
+    let bytes = source.window().as_ptr();
     binary_to_list(
         p,
         hp,
@@ -372,33 +368,19 @@ pub(crate) extern "C" fn split_binary_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin, at] = crate::bif_table::bif_args::<2>(reg);
-    if let (Some(b), Some(split_at)) = (
-        arinsal_term::raw::erts_get_bitstring_ref(bin),
-        term_to_uint(at),
-    ) && split_at <= b.size / 8
+    if let (Ok(source), Some(split_at)) = (BinRef::try_from(bin), term_to_uint(at))
+        && split_at <= source.bit_len() / 8
     {
         let split_at = split_at * 8;
-        let heap_size = erts_extracted_bitstring_size(split_at)
-            + erts_extracted_bitstring_size(b.size - split_at)
-            + 3;
-        let mut hp = halloc(p, heap_size);
-        let left = crate::raw::erl_bits::erts_build_sub_bitstring(
-            &raw mut hp,
-            b.br_flags,
-            b.br,
-            b.base,
-            b.offset as u64,
-            split_at as u64,
-        );
-        let right = crate::raw::erl_bits::erts_build_sub_bitstring(
-            &raw mut hp,
-            b.br_flags,
-            b.br,
-            b.base,
-            (b.offset + split_at) as u64,
-            (b.size - split_at) as u64,
-        );
-        return tuple2_at(hp, left, right);
+        let right_size = source.bit_len() - split_at;
+        let left_words = erts_extracted_bitstring_size(split_at);
+        let right_words = erts_extracted_bitstring_size(right_size);
+        let hp = p.heap_mut().halloc(left_words + right_words + 3);
+        let (left, hp) = hp.split_at(left_words);
+        let left = left.build_sub_bitstring(source, 0, split_at);
+        let (right, tuple) = hp.split_at(right_words);
+        let right = right.build_sub_bitstring(source, split_at, right_size);
+        return tuple.tuple2_at(left, right);
     }
     bif_badarg(c_p)
 }
@@ -409,7 +391,7 @@ pub(crate) extern "C" fn split_binary_2(
 #[inline(always)]
 fn binary_to_list(
     p: &mut crate::CP<'_>,
-    hp: *mut u64,
+    hp: usize,
     tail: Term,
     bytes: *const u8,
     size: usize,
@@ -419,7 +401,7 @@ fn binary_to_list(
 ) -> Term {
     if one_chunk {
         bump_reds(p, b2l_bump_reds(size));
-        return erts_bin_bytes_to_list(tail, hp as usize, bytes as usize, size, bitoffs);
+        return erts_bin_bytes_to_list(tail, hp, bytes as usize, size, bitoffs);
     }
     binary_to_list_trapped(p, hp, tail, bytes, size, bitoffs, reds_left)
 }
@@ -428,7 +410,7 @@ fn binary_to_list(
 #[inline(never)]
 fn binary_to_list_trapped(
     p: &mut crate::CP<'_>,
-    hp: *mut u64,
+    hp: usize,
     tail: Term,
     bytes: *const u8,
     size: usize,
@@ -437,7 +419,7 @@ fn binary_to_list_trapped(
 ) -> Term {
     let sp = ErtsB2LState {
         res: tail,
-        hp: hp as usize,
+        hp,
         bytes: bytes as usize,
         size,
         bitoffs,

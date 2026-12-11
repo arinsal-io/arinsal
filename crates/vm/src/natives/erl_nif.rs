@@ -288,7 +288,7 @@ fn current_proc(env: *const arinsal_nif::ErlNifEnv) -> Option<std::ptr::NonNull<
 
 /// `erts_atomic32_read_bset_nob(&proc->state, DIRTY_CPU_PROC | DIRTY_IO_PROC, flag)` on the
 /// state word of the process running on this normal scheduler.
-pub(crate) fn bset_running_dirty_psflg(c_p: &mut crate::CP<'_>, flag: u32) {
+pub(crate) fn bset_running_dirty_psflg(c_p: &mut crate::CP<'_>, flag: arinsal_term::PsFlg) {
     crate::natives::raw::bset_proc_dirty_psflg(c_p.as_ptr(), flag);
 }
 
@@ -302,7 +302,7 @@ fn schedule(
     module: Option<Term>,
     func_name: Term,
     argv: (*const Term, usize),
-    dirty_flag: Option<u32>,
+    dirty_flag: Option<arinsal_term::PsFlg>,
 ) -> Term {
     let Some(reg) = crate::erts_get_scheduler_data(|esdp| {
         (!esdp.current_nif.get().is_null())
@@ -356,12 +356,12 @@ fn schedule_locked(
     module: Option<Term>,
     func_name: Term,
     argv: (*const Term, usize),
-    dirty_flag: Option<u32>,
+    dirty_flag: Option<arinsal_term::PsFlg>,
 ) -> Term {
     // erts_inspect_frame(c_p->stop, &caller): the continuation on top of the stack.
     let caller = crate::natives::raw::nfunc_caller(c_p);
     let mfa = crate::natives::raw::nfunc_current(c_p);
-    let arity = crate::natives::raw::code_mfa(mfa as usize).arity;
+    let arity = crate::natives::raw::code_mfa(mfa).arity;
     let nep =
         crate::erl_nfunc_sched::erts_get_proc_nfunc(crate::natives::raw::nfunc_psd(c_p), arity)
             .as_ptr();
@@ -376,17 +376,12 @@ fn schedule_locked(
     let used_proc = crate::natives::raw::used_proc(proc);
     crate::erl_nfunc_sched::erts_nfunc_schedule(
         crate::erl_nfunc_sched::nfunc_at(nep),
-        Some((
-            saved,
-            crate::natives::raw::code_mfa(mfa as usize),
-            caller,
-            mfa,
-        )),
+        Some((saved, crate::natives::raw::code_mfa(mfa), caller, mfa)),
         used_proc,
         reg,
         (instr, direct_fp, indirect_fp),
         (
-            module.unwrap_or_else(|| crate::natives::raw::code_mfa(mfa as usize).module),
+            module.unwrap_or_else(|| crate::natives::raw::code_mfa(mfa).module),
             func_name,
         ),
         argv,
@@ -479,16 +474,16 @@ extern "C" fn dirty_nif_exception(
 // into code laid out like an `ErtsNativeFunc`, whose `func` is the dirty NIF.
 fn static_schedule_dirty_nif(
     env: *mut arinsal_nif::ErlNifEnv,
-    dirty_psflg: u32,
+    dirty_psflg: arinsal_term::PsFlg,
     argc: std::ffi::c_int,
     argv: *const Term,
 ) -> Term {
     let Some(proc) = current_proc(env) else {
         return Term::NON_VALUE;
     };
-    let current = crate::natives::raw::nfunc_current(proc.as_ptr()) as usize;
+    let current = crate::natives::raw::nfunc_current(proc.as_ptr());
     let mfa = crate::natives::raw::code_mfa(current);
-    let fp = crate::erl_nfunc_sched::container_func(current);
+    let fp = crate::erl_nfunc_sched::container_func(current.addr());
     schedule(
         env,
         fp,
@@ -607,10 +602,8 @@ pub(crate) fn erts_call_dirty_nif<'p>(
         &mut env,
         crate::proc_create::raw::code_i(&c_p),
     );
-    c_p.state().fetch_and(
-        !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC),
-        Ordering::SeqCst,
-    );
+    c_p.state()
+        .read_band_mb(!(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC));
     let argv = crate::process::erts_dirty_sched_x_reg_array(|reg| reg.as_mut_ptr());
     let env_head = env.as_nif_env_head();
     assert!(esdp.current_nif.replace(env_head).is_null());
@@ -650,7 +643,7 @@ pub(crate) fn erts_call_dirty_nif<'p>(
     assert_eq!(esdp.current_nif.replace(std::ptr::null()), env_head);
     let mut c_p = crate::process::CP::new(process, &mut main);
     debug_assert_eq!(real_process(shadow), c_p.as_ptr());
-    let exiting = c_p.state().load(Ordering::Acquire) & psflg::EXITING != 0;
+    let exiting = c_p.state().read_acqb().intersects(psflg::EXITING);
     if !exiting {
         let freason = env.process_heap().abi.exc.freason;
         if !env.exception_thrown() && result.is_non_value() && freason != arinsal_term::exc::TRAP {

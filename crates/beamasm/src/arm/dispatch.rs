@@ -565,7 +565,9 @@ fn emit_gc_desired_test(code: &mut CodeBuffer, collect: arinsal_a64::buf::Label)
         encoder.ldr_uoff(Gpr::w(9), Gpr::x(21), process::FLAGS as u32)?;
         encoder.tst_imm(
             Gpr::w(9),
-            u64::from(arinsal_term::pflags::F_FORCE_GC | arinsal_term::pflags::F_DISABLE_GC),
+            u64::from(
+                (arinsal_term::pflags::F_FORCE_GC | arinsal_term::pflags::F_DISABLE_GC).bits(),
+            ),
         )?;
         encoder.ldr_uoff(Gpr::x(12), Gpr::x(21), process::OFF_HEAP_OVERHEAD as u32)
     });
@@ -1326,14 +1328,16 @@ fn emit_bif_nif_epilogue(code: &mut CodeBuffer, tail: &EpilogueTargets) {
     code.emit(|encoder| encoder.ldr_uoff(Gpr::w(9), Gpr::x(21), PROCESS_FLAGS));
     code.tbz(
         Gpr::x(9),
-        arinsal_term::pflags::F_HIBERNATE_SCHED.trailing_zeros() as u8,
+        arinsal_term::pflags::F_HIBERNATE_SCHED
+            .bits()
+            .trailing_zeros() as u8,
         trap,
     );
     code.emit(|encoder| {
         encoder.and_imm(
             Gpr::w(9),
             Gpr::w(9),
-            u64::from(!arinsal_term::pflags::F_HIBERNATE_SCHED),
+            u64::from((!arinsal_term::pflags::F_HIBERNATE_SCHED).bits()),
         )?;
         encoder.str_uoff(Gpr::w(9), Gpr::x(21), PROCESS_FLAGS)
     });

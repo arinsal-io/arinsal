@@ -407,6 +407,27 @@ impl MessageHeapBuilder<'_> {
     }
 }
 
+impl MessageHeapBuilder<'_> {
+    /// Build a message of `sz == 0` words: `*hpp = NULL`, `*ohpp = NULL`, so only immediates
+    /// and literals are built.
+    // Port of erts/emulator/beam/erl_message.c:678-681 (erts_try_alloc_message_on_heap,
+    // in_message_fragment with `!sz`), OTP-29.1.1.
+    pub fn without_heap<R>(build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R) -> R {
+        let mut off_heap = ErlOffHeap::default();
+        let mut builder = MessageHeapBuilder {
+            hp: std::ptr::null_mut(),
+            end: std::ptr::null_mut(),
+            destination: MessageHeapDestination::Fixed(&mut off_heap),
+        };
+        let result = build(&mut builder);
+        debug_assert!(
+            builder.hp.is_null(),
+            "a message of no words built on the heap"
+        );
+        result
+    }
+}
+
 impl FragmentMut<'_> {
     /// Build in the remaining words of the fragment and publish the final cursor as `used_size`.
     // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap,
@@ -806,17 +827,6 @@ impl InqField {
     #[inline(always)]
     pub fn head(head: &mut Option<NonNull<ErtsMessageRef>>) -> Self {
         Self(head)
-    }
-
-    /// The field at `addr`, a word holding an `ErtsMessage **` stored with its provenance
-    /// exposed (the `sig_qs` words the JIT reads).
-    ///
-    /// # Safety
-    ///
-    /// `addr` is 0 or the address of a queue head or of the `next` word of a live node.
-    #[inline(always)]
-    pub unsafe fn from_exposed_addr(addr: usize) -> Self {
-        Self(std::ptr::with_exposed_provenance_mut(addr))
     }
 
     /// The node whose `next` word this is (`(ErtsMessage *) last`: `next` is a node's first

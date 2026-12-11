@@ -21,7 +21,7 @@ const BEAM_RETURN_TO_TRACE_FRAME_SZ: u32 = 1;
 const BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ: u32 = 3;
 const CP_MASK: i64 = 3;
 const CP_SIZE_BYTES: i64 = 8;
-const F_HIBERNATE_SCHED: i64 = 1;
+const F_HIBERNATE_SCHED: i64 = arinsal_term::pflags::F_HIBERNATE_SCHED.bits() as i64;
 
 impl BeamGlobalAssembler {
     /// Dispatches a trace breakpoint attached to an export entry.

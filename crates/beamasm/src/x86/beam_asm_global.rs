@@ -765,7 +765,6 @@ impl BeamGlobalAssembler {
     // OTP-29.1.1.
     fn emit_garbage_collect(&mut self) {
         use super::beam_asm::register::{ARG1D, ARG5D, FCALLS, HTOP, RETD};
-        use super::process_main::ERTS_PSFLG_EXITING;
         let state = arinsal_x64::enc::dword_ptr(C_P, self.offsets.state as i32);
         let a = &mut self.asm;
         let exiting = a.new_label();
@@ -789,7 +788,7 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.sub_rr(FCALLS, RETD));
         a.emit_leave_runtime(Update::STACK.union(Update::HEAP));
         a.emit(|e| e.mov_rm(ARG1D, state));
-        a.emit(|e| e.test_ri(ARG1D, i64::from(ERTS_PSFLG_EXITING)));
+        a.emit(|e| e.test_ri(ARG1D, i64::from(arinsal_term::psflg::EXITING.bits())));
         a.short_jcc(CondCode::NE, exiting);
         a.emit_leave_frame();
         a.emit(|e| e.ret());

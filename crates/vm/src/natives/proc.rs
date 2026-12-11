@@ -607,11 +607,7 @@ fn pi_ix2locks(index: usize) -> u8 {
 
 /// Read `ERTS_PSFLGS_GET_USR_PRIO(p->state)` for the process.
 pub(crate) fn user_priority(process: &Process) -> Priority {
-    let state = process
-        .heap
-        .abi
-        .state
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let state = process.heap.abi.state.read_nob();
     Priority::from_index(crate::psflg::usr_prio(state) as u8)
 }
 
@@ -962,15 +958,15 @@ fn process_info_aux(
             use crate::psflg;
 
             let rp = src.read(p.process());
-            let state = rp.proc_state().load(std::sync::atomic::Ordering::Acquire);
+            let state = rp.proc_state().read_acqb();
             let status = crate::process::erts_process_state2status(state);
             // `c_p == rp` while it services another process's request. If that process could
             // have inspected the state itself, this one would have been `waiting`.
             if status == Term::atom(arinsal_term::atoms::RUNNING)
                 && !matches!(src, InfoSource::Other(_))
-                && state & psflg::RUNNING_SYS != 0
-                && state & (psflg::ACTIVE | psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) == 0
-                && (state & psflg::SYS_TASKS == 0 || !erts_have_non_prio_elev_sys_tasks(rp))
+                && state.intersects(psflg::RUNNING_SYS)
+                && !state.intersects(psflg::ACTIVE | psflg::SIG_Q | psflg::NMSG_SIG_IN_Q)
+                && (!state.intersects(psflg::SYS_TASKS) || !erts_have_non_prio_elev_sys_tasks(rp))
             {
                 Term::atom(arinsal_term::atoms::WAITING)
             } else {
@@ -1518,10 +1514,7 @@ fn current_function(
 ) -> Term {
     let (mut current, i) = {
         let rp = src.read(p.process());
-        (
-            rp.heap.abi.current as *const arinsal_term::ErtsCodeMfa,
-            rp.heap.abi.i.addr(),
-        )
+        (rp.heap.abi.current, rp.heap.abi.i.addr())
     };
     let mut write_current = false;
     let mut current_info = std::mem::MaybeUninit::uninit();
@@ -1556,7 +1549,7 @@ fn current_function(
         }
     }
     if write_current && !matches!(src, InfoSource::Other(_)) {
-        p.heap_mut().abi.current = current.cast();
+        p.heap_mut().abi.current = current;
     }
     if current.is_null() && !fi.present() {
         return Term::atom(arinsal_term::atoms::UNDEFINED);
@@ -1564,20 +1557,17 @@ fn current_function(
     if full_info {
         // erl_bif_info.c:2384 / utils.c:3430 (`erts_build_mfa_item`): names come from `fi.mfa`.
         info_produce(factory, p, *reserve, fi.needed, |block| {
-            let hp = block.heap_alloc().alloc_halloc(fi.needed);
-            let mut frame = Term::NIL;
+            let mut hp = block.heap_alloc().halloc(fi.needed);
             crate::stacktrace::erts_build_mfa_item(
                 fi,
-                hp,
+                &mut hp,
                 Term::atom(arinsal_term::atoms::TRUE),
-                &mut frame,
                 Term::NIL,
-            );
-            frame
+            )
         })
     } else if !current.is_null() {
         // erl_bif_info.c:2388: TUPLE3 from `rp->current` after the writes above.
-        let mfa_ref = crate::natives::raw::code_mfa(current as usize);
+        let mfa_ref = crate::natives::raw::code_mfa(current);
         let arity = Term::small(mfa_ref.arity as i64).expect("a small integer");
         info_produce(factory, p, *reserve, 4, |block| {
             block.tuple3(mfa_ref.module, mfa_ref.function, arity)
@@ -1893,14 +1883,13 @@ pub(crate) fn erts_stack_dump(to: &mut impl std::io::Write, process: &Process) {
 // Port of erts/emulator/beam/erl_process.c (erts_program_counter_info), OTP-29.1.1.
 pub(crate) fn erts_program_counter_info(to: &mut impl std::io::Write, process: &Process) {
     use crate::psflg;
-    use std::sync::atomic::Ordering;
 
     let pc = process.heap.abi.i.addr();
     erts_print!(to, "Program counter: {pc:#018x} (");
     print_function_from_pc(to, pc);
     erts_print!(to, ")\n");
-    let state = process.proc_state().load(Ordering::Acquire);
-    if state & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::GC) == 0 {
+    let state = process.proc_state().read_acqb();
+    if !state.intersects(psflg::RUNNING | psflg::RUNNING_SYS | psflg::GC) {
         erts_println!(to, "arity = {}", process.heap.abi.arity);
         if !crate::erl_crash_dump::erts_is_crash_dumping() {
             for &arg in process.arg_reg() {
@@ -2028,15 +2017,11 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
         // Port of erl_bif_info.c:1426-1437 (process_info_bif): read the process word after
         // closing the factory and charging reductions. Wait for an exiting process through
         // the signal path below.
-        let state = p
-            .heap_mut()
-            .abi
-            .state
-            .load(std::sync::atomic::Ordering::Acquire);
-        if state & (crate::psflg::EXITING | crate::psflg::FREE) == 0 {
+        let state = p.heap_mut().abi.state.read_acqb();
+        if !state.intersects(crate::psflg::EXITING | crate::psflg::FREE) {
             return result;
         }
-        if state & crate::psflg::FREE != 0 {
+        if state.intersects(crate::psflg::FREE) {
             return Term::atom(arinsal_term::atoms::UNDEFINED);
         }
     }
@@ -2054,7 +2039,7 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
             return Term::atom(arinsal_term::atoms::UNDEFINED);
         };
         if rp != ERTS_PROC_LOCK_BUSY {
-            if state & crate::psflg::EXITING == 0 {
+            if !state.intersects(crate::psflg::EXITING) {
                 let term = process_info(
                     InfoSource::Other(&rp),
                     p,
@@ -2066,17 +2051,17 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
                     reserve_size,
                     true,
                 );
-                state = rp.proc_state().load(std::sync::atomic::Ordering::Acquire);
+                state = rp.proc_state().read_acqb();
                 if proc_locks != 0 {
                     rp.erts_proc_unlock(proc_locks);
                 }
-                if state & crate::psflg::FREE != 0 {
+                if state.intersects(crate::psflg::FREE) {
                     debug_assert_eq!(locks, 0);
                     return Term::atom(arinsal_term::atoms::UNDEFINED);
                 }
                 // Port of erl_bif_info.c:1439-1443: a result about another process is returned
                 // through `ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN` when we have incoming signals.
-                if state & crate::psflg::EXITING == 0 {
+                if !state.intersects(crate::psflg::EXITING) {
                     if p.process().has_incoming_signals() {
                         return crate::natives::bif::handle_signals_from_return(p, target, term);
                     }
@@ -2172,12 +2157,12 @@ pub(crate) fn handle_process_info(
             block.tuple2(reference, info)
         });
         let fragment = factory.trim_and_close(&mut reply);
-        // `ERL_MESSAGE_TERM(mp) = reply`, `mp->data.heap_frag = hfrag`
+        // `mp->data.heap_frag = hfrag`, `ERL_MESSAGE_TOKEN(mp) = am_undefined`
         // (erl_proc_sig_queue.c, handle_process_info).
         let message = node.message_words_mut();
-        message.term = reply;
         message.data = Some(arinsal_term::message::MessageData::heap_frag(fragment));
-        crate::erts_queue_proc_message(esdp, p.process(), recipient.proc_ref(), 0, node, None);
+        message.set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+        crate::erts_queue_proc_message(p.process(), recipient.proc_ref(), 0, node, reply, None);
     });
     reds.min(i32::MAX / 8) * 4 + 8
 }
@@ -2281,9 +2266,8 @@ pub(crate) fn process_display_call(c_p: *mut Process, target: Term, display: Ter
 fn proc_is_exiting(c_p: *mut Process) -> bool {
     crate::CP::bif_p(c_p.cast())
         .state()
-        .load(std::sync::atomic::Ordering::Acquire)
-        & crate::psflg::EXITING
-        != 0
+        .read_acqb()
+        .intersects(crate::psflg::EXITING)
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:4116 (process_display), OTP-29.1.1.

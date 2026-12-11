@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::{ErtsSchedulerData, ProcRef};
 use arinsal_term::{Term, atoms, nc_heap_size, store_nc};
 
-use crate::process::Message;
-
 const REF_WORDS: usize = 3; // ERTS_REF_THING_SIZE
 
 // Port of erts/emulator/beam/erl_process.c:1188 (ErtsSystemCheckReq), OTP-29.1.1.
@@ -66,16 +64,23 @@ unsafe fn reply_system_check(arg: *mut c_void) {
     crate::erts_get_scheduler_data(|esdp| {
         let current =
             (esdp.no() == request.req_sched).then(|| request.proc.ptr().as_non_null().as_ptr());
-        Message::alloc_message_heap(
+        let mut rp_locks = if current.is_some() {
+            crate::ERTS_PROC_LOCK_MAIN
+        } else {
+            0
+        };
+        let (mut mp, mut hp) =
+            crate::erts_alloc_message_heap(&request.proc, &mut rp_locks, REF_WORDS);
+        let msg = hp.build(&mut mp, REF_WORDS, |hp| store_nc(request.reference, hp));
+        crate::erts_queue_message(
             &request.proc,
-            current,
+            rp_locks,
+            mp,
+            msg,
             Term::atom(atoms::SYSTEM),
-            REF_WORDS,
-            |hp| store_nc(request.reference, hp),
-            |node, locks| {
-                crate::erts_queue_message(esdp, &request.proc, locks, node);
-            },
+            None,
         );
+        drop(hp);
     })
     .expect("system check replies run on normal schedulers");
     if request.refc.fetch_sub(1, Ordering::AcqRel) == 1 {

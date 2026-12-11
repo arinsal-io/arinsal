@@ -73,8 +73,8 @@ pub fn erts_proclist_pid<P: ProcListP>(
 pub fn erts_proclist_create(p: &super::ProcRef) -> ErtsProcListEntry {
     let started_interval = p.started_interval();
     erts_proc().ensure_later_interval_nob(started_interval);
-    let free = p.proc_state().load(std::sync::atomic::Ordering::Acquire) & super::psflg::FREE;
-    let u = if free != 0 {
+    let free = p.proc_state().read_acqb() & super::psflg::FREE;
+    let u = if !free.is_empty() {
         ErtsProcListU::P(p.clone())
     } else {
         ErtsProcListU::Pid(p.pid().data())

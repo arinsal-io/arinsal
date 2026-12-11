@@ -422,9 +422,8 @@ pub(crate) extern "C" fn is_process_alive_1(
             .heap_mut()
             .abi
             .state
-            .load(std::sync::atomic::Ordering::Acquire)
-            & (crate::psflg::SIG_Q | crate::psflg::SIG_IN_Q)
-            != 0;
+            .read_acqb()
+            .intersects(crate::psflg::SIG_Q | crate::psflg::SIG_IN_Q);
         if incoming {
             return handle_alive_signals_return(p, arg, Term::atom(result));
         }
@@ -538,14 +537,14 @@ pub(crate) extern "C" fn fun_info_2(
             } else {
                 0
             };
-            let mut hp = p.heap_mut().alloc_halloc(3 + 2 * num_free);
+            let mut hp = p.heap_mut().halloc(3 + 2 * num_free);
             let mut list = Term::NIL;
             for index in (0..num_free).rev() {
-                list =
-                    arinsal_term::cons_at(hp, crate::natives::raw::fun_env_at(funp, index), list);
-                hp = hp.wrapping_add(2);
+                let (cell, rest) = hp.split_at(2);
+                list = cell.cons_at(crate::natives::raw::fun_env_at(funp, index), list);
+                hp = rest;
             }
-            return arinsal_term::tuple2_at(hp, what, list);
+            return hp.tuple2_at(what, list);
         }
         KEY_REFC => {
             if local {
@@ -577,7 +576,7 @@ pub(crate) extern "C" fn fun_info_mfa_1(
     }
     let funp = crate::natives::raw::fun_val(fun);
     let p = &mut crate::CP::bif_p(c_p);
-    let hp = p.heap_mut().alloc_halloc(4);
+    let hp = p.heap_mut().halloc(4);
     let (module, name) = if crate::natives::raw::is_local_fun(funp) {
         let entry = crate::natives::raw::local_fun_entry(funp);
         match crate::erl_fun::erts_get_fun_mfa(entry, crate::code_ix::erts_active_code_ix()) {
@@ -590,7 +589,7 @@ pub(crate) extern "C" fn fun_info_mfa_1(
         (mfa.module, mfa.function)
     };
     let arity = Term::small(i64::from(crate::natives::raw::fun_arity_from(funp))).unwrap();
-    arinsal_term::tuple3_at(hp, module, name, arity)
+    hp.tuple3_at(module, name, arity)
 }
 
 /// `process_info/1`: `process_info_bif` with `pi_1_keys_list`.
@@ -617,10 +616,7 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
     if Pid::from_term(pid).is_none() || reference.local_ref_numbers().is_none() {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    crate::erts_proc_sched_data(p, |p, esdp| {
-        crate::signals::is_process_alive_2(p, esdp, pid, reference)
-    })
-    .expect("is_process_alive runs on a scheduler")
+    crate::signals::is_process_alive_2(p, pid, reference)
 }
 
 /// `get_module_info/1`.
@@ -658,7 +654,7 @@ pub(crate) extern "C" fn erts_internal_is_system_process_1(
     if let Some(pid) = Pid::from_term(target) {
         let is_system = crate::erl_process::erts_scheduler_if_started()
             .and_then(|scheduler| scheduler.static_flags(pid))
-            .is_some_and(|flags| flags & crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC != 0);
+            .is_some_and(|flags| flags.intersects(crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC));
         return Term::atom(if is_system { atoms::TRUE } else { atoms::FALSE });
     }
     if is_this_node_external_pid(target) {

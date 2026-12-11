@@ -2,7 +2,7 @@
 //! Port of erts/emulator/beam/erl_process.c and bif.c, OTP-29.1.1.
 
 use crate::proc_create::raw;
-use crate::process::{ErtsSchedulerData, Message};
+use crate::process::ErtsSchedulerData;
 use crate::{Pid, Priority, Process, SysTask};
 use arinsal_term::{Atom, Term, TermBuilder, TermKind, global_atoms};
 
@@ -313,14 +313,11 @@ pub(crate) fn submit_sys_task(
         let ret = target.and_then(|target| {
             crate::erts_proc_lookup_raw(esdp, target, |rp| {
                 if signal {
-                    let state = rp
-                        .proc_ref()
-                        .proc_state()
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    if state & psflg::EXITING != 0 {
+                    let state = rp.proc_ref().proc_state().read_acqb();
+                    if state.intersects(psflg::EXITING) {
                         return ok;
                     }
-                    if state & (psflg::SIG_Q | psflg::SIG_IN_Q) != 0 {
+                    if state.intersects(psflg::SIG_Q | psflg::SIG_IN_Q) {
                         let sent = crate::process::erts_proc_sig_send_rpc_request_prio(
                             c_p,
                             target,
@@ -344,11 +341,11 @@ pub(crate) fn submit_sys_task(
                     fail_state,
                 ) {
                     Ok(()) => ok,
-                    Err(refused) if refused.fail_state & (psflg::EXITING | psflg::FREE) != 0 => {
+                    Err(refused) if refused.fail_state.intersects(psflg::EXITING | psflg::FREE) => {
                         task = Some(refused.task);
                         ok
                     }
-                    Err(refused) if refused.fail_state & psflg::DIRTY_RUNNING != 0 => {
+                    Err(refused) if refused.fail_state.intersects(psflg::DIRTY_RUNNING) => {
                         dispatch_system_task(&c_proc, esdp, &refused.task, target, operation)
                     }
                     Err(refused) => panic!(
@@ -400,7 +397,7 @@ fn sched_sig_sys_task(
             .schedule_process_sys_task(priority, task, fail_state)
         {
             Ok(()) => {}
-            Err(refused) if refused.fail_state & (psflg::EXITING | psflg::FREE) != 0 => {
+            Err(refused) if refused.fail_state.intersects(psflg::EXITING | psflg::FREE) => {
                 notify_sys_task_executed(
                     c_p,
                     esdp,
@@ -408,17 +405,17 @@ fn sched_sig_sys_task(
                     Term::atom(arinsal_term::atoms::FALSE),
                 );
             }
-            Err(refused) if refused.fail_state & psflg::DIRTY_RUNNING != 0 => {
+            Err(refused) if refused.fail_state.intersects(psflg::DIRTY_RUNNING) => {
                 let st = refused.task;
                 let mut heap = [0; 1 + 2 + crate::ERTS_MAX_PROC_SYS_TASK_ARGS];
-                let hp = heap.as_mut_ptr();
                 let (tag, id, first, second) = (st.reply_tag(), st.req_id(), st.arg(0), st.arg(1));
                 let operation = if first.is_non_value() {
-                    arinsal_term::tuple2_at(hp, tag, id)
+                    arinsal_term::raw::Uninit::from(&mut heap[..3]).tuple2_at(tag, id)
                 } else if second.is_non_value() {
-                    arinsal_term::tuple3_at(hp, tag, id, first)
+                    arinsal_term::raw::Uninit::from(&mut heap[..4]).tuple3_at(tag, id, first)
                 } else {
-                    arinsal_term::tuple4_at(hp, tag, id, first, second)
+                    arinsal_term::raw::Uninit::from(&mut heap[..5])
+                        .tuple4_at(tag, id, first, second)
                 };
                 dispatch_system_task(p.process(), esdp, &st, p.pid(), operation);
             }
@@ -461,19 +458,15 @@ fn dispatch_system_task(
         return Term::atom(arinsal_term::atoms::DIRTY_EXECUTION);
     }
     let words = arinsal_term::size_object(operation);
-    Message::alloc_message_heap(
-        handler,
-        None,
-        Term::atom(arinsal_term::atoms::SYSTEM),
-        words + 5,
-        |hp| {
-            let operation = arinsal_term::copy_struct(operation, hp, words);
-            TermBuilder::new(hp).tuple4(task.requester(), target.into(), task.prio(), operation)
-        },
-        |node, locks| {
-            crate::erts_queue_message(esdp, handler, locks, node);
-        },
-    );
+    let mut locks = 0;
+    let (mut mp, mut hp) = crate::erts_alloc_message_heap(handler, &mut locks, words + 5);
+    let msg = hp.build(&mut mp, words + 5, |hp| {
+        let operation = arinsal_term::copy_struct(operation, hp, words);
+        TermBuilder::new(hp).tuple4(task.requester(), target.into(), task.prio(), operation)
+    });
+    let from = Term::atom(arinsal_term::atoms::SYSTEM);
+    crate::erts_queue_message(handler, locks, mp, msg, from, None);
+    drop(hp);
     Term::atom(arinsal_term::atoms::OK)
 }
 
@@ -510,10 +503,9 @@ fn run_request(
         F_HIBERNATED, F_NEED_FULLSWEEP,
     };
 
-    use std::sync::atomic::Ordering;
     let p = &mut crate::CP::bif_p(c_p.cast());
     if matches!(pending.ty(), ErtsProcSysTaskType::FlushTraceMessages) {
-        return p.process().erts_flush_trace_messages(esdp);
+        return p.process().erts_flush_trace_messages();
     }
     if matches!(pending.ty(), ErtsProcSysTaskType::PrioSig) {
         if pending.arg(0) == Term::atom(arinsal_term::atoms::FALSE) {
@@ -521,9 +513,9 @@ fn run_request(
             pending.set_arg(0, Term::atom(arinsal_term::atoms::TRUE));
         }
         let mut sig_reds = in_reds;
-        let mut state = p.process().proc_state().load(Ordering::Relaxed);
+        let mut state = p.process().proc_state().read_nob();
         let done = raw::handle_incoming(c_p, &mut state, &mut sig_reds, in_reds, true);
-        if state & crate::psflg::EXITING != 0
+        if state.intersects(crate::psflg::EXITING)
             || (!done
                 && p.proc_ptr()
                     .schedule_process_sys_task(priority, pending, crate::psflg::EXITING)
@@ -539,7 +531,7 @@ fn run_request(
     // Port of erts/emulator/beam/erl_process.c:10829-10833 and 10878-10895 (execute_sys_tasks,
     // F_DISABLE_GC with ERTS_PSTT_GC_MAJOR/MINOR/CLA), OTP-29.1.1: the task waits (reply
     // included) in the delayed queue until `erts_set_gc_state(1)` moves it back.
-    if raw::process_flags_word(c_p) & F_DISABLE_GC != 0
+    if raw::process_flags_word(c_p).intersects(F_DISABLE_GC)
         && matches!(
             pending.ty(),
             ErtsProcSysTaskType::CollectMajor
@@ -560,13 +552,13 @@ fn run_request(
         pending.ty(),
         ErtsProcSysTaskType::CollectMajor | ErtsProcSysTaskType::CollectMinor
     ) && (!*minor_gc || (!*major_gc && major))
-        && raw::process_flags_word(c_p) & F_HIBERNATED == 0
+        && !raw::process_flags_word(c_p).intersects(F_HIBERNATED)
     {
         if major {
             raw::set_process_flag(c_p, F_NEED_FULLSWEEP, true);
         }
         let gc_reds = raw::scheduler_gc_proc(c_p, in_reds);
-        if raw::process_flags_word(c_p) & (F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) != 0 {
+        if raw::process_flags_word(c_p).intersects(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
             raw::save_dirty_task(c_p, pending);
             return gc_reds;
         }
@@ -590,7 +582,7 @@ fn run_request(
         }
         // BEAMASM does not use negative reductions for save_calls (`ERTS_REDS_LEFT` is `fcalls`).
         let gc_reds = crate::natives::beam_bif_load::copy_literal_area(c_p, in_reds);
-        if raw::process_flags_word(c_p) & F_DIRTY_CLA != 0 {
+        if raw::process_flags_word(c_p).intersects(F_DIRTY_CLA) {
             raw::save_dirty_task(c_p, pending);
             return gc_reds;
         }
@@ -620,18 +612,18 @@ fn run_request(
 pub(crate) fn execute_dirty_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData) {
     use arinsal_term::pflags::{F_DIRTY_CHECK_CLA, F_DIRTY_CLA, F_DIRTY_GC_HIBERNATE};
 
-    if raw::process_flags_word(c_p) & (F_DIRTY_CHECK_CLA | F_DIRTY_CLA) != 0 {
-        if raw::process_flags_word(c_p) & F_DIRTY_CHECK_CLA != 0 {
+    if raw::process_flags_word(c_p).intersects(F_DIRTY_CHECK_CLA | F_DIRTY_CLA) {
+        if raw::process_flags_word(c_p).intersects(F_DIRTY_CHECK_CLA) {
             raw::set_process_flag(c_p, F_DIRTY_CHECK_CLA, false);
             let needed = raw::check_dirty_literal_area(c_p);
             raw::set_process_flag(c_p, F_DIRTY_CLA, needed);
         }
-        if raw::process_flags_word(c_p) & F_DIRTY_CLA != 0 {
+        if raw::process_flags_word(c_p).intersects(F_DIRTY_CLA) {
             crate::natives::beam_bif_load::copy_literal_area(c_p, raw::process_fcalls(c_p));
         }
     }
     // erl_process.c:11181-11194 (erts_execute_dirty_system_task), OTP-29.1.1.
-    if raw::process_flags_word(c_p) & F_DIRTY_GC_HIBERNATE != 0 {
+    if raw::process_flags_word(c_p).intersects(F_DIRTY_GC_HIBERNATE) {
         raw::execute_dirty_hibernate(c_p);
     }
     Process::run_dirty_gc(c_p);
@@ -648,10 +640,9 @@ pub(crate) fn execute_dirty_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerDat
     }
     // erl_process.c:11238 (erts_execute_dirty_system_task), OTP-29.1.1:
     // leave DIRTY_ACTIVE_SYS set if schedule-in migrated before executing this task.
-    crate::CP::bif_p(c_p.cast()).state().fetch_and(
-        !crate::psflg::DIRTY_ACTIVE_SYS,
-        std::sync::atomic::Ordering::Release,
-    );
+    crate::CP::bif_p(c_p.cast())
+        .state()
+        .read_band_relb(!crate::psflg::DIRTY_ACTIVE_SYS);
 }
 
 /// `save_gc_task`: the task joins the delayed GC queue of its priority, which
@@ -693,7 +684,7 @@ pub(crate) fn delayed_gc_qmask(
 pub(crate) fn execute_sys_tasks(
     c_p: *mut Process,
     esdp: &ErtsSchedulerData,
-    state: &mut u32,
+    state: &mut arinsal_term::PsFlg,
     in_reds: i32,
 ) -> i32 {
     let mut reds = in_reds;
@@ -701,7 +692,7 @@ pub(crate) fn execute_sys_tasks(
     let mut major_gc = false;
     let p = &mut crate::CP::bif_p(c_p.cast());
     loop {
-        if *state & crate::psflg::EXITING != 0 {
+        if (*state).intersects(crate::psflg::EXITING) {
             break;
         }
         let (task, qmask) = p
@@ -719,10 +710,7 @@ pub(crate) fn execute_sys_tasks(
             &mut minor_gc,
             &mut major_gc,
         );
-        *state = p
-            .process()
-            .proc_state()
-            .load(std::sync::atomic::Ordering::Acquire);
+        *state = p.process().proc_state().read_acqb();
         if qmask == 0 || reds <= 0 {
             break;
         }
@@ -749,20 +737,22 @@ pub(crate) fn notify_sys_task_executed(
     let reply = |receiver: &crate::ProcRef| {
         let result_words = arinsal_term::size_object(result);
         let id_words = pending.req_id_sz();
-        Message::alloc_message_heap(
-            receiver,
-            std::ptr::eq(sender.process(), &**receiver).then_some(c_p),
-            sender.pid().into(),
-            id_words + result_words + 4,
-            |heap| {
-                let id = arinsal_term::copy_struct(pending.req_id(), heap, id_words);
-                let result = arinsal_term::copy_struct(result, heap, result_words);
-                TermBuilder::new(heap).tuple3(pending.reply_tag(), id, result)
-            },
-            |node, locks| {
-                crate::erts_queue_proc_message(esdp, &sender, receiver, locks, node, None);
-            },
-        );
+        let sz = id_words + result_words + 4;
+        let mut rp_locks = if std::ptr::eq(sender.process(), &**receiver) {
+            crate::ERTS_PROC_LOCK_MAIN
+        } else {
+            0
+        };
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(receiver, &mut rp_locks, sz);
+        let msg = hp.build(&mut mp, sz, |heap| {
+            let id = arinsal_term::copy_struct(pending.req_id(), heap, id_words);
+            let result = arinsal_term::copy_struct(result, heap, result_words);
+            TermBuilder::new(heap).tuple3(pending.reply_tag(), id, result)
+        });
+        mp.message_words_mut()
+            .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+        crate::erts_queue_proc_message(sender.process(), receiver, rp_locks, mp, msg, None);
+        drop(hp);
     };
     if esdp.scheduler_type() == crate::SchedulerType::Normal {
         i32::from(crate::erts_proc_lookup(esdp, requester, |rp| reply(rp.proc_ref())).is_some())
@@ -776,10 +766,8 @@ pub(crate) fn notify_sys_task_executed(
 // Port of erts/emulator/beam/erl_process.c:11000, 14398, 14487 (cleanup_sys_tasks and its
 // callers in erts_continue_exit_process), OTP-29.1.1.
 pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut reds: i32) -> i32 {
-    use std::sync::atomic::Ordering;
-
     let p = &mut crate::CP::bif_p(c_p.cast());
-    let mut state = p.process().proc_state().load(Ordering::Acquire);
+    let mut state = p.process().proc_state().read_acqb();
     let mut qmask = 1;
     loop {
         let (priority, pending) = match raw::pop_dirty_task(c_p) {
@@ -801,7 +789,7 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
                 arinsal_term::atoms::FALSE
             }
             ErtsProcSysTaskType::FlushTraceMessages => {
-                reds -= p.process().erts_flush_trace_messages(esdp);
+                reds -= p.process().erts_flush_trace_messages();
                 arinsal_term::atoms::TRUE
             }
             ErtsProcSysTaskType::CopyLiteralArea => arinsal_term::atoms::OK,
@@ -811,7 +799,7 @@ pub(crate) fn cleanup_sys_tasks(c_p: *mut Process, esdp: &ErtsSchedulerData, mut
         if qmask == 0 || reds <= 0 {
             break;
         }
-        state = p.process().proc_state().load(Ordering::Acquire);
+        state = p.process().proc_state().read_acqb();
     }
     reds
 }
@@ -894,17 +882,12 @@ pub(crate) fn send_noproc_down(
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c:4049 (erts_internal_is_process_alive_2), OTP-29.1.1.
-pub(crate) fn is_process_alive_2(
-    p: &mut crate::CP<'_>,
-    esdp: &ErtsSchedulerData,
-    pid: Term,
-    reference: Term,
-) -> Term {
+pub(crate) fn is_process_alive_2(p: &mut crate::CP<'_>, pid: Term, reference: Term) -> Term {
     let Some(pid) = Pid::from_term(pid) else {
         return crate::natives::bif::erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG);
     };
     let ok = Term::atom(arinsal_term::atoms::OK);
-    if !crate::erl_proc_sig_queue::erts_proc_sig_send_is_alive_request(p, esdp, pid, reference)
+    if !crate::erl_proc_sig_queue::erts_proc_sig_send_is_alive_request(p, pid, reference)
         && p.process().has_incoming_signals()
     {
         return crate::natives::bif::handle_signals_from_return(p, pid.into(), ok);
@@ -1037,7 +1020,7 @@ live() ->
     fn process_info_reply_to_exiting_requester_does_not_allocate() {
         use crate::{Priority, ProcessInfoRequest, psflg};
         use arinsal_term::{ProcessHeap, Term};
-        use std::{sync::atomic::Ordering, time::Duration};
+        use std::time::Duration;
 
         crate::eval_carrier::Vm::request_eval_plus_s(1);
         crate::boot::init_test_node();
@@ -1051,9 +1034,7 @@ live() ->
             // erts_proc_lookup_raw, it delays thread progress around the lookup.
             let _delay = crate::erts_thr_progress_unmanaged_delay();
             scheduler
-                .with_proc_state(pid, |state| {
-                    state.fetch_or(psflg::EXITING, Ordering::Release)
-                })
+                .with_proc_state(pid, |state| state.read_bor_relb(psflg::EXITING))
                 .unwrap();
         }
         assert!(scheduler.lookup(pid));

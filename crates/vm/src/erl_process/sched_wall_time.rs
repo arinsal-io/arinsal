@@ -3,7 +3,6 @@
 //! Port of erts/emulator/beam/erl_process.c (ErtsSchedWallTimeReq, reply_sched_wall_time,
 //! erts_sched_wall_time_request), OTP-29.1.1.
 
-use crate::process::Message;
 use crate::utils::uint_words;
 use arinsal_term::{HeapAlloc, Term, TermBuilder};
 use std::sync::atomic::AtomicUsize;
@@ -49,35 +48,30 @@ fn reply_sched_wall_time(esdp: &crate::ErtsSchedulerData, request: &ErtsSchedWal
     }
 
     const REF_WORDS: usize = 3; // ERTS_REF_THING_SIZE
-    let current =
-        (esdp.no() == request.req_sched).then(|| request.proc.ptr().as_non_null().as_ptr());
-    let from = Term::atom(arinsal_term::atoms::SYSTEM);
-    let queue = |node, locks| {
-        crate::erts_queue_message(esdp, &request.proc, locks, node);
+    let rp = &request.proc;
+    let mut rp_locks = if esdp.no() == request.req_sched {
+        crate::ERTS_PROC_LOCK_MAIN
+    } else {
+        0
     };
+    let from = Term::atom(arinsal_term::atoms::SYSTEM);
 
     if request.set {
-        Message::alloc_message_heap(
-            &request.proc,
-            current,
-            from,
-            REF_WORDS,
-            |hp| Term::local_ref(hp, request.ref_ids),
-            queue,
-        );
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(rp, &mut rp_locks, REF_WORDS);
+        let msg = hp.build(&mut mp, REF_WORDS, |hp| {
+            Term::local_ref(hp, request.ref_ids)
+        });
+        crate::erts_queue_message(rp, rp_locks, mp, msg, from, None);
+        drop(hp);
     } else if !esdp.scheduler_wall_time_enabled() {
         let sz = REF_WORDS + 3;
-        Message::alloc_message_heap(
-            &request.proc,
-            current,
-            from,
-            sz,
-            |hp| {
-                let reference = Term::local_ref(hp, request.ref_ids);
-                TermBuilder::new(hp).tuple2(reference, Term::atom(arinsal_term::atoms::UNDEFINED))
-            },
-            queue,
-        );
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(rp, &mut rp_locks, sz);
+        let msg = hp.build(&mut mp, sz, |hp| {
+            let reference = Term::local_ref(hp, request.ref_ids);
+            TermBuilder::new(hp).tuple2(reference, Term::atom(arinsal_term::atoms::UNDEFINED))
+        });
+        crate::erts_queue_message(rp, rp_locks, mp, msg, from, None);
+        drop(hp);
     } else {
         let snapshot = esdp.scheduler_wall_time_snapshot();
         if esdp.no() == request.req_sched && (request.want_dirty_cpu || request.want_dirty_io) {
@@ -89,40 +83,32 @@ fn reply_sched_wall_time(esdp: &crate::ErtsSchedulerData, request: &ErtsSchedWal
                     .iter()
                     .map(|row| 2 + wall_time_row_words(*row))
                     .sum::<usize>();
-            Message::alloc_message_heap(
-                &request.proc,
-                current,
-                from,
-                sz,
-                |hp| {
-                    let reference = Term::local_ref(hp, request.ref_ids);
-                    let mut builder = TermBuilder::new(hp);
-                    let mut list = Term::NIL;
-                    for row in dirty.into_iter().rev() {
-                        let row_term = bld_wall_time_row(&mut builder, row);
-                        list = builder.cons(row_term, list);
-                    }
-                    let row_term = bld_wall_time_row(&mut builder, snapshot);
+            let (mut mp, mut hp) = crate::erts_alloc_message_heap(rp, &mut rp_locks, sz);
+            let msg = hp.build(&mut mp, sz, |hp| {
+                let reference = Term::local_ref(hp, request.ref_ids);
+                let mut builder = TermBuilder::new(hp);
+                let mut list = Term::NIL;
+                for row in dirty.into_iter().rev() {
+                    let row_term = bld_wall_time_row(&mut builder, row);
                     list = builder.cons(row_term, list);
-                    builder.tuple2(reference, list)
-                },
-                queue,
-            );
+                }
+                let row_term = bld_wall_time_row(&mut builder, snapshot);
+                list = builder.cons(row_term, list);
+                builder.tuple2(reference, list)
+            });
+            crate::erts_queue_message(rp, rp_locks, mp, msg, from, None);
+            drop(hp);
         } else {
             let sz = REF_WORDS + 3 + wall_time_row_words(snapshot);
-            Message::alloc_message_heap(
-                &request.proc,
-                current,
-                from,
-                sz,
-                |hp| {
-                    let reference = Term::local_ref(hp, request.ref_ids);
-                    let mut builder = TermBuilder::new(hp);
-                    let row_term = bld_wall_time_row(&mut builder, snapshot);
-                    builder.tuple2(reference, row_term)
-                },
-                queue,
-            );
+            let (mut mp, mut hp) = crate::erts_alloc_message_heap(rp, &mut rp_locks, sz);
+            let msg = hp.build(&mut mp, sz, |hp| {
+                let reference = Term::local_ref(hp, request.ref_ids);
+                let mut builder = TermBuilder::new(hp);
+                let row_term = bld_wall_time_row(&mut builder, snapshot);
+                builder.tuple2(reference, row_term)
+            });
+            crate::erts_queue_message(rp, rp_locks, mp, msg, from, None);
+            drop(hp);
         }
     }
 }

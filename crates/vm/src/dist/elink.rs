@@ -25,7 +25,7 @@ const ERTS_MAX_UINT64_HEAP_SIZE: usize = 1 + 1;
 fn unlink_id_term(id: u64, big_heap: &mut [u64; ERTS_MAX_UINT64_HEAP_SIZE]) -> Term {
     match i64::try_from(id).ok().and_then(Term::small) {
         Some(small) => small,
-        None => arinsal_term::pos_bignum_prefix_at(big_heap.as_mut_ptr(), 1, [id]),
+        None => arinsal_term::raw::Uninit::from(&mut big_heap[..]).pos_bignum_prefix_at(1, [id]),
     }
 }
 

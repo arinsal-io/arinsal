@@ -6,7 +6,6 @@ use crate::{ErtsSchedulerData, ErtsThrPrgrLaterOp, ProcRef, psflg};
 use arinsal_term::{MagicBin, Term};
 use std::cell::{Cell, UnsafeCell};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 // Port of erts/emulator/beam/erl_flxctr.c (DecentralizedReadSnapshotInfo), OTP-29.1.1.
 struct DecentralizedReadSnapshotInfo {
@@ -132,7 +131,11 @@ fn resume_snapshot_requester(process: usize, old_array: impl Sized) {
     // SAFETY: the aux callback runs once and consumes the reference retained by its request.
     let process = unsafe { ProcRef::from_raw(process as *mut ()) };
     let mut status = process.lock_status();
-    if process.proc_state().load(Ordering::Relaxed) & (psflg::EXITING | psflg::FREE) == 0 {
+    if !process
+        .proc_state()
+        .read_nob()
+        .intersects(psflg::EXITING | psflg::FREE)
+    {
         crate::erts_get_scheduler_data(|esdp| {
             crate::erts_resume_process_locked(esdp, &process, &mut status);
         })

@@ -46,24 +46,23 @@ pub(crate) fn process_alive(pid: Pid) -> bool {
 
 /// The status atom of a process state word.
 // Port of erts/emulator/beam/erl_process.c (erts_process_state2status), OTP-29.1.1.
-pub(crate) fn erts_process_state2status(state: u32) -> Term {
+pub(crate) fn erts_process_state2status(state: arinsal_term::PsFlg) -> Term {
     use crate::psflg;
     use arinsal_term::atoms;
 
-    Term::atom(if state & psflg::FREE != 0 {
+    Term::atom(if state.intersects(psflg::FREE) {
         atoms::FREE
-    } else if state & psflg::EXITING != 0 {
+    } else if state.intersects(psflg::EXITING) {
         atoms::EXITING
-    } else if state & psflg::GC != 0 {
+    } else if state.intersects(psflg::GC) {
         atoms::GARBAGE_COLLECTING
-    } else if state & psflg::SUSPENDED != 0 {
+    } else if state.intersects(psflg::SUSPENDED) {
         atoms::SUSPENDED
-    } else if state
-        & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS)
-        != 0
-    {
+    } else if state.intersects(
+        psflg::RUNNING | psflg::RUNNING_SYS | psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS,
+    ) {
         atoms::RUNNING
-    } else if state & (psflg::ACTIVE | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) != 0 {
+    } else if state.intersects(psflg::ACTIVE | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) {
         atoms::RUNNABLE
     } else {
         atoms::WAITING
@@ -79,7 +78,7 @@ pub(crate) fn erts_process_status(pid: Pid) -> Term {
     let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return Term::atom(atoms::UNDEFINED);
     };
-    if let Some(state) = scheduler.with_proc_state(pid, |state| state.load(Ordering::Acquire)) {
+    if let Some(state) = scheduler.with_proc_state(pid, |state| state.read_acqb()) {
         return erts_process_state2status(state);
     }
     // The owner clears `free_process` under its run queue lock before it can pass the

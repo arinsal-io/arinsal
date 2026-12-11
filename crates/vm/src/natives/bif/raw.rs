@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/bif.c (setelement_3, list_to_tuple_1), OTP-29.1.1.
 
-use arinsal_term::{ProcessHeap, Term};
+use arinsal_term::{HeapAlloc, ProcessHeap, Term};
 
 /// Check the list length before building its tuple.
 // Port of erts/emulator/beam/bif.c (list_to_tuple_1), OTP-29.1.1.

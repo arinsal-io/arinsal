@@ -197,7 +197,7 @@ pub(super) fn port_sched_op_reply(
         } else {
             arinsal_term::size_object(value)
         };
-        queue_port_sched_op_reply(scheduler, receiver, from, reference, words, |heap| {
+        queue_port_sched_op_reply(receiver, from, reference, words, |heap| {
             if value.is_immed() {
                 Some(value)
             } else {
@@ -209,22 +209,24 @@ pub(super) fn port_sched_op_reply(
 
 // Port of erts/emulator/beam/io.c:1109 (queue_port_sched_op_reply), OTP-29.1.1.
 fn queue_port_sched_op_reply(
-    scheduler: &Scheduler,
     receiver: &ProcRef,
     from: Term,
     reference: [u32; 3],
     words: usize,
     build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
 ) -> bool {
-    Message::factory_message_create(
+    let mut rp_locks = 0;
+    let Some((mp, msg, hp)) = Message::erts_factory_message_create(
         Some(receiver),
-        from,
+        &mut rp_locks,
         REPLY_WORDS + words,
         |heap| build(heap).map(|value| wrap_port_reply(heap, reference, value)),
-        |node, locks| {
-            scheduler.erts_queue_message(receiver, locks, node);
-        },
-    )
+    ) else {
+        return false;
+    };
+    crate::erts_queue_message(receiver, rp_locks, mp, msg, from, None);
+    drop(hp);
+    true
 }
 
 // Port of erts/emulator/beam/io.c:1109 (queue_port_sched_op_reply), OTP-29.1.1.
@@ -649,14 +651,9 @@ fn port_sig_control(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigDa
             let scheduler = port.scheduler();
             scheduler.with_proc_lookup_raw(caller, |receiver| {
                 let words = port_control_result_size(&result);
-                queue_port_sched_op_reply(
-                    scheduler,
-                    receiver,
-                    port.id(),
-                    data.reference,
-                    words,
-                    |heap| write_port_control_result(heap, result).ok(),
-                );
+                queue_port_sched_op_reply(receiver, port.id(), data.reference, words, |heap| {
+                    write_port_control_result(heap, result).ok()
+                });
             });
             return REDS_CONTROL;
         }
@@ -827,14 +824,9 @@ fn port_sig_call(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData)
                 let Some((words, body)) = erts_decode_ext_size(&bytes) else {
                     return false;
                 };
-                queue_port_sched_op_reply(
-                    scheduler,
-                    receiver,
-                    port.id(),
-                    data.reference,
-                    words + 3,
-                    |heap| decode_port_call_result(heap, words, body),
-                )
+                queue_port_sched_op_reply(receiver, port.id(), data.reference, words + 3, |heap| {
+                    decode_port_call_result(heap, words, body)
+                })
             });
             if sent != Some(false) {
                 return REDS_CALL;
@@ -968,15 +960,15 @@ fn port_sig_info(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData)
         {
             return;
         }
-        let mut node = Message::alloc_message_fragment(port.id(), words, false, |fragment| {
+        let (mut mp, mut msg) = Message::alloc_message_fragment(words, false, |fragment| {
             fragment.build_message_heap(|heap| {
                 let value = make_port_info_term(Some(heap), &mut 0, port, item, registered_name)
                     .expect("sized port info item");
                 wrap_port_reply(heap, data.reference, value)
             })
         });
-        Message::factory_trim_and_close(&mut node);
-        scheduler.erts_queue_message(receiver, 0, node);
+        Message::factory_trim_and_close(&mut mp, &mut msg);
+        crate::erts_queue_message(receiver, 0, mp, msg, port.id(), None);
     });
     REDS_INFO
 }

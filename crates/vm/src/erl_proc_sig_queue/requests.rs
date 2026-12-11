@@ -41,16 +41,13 @@ pub(crate) fn dirty_process_handle_signals(
 pub(crate) fn erts_proc_sig_check_wait_dirty_handle_signals(
     c_p: &mut crate::CP<'_>,
     esdp: &ErtsSchedulerData,
-    state_in: u32,
-) -> u32 {
+    state_in: arinsal_term::PsFlg,
+) -> arinsal_term::PsFlg {
     use crate::receive::FS_HANDLING_SIGS;
     let mut state = state_in;
     if c_p.heap().abi.sig_qs.flags & FS_HANDLING_SIGS != 0 {
         erts_proc_sig_do_wait_dirty_handle_signals__(c_p, esdp);
-        state = c_p
-            .process()
-            .proc_state()
-            .load(std::sync::atomic::Ordering::SeqCst);
+        state = c_p.process().proc_state().read_mb();
     }
     debug_assert_eq!(c_p.heap().abi.sig_qs.flags & FS_HANDLING_SIGS, 0);
     state
@@ -166,11 +163,7 @@ pub(crate) fn elevate_sig_handling_prio(
 ) -> bool {
     let p = &mut crate::CP::bif_p(c_p.cast());
     let min_prio = prio.unwrap_or_else(|| {
-        Priority::from_index(crate::psflg::usr_prio(
-            p.process()
-                .proc_state()
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ) as u8)
+        Priority::from_index(crate::psflg::usr_prio(p.process().proc_state().read_nob()) as u8)
     });
     raw::with_proc_sched_data(c_p, |esdp| {
         crate::erts_proc_lookup_raw(esdp, target, |rp| {
@@ -252,11 +245,6 @@ fn group_leader_reply(
     success: bool,
 ) {
     crate::erts_proc_lookup(esdp, requester, |rp| {
-        let current = if Some(requester) == p.process().self_pid() {
-            Some(p.as_ptr())
-        } else {
-            None
-        };
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         let result = Term::atom(if success {
             arinsal_term::atoms::TRUE
@@ -264,19 +252,19 @@ fn group_leader_reply(
             arinsal_term::atoms::BADARG
         });
         let ref_words = arinsal_term::size_object(reference);
-        Message::alloc_message_heap(
-            rp.proc_ref(),
-            current,
-            from,
-            ref_words + 3,
-            |heap| {
-                let reference = arinsal_term::copy_struct(reference, heap, ref_words);
-                TermBuilder::new(heap).tuple2(reference, result)
-            },
-            |node, locks| {
-                crate::erts_queue_message(esdp, rp.proc_ref(), locks, node);
-            },
-        );
+        let sz = ref_words + 3;
+        let mut rp_locks = if Some(requester) == p.process().self_pid() {
+            crate::ERTS_PROC_LOCK_MAIN
+        } else {
+            0
+        };
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(rp.proc_ref(), &mut rp_locks, sz);
+        let msg = hp.build(&mut mp, sz, |heap| {
+            let reference = arinsal_term::copy_struct(reference, heap, ref_words);
+            TermBuilder::new(heap).tuple2(reference, result)
+        });
+        crate::erts_queue_message(rp.proc_ref(), rp_locks, mp, msg, from, None);
+        drop(hp);
     });
 }
 
@@ -289,19 +277,16 @@ pub(crate) fn reply_request_failure(
 ) {
     crate::erts_proc_lookup(esdp, request.requester(), |rp| {
         let result = Term::atom(arinsal_term::atoms::UNDEFINED);
-        Message::alloc_message_heap(
-            rp.proc_ref(),
-            None,
-            c_p.pid().into(),
-            6,
-            |heap| {
-                let reference = arinsal_term::copy_struct(request.reference(), heap, 3);
-                TermBuilder::new(heap).tuple2(reference, result)
-            },
-            |node, locks| {
-                crate::erts_queue_proc_message(esdp, c_p, rp.proc_ref(), locks, node, None);
-            },
-        );
+        let mut rp_locks = 0;
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(rp.proc_ref(), &mut rp_locks, 6);
+        let msg = hp.build(&mut mp, 6, |heap| {
+            let reference = arinsal_term::copy_struct(request.reference(), heap, 3);
+            TermBuilder::new(heap).tuple2(reference, result)
+        });
+        mp.message_words_mut()
+            .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+        crate::erts_queue_proc_message(c_p, rp.proc_ref(), rp_locks, mp, msg, None);
+        drop(hp);
     });
 }
 /// Send `am_noproc` using the target half returned by a rejected monitor signal.
@@ -332,8 +317,11 @@ pub(crate) fn alive_response(
     alive: bool,
 ) {
     let requester = Message::is_alive_reply(&mut node, alive);
+    // `alive_req->message`, the reply tuple the request carries.
+    let msg = node.message_words().term;
     crate::erts_proc_lookup(esdp, requester, |rp| {
-        crate::erts_queue_message(esdp, rp.proc_ref(), 0, node);
+        let from = Term::atom(arinsal_term::atoms::SYSTEM);
+        crate::erts_queue_message(rp.proc_ref(), 0, node, msg, from, None);
     });
 }
 
@@ -341,7 +329,6 @@ pub(crate) fn alive_response(
 // OTP-29.1.1.
 pub(crate) fn erts_proc_sig_send_is_alive_request(
     p: &mut crate::CP<'_>,
-    esdp: &ErtsSchedulerData,
     pid: Pid,
     reference: Term,
 ) -> bool {
@@ -363,7 +350,9 @@ pub(crate) fn erts_proc_sig_send_is_alive_request(
     } else {
         let mut reply = request.expect("rejected is-alive request");
         Message::is_alive_reply(&mut reply, false);
-        crate::erts_queue_message(esdp, &c_p, crate::ERTS_PROC_LOCK_MAIN, reply);
+        let msg = reply.message_words().term;
+        let from = Term::atom(arinsal_term::atoms::SYSTEM);
+        crate::erts_queue_message(&c_p, crate::ERTS_PROC_LOCK_MAIN, reply, msg, from, None);
         false
     }
 }

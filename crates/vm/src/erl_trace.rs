@@ -383,7 +383,7 @@ fn dispatch(smqp: &mut SysMsgQ) {
     if let Some(pid) = Pid::from_term(receiver) {
         let queued = crate::erl_process::erts_proc().erts_proc_lookup_raw(pid, |proc| {
             proc.queue_dispatched_system_message(|| {
-                Message::from_system_message(smqp.term, smqp.heap.take())
+                (Message::from_system_message(smqp.heap.take()), smqp.term)
             })
         });
         if queued == Some(true) {
@@ -400,7 +400,7 @@ fn dispatch(smqp: &mut SysMsgQ) {
         let queued = crate::register::erts_whereis_process(atoms::LOGGER, |proc| {
             smqp.from.word() == proc.pid().word()
                 || proc.queue_dispatched_system_message(|| {
-                    Message::from_system_message(smqp.term, smqp.heap.take())
+                    (Message::from_system_message(smqp.heap.take()), smqp.term)
                 })
         });
         if queued != Some(true) {

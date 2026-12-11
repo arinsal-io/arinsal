@@ -73,7 +73,7 @@ pub(crate) fn copy_out_registers(c_p: &mut CP<'_>, reg: &SchedulerData) {
 pub(crate) fn schedule_in(
     c_p: &mut CP<'_>,
     esdp: &ErtsSchedulerData,
-    mut state: u32,
+    mut state: arinsal_term::PsFlg,
     reds: u32,
     calls: &mut u32,
 ) -> bool {
@@ -85,27 +85,32 @@ pub(crate) fn schedule_in(
         std::ptr::from_ref(c_p.state()).addr() - c_p.as_ptr().addr(),
         crate::process::PROCESS_STATE_OFFSET
     );
-    let exiting = state & (psflg::EXITING | psflg::FREE) != 0;
     let dirty = esdp.scheduler_type().is_dirty();
     // Port of erts/emulator/beam/erl_process.c:10183 and 10435, OTP-29.1.1:
     // schedule-in charges local reds until a slice is ready to enter process_main.
     let context_reds = reds as i32;
     let mut reds = context_reds;
-    // Port of erts/emulator/beam/erl_process.c:10232-10318 (erts_schedule: the
-    // RUNNING_SYS work is the normal-scheduler branch; erts_dirty_process_main runs
-    // a dirty scheduler's job), OTP-29.1.1. A process that is exiting resumes its
-    // exit (`p->i = beam_continue_exit`) without it.
-    if dirty || exiting {
-        // An exiting process claimed for system work (ERTS_PSFLG_RUNNING_SYS) goes to
-        // ERTS_PSFLG_RUNNING: the cmpxchg of erl_process.c:10377-10404 never refuses an
-        // exiting process.
-        if !dirty && state & psflg::RUNNING_SYS != 0 {
-            let _ = c_p.process().running_sys_to_running();
+    // Port of erts/emulator/beam/erl_process.c:10295-10427 (erts_schedule), OTP-29.1.1:
+    // wait for a dirty signal handler that is handling this process's signals, then on a
+    // normal scheduler the RUNNING_SYS work and the GC check, for every process it selects,
+    // an exiting one included (signal handling returns at once for it; its sys tasks and GC
+    // are skipped). A dirty scheduler touches the signal queue only in
+    // ERTS_PSFLG_DIRTY_RUNNING_SYS; its job runs in erts_dirty_process_main.
+    if dirty {
+        if state.intersects(psflg::DIRTY_RUNNING_SYS) {
+            state = crate::erl_proc_sig_queue::erts_proc_sig_check_wait_dirty_handle_signals(
+                c_p, esdp, state,
+            );
+            // `goto sched_out_proc`.
+            if state.intersects(psflg::EXITING) {
+                return false;
+            }
         }
     } else {
-        let execute =
-            super::executor_run::schedule_in_running_sys(c_p, esdp, &mut state, &mut reds);
-        if !execute {
+        state = crate::erl_proc_sig_queue::erts_proc_sig_check_wait_dirty_handle_signals(
+            c_p, esdp, state,
+        );
+        if !super::executor_run::schedule_in_running_sys(c_p, esdp, &mut state, &mut reds) {
             *calls = (context_reds - reds) as u32;
             return false;
         }
@@ -162,10 +167,10 @@ impl Process {
 
 // Port of erts/emulator/beam/erl_process.c:10508 (trace_schedule_in), OTP-29.1.1.
 #[cold]
-pub(crate) fn trace_schedule_in(c_p: &CP<'_>, state: u32) {
+pub(crate) fn trace_schedule_in(c_p: &CP<'_>, state: arinsal_term::PsFlg) {
     let delay = crate::erts_thr_progress_unmanaged_delay();
     let (flags, name) =
-        if state & crate::psflg::EXITING != 0 && !c_p.process().termination_data().is_null() {
+        if state.intersects(crate::psflg::EXITING) && !c_p.process().termination_data().is_null() {
             (crate::trace::EXITING, arinsal_term::atoms::IN_EXITING)
         } else {
             (crate::trace::SCHED_PROCS, arinsal_term::atoms::IN)
@@ -182,16 +187,18 @@ pub(crate) fn trace_schedule_in(c_p: &CP<'_>, state: u32) {
 
 // Port of erts/emulator/beam/erl_process.c:10550 (trace_schedule_out), OTP-29.1.1.
 #[cold]
-pub(crate) fn trace_schedule_out(c_p: &CP<'_>, state: u32, flags: u32) {
+pub(crate) fn trace_schedule_out(c_p: &CP<'_>, state: arinsal_term::PsFlg, flags: u32) {
     let delay = crate::erts_thr_progress_unmanaged_delay();
-    if crate::trace::is_traced_word(flags, crate::trace::CALL) && state & crate::psflg::FREE == 0 {
+    if crate::trace::is_traced_word(flags, crate::trace::CALL)
+        && !state.intersects(crate::psflg::FREE)
+    {
         crate::proc_create::raw::schedule_time_break(
             c_p,
             crate::trace_bp::ERTS_BP_CALL_TIME_SCHEDULE_OUT,
         );
     }
     let (class, name) =
-        if state & crate::psflg::EXITING != 0 && !c_p.process().termination_data().is_null() {
+        if state.intersects(crate::psflg::EXITING) && !c_p.process().termination_data().is_null() {
             (crate::trace::EXITING, arinsal_term::atoms::OUT_EXITING)
         } else {
             (crate::trace::SCHED_PROCS, arinsal_term::atoms::OUT)

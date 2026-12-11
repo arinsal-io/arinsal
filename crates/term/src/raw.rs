@@ -189,6 +189,36 @@ pub struct Uninit<'h> {
     words: usize,
 }
 
+impl<'h> From<&'h mut [u64]> for Uninit<'h> {
+    /// Borrow an initialized scratch array for term construction.
+    // Port of erts/emulator/beam/erl_term.h (CONS and TUPLEn), OTP-29.1.1.
+    #[inline]
+    fn from(words: &'h mut [u64]) -> Self {
+        let (hp, len) = (words.as_mut_ptr(), words.len());
+        Self::from_allocation(words, hp, len)
+    }
+}
+
+impl<'h> From<&'h mut [MaybeUninit<u64>]> for Uninit<'h> {
+    /// Borrow an uninitialized scratch array for term construction.
+    // Port of erts/emulator/beam/erl_term.h (CONS and TUPLEn), OTP-29.1.1.
+    #[inline]
+    fn from(words: &'h mut [MaybeUninit<u64>]) -> Self {
+        let (hp, len) = (words.as_mut_ptr().cast(), words.len());
+        Self::from_allocation(words, hp, len)
+    }
+}
+
+impl<'h> From<&'h mut arinsal_alloc::typed::AllocBlock> for Uninit<'h> {
+    /// Borrow allocator-owned temporary heap words.
+    // Port of erts/emulator/beam/erl_trace.c (trace_port_receive), OTP-29.1.1.
+    #[inline]
+    fn from(block: &'h mut arinsal_alloc::typed::AllocBlock) -> Self {
+        let (hp, len) = (block.as_mut_ptr(), block.len());
+        Self::from_allocation(block, hp, len)
+    }
+}
+
 impl<'h> Uninit<'h> {
     /// Consume the reservation as uninitialized words and its starting heap pointer.
     // Port of HAlloc in erts/emulator/beam/erl_vm.h, OTP-29.1.1.
@@ -222,11 +252,63 @@ impl<'h> Uninit<'h> {
         self.hp.0.as_ptr()
     }
 
+    /// Partition an allocation at the word offset used to advance the erts heap cursor.
+    // Port of `hp += size` after TUPLE/CONS, erts/emulator/beam/erl_term.h, OTP-29.1.1.
+    #[inline(always)]
+    pub fn split_at(mut self, words: usize) -> (Self, Self) {
+        let prefix = self.take(words);
+        (prefix, self)
+    }
+
+    /// Take the prefix and advance the remaining reservation.
+    // Port of `hp += size` after TUPLE/CONS, erts/emulator/beam/erl_term.h, OTP-29.1.1.
+    #[inline(always)]
+    pub fn take(&mut self, words: usize) -> Self {
+        assert!(words <= self.words);
+        // SAFETY: the split stays within the allocation or at its one-past-end cursor.
+        let next = unsafe { self.hp.0.add(words) };
+        let hp = std::mem::replace(&mut self.hp, Hp(next, PhantomData));
+        self.words -= words;
+        Self { hp, words }
+    }
+
     /// Write `CONS(hp, car, cdr)` into this reservation.
     // Port of erts/emulator/beam/erl_term.h (CONS), OTP-29.1.1.
     #[inline(always)]
     pub fn cons_at(self, car: Term, cdr: Term) -> Term {
         cons_at(self.into_ptr(2), car, cdr)
+    }
+
+    /// Tag the last cell of the reserved list prefix before the caller fills it.
+    // Port of erts/emulator/beam/dist.c (erts_internal_dist_spawn_request_4), OTP-29.1.1.
+    #[inline]
+    pub fn last_cons(&self) -> Term {
+        assert!(self.words >= 2);
+        make_list(self.hp.0.as_ptr().wrapping_add(self.words - 2))
+    }
+
+    /// Write one option cell at the high end of the remaining prefix.
+    /// The caller sets the last CDR to the reusable tail before exposing the list.
+    // Port of erts/emulator/beam/dist.c (erts_internal_dist_spawn_request_4), OTP-29.1.1.
+    #[inline]
+    pub fn cons_from_end(&mut self, car: Term) -> Term {
+        assert!(self.words >= 2);
+        self.words -= 2;
+        let hp = self.hp.0.as_ptr().wrapping_add(self.words);
+        cons_at(hp, car, make_list(hp.wrapping_sub(2)))
+    }
+
+    /// Whether every word in this reservation was taken.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.words == 0
+    }
+
+    /// The reserved cursor saved across slices of a trapping binary-to-list conversion.
+    // Port of erts/emulator/beam/binary.c (ErtsB2LState.hp), OTP-29.1.1.
+    #[inline]
+    pub fn into_bin_list_cursor(self, bytes: usize) -> usize {
+        self.into_ptr(2 * bytes).expose_provenance()
     }
 
     // Port of erts/emulator/beam/erl_record.c (erl_create_local_native_record), OTP-29.1.1.
@@ -274,8 +356,7 @@ impl<'h> Uninit<'h> {
 // Port of HAlloc in erts/emulator/beam/erl_vm.h, OTP-29.1.1.
 #[inline(always)]
 pub fn halloc_uninit(heap: &mut (impl HeapAlloc + ?Sized), words: usize) -> Uninit<'_> {
-    let hp = heap.alloc_halloc(words);
-    Uninit::from_allocation(heap, hp, words)
+    heap.halloc(words)
 }
 
 impl crate::ProcessHeap {
@@ -457,7 +538,12 @@ pub(crate) fn clear_for_exit(p: &mut ProcessHeap) {
 pub unsafe fn cleanup_process_off_heap(p: *mut ProcessHeap) {
     // SAFETY: these fields are process-owned and the caller has exclusive access.
     unsafe {
-        debug_assert!((*p).abi.static_flags & crate::heap::ERTS_STC_FLG_SHADOW_PROC == 0);
+        debug_assert!(
+            !(*p)
+                .abi
+                .static_flags
+                .intersects(crate::ERTS_STC_FLG_SHADOW_PROC)
+        );
         crate::gc::release_off_heap_chain((*p).abi.off_heap.first);
         (*p).abi.off_heap = crate::heap::ErlOffHeap::default();
         crate::gc::release_off_heap_chain(std::mem::take(&mut (*p).abi.wrt_bins));
@@ -508,14 +594,16 @@ pub unsafe fn is_gc_desired_internal(
     p: *const crate::NativeAbi,
     htop: *const u64,
     stop: *const u64,
-    extra_flags: u32,
+    extra_flags: crate::PFlags,
 ) -> bool {
     let free = (stop.addr() as isize).wrapping_sub(htop.addr() as isize) >> 3;
     // SAFETY: MAIN covers the fragment size, binary heap threshold and process flags.
     unsafe {
         (free < (*p).mbuf_sz as isize)
             | ((*p).off_heap.overhead > (*p).bin_vheap_sz)
-            | ((*p).flags & (crate::pflags::F_FORCE_GC | extra_flags) != 0)
+            | ((*p)
+                .flags
+                .intersects(crate::pflags::F_FORCE_GC | extra_flags))
     }
 }
 
@@ -1104,7 +1192,7 @@ pub(crate) fn write_heap_filler(start: *mut u64, words: usize) {
 /// Write `CONS(hp, car, cdr)` to two words reserved by the caller.
 // Port of erts/emulator/beam/erl_term.h:240-241 (CONS), OTP-29.1.1.
 #[inline(always)]
-pub fn cons_at(hp: *mut u64, car: Term, cdr: Term) -> Term {
+pub(crate) fn cons_at(hp: *mut u64, car: Term, cdr: Term) -> Term {
     store(hp as usize, car.bits());
     store(hp.wrapping_add(1) as usize, cdr.bits());
     make_list(hp)
@@ -2660,6 +2748,34 @@ impl Uninit<'_> {
         unsafe { write_heap_bitstring(hp, src, offset, size) }
     }
 
+    /// Extract a bit range into this reservation, sharing a BinRef for non-heap results.
+    // Port of erts/emulator/beam/erl_bits.c (erts_build_sub_bitstring), OTP-29.1.1.
+    #[inline]
+    pub fn build_sub_bitstring(self, source: BinRef<'_>, offset: usize, size: usize) -> Term {
+        debug_assert!(offset <= source.bit_len && size <= source.bit_len - offset);
+        let offset = source.start_bit + offset;
+        if size <= 64 * 8 {
+            self.write_heap_bitstring(source.window(), offset, size)
+        } else {
+            debug_assert!(!source.original.is_non_value());
+            self.build_refc_sub_bitstring(source.original, source.base as *const u8, offset, size)
+        }
+    }
+
+    /// Initialize the mutable SubBits of an active writable binary.
+    // Port of erts/emulator/beam/erl_bits.c (erts_bs_append_checked), OTP-29.1.1.
+    #[inline]
+    pub fn writable_sub_bitstring(self, owner: Term, base: usize, size: usize) -> Term {
+        erl_sub_bits_init(
+            self.into_ptr(5),
+            crate::bits::SUB_BITS_MUTABLE | crate::bits::SUB_BITS_VOLATILE,
+            owner,
+            base,
+            0,
+            size,
+        )
+    }
+
     // Port of erts/emulator/beam/erl_bits.c (erts_new_bitstring_refc, erts_shrink_binary_term),
     // OTP-29.1.1. HAlloc's original size stays in the header when the payload is shortened.
     pub(crate) fn fill_heap_bits(
@@ -2719,7 +2835,7 @@ pub(crate) fn init_heap_bits(hp: *mut u64, size: usize) {
 /// # Safety
 /// `hp` must hold `heap_bits_size(size)` writable words disjoint from the source.
 // Port of erts/emulator/beam/erl_bits.h (HEAP_BITSTRING), OTP-29.1.1.
-pub unsafe fn write_heap_bitstring(hp: *mut u64, src: &[u8], offset: usize, size: usize) -> Term {
+unsafe fn write_heap_bitstring(hp: *mut u64, src: &[u8], offset: usize, size: usize) -> Term {
     debug_assert!(size <= 64 * 8);
     init_heap_bits(hp, size);
     // SAFETY: the two header words precede the reserved payload and the source is disjoint.
@@ -2727,20 +2843,32 @@ pub unsafe fn write_heap_bitstring(hp: *mut u64, src: &[u8], offset: usize, size
     Term::from_ptr(hp, 2)
 }
 
-/// `erts_build_sub_bitstring(&hp, 0, NULL, base, offset, size)` for `size <=
-/// ERL_ONHEAP_BITS_LIMIT`: `HEAP_BITSTRING(hp, base, offset, size)` from a base pointer.
+/// Advance the JIT heap cursor by one extracted bitstring.
 ///
-/// Contract: `hp` is the address of `heap_bits_size(size)` words reserved by the caller; `base` is from
-/// [`erts_get_bitstring`] on a live bitstring holding `offset + size` bits.
-// Port of erts/emulator/beam/erl_bits.c:2635-2647 (erts_build_sub_bitstring) and
-// erl_bits.h:171-176 (HEAP_BITSTRING), OTP-29.1.1.
-pub fn erts_build_heap_sub_bitstring(hp: usize, base: usize, offset: usize, size: usize) -> Term {
-    debug_assert!(size <= 64 * 8);
-    // SAFETY: the live source covers offset + size bits and hp is a fresh reservation.
-    unsafe {
-        let src = std::slice::from_raw_parts(base as *const u8, (offset + size).div_ceil(8));
-        write_heap_bitstring(hp as *mut u64, src, offset, size)
-    }
+/// # Safety
+/// The cursor must have room for the extracted bitstring. The base and tagged BinRef must be
+/// the outputs of `ERTS_GET_BITSTRING_REF` and remain live through initialization.
+// Port of erts/emulator/beam/erl_bits.c (erts_build_sub_bitstring), OTP-29.1.1.
+pub unsafe fn erts_build_sub_bitstring(
+    hp: &mut *mut u64,
+    br_flags: u64,
+    br: *const u64,
+    base: *const u8,
+    offset: usize,
+    size: usize,
+) -> Term {
+    debug_assert!(size <= 64 * 8 || (!br.is_null() && br_flags & 3 == 2));
+    let words = crate::erts_extracted_bitstring_size(size);
+    let start = *hp;
+    *hp = start.wrapping_add(words);
+    let source = BinRef {
+        base: base as usize,
+        start_bit: offset,
+        bit_len: size,
+        original: Term(br as u64 | br_flags),
+        heap: PhantomData,
+    };
+    Uninit::from_allocation(hp, start, words).build_sub_bitstring(source, 0, size)
 }
 
 /// Test an Erlang term for a bitstring and extract its offsets, refreshing a volatile base
@@ -3600,29 +3728,34 @@ pub unsafe fn binary_payload(term: Term) -> (usize, usize) {
 /// Write a BinRef and SubBits with a null off-heap link in eight reserved words.
 /// The caller links the BinRef or keeps the Binary live for the lifetime of the term.
 // Port of erts/emulator/beam/erl_bits.c (erts_wrap_refc_bitstring), OTP-29.1.1.
-pub fn wrap_refc_bitstring_at(
-    hp: *mut u64,
-    binary: arinsal_alloc::raw::BinaryView<'_>,
-    base: *const u8,
-    offset: usize,
-    size: usize,
-) -> Term {
-    store_at(hp, HEADER_BIN_REF);
-    store_at(hp.wrapping_add(1), binary.header_ptr() as u64);
-    store_at(hp.wrapping_add(2), 0);
-    let flags = if binary.has_flags(crate::bits::BINARY_FLAG_WRITABLE) {
-        crate::bits::SUB_BITS_VOLATILE
-    } else {
-        0
-    };
-    erl_sub_bits_init(
-        hp.wrapping_add(3),
-        flags,
-        Term::from_ptr(hp, 2),
-        base as usize,
-        offset,
-        size,
-    )
+impl Uninit<'_> {
+    /// Write a BinRef and SubBits with a null off-heap link in eight reserved words.
+    /// The caller keeps the Binary live for the lifetime of the term.
+    pub fn wrap_refc_bitstring_at(
+        self,
+        binary: arinsal_alloc::raw::BinaryView<'_>,
+        base: *const u8,
+        offset: usize,
+        size: usize,
+    ) -> Term {
+        let hp = self.into_ptr(8);
+        store_at(hp, HEADER_BIN_REF);
+        store_at(hp.wrapping_add(1), binary.header_ptr() as u64);
+        store_at(hp.wrapping_add(2), 0);
+        let flags = if binary.has_flags(crate::bits::BINARY_FLAG_WRITABLE) {
+            crate::bits::SUB_BITS_VOLATILE
+        } else {
+            0
+        };
+        erl_sub_bits_init(
+            hp.wrapping_add(3),
+            flags,
+            Term::from_ptr(hp, 2),
+            base as usize,
+            offset,
+            size,
+        )
+    }
 }
 
 // Port of erts/emulator/beam/erl_bits.h (erl_sub_bits_init), OTP-29.1.1.

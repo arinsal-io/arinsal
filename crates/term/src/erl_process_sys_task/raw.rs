@@ -342,11 +342,14 @@ unsafe impl Send for DirtySysTasks {}
 
 impl Default for DirtySysTasks {
     fn default() -> Self {
-        Self(null_mut())
+        Self::EMPTY
     }
 }
 
 impl DirtySysTasks {
+    /// No task waits (`p->dirty_sys_tasks = NULL`).
+    pub const EMPTY: Self = Self(null_mut());
+
     /// Whether no task waits.
     pub fn is_empty(&self) -> bool {
         self.0.is_null()

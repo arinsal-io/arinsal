@@ -22,7 +22,7 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::erl_bits::with_aligned_bytes;
 use arinsal_term::raw::estack::ErtsEStack;
-use arinsal_term::raw::{BinRef, Cons, bitstring_extent, cons_at};
+use arinsal_term::raw::{BinRef, Cons, bitstring_extent};
 use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -721,10 +721,11 @@ fn finish_stack(
     mut ioterm: Term,
 ) -> Term {
     if !stack.is_empty() {
-        let mut hp = p.heap_mut().alloc_halloc(2 * stack.len());
+        let mut hp = p.heap_mut().halloc(2 * stack.len());
         while !stack.is_empty() {
-            ioterm = cons_at(hp, ioterm, stack.pop());
-            hp = hp.wrapping_add(2);
+            let (cell, rest) = hp.split_at(2);
+            ioterm = cell.cons_at(ioterm, stack.pop());
+            hp = rest;
         }
     }
     ioterm
@@ -786,9 +787,9 @@ fn build_utf8_return(
         if err {
             if num_leftovers > 0 {
                 let leftover_bin = binary(p, leftover);
-                let hp = p.heap_mut().alloc_halloc(4);
-                rest_term = cons_at(hp, rest_term, Term::NIL);
-                rest_term = cons_at(hp.wrapping_add(2), leftover_bin, rest_term);
+                let (tail, head) = p.heap_mut().halloc(4).split_at(2);
+                rest_term = tail.cons_at(rest_term, Term::NIL);
+                rest_term = head.cons_at(leftover_bin, rest_term);
             }
         } else {
             rest_term = binary(p, leftover);
@@ -796,9 +797,9 @@ fn build_utf8_return(
                 reason = Term::atom(atoms::INCOMPLETE);
             }
         }
-        let hp = p.heap_mut().alloc_halloc(4);
+        let hp = p.heap_mut().halloc(4);
         let bin = raw::mk_utf8_result_bin(bin, pos);
-        arinsal_term::tuple3_at(hp, reason, bin, rest_term)
+        hp.tuple3_at(reason, bin, rest_term)
     }
 }
 

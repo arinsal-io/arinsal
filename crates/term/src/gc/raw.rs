@@ -315,13 +315,9 @@ impl<'a> GcRootRange<'a> {
 /// `setup_rootset`.
 // Port of erts/emulator/beam/erl_gc.c:2693-2697 (setup_rootset), OTP-29.1.1.
 pub(super) fn recv_marker_refs<'a>(
-    blk: *mut core::ffi::c_void,
+    blk: *mut crate::erl_proc_sig_queue::ErtsRecvMarkerBlock,
 ) -> Option<&'a mut [Term; crate::erl_proc_sig_queue::ERTS_RECV_MARKER_BLOCK_SIZE]> {
     // SAFETY: `recv_mrk_blk` is null or the process's own `ErtsRecvMarkerBlock`, which it owns
     // under MAIN throughout the collection; the borrow covers only its `ref` array.
-    unsafe {
-        blk.cast::<crate::erl_proc_sig_queue::ReceiveMarkers>()
-            .as_mut()
-    }
-    .map(|blk| &mut blk.refs)
+    unsafe { blk.as_mut() }.map(|blk| &mut blk.refs)
 }

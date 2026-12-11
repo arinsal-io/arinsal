@@ -6,7 +6,7 @@
 use arinsal_arith::big;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::Cons;
-use arinsal_term::{ErtsCodePtr, Term, atoms};
+use arinsal_term::{ErtsCodePtr, HeapAlloc, Term, atoms};
 
 macro_rules! arithmetic_bif {
     ($name:ident, $function:literal, $helper:ident, $source:literal) => {

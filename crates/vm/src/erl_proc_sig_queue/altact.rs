@@ -1,6 +1,6 @@
 // Port of erts/emulator/beam/erl_proc_sig_queue.c, OTP-29.1.1.
 
-use crate::erl_message::{Message, MessageData, erts_alloc_message_heap_state};
+use crate::erl_message::{Message, MessageData, MessageHp, erts_alloc_message_heap_state};
 use crate::{MessageNode, Pid};
 use arinsal_term::{Term, message::sigtag, size_object};
 
@@ -58,10 +58,10 @@ impl crate::CP<'_> {
         let sender = self.pid();
         crate::erts_proc_sched_data(self, |process, esdp| {
             crate::erts_proc_lookup(esdp, pid, |receiver| {
-                let current = if std::ptr::eq(process.process(), &**receiver.proc_ref()) {
-                    Some(process.as_ptr())
+                let mut rp_locks = if std::ptr::eq(process.process(), &**receiver.proc_ref()) {
+                    crate::ERTS_PROC_LOCK_MAIN
                 } else {
-                    None
+                    0
                 };
                 let token = if crate::seq_trace::has_token(process.process()) {
                     crate::seq_trace::on_send(process.as_ptr(), to, value)
@@ -92,11 +92,10 @@ impl crate::CP<'_> {
                     | (u32::from(alias != Term::NIL) * sigtag::ALTACT_ALIAS)
                     | (u32::from(token != Term::NIL) * sigtag::ALTACT_TOKEN);
                 let from = Term::from(sender);
-                let queue = |mut node: MessageNode, ty| {
+                let queue = |mut node: MessageNode, info: Term, ty| {
                     // The message node becomes the ERTS_SIG_Q_OP_ALTACT_MSG signal; its info
                     // tuple, referred from `ERL_MESSAGE_FROM`, is all of the signal's data
                     // (erl_proc_sig_queue.c, erts_proc_sig_send_altact_msg).
-                    let info = node.message_words().term;
                     // ERTS_SIG_Q_TYPE_HEAP_FRAG: the info tuple names the fragment now.
                     node.convert_to_altact(
                         sigtag::make_tag(sigtag::OP_ALTACT_MSG, ty, extra),
@@ -112,38 +111,42 @@ impl crate::CP<'_> {
                     );
                 };
                 let mut state = receiver.state();
-                let off_heap = state & crate::psflg::OFF_HEAP_MSGQ != 0;
-                if let Some((mut on_heap, mut node)) =
-                    erts_alloc_message_heap_state(receiver.proc_ref(), current, &mut state, hsz + 2)
-                {
-                    node.message_words_mut().term = on_heap.build(hsz + 2, |heap| {
+                if state.intersects(crate::psflg::OFF_HEAP_MSGQ) {
+                    let (node, info) = Message::alloc_message_fragment(hsz, true, |heap| {
                         altact_info(heap, from, counted, alias, token, None)
                     });
-                    queue(node, sigtag::TYPE_HEAP);
-                    drop(on_heap);
+                    queue(node, info, sigtag::TYPE_OFF_HEAP);
                     process.bump_send_reds(hsz);
-                } else if off_heap {
-                    let node = Message::alloc_message_fragment(from, hsz, true, |heap| {
+                    return;
+                }
+                // `hsz += 2`: extra elements in the info tuple if we get a heap fragment.
+                let (mut node, mut hp) = erts_alloc_message_heap_state(
+                    receiver.proc_ref(),
+                    &mut state,
+                    &mut rp_locks,
+                    hsz + 2,
+                );
+                if let MessageHp::OnHeap(_) = hp {
+                    // `HRelease(rp, alloc_end_hp, end_hp)` of the two extra words.
+                    let info = hp.build(&mut node, hsz + 2, |heap| {
                         altact_info(heap, from, counted, alias, token, None)
                     });
-                    queue(node, sigtag::TYPE_OFF_HEAP);
+                    queue(node, info, sigtag::TYPE_HEAP);
+                    drop(hp);
                     process.bump_send_reds(hsz);
                 } else {
-                    let mut node = crate::erts_alloc_message(0);
-                    let mut fragment =
-                        arinsal_term::message::NodeFragment::new_message_buffer(hsz + 2);
-                    let address = fragment.header_address();
-                    let info = altact_info(
-                        &mut fragment.fragment_mut(),
-                        from,
-                        counted,
-                        alias,
-                        token,
-                        Some(address),
-                    );
-                    node.message_words_mut().term = info;
-                    node.message_words_mut().data = Some(MessageData::heap_frag(fragment));
-                    queue(node, sigtag::TYPE_HEAP_FRAG);
+                    let address = node
+                        .message_words()
+                        .data
+                        .as_ref()
+                        .and_then(MessageData::header)
+                        .expect("ERTS_SIG_Q_TYPE_HEAP_FRAG has a heap fragment")
+                        .addr()
+                        .get();
+                    let info = hp.build(&mut node, hsz + 2, |heap| {
+                        altact_info(heap, from, counted, alias, token, Some(address))
+                    });
+                    queue(node, info, sigtag::TYPE_HEAP_FRAG);
                     process.bump_send_reds(hsz + 2);
                 }
             });

@@ -5,13 +5,14 @@ use similar_asserts::assert_eq;
 fn envelope() -> super::MessageNode {
     let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(2);
     let term = TermBuilder::new(&mut frag.fragment_mut()).tuple(&[Term::small(17).unwrap()]);
-    Message::from_message_buffer(term, frag)
+    let mut mp = Message::from_message_buffer(frag);
+    mp.message_words_mut().term = term;
+    mp
 }
 
 #[test]
 fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
     use crate::{Priority, psflg};
-    use std::sync::atomic::Ordering;
 
     crate::boot::init_test_node();
     let scheduler = crate::erl_process::erts_scheduler();
@@ -22,21 +23,19 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
     scheduler
         .with_proc_lookup_raw(pid, |receiver| {
             let allocate = |current: Option<*mut Process>| {
-                let mut storage = None;
-                Message::alloc_message_heap(
-                    receiver,
-                    current,
-                    Term::atom(arinsal_term::atoms::SYSTEM),
-                    3,
-                    |heap| TermBuilder::new(heap).tuple2(Term::NIL, Term::NIL),
-                    |mut node, _| {
-                        storage = Some((
-                            node.heap_fragment().is_some(),
-                            node.message_words().has_heap_frag(),
-                        ));
-                    },
-                );
-                storage.unwrap()
+                let mut rp_locks = if current.is_some() {
+                    crate::ERTS_PROC_LOCK_MAIN
+                } else {
+                    0
+                };
+                let (mut mp, mut hp) = crate::erts_alloc_message_heap(receiver, &mut rp_locks, 3);
+                hp.build(&mut mp, 3, |heap| {
+                    TermBuilder::new(heap).tuple2(Term::NIL, Term::NIL)
+                });
+                (
+                    mp.heap_fragment().is_some(),
+                    mp.message_words().has_heap_frag(),
+                )
             };
             assert_eq!(allocate(None), (false, true));
             child.with_task(|c_p| {
@@ -44,18 +43,12 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
                 assert_eq!(allocate(Some(c_p.as_ptr())), (false, false));
                 assert_eq!(c_p.heap().used_words(), before + 3);
             });
-            receiver
-                .proc_state()
-                .fetch_or(psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+            receiver.proc_state().read_bor_nob(psflg::OFF_HEAP_MSGQ);
             assert_eq!(allocate(None), (true, false));
-            receiver
-                .proc_state()
-                .fetch_and(!psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+            receiver.proc_state().read_band_nob(!psflg::OFF_HEAP_MSGQ);
             drop(child);
             assert_eq!(allocate(None), (false, false));
-            receiver
-                .proc_state()
-                .fetch_or(psflg::DIRTY_RUNNING, Ordering::Relaxed);
+            receiver.proc_state().read_bor_nob(psflg::DIRTY_RUNNING);
             assert_eq!(allocate(None), (false, true));
         })
         .unwrap();
@@ -73,10 +66,7 @@ fn off_heap_message_fragment_stays_outside_gc_roots_until_removed() {
     let mut process = crate::boot::test_empty_process();
     // An off-heap process as erl_create_process sets it: the queue mode and the state bit.
     process.heap.abi.sig_qs.flags = arinsal_term::ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ;
-    process.heap.abi.state.store(
-        crate::psflg::OFF_HEAP_MSGQ,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    process.heap.abi.state.set_nob(crate::psflg::OFF_HEAP_MSGQ);
     let heap_words = process.heap.total_heap_size_words();
     process.msgq().push_message(envelope());
 
@@ -413,7 +403,8 @@ fn message_node_prefix_matches_erl_message_h() {
     assert_eq!(super::ERTS_MESSAGE_TERM_OFFSET, 16);
     let from = Term::pid(77, 0).expect("local pid");
     let term = Term::small(5).expect("small");
-    let mut node: super::MessageNode = crate::erts_alloc_message_term(term);
+    let mut node: super::MessageNode = crate::erts_alloc_message(0);
+    node.message_words_mut().term = term;
     node.message_words_mut().token = Term::NIL;
     node.set_from(from);
     assert_eq!(node.from(), from);

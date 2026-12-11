@@ -8,10 +8,10 @@
 use crate::natives::bif::{bif_badarg, bif_error, bif_system_limit};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::raw::{Cons, Tuple, Tuple2, cons_at, proper_list_len, record_view};
+use arinsal_term::raw::{Cons, Tuple, Tuple2, proper_list_len, record_view};
 use arinsal_term::{
-    Atom, ErtsCodePtr, HeapAlloc, HeapReservation, Term, TermBuilder, TermKind, atoms,
-    find_record_definition, map1_at, record_map_pairs, tuple2_at,
+    Atom, ErtsCodePtr, HeapReservation, Term, TermBuilder, TermKind, atoms, find_record_definition,
+    record_map_pairs,
 };
 
 enum Fail {
@@ -49,9 +49,11 @@ fn ret(c_p: *mut ProcessHeader, result: Result<Term, Fail>) -> Term {
 // Port of erts/emulator/beam/erl_record.c (erl_create_local_native_record, records_create_4,
 // records_update_4), OTP-29.1.1.
 pub(crate) fn field_id(p: &mut crate::CP<'_>, module: Atom, name: Atom, key: Term) -> Term {
-    let hp = p.heap_mut().alloc_halloc(6);
-    let record_id = tuple2_at(hp, Term::atom(module), Term::atom(name));
-    tuple2_at(hp.wrapping_add(3), record_id, key)
+    let (record_id, field_id) = p.heap_mut().halloc(6).split_at(3);
+    field_id.tuple2_at(
+        record_id.tuple2_at(Term::atom(module), Term::atom(name)),
+        key,
+    )
 }
 
 /// `records:create/4`.
@@ -234,13 +236,14 @@ pub(crate) extern "C" fn records_get_field_names_1(
     let Some(record_ref) = record_view(&record) else {
         return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, record);
     };
-    let mut hp = p.heap_mut().alloc_halloc(2 * record_ref.len());
+    let mut hp = p.heap_mut().halloc(2 * record_ref.len());
     let mut list = Term::NIL;
     for index in (0..record_ref.len()).rev() {
         let sorted = record_ref.sorted_index(index).expect("record field order");
         let key = record_ref.key(sorted).expect("record definition key");
-        list = cons_at(hp, Term::atom(key), list);
-        hp = hp.wrapping_add(2);
+        let (cell, rest) = hp.split_at(2);
+        list = cell.cons_at(Term::atom(key), list);
+        hp = rest;
     }
     list
 }
@@ -309,10 +312,6 @@ fn definition(p: &mut crate::CP<'_>, module: Atom, name: Atom) -> Result<Term, F
         };
         fields = builder.cons(field, fields);
     }
-    let options = map1_at(
-        builder.heap_alloc().alloc_halloc(6),
-        Term::atom(atoms::IS_EXPORTED),
-        exported,
-    );
+    let options = builder.map1(Term::atom(atoms::IS_EXPORTED), exported);
     Ok(builder.tuple2(options, fields))
 }

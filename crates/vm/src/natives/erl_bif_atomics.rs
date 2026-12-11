@@ -7,8 +7,8 @@ use super::bif::{bif_badarg, bif_error, bif_system_limit, erts_bif_prep_error};
 use crate::utils::{sint_words, uint_words};
 use arinsal_arith::big::{term_to_uword, to_i64, to_u64};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{ErtsCodePtr, HeapAlloc, HeapReservation, ProcessHeapHandle};
-use arinsal_term::{Term, TermBuilder, atoms, exc, map2_at};
+use arinsal_term::{ErtsCodePtr, HeapReservation, ProcessHeapHandle};
+use arinsal_term::{Term, TermBuilder, atoms, exc};
 use raw::{
     ATOMICS_PER_CACHE_LINE, AtomicsRef, CountersRef, ERTS_ATOMIC64_SIZE, atomics_per_counter,
 };
@@ -410,12 +410,9 @@ fn counters_info(p: &mut crate::CP<'_>, x: &[Term]) -> Term {
         let mut bld = TermBuilder::new(&mut hp);
         let size_value = bld.int_from_u64(arity);
         let memory_value = bld.int_from_u64(memory);
-        map2_at(
-            hp.alloc_halloc(MAP2_SZ),
-            Term::atom(atoms::MEMORY),
-            memory_value,
-            Term::atom(atoms::SIZE),
-            size_value,
+        bld.map2(
+            (Term::atom(atoms::MEMORY), memory_value),
+            (Term::atom(atoms::SIZE), size_value),
         )
     })
     .unwrap_or_else(|| erts_bif_prep_error(p, exc::EXC_BADARG))

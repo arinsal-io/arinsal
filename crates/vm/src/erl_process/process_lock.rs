@@ -148,31 +148,39 @@ impl<'p> ProcLocksHeld<'p> {
 pub(crate) fn erts_try_lock_sig_free_proc(
     pid: Pid,
     locks: ErtsProcLocks,
-    mut statep: Option<&mut u32>,
+    mut statep: Option<&mut arinsal_term::PsFlg>,
 ) -> Option<ProcPtr> {
-    let fail_state = psflg::SIG_Q | psflg::SIG_IN_Q | statep.as_deref().copied().unwrap_or(0);
+    let fail_state = psflg::SIG_Q
+        | psflg::SIG_IN_Q
+        | statep
+            .as_deref()
+            .copied()
+            .unwrap_or(arinsal_term::PsFlg::EMPTY);
     let tmp_locks = ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ | locks;
     erts_proc()
         .erts_proc_lookup_raw(pid, |p| {
             let state = p.proc_state();
-            let current = state.load(Ordering::Relaxed);
+            let current = state.read_nob();
             if let Some(statep) = statep.as_deref_mut() {
                 *statep = current;
             }
-            if current & psflg::FREE != 0 {
+            if current.intersects(psflg::FREE) {
                 return None;
             }
             let mut held = ProcLocksHeld::new(p);
-            if current & fail_state != 0 || !held.try_lock(tmp_locks) {
+            if current.intersects(fail_state) || !held.try_lock(tmp_locks) {
                 return Some(ERTS_PROC_LOCK_BUSY);
             }
-            let current = state.load(Ordering::Relaxed);
+            let current = state.read_nob();
             if let Some(statep) = statep.as_deref_mut() {
                 *statep = current;
             }
-            if current & fail_state != 0 || !held.msgq_is_empty() || !held.sig_qs_cont_is_empty() {
+            if current.intersects(fail_state)
+                || !held.msgq_is_empty()
+                || !held.sig_qs_cont_is_empty()
+            {
                 held.unlock(tmp_locks);
-                return (current & psflg::FREE == 0).then_some(ERTS_PROC_LOCK_BUSY);
+                return (!current.intersects(psflg::FREE)).then_some(ERTS_PROC_LOCK_BUSY);
             }
             held.unlock(tmp_locks & !locks);
             std::mem::forget(held);
@@ -197,35 +205,29 @@ pub(crate) fn suspend_process(
     let mut held = ProcLocksHeld::new(&p);
     held.guards_locked(locks);
     let state = p.proc_state();
-    let mut current = state.load(Ordering::Acquire);
-    while current & psflg::SUSPENDED == 0 {
-        if current & (psflg::RUNNING | psflg::DIRTY_RUNNING | psflg::EXITING) != 0 {
+    let mut current = state.read_acqb();
+    while !current.intersects(psflg::SUSPENDED) {
+        if current.intersects(psflg::RUNNING | psflg::DIRTY_RUNNING | psflg::EXITING) {
             held.unlock(locks);
             return false;
         }
-        match state.compare_exchange(
-            current,
-            current | psflg::SUSPENDED,
-            Ordering::Release,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => {
-                if crate::natives::misc::profile_runnable_procs()
-                    && current
-                        & (psflg::ACTIVE
-                            | psflg::ACTIVE_SYS
-                            | psflg::DIRTY_ACTIVE_SYS
-                            | psflg::RUNNING
-                            | psflg::RUNNING_SYS
-                            | psflg::DIRTY_RUNNING
-                            | psflg::DIRTY_RUNNING_SYS)
-                        == psflg::ACTIVE
-                {
-                    p.profile_runnable_proc(false);
-                }
-                break;
+        let exp = current;
+        current = state.cmpxchg_relb(exp | psflg::SUSPENDED, exp);
+        if current == exp {
+            if crate::natives::misc::profile_runnable_procs()
+                && current
+                    & (psflg::ACTIVE
+                        | psflg::ACTIVE_SYS
+                        | psflg::DIRTY_ACTIVE_SYS
+                        | psflg::RUNNING
+                        | psflg::RUNNING_SYS
+                        | psflg::DIRTY_RUNNING
+                        | psflg::DIRTY_RUNNING_SYS)
+                    == psflg::ACTIVE
+            {
+                p.profile_runnable_proc(false);
             }
-            Err(updated) => current = updated,
+            break;
         }
     }
     *p.rcount_mut(held.status.as_mut().expect("STATUS held")) += 1;
@@ -368,7 +370,7 @@ fn proc_safelock(
 
 /// `ERTS_PROC_IS_EXITING(p)`.
 fn erts_proc_is_exiting(p: &Process) -> bool {
-    p.proc_state().load(Ordering::Acquire) & psflg::EXITING != 0
+    p.proc_state().read_acqb().intersects(psflg::EXITING)
 }
 
 /// Look up a process and return it with the requested locks held.
@@ -599,7 +601,7 @@ impl Process {
             debug_assert!(esdp.free_process().is_none());
             crate::erts_ptab_delete_element(self.pid());
         }
-        self.proc_state().fetch_or(psflg::FREE, Ordering::Release);
+        self.proc_state().read_bor_relb(psflg::FREE);
         detach_dist_entry();
         held.unlock(ERTS_PROC_LOCKS_ALL_MINOR);
     }

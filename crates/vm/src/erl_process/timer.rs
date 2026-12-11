@@ -19,7 +19,7 @@ pub(crate) use cq::CanceledTimerQueue;
 
 use crate::drv::Port;
 use crate::erl_time_sup;
-use arinsal_term::message::{MessageData, MessageWords, NodeFragment, OwnedSignal};
+use arinsal_term::message::{MessageData, NodeFragment};
 use arinsal_term::{Term, atoms};
 pub(crate) use raw::BifTimerYieldCursor;
 pub use raw::BifTimerYieldState;
@@ -1310,16 +1310,10 @@ fn bif_timer_timeout(esdp: &crate::ErtsSchedulerData, service: &TimerService, in
     if index.btm().time_out() {
         let send = |process: &crate::ProcRef| {
             let btm = index.btm();
-            let mut node = OwnedSignal::<crate::Event>::new_message(
-                MessageWords {
-                    data: btm.take_buffer().map(MessageData::heap_frag),
-                    term: btm.message(),
-                    token: Term::atom(atoms::UNDEFINED),
-                },
-                0,
-            );
-            node.set_from(Term::atom(atoms::CLOCK_SERVICE));
-            crate::erts_queue_message(esdp, process, 0, node);
+            let mut mp = crate::erts_alloc_message(0);
+            mp.message_words_mut().data = btm.take_buffer().map(MessageData::heap_frag);
+            let from = Term::atom(atoms::CLOCK_SERVICE);
+            crate::erts_queue_message(process, 0, mp, btm.message(), from, None);
             if index.unlink_bif_timer(process) {
                 index.get().pre_dec_refc();
             }
@@ -1361,10 +1355,10 @@ fn proc_timeout_common(index: TimerPtr) -> bool {
                 return false;
             }
             process.take_receive_lock();
-            let state = process.proc_state().load(Ordering::Acquire);
+            let state = process.proc_state().read_acqb();
             process.release_receive_lock();
-            if state & (crate::psflg::ACTIVE | crate::psflg::EXITING) == 0 {
-                process.schedule_process(Some(state), 0);
+            if !state.intersects(crate::psflg::ACTIVE | crate::psflg::EXITING) {
+                process.schedule_process(state, 0);
             }
             true
         })
@@ -1742,7 +1736,10 @@ fn cancel_bif_timer(tmr: TimerPtr, held: Option<&mut crate::BtmLock<'_>>) -> i32
     tmr.with_receiver_proc(|proc| {
         // An exiting process destroys the tree itself, maybe right now.
         let mut delete = |btm: &mut crate::BtmLock<'_>| {
-            if proc.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING == 0
+            if !proc
+                .proc_state()
+                .read_acqb()
+                .intersects(crate::psflg::EXITING)
                 && proc.bif_timers(btm).delete_timer(tmr)
             {
                 res = 1;
@@ -2019,6 +2016,7 @@ impl crate::CP<'_> {
 mod tests {
     use super::*;
     use crate::unique::ordinary_ref_words;
+    use arinsal_term::message::OwnedSignal;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex, mpsc};
 
@@ -2489,10 +2487,13 @@ mod tests {
         drop(heap);
 
         wheel.bump_timers(10);
-        let mut node = process
-            .fetch_first(process.proc_state())
-            .0
-            .expect("timer message");
+        let mut node: OwnedSignal<crate::Event> = {
+            let mut msgq = process.lock_msgq();
+            process
+                .sig_inq(&mut msgq)
+                .pop_front_signal()
+                .expect("timer message")
+        };
         similar_asserts::assert_eq!(node.from(), Term::atom(atoms::CLOCK_SERVICE));
         assert!(node.fragment_words().is_none());
         let words = node.message_words();

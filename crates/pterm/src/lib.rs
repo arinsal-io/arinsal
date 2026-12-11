@@ -335,6 +335,13 @@ impl Store {
             .map(|tuple| tuple.pair().1)
     }
 
+    /// Read the published table's bucket capacity under scheduler thread progress.
+    // Port of erts/emulator/beam/erl_bif_persistent.c (erts_debug_persistent_term_xtra_info),
+    // OTP-29.1.1.
+    pub fn allocated(&self) -> usize {
+        self.active_table().allocated()
+    }
+
     /// `erts_init_persistent_dumping()`: the `ErtsLiteralArea` addresses of every stored
     /// term (`erts_persistent_areas`, `erts_num_persistent_areas`), written over the active
     /// table's own bucket array. Only the crash dump calls this, with every other thread

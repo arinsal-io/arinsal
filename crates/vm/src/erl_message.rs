@@ -1,18 +1,15 @@
 //! Port of erts/emulator/beam/erl_message.c and erl_message.h, OTP-29.1.1.
 
 use crate::process::*;
-use crate::{Event, OwnedSignal, Process, Signal};
+use crate::{Event, OwnedSignal, Signal};
 use arinsal_term::message::{FragmentMut, MessageHeapBuilder};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, size_object};
-use std::sync::atomic::Ordering;
 
 mod queue;
 mod raw;
 mod send;
-pub use queue::{
-    erts_proc_trylock_main, erts_queue_message, erts_queue_proc_message, erts_queue_system_message,
-};
-pub(crate) use raw::erts_alloc_message_heap_state;
+pub(crate) use queue::erts_queue_proc_messages;
+pub use queue::{erts_proc_trylock_main, erts_queue_message, erts_queue_proc_message};
 pub(crate) use raw::exit_signal_data;
 pub(crate) use raw::nif_select_signal_data;
 pub(crate) use raw::schedule_msgq_off_heap;
@@ -48,16 +45,15 @@ pub(crate) fn copy_struct_own_heap<const N: usize>(
 pub(crate) use arinsal_term::message::{MessageData, MessageWords};
 
 impl Message {
-    /// The message of an `enif_send`: `erts_alloc_message(0, NULL)` whose `data.heap_frag` is
-    /// the heap-fragment chain the process-independent NIF environment built the term in
-    /// (the environment relinquishes the chain when `enif_send` succeeds).
+    /// The message of an `enif_send` from a `msg_env`: `erts_alloc_message(0, NULL)` whose
+    /// `data.heap_frag` is the heap-fragment chain the process-independent NIF environment built
+    /// the term in (the environment relinquishes the chain when `enif_send` succeeds).
     // Port of erts/emulator/beam/erl_nif.c:815-840 (`erts_create_message_from_nif_env`),
     // OTP-29.1.1.
     pub(crate) fn from_nif_env(
-        term: Term,
         heap_frag: Option<arinsal_term::message::NodeFragment>,
     ) -> MessageNode {
-        let mut mp = crate::erts_alloc_message_term(term);
+        let mut mp = crate::erts_alloc_message(0);
         mp.message_words_mut().data = heap_frag.map(MessageData::heap_frag);
         mp
     }
@@ -66,56 +62,9 @@ impl Message {
     /// fragment chain.
     // Port of erts/emulator/beam/erl_message.c (erts_factory_close), OTP-29.1.1.
     pub(crate) fn from_message_buffer(
-        term: Term,
         fragment: arinsal_term::message::NodeFragment,
     ) -> MessageNode {
-        Self::from_nif_env(term, Some(fragment))
-    }
-
-    // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap,
-    // in_message_fragment, copy_struct), OTP-29.1.1.
-    fn copy_counted(
-        term: Term,
-        words: usize,
-        literals: &arinsal_term::LiteralAreas,
-    ) -> MessageNode {
-        let mut mp = crate::erts_alloc_message_term(term);
-        if words != 0 {
-            let message = mp.message_words_mut();
-            let mut heap_frag = arinsal_term::message::NodeFragment::new_message_buffer(words);
-            message.term = arinsal_term::copy_struct_litopt(
-                term,
-                &mut heap_frag.fragment_mut(),
-                words,
-                literals,
-            );
-            message.data = Some(MessageData::heap_frag(heap_frag));
-        }
-        mp
-    }
-
-    /// The message node of a send: `erts_alloc_message(sz, &hp)` then `copy_struct` into the
-    /// node's own heap fragment, so the message and its data are one allocation
-    /// (`ERTS_MSG_COMBINED_HFRAG`). `words` is `size_object_litopt(term, literals)`.
-    // Port of erts/emulator/beam/erl_message.c (erts_send_message) and erl_message.h
-    // (erts_alloc_message), OTP-29.1.1.
-    pub(super) fn node_counted(
-        from: Term,
-        term: Term,
-        words: usize,
-        literals: &arinsal_term::LiteralAreas,
-    ) -> MessageNode {
-        let mut node = crate::erts_alloc_message(words);
-        node.set_from(from);
-        let copied = match node.heap_fragment() {
-            Some(mut fragment) => {
-                arinsal_term::copy_struct_litopt(term, &mut fragment, words, literals)
-            }
-            None => term,
-        };
-        // `ERL_MESSAGE_TERM(mp) = copy_struct(...)`, word 2 of the node.
-        node.message_words_mut().term = copied;
-        node
+        Self::from_nif_env(Some(fragment))
     }
 
     /// Build a NIF readiness message in its own queue node before polling can deliver it.
@@ -125,13 +74,11 @@ impl Message {
         words: usize,
         build: impl FnOnce(&mut arinsal_term::message::FragmentMut<'_>) -> Option<Term>,
     ) -> Option<MessageNode> {
-        let from = Term::atom(arinsal_term::atoms::SYSTEM);
         // prepare_select_msg reserves two extra words for ErtsNifSelectSignalData.
         let mut node = match fd {
             Some(_) => crate::plain_event_node_with_fragment(Signal::NifSelect, words + 2),
             None => crate::erts_alloc_message(words + 2),
         };
-        node.set_from(from);
         let mut fragment = node
             .heap_fragment()
             .expect("the select message has a fragment");
@@ -154,7 +101,6 @@ impl Message {
         term: Term,
         heap_frag: Option<arinsal_term::message::NodeFragment>,
     ) -> MessageNode {
-        let from = Term::atom(arinsal_term::atoms::SYSTEM);
         // `erts_create_message_from_nif_env(msg_env, hsz)` allocates a combined message
         // with `hsz = 2` words for `ErtsNifSelectSignalData` and chains `menv->env.heap_frag`
         // onto `mp->hfrag.next`.
@@ -162,7 +108,6 @@ impl Message {
             Some(_) => crate::plain_event_node_with_fragment(Signal::NifSelect, 2),
             None => crate::erts_alloc_message(2),
         };
-        node.set_from(from);
         let mut fragment = node
             .heap_fragment()
             .expect("the select message has a fragment");
@@ -177,185 +122,210 @@ impl Message {
         node
     }
 
-    /// The message of a send to an on-heap receiver that could not take it on its heap:
-    /// `erts_alloc_message(0, NULL)` (a message reference) plus `new_message_buffer(sz)` as
-    /// `data.heap_frag`, then `copy_struct` into the buffer. `words` is
-    /// `size_object_litopt(term, literals)`.
-    // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap,
-    // in_message_fragment), OTP-29.1.1.
-    pub(super) fn node_heap_frag(
-        from: Term,
-        term: Term,
-        words: usize,
-        literals: &arinsal_term::LiteralAreas,
-    ) -> MessageNode {
-        let mut mp = Self::copy_counted(term, words, literals);
-        mp.set_from(from);
-        mp
-    }
-
-    /// Build and queue a message for the receiver found by the caller's process lookup.
-    // Port of erts/emulator/beam/erl_process.h (erts_alloc_message_heap) and
-    // erl_message.c (erts_try_alloc_message_on_heap), OTP-29.1.1.
-    pub(crate) fn alloc_message_heap(
-        receiver: &crate::ProcRef,
-        current: Option<*mut Process>,
-        from: Term,
-        words: usize,
-        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Term,
-        queue: impl FnOnce(MessageNode, crate::ErtsProcLocks),
-    ) {
-        let receiver_locks = if current.is_some() {
-            crate::ERTS_PROC_LOCK_MAIN
-        } else {
-            0
-        };
-        let mut state = receiver.proc_state().load(Ordering::Relaxed);
-        if let Some((mut on_heap, mut mp)) =
-            erts_alloc_message_heap_state(receiver, current, &mut state, words)
-        {
-            mp.message_words_mut().term = on_heap.build(words, build);
-            mp.set_from(from);
-            queue(mp, crate::ERTS_PROC_LOCK_MAIN);
-            drop(on_heap);
-            return;
-        }
-        queue(
-            Self::alloc_message_fragment(
-                from,
-                words,
-                state & crate::psflg::OFF_HEAP_MSGQ != 0,
-                |fragment| fragment.build_message_heap(build),
-            ),
-            receiver_locks,
-        );
-    }
-
-    /// Build and close a message factory, undoing the heap allocation if the build fails.
-    /// Passing no receiver selects the combined fragment for send tracing.
+    /// Allocate a message factory on the receiver (`erts_factory_message_create`), build in it
+    /// and close it, undoing the heap allocation if the build fails (`None`). Passing no
+    /// receiver selects the combined fragment for send tracing. Returns the message, its term
+    /// and the receiver heap that keeps MAIN until the caller has queued the message.
     // Port of erts/emulator/beam/erl_message.c (erts_factory_message_create,
     // erts_factory_undo, erts_factory_trim_and_close), OTP-29.1.1.
-    pub(crate) fn factory_message_create(
-        receiver: Option<&crate::ProcRef>,
-        from: Term,
+    pub(crate) fn erts_factory_message_create<'p>(
+        receiver: Option<&'p crate::ProcRef>,
+        plp: &mut crate::ErtsProcLocks,
         words: usize,
         build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<Term>,
-        queue: impl FnOnce(MessageNode, crate::ErtsProcLocks),
-    ) -> bool {
+    ) -> Option<(MessageNode, Term, MessageHp<'p>)> {
         let mut state = receiver.map_or(crate::psflg::OFF_HEAP_MSGQ, |receiver| {
-            receiver.proc_state().load(Ordering::Relaxed)
+            receiver.proc_state().read_nob()
         });
-        if let Some(receiver) = receiver
-            && let Some((mut on_heap, mut mp)) =
-                erts_alloc_message_heap_state(receiver, None, &mut state, words)
-        {
-            let Some(term) = on_heap.build_factory(words, build) else {
-                return false;
-            };
-            mp.message_words_mut().term = term;
-            mp.set_from(from);
-            queue(mp, crate::ERTS_PROC_LOCK_MAIN);
-            drop(on_heap);
-            return true;
+        let (mut mp, mut hp) = match receiver {
+            Some(receiver) => erts_alloc_message_heap_state(receiver, &mut state, plp, words),
+            None => (crate::erts_alloc_message(words), MessageHp::InMessage),
+        };
+        if let MessageHp::OnHeap(on_heap) = &mut hp {
+            let term = on_heap.build_factory(words, build)?;
+            return Some((mp, term, hp));
         }
-        let mut node = if state & crate::psflg::OFF_HEAP_MSGQ != 0 {
-            crate::erts_alloc_message(words)
-        } else {
-            let mut node = crate::erts_alloc_message(0);
-            if words != 0 {
-                let fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
-                node.message_words_mut().data = Some(MessageData::heap_frag(fragment));
-            }
-            node
-        };
-        let Some(term) = node.build_message_factory(build) else {
-            return false;
-        };
-        node.set_from(from);
-        node.message_words_mut().term = term;
-        Self::factory_trim_and_close(&mut node);
-        queue(node, 0);
-        true
+        let mut term = mp.build_message_factory(build)?;
+        Self::factory_trim_and_close(&mut mp, &mut term);
+        Some((mp, term, hp))
     }
 
-    /// Build a message in the fragment selected by `erts_alloc_message_heap_state`.
+    /// `in_message_fragment` of `erts_try_alloc_message_on_heap` and the build at its `*hpp`:
+    /// the message and its data are one allocation for an off-heap queue, else a message
+    /// reference with a heap fragment of its own. Returns the node and the built term; the
+    /// caller stores the term (`erts_queue_message`, or `ERL_MESSAGE_TERM` of a message it
+    /// links itself).
     // Port of erts/emulator/beam/erl_message.c:668-688 (erts_try_alloc_message_on_heap), OTP-29.1.1.
     pub(crate) fn alloc_message_fragment(
-        from: Term,
         words: usize,
         off_heap: bool,
         build: impl FnOnce(&mut FragmentMut<'_>) -> Term,
-    ) -> MessageNode {
-        if off_heap {
-            let mut node = crate::erts_alloc_message(words);
-            node.set_from(from);
-            let term = build(&mut node.heap_fragment().expect("inline heap fragment"));
-            node.message_words_mut().term = term;
-            node
-        } else {
-            // in_message_fragment: `erts_alloc_message(0, NULL)`, then
-            // `mp->data.heap_frag = new_message_buffer(sz)`.
-            let mut node = crate::erts_alloc_message(0);
-            node.set_from(from);
-            let message = node.message_words_mut();
-            let mut fragment = arinsal_term::message::NodeFragment::new_message_buffer(words);
-            message.term = build(&mut fragment.fragment_mut());
-            message.data = Some(MessageData::heap_frag(fragment));
-            node
-        }
+    ) -> (MessageNode, Term) {
+        let mut mp = in_message_fragment(words, off_heap);
+        let term = build(&mut erts_message_to_heap_frag(&mut mp).expect("message heap fragment"));
+        (mp, term)
     }
 
     /// Close a message heap factory, trimming unused words before the message is queued.
     // Port of erts/emulator/beam/erl_message.c (erts_factory_trim_and_close), OTP-29.1.1.
-    pub(crate) fn factory_trim_and_close(node: &mut MessageNode) {
+    pub(crate) fn factory_trim_and_close(node: &mut MessageNode, term: &mut Term) {
         let message = node.message_words_mut();
         if !message.combined() {
             if let Some(mut fragment) = message.take_heap_frag()
                 && (fragment.has_next() || !fragment.is_empty())
             {
                 if !fragment.has_next() {
-                    fragment.resize_to_used(&mut message.term);
+                    fragment.resize_to_used(term);
                 }
                 message.data = Some(MessageData::heap_frag(fragment));
             }
             return;
         }
-        let mut term = message.term;
-        node.shrink_message(&mut term);
-        node.message_words_mut().term = term;
+        node.shrink_message(term);
     }
 
     /// A message whose term was built in `heap`, its own heap fragment
     /// (`erts_alloc_message(hsz, &hp)`).
     // Port of erts/emulator/beam/erl_message.c (erts_alloc_message), OTP-29.1.1.
-    pub(crate) fn from_heap_block(
-        term: Term,
-        heap: arinsal_term::message::MessageHeapBlock,
-    ) -> MessageNode {
+    pub(crate) fn from_heap_block(heap: arinsal_term::message::MessageHeapBlock) -> MessageNode {
         if heap.is_empty() {
             // Nothing was built: an immediate or literal term (`data.attached == NULL`).
-            return crate::erts_alloc_message_term(term);
+            return crate::erts_alloc_message(0);
         }
-        Self::from_message_buffer(term, heap.into_fragment())
+        Self::from_message_buffer(heap.into_fragment())
     }
 
     /// The dispatcher's message of an `ErtsSysMsgQ`: `erts_alloc_message(0, NULL)` with
     /// `data.heap_frag = bp`.
     // Port of erts/emulator/beam/erl_trace.c (sys_msg_dispatcher_func, queue_message), OTP-29.1.1.
     pub(crate) fn from_system_message(
-        term: Term,
         heap: Option<arinsal_term::message::MessageHeap>,
     ) -> MessageNode {
         match heap {
-            Some(arinsal_term::message::MessageHeap::Heap(heap)) => {
-                Self::from_heap_block(term, heap)
-            }
-            Some(arinsal_term::message::MessageHeap::Node(node)) => {
-                Self::from_nif_env(term, Some(node))
-            }
-            None => crate::erts_alloc_message_term(term),
+            Some(arinsal_term::message::MessageHeap::Heap(heap)) => Self::from_heap_block(heap),
+            Some(arinsal_term::message::MessageHeap::Node(node)) => Self::from_nif_env(Some(node)),
+            None => crate::erts_alloc_message(0),
         }
     }
+}
+
+/// `*hpp` and `*ohpp` of `erts_alloc_message_heap`: where the caller builds the message.
+pub(crate) enum MessageHp<'p> {
+    /// The receiver's young heap, MAIN held (`*plp & ERTS_PROC_LOCK_MAIN`); dropping this
+    /// releases a MAIN the allocation took (`erts_proc_unlock` after the message is queued).
+    OnHeap(raw::OnHeap<'p>),
+    /// The message's own heap fragment (`erts_message_to_heap_frag(mp)`), none for `sz == 0`.
+    InMessage,
+}
+
+impl MessageHp<'_> {
+    /// Build the message term at `*hpp`, releasing the unused words.
+    #[inline]
+    pub(crate) fn build<R>(
+        &mut self,
+        mp: &mut MessageNode,
+        sz: usize,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+    ) -> R {
+        match self {
+            Self::OnHeap(on_heap) => on_heap.build(sz, build),
+            Self::InMessage => match erts_message_to_heap_frag(mp) {
+                Some(mut fragment) => fragment.build_message_heap(build),
+                None => MessageHeapBuilder::without_heap(build),
+            },
+        }
+    }
+}
+
+impl MessageHp<'_> {
+    /// `copy_struct_litopt(message, msize, &hp, ohp, &litarea)` and `copy_struct(stoken,
+    /// seq_trace_size, &hp, ohp)` at `*hpp`: the copied message and token.
+    // Port of erts/emulator/beam/erl_message.c:791-800,857-863 (erts_send_message), OTP-29.1.1.
+    #[inline]
+    pub(crate) fn copy_message(
+        &mut self,
+        mp: &mut MessageNode,
+        value: Term,
+        words: usize,
+        token: Term,
+        token_words: usize,
+        literals: &arinsal_term::LiteralAreas,
+    ) -> (Term, Term) {
+        match self {
+            Self::OnHeap(on_heap) => {
+                on_heap.copy_message(value, words, token, token_words, literals)
+            }
+            Self::InMessage => match erts_message_to_heap_frag(mp) {
+                Some(mut hp) => {
+                    let value = arinsal_term::copy_struct_litopt(value, &mut hp, words, literals);
+                    let token = if token_words == 0 {
+                        token
+                    } else {
+                        arinsal_term::copy_struct(token, &mut hp, token_words)
+                    };
+                    (value, token)
+                }
+                None => (value, token),
+            },
+        }
+    }
+}
+
+/// `erts_message_to_heap_frag(mp)`: the combined fragment of `mp`, else its `data.heap_frag`.
+// Port of erts/emulator/beam/erl_message.h (erts_message_to_heap_frag), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_message_to_heap_frag(mp: &mut MessageNode) -> Option<FragmentMut<'_>> {
+    if mp.message_words().combined() {
+        return mp.heap_fragment();
+    }
+    mp.message_words_mut().data.as_mut()?.heap_frag_mut()
+}
+
+/// `in_message_fragment` of `erts_try_alloc_message_on_heap`: `erts_alloc_message(sz, &hp)`
+/// for an off-heap queue, else `erts_alloc_message(0, NULL)` with `data.heap_frag =
+/// new_message_buffer(sz)` when `sz != 0`.
+// Port of erts/emulator/beam/erl_message.c:668-688 (erts_try_alloc_message_on_heap), OTP-29.1.1.
+#[inline]
+pub(crate) fn in_message_fragment(sz: usize, off_heap: bool) -> MessageNode {
+    if off_heap {
+        return crate::erts_alloc_message(sz);
+    }
+    let mut mp = crate::erts_alloc_message(0);
+    if sz != 0 {
+        let bp = arinsal_term::message::NodeFragment::new_message_buffer(sz);
+        mp.message_words_mut().data = Some(MessageData::heap_frag(bp));
+    }
+    mp
+}
+
+/// `erts_alloc_message_heap_state(pp, psp, plp, sz, &hp, &ohp)`: a message for `pp` and the
+/// heap its term is built in, the receiver's young heap when MAIN is held or can be taken
+/// (`*plp |= ERTS_PROC_LOCK_MAIN`) and it has room, else the message's own fragment. `*psp` is
+/// the receiver state that selected the layout (read again under a MAIN this call took).
+// Port of erts/emulator/beam/erl_process.h:2879 (erts_alloc_message_heap_state), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_alloc_message_heap_state<'p>(
+    pp: &'p crate::ProcRef,
+    psp: &mut arinsal_term::PsFlg,
+    plp: &mut crate::ErtsProcLocks,
+    sz: usize,
+) -> (MessageNode, MessageHp<'p>) {
+    if psp.intersects(crate::psflg::OFF_HEAP_MSGQ) {
+        return (crate::erts_alloc_message(sz), MessageHp::InMessage);
+    }
+    raw::erts_try_alloc_message_on_heap(pp, psp, plp, sz)
+}
+
+/// `erts_alloc_message_heap(pp, plp, sz, &hp, &ohp)`.
+// Port of erts/emulator/beam/erl_process.h:2901 (erts_alloc_message_heap), OTP-29.1.1.
+#[inline]
+pub(crate) fn erts_alloc_message_heap<'p>(
+    pp: &'p crate::ProcRef,
+    plp: &mut crate::ErtsProcLocks,
+    sz: usize,
+) -> (MessageNode, MessageHp<'p>) {
+    let mut state = pp.proc_state().read_nob();
+    erts_alloc_message_heap_state(pp, &mut state, plp, sz)
 }
 
 impl Message {
@@ -412,33 +382,16 @@ impl Message {
     }
 }
 
-/// Where a message `c_p` builds to itself, `sz` words long, goes while it handles a signal:
-/// `None` is its young heap, which has room; otherwise a heap fragment of the message's own.
-/// `state` is `c_p->state`. The heap of an exiting or dirty running process is volatile (a
-/// dirty scheduler builds at `HEAP_TOP` without the main lock), so such a message never
-/// touches it.
-// Port of erts/emulator/beam/erl_process.h:2879 (erts_alloc_message_heap_state) and
-// erl_message.c:621 (erts_try_alloc_message_on_heap, main lock held), OTP-29.1.1.
-pub(crate) fn erts_alloc_message_heap(
-    c_p: &Process,
-    state: u32,
-    sz: usize,
-) -> Option<arinsal_term::message::MessageHeapBlock> {
-    (!erts_try_alloc_message_on_heap(c_p, state, sz))
-        .then(|| arinsal_term::message::MessageHeapBlock::with_words(sz))
-}
-
-/// Whether a message fits on the locked receiver's heap.
-// Port of erts/emulator/beam/erl_message.c:635-641 (erts_try_alloc_message_on_heap), OTP-29.1.1.
-pub(crate) fn erts_try_alloc_message_on_heap(c_p: &Process, state: u32, sz: usize) -> bool {
-    erts_try_alloc_message_on_heap_fields(&c_p.heap, state, sz)
-}
-
-/// Test the available space and GC state of a MAIN-locked recipient's heap.
+/// The `try_on_heap` test of a MAIN-locked receiver: its heap is consistent (not volatile),
+/// GC is enabled and `HEAP_LIMIT - HEAP_TOP > sz`.
 // Port of erts/emulator/beam/erl_message.c:638-641 (erts_try_alloc_message_on_heap), OTP-29.1.1.
-fn erts_try_alloc_message_on_heap_fields(heap: &ProcessHeap, state: u32, sz: usize) -> bool {
-    use crate::psflg;
-    state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) == 0
+#[inline]
+pub(crate) fn erts_try_alloc_message_on_heap_fields(
+    heap: &ProcessHeap,
+    state: arinsal_term::PsFlg,
+    sz: usize,
+) -> bool {
+    !state.intersects(crate::psflg::VOLATILE_HEAP)
         && heap.gc_enabled()
         && heap.halloc_words_left().is_some_and(|left| left > sz)
 }
@@ -598,13 +551,4 @@ pub fn erts_alloc_message(sz: usize) -> MessageNode {
         },
         sz,
     )
-}
-
-/// `erts_alloc_message(0, NULL)` with `ERL_MESSAGE_TERM(mp) = term`: the node of an
-/// immediate or literal message.
-#[inline]
-pub fn erts_alloc_message_term(term: arinsal_term::Term) -> MessageNode {
-    let mut mp = erts_alloc_message(0);
-    mp.message_words_mut().term = term;
-    mp
 }

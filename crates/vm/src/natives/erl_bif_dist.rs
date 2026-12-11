@@ -9,10 +9,8 @@ use crate::monitor_link::node_flag;
 use crate::natives::bif::{erts_bif_prep_trap, erts_bif_prep_yield_return};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::erl_term::tuple_pair;
-use arinsal_term::raw::{Cons, Tuple, cons_at, make_list, proper_list_len};
-use arinsal_term::{
-    ErtsCodePtr, ExportEntry, HeapAlloc, ProcessHeapHandle, Term, TermBuilder, atoms,
-};
+use arinsal_term::raw::{Cons, Tuple, proper_list_len};
+use arinsal_term::{ErtsCodePtr, ExportEntry, ProcessHeapHandle, Term, TermBuilder, atoms};
 
 static SPAWN_REQUEST_YIELD_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
@@ -221,22 +219,15 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
             // Port of erts/emulator/beam/dist.c:5998-6061 (erts_internal_dist_spawn_request_4),
             // OTP-29.1.1: rebuild only the prefix before the last removed option and reuse
             // `new_opts` as the tail.
-            let mut heap = ProcessHeapHandle(p.heap_mut());
-            let start = heap.alloc_halloc(2 * rebuild_opts);
-            let mut hp = start.wrapping_add(2 * (rebuild_opts - 1));
-            let push = |hp: &mut *mut u64, car| {
-                let cell = *hp;
-                *hp = cell.wrapping_sub(2);
-                cons_at(cell, car, make_list(*hp))
-            };
+            let mut hp = p.heap_mut().halloc(2 * rebuild_opts);
             let reusable_tail = new_opts;
-            new_opts = make_list(hp);
+            new_opts = hp.last_cons();
             let mut previous = Term::NIL;
             if add_link {
-                previous = push(&mut hp, Term::atom(atoms::LINK));
+                previous = hp.cons_from_end(Term::atom(atoms::LINK));
             }
             if add_monitor {
-                previous = push(&mut hp, Term::atom(atoms::MONITOR));
+                previous = hp.cons_from_end(Term::atom(atoms::MONITOR));
             }
             let mut scan = opts;
             let mut rm_cnt = 0usize;
@@ -259,9 +250,9 @@ fn dist_spawn_request(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Term {
                     }
                     continue;
                 }
-                previous = push(&mut hp, car);
+                previous = hp.cons_from_end(car);
             }
-            debug_assert_eq!(hp, start.wrapping_sub(2));
+            debug_assert!(hp.is_empty());
         }
         opts = new_opts;
     }

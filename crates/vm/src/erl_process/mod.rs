@@ -92,9 +92,10 @@ pub(crate) use arinsal_erts_process::{ErtsAuxWorkData, msacc, ssi};
 pub use arinsal_erts_process::{MSACC_STATE_COUNT, MsaccState, sys_time, unique};
 
 pub use crate::drv::{AsyncReadyClean, erts_msacc_init_thread, sched_stat};
+pub(crate) use crate::erl_message::{MessageHp, erts_alloc_message_heap};
 pub use crate::erl_message::{
-    MessageNode, erts_alloc_message, erts_alloc_message_term, erts_proc_trylock_main,
-    erts_queue_message, erts_queue_proc_message, erts_queue_system_message,
+    MessageNode, erts_alloc_message, erts_proc_trylock_main, erts_queue_message,
+    erts_queue_proc_message,
 };
 pub use arinsal_term::NativeAbi;
 pub use arinsal_term::erl_process_sys_task::{
@@ -140,7 +141,7 @@ use crate::Process;
 use crate::erl_ptab::ErtsPTab;
 use arinsal_alloc::ethread::{ETHR_THR_NAME_MAX, ErtsTid, EthrThrOpts, ethr_thr_create};
 use arinsal_term::ptab::PtabIdRing;
-use arinsal_term::{Term, atoms};
+use arinsal_term::{ErtsPsState, ErtsRunQueueHead, PsFlg, PxsFlg, Term, atoms};
 use arinsal_thr_progress::ethread::{
     erts_tse_fetch, erts_tse_prepare_timed, erts_tse_return, erts_tse_wait,
 };
@@ -477,25 +478,30 @@ const EXITED: u8 = 3;
 /// are not part of it: they say which queue entries of the process exist, and outlive the
 /// state (a process that ran from a proxy entry may wait while its own entry is still queued).
 #[cfg(test)]
-const RUN_STATE_MASK: u32 = psflg::ACTIVE | psflg::RUNNING | psflg::RUNNING_SYS | psflg::FREE;
+const RUN_STATE_MASK: PsFlg = psflg::ACTIVE
+    .union(psflg::RUNNING)
+    .union(psflg::RUNNING_SYS)
+    .union(psflg::FREE);
 
 /// `ERTS_PSFLG_RUNNING | ERTS_PSFLG_RUNNING_SYS | ERTS_PSFLG_DIRTY_RUNNING |
 /// ERTS_PSFLG_DIRTY_RUNNING_SYS`: executing on some scheduler (erl_process.c `is_running`).
-const ANY_RUNNING: u32 =
-    psflg::RUNNING | psflg::RUNNING_SYS | psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS;
+const ANY_RUNNING: PsFlg = psflg::RUNNING
+    .union(psflg::RUNNING_SYS)
+    .union(psflg::DIRTY_RUNNING)
+    .union(psflg::DIRTY_RUNNING_SYS);
 
 /// `ERTS_PSFLG_ACTIVE | ERTS_PSFLG_ACTIVE_SYS`: has Erlang work or system work (signals,
 /// system tasks) to do on a normal scheduler (erl_process.c `is_active`).
-const ANY_ACTIVE: u32 = psflg::ACTIVE | psflg::ACTIVE_SYS;
+const ANY_ACTIVE: PsFlg = psflg::ACTIVE.union(psflg::ACTIVE_SYS);
 
 // `ERTS_PSFLG_RUNNING_SYS` is running and `ERTS_PSFLG_ACTIVE_SYS` active, as erts_schedule's
 // `is_running` / `is_active` tests read them (erl_process.c:10070-10090), OTP-29.1.1.
-const fn run_state_of(word: u32) -> u8 {
-    if word & (psflg::ACTIVE | psflg::FREE) == psflg::FREE {
+const fn run_state_of(word: PsFlg) -> u8 {
+    if word.bits() & psflg::ACTIVE.union(psflg::FREE).bits() == psflg::FREE.bits() {
         EXITED
-    } else if word & ANY_RUNNING != 0 {
+    } else if word.intersects(ANY_RUNNING) {
         RUNNING
-    } else if word & ANY_ACTIVE != 0 {
+    } else if word.intersects(ANY_ACTIVE) {
         QUEUED
     } else {
         WAITING
@@ -523,7 +529,7 @@ enum Enqueue {
 /// A suspended process without system work gets no entry (erl_process.c:6582-6590): it keeps
 /// `ERTS_PSFLG_ACTIVE` outside every run queue until a resume, which comes as a signal and
 /// so queues it with `ERTS_PSFLG_ACTIVE_SYS`.
-fn check_enqueue(word: &mut u32) -> Enqueue {
+fn check_enqueue(word: &mut PsFlg) -> Enqueue {
     let prio = psflg::act_prio(*word);
     if *word & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) == psflg::SUSPENDED
     {
@@ -531,16 +537,16 @@ fn check_enqueue(word: &mut u32) -> Enqueue {
     }
     let qbit = 1_u32 << prio;
     // The highest priority queue the process is in; a bit out of range when in none.
-    let in_prq = ((*word & psflg::IN_PRQ_MASK) >> psflg::IN_PRQ_OFFSET) | (1 << 4);
+    let in_prq = ((*word & psflg::IN_PRQ_MASK).bits() >> psflg::IN_PRQ_OFFSET) | (1 << 4);
     let max_qbit = in_prq.isolate_lowest_one();
     if qbit >= max_qbit {
         return Enqueue::Not;
     }
-    *word |= qbit << psflg::IN_PRQ_OFFSET;
-    if *word & (psflg::IN_RUNQ | psflg::USR_PRIO_MASK) != prio << psflg::USR_PRIO_OFFSET {
+    *word |= psflg::in_prq(prio);
+    if *word & (psflg::IN_RUNQ | psflg::USR_PRIO_MASK) != psflg::usr_prio_bits(prio) {
         return Enqueue::Proxy;
     }
-    *word = (*word & !psflg::PRQ_PRIO_MASK) | psflg::IN_RUNQ | (prio << psflg::PRQ_PRIO_OFFSET);
+    *word = (*word & !psflg::PRQ_PRIO_MASK) | psflg::IN_RUNQ | psflg::prq_prio_bits(prio);
     Enqueue::Real
 }
 
@@ -548,13 +554,13 @@ fn check_enqueue(word: &mut u32) -> Enqueue {
 /// process with dirty work and no system tasks goes to the dirty run queue of its kind
 /// ([`check_dirty_enqueue`]), unless it is exiting, which a normal scheduler does; any other
 /// goes to a normal run queue ([`check_enqueue`]). `actual` is the word the change replaces.
-fn check_enqueue_in_prio_queue(word: &mut u32, actual: u32) -> (Enqueue, Option<DirtyKind>) {
+fn check_enqueue_in_prio_queue(word: &mut PsFlg, actual: PsFlg) -> (Enqueue, Option<DirtyKind>) {
     if *word & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) == psflg::SUSPENDED
     {
         return (Enqueue::Not, None);
     }
-    if *word & psflg::SYS_TASKS == 0 && *word & psflg::DIRTY_WORK != 0 {
-        if *word & psflg::EXITING != 0 {
+    if !(*word).intersects(psflg::SYS_TASKS) && (*word).intersects(psflg::DIRTY_WORK) {
+        if (*word).intersects(psflg::EXITING) {
             // Termination should be done on an ordinary scheduler.
             *word &= !psflg::DIRTY_WORK;
         } else {
@@ -567,17 +573,17 @@ fn check_enqueue_in_prio_queue(word: &mut u32, actual: u32) -> (Enqueue, Option<
 
 // Port of erts/emulator/beam/erl_process.c:6489 (check_dirty_enqueue_in_prio_queue),
 // OTP-29.1.1. The dirty priority-queue bit is reserved in xstate after the state CAS.
-fn check_dirty_enqueue(word: &mut u32, actual: u32) -> (Enqueue, DirtyKind) {
-    let kind = if *word & (psflg::DIRTY_ACTIVE_SYS | psflg::DIRTY_CPU_PROC) != 0 {
+fn check_dirty_enqueue(word: &mut PsFlg, actual: PsFlg) -> (Enqueue, DirtyKind) {
+    let kind = if (*word).intersects(psflg::DIRTY_ACTIVE_SYS | psflg::DIRTY_CPU_PROC) {
         DirtyKind::Cpu
     } else {
         DirtyKind::Io
     };
     let prio = psflg::act_prio(*word);
-    if actual & (psflg::IN_RUNQ | psflg::USR_PRIO_MASK) != prio << psflg::USR_PRIO_OFFSET {
+    if actual & (psflg::IN_RUNQ | psflg::USR_PRIO_MASK) != psflg::usr_prio_bits(prio) {
         return (Enqueue::Proxy, kind);
     }
-    *word = (*word & !psflg::PRQ_PRIO_MASK) | psflg::IN_RUNQ | (prio << psflg::PRQ_PRIO_OFFSET);
+    *word = (*word & !psflg::PRQ_PRIO_MASK) | psflg::IN_RUNQ | psflg::prq_prio_bits(prio);
     (Enqueue::Real, kind)
 }
 
@@ -591,25 +597,25 @@ struct StateChange {
     enqueue: Option<Enqueue>,
     /// The dirty run queue of the entry (`ERTS_ENQUEUE_DIRTY_*_QUEUE`), `None` for a normal one.
     dirty: Option<DirtyKind>,
-    before: u32,
-    after: u32,
+    before: PsFlg,
+    after: PsFlg,
     /// `a & fail_state` when `active_sys_enqueue` refused the change, else zero.
-    failed: u32,
+    failed: PsFlg,
 }
 
 impl StateChange {
-    fn new((enqueue, dirty): (Enqueue, Option<DirtyKind>), before: u32, after: u32) -> Self {
+    fn new((enqueue, dirty): (Enqueue, Option<DirtyKind>), before: PsFlg, after: PsFlg) -> Self {
         Self {
             enqueue: (enqueue != Enqueue::Not).then_some(enqueue),
             dirty,
             before,
             after,
-            failed: 0,
+            failed: PsFlg::EMPTY,
         }
     }
 
     /// The state `state` has a bit of `fail_state`: nothing was stored.
-    fn refused(state: u32, failed: u32) -> Self {
+    fn refused(state: PsFlg, failed: PsFlg) -> Self {
         Self {
             failed,
             ..Self::unchanged(state)
@@ -617,7 +623,7 @@ impl StateChange {
     }
 
     /// Nothing was stored: the word `state` was already as the change wants it.
-    fn unchanged(state: u32) -> Self {
+    fn unchanged(state: PsFlg) -> Self {
         Self::new((Enqueue::Not, None), state, state)
     }
 
@@ -632,15 +638,15 @@ impl StateChange {
     fn activated(&self) -> bool {
         (self.after & (psflg::SUSPENDED | psflg::ACTIVE)) == psflg::ACTIVE
             && (self.before & (psflg::SUSPENDED | psflg::ACTIVE)) != psflg::ACTIVE
-            && self.before & (psflg::ACTIVE_SYS | ANY_RUNNING) == 0
+            && !self.before.intersects(psflg::ACTIVE_SYS | ANY_RUNNING)
     }
 
     /// `active_sys_enqueue`'s test for a process it activated: a change was made, and the state
     /// replaced had no work in progress and was inactive or suspended.
     fn sys_activated(&self) -> bool {
         self.before != self.after
-            && self.before & (psflg::ACTIVE_SYS | ANY_RUNNING) == 0
-            && (self.before & psflg::ACTIVE == 0 || self.before & psflg::SUSPENDED != 0)
+            && !self.before.intersects(psflg::ACTIVE_SYS | ANY_RUNNING)
+            && (!self.before.intersects(psflg::ACTIVE) || self.before.intersects(psflg::SUSPENDED))
     }
 }
 
@@ -649,7 +655,7 @@ impl StateChange {
 /// the task, as erts' callers do (`notify_sys_task_executed`, `dispatch_system_task`).
 pub struct SysTaskRefused {
     /// The refusing bits of the state word.
-    pub fail_state: u32,
+    pub fail_state: PsFlg,
     /// The task, not queued.
     pub task: SysTask,
 }
@@ -657,19 +663,19 @@ pub struct SysTaskRefused {
 /// What `active_sys_enqueue` returns: the state word it ended with (`n`) and, when the process
 /// refused the change, the failing bits and the task it did not link.
 pub(crate) struct SysEnqueued {
-    pub(crate) state: u32,
-    refused: Option<(u32, Option<SysTask>)>,
+    pub(crate) state: PsFlg,
+    refused: Option<(PsFlg, Option<SysTask>)>,
 }
 
 /// The run state view of the process state word. Every change is a read-modify-write of
 /// the whole word, so the signal-queue bits set concurrently by senders are kept.
 // Port of erts/emulator/beam/erl_process.c:6899 (change_proc_schedule_state: a cmpxchg
 // loop over `p->state`), OTP-29.1.1.
-struct RunStateWord<'a>(&'a AtomicU32);
+struct RunStateWord<'a>(&'a ErtsPsState);
 
 impl RunStateWord<'_> {
-    fn load(&self, order: Ordering) -> u8 {
-        run_state_of(self.0.load(order))
+    fn read_acqb(&self) -> u8 {
+        run_state_of(self.0.read_acqb())
     }
 
     /// The inactivation of ERTS_CONTINUE_EXIT_DONE: the process becomes `EXITED`. A real entry
@@ -678,27 +684,23 @@ impl RunStateWord<'_> {
     // Port of erts/emulator/beam/erl_process.c:14715-14745 (erts_continue_exit_process:
     // erts_proc_inc_refc before the cmpxchg when ERTS_PSFLG_IN_RUNQ is set, erts_proc_dec_refc
     // when the entry left the run queue before the cmpxchg), OTP-29.1.1.
-    fn exit_done(&self, process: ProcPtr) -> u32 {
+    fn exit_done(&self, process: ProcPtr) -> PsFlg {
         let mut refc_inced: Option<ProcRef> = None;
-        let mut a = self.0.load(Ordering::SeqCst);
+        let mut a = self.0.read_nob();
         let state = loop {
-            debug_assert_ne!(a & psflg::FREE, 0);
+            debug_assert!(a.intersects(psflg::FREE));
             let n = a & !(ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS);
-            if n & psflg::IN_RUNQ != 0 && refc_inced.is_none() {
+            if n.intersects(psflg::IN_RUNQ) && refc_inced.is_none() {
                 refc_inced = Some(process.inc_refc());
             }
-            match self
-                .0
-                .compare_exchange_weak(a, n, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => {
-                    if n & psflg::IN_RUNQ != 0 {
-                        // Held by the queued entry from here on.
-                        std::mem::forget(refc_inced.take());
-                    }
-                    break n;
+            let e = a;
+            a = self.0.cmpxchg_mb(n, e);
+            if a == e {
+                if n.intersects(psflg::IN_RUNQ) {
+                    // Held by the queued entry from here on.
+                    std::mem::forget(refc_inced.take());
                 }
-                Err(current) => a = current,
+                break n;
             }
         };
         // An entry dequeued between the first read and the cmpxchg: the reference goes.
@@ -710,8 +712,10 @@ impl RunStateWord<'_> {
     /// apply `clear` then `set` to `p->state` and decide the run-queue entry. `resume_process`
     /// calls this with `clear = ERTS_PSFLG_SUSPENDED` and `set = 0`: an already-active process
     /// that is not executing is enqueued once the suspend bit drops.
-    fn change_proc_schedule_state(&self, clear: u32, set: u32) -> StateChange {
-        let mut a = self.0.load(Ordering::SeqCst);
+    fn change_proc_schedule_state(&self, clear: PsFlg, set: PsFlg) -> StateChange {
+        // `*statep`: resume_process and the exit's state change read it with
+        // `erts_atomic32_read_nob` (erl_process.c:7317, 13495) right before the call.
+        let mut a = self.0.read_nob();
         loop {
             if a & (psflg::FREE | psflg::ACTIVE) == psflg::FREE {
                 return StateChange::unchanged(a);
@@ -724,17 +728,10 @@ impl RunStateWord<'_> {
             {
                 enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
-            match self
-                .0
-                .compare_exchange_weak(a, n, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return StateChange::new(enqueue, a, n),
-                Err(current) => {
-                    if enqueue.0 == Enqueue::Not && n == current {
-                        return StateChange::new(enqueue, current, n);
-                    }
-                    a = current;
-                }
+            let e = a;
+            a = self.0.cmpxchg_mb(n, e);
+            if a == e || (enqueue.0 == Enqueue::Not && n == a) {
+                return StateChange::new(enqueue, a, n);
             }
         }
     }
@@ -747,15 +744,12 @@ impl RunStateWord<'_> {
     // Port of erts/emulator/beam/erl_process.c:6899-7005 (change_proc_schedule_state with
     // set_state_flags = ERTS_PSFLG_ACTIVE, as schedule_process calls it), OTP-29.1.1.
     // A suspended process gets ACTIVE and no entry: check_enqueue_in_prio_queue decides it.
-    fn wake(&self, known: Option<u32>) -> StateChange {
-        // The state word the sender's own read-modify-write produced is the first guess;
-        // an active receiver then needs no further access to the shared word.
-        let mut a = match known {
-            Some(word) => word,
-            None => self.0.load(Ordering::SeqCst),
-        };
+    fn wake(&self, in_state: PsFlg) -> StateChange {
+        // The state word the caller read is the first guess; an active receiver then needs no
+        // further access to the shared word.
+        let mut a = in_state;
         loop {
-            if a & (psflg::FREE | psflg::ACTIVE) != 0 {
+            if a.intersects(psflg::FREE | psflg::ACTIVE) {
                 // Free and not active is never scheduled; active needs nothing.
                 return StateChange::unchanged(a);
             }
@@ -764,12 +758,10 @@ impl RunStateWord<'_> {
             if n & (ANY_RUNNING | psflg::IN_RUNQ | psflg::ACTIVE) == psflg::ACTIVE {
                 enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
-            match self
-                .0
-                .compare_exchange_weak(a, n, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return StateChange::new(enqueue, a, n),
-                Err(current) => a = current,
+            let e = a;
+            a = self.0.cmpxchg_mb(n, e);
+            if a == e {
+                return StateChange::new(enqueue, a, n);
             }
         }
     }
@@ -786,18 +778,15 @@ impl RunStateWord<'_> {
     // OTP-29.1.1.
     fn sys_schedule(
         &self,
-        known: Option<u32>,
-        enable: u32,
-        fail_state: u32,
+        state: PsFlg,
+        enable: PsFlg,
+        fail_state: PsFlg,
         task_prio: Option<u32>,
     ) -> StateChange {
         let enable = enable | psflg::ACTIVE_SYS;
-        let mut a = match known {
-            Some(word) => word,
-            None => self.0.load(Ordering::SeqCst),
-        };
+        let mut a = state;
         loop {
-            if a & fail_state != 0 {
+            if a.intersects(fail_state) {
                 return StateChange::refused(a, a & fail_state);
             }
             let mut n = a | enable;
@@ -805,22 +794,20 @@ impl RunStateWord<'_> {
                 && psflg::act_prio(a) > task_prio
             {
                 // Elevate the priority for the system task.
-                n = (n & !psflg::ACT_PRIO_MASK) | (task_prio << psflg::ACT_PRIO_OFFSET);
+                n = (n & !psflg::ACT_PRIO_MASK) | psflg::act_prio_bits(task_prio);
             }
             let mut enqueue = (Enqueue::Not, None);
-            if a & ANY_RUNNING == 0 {
+            if !a.intersects(ANY_RUNNING) {
                 // The entry goes to the actual priority of `n`.
                 enqueue = check_enqueue_in_prio_queue(&mut n, a);
             }
             if n == a && enqueue.0 == Enqueue::Not {
                 return StateChange::unchanged(a);
             }
-            match self
-                .0
-                .compare_exchange_weak(a, n, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return StateChange::new(enqueue, a, n),
-                Err(current) => a = current,
+            let e = a;
+            a = self.0.cmpxchg_mb(n, e);
+            if a == e {
+                return StateChange::new(enqueue, a, n);
             }
         }
     }
@@ -839,12 +826,18 @@ impl RunStateWord<'_> {
     /// change, so a normal scheduler that takes the entry finds the process no longer running.
     /// `a` is the caller's read of the word (erts `a = *statep`).
     #[inline(always)]
-    fn schedule_out_process(&self, mut a: u32, unset: u32) -> (u32, Enqueue, Option<DirtyKind>) {
-        const SYS_WORK: u32 = psflg::SIG_Q | psflg::NMSG_SIG_IN_Q | psflg::SYS_TASKS;
-        let set = if a & SYS_WORK != 0 && a & (psflg::ACTIVE_SYS | psflg::FREE) == 0 {
+    fn schedule_out_process(
+        &self,
+        mut a: PsFlg,
+        unset: PsFlg,
+    ) -> (PsFlg, Enqueue, Option<DirtyKind>) {
+        const SYS_WORK: PsFlg = psflg::SIG_Q
+            .union(psflg::NMSG_SIG_IN_Q)
+            .union(psflg::SYS_TASKS);
+        let set = if a.intersects(SYS_WORK) && !a.intersects(psflg::ACTIVE_SYS | psflg::FREE) {
             psflg::ACTIVE_SYS
         } else {
-            0
+            PsFlg::EMPTY
         };
         loop {
             let mut n = a;
@@ -852,17 +845,15 @@ impl RunStateWord<'_> {
                 n &= !psflg::ACTIVE_SYS;
             }
             n = (n | set) & !unset;
-            let (enqueue, dirty) = if n & (ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS) == 0 {
+            let (enqueue, dirty) = if !n.intersects(ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS) {
                 (Enqueue::Not, None)
             } else {
                 check_enqueue_in_prio_queue(&mut n, a)
             };
-            match self
-                .0
-                .compare_exchange_weak(a, n, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return (n, enqueue, dirty),
-                Err(current) => a = current,
+            let e = a;
+            a = self.0.cmpxchg_mb(n, e);
+            if a == e {
+                return (n, enqueue, dirty);
             }
         }
     }
@@ -872,29 +863,28 @@ impl RunStateWord<'_> {
     /// `Err` with the word read when it has none and is to be scheduled out.
     // Port of erts/emulator/beam/erl_process.c:10377-10404 (erts_schedule: the cmpxchg loop
     // after execute_sys_tasks), OTP-29.1.1.
-    fn running_sys_to_running(&self) -> Result<u32, u32> {
-        let mut state = self.0.load(Ordering::SeqCst);
+    fn running_sys_to_running(&self) -> Result<PsFlg, PsFlg> {
+        // erts starts from its local `state`, a plain read of the word.
+        let mut state = self.0.read_nob();
         loop {
-            debug_assert_ne!(state & psflg::RUNNING_SYS, 0);
+            debug_assert!(state.intersects(psflg::RUNNING_SYS));
             if state & (psflg::SUSPENDED | psflg::ACTIVE) != psflg::ACTIVE
-                && state & psflg::EXITING == 0
+                && !state.intersects(psflg::EXITING)
             {
                 return Err(state);
             }
             let n = (state & !psflg::RUNNING_SYS) | psflg::RUNNING;
-            match self
-                .0
-                .compare_exchange_weak(state, n, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return Ok(n),
-                Err(current) => state = current,
+            let e = state;
+            state = self.0.cmpxchg_mb(n, e);
+            if state == e {
+                return Ok(n);
             }
         }
     }
 
     /// Attempt the schedule-in transition using the state already read by the caller.
     // Port of erts/emulator/beam/erl_process.c:10070-10137 (erts_schedule), OTP-29.1.1.
-    fn claim(&self, mut state: u32, band_mask: u32, dirty: Option<DirtyKind>) -> (bool, u32) {
+    fn claim(&self, mut state: PsFlg, band_mask: PsFlg, dirty: Option<DirtyKind>) -> (bool, PsFlg) {
         loop {
             let suspended = state
                 & (psflg::SUSPENDED | psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS)
@@ -903,26 +893,24 @@ impl RunStateWord<'_> {
             let need_forced_exit = dirty.is_none()
                 && state & (ANY_RUNNING | psflg::EXITING)
                     == (psflg::DIRTY_RUNNING | psflg::EXITING);
-            let runs = state & (ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS) != 0
+            let runs = state.intersects(ANY_ACTIVE | psflg::DIRTY_ACTIVE_SYS)
                 && !suspended
-                && (state & ANY_RUNNING == 0 || need_forced_exit);
+                && (!state.intersects(ANY_RUNNING) || need_forced_exit);
             let mut new = state & band_mask;
             if runs {
                 new |= match dirty {
-                    Some(DirtyKind::Cpu) if state & psflg::DIRTY_ACTIVE_SYS != 0 => {
+                    Some(DirtyKind::Cpu) if state.intersects(psflg::DIRTY_ACTIVE_SYS) => {
                         psflg::DIRTY_RUNNING_SYS
                     }
                     Some(_) => psflg::DIRTY_RUNNING,
-                    None if state & psflg::ACTIVE_SYS != 0 => psflg::RUNNING_SYS,
+                    None if state.intersects(psflg::ACTIVE_SYS) => psflg::RUNNING_SYS,
                     None => psflg::RUNNING,
                 };
             }
-            match self
-                .0
-                .compare_exchange(state, new, Ordering::Release, Ordering::Relaxed)
-            {
-                Ok(_) => return (runs, if runs { new } else { state }),
-                Err(actual) => state = actual,
+            let exp = state;
+            state = self.0.cmpxchg_relb(new, exp);
+            if state == exp {
+                return (runs, if runs { new } else { state });
             }
         }
     }
@@ -935,24 +923,24 @@ const PID_LIMIT: u32 = 1 << 28;
 const RUNQ_BOUND_FLAG: usize = 1;
 
 /// `p->run_queue` of a process on run queue `rq`, bound to it when `bound`.
-fn runq_word(rq: &run_queue::ErtsRunQueue, bound: bool) -> *mut () {
-    std::ptr::from_ref(rq)
-        .cast_mut()
-        .cast::<()>()
-        .map_addr(|addr| addr | bound as usize)
+fn runq_word(rq: &run_queue::ErtsRunQueue, bound: bool) -> *mut ErtsRunQueueHead {
+    rq.head_ptr().map_addr(|addr| addr | bound as usize)
 }
 
 /// The run queue and the bound flag of a `p->run_queue` word.
-fn runq_of(word: *mut ()) -> (*mut (), bool) {
+fn runq_of(word: *mut ErtsRunQueueHead) -> (*mut run_queue::ErtsRunQueue, bool) {
     (
-        word.map_addr(|addr| addr & !RUNQ_BOUND_FLAG),
+        run_queue::ErtsRunQueue::from_head_ptr(word.map_addr(|addr| addr & !RUNQ_BOUND_FLAG)),
         word.addr() & RUNQ_BOUND_FLAG != 0,
     )
 }
 
 // Port of erts/emulator/beam/erl_process.h:2711 (erts_try_change_runq_proc), OTP-29.1.1.
 #[inline]
-fn try_change_runq_proc(run_queue: &AtomicPtr<()>, rq: &run_queue::ErtsRunQueue) -> bool {
+fn try_change_runq_proc(
+    run_queue: &AtomicPtr<ErtsRunQueueHead>,
+    rq: &run_queue::ErtsRunQueue,
+) -> bool {
     let new = runq_word(rq, false);
     let mut old = run_queue.load(Ordering::Relaxed);
     loop {
@@ -1541,25 +1529,20 @@ impl Process {
         }
         *rcount -= 1;
         if *rcount == 0 {
-            self.proc_state()
-                .fetch_and(!psflg::SUSPENDED, Ordering::Release);
+            self.proc_state().read_band_relb(!psflg::SUSPENDED);
             return true;
         }
         false
-    }
-
-    /// Whether the outer signal queue holds unfetched signals.
-    pub fn has_pending(&self) -> bool {
-        self.proc_state().load(Ordering::SeqCst) & psflg::SIG_IN_Q != 0
     }
 
     /// Whether the process is not exiting and has no signal waiting: the state word has none of
     /// `ERTS_PSFLG_EXITING | SIG_Q | MSG_SIG_IN_Q | NMSG_SIG_IN_Q`, read without a table lookup
     /// (`ERTS_PROC_HAS_INCOMING_SIGNALS(c_p)`).
     pub fn is_quiet(&self) -> bool {
-        self.proc_state().load(Ordering::Acquire)
-            & (psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
-            == 0
+        !self
+            .proc_state()
+            .read_acqb()
+            .intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
     }
 }
 
@@ -1574,9 +1557,9 @@ pub type FetchedSysTask = (Option<(Priority, SysTask)>, u32);
 pub type ProcSysTaskQs = Option<SysTaskQsRef>;
 
 // Port of erts/emulator/beam/erl_process.c (suspend_process, c_p == p), OTP-29.1.1.
-fn suspend_process_self(state: &AtomicU32, rcount: &mut u32) {
-    if state.load(Ordering::Acquire) & psflg::SUSPENDED == 0 {
-        state.fetch_or(psflg::SUSPENDED, Ordering::Release);
+fn suspend_process_self(state: &arinsal_term::ErtsPsState, rcount: &mut u32) {
+    if !state.read_acqb().intersects(psflg::SUSPENDED) {
+        state.read_bor_relb(psflg::SUSPENDED);
     }
     *rcount += 1;
 }
@@ -1649,14 +1632,18 @@ impl Process {
     /// `erts_get_runq_proc(p, &bound)`: the process's run queue and whether it is bound.
     // Port of erts/emulator/beam/erl_process.h (erts_get_runq_proc), OTP-29.1.1.
     #[inline]
-    fn get_runq_proc(&self) -> (*mut (), bool) {
+    fn get_runq_proc(&self) -> (*mut run_queue::ErtsRunQueue, bool) {
         runq_of(self.run_queue_word().load(Ordering::Relaxed))
     }
 
     /// `erts_set_runq_proc(p, rq, &bound)`: move the process to `rq`, bound to it when `bound`;
     /// the previous run queue and whether the process was bound to it.
     // Port of erts/emulator/beam/erl_process.h (erts_set_runq_proc), OTP-29.1.1.
-    fn set_runq_proc(&self, rq: &run_queue::ErtsRunQueue, bound: bool) -> (*mut (), bool) {
+    fn set_runq_proc(
+        &self,
+        rq: &run_queue::ErtsRunQueue,
+        bound: bool,
+    ) -> (*mut run_queue::ErtsRunQueue, bool) {
         runq_of(
             self.run_queue_word()
                 .swap(runq_word(rq, bound), Ordering::Relaxed),
@@ -1674,7 +1661,7 @@ impl Process {
     /// `erts_bind_runq_proc(p, bind)`: bind the process to, or unbind it from, the run queue it
     /// is on; the run queue it was bound to, if any.
     // Port of erts/emulator/beam/erl_process.h (erts_bind_runq_proc), OTP-29.1.1.
-    fn bind_runq_proc(&self, bind: bool) -> Option<*mut ()> {
+    fn bind_runq_proc(&self, bind: bool) -> Option<*mut run_queue::ErtsRunQueue> {
         let old = if bind {
             self.run_queue_word()
                 .fetch_or(RUNQ_BOUND_FLAG, Ordering::Relaxed)
@@ -1710,13 +1697,11 @@ impl Process {
     // OTP-29.1.1. The reference count erts drops for a free process belongs to its own
     // refcounting of queued structs; a `ProcRef` entry holds its own reference.
     fn fin_dirty_enq_s_change(&self, pstruct_reserved: bool, prio: usize, kind: DirtyKind) -> bool {
-        let qbit = 1_u32 << (prio as u32 + kind.xstate_prq_offset());
-        if self.proc_xstate().fetch_or(qbit, Ordering::SeqCst) & qbit != 0 {
+        let qbit = PxsFlg::from_bits(1 << (prio as u32 + kind.xstate_prq_offset()));
+        if self.proc_xstate().read_bor_mb(qbit).intersects(qbit) {
             if pstruct_reserved {
-                let state = self
-                    .proc_state()
-                    .fetch_and(!psflg::IN_RUNQ, Ordering::Relaxed);
-                debug_assert!(state & psflg::IN_RUNQ != 0);
+                let state = self.proc_state().read_band_nob(!psflg::IN_RUNQ);
+                debug_assert!(state.intersects(psflg::IN_RUNQ));
             }
             return false;
         }
@@ -1726,16 +1711,15 @@ impl Process {
     /// The entry enqueued at priority `prio` left the dirty run queue of `kind`.
     // Port of erts/emulator/beam/erl_process.c:4288 (clear_proc_dirty_queue_bit), OTP-29.1.1.
     fn clear_dirty_queue_bit(&self, prio: usize, kind: DirtyKind) {
-        let qbit = 1_u32 << (prio as u32 + kind.xstate_prq_offset());
-        let old = self.proc_xstate().fetch_and(!qbit, Ordering::SeqCst);
-        debug_assert!(old & qbit != 0);
+        let qbit = PxsFlg::from_bits(1 << (prio as u32 + kind.xstate_prq_offset()));
+        let old = self.proc_xstate().read_band_mb(!qbit);
+        debug_assert!(old.intersects(qbit));
     }
 
     /// `ERTS_PXSFLG_MAYBE_SELF_SIGS`: this process may have signals outstanding to itself.
     // Port of erts/emulator/beam/erl_process.h:1404-1406, OTP-29.1.1.
     pub(crate) fn set_maybe_self_sigs(&self) {
-        self.proc_xstate()
-            .fetch_or(pxsflg::MAYBE_SELF_SIGS, Ordering::Relaxed);
+        self.proc_xstate().read_bor_nob(pxsflg::MAYBE_SELF_SIGS);
     }
 
     /// The scheduling bits of the process state word (`p->state`).
@@ -1744,7 +1728,7 @@ impl Process {
     }
     /// User priority (`ERTS_PSFLGS_GET_USR_PRIO(state)`).
     fn user_priority(&self) -> Priority {
-        Priority::from_index(psflg::usr_prio(self.proc_state().load(Ordering::Acquire)) as u8)
+        Priority::from_index(psflg::usr_prio(self.proc_state().read_acqb()) as u8)
     }
 
     /// `fetch_sys_task(c_p, state, &qmask, &prio)`: unlink the next system task under
@@ -1754,7 +1738,7 @@ impl Process {
     /// `ERTS_PSD_DELAYED_GC_TASK_QS`, which only the process itself (main lock) reads. Returns
     /// the task with its priority, and the mask of the queues that still hold tasks.
     // Port of erts/emulator/beam/erl_process.c:10646-10786 (fetch_sys_task), OTP-29.1.1.
-    pub fn fetch_sys_task(&self, state: u32, delayed_qmask: u32) -> FetchedSysTask {
+    pub fn fetch_sys_task(&self, state: PsFlg, delayed_qmask: u32) -> FetchedSysTask {
         let mut slot = self.lock_status();
         let mut qmask = 0;
         let mut found = None;
@@ -1790,7 +1774,7 @@ impl Process {
         // `update_state:` the actual priority follows the highest priority task left, queued or
         // delayed.
         let mut qmask2 = qmask;
-        if state & psflg::DELAYED_SYS != 0 {
+        if state.intersects(psflg::DELAYED_SYS) {
             qmask2 |= delayed_qmask;
         }
         let st_prio = ErtsProcSysTaskQs::highest_priority(qmask2).unwrap_or(3) as u32;
@@ -1803,19 +1787,17 @@ impl Process {
         let mut a = state;
         loop {
             let prio = psflg::usr_prio(a).min(st_prio);
-            let mut n = (a & !psflg::ACT_PRIO_MASK) | (prio << psflg::ACT_PRIO_OFFSET);
+            let mut n = (a & !psflg::ACT_PRIO_MASK) | psflg::act_prio_bits(prio);
             if qmask == 0 {
                 n &= !psflg::SYS_TASKS;
             }
             if a == n {
                 break;
             }
-            match self
-                .proc_state()
-                .compare_exchange(a, n, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(current) => a = current,
+            let e = a;
+            a = self.proc_state().cmpxchg_nob(n, e);
+            if a == e {
+                break;
             }
         }
         drop(slot);
@@ -1828,23 +1810,21 @@ impl Process {
 
     /// Keep an exiting process at the priority of its signal-management task.
     // Port of erts/emulator/beam/erl_process.c (exit_permanent_prio_elevation), OTP-29.1.1.
-    fn exit_permanent_sys_task_prio(&self, state: u32, priority: Priority) {
+    fn exit_permanent_sys_task_prio(&self, state: PsFlg, priority: Priority) {
         let task_priority = priority.index() as u32;
         let mut a = state;
         loop {
-            debug_assert_ne!(a & psflg::EXITING, 0);
+            debug_assert!(a.intersects(psflg::EXITING));
             if task_priority >= psflg::usr_prio(a) {
                 return;
             }
             let n = (a & !(psflg::USR_PRIO_MASK | psflg::ACT_PRIO_MASK))
-                | (task_priority << psflg::USR_PRIO_OFFSET)
-                | (task_priority << psflg::ACT_PRIO_OFFSET);
-            match self
-                .proc_state()
-                .compare_exchange_weak(a, n, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return,
-                Err(current) => a = current,
+                | psflg::usr_prio_bits(task_priority)
+                | psflg::act_prio_bits(task_priority);
+            let e = a;
+            a = self.proc_state().cmpxchg_mb(n, e);
+            if a == e {
+                return;
             }
         }
     }
@@ -1856,38 +1836,36 @@ impl Process {
     // OTP-29.1.1.
     pub fn set_user_priority(&self, nprio: Priority, delayed_qmask: u32) -> Priority {
         let nprio = nprio.index() as u32;
-        let mut a = self.proc_state().load(Ordering::Relaxed);
+        let mut a = self.proc_state().read_nob();
         if psflg::usr_prio(a) == nprio {
             return Priority::from_index(nprio as u8);
         }
-        let mut status = (a & psflg::ACTIVE_SYS != 0).then(|| self.lock_status());
+        let mut status = (a.intersects(psflg::ACTIVE_SYS)).then(|| self.lock_status());
         loop {
-            let aprio = if a & (psflg::ACTIVE_SYS | psflg::DELAYED_SYS) == 0 {
+            let aprio = if !a.intersects(psflg::ACTIVE_SYS | psflg::DELAYED_SYS) {
                 nprio
             } else {
                 let status = status.get_or_insert_with(|| self.lock_status());
                 let mut qmask = 0;
-                if a & psflg::SYS_TASKS != 0 {
+                if a.intersects(psflg::SYS_TASKS) {
                     qmask |= self
                         .sys_task_qs(status)
                         .as_ref()
                         .map_or(0, |queues| queues.qmask());
                 }
-                if a & psflg::DELAYED_SYS != 0 {
+                if a.intersects(psflg::DELAYED_SYS) {
                     qmask |= delayed_qmask;
                 }
                 ErtsProcSysTaskQs::highest_priority(qmask)
                     .map_or(nprio, |prio| nprio.min(prio as u32))
             };
             let n = (a & !(psflg::USR_PRIO_MASK | psflg::ACT_PRIO_MASK))
-                | (nprio << psflg::USR_PRIO_OFFSET)
-                | (aprio << psflg::ACT_PRIO_OFFSET);
-            match self
-                .proc_state()
-                .compare_exchange(a, n, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(previous) => return Priority::from_index(psflg::usr_prio(previous) as u8),
-                Err(current) => a = current,
+                | psflg::usr_prio_bits(nprio)
+                | psflg::act_prio_bits(aprio);
+            let e = a;
+            a = self.proc_state().cmpxchg_mb(n, e);
+            if a == e {
+                return Priority::from_index(psflg::usr_prio(a) as u8);
             }
         }
     }
@@ -1925,7 +1903,7 @@ pub(crate) fn erts_debug_process_foreach(mut f: impl FnMut(&Process)) {
     for rq in normal_run_queues() {
         rq.procs.foreach_blocked(|p| {
             // A proxy never has FREE.
-            if p.proc_state().load(Ordering::Relaxed) & psflg::FREE != 0 {
+            if p.proc_state().read_nob().intersects(psflg::FREE) {
                 f(&p);
             }
         });
@@ -2000,8 +1978,8 @@ impl ErtsPTab {
     fn insert(
         &self,
         priority: Priority,
-        run_queue: *mut (),
-        static_flags: u32,
+        run_queue: *mut ErtsRunQueueHead,
+        static_flags: arinsal_term::StcFlags,
     ) -> Option<SpawnedProcess> {
         self.insert_init(
             crate::Process::erl_create_process_fields,
@@ -2025,8 +2003,8 @@ impl ErtsPTab {
         build: impl FnOnce(crate::proc_create::raw::ProcessBlock),
         init: impl FnOnce(Pid, &mut CP<'_>),
         priority: Priority,
-        run_queue: *mut (),
-        static_flags: u32,
+        run_queue: *mut ErtsRunQueueHead,
+        static_flags: arinsal_term::StcFlags,
         off_heap_msgq: bool,
     ) -> Option<SpawnedProcess> {
         // erl_process.c:12511-12520 (erl_create_process): `state` holds the priority bits and
@@ -2035,7 +2013,7 @@ impl ErtsPTab {
             | if off_heap_msgq {
                 psflg::OFF_HEAP_MSGQ
             } else {
-                0
+                PsFlg::EMPTY
             };
         let process = ProcRef::alloc_process(self, run_queue, state)?;
         build(process.block());
@@ -2190,7 +2168,10 @@ pub use thr_progress::debug_print_state as thread_progress_debug_print_state;
 // Port of erts/emulator/beam/erl_message.c:622-660 (erts_try_alloc_message_on_heap) and
 // erl_process.h:1352 (ERTS_PSFLGS_VOLATILE_HEAP), OTP-29.1.1.
 fn receiver_volatile_heap(process: &Process) -> bool {
-    process.proc_state().load(Ordering::Acquire) & psflg::VOLATILE_HEAP != 0
+    process
+        .proc_state()
+        .read_acqb()
+        .intersects(psflg::VOLATILE_HEAP)
 }
 
 // Emulator-wide scheduling statics initialized once in `erts_init_scheduling`.
@@ -2956,19 +2937,20 @@ fn msb_scheduler_type_switch(esdp: &ErtsSchedulerData) -> bool {
 /// queued on or executing on a dirty scheduler, and not running a system task or on a
 /// normal scheduler.
 fn in_dirty_state(process: &Process) -> bool {
-    in_dirty_state_word(process.proc_state().load(Ordering::SeqCst))
+    // erts_check_process_code (beam_bif_load.c:659) reads the word with read_nob.
+    in_dirty_state_word(process.proc_state().read_nob())
 }
 
 /// `ERTS_PROC_IN_DIRTY_STATE(state)` of a state word the caller already read.
-pub(crate) fn in_dirty_state_word(state: u32) -> bool {
-    state & (psflg::DIRTY_WORK | psflg::DIRTY_RUNNING) != 0
-        && state & (psflg::DIRTY_RUNNING_SYS | psflg::RUNNING_SYS | psflg::RUNNING) == 0
+pub(crate) fn in_dirty_state_word(state: PsFlg) -> bool {
+    state.intersects(psflg::DIRTY_WORK | psflg::DIRTY_RUNNING)
+        && !state.intersects(psflg::DIRTY_RUNNING_SYS | psflg::RUNNING_SYS | psflg::RUNNING)
 }
 
 /// Port of erts/emulator/beam/erl_process.h:1378 (`ERTS_PROC_NEED_DIRTY_SIG_HANDLING`),
 /// OTP-29.1.1: unhandled signals and a dirty state.
-pub(crate) fn need_dirty_sig_handling(state: u32) -> bool {
-    state & (psflg::SIG_Q | psflg::SIG_IN_Q) != 0 && in_dirty_state_word(state)
+pub(crate) fn need_dirty_sig_handling(state: PsFlg) -> bool {
+    state.intersects(psflg::SIG_Q | psflg::SIG_IN_Q) && in_dirty_state_word(state)
 }
 
 impl ProcRef {
@@ -2977,17 +2959,20 @@ impl ProcRef {
     // erl_message.c (erts_queue_message), OTP-29.1.1.
     pub(crate) fn queue_dispatched_system_message(
         &self,
-        new_message: impl FnOnce() -> MessageNode,
+        new_message: impl FnOnce() -> (MessageNode, Term),
     ) -> bool {
+        // `erts_pid2proc(NULL, 0, receiver, ERTS_PROC_LOCKS_MSG_SEND)`.
         let mut msgq = self.lock_msgq();
-        if self.proc_state().load(Ordering::Relaxed) & (psflg::FREE | psflg::EXITING) != 0 {
+        if self
+            .proc_state()
+            .read_nob()
+            .intersects(psflg::FREE | psflg::EXITING)
+        {
             return false;
         }
+        let (mp, msg) = new_message();
         let from = Term::atom(atoms::SYSTEM);
-        let mut message = new_message();
-        message.set_from(from);
-        let message = arinsal_term::erl_proc_sig_queue::ErtsSignalRun::new(message, 1);
-        self.queue_messages(from, message, Some(&mut msgq), 0, None);
+        crate::erts_queue_message(self, 0, mp, msg, from, Some(&mut msgq));
         drop(msgq);
         true
     }
@@ -3761,7 +3746,7 @@ fn wake_waiting(pid: Pid) -> bool {
     let Some(process) = erts_proc().lookup(pid) else {
         return false;
     };
-    process.schedule_process(None, 0)
+    process.schedule_process(process.proc_state().read_nob(), 0)
 }
 
 impl Process {
@@ -3770,7 +3755,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_trace.c:2357 (profile_runnable_proc), OTP-29.1.1.
     pub(crate) fn profile_runnable_proc(&self, active: bool) {
         let delay = erts_thr_progress_unmanaged_delay();
-        let exiting = self.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0;
+        let exiting = self.proc_state().read_nob().intersects(psflg::EXITING);
         let (current, i) = proc_ref::raw::code_location(self);
         crate::natives::misc::profile_runnable_proc(self.pid(), exiting, current, i, active, delay);
     }
@@ -3781,7 +3766,12 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.c:6899-7005 (change_proc_schedule_state:
     // `lock_status = prof_runnable_procs && !(locks & ERTS_PROC_LOCK_STATUS)`), OTP-29.1.1.
     #[inline]
-    fn change_proc_schedule_state(&self, clear: u32, set: u32, status_locked: bool) -> StateChange {
+    fn change_proc_schedule_state(
+        &self,
+        clear: PsFlg,
+        set: PsFlg,
+        status_locked: bool,
+    ) -> StateChange {
         let profiled = crate::natives::misc::profile_runnable_procs();
         let _status = (profiled && !status_locked).then(|| self.lock_status());
         let change = self.run_state().change_proc_schedule_state(clear, set);
@@ -3794,14 +3784,14 @@ impl Process {
 
 impl ProcRef {
     /// `schedule_process(p, in_state, locks)`: `change_proc_schedule_state(p, 0,
-    /// ERTS_PSFLG_ACTIVE, ...)` starting from `in_state` (the word the caller read, `None`
-    /// when it read none), then `add2runq` of the entry it decided at the priority it decided.
+    /// ERTS_PSFLG_ACTIVE, ...)` starting from `in_state` (the word the caller read), then
+    /// `add2runq` of the entry it decided at the priority it decided.
     /// Whether an entry was made.
     // Port of erts/emulator/beam/erl_process.c:7006-7024 (schedule_process,
     // erts_schedule_process), OTP-29.1.1. Out of line as erts_schedule_process is; the
     // state change and add2runq are inline in it.
     #[inline(never)]
-    pub(crate) fn schedule_process(&self, in_state: Option<u32>, locks: ErtsProcLocks) -> bool {
+    pub(crate) fn schedule_process(&self, in_state: PsFlg, locks: ErtsProcLocks) -> bool {
         let profiled = crate::natives::misc::profile_runnable_procs();
         let status = (profiled && locks & ERTS_PROC_LOCK_STATUS == 0).then(|| self.lock_status());
         let change = self.run_state().wake(in_state);
@@ -4101,7 +4091,7 @@ fn evacuate_run_queue(rq: &mut run_queue::RqHold<'_>, sbpp: &mut run_queue::RunP
     let own = rq.run_queue();
     debug_assert!(!balance::runq_ix_is_dirty(own.ix));
     let mp = balance::migration_path_managed(own.ix);
-    let to_runq = |ptr: Option<std::ptr::NonNull<()>>| {
+    let to_runq = |ptr: Option<std::ptr::NonNull<run_queue::ErtsRunQueue>>| {
         ptr.map(|rq| run_queue::raw::runq_from_ptr(rq.as_ptr()))
     };
 
@@ -4148,16 +4138,16 @@ fn evacuate_run_queue(rq: &mut run_queue::RqHold<'_>, sbpp: &mut run_queue::RunP
         if prio_q == balance::PRIORITY_NORMAL && mp.prio[balance::PRIORITY_LOW].runq.is_none() {
             return;
         }
-        let mut state = 0;
+        let mut state = PsFlg::EMPTY;
         while let Some(proc) = rq.locked().dequeue_process(prio_q, &mut state) {
             let prio = psflg::prq_prio(state) as usize;
             let qbit = 1 << prio;
-            let max_qbit = ((state & psflg::IN_PRQ_MASK) >> psflg::IN_PRQ_OFFSET)
+            let max_qbit = ((state & psflg::IN_PRQ_MASK).bits() >> psflg::IN_PRQ_OFFSET)
                 | (1 << balance::PROC_PRIO_LEVELS);
             if qbit > max_qbit.isolate_lowest_one() {
                 // Process already queued with higher prio; drop it...
-                let mut clr_bits = psflg::IN_PRQ_OFFSET_BIT << prio;
-                let real_proc = if state & psflg::PROXY != 0 {
+                let mut clr_bits = psflg::in_prq(prio as u32);
+                let real_proc = if state.intersects(psflg::PROXY) {
                     let real = proc.proxy_real_proc();
                     run_queue::free_proxy_proc(proc);
                     real
@@ -4165,11 +4155,8 @@ fn evacuate_run_queue(rq: &mut run_queue::RqHold<'_>, sbpp: &mut run_queue::RunP
                     clr_bits |= psflg::IN_RUNQ;
                     proc
                 };
-                let old = real_proc
-                    .run_state()
-                    .0
-                    .fetch_and(!clr_bits, Ordering::SeqCst);
-                debug_assert_eq!(old & clr_bits, clr_bits);
+                let old = real_proc.run_state().0.read_band_mb(!clr_bits);
+                debug_assert!(old.contains(clr_bits));
                 if (old & (psflg::ACTIVE | psflg::FREE)) | (clr_bits & psflg::IN_RUNQ)
                     == psflg::FREE | psflg::IN_RUNQ
                 {
@@ -4409,9 +4396,9 @@ impl ProcRef {
     pub(crate) fn active_sys_enqueue(
         &self,
         sys_task: Option<(Priority, SysTask)>,
-        enable_flags: u32,
-        state: Option<u32>,
-        fail_state: u32,
+        enable_flags: PsFlg,
+        state: PsFlg,
+        fail_state: PsFlg,
     ) -> SysEnqueued {
         let runnable_procs = crate::natives::misc::profile_runnable_procs();
         // When runnable_procs is enabled, we need to take the status lock to prevent trace
@@ -4423,7 +4410,7 @@ impl ProcRef {
         let change = self
             .run_state()
             .sys_schedule(state, enable_flags, fail_state, task_prio);
-        if change.failed != 0 {
+        if !change.failed.is_empty() {
             return SysEnqueued {
                 state: change.after,
                 refused: Some((change.failed, sys_task.map(|(_, task)| task))),
@@ -4462,21 +4449,17 @@ impl ProcRef {
         &self,
         prio: Priority,
         task: SysTask,
-        fail_state: u32,
+        fail_state: PsFlg,
     ) -> Result<(), SysTaskRefused> {
-        let state = self.proc_state().load(Ordering::Acquire);
-        if state & fail_state != 0 {
+        let state = self.proc_state().read_acqb();
+        if state.intersects(fail_state) {
             return Err(SysTaskRefused {
                 fail_state: state & fail_state,
                 task,
             });
         }
-        let queued = self.active_sys_enqueue(
-            Some((prio, task)),
-            psflg::SYS_TASKS,
-            Some(state),
-            fail_state,
-        );
+        let queued =
+            self.active_sys_enqueue(Some((prio, task)), psflg::SYS_TASKS, state, fail_state);
         match queued.refused {
             None => Ok(()),
             Some((fail_state, task)) => Err(SysTaskRefused {
@@ -4516,7 +4499,7 @@ impl ProcRef {
         debug_assert_ne!(*rcount, 0);
         *rcount -= 1;
         if *rcount == 0 {
-            let change = self.change_proc_schedule_state(psflg::SUSPENDED, 0, true);
+            let change = self.change_proc_schedule_state(psflg::SUSPENDED, PsFlg::EMPTY, true);
             self.add2runq(&change);
         }
     }
@@ -4954,9 +4937,10 @@ impl ErtsSchedulerData {
     #[inline(always)]
     pub fn is_quiet_word(&self, word: u64) -> Option<bool> {
         let check = |process: &ProcRef| {
-            process.proc_state().load(Ordering::Acquire)
-                & (psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
-                == 0
+            !process
+                .proc_state()
+                .read_acqb()
+                .intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
         };
         if !self.sched_type.is_dirty() {
             erts_proc().erts_proc_lookup_raw_word(word, check)
@@ -5178,12 +5162,16 @@ impl ProcRef {
     /// dirty scheduler must defer deleting the process's resources.
     // Port of erts/emulator/beam/erl_process.c (erts_continue_exit_process,
     // ERTS_CONTINUE_EXIT_DONE), OTP-29.1.1.
-    pub fn erts_proc_exit_done(&self, esdp: &ErtsSchedulerData, p_flags: &mut u32) {
-        debug_assert_ne!(self.proc_state().load(Ordering::Relaxed) & psflg::FREE, 0);
+    pub fn erts_proc_exit_done(
+        &self,
+        esdp: &ErtsSchedulerData,
+        p_flags: &mut arinsal_term::PFlags,
+    ) {
+        debug_assert!(self.proc_state().read_nob().intersects(psflg::FREE));
         let process = self.ptr();
         let state = self.run_state().exit_done(process);
         esdp.current_to_free_process(process);
-        if state & (psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS) != 0 {
+        if state.intersects(psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS) {
             *p_flags |= arinsal_term::pflags::F_DELAYED_DEL_PROC;
         }
         // `erts_schedule_thr_prgr_later_cleanup_op(erts_proc_dec_refc, &p->common, ...)`: the
@@ -5201,41 +5189,15 @@ impl ProcRef {
 }
 
 impl Process {
-    /// Whether events wait in this process's shared input queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_fetch__), OTP-29.1.1.
-    pub fn has_pending_input(&self) -> bool {
-        self.proc_state().load(Ordering::SeqCst) & psflg::SIG_IN_Q != 0
-    }
     /// Force installation of parallel sender buffers for runtime regression tests.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:10700-10718, OTP-29.1.1.
     pub fn force_parallel_signal_buffers(&self) -> bool {
         self.force_buffers_enabled(self.proc_state())
     }
-    /// Whether the process is executing on a dirty scheduler.
-    ///
-    /// Port of erts/emulator/beam/erl_process.h (`ERTS_PSFLG_DIRTY_RUNNING`), OTP-29.1.1.
-    pub fn dirty_running(&self) -> bool {
-        self.proc_state().load(Ordering::SeqCst) & psflg::DIRTY_RUNNING != 0
-    }
-    /// Whether a dirty signal handler acts for a process queued for a dirty scheduler and not
-    /// executing. Port of erts/emulator/beam/erl_process.h (`ERTS_PSFLG_DIRTY_ACTIVE_SYS`).
-    pub fn dirty_queued(&self) -> bool {
-        let state = self.proc_state().load(Ordering::SeqCst);
-        state & psflg::DIRTY_WORK != 0 && state & psflg::DIRTY_RUNNING == 0
-    }
-
-    /// Take the oldest signal from the outer queue for a task without an inner queue.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_receive_helper),
-    // OTP-29.1.1.
-    pub fn receive(&self) -> Option<OwnedSignal<Event>> {
-        let (signal, fetched) = self.fetch_first(self.proc_state());
-        erts_schedule_sched_sig_notify(|| self.pid(), fetched.notify);
-        signal
-    }
 
     /// Change RUNNING_SYS to RUNNING after system work, or return the state for schedule-out.
     // Port of erts/emulator/beam/erl_process.c:10377-10404 (erts_schedule), OTP-29.1.1.
-    pub fn running_sys_to_running(&self) -> Result<u32, u32> {
+    pub fn running_sys_to_running(&self) -> Result<PsFlg, PsFlg> {
         self.run_state().running_sys_to_running()
     }
 
@@ -5243,17 +5205,18 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.h (erts_schedule_dirty_sys_execution), OTP-29.1.1.
     pub fn set_dirty_active_sys(&self) {
         let state = self.proc_state();
-        let mut current = state.load(Ordering::Relaxed);
-        debug_assert_ne!(current & (psflg::RUNNING | psflg::RUNNING_SYS), 0);
-        while current & (psflg::DIRTY_ACTIVE_SYS | psflg::EXITING) == 0 {
-            match state.compare_exchange(
-                current,
-                current | psflg::DIRTY_ACTIVE_SYS,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(observed) => current = observed,
+        debug_assert!(
+            state
+                .read_acqb()
+                .intersects(psflg::RUNNING | psflg::RUNNING_SYS)
+        );
+        // Don't set dirty-active-sys if we are about to exit.
+        let mut a = state.read_nob();
+        while !a.intersects(psflg::DIRTY_ACTIVE_SYS | psflg::EXITING) {
+            let e = a;
+            a = state.cmpxchg_mb(a | psflg::DIRTY_ACTIVE_SYS, e);
+            if a == e {
+                break;
             }
         }
     }
@@ -5261,26 +5224,29 @@ impl Process {
     /// Whether `ERTS_PXSFLG_MAYBE_SELF_SIGS` is set.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_queue_signal), OTP-29.1.1.
     pub fn maybe_self_sigs(&self) -> bool {
-        self.proc_xstate().load(Ordering::Relaxed) & pxsflg::MAYBE_SELF_SIGS != 0
+        self.proc_xstate()
+            .read_nob()
+            .intersects(pxsflg::MAYBE_SELF_SIGS)
     }
 
     /// Clear `ERTS_PXSFLG_MAYBE_SELF_SIGS`.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7114-7122, OTP-29.1.1.
     pub fn clear_maybe_self_sigs(&self) {
-        self.proc_xstate()
-            .fetch_and(!pxsflg::MAYBE_SELF_SIGS, Ordering::Relaxed);
+        self.proc_xstate().read_band_nob(!pxsflg::MAYBE_SELF_SIGS);
     }
 
     /// Whether `ERTS_PROC_HAS_INCOMING_SIGNALS` sees signals in either queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:396-400, OTP-29.1.1.
     pub fn has_incoming_signals(&self) -> bool {
-        self.proc_state().load(Ordering::Acquire) & (psflg::SIG_Q | psflg::SIG_IN_Q) != 0
+        self.proc_state()
+            .read_acqb()
+            .intersects(psflg::SIG_Q | psflg::SIG_IN_Q)
     }
 
     /// Preserve the signal task's priority after that task makes the process exit.
     // Port of erts/emulator/beam/erl_process.c (exit_permanent_prio_elevation), OTP-29.1.1.
     pub fn exit_permanent_sys_task_priority(&self, priority: Priority) {
-        self.exit_permanent_sys_task_prio(self.proc_state().load(Ordering::Acquire), priority);
+        self.exit_permanent_sys_task_prio(self.proc_state().read_acqb(), priority);
     }
 
     /// A task of priority `prio` joined the delayed GC queues: `ERTS_PSFLG_DELAYED_SYS` is set
@@ -5290,15 +5256,16 @@ impl Process {
     pub fn save_gc_task_state(&self, prio: Priority) {
         let prio = prio.index() as u32;
         let state = self.proc_state();
-        let mut a = state.load(Ordering::Relaxed);
-        while a & psflg::DELAYED_SYS == 0 || prio < psflg::act_prio(a) {
+        let mut a = state.read_nob();
+        while !a.intersects(psflg::DELAYED_SYS) || prio < psflg::act_prio(a) {
             let mut n = a | psflg::DELAYED_SYS;
             if prio < psflg::act_prio(a) {
-                n = (n & !psflg::ACT_PRIO_MASK) | (prio << psflg::ACT_PRIO_OFFSET);
+                n = (n & !psflg::ACT_PRIO_MASK) | psflg::act_prio_bits(prio);
             }
-            match state.compare_exchange(a, n, Ordering::Release, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(current) => a = current,
+            let e = a;
+            a = state.cmpxchg_relb(n, e);
+            if a == e {
+                break;
             }
         }
     }
@@ -5322,16 +5289,10 @@ impl Process {
             }
         };
         let state = self.proc_state();
-        let mut a = state.load(Ordering::Relaxed);
-        let mask = psflg::DELAYED_SYS | psflg::ACTIVE_SYS | psflg::SYS_TASKS;
-        while let Err(current) = state.compare_exchange(
-            a,
-            (a & !mask) | (psflg::ACTIVE_SYS | psflg::SYS_TASKS),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            a = current;
-        }
+        state.read_bset_nob(
+            psflg::DELAYED_SYS | psflg::ACTIVE_SYS | psflg::SYS_TASKS,
+            psflg::ACTIVE_SYS | psflg::SYS_TASKS,
+        );
         drop(slot);
         drop(unused_qs);
     }
@@ -5892,7 +5853,7 @@ pub fn erts_block_multi_scheduling(
         }
     } else {
         if block.ongoing {
-            if c_p.heap_mut().abi.flags & have_block != 0 {
+            if c_p.heap_mut().abi.flags.intersects(have_block) {
                 block
                     .blockers
                     .remove(|plp| erts_proclist_same(plp, &p), all);
@@ -6114,41 +6075,34 @@ pub(super) fn send_msacc_reply(snapshot: Option<&MsAccSnapshot>, request: &ErtsM
     const REF_WORDS: usize = 3; // ERTS_REF_THING_SIZE
     let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
     sched_data_key::with_scheduler_data(|esdp| {
-        let current = esdp
-            .filter(|esdp| esdp.no() == request.req_sched)
-            .map(|_| request.proc.ptr().as_non_null().as_ptr());
-        let queue = |mut node: MessageNode, locks: ErtsProcLocks| {
-            request
-                .proc
-                .erts_queue_proc_message(locks, node.from(), node, None, None);
+        // `rp_locks = (req->req_sched == esdp->no ? ERTS_PROC_LOCK_MAIN : 0)`.
+        let mut rp_locks = if esdp.is_some_and(|esdp| esdp.no() == request.req_sched) {
+            ERTS_PROC_LOCK_MAIN
+        } else {
+            0
         };
+        let rp = &request.proc;
         if let Some(snapshot) = snapshot {
             let counter_values: [i64; 7] = snapshot
                 .counters
                 .map(|value| value.min(i64::MAX as u64) as i64);
             let sz = REF_WORDS + 3 + msacc_gather_stats_words(snapshot, &counter_values);
-            crate::process::Message::alloc_message_heap(
-                &request.proc,
-                current,
-                from,
-                sz,
-                |hp| {
-                    let reply_ref = arinsal_term::Term::local_ref(hp, request.ref_ids);
-                    let mut builder = arinsal_term::TermBuilder::new(hp);
-                    let map = erts_msacc_gather_stats(&mut builder, snapshot, &counter_values);
-                    builder.tuple2(reply_ref, map)
-                },
-                queue,
-            );
+            let (mut mp, mut hp) = crate::erts_alloc_message_heap(rp, &mut rp_locks, sz);
+            let msg = hp.build(&mut mp, sz, |hp| {
+                let reply_ref = arinsal_term::Term::local_ref(hp, request.ref_ids);
+                let mut builder = arinsal_term::TermBuilder::new(hp);
+                let map = erts_msacc_gather_stats(&mut builder, snapshot, &counter_values);
+                builder.tuple2(reply_ref, map)
+            });
+            crate::erts_queue_message(rp, rp_locks, mp, msg, from, None);
+            drop(hp);
         } else {
-            crate::process::Message::alloc_message_heap(
-                &request.proc,
-                current,
-                from,
-                REF_WORDS,
-                |hp| arinsal_term::Term::local_ref(hp, request.ref_ids),
-                queue,
-            );
+            let (mut mp, mut hp) = crate::erts_alloc_message_heap(rp, &mut rp_locks, REF_WORDS);
+            let msg = hp.build(&mut mp, REF_WORDS, |hp| {
+                arinsal_term::Term::local_ref(hp, request.ref_ids)
+            });
+            crate::erts_queue_message(rp, rp_locks, mp, msg, from, None);
+            drop(hp);
         }
     });
 }
@@ -6225,7 +6179,8 @@ pub fn erts_msacc_gather(p: &mut CP<'_>, esdp: &ErtsSchedulerData) -> (arinsal_t
 // Port of erts/emulator/beam/erl_process.c:13006-13121 (erl_create_process), OTP-29.1.1.
 pub fn erts_schedule_spawned(spawned: SpawnedProcess) {
     let process = spawned.unlock();
-    process.schedule_process(None, 0);
+    // erl_create_process passes the state it built; senders may have set bits since.
+    process.schedule_process(process.proc_state().read_nob(), 0);
 }
 
 /// The `Process *` that `erts_proc_lookup_raw` returns: no reference count is taken, so it
@@ -6241,8 +6196,8 @@ impl RawProc<'_> {
     }
 
     /// The receiver's `p->state` while the raw process lookup is live.
-    pub fn state(&self) -> u32 {
-        self.process.proc_state().load(Ordering::Relaxed)
+    pub fn state(&self) -> PsFlg {
+        self.process.proc_state().read_nob()
     }
 
     /// `ERTS_PROC_IN_DIRTY_STATE(p->state)`.
@@ -6253,7 +6208,7 @@ impl RawProc<'_> {
 
     /// Try the target's MAIN lock without scheduling it or changing its scheduler data.
     // Port of erts/emulator/beam/beam_bif_load.c:634 (erts_internal_check_dirty_process_code_2).
-    pub fn try_lock_main<R>(&self, body: impl FnOnce(&mut CP<'_>, u32) -> R) -> Option<R> {
+    pub fn try_lock_main<R>(&self, body: impl FnOnce(&mut CP<'_>, PsFlg) -> R) -> Option<R> {
         erts_proc_trylock_main(self.process, body)
     }
 }
@@ -6320,7 +6275,7 @@ pub fn erts_proc_lookup<R>(
     f: impl FnOnce(&RawProc<'_>) -> R,
 ) -> Option<R> {
     erts_proc_lookup_raw(esdp, to, |rp| {
-        (rp.state() & psflg::EXITING == 0).then(|| f(rp))
+        (!rp.state().intersects(psflg::EXITING)).then(|| f(rp))
     })
     .flatten()
 }
@@ -6330,7 +6285,9 @@ pub fn erts_proc_lookup<R>(
 // OTP-29.1.1.
 pub fn erts_internal_is_process_executing_dirty_1(esdp: &ErtsSchedulerData, pid: Pid) -> bool {
     erts_proc_lookup(esdp, pid, |process| {
-        process.state() & (psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS) != 0
+        process
+            .state()
+            .intersects(psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS)
     })
     .unwrap_or(false)
 }
@@ -6706,14 +6663,8 @@ impl Scheduler {
     /// Run `f` on the state word (`p->state`, [`psflg`]) of `pid`.
     // Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw) followed by a
     // read or cmpxchg of `rp->state`, OTP-29.1.1.
-    pub fn with_proc_state<R>(&self, pid: Pid, f: impl FnOnce(&AtomicU32) -> R) -> Option<R> {
+    pub fn with_proc_state<R>(&self, pid: Pid, f: impl FnOnce(&ErtsPsState) -> R) -> Option<R> {
         erts_proc().erts_proc_lookup_raw(pid, |process| f(process.proc_state()))
-    }
-    /// Whether signals wait in the outer signal queue of `pid`. `None` when the process is not
-    /// alive. A light caller reads its own state only while this is false.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1547 (pending signal probe), OTP-29.1.1.
-    pub fn input_has_pending(&self, pid: Pid) -> Option<bool> {
-        erts_proc().erts_proc_lookup_raw(pid, |process| process.has_pending_input())
     }
     /// Whether `pid` is alive with no exit started and no signals queued: the state word has none of
     /// `ERTS_PSFLG_EXITING | SIG_Q | MSG_SIG_IN_Q | NMSG_SIG_IN_Q`. `None` when the process is gone.
@@ -6723,9 +6674,10 @@ impl Scheduler {
     // only on an unmanaged thread, erts_thr_progress_is_managed_thread), OTP-29.1.1.
     pub fn is_quiet(&self, pid: Pid) -> Option<bool> {
         let check = |process: &ProcRef| {
-            process.proc_state().load(Ordering::Acquire)
-                & (psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
-                == 0
+            !process
+                .proc_state()
+                .read_acqb()
+                .intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
         };
         let _dhndl = erts_thr_progress_unmanaged_delay();
         erts_proc().erts_proc_lookup_raw(pid, check)
@@ -6734,9 +6686,10 @@ impl Scheduler {
     /// (`erts_proc_lookup_raw(pid)` followed by the state test of `is_process_alive_1`).
     pub fn is_quiet_word(&self, word: u64) -> Option<bool> {
         erts_proc().erts_proc_lookup_raw_word(word, |process| {
-            process.proc_state().load(Ordering::Acquire)
-                & (psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
-                == 0
+            !process
+                .proc_state()
+                .read_acqb()
+                .intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
         })
     }
     /// Run `op` between `erts_thr_progress_block` and `erts_thr_progress_unblock`. On a
@@ -6763,7 +6716,7 @@ impl Scheduler {
     /// with [`erts_schedule_spawned`] or [`Self::schedule_spawned`].
     pub(crate) fn spawn_unscheduled_handle(&self, priority: Priority) -> Option<SpawnedProcess> {
         let run_queue = runq_word(creator_run_queue(), false);
-        erts_proc().insert(priority, run_queue, 0)
+        erts_proc().insert(priority, run_queue, arinsal_term::StcFlags::EMPTY)
     }
     /// Insert a child whose fields `build` writes into the allocated block and `init` sets up
     /// in place while the creator holds its locks, on the one-based scheduler `scheduler_id`
@@ -6792,7 +6745,7 @@ impl Scheduler {
                 || runq_word(creator_run_queue(), false),
                 |worker| runq_word(runq(worker), true),
             ),
-            0,
+            arinsal_term::StcFlags::EMPTY,
             off_heap_msgq,
         )
     }
@@ -6809,7 +6762,7 @@ impl Scheduler {
         init: impl FnOnce(Pid, &mut CP<'_>),
         priority: Priority,
         scheduler_id: Option<usize>,
-        static_flags: u32,
+        static_flags: arinsal_term::StcFlags,
         off_heap_msgq: bool,
     ) -> Option<SpawnedProcess> {
         let bound = scheduler_id.map(|id| {
@@ -6821,7 +6774,12 @@ impl Scheduler {
             init,
             priority,
             bound.map_or_else(
-                || parent.get_runq_proc().0,
+                || {
+                    runq_word(
+                        run_queue::raw::runq_from_ptr(parent.get_runq_proc().0),
+                        false,
+                    )
+                },
                 |worker| runq_word(runq(worker), true),
             ),
             static_flags,
@@ -6836,7 +6794,11 @@ impl Scheduler {
         priority: Priority,
     ) -> Option<SpawnedProcess> {
         debug_assert!((1..=erts_no_schedulers()).contains(&scheduler_id));
-        erts_proc().insert(priority, runq_word(runq(scheduler_id - 1), true), 0)
+        erts_proc().insert(
+            priority,
+            runq_word(runq(scheduler_id - 1), true),
+            arinsal_term::StcFlags::EMPTY,
+        )
     }
     /// Release the main lock of a child returned by `spawn_unscheduled_*` and schedule it, from
     /// a thread that is not a normal scheduler (erl_create_process's `schedule_process`).
@@ -6846,7 +6808,8 @@ impl Scheduler {
         // reference taken before the unlock keeps the child alive if it exits at once.
         let counted = spawned.process.inc_refc();
         spawned.unlock();
-        counted.schedule_process(None, 0);
+        // erl_create_process passes the state it built; senders may have set bits since.
+        counted.schedule_process(counted.proc_state().read_nob(), 0);
     }
     /// Spawn onto the boot run queue after initializing the task and `p->u.initial` in place.
     // Port of erts/emulator/beam/erl_process.c:12610-12614 (erl_create_process), OTP-29.1.1.
@@ -6856,7 +6819,7 @@ impl Scheduler {
         init: impl FnOnce(Pid, &mut CP<'_>),
         priority: Priority,
         worker: usize,
-        static_flags: u32,
+        static_flags: arinsal_term::StcFlags,
         off_heap_msgq: bool,
     ) -> Option<Pid> {
         debug_assert!(worker < erts_no_schedulers());
@@ -6924,7 +6887,7 @@ impl Scheduler {
     // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_lookup), OTP-29.1.1.
     pub fn erts_proc_lookup(&self, pid: Pid) -> bool {
         self.with_proc_lookup_raw(pid, |process| {
-            process.proc_state().load(Ordering::Acquire) & psflg::EXITING == 0
+            !process.proc_state().read_acqb().intersects(psflg::EXITING)
         }) == Some(true)
     }
 
@@ -6969,7 +6932,7 @@ impl Scheduler {
     ///
     /// Port of erts/emulator/beam/erl_bif_info.c (erts_internal_is_system_process_1:
     /// `erts_proc_lookup(pid)->static_flags`), OTP-29.1.1.
-    pub fn static_flags(&self, pid: Pid) -> Option<u32> {
+    pub fn static_flags(&self, pid: Pid) -> Option<arinsal_term::StcFlags> {
         erts_proc()
             .lookup(pid)
             .map(|process| process.static_flags())
@@ -6989,7 +6952,7 @@ impl Scheduler {
     pub fn is_running(&self, pid: Pid) -> bool {
         erts_proc()
             .lookup(pid)
-            .is_some_and(|process| process.run_state().load(Ordering::Acquire) == RUNNING)
+            .is_some_and(|process| process.run_state().read_acqb() == RUNNING)
     }
     /// Inspect a process only while it is not running, holding its main process lock.
     ///
@@ -7005,11 +6968,11 @@ impl Scheduler {
         // that selects it sets RUNNING before it takes the main lock.
         let inspectable = |state| state == WAITING || state == QUEUED;
         let process = erts_proc().lookup(pid)?;
-        if !inspectable(process.run_state().load(Ordering::Acquire)) {
+        if !inspectable(process.run_state().read_acqb()) {
             return None;
         }
         let _main = process.lock_main();
-        inspectable(process.run_state().load(Ordering::Acquire)).then(|| inspect(&process))
+        inspectable(process.run_state().read_acqb()).then(|| inspect(&process))
     }
     /// Run `body` while holding `pid`'s main lock, when the receiver is not executing.
     ///
@@ -7129,7 +7092,7 @@ impl Scheduler {
         erts_proc()
             .erts_proc_lookup_raw(pid, |process| {
                 let mut btm = process.lock_btm();
-                if process.proc_state().load(Ordering::Acquire) & psflg::EXITING != 0 {
+                if process.proc_state().read_acqb().intersects(psflg::EXITING) {
                     return 0;
                 }
                 process.bif_timers(&mut btm).len()
@@ -7152,9 +7115,7 @@ mod in_signal_tests {
         let pid = spawned.pid();
         drop(spawned);
         let receiver = scheduler.erts_proc_lookup_ref(pid).unwrap();
-        receiver
-            .proc_state()
-            .fetch_or(psflg::EXITING, Ordering::Relaxed);
+        receiver.proc_state().read_bor_nob(psflg::EXITING);
 
         let binary = arinsal_term::RefcBinary::new_uninit(128);
         let witness = binary.share();
@@ -7162,21 +7123,21 @@ mod in_signal_tests {
         let message = || {
             let mut heap = arinsal_term::message::MessageHeapBlock::with_words(8);
             let term = arinsal_term::TermBuilder::new(&mut heap).refc_bits(&binary, 0, 1024);
-            let mut message = crate::process::Message::from_heap_block(term, heap);
-            message.set_from(from);
-            message
+            (crate::process::Message::from_heap_block(heap), term)
         };
         let single = message();
         let run = vec![message(), message()];
         drop(binary);
         similar_asserts::assert_eq!(witness.ref_count(), Some(4));
 
-        scheduler.erts_queue_message(&receiver, 0, single);
+        crate::erts_queue_message(&receiver, 0, single.0, single.1, from, None);
         similar_asserts::assert_eq!(witness.ref_count(), Some(3));
         let mut messages = ErtsSignalInQueue::new_unbound();
         messages.init();
         let num_msgs = run.len();
-        for message in run {
+        for (mut message, term) in run {
+            message.message_words_mut().term = term;
+            message.set_from(from);
             messages.push_back_node(message);
         }
         receiver.queue_messages(from, messages.take_run(num_msgs), None, 0, None);
@@ -7194,11 +7155,15 @@ mod in_signal_tests {
         drop(spawned);
         let input = scheduler.erts_proc_lookup_ref(pid).unwrap();
         let state = input.proc_state();
-        scheduler.erts_queue_system_message(&input, erts_alloc_message_term(Term::NIL));
-        assert_eq!(
-            state.load(Ordering::SeqCst) & psflg::SIG_IN_Q,
-            psflg::MSG_SIG_IN_Q
+        crate::erts_queue_message(
+            &input,
+            0,
+            erts_alloc_message(0),
+            Term::NIL,
+            Term::atom(arinsal_term::atoms::SYSTEM),
+            None,
         );
+        assert_eq!(state.read_mb() & psflg::SIG_IN_Q, psflg::MSG_SIG_IN_Q);
         input.push(
             state,
             Event {
@@ -7206,10 +7171,7 @@ mod in_signal_tests {
             }
             .into_node(),
         );
-        assert_eq!(
-            state.load(Ordering::SeqCst) & psflg::SIG_IN_Q,
-            psflg::SIG_IN_Q
-        );
+        assert_eq!(state.read_mb() & psflg::SIG_IN_Q, psflg::SIG_IN_Q);
     }
 }
 
@@ -7343,17 +7305,17 @@ mod dirty_state_tests {
         // erts_proc_lookup_raw, it delays thread progress around the lookups.
         let _delay = crate::erts_thr_progress_unmanaged_delay();
 
-        state.fetch_or(psflg::DIRTY_CPU_PROC, Ordering::Relaxed);
+        state.read_bor_nob(psflg::DIRTY_CPU_PROC);
         assert!(!erts_internal_is_process_executing_dirty_1(esdp, pid));
 
-        state.fetch_or(psflg::DIRTY_RUNNING, Ordering::Relaxed);
+        state.read_bor_nob(psflg::DIRTY_RUNNING);
         assert!(erts_internal_is_process_executing_dirty_1(esdp, pid));
 
-        state.fetch_and(!psflg::DIRTY_RUNNING, Ordering::Relaxed);
-        state.fetch_or(psflg::DIRTY_RUNNING_SYS, Ordering::Relaxed);
+        state.read_band_nob(!psflg::DIRTY_RUNNING);
+        state.read_bor_nob(psflg::DIRTY_RUNNING_SYS);
         assert!(erts_internal_is_process_executing_dirty_1(esdp, pid));
 
-        state.fetch_or(psflg::EXITING, Ordering::Relaxed);
+        state.read_bor_nob(psflg::EXITING);
         assert!(!erts_internal_is_process_executing_dirty_1(esdp, pid));
     }
 
@@ -7370,9 +7332,9 @@ mod dirty_state_tests {
         let high = Priority::High.index();
         let mut state = psflg::initial(low as u32) | psflg::ACTIVE;
         similar_asserts::assert_eq!(check_enqueue(&mut state), Enqueue::Real);
-        state = (state & !psflg::ACT_PRIO_MASK) | high as u32;
+        state = (state & !psflg::ACT_PRIO_MASK) | psflg::act_prio_bits(high as u32);
         similar_asserts::assert_eq!(check_enqueue(&mut state), Enqueue::Proxy);
-        process.run_state().0.store(state, Ordering::Relaxed);
+        process.run_state().0.set_nob(state);
         let process = process.ptr();
         rq.enqueue_process(low, process);
         rq.enqueue_process(high, run_queue::make_proxy_proc(None, process, high));
@@ -7380,7 +7342,7 @@ mod dirty_state_tests {
         similar_asserts::assert_eq!(rq.len(low), 1);
         similar_asserts::assert_eq!(rq.len(high), 1);
         let first = rq.lock().pick_next_process(&mut state).unwrap();
-        assert_ne!(state & psflg::PROXY, 0);
+        assert!(state.intersects(psflg::PROXY));
         similar_asserts::assert_eq!(psflg::prq_prio(state) as usize, high);
         run_queue::free_proxy_proc(first);
         similar_asserts::assert_eq!(rq.len(high), 0);
@@ -7406,18 +7368,22 @@ mod dirty_state_tests {
             (Priority::Low, false),
         ] {
             let spawned = erts_proc()
-                .insert(priority, runq_word(source, bound), 0)
+                .insert(
+                    priority,
+                    runq_word(source, bound),
+                    arinsal_term::StcFlags::EMPTY,
+                )
                 .unwrap();
             let process = spawned.process;
             let prio = priority.index();
             let mut state = psflg::initial(prio as u32) | psflg::ACTIVE;
             similar_asserts::assert_eq!(check_enqueue(&mut state), Enqueue::Real);
-            process.run_state().0.store(state, Ordering::Relaxed);
+            process.run_state().0.set_nob(state);
             source.enqueue_process(prio, process);
             let _ = spawned.unlock();
 
             path.flags |= balance::flg_immigrate(prio);
-            path.prio[prio].runq = Some(std::ptr::NonNull::from(source).cast());
+            path.prio[prio].runq = Some(std::ptr::NonNull::from(source));
             path.prio[prio].limit_here = 1;
             path.prio[prio].limit_other = 0;
         }
@@ -7427,13 +7393,10 @@ mod dirty_state_tests {
         immigrate(&mut rq, &path);
 
         for priority in [Priority::Normal, Priority::Low] {
-            let mut state = 0;
+            let mut state = PsFlg::EMPTY;
             let process = rq.locked().pick_next_process(&mut state).unwrap();
             similar_asserts::assert_eq!(psflg::prq_prio(state) as usize, priority.index());
-            similar_asserts::assert_eq!(
-                process.get_runq_proc(),
-                (runq_word(destination, false), false)
-            );
+            similar_asserts::assert_eq!(process.get_runq_proc(), (destination.as_ptr(), false));
         }
         similar_asserts::assert_eq!(source.len(Priority::Low.index()), 1);
         similar_asserts::assert_eq!(source.total_len(), 1);
@@ -7441,7 +7404,8 @@ mod dirty_state_tests {
 
         // The second pass has an eligible source queue with only a bound process.
         immigrate(&mut rq, &path);
-        assert!(rq.locked().pick_next_process(&mut 0).is_none());
+        let mut state = PsFlg::EMPTY;
+        assert!(rq.locked().pick_next_process(&mut state).is_none());
     }
 
     #[test]
@@ -7458,18 +7422,18 @@ mod dirty_state_tests {
                 |_, _| {},
                 Priority::Normal,
                 None,
-                0,
+                arinsal_term::StcFlags::EMPTY,
                 false,
             )
             .unwrap();
         let process = scheduler.erts_proc_lookup_ref(child.pid()).unwrap();
-        similar_asserts::assert_eq!(process.get_runq_proc(), (runq_word(runq(1), false), false));
+        similar_asserts::assert_eq!(process.get_runq_proc(), (runq(1).as_ptr(), false));
 
         assert!(scheduler.wake(child.pid()));
         scheduler.schedule_spawned(child);
         similar_asserts::assert_eq!(runq(0).total_len(), 0);
         similar_asserts::assert_eq!(runq(1).total_len(), 1);
-        similar_asserts::assert_eq!(process.get_runq_proc(), (runq_word(runq(1), false), false));
+        similar_asserts::assert_eq!(process.get_runq_proc(), (runq(1).as_ptr(), false));
         drop(parent);
     }
 
@@ -7497,9 +7461,9 @@ mod dirty_state_tests {
             )
             .unwrap();
         let process = scheduler.erts_proc_lookup_ref(child.pid()).unwrap();
-        let state = process.proc_state().load(Ordering::Relaxed);
+        let state = process.proc_state().read_nob();
         similar_asserts::assert_eq!(psflg::usr_prio(state) as usize, Priority::High.index());
-        assert_ne!(state & psflg::OFF_HEAP_MSGQ, 0);
+        assert!(state.intersects(psflg::OFF_HEAP_MSGQ));
         similar_asserts::assert_eq!(
             process.heap.abi.sig_qs.flags,
             arinsal_term::ErtsSignalPrivQueues::FS_OFF_HEAP_MSGQ
@@ -7521,15 +7485,10 @@ mod dirty_state_tests {
         assert!(process.fin_dirty_enq_s_change(false, normal, DirtyKind::Cpu));
         // The child is not linked into any run queue, so this reservation belongs to
         // the rejected enqueue and fin_dirty_enq_s_change must release it.
-        let previous = process
-            .proc_state()
-            .fetch_or(psflg::IN_RUNQ, Ordering::Relaxed);
-        similar_asserts::assert_eq!(previous & psflg::IN_RUNQ, 0);
+        let previous = process.proc_state().read_bor_nob(psflg::IN_RUNQ);
+        assert!(!previous.intersects(psflg::IN_RUNQ));
         assert!(!process.fin_dirty_enq_s_change(true, normal, DirtyKind::Cpu));
-        similar_asserts::assert_eq!(
-            process.proc_state().load(Ordering::Relaxed) & psflg::IN_RUNQ,
-            0
-        );
+        assert!(!process.proc_state().read_nob().intersects(psflg::IN_RUNQ));
         assert!(process.fin_dirty_enq_s_change(false, normal, DirtyKind::Io));
         process.clear_dirty_queue_bit(normal, DirtyKind::Cpu);
         assert!(process.fin_dirty_enq_s_change(false, normal, DirtyKind::Cpu));
@@ -7542,16 +7501,16 @@ mod dirty_state_tests {
         let initial = psflg::RUNNING
             | psflg::ACTIVE
             | psflg::DIRTY_CPU_PROC
-            | ((Priority::High.index() as u32) << psflg::ACT_PRIO_OFFSET)
-            | ((Priority::Normal.index() as u32) << psflg::USR_PRIO_OFFSET);
-        let state = AtomicU32::new(initial);
+            | psflg::act_prio_bits(Priority::High.index() as u32)
+            | psflg::usr_prio_bits(Priority::Normal.index() as u32);
+        let state = ErtsPsState::new(initial);
         let (word, entry, queue) =
             RunStateWord(&state).schedule_out_process(initial, psflg::RUNNING);
         assert_eq!(queue, Some(DirtyKind::Cpu));
         assert_eq!(entry, Enqueue::Proxy);
-        assert_eq!(word & psflg::RUNNING, 0);
+        assert!(!word.intersects(psflg::RUNNING));
         assert_eq!(word & psflg::DIRTY_CPU_PROC, psflg::DIRTY_CPU_PROC);
-        assert_eq!(word & psflg::IN_RUNQ, 0);
+        assert!(!word.intersects(psflg::IN_RUNQ));
     }
 
     #[test]
@@ -7569,7 +7528,7 @@ mod dirty_state_tests {
         let initial = native | DIRTY_ACTIVE_SYS | ACTIVE_SYS | SYS_TASKS;
         assert!(!dirty_schedule_in(DirtyKind::Io, initial));
         assert!(!dirty_schedule_in(DirtyKind::Cpu, initial));
-        let state = AtomicU32::new(initial);
+        let state = ErtsPsState::new(initial);
         let (normal, entry, queue) =
             RunStateWord(&state).schedule_out_process(initial, DIRTY_RUNNING);
         assert_eq!((entry, queue), (Enqueue::Real, None));
@@ -7578,7 +7537,7 @@ mod dirty_state_tests {
         let initial = native | DIRTY_ACTIVE_SYS;
         assert!(!dirty_schedule_in(DirtyKind::Io, initial));
         assert!(dirty_schedule_in(DirtyKind::Cpu, initial));
-        let state = AtomicU32::new(initial);
+        let state = ErtsPsState::new(initial);
         let (cpu, entry, queue) = RunStateWord(&state).schedule_out_process(initial, DIRTY_RUNNING);
         assert_eq!((entry, queue), (Enqueue::Real, Some(DirtyKind::Cpu)));
         assert_eq!(cpu & psflg::DIRTY_WORK, DIRTY_ACTIVE_SYS | DIRTY_IO_PROC);
@@ -7593,17 +7552,14 @@ mod dirty_state_tests {
         let low = balance::PRIORITY_LOW;
         let normal = balance::PRIORITY_NORMAL;
         // The entry goes to the actual priority of the word (an elevation sets it).
-        let at = |word: &mut u32, prio: usize| {
-            *word = (*word & !psflg::ACT_PRIO_MASK) | ((prio as u32) << psflg::ACT_PRIO_OFFSET);
+        let at = |word: &mut PsFlg, prio: usize| {
+            *word = (*word & !psflg::ACT_PRIO_MASK) | psflg::act_prio_bits(prio as u32);
             check_enqueue(word)
         };
         let mut word = psflg::initial(low as u32) | psflg::ACTIVE;
         assert_eq!(at(&mut word, low), Enqueue::Real);
         assert_eq!(word & psflg::IN_PRQ_MASK, psflg::IN_PRQ_LOW);
-        assert_eq!(
-            (word & psflg::PRQ_PRIO_MASK) >> psflg::PRQ_PRIO_OFFSET,
-            low as u32
-        );
+        assert_eq!(psflg::prq_prio(word), low as u32);
         assert_eq!(at(&mut word, low), Enqueue::Not);
         assert_eq!(at(&mut word, normal), Enqueue::Proxy);
         assert_eq!(
@@ -7611,21 +7567,18 @@ mod dirty_state_tests {
             psflg::IN_PRQ_LOW | psflg::IN_PRQ_NORMAL
         );
         // The real entry keeps its own priority.
-        assert_eq!(
-            (word & psflg::PRQ_PRIO_MASK) >> psflg::PRQ_PRIO_OFFSET,
-            low as u32
-        );
+        assert_eq!(psflg::prq_prio(word), low as u32);
         assert_eq!(at(&mut word, normal), Enqueue::Not);
         assert_eq!(at(&mut word, low), Enqueue::Not);
-        let state = AtomicU32::new(word);
+        let state = ErtsPsState::new(word);
         assert!(
             RunStateWord(&state)
                 .claim(word, !psflg::IN_PRQ_NORMAL, None)
                 .0
         );
-        let word = state.load(Ordering::Relaxed);
+        let word = state.read_nob();
         assert_eq!(word & psflg::IN_PRQ_MASK, psflg::IN_PRQ_LOW);
-        assert_ne!(word & psflg::IN_RUNQ, 0);
+        assert!(word.intersects(psflg::IN_RUNQ));
     }
 
     #[test]
@@ -7642,31 +7595,23 @@ mod dirty_state_tests {
         let to = spawn();
         let target = scheduler.erts_proc_lookup_ref(to).unwrap();
         // Active and not executing, with no entry a worker could take.
-        target
-            .proc_state()
-            .fetch_or(psflg::ACTIVE, Ordering::Release);
+        target.proc_state().read_bor_relb(psflg::ACTIVE);
         // A queued receiver is not executing. Collection fetches the outer queue
         // before scanning, so the on-heap term is a root by then.
         assert_eq!(
             scheduler.with_proc_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ())),
             Some(Some(())),
         );
-        target
-            .proc_state()
-            .fetch_and(!RUN_STATE_MASK, Ordering::Release);
+        target.proc_state().read_band_relb(!RUN_STATE_MASK);
         assert_eq!(
             scheduler.with_proc_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ())),
             Some(Some(())),
         );
         // ERTS_PSFLGS_VOLATILE_HEAP: an exiting receiver's heap is not used.
-        target
-            .proc_state()
-            .fetch_or(psflg::EXITING, Ordering::Release);
+        target.proc_state().read_bor_relb(psflg::EXITING);
         assert!(!scheduler.erts_proc_lookup(to));
         assert!(scheduler.with_proc_lookup_raw(to, |_| ()).is_some());
-        target
-            .proc_state()
-            .fetch_and(!psflg::EXITING, Ordering::Release);
+        target.proc_state().read_band_relb(!psflg::EXITING);
         // A scheduler running the receiver holds its main lock: the trylock fails.
         let held = target.try_lock_main().expect("main lock free");
         assert!(scheduler.try_with_task(to, |_| ()).is_none());
@@ -7677,13 +7622,9 @@ mod dirty_state_tests {
         drop(held);
         assert!(lookup() == Some(target.ptr()));
         target.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
-        target
-            .proc_state()
-            .fetch_or(psflg::DIRTY_RUNNING, Ordering::Release);
+        target.proc_state().read_bor_relb(psflg::DIRTY_RUNNING);
         assert!(scheduler.try_with_task(to, |_| ()).is_none());
-        target
-            .proc_state()
-            .fetch_and(!psflg::DIRTY_RUNNING, Ordering::Release);
+        target.proc_state().read_band_relb(!psflg::DIRTY_RUNNING);
         let _held = target.lock_main();
         assert!(scheduler.try_with_task(to, |_| ()).is_none());
         assert_eq!(
@@ -7712,11 +7653,11 @@ mod proxy_requeue_tests {
         let scheduler = crate::boot::test_scheduler_unstarted(1);
         let pid = scheduler.spawn().unwrap();
         let process = erts_proc().lookup(pid).unwrap();
-        let word = || process.proc_state().load(Ordering::SeqCst);
+        let word = || process.proc_state().read_mb();
         let normal = Priority::Normal.index() as u32;
         assert_eq!(psflg::usr_prio(word()), normal);
         assert_eq!(psflg::act_prio(word()), normal);
-        assert_eq!(word() & psflg::SYS_TASKS, 0);
+        assert!(!word().intersects(psflg::SYS_TASKS));
         let fail_state = psflg::EXITING | psflg::FREE;
 
         // active_sys_enqueue links the task and elevates the actual priority to it.
@@ -7730,8 +7671,8 @@ mod proxy_requeue_tests {
             .unwrap();
         assert_eq!(psflg::act_prio(word()), 1);
         assert_eq!(psflg::usr_prio(word()), normal);
-        assert_ne!(word() & psflg::SYS_TASKS, 0);
-        assert_ne!(word() & psflg::ACTIVE_SYS, 0);
+        assert!(word().intersects(psflg::SYS_TASKS));
+        assert!(word().intersects(psflg::ACTIVE_SYS));
         assert_eq!(
             Priority::from_index(psflg::act_prio(word()) as u8),
             Priority::High
@@ -7763,12 +7704,12 @@ mod proxy_requeue_tests {
         let (task, qmask) = process.fetch_sys_task(word(), 0);
         assert_eq!(task.map(|(prio, _)| prio), Some(Priority::High));
         assert_eq!(qmask, LOW_BIT);
-        assert_ne!(word() & psflg::SYS_TASKS, 0);
+        assert!(word().intersects(psflg::SYS_TASKS));
         assert_eq!(psflg::act_prio(word()), 3);
         let (task, qmask) = process.fetch_sys_task(word(), 0);
         assert_eq!(task.map(|(prio, _)| prio), Some(Priority::Low));
         assert_eq!(qmask, 0);
-        assert_eq!(word() & psflg::SYS_TASKS, 0);
+        assert!(!word().intersects(psflg::SYS_TASKS));
         assert_eq!(psflg::act_prio(word()), 3);
         assert_eq!(
             Priority::from_index(psflg::act_prio(word()) as u8),
@@ -7790,7 +7731,7 @@ mod proxy_requeue_tests {
         let mut main = process.lock_main();
         let task = CP::new(&process, &mut main).as_ptr().addr();
         assert_eq!(task, base);
-        let state = std::ptr::from_ref::<AtomicU32>(process.proc_state()).addr();
+        let state = std::ptr::from_ref::<ErtsPsState>(process.proc_state()).addr();
         assert_eq!(state - base, process_state_offset());
     }
 
@@ -7798,14 +7739,14 @@ mod proxy_requeue_tests {
     /// their erts positions, readable through every accessor.
     #[test]
     fn exiting_suspended_off_heap_are_state_word_bits() {
-        assert_eq!(psflg::EXITING, 1 << 11);
-        assert_eq!(psflg::SUSPENDED, 1 << 16);
-        assert_eq!(psflg::GC, 1 << 17);
-        assert_eq!(psflg::SYS_TASKS, 1 << 18);
-        assert_eq!(psflg::ACTIVE_SYS, 1 << 20);
-        assert_eq!(psflg::OFF_HEAP_MSGQ, 1 << 24);
-        assert_eq!(psflg::USR_PRIO_MASK, 0b1100);
-        assert_eq!(psflg::ACT_PRIO_MASK, 0b0011);
+        assert_eq!(psflg::EXITING.bits(), 1 << 11);
+        assert_eq!(psflg::SUSPENDED.bits(), 1 << 16);
+        assert_eq!(psflg::GC.bits(), 1 << 17);
+        assert_eq!(psflg::SYS_TASKS.bits(), 1 << 18);
+        assert_eq!(psflg::ACTIVE_SYS.bits(), 1 << 20);
+        assert_eq!(psflg::OFF_HEAP_MSGQ.bits(), 1 << 24);
+        assert_eq!(psflg::USR_PRIO_MASK.bits(), 0b1100);
+        assert_eq!(psflg::ACT_PRIO_MASK.bits(), 0b0011);
         let scheduler = crate::boot::test_scheduler_unstarted(1);
         let pid = scheduler.spawn().unwrap();
         assert_eq!(scheduler.is_quiet(pid), Some(true));
@@ -7814,23 +7755,21 @@ mod proxy_requeue_tests {
             // erts_proc_lookup_raw, it delays thread progress around the lookup.
             let _delay = crate::erts_thr_progress_unmanaged_delay();
             scheduler
-                .with_proc_state(pid, |state| {
-                    state.fetch_or(psflg::EXITING, Ordering::AcqRel)
-                })
+                .with_proc_state(pid, |state| state.read_bor_mb(psflg::EXITING))
                 .unwrap();
         }
         assert_eq!(scheduler.is_quiet(pid), Some(false));
         let process = scheduler.erts_proc_lookup_ref(pid).unwrap();
         assert_eq!(
-            process.proc_state().load(Ordering::Relaxed) & psflg::OFF_HEAP_MSGQ,
-            0
+            process.proc_state().read_nob() & psflg::OFF_HEAP_MSGQ,
+            PsFlg::EMPTY
         );
-        process
-            .proc_state()
-            .fetch_or(psflg::OFF_HEAP_MSGQ, Ordering::AcqRel);
-        assert_ne!(
-            process.proc_state().load(Ordering::Relaxed) & psflg::OFF_HEAP_MSGQ,
-            0
+        process.proc_state().read_bor_mb(psflg::OFF_HEAP_MSGQ);
+        assert!(
+            process
+                .proc_state()
+                .read_nob()
+                .intersects(psflg::OFF_HEAP_MSGQ)
         );
     }
 
@@ -7847,7 +7786,7 @@ mod proxy_requeue_tests {
             let _delay = crate::erts_thr_progress_unmanaged_delay();
             scheduler
                 .with_proc_state(pid, |state| {
-                    state.fetch_or(psflg::EXITING, Ordering::Release);
+                    state.read_bor_relb(psflg::EXITING);
                 })
                 .unwrap();
         }
@@ -7862,15 +7801,15 @@ mod rq_double_enqueue_tests {
 
     #[test]
     fn active_free_process_can_resume_its_exit_continuation() {
-        let state = AtomicU32::new(psflg::EXITING | psflg::FREE | psflg::ACTIVE | psflg::RUNNING);
+        let state = ErtsPsState::new(psflg::EXITING | psflg::FREE | psflg::ACTIVE | psflg::RUNNING);
         let run_state = RunStateWord(&state);
         let (queued, enqueue, dirty) =
-            run_state.schedule_out_process(state.load(Ordering::Relaxed), psflg::RUNNING);
+            run_state.schedule_out_process(state.read_nob(), psflg::RUNNING);
         assert_eq!(dirty, None);
         similar_asserts::assert_eq!(enqueue, Enqueue::Real);
         similar_asserts::assert_eq!(run_state_of(queued), QUEUED);
 
-        let band_mask = !(psflg::IN_RUNQ | (psflg::IN_PRQ_OFFSET_BIT << psflg::prq_prio(queued)));
+        let band_mask = !(psflg::IN_RUNQ | psflg::in_prq(psflg::prq_prio(queued)));
         let (runs, running) = run_state.claim(queued, band_mask, None);
         assert!(runs);
         similar_asserts::assert_eq!(run_state_of(running), RUNNING);
@@ -7887,11 +7826,12 @@ mod rq_double_enqueue_tests {
 /// delayed until the next collection asks for it again.
 // Port of erts/emulator/beam/erl_process.c:6744-6763 (schedule_out_process: unset_psflags),
 // OTP-29.1.1.
-fn schedule_out_unset_psflags(a: u32, dirty_sched: bool, p_flags: u32) -> u32 {
+fn schedule_out_unset_psflags(a: PsFlg, dirty_sched: bool, p_flags: arinsal_term::PFlags) -> PsFlg {
     use arinsal_term::pflags::{F_DELAY_GC, F_DISABLE_GC};
     if dirty_sched {
         psflg::DIRTY_RUNNING | psflg::DIRTY_RUNNING_SYS
-    } else if a & psflg::DIRTY_ACTIVE_SYS != 0 && p_flags & (F_DELAY_GC | F_DISABLE_GC) != 0 {
+    } else if a.intersects(psflg::DIRTY_ACTIVE_SYS) && p_flags.intersects(F_DELAY_GC | F_DISABLE_GC)
+    {
         psflg::RUNNING | psflg::RUNNING_SYS | psflg::DIRTY_ACTIVE_SYS
     } else {
         psflg::RUNNING | psflg::RUNNING_SYS
@@ -7904,8 +7844,8 @@ fn schedule_out_unset_psflags(a: u32, dirty_sched: bool, p_flags: u32) -> u32 {
 /// and schedules it (erts_proc_notify_new_message).
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1192-1196 (beam_jit_wait_locked:
 // `erts_atomic32_read_band_relb(&c_p->state, ~ERTS_PSFLG_ACTIVE)`), OTP-29.1.1.
-pub fn erts_wait_clear_active(state: &AtomicU32) {
-    state.fetch_and(!psflg::ACTIVE, Ordering::Release);
+pub fn erts_wait_clear_active(state: &arinsal_term::ErtsPsState) {
+    state.read_band_relb(!psflg::ACTIVE);
 }
 
 /// Run one slice of a process on a dirty scheduler (no per-scheduler `Local`); its outcome is
@@ -7919,7 +7859,11 @@ fn run_slice(
     start_time: Option<u64>,
 ) -> (HeldMainLock, u32) {
     let mut cell = process.resume_main(held);
-    if process.proc_state().load(Ordering::Relaxed) & psflg::DIRTY_RUNNING_SYS != 0 {
+    if process
+        .proc_state()
+        .read_nob()
+        .intersects(psflg::DIRTY_RUNNING_SYS)
+    {
         // beam_common.c:206: system tasks work on the saved registers with MAIN held.
         crate::process::executor_run::erts_execute_dirty_system_task(
             &mut CP::new(process, &mut cell),
@@ -7990,7 +7934,7 @@ fn schedule_in(
     crate::msacc::erts_msacc_set_state(MsaccState::Emulator);
     let (mut cell, status) = process.lock_main_status();
     crate::proc_create::raw::schedule_in_long_msgq(&mut CP::new(process, &mut cell));
-    let state = process.proc_state().load(Ordering::Relaxed);
+    let state = process.proc_state().read_nob();
     if !esdp.sched_type.is_dirty() {
         record_sched_stat(process, state, esdp.no);
     }
@@ -8005,7 +7949,7 @@ fn schedule_in(
             dirty_schedule_in(kind, state)
         } else {
             c_p.process().scheduler_data().set_scheduler(Some(esdp));
-            state & psflg::DIRTY_WORK == 0 || state & psflg::RUNNING_SYS != 0
+            !state.intersects(psflg::DIRTY_WORK) || state.intersects(psflg::RUNNING_SYS)
         };
         drop(status);
         // Port of erts/emulator/beam/erl_process.c:10287-10293 (erts_schedule:
@@ -8013,44 +7957,24 @@ fn schedule_in(
         if c_p.process().erts_trace_flags() & !crate::trace::F_SENSITIVE != 0 {
             crate::process::schedule::trace_schedule_in(&c_p, state);
         }
-        can_execute && {
-            // Port of erts/emulator/beam/erl_process.c:10295-10318 (erts_schedule): wait for
-            // a dirty signal handler that is handling this process's signals. A dirty
-            // scheduler touches the signal queue only in ERTS_PSFLG_DIRTY_RUNNING_SYS.
-            let mut state = state;
-            let mut run = true;
-            if esdp.sched_type.is_dirty() {
-                if state & psflg::DIRTY_RUNNING_SYS != 0 {
-                    state =
-                        crate::erl_proc_sig_queue::erts_proc_sig_check_wait_dirty_handle_signals(
-                            &mut c_p, esdp, state,
-                        );
-                    // `goto sched_out_proc`.
-                    run = state & psflg::EXITING == 0;
-                }
-            } else {
-                state = crate::erl_proc_sig_queue::erts_proc_sig_check_wait_dirty_handle_signals(
-                    &mut c_p, esdp, state,
-                );
-            }
-            run && crate::process::schedule::schedule_in(&mut c_p, esdp, state, context_reds, calls)
-        }
+        can_execute
+            && crate::process::schedule::schedule_in(&mut c_p, esdp, state, context_reds, calls)
     };
     (cell.keep_locked(), execute)
 }
 
 // Port of erts/emulator/beam/erl_process.c:10246-10285 (erts_schedule), OTP-29.1.1.
 // Normal system tasks take precedence. Dirty system work takes precedence over a native call.
-fn dirty_schedule_in(kind: DirtyKind, state: u32) -> bool {
+fn dirty_schedule_in(kind: DirtyKind, state: PsFlg) -> bool {
     match kind {
         DirtyKind::Io => {
-            state & (psflg::SYS_TASKS | psflg::EXITING | psflg::DIRTY_ACTIVE_SYS | psflg::SUSPENDED)
-                == 0
-                && state & psflg::DIRTY_IO_PROC != 0
+            !state.intersects(
+                psflg::SYS_TASKS | psflg::EXITING | psflg::DIRTY_ACTIVE_SYS | psflg::SUSPENDED,
+            ) && state.intersects(psflg::DIRTY_IO_PROC)
         }
         DirtyKind::Cpu => {
-            state & (psflg::SYS_TASKS | psflg::EXITING) == 0
-                && (state & psflg::DIRTY_ACTIVE_SYS != 0
+            !state.intersects(psflg::SYS_TASKS | psflg::EXITING)
+                && (state.intersects(psflg::DIRTY_ACTIVE_SYS)
                     || state & (psflg::DIRTY_CPU_PROC | psflg::SUSPENDED) == psflg::DIRTY_CPU_PROC)
         }
     }
@@ -8064,7 +7988,7 @@ fn dirty_schedule_in(kind: DirtyKind, state: u32) -> bool {
 // through trace_schedule_out), OTP-29.1.1.
 fn internal_sched_out_proc(c_p: &mut CP<'_>, actual_reds: u32) {
     crate::proc_create::raw::add_reds(c_p, u64::from(actual_reds));
-    let state = c_p.process().proc_state().load(Ordering::Relaxed);
+    let state = c_p.process().proc_state().read_nob();
     let flags = c_p.process().erts_trace_flags();
     crate::proc_create::raw::sched_out_fetch_signals(c_p, state, flags);
     // Port of erts/emulator/beam/erl_process.c:9715-9718 (erts_schedule: `if
@@ -8132,7 +8056,7 @@ fn sched_out_proc(
     // thief (trylock EBUSY) cannot take the process between the two.
     // erl_process.c:9737 (`state = erts_atomic32_read_nob(&p->state)`), passed on to
     // schedule_out_process, which returns the word it stored.
-    let state = p.proc_state().load(Ordering::Relaxed);
+    let state = p.proc_state().read_nob();
     let (own, state) = schedule_out_process(esdp, p, state, p_flags, profiled, proxy);
     rq.lock();
     // erl_process.c:6826/6851/6859 (`return !is_normal_sched`, but 0 when enqueued on the
@@ -8162,7 +8086,7 @@ fn sched_out_proc(
     crate::msacc::erts_msacc_set_state(MsaccState::Other);
     // erl_process.c:9775-9780 (`if (state & ERTS_PSFLG_FREE) esdp->free_process = NULL`), under
     // the `rq` lock erts_process_status reads it with.
-    if is_normal_sched && state & psflg::FREE != 0 {
+    if is_normal_sched && state.intersects(psflg::FREE) {
         debug_assert_eq!(
             esdp.free_process().map(ProcPtr::as_non_null),
             Some(p.ptr().as_non_null())
@@ -8191,11 +8115,11 @@ fn sched_out_proc(
 fn schedule_out_process(
     esdp: &ErtsSchedulerData,
     p: &ProcRef,
-    state: u32,
-    p_flags: u32,
+    state: arinsal_term::PsFlg,
+    p_flags: arinsal_term::PFlags,
     profiled: bool,
     mut proxy: Option<ProcPtr>,
-) -> (Option<(usize, ProcPtr)>, u32) {
+) -> (Option<(usize, ProcPtr)>, PsFlg) {
     let unset = schedule_out_unset_psflags(state, esdp.sched_type.is_dirty(), p_flags);
     let (state, enqueue, dirty) = p.run_state().schedule_out_process(state, unset);
     let prio = psflg::act_prio(state) as usize;
@@ -8235,8 +8159,8 @@ fn schedule_out_process(
         }
     } else {
         if profiled
-            && state & (psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS) == 0
-            && (state & psflg::ACTIVE == 0 || state & psflg::SUSPENDED != 0)
+            && !state.intersects(psflg::ACTIVE_SYS | psflg::DIRTY_ACTIVE_SYS)
+            && (!state.intersects(psflg::ACTIVE) || state.intersects(psflg::SUSPENDED))
         {
             p.profile_runnable_proc(false);
         }
@@ -8255,23 +8179,23 @@ fn schedule_out_process(
 #[inline]
 fn execute_process(
     p: ProcPtr,
-    mut state: u32,
+    mut state: arinsal_term::PsFlg,
     dirty: Option<DirtyKind>,
     proxy: &mut Option<ProcPtr>,
     rq: &mut run_queue::RqHold<'_>,
 ) -> Option<ProcPtr> {
     let prio = psflg::prq_prio(state) as usize;
-    let mut band_mask = !0;
+    let mut band_mask = !PsFlg::EMPTY;
     if dirty.is_none() {
-        band_mask &= !(psflg::IN_PRQ_OFFSET_BIT << prio);
+        band_mask &= !psflg::in_prq(prio as u32);
     }
-    let real = if state & psflg::PROXY == 0 {
+    let real = if !state.intersects(psflg::PROXY) {
         band_mask &= !psflg::IN_RUNQ;
         p
     } else {
         *proxy = Some(p);
         let real = p.proxy_real_proc();
-        state = real.runq_state(Ordering::Relaxed);
+        state = real.state_word().read_nob();
         real
     };
     if let Some(kind) = dirty {
@@ -8287,13 +8211,13 @@ fn execute_process(
     if let Some(proxy) = proxy.take() {
         run_queue::free_proxy_proc(proxy);
     } else if state & (psflg::ACTIVE | psflg::FREE) == psflg::FREE {
-        debug_assert_ne!(state & psflg::IN_RUNQ, 0);
+        debug_assert!(state.intersects(psflg::IN_RUNQ));
         drop(real.adopt_exit_refc());
     }
     // Port of erts/emulator/beam/erl_process.c:10155-10167 (erts_schedule: a process that
     // does not run, with signals in its outer queue and a message-queue-length monitor or
     // receive trace, fetches them under MAIN|MSGQ with the run queue unlocked), OTP-29.1.1.
-    if state & psflg::MSG_SIG_IN_Q != 0 {
+    if state.intersects(psflg::MSG_SIG_IN_Q) {
         rq.unlock();
         crate::proc_create::raw::execute_process_fetch_signals(&real);
         rq.lock();
@@ -8306,7 +8230,7 @@ fn execute_process(
 
 /// Update the process's last scheduler and record its selection when statistics are enabled.
 // Port of erts/emulator/beam/erl_process.c:10208-10224 (schedule), OTP-29.1.1.
-fn record_sched_stat(process: &Process, state: u32, scheduler_id: usize) {
+fn record_sched_stat(process: &Process, state: arinsal_term::PsFlg, scheduler_id: usize) {
     use erl_process_psd::ERTS_PSD_SCHED_ID;
 
     if sched_stat::enabled()
@@ -8512,7 +8436,7 @@ fn erts_schedule(
                             // enters and returns with `rq` locked), OTP-29.1.1.
                             match try_steal_task(&mut rq) {
                                 Some(Stolen::Process(found)) => {
-                                    let state = found.runq_state(Ordering::Acquire);
+                                    let state = found.state_word().read_acqb();
                                     if let Some(process) = execute_process(
                                         found, state, dirty_kind, &mut proxy, &mut rq,
                                     ) {
@@ -8602,7 +8526,7 @@ fn erts_schedule(
                 // one list per priority; bound processes sit in it like any other. A stale entry
                 // is dropped and `goto pick_next_process` with rq still locked (:10046-10170,
                 // execute_process); no process at all is `goto check_activities_to_run` (:10014).
-                let mut state = 0;
+                let mut state = PsFlg::EMPTY;
                 loop {
                     let Some(found) = rq.locked().pick_next_process(&mut state) else {
                         continue 'check_activities_to_run;
@@ -8936,7 +8860,7 @@ fn suspend_scheduler(esdp: &ErtsSchedulerData, rq: &mut run_queue::RqHold<'_>) {
 fn schedule_bound_processes(rq: &mut run_queue::RqHold<'_>, mut sbp: run_queue::RunPrioQueue) {
     let locked = rq.locked();
     while let Some(p) = sbp.pop_first() {
-        let state = p.runq_state(Ordering::Acquire);
+        let state = p.state_word().read_acqb();
         locked.enqueue_process(psflg::prq_prio(state) as usize, p);
     }
 }

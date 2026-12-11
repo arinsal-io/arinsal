@@ -373,7 +373,11 @@ impl<H: HeapAlloc + ?Sized> TermBuilder<'_, H> {
             BINARY_FLAG_WRITABLE | BINARY_FLAG_ACTIVE_WRITER,
             total_bytes,
         );
-        let (hp, heap) = reservation.allocate_with_heap();
+        let hp = reservation
+            .heap
+            .heap_only_alloc(reservation.used_words)
+            .into_ptr(8);
+        let heap = reservation.heap;
         let (term, data) = build_writable_bitstring(heap, hp, allocation, total_bits, total_bits);
         // SAFETY: the source stays live across the heap reservation, which only bumps HTop.
         // The fresh Binary owns a disjoint region of at least NBYTES(prefix_bits).

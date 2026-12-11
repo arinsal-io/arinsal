@@ -201,7 +201,7 @@ fn limited_stack_trace(
 
 /// `erts_dump_process_state(to, to_arg, psflg)`: the status of a state word, in words.
 // Port of erts/emulator/beam/erl_process_dump.c (erts_dump_process_state), OTP-29.1.1.
-pub(crate) fn erts_dump_process_state(to: &mut impl std::io::Write, psflg: u32) {
+pub(crate) fn erts_dump_process_state(to: &mut impl std::io::Write, psflg: arinsal_term::PsFlg) {
     use arinsal_term::atoms;
     let status = crate::process::erts_process_state2status(psflg);
     let is = |atom| status == arinsal_term::Term::atom(atom);
@@ -229,18 +229,21 @@ pub(crate) fn erts_dump_process_state(to: &mut impl std::io::Write, psflg: u32) 
 /// state word.
 // Port of erts/emulator/beam/erl_process_dump.c (erts_dump_extended_process_state),
 // OTP-29.1.1.
-pub(crate) fn erts_dump_extended_process_state(to: &mut impl std::io::Write, psflg: u32) {
+pub(crate) fn erts_dump_extended_process_state(
+    to: &mut impl std::io::Write,
+    psflg: arinsal_term::PsFlg,
+) {
     use crate::psflg as f;
     const PRIO: [&str; 4] = ["MAX", "HIGH", "NORMAL", "LOW"];
     erts_print!(to, "ACT_PRIO_{} | ", PRIO[f::act_prio(psflg) as usize]);
     erts_print!(to, "USR_PRIO_{} | ", PRIO[f::usr_prio(psflg) as usize]);
     erts_print!(to, "PRQ_PRIO_{}", PRIO[f::prq_prio(psflg) as usize]);
 
-    let mut psflg = psflg & !(f::ACT_PRIO_MASK | f::USR_PRIO_MASK | f::PRQ_PRIO_MASK);
+    let mut psflg = (psflg & !(f::ACT_PRIO_MASK | f::USR_PRIO_MASK | f::PRQ_PRIO_MASK)).bits();
     if psflg != 0 {
         erts_printf_buf(to, b" | ");
     }
-    const NAMES: [(u32, &str); 25] = [
+    const NAMES: [(arinsal_term::PsFlg, &str); 25] = [
         (f::IN_PRQ_MAX, "IN_PRQ_MAX"),
         (f::IN_PRQ_HIGH, "IN_PRQ_HIGH"),
         (f::IN_PRQ_NORMAL, "IN_PRQ_NORMAL"),
@@ -269,10 +272,10 @@ pub(crate) fn erts_dump_extended_process_state(to: &mut impl std::io::Write, psf
     ];
     // ERTS_PSFLG_MAX: ERTS_PSFLGS_ZERO_BIT_OFFSET + 24.
     let mut i = 0;
-    while i <= f::DIRTY_RUNNING_SYS.trailing_zeros() && psflg != 0 {
+    while i <= f::DIRTY_RUNNING_SYS.bits().trailing_zeros() && psflg != 0 {
         let chk = 1u32 << i;
         if psflg & chk != 0 {
-            match NAMES.iter().find(|(bit, _)| *bit == chk) {
+            match NAMES.iter().find(|(bit, _)| bit.bits() == chk) {
                 Some((_, name)) => {
                     erts_printf_buf(to, name.as_bytes());
                 }
@@ -309,7 +312,6 @@ struct DeepDump {
 // Port of erts/emulator/beam/erl_process_dump.c (erts_deep_process_dump), OTP-29.1.1.
 pub(crate) fn erts_deep_process_dump(to: &mut impl std::io::Write) {
     use crate::erl_process::psflg;
-    use std::sync::atomic::Ordering;
 
     let mut dd = DeepDump {
         all_binaries: 0,
@@ -326,13 +328,13 @@ pub(crate) fn erts_deep_process_dump(to: &mut impl std::io::Write) {
         if p.heap.abi.i.addr() == 0 {
             return;
         }
-        let state = p.proc_state().load(Ordering::Acquire);
-        if state & psflg::EXITING != 0 {
+        let state = p.proc_state().read_acqb();
+        if state.intersects(psflg::EXITING) {
             return;
         }
         let ptr = p.ptr();
         // "We want to dump the garbing process that caused the dump".
-        if state & psflg::GC != 0
+        if state.intersects(psflg::GC)
             && current.is_none_or(|cur| cur.as_non_null() != ptr.as_non_null())
         {
             return;

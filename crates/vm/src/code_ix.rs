@@ -10,7 +10,7 @@
 //! runs with `ERTS_SAVE_CALLS_CODE_IX`, whose address of every export is the save_calls
 //! dispatch fragment.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 pub(crate) mod raw;
 use raw::{CodePermission, RANGES};
@@ -34,8 +34,8 @@ impl CodePermission {
         let probe = c_p;
         if let Some(probe) = probe {
             let xstate = probe.proc_xstate();
-            if xstate.load(Ordering::Relaxed) & self.handover_flag != 0 {
-                xstate.fetch_and(!self.handover_flag, Ordering::Relaxed);
+            if xstate.read_nob().intersects(self.handover_flag) {
+                xstate.read_band_nob(!self.handover_flag);
                 return true;
             }
         }
@@ -84,16 +84,20 @@ impl CodePermission {
             {
                 if let Some(process) = waiter.take_process() {
                     let mut status = process.lock_status();
-                    if process.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
-                        if process
-                            .proc_xstate()
-                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |xstate| {
-                                (xstate & pxsflg::GC == 0).then_some(xstate | self.handover_flag)
-                            })
-                            .is_ok()
-                        {
-                            perm.seized = true;
-                            perm.owner = process.ptr().into_raw();
+                    if !process.proc_state().read_nob().intersects(psflg::EXITING) {
+                        // Avoid processes doing potentially long GC: resume them and let
+                        // them retry after GC is done.
+                        let mut xstate = process.proc_xstate().read_nob();
+                        while !xstate.intersects(pxsflg::GC) {
+                            let act = process
+                                .proc_xstate()
+                                .cmpxchg_nob(xstate | self.handover_flag, xstate);
+                            if act == xstate {
+                                perm.seized = true;
+                                perm.owner = process.ptr().into_raw();
+                                break;
+                            }
+                            xstate = act;
                         }
                         process.erts_resume_locked(&mut status);
                     }
@@ -157,14 +161,17 @@ pub(crate) fn release_code_load_permission() {
 /// Reject a handoff before running GC or exiting. A process already holding a permission
 /// keeps it until its operation finishes.
 // Port of erts/emulator/beam/code_ix.c:430 (erts_reject_code_permissions), OTP-29.1.1.
-pub(crate) fn reject_code_permissions(xstate: &AtomicU32, flags: u32) {
-    if flags & pxsflg::HANDOVER_CODE_MOD_PERM != 0 {
+pub(crate) fn reject_code_permissions(
+    xstate: &arinsal_term::ErtsPxsState,
+    flags: arinsal_term::PxsFlg,
+) {
+    if flags.intersects(pxsflg::HANDOVER_CODE_MOD_PERM) {
         release_code_mod_permission();
-        xstate.fetch_and(!pxsflg::HANDOVER_CODE_MOD_PERM, Ordering::Relaxed);
+        xstate.read_band_nob(!pxsflg::HANDOVER_CODE_MOD_PERM);
     }
-    if flags & pxsflg::HANDOVER_CODE_STAGE_PERM != 0 {
+    if flags.intersects(pxsflg::HANDOVER_CODE_STAGE_PERM) {
         release_code_stage_permission();
-        xstate.fetch_and(!pxsflg::HANDOVER_CODE_STAGE_PERM, Ordering::Relaxed);
+        xstate.read_band_nob(!pxsflg::HANDOVER_CODE_STAGE_PERM);
     }
 }
 

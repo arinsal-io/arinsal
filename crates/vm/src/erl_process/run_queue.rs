@@ -114,6 +114,24 @@ pub(crate) struct ErtsRunQueue {
 }
 
 impl ErtsRunQueue {
+    /// This run queue as `prt->run_queue` and the migration paths hold it.
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *mut ErtsRunQueue {
+        std::ptr::from_ref(self).cast_mut()
+    }
+
+    /// This run queue as `p->run_queue` names it below the VM.
+    #[inline(always)]
+    pub(crate) fn head_ptr(&self) -> *mut arinsal_term::ErtsRunQueueHead {
+        self.as_ptr().cast()
+    }
+
+    /// The run queue a `p->run_queue` word (bound flag cleared) names.
+    #[inline(always)]
+    pub(crate) fn from_head_ptr(head: *mut arinsal_term::ErtsRunQueueHead) -> *mut ErtsRunQueue {
+        head.cast()
+    }
+
     /// Initialize one `ErtsRunQueue` inside `erts_aligned_run_queues`.
     // Port of erts/emulator/beam/erl_process.c:6122-6198 (`erts_init_scheduling`), OTP-29.1.1.
     fn new(ix: usize, utilization_balancing: bool) -> Self {
@@ -273,7 +291,7 @@ impl<'a> LockedRunQueue<'a> {
     /// whose head can go to the tail before the scheduler picks again.
     // Port of erts/emulator/beam/erl_process.c:9993-10042 (pick_next_process), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn pick_next_process(&mut self, state: &mut u32) -> Option<ProcPtr> {
+    pub(crate) fn pick_next_process(&mut self, state: &mut arinsal_term::PsFlg) -> Option<ProcPtr> {
         loop {
             let (prio_q, _) = first_process_queue(self.owner.qmask())?;
             if prio_q == crate::balance::PRIORITY_NORMAL
@@ -293,7 +311,11 @@ impl<'a> LockedRunQueue<'a> {
     // Port of erts/emulator/beam/erl_process.c:3990-4036 (unqueue_process and
     // dequeue_process), OTP-29.1.1.
     #[inline]
-    pub(crate) fn dequeue_process(&mut self, queue: usize, state: &mut u32) -> Option<ProcPtr> {
+    pub(crate) fn dequeue_process(
+        &mut self,
+        queue: usize,
+        state: &mut arinsal_term::PsFlg,
+    ) -> Option<ProcPtr> {
         let p = self
             .owner
             .procs

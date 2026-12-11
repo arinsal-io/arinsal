@@ -47,10 +47,11 @@ const NATIVE_FUNC_MFA_FROM_CALL: i32 =
 /// `offsetof(ErtsNativeFunc, trampoline.dfunc) - offsetof(...call_bif_nif)`.
 const NATIVE_FUNC_DFUNC_FROM_CALL: i32 = BEAM_ASM_NFUNC_SIZE as i32;
 /// `F_FORCE_GC | F_DISABLE_GC` of `c_p->flags`.
-const F_FORCE_OR_DISABLE_GC: i64 =
-    (arinsal_term::pflags::F_FORCE_GC | arinsal_term::pflags::F_DISABLE_GC) as i64;
+const F_FORCE_OR_DISABLE_GC: i64 = arinsal_term::pflags::F_FORCE_GC
+    .union(arinsal_term::pflags::F_DISABLE_GC)
+    .bits() as i64;
 
-const F_HIBERNATE_SCHED: i64 = 1;
+const F_HIBERNATE_SCHED: i64 = arinsal_term::pflags::F_HIBERNATE_SCHED.bits() as i64;
 const RET_NIF_SUCCESS: i64 = 0;
 const RET_NIF_YIELD: i64 = 2;
 

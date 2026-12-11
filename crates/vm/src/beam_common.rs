@@ -351,15 +351,15 @@ fn terminate_proc(p: &mut crate::CP<'_>, mut value: Term) {
 
     if freason & exc::EXF_LOG != 0 {
         let pid = p.process().self_pid().expect("terminate_proc has a pid");
-        let mut args = arinsal_term::raw::cons_at(p.heap_mut().alloc_halloc(2), value, Term::NIL);
+        let mut args = p.heap_mut().halloc(2).cons_at(value, Term::NIL);
         let format = if crate::node_tables::is_alive() {
             let node = Term::atom(arinsal_term::this_node().0);
-            args = arinsal_term::raw::cons_at(p.heap_mut().alloc_halloc(2), node, args);
+            args = p.heap_mut().halloc(2).cons_at(node, args);
             "Error in process ~p on node ~p with exit value:~n~p~n"
         } else {
             "Error in process ~p with exit value:~n~p~n"
         };
-        args = arinsal_term::raw::cons_at(p.heap_mut().alloc_halloc(2), Term::from(pid), args);
+        args = p.heap_mut().halloc(2).cons_at(Term::from(pid), args);
         crate::utils::send_error_term_to_logger(p.heap().abi.group_leader, format, args);
     }
     // No live registers.
@@ -409,7 +409,7 @@ pub(crate) fn call_error_handler_core(
         crate::export::find_function(&mfa_template, crate::code_ix::erts_active_code_ix())
     else {
         if !mfa_pointer.is_null() {
-            p.heap_mut().abi.current = mfa_pointer.cast();
+            p.heap_mut().abi.current = mfa_pointer;
         }
         p.heap_mut().abi.exc.freason = exc::EXC_UNDEF;
         return 0;

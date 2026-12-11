@@ -266,13 +266,17 @@ pub(crate) fn send_select_msg(e: ErtsNifSelectEvent) {
         }
     } else {
         // `rp = erts_proc_lookup(e->pid)`; without a receiver the message is dropped
-        // (`clear_select_event`). `erts_queue_message(rp, 0, e->mp, .., am_system)`: the
-        // node was built with `am_system` as its sender.
+        // (`clear_select_event`).
         scheduler.with_proc_lookup_raw(pid, |rp| {
-            if rp.proc_state().load(std::sync::atomic::Ordering::Acquire) & crate::psflg::EXITING
-                == 0
+            if !rp
+                .proc_state()
+                .read_acqb()
+                .intersects(crate::psflg::EXITING)
             {
-                scheduler.erts_queue_message(rp, 0, mp);
+                // `erts_queue_message(rp, 0, e->mp, ERL_MESSAGE_TERM(e->mp), am_system)`.
+                let msg = mp.message_words().term;
+                let from = Term::atom(atoms::SYSTEM);
+                crate::erts_queue_message(rp, 0, mp, msg, from, None);
             }
         });
     }

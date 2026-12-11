@@ -693,9 +693,15 @@ pub(crate) fn finish_destroy_session(session: &raw::SessionRef) {
     ERTS_TRACE_CLEANER_LISTS.push_wait(session);
     let cleaner = ERTS_TRACE_CLEANER.get().expect("trace cleaner is running");
     let notify = global_atoms().intern("notify").expect("trace cleaner atom");
-    let mut message = crate::erts_alloc_message_term(Term::atom(notify));
-    message.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
-    crate::erl_process::erts_scheduler().erts_queue_message(cleaner, 0, message);
+    let from = Term::atom(arinsal_term::atoms::SYSTEM);
+    crate::erts_queue_message(
+        cleaner,
+        0,
+        crate::erts_alloc_message(0),
+        Term::atom(notify),
+        from,
+        None,
+    );
 }
 
 /// Release the previous cleaner round, then take the sessions that finished breakpoint clearing.
@@ -721,10 +727,10 @@ pub(crate) fn handle_trace_clean_rpc(
     });
     let cleaner = ERTS_TRACE_CLEANER.get().expect("trace cleaner is running");
     let pid = Term::from(p.pid());
-    crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-        let message = crate::erts_alloc_message_term(pid);
-        crate::erts_queue_proc_message(esdp, p.process(), cleaner, 0, message, None);
-    });
+    let mut mp = crate::erts_alloc_message(0);
+    mp.message_words_mut()
+        .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+    crate::erts_queue_proc_message(p.process(), cleaner, 0, mp, pid, None);
     *reds.expect("trace-clean RPC counts reductions") = 0;
     Term::NIL
 }
@@ -914,7 +920,10 @@ pub(crate) fn start_tracee(
     if how_on
         && flags & RECEIVE != 0
         && let Some((_, tracee, locks)) = process
-        && tracee.proc_state().load(Ordering::Relaxed) & crate::psflg::MSG_SIG_IN_Q != 0
+        && tracee
+            .proc_state()
+            .read_nob()
+            .intersects(crate::psflg::MSG_SIG_IN_Q)
     {
         crate::erts_proc_notify_new_message(tracee, locks);
     }
@@ -2065,20 +2074,13 @@ fn trace_return_frame(
     let Some((module, function, arity)) = crate::raw::beam_common_ffi::code_mfa(mfa) else {
         return;
     };
-    let hp = p
+    let (mfa, rest) = p
         .heap_mut()
-        .alloc_halloc(if class.is_some() { 7 } else { 4 });
-    let mfa = arinsal_term::tuple3_at(
-        hp,
-        Term::atom(module),
-        Term::atom(function),
-        trace_arity(arity),
-    );
+        .halloc(if class.is_some() { 7 } else { 4 })
+        .split_at(4);
+    let mfa = mfa.tuple3_at(Term::atom(module), Term::atom(function), trace_arity(arity));
     let (tag, value) = match class {
-        Some(class) => (
-            atoms::EXCEPTION_FROM,
-            arinsal_term::tuple2_at(hp.wrapping_add(4), class, value),
-        ),
+        Some(class) => (atoms::EXCEPTION_FROM, rest.tuple2_at(class, value)),
         None => (atoms::RETURN_FROM, value),
     };
     let id = p.pid().into();
@@ -2169,8 +2171,9 @@ fn return_to_target(process: &Process, start: usize) -> Option<usize> {
 // Port of erts/emulator/beam/erl_trace.c:1038 (erts_trace_return_to), OTP-29.1.1.
 fn trace_return_to(p: &mut crate::CP<'_>, target: usize, reference: &TracerRef) {
     let mfa = if let Some(mfa) = crate::beam_ranges::erts_find_function_from_pc(target) {
-        let hp = p.heap_mut().alloc_halloc(4);
-        arinsal_term::tuple3_at(hp, mfa.module, mfa.function, trace_arity(mfa.arity as u32))
+        p.heap_mut()
+            .halloc(4)
+            .tuple3_at(mfa.module, mfa.function, trace_arity(mfa.arity as u32))
     } else {
         Term::atom(arinsal_term::atoms::UNDEFINED)
     };
@@ -2363,7 +2366,11 @@ fn trace_sched_session(tracee: crate::ProcPtr, what: Atom, reference: &TracerRef
         None => return may_remove_tracer_ref(),
     }
     let current = tracee.as_non_null();
-    let mfa = if tracee.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING == 0 {
+    let mfa = if !tracee
+        .proc_state()
+        .read_nob()
+        .intersects(crate::psflg::EXITING)
+    {
         raw::running_mfa(current)
     } else {
         None

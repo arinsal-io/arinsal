@@ -166,7 +166,6 @@ fn port_info(to: &mut impl Write) {
 // Port of erts/emulator/beam/break.c (process_info), OTP-29.1.1.
 pub(crate) fn process_info(to: &mut impl Write) {
     use crate::erl_process::psflg;
-    use std::sync::atomic::Ordering;
 
     let (current, free) = crate::erl_process::sched_data_key::erts_get_scheduler_data(|esdp| {
         (esdp.current_process(), esdp.free_process())
@@ -193,7 +192,7 @@ pub(crate) fn process_info(to: &mut impl Write) {
     // from the ptab but we still want them in the crash dump for debugging."
     for rq in crate::erl_process::run_queue::raw::aligned_run_queues() {
         rq.procs.foreach_blocked(|p| {
-            if p.process().proc_state().load(Ordering::Acquire) & psflg::FREE != 0 {
+            if p.process().proc_state().read_acqb().intersects(psflg::FREE) {
                 print_process_info(to, p, 0);
             }
         });
@@ -291,7 +290,6 @@ pub(crate) fn print_process_info(
 ) {
     use crate::erl_process::psflg;
     use crate::process_lock::ERTS_PROC_LOCK_MAIN;
-    use std::sync::atomic::Ordering;
 
     let crash_dumping = crate::erl_crash_dump::erts_is_crash_dumping();
     let process = p.process();
@@ -303,14 +301,17 @@ pub(crate) fn print_process_info(
 
     // "Display the state"
     erts_printf_buf(to, b"State: ");
-    let state = process.proc_state().load(Ordering::Acquire);
+    let state = process.proc_state().read_acqb();
     crate::erl_process_dump::erts_dump_process_state(to, state);
-    let (garbing, running) = if state & psflg::GC != 0 {
+    let (garbing, running) = if state.intersects(psflg::GC) {
         (true, true)
     } else {
-        (false, state & (psflg::RUNNING | psflg::DIRTY_RUNNING) != 0)
+        (
+            false,
+            state.intersects(psflg::RUNNING | psflg::DIRTY_RUNNING),
+        )
     };
-    let exiting = state & psflg::EXITING != 0;
+    let exiting = state.intersects(psflg::EXITING);
 
     // `erts_proc_trylock` while crash dumping ("the process is doing a GC on a dirty-scheduler"
     // when it fails), else `erts_proc_lock`. The guard is `locks & ~orig_locks`.
@@ -351,8 +352,8 @@ pub(crate) fn print_process_info(
     erts_printf_buf(to, b"Spawned as: ");
     print_mfa(to, initial.module, initial.function, initial.arity);
 
-    let current = process.heap.abi.current as usize;
-    if current != 0 {
+    let current = process.heap.abi.current;
+    if !current.is_null() {
         let current = crate::natives::raw::code_mfa(current);
         erts_printf_buf(
             to,

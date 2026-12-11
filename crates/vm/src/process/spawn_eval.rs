@@ -134,9 +134,12 @@ pub(crate) fn spawn_mfa_unscheduled(
         edep.take().expect("distributed spawn payload"),
         token,
     );
-    let mut init_msg = crate::erl_process::erts_alloc_message_term(Term::atom(
-        arinsal_term::atoms::DIST_SPAWN_INIT,
-    ));
+    // `erts_queue_message(p, locks, erts_alloc_message(0, NULL), am_dist_spawn_init,
+    // am_system)`, linked by the creator with MSGQ held.
+    let mut init_msg = crate::erl_process::erts_alloc_message(0);
+    let words = init_msg.message_words_mut();
+    words.term = Term::atom(arinsal_term::atoms::DIST_SPAWN_INIT);
+    words.set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
     init_msg.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
     spawned.queue_dist_spawn_messages(dist_msg, init_msg);
     // `erts_proc_unlock(p, locks & ERTS_PROC_LOCKS_ALL_MINOR)` before the remote link and

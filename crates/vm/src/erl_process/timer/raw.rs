@@ -45,9 +45,10 @@ impl crate::Process {
     ) -> bool {
         #[cfg(debug_assertions)]
         assert!(self.lc_owns(crate::process_lock::ERTS_PROC_LOCK_MAIN));
-        debug_assert_ne!(
-            self.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING,
-            0
+        debug_assert!(
+            self.proc_state()
+                .read_nob()
+                .intersects(crate::psflg::EXITING)
         );
         // SAFETY: BTM was held when EXITING was set. Insertion and unlink check EXITING
         // under BTM before borrowing these fields, and pause/resume require MAIN.
@@ -75,9 +76,11 @@ impl crate::CP<'_> {
         reds: &mut isize,
         yield_state: &mut Option<BifTimerYieldState>,
     ) -> bool {
-        assert_ne!(
-            self.process().proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING,
-            0
+        assert!(
+            self.process()
+                .proc_state()
+                .read_nob()
+                .intersects(crate::psflg::EXITING)
         );
         // SAFETY: CP holds MAIN and EXITING was set under the minor locks.
         unsafe { self.process().continue_exit_timers(esdp, reds, yield_state) }
@@ -815,7 +818,10 @@ impl TimerPtr {
     // from the receiver's tree under its BTM lock.
     pub(super) fn unlink_bif_timer(self, process: &ProcRef) -> bool {
         let mut btm = process.lock_btm();
-        let exiting = process.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0;
+        let exiting = process
+            .proc_state()
+            .read_acqb()
+            .intersects(crate::psflg::EXITING);
         !exiting && process.bif_timers(&mut btm).delete_timer(self)
     }
 

@@ -12,7 +12,7 @@ use arinsal_alloc::ethread::{
 use arinsal_alloc::hash::{Hash, HashBucket, HashEntry, HashFunctions, HashValue};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::message::NodeFragment;
-use arinsal_term::raw::Cons;
+use arinsal_term::raw::{Cons, Uninit};
 use arinsal_term::{Atom, MagicBin, MagicDestructor, MagicPayload, Term, ZeroCountMagicBin, atoms};
 use arinsal_thr_progress::{ErtsThrPrgrLaterOp, UnmanagedDelay};
 use std::cell::UnsafeCell;
@@ -49,7 +49,7 @@ fn trace_port_session_receive(
     args: super::PortReceive<'_>,
 ) {
     use super::PortReceive;
-    use arinsal_term::{heap_bits_size, raw::cons_at, tuple2_at};
+    use arinsal_term::heap_bits_size;
 
     let tracer = reference.tracer.word();
     let flags = reference.flags();
@@ -77,7 +77,7 @@ fn trace_port_session_receive(
     const REFC_BITS_SIZE: usize = 8;
     const LOCAL_HEAP_SIZE: usize = 3 + 3 + 3 + heap_bits_size(64 * 8);
     let mut local_heap = [MaybeUninit::<u64>::uninit(); LOCAL_HEAP_SIZE];
-    let mut hp = local_heap.as_mut_ptr().cast();
+    let mut hp = Uninit::from(&mut local_heap[..]);
     let mut orig_heap = None;
     let mut binary = None;
 
@@ -89,50 +89,37 @@ fn trace_port_session_receive(
         }
         PortReceive::Indexed(what, index, bytes) => {
             let binary = trace_port_tmp_binary(&mut hp, bytes, &mut binary);
-            let arg = tuple2_at(hp, Term::make_small(i64::from(index)), binary);
-            hp = hp.wrapping_add(3);
+            let arg = hp
+                .take(3)
+                .tuple2_at(Term::make_small(i64::from(index)), binary);
             Some((what, arg))
         }
         PortReceive::Commandv(ev) => {
             let words = 6 + ev.vsize as usize * (2 + REFC_BITS_SIZE);
             if words > LOCAL_HEAP_SIZE {
                 let block = AllocBlock::new(ErtsAlcType::TMP, words);
-                hp = orig_heap.insert(block).as_mut_ptr();
+                hp = Uninit::from(orig_heap.insert(block));
             }
             let mut arg = Term::NIL;
             for (binary, offset, len) in crate::drv::mem::iovec_segments(ev) {
-                let wrapped = arinsal_term::raw::wrap_refc_bitstring_at(
-                    hp,
+                let wrapped = hp.take(REFC_BITS_SIZE).wrap_refc_bitstring_at(
                     binary,
                     binary.bytes_ptr(),
                     offset * 8,
                     len * 8,
                 );
-                hp = hp.wrapping_add(REFC_BITS_SIZE);
-                arg = cons_at(hp, wrapped, arg);
-                hp = hp.wrapping_add(2);
+                arg = hp.take(2).cons_at(wrapped, arg);
             }
             Some((atoms::COMMAND, arg))
         }
         PortReceive::Connect(pid) => Some((atoms::CONNECT, pid)),
     };
     let data = if let Some((what, arg)) = message {
-        let tuple = tuple2_at(hp, Term::atom(what), arg);
-        hp = hp.wrapping_add(3);
-        tuple
+        hp.take(3).tuple2_at(Term::atom(what), arg)
     } else {
         Term::atom(atoms::CLOSE)
     };
-    let data = tuple2_at(hp, caller, data);
-    debug_assert!(
-        orig_heap.is_some()
-            || hp.wrapping_add(3)
-                <= local_heap
-                    .as_ptr()
-                    .cast_mut()
-                    .cast::<u64>()
-                    .wrapping_add(LOCAL_HEAP_SIZE)
-    );
+    let data = hp.take(3).tuple2_at(caller, data);
     super::send_to_tracer_nif_raw(
         None,
         None,
@@ -150,24 +137,21 @@ fn trace_port_session_receive(
 
 // Port of erts/emulator/beam/erl_trace.c (trace_port_tmp_binary), OTP-29.1.1.
 fn trace_port_tmp_binary(
-    hp: &mut *mut u64,
+    hp: &mut Uninit<'_>,
     bytes: &[u8],
     binary: &mut Option<arinsal_term::RefcBinary>,
 ) -> Term {
     let size = bytes.len() * 8;
     if bytes.len() <= 64 {
-        // SAFETY: the local trace heap has room for the bitstring and is disjoint from bytes.
-        let result = unsafe { arinsal_term::write_heap_bitstring(*hp, bytes, 0, size) };
-        *hp = hp.wrapping_add(arinsal_term::heap_bits_size(size));
-        return result;
+        return hp
+            .take(arinsal_term::heap_bits_size(size))
+            .write_heap_bitstring(bytes, 0, size);
     }
 
     let binary = binary.insert(arinsal_term::RefcBinary::new_uninit(bytes.len()));
     arinsal_term::raw::copy_to_binary_payload(binary.as_ptr().addr(), bytes);
-    let result =
-        arinsal_term::raw::wrap_refc_bitstring_at(*hp, binary.view(), binary.as_ptr(), 0, size);
-    *hp = hp.wrapping_add(8);
-    result
+    hp.take(8)
+        .wrap_refc_bitstring_at(binary.view(), binary.as_ptr(), 0, size)
 }
 
 /// Walk the running process's tracer refs under MAIN.
@@ -261,13 +245,11 @@ pub(super) fn running_mfa(p: NonNull<crate::Process>) -> Option<Term> {
             crate::raw::beam_common_ffi::code_mfa(current as u64)?
         };
         let arity = Term::small(i64::from(arity)).expect("MFA arity fits a small");
-        let hp = arinsal_term::raw::halloc(&raw mut (*p).heap, 4, 0);
-        Some(arinsal_term::tuple3_at(
-            hp,
-            Term::atom(module),
-            Term::atom(function),
-            arity,
-        ))
+        Some(
+            (*p).heap
+                .halloc(4)
+                .tuple3_at(Term::atom(module), Term::atom(function), arity),
+        )
     }
 }
 
@@ -985,7 +967,9 @@ fn copy_tracer(new_tracer: Term) -> Term {
         },
     );
     // The cons cell is the first field, so the term's address is the block's.
-    arinsal_term::cons_at(block.cast::<u64>(), module, state)
+    // SAFETY: this block has not yet been published or scheduled for deallocation.
+    let cons = unsafe { &mut (*block).cons };
+    Uninit::from(&mut cons[..]).cons_at(module, state)
 }
 
 /// Schedule the memory of an owned tracer word for freeing once no scheduler can still use it.

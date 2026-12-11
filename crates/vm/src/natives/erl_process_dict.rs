@@ -3,10 +3,8 @@
 use crate::CP;
 use crate::Process;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::raw::{INVALID_HFRAG_PTR, cons_at, heap_only_alloc};
-use arinsal_term::{
-    ErtsCodePtr, HeapFactory, ProcessHeap, Term, TermError, exact_eq, size_object, tuple2_at,
-};
+use arinsal_term::raw::INVALID_HFRAG_PTR;
+use arinsal_term::{ErtsCodePtr, HeapFactory, ProcessHeap, Term, TermError, exact_eq, size_object};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) use arinsal_term::erl_process_dict::ProcDict;
@@ -85,11 +83,12 @@ pub(crate) extern "C" fn get_keys_0(
     let Some(dictionary) = c_p.process().dictionary() else {
         return Term::NIL;
     };
-    let mut hp = c_p.heap_mut().alloc_halloc(2 * dictionary.num_elements());
+    let mut hp = c_p.heap_mut().halloc(2 * dictionary.num_elements());
     let mut result = Term::NIL;
     for tuple in dictionary.tuples() {
-        result = cons_at(hp, pair(tuple).0, result);
-        hp = hp.wrapping_add(2);
+        let (cell, rest) = hp.split_at(2);
+        result = cell.cons_at(pair(tuple).0, result);
+        hp = rest;
     }
     result
 }
@@ -110,7 +109,7 @@ pub(crate) extern "C" fn get_keys_1(
     for tuple in dictionary.tuples() {
         let (key, stored) = pair(tuple);
         if exact_eq(stored, value) {
-            result = cons_at(c_p.heap_mut().alloc_halloc(2), key, result);
+            result = c_p.heap_mut().halloc(2).cons_at(key, result);
         }
     }
     result
@@ -152,17 +151,19 @@ fn pd_hash_get_all(c_p: &mut CP<'_>, keep_dict: bool) -> Term {
     };
     let mut hp = c_p
         .heap_mut()
-        .alloc_halloc(dictionary.num_elements() * if keep_dict { 5 } else { 2 });
+        .halloc(dictionary.num_elements() * if keep_dict { 5 } else { 2 });
     let mut result = Term::NIL;
     for mut tuple in dictionary.tuples() {
         // A later put/2 can destructively replace the value in a retained dictionary tuple.
         if keep_dict {
             let (key, value) = pair(tuple);
-            tuple = tuple2_at(hp, key, value);
-            hp = hp.wrapping_add(3);
+            let (entry, rest) = hp.split_at(3);
+            tuple = entry.tuple2_at(key, value);
+            hp = rest;
         }
-        result = cons_at(hp, tuple, result);
-        hp = hp.wrapping_add(2);
+        let (cell, rest) = hp.split_at(2);
+        result = cell.cons_at(tuple, result);
+        hp = rest;
     }
     result
 }
@@ -224,7 +225,7 @@ fn pd_hash_put(c_p: &mut CP<'_>, mut key: Term, mut value: Term) -> Term {
     }
     let (heap, dictionary, _) = c_p.rootset_mut();
     let dictionary = dictionary.as_mut().unwrap();
-    let tuple = tuple2_at(heap_only_alloc(&mut heap.abi.htop, 3), key, value);
+    let tuple = heap.heap_only_alloc(3).tuple2_at(key, value);
     if old == Term::NIL {
         dictionary.set_bucket(index, tuple);
     } else if is_boxed(old) {
@@ -232,12 +233,12 @@ fn pd_hash_put(c_p: &mut CP<'_>, mut key: Term, mut value: Term) -> Term {
             dictionary.set_bucket(index, tuple);
             return old_value;
         }
-        let hp = heap_only_alloc(&mut heap.abi.htop, 4);
-        let tail = cons_at(hp, old, Term::NIL);
-        dictionary.set_bucket(index, cons_at(hp.wrapping_add(2), tuple, tail));
+        let (tail, head) = heap.heap_only_alloc(4).split_at(2);
+        let tail = tail.cons_at(old, Term::NIL);
+        dictionary.set_bucket(index, head.cons_at(tuple, tail));
     } else {
-        let hp = heap_only_alloc(&mut heap.abi.htop, 2);
-        dictionary.set_bucket(index, cons_at(hp, tuple, dictionary.buckets()[index]));
+        let hp = heap.heap_only_alloc(2);
+        dictionary.set_bucket(index, hp.cons_at(tuple, dictionary.buckets()[index]));
     }
     let header = dictionary.header_mut();
     header.num_elements += usize::from(new_key);
@@ -374,16 +375,17 @@ fn grow(c_p: &mut CP<'_>) {
                 dictionary.set_bucket(position, Term::NIL);
             }
         } else {
-            let mut hp = heap_only_alloc(&mut heap.abi.htop, list_words(bucket));
+            let mut hp = heap.heap_only_alloc(list_words(bucket));
             let (mut low, mut high) = (Term::NIL, Term::NIL);
             while bucket != Term::NIL {
                 let (tuple, next) = cons(bucket);
+                let (cell, rest) = hp.split_at(2);
                 if dictionary.bucket_index_for_hash(make_hash(pair(tuple).0)) == position {
-                    low = cons_at(hp, tuple, low);
+                    low = cell.cons_at(tuple, low);
                 } else {
-                    high = cons_at(hp, tuple, high);
+                    high = cell.cons_at(tuple, high);
                 }
-                hp = hp.wrapping_add(2);
+                hp = rest;
                 bucket = next;
             }
             dictionary.set_bucket(position, collapse_bucket(low));
@@ -457,20 +459,21 @@ fn shrink(c_p: &mut CP<'_>, initial_size: u32, result: &mut Term) {
 fn merge_buckets(heap: &mut ProcessHeap, mut low: Term, mut high: Term, needed: usize) -> Term {
     if is_boxed(low) {
         if is_boxed(high) {
-            let hp = heap_only_alloc(&mut heap.abi.htop, 4);
-            let tail = cons_at(hp, high, Term::NIL);
-            return cons_at(hp.wrapping_add(2), low, tail);
+            let (tail, head) = heap.heap_only_alloc(4).split_at(2);
+            let tail = tail.cons_at(high, Term::NIL);
+            return head.cons_at(low, tail);
         }
-        return cons_at(heap_only_alloc(&mut heap.abi.htop, 2), low, high);
+        return heap.heap_only_alloc(2).cons_at(low, high);
     }
     if is_boxed(high) {
-        return cons_at(heap_only_alloc(&mut heap.abi.htop, 2), high, low);
+        return heap.heap_only_alloc(2).cons_at(high, low);
     }
-    let mut hp = heap_only_alloc(&mut heap.abi.htop, needed);
+    let mut hp = heap.heap_only_alloc(needed);
     while high != Term::NIL {
         let (tuple, next) = cons(high);
-        low = cons_at(hp, tuple, low);
-        hp = hp.wrapping_add(2);
+        let (cell, rest) = hp.split_at(2);
+        low = cell.cons_at(tuple, low);
+        hp = rest;
         high = next;
     }
     low

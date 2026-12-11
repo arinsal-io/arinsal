@@ -131,8 +131,11 @@ pub(crate) fn erts_check_nfunc_in_area(
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_nfunc_restore), OTP-29.1.1.
-pub(crate) fn erts_nfunc_restore(current: &mut *const core::ffi::c_void, ep: &mut ErtsNativeFunc) {
-    *current = ep.current.cast();
+pub(crate) fn erts_nfunc_restore(
+    current: &mut *const arinsal_term::ErtsCodeMfa,
+    ep: &mut ErtsNativeFunc,
+) {
+    *current = ep.current;
     ep.argc = -1; // Unused nif-export marker.
 }
 

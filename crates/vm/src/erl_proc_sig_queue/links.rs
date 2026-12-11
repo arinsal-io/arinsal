@@ -5,7 +5,6 @@ use crate::erl_message;
 use crate::process::*;
 use crate::{Event, Pid, Process, Signal};
 use arinsal_term::{Atom, Term, TermBuilder, size_object};
-use std::sync::atomic::Ordering;
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2629-2670 (erts_proc_sig_send_unlink),
 // OTP-29.1.1.
@@ -164,26 +163,19 @@ impl crate::CP<'_> {
         let node = Term::atom(Atom(view.dist().nodename()));
         let nodedown = Term::atom(arinsal_term::atoms::NODEDOWN);
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
-        let state = self.heap().abi.state.load(Ordering::Relaxed);
         let mut messages = crate::ErtsSignalInQueue::new_unbound();
         messages.init();
+        let c_p = self.proc_ptr();
         for _ in 0..count {
-            let message = if erl_message::erts_try_alloc_message_on_heap(self.process(), state, 3) {
-                let mut message = crate::erts_alloc_message(0);
-                crate::trace_bp::adjust_memory_break(self.psd_mut(), -3);
-                let mut heap = arinsal_term::HeapReservation::new(self.heap_mut(), 3);
-                message.message_words_mut().term =
-                    TermBuilder::new(&mut heap).tuple2(nodedown, node);
-                message.set_from(from);
-                message
-            } else {
-                Message::alloc_message_fragment(
-                    from,
-                    3,
-                    state & crate::psflg::OFF_HEAP_MSGQ != 0,
-                    |heap| TermBuilder::new(heap).tuple2(nodedown, node),
-                )
-            };
+            // `mp = erts_alloc_message_heap(c_p, &locks, 3, &hp, &ohp)` with MAIN held.
+            let mut locks = crate::process_lock::ERTS_PROC_LOCK_MAIN;
+            let (mut message, mut hp) = crate::erts_alloc_message_heap(&c_p, &mut locks, 3);
+            let msg = hp.build(&mut message, 3, |heap| {
+                TermBuilder::new(heap).tuple2(nodedown, node)
+            });
+            drop(hp);
+            message.message_words_mut().term = msg;
+            message.set_from(from);
             messages.prepend_message_node(message);
         }
         if count != 0 {
@@ -336,7 +328,7 @@ impl crate::CP<'_> {
         reason: Term,
         traced: bool,
     ) -> (i32, bool) {
-        let state = self.proc_ptr().proc_state().load(Ordering::Relaxed);
+        let state = self.proc_ptr().proc_state().read_nob();
         let reference = origin.reference_term();
         let priority = origin.flags() & crate::monitor_link::node_flag::PRIO_ML != 0;
         if origin.spawn_pending() {
@@ -383,7 +375,11 @@ impl crate::CP<'_> {
                 arinsal_term::nc_heap_size(other)
             } + arinsal_term::nc_heap_size(reference);
         let (tag, buffer) = origin.info().take_down_tag();
-        let node = if erl_message::erts_try_alloc_message_on_heap(self.process(), state, hsz) {
+        // erts_alloc_message_heap_state(c_p, &state, &locks, hsz, ..) with MAIN held: the
+        // young heap when the queue is on-heap and the heap takes the message.
+        let on_heap = !state.intersects(crate::psflg::OFF_HEAP_MSGQ)
+            && erl_message::erts_try_alloc_message_on_heap_fields(self.heap(), state, hsz);
+        let node = if on_heap {
             if let Some(buffer) = buffer {
                 // Port of erl_proc_sig_queue.c:3934 (save_heap_frag_eterm), OTP-29.1.1.
                 self.heap_mut().link_message_buffer(buffer);
@@ -398,16 +394,14 @@ impl crate::CP<'_> {
             mp.set_from(sender);
             mp
         } else {
-            let off_heap = state & crate::psflg::OFF_HEAP_MSGQ != 0;
-            let mut node = Message::alloc_message_fragment(
-                sender,
-                hsz + size_object(reason),
-                off_heap,
-                |heap| {
+            let off_heap = state.intersects(crate::psflg::OFF_HEAP_MSGQ);
+            let (mut node, msg) =
+                Message::alloc_message_fragment(hsz + size_object(reason), off_heap, |heap| {
                     let reason = arinsal_term::copy_term(reason, heap);
                     down_tuple(heap, tag, reference, from_type, (named, other), reason)
-                },
-            );
+                });
+            node.message_words_mut().term = msg;
+            node.set_from(sender);
             if let Some(mut buffer) = buffer {
                 if off_heap {
                     node.heap_fragment()
@@ -445,7 +439,7 @@ fn down_tuple<H: arinsal_term::HeapAlloc + ?Sized>(
 ) -> Term {
     let reference = arinsal_term::store_nc(reference, heap);
     let from = match from {
-        (Some((name, node)), _) => arinsal_term::tuple2_at(heap.alloc_halloc(3), name, node),
+        (Some((name, node)), _) => heap.halloc(3).tuple2_at(name, node),
         (None, other) => arinsal_term::store_nc(other, heap),
     };
     TermBuilder::new(heap).tuple5(tag, reference, from_type, from, reason)

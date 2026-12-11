@@ -856,7 +856,7 @@ fn stack_frame_fun_info(
         && let Some(target) = rp
     {
         let mut fi = std::mem::MaybeUninit::uninit();
-        let current = target.heap.abi.current.cast::<arinsal_term::ErtsCodeMfa>();
+        let current = target.heap.abi.current;
         return fun_info_term(
             p,
             crate::beam_ranges::erts_set_current_function(&mut fi, current),
@@ -993,32 +993,29 @@ fn erts_send_debugger_event(p: &mut crate::CP<'_>, event: Term) -> bool {
     let Some(debugger_proc) = scheduler.erts_proc_lookup_ref(debugger) else {
         return false;
     };
-    let debugger_term = Term::from(debugger);
-    let current = (p.process().self_pid() == Some(debugger)).then(|| p.as_non_null().as_ptr());
+    let mut locks = if p.process().self_pid() == Some(debugger) {
+        crate::ERTS_PROC_LOCK_MAIN
+    } else {
+        0
+    };
     let event_sz = size_object(event);
     let debugger_ref = Term::make_small(i64::from(raw::debugger_ref()));
     let am_debugger_event = crate::atom_cache::put("debugger_event");
-    crate::process::Message::alloc_message_heap(
-        &debugger_proc,
-        current,
-        debugger_term,
-        4 + event_sz,
-        |hp| {
-            let mut builder = TermBuilder::new(hp);
-            let event_copy = if event_sz == 0 {
-                event
-            } else {
-                builder.copy_struct(event, event_sz)
-            };
-            builder.tuple3(am_debugger_event, debugger_ref, event_copy)
-        },
-        |mut node, locks| {
-            // erts_send_debugger_event sets ERL_MESSAGE_TOKEN(mp) = am_undefined.
-            node.message_words_mut()
-                .set_token(Term::atom(atoms::UNDEFINED));
-            scheduler.erts_queue_message(&debugger_proc, locks, node);
-        },
-    );
+    let sz = 4 + event_sz;
+    let (mut mp, mut hp) = crate::erts_alloc_message_heap(&debugger_proc, &mut locks, sz);
+    mp.message_words_mut()
+        .set_token(Term::atom(atoms::UNDEFINED));
+    let msg = hp.build(&mut mp, sz, |hp| {
+        let mut builder = TermBuilder::new(hp);
+        let event_copy = if event_sz == 0 {
+            event
+        } else {
+            builder.copy_struct(event, event_sz)
+        };
+        builder.tuple3(am_debugger_event, debugger_ref, event_copy)
+    });
+    crate::erts_queue_proc_message(&debugger_proc, &debugger_proc, locks, mp, msg, None);
+    drop(hp);
     true
 }
 

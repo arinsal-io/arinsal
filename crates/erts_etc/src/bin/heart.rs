@@ -1,5 +1,7 @@
 // Port of erts/etc/common/heart.c, OTP-29.1.1.
 
+#![allow(clippy::let_underscore_must_use)]
+
 #[path = "../raw_os.rs"]
 #[allow(dead_code)]
 mod raw;

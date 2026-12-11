@@ -12,7 +12,7 @@
 use std::cell::UnsafeCell;
 use std::mem::{align_of, size_of};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 
 use crate::drv::Port;
 use crate::drv::ports::raw::{PortList, PortPtr};
@@ -22,7 +22,7 @@ use crate::run_queue::ErtsRunQueue;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, fix_alloc_payload_at, fix_free_payload_at,
 };
-use arinsal_term::NativeAbi;
+use arinsal_term::{ErtsRunQueueHead, NativeAbi};
 
 /// A port on its run queue, being migrated, or executing on this scheduler.
 pub(crate) fn port_ref(port: &PortPtr) -> Port {
@@ -365,14 +365,14 @@ unsafe fn block_paths(block: *mut MigrationPathBlock) -> *mut crate::balance::Mi
     unsafe { block.cast::<u8>().add(block_paths_offset()).cast() }
 }
 
-/// Resolve the queue address stored in `p->run_queue` or `prt->run_queue`.
+/// Resolve the queue address stored in `p->run_queue`, `prt->run_queue` or a migration path.
 // Port of erts/emulator/beam/erl_process.h (erts_get_runq_proc) and erl_port.h
 // (erts_get_runq_port), OTP-29.1.1.
 #[inline(always)]
-pub(in crate::erl_process) fn runq_from_ptr(rq: *mut ()) -> &'static ErtsRunQueue {
+pub(in crate::erl_process) fn runq_from_ptr(rq: *mut ErtsRunQueue) -> &'static ErtsRunQueue {
     // SAFETY: creation, binding, migration and evacuation publish only addresses of the
     // process-wide permanent run queues.
-    unsafe { &*rq.cast::<ErtsRunQueue>() }
+    unsafe { &*rq }
 }
 
 /// Allocate a Process proxy or reuse the one selected by this call to `erts_schedule`.
@@ -381,15 +381,15 @@ pub(crate) fn make_proxy_proc(previous: Option<ProcPtr>, process: ProcPtr, prio:
     let prio = prio as u32;
     let state = psflg::PROXY
         | psflg::IN_RUNQ
-        | (psflg::IN_PRQ_OFFSET_BIT << prio)
-        | (prio << psflg::PRQ_PRIO_OFFSET)
+        | psflg::in_prq(prio)
+        | psflg::prq_prio_bits(prio)
         | psflg::initial(prio);
     let run_queue = process.run_queue_word().load(Ordering::Relaxed);
     let id = process.id();
     let proxy = match previous {
         Some(proxy) => {
             drop(proxy.proxy_real_proc().adopt_proxy_refc());
-            proxy.state_word().store(state, Ordering::Relaxed);
+            proxy.state_word().set_nob(state);
             proxy.run_queue_word().store(run_queue, Ordering::Relaxed);
             proxy
         }
@@ -402,7 +402,7 @@ pub(crate) fn make_proxy_proc(previous: Option<ProcPtr>, process: ProcPtr, prio:
             // SAFETY: this is a fresh, aligned Process allocation. The proxy uses only
             // the fields explicitly initialized here and below.
             unsafe {
-                (&raw mut (*abi).state).write(AtomicU32::new(state));
+                (&raw mut (*abi).state).write(arinsal_term::ErtsPsState::new(state));
                 (&raw mut (*abi).run_queue).write(AtomicPtr::new(run_queue));
             }
             ProcPtr { process }
@@ -416,7 +416,7 @@ pub(crate) fn make_proxy_proc(previous: Option<ProcPtr>, process: ProcPtr, prio:
             .cast::<arinsal_term::Term>()
             .write(id);
         let u = std::cell::UnsafeCell::raw_get(&raw const (*abi).u);
-        (&raw mut (*u).real_proc).write(process.process.as_ptr().cast());
+        (&raw mut (*u).real_proc).write(process.native_abi_ptr());
     }
     std::mem::forget(process.inc_refc());
     proxy
@@ -426,7 +426,7 @@ pub(crate) fn make_proxy_proc(previous: Option<ProcPtr>, process: ProcPtr, prio:
 // Port of erts/emulator/beam/erl_process.c:4057 (free_proxy_proc), OTP-29.1.1.
 pub(crate) fn free_proxy_proc(proxy: ProcPtr) {
     drop(proxy.proxy_real_proc().adopt_proxy_refc());
-    debug_assert_ne!(proxy.runq_state(Ordering::Relaxed) & psflg::PROXY, 0);
+    debug_assert!(proxy.state_word().read_nob().intersects(psflg::PROXY));
     fix_free_payload_at(ErtsAlcType::PROC, proxy.process.as_ptr().cast());
 }
 
@@ -434,20 +434,12 @@ impl ProcPtr {
     /// The fields of `struct process` at fixed offsets, also used by a partial proxy.
     #[inline(always)]
     fn native_abi_ptr(&self) -> *mut NativeAbi {
-        self.process
-            .as_ptr()
-            .wrapping_byte_add(crate::Process::COMMON_ID_OFFSET)
-            .cast()
+        Process::abi_ptr(self.process.as_ptr())
     }
 
-    /// State of a linked or detached process, including a partially initialized proxy.
+    /// `p->state` of a linked or detached process, including a partially initialized proxy.
     #[inline(always)]
-    pub(crate) fn runq_state(&self, order: Ordering) -> u32 {
-        self.state_word().load(order)
-    }
-
-    #[inline(always)]
-    fn state_word(&self) -> &AtomicU32 {
+    pub(crate) fn state_word(&self) -> &arinsal_term::ErtsPsState {
         // SAFETY: both a real process and a proxy initialize p->state at this offset
         // before publication. Linking or detaching preserves the allocation's lifetime.
         unsafe { &(*self.native_abi_ptr()).state }
@@ -461,7 +453,7 @@ impl ProcPtr {
         unsafe {
             let u = std::cell::UnsafeCell::raw_get(&raw const (*self.native_abi_ptr()).u);
             Self {
-                process: NonNull::new_unchecked((*u).real_proc.cast()),
+                process: NonNull::new_unchecked(Process::from_abi_ptr((*u).real_proc)),
             }
         }
     }
@@ -473,7 +465,7 @@ impl ProcPtr {
     }
 
     #[inline(always)]
-    pub(super) fn run_queue_word(&self) -> &AtomicPtr<()> {
+    pub(super) fn run_queue_word(&self) -> &AtomicPtr<ErtsRunQueueHead> {
         // SAFETY: both kinds of Process allocation initialize p->run_queue before publication.
         unsafe { &(*self.native_abi_ptr()).run_queue }
     }
@@ -488,7 +480,8 @@ impl ProcPtr {
     fn next(&self) -> Option<Self> {
         // SAFETY: linking initializes p->next before this node becomes reachable.
         let next = unsafe { &(*self.native_abi_ptr()).next };
-        NonNull::new(next.load(Ordering::Relaxed).cast()).map(|process| Self { process })
+        NonNull::new(Process::from_abi_ptr(next.load(Ordering::Relaxed)))
+            .map(|process| Self { process })
     }
 
     #[inline(always)]
@@ -497,7 +490,7 @@ impl ProcPtr {
         // no destructor, and this also initializes the field on a proxy's first enqueue.
         unsafe {
             (&raw mut (*self.native_abi_ptr()).next).write(AtomicPtr::new(
-                next.map_or(std::ptr::null_mut(), Self::into_raw),
+                next.map_or(std::ptr::null_mut(), |next| next.native_abi_ptr()),
             ));
         }
     }
@@ -915,13 +908,13 @@ impl ErtsRunQueueProcs {
         &self,
         _guard: &EthrMutexGuard<'_>,
         queue: usize,
-        state: &mut u32,
+        state: &mut arinsal_term::PsFlg,
     ) -> Option<ProcPtr> {
         // SAFETY: `_guard` holds `rq->mtx`.
         let rpq = unsafe { &mut (*self.prio.get())[queue] };
         let p = rpq.first?;
-        *state = p.runq_state(Ordering::Relaxed);
-        debug_assert_ne!(*state & psflg::IN_RUNQ, 0);
+        *state = p.state_word().read_nob();
+        debug_assert!(state.intersects(psflg::IN_RUNQ));
         rpq.unlink(None, p);
         Some(p)
     }
@@ -964,7 +957,7 @@ impl ErtsRunQueueProcs {
         let mut prev = None;
         let mut next = rpq.first;
         while let Some(p) = next {
-            let state = p.runq_state(Ordering::Acquire);
+            let state = p.state_word().read_acqb();
             if psflg::prq_prio(state) as usize == prio && p.try_change_runq_proc(to) {
                 rpq.unlink(prev, p);
                 return Some(p);
@@ -994,7 +987,7 @@ impl ErtsRunQueueProcs {
         let mut next = rpq.first;
         while let Some(p) = next.filter(|_| max > 0) {
             if p.try_change_runq_proc(to) {
-                let state = p.runq_state(Ordering::Acquire);
+                let state = p.state_word().read_acqb();
                 let prio = psflg::prq_prio(state) as usize;
                 rpq.unlink(prev, p);
                 if let Some(last) = chain.procs.last {

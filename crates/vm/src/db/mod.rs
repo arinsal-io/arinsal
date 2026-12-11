@@ -128,8 +128,7 @@ use arinsal_arith::{ArithError, big};
 use arinsal_term::raw::Tuple;
 use arinsal_term::{
     Atom, HeapAlloc, HeapReservation, MagicBin, ProcessHeapHandle, Term, TermBuilder, TermError,
-    VecHeap, atoms, cmp, cons_at, copy_term, exact_eq, global_atoms, neg_bignum_prefix_at,
-    pos_bignum_prefix_at, tuple2_at, tuple3_at,
+    VecHeap, atoms, cmp, copy_term, exact_eq, global_atoms,
 };
 use raw::update_counter_record;
 use std::cell::{Cell, UnsafeCell};
@@ -661,20 +660,13 @@ impl StoredTerm {
         dst: &mut H,
     ) -> Result<Term, EtsError> {
         let size = self.alloc_words() + 2;
-        let start = dst.alloc_halloc(size);
-        let hend = start.wrapping_add(size);
-        let mut hp = start;
-        match self.db_copy_object_from_ets(keypos, offset, &mut hp, dst) {
-            Ok(copy) => {
-                let list = arinsal_term::cons_at(hp, copy, Term::NIL);
-                dst.hrelease(hend, hp.wrapping_add(2));
-                Ok(list)
-            }
-            Err(error) => {
-                dst.hrelease(hend, start);
-                Err(error)
-            }
-        }
+        let mut heap = HeapReservation::new(dst, size);
+        let mut hp = heap.cursor();
+        let copy = self.db_copy_object_from_ets(keypos, offset, &mut hp, &mut heap)?;
+        heap.set_cursor(hp);
+        let list = heap.take(2).cons_at(copy, Term::NIL);
+        heap.finish();
+        Ok(list)
     }
 
     pub(in crate::db) fn refc_binaries<H: HeapAlloc>(&self, dst: &mut H) -> Vec<Term> {
@@ -741,7 +733,7 @@ fn update_element_record(
 
     let mut cell = [0; 2];
     let updates = if Tuple::try_from(updates).is_ok() {
-        cons_at(cell.as_mut_ptr(), updates, Term::NIL)
+        arinsal_term::raw::Uninit::from(&mut cell[..]).cons_at(updates, Term::NIL)
     } else {
         updates
     };
@@ -1112,40 +1104,39 @@ impl TableReadGuard<'_> {
         }
         let mut processes = Term::NIL;
         state.fixing_procs.foreach(|pid, count| {
-            let hp = dst.alloc_halloc_with_extra(5, 100);
-            let entry = tuple2_at(hp, pid, Term::make_small(count as i64));
-            processes = cons_at(hp.wrapping_add(3), entry, processes);
+            let (entry, cell) = dst.halloc_with_extra(5, 100).split_at(3);
+            let entry = entry.tuple2_at(pid, Term::make_small(count as i64));
+            processes = cell.cons_at(entry, processes);
         });
 
         let (hp, time) = if monotonic {
             let time = state.time.monotonic + erl_time_sup::ERTS_MONOTONIC_OFFSET_NATIVE;
             if let Some(small) = Term::small(time) {
-                (dst.alloc_halloc(3), small)
+                (dst.halloc(3), small)
             } else {
-                let hp = dst.alloc_halloc(5);
+                let (integer, hp) = dst.halloc(5).split_at(2);
                 let digits = [time.unsigned_abs()];
                 let big = if time < 0 {
-                    neg_bignum_prefix_at(hp, 1, digits)
+                    integer.neg_bignum_prefix_at(1, digits)
                 } else {
-                    pos_bignum_prefix_at(hp, 1, digits)
+                    integer.pos_bignum_prefix_at(1, digits)
                 };
-                (hp.wrapping_add(2), big)
+                (hp, big)
             }
         } else {
             // Port of erts/emulator/beam/erl_time_sup.c (make_timestamp_value), OTP-29.1.1.
             let micros = (state.time.monotonic + state.time.offset) / 1_000;
             let seconds = micros / 1_000_000;
             let mega = micros / 1_000_000_000_000;
-            let hp = dst.alloc_halloc(7);
-            let timestamp = tuple3_at(
-                hp,
+            let (timestamp, hp) = dst.halloc(7).split_at(4);
+            let timestamp = timestamp.tuple3_at(
                 Term::make_small(mega),
                 Term::make_small(seconds - mega * 1_000_000),
                 Term::make_small(micros - seconds * 1_000_000),
             );
-            (hp.wrapping_add(4), timestamp)
+            (hp, timestamp)
         };
-        tuple2_at(hp, time, processes)
+        hp.tuple2_at(time, processes)
     }
 
     /// The `ets:info/1` property list with `size` and `memory` from a counter snapshot.

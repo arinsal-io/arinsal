@@ -1914,8 +1914,8 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:8851-8889 (move_msg_to_heap,
     // erts_proc_sig_move_msgs_to_heap), OTP-29.1.1.
     fn erts_proc_sig_move_msgs_to_heap(&mut self) {
-        let qs = self.abi.sig_qs;
-        erts_foreach_sig_privqs(&qs, |mp| {
+        let qs = &self.abi.sig_qs;
+        erts_foreach_sig_privqs([qs.first, qs.cont], |mp| {
             let Some((from, message)) = erts_msg_mut(mp) else {
                 return;
             };
@@ -2501,7 +2501,7 @@ fn setup_rootset_mqueue(qs: &ErtsSignalPrivQueues, mut area: impl FnMut(&mut [Te
     if !mqueue_in_rootset(qs) {
         return;
     }
-    erts_foreach_sig_privqs(qs, |mp| {
+    erts_foreach_sig_privqs([qs.first, qs.cont], |mp| {
         if let Some((from, message)) = erts_msg_mut(mp) {
             // ERTS_SIG_IS_INTERNAL_MSG(mp) && !mp->data.attached
             if !message.is_external() && message.data.is_none() {
@@ -2526,7 +2526,7 @@ fn offset_mqueue(qs: &ErtsSignalPrivQueues, range: MoveRange) {
             term.0 = moved;
         }
     };
-    erts_foreach_sig_privqs(qs, |mp| {
+    erts_foreach_sig_privqs([qs.first, qs.cont], |mp| {
         if let Some((from, message)) = erts_msg_mut(mp) {
             if !message.is_external() {
                 offset(&mut message.term);

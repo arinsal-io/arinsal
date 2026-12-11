@@ -20,7 +20,7 @@ fn convert_time_unit_export() -> &'static arinsal_term::ExportEntry {
 use crate::erl_time_sup;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms, tuple2_at, tuple3_at};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms};
 use libc::{time_t, tm};
 
 #[path = "erl_time_sup/raw.rs"]
@@ -220,10 +220,11 @@ fn datetime(p: &mut crate::CP<'_>, value: Calendar) -> Term {
         return erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT);
     };
     // Keep the whole result in one HAlloc so it moves to a fragment together.
-    let hp = p.heap_mut().alloc_halloc(4 + 4 + 3);
-    let date = tuple3_at(hp, year, month, day);
-    let time = tuple3_at(hp.wrapping_add(4), hour, minute, second);
-    tuple2_at(hp.wrapping_add(8), date, time)
+    let (date, hp) = p.heap_mut().halloc(4 + 4 + 3).split_at(4);
+    let (time, result) = hp.split_at(4);
+    let date = date.tuple3_at(year, month, day);
+    let time = time.tuple3_at(hour, minute, second);
+    result.tuple2_at(date, time)
 }
 
 /// The unit check of the `default:` case: `is_small(term) ? signed_val(term) > 0 :

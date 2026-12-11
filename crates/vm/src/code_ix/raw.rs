@@ -43,7 +43,7 @@ pub(super) struct CodePermission {
     lock: ErtsMtx,
     state: UnsafeCell<CodePermissionState>,
     queue: CodePermissionQueue,
-    pub(super) handover_flag: u32,
+    pub(super) handover_flag: arinsal_term::PxsFlg,
 }
 
 // SAFETY: The mutex serializes the permission state and both queue links.
@@ -58,7 +58,7 @@ pub(super) struct CodePermissionState {
 }
 
 impl CodePermission {
-    pub(super) const fn new(handover_flag: u32) -> Self {
+    pub(super) const fn new(handover_flag: arinsal_term::PxsFlg) -> Self {
         Self {
             lock: ErtsMtx::new(),
             state: UnsafeCell::new(CodePermissionState {

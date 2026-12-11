@@ -948,7 +948,7 @@ impl BeamModuleAssembler {
             e.and_imm(
                 Gpr::w(9),
                 Gpr::w(9),
-                u64::from(!arinsal_term::pflags::F_HIBERNATE_SCHED),
+                u64::from((!arinsal_term::pflags::F_HIBERNATE_SCHED).bits()),
             )?;
             e.str_uoff(Gpr::w(9), C_P, process::FLAGS as u32)?;
             e.mov_const(XREGS[0], ok)

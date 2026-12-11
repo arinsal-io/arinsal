@@ -18,7 +18,8 @@ use crate::trace::{ErtsTraceSession, walk_sessions};
 use crate::{Pid, SchedulerType};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::{
-    ErtsCodePtr, HeapReservation, ProcessHeapHandle, Term, TermBuilder, atoms, copy_term,
+    ErtsCodePtr, HeapAlloc, HeapReservation, ProcessHeapHandle, Term, TermBuilder, atoms,
+    copy_term,
     exc::{EXC_BADARG, EXC_SYSTEM_LIMIT, EXC_UNDEF},
     global_atoms,
 };
@@ -454,19 +455,13 @@ fn dirty_send_message(c_p: &Process, env: &DirtyTestEnv, to: Term, tag: Term) {
     let me = env.pid.into();
     // `rp_locks = 0`: `erts_alloc_message_heap` trylocks MAIN, which `on_heap` releases
     // after the queue (`erts_proc_unlock(rp, rp_locks)`).
-    Message::alloc_message_heap(
-        &rp,
-        None,
-        me,
-        3,
-        |hp| TermBuilder::new(hp).tuple2(tag, me),
-        |mp, rp_locks| {
-            crate::erts_get_scheduler_data(|esdp| {
-                crate::erts_queue_proc_message(esdp, c_p, &rp, rp_locks, mp, None)
-            })
-            .expect("dirty_test runs on a scheduler");
-        },
-    );
+    let mut rp_locks = 0;
+    let (mut mp, mut hp) = crate::erts_alloc_message_heap(&rp, &mut rp_locks, 3);
+    let msg = hp.build(&mut mp, 3, |hp| TermBuilder::new(hp).tuple2(tag, me));
+    mp.message_words_mut()
+        .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+    crate::erts_queue_proc_message(c_p, &rp, rp_locks, mp, msg, None);
+    drop(hp);
 }
 
 /// Port of erts/emulator/beam/beam_debug.c:1230-1427 (dirty_test), OTP-29.1.1.
@@ -847,7 +842,10 @@ struct BlockscanScanner {
 impl BlockscanScanner {
     #[inline]
     fn is_exiting(&self) -> bool {
-        self.proc.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0
+        self.proc
+            .proc_state()
+            .read_acqb()
+            .intersects(crate::psflg::EXITING)
     }
 }
 
@@ -1119,10 +1117,9 @@ fn gather_ahist_send(
         let unscanned_term = builder.int_from_u64(data.unscanned_size as u64);
         builder.tuple3(task_ref, unscanned_term, finish.result_list)
     };
-    crate::erl_process::erts_scheduler().erts_queue_system_message(
-        proc,
-        Message::from_message_buffer(result_tuple, finish.frag),
-    );
+    let mp = Message::from_message_buffer(finish.frag);
+    let from = Term::atom(arinsal_term::atoms::SYSTEM);
+    crate::erts_queue_message(proc, 0, mp, result_tuple, from, None);
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:7903-7937 (`gather_ahist_finish`), OTP-29.1.1.
@@ -1248,10 +1245,9 @@ fn gather_cinfo_send(
         let task_ref = iref.make_ref(&mut builder);
         builder.tuple2(task_ref, finish.result_list)
     };
-    crate::erl_process::erts_scheduler().erts_queue_system_message(
-        proc,
-        Message::from_message_buffer(result_tuple, finish.frag),
-    );
+    let mp = Message::from_message_buffer(finish.frag);
+    let from = Term::atom(arinsal_term::atoms::SYSTEM);
+    crate::erts_queue_message(proc, 0, mp, result_tuple, from, None);
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c:8234-8271 (`gather_cinfo_finish`), OTP-29.1.1.
@@ -1698,8 +1694,8 @@ fn remote_relations(p: &mut crate::CP<'_>, pid: crate::Pid) -> Option<Relations>
     let mut main = crate::MainLock::from_held(remote.native_abi());
     let mut target = crate::CP::new(&remote, &mut main);
     // Handling pending signals may take the target into exit.
-    let mut state = remote.proc_state().load(Ordering::Acquire);
-    if state & crate::psflg::EXITING == 0 {
+    let mut state = remote.proc_state().read_acqb();
+    if !state.intersects(crate::psflg::EXITING) {
         crate::proc_create::raw::fetch_signals(&mut target);
         loop {
             let mut reds = crate::process::CONTEXT_REDS;
@@ -1710,12 +1706,12 @@ fn remote_relations(p: &mut crate::CP<'_>, pid: crate::Pid) -> Option<Relations>
                 crate::process::CONTEXT_REDS,
                 true,
             );
-            if done || state & crate::psflg::EXITING != 0 {
+            if done || state.intersects(crate::psflg::EXITING) {
                 break;
             }
         }
     }
-    (state & crate::psflg::EXITING == 0).then(|| Relations::of(target.process()))
+    (!state.intersects(crate::psflg::EXITING)).then(|| Relations::of(target.process()))
 }
 
 /// Fetch and handle the current process's incoming signals before reading its link tree.
@@ -1723,8 +1719,8 @@ fn remote_relations(p: &mut crate::CP<'_>, pid: crate::Pid) -> Option<Relations>
 /// Port of erts/emulator/beam/erl_bif_info.c:4650-4668 (`link_list` and `monitor_list`),
 /// OTP-29.1.1: the debug introspection path handles pending signals even for the caller itself.
 fn current_relations(p: &mut crate::CP<'_>) -> Option<Relations> {
-    let mut state = p.heap().abi.state.load(Ordering::Acquire);
-    if state & crate::psflg::EXITING == 0 {
+    let mut state = p.heap().abi.state.read_acqb();
+    if !state.intersects(crate::psflg::EXITING) {
         crate::proc_create::raw::fetch_signals(p);
         loop {
             let mut reds = crate::process::CONTEXT_REDS;
@@ -1735,12 +1731,12 @@ fn current_relations(p: &mut crate::CP<'_>) -> Option<Relations> {
                 crate::process::CONTEXT_REDS,
                 true,
             );
-            if done || state & crate::psflg::EXITING != 0 {
+            if done || state.intersects(crate::psflg::EXITING) {
                 break;
             }
         }
     }
-    (state & crate::psflg::EXITING == 0).then(|| Relations::of(p.process()))
+    (!state.intersects(crate::psflg::EXITING)).then(|| Relations::of(p.process()))
 }
 
 /// Port of erts/emulator/beam/erl_bif_info.c:245-368 (`make_monitor_list`, `do_calc_mon_size`,
@@ -1936,11 +1932,9 @@ pub(crate) fn internal_state_get(p: &mut crate::CP<'_>, selector: Term) -> Term 
             TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
                 .int_from_u64(UNIQUE_MONOTONIC_INTEGER_STATE.load(Ordering::Relaxed))
         }
-        // Port of erts/emulator/beam/erl_bif_persistent.c:1549-1561
-        // (erts_debug_persistent_term_xtra_info), OTP-29.1.1: HAlloc(MAP_SZ(1)) + MAP1.
+        // Port of erts/emulator/beam/erl_bif_info.c (erts_debug_get_internal_state_1).
         Some("persistent_term") => {
-            let hp = p.heap_mut().alloc_halloc(6);
-            arinsal_term::map1_at(hp, crate::atom_cache::put("table"), Term::make_small(64))
+            super::erl_bif_persistent::erts_debug_persistent_term_xtra_info(p)
         }
         // Port of erts/emulator/beam/erl_bif_info.c:4469-4488, OTP-29.1.1.
         Some("min_unique_monotonic_integer" | "min_unique_integer") => {
@@ -2633,12 +2627,15 @@ fn test_multizero_timeout_in_timeout2(vproc: usize) {
 
 fn test_multizero_timeout_in_timeout3(vproc: usize) {
     let proc = crate::erl_process::erts_proc_take_callback_refc(vproc as *mut ());
-    let mut mp =
-        crate::erts_alloc_message_term(crate::atom_cache::put("multizero_timeout_in_timeout_done"));
-    mp.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
-    // erts_queue_message(proc, 0, mp, AM_multizero_timeout_in_timeout_done, am_system): the
-    // timer callback runs on the scheduler whose wheel fired it.
-    crate::erts_get_scheduler_data(|esdp| crate::erts_queue_message(esdp, &proc, 0, mp))
-        .expect("a timer callback runs on a scheduler");
+    let mp = crate::erts_alloc_message(0);
+    let msg = crate::atom_cache::put("multizero_timeout_in_timeout_done");
+    crate::erts_queue_message(
+        &proc,
+        0,
+        mp,
+        msg,
+        Term::atom(arinsal_term::atoms::SYSTEM),
+        None,
+    );
     // erts_proc_dec_refc(proc) when `proc` drops.
 }

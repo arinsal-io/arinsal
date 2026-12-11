@@ -70,7 +70,11 @@ pub(crate) fn erts_whereis_process<R>(
     let table = reg_safe_read_lock(None, &mut false);
     let entry = table.get(name)?;
     let process = entry.process()?;
-    if process.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
+    if process
+        .proc_state()
+        .read_acqb()
+        .intersects(crate::psflg::EXITING)
+    {
         return None;
     }
     let process = entry.p.cast_mut().cast();

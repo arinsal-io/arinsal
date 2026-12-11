@@ -7,12 +7,12 @@ use crate::bif_traps::TrapContext;
 use crate::natives::bif::{bif_badarg, bif_trap_export};
 use crate::natives::raw::{cons, link_cell, set_result_cdr};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{Cons, SubtractUnion, Tuple};
 use arinsal_term::{
     ErtsCodePtr, MagicBin, MagicRef, Term, TermBuilder, atoms, exact_eq_after_word_mismatch,
     loose_eq,
 };
+use arinsal_term::{HeapAlloc, ProcessHeapHandle};
 use std::cell::Cell;
 
 mod raw;

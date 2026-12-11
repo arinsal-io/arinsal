@@ -44,7 +44,7 @@ fn clear_delay_gc(code: &mut CodeBuffer, flags: u32) {
         e.and_imm(
             Gpr::w(8),
             Gpr::w(8),
-            u64::from(!arinsal_term::pflags::F_DELAY_GC),
+            u64::from((!arinsal_term::pflags::F_DELAY_GC).bits()),
         )?;
         e.str_uoff(Gpr::w(8), C_P, flags)
     });
@@ -72,7 +72,7 @@ impl BeamGlobalAssembler {
             e.orr_imm(
                 Gpr::w(8),
                 Gpr::w(8),
-                u64::from(arinsal_term::pflags::F_DELAY_GC),
+                u64::from(arinsal_term::pflags::F_DELAY_GC.bits()),
             )?;
             e.str_uoff(Gpr::w(8), C_P, PROCESS_FLAGS)?;
             e.str_uoff(ARG1, C_P, PROCESS_I)?;

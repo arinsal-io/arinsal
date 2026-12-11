@@ -23,12 +23,12 @@ pub struct PortExecution {
 /// `prt->run_queue`: address of a permanent run queue.
 #[derive(Default)]
 pub struct PortRunQueue {
-    queue: AtomicPtr<()>,
+    queue: AtomicPtr<crate::run_queue::ErtsRunQueue>,
 }
 
 impl PortRunQueue {
     /// Port of erts/emulator/beam/erl_port.h:226 (erts_get_runq_port), OTP-29.1.1.
-    pub(crate) fn get(&self) -> *mut () {
+    pub(crate) fn get(&self) -> *mut crate::run_queue::ErtsRunQueue {
         let queue = self.queue.load(Ordering::Relaxed);
         assert!(!queue.is_null(), "port run queue initialized");
         queue
@@ -37,9 +37,6 @@ impl PortRunQueue {
     /// Port of erts/emulator/beam/erl_port.h:209-224 (erts_init_runq_port,
     /// erts_set_runq_port), OTP-29.1.1.
     pub(crate) fn set(&self, queue: &crate::run_queue::ErtsRunQueue) {
-        self.queue.store(
-            std::ptr::from_ref(queue).cast_mut().cast(),
-            Ordering::Relaxed,
-        );
+        self.queue.store(queue.as_ptr(), Ordering::Relaxed);
     }
 }

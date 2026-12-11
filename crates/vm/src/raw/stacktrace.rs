@@ -1,9 +1,8 @@
 //! Raw positive StackTrace and ftrace package layout.
 // Port of erts/emulator/beam/error.h:222-230 and beam_common.c:880-1055, OTP-29.1.1.
 
-use arinsal_term::{
-    ErtsCodeMfa, ProcessHeap, Term, atoms, map1_at, neg_bignum_prefix_at, tuple2_at, tuple3_at,
-};
+use arinsal_term::raw::Uninit;
+use arinsal_term::{ErtsCodeMfa, HeapReservation, ProcessHeap, Term, atoms};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -59,14 +58,13 @@ impl StackTrace {
 
     /// Initialize the bignum header, exception word and depth in the HAlloc block.
     // Port of erts/emulator/beam/beam_common.c:880-893 (save_stacktrace), OTP-29.1.1.
-    pub(crate) fn initialize(start: *mut u64, freason: u64, max_depth: usize) -> Self {
+    pub(crate) fn initialize(hp: Uninit<'_>, freason: u64, max_depth: usize) -> Self {
         let digits = STACKTRACE_TRACE_OFFSET_WORDS - 1 + max_depth;
-        let ptr = start.cast::<StackTraceLayout>();
+        let stack = hp.pos_bignum_prefix_at(digits, [freason]);
+        let ptr = stack.word().wrapping_sub(2) as *mut StackTraceLayout;
         // SAFETY: HAlloc reserved `5 + max_depth` aligned words. The C layout stores four
         // fixed digit words after the bignum header and `max_depth` continuation words.
         unsafe {
-            ptr::addr_of_mut!((*ptr).header).write(((digits as u64) << 6) | 0x08);
-            ptr::addr_of_mut!((*ptr).freason).write(freason);
             ptr::addr_of_mut!((*ptr).depth).write(0);
             ptr::addr_of_mut!((*ptr).max_depth).write(max_depth as i32);
         }
@@ -187,63 +185,34 @@ pub(crate) fn format_error_info(
     format_module: Term,
     cause: Option<Term>,
 ) -> Term {
-    const MAP_HEADER_FLATMAP: u64 = 0x12c;
     let module_key = Term::atom(atoms::MODULE);
-    let hp = if let Some(cause) = cause {
-        let hp = heap.alloc_halloc(8);
-        let keys = tuple2_at(hp.wrapping_add(5), Term::atom(atoms::CAUSE), module_key);
-        store_word(hp, 0, MAP_HEADER_FLATMAP);
-        store_word(hp, 1, 2);
-        store_word(hp, 2, keys.word());
-        store_word(hp, 3, cause.word());
-        store_word(hp, 4, format_module.word());
-        hp
+    if let Some(cause) = cause {
+        heap.halloc(8)
+            .map2_at(Term::atom(atoms::CAUSE), cause, module_key, format_module)
     } else {
-        return map1_at(heap.alloc_halloc(6), module_key, format_module);
-    };
-    boxed_term(hp)
+        heap.halloc(6).map1_at(module_key, format_module)
+    }
 }
 
 /// Write `{StackTrace, Args, ErrorInfo}` into the second HAlloc block.
 // Port of erts/emulator/beam/beam_common.c:1036-1052, OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn package(hp: &mut *mut u64, stack_trace: Term, args: Term, error_info: Term) -> Term {
+pub(crate) fn package(mut hp: Uninit<'_>, stack_trace: Term, args: Term, error_info: Term) -> Term {
     let error_info = if error_info.is_non_value() {
         Term::NIL
     } else {
-        store_word(*hp, 0, 2 << 6);
-        store_word(*hp, 1, Term::atom(arinsal_term::atoms::ERROR_INFO).word());
-        store_word(*hp, 2, error_info.word());
-        let entry = boxed_term(*hp);
-        *hp = (*hp).wrapping_add(3);
-        store_word(*hp, 0, entry.word());
-        store_word(*hp, 1, Term::NIL.word());
-        let list = list_term(*hp);
-        *hp = (*hp).wrapping_add(2);
-        list
+        let entry = hp
+            .take(3)
+            .tuple2_at(Term::atom(atoms::ERROR_INFO), error_info);
+        hp.take(2).cons_at(entry, Term::NIL)
     };
 
-    store_word(*hp, 0, 3 << 6);
-    store_word(*hp, 1, stack_trace.word());
-    store_word(*hp, 2, args.word());
-    store_word(*hp, 3, error_info.word());
-    boxed_term(*hp)
-}
-
-#[inline(always)]
-fn store_word(hp: *mut u64, index: usize, value: u64) {
-    // SAFETY: callers reserve the emitted tuple or frame in HAlloc and write only its words.
-    unsafe { hp.add(index).write(value) };
+    hp.tuple3_at(stack_trace, args, error_info)
 }
 
 #[inline(always)]
 fn boxed_term(ptr: *mut u64) -> Term {
     arinsal_term::raw::make_boxed(ptr)
-}
-
-#[inline(always)]
-fn list_term(ptr: *mut u64) -> Term {
-    arinsal_term::raw::make_list(ptr)
 }
 
 /// Validate and store the explicit trace used by `raise/3` in one HAlloc block.
@@ -322,57 +291,42 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
         cnt = 0;
         heap.abi.ftrace = stacktrace;
     }
-    let mut tail_slot = std::ptr::addr_of_mut!(heap.abi.ftrace);
+    let mut trace = heap.abi.ftrace;
+    let mut tail_slot = &raw mut trace;
     let allocation_words = STACKTRACE_TRACE_OFFSET_WORDS + 4 + (2 + 6) * (cnt as usize + 1);
-    let mut hp = heap.alloc_halloc(allocation_words);
-    let hp_end = hp.wrapping_add(allocation_words);
-    let stack = neg_bignum_prefix_at(hp, STACKTRACE_TRACE_OFFSET_WORDS - 1, [reason, 0, 0, 0]);
-    hp = hp.wrapping_add(STACKTRACE_TRACE_OFFSET_WORDS);
+    let mut hp = HeapReservation::new(heap, allocation_words);
+    let stack = hp
+        .take(STACKTRACE_TRACE_OFFSET_WORDS)
+        .neg_bignum_prefix_at(STACKTRACE_TRACE_OFFSET_WORDS - 1, [reason, 0, 0, 0]);
 
     if must_copy {
-        let mut source = stacktrace.word();
+        let mut source = stacktrace;
         for _ in 0..depth {
-            let source_cell = source.wrapping_sub(1) as *const u64;
-            let original = load_word(source_cell, 0);
-            let source_tail = load_word(source_cell, 1);
-            let tuple = original.wrapping_sub(2) as *const u64;
+            let source_cell = source.word().wrapping_sub(1) as *const Term;
+            let read = crate::raw::beam_common_ffi::read_term;
+            let original = read(source_cell, 0);
+            let tuple = original.word().wrapping_sub(2) as *const u64;
             let arity = (load_word(tuple, 0) >> 6) as usize;
-            let mut frame = original;
-
-            if arity == 2 {
-                store_word(hp, 0, 3 << 6);
-                store_word(hp, 1, load_word(tuple, 1));
-                store_word(hp, 2, load_word(tuple, 2));
-                store_word(hp, 3, Term::NIL.word());
-                frame = boxed_term(hp).word();
-                hp = hp.wrapping_add(4);
-            } else if arity == 3
-                && crate::raw::beam_common_ffi::read_term(tuple.cast(), 1)
-                    .as_atom()
-                    .is_some()
-            {
-                store_word(hp, 0, 4 << 6);
-                store_word(hp, 1, load_word(tuple, 1));
-                store_word(hp, 2, load_word(tuple, 2));
-                store_word(hp, 3, load_word(tuple, 3));
-                store_word(hp, 4, Term::NIL.word());
-                frame = boxed_term(hp).word();
-                hp = hp.wrapping_add(5);
-            }
-
-            store_word(hp, 0, frame);
-            store_word(hp, 1, Term::NIL.word());
-            store_tail(tail_slot, list_term(hp));
-            tail_slot = hp.wrapping_add(1).cast();
-            hp = hp.wrapping_add(2);
-            source = source_tail;
+            let tuple = tuple.cast::<Term>();
+            let frame = if arity == 2 {
+                hp.take(4)
+                    .tuple3_at(read(tuple, 1), read(tuple, 2), Term::NIL)
+            } else if arity == 3 && read(tuple, 1).is_atom() {
+                hp.take(5)
+                    .tuple4_at(read(tuple, 1), read(tuple, 2), read(tuple, 3), Term::NIL)
+            } else {
+                original
+            };
+            let cell = hp.take(2).cons_at(frame, Term::NIL);
+            store_tail(tail_slot, cell);
+            tail_slot = (cell.word().wrapping_sub(1) as *mut Term).wrapping_add(1);
+            source = read(source_cell, 1);
         }
     }
 
-    let ftrace = tuple3_at(hp, stack, heap.abi.ftrace, Term::NIL);
-    hp = hp.wrapping_add(4);
+    let ftrace = hp.take(4).tuple3_at(stack, trace, Term::NIL);
+    hp.finish();
     heap.abi.ftrace = ftrace;
-    heap.hrelease(hp_end, hp);
     Some(ftrace)
 }
 
@@ -385,7 +339,7 @@ fn load_word(base: *const u64, index: usize) -> u64 {
 
 #[inline(always)]
 fn store_tail(slot: *mut Term, value: Term) {
-    // SAFETY: the slot is initially `ProcessHeap.abi.ftrace`, then a CDR word in an HAlloc cell.
+    // SAFETY: the slot is initially the trace root, then a CDR word in an HAlloc cell.
     unsafe { slot.write(value) };
 }
 

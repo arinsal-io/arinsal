@@ -474,7 +474,11 @@ fn smp_bp_finisher(data: *mut ()) {
 // Port of erts/emulator/beam/erl_bif_trace.c:574-580,2089-2094, OTP-29.1.1.
 fn resume_trace_process(process: ProcRef) {
     let mut status = process.lock_status();
-    if process.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING == 0 {
+    if !process
+        .proc_state()
+        .read_nob()
+        .intersects(crate::psflg::EXITING)
+    {
         process.erts_resume_locked(&mut status);
     }
 }
@@ -1411,7 +1415,11 @@ fn trace_info_tracee(
     };
     *reds.expect("trace-info RPC counts reductions") = 1;
     let c_p = crate::CP::bif_p(c_p.cast()).proc_ptr();
-    if c_p.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
+    if c_p
+        .proc_state()
+        .read_acqb()
+        .intersects(crate::psflg::EXITING)
+    {
         return Term::atom(atoms::UNDEFINED);
     }
     let (mut fragment, value) = if let Some(session) = session {

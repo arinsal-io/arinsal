@@ -26,7 +26,7 @@ fn typed_heap_constructors_match_erts_on_young_heap_and_fragments() {
     let expected = otp
         .eval(
             "[{1,2},{1,2,3},{1,2,3,4},#{1=>11},#{1=>11,2=>22},#{1=>11,2=>22,3=>33},\
-              [1|2],<<90:7>>,binary:decode_unsigned(<<1,0:64>>),1 bsl 64,-(1 bsl 64)]",
+              [1|2],<<90:7>>,binary:decode_unsigned(<<1,0:64>>),1 bsl 64,-(1 bsl 64),[{1,2}]]",
         )
         .expect("reference constructor values");
 
@@ -56,6 +56,10 @@ fn typed_heap_constructors_match_erts_on_young_heap_and_fragments() {
         heap.halloc(3).make_pos_bignum_at(2, |digits| digits[1] = 1),
         heap.halloc(3).pos_bignum_prefix_at(2, [0, 1]),
         heap.halloc(3).neg_bignum_prefix_at(2, [0, 1]),
+        {
+            let (tuple, cell) = heap.halloc(5).split_at(3);
+            cell.cons_at(tuple.tuple2_at(a, b), Term::NIL)
+        },
     ];
     assert!(heap.fragment_words() > 0);
     let list = TermBuilder::new(&mut heap).list_from_slice(&terms);
@@ -72,14 +76,14 @@ fn clear_for_exit_releases_heap_storage_and_preserves_the_process_prefix() {
     *heap.abi.common.id.get_mut() = 0x1234;
     heap.abi.fcalls = 3882;
     heap.abi.i = arinsal_term::ErtsCodePtr::from_addr(0x1111);
-    heap.abi.current = 0x2222_usize as *const core::ffi::c_void;
+    heap.abi.current = std::ptr::without_provenance::<arinsal_term::ErtsCodeMfa>(0x2222);
     heap.abi.flags = pflags::F_FORCE_GC;
     // SAFETY: the word is only stored and read back, never dereferenced.
     heap.abi.def_arg_reg[5] = unsafe { Term::from_raw_bits(4000) };
     heap.abi.exc.fvalue = Term::make_small(0x3333);
     heap.abi
         .state
-        .store(0x4444, std::sync::atomic::Ordering::Relaxed);
+        .set_nob(arinsal_term::PsFlg::from_bits(0x4444));
     heap.clear_for_exit();
     similar_asserts::assert_eq!(
         heap.abi
@@ -90,13 +94,16 @@ fn clear_for_exit_releases_heap_storage_and_preserves_the_process_prefix() {
     );
     similar_asserts::assert_eq!(heap.abi.fcalls, 3882);
     similar_asserts::assert_eq!(heap.abi.i, arinsal_term::ErtsCodePtr::from_addr(0x1111));
-    similar_asserts::assert_eq!(heap.abi.current, 0x2222_usize as *const core::ffi::c_void);
+    similar_asserts::assert_eq!(
+        heap.abi.current,
+        std::ptr::without_provenance::<arinsal_term::ErtsCodeMfa>(0x2222)
+    );
     similar_asserts::assert_eq!(heap.abi.flags, pflags::F_FORCE_GC);
     similar_asserts::assert_eq!(heap.abi.def_arg_reg[5].tagged_word(), 4000);
     similar_asserts::assert_eq!(heap.abi.exc.fvalue, Term::make_small(0x3333));
     similar_asserts::assert_eq!(
-        heap.abi.state.load(std::sync::atomic::Ordering::Relaxed),
-        0x4444
+        heap.abi.state.read_nob(),
+        arinsal_term::PsFlg::from_bits(0x4444)
     );
     assert!(heap.abi.heap.is_null());
     assert!(heap.abi.hend.is_null());

@@ -23,7 +23,7 @@ use crate::common::args::{ArgLabel, ArgRegister, ArgSource};
 
 /// `F_DELAY_GC` of `c_p->flags`.
 // Port of erts/emulator/beam/erl_process.h (F_DELAY_GC), OTP-29.1.1.
-const F_DELAY_GC: u32 = arinsal_term::pflags::F_DELAY_GC;
+const F_DELAY_GC: u32 = arinsal_term::pflags::F_DELAY_GC.bits();
 
 /// `enum beam_jit_tmo_ret`: `RET_wait`.
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp:574 (beam_jit_tmo_ret), OTP-29.1.1.

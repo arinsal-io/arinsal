@@ -72,7 +72,7 @@ fn setnode(
     esdp.with_thread_progress_blocked(|| {
         let exiting = scheduler
             .with_proc_state(net_kernel, |state| {
-                state.load(std::sync::atomic::Ordering::Acquire) & crate::psflg::EXITING != 0
+                state.read_acqb().intersects(crate::psflg::EXITING)
             })
             .unwrap_or(true);
         // `net_kernel->flags` with net_kernel's locks held (dist.c:5043-5046): the caller's own

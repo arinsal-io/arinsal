@@ -96,30 +96,25 @@ impl<'a, T: SignalHost> SigContRef<'a, T> {
     /// `!c_p->sig_qs.cont`.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.qs.cont == 0
+        self.qs.cont.is_none()
     }
 
     /// The first signal; `None` when the queue is empty or its first node is host-overlaid.
     pub fn front(&self) -> Option<&'a T> {
-        raw::value_of(raw::privq_cont(NonNull::from(self.qs)).cont?)
+        raw::value_of(self.qs.cont?)
     }
 
     /// `c_p->sig_qs.first || c_p->sig_qs.cont`: a signal in the inner or middle queue.
     // Port of erts/emulator/beam/erl_process_dump.c (dump_process_info), OTP-29.1.1.
     pub fn privqs_nonempty(&self) -> bool {
-        raw::privq_inner(self.qs).first.is_some()
-            || raw::privq_cont(NonNull::from(self.qs)).cont.is_some()
+        self.qs.first.is_some() || self.qs.cont.is_some()
     }
 
     /// `ERTS_FOREACH_SIG_PRIVQS(c_p, mp, CODE)`: `f` on each node of the inner queue
     /// (`sig_qs.first`), then on each node of the middle queue (`sig_qs.cont`).
     // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_FOREACH_SIG_PRIVQS), OTP-29.1.1.
     pub fn foreach_sig_privqs(&self, mut f: impl FnMut(NonNull<SignalNode<T>>)) {
-        let heads = [
-            raw::privq_inner(self.qs).first,
-            raw::privq_cont(NonNull::from(self.qs)).cont,
-        ];
-        for mut next in heads {
+        for mut next in [self.qs.first, self.qs.cont] {
             while let Some(node) = next {
                 next = Sig::load_next(Sig::next_field(node));
                 f(raw::typed(node));
@@ -130,7 +125,7 @@ impl<'a, T: SignalHost> SigContRef<'a, T> {
     /// Count private queue signals up to the ordinary GC size check's limits.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2031 (erts_proc_sig_privqs_len), OTP-29.1.1.
     pub fn private_queue_len(&self, max_sigs: usize, max_nmsigs: usize) -> Option<usize> {
-        let queue = raw::privq_cont(NonNull::from(self.qs));
+        let queue = self.qs;
         let max_sigs = max_sigs as isize;
         let mut len = self.qs.mq_len;
         if len > max_sigs {
@@ -167,12 +162,14 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         }
     }
 
-    fn q(&self) -> &raw::PrivQCont {
-        raw::privq_cont(self.qs)
+    #[inline(always)]
+    fn q(&self) -> &ErtsSignalPrivQueues {
+        raw::privq(self.qs)
     }
 
-    fn q_mut(&mut self) -> &mut raw::PrivQCont {
-        raw::privq_cont_mut(self.qs)
+    #[inline(always)]
+    fn q_mut(&mut self) -> &mut ErtsSignalPrivQueues {
+        raw::privq_mut(self.qs)
     }
 
     /// Anchor the empty queue where it stays: `cont = NULL; cont_last = &cont`.
@@ -231,7 +228,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         let tag = Sig::tag(sig);
         let count = Sig::mlenoffs(sig);
         debug_assert!(count >= 0);
-        raw::privq_inner_mut(self.qs.as_ptr()).len += count as usize;
+        self.q_mut().mq_len += count;
         Some((field, typed, tag))
     }
 
@@ -251,7 +248,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
             std::mem::take(&mut q.mlenoffs)
         };
         debug_assert!(count >= 0);
-        raw::privq_inner_mut(self.qs.as_ptr()).len += count as usize;
+        q.mq_len += count;
     }
 
     /// Update the accounting offset for the current message run.
@@ -269,7 +266,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     /// Account one traced message before it is spliced into the inner queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_msg_tracing).
     pub fn account_traced_message(&mut self) {
-        raw::privq_inner_mut(self.qs.as_ptr()).len += 1;
+        self.q_mut().mq_len += 1;
     }
 
     /// `remove_middleq_sig` when an external message cannot be decoded while being traced.
@@ -383,7 +380,7 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         if traced {
             self.change_mlenoffs(count);
         } else {
-            raw::privq_inner_mut(self.qs.as_ptr()).len += count as usize;
+            self.q_mut().mq_len += count;
         }
     }
 
@@ -418,12 +415,10 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
     // stop) and :5329-5340 (handle_process_info), OTP-29.1.1.
     #[inline]
     pub fn splice_to_inner(&mut self, traced: Option<NextField>) {
-        let qs = self.qs.as_ptr();
         let q = self.q_mut();
         let cont = InqField::head(&mut q.cont);
-        let inner = raw::privq_inner_mut(qs);
-        if inner.save == cont {
-            inner.save = inner.last;
+        if q.save == cont {
+            q.save = q.last;
         }
         let boundary = match traced {
             Some(field) => field.0,
@@ -432,9 +427,9 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
                 // erl_proc_sig_queue.c:7083-7112: the whole middle queue joins the inner
                 // queue and its last link already points to NULL.
                 if q.cont_last != cont {
-                    raw::set_marker_prev_next(q.cont, inner.last);
-                    Sig::store_next(inner.last, q.cont);
-                    inner.last = q.cont_last;
+                    raw::set_marker_prev_next(q.cont, q.last);
+                    Sig::store_next(q.last, q.cont);
+                    q.last = q.cont_last;
                     q.cont_last = cont;
                     q.cont = None;
                 }
@@ -444,9 +439,9 @@ impl<'a, T: SignalHost> SigCont<'a, T> {
         if boundary == cont {
             return;
         }
-        raw::set_marker_prev_next(q.cont, inner.last);
-        Sig::store_next(inner.last, q.cont);
-        inner.last = boundary;
+        raw::set_marker_prev_next(q.cont, q.last);
+        Sig::store_next(q.last, q.cont);
+        q.last = boundary;
         q.cont = Sig::load_next(boundary);
         Sig::store_next(boundary, None);
         if q.nmsigs_next == boundary {

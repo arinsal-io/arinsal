@@ -3,7 +3,7 @@
 use crate::Process;
 use crate::process::CP;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 
 /// The `next` pointer from a dirty shadow process to its real process.
 // Port of erts/emulator/beam/erl_nif.c (execution_state: `env->proc->next`), OTP-29.1.1.
@@ -18,8 +18,12 @@ unsafe impl Send for ProcessLink {}
 impl ProcessLink {
     /// The process pointer stored in a shadow process's `next` field.
     pub(crate) fn from_shadow(p: &Process) -> Option<Self> {
-        (p.heap.abi.static_flags & arinsal_term::ERTS_STC_FLG_SHADOW_PROC != 0).then(|| {
-            let next = p.heap.abi.next.load(Ordering::Relaxed).cast();
+        (p.heap
+            .abi
+            .static_flags
+            .intersects(arinsal_term::ERTS_STC_FLG_SHADOW_PROC))
+        .then(|| {
+            let next = Process::from_abi_ptr(p.heap.abi.next.load(Ordering::Relaxed));
             Self(NonNull::new(next).expect("the active shadow links to its process"))
         })
     }
@@ -135,11 +139,13 @@ pub(crate) fn process_is_exiting(process: *const Process) -> bool {
     let state = process
         .cast::<u8>()
         .wrapping_add(crate::process::PROCESS_STATE_OFFSET)
-        .cast::<AtomicU32>();
+        .cast::<arinsal_term::ErtsPsState>();
     // SAFETY: the scheduler's `ProcessBlock` stores the process state at the asserted ABI
-    // offset from its task pointer. The live process block owns this aligned AtomicU32 until
-    // the dirty job completes, and AtomicU32 permits the concurrent state read without a lock.
-    unsafe { &*state }.load(Ordering::Acquire) & crate::psflg::EXITING != 0
+    // offset from its task pointer. The live process block owns this aligned word until the
+    // dirty job completes, and the atomic word permits the concurrent state read without a lock.
+    unsafe { &*state }
+        .read_acqb()
+        .intersects(crate::psflg::EXITING)
 }
 
 /// Run under the main lock of the process linked by a dirty shadow.

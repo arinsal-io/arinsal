@@ -1,5 +1,7 @@
 #![cfg(target_os = "macos")]
 
+use arinsal_difftest::ScratchDir;
+use similar_asserts::assert_eq;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -37,9 +39,7 @@ fn run(command: &mut Command, dir: &Path) -> Output {
 
 #[test]
 fn stolen_main_thread_matches_otp() {
-    let dir = std::env::temp_dir().join(format!("arinsal-main-thread-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new("arinsal-main-thread");
     let status = Command::new("cc")
         .args([
             "-bundle",
@@ -74,7 +74,6 @@ fn stolen_main_thread_matches_otp() {
     );
     assert!(actual.status.success(), "arinsal: {actual:?}");
     assert_eq!(actual.stdout, expected.stdout);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// With over 1024 descriptors inherited, the main-thread pipe lies past `FD_SETSIZE`: Darwin's

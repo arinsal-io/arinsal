@@ -12,7 +12,15 @@ impl ProcessHeap {
     // Port of `HAlloc` in erts/emulator/beam/erl_vm.h, OTP-29.1.1.
     #[inline(always)]
     pub fn halloc(&mut self, words: usize) -> Uninit<'_> {
-        crate::raw::halloc_uninit(self, words)
+        HeapAlloc::halloc(self, words)
+    }
+
+    /// Advance the young heap after the caller has ensured that it has room.
+    // Port of erts/emulator/beam/erl_vm.h (HeapOnlyAlloc), OTP-29.1.1.
+    #[inline(always)]
+    pub fn heap_only_alloc(&mut self, words: usize) -> Uninit<'_> {
+        let hp = crate::raw::heap_only_alloc(&mut self.abi.htop, words);
+        Uninit::from_allocation(self, hp, words)
     }
 }
 
@@ -75,7 +83,7 @@ impl HeapAlloc for ProcessHeapHandle<'_> {
     }
     #[inline(always)]
     fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
-        self.0.alloc_halloc(words)
+        HeapAlloc::alloc_halloc(self.0, words)
     }
     #[inline(always)]
     fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
@@ -83,7 +91,7 @@ impl HeapAlloc for ProcessHeapHandle<'_> {
     }
     #[inline(always)]
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {
-        Some(self.0.alloc_halloc(words))
+        Some(HeapAlloc::alloc_halloc(self.0, words))
     }
     #[inline(always)]
     fn alloc_with_extra(&mut self, words: usize, extra: usize) -> Option<*mut u64> {

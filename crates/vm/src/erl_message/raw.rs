@@ -1,7 +1,7 @@
 //! Port of erts/emulator/sys/common/erl_check_io.c (erts_io_handle_nif_select), OTP-29.1.1.
 //! Port of erts/emulator/beam/erl_message.c (change_off_heap_msgq), OTP-29.1.1.
 
-use super::{MessageHeapBuilder, MessageNode, erts_try_alloc_message_on_heap_fields};
+use super::{MessageHeapBuilder, MessageHp, MessageNode, erts_try_alloc_message_on_heap_fields};
 use crate::Process;
 use crate::{ErtsThrPrgrLaterOp, Pid, ProcRef, Signal, psflg};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
@@ -29,28 +29,25 @@ impl OnHeap<'_> {
 
     /// Copy the message and sequential-trace token at the cursor returned by heap allocation.
     // Port of erts/emulator/beam/erl_message.c:815-821,857-863 (erts_send_message), OTP-29.1.1.
+    #[inline]
     pub(crate) fn copy_message(
         &mut self,
-        message: &mut MessageNode,
         value: Term,
         words: usize,
         token: Term,
         token_words: usize,
         literals: &LiteralAreas,
-    ) {
+    ) -> (Term, Term) {
         let mut hp = self.hp;
         let heap = self.heap();
         // SAFETY: the caller measured both live terms, and allocation reserved their total
         // size on the receiver's young heap under MAIN.
-        let (value, token) = unsafe {
+        unsafe {
             let value =
                 arinsal_term::raw::copy_struct_litopt_at(value, words, &mut hp, heap, literals);
             let token = arinsal_term::raw::copy_struct_at(token, token_words, &mut hp, heap);
             (value, token)
-        };
-        let message = message.message_words_mut();
-        message.term = value;
-        message.set_token(token);
+        }
     }
 
     /// Build in the reserved block and release unused words.
@@ -77,48 +74,51 @@ impl OnHeap<'_> {
     }
 }
 
-/// `erts_alloc_message_heap_state(pp, psp, plp, sz, ..)` for the on-heap case: with MAIN held
-/// (`current`, the sender is the receiver) or taken by trylock, reserve room for `words` on
-/// the receiver's heap. `None` selects the message fragment; `*state` then holds the state
-/// that selects its layout (read again under MAIN when the trylock succeeded).
-// Port of erts/emulator/beam/erl_process.h:2879 (erts_alloc_message_heap_state) and
-// erl_message.c:622 (erts_try_alloc_message_on_heap), OTP-29.1.1.
+/// `erts_try_alloc_message_on_heap(pp, psp, plp, sz, &hp, &ohp, &on_heap)`: with MAIN held
+/// (`*plp & ERTS_PROC_LOCK_MAIN`) or taken by trylock (`*plp |= ERTS_PROC_LOCK_MAIN`), reserve
+/// `sz` words on the receiver's young heap; otherwise, or when the heap is volatile, has GC
+/// disabled or lacks room, `in_message_fragment`. A MAIN this call took and could not use is
+/// released again (`*plp &= ~ERTS_PROC_LOCK_MAIN`).
+// Port of erts/emulator/beam/erl_message.c:622 (erts_try_alloc_message_on_heap), OTP-29.1.1.
 #[inline]
-pub(crate) fn erts_alloc_message_heap_state<'p>(
-    receiver: &'p ProcRef,
-    current: Option<*mut Process>,
-    state: &mut u32,
-    words: usize,
-) -> Option<(OnHeap<'p>, MessageNode)> {
-    if *state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) != 0 {
-        return None;
-    }
-    let (c_p, main) = match current {
-        Some(c_p) => (c_p, None),
-        None => {
-            let main = receiver.try_lock_main()?;
-            *state = receiver
-                .proc_state()
-                .load(std::sync::atomic::Ordering::Relaxed);
-            (receiver.ptr().task_ptr(), Some(main))
+pub(super) fn erts_try_alloc_message_on_heap<'p>(
+    pp: &'p ProcRef,
+    psp: &mut arinsal_term::PsFlg,
+    plp: &mut crate::ErtsProcLocks,
+    sz: usize,
+) -> (MessageNode, MessageHp<'p>) {
+    debug_assert!(!psp.intersects(psflg::OFF_HEAP_MSGQ));
+    if !psp.intersects(psflg::VOLATILE_HEAP) {
+        let main = if *plp & crate::ERTS_PROC_LOCK_MAIN != 0 {
+            None
+        } else if let Some(main) = pp.try_lock_main() {
+            *psp = pp.proc_state().read_nob();
+            *plp |= crate::ERTS_PROC_LOCK_MAIN;
+            Some(main)
+        } else {
+            return (super::in_message_fragment(sz, false), MessageHp::InMessage);
+        };
+        let mut on_heap = OnHeap {
+            c_p: pp.ptr().task_ptr(),
+            hp: std::ptr::null_mut(),
+            _main: main,
+        };
+        let heap = on_heap.heap();
+        if erts_try_alloc_message_on_heap_fields(heap, *psp, sz) {
+            let hp = arinsal_term::raw::heap_only_alloc(&mut heap.abi.htop, sz);
+            crate::trace_bp::adjust_memory_break(&mut heap.abi.psd, -(sz as i64));
+            on_heap.hp = hp;
+            return (crate::erts_alloc_message(0), MessageHp::OnHeap(on_heap));
         }
-    };
-    let mut on_heap = OnHeap {
-        c_p,
-        hp: std::ptr::null_mut(),
-        _main: main,
-    };
-    // `in_message_fragment` after `erts_proc_unlock(pp, ERTS_PROC_LOCK_MAIN)`: dropping
-    // `on_heap` releases a MAIN this call took.
-    let heap = on_heap.heap();
-    if !erts_try_alloc_message_on_heap_fields(heap, *state & !psflg::OFF_HEAP_MSGQ, words) {
-        return None;
+        if on_heap._main.is_some() {
+            *plp &= !crate::ERTS_PROC_LOCK_MAIN;
+        }
     }
-    let hp = arinsal_term::raw::heap_only_alloc(&mut heap.abi.htop, words);
-    let message = crate::erts_alloc_message(0);
-    crate::trace_bp::adjust_memory_break(&mut heap.abi.psd, -(words as i64));
-    on_heap.hp = hp;
-    Some((on_heap, message))
+    // in_message_fragment: the state may have turned off-heap under a MAIN taken here.
+    (
+        super::in_message_fragment(sz, psp.intersects(psflg::OFF_HEAP_MSGQ)),
+        MessageHp::InMessage,
+    )
 }
 
 impl super::Message {

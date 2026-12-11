@@ -8,7 +8,7 @@ use crate::Process;
 use crate::monitor_link::{MonLnkDist, MonLnkDistPtr};
 use crate::natives::bif::{erts_bif_prep_error, erts_bif_yield_ret};
 use crate::node_tables;
-use crate::process::{Message, MessageNode};
+use crate::process::MessageNode;
 use arinsal_alloc::raw::BinaryView;
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_external::dist::{
@@ -445,7 +445,11 @@ fn setup_connection_distctrl(
         *redsp = 1;
     }
     let p = &mut crate::CP::bif_p(c_p.cast());
-    if p.process().proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
+    if p.process()
+        .proc_state()
+        .read_acqb()
+        .intersects(crate::psflg::EXITING)
+    {
         return badarg_res;
     }
     let entry = scdcp.dep.rwlock();
@@ -501,7 +505,10 @@ fn setup_connection_distctrl(
 // Port of erts/emulator/beam/dist.c:5385 (setup_connection_epiloge_rwunlock), OTP-29.1.1.
 fn notify_dist_ctrlr(net_kernel: crate::ProcRef, ctrlr: Term, node: Term, setup_pid: Pid) -> bool {
     let mut msgq = net_kernel.erts_proc_lock_msgq();
-    if net_kernel.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING != 0
+    if net_kernel
+        .proc_state()
+        .read_nob()
+        .intersects(crate::psflg::EXITING)
         || crate::proc_create::raw::erts_psd_get_ptr(
             net_kernel.psd(),
             crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
@@ -513,24 +520,18 @@ fn notify_dist_ctrlr(net_kernel: crate::ProcRef, ctrlr: Term, node: Term, setup_
     }
 
     let from = Term::atom(arinsal_term::atoms::SYSTEM);
-    Message::alloc_message_heap(
-        &net_kernel,
-        None,
-        from,
-        5,
-        |heap| {
-            TermBuilder::new(heap).tuple4(
-                Term::atom(arinsal_term::atoms::DIST_CTRLR),
-                ctrlr,
-                node,
-                setup_pid.into(),
-            )
-        },
-        |message, locks| {
-            let message = arinsal_term::erl_proc_sig_queue::ErtsSignalRun::new(message, 1);
-            net_kernel.queue_messages(from, message, Some(&mut msgq), locks, None);
-        },
-    );
+    let mut rp_locks = 0;
+    let (mut mp, mut hp) = crate::erts_alloc_message_heap(&net_kernel, &mut rp_locks, 5);
+    let msg = hp.build(&mut mp, 5, |heap| {
+        TermBuilder::new(heap).tuple4(
+            Term::atom(arinsal_term::atoms::DIST_CTRLR),
+            ctrlr,
+            node,
+            setup_pid.into(),
+        )
+    });
+    crate::erts_queue_message(&net_kernel, rp_locks, mp, msg, from, Some(&mut msgq));
+    drop(hp);
     true
 }
 
@@ -1077,7 +1078,11 @@ fn dispatch_dist_control(
             // `erts_proc_lookup(to)`: an external pid names no local process.
             if let Some(pid) = ctl_internal_pid(to) {
                 sched.with_proc_lookup_raw(pid, |rp| {
-                    if rp.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING == 0 {
+                    if !rp
+                        .proc_state()
+                        .read_acqb()
+                        .intersects(crate::psflg::EXITING)
+                    {
                         crate::process::erts_queue_dist_message(
                             sched,
                             rp,
@@ -1422,45 +1427,35 @@ fn erts_auto_connect(p: &mut crate::CP<'_>, dep: &node_tables::DistEntry) -> boo
     let conn_id = dep.connection_id();
     drop(entry);
     let sender = p.process();
-    let esdp_queue = |esdp: &crate::ErtsSchedulerData| {
-        // `net_kernel = erts_whereis_process(proc, proc_locks, am_net_kernel, nk_locks, 0)`
-        // with `nk_locks = ERTS_PROC_LOCK_MSGQ`.
-        global_atoms().get("net_kernel").and_then(|name| {
-            crate::register::erts_whereis_process(name, |net_kernel| {
-                let mut msgq = net_kernel.erts_proc_lock_msgq();
-                // `if (proc == net_kernel) nk_locks |= ERTS_PROC_LOCK_MAIN`.
-                let current = std::ptr::eq(sender, &**net_kernel).then(|| p.as_ptr());
-                // {auto_connect, Node, DHandle} with the erts_build_dhandle {ConnId, MagicRef}
-                // handle, in `erts_alloc_message_heap(net_kernel, &nk_locks, ..)`.
-                Message::alloc_message_heap(
-                    net_kernel,
-                    current,
-                    sender.pid().into(),
-                    4 + node_tables::ERTS_DHANDLE_SIZE,
-                    |hp| {
-                        let dhandle = node_tables::erts_build_dhandle(hp, dep, conn_id);
-                        TermBuilder::new(hp).tuple3(
-                            crate::atom_cache::put("auto_connect"),
-                            Term::atom(dep.sysname),
-                            dhandle,
-                        )
-                    },
-                    |mp, locks| {
-                        crate::erts_queue_proc_message(
-                            esdp,
-                            sender,
-                            net_kernel,
-                            locks | crate::ERTS_PROC_LOCK_MSGQ,
-                            mp,
-                            Some(&mut msgq),
-                        );
-                    },
-                );
-            })
+    // `net_kernel = erts_whereis_process(proc, proc_locks, am_net_kernel, nk_locks, 0)`
+    // with `nk_locks = ERTS_PROC_LOCK_MSGQ`.
+    let queued = global_atoms().get("net_kernel").and_then(|name| {
+        crate::register::erts_whereis_process(name, |net_kernel| {
+            let mut msgq = net_kernel.erts_proc_lock_msgq();
+            // `if (proc == net_kernel) nk_locks |= ERTS_PROC_LOCK_MAIN`.
+            let mut rp_locks = if std::ptr::eq(sender, &**net_kernel) {
+                crate::ERTS_PROC_LOCK_MAIN
+            } else {
+                0
+            };
+            // {auto_connect, Node, DHandle} with the erts_build_dhandle {ConnId, MagicRef}
+            // handle, in `erts_alloc_message_heap(net_kernel, &nk_locks, ..)`.
+            let sz = 4 + node_tables::ERTS_DHANDLE_SIZE;
+            let (mut mp, mut hp) = crate::erts_alloc_message_heap(net_kernel, &mut rp_locks, sz);
+            let msg = hp.build(&mut mp, sz, |hp| {
+                let dhandle = node_tables::erts_build_dhandle(hp, dep, conn_id);
+                TermBuilder::new(hp).tuple3(
+                    crate::atom_cache::put("auto_connect"),
+                    Term::atom(dep.sysname),
+                    dhandle,
+                )
+            });
+            mp.message_words_mut()
+                .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+            crate::erts_queue_proc_message(sender, net_kernel, rp_locks, mp, msg, Some(&mut msgq));
+            drop(hp);
         })
-    };
-    let queued = crate::erts_proc_sched_data_ref(sender, esdp_queue)
-        .expect("a distribution sender runs on a scheduler");
+    });
     if queued.is_none() {
         abort_pending_connection_locally(dep, conn_id);
         return false;
@@ -2417,7 +2412,7 @@ pub(crate) fn spawn_reply_tag_of(info: crate::proc_create::ProcessMonitorRef<'_>
 /// spawn-pending monitor), OTP-29.1.1.
 pub(crate) fn spawn_down_message(
     p: &mut crate::CP<'_>,
-    state: u32,
+    state: arinsal_term::PsFlg,
     info: crate::proc_create::ProcessMonitorRef<'_>,
     reference: Term,
     reason: Term,
@@ -2440,13 +2435,17 @@ pub(crate) fn spawn_down_message(
     let tag = spawn_reply_tag_of(info);
     // hsz = 5 (4-tuple) + reference, plus the tag.
     let hsz = 5 + arinsal_term::size_object(reference) + arinsal_term::size_object(tag);
-    match crate::process::erts_alloc_message_heap(p.process(), state, hsz) {
-        None => crate::erts_alloc_message_term(build(p.heap_mut(), tag, reference, reason)),
-        Some(mut heap) => {
-            let tuple = build(&mut heap, tag, reference, reason);
-            crate::process::Message::from_heap_block(tuple, heap)
-        }
-    }
+    // `mp = erts_alloc_message_heap(c_p, &locks, hsz, &hp, &ohp)`, MAIN held.
+    let c_p = p.proc_ptr();
+    let mut locks = crate::ERTS_PROC_LOCK_MAIN;
+    let mut state = state;
+    let (mut mp, mut hp) =
+        crate::erl_message::erts_alloc_message_heap_state(&c_p, &mut state, &mut locks, hsz);
+    let msg = hp.build(&mut mp, hsz, |heap| build(heap, tag, reference, reason));
+    drop(hp);
+    // `ERL_MESSAGE_TERM(mp) = TUPLE4(hp, tag, ref, am_error, reason)`.
+    mp.message_words_mut().term = msg;
+    mp
 }
 
 /// `erts_dist_pend_spawn_exit_delete(&mdp->u.target)`: take the target half of `origin` out of
@@ -2991,8 +2990,7 @@ pub(crate) fn erts_is_this_node_alive() -> bool {
         return true;
     }
     let mut tmp_heap = [0u64; 3];
-    let dyn_name_key = arinsal_term::tuple2_at(
-        tmp_heap.as_mut_ptr(),
+    let dyn_name_key = arinsal_term::raw::Uninit::from(&mut tmp_heap[..]).tuple2_at(
         Term::atom(arinsal_term::atoms::ERTS_INTERNAL),
         Term::atom(arinsal_term::atoms::DYNAMIC_NODE_NAME),
     );
@@ -3295,10 +3293,17 @@ fn free_de_out_queues(dep: &node_tables::DistEntry, mut obuf: ErtsDistOutputQueu
 /// `c_p` is the sending process, if any, holding MAIN.
 // Port of erts/emulator/beam/dist.c:3191 (notify_dist_data), OTP-29.1.1.
 pub(crate) fn notify_dist_data(c_p: Option<&crate::CP<'_>>, pid: Pid) {
-    let queue = |esdp: &crate::ErtsSchedulerData, rp: &crate::ProcRef, rp_locks| {
-        let mut mp = crate::erts_alloc_message_term(Term::atom(arinsal_term::atoms::DIST_DATA));
-        mp.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
-        crate::erts_queue_message(esdp, rp, rp_locks, mp);
+    let queue = |_: &crate::ErtsSchedulerData, rp: &crate::ProcRef, rp_locks| {
+        let mp = crate::erts_alloc_message(0);
+        let msg = Term::atom(arinsal_term::atoms::DIST_DATA);
+        crate::erts_queue_message(
+            rp,
+            rp_locks,
+            mp,
+            msg,
+            Term::atom(arinsal_term::atoms::SYSTEM),
+            None,
+        );
     };
     crate::erts_get_scheduler_data(|esdp| {
         debug_assert!(esdp.as_normal().is_some());

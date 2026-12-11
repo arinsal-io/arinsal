@@ -86,7 +86,7 @@ pub(crate) fn erts_bif_prep_trap_export(
     abi.i = crate::beam_jit_main::beam_bif_export_trap();
     abi.arity = arity;
     abi.exc.freason = arinsal_term::exc::TRAP;
-    abi.current = std::ptr::from_ref(&entry.info.mfa).cast();
+    abi.current = std::ptr::from_ref(&entry.info.mfa);
 }
 
 /// `ERTS_BIF_PREP_TRAP0..4(Ret, Trap, Proc, A0..)`: prepare the trap export and return
@@ -209,7 +209,7 @@ pub(crate) fn bif_error_trapped(
 ) -> Term {
     let abi = &mut c_p.heap_mut().abi;
     abi.exc.freason = freason;
-    abi.current = std::ptr::from_ref(&bif.info.mfa).cast();
+    abi.current = std::ptr::from_ref(&bif.info.mfa);
     for (index, arg) in args.iter().copied().enumerate() {
         crate::bif_table::set_bif_arg(reg, index, arg);
     }
@@ -754,15 +754,11 @@ fn group_leader_2(p: &mut crate::CP<'_>, leader: Term, target: Term) -> Term {
 // Port of erts/emulator/beam/bif.c:4861 (erts_set_group_leader), OTP-29.1.1.
 pub(crate) fn erts_set_group_leader(p: &mut crate::CP<'_>, leader: Term) -> bool {
     use crate::psflg;
-    let state = p
-        .heap_mut()
-        .abi
-        .state
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if state & psflg::EXITING != 0 {
+    let state = p.heap_mut().abi.state.read_nob();
+    if state.intersects(psflg::EXITING) {
         return false;
     }
-    let leader = if state & psflg::DIRTY_RUNNING == 0 {
+    let leader = if !state.intersects(psflg::DIRTY_RUNNING) {
         if leader.is_immed() {
             leader
         } else {
@@ -1166,7 +1162,7 @@ fn do_send(
                     } else {
                         0
                     };
-                    p.erts_send_message(esdp, receiver, receiver_locks, msg);
+                    p.erts_send_message(receiver, receiver_locks, msg);
                 });
             });
         }
@@ -1264,7 +1260,7 @@ fn do_send(
                                 } else {
                                     0
                                 };
-                            p.erts_send_message(esdp, receiver, receiver_locks, msg);
+                            p.erts_send_message(receiver, receiver_locks, msg);
                         }
                     })
                 })
@@ -1352,9 +1348,8 @@ fn do_send(
     }
     if p.process()
         .proc_state()
-        .load(std::sync::atomic::Ordering::Relaxed)
-        & crate::psflg::EXITING
-        != 0
+        .read_nob()
+        .intersects(crate::psflg::EXITING)
     {
         p.heap_mut().abi.catches = 0;
         return SEND_USER_ERROR;
@@ -1662,6 +1657,13 @@ fn link_opt(p: &mut crate::CP<'_>, other: Term, opts: Term) -> Term {
         }
         return ok;
     }
+    // `is_external_port(other) && external_port_dist_entry(other) == erts_this_dist_entry`.
+    if other.classify() == arinsal_term::TermKind::Port
+        && let Some(dep) = crate::node_tables::external_dist_entry(other)
+        && dep.is_this()
+    {
+        return link_old_local_port(p, dep.sysname, me, other, priority);
+    }
     let Some(dep) = (other.classify() == arinsal_term::TermKind::Pid)
         .then(|| crate::node_tables::external_dist_entry(other))
         .flatten()
@@ -1672,6 +1674,54 @@ fn link_opt(p: &mut crate::CP<'_>, other: Term, opts: Term) -> Term {
         return link_old_local_pid(p, dep.sysname, me, other, priority);
     }
     crate::dist::link_remote(p, &dep, other, priority)
+}
+
+// Port of erts/emulator/beam/bif.c (link_opt: is_external_port(other) &&
+// external_port_dist_entry(other) == erts_this_dist_entry), OTP-29.1.1.
+#[cold]
+#[inline(never)]
+fn link_old_local_port(
+    p: &mut crate::CP<'_>,
+    nodename: arinsal_term::Atom,
+    me: Pid,
+    other: Term,
+    priority: bool,
+) -> Term {
+    if !p.process().trap_exit() {
+        return link_no_proc(p);
+    }
+    let (mut link, dist_half) = p.links_mut().lookup_create_external(
+        crate::monitor_link::node_type::LINK_DIST_PORT,
+        me.into(),
+        other,
+    );
+    let created = dist_half.is_some();
+    let before = !created && link.view().is_priority();
+    link.set_priority(priority);
+    if let Some(dist_half) = dist_half {
+        // `elnk->dist` stays NULL: the link is released whole (erts_link_release_both) by
+        // the noproc exit signal, unlink/1 or process exit.
+        std::mem::forget(dist_half);
+    }
+    // An existing link that is not unlinking sends nothing (`goto done`).
+    let send = created || link.view().unlinking() != 0;
+    if !created && send {
+        link.set_unlinking(0);
+    }
+    if send {
+        // erts_proc_sig_send_dist_link_exit(erts_this_dist_entry, other, c_p->common.id,
+        // NULL, NULL, am_noproc, NIL).
+        crate::process::erts_proc_sig_send_dist_link_exit(
+            nodename,
+            other,
+            me.into(),
+            None,
+            Term::atom(atoms::NOPROC),
+            Term::NIL,
+        );
+    }
+    link_prio_item_change(p, before, priority);
+    Term::atom(atoms::TRUE)
 }
 
 // Port of erts/emulator/beam/bif.c (link_opt: dep == erts_this_dist_entry), OTP-29.1.1.
@@ -1832,13 +1882,40 @@ fn unlink(p: &mut crate::CP<'_>, other: Term, me: Pid) -> Term {
     match external(other, false, false) {
         External::Remote(node) => crate::dist::unlink_remote(p, &node, other),
         External::ThisNode => true_term,
-        // is_external_port of this node: the link is released; links to remote ports are not
-        // supported.
         External::No => match external(other, false, true) {
-            External::ThisNode => true_term,
+            External::ThisNode => unlink_old_local_port(p, other),
+            // Links to remote ports are not supported.
             _ => erts_bif_prep_error(p, arinsal_term::exc::EXC_BADARG),
         },
     }
+}
+
+/// `unlink/1` of an external port of this node: the link (whose noproc exit signal is
+/// pending) is removed and released whole.
+// Port of erts/emulator/beam/bif.c (unlink_1: is_external_port(BIF_ARG_1) &&
+// external_port_dist_entry(BIF_ARG_1) == erts_this_dist_entry), OTP-29.1.1.
+// erts releases both halves (erts_link_release_both) but leaves the freed link in
+// ERTS_P_LINKS; a later link/1, unlink/1 or process_info(links) of the same port reads the
+// freed node and erl 29.1.1 crashes (SIGSEGV). The link is taken out of the tree
+// (erts_link_tree_delete) before the release, as every other release of a tree link in erts.
+#[cold]
+#[inline(never)]
+fn unlink_old_local_port(p: &mut crate::CP<'_>, other: Term) -> Term {
+    let (links, heap, psd) = p.links_rootset_mut();
+    if let Some(link) = links.remove_external(other) {
+        // unlink_clear_prio.
+        if link.view().is_priority() {
+            Process::prio_item_deleted(
+                &mut heap.abi.sig_qs,
+                psd,
+                crate::receive::PrioItemType::Link,
+            );
+        }
+        // erts_link_to_other + erts_link_release_both: no dist record, both halves go.
+        let deleted = link.dist_delete_other();
+        link.release_external(deleted);
+    }
+    Term::atom(atoms::TRUE)
 }
 
 /// `exit/2`.
@@ -3488,7 +3565,11 @@ pub(crate) fn erts_schedule_bif(
     let (set, dbif, ibif) = match sched_type {
         SchedulerType::DirtyCpu => (psflg::DIRTY_CPU_PROC, bif as usize, 0),
         SchedulerType::DirtyIo => (psflg::DIRTY_IO_PROC, bif as usize, 0),
-        SchedulerType::Normal => (0, crate::bif_table::bif!(call_bif), bif as usize),
+        SchedulerType::Normal => (
+            arinsal_term::PsFlg::EMPTY,
+            crate::bif_table::bif!(call_bif),
+            bif as usize,
+        ),
     };
     let (module, func, argc) = if argc < 0 {
         // Reschedule original call.
@@ -3544,7 +3625,7 @@ pub(crate) fn erts_schedule_bif(
         // erts_nfunc_schedule: `esdp = erts_proc_sched_data(c_p)`,
         // `reg = esdp->registers->x_reg_array.d`.
         let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
-        let current = p.heap().abi.current.cast::<arinsal_term::ErtsCodeMfa>();
+        let current = p.heap().abi.current;
         let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(p.psd_mut(), mfa.arity).as_ptr();
         let first = (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| {
             (
@@ -3637,10 +3718,8 @@ pub(crate) fn erts_call_dirty_bif<'p>(
     let bf = crate::bif_table::bif_at(ep.trampoline.dfunc);
     // `c_p->arity` / `nep->argc` after erts_nfunc_schedule; `reg` is `esdp->registers`.
     // erts_atomic32_read_band_mb(&c_p->state, ~(DIRTY_CPU_PROC | DIRTY_IO_PROC)).
-    c_p.state().fetch_and(
-        !(crate::psflg::DIRTY_CPU_PROC | crate::psflg::DIRTY_IO_PROC),
-        std::sync::atomic::Ordering::SeqCst,
-    );
+    c_p.state()
+        .read_band_mb(!(crate::psflg::DIRTY_CPU_PROC | crate::psflg::DIRTY_IO_PROC));
     let mut shadow = crate::erl_nfunc_sched::erts_make_dirty_shadow_proc(sched, &c_p);
     crate::raw::dirty_shadow::dirty_bif_call_state(&mut shadow.c_p(), &c_p);
     // erts_proc_unlock(c_p, ERTS_PROC_LOCK_MAIN).
@@ -3656,8 +3735,7 @@ pub(crate) fn erts_call_dirty_bif<'p>(
     // erts_proc_lock(c_p, ERTS_PROC_LOCK_MAIN).
     let mut main = process.lock_main();
     let mut c_p = crate::process::CP::new(process, &mut main);
-    let exiting =
-        c_p.state().load(std::sync::atomic::Ordering::Acquire) & crate::psflg::EXITING != 0;
+    let exiting = c_p.state().read_acqb().intersects(crate::psflg::EXITING);
     if !exiting {
         crate::process::erts_dirty_sched_x_reg_array(|reg| {
             let ep = crate::erl_nfunc_sched::nfunc_at(nep);

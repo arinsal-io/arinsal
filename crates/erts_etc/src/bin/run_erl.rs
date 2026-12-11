@@ -1,5 +1,7 @@
 // Port of erts/etc/unix/run_erl.c and run_erl.h, OTP-29.1.1.
 
+#![allow(clippy::let_underscore_must_use)]
+
 #[path = "../raw_os.rs"]
 #[allow(dead_code)]
 mod raw;

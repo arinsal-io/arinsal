@@ -51,8 +51,11 @@ fn with_port_receiver<R>(
     deliver: impl FnOnce(&crate::ProcRef) -> R,
 ) -> Option<R> {
     let live = |receiver: &crate::ProcRef| {
-        (receiver.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING == 0)
-            .then(|| deliver(receiver))
+        (!receiver
+            .proc_state()
+            .read_acqb()
+            .intersects(crate::psflg::EXITING))
+        .then(|| deliver(receiver))
     };
     if arinsal_erts_process::erts_get_scheduler_id() != 0 {
         scheduler.with_proc_lookup_raw(to, live).flatten()
@@ -105,17 +108,23 @@ pub(crate) fn deliver_data(
             let data = builder.tuple2(Term::atom(arinsal_term::atoms::DATA), list);
             builder.tuple2(port_term, data)
         };
-        if trace_send {
-            let node = Message::alloc_message_fragment(port_term, need, false, |fragment| {
-                fragment.build_message_heap(build)
-            });
-            trace_port_send(*port, owner, node.message_words().term, true);
-            scheduler.erts_queue_message(receiver, 0, node);
+        // `erts_alloc_message_heap(trace_send ? NULL : rp, &rp_locks, need, ..)`: no receiver
+        // selects a message buffer.
+        let mut rp_locks = 0;
+        let (mut mp, mut hp) = if trace_send {
+            (
+                crate::erl_message::in_message_fragment(need, false),
+                crate::MessageHp::InMessage,
+            )
         } else {
-            Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
-                scheduler.erts_queue_message(receiver, locks, node);
-            });
+            crate::erts_alloc_message_heap(receiver, &mut rp_locks, need)
+        };
+        let msg = hp.build(&mut mp, need, build);
+        if trace_send {
+            trace_port_send(*port, owner, msg, true);
         }
+        crate::erts_queue_message(receiver, rp_locks, mp, msg, port_term, None);
+        drop(hp);
     });
 }
 
@@ -201,17 +210,23 @@ pub(crate) fn deliver_vec(
             let data = builder.tuple2(Term::atom(arinsal_term::atoms::DATA), list);
             builder.tuple2(port_term, data)
         };
-        if trace_send {
-            let node = Message::alloc_message_fragment(port_term, need, false, |fragment| {
-                fragment.build_message_heap(build)
-            });
-            trace_port_send(*port, owner, node.message_words().term, true);
-            scheduler.erts_queue_message(receiver, 0, node);
+        // `erts_alloc_message_heap(trace_send ? NULL : rp, &rp_locks, need, ..)`: no receiver
+        // selects a message buffer.
+        let mut rp_locks = 0;
+        let (mut mp, mut hp) = if trace_send {
+            (
+                crate::erl_message::in_message_fragment(need, false),
+                crate::MessageHp::InMessage,
+            )
         } else {
-            Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
-                scheduler.erts_queue_message(receiver, locks, node);
-            });
+            crate::erts_alloc_message_heap(receiver, &mut rp_locks, need)
+        };
+        let msg = hp.build(&mut mp, need, build);
+        if trace_send {
+            trace_port_send(*port, owner, msg, true);
         }
+        crate::erts_queue_message(receiver, rp_locks, mp, msg, port_term, None);
+        drop(hp);
     });
 }
 
@@ -243,19 +258,21 @@ pub(crate) fn deliver_term(
     let mut checked = Some(checked);
     if let Some(result) = with_port_receiver(scheduler, target, |receiver| {
         let checked = checked.take().expect("one receiver lookup");
-        let built = Message::factory_message_create(
+        let mut rp_locks = 0;
+        let Some((mp, msg, hp)) = Message::erts_factory_message_create(
             (!trace_send).then_some(receiver),
-            from,
+            &mut rp_locks,
             checked.need,
             |heap| drv_term::build(spec, checked, heap).ok(),
-            |node, locks| {
-                if trace_send {
-                    trace_port_send(*port, target, node.message_words().term, true);
-                }
-                scheduler.erts_queue_message(receiver, locks, node);
-            },
-        );
-        if built { 1 } else { -1 }
+        ) else {
+            return -1;
+        };
+        if trace_send {
+            trace_port_send(*port, target, msg, true);
+        }
+        crate::erts_queue_message(receiver, rp_locks, mp, msg, from, None);
+        drop(hp);
+        1
     }) {
         return result;
     }
@@ -590,34 +607,36 @@ fn reply_io_bytes(
         let (mut input, mut output) = esdp.io.read();
         // Only the requester's own scheduler holds its main lock (`rp_locks`) and adds the
         // counts of threads without scheduler data.
-        let current = if req.sched_id == sched_id {
+        let mut rp_locks = 0;
+        if req.sched_id == sched_id {
             input = input.wrapping_add(BYTES_IN.load(Ordering::Relaxed));
             output = output.wrapping_add(BYTES_OUT.load(Ordering::Relaxed));
-            requester
-        } else {
-            None
-        };
+            if requester.is_some() {
+                rp_locks = crate::ERTS_PROC_LOCK_MAIN;
+            }
+        }
         // hsz = 5 /* 4-tuple */ + ERTS_REF_THING_SIZE (3 words) + erts_bld_uint64(NULL, &hsz,
         // ..): a one-digit bignum (2 words) above MAX_SMALL.
         let big = |value: u64| 2 * usize::from(value > arinsal_term::MAX_SMALL as u64);
         let words = 5 + 3 + big(input) + big(output);
         let receiver = rp.proc_ref();
-        Message::alloc_message_heap(
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(receiver, &mut rp_locks, words);
+        let msg = hp.build(&mut mp, words, |heap| {
+            let reference = Term::local_ref(heap, req.refn);
+            let mut builder = TermBuilder::new(heap);
+            let ein = builder.int_from_u64(input);
+            let eout = builder.int_from_u64(output);
+            let sched = Term::small(sched_id as i64).expect("scheduler id is a small integer");
+            builder.tuple4(reference, sched, ein, eout)
+        });
+        crate::erts_queue_message(
             receiver,
-            current,
+            rp_locks,
+            mp,
+            msg,
             Term::atom(arinsal_term::atoms::SYSTEM),
-            words,
-            |heap| {
-                let reference = Term::local_ref(heap, req.refn);
-                let mut builder = TermBuilder::new(heap);
-                let ein = builder.int_from_u64(input);
-                let eout = builder.int_from_u64(output);
-                let sched = Term::small(sched_id as i64).expect("scheduler id is a small integer");
-                builder.tuple4(reference, sched, ein, eout)
-            },
-            |node, locks| {
-                crate::erts_queue_message(esdp, receiver, locks, node);
-            },
+            None,
         );
+        drop(hp);
     });
 }

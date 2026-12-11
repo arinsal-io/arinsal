@@ -15,7 +15,6 @@ pub(crate) mod raw;
 use crate::Pid;
 use crate::erl_process::timer::{access_btm, parse_timeout_pos, setup_bif_timer};
 use crate::natives::bif::{badarg_ext, erts_bif_prep_error, erts_bif_prep_trap_ret};
-use crate::process::Message;
 use crate::twheel::TIMER_WHEEL_MSEC;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::message::MessageHeapBuilder;
@@ -259,12 +258,11 @@ fn access_sched_local_btm(
         }
         if let Some(rp) = rp {
             if !asynchronous {
-                send_sync_info(esdp, rp.proc_ref(), rrefn, info, time_left);
+                send_sync_info(rp.proc_ref(), rrefn, info, time_left);
             } else {
                 send_async_info(
-                    esdp,
                     rp.proc_ref(),
-                    None,
+                    0,
                     REF_THING_SIZE,
                     |hp| Term::local_ref(hp, trefn),
                     cancel,
@@ -348,31 +346,28 @@ const REF_THING_SIZE: usize = 3;
 
 /// `send_sync_info`: `{Rref, Result}` from `am_clock_service`, built for the receiver.
 // Port of erts/emulator/beam/erl_hl_timer.c (send_sync_info), OTP-29.1.1.
-fn send_sync_info(
-    esdp: &crate::ErtsSchedulerData,
-    proc: &crate::ProcRef,
-    refn: [u32; 3],
-    info: bool,
-    time_left: Option<u64>,
-) {
+fn send_sync_info(proc: &crate::ProcRef, refn: [u32; 3], info: bool, time_left: Option<u64>) {
     let result = if info {
         return_info(time_left)
     } else {
         Term::atom(atoms::OK)
     };
-    Message::alloc_message_heap(
+    let sz = 3 + REF_THING_SIZE;
+    let mut rp_locks = 0;
+    let (mut mp, mut hp) = crate::erts_alloc_message_heap(proc, &mut rp_locks, sz);
+    let msg = hp.build(&mut mp, sz, |hp| {
+        let reference = Term::local_ref(hp, refn);
+        arinsal_term::TermBuilder::new(hp).tuple2(reference, result)
+    });
+    crate::erts_queue_message(
         proc,
-        None,
+        rp_locks,
+        mp,
+        msg,
         Term::atom(atoms::CLOCK_SERVICE),
-        3 + REF_THING_SIZE,
-        |hp| {
-            let reference = Term::local_ref(hp, refn);
-            arinsal_term::TermBuilder::new(hp).tuple2(reference, result)
-        },
-        |mp, locks| {
-            crate::erts_queue_message(esdp, proc, locks, mp);
-        },
+        None,
     );
+    drop(hp);
 }
 
 /// `send_async_info`: `{cancel_timer | read_timer, Ref, Result}` from `am_clock_service`,
@@ -380,9 +375,8 @@ fn send_sync_info(
 /// `STORE_NC` of a reference of `ref_words` words.
 // Port of erts/emulator/beam/erl_hl_timer.c (send_async_info), OTP-29.1.1.
 fn send_async_info(
-    esdp: &crate::ErtsSchedulerData,
     proc: &crate::ProcRef,
-    current: Option<*mut crate::Process>,
+    initial_locks: crate::ErtsProcLocks,
     ref_words: usize,
     store_ref: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Term,
     cancel: bool,
@@ -394,19 +388,22 @@ fn send_async_info(
         atoms::READ_TIMER
     });
     let result = return_info(time_left);
-    Message::alloc_message_heap(
+    let sz = 4 + ref_words;
+    let mut rp_locks = initial_locks;
+    let (mut mp, mut hp) = crate::erts_alloc_message_heap(proc, &mut rp_locks, sz);
+    let msg = hp.build(&mut mp, sz, |hp| {
+        let reference = store_ref(hp);
+        arinsal_term::TermBuilder::new(hp).tuple3(tag, reference, result)
+    });
+    crate::erts_queue_message(
         proc,
-        current,
+        rp_locks,
+        mp,
+        msg,
         Term::atom(atoms::CLOCK_SERVICE),
-        4 + ref_words,
-        |hp| {
-            let reference = store_ref(hp);
-            arinsal_term::TermBuilder::new(hp).tuple3(tag, reference, result)
-        },
-        |mp, locks| {
-            crate::erts_queue_message(esdp, proc, locks, mp);
-        },
+        None,
     );
+    drop(hp);
 }
 
 /// `send_async_info(c_p, ERTS_PROC_LOCK_MAIN, tref, ..)`.
@@ -419,19 +416,15 @@ fn send_async_info_self(
     cancel: bool,
     time_left: Option<u64>,
 ) -> Term {
-    crate::erts_proc_sched_data(p, |p, esdp| {
-        let c_p = p.proc_ptr();
-        send_async_info(
-            esdp,
-            &c_p,
-            Some(c_p.ptr().as_non_null().as_ptr()),
-            arinsal_term::size_object(tref),
-            |hp| arinsal_term::copy_term(tref, hp),
-            cancel,
-            time_left,
-        );
-    })
-    .expect("BIF timer runs on a normal scheduler");
+    let c_p = p.proc_ptr();
+    send_async_info(
+        &c_p,
+        crate::ERTS_PROC_LOCK_MAIN,
+        arinsal_term::size_object(tref),
+        |hp| arinsal_term::copy_term(tref, hp),
+        cancel,
+        time_left,
+    );
     Term::atom(atoms::OK)
 }
 

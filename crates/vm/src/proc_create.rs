@@ -91,7 +91,10 @@ impl Process {
 // saved-calls branch), OTP-29.1.1.
 pub(crate) fn erts_current_reductions(c_p: &Process, p: &Process) -> i64 {
     if !std::ptr::eq(c_p, p)
-        || c_p.proc_state().load(std::sync::atomic::Ordering::Relaxed) & crate::psflg::RUNNING == 0
+        || !c_p
+            .proc_state()
+            .read_nob()
+            .intersects(crate::psflg::RUNNING)
     {
         return 0;
     }
@@ -154,7 +157,22 @@ pub struct Process {
     /// The first member of the process is the fixed native ABI prefix.
     pub heap: ProcessHeap,
 }
-const _: () = assert!(std::mem::offset_of!(Process, heap) == 0);
+const _: () = assert!(std::mem::offset_of!(Process, heap.abi) == 0);
+
+impl Process {
+    /// `p` as the `struct process` the layers below the VM name (`p->next`, `u.real_proc`).
+    #[inline(always)]
+    pub(crate) const fn abi_ptr(p: *mut Process) -> *mut arinsal_term::NativeAbi {
+        p.cast()
+    }
+
+    /// The process whose `struct process` is `abi`: `abi_ptr` reversed, as the prefix sits at
+    /// offset zero.
+    #[inline(always)]
+    pub(crate) const fn from_abi_ptr(abi: *mut arinsal_term::NativeAbi) -> *mut Process {
+        abi.cast()
+    }
+}
 
 pub use crate::monitor_link::{DistOrigin, MonitorInfo, OriginMonitor};
 
@@ -188,7 +206,7 @@ pub(crate) fn port_link(port: arinsal_term::Term) -> crate::monitor_link::Link {
 
 /// `ERTS_STC_FLG_SYSTEM_PROC` (erl_process.h): a process spawned by `erl_spawn_system_process`
 /// (`SPO_SYSTEM_PROC`); its termination brings the node down (erl_process.c:14186).
-pub(crate) const ERTS_STC_FLG_SYSTEM_PROC: u32 = 1 << 0;
+pub(crate) use arinsal_term::ERTS_STC_FLG_SYSTEM_PROC;
 
 impl Process {
     /// Bind `def_arg_reg` and `arg_reg` to the erts prefix of this process block.

@@ -7,7 +7,7 @@ use arinsal_difftest::{CallResult, CompareMode, RefErl, compare};
 
 const SOURCE: &str = r#"
 -module(link_exit_bif).
--export([run/0, old_local/0]).
+-export([run/0, old_local/0, old_local_port/0]).
 
 %% Runs in a fresh process: the caller's trap_exit and leftover messages stay out of it.
 run() ->
@@ -69,6 +69,34 @@ old_local() ->
         true = erlang:link(Old, [priority]),
         Priority = take_link_messages(2, Self, Old),
         exit({Untrapped, Trapped, Ordered, lists:member(Old, Links), Priority})
+    end).
+
+%% bif.c link_opt / unlink_1 of an external port of an old incarnation of this node. Cases
+%% that unlink such a link while its noproc exit is still queued are left out: erl 29.1.1
+%% frees the link without removing it from the link tree and then crashes.
+old_local_port() ->
+    outcome(fun() ->
+        [Port | _] = erlang:ports(),
+        Encoded = term_to_binary(Port, [{minor_version, 2}]),
+        PrefixSize = byte_size(Encoded) - 4,
+        <<Prefix:PrefixSize/binary, Creation:32>> = Encoded,
+        Old = binary_to_term(<<Prefix/binary, (Creation bxor 1):32>>),
+        true = node(Old) =:= node(),
+        true = Old =/= Port,
+        process_flag(trap_exit, false),
+        Untrapped = catching(fun() -> link(Old) end),
+        UnlinkUntrapped = unlink(Old),
+        process_flag(trap_exit, true),
+        Trapped = link(Old),
+        {links, Before} = process_info(self(), links),
+        Again = link(Old),
+        First = receive {'EXIT', Old, Why} -> {exit, Why} after 1000 -> timeout end,
+        {links, After} = process_info(self(), links),
+        Unlink = unlink(Old),
+        Priority = erlang:link(Old, [priority]),
+        Second = receive {'EXIT', Old, Why2} -> {exit, Why2} after 1000 -> timeout end,
+        exit({Untrapped, UnlinkUntrapped, Trapped, lists:member(Old, Before), Again, First,
+              lists:member(Old, After), Unlink, Priority, Second, msgs()})
     end).
 
 take_link_messages(0, _, _) -> [];
@@ -163,6 +191,11 @@ fn link_exit_bifs_match_otp() {
 #[test]
 fn link_exit_from_old_local_incarnation_matches_otp() {
     compare_call("old_local");
+}
+
+#[test]
+fn link_to_old_local_incarnation_port_matches_otp() {
+    compare_call("old_local_port");
 }
 
 fn compare_call(function: &str) {

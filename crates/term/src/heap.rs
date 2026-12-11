@@ -2,6 +2,11 @@
 //! Heap factory port of `erts/emulator/beam/erl_message.c`, OTP-29.1.1.
 use crate::bignum::{finish_result, normalized_integer_at, small_from_digits};
 use crate::bits::RefcBinary;
+use crate::erl_proc_sig_queue::ErtsRecvMarkerBlock;
+use crate::erl_process_h::{
+    ERTS_STC_FLG_SHADOW_PROC, ErtsPsState, ErtsPxsState, PFlags, StcFlags, pflags,
+};
+use crate::message::{ErtsMessageRef, InqField};
 use crate::raw::{BinRef, OffHeapHeader, Uninit, halloc_uninit, with_bignum_digits};
 use crate::record::RecordSnapshot;
 use crate::record_table::RecordLayout;
@@ -11,12 +16,12 @@ use crate::{
 };
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use std::cell::UnsafeCell;
+use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 
 #[allow(unsafe_code)]
 mod raw;
-pub use raw::{
+use raw::{
     map1_at, map2_at, map3_at, neg_bignum_prefix_at, pos_bignum_prefix_at, tuple2_at, tuple3_at,
     tuple4_at,
 };
@@ -38,6 +43,22 @@ pub fn flat_key_cmp(a: Term, b: Term) -> isize {
 pub trait HeapAlloc {
     /// Reserve contiguous words, or return `None` so the caller can collect.
     fn alloc(&mut self, words: usize) -> Option<*mut u64>;
+
+    /// Reserve a contiguous block for typed term construction.
+    // Port of erts/emulator/beam/erl_vm.h (HAlloc), OTP-29.1.1.
+    #[inline]
+    fn halloc(&mut self, words: usize) -> Uninit<'_> {
+        let hp = self.alloc_halloc(words);
+        Uninit::from_allocation(self, hp, words)
+    }
+
+    /// Reserve a block with additional space available for subsequent writes.
+    // Port of erts/emulator/beam/erl_vm.h (HAllocX), OTP-29.1.1.
+    #[inline]
+    fn halloc_with_extra(&mut self, words: usize, extra: usize) -> Uninit<'_> {
+        let hp = self.alloc_halloc_with_extra(words, extra);
+        Uninit::from_allocation(self, hp, words)
+    }
     /// Reserve words with the `HAlloc` cursor check used by native term construction.
     ///
     /// Port of `HAlloc` in `erts/emulator/beam/erl_vm.h`, OTP-29.1.1.
@@ -557,6 +578,30 @@ impl<'a, H: HeapAlloc + ?Sized> HeapReservation<'a, H> {
             end,
             mode: ReservationMode::Halloc,
         }
+    }
+
+    /// Reserve a block in a heap fragment and return unused words when closed.
+    // Port of erts/emulator/beam/erl_vm.h (HeapFragOnlyAlloc and HRelease), OTP-29.1.1.
+    #[inline]
+    pub fn fragment_only(heap: &'a mut H, words: usize) -> Self {
+        let cur = heap
+            .alloc_fragment_only(words)
+            .unwrap_or_else(|| allocation_oom(words, 0));
+        Self {
+            heap,
+            start: cur,
+            cur,
+            end: cur.wrapping_add(words),
+            mode: ReservationMode::Halloc,
+        }
+    }
+
+    /// Take words from the preallocated factory block.
+    // Port of erts/emulator/beam/erl_message.c (erts_factory_proc_prealloc_init), OTP-29.1.1.
+    #[inline(always)]
+    pub fn take(&mut self, words: usize) -> Uninit<'_> {
+        let hp = self.bump(words).expect("preallocated heap factory space");
+        Uninit::from_allocation(self, hp, words)
     }
     /// A static factory over the caller's `[hp, end)` block: nothing is allocated.
     ///
@@ -1144,194 +1189,6 @@ impl<H: HeapAlloc + ?Sized> HeapAlloc for HeapReservation<'_, H> {
     }
 }
 
-/// The erts process state word bits (`ERTS_PSFLG_*`).
-// Port of erts/emulator/beam/erl_process.h:1231-1340, OTP-29.1.1.
-pub mod psflg {
-    /// `ERTS_PSFLGS_ZERO_BIT_OFFSET`: three two-bit priority fields precede the flags.
-    const ZERO_BIT_OFFSET: u32 = 3 * 2;
-    const fn bit(n: u32) -> u32 {
-        1 << (ZERO_BIT_OFFSET + n)
-    }
-    /// `ERTS_PSFLG_IN_PRQ_MAX`/`HIGH`/`NORMAL`/`LOW`: the process has an entry in that priority
-    /// queue (its own struct or a proxy).
-    pub const IN_PRQ_MAX: u32 = bit(0);
-    /// See [`IN_PRQ_MAX`].
-    pub const IN_PRQ_HIGH: u32 = bit(1);
-    /// See [`IN_PRQ_MAX`].
-    pub const IN_PRQ_NORMAL: u32 = bit(2);
-    /// See [`IN_PRQ_MAX`].
-    pub const IN_PRQ_LOW: u32 = bit(3);
-    /// The `IN_PRQ_*` bit of queue 0 (max priority); queue `q` is this shifted left by `q`.
-    pub const IN_PRQ_OFFSET_BIT: u32 = IN_PRQ_MAX;
-    /// `ERTS_PSFLGS_PRIO_MASK`: one two-bit priority field.
-    pub const PRIO_MASK: u32 = 3;
-    /// `ERTS_PSFLGS_ACT_PRIO_OFFSET`: the actual priority, the user priority possibly elevated
-    /// by pending system tasks.
-    pub const ACT_PRIO_OFFSET: u32 = 0;
-    /// `ERTS_PSFLGS_ACT_PRIO_MASK`.
-    pub const ACT_PRIO_MASK: u32 = PRIO_MASK << ACT_PRIO_OFFSET;
-    /// `ERTS_PSFLGS_USR_PRIO_OFFSET`: the priority `process_flag(priority, _)` set.
-    pub const USR_PRIO_OFFSET: u32 = 2;
-    /// `ERTS_PSFLGS_USR_PRIO_MASK`.
-    pub const USR_PRIO_MASK: u32 = PRIO_MASK << USR_PRIO_OFFSET;
-    /// `ERTS_PSFLGS_GET_ACT_PRIO`.
-    pub const fn act_prio(state: u32) -> u32 {
-        (state >> ACT_PRIO_OFFSET) & PRIO_MASK
-    }
-    /// `ERTS_PSFLGS_GET_USR_PRIO`.
-    pub const fn usr_prio(state: u32) -> u32 {
-        (state >> USR_PRIO_OFFSET) & PRIO_MASK
-    }
-    /// `ERTS_PSFLGS_GET_PRQ_PRIO`.
-    pub const fn prq_prio(state: u32) -> u32 {
-        (state >> PRQ_PRIO_OFFSET) & PRIO_MASK
-    }
-    /// `ERTS_PSFLGS_IN_PRQ_MASK`.
-    pub const IN_PRQ_MASK: u32 = IN_PRQ_MAX | IN_PRQ_HIGH | IN_PRQ_NORMAL | IN_PRQ_LOW;
-    /// `ERTS_PSFLGS_IN_PRQ_MASK_OFFSET`: the first `IN_PRQ_*` bit.
-    pub const IN_PRQ_OFFSET: u32 = ZERO_BIT_OFFSET;
-    /// `ERTS_PSFLGS_PRQ_PRIO_OFFSET`: the priority queue the process struct itself is in.
-    pub const PRQ_PRIO_OFFSET: u32 = 4;
-    /// `ERTS_PSFLGS_PRQ_PRIO_MASK`.
-    pub const PRQ_PRIO_MASK: u32 = 3 << PRQ_PRIO_OFFSET;
-    /// `ERTS_PSFLG_FREE`.
-    pub const FREE: u32 = bit(4);
-    /// `ERTS_PSFLG_EXITING`.
-    pub const EXITING: u32 = bit(5);
-    /// `ERTS_PSFLG_MSG_SIG_IN_Q`: message signals in the outer signal queue.
-    pub const MSG_SIG_IN_Q: u32 = bit(6);
-    /// `ERTS_PSFLG_ACTIVE`.
-    pub const ACTIVE: u32 = bit(7);
-    /// `ERTS_PSFLG_IN_RUNQ`.
-    pub const IN_RUNQ: u32 = bit(8);
-    /// `ERTS_PSFLG_RUNNING`.
-    pub const RUNNING: u32 = bit(9);
-    /// `ERTS_PSFLG_SUSPENDED`.
-    pub const SUSPENDED: u32 = bit(10);
-    /// `ERTS_PSFLG_GC`: the process is being garbage collected (read by
-    /// `erts_process_state2status`).
-    pub const GC: u32 = bit(11);
-    /// `ERTS_PSFLG_SYS_TASKS`: system tasks are queued on the process.
-    pub const SYS_TASKS: u32 = bit(12);
-    /// `ERTS_PSFLG_NMSG_SIG_IN_Q`: non-message signals in the outer signal queue.
-    pub const NMSG_SIG_IN_Q: u32 = bit(13);
-    /// `ERTS_PSFLG_ACTIVE_SYS`.
-    pub const ACTIVE_SYS: u32 = bit(14);
-    /// `ERTS_PSFLG_RUNNING_SYS`.
-    pub const RUNNING_SYS: u32 = bit(15);
-    /// `ERTS_PSFLG_PROXY`: the struct is a proxy entry, never set on a process struct.
-    pub const PROXY: u32 = bit(16);
-    /// `ERTS_PSFLG_DELAYED_SYS`: delayed (GC) system tasks while GC is disabled.
-    pub const DELAYED_SYS: u32 = bit(17);
-    /// `ERTS_PSFLG_OFF_HEAP_MSGQ`: the message queue is off heap, so a sender builds each
-    /// message in a combined node instead of trying the receiver's heap
-    /// (erl_message.c erts_alloc_message_heap_state).
-    pub const OFF_HEAP_MSGQ: u32 = bit(18);
-    /// `ERTS_PSFLG_SIG_Q`: unhandled signals in the middle signal queue.
-    pub const SIG_Q: u32 = bit(19);
-    /// `ERTS_PSFLG_SIG_IN_Q`: either kind of signal in the outer signal queue.
-    pub const SIG_IN_Q: u32 = MSG_SIG_IN_Q | NMSG_SIG_IN_Q;
-    /// `ERTS_PSFLG_DIRTY_CPU_PROC`: the process has work for a dirty CPU scheduler.
-    pub const DIRTY_CPU_PROC: u32 = bit(20);
-    /// `ERTS_PSFLG_DIRTY_IO_PROC`: the process has work for a dirty I/O scheduler.
-    pub const DIRTY_IO_PROC: u32 = bit(21);
-    /// `ERTS_PSFLG_DIRTY_ACTIVE_SYS`: the process waits for a dirty scheduler to run a system
-    /// task (the dirty GC).
-    pub const DIRTY_ACTIVE_SYS: u32 = bit(22);
-    /// `ERTS_PSFLG_DIRTY_RUNNING_SYS`: a dirty scheduler executes a system task of the process.
-    pub const DIRTY_RUNNING_SYS: u32 = bit(24);
-    /// `ERTS_PSFLGS_DIRTY_WORK`.
-    pub const DIRTY_WORK: u32 = DIRTY_CPU_PROC | DIRTY_IO_PROC | DIRTY_ACTIVE_SYS;
-    /// `ERTS_PSFLG_DIRTY_RUNNING`: the process executes on a dirty scheduler.
-    pub const DIRTY_RUNNING: u32 = bit(23);
-    /// `ERTS_PSFLGS_VOLATILE_HEAP`.
-    pub const VOLATILE_HEAP: u32 = EXITING | DIRTY_RUNNING | DIRTY_RUNNING_SYS;
-
-    /// The initial state of a new process at priority `prio`: user and actual priority.
-    // Port of erts/emulator/beam/erl_process.c:12511 (erl_create_process), OTP-29.1.1.
-    pub const fn initial(prio: u32) -> u32 {
-        (prio << USR_PRIO_OFFSET) | (prio << ACT_PRIO_OFFSET)
-    }
-}
-
-/// Extra process-state bits on `p->xstate` besides the dirty-run-queue `IN_PRQ` bits.
-// Port of erts/emulator/beam/erl_process.h:1390-1415, OTP-29.1.1.
-pub mod pxsflg {
-    /// `ERTS_PXSFLG_MAYBE_SELF_SIGS`: outstanding signals from this process to itself.
-    // Port of erts/emulator/beam/erl_process.h:1404-1406, OTP-29.1.1.
-    pub const MAYBE_SELF_SIGS: u32 = 1 << 8;
-    /// A code modification permission was handed off to this process.
-    pub const HANDOVER_CODE_MOD_PERM: u32 = 1 << 9;
-    /// A code staging permission was handed off to this process.
-    pub const HANDOVER_CODE_STAGE_PERM: u32 = 1 << 10;
-    /// The process is collecting garbage.
-    pub const GC: u32 = 1 << 11;
-}
-
-/// The `c_p->flags` bits (`F_*`).
-// Port of erts/emulator/beam/erl_process.h:1630-1656 (F_*), OTP-29.1.1.
-pub mod pflags {
-    /// Schedule out after a hibernate operation.
-    pub const F_HIBERNATE_SCHED: u32 = 1 << 0;
-    /// In the timer queue.
-    pub const F_INSLPQUEUE: u32 = 1 << 1;
-    /// Timed out.
-    pub const F_TIMO: u32 = 1 << 2;
-    /// The heap grows at the next collection.
-    pub const F_HEAP_GROW: u32 = 1 << 3;
-    /// The next collection is a fullsweep.
-    pub const F_NEED_FULLSWEEP: u32 = 1 << 4;
-    /// The process has created ETS tables.
-    pub const F_USING_DB: u32 = 1 << 5;
-    /// The process is used in distribution (`net_kernel`): its exit runs
-    /// `erts_do_net_exits`.
-    pub const F_DISTRIBUTION: u32 = 1 << 6;
-    /// The process has used the DDLL interface.
-    pub const F_USING_DDLL: u32 = 1 << 7;
-    /// The process has blocked multi-scheduling.
-    pub const F_HAVE_BLCKD_MSCHED: u32 = 1 << 8;
-    /// ETS super user.
-    pub const F_ETS_SUPER_USER: u32 = 1 << 9;
-    /// Force a collection at the next opportunity.
-    pub const F_FORCE_GC: u32 = 1 << 10;
-    /// Collection is disabled.
-    pub const F_DISABLE_GC: u32 = 1 << 11;
-    /// The abandoned heap is in use.
-    pub const F_ABANDONED_HEAP_USE: u32 = 1 << 12;
-    /// Collection is delayed (a receive looks at a message).
-    pub const F_DELAY_GC: u32 = 1 << 13;
-    /// Waiting to change schedulers online.
-    pub const F_SCHDLR_ONLN_WAITQ: u32 = 1 << 14;
-    /// The process has blocked normal multi-scheduling.
-    pub const F_HAVE_BLCKD_NMSCHED: u32 = 1 << 15;
-    /// Delayed delete of the process (dirty exit).
-    pub const F_DELAYED_DEL_PROC: u32 = 1 << 16;
-    /// Dirty copy literal area scheduled.
-    pub const F_DIRTY_CLA: u32 = 1 << 17;
-    /// Dirty hibernate collection scheduled.
-    pub const F_DIRTY_GC_HIBERNATE: u32 = 1 << 18;
-    /// Dirty major collection scheduled.
-    pub const F_DIRTY_MAJOR_GC: u32 = 1 << 19;
-    /// Dirty minor collection scheduled.
-    pub const F_DIRTY_MINOR_GC: u32 = 1 << 20;
-    /// The heap holds exactly the live data of a hibernated process.
-    pub const F_HIBERNATED: u32 = 1 << 21;
-    /// Trapping exits.
-    pub const F_TRAP_EXIT: u32 = 1 << 22;
-    /// A distributed fragmented send is in progress.
-    pub const F_FRAGMENTED_SEND: u32 = 1 << 23;
-    /// Debug: the last BIF call was a forced trap.
-    pub const F_DBG_FORCED_TRAP: u32 = 1 << 24;
-    /// Check whether a copy literal area collection is scheduled.
-    pub const F_DIRTY_CHECK_CLA: u32 = 1 << 25;
-    /// Truly asynchronous distribution.
-    pub const F_ASYNC_DIST: u32 = 1 << 26;
-}
-
-/// `Process.static_flags` bit for a dirty scheduler's shadow process.
-// Port of erts/emulator/beam/erl_process.h (ERTS_STC_FLG_SHADOW_PROC), OTP-29.1.1.
-pub const ERTS_STC_FLG_SHADOW_PROC: u32 = 1 << 1;
-
 /// `MBUF(p)`, `MSO(p)` and `HEAP_TOP(p)` as `erts_nif_call_function` found them.
 pub struct NifCallSaved {
     mbuf: crate::raw::heap_frag::MbufList,
@@ -1353,33 +1210,57 @@ pub struct ErlOffHeap {
 
 /// Private signal queues of a process (`p->sig_qs`).
 ///
+/// The links are erts' `ErtsMessage *` / `ErtsMessage **`: the inner queue runs from `first`
+/// with `last` naming the `next` word of its last node (or `&first`), the middle queue the
+/// same from `cont`/`cont_last`. The fields are reached under MAIN by the owner, which
+/// anchors `last`/`save`/`cont_last` in place once the process struct stops moving
+/// (erl_create_process), so the struct is neither `Copy` nor `Clone`.
+///
 /// Port of erts/emulator/beam/erl_message.h (`ErtsSignalPrivQueues`), OTP-29.1.1.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
 pub struct ErtsSignalPrivQueues {
     /// Inner queue (`sig_qs.first`).
-    pub first: usize,
+    pub first: Option<NonNull<ErtsMessageRef>>,
     /// Inner queue (`sig_qs.last`): points at the last `next` field.
-    pub last: usize,
+    pub last: InqField,
     /// Inner queue (`sig_qs.save`): the `next` field a receive looks at.
-    pub save: usize,
+    pub save: InqField,
     /// Inner queue (`sig_qs.mq_len`).
     pub mq_len: isize,
     /// Middle queue (`sig_qs.cont`).
-    pub cont: usize,
+    pub cont: Option<NonNull<ErtsMessageRef>>,
     /// Middle queue (`sig_qs.cont_last`).
-    pub cont_last: usize,
+    pub cont_last: InqField,
     /// `sig_qs.nmsigs.next`.
-    pub nmsigs_next: usize,
+    pub nmsigs_next: InqField,
     /// `sig_qs.nmsigs.last`.
-    pub nmsigs_last: usize,
+    pub nmsigs_last: InqField,
     /// `sig_qs.mlenoffs`.
     pub mlenoffs: isize,
     /// `sig_qs.recv_mrk_blk`.
-    pub recv_mrk_blk: *mut core::ffi::c_void,
+    pub recv_mrk_blk: *mut ErtsRecvMarkerBlock,
     /// `sig_qs.flags`.
     pub flags: u32,
     _pad_flags: u32,
+}
+
+impl Default for ErtsSignalPrivQueues {
+    fn default() -> Self {
+        Self {
+            first: None,
+            last: InqField::NULL,
+            save: InqField::NULL,
+            mq_len: 0,
+            cont: None,
+            cont_last: InqField::NULL,
+            nmsigs_next: InqField::NULL,
+            nmsigs_last: InqField::NULL,
+            mlenoffs: 0,
+            recv_mrk_blk: std::ptr::null_mut(),
+            flags: 0,
+            _pad_flags: 0,
+        }
+    }
 }
 
 impl ErtsSignalPrivQueues {
@@ -1391,6 +1272,24 @@ impl ErtsSignalPrivQueues {
     pub const FS_OFF_HEAP_MSGQ_CHNG: u32 = 1 << 2;
 }
 
+/// `ErtsRunQueue`, which the VM defines: `p->run_queue` names one, the term layer never reads
+/// its fields.
+// Port of erts/emulator/beam/erl_process.h (`typedef struct ErtsRunQueue_ ErtsRunQueue`),
+// OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsRunQueueHead {
+    _opaque: [u8; 0],
+}
+
+/// `ErtsSchedulerData`, which the VM defines: `p->scheduler_data` names one, the term layer
+/// never reads its fields.
+// Port of erts/emulator/beam/erl_process.h (`typedef struct ErtsSchedulerData_
+// ErtsSchedulerData`), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsSchedulerDataHead {
+    _opaque: [u8; 0],
+}
+
 /// Initial MFA, proxy target, or exit continuation in `Process.u`.
 // Port of erts/emulator/beam/erl_process.h (struct process.u), OTP-29.1.1.
 #[repr(C)]
@@ -1398,7 +1297,7 @@ pub union ProcessU {
     /// `u.initial`: the initial call in a live process.
     pub initial: crate::ErtsCodeMfa,
     /// `u.real_proc`: the process retained by a run-queue proxy.
-    pub real_proc: *mut (),
+    pub real_proc: *mut NativeAbi,
     /// `u.terminate`: the suspended exit, then the literal-area release reference.
     pub terminate: *mut (),
 }
@@ -1427,9 +1326,9 @@ pub struct NativeAbi {
     pub exc: crate::exc::ExcFields,
     /// Reductions remaining in the current scheduler slice.
     pub fcalls: i32,
-    /// `c_p->flags`: the [`pflags`] `F_*` bits. Written only by the thread that holds the
+    /// `c_p->flags`: the [`crate::pflags`] `F_*` bits. Written only by the thread that holds the
     /// process (erts changes `p->flags` with the main lock held).
-    pub flags: u32,
+    pub flags: PFlags,
     /// `p->rcount`: active suspends of the process, read and written only under
     /// `ERTS_PROC_LOCK_STATUS`, also by other processes while this one runs.
     // Port of erts/emulator/beam/erl_process.h (`Process.rcount`), OTP-29.1.1.
@@ -1477,7 +1376,7 @@ pub struct NativeAbi {
     /// Saved stacktrace term (`c_p->ftrace`).
     pub ftrace: Term,
     /// `p->next`: run queue link, or the real process for a dirty shadow.
-    pub next: std::sync::atomic::AtomicPtr<()>,
+    pub next: std::sync::atomic::AtomicPtr<NativeAbi>,
     /// Process-local counter shared by unlink IDs and priority-message markers.
     pub uniq: i64,
     /// `p->sig_qs`: inner and middle queues. `save` is at offset 328.
@@ -1497,12 +1396,12 @@ pub struct NativeAbi {
     pub seq_trace_token: Term,
     /// `p->u`, reused under MAIN when the process begins to exit.
     pub u: UnsafeCell<ProcessU>,
-    /// Current function metadata pointer.
-    pub current: *const core::ffi::c_void,
+    /// `p->current`: the MFA of the function the process runs, when known.
+    pub current: *const crate::ErtsCodeMfa,
     /// `parent`.
     pub parent: Term,
     /// `p->static_flags`, set before publication by `erl_create_process`.
-    pub static_flags: u32,
+    pub static_flags: StcFlags,
     /// Generational collections since the most recent full sweep.
     pub gen_gcs: u16,
     /// Generational collections allowed between full sweeps.
@@ -1542,13 +1441,13 @@ pub struct NativeAbi {
     /// `p->sys_task_qs`: the system task queues, NULL while none is queued, under
     /// `ERTS_PROC_LOCK_STATUS`.
     pub sys_task_qs: UnsafeCell<Option<crate::erl_process_sys_task::SysTaskQsRef>>,
-    /// `p->dirty_sys_tasks`: nullable task-list head under MAIN.
-    pub dirty_sys_tasks: *mut (),
+    /// `p->dirty_sys_tasks`: the tasks waiting for dirty execution, under MAIN.
+    pub dirty_sys_tasks: UnsafeCell<crate::erl_process_sys_task::DirtySysTasks>,
     /// `p->state`: `ERTS_PSFLG_*` bits. Generated code loads this word from `c_p`.
-    pub state: AtomicU32,
+    pub state: ErtsPsState,
     /// `p->xstate`: `ERTS_PXSFLG_*` bits for dirty queues, signals, and code permissions.
     // Port of erts/emulator/beam/erl_process.h (Process.xstate), OTP-29.1.1.
-    pub xstate: AtomicU32,
+    pub xstate: ErtsPxsState,
     /// `p->sig_inq_contention_counter`: contended MSGQ acquisitions by senders, under MSGQ.
     pub sig_inq_contention_counter: std::sync::atomic::AtomicUsize,
     /// `p->sig_inq`: the outer signal queue, under `ERTS_PROC_LOCK_MSGQ`.
@@ -1562,9 +1461,9 @@ pub struct NativeAbi {
     pub lock: crate::erl_process_lock::ErtsProcLock,
     /// `p->scheduler_data`: the normal scheduler running the process, set and cleared by
     /// `erts_schedule`; the VM reads it through its typed view.
-    pub scheduler_data: UnsafeCell<*const ()>,
+    pub scheduler_data: UnsafeCell<*const ErtsSchedulerDataHead>,
     /// `p->run_queue`: aligned run queue pointer with the bound flag in bit zero.
-    pub run_queue: std::sync::atomic::AtomicPtr<()>,
+    pub run_queue: std::sync::atomic::AtomicPtr<ErtsRunQueueHead>,
     /// `p->paused_bif_timers`: nullable, set while a suspend holds the BIF timers, under
     /// `ERTS_PROC_LOCK_BTM`.
     // Port of erts/emulator/beam/erl_process.h (`Process.paused_bif_timers`), OTP-29.1.1.
@@ -1636,7 +1535,7 @@ impl Default for NativeAbi {
             frame_pointer: std::ptr::null_mut(),
             exc: crate::exc::ExcFields::default(),
             fcalls: 0,
-            flags: 0,
+            flags: PFlags::EMPTY,
             rcount: Rcount::default(),
             schedule_count: std::sync::atomic::AtomicU8::new(0),
             arity: 0,
@@ -1674,7 +1573,7 @@ impl Default for NativeAbi {
             }),
             current: std::ptr::null(),
             parent: Term::atom(crate::atoms::UNDEFINED),
-            static_flags: 0,
+            static_flags: StcFlags::EMPTY,
             gen_gcs: 0,
             max_gen_gcs: u16::MAX,
             high_water: std::ptr::null_mut(),
@@ -1694,10 +1593,10 @@ impl Default for NativeAbi {
             bin_old_vheap_sz: 46_422,
             bin_old_vheap: 0,
             sys_task_qs: UnsafeCell::new(None),
-            dirty_sys_tasks: std::ptr::null_mut(),
-            state: AtomicU32::new(0),
+            dirty_sys_tasks: UnsafeCell::new(crate::erl_process_sys_task::DirtySysTasks::EMPTY),
+            state: ErtsPsState::new(crate::PsFlg::EMPTY),
             // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
-            xstate: AtomicU32::new(0),
+            xstate: ErtsPxsState::new(crate::PxsFlg::EMPTY),
             sig_inq_contention_counter: std::sync::atomic::AtomicUsize::new(0),
             sig_inq: UnsafeCell::new(crate::erl_proc_sig_queue::ErtsSignalInQueue::new_unbound()),
             sig_inq_buffers: crate::erl_proc_sig_queue::BufferArraySlot::new(),
@@ -1780,7 +1679,21 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, def_arg_reg) == 144 - NO_F
 const _: () =
     assert!(std::mem::offset_of!(NativeAbi, max_heap_size) == 240 - NO_FRAME_POINTER_SHIFT);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_qs) == 312 - NO_FRAME_POINTER_SHIFT);
-const _: () = assert!(std::mem::offset_of!(ErtsSignalPrivQueues, save) == 16);
+// erl_message.h ErtsSignalPrivQueues on LP64: the typed links keep the erts word layout.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(ErtsSignalPrivQueues, first) == 0);
+    assert!(offset_of!(ErtsSignalPrivQueues, last) == 8);
+    assert!(offset_of!(ErtsSignalPrivQueues, save) == 16);
+    assert!(offset_of!(ErtsSignalPrivQueues, mq_len) == 24);
+    assert!(offset_of!(ErtsSignalPrivQueues, cont) == 32);
+    assert!(offset_of!(ErtsSignalPrivQueues, cont_last) == 40);
+    assert!(offset_of!(ErtsSignalPrivQueues, nmsigs_next) == 48);
+    assert!(offset_of!(ErtsSignalPrivQueues, nmsigs_last) == 56);
+    assert!(offset_of!(ErtsSignalPrivQueues, mlenoffs) == 64);
+    assert!(offset_of!(ErtsSignalPrivQueues, recv_mrk_blk) == 72);
+    assert!(offset_of!(ErtsSignalPrivQueues, flags) == 80);
+};
 const _: () = assert!(std::mem::size_of::<ErtsSignalPrivQueues>() == 88);
 const _: () = assert!(std::mem::offset_of!(NativeAbi, off_heap) == 520 - NO_FRAME_POINTER_SHIFT);
 const _: () = assert!(std::mem::offset_of!(ErlOffHeap, overhead) == 8);
@@ -1813,8 +1726,12 @@ const _: () = assert!(std::mem::offset_of!(NativeAbi, dictionary) == 408 - NO_FR
 const _: () = assert!(std::mem::offset_of!(NativeAbi, psd) == 576 - NO_FRAME_POINTER_SHIFT);
 const _: () =
     assert!(std::mem::offset_of!(NativeAbi, scheduler_data) == 744 - NO_FRAME_POINTER_SHIFT);
-const _: () = assert!(pflags::F_DISABLE_GC == 0x800 && pflags::F_FORCE_GC == 0x400);
-const _: () = assert!(pflags::F_DELAY_GC == 0x2000 && pflags::F_TRAP_EXIT == 0x40_0000);
+const _: () = assert!(
+    crate::pflags::F_DISABLE_GC.bits() == 0x800 && crate::pflags::F_FORCE_GC.bits() == 0x400
+);
+const _: () = assert!(
+    crate::pflags::F_DELAY_GC.bits() == 0x2000 && crate::pflags::F_TRAP_EXIT.bits() == 0x40_0000
+);
 
 /// A process heap with an upward bump pointer and a downward stack pointer.
 #[repr(C)]
@@ -1837,18 +1754,7 @@ impl<'a> HAllocReservation<'a> {
     // Port of `HeapOnlyAlloc` in erts/emulator/beam/erl_vm.h:195-210, OTP-29.1.1.
     #[inline(always)]
     pub fn allocate(self) -> Uninit<'a> {
-        let words = self.used_words;
-        let (hp, heap) = self.allocate_with_heap();
-        Uninit::from_allocation(heap, hp, words)
-    }
-
-    /// Advance HTOP and return the same process heap for ProcBin linking.
-    #[inline(always)]
-    pub fn allocate_with_heap(self) -> (*mut u64, &'a mut ProcessHeap) {
-        (
-            crate::raw::heap_only_alloc(&mut self.heap.abi.htop, self.used_words),
-            self.heap,
-        )
+        self.heap.heap_only_alloc(self.used_words)
     }
 }
 
@@ -2018,14 +1924,14 @@ impl ProcessHeap {
         + std::mem::offset_of!(NativeAbi, sig_qs)
         + std::mem::offset_of!(ErtsSignalPrivQueues, save);
 
-    /// Byte offset of `c_p->flags` ([`pflags`]) in the heap, which starts `c_p`.
+    /// Byte offset of `c_p->flags` ([`crate::pflags`]) in the heap, which starts `c_p`.
     pub const FLAGS_OFFSET: usize =
         std::mem::offset_of!(ProcessHeap, abi) + std::mem::offset_of!(NativeAbi, flags);
 
     /// `!(c_p->flags & F_DISABLE_GC)`: collection may run.
     #[inline(always)]
     pub fn gc_enabled(&self) -> bool {
-        self.abi.flags & pflags::F_DISABLE_GC == 0
+        !self.abi.flags.intersects(pflags::F_DISABLE_GC)
     }
 
     /// Clear (`true`) or set (`false`) `F_DISABLE_GC`.
@@ -2037,7 +1943,7 @@ impl ProcessHeap {
     /// `c_p->flags & F_FORCE_GC`: the next collection opportunity collects.
     #[inline(always)]
     pub fn force_gc(&self) -> bool {
-        self.abi.flags & pflags::F_FORCE_GC != 0
+        self.abi.flags.intersects(pflags::F_FORCE_GC)
     }
 
     /// Set or clear `F_FORCE_GC`.
@@ -2048,7 +1954,7 @@ impl ProcessHeap {
 
     /// Set or clear one `F_*` bit of `c_p->flags`.
     #[inline(always)]
-    pub fn set_flag(&mut self, flag: u32, on: bool) {
+    pub fn set_flag(&mut self, flag: PFlags, on: bool) {
         if on {
             self.abi.flags |= flag;
         } else {
@@ -2058,8 +1964,8 @@ impl ProcessHeap {
 
     /// Whether `flag` (an `F_*` bit) is set in `c_p->flags`.
     #[inline(always)]
-    pub fn has_flag(&self, flag: u32) -> bool {
-        self.abi.flags & flag != 0
+    pub fn has_flag(&self, flag: PFlags) -> bool {
+        self.abi.flags.intersects(flag)
     }
 
     /// Create a heap with 64 words, including stack space.
@@ -2338,15 +2244,6 @@ impl ProcessHeap {
         }
     }
 
-    /// Allocate on the young heap only when `HAlloc` stays below `HEAP_LIMIT`.
-    ///
-    /// Port of `HAlloc` / `HAllocX` in erts/emulator/beam/erl_vm.h:154-162, OTP-29.1.1:
-    /// `!HEAP_START(p) || HeapWordsLeft(p) < sz` then `erts_heap_alloc`, else bump `HEAP_TOP`.
-    /// Never fails: the slow path is a heap fragment, as erts.
-    #[inline(always)]
-    pub fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
-        self.alloc_halloc_with_extra(words, 0)
-    }
     /// `HRelease(p, endp, ptr)`: give back `ptr..endp`, the unused tail of the newest `HAlloc`.
     // Port of erts/emulator/beam/erl_vm.h:164-173 (HRelease), OTP-29.1.1.
     #[inline(always)]
@@ -2668,7 +2565,7 @@ impl ProcessHeap {
     /// Flush the heap a dirty job built directly into this process's free heap window.
     // Port of erts/emulator/beam/erl_nfunc_sched.h (erts_flush_dirty_shadow_proc), OTP-29.1.1.
     pub fn flush_dirty_shadow(&mut self, source: &mut ProcessHeap) {
-        debug_assert!(source.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC != 0);
+        debug_assert!(source.abi.static_flags.intersects(ERTS_STC_FLG_SHADOW_PROC));
         debug_assert_eq!(source.abi.stop, self.abi.stop);
         debug_assert_eq!(source.abi.heap, self.abi.heap);
         debug_assert_eq!(source.abi.hend, self.abi.hend);
@@ -2877,7 +2774,7 @@ impl Default for ProcessHeap {
 
 impl Drop for ProcessHeap {
     fn drop(&mut self) {
-        if self.abi.static_flags & ERTS_STC_FLG_SHADOW_PROC != 0 {
+        if self.abi.static_flags.intersects(ERTS_STC_FLG_SHADOW_PROC) {
             // erl_process.c (erts_cleanup_empty_process): the real process owns the heaps.
             crate::gc::release_off_heap_chain(self.abi.off_heap.first);
             crate::gc::release_off_heap_chain(self.abi.wrt_bins);
@@ -2911,7 +2808,7 @@ impl HeapAlloc for ProcessHeap {
     // HAlloc / HAllocX are macros in erl_vm.h.
     #[inline(always)]
     fn alloc_halloc(&mut self, words: usize) -> *mut u64 {
-        ProcessHeap::alloc_halloc(self, words)
+        self.alloc_halloc_with_extra(words, 0)
     }
     #[inline(always)]
     fn alloc_halloc_with_extra(&mut self, words: usize, extra: usize) -> *mut u64 {
@@ -3638,6 +3535,13 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
     // Port of erts/emulator/beam/erl_term.h (MAP1), OTP-29.1.1.
     pub fn map1(&mut self, key: Term, value: Term) -> Term {
         halloc_uninit(self.heap, 6).map1_at(key, value)
+    }
+
+    /// Build a two-entry flatmap whose keys are in map key order.
+    // Port of erts/emulator/beam/erl_term.h (MAP2), OTP-29.1.1.
+    #[inline(always)]
+    pub fn map2(&mut self, first: (Term, Term), second: (Term, Term)) -> Term {
+        halloc_uninit(self.heap, 8).map2_at(first.0, first.1, second.0, second.1)
     }
 
     /// `MAP3(hp, ...)`: the keys are stored in the order given.
@@ -4562,8 +4466,7 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         // erts_term_to_binary_int reserves the BinRef with HAlloc before
         // erts_wrap_refc_bitstring; the heap-fragment path is needed when young space is full.
         let ref_ptr = self.heap.alloc_halloc(8);
-        let sub = crate::raw::wrap_refc_bitstring_at(
-            ref_ptr,
+        let sub = Uninit::from_allocation(self.heap, ref_ptr, 8).wrap_refc_bitstring_at(
             binary_owner.view(),
             bytes,
             start_bit,

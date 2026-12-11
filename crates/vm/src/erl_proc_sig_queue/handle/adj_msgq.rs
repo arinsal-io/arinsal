@@ -11,7 +11,6 @@ use crate::natives::beam_bif_load::{
 use crate::process::{MessageNode, MessageNodePtr, MessageQueue, SaveField};
 use crate::{Event, Pid, SavedNMSignals, Signal, YieldAdjMsgQOwner};
 use arinsal_term::Term;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Handle `ERTS_SIG_Q_TYPE_CLA` from the first non-message signal in the middle queue.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:8128 (`handle_cla`), OTP-29.1.1.
@@ -144,7 +143,7 @@ fn save_delayed_cla(
 // OTP-29.1.1.
 pub(crate) fn handle_move_msgq_off_heap(
     entries: &mut MessageQueue<'_>,
-    state: &AtomicU32,
+    state: &arinsal_term::ErtsPsState,
     signal: SaveField,
     node: MessageNodePtr,
     limit: i32,
@@ -160,7 +159,7 @@ pub(crate) fn handle_move_msgq_off_heap(
     });
     let mut cnt = 1;
     if entries.flags() & SigQs::FS_OFF_HEAP_MSGQ == 0 {
-        state.fetch_and(!crate::psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
+        state.read_band_nob(!crate::psflg::OFF_HEAP_MSGQ);
     } else {
         let mut field = entries.first_field();
         let cont = entries.middle_queue().first_field();
@@ -339,7 +338,7 @@ fn send_cla_reply(c_p: &crate::Process, mut node: MessageNode, result: Term) {
             } else {
                 0
             };
-            crate::erts_queue_proc_message(esdp, c_p, rp, rp_locks, node, None);
+            crate::erts_queue_proc_message(c_p, rp, rp_locks, node, reply, None);
         });
     })
     .expect("signals are handled on a scheduler");

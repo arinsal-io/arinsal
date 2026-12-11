@@ -165,7 +165,7 @@ pub(crate) fn erts_term_to_tracer(prefix: Option<Atom>, mut t: Term) -> Option<E
             }
         }
         let state = state.or_else(|| (t.is_pid() || t.is_port()).then_some(t))?;
-        arinsal_term::cons_at(hp.as_mut_ptr(), module, state)
+        arinsal_term::raw::Uninit::from(&mut hp[..]).cons_at(module, state)
     };
     let tracer = ErtsTracer::new(tracer);
     lookup_tracer_nif(tracer.word())?;

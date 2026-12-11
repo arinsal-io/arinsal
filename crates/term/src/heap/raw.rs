@@ -21,7 +21,7 @@ fn store_at(slot: *mut u64, word: u64) {
 /// `TUPLE2(hp, a, b)`.
 // Port of erts/emulator/beam/erl_term.h (TUPLE2), OTP-29.1.1.
 #[inline(always)]
-pub fn tuple2_at(hp: *mut u64, a: Term, b: Term) -> Term {
+pub(super) fn tuple2_at(hp: *mut u64, a: Term, b: Term) -> Term {
     store_at(hp, (2 << 6) | ARITY);
     store_at(hp.wrapping_add(1), a.bits());
     store_at(hp.wrapping_add(2), b.bits());
@@ -31,7 +31,7 @@ pub fn tuple2_at(hp: *mut u64, a: Term, b: Term) -> Term {
 /// `TUPLE3(hp, a, b, c)`.
 // Port of erts/emulator/beam/erl_term.h (TUPLE3), OTP-29.1.1.
 #[inline(always)]
-pub fn tuple3_at(hp: *mut u64, a: Term, b: Term, c: Term) -> Term {
+pub(super) fn tuple3_at(hp: *mut u64, a: Term, b: Term, c: Term) -> Term {
     store_at(hp, (3 << 6) | ARITY);
     store_at(hp.wrapping_add(1), a.bits());
     store_at(hp.wrapping_add(2), b.bits());
@@ -42,7 +42,7 @@ pub fn tuple3_at(hp: *mut u64, a: Term, b: Term, c: Term) -> Term {
 /// `TUPLE4(hp, a, b, c, d)`.
 // Port of erts/emulator/beam/erl_term.h (TUPLE4), OTP-29.1.1.
 #[inline(always)]
-pub fn tuple4_at(hp: *mut u64, a: Term, b: Term, c: Term, d: Term) -> Term {
+pub(super) fn tuple4_at(hp: *mut u64, a: Term, b: Term, c: Term, d: Term) -> Term {
     store_at(hp, (4 << 6) | ARITY);
     store_at(hp.wrapping_add(1), a.bits());
     store_at(hp.wrapping_add(2), b.bits());
@@ -54,7 +54,7 @@ pub fn tuple4_at(hp: *mut u64, a: Term, b: Term, c: Term, d: Term) -> Term {
 /// `MAP1(hp, key, value)` with its two-word key tuple after the flatmap.
 // Port of erts/emulator/beam/erl_term.h (MAP1), OTP-29.1.1.
 #[inline(always)]
-pub fn map1_at(hp: *mut u64, key: Term, value: Term) -> Term {
+pub(super) fn map1_at(hp: *mut u64, key: Term, value: Term) -> Term {
     store_at(hp, MAP_HEADER_FLATMAP);
     store_at(hp.wrapping_add(1), 1);
     let keys = hp.wrapping_add(4);
@@ -69,7 +69,7 @@ pub fn map1_at(hp: *mut u64, key: Term, value: Term) -> Term {
 /// already be in map key order.
 // Port of erts/emulator/beam/erl_term.h (MAP2), OTP-29.1.1.
 #[inline(always)]
-pub fn map2_at(hp: *mut u64, k1: Term, v1: Term, k2: Term, v2: Term) -> Term {
+pub(super) fn map2_at(hp: *mut u64, k1: Term, v1: Term, k2: Term, v2: Term) -> Term {
     store_at(hp, MAP_HEADER_FLATMAP);
     store_at(hp.wrapping_add(1), 2);
     let keys = tuple2_at(hp.wrapping_add(5), k1, k2);
@@ -83,7 +83,7 @@ pub fn map2_at(hp: *mut u64, k1: Term, v1: Term, k2: Term, v2: Term) -> Term {
 /// must already be in map key order.
 // Port of erts/emulator/beam/erl_term.h (MAP3), OTP-29.1.1.
 #[inline(always)]
-pub fn map3_at(hp: *mut u64, keys: [Term; 3], values: [Term; 3]) -> Term {
+pub(super) fn map3_at(hp: *mut u64, keys: [Term; 3], values: [Term; 3]) -> Term {
     store_at(hp, MAP_HEADER_FLATMAP);
     store_at(hp.wrapping_add(1), 3);
     let [k1, k2, k3] = keys;
@@ -99,7 +99,11 @@ pub fn map3_at(hp: *mut u64, keys: [Term; 3], values: [Term; 3]) -> Term {
 // Port of erts/emulator/beam/erl_term.h (make_pos_bignum_header) and
 // beam_common.c (save_stacktrace), OTP-29.1.1.
 #[inline(always)]
-pub fn pos_bignum_prefix_at<const N: usize>(hp: *mut u64, digits: usize, prefix: [u64; N]) -> Term {
+pub(super) fn pos_bignum_prefix_at<const N: usize>(
+    hp: *mut u64,
+    digits: usize,
+    prefix: [u64; N],
+) -> Term {
     store_at(hp, ((digits as u64) << 6) | POS_BIG);
     for (index, value) in prefix.into_iter().enumerate() {
         store_at(hp.wrapping_add(index + 1), value);
@@ -111,7 +115,11 @@ pub fn pos_bignum_prefix_at<const N: usize>(hp: *mut u64, digits: usize, prefix:
 // Port of erts/emulator/beam/erl_term.h (make_neg_bignum_header) and bif.c (raise_3),
 // OTP-29.1.1.
 #[inline(always)]
-pub fn neg_bignum_prefix_at<const N: usize>(hp: *mut u64, digits: usize, prefix: [u64; N]) -> Term {
+pub(super) fn neg_bignum_prefix_at<const N: usize>(
+    hp: *mut u64,
+    digits: usize,
+    prefix: [u64; N],
+) -> Term {
     store_at(hp, ((digits as u64) << 6) | NEG_BIG);
     for (index, value) in prefix.into_iter().enumerate() {
         store_at(hp.wrapping_add(index + 1), value);

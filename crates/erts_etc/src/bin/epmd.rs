@@ -1,5 +1,7 @@
 // Port of erts/epmd/src/epmd.c, epmd_srv.c, and epmd_cli.c, OTP-29.1.1.
 
+#![allow(clippy::let_underscore_must_use)]
+
 #[path = "epmd/raw.rs"]
 mod raw;
 

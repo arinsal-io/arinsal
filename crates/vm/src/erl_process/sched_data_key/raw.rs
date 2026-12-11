@@ -5,6 +5,7 @@
 // `erts_get_scheduler_data`) and erl_process.c:6276-6316 (`erts_init_scheduling`), OTP-29.1.1.
 
 use crate::ErtsSchedulerData;
+use arinsal_term::ErtsSchedulerDataHead;
 use arinsal_thr_progress::InitOnceStatic;
 use arinsal_thr_progress::ethread::{ErtsTsdKey, erts_tsd_get, erts_tsd_key_create, erts_tsd_set};
 use std::cell::Cell;
@@ -147,7 +148,7 @@ pub(super) fn with<R>(f: impl for<'a> FnOnce(Option<&'a ErtsSchedulerData>) -> R
 /// `p->scheduler_data`: the address of the scheduler data of the normal scheduler running
 /// the process, or null.
 #[repr(transparent)]
-pub struct ProcSchedData(Cell<*const ErtsSchedulerData>);
+pub struct ProcSchedData(Cell<*const ErtsSchedulerDataHead>);
 
 impl ProcSchedData {
     /// `p->scheduler_data` in the same process header as HTOP and STOP.
@@ -155,9 +156,9 @@ impl ProcSchedData {
     #[inline(always)]
     pub(crate) fn from_heap(heap: &arinsal_term::ProcessHeap) -> &Self {
         let field = &heap.abi.scheduler_data;
-        // SAFETY: ProcSchedData is transparent over the Cell for this pointer-sized field.
-        // The returned view borrows the same live process header.
-        unsafe { &*std::ptr::from_ref(field).cast() }
+        // SAFETY: ProcSchedData is transparent over a `Cell`, which is transparent over the
+        // field's `UnsafeCell`. The returned view borrows the same live process header.
+        unsafe { &*std::ptr::from_ref(field).cast::<Self>() }
     }
 
     pub(super) const fn null() -> Self {
@@ -165,8 +166,9 @@ impl ProcSchedData {
     }
 
     pub(super) fn set(&self, esdp: Option<&ErtsSchedulerData>) {
-        self.0
-            .set(esdp.map_or(std::ptr::null(), std::ptr::from_ref));
+        self.0.set(esdp.map_or(std::ptr::null(), |esdp| {
+            std::ptr::from_ref(esdp).cast::<ErtsSchedulerDataHead>()
+        }));
     }
 
     pub(super) fn is_set(&self) -> bool {
@@ -176,7 +178,7 @@ impl ProcSchedData {
     /// The value of `p->scheduler_data`, to reach the scheduler data after the borrow of the
     /// process ends (the C caller of `erts_schedule` holds only `Process *`).
     pub fn addr(&self) -> SchedDataAddr {
-        SchedDataAddr(self.0.get())
+        SchedDataAddr(self.0.get().cast::<ErtsSchedulerData>())
     }
 }
 

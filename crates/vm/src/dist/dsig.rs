@@ -261,9 +261,13 @@ pub(crate) fn erts_dsig_prepare<'d>(
             }
         }
     };
-    let ignore_busy = proc
-        .as_deref()
-        .is_none_or(|p| p.process().heap.abi.flags & arinsal_term::pflags::F_ASYNC_DIST != 0);
+    let ignore_busy = proc.as_deref().is_none_or(|p| {
+        p.process()
+            .heap
+            .abi
+            .flags
+            .intersects(arinsal_term::pflags::F_ASYNC_DIST)
+    });
     if !ignore_busy
         && no_suspend
         && super::de_qflags_read(dep) & node_tables::ERTS_DE_QFLG_BUSY != 0

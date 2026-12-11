@@ -1,5 +1,7 @@
 // Port of erts/etc/common/inet_gethost.c, OTP-29.1.1.
 
+#![allow(clippy::let_underscore_must_use)]
+
 #[path = "inet_gethost/raw.rs"]
 mod raw;
 

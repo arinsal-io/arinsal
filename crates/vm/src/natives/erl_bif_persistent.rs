@@ -10,7 +10,6 @@ use arinsal_term::{
     TermError, atoms, exc,
 };
 use raw::UpdatePermission;
-use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 static GET_ALL_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
@@ -31,6 +30,17 @@ const TRAP_DATA_SIZE: usize = 40;
 const PUT_COMMON_CONTEXT_SIZE: usize = 136;
 /// `sizeof(ErtsPersistentTermErase1Context)`.
 const ERASE_1_CONTEXT_SIZE: usize = 128;
+
+/// Build the debug map from the currently published persistent-term table.
+// Port of erts/emulator/beam/erl_bif_persistent.c (erts_debug_persistent_term_xtra_info),
+// OTP-29.1.1.
+pub(super) fn erts_debug_persistent_term_xtra_info(p: &mut crate::CP<'_>) -> Term {
+    let allocated = arinsal_pterm::global_store().allocated() as u64;
+    let mut heap = HeapReservation::new(p.heap_mut(), 6 + crate::utils::uint_words(allocated));
+    let mut builder = TermBuilder::new(&mut heap);
+    let buckets = builder.int_from_u64(allocated);
+    builder.map1(Term::atom(atoms::TABLE), buckets)
+}
 
 /// `erts_create_magic_binary(c_size, ...)` and `erts_mk_magic_ref`: the magic binary takes its
 /// reference number from the scheduler, and `c_size` is the erts structure it stands for.
@@ -108,7 +118,7 @@ impl UpdatePermission {
         debug_assert!(state.updater.is_some());
         let resume = |p: &ProcRef| {
             let mut status = p.lock_status();
-            if p.proc_state().load(Ordering::Relaxed) & psflg::EXITING == 0 {
+            if !p.proc_state().read_nob().intersects(psflg::EXITING) {
                 crate::erl_process::erts_scheduler().erts_resume_process_locked(p, &mut status);
             }
         };

@@ -10,14 +10,14 @@ use crate::{
     RECV_MARKER_TYPE_YIELD, RecvMarker,
 };
 use arinsal_term::ErtsSignalPrivQueues;
+use arinsal_term::message::InqField;
 use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
 use arinsal_term::{Term, TermBuilder};
-use std::ffi::c_void;
 use std::sync::atomic::AtomicPtr;
 
 pub(crate) mod raw;
 
-pub(crate) use arinsal_term::erl_proc_sig_queue::ReceiveMarkers;
+pub(crate) use arinsal_term::erl_proc_sig_queue::ErtsRecvMarkerBlock;
 use arinsal_term::erl_proc_sig_queue::{
     ERTS_RECV_MARKER_BLOCK_SIZE as MARKER_SLOTS, ERTS_RECV_MARKER_PASS_MAX as MARKER_PASS_MAX,
 };
@@ -108,13 +108,13 @@ fn contains_reference(term: Term, reference: Term) -> bool {
 }
 
 impl Process {
-    pub(crate) fn recv_marker_block(&self) -> Option<&ReceiveMarkers> {
+    pub(crate) fn recv_marker_block(&self) -> Option<&ErtsRecvMarkerBlock> {
         raw::recv_marker_block(&self.heap.abi.sig_qs.recv_mrk_blk)
     }
 }
 
 impl crate::CP<'_> {
-    fn recv_marker_block_mut(&mut self) -> Option<&mut ReceiveMarkers> {
+    fn recv_marker_block_mut(&mut self) -> Option<&mut ErtsRecvMarkerBlock> {
         raw::recv_marker_block_mut(&mut self.heap_mut().abi.sig_qs.recv_mrk_blk)
     }
 }
@@ -315,7 +315,7 @@ impl MessageQueue<'_> {
     /// Save past the priority queue until the marker reaches the inner queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.h:2123
     // (erts_msgq_recv_marker_pending_set_save__), OTP-29.1.1.
-    fn recv_marker_pending_set_save(&mut self, blk: &mut ReceiveMarkers, ix: usize) {
+    fn recv_marker_pending_set_save(&mut self, blk: &mut ErtsRecvMarkerBlock, ix: usize) {
         self.set_save_end();
         *self.flags_mut() &= !FS_PRIO_MQ_SAVE;
         blk.marker[ix].set_save = 1;
@@ -410,7 +410,10 @@ impl Process {
     /// Release a receive marker unlinked from the middle queue during process exit.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7449 (erts_proc_sig_handle_exit:
     // ERTS_SIG_Q_OP_RECV_MARK), OTP-29.1.1.
-    pub(crate) fn recv_marker_exit(slot: &mut *mut c_void, node: crate::OwnedSignal<Event>) {
+    pub(crate) fn recv_marker_exit(
+        slot: &mut *mut ErtsRecvMarkerBlock,
+        node: crate::OwnedSignal<Event>,
+    ) {
         let addr = RecvMarker::from_signal(node);
         let b = raw::recv_marker_block_mut(slot).expect("a queued marker has its block");
         let ix = b.ix_of(addr);
@@ -490,7 +493,7 @@ impl crate::CP<'_> {
                 debug_assert_eq!(qs.flags & FS_PRIO_MQ_SAVE, 0);
             }
             qs.flags &= !FS_SET_SAVE_INFO_MASK;
-            qs.save = (&raw mut qs.first).expose_provenance();
+            qs.save = InqField::head(&mut qs.first);
         }
     }
 
@@ -848,8 +851,8 @@ impl crate::CP<'_> {
     #[inline(always)]
     pub(crate) fn cancel_receive_timer(&mut self) {
         let flags = self.heap_mut().abi.flags;
-        if flags & (F_INSLPQUEUE | F_TIMO) != 0 {
-            if flags & F_INSLPQUEUE != 0 {
+        if flags.intersects(F_INSLPQUEUE | F_TIMO) {
+            if flags.intersects(F_INSLPQUEUE) {
                 self.erts_cancel_proc_timer();
             } else {
                 self.heap_mut().abi.flags &= !F_TIMO;
@@ -1062,7 +1065,8 @@ mod tests {
         let exit = Term::small(2).unwrap();
         process.msgq().push_back_term(first);
         process.c_p().prio_item_added(super::PrioItemType::Link);
-        let mut node = crate::erts_alloc_message_term(exit);
+        let mut node = crate::erts_alloc_message(0);
+        node.message_words_mut().term = exit;
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
         process.c_p().insert_prio_message(node);
         {
@@ -1098,7 +1102,8 @@ mod tests {
         process.c_p().remove_message();
         process.msgq().push_back_term(first);
         process.c_p().prio_item_added(super::PrioItemType::Link);
-        let mut node = crate::erts_alloc_message_term(exit);
+        let mut node = crate::erts_alloc_message(0);
+        node.message_words_mut().term = exit;
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
         process.c_p().insert_prio_message(node);
         {

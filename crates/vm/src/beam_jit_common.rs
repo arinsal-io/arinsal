@@ -74,11 +74,12 @@ pub extern "C" fn beam_jit_build_argument_list(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::raw::jit_ffi::reg_terms(regs, arity as usize);
-    let mut hp = p.heap_mut().alloc_halloc(args.len() * 2);
+    let mut hp = p.heap_mut().halloc(args.len() * 2);
     let mut result = Term::NIL;
     for &arg in args.iter().rev() {
-        result = arinsal_term::cons_at(hp, arg, result);
-        hp = hp.wrapping_add(2);
+        let (cell, rest) = hp.split_at(2);
+        result = cell.cons_at(arg, result);
+        hp = rest;
     }
     result
 }
@@ -308,7 +309,7 @@ pub extern "C" fn beam_jit_wait_timeout(
     let p = &mut crate::CP::bif_p(header);
     use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
 
-    if p.heap().abi.flags & (F_INSLPQUEUE | F_TIMO) == 0 {
+    if !p.heap().abi.flags.intersects(F_INSLPQUEUE | F_TIMO) {
         if value == Term::small(0).expect("small zero") {
             p.process().release_receive_lock();
             return 0; // RET_next
@@ -375,8 +376,10 @@ pub extern "C" fn beam_jit_call_nif(
     nif_mod: usize,
 ) -> Term {
     // erts_code_to_codemfa(I); `current` is set to please handle_error.
-    let codemfa = i - std::mem::size_of::<arinsal_term::ErtsCodeMfa>();
-    crate::natives::raw::set_nif_current(c_p, codemfa as *const arinsal_term::ErtsCodeMfa);
+    let codemfa = std::ptr::with_exposed_provenance::<arinsal_term::ErtsCodeMfa>(
+        i - std::mem::size_of::<arinsal_term::ErtsCodeMfa>(),
+    );
+    crate::natives::raw::set_nif_current(c_p, codemfa);
     let arity = crate::natives::raw::code_mfa(codemfa).arity as usize;
     let live_hf_end = crate::raw::gc_ffi::mbuf(c_p);
     let value = crate::natives::nif::beam_jit_call_nif(c_p.cast(), (fp, nif_mod), reg, arity);

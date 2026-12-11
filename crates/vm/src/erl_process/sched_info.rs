@@ -227,7 +227,7 @@ fn print_current_process_info(
         erts_printf_buf(to, b"\n");
         return Ok(());
     };
-    let flg = p.proc_state().load(Ordering::Relaxed);
+    let flg = p.proc_state().read_nob();
     erts_printf_buf(
         to,
         &crate::erl_printf::printf_t(arinsal_term::Term::from(p.pid()), -1),

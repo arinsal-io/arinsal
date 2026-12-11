@@ -4,7 +4,6 @@
 use arinsal_term::Term;
 use std::ffi::{c_int, c_void};
 use std::hint::black_box;
-use std::sync::atomic::Ordering;
 
 const SELECT_STOP: c_int = 1 << 2;
 const SELECT_CANCEL: c_int = 1 << 3;
@@ -69,7 +68,11 @@ pub extern "C" fn enif_send(
         let tracee = arinsal_nif::env_tracee(env);
         let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
         let sent = scheduler.with_proc_lookup_raw(to, |rp| {
-            if rp.proc_state().load(Ordering::Acquire) & crate::psflg::EXITING != 0 {
+            if rp
+                .proc_state()
+                .read_acqb()
+                .intersects(crate::psflg::EXITING)
+            {
                 return false;
             }
             let sender_ptr = (!c_p.is_null()).then(|| crate::CP::bif_p(c_p.cast()).proc_ptr());
@@ -89,24 +92,25 @@ pub extern "C" fn enif_send(
                 }
                 arinsal_nif::cache_env(env);
             };
-            // `erts_queue_proc_message(c_p, rp, ...)` or `erts_queue_message(rp, ..., from)`.
-            let queue = |mut mp: crate::MessageNode, main_held: bool| {
-                let locks = if self_send || main_held {
-                    crate::ERTS_PROC_LOCK_MAIN
-                } else {
-                    0
-                };
-                match sender {
-                    Some(sender) => {
-                        crate::erts_get_scheduler_data(|esdp| {
-                            crate::erts_queue_proc_message(esdp, sender, rp, locks, mp, None);
-                        });
-                    }
-                    None => {
-                        mp.set_from(undefined);
-                        scheduler.erts_queue_message(rp, locks, mp);
-                    }
+            let queue = |mp: crate::MessageNode, msg: Term, rp_locks: crate::ErtsProcLocks| {
+                enif_send_queue(sender, rp, rp_locks, mp, msg, None)
+            };
+            // The `env->tracee` branch: queue under the MSGQ lock it took, or leave the
+            // message in the tracee's FIFO (`goto done`).
+            let queue_traced = |mp: crate::MessageNode, msg: Term, rp_locks| {
+                let caller = process_id(c_p).and_then(crate::Pid::from_term);
+                let inline = crate::natives::raw::with_nif_tracee(tracee, |tracee| {
+                    scheduler.enif_send_trace(tracee, caller, rp, mp, msg)
+                });
+                if let Some((mp, mut msgq)) = inline {
+                    enif_send_queue(sender, rp, rp_locks, mp, msg, Some(&mut msgq));
                 }
+            };
+            // `rp_locks`: MAIN when the sender is the receiver.
+            let mut rp_locks = if self_send {
+                crate::ERTS_PROC_LOCK_MAIN
+            } else {
+                0
             };
             let mut copy_sz = 0;
             if !msg_env.is_null() {
@@ -124,10 +128,8 @@ pub extern "C" fn enif_send(
                 };
                 // `erts_create_message_from_nif_env`: the heap fragments of `msg_env` become
                 // the message and the environment keeps none.
-                let mut mp = crate::process::Message::from_nif_env(
-                    msg,
-                    arinsal_nif::take_message_heap(msg_env),
-                );
+                let mut mp =
+                    crate::process::Message::from_nif_env(arinsal_nif::take_message_heap(msg_env));
                 mp.message_words_mut().set_token(token);
                 if tracee.is_null() {
                     if traced {
@@ -135,30 +137,32 @@ pub extern "C" fn enif_send(
                         crate::trace::trace_send(c_p, receiver, msg);
                         full_cache_env();
                     }
-                    queue(mp, false);
+                    queue(mp, msg, rp_locks);
                 } else {
-                    let caller = process_id(c_p).and_then(crate::Pid::from_term);
-                    crate::natives::raw::with_nif_tracee(tracee, |tracee| {
-                        scheduler.enif_send_trace(tracee, caller, rp, mp)
-                    });
+                    queue_traced(mp, msg, rp_locks);
                 }
             } else if tracee.is_null() && !c_p.is_null() {
                 full_flush_env();
-                if traced {
-                    crate::trace::trace_send(c_p, receiver, msg);
-                }
-                let current = self_send.then_some(c_p);
-                copy_sz = crate::process::erts_enif_send_copy(rp, current, msg, true, queue);
+                let (mp, msg, hp, sz) =
+                    crate::process::erts_enif_send_copy(rp, &mut rp_locks, msg, true);
+                copy_sz = sz;
                 full_cache_env();
-            } else if tracee.is_null() {
-                crate::process::erts_enif_send_copy(rp, None, msg, false, queue);
+                if traced {
+                    full_flush_env();
+                    crate::trace::trace_send(c_p, receiver, msg);
+                    full_cache_env();
+                }
+                queue(mp, msg, rp_locks);
+                drop(hp);
             } else {
-                let caller = process_id(c_p).and_then(crate::Pid::from_term);
-                crate::process::erts_enif_send_copy(rp, None, msg, false, |mp, _| {
-                    crate::natives::raw::with_nif_tracee(tracee, |tracee| {
-                        scheduler.enif_send_trace(tracee, caller, rp, mp)
-                    });
-                });
+                let (mp, msg, hp, _) =
+                    crate::process::erts_enif_send_copy(rp, &mut rp_locks, msg, false);
+                if tracee.is_null() {
+                    queue(mp, msg, rp_locks);
+                } else {
+                    queue_traced(mp, msg, rp_locks);
+                }
+                drop(hp);
             }
             // BUMP_REDS on a normal scheduler (`scheduler > 0`), outside a tracer NIF.
             if tracee.is_null() && !c_p.is_null() && proc == c_p && copy_sz > 64 {
@@ -177,6 +181,26 @@ pub extern "C" fn enif_send(
     send(proc)
 }
 const _: arinsal_nif::erl_nif_api_funcs::EnifSendFn = enif_send;
+
+/// Queue the message `enif_send` built: from the calling process `c_p`, or from no process.
+/// `msgq` is the receiver's MSGQ lock the tracer branch took (`rp_locks & MSGQ`).
+// Port of erts/emulator/beam/erl_nif.c:1076-1079 (enif_send), OTP-29.1.1.
+fn enif_send_queue<'p>(
+    c_p: Option<&crate::Process>,
+    rp: &'p crate::ProcRef,
+    rp_locks: crate::ErtsProcLocks,
+    mp: crate::MessageNode,
+    msg: Term,
+    msgq: Option<&mut crate::MsgqLock<'p>>,
+) {
+    match c_p {
+        Some(c_p) => crate::erts_queue_proc_message(c_p, rp, rp_locks, mp, msg, msgq),
+        None => {
+            let from = Term::atom(arinsal_term::atoms::UNDEFINED);
+            crate::erts_queue_message(rp, rp_locks, mp, msg, from, msgq)
+        }
+    }
+}
 
 /// Resolve a registered process name in the calling runtime.
 // Port of erts/emulator/beam/erl_nif.c (call_whereis, enif_whereis_pid), OTP-29.1.1.

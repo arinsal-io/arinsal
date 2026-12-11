@@ -16,11 +16,12 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::raw::{self, PrivQInner};
+use super::raw;
 use super::{
     ErtsSignalInQueue, InqField, NodePtr, OwnedSignal, Sig, SigCont, SignalHost, SignalNode,
 };
 use arinsal_term::ErtsSignalPrivQueues;
+use arinsal_term::erl_proc_sig_queue::ErtsRecvMarkerBlock;
 use arinsal_term::message::MessageWords;
 
 #[path = "msgq/raw.rs"]
@@ -103,7 +104,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         let mut node = q.first.take();
         q.last = InqField::head(&mut q.first);
         q.save = q.last;
-        q.len = 0;
+        q.mq_len = 0;
         while let Some(current) = node {
             // A marker node is the block's and is only unlinked.
             node = Sig::take_next(current);
@@ -113,20 +114,14 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         }
     }
 
-    fn q(&self) -> &PrivQInner {
-        raw::privq_inner(self.qs())
+    #[inline(always)]
+    fn q(&self) -> &ErtsSignalPrivQueues {
+        raw::privq(self.qs)
     }
 
-    fn q_mut(&mut self) -> &mut PrivQInner {
-        raw::privq_inner_mut(self.qs_mut())
-    }
-
-    fn qs(&self) -> *const ErtsSignalPrivQueues {
-        self.qs.as_ptr()
-    }
-
-    fn qs_mut(&mut self) -> *mut ErtsSignalPrivQueues {
-        self.qs.as_ptr()
+    #[inline(always)]
+    fn q_mut(&mut self) -> &mut ErtsSignalPrivQueues {
+        raw::privq_mut(self.qs)
     }
 
     /// The middle queue of these same private queues.
@@ -137,17 +132,17 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
 
     /// `sig_qs.flags`.
     pub fn flags(&self) -> u32 {
-        *raw::privq_flags(self.qs())
+        self.q().flags
     }
 
     /// `sig_qs.flags`, mutably.
     pub fn flags_mut(&mut self) -> &mut u32 {
-        raw::privq_flags_mut(self.qs_mut())
+        &mut self.q_mut().flags
     }
 
     /// `sig_qs.recv_mrk_blk`, the receive marker block slot.
-    pub fn recv_mrk_blk_mut(&mut self) -> &mut *mut std::ffi::c_void {
-        raw::privq_recv_mrk_blk_mut(self.qs_mut())
+    pub fn recv_mrk_blk_mut(&mut self) -> &mut *mut ErtsRecvMarkerBlock {
+        &mut self.q_mut().recv_mrk_blk
     }
 
     /// Anchor the queue where it stays: `last = save = &first`.
@@ -170,7 +165,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
     }
 
     pub fn len(&self) -> usize {
-        self.q().len
+        self.q().mq_len as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -344,7 +339,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         let q = self.q_mut();
         match RecvMarker::of(node) {
             Some(marker) => raw::set_prev_next(marker, q.last),
-            None => q.len += 1,
+            None => q.mq_len += 1,
         }
         Sig::store_next(q.last, Some(node));
         q.last = Sig::next_field(node);
@@ -376,7 +371,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         let q = self.q_mut();
         super::Sig::store_next(q.last, Some(first));
         q.last = other.last;
-        q.len += len as usize;
+        q.mq_len += len;
         other.reset();
     }
 
@@ -389,7 +384,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         &mut self,
         incoming: &mut ErtsSignalInQueue,
         trace_flags: &AtomicU32,
-    ) -> (bool, u32) {
+    ) -> (bool, arinsal_term::PsFlg) {
         use crate::erl_process::erl_trace::{F_SENSITIVE, F_TRACE_RECEIVE};
 
         debug_assert!(!incoming.is_empty());
@@ -399,11 +394,11 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
                 != F_TRACE_RECEIVE
         {
             self.append(incoming);
-            (true, 0)
+            (true, arinsal_term::PsFlg::EMPTY)
         } else if self.middle_queue().append(incoming) {
             (false, crate::psflg::SIG_Q)
         } else {
-            (false, 0)
+            (false, arinsal_term::PsFlg::EMPTY)
         }
     }
 
@@ -422,7 +417,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         }
         raw::set_marker_prev_next(next, field);
         if RecvMarker::of(node).is_none() {
-            q.len -= 1;
+            q.mq_len -= 1;
         }
     }
 
@@ -553,7 +548,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
         Sig::store_next(Sig::next_field(node), at);
         Sig::store_next(field, Some(node));
         marker.prev_next = Sig::next_field(node);
-        self.q_mut().len += 1;
+        self.q_mut().mq_len += 1;
     }
 
     /// `remove_innerq_sig` of a marker: unlink it from the message queue at its `prev_next`;
@@ -572,7 +567,7 @@ impl<T: SignalHost> MessageQueueList<'_, T> {
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (insert_prio_q_marker,
     // remove_prio_q_marker), OTP-29.1.1: save may be in the handled part of cont.
     fn move_middleq_fields(&mut self, from: InqField, to: InqField) {
-        let cont = raw::privq_cont_mut(self.qs);
+        let cont = self.q_mut();
         if cont.nmsigs_next == from {
             cont.nmsigs_next = to;
         }

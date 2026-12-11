@@ -537,7 +537,7 @@ impl ErtsRunQueue {
 pub(crate) struct MigrationPrio {
     pub(crate) limit_here: i32,
     pub(crate) limit_other: i32,
-    pub(crate) runq: Option<NonNull<()>>,
+    pub(crate) runq: Option<NonNull<crate::run_queue::ErtsRunQueue>>,
     pub(crate) flags: u32,
 }
 
@@ -557,7 +557,7 @@ pub(crate) struct MigrationPath {
     /// The limits are in ppm when this path was built from scheduler utilization.
     pub(crate) sched_util: i32,
     pub(crate) flags: u32,
-    pub(crate) misc_evac_runq: Option<NonNull<()>>,
+    pub(crate) misc_evac_runq: Option<NonNull<crate::run_queue::ErtsRunQueue>>,
     pub(crate) prio: [MigrationPrio; PRIO_LEVELS],
 }
 
@@ -821,7 +821,7 @@ pub(crate) fn change_no_used_runqs(used: usize) {
         }
         for (qix, path) in paths.iter_mut().enumerate().skip(used) {
             *path = MigrationPath::NONE;
-            let to_rq = NonNull::from(runq(qix % used)).cast();
+            let to_rq = NonNull::from(runq(qix % used));
             path.flags = EMIGRATE_QMASK | EVACUATE_QMASK;
             path.misc_evac_runq = Some(to_rq);
             for prio in &mut path.prio {
@@ -1284,7 +1284,7 @@ fn write_migration_paths(info: &[QueueBalance], paths: &mut [MigrationPath], sch
             path.prio[pix] = MigrationPrio {
                 limit_here: queue.prio[pix].migration_limit,
                 limit_other: info[mqix].prio[pix].migration_limit,
-                runq: Some(NonNull::from(runq(mqix)).cast()),
+                runq: Some(NonNull::from(runq(mqix))),
                 flags: info[mqix].flags,
             };
         }
@@ -1540,12 +1540,9 @@ mod tests {
         assert_eq!(to.flags & immigrate, immigrate);
         assert_eq!(
             from.prio[PRIORITY_NORMAL].runq,
-            Some(NonNull::from(runq(1)).cast())
+            Some(NonNull::from(runq(1)))
         );
-        assert_eq!(
-            to.prio[PRIORITY_NORMAL].runq,
-            Some(NonNull::from(runq(0)).cast())
-        );
+        assert_eq!(to.prio[PRIORITY_NORMAL].runq, Some(NonNull::from(runq(0))));
         assert_eq!(from.prio[PRIORITY_NORMAL].limit_here, 55);
         assert_eq!(to.prio[PRIORITY_NORMAL].limit_here, 55);
     }
@@ -1569,12 +1566,9 @@ mod tests {
         assert_eq!(to.flags & immigrate, immigrate);
         assert_eq!(
             from.prio[PORT_PRIO_LEVEL].runq,
-            Some(NonNull::from(runq(1)).cast())
+            Some(NonNull::from(runq(1)))
         );
-        assert_eq!(
-            to.prio[PORT_PRIO_LEVEL].runq,
-            Some(NonNull::from(runq(0)).cast())
-        );
+        assert_eq!(to.prio[PORT_PRIO_LEVEL].runq, Some(NonNull::from(runq(0))));
         // Ports are always fully available; process levels see no process reductions.
         assert_eq!(from.prio[PORT_PRIO_LEVEL].limit_here, 20);
         assert_eq!(from.flags & flg_emigrate(PRIORITY_NORMAL), 0);
@@ -1610,11 +1604,11 @@ mod tests {
         assert!(paths.iter().all(|path| path.sched_util == 1));
         assert_eq!(
             paths[0].prio[PRIORITY_NORMAL].runq,
-            Some(NonNull::from(runq(3)).cast())
+            Some(NonNull::from(runq(3)))
         );
         assert_eq!(
             paths[3].prio[PRIORITY_NORMAL].runq,
-            Some(NonNull::from(runq(0)).cast())
+            Some(NonNull::from(runq(0)))
         );
         assert_eq!(paths[0].prio[PRIORITY_NORMAL].limit_here, 500_000);
         assert_eq!(paths[3].prio[PRIORITY_NORMAL].limit_here, 500_000);
@@ -1640,7 +1634,7 @@ mod tests {
             assert_eq!(path.flags & FLG_INACTIVE, FLG_INACTIVE);
             assert_eq!(
                 path.prio[PRIORITY_NORMAL].runq,
-                Some(NonNull::from(runq(0)).cast())
+                Some(NonNull::from(runq(0)))
             );
         }
         // Without compact load every run queue stays active.
@@ -1716,9 +1710,9 @@ mod tests {
         let paths = migration_paths().snapshot();
         assert_eq!(
             paths[3].prio[PRIORITY_LOW].runq,
-            Some(NonNull::from(runq(1)).cast())
+            Some(NonNull::from(runq(1)))
         );
-        assert_eq!(paths[3].misc_evac_runq, Some(NonNull::from(runq(1)).cast()));
+        assert_eq!(paths[3].misc_evac_runq, Some(NonNull::from(runq(1))));
         assert_eq!(paths[1].misc_evac_runq, None);
         // erts_get_migration_paths returns null to unmanaged callers.
         assert!(erts_check_emigration_need(runq(3), 1).is_none());

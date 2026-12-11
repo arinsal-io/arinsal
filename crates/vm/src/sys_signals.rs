@@ -2,7 +2,6 @@
 //!
 //! Port of erts/emulator/sys/unix/sys.c (signal delivery), OTP-29.1.1.
 
-use crate::process::Message;
 use arinsal_term::{Term, TermBuilder, global_atoms};
 mod raw;
 
@@ -213,20 +212,17 @@ fn signal_notify_requested(signal: &str) {
     let Some(receiver) = scheduler.erts_proc_lookup_ref(pid) else {
         return;
     };
+    let mut locks = 0;
+    let (mut mp, mut hp) = crate::erts_alloc_message_heap(&receiver, &mut locks, 3);
+    let msg = hp.build(&mut mp, 3, |hp| {
+        TermBuilder::new(hp).tuple2(
+            Term::atom(arinsal_term::atoms::NOTIFY),
+            crate::atom_cache::put(signal),
+        )
+    });
     let from = Term::atom(arinsal_term::atoms::SYSTEM);
-    Message::alloc_message_heap(
-        &receiver,
-        None,
-        from,
-        3,
-        |hp| {
-            TermBuilder::new(hp).tuple2(
-                Term::atom(arinsal_term::atoms::NOTIFY),
-                crate::atom_cache::put(signal),
-            )
-        },
-        |message, locks| receiver.erts_queue_proc_message(locks, from, message, None, None),
-    );
+    crate::erts_queue_message(&receiver, locks, mp, msg, from, None);
+    drop(hp);
 }
 
 /// The main thread after `erl_start` has started the schedulers: it never returns. On Darwin it

@@ -660,9 +660,14 @@ struct TraceChild {
 impl Drop for TraceChild {
     fn drop(&mut self) {
         if !self.finished {
-            let group = Pid::from_raw(self.child.id() as i32).expect("child process group");
-            let _ = kill_process_group(group, Signal::KILL);
-            let _ = self.child.wait_polled();
+            let pid = self.child.id();
+            let group = Pid::from_raw(pid as i32).expect("child process group");
+            if let Err(error) = kill_process_group(group, Signal::KILL) {
+                eprintln!("signal trace process group {pid}: {error}");
+            }
+            if let Err(error) = self.child.wait_polled() {
+                eprintln!("reap trace process {pid}: {error}");
+            }
         }
     }
 }
