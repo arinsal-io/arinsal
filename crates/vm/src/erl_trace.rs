@@ -9,7 +9,7 @@ use crate::erl_printf::{printf_t, write_f_add_cr};
 use crate::erl_process::proc_ref;
 use crate::process::Message;
 use crate::trace::ErtsTracer;
-use crate::{MessageNode, Pid, ProcRef, Process, erts_thr_progress_unmanaged_delay, psflg};
+use crate::{Pid, Process, erts_thr_progress_unmanaged_delay, psflg};
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Term, atoms};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -381,14 +381,11 @@ fn dispatch(smqp: &mut SysMsgQ) {
     if matches!(smqp.ty, SysMsgType::Sysmon | SysMsgType::Sysprof) && smqp.from == receiver {
         return;
     }
+    // `proc_locks = ERTS_PROC_LOCKS_MSG_SEND`.
+    let proc_locks = crate::ERTS_PROC_LOCK_MSGQ;
     if let Some(pid) = Pid::from_term(receiver) {
-        let queued = crate::erl_process::erts_proc().erts_proc_lookup_raw(pid, |proc| {
-            proc.queue_dispatched_system_message(|| {
-                (Message::from_system_message(smqp.heap.take()), smqp.term)
-            })
-        });
-        if queued == Some(true) {
-            return;
+        if let Some(proc) = crate::erl_process::erts_pid2proc(None, 0, pid, proc_locks) {
+            return queue_proc_msg(proc, smqp);
         }
         if smqp.ty != SysMsgType::Errlgr {
             return disp_failure(smqp, receiver);
@@ -398,22 +395,22 @@ fn dispatch(smqp: &mut SysMsgQ) {
         receiver = Term::atom(atoms::LOGGER);
     }
     if receiver == Term::atom(atoms::LOGGER) {
-        let queued = crate::register::erts_whereis_process(atoms::LOGGER, |proc| {
-            smqp.from.word() == proc.pid().word()
-                || proc.queue_dispatched_system_message(|| {
-                    (Message::from_system_message(smqp.heap.take()), smqp.term)
-                })
-        });
-        if queued != Some(true) {
-            disp_failure(smqp, receiver);
+        match crate::register::erts_whereis_process(None, 0, atoms::LOGGER, proc_locks, 0) {
+            None => disp_failure(smqp, receiver),
+            // drop_sys_msg: `erts_proc_unlock(proc, proc_locks)`.
+            Some(proc) if smqp.from == proc.id() => proc.erts_proc_unlock(proc_locks),
+            Some(proc) => queue_proc_msg(proc, smqp),
         }
     } else if receiver == Term::atom(atoms::UNDEFINED) {
     } else if !receiver.is_port()
-        || crate::port::erts_port()
-            .id2port_sflgs(receiver, crate::drv::SFLGS_INVALID_TRACER_LOOKUP, |port| {
+        || crate::port::port_tab_id2port_sflgs(
+            receiver,
+            crate::drv::SFLGS_INVALID_TRACER_LOOKUP,
+            |port| {
                 write_sys_msg_to_port(&port, smqp.term);
-            })
-            .is_none()
+            },
+        )
+        .is_none()
     {
         disp_failure(smqp, receiver);
     }
@@ -496,29 +493,17 @@ fn disp_failure(smqp: &SysMsgQ, receiver: Term) {
     }
 }
 
-impl ProcRef {
-    /// Queue the dispatcher's `am_system` message while holding the receiver's MSGQ lock.
-    // Port of erts/emulator/beam/erl_trace.c (sys_msg_dispatcher_func, queue_proc_msg) and
-    // erl_message.c (erts_queue_message), OTP-29.1.1.
-    pub(crate) fn queue_dispatched_system_message(
-        &self,
-        new_message: impl FnOnce() -> (MessageNode, Term),
-    ) -> bool {
-        // `erts_pid2proc(NULL, 0, receiver, ERTS_PROC_LOCKS_MSG_SEND)`.
-        let mut msgq = self.lock_msgq();
-        if self
-            .proc_state()
-            .read_nob()
-            .intersects(psflg::FREE | psflg::EXITING)
-        {
-            return false;
-        }
-        let (mp, msg) = new_message();
-        let from = Term::atom(atoms::SYSTEM);
-        crate::erts_queue_message(self, 0, mp, msg, from, Some(&mut msgq));
-        drop(msgq);
-        true
-    }
+/// `queue_proc_msg`: the dispatcher's `am_system` message into `proc`, whose
+/// `ERTS_PROC_LOCKS_MSG_SEND` the lookup took; released after the message is queued.
+// Port of erts/emulator/beam/erl_trace.c (sys_msg_dispatcher_func, queue_proc_msg),
+// OTP-29.1.1.
+fn queue_proc_msg(proc: crate::ProcPtr, smqp: &mut SysMsgQ) {
+    let mut msgq = crate::MsgqLock::from_held(proc.native_abi());
+    let mp = Message::from_system_message(smqp.heap.take());
+    let from = Term::atom(atoms::SYSTEM);
+    crate::erts_queue_message(&proc, 0, mp, smqp.term, from, Some(&mut msgq));
+    // `erts_proc_unlock(proc, proc_locks)`.
+    drop(msgq);
 }
 
 impl Process {

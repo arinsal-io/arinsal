@@ -70,7 +70,8 @@ pub fn erts_init_proc_lock(cpus: Option<usize>, no_schedulers: usize) {
     let (spin, aux) = match cpus {
         Some(cpus) if cpus > 1 => (
             ERTS_PROC_LOCK_SPIN_COUNT_BASE
-                + ERTS_PROC_LOCK_SPIN_COUNT_SCHED_INC * no_schedulers as i32,
+                + ERTS_PROC_LOCK_SPIN_COUNT_SCHED_INC
+                    * i32::try_from(no_schedulers).expect("scheduler count fits int"),
             ERTS_PROC_LOCK_AUX_SPIN_COUNT,
         ),
         Some(_) => (0, 0),

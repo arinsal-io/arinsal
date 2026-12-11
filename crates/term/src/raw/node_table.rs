@@ -31,6 +31,14 @@ pub struct DeOwned<T>(UnsafeCell<T>);
 // single owner, through `with` by that owner (type doc).
 unsafe impl<T: Send> Sync for DeOwned<T> {}
 
+// SAFETY: a `Node` is one counted reference on an `ErlNode`, which `erts_node_table` frees only
+// once no reference remains (`try_delete_node` under the write lock). The fields read through
+// it are immutable after `node_table_alloc` (`sysname`, `creation`, `dist_entry`) or atomic
+// (`refc`), so the reference may move to and be shared by any thread, as erts shares `ErlNode *`.
+unsafe impl Send for crate::node_table::Node {}
+// SAFETY: as for `Send` above.
+unsafe impl Sync for crate::node_table::Node {}
+
 impl<T> DeOwned<T> {
     /// A cell holding `value`.
     pub const fn new(value: T) -> Self {
@@ -204,9 +212,10 @@ impl DistEntryHead {
     // Port of erts/emulator/beam/dist.h (erts_de_rlock), OTP-29.1.1.
     pub unsafe fn rlock_with<'a, T>(&'a self, rest: &'a DeOwned<T>) -> DeReadLock<'a, T> {
         let held = pinned(&self.rwmtx).read();
-        // SAFETY: the read lock of `dep->rwmtx` protects both cells (caller's contract for
-        // `rest`) and excludes every writer for `'a`.
-        let (rw, rest) = unsafe { (&*self.rw.0.get(), &*rest.0.get()) };
+        // SAFETY: the read lock excludes writes to the entry fields.
+        let rw = unsafe { &*self.rw.0.get() };
+        // SAFETY: the caller identified the other cell protected by the same lock.
+        let rest = unsafe { &*rest.0.get() };
         DeReadLock {
             _held: held,
             rw,
@@ -221,9 +230,10 @@ impl DistEntryHead {
     // Port of erts/emulator/beam/dist.h (erts_de_rwlock), OTP-29.1.1.
     pub unsafe fn rwlock_with<'a, T>(&'a self, rest: &'a DeOwned<T>) -> DeWriteLock<'a, T> {
         let held = pinned(&self.rwmtx).write();
-        // SAFETY: the write lock of `dep->rwmtx` protects both cells (caller's contract for
-        // `rest`) and excludes every other access for `'a`.
-        let (rw, rest) = unsafe { (&mut *self.rw.0.get(), &mut *rest.0.get()) };
+        // SAFETY: the write lock gives exclusive access to the entry fields.
+        let rw = unsafe { &mut *self.rw.0.get() };
+        // SAFETY: the same lock gives exclusive access to the caller's separate cell.
+        let rest = unsafe { &mut *rest.0.get() };
         DeWriteLock {
             _held: held,
             rw,
@@ -245,7 +255,9 @@ impl DistEntryHead {
         let rw = self.rw.0.get();
         // SAFETY: only `cache` is read, through a raw place projection; the caller's port lock
         // excludes its writers.
-        unsafe { (*std::ptr::addr_of!((*rw).cache)).as_deref() }
+        let cache = unsafe { std::ptr::addr_of!((*rw).cache) };
+        // SAFETY: the port lock keeps the cache alive and excludes writes to this field.
+        unsafe { (*cache).as_deref() }
     }
 }
 

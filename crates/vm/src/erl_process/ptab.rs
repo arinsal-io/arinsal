@@ -3,14 +3,12 @@
 #[cfg(debug_assertions)]
 use super::thr_progress;
 use super::{
-    CP, ErtsPsState, ErtsRunQueueHead, ErtsSchedulerData, ErtsTracerRefOwners, ErtsTracerRefs,
-    HeldMainLock, MainLock, MessageNode, Priority, ProcPtr, ProcRef, Process, PsFlg, Scheduler,
-    creator_run_queue, erts_no_schedulers, erts_proc_trylock_main,
-    erts_thr_progress_unmanaged_delay, in_dirty_state, normal_run_queues, proc_ref, process_lock,
-    psflg, run_queue, runq, runq_word,
+    CP, ErtsPsState, ErtsRunQueueHead, ErtsSchedulerData, ErtsTracerRefs, HeldMainLock, MainLock,
+    MessageNode, Priority, ProcPtr, ProcRef, Process, PsFlg, Scheduler, creator_run_queue,
+    erts_no_schedulers, erts_proc_trylock_main, erts_thr_progress_unmanaged_delay, in_dirty_state,
+    normal_run_queues, proc_ref, process_lock, psflg, run_queue, runq, runq_word,
 };
-use crate::erl_ptab::ErtsPTab;
-use arinsal_term::ptab::PtabIdRing;
+use arinsal_term::ptab::{ERTS_PROC, ErtsPTab};
 use std::fmt;
 use std::sync::atomic::Ordering;
 
@@ -83,7 +81,9 @@ impl Pid {
     // Port of erts/emulator/beam/erl_ptab.h (erts_ptab_id2data), OTP-29.1.1.
     #[inline]
     pub fn data(self) -> u64 {
-        arinsal_term::ptab::process_table_layout().pixdata2data(self.pixdata())
+        arinsal_term::ptab::ERTS_PROC
+            .r_o()
+            .pixdata2data(self.pixdata())
     }
 
     /// The permuted table data stored in the word (`internal_pid_data`).
@@ -277,8 +277,6 @@ impl Drop for SpawnedProcess {
 }
 
 // Port of erts/emulator/beam/erl_process.c (erts_proc), OTP-29.1.1.
-static ERTS_PROC: crate::erl_ptab::raw::ErtsPTabStatic =
-    crate::erl_ptab::raw::ErtsPTabStatic::new();
 
 #[inline(always)]
 pub(crate) fn erts_proc() -> &'static ErtsPTab {
@@ -295,7 +293,7 @@ pub(crate) fn erts_proc_ptab_initialized() -> bool {
 // Port of erts/emulator/beam/break.c (process_info: the erts_pix2proc loop), OTP-29.1.1.
 pub(crate) fn erts_pix2proc_foreach(f: impl FnMut(&ProcRef)) {
     let table = erts_proc();
-    table.with_slot_range(0, table.ids.process_slot_count(), f);
+    proc_tab_with_slot_range(0, table.r.o.max(), f);
 }
 
 /// Every process a debug walk of the whole system visits: the process table's elements, then
@@ -332,224 +330,190 @@ pub(crate) fn erts_init_process(
 // Port of erts/emulator/beam/erl_process.c (erts_init_process: erts_ptab_init_table(&erts_proc)),
 // OTP-29.1.1.
 fn init_proc_table(proc_tab_size: u32, legacy: bool) -> ErtsPTab {
-    let new_table = if legacy {
-        PtabIdRing::new_legacy_table
-    } else {
-        PtabIdRing::new_table
-    };
-    let ids = new_table(
+    let ptab = ErtsPTab::erts_ptab_init_table(
         arinsal_alloc::typed::ErtsAlcType::PROC_TABLE,
-        proc_tab_size,
         proc_ref::raw::invalid_process_common(),
+        proc_tab_size,
+        legacy,
     );
-    assert!(ids.layout().max() <= PID_LIMIT);
-    // erts_ptab_init_table fills in `erts_proc.r.o`, the one layout every pid word
-    // (`erts_ptab_make_id`) and `internal_pid_index` use: install it before any pid exists.
-    // Port of erts/emulator/beam/erl_ptab.c:383 (erts_ptab_init_table), OTP-29.1.1.
-    arinsal_term::ptab::set_process_table_layout(ids.layout());
-    ErtsPTab::erts_ptab_init_table(ids)
+    assert!(ptab.r.o.max() <= PID_LIMIT);
+    // `erts_proc.r.o` is the one layout every pid word (`erts_ptab_make_id`) and
+    // `internal_pid_index` use; the caller installs the table before any pid exists.
+    ptab
 }
 
-/// The process side of `erl_process.c` on `erts_proc`.
-impl ErtsPTab {
-    /// Table index of a pid, the order `erlang:processes/0` reports.
-    /// `internal_pid_index`: the mask of the word's payload.
-    // Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pixdata2pix), OTP-29.1.1.
-    #[inline]
-    pub(super) fn index(&self, pid: Pid) -> u32 {
-        self.erts_ptab_pixdata2pix(pid.pixdata())
-    }
+// The process side of `erl_process.c` on `erts_proc`.
 
-    #[cfg(test)]
-    /// Create a process with no code to run yet, the fields written into the allocated
-    /// block (erl_create_process: alloc_process, then the fields in place).
-    pub(super) fn insert(
-        &self,
-        priority: Priority,
-        run_queue: *mut ErtsRunQueueHead,
-        static_flags: arinsal_term::StcFlags,
-    ) -> Option<SpawnedProcess> {
-        self.insert_init(
-            crate::Process::erl_create_process_fields,
-            |_, _| {},
-            priority,
-            run_queue,
-            static_flags,
-            false,
-        )
-    }
-
-    /// `alloc_process`, which allocates the process struct and enters it into the table with
-    /// its early fields, then the rest of `erl_create_process`: `build` writes the other
-    /// fields, `init` sets the process up in place while the creator holds every lock.
-    ///
-    /// Port of erts/emulator/beam/erl_process.c (erl_create_process, alloc_process) and
-    /// erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
-    #[inline(always)]
-    fn insert_init(
-        &self,
-        build: impl FnOnce(crate::proc_create::raw::ProcessBlock),
-        init: impl FnOnce(Pid, &mut CP<'_>),
-        priority: Priority,
-        run_queue: *mut ErtsRunQueueHead,
-        static_flags: arinsal_term::StcFlags,
-        off_heap_msgq: bool,
-    ) -> Option<SpawnedProcess> {
-        // erl_process.c:12511-12520 (erl_create_process): `state` holds the priority bits and
-        // ERTS_PSFLG_OFF_HEAP_MSGQ.
-        let state = psflg::initial(priority.index() as u32)
-            | if off_heap_msgq {
-                psflg::OFF_HEAP_MSGQ
-            } else {
-                PsFlg::EMPTY
-            };
-        let process = ProcRef::alloc_process(self, run_queue, state)?;
-        build(process.block());
-        // Port of erts/emulator/beam/erl_process.c:12535 (alloc_process: "All proc locks are
-        // locked by this thread" until erl_create_process releases them and schedules the
-        // process), OTP-29.1.1.
-        let pid = process.pid();
-        let mut main_lock = MainLock::from_held(process.native_abi());
-        {
-            let mut c_p = CP::new(&process, &mut main_lock);
-            // erl_process.c (erl_create_process): static flags are set before the locks drop.
-            c_p.heap_mut().abi.static_flags = static_flags;
-            init(pid, &mut c_p);
-        }
-        CP::new(&process, &mut main_lock).erl_create_process_group_leader();
-        let main_lock = main_lock.keep_locked();
-        // The table's reference is the `refc` 1 that `erts_ptab_new_element` set; the creator
-        // keeps `Process *` without a reference.
-        let child = process.ptr();
-        std::mem::forget(process);
-        Some(SpawnedProcess::new(child, main_lock))
-    }
-
-    /// Run `f` on the process in slot `pix`. Thread progress keeps it alive: a managed thread
-    /// passes no progress point meanwhile, and another thread delays progress.
-    ///
-    /// Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw and the
-    /// erts_thr_progress_unmanaged_delay of erts_proc_lookup_inc_refc), OTP-29.1.1.
-    fn with_slot<R>(&self, pix: u32, f: impl FnOnce(&ProcRef) -> R) -> Option<R> {
-        let mut result = None;
-        let mut f = Some(f);
-        self.with_slot_range(pix, pix.saturating_add(1), |process| {
-            result = Some(f.take().expect("one slot callback is called once")(process));
-        });
-        result
-    }
-
-    /// Scan one range while delaying thread progress once for the whole chunk.
-    // Port of erts/emulator/beam/erl_ptab.c:888 (ptab_list_bif_engine), OTP-29.1.1.
-    // Out of line: inlined next to a managed-thread branch, LLVM hoists the thread-local address of
-    // the tpd key above the branch and a managed caller still pays the lookup.
-    #[inline(never)]
-    pub(crate) fn with_slot_range(&self, first: u32, limit: u32, mut f: impl FnMut(&ProcRef)) {
-        self.with_slot_range_inner(first, limit, None, &mut f);
-    }
-
-    /// Scan slots until the range ends or `max` occupied slots have been visited, returning
-    /// the first slot after the scan. The single thread-progress scope matches the process-table
-    /// scan in `erts_ptab_processes_next`.
-    // Port of erts/emulator/beam/erl_ptab.c:1515 (erts_ptab_processes_next), OTP-29.1.1.
-    #[inline(never)]
-    fn with_slot_range_limit(
-        &self,
-        first: u32,
-        limit: u32,
-        max: usize,
-        mut f: impl FnMut(&ProcRef),
-    ) -> u32 {
-        self.with_slot_range_inner(first, limit, Some(max), &mut f)
-    }
-
-    fn load_slot(&self, pix: u32) -> Option<ProcRef> {
-        if pix >= self.ids.process_slot_count() {
-            return None;
-        }
-        self.with_slot(pix, ProcRef::clone)
-    }
-
-    pub(crate) fn lookup(&self, pid: Pid) -> Option<ProcRef> {
-        self.load_slot(self.index(pid))
-            .filter(|process| process.pid() == pid)
-    }
-
-    /// Move the table interval past `ic`, so an element created later never shares it.
-    // Port of erts/emulator/beam/utils.c:3324 (ensure_later_interval_nob), OTP-29.1.1.
-    pub(super) fn ensure_later_interval_nob(&self, ic: u64) -> u64 {
-        let curr = self.list.interval().load(Ordering::Relaxed);
-        if curr > ic {
-            return curr;
-        }
-        self.list.interval().fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    /// `erts_proc_lookup_raw(pid)`: `f` on the live process, without touching its reference
-    /// count. The caller is a managed thread or holds an `erts_thr_progress_unmanaged_delay()`,
-    /// which keeps the process struct alive during the lookup.
-    // Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw), OTP-29.1.1.
-    #[inline]
-    pub(crate) fn erts_proc_lookup_raw<R>(
-        &self,
-        pid: Pid,
-        f: impl FnOnce(&ProcRef) -> R,
-    ) -> Option<R> {
-        self.erts_proc_lookup_raw_word(pid.word(), f)
-    }
-
-    /// [`ErtsPTab::erts_proc_lookup_raw`] by the tagged pid word: `internal_pid_index` is the
-    /// mask of the payload (`erts_ptab_id2pix`) and the element's `common.id` is compared with
-    /// the word.
-    // Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw), OTP-29.1.1.
-    #[inline]
-    pub(super) fn erts_proc_lookup_raw_word<R>(
-        &self,
-        word: u64,
-        f: impl FnOnce(&ProcRef) -> R,
-    ) -> Option<R> {
-        // `ERTS_LC_ASSERT(erts_thr_progress_lc_is_delaying())`.
-        #[cfg(debug_assertions)]
-        assert!(thr_progress::erts_thr_progress_lc_is_delaying());
-        let pix = ((word >> 4) as usize) & self.pix_mask;
-        ProcRef::with_slot_managed(self.tab, pix, word, f)
-    }
-
-    // Port of erts/emulator/beam/erl_process_lock.c (erts_proc_lookup_raw_inc_refc), OTP-29.1.1.
-    pub(crate) fn lookup_raw_inc_refc(&self, pid: Pid) -> Option<ProcRef> {
-        let _dhndl = erts_thr_progress_unmanaged_delay();
-        self.erts_proc_lookup_raw(pid, ProcRef::clone)
-    }
-
-    fn live_count(&self) -> usize {
-        (0..self.ids.process_slot_count())
-            .filter(|&pix| {
-                self.ids
-                    .process_slot_load(pix, Ordering::Acquire)
-                    .is_some_and(|slot| !slot.is_null() && slot != self.ids.invalid_element())
-            })
-            .count()
-    }
-
-    /// Live pids in slots `first..limit`, at most `max`, and the slot after the last
-    /// one inspected.
-    ///
-    /// Port of erts/emulator/beam/erl_ptab.c:1515 (erts_ptab_processes_next scan loop), OTP-29.1.1.
-    fn pids_in_range(&self, first: u32, limit: u32, max: usize) -> (Vec<Pid>, u32) {
-        let mut pids = Vec::new();
-        let limit = limit.min(self.ids.process_slot_count());
-        let scan_end = self.with_slot_range_limit(first, limit, max, |process| {
-            pids.push(process.pid());
-        });
-        (pids, scan_end)
-    }
+/// Table index of a pid, the order `erlang:processes/0` reports.
+/// `internal_pid_index`: the mask of the word's payload.
+// Port of erts/emulator/beam/erl_ptab.h (erts_ptab_pixdata2pix), OTP-29.1.1.
+#[inline]
+pub(crate) fn proc_tab_index(pid: Pid) -> u32 {
+    erts_proc().r.o.pixdata2pix(pid.pixdata())
 }
 
-/// Return the user priority of a live process.
-// Port of erts/emulator/beam/erl_process.c:9444 (`erts_get_process_priority`), OTP-29.1.1.
-pub fn erts_proc_priority(_esdp: &ErtsSchedulerData, pid: Pid) -> Option<Priority> {
-    let process = erts_proc().lookup(pid)?;
-    Some(process.user_priority())
+#[cfg(test)]
+/// Create a process with no code to run yet, the fields written into the allocated
+/// block (erl_create_process: alloc_process, then the fields in place).
+pub(crate) fn proc_tab_insert(
+    priority: Priority,
+    run_queue: *mut ErtsRunQueueHead,
+    static_flags: arinsal_term::StcFlags,
+) -> Option<SpawnedProcess> {
+    proc_tab_insert_init(
+        crate::Process::erl_create_process_fields,
+        |_, _| {},
+        priority,
+        run_queue,
+        static_flags,
+        false,
+    )
+}
+
+/// `alloc_process`, which allocates the process struct and enters it into the table with
+/// its early fields, then the rest of `erl_create_process`: `build` writes the other
+/// fields, `init` sets the process up in place while the creator holds every lock.
+///
+/// Port of erts/emulator/beam/erl_process.c (erl_create_process, alloc_process) and
+/// erl_ptab.c (erts_ptab_new_element), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn proc_tab_insert_init(
+    build: impl FnOnce(crate::proc_create::raw::ProcessBlock),
+    init: impl FnOnce(Pid, &mut CP<'_>),
+    priority: Priority,
+    run_queue: *mut ErtsRunQueueHead,
+    static_flags: arinsal_term::StcFlags,
+    off_heap_msgq: bool,
+) -> Option<SpawnedProcess> {
+    // erl_process.c:12511-12520 (erl_create_process): `state` holds the priority bits and
+    // ERTS_PSFLG_OFF_HEAP_MSGQ.
+    let state = psflg::initial(priority.index() as u32)
+        | if off_heap_msgq {
+            psflg::OFF_HEAP_MSGQ
+        } else {
+            PsFlg::EMPTY
+        };
+    let process = ProcRef::alloc_process(erts_proc(), run_queue, state)?;
+    build(process.block());
+    // Port of erts/emulator/beam/erl_process.c:12535 (alloc_process: "All proc locks are
+    // locked by this thread" until erl_create_process releases them and schedules the
+    // process), OTP-29.1.1.
+    let pid = process.pid();
+    let mut main_lock = MainLock::from_held(process.native_abi());
+    {
+        let mut c_p = CP::new(&process, &mut main_lock);
+        // erl_process.c (erl_create_process): static flags are set before the locks drop.
+        c_p.heap_mut().abi.static_flags = static_flags;
+        init(pid, &mut c_p);
+    }
+    CP::new(&process, &mut main_lock).erl_create_process_group_leader();
+    let main_lock = main_lock.keep_locked();
+    // The table's reference is the `refc` 1 that `erts_ptab_new_element` set; the creator
+    // keeps `Process *` without a reference.
+    let child = process.ptr();
+    std::mem::forget(process);
+    Some(SpawnedProcess::new(child, main_lock))
+}
+
+/// Scan one range while delaying thread progress once for the whole chunk.
+// Port of erts/emulator/beam/erl_ptab.c:888 (ptab_list_bif_engine), OTP-29.1.1.
+// Out of line: inlined next to a managed-thread branch, LLVM hoists the thread-local address of
+// the tpd key above the branch and a managed caller still pays the lookup.
+#[inline(never)]
+pub(crate) fn proc_tab_with_slot_range(first: u32, limit: u32, mut f: impl FnMut(&ProcRef)) {
+    super::raw::proc_tab_with_slot_range_inner(first, limit, None, &mut f);
+}
+
+/// Scan slots until the range ends or `max` occupied slots have been visited, returning
+/// the first slot after the scan. The single thread-progress scope matches the process-table
+/// scan in `erts_ptab_processes_next`.
+// Port of erts/emulator/beam/erl_ptab.c:1515 (erts_ptab_processes_next), OTP-29.1.1.
+#[inline(never)]
+pub(crate) fn proc_tab_with_slot_range_limit(
+    first: u32,
+    limit: u32,
+    max: usize,
+    mut f: impl FnMut(&ProcRef),
+) -> u32 {
+    super::raw::proc_tab_with_slot_range_inner(first, limit, Some(max), &mut f)
+}
+
+/// `erts_proc_lookup_raw(pid)`: `f` on the live process, without touching its reference
+/// count. The caller is a managed thread or holds an `erts_thr_progress_unmanaged_delay()`,
+/// which keeps the process struct alive during the lookup.
+// Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw), OTP-29.1.1.
+#[inline]
+pub(crate) fn proc_tab_lookup_raw<R>(pid: Pid, f: impl FnOnce(&ProcRef) -> R) -> Option<R> {
+    proc_tab_lookup_raw_word(pid.word(), f)
+}
+
+/// [`ErtsPTab::erts_proc_lookup_raw`] by the tagged pid word: `internal_pid_index` is the
+/// mask of the payload (`erts_ptab_id2pix`) and the element's `common.id` is compared with
+/// the word.
+// Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw), OTP-29.1.1.
+#[inline]
+pub(crate) fn proc_tab_lookup_raw_word<R>(word: u64, f: impl FnOnce(&ProcRef) -> R) -> Option<R> {
+    // `ERTS_LC_ASSERT(erts_thr_progress_lc_is_delaying())`.
+    #[cfg(debug_assertions)]
+    assert!(thr_progress::erts_thr_progress_lc_is_delaying());
+    let ptab = erts_proc();
+    let slot = ptab.erts_ptab_pix2intptr(ptab.r.o.pixdata2pix(word >> 4));
+    ProcRef::with_slot_managed(slot, word, f)
+}
+
+/// `erts_proc_lookup(pid)`: [`proc_tab_lookup_raw`] that does not find a process that has
+/// begun exiting (`ERTS_PROC_IS_EXITING`). The caller delays thread progress: a managed thread,
+/// or one holding `erts_thr_progress_unmanaged_delay()`.
+// Port of erts/emulator/beam/erl_process_lock.h:1151 (erts_proc_lookup), OTP-29.1.1.
+#[inline]
+pub(crate) fn proc_tab_lookup<R>(pid: Pid, f: impl FnOnce(&ProcRef) -> R) -> Option<R> {
+    proc_tab_lookup_raw(pid, |proc| {
+        (!proc.proc_state().read_acqb().intersects(psflg::EXITING)).then(|| f(proc))
+    })
+    .flatten()
+}
+
+/// `erts_proc_lookup_raw(pid)` under `erts_thr_progress_unmanaged_delay()`, and a reference on
+/// the process found, unless it is exiting and `allow_exit` is false.
+// Port of erts/emulator/beam/erl_process_lock.c:1001 (proc_lookup_inc_refc), OTP-29.1.1.
+fn proc_lookup_inc_refc(pid: Pid, allow_exit: bool) -> Option<ProcRef> {
+    let _dhndl = erts_thr_progress_unmanaged_delay();
+    proc_tab_lookup_raw(pid, |proc| {
+        // `!allow_exit && ERTS_PROC_IS_EXITING(proc)`.
+        (allow_exit || !proc.proc_state().read_acqb().intersects(psflg::EXITING))
+            .then(|| proc.erts_proc_inc_refc())
+    })
+    .flatten()
+}
+
+/// `erts_proc_lookup_raw_inc_refc(pid)`: a referenced process, exiting or not.
+// Port of erts/emulator/beam/erl_process_lock.c:1026 (erts_proc_lookup_raw_inc_refc), OTP-29.1.1.
+pub(crate) fn erts_proc_lookup_raw_inc_refc(pid: Pid) -> Option<ProcRef> {
+    proc_lookup_inc_refc(pid, true)
+}
+
+pub(crate) fn proc_tab_live_count() -> usize {
+    let o = &erts_proc().r.o;
+    o.tab()
+        .iter()
+        .filter(|slot| {
+            let slot = slot.load(Ordering::Acquire);
+            !slot.is_null() && slot != o.invalid_element()
+        })
+        .count()
+}
+
+/// Live pids in slots `first..limit`, at most `max`, and the slot after the last
+/// one inspected.
+///
+/// Port of erts/emulator/beam/erl_ptab.c:1515 (erts_ptab_processes_next scan loop), OTP-29.1.1.
+pub(crate) fn proc_tab_pids_in_range(first: u32, limit: u32, max: usize) -> (Vec<Pid>, u32) {
+    let mut pids = Vec::new();
+    let limit = limit.min(erts_proc().r.o.max());
+    let scan_end = proc_tab_with_slot_range_limit(first, limit, max, |process| {
+        pids.push(process.pid());
+    });
+    (pids, scan_end)
 }
 
 /// Release a spawned child's main lock and schedule it on its initialized run queue
@@ -602,7 +566,7 @@ pub fn erts_proc_lookup_raw<R>(
 ) -> Option<R> {
     // `!ERTS_SCHEDULER_IS_DIRTY(esdp)`: a normal scheduler is a managed thread.
     if esdp.as_normal().is_some() {
-        erts_proc().erts_proc_lookup_raw(to, |process| f(&RawProc { process }))
+        proc_tab_lookup_raw(to, |process| f(&RawProc { process }))
     } else {
         dirty_proc_lookup_raw(to, f)
     }
@@ -615,7 +579,7 @@ pub fn erts_proc_lookup_raw<R>(
 #[inline(never)]
 fn dirty_proc_lookup_raw<R>(to: Pid, f: impl FnOnce(&RawProc<'_>) -> R) -> Option<R> {
     let _dhndl = erts_thr_progress_unmanaged_delay();
-    erts_proc().erts_proc_lookup_raw(to, |process| f(&RawProc { process }))
+    proc_tab_lookup_raw(to, |process| f(&RawProc { process }))
 }
 
 /// Look up a process that has not entered exit, as `erts_proc_lookup` does.
@@ -625,8 +589,13 @@ pub fn erts_proc_lookup<R>(
     to: Pid,
     f: impl FnOnce(&RawProc<'_>) -> R,
 ) -> Option<R> {
+    // `ERTS_PROC_IS_EXITING(proc)`: an acquire read of `p->state`.
     erts_proc_lookup_raw(esdp, to, |rp| {
-        (!rp.state().intersects(psflg::EXITING)).then(|| f(rp))
+        (!rp.process
+            .proc_state()
+            .read_acqb()
+            .intersects(psflg::EXITING))
+        .then(|| f(rp))
     })
     .flatten()
 }
@@ -652,19 +621,11 @@ pub(crate) fn erts_ptab_delete_element(pid: Pid) {
 }
 
 impl Scheduler {
-    /// Retain the process in `erts_proc_lookup(pid)` past the current progress point.
-    // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup, erts_proc_inc_refc).
-    pub fn erts_proc_lookup_ref(&self, pid: Pid) -> Option<ProcRef> {
-        erts_proc().lookup(pid)
-    }
-}
-
-impl Scheduler {
     /// Run `f` on the state word (`p->state`, [`psflg`]) of `pid`.
     // Port of erts/emulator/beam/erl_process_lock.h:1135 (erts_proc_lookup_raw) followed by a
     // read or cmpxchg of `rp->state`, OTP-29.1.1.
     pub fn with_proc_state<R>(&self, pid: Pid, f: impl FnOnce(&ErtsPsState) -> R) -> Option<R> {
-        erts_proc().erts_proc_lookup_raw(pid, |process| f(process.proc_state()))
+        proc_tab_lookup_raw(pid, |process| f(process.proc_state()))
     }
     /// Whether `pid` is alive with no exit started and no signals queued: the state word has none of
     /// `ERTS_PSFLG_EXITING | SIG_Q | MSG_SIG_IN_Q | NMSG_SIG_IN_Q`. `None` when the process is gone.
@@ -680,12 +641,12 @@ impl Scheduler {
                 .intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
         };
         let _dhndl = erts_thr_progress_unmanaged_delay();
-        erts_proc().erts_proc_lookup_raw(pid, check)
+        proc_tab_lookup_raw(pid, check)
     }
     /// [`Scheduler::is_quiet`] of a managed caller, by the tagged pid word
     /// (`erts_proc_lookup_raw(pid)` followed by the state test of `is_process_alive_1`).
     pub fn is_quiet_word(&self, word: u64) -> Option<bool> {
-        erts_proc().erts_proc_lookup_raw_word(word, |process| {
+        proc_tab_lookup_raw_word(word, |process| {
             !process
                 .proc_state()
                 .read_acqb()
@@ -705,7 +666,7 @@ impl Scheduler {
     /// with [`erts_schedule_spawned`] or [`Self::schedule_spawned`].
     pub(crate) fn spawn_unscheduled_handle(&self, priority: Priority) -> Option<SpawnedProcess> {
         let run_queue = runq_word(creator_run_queue(), false);
-        erts_proc().insert(priority, run_queue, arinsal_term::StcFlags::EMPTY)
+        proc_tab_insert(priority, run_queue, arinsal_term::StcFlags::EMPTY)
     }
     /// Insert a child whose fields `build` writes into the allocated block and `init` sets up
     /// in place while the creator holds its locks, on the one-based scheduler `scheduler_id`
@@ -726,7 +687,7 @@ impl Scheduler {
             debug_assert!((1..=erts_no_schedulers()).contains(&id));
             id - 1
         });
-        erts_proc().insert_init(
+        proc_tab_insert_init(
             build,
             init,
             priority,
@@ -758,7 +719,7 @@ impl Scheduler {
             debug_assert!((1..=erts_no_schedulers()).contains(&id));
             id - 1
         });
-        erts_proc().insert_init(
+        proc_tab_insert_init(
             build,
             init,
             priority,
@@ -783,7 +744,7 @@ impl Scheduler {
         priority: Priority,
     ) -> Option<SpawnedProcess> {
         debug_assert!((1..=erts_no_schedulers()).contains(&scheduler_id));
-        erts_proc().insert(
+        proc_tab_insert(
             priority,
             runq_word(runq(scheduler_id - 1), true),
             arinsal_term::StcFlags::EMPTY,
@@ -812,7 +773,7 @@ impl Scheduler {
         off_heap_msgq: bool,
     ) -> Option<Pid> {
         debug_assert!(worker < erts_no_schedulers());
-        let spawned = erts_proc().insert_init(
+        let spawned = proc_tab_insert_init(
             build,
             init,
             priority,
@@ -836,81 +797,7 @@ impl Scheduler {
     }
     /// User priority of a live process.
     pub fn process_priority(&self, pid: Pid) -> Option<Priority> {
-        erts_proc().erts_proc_lookup_raw(pid, |process| process.user_priority())
-    }
-}
-
-impl Scheduler {
-    /// Whether a pid currently identifies a live task.
-    // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw: a managed thread
-    // delays no thread progress), OTP-29.1.1.
-    pub fn lookup(&self, pid: Pid) -> bool {
-        self.with_proc_lookup_raw(pid, |_| ()).is_some()
-    }
-
-    /// Whether a pid identifies a process that has yet to begin exiting.
-    // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_lookup), OTP-29.1.1.
-    pub fn erts_proc_lookup(&self, pid: Pid) -> bool {
-        self.with_proc_lookup_raw(pid, |process| {
-            !process.proc_state().read_acqb().intersects(psflg::EXITING)
-        }) == Some(true)
-    }
-
-    /// Look up the full pid before executing `f`, including a receiver that is exiting.
-    // Port of erts/emulator/beam/erl_process_lock.h (erts_proc_lookup_raw), OTP-29.1.1.
-    // The callers run on any thread: `erts_thr_progress_unmanaged_delay()` around the lookup,
-    // a no-op on a managed thread (erts_thr_progress_is_managed_thread).
-    pub fn with_proc_lookup_raw<R>(&self, pid: Pid, f: impl FnOnce(&ProcRef) -> R) -> Option<R> {
-        let _dhndl = erts_thr_progress_unmanaged_delay();
-        erts_proc().erts_proc_lookup_raw(pid, f)
-    }
-
-    /// The tracer references of `pid` (`common.tracee.first_ref`), read under its
-    /// ERTS_PROC_LOCK_TRACE, or `None` when no process has that pid.
-    // Port of erts/emulator/beam/erl_trace.c (get_tracer_ref on a process locked with
-    // ERTS_PROC_LOCK_TRACE), OTP-29.1.1.
-    pub fn erts_proc_tracee(&self, pid: Pid) -> Option<ErtsTracerRefOwners> {
-        erts_proc()
-            .lookup(pid)
-            .map(|process| process.snapshot_tracee())
-    }
-
-    /// `ERTS_TRACE_FLAGS(erts_proc_lookup(pid))`: the trace flags summary word of `pid`, read
-    /// without a lock, or `None` when no process has that pid.
-    // Port of erts/emulator/beam/erl_ptab.h (ERTS_P_ALL_TRACE_FLAGS: `common.tracee.
-    // all_trace_flags`, read by other processes without a lock), OTP-29.1.1.
-    pub fn erts_proc_trace_flags(&self, pid: Pid) -> Option<u32> {
-        erts_proc()
-            .lookup(pid)
-            .map(|process| process.trace_flags_word().load(Ordering::Acquire))
-    }
-
-    /// The process table interval the live task with this pid started in.
-    /// Port of erts/emulator/beam/erl_db.c (heir_started_interval), OTP-29.1.1.
-    pub fn started_interval(&self, pid: Pid) -> Option<u64> {
-        erts_proc()
-            .lookup(pid)
-            .map(|process| process.started_interval())
-    }
-    /// `p->static_flags` of the live process `pid`, read without its lock: erl_create_process
-    /// sets it before the process is published and nothing writes it later.
-    ///
-    /// Port of erts/emulator/beam/erl_bif_info.c (erts_internal_is_system_process_1:
-    /// `erts_proc_lookup(pid)->static_flags`), OTP-29.1.1.
-    pub fn static_flags(&self, pid: Pid) -> Option<arinsal_term::StcFlags> {
-        erts_proc()
-            .lookup(pid)
-            .map(|process| process.static_flags())
-    }
-    /// [`Self::started_interval`] of a new ETS heir, after making sure the table interval is
-    /// later, so a later incarnation of the same pid starts in a different interval.
-    ///
-    /// Port of erts/emulator/beam/erl_db.c (set_heir) and utils.c
-    /// (ensure_later_interval_nob), OTP-29.1.1.
-    pub fn heir_started_interval(&self, pid: Pid) -> Option<u64> {
-        let started = self.started_interval(pid)?;
-        erts_proc().ensure_later_interval_nob(started);
-        Some(started)
+        proc_tab_lookup_raw(pid, |process| process.user_priority())
     }
 }
 
@@ -921,7 +808,7 @@ impl Scheduler {
     }
     /// Number of live tasks; this scan is for diagnostics.
     pub fn live_count(&self) -> usize {
-        erts_proc().live_count()
+        proc_tab_live_count()
     }
 }
 
@@ -930,18 +817,18 @@ impl Scheduler {
     ///
     /// Returns the data of the next pid to hand out (the invalid data when the table is full).
     pub fn test_next_process_id(&self, set: bool, next_id: u64) -> u64 {
-        erts_proc().erts_ptab_test_next_id(set, next_id)
+        erts_proc().erts_ptab_test_next_id(set, next_id) as u64
     }
 
     /// Process-table slot of a pid; `erlang:processes/0` lists pids in this order.
     pub fn process_table_index(&self, pid: Pid) -> u32 {
-        erts_proc().index(pid)
+        proc_tab_index(pid)
     }
 
     /// Live pids in process-table slots `first..limit`, at most `max`, and the slot
     /// after the last one inspected (`erts_ptab_processes_next`).
     pub fn pids_in_table_range(&self, first: u32, limit: u32, max: usize) -> (Vec<Pid>, u32) {
-        erts_proc().pids_in_range(first, limit, max)
+        proc_tab_pids_in_range(first, limit, max)
     }
 
     /// Bytes reported by `erts_ptab_mem_size(&erts_proc)`.
@@ -956,14 +843,16 @@ impl Scheduler {
     }
     /// The number of BIF timers in `pid`'s bif-timer tree (`p->bif_timers`).
     pub fn bif_timers_of(&self, pid: Pid) -> usize {
-        erts_proc()
-            .erts_proc_lookup_raw(pid, |process| {
-                let mut btm = process.lock_btm();
-                if process.proc_state().read_acqb().intersects(psflg::EXITING) {
-                    return 0;
-                }
-                process.bif_timers(&mut btm).len()
-            })
-            .unwrap_or(0)
+        proc_tab_lookup_raw(pid, |process| {
+            let mut btm = process.lock_btm();
+            if process.proc_state().read_acqb().intersects(psflg::EXITING) {
+                return 0;
+            }
+            process.bif_timers(&mut btm).len()
+        })
+        .unwrap_or(0)
     }
 }
+
+// A table slot holds the address of a `Process`, whose `ErtsPTabElementCommon` is at offset 0.
+const _: () = assert!(crate::Process::COMMON_ID_OFFSET == 0);

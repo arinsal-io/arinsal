@@ -25,7 +25,7 @@ pub(crate) fn process_pids() -> Vec<Pid> {
     let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
         return Vec::new();
     };
-    let max = arinsal_term::ptab::process_table_layout().max();
+    let max = arinsal_term::ptab::ERTS_PROC.r_o().max();
     let mut pids = Vec::new();
     let mut index = 0u32;
     loop {
@@ -37,11 +37,6 @@ pub(crate) fn process_pids() -> Vec<Pid> {
         index = next;
     }
     pids
-}
-
-/// Whether `pid` is in the process table (`erts_proc_lookup`).
-pub(crate) fn process_alive(pid: Pid) -> bool {
-    crate::erl_process::erts_scheduler_if_started().is_some_and(|scheduler| scheduler.lookup(pid))
 }
 
 /// The status atom of a process state word.

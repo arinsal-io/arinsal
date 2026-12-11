@@ -143,7 +143,7 @@ pub(crate) fn erts_limited_stack_trace(
     to: &mut impl std::io::Write,
     p: &crate::Process,
 ) -> Result<(), crate::sys_signals::ErtsSysCaught> {
-    if crate::trace::is_sensitive(p, p.pid()) {
+    if crate::trace::is_sensitive(p) {
         return Ok(());
     }
     limited_stack_trace(to, p.heap.abi.stop as usize, p.heap.abi.hend as usize)
@@ -354,7 +354,7 @@ impl DeepDump {
     // Port of erts/emulator/beam/erl_process_dump.c (dump_process_info), OTP-29.1.1.
     fn dump_process_info(&mut self, to: &mut impl std::io::Write, p: crate::erl_process::ProcPtr) {
         let process = p.process();
-        if crate::trace::is_sensitive(process, process.pid()) {
+        if crate::trace::is_sensitive(process) {
             return;
         }
         let pid = crate::erl_printf::printf_t(arinsal_term::Term::from(process.pid()), -1);

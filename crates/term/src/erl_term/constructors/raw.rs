@@ -389,20 +389,6 @@ impl HeapBlockBuilder {
         self.written += values.len();
     }
 
-    /// Append reserved words from last to first, as the HAMT builder's stack pop loop does.
-    // Port of erts/emulator/beam/erl_map.c (hashmap_from_chunked_array), OTP-29.1.1.
-    #[inline(always)]
-    pub fn write_term_bits_reversed(&mut self, values: &[u64]) {
-        debug_assert!(self.written + values.len() <= self.words);
-        for (offset, value) in values.iter().rev().enumerate() {
-            store_at(
-                (self.start as *mut u64).wrapping_add(self.written + offset),
-                *value,
-            );
-        }
-        self.written += values.len();
-    }
-
     // Port of erts/emulator/beam/erl_vm.h (HAlloc), OTP-29.1.1.
     #[inline(always)]
     pub(super) fn write_word(&mut self, value: u64) {

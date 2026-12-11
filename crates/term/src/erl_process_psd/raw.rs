@@ -16,7 +16,9 @@ pub fn erts_psd_get<T>(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> Option<&T
     }
     // SAFETY: the published PSD allocation lives until Process drop; the slot is only changed
     // under its owning process lock, and the shared borrow prevents a local writer.
-    unsafe { (*psd).data[ix].load(Ordering::Acquire).cast::<T>().as_ref() }
+    let data = unsafe { (*psd).data[ix].load(Ordering::Acquire) };
+    // SAFETY: the slot's owner provides a live T for the duration of this process borrow.
+    unsafe { data.cast::<T>().as_ref() }
 }
 
 /// Mutably read one process-specific pointer (`erts_psd_get`).
@@ -27,7 +29,8 @@ pub fn erts_psd_get_mut<T>(process_psd: &mut AtomicPtr<ErtsPSD>, ix: usize) -> O
     if psd.is_null() {
         return None;
     }
-    // SAFETY: the published PSD allocation lives until Process drop; `&mut Process` excludes
-    // other Rust access to this process and the returned reference is tied to that borrow.
-    unsafe { (*psd).data[ix].load(Ordering::Acquire).cast::<T>().as_mut() }
+    // SAFETY: the published PSD allocation lives until Process drop.
+    let data = unsafe { (*psd).data[ix].load(Ordering::Acquire) };
+    // SAFETY: the slot's owner provides a live T and the process borrow excludes other access.
+    unsafe { data.cast::<T>().as_mut() }
 }

@@ -195,16 +195,12 @@ pub(crate) type TracerRef = crate::ErtsTracerRef<ErtsTracer, raw::SessionPointer
 pub(crate) type TracerRefs = crate::ErtsTracee<ErtsTracer, raw::SessionPointer>;
 type TracerRefSnapshot = crate::TracerRefSnapshot<ErtsTracer, raw::SessionRef>;
 
-/// `ERTS_P_ALL_TRACE_FLAGS(p)`: the trace flags summary word of `pid`, read without a lock.
-/// The process itself reads it through its own struct, others through the process table.
+/// `ERTS_P_ALL_TRACE_FLAGS(p)`: the trace flags summary word of the tracee `p`, read without
+/// a lock.
 // Port of erts/emulator/beam/erl_ptab.h (ERTS_P_ALL_TRACE_FLAGS), OTP-29.1.1.
-fn trace_flags_word(process: &Process, pid: Pid) -> u32 {
-    if process.self_pid() == Some(pid) {
-        return process.erts_trace_flags();
-    }
-    crate::erl_process::erts_scheduler_if_started()
-        .and_then(|scheduler| scheduler.erts_proc_trace_flags(pid))
-        .unwrap_or(0)
+#[inline(always)]
+fn trace_flags_word(p: &Process) -> u32 {
+    p.erts_trace_flags()
 }
 
 /// `ERTS_TRACE_FLAGS(c_p)`: the summary word of the running process, read from its own
@@ -234,12 +230,6 @@ pub(crate) fn c_p_flags(process: &Process) -> u64 {
     u64::from(word)
 }
 
-/// Whether `pid` traces any event of `class`: its summary word.
-// Port of erts/emulator/beam/erl_process.h (ERTS_IS_P_TRACED_FL), OTP-29.1.1.
-pub(crate) fn is_traced_fl(process: &Process, pid: Pid, class: u64) -> bool {
-    is_traced_word(trace_flags_word(process, pid), class)
-}
-
 /// `ERTS_IS_P_TRACED_FL(p, class)` on the summary word the caller already read: the running
 /// process reads it from its own struct (`c_p`).
 // Port of erts/emulator/beam/erl_process.h (ERTS_IS_P_TRACED_FL), OTP-29.1.1.
@@ -248,18 +238,13 @@ pub(crate) fn is_traced_word(word: u32, class: u64) -> bool {
     word & F_SENSITIVE == 0 && u64::from(word) & class != 0
 }
 
-/// `p->common.tracee.first_ref` of `pid`, under its trace lock.
+/// `p->common.tracee.first_ref` of the tracee `p`, under its trace lock.
 // Port of erts/emulator/beam/erl_trace.c (get_tracer_ref on `&p->common`), OTP-29.1.1.
-fn tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
-    if trace_flags_word(process, pid) == 0 {
+fn tracee_refs(p: &Process) -> Vec<TracerRefSnapshot> {
+    if trace_flags_word(p) == 0 {
         return Vec::new();
     }
-    if process.self_pid() == Some(pid) {
-        return process.snapshot_tracee();
-    }
-    crate::erl_process::erts_scheduler_if_started()
-        .and_then(|scheduler| scheduler.erts_proc_tracee(pid))
-        .unwrap_or_default()
+    p.snapshot_tracee()
 }
 
 /// Whether `reference` of the tracee `t_p_id` wants the event: `Some(true)` for `trace`,
@@ -292,11 +277,12 @@ fn may_remove_tracer_ref() -> bool {
     crate::erts_get_scheduler_id() != 0
 }
 
-/// The references of `pid` whose tracer is still there. A dead tracer's reference is deleted on
-/// the spot when `pid` is the process we run as, and skipped otherwise.
-// Port of erts/emulator/beam/erl_trace.c (erts_is_tracer_ref_proc_enabled), OTP-29.1.1.
-fn enabled_tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
-    let t_p_id = Term::from(pid);
+/// The references of `c_p`, the tracee we run as, whose tracer is still there. A dead
+/// tracer's reference is deleted on the spot on a normal scheduler.
+// Port of erts/emulator/beam/erl_trace.c (erts_is_tracer_ref_proc_enabled with `t_p == c_p`),
+// OTP-29.1.1.
+fn enabled_tracee_refs(c_p: &Process) -> Vec<TracerRefSnapshot> {
+    let t_p_id = c_p.id();
     let enabled = |reference: &TracerRefSnapshot| {
         reference.session.is_alive()
             && call_enabled_tracer(
@@ -307,9 +293,9 @@ fn enabled_tracee_refs(process: &Process, pid: Pid) -> Vec<TracerRefSnapshot> {
                 t_p_id,
             ) == Term::atom(atoms::TRACE)
     };
-    let (live, dead): (Vec<_>, Vec<_>) = tracee_refs(process, pid).into_iter().partition(enabled);
-    if !dead.is_empty() && process.self_pid() == Some(pid) && may_remove_tracer_ref() {
-        process.change_own_tracee::<_>(F_SENSITIVE, |refs| {
+    let (live, dead): (Vec<_>, Vec<_>) = tracee_refs(c_p).into_iter().partition(enabled);
+    if !dead.is_empty() && may_remove_tracer_ref() {
+        c_p.change_own_tracee::<_>(F_SENSITIVE, |refs| {
             refs.retain(|reference| {
                 !dead
                     .iter()
@@ -369,11 +355,11 @@ fn change_port_tracer_refs<R>(
 // Port of erts/emulator/beam/erl_process.h (F_SENSITIVE), OTP-29.1.1.
 pub(crate) use crate::F_SENSITIVE;
 
-/// `ERTS_IS_P_TRACED`'s sensitive test (`ERTS_P_ALL_TRACE_FLAGS(p) & F_SENSITIVE`) on `pid`:
-/// its summary word, read without a lock.
+/// `ERTS_IS_P_TRACED`'s sensitive test (`ERTS_P_ALL_TRACE_FLAGS(p) & F_SENSITIVE`) on the
+/// tracee `p`: its summary word, read without a lock.
 // Port of erts/emulator/beam/erl_ptab.h:76 (ERTS_IS_P_SENSITIVE), OTP-29.1.1.
-pub(crate) fn is_sensitive(process: &Process, pid: Pid) -> bool {
-    trace_flags_word(process, pid) & F_SENSITIVE != 0
+pub(crate) fn is_sensitive(p: &Process) -> bool {
+    trace_flags_word(p) & F_SENSITIVE != 0
 }
 
 /// One entry of a process's `save_calls` buffer.
@@ -446,10 +432,7 @@ pub(crate) fn set_save_calls(
 #[cold]
 #[inline(never)]
 pub(crate) fn save_call(p: &mut crate::CP<'_>, call: SavedCall) {
-    if p.process()
-        .self_pid()
-        .is_some_and(|pid| is_sensitive(p.process(), pid))
-    {
+    if is_sensitive(p.process()) {
         return;
     }
     let Some(scb) = crate::proc_create::raw::erts_psd_get_mut::<SavedCalls>(
@@ -503,14 +486,6 @@ pub(crate) fn saved_calls(process: &Process) -> Option<Vec<SavedCall>> {
             })
             .collect(),
     )
-}
-
-/// `ERTS_IS_P_TRACED_FL(c_p, class)` on the process we run as.
-// Port of erts/emulator/beam/erl_process.h (ERTS_IS_P_TRACED_FL), OTP-29.1.1.
-pub(crate) fn is_self_traced_fl(process: &Process, class: u64) -> bool {
-    process
-        .self_pid()
-        .is_some_and(|pid| is_traced_fl(process, pid, class))
 }
 
 /// `IS_TRACED_FL(prt, class)` on a port's summary word.
@@ -846,26 +821,6 @@ impl ErtsTracingEvent {
     }
 }
 
-pub(crate) fn configure_session(
-    process: crate::ProcPtr,
-    session: u64,
-    pid: Pid,
-    how_on: bool,
-    flags: u64,
-    tracer: &ErtsTracer,
-) -> u64 {
-    let Some(session_ref) = session_object(session) else {
-        return 0;
-    };
-    // Port of erts/emulator/beam/erl_trace.c:3680-3830 (erts_change_proc_trace_session_flags),
-    // OTP-29.1.1.
-    let (before, _) = change_tracee_locked(process, pid, |refs| {
-        apply_session_change(refs, session_ref.get(), how_on, flags, tracer)
-    })
-    .unwrap_or((0, false));
-    before
-}
-
 /// `start_trace` on a process: the tracee is locked with `ERTS_PROC_LOCKS_ALL`, so the change is
 /// not interleaved with the tracee's signal handling (which holds its main lock), and a tracee
 /// that keeps a live tracer is left alone. Returns whether the change was applied.
@@ -1031,7 +986,7 @@ pub(crate) fn port_closed(handle: &crate::port::Port) {
 // Port of erts/emulator/beam/erl_bif_trace.c (trace_info_pid, `is_internal_port(pid_spec)`:
 // erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP)), OTP-29.1.1.
 pub(crate) fn port_tracer_ref(session: u64, port: Term) -> Option<(u64, ErtsTracer)> {
-    crate::port::erts_port().id2port_sflgs(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+    crate::port::port_tab_id2port_sflgs(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
         let found = handle.tracee().with(handle, |refs| {
             refs.iter()
                 .find(|reference| reference.session.key() == session)
@@ -1085,7 +1040,7 @@ pub(crate) fn emit_port_event(port: Term, class: u64, name: Atom, fields: &[Term
     if crate::erl_process::erts_scheduler_if_started().is_none() {
         return;
     }
-    crate::port::erts_port().lookup_raw(port, |handle| {
+    crate::port::port_tab_lookup_raw(port, |handle| {
         emit_port_event_scoped(&handle, class, name, fields);
     });
 }
@@ -1172,11 +1127,11 @@ fn traced_by_other(id: Term, current: &ErtsTracer, tracer: &ErtsTracer) -> bool 
     current != tracer && erts_is_tracer_enabled(current.word(), id)
 }
 
-/// `ERTS_P_ALL_TRACE_FLAGS(pid)` unless the process is sensitive: the OR of its references'
-/// flags is the summary word itself.
+/// `ERTS_P_ALL_TRACE_FLAGS(p)` of the tracee `p` unless it is sensitive: the OR of its
+/// references' flags is the summary word itself.
 // Port of erts/emulator/beam/erl_process.h (ERTS_IS_P_TRACED / ERTS_TRACE_FLAGS), OTP-29.1.1.
-pub(crate) fn flags(process: &Process, pid: Pid) -> u64 {
-    let word = trace_flags_word(process, pid);
+pub(crate) fn flags(p: &Process) -> u64 {
+    let word = trace_flags_word(p);
     if word & F_SENSITIVE != 0 {
         return 0;
     }
@@ -1248,8 +1203,7 @@ pub(crate) fn event_match_spec(
 /// The tracer and flags reported by a trace-info RPC running in the tracee.
 // Port of erts/emulator/beam/erl_bif_trace.c:1585-1650 (trace_info_tracee), OTP-29.1.1.
 pub(crate) fn trace_info_tracee(process: &Process, session: u64) -> (u64, ErtsTracer) {
-    let pid = process.self_pid().expect("trace-info receiver has a pid");
-    enabled_tracee_refs(process, pid)
+    enabled_tracee_refs(process)
         .into_iter()
         .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)
         .map_or((0, ErtsTracer::nil()), |reference| {
@@ -2205,21 +2159,20 @@ fn trace_arity(arity: u32) -> Term {
 // Port of erts/emulator/beam/erl_process.c:12666-12719 (erl_create_process:
 // erts_get_new_proc_tracing, new_tracer_ref, get_tracer_ref, erts_tracer_update), OTP-29.1.1.
 pub(crate) fn erl_create_process_tracer_refs(
-    process: crate::ProcPtr,
+    parent: &Process,
     spawned: &mut crate::SpawnedProcess,
-    parent: Pid,
     linked: bool,
 ) {
     // erl_process.c:12669: the session list is walked only when some session has a tracer for
     // new processes (`erts_new_procs_trace_cnt`).
     let walk_new_procs = ERTS_NEW_PROCS_TRACE_CNT.load(Ordering::Relaxed) != 0;
-    if !walk_new_procs && trace_flags_word(&process, parent) == 0 {
+    if !walk_new_procs && trace_flags_word(parent) == 0 {
         return;
     }
-    let entries = if is_sensitive(&process, parent) {
+    let entries = if is_sensitive(parent) {
         Vec::new()
     } else {
-        tracee_refs(&process, parent)
+        tracee_refs(parent)
     };
     // The parent's `set_on_first_*` flags are consumed as the child inherits them.
     let mut inherited = Vec::new();
@@ -2241,14 +2194,16 @@ pub(crate) fn erl_create_process_tracer_refs(
             clear_parent |= SET_ON_LINK | FIRST_LINK;
         }
         if clear_parent != 0 {
-            configure_session(
-                process,
-                trace_ref_session_key(&tracer_ref),
-                parent,
-                false,
-                clear_parent,
-                &tracer_ref.tracer,
-            );
+            // `p_ref->flags &= ~...` on the parent's own reference.
+            parent.change_own_tracee(F_SENSITIVE, |refs| {
+                apply_session_change(
+                    refs,
+                    tracer_ref.session.get(),
+                    false,
+                    clear_parent,
+                    &tracer_ref.tracer,
+                )
+            });
         }
         inherited.push((
             trace_ref_session_key(&tracer_ref),
@@ -2503,9 +2458,6 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
         if reference.flags() & SEND == 0 {
             return false;
         }
-        // Held while `te` is read: a dirty scheduler sending from a NIF must keep the code
-        // barriers of `finish_bp` from completing.
-        let delay = crate::erts_thr_progress_unmanaged_delay();
         let te = reference.session.pinned().send_tracing.active();
         if !te.on {
             return false;
@@ -2527,12 +2479,15 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
                 result
             }
         };
+        // `dhndl = erts_thr_progress_unmanaged_delay()`, after the match spec has run.
+        let delay = crate::erts_thr_progress_unmanaged_delay();
         let missing = if let Some(pid) = Pid::from_term(to) {
-            !crate::erl_process::erts_scheduler().erts_proc_lookup(pid)
+            // `!erts_proc_lookup(to)` under `dhndl`.
+            crate::erl_process::proc_tab_lookup(pid, |_| ()).is_none()
         } else {
             arinsal_term::raw::pid_node_name(to).is_some()
-                && arinsal_term::raw::external_dist_entry_addr(to)
-                    == Some(arinsal_term::this_node_dist_entry_addr())
+                && arinsal_term::raw::external_dist_entry(to).map(NonNull::as_ptr)
+                    == Some(arinsal_term::erts_this_dist_entry())
         };
         let what = if missing {
             atoms::SEND_TO_NON_EXISTING_PROCESS

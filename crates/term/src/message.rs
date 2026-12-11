@@ -188,8 +188,10 @@ pub mod sigtag {
     const XTRA_SHIFT: u32 = OP_BITS + TYPE_BITS;
     /// `_HEADER_ARITY_OFFS`.
     const HEADER_ARITY_OFFS: u32 = 6;
+    const XTRA_MASK: u32 = u32::MAX >> (HEADER_ARITY_OFFS + XTRA_SHIFT);
     /// `_TAG_HEADER_EXTERNAL_PID`.
-    const TAG_HEADER_EXTERNAL_PID: usize = crate::EXTERNAL_PID as usize;
+    const TAG_HEADER_EXTERNAL_PID: usize = 0x30;
+    const _: () = assert!(TAG_HEADER_EXTERNAL_PID as u64 == crate::EXTERNAL_PID);
 
     /// `ERTS_PROC_SIG_XTRA` bit: the node is the header of its host structure (a monitor half,
     /// a link, an unlink operation, a receive marker) and holds no value of its own.
@@ -200,7 +202,9 @@ pub mod sigtag {
 
     /// `ERTS_PROC_SIG_MAKE_TAG`.
     pub const fn make_tag(op: u32, ty: u32, xtra: u32) -> usize {
-        (((((ty & TYPE_MASK) << TYPE_SHIFT) | (op & OP_MASK)) | (xtra << XTRA_SHIFT)) as usize)
+        debug_assert!(xtra <= XTRA_MASK);
+        (((((ty & TYPE_MASK) << TYPE_SHIFT) | (op & OP_MASK)) | ((xtra & XTRA_MASK) << XTRA_SHIFT))
+            as usize)
             << HEADER_ARITY_OFFS
             | TAG_HEADER_EXTERNAL_PID
     }
@@ -212,17 +216,32 @@ pub mod sigtag {
 
     /// `ERTS_PROC_SIG_OP`.
     pub const fn op(tag: usize) -> u32 {
-        (tag >> HEADER_ARITY_OFFS) as u32 & OP_MASK
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "erl_proc_sig_queue.h ERTS_PROC_SIG_OP converts the shifted tag to int before masking"
+        )]
+        let field = (tag >> HEADER_ARITY_OFFS) as u32;
+        field & OP_MASK
     }
 
     /// `ERTS_PROC_SIG_TYPE`.
     pub const fn ty(tag: usize) -> u32 {
-        ((tag >> HEADER_ARITY_OFFS) as u32 >> TYPE_SHIFT) & TYPE_MASK
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "erl_proc_sig_queue.h ERTS_PROC_SIG_TYPE converts the shifted tag to Uint16 before masking"
+        )]
+        let field = (tag >> (HEADER_ARITY_OFFS + TYPE_SHIFT)) as u16;
+        field as u32 & TYPE_MASK
     }
 
     /// `ERTS_PROC_SIG_XTRA`.
     pub const fn xtra(tag: usize) -> u32 {
-        (tag >> HEADER_ARITY_OFFS) as u32 >> XTRA_SHIFT
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "erl_proc_sig_queue.h ERTS_PROC_SIG_XTRA converts the shifted tag to Uint32 before masking"
+        )]
+        let field = (tag >> (HEADER_ARITY_OFFS + XTRA_SHIFT)) as u32;
+        field & XTRA_MASK
     }
 
     /// A locally prepared alternative-action message carries the fragment kind in its type.
@@ -805,10 +824,11 @@ impl<T: SignalHost> OwnedSignal<T> {
     // Port of erts/emulator/beam/erl_message.h (erts_alloc_message), OTP-29.1.1.
     #[inline]
     pub fn new_message(words: MessageWords, frag_words: usize) -> Self {
-        debug_assert!(!sigtag::is_signal(words.term.0 as usize));
+        let tag = usize::try_from(words.term.word()).unwrap();
+        debug_assert!(!sigtag::is_signal(tag));
         debug_assert_eq!(words.combined(), frag_words != 0);
         let node = Self::alloc_node(message_node_layout(frag_words), frag_words == 0);
-        crate::raw::node_write_prefix(node, words.term.word() as usize, frag_words);
+        crate::raw::node_write_prefix(node, tag, frag_words);
         crate::raw::node_write_message_words(node, words);
         Self {
             node,
@@ -862,7 +882,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         let dist_ext_sz = edep.words().expect("descriptor size");
         let alloc = token_sz + dist_ext_sz;
         let block = Self::alloc_node(message_node_layout(alloc), false);
-        crate::raw::node_write_prefix(block, Term::NIL.word() as usize, alloc);
+        crate::raw::node_write_prefix(block, usize::try_from(Term::NIL.word()).unwrap(), alloc);
         crate::raw::node_set_from(block, node);
         let header = NonNull::new(Self::dist_altact_header(block)).expect("inline fragment");
         let mut fragment = FragmentMut {
@@ -1051,7 +1071,9 @@ impl<T: SignalHost> OwnedSignal<T> {
     pub fn convert_to_message_of(node: NonNull<SignalNode<T>>, words: MessageWords) {
         let tag = Self::tag_word(node);
         debug_assert!(sigtag::is_signal(tag) && !sigtag::is_host(tag));
-        debug_assert!(!sigtag::is_signal(words.term.0 as usize));
+        debug_assert!(!sigtag::is_signal(
+            usize::try_from(words.term.word()).unwrap()
+        ));
         // erts frees a message by `data`: `ERTS_MSG_COMBINED_HFRAG` is an `ERTS_ALC_T_MSG`
         // block, anything else a `MSG_REF` (erl_message.h erts_free_message). A converted
         // signal is either a combined block or a local ALTACT signal allocated as a message.

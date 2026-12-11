@@ -94,13 +94,13 @@ impl GlobalLiteralBuild {
     // recognised by address range, so there is no tag to set; the build size is the words
     // actually used.
     pub fn register(self, term: Term) -> Term {
-        let start = chunk::end(self.chunk) as u64;
+        let start = chunk::end(self.chunk);
         debug_assert!(
             term.is_immed()
-                || (term.bits() & !7 >= start
-                    && (term.bits() & !7) < start + (self.used as u64) * 8)
+                || (term.bits() & !7 >= start as u64
+                    && (term.bits() & !7) < (start + self.used * size_of::<u64>()) as u64)
         );
-        chunk::set_end(self.chunk, start as usize + self.used * size_of::<u64>());
+        chunk::set_end(self.chunk, start + self.used * size_of::<u64>());
         term
     }
 }

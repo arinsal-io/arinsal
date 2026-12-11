@@ -61,8 +61,10 @@ impl RecordRef<'_> {
         self.definition[5] == Term::atom(crate::atoms::TRUE).bits()
     }
     /// Definition hash used by `phash2`.
+    // Port of erts/emulator/beam/beam_file.c (parse_record_chunk_data), OTP-29.1.1.
     pub fn definition_hash(&self) -> u32 {
-        Term(self.definition[2]).as_small().unwrap() as u32
+        let hash = Term(self.definition[2]).as_small().unwrap();
+        u32::try_from(hash).expect("record hash comes from make_hash2")
     }
     /// Field key in sorted storage order.
     pub fn key(&self, index: usize) -> Option<Atom> {

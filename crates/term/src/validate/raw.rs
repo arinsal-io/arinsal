@@ -53,12 +53,14 @@ pub fn check_heap_bits_if_active(heap: &ProcessHeap, context: &str) {
                 boxed_words(crate::Header::from_bits(word), at)
             };
             if word & 63 == crate::SUB_BITS {
-                // SAFETY: an ErlSubBits stores orig in word four of its initialized body.
-                let orig = unsafe { object.add(4).read() };
+                // SAFETY: the live ErlSubBits has an orig word at index four.
+                let orig_slot = unsafe { object.add(4) };
+                // SAFETY: the object's orig word is initialized.
+                let orig = unsafe { orig_slot.read() };
                 let result = if orig & 3 != 2 {
                     Err(format!("orig {orig:#x} is not boxed"))
                 } else {
-                    valid_target((orig & !7) as usize)
+                    valid_target(usize::try_from(orig & !7).unwrap())
                 };
                 match result {
                     Ok(target) if name == "old" && matches!(target, "young" | "fragment") => {
@@ -70,8 +72,10 @@ pub fn check_heap_bits_if_active(heap: &ProcessHeap, context: &str) {
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        // SAFETY: word one of the live ErlSubBits contains the base flags.
-                        let flags = unsafe { object.add(1).read() } & 3;
+                        // SAFETY: the base flags occupy word one of the live ErlSubBits.
+                        let base_slot = unsafe { object.add(1) };
+                        // SAFETY: this live object's base word is initialized.
+                        let flags = unsafe { base_slot.read() } & 3;
                         panic!(
                             "heap bits validation failed ({context}): SUB_BITS at {at:#x} ({name}) \
                              flags {flags:#x}: {error}\n  {}",

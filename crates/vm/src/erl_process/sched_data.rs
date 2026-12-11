@@ -4,9 +4,9 @@ use super::{
     DirtyKind, DirtySchedulerWallTime, ErtsAuxWorkData, ErtsSchedulerSleepInfo, PendingSlot, Pid,
     ProcPtr, ProcRef, Process, SchedWallTime, Scheduler, SchedulerType, SchedulerWallTimeData,
     Term, TimerService, balance, dirty_run_queue, erts_dirty_cpu_schedulers,
-    erts_dirty_io_schedulers, erts_proc, erts_thr_progress_unmanaged_delay, psflg, raw, run_queue,
-    runq, sched_data_key, set_aux_work_flags_wakeup_tid, ssi, ssi_aux_work_flags, thr_progress,
-    twheel, unique,
+    erts_dirty_io_schedulers, erts_thr_progress_unmanaged_delay, psflg, raw, run_queue, runq,
+    sched_data_key, set_aux_work_flags_wakeup_tid, ssi, ssi_aux_work_flags, thr_progress, twheel,
+    unique,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -265,11 +265,11 @@ impl ErtsSchedulerData {
                 .intersects(psflg::EXITING | psflg::SIG_Q | psflg::SIG_IN_Q)
         };
         if !self.sched_type.is_dirty() {
-            erts_proc().erts_proc_lookup_raw_word(word, check)
+            crate::erl_process::proc_tab_lookup_raw_word(word, check)
         } else {
             // A dirty scheduler delays thread progress for the lookup.
             let _dhndl = erts_thr_progress_unmanaged_delay();
-            erts_proc().erts_proc_lookup_raw_word(word, check)
+            crate::erl_process::proc_tab_lookup_raw_word(word, check)
         }
     }
 

@@ -58,7 +58,6 @@ pub(crate) use erl_process::*;
 mod erl_rbtree;
 use arinsal_erts_process::erl_poll;
 mod erl_process_dump;
-mod erl_ptab;
 mod erl_trace;
 mod exceptions;
 mod export;

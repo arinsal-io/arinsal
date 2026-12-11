@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 /// Size stored in the head of a map.
 // Port of erts/emulator/beam/erl_map.h (flatmap_get_size, hashmap_size), OTP-29.1.1.
 pub(crate) fn len(map: Term) -> usize {
-    boxed_word(map, 1) as usize
+    usize::try_from(boxed_word(map, 1)).unwrap()
 }
 
 /// Term-bearing child slots in a map node (excluding the flatmap key tuple).
@@ -128,14 +128,31 @@ pub fn flatmap_keys(map: Term) -> Option<Vec<Term>> {
 
 // Port of erts/emulator/beam/erl_map.h:178-220 (HAMT headers, HAMT_MAX_LEVEL), OTP-29.1.1.
 pub(crate) const HAMT_MAX_LEVEL: usize = 16;
-pub(crate) const fn node_bitmap_header(bitmap: u64) -> Header {
-    Header::make_map_header(MAP_HEADER_TAG_HAMT_NODE_BITMAP, 0, bitmap as u16)
+pub(crate) const fn node_bitmap_header(bitmap: u32) -> Header {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "erl_map.h MAKE_MAP_HEADER stores Val as Uint16"
+    )]
+    let bitmap = bitmap as u16;
+    Header::make_map_header(MAP_HEADER_TAG_HAMT_NODE_BITMAP, 0, bitmap)
 }
-pub(crate) const fn head_bitmap_header(bitmap: u64) -> Header {
-    Header::make_map_header(MAP_HEADER_TAG_HAMT_HEAD_BITMAP, 1, bitmap as u16)
+pub(crate) const fn head_bitmap_header(bitmap: u32) -> Header {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "erl_map.h MAKE_MAP_HEADER stores Val as Uint16"
+    )]
+    let bitmap = bitmap as u16;
+    Header::make_map_header(MAP_HEADER_TAG_HAMT_HEAD_BITMAP, 1, bitmap)
 }
 pub(crate) const HEAD_ARRAY_HEADER: Header =
     Header::make_map_header(MAP_HEADER_TAG_HAMT_HEAD_ARRAY, 1, u16::MAX);
+
+// Port of erts/emulator/beam/erl_map.c (hashmap_from_chunked_array), OTP-29.1.1.
+#[inline]
+pub(crate) fn stack_bitmap(word: u64) -> u32 {
+    let bytes = word.to_le_bytes();
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
 
 /// Temporary hash/leaf record of the bulk HAMT constructors.
 ///
@@ -457,7 +474,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     stack.push(1 << slot);
 
     for _ in 0..n - 2 {
-        let mut hdr = stack.pop().expect("HAMT build stack");
+        let mut hdr = stack_bitmap(stack.pop().expect("HAMT build stack"));
         ix += hxns[ix].skip;
         let vn = hxns[ix + hxns[ix].skip].hx;
         let dn = cdepth(v, vn);
@@ -468,7 +485,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
         }
         if d < dn {
             while d < dn {
-                stack.push(hdr | 1 << maskval(v, d));
+                stack.push(u64::from(hdr | 1 << maskval(v, d)));
                 d += 1;
                 hdr = 0;
             }
@@ -476,17 +493,17 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
             stack.push(1 << maskval(v, d));
         } else if d == dn {
             stack.push(res.bits());
-            stack.push(hdr | 1 << maskval(v, d));
+            stack.push(u64::from(hdr | 1 << maskval(v, d)));
         } else {
             while dn != d {
                 hdr |= 1 << maskval(v, d);
-                let sz = (hdr as u16).count_ones() as usize;
+                let sz = hdr.count_ones() as usize;
                 res = stack_node(&[node_bitmap_header(hdr).bits()], res, sz, &mut stack, heap);
-                hdr = stack.pop().expect("HAMT build stack");
+                hdr = stack_bitmap(stack.pop().expect("HAMT build stack"));
                 d -= 1;
             }
             stack.push(res.bits());
-            stack.push(hdr);
+            stack.push(u64::from(hdr));
         }
         vp = v;
         v = vn;
@@ -499,16 +516,16 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     if hxns[ix].skip > 1 {
         res = collision_chain(res, v, dn, heap);
     }
-    let mut hdr = stack.pop().expect("HAMT build stack");
+    let mut hdr = stack_bitmap(stack.pop().expect("HAMT build stack"));
     while dn > 0 {
         hdr |= 1 << maskval(v, dn);
-        let sz = (hdr as u16).count_ones() as usize;
+        let sz = hdr.count_ones() as usize;
         res = stack_node(&[node_bitmap_header(hdr).bits()], res, sz, &mut stack, heap);
-        hdr = stack.pop().expect("HAMT build stack");
+        hdr = stack_bitmap(stack.pop().expect("HAMT build stack"));
         dn -= 1;
     }
     hdr |= 1 << maskval(v, dn);
-    let sz = (hdr as u16).count_ones() as usize;
+    let sz = hdr.count_ones() as usize;
     let header = if hdr == 0xffff {
         HEAD_ARRAY_HEADER
     } else {

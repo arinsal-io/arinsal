@@ -297,6 +297,9 @@ impl ErtsAlcType {
     pub const PROC_TABLE: Self = Self::named("PROC_TABLE");
     /// Port table (`ERTS_ALC_T_PORT_TABLE`), served by ll_alloc.
     pub const PORT_TABLE: Self = Self::named("PORT_TABLE");
+    /// A process's native function trap wrapper (`ERTS_ALC_T_NFUNC_TRAP_WRAPPER`).
+    // Port of erts/emulator/beam/erl_alloc.types (NFUNC_TRAP_WRAPPER), OTP-29.1.1.
+    pub const NFUNC_TRAP_WRAPPER: Self = Self::named("NFUNC_TRAP_WRAPPER");
     /// Permanent preallocation data (`ERTS_ALC_T_PRE_ALLOC_DATA`).
     pub const PRE_ALLOC_DATA: Self = Self::named("PRE_ALLOC_DATA");
     /// Process monitor data (`ERTS_ALC_T_MONITOR`), a fixed-size type of fix_alloc.

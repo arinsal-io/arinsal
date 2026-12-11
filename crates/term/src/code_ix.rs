@@ -30,9 +30,9 @@ pub fn erts_active_code_ix_nob() -> usize {
 
 /// Publishes the real code index after the staging code barrier.
 // Port of erts/emulator/beam/code_ix.c:159-160 (erts_commit_staging_code_ix), OTP-29.1.1.
-pub fn set_active_code_ix(ix: usize) {
-    assert!(ix < crate::ERTS_NUM_CODE_IX);
-    the_active_code_index.store(ix as u32, Ordering::Release);
+pub fn set_active_code_ix(ix: u32) {
+    assert!((ix as usize) < crate::ERTS_NUM_CODE_IX);
+    the_active_code_index.store(ix, Ordering::Release);
 }
 
 /// `erts_staging_code_ix()` from code_ix.h.

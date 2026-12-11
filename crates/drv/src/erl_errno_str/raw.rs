@@ -164,7 +164,7 @@ impl HashFunctions for ErrnoHash {
         key.entry
     }
 
-    fn free(&self, _addr: usize) {}
+    fn free(&self, _obj: *mut ErrnoEntry) {}
 }
 
 // Port of erts/emulator/beam/erl_errno_str.c:127 (make_errno_entry), OTP-29.1.1.
@@ -228,7 +228,7 @@ pub(super) fn hash_put(table: &mut usize, key: ErrnoKey, used_before_init: bool)
     // holds the write lock.
     let table = unsafe { &mut *(*table as *mut Hash) };
     let entry = table.put(&ErrnoHash, &key);
-    if entry != key.entry as usize {
+    if entry != key.entry {
         if used_before_init {
             // SAFETY: the losing entry is still owned by this call and came from malloc.
             unsafe { libc::free(key.entry.cast()) };
@@ -239,5 +239,5 @@ pub(super) fn hash_put(table: &mut usize, key: ErrnoKey, used_before_init: bool)
             );
         }
     }
-    entry
+    entry as usize
 }

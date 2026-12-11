@@ -1,6 +1,20 @@
 //! Port of erts/emulator/beam/erl_term.h and erl_bif_unique.h for term identities.
-use crate::raw::{boxed_word, external_thing_data, node_entry};
+use crate::raw::{boxed_word, external_thing_data, external_thing_node};
 use crate::{Atom, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, REF, Term, atoms};
+
+/// The two `Uint32` fields a heap word holds, `[low, high]`: the `ui32` view erts reads of
+/// `ErtsORefThing.num`, `ErtsPRefThing.num` and `ExternalThing.data` (the
+/// `ERTS_ENDIANNESS <= 0` layout the ref and external-thing writers store as word values).
+// Port of erts/emulator/beam/erl_term.h (ErtsORefThing, ErtsPRefThing, ExternalThing.data),
+// OTP-29.1.1.
+#[inline(always)]
+fn ui32_pair(word: u64) -> [u32; 2] {
+    let [a, b, c, d, e, f, g, h] = word.to_le_bytes();
+    [
+        u32::from_le_bytes([a, b, c, d]),
+        u32::from_le_bytes([e, f, g, h]),
+    ]
+}
 
 /// Reference classification used by erts_get_pid_of_ref.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,8 +82,9 @@ impl Term {
         if crate::is_magic_ref_thing_with_hdr(header, one) {
             return None;
         }
-        let two = boxed_word(self, 2);
-        Some([(one >> 32) as u32, two as u32, (two >> 32) as u32])
+        let [_marker, num0] = ui32_pair(one);
+        let [num1, num2] = ui32_pair(boxed_word(self, 2));
+        Some([num0, num1, num2])
     }
 
     /// Ref numbers of an internal reference, ordinary or magic, read in place.
@@ -86,8 +101,9 @@ impl Term {
         if crate::is_magic_ref_thing_with_hdr(header, one) {
             return crate::raw::magic_bin::thing_block(one).ref_numbers();
         }
-        let two = boxed_word(self, 2);
-        [(one >> 32) as u32, two as u32, (two >> 32) as u32]
+        let [_marker, num0] = ui32_pair(one);
+        let [num1, num2] = ui32_pair(boxed_word(self, 2));
+        [num0, num1, num2]
     }
 
     /// Read an identity as owned numeric fields.
@@ -118,8 +134,8 @@ impl Term {
                     .into_iter()
                     .collect::<smallvec::SmallVec<[u32; 5]>>();
                 if let RefKind::PidRef(pid_word) = self.ref_kind() {
-                    ids.push(pid_word as u32);
-                    ids.push((pid_word >> 32) as u32);
+                    // `num[3]`, `num[4]` of the ErtsPRefThing.
+                    ids.extend(ui32_pair(pid_word));
                 }
                 Some(Identity::Ref {
                     node: atoms::NONAME,
@@ -128,15 +144,16 @@ impl Term {
                 })
             }
             EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
-                let node = node_entry(boxed_word(self, 1) as usize);
+                let node = external_thing_node(self);
                 match header & 63 {
                     EXTERNAL_PID => {
-                        let data = external_thing_data(self);
+                        // `data.pid.num`, `data.pid.ser`.
+                        let [index, serial] = ui32_pair(external_thing_data(self));
                         Some(Identity::Pid {
                             node: node.sysname(),
                             creation: node.creation(),
-                            index: data as u32,
-                            serial: (data >> 32) as u32,
+                            index,
+                            serial,
                         })
                     }
                     EXTERNAL_PORT => {
@@ -148,18 +165,11 @@ impl Term {
                         })
                     }
                     _ => {
-                        // OTP packs the ETF arity before the 32-bit ids in the data words.
-                        // SAFETY: the live reference header bounds its count and packed ids.
-                        let count = external_thing_data(self) as u32 as usize;
-                        let ids = (1..=count)
-                            .map(|index| {
-                                let word = boxed_word(self, 3 + index / 2);
-                                if index % 2 == 0 {
-                                    word as u32
-                                } else {
-                                    (word >> 32) as u32
-                                }
-                            })
+                        // `external_ref_no_numbers` is `data.ui32[0]` and the numbers follow
+                        // it (`external_ref_numbers`): `data.ui32[1 ..= count]`.
+                        let [count, _] = ui32_pair(external_thing_data(self));
+                        let ids = (1..=count as usize)
+                            .map(|index| ui32_pair(boxed_word(self, 3 + index / 2))[index % 2])
                             .collect();
                         Some(Identity::Ref {
                             node: node.sysname(),

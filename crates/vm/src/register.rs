@@ -84,11 +84,10 @@ pub(crate) fn erts_register_name(c_p: crate::ProcPtr, name: Term, id: Term) -> R
             Err(notalive)
         }
     } else {
-        crate::port::erts_port()
-            .id2port_sflgs(id, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
-                register_port(raw::reg_safe_write_lock(None, &mut false), port, name)
-            })
-            .unwrap_or(Err(atoms::NONE))
+        crate::port::port_tab_id2port_sflgs(id, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
+            register_port(raw::reg_safe_write_lock(None, &mut false), port, name)
+        })
+        .unwrap_or(Err(atoms::NONE))
     };
     c_p.erts_proc_lock_main();
     result
@@ -183,17 +182,16 @@ pub(crate) fn erts_unregister_name(
     };
     let mut result = unregister(&mut held_main, None);
     while let Err(port_id) = result {
-        result = crate::port::erts_port()
-            .lookup_with_unmanaged_refc(port_id, |port| {
-                let lock = port.guard();
-                if port.valid_state(crate::drv::SFLGS_INVALID_LOOKUP) {
-                    unregister(&mut held_main, Some((port, lock)))
-                } else {
-                    drop(lock);
-                    unregister(&mut held_main, None)
-                }
-            })
-            .unwrap_or_else(|| unregister(&mut held_main, None));
+        result = crate::port::port_tab_lookup_with_unmanaged_refc(port_id, |port| {
+            let lock = port.guard();
+            if port.valid_state(crate::drv::SFLGS_INVALID_LOOKUP) {
+                unregister(&mut held_main, Some((port, lock)))
+            } else {
+                drop(lock);
+                unregister(&mut held_main, None)
+            }
+        })
+        .unwrap_or_else(|| unregister(&mut held_main, None));
     }
     if let Some(c_p) = c_p.filter(|_| !held_main) {
         c_p.erts_proc_lock_main();

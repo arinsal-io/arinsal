@@ -216,7 +216,7 @@ impl HashFunctions for NifCallHashFunctions {
         *stub
     }
 
-    fn free(&self, _addr: usize) {}
+    fn free(&self, _obj: *mut Self::Entry) {}
 }
 
 // SAFETY: every access to the table holds ERTS_NIF_CALL_TAB_LOCK.
@@ -349,7 +349,7 @@ impl ErtsNifFinish {
                 code_info_ptr: ci,
                 info: [0; FUNC_INFO_BYTES + NIF_STUB_CODE_BYTES],
             });
-            if tab.table().put(&NifCallHashFunctions, &(ci, stub)) != stub as usize {
+            if tab.table().put(&NifCallHashFunctions, &(ci, stub)) != stub {
                 return None;
             }
             (*self.0.as_ptr()).nstubs_hashed += 1;
@@ -363,7 +363,7 @@ impl ErtsNifFinish {
         let mut tab = nif_call_tab_rwlock();
         for stub in self.stubs() {
             tab.table()
-                .erase(&NifCallHashFunctions, ptr::from_ref(stub) as usize);
+                .erase(&NifCallHashFunctions, ptr::from_ref(stub).cast_mut());
         }
         drop(tab);
         erts_free(ErtsAlcType::NIF, self.0.cast());

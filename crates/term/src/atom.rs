@@ -93,7 +93,7 @@ pub const DEFAULT_ATOM_TABLE_LIMIT: usize = 1024 * 1024;
 /// `Atom` (atom.h): one atom table entry.
 pub struct AtomRec {
     slot: IndexSlot,
-    len: u16,
+    len: i16,
     latin1_chars: i16,
     ord0: i32,
     /// `Atom.u.bin`: the global-literal binary returned by `atom_to_binary`.
@@ -143,11 +143,13 @@ impl HashFunctions for AtomFns {
 
     fn alloc(&self, tmpl: &AtomTemplate<'_>) -> *mut AtomRec {
         // Port of atom.c:130 (atom_alloc).
+        debug_assert!(tmpl.name.len() <= MAX_ATOM_SZ_LIMIT);
+        let len = i16::try_from(tmpl.name.len()).unwrap();
         let obj = alloc_entry(ErtsAlcType::ATOM, || {
             let bin = literal_atom(tmpl.name);
             AtomRec {
                 slot: IndexSlot::new(),
-                len: tmpl.name.len() as u16,
+                len,
                 latin1_chars: tmpl.latin1_chars,
                 ord0: ord0_of(tmpl.name),
                 bin,
@@ -158,7 +160,7 @@ impl HashFunctions for AtomFns {
         obj
     }
 
-    fn free(&self, _addr: usize) {
+    fn free(&self, _obj: *mut Self::Entry) {
         // Port of atom.c:170 (atom_free): empty, atom names are never freed.
     }
 }
@@ -204,7 +206,7 @@ impl AtomTable {
             debug_assert!(name.is_ascii() && name.len() <= MAX_ATOM_CHARACTERS);
             table.index.put_entry_unshared(&AtomTemplate {
                 name: name.as_bytes(),
-                latin1_chars: name.len() as i16,
+                latin1_chars: i16::try_from(name.len()).unwrap(),
             });
         }
         table
@@ -269,7 +271,7 @@ impl AtomTable {
                     }
                     bytes = &bytes[..MAX_ATOM_CHARACTERS];
                 }
-                latin1_chars = bytes.len() as i16;
+                latin1_chars = i16::try_from(bytes.len()).unwrap();
                 if let Some(atom) = self.lookup(bytes) {
                     return Ok(atom);
                 }
@@ -281,7 +283,7 @@ impl AtomTable {
                     }
                     bytes = &bytes[..MAX_ATOM_CHARACTERS];
                 }
-                latin1_chars = bytes.len() as i16;
+                latin1_chars = i16::try_from(bytes.len()).unwrap();
                 let converted = latin1_to_utf8(bytes);
                 if let Some(atom) = self.lookup(converted.as_ref()) {
                     return Ok(atom);
@@ -392,6 +394,10 @@ impl AtomTable {
     /// value `phash2` uses for an atom.
     // Port of the direct atom-table slot read in erts/emulator/beam/erl_term_hashing.c:1515,
     // OTP-29.1.1.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "erts erl_term_hashing.c make_hash2_helper truncates"
+    )]
     #[inline(always)]
     pub fn hash(&self, atom: Atom) -> Option<u32> {
         self.index
@@ -601,7 +607,12 @@ pub(crate) fn atom_hash(bytes: &[u8]) -> u64 {
         let mut value = bytes[pos];
         pos += 1;
         if len > 0 && (value & 0xfe) == 0xc2 && bytes[pos] & 0xc0 == 0x80 {
-            value = ((value as u16) << 6) as u8 | (bytes[pos] & 0x3f);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "erts atom.c atom_hash truncates"
+            )]
+            let latin1 = ((u16::from(value) << 6) | u16::from(bytes[pos] & 0x3f)) as u8;
+            value = latin1;
             pos += 1;
             len -= 1;
         }
@@ -632,6 +643,10 @@ fn latin1_to_utf8(src: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(dst)
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "erts erl_unicode.c erts_utf8_to_latin1 truncates"
+)]
 fn utf8_to_latin1(source: &[u8]) -> Vec<u8> {
     // Port of erl_unicode.c:2918 (erts_utf8_to_latin1).
     let mut dest = Vec::with_capacity(source.len());
@@ -641,7 +656,7 @@ fn utf8_to_latin1(source: &[u8]) -> Vec<u8> {
             dest.push(source[pos]);
             pos += 1;
         } else {
-            dest.push(((source[pos] as u16) << 6) as u8 | (source[pos + 1] & 0x3f));
+            dest.push(((u16::from(source[pos]) << 6) | u16::from(source[pos + 1] & 0x3f)) as u8);
             pos += 2;
         }
     }
@@ -724,7 +739,12 @@ fn analyze_utf8(source: &[u8], max_chars: usize) -> Utf8Scan {
     Utf8Scan {
         status,
         end: err_pos,
-        latin1: if is_latin1 { latin1_count as i16 } else { -1 },
+        latin1: if is_latin1 {
+            debug_assert!(latin1_count <= MAX_ATOM_CHARACTERS);
+            i16::try_from(latin1_count).unwrap()
+        } else {
+            -1
+        },
     }
 }
 
@@ -773,6 +793,10 @@ pub fn erts_is_atom_utf8_bytes(text: &[u8], term: Term) -> bool {
 /// published into the global atom table, matching `erts_index_lookup` without `entries` bounds
 /// checks on every lookup.
 // Port of erts/emulator/beam/atom.h (`atom_tab`) and index.h:79 (`erts_index_lookup`), OTP-29.1.1.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "erts erl_term_hashing.c make_hash2_helper truncates"
+)]
 #[inline(always)]
 pub(crate) fn global_atom_hvalue(atom: Atom) -> u32 {
     crate::raw::index_lookup_published::<crate::index_table::IndexSlot>(

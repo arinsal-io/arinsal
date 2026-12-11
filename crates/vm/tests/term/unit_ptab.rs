@@ -1,9 +1,8 @@
 //! Unit tests of `arinsal_term::ptab` (erl_ptab.h/.c), on the runtime of the one VM image.
 
 use arinsal_alloc::typed::{ErtsAlcType, allocator_info};
-use arinsal_term::ptab::{
-    ErtsPTabElementCommon, INVALID_PID, PTAB_INVALID_DATA, PTAB_MAX_SIZE, PtabIdRing, PtabLayout,
-};
+use arinsal_term::Term;
+use arinsal_term::ptab::{ErtsPTab, ErtsPTabElementCommon, INVALID_PID, PTAB_INVALID_DATA};
 use similar_asserts::assert_eq;
 use std::sync::atomic::Ordering;
 
@@ -19,10 +18,31 @@ fn ll_alloc_blocks_size() -> usize {
 /// `ll_alloc` block bytes a table creation added: the one `erts_alloc_permanent_cache_aligned`
 /// block of `erts_ptab_init_table`, at most one cache line of alignment and the block header
 /// above its `alloc_sz`.
-fn table_block_bytes(create: impl FnOnce() -> PtabIdRing) -> (PtabIdRing, usize) {
+fn table_block_bytes(create: impl FnOnce() -> ErtsPTab) -> (ErtsPTab, usize) {
     let before = ll_alloc_blocks_size();
     let table = create();
     (table, ll_alloc_blocks_size() - before)
+}
+
+fn table(size: u32, legacy: bool) -> ErtsPTab {
+    ErtsPTab::erts_ptab_init_table(ErtsAlcType::PROC_TABLE, &INVALID, size, legacy)
+}
+
+/// `erts_ptab_new_element` of a fresh element whose `init_ptab_el` writes the pid of the
+/// identifier data, as `erl_create_process` does; the identifier data, or `None` when full.
+fn new_element(table: &ErtsPTab) -> Option<u64> {
+    let element = Box::into_raw(Box::new(ErtsPTabElementCommon::new()));
+    let mut data = None;
+    let init_ptab_el = |d| {
+        data = Some(d);
+        let id = Term::pid_from_pixdata(table.r.o.data2pixdata(d));
+        // SAFETY: the element is still unpublished.
+        unsafe { ErtsPTabElementCommon::init_id(element, id.tagged_word()) };
+    };
+    // SAFETY: the leaked element is ours and never freed.
+    let entered = unsafe { table.erts_ptab_new_element(element, init_ptab_el) };
+    assert_eq!(entered, data.is_some());
+    data
 }
 
 /// The tables are created where erl_init's `erts_init_process` and `init_io` create them: after
@@ -31,10 +51,9 @@ fn table_block_bytes(create: impl FnOnce() -> PtabIdRing) -> (PtabIdRing, usize)
 #[test]
 fn table_words_match_erts_aligned_allocation_sizes() {
     arinsal_vm::nif_test_support::erl_init_test_runtime();
-    let (process, process_bytes) =
-        table_block_bytes(|| PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 1 << 20, &INVALID));
+    let (process, process_bytes) = table_block_bytes(|| table(1 << 20, false));
     let (port, port_bytes) = table_block_bytes(|| {
-        PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 1 << 20, &INVALID)
+        ErtsPTab::erts_ptab_init_table(ErtsAlcType::PORT_TABLE, &INVALID, 1 << 20, true)
     });
     // `tab` plus the word-sized `free_id_data` ring; the legacy port table has only `tab`.
     assert!(
@@ -45,59 +64,32 @@ fn table_words_match_erts_aligned_allocation_sizes() {
         (8 << 20..(8 << 20) + 128).contains(&port_bytes),
         "{port_bytes}"
     );
-    assert_eq!(process.mem_size(), 12 << 20);
-    assert_eq!(port.mem_size(), 8 << 20);
-    assert_eq!(process.process_slot_count(), 1 << 20);
-    assert_eq!(port.process_slot_count(), 1 << 20);
-    assert_eq!(port.free_id_bytes(), 0);
-    assert_eq!((process.process_slot(0).unwrap().as_ptr() as usize) % 64, 0);
-    assert_eq!((port.process_slot(0).unwrap().as_ptr() as usize) % 64, 0);
+    assert_eq!(process.erts_ptab_mem_size(), 12 << 20);
+    assert_eq!(port.erts_ptab_mem_size(), 8 << 20);
+    assert_eq!(process.r.o.tab().len(), 1 << 20);
+    assert_eq!(port.r.o.tab().len(), 1 << 20);
+    assert_eq!(process.r.o.tab().as_ptr().addr() % 64, 0);
+    assert_eq!(port.r.o.tab().as_ptr().addr() % 64, 0);
 }
 
+/// The legacy allocator searches from `last_data`; `erts_ptab_test_next_id` moves it, and the
+/// slot of the next data still being in use sends the search to the next free slot.
 #[test]
-fn legacy_allocator_restarts_from_last_data_after_slot_contention() {
+fn legacy_allocator_searches_from_last_data() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let table = PtabIdRing::new_legacy_table(ErtsAlcType::PORT_TABLE, 16, &INVALID);
-    assert!(table.reserve_count());
-    assert_eq!(table.reserve_legacy_slot(Some(1)), Some(0));
-    table.test_next_legacy_id(true, 15);
-    assert!(table.reserve_count());
-    assert_eq!(table.reserve_legacy_slot(Some(1)), None);
-    assert_eq!(table.reserve_legacy_slot(None), Some(17));
-    assert_eq!(table.count(), 2);
-}
-
-#[test]
-fn slot_chunks_walk_the_table_words_in_index_order() {
-    arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, 64, &INVALID);
-    for (marker, pix) in (1_usize..).zip([0, 5, 8, 13, 63]) {
-        table.process_slot_store(pix, marker as *mut (), Ordering::Relaxed);
-    }
-    for first in [0_u32, 5, 8, 13, 60] {
-        let seen: Vec<(u32, usize)> = table
-            .process_slot_chunks(first)
-            .flatten()
-            .zip(first..table.process_slot_count())
-            .filter_map(|(slot, pix)| {
-                let word = slot.load(Ordering::Relaxed) as usize;
-                (word != 0).then_some((pix, word))
-            })
-            .collect();
-        let want: Vec<(u32, usize)> = [(0, 1), (5, 2), (8, 3), (13, 4), (63, 5)]
-            .into_iter()
-            .filter(|&(pix, _)| pix >= first)
-            .collect();
-        assert_eq!(seen, want, "scan from {first}");
-    }
-    let ports = PtabIdRing::new(ErtsAlcType::PORT_TABLE, 64);
-    assert_eq!(ports.process_slot_chunks(0).count(), 0);
+    let table = table(16, true);
+    assert_eq!(new_element(&table), Some(0));
+    assert_eq!(table.erts_ptab_test_next_id(true, 15), 17);
+    assert_eq!(new_element(&table), Some(17));
+    assert_eq!(table.erts_ptab_count(), 2);
 }
 
 #[test]
 fn permutation_round_trips() {
-    for size in [16, 1024, 1 << 20, PTAB_MAX_SIZE] {
-        let layout = PtabLayout::new(size);
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    for size in [16, 1024, 1 << 20] {
+        let table = table(size, false);
+        let o = &table.r.o;
         for data in [
             0,
             1,
@@ -108,15 +100,14 @@ fn permutation_round_trips() {
             1_048_585,
             PTAB_INVALID_DATA - 5,
         ] {
-            let pixdata = layout.data2pixdata(data);
-            assert_eq!(layout.pixdata2data(pixdata), data);
-            assert_eq!(layout.pixdata2pix(pixdata), layout.data2pix(data));
+            let pixdata = o.data2pixdata(data);
+            assert_eq!(o.pixdata2data(pixdata), data);
+            assert_eq!(o.pixdata2pix(pixdata), o.data2pix(data));
         }
-        let mut seen = vec![false; layout.max() as usize];
-        for dix in 0..layout.max().min(1 << 16) {
-            let data = layout.initial_free_id_data(dix);
+        let mut seen = vec![false; o.max() as usize];
+        for data in 0..u64::from(o.max().min(1 << 16)) {
             assert!(!std::mem::replace(
-                &mut seen[layout.data2pix(data) as usize],
+                &mut seen[o.data2pix(data) as usize],
                 true
             ));
         }
@@ -126,45 +117,41 @@ fn permutation_round_trips() {
 #[test]
 fn ring_hands_out_sequential_then_recycled_data() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
-    let ring = PtabIdRing::new(ErtsAlcType::PROC_TABLE, 16);
-    let first: Vec<u64> = (0..16).map(|_| ring.reserve().unwrap()).collect();
+    let table = table(16, false);
+    let first: Vec<u64> = (0..16).map(|_| new_element(&table).unwrap()).collect();
     assert_eq!(first, (0..16).collect::<Vec<_>>());
-    assert_eq!(ring.reserve(), None);
-    ring.release(5);
-    assert_eq!(ring.reserve(), Some(21));
-    assert_eq!(
-        ring.test_next_id(true, 99, |pix| pix != ring.layout().data2pix(5)),
-        101
-    );
+    assert_eq!(new_element(&table), None);
+    let pid = |data: u64| Term::pid_from_pixdata(table.r.o.data2pixdata(data));
+    table.erts_ptab_delete_element(pid(5));
+    assert_eq!(new_element(&table), Some(21));
+    table.erts_ptab_delete_element(pid(21));
+    assert_eq!(table.erts_ptab_test_next_id(true, 99), 101);
+    assert_eq!(new_element(&table), Some(101));
 }
 
 #[test]
 fn rounding_matches_erts() {
-    assert_eq!(PtabLayout::new(1_048_576).max(), 1_048_576);
-    assert_eq!(PtabLayout::new(1000).max(), 1024);
-    assert_eq!(PtabLayout::new(1025).max(), 2048);
-    assert_eq!(PtabLayout::new(u32::MAX).max(), PTAB_MAX_SIZE);
+    arinsal_vm::nif_test_support::start_nif_test_scheduler();
+    assert_eq!(table(1_048_576, false).r.o.max(), 1_048_576);
+    assert_eq!(table(1000, false).r.o.max(), 1024);
+    assert_eq!(table(1025, false).r.o.max(), 2048);
+    assert_eq!(table(1025, false).erts_ptab_max(), 2048);
 }
 
 #[test]
-fn init_table_populates_free_ring_and_zeroes_slots() {
+fn init_table_zeroes_slots_and_starts_the_ring_at_zero() {
     arinsal_vm::nif_test_support::start_nif_test_scheduler();
     for size in [16, 64, 1024, 1 << 16] {
-        let table = PtabIdRing::new_table(ErtsAlcType::PROC_TABLE, size, &INVALID);
-        let layout = table.layout();
-        for pix in 0..layout.max() {
-            assert!(
-                table
-                    .process_slot_load(pix, Ordering::Relaxed)
-                    .unwrap()
-                    .is_null()
-            );
-        }
-        for dix in 0..layout.max() {
-            assert_eq!(
-                table.load_ring_word(dix, Ordering::Relaxed),
-                layout.initial_free_id_data(dix)
-            );
-        }
+        let table = table(size, false);
+        assert!(
+            table
+                .r
+                .o
+                .tab()
+                .iter()
+                .all(|slot| slot.load(Ordering::Relaxed).is_null())
+        );
+        assert_eq!(table.erts_ptab_test_next_id(false, 0), 0);
+        assert_eq!(table.erts_ptab_count(), 0);
     }
 }

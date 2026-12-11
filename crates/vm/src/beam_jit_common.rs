@@ -343,7 +343,7 @@ pub extern "C" fn beam_jit_timeout(header: *mut ProcessHeader) {
         crate::trace::save_call(p, crate::trace::SavedCall::Timeout);
     }
     // `trace_receive(c_p, am_clock_service, am_timeout)` reports the timeout here.
-    if crate::trace::is_self_traced_fl(p.process(), crate::trace::RECEIVE) {
+    if crate::trace::is_c_p_traced_fl(p.process(), crate::trace::RECEIVE) {
         crate::trace::trace_receive(
             p.process(),
             Term::atom(arinsal_term::atoms::CLOCK_SERVICE),

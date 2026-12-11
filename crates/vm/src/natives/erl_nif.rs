@@ -361,10 +361,13 @@ fn schedule_locked(
     // erts_inspect_frame(c_p->stop, &caller): the continuation on top of the stack.
     let caller = crate::natives::raw::nfunc_caller(c_p);
     let mfa = crate::natives::raw::nfunc_current(c_p);
-    let arity = crate::natives::raw::code_mfa(mfa).arity;
-    let nep =
-        crate::erl_nfunc_sched::erts_get_proc_nfunc(crate::natives::raw::nfunc_psd(c_p), arity)
-            .as_ptr();
+    // erl_nfunc_sched.c:erts_nfunc_schedule converts the word-sized MFA arity to int.
+    let arity =
+        i32::try_from(crate::natives::raw::code_mfa(mfa).arity).expect("NIF arity fits in int");
+    let nep = std::ptr::from_mut(crate::erl_nfunc_sched::erts_get_proc_nfunc(
+        crate::natives::raw::nfunc_psd(c_p),
+        arity,
+    ));
     if let Some(flag) = dirty_flag {
         crate::natives::raw::bset_proc_dirty_psflg(c_p, flag);
     }
@@ -372,11 +375,10 @@ fn schedule_locked(
     if proc == c_p {
         crate::natives::raw::erts_vbump_all_reds(c_p);
     }
-    let saved = crate::erl_nfunc_sched::nfunc_argv(nep);
     let used_proc = crate::natives::raw::used_proc(proc);
     crate::erl_nfunc_sched::erts_nfunc_schedule(
         crate::erl_nfunc_sched::nfunc_at(nep),
-        Some((saved, crate::natives::raw::code_mfa(mfa), caller, mfa)),
+        Some((crate::natives::raw::code_mfa(mfa), caller, mfa)),
         used_proc,
         reg,
         (instr, direct_fp, indirect_fp),
@@ -438,9 +440,10 @@ extern "C" fn dirty_nif_finalizer(
     };
     let proc = proc.as_ptr();
     let result = crate::natives::raw::nif_argv(argv, 1)[0];
-    let ep = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(crate::natives::raw::nfunc_psd(proc))
-        .expect("dirty_nif_finalizer with a wrapper")
-        .as_ptr();
+    let ep = std::ptr::from_mut(
+        crate::erl_nfunc_sched::get_nfunc_trap_wrapper(crate::natives::raw::nfunc_psd(proc))
+            .expect("dirty_nif_finalizer with a wrapper"),
+    );
     nfunc_restore(proc, ep);
     result
 }
@@ -459,7 +462,7 @@ extern "C" fn dirty_nif_exception(
     let exception = crate::natives::raw::nif_argv(argv, 1)[0];
     let ep = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(crate::natives::raw::nfunc_psd(proc))
         .expect("dirty_nif_exception with a wrapper");
-    erts_nfunc_cleanup_nif_mod(ep.get_mut());
+    erts_nfunc_cleanup_nif_mod(ep);
     let ret = arinsal_nif::enif_raise_exception(env, exception);
     // Restore the original info for the error and clear the wrapper in handle_error().
     crate::raw::beam_common_ffi::exception_fields(proc.cast()).freason |=
@@ -1294,14 +1297,39 @@ pub(super) fn thread_type() -> std::ffi::c_int {
     .unwrap_or(0)
 }
 
-// Port of erts/emulator/beam/erl_nif.c:2323 (enif_is_process_alive: one erts_proc_lookup),
-// OTP-29.1.1. An exiting process is not found; this scheduler keeps its table entry while its
-// dirty NIF runs, so the EXITING flag the lookup tests decides.
+/// `is_scheduler()`: 1 on a normal scheduler, -1 on a dirty one, 0 on any other thread.
+// Port of erts/emulator/beam/erl_nif.c:169 (is_scheduler), OTP-29.1.1.
+fn is_scheduler() -> std::ffi::c_int {
+    crate::erl_process::erts_get_scheduler_data(
+        |esdp| {
+            if esdp.sched_type.is_dirty() { -1 } else { 1 }
+        },
+    )
+    .unwrap_or(0)
+}
+
+// Port of erts/emulator/beam/erl_nif.c:2323 (enif_is_process_alive), OTP-29.1.1: a normal
+// scheduler (`is_scheduler() > 0`, a managed thread) tests `erts_proc_lookup(pid)`, which
+// does not find an exiting process; any other thread takes and drops a reference with
+// `erts_pid2proc_opt(NULL, 0, pid, 0, ERTS_P2P_FLG_INC_REFC)`, which does.
 pub(super) fn is_process_alive(target: Term) -> bool {
-    Pid::from_term(target).is_some_and(|target| {
-        crate::erl_process::erts_scheduler_if_started()
-            .is_some_and(|scheduler| scheduler.erts_proc_lookup(target))
-    })
+    let Some(pid) = Pid::from_term(target) else {
+        return false;
+    };
+    if is_scheduler() > 0 {
+        crate::erl_process::proc_tab_lookup(pid, |_| ()).is_some()
+    } else {
+        // `if (rp) erts_proc_dec_refc(rp)`.
+        crate::erl_process::process_lock::erts_pid2proc_opt(
+            None,
+            0,
+            pid,
+            0,
+            crate::erl_process::process_lock::ERTS_P2P_FLG_INC_REFC,
+        )
+        .map(crate::erl_process::ProcPtr::adopt_pid2proc_refc)
+        .is_some()
+    }
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1149 (call_whereis): the process or port a name

@@ -212,18 +212,15 @@ fn async_get(q: &ErtsThrQ, tse: &'static ErtsTse) -> (AsyncPtr, Option<ErtsThrQP
 /// `call_async_ready`: `ready_async` on the locked port, or `async_free` when it is gone.
 // Port of erts/emulator/beam/erl_async.c:311 (call_async_ready), OTP-29.1.1.
 fn call_async_ready(a: &ErtsAsync) {
-    let found = crate::port::erts_port().id2port_sflgs(
-        a.port,
-        crate::drv::SFLGS_INVALID_DRIVER_LOOKUP,
-        |p| {
+    let found =
+        crate::port::port_tab_id2port_sflgs(a.port, crate::drv::SFLGS_INVALID_DRIVER_LOOKUP, |p| {
             if crate::drv::io::async_ready(&p, a.async_data)
                 && let Some(async_free) = a.async_free
             {
                 let _msacc = erts_msacc_push_and_set_state(MsaccState::Port);
                 call1(async_free, a.async_data);
             }
-        },
-    );
+        });
     if found.is_none()
         && let Some(async_free) = a.async_free
     {

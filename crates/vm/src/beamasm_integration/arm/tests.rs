@@ -111,27 +111,38 @@ fn allocate_heap_initializes_the_scheduled_frame_after_gc() {
         panic!("expected the waiting child's pid, got {:?}", start.term);
     };
     let pid = crate::erl_process::Pid::new(id, serial);
-    let scheduler = crate::erl_process::erts_scheduler();
-    let before = scheduler
-        .try_with_task(pid, |process| process.heap().abi.heap as usize)
-        .expect("the child is waiting for go");
+    let before = {
+        // The test thread is unmanaged: it delays thread progress around erts_proc_lookup_raw.
+        let _delay = crate::erts_thr_progress_unmanaged_delay();
+        crate::erl_process::proc_tab_lookup_raw(pid, |rp| {
+            crate::erts_proc_trylock_main(rp, |process, _| process.heap().abi.heap as usize)
+        })
+        .flatten()
+        .expect("the child is waiting for go")
+    };
     let after = vm
         .eval_scheduled(DRIVER, "resume", &[pid.into()], 1)
         .unwrap();
     assert_eq!(&after.term, roots);
-    scheduler
-        .try_with_task(pid, |process| {
-            let heap = process.heap();
-            let (htop, stop) = heap.heap_cursor();
-            assert_ne!(heap.abi.heap as usize, before);
-            assert!(heap.abi.heap <= htop && htop <= stop);
-            assert!(heap.heap_limit_words() >= 32768);
-            assert_eq!(stop, heap.abi.hend.wrapping_sub(*stack_words as usize));
-            for (slot, expected) in y_registers.iter().enumerate() {
-                assert_eq!(heap.stack_get(slot), Some(*expected), "Y{slot}");
-            }
+    {
+        // The test thread is unmanaged: it delays thread progress around erts_proc_lookup_raw.
+        let _delay = crate::erts_thr_progress_unmanaged_delay();
+        crate::erl_process::proc_tab_lookup_raw(pid, |rp| {
+            crate::erts_proc_trylock_main(rp, |process, _| {
+                let heap = process.heap();
+                let (htop, stop) = heap.heap_cursor();
+                assert_ne!(heap.abi.heap as usize, before);
+                assert!(heap.abi.heap <= htop && htop <= stop);
+                assert!(heap.heap_limit_words() >= 32768);
+                assert_eq!(stop, heap.abi.hend.wrapping_sub(*stack_words as usize));
+                for (slot, expected) in y_registers.iter().enumerate() {
+                    assert_eq!(heap.stack_get(slot), Some(*expected), "Y{slot}");
+                }
+            })
         })
+        .flatten()
         .expect("the child is waiting in the allocated frame");
+    }
 }
 
 const CATCH_SOURCE: &str = r#"
@@ -186,6 +197,8 @@ fn catch_tags_are_counted_on_the_scheduled_process() {
     let pid = crate::erl_process::Pid::new(id, serial);
     let scheduler = crate::erl_process::erts_scheduler();
     let catches = || {
+        // The test thread is unmanaged: it delays thread progress around erts_proc_lookup_raw.
+        let _delay = crate::erts_thr_progress_unmanaged_delay();
         scheduler
             .inspect_waiting(pid, |process| process.heap.abi.catches)
             .expect("the child is waiting on receive")

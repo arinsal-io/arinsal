@@ -1,79 +1,50 @@
-//! Raw allocation of the `ErtsNativeFunc` trap wrapper.
+//! Raw allocation of the `ErtsNativeFunc` trap wrapper and access to its variable-length
+//! `argv`.
 //!
 //! Port of erts/emulator/beam/erl_nfunc_sched.c (erts_new_proc_nfunc, erts_destroy_nfunc:
 //! `erts_alloc(ERTS_ALC_T_NFUNC_TRAP_WRAPPER, sizeof(ErtsNativeFunc) + (argc-1)*sizeof(Eterm))`),
-//! OTP-29.1.1. Callers get a safe handle; every access to the variable-length block is here.
+//! OTP-29.1.1. The block is the `ErtsNativeFunc *` the process PSD slot holds.
 
 use super::ErtsNativeFunc;
 use crate::Term;
-use std::alloc::Layout;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free};
+use std::ptr::NonNull;
 
-/// An owned `ErtsNativeFunc` with room for `argv_size` saved arguments.
-pub struct NativeFuncBox(std::ptr::NonNull<ErtsNativeFunc>);
+// erts_alloc blocks are word aligned.
+const _: () = assert!(std::mem::align_of::<ErtsNativeFunc>() <= std::mem::size_of::<usize>());
 
-// SAFETY: the wrapper belongs to one process; only the thread running that process (or its
-// dirty job, while the process is not running elsewhere) touches it.
-unsafe impl Send for NativeFuncBox {}
-
-/// A wrapper address a dirty job carries while its process is scheduled out.
-#[derive(Clone, Copy)]
-pub struct NfuncPtr(pub *mut ErtsNativeFunc);
-// SAFETY: the process is dirty-running; only its dirty job touches the wrapper meanwhile.
-unsafe impl Send for NfuncPtr {}
-
-fn layout(argv_size: usize) -> Layout {
-    Layout::from_size_align(
-        std::mem::size_of::<ErtsNativeFunc>() + argv_size.max(1) * std::mem::size_of::<Term>(),
-        std::mem::align_of::<ErtsNativeFunc>(),
-    )
-    .expect("ErtsNativeFunc layout")
+/// `nep = erts_alloc(ERTS_ALC_T_NFUNC_TRAP_WRAPPER, size)` with `nep->argc = -1` (unused marker)
+/// and `nep->argv_size = argc`.
+// Port of erts/emulator/beam/erl_nfunc_sched.c (erts_new_proc_nfunc), OTP-29.1.1.
+pub fn erts_alloc_nfunc(argc: i32) -> NonNull<ErtsNativeFunc> {
+    let words = usize::try_from(argc).expect("nonnegative native function arity");
+    let size = std::mem::size_of::<ErtsNativeFunc>() + words * std::mem::size_of::<Term>();
+    let nep = erts_alloc(ErtsAlcType::NFUNC_TRAP_WRAPPER, size).cast::<ErtsNativeFunc>();
+    // erts leaves the block uninitialized; zeroing keeps every field a valid Rust value
+    // (integers, null pointers) before erts_nfunc_schedule writes them.
+    // SAFETY: the block is `size` bytes, uniquely owned and not yet published.
+    unsafe { nep.cast::<u8>().write_bytes(0, size) };
+    // SAFETY: the zeroed block is an initialized `ErtsNativeFunc`, uniquely owned here.
+    let fields = unsafe { &mut *nep.as_ptr() };
+    fields.argc = -1;
+    fields.argv_size = argc;
+    nep
 }
 
-impl NativeFuncBox {
-    /// `erts_alloc` of a wrapper for `argc` arguments, marked unused (`argc = -1`).
-    pub fn new(argc: usize) -> Self {
-        let layout = layout(argc);
-        // SAFETY: the layout is non-zero sized; zeroed memory is a valid `ErtsNativeFunc`
-        // (integers, null pointers and NIL-free argument words that are never read before
-        // erts_nfunc_schedule writes them).
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<ErtsNativeFunc>();
-        let Some(ptr) = std::ptr::NonNull::new(raw) else {
-            std::alloc::handle_alloc_error(layout);
-        };
-        let mut nep = Self(ptr);
-        nep.get_mut().argc = -1;
-        nep.get_mut().argv_size = argc as i32;
-        nep
-    }
+/// `erts_free(ERTS_ALC_T_NFUNC_TRAP_WRAPPER, nep)`.
+// Port of erts/emulator/beam/erl_nfunc_sched.c (erts_destroy_nfunc), OTP-29.1.1.
+pub fn erts_free_nfunc(nep: NonNull<ErtsNativeFunc>) {
+    erts_free(ErtsAlcType::NFUNC_TRAP_WRAPPER, nep.cast());
+}
 
-    pub fn get(&self) -> &ErtsNativeFunc {
-        // SAFETY: the box owns a live, initialised wrapper.
-        unsafe { self.0.as_ref() }
-    }
-
-    pub fn get_mut(&mut self) -> &mut ErtsNativeFunc {
-        // SAFETY: the box owns a live, initialised wrapper, borrowed uniquely here.
-        unsafe { self.0.as_mut() }
-    }
-
-    /// The wrapper's address (`ERTS_I_BEAM_OP_TO_NFUNC` inverts `&trampoline.call_bif_nif`).
-    pub fn as_ptr(&self) -> *mut ErtsNativeFunc {
-        self.0.as_ptr()
-    }
-
+impl ErtsNativeFunc {
     /// `nep->argv[0 .. argv_size]`.
     pub fn argv_mut(&mut self) -> &mut [Term] {
-        let size = self.get().argv_size.max(0) as usize;
-        // SAFETY: the allocation holds `argv_size` argument words after the fixed part.
-        unsafe { std::slice::from_raw_parts_mut(self.get_mut().argv.as_mut_ptr(), size) }
-    }
-}
-
-impl Drop for NativeFuncBox {
-    fn drop(&mut self) {
-        let layout = layout(self.get().argv_size.max(0) as usize);
-        // SAFETY: allocated by `new` with this layout.
-        unsafe { std::alloc::dealloc(self.0.as_ptr().cast(), layout) };
+        let size = usize::try_from(self.argv_size).expect("wrapper argv_size");
+        // SAFETY: an `ErtsNativeFunc` only exists inside a block from `erts_alloc_nfunc` (its
+        // private `argv` field forbids any other construction), which holds `argv_size`
+        // argument words after the fixed part.
+        unsafe { std::slice::from_raw_parts_mut(self.argv.as_mut_ptr(), size) }
     }
 }
 

@@ -151,9 +151,9 @@ impl ProcSigData {
 
     fn reply_atom(&self, port: Option<Port>, atom: Atom) {
         if self.flags & SIG_REPLY != 0 && self.caller != INVALID_CALLER {
-            let (scheduler, from) = port_reply_source(port);
+            // `prt ? prt->common.id : am_undefined`.
+            let from = port.map_or(Term::atom(atoms::UNDEFINED), |port| port.id());
             port_sched_op_reply(
-                scheduler,
                 Pid::from_data(self.caller),
                 from,
                 self.reference,
@@ -171,27 +171,10 @@ pub(crate) fn reference_term(p: &mut crate::CP<'_>, reference: [u32; 3]) -> Term
 }
 
 // Port of erts/emulator/beam/io.c (port_sched_op_reply), OTP-29.1.1.
-fn port_reply_source(port: Option<Port>) -> (&'static Scheduler, Term) {
-    if let Some(port) = port {
-        (port.scheduler(), port.id())
-    } else {
-        (port_signal_scheduler(), Term::atom(atoms::UNDEFINED))
-    }
-}
-
-fn port_signal_scheduler() -> &'static Scheduler {
-    crate::erl_process::erts_scheduler()
-}
-
 // Port of erts/emulator/beam/io.c:1132 (port_sched_op_reply), OTP-29.1.1.
-pub(super) fn port_sched_op_reply(
-    scheduler: &Scheduler,
-    to: Pid,
-    from: Term,
-    reference: [u32; 3],
-    value: Term,
-) {
-    scheduler.with_proc_lookup_raw(to, |receiver| {
+pub(super) fn port_sched_op_reply(to: Pid, from: Term, reference: [u32; 3], value: Term) {
+    // `rp = erts_proc_lookup_raw(to)`.
+    crate::erl_process::proc_tab_lookup_raw(to, |receiver| {
         let words = if value.is_immed() {
             0
         } else {
@@ -648,8 +631,8 @@ fn port_sig_control(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigDa
         }
         let caller = Pid::from_data(data.caller);
         if let Some(result) = call_driver_control(port, caller, *command, &mut bytes) {
-            let scheduler = port.scheduler();
-            scheduler.with_proc_lookup_raw(caller, |receiver| {
+            // `rp = erts_proc_lookup_raw(sigdp->caller)`.
+            crate::erl_process::proc_tab_lookup_raw(caller, |receiver| {
                 let words = port_control_result_size(&result);
                 queue_port_sched_op_reply(receiver, port.id(), data.reference, words, |heap| {
                     write_port_control_result(heap, result).ok()
@@ -819,8 +802,8 @@ fn port_sig_call(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData)
     if op == SigOp::Exec {
         let port = port.expect("executing call signal has a port");
         if let Some(bytes) = call_driver_call(port, port, caller, *command, &bytes) {
-            let scheduler = port.scheduler();
-            let sent = scheduler.with_proc_lookup_raw(caller, |receiver| {
+            // `rp = erts_proc_lookup_raw(sigdp->caller)`.
+            let sent = crate::erl_process::proc_tab_lookup_raw(caller, |receiver| {
                 let Some((words, body)) = erts_decode_ext_size(&bytes) else {
                     return false;
                 };
@@ -945,8 +928,8 @@ fn port_sig_info(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData)
         return REDS_INFO;
     }
     let port = port.expect("executing info signal has a port");
-    let scheduler = port.scheduler();
-    scheduler.with_proc_lookup_raw(Pid::from_data(data.caller), |receiver| {
+    // `rp = erts_proc_lookup_raw(sigdp->caller)`.
+    crate::erl_process::proc_tab_lookup_raw(Pid::from_data(data.caller), |receiver| {
         let registered_name = port.registered_atom();
         let mut words = REPLY_WORDS;
         if make_port_info_term::<MessageHeapBuilder<'_>>(

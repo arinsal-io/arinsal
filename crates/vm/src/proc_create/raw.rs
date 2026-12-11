@@ -267,6 +267,17 @@ pub(crate) fn erts_psd_set_delayed_gc_task_qs(
     (!old.is_null()).then(|| unsafe { crate::SysTaskQsRef::from_raw(old.cast()) })
 }
 
+/// `ERTS_PROC_SET_NFUNC_TRAP_WRAPPER(p, nep)`: the slot holds the `ErtsNativeFunc *` block
+/// itself; the previous block is returned to the caller, which frees it.
+// Port of erts/emulator/beam/erl_process.h (`ERTS_PROC_SET_NFUNC_TRAP_WRAPPER`), OTP-29.1.1.
+pub(crate) fn erts_proc_set_nfunc_trap_wrapper(
+    process_psd: &mut AtomicPtr<ErtsPSD>,
+    nep: Option<NonNull<crate::erl_nfunc_sched::ErtsNativeFunc>>,
+) -> Option<NonNull<crate::erl_nfunc_sched::ErtsNativeFunc>> {
+    let new = nep.map_or(std::ptr::null_mut(), |nep| nep.as_ptr().cast());
+    NonNull::new(erts_psd_set_ptr(process_psd, ERTS_PSD_NFUNC_TRAP_WRAPPER, new).cast())
+}
+
 /// Replace the counted `DistEntry *` stored in `ERTS_PSD_DIST_ENTRY`.
 // Port of erts/emulator/beam/erl_process.h (`ERTS_PROC_SET_DIST_ENTRY`), OTP-29.1.1.
 pub(crate) fn erts_psd_set_dist_entry(

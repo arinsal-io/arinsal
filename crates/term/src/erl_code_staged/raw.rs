@@ -6,7 +6,7 @@ use std::mem::{MaybeUninit, size_of};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering;
 
-use arinsal_alloc::typed::{erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_alloc::typed::{erts_alloc, erts_free};
 
 use super::StagedObject;
 use crate::code_ix::{erts_active_code_ix, erts_staging_code_ix};
@@ -75,20 +75,23 @@ impl<S: StagedObject> HashFunctions for Functions<S> {
             source.object.cast_mut().cast::<Blob<S::Object>>()
         } else {
             let size = size_of::<Blob<S::Object>>();
-            let blob = erts_alloc_fnf(S::OBJECT_ALLOC, size)
-                .unwrap_or_else(|_| erts_alloc_enomem(S::OBJECT_ALLOC, size))
+            let blob = erts_alloc(S::OBJECT_ALLOC, size)
                 .as_ptr()
                 .cast::<Blob<S::Object>>();
-            // SAFETY: this is a fresh allocation of the blob, invisible until hash_put.
-            unsafe {
-                let object = &raw mut (*blob).object;
-                object.write(MaybeUninit::new(S::initialize(template.fields)));
-                S::finish_initialize(&*object.cast::<S::Object>());
-                (&raw mut (*blob).entryv).write(std::array::from_fn(|_| Entry::new(object.cast())));
-            }
             if let Some(bytes) = S::entry_bytes() {
                 bytes.fetch_add(size, Ordering::Relaxed);
             }
+            // SAFETY: the aligned blob allocation includes the object field.
+            let object = unsafe { &raw mut (*blob).object };
+            // SAFETY: this field is uninitialized and private until hash_put.
+            unsafe { object.write(MaybeUninit::new(S::initialize(template.fields))) };
+            // SAFETY: the preceding write initialized the object in its final location.
+            let initialized = unsafe { &*object.cast::<S::Object>() };
+            S::finish_initialize(initialized);
+            // SAFETY: the aligned blob allocation includes the entry vector.
+            let entryv = unsafe { &raw mut (*blob).entryv };
+            // SAFETY: the entry vector is uninitialized and private until hash_put.
+            unsafe { entryv.write(std::array::from_fn(|_| Entry::new(object.cast()))) };
             blob
         };
         // SAFETY: the object begins the blob, and entryv is initialized in every live blob.
@@ -101,9 +104,9 @@ impl<S: StagedObject> HashFunctions for Functions<S> {
     }
 
     // Port of erl_code_staged.h (free), OTP-29.1.1.
-    fn free(&self, addr: usize) {
+    fn free(&self, obj: *mut Self::Entry) {
         // SAFETY: hash_erase unlinked this live entry under the staged write lock.
-        let entry = unsafe { &*(addr as *const Self::Entry) };
+        let entry = unsafe { &*obj };
         entry.slot.reset();
         let blob = entry.object.cast_mut().cast::<Blob<S::Object>>();
         // SAFETY: the object is the blob's first field and the lock protects entryv membership.
@@ -147,8 +150,10 @@ impl<S: StagedObject> StagedTableStatic<S> {
     /// The initialized table.
     #[inline(always)]
     pub fn get(&self) -> &StagedTable<S> {
+        // SAFETY: the cell belongs to this static and is immutable after init.
+        let table = unsafe { &*self.0.get() };
         // SAFETY: `init` ran during `erl_init` before any lookup or staging operation.
-        unsafe { (*self.0.get()).assume_init_ref() }
+        unsafe { table.assume_init_ref() }
     }
 }
 

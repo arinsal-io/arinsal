@@ -151,7 +151,7 @@ pub(crate) fn proc_queue_signal(
 #[cold]
 #[inline(never)]
 fn lookup_raw_unmanaged(to: Pid) -> Option<ProcRef> {
-    erts_proc().lookup_raw_inc_refc(to)
+    crate::erl_process::erts_proc_lookup_raw_inc_refc(to)
 }
 
 /// Look up the receiver and enqueue the signal with any monitor held for the same receiver.
@@ -175,7 +175,7 @@ fn queue_signal_inner(
     // callers hold the counted result of erts_proc_lookup_raw_inc_refc.
     let retained;
     let process = if esdp.is_some() {
-        erts_proc().erts_proc_lookup_raw(to, |proc| proc.ptr())
+        crate::erl_process::proc_tab_lookup_raw(to, |proc| proc.ptr())
     } else {
         retained = lookup_raw_unmanaged(to);
         retained.as_ref().map(ProcRef::ptr)
@@ -271,7 +271,7 @@ fn send_held_monitor(
     to: Pid,
     sig: OwnedSignal<Event>,
 ) {
-    let Some(process) = erts_proc().erts_proc_lookup_raw(to, |proc| proc.ptr()) else {
+    let Some(process) = crate::erl_process::proc_tab_lookup_raw(to, |proc| proc.ptr()) else {
         bounce_rejected_monitor(sender, from, sig);
         return;
     };
@@ -408,42 +408,41 @@ pub fn erts_internal_dirty_process_handle_signals_1(
     handle: impl FnOnce(&mut CP<'_>, PsFlg) -> bool,
 ) -> arinsal_term::Term {
     use arinsal_term::atoms::{BUSY, MORE, NOPROC, NORMAL, OK};
-    let res = erts_proc()
-        .erts_proc_lookup_raw(pid, |process| {
-            let state = process.proc_state().read_acqb();
-            if !in_dirty_state_word(state) {
-                return NORMAL;
-            }
-            if !state.intersects(psflg::SIG_Q | psflg::SIG_IN_Q) {
-                return OK;
-            }
-            let cell = process.try_lock_main();
-            let state = process.proc_state().read_mb();
-            let noproc = state.intersects(psflg::FREE);
-            let dirty = need_dirty_sig_handling(state);
-            let Some(mut cell) = cell else {
-                return if noproc {
-                    NOPROC
-                } else if dirty {
-                    MORE
-                } else {
-                    NORMAL
-                };
-            };
-            let mut rp = CP::new(process, &mut cell);
-            if noproc {
+    let res = crate::erl_process::proc_tab_lookup_raw(pid, |process| {
+        let state = process.proc_state().read_acqb();
+        if !in_dirty_state_word(state) {
+            return NORMAL;
+        }
+        if !state.intersects(psflg::SIG_Q | psflg::SIG_IN_Q) {
+            return OK;
+        }
+        let cell = process.try_lock_main();
+        let state = process.proc_state().read_mb();
+        let noproc = state.intersects(psflg::FREE);
+        let dirty = need_dirty_sig_handling(state);
+        let Some(mut cell) = cell else {
+            return if noproc {
                 NOPROC
-            } else if !dirty {
-                NORMAL
-            } else if rp.heap().abi.sig_qs.flags & crate::receive::FS_HANDLING_SIGS != 0 {
-                BUSY
-            } else if handle(&mut rp, state) {
-                OK
-            } else {
+            } else if dirty {
                 MORE
-            }
-        })
-        .unwrap_or(NOPROC);
+            } else {
+                NORMAL
+            };
+        };
+        let mut rp = CP::new(process, &mut cell);
+        if noproc {
+            NOPROC
+        } else if !dirty {
+            NORMAL
+        } else if rp.heap().abi.sig_qs.flags & crate::receive::FS_HANDLING_SIGS != 0 {
+            BUSY
+        } else if handle(&mut rp, state) {
+            OK
+        } else {
+            MORE
+        }
+    })
+    .unwrap_or(NOPROC);
     arinsal_term::Term::atom(res)
 }
 

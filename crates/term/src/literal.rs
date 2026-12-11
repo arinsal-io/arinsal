@@ -208,7 +208,7 @@ impl LiteralAreas {
 
     /// Whether this boxed object or cons belongs to the area being collected.
     pub fn contains(&self, term: crate::Term) -> bool {
-        term.is_pointer() && self.in_purge_area((term.tagged_word() & !7) as usize)
+        term.is_pointer() && self.in_purge_area(usize::try_from(term.tagged_word() & !7).unwrap())
     }
 
     /// Whether a copy keeps `term` by reference: it is a literal outside the purge area.
@@ -217,10 +217,8 @@ impl LiteralAreas {
     // A null purge pointer makes the range test false, so only `erts_is_literal` runs.
     #[inline]
     pub fn keeps(&self, address: u64) -> bool {
-        if !is_literal_address(address as usize) {
-            return false;
-        }
-        !self.in_purge_area(address as usize)
+        let address = usize::try_from(address).unwrap();
+        is_literal_address(address) && !self.in_purge_area(address)
     }
 
     /// Whether an address lies inside the literal collector's purge interval.
@@ -232,7 +230,7 @@ impl LiteralAreas {
     /// Whether `term`'s object lies in any literal area, including the purge area.
     // Port of erts/emulator/beam/global.h:1568 (`erts_is_literal`), OTP-29.1.1.
     pub fn is_literal(&self, address: u64) -> bool {
-        is_literal_address(address as usize)
+        is_literal_address(usize::try_from(address).unwrap())
     }
 }
 

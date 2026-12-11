@@ -674,7 +674,7 @@ impl ErtsRecvMarkerBlock {
             blk.marker[ix].next_ix = if ix == MARKER_SLOTS - 1 {
                 -1
             } else {
-                ix as i8 + 1
+                i8::try_from(ix + 1).expect("index within the receive marker block")
             };
         }
         blk
@@ -725,7 +725,7 @@ impl ErtsRecvMarkerBlock {
             self.used_ix = nix;
         }
         self.marker[ix].next_ix = self.free_ix;
-        self.free_ix = ix as i8;
+        self.free_ix = i8::try_from(ix).expect("index within the receive marker block");
         self.refs[ix] = Term::atom(crate::atoms::FREE);
         false
     }

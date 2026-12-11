@@ -1547,9 +1547,13 @@ impl TableWriteGuard<'_> {
             HeirUpdate::Set { pid, data } => {
                 self.free_heir_data();
                 // erl_db.c (set_heir): record the live process interval before copying its gift.
-                if let Some(interval) =
-                    crate::erl_process::erts_scheduler().heir_started_interval(pid)
-                {
+                // `heir_proc = erts_proc_lookup(heir)`, then
+                // `erts_ensure_later_proc_interval(heir_proc->common.u.alive.started_interval)`.
+                if let Some(interval) = crate::erl_process::proc_tab_lookup(pid, |heir_proc| {
+                    let started = heir_proc.started_interval();
+                    crate::erl_process::erts_proc().ensure_later_interval_nob(started);
+                    started
+                }) {
                     let common = self.common();
                     common.heir.set(pid.into());
                     common.heir_started_interval.set(interval);

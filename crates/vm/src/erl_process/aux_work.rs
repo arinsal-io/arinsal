@@ -376,7 +376,7 @@ fn handle_reap_ports(esdp: &ErtsSchedulerData, aux_work: u32) -> u32 {
     ssi::unset_aux_work_flags_mb(esdp.ssi, flag);
     esdp.runq().set_rq_flag(balance::FLG_HALTING);
     if crate::drv::halt::scheduler_reached_halt() {
-        crate::port::erts_port().for_each(|handle| {
+        crate::port::port_tab_for_each(|handle| {
             let port = handle;
             if port.can_reap() {
                 port.serialized(|| {

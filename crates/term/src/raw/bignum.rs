@@ -131,7 +131,7 @@ pub fn big_to_double(v: &[u64], negative: bool) -> Option<f64> {
     }
     let half_bit = mant & 1 != 0;
     mant >>= 1;
-    let mut exp = guard as i32 + 1;
+    let mut exp = i32::try_from(guard + 1).expect("bounded double exponent");
     // Round to nearest, ties to even.
     let round_up = half_bit
         && (mant & 1 != 0 || {
@@ -155,6 +155,10 @@ pub fn big_to_double(v: &[u64], negative: bool) -> Option<f64> {
 /// The magnitude digits of the integer part of a finite `x`, written to `xp`; the number of
 /// digits (0 for `|x| < 1`). The sign is the caller's.
 // Port of erts/emulator/beam/big.c (double_to_big), OTP-29.1.1.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "erts big.c double_to_big truncates the fractional digit"
+)]
 pub fn double_to_big(x: f64, xp: &mut [u64; BIG_ARITY_FLOAT_MAX]) -> usize {
     debug_assert!(x.is_finite());
     let mut x = x.abs();
@@ -184,6 +188,10 @@ fn sum_c(a: u64, b: u64, carry: u64) -> (u64, u64) {
 
 // Port of erts/emulator/beam/big.c (DMULc), OTP-29.1.1.
 #[inline(always)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "erts big.c DMULc uses DLOW to truncate to the low digit"
+)]
 fn mul_c(a: u64, b: u64, carry: u64) -> (u64, u64) {
     let product = (a as u128) * (b as u128) + carry as u128;
     (product as u64, (product >> 64) as u64)
@@ -191,6 +199,10 @@ fn mul_c(a: u64, b: u64, carry: u64) -> (u64, u64) {
 
 // Port of erts/emulator/beam/big.c (DMUL), OTP-29.1.1.
 #[inline(always)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "erts big.c DMUL uses DLOW to truncate to the low digit"
+)]
 fn mul_full(a: u64, b: u64) -> (u64, u64) {
     let product = (a as u128) * (b as u128);
     (product as u64, (product >> 64) as u64)

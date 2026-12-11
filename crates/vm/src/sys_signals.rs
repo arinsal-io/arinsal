@@ -206,10 +206,15 @@ fn signal_notify_requested(signal: &str) {
     let Some(pid) = crate::register::whereis_proc_str("erl_signal_server") else {
         return;
     };
-    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
-        return;
-    };
-    let Some(receiver) = scheduler.erts_proc_lookup_ref(pid) else {
+    // `erts_pid2proc_opt(NULL, 0, id, 0, ERTS_P2P_FLG_INC_REFC)`.
+    let Some(receiver) = crate::erl_process::erts_pid2proc_opt(
+        None,
+        0,
+        pid,
+        0,
+        crate::erl_process::ERTS_P2P_FLG_INC_REFC,
+    )
+    .map(crate::ProcPtr::adopt_pid2proc_refc) else {
         return;
     };
     let mut locks = 0;
@@ -278,15 +283,11 @@ pub(crate) fn erts_sys_prepare_crash_dump(secs: i32) -> bool {
     if let Some(id) = heart_port {
         // "send to heart port, CMD = 8, i.e. prepare crash dump": erts_port_output of [8] with
         // ERTS_PORT_SIG_FLG_FORCE_IMM_CALL and no caller.
-        crate::port::erts_port().id2port_sflgs(
-            id,
-            crate::drv::SFLGS_INVALID_DRIVER_LOOKUP,
-            |port| {
-                let _lock = port.lock().lock();
-                let mut buf = [8u8, 0];
-                port.output(&mut buf[..1], Term::NIL.tagged_word());
-            },
-        );
+        crate::port::port_tab_id2port_sflgs(id, crate::drv::SFLGS_INVALID_DRIVER_LOOKUP, |port| {
+            let _lock = port.lock().lock();
+            let mut buf = [8u8, 0];
+            port.output(&mut buf[..1], Term::NIL.tagged_word());
+        });
     }
 
     // "Make sure we have a fd for our crashdump file."

@@ -61,7 +61,9 @@ impl ProcDict {
         let data = self.data();
         for index in start..end {
             // SAFETY: this range was just allocated (or extended) and belongs to this process.
-            unsafe { data.add(index as usize).write(Term::NIL) };
+            let bucket = unsafe { data.add(index as usize) };
+            // SAFETY: the process owns this bucket and has not published it.
+            unsafe { bucket.write(Term::NIL) };
         }
     }
 
@@ -104,7 +106,9 @@ impl ProcDict {
     pub fn set_bucket(&mut self, index: usize, term: Term) {
         debug_assert!(index < self.header().array_size as usize);
         // SAFETY: index is in the array, including the spare slot written after reducing usedSlots.
-        unsafe { self.data().add(index).write(term) };
+        let bucket = unsafe { self.data().add(index) };
+        // SAFETY: the process owns this bucket exclusively.
+        unsafe { bucket.write(term) };
     }
 
     /// `erts_dicts_mem_size` counts the complete allocation, including unused buckets.
@@ -124,15 +128,12 @@ impl Drop for ProcDict {
 #[inline]
 pub fn pair(tuple: Term) -> (Term, Term) {
     debug_assert_eq!(crate::erl_term::tuple_arity(tuple), Some(2));
+    // SAFETY: a dictionary bucket tuple is live for this lookup.
+    let header = unsafe { tuple.raw_ptr() }.cast::<Term>();
+    // SAFETY: the arity-two tuple has payload words after its header.
+    let payload = unsafe { header.add(1) }.cast::<[Term; 2]>();
     // SAFETY: the live bucket tuple has two initialized payload words on the process heap.
-    let [key, value] = unsafe {
-        tuple
-            .raw_ptr()
-            .cast::<Term>()
-            .add(1)
-            .cast::<[Term; 2]>()
-            .read()
-    };
+    let [key, value] = unsafe { payload.read() };
     (key, value)
 }
 
@@ -140,8 +141,10 @@ pub fn pair(tuple: Term) -> (Term, Term) {
 #[inline]
 pub fn cons(cell: Term) -> (Term, Term) {
     debug_assert_eq!(cell.tagged_word() & 3, 1);
+    // SAFETY: dictionary traversal keeps the tagged cons live.
+    let pair = unsafe { cell.raw_ptr() }.cast::<[Term; 2]>();
     // SAFETY: a live dictionary cons addresses two initialized term words.
-    let [car, cdr] = unsafe { cell.raw_ptr().cast::<[Term; 2]>().read() };
+    let [car, cdr] = unsafe { pair.read() };
     (car, cdr)
 }
 
@@ -149,23 +152,24 @@ pub fn cons(cell: Term) -> (Term, Term) {
 #[inline]
 pub fn set_value(tuple: Term, value: Term) {
     debug_assert!(value.is_immed());
+    // SAFETY: the dictionary owns the live pair.
+    let header = unsafe { tuple.raw_ptr() }.cast_mut().cast::<Term>();
+    // SAFETY: the value is the second payload word of the pair.
+    let slot = unsafe { header.add(2) };
     // SAFETY: no result shares this dictionary-private tuple, and an immediate cannot point
     // from an old tuple to the young heap.
-    unsafe {
-        tuple
-            .raw_ptr()
-            .cast_mut()
-            .cast::<Term>()
-            .add(2)
-            .write(value)
-    };
+    unsafe { slot.write(value) };
 }
 
 // Port of the destructive unlink in pd_hash_put and pd_hash_erase.
 #[inline]
 pub fn set_cdr(cell: Term, next: Term) {
+    // SAFETY: the dictionary owns the live tagged cons.
+    let pair = unsafe { cell.raw_ptr() }.cast_mut().cast::<Term>();
+    // SAFETY: the CDR is the second word of that cons.
+    let cdr = unsafe { pair.add(1) };
     // SAFETY: the dictionary owns the live cell and next is its successor's original CDR.
-    unsafe { cell.raw_ptr().cast_mut().cast::<Term>().add(1).write(next) };
+    unsafe { cdr.write(next) };
 }
 
 // Port of erts_dictionary_copy's ERTS_ALC_T_TMP sizing array.
@@ -175,7 +179,9 @@ pub fn copy_sizes(count: usize, mut sizes: impl Iterator<Item = usize>) -> Alloc
     for index in 0..count {
         let size = sizes.next().expect("dictionary tuple count");
         // SAFETY: index addresses a reserved word of this temporary sizing array.
-        unsafe { base.add(index).write(size as u64) };
+        let slot = unsafe { base.add(index) };
+        // SAFETY: the temporary sizing array is exclusively owned.
+        unsafe { slot.write(size as u64) };
     }
     block
 }

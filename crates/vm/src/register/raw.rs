@@ -60,28 +60,64 @@ pub(crate) fn register_info(to: &mut impl std::io::Write) {
 pub(super) struct RegReadLock(EthrRwMutexReadGuard<'static>);
 pub(super) struct RegWriteLock(EthrRwMutexWriteGuard<'static>);
 
-/// Look up a live registered process for a caller needing no process locks or reference.
-// Port of erts/emulator/beam/register.c (erts_whereis_process, erts_whereis_name), OTP-29.1.1.
-pub(crate) fn erts_whereis_process<R>(
+/// The process registered as `name`, with `need_locks` taken on it in process lock order
+/// together with `c_p_locks` (`0` or MAIN) on `c_p`, which are released and retaken when the
+/// registry lock or a target lock is contended. `None` when no process has the name, or it is
+/// exiting and `flags` lacks `ERTS_P2P_FLG_ALLOW_OTHER_X`. With `ERTS_P2P_FLG_INC_REFC` the
+/// caller owns one reference ([`crate::ProcPtr::adopt_pid2proc_refc`]); without it and without
+/// locks the pointer is valid until this managed thread passes a thread progress point (an
+/// exiting process is unregistered before the process table releases it through thread
+/// progress).
+// Port of erts/emulator/beam/register.c (erts_whereis_process, erts_whereis_name: the
+// process arm), OTP-29.1.1.
+pub(crate) fn erts_whereis_process(
+    c_p: Option<crate::ProcPtr>,
+    c_p_locks: crate::ErtsProcLocks,
     name: Atom,
-    use_process: impl FnOnce(&crate::ProcRef) -> R,
-) -> Option<R> {
-    let _delay = arinsal_thr_progress::erts_thr_progress_unmanaged_delay();
-    let table = reg_safe_read_lock(None, &mut false);
-    let entry = table.get(name)?;
-    let process = entry.process()?;
-    if process
-        .proc_state()
-        .read_acqb()
-        .intersects(crate::psflg::EXITING)
-    {
-        return None;
+    need_locks: crate::ErtsProcLocks,
+    flags: u32,
+) -> Option<crate::ProcPtr> {
+    use crate::erl_process::process_lock::{
+        ERTS_P2P_FLG_ALLOW_OTHER_X, ERTS_P2P_FLG_INC_REFC, ERTS_PROC_LOCK_MAIN, erts_proc_safelock,
+    };
+    let c_p_locks = if c_p.is_some() { c_p_locks } else { 0 };
+    debug_assert_eq!(c_p_locks & !ERTS_PROC_LOCK_MAIN, 0);
+    let mut current_c_p_locks = c_p_locks != 0;
+    let table = reg_safe_read_lock(
+        c_p.as_ref().map(crate::ProcPtr::process),
+        &mut current_c_p_locks,
+    );
+    let proc = table
+        .get(name)
+        .and_then(|rp| crate::ProcPtr::from_ptr(rp.p))
+        .and_then(|rp| {
+            if need_locks != 0 {
+                let have = if current_c_p_locks { c_p_locks } else { 0 };
+                erts_proc_safelock(c_p, have, c_p_locks, rp, 0, need_locks);
+                current_c_p_locks = c_p_locks != 0;
+            }
+            if flags & ERTS_P2P_FLG_ALLOW_OTHER_X != 0
+                || !rp
+                    .proc_state()
+                    .read_acqb()
+                    .intersects(crate::psflg::EXITING)
+            {
+                Some(rp)
+            } else {
+                if need_locks != 0 {
+                    rp.erts_proc_unlock(need_locks);
+                }
+                None
+            }
+        });
+    if let Some(proc) = proc.filter(|_| flags & ERTS_P2P_FLG_INC_REFC != 0) {
+        proc.inc_refc().into_raw();
     }
-    let process = entry.p;
+    if let Some(c_p) = c_p.filter(|_| c_p_locks != 0 && !current_c_p_locks) {
+        c_p.erts_proc_lock_main();
+    }
     drop(table);
-    // SAFETY: exit removes the registry entry before the process table releases its reference
-    // through thread progress. The current thread has not passed that progress point.
-    Some(unsafe { crate::ProcRef::with_borrowed(process, use_process) })
+    proc
 }
 
 impl RegReadLock {
@@ -122,15 +158,15 @@ impl RegWriteLock {
     }
 
     pub(super) fn put(&mut self, template: &RegTemplate) -> &RegProc {
-        let entry = self.hash_mut().put(&RegHashFunctions, template) as *const RegProc;
+        let entry = self.hash_mut().put(&RegHashFunctions, template);
         // SAFETY: hash_put linked this entry and the write lock prevents its deletion.
         unsafe { &*entry }
     }
 
     pub(super) fn erase(&mut self, name: Atom) {
         let entry = self.get(name).expect("registered entry");
-        let address = ptr::from_ref(entry) as usize;
-        self.hash_mut().erase(&RegHashFunctions, address);
+        let obj = ptr::from_ref(entry).cast_mut();
+        self.hash_mut().erase(&RegHashFunctions, obj);
     }
 
     // Port of register.c (erts_unregister_name, port arm), OTP-29.1.1.
@@ -323,10 +359,10 @@ impl HashFunctions for RegHashFunctions {
     }
 
     // Port of erts/emulator/beam/register.c (reg_free), OTP-29.1.1.
-    fn free(&self, address: usize) {
+    fn free(&self, obj: *mut RegProc) {
         erts_free(
             ErtsAlcType::REG_PROC,
-            NonNull::new(address as *mut u8).expect("registered entry"),
+            NonNull::new(obj.cast::<u8>()).expect("registered entry"),
         );
     }
 }

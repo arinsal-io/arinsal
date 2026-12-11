@@ -6,12 +6,13 @@
 
 use crate::bif_table::{bif_args, set_bif_arg};
 use crate::bif_traps::TrapContext;
-use crate::erl_process::raw::{PtabBifInvocation, PtabListArray};
-use crate::erl_ptab::ErtsPTab;
+use crate::erl_process::raw::PtabListArray;
 use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
+use arinsal_term::ptab::ErtsPTab;
+use arinsal_term::ptab::PtabBifInvocation;
 use arinsal_term::{ErtsCodePtr, MagicBin, Term, TermBuilder, TermError};
 use std::sync::atomic::Ordering;
 
@@ -55,7 +56,7 @@ fn list_chunks(max: u32) -> u32 {
 /// `erts_debug:get_internal_state(processes_bif_info)` on `erts_proc`.
 // Port of erts/emulator/beam/erl_ptab.c:1577 (erts_debug_ptab_list_bif_info), OTP-29.1.1.
 pub(crate) fn erts_debug_ptab_list_bif_info(p: &mut crate::CP<'_>) -> Term {
-    let chunks = list_chunks(crate::erl_process::erts_proc().erts_ptab_max());
+    let chunks = list_chunks(crate::erl_process::erts_proc().r.o.max());
     let elements = [
         crate::atom_cache::put("ptab_list_bif_info"),
         Term::make_small(i64::from(MIN_START_REDS)),

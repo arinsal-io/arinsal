@@ -91,6 +91,10 @@ fn zero_subtract(y: *const u64, yl: usize, result: *mut u64) -> usize {
 }
 
 // Port of erts/emulator/beam/big.c:D_mulsub, OTP-29.1.1.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "erts big.c D_mulsub uses DLOW to truncate to the low product digit"
+)]
 fn multiply_subtract(
     x: *const u64,
     xl: usize,
@@ -107,12 +111,11 @@ fn multiply_subtract(
         carry = (product >> 64) as u64;
         let x_digit = load(x, index);
         let subtrahend = product as u64;
-        let first = x_digit.wrapping_sub(subtrahend);
-        let borrow_a = u64::from(first > x_digit);
-        let value = first.wrapping_sub(borrow);
-        let borrow_b = u64::from(value > first);
+        // DSUBb adds the previous borrow to the subtrahend before subtracting.
+        let (subtrahend, borrow_a) = subtrahend.overflowing_add(borrow);
+        let (value, borrow_b) = x_digit.overflowing_sub(subtrahend);
         store(result, index, value);
-        borrow = borrow_a + borrow_b;
+        borrow = u64::from(borrow_a) + u64::from(borrow_b);
     }
     if xl == yl {
         if carry != 0 || borrow != 0 {
@@ -120,8 +123,9 @@ fn multiply_subtract(
         }
     } else {
         let x_digit = load(x, yl);
-        let value = x_digit.wrapping_sub(carry).wrapping_sub(borrow);
-        borrow = u64::from(value > x_digit);
+        let (subtrahend, borrow_a) = carry.overflowing_add(borrow);
+        let (value, borrow_b) = x_digit.overflowing_sub(subtrahend);
+        borrow = u64::from(borrow_a) + u64::from(borrow_b);
         store(result, yl, value);
     }
     if borrow != 0 {
@@ -137,17 +141,38 @@ fn multiply_subtract(
 // Port of erts/emulator/beam/big.c:D_div, OTP-29.1.1.
 fn divide_digit(x: *const u64, xl: usize, divisor: u64, q: *mut u64, r: *mut u64) -> usize {
     debug_assert_ne!(divisor, 0);
-    let mut remainder = 0_u64;
-    for index in (0..xl).rev() {
-        let numerator = ((remainder as u128) << 64) | load(x, index) as u128;
-        store(q, index, (numerator / divisor as u128) as u64);
-        remainder = (numerator % divisor as u128) as u64;
+    let mut input = xl - 1;
+    let mut high = load(x, input);
+    let size = if divisor > high {
+        if xl == 1 {
+            store(r, 0, high);
+            store(q, 0, 0);
+            return 1;
+        }
+        xl - 1
+    } else {
+        xl
+    };
+    let mut output = size;
+    loop {
+        let low = if divisor > high {
+            input -= 1;
+            load(x, input)
+        } else {
+            let low = high;
+            high = 0;
+            low
+        };
+        let numerator = (u128::from(high) << 64) | u128::from(low);
+        let digit = u64::try_from(numerator / u128::from(divisor)).expect("DDIV quotient digit");
+        high = low.wrapping_sub(divisor.wrapping_mul(digit));
+        output -= 1;
+        store(q, output, digit);
+        if input == 0 {
+            break;
+        }
     }
-    store(r, 0, remainder);
-    let mut size = xl;
-    while size > 1 && load(q, size - 1) == 0 {
-        size -= 1;
-    }
+    store(r, 0, high);
     size
 }
 
@@ -183,16 +208,18 @@ fn divide_digits(
         q_size = 1;
     }
     let mut remainder_negative = false;
-    while compare(r, r_size, y, yl) != std::cmp::Ordering::Less {
+    loop {
         let mut numerator_size = yl;
         let high = load(rp, yl - 1);
         let next = load(rp, yl - 2);
         let quotient_digit = if divisor_high < high {
             let numerator = ((high as u128) << 64) | next as u128;
-            (numerator / (((divisor_high as u128) << 64) | divisor_next as u128)) as u64
+            let divisor = (u128::from(divisor_high) << 64) | u128::from(divisor_next);
+            u64::try_from(numerator / divisor).expect("DDIV2 quotient digit")
         } else if divisor_high > high {
             let numerator = ((high as u128) << 64) | next as u128;
-            let digit = (numerator / divisor_high as u128) as u64;
+            let digit =
+                u64::try_from(numerator / u128::from(divisor_high)).expect("DDIV quotient digit");
             numerator_size += 1;
             rp = rp.wrapping_sub(1);
             qp = qp.wrapping_sub(1);
@@ -246,6 +273,9 @@ fn divide_digits(
         r_size -= numerator_size - normalized_size;
         qp = qp.wrapping_sub(adjust);
         q_size += adjust;
+        if compare(r, r_size, y, yl) == std::cmp::Ordering::Less {
+            break;
+        }
     }
 
     if qp as usize >= q as usize {

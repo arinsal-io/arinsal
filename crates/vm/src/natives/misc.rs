@@ -83,9 +83,12 @@ pub(crate) fn profile_set(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                 crate::erts_proc_lookup(esdp, pid, |_| ()).is_some()
             } else {
                 profiler.is_port()
-                    && crate::port::erts_port()
-                        .lookup_port(profiler, crate::drv::SFLGS_INVALID_TRACER_LOOKUP, |_| ())
-                        .is_some()
+                    && crate::port::port_tab_lookup_port(
+                        profiler,
+                        crate::drv::SFLGS_INVALID_TRACER_LOOKUP,
+                        |_| (),
+                    )
+                    .is_some()
             };
             if !alive {
                 return;

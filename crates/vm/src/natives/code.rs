@@ -245,12 +245,10 @@ impl PurgeState {
         let mut inner = self.lock();
         inner.module = None;
         for pid in inner.sprocs.drain(..) {
-            if let Some(p) = scheduler.erts_proc_lookup_ref(pid) {
-                let mut status = p.lock_status();
-                if !p.proc_state().read_nob().intersects(psflg::EXITING) {
-                    scheduler.erts_resume_process_locked(&p, &mut status);
-                }
-            }
+            // `rp = erts_pid2proc(NULL, 0, pid, ERTS_PROC_LOCK_STATUS)`, `erts_resume`.
+            crate::erl_process::erts_pid2proc_status(pid, |p, status| {
+                scheduler.erts_resume_process_locked(p, status);
+            });
         }
         inner.funs.clear();
     }

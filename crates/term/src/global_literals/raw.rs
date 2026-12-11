@@ -67,10 +67,11 @@ pub(super) fn start(chunk: usize) -> usize {
 pub(super) fn init_empty_tuple(words: Uninit<'_>) -> Term {
     let hp = words.into_ptr(2);
     // SAFETY: the reservation owns both uninitialized words until register publishes them.
-    unsafe {
-        hp.write(ARITY);
-        hp.add(1).write(ARITY);
-    }
+    unsafe { hp.write(ARITY) };
+    // SAFETY: the reservation includes the padding word after the empty tuple header.
+    let padding = unsafe { hp.add(1) };
+    // SAFETY: the padding word is still exclusively owned by the reservation.
+    unsafe { padding.write(ARITY) };
     Term::from_ptr(hp, 2)
 }
 

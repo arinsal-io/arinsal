@@ -182,14 +182,12 @@ impl MagicRef {
         if !std::ptr::fn_addr_eq(self.destructor, T::DESTRUCTOR) {
             return None;
         }
-        // SAFETY: the block was created with a `T` payload at this offset, and the payload
-        // lives as long as `self` is borrowed from a counted reference.
-        Some(unsafe {
-            &*std::ptr::from_ref(self)
-                .cast::<u8>()
-                .add(data_offset::<T>())
-                .cast::<T>()
-        })
+        let payload = std::ptr::from_ref(self)
+            .cast::<u8>()
+            .wrapping_add(data_offset::<T>())
+            .cast::<T>();
+        // SAFETY: the matching destructor identifies the T payload in this counted block.
+        Some(unsafe { &*payload })
     }
 
     /// Mutates the inline payload of a process-exclusive trap reference.
@@ -201,16 +199,13 @@ impl MagicRef {
         if !std::ptr::fn_addr_eq(self.destructor, T::DESTRUCTOR) {
             return None;
         }
-        // SAFETY: the exclusive payload marker guarantees that only its owning process can
-        // access this payload and that the scheduler runs that process on one thread at a time.
-        // The matching destructor also proves that the inline bytes contain a live `T`.
-        let payload = unsafe {
-            &mut *std::ptr::from_ref(self)
-                .cast_mut()
-                .cast::<u8>()
-                .add(data_offset::<T>())
-                .cast::<T>()
-        };
+        let payload = std::ptr::from_ref(self)
+            .cast_mut()
+            .cast::<u8>()
+            .wrapping_add(data_offset::<T>())
+            .cast::<T>();
+        // SAFETY: the matching destructor identifies T, and only its owner process accesses it.
+        let payload = unsafe { &mut *payload };
         Some(visit(payload))
     }
 
@@ -220,13 +215,12 @@ impl MagicRef {
         if !std::ptr::fn_addr_eq(self.destructor, T::DESTRUCTOR) {
             return None;
         }
-        // SAFETY: only the final destructor receives exclusive access to a live block.
-        Some(unsafe {
-            &mut *std::ptr::from_mut(self)
-                .cast::<u8>()
-                .add(data_offset::<T>())
-                .cast::<T>()
-        })
+        let payload = std::ptr::from_mut(self)
+            .cast::<u8>()
+            .wrapping_add(data_offset::<T>())
+            .cast::<T>();
+        // SAFETY: only the final destructor receives exclusive access to this live T payload.
+        Some(unsafe { &mut *payload })
     }
 
     /// The trailing bytes after a `T` payload (`ErtsResource.data`), if the payload is a `T`.
@@ -321,20 +315,18 @@ impl ZeroCountMagicBin {
         if !std::ptr::fn_addr_eq(header.destructor, T::DESTRUCTOR) {
             return false;
         }
-        // SAFETY: the named destructor proves the payload type and uses this method only
-        // for an exclusive payload. The independently addressable header remains shared.
-        unsafe {
-            let payload = &mut *self
-                .0
-                .as_ptr()
-                .cast::<u8>()
-                .add(data_offset::<T>())
-                .cast::<T>();
-            if !finalize(header, payload) {
-                return false;
-            }
-            std::ptr::drop_in_place(payload);
+        let payload = self
+            .0
+            .as_ptr()
+            .cast::<u8>()
+            .wrapping_add(data_offset::<T>())
+            .cast::<T>();
+        // SAFETY: the named destructor proves the payload type and has exclusive access.
+        if !finalize(header, unsafe { &mut *payload }) {
+            return false;
         }
+        // SAFETY: finalization completed and this destructor still owns the live payload.
+        unsafe { payload.drop_in_place() };
         true
     }
 
@@ -577,23 +569,25 @@ impl MagicBin {
         let block = raw.cast::<MagicRef>();
         // SAFETY: `raw` is a live allocator block of `size` bytes, 8-byte aligned, which covers
         // the header, the `T` payload and the trailing bytes; nothing else can see it yet.
-        let payload_ptr = unsafe {
+        unsafe {
             block.write(MagicRef {
-                flags: BIN_FLAG_MAGIC as usize,
+                flags: usize::from_ne_bytes(BIN_FLAG_MAGIC.to_ne_bytes()),
                 apparent_size: size - MAGIC_BIN_HEADER_SIZE,
                 refc: AtomicUsize::new(initial_refc),
                 orig_size,
                 destructor: T::DESTRUCTOR,
                 refn,
                 alloc_type: alloc_type.number(),
-            });
-            let payload_ptr = raw.as_ptr().add(data_offset::<T>()).cast::<T>();
-            payload_ptr.write(payload);
-            if zero_trailing {
-                raw.as_ptr().add(tail).write_bytes(0, size - tail);
-            }
-            NonNull::new_unchecked(payload_ptr)
+            })
         };
+        // SAFETY: the payload offset stays in the live allocator block.
+        let payload_ptr = unsafe { raw.byte_add(data_offset::<T>()) }.cast::<T>();
+        // SAFETY: the exclusive block has an aligned slot for T at its payload offset.
+        unsafe { payload_ptr.write(payload) };
+        if zero_trailing {
+            // SAFETY: the rest of the exclusive block is the reserved trailing area.
+            unsafe { raw.as_ptr().wrapping_add(tail).write_bytes(0, size - tail) };
+        }
         (block, payload_ptr)
     }
 
@@ -607,14 +601,11 @@ impl MagicBin {
         data: *mut u8,
         trailing_align: usize,
     ) -> Option<Self> {
-        // SAFETY: the caller's live trailing-data pointer identifies this allocation, and its
-        // count keeps the recovered header allocated for the destructor identity check.
-        unsafe {
-            let raw = data.sub(trailing_offset::<T>(trailing_align));
-            let block = NonNull::new(raw.cast::<MagicRef>()).expect("magic binary data");
-            std::ptr::fn_addr_eq(block.as_ref().destructor, T::DESTRUCTOR)
-                .then_some(Self(block.as_ptr() as usize))
-        }
+        let raw = data.wrapping_sub(trailing_offset::<T>(trailing_align));
+        let block = NonNull::new(raw.cast::<MagicRef>()).expect("magic binary data");
+        // SAFETY: the caller's count on the trailing-data pointer keeps the header live.
+        std::ptr::fn_addr_eq(unsafe { block.as_ref() }.destructor, T::DESTRUCTOR)
+            .then_some(Self(block.as_ptr() as usize))
     }
 
     /// `ERTS_MAGIC_BIN_UNALIGNED_DATA` of the counted block, when it has a `T` payload.
@@ -688,8 +679,10 @@ impl MagicBin {
     // Port of erts/emulator/beam/erl_binary.h (ERTS_MAGIC_BIN_FROM_DATA) and erl_threads.h
     // (erts_refc_inc_unless), OTP-29.1.1.
     pub unsafe fn retain_payload_unless_dead<T: MagicPayload>(payload: NonNull<T>) -> Option<Self> {
-        // SAFETY: the caller keeps the block of this inline payload allocated.
-        unsafe { retain_unless_dead(payload.byte_sub(data_offset::<T>()).cast::<MagicRef>()) }
+        // SAFETY: the caller identified a payload within its live magic block.
+        let block = unsafe { payload.byte_sub(data_offset::<T>()) }.cast::<MagicRef>();
+        // SAFETY: the caller keeps this inline payload and its block allocated.
+        unsafe { retain_unless_dead(block) }
     }
 
     /// `erts_bin_free(ERTS_MAGIC_BIN_FROM_DATA(payload))` for a table-owned magic binary
@@ -700,12 +693,10 @@ impl MagicBin {
     /// unlinked from its table, no live references remain).
     // Port of erts/emulator/beam/erl_node_tables.c (dist_table_free: erts_bin_free), OTP-29.1.1.
     pub unsafe fn free_table_owned<T: MagicPayload>(payload: NonNull<T>) {
-        // SAFETY: `payload` sits at `data_offset::<T>()` inside the magic binary block, and the
-        // caller transfers sole disposal authority to `erts_bin_free`.
-        unsafe {
-            let block = payload.byte_sub(data_offset::<T>()).cast::<MagicRef>();
-            Self::bin_free(block);
-        }
+        // SAFETY: the owned allocation begins exactly this far before payload.
+        let block = unsafe { payload.byte_sub(data_offset::<T>()) }.cast::<MagicRef>();
+        // SAFETY: the caller transfers sole disposal authority for the block containing payload.
+        unsafe { Self::bin_free(block) };
     }
 
     /// Recover the owner's magic binary count from `ERTS_MAGIC_BIN_DATA`.

@@ -2185,8 +2185,16 @@ pub(crate) fn internal_state_set(
             let Some(pid) = crate::Pid::from_term(value) else {
                 return Term::atom(atoms::FALSE);
             };
-            let found = crate::process::process_alive(pid);
-            if !found {
+            // `rp = erts_pid2proc(BIF_P, ERTS_PROC_LOCK_MAIN, BIF_ARG_2, ERTS_PROC_LOCK_MAIN)`:
+            // erts leaves another process's MAIN locked; the callers (hash_SUITE, map_SUITE)
+            // pass self().
+            let rp = crate::erl_process::erts_pid2proc(
+                Some(p.proc_ptr()),
+                crate::ERTS_PROC_LOCK_MAIN,
+                pid,
+                crate::ERTS_PROC_LOCK_MAIN,
+            );
+            if rp.is_none() {
                 return Term::atom(atoms::FALSE);
             }
             // Port of erts/emulator/beam/erl_bif_info.c:5124-5133 and

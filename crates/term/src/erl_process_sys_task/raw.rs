@@ -120,24 +120,26 @@ impl SysTask {
             tot_sz,
         );
         let st = task.0.as_ptr();
-        // SAFETY: the new aligned block covers the header and `tot_sz` trailing words; it is
-        // unpublished, so it is written in place before anyone reads it.
-        unsafe {
-            let words = (&raw mut (*st).heap).cast::<MaybeUninit<u64>>();
-            let mut hp = BlockHeap::over_uninit(std::slice::from_raw_parts_mut(words, tot_sz));
-            let mut copy = |term: Term, words: usize| {
-                if words == 0 {
-                    term
-                } else {
-                    copy_struct(term, &mut hp, words)
-                }
-            };
-            (*st).req_id = copy(req_id, req_id_sz);
-            for ix in 0..ERTS_MAX_PROC_SYS_TASK_ARGS {
-                (*st).arg[ix] = copy(arg[ix], arg_sz[ix]);
+        // SAFETY: the new aligned block covers the header, including the heap's starting address.
+        let words = unsafe { &raw mut (*st).heap }.cast::<MaybeUninit<u64>>();
+        // SAFETY: the unpublished block owns tot_sz trailing words, possibly uninitialized.
+        let memory = unsafe { std::slice::from_raw_parts_mut(words, tot_sz) };
+        let mut hp = BlockHeap::over_uninit(memory);
+        let mut copy = |term: Term, words: usize| {
+            if words == 0 {
+                term
+            } else {
+                copy_struct(term, &mut hp, words)
             }
-            (*st).off_heap = hp.into_off_heap_header();
+        };
+        // SAFETY: the task exclusively owns its initialized header.
+        unsafe { (*st).req_id = copy(req_id, req_id_sz) };
+        for ix in 0..ERTS_MAX_PROC_SYS_TASK_ARGS {
+            // SAFETY: ix selects an argument in the task's exclusively owned header.
+            unsafe { (*st).arg[ix] = copy(arg[ix], arg_sz[ix]) };
         }
+        // SAFETY: the task owns its header and takes ownership of the copied terms' off-heap list.
+        unsafe { (*st).off_heap = hp.into_off_heap_header() };
         task
     }
 
@@ -208,10 +210,10 @@ impl SysTask {
 impl Drop for SysTask {
     /// `erts_cleanup_offheap(&st->off_heap)`, `erts_free(ERTS_ALC_T_PROC_SYS_TSK, st)`.
     fn drop(&mut self) {
-        // SAFETY: this owner releases the block and its off-heap list exactly once.
-        unsafe {
-            arinsal_term::raw::cleanup_off_heap(self.0.as_ref().off_heap.first);
-        }
+        // SAFETY: this owner holds the live task through its destructor.
+        let off_heap = unsafe { self.0.as_ref() }.off_heap.first;
+        // SAFETY: this owner releases the task's off-heap list exactly once.
+        unsafe { arinsal_term::raw::cleanup_off_heap(off_heap) };
         erts_free(ErtsAlcType::PROC_SYS_TSK, self.0.cast());
     }
 }
@@ -241,19 +243,23 @@ impl TaskLists {
     pub fn link_last(&mut self, prio: usize, st: SysTask) {
         let st = st.into_raw();
         let first = self.0[prio];
-        // SAFETY: `st` is an owned unlinked block; `first` and its `prev` are linked blocks of
-        // this list, owned by it.
-        unsafe {
-            if first.is_null() {
-                (*st).next = st;
-                (*st).prev = st;
-                self.0[prio] = st;
-            } else {
-                (*st).next = first;
-                (*st).prev = (*first).prev;
-                (*(*st).next).prev = st;
-                (*(*st).prev).next = st;
-            }
+        if first.is_null() {
+            // SAFETY: this list has taken ownership of the unlinked block.
+            unsafe { (*st).next = st };
+            // SAFETY: the list owns the only block of the new circular list.
+            unsafe { (*st).prev = st };
+            self.0[prio] = st;
+        } else {
+            // SAFETY: the list has taken ownership of the unlinked block.
+            unsafe { (*st).next = first };
+            // SAFETY: first is a live block of the owned circular list.
+            let last = unsafe { (*first).prev };
+            // SAFETY: the list owns the new last block.
+            unsafe { (*st).prev = last };
+            // SAFETY: the list exclusively owns its first block's links.
+            unsafe { (*first).prev = st };
+            // SAFETY: the list exclusively owns its previous last block's links.
+            unsafe { (*last).next = st };
         }
     }
 
@@ -265,19 +271,25 @@ impl TaskLists {
         if st.is_null() {
             return None;
         }
-        // SAFETY: `st` is the first block of this list; its neighbours are blocks of it.
-        unsafe {
-            if (*st).next == st {
-                self.0[prio] = null_mut();
-            } else {
-                (*(*st).next).prev = (*st).prev;
-                (*(*st).prev).next = (*st).next;
-                self.0[prio] = (*st).next;
-            }
-            (*st).next = null_mut();
-            (*st).prev = null_mut();
-            Some(SysTask::from_raw(st))
+        // SAFETY: st is the first live block of the circular list.
+        let next = unsafe { (*st).next };
+        if next == st {
+            self.0[prio] = null_mut();
+        } else {
+            // SAFETY: st is a live list member and prev is its predecessor.
+            let prev = unsafe { (*st).prev };
+            // SAFETY: the list exclusively owns the successor's back link.
+            unsafe { (*next).prev = prev };
+            // SAFETY: the list exclusively owns the predecessor's forward link.
+            unsafe { (*prev).next = next };
+            self.0[prio] = next;
         }
+        // SAFETY: the list still owns the unlinked block.
+        unsafe { (*st).next = null_mut() };
+        // SAFETY: the list still owns the unlinked block.
+        unsafe { (*st).prev = null_mut() };
+        // SAFETY: the block is live and no list reaches it now.
+        Some(unsafe { SysTask::from_raw(st) })
     }
 
     /// Splice list `prio` of `front` in front of this one's.
@@ -289,15 +301,18 @@ impl TaskLists {
         }
         let first2 = self.0[prio];
         if !first2.is_null() {
-            // SAFETY: both lists are well-formed circular lists owned by `self` and `front`.
-            unsafe {
-                let last1 = (*first1).prev;
-                let last2 = (*first2).prev;
-                (*last1).next = first2;
-                (*first2).prev = last1;
-                (*last2).next = first1;
-                (*first1).prev = last2;
-            }
+            // SAFETY: first1 heads the live circular list transferred from front.
+            let last1 = unsafe { (*first1).prev };
+            // SAFETY: first2 heads this list's live circular list.
+            let last2 = unsafe { (*first2).prev };
+            // SAFETY: last1 belongs to the transferred list and is exclusively owned.
+            unsafe { (*last1).next = first2 };
+            // SAFETY: first2 belongs to this list and is exclusively owned.
+            unsafe { (*first2).prev = last1 };
+            // SAFETY: last2 belongs to this list and is exclusively owned.
+            unsafe { (*last2).next = first1 };
+            // SAFETY: first1 belongs to the transferred list and is exclusively owned.
+            unsafe { (*first1).prev = last2 };
         }
         self.0[prio] = first1;
     }
@@ -370,11 +385,11 @@ impl DirtySysTasks {
             return None;
         }
         // SAFETY: `st` is the first block of this owned list.
-        unsafe {
-            self.0 = (*st).next;
-            (*st).next = null_mut();
-            Some(SysTask::from_raw(st))
-        }
+        self.0 = unsafe { (*st).next };
+        // SAFETY: the list still owns the now unlinked block.
+        unsafe { (*st).next = null_mut() };
+        // SAFETY: the block is live and no list reaches it now.
+        Some(unsafe { SysTask::from_raw(st) })
     }
 
     /// The waiting tasks, last saved first.

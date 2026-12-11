@@ -323,7 +323,7 @@ impl<'h> Uninit<'h> {
         let hp = self.into_ptr(2 + free.len());
         store_at(
             hp,
-            crate::fun::local_fun_header(entry.arity, free.len() as u8),
+            crate::fun::local_fun_header(entry.arity, u8::try_from(free.len()).unwrap()),
         );
         store_at(hp.wrapping_add(1), std::ptr::from_ref(entry) as u64);
         for (index, value) in free.iter().enumerate() {
@@ -397,17 +397,21 @@ fn write_record_instance(
 /// The caller owns the heap cursors and fragment list of the live process at `p`.
 #[inline(always)]
 pub unsafe fn halloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
-    // SAFETY: the owner holds MAIN and can advance HTOP and use the fragments exclusively.
-    unsafe {
-        let top = (*p).abi.htop;
-        if (*p).abi.heap.is_null()
-            || (heap_limit_addr(top, (*p).abi.stop).wrapping_sub(top as usize) >> 3) < words
-        {
-            return erts_heap_alloc(p, words, extra);
-        }
-        (*p).abi.htop = top.wrapping_add(words);
-        top
+    // SAFETY: MAIN covers HTOP.
+    let top = unsafe { (*p).abi.htop };
+    // SAFETY: MAIN covers the heap start.
+    let heap = unsafe { (*p).abi.heap };
+    if heap.is_null() || {
+        // SAFETY: MAIN covers the live heap's stack cursor.
+        let stop = unsafe { (*p).abi.stop };
+        (heap_limit_addr(top, stop).wrapping_sub(top as usize) >> 3) < words
+    } {
+        // SAFETY: the caller owns the process fragment list under MAIN.
+        return unsafe { erts_heap_alloc(p, words, extra) };
     }
+    // SAFETY: MAIN permits advancing HTOP into the space checked above.
+    unsafe { (*p).abi.htop = top.wrapping_add(words) };
+    top
 }
 
 // Port of erts/emulator/beam/erl_bif_info.c (erts_bld_bin_list, bld_magic_ref_bin_list),
@@ -504,30 +508,31 @@ impl crate::HeapFactoryBuilder<'_> {
 #[cold]
 #[inline(never)]
 unsafe fn erts_heap_alloc(p: *mut ProcessHeap, words: usize, extra: usize) -> *mut u64 {
-    // SAFETY: the owner holds MAIN and owns the fragment list and its used-word count.
-    unsafe {
-        if let Some(bp) = (*p).abi.mbuf.head() {
-            let used = bp.used_size();
-            if words <= bp.alloc_size() - used {
-                bp.set_used_size(used + words);
-                (*p).abi.mbuf_sz += words;
-                return bp.mem().wrapping_add(used);
-            }
+    let capacity = words.wrapping_add(extra);
+    // SAFETY: MAIN owns the fragment list.
+    let head = unsafe { (*p).abi.mbuf.head() };
+    if let Some(bp) = head {
+        let used = bp.used_size();
+        if words <= bp.alloc_size() - used {
+            bp.set_used_size(used + words);
+            // SAFETY: MAIN owns the count of words used in process fragments.
+            unsafe { (*p).abi.mbuf_sz += words };
+            return bp.mem().wrapping_add(used);
         }
-        let capacity = words.checked_add(extra).unwrap_or(words);
-        let bp = heap_frag::HeapFrag::new_message_buffer(capacity, words);
-        (*p).abi.mbuf.push(bp);
-        (*p).abi.mbuf_sz += words;
-        bp.mem()
     }
+    let bp = heap_frag::HeapFrag::new_message_buffer(capacity, words);
+    // SAFETY: MAIN owns the fragment list that takes the new fragment.
+    unsafe { (*p).abi.mbuf.push(bp) };
+    // SAFETY: MAIN owns the count of words used in process fragments.
+    unsafe { (*p).abi.mbuf_sz += words };
+    bp.mem()
 }
 
 pub(crate) fn clear_for_exit(p: &mut ProcessHeap) {
-    // SAFETY: the unique heap borrow covers all fields used to release the heap.
-    unsafe {
-        cleanup_process_off_heap(p);
-        deallocate_process_heap(p);
-    }
+    // SAFETY: the unique heap borrow owns the off-heap chain and writable binary list.
+    unsafe { cleanup_process_off_heap(p) };
+    // SAFETY: the unique borrow owns the heap generations after off-heap cleanup.
+    unsafe { deallocate_process_heap(p) };
 }
 
 /// Release off-heap owners before freeing the heap and fragments that link them.
@@ -536,18 +541,18 @@ pub(crate) fn clear_for_exit(p: &mut ProcessHeap) {
 /// # Safety
 /// `p` is a real process heap with its off-heap state exclusively owned by the caller.
 pub unsafe fn cleanup_process_off_heap(p: *mut ProcessHeap) {
-    // SAFETY: these fields are process-owned and the caller has exclusive access.
-    unsafe {
-        debug_assert!(
-            !(*p)
-                .abi
-                .static_flags
-                .intersects(crate::ERTS_STC_FLG_SHADOW_PROC)
-        );
-        crate::gc::release_off_heap_chain((*p).abi.off_heap.first);
-        (*p).abi.off_heap = crate::ErlOffHeap::default();
-        crate::gc::release_off_heap_chain(std::mem::take(&mut (*p).abi.wrt_bins));
-    }
+    debug_assert!(
+        // SAFETY: the caller owns the live process heap and can read its flags.
+        !unsafe { (*p).abi.static_flags }.intersects(crate::ERTS_STC_FLG_SHADOW_PROC)
+    );
+    // SAFETY: the caller owns the chain head for this process.
+    let first = unsafe { (*p).abi.off_heap.first };
+    crate::gc::release_off_heap_chain(first);
+    // SAFETY: the caller exclusively owns the now released off-heap chain.
+    unsafe { (*p).abi.off_heap = crate::ErlOffHeap::default() };
+    // SAFETY: the caller exclusively owns the writable binary list.
+    let writable = unsafe { std::mem::take(&mut (*p).abi.wrt_bins) };
+    crate::gc::release_off_heap_chain(writable);
 }
 
 /// Release the young and old generations of an exiting process.
@@ -556,32 +561,39 @@ pub unsafe fn cleanup_process_off_heap(p: *mut ProcessHeap) {
 /// # Safety
 /// The caller owns the heap fields of `p`, and its off-heap owners have been released.
 pub unsafe fn deallocate_process_heap(p: *mut ProcessHeap) {
-    // SAFETY: the generations and the saved-message head are exclusively owned by the caller.
-    unsafe {
-        let null = std::ptr::null_mut();
-        let heap = std::mem::replace(&mut (*p).abi.heap, null);
-        let abandoned = std::mem::replace(&mut (*p).abi.abandoned_heap, null);
-        (*p).abi.flags &= !crate::pflags::F_ABANDONED_HEAP_USE;
-        crate::gc::deallocate_young_generation(
-            heap,
-            abandoned,
-            (*p).abi.mbuf.take(),
-            &mut (*p).abi.msg_frag,
-            &mut (*p).abi.mbuf_sz,
-        );
-        (*p).abi.heap_sz = 0;
-        (*p).abi.hend = null;
-        (*p).abi.htop = null;
-        (*p).abi.stop = null;
-        (*p).abi.high_water = null;
-        (*p).abi.old_htop = null;
-        (*p).abi.old_hend = null;
-        heap_words::heap_free(
-            ErtsAlcType::OLD_HEAP,
-            std::mem::replace(&mut (*p).abi.old_heap, null),
-        );
-        (*p).abi.live_hf_end = INVALID_HFRAG_PTR;
-    }
+    let null = std::ptr::null_mut();
+    // SAFETY: the caller exclusively owns the young generation.
+    let heap = unsafe { std::mem::replace(&mut (*p).abi.heap, null) };
+    // SAFETY: the caller exclusively owns the abandoned generation.
+    let abandoned = unsafe { std::mem::replace(&mut (*p).abi.abandoned_heap, null) };
+    // SAFETY: the caller owns the process flags under the heap's exclusive access.
+    unsafe { (*p).abi.flags &= !crate::pflags::F_ABANDONED_HEAP_USE };
+    // SAFETY: the caller uniquely owns the fragment list and its disjoint accounting fields.
+    let fragments = unsafe { (*p).abi.mbuf.take() };
+    // SAFETY: the caller owns the saved-message head, disjoint from the other fields.
+    let msg_frag = unsafe { &mut (*p).abi.msg_frag };
+    // SAFETY: the caller owns the fragment word count, disjoint from the saved-message head.
+    let mbuf_size = unsafe { &mut (*p).abi.mbuf_sz };
+    crate::gc::deallocate_young_generation(heap, abandoned, fragments, msg_frag, mbuf_size);
+    // SAFETY: the caller owns the deallocated young generation's size.
+    unsafe { (*p).abi.heap_sz = 0 };
+    // SAFETY: the caller owns the deallocated young generation's limit.
+    unsafe { (*p).abi.hend = null };
+    // SAFETY: the caller owns the deallocated young generation's top.
+    unsafe { (*p).abi.htop = null };
+    // SAFETY: the caller owns the deallocated heap's stack cursor.
+    unsafe { (*p).abi.stop = null };
+    // SAFETY: the caller owns the deallocated young generation's collection boundary.
+    unsafe { (*p).abi.high_water = null };
+    // SAFETY: the caller owns the old generation's top.
+    unsafe { (*p).abi.old_htop = null };
+    // SAFETY: the caller owns the old generation's limit.
+    unsafe { (*p).abi.old_hend = null };
+    // SAFETY: the caller exclusively owns the old generation.
+    let old_heap = unsafe { std::mem::replace(&mut (*p).abi.old_heap, null) };
+    heap_words::heap_free(ErtsAlcType::OLD_HEAP, old_heap);
+    // SAFETY: the caller owns the fragment boundary, whose fragments have been freed.
+    unsafe { (*p).abi.live_hf_end = INVALID_HFRAG_PTR };
 }
 
 /// `ERTS_IS_GC_DESIRED_INTERNAL`, with the live heap and stack cursor values.
@@ -597,14 +609,17 @@ pub unsafe fn is_gc_desired_internal(
     extra_flags: crate::PFlags,
 ) -> bool {
     let free = (stop.addr() as isize).wrapping_sub(htop.addr() as isize) >> 3;
-    // SAFETY: MAIN covers the fragment size, binary heap threshold and process flags.
-    unsafe {
-        (free < (*p).mbuf_sz as isize)
-            | ((*p).off_heap.overhead > (*p).bin_vheap_sz)
-            | ((*p)
-                .flags
-                .intersects(crate::pflags::F_FORCE_GC | extra_flags))
-    }
+    // SAFETY: MAIN covers the fragment size.
+    let mbuf_size = unsafe { (*p).mbuf_sz };
+    // SAFETY: MAIN covers the off-heap overhead.
+    let overhead = unsafe { (*p).off_heap.overhead };
+    // SAFETY: MAIN covers the binary heap threshold.
+    let bin_heap_size = unsafe { (*p).bin_vheap_sz };
+    // SAFETY: MAIN covers the process flags.
+    let flags = unsafe { (*p).flags };
+    (free < mbuf_size as isize)
+        | (overhead > bin_heap_size)
+        | flags.intersects(crate::pflags::F_FORCE_GC | extra_flags)
 }
 
 /// Advance HTOP after the caller has reserved `used_words` below the heap limit.
@@ -678,19 +693,16 @@ pub(crate) fn index_lookup_published<'a, E>(
     index: usize,
     page_shift: usize,
 ) -> &'a E {
-    let page = unsafe {
-        // SAFETY: the caller checked the acquire-published entry count and the index table's
-        // segment table spans its configured limit.
-        (&*seg_table.add(index >> page_shift)).load(std::sync::atomic::Ordering::Acquire)
-    };
+    // SAFETY: the published index is within the live segment table.
+    let page = unsafe { &*seg_table.wrapping_add(index >> page_shift) }.load(Ordering::Acquire);
     // SAFETY: a published entry count implies the page and slot were initialized first.
-    // The append-only table keeps the non-null entry of type E live for the borrow.
-    unsafe {
-        let slot = &*((page as *const std::sync::atomic::AtomicUsize)
-            .add(index & ((1 << page_shift) - 1)));
-        let entry = slot.load(std::sync::atomic::Ordering::Acquire) as *mut E;
-        std::ptr::NonNull::new_unchecked(entry).as_ref()
-    }
+    let slot = unsafe {
+        &*(page as *const std::sync::atomic::AtomicUsize)
+            .wrapping_add(index & ((1 << page_shift) - 1))
+    };
+    let entry = slot.load(Ordering::Acquire) as *const E;
+    // SAFETY: the append-only table keeps the published non-null entry live for the borrow.
+    unsafe { &*entry }
 }
 
 static COPY_LITERAL_AREA: std::sync::atomic::AtomicPtr<crate::ErtsLiteralArea> =
@@ -753,11 +765,11 @@ unsafe extern "Rust" {
     #[link_name = "erts_start_timer_callback"]
     safe fn start_timer_callback_ffi(timeout_ms: u64, callback: fn(usize), arg: usize);
     #[link_name = "erts_find_or_insert_dist_entry"]
-    safe fn find_or_insert_dist_entry_ffi(sysname: u64) -> *mut std::ffi::c_void;
+    safe fn find_or_insert_dist_entry_ffi(sysname: u64) -> NonNull<crate::DistEntryHead>;
     #[link_name = "erts_deref_dist_entry"]
-    fn deref_dist_entry_ffi(dep: *mut std::ffi::c_void);
+    fn deref_dist_entry_ffi(dep: NonNull<crate::DistEntryHead>);
     #[link_name = "erts_ref_dist_entry"]
-    fn ref_dist_entry_ffi(dep: *mut std::ffi::c_void);
+    fn ref_dist_entry_ffi(dep: NonNull<crate::DistEntryHead>);
 }
 
 // Signatures of the declarations above, checked against the same alias at each definition so
@@ -765,11 +777,11 @@ unsafe extern "Rust" {
 /// Signature of `erts_start_timer_callback`.
 pub type ErtsStartTimerCallbackFn = fn(u64, fn(usize), usize);
 /// Signature of `erts_find_or_insert_dist_entry`.
-pub type ErtsFindOrInsertDistEntryFn = fn(u64) -> *mut std::ffi::c_void;
+pub type ErtsFindOrInsertDistEntryFn = fn(u64) -> NonNull<crate::DistEntryHead>;
 /// Signature of `erts_deref_dist_entry`.
-pub type ErtsDerefDistEntryFn = unsafe fn(*mut std::ffi::c_void);
+pub type ErtsDerefDistEntryFn = unsafe fn(NonNull<crate::DistEntryHead>);
 /// Signature of `erts_ref_dist_entry`.
-pub type ErtsRefDistEntryFn = unsafe fn(*mut std::ffi::c_void);
+pub type ErtsRefDistEntryFn = unsafe fn(NonNull<crate::DistEntryHead>);
 
 const _: ErtsStartTimerCallbackFn = start_timer_callback_ffi;
 const _: ErtsFindOrInsertDistEntryFn = find_or_insert_dist_entry_ffi;
@@ -782,20 +794,20 @@ pub(crate) fn start_timer_callback(timeout_ms: u64, callback: fn(usize), arg: us
 }
 
 /// Find or create the distribution entry whose atom is stored in an `ErlNode`.
-pub(crate) fn find_or_insert_dist_entry(sysname: Atom) -> usize {
-    find_or_insert_dist_entry_ffi(crate::Term::atom(sysname).tagged_word()) as usize
+pub(crate) fn find_or_insert_dist_entry(sysname: Atom) -> NonNull<crate::DistEntryHead> {
+    find_or_insert_dist_entry_ffi(crate::Term::atom(sysname).tagged_word())
 }
 
 /// Release a `DistEntry` reference held by an `ErlNode` or an external descriptor.
-pub(crate) fn deref_dist_entry(dep: usize) {
+pub(crate) fn deref_dist_entry(dep: NonNull<crate::DistEntryHead>) {
     // SAFETY: the owner acquired one reference and calls this once when disposing of it.
-    unsafe { deref_dist_entry_ffi(dep as *mut std::ffi::c_void) }
+    unsafe { deref_dist_entry_ffi(dep) }
 }
 
 /// Take a reference to a distribution entry the caller keeps live.
-pub(crate) fn ref_dist_entry(dep: usize) {
+pub(crate) fn ref_dist_entry(dep: NonNull<crate::DistEntryHead>) {
     // SAFETY: `dep` is borrowed from a live ErlNode or distribution controller.
-    unsafe { ref_dist_entry_ffi(dep as *mut std::ffi::c_void) }
+    unsafe { ref_dist_entry_ffi(dep) }
 }
 
 // The VM owns the staged tables. Term construction crosses this link-time boundary just as
@@ -833,11 +845,8 @@ pub(crate) fn fun_entry_get_or_make_stub(candidate: &crate::FunEntry) -> &'stati
 pub fn unbound_lambda_literal(heap: &mut crate::VecHeap, arity: u8) -> u64 {
     let header = crate::fun::local_fun_header(arity, 0);
     let words = heap.alloc_halloc(2);
-    // SAFETY: the allocation returned two writable heap words.
-    unsafe {
-        words.write(header);
-        words.add(1).write(0);
-    }
+    store_at(words, header);
+    store_at(words.wrapping_add(1), 0);
     Term::from_ptr(words, 2).tagged_word()
 }
 
@@ -850,12 +859,9 @@ pub fn unbound_lambda_literal(heap: &mut crate::VecHeap, arity: u8) -> u64 {
 // Port of erts/emulator/beam/jit/asm_load.c:1225-1237, OTP-29.1.1.
 pub unsafe fn bind_lambda_literal(literal: u64, entry: &crate::FunEntry) {
     let words = (literal & !7) as *mut u64;
-    // SAFETY: the caller owns this unpublished two-word heap object.
-    unsafe {
-        let slot = words.add(1);
-        assert_eq!(slot.read(), 0);
-        slot.write(std::ptr::from_ref(entry) as u64);
-    }
+    let slot = words.wrapping_add(1);
+    assert_eq!(load_at(slot), 0);
+    store_at(slot, std::ptr::from_ref(entry) as u64);
 }
 
 /// Calls the runtime's code-indexed export table.
@@ -923,15 +929,19 @@ pub fn copy_shallow_x<H: HeapAlloc + ?Sized>(
                     BIN_REF => {
                         // erts: erts_refc_inc(&br->val->intern.refc) and ERTS_BR_OVERHEAD.
                         // SAFETY: `tp` is a BinRef of the live table block, whose
-                        // Binary its owner list retains; the token goes straight to `dst`.
+                        // Binary its owner list retains.
+                        let (ptr, flags, overhead, owner) =
+                            unsafe { copy::clone_binary_owner(Term::from_ptr(tp.cast_mut(), 2)) };
+                        // SAFETY: `hp` is the copied BinRef in the destination allocation.
                         unsafe {
-                            let (ptr, flags, overhead, owner) =
-                                copy::clone_binary_owner(Term::from_ptr(tp.cast_mut(), 2));
                             copy::retain_cloned_binary_owner(dst, hp, ptr, flags, overhead, owner);
                         }
                     }
                     crate::EXTERNAL_PID | crate::EXTERNAL_PORT | crate::EXTERNAL_REF => {
-                        let node = crate::Node::ref_raw(load_at(tp.wrapping_add(1)));
+                        let node = crate::Node::ref_raw(external_thing_node(Term::from_ptr(
+                            tp.cast_mut(),
+                            2,
+                        )));
                         dst.link_node(hp, node);
                     }
                     crate::REF => {
@@ -966,13 +976,11 @@ pub fn bitstring_br_val(term: Term) -> Option<NonNull<u64>> {
     if term.header()? & 63 != SUB_BITS {
         return None;
     }
-    // SAFETY: a live SUB_BITS holds its original term in word four.
-    let original = Term(unsafe { *term.raw_ptr().add(4) });
+    let original = Term(boxed_word(term, 4));
     if original.header()? & 63 != BIN_REF {
         return None;
     }
-    // SAFETY: a live BinRef holds the address of its Binary in word one.
-    NonNull::new(unsafe { *original.raw_ptr().add(1) } as *mut u64)
+    NonNull::new(boxed_word(original, 1) as *mut u64)
 }
 
 /// Borrow `br->val` from the live bitstring after `ERTS_PIN_BITSTRING`.
@@ -1007,31 +1015,27 @@ pub fn local_ref_with_process_heap(
 /// Write an ordinary or PID reference into a caller-reserved heap object.
 // Port of erts/emulator/beam/erl_term.h (`write_ref_thing`, `write_pid_ref_thing`), OTP-29.1.1.
 pub(crate) fn write_ref_thing(ptr: *mut u64, ids: [u32; 3], pid_data: Option<u64>) {
-    // SAFETY: `ptr` is reserved for exactly three ordinary-ref words or four PID-ref words by
-    // `Term::local_ref_with_pid` before this function is called.
-    unsafe {
-        *ptr = if pid_data.is_some() {
+    store_at(
+        ptr,
+        if pid_data.is_some() {
             crate::PID_REF_THING_HEADER
         } else {
             crate::REF_THING_HEADER
-        };
-        *ptr.add(1) = ((ids[0] as u64) << 32) | 0xffff_ffff;
-        *ptr.add(2) = ((ids[2] as u64) << 32) | ids[1] as u64;
-        if let Some(pid_data) = pid_data {
-            *ptr.add(3) = pid_data;
-        }
+        },
+    );
+    store_at(ptr.wrapping_add(1), ((ids[0] as u64) << 32) | 0xffff_ffff);
+    store_at(ptr.wrapping_add(2), ((ids[2] as u64) << 32) | ids[1] as u64);
+    if let Some(pid_data) = pid_data {
+        store_at(ptr.wrapping_add(3), pid_data);
     }
 }
 
 #[inline]
 fn write_local_ref(ptr: *mut u64, ids: [u32; 3]) -> Term {
     // Port of erts/emulator/beam/erl_term.h (`write_ref_thing`), OTP-29.1.1.
-    // SAFETY: both callers reserve exactly three writable heap words before calling this helper.
-    unsafe {
-        *ptr = crate::REF_THING_HEADER;
-        *ptr.add(1) = ((ids[0] as u64) << 32) | 0xffff_ffff;
-        *ptr.add(2) = ((ids[2] as u64) << 32) | ids[1] as u64;
-    }
+    store_at(ptr, crate::REF_THING_HEADER);
+    store_at(ptr.wrapping_add(1), ((ids[0] as u64) << 32) | 0xffff_ffff);
+    store_at(ptr.wrapping_add(2), ((ids[2] as u64) << 32) | ids[1] as u64);
     Term::from_ptr(ptr, 2)
 }
 
@@ -1089,7 +1093,7 @@ impl<const N: usize, S> SubtractUnion<N, S> {
     pub fn element(&self, index: usize) -> Term {
         debug_assert!(index < N);
         // SAFETY: the type's contract: an in-bounds element stored before.
-        unsafe { self.0.get().cast::<Term>().add(index).read() }
+        unsafe { self.0.get().cast::<Term>().wrapping_add(index).read() }
     }
 
     /// `u.elements[index] = term`.
@@ -1097,7 +1101,7 @@ impl<const N: usize, S> SubtractUnion<N, S> {
     pub fn set_element(&self, index: usize, term: Term) {
         debug_assert!(index < N);
         // SAFETY: the type's contract: an in-bounds slot of the live elements member.
-        unsafe { self.0.get().cast::<Term>().add(index).write(term) }
+        unsafe { self.0.get().cast::<Term>().wrapping_add(index).write(term) }
     }
 
     /// `sys_memmove(&u.elements[index], &u.elements[index + 1], len * sizeof(Eterm))`.
@@ -1312,37 +1316,44 @@ pub(crate) fn message_fragment_words<'a>(header: *mut crate::message::HeapFragme
 pub(crate) fn usort_flatmap_in_place(map: Term) {
     // SAFETY: the caller passes a newly allocated flatmap and its owned key tuple; the heap
     // remains exclusive while the match-spec instruction builds and normalizes the map.
-    unsafe {
-        let map_ptr = map.raw_ptr().cast_mut();
-        let mut size = usize::try_from(*map_ptr.add(1)).unwrap();
-        let keys_term = Term(*map_ptr.add(2));
-        let keys_ptr = keys_term.raw_ptr().cast_mut();
-        let keys = keys_ptr.add(1).cast::<Term>();
-        let values = map_ptr.add(3).cast::<Term>();
-        let mut ix = 1;
-        while ix < size {
-            let mut jx = ix;
-            while jx > 0 {
-                let ordering = crate::flat_key_cmp(*keys.add(jx), *keys.add(jx - 1));
-                if ordering > 0 {
-                    break;
-                }
-                if ordering == 0 {
-                    std::ptr::copy(keys.add(jx), keys.add(jx - 1), size - ix);
-                    std::ptr::copy(values.add(jx), values.add(jx - 1), size - ix);
-                    size -= 1;
-                    ix -= 1;
-                    break;
-                }
-                std::ptr::swap(keys.add(jx), keys.add(jx - 1));
-                std::ptr::swap(values.add(jx), values.add(jx - 1));
-                jx -= 1;
+    let map_ptr = unsafe { map.raw_ptr() }.cast_mut();
+    let mut size = usize::try_from(load_at(map_ptr.wrapping_add(1))).unwrap();
+    let keys_term = Term(load_at(map_ptr.wrapping_add(2)));
+    // SAFETY: the map's key term points into the same exclusive allocation.
+    let keys_ptr = unsafe { keys_term.raw_ptr() }.cast_mut();
+    let keys = keys_ptr.wrapping_add(1);
+    let values = map_ptr.wrapping_add(3);
+    let mut ix = 1;
+    while ix < size {
+        let mut jx = ix;
+        while jx > 0 {
+            let key = keys.wrapping_add(jx);
+            let previous_key = keys.wrapping_add(jx - 1);
+            let ordering = crate::flat_key_cmp(Term(load_at(key)), Term(load_at(previous_key)));
+            if ordering > 0 {
+                break;
             }
-            ix += 1;
+            let value = values.wrapping_add(jx);
+            let previous_value = values.wrapping_add(jx - 1);
+            if ordering == 0 {
+                // SAFETY: both possibly overlapping ranges lie in the exclusive key tuple.
+                unsafe { std::ptr::copy(key, previous_key, size - ix) };
+                // SAFETY: both possibly overlapping ranges lie in the exclusive values array.
+                unsafe { std::ptr::copy(value, previous_value, size - ix) };
+                size -= 1;
+                ix -= 1;
+                break;
+            }
+            // SAFETY: both indices are in the exclusive key tuple.
+            unsafe { std::ptr::swap(key, previous_key) };
+            // SAFETY: both indices are in the exclusive values array.
+            unsafe { std::ptr::swap(value, previous_value) };
+            jx -= 1;
         }
-        *map_ptr.add(1) = size as u64;
-        *keys_ptr = ((size as u64) << 6) | ARITY;
+        ix += 1;
     }
+    store_at(map_ptr.wrapping_add(1), size as u64);
+    store_at(keys_ptr, ((size as u64) << 6) | ARITY);
 }
 
 /// Copies `words` words from `src` to `dst`.
@@ -1439,29 +1450,28 @@ pub(crate) fn node_header_write<T>(header: NonNull<u8>, tag: usize) {
 /// Contract: `node` owns an allocation of a node layout with a fragment of `words`.
 #[inline(always)]
 pub(crate) fn node_write_prefix<T>(node: NonNull<SignalNode<T>>, tag: usize, words: usize) {
-    // SAFETY: the allocation starts with the 40-byte prefix and reserves a fragment of `words`
-    // words at `ErtsMessageRef::HFRAG_OFFSET` when `words` is nonzero.
-    unsafe {
-        node.cast::<NodeHeader<T>>()
-            .as_ptr()
-            .write(NodeHeader::new(tag));
-        node.cast::<u8>()
-            .as_ptr()
-            .add(std::mem::offset_of!(AllocatedSignal<()>, from))
-            .cast::<Term>()
-            .write(Term::NIL);
-        if words != 0 {
-            node.cast::<u8>()
-                .as_ptr()
-                .add(crate::message::ErtsMessageRef::HFRAG_OFFSET)
-                .cast::<crate::message::HeapFragment>()
-                .write(crate::message::HeapFragment {
-                    next: std::ptr::null_mut(),
-                    off_heap: crate::ErlOffHeap::default(),
-                    alloc_size: words,
-                    used_size: 0,
-                    mem: [],
-                });
+    let prefix = node.cast::<NodeHeader<T>>().as_ptr();
+    // SAFETY: the fresh allocation starts with a writable NodeHeader.
+    unsafe { prefix.write(NodeHeader::new(tag)) };
+    let bytes = node.cast::<u8>().as_ptr();
+    let from = bytes
+        .wrapping_add(std::mem::offset_of!(AllocatedSignal<()>, from))
+        .cast::<Term>();
+    // SAFETY: the allocation includes a writable slot for the sender word.
+    unsafe { from.write(Term::NIL) };
+    if words != 0 {
+        let fragment = bytes
+            .wrapping_add(crate::message::ErtsMessageRef::HFRAG_OFFSET)
+            .cast::<crate::message::HeapFragment>();
+        // SAFETY: this layout reserves a writable fragment header and payload at HFRAG_OFFSET.
+        unsafe {
+            fragment.write(crate::message::HeapFragment {
+                next: std::ptr::null_mut(),
+                off_heap: crate::ErlOffHeap::default(),
+                alloc_size: words,
+                used_size: 0,
+                mem: [],
+            });
         }
     }
 }
@@ -1523,7 +1533,7 @@ pub(crate) fn node_set_tag(node: NonNull<u8>, tag: usize) {
     // SAFETY: the contract above; the offset is that of `tag` in every node.
     unsafe {
         node.as_ptr()
-            .add(crate::message::ErtsMessageRef::TERM_OFFSET)
+            .wrapping_add(crate::message::ErtsMessageRef::TERM_OFFSET)
             .cast::<Term>()
             .write(Term(tag as u64));
     }
@@ -1613,7 +1623,7 @@ pub(crate) fn node_message_words<'a, T>(
         &*node
             .cast::<u8>()
             .as_ptr()
-            .add(crate::message::ErtsMessageRef::DATA_OFFSET)
+            .wrapping_add(crate::message::ErtsMessageRef::DATA_OFFSET)
             .cast::<crate::message::MessageWords>()
     }
 }
@@ -1628,7 +1638,7 @@ pub(crate) fn node_message_words_mut<'a, T>(
         &mut *node
             .cast::<u8>()
             .as_ptr()
-            .add(crate::message::ErtsMessageRef::DATA_OFFSET)
+            .wrapping_add(crate::message::ErtsMessageRef::DATA_OFFSET)
             .cast::<crate::message::MessageWords>()
     }
 }
@@ -1644,7 +1654,7 @@ pub(crate) fn node_write_message_words<T>(
     unsafe {
         node.cast::<u8>()
             .as_ptr()
-            .add(crate::message::ErtsMessageRef::DATA_OFFSET)
+            .wrapping_add(crate::message::ErtsMessageRef::DATA_OFFSET)
             .cast::<crate::message::MessageWords>()
             .write(words);
     }
@@ -1942,14 +1952,10 @@ impl Tuple<'_> {
         let tupleptr = self.word.wrapping_add(6) as *const u64;
         let mut list = Term::NIL;
 
-        // SAFETY: the validated header gives n live tuple elements, and HAlloc reserves
-        // two writable words for each one without moving the tuple.
-        unsafe {
-            while n != 0 {
-                n -= 1;
-                list = cons_at(hp, Term(*tupleptr.add(n)), list);
-                hp = hp.add(2);
-            }
+        while n != 0 {
+            n -= 1;
+            list = cons_at(hp, Term(load_at(tupleptr.wrapping_add(n))), list);
+            hp = hp.wrapping_add(2);
         }
         list
     }
@@ -2013,9 +2019,10 @@ impl Tuple<'_> {
     /// Elements in order: one cursor and one end address, no per-element index check.
     #[inline(always)]
     pub fn elements(self) -> TupleElements {
+        let at = self.elements_ptr().expose_provenance();
         TupleElements {
-            at: self.word.wrapping_add(6),
-            end: self.word.wrapping_add(6 + 8 * self.arity as u64),
+            at,
+            end: at.wrapping_add(size_of::<Term>() * self.arity),
         }
     }
 }
@@ -2080,16 +2087,14 @@ impl Tuple2<'_> {
 /// source terms and do not run GC while their WSTACK tasks are saved or restored.
 #[inline(always)]
 pub fn term_at_pointer(pointer: u64) -> Term {
-    // SAFETY: callers only pass a pointer previously produced by a validated tuple view and
-    // preserved in the same walk; no GC or heap-fragment release occurs during that walk.
-    unsafe { Term::from_raw_bits(*(pointer as *const u64)) }
+    Term(load_at(pointer as *const u64))
 }
 
 /// Element cursor of a [`Tuple`].
 #[derive(Clone, Copy)]
 pub struct TupleElements {
-    at: u64,
-    end: u64,
+    at: usize,
+    end: usize,
 }
 
 impl Iterator for TupleElements {
@@ -2103,7 +2108,7 @@ impl Iterator for TupleElements {
         // SAFETY: `at` walks the element words of a tuple proven by `Tuple::try_from`, below
         // `end`; the view's heap contract keeps them live.
         let word = unsafe { *(self.at as *const u64) };
-        self.at = self.at.wrapping_add(8);
+        self.at = self.at.wrapping_add(size_of::<Term>());
         Some(Term(word))
     }
 
@@ -2117,7 +2122,7 @@ impl Iterator for TupleElements {
 impl ExactSizeIterator for TupleElements {
     #[inline]
     fn len(&self) -> usize {
-        self.end.wrapping_sub(self.at) as usize / size_of::<Term>()
+        self.end.wrapping_sub(self.at) / size_of::<Term>()
     }
 }
 
@@ -2173,10 +2178,10 @@ impl<'h> BinRef<'h> {
                 }
                 base
             };
-            let start_bit = boxed_word(term, 2) as usize;
-            let end = boxed_word(term, 3) as usize;
+            let start_bit = usize::try_from(boxed_word(term, 2)).unwrap();
+            let end = usize::try_from(boxed_word(term, 3)).unwrap();
             Self {
-                base: base as usize,
+                base: usize::try_from(base).unwrap(),
                 start_bit,
                 bit_len: end - start_bit,
                 original,
@@ -2184,9 +2189,11 @@ impl<'h> BinRef<'h> {
             }
         } else {
             Self {
-                base: term.0.wrapping_add(2 * size_of::<u64>() as u64 - 2) as usize,
+                base: usize::try_from(term.0)
+                    .unwrap()
+                    .wrapping_add(2 * size_of::<u64>() - 2),
                 start_bit: 0,
-                bit_len: boxed_word(term, 1) as usize,
+                bit_len: usize::try_from(boxed_word(term, 1)).unwrap(),
                 original: Term::NON_VALUE,
                 heap: PhantomData,
             }
@@ -2319,21 +2326,20 @@ fn erts_bin_bytes_to_list_unaligned(
 ) -> Term {
     let mut hp = hp as *mut [u64; 2];
     let bytes = bytes as *const u8;
-    // SAFETY: caller matches erts `erts_bin_bytes_to_list`: `size + 1` bytes readable at
-    // `bytes` and `2 * size` heap words writable at `hp`.
-    unsafe {
-        let mut next = *bytes.add(size);
-        while size != 0 {
-            let present = next;
-            size -= 1;
-            next = *bytes.add(size);
-            let byte = ((u32::from(present) >> (8 - bitoffs)) | (u32::from(next) << bitoffs)) & 255;
-            let car = u64::from((byte << 4) | 0x0f);
-            hp.write([car, previous.bits()]);
-            // `make_list(hp) = (Uint)hp + TAG_PRIMARY_LIST` (erl_term.h:219).
-            previous = Term((hp as u64).wrapping_add(1));
-            hp = hp.add(1);
-        }
+    // SAFETY: the unaligned source provides the extra byte at `bytes[size]`.
+    let mut next = unsafe { *bytes.wrapping_add(size) };
+    while size != 0 {
+        let present = next;
+        size -= 1;
+        // SAFETY: `size` indexes the remaining readable bytes.
+        next = unsafe { *bytes.wrapping_add(size) };
+        let byte = ((u32::from(present) >> (8 - bitoffs)) | (u32::from(next) << bitoffs)) & 255;
+        let car = u64::from((byte << 4) | 0x0f);
+        // SAFETY: the caller reserved one writable cons per byte.
+        unsafe { hp.write([car, previous.bits()]) };
+        // `make_list(hp) = (Uint)hp + TAG_PRIMARY_LIST` (erl_term.h:219).
+        previous = Term((hp as u64).wrapping_add(1));
+        hp = hp.wrapping_add(1);
     }
     previous
 }
@@ -2356,17 +2362,16 @@ pub fn erts_bin_bytes_to_list(
     }
     let mut hp = hp as *mut [u64; 2];
     let bytes = bytes as *const u8;
-    // SAFETY: caller matches erts `erts_bin_bytes_to_list`: `size` bytes at `bytes`
-    // and `2 * size` heap words at `hp`.
-    unsafe {
-        while size != 0 {
-            size -= 1;
-            let car = u64::from((u32::from(*bytes.add(size)) << 4) | 0x0f);
-            hp.write([car, previous.bits()]);
-            // `make_list(hp) = (Uint)hp + TAG_PRIMARY_LIST` (erl_term.h:219).
-            previous = Term((hp as u64).wrapping_add(1));
-            hp = hp.add(1);
-        }
+    while size != 0 {
+        size -= 1;
+        // SAFETY: `size` indexes the remaining readable bytes.
+        let byte = unsafe { *bytes.wrapping_add(size) };
+        let car = u64::from((u32::from(byte) << 4) | 0x0f);
+        // SAFETY: the caller reserved one writable cons per byte.
+        unsafe { hp.write([car, previous.bits()]) };
+        // `make_list(hp) = (Uint)hp + TAG_PRIMARY_LIST` (erl_term.h:219).
+        previous = Term((hp as u64).wrapping_add(1));
+        hp = hp.wrapping_add(1);
     }
     previous
 }
@@ -2409,7 +2414,7 @@ impl<'h> MapRef<'h> {
     #[inline(always)]
     pub(crate) fn from_flatmap(term: Term) -> Self {
         debug_assert_eq!(boxed_header(term), Some(crate::MAP_HEADER_FLATMAP));
-        let len = boxed_word(term, 1) as usize;
+        let len = usize::try_from(boxed_word(term, 1)).unwrap();
         let keys = Term(boxed_word(term, 2));
         debug_assert_eq!(boxed_header(keys), Some((len as u64) << 6 | ARITY));
         Self {
@@ -2428,13 +2433,13 @@ impl<'h> MapRef<'h> {
     // Port of erts/emulator/beam/erl_map.h (flatmap_get_keys, flatmap_get_values), OTP-29.1.1.
     #[inline(always)]
     pub fn terms(&self) -> (&'h [Term], &'h [Term]) {
-        // SAFETY: Term is transparent over u64 and both arrays contain only live Eterms.
-        unsafe {
-            (
-                std::slice::from_raw_parts(self.keys.as_ptr().cast(), self.keys.len()),
-                std::slice::from_raw_parts(self.values.as_ptr().cast(), self.values.len()),
-            )
-        }
+        // SAFETY: Term is transparent over u64 and the key tuple holds live Eterms.
+        let keys =
+            unsafe { std::slice::from_raw_parts(self.keys.as_ptr().cast(), self.keys.len()) };
+        // SAFETY: Term is transparent over u64 and the value array holds live Eterms.
+        let values =
+            unsafe { std::slice::from_raw_parts(self.values.as_ptr().cast(), self.values.len()) };
+        (keys, values)
     }
 
     /// `MAP_SZ`.
@@ -2531,8 +2536,10 @@ pub(crate) fn heap_children(term: &Term) -> &[u64] {
     {
         HashMapNode::from_header(*term, header).child_range()
     } else {
-        // SAFETY: the boxed header determines the initialized layout of this live object.
-        unsafe { boxed_term_range(header, term.raw_ptr()) }
+        // SAFETY: the header belongs to the live boxed object.
+        let ptr = unsafe { term.raw_ptr() };
+        // SAFETY: the decoded header gives the term range of that object.
+        unsafe { boxed_term_range(header, ptr) }
     };
     boxed_words_at(*term, range.start, range.len())
 }
@@ -2637,8 +2644,11 @@ pub fn boxed_object_words_equal(term: Term, words: &[u64]) -> bool {
     if words.len() < count {
         return false;
     }
-    // SAFETY: `term` is the live boxed object being matched, and its header gives its word span.
-    unsafe { std::slice::from_raw_parts(term.raw_ptr(), count) == &words[..count] }
+    // SAFETY: `term` is the live boxed object validated above.
+    let ptr = unsafe { term.raw_ptr() };
+    // SAFETY: `count` is the validated boxed object's word count.
+    let term_words = unsafe { std::slice::from_raw_parts(ptr, count) };
+    term_words == &words[..count]
 }
 
 /// `(start_bit, bit_len)` of a bitstring term without resolving its owner: the start is the
@@ -2724,13 +2734,11 @@ impl Uninit<'_> {
         let words = num_parts.checked_add(1).expect("bignum header and digits");
         let hp = self.into_ptr(words);
         store_at(hp, ((num_parts as u64) << 6) | crate::POS_BIG);
-        // SAFETY: the HAlloc block is private and covers the header and num_parts digits.
-        // Initialize the digits before lending the callback a mutable slice.
-        unsafe {
-            let digits = hp.add(1);
-            digits.write_bytes(0, num_parts);
-            fill(std::slice::from_raw_parts_mut(digits, num_parts));
-        }
+        let digits = hp.wrapping_add(1);
+        // SAFETY: the private HAlloc block reserves num_parts writable digits after its header.
+        unsafe { digits.write_bytes(0, num_parts) };
+        // SAFETY: the digits are now initialized and the callback has exclusive access.
+        fill(unsafe { std::slice::from_raw_parts_mut(digits, num_parts) });
         Term::from_ptr(hp, 2)
     }
 
@@ -2786,13 +2794,11 @@ impl Uninit<'_> {
         let hp = self.into_ptr(crate::heap_bits_size(size));
         init_heap_bits(hp, size);
         let count = size.div_ceil(8);
-        // SAFETY: HAlloc reserved both header words and the payload. Initialize the bytes
-        // before lending the callback a mutable slice of the private allocation.
-        let destination = unsafe {
-            let payload = hp.add(2).cast::<u8>();
-            payload.write_bytes(0, count);
-            std::slice::from_raw_parts_mut(payload, count)
-        };
+        let payload = hp.wrapping_add(2).cast::<u8>();
+        // SAFETY: the private HAlloc block reserves count writable payload bytes after the header.
+        unsafe { payload.write_bytes(0, count) };
+        // SAFETY: the payload is initialized and remains exclusive to this builder.
+        let destination = unsafe { std::slice::from_raw_parts_mut(payload, count) };
         let written = fill(destination)?;
         if written > size {
             return Err(TermError::BadArg);
@@ -2924,34 +2930,34 @@ pub fn copy_to_binary_payload(dst: usize, src: &[u8]) {
 /// written and whose key tuple is owned by the same build.
 // Port of erts/emulator/beam/erl_map.c (erts_validate_and_sort_flatmap), OTP-29.1.1.
 pub fn validate_and_sort_flatmap(map: Term) -> bool {
-    // SAFETY: the contract above: the map and its key tuple are exclusive to this build.
-    unsafe {
-        let map_ptr = map.raw_ptr().cast_mut();
-        let size = usize::try_from(*map_ptr.add(1)).unwrap();
-        let keys = Term(*map_ptr.add(2))
-            .raw_ptr()
-            .cast_mut()
-            .add(1)
-            .cast::<Term>();
-        let values = map_ptr.add(3).cast::<Term>();
-        for ix in 1..size {
-            let mut jx = ix;
-            while jx > 0 {
-                let a = *keys.add(jx);
-                let b = *keys.add(jx - 1);
-                // Port of erl_utils.h (erts_cmp_flatmap_keys), OTP-29.1.1.
-                let order = match (a.as_atom(), b.as_atom()) {
-                    (Some(a), Some(b)) => a.0.cmp(&b.0),
-                    _ => crate::cmp_exact(a, b).cmp(&0),
-                };
-                match order {
-                    std::cmp::Ordering::Greater => break,
-                    std::cmp::Ordering::Equal => return false,
-                    std::cmp::Ordering::Less => {
-                        std::ptr::swap(keys.add(jx), keys.add(jx - 1));
-                        std::ptr::swap(values.add(jx), values.add(jx - 1));
-                        jx -= 1;
-                    }
+    // SAFETY: the flatmap is live and exclusive to its builder.
+    let map_ptr = unsafe { map.raw_ptr() }.cast_mut();
+    let size = usize::try_from(load_at(map_ptr.wrapping_add(1))).unwrap();
+    let keys_term = Term(load_at(map_ptr.wrapping_add(2)));
+    // SAFETY: the map's key tuple is live and exclusive to the same builder.
+    let keys = unsafe { keys_term.raw_ptr() }.cast_mut().wrapping_add(1);
+    let values = map_ptr.wrapping_add(3);
+    for ix in 1..size {
+        let mut jx = ix;
+        while jx > 0 {
+            let key = keys.wrapping_add(jx);
+            let previous_key = keys.wrapping_add(jx - 1);
+            let a = Term(load_at(key));
+            let b = Term(load_at(previous_key));
+            // Port of erl_utils.h (erts_cmp_flatmap_keys), OTP-29.1.1.
+            let order = match (a.as_atom(), b.as_atom()) {
+                (Some(a), Some(b)) => a.0.cmp(&b.0),
+                _ => crate::cmp_exact(a, b).cmp(&0),
+            };
+            match order {
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Equal => return false,
+                std::cmp::Ordering::Less => {
+                    // SAFETY: both indices are in the exclusive key tuple.
+                    unsafe { std::ptr::swap(key, previous_key) };
+                    // SAFETY: both indices are in the exclusive values array.
+                    unsafe { std::ptr::swap(values.wrapping_add(jx), values.wrapping_add(jx - 1)) };
+                    jx -= 1;
                 }
             }
         }
@@ -3076,30 +3082,48 @@ pub fn record_view(term: &Term) -> Option<crate::RecordRef<'_>> {
     (header & 63 == crate::RECORD).then(|| crate::record::record_from_header(*term, header))
 }
 
-/// The node table entry at `addr`: an `ExternalThing`'s node word or an address
-/// `erts_node_table` stores.
+/// The node table entry `np` points to: an `ExternalThing`'s `node`, `erts_this_node`, or an
+/// entry `erts_node_table` stores.
 ///
-/// Contract: `addr` is a live `ErlNode`: either the caller holds a counted reference on it (a
+/// Contract: `np` is a live `ErlNode`: either the caller holds a counted reference on it (a
 /// `Node`, or a live external thing that names it), or it holds the node table lock under which
 /// the entry is linked.
-// Port of erts/emulator/beam/erl_term.h (external_thing_ptr(..)->node), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_node_tables.h (ErlNode *), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn node_entry<'a>(addr: usize) -> &'a crate::node_table::ErlNode {
+pub(crate) fn node_entry<'a>(
+    np: *const crate::node_table::ErlNode,
+) -> &'a crate::node_table::ErlNode {
     // SAFETY: the contract above; entries are freed only by `try_delete_node` under the write
     // lock once no reference remains.
-    unsafe { &*(addr as *const crate::node_table::ErlNode) }
+    unsafe { &*np }
 }
 
-/// The `ExternalThing.node` pointer and data words of an external pid or port.
-pub(crate) fn external_thing_identity(term: Term) -> Option<(u64, usize, [u64; 1])> {
+/// `external_thing_ptr(term)->node`: the node table entry of a live external pid, port or
+/// reference, which holds a reference on it.
+// Port of erts/emulator/beam/erl_term.h (external_thing_ptr, ExternalThing.node), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn external_thing_node<'a>(term: Term) -> &'a crate::node_table::ErlNode {
+    let field = term.0.wrapping_add(size_of::<u64>() as u64 - 2)
+        as *const *const crate::node_table::ErlNode;
+    // SAFETY: the caller holds a live external thing, whose word after the header is `node`.
+    let node = unsafe { field.read() };
+    // The thing's reference keeps the entry live (`node_entry`'s contract).
+    node_entry(node)
+}
+
+/// The header, `ExternalThing.node` and first data word of an external pid or port.
+pub(crate) fn external_thing_identity<'a>(
+    term: Term,
+) -> Option<(u64, &'a crate::node_table::ErlNode, [u64; 1])> {
     let header = term.header()?;
     if !matches!(header & 63, crate::EXTERNAL_PID | crate::EXTERNAL_PORT) {
         return None;
     }
-    // SAFETY: the tagged header identifies a live four-word ExternalThing.
-    let ptr = unsafe { term.raw_ptr() };
-    // SAFETY: pid and port ExternalThings store the node word followed by two data words.
-    Some(unsafe { (*ptr, usize::try_from(*ptr.add(1)).unwrap(), [*ptr.add(3)]) })
+    Some((
+        header,
+        external_thing_node(term),
+        [external_thing_data(term)],
+    ))
 }
 
 /// Packed first data word of a live external pid, port, or reference.
@@ -3109,19 +3133,26 @@ pub(crate) fn external_thing_data(term: Term) -> u64 {
     read_tagged(term.0, 3 * size_of::<u64>() as i64 - 2)
 }
 
+// Port of erts/emulator/beam/erl_term.h (ExternalThing.data.ui32), OTP-29.1.1.
+#[inline(always)]
+fn external_thing_data32(term: Term) -> *const u32 {
+    term.0.wrapping_add(3 * size_of::<u64>() as u64 - 2) as *const u32
+}
+
 /// PID number stored in the `ExternalThing` data union before the serial.
 // Port of erts/emulator/beam/erl_term.h (external_pid_number), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn external_pid_number(term: Term) -> u32 {
-    // The low 32 bits are the number; the high 32 bits are the serial.
-    external_thing_data(term) as u32
+    // SAFETY: the caller holds a live external PID, whose payload starts with num.
+    unsafe { *external_thing_data32(term) }
 }
 
 /// First number of a live external reference.
-// Port of erts/emulator/beam/erl_term.h (external_ref_numbers), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_node_container_utils.h (external_ref_numbers), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn external_ref_number(term: Term) -> u32 {
-    (external_thing_data(term) >> u32::BITS) as u32
+    // SAFETY: the caller holds a live external reference, with at least its first number.
+    unsafe { *external_thing_data32(term).wrapping_add(1) }
 }
 
 /// First number of a live internal reference.
@@ -3131,9 +3162,9 @@ pub(crate) fn internal_ref_number(term: Term, header: u64) -> u32 {
     term.internal_ref_numbers_from_header(header)[0]
 }
 
-/// The distribution entry referenced by a boxed PID, port or reference.
+/// `external_dist_entry(term)`: the `DistEntry *` of a boxed external PID, port or reference.
 // Port of erts/emulator/beam/erl_term.h (external_dist_entry), OTP-29.1.1.
-pub fn external_dist_entry_addr(term: Term) -> Option<usize> {
+pub fn external_dist_entry(term: Term) -> Option<NonNull<crate::DistEntryHead>> {
     let header = term.header()? & 63;
     if !matches!(
         header,
@@ -3141,9 +3172,7 @@ pub fn external_dist_entry_addr(term: Term) -> Option<usize> {
     ) {
         return None;
     }
-    // SAFETY: this header delimits a live ExternalThing whose second word references ErlNode.
-    let node = unsafe { *term.raw_ptr().add(1) };
-    Some(node_entry(usize::try_from(node).unwrap()).dist_entry_addr())
+    Some(external_thing_node(term).dist_entry())
 }
 
 /// The node name of a local or external PID (`pid_node_name`).
@@ -3153,33 +3182,45 @@ pub fn pid_node_name(term: Term) -> Option<crate::Atom> {
         return Some(crate::node_table::this_node().0);
     }
     let (header, node, _) = external_thing_identity(term)?;
-    (header & 63 == crate::EXTERNAL_PID).then(|| node_entry(node).sysname())
+    (header & 63 == crate::EXTERNAL_PID).then(|| node.sysname())
 }
 
-/// An external PID copied into the inline heap of a link or distribution signal.
+/// An external PID copied into the inline heap of a link or distribution signal: an
+/// `ExternalThing` whose `node` holds its own reference.
 // Port of erts/emulator/beam/erl_monitor_link.c (erts_link_external_create, STORE_NC)
-// and erl_proc_sig_queue.c (make_sig_dist_unlink_op), OTP-29.1.1.
-#[repr(transparent)]
+// and erl_proc_sig_queue.c (make_sig_dist_unlink_op); erl_term.h (ExternalThing), OTP-29.1.1.
+#[repr(C)]
 #[derive(Debug, Eq, PartialEq)]
-pub struct InlineExternalPid([u64; 4]);
+pub struct InlineExternalPid {
+    header: u64,
+    /// `node`: dropping it is `erts_deref_node_entry`.
+    node: crate::Node,
+    next: u64,
+    data: u64,
+}
 
 impl InlineExternalPid {
     /// The external node's name, used for receive tracing of distributed signals.
     pub fn node_name(&self) -> crate::Atom {
-        node_entry(usize::try_from(self.0[1]).unwrap()).sysname()
+        self.node.sysname()
     }
 
     /// Copy the external PID and take its heap's reference to the node.
     pub fn copy_from(pid: Term) -> Self {
         let (header, node, [data]) = external_thing_identity(pid).expect("external PID");
         assert_eq!(header & 63, crate::EXTERNAL_PID);
-        let node = crate::Node::ref_raw(node as u64).into_raw();
-        Self([header, node, 0, data])
+        Self {
+            header,
+            // `erts_ref_node_entry(etp->node, 2, ..)` of copy_struct_x.
+            node: crate::Node::ref_raw(node),
+            next: 0,
+            data,
+        }
     }
 
     /// Borrow the boxed term for as long as the inline heap stays at this address.
     pub fn term(&self) -> Term {
-        Term::from_ptr(self.0.as_ptr().cast_mut(), 2)
+        Term::from_ptr(std::ptr::from_ref(self).cast::<u64>().cast_mut(), 2)
     }
 }
 
@@ -3189,22 +3230,14 @@ impl Clone for InlineExternalPid {
     }
 }
 
-impl Drop for InlineExternalPid {
-    fn drop(&mut self) {
-        drop(crate::Node::from_raw(self.0[1]));
-    }
-}
-
 /// Compare boxed PID keys with `ml_cmp_keys`'s node ordering and data byte order.
 // Port of erts/emulator/beam/erl_monitor_link.c (ml_cmp_keys), OTP-29.1.1.
 pub fn compare_external_pid_keys(left: Term, right: Term) -> std::cmp::Ordering {
     let (_, left_node, [left_data]) = external_thing_identity(left).expect("external PID");
     let (_, right_node, [right_data]) = external_thing_identity(right).expect("external PID");
-    if left_node == right_node {
+    if std::ptr::eq(left_node, right_node) {
         return left_data.to_ne_bytes().cmp(&right_data.to_ne_bytes());
     }
-    let left_node = node_entry(left_node);
-    let right_node = node_entry(right_node);
     left_node
         .sysname()
         .0
@@ -3222,38 +3255,45 @@ pub fn compare_external_pid_keys(left: Term, right: Term) -> std::cmp::Ordering 
 pub unsafe fn compare_monitor_ref_keys(left: Term, right: Term) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
-    // SAFETY: monitor keys here are live boxed ordinary, PID, or external refs.
-    unsafe {
-        let left = left.raw_ptr();
-        let right = right.raw_ptr();
-        let left_external = *left & 63 == crate::EXTERNAL_REF;
-        let right_external = *right & 63 == crate::EXTERNAL_REF;
-        match (left_external, right_external) {
-            (false, false) => {
-                let left = &*left.cast::<u32>().add(3).cast::<[u8; 12]>();
-                let right = &*right.cast::<u32>().add(3).cast::<[u8; 12]>();
-                left.cmp(right)
+    let (left_term, right_term) = (left, right);
+    // SAFETY: the caller holds a live boxed reference as the left key.
+    let left = unsafe { left.raw_ptr() };
+    // SAFETY: the caller holds a live boxed reference as the right key.
+    let right = unsafe { right.raw_ptr() };
+    let left_header = load_at(left);
+    let right_header = load_at(right);
+    let left_external = left_header & 63 == crate::EXTERNAL_REF;
+    let right_external = right_header & 63 == crate::EXTERNAL_REF;
+    match (left_external, right_external) {
+        (false, false) => {
+            let left = left.cast::<u32>().wrapping_add(3).cast::<[u8; 12]>();
+            let right = right.cast::<u32>().wrapping_add(3).cast::<[u8; 12]>();
+            // SAFETY: the left internal reference holds three numbers after the marker.
+            let left = unsafe { &*left };
+            // SAFETY: the right internal reference holds three numbers after the marker.
+            let right = unsafe { &*right };
+            left.cmp(right)
+        }
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (true, true) => {
+            let left_node = external_thing_node(left_term);
+            let right_node = external_thing_node(right_term);
+            if !std::ptr::eq(left_node, right_node) {
+                let (left, right) = (left_node, right_node);
+                return left
+                    .sysname()
+                    .0
+                    .cmp(&right.sysname().0)
+                    .then_with(|| left.creation().cmp(&right.creation()));
             }
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (true, true) => {
-                let left_node = usize::try_from(*left.add(1)).unwrap();
-                let right_node = usize::try_from(*right.add(1)).unwrap();
-                if left_node != right_node {
-                    let left = node_entry(left_node);
-                    let right = node_entry(right_node);
-                    return left
-                        .sysname()
-                        .0
-                        .cmp(&right.sysname().0)
-                        .then_with(|| left.creation().cmp(&right.creation()));
-                }
-                let data = |ptr: *const u64| {
-                    let words = Header::from_bits(*ptr).arityval() - 2;
-                    std::slice::from_raw_parts(ptr.add(3).cast::<u8>(), words * 8)
-                };
-                data(left).cmp(data(right))
-            }
+            let data = |ptr: *const u64, header| {
+                let words = Header::from_bits(header).arityval() - 2;
+                let bytes = ptr.wrapping_add(3).cast::<u8>();
+                // SAFETY: the header gives the initialized payload extent of this live ref.
+                unsafe { std::slice::from_raw_parts(bytes, words * size_of::<u64>()) }
+            };
+            data(left, left_header).cmp(data(right, right_header))
         }
     }
 }
@@ -3267,19 +3307,19 @@ pub(crate) fn external_ref_identity(term: Term) -> Option<(usize, [u32; 5], usiz
     Some(external_ref_from_header(term))
 }
 
-// Port of erts/emulator/beam/erl_term.h (external_thing_ref_numbers), OTP-29.1.1.
+// Port of erts/emulator/beam/erl_node_container_utils.h (external_thing_ref_numbers), OTP-29.1.1.
 #[inline]
 pub(crate) fn external_ref_from_header(term: Term) -> (usize, [u32; 5], usize) {
     debug_assert!(boxed_header(term).is_some_and(|header| header & 63 == crate::EXTERNAL_REF));
     let mut ids = [0; 5];
-    // The count is the first Uint32 in ExternalThing.data, before the packed IDs.
-    let len = external_thing_data(term) as u32 as usize;
-    for (i, id) in ids[..len].iter_mut().enumerate() {
-        let index = i + 1;
-        let word = boxed_word(term, 3 + index / 2);
-        *id = (word >> (32 * (index % 2))) as u32;
-    }
-    (boxed_word(term, 1) as usize, ids, len)
+    let data = external_thing_data32(term);
+    // SAFETY: the live ExternalThing starts its reference payload with a Uint32 count.
+    let len = unsafe { *data } as usize;
+    let numbers = &mut ids[..len];
+    // SAFETY: the count delimits the initialized numbers after it in this live reference.
+    let source = unsafe { std::slice::from_raw_parts(data.wrapping_add(1), len) };
+    numbers.copy_from_slice(source);
+    (usize::try_from(boxed_word(term, 1)).unwrap(), ids, len)
 }
 
 /// `DEF_WSTACK_SIZE` (global.h): the `DECLARE_WSTACK` default array length.
@@ -3289,13 +3329,11 @@ pub const DEF_WSTACK_SIZE: usize = 16;
 // Port of erts/emulator/beam/utils.c:1511-1519 (eq, pop_next), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn eq_array_words<'a>(left: u64, right: u64, count: usize) -> (&'a [u64], &'a [u64]) {
-    // SAFETY: eq only saves suffixes of live term arrays; neither heap moves during the walk.
-    unsafe {
-        (
-            std::slice::from_raw_parts(left as *const u64, count),
-            std::slice::from_raw_parts(right as *const u64, count),
-        )
-    }
+    // SAFETY: eq saves a suffix of the live left term array, which cannot move during the walk.
+    let left = unsafe { std::slice::from_raw_parts(left as *const u64, count) };
+    // SAFETY: the saved right array has a matching live suffix and cannot move either.
+    let right = unsafe { std::slice::from_raw_parts(right as *const u64, count) };
+    (left, right)
 }
 
 /// Selects the term array of two map objects after matching their headers and sizes.
@@ -3307,11 +3345,11 @@ pub(crate) fn eq_map_arrays<'h>(
     header: Header,
 ) -> Option<(&'h [u64], &'h [u64])> {
     if header.map_kind() == crate::MAP_HEADER_TAG_FLATMAP_HEAD {
-        let size = boxed_word(left, 1);
-        if size != boxed_word(right, 1) {
+        let size = usize::try_from(boxed_word(left, 1)).unwrap();
+        if size != usize::try_from(boxed_word(right, 1)).unwrap() {
             return None;
         }
-        let count = if size == 0 { 0 } else { size as usize + 1 };
+        let count = if size == 0 { 0 } else { size + 1 };
         Some((
             boxed_words_at(left, 2, count),
             boxed_words_at(right, 2, count),
@@ -3464,12 +3502,11 @@ impl<'a, const N: usize> WordStack<'a, N> {
     pub fn push2(&mut self, first: u64, second: u64) {
         self.reserve(2);
         let wsp = self.wsp;
-        // SAFETY: the two reserved words and the resulting cursor are in the active array.
-        unsafe {
-            wsp.write(first);
-            wsp.add(1).write(second);
-            self.wsp = wsp.add(2);
-        }
+        // SAFETY: reserve made the first slot writable in the active array.
+        unsafe { wsp.write(first) };
+        // SAFETY: reserve also made the next slot writable.
+        unsafe { wsp.wrapping_add(1).write(second) };
+        self.wsp = wsp.wrapping_add(2);
     }
 
     /// `WSTACK_PUSH3`.
@@ -3496,10 +3533,8 @@ impl<'a, const N: usize> WordStack<'a, N> {
     pub fn fast_push(&mut self, word: u64) {
         debug_assert!(self.wsp != self.wend);
         // SAFETY: `reserve` left `wsp < wend`; the slot is in the active array.
-        unsafe {
-            self.wsp.write(word);
-            self.wsp = self.wsp.add(1);
-        }
+        unsafe { self.wsp.write(word) };
+        self.wsp = self.wsp.wrapping_add(1);
     }
 
     /// `WSTACK_POP` when the stack may be empty.
@@ -3515,11 +3550,9 @@ impl<'a, const N: usize> WordStack<'a, N> {
     #[inline(always)]
     pub fn pop_word(&mut self) -> u64 {
         debug_assert!(self.wsp != self.wstart);
-        // SAFETY: `wsp` is above `wstart`; the previous slot was written by a push.
-        unsafe {
-            self.wsp = self.wsp.sub(1);
-            self.wsp.read()
-        }
+        self.wsp = self.wsp.wrapping_sub(1);
+        // SAFETY: the nonempty stack's previous slot was written by a push.
+        unsafe { self.wsp.read() }
     }
 
     /// `WSTACK_ISEMPTY`.
@@ -3540,13 +3573,14 @@ impl<'a, const N: usize> WordStack<'a, N> {
     pub fn restore(&mut self, saved: &mut SavedWordStack) {
         if !saved.wstart.is_null() {
             self.wstart = saved.wstart;
-            // SAFETY: WSTACK_SAVE initialized the descriptor named by the non-null start.
-            unsafe {
-                self.wsp = saved.wsp.assume_init();
-                self.wend = saved.wend.assume_init();
-                self.wdefault = saved.wdefault.assume_init();
-                self.alloc_type = saved.alloc_type.assume_init();
-            }
+            // SAFETY: WSTACK_SAVE initialized the saved cursor before publishing wstart.
+            self.wsp = unsafe { saved.wsp.assume_init() };
+            // SAFETY: the non-null wstart marks the saved array limit as initialized.
+            self.wend = unsafe { saved.wend.assume_init() };
+            // SAFETY: WSTACK_SAVE recorded the default pointer, possibly null.
+            self.wdefault = unsafe { saved.wdefault.assume_init() };
+            // SAFETY: WSTACK_SAVE recorded the owning allocator for a non-null block.
+            self.alloc_type = unsafe { saved.alloc_type.assume_init() };
             saved.wstart = std::ptr::null_mut();
         }
     }
@@ -3561,12 +3595,11 @@ impl<'a, const N: usize> WordStack<'a, N> {
             let bytes = N * std::mem::size_of::<u64>();
             let block = erts_alloc(self.alloc_type, bytes);
             let start = block.as_ptr().cast::<u64>();
-            // SAFETY: the default array has N slots and the saved block has the same capacity.
-            unsafe {
-                std::ptr::copy_nonoverlapping(self.wstart, start, count);
-                saved.wsp.write(start.add(count));
-                saved.wend.write(start.add(N));
-            }
+            // SAFETY: the default array has count initialized words and the distinct block
+            // has the same capacity.
+            unsafe { std::ptr::copy_nonoverlapping(self.wstart, start, count) };
+            saved.wsp.write(start.wrapping_add(count));
+            saved.wend.write(start.wrapping_add(N));
             saved.wstart = start;
             saved.wdefault.write(std::ptr::null_mut());
         } else {
@@ -3608,11 +3641,8 @@ impl<'a, const N: usize> WordStack<'a, N> {
             block
         };
         self.wstart = block.as_ptr().cast::<u64>();
-        // SAFETY: the new block holds `new_size` words and `sp_offs <= old_size <= new_size`.
-        unsafe {
-            self.wsp = self.wstart.add(sp_offs);
-            self.wend = self.wstart.add(new_size);
-        }
+        self.wsp = self.wstart.wrapping_add(sp_offs);
+        self.wend = self.wstart.wrapping_add(new_size);
     }
 }
 
@@ -3674,11 +3704,12 @@ pub fn erts_pin_bitstring(term: Term) -> PinnedBitstring {
         let original = Term(read_tagged(term.0, 32 - 2));
         let off_heap = read_tagged(original.0, -2) & 63 == crate::BIN_REF;
         if off_heap {
-            // SAFETY: `term` is a live SUB_BITS of the running encode, whose original word
-            // keeps the BinRef and its Binary alive.
-            unsafe {
-                erts_pin_writable_binary(term.raw_ptr().cast_mut(), original.raw_ptr().cast_mut());
-            }
+            // SAFETY: the header identifies a live SubBits of the running encode.
+            let sub = unsafe { term.raw_ptr() }.cast_mut();
+            // SAFETY: the live SubBits holds its original BinRef.
+            let bin_ref = unsafe { original.raw_ptr() }.cast_mut();
+            // SAFETY: SubBits and BinRef keep the Binary alive, under the current owner if writable.
+            unsafe { erts_pin_writable_binary(sub, bin_ref) };
         }
         let start = usize::try_from(read_tagged(term.0, 16 - 2)).unwrap();
         PinnedBitstring {
@@ -3828,9 +3859,10 @@ impl<H: HeapAlloc + ?Sized> crate::TermBuilder<'_, H> {
                     let start = boxed_word(term, 2);
                     let end = boxed_word(term, 3);
                     if (len * 8) as u64 != end - start {
-                        // SAFETY: the encoder supplies a live ErlSubBits and each slot has
-                        // room for its ErlSubBits copy and cons in the disjoint HAlloc block.
-                        unsafe { std::ptr::copy_nonoverlapping(term.raw_ptr(), hp, SUB_BITS_SIZE) };
+                        // SAFETY: the encoder supplies a live ErlSubBits.
+                        let source = unsafe { term.raw_ptr() };
+                        // SAFETY: the disjoint HAlloc slot has room for a copy of that ErlSubBits.
+                        unsafe { std::ptr::copy_nonoverlapping(source, hp, SUB_BITS_SIZE) };
                         store_at(hp.wrapping_add(3), start + (len * 8) as u64);
                         let term = Term::from_ptr(hp, 2);
                         hp = hp.wrapping_add(SUB_BITS_SIZE);
@@ -3920,15 +3952,16 @@ impl<H: HeapAlloc + ?Sized> crate::TermBuilder<'_, H> {
         let hp = self.heap.alloc_halloc(words);
         store_at(hp, (((words - 1) as u64) << 6) | crate::EXTERNAL_REF);
         self.heap.link_node(hp, node);
-        // SAFETY: the word-aligned payload has space for the count, all ids and any padding.
-        unsafe {
-            let numbers = hp.add(3).cast::<u32>();
-            numbers.write(ids.len() as u32);
-            let numbers = numbers.add(1);
-            std::ptr::copy_nonoverlapping(ids.as_ptr(), numbers, ids.len());
-            if ids.len().is_multiple_of(2) {
-                numbers.add(ids.len()).write(0);
-            }
+        let count = u32::try_from(ids.len()).unwrap();
+        let data = hp.wrapping_add(3).cast::<u32>();
+        // SAFETY: the reserved payload starts with one Uint32 for the count.
+        unsafe { data.write(count) };
+        let numbers = data.wrapping_add(1);
+        // SAFETY: the new payload has space for all ids, disjoint from the source.
+        unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), numbers, ids.len()) };
+        if ids.len().is_multiple_of(2) {
+            // SAFETY: with this count, heap word alignment leaves one trailing Uint32.
+            unsafe { numbers.wrapping_add(ids.len()).write(0) };
         }
         Term::from_ptr(hp, 2)
     }
@@ -4059,30 +4092,31 @@ unsafe fn shrink_refc_binary_term(term: Term, size: usize) {
 // encoder's hot loop.
 #[inline(never)]
 pub unsafe fn erts_pin_writable_binary(sub: *mut u64, bin_ref: *mut u64) {
-    // SAFETY: the caller supplies the validated objects and owns the volatile allocation.
-    unsafe {
-        if *sub.add(1) & crate::bits::SUB_BITS_VOLATILE == 0 {
-            return;
-        }
-        let value = *bin_ref.add(1);
-        let binary = value as *mut u64;
-        let flags = *binary;
-        let mut pinned_header = binary.cast_const();
-        if flags & (crate::bits::BINARY_FLAG_WRITABLE | crate::bits::BINARY_FLAG_ACTIVE_WRITER) != 0
-        {
-            let capacity = usize::try_from(*binary.add(3)).unwrap();
-            let apparent_size = usize::try_from(*binary.add(1)).unwrap();
-            *binary = 0;
-            if capacity.saturating_sub(apparent_size) >= 8 {
-                let view = arinsal_alloc::raw::BinaryView::from_header(binary);
-                let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view);
-                allocation.realloc(apparent_size);
-                pinned_header = allocation.header_ptr();
-                *bin_ref.add(1) = pinned_header as u64;
-            }
-        }
-        *sub.add(1) = pinned_header.wrapping_add(4) as u64;
+    let base_flags = sub.wrapping_add(1);
+    if load_at(base_flags) & crate::bits::SUB_BITS_VOLATILE == 0 {
+        return;
     }
+    let value = bin_ref.wrapping_add(1);
+    let binary = load_at(value) as *mut u64;
+    let flags = load_at(binary);
+    let mut pinned_header = binary.cast_const();
+    let writable_flags = crate::bits::BINARY_FLAG_WRITABLE | crate::bits::BINARY_FLAG_ACTIVE_WRITER;
+    if flags & writable_flags != 0 {
+        let apparent_size = usize::try_from(load_at(binary.wrapping_add(1))).unwrap();
+        let capacity = usize::try_from(load_at(binary.wrapping_add(3))).unwrap();
+        debug_assert!(capacity >= apparent_size);
+        debug_assert_eq!(flags & !writable_flags, 0);
+        store_at(binary, 0);
+        if capacity.wrapping_sub(apparent_size) >= 8 {
+            // SAFETY: an active writable Binary is uniquely owned by the caller.
+            let view = unsafe { arinsal_alloc::raw::BinaryView::from_header(binary) };
+            let mut allocation = arinsal_alloc::typed::BinaryBlock::borrow_from_view(view);
+            allocation.realloc(apparent_size);
+            pinned_header = allocation.header_ptr();
+            store_at(value, pinned_header as u64);
+        }
+    }
+    store_at(base_flags, pinned_header.wrapping_add(4) as u64);
 }
 
 /// The final binary of the iolist and term-to-binary passes: a unique writer of `byte_len`
@@ -4194,8 +4228,8 @@ impl ExportStatic {
     /// The initialized export.
     #[inline(always)]
     pub fn get(&self) -> &crate::ExportEntry {
-        // SAFETY: `init` ran during `erl_init` before any reader.
-        unsafe { (*self.0.get()).assume_init_ref() }
+        // SAFETY: `init` initialized the ExportEntry in place before any reader.
+        unsafe { &*self.0.get().cast::<crate::ExportEntry>() }
     }
 }
 

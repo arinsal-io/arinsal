@@ -767,8 +767,10 @@ pub unsafe fn init_inline_message_fragment<'a>(
 /// The caller uniquely owns the initialized fragment and will release the enclosing allocation.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (destroy_process_info_sig), OTP-29.1.1.
 pub unsafe fn cleanup_inline_message_fragment(header: NonNull<HeapFragment>) {
-    // SAFETY: the fragment and its linked off-heap list are owned by the caller.
-    unsafe { crate::raw::cleanup_off_heap(header.as_ref().off_heap.first) };
+    // SAFETY: the caller owns the initialized fragment.
+    let off_heap = unsafe { header.as_ref() }.off_heap.first;
+    // SAFETY: the caller owns the fragment's linked off-heap list.
+    unsafe { crate::raw::cleanup_off_heap(off_heap) };
 }
 
 /// Prefix shared by standalone message references and combined messages.
@@ -936,27 +938,25 @@ impl ErtsMessageRef {
     /// `ErtsSignalCommon.specific.next`.
     #[inline(always)]
     pub fn specific(node: NonNull<Self>) -> InqField {
-        InqField(
-            load(node.as_ptr().addr() + Self::DATA_OFFSET) as usize as *mut Option<NonNull<Self>>
-        )
+        InqField(crate::raw::node_specific(node.cast::<super::SignalNode<()>>()).cast())
     }
 
     /// Set `ErtsSignalCommon.specific.next`.
     #[inline(always)]
     pub fn set_specific(node: NonNull<Self>, specific: InqField) {
-        store(node.as_ptr().addr() + Self::DATA_OFFSET, specific.0 as u64);
+        crate::raw::node_set_specific(node.cast::<super::SignalNode<()>>(), specific.0.cast());
     }
 
     /// `ErtsNonMsgSignal.mlenoffs`.
     #[inline(always)]
     pub fn mlenoffs(node: NonNull<Self>) -> isize {
-        load(node.as_ptr().addr() + Self::TOKEN_OFFSET) as isize
+        crate::raw::node_mlenoffs(node.cast::<super::SignalNode<()>>())
     }
 
     /// Set `ErtsNonMsgSignal.mlenoffs`.
     #[inline(always)]
     pub fn set_mlenoffs(node: NonNull<Self>, mlenoffs: isize) {
-        store(node.as_ptr().addr() + Self::TOKEN_OFFSET, mlenoffs as u64);
+        crate::raw::node_set_mlenoffs(node.cast::<super::SignalNode<()>>(), mlenoffs);
     }
 }
 
@@ -1279,7 +1279,7 @@ impl FragmentMut<'_> {
     // ERTS_SIG_Q_OP_MONITOR_DOWN, ERTS_ML_FLG_TAG), OTP-29.1.1.
     pub fn set_down_tag(&mut self, message: Term, tag: Term) {
         assert_eq!(message.word() & 3, 2, "a boxed DOWN tuple");
-        let tuple = (message.word() - 2) as usize;
+        let tuple = usize::from_ne_bytes((message.word() - 2).to_ne_bytes());
         assert_eq!(
             load(tuple),
             5 << 6 | crate::ARITY,
@@ -1402,18 +1402,15 @@ impl HeapFragmentTerm {
     // Port of erts/emulator/beam/erl_node_tables.c (get_hidden_heap_frag), OTP-29.1.1.
     pub fn off_heap_first(&self) -> Option<usize> {
         let word = self.0.load(Ordering::Relaxed);
-        crate::is_cp(word).then(|| {
-            crate::raw::message_fragment_off_heap_first(std::ptr::with_exposed_provenance_mut(
-                word as usize,
-            ))
-        })
+        crate::is_cp(word)
+            .then(|| crate::raw::message_fragment_off_heap_first(word as *mut HeapFragment))
     }
 
     /// Read the stored term while the monitor owns it.
     pub fn term(&self) -> Term {
         let word = self.0.load(Ordering::Relaxed);
         if crate::is_cp(word) {
-            heap_fragment_term(std::ptr::with_exposed_provenance_mut(word as usize))
+            heap_fragment_term(word as *mut HeapFragment)
         } else {
             Term(word)
         }
@@ -1427,7 +1424,7 @@ impl HeapFragmentTerm {
         if !crate::is_cp(word) {
             return (Term(word), None);
         }
-        let src = heap_fragment_term(std::ptr::with_exposed_provenance_mut(word as usize));
+        let src = heap_fragment_term(word as *mut HeapFragment);
         let words = crate::size_object(src);
         let mut buffer = NodeFragment::new_message_buffer(words);
         let term = crate::copy_struct(src, &mut buffer.fragment_mut(), words);
@@ -1441,8 +1438,7 @@ impl HeapFragmentTerm {
             return (Term(word), None);
         }
         let header =
-            NonNull::<HeapFragment>::new(std::ptr::with_exposed_provenance_mut(word as usize))
-                .expect("a saved tag buffer has an address");
+            NonNull::new(word as *mut HeapFragment).expect("a saved tag buffer has an address");
         let buffer = NodeFragment {
             memory: header.cast(),
             header,
@@ -1858,8 +1854,7 @@ pub fn clear_altact_seq_token(tag: usize, info: Term) {
         3
     };
     debug_assert!(crate::raw::Tuple::try_from(info).is_ok_and(|tuple| tuple.arity() >= ix));
-    // Word `ix` of the boxed info tuple is its token element.
-    let tuple = (info.word() as usize) & !7;
+    let tuple = usize::from_ne_bytes((info.word() & !7).to_ne_bytes());
     store(tuple + ix * std::mem::size_of::<u64>(), Term::NIL.word());
 }
 
@@ -1874,8 +1869,12 @@ pub(crate) fn altact_heap_frag(info: Term) -> NodeFragment {
     for element in tuple.elements() {
         (low, high) = (high, element);
     }
-    let address = (high.as_small().expect("high address half") as usize) << 32
-        | low.as_small().expect("low address half") as usize;
+    // unsigned_val and the two 32-bit invariants of get_altact_msg_data on ARCH_64.
+    debug_assert!(low.as_small().is_some() && high.as_small().is_some());
+    let low = low.word() >> 4;
+    let high = high.word() >> 4;
+    debug_assert!(low <= u64::from(u32::MAX) && high <= u64::from(u32::MAX));
+    let address = (high << 32) | low;
     let header = NonNull::new(address as *mut HeapFragment).expect("heap fragment address");
     // SAFETY: the info tuple names the message buffer the sender handed over with the signal
     // (`into_message_buffer`), owned by the signal until it is converted or cleaned up.

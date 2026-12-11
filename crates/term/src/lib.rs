@@ -1,6 +1,10 @@
 //! OTP 29 tagged words and heap-backed runtime terms.
 //! Port of erts/emulator/beam/erl_term.h, OTP-29.1.1.
 #![deny(unsafe_code)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::multiple_unsafe_ops_per_block
+)]
 
 extern crate self as arinsal_term;
 
@@ -147,8 +151,8 @@ pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
 pub use node_table::{
     ConnState, DistEntryHead, DistEntryRw, ERL_NODE_SYSNAME_OFFSET, ERST_INTERNAL_CHANNEL_NO,
     ERTS_ATOM_CACHE_SIZE, ErlNode, ErtsAtomCache, ErtsDistCache, Node, erts_init_node_table,
-    erts_this_node_addr, find_node_refc, node_entry_identity, node_table_dist_entries,
-    node_table_entries, node_table_len, set_this_node, this_node, this_node_dist_entry_addr,
+    erts_this_dist_entry, erts_this_node_addr, find_node_refc, node_entry_identity,
+    node_table_dist_entries, node_table_entries, node_table_len, set_this_node, this_node,
 };
 pub use node_table::{
     erts_node_table_info, node_tab_delete_delay, set_node_tab_delete_delay, try_delete_node,
@@ -254,7 +258,10 @@ impl Header {
     // Port of erts/emulator/beam/erl_term.h (MAP_HEADER_VAL), OTP-29.1.1.
     #[inline(always)]
     pub const fn hamt_bitmap(self) -> u16 {
-        (self.0 >> (HEADER_ARITY_OFFS + MAP_HEADER_TAG_SZ + MAP_HEADER_ARITY_SZ)) as u16
+        let bytes = self.0.to_le_bytes();
+        const BYTE: usize =
+            (HEADER_ARITY_OFFS + MAP_HEADER_TAG_SZ + MAP_HEADER_ARITY_SZ) as usize / 8;
+        u16::from_le_bytes([bytes[BYTE], bytes[BYTE + 1]])
     }
 
     // Port of erts/emulator/beam/erl_term.h (is_hashmap_header), OTP-29.1.1.
@@ -330,7 +337,7 @@ pub(crate) const ORDINARY_REF_MARKER: u32 = u32::MAX;
 // Port of erts/emulator/beam/erl_term.h:1017-1019 (is_magic_ref_thing_with_hdr), OTP-29.1.1.
 #[inline]
 pub(crate) const fn is_magic_ref_thing_with_hdr(header: u64, word1: u64) -> bool {
-    header == REF_THING_HEADER && word1 as u32 != ORDINARY_REF_MARKER
+    header == REF_THING_HEADER && word1 & 0xffff_ffff != ORDINARY_REF_MARKER as u64
 }
 
 /// Coarse type tag, ordered according to Erlang term order.
@@ -423,7 +430,9 @@ impl Term {
     #[inline]
     pub fn pid_from_data(data: u64) -> Self {
         Self::pid_from_pixdata(
-            ptab::process_table_layout().data2pixdata(data & ptab::PTAB_ID_DATA_MASK),
+            ptab::ERTS_PROC
+                .r_o()
+                .data2pixdata(data & ptab::PTAB_ID_DATA_MASK),
         )
     }
     /// Local pid word from its permuted table data (`pixdata`).
@@ -446,7 +455,7 @@ impl Term {
         if id > ptab::PTAB_ID_DATA_MASK {
             None
         } else {
-            Some(Self((ptab::port_table_layout().data2pixdata(id) << 4) | 7))
+            Some(Self((ptab::ERTS_PORT.r_o().data2pixdata(id) << 4) | 7))
         }
     }
     /// Return the tagged bits inside this crate.
@@ -509,10 +518,20 @@ impl Term {
     #[inline]
     pub const fn as_atom(self) -> Option<Atom> {
         if self.is_atom() {
-            Some(Atom(self.atom_val() as u32))
+            Some(self.atom_index())
         } else {
             None
         }
+    }
+
+    // atom.h MAX_ATOM_TABLE_SIZE bounds the nonnegative IndexSlot.index on ARCH_64.
+    #[inline]
+    pub(crate) const fn atom_index(self) -> Atom {
+        let index = self.atom_val();
+        assert!(index <= u32::MAX as u64);
+        Atom(u32::from_le_bytes(
+            *index.to_le_bytes().first_chunk().unwrap(),
+        ))
     }
 
     /// Extracts the index of a known atom term.
@@ -535,15 +554,15 @@ impl Term {
     pub fn as_pid(self) -> Option<(u32, u32)> {
         let data = self.as_pid_data()?;
         Some((
-            (data & ptab::MAX_INTERNAL_PID_NUMBER as u64) as u32,
-            (data >> ptab::PID_NUM_SIZE) as u32,
+            u32::try_from(data & u64::from(ptab::MAX_INTERNAL_PID_NUMBER)).unwrap(),
+            u32::try_from(data >> ptab::PID_NUM_SIZE).unwrap(),
         ))
     }
     /// Extract a local pid's 60-bit process-table data.
     #[inline]
     pub fn as_pid_data(self) -> Option<u64> {
         if self.0 & 15 == 3 {
-            Some(ptab::process_table_layout().pixdata2data(self.0 >> 4))
+            Some(ptab::ERTS_PROC.r_o().pixdata2data(self.0 >> 4))
         } else {
             None
         }
@@ -554,7 +573,7 @@ impl Term {
     #[inline]
     pub fn as_port(self) -> Option<u64> {
         if self.0 & 15 == 7 {
-            Some(ptab::port_table_layout().pixdata2data(self.0 >> 4))
+            Some(ptab::ERTS_PORT.r_o().pixdata2data(self.0 >> 4))
         } else {
             None
         }

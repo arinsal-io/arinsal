@@ -12,15 +12,18 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
             return None;
         }
         // SAFETY: the live segment table has seg_len aligned atomic words.
-        Some(unsafe { AtomicUsize::from_ptr((self.seg_table as *mut usize).add(seg)) })
+        let slot = unsafe { (self.seg_table as *mut usize).add(seg) };
+        // SAFETY: the slot stays live and is accessed atomically while the table is borrowed.
+        Some(unsafe { AtomicUsize::from_ptr(slot) })
     }
 
     // Port of erts/emulator/beam/index.h (erts_index_lookup) and index.c (index_put_entry),
     // OTP-29.1.1.
     pub(super) fn page_slot(&self, page: usize, ix: usize) -> &AtomicUsize {
-        // SAFETY: the page comes from this table's published segments and cannot be freed while
-        // the table is borrowed. The mask bounds the index to the aligned atomic slots.
-        unsafe { AtomicUsize::from_ptr((page as *mut usize).add(ix & INDEX_PAGE_MASK)) }
+        // SAFETY: the mask bounds the index to the published page's aligned atomic slots.
+        let slot = unsafe { (page as *mut usize).add(ix & INDEX_PAGE_MASK) };
+        // SAFETY: the slot stays live and is accessed atomically while the table is borrowed.
+        unsafe { AtomicUsize::from_ptr(slot) }
     }
 }
 
@@ -51,8 +54,8 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
     /// The caller excludes structural readers and all other writers of the hash.
     pub(crate) unsafe fn put_entry_shared(&self, tmpl: &F::Template<'_>) -> &F::Entry {
         // SAFETY: the caller holds the lock for this hash and leaves the index shared.
-        let addr = unsafe { &mut *self.htable.get() }.put(&self.fun, tmpl);
-        self.publish_entry(addr)
+        let obj = unsafe { &mut *self.htable.get() }.put(&self.fun, tmpl);
+        self.publish_entry(obj)
     }
 }
 

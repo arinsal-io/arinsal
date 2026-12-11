@@ -50,16 +50,16 @@ impl<'a> ProcessHeapCursor<'a> {
         }
         let (head, tail, value) = make()?;
         let cell = self.top;
-        // SAFETY: construction holds the unique mutable borrow of this process heap. The cursor
-        // is clipped to `HEAP_LIMIT - 2`, so `top < end` leaves two writable words.
-        unsafe {
-            cell.write(head.raw_bits());
-            cell.add(1).write(tail.raw_bits());
-            let term = Term::from_raw_bits(cell as u64 | 1);
-            self.top = self.top.wrapping_add(2);
-            self.cells += 1;
-            Some((term, value))
-        }
+        // SAFETY: construction holds a unique mutable borrow and top is below the cursor limit.
+        unsafe { cell.write(head.tagged_word()) };
+        // SAFETY: the limit leaves at least two words for the cons.
+        let cdr = unsafe { cell.add(1) };
+        // SAFETY: the cursor exclusively owns the second reserved word.
+        unsafe { cdr.write(tail.tagged_word()) };
+        let term = Term::from_ptr(cell, 1);
+        self.top = self.top.wrapping_add(2);
+        self.cells += 1;
+        Some((term, value))
     }
 
     #[inline(always)]

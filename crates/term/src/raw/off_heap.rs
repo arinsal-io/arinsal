@@ -35,7 +35,7 @@ impl OffHeapHeader {
 
     #[inline(always)]
     pub(crate) fn next(self) -> usize {
-        load_at(self.0.wrapping_add(2)) as usize
+        self.next_slot().get()
     }
 
     #[inline(always)]
@@ -46,6 +46,27 @@ impl OffHeapHeader {
     #[inline(always)]
     pub(crate) fn next_slot(self) -> OffHeapSlot {
         OffHeapSlot(self.0.wrapping_add(2).cast())
+    }
+
+    /// `etp->node = np` of a new external thing being linked: the thing takes over the
+    /// reference on `np`.
+    // Port of erts/emulator/beam/erl_term.h (ExternalThing.node), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn set_external_node(self, np: std::ptr::NonNull<crate::node_table::ErlNode>) {
+        let field = self
+            .0
+            .wrapping_add(1)
+            .cast::<std::ptr::NonNull<crate::node_table::ErlNode>>();
+        // SAFETY: `self` is a new external thing the caller is building (`from_ptr`); the word
+        // after its header is `node`, word-aligned and owned by the caller.
+        unsafe { field.write(np) }
+    }
+
+    /// `((ExternalThing *) hdr)->node` of an external thing on an off-heap list.
+    // Port of erts/emulator/beam/erl_term.h (ExternalThing.node), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn external_node<'a>(self) -> &'a crate::node_table::ErlNode {
+        super::external_thing_node(crate::Term::from_ptr(self.0, 2))
     }
 
     /// The allocated byte length charged for a live BinRef.
@@ -71,11 +92,13 @@ impl OffHeapSlot {
 
     #[inline(always)]
     pub(crate) fn get(self) -> usize {
-        load_at(self.0.cast()) as usize
+        // SAFETY: this slot is an initialized list head or next field under the list owner.
+        unsafe { self.0.read() }
     }
 
     #[inline(always)]
     pub(crate) fn set(self, next: usize) {
-        store_at(self.0.cast(), next as u64);
+        // SAFETY: the list owner controls this initialized head or next field.
+        unsafe { self.0.write(next) };
     }
 }

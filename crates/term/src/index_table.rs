@@ -113,19 +113,23 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F> {
 
     /// Port of index.c:78 (index_put_entry).
     pub fn put_entry(&mut self, tmpl: &F::Template<'_>) -> &F::Entry {
-        let addr = self.htable.get_mut().put(&self.fun, tmpl);
-        self.publish_entry(addr)
+        let obj = self.htable.get_mut().put(&self.fun, tmpl);
+        self.publish_entry(obj)
     }
 
     /// Port of index.c:119 (index_erase_latest_from).
     pub fn erase_latest_from(&mut self, from_ix: usize) {
         let entries = self.num_entries() as usize;
-        debug_assert!(from_ix <= entries);
-        for ix in from_ix..entries {
-            let addr = self.lookup(ix).expect("index entry") as *const F::Entry as usize;
-            self.htable.get_mut().erase(&self.fun, addr);
+        if from_ix < entries {
+            for ix in from_ix..entries {
+                let obj = std::ptr::from_ref(self.lookup(ix).expect("index entry")).cast_mut();
+                self.htable.get_mut().erase(&self.fun, obj);
+            }
+            let from_ix = i32::try_from(from_ix).expect("index below entries");
+            self.entries.store(from_ix, Ordering::Release);
+        } else {
+            debug_assert_eq!(from_ix, entries);
         }
-        self.entries.store(from_ix as i32, Ordering::Release);
     }
 
     /// `index_info(to, arg, t)`: `=hash_table:<name>` then `=index_table:<name>`.
@@ -171,8 +175,8 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexTable<F, RwMtxData<Hash>> {
     /// without `atom_write_lock`.
     // Port of erts/emulator/beam/atom.c (init_atom_table), OTP-29.1.1.
     pub(crate) fn put_entry_unshared(&mut self, tmpl: &F::Template<'_>) -> &F::Entry {
-        let addr = self.htable.get_mut().put(&self.fun, tmpl);
-        self.publish_entry(addr)
+        let obj = self.htable.get_mut().put(&self.fun, tmpl);
+        self.publish_entry(obj)
     }
 
     /// `atom_read_lock`.
@@ -240,7 +244,8 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
         if addr == 0 {
             None
         } else {
-            Some(entry_ref::<F::Entry>(addr))
+            // `IndexSlot *` of the page; the entry starts with its `HashBucket`.
+            Some(entry_ref::<F::Entry>(addr as *const HashBucket))
         }
     }
 
@@ -289,8 +294,8 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
         )
     }
 
-    fn publish_entry(&self, addr: usize) -> &F::Entry {
-        let p = entry_ref::<F::Entry>(addr);
+    fn publish_entry(&self, obj: *mut F::Entry) -> &F::Entry {
+        let p = entry_ref::<F::Entry>(obj.cast::<HashBucket>());
         if p.slot().index() >= 0 {
             return p;
         }
@@ -304,7 +309,7 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
                 .expect("segment table covers the limit")
                 .store(page, Ordering::Release);
             self.size
-                .fetch_add(INDEX_PAGE_SIZE as i32, Ordering::Relaxed);
+                .fetch_add(1_i32 << INDEX_PAGE_SHIFT, Ordering::Relaxed);
         }
         p.slot().index.store(ix, Ordering::Relaxed);
         let page = self
@@ -312,7 +317,7 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
             .expect("segment table covers the limit")
             .load(Ordering::Relaxed);
         self.page_slot(page, ix as usize)
-            .store(addr, Ordering::Release);
+            .store(obj as usize, Ordering::Release);
         self.entries.store(ix + 1, Ordering::Release);
         p
     }
@@ -350,8 +355,8 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexWriteGuard<'_, F> {
     /// Port of index.c:78 (index_put_entry).
     pub(crate) fn put_entry(&mut self, tmpl: &F::Template<'_>) -> &F::Entry {
         let t = self.table;
-        let addr = self.hash.put(&t.fun, tmpl);
-        t.publish_entry(addr)
+        let obj = self.hash.put(&t.fun, tmpl);
+        t.publish_entry(obj)
     }
 
     /// Port of index.c:119 (index_erase_latest_from).
@@ -360,12 +365,13 @@ impl<F: HashFunctions<Entry: IndexEntry>> IndexWriteGuard<'_, F> {
         let entries = t.entries.load(Ordering::Relaxed);
         if from_ix < entries as usize {
             for ix in from_ix..entries as usize {
-                let addr = t.lookup(ix).map(|obj| obj as *const F::Entry as usize);
-                if let Some(addr) = addr {
-                    self.hash.erase(&t.fun, addr);
-                }
+                let obj = std::ptr::from_ref(t.lookup(ix).expect("index entry")).cast_mut();
+                self.hash.erase(&t.fun, obj);
             }
-            t.entries.store(from_ix as i32, Ordering::Release);
+            let from_ix = i32::try_from(from_ix).expect("index below entries");
+            t.entries.store(from_ix, Ordering::Release);
+        } else {
+            debug_assert_eq!(from_ix, entries as usize);
         }
     }
 }

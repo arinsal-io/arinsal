@@ -1303,8 +1303,14 @@ pub(crate) extern "C" fn ets_new_2(
                 opts.decentralized_counters = enabled;
             }
             if let Some((heir_pid, pid, gift)) = heir
+                // set_heir: `heir_proc = erts_proc_lookup(heir)`, then
+                // `erts_ensure_later_proc_interval(heir_proc->common.u.alive.started_interval)`.
                 && let Some(started_interval) =
-                    crate::erl_process::erts_scheduler().heir_started_interval(heir_pid)
+                    crate::erl_process::proc_tab_lookup(heir_pid, |heir_proc| {
+                        let started = heir_proc.started_interval();
+                        crate::erl_process::erts_proc().ensure_later_interval_nob(started);
+                        started
+                    })
             {
                 opts.heir = Some(Heir {
                     started_interval,

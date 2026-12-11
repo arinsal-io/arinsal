@@ -23,8 +23,10 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
         .spawn_unscheduled_handle(Priority::Normal)
         .unwrap();
     let pid = child.pid();
-    scheduler
-        .with_proc_lookup_raw(pid, |receiver| {
+    {
+        // The test thread is unmanaged: it delays thread progress around erts_proc_lookup_raw.
+        let _delay = crate::erts_thr_progress_unmanaged_delay();
+        crate::erl_process::proc_tab_lookup_raw(pid, |receiver| {
             let allocate = |current: Option<*mut Process>| {
                 let mut rp_locks = if current.is_some() {
                     crate::ERTS_PROC_LOCK_MAIN
@@ -58,6 +60,7 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
             assert_eq!(allocate(None), (false, true));
         })
         .unwrap();
+    }
 }
 
 /// Whether the message at the save pointer has attached data, and its term.

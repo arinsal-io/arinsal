@@ -193,21 +193,13 @@ fn retain_procs(state: &mut HandleState, mut retain: impl FnMut(&ProcEntry) -> b
 }
 
 /// Port of erl_bif_ddll.c (notify_all), OTP-29.1.1.
-fn notify_all(
-    scheduler: &Scheduler,
-    state: &mut HandleState,
-    name: &[u8],
-    awaiting: Awaiting,
-    kind: Term,
-    tag: Term,
-) {
+fn notify_all(state: &mut HandleState, name: &[u8], awaiting: Awaiting, kind: Term, tag: Term) {
     let name = Term::atom(driver_name_atom(name));
     retain_procs(state, |entry| {
         if entry.awaiting != awaiting {
             return true;
         }
         notify_proc(
-            scheduler,
             Pid::from_internal(entry.pid),
             entry.reference,
             name,
@@ -223,7 +215,6 @@ fn notify_all(
 /// the unload, then free the handle or reload the driver on it.
 // Port of erl_bif_ddll.c:1124 (ddll_no_more_references), OTP-29.1.1.
 fn ddll_no_more_references(handle: HandlePtr) {
-    let scheduler = crate::erl_process::erts_scheduler();
     let mut list = driver_list_write();
     if !handle.no_more_references() {
         return;
@@ -237,7 +228,6 @@ fn ddll_no_more_references(handle: HandlePtr) {
             Awaiting::AwaitUnload | Awaiting::AwaitUnloadOnly
         ) {
             notify_proc(
-                scheduler,
                 Pid::from_internal(entry.pid),
                 entry.reference,
                 name,
@@ -265,7 +255,6 @@ fn ddll_no_more_references(handle: HandlePtr) {
                 (Term::atom(atoms::DOWN), Term::atom(atoms::LOAD_FAILURE))
             };
             notify_proc(
-                scheduler,
                 Pid::from_internal(entry.pid),
                 entry.reference,
                 name,
@@ -363,21 +352,16 @@ fn load_error_atom(code: i32) -> Option<&'static str> {
 }
 
 /// Port of erl_bif_ddll.c (notify_proc), OTP-29.1.1.
-fn notify_proc(
-    scheduler: &Scheduler,
-    to: Pid,
-    reference: u64,
-    name: Term,
-    kind: Term,
-    tag: Term,
-    error: Option<i32>,
-) {
+fn notify_proc(to: Pid, reference: u64, name: Term, kind: Term, tag: Term, error: Option<i32>) {
     let from = Term::atom(atoms::SYSTEM);
     let error = error.map(|code| (code, load_error_atom(code).map(crate::atom_cache::put)));
     let name_words = arinsal_term::size_object(name);
     let words =
         6 + 3 + name_words + error.map_or(0, |(_, atom)| if atom.is_some() { 3 } else { 6 });
-    scheduler.with_proc_lookup_raw(to, |receiver| {
+    // erts passes the entry's `Process *` (`DE_ProcEntry.proc`); the entry here keeps the
+    // pid, so the process is found with `erts_proc_lookup_raw` under the caller's delay.
+    let _dhndl = crate::erts_thr_progress_unmanaged_delay();
+    crate::erl_process::proc_tab_lookup_raw(to, |receiver| {
         let mut rp_locks = 0;
         let (mut mp, mut hp) = crate::erts_alloc_message_heap(receiver, &mut rp_locks, words);
         let msg = hp.build(&mut mp, words, |heap| {
@@ -408,7 +392,7 @@ const FREE_PORT_FLAGS: u32 = crate::drv::SFLGS_DEAD & !crate::drv::SFLG_INITIALI
 
 /// Port of erl_bif_ddll.c:123 (kill_ports_driver_unloaded).
 fn kill_ports(handle: HandlePtr) {
-    crate::port::erts_port().for_each(|port| {
+    crate::port::port_tab_for_each(|port| {
         if port.port_state() & FREE_PORT_FLAGS != 0 {
             return;
         }
@@ -609,7 +593,6 @@ fn try_load_locked(
             }
             state.status = Status::Ok;
             notify_all(
-                scheduler,
                 state,
                 name,
                 Awaiting::AwaitUnload,
@@ -680,7 +663,6 @@ pub(crate) fn try_unload(p: &mut crate::CP<'_>, args: [Term; 2]) -> Term {
         } else {
             if matches!(state.status, Status::Reload | Status::ForceReload) {
                 notify_all(
-                    scheduler,
                     state,
                     driver.name_bytes(),
                     Awaiting::AwaitLoad,
@@ -926,7 +908,6 @@ pub(crate) fn monitor(p: &mut crate::CP<'_>, [kind, description]: [Term; 2]) -> 
     };
     let c_p = p.proc_ptr();
     let pid = c_p.pid();
-    let scheduler = crate::erl_process::erts_scheduler();
     let mut list = driver_list_write();
     let driver = list.find(|driver| driver.name_bytes() == name);
     let (kind, tag) = match driver.as_ref().map(|driver| driver.handle()) {
@@ -955,7 +936,7 @@ pub(crate) fn monitor(p: &mut crate::CP<'_>, [kind, description]: [Term; 2]) -> 
     let id = crate::signals::ref_id(reference)
         .expect("erts_make_ref returns an ordinary local reference");
     p.process().erts_proc_unlock_main();
-    notify_proc(scheduler, pid, id, name_term, kind, tag, None);
+    notify_proc(pid, id, name_term, kind, tag, None);
     drop(list);
     c_p.erts_proc_lock_main();
     reference
@@ -1088,7 +1069,6 @@ pub(crate) fn proc_dead(scheduler: &Scheduler, c_p: &crate::Process) {
             if left == 0 {
                 if matches!(state.status, Status::Reload | Status::ForceReload) {
                     notify_all(
-                        scheduler,
                         state,
                         driver.name_bytes(),
                         Awaiting::AwaitLoad,
@@ -1162,7 +1142,7 @@ pub(crate) fn port_freed(scheduler: &Scheduler, driver: &Driver) {
 /// Port of erts/emulator/beam/io.c:7318 (driver_lock_driver) and
 /// erl_bif_ddll.c:1022 (erts_ddll_lock_driver): the driver becomes permanent.
 /// `false` for a driver that is not dynamically loaded.
-pub(crate) fn lock_driver(scheduler: &Scheduler, driver: &Driver) -> bool {
+pub(crate) fn lock_driver(driver: &Driver) -> bool {
     let mut list = driver_list_write();
     let Some(handle) = driver.handle() else {
         return false;
@@ -1174,7 +1154,6 @@ pub(crate) fn lock_driver(scheduler: &Scheduler, driver: &Driver) -> bool {
         Awaiting::AwaitUnloadOnly,
     ] {
         notify_all(
-            scheduler,
             state,
             driver.name_bytes(),
             awaiting,

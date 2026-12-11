@@ -56,7 +56,7 @@ impl HashFunctions for NSchedMreftFunctions {
             .cast()
     }
 
-    fn free(&self, _addr: usize) {
+    fn free(&self, _obj: *mut Self::Entry) {
         // We free the element ourselves after hash_remove().
     }
 }
@@ -84,7 +84,7 @@ impl HashFunctions for NonNSchedMreftFunctions {
             .cast()
     }
 
-    fn free(&self, _addr: usize) {}
+    fn free(&self, _obj: *mut Self::Entry) {}
 }
 
 /// `init_magic_ref_tables`, run once by `erts_bif_unique_init` from `erl_init`.
@@ -191,12 +191,12 @@ pub fn erts_magic_ref_save_bin(refn: [u32; 3], block: usize) {
     let used_tep = {
         let table = tblp.write();
         if table0 {
-            table.hash.put(&NonNSchedMreftFunctions, &tmpl)
+            table.hash.put(&NonNSchedMreftFunctions, &tmpl).cast::<u8>()
         } else {
-            table.hash.put(&NSchedMreftFunctions, &tmpl)
+            table.hash.put(&NSchedMreftFunctions, &tmpl).cast::<u8>()
         }
     };
-    if used_tep != tep.as_ptr() as usize {
+    if used_tep != tep.as_ptr().cast::<u8>() {
         erts_free(ty, tep);
     }
 }
@@ -217,13 +217,18 @@ pub fn erts_magic_ref_remove_bin(refn: [u32; 3]) {
     let tep = {
         let table = tblp.write();
         if table0 {
-            table.hash.remove(&NonNSchedMreftFunctions, &tmpl)
+            table
+                .hash
+                .remove(&NonNSchedMreftFunctions, &tmpl)
+                .map(NonNull::cast::<u8>)
         } else {
-            table.hash.remove(&NSchedMreftFunctions, &tmpl)
+            table
+                .hash
+                .remove(&NSchedMreftFunctions, &tmpl)
+                .map(NonNull::cast::<u8>)
         }
     }
     .expect("the entry found under the read lock is still saved");
-    let tep = NonNull::new(tep as *mut u8).expect("a linked entry");
     erts_free(
         if table0 {
             ErtsAlcType::MREF_ENT

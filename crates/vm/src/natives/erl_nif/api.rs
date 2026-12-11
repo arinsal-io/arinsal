@@ -67,14 +67,7 @@ pub extern "C" fn enif_send(
         };
         let tracee = arinsal_nif::env_tracee(env).cast::<crate::Process>();
         let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
-        let sent = scheduler.with_proc_lookup_raw(to, |rp| {
-            if rp
-                .proc_state()
-                .read_acqb()
-                .intersects(crate::psflg::EXITING)
-            {
-                return false;
-            }
+        let body = |rp: &crate::ProcRef| {
             let sender_ptr = (!c_p.is_null()).then(|| crate::CP::bif_p(c_p.cast()).proc_ptr());
             let sender: Option<&crate::Process> = sender_ptr.as_ref().map(|p| p.process());
             let self_send = sender.is_some_and(|sender| std::ptr::eq(sender, &**rp));
@@ -168,9 +161,30 @@ pub extern "C" fn enif_send(
             if tracee.is_null() && !c_p.is_null() && proc == c_p && copy_sz > 64 {
                 crate::natives::raw::enif_send_bump_reds(c_p, copy_sz);
             }
-            true
-        });
-        c_int::from(sent == Some(true))
+            1
+        };
+        if super::is_scheduler() > 0 {
+            // `rp = erts_proc_lookup(receiver)`.
+            crate::erl_process::proc_tab_lookup(to, body).unwrap_or(0)
+        } else {
+            // `rp = erts_pid2proc_opt(c_p, ERTS_PROC_LOCK_MAIN, receiver, rp_locks,
+            // ERTS_P2P_FLG_INC_REFC)`, and `erts_proc_dec_refc(rp)` at `done`.
+            let c_p = (!c_p.is_null()).then(|| crate::CP::bif_p(c_p.cast()).proc_ptr());
+            let c_p_locks = if c_p.is_some() {
+                crate::ERTS_PROC_LOCK_MAIN
+            } else {
+                0
+            };
+            crate::erl_process::erts_pid2proc_opt(
+                c_p,
+                c_p_locks,
+                to,
+                0,
+                crate::erl_process::ERTS_P2P_FLG_INC_REFC,
+            )
+            .map(crate::erl_process::ProcPtr::adopt_pid2proc_refc)
+            .map_or(0, |rp| body(&rp))
+        }
     };
     if let Some(real) = crate::raw::dirty_shadow::shadow_process_link(proc) {
         if real.is_exiting() {

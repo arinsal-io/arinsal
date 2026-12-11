@@ -255,13 +255,13 @@ pub(crate) fn release_off_heap_chain(mut head: usize) {
 
 /// Release one off-heap list node that has not been forwarded.
 pub(crate) fn release_off_heap_node(node: usize) {
-    let word = OffHeapHeader::at(node).opaque();
+    let header = OffHeapHeader::at(node);
     match crate::heap::off_heap_node_kind(node) {
-        crate::heap::OffHeapKind::Magic => drop(MagicBin::thing_owner(word, false)),
+        crate::heap::OffHeapKind::Magic => drop(MagicBin::thing_owner(header.opaque(), false)),
         crate::heap::OffHeapKind::Node => {
             // An unforwarded external thing's list entry owns its node reference
             // (erts_cleanup_offheap: erts_deref_node_entry).
-            drop(Node::from_raw(word))
+            drop(Node::from_raw(header.external_node()))
         }
         crate::heap::OffHeapKind::BinRef => release_binary_ref(node),
     }
@@ -2236,14 +2236,14 @@ fn sweep_literals(start: usize, heap_end: Option<usize>, source: Area, top: &mut
 
 // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals, MSO sweep), OTP-29.1.1.
 fn retain_literal_off_heap_node(node: usize) {
-    let owner = OffHeapHeader::at(node).opaque();
+    let header = OffHeapHeader::at(node);
     match crate::heap::off_heap_node_kind(node) {
         crate::heap::OffHeapKind::BinRef => raw::retain_literal_bin_ref(node),
         crate::heap::OffHeapKind::Magic => {
-            MagicBin::into_raw(MagicBin::thing_owner(owner, true));
+            MagicBin::into_raw(MagicBin::thing_owner(header.opaque(), true));
         }
         crate::heap::OffHeapKind::Node => {
-            Node::ref_raw(owner).into_raw();
+            Node::ref_raw(header.external_node()).into_raw();
         }
     }
 }
@@ -2582,7 +2582,7 @@ fn offset_frame_pointer(fp: *mut u64, stack_move: MoveRange) -> *mut u64 {
 /// `words` words at `base` that moved by `range`.
 // Port of erts/emulator/beam/erl_gc.c:3297 (`offset_heap`), OTP-29.1.1.
 pub fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
-    let offs = (range.new_start as u64).wrapping_sub(range.old_start as u64);
+    let offs = range.new_start.wrapping_sub(range.old_start).cast_signed();
     let area = Area {
         start: range.old_start,
         end: range.old_end,
@@ -2600,12 +2600,12 @@ pub fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
                         let node = OffHeapHeader::from_ptr(hp.as_ptr());
                         let next = node.next();
                         if area.contains(next) {
-                            node.set_next(next.wrapping_add(offs as usize));
+                            node.set_next(next.wrapping_add_signed(offs));
                         }
                     } else if val & 63 == SUB_BITS {
                         let orig = hp.add(4).read();
                         if area.contains(usize::try_from(orig & !7).unwrap()) {
-                            let moved = orig.wrapping_add(offs);
+                            let moved = orig.wrapping_add_signed(offs as i64);
                             hp.add(4).write(moved);
                             sub_bits_update_moved(hp, moved);
                         }
@@ -2616,7 +2616,7 @@ pub fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
             }
             _ => {
                 if area.contains(usize::try_from(val & !7).unwrap()) {
-                    hp.write(val.wrapping_add(offs));
+                    hp.write(val.wrapping_add_signed(offs as i64));
                 }
             }
         }
@@ -2730,6 +2730,10 @@ fn next_vheap_size(used: u64, current: u64, minimum: u64) -> u64 {
     if used / 3 > size / 4 {
         loop {
             // do_next_vheap_size assigns the floating-point product to Uint64, dropping its fraction.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "erl_gc.c do_next_vheap_size assigns the product to Uint64"
+            )]
             let grown = ((size as f64) * 1.618) as u64;
             if grown < size {
                 break;

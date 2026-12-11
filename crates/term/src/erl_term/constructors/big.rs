@@ -99,7 +99,10 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
         }
         let negative = value < 0;
         let magnitude = value.unsigned_abs();
-        let (low, high) = (magnitude as u64, (magnitude >> 64) as u64);
+        let digits = magnitude.to_le_bytes();
+        let (low, high) = digits.split_at(8);
+        let low = u64::from_le_bytes(low.try_into().unwrap());
+        let high = u64::from_le_bytes(high.try_into().unwrap());
         let digits = if high == 0 { 1 } else { 2 };
         let p = self.words(1 + digits);
         self.write_bignum(
@@ -136,6 +139,10 @@ impl<'a, H: HeapAlloc + ?Sized> TermBuilder<'a, H> {
 
         let negative = (x < 0) != (y < 0);
         let product = (x.unsigned_abs() as u128) * (y.unsigned_abs() as u128);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "big.c DMULc uses DLOW for the low ErtsDigit"
+        )]
         let low = product as u64;
         let high = (product >> 64) as u64;
         let small_magnitude = if negative {

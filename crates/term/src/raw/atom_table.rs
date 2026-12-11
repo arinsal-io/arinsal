@@ -32,7 +32,8 @@ pub(crate) fn get() -> &'static AtomTable {
         INIT.is_completed(),
         "init_atom_table() must run before global_atoms()"
     );
-    // SAFETY: `init` ran before any reader (erl_init order), so the table is initialised and never
-    // written again.
-    unsafe { (*ERTS_ATOM_TABLE.0.get()).assume_init_ref() }
+    // SAFETY: the cell is never written again after readers enter.
+    let table = unsafe { &*ERTS_ATOM_TABLE.0.get() };
+    // SAFETY: init_atom_table completed before the reader reached the table.
+    unsafe { table.assume_init_ref() }
 }

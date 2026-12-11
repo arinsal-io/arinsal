@@ -131,7 +131,7 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
     }
     if to.is_port() {
         // erl_bif_trace.c:665: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP).
-        crate::port::erts_port().id2port_sflgs(to, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
+        crate::port::port_tab_id2port_sflgs(to, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
             crate::trace::delete_unalive_port_refs(&port)
         });
         return Term::atom(atoms::FALSE);
@@ -985,11 +985,10 @@ fn trace(
         crate::trace::start_trace(process, trace_session, pid, on, mask, &tracer)
     } else if spec.is_port() {
         // erl_bif_trace.c:978: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP).
-        crate::port::erts_port()
-            .id2port_sflgs(spec, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
-                crate::trace::start_port_trace(trace_session, &port, on, mask, &tracer)
-            })
-            .flatten()
+        crate::port::port_tab_id2port_sflgs(spec, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
+            crate::trace::start_port_trace(trace_session, &port, on, mask, &tracer)
+        })
+        .flatten()
     } else {
         // Port of erts/emulator/beam/erl_bif_trace.c:1067-1142 (erts_internal_trace_3:
         // the `pid_spec == am_*` selectors), OTP-29.1.1.
@@ -1020,7 +1019,7 @@ fn trace(
             if existing && ports {
                 // erl_bif_trace.c (erts_set_trace_flags): erts walks the port table with
                 // thread progress blocked; here each port is changed under its prt->lock.
-                crate::port::erts_port().for_each(|port| {
+                crate::port::port_tab_for_each(|port| {
                     if port.serialized(|| {
                         crate::trace::start_port_trace(trace_session, &port, on, mask, &tracer)
                     }) == Some(true)
@@ -1324,7 +1323,7 @@ fn trace_info_pid(
             tracer = port_tracer;
         } else {
             let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
-            let list = crate::port::erts_port().id2port_sflgs(
+            let list = crate::port::port_tab_id2port_sflgs(
                 pid_spec,
                 crate::drv::SFLGS_INVALID_LOOKUP,
                 |port| {

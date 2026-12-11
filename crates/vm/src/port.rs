@@ -3,14 +3,13 @@
 use crate::Process;
 pub(crate) use crate::drv::Port;
 use crate::erl_printf::{erts_print, erts_printf_buf, erts_println};
-use crate::erl_ptab::ErtsPTab;
 use crate::monitor_link::UnlinkOp;
 use crate::proc_create::{MonitorInfo, OriginMonitor};
 use crate::process::Message;
 use crate::trace::{PortReceive, trace_port_receive};
 use crate::{Pid, Scheduler};
 use arinsal_term::message::MessageHeapBuilder;
-use arinsal_term::ptab::{PtabIdRing, PtabLayout};
+use arinsal_term::ptab::{ERTS_PORT, ErtsPTab};
 use arinsal_term::{HeapAlloc, Term, TermBuilder, TermKind, global_atoms};
 pub(crate) use raw::PortDataCell;
 use std::ffi::CStr;
@@ -33,12 +32,10 @@ pub(crate) static ERTS_PORT_PARALLELISM: AtomicBool = AtomicBool::new(false);
 /// Inspect or move the next local port id for `erts_debug` table tests.
 /// Port of erts/emulator/beam/erl_ptab.c:1356-1460 (`erts_ptab_test_next_id`), OTP-29.1.1.
 pub(crate) fn test_next_port_id(set: bool, next_id: u64) -> i64 {
-    erts_port().erts_ptab_test_next_id(set, next_id) as i64
+    erts_port().erts_ptab_test_next_id(set, next_id)
 }
 
 // Port of erts/emulator/beam/io.c (erts_port), OTP-29.1.1.
-static ERTS_PORT: crate::erl_ptab::raw::ErtsPTabStatic =
-    crate::erl_ptab::raw::ErtsPTabStatic::new();
 
 /// The port identifier table initialized by `erts_init_io`.
 #[inline]
@@ -49,125 +46,107 @@ pub(crate) fn erts_port() -> &'static ErtsPTab {
 /// Retain a live port for a driver operation by identifier.
 // Port of erts/emulator/beam/io.c (deliver_term_check_port), OTP-29.1.1.
 pub(crate) fn port_by_id(id: Term) -> Option<crate::drv::PortRef> {
-    erts_port()
-        .lookup_raw(id, |port| port.is_valid().then(|| port.arc()))
-        .flatten()
+    crate::port::port_tab_lookup_raw(id, |port| port.is_valid().then(|| port.arc())).flatten()
 }
 
 /// `erts_ptab_init_table(&erts_port, ...)` of `erts_init_io`.
 // Port of erts/emulator/beam/io.c (erts_init_io) and erl_ptab.c (erts_ptab_init_table), OTP-29.1.1.
-fn init_port_table(layout: PtabLayout, legacy: bool) -> ErtsPTab {
-    let ids = if legacy {
-        PtabIdRing::new_legacy_table(
-            arinsal_alloc::typed::ErtsAlcType::PORT_TABLE,
-            layout.max(),
-            crate::drv::ports::raw::invalid_port_common(),
-        )
-    } else {
-        PtabIdRing::new_table(
-            arinsal_alloc::typed::ErtsAlcType::PORT_TABLE,
-            layout.max(),
-            crate::drv::ports::raw::invalid_port_common(),
-        )
-    };
-    ErtsPTab::erts_ptab_init_table(ids)
+fn init_port_table(port_tab_size: u32, legacy: bool) -> ErtsPTab {
+    ErtsPTab::erts_ptab_init_table(
+        arinsal_alloc::typed::ErtsAlcType::PORT_TABLE,
+        crate::drv::ports::raw::invalid_port_common(),
+        port_tab_size,
+        legacy,
+    )
 }
 
-/// The port side of `erl_port.h` and `io.c`: lookups and `erts_ptab_new_element` of `erts_port`.
-impl ErtsPTab {
-    /// Borrow the table's port for the current thread progress interval.
-    // Port of erts/emulator/beam/erl_port.h (erts_port_lookup_raw), OTP-29.1.1.
-    pub(crate) fn lookup_raw<R>(&self, id: Term, f: impl FnOnce(Port) -> R) -> Option<R> {
-        self.with_lookup(id, |port| port.map(f))
-    }
+// The port side of `erl_port.h` and `io.c`: lookups on `erts_port`.
 
-    /// Run with the table's port for this thread-progress interval, including a failed lookup.
-    pub(crate) fn with_lookup<R>(&self, id: Term, f: impl FnOnce(Option<Port>) -> R) -> R {
-        if !id.is_port() {
-            return f(None);
-        }
-        let _delay = crate::erts_thr_progress_unmanaged_delay();
-        f(self.lookup_in_interval(id))
-    }
+/// Borrow the table's port for the current thread progress interval.
+// Port of erts/emulator/beam/erl_port.h (erts_port_lookup_raw), OTP-29.1.1.
+pub(crate) fn port_tab_lookup_raw<R>(id: Term, f: impl FnOnce(Port) -> R) -> Option<R> {
+    port_tab_with_lookup(id, |port| port.map(f))
+}
 
-    fn lookup_in_interval(&self, id: Term) -> Option<Port> {
-        let slot = self
-            .slot(self.erts_ptab_id2pix(id))
-            .expect("port table index");
-        raw::port_slot_by_id(slot, id)
+/// Run with the table's port for this thread-progress interval, including a failed lookup.
+pub(crate) fn port_tab_with_lookup<R>(id: Term, f: impl FnOnce(Option<Port>) -> R) -> R {
+    if !id.is_port() {
+        return f(None);
     }
+    let _delay = crate::erts_thr_progress_unmanaged_delay();
+    f(port_tab_lookup_in_interval(id))
+}
 
-    /// Borrow a port unless its state matches the caller's invalid-state mask.
-    // Port of erts/emulator/beam/erl_port.h (erts_port_lookup), OTP-29.1.1.
-    pub(crate) fn lookup_port<R>(
-        &self,
-        id: Term,
-        invalid_state: u32,
-        f: impl FnOnce(Port) -> R,
-    ) -> Option<R> {
-        let _delay = crate::erts_thr_progress_unmanaged_delay();
-        self.erts_port_lookup(id, invalid_state).map(f)
+pub(crate) fn port_tab_lookup_in_interval(id: Term) -> Option<Port> {
+    let slot = erts_port().erts_ptab_pix2intptr(erts_port().erts_ptab_id2pix(id));
+    raw::port_slot_by_id(slot, id)
+}
+
+/// Borrow a port unless its state matches the caller's invalid-state mask.
+// Port of erts/emulator/beam/erl_port.h (erts_port_lookup), OTP-29.1.1.
+pub(crate) fn port_tab_lookup_port<R>(
+    id: Term,
+    invalid_state: u32,
+    f: impl FnOnce(Port) -> R,
+) -> Option<R> {
+    let _delay = crate::erts_thr_progress_unmanaged_delay();
+    port_tab_erts_port_lookup(id, invalid_state).map(f)
+}
+
+/// Resolve an internal port ID and test its state while the caller delays thread progress.
+// Port of erts/emulator/beam/erl_port.h (erts_port_lookup), OTP-29.1.1.
+pub(crate) fn port_tab_erts_port_lookup(id: Term, invalid_state: u32) -> Option<Port> {
+    if !id.is_port() {
+        return None;
     }
+    port_tab_lookup_in_interval(id).filter(|port| port.valid_state(invalid_state))
+}
 
-    /// Resolve an internal port ID and test its state while the caller delays thread progress.
-    // Port of erts/emulator/beam/erl_port.h (erts_port_lookup), OTP-29.1.1.
-    pub(crate) fn erts_port_lookup(&self, id: Term, invalid_state: u32) -> Option<Port> {
-        if !id.is_port() {
-            return None;
-        }
-        self.lookup_in_interval(id)
-            .filter(|port| port.valid_state(invalid_state))
+/// Borrow and lock the port, then check its state. The caller holds no process locks.
+// Port of erts/emulator/beam/erl_port.h (erts_id2port_sflgs, erts_thr_id2port_sflgs), OTP-29.1.1.
+pub(crate) fn port_tab_id2port_sflgs<R>(
+    id: Term,
+    invalid_state: u32,
+    f: impl FnOnce(Port) -> R,
+) -> Option<R> {
+    port_tab_lookup_with_unmanaged_refc(id, |handle| {
+        let run = || handle.valid_state(invalid_state).then(|| f(handle));
+        handle.serialized(run)
+    })
+    .flatten()
+}
+
+/// Lookup for port operations that end an unmanaged thread's delay before running.
+// Port of erts/emulator/beam/erl_port.h (erts_thr_id2port_sflgs, erts_thr_port_lookup) and
+// erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
+pub(crate) fn port_tab_lookup_with_unmanaged_refc<R>(
+    id: Term,
+    f: impl FnOnce(Port) -> R,
+) -> Option<R> {
+    if !id.is_port() {
+        return None;
     }
-
-    /// Borrow and lock the port, then check its state. The caller holds no process locks.
-    // Port of erts/emulator/beam/erl_port.h (erts_id2port_sflgs, erts_thr_id2port_sflgs), OTP-29.1.1.
-    pub(crate) fn id2port_sflgs<R>(
-        &self,
-        id: Term,
-        invalid_state: u32,
-        f: impl FnOnce(Port) -> R,
-    ) -> Option<R> {
-        self.lookup_with_unmanaged_refc(id, |handle| {
-            let run = || handle.valid_state(invalid_state).then(|| f(handle));
-            handle.serialized(run)
-        })
-        .flatten()
+    let delay = crate::erts_thr_progress_unmanaged_delay();
+    let handle = port_tab_lookup_in_interval(id)?;
+    if delay.is_managed() {
+        return Some(f(handle));
     }
+    let retained = handle.arc();
+    delay.continue_();
+    Some(f(*retained))
+}
 
-    /// Lookup for port operations that end an unmanaged thread's delay before running.
-    // Port of erts/emulator/beam/erl_port.h (erts_thr_id2port_sflgs, erts_thr_port_lookup) and
-    // erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
-    pub(crate) fn lookup_with_unmanaged_refc<R>(
-        &self,
-        id: Term,
-        f: impl FnOnce(Port) -> R,
-    ) -> Option<R> {
-        if !id.is_port() {
-            return None;
-        }
-        let delay = crate::erts_thr_progress_unmanaged_delay();
-        let handle = self.lookup_in_interval(id)?;
-        if delay.is_managed() {
-            return Some(f(handle));
-        }
-        let retained = handle.arc();
-        delay.continue_();
-        Some(f(*retained))
-    }
+/// Whether port `id` is live.
+pub(crate) fn port_tab_contains(id: Term) -> bool {
+    port_tab_lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |_| ()).is_some()
+}
 
-    /// Whether port `id` is live.
-    pub(crate) fn contains(&self, id: Term) -> bool {
-        self.lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |_| ())
-            .is_some()
-    }
-
-    /// Live ports in table order (`erts_ptab_processes` scan order).
-    pub(crate) fn for_each(&self, mut f: impl FnMut(Port)) {
-        let _delay = crate::erts_thr_progress_unmanaged_delay();
-        for slot in self.ids.table_slots() {
-            if let Some(port) = raw::erts_pix2port(slot) {
-                f(port);
-            }
+/// Live ports in table order (`erts_ptab_processes` scan order).
+pub(crate) fn port_tab_for_each(mut f: impl FnMut(Port)) {
+    let _delay = crate::erts_thr_progress_unmanaged_delay();
+    for slot in erts_port().r.o.tab() {
+        if let Some(port) = raw::erts_pix2port(slot) {
+            f(port);
         }
     }
 }
@@ -186,7 +165,7 @@ pub(crate) fn internal_port_index(id: Term) -> u32 {
 // erl_ptab.h (erts_ptab_id2data), OTP-29.1.1.
 pub(crate) fn internal_port_data(id: Term) -> u64 {
     debug_assert!(id.is_port());
-    erts_port().ids.layout().pixdata2data(id.tagged_word() >> 4)
+    erts_port().erts_ptab_id2data(id)
 }
 
 fn release_port_name(handle: Port) {
@@ -209,8 +188,8 @@ impl Port {
     /// The distribution entry this port is the controller of, if any
     /// (`erts_prtsd_get(prt, ERTS_PRTSD_DIST_ENTRY)`, read without the port lock).
     pub(crate) fn dist_entry(&self) -> Option<crate::node_tables::DistEntryRef> {
-        crate::node_tables::raw::dist_entry_ref_from_addr(
-            self.prtsd_get(crate::drv::PRTSD_DIST_ENTRY),
+        crate::node_tables::raw::dist_entry_ref_from_ptr(
+            self.prtsd_get(crate::drv::PRTSD_DIST_ENTRY) as *mut crate::node_tables::DistEntry,
         )
     }
 
@@ -317,13 +296,7 @@ pub(crate) fn unsigned_term(term: Term) -> Option<u64> {
     arinsal_arith::big::term_to_uint(term)
 }
 // Port of erts/emulator/beam/io.c:3304 (deliver_result), OTP-29.1.1.
-fn deliver_result(
-    scheduler: &Scheduler,
-    port: Term,
-    to: Pid,
-    result: arinsal_term::Atom,
-    trace_scope: Option<Port>,
-) {
+fn deliver_result(port: Term, to: Pid, result: arinsal_term::Atom, trace_scope: Option<Port>) {
     let result = Term::atom(result);
     let deliver = |receiver: Option<&crate::ProcRef>| {
         if let Some(scope) = trace_scope
@@ -343,23 +316,16 @@ fn deliver_result(
             drop(hp);
         }
     };
-    if scheduler
-        .with_proc_lookup_raw(to, |receiver| {
-            let state = receiver.proc_state().read_acqb();
-            deliver((!state.intersects(crate::psflg::EXITING)).then_some(receiver));
-        })
-        .is_none()
-    {
+    if io::with_port_receiver(to, |receiver| deliver(Some(receiver))).is_none() {
         deliver(None);
     }
 }
 
 // Port of erts/emulator/beam/io.c:2324 (set_port_connected), OTP-29.1.1.
 fn connected_message(handle: Port, to: Pid, deliver: bool) {
-    let scheduler = handle.scheduler();
     let connected = arinsal_term::atoms::CONNECTED;
     if deliver {
-        deliver_result(scheduler, handle.id(), to, connected, Some(handle));
+        deliver_result(handle.id(), to, connected, Some(handle));
     } else if crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND) {
         let mut hp = [0; 3];
         let message = arinsal_term::raw::Uninit::from(&mut hp[..])
@@ -537,7 +503,7 @@ fn send_open_reply(handle: Port, result: Result<(), Term>) {
             errno
         }
     };
-    drv_sig::port_sched_op_reply(handle.scheduler(), opener, port_term, reference, result);
+    drv_sig::port_sched_op_reply(opener, port_term, reference, result);
 }
 
 /// Initialize the port table and linked-in drivers before the first port opens.
@@ -560,9 +526,7 @@ pub(crate) fn erts_init_io(
         }
     }
     let port_tab_size = port_tab_size.clamp(ERTS_MIN_PORTS, ERTS_MAX_PORTS);
-    let layout = PtabLayout::new(port_tab_size as u32);
-    arinsal_term::ptab::set_port_table_layout(layout);
-    ERTS_PORT.init(init_port_table(layout, legacy_port_tab));
+    ERTS_PORT.init(init_port_table(port_tab_size as u32, legacy_port_tab));
     crate::drv::io::init_static_drivers();
 }
 
@@ -737,16 +701,8 @@ fn suspend_on_busy(p: &mut crate::CP<'_>, handle: Port, drv: &crate::drv::Port) 
 /// Port of erts/emulator/beam/io.c:5527 (driver_report_exit): `{Port, {exit_status, Status}}`
 /// to the connected process.
 pub(crate) fn driver_report_exit(handle: Port, id: Term, status: i64) {
-    let scheduler = handle.scheduler();
     let to = handle.owner_pid();
-    scheduler.with_proc_lookup_raw(to, |receiver| {
-        if receiver
-            .proc_state()
-            .read_acqb()
-            .intersects(crate::psflg::EXITING)
-        {
-            return;
-        }
+    io::with_port_receiver(to, |receiver| {
         let build = |heap: &mut MessageHeapBuilder<'_>| {
             let mut builder = TermBuilder::new(heap);
             let event = builder.tuple2(
@@ -788,7 +744,7 @@ pub(crate) fn resolved_port_term(process: &Process, term: Term) -> Option<Term> 
 }
 
 pub(crate) fn is_live(id: Term) -> bool {
-    erts_port().contains(id)
+    crate::port::port_tab_contains(id)
 }
 
 /// The synchronous or asynchronous lookup mask for `do_send`.
@@ -837,12 +793,11 @@ pub(crate) fn port_get_data(p: &mut crate::CP<'_>, port: Term) -> Term {
         return Term::NON_VALUE;
     };
     let heap = p.heap_mut();
-    let value = erts_port()
-        .lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-            let mut heap = arinsal_term::ProcessHeapHandle(heap);
-            handle.f_data().copy_term(&mut heap).ok()
-        })
-        .flatten();
+    let value = crate::port::port_tab_lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+        let mut heap = arinsal_term::ProcessHeapHandle(heap);
+        handle.f_data().copy_term(&mut heap).ok()
+    })
+    .flatten();
     value.unwrap_or_else(|| {
         p.heap_mut().abi.exc.freason = arinsal_term::exc::EXC_BADARG;
         Term::NON_VALUE
@@ -855,23 +810,22 @@ pub(crate) fn port_set_data(p: &mut crate::CP<'_>, port: Term, data: Term) -> Te
         p.heap_mut().abi.exc.freason = arinsal_term::exc::EXC_BADARG;
         return Term::NON_VALUE;
     };
-    let value = erts_port()
-        .lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-            let new_data = if let Some(word) = port_data_word(data) {
-                word
-            } else {
-                let size = arinsal_term::size_object(data);
-                raw::new_data_word(data, size).ok()?
-            };
-            let old_data = handle.f_data().swap(new_data);
-            if old_data == 0 {
-                raw::retire_data(handle.f_data().swap(0));
-                return None;
-            }
-            raw::retire_data(old_data);
-            Some(Term::atom(arinsal_term::atoms::TRUE))
-        })
-        .flatten();
+    let value = crate::port::port_tab_lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+        let new_data = if let Some(word) = port_data_word(data) {
+            word
+        } else {
+            let size = arinsal_term::size_object(data);
+            raw::new_data_word(data, size).ok()?
+        };
+        let old_data = handle.f_data().swap(new_data);
+        if old_data == 0 {
+            raw::retire_data(handle.f_data().swap(0));
+            return None;
+        }
+        raw::retire_data(old_data);
+        Some(Term::atom(arinsal_term::atoms::TRUE))
+    })
+    .flatten();
     value.unwrap_or_else(|| {
         p.heap_mut().abi.exc.freason = arinsal_term::exc::EXC_BADARG;
         Term::NON_VALUE
@@ -885,8 +839,7 @@ pub(crate) fn port_control(p: &mut crate::CP<'_>, port: Term, op: Term, data: Te
     let Some(id) = port_id(p.process(), port) else {
         return Term::atom(arinsal_term::atoms::BADARG);
     };
-    erts_port()
-        .lookup_raw(id, |handle| driver_control(p, caller, &handle, op, data))
+    crate::port::port_tab_lookup_raw(id, |handle| driver_control(p, caller, &handle, op, data))
         .unwrap_or_else(|| Term::atom(arinsal_term::atoms::BADARG))
 }
 
@@ -895,13 +848,12 @@ pub(crate) fn port_call(p: &mut crate::CP<'_>, port: Term, op: Term, data: Term)
     let Some(id) = port_id(p.process(), port) else {
         return Term::atom(arinsal_term::atoms::BADARG);
     };
-    let result = erts_port()
-        .lookup_raw(id, |handle| {
-            let op = op.as_small().and_then(|n| u32::try_from(n).ok())?;
-            let drv = handle;
-            Some(drv_sig::call(p, handle, drv, op, data))
-        })
-        .flatten();
+    let result = crate::port::port_tab_lookup_raw(id, |handle| {
+        let op = op.as_small().and_then(|n| u32::try_from(n).ok())?;
+        let drv = handle;
+        Some(drv_sig::call(p, handle, drv, op, data))
+    })
+    .flatten();
     result.unwrap_or_else(|| Term::atom(arinsal_term::atoms::BADARG))
 }
 
@@ -971,7 +923,7 @@ pub(crate) fn port_command(p: &mut crate::CP<'_>, port: Term, data: Term, args: 
             crate::natives::erl_bif_port::PortExiting::Error,
         );
     };
-    erts_port().with_lookup(id, |handle| {
+    crate::port::port_tab_with_lookup(id, |handle| {
         let Some(handle) = handle else {
             return crate::natives::erl_bif_port::after_port_return(
                 p,
@@ -1069,13 +1021,7 @@ fn terminate_port(handle: Port) {
         raw::release_and_flush_exit(&drv);
     }
     if send_closed {
-        deliver_result(
-            handle.scheduler(),
-            handle.id(),
-            connected,
-            arinsal_term::atoms::CLOSED,
-            None,
-        );
+        deliver_result(handle.id(), connected, arinsal_term::atoms::CLOSED, None);
     }
 }
 
@@ -1157,7 +1103,7 @@ pub(crate) fn erts_deliver_port_exit(
 // Port of erts/emulator/beam/erl_bif_port.c:233 (erts_internal_port_close_1), OTP-29.1.1.
 pub(crate) fn port_close(p: &mut crate::CP<'_>, caller: Pid, port: Term) -> Term {
     let result = port_id(p.process(), port).and_then(|id| {
-        erts_port().lookup_raw(id, |handle| {
+        crate::port::port_tab_lookup_raw(id, |handle| {
             let drv = handle;
             // The `{Caller, close}` receive trace is emitted when the exit signal executes
             // (drv_sig::exit, io.c:2196 call_deliver_port_exit).
@@ -1183,8 +1129,7 @@ pub(crate) fn exit_port(p: &mut crate::CP<'_>, port: Term, reason: Term) -> bool
     }
     // `kill` reaches links as `killed` in erts_deliver_port_exit (io.c:3854).
     let _delay = crate::erts_thr_progress_unmanaged_delay();
-    erts_port()
-        .erts_port_lookup(port, send_invalid_state())
+    crate::port::port_tab_erts_port_lookup(port, send_invalid_state())
         .map(|handle| {
             let Some(caller) = p.process().self_pid() else {
                 return false;
@@ -1203,16 +1148,15 @@ pub(crate) fn connect(p: &mut crate::CP<'_>, port: Term, pid: Term) -> Term {
     };
     let from = p.process().self_pid().expect("a port caller has a pid");
     let to = Pid::from_term(pid);
-    erts_port()
-        .lookup_raw(id, |handle| {
-            let drv = handle;
-            match drv_sig::connect(p, handle, drv, false, from, to, true) {
-                PortOp::Done => Term::atom(arinsal_term::atoms::TRUE),
-                PortOp::Scheduled(Some(reference)) => drv_sig::reference_term(p, reference),
-                _ => badarg,
-            }
-        })
-        .unwrap_or(badarg)
+    crate::port::port_tab_lookup_raw(id, |handle| {
+        let drv = handle;
+        match drv_sig::connect(p, handle, drv, false, from, to, true) {
+            PortOp::Done => Term::atom(arinsal_term::atoms::TRUE),
+            PortOp::Scheduled(Some(reference)) => drv_sig::reference_term(p, reference),
+            _ => badarg,
+        }
+    })
+    .unwrap_or(badarg)
 }
 
 // Port of erts/emulator/beam/io.c:2324 (set_port_connected), OTP-29.1.1.
@@ -1265,15 +1209,13 @@ fn set_port_connected(handle: Port, bang: bool, from: Pid, to: Option<Pid>) -> b
 /// Port of erts/emulator/beam/bif.c (link_1 for a port): the calling process updates
 /// its own link tree first, then the port gets the signal.
 pub(crate) fn link(p: &mut crate::CP<'_>, id: Term, pid: Pid) -> bool {
-    erts_port()
-        .lookup_raw(id, |handle| drv_sig::link(p, handle, pid))
-        .unwrap_or(false)
+    crate::port::port_tab_lookup_raw(id, |handle| drv_sig::link(p, handle, pid)).unwrap_or(false)
 }
 
 /// Start a process-originated port unlink and keep its id in the process link.
 // Port of erts/emulator/beam/bif.c (unlink_1, internal port), OTP-29.1.1.
 pub(crate) fn unlink(p: &mut crate::CP<'_>, port: Term, pid: Pid) -> Option<Term> {
-    erts_port().with_lookup(port, |handle| {
+    crate::port::port_tab_with_lookup(port, |handle| {
         let (links, heap, psd) = p.links_rootset_mut();
         let mut link = links.get_mut(port)?;
         if link.view().unlinking() != 0 {
@@ -1347,7 +1289,7 @@ fn unlink_proc(handle: Port, pid: Pid) {
 // io.c (erts_port_unlink_ack), OTP-29.1.1.
 pub(crate) fn unlink_ack(p: &mut crate::CP<'_>, pid: Pid, mut operation: UnlinkOp) {
     let (port, _) = operation.fields();
-    erts_port().lookup_raw(port, |handle| {
+    crate::port::port_tab_lookup_raw(port, |handle| {
         if !handle.live() {
             return;
         }
@@ -1375,7 +1317,7 @@ pub(crate) fn demonitor_port(
     port_id: Term,
     origin: crate::proc_create::ProcessMonitor,
 ) {
-    erts_port().lookup_port(port_id, crate::drv::SFLGS_DEAD, |handle| {
+    crate::port::port_tab_lookup_port(port_id, crate::drv::SFLGS_DEAD, |handle| {
         drv_sig::demonitor(p, handle, handle, origin);
     });
 }
@@ -1383,21 +1325,20 @@ pub(crate) fn demonitor_port(
 /// Port of erts/emulator/beam/erl_nif.c:1097 (enif_port_command): `erts_port_output_async`
 /// of `data` on behalf of `from`; `false` when the port is gone.
 pub(crate) fn nif_port_command(port: Term, from: Pid, data: Term) -> bool {
-    erts_port()
-        .lookup_with_unmanaged_refc(port, |handle| {
-            if !handle.valid_state(send_invalid_state()) {
-                return false;
-            }
-            if drv_sig::output_async(from, handle, data).is_some() {
-                return true;
-            }
-            crate::utils::erts_send_error_to_logger_nogl(&format!(
-                "Bad value on output port '{}'\n",
-                handle.port_name()
-            ));
-            false
-        })
-        .unwrap_or(false)
+    crate::port::port_tab_lookup_with_unmanaged_refc(port, |handle| {
+        if !handle.valid_state(send_invalid_state()) {
+            return false;
+        }
+        if drv_sig::output_async(from, handle, data).is_some() {
+            return true;
+        }
+        crate::utils::erts_send_error_to_logger_nogl(&format!(
+            "Bad value on output port '{}'\n",
+            handle.port_name()
+        ));
+        false
+    })
+    .unwrap_or(false)
 }
 
 /// Suspend `process` on the busy port if it is still busy.
@@ -1467,8 +1408,7 @@ pub(crate) fn port_info(p: &mut crate::CP<'_>, port: Term, item: Option<Term>) -
         }
         (false, None) => return Term::atom(arinsal_term::atoms::BADARG),
     };
-    erts_port()
-        .lookup_raw(id, |handle| drv_sig::info(p, handle, item))
+    crate::port::port_tab_lookup_raw(id, |handle| drv_sig::info(p, handle, item))
         .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED))
 }
 

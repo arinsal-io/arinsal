@@ -222,7 +222,7 @@ fn print_current_process_info(
     let current = esdp.current_process();
     let Some(p) = current.as_ref().map(super::ProcPtr::process).filter(|p| {
         // !ERTS_IS_PROC_SENSITIVE(p)
-        !crate::trace::is_sensitive(p, p.pid())
+        !crate::trace::is_sensitive(p)
     }) else {
         erts_printf_buf(to, b"\n");
         return Ok(());

@@ -527,7 +527,7 @@ impl ProcRef {
     // locks locked */`) and :12535 (erl_create_process: "All proc locks are locked by this
     // thread" while the fields are initialized), OTP-29.1.1.
     pub(crate) fn alloc_process(
-        ptab: &crate::erl_ptab::ErtsPTab,
+        ptab: &arinsal_term::ptab::ErtsPTab,
         run_queue: *mut arinsal_term::ErtsRunQueueHead,
         state: arinsal_term::PsFlg,
     ) -> Option<Self> {
@@ -1031,21 +1031,14 @@ pub(crate) fn p_flags(p: ProcPtr) -> arinsal_term::PFlags {
 }
 
 // Port of erts/emulator/beam/erl_process.h (erts_proc_lookup_raw), OTP-29.1.1.
-/// Index the process table directly, test the slot, and compare `common.id` before borrowing.
+/// Test the process table slot and compare `common.id` before borrowing.
 #[inline(always)]
 pub(crate) fn with_slot_managed_word<R>(
-    base: usize,
-    pix: usize,
+    slot: &AtomicPtr<()>,
     id: u64,
     f: impl FnOnce(&ProcRef) -> R,
 ) -> Option<R> {
-    let slot = (base as *const u8)
-        .wrapping_add(pix * std::mem::size_of::<AtomicPtr<()>>())
-        .cast::<AtomicPtr<()>>();
-    // SAFETY: `erts_proc().process_slots` points into its owned, contiguous pointer table;
-    // `pix` is masked by the table's `pix_mask`, and thread progress keeps the table and slot
-    // allocation alive for this managed lookup.
-    let raw = unsafe { &*slot }.load(Ordering::Acquire).cast::<Process>();
+    let raw = slot.load(Ordering::Acquire).cast::<Process>();
     if raw.is_null() {
         return None;
     }

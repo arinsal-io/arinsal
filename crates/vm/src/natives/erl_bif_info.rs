@@ -445,8 +445,8 @@ pub(crate) extern "C" fn is_process_alive_1(
 fn is_this_node_external_pid(term: Term) -> bool {
     !term.is_pid()
         && arinsal_term::raw::pid_node_name(term).is_some()
-        && arinsal_term::raw::external_dist_entry_addr(term)
-            == Some(arinsal_term::this_node_dist_entry_addr())
+        && arinsal_term::raw::external_dist_entry(term).map(std::ptr::NonNull::as_ptr)
+            == Some(arinsal_term::erts_this_dist_entry())
 }
 
 #[cold]
@@ -652,9 +652,12 @@ pub(crate) extern "C" fn erts_internal_is_system_process_1(
 ) -> Term {
     let [target] = crate::bif_table::bif_args::<1>(reg);
     if let Some(pid) = Pid::from_term(target) {
-        let is_system = crate::erl_process::erts_scheduler_if_started()
-            .and_then(|scheduler| scheduler.static_flags(pid))
-            .is_some_and(|flags| flags.intersects(crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC));
+        // `rp = erts_proc_lookup(BIF_ARG_1)`; `rp->static_flags & ERTS_STC_FLG_SYSTEM_PROC`.
+        let is_system = crate::erl_process::proc_tab_lookup(pid, |rp| {
+            rp.static_flags()
+                .intersects(crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC)
+        })
+        .unwrap_or(false);
         return Term::atom(if is_system { atoms::TRUE } else { atoms::FALSE });
     }
     if is_this_node_external_pid(target) {

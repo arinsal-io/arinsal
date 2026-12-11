@@ -29,10 +29,12 @@ unsafe impl Send for ErtsDistExternalData<'_> {}
 
 /// `extp..ext_endp` of an `ErtsDistExternalData`.
 pub(crate) fn data_ext<'d>(extp: *const u8, ext_endp: *const u8) -> &'d [u8] {
+    // SAFETY: the input or its counted Binary keeps both pointers in the same live allocation.
+    let len = unsafe { ext_endp.offset_from_unsigned(extp) };
     // SAFETY: `ErtsDistExternalData` keeps `extp <= ext_endp` within one allocation: the input
     // buffer its lifetime borrows, or the Binary its counted `binp` keeps; the caller ties the
     // result to a borrow of that data.
-    unsafe { std::slice::from_raw_parts(extp, ext_endp.offset_from_unsigned(extp)) }
+    unsafe { std::slice::from_raw_parts(extp, len) }
 }
 
 impl ErtsDistExternalData<'_> {
@@ -145,7 +147,7 @@ impl DistEntryRef {
     /// `erts_ref_dist_entry(dep)` for the copy.
     // Port of erts/emulator/beam/external.c (erts_make_dist_ext_copy), OTP-29.1.1.
     pub fn retain(dep: &DistEntryHead) -> Self {
-        crate::raw::ref_dist_entry(std::ptr::from_ref(dep) as usize);
+        crate::raw::ref_dist_entry(NonNull::from(dep));
         Self(NonNull::from(dep))
     }
 
@@ -158,7 +160,7 @@ impl DistEntryRef {
 impl Drop for DistEntryRef {
     // Port of erts/emulator/beam/external.c (erts_free_dist_ext_copy), OTP-29.1.1.
     fn drop(&mut self) {
-        crate::raw::deref_dist_entry(self.0.as_ptr() as usize);
+        crate::raw::deref_dist_entry(self.0);
     }
 }
 
@@ -172,7 +174,7 @@ pub struct DistExtCopy<'a> {
     flags: u32,
     connection_id: u32,
     heap_size: isize,
-    pub(crate) attab: &'a [Atom],
+    attab: &'a ErtsAtomTranslationTable,
 }
 
 impl<'a> DistExtCopy<'a> {
@@ -188,7 +190,7 @@ impl<'a> DistExtCopy<'a> {
             flags: edep.flags(),
             connection_id: edep.connection_id,
             heap_size: edep.heap_size(),
-            attab: edep.attab.atoms(),
+            attab: &edep.attab,
         }
     }
 
@@ -196,7 +198,7 @@ impl<'a> DistExtCopy<'a> {
     /// reserves.
     // Port of erts/emulator/beam/external.c (erts_dist_ext_size), OTP-29.1.1.
     pub fn words(&self) -> Option<usize> {
-        dist_ext_words(self.attab.len(), self.data.frag_id)
+        dist_ext_words(self.attab.size(), self.data.frag_id)
     }
 }
 
@@ -213,10 +215,10 @@ impl<A: ?Sized> Drop for ExternalHeader<A> {
     // Port of erts/emulator/beam/external.c (erts_free_dist_ext_copy), OTP-29.1.1.
     fn drop(&mut self) {
         if let Some(dep) = self.edep.dep {
-            crate::raw::deref_dist_entry(dep.as_ptr() as usize);
+            crate::raw::deref_dist_entry(dep);
         }
         let data = data_array_mut(self.edep.data);
-        let frags = data[0].frag_id as usize;
+        let frags = usize::from_ne_bytes(data[0].frag_id.to_ne_bytes());
         for slot in &mut data[..frags] {
             slot.release_binary();
         }
@@ -238,7 +240,7 @@ impl ExternalHeader {
         destination: NonNull<u64>,
         copy: DistExtCopy<'_>,
     ) -> NonNull<ExternalHeader> {
-        let size = copy.attab.len();
+        let size = copy.attab.size();
         let slots = usize::try_from(copy.data.frag_id).expect("a reserved data[] size");
         assert!(slots >= 1, "a copy has data[0]");
         let tail = destination
@@ -247,30 +249,44 @@ impl ExternalHeader {
             .cast::<ErtsDistExternalData<'static>>();
         let header = ptr::slice_from_raw_parts_mut(destination.as_ptr().cast::<Atom>(), size)
             as *mut ExternalHeader;
-        // SAFETY: the caller guarantees the destination, sized for `size` atoms and the
-        // `slots` `data[]` slots; every field is written once before publication.
-        unsafe {
-            tail.write(copy.data.frag());
-            for index in 1..slots {
-                tail.add(index).write(ErtsDistExternalData::zeroed());
-            }
-            let edep = ptr::addr_of_mut!((*header).edep);
-            ptr::addr_of_mut!((*edep).dep).write(copy.dep.map(DistEntryRef::into_head));
-            ptr::addr_of_mut!((*edep).data).write(NonNull::new_unchecked(
-                ptr::slice_from_raw_parts_mut(tail, slots),
-            ));
-            ptr::addr_of_mut!((*edep).data_owner).write(std::marker::PhantomData);
-            ptr::addr_of_mut!((*edep).flags).write(copy.flags);
-            ptr::addr_of_mut!((*edep).connection_id).write(copy.connection_id);
-            ptr::addr_of_mut!((*edep).heap_size).write(copy.heap_size);
-            ptr::addr_of_mut!((*edep).mld).write(copy.mld);
-            let attab = ptr::addr_of_mut!((*edep).attab);
-            ptr::addr_of_mut!((*attab).size).write(size as u32);
-            ptr::addr_of_mut!((*attab).atom)
-                .cast::<Atom>()
-                .copy_from_nonoverlapping(copy.attab.as_ptr(), size);
-            NonNull::new_unchecked(header)
+        // SAFETY: the caller reserved the first data slot in the destination.
+        unsafe { tail.write(copy.data.frag()) };
+        for index in 1..slots {
+            // SAFETY: the caller reserved every remaining data slot in the destination.
+            unsafe {
+                tail.wrapping_add(index)
+                    .write(ErtsDistExternalData::zeroed())
+            };
         }
+        // SAFETY: the caller reserved the aligned descriptor including its trailing atoms.
+        let edep = unsafe { &raw mut (*header).edep };
+        let data = ptr::slice_from_raw_parts_mut(tail, slots);
+        // SAFETY: tail comes from the live descriptor allocation and cannot be null.
+        let data = unsafe { NonNull::new_unchecked(data) };
+        macro_rules! write_field {
+            ($base:expr, $field:ident, $value:expr) => {{
+                // SAFETY: the caller reserved this field in the unpublished descriptor.
+                let slot = unsafe { &raw mut (*$base).$field };
+                // SAFETY: we initialize this field before publishing the descriptor.
+                unsafe { slot.write($value) };
+            }};
+        }
+        write_field!(edep, dep, copy.dep.map(DistEntryRef::into_head));
+        write_field!(edep, data, data);
+        write_field!(edep, data_owner, std::marker::PhantomData);
+        write_field!(edep, flags, copy.flags);
+        write_field!(edep, connection_id, copy.connection_id);
+        write_field!(edep, heap_size, copy.heap_size);
+        write_field!(edep, mld, copy.mld);
+        // SAFETY: the descriptor contains the translation table at this field.
+        let attab = unsafe { &raw mut (*edep).attab };
+        write_field!(attab, size, copy.attab.size);
+        // SAFETY: the table's trailing atoms are part of the reserved allocation.
+        let atoms = unsafe { &raw mut (*attab).atom }.cast::<Atom>();
+        // SAFETY: source atoms are initialized and the distinct destination has room for all.
+        unsafe { atoms.copy_from_nonoverlapping(copy.attab.atoms().as_ptr(), size) };
+        // SAFETY: header is derived from the caller's non-null destination.
+        unsafe { NonNull::new_unchecked(header) }
     }
 
     /// The initialized descriptor at `thin`, sized by its `attab.size`.
@@ -383,8 +399,10 @@ pub(crate) fn get_dist_ext_at<'a>(
     header: NonNull<HeapFragment>,
     skip: usize,
 ) -> &'a mut ExternalHeader {
-    // SAFETY: the contract above.
-    unsafe { ExternalHeader::at(dist_ext_ptr_at(header, skip)).as_mut() }
+    // SAFETY: the caller identifies an initialized descriptor at this offset.
+    let mut external = unsafe { ExternalHeader::at(dist_ext_ptr_at(header, skip)) };
+    // SAFETY: the caller owns the live descriptor exclusively.
+    unsafe { external.as_mut() }
 }
 
 /// `erts_free_dist_ext_copy(erts_get_dist_ext(hfrag))`.
@@ -399,12 +417,10 @@ pub(crate) fn free_dist_ext_copy(header: NonNull<HeapFragment>) {
 ///
 /// Contract: as [`get_dist_ext_at`]; the descriptor is not used again.
 pub(crate) fn free_dist_ext_copy_at(header: NonNull<HeapFragment>, skip: usize) {
-    // SAFETY: the contract above: drop the initialized descriptor exactly once.
-    unsafe {
-        ExternalHeader::at(dist_ext_ptr_at(header, skip))
-            .as_ptr()
-            .drop_in_place()
-    };
+    // SAFETY: the caller identifies an initialized descriptor at this offset.
+    let external = unsafe { ExternalHeader::at(dist_ext_ptr_at(header, skip)) };
+    // SAFETY: the caller owns the descriptor and drops it exactly once.
+    unsafe { external.as_ptr().drop_in_place() };
 }
 
 /// `dist_ext_size` plus the 8-byte alignment of `data[]`: the bytes before the `data[]` slots
@@ -526,10 +542,9 @@ impl Drop for DistExtFragment {
     // Port of erts/emulator/beam/erl_message.c (erts_cleanup_messages: erts_free_dist_ext_copy
     // and free_message_buffer), OTP-29.1.1.
     fn drop(&mut self) {
-        // SAFETY: drop the initialized descriptor exactly once, before releasing its storage.
-        unsafe {
-            self.edep.as_ptr().drop_in_place();
-            ManuallyDrop::drop(&mut self.fragment);
-        }
+        // SAFETY: this fragment owns the initialized descriptor within its live storage.
+        unsafe { self.edep.as_ptr().drop_in_place() };
+        // SAFETY: this is the only owner of the fragment, and its descriptor is already dropped.
+        unsafe { ManuallyDrop::drop(&mut self.fragment) };
     }
 }

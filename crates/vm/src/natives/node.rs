@@ -57,77 +57,73 @@ fn setnode(
     if name == "nonode@nohost" || node_tables::is_alive() || !node_tables::is_node_name(name) {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
-    let Some(net_kernel) = crate::register::whereis_proc_str("net_kernel") else {
+    // Check that all trap functions are defined: `dmonitor_node_trap->dispatch.addresses[0]`.
+    if crate::dist::dmonitor_node_trap().address(0) == 0 {
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
+    }
+    let Some(am_net_kernel) = global_atoms().get("net_kernel") else {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
-        return erts_bif_prep_error(p, exc::EXC_UNDEF);
+    use crate::erl_process::process_lock::{ERTS_P2P_FLG_INC_REFC, ERTS_PROC_LOCK_MAIN};
+    let Some(net_kernel) = crate::register::erts_whereis_process(
+        Some(p.proc_ptr()),
+        ERTS_PROC_LOCK_MAIN,
+        am_net_kernel,
+        0,
+        ERTS_P2P_FLG_INC_REFC,
+    ) else {
+        return erts_bif_prep_error(p, exc::EXC_BADARG);
     };
-    // erts_thr_progress_block() .. erts_thr_progress_unblock() (dist.c:5018,5058): no managed
-    // thread reads the node identity while it changes.
+    // `erts_proc_dec_refc(net_kernel)` on every return.
+    let net_kernel = net_kernel.adopt_pid2proc_refc();
     let mut success = false;
-    let Some(me) = p.process().self_pid() else {
-        return erts_bif_prep_error(p, exc::EXC_BADARG);
-    };
-    esdp.with_thread_progress_blocked(|| {
-        let exiting = scheduler
-            .with_proc_state(net_kernel, |state| {
-                state.read_acqb().intersects(crate::psflg::EXITING)
-            })
-            .unwrap_or(true);
-        // `net_kernel->flags` with net_kernel's locks held (dist.c:5043-5046): the caller's own
-        // flags when net_kernel calls, else net_kernel's under its main lock (free while thread
-        // progress is blocked).
-        // `!ERTS_PROC_IS_EXITING(net_kernel) && !ERTS_PROC_GET_DIST_ENTRY(net_kernel)`.
-        let mut set_distribution = |target: &mut crate::CP<'_>| {
-            if exiting
-                || crate::proc_create::raw::erts_psd_get::<node_tables::DistEntry>(
-                    target.process().psd(),
-                    crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
-                )
-                .is_some()
-            {
-                return false;
+    // erts_proc_unlock(BIF_P, MAIN); erts_thr_progress_block() .. erts_thr_progress_unblock();
+    // erts_proc_lock(BIF_P, MAIN) (dist.c:5014-5061): no managed thread runs a process or
+    // reads the node identity while it changes.
+    crate::erl_process::erts_thr_progress_block_with_main_released(esdp, || {
+        success = !net_kernel
+            .proc_state()
+            .read_acqb()
+            .intersects(crate::psflg::EXITING)
+            && crate::proc_create::raw::erts_psd_get_ptr(
+                net_kernel.psd(),
+                crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
+            )
+            .is_null();
+        if !success {
+            return;
+        }
+        // Port of dist.c:5024-5035 (setnode_2): avoid reusing a creation while external
+        // identifiers for that incarnation still exist.
+        loop {
+            creation = creation.max(4);
+            match arinsal_term::find_node_refc(sysname, creation) {
+                None | Some(0) => break,
+                Some(_) => creation = creation.wrapping_add(1),
             }
-            // Port of dist.c:5024-5035 (setnode_2): avoid reusing a creation while external
-            // identifiers for that incarnation still exist.
-            loop {
-                creation = creation.max(4);
-                match arinsal_term::find_node_refc(sysname, creation) {
-                    None | Some(0) => break,
-                    Some(_) => creation = creation.wrapping_add(1),
-                }
-            }
-            node_tables::inc_no_nodes();
-            node_tables::set_this_node(sysname, creation);
-            node_tables::set_alive(true);
-            // F_DISTRIBUTION: the exit of net_kernel runs erts_do_net_exits (dist.c:5045) on
-            // its dist entry, the new erts_this_dist_entry.
-            target.heap_mut().set_flag(pflags::F_DISTRIBUTION, true);
+        }
+        node_tables::inc_no_nodes();
+        node_tables::set_this_node(sysname, creation);
+        node_tables::set_alive(true);
+        node_tables::send_nodes_mon_msgs(
+            Term::atom(atoms::NODEUP),
+            Term::atom(sysname),
+            u32::MAX,
+            Term::atom(atoms::VISIBLE),
+            Term::NIL,
+        );
+        net_kernel.with_all_locks(|net_kernel| {
+            // F_DISTRIBUTION: the exit of net_kernel runs erts_do_net_exits on its dist
+            // entry, the new erts_this_dist_entry.
+            net_kernel.heap_mut().set_flag(pflags::F_DISTRIBUTION, true);
             crate::proc_create::raw::erts_psd_set_dist_entry(
-                target.psd_mut(),
+                net_kernel.psd_mut(),
                 crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
                 node_tables::erts_this_dist_entry(),
             );
-            true
-        };
-        success = if net_kernel == me {
-            set_distribution(p)
-        } else {
-            scheduler
-                .try_with_task(net_kernel, |task| set_distribution(task))
-                .unwrap_or(false)
-        };
-        if success {
-            node_tables::send_nodes_mon_msgs(
-                Term::atom(atoms::NODEUP),
-                Term::atom(sysname),
-                u32::MAX,
-                Term::atom(atoms::VISIBLE),
-                Term::NIL,
-            );
-        }
+        });
     });
+    drop(net_kernel);
     if !success {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }

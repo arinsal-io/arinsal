@@ -21,8 +21,10 @@ pub(crate) fn hxnode(nodes: &[HxNode], index: usize) -> &HxNode {
 
 // Port of erts/emulator/beam/erl_map.c (hxnodecmp), OTP-29.1.1.
 pub(crate) fn node_cmp_hash(a: *const HxNode, b: *const HxNode) -> i32 {
-    // SAFETY: qsort passes two initialized records from its live HxNode array.
-    let (a_hx, b_hx) = unsafe { ((*a).hx, (*b).hx) };
+    // SAFETY: qsort passes initialized records from its live HxNode array.
+    let a_hx = unsafe { (*a).hx };
+    // SAFETY: both qsort inputs are live for the comparison.
+    let b_hx = unsafe { (*b).hx };
     if a_hx < b_hx {
         1
     } else if a_hx == b_hx {
@@ -34,9 +36,16 @@ pub(crate) fn node_cmp_hash(a: *const HxNode, b: *const HxNode) -> i32 {
 
 // Port of erts/emulator/beam/erl_map.c (hxnodecmpkey), OTP-29.1.1.
 pub(crate) fn node_cmp_key(a: *const HxNode, b: *const HxNode) -> i32 {
-    // SAFETY: qsort passes two initialized leaf records from its live HxNode array.
-    let (a_val, b_val) = unsafe { ((*a).val, (*b).val) };
-    crate::cmp_exact(crate::hamt::leaf_key(a_val), crate::hamt::leaf_key(b_val)).signum() as i32
+    // SAFETY: qsort passes initialized leaf records from its live HxNode array.
+    let a_val = unsafe { (*a).val };
+    // SAFETY: both qsort inputs are live for the comparison.
+    let b_val = unsafe { (*b).val };
+    let comparison = crate::cmp_exact(crate::hamt::leaf_key(a_val), crate::hamt::leaf_key(b_val));
+    match comparison.cmp(&0) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
 }
 
 // Port of erts/emulator/beam/utils.c (erts_qsort_swap), OTP-29.1.1.
@@ -116,7 +125,8 @@ impl<'h> HashMapNode<'h> {
     /// The map size from a head node (`hashmap_size`).
     #[inline(always)]
     pub fn map_size(&self) -> Option<usize> {
-        self.is_head().then(|| boxed_word(self.term, 1) as usize)
+        self.is_head()
+            .then(|| usize::try_from(boxed_word(self.term, 1)).expect("map head size is Uint"))
     }
 
     /// Interpret a HAMT child if it is a leaf (`is_list` then `list_val`).
@@ -164,8 +174,9 @@ pub unsafe fn boxed_object_words(header: Header, ptr: *const u64) -> usize {
     match header.thing_subtag() {
         MAP => {
             if header.map_kind() == MAP_HEADER_TAG_FLATMAP_HEAD {
-                // SAFETY: a live flatmap has its size in word 1.
-                payload += unsafe { *ptr.add(1) } as usize + 1;
+                let size = ptr.wrapping_add(1).cast::<usize>();
+                // SAFETY: word 1 of the live flatmap is its initialized Uint size.
+                payload += unsafe { size.read() } + 1;
             } else {
                 payload += hashmap_child_count(header);
             }
@@ -229,7 +240,8 @@ pub(crate) fn hashmap_iterator_next(stack: &mut WStack<u64, 16>) -> Term {
         if node.is_non_value() {
             return node;
         }
-        let mut index = stack.pop().expect("hashmap iterator index") as usize;
+        let index = stack.pop().expect("hashmap iterator index");
+        let mut index = usize::try_from(index).expect("hashmap iterator index is Uint");
         loop {
             let header = Header::from_bits(boxed_word(node, 0));
             let view = HashMapNode::from_header(node, header);
@@ -311,14 +323,13 @@ impl HxNodeArray {
     #[inline(always)]
     pub fn push(&mut self, node: HxNode) {
         assert!(self.len < self.block.len() / Self::WORDS_PER_NODE);
+        let slot = self
+            .block
+            .as_mut_ptr()
+            .cast::<HxNode>()
+            .wrapping_add(self.len);
         // SAFETY: the next record fits in the exclusively owned, word-aligned block.
-        unsafe {
-            self.block
-                .as_mut_ptr()
-                .cast::<HxNode>()
-                .add(self.len)
-                .write(node)
-        };
+        unsafe { slot.write(node) };
         self.len += 1;
     }
 

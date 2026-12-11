@@ -3,13 +3,14 @@
 //!
 //! `Hash` is an array of bucket-chain heads under a fibonacci slot map, grown at 160% load and
 //! shrunk at 20%. Entries start with a [`HashBucket`], are allocated by the table's
-//! [`HashFunctions`] through `erts_alloc`, and are linked by address, exactly as the C objects
-//! are linked by pointer. It lives in this crate because `erts_bin_free` removes the magic
+//! [`HashFunctions`] through `erts_alloc`, and are linked by `HashBucket *`, exactly as the C
+//! objects are. It lives in this crate because `erts_bin_free` removes the magic
 //! reference table entries (erl_bif_unique.c), which are hash.c entries.
 
 mod raw;
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::typed::{AllocBlock, ErtsAlcType};
 use raw::matches_hash;
@@ -21,13 +22,13 @@ pub type HashValue = u64;
 const MAX_SHIFT: i32 = 64; // ERTS_SIZEOF_TERM * 8
 const FIBONACCI: u64 = 11_400_714_819_323_198_485;
 
-/// `HashBucket` (hash.h): the chain link and the stored hash value. `next` holds the address of
-/// the next entry. Both fields change only under the write lock; they are atomics because lock-free
-/// readers hold shared references to the entries meanwhile.
+/// `HashBucket` (hash.h): the chain link and the stored hash value. `next` is the
+/// `struct hash_bucket *` of the next entry. Both fields change only under the write lock; they
+/// are atomics because lock-free readers hold shared references to the entries meanwhile.
 #[repr(C)]
 #[derive(Debug)]
 pub struct HashBucket {
-    next: AtomicUsize,
+    next: AtomicPtr<HashBucket>,
     hvalue: AtomicU64,
 }
 
@@ -35,7 +36,7 @@ impl HashBucket {
     /// A bucket not yet linked, as `atom_alloc` leaves it before `hash_put` fills it in.
     pub const fn new() -> Self {
         Self {
-            next: AtomicUsize::new(0),
+            next: AtomicPtr::new(std::ptr::null_mut()),
             hvalue: AtomicU64::new(0),
         }
     }
@@ -70,8 +71,9 @@ pub trait HashFunctions {
     fn cmp(&self, tmpl: &Self::Template<'_>, obj: &Self::Entry) -> bool;
     /// `HashFunctions.alloc`: a new pointer-stable entry for the hash table.
     fn alloc(&self, tmpl: &Self::Template<'_>) -> *mut Self::Entry;
-    /// `HashFunctions.free`, called for an unlinked entry under the table's write lock.
-    fn free(&self, addr: usize);
+    /// `HashFunctions.free` (`HFREE_FUN`, `void (*)(void *)`), called for an unlinked entry
+    /// under the table's write lock.
+    fn free(&self, obj: *mut Self::Entry);
 }
 
 /// `hash_get_info` result.
@@ -82,8 +84,8 @@ pub struct HashStats {
     pub depth: i32,
 }
 
-/// `Hash` (hash.h). `bucket` is the address of `1 << (MAX_SHIFT - shift)` chain-head addresses
-/// allocated from `ty`.
+/// `Hash` (hash.h). `bucket` is the address of `1 << (MAX_SHIFT - shift)` chain heads
+/// (`HashBucket *`) allocated from `ty`.
 pub struct Hash {
     meta_alloc: fn(ErtsAlcType, usize) -> usize,
     meta_free: fn(ErtsAlcType, usize, usize),
@@ -174,14 +176,14 @@ impl Hash {
     }
 
     #[inline(always)]
-    fn head(&self, ix: usize) -> usize {
+    fn head(&self, ix: usize) -> *mut HashBucket {
         debug_assert!(ix < self.slots());
         raw::head(self.bucket, ix)
     }
 
-    fn set_head(&mut self, ix: usize, addr: usize) {
+    fn set_head(&mut self, ix: usize, b: *mut HashBucket) {
         debug_assert!(ix < self.slots());
-        raw::set_head(self.bucket, ix, addr)
+        raw::set_head(self.bucket, ix, b)
     }
 
     /// Port of hash.c:43 (hash_get_info).
@@ -192,7 +194,7 @@ impl Hash {
         for ix in 0..size {
             let mut depth = 0;
             let mut b = self.head(ix);
-            while b != 0 {
+            while !b.is_null() {
                 depth += 1;
                 b = bucket_ref(b).next.load(Ordering::Relaxed);
             }
@@ -229,7 +231,7 @@ impl Hash {
     pub fn foreach<E: HashEntry>(&self, mut f: impl FnMut(&E)) {
         for ix in 0..self.slots() {
             let mut b = self.head(ix);
-            while b != 0 {
+            while !b.is_null() {
                 let next = bucket_ref(b).next.load(Ordering::Relaxed);
                 f(entry_ref::<E>(b));
                 b = next;
@@ -239,7 +241,7 @@ impl Hash {
 
     /// Bytes of the bucket array of `hash_table_sz`, without the `Hash` header and name.
     pub fn bucket_bytes(&self) -> usize {
-        self.slots() * std::mem::size_of::<usize>()
+        self.slots() * std::mem::size_of::<*mut HashBucket>()
     }
 
     /// Port of hash.c:187 (rehash).
@@ -257,7 +259,7 @@ impl Hash {
         let old_bucket = std::mem::replace(&mut self.bucket, new_bucket);
         for ix in 0..old_size {
             let mut b = raw::head(old_bucket, ix);
-            while b != 0 {
+            while !b.is_null() {
                 let bucket = bucket_ref(b);
                 let b_next = bucket.next.load(Ordering::Relaxed);
                 let slot = self.slot_of(bucket.hvalue());
@@ -275,7 +277,7 @@ impl Hash {
     pub fn get<F: HashFunctions>(&self, fun: &F, tmpl: &F::Template<'_>) -> Option<&F::Entry> {
         let hval = fun.hash(tmpl);
         let mut b = self.head(self.slot_of(hval));
-        while b != 0 {
+        while !b.is_null() {
             let bucket = bucket_ref(b);
             if matches_hash(bucket, hval) {
                 let obj = entry_ref::<F::Entry>(b);
@@ -288,55 +290,62 @@ impl Hash {
         None
     }
 
-    /// Port of hash.c:235 (hash_put).
-    pub fn put<F: HashFunctions>(&mut self, fun: &F, tmpl: &F::Template<'_>) -> usize {
+    /// Port of hash.c:235 (hash_put): the object matching `tmpl`, made by `fun.alloc` when
+    /// there is none.
+    pub fn put<F: HashFunctions>(&mut self, fun: &F, tmpl: &F::Template<'_>) -> *mut F::Entry {
         let hval = fun.hash(tmpl);
         let ix = self.slot_of(hval);
         let mut b = self.head(ix);
-        while b != 0 {
+        while !b.is_null() {
             let bucket = bucket_ref(b);
             if bucket.hvalue() == hval && fun.cmp(tmpl, entry_ref::<F::Entry>(b)) {
-                return b;
+                return b.cast();
             }
             b = bucket.next.load(Ordering::Relaxed);
         }
-        let addr = fun.alloc(tmpl) as usize;
-        let bucket = bucket_ref(addr);
+        let obj = fun.alloc(tmpl);
+        // `b = (HashBucket*) h->fun.alloc(tmpl)`: the entry starts with its bucket.
+        let b = obj.cast::<HashBucket>();
+        let bucket = bucket_ref(b);
         bucket.hvalue.store(hval, Ordering::Relaxed);
         bucket.next.store(self.head(ix), Ordering::Relaxed);
-        self.set_head(ix, addr);
+        self.set_head(ix, b);
         self.nobjs += 1;
         if self.nobjs > self.grow_threshold {
             self.rehash(true);
         }
-        addr
+        obj
     }
 
     /// Port of hash.c (hash_delete): free every object through `fun`, then the bucket array.
     pub fn delete<F: HashFunctions>(self, fun: &F) {
         for ix in 0..self.slots() {
             let mut b = self.head(ix);
-            while b != 0 {
+            while !b.is_null() {
                 let next = bucket_ref(b).next.load(Ordering::Relaxed);
-                fun.free(b);
+                fun.free(b.cast());
                 b = next;
             }
         }
         (self.meta_free)(self.ty, self.bucket, self.slots());
     }
 
-    /// Port of hash.c (hash_remove): unlink the object matching `tmpl` and return its address,
-    /// without calling `HashFunctions.free`.
-    pub fn remove<F: HashFunctions>(&mut self, fun: &F, tmpl: &F::Template<'_>) -> Option<usize> {
+    /// Port of hash.c (hash_remove): unlink the object matching `tmpl` and return it, without
+    /// calling `HashFunctions.free`.
+    pub fn remove<F: HashFunctions>(
+        &mut self,
+        fun: &F,
+        tmpl: &F::Template<'_>,
+    ) -> Option<NonNull<F::Entry>> {
         let hval = fun.hash(tmpl);
         let ix = self.slot_of(hval);
         let mut b = self.head(ix);
-        let mut prev = 0;
-        while b != 0 {
+        let mut prev: *mut HashBucket = std::ptr::null_mut();
+        while !b.is_null() {
             let bucket = bucket_ref(b);
             let next = bucket.next.load(Ordering::Relaxed);
             if bucket.hvalue() == hval && fun.cmp(tmpl, entry_ref::<F::Entry>(b)) {
-                if prev != 0 {
+                if !prev.is_null() {
                     bucket_ref(prev).next.store(next, Ordering::Relaxed);
                 } else {
                     self.set_head(ix, next);
@@ -345,7 +354,7 @@ impl Hash {
                 if self.nobjs < self.shrink_threshold {
                     self.rehash(false);
                 }
-                return Some(b);
+                return NonNull::new(b.cast());
             }
             prev = b;
             b = next;
@@ -354,21 +363,21 @@ impl Hash {
     }
 
     /// Port of hash.c:262 (hash_erase). The entry is its own template: the object is found by
-    /// address, which is what `cmp(obj, obj)` establishes for unique keys.
-    pub fn erase<F: HashFunctions>(&mut self, fun: &F, addr: usize) {
-        let bucket = bucket_ref(addr);
-        let ix = self.slot_of(bucket.hvalue());
+    /// its pointer, which is what `cmp(obj, obj)` establishes for unique keys.
+    pub fn erase<F: HashFunctions>(&mut self, fun: &F, obj: *mut F::Entry) {
+        let target = obj.cast::<HashBucket>();
+        let ix = self.slot_of(bucket_ref(target).hvalue());
         let mut b = self.head(ix);
-        let mut prev = 0;
-        while b != 0 {
+        let mut prev: *mut HashBucket = std::ptr::null_mut();
+        while !b.is_null() {
             let next = bucket_ref(b).next.load(Ordering::Relaxed);
-            if b == addr {
-                if prev != 0 {
+            if b == target {
+                if !prev.is_null() {
                     bucket_ref(prev).next.store(next, Ordering::Relaxed);
                 } else {
                     self.set_head(ix, next);
                 }
-                fun.free(b);
+                fun.free(obj);
                 self.nobjs -= 1;
                 if self.nobjs < self.shrink_threshold {
                     self.rehash(false);
@@ -390,6 +399,6 @@ pub fn alloc_zeroed(ty: ErtsAlcType, words: usize) -> usize {
 }
 
 #[inline(always)]
-fn bucket_ref<'a>(addr: usize) -> &'a HashBucket {
-    entry_ref::<HashBucket>(addr)
+fn bucket_ref<'a>(b: *const HashBucket) -> &'a HashBucket {
+    entry_ref::<HashBucket>(b)
 }

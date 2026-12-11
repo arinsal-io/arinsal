@@ -158,7 +158,7 @@ fn print_t(to: &mut (impl Write + ?Sized), term: arinsal_term::Term) {
 /// `port_info(to, to_arg)`: every port of the port table.
 // Port of erts/emulator/beam/break.c (port_info), OTP-29.1.1.
 fn port_info(to: &mut impl Write) {
-    crate::port::erts_port().for_each(|p| crate::port::print_port_info(p, to));
+    crate::port::port_tab_for_each(|p| crate::port::print_port_info(p, to));
 }
 
 /// `process_info(to, to_arg)`: every process of the process table that has a heap, the FREE

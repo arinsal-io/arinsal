@@ -254,8 +254,6 @@ pub(crate) fn send_select_msg(e: ErtsNifSelectEvent) {
     let (Some(pid), Some(mp)) = (crate::Pid::from_term(e.pid), e.mp) else {
         return;
     };
-    let scheduler = crate::erl_process::erts_scheduler_if_started()
-        .expect("readiness delivery follows scheduler initialization");
     // `ERL_MESSAGE_TERM(e->mp) == THE_NON_VALUE`, word 2 of the node, tells a select
     // signal from a message.
     if !mp.is_message() {
@@ -267,17 +265,12 @@ pub(crate) fn send_select_msg(e: ErtsNifSelectEvent) {
     } else {
         // `rp = erts_proc_lookup(e->pid)`; without a receiver the message is dropped
         // (`clear_select_event`).
-        scheduler.with_proc_lookup_raw(pid, |rp| {
-            if !rp
-                .proc_state()
-                .read_acqb()
-                .intersects(crate::psflg::EXITING)
-            {
-                // `erts_queue_message(rp, 0, e->mp, ERL_MESSAGE_TERM(e->mp), am_system)`.
-                let msg = mp.message_words().term;
-                let from = Term::atom(atoms::SYSTEM);
-                crate::erts_queue_message(rp, 0, mp, msg, from, None);
-            }
+        // A poll thread is a managed thread (erl_process.c poll_thread).
+        crate::erl_process::proc_tab_lookup(pid, |rp| {
+            // `erts_queue_message(rp, 0, e->mp, ERL_MESSAGE_TERM(e->mp), am_system)`.
+            let msg = mp.message_words().term;
+            let from = Term::atom(atoms::SYSTEM);
+            crate::erts_queue_message(rp, 0, mp, msg, from, None);
         });
     }
 }
@@ -467,23 +460,22 @@ fn bad_fd_in_pollset(state: &mut FdState, fd: i32) -> (Option<ErtsResource>, Cle
     let events = state.sel.events & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT | ERTS_POLL_EV_ERR);
     let [inport, outport] = [state.sel.owner(0), state.sel.owner(1)];
     let port_text = |id: Term| {
-        crate::port::erts_port()
-            .lookup_raw(id, |port| {
-                let name = String::from_utf8_lossy(port.command_name());
-                let name = if name.is_empty() { "<unknown>" } else { &name };
-                (
-                    format!("#Port<0.{}>", port.number()),
-                    port.f_driver().name().into_owned(),
-                    name.to_owned(),
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    format!("#Port<0.{}>", crate::port::internal_port_data(id)),
-                    "<unknown>".to_owned(),
-                    "<unknown>".to_owned(),
-                )
-            })
+        crate::port::port_tab_lookup_raw(id, |port| {
+            let name = String::from_utf8_lossy(port.command_name());
+            let name = if name.is_empty() { "<unknown>" } else { &name };
+            (
+                format!("#Port<0.{}>", port.number()),
+                port.f_driver().name().into_owned(),
+                name.to_owned(),
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                format!("#Port<0.{}>", crate::port::internal_port_data(id)),
+                "<unknown>".to_owned(),
+                "<unknown>".to_owned(),
+            )
+        })
     };
     let text = if events != 0 {
         let (io_str, port) = if events & (ERTS_POLL_EV_IN | ERTS_POLL_EV_OUT)
@@ -545,11 +537,10 @@ fn schedule_ready(id: Term, fd: i32, dir: usize, state: &FdSel, in_scheduler: bo
     if task.is_scheduled() {
         return true;
     }
-    crate::port::erts_port()
-        .lookup_port(id, SFLGS_DEAD, |port| {
-            port.schedule_io(fd, dir, dir == 0 && in_scheduler, task)
-        })
-        .unwrap_or(false)
+    crate::port::port_tab_lookup_port(id, SFLGS_DEAD, |port| {
+        port.schedule_io(fd, dir, dir == 0 && in_scheduler, task)
+    })
+    .unwrap_or(false)
 }
 
 /// Port of erl_check_io.c:653 (abort_task): abort a scheduled driver I/O task.
@@ -655,8 +646,7 @@ fn name_part(port: Port) -> String {
 }
 
 fn name_part_by_id(id: Term) -> (String, u64) {
-    crate::port::erts_port()
-        .lookup_raw(id, |port| (name_part(port), port.number()))
+    crate::port::port_tab_lookup_raw(id, |port| (name_part(port), port.number()))
         .unwrap_or_else(|| ("<unknown> ".to_owned(), crate::port::internal_port_data(id)))
 }
 
@@ -718,9 +708,8 @@ fn report_stale_port(owner: Port, mode: c_int) {
 }
 
 fn report_stale_id(id: Term, mode: c_int) {
-    let logged = crate::port::erts_port()
-        .lookup_raw(id, |owner| report_stale_port(owner, mode))
-        .is_some();
+    let logged =
+        crate::port::port_tab_lookup_raw(id, |owner| report_stale_port(owner, mode)).is_some();
     if !logged {
         let kind = match mode {
             m if m == READ | WRITE => "Input/Output",

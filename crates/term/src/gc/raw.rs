@@ -70,16 +70,12 @@ pub(super) fn move_cons(source: HeapAddr, car: u64, top: &mut HeapTop, orig: Hea
     debug_assert!(
         destination.addr() <= top.end.addr() && top.end.addr() - destination.addr() >= 16
     );
-    // SAFETY: the collector owns a live two-word cons, a disjoint two-word destination
-    // and a disjoint original reference slot (or a local dummy word).
-    unsafe {
-        *destination.0 = car;
-        *destination.0.add(1) = *source.0.add(1);
-        let moved = destination.addr().wrapping_add(1) as u64;
-        *orig.0 = moved;
-        *source.0 = crate::THE_NON_VALUE;
-        *source.0.add(1) = moved;
-    }
+    destination.write(car);
+    destination.add(1).write(source.add(1).read());
+    let moved = destination.addr().wrapping_add(1) as u64;
+    orig.write(moved);
+    source.write(crate::THE_NON_VALUE);
+    source.add(1).write(moved);
     top.at = destination.add(2);
 }
 
@@ -92,24 +88,20 @@ pub(super) fn move_boxed(
     orig: HeapAddr,
 ) -> HeapAddr {
     let destination = top.at;
-    // SAFETY: the collector owns the initialized object described by `header`, a disjoint
-    // destination of its full size and a disjoint original reference slot or local dummy word.
-    unsafe {
-        let words = boxed_object_words(header, source.0);
-        debug_assert!(
-            destination.addr() <= top.end.addr()
-                && (top.end.addr() - destination.addr()) / 8 >= words
-        );
-        let moved = destination.addr().wrapping_add(2) as u64;
-        *orig.0 = moved;
-        *destination.0 = header.bits();
-        *source.0 = moved;
-        for offset in 1..words {
-            *destination.0.add(offset) = *source.0.add(offset);
-        }
-        top.at = destination.add(words);
-        source.add(words)
+    // SAFETY: the collector owns the initialized object described by header.
+    let words = unsafe { boxed_object_words(header, source.0) };
+    debug_assert!(
+        destination.addr() <= top.end.addr() && (top.end.addr() - destination.addr()) / 8 >= words
+    );
+    let moved = destination.addr().wrapping_add(2) as u64;
+    orig.write(moved);
+    destination.write(header.bits());
+    source.write(moved);
+    for offset in 1..words {
+        destination.add(offset).write(source.add(offset).read());
     }
+    top.at = destination.add(words);
+    source.add(words)
 }
 
 // Port of erts/emulator/beam/erl_gc.c (sweep_off_heap) and erl_binary.h (erts_bin_release),
@@ -127,9 +119,11 @@ pub(super) fn release_binary_ref(bin_ref: usize) {
 pub(super) fn shrink_writable_binary(br: usize, leave_unused: usize) {
     let bin_ref = OffHeapHeader::at(br);
     let binary = bin_ref.opaque() as *const u64;
-    let orig_size = bin_ref.bin_ref_capacity() as usize;
-    // SAFETY: this live BinRef retains the Binary and GC owns its writer.
-    let mut new_size = unsafe { binary.add(1).read() } as usize;
+    let orig_size = usize::try_from(bin_ref.bin_ref_capacity()).unwrap();
+    // SAFETY: this live BinRef retains the Binary, whose second word is intern.apparent_size.
+    let size_slot = unsafe { binary.add(1) };
+    // SAFETY: GC owns the only writer of this Binary.
+    let mut new_size = usize::try_from(unsafe { size_slot.read() }).unwrap();
     debug_assert!(orig_size >= new_size);
     new_size += (new_size * leave_unused) / 100;
     // Allocators are 8-byte aligned: shrinking by less than 8 bytes has no real effect.
@@ -170,9 +164,14 @@ impl SweptBinary {
 
     #[inline(always)]
     pub(super) fn can_shrink(self) -> bool {
-        // SAFETY: the swept BinRef retains an initialized Binary with both size fields.
-        let (orig_size, used_size) =
-            unsafe { (self.0.add(3).read() as usize, self.0.add(1).read() as usize) };
+        // SAFETY: the swept BinRef retains a Binary with an orig_size word.
+        let orig_size_slot = unsafe { self.0.add(3) };
+        // SAFETY: the swept BinRef retains its initialized Binary and GC owns the writer.
+        let orig_size = usize::try_from(unsafe { orig_size_slot.read() }).unwrap();
+        // SAFETY: the swept BinRef retains a Binary with an intern.apparent_size word.
+        let used_size_slot = unsafe { self.0.add(1) };
+        // SAFETY: the swept BinRef retains its initialized Binary and GC owns the writer.
+        let used_size = usize::try_from(unsafe { used_size_slot.read() }).unwrap();
         orig_size - used_size >= 8
     }
 }
@@ -186,20 +185,19 @@ pub(super) fn offset_stack_slots(
 ) {
     let rebase_fp = erts_frame_layout() == ErtsFrameLayout::FpRa
         && stack_move.new_start != stack_move.old_start;
+    let base = HeapAddr::from_ptr(base);
     for index in 0..count {
-        // SAFETY: the collector owns all count initialized slots in the copied stack or roots.
-        unsafe {
-            let slot = base.add(index);
-            let value = *slot;
-            *slot = if rebase_fp {
-                match classify_stack_word(value, stack_move) {
-                    StackWord::Term(term) => offset_word(term.0, heap_move).unwrap_or(term.0),
-                    StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
-                }
-            } else {
-                offset_word(value, heap_move).unwrap_or(value)
-            };
-        }
+        let slot = base.add(index);
+        let value = slot.read();
+        let value = if rebase_fp {
+            match classify_stack_word(value, stack_move) {
+                StackWord::Term(term) => offset_word(term.0, heap_move).unwrap_or(term.0),
+                StackWord::FramePtr(address) => rebase_address(address, stack_move) as u64,
+            }
+        } else {
+            offset_word(value, heap_move).unwrap_or(value)
+        };
+        slot.write(value);
     }
 }
 
@@ -213,32 +211,33 @@ impl ProcessHeap {
         let mut index = 0;
         while index < self.old_used_words() {
             let ptr = self.abi.old_heap.wrapping_add(index).cast_const();
-            // SAFETY: the old heap is live and initialized. The tag and header determine the
-            // object size and which words may be read as terms.
-            unsafe {
-                let first = *ptr;
-                let (children, words) = if first & 3 != 0 {
-                    (0..1, 1)
-                } else {
-                    let header = Header::from_bits(first);
-                    (
-                        boxed_term_range(header, ptr),
-                        boxed_object_words(header, ptr),
-                    )
-                };
-                for offset in children {
-                    let word = *ptr.add(offset);
-                    if word & 3 == 1 || word & 3 == 2 {
-                        let address = usize::try_from(word & !7).unwrap();
-                        if address >= young_start && address < young_end
-                            || self.in_heap_frag_area(address)
-                        {
-                            return false;
-                        }
+            // SAFETY: the cursor is within the initialized old heap.
+            let first = unsafe { *ptr };
+            let (children, words) = if first & 3 != 0 {
+                (0..1, 1)
+            } else {
+                let header = Header::from_bits(first);
+                // SAFETY: the header describes a live boxed object at ptr.
+                let children = unsafe { boxed_term_range(header, ptr) };
+                // SAFETY: ptr stays live and initialized throughout this heap scan.
+                let words = unsafe { boxed_object_words(header, ptr) };
+                (children, words)
+            };
+            for offset in children {
+                // SAFETY: the child range is within the initialized object.
+                let slot = unsafe { ptr.add(offset) };
+                // SAFETY: each slot in the child range holds an initialized term.
+                let word = unsafe { *slot };
+                if word & 3 == 1 || word & 3 == 2 {
+                    let address = usize::try_from(word & !7).unwrap();
+                    if address >= young_start && address < young_end
+                        || self.in_heap_frag_area(address)
+                    {
+                        return false;
                     }
                 }
-                index += words;
             }
+            index += words;
         }
         true
     }

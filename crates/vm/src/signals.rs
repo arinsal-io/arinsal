@@ -205,7 +205,7 @@ pub(crate) fn monitor_port(
     p.monitors_mut().insert(origin);
     let mut target_half = Some(target_half);
     let registered = port_id.and_then(|id| {
-        crate::port::erts_port().lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
+        crate::port::port_tab_lookup_port(id, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
             crate::port::drv_sig::monitor(
                 p,
                 me,
@@ -1037,8 +1037,14 @@ live() ->
                 .with_proc_state(pid, |state| state.read_bor_relb(psflg::EXITING))
                 .unwrap();
         }
-        assert!(scheduler.lookup(pid));
-        assert!(!scheduler.erts_proc_lookup(pid));
+        assert!({
+            let _delay = crate::erts_thr_progress_unmanaged_delay();
+            crate::erl_process::proc_tab_lookup_raw(pid, |_| ()).is_some()
+        });
+        assert!({
+            let _delay = crate::erts_thr_progress_unmanaged_delay();
+            crate::erl_process::proc_tab_lookup(pid, |_| ()).is_none()
+        });
 
         let mut heap = ProcessHeap::with_words(8);
         let reference = Term::local_ref(&mut heap, [1, 2, 3]);
@@ -1047,7 +1053,6 @@ live() ->
             .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
         let sender_pid = sender.pid();
-        let scheduler_ref = scheduler;
         let (tx, rx) = std::sync::mpsc::channel();
         scheduler.erts_schedule_misc_aux_work(1, move || {
             crate::erts_get_scheduler_data(|esdp| {
@@ -1058,11 +1063,10 @@ live() ->
                         .alloc
                 };
                 let before = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
-                scheduler_ref
-                    .with_proc_lookup(sender_pid, |sender| {
-                        crate::erl_proc_sig_queue::reply_request_failure(esdp, sender, &request);
-                    })
-                    .unwrap();
+                crate::erl_process::proc_tab_lookup_raw(sender_pid, |sender| {
+                    crate::erl_proc_sig_queue::reply_request_failure(esdp, sender, &request);
+                })
+                .unwrap();
                 let after = (alloc_calls("eheap_alloc"), alloc_calls("std_alloc"));
                 tx.send((before, after)).unwrap();
             })

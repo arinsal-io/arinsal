@@ -28,7 +28,7 @@ pub(crate) enum OffHeapKind {
 pub(crate) fn off_heap_node_kind(node: usize) -> OffHeapKind {
     let mut header = OffHeapHeader::at(node).thing_word();
     if header & 3 == 2 {
-        header = OffHeapHeader::at((header & !3) as usize).thing_word();
+        header = OffHeapHeader::at(((header & !3) as *const u64).addr()).thing_word();
     }
     match header & 63 {
         crate::REF => OffHeapKind::Magic,
@@ -67,7 +67,7 @@ pub(crate) fn off_heap_node_is_bin_ref(node: usize) -> bool {
 // Port of erts/emulator/beam/external.c (erts_ref_node_entry; `ohp->first = ...`), OTP-29.1.1.
 pub(crate) fn link_node_thing(head: &mut usize, thing: *mut u64, node: Node) {
     let header = OffHeapHeader::from_ptr(thing);
-    header.set_opaque(node.into_raw());
+    header.set_external_node(node.into_raw());
     header.set_next(*head);
     *head = thing as usize;
 }

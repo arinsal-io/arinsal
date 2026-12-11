@@ -90,21 +90,10 @@ fn add_tail_bytes(a: &mut u32, b: &mut u32, c: &mut u32, tail: &[u8]) {
 }
 fn block_hash(bytes: &[u8], initial: u32) -> u32 {
     // Port of erts/emulator/beam/erl_term_hashing.c:454-515, OTP-29.1.1.
-    let mut a = H;
-    let mut b = H;
-    let mut c = initial;
-    let (chunks, remaining) = bytes.as_chunks::<12>();
-    for block in chunks {
-        a = a.wrapping_add(u32::from_le_bytes(block[0..4].try_into().unwrap()));
-        b = b.wrapping_add(u32::from_le_bytes(block[4..8].try_into().unwrap()));
-        c = c.wrapping_add(u32::from_le_bytes(block[8..12].try_into().unwrap()));
-        let result = mix_state(a, b, c);
-        (a, b, c) = result;
-    }
-    // block_hash_final_bytes adds the byte count modulo 2^32 to the mixer.
-    c = c.wrapping_add(bytes.len() as u32);
-    add_tail_bytes(&mut a, &mut b, &mut c, remaining);
-    mix(a, b, c)
+    let mut state = (H, H, initial);
+    block_hash_buffer(&mut state, bytes);
+    let remaining = bytes.as_chunks::<BLOCK_HASH_BYTES_PER_ITER>().1;
+    block_hash_final_bytes(state, remaining, bytes.len())
 }
 fn mix_state(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
     a = a.wrapping_sub(b).wrapping_sub(c) ^ (c >> 13);
@@ -252,20 +241,27 @@ fn hash2_save_trap_state(
 fn small_hash_into(hash: &mut u32, n: i64) {
     if ((n >> 27).wrapping_add(1) as u64) < 2 {
         // IS_SSMALL28 has already bounded n to the input width of SINT32_HASH.
-        let signed = n as i32;
+        let signed = i32::try_from(n).unwrap();
         if signed < 0 {
             combine(hash, signed.wrapping_neg() as u32, 0, H);
         }
         combine(hash, signed as u32, 0, H);
     } else {
-        let mag = n.unsigned_abs();
-        combine(
-            hash,
-            mag as u32, // NOT_SSMALL28_HASH mixes the low and high halves separately.
-            (mag >> 32) as u32,
-            H.wrapping_mul(if n < 0 { 10 } else { 11 }),
-        );
+        let (low, high) = hash_words(n.unsigned_abs());
+        combine(hash, low, high, H.wrapping_mul(if n < 0 { 10 } else { 11 }));
     }
+}
+
+// Port of the Uint32 word extraction in erts/emulator/beam/erl_term_hashing.c
+// (NOT_SSMALL28_HASH, PORT_DEF, NEG_BIG_SUBTAG and float hashing), OTP-29.1.1.
+#[inline(always)]
+fn hash_words(word: u64) -> (u32, u32) {
+    let bytes = word.to_le_bytes();
+    let (low, high) = bytes.split_at(4);
+    (
+        u32::from_le_bytes(low.try_into().unwrap()),
+        u32::from_le_bytes(high.try_into().unwrap()),
+    )
 }
 
 #[inline(always)]
@@ -297,8 +293,12 @@ fn block_hash_buffer(state: &mut (u32, u32, u32), bytes: &[u8]) {
 // Port of `block_hash_final_bytes` in erts/emulator/beam/erl_term_hashing.c, OTP-29.1.1.
 fn block_hash_final_bytes(state: (u32, u32, u32), remaining: &[u8], full_length: usize) -> u32 {
     let (mut a, mut b, mut c) = state;
-    // OTP adds Uint full_length to Uint32 c, retaining the low 32 bits.
-    c = c.wrapping_add(full_length as u32);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "erl_term_hashing.c block_hash_final_bytes adds Uint length to a Uint32 accumulator"
+    )]
+    let length = full_length as u32;
+    c = c.wrapping_add(length);
     add_tail_bytes(&mut a, &mut b, &mut c, remaining);
     mix(a, b, c)
 }
@@ -426,7 +426,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                     if CAN_TRAP {
                         // BUMP_REDS applies the iteration quotient to the signed int FCALLS.
                         // The iteration budget came from FCALLS multiplied by ITERATIONS_PER_RED.
-                        let reds = ((max_iterations - left) / HASH2_ITERATIONS_PER_RED) as i32;
+                        let reds = i32::try_from((max_iterations - left) / HASH2_ITERATIONS_PER_RED).unwrap();
                         let fcalls = &mut p.as_deref_mut().unwrap().abi.fcalls;
                         *fcalls = (*fcalls - reds).max(0);
                     }
@@ -435,9 +435,13 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                 term = s.pop();
                 if term == HASH_MAP_TAIL {
                     // HASH_MAP_TAIL restores the Uint32 hashes that were pushed as Eterms.
-                    hash = s.pop().word() as u32;
+                    #[expect(clippy::cast_possible_truncation, reason = "erl_term_hashing.c make_hash2_helper restores HASH_MAP_TAIL hash as Uint32")]
+                    let saved_hash = s.pop().word() as u32;
+                    hash = saved_hash;
                     combine(&mut hash, hash_xor_pairs, 0, H.wrapping_mul(19));
-                    hash_xor_pairs = s.pop().word() as u32;
+                    #[expect(clippy::cast_possible_truncation, reason = "erl_term_hashing.c make_hash2_helper restores HASH_MAP_TAIL hash_xor_pairs as Uint32")]
+                    let saved_pairs = s.pop().word() as u32;
+                    hash_xor_pairs = saved_pairs;
                     trap_location!(TrapLocation::Common);
                 } else if term == HASH_MAP_PAIR {
                     hash_xor_pairs ^= hash;
@@ -459,7 +463,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
             // Port of erts/emulator/beam/erl_term.h:274 (is_byte), OTP-29.1.1.
             while head.word() & (!0xff0) == 15 {
                 // is_byte has already constrained unsigned_val(head) to one byte.
-                let byte = (head.word() >> 4) as u32;
+                let byte = u32::try_from(head.word() >> 4).unwrap();
                 sh = (sh << 8).wrapping_add(byte);
                 if c == 3 {
                     combine(&mut hash, sh, 0, H.wrapping_mul(4));
@@ -537,8 +541,12 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
     macro_rules! hash_map_head {
         ($size:expr, $common:lifetime) => {{
             let size = $size;
-            // UINT32_HASH mixes the map's Uint size modulo 2^32.
-            combine(&mut hash, size as u32, 0, H.wrapping_mul(16));
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "erl_term_hashing.c make_hash2_helper mixes the low Uint32 of the map size"
+            )]
+            let size_word = size as u32;
+            combine(&mut hash, size_word, 0, H.wrapping_mul(16));
             if size == 0 {
                 break $common;
             }
@@ -569,7 +577,8 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
             for &digit in digits.iter().skip(i) {
                 i += 1;
                 // OTP mixes each 64-bit digit as two 32-bit words, low half first.
-                combine(&mut hash, digit as u32, (digit >> 32) as u32, constant);
+                let (low, high) = hash_words(digit);
+                combine(&mut hash, low, high, constant);
                 trap_location!(TrapLocation::Big { i });
             }
         }};
@@ -655,7 +664,12 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                         let tuple = Tuple::from_header(term, Header::from_bits(header));
                         let arity = tuple.arity();
                         // UINT32_HASH consumes the tuple arity, bounded by MAX_ARITYVAL (24 bits).
-                        combine(&mut hash, arity as u32, 0, H.wrapping_mul(9));
+                        combine(
+                            &mut hash,
+                            u32::try_from(arity).unwrap(),
+                            0,
+                            H.wrapping_mul(9),
+                        );
                         if arity == 0 {
                             break 'common;
                         }
@@ -717,12 +731,8 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                         if f64::from_bits(bits) == 0.0 {
                             bits = 0;
                         }
-                        combine(
-                            &mut hash,
-                            (bits >> 32) as u32,
-                            bits as u32, // The second mixer word is the low half of the float.
-                            H.wrapping_mul(12),
-                        );
+                        let (low, high) = hash_words(bits);
+                        combine(&mut hash, high, low, H.wrapping_mul(12));
                         break 'common;
                     }
                     REF => {
@@ -745,13 +755,8 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                         break 'common;
                     }
                     EXTERNAL_PORT => {
-                        let number = raw::external_thing_data(term);
-                        combine(
-                            &mut hash,
-                            number as u32, // OTP mixes the low half before the high half.
-                            (number >> 32) as u32,
-                            H.wrapping_mul(6),
-                        );
+                        let (low, high) = hash_words(raw::external_thing_data(term));
+                        combine(&mut hash, low, high, H.wrapping_mul(6));
                         break 'common;
                     }
                     MAP => {
@@ -846,9 +851,8 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                 } else if word & 15 == 3 {
                     combine(&mut hash, term.as_pid().unwrap().0, 0, H.wrapping_mul(5));
                 } else if word & 15 == 7 {
-                    let id = term.as_port().unwrap();
-                    // OTP mixes the port ID as two words, low half first.
-                    combine(&mut hash, id as u32, (id >> 32) as u32, H.wrapping_mul(6));
+                    let (low, high) = hash_words(term.as_port().unwrap());
+                    combine(&mut hash, low, high, H.wrapping_mul(6));
                 } else {
                     invalid_tag_exit("immediate", word);
                 }
@@ -1089,8 +1093,12 @@ fn hash_binary_bytes(term: Term, mut hash: u32) -> u32 {
                 .wrapping_add(u32::try_from(bitsize).unwrap());
         }
     }
-    // hash_binary_bytes adds the byte size to a Uint32 accumulator, modulo 2^32.
-    hash.wrapping_mul(F4).wrapping_add(bytesize as u32)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "erl_term_hashing.c hash_binary_bytes returns the hash plus Uint bytesize as Uint32"
+    )]
+    let length = bytesize as u32;
+    hash.wrapping_mul(F4).wrapping_add(length)
 }
 
 const MAKE_HASH_TUPLE_OP: u64 = 0x12; // FIRST_VACANT_TAG_DEF
@@ -1121,10 +1129,10 @@ pub fn make_hash(mut term: Term) -> u32 {
             }
             Ok(Small) => {
                 let value = term.as_small().unwrap();
-                let magnitude = value.unsigned_abs();
-                step(&mut hash, magnitude as u32, F2); // UINT32_HASH_STEP uses the low word.
-                if magnitude >> 32 != 0 {
-                    step(&mut hash, (magnitude >> 32) as u32, F2);
+                let (low, high) = hash_words(value.unsigned_abs());
+                step(&mut hash, low, F2);
+                if high != 0 {
+                    step(&mut hash, high, F2);
                 }
                 hash = hash.wrapping_mul(if value < 0 { F4 } else { F3 });
             }
@@ -1178,10 +1186,11 @@ pub fn make_hash(mut term: Term) -> u32 {
                 } else {
                     raw::external_thing_data(term)
                 };
-                if number >> 32 != 0 {
-                    step(&mut hash, (number >> 32) as u32, F11);
+                let (low, high) = hash_words(number);
+                if high != 0 {
+                    step(&mut hash, high, F11);
                 }
-                step(&mut hash, number as u32, F9); // OTP hashes the low half after the high half.
+                step(&mut hash, low, F9);
                 hash = hash.wrapping_mul(F10);
             }
             Ok(Ref | ExternalRef) => {
@@ -1196,10 +1205,8 @@ pub fn make_hash(mut term: Term) -> u32 {
             Ok(Float) => {
                 let value = raw::float_value(term).unwrap();
                 let bits = if value == 0.0 { 0 } else { value.to_bits() };
-                hash = hash
-                    .wrapping_mul(F6)
-                    // OTP XORs the two 32-bit words of the float representation.
-                    .wrapping_add((bits as u32) ^ ((bits >> 32) as u32));
+                let (low, high) = hash_words(bits);
+                hash = hash.wrapping_mul(F6).wrapping_add(low ^ high);
             }
             Err(MAKE_HASH_CDR_PRE_OP) | Ok(List) => {
                 if op == Err(MAKE_HASH_CDR_PRE_OP) {
@@ -1228,12 +1235,14 @@ pub fn make_hash(mut term: Term) -> u32 {
                     let (&last, lower) = digits.split_last().unwrap();
                     // OTP hashes each bignum digit as low and high Uint32 words.
                     for &digit in lower {
-                        step(&mut hash, digit as u32, F2);
-                        step(&mut hash, (digit >> 32) as u32, F2);
+                        let (low, high) = hash_words(digit);
+                        step(&mut hash, low, F2);
+                        step(&mut hash, high, F2);
                     }
-                    step(&mut hash, last as u32, F2);
-                    if last >> 32 != 0 {
-                        step(&mut hash, (last >> 32) as u32, F2);
+                    let (low, high) = hash_words(last);
+                    step(&mut hash, low, F2);
+                    if high != 0 {
+                        step(&mut hash, high, F2);
                     }
                     hash = hash.wrapping_mul(if negative { F4 } else { F3 });
                 })

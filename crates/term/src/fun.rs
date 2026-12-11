@@ -308,15 +308,22 @@ pub const OP_CALL_NIF_WWW: usize = 33;
 #[cfg(not(target_arch = "x86_64"))]
 pub const OP_CALL_NIF_WWW: usize = 36;
 /// Byte offset of `trampoline.common.op` for generated loads.
-pub const EXPORT_TRAMPOLINE_OP_OFFSET: u32 = (core::mem::offset_of!(ExportEntry, trampoline)
-    + core::mem::offset_of!(ExportTrampoline, op))
-    as u32;
+pub const EXPORT_TRAMPOLINE_OP_OFFSET: u32 = code_offset(
+    core::mem::offset_of!(ExportEntry, trampoline) + core::mem::offset_of!(ExportTrampoline, op),
+);
 
 /// Byte offset of `Export.info` (`ErtsCodeInfo`).
-pub const EXPORT_INFO_OFFSET: u32 = core::mem::offset_of!(ExportEntry, info) as u32;
+pub const EXPORT_INFO_OFFSET: u32 = code_offset(core::mem::offset_of!(ExportEntry, info));
 /// Byte offset of `Export.info.mfa`: the address `c_p->current` holds.
-pub const EXPORT_MFA_OFFSET: u32 =
-    (core::mem::offset_of!(ExportEntry, info) + core::mem::offset_of!(ErtsCodeInfo, mfa)) as u32;
+pub const EXPORT_MFA_OFFSET: u32 = code_offset(
+    core::mem::offset_of!(ExportEntry, info) + core::mem::offset_of!(ErtsCodeInfo, mfa),
+);
+// Port of the offsetof(Export, ...) displacements in
+// erts/emulator/beam/jit/arm/beam_asm_global.cpp (emit_export_trampoline), OTP-29.1.1.
+const fn code_offset(offset: usize) -> u32 {
+    assert!(offset <= u32::MAX as usize);
+    u32::from_le_bytes(*offset.to_le_bytes().first_chunk().unwrap())
+}
 const _: () = assert!(core::mem::offset_of!(ExportEntry, dispatch) == 0);
 // erts' x86-64/AArch64 `Export` offsets (+JDdump: `[rcx+36]`, `add rcx, 64`, `cmp [..+96]`).
 const _: () = assert!(core::mem::offset_of!(ExportEntry, bif_number) == 32);
@@ -371,17 +378,20 @@ impl ExportEntry {
 
     /// `info.mfa.module`.
     pub const fn module(&self) -> Atom {
-        Atom(self.info.mfa.module.atom_val() as u32)
+        self.info.mfa.module.atom_index()
     }
 
     /// `info.mfa.function`.
     pub const fn function(&self) -> Atom {
-        Atom(self.info.mfa.function.atom_val() as u32)
+        self.info.mfa.function.atom_index()
     }
 
     /// `info.mfa.arity`.
     pub const fn arity(&self) -> u32 {
-        self.info.mfa.arity as u32
+        let arity = self.info.mfa.arity;
+        // export.c erts_export_get_or_make_stub writes an unsigned int to the Uint MFA word.
+        assert!(arity <= u32::MAX as usize);
+        u32::from_le_bytes(*arity.to_le_bytes().first_chunk().unwrap())
     }
 
     /// `Export.info.mfa`.
@@ -523,7 +533,7 @@ impl Term {
 pub fn local_fun_header(arity: u8, free: u8) -> u64 {
     FUN | ((arity as u64) << 8) | ((free as u64) << 16)
 }
-/// Build an export fun header.
+/// Build an export fun header (`MAKE_FUN_HEADER(arity, 0, 1)`, which does not mask the arity).
 pub(crate) fn export_header(arity: u32) -> u64 {
-    FUN | (u64::from(arity as u8) << 8) | (1 << 24)
+    FUN | (u64::from(arity) << 8) | (1 << 24)
 }

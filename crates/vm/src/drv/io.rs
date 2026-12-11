@@ -379,7 +379,7 @@ pub(crate) fn async_ready(p: &crate::drv::Port, data: *mut std::ffi::c_void) -> 
 // Port of erts/emulator/beam/io.c:7762 (erts_get_heart_port), OTP-29.1.1.
 pub(crate) fn erts_get_heart_port() -> Option<Term> {
     let mut heart_port = None;
-    crate::port::erts_port().for_each(|port| {
+    crate::port::port_tab_for_each(|port| {
         // "only examine undead or alive ports"; "immediate atom compare".
         if heart_port.is_none()
             && port.is_valid()
@@ -395,5 +395,5 @@ pub(crate) fn erts_get_heart_port() -> Option<Term> {
 /// written (the epmd sockets above all).
 // Port of erts/emulator/beam/io.c:7785 (erts_emergency_close_ports), OTP-29.1.1.
 pub(crate) fn erts_emergency_close_ports() {
-    crate::port::erts_port().for_each(|port| port.emergency_close());
+    crate::port::port_tab_for_each(|port| port.emergency_close());
 }

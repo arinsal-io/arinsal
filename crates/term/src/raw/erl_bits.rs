@@ -34,15 +34,15 @@ fn binary_owner_view(term: Term) -> Option<(*const u64, BinaryView<'static>)> {
     if original.header()? & 63 != BIN_REF {
         return None;
     }
-    // SAFETY: the live BinRef retains its Binary while the running process accesses it.
-    unsafe {
-        let bin_ref = original.raw_ptr();
-        let header = *bin_ref.add(1) as *const u64;
-        if *header & BIN_FLAG_MAGIC != 0 {
-            return None;
-        }
-        Some((bin_ref, BinaryView::from_header(header)))
+    // SAFETY: the running process keeps the boxed BinRef live.
+    let bin_ref = unsafe { original.raw_ptr() };
+    let header = boxed_word(original, 1) as *const u64;
+    // SAFETY: the live BinRef retains the Binary whose flags word this is.
+    if unsafe { header.read() } & BIN_FLAG_MAGIC != 0 {
+        return None;
     }
+    // SAFETY: the BinRef's reference keeps this Binary live for the resulting view.
+    Some((bin_ref, unsafe { BinaryView::from_header(header) }))
 }
 
 /// Whether the term is the active writable binary handle.
@@ -66,17 +66,21 @@ pub(crate) fn binary_owner_is_writable(term: Term) -> bool {
     if term.header().is_none_or(|h| h & 63 != BIN_REF) {
         return false;
     }
-    // SAFETY: the live BinRef stores its retained Binary header in word one.
-    unsafe {
-        let val = *term.raw_ptr().add(1);
-        *(val as *const u64) & BINARY_FLAG_WRITABLE != 0
-    }
+    let flags = boxed_word(term, 1) as *const u64;
+    // SAFETY: the live BinRef retains the Binary whose flags word this is.
+    unsafe { flags.read() & BINARY_FLAG_WRITABLE != 0 }
+}
+
+// Port of erts/emulator/beam/erl_bits.h (ErlSubBits.end), OTP-29.1.1.
+#[inline]
+fn sub_bits_end(term: Term) -> usize {
+    usize::from_ne_bytes(boxed_word(term, 3).to_ne_bytes())
 }
 
 /// Set a context's absolute bit offset, preserving it on an invalid offset.
 // Port of erts/emulator/beam/emu/bs_instrs.tab (bs_set_position), OTP-29.1.1.
 pub fn set_match_position(term: Term, position: usize) -> bool {
-    if !is_match_context(term) || position > boxed_word(term, 3) as usize {
+    if !is_match_context(term) || position > sub_bits_end(term) {
         return false;
     }
     super::write_tagged(term.bits(), 16 - 2, position as u64);
@@ -89,14 +93,12 @@ pub fn writable_finalize(term: Term) {
     if sub_bits_flags(term) & SUB_BITS_VOLATILE != 0 {
         let original = Term(boxed_word(term, 4));
         debug_assert_eq!(original.header(), Some(super::HEADER_BIN_REF));
-        // SAFETY: a volatile SubBits is owned by the running process and its original is a
-        // live BinRef. Clearing volatility keeps this handle valid even after another was pinned.
-        unsafe {
-            super::erts_pin_writable_binary(
-                term.raw_ptr().cast_mut(),
-                original.raw_ptr().cast_mut(),
-            );
-        }
+        // SAFETY: the running process owns the live volatile SubBits.
+        let sub_bits = unsafe { term.raw_ptr() }.cast_mut();
+        // SAFETY: the SubBits keeps its original BinRef live.
+        let bin_ref = unsafe { original.raw_ptr() }.cast_mut();
+        // SAFETY: the running process owns both and can clear their writer state.
+        unsafe { super::erts_pin_writable_binary(sub_bits, bin_ref) };
     }
 }
 
@@ -234,7 +236,7 @@ pub(crate) fn prepare_private_append(
         return Ok(false);
     }
     let adjustment = binary.bytes_ptr() as usize & 3;
-    let current = boxed_word(term, 3) as usize - adjustment * 8;
+    let current = sub_bits_end(term) - adjustment * 8;
     if (new_bits < current && !allow_shrink) || new_bits > isize::MAX as usize {
         return Err(TermError::SystemLimit);
     }
@@ -313,7 +315,7 @@ impl<H: HeapAlloc + ?Sized> TermBuilder<'_, H> {
             return Ok(None);
         };
         let data = binary.bytes_ptr() as usize;
-        let end = boxed_word(source, 3) as usize - (data & 3) * 8;
+        let end = sub_bits_end(source) - (data & 3) * 8;
         if unit > 1 && ((unit == 8 && end & 7 != 0) || (unit != 8 && !end.is_multiple_of(unit))) {
             return Err(TermError::BadArg);
         }
@@ -487,7 +489,7 @@ pub(crate) fn erts_get_aligned_binary_bytes<R>(
     }
     // SAFETY: the contract above; `&base[BYTE_OFFSET(offset)]` begins `size / 8` live bytes.
     Some(body(unsafe {
-        slice::from_raw_parts(base.add(offset / 8), size / 8)
+        slice::from_raw_parts(base.wrapping_add(offset / 8), size / 8)
     }))
 }
 
@@ -520,11 +522,14 @@ pub(crate) fn copy_bits_fwd(
 ) {
     // SAFETY: MaybeUninit<u8> has the same layout as u8. Every byte is initialized
     // for the masked reads, and the copier only ever writes initialized u8 values.
-    unsafe {
-        let destination = slice::from_raw_parts_mut(
+    let destination = unsafe {
+        slice::from_raw_parts_mut(
             destination.as_mut_ptr().cast::<MaybeUninit<u8>>(),
             destination.len(),
-        );
+        )
+    };
+    // SAFETY: every destination byte is initialized before the copier can mask it.
+    unsafe {
         erts_copy_bits_fwd(
             destination,
             destination_start,
@@ -600,14 +605,15 @@ unsafe fn erts_copy_bits_fwd(
     let right_mask = if destination_end_offset == 0 {
         0
     } else {
-        (((1_u16 << destination_end_offset) - 1) << (8 - destination_end_offset)) as u8
+        ((1_u8 << destination_end_offset) - 1) << (8 - destination_end_offset)
     };
 
     // Masked writes are confined to the partial bytes initialized by the caller.
-    let mask_bits = |destination: &mut MaybeUninit<u8>, bits: u8, mask: u8| {
+    let mask_bits = |destination: &mut MaybeUninit<u8>, bits: usize, mask: u8| {
         // SAFETY: the caller initialized the partially overwritten destination byte.
         let old = unsafe { destination.assume_init() };
-        destination.write((bits & mask) | (old & !mask));
+        let bits = u8::try_from(bits & usize::from(mask)).expect("byte mask");
+        destination.write(bits | (old & !mask));
     };
 
     if destination_offset + bit_count < 8 {
@@ -617,18 +623,18 @@ unsafe fn erts_copy_bits_fwd(
             left_mask | right_mask
         };
         let bits = if source_offset == destination_offset {
-            u16::from(source[source_index])
+            usize::from(source[source_index])
         } else if source_offset > destination_offset {
             let shift = source_offset - destination_offset;
-            let mut bits = u16::from(source[source_index]) << shift;
+            let mut bits = usize::from(source[source_index]) << shift;
             if source_offset + bit_count > 8 {
-                bits |= u16::from(source[source_index + 1]) >> (8 - shift);
+                bits |= usize::from(source[source_index + 1]) >> (8 - shift);
             }
             bits
         } else {
-            u16::from(source[source_index]) >> (destination_offset - source_offset)
+            usize::from(source[source_index]) >> (destination_offset - source_offset)
         };
-        mask_bits(&mut destination[destination_index], bits as u8, mask);
+        mask_bits(&mut destination[destination_index], bits, mask);
         return;
     }
 
@@ -642,7 +648,7 @@ unsafe fn erts_copy_bits_fwd(
         if left_mask != 0 {
             mask_bits(
                 &mut destination[destination_index],
-                source[source_index],
+                usize::from(source[source_index]),
                 left_mask,
             );
             destination_index += 1;
@@ -655,7 +661,7 @@ unsafe fn erts_copy_bits_fwd(
         if right_mask != 0 {
             mask_bits(
                 &mut destination[destination_end],
-                source[source_end],
+                usize::from(source[source_end]),
                 right_mask,
             );
         }
@@ -665,7 +671,7 @@ unsafe fn erts_copy_bits_fwd(
     let (mut bits, left_shift, right_shift) = if source_offset > destination_offset {
         let left_shift = source_offset - destination_offset;
         let right_shift = 8 - left_shift;
-        let bits = u16::from(source[source_index]);
+        let bits = usize::from(source[source_index]);
         if source_offset + bit_count > 8 {
             source_index += 1;
         }
@@ -677,28 +683,33 @@ unsafe fn erts_copy_bits_fwd(
 
     if left_mask != 0 {
         let first = bits << left_shift;
-        bits = u16::from(source[source_index]);
+        bits = usize::from(source[source_index]);
         source_index += 1;
-        let first = (first | (bits >> right_shift)) as u8;
+        let first = first | (bits >> right_shift);
         mask_bits(&mut destination[destination_index], first, left_mask);
         destination_index += 1;
     }
 
     while count != 0 {
         let high = bits << left_shift;
-        bits = u16::from(source[source_index]);
+        bits = usize::from(source[source_index]);
         source_index += 1;
-        destination[destination_index].write((high | (bits >> right_shift)) as u8);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "erts erl_bits.c erts_copy_bits_fwd assigns the low byte to *dst"
+        )]
+        let byte = (high | (bits >> right_shift)) as u8;
+        destination[destination_index].write(byte);
         destination_index += 1;
         count -= 1;
     }
 
     if right_mask != 0 {
         let mut last = bits << left_shift;
-        if (u16::from(right_mask) << right_shift) & 0xff != 0 {
-            bits = u16::from(source[source_index]);
+        if (usize::from(right_mask) << right_shift) & 0xff != 0 {
+            bits = usize::from(source[source_index]);
             last |= bits >> right_shift;
         }
-        mask_bits(&mut destination[destination_index], last as u8, right_mask);
+        mask_bits(&mut destination[destination_index], last, right_mask);
     }
 }

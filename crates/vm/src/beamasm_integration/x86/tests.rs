@@ -49,30 +49,36 @@ fn return_publishes_cursors_on_the_scheduled_process() {
     };
     // The single scheduler can resume the parent only after the child has reached wait.
     let pid = crate::erl_process::Pid::new(id, serial);
-    crate::erl_process::erts_scheduler()
-        .try_with_task(pid, |process| {
-            let heap = process.heap();
-            let (htop, stop) = heap.heap_cursor();
-            assert_eq!(
-                stop,
-                heap.abi.hend.wrapping_sub(reference_stack_words as usize)
-            );
-            assert_eq!(
-                heap.stack_raw_words().last().copied(),
-                Some(crate::beam_jit_main::beam_normal_exit().addr() as u64)
-            );
-            let result = heap
-                .stack_terms()
-                .filter_map(|term| Cons::try_from(term).ok().map(|cons| (term, cons)))
-                .find(|(_, cons)| {
-                    cons.head() == Term::small(42).unwrap() && cons.tail() == Term::NIL
-                })
-                .expect("the list returned by make_list is live in a Y slot")
-                .0;
-            let start = (result.tagged_word() & !0b11) as usize;
-            assert!(start >= heap.abi.heap as usize);
-            assert!(start + 2 * size_of::<u64>() <= htop as usize);
-            assert!(htop <= stop);
+    {
+        // The test thread is unmanaged: it delays thread progress around erts_proc_lookup_raw.
+        let _delay = crate::erts_thr_progress_unmanaged_delay();
+        crate::erl_process::proc_tab_lookup_raw(pid, |rp| {
+            crate::erts_proc_trylock_main(rp, |process, _| {
+                let heap = process.heap();
+                let (htop, stop) = heap.heap_cursor();
+                assert_eq!(
+                    stop,
+                    heap.abi.hend.wrapping_sub(reference_stack_words as usize)
+                );
+                assert_eq!(
+                    heap.stack_raw_words().last().copied(),
+                    Some(crate::beam_jit_main::beam_normal_exit().addr() as u64)
+                );
+                let result = heap
+                    .stack_terms()
+                    .filter_map(|term| Cons::try_from(term).ok().map(|cons| (term, cons)))
+                    .find(|(_, cons)| {
+                        cons.head() == Term::small(42).unwrap() && cons.tail() == Term::NIL
+                    })
+                    .expect("the list returned by make_list is live in a Y slot")
+                    .0;
+                let start = (result.tagged_word() & !0b11) as usize;
+                assert!(start >= heap.abi.heap as usize);
+                assert!(start + 2 * size_of::<u64>() <= htop as usize);
+                assert!(htop <= stop);
+            })
         })
+        .flatten()
         .expect("the child is waiting with its MAIN lock released");
+    }
 }

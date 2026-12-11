@@ -21,14 +21,14 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 pub(super) unsafe fn clone_binary_owner(
     bin_ref: Term,
 ) -> (u64, u64, u64, arinsal_alloc::raw::OwnedBinaryRef) {
+    // SAFETY: the caller keeps the source BinRef live for this read.
+    let bin_ref = unsafe { bin_ref.raw_ptr() };
+    let header = load(bin_ref.wrapping_add(1)) as *const u64;
+    let flags = load(header);
+    let capacity = load(header.wrapping_add(3));
     // SAFETY: the source BinRef keeps the Binary live while taking its count.
-    unsafe {
-        let header = *bin_ref.raw_ptr().add(1) as *const u64;
-        let flags = *header;
-        let capacity = *header.add(3);
-        let owner = arinsal_alloc::raw::OwnedBinaryRef::inc_from_header(header);
-        (header as u64, flags, capacity / 8, owner)
-    }
+    let owner = unsafe { arinsal_alloc::raw::OwnedBinaryRef::inc_from_header(header) };
+    (header as u64, flags, capacity / 8, owner)
 }
 
 /// Transfer the copied Binary's count to the destination BinRef chain.
@@ -44,8 +44,7 @@ pub(super) unsafe fn retain_cloned_binary_owner<H: HeapAlloc + ?Sized>(
     overhead_words: u64,
     owner: arinsal_alloc::raw::OwnedBinaryRef,
 ) {
-    // SAFETY: the destination has room for the BinRef and is exclusively owned by the copy.
-    unsafe { *bin_ref.add(1) = ptr };
+    store(bin_ref.wrapping_add(1), ptr);
     let writable = flags & crate::bits::BINARY_FLAG_WRITABLE != 0;
     heap.link_bin_ref(bin_ref, writable, overhead_words, Some(owner));
 }
@@ -209,10 +208,10 @@ pub fn erts_debug_foreach_off_heap(mut head: usize, mut visit: impl FnMut(OffHea
                 visit(OffHeapThing::Magic(&owner));
             }
             OffHeapKind::Node => {
-                let referenced = ManuallyDrop::new(Node::from_raw(header.opaque()));
+                let np = header.external_node();
                 visit(OffHeapThing::External {
-                    sysname: referenced.sysname(),
-                    creation: referenced.creation(),
+                    sysname: np.sysname(),
+                    creation: np.creation(),
                 });
             }
             OffHeapKind::BinRef => visit(OffHeapThing::BinRef),
@@ -248,7 +247,7 @@ pub unsafe fn for_each_off_heap_binary_comp(
         let mut temporary = [0; 3];
         let aligned = align_offheap(head, &mut temporary);
         visit_off_heap_binary(aligned, &mut visit);
-        head = load((aligned as *const u64).wrapping_add(2)) as usize;
+        head = OffHeapHeader::at(aligned).next();
     }
 }
 
@@ -263,21 +262,22 @@ pub unsafe fn for_each_off_heap_binary(
 ) {
     while head != 0 {
         visit_off_heap_binary(head, &mut visit);
-        head = load((head as *const u64).wrapping_add(2)) as usize;
+        head = OffHeapHeader::at(head).next();
     }
 }
 
 fn visit_off_heap_binary(head: usize, visit: &mut impl FnMut(usize, usize, usize)) {
     if crate::heap::off_heap_node_is_bin_ref(head) {
-        let binary = load((head as *const u64).wrapping_add(1)) as *const u64;
-        let capacity = load(binary.wrapping_add(3)) as usize;
+        let header = OffHeapHeader::at(head);
+        let binary = header.opaque() as *const u64;
+        let capacity = usize::from_ne_bytes(header.bin_ref_capacity().to_ne_bytes());
         // SAFETY: this chain owns a reference to the Binary.
         let binary = unsafe { arinsal_alloc::raw::BinaryView::from_header(binary) };
         let refs = binary.load(2, std::sync::atomic::Ordering::Relaxed);
         visit(
             binary.header_ptr() as usize,
             capacity,
-            refs.expect("live Binary") as usize,
+            usize::from_ne_bytes(refs.expect("live Binary").to_ne_bytes()),
         );
     }
 }
@@ -316,8 +316,9 @@ pub fn nc_heap_size(nc: Term) -> usize {
     if nc.is_immed() {
         return 0;
     }
-    // SAFETY: a boxed node container points at its live thing header.
-    let header = unsafe { *nc.raw_ptr() };
+    // SAFETY: a boxed node container points at its live thing.
+    let thing = unsafe { nc.raw_ptr() };
+    let header = load(thing);
     (header >> 6) as usize + 1
 }
 
@@ -330,11 +331,10 @@ pub fn store_nc<H: HeapAlloc + ?Sized>(nc: Term, dst: &mut H) -> Term {
     if nc.is_immed() {
         return nc;
     }
-    // SAFETY: a boxed node container points at its live thing, `words` long.
-    let (objp, hdr, word1) = unsafe {
-        let objp = nc.raw_ptr();
-        (objp, *objp, *objp.add(1))
-    };
+    // SAFETY: the boxed node container points at its live thing for the duration of the copy.
+    let objp = unsafe { nc.raw_ptr() };
+    let hdr = load(objp);
+    let word1 = load(objp.wrapping_add(1));
     let words = (hdr >> 6) as usize + 1;
     let thing = dst.alloc_halloc(words);
     let htop = thing;
@@ -617,12 +617,10 @@ pub fn copy_shared<H: HeapAlloc + ?Sized>(
     literals: &LiteralAreas,
 ) -> Term {
     let mut info = ShCopy::new(copy_literals, *literals);
-    // SAFETY: `root` is a live term of the caller, which nothing else reads or moves until
-    // the perform below has restored it; the destination is allocated in between.
-    unsafe {
-        let size = copy_shared_calculate(root, &mut info);
-        copy_shared_perform(root, size, &mut info, dst)
-    }
+    // SAFETY: the caller owns the live source term and nothing else reads or moves it.
+    let size = unsafe { copy_shared_calculate(root, &mut info) };
+    // SAFETY: this restores the source from that calculation using the same metadata.
+    unsafe { copy_shared_perform(root, size, &mut info, dst) }
 }
 
 fn copy_struct_alloc<H: HeapAlloc + ?Sized>(
@@ -716,175 +714,174 @@ fn copy_struct_into_layout<H: HeapAlloc + ?Sized, const REQUIRE_FULL: bool>(
     // The pending pointer to copy and the word that receives the copy (copy.c `obj`, `argp`).
     let mut argp: *mut u64 = &mut res;
     let mut obj = root;
-    // SAFETY: `base` is `size` writable words that do not alias `root`. Every
-    // source pointer is a live cons or boxed object. Off-heap owners are
-    // retained on `dst` the way copy_struct links them into `off_heap`.
-    unsafe {
-        // Port of copy.c:676-1010 (copy_struct_x): `L_copy` handles one pointer, then the
-        // scan of `hp..htop` finds the next uncopied pointer and jumps back (`goto L_copy`).
-        'copy: loop {
-            if obj.0 & 3 == 1 {
-                // L_copy_list.
-                let mut objp = (obj.0 - 1) as *const u64;
-                if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
-                    *argp = obj.0;
-                } else {
-                    'list: loop {
-                        let tp = argp;
-                        let elem = Term(*objp);
-                        let tailp = if elem.is_immed() {
-                            hbot = hbot.sub(2);
-                            *hbot = elem.0;
-                            hbot.add(1)
-                        } else {
-                            *htop = elem.0;
-                            let tailp = htop.add(1);
-                            htop = htop.add(2);
-                            tailp
-                        };
-                        *tp = Term::from_ptr(tailp.sub(1), 1).0;
-                        argp = tailp;
-                        obj = Term(*objp.add(1));
-                        if obj.0 & 3 != 1 {
-                            match obj.0 & 3 {
-                                2 => continue 'copy,
-                                3 => {
-                                    *argp = obj.0;
-                                    break 'list;
-                                }
-                                _ => {
-                                    debug_assert!(false, "copy_struct bad list tail {:#x}", obj.0);
-                                    *argp = obj.0;
-                                    break 'list;
-                                }
+    // The reserved destination does not alias the live source term.
+    // Port of copy.c:676-1010 (copy_struct_x): `L_copy` handles one pointer, then the
+    // scan of `hp..htop` finds the next uncopied pointer and jumps back (`goto L_copy`).
+    'copy: loop {
+        if obj.0 & 3 == 1 {
+            // L_copy_list.
+            let mut objp = (obj.0 - 1) as *const u64;
+            if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
+                store(argp, obj.0);
+            } else {
+                'list: loop {
+                    let tp = argp;
+                    let elem = Term(load(objp));
+                    let tailp = if elem.is_immed() {
+                        hbot = hbot.wrapping_sub(2);
+                        store(hbot, elem.0);
+                        hbot.wrapping_add(1)
+                    } else {
+                        store(htop, elem.0);
+                        let tailp = htop.wrapping_add(1);
+                        htop = htop.wrapping_add(2);
+                        tailp
+                    };
+                    store(tp, Term::from_ptr(tailp.wrapping_sub(1), 1).0);
+                    argp = tailp;
+                    obj = Term(load(objp.wrapping_add(1)));
+                    if obj.0 & 3 != 1 {
+                        match obj.0 & 3 {
+                            2 => continue 'copy,
+                            3 => {
+                                store(argp, obj.0);
+                                break 'list;
                             }
-                        }
-                        objp = (obj.0 - 1) as *const u64;
-                        if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
-                            *argp = obj.0;
-                            break 'list;
+                            _ => {
+                                debug_assert!(false, "copy_struct bad list tail {:#x}", obj.0);
+                                store(argp, obj.0);
+                                break 'list;
+                            }
                         }
                     }
-                }
-            } else {
-                // L_copy_boxed.
-                let mut objp = (obj.0 - 2) as *const u64;
-                if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
-                    *argp = obj.0;
-                } else {
-                    let hdr = *objp;
-                    // Debug-only: the sized block must hold this object (erts copy_struct
-                    // asserts `htop <= hbot` on exit; here also before each object).
-                    debug_assert!(
-                        (hbot as usize).wrapping_sub(htop as usize) / 8
-                            >= copy_object_words(objp, hdr),
-                        "copy_struct overflow: root={:#x} size={size} src={:#x} hdr={hdr:#x} free={}",
-                        root.0,
-                        objp as usize,
-                        (hbot as usize).wrapping_sub(htop as usize) / 8
-                    );
-                    match hdr & 63 {
-                        ARITY => {
-                            let n = (hdr >> 6) as usize;
-                            if n == 0 {
-                                *argp = crate::global_empty_tuple().0;
-                            } else {
-                                *argp = Term::from_ptr(htop, 2).0;
-                                let tp = htop;
-                                *htop = *objp;
-                                htop = htop.add(1);
-                                objp = objp.add(1);
-                                let mut const_flag = true;
-                                for _ in 0..n {
-                                    let elem = Term(*objp);
-                                    objp = objp.add(1);
-                                    if !elem.is_immed() {
-                                        const_flag = false;
-                                    }
-                                    *htop = elem.0;
-                                    htop = htop.add(1);
-                                }
-                                if const_flag {
-                                    const_tuple = tp;
-                                }
-                            }
-                        }
-                        RECORD => {
-                            let n = (hdr >> 6) as usize;
-                            *argp = Term::from_ptr(htop, 2).0;
-                            let words = n + 1;
-                            std::ptr::copy_nonoverlapping(objp, htop, words);
-                            htop = htop.add(words);
-                        }
-                        SUB_BITS => {
-                            hbot = copy_sub_bits(objp, argp, hbot, dst);
-                        }
-                        FUN => {
-                            let nfree = ((hdr >> 16) & 255) as usize;
-                            let words = 2 + nfree;
-                            let dst_fun = htop;
-                            std::ptr::copy_nonoverlapping(objp, dst_fun, words);
-                            htop = htop.add(words);
-                            *argp = Term::from_ptr(dst_fun, 2).0;
-                        }
-                        EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
-                            htop = copy_off_heap_thing(objp, hdr, argp, htop, dst, false);
-                        }
-                        MAP => {
-                            htop = copy_map(objp, hdr, argp, htop);
-                        }
-                        REF if crate::is_magic_ref_thing_with_hdr(hdr, *objp.add(1)) => {
-                            let owner = crate::MagicBin::thing_owner(*objp.add(1), true);
-                            let thing = htop;
-                            htop = copy_off_heap_thing(objp, hdr, argp, htop, dst, true);
-                            dst.link_magic_ref(thing, owner);
-                        }
-                        _ => {
-                            let words = ((hdr >> 6) as usize) + 1;
-                            hbot = hbot.sub(words);
-                            std::ptr::copy_nonoverlapping(objp, hbot, words);
-                            *argp = Term::from_ptr(hbot, 2).0;
-                        }
+                    objp = (obj.0 - 1) as *const u64;
+                    if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
+                        store(argp, obj.0);
+                        break 'list;
                     }
                 }
             }
-            // The scan of the copied words for pointers not yet copied.
-            loop {
-                if hp == htop {
-                    if REQUIRE_FULL {
-                        debug_assert_eq!(
-                            htop, hbot,
-                            "copy_struct htop/hbot root={:#x} size={size}",
-                            root.0
-                        );
-                    }
-                    let end = base.wrapping_add(size);
-                    return CopyLayout {
-                        root: Term(res),
-                        front_words: (htop as usize - base as usize) / 8,
-                        back_words: (end as usize - hbot as usize) / 8,
-                    };
-                }
-                let word = *hp;
-                match word & 3 {
-                    1 | 2 => {
-                        let objp = Term(word).raw_ptr();
-                        argp = hp;
-                        hp = hp.add(1);
-                        if !in_copy_area(objp, hstart, hsize) {
-                            obj = Term(word);
-                            continue 'copy;
-                        }
-                    }
-                    0 => {
-                        if header_is_thing(word) || hp == const_tuple {
-                            hp = hp.add(copy_scan_skip(word));
+        } else {
+            // L_copy_boxed.
+            let mut objp = (obj.0 - 2) as *const u64;
+            if is_kept_literal(objp as usize, literal_start, literal_size, litopt) {
+                store(argp, obj.0);
+            } else {
+                let hdr = load(objp);
+                // Debug-only: the sized block must hold this object (erts copy_struct
+                // asserts `htop <= hbot` on exit; here also before each object).
+                debug_assert!(
+                    (hbot as usize).wrapping_sub(htop as usize) / 8 >= copy_object_words(objp, hdr),
+                    "copy_struct overflow: root={:#x} size={size} src={:#x} hdr={hdr:#x} free={}",
+                    root.0,
+                    objp as usize,
+                    (hbot as usize).wrapping_sub(htop as usize) / 8
+                );
+                match hdr & 63 {
+                    ARITY => {
+                        let n = (hdr >> 6) as usize;
+                        if n == 0 {
+                            store(argp, crate::global_empty_tuple().0);
                         } else {
-                            hp = hp.add(1);
+                            store(argp, Term::from_ptr(htop, 2).0);
+                            let tp = htop;
+                            store(htop, load(objp));
+                            htop = htop.wrapping_add(1);
+                            objp = objp.wrapping_add(1);
+                            let mut const_flag = true;
+                            for _ in 0..n {
+                                let elem = Term(load(objp));
+                                objp = objp.wrapping_add(1);
+                                if !elem.is_immed() {
+                                    const_flag = false;
+                                }
+                                store(htop, elem.0);
+                                htop = htop.wrapping_add(1);
+                            }
+                            if const_flag {
+                                const_tuple = tp;
+                            }
                         }
                     }
-                    _ => hp = hp.add(1),
+                    RECORD => {
+                        let n = (hdr >> 6) as usize;
+                        store(argp, Term::from_ptr(htop, 2).0);
+                        let words = n + 1;
+                        // SAFETY: the live record and its reserved destination are disjoint.
+                        unsafe { std::ptr::copy_nonoverlapping(objp, htop, words) };
+                        htop = htop.wrapping_add(words);
+                    }
+                    SUB_BITS => {
+                        hbot = copy_sub_bits(objp, argp, hbot, dst);
+                    }
+                    FUN => {
+                        let nfree = ((hdr >> 16) & 255) as usize;
+                        let words = 2 + nfree;
+                        let dst_fun = htop;
+                        // SAFETY: the live fun and its reserved destination are disjoint.
+                        unsafe { std::ptr::copy_nonoverlapping(objp, dst_fun, words) };
+                        htop = htop.wrapping_add(words);
+                        store(argp, Term::from_ptr(dst_fun, 2).0);
+                    }
+                    EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
+                        htop = copy_off_heap_thing(objp, hdr, argp, htop, dst, false);
+                    }
+                    MAP => {
+                        htop = copy_map(objp, hdr, argp, htop);
+                    }
+                    REF if crate::is_magic_ref_thing_with_hdr(hdr, load(objp.wrapping_add(1))) => {
+                        let owner = crate::MagicBin::thing_owner(load(objp.wrapping_add(1)), true);
+                        let thing = htop;
+                        htop = copy_off_heap_thing(objp, hdr, argp, htop, dst, true);
+                        dst.link_magic_ref(thing, owner);
+                    }
+                    _ => {
+                        let words = ((hdr >> 6) as usize) + 1;
+                        hbot = hbot.wrapping_sub(words);
+                        // SAFETY: the sized destination reserves disjoint words for this leaf.
+                        unsafe { std::ptr::copy_nonoverlapping(objp, hbot, words) };
+                        store(argp, Term::from_ptr(hbot, 2).0);
+                    }
                 }
+            }
+        }
+        // The scan of the copied words for pointers not yet copied.
+        loop {
+            if hp == htop {
+                if REQUIRE_FULL {
+                    debug_assert_eq!(
+                        htop, hbot,
+                        "copy_struct htop/hbot root={:#x} size={size}",
+                        root.0
+                    );
+                }
+                let end = base.wrapping_add(size);
+                return CopyLayout {
+                    root: Term(res),
+                    front_words: (htop as usize - base as usize) / 8,
+                    back_words: (end as usize - hbot as usize) / 8,
+                };
+            }
+            let word = load(hp);
+            match word & 3 {
+                1 | 2 => {
+                    // SAFETY: this scan word is a tagged live cons or boxed object.
+                    let objp = unsafe { Term(word).raw_ptr() };
+                    argp = hp;
+                    hp = hp.wrapping_add(1);
+                    if !in_copy_area(objp, hstart, hsize) {
+                        obj = Term(word);
+                        continue 'copy;
+                    }
+                }
+                0 => {
+                    if header_is_thing(word) || hp == const_tuple {
+                        hp = hp.wrapping_add(copy_scan_skip(word));
+                    } else {
+                        hp = hp.wrapping_add(1);
+                    }
+                }
+                _ => hp = hp.wrapping_add(1),
             }
         }
     }
@@ -895,32 +892,33 @@ fn copy_map(objp: *const u64, hdr: u64, argp: *mut u64, htop: *mut u64) -> *mut 
     // HAMT heads copy the header then fall through to the node payload.
     let tp = htop;
     let map_type = (hdr >> 6) & 3;
-    // SAFETY: the source map is live and `size_object_x` reserved these words.
-    unsafe {
-        match map_type {
-            0 => {
-                let words = (*objp.add(1) as usize) + 3;
-                *argp = Term::from_ptr(tp, 2).0;
-                std::ptr::copy_nonoverlapping(objp, tp, words);
-                tp.add(words)
-            }
-            2 | 3 => {
-                *tp = *objp;
-                let n = 1 + ((hdr >> 16) as u16).count_ones() as usize;
-                std::ptr::copy_nonoverlapping(objp.add(1), tp.add(1), n);
-                *argp = Term::from_ptr(tp, 2).0;
-                tp.add(1 + n)
-            }
-            1 => {
-                let n = 1 + ((hdr >> 16) as u16).count_ones() as usize;
-                std::ptr::copy_nonoverlapping(objp, tp, n);
-                *argp = Term::from_ptr(tp, 2).0;
-                tp.add(n)
-            }
-            _ => {
-                debug_assert!(false, "copy_struct bad hashmap type {map_type}");
-                htop
-            }
+    match map_type {
+        0 => {
+            let words = usize::from_ne_bytes(load(objp.wrapping_add(1)).to_ne_bytes()) + 3;
+            store(argp, Term::from_ptr(tp, 2).0);
+            // SAFETY: size_object_x reserved these words separately from the live flatmap.
+            unsafe { std::ptr::copy_nonoverlapping(objp, tp, words) };
+            tp.wrapping_add(words)
+        }
+        2 | 3 => {
+            store(tp, load(objp));
+            // Port of erts/emulator/beam/erl_term.h (MAP_HEADER_VAL), OTP-29.1.1.
+            let n = 1 + ((hdr >> 16) & 0xffff).count_ones() as usize;
+            // SAFETY: the source head and its reserved destination each cover the payload.
+            unsafe { std::ptr::copy_nonoverlapping(objp.wrapping_add(1), tp.wrapping_add(1), n) };
+            store(argp, Term::from_ptr(tp, 2).0);
+            tp.wrapping_add(1 + n)
+        }
+        1 => {
+            let n = 1 + ((hdr >> 16) & 0xffff).count_ones() as usize;
+            // SAFETY: size_object_x reserved space for this live HAMT node's header and slots.
+            unsafe { std::ptr::copy_nonoverlapping(objp, tp, n) };
+            store(argp, Term::from_ptr(tp, 2).0);
+            tp.wrapping_add(n)
+        }
+        _ => {
+            debug_assert!(false, "copy_struct bad hashmap type {map_type}");
+            htop
         }
     }
 }
@@ -939,17 +937,15 @@ fn copy_off_heap_thing<H: HeapAlloc + ?Sized>(
     let words = ((hdr >> 6) as usize) + 1;
     let tp = htop;
     // SAFETY: the external or magic thing is live and the destination has `words` free.
-    unsafe {
-        std::ptr::copy_nonoverlapping(objp, tp, words);
-        *argp = Term::from_ptr(tp, 2).0;
-        if !magic_already_retained {
-            let node = Node::ref_raw(*tp.add(1));
-            // The copied `next` belongs to the source list; the link below rewrites it.
-            *tp.add(2) = 0;
-            dst.link_node(tp, node);
-        }
-        tp.add(words)
+    unsafe { std::ptr::copy_nonoverlapping(objp, tp, words) };
+    store(argp, Term::from_ptr(tp, 2).0);
+    if !magic_already_retained {
+        let node = Node::ref_raw(super::external_thing_node(Term::from_ptr(tp, 2)));
+        // The copied `next` belongs to the source list; the link below rewrites it.
+        store(tp.wrapping_add(2), 0);
+        dst.link_node(tp, node);
     }
+    tp.wrapping_add(words)
 }
 
 #[cold]
@@ -962,57 +958,57 @@ fn copy_sub_bits<H: HeapAlloc + ?Sized>(
 ) -> *mut u64 {
     // Port of copy.c:812-864. A BinRef is copied with its sub-bits; a match
     // context over a heap bitstring becomes a heap bitstring of that window.
-    // SAFETY: `objp` points to a live sub-bits. Word 4 is its original boxed term. The
-    // destination tail has the words `size_object_x` reserved for this object,
-    // and those words do not overlap the source.
-    unsafe {
-        let orig = Term(*objp.add(4));
-        let underlying = orig.raw_ptr();
-        let uhdr = *underlying;
-        if uhdr & 63 == BIN_REF {
-            super::erts_pin_writable_binary(objp.cast_mut(), underlying.cast_mut());
-            let to_br = hbot.sub(3);
-            let to_sb = to_br.sub(5);
-            hbot = to_sb;
-            std::ptr::copy_nonoverlapping(underlying, to_br, 3);
-            std::ptr::copy_nonoverlapping(objp, to_sb, 5);
-            *to_sb.add(4) = Term::from_ptr(to_br, 2).0;
-            *argp = Term::from_ptr(to_sb, 2).0;
-            let (ptr, flags, overhead, owner) = clone_binary_owner(orig);
-            retain_cloned_binary_owner(dst, to_br, ptr, flags, overhead, owner);
-            return hbot;
-        }
-        copy_match_context_bits(objp, argp, hbot)
+    let orig = Term(load(objp.wrapping_add(4)));
+    // SAFETY: the live sub-bits stores its original boxed term in word four.
+    let underlying = unsafe { orig.raw_ptr() };
+    let uhdr = load(underlying);
+    if uhdr == super::HEADER_BIN_REF {
+        let to_br = hbot.wrapping_sub(3);
+        let to_sb = to_br.wrapping_sub(5);
+        hbot = to_sb;
+        // SAFETY: the owner can pin this sub-bits and its live original BinRef.
+        unsafe { super::erts_pin_writable_binary(objp.cast_mut(), underlying.cast_mut()) };
+        // SAFETY: the live source BinRef retains the backing Binary through the copy.
+        let (ptr, flags, overhead, owner) = unsafe { clone_binary_owner(orig) };
+        // SAFETY: the copy also reserves a disjoint five-word destination for the SubBits.
+        unsafe { std::ptr::copy_nonoverlapping(objp, to_sb, 5) };
+        // SAFETY: the copy reserves a disjoint three-word destination for the BinRef.
+        unsafe { std::ptr::copy_nonoverlapping(underlying, to_br, 3) };
+        store(to_sb.wrapping_add(4), Term::from_ptr(to_br, 2).0);
+        // SAFETY: the new BinRef is unpublished and owner retains its copied Binary.
+        unsafe { retain_cloned_binary_owner(dst, to_br, ptr, flags, overhead, owner) };
+        store(argp, Term::from_ptr(to_sb, 2).0);
+        return hbot;
     }
+    copy_match_context_bits(objp, argp, hbot)
 }
 
 /// A match context over a heap bitstring becomes a heap bitstring of its window, below `hbot`.
 /// Reads only the sub-bits words, not the header of its original.
 // Port of erts/emulator/beam/copy.c:849-860 and copy.c:1703-1716 (`HEAP_BITSTRING`), OTP-29.1.1.
 fn copy_match_context_bits(objp: *const u64, argp: *mut u64, hbot: *mut u64) -> *mut u64 {
-    // SAFETY: `objp` is a live sub-bits whose base, start and end describe its window. The
-    // destination below `hbot` has the heap-bitstring words its size reserved, and they do
-    // not overlap the source.
-    unsafe {
-        let start = *objp.add(2) as usize;
-        let end = *objp.add(3) as usize;
-        let bits = end.wrapping_sub(start);
-        let words = heap_bits_words(bits);
-        let to = hbot.sub(words);
-        *to = (((words - 1) as u64) << 6) | HEAP_BITS;
-        *to.add(1) = bits as u64;
-        if words > 2 {
-            let payload = (words - 2) * 8;
-            std::ptr::write_bytes(to.add(2).cast::<u8>(), 0, payload);
-            let base = (*objp.add(1) & !3) as *const u8;
-            let src_len = start.saturating_add(bits).div_ceil(8);
-            let src = std::slice::from_raw_parts(base, src_len);
-            let dst = std::slice::from_raw_parts_mut(to.add(2).cast::<u8>(), payload);
-            copy_binary_to_buffer(dst, src, start, bits);
-        }
-        *argp = Term::from_ptr(to, 2).0;
-        to
+    let start = usize::from_ne_bytes(load(objp.wrapping_add(2)).to_ne_bytes());
+    let end = usize::from_ne_bytes(load(objp.wrapping_add(3)).to_ne_bytes());
+    let bits = end.wrapping_sub(start);
+    let words = heap_bits_words(bits);
+    let to = hbot.wrapping_sub(words);
+    store(to, (((words - 1) as u64) << 6) | HEAP_BITS);
+    store(to.wrapping_add(1), bits as u64);
+    if words > 2 {
+        let payload = (words - 2) * 8;
+        let bytes = to.wrapping_add(2).cast::<u8>();
+        // SAFETY: the reserved destination includes the whole exclusive payload.
+        unsafe { bytes.write_bytes(0, payload) };
+        let base = (load(objp.wrapping_add(1)) & !3) as *const u8;
+        let src_len = start.saturating_add(bits).div_ceil(8);
+        // SAFETY: the live SubBits describes the window in its original heap bitstring.
+        let src = unsafe { std::slice::from_raw_parts(base, src_len) };
+        // SAFETY: the destination bytes are initialized and disjoint from the source.
+        let dst = unsafe { std::slice::from_raw_parts_mut(bytes, payload) };
+        copy_binary_to_buffer(dst, src, start, bits);
     }
+    store(argp, Term::from_ptr(to, 2).0);
+    to
 }
 
 #[inline(always)]
@@ -1123,14 +1119,13 @@ struct BitStoreFetch {
     bitoffs: u32,
 }
 
-/// `BITSTORE_FETCH(b, dst)`, expanded inside the caller's `unsafe` block: the store has a word
-/// left when the buffer is empty.
+/// `BITSTORE_FETCH(b, dst)`: the store has a word left when the buffer is empty.
 macro_rules! bitstore_fetch {
     ($b:expr) => {{
         let b: &mut BitStoreFetch = $b;
         if b.bitoffs == 0 {
-            b.buffer = *b.words;
-            b.words = b.words.add(1);
+            b.buffer = load(b.words);
+            b.words = b.words.wrapping_add(1);
             b.bitoffs = u64::BITS;
         }
         b.bitoffs -= 2;
@@ -1141,15 +1136,14 @@ macro_rules! bitstore_fetch {
 }
 
 /// The header of a boxed object as it was before the traversal marked it: a visited header
-/// keeps its subtag bits, a shared one is `SHTABLE_X` of its entry in `shtable`. Expanded
-/// inside the caller's `unsafe` block: a shared mark names an entry of `shtable`.
+/// keeps its subtag bits, a shared one names an initialized entry in `shtable` (`SHTABLE_X`).
 macro_rules! unmarked_header {
     ($word:expr, $shtable:expr) => {{
         let word: u64 = $word;
         let shtable: *const u64 = $shtable;
         match word & 3 {
             BOXED_SHARED_UNPROCESSED | BOXED_SHARED_PROCESSED => {
-                *shtable.add((word >> 2) as usize) & !3
+                load(shtable.wrapping_add((word >> 2) as usize)) & !3
             }
             _ => word & !3,
         }
@@ -1195,139 +1189,143 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
     let mut shtable = ErtsEStack::<u64, DEF_ESTACK_SIZE>::new(&mut info.shtable_default);
     let mut shtable_offset = 0u64;
     let mut sum = 0;
-    // SAFETY: the caller's contract: every non-literal object reached from `obj` is live and
-    // writable by this traversal alone, and literals are only read.
-    unsafe {
-        loop {
-            match obj & 3 {
-                1 => {
-                    let ptr = (obj - 1) as *mut u64;
-                    if crate::literal::is_literal_address(ptr as usize) {
-                        if info.copy_literals || info.purge.in_purge_area(ptr as usize) {
-                            info.literal_size += size_object(Term(obj));
+    // The caller owns every non-literal object reached by the traversal.
+    loop {
+        match obj & 3 {
+            1 => {
+                let ptr = (obj - 1) as *mut u64;
+                if crate::literal::is_literal_address(ptr as usize) {
+                    if info.copy_literals || info.purge.in_purge_area(ptr as usize) {
+                        info.literal_size += size_object(Term(obj));
+                    }
+                } else {
+                    let head = load(ptr);
+                    let tail = load(ptr.wrapping_add(1));
+                    if tail & 3 == TAG_PRIMARY_HEADER || head & 3 == TAG_PRIMARY_HEADER {
+                        // Visited before: unless already shared, table it.
+                        if tail != crate::THE_NON_VALUE {
+                            let e = shtable_offset;
+                            shtable.push4(head, tail, 0, ptr as u64);
+                            shtable_offset += SHTABLE_INCR as u64;
+                            store(ptr, (e << 2) | LIST_SHARED_UNPROCESSED);
+                            store(ptr.wrapping_add(1), crate::THE_NON_VALUE);
                         }
                     } else {
-                        let head = *ptr;
-                        let tail = *ptr.add(1);
-                        if tail & 3 == TAG_PRIMARY_HEADER || head & 3 == TAG_PRIMARY_HEADER {
-                            // Visited before: unless already shared, table it.
-                            if tail != crate::THE_NON_VALUE {
-                                let e = shtable_offset;
-                                shtable.push4(head, tail, 0, ptr as u64);
-                                shtable_offset += SHTABLE_INCR as u64;
-                                *ptr = (e << 2) | LIST_SHARED_UNPROCESSED;
-                                *ptr.add(1) = crate::THE_NON_VALUE;
+                        match tail & 3 {
+                            1 => store(ptr.wrapping_add(1), (tail - 1) | TAG_PRIMARY_HEADER),
+                            3 => {
+                                store(ptr, (head - (head & 3)) | TAG_PRIMARY_HEADER);
+                                store(ptr.wrapping_add(1), (tail - 3) | (head & 3));
                             }
-                        } else {
-                            match tail & 3 {
-                                1 => *ptr.add(1) = (tail - 1) | TAG_PRIMARY_HEADER,
-                                3 => {
-                                    *ptr = (head - (head & 3)) | TAG_PRIMARY_HEADER;
-                                    *ptr.add(1) = (tail - 3) | (head & 3);
-                                }
-                                _ => {
-                                    bits.put(head & 3);
-                                    *ptr = (head - (head & 3)) | TAG_PRIMARY_HEADER;
-                                    *ptr.add(1) = (tail - 2) | TAG_PRIMARY_HEADER;
-                                }
+                            _ => {
+                                bits.put(head & 3);
+                                store(ptr, (head - (head & 3)) | TAG_PRIMARY_HEADER);
+                                store(ptr.wrapping_add(1), (tail - 2) | TAG_PRIMARY_HEADER);
                             }
-                            sum += 2;
-                            if !is_const(head) {
-                                queue.put(head);
-                            }
-                            obj = tail;
-                            continue;
                         }
+                        sum += 2;
+                        if !is_const(head) {
+                            queue.put(head);
+                        }
+                        obj = tail;
+                        continue;
                     }
                 }
-                2 => {
-                    let ptr = (obj - 2) as *mut u64;
-                    if crate::literal::is_literal_address(ptr as usize) {
-                        if obj != empty_tuple_literal
-                            && (info.copy_literals || info.purge.in_purge_area(ptr as usize))
-                        {
-                            info.literal_size += size_object(Term(obj));
+            }
+            2 => {
+                let ptr = (obj - 2) as *mut u64;
+                if crate::literal::is_literal_address(ptr as usize) {
+                    if obj != empty_tuple_literal
+                        && (info.copy_literals || info.purge.in_purge_area(ptr as usize))
+                    {
+                        info.literal_size += size_object(Term(obj));
+                    }
+                } else {
+                    let hdr = load(ptr);
+                    if hdr & 3 != TAG_PRIMARY_HEADER {
+                        // Visited before: unless already shared, table it.
+                        if hdr & 3 == BOXED_VISITED {
+                            let e = shtable_offset;
+                            shtable.push4(hdr, crate::THE_NON_VALUE, 0, ptr as u64);
+                            shtable_offset += SHTABLE_INCR as u64;
+                            store(ptr, (e << 2) | BOXED_SHARED_UNPROCESSED);
                         }
                     } else {
-                        let hdr = *ptr;
-                        if hdr & 3 != TAG_PRIMARY_HEADER {
-                            // Visited before: unless already shared, table it.
-                            if hdr & 3 == BOXED_VISITED {
-                                let e = shtable_offset;
-                                shtable.push4(hdr, crate::THE_NON_VALUE, 0, ptr as u64);
-                                shtable_offset += SHTABLE_INCR as u64;
-                                *ptr = (e << 2) | BOXED_SHARED_UNPROCESSED;
+                        if hdr & 63 == SUB_BITS {
+                            let underlying = (load(ptr.wrapping_add(4)) - 2) as *mut u64;
+                            let orig_hdr = unmarked_header!(load(underlying), shtable.start());
+                            if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
+                                // SAFETY: this traversal owns the live SubBits and original BinRef.
+                                unsafe { super::erts_pin_writable_binary(ptr, underlying) };
                             }
-                        } else {
-                            if hdr & 63 == SUB_BITS {
-                                let underlying = (*ptr.add(4) - 2) as *mut u64;
-                                let orig_hdr = unmarked_header!(*underlying, shtable.start());
+                        }
+                        store(ptr, (hdr - (hdr & 3)) + BOXED_VISITED);
+                        match hdr & 63 {
+                            ARITY | RECORD => {
+                                // The empty tuple is the global literal handled above.
+                                let arity = (hdr >> 6) as usize;
+                                debug_assert!(arity != 0);
+                                sum += arity + 1;
+                                for index in 1..=arity {
+                                    let child = load(ptr.wrapping_add(index));
+                                    if !is_const(child) {
+                                        queue.put(child);
+                                    }
+                                }
+                            }
+                            FUN => {
+                                let num_free = ((hdr >> 16) & 255) as usize;
+                                sum += 2 + num_free;
+                                for index in 0..num_free {
+                                    let child = load(ptr.wrapping_add(2 + index));
+                                    if !is_const(child) {
+                                        queue.put(child);
+                                    }
+                                }
+                            }
+                            SUB_BITS => {
+                                let orig = load(ptr.wrapping_add(4));
+                                let underlying = (orig - 2) as *const u64;
+                                let orig_hdr = unmarked_header!(load(underlying), shtable.start());
                                 if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
-                                    super::erts_pin_writable_binary(ptr, underlying);
+                                    queue.put(orig);
+                                    sum += ERL_SUB_BITS_SIZE;
+                                } else {
+                                    // A match context over a heap bitstring: a blunt copy
+                                    // that ignores sharing.
+                                    let end = usize::from_ne_bytes(
+                                        load(ptr.wrapping_add(3)).to_ne_bytes(),
+                                    );
+                                    let start = usize::from_ne_bytes(
+                                        load(ptr.wrapping_add(2)).to_ne_bytes(),
+                                    );
+                                    sum += heap_bits_words(end.wrapping_sub(start));
                                 }
                             }
-                            *ptr = (hdr - (hdr & 3)) + BOXED_VISITED;
-                            match hdr & 63 {
-                                ARITY | RECORD => {
-                                    // The empty tuple is the global literal handled above.
-                                    let arity = (hdr >> 6) as usize;
-                                    debug_assert!(arity != 0);
-                                    sum += arity + 1;
-                                    for index in 1..=arity {
-                                        let child = *ptr.add(index);
-                                        if !is_const(child) {
-                                            queue.put(child);
-                                        }
+                            MAP => {
+                                let header = crate::Header::from_bits(hdr);
+                                // SAFETY: this live map has its initialized size word.
+                                let words = unsafe { crate::boxed_object_words(header, ptr) };
+                                sum += words;
+                                for index in crate::hamt::child_range(header, words) {
+                                    let child = load(ptr.wrapping_add(index));
+                                    if !is_const(child) {
+                                        queue.put(child);
                                     }
                                 }
-                                FUN => {
-                                    let num_free = ((hdr >> 16) & 255) as usize;
-                                    sum += 2 + num_free;
-                                    for index in 0..num_free {
-                                        let child = *ptr.add(2 + index);
-                                        if !is_const(child) {
-                                            queue.put(child);
-                                        }
-                                    }
-                                }
-                                SUB_BITS => {
-                                    let orig = *ptr.add(4);
-                                    let underlying = (orig - 2) as *const u64;
-                                    let orig_hdr = unmarked_header!(*underlying, shtable.start());
-                                    if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
-                                        queue.put(orig);
-                                        sum += ERL_SUB_BITS_SIZE;
-                                    } else {
-                                        // A match context over a heap bitstring: a blunt copy
-                                        // that ignores sharing.
-                                        let window = (*ptr.add(3)).wrapping_sub(*ptr.add(2));
-                                        sum += heap_bits_words(window as usize);
-                                    }
-                                }
-                                MAP => {
-                                    let header = crate::Header::from_bits(hdr);
-                                    let words = crate::boxed_object_words(header, ptr);
-                                    sum += words;
-                                    for index in crate::hamt::child_range(header, words) {
-                                        let child = *ptr.add(index);
-                                        if !is_const(child) {
-                                            queue.put(child);
-                                        }
-                                    }
-                                }
-                                _ => sum += ((hdr >> 6) as usize) + 1,
                             }
+                            _ => sum += ((hdr >> 6) as usize) + 1,
                         }
                     }
                 }
-                3 => {}
-                _ => bad_tag(obj),
             }
-            if queue.is_empty() {
-                break;
-            }
-            obj = queue.get();
+            3 => {}
+            _ => bad_tag(obj),
         }
+        if queue.is_empty() {
+            break;
+        }
+        obj = queue.get();
     }
     // The sentinel entry, then the persistent state.
     shtable.push4(crate::THE_NON_VALUE, crate::THE_NON_VALUE, 0, 0);
@@ -1377,289 +1375,301 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
     let mut hp = base;
     let mut hscan = base;
     let mut hbot = base.wrapping_add(size);
-    // SAFETY: the caller's contract: the objects reached from `obj` carry the marks of
-    // `copy_shared_calculate` and the table entries it made, and `base` has the `size` words
-    // that calculation counted.
-    unsafe {
-        let entry = |e: usize| table.add(e);
-        'copy: loop {
-            'cleanup_next: {
-                match obj & 3 {
-                    1 => {
-                        let mut ptr = (obj - 1) as *mut u64;
-                        if crate::literal::is_literal_address(ptr as usize) {
-                            if !(copy_literals || purge.in_purge_area(ptr as usize)) {
-                                *resp = obj;
-                            } else {
-                                let available = (hbot as usize - hp as usize) / 8;
-                                let layout =
-                                    copy_struct_into_partial(Term(obj), hp, available, dst, None);
-                                *resp = layout.root.0;
-                                hp = hp.add(layout.front_words);
-                                hbot = hbot.sub(layout.back_words);
-                            }
-                            break 'cleanup_next;
-                        }
-                        let mut head = *ptr;
-                        let mut tail = *ptr.add(1);
-                        if tail == crate::THE_NON_VALUE {
-                            let e = (head >> 2) as usize;
-                            if head & 3 == LIST_SHARED_PROCESSED {
-                                *resp = *entry(e + 2) | 1;
-                                break 'cleanup_next;
-                            }
-                            *ptr = (head - (head & 3)) + LIST_SHARED_PROCESSED;
-                            head = *entry(e);
-                            tail = *entry(e + 1);
-                            ptr = entry(e);
-                            *entry(e + 2) = hp as u64;
-                        }
-                        if tail & 3 == TAG_PRIMARY_HEADER {
-                            if head & 3 == TAG_PRIMARY_HEADER {
-                                let saved = bitstore_fetch!(&mut bits);
-                                head = (head - TAG_PRIMARY_HEADER) + saved;
-                                *ptr = head;
-                                tail = (tail - TAG_PRIMARY_HEADER) + 2;
-                                *ptr.add(1) = tail;
-                            } else {
-                                tail = (tail - TAG_PRIMARY_HEADER) + 1;
-                                *ptr.add(1) = tail;
-                            }
-                        } else if head & 3 == TAG_PRIMARY_HEADER {
-                            head = (head - TAG_PRIMARY_HEADER) | (tail & 3);
-                            *ptr = head;
-                            tail = (tail - (tail & 3)) | 3;
-                            *ptr.add(1) = tail;
+    // The source marks and table entries come from copy_shared_calculate for this object.
+    let entry = |e: usize| table.wrapping_add(e);
+    'copy: loop {
+        'cleanup_next: {
+            match obj & 3 {
+                1 => {
+                    let mut ptr = (obj - 1) as *mut u64;
+                    if crate::literal::is_literal_address(ptr as usize) {
+                        if !(copy_literals || purge.in_purge_area(ptr as usize)) {
+                            store(resp, obj);
                         } else {
-                            debug_assert!(false, "cannot come here");
+                            let available = (hbot as usize - hp as usize) / 8;
+                            let layout =
+                                copy_struct_into_partial(Term(obj), hp, available, dst, None);
+                            store(resp, layout.root.0);
+                            hp = hp.wrapping_add(layout.front_words);
+                            hbot = hbot.wrapping_sub(layout.back_words);
+                        }
+                        break 'cleanup_next;
+                    }
+                    let mut head = load(ptr);
+                    let mut tail = load(ptr.wrapping_add(1));
+                    if tail == crate::THE_NON_VALUE {
+                        let e = (head >> 2) as usize;
+                        if head & 3 == LIST_SHARED_PROCESSED {
+                            store(resp, load(entry(e + 2)) | 1);
                             break 'cleanup_next;
                         }
-                        if is_const(head) {
-                            *hp = head;
+                        store(ptr, (head - (head & 3)) + LIST_SHARED_PROCESSED);
+                        head = load(entry(e));
+                        tail = load(entry(e + 1));
+                        ptr = entry(e);
+                        store(entry(e + 2), hp as u64);
+                    }
+                    if tail & 3 == TAG_PRIMARY_HEADER {
+                        if head & 3 == TAG_PRIMARY_HEADER {
+                            let saved = bitstore_fetch!(&mut bits);
+                            head = (head - TAG_PRIMARY_HEADER) + saved;
+                            store(ptr, head);
+                            tail = (tail - TAG_PRIMARY_HEADER) + 2;
+                            store(ptr.wrapping_add(1), tail);
                         } else {
-                            queue.put_unchecked(head);
-                            *hp = HEAP_ELEM_TO_BE_FILLED;
+                            tail = (tail - TAG_PRIMARY_HEADER) + 1;
+                            store(ptr.wrapping_add(1), tail);
                         }
-                        *resp = (hp as u64) | 1;
-                        resp = hp.add(1);
-                        hp = hp.add(2);
-                        obj = tail;
-                        continue 'copy;
-                    }
-                    2 => {
-                        let ptr = (obj - 2) as *mut u64;
-                        if crate::literal::is_literal_address(ptr as usize) {
-                            if obj == empty_tuple_literal
-                                || !(copy_literals || purge.in_purge_area(ptr as usize))
-                            {
-                                *resp = obj;
-                            } else {
-                                let available = (hbot as usize - hp as usize) / 8;
-                                let layout =
-                                    copy_struct_into_partial(Term(obj), hp, available, dst, None);
-                                *resp = layout.root.0;
-                                hp = hp.add(layout.front_words);
-                                hbot = hbot.sub(layout.back_words);
-                            }
-                            break 'cleanup_next;
-                        }
-                        let mut hdr = *ptr;
-                        match hdr & 3 {
-                            BOXED_SHARED_PROCESSED => {
-                                let e = (hdr >> 2) as usize;
-                                *resp = *entry(e + 2) | 2;
-                                break 'cleanup_next;
-                            }
-                            BOXED_SHARED_UNPROCESSED => {
-                                let e = (hdr >> 2) as usize;
-                                *ptr = (hdr - (hdr & 3)) + BOXED_SHARED_PROCESSED;
-                                hdr = *entry(e) - BOXED_VISITED;
-                                *entry(e) = hdr;
-                                *entry(e + 2) = hp as u64;
-                            }
-                            BOXED_VISITED => {
-                                hdr -= BOXED_VISITED;
-                                *ptr = hdr;
-                            }
-                            _ => unreachable!("copy_shared_perform: unmarked header {hdr:#x}"),
-                        }
-                        match hdr & 63 {
-                            ARITY | RECORD => {
-                                let arity = (hdr >> 6) as usize;
-                                *resp = (hp as u64) | 2;
-                                *hp = hdr;
-                                hp = hp.add(1);
-                                for index in 1..=arity {
-                                    let child = *ptr.add(index);
-                                    if is_const(child) {
-                                        *hp = child;
-                                    } else {
-                                        queue.put_unchecked(child);
-                                        *hp = HEAP_ELEM_TO_BE_FILLED;
-                                    }
-                                    hp = hp.add(1);
-                                }
-                            }
-                            FUN => {
-                                let num_free = ((hdr >> 16) & 255) as usize;
-                                *hp = hdr;
-                                *hp.add(1) = *ptr.add(1);
-                                for index in 0..num_free {
-                                    let mut child = *ptr.add(2 + index);
-                                    if !is_const(child) {
-                                        queue.put_unchecked(child);
-                                        child = HEAP_ELEM_TO_BE_FILLED;
-                                    }
-                                    *hp.add(2 + index) = child;
-                                }
-                                *resp = (hp as u64) | 2;
-                                hp = hp.add(2 + num_free);
-                            }
-                            MAP => {
-                                let header = crate::Header::from_bits(hdr);
-                                let words = crate::boxed_object_words(header, ptr);
-                                let children = crate::hamt::child_range(header, words);
-                                *resp = (hp as u64) | 2;
-                                *hp = hdr;
-                                // The flatmap size or the HAMT head's total size.
-                                for index in 1..children.start {
-                                    *hp.add(index) = *ptr.add(index);
-                                }
-                                for index in children {
-                                    let mut child = *ptr.add(index);
-                                    if !is_const(child) {
-                                        queue.put_unchecked(child);
-                                        child = HEAP_ELEM_TO_BE_FILLED;
-                                    }
-                                    *hp.add(index) = child;
-                                }
-                                hp = hp.add(words);
-                            }
-                            BIN_REF => {
-                                let words = ((hdr >> 6) as usize) + 1;
-                                let to = hp;
-                                std::ptr::copy_nonoverlapping(ptr, to, words);
-                                *to = hdr;
-                                // The binary was pinned by copy_shared_calculate.
-                                let (binary, flags, overhead, owner) =
-                                    clone_binary_owner(Term(obj));
-                                retain_cloned_binary_owner(dst, to, binary, flags, overhead, owner);
-                                *resp = (to as u64) | 2;
-                                hp = hp.add(words);
-                            }
-                            SUB_BITS => {
-                                let orig = *ptr.add(4);
-                                let orig_hdr = unmarked_header!(*((orig - 2) as *const u64), table);
-                                if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
-                                    queue.put_unchecked(orig);
-                                    std::ptr::copy_nonoverlapping(ptr, hp, ERL_SUB_BITS_SIZE);
-                                    *hp = hdr;
-                                    *hp.add(4) = HEAP_ELEM_TO_BE_FILLED;
-                                    *resp = (hp as u64) | 2;
-                                    hp = hp.add(ERL_SUB_BITS_SIZE);
-                                } else {
-                                    // A blunt copy that ignores sharing.
-                                    hbot = copy_match_context_bits(ptr, resp, hbot);
-                                }
-                            }
-                            EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
-                                let thing = hp;
-                                hp = copy_off_heap_thing(ptr, hdr, resp, hp, dst, false);
-                                // The source header may carry the processed mark.
-                                *thing = hdr;
-                            }
-                            REF if crate::is_magic_ref_thing_with_hdr(hdr, *ptr.add(1)) => {
-                                let owner = crate::MagicBin::thing_owner(*ptr.add(1), true);
-                                let thing = hp;
-                                hp = copy_off_heap_thing(ptr, hdr, resp, hp, dst, true);
-                                *thing = hdr;
-                                dst.link_magic_ref(thing, owner);
-                            }
-                            _ => {
-                                let words = ((hdr >> 6) as usize) + 1;
-                                std::ptr::copy_nonoverlapping(ptr, hp, words);
-                                *hp = hdr;
-                                *resp = (hp as u64) | 2;
-                                hp = hp.add(words);
-                            }
-                        }
-                    }
-                    3 => *resp = obj,
-                    _ => bad_tag(obj),
-                }
-            }
-            // cleanup_next: the next queued object goes to the next unfilled slot.
-            if queue.is_empty() {
-                break;
-            }
-            obj = queue.get();
-            loop {
-                debug_assert!(hscan < hp);
-                let word = *hscan;
-                if remaining == 0 {
-                    if word == HEAP_ELEM_TO_BE_FILLED {
-                        resp = hscan;
-                        hscan = hscan.add(2);
-                        break;
-                    } else if word & 3 == TAG_PRIMARY_HEADER {
-                        match word & 63 {
-                            ARITY | RECORD => {
-                                remaining = (word >> 6) as usize;
-                                hscan = hscan.add(1);
-                            }
-                            FUN => {
-                                remaining = ((word >> 16) & 255) as usize;
-                                hscan = hscan.add(2);
-                            }
-                            MAP => {
-                                let header = crate::Header::from_bits(word);
-                                let words = crate::boxed_object_words(header, hscan);
-                                let children = crate::hamt::child_range(header, words);
-                                remaining = children.len();
-                                hscan = hscan.add(children.start);
-                            }
-                            SUB_BITS => {
-                                if *hscan.add(4) == HEAP_ELEM_TO_BE_FILLED {
-                                    hscan = hscan.add(4);
-                                    remaining = 1;
-                                } else {
-                                    hscan = hscan.add(ERL_SUB_BITS_SIZE);
-                                }
-                            }
-                            _ => hscan = hscan.add(((word >> 6) as usize) + 1),
-                        }
+                    } else if head & 3 == TAG_PRIMARY_HEADER {
+                        head = (head - TAG_PRIMARY_HEADER) | (tail & 3);
+                        store(ptr, head);
+                        tail = (tail - (tail & 3)) | 3;
+                        store(ptr.wrapping_add(1), tail);
                     } else {
-                        hscan = hscan.add(1);
+                        debug_assert!(false, "cannot come here");
+                        break 'cleanup_next;
                     }
-                } else if word == HEAP_ELEM_TO_BE_FILLED {
-                    resp = hscan;
-                    hscan = hscan.add(1);
-                    remaining -= 1;
-                    break;
-                } else {
-                    hscan = hscan.add(1);
-                    remaining -= 1;
+                    if is_const(head) {
+                        store(hp, head);
+                    } else {
+                        queue.put_unchecked(head);
+                        store(hp, HEAP_ELEM_TO_BE_FILLED);
+                    }
+                    store(resp, (hp as u64) | 1);
+                    resp = hp.wrapping_add(1);
+                    hp = hp.wrapping_add(2);
+                    obj = tail;
+                    continue 'copy;
                 }
+                2 => {
+                    let ptr = (obj - 2) as *mut u64;
+                    if crate::literal::is_literal_address(ptr as usize) {
+                        if obj == empty_tuple_literal
+                            || !(copy_literals || purge.in_purge_area(ptr as usize))
+                        {
+                            store(resp, obj);
+                        } else {
+                            let available = (hbot as usize - hp as usize) / 8;
+                            let layout =
+                                copy_struct_into_partial(Term(obj), hp, available, dst, None);
+                            store(resp, layout.root.0);
+                            hp = hp.wrapping_add(layout.front_words);
+                            hbot = hbot.wrapping_sub(layout.back_words);
+                        }
+                        break 'cleanup_next;
+                    }
+                    let mut hdr = load(ptr);
+                    match hdr & 3 {
+                        BOXED_SHARED_PROCESSED => {
+                            let e = (hdr >> 2) as usize;
+                            store(resp, load(entry(e + 2)) | 2);
+                            break 'cleanup_next;
+                        }
+                        BOXED_SHARED_UNPROCESSED => {
+                            let e = (hdr >> 2) as usize;
+                            store(ptr, (hdr - (hdr & 3)) + BOXED_SHARED_PROCESSED);
+                            hdr = load(entry(e)) - BOXED_VISITED;
+                            store(entry(e), hdr);
+                            store(entry(e + 2), hp as u64);
+                        }
+                        BOXED_VISITED => {
+                            hdr -= BOXED_VISITED;
+                            store(ptr, hdr);
+                        }
+                        _ => unreachable!("copy_shared_perform: unmarked header {hdr:#x}"),
+                    }
+                    match hdr & 63 {
+                        ARITY | RECORD => {
+                            let arity = (hdr >> 6) as usize;
+                            store(resp, (hp as u64) | 2);
+                            store(hp, hdr);
+                            hp = hp.wrapping_add(1);
+                            for index in 1..=arity {
+                                let child = load(ptr.wrapping_add(index));
+                                if is_const(child) {
+                                    store(hp, child);
+                                } else {
+                                    queue.put_unchecked(child);
+                                    store(hp, HEAP_ELEM_TO_BE_FILLED);
+                                }
+                                hp = hp.wrapping_add(1);
+                            }
+                        }
+                        FUN => {
+                            let num_free = ((hdr >> 16) & 255) as usize;
+                            store(hp, hdr);
+                            store(hp.wrapping_add(1), load(ptr.wrapping_add(1)));
+                            for index in 0..num_free {
+                                let mut child = load(ptr.wrapping_add(2 + index));
+                                if !is_const(child) {
+                                    queue.put_unchecked(child);
+                                    child = HEAP_ELEM_TO_BE_FILLED;
+                                }
+                                store(hp.wrapping_add(2 + index), child);
+                            }
+                            store(resp, (hp as u64) | 2);
+                            hp = hp.wrapping_add(2 + num_free);
+                        }
+                        MAP => {
+                            let header = crate::Header::from_bits(hdr);
+                            // SAFETY: the source map remains live through the traversal.
+                            let words = unsafe { crate::boxed_object_words(header, ptr) };
+                            let children = crate::hamt::child_range(header, words);
+                            store(resp, (hp as u64) | 2);
+                            store(hp, hdr);
+                            // The flatmap size or the HAMT head's total size.
+                            for index in 1..children.start {
+                                store(hp.wrapping_add(index), load(ptr.wrapping_add(index)));
+                            }
+                            for index in children {
+                                let mut child = load(ptr.wrapping_add(index));
+                                if !is_const(child) {
+                                    queue.put_unchecked(child);
+                                    child = HEAP_ELEM_TO_BE_FILLED;
+                                }
+                                store(hp.wrapping_add(index), child);
+                            }
+                            hp = hp.wrapping_add(words);
+                        }
+                        BIN_REF => {
+                            let words = ((hdr >> 6) as usize) + 1;
+                            let to = hp;
+                            // SAFETY: this live BinRef and its reserved copy do not overlap.
+                            unsafe { std::ptr::copy_nonoverlapping(ptr, to, words) };
+                            store(to, hdr);
+                            // The binary was pinned by copy_shared_calculate.
+                            // SAFETY: the source BinRef retains the backing Binary through this copy.
+                            let (binary, flags, overhead, owner) =
+                                unsafe { clone_binary_owner(Term(obj)) };
+                            // SAFETY: to is the reserved BinRef copy and owner counts its Binary.
+                            unsafe {
+                                retain_cloned_binary_owner(dst, to, binary, flags, overhead, owner)
+                            };
+                            store(resp, (to as u64) | 2);
+                            hp = hp.wrapping_add(words);
+                        }
+                        SUB_BITS => {
+                            let orig = load(ptr.wrapping_add(4));
+                            let orig_hdr = unmarked_header!(load((orig - 2) as *const u64), table);
+                            if orig_hdr & HEADER_SUBTAG_MASK == BIN_REF {
+                                queue.put_unchecked(orig);
+                                // SAFETY: the live SubBits and its reserved copy are disjoint.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(ptr, hp, ERL_SUB_BITS_SIZE)
+                                };
+                                store(hp, hdr);
+                                store(hp.wrapping_add(4), HEAP_ELEM_TO_BE_FILLED);
+                                store(resp, (hp as u64) | 2);
+                                hp = hp.wrapping_add(ERL_SUB_BITS_SIZE);
+                            } else {
+                                // A blunt copy that ignores sharing.
+                                hbot = copy_match_context_bits(ptr, resp, hbot);
+                            }
+                        }
+                        EXTERNAL_PID | EXTERNAL_PORT | EXTERNAL_REF => {
+                            let thing = hp;
+                            hp = copy_off_heap_thing(ptr, hdr, resp, hp, dst, false);
+                            // The source header may carry the processed mark.
+                            store(thing, hdr);
+                        }
+                        REF if crate::is_magic_ref_thing_with_hdr(
+                            hdr,
+                            load(ptr.wrapping_add(1)),
+                        ) =>
+                        {
+                            let owner =
+                                crate::MagicBin::thing_owner(load(ptr.wrapping_add(1)), true);
+                            let thing = hp;
+                            hp = copy_off_heap_thing(ptr, hdr, resp, hp, dst, true);
+                            store(thing, hdr);
+                            dst.link_magic_ref(thing, owner);
+                        }
+                        _ => {
+                            let words = ((hdr >> 6) as usize) + 1;
+                            // SAFETY: sizing reserved these disjoint words for this live leaf.
+                            unsafe { std::ptr::copy_nonoverlapping(ptr, hp, words) };
+                            store(hp, hdr);
+                            store(resp, (hp as u64) | 2);
+                            hp = hp.wrapping_add(words);
+                        }
+                    }
+                }
+                3 => store(resp, obj),
+                _ => bad_tag(obj),
             }
-            debug_assert!(resp < hp);
         }
-
-        // Step #4: restore the objects of every table entry.
-        let mut e = 0;
+        // cleanup_next: the next queued object goes to the next unfilled slot.
+        if queue.is_empty() {
+            break;
+        }
+        obj = queue.get();
         loop {
-            let rev = *entry(e + 3) as *mut u64;
-            if rev.is_null() {
+            debug_assert!(hscan < hp);
+            let word = load(hscan);
+            if remaining == 0 {
+                if word == HEAP_ELEM_TO_BE_FILLED {
+                    resp = hscan;
+                    hscan = hscan.wrapping_add(2);
+                    break;
+                } else if word & 3 == TAG_PRIMARY_HEADER {
+                    match word & 63 {
+                        ARITY | RECORD => {
+                            remaining = (word >> 6) as usize;
+                            hscan = hscan.wrapping_add(1);
+                        }
+                        FUN => {
+                            remaining = ((word >> 16) & 255) as usize;
+                            hscan = hscan.wrapping_add(2);
+                        }
+                        MAP => {
+                            let header = crate::Header::from_bits(word);
+                            // SAFETY: this map was initialized when the copy cursor wrote it.
+                            let words = unsafe { crate::boxed_object_words(header, hscan) };
+                            let children = crate::hamt::child_range(header, words);
+                            remaining = children.len();
+                            hscan = hscan.wrapping_add(children.start);
+                        }
+                        SUB_BITS => {
+                            if load(hscan.wrapping_add(4)) == HEAP_ELEM_TO_BE_FILLED {
+                                hscan = hscan.wrapping_add(4);
+                                remaining = 1;
+                            } else {
+                                hscan = hscan.wrapping_add(ERL_SUB_BITS_SIZE);
+                            }
+                        }
+                        _ => hscan = hscan.wrapping_add(((word >> 6) as usize) + 1),
+                    }
+                } else {
+                    hscan = hscan.wrapping_add(1);
+                }
+            } else if word == HEAP_ELEM_TO_BE_FILLED {
+                resp = hscan;
+                hscan = hscan.wrapping_add(1);
+                remaining -= 1;
                 break;
-            }
-            if *entry(e + 1) != crate::THE_NON_VALUE {
-                *rev = *entry(e);
-                *rev.add(1) = *entry(e + 1);
             } else {
-                *rev = *entry(e);
-                debug_assert_eq!(*rev & 3, TAG_PRIMARY_HEADER);
+                hscan = hscan.wrapping_add(1);
+                remaining -= 1;
             }
-            e += SHTABLE_INCR;
         }
+        debug_assert!(resp < hp);
+    }
+
+    // Step #4: restore the objects of every table entry.
+    let mut e = 0;
+    loop {
+        let rev = load(entry(e + 3)) as *mut u64;
+        if rev.is_null() {
+            break;
+        }
+        if load(entry(e + 1)) != crate::THE_NON_VALUE {
+            store(rev, load(entry(e)));
+            store(rev.wrapping_add(1), load(entry(e + 1)));
+        } else {
+            store(rev, load(entry(e)));
+            debug_assert_eq!(load(rev) & 3, TAG_PRIMARY_HEADER);
+        }
+        e += SHTABLE_INCR;
     }
     debug_assert_eq!(hbot, hp);
     Term(result)
@@ -1679,205 +1689,206 @@ pub fn size_shared(obj: Term) -> usize {
         buffer: 0,
         bitoffs: 0,
     };
-    // SAFETY: `obj` is a live term of the caller. Its non-literal objects are marked visited
-    // by the first loop and restored by the second before this returns; nothing else runs
-    // in between.
-    unsafe {
-        loop {
-            match obj & 3 {
-                1 => {
-                    let ptr = (obj - 1) as *mut u64;
-                    if !crate::literal::is_literal_address(ptr as usize) {
-                        let head = *ptr;
-                        let tail = *ptr.add(1);
-                        if tail & 3 != TAG_PRIMARY_HEADER && head & 3 != TAG_PRIMARY_HEADER {
-                            match tail & 3 {
-                                1 => *ptr.add(1) = (tail - 1) | TAG_PRIMARY_HEADER,
-                                3 => {
-                                    *ptr = (head - (head & 3)) | TAG_PRIMARY_HEADER;
-                                    *ptr.add(1) = (tail - 3) | (head & 3);
-                                }
-                                _ => {
-                                    bits.put(head & 3);
-                                    *ptr = (head - (head & 3)) | TAG_PRIMARY_HEADER;
-                                    *ptr.add(1) = (tail - 2) | TAG_PRIMARY_HEADER;
-                                }
+    // The first loop marks the caller's non-literal objects and the second restores them.
+    loop {
+        match obj & 3 {
+            1 => {
+                let ptr = (obj - 1) as *mut u64;
+                if !crate::literal::is_literal_address(ptr as usize) {
+                    let head = load(ptr);
+                    let tail = load(ptr.wrapping_add(1));
+                    if tail & 3 != TAG_PRIMARY_HEADER && head & 3 != TAG_PRIMARY_HEADER {
+                        match tail & 3 {
+                            1 => store(ptr.wrapping_add(1), (tail - 1) | TAG_PRIMARY_HEADER),
+                            3 => {
+                                store(ptr, (head - (head & 3)) | TAG_PRIMARY_HEADER);
+                                store(ptr.wrapping_add(1), (tail - 3) | (head & 3));
                             }
-                            sum += 2;
-                            if !is_const(head) {
-                                queue.put(head);
+                            _ => {
+                                bits.put(head & 3);
+                                store(ptr, (head - (head & 3)) | TAG_PRIMARY_HEADER);
+                                store(ptr.wrapping_add(1), (tail - 2) | TAG_PRIMARY_HEADER);
                             }
-                            obj = tail;
-                            continue;
                         }
+                        sum += 2;
+                        if !is_const(head) {
+                            queue.put(head);
+                        }
+                        obj = tail;
+                        continue;
                     }
                 }
-                2 => {
-                    let ptr = (obj - 2) as *mut u64;
-                    let hdr = *ptr;
-                    if !crate::literal::is_literal_address(ptr as usize)
-                        && hdr & 3 == TAG_PRIMARY_HEADER
-                    {
-                        *ptr = (hdr - (hdr & 3)) + BOXED_VISITED;
-                        match hdr & 63 {
-                            ARITY | RECORD => {
-                                let arity = (hdr >> 6) as usize;
-                                sum += arity + 1;
-                                for index in 1..=arity {
-                                    let child = *ptr.add(index);
-                                    if !is_const(child) {
-                                        queue.put(child);
-                                    }
+            }
+            2 => {
+                let ptr = (obj - 2) as *mut u64;
+                let hdr = load(ptr);
+                if !crate::literal::is_literal_address(ptr as usize)
+                    && hdr & 3 == TAG_PRIMARY_HEADER
+                {
+                    store(ptr, (hdr - (hdr & 3)) + BOXED_VISITED);
+                    match hdr & 63 {
+                        ARITY | RECORD => {
+                            let arity = (hdr >> 6) as usize;
+                            sum += arity + 1;
+                            for index in 1..=arity {
+                                let child = load(ptr.wrapping_add(index));
+                                if !is_const(child) {
+                                    queue.put(child);
                                 }
                             }
-                            FUN => {
-                                let num_free = ((hdr >> 16) & 255) as usize;
-                                sum += 2 + num_free;
-                                for index in 0..num_free {
-                                    let child = *ptr.add(2 + index);
-                                    if !is_const(child) {
-                                        queue.put(child);
-                                    }
-                                }
-                            }
-                            BIN_REF => sum += ((hdr >> 6) as usize) + 1,
-                            SUB_BITS => {
-                                let orig = *ptr.add(4);
-                                if *((orig - 2) as *const u64) & HEADER_SUBTAG_MASK == BIN_REF {
-                                    queue.put(orig);
-                                    sum += ERL_SUB_BITS_SIZE;
-                                } else {
-                                    let window = (*ptr.add(3)).wrapping_sub(*ptr.add(2));
-                                    sum += heap_bits_words(window as usize);
-                                }
-                            }
-                            MAP => {
-                                let header = crate::Header::from_bits(hdr);
-                                let words = crate::boxed_object_words(header, ptr);
-                                sum += words;
-                                for index in crate::hamt::child_range(header, words) {
-                                    let child = *ptr.add(index);
-                                    if !is_const(child) {
-                                        queue.put(child);
-                                    }
-                                }
-                            }
-                            _ => sum += ((hdr >> 6) as usize) + 1,
                         }
-                    }
-                }
-                3 => {}
-                _ => bad_tag(obj),
-            }
-            if queue.is_empty() {
-                break;
-            }
-            obj = queue.get();
-        }
-
-        // cleanup:
-        obj = saved_obj;
-        bits.close();
-        let mut fetch = BitStoreFetch {
-            words: bits.stack.start(),
-            buffer: 0,
-            bitoffs: 0,
-        };
-        loop {
-            match obj & 3 {
-                1 => {
-                    let ptr = (obj - 1) as *mut u64;
-                    if !crate::literal::is_literal_address(ptr as usize) {
-                        let mut head = *ptr;
-                        let mut tail = *ptr.add(1);
-                        let clean = if tail & 3 == TAG_PRIMARY_HEADER {
-                            if head & 3 == TAG_PRIMARY_HEADER {
-                                let saved = bitstore_fetch!(&mut fetch);
-                                head = (head - TAG_PRIMARY_HEADER) | saved;
-                                *ptr = head;
-                                tail = (tail - TAG_PRIMARY_HEADER) | 2;
-                                *ptr.add(1) = tail;
+                        FUN => {
+                            let num_free = ((hdr >> 16) & 255) as usize;
+                            sum += 2 + num_free;
+                            for index in 0..num_free {
+                                let child = load(ptr.wrapping_add(2 + index));
+                                if !is_const(child) {
+                                    queue.put(child);
+                                }
+                            }
+                        }
+                        BIN_REF => sum += ((hdr >> 6) as usize) + 1,
+                        SUB_BITS => {
+                            let orig = load(ptr.wrapping_add(4));
+                            if load((orig - 2) as *const u64) & HEADER_SUBTAG_MASK == BIN_REF {
+                                queue.put(orig);
+                                sum += ERL_SUB_BITS_SIZE;
                             } else {
-                                tail = (tail - TAG_PRIMARY_HEADER) | 1;
-                                *ptr.add(1) = tail;
+                                let end =
+                                    usize::from_ne_bytes(load(ptr.wrapping_add(3)).to_ne_bytes());
+                                let start =
+                                    usize::from_ne_bytes(load(ptr.wrapping_add(2)).to_ne_bytes());
+                                sum += heap_bits_words(end.wrapping_sub(start));
                             }
-                            false
-                        } else if head & 3 == TAG_PRIMARY_HEADER {
-                            head = (head - TAG_PRIMARY_HEADER) | (tail & 3);
-                            *ptr = head;
-                            tail = (tail - (tail & 3)) | 3;
-                            *ptr.add(1) = tail;
-                            false
-                        } else {
-                            true
-                        };
-                        if !clean {
-                            if !is_const(head) {
-                                queue.put_unchecked(head);
-                            }
-                            obj = tail;
-                            continue;
                         }
+                        MAP => {
+                            let header = crate::Header::from_bits(hdr);
+                            // SAFETY: the live map's payload is available while its header is marked.
+                            let words = unsafe { crate::boxed_object_words(header, ptr) };
+                            sum += words;
+                            for index in crate::hamt::child_range(header, words) {
+                                let child = load(ptr.wrapping_add(index));
+                                if !is_const(child) {
+                                    queue.put(child);
+                                }
+                            }
+                        }
+                        _ => sum += ((hdr >> 6) as usize) + 1,
                     }
                 }
-                2 => {
-                    let ptr = (obj - 2) as *mut u64;
-                    let hdr = *ptr;
-                    if !crate::literal::is_literal_address(ptr as usize)
-                        && hdr & 3 != TAG_PRIMARY_HEADER
-                    {
-                        debug_assert_eq!(hdr & 3, BOXED_VISITED);
-                        let hdr = (hdr - BOXED_VISITED) + TAG_PRIMARY_HEADER;
-                        *ptr = hdr;
-                        match hdr & 63 {
-                            ARITY | RECORD => {
-                                for index in 1..=(hdr >> 6) as usize {
-                                    let child = *ptr.add(index);
-                                    if !is_const(child) {
-                                        queue.put_unchecked(child);
-                                    }
-                                }
-                            }
-                            FUN => {
-                                for index in 0..((hdr >> 16) & 255) as usize {
-                                    let child = *ptr.add(2 + index);
-                                    if !is_const(child) {
-                                        queue.put_unchecked(child);
-                                    }
-                                }
-                            }
-                            SUB_BITS => {
-                                let orig = *ptr.add(4);
-                                if *((orig - 2) as *const u64) & HEADER_SUBTAG_MASK == BIN_REF {
-                                    queue.put_unchecked(orig);
-                                }
-                            }
-                            MAP => {
-                                let header = crate::Header::from_bits(hdr);
-                                let words = crate::boxed_object_words(header, ptr);
-                                // copy.c:607 adds a HAMT node's words again in this pass.
-                                if (hdr >> 6) & 3 != 0 {
-                                    sum += words;
-                                }
-                                for index in crate::hamt::child_range(header, words) {
-                                    let child = *ptr.add(index);
-                                    if !is_const(child) {
-                                        queue.put_unchecked(child);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                3 => {}
-                _ => bad_tag(obj),
             }
-            if queue.is_empty() {
-                break;
-            }
-            obj = queue.get();
+            3 => {}
+            _ => bad_tag(obj),
         }
+        if queue.is_empty() {
+            break;
+        }
+        obj = queue.get();
+    }
+
+    // cleanup:
+    obj = saved_obj;
+    bits.close();
+    let mut fetch = BitStoreFetch {
+        words: bits.stack.start(),
+        buffer: 0,
+        bitoffs: 0,
+    };
+    loop {
+        match obj & 3 {
+            1 => {
+                let ptr = (obj - 1) as *mut u64;
+                if !crate::literal::is_literal_address(ptr as usize) {
+                    let mut head = load(ptr);
+                    let mut tail = load(ptr.wrapping_add(1));
+                    let clean = if tail & 3 == TAG_PRIMARY_HEADER {
+                        if head & 3 == TAG_PRIMARY_HEADER {
+                            let saved = bitstore_fetch!(&mut fetch);
+                            head = (head - TAG_PRIMARY_HEADER) | saved;
+                            store(ptr, head);
+                            tail = (tail - TAG_PRIMARY_HEADER) | 2;
+                            store(ptr.wrapping_add(1), tail);
+                        } else {
+                            tail = (tail - TAG_PRIMARY_HEADER) | 1;
+                            store(ptr.wrapping_add(1), tail);
+                        }
+                        false
+                    } else if head & 3 == TAG_PRIMARY_HEADER {
+                        head = (head - TAG_PRIMARY_HEADER) | (tail & 3);
+                        store(ptr, head);
+                        tail = (tail - (tail & 3)) | 3;
+                        store(ptr.wrapping_add(1), tail);
+                        false
+                    } else {
+                        true
+                    };
+                    if !clean {
+                        if !is_const(head) {
+                            queue.put_unchecked(head);
+                        }
+                        obj = tail;
+                        continue;
+                    }
+                }
+            }
+            2 => {
+                let ptr = (obj - 2) as *mut u64;
+                let hdr = load(ptr);
+                if !crate::literal::is_literal_address(ptr as usize)
+                    && hdr & 3 != TAG_PRIMARY_HEADER
+                {
+                    debug_assert_eq!(hdr & 3, BOXED_VISITED);
+                    let hdr = (hdr - BOXED_VISITED) + TAG_PRIMARY_HEADER;
+                    store(ptr, hdr);
+                    match hdr & 63 {
+                        ARITY | RECORD => {
+                            for index in 1..=(hdr >> 6) as usize {
+                                let child = load(ptr.wrapping_add(index));
+                                if !is_const(child) {
+                                    queue.put_unchecked(child);
+                                }
+                            }
+                        }
+                        FUN => {
+                            for index in 0..((hdr >> 16) & 255) as usize {
+                                let child = load(ptr.wrapping_add(2 + index));
+                                if !is_const(child) {
+                                    queue.put_unchecked(child);
+                                }
+                            }
+                        }
+                        SUB_BITS => {
+                            let orig = load(ptr.wrapping_add(4));
+                            if load((orig - 2) as *const u64) & HEADER_SUBTAG_MASK == BIN_REF {
+                                queue.put_unchecked(orig);
+                            }
+                        }
+                        MAP => {
+                            let header = crate::Header::from_bits(hdr);
+                            // SAFETY: the map and its restored header are initialized.
+                            let words = unsafe { crate::boxed_object_words(header, ptr) };
+                            // copy.c:607 adds a HAMT node's words again in this pass.
+                            if (hdr >> 6) & 3 != 0 {
+                                sum += words;
+                            }
+                            for index in crate::hamt::child_range(header, words) {
+                                let child = load(ptr.wrapping_add(index));
+                                if !is_const(child) {
+                                    queue.put_unchecked(child);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            3 => {}
+            _ => bad_tag(obj),
+        }
+        if queue.is_empty() {
+            break;
+        }
+        obj = queue.get();
     }
     sum
 }
@@ -1891,9 +1902,9 @@ fn copy_object_words(objp: *const u64, hdr: u64) -> usize {
         FUN => 2 + ((hdr >> 16) & 255) as usize,
         MAP => match (hdr >> 6) & 3 {
             // The flatmap header is live; its size word follows (read through the raw module).
-            0 => crate::raw::load(objp as usize + 8) as usize + 3,
-            1 => 1 + ((hdr >> 16) as u16).count_ones() as usize,
-            _ => 2 + ((hdr >> 16) as u16).count_ones() as usize,
+            0 => usize::from_ne_bytes(load(objp.wrapping_add(1)).to_ne_bytes()) + 3,
+            1 => 1 + ((hdr >> 16) & 0xffff).count_ones() as usize,
+            _ => 2 + ((hdr >> 16) & 0xffff).count_ones() as usize,
         },
         SUB_BITS => 5,
         _ => ((hdr >> 6) as usize) + 1,

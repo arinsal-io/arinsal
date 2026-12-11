@@ -20,7 +20,7 @@ use std::mem::MaybeUninit;
 // Port of erts/emulator/beam/erl_utils.h:267-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
 pub fn flat_key_cmp(a: Term, b: Term) -> isize {
     if a.as_atom().is_some() && b.as_atom().is_some() {
-        a.bits() as isize - b.bits() as isize
+        isize::try_from(a.bits().wrapping_sub(b.bits()).cast_signed()).unwrap()
     } else {
         cmp_exact(a, b)
     }
@@ -189,7 +189,12 @@ fn small_float_cmp(small: i64, f: f64) -> isize {
         1
     } else {
         // The float is an integer of a word, but less precise.
-        sign3(small, f as i64)
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "utils.c erts_cmp_compound SMALL_FLOAT converts the float to Sint"
+        )]
+        let integer = f as i64;
+        isize::try_from(small - integer).unwrap()
     }
 }
 
@@ -198,7 +203,7 @@ fn big_float_cmp(big: Term, f: f64) -> isize {
     with_bignum_digits(big, |x, negative| {
         let sign = if negative { -1 } else { 1 };
         let arity = x.len();
-        let pow2 = |digits: usize| 2f64.powi((digits * 64) as i32);
+        let pow2 = |digits: usize| 2f64.powf((digits * 64) as f64);
         if f < (crate::MAX_SMALL + 1) as f64 && f > (crate::MIN_SMALL - 1) as f64 {
             // The float is within the small range.
             sign
@@ -340,7 +345,8 @@ pub(crate) fn size_object_x(mut obj: Term, litopt: Option<&crate::LiteralAreas>)
                     }
                     crate::MAP => match (hdr >> 6) & 3 {
                         0 => {
-                            let n = read_size_word(ptr.wrapping_add(1)) as usize + 1;
+                            let n =
+                                usize::try_from(read_size_word(ptr.wrapping_add(1))).unwrap() + 1;
                             sum += n + 2;
                             ptr = ptr.wrapping_add(2);
                             for _ in 0..n {
@@ -353,7 +359,7 @@ pub(crate) fn size_object_x(mut obj: Term, litopt: Option<&crate::LiteralAreas>)
                             break 'pop_next;
                         }
                         1..=3 => {
-                            let mut sz = ((hdr >> 16) as u16).count_ones() as usize;
+                            let mut sz = Header::from_bits(hdr).hamt_bitmap().count_ones() as usize;
                             let hdr_arity = ((hdr >> 8) & 0xff) as usize;
                             sum += 1 + sz + hdr_arity;
                             let head = ptr.wrapping_add(1 + hdr_arity);
@@ -381,8 +387,9 @@ pub(crate) fn size_object_x(mut obj: Term, litopt: Option<&crate::LiteralAreas>)
                             // Match context over a heap bitstring: the copy is a
                             // heap bitstring of the window, not the context (copy.c:233-238).
                             debug_assert!(crate::is_match_context(obj));
-                            let end = read_size_word(ptr.wrapping_add(3)) as usize;
-                            let start = read_size_word(ptr.wrapping_add(2)) as usize;
+                            let end = usize::try_from(read_size_word(ptr.wrapping_add(3))).unwrap();
+                            let start =
+                                usize::try_from(read_size_word(ptr.wrapping_add(2))).unwrap();
                             sum += heap_bits_words(end - start);
                         }
                         break 'pop_next;
@@ -576,7 +583,7 @@ pub fn cmp(a: Term, b: Term) -> isize {
         };
     }
     if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
-        return (x - y) as isize;
+        return isize::try_from(x - y).unwrap();
     }
     if let (Some(x), Some(y)) = (a.float_value(), b.float_value()) {
         return float_cmp(x, y, false);
@@ -592,7 +599,7 @@ pub fn cmp_exact(a: Term, b: Term) -> isize {
         return global_atoms().cmp_atoms(left, right);
     }
     if let (Some(left), Some(right)) = (a.as_small(), b.as_small()) {
-        return (left - right) as isize;
+        return isize::try_from(left - right).unwrap();
     }
     if let (Some(left), Some(right)) = (a.float_value(), b.float_value()) {
         return float_cmp(left, right, true);
@@ -1394,7 +1401,7 @@ fn first_cmp_words(
             continue;
         }
         if let (Some(a), Some(b)) = (a.as_small(), b.as_small()) {
-            let order = (a - b) as isize;
+            let order = isize::try_from(a - b).unwrap();
             if order != 0 {
                 return Err(order);
             }
@@ -1526,7 +1533,9 @@ fn exact_external_pid_port_eq(a: Term, b: Term) -> bool {
         crate::raw::external_thing_identity(a),
         crate::raw::external_thing_identity(b),
     ) {
-        (Some((ah, an, adata)), Some((bh, bn, bdata))) => ah == bh && an == bn && adata == bdata,
+        (Some((ah, an, adata)), Some((bh, bn, bdata))) => {
+            ah == bh && std::ptr::eq(an, bn) && adata == bdata
+        }
         _ => false,
     }
 }
@@ -1872,7 +1881,7 @@ fn eq(a: Term, b: Term) -> bool {
             };
             if word & 3 == 0 {
                 let right = stack.pop_word();
-                let count = stack.pop_word() as usize;
+                let count = usize::try_from(stack.pop_word()).unwrap();
                 let (left, right) = eq_array_words(word, right, count);
                 match eq_term_array(left, right, &mut pending, &mut default_slot) {
                     EqScan::Equal => continue,

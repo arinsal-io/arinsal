@@ -1131,8 +1131,7 @@ impl HashFunctions for TracerHashFunctions {
     }
 
     /// Deferred by thread progress for the readers holding a [`TracerNifRef`].
-    fn free(&self, addr: usize) {
-        let tnif = std::ptr::with_exposed_provenance_mut::<ErtsTracerNif>(addr);
+    fn free(&self, tnif: *mut ErtsTracerNif) {
         let lop = tnif
             .wrapping_byte_add(offset_of!(ErtsTracerNif, lop))
             .cast::<ErtsThrPrgrLaterOp>();

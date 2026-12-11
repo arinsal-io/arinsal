@@ -2,7 +2,7 @@
 
 use super::{
     ErtsProcSysTaskQs, ErtsSchedulerData, HIGH_BIT, MAX_BIT, Pid, Priority, ProcRef, Process,
-    PsFlg, RawProc, SysTask, SysTaskQsRef, erts_proc, psflg,
+    PsFlg, RawProc, SysTask, SysTaskQsRef, psflg,
 };
 
 /// A system task `schedule_process_sys_task` could not queue: `fail_state` is the `a & fail_state`
@@ -272,9 +272,7 @@ pub(crate) fn schedule_generic_sys_task_inner(
     };
     // `rp = erts_proc_lookup_raw(pid)`: the caller is a managed thread or holds an
     // `erts_thr_progress_unmanaged_delay()` (erts_schedule_flush_trace_messages).
-    erts_proc()
-        .erts_proc_lookup_raw(pid, queue)
-        .unwrap_or(false)
+    crate::erl_process::proc_tab_lookup_raw(pid, queue).unwrap_or(false)
 }
 
 impl Process {

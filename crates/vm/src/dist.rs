@@ -169,14 +169,31 @@ fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
         .self_pid()
         .expect("a distribution controller has a pid");
     let badarg_res = Term::atom(arinsal_term::atoms::BADARG);
-    // `net_kernel` must be the true net_kernel (ERTS_PROC_GET_DIST_ENTRY == this entry).
-    let Some(net_kernel) = global_atoms()
-        .get("net_kernel")
-        .and_then(|name| crate::register::erts_whereis_process(name, crate::ProcRef::clone))
-    else {
+    use crate::erl_process::process_lock::{
+        ERTS_P2P_FLG_INC_REFC, ERTS_PROC_LOCK_MAIN, ERTS_PROC_LOCK_STATUS,
+    };
+    let Some(net_kernel) = global_atoms().get("net_kernel").and_then(|name| {
+        crate::register::erts_whereis_process(
+            Some(p.proc_ptr()),
+            ERTS_PROC_LOCK_MAIN,
+            name,
+            ERTS_PROC_LOCK_STATUS,
+            ERTS_P2P_FLG_INC_REFC,
+        )
+    }) else {
         return badarg_res;
     };
-    if !node_tables::is_alive() {
+    // `true_nk = ERTS_PROC_GET_DIST_ENTRY(net_kernel) == erts_this_dist_entry` under its
+    // STATUS lock.
+    let true_nk = crate::proc_create::raw::erts_psd_get_ptr(
+        net_kernel.psd(),
+        crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
+    )
+    .cast::<arinsal_term::DistEntryHead>()
+        == arinsal_term::erts_this_dist_entry();
+    net_kernel.erts_proc_unlock(ERTS_PROC_LOCK_STATUS);
+    let net_kernel = net_kernel.adopt_pid2proc_refc();
+    if !true_nk {
         return badarg_res;
     }
     // Node name...
@@ -264,20 +281,19 @@ fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
             // erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP): a live port, not
             // exiting, whose driver has ERL_DRV_FLAG_SOFT_BUSY and no distribution entry; the
             // driver's `outputv` or `output` becomes `dep->send`.
-            let send = crate::port::erts_port()
-                .lookup_raw(port_id, |pp| {
-                    let ok = pp.accepts_signals()
-                        && pp.driver().flags() & crate::port::ERL_DRV_FLAG_SOFT_BUSY != 0
-                        && pp.dist_entry().is_none();
-                    ok.then(|| -> DistSend {
-                        if pp.driver().has_outputv() {
-                            dist_port_commandv
-                        } else {
-                            dist_port_command
-                        }
-                    })
+            let send = crate::port::port_tab_lookup_raw(port_id, |pp| {
+                let ok = pp.accepts_signals()
+                    && pp.driver().flags() & crate::port::ERL_DRV_FLAG_SOFT_BUSY != 0
+                    && pp.dist_entry().is_none();
+                ok.then(|| -> DistSend {
+                    if pp.driver().has_outputv() {
+                        dist_port_commandv
+                    } else {
+                        dist_port_command
+                    }
                 })
-                .flatten();
+            })
+            .flatten();
             let Some(send) = send else {
                 return badarg_res;
             };
@@ -290,7 +306,7 @@ fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
             let conn_id = dep.connection_id();
             // dist.c:5297-5300: the DISTRIBUTION flag, then ERTS_PRTSD_DIST_ENTRY and
             // ERTS_PRTSD_CONN_ID.
-            crate::port::erts_port().lookup_raw(port_id, |port| {
+            crate::port::port_tab_lookup_raw(port_id, |port| {
                 port.set_distribution(true);
                 port.set_dist_entry(Some(dep.clone()), conn_id);
             });
@@ -307,7 +323,7 @@ fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                 net_kernel,
             ) {
                 // dist.c:5316-5318.
-                crate::port::erts_port().lookup_raw(port_id, |port| {
+                crate::port::port_tab_lookup_raw(port_id, |port| {
                     port.set_distribution(false);
                     port.set_dist_entry(None, 0);
                 });
@@ -513,8 +529,8 @@ fn notify_dist_ctrlr(net_kernel: crate::ProcRef, ctrlr: Term, node: Term, setup_
             net_kernel.psd(),
             crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
         )
-        .addr()
-            != arinsal_term::this_node_dist_entry_addr()
+        .cast::<arinsal_term::DistEntryHead>()
+            != arinsal_term::erts_this_dist_entry()
     {
         return false;
     }
@@ -1054,14 +1070,16 @@ fn dispatch_dist_control(
                 return None;
             }
             let name = to.as_atom()?;
-            crate::register::erts_whereis_process(name, |rp| {
+            // `rp = erts_whereis_process(NULL, 0, to, 0, 0)`: this managed thread keeps `rp`
+            // valid until its next thread progress point.
+            if let Some(rp) = crate::register::erts_whereis_process(None, 0, name, 0, 0) {
                 let token = if op == 16 {
                     tuple.get(4).expect("DOP_REG_SEND_TT has arity 5")
                 } else {
                     Term::NIL
                 };
-                crate::process::erts_queue_dist_message(sched, rp, take_edep(), token, from);
-            });
+                crate::process::erts_queue_dist_message(sched, &rp, take_edep(), token, from);
+            }
         }
         // DOP_SEND {2, '', To}, DOP_SEND_SENDER {22, From, To}, DOP_SEND_TT {12, '', To, Token},
         // DOP_SEND_SENDER_TT {23, From, To, Token}
@@ -1075,22 +1093,11 @@ fn dispatch_dist_control(
             if !ctl_is_pid(to) {
                 return None;
             }
-            // `erts_proc_lookup(to)`: an external pid names no local process.
+            // `rp = erts_proc_lookup(to)` on this managed thread: an external pid names no
+            // local process.
             if let Some(pid) = ctl_internal_pid(to) {
-                sched.with_proc_lookup_raw(pid, |rp| {
-                    if !rp
-                        .proc_state()
-                        .read_acqb()
-                        .intersects(crate::psflg::EXITING)
-                    {
-                        crate::process::erts_queue_dist_message(
-                            sched,
-                            rp,
-                            take_edep(),
-                            token,
-                            from,
-                        );
-                    }
+                crate::erl_process::proc_tab_lookup(pid, |rp| {
+                    crate::process::erts_queue_dist_message(sched, rp, take_edep(), token, from);
                 });
             }
         }
@@ -1177,7 +1184,8 @@ fn dispatch_dist_control(
                 }
                 return None;
             };
-            if !sched.erts_proc_lookup(watcher) {
+            // `if (!erts_proc_lookup(watcher))`: monitored_process_not_alive.
+            if crate::erl_process::proc_tab_lookup(watcher, |_| ()).is_none() {
                 return Some(());
             }
             // erts_proc_sig_send_dist_monitor_down(dep, ref, watched, watcher, edep, hfrag,
@@ -1218,7 +1226,8 @@ fn dispatch_dist_control(
             let (from, to) = (tuple.get(1)?, tuple.get(2)?);
             dep_pid(from)?;
             let to = ctl_internal_pid(to)?;
-            if !sched.erts_proc_lookup(to) {
+            // `if (!erts_proc_lookup(to))`: the signal is dropped.
+            if crate::erl_process::proc_tab_lookup(to, |_| ()).is_none() {
                 return Some(());
             }
             // erts_proc_sig_send_dist_link_exit(dep, from, to, edep, hfrag, reason, token).
@@ -1262,7 +1271,8 @@ fn dispatch_dist_control(
                 }
                 return None;
             };
-            if !sched.erts_proc_lookup(to) {
+            // `if (!erts_proc_lookup(to))`: the signal is dropped.
+            if crate::erl_process::proc_tab_lookup(to, |_| ()).is_none() {
                 return Some(());
             }
             // erts_proc_sig_send_dist_exit(dep, from, to, edep, hfrag, reason, token, 0).
@@ -1426,35 +1436,45 @@ fn erts_auto_connect(p: &mut crate::CP<'_>, dep: &node_tables::DistEntry) -> boo
     node_tables::erts_set_dist_entry_pending(dep, &mut entry);
     let conn_id = dep.connection_id();
     drop(entry);
-    let sender = p.process();
     // `net_kernel = erts_whereis_process(proc, proc_locks, am_net_kernel, nk_locks, 0)`
     // with `nk_locks = ERTS_PROC_LOCK_MSGQ`.
+    let nk_locks = crate::ERTS_PROC_LOCK_MSGQ;
     let queued = global_atoms().get("net_kernel").and_then(|name| {
-        crate::register::erts_whereis_process(name, |net_kernel| {
-            let mut msgq = net_kernel.erts_proc_lock_msgq();
-            // `if (proc == net_kernel) nk_locks |= ERTS_PROC_LOCK_MAIN`.
-            let mut rp_locks = if std::ptr::eq(sender, &**net_kernel) {
-                crate::ERTS_PROC_LOCK_MAIN
-            } else {
-                0
-            };
-            // {auto_connect, Node, DHandle} with the erts_build_dhandle {ConnId, MagicRef}
-            // handle, in `erts_alloc_message_heap(net_kernel, &nk_locks, ..)`.
-            let sz = 4 + node_tables::ERTS_DHANDLE_SIZE;
-            let (mut mp, mut hp) = crate::erts_alloc_message_heap(net_kernel, &mut rp_locks, sz);
-            let msg = hp.build(&mut mp, sz, |hp| {
-                let dhandle = node_tables::erts_build_dhandle(hp, dep, conn_id);
-                TermBuilder::new(hp).tuple3(
-                    crate::atom_cache::put("auto_connect"),
-                    Term::atom(dep.sysname),
-                    dhandle,
-                )
-            });
-            mp.message_words_mut()
-                .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
-            crate::erts_queue_proc_message(sender, net_kernel, rp_locks, mp, msg, Some(&mut msgq));
-            drop(hp);
-        })
+        crate::register::erts_whereis_process(
+            Some(p.proc_ptr()),
+            crate::ERTS_PROC_LOCK_MAIN,
+            name,
+            nk_locks,
+            0,
+        )
+    });
+    let queued = queued.map(|net_kernel| {
+        let sender = p.process();
+        let mut msgq = crate::MsgqLock::from_held(net_kernel.native_abi());
+        // `if (proc == net_kernel) nk_locks |= ERTS_PROC_LOCK_MAIN`.
+        let mut rp_locks = if std::ptr::eq(sender, net_kernel.process()) {
+            crate::ERTS_PROC_LOCK_MAIN
+        } else {
+            0
+        };
+        // {auto_connect, Node, DHandle} with the erts_build_dhandle {ConnId, MagicRef}
+        // handle, in `erts_alloc_message_heap(net_kernel, &nk_locks, ..)`.
+        let sz = 4 + node_tables::ERTS_DHANDLE_SIZE;
+        let (mut mp, mut hp) = crate::erts_alloc_message_heap(&net_kernel, &mut rp_locks, sz);
+        let msg = hp.build(&mut mp, sz, |hp| {
+            let dhandle = node_tables::erts_build_dhandle(hp, dep, conn_id);
+            TermBuilder::new(hp).tuple3(
+                crate::atom_cache::put("auto_connect"),
+                Term::atom(dep.sysname),
+                dhandle,
+            )
+        });
+        mp.message_words_mut()
+            .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+        crate::erts_queue_proc_message(sender, &net_kernel, rp_locks, mp, msg, Some(&mut msgq));
+        drop(hp);
+        // `erts_proc_unlock(net_kernel, nk_locks)`.
+        drop(msgq);
     });
     if queued.is_none() {
         abort_pending_connection_locally(dep, conn_id);
@@ -1637,7 +1657,7 @@ pub(crate) fn erts_do_net_exits_ctrl(dep: &node_tables::DistEntryRef, mut reason
     if cid.is_port() {
         if dep.dist_cmd.is_scheduled() {
             // erts_port_task_abort(prt, &dep->dist_cmd).
-            crate::port::erts_port().lookup_raw(cid, |port| {
+            crate::port::port_tab_lookup_raw(cid, |port| {
                 port.abort_task(&dep.dist_cmd);
             });
         }
@@ -3273,7 +3293,7 @@ pub(crate) fn notify_dist_data(c_p: Option<&crate::CP<'_>>, pid: Pid) {
 // Port of erts/emulator/beam/dist.c (erts_schedule_dist_command), OTP-29.1.1.
 pub(crate) fn erts_schedule_dist_command(dep: &node_tables::DistEntry, id: Term) {
     if !dep.dist_cmd_scheduled.swap(true, Ordering::SeqCst) {
-        crate::port::erts_port().lookup_raw(id, |port| {
+        crate::port::port_tab_lookup_raw(id, |port| {
             port.schedule_dist_cmd(&dep.dist_cmd);
         });
     }

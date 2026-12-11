@@ -61,7 +61,9 @@ pub use process_lock::{
     ERTS_PROC_LOCK_MSGQ, ERTS_PROC_LOCK_STATUS, ERTS_PROC_LOCK_TRACE, ERTS_PROC_LOCKS_ALL,
     ErtsProcLocks,
 };
-pub(crate) use process_lock::{ERTS_P2P_FLG_INC_REFC, erts_pid2proc, erts_pid2proc_opt};
+pub(crate) use process_lock::{
+    ERTS_P2P_FLG_INC_REFC, erts_pid2proc, erts_pid2proc_opt, erts_pid2proc_status,
+};
 pub(crate) mod proc_list;
 pub mod raw;
 pub(crate) mod run_queue;
@@ -174,13 +176,17 @@ use std::sync::atomic::Ordering;
 pub(crate) use timer::{BifTimerTree, PausedBifTimersPtr, TimerService};
 
 mod ptab;
+#[cfg(test)]
+pub(crate) use ptab::proc_tab_insert;
 pub use ptab::{
     Pid, RawProc, SpawnedProcess, UNDEFINED_PID, erts_internal_is_process_executing_dirty_1,
-    erts_proc_lookup, erts_proc_lookup_raw, erts_proc_priority, erts_schedule_spawned,
+    erts_proc_lookup, erts_proc_lookup_raw, erts_schedule_spawned,
 };
 pub(crate) use ptab::{
     erts_debug_process_foreach, erts_init_process, erts_pix2proc_foreach, erts_proc,
-    erts_proc_ptab_initialized, erts_ptab_delete_element,
+    erts_proc_lookup_raw_inc_refc, erts_proc_ptab_initialized, erts_ptab_delete_element,
+    proc_tab_index, proc_tab_lookup, proc_tab_lookup_raw, proc_tab_lookup_raw_word,
+    proc_tab_with_slot_range,
 };
 mod run_queue_ops;
 pub(crate) use run_queue_ops::{
@@ -197,7 +203,7 @@ use run_queue_ops::{
 };
 mod run_state;
 pub use run_state::{DirtyKind, ErtsTracerRefOwners, ErtsTracerRefs, Priority};
-use run_state::{Enqueue, QUEUED, RUNNING, StateChange, WAITING, in_dirty_state};
+use run_state::{Enqueue, QUEUED, StateChange, WAITING, in_dirty_state};
 #[cfg(test)]
 use run_state::{RUN_STATE_MASK, RunStateWord, check_enqueue, run_state_of};
 pub(crate) use run_state::{in_dirty_state_word, need_dirty_sig_handling};
@@ -435,7 +441,7 @@ mod in_signal_tests {
             .unwrap();
         let pid = spawned.pid();
         drop(spawned);
-        let receiver = scheduler.erts_proc_lookup_ref(pid).unwrap();
+        let receiver = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         receiver.proc_state().read_bor_nob(psflg::EXITING);
 
         let binary = arinsal_term::RefcBinary::new_uninit(128);
@@ -477,7 +483,7 @@ mod in_signal_tests {
             .unwrap();
         let pid = spawned.pid();
         drop(spawned);
-        let input = scheduler.erts_proc_lookup_ref(pid).unwrap();
+        let input = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let state = input.proc_state();
         crate::erts_queue_message(
             &input,
@@ -512,11 +518,10 @@ mod spawn_request_tests {
             .unwrap();
         let table = erts_proc();
         let pid = spawned.pid();
-        let process = table.lookup(pid).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let slot = table
-            .ids
-            .process_slot_load(table.index(pid), Ordering::Acquire)
-            .unwrap();
+            .erts_ptab_pix2intptr(crate::erl_process::proc_tab_index(pid))
+            .load(Ordering::Acquire);
         similar_asserts::assert_eq!(slot, std::ptr::from_ref(&*process).cast_mut().cast::<()>());
         drop(spawned);
     }
@@ -622,7 +627,7 @@ mod dirty_state_tests {
             .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
         let pid = child.pid();
-        let process = scheduler.erts_proc_lookup_ref(pid).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let state = process.proc_state();
         let esdp = erts_scheduler_ix(0);
         // The test thread is not a managed thread: as any such caller of
@@ -650,7 +655,7 @@ mod dirty_state_tests {
         let scheduler = crate::boot::test_scheduler_unstarted(1);
         let child = scheduler.spawn_unscheduled_handle(Priority::Low).unwrap();
         let pid = child.pid();
-        let process = scheduler.erts_proc_lookup_ref(pid).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let rq = runq(0);
         let low = Priority::Low.index();
         let high = Priority::High.index();
@@ -691,13 +696,12 @@ mod dirty_state_tests {
             (Priority::Normal, false),
             (Priority::Low, false),
         ] {
-            let spawned = erts_proc()
-                .insert(
-                    priority,
-                    runq_word(source, bound),
-                    arinsal_term::StcFlags::EMPTY,
-                )
-                .unwrap();
+            let spawned = crate::erl_process::proc_tab_insert(
+                priority,
+                runq_word(source, bound),
+                arinsal_term::StcFlags::EMPTY,
+            )
+            .unwrap();
             let process = spawned.process;
             let prio = priority.index();
             let mut state = psflg::initial(prio as u32) | psflg::ACTIVE;
@@ -738,7 +742,8 @@ mod dirty_state_tests {
         let parent = scheduler
             .spawn_unscheduled_on_handle(2, Priority::Normal)
             .unwrap();
-        let parent_process = scheduler.erts_proc_lookup_ref(parent.pid()).unwrap();
+        let parent_process =
+            crate::erl_process::erts_proc_lookup_raw_inc_refc(parent.pid()).unwrap();
         let child = scheduler
             .spawn_unscheduled_child_init(
                 &parent_process,
@@ -750,7 +755,7 @@ mod dirty_state_tests {
                 false,
             )
             .unwrap();
-        let process = scheduler.erts_proc_lookup_ref(child.pid()).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(child.pid()).unwrap();
         similar_asserts::assert_eq!(process.get_runq_proc(), (runq(1).as_ptr(), false));
 
         assert!(scheduler.wake(child.pid()));
@@ -784,7 +789,7 @@ mod dirty_state_tests {
                 true,
             )
             .unwrap();
-        let process = scheduler.erts_proc_lookup_ref(child.pid()).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(child.pid()).unwrap();
         let state = process.proc_state().read_nob();
         similar_asserts::assert_eq!(psflg::usr_prio(state) as usize, Priority::High.index());
         assert!(state.intersects(psflg::OFF_HEAP_MSGQ));
@@ -804,7 +809,7 @@ mod dirty_state_tests {
         let child = scheduler
             .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
-        let process = scheduler.erts_proc_lookup_ref(child.pid()).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(child.pid()).unwrap();
         let normal = queue_index(Priority::Normal.index());
         assert!(process.fin_dirty_enq_s_change(false, normal, DirtyKind::Cpu));
         // The child is not linked into any run queue, so this reservation belongs to
@@ -917,28 +922,39 @@ mod dirty_state_tests {
             spawned.pid()
         };
         let to = spawn();
-        let target = scheduler.erts_proc_lookup_ref(to).unwrap();
+        let target = crate::erl_process::erts_proc_lookup_raw_inc_refc(to).unwrap();
         // Active and not executing, with no entry a worker could take.
         target.proc_state().read_bor_relb(psflg::ACTIVE);
         // A queued receiver is not executing. Collection fetches the outer queue
         // before scanning, so the on-heap term is a root by then.
         assert_eq!(
-            scheduler.with_proc_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ())),
+            {
+                let _delay = crate::erts_thr_progress_unmanaged_delay();
+                proc_tab_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ()))
+            },
             Some(Some(())),
         );
         target.proc_state().read_band_relb(!RUN_STATE_MASK);
         assert_eq!(
-            scheduler.with_proc_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ())),
+            {
+                let _delay = crate::erts_thr_progress_unmanaged_delay();
+                proc_tab_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ()))
+            },
             Some(Some(())),
         );
         // ERTS_PSFLGS_VOLATILE_HEAP: an exiting receiver's heap is not used.
         target.proc_state().read_bor_relb(psflg::EXITING);
-        assert!(!scheduler.erts_proc_lookup(to));
-        assert!(scheduler.with_proc_lookup_raw(to, |_| ()).is_some());
+        assert!({
+            let _delay = crate::erts_thr_progress_unmanaged_delay();
+            crate::erl_process::proc_tab_lookup(to, |_| ()).is_none()
+        });
+        assert!({
+            let _delay = crate::erts_thr_progress_unmanaged_delay();
+            proc_tab_lookup_raw(to, |_| ()).is_some()
+        });
         target.proc_state().read_band_relb(!psflg::EXITING);
         // A scheduler running the receiver holds its main lock: the trylock fails.
         let held = target.try_lock_main().expect("main lock free");
-        assert!(scheduler.try_with_task(to, |_| ()).is_none());
         let lookup = || {
             process_lock::erts_pid2proc_opt(None, 0, to, ERTS_PROC_LOCK_MAIN, ERTS_P2P_FLG_TRY_LOCK)
         };
@@ -946,19 +962,21 @@ mod dirty_state_tests {
         drop(held);
         assert!(lookup() == Some(target.ptr()));
         target.erts_proc_unlock(ERTS_PROC_LOCK_MAIN);
-        target.proc_state().read_bor_relb(psflg::DIRTY_RUNNING);
-        assert!(scheduler.try_with_task(to, |_| ()).is_none());
-        target.proc_state().read_band_relb(!psflg::DIRTY_RUNNING);
         let _held = target.lock_main();
-        assert!(scheduler.try_with_task(to, |_| ()).is_none());
         assert_eq!(
-            scheduler.with_proc_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ())),
+            {
+                let _delay = crate::erts_thr_progress_unmanaged_delay();
+                proc_tab_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ()))
+            },
             Some(None),
         );
         erts_proc().erts_ptab_delete_element(to.id);
         assert!(lookup().is_none());
         assert_eq!(
-            scheduler.with_proc_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ())),
+            {
+                let _delay = crate::erts_thr_progress_unmanaged_delay();
+                proc_tab_lookup_raw(to, |rp| erts_proc_trylock_main(rp, |_, _| ()))
+            },
             None,
         );
     }
@@ -976,7 +994,7 @@ mod proxy_requeue_tests {
     fn state_word_priority_transitions_follow_erts() {
         let scheduler = crate::boot::test_scheduler_unstarted(1);
         let pid = scheduler.spawn().unwrap();
-        let process = erts_proc().lookup(pid).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let word = || process.proc_state().read_mb();
         let normal = Priority::Normal.index() as u32;
         assert_eq!(psflg::usr_prio(word()), normal);
@@ -1050,7 +1068,7 @@ mod proxy_requeue_tests {
     fn state_word_is_at_a_fixed_offset_from_the_task() {
         let scheduler = crate::boot::test_scheduler_unstarted(1);
         let pid = scheduler.spawn().unwrap();
-        let process = erts_proc().lookup(pid).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let base = std::ptr::from_ref::<Process>(&process).addr();
         let mut main = process.lock_main();
         let task = CP::new(&process, &mut main).as_ptr().addr();
@@ -1083,7 +1101,7 @@ mod proxy_requeue_tests {
                 .unwrap();
         }
         assert_eq!(scheduler.is_quiet(pid), Some(false));
-        let process = scheduler.erts_proc_lookup_ref(pid).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         assert_eq!(
             process.proc_state().read_nob() & psflg::OFF_HEAP_MSGQ,
             PsFlg::EMPTY
@@ -1104,7 +1122,10 @@ mod proxy_requeue_tests {
             .spawn_unscheduled_handle(Priority::Normal)
             .unwrap();
         let pid = spawned.pid();
-        assert!(scheduler.erts_proc_lookup(pid));
+        assert!({
+            let _delay = crate::erts_thr_progress_unmanaged_delay();
+            crate::erl_process::proc_tab_lookup(pid, |_| ()).is_some()
+        });
         {
             // Unmanaged caller of erts_proc_lookup_raw.
             let _delay = crate::erts_thr_progress_unmanaged_delay();
@@ -1114,8 +1135,14 @@ mod proxy_requeue_tests {
                 })
                 .unwrap();
         }
-        assert!(scheduler.lookup(pid));
-        assert!(!scheduler.erts_proc_lookup(pid));
+        assert!({
+            let _delay = crate::erts_thr_progress_unmanaged_delay();
+            proc_tab_lookup_raw(pid, |_| ()).is_some()
+        });
+        assert!({
+            let _delay = crate::erts_thr_progress_unmanaged_delay();
+            crate::erl_process::proc_tab_lookup(pid, |_| ()).is_none()
+        });
     }
 }
 
@@ -1136,7 +1163,10 @@ mod rq_double_enqueue_tests {
         let band_mask = !(psflg::IN_RUNQ | psflg::in_prq(psflg::prq_prio(queued)));
         let (runs, running) = run_state.claim(queued, band_mask, None);
         assert!(runs);
-        similar_asserts::assert_eq!(run_state_of(running), RUNNING);
+        similar_asserts::assert_eq!(
+            run_state_of(running),
+            crate::erl_process::run_state::RUNNING
+        );
         similar_asserts::assert_eq!(
             running & (psflg::FREE | psflg::EXITING),
             psflg::FREE | psflg::EXITING

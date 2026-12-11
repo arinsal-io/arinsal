@@ -306,16 +306,20 @@ impl Vm {
     pub(crate) fn erl_system_processes_otp(&mut self) {
         use crate::Priority;
         // erl_system_process_otp(erts_init_process_id, name, off_heap_msgq, prio).
-        let scheduler = crate::erl_process::erts_scheduler();
         // erl_system_process_otp: `parent = erts_pid2proc(NULL, 0, parent_pid,
         // ERTS_PROC_LOCK_MAIN)`; erl_create_process reads its id and group leader.
         let parent_id = arinsal_term::ptab::erts_init_process_id();
         let parent = {
-            let init = scheduler
-                .erts_proc_lookup_ref(Pid::from_term(parent_id).expect("a local pid"))
-                .expect("the first process is alive");
-            let _main = init.lock_main();
-            Some((parent_id, init.heap.abi.group_leader))
+            let init = crate::erl_process::erts_pid2proc(
+                None,
+                0,
+                Pid::from_term(parent_id).expect("a local pid"),
+                crate::process_lock::ERTS_PROC_LOCK_MAIN,
+            )
+            .expect("the first process is alive");
+            let group_leader = init.heap.abi.group_leader;
+            init.erts_proc_unlock(crate::process_lock::ERTS_PROC_LOCK_MAIN);
+            Some((parent_id, group_leader))
         };
         let code_purger = self.erl_spawn_system_process(
             parent,
@@ -326,8 +330,8 @@ impl Vm {
             true,
         );
         crate::natives::code::ERTS_CODE_PURGER.set(
-            scheduler
-                .erts_proc_lookup_ref(code_purger)
+            // `erts_code_purger = erts_ptab_pix2intptr_ddrb(..)`, `erts_proc_inc_refc`.
+            crate::erl_process::erts_proc_lookup_raw_inc_refc(code_purger)
                 .expect("just spawned the purger"),
         );
         let literal_collector = self.erl_spawn_system_process(
@@ -339,8 +343,7 @@ impl Vm {
             true,
         );
         crate::natives::code::ERTS_LITERAL_AREA_COLLECTOR.set(
-            scheduler
-                .erts_proc_lookup_ref(literal_collector)
+            crate::erl_process::erts_proc_lookup_raw_inc_refc(literal_collector)
                 .expect("just spawned the collector"),
         );
         // Port of erts/emulator/beam/erl_init.c (erl_start), OTP-29.1.1.
@@ -353,8 +356,7 @@ impl Vm {
                 priority,
                 true,
             );
-            scheduler
-                .erts_proc_lookup_ref(pid)
+            crate::erl_process::erts_proc_lookup_raw_inc_refc(pid)
                 .expect("just spawned the dirty signal handler")
         };
         crate::init_dirty_signal_handlers(
@@ -370,9 +372,8 @@ impl Vm {
             Priority::Normal,
             true,
         );
-        let cleaner = scheduler
-            .erts_proc_lookup_ref(cleaner)
-            .expect("new trace cleaner");
+        let cleaner =
+            crate::erl_process::erts_proc_lookup_raw_inc_refc(cleaner).expect("new trace cleaner");
         crate::natives::erl_bif_trace::ERTS_TRACE_CLEANER.set(cleaner);
     }
 }
@@ -413,7 +414,7 @@ pub(crate) fn erts_init_scheduling(
         port_parallelism: Some(crate::port::ERTS_PORT_PARALLELISM.load(Ordering::Relaxed)),
         scheduler_bind_type: None,
         sched_thread_stack_sizes: ep::erts_sched_suggested_stack_sizes(),
-        max_processes: arinsal_term::ptab::process_table_layout().max(),
+        max_processes: arinsal_term::ptab::ERTS_PROC.r_o().max(),
     };
     crate::unique::init_unique_scheduler_count(
         config.workers as u32,

@@ -164,7 +164,7 @@ pub fn erts_trace_existing(
     let mut matches = 0;
     if procs {
         let table = erts_proc();
-        table.with_slot_range(0, table.ids.process_slot_count(), |process| {
+        crate::erl_process::proc_tab_with_slot_range(0, table.r.o.max(), |process| {
             let _main = process.lock_main();
             matches += usize::from(process.change_own_tracee(F_SENSITIVE, |refs| {
                 trace_process(process, ERTS_PROC_LOCKS_ALL, refs)
@@ -189,7 +189,7 @@ pub fn erts_reset_seq_trace(
     unlock_current_main(c_p.as_ref().map(ProcPtr::process));
     thr_progress::erts_thr_progress_block();
     let table = erts_proc();
-    table.with_slot_range(0, table.ids.process_slot_count(), |process| {
+    crate::erl_process::proc_tab_with_slot_range(0, table.r.o.max(), |process| {
         let mut main = process.lock_main();
         reset(&mut CP::new(process, &mut main));
         process.erts_proc_sig_clear_seq_trace_tokens(

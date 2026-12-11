@@ -125,7 +125,7 @@ struct ReferredNode {
     sysname: Atom,
     creation: u32,
     /// `node->dist_entry`, for `insert_erl_node`.
-    dist_entry: usize,
+    dist_entry: *const DistEntry,
     referrers: Vec<NodeReferrer>,
 }
 
@@ -138,8 +138,8 @@ struct DistReferrer {
 
 /// `ReferredDist`.
 struct ReferredDist {
-    /// The `DistEntry` address, which `insert_dist_entry` searches by.
-    dist: usize,
+    /// `DistEntry *dist`, which `insert_dist_entry` searches by.
+    dist: *const DistEntry,
     sysname: Atom,
     refc: isize,
     referrers: Vec<DistReferrer>,
@@ -178,7 +178,13 @@ impl ReferenceTable {
     }
 
     // erl_node_tables.c (insert_dist_entry, insert_dist_referrer).
-    fn insert_dist_entry(&mut self, dist: usize, kind: RefType, id: &Referrer, creation: u32) {
+    fn insert_dist_entry(
+        &mut self,
+        dist: *const DistEntry,
+        kind: RefType,
+        id: &Referrer,
+        creation: u32,
+    ) {
         let referred = self
             .dists
             .iter_mut()
@@ -227,7 +233,7 @@ impl ReferenceTable {
         use crate::db::match_spec::{MatchProg, erts_match_prog_foreach_offheap};
         match thing {
             OffHeapThing::Magic(magic) => if let Some(dep) = magic.downcast_ref::<DistEntry>() {
-                self.insert_dist_entry(std::ptr::from_ref(dep) as usize, kind, id, 0);
+                self.insert_dist_entry(dep, kind, id, 0);
             } else if let Some(prog) = magic.downcast_ref::<MatchProg>() {
                 let binary = std::ptr::from_ref(magic) as usize;
                 if self.inserted_bins.contains(&binary) {
@@ -242,7 +248,7 @@ impl ReferenceTable {
                 self.inserted_bins.push(binary);
             } else if let Some(dep) = magic
                 .downcast_ref::<crate::bif_traps::TrapContext<crate::dist::ErtsDSigSendContext>>()
-                .and_then(|ctx| ctx.dist_entry_addr())
+                .and_then(|ctx| ctx.dist_entry())
             {
                 self.insert_dist_entry(dep, kind, id, 0);
             },
@@ -359,7 +365,7 @@ impl ReferenceTable {
             crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
         );
         if !dep.is_null() {
-            self.insert_dist_entry(dep as usize, RefType::Ctrl, &id, 0);
+            self.insert_dist_entry(dep.cast(), RefType::Ctrl, &id, 0);
         }
     }
 }
@@ -400,7 +406,8 @@ impl crate::erl_proc_sig_queue::handle::debug::SigVisitor for SignalVisitor<'_> 
 
     // erl_node_tables.c (insert_sig_ext).
     fn ext(&mut self, dep: usize) {
-        self.table.insert_dist_entry(dep, self.kind, self.id, 0);
+        self.table
+            .insert_dist_entry(dep as *const DistEntry, self.kind, self.id, 0);
     }
 }
 
@@ -412,7 +419,7 @@ fn setup_reference_table() -> ReferenceTable {
             .map(|(sysname, creation, dist_entry)| ReferredNode {
                 sysname,
                 creation,
-                dist_entry,
+                dist_entry: dist_entry.as_ptr().cast(),
                 referrers: Vec::new(),
             })
             .collect(),
@@ -430,7 +437,7 @@ fn setup_reference_table() -> ReferenceTable {
     for list in lists {
         dist_table.walk(list, |dep| {
             table.dists.push(ReferredDist {
-                dist: std::ptr::from_ref(dep) as usize,
+                dist: dep,
                 sysname: dep.sysname,
                 refc: super::raw::de_refc_read(dep),
                 referrers: Vec::new(),
@@ -457,7 +464,13 @@ fn setup_reference_table() -> ReferenceTable {
         super::prepare_try_delete_dist_entry,
         |_timeout_pos, dep| {
             // insert_delayed_delete_dist_entry.
-            table.insert_dist_entry(dep, RefType::System, &delayed_delete_timer, 0);
+            // The timer's `void *arg`.
+            table.insert_dist_entry(
+                dep as *const DistEntry,
+                RefType::System,
+                &delayed_delete_timer,
+                0,
+            );
         },
     );
     let thr_prgr_delete_timer =
@@ -467,7 +480,7 @@ fn setup_reference_table() -> ReferenceTable {
         |_later, dep| {
             // insert_thr_prgr_delete_dist_entry.
             table.insert_dist_entry(
-                dep.expose_provenance(),
+                dep.cast_const().cast(),
                 RefType::System,
                 &thr_prgr_delete_timer,
                 0,
@@ -479,7 +492,7 @@ fn setup_reference_table() -> ReferenceTable {
     let (_, this_creation) = arinsal_term::this_node();
     table.insert_node(arinsal_term::this_node(), RefType::System, &system, 1);
     table.insert_dist_entry(
-        arinsal_term::this_node_dist_entry_addr(),
+        arinsal_term::erts_this_dist_entry().cast(),
         RefType::System,
         &system,
         this_creation,
@@ -501,7 +514,7 @@ fn setup_reference_table() -> ReferenceTable {
 
     // Insert all ports.
     let blocked = arinsal_thr_progress::erts_thr_progress_is_blocking();
-    crate::port::erts_port().for_each(|port| {
+    crate::port::port_tab_for_each(|port| {
         if port.port_state() & crate::drv::SFLGS_DEAD != 0 {
             return;
         }
@@ -529,7 +542,8 @@ fn setup_reference_table() -> ReferenceTable {
         // Insert controller.
         let dep = port.prtsd_get(crate::drv::PRTSD_DIST_ENTRY);
         if dep != 0 {
-            table.insert_dist_entry(dep, RefType::Ctrl, &id, 0);
+            // `erts_prtsd_get(prt, ERTS_PRTSD_DIST_ENTRY)`, a `void *` slot.
+            table.insert_dist_entry(dep as *const DistEntry, RefType::Ctrl, &id, 0);
         }
     });
 
@@ -571,7 +585,12 @@ fn setup_reference_table() -> ReferenceTable {
                 sequences.erts_debug_dist_seq_tree_foreach(|first, edep| {
                     table.insert_offheap(first, RefType::Sequence, &id);
                     if let Some(edep) = edep {
-                        table.insert_dist_entry(edep, RefType::Sequence, &id, 0);
+                        table.insert_dist_entry(
+                            edep as *const DistEntry,
+                            RefType::Sequence,
+                            &id,
+                            0,
+                        );
                     }
                 })
             });
@@ -674,7 +693,7 @@ fn clear_system() {
     crate::erl_process::erts_debug_process_foreach(clear_process);
 
     let blocked = arinsal_thr_progress::erts_thr_progress_is_blocking();
-    crate::port::erts_port().for_each(|port| {
+    crate::port::port_tab_for_each(|port| {
         if port.port_state() & crate::drv::SFLGS_DEAD != 0 {
             return;
         }

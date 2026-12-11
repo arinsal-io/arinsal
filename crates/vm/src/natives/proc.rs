@@ -861,11 +861,7 @@ fn process_info_aux(
             .and_then(|dictionary| dictionary.get(extra))
             .unwrap_or_else(|| Term::atom(arinsal_term::atoms::UNDEFINED));
         // Port of erts/emulator/beam/erl_bif_info.c:2288 (ERTS_PI_IX_DICTIONARY_LOOKUP), OTP-29.1.1.
-        let value = if p
-            .process()
-            .self_pid()
-            .is_some_and(|pid| crate::trace::is_sensitive(p.process(), pid))
-        {
+        let value = if crate::trace::is_sensitive(p.process()) {
             Term::atom(arinsal_term::atoms::UNDEFINED)
         } else {
             value
@@ -1079,8 +1075,7 @@ fn process_info_aux(
             })
         }
         26 => suspending_term(factory, p, reserve),
-        19 => Term::small(crate::trace::flags(src.read(p.process()), src.pid(p.process())) as i64)
-            .unwrap(),
+        19 => Term::small(crate::trace::flags(src.read(p.process())) as i64).unwrap(),
         0 => process_info_item_registered_name(src.read(p.process())),
         35 => Term::small(i64::from(src.read(p.process()).heap.fullsweep_after()))
             .expect("a small integer"),
@@ -1135,10 +1130,7 @@ fn process_info_item_messages(
     reserve: &mut usize,
     info_reds: &mut i32,
 ) -> Term {
-    let sensitive = p
-        .process()
-        .self_pid()
-        .is_some_and(|pid| crate::trace::is_sensitive(p.process(), pid));
+    let sensitive = crate::trace::is_sensitive(p.process());
     if p.heap().abi.sig_qs.mq_len == 0 || sensitive {
         *msgq_len = 0;
         return Term::NIL;
@@ -1174,10 +1166,7 @@ fn process_info_item_dictionary(
     reserve: usize,
     info_reds: &mut i32,
 ) -> Term {
-    let sensitive = p
-        .process()
-        .self_pid()
-        .is_some_and(|pid| crate::trace::is_sensitive(p.process(), pid));
+    let sensitive = crate::trace::is_sensitive(p.process());
     let Some(dictionary) = p.process().dictionary().as_ref().filter(|_| !sensitive) else {
         return Term::NIL;
     };
@@ -1864,7 +1853,7 @@ pub(crate) fn print_function_from_pc(text: &mut impl std::io::Write, pc: usize) 
 /// counter and the stack.
 // Port of erts/emulator/beam/erl_process.c (erts_stack_dump), OTP-29.1.1.
 pub(crate) fn erts_stack_dump(to: &mut impl std::io::Write, process: &Process) {
-    if crate::trace::is_sensitive(process, process.pid()) {
+    if crate::trace::is_sensitive(process) {
         return;
     }
     erts_program_counter_info(to, process);
@@ -2514,7 +2503,7 @@ fn processes_next(p: &mut crate::CP<'_>, cursor: Term) -> Term {
     let max_pids = reds_left;
     let limit = index
         .saturating_add(max_pids.saturating_mul(25))
-        .min(arinsal_term::ptab::process_table_layout().max());
+        .min(arinsal_term::ptab::ERTS_PROC.r_o().max());
     if index == limit && index != 0 {
         return Term::atom(arinsal_term::atoms::NONE);
     }

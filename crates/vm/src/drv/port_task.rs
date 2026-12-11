@@ -551,7 +551,7 @@ impl Port {
 
     // Port of erts/emulator/beam/erl_port_task.c (erts_port_task_schedule), OTP-29.1.1.
     fn schedule_signal_task(&self, task: TaskPtr, handle: Option<&ErtsPortTaskHandle>) -> bool {
-        crate::port::erts_port().with_lookup(self.id(), |port| {
+        crate::port::port_tab_with_lookup(self.id(), |port| {
             if let Some(port) = port {
                 port.enqueue_signal(task, handle)
             } else {

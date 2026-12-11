@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_message.c and erl_message.h, OTP-29.1.1.
 
 use crate::process::*;
-use crate::{Event, OwnedSignal, Pid, Process, Scheduler, Signal, erts_proc, psflg};
+use crate::{Event, OwnedSignal, Signal};
 use arinsal_term::message::{FragmentMut, HeapFragment, MessageHeapBuilder};
 use arinsal_term::{ProcessHeap, Term, TermBuilder, size_object};
 use std::ptr::NonNull;
@@ -582,44 +582,4 @@ pub fn erts_alloc_message(sz: usize) -> MessageNode {
         },
         sz,
     )
-}
-
-/// `ERTS_PSFLGS_VOLATILE_HEAP` in the receiver's state: it is exiting, or a dirty scheduler
-/// runs it or one of its system tasks, so its heap may be inconsistent whatever the main lock.
-/// A sender tests it before and after `erts_proc_trylock(pp, ERTS_PROC_LOCK_MAIN)`; the main
-/// lock itself excludes a scheduler running the process (it holds the lock for the slice).
-// Port of erts/emulator/beam/erl_message.c:622-660 (erts_try_alloc_message_on_heap) and
-// erl_process.h:1352 (ERTS_PSFLGS_VOLATILE_HEAP), OTP-29.1.1.
-fn receiver_volatile_heap(process: &Process) -> bool {
-    process
-        .proc_state()
-        .read_acqb()
-        .intersects(psflg::VOLATILE_HEAP)
-}
-
-impl Scheduler {
-    /// Run `body` while holding `pid`'s main lock, when the receiver is not executing.
-    ///
-    /// `run_slice` sets `RUNNING` and then holds `ERTS_PROC_LOCK_MAIN` for the whole slice,
-    /// and a dirty job does the same after setting `ERTS_PSFLG_DIRTY_RUNNING`. The lock is
-    /// not recursive, so a process that sends to itself fails the try-lock.
-    ///
-    /// Port of erts/emulator/beam/erl_message.c:661 (`erts_proc_trylock`) and
-    /// the volatile-heap check in `erts_try_alloc_message_on_heap`, OTP-29.1.1.
-    /// `None` means the caller should allocate a heap fragment instead.
-    pub fn try_with_task<R>(
-        &self,
-        pid: Pid,
-        body: impl FnOnce(&mut crate::CP<'_>) -> R,
-    ) -> Option<R> {
-        let process = erts_proc().lookup(pid)?;
-        if receiver_volatile_heap(&process) {
-            return None;
-        }
-        let mut cell = process.try_lock_main()?;
-        if receiver_volatile_heap(&process) {
-            return None;
-        }
-        Some(body(&mut CP::new(&process, &mut cell)))
-    }
 }

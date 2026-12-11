@@ -164,7 +164,7 @@ impl Process {
                     // A port that is gone leaves the half here, to be released.
                     let mut mon = Some(mon);
                     p.process().erts_proc_unlock_main();
-                    crate::port::erts_port().id2port_sflgs(
+                    crate::port::port_tab_id2port_sflgs(
                         port,
                         crate::drv::SFLGS_INVALID_LOOKUP,
                         |prt| {
@@ -263,7 +263,7 @@ impl Process {
                     // erts_port_exit(NULL, FORCE_SCHED | BROKEN_LINK, prt, c_p->common.id,
                     // reason, NULL) of a port that is not closing or exiting.
                     let from = p.pid();
-                    crate::port::erts_port().lookup_port(
+                    crate::port::port_tab_lookup_port(
                         lnk.view().other(),
                         crate::drv::SFLGS_INVALID_LOOKUP,
                         |prt| crate::port::drv_sig::exit_for_process_termination(prt, from, reason),

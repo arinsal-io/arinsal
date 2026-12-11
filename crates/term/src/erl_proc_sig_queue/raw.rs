@@ -6,7 +6,7 @@
 use super::{BUFFER_ENQUEUES_TO_KEEP, BUFFER_FLUSH_ROUNDS, SIGNAL_BUFFER_COUNT, SignalBuffer};
 use super::{ErtsSignalInQueue, InqField, NodePtr, RecvMarker, into_node};
 use crate::message::{ErtsMessageRef as Sig, OwnedSignal, SignalHost};
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_thr_progress::erts_thr_progress_unmanaged_delay;
 use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_thr_progress::raw::{ErtsThrPrgrLaterOp, LaterOpArgs};
@@ -216,13 +216,13 @@ impl BufferArraySlot {
             assert!(align_of::<SignalBuffers>() <= align_of::<usize>());
             assert!(size_of::<ErtsSignalInQueueBuffer>() == SLOT_SIZE);
         };
-        let block = erts_alloc_fnf(ErtsAlcType::SIGQ_BUFFERS, bytes)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SIGQ_BUFFERS, bytes));
+        let block = erts_alloc(ErtsAlcType::SIGQ_BUFFERS, bytes);
         let buffers = block.cast::<SignalBuffers>().as_ptr();
-        // SAFETY: the fresh block is properly aligned and has room for the entire array.
-        // Initialize each slot in place so its queue tail points at its final address.
+        // SAFETY: the fresh, aligned block has room for the tail and all slots.
+        let tail = unsafe { &raw mut (*buffers).tail };
+        // SAFETY: the unpublished allocation gives this caller exclusive access to its tail.
         unsafe {
-            (&raw mut (*buffers).tail).write(BufferArrayTail {
+            tail.write(BufferArrayTail {
                 free_item: UnsafeCell::new(ErtsThrPrgrLaterOp::new()),
                 nonempty_slots: AtomicU64::new(0),
                 nonmsgs_in_slots: AtomicU32::new(0),
@@ -234,9 +234,14 @@ impl BufferArraySlot {
                     alive: 1,
                 }),
             });
-            let slots = (&raw mut (*buffers).slots).cast::<PaddedBuffer>();
-            for i in 0..SIGNAL_BUFFER_COUNT {
-                let slot = slots.add(i);
+        }
+        // SAFETY: the allocation contains the full slot array.
+        let slots = unsafe { (&raw mut (*buffers).slots).cast::<PaddedBuffer>() };
+        for i in 0..SIGNAL_BUFFER_COUNT {
+            // SAFETY: i is within the slot array of the unpublished allocation.
+            let slot = unsafe { slots.add(i) };
+            // SAFETY: this slot is uninitialized and private to this caller.
+            unsafe {
                 slot.write(PaddedBuffer {
                     buffer: ErtsSignalInQueueBuffer {
                         lock: ErtsMtx::new(),
@@ -248,8 +253,10 @@ impl BufferArraySlot {
                     },
                     padding: MaybeUninit::uninit(),
                 });
-                (*slot).buffer.get_mut().queue.init();
             }
+            // SAFETY: the slot is initialized in its final location, with no readers yet.
+            let slot = unsafe { &mut *slot };
+            slot.buffer.get_mut().queue.init();
         }
         self.0.store(buffers.expose_provenance(), Ordering::Release);
     }
@@ -335,8 +342,10 @@ fn release_array(data: *mut ()) {
     // SAFETY: the caller owns one reference to this live array.
     let last = unsafe { (*buffers).tail.dirty_refc.fetch_sub(1, Ordering::AcqRel) == 1 };
     if last {
+        // SAFETY: consuming the last reference leaves the array live until free_array.
+        let stats = unsafe { (*buffers).tail.stats.get() };
         // SAFETY: the last reference guarantees exclusive access, including to stats.
-        let alive = unsafe { (*(*buffers).tail.stats.get()).alive };
+        let alive = unsafe { (*stats).alive };
         debug_assert_eq!(alive, 0);
         free_array(NonNull::new(buffers).expect("live buffer array"));
     }

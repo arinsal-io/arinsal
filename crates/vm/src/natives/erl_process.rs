@@ -318,7 +318,7 @@ pub(crate) fn erl_create_process(
     let mut spawned = create_child(p, parent_pid, (module, function, args), so)?;
     let pid = spawned.pid();
     let pid_term = Term::from(pid);
-    crate::trace::erl_create_process_tracer_refs(p.proc_ptr(), &mut spawned, parent_pid, so.link);
+    crate::trace::erl_create_process_tracer_refs(p.process(), &mut spawned, so.link);
     // seq_trace is handled before regular tracing as the latter may touch the trace token;
     // each releases the child's STATUS and TRACE first (erl_process.c:12813, 12879, 12892).
     let child_trace_locks =

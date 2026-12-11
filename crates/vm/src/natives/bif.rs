@@ -1287,8 +1287,7 @@ fn do_send(
     };
 
     let _delay = crate::erts_thr_progress_unmanaged_delay();
-    let sent = crate::port::erts_port()
-        .erts_port_lookup(port_id, crate::port::send_invalid_state())
+    let sent = crate::port::port_tab_erts_port_lookup(port_id, crate::port::send_invalid_state())
         .map(|port| {
             let mut result = 0;
             // bif.c (do_send, port_common) initializes the reply reference only for a port.
@@ -3464,7 +3463,6 @@ pub(crate) const ERTS_SCHED_BIF_TRAP_MARKER: usize = 1;
 fn schedule(
     nep: &mut crate::erl_nfunc_sched::ErtsNativeFunc,
     first: Option<(
-        &mut [Term],
         &arinsal_term::ErtsCodeMfa,
         usize,
         *const arinsal_term::ErtsCodeMfa,
@@ -3498,7 +3496,7 @@ pub(crate) extern "C" fn dirty_bif_result(
     let mut current = p.heap().abi.current;
     let nep = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(p.psd_mut())
         .expect("dirty_bif_result with a wrapper");
-    crate::erl_nfunc_sched::erts_nfunc_restore(&mut current, nep.get_mut());
+    crate::erl_nfunc_sched::erts_nfunc_restore(&mut current, nep);
     p.heap_mut().abi.current = current;
     result
 }
@@ -3516,9 +3514,9 @@ pub(crate) extern "C" fn dirty_bif_trap(
     let nep = crate::erl_nfunc_sched::get_nfunc_trap_wrapper(p.psd_mut())
         .expect("dirty_bif_trap with a wrapper");
     // Arity and argument registers already set correct by erts_call_dirty_bif.
-    debug_assert_eq!(arity, nep.get().trampoline.info.mfa.arity);
-    let func = nep.get().func;
-    crate::erl_nfunc_sched::erts_nfunc_restore(&mut current, nep.get_mut());
+    debug_assert_eq!(arity, nep.trampoline.info.mfa.arity);
+    let func = nep.func;
+    crate::erl_nfunc_sched::erts_nfunc_restore(&mut current, nep);
     p.heap_mut().abi.current = current;
     p.heap_mut().abi.i = arinsal_term::ErtsCodePtr::from_addr(func);
     p.heap_mut().abi.exc.freason = arinsal_term::exc::TRAP;
@@ -3578,6 +3576,8 @@ pub(crate) fn erts_schedule_bif(
         (module, func, argc as usize)
     };
     let argv = (argv, argc);
+    // erl_nfunc_sched.c:erts_nfunc_schedule converts the word-sized MFA arity to int.
+    let wrapper_argc = i32::try_from(mfa.arity).expect("BIF arity fits in int");
     if let Some(next) = crate::erl_nfunc_sched::shadow_next(p.process()) {
         crate::raw::dirty_shadow::with_main_lock(next, |c_p| {
             if next.is_exiting() {
@@ -3589,19 +3589,12 @@ pub(crate) fn erts_schedule_bif(
             let reg = crate::erts_get_scheduler_data(crate::beam_common::erts_sched_x_reg_array)
                 .expect("a dirty BIF runs on a dirty scheduler");
             let current = crate::natives::raw::nfunc_current(c_p);
-            let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(
+            let nep = std::ptr::from_mut(crate::erl_nfunc_sched::erts_get_proc_nfunc(
                 crate::natives::raw::nfunc_psd(c_p),
-                mfa.arity,
-            )
-            .as_ptr();
-            let first = (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| {
-                (
-                    crate::erl_nfunc_sched::nfunc_argv(nep),
-                    mfa,
-                    i.addr(),
-                    current,
-                )
-            });
+                wrapper_argc,
+            ));
+            let first =
+                (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| (mfa, i.addr(), current));
             let abi = &mut p.heap_mut().abi;
             schedule(
                 crate::erl_nfunc_sched::nfunc_at(nep),
@@ -3626,15 +3619,12 @@ pub(crate) fn erts_schedule_bif(
         // `reg = esdp->registers->x_reg_array.d`.
         let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
         let current = p.heap().abi.current;
-        let nep = crate::erl_nfunc_sched::erts_get_proc_nfunc(p.psd_mut(), mfa.arity).as_ptr();
-        let first = (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| {
-            (
-                crate::erl_nfunc_sched::nfunc_argv(nep),
-                mfa,
-                i.addr(),
-                current,
-            )
-        });
+        let nep = std::ptr::from_mut(crate::erl_nfunc_sched::erts_get_proc_nfunc(
+            p.psd_mut(),
+            wrapper_argc,
+        ));
+        let first =
+            (crate::erl_nfunc_sched::nfunc_at(nep).argc < 0).then(|| (mfa, i.addr(), current));
         let abi = &mut p.heap_mut().abi;
         schedule(
             crate::erl_nfunc_sched::nfunc_at(nep),

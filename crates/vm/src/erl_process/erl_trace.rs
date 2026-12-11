@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 mod raw;
 pub(crate) use raw::TraceMessageQueues;
 
-use super::{
-    Pid, ProcRef, Process, Scheduler, erts_proc, mailbox::psflg, schedule_generic_sys_task_inner,
-};
+use super::{Pid, ProcRef, Process, Scheduler, mailbox::psflg, schedule_generic_sys_task_inner};
 use arinsal_term::{Term, erl_proc_sig_queue::ErtsSignalRun};
 
 /// `F_SENSITIVE` in the all-trace-flags word.
@@ -123,11 +121,6 @@ impl<Tr, S> Drop for ErtsTracee<Tr, S> {
 }
 
 impl Scheduler {
-    /// `erts_proc_lookup_raw`: lend a process pointer for the lifetime of the callback.
-    pub fn with_proc_lookup<R>(&self, pid: Pid, f: impl FnOnce(&Process) -> R) -> Option<R> {
-        self.with_proc_lookup_raw(pid, |proc| f(proc))
-    }
-
     /// The `env->tracee` branch of `enif_send`: a message that cannot take the receiver's
     /// MSGQ lock now (a FIFO for the receiver exists, or the trylock fails) goes to the
     /// tracee's FIFO for that receiver; otherwise the message comes back with the MSGQ lock
@@ -195,11 +188,16 @@ pub(crate) fn schedule_flush_trace_messages(tracee: &Process, force_on_proc: boo
 // Port of erts/emulator/beam/erl_process.c:11684 (flush_dirty_trace_messages), OTP-29.1.1.
 fn flush_dirty_trace_messages(arg: *mut std::ffi::c_void) {
     let pid = Pid::from_pixdata(arg.addr() as u64 >> 4);
-    if let Some(proc) = erts_proc().lookup(pid) {
-        let _main = proc.lock_main();
-        if !proc.proc_state().read_nob().intersects(psflg::EXITING) {
-            proc.erts_flush_trace_messages();
-        }
+    let proc = crate::erl_process::erts_pid2proc_opt(
+        None,
+        0,
+        pid,
+        crate::process_lock::ERTS_PROC_LOCK_MAIN,
+        0,
+    );
+    if let Some(proc) = proc {
+        proc.erts_flush_trace_messages();
+        proc.erts_proc_unlock(crate::process_lock::ERTS_PROC_LOCK_MAIN);
     }
 }
 
@@ -230,9 +228,7 @@ impl Process {
                 );
                 true
             };
-            erts_proc()
-                .erts_proc_lookup_raw(receiver, queue)
-                .unwrap_or(false)
+            crate::erl_process::proc_tab_lookup_raw(receiver, queue).unwrap_or(false)
         })
     }
 }

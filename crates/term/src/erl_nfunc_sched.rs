@@ -9,7 +9,7 @@
 mod raw;
 
 use crate::{ErtsCodeInfo, ErtsCodeMfa, ErtsCodePtr, Term};
-pub use raw::{NativeFuncBox, NfuncPtr, code_word, container_func, i_beam_op_to_nfunc};
+pub use raw::{code_word, container_func, erts_alloc_nfunc, erts_free_nfunc, i_beam_op_to_nfunc};
 
 /// Number of bytes emitted at a function's first label for tracing and NIF loading.
 // Port of erts/emulator/beam/jit/beam_asm.h:124-130 (BEAM_ASM_FUNC_PROLOGUE_SIZE), OTP-29.1.1.
@@ -60,8 +60,9 @@ pub struct ErtsNativeFunc {
     pub argc: i32,
     /// `argv_size`: the room in `argv`.
     pub argv_size: i32,
-    /// `argv`: the saved arguments of the original call.
-    pub argv: [Term; 0],
+    /// `argv`: the saved arguments of the original call, `argv_size` words allocated by
+    /// [`erts_alloc_nfunc`]; private so no wrapper exists outside such a block.
+    argv: [Term; 0],
 }
 
 // `call_nif_shared` reads `Func` at I+16 and `NifMod` at I+24; `static_schedule_dirty_nif`
@@ -83,11 +84,8 @@ impl ErtsNativeFunc {
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_setup_nfunc_rootset), OTP-29.1.1: the
 /// saved arguments of a wrapper in use are GC roots.
-pub fn erts_setup_nfunc_rootset(wrapper: Option<&mut NativeFuncBox>) -> Option<&mut [Term]> {
-    let nep = wrapper?;
-    let argc = nep.get().argc;
-    if argc <= 0 {
-        return None;
-    }
-    Some(&mut nep.argv_mut()[..argc as usize])
+pub fn erts_setup_nfunc_rootset(nep: Option<&mut ErtsNativeFunc>) -> Option<&mut [Term]> {
+    let nep = nep?;
+    let argc = usize::try_from(nep.argc).ok().filter(|&argc| argc > 0)?;
+    Some(&mut nep.argv_mut()[..argc])
 }

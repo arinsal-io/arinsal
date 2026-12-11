@@ -43,24 +43,29 @@ pub(crate) fn task_done(port: &crate::drv::Port, op: &str, elapsed_ns: u64) {
     crate::natives::erts_debug::after_port_task(port.id(), op, elapsed_ns);
 }
 
-// Port of erts/emulator/beam/io.c:3388,3522,5878 (receiver lookup in deliver_read_message,
-// deliver_vec_message and driver_deliver_term), OTP-29.1.1.
-fn with_port_receiver<R>(
-    scheduler: &Scheduler,
+/// `deliver(rp)` on the receiver of a port message, as io.c's senders look it up:
+/// `scheduler ? erts_proc_lookup(to) : erts_pid2proc_opt(NULL, 0, to, 0, ERTS_P2P_FLG_INC_REFC)`,
+/// and `if (!scheduler) erts_proc_dec_refc(rp)` after the message is queued.
+// Port of erts/emulator/beam/io.c:3304,3388,3522,5527,5878 (receiver lookup in deliver_result,
+// deliver_read_message, deliver_vec_message, driver_report_exit and driver_deliver_term),
+// OTP-29.1.1.
+pub(crate) fn with_port_receiver<R>(
     to: Pid,
     deliver: impl FnOnce(&crate::ProcRef) -> R,
 ) -> Option<R> {
-    let live = |receiver: &crate::ProcRef| {
-        (!receiver
-            .proc_state()
-            .read_acqb()
-            .intersects(crate::psflg::EXITING))
-        .then(|| deliver(receiver))
-    };
+    // `int scheduler = erts_get_scheduler_id() != 0`.
     if arinsal_erts_process::erts_get_scheduler_id() != 0 {
-        scheduler.with_proc_lookup_raw(to, live).flatten()
+        crate::erl_process::proc_tab_lookup(to, deliver)
     } else {
-        live(&scheduler.erts_proc_lookup_ref(to)?)
+        let rp = crate::erl_process::erts_pid2proc_opt(
+            None,
+            0,
+            to,
+            0,
+            crate::erl_process::ERTS_P2P_FLG_INC_REFC,
+        )?
+        .adopt_pid2proc_refc();
+        Some(deliver(&rp))
     }
 }
 
@@ -74,7 +79,6 @@ pub(crate) fn deliver_data(
 ) {
     let port_term = port.id();
     let owner = port.owner_pid();
-    let scheduler = port.scheduler();
     let trace_send = crate::trace::is_port_handle_traced_fl(port, crate::trace::SEND);
 
     let mut need = 3 + 3 + 2 * header.len() + 3 * usize::from(line.is_some());
@@ -86,7 +90,7 @@ pub(crate) fn deliver_data(
         };
     }
 
-    with_port_receiver(scheduler, owner, |receiver| {
+    with_port_receiver(owner, |receiver| {
         let build = |heap: &mut MessageHeapBuilder<'_>| {
             let mut builder = TermBuilder::new(heap);
             let mut list = match data {
@@ -129,7 +133,6 @@ pub(crate) fn deliver_eof(port: &crate::drv::Port) {
     {
         let handle = port;
         deliver_result(
-            handle.scheduler(),
             port.id(),
             handle.owner_pid(),
             arinsal_term::atoms::EOF,
@@ -173,9 +176,8 @@ pub(crate) fn deliver_vec(
 ) {
     let port_term = port.id();
     let owner = port.owner_pid();
-    let scheduler = port.scheduler();
     let trace_send = crate::trace::is_port_handle_traced_fl(port, crate::trace::SEND);
-    with_port_receiver(scheduler, owner, |receiver| {
+    with_port_receiver(owner, |receiver| {
         let mut need = 3 + 3 + 2 * header.len();
         if binary {
             for part in parts {
@@ -242,7 +244,6 @@ pub(crate) fn deliver_term(
             None => return 0,
         },
     };
-    let scheduler = port.scheduler();
     let trace_send = have_port && crate::trace::is_port_handle_traced_fl(port, crate::trace::SEND);
     let from = if have_port {
         port.id()
@@ -250,7 +251,7 @@ pub(crate) fn deliver_term(
         Term::atom(arinsal_term::atoms::UNDEFINED)
     };
     let mut checked = Some(checked);
-    if let Some(result) = with_port_receiver(scheduler, target, |receiver| {
+    if let Some(result) = with_port_receiver(target, |receiver| {
         let checked = checked.take().expect("one receiver lookup");
         let mut rp_locks = 0;
         let Some((mp, msg, hp)) = Message::erts_factory_message_create(
@@ -450,7 +451,7 @@ pub(crate) fn erts_fire_port_monitor(
 
 // Port of erts/emulator/beam/io.c:7318 (driver_lock_driver), OTP-29.1.1.
 pub(crate) fn lock_driver(port: &crate::drv::Port) -> bool {
-    crate::ddll::lock_driver(port.scheduler(), port.driver())
+    crate::ddll::lock_driver(port.driver())
 }
 
 // Port of erts/emulator/beam/io.c:2912 (init_ack_send_reply), OTP-29.1.1.

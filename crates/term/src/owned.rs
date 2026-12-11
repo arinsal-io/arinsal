@@ -377,13 +377,13 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                             bytes[i / 8] |= bit << (7 - i % 8);
                         }
                     }
-                    if view.bit_len() % 8 == 0 {
+                    // Port of erts/emulator/beam/external.c (enc_term, TAIL_BITS for
+                    // BIT_BINARY_EXT), OTP-29.1.1.
+                    let bits = u8::try_from(view.bit_len() % 8).unwrap();
+                    if bits == 0 {
                         values.push(OwnedTerm::Binary(bytes));
                     } else {
-                        values.push(OwnedTerm::BitString {
-                            bytes,
-                            bits: (view.bit_len() % 8) as u8,
-                        });
+                        values.push(OwnedTerm::BitString { bytes, bits });
                     }
                 }
                 TermKind::Fun => {

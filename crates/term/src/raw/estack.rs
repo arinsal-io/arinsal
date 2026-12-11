@@ -122,13 +122,14 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         if !saved.start.is_null() {
             debug_assert_eq!(self.start, self.default);
             self.start = saved.start;
-            // SAFETY: ESTACK_SAVE initialized the descriptor named by the non-null start.
-            unsafe {
-                self.sp = saved.sp.assume_init();
-                self.end = saved.end.assume_init();
-                self.default = saved.default.assume_init();
-                self.alloc_type = saved.alloc_type.assume_init();
-            }
+            // SAFETY: ESTACK_SAVE recorded sp for the non-null saved start.
+            self.sp = unsafe { saved.sp.assume_init() };
+            // SAFETY: ESTACK_SAVE recorded the end of the saved allocation.
+            self.end = unsafe { saved.end.assume_init() };
+            // SAFETY: ESTACK_SAVE initialized the descriptor's default pointer.
+            self.default = unsafe { saved.default.assume_init() };
+            // SAFETY: ESTACK_SAVE recorded the allocation's allocator.
+            self.alloc_type = unsafe { saved.alloc_type.assume_init() };
             saved.start = std::ptr::null_mut();
         }
     }
@@ -164,12 +165,14 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         if (self.end as usize - self.sp as usize) / size_of::<T>() < 2 {
             self.grow(2);
         }
-        // SAFETY: the reserve leaves at least two writable entries above sp.
-        unsafe {
-            self.sp.write(first);
-            self.sp.add(1).write(second);
-            self.sp = self.sp.add(2);
-        }
+        // SAFETY: reserve made sp the first writable slot.
+        unsafe { self.sp.write(first) };
+        // SAFETY: reserve left a second slot after sp.
+        let next = unsafe { self.sp.add(1) };
+        // SAFETY: the stack exclusively owns the reserved second slot.
+        unsafe { next.write(second) };
+        // SAFETY: the advanced cursor remains in bounds or one-past.
+        self.sp = unsafe { self.sp.add(2) };
     }
 
     /// `ESTACK_PUSH3`: reserve three slots before writing them.
@@ -178,13 +181,18 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         if (self.end as usize - self.sp as usize) / size_of::<T>() < 3 {
             self.grow(3);
         }
-        // SAFETY: the reserve leaves at least three writable entries above sp.
-        unsafe {
-            self.sp.write(first);
-            self.sp.add(1).write(second);
-            self.sp.add(2).write(third);
-            self.sp = self.sp.add(3);
-        }
+        // SAFETY: reserve made sp the first writable slot.
+        unsafe { self.sp.write(first) };
+        // SAFETY: reserve left a second slot after sp.
+        let next = unsafe { self.sp.add(1) };
+        // SAFETY: the stack exclusively owns the reserved second slot.
+        unsafe { next.write(second) };
+        // SAFETY: reserve left a third slot after sp.
+        let next = unsafe { self.sp.add(2) };
+        // SAFETY: the stack exclusively owns the reserved third slot.
+        unsafe { next.write(third) };
+        // SAFETY: the advanced cursor remains in bounds or one-past.
+        self.sp = unsafe { self.sp.add(3) };
     }
 
     /// `ESTACK_PUSH4`: reserve four slots before writing them (`SHTABLE_PUSH`).
@@ -193,35 +201,28 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         if (self.end as usize - self.sp as usize) / size_of::<T>() < 4 {
             self.grow(4);
         }
-        // SAFETY: the reserve leaves at least four writable entries above sp.
-        unsafe {
-            self.sp.write(first);
-            self.sp.add(1).write(second);
-            self.sp.add(2).write(third);
-            self.sp.add(3).write(fourth);
-            self.sp = self.sp.add(4);
-        }
+        // SAFETY: reserve made sp the first writable slot.
+        unsafe { self.sp.write(first) };
+        // SAFETY: reserve left a second slot after sp.
+        let next = unsafe { self.sp.add(1) };
+        // SAFETY: the stack exclusively owns the reserved second slot.
+        unsafe { next.write(second) };
+        // SAFETY: reserve left a third slot after sp.
+        let next = unsafe { self.sp.add(2) };
+        // SAFETY: the stack exclusively owns the reserved third slot.
+        unsafe { next.write(third) };
+        // SAFETY: reserve left a fourth slot after sp.
+        let next = unsafe { self.sp.add(3) };
+        // SAFETY: the stack exclusively owns the reserved fourth slot.
+        unsafe { next.write(fourth) };
+        // SAFETY: the advanced cursor remains in bounds or one-past.
+        self.sp = unsafe { self.sp.add(4) };
     }
 
     /// The array the entries start at: the caller's default array or the grown block.
     #[inline(always)]
     pub(crate) fn start(&self) -> *mut T {
         self.start
-    }
-
-    /// Initialized entries that the caller can read before advancing the cursor.
-    #[inline(always)]
-    pub(crate) fn as_slice(&self) -> &[T] {
-        // SAFETY: entries from start up to sp are initialized and the block is live.
-        unsafe { std::slice::from_raw_parts(self.start, self.len()) }
-    }
-
-    /// Drop the entries already read by a batch of `ESTACK_POP` operations.
-    #[inline(always)]
-    pub(crate) fn truncate(&mut self, len: usize) {
-        assert!(len <= self.len());
-        // SAFETY: len is an offset in the existing initialized range.
-        self.sp = unsafe { self.start.add(len) };
     }
 
     /// `ESTACK_POP`; callers ensure the stack is not empty.
@@ -464,10 +465,9 @@ impl<'a, const N: usize> ErtsEQueue<'a, N> {
         );
         self.possibly_empty = false;
         // SAFETY: `back` is a slot of the ring below `end`, and the ring has room.
-        unsafe {
-            self.back.write(x);
-            self.back = self.back.add(1);
-        }
+        unsafe { self.back.write(x) };
+        // SAFETY: back was below end, so the increment stays in bounds or one-past.
+        self.back = unsafe { self.back.add(1) };
         if self.back == self.end {
             self.back = self.start;
         }
@@ -493,13 +493,10 @@ impl<'a, const N: usize> ErtsEQueue<'a, N> {
     pub fn get(&mut self) -> u64 {
         debug_assert!(!self.is_empty());
         self.possibly_empty = true;
-        // SAFETY: the ring is not empty, so `front` addresses a queued word below `end`, and
-        // the slot after it is in the ring or its end.
-        let x = unsafe {
-            let x = self.front.read();
-            self.front = self.front.add(1);
-            x
-        };
+        // SAFETY: the nonempty ring has an initialized word at front.
+        let x = unsafe { self.front.read() };
+        // SAFETY: front was below end, so the increment stays in bounds or one-past.
+        self.front = unsafe { self.front.add(1) };
         if self.front == self.end {
             self.front = self.start;
         }
@@ -519,14 +516,16 @@ impl<'a, const N: usize> ErtsEQueue<'a, N> {
             .as_ptr()
             .cast::<u64>();
         debug_assert!(self.back == self.front);
-        // SAFETY: the full ring holds `first_part` words from `front` to `end` and
-        // `second_part` from `start` to `back`; the new block has room for `new_size` words.
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.front, new_ptr, first_part);
-            std::ptr::copy_nonoverlapping(self.start, new_ptr.add(first_part), second_part);
-            self.end = new_ptr.add(new_size);
-            self.back = new_ptr.add(old_size);
-        }
+        // SAFETY: the full ring holds first_part words from front to end and the new block fits.
+        unsafe { std::ptr::copy_nonoverlapping(self.front, new_ptr, first_part) };
+        // SAFETY: the first copied range is at most old_size words in the new block.
+        let second_ptr = unsafe { new_ptr.add(first_part) };
+        // SAFETY: the full ring holds second_part words from start to back, fitting the new block.
+        unsafe { std::ptr::copy_nonoverlapping(self.start, second_ptr, second_part) };
+        // SAFETY: new_size is the capacity of the new block.
+        self.end = unsafe { new_ptr.add(new_size) };
+        // SAFETY: old_size is the occupied prefix and is smaller than the new block.
+        self.back = unsafe { new_ptr.add(old_size) };
         if self.owns_block && self.start != self.default_equeue {
             free_grown_estack(self.alloc_type, self.start.cast());
         }
@@ -613,8 +612,10 @@ impl<T, const N: usize> WStack<T, N> {
         if sp == self.end {
             self.grow(1);
         }
-        // SAFETY: `sp < end`, so the slot is inside the active array and not initialized.
-        unsafe { self.start_mut().add(sp).write(value) };
+        // SAFETY: growth ensures sp is in bounds.
+        let slot = unsafe { self.start_mut().add(sp) };
+        // SAFETY: the stack exclusively owns this vacant slot.
+        unsafe { slot.write(value) };
         self.sp = sp + 1;
     }
 
@@ -626,9 +627,9 @@ impl<T, const N: usize> WStack<T, N> {
             self.grow(WORDS);
         }
         // SAFETY: the active array has WORDS free entries above the old stack pointer.
-        unsafe {
-            self.start_mut().add(sp).cast::<[T; WORDS]>().write(values);
-        }
+        let slots = unsafe { self.start_mut().add(sp) }.cast::<[T; WORDS]>();
+        // SAFETY: the stack exclusively owns the reserved entries.
+        unsafe { slots.write(values) };
         self.sp = sp + WORDS;
     }
 
@@ -651,8 +652,10 @@ impl<T, const N: usize> WStack<T, N> {
     pub fn pop(&mut self) -> Option<T> {
         let sp = self.sp.checked_sub(1)?;
         self.sp = sp;
-        // SAFETY: the slot below the old `sp` holds an entry, now given up by the stack.
-        Some(unsafe { self.start_mut().add(sp).read() })
+        // SAFETY: the slot immediately below old sp was within the active prefix.
+        let slot = unsafe { self.start_mut().add(sp) };
+        // SAFETY: the slot's initialized entry is now owned by the caller.
+        Some(unsafe { slot.read() })
     }
 
     /// Port of utils.c (erl_grow_estack): double, or more for a larger `need`; the default
@@ -724,13 +727,11 @@ impl<T, const N: usize> WStack<T, N> {
         }
         let old = self.sp;
         self.sp = len;
-        // SAFETY: entries `len..old` were initialized and are no longer part of the stack.
-        unsafe {
-            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
-                self.start_mut().add(len),
-                old - len,
-            ));
-        }
+        // SAFETY: len is within the old initialized prefix.
+        let start = unsafe { self.start_mut().add(len) };
+        let discarded = std::ptr::slice_from_raw_parts_mut(start, old - len);
+        // SAFETY: entries len..old were initialized and are no longer part of the stack.
+        unsafe { std::ptr::drop_in_place(discarded) };
     }
 }
 
@@ -770,7 +771,9 @@ impl<T, const N: usize> WStackCursor<'_, T, N> {
         assert!(self.index + 1 < self.stack.sp);
         self.index += 1;
         // SAFETY: the next index is within the initialized prefix.
-        self.top = unsafe { NonNull::new_unchecked(self.top.as_ptr().add(1)) };
+        let next = unsafe { self.top.as_ptr().add(1) };
+        // SAFETY: the next slot is inside the live stack allocation.
+        self.top = unsafe { NonNull::new_unchecked(next) };
     }
 
     /// Return to the parent frame.
@@ -779,7 +782,9 @@ impl<T, const N: usize> WStackCursor<'_, T, N> {
         assert!(self.index > 0);
         self.index -= 1;
         // SAFETY: index is still within the initialized prefix.
-        self.top = unsafe { NonNull::new_unchecked(self.top.as_ptr().sub(1)) };
+        let previous = unsafe { self.top.as_ptr().sub(1) };
+        // SAFETY: the previous slot is inside the live stack allocation.
+        self.top = unsafe { NonNull::new_unchecked(previous) };
     }
 
     /// Push a new top frame and refresh the cursor if the stack grows.

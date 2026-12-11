@@ -108,11 +108,8 @@ impl CP<'_> {
         let _msacc = crate::erts_msacc_push_and_set_state(crate::MsaccState::Gc);
         crate::proc_create::raw::set_proc_state_gc(self.as_ptr(), true);
         // Port of erts/emulator/beam/erl_gc.c:832-901 (`trace_gc` around minor/major collections), OTP-29.1.1.
-        let traced = self
-            .process()
-            .self_pid()
-            .filter(|&pid| crate::trace::flags(self.process(), pid) & crate::trace::GC != 0);
-        if traced.is_some() && self.heap().minor_falls_back_to_major() {
+        let traced = crate::trace::flags(self.process()) & crate::trace::GC != 0;
+        if traced && self.heap().minor_falls_back_to_major() {
             // erts traces the minor attempt that returned -1 before the major collection.
             self.trace_gc(arinsal_term::atoms::GC_MINOR_START, min_free);
             self.trace_gc(arinsal_term::atoms::GC_MINOR_END, 0);
@@ -123,7 +120,7 @@ impl CP<'_> {
             } else {
                 arinsal_term::atoms::GC_MINOR_END
             };
-        if traced.is_some() {
+        if traced {
             let start_tag = if end_tag == arinsal_term::atoms::GC_MAJOR_END {
                 arinsal_term::atoms::GC_MAJOR_START
             } else {
@@ -195,7 +192,7 @@ impl CP<'_> {
             )
         };
         drop((roots, extra_rootset));
-        if traced.is_some() {
+        if traced {
             self.trace_gc(end_tag, stats.words_reclaimed as usize);
         }
         crate::natives::erts_debug::after_collection(self.process(), stats.nanoseconds);
@@ -223,10 +220,8 @@ impl CP<'_> {
             && self.check_for_possibly_long_gc(size, true)
         {
             let process = self.process();
-            let traced = process
-                .self_pid()
-                .filter(|&pid| crate::trace::flags(process, pid) & crate::trace::GC != 0);
-            if traced.is_some() {
+            let traced = crate::trace::flags(process) & crate::trace::GC != 0;
+            if traced {
                 self.trace_gc(arinsal_term::atoms::GC_MINOR_START, need);
                 self.trace_gc(arinsal_term::atoms::GC_MINOR_END, 0);
             }

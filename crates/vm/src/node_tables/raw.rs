@@ -6,11 +6,11 @@ use arinsal_alloc::ethread::{
     EthrRwMutexReadGuard, EthrRwMutexType, EthrRwMutexWriteGuard,
 };
 use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_term::DistEntryHead;
 use arinsal_term::raw::node_table::{DeOwned, Exclusive};
 use arinsal_term::{MagicBin, MagicDestructor, MagicPayload, Term, ZeroCountMagicBin};
 use arinsal_thr_progress::InitOnceStatic;
 use std::cell::UnsafeCell;
-use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -65,8 +65,14 @@ pub(crate) fn erts_processes_monitoring_nodes(p: &mut crate::CP<'_>) -> Term {
 /// Borrow the entry for no longer than its counted reference.
 pub(super) fn dist_entry_ref(dep: &DistEntryRef) -> &DistEntry {
     // SAFETY: a `DistEntryRef` owns one erts reference, so the table cannot remove this entry.
-    unsafe { &*(dep.0 as *const DistEntry) }
+    unsafe { dep.0.as_ref() }
 }
+
+// SAFETY: a `DistEntryRef` is a count on a `DistEntry`, which erts shares between threads as
+// `DistEntry *`; its fields are atomics or guarded by `dep->rwmtx` and the dist table lock.
+unsafe impl Send for DistEntryRef {}
+// SAFETY: as `Send`: shared borrows only reach the entry's atomics and lock-guarded fields.
+unsafe impl Sync for DistEntryRef {}
 
 const _: () = assert!(std::mem::offset_of!(DistEntry, head) == 0);
 
@@ -177,35 +183,31 @@ pub(super) fn free_dist_entry(ptr: *mut DistEntry) {
 }
 
 pub(crate) fn dist_entry_into_raw(dep: DistEntryRef) -> *mut DistEntry {
-    let dep = ManuallyDrop::new(dep);
-    dep.0 as *mut DistEntry
+    ManuallyDrop::new(dep).0.as_ptr()
 }
 
 pub(crate) fn dist_entry_from_raw(dep: *mut DistEntry) -> DistEntryRef {
-    DistEntryRef(dep as usize)
+    DistEntryRef(NonNull::new(dep).expect("a counted DistEntry *"))
 }
 
-/// Clone the entry reference held by `erts_this_node`, an external term, or a port.
+/// Clone the entry reference held by `erts_this_node`, an external term, or a port; `None`
+/// for a NULL `DistEntry *`.
 // Port of erts/emulator/beam/erl_node_tables.c:110 (erts_ref_dist_entry), OTP-29.1.1.
-pub(crate) fn dist_entry_ref_from_addr(addr: usize) -> Option<DistEntryRef> {
-    if addr == 0 {
-        return None;
-    }
-    Some(with_dist_entry(
-        addr as *mut DistEntry,
-        DistEntryRef::from_live,
-    ))
+pub(crate) fn dist_entry_ref_from_ptr(dep: *mut DistEntry) -> Option<DistEntryRef> {
+    (!dep.is_null()).then(|| with_dist_entry(dep, DistEntryRef::from_live))
 }
 
 /// `erts_find_or_insert_dist_entry(sysname)`: one owned `DistEntry` reference.
 #[unsafe(no_mangle)]
-pub extern "Rust" fn erts_find_or_insert_dist_entry(sysname: u64) -> *mut c_void {
+pub extern "Rust" fn erts_find_or_insert_dist_entry(sysname: u64) -> NonNull<DistEntryHead> {
     // SAFETY: the term crate supplies the tagged atom word from `ErlNode.sysname`.
     let sysname = unsafe { Term::from_raw_bits(sysname) }
         .as_atom()
         .expect("ErlNode sysname is an atom");
-    let dep = find_or_insert_dist_entry(sysname);
-    dist_entry_into_raw(dep).cast()
+    // `DistEntry` starts with its head.
+    ManuallyDrop::new(find_or_insert_dist_entry(sysname))
+        .0
+        .cast()
 }
 const _: arinsal_term::raw::ErtsFindOrInsertDistEntryFn = erts_find_or_insert_dist_entry;
 
@@ -214,8 +216,8 @@ const _: arinsal_term::raw::ErtsFindOrInsertDistEntryFn = erts_find_or_insert_di
 /// # Safety
 /// `dep` is a live `DistEntry` and the caller owns one reference to it, which this releases.
 #[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn erts_deref_dist_entry(dep: *mut c_void) {
-    drop(dist_entry_from_raw(dep.cast()));
+pub unsafe extern "Rust" fn erts_deref_dist_entry(dep: NonNull<DistEntryHead>) {
+    drop(DistEntryRef(dep.cast()));
 }
 const _: arinsal_term::raw::ErtsDerefDistEntryFn = erts_deref_dist_entry;
 
@@ -225,9 +227,12 @@ const _: arinsal_term::raw::ErtsDerefDistEntryFn = erts_deref_dist_entry;
 /// `dep` is a live `DistEntry` the caller holds a reference to.
 // Port of erts/emulator/beam/erl_node_tables.c:110 (erts_ref_dist_entry), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub unsafe extern "Rust" fn erts_ref_dist_entry(dep: *mut c_void) {
+pub unsafe extern "Rust" fn erts_ref_dist_entry(dep: NonNull<DistEntryHead>) {
     // The caller keeps the reference it took as a raw `DistEntry *`.
-    std::mem::forget(with_dist_entry(dep.cast(), DistEntryRef::from_live));
+    std::mem::forget(with_dist_entry(
+        dep.cast::<DistEntry>().as_ptr(),
+        DistEntryRef::from_live,
+    ));
 }
 const _: arinsal_term::raw::ErtsRefDistEntryFn = erts_ref_dist_entry;
 

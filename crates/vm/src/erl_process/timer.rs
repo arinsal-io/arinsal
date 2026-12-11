@@ -2463,7 +2463,7 @@ mod tests {
     fn bif_timer_queues_its_existing_buffer_on_a_message_reference() {
         let wheel = test_wheel(0);
         let pid = wheel.scheduler.spawn().unwrap();
-        let process = wheel.scheduler.erts_proc_lookup_ref(pid).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let mut heap = arinsal_term::VecHeap::new();
         let message = Term::local_ref(&mut heap, ordinary_ref_words(refn(2)));
         let timer = create_tw_timer(
@@ -2545,7 +2545,7 @@ mod tests {
     fn pause_copies_every_timer_and_cancels_the_active_ones() {
         let wheel = test_wheel(0);
         let pid = wheel.scheduler.spawn().unwrap();
-        let process = wheel.scheduler.erts_proc_lookup_ref(pid).unwrap();
+        let process = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid).unwrap();
         let process = process.ptr();
         let now = crate::erl_time_sup::erts_get_monotonic_time(wheel.esdp) / 1_000_000;
         let timers = (1..=5u64)

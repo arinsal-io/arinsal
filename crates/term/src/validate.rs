@@ -87,7 +87,7 @@ fn accepted(heap: &ProcessHeap, term: Term) -> bool {
     if !term.is_pointer() {
         return true;
     }
-    let addr = (term.0 & !7) as usize;
+    let addr = usize::try_from(term.0 & !7).unwrap();
     heap_contains(heap, addr) || stable_contains(addr)
 }
 
@@ -220,7 +220,8 @@ fn accepted_with_saved_messages(heap: &ProcessHeap, term: Term) -> bool {
     accepted(heap, term)
         || heap.for_each_saved_message_fragment(|words| {
             let start = words.as_ptr() as usize;
-            (start..start + std::mem::size_of_val(words)).contains(&((term.0 & !7) as usize))
+            (start..start + std::mem::size_of_val(words))
+                .contains(&usize::try_from(term.0 & !7).unwrap())
         })
 }
 
@@ -257,7 +258,7 @@ pub(crate) fn verify_copied_term_after_collection(
     old: std::ops::Range<usize>,
 ) {
     if active() && term.is_pointer() {
-        let address = (term.0 & !7) as usize;
+        let address = usize::try_from(term.0 & !7).unwrap();
         assert!(
             young.contains(&address) || old.contains(&address) || stable_contains(address),
             "term validation failed after GC heap field: {:#x}, young {young:#x?}, old {old:#x?}",

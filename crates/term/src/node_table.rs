@@ -13,7 +13,8 @@
 
 use crate::raw::rwmtx_data::{RwMtxData, RwMtxReadGuard, RwMtxWriteGuard};
 use arinsal_thr_progress::InitOnceStatic;
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU32, Ordering};
 
 use arinsal_alloc::ethread::{ErtsRwMtx, EthrRwMutexOptions, EthrRwMutexType};
 
@@ -38,8 +39,8 @@ pub struct ErlNode {
     sysname: u64,
     /// `creation`.
     creation: u32,
-    /// `dist_entry`: the counted reference owned by this node table entry.
-    dist_entry: usize,
+    /// `DistEntry *dist_entry`: the counted reference owned by this node table entry.
+    dist_entry: NonNull<DistEntryHead>,
 }
 
 impl HashEntry for ErlNode {}
@@ -57,8 +58,8 @@ impl ErlNode {
         self.creation
     }
 
-    /// The address of `np->dist_entry`, held until `node_table_free`.
-    pub fn dist_entry_addr(&self) -> usize {
+    /// `np->dist_entry`, referenced until `node_table_free`.
+    pub fn dist_entry(&self) -> NonNull<DistEntryHead> {
         self.dist_entry
     }
 
@@ -230,7 +231,7 @@ impl DistEntryHead {
 
     /// `dep == erts_this_dist_entry`.
     pub fn is_this(&self) -> bool {
-        std::ptr::from_ref(self) as usize == this_node_dist_entry_addr()
+        std::ptr::eq(self, erts_this_dist_entry())
     }
 
     /// `dist_entry_channel_no(dep)`.
@@ -288,11 +289,10 @@ impl HashFunctions for NodeTableFunctions {
         })
     }
 
-    // Port of erl_node_tables.c (node_table_free).
-    fn free(&self, addr: usize) {
-        let obj = crate::raw::node_entry(addr);
-        crate::raw::deref_dist_entry(obj.dist_entry);
-        free_entry(addr as *mut ErlNode, ErtsAlcType::NODE_ENTRY);
+    // Port of erl_node_tables.c (node_table_free): `ErlNode *erlnode = (ErlNode *) venp`.
+    fn free(&self, erlnode: *mut ErlNode) {
+        crate::raw::deref_dist_entry(crate::raw::node_entry(erlnode).dist_entry);
+        free_entry(erlnode, ErtsAlcType::NODE_ENTRY);
     }
 }
 
@@ -315,9 +315,9 @@ pub fn node_tab_delete_delay() -> i64 {
 
 /// `erts_this_node`: the entry of the local node, holding one reference. Set by
 /// `erts_init_node_tables` and replaced only by [`set_this_node`].
-static ERTS_THIS_NODE: AtomicUsize = AtomicUsize::new(0);
-/// `erts_this_dist_entry`, retaining the additional current-node reference.
-static ERTS_THIS_DIST_ENTRY: AtomicUsize = AtomicUsize::new(0);
+static ERTS_THIS_NODE: AtomicPtr<ErlNode> = AtomicPtr::new(std::ptr::null_mut());
+/// `DistEntry *erts_this_dist_entry`, retaining the additional current-node reference.
+static ERTS_THIS_DIST_ENTRY: AtomicPtr<DistEntryHead> = AtomicPtr::new(std::ptr::null_mut());
 
 /// `erts_node_table` and `erts_node_table_rwmtx`, built by [`erts_init_node_table`].
 static ERTS_NODE_TABLE: InitOnceStatic<RwMtxData<Hash>> = InitOnceStatic::new();
@@ -334,15 +334,14 @@ fn node_table() -> &'static RwMtxData<Hash> {
 // Port of erl_node_tables.c (erts_init_node_tables), OTP-29.1.1.
 pub fn erts_init_node_table() {
     let mut table = Hash::init(ErtsAlcType::NODE_TABLE, "node_table", 11);
-    let addr = table.put(&NodeTableFunctions, &(atoms::NONAME, 0));
+    let np = table.put(&NodeTableFunctions, &(atoms::NONAME, 0));
     // +1 for erts_this_node (`erts_init_node_entry(erts_this_node, 1)`).
-    crate::raw::node_entry(addr)
-        .refc
-        .store(1, Ordering::Release);
-    let dist_entry = crate::raw::node_entry(addr).dist_entry_addr();
+    let entry = crate::raw::node_entry(np);
+    entry.refc.store(1, Ordering::Release);
+    let dist_entry = entry.dist_entry();
     crate::raw::ref_dist_entry(dist_entry);
-    ERTS_THIS_DIST_ENTRY.store(dist_entry, Ordering::Release);
-    ERTS_THIS_NODE.store(addr, Ordering::Release);
+    ERTS_THIS_DIST_ENTRY.store(dist_entry.as_ptr(), Ordering::Release);
+    ERTS_THIS_NODE.store(np, Ordering::Release);
     ERTS_NODE_TABLE.init(RwMtxData::new(table));
 }
 
@@ -386,8 +385,10 @@ pub fn find_node_refc(sysname: Atom, creation: u32) -> Option<isize> {
 
 /// One counted reference on a node table entry (`ErlNode *` plus one `erts_ref_node_entry`).
 /// Cloning takes another reference, dropping one is `erts_deref_node_entry`.
+/// `#[repr(transparent)]`: an `ExternalThing`'s `node` field may hold one in place.
+#[repr(transparent)]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Node(usize);
+pub struct Node(NonNull<ErlNode>);
 
 impl Node {
     /// `erts_find_or_insert_node(sysname, creation, book)`: the entry for this node, with one
@@ -402,22 +403,21 @@ impl Node {
                     // Pending delete: the scheduled `try_delete_node` releases one count.
                     res.ref_entry(1);
                 }
-                return Self(std::ptr::from_ref(res) as usize);
+                return Self(NonNull::from(res));
             }
         }
         let mut table = write_table();
-        let addr = table.put(&NodeTableFunctions, &tmpl);
-        let res = crate::raw::node_entry(addr);
+        let res = crate::raw::node_entry(table.put(&NodeTableFunctions, &tmpl));
         if res.ref_entry(0) < 2 {
             // New (refc was -1) or pending delete.
             res.ref_entry(1);
         }
-        Self(addr)
+        Self(NonNull::from(res))
     }
 
     /// The entry.
     pub fn entry(&self) -> &ErlNode {
-        crate::raw::node_entry(self.0)
+        crate::raw::node_entry(self.0.as_ptr())
     }
 
     /// `np->sysname`.
@@ -430,30 +430,32 @@ impl Node {
         self.entry().creation
     }
 
-    /// The entry address an `ExternalThing` stores in its node word; the thing takes over this
+    /// The `ErlNode *` an `ExternalThing` stores in its `node` field; the thing takes over this
     /// reference.
-    pub(crate) fn into_raw(self) -> u64 {
-        let addr = self.0 as u64;
+    pub(crate) fn into_raw(self) -> NonNull<ErlNode> {
+        let np = self.0;
         std::mem::forget(self);
-        addr
+        np
     }
 
-    /// Take over the reference an `ExternalThing`'s node word holds.
+    /// Take over the reference an `ExternalThing`'s `node` (`ErlNode *`) holds; dropping it is
+    /// `erts_deref_node_entry(np, ..)`.
     ///
-    /// Contract: `word` is the node word of an external thing whose off-heap list entry owns its
+    /// Contract: `np` is `etp->node` of an external thing whose off-heap list entry owns its
     /// reference, and that list entry gives the reference up.
-    pub(crate) fn from_raw(word: u64) -> Self {
-        Self(word as usize)
+    // Port of erts/emulator/beam/erl_message.c (erts_cleanup_offheap:
+    // `erts_deref_node_entry(u.ext->node, ..)`), OTP-29.1.1.
+    pub(crate) fn from_raw(np: &ErlNode) -> Self {
+        Self(NonNull::from(np))
     }
 
-    /// `erts_ref_node_entry(word, 2, ...)` for a copy of a live external thing: a new reference
-    /// on the entry the source thing already references.
-    ///
-    /// Contract: `word` is the node word of a live external thing.
-    // Port of erts/emulator/beam/copy.c (copy_struct_x, `erts_ref_node_entry(etp->node, 2, ..)`).
-    pub(crate) fn ref_raw(word: u64) -> Self {
-        crate::raw::node_entry(word as usize).ref_entry(2);
-        Self(word as usize)
+    /// `erts_ref_node_entry(np, 2, ...)` for a copy of a live external thing: a new reference
+    /// on the entry `np` (`etp->node`) the source thing already references.
+    // Port of erts/emulator/beam/copy.c (copy_struct_x, `erts_ref_node_entry(etp->node, 2, ..)`),
+    // OTP-29.1.1.
+    pub(crate) fn ref_raw(np: &ErlNode) -> Self {
+        np.ref_entry(2);
+        Self(NonNull::from(np))
     }
 
     /// `erts_node_refc`.
@@ -473,9 +475,9 @@ impl Drop for Node {
     // Port of erl_node_tables.h (erts_deref_node_entry), OTP-29.1.1.
     fn drop(&mut self) {
         if self.entry().refc.fetch_sub(1, Ordering::AcqRel) - 1 == 0
-            && self.0 != ERTS_THIS_NODE.load(Ordering::Acquire)
+            && self.0.as_ptr() != ERTS_THIS_NODE.load(Ordering::Acquire)
         {
-            schedule_delete_node(self.0);
+            schedule_delete_node(self.0.as_ptr());
         }
     }
 }
@@ -483,12 +485,14 @@ impl Drop for Node {
 /// `erts_schedule_delete_node`.
 ///
 // Port of erl_node_tables.c (erts_schedule_delete_node), OTP-29.1.1.
-fn schedule_delete_node(enp: usize) {
+fn schedule_delete_node(enp: *mut ErlNode) {
     let delay = node_tab_delete_delay();
+    // `(void *) enp`: the callback argument.
+    let venp = enp as usize;
     if delay == 0 {
-        try_delete_node(enp);
+        try_delete_node(venp);
     } else if delay > 0 {
-        crate::raw::start_timer_callback(delay as u64, try_delete_node, enp);
+        crate::raw::start_timer_callback(delay as u64, try_delete_node, venp);
     }
 }
 
@@ -496,14 +500,16 @@ fn schedule_delete_node(enp: usize) {
 // Port of erts/emulator/beam/erl_node_tables.c (insert_delayed_delete_node: `insert_node` by
 // the entry's address), OTP-29.1.1.
 pub fn node_entry_identity(enp: usize) -> (Atom, u32) {
-    let np = crate::raw::node_entry(enp);
+    let np = crate::raw::node_entry(enp as *const ErlNode);
     (np.sysname(), np.creation)
 }
 
 /// `try_delete_node`: the callback of the delayed-delete timer `erts_schedule_delete_node`
 /// starts, which `erts_debug_callback_timer_foreach` looks the timers up by.
 // Port of erl_node_tables.c (try_delete_node), OTP-29.1.1.
-pub fn try_delete_node(enp: usize) {
+pub fn try_delete_node(venp: usize) {
+    // `ErlNode *enp = (ErlNode *) venp`.
+    let enp = venp as *mut ErlNode;
     let refc = {
         let mut table = write_table();
         // Another thread may have looked the node up after refc became zero; it then took two
@@ -537,8 +543,8 @@ pub fn this_node() -> (Atom, u32) {
     (np.sysname(), np.creation)
 }
 
-/// The `dist_entry` pointer of `erts_this_node`.
-pub fn this_node_dist_entry_addr() -> usize {
+/// `erts_this_dist_entry`: the `dist_entry` of `erts_this_node`.
+pub fn erts_this_dist_entry() -> *mut DistEntryHead {
     ERTS_THIS_DIST_ENTRY.load(Ordering::Acquire)
 }
 
@@ -555,16 +561,19 @@ pub fn set_this_node(sysname: Atom, creation: u32) {
         - 1
         == 0
     {
-        try_delete_node(old);
+        try_delete_node(old as usize);
     }
-    let old_dist_entry = ERTS_THIS_DIST_ENTRY.swap(0, Ordering::AcqRel);
-    crate::raw::deref_dist_entry(old_dist_entry);
-    ERTS_THIS_NODE.store(0, Ordering::Release);
+    // `erts_deref_dist_entry(erts_this_dist_entry); erts_this_dist_entry = NULL`.
+    let old_dist_entry = ERTS_THIS_DIST_ENTRY.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    crate::raw::deref_dist_entry(
+        NonNull::new(old_dist_entry).expect("erts_this_dist_entry is set after init"),
+    );
+    ERTS_THIS_NODE.store(std::ptr::null_mut(), Ordering::Release);
     let np = Node::new(sysname, creation);
-    let dist_entry = np.entry().dist_entry_addr();
+    let dist_entry = np.entry().dist_entry();
     crate::raw::ref_dist_entry(dist_entry);
-    ERTS_THIS_DIST_ENTRY.store(dist_entry, Ordering::Release);
-    ERTS_THIS_NODE.store(np.into_raw() as usize, Ordering::Release);
+    ERTS_THIS_DIST_ENTRY.store(dist_entry.as_ptr(), Ordering::Release);
+    ERTS_THIS_NODE.store(np.into_raw().as_ptr(), Ordering::Release);
 }
 
 /// `(sysname, creation)` of every entry of `erts_node_table` (`hash_foreach`), read under its
@@ -579,16 +588,16 @@ pub fn node_table_entries() -> Vec<(Atom, u32)> {
     })
 }
 
-/// `(sysname, creation, dist entry address)` of every entry of `erts_node_table`: the fields
+/// `(sysname, creation, dist_entry)` of every entry of `erts_node_table`: the fields
 /// `init_referred_node` and `insert_erl_node` read, under the table lock.
 // Port of erts/emulator/beam/erl_node_tables.c (init_referred_node, insert_erl_node),
 // OTP-29.1.1.
-pub fn node_table_dist_entries() -> Vec<(Atom, u32, usize)> {
+pub fn node_table_dist_entries() -> Vec<(Atom, u32, NonNull<DistEntryHead>)> {
     let lock = !arinsal_thr_progress::erl_init::erts_is_crash_dumping();
     with_node_table(lock, |table| {
         let mut entries = Vec::new();
         table.foreach::<ErlNode>(|enp| {
-            entries.push((enp.sysname(), enp.creation, enp.dist_entry_addr()))
+            entries.push((enp.sysname(), enp.creation, enp.dist_entry()))
         });
         entries
     })

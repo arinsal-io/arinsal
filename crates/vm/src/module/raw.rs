@@ -72,8 +72,8 @@ impl HashFunctions for ModuleFunctions {
     }
 
     // Port of module.c (module_free), OTP-29.1.1.
-    fn free(&self, addr: usize) {
-        erts_free(ErtsAlcType::MODULE, NonNull::new(addr as *mut u8).unwrap());
+    fn free(&self, obj: *mut Module) {
+        erts_free(ErtsAlcType::MODULE, NonNull::new(obj.cast::<u8>()).unwrap());
     }
 }
 

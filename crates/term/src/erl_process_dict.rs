@@ -48,11 +48,12 @@ impl ProcDict {
         let header = self.header();
         let mask = u64::from(header.size_mask);
         let high = hash & mask;
-        if high >= u64::from(header.used_slots) {
-            (hash & (mask >> 1)) as usize
+        let index = if high >= u64::from(header.used_slots) {
+            hash & (mask >> 1)
         } else {
-            high as usize
-        }
+            high
+        };
+        u32::try_from(index).expect("index is masked by sizeMask") as usize
     }
 
     /// Look up the dictionary key for a local BIF, native instruction or process inspection.

@@ -4,8 +4,8 @@ use super::{
     CONTEXT_REDS_SYS, DIRTY_COUNT, DirtyKind, ERTS_PROC_LOCK_STATUS, ERTS_SSI_FLG_SUSPENDED,
     Enqueue, ErtsProcLocks, ErtsRunQueueHead, ErtsSchedulerData, Pid, ProcPtr, ProcRef, Process,
     PsFlg, PxsFlg, Scheduler, SchedulerType, StateChange, balance, dirty_run_queue,
-    erts_get_scheduler_data, erts_no_schedulers, erts_proc, normal_run_queues, port_ref, psflg,
-    run_queue, runq, ssi,
+    erts_get_scheduler_data, erts_no_schedulers, normal_run_queues, port_ref, psflg, run_queue,
+    runq, ssi,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -278,7 +278,7 @@ impl Process {
 }
 
 fn wake_waiting(pid: Pid) -> bool {
-    let Some(process) = erts_proc().lookup(pid) else {
+    let Some(process) = crate::erl_process::erts_proc_lookup_raw_inc_refc(pid) else {
         return false;
     };
     process.schedule_process(process.proc_state().read_nob(), 0)

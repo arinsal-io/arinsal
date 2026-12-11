@@ -28,6 +28,10 @@ pub fn binary_memory_bytes() -> u64 {
 // Port of erts/emulator/beam/erl_bits.c:72 (GROW_PROC_BIN_SIZE), OTP-29.1.1.
 // An oversize result is rejected by `erts_bin_nrml_alloc` (`IS_BINARY_SIZE_OK`), which ends
 // the node, so the arithmetic saturates and the allocation reports it.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "erts erl_bits.c GROW_PROC_BIN_SIZE discards the fractional part at allocation"
+)]
 pub(crate) fn grow_proc_binary_size(size: usize) -> usize {
     if size <= 1 << 24 {
         size.saturating_mul(2)
@@ -173,7 +177,8 @@ pub fn match_position(term: Term) -> Option<usize> {
     if !is_match_context(term) {
         return None;
     }
-    Some(crate::raw::boxed_word(term, 2) as usize)
+    // erl_bits.h: ErtsSubBits.start is one Uint in the heap object.
+    Some(usize::try_from(crate::raw::boxed_word(term, 2)).expect("bit offset fits Uint"))
 }
 
 /// A retained reference to the owner of an off-heap binary (erts `Binary*` with its refc

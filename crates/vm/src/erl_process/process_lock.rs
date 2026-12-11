@@ -157,41 +157,37 @@ pub(crate) fn erts_try_lock_sig_free_proc(
             .copied()
             .unwrap_or(arinsal_term::PsFlg::EMPTY);
     let tmp_locks = ERTS_PROC_LOCK_MAIN | ERTS_PROC_LOCK_MSGQ | locks;
-    erts_proc()
-        .erts_proc_lookup_raw(pid, |p| {
-            let state = p.proc_state();
-            let current = state.read_nob();
-            if let Some(statep) = statep.as_deref_mut() {
-                *statep = current;
-            }
-            if current.intersects(psflg::FREE) {
-                return None;
-            }
-            let mut held = ProcLocksHeld::new(p);
-            if current.intersects(fail_state) || !held.try_lock(tmp_locks) {
-                return Some(ERTS_PROC_LOCK_BUSY);
-            }
-            let current = state.read_nob();
-            if let Some(statep) = statep.as_deref_mut() {
-                *statep = current;
-            }
-            if current.intersects(fail_state)
-                || !held.msgq_is_empty()
-                || !held.sig_qs_cont_is_empty()
-            {
-                held.unlock(tmp_locks);
-                return (!current.intersects(psflg::FREE)).then_some(ERTS_PROC_LOCK_BUSY);
-            }
-            held.unlock(tmp_locks & !locks);
-            std::mem::forget(held);
-            Some(p.ptr())
-        })
-        .unwrap_or_else(|| {
-            if let Some(statep) = statep {
-                *statep = psflg::EXITING | psflg::FREE;
-            }
-            None
-        })
+    crate::erl_process::proc_tab_lookup_raw(pid, |p| {
+        let state = p.proc_state();
+        let current = state.read_nob();
+        if let Some(statep) = statep.as_deref_mut() {
+            *statep = current;
+        }
+        if current.intersects(psflg::FREE) {
+            return None;
+        }
+        let mut held = ProcLocksHeld::new(p);
+        if current.intersects(fail_state) || !held.try_lock(tmp_locks) {
+            return Some(ERTS_PROC_LOCK_BUSY);
+        }
+        let current = state.read_nob();
+        if let Some(statep) = statep.as_deref_mut() {
+            *statep = current;
+        }
+        if current.intersects(fail_state) || !held.msgq_is_empty() || !held.sig_qs_cont_is_empty() {
+            held.unlock(tmp_locks);
+            return (!current.intersects(psflg::FREE)).then_some(ERTS_PROC_LOCK_BUSY);
+        }
+        held.unlock(tmp_locks & !locks);
+        std::mem::forget(held);
+        Some(p.ptr())
+    })
+    .unwrap_or_else(|| {
+        if let Some(statep) = statep {
+            *statep = psflg::EXITING | psflg::FREE;
+        }
+        None
+    })
 }
 
 /// Suspend a process with MAIN, STATUS and BTM already held, then install its monitor.
@@ -240,6 +236,28 @@ pub(crate) fn suspend_process(
     activate_monitor(&mut held.c_p(&p));
     held.unlock(locks);
     true
+}
+
+/// `erts_proc_safelock(a, a_have_locks, a_need_locks, b, b_have_locks, b_need_locks)`:
+/// [`proc_safelock`] on this thread's managed state.
+// Port of erts/emulator/beam/erl_process_lock.c (erts_proc_safelock), OTP-29.1.1.
+pub(crate) fn erts_proc_safelock(
+    a: Option<ProcPtr>,
+    a_have_locks: ErtsProcLocks,
+    a_need_locks: ErtsProcLocks,
+    b: ProcPtr,
+    b_have_locks: ErtsProcLocks,
+    b_need_locks: ErtsProcLocks,
+) {
+    proc_safelock(
+        super::thr_progress::is_managed_thread(),
+        a,
+        a_have_locks,
+        a_need_locks,
+        b,
+        b_have_locks,
+        b_need_locks,
+    );
 }
 
 /// Lock `b_need_locks` on `b` and `a_need_locks` on `a` (`c_p`): unlock those of `a`'s
@@ -446,7 +464,7 @@ pub(crate) fn erts_pid2proc_opt(
     };
     let delay = crate::erts_thr_progress_unmanaged_delay();
     let table = erts_proc();
-    let proc = table.erts_proc_lookup_raw(pid, ProcRef::ptr)?;
+    let proc = crate::erl_process::proc_tab_lookup_raw(pid, ProcRef::ptr)?;
     let busy = need_locks != 0 && !proc.erts_proc_trylock(need_locks);
     if busy && flags & ERTS_P2P_FLG_TRY_LOCK != 0 {
         return Some(ERTS_PROC_LOCK_BUSY);
@@ -476,10 +494,10 @@ pub(crate) fn erts_pid2proc_opt(
     if need_locks != 0
         && if allow_exiting {
             table
-                .ids
-                .process_slot_load(table.index(pid), Ordering::Relaxed)
-                .map(|slot| slot.cast::<Process>())
-                != Some(proc.task_ptr())
+                .erts_ptab_pix2intptr(crate::erl_process::proc_tab_index(pid))
+                .load(Ordering::Relaxed)
+                .cast::<Process>()
+                != proc.task_ptr()
         } else {
             erts_proc_is_exiting(&proc)
         }
@@ -536,6 +554,20 @@ pub(crate) fn erts_proc_safelock_main<R>(
     let result = body();
     drop(main);
     result
+}
+
+impl ProcRef {
+    /// `body` on this process as `c_p` between `erts_proc_lock(p, ERTS_PROC_LOCKS_ALL)` and
+    /// `erts_proc_unlock(p, ERTS_PROC_LOCKS_ALL)`, blocking in lock order.
+    // Port of erts/emulator/beam/dist.c:5050-5066 (setnode_2: erts_proc_lock(net_kernel,
+    // ERTS_PROC_LOCKS_ALL)), OTP-29.1.1.
+    pub(crate) fn with_all_locks<R>(&self, body: impl FnOnce(&mut crate::CP<'_>) -> R) -> R {
+        let mut held = ProcLocksHeld::new(self);
+        held.lock(ERTS_PROC_LOCKS_ALL);
+        let result = body(&mut held.c_p(self));
+        held.unlock(ERTS_PROC_LOCKS_ALL);
+        result
+    }
 }
 
 impl ProcRef {

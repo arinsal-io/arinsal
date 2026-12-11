@@ -8,10 +8,11 @@ mod shadow;
 
 use crate::proc_create::raw::ErtsPSD;
 pub(crate) use arinsal_term::erl_nfunc_sched::{
-    ErtsNativeFunc, NativeFuncBox, code_word, container_func, i_beam_op_to_nfunc,
+    ErtsNativeFunc, code_word, container_func, i_beam_op_to_nfunc,
 };
+use arinsal_term::erl_nfunc_sched::{erts_alloc_nfunc, erts_free_nfunc};
 use arinsal_term::{ErtsCodeMfa, ErtsCodePtr, Term};
-pub(crate) use raw::{nfunc_argv, nfunc_at};
+pub(crate) use raw::nfunc_at;
 pub(crate) use shadow::{
     erts_flush_dirty_shadow_proc, erts_init_dirty_shadow_proc, erts_make_dirty_shadow_proc,
     shadow_next,
@@ -19,7 +20,7 @@ pub(crate) use shadow::{
 use std::sync::atomic::AtomicPtr;
 
 /// `ERTS_PROC_GET_NFUNC_TRAP_WRAPPER(p)`.
-pub(crate) fn get_nfunc_trap_wrapper(psd: &mut AtomicPtr<ErtsPSD>) -> Option<&mut NativeFuncBox> {
+pub(crate) fn get_nfunc_trap_wrapper(psd: &mut AtomicPtr<ErtsPSD>) -> Option<&mut ErtsNativeFunc> {
     crate::proc_create::raw::erts_psd_get_mut(
         psd,
         crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
@@ -27,39 +28,35 @@ pub(crate) fn get_nfunc_trap_wrapper(psd: &mut AtomicPtr<ErtsPSD>) -> Option<&mu
 }
 
 /// `ERTS_PROC_GET_NFUNC_TRAP_WRAPPER(p)` for a read.
-pub(crate) fn nfunc_trap_wrapper(psd: &AtomicPtr<ErtsPSD>) -> Option<&NativeFuncBox> {
+pub(crate) fn nfunc_trap_wrapper(psd: &AtomicPtr<ErtsPSD>) -> Option<&ErtsNativeFunc> {
     crate::proc_create::raw::erts_psd_get(psd, crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER)
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.c (erts_new_proc_nfunc), OTP-29.1.1.
-pub(crate) fn erts_new_proc_nfunc(psd: &mut AtomicPtr<ErtsPSD>, argc: usize) -> &mut NativeFuncBox {
-    // ERTS_PROC_SET_NFUNC_TRAP_WRAPPER frees the old wrapper.
-    crate::proc_create::raw::erts_psd_set(
-        psd,
-        crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
-        Some(Box::new(NativeFuncBox::new(argc))),
-    );
+pub(crate) fn erts_new_proc_nfunc(psd: &mut AtomicPtr<ErtsPSD>, argc: i32) -> &mut ErtsNativeFunc {
+    let nep = erts_alloc_nfunc(argc);
+    let old_nep = crate::proc_create::raw::erts_proc_set_nfunc_trap_wrapper(psd, Some(nep));
+    if let Some(old_nep) = old_nep {
+        erts_free_nfunc(old_nep);
+    }
     get_nfunc_trap_wrapper(psd).expect("new process NIF wrapper")
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.c (erts_destroy_nfunc), OTP-29.1.1.
 pub(crate) fn erts_destroy_nfunc(psd: &mut AtomicPtr<ErtsPSD>) {
-    let nep = crate::proc_create::raw::erts_psd_set::<NativeFuncBox>(
-        psd,
-        crate::proc_create::raw::ERTS_PSD_NFUNC_TRAP_WRAPPER,
-        None,
-    );
-    if let Some(mut nep) = nep.map(|nep| *nep)
-        && nep.get().m != 0
-    {
-        crate::natives::nif::erts_nfunc_cleanup_nif_mod(nep.get_mut());
+    let Some(nep) = crate::proc_create::raw::erts_proc_set_nfunc_trap_wrapper(psd, None) else {
+        return;
+    };
+    let fields = raw::nfunc_at(nep.as_ptr());
+    if fields.m != 0 {
+        crate::natives::nif::erts_nfunc_cleanup_nif_mod(fields);
     }
+    erts_free_nfunc(nep);
 }
 
 /// Port of erts/emulator/beam/erl_nfunc_sched.h (erts_get_proc_nfunc), OTP-29.1.1.
-pub(crate) fn erts_get_proc_nfunc(psd: &mut AtomicPtr<ErtsPSD>, argc: usize) -> &mut NativeFuncBox {
-    let fits = get_nfunc_trap_wrapper(psd)
-        .is_some_and(|nep| !(nep.get().argc < 0 && (nep.get().argv_size as usize) < argc));
+pub(crate) fn erts_get_proc_nfunc(psd: &mut AtomicPtr<ErtsPSD>, argc: i32) -> &mut ErtsNativeFunc {
+    let fits = nfunc_trap_wrapper(psd).is_some_and(|nep| !(nep.argc < 0 && nep.argv_size < argc));
     if !fits {
         return erts_new_proc_nfunc(psd, argc);
     }
@@ -81,7 +78,7 @@ pub(crate) struct UsedProc<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn erts_nfunc_schedule(
     nep: &mut ErtsNativeFunc,
-    first: Option<(&mut [Term], &ErtsCodeMfa, usize, *const ErtsCodeMfa)>,
+    first: Option<(&ErtsCodeMfa, usize, *const ErtsCodeMfa)>,
     used_proc: UsedProc<'_>,
     (reg, reg_len): (*mut Term, usize),
     (instr, dfunc, ifunc): (usize, usize, usize),
@@ -90,10 +87,10 @@ pub(crate) fn erts_nfunc_schedule(
 ) {
     if nep.argc < 0 {
         // First schedule; save things that might need to be restored.
-        let (saved, mfa, pc, current) = first.expect("first erts_nfunc_schedule has an mfa");
+        let (mfa, pc, current) = first.expect("first erts_nfunc_schedule has an mfa");
         let arity = mfa.arity;
         debug_assert!(arity <= reg_len);
-        crate::raw::nfunc_schedule::save_argv(&mut saved[..arity], reg);
+        crate::raw::nfunc_schedule::save_argv(&mut nep.argv_mut()[..arity], reg);
         nep.pc = pc;
         nep.mfa = std::ptr::from_ref(mfa);
         nep.current = current;
@@ -123,7 +120,6 @@ pub(crate) fn erts_check_nfunc_in_area(
     let Some(nep) = nfunc_trap_wrapper(psd) else {
         return false;
     };
-    let nep = nep.get();
     if nep.argc < 0 {
         return false;
     }
@@ -149,27 +145,25 @@ pub(crate) fn erts_nfunc_restore_error(
 ) {
     let mut current = c_p.heap().abi.current;
     let nep = get_nfunc_trap_wrapper(c_p.psd_mut()).expect("EXF_RESTORE_NFUNC with a wrapper");
-    *pc = nep.get().pc;
-    *nif_mfa = nep.get().mfa as u64;
-    let argc = nep.get().argc.max(0) as usize;
+    *pc = nep.pc;
+    *nif_mfa = nep.mfa as u64;
+    let argc = usize::try_from(nep.argc).unwrap_or(0);
     crate::raw::beam_common_ffi::copy_terms_to_registers(reg, &nep.argv_mut()[..argc]);
-    erts_nfunc_restore(&mut current, nep.get_mut());
+    erts_nfunc_restore(&mut current, nep);
     c_p.heap_mut().abi.current = current;
 }
 
 /// Whether `c_p->i` is the trampoline of the process's wrapper in use:
 /// `BeamIsOpCode(*c_p->i, op_call_nif_WWW)` for the dirty scheduler loop.
 pub(crate) fn i_is_call_nif(psd: &AtomicPtr<ErtsPSD>, i: usize) -> bool {
-    nfunc_trap_wrapper(psd)
-        .is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i().addr() == i)
+    nfunc_trap_wrapper(psd).is_some_and(|nep| nep.argc >= 0 && nep.trampoline_i().addr() == i)
         && code_word(i) == arinsal_term::OP_CALL_NIF_WWW
 }
 
 /// Whether `c_p->i` is the trampoline of the process's wrapper in use:
 /// `BeamIsOpCode(*c_p->i, op_call_bif_W)` for the dirty scheduler loop.
 pub(crate) fn i_is_call_bif(psd: &AtomicPtr<ErtsPSD>, i: usize) -> bool {
-    nfunc_trap_wrapper(psd)
-        .is_some_and(|nep| nep.get().argc >= 0 && nep.get().trampoline_i().addr() == i)
+    nfunc_trap_wrapper(psd).is_some_and(|nep| nep.argc >= 0 && nep.trampoline_i().addr() == i)
         && code_word(i) == arinsal_term::OP_CALL_BIF_W
 }
 
@@ -182,7 +176,7 @@ pub(crate) fn trampoline_mfa(
     if !i_is_call_nif(psd, i) && !i_is_call_bif(psd, i) {
         return None;
     }
-    let mfa = &nfunc_trap_wrapper(psd)?.get().trampoline.info.mfa;
+    let mfa = &nfunc_trap_wrapper(psd)?.trampoline.info.mfa;
     let atoms = arinsal_term::global_atoms();
     let module = atoms.text(mfa.module.as_atom()?)?;
     let function = atoms.text(mfa.function.as_atom()?)?;

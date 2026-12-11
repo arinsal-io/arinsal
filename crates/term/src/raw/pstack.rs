@@ -107,8 +107,10 @@ impl<'a, T: Copy, const N: usize> PStack<'a, T, N> {
         if self.offs < 0 {
             return None;
         }
-        // SAFETY: `offs` points to an initialized entry and the stack is exclusively borrowed.
-        Some(unsafe { &mut *self.pstart.cast::<u8>().offset(self.offs).cast::<T>() })
+        // SAFETY: a nonnegative offs identifies the live top slot.
+        let top = unsafe { self.pstart.cast::<u8>().offset(self.offs) }.cast::<T>();
+        // SAFETY: the top is initialized and the stack is exclusively borrowed.
+        Some(unsafe { &mut *top })
     }
 
     /// `PSTACK_PUSH`: grow at the byte limit, then initialize the new top.
@@ -119,13 +121,12 @@ impl<'a, T: Copy, const N: usize> PStack<'a, T, N> {
         if self.offs as usize == self.size {
             self.grow(entry_size);
         }
-        // SAFETY: `PSTACK_PUSH` grew the stack when `offs == size`; the top slot is
-        // exclusively borrowed and initialized before exposing it.
-        unsafe {
-            let top = self.pstart.cast::<u8>().offset(self.offs).cast::<T>();
-            top.write(value);
-            &mut *top
-        }
+        // SAFETY: growth ensures the new top fits.
+        let top = unsafe { self.pstart.cast::<u8>().offset(self.offs) }.cast::<T>();
+        // SAFETY: the new top is an exclusively owned stack slot.
+        unsafe { top.write(value) };
+        // SAFETY: the top was initialized and the stack is exclusively borrowed.
+        unsafe { &mut *top }
     }
 
     /// `PSTACK_IS_EMPTY`.
@@ -141,8 +142,10 @@ impl<'a, T: Copy, const N: usize> PStack<'a, T, N> {
     #[inline(always)]
     pub unsafe fn top_unchecked(&mut self) -> &mut T {
         debug_assert!(!self.is_empty());
-        // SAFETY: the caller guarantees `offs` addresses an initialized entry.
-        unsafe { &mut *self.pstart.cast::<u8>().offset(self.offs).cast::<T>() }
+        // SAFETY: the caller guarantees a live top slot.
+        let top = unsafe { self.pstart.cast::<u8>().offset(self.offs) }.cast::<T>();
+        // SAFETY: the caller guarantees the slot is initialized and the borrow is exclusive.
+        unsafe { &mut *top }
     }
 
     /// `PSTACK_POP`: discard the top entry.
@@ -185,12 +188,12 @@ impl<'a, T: Copy, const N: usize> PStack<'a, T, N> {
         }
         debug_assert_eq!(self.pstart, self.pdefault);
         self.pstart = saved.pstart;
-        // SAFETY: PSTACK_SAVE initialized the descriptor named by the non-null start.
-        unsafe {
-            self.offs = saved.offs.assume_init();
-            self.size = saved.size.assume_init();
-            self.alloc_type = saved.alloc_type.assume_init();
-        }
+        // SAFETY: a non-null start means PSTACK_SAVE initialized the saved offset.
+        self.offs = unsafe { saved.offs.assume_init() };
+        // SAFETY: PSTACK_SAVE recorded the allocation size for this start.
+        self.size = unsafe { saved.size.assume_init() };
+        // SAFETY: PSTACK_SAVE recorded the allocator for this start.
+        self.alloc_type = unsafe { saved.alloc_type.assume_init() };
         saved.pstart = std::ptr::null_mut();
         true
     }

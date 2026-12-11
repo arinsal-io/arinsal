@@ -167,13 +167,15 @@ impl HeapFrag {
     /// `bp->alloc_size`.
     #[inline(always)]
     pub fn alloc_size(self) -> usize {
-        self.load(ALLOC_SIZE) as usize
+        // SAFETY: this live fragment has an initialized alloc_size field.
+        unsafe { (*self.as_ptr()).alloc_size }
     }
 
     /// `bp->used_size`.
     #[inline(always)]
     pub fn used_size(self) -> usize {
-        self.load(USED_SIZE) as usize
+        // SAFETY: the fragment's owner serializes access to used_size.
+        unsafe { (*self.as_ptr()).used_size }
     }
 
     #[inline(always)]
@@ -190,7 +192,8 @@ impl HeapFrag {
 
     #[inline(always)]
     pub(crate) fn off_heap_first(self) -> usize {
-        self.load(OFF_HEAP_FIRST) as usize
+        // SAFETY: the fragment owns a live, initialized off-heap list head.
+        unsafe { (*self.as_ptr()).off_heap.first }
     }
 }
 

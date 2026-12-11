@@ -257,9 +257,10 @@ pub(crate) fn erts_commit_staging_code_ix() {
     let exports = crate::export::table().write_lock();
     let funs = crate::erl_fun::table().write_lock();
     let records = arinsal_term::record_table::table().write_lock();
-    let ix = erts_staging_code_ix();
+    let ix = the_staging_code_index.load(Ordering::Acquire);
     set_active_code_ix(ix);
-    the_staging_code_index.store(((ix + 1) % ERTS_NUM_CODE_IX) as u32, Ordering::Release);
+    let num_code_ix = u32::try_from(ERTS_NUM_CODE_IX).expect("ErtsCodeIndex width");
+    the_staging_code_index.store((ix + 1) % num_code_ix, Ordering::Release);
     drop((records, funs, exports));
     crate::trace::erts_tracer_nif_clear();
 }
