@@ -2,27 +2,10 @@
 //!
 //! Port of `HAlloc` / `HAllocX` in `erts/emulator/beam/erl_vm.h`, OTP-29.1.1.
 
-use crate::{HeapAlloc, MagicBin, Node, ProcessHeap, Term, raw::Uninit};
+use crate::{HeapAlloc, MagicBin, Node, ProcessHeap, Term};
 
 #[allow(unsafe_code)]
 mod raw;
-
-impl ProcessHeap {
-    /// Reserve process-heap words, borrowing the heap until the reservation is consumed.
-    // Port of `HAlloc` in erts/emulator/beam/erl_vm.h, OTP-29.1.1.
-    #[inline(always)]
-    pub fn halloc(&mut self, words: usize) -> Uninit<'_> {
-        HeapAlloc::halloc(self, words)
-    }
-
-    /// Advance the young heap after the caller has ensured that it has room.
-    // Port of erts/emulator/beam/erl_vm.h (HeapOnlyAlloc), OTP-29.1.1.
-    #[inline(always)]
-    pub fn heap_only_alloc(&mut self, words: usize) -> Uninit<'_> {
-        let hp = crate::raw::heap_only_alloc(&mut self.abi.htop, words);
-        Uninit::from_allocation(self, hp, words)
-    }
-}
 
 /// A [`HeapAlloc`] view that allocates with process `HAlloc` semantics.
 ///

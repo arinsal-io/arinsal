@@ -29,7 +29,8 @@ impl OnHeap<'_> {
 
     /// Copy the message and sequential-trace token at the cursor returned by heap allocation.
     // Port of erts/emulator/beam/erl_message.c:815-821,857-863 (erts_send_message), OTP-29.1.1.
-    #[inline]
+    // The copies are code of erts_send_message itself, so this has no frame of its own.
+    #[inline(always)]
     pub(crate) fn copy_message(
         &mut self,
         value: Term,
@@ -96,7 +97,7 @@ pub(super) fn erts_try_alloc_message_on_heap<'p>(
             *plp |= crate::ERTS_PROC_LOCK_MAIN;
             Some(main)
         } else {
-            return (super::in_message_fragment(sz, false), MessageHp::InMessage);
+            return super::in_message_fragment(sz, false);
         };
         let mut on_heap = OnHeap {
             c_p: pp.ptr().task_ptr(),
@@ -115,10 +116,7 @@ pub(super) fn erts_try_alloc_message_on_heap<'p>(
         }
     }
     // in_message_fragment: the state may have turned off-heap under a MAIN taken here.
-    (
-        super::in_message_fragment(sz, psp.intersects(psflg::OFF_HEAP_MSGQ)),
-        MessageHp::InMessage,
-    )
+    super::in_message_fragment(sz, psp.intersects(psflg::OFF_HEAP_MSGQ))
 }
 
 impl super::Message {

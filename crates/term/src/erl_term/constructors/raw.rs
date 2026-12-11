@@ -1,9 +1,9 @@
 //! Port of erts/emulator/beam/erl_term.h (in-place constructors) and
 //! bif.c (tuple BIFs), OTP-29.1.1.
 use super::{
-    ConsHeapChain, ConsListBuilder, HeapBlockBuilder, TemporaryHeap, TermBuilder, Tuple3Chain,
-    TupleBuilder,
+    ConsHeapChain, ConsListBuilder, HeapBlockBuilder, TermBuilder, Tuple3Chain, TupleBuilder,
 };
+use crate::TemporaryHeap;
 use crate::raw::cons_at;
 use crate::record_table::RecordLayout;
 use crate::{

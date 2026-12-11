@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef};
+use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef, Process};
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_alloc::typed::{
     ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
@@ -51,7 +51,7 @@ unsafe impl Sync for CodePermission {}
 
 #[repr(C)]
 pub(super) struct CodePermissionState {
-    pub(super) owner: *mut (),
+    pub(super) owner: *mut Process,
     pub(super) aux_func: Option<ErtsMiscAuxWorkFunction>,
     pub(super) aux_arg: usize,
     pub(super) seized: bool,

@@ -888,7 +888,7 @@ pub(crate) fn pre_nif_standalone(
     proc: &mut arinsal_term::ProcessHeap,
 ) -> ErlNifEnv {
     // SAFETY: the standalone caller keeps this heap and library alive and exclusive for the call.
-    unsafe { ErlNifEnv::from_process(std::ptr::from_mut(proc).cast(), lib, std::ptr::null()) }
+    unsafe { ErlNifEnv::from_process(std::ptr::from_mut(proc), lib, std::ptr::null()) }
 }
 
 /// `(*fp)(&env, argc, argv)`.
@@ -1044,12 +1044,12 @@ impl ErlNifEnv {
     /// heap until the callback ends or the environment is bound to the dirty shadow.
     // Port of erts/emulator/beam/erl_nif.c:249-282 (erts_pre_nif), OTP-29.1.1.
     pub unsafe fn from_process(
-        proc: *mut c_void,
+        proc: *mut arinsal_term::ProcessHeap,
         mod_nif: *const ErtsModuleNif,
-        tracee: *const c_void,
+        tracee: *const arinsal_term::ProcessHeap,
     ) -> Self {
         // SAFETY: the caller holds MAIN, and the environment retains the original process pointer.
-        let heap = unsafe { &*proc.cast::<arinsal_term::ProcessHeap>() };
+        let heap = unsafe { &*proc };
         Self::new(mod_nif, proc, heap.abi.htop, heap.heap_limit(), tracee)
     }
 
@@ -1066,7 +1066,7 @@ impl ErlNifEnv {
     /// # Safety
     /// A non-null environment must be live. Only the emulator can use the returned address
     /// as a full process. Standalone NIF calls can use a heap without the rest of the process.
-    pub unsafe fn process(env: *const Self) -> *mut c_void {
+    pub unsafe fn process(env: *const Self) -> *mut arinsal_term::ProcessHeap {
         if env.is_null() {
             return std::ptr::null_mut();
         }
@@ -1082,9 +1082,9 @@ impl ErlNifEnv {
     /// The scheduler owns the shadow Process and keeps it live until the environment is flushed.
     /// Its heap fields start at the Process address.
     // Port of erts/emulator/beam/erl_nif.c:453 (erts_call_dirty_nif), OTP-29.1.1.
-    pub unsafe fn bind_dirty_shadow(&mut self, shadow: *mut c_void) {
+    pub unsafe fn bind_dirty_shadow(&mut self, shadow: *mut arinsal_term::ProcessHeap) {
         // SAFETY: the scheduler owns the shadow Process and its heap prefix.
-        let heap = unsafe { &*shadow.cast::<arinsal_term::ProcessHeap>() };
+        let heap = unsafe { &*shadow };
         debug_assert_eq!(self.heap.hp, heap.abi.htop);
         debug_assert_eq!(self.heap.hp_end, heap.heap_limit());
         self.heap.proc = shadow;

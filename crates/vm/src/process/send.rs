@@ -28,13 +28,7 @@ pub(crate) fn erts_enif_send_copy<'p>(
         crate::erl_message::erts_alloc_message_heap(rp, rp_locks, sz)
     } else {
         let state = rp.proc_state().read_nob();
-        (
-            crate::erl_message::in_message_fragment(
-                sz,
-                state.intersects(crate::psflg::OFF_HEAP_MSGQ),
-            ),
-            MessageHp::InMessage,
-        )
+        crate::erl_message::in_message_fragment(sz, state.intersects(crate::psflg::OFF_HEAP_MSGQ))
     };
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
     mp.message_words_mut().set_token(undefined);

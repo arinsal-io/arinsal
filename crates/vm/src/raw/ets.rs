@@ -2,7 +2,7 @@
 // Port of erts/emulator/beam/erl_db.c, OTP-29.1.1.
 
 use crate::db::flxctr::{ATOMICS_PER_CACHE_LINE, BegunSnapshot};
-use crate::{ErtsSchedulerData, ErtsThrPrgrLaterOp, ProcRef, psflg};
+use crate::{ErtsSchedulerData, ErtsThrPrgrLaterOp, ProcPtr, ProcRef, psflg};
 use arinsal_term::{MagicBin, Term};
 use std::cell::{Cell, UnsafeCell};
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 // Port of erts/emulator/beam/erl_flxctr.c (DecentralizedReadSnapshotInfo), OTP-29.1.1.
 struct DecentralizedReadSnapshotInfo {
     later_op: ErtsThrPrgrLaterOp,
-    process: usize,
+    process: ProcPtr,
     work: Cell<Option<BegunSnapshot>>,
     result: UnsafeCell<[isize; ATOMICS_PER_CACHE_LINE]>,
 }
@@ -24,7 +24,7 @@ arinsal_term::magic_payload!(DecentralizedReadSnapshotInfo => erts_flxctr_read_c
 // Port of erts/emulator/beam/erl_flxctr.c (ErtsFlxCtrWakeUpLaterInfo), OTP-29.1.1.
 struct ErtsFlxCtrWakeUpLaterInfo {
     later_op: ErtsThrPrgrLaterOp,
-    process: usize,
+    process: ProcPtr,
 }
 
 arinsal_term::magic_payload!(ErtsFlxCtrWakeUpLaterInfo => erts_flxctr_wait_dtor);
@@ -87,8 +87,9 @@ pub(crate) fn suspend_until_thr_prg(p: &mut crate::CP<'_>, esdp: &ErtsSchedulerD
     schedule_snapshot_later_op(p, thr_prg_wake_up_later, &bin, &info.later_op);
 }
 
-fn retain_snapshot_requester(process: crate::ProcPtr) -> usize {
-    process.erts_proc_inc_refc().into_raw() as usize
+fn retain_snapshot_requester(process: ProcPtr) -> ProcPtr {
+    std::mem::forget(process.erts_proc_inc_refc());
+    process
 }
 
 // Port of erts/emulator/beam/erl_flxctr.c (erts_flxctr_snapshot, suspend_until_thr_prg),
@@ -127,9 +128,9 @@ fn thr_prg_wake_up_later(data: *mut ()) {
 
 // Port of erts/emulator/beam/erl_flxctr.c (thr_prg_wake_up_and_count, thr_prg_wake_up_later),
 // OTP-29.1.1.
-fn resume_snapshot_requester(process: usize, old_array: impl Sized) {
+fn resume_snapshot_requester(process: ProcPtr, old_array: impl Sized) {
     // SAFETY: the aux callback runs once and consumes the reference retained by its request.
-    let process = unsafe { ProcRef::from_raw(process as *mut ()) };
+    let process = unsafe { ProcRef::from_raw(process.task_ptr()) };
     let mut status = process.lock_status();
     if !process
         .proc_state()

@@ -13,16 +13,22 @@ use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
 
 // Port of erts/emulator/beam/dist.c (erts_dist_pend_spawn_exit_parent_wait), OTP-29.1.1.
-pub(super) fn swap_spawn_waiter(
+// erl_monitor_link.h declares ErtsMonitor.other.ptr as void *.
+pub(super) fn set_spawn_waiter(
     target: crate::proc_create::ProcessMonitorRef<'_>,
-    waiter: Option<crate::SuspendedProcess>,
-) -> Option<crate::ProcRef> {
-    let waiter = waiter.map_or(ptr::null_mut(), |waiter| waiter.into_process().into_raw());
-    // SAFETY: The caller holds the connection lock or owns the detached pending-spawn
-    // half. Any non-null pointer is a reference transferred from a suspended VM process.
-    let old = unsafe { target.swap_waiter(waiter) };
-    // SAFETY: The swap takes ownership of the reference in the monitor.
-    (!old.is_null()).then(|| unsafe { crate::ProcRef::from_raw(old) })
+    waiter: Option<crate::ProcPtr>,
+) {
+    // SAFETY: the caller holds the connection mutex or owns the unpublished half.
+    unsafe { target.spawn_waiter_slot() }.set(crate::ProcPtr::into_ptr(waiter).cast());
+}
+
+// Port of erts/emulator/beam/dist.c (dist_pend_spawn_exit_save_child_result), OTP-29.1.1.
+pub(super) fn spawn_waiter(
+    target: crate::proc_create::ProcessMonitorRef<'_>,
+) -> Option<crate::ProcPtr> {
+    // SAFETY: the caller holds the connection mutex or owns the detached half. The process
+    // waits in ERTS_CONTINUE_EXIT_DIST_PEND_SPAWN_MONITORS until the result or connection down.
+    crate::ProcPtr::from_ptr(unsafe { target.spawn_waiter_slot() }.get().cast())
 }
 
 /// `ErlHeapFragment.mem[0]` precedes the intrusive links in the C struct. On completion the

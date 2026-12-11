@@ -54,8 +54,8 @@ impl ProcRef {
 
     /// Give up this value and keep its reference in the returned address, for a process table
     /// slot or a later operation.
-    pub fn into_raw(self) -> *mut () {
-        let raw = self.process.as_ptr().cast();
+    pub fn into_raw(self) -> *mut Process {
+        let raw = self.process.as_ptr();
         std::mem::forget(self);
         raw
     }
@@ -136,11 +136,6 @@ impl ProcPtr {
     #[inline(always)]
     pub(crate) fn as_non_null(self) -> NonNull<Process> {
         self.process
-    }
-
-    /// The process address as an untyped owner or wait key.
-    pub(crate) fn into_raw(self) -> *mut () {
-        self.process.as_ptr().cast()
     }
 
     /// Take over the reference `erts_proc_exit_free` took for the real entry of a process that

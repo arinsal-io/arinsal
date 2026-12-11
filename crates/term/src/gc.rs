@@ -2383,7 +2383,7 @@ pub(crate) fn offset_message_fragment(
     base: *mut u64,
     words: usize,
     old_start: usize,
-    owners: &mut crate::heap::ErlOffHeap,
+    owners: &mut crate::ErlOffHeap,
     root: &mut Term,
 ) {
     let new_start = base as usize;

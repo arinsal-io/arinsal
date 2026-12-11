@@ -106,7 +106,7 @@ fn register_process(
     }
     let entry = table.put(&raw::RegTemplate {
         name,
-        p: target.ptr().into_raw().cast_const().cast(),
+        p: target.ptr().task_ptr(),
         pt: ptr::null(),
     });
     if !entry.process().is_some_and(|p| ptr::eq(p, &**target)) {
@@ -125,7 +125,7 @@ fn register_port(mut table: raw::RegWriteLock, port: Port, name: Atom) -> Result
     }
     let entry = table.put(&raw::RegTemplate {
         name,
-        p: ptr::null(),
+        p: ptr::null_mut(),
         pt: port.as_ptr(),
     });
     if entry.port() != Some(port) {

@@ -16,6 +16,16 @@ use crate::{
 };
 use std::mem::MaybeUninit;
 
+/// Order of flatmap keys (`erts_cmp_flatmap_keys`), also the order of record fields.
+// Port of erts/emulator/beam/erl_utils.h:267-271 (erts_cmp_flatmap_keys), OTP-29.1.1.
+pub fn flat_key_cmp(a: Term, b: Term) -> isize {
+    if a.as_atom().is_some() && b.as_atom().is_some() {
+        a.bits() as isize - b.bits() as isize
+    } else {
+        cmp_exact(a, b)
+    }
+}
+
 /// Add two small integers, preserving their tag and detecting 60-bit overflow.
 #[inline]
 pub fn small_add(a: Term, b: Term) -> Option<Term> {

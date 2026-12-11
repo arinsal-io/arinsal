@@ -8,8 +8,8 @@
 //! literal is built. Readers of the `ERTS_GLOBAL_LIT_*` slots take no lock, and the words of a
 //! chunk are written without any lock through the stable chunk pointer. The chunks form a
 //! linked list, newest first, that the crash dump walks without the lock.
+use crate::HeapAlloc;
 use crate::Term;
-use crate::heap::HeapAlloc;
 use crate::raw::{OffHeapHeader, halloc_uninit};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
@@ -108,7 +108,7 @@ impl GlobalLiteralBuild {
 impl HeapAlloc for GlobalLiteralBuild {
     fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
         let base = chunk::end(self.chunk) as *mut u64;
-        crate::heap::hrelease_bump(base, &mut self.used, endp, ptr);
+        crate::erl_vm_h::hrelease_bump(base, &mut self.used, endp, ptr);
     }
 
     fn alloc(&mut self, words: usize) -> Option<*mut u64> {

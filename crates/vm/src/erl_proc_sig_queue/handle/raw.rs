@@ -804,7 +804,11 @@ pub(crate) unsafe fn handle_cont_signals(
                                     arinsal_term::copy_struct(term, heap, words)
                                 });
                                 drop(hp);
-                                node.message_words_mut().term = msg;
+                                // `ERL_MESSAGE_TOKEN(last) = ERL_MESSAGE_TOKEN(sig)`: the
+                                // `am_undefined` convert_prepared_sig_to_msg gave the signal.
+                                let words = node.message_words_mut();
+                                words.term = msg;
+                                words.set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
                                 node.set_from(from);
                                 sig_cont(c_p).insert_converted_message(field, node, traced);
                             }

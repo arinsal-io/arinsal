@@ -23,7 +23,7 @@ use arinsal_thr_progress::InitOnceStatic;
 
 use crate::thr_progress::ErtsThrPrgrLaterOp;
 use crate::{
-    ProcRef, Scheduler, TimerCallback, thr_progress::ErtsThrPrgrData, twheel::TWheelTimer,
+    ProcRef, Process, Scheduler, TimerCallback, thr_progress::ErtsThrPrgrData, twheel::TWheelTimer,
 };
 
 use super::cq::{CanceledQueueHead, CanceledTimerQueue};
@@ -179,7 +179,7 @@ union TimerData {
 #[derive(Clone, Copy)]
 union TimerReceiver {
     /// `Process *`, holding one reference (`ProcRef::into_raw`).
-    proc_: *mut (),
+    proc_: *mut Process,
     /// `Port *`, holding one reference (`PortRef::into_raw`).
     port: Port,
     /// The registered name of a BIF timer (`ERTS_TMR_ROFLG_REG_NAME`).
@@ -228,13 +228,13 @@ impl TimerHead {
     }
 
     /// `head.receiver.proc`; null while a BIF timer has none.
-    fn receiver_proc(&self) -> *mut () {
+    fn receiver_proc(&self) -> *mut Process {
         debug_assert!(self.has(ERTS_TMR_ROFLG_PROC));
         // SAFETY: `ERTS_TMR_ROFLG_PROC` names the `proc_` member, written with the head.
         unsafe { self.receiver.get().proc_ }
     }
 
-    fn set_receiver_proc(&self, proc_: *mut ()) {
+    fn set_receiver_proc(&self, proc_: *mut Process) {
         self.receiver.set(TimerReceiver { proc_ });
     }
 

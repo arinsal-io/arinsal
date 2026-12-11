@@ -478,7 +478,8 @@ pub(crate) fn erts_pid2proc_opt(
             table
                 .ids
                 .process_slot_load(table.index(pid), Ordering::Relaxed)
-                != Some(proc.into_raw())
+                .map(|slot| slot.cast::<Process>())
+                != Some(proc.task_ptr())
         } else {
             erts_proc_is_exiting(&proc)
         }

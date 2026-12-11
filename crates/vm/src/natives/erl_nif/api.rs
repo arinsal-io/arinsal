@@ -65,7 +65,7 @@ pub extern "C" fn enif_send(
         let Some(scheduler) = crate::erl_process::erts_scheduler_if_started() else {
             return 0;
         };
-        let tracee = arinsal_nif::env_tracee(env);
+        let tracee = arinsal_nif::env_tracee(env).cast::<crate::Process>();
         let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
         let sent = scheduler.with_proc_lookup_raw(to, |rp| {
             if rp

@@ -77,7 +77,7 @@ pub(crate) fn erts_whereis_process<R>(
     {
         return None;
     }
-    let process = entry.p.cast_mut().cast();
+    let process = entry.p;
     drop(table);
     // SAFETY: exit removes the registry entry before the process table releases its reference
     // through thread progress. The current thread has not passed that progress point.
@@ -220,7 +220,7 @@ pub(super) fn reg_safe_write_lock(
 #[repr(C)]
 pub(crate) struct RegProc {
     bucket: HashBucket,
-    p: *const ErtsProcess,
+    p: *mut ErtsProcess,
     pt: *const crate::drv::PortStruct,
     name: Term,
 }
@@ -229,7 +229,7 @@ impl HashEntry for RegProc {}
 
 pub(super) struct RegTemplate {
     pub(super) name: Atom,
-    pub(super) p: *const ErtsProcess,
+    pub(super) p: *mut ErtsProcess,
     pub(super) pt: *const crate::drv::PortStruct,
 }
 
@@ -237,7 +237,7 @@ impl RegTemplate {
     fn key(name: Atom) -> Self {
         Self {
             name,
-            p: ptr::null(),
+            p: ptr::null_mut(),
             pt: ptr::null(),
         }
     }

@@ -171,7 +171,7 @@ impl ProcessHeap {
 #[inline(always)]
 pub(crate) fn heap_limit_addr(htop: *mut u64, stop: *mut u64) -> usize {
     let top = htop as usize;
-    let red = (stop as usize).wrapping_sub(crate::heap::s_redzone_bytes());
+    let red = (stop as usize).wrapping_sub(crate::erl_vm_h::s_redzone_bytes());
     top.max(red)
 }
 
@@ -545,7 +545,7 @@ pub unsafe fn cleanup_process_off_heap(p: *mut ProcessHeap) {
                 .intersects(crate::ERTS_STC_FLG_SHADOW_PROC)
         );
         crate::gc::release_off_heap_chain((*p).abi.off_heap.first);
-        (*p).abi.off_heap = crate::heap::ErlOffHeap::default();
+        (*p).abi.off_heap = crate::ErlOffHeap::default();
         crate::gc::release_off_heap_chain(std::mem::take(&mut (*p).abi.wrt_bins));
     }
 }
@@ -1323,7 +1323,7 @@ pub(crate) fn usort_flatmap_in_place(map: Term) {
         while ix < size {
             let mut jx = ix;
             while jx > 0 {
-                let ordering = crate::heap::flat_key_cmp(*keys.add(jx), *keys.add(jx - 1));
+                let ordering = crate::flat_key_cmp(*keys.add(jx), *keys.add(jx - 1));
                 if ordering > 0 {
                     break;
                 }
@@ -1457,7 +1457,7 @@ pub(crate) fn node_write_prefix<T>(node: NonNull<SignalNode<T>>, tag: usize, wor
                 .cast::<crate::message::HeapFragment>()
                 .write(crate::message::HeapFragment {
                     next: std::ptr::null_mut(),
-                    off_heap: crate::heap::ErlOffHeap::default(),
+                    off_heap: crate::ErlOffHeap::default(),
                     alloc_size: words,
                     used_size: 0,
                     mem: [],
@@ -3775,6 +3775,24 @@ fn erl_sub_bits_init(
     store_at(hp.wrapping_add(1), (base & !3) as u64 | flags);
     store_at(hp.wrapping_add(4), bin_ref.bits());
     Term::from_ptr(hp, 2)
+}
+
+/// One used element of a `term_to_iovec` I/O vector (`iov[ix]` with `termv[ix]`).
+pub enum IovecSegment {
+    /// `termv[ix]`: the input bitstring whose Binary the element references, `len` bytes.
+    Term {
+        /// The referenced bitstring term.
+        term: Term,
+        /// `iov_len`.
+        len: usize,
+    },
+    /// `len` bytes at `offset` of the result binary.
+    Own {
+        /// The byte offset in `result_bin` (after `realloc_offset`).
+        offset: usize,
+        /// `iov_len`.
+        len: usize,
+    },
 }
 
 impl<H: HeapAlloc + ?Sized> crate::TermBuilder<'_, H> {

@@ -111,6 +111,18 @@ impl<T: SignalHost> ErtsSignalRun<T> {
         sigtag::is_signal(Sig::tag(self.first.expect("nonempty signal range")))
     }
 
+    /// The first message of the range: `ERTS_SIG_IS_MSG(first) ? first : first->next`
+    /// (queue_messages' debug check, erl_message.c, OTP-29.1.1).
+    pub fn first_message(&self) -> Option<NonNull<SignalNode<T>>> {
+        let first = self.first?;
+        let node = if sigtag::is_signal(Sig::tag(first)) {
+            Sig::load_next(Sig::next_field(first))?
+        } else {
+            first
+        };
+        Some(typed(node))
+    }
+
     /// Whether `last == &first->next`.
     #[inline(always)]
     pub fn is_single(&self) -> bool {

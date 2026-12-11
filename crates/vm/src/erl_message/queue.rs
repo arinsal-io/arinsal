@@ -30,6 +30,20 @@ impl ProcRef {
         receiver_locks: ErtsProcLocks,
         esdp: Option<&ErtsSchedulerData>,
     ) {
+        #[cfg(debug_assertions)]
+        {
+            let fmsg = messages
+                .first_message()
+                .expect("a run of messages holds a message");
+            let words = MessageNode::message_words_of(fmsg);
+            debug_assert!(!words.term.is_non_value());
+            debug_assert!(!MessageNode::from_of(fmsg).is_non_value());
+            debug_assert!(
+                words.token == Term::atom(arinsal_term::atoms::UNDEFINED)
+                    || words.token == Term::NIL
+                    || words.token.classify() == arinsal_term::TermKind::Tuple
+            );
+        }
         let locks = receiver_locks
             | if msgq.is_some() {
                 ERTS_PROC_LOCK_MSGQ
@@ -112,14 +126,7 @@ pub fn erts_queue_proc_message<'p>(
         sender.set_maybe_self_sigs();
     }
     let from = sender.pid().into();
-    let words = mp.message_words_mut();
-    words.term = msg;
-    debug_assert!(
-        words.token == Term::atom(arinsal_term::atoms::UNDEFINED)
-            || words.token == Term::NIL
-            || words.token.classify() == arinsal_term::TermKind::Tuple,
-        "erts_queue_proc_message: the caller sets the token"
-    );
+    mp.message_words_mut().term = msg;
     mp.set_from(from);
     let mut messages = ErtsSignalRun::new(mp, 1);
     prepend_pending_sig_maybe(sender, receiver, &mut messages);

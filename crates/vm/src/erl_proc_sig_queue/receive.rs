@@ -37,23 +37,6 @@ impl Process {
 }
 
 impl crate::CP<'_> {
-    /// Build the message of a converted signal and link it at the signal position.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3804 (convert_to_msg) and
-    // insert_prepared_prio_msg_attached, OTP-29.1.1.
-    pub(crate) fn push_converted_message(
-        &mut self,
-        next: SaveField,
-        from: Term,
-        mut node: MessageNode,
-        priority: bool,
-        traced: bool,
-    ) {
-        node.set_from(from);
-        self.convert_prepared_signal(next, node, priority, traced);
-        self.proc_ptr()
-            .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
-    }
-
     /// A message sent through an alias is handled only while the alias is active, and a
     /// `reply` alias is deactivated by the first one. `None` drops the message; otherwise
     /// whether the alias is a priority alias, and whether this message deactivated it (its

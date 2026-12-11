@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
-use crate::heap::ErlOffHeap;
+use crate::ErlOffHeap;
 use crate::{HeapAlloc, MagicBin, Node};
 use arinsal_alloc::raw::OwnedBinaryRef;
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc, erts_free};

@@ -8,8 +8,6 @@
 
 mod raw;
 
-use std::ptr::NonNull;
-
 /// `ErtsProcList.u`: the pid of a process still in the process table, or the process itself
 /// once it is FREE (it left the table, so a pid lookup cannot reach it any more).
 // Port of erts/emulator/beam/erl_process.h (`union { Eterm pid; Process *p; } u`), OTP-29.1.1.
@@ -29,20 +27,6 @@ pub struct ErtsProcListEntry<P> {
     pub started_interval: u64,
 }
 
-impl<P> ErtsProcListEntry<P> {
-    /// The same element with `u.p` turned into another representation of the process.
-    pub fn map_p<Q>(self, f: impl FnOnce(P) -> Q) -> ErtsProcListEntry<Q> {
-        let u = match self.u {
-            ErtsProcListU::Pid(pid) => ErtsProcListU::Pid(pid),
-            ErtsProcListU::P(p) => ErtsProcListU::P(f(p)),
-        };
-        ErtsProcListEntry {
-            u,
-            started_interval: self.started_interval,
-        }
-    }
-}
-
 impl<P: Clone> ErtsProcListEntry<P> {
     /// `proclist_copy(plp)`: a new element naming the same process.
     // Port of erts/emulator/beam/erl_process.c:1502 (proclist_copy), OTP-29.1.1.
@@ -55,22 +39,6 @@ impl<P: Clone> ErtsProcListEntry<P> {
             u,
             started_interval: self.started_interval,
         }
-    }
-}
-
-/// `Process *` held by a list whose owner sits below the process struct (`prt->suspended`):
-/// the address of a process reference, given back to the process code that resumes it.
-pub struct ProcPtr(NonNull<()>);
-
-impl ProcPtr {
-    /// The process address, still held by this value.
-    pub fn as_ptr(&self) -> *mut () {
-        self.0.as_ptr()
-    }
-
-    /// The process address.
-    pub fn into_raw(self) -> NonNull<()> {
-        self.0
     }
 }
 

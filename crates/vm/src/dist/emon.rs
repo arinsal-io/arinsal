@@ -335,15 +335,12 @@ pub(super) fn monitor_connection_down(monitor: ProcessMonitor) -> isize {
 /// A target half in `dist_pend_spawn_exit` of a connection that went down: resume the parent
 /// waiting for a spawn result that will not come.
 // Port of erts/emulator/beam/dist.c:326 (dist_pend_spawn_exit_connection_down), OTP-29.1.1.
-pub(super) fn dist_pend_spawn_exit_connection_down(
-    scheduler: &crate::Scheduler,
-    monitor: ProcessMonitor,
-) -> isize {
+pub(super) fn dist_pend_spawn_exit_connection_down(monitor: ProcessMonitor) -> isize {
     if let Some(target) = monitor.view().info().dist_target()
         && target.target() == Term::atom(arinsal_term::atoms::PENDING)
-        && let Some(proc) = super::raw::swap_spawn_waiter(target, None)
+        && let Some(proc) = super::raw::spawn_waiter(target)
     {
-        scheduler.erts_resume_process(proc);
+        crate::erl_process::resume_process(&proc);
     }
     1
 }

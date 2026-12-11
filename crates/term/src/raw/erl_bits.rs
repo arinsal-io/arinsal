@@ -290,7 +290,7 @@ impl<H: HeapAlloc + ?Sized> TermBuilder<'_, H> {
         let hp = if fragment_only {
             self.heap
                 .alloc_fragment_only(8)
-                .unwrap_or_else(|| crate::heap::allocation_oom(8, 512))
+                .unwrap_or_else(|| crate::erl_vm_h::allocation_oom(8, 512))
         } else {
             self.heap.alloc_halloc(8)
         };

@@ -7,7 +7,7 @@
 //! enqueue_waiter, dequeue_waiter, try_aquire, transfer_locks, in_order_locks, wait_for_locks,
 //! erts_proc_lock_failed, erts_proc_unlock_failed), OTP-29.1.1.
 
-use crate::heap::NativeAbi;
+use crate::NativeAbi;
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_thr_progress::ethread::{
     ErtsTse, erts_tse_fetch, erts_tse_reset, erts_tse_return, erts_tse_set, erts_tse_wait, tse_load,

@@ -40,7 +40,7 @@ impl CodePermission {
             }
         }
         self.with_lock(|perm, queue| {
-            let owner = probe.map_or(std::ptr::null_mut(), |probe| probe.into_raw());
+            let owner = crate::ProcPtr::into_ptr(probe);
             if !perm.seized {
                 perm.owner = owner;
                 perm.aux_func = aux_func;
@@ -94,7 +94,7 @@ impl CodePermission {
                                 .cmpxchg_nob(xstate | self.handover_flag, xstate);
                             if act == xstate {
                                 perm.seized = true;
-                                perm.owner = process.ptr().into_raw();
+                                perm.owner = process.ptr().task_ptr();
                                 break;
                             }
                             xstate = act;

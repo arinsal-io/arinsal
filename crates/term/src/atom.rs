@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::Term;
-use crate::heap::TermBuilder;
+use crate::TermBuilder;
 use crate::index_table::{
     HashEntry, HashFunctions, IndexEntry, IndexSlot, IndexTable, alloc_entry,
 };

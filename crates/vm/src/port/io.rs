@@ -112,10 +112,7 @@ pub(crate) fn deliver_data(
         // selects a message buffer.
         let mut rp_locks = 0;
         let (mut mp, mut hp) = if trace_send {
-            (
-                crate::erl_message::in_message_fragment(need, false),
-                crate::MessageHp::InMessage,
-            )
+            crate::erl_message::in_message_fragment(need, false)
         } else {
             crate::erts_alloc_message_heap(receiver, &mut rp_locks, need)
         };
@@ -214,10 +211,7 @@ pub(crate) fn deliver_vec(
         // selects a message buffer.
         let mut rp_locks = 0;
         let (mut mp, mut hp) = if trace_send {
-            (
-                crate::erl_message::in_message_fragment(need, false),
-                crate::MessageHp::InMessage,
-            )
+            crate::erl_message::in_message_fragment(need, false)
         } else {
             crate::erts_alloc_message_heap(receiver, &mut rp_locks, need)
         };

@@ -5,11 +5,12 @@
 //! Port of erts/emulator/beam/erl_message.h (ErtsMessageRef, ErtsMessage, ErlHeapFragment),
 //! and erl_message.c (erts_try_alloc_message_on_heap, erts_cleanup_messages), OTP-29.1.1.
 
+use super::ErlOffHeap;
 use super::{
     FragmentMut, HeapFragment, MessageData, MessageHeapBlock, NodeFragment, OwnedSignal,
     SignalNode, sigtag,
 };
-use crate::heap::{ErlOffHeap, link_magic_thing, link_node_thing};
+use crate::heap::{link_magic_thing, link_node_thing};
 use crate::monitor_link::Link;
 use crate::raw::{
     message_fragment_alloc_size, message_fragment_mem, message_fragment_used_size,
@@ -1643,9 +1644,14 @@ impl<T: SignalHost> OwnedSignal<T> {
         }
         let used = message_fragment_used_size(header.as_ptr());
         if used == 0 {
+            // `nmp = erts_alloc_message(0, NULL)` takes TERM, FROM and TOKEN of `mp`.
             let from = self.from();
-            let mut words = super::MessageWords::immediate(*root);
-            words.set_token(self.message_words().token());
+            let old = self.message_words();
+            let words = super::MessageWords {
+                data: None,
+                term: old.term,
+                token: old.token(),
+            };
             *self = Self::new_message(words, 0);
             self.set_from(from);
             return;

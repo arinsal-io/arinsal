@@ -14,7 +14,7 @@ use arinsal_term::Term;
 use arinsal_term::message::{HeapFragmentTerm, InlineHeapAlloc, InlineHeapOwners, sigtag};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::pin::Pin;
@@ -559,7 +559,9 @@ pub unsafe fn create_resource_monitor(
     super::Monitor::create_with_origin(
         node_type::MONITOR_RESOURCE,
         reference,
-        MonitorOther { ptr: resource },
+        MonitorOther {
+            ptr: ManuallyDrop::new(Cell::new(resource.as_ptr())),
+        },
         target,
         Term::NIL,
         None,
@@ -602,7 +604,7 @@ pub(super) fn other_item(node: NodePtr) -> Term {
 
 pub(super) fn resource_ptr(node: NodePtr) -> NonNull<()> {
     // SAFETY: this is a live resource target, initialized with the resource pointer.
-    unsafe { (*node.as_ptr()).other.ptr }
+    unsafe { NonNull::new_unchecked((*node.as_ptr()).other.ptr.get()) }
 }
 
 pub(super) fn unlink_fields(op: NonNull<super::UnlinkOpData>) -> (arinsal_term::Term, u64) {
@@ -1288,33 +1290,18 @@ pub(super) fn set_spawn_result<I: MonitorDataPart, O: MonitorDataPart, S>(
     }
 }
 
-impl<I: MonitorDataPart, O: MonitorDataPart, S> super::MonitorRef<'_, I, O, S> {
-    /// Swap the pending spawn target's `other.ptr`.
+impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> super::MonitorRef<'a, I, O, S> {
+    /// The pending spawn target's `ErtsMonitor.other.ptr` (`void *` in erl_monitor_link.h).
     ///
     /// # Safety
-    /// The caller holds the distribution lock or owns the detached monitor. Both the old
-    /// and new pointers are null or owned references to the waiting process.
+    /// The caller holds the distribution lock or owns the detached monitor. Read only once
+    /// the target has switched from `other.item` to `other.ptr`.
     // Port of erts/emulator/beam/dist.c (erts_dist_pend_spawn_exit_parent_wait), OTP-29.1.1.
-    pub unsafe fn swap_waiter(self, waiter: *mut ()) -> *mut () {
+    pub unsafe fn spawn_waiter_slot(self) -> &'a Cell<*mut ()> {
         let target = target_node(monitor_data::<I, O, S>(self.node));
-        // SAFETY: the distribution owner transfers the reference stored in the aligned other.ptr.
-        unsafe {
-            let word = std::ptr::addr_of_mut!((*target.as_ptr()).other).cast::<u64>();
-            std::sync::atomic::AtomicU64::from_ptr(word).swap(waiter as u64, Ordering::AcqRel)
-                as *mut ()
-        }
+        // SAFETY: the distribution owner owns access to the slot for the borrow.
+        unsafe { &(*target.as_ptr()).other.ptr }
     }
-}
-
-pub(super) fn reset_spawn_waiter<I: MonitorDataPart, O: MonitorDataPart, S>(node: NodePtr) {
-    let target = target_node(monitor_data::<I, O, S>(node));
-    // SAFETY: the target has left the connection list, and has not been published in
-    // the pending-exit tree. Its other union now holds a Process pointer.
-    unsafe {
-        std::ptr::addr_of_mut!((*target.as_ptr()).other)
-            .cast::<u64>()
-            .write(0)
-    };
 }
 
 /// The `null_x` stack node used by `mon_lnk_rbt_delete` has only tree links initialized.

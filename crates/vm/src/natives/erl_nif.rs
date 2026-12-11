@@ -80,12 +80,12 @@ pub(crate) fn erts_nif_call_function(
     argv: &mut [Term],
 ) -> Term {
     debug_assert_eq!(argv.len(), arity as usize);
-    let tracee = tracee.map_or(std::ptr::null(), |p| p.cast());
+    let tracee = tracee.unwrap_or(std::ptr::null());
     let Some(c_p) = c_p else {
         // The environment of a phony process: `execution_state` finds no process in it.
         return lib
             .library
-            .call_noproc((fun, argv.as_ptr(), argv.len()), tracee);
+            .call_noproc((fun, argv.as_ptr(), argv.len()), tracee.cast());
     };
     let c_p = c_p.as_ptr();
     let saved = crate::natives::raw::save_nif_heap(c_p);

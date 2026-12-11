@@ -1,4 +1,6 @@
-//! The process state and flag words of `struct process`: `p->state` and `p->xstate`
+//! The native `struct process` layout and its state and flag words.
+//!
+//! `p->state` and `p->xstate`
 //! (`erts_atomic32_t`, `ERTS_PSFLG_*` / `ERTS_PXSFLG_*`), `p->flags` (`F_*`) and
 //! `p->static_flags` (`ERTS_STC_FLG_*`).
 // Port of erts/emulator/beam/erl_process.h:1231-1440 and erl_process.h (F_*), OTP-29.1.1.
@@ -8,6 +10,9 @@
 // two atomic words expose only erts' named `erts_atomic32_*` operations, each with the barrier
 // erts names at its call site.
 
+use crate::Term;
+use crate::message::{ErlOffHeap, ErtsSignalPrivQueues};
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The bit-set value type of one flag word: a transparent `u32` with set operations.
@@ -518,3 +523,464 @@ flag_set! {
 pub const ERTS_STC_FLG_SYSTEM_PROC: StcFlags = StcFlags::from_bits(1 << 0);
 /// `ERTS_STC_FLG_SHADOW_PROC`: a dirty scheduler's shadow process.
 pub const ERTS_STC_FLG_SHADOW_PROC: StcFlags = StcFlags::from_bits(1 << 1);
+
+/// `ErtsRunQueue`, which the VM defines: `p->run_queue` names one, the term layer never reads
+/// its fields.
+// Port of erts/emulator/beam/erl_process.h (`typedef struct ErtsRunQueue_ ErtsRunQueue`),
+// OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsRunQueueHead {
+    _opaque: [u8; 0],
+}
+
+/// `ErtsSchedulerData`, which the VM defines: `p->scheduler_data` names one, the term layer
+/// never reads its fields.
+// Port of erts/emulator/beam/erl_process.h (`typedef struct ErtsSchedulerData_
+// ErtsSchedulerData`), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsSchedulerDataHead {
+    _opaque: [u8; 0],
+}
+
+/// Initial MFA, proxy target, or exit continuation in `Process.u`.
+// Port of erts/emulator/beam/erl_process.h (struct process.u), OTP-29.1.1.
+#[repr(C)]
+pub union ProcessU {
+    /// `u.initial`: the initial call in a live process.
+    pub initial: crate::ErtsCodeMfa,
+    /// `u.real_proc`: the process retained by a run-queue proxy.
+    pub real_proc: *mut NativeAbi,
+    /// `u.terminate`: the suspended exit, then the literal-area release reference.
+    pub terminate: *mut (),
+}
+
+/// The erts `struct process` prefix native code addresses through `c_p`.
+///
+/// Layout is erts 29.1.1 `struct process` (`erl_process.h`) with lock-count off and debug off,
+/// same field order, sizes and padding. `frame_pointer` exists only with
+/// `ERLANG_FRAME_POINTERS` (the x86-64 JIT on Linux): 768 bytes there, 760 elsewhere, every
+/// field after it one word lower. Arinsal-only `ProcessHeap` state follows this prefix.
+/// Live `def_arg_reg`, `sig_qs`, `off_heap`, `bin_vheap_sz`, `state` and `xstate` sit at the
+/// erts offsets so generated code and the runtime share one word each.
+// Port of erts/emulator/beam/erl_process.h (`struct process`), OTP-29.1.1.
+#[repr(C)]
+pub struct NativeAbi {
+    /// `p->common`: `id`, `refc`, `timer`, `u` and `tracee` at their erts offsets.
+    pub common: crate::ptab::ErtsPTabElementCommon,
+    /// Current young heap allocation pointer.
+    pub htop: *mut u64,
+    /// Erlang stack pointer, growing toward lower addresses.
+    pub stop: *mut u64,
+    /// `p->frame_pointer` (`ERLANG_FRAME_POINTERS`).
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub frame_pointer: *mut u64,
+    /// `c_p->freason` and `c_p->fvalue`.
+    pub exc: crate::exc::ExcFields,
+    /// Reductions remaining in the current scheduler slice.
+    pub fcalls: i32,
+    /// `c_p->flags`: the [`crate::pflags`] `F_*` bits. Written only by the thread that holds the
+    /// process (erts changes `p->flags` with the main lock held).
+    pub flags: PFlags,
+    /// `p->rcount`: active suspends of the process, read and written only under
+    /// `ERTS_PROC_LOCK_STATUS`, also by other processes while this one runs.
+    // Port of erts/emulator/beam/erl_process.h (`Process.rcount`), OTP-29.1.1.
+    pub rcount: Rcount,
+    /// `p->schedule_count`: visits left before the low-priority process runs.
+    pub schedule_count: std::sync::atomic::AtomicU8,
+    /// Current function arity.
+    pub arity: u8,
+    /// `p->max_arg_reg`: length of `arg_reg` (6 while it is `def_arg_reg`).
+    pub max_arg_reg: u8,
+    /// Padding to align `arg_reg`.
+    pub _pad_135: u8,
+    /// `p->arg_reg`: saved X registers, `def_arg_reg` until the file grows past six.
+    pub arg_reg: *mut u64,
+    /// `p->def_arg_reg[6]`; generated code keeps `REDS_IN` in `[5]` at offset 184.
+    pub def_arg_reg: [Term; 6],
+    /// Young heap start.
+    pub heap: *mut u64,
+    /// Young heap end.
+    pub hend: *mut u64,
+    /// Original young heap while the active heap is in an `ErlHeapFragment`.
+    pub abandoned_heap: *mut u64,
+    /// Size in words of the allocated young heap, including when it is abandoned.
+    pub heap_sz: usize,
+    /// Minimum young heap size in words.
+    pub min_heap_size: usize,
+    /// Minimum virtual binary heap size in words (`p->min_vheap_size`).
+    pub min_vheap_size: u64,
+    /// Maximum heap size in machine words with the three `MAX_HEAP_SIZE_*` flags.
+    // Port of erts/emulator/beam/erl_process.h (`Process.max_heap_size`), OTP-29.1.1.
+    pub max_heap_size: u64,
+    /// Next instruction or native code pointer (`ErtsCodePtr i`).
+    // Port of erts/emulator/beam/erl_process.h (`ErtsCodePtr i`), OTP-29.1.1.
+    pub i: crate::ErtsCodePtr,
+    /// Number of active catch tags in the process stack.
+    pub catches: usize,
+    /// Active return and exception trace frames on the process stack.
+    // Port of erts/emulator/beam/erl_process.h (`Process.return_trace_frames`), OTP-29.1.1.
+    pub return_trace_frames: isize,
+    /// Reductions executed by this process across scheduler slices.
+    // Port of erts/emulator/beam/erl_process.h (`Process.reds`), OTP-29.1.1.
+    pub reds: u64,
+    /// `p->group_leader`, a local pid or a boxed pid on the process heap.
+    pub group_leader: Term,
+    /// Saved stacktrace term (`c_p->ftrace`).
+    pub ftrace: Term,
+    /// `p->next`: run queue link, or the real process for a dirty shadow.
+    pub next: std::sync::atomic::AtomicPtr<NativeAbi>,
+    /// Process-local counter shared by unlink IDs and priority-message markers.
+    pub uniq: i64,
+    /// `p->sig_qs`: inner and middle queues. `save` is at offset 328.
+    pub sig_qs: ErtsSignalPrivQueues,
+    /// `p->bif_timers`: the root of the BIF timers aimed at the process, under
+    /// `ERTS_PROC_LOCK_BTM`.
+    // Port of erts/emulator/beam/erl_process.h (`Process.bif_timers`), OTP-29.1.1.
+    pub bif_timers: UnsafeCell<*mut crate::erl_hl_timer::ErtsBifTimers>,
+    /// `p->dictionary`: nullable `ProcDict *`, under MAIN.
+    pub dictionary: UnsafeCell<Option<crate::erl_process_dict::ProcDict>>,
+    /// `seq_trace_clock`: the process's next sequential trace serial is based on this clock.
+    pub seq_trace_clock: u64,
+    /// `seq_trace_lastcnt`: serial of the last sequential trace token received.
+    pub seq_trace_lastcnt: u64,
+    /// `seq_trace_token`: `SEQ_TRACE_TOKEN(p)`, `NIL` or the token five-tuple on this heap
+    /// (erl_process.h), a GC root.
+    pub seq_trace_token: Term,
+    /// `p->u`, reused under MAIN when the process begins to exit.
+    pub u: UnsafeCell<ProcessU>,
+    /// `p->current`: the MFA of the function the process runs, when known.
+    pub current: *const crate::ErtsCodeMfa,
+    /// `parent`.
+    pub parent: Term,
+    /// `p->static_flags`, set before publication by `erl_create_process`.
+    pub static_flags: StcFlags,
+    /// Generational collections since the most recent full sweep.
+    pub gen_gcs: u16,
+    /// Generational collections allowed between full sweeps.
+    pub max_gen_gcs: u16,
+    /// First heap address safe for destructive tuple updates.
+    pub high_water: *mut u64,
+    /// End of the old-generation allocation.
+    pub old_hend: *mut u64,
+    /// Top of the initialized old-generation objects.
+    pub old_htop: *mut u64,
+    /// Beginning of the old-generation allocation, or null until one is needed.
+    pub old_heap: *mut u64,
+    /// `p->off_heap` (`first` at 520, `overhead` at 528).
+    pub off_heap: ErlOffHeap,
+    /// `p->wrt_bins`: head of the list of writable `BinRef`s, rebuilt in place by
+    /// `sweep_off_heap`; 0 when empty.
+    pub wrt_bins: usize,
+    /// `c_p->mbuf`: the process's heap fragments, newest first. Generated code tests it
+    /// against null after a light BIF.
+    // Port of erts/emulator/beam/erl_process.h (`ErlHeapFragment* mbuf`), OTP-29.1.1.
+    pub mbuf: crate::raw::heap_frag::MbufList,
+    /// Heap fragment mark saved when a BIF first traps with collection disabled.
+    // Port of erts/emulator/beam/erl_gc.c (erts_gc_after_bif_call_lhf), OTP-29.1.1.
+    pub live_hf_end: usize,
+    /// `c_p->msg_frag`: the head of the saved `ErtsMessage` list.
+    pub msg_frag: Option<std::ptr::NonNull<u8>>,
+    /// `c_p->mbuf_sz`: the used words of `mbuf` and of the heap fragments of `msg_frag`.
+    pub mbuf_sz: usize,
+    /// `p->psd`: nullable `ErtsPSD *`, allocated when a PSD value is first stored.
+    pub psd: std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>,
+    /// `p->bin_vheap_sz`: young virtual binary heap block size.
+    pub bin_vheap_sz: u64,
+    /// `p->bin_old_vheap_sz`: old virtual binary heap block size.
+    pub bin_old_vheap_sz: u64,
+    /// `p->bin_old_vheap`: old virtual binary heap usage, in words.
+    pub bin_old_vheap: u64,
+    /// `p->sys_task_qs`: the system task queues, NULL while none is queued, under
+    /// `ERTS_PROC_LOCK_STATUS`.
+    pub sys_task_qs: UnsafeCell<Option<crate::erl_process_sys_task::SysTaskQsRef>>,
+    /// `p->dirty_sys_tasks`: the tasks waiting for dirty execution, under MAIN.
+    pub dirty_sys_tasks: UnsafeCell<crate::erl_process_sys_task::DirtySysTasks>,
+    /// `p->state`: `ERTS_PSFLG_*` bits. Generated code loads this word from `c_p`.
+    pub state: ErtsPsState,
+    /// `p->xstate`: `ERTS_PXSFLG_*` bits for dirty queues, signals, and code permissions.
+    // Port of erts/emulator/beam/erl_process.h (Process.xstate), OTP-29.1.1.
+    pub xstate: ErtsPxsState,
+    /// `p->sig_inq_contention_counter`: contended MSGQ acquisitions by senders, under MSGQ.
+    pub sig_inq_contention_counter: std::sync::atomic::AtomicUsize,
+    /// `p->sig_inq`: the outer signal queue, under `ERTS_PROC_LOCK_MSGQ`.
+    pub sig_inq: UnsafeCell<crate::erl_proc_sig_queue::ErtsSignalInQueue>,
+    /// `p->sig_inq_buffers`: the sender buffers, NULL while not installed.
+    pub sig_inq_buffers: crate::erl_proc_sig_queue::BufferArraySlot,
+    /// `p->trace_msg_q`: trace messages waiting for a busy receiver, under
+    /// `ERTS_PROC_LOCK_TRACE`.
+    pub trace_msg_q: UnsafeCell<crate::erl_proc_sig_queue::TraceMessageQueues>,
+    /// `p->lock`: every lock bit, waiter bit and waiter queue of the process.
+    pub lock: crate::erl_process_lock::ErtsProcLock,
+    /// `p->scheduler_data`: the normal scheduler running the process, set and cleared by
+    /// `erts_schedule`; the VM reads it through its typed view.
+    pub scheduler_data: UnsafeCell<*const ErtsSchedulerDataHead>,
+    /// `p->run_queue`: aligned run queue pointer with the bound flag in bit zero.
+    pub run_queue: std::sync::atomic::AtomicPtr<ErtsRunQueueHead>,
+    /// `p->paused_bif_timers`: nullable, set while a suspend holds the BIF timers, under
+    /// `ERTS_PROC_LOCK_BTM`.
+    // Port of erts/emulator/beam/erl_process.h (`Process.paused_bif_timers`), OTP-29.1.1.
+    pub paused_bif_timers: UnsafeCell<*mut crate::erl_hl_timer::ErtsPausedBifTimers>,
+    /// The prefix is shared memory, as erts' `Process *`: other threads write `refc`, `all_trace_flags`,
+    /// `state`, `xstate`, `timer`, `next`, `run_queue`, `schedule_count` and `rcount` while the
+    /// process's own thread holds MAIN and a `&mut` to the process. `!Unpin` takes the
+    /// uniqueness (`noalias`) assumption off every `&mut` that covers the prefix, which C's
+    /// `Process *` never has; it is the stable form of `UnsafePinned` (RFC 3467) on those words.
+    pub _shared: std::marker::PhantomData<std::marker::PhantomPinned>,
+}
+
+/// The `p->rcount` word. Its cell is private: a `&mut` to the process must not reach the
+/// count (`UnsafeCell::get_mut`) without STATUS; [`NativeAbi::rcount_ptr`] is the only access.
+#[repr(transparent)]
+#[derive(Default)]
+pub struct Rcount(UnsafeCell<u32>);
+
+impl NativeAbi {
+    /// `&p->rcount` of the prefix at `abi`; the caller reads and writes it only under the
+    /// process's STATUS lock.
+    // Port of erts/emulator/beam/erl_process.h (`Process.rcount`), OTP-29.1.1.
+    #[inline(always)]
+    pub fn rcount_ptr(abi: *const Self) -> *mut u32 {
+        abi.wrapping_byte_add(std::mem::offset_of!(Self, rcount))
+            .cast::<u32>()
+            .cast_mut()
+    }
+
+    /// `FRAME_POINTER(p)`: the current frame pointer on the Erlang stack. Without
+    /// `ERLANG_FRAME_POINTERS` the process has no such field and `erts_frame_layout` is always
+    /// `ERTS_FRAME_LAYOUT_RA`, so reaching this is a bug.
+    // Port of erts/emulator/beam/erl_process.h:1001-1012 (FRAME_POINTER), OTP-29.1.1.
+    #[inline(always)]
+    pub fn frame_pointer(&self) -> *mut u64 {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            self.frame_pointer
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        {
+            unreachable!("FRAME_POINTER without ERLANG_FRAME_POINTERS")
+        }
+    }
+
+    /// `FRAME_POINTER(p) = fp`, see [`NativeAbi::frame_pointer`].
+    // Port of erts/emulator/beam/erl_process.h:1001-1012 (FRAME_POINTER), OTP-29.1.1.
+    #[inline(always)]
+    pub fn set_frame_pointer(&mut self, fp: *mut u64) {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            self.frame_pointer = fp;
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        {
+            let _ = fp;
+            unreachable!("FRAME_POINTER without ERLANG_FRAME_POINTERS")
+        }
+    }
+}
+
+impl Default for NativeAbi {
+    fn default() -> Self {
+        Self {
+            common: crate::ptab::ErtsPTabElementCommon::new(),
+            htop: std::ptr::null_mut(),
+            stop: std::ptr::null_mut(),
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            frame_pointer: std::ptr::null_mut(),
+            exc: crate::exc::ExcFields::default(),
+            fcalls: 0,
+            flags: PFlags::EMPTY,
+            rcount: Rcount::default(),
+            schedule_count: std::sync::atomic::AtomicU8::new(0),
+            arity: 0,
+            max_arg_reg: 6,
+            _pad_135: 0,
+            arg_reg: std::ptr::null_mut(),
+            def_arg_reg: [Term::NIL; 6],
+            heap: std::ptr::null_mut(),
+            hend: std::ptr::null_mut(),
+            abandoned_heap: std::ptr::null_mut(),
+            heap_sz: 0,
+            min_heap_size: 233,
+            min_vheap_size: 46_422,
+            max_heap_size: 0,
+            i: crate::ErtsCodePtr::NULL,
+            catches: 0,
+            return_trace_frames: 0,
+            reds: 0,
+            group_leader: Term::NIL,
+            ftrace: Term::NIL,
+            next: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            uniq: 0,
+            sig_qs: ErtsSignalPrivQueues::default(),
+            bif_timers: UnsafeCell::new(std::ptr::null_mut()),
+            dictionary: UnsafeCell::new(None),
+            seq_trace_clock: 0,
+            seq_trace_lastcnt: 0,
+            seq_trace_token: Term::NIL,
+            u: UnsafeCell::new(ProcessU {
+                initial: crate::ErtsCodeMfa {
+                    module: Term::NON_VALUE,
+                    function: Term::NON_VALUE,
+                    arity: 0,
+                },
+            }),
+            current: std::ptr::null(),
+            parent: Term::atom(crate::atoms::UNDEFINED),
+            static_flags: StcFlags::EMPTY,
+            gen_gcs: 0,
+            max_gen_gcs: u16::MAX,
+            high_water: std::ptr::null_mut(),
+            old_hend: std::ptr::null_mut(),
+            old_htop: std::ptr::null_mut(),
+            old_heap: std::ptr::null_mut(),
+            off_heap: ErlOffHeap::default(),
+            wrt_bins: 0,
+            mbuf: crate::raw::heap_frag::MbufList::EMPTY,
+            live_hf_end: crate::raw::heap_frag::INVALID_HFRAG_PTR,
+            msg_frag: None,
+            mbuf_sz: 0,
+            psd: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            bin_vheap_sz: 46_422,
+            // erl_process.c:13230-13231 (erts_init_empty_process: `bin_old_vheap_sz =
+            // BIN_VH_MIN_SIZE`, `bin_old_vheap = 0`).
+            bin_old_vheap_sz: 46_422,
+            bin_old_vheap: 0,
+            sys_task_qs: UnsafeCell::new(None),
+            dirty_sys_tasks: UnsafeCell::new(crate::erl_process_sys_task::DirtySysTasks::EMPTY),
+            state: ErtsPsState::new(crate::PsFlg::EMPTY),
+            // Port of erts/emulator/beam/erl_process.c (erts_init_empty_process), OTP-29.1.1.
+            xstate: ErtsPxsState::new(crate::PxsFlg::EMPTY),
+            sig_inq_contention_counter: std::sync::atomic::AtomicUsize::new(0),
+            sig_inq: UnsafeCell::new(crate::erl_proc_sig_queue::ErtsSignalInQueue::new_unbound()),
+            sig_inq_buffers: crate::erl_proc_sig_queue::BufferArraySlot::new(),
+            trace_msg_q: UnsafeCell::new(crate::erl_proc_sig_queue::TraceMessageQueues::new()),
+            // `erts_proc_lock_init(p)` with the pid of the table slot, at alloc_process.
+            lock: crate::erl_process_lock::ErtsProcLock::new(),
+            scheduler_data: UnsafeCell::new(std::ptr::null()),
+            run_queue: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            paused_bif_timers: UnsafeCell::new(std::ptr::null_mut()),
+            _shared: std::marker::PhantomData,
+        }
+    }
+}
+
+/// How far the `struct process` fields after `frame_pointer` sit below their x86-64 Linux
+/// offsets: erts has `frame_pointer` only with `ERLANG_FRAME_POINTERS` (the x86-64 JIT on
+/// Linux), so elsewhere the process is one word smaller.
+// Port of erts/configure.ac (ERLANG_FRAME_POINTERS) and erts/emulator/beam/erl_process.h
+// (`struct process`), OTP-29.1.1.
+pub const NO_FRAME_POINTER_SHIFT: usize = if cfg!(all(target_arch = "x86_64", target_os = "linux"))
+{
+    0
+} else {
+    8
+};
+
+// erts 29.1.1 x86_64 Linux `struct process` (gdb `ptype /o`, `erl +JDdump true` `[r13+N]`),
+// less `NO_FRAME_POINTER_SHIFT` after `frame_pointer`.
+const _: () = assert!(std::mem::size_of::<NativeAbi>() == 768 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, min_heap_size) == 224 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, gen_gcs) == 484 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, max_gen_gcs) == 486 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, common) == 0);
+const _: () = assert!(std::mem::size_of::<crate::ptab::ErtsPTabElementCommon>() == 80);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, htop) == 80);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, stop) == 88);
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const _: () = assert!(std::mem::offset_of!(NativeAbi, frame_pointer) == 96);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, exc) == 104 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, fcalls) == 120 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, flags) == 124 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, rcount) == 128 - NO_FRAME_POINTER_SHIFT);
+// `NativeAbi` stays `!Unpin`: a blanket impl and an `Unpin` impl of the same trait make the
+// method path ambiguous, so this fails to compile if the prefix ever becomes `Unpin`.
+const _: fn() = || {
+    trait AmbiguousIfUnpin<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfUnpin<()> for T {}
+    impl<T: ?Sized + Unpin> AmbiguousIfUnpin<u8> for T {}
+    <NativeAbi as AmbiguousIfUnpin<_>>::check();
+};
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, schedule_count) == 132 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, arity) == 133 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, heap) == 192 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, hend) == 200 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, abandoned_heap) == 208 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, heap_sz) == 216 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, i) == 248 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, catches) == 256 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, return_trace_frames) == 264 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, reds) == 272 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, ftrace) == 288 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, uniq) == 304 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, u) == 440 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, current) == 464 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, static_flags) == 480 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, high_water) == 488 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, old_hend) == 496 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, old_htop) == 504 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, old_heap) == 512 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, max_arg_reg) == 134 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, arg_reg) == 136 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, def_arg_reg) == 144 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, max_heap_size) == 240 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_qs) == 312 - NO_FRAME_POINTER_SHIFT);
+// erl_message.h ErtsSignalPrivQueues on LP64: the typed links keep the erts word layout.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(ErtsSignalPrivQueues, first) == 0);
+    assert!(offset_of!(ErtsSignalPrivQueues, last) == 8);
+    assert!(offset_of!(ErtsSignalPrivQueues, save) == 16);
+    assert!(offset_of!(ErtsSignalPrivQueues, mq_len) == 24);
+    assert!(offset_of!(ErtsSignalPrivQueues, cont) == 32);
+    assert!(offset_of!(ErtsSignalPrivQueues, cont_last) == 40);
+    assert!(offset_of!(ErtsSignalPrivQueues, nmsigs_next) == 48);
+    assert!(offset_of!(ErtsSignalPrivQueues, nmsigs_last) == 56);
+    assert!(offset_of!(ErtsSignalPrivQueues, mlenoffs) == 64);
+    assert!(offset_of!(ErtsSignalPrivQueues, recv_mrk_blk) == 72);
+    assert!(offset_of!(ErtsSignalPrivQueues, flags) == 80);
+};
+const _: () = assert!(std::mem::size_of::<ErtsSignalPrivQueues>() == 88);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, off_heap) == 520 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(ErlOffHeap, overhead) == 8);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf) == 544 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, msg_frag) == 560 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, mbuf_sz) == 568 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, bin_vheap_sz) == 584 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, live_hf_end) == 552 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, seq_trace_clock) == 416 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, seq_trace_lastcnt) == 424 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, seq_trace_token) == 432 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, next) == 296 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sys_task_qs) == 608 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, state) == 624 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, xstate) == 628 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(
+    std::mem::offset_of!(NativeAbi, sig_inq_contention_counter) == 632 - NO_FRAME_POINTER_SHIFT
+);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, sig_inq) == 640 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, sig_inq_buffers) == 680 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, trace_msg_q) == 688 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, lock) == 696 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, run_queue) == 752 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, dictionary) == 408 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(std::mem::offset_of!(NativeAbi, psd) == 576 - NO_FRAME_POINTER_SHIFT);
+const _: () =
+    assert!(std::mem::offset_of!(NativeAbi, scheduler_data) == 744 - NO_FRAME_POINTER_SHIFT);
+const _: () = assert!(
+    crate::pflags::F_DISABLE_GC.bits() == 0x800 && crate::pflags::F_FORCE_GC.bits() == 0x400
+);
+const _: () = assert!(
+    crate::pflags::F_DELAY_GC.bits() == 0x2000 && crate::pflags::F_TRAP_EXIT.bits() == 0x40_0000
+);

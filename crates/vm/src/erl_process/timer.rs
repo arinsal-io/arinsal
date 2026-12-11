@@ -37,7 +37,7 @@ pub(crate) const PTMR_NONE: u64 = 0;
 pub(crate) const PTMR_TIMEDOUT: u64 = 1;
 
 /// `void (*callback)(void *)` of `erts_start_timer_callback`: called with its `arg` on the
-/// scheduler thread whose wheel the timer expires on.
+/// scheduler thread whose wheel the timer expires on. The word carries the opaque `void *arg`.
 // Port of erts/emulator/beam/erl_hl_timer.h (erts_start_timer_callback), OTP-29.1.1.
 pub type TimerCallback = fn(usize);
 

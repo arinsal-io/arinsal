@@ -92,7 +92,7 @@ pub(crate) use arinsal_erts_process::{ErtsAuxWorkData, msacc, ssi};
 pub use arinsal_erts_process::{MSACC_STATE_COUNT, MsaccState, sys_time, unique};
 
 pub use crate::drv::{AsyncReadyClean, erts_msacc_init_thread, sched_stat};
-pub(crate) use crate::erl_message::{MessageHp, erts_alloc_message_heap};
+pub(crate) use crate::erl_message::erts_alloc_message_heap;
 pub use crate::erl_message::{
     MessageNode, erts_alloc_message, erts_proc_trylock_main, erts_queue_message,
     erts_queue_proc_message,
@@ -146,9 +146,8 @@ use arinsal_thr_progress::ethread::{
     erts_tse_fetch, erts_tse_prepare_timed, erts_tse_return, erts_tse_wait,
 };
 pub use proc_list::{
-    ErtsProcList, ErtsProcListEntry, ErtsProcListU, PortProcList, PortProcListEntry, ProcListP,
-    ProcPtr as ErtsProcPtr, erts_proclist_create, erts_proclist_pid, erts_proclist_same,
-    erts_proclist_to_port,
+    ErtsProcList, ErtsProcListEntry, ErtsProcListU, erts_proclist_create, erts_proclist_pid,
+    erts_proclist_same,
 };
 pub(crate) use proc_ref::ProcPtr;
 use proc_ref::raw::HeldMainLock;
@@ -2704,7 +2703,7 @@ static DEBUG_WAIT_COMPLETED_FLAGS: AtomicU32 = AtomicU32::new(0);
 #[repr(C)]
 struct DebugWaitLaterOp {
     later_op: ErtsThrPrgrLaterOp,
-    proc: *mut (),
+    proc: *mut Process,
 }
 
 /// Run once thread progress passed every scheduler's flushed later-ops: set up the waits on all
@@ -2741,7 +2740,7 @@ fn init_thr_debug_wait_completed(arg: *mut std::ffi::c_void) {
             resume_process(&proc);
         }
     } else {
-        let lop = debug_wait_raw::alloc_later_op(vproc);
+        let lop = debug_wait_raw::alloc_later_op(arg.cast());
         erts_schedule_thr_prgr_later_op(
             later_thr_debug_wait_completed,
             lop.as_ptr().cast(),
@@ -2816,7 +2815,7 @@ fn schdlr_sspnd_resume_proc(pid: Pid) {
 // Port of erts/emulator/beam/erl_process.c:9402 (erts_resume) and :7306 (resume_process:
 // `--p->rcount`, change_proc_schedule_state(p, ERTS_PSFLG_SUSPENDED, 0, ...), add2runq),
 // OTP-29.1.1.
-fn resume_process(process: &ProcRef) {
+pub(crate) fn resume_process(process: &ProcRef) {
     let mut status = process.lock_status();
     process.erts_resume_locked(&mut status);
 }
@@ -4651,10 +4650,9 @@ mod process_queue_mask_tests {
 }
 
 /// The `Process *` an erts structure stores for a process that suspended itself and is
-/// resumed by whoever takes the pointer back: `mdp->u.target.other.ptr` of a pending-spawn
-/// monitor (erts/emulator/beam/dist.c:758 erts_dist_pend_spawn_exit_parent_wait), OTP-29.1.1.
+/// resumed by whoever takes the pointer back.
 /// It outlives the process-table entry of an exiting process, as `c_p` does in erts after
-/// ERTS_CONTINUE_EXIT_FREE. Dropping it only forgets the pointer (`other.ptr = NULL`); the one
+/// ERTS_CONTINUE_EXIT_FREE. Dropping it only releases the reference; the one
 /// resume that matches the suspend is [`SuspendedProcess::erts_resume`].
 pub struct SuspendedProcess {
     process: ProcRef,
@@ -4673,11 +4671,6 @@ impl SuspendedProcess {
     // Port of erts/emulator/beam/erl_process.c:9402 (erts_resume), OTP-29.1.1.
     pub fn erts_resume(self) {
         resume_process(&self.process);
-    }
-
-    /// Transfer the process reference into an ERTS structure that stores a `Process *`.
-    pub fn into_process(self) -> ProcRef {
-        self.process
     }
 }
 
@@ -5181,7 +5174,7 @@ impl ProcRef {
         // still use the process.
         erts_schedule_thr_prgr_later_cleanup_op(
             proc_ref::raw::release_process,
-            process.into_raw(),
+            process.task_ptr().cast(),
             self.release_op(),
             Process::ALLOCATION_SIZE,
         );
@@ -7136,7 +7129,10 @@ mod in_signal_tests {
         messages.init();
         let num_msgs = run.len();
         for (mut message, term) in run {
-            message.message_words_mut().term = term;
+            // A run is queued with TERM, FROM and TOKEN set (erts_queue_proc_messages).
+            let words = message.message_words_mut();
+            words.term = term;
+            words.set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
             message.set_from(from);
             messages.push_back_node(message);
         }
@@ -7349,7 +7345,7 @@ mod dirty_state_tests {
         similar_asserts::assert_eq!(rq.qmask(), 1 << low);
         similar_asserts::assert_eq!(rq.total_len(), 1);
         let last = rq.lock().pick_next_process(&mut state).unwrap();
-        assert!(std::ptr::eq(last.into_raw(), process.into_raw()));
+        assert!(last == process);
         similar_asserts::assert_eq!(psflg::prq_prio(state) as usize, low);
         similar_asserts::assert_eq!(rq.total_len(), 0);
         similar_asserts::assert_eq!(rq.len(low), 0);

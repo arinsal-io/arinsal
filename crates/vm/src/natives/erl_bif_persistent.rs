@@ -2,7 +2,7 @@
 mod raw;
 
 use super::bif;
-use crate::{ProcRef, psflg};
+use crate::{ProcPtr, ProcRef, psflg};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_pterm::{CopyBudget, EraseContext, PutContext, TableUpdate};
 use arinsal_term::{
@@ -83,7 +83,7 @@ pub(crate) fn erts_init_bif_persistent_term(schedulers: usize) {
 
 /// The updater and suspended contenders under `update_table_permission_mtx`.
 struct UpdatePermissionState {
-    updater: Option<raw::Updater>,
+    updater: Option<ProcPtr>,
     queue: Option<raw::UpdateQueueItem>,
 }
 
@@ -92,12 +92,11 @@ impl UpdatePermission {
     fn try_seize(&'static self, p: &crate::CP<'_>) -> bool {
         let mut state = self.lock();
         let probe = p.proc_ptr();
-        let owner = raw::Updater::new(probe.into_raw());
+        debug_assert!(state.updater != Some(probe));
         if state.updater.is_none() {
-            state.updater = Some(owner);
+            state.updater = Some(probe);
             return true;
         }
-        debug_assert_ne!(state.updater, Some(owner));
         let waiter = probe.erts_proc_inc_refc();
         state.queue = Some(raw::UpdateQueueItem::new(waiter, state.queue.take()));
         probe.erts_suspend_self();
@@ -107,8 +106,8 @@ impl UpdatePermission {
     // Port of erl_bif_persistent.c (suspend_updater).
     fn suspend_updater(&'static self, p: &crate::CP<'_>) {
         let probe = p.proc_ptr();
-        let updater = raw::Updater::new(probe.erts_proc_inc_refc().into_raw());
-        debug_assert_eq!(self.lock().updater, Some(updater));
+        debug_assert!(self.lock().updater == Some(probe));
+        std::mem::forget(probe.erts_proc_inc_refc());
         probe.erts_suspend_self();
     }
 
@@ -123,7 +122,9 @@ impl UpdatePermission {
             }
         };
         if release_updater {
-            resume(&state.updater.expect("suspended updater").take_suspended());
+            resume(&raw::take_suspended_updater(
+                state.updater.expect("suspended updater"),
+            ));
         }
         state.updater = None;
         while let Some(mut waiter) = state.queue.take() {

@@ -9,6 +9,10 @@
 //! from 0 to 15 at each depth, independently of insertion order.
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 #![deny(unsafe_code)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::multiple_unsafe_ops_per_block
+)]
 
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Header, HeapAlloc, Term, atoms, cmp_exact, exact_eq, internal_hash};
@@ -165,7 +169,7 @@ pub fn cmp_flatmap_keys(a: Term, b: Term) -> isize {
     let a_word = a.tagged_word();
     let b_word = b.tagged_word();
     if is_atom_bits(a_word) && is_atom_bits(b_word) {
-        return a_word.wrapping_sub(b_word) as isize;
+        return isize::from_ne_bytes(a_word.wrapping_sub(b_word).to_ne_bytes());
     }
     if (a_word & b_word & 0x0f) == 0x0f {
         return ((a_word as i64) >> 4) as isize - ((b_word as i64) >> 4) as isize;

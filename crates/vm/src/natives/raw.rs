@@ -47,13 +47,13 @@ pub(super) fn nif_process_id(c_p: *const crate::Process) -> Term {
 
 // Port of erts/emulator/beam/erl_nif.c:1023 (enif_send, env->tracee), OTP-29.1.1.
 pub(super) fn with_nif_tracee<R>(
-    tracee: *const std::ffi::c_void,
+    tracee: *const crate::Process,
     f: impl FnOnce(&crate::Process) -> R,
 ) -> R {
     assert!(!tracee.is_null());
     // SAFETY: only the synchronous tracer call initializes env->tracee, from a live process
     // borrowed until the NIF returns. enif_send does not let the reference escape the call.
-    f(unsafe { &*tracee.cast::<crate::Process>() })
+    f(unsafe { &*tracee })
 }
 
 // SAFETY: a context lives on the BIF's stack or in the magic binary of its trap state, which only

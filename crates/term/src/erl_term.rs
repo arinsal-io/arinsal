@@ -1,4 +1,6 @@
-//! Tuple and list accessors of `erl_term.h`.
+//! Port of erts/emulator/beam/erl_term.h (term accessors and constructors), OTP-29.1.1.
+
+pub(crate) mod constructors;
 
 use crate::Term;
 use crate::raw::{Cons, Tuple, Tuple2, boxed_header};

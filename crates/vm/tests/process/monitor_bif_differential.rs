@@ -50,6 +50,28 @@ run() ->
          (fun() -> R = monitor(process, {monitor_bif_name, node()}), erlang:demonitor(R, [info]) end)()},
         %% options
         {tag, down(my_tag, monitor(process, Dead, [{tag, my_tag}]))},
+        %% a boxed tag moves from the monitor into the DOWN message (save_heap_frag_eterm)
+        {tag_boxed, down({my, "tag", 1.5}, monitor(process, Dead, [{tag, {my, "tag", 1.5}}]))},
+        {tag_boxed_exit, (fun() ->
+                             P = spawn(fun() -> receive go -> ok end end),
+                             R = monitor(process, P, [{tag, {t, [1, 2]}}]),
+                             P ! go,
+                             down({t, [1, 2]}, R)
+                         end)()},
+        {tag_boxed_reason, (fun() ->
+                               P = spawn(fun() -> receive go -> exit({boxed, "reason"}) end end),
+                               R = monitor(process, P, [{tag, {t, <<"b">>}}]),
+                               P ! go,
+                               down({t, <<"b">>}, R)
+                           end)()},
+        {tag_boxed_off_heap, (fun() ->
+                                 Parent = self(),
+                                 W = spawn_opt(fun() ->
+                                                   D = down({o, "h"}, monitor(process, Dead, [{tag, {o, "h"}}])),
+                                                   Parent ! {self(), D}
+                                               end, [{message_queue_data, off_heap}]),
+                                 receive {W, D} -> D after 2000 -> timeout end
+                             end)()},
         {alias, (fun() ->
                     R = monitor(process, Live, [{alias, demonitor}]),
                     {erlang:demonitor(R, [info]), unalias(R)}

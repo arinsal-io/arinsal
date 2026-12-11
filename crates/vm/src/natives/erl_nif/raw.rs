@@ -94,11 +94,11 @@ pub(super) fn install_on_halt_callback(lib: &ModuleNif) {
 pub(super) fn erts_pre_nif(
     c_p: *mut crate::Process,
     lib: &ModuleNif,
-    tracee: *const std::ffi::c_void,
+    tracee: *const crate::Process,
 ) -> arinsal_nif::ErlNifEnv {
     // SAFETY: the live, MAIN-locked Process and the library have their ABI fields at offset zero
     // and both remain live for the callback.
-    unsafe { ErlNifEnv::from_process(c_p.cast(), ptr::from_ref(lib).cast(), tracee) }
+    unsafe { ErlNifEnv::from_process(c_p.cast(), ptr::from_ref(lib).cast(), tracee.cast()) }
 }
 
 /// Read `env->proc`, returning null for an independent message environment.

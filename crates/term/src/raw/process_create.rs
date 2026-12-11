@@ -4,9 +4,8 @@
 // Port of erts/emulator/beam/erl_process.c (early_init_process_struct, alloc_process,
 // erl_create_process), OTP-29.1.1.
 
-use crate::Term;
-use crate::heap::{ErtsFrameLayout, NativeAbi, erts_frame_layout};
 use crate::ptab::ErtsPTabElementCommon;
+use crate::{ErtsFrameLayout, NativeAbi, Term, erts_frame_layout};
 use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::atomic::AtomicPtr;
 

@@ -24,6 +24,7 @@ pub mod erl_process_lock;
 pub mod erl_process_psd;
 pub mod erl_process_sys_task;
 pub mod erl_term;
+mod erl_vm_h;
 pub mod exc;
 mod fun;
 mod gc;
@@ -72,11 +73,21 @@ pub use copy::{
     copy_shared_perform, copy_struct, copy_struct_litopt, copy_term, copy_term_litopt,
     nc_heap_size, shallow_copyable, size_shared, store_nc,
 };
+pub use erl_bits::{erts_extracted_bitstring_size, heap_bits_size};
 pub use erl_init::{ExitMode, erts_exit, intern_erl_init_atoms, intern_erl_init_atoms_into};
 pub use erl_init_nif_atoms::{intern_erl_init_on_load_atoms, intern_erl_init_on_load_atoms_into};
 pub use erl_process_h::{
-    ERTS_STC_FLG_SHADOW_PROC, ERTS_STC_FLG_SYSTEM_PROC, ErtsPsState, ErtsPxsState, PFlags, PsFlg,
+    ERTS_STC_FLG_SHADOW_PROC, ERTS_STC_FLG_SYSTEM_PROC, ErtsPsState, ErtsPxsState,
+    ErtsRunQueueHead, ErtsSchedulerDataHead, NO_FRAME_POINTER_SHIFT, NativeAbi, PFlags, PsFlg,
     PxsFlg, StcFlags, pflags, psflg, pxsflg,
+};
+pub use erl_term::constructors::{
+    ConsHeapChain, ConsListBuilder, HeapBlockBuilder, MfaLocation, TermBuilder, Tuple3Chain,
+    TupleBuilder, make_tuple, native_record_literal_words, tuple_in,
+};
+pub use erl_vm_h::{
+    CP_WORDS, ErtsFrameLayout, FrameLayout, HAllocReservation, HeapAlloc, S_REDZONE, S_RESERVED,
+    StackWord, erts_cp_size, erts_frame_layout, s_redzone, s_reserved, set_erts_frame_layout,
 };
 pub use fun::{
     ERTS_ADDRESSV_SIZE, ERTS_NUM_CODE_IX, ERTS_SAVE_CALLS_CODE_IX, EXPORT_INFO_OFFSET,
@@ -110,16 +121,8 @@ pub use hash::{
     phash2_range, trapping_make_hash2,
 };
 pub use heap::{
-    CP_WORDS, ConsHeapChain, ConsListBuilder, DummyHeapFactory, ErlOffHeap, ErtsFrameLayout,
-    ErtsRunQueueHead, ErtsSchedulerDataHead, ErtsSignalPrivQueues, FrameLayout, HAllocReservation,
-    HeapAlloc, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark,
-    HeapFragsFactory, HeapReservation, HeapReservationState, IovecSegment, LiteralArea,
-    LiteralFragments, MfaLocation, NO_FRAME_POINTER_SHIFT, NativeAbi, NifCallSaved, OffHeapThing,
-    ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory,
-    TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, erts_cp_size,
-    erts_debug_foreach_off_heap, erts_extracted_bitstring_size, erts_frame_layout, flat_key_cmp,
-    heap_bits_size, make_tuple, move_literal_entries, native_record_literal_words, s_redzone,
-    s_reserved, set_erts_frame_layout, tuple_in,
+    LiteralArea, NifCallSaved, OffHeapThing, ProcessHeap, TemporaryHeap, TemporaryTermBuffer,
+    VecHeap, erts_debug_foreach_off_heap, move_literal_entries,
 };
 pub use identity::{Identity, RefKind};
 pub use index_table::{
@@ -129,6 +132,14 @@ pub use internal_hash::{immediate_internal_hash, internal_hash, internal_salted_
 pub use literal::{
     ErtsLiteralArea, LiteralAreaOwner, LiteralAreas, copy_literal_areas, is_literal_address,
     literal_area,
+};
+pub use message::heap_factory::{
+    HeapFactory, HeapFactoryBuilder, HeapFactoryMark, HeapReservation, HeapReservationState,
+};
+pub use message::{ErlOffHeap, ErtsSignalPrivQueues};
+pub use raw::IovecSegment;
+pub use raw::heap_frag::{
+    DummyHeapFactory, HeapFragsFactory, LiteralFragments, TemporaryHeapFactory,
 };
 pub use raw::writable_bytes_mut;
 pub use raw::{ErtsCodePtr, cp_val, is_cp, make_cp};
@@ -143,7 +154,7 @@ pub use node_table::{
     erts_node_table_info, node_tab_delete_delay, set_node_tab_delete_delay, try_delete_node,
 };
 pub use ops::{
-    cmp, cmp_compound, cmp_exact, exact_eq, exact_eq_after_word_mismatch, flat_size,
+    cmp, cmp_compound, cmp_exact, exact_eq, exact_eq_after_word_mismatch, flat_key_cmp, flat_size,
     integer_magnitude_cmp, loose_eq, size_object, size_object_litopt, small_add, small_mul,
     small_sub, term_contains,
 };

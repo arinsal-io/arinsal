@@ -48,7 +48,7 @@ impl crate::erl_ptab::ErtsPTab {
                     let _lookup = LookupScope::enter();
                     // SAFETY: the table holds the element reference through the delay, or
                     // until the caller releases the write lock for a ptab list scan.
-                    unsafe { crate::ProcRef::with_borrowed(raw, &mut *f) };
+                    unsafe { crate::ProcRef::with_borrowed(raw.cast(), &mut *f) };
                     visited += 1;
                 }
                 pix += 1;

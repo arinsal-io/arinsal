@@ -6,7 +6,6 @@
 //! the port; the port is put on its run queue and a normal scheduler runs its tasks with
 //! the port lock held (the scheduler executes port entries between processes).
 
-use arinsal_erts_process::proc_list::{ErtsProcListEntry as ProcListEntry, ProcPtr};
 use arinsal_thr_progress::erts_thr_progress_unmanaged_delay;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -272,7 +271,7 @@ fn trace_imm_drv_call_proc(c_p: &crate::CP<'_>, what: arinsal_term::Atom, active
 /// `prt->suspended`.
 // Port of erts/emulator/beam/erl_port.h (`ErtsProcList *suspended` in `struct _erl_drv_port`),
 // OTP-29.1.1.
-pub type SuspendedProcs = arinsal_erts_process::proc_list::ErtsProcList<ProcPtr>;
+pub type SuspendedProcs = crate::ErtsProcList;
 
 /// What `sched.mtx` guards: `taskq.in`, `taskq.local.busy.nosuspend` and `prt->suspended`.
 #[derive(Default)]
@@ -776,7 +775,7 @@ impl Port {
     /// Port of erts/emulator/beam/io.c:519 (erts_save_suspend_process_on_port): store the
     /// element `create` makes for the process (`erts_proclist_create(process)`) last on
     /// `prt->suspended`; `false` when the port is no longer busy.
-    pub fn save_suspend_process(&self, create: impl FnOnce() -> ProcListEntry<ProcPtr>) -> bool {
+    pub fn save_suspend_process(&self, create: impl FnOnce() -> crate::ErtsProcListEntry) -> bool {
         let mut inq = self.sched_queues();
         let flags = self.sched_flags_acq();
         let saved = flags & PTS_FLGS_BUSY != 0 && flags & PTS_FLG_EXIT == 0;

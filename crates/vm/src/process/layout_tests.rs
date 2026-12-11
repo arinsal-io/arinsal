@@ -6,7 +6,10 @@ fn envelope() -> super::MessageNode {
     let mut frag = arinsal_term::message::NodeFragment::new_message_buffer(2);
     let term = TermBuilder::new(&mut frag.fragment_mut()).tuple(&[Term::small(17).unwrap()]);
     let mut mp = Message::from_message_buffer(frag);
-    mp.message_words_mut().term = term;
+    // TERM and TOKEN as erts_queue_message stores them.
+    let words = mp.message_words_mut();
+    words.term = term;
+    words.set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
     mp
 }
 
@@ -29,9 +32,12 @@ fn reply_heap_allocation_uses_main_lock_and_queue_mode() {
                     0
                 };
                 let (mut mp, mut hp) = crate::erts_alloc_message_heap(receiver, &mut rp_locks, 3);
-                hp.build(&mut mp, 3, |heap| {
+                let msg = hp.build(&mut mp, 3, |heap| {
                     TermBuilder::new(heap).tuple2(Term::NIL, Term::NIL)
                 });
+                // The message is freed unqueued: its term is set first, as every erts path
+                // does before erts_cleanup_messages.
+                mp.message_words_mut().term = msg;
                 (
                     mp.heap_fragment().is_some(),
                     mp.message_words().has_heap_frag(),
@@ -528,4 +534,22 @@ fn sig_qs_fields_are_at_their_exported_offsets() {
     }
     assert_eq!(queue.len(), 1);
     queue.clear();
+}
+
+/// erl_message.h `ERTS_INIT_MESSAGE`: a new message has TERM = TOKEN = `THE_NON_VALUE` and
+/// FROM = `NIL`, with and without an inline fragment.
+#[test]
+fn erts_alloc_message_initialises_as_erts_init_message() {
+    crate::nif_test_support::start_nif_test_scheduler();
+    for sz in [0, 4] {
+        let mut mp = crate::erts_alloc_message(sz);
+        let words = mp.message_words();
+        assert_eq!(
+            (words.term, words.token, words.combined()),
+            (Term::NON_VALUE, Term::NON_VALUE, sz != 0)
+        );
+        assert_eq!(mp.from(), Term::NIL);
+        // Freed unqueued: `m[0] = NIL` first, as erts_factory_undo does.
+        mp.message_words_mut().term = Term::NIL;
+    }
 }

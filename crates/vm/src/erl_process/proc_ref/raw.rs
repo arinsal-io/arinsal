@@ -499,7 +499,7 @@ impl ProcStatic {
 
     /// `erts_code_purger = proc;`. The static keeps the reference for the emulator lifetime.
     pub(crate) fn set(&self, process: ProcRef) {
-        let old = self.0.swap(process.into_raw().cast(), Ordering::Release);
+        let old = self.0.swap(process.into_raw(), Ordering::Release);
         assert!(old.is_null(), "system process pointer set twice");
     }
 
@@ -578,11 +578,11 @@ impl ProcRef {
     ///
     /// # Safety
     ///
-    /// `raw` came from `ProcRef::into_raw` and its reference was not taken back before.
-    pub unsafe fn from_raw(raw: *mut ()) -> Self {
+    /// `raw` retains one process reference transferred by the caller and not yet taken back.
+    pub unsafe fn from_raw(raw: *mut Process) -> Self {
         Self {
-            // SAFETY: `into_raw` returned a non-null process address.
-            process: unsafe { NonNull::new_unchecked(raw.cast()) },
+            // SAFETY: a retained process reference names a non-null allocation.
+            process: unsafe { NonNull::new_unchecked(raw) },
         }
     }
 
@@ -592,10 +592,10 @@ impl ProcRef {
     ///
     /// The caller must keep `raw` alive for `f`, for example through thread progress when the
     /// address came from a process table slot.
-    pub(crate) unsafe fn with_borrowed<R>(raw: *mut (), f: impl FnOnce(&Self) -> R) -> R {
+    pub(crate) unsafe fn with_borrowed<R>(raw: *mut Process, f: impl FnOnce(&Self) -> R) -> R {
         let borrowed = ManuallyDrop::new(Self {
             // SAFETY: the caller retains the process, and this borrow leaves refc alone.
-            process: unsafe { NonNull::new_unchecked(raw.cast()) },
+            process: unsafe { NonNull::new_unchecked(raw) },
         });
         f(&borrowed)
     }
@@ -626,7 +626,7 @@ impl ProcPtr {
     // Port of erts/emulator/beam/erl_process.c (erts_schedule returns p), OTP-29.1.1.
     #[inline(always)]
     pub(crate) fn task_ptr(self) -> *mut crate::Process {
-        self.process.as_ptr().cast()
+        self.process.as_ptr()
     }
 }
 
@@ -671,7 +671,7 @@ impl<'a> CP<'a> {
     // Port of erts/emulator/beam/erl_process.c (erts_send_local_spawn_reply), OTP-29.1.1.
     pub(crate) fn with_proc_ref<R>(&self, body: impl FnOnce(&ProcRef) -> R) -> R {
         // SAFETY: the MAIN-locked process allocation remains live for this call.
-        unsafe { ProcRef::with_borrowed(self.as_ptr().cast(), body) }
+        unsafe { ProcRef::with_borrowed(self.as_ptr(), body) }
     }
 
     /// The live process address under the main lock, never null.
@@ -1045,7 +1045,7 @@ pub(crate) fn with_slot_managed_word<R>(
     // SAFETY: `erts_proc().process_slots` points into its owned, contiguous pointer table;
     // `pix` is masked by the table's `pix_mask`, and thread progress keeps the table and slot
     // allocation alive for this managed lookup.
-    let raw = unsafe { &*slot }.load(Ordering::Acquire);
+    let raw = unsafe { &*slot }.load(Ordering::Acquire).cast::<Process>();
     if raw.is_null() {
         return None;
     }
@@ -1686,7 +1686,7 @@ pub(crate) fn release_process(data: *mut ()) {
     // SAFETY: `data` is the process address of the table slot's reference, which the ptab
     // delete left with the process and erts_proc_exit_free hands over once; this later op
     // runs once, after every managed thread passed a progress point.
-    drop(unsafe { super::ProcRef::from_raw(data) });
+    drop(unsafe { super::ProcRef::from_raw(data.cast()) });
 }
 
 #[cfg(all(test, debug_assertions))]

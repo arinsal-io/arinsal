@@ -22,7 +22,7 @@
 use arinsal_erts_process::unique;
 use arinsal_term::Term;
 use arinsal_term::message::{OwnedSignal, sigtag};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit, offset_of};
@@ -149,7 +149,7 @@ pub struct MonLnkNode {
 #[repr(C)]
 union MonitorOther {
     item: Term,
-    ptr: NonNull<()>,
+    ptr: ManuallyDrop<Cell<*mut ()>>,
 }
 
 impl MonLnkNode {
@@ -2011,15 +2011,22 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
         (flags & node_flag::TAG != 0).then(|| raw::monitor_tag::<I, O, S>(self.node, flags).term())
     }
 
-    /// Publish the tagged monitor's saved term in a DOWN under the receiver's MAIN lock.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (save_heap_frag_eterm), OTP-29.1.1.
-    pub fn take_down_tag(self) -> (Term, Option<arinsal_term::message::NodeFragment>) {
+    /// `tag_storage` of a tagged monitor (`ERTS_ML_FLG_TAG`): `&mdep->heap[0]` of an extended
+    /// monitor, else `&mdtp->heap[0]` (`ErtsMonitorDataTagHeap`); `save_heap_frag_eterm` moves
+    /// the tag out of it into the DOWN message.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_to_down_message, tag_storage),
+    // OTP-29.1.1.
+    pub fn tag_storage(self) -> &'a arinsal_term::message::HeapFragmentTerm {
         let flags = self.flags();
-        if flags & node_flag::TAG != 0 {
-            raw::monitor_tag::<I, O, S>(self.node, flags).take()
-        } else {
-            (Term::atom(arinsal_term::atoms::DOWN), None)
-        }
+        debug_assert!(flags & node_flag::TAG != 0);
+        raw::monitor_tag::<I, O, S>(self.node, flags)
+    }
+
+    /// `&mdep->u.name` of an extended monitor: the registered name, or the reply tag of a
+    /// pending spawn (erl_monitor_link.c erts_monitor_create, `pending_flag`).
+    pub fn name_storage(self) -> &'a arinsal_term::message::HeapFragmentTerm {
+        debug_assert!(self.flags() & node_flag::EXTENDED != 0);
+        raw::monitor_ext_name::<I, O, S>(self.node)
     }
 
     /// Copy the tagged monitor's saved term without removing it, for persistent monitors
@@ -2080,10 +2087,6 @@ impl<'a, I: MonitorDataPart, O: MonitorDataPart, S> MonitorRef<'a, I, O, S> {
 
     pub fn set_item(self, result: Term) {
         raw::set_spawn_result::<I, O, S>(self.node, result);
-    }
-
-    pub fn reset_waiter(self) {
-        raw::reset_spawn_waiter::<I, O, S>(self.node);
     }
 
     /// Origin-side classification from the monitor type and endpoint.

@@ -1814,7 +1814,7 @@ fn con_monitor_link_seq_cleanup(sched: usize, mut cleanup: raw::CmlCleanup) {
                     .as_mut()
                     .expect("detached mld")
                     .pend_spawn_exit_foreach_delete_yielding(cursor, reds, |monitor, _| {
-                        emon::dist_pend_spawn_exit_connection_down(scheduler, monitor)
+                        emon::dist_pend_spawn_exit_connection_down(monitor)
                     });
                 if remaining > 0 {
                     cleanup_state.dist.take().expect("detached mld").release();
@@ -2327,10 +2327,8 @@ fn dist_pend_spawn_exit_save_child_result(result: Term, reference: Term, dist: M
                         // The terminating parent is waiting for this signal: store the
                         // child's pid and resume the parent if it has suspended.
                         let target = spawn_target(monitor);
-                        if is_pending(target.target()) {
-                            target.set_item(result);
-                        }
-                        resume = raw::swap_spawn_waiter(target, None);
+                        resume = raw::spawn_waiter(target);
+                        target.set_item(result);
                         true
                     }
                 }
@@ -2349,14 +2347,13 @@ fn dist_pend_spawn_exit_save_child_result(result: Term, reference: Term, dist: M
             Term::NIL,
             None,
         );
+        raw::set_spawn_waiter(target.view(), None);
         origin.set_dist(dist);
         drop(origin);
         new_mdp = Some(target);
     }
-    if let Some(proc) = resume
-        && let Some(scheduler) = crate::erl_process::erts_scheduler_if_started()
-    {
-        scheduler.erts_resume_process(proc);
+    if let Some(proc) = resume {
+        crate::erl_process::resume_process(&proc);
     }
     drop(new_mdp);
 }
@@ -2397,55 +2394,6 @@ pub(crate) fn spawn_request_abandon(p: &mut crate::CP<'_>, id: Term) -> bool {
         };
     }
     true
-}
-
-/// The reply tag in the shared data `info` of a pending-spawn monitor (`mdep->u.name`).
-pub(crate) fn spawn_reply_tag_of(info: crate::proc_create::ProcessMonitorRef<'_>) -> Term {
-    info.reply_tag()
-        .unwrap_or(Term::atom(arinsal_term::atoms::SPAWN_REPLY))
-}
-
-/// The `{Tag, Ref, error, Reason}` message of a pending-spawn monitor whose connection went
-/// down. `state` is `c_p->state`.
-///
-/// Port of erts/emulator/beam/erl_proc_sig_queue.c:4864-4900 (convert_to_down_message for a
-/// spawn-pending monitor), OTP-29.1.1.
-pub(crate) fn spawn_down_message(
-    p: &mut crate::CP<'_>,
-    state: arinsal_term::PsFlg,
-    info: crate::proc_create::ProcessMonitorRef<'_>,
-    reference: Term,
-    reason: Term,
-) -> crate::process::MessageNode {
-    fn build<H: arinsal_term::HeapAlloc + ?Sized>(
-        heap: &mut H,
-        tag: Term,
-        reference: Term,
-        reason: Term,
-    ) -> Term {
-        let tag = arinsal_term::copy_term(tag, heap);
-        let reference = arinsal_term::copy_term(reference, heap);
-        TermBuilder::new(heap).tuple4(
-            tag,
-            reference,
-            Term::atom(arinsal_term::atoms::ERROR),
-            reason,
-        )
-    }
-    let tag = spawn_reply_tag_of(info);
-    // hsz = 5 (4-tuple) + reference, plus the tag.
-    let hsz = 5 + arinsal_term::size_object(reference) + arinsal_term::size_object(tag);
-    // `mp = erts_alloc_message_heap(c_p, &locks, hsz, &hp, &ohp)`, MAIN held.
-    let c_p = p.proc_ptr();
-    let mut locks = crate::ERTS_PROC_LOCK_MAIN;
-    let mut state = state;
-    let (mut mp, mut hp) =
-        crate::erl_message::erts_alloc_message_heap_state(&c_p, &mut state, &mut locks, hsz);
-    let msg = hp.build(&mut mp, hsz, |heap| build(heap, tag, reference, reason));
-    drop(hp);
-    // `ERL_MESSAGE_TERM(mp) = TUPLE4(hp, tag, ref, am_error, reason)`.
-    mp.message_words_mut().term = msg;
-    mp
 }
 
 /// `erts_dist_pend_spawn_exit_delete(&mdp->u.target)`: take the target half of `origin` out of
@@ -2549,7 +2497,7 @@ pub(crate) fn pend_spawn_exit_parent_setup(origin: &crate::proc_create::ProcessM
     let Some(target_half) = dist.monitor_delete_other(origin) else {
         return false;
     };
-    target.reset_waiter();
+    raw::set_spawn_waiter(target, None);
     let mut target_half = Some(target_half);
     loop {
         let found = dist.with_pend_spawn_exit(|tree: &mut crate::proc_create::MonitorTree| {
@@ -2625,10 +2573,8 @@ pub(crate) fn proc_exit_handle_pend_spawn_monitors(
             Ok(tree.remove(id))
         } else {
             // `mdp->u.target.other.ptr = c_p; erts_suspend(c_p, ...)`.
+            raw::set_spawn_waiter(target, Some(process));
             process.erts_suspend();
-            let waiter = crate::SuspendedProcess::retain(&process);
-            let old = raw::swap_spawn_waiter(target, Some(waiter));
-            debug_assert!(old.is_none(), "one suspend per pending-spawn wait");
             Err(())
         }
     });

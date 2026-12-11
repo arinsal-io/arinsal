@@ -725,9 +725,7 @@ pub(crate) fn set_save_end(p: &mut crate::CP<'_>) {
 fn suspend_on_busy(p: &mut crate::CP<'_>, handle: Port, drv: &crate::drv::Port) -> bool {
     let probe = p.proc_ptr();
     let suspended = probe.erts_suspend_on_busy_port(|| {
-        drv.save_suspend_process(|| {
-            crate::erts_proclist_to_port(crate::erts_proclist_create(&probe.erts_proc_inc_refc()))
-        })
+        drv.save_suspend_process(|| crate::erts_proclist_create(&probe.erts_proc_inc_refc()))
     });
     if suspended {
         let pid = p.process().self_pid().expect("c_p has a pid");
@@ -762,10 +760,7 @@ pub(crate) fn driver_report_exit(handle: Port, id: Term, status: i64) {
         let trace_send = crate::trace::is_port_handle_traced_fl(&handle, crate::trace::SEND);
         let mut rp_locks = 0;
         let (mut mp, mut hp) = if trace_send {
-            (
-                crate::erl_message::in_message_fragment(6, false),
-                crate::MessageHp::InMessage,
-            )
+            crate::erl_message::in_message_fragment(6, false)
         } else {
             crate::erts_alloc_message_heap(receiver, &mut rp_locks, 6)
         };
@@ -1826,16 +1821,7 @@ pub(crate) fn print_port_info(p: Port, to: &mut impl std::io::Write) {
             erts_printf_buf(to, b"Suspended: ");
             // erts_proclist_dump
             for plp in suspended.iter() {
-                match &plp.u {
-                    crate::erl_process::proc_list::ErtsProcListU::Pid(pid) => {
-                        print(to, Pid::from_data(*pid).into());
-                    }
-                    crate::erl_process::proc_list::ErtsProcListU::P(q) => {
-                        let q = crate::erl_process::ProcPtr::from_ptr(q.as_ptr().cast())
-                            .expect("a suspended process");
-                        print(to, q.process().pid().into());
-                    }
-                }
+                print(to, crate::erts_proclist_pid(plp).into());
             }
             erts_printf_buf(to, b"\n");
         }

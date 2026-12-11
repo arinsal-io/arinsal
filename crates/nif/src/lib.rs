@@ -362,7 +362,7 @@ const MIN_HEAP_FRAG_SZ: usize = 200;
 #[repr(C)]
 pub(crate) struct EnvHeap {
     /// The address of the process allocation, whose heap fields form its prefix.
-    proc: *mut c_void,
+    proc: *mut ProcessHeap,
     hp: *mut u64,
     hp_end: *mut u64,
     heap_frag: *mut arinsal_term::message::HeapFragment,
@@ -382,11 +382,11 @@ impl EnvHeap {
 
     pub(crate) fn proc_mut(&mut self) -> &mut ProcessHeap {
         // SAFETY: `erts_pre_nif` ties `proc` to the running process for the whole callback.
-        deref_mut(self.proc.cast())
+        deref_mut(self.proc)
     }
     fn proc_ref(&self) -> &ProcessHeap {
         // SAFETY: `erts_pre_nif` ties `proc` to the running process for the whole callback.
-        deref(self.proc.cast())
+        deref(self.proc)
     }
     /// Port of erts/emulator/beam/erl_nif.c:207-215 (alloc_heap), OTP-29.1.1.
     #[inline(always)]
@@ -546,7 +546,7 @@ pub struct ErlNifEnv {
     /// `exception_thrown`: `enif_raise_exception` left the reason in `env->proc->fvalue`.
     exception_thrown: bool,
     /// `env->tracee`, a borrowed Process pointer for the duration of a tracer callback.
-    tracee: *const c_void,
+    tracee: *const ProcessHeap,
     /// The process's exit state after `erts_post_nif`.
     pub exiting: bool,
 }
@@ -574,10 +574,10 @@ impl ErlNifEnv {
 
     fn new(
         mod_nif: *const ErtsModuleNif,
-        proc: *mut c_void,
+        proc: *mut ProcessHeap,
         hp: *mut u64,
         hp_end: *mut u64,
-        tracee: *const c_void,
+        tracee: *const ProcessHeap,
     ) -> Self {
         Self {
             mod_nif,
@@ -676,7 +676,7 @@ impl NifMessageEnv {
         Self::with_module(ptr::null(), ptr::null())
     }
 
-    fn with_module(mod_nif: *const ErtsModuleNif, tracee: *const c_void) -> Self {
+    fn with_module(mod_nif: *const ErtsModuleNif, tracee: *const ProcessHeap) -> Self {
         let phony_proc = ProcessHeap::nif_phony_process();
         let top = phony_proc.abi.htop;
         let env = ErlNifEnv::new(mod_nif, ptr::null_mut(), top, top, tracee);
@@ -685,7 +685,7 @@ impl NifMessageEnv {
 
     /// Set `env->proc` after the message environment has reached its callback address.
     pub fn env(&mut self) -> &mut ErlNifEnv {
-        self.env.heap.proc = ptr::from_mut(&mut *self.phony_proc).cast();
+        self.env.heap.proc = ptr::from_mut(&mut *self.phony_proc);
         &mut self.env
     }
 }
@@ -705,7 +705,7 @@ impl Drop for NifMessageEnv {
 }
 
 /// `ErlNifEnv.tracee`, or NULL when this is an ordinary NIF environment.
-pub fn env_tracee(env: *mut ErlNifEnv) -> *const c_void {
+pub fn env_tracee(env: *mut ErlNifEnv) -> *const ProcessHeap {
     if env.is_null() {
         ptr::null()
     } else {
@@ -961,7 +961,7 @@ impl ErtsModuleNif {
     pub fn call_noproc(
         &self,
         (fptr, argv, argc): (NifFn, *const Term, usize),
-        tracee: *const c_void,
+        tracee: *const ProcessHeap,
     ) -> Term {
         let mut message = NifMessageEnv::with_module(self, tracee);
         let env = message.env();

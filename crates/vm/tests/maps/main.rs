@@ -9,6 +9,7 @@ mod common;
 mod erl_map_port;
 mod hamt_hot_differential;
 mod key_order;
+mod map_words;
 mod maps;
 mod merge;
 mod merge_dispatch;

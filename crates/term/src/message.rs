@@ -11,6 +11,7 @@ use std::alloc::Layout;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+pub(crate) mod heap_factory;
 #[allow(unsafe_code)]
 mod raw;
 
@@ -22,12 +23,90 @@ pub use raw::{
     init_inline_message_fragment, into_message_buffer,
 };
 
-use crate::heap::{ErlOffHeap, HeapAlloc, link_magic_thing, link_node_thing};
+use crate::erl_proc_sig_queue::ErtsRecvMarkerBlock;
+use crate::erl_vm_h::hrelease_bump;
+use crate::heap::{link_magic_thing, link_node_thing};
 pub use crate::raw::heap_frag::ErlHeapFragment as HeapFragment;
 use crate::raw::heap_frag::{HeapFrag, MbufList};
-use crate::{Node, Term};
+use crate::{HeapAlloc, Node, Term};
 use arinsal_alloc::typed::ErtsAlcType;
 use std::num::NonZeroUsize;
+
+/// Off-heap list of a process or heap fragment (`p->off_heap`).
+///
+/// Port of erts/emulator/beam/erl_message.h (`ErlOffHeap`), OTP-29.1.1.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ErlOffHeap {
+    /// `off_heap.first`: head of the refc binary / fun / ref chain.
+    pub first: usize,
+    /// `off_heap.overhead`: administrative overhead used to force GC.
+    pub overhead: u64,
+}
+
+/// Private signal queues of a process (`p->sig_qs`).
+///
+/// The links are erts' `ErtsMessage *` / `ErtsMessage **`: the inner queue runs from `first`
+/// with `last` naming the `next` word of its last node (or `&first`), the middle queue the
+/// same from `cont`/`cont_last`. The fields are reached under MAIN by the owner, which
+/// anchors `last`/`save`/`cont_last` in place once the process struct stops moving
+/// (erl_create_process), so the struct is neither `Copy` nor `Clone`.
+///
+/// Port of erts/emulator/beam/erl_message.h (`ErtsSignalPrivQueues`), OTP-29.1.1.
+#[repr(C)]
+pub struct ErtsSignalPrivQueues {
+    /// Inner queue (`sig_qs.first`).
+    pub first: Option<NonNull<ErtsMessageRef>>,
+    /// Inner queue (`sig_qs.last`): points at the last `next` field.
+    pub last: InqField,
+    /// Inner queue (`sig_qs.save`): the `next` field a receive looks at.
+    pub save: InqField,
+    /// Inner queue (`sig_qs.mq_len`).
+    pub mq_len: isize,
+    /// Middle queue (`sig_qs.cont`).
+    pub cont: Option<NonNull<ErtsMessageRef>>,
+    /// Middle queue (`sig_qs.cont_last`).
+    pub cont_last: InqField,
+    /// `sig_qs.nmsigs.next`.
+    pub nmsigs_next: InqField,
+    /// `sig_qs.nmsigs.last`.
+    pub nmsigs_last: InqField,
+    /// `sig_qs.mlenoffs`.
+    pub mlenoffs: isize,
+    /// `sig_qs.recv_mrk_blk`.
+    pub recv_mrk_blk: *mut ErtsRecvMarkerBlock,
+    /// `sig_qs.flags`.
+    pub flags: u32,
+    _pad_flags: u32,
+}
+
+impl Default for ErtsSignalPrivQueues {
+    fn default() -> Self {
+        Self {
+            first: None,
+            last: InqField::NULL,
+            save: InqField::NULL,
+            mq_len: 0,
+            cont: None,
+            cont_last: InqField::NULL,
+            nmsigs_next: InqField::NULL,
+            nmsigs_last: InqField::NULL,
+            mlenoffs: 0,
+            recv_mrk_blk: std::ptr::null_mut(),
+            flags: 0,
+            _pad_flags: 0,
+        }
+    }
+}
+
+impl ErtsSignalPrivQueues {
+    /// `FS_OFF_HEAP_MSGQ`: the requested queue mode is off-heap.
+    pub const FS_OFF_HEAP_MSGQ: u32 = 1 << 0;
+    /// `FS_ON_HEAP_MSGQ`: the requested queue mode is on-heap.
+    pub const FS_ON_HEAP_MSGQ: u32 = 1 << 1;
+    /// `FS_OFF_HEAP_MSGQ_CHNG`: a thread-progress operation or its signal is pending.
+    pub const FS_OFF_HEAP_MSGQ_CHNG: u32 = 1 << 2;
+}
 
 /// The tag word of a signal node (`ErtsSignalCommon.tag`) and its parts.
 ///
@@ -568,7 +647,7 @@ impl<'a> InlineHeapAlloc<'a> {
 impl HeapAlloc for InlineHeapAlloc<'_> {
     fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
         let base = self.words.as_ptr().cast();
-        crate::heap::hrelease_bump(base, &mut self.used, endp, ptr);
+        hrelease_bump(base, &mut self.used, endp, ptr);
     }
     fn allocator_identity(&self) -> usize {
         self.words.as_ptr() as usize
@@ -2005,6 +2084,24 @@ pub struct FragmentMut<'a> {
     _node: PhantomData<&'a mut ()>,
 }
 
+impl<'a> FragmentMut<'a> {
+    /// The fragment at `header` that a message allocation returned as its `*hpp`
+    /// (`erts_message_to_heap_frag(mp)` in erts_alloc_message_heap_state), kept by the caller
+    /// until it has built the message there.
+    ///
+    /// Contract: `header` is the inline fragment or a `data.heap_frag` fragment of a live
+    /// message the caller owns exclusively, not otherwise used while the handle is.
+    // Port of erts/emulator/beam/erl_message.c (erts_try_alloc_message_on_heap,
+    // in_message_fragment `*hpp`), OTP-29.1.1.
+    #[inline(always)]
+    pub fn of_message_hp(header: NonNull<HeapFragment>) -> Self {
+        Self {
+            header,
+            _node: PhantomData,
+        }
+    }
+}
+
 impl FragmentMut<'_> {
     /// Words allocated so far (`used_size`).
     pub fn used(&mut self) -> usize {
@@ -2071,7 +2168,7 @@ impl HeapAlloc for FragmentMut<'_> {
     // Port of erts/emulator/beam/erl_message.c (factory hp before trim_and_close), OTP-29.1.1.
     fn hrelease(&mut self, endp: *mut u64, ptr: *mut u64) {
         let base = self.as_ptr();
-        crate::heap::hrelease_bump(base, &mut self.fragment().used_size, endp, ptr);
+        hrelease_bump(base, &mut self.fragment().used_size, endp, ptr);
     }
 
     fn link_bin_ref(

@@ -1,6 +1,6 @@
 // Port of erts/emulator/beam/erl_bif_persistent.c (active table and later ops), OTP-29.1.1.
 
-use crate::ProcRef;
+use crate::{ProcPtr, ProcRef};
 use arinsal_alloc::ethread::{ErtsMtx, EthrMutexGuard};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_pterm::{
@@ -99,22 +99,10 @@ impl UpdateQueueItem {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Updater(NonNull<()>);
-
-// SAFETY: the permission mutex protects this identity. Only the later op uses the owned
-// reference after suspend_updater increments its count.
-unsafe impl Send for Updater {}
-
-impl Updater {
-    pub(super) fn new(address: *mut ()) -> Self {
-        Self(NonNull::new(address).expect("updater process"))
-    }
-
-    pub(super) fn take_suspended(self) -> ProcRef {
-        // SAFETY: suspend_updater saved a counted reference in this updater pointer.
-        unsafe { ProcRef::from_raw(self.0.as_ptr()) }
-    }
+// Port of erts/emulator/beam/erl_bif_persistent.c (release_update_permission), OTP-29.1.1.
+pub(super) fn take_suspended_updater(updater: ProcPtr) -> ProcRef {
+    // SAFETY: suspend_updater retained the reference that the later op takes under the mutex.
+    unsafe { ProcRef::from_raw(updater.task_ptr()) }
 }
 
 pub(super) fn trap_table() -> TableRef {

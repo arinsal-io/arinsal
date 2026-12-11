@@ -1066,7 +1066,10 @@ mod tests {
         process.msgq().push_back_term(first);
         process.c_p().prio_item_added(super::PrioItemType::Link);
         let mut node = crate::erts_alloc_message(0);
-        node.message_words_mut().term = exit;
+        // handle_exit_signal: the EXIT message of a signal without a token.
+        let words = node.message_words_mut();
+        words.term = exit;
+        words.set_token(Term::NIL);
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
         process.c_p().insert_prio_message(node);
         {
@@ -1103,7 +1106,10 @@ mod tests {
         process.msgq().push_back_term(first);
         process.c_p().prio_item_added(super::PrioItemType::Link);
         let mut node = crate::erts_alloc_message(0);
-        node.message_words_mut().term = exit;
+        // handle_exit_signal: the EXIT message of a signal without a token.
+        let words = node.message_words_mut();
+        words.term = exit;
+        words.set_token(Term::NIL);
         node.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
         process.c_p().insert_prio_message(node);
         {

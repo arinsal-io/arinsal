@@ -1,14 +1,14 @@
 //! Port of erts/emulator/beam/copy.c, OTP-29.1.1.
 use super::{OffHeapHeader, load_at as load, store_at as store};
 use crate::heap::{
-    ErlOffHeap, OffHeapKind, OffHeapThing, link_magic_thing, link_node_thing, off_heap_node_kind,
+    OffHeapKind, OffHeapThing, link_magic_thing, link_node_thing, off_heap_node_kind,
 };
 use crate::literal::LiteralAreas;
 use crate::raw::DEF_WSTACK_SIZE;
 use crate::raw::estack::{DEF_EQUEUE_SIZE, ErtsEQueue, ErtsEStack, InfoArray};
 use crate::{
-    ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, FUN, HEAP_BITS, HeapAlloc, MAP,
-    Node, RECORD, REF, SUB_BITS, Term, size_object,
+    ARITY, BIN_REF, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, ErlOffHeap, FUN, HEAP_BITS,
+    HeapAlloc, MAP, Node, RECORD, REF, SUB_BITS, Term, size_object,
 };
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};

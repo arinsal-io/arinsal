@@ -70,7 +70,7 @@ static COMMITTER_STATE: CommitterState = CommitterState {
 };
 
 struct CommitterState {
-    stager: AtomicPtr<()>,
+    stager: AtomicPtr<Process>,
     barrier: crate::code_ix::ErtsCodeBarrier,
 }
 

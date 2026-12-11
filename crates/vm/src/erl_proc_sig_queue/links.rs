@@ -4,7 +4,7 @@ use super::handle::erts_proc_sig_new_unlink_id;
 use crate::erl_message;
 use crate::process::*;
 use crate::{Event, Pid, Process, Signal};
-use arinsal_term::{Atom, Term, TermBuilder, size_object};
+use arinsal_term::{Atom, Term, TermBuilder};
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2629-2670 (erts_proc_sig_send_unlink),
 // OTP-29.1.1.
@@ -174,7 +174,9 @@ impl crate::CP<'_> {
                 TermBuilder::new(heap).tuple2(nodedown, node)
             });
             drop(hp);
-            message.message_words_mut().term = msg;
+            let words = message.message_words_mut();
+            words.term = msg;
+            words.set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
             message.set_from(from);
             messages.prepend_message_node(message);
         }
@@ -287,20 +289,21 @@ impl crate::CP<'_> {
         self.proc_ptr()
             .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
         if tagged {
-            let (tag, buffer) = self
+            // Port of erl_proc_sig_queue.c:6414-6426, OTP-29.1.1: `tpl[1] =
+            // save_heap_frag_eterm(c_p, sig, tag_storage)`. Priority receive markers and
+            // tracing inspect the original DOWN tuple before this store.
+            let (tag, hfrag) = self
                 .monitors_mut()
                 .get(reference)
                 .expect("the origin remains active under MAIN")
                 .info()
-                .take_down_tag();
-            // Port of erl_proc_sig_queue.c:6414-6426, OTP-29.1.1. Priority receive
-            // markers and tracing inspect the original DOWN tuple before this store.
+                .tag_storage()
+                .take();
+            save_heap_frag(self.heap_mut(), signal, hfrag);
             self.msgq().with_message_at(field, |_, fragment| {
-                let mut fragment = fragment.expect("prepared DOWN fragment");
-                if let Some(buffer) = buffer {
-                    fragment.attach_message_buffer(buffer);
-                }
-                fragment.set_down_tag(data.message, tag);
+                fragment
+                    .expect("prepared DOWN fragment")
+                    .set_down_tag(data.message, tag);
             });
         }
         let origin = self
@@ -328,99 +331,141 @@ impl crate::CP<'_> {
         reason: Term,
         traced: bool,
     ) -> (i32, bool) {
-        let state = self.proc_ptr().proc_state().read_nob();
+        use crate::monitor_link::node_flag;
+        // The reason is `mdp->u.target.other.item`; a boxed reason travels in a GEN_EXIT
+        // signal instead (convert_prepared_down_message).
+        debug_assert!(reason.is_immed());
         let reference = origin.reference_term();
-        let priority = origin.flags() & crate::monitor_link::node_flag::PRIO_ML != 0;
-        if origin.spawn_pending() {
-            // Port of erts/emulator/beam/erl_proc_sig_queue.c:4864-4900
-            // (convert_to_down_message, ERTS_ML_FLG_SPAWN_PENDING), OTP-29.1.1: the
-            // connection of a pending spawn request broke; the signal becomes the
-            // `{Tag, Ref, error, Reason}` spawn reply unless the operation was abandoned or
-            // error messages are off. The target half already left the connection.
-            use crate::monitor_link::node_flag;
+        let priority = origin.flags() & node_flag::PRIO_ML != 0;
+        let c_p = self.proc_ptr();
+        let mut locks = crate::process_lock::ERTS_PROC_LOCK_MAIN;
+        let mut cnt = 0;
+        let mut mp = if origin.spawn_pending() {
+            // Port of erts/emulator/beam/erl_proc_sig_queue.c:4864-4910
+            // (ERTS_ML_FLG_SPAWN_PENDING), OTP-29.1.1: the connection of a pending spawn
+            // request broke; the signal becomes the `{Tag, Ref, error, Reason}` spawn reply
+            // unless the operation was abandoned or error messages are off. The target half
+            // already left the connection.
             if origin.flags() & (node_flag::SPAWN_ABANDONED | node_flag::SPAWN_NO_EMSG) != 0 {
                 return (1, false);
             }
-            let message =
-                crate::dist::spawn_down_message(self, state, origin.info(), reference, reason);
-            self.push_converted_message(
-                next,
-                Term::atom(arinsal_term::atoms::UNDEFINED),
-                message,
-                false,
-                traced,
-            );
-            return (8, priority);
-        }
-        use crate::monitor_link::node_type::{MONITOR_DIST_PORT, MONITOR_PORT};
-        let from_type = if matches!(origin.kind(), MONITOR_PORT | MONITOR_DIST_PORT) {
-            arinsal_term::atoms::PORT
-        } else {
-            arinsal_term::atoms::PROCESS
-        };
-        let from_type = Term::atom(from_type);
-        // `from` is the registered name `{Name, Node}` or the monitored pid or port.
-        let named = origin.port_name().map(|name| {
-            let node = origin.dist_target().map_or_else(
-                || crate::atom_cache::put(crate::node_tables::this_node().0),
-                |remote| Term::atom(arinsal_term::Atom(remote.dist().nodename())),
-            );
-            (Term::atom(name), node)
-        });
-        let other = origin.other();
-        let hsz =
-            6 + if named.is_some() {
-                3
-            } else {
-                arinsal_term::nc_heap_size(other)
-            } + arinsal_term::nc_heap_size(reference);
-        let (tag, buffer) = origin.info().take_down_tag();
-        // erts_alloc_message_heap_state(c_p, &state, &locks, hsz, ..) with MAIN held: the
-        // young heap when the queue is on-heap and the heap takes the message.
-        let on_heap = !state.intersects(crate::psflg::OFF_HEAP_MSGQ)
-            && erl_message::erts_try_alloc_message_on_heap_fields(self.heap(), state, hsz);
-        let node = if on_heap {
-            if let Some(buffer) = buffer {
-                // Port of erl_proc_sig_queue.c:3934 (save_heap_frag_eterm), OTP-29.1.1.
-                self.heap_mut().link_message_buffer(buffer);
-            }
-            let (heap, _, psd) = self.rootset_mut();
-            let mut heap = arinsal_term::HeapReservation::new(heap, hsz);
-            let mut mp = crate::erts_alloc_message(0);
-            crate::trace_bp::adjust_memory_break(psd, -(hsz as i64));
-            mp.message_words_mut().term =
-                down_tuple(&mut heap, tag, reference, from_type, (named, other), reason);
-            drop(heap);
-            mp.set_from(sender);
+            cnt += 4;
+            let hsz = 5 + arinsal_term::nc_heap_size(reference);
+            let (mut mp, mut hp) = crate::erts_alloc_message_heap(&c_p, &mut locks, hsz);
+            // The reply tag is in `mdep->u.name` (`pending_flag` in erts_monitor_create).
+            let tag = save_heap_frag_eterm(self.heap_mut(), &mut mp, origin.name_storage());
+            let msg = hp.build(&mut mp, hsz, |heap| {
+                let reference = arinsal_term::store_nc(reference, heap);
+                TermBuilder::new(heap).tuple4(
+                    tag,
+                    reference,
+                    Term::atom(arinsal_term::atoms::ERROR),
+                    reason,
+                )
+            });
+            drop(hp);
+            mp.set_from(Term::atom(arinsal_term::atoms::UNDEFINED));
+            mp.message_words_mut().term = msg;
             mp
         } else {
-            let off_heap = state.intersects(crate::psflg::OFF_HEAP_MSGQ);
-            let (mut node, msg) =
-                Message::alloc_message_fragment(hsz + size_object(reason), off_heap, |heap| {
-                    let reason = arinsal_term::copy_term(reason, heap);
-                    down_tuple(heap, tag, reference, from_type, (named, other), reason)
-                });
-            node.message_words_mut().term = msg;
-            node.set_from(sender);
-            if let Some(mut buffer) = buffer {
-                if off_heap {
-                    node.heap_fragment()
-                        .expect("combined DOWN message")
-                        .attach_message_buffer(buffer);
+            use crate::monitor_link::node_type::{MONITOR_DIST_PORT, MONITOR_PORT};
+            // `from` is the registered name `{Name, Node}` or the monitored pid or port.
+            let named = origin.port_name().map(|name| {
+                let node = origin.dist_target().map_or_else(
+                    || crate::atom_cache::put(crate::node_tables::this_node().0),
+                    |remote| Term::atom(arinsal_term::Atom(remote.dist().nodename())),
+                );
+                (Term::atom(name), node)
+            });
+            let other = origin.other();
+            let hsz =
+                6 + if named.is_some() {
+                    3
                 } else {
-                    let message = node.message_words_mut();
-                    let fragment = message.take_heap_frag().expect("DOWN message fragment");
-                    buffer.fragment_mut().attach_message_buffer(fragment);
-                    message.data = Some(MessageData::heap_frag(buffer));
-                }
+                    arinsal_term::nc_heap_size(other)
+                } + arinsal_term::nc_heap_size(reference);
+            let (mut mp, mut hp) = crate::erts_alloc_message_heap(&c_p, &mut locks, hsz);
+            cnt += 4;
+            let from_type = Term::atom(
+                if matches!(origin.kind(), MONITOR_PORT | MONITOR_DIST_PORT) {
+                    arinsal_term::atoms::PORT
+                } else {
+                    arinsal_term::atoms::PROCESS
+                },
+            );
+            mp.set_from(sender);
+            let tag = if origin.flags() & node_flag::TAG == 0 {
+                Term::atom(arinsal_term::atoms::DOWN)
+            } else {
+                save_heap_frag_eterm(self.heap_mut(), &mut mp, origin.tag_storage())
+            };
+            let msg = hp.build(&mut mp, hsz, |heap| {
+                down_tuple(heap, tag, reference, from_type, (named, other), reason)
+            });
+            drop(hp);
+            let words = mp.message_words_mut();
+            words.term = msg;
+            if priority {
+                // insert_prepared_prio_msg_attached(.., mp->data.attached, message,
+                // am_undefined, ..).
+                words.set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+                let (_, cost) = self.convert_prepared_signal(next, mp, true, traced);
+                self.proc_ptr()
+                    .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
+                return (cnt + cost, priority);
             }
-            node
+            mp
         };
-        let (_, cost) = self.convert_prepared_signal(next, node, priority, traced);
+        mp.message_words_mut()
+            .set_token(Term::atom(arinsal_term::atoms::UNDEFINED));
+        // Replace the original signal with the DOWN message (convert_to_msg).
+        self.convert_prepared_signal(next, mp, false, traced);
+        cnt += 4;
         self.proc_ptr()
             .erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
-        (4 + if priority { cost } else { 4 }, priority)
+        (cnt, priority)
     }
+}
+
+/// `save_heap_frag_eterm(c_p, mp, value)`: take the term `value` holds
+/// (`get_heap_frag_eterm`, which leaves `NIL` there) and move its heap fragment into the
+/// message `mp` ([`save_heap_frag`]).
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:3924 (save_heap_frag_eterm), OTP-29.1.1.
+fn save_heap_frag_eterm(
+    heap: &mut arinsal_term::ProcessHeap,
+    mp: &mut MessageNode,
+    value: &arinsal_term::message::HeapFragmentTerm,
+) -> Term {
+    let (term, hfrag) = value.take();
+    save_heap_frag(heap, mp.as_ptr(), hfrag);
+    term
+}
+
+/// The fragment step of `save_heap_frag_eterm`: `hfrag` goes after the inline fragment of a
+/// combined message, into `c_p`'s `mbuf` for a message on its heap (`erts_link_mbuf_to_proc`),
+/// else first in `data.heap_frag`. Its own function because the prepared DOWN path takes the
+/// tag (`get_heap_frag_eterm`) while it holds the origin monitor borrowed from `c_p`.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c:3924 (save_heap_frag_eterm), OTP-29.1.1.
+fn save_heap_frag(
+    heap: &mut arinsal_term::ProcessHeap,
+    mp: MessageNodePtr,
+    hfrag: Option<arinsal_term::message::NodeFragment>,
+) {
+    let Some(mut hfrag) = hfrag else {
+        return;
+    };
+    MessageNode::with_message_parts_mut(mp, |message, inline| {
+        if message.combined() {
+            inline
+                .expect("combined message fragment")
+                .attach_message_buffer(hfrag);
+        } else if let Some(heap_frag) = message.take_heap_frag() {
+            hfrag.fragment_mut().attach_message_buffer(heap_frag);
+            message.data = Some(MessageData::heap_frag(hfrag));
+        } else {
+            heap.link_message_buffer(hfrag);
+        }
+    });
 }
 
 impl Process {}
