@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_term::raw::{
-    Cons, DEF_WSTACK_SIZE, PinnedBitstring, SavedWordStack, Tuple, WStackDefault, WordStack,
-    erts_pin_bitstring, term_at_pointer, term_from_bits, with_bignum_digits,
+    Cons, DEF_WSTACK_SIZE, PinnedBitstring, SavedWordStack, Tuple, Tuple2, WStackDefault,
+    WordStack, erts_pin_bitstring, float_value, fun_view, record_view, term_at_pointer,
+    term_from_bits, with_bignum_digits,
 };
 pub use external_dec_term::ErtsActiveExportEntryFn;
 use raw::Ep;
@@ -362,28 +363,20 @@ fn parse_t2b_opts(opts: Term) -> Result<(u64, u8), EncodeError> {
     let mut local = false;
     let mut tail = opts;
     while tail != Term::NIL {
-        // SAFETY: BIF arguments remain on stable live heaps throughout this call.
-        let (head, next) = unsafe { tail.cons_ref() }.ok_or(EncodeError::BadArg)?;
+        let (head, next) = Cons::try_from(tail)
+            .map_err(|_| EncodeError::BadArg)?
+            .pair();
         tail = next;
         match head.as_atom() {
             Some(atoms::COMPRESSED) => level = 6,
             Some(atoms::DETERMINISTIC) => deterministic = true,
             Some(atoms::LOCAL) => local = true,
             _ => {
-                // SAFETY: BIF arguments remain on stable live heaps throughout this call.
-                let tuple = unsafe { head.tuple_ref() }.ok_or(EncodeError::BadArg)?;
-                if tuple.len() != 2 {
-                    return Err(EncodeError::BadArg);
-                }
-                let name = tuple
-                    .get(0)
-                    .and_then(Term::as_atom)
-                    .ok_or(EncodeError::BadArg)?;
-                let value = tuple
-                    .get(1)
-                    .unwrap()
-                    .as_small()
-                    .ok_or(EncodeError::BadArg)?;
+                let (name, value) = Tuple2::try_from(head)
+                    .map_err(|_| EncodeError::BadArg)?
+                    .pair();
+                let name = name.as_atom().ok_or(EncodeError::BadArg)?;
+                let value = value.as_small().ok_or(EncodeError::BadArg)?;
                 match (name, value) {
                     (atoms::COMPRESSED, 0..=9) => level = value as u8,
                     (atoms::MINOR_VERSION, 0) => {
@@ -585,16 +578,6 @@ fn enc_term_small(n: i64, ep: Ep, dflags: u64) -> Ep {
     end
 }
 
-fn fun_of<'a>(term: Term) -> Result<FunRef<'a>, EncodeError> {
-    // SAFETY: the live source heap retains the fun entry and its environment.
-    unsafe { term.fun_ref() }.ok_or(EncodeError::BadArg)
-}
-
-fn record_of<'a>(term: Term) -> Result<arinsal_term::RecordRef<'a>, EncodeError> {
-    // SAFETY: the live record retains its definition and values.
-    unsafe { term.record_ref() }.ok_or(EncodeError::BadArg)
-}
-
 /// Leading byte-valued elements of a list and whether the whole list is a string.
 // Port of erts/emulator/beam/external.c (is_external_string), OTP-29.1.1.
 fn external_string_prefix(mut term: Term, first: Cons<'static>) -> (usize, bool) {
@@ -708,7 +691,7 @@ fn size_rare(
             add!(size);
         }
         TagValDef::Fun => {
-            let fun = fun_of(obj)?;
+            let fun = fun_view(&obj).ok_or(EncodeError::BadArg)?;
             match &fun {
                 FunRef::Export { entry } => {
                     add!(
@@ -753,7 +736,7 @@ fn size_rare(
             }
         }
         TagValDef::Record => {
-            let record = record_of(obj)?;
+            let record = record_view(&obj).ok_or(EncodeError::BadArg)?;
             let mut size = 1
                 + 4
                 + 1
@@ -878,7 +861,7 @@ fn enc_rare(
                 }
             }
         }
-        TagValDef::Fun => match fun_of(term)? {
+        TagValDef::Fun => match fun_view(&term).ok_or(EncodeError::BadArg)? {
             FunRef::Export { entry } => {
                 ep = ep.put_int8(113);
                 ep = enc_atom(table, entry.module(), ep, dflags)?;
@@ -902,7 +885,7 @@ fn enc_rare(
                     ep,
                     dflags,
                 )?;
-                let view = fun_of(term)?;
+                let view = fun_view(&term).ok_or(EncodeError::BadArg)?;
                 for i in (0..view.num_free()).rev() {
                     push_term_task(stack, ENC_TERM, view.free(i).ok_or(EncodeError::BadArg)?);
                 }
@@ -910,7 +893,7 @@ fn enc_rare(
         },
         TagValDef::Record => {
             // Port of erts/emulator/beam/external.c:4010-4031, OTP-29.1.1.
-            let record = record_of(term)?;
+            let record = record_view(&term).ok_or(EncodeError::BadArg)?;
             ep = ep.put_int8(67);
             ep = ep.put_int32(record.len() as u32);
             ep = ep.put_int8(u8::from(record.is_exported()));
@@ -2372,9 +2355,9 @@ fn enc_term_int(
             TagValDef::Atom => ep = enc_atom(table, atom_val(term), ep, dflags)?,
             TagValDef::Small => ep = enc_small(signed_val(term), ep),
             TagValDef::Big => {
-                // SAFETY: a live boxed integer has initialized magnitude words.
-                let big = unsafe { term.big_ref() }.ok_or(EncodeError::BadArg)?;
-                ep = big_to_bytes(big.digits(), big.is_negative(), ep);
+                ep =
+                    with_bignum_digits(term, |digits, negative| big_to_bytes(digits, negative, ep))
+                        .ok_or(EncodeError::BadArg)?;
             }
             TagValDef::List => {
                 let Some(cons) = Cons::list_val(term) else {
@@ -2418,10 +2401,7 @@ fn enc_term_int(
                 }
             }
             TagValDef::Float => {
-                // SAFETY: a live boxed FLOAT has one initialized data word.
-                let f = unsafe { term.float_ref() }
-                    .ok_or(EncodeError::BadArg)?
-                    .get();
+                let f = float_value(term).ok_or(EncodeError::BadArg)?;
                 ep = if dflags & DFLAG_NEW_FLOATS != 0 {
                     ep.put_int8(70).put_int64(f.to_bits())
                 } else {

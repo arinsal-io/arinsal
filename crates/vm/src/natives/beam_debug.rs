@@ -12,11 +12,6 @@ use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::BinRef;
 use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms};
 
-/// `BIF_ERROR(c_p, BADARG)`.
-fn badarg(c_p: *mut ProcessHeader) -> u64 {
-    bif_badarg(c_p).tagged_word()
-}
-
 /// `erts_debug:copy_shared/2`.
 // Port of erts/emulator/beam/beam_debug.c (erts_debug_copy_shared_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_debug_copy_shared_2(
@@ -31,14 +26,14 @@ pub(crate) extern "C" fn erts_debug_copy_shared_2(
     } else if flag == Term::atom(atoms::FALSE) {
         false
     } else {
-        return crate::native_hooks::from_raw(badarg(c_p));
+        return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(crate::native_hooks::raw(arinsal_term::copy_shared(
+    arinsal_term::copy_shared(
         term,
         &mut ProcessHeapHandle(process.heap_mut()),
         copy_literals,
         &arinsal_term::copy_literal_areas(),
-    )))
+    )
 }
 
 /// `erts_debug:size_shared/1`.
@@ -50,10 +45,8 @@ pub(crate) extern "C" fn erts_debug_size_shared_1(
 ) -> Term {
     let mut process = crate::CP::bif_p(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(
-        TermBuilder::new(&mut ProcessHeapHandle(process.heap_mut()))
-            .int_from_u64(arinsal_term::size_shared(term) as u64),
-    ))
+    TermBuilder::new(&mut ProcessHeapHandle(process.heap_mut()))
+        .int_from_u64(arinsal_term::size_shared(term) as u64)
 }
 
 /// `erts_debug:unaligned_bitstring/2`.
@@ -66,10 +59,10 @@ pub(crate) extern "C" fn erts_debug_unaligned_bitstring_2(
     let mut process = crate::CP::bif_p(c_p);
     let [bitstring, offset] = crate::bif_table::bif_args::<2>(reg);
     let Ok(view) = BinRef::try_from(bitstring) else {
-        return crate::native_hooks::from_raw(badarg(c_p));
+        return bif_badarg(c_p);
     };
     let Some(offset) = offset.as_small().filter(|offset| (1..8).contains(offset)) else {
-        return crate::native_hooks::from_raw(badarg(c_p));
+        return bif_badarg(c_p);
     };
     let offset = offset as usize;
     let source_size = view.bit_len();
@@ -87,10 +80,10 @@ pub(crate) extern "C" fn erts_debug_unaligned_bitstring_2(
     let mut heap = ProcessHeapHandle(process.heap_mut());
     let mut builder = TermBuilder::new(&mut heap);
     let binary = builder.binary(&target);
-    crate::native_hooks::from_raw(match builder.sub_binary(binary, offset, source_size) {
-        Ok(result) => crate::native_hooks::raw(result),
-        Err(_) => bif_system_limit(c_p).tagged_word(),
-    })
+    match builder.sub_binary(binary, offset, source_size) {
+        Ok(result) => result,
+        Err(_) => bif_system_limit(c_p),
+    }
 }
 
 /// `erts_debug:instructions/0`.
@@ -116,7 +109,7 @@ pub(crate) extern "C" fn erts_debug_instructions_0(
             .map(|byte| Term::small(i64::from(byte)).expect("instruction name byte"));
         names.push(builder.list_from_iter(bytes));
     }
-    crate::native_hooks::from_raw(crate::native_hooks::raw(builder.list_from_iter(names)))
+    builder.list_from_iter(names)
 }
 
 /// `erts_debug:disassemble/1`.
@@ -127,7 +120,7 @@ pub(crate) extern "C" fn erts_debug_disassemble_1(
     _i: ErtsCodePtr,
 ) -> Term {
     // `#ifdef BEAMASM`: the interpreter disassembler is not compiled.
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)))
+    Term::atom(atoms::FALSE)
 }
 
 /// `erts_debug:interpreter_size/0`.
@@ -138,7 +131,5 @@ pub(crate) extern "C" fn erts_debug_interpreter_size_0(
     _i: ErtsCodePtr,
 ) -> Term {
     // `#ifdef BEAMASM`: there is no `process_main` opcode range.
-    crate::native_hooks::from_raw(crate::native_hooks::raw(
-        Term::small(0).expect("zero is a small integer"),
-    ))
+    Term::make_small(0)
 }

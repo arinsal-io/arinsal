@@ -28,8 +28,8 @@ fn process_with_heap(words: usize) -> crate::EmptyProcess {
 
 /// Call the raw erts entry and tag its returned `ErlSubBits*` as an Erlang term.
 fn invoke_erts_bs_start_match_3(c_p: &mut crate::CP<'_>, source: Term) -> Term {
-    let context = crate::raw::erl_bits::erts_bs_start_match_3(c_p.as_ptr().cast(), source.word());
-    crate::native_hooks::from_raw(context as u64 | 2)
+    let context = crate::raw::erl_bits::erts_bs_start_match_3(c_p.as_ptr().cast(), source);
+    arinsal_term::raw::make_boxed(context)
 }
 
 #[test]
@@ -45,9 +45,8 @@ fn match_context_aliases_keep_one_cursor_and_moved_base() {
     assert_eq!(match_position(roots[0]), Some(19));
     assert!(set_match_position(roots[0], 37));
     assert_eq!(match_position(roots[1]), Some(37));
-    // SAFETY: the collected process heap retains the moved HeapBits owner.
-    let view = unsafe { roots[1].binary_ref() }.unwrap();
-    assert_eq!(view.bytes()[0], 0xa5);
+    let view = arinsal_term::raw::BinRef::try_from(roots[1]).unwrap();
+    assert_eq!(view.window()[0], 0xa5);
     assert_eq!(view.start_bit(), 37);
 }
 

@@ -167,8 +167,8 @@ impl Emitter {
     /// Aligns the current code offset, using asmjit's optimized 1-to-9-byte NOP fill.
     pub fn align_code(&mut self, alignment: u32) -> Result<(), EncodeError> {
         self.code_align(alignment)?;
-        if let Some(logger) = &mut self.logger {
-            logger.align(alignment as usize);
+        if self.has_logger() {
+            self.log_align(alignment as usize);
         }
         Ok(())
     }

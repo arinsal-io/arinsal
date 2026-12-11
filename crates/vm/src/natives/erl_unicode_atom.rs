@@ -31,27 +31,19 @@ pub(crate) extern "C" fn atom_to_binary_2(
     };
     let table = global_atoms();
     if encoding == AtomEncoding::Utf8 {
-        return crate::native_hooks::from_raw(
-            table
-                .utf8_literal(atom)
-                .map_or_else(|| bif_badarg(c_p).tagged_word(), crate::native_hooks::raw),
-        );
+        return table.utf8_literal(atom).unwrap_or_else(|| bif_badarg(c_p));
     }
-    crate::native_hooks::from_raw(match table.latin1_is_stored(atom) {
-        Some(true) => table
-            .utf8_literal(atom)
-            .map_or_else(|| bif_badarg(c_p).tagged_word(), crate::native_hooks::raw),
+    match table.latin1_is_stored(atom) {
+        Some(true) => table.utf8_literal(atom).unwrap_or_else(|| bif_badarg(c_p)),
         Some(false) => {
             let Some(bytes) = table.latin1_bytes(atom) else {
                 return bif_badarg(c_p);
             };
-            crate::native_hooks::raw(
-                TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(process.heap_mut()))
-                    .binary(&bytes),
-            )
+            TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(process.heap_mut()))
+                .binary(&bytes)
         }
-        None => bif_badarg(c_p).tagged_word(),
-    })
+        None => bif_badarg(c_p),
+    }
 }
 
 /// `binary_to_atom/2`.
@@ -61,7 +53,7 @@ pub(crate) extern "C" fn binary_to_atom_2(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(atom_from_binary(c_p, reg, false))
+    atom_from_binary(c_p, reg, false)
 }
 
 /// `binary_to_existing_atom/2`.
@@ -71,13 +63,13 @@ pub(crate) extern "C" fn binary_to_existing_atom_2(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(atom_from_binary(c_p, reg, true))
+    atom_from_binary(c_p, reg, true)
 }
 
-fn atom_from_binary(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> u64 {
+fn atom_from_binary(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> Term {
     let [binary, encoding_term] = crate::bif_table::bif_args::<2>(reg);
     let Some(encoding) = encoding(encoding_term) else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
     // erts_get_aligned_binary_bytes: an unaligned binary is copied; tail bits give NULL.
     let atom = arinsal_term::erl_bits::with_aligned_bytes(binary, |bytes| {
@@ -90,11 +82,9 @@ fn atom_from_binary(c_p: *mut ProcessHeader, reg: *mut Term, existing: bool) -> 
         }
     });
     match atom {
-        Some(Ok(atom)) => crate::native_hooks::raw(Term::atom(atom)),
-        Some(Err(AtomError::TooLong | AtomError::SystemLimit)) => {
-            bif_system_limit(c_p).tagged_word()
-        }
-        Some(Err(AtomError::BadEncoding)) | None => bif_badarg(c_p).tagged_word(),
+        Some(Ok(atom)) => Term::atom(atom),
+        Some(Err(AtomError::TooLong | AtomError::SystemLimit)) => bif_system_limit(c_p),
+        Some(Err(AtomError::BadEncoding)) | None => bif_badarg(c_p),
     }
 }
 
@@ -109,9 +99,5 @@ pub(crate) extern "C" fn bin_is_7bit_1(
     let is_7bit =
         arinsal_term::erl_bits::with_aligned_bytes(term, |bytes| bytes.iter().all(u8::is_ascii))
             .unwrap_or(false);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(if is_7bit {
-        atoms::TRUE
-    } else {
-        atoms::FALSE
-    })))
+    Term::atom(if is_7bit { atoms::TRUE } else { atoms::FALSE })
 }

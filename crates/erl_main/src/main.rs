@@ -105,7 +105,7 @@ fn erl_launch(args: &[String], detached_child: bool) -> ! {
         Ok(launch) => launch,
         Err(error) => {
             let (status, text) = error.exit_report();
-            let _ = std::io::stderr().write_all(text.as_bytes());
+            drop(std::io::stderr().write_all(text.as_bytes()));
             std::process::exit(status);
         }
     };

@@ -5,6 +5,7 @@
 // erts_continue_exit_process), OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
+use arinsal_term::Term;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `Process *erts_schedule(ErtsSchedulerData *esdp, Process *p, int calls)`: schedule out `p`
@@ -59,9 +60,8 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsPsdGetFn = erts_psd_g
 /// process_main goes to `do_schedule` either way.
 // Port of erts/emulator/beam/erl_process.c:14171 (erts_do_exit_process), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_do_exit_process(c_p: *mut ProcessHeader, reason: u64) {
+pub extern "C" fn erts_do_exit_process(c_p: *mut ProcessHeader, reason: Term) {
     let p = &mut crate::CP::bif_p(c_p);
-    let reason = crate::native_hooks::from_raw(reason);
     p.erts_do_exit_process(reason);
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsDoExitProcessFn = erts_do_exit_process;
@@ -108,13 +108,8 @@ pub(crate) extern "C" fn check_monitor_long_schedule(
     if elapsed > 0 && elapsed as u64 > erts_system_monitor_long_schedule.load(Ordering::Relaxed) {
         // SAFETY: the generated scheduler holds MAIN for this live process. The event needs
         // only its current PC and immutable common.id.
-        let (i, id) = unsafe {
-            (
-                (*c_p).i.addr(),
-                (*c_p).common.id.load(std::sync::atomic::Ordering::Relaxed),
-            )
-        };
-        if let Some(pid) = crate::Pid::from_term(crate::native_hooks::from_raw(id)) {
+        let (i, id) = unsafe { ((*c_p).i.addr(), (*c_p.cast::<crate::Process>()).id()) };
+        if let Some(pid) = crate::Pid::from_term(id) {
             crate::natives::erts_debug::monitor_long_schedule_proc(
                 pid,
                 elapsed as u64,

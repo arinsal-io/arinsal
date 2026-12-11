@@ -2,11 +2,12 @@
 //!
 //! Port of erts/emulator/beam/erl_db_util.c:2172 (db_prog_match), OTP-29.1.1.
 
+use super::cons;
 use super::dmc;
 use super::raw::ErtsMatchPseudoProcess;
 use super::{bool_term, float_bits, is_float_term};
-use super::{cons, tuple_view};
 use crate::db::StoredTerm;
+use arinsal_term::raw::Tuple;
 use arinsal_term::{ProcessHeap, Term, TermBuilder, TermKind, copy_term, exact_eq};
 
 /// `am_EXIT`, the result of a failed guard BIF under `catch`. `EXIT_2` is the atom `EXIT`;
@@ -37,8 +38,8 @@ pub(crate) const MATCH_SET_EXCEPTION_TRACE: u32 = 0x4;
 // Port of erts/emulator/beam/erl_db_util.c (seq_trace_fake), OTP-29.1.1.
 fn seq_trace_fake(c_p: &mut crate::CP<'_>, arg1: Term) -> Term {
     let result = crate::seq_trace::info(c_p, arg1);
-    match tuple_view(result) {
-        Some(tuple) if tuple.len() == 2 => tuple.get(1).expect("element 2"),
+    match Tuple::try_from(result) {
+        Ok(tuple) if tuple.arity() == 2 => tuple.get(1).expect("element 2"),
         _ => result,
     }
 }
@@ -220,17 +221,17 @@ fn run_program(
                 dmc::MATCH_TUPLE => {
                     let n = operand!() as usize;
                     let value = deref!();
-                    match tuple_view(value) {
-                        Some(view) if view.len() == n => ep = view.words().as_ptr(),
+                    match Tuple::try_from(value) {
+                        Ok(view) if view.arity() == n => ep = view.elements_ptr().cast(),
                         _ => fail!(),
                     }
                 }
                 dmc::MATCH_PUSH_T => {
                     let n = operand!() as usize;
                     let value = deref!();
-                    match tuple_view(value) {
-                        Some(view) if view.len() == n => {
-                            push_sp!(view.words().as_ptr());
+                    match Tuple::try_from(value) {
+                        Ok(view) if view.arity() == n => {
+                            push_sp!(view.elements_ptr().cast());
                             ep = ep.wrapping_add(1);
                         }
                         _ => fail!(),

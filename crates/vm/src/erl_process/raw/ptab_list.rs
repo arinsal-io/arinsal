@@ -511,11 +511,8 @@ impl<E: Copy> PtabListArray<E> {
     /// above `len` are consumed.
     pub(crate) fn shrink(&mut self, len: usize) {
         debug_assert!(len <= self.len);
-        let old = size_of::<E>() * self.size;
         let new = size_of::<E>() * len;
-        self.ptr = erts_realloc(self.alloc_type, self.ptr.cast(), old, new)
-            .unwrap_or_else(|_| erts_alloc_enomem(self.alloc_type, new))
-            .cast();
+        self.ptr = erts_realloc(self.alloc_type, self.ptr.cast(), new).cast();
         self.len = len;
         self.size = len;
     }

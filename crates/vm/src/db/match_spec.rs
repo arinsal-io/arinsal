@@ -4,6 +4,7 @@
 use crate::db::{EtsError, StoredTerm};
 use arinsal_arith::big;
 use arinsal_term::message::HeapFragmentTerm;
+use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{
     Atom, EStack, HeapAlloc, Identity, MagicBin, Term, TermBuilder, TermKind, VecHeap, atoms, cmp,
     copy_term, exact_eq, global_atoms,
@@ -57,7 +58,8 @@ pub struct MatchProgram(MagicBin);
 // Port of erts/emulator/beam/erl_db_util.h (MatchProg), OTP-29.1.1.
 // The DMC words follow this header in the same magic binary.
 #[repr(C)]
-struct MatchProg {
+/// A compiled ETS or trace match program owned by its magic binary.
+pub(crate) struct MatchProg {
     // Clauses point into this stable, private heap.
     heap: Box<VecHeap>,
     clauses: Vec<Clause>,
@@ -76,21 +78,14 @@ const _: () = assert!(std::mem::size_of::<MatchProg>() == 56);
 // Port of erts/emulator/beam/erl_db_util.c (erts_db_match_prog_destructor), OTP-29.1.1.
 arinsal_term::magic_payload!(MatchProg => erts_db_match_prog_destructor);
 
-/// `IsMatchProgBinary(bin)`, then `erts_match_prog_foreach_offheap(bin, func, arg)`: `func` of
-/// the off-heap chain of each heap the program owns, the heap of its constants (`term_save`)
-/// and then the copy of its match specification (`saved_program_buf`). `None` when `magic`
-/// holds no match program, else the program's address.
+/// Visit the off-heap chain of the program's constants (`term_save`), then the chain of the
+/// saved match specification (`saved_program_buf`).
 // Port of erts/emulator/beam/erl_db_util.c:2133 (erts_match_prog_foreach_offheap), OTP-29.1.1.
-pub(crate) fn erts_match_prog_foreach_offheap(
-    magic: &arinsal_term::MagicRef,
-    mut func: impl FnMut(usize),
-) -> Option<usize> {
-    let prog = magic.downcast_ref::<MatchProg>()?;
+pub(crate) fn erts_match_prog_foreach_offheap(prog: &MatchProg, mut func: impl FnMut(usize)) {
     func(prog.heap.off_heap_first());
     if let Some(first) = prog.saved_program.off_heap_first() {
         func(first);
     }
-    Some(std::ptr::from_ref(prog) as usize)
 }
 
 /// The match pseudo process taken for one whole table traversal.
@@ -232,7 +227,10 @@ fn db_match_set_lint<H: HeapAlloc>(
         let mut rest = matchexpr;
         let mut i = 0;
         while let Some((clause, tail)) = cons(rest) {
-            let Some(triple) = tuple_view(clause).filter(|tuple| tuple.len() == 3) else {
+            let Some(triple) = Tuple::try_from(clause)
+                .ok()
+                .filter(|tuple| tuple.arity() == 3)
+            else {
                 err_info.add_error(b"Match program part is not a tuple of arity 3.");
                 break 'lint;
             };
@@ -274,7 +272,7 @@ fn db_match_set_lint<H: HeapAlloc>(
         }
 
         let mut heap = VecHeap::new();
-        let _ = dmc::db_match_compile(
+        drop(dmc::db_match_compile(
             &mut heap,
             matches,
             guards,
@@ -282,7 +280,7 @@ fn db_match_set_lint<H: HeapAlloc>(
             cflags,
             prefix_flags,
             Some(&mut err_info),
-        );
+        ));
     }
     err_info.format(dst)
 }
@@ -324,13 +322,13 @@ fn do_cmp_partly_bound(a: Term, b: Term, done: &mut bool) -> isize {
             }
         }
         TermKind::Tuple if b.classify() == TermKind::Tuple => {
-            let (Some(at), Some(bt)) = (tuple_view(a), tuple_view(b)) else {
+            let (Ok(at), Ok(bt)) = (Tuple::try_from(a), Tuple::try_from(b)) else {
                 return cmp(a, b);
             };
-            if at.len() != bt.len() {
-                return if at.len() < bt.len() { -1 } else { 1 };
+            if at.arity() != bt.arity() {
+                return if at.arity() < bt.arity() { -1 } else { 1 };
             }
-            for (x, y) in at.iter().zip(bt.iter()) {
+            for (x, y) in at.elements().zip(bt.elements()) {
                 let j = do_cmp_partly_bound(x, y, done);
                 if j != 0 || *done {
                     return j;
@@ -363,13 +361,13 @@ fn do_partly_bound_can_match(a: Term, b: Term, lesser: bool, done: &mut bool) ->
     }
     match (a.classify(), b.classify()) {
         (TermKind::Tuple, TermKind::Tuple) => {
-            let (Some(at), Some(bt)) = (tuple_view(a), tuple_view(b)) else {
+            let (Ok(at), Ok(bt)) = (Tuple::try_from(a), Tuple::try_from(b)) else {
                 return false;
             };
-            if at.len() != bt.len() {
-                return (at.len() < bt.len()) == lesser;
+            if at.arity() != bt.arity() {
+                return (at.arity() < bt.arity()) == lesser;
             }
-            for (x, y) in at.iter().zip(bt.iter()) {
+            for (x, y) in at.elements().zip(bt.elements()) {
                 let j = do_partly_bound_can_match(x, y, lesser, done);
                 if j || *done {
                     return j;
@@ -432,7 +430,9 @@ fn is_fully_bound(term: Term) -> bool {
             }
             is_fully_bound(rest)
         }
-        TermKind::Tuple => tuple_view(term).is_some_and(|items| items.iter().all(is_fully_bound)),
+        TermKind::Tuple => {
+            Tuple::try_from(term).is_ok_and(|items| items.elements().all(is_fully_bound))
+        }
         TermKind::Map => false,
         _ => !is_match_variable(term),
     }
@@ -452,7 +452,7 @@ fn has_map(term: Term) -> bool {
             }
             has_map(rest)
         }
-        TermKind::Tuple => tuple_view(term).is_some_and(|items| items.iter().any(has_map)),
+        TermKind::Tuple => Tuple::try_from(term).is_ok_and(|items| items.elements().any(has_map)),
         _ => false,
     }
 }
@@ -468,23 +468,15 @@ fn proper_list(mut term: Term) -> Result<Vec<Term>, EtsError> {
     Ok(values)
 }
 
-/// Borrowed tuple view of a term held by a live source or program heap.
-fn tuple_view<'a>(term: Term) -> Option<arinsal_term::TupleRef<'a>> {
-    // SAFETY: every term handled here lives in the caller's source or program heap,
-    // which stays pinned for the duration of the borrow.
-    unsafe { term.tuple_ref() }
-}
-
 /// Head and tail of a list cell held by a live source or program heap.
 fn cons(term: Term) -> Option<(Term, Term)> {
-    // SAFETY: as for `tuple_view`.
-    unsafe { term.cons_ref() }
+    Cons::try_from(term).ok().map(Cons::pair)
 }
 
 fn tuple(term: Term) -> Result<Vec<Term>, EtsError> {
     // Port of erts/emulator/beam/erl_db_util.c, OTP-29.1.1 (dmc_tuple).
-    let view = tuple_view(term).ok_or(EtsError::BadArg)?;
-    Ok(view.iter().collect())
+    let view = Tuple::try_from(term).map_err(|_| EtsError::BadArg)?;
+    Ok(view.elements().collect())
 }
 
 fn variable(term: Term) -> Option<usize> {
@@ -691,8 +683,9 @@ impl MatchProgram {
         let mut rest = specification;
         let mut i = 0;
         while let Some((clause, tail)) = cons(rest) {
-            let triple = tuple_view(clause)
-                .filter(|tuple| tuple.len() == 3)
+            let triple = Tuple::try_from(clause)
+                .ok()
+                .filter(|tuple| tuple.arity() == 3)
                 .ok_or(EtsError::BadArg)?;
             let head = triple.get(0).unwrap();
             prefix_flags[i] = false;
@@ -737,7 +730,7 @@ impl MatchProgram {
         let mut clauses = Vec::with_capacity(num_heads);
         let mut rest = specification;
         while let Some((clause, tail)) = cons(rest) {
-            let triple = tuple_view(clause).unwrap();
+            let triple = Tuple::try_from(clause).expect("validated match clause");
             clauses.push(Clause {
                 head: triple.get(0).unwrap(),
                 guards: proper_list(triple.get(1).unwrap())?,
@@ -863,7 +856,7 @@ impl MatchProgram {
             } else {
                 match keypos
                     .checked_sub(1)
-                    .and_then(|index| tuple_view(head)?.get(index))
+                    .and_then(|index| Tuple::try_from(head).ok()?.get(index))
                 {
                     None => (IMPOSSIBLE, None),
                     Some(key) if is_fully_bound(key) => (BOUND, Some(key)),
@@ -899,7 +892,7 @@ impl MatchProgram {
             }
             let key = keypos
                 .checked_sub(1)
-                .and_then(|index| tuple_view(head)?.get(index));
+                .and_then(|index| Tuple::try_from(head).ok()?.get(index));
             match key {
                 None => HeadKey::Missing,
                 Some(key) if is_fully_bound(key) => HeadKey::Bound(key),
@@ -927,19 +920,19 @@ fn db_match_keeps_key(keypos: usize, r#match: Term, body: &[Term]) -> bool {
         // Same tuple is returned.
         return true;
     }
-    let Some(single_body_term_tpl) = tuple_view(single_body_term) else {
+    let Ok(single_body_term_tpl) = Tuple::try_from(single_body_term) else {
         return false;
     };
     let Ok(match_key) = key_at(r#match, keypos) else {
         // Can't get key out of match.
         return false;
     };
-    let (single_body_subterm, const_mode) = if single_body_term_tpl.len() == 2
+    let (single_body_subterm, const_mode) = if single_body_term_tpl.arity() == 2
         && single_body_term_tpl.get(0) == Some(Term::atom(atoms::CONST))
     {
         // {const, {"ets-tuple constant"}}
         (single_body_term_tpl.get(1).expect("arity 2"), true)
-    } else if single_body_term_tpl.len() == 1 {
+    } else if single_body_term_tpl.arity() == 1 {
         // {{"ets-tuple construction"}}
         (single_body_term_tpl.get(0).expect("arity 1"), false)
     } else {
@@ -958,11 +951,11 @@ fn db_match_keeps_key(keypos: usize, r#match: Term, body: &[Term]) -> bool {
         // Constant key did not match.
         return false;
     }
-    let Some(tpl) = tuple_view(single_body_subterm_key) else {
+    let Ok(tpl) = Tuple::try_from(single_body_subterm_key) else {
         // Can't possibly be an element instruction.
         return false;
     };
-    tpl.len() == 3
+    tpl.arity() == 3
         && tpl.get(0) == Some(Term::atom(atoms::ELEMENT))
         && tpl.get(2) == Some(Term::atom(atoms::DOLLARUNDERSCORE))
         && tpl.get(1).and_then(Term::as_small) == i64::try_from(keypos).ok()
@@ -980,13 +973,7 @@ impl MatchRunner<'_> {
         stored: Option<&StoredTerm>,
         args: &[Term],
     ) -> Result<Option<Term>, EtsError> {
-        let self_ = crate::native_hooks::from_raw(
-            c_p.heap()
-                .abi
-                .common
-                .id
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let self_ = c_p.process().id();
         let (result, mpsp) = self.run_program(
             Some(c_p),
             self_,
@@ -1006,13 +993,7 @@ impl MatchRunner<'_> {
         args: &[Term],
         in_flags: u32,
     ) -> Option<Term> {
-        let self_ = crate::native_hooks::from_raw(
-            c_p.heap()
-                .abi
-                .common
-                .id
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let self_ = c_p.process().id();
         let (result, mpsp) = self.run_program(
             Some(c_p),
             self_,
@@ -1100,14 +1081,14 @@ fn db_match_eq_body(mut a: Term, mut b: Term, mut const_mode: bool) -> bool {
             b = b_head;
             continue;
         } else if !b.is_immed() {
-            if let Some(mut bp) = tuple_view(b) {
+            if let Ok(mut bp) = Tuple::try_from(b) {
                 if !const_mode {
-                    if bp.len() == 1
+                    if bp.arity() == 1
                         && let Some(inner) = bp.get(0)
-                        && let Some(inner_view) = tuple_view(inner)
+                        && let Ok(inner_view) = Tuple::try_from(inner)
                     {
                         bp = inner_view;
-                    } else if bp.len() == 2 && bp.get(0) == Some(CONST) {
+                    } else if bp.arity() == 2 && bp.get(0) == Some(CONST) {
                         stack.push(CONST_MODE_OFF);
                         const_mode = true;
                         b = bp.get(1).expect("2-tuple has element 1");
@@ -1116,16 +1097,16 @@ fn db_match_eq_body(mut a: Term, mut b: Term, mut const_mode: bool) -> bool {
                         return false;
                     }
                 }
-                let Some(ap) = tuple_view(a) else {
+                let Ok(ap) = Tuple::try_from(a) else {
                     return false;
                 };
-                if ap.len() != bp.len() {
+                if ap.arity() != bp.arity() {
                     return false;
                 }
-                if !ap.is_empty() {
+                if ap.arity() != 0 {
                     a = ap.get(0).expect("non-empty tuple has element 0");
                     b = bp.get(0).expect("non-empty tuple has element 0");
-                    for idx in 1..ap.len() {
+                    for idx in 1..ap.arity() {
                         stack.push(ap.get(idx).expect("tuple element"));
                         stack.push(bp.get(idx).expect("tuple element"));
                     }

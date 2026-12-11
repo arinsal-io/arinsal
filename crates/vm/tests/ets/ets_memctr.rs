@@ -4,6 +4,7 @@
 
 use arinsal_difftest::RefErl;
 use arinsal_etf::OwnedTerm;
+use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(ets_memctr_diff).
@@ -273,7 +274,7 @@ fn reference_eval(beam: &[u8], expr: &str) -> OwnedTerm {
     std::fs::create_dir_all(&dir).expect("create reference code dir");
     std::fs::write(dir.join("ets_memctr_diff.beam"), beam).expect("write beam");
     let result = crate::common::eval_once(std::path::Path::new("erl"), FLAGS, &dir, expr);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     result.unwrap_or_else(|| panic!("erl one-shot failed for {expr}"))
 }
 

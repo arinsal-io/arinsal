@@ -69,20 +69,18 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::IEmitNyiFn = i_emit_nyi;
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_build_argument_list(
     c_p: *mut ProcessHeader,
-    regs: *const u64,
+    regs: *const Term,
     arity: i32,
-) -> u64 {
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let args = crate::raw::jit_ffi::reg_words(regs, arity as usize);
-    let args: smallvec::SmallVec<[Term; 8]> = args
-        .iter()
-        .map(|&w| crate::native_hooks::from_raw(w))
-        .collect();
-    // HAlloc cannot fail in erts.
-    crate::native_hooks::raw(
-        arinsal_term::TermBuilder::new(&mut crate::ProcessHeapHandle(p.heap_mut()))
-            .list_from_iter(args),
-    )
+    let args = crate::raw::jit_ffi::reg_terms(regs, arity as usize);
+    let mut hp = p.heap_mut().alloc_halloc(args.len() * 2);
+    let mut result = Term::NIL;
+    for &arg in args.iter().rev() {
+        result = arinsal_term::cons_at(hp, arg, result);
+        hp = hp.wrapping_add(2);
+    }
+    result
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBuildArgumentListFn =
     beam_jit_build_argument_list;
@@ -94,15 +92,14 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBuildArgumentListF
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_handle_unloaded_fun(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    reg: *mut Term,
     arity: i32,
-    fun_thing: u64,
+    fun: Term,
     code_ix: u32,
 ) -> usize {
     let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
-    let fun = crate::native_hooks::from_raw(fun_thing);
-    let Some(arinsal_term::FunRef::Local { entry, .. }) = crate::native_hooks::fun_view(fun) else {
+    let registers = crate::proc_create::raw::registers_at(reg.cast());
+    let Some(arinsal_term::FunRef::Local { entry, .. }) = arinsal_term::raw::fun_view(&fun) else {
         return 0;
     };
     // erts tests `fe->pend_purge_address` first: during a purge the entry's address is
@@ -219,12 +216,12 @@ fn lambda_handler_call(
     let fun = registers.x_reg_array[arity];
     let list = beam_jit_build_argument_list(
         p.as_ptr().cast(),
-        registers.x_reg_array.as_ptr().cast(),
+        registers.x_reg_array.as_ptr(),
         arity as i32,
     );
     registers.x_reg_array[0] = Term::atom(module);
     registers.x_reg_array[1] = fun;
-    registers.x_reg_array[2] = crate::native_hooks::from_raw(list);
+    registers.x_reg_array[2] = list;
     registers.x_reg_array[3] = Term::NIL;
     handler_export as *const arinsal_term::ExportEntry as usize
 }
@@ -302,7 +299,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitWaitUnlockedFn =
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_wait_timeout(
     header: *mut ProcessHeader,
-    timeout: u64,
+    value: Term,
     next: arinsal_term::ErtsCodePtr,
 ) -> i32 {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1208-1222
@@ -312,7 +309,6 @@ pub extern "C" fn beam_jit_wait_timeout(
     use arinsal_term::pflags::{F_INSLPQUEUE, F_TIMO};
 
     if p.heap().abi.flags & (F_INSLPQUEUE | F_TIMO) == 0 {
-        let value = crate::native_hooks::from_raw(timeout);
         if value == Term::small(0).expect("small zero") {
             p.process().release_receive_lock();
             return 0; // RET_next
@@ -374,29 +370,26 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitTimeoutLockedFn =
 pub extern "C" fn beam_jit_call_nif(
     c_p: *mut ProcessHeader,
     i: usize,
-    reg: *mut u64,
+    reg: *mut Term,
     fp: usize,
     nif_mod: usize,
-) -> u64 {
+) -> Term {
     // erts_code_to_codemfa(I); `current` is set to please handle_error.
     let codemfa = i - std::mem::size_of::<arinsal_term::ErtsCodeMfa>();
     crate::natives::raw::set_nif_current(c_p, codemfa as *const arinsal_term::ErtsCodeMfa);
     let arity = crate::natives::raw::code_mfa(codemfa).arity as usize;
     let live_hf_end = crate::raw::gc_ffi::mbuf(c_p);
-    let value =
-        crate::natives::nif::beam_jit_call_nif(c_p.cast(), (fp, nif_mod), reg.cast(), arity);
-    let result = crate::native_hooks::raw(value);
+    let value = crate::natives::nif::beam_jit_call_nif(c_p.cast(), (fp, nif_mod), reg, arity);
     if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
         return crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(
             c_p,
             live_hf_end,
             value,
-            reg.cast(),
+            reg,
             arity as u64,
-        )
-        .tagged_word();
+        );
     }
-    result
+    value
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitCallNifFn = beam_jit_call_nif;
 
@@ -409,7 +402,7 @@ pub use arinsal_beamasm::common::beam_jit_common_hpp::BeamJitNifLoadRet;
 pub extern "C" fn beam_jit_load_nif(
     c_p: *mut ProcessHeader,
     i: usize,
-    reg: *mut u64,
+    reg: *mut Term,
 ) -> BeamJitNifLoadRet {
     let p = &mut crate::CP::bif_p(c_p);
     if !crate::code_ix::try_seize_code_mod_permission(p.proc_ptr()) {
@@ -418,15 +411,14 @@ pub extern "C" fn beam_jit_load_nif(
         p.heap_mut().abi.arity = 2;
         return BeamJitNifLoadRet::Yield;
     }
-    let path = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 0));
-    let info = crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(reg, 1));
+    let [path, info] = crate::bif_table::bif_args::<2>(reg);
     let result = crate::natives::nif::erts_load_nif(c_p.cast(), i, path, info);
     crate::code_ix::release_code_mod_permission();
     if result.is_non_value() {
         crate::raw::beam_common_ffi::exception_fields(c_p).freason = arinsal_term::exc::EXC_BADARG;
         BeamJitNifLoadRet::Error
     } else {
-        crate::raw::beam_common_ffi::write_word(reg, result.word());
+        crate::raw::beam_common_ffi::write_term(reg, result);
         BeamJitNifLoadRet::Success
     }
 }
@@ -471,15 +463,14 @@ pub extern "C" fn beam_jit_int128_to_big(
     sign: u64,
     low: u64,
     high: u64,
-) -> u64 {
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let digits = [low, high];
     // erts allocates with HeapFragOnlyAlloc, which cannot fail and leaves HTOP alone (the
     // caller's HTOP register is not synced); a 128-bit magnitude needs at most three words.
     arinsal_term::TermBuilder::new(&mut crate::erl_arith::FragmentOnlyHeap(p.heap_mut()))
         .int_from_digits(&digits, sign != 0)
-        .map(crate::native_hooks::raw)
-        .unwrap_or(arinsal_term::THE_NON_VALUE)
+        .unwrap_or(Term::NON_VALUE)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitInt128ToBigFn =
     beam_jit_int128_to_big;

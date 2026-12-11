@@ -8,9 +8,8 @@ use std::fmt::Write;
 
 use super::operand::{Gp, GpKind, Mem, MemBase, Xmm, Ymm, Zmm};
 
-/// AsmJit-format assembly text collected by an emitter while it encodes instructions.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Logger {
+#[derive(Default)]
+struct Formatter {
     text: String,
 }
 
@@ -62,113 +61,62 @@ impl From<i64> for Operand {
     }
 }
 
-impl Logger {
-    pub(crate) fn instruction(
-        &mut self,
-        prefix: &str,
-        mnemonic: &str,
-        operands: &[Operand],
-        rex: bool,
-    ) {
-        self.text.push_str("    ");
-        self.text.push_str(prefix);
-        if rex {
-            self.text.push_str("rex ");
+pub(crate) fn format_instruction(
+    prefix: &str,
+    mnemonic: &str,
+    operands: &[Operand],
+    rex: bool,
+) -> String {
+    let mut formatter = Formatter::default();
+    formatter.text.push_str("    ");
+    formatter.text.push_str(prefix);
+    if rex {
+        formatter.text.push_str("rex ");
+    }
+    formatter.text.push_str(mnemonic);
+    for (index, operand) in operands.iter().enumerate() {
+        formatter.text.push_str(if index == 0 { " " } else { ", " });
+        formatter.operand(*operand);
+    }
+    formatter.text.push('\n');
+    formatter.text
+}
+
+pub(crate) fn format_data(directive: &str, data: &[u8]) -> String {
+    let mut text = format!(".{directive} ");
+    for (index, chunk) in data.chunks(directive_size(directive)).enumerate() {
+        if index != 0 {
+            text.push_str(", ");
         }
-        self.text.push_str(mnemonic);
-        for (index, operand) in operands.iter().enumerate() {
-            self.text.push_str(if index == 0 { " " } else { ", " });
-            self.operand(*operand);
+        let mut value = 0_u64;
+        for (shift, byte) in chunk.iter().copied().enumerate() {
+            value |= u64::from(byte) << (shift * 8);
         }
-        self.text.push('\n');
+        write!(text, "0x{value:0width$X}", width = chunk.len() * 2).unwrap();
     }
+    text.push('\n');
+    text
+}
 
-    pub(crate) fn label(&mut self, id: u32) {
-        self.named_label(&format!("L{id}"));
-    }
-
-    pub(crate) fn named_label(&mut self, name: &str) {
-        let _ = writeln!(self.text, "{name}:");
-    }
-
-    pub(crate) fn branch(&mut self, prefix: &str, mnemonic: &str, target: &str) {
-        let _ = writeln!(self.text, "    {prefix}{mnemonic} {target}");
-    }
-
-    pub(crate) fn branch_label(
-        &mut self,
-        prefix: &str,
-        mnemonic: &str,
-        label: u32,
-        name: Option<&str>,
-    ) {
-        if let Some(name) = name {
-            self.branch(prefix, mnemonic, name);
-        } else {
-            let _ = writeln!(self.text, "    {prefix}{mnemonic} L{label}");
-        }
-    }
-
-    pub(crate) fn comment(&mut self, comment: &str) {
-        self.text.push_str("# ");
-        self.text.push_str(comment);
-        self.text.push('\n');
-    }
-
-    pub(crate) fn align(&mut self, alignment: usize) {
-        let _ = writeln!(self.text, "    align {alignment}");
-    }
-
-    pub(crate) fn data(&mut self, directive: &str, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        self.text.push('.');
-        self.text.push_str(directive);
-        self.text.push(' ');
-        for (index, chunk) in data.chunks(directive_size(directive)).enumerate() {
-            if index != 0 {
-                self.text.push_str(", ");
-            }
-            let mut value = 0_u64;
-            for (shift, byte) in chunk.iter().copied().enumerate() {
-                value |= u64::from(byte) << (shift * 8);
-            }
-            let _ = write!(self.text, "0x{value:0width$X}", width = chunk.len() * 2);
-        }
-        self.text.push('\n');
-    }
-
-    pub(crate) fn data_expression(&mut self, directive: &str, expression: &str) {
-        let _ = writeln!(self.text, ".{directive} {expression}");
-    }
-
-    pub(crate) fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub(crate) fn take_text(&mut self) -> String {
-        std::mem::take(&mut self.text)
-    }
-
+impl Formatter {
     fn operand(&mut self, operand: Operand) {
         match operand {
             Operand::Gp(reg) => self.gp(reg),
             Operand::Xmm(reg) => {
-                let _ = write!(self.text, "xmm{}", reg.0);
+                write!(self.text, "xmm{}", reg.0).unwrap();
             }
             Operand::Ymm(reg) => {
-                let _ = write!(self.text, "ymm{}", reg.0);
+                write!(self.text, "ymm{}", reg.0).unwrap();
             }
             Operand::Zmm(reg) => {
-                let _ = write!(self.text, "zmm{}", reg.0);
+                write!(self.text, "zmm{}", reg.0).unwrap();
             }
             Operand::Mem(mem) => self.mem(mem),
             Operand::Imm(value) => {
-                let _ = write!(self.text, "{value}");
+                write!(self.text, "{value}").unwrap();
             }
             Operand::Address(value) => {
-                let _ = write!(self.text, "{value}");
+                write!(self.text, "{value}").unwrap();
             }
         }
     }
@@ -201,7 +149,7 @@ impl Logger {
         if let Some(name) = name {
             self.text.push_str(name);
         } else {
-            let _ = write!(self.text, "<Gp-{:?}>?{}", reg.kind, reg.id);
+            write!(self.text, "<Gp-{:?}>?{}", reg.kind, reg.id).unwrap();
         }
     }
 
@@ -238,7 +186,7 @@ impl Logger {
             }
             self.gp(index.r64());
             if mem.shift != 0 {
-                let _ = write!(self.text, "*{}", 1_u8 << mem.shift);
+                write!(self.text, "*{}", 1_u8 << mem.shift).unwrap();
             }
             has_term = true;
         }
@@ -246,7 +194,7 @@ impl Logger {
             if has_term && mem.disp > 0 {
                 self.text.push('+');
             }
-            let _ = write!(self.text, "{}", mem.disp);
+            write!(self.text, "{}", mem.disp).unwrap();
         }
         self.text.push(']');
     }

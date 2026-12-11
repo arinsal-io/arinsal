@@ -5,6 +5,7 @@
 
 use arinsal_difftest::child::ReapedChild;
 use arinsal_difftest::child::{ChildExt as _, CommandExt as _};
+use similar_asserts::assert_eq;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ fn shim_dir() -> arinsal_difftest::ScratchDir {
     assert!(binary.is_file(), "build target/release/arinsal first");
     let dir = arinsal_difftest::ScratchDir::new("arinsal-sigterm");
     let link = dir.join("erl");
-    let _ = std::fs::remove_file(&link);
+    drop(std::fs::remove_file(&link));
     #[cfg(unix)]
     std::os::unix::fs::symlink(binary.canonicalize().unwrap(), &link).unwrap();
     dir
@@ -28,8 +29,8 @@ struct KillOnDrop(ReapedChild);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait_polled();
+        drop(self.0.kill());
+        drop(self.0.wait_polled());
     }
 }
 
@@ -61,8 +62,10 @@ fn run(shim: Option<&std::path::Path>, expression: &str) -> (Option<i32>, f64) {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut line);
-        let _ = ready_tx.send(line);
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read emulator readiness");
+        drop(ready_tx.send(line));
     });
     // Boot time depends on machine load; the budget only bounds a node that never boots.
     let line = ready_rx.recv_timeout(Duration::from_secs(300));

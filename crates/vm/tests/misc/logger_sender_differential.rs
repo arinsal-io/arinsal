@@ -46,5 +46,5 @@ fn logger_events_match_erl() {
         let actual = crate::common::eval_once(&cli, flags, &tmp, &eval).expect("eval on arinsal");
         assert_eq!(actual, expected, "{flags:?}");
     }
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
 }

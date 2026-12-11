@@ -177,14 +177,14 @@ pub(crate) extern "C" fn persistent_term_get_0(
     }
     let state = TrapData::new(true);
     let mref = magic_state(p, state, TRAP_DATA_SIZE);
-    crate::native_hooks::from_raw(continue_get_all(p, mref, Term::NIL).word())
+    continue_get_all(p, mref, Term::NIL)
 }
 
 // Port of erl_bif_persistent.c (persistent_term_get_all_trap).
 extern "C" fn get_all_trap(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref, result] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(continue_get_all(p, mref, result).word())
+    continue_get_all(p, mref, result)
 }
 
 fn continue_get_all(p: &mut crate::CP<'_>, mref: Term, result: Term) -> Term {
@@ -248,10 +248,10 @@ pub(crate) extern "C" fn persistent_term_get_1(
 ) -> Term {
     let [key] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(match p.process().persistent_terms().get(key) {
-        Some(value) => crate::native_hooks::raw(value),
-        None => bif::bif_badarg(c_p).tagged_word(),
-    })
+    match p.process().persistent_terms().get(key) {
+        Some(value) => value,
+        None => bif::bif_badarg(c_p),
+    }
 }
 
 /// `persistent_term:get/2`.
@@ -263,9 +263,7 @@ pub(crate) extern "C" fn persistent_term_get_2(
 ) -> Term {
     let [key, default] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(
-        p.process().persistent_terms().get(key).unwrap_or(default),
-    ))
+    p.process().persistent_terms().get(key).unwrap_or(default)
 }
 
 /// `persistent_term:info/0`.
@@ -282,14 +280,14 @@ pub(crate) extern "C" fn persistent_term_info_0(
     // Unlike get/0, OTP leaves got_update_permission clear in info/0.
     let state = TrapData::new(false);
     let mref = magic_state(p, state, TRAP_DATA_SIZE);
-    crate::native_hooks::from_raw(do_info(p, mref).word())
+    do_info(p, mref)
 }
 
 // Port of erl_bif_persistent.c (persistent_term_info_trap).
 extern "C" fn info_trap(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(do_info(p, mref).word())
+    do_info(p, mref)
 }
 
 // Port of erl_bif_persistent.c (do_info).
@@ -355,7 +353,7 @@ pub(crate) extern "C" fn persistent_term_put_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [key, term] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(put_common(p, key, term, Term::atom(atoms::FALSE)).word())
+    put_common(p, key, term, Term::atom(atoms::FALSE))
 }
 
 /// `persistent_term:put_new/2`.
@@ -367,14 +365,14 @@ pub(crate) extern "C" fn persistent_term_put_new_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [key, term] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(put_common(p, key, term, Term::atom(atoms::TRUE)).word())
+    put_common(p, key, term, Term::atom(atoms::TRUE))
 }
 
 // Port of erl_bif_persistent.c (persistent_term_put_common_trap).
 extern "C" fn put_common_trap(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [key, term, new] = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(put_common(p, key, term, new).word())
+    put_common(p, key, term, new)
 }
 
 // Port of erl_bif_persistent.c (put_common).
@@ -481,25 +479,22 @@ pub(crate) extern "C" fn persistent_term_erase_1(
         p.erts_set_gc_state_enable();
         erase_copy(p, state, &mut budget, key)
     }) {
-        return crate::native_hooks::from_raw(result.word());
+        return result;
     }
     let mref = magic_state(p, EraseState::default(), ERASE_1_CONTEXT_SIZE);
     if !UPDATE_TABLE_PERMISSION.try_seize(p) {
-        return crate::native_hooks::from_raw(yield_to(p, erase_export(), &[key]).word());
+        return yield_to(p, erase_export(), &[key]);
     }
     let Some(context) = raw::erase_context(key) else {
         UPDATE_TABLE_PERMISSION.release(false);
-        return crate::native_hooks::from_raw(Term::atom(atoms::FALSE).word());
+        return Term::atom(atoms::FALSE);
     };
-    crate::native_hooks::from_raw(
-        mref.with_magic_payload_mut::<EraseState, _>(|state| {
-            state.context = Some(context);
-            state.permission = true;
-            erase_copy(p, state, &mut budget, mref)
-        })
-        .expect("persistent_term_erase has its context magic reference")
-        .word(),
-    )
+    mref.with_magic_payload_mut::<EraseState, _>(|state| {
+        state.context = Some(context);
+        state.permission = true;
+        erase_copy(p, state, &mut budget, mref)
+    })
+    .expect("persistent_term_erase has its context magic reference")
 }
 
 fn erase_copy(
@@ -548,7 +543,7 @@ pub(crate) extern "C" fn erase_persistent_terms_0(
         );
     }
     let update = raw::clear_context();
-    crate::native_hooks::from_raw(publish(p, update, 0, Term::atom(atoms::TRUE)).word())
+    publish(p, update, 0, Term::atom(atoms::TRUE))
 }
 
 // Port of erl_bif_persistent.c (put_common, persistent_term_erase_1, suspend_updater).

@@ -64,10 +64,10 @@ fn encode_error(error: EncodeError) -> TermError {
     }
 }
 
-fn bif_term_error(c_p: *mut ProcessHeader, error: TermError) -> u64 {
+fn bif_term_error(c_p: *mut ProcessHeader, error: TermError) -> Term {
     match error {
-        TermError::SystemLimit => bif_system_limit(c_p).tagged_word(),
-        _ => bif_badarg(c_p).tagged_word(),
+        TermError::SystemLimit => bif_system_limit(c_p),
+        _ => bif_badarg(c_p),
     }
 }
 
@@ -102,7 +102,7 @@ pub(crate) extern "C" fn term_to_binary_1(
     let storage = match TtbContextStorage::initialize(&mut uninit, term, None, false) {
         Ok(storage) => storage,
         Err(error) => {
-            return crate::native_hooks::from_raw(bif_term_error(c_p, encode_error(error)));
+            return bif_term_error(c_p, encode_error(error));
         }
     };
     let reds = p.heap().abi.fcalls.max(0) as usize;
@@ -111,7 +111,7 @@ pub(crate) extern "C" fn term_to_binary_1(
         storage.context_mut(),
         reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
     );
-    crate::native_hooks::from_raw(match step {
+    match step {
         TtbStep::Failed(error, work) => {
             storage.cleanup();
             bump_reds(
@@ -123,7 +123,7 @@ pub(crate) extern "C" fn term_to_binary_1(
         TtbStep::Done(value, bump) => {
             storage.cleanup();
             bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
-            crate::native_hooks::raw(value)
+            value
         }
         TtbStep::Yield => {
             let state = export_ttb_context(
@@ -133,9 +133,9 @@ pub(crate) extern "C" fn term_to_binary_1(
                 Term::atom(atoms::UNDEFINED),
                 TTB_BIF_INDEXES[0],
             );
-            bif_trap_export(p, term_to_binary_trap_export(), &[state]).tagged_word()
+            bif_trap_export(p, term_to_binary_trap_export(), &[state])
         }
-    })
+    }
 }
 
 /// `erlang:term_to_binary/2`.
@@ -151,7 +151,7 @@ pub(crate) extern "C" fn term_to_binary_2(
     let storage = match TtbContextStorage::initialize(&mut uninit, term, Some(opts), false) {
         Ok(storage) => storage,
         Err(error) => {
-            return crate::native_hooks::from_raw(bif_term_error(c_p, encode_error(error)));
+            return bif_term_error(c_p, encode_error(error));
         }
     };
     let reds = p.heap().abi.fcalls.max(0) as usize;
@@ -160,7 +160,7 @@ pub(crate) extern "C" fn term_to_binary_2(
         storage.context_mut(),
         reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
     );
-    crate::native_hooks::from_raw(match step {
+    match step {
         TtbStep::Failed(error, work) => {
             storage.cleanup();
             bump_reds(
@@ -172,13 +172,13 @@ pub(crate) extern "C" fn term_to_binary_2(
         TtbStep::Done(value, bump) => {
             storage.cleanup();
             bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
-            crate::native_hooks::raw(value)
+            value
         }
         TtbStep::Yield => {
             let state = export_ttb_context(p, storage.take(), term, opts, TTB_BIF_INDEXES[1]);
-            bif_trap_export(p, term_to_binary_trap_export(), &[state]).tagged_word()
+            bif_trap_export(p, term_to_binary_trap_export(), &[state])
         }
-    })
+    }
 }
 
 /// `erlang:term_to_iovec/1`.
@@ -194,7 +194,7 @@ pub(crate) extern "C" fn term_to_iovec_1(
     let storage = match TtbContextStorage::initialize(&mut uninit, term, None, true) {
         Ok(storage) => storage,
         Err(error) => {
-            return crate::native_hooks::from_raw(bif_term_error(c_p, encode_error(error)));
+            return bif_term_error(c_p, encode_error(error));
         }
     };
     let reds = p.heap().abi.fcalls.max(0) as usize;
@@ -203,7 +203,7 @@ pub(crate) extern "C" fn term_to_iovec_1(
         storage.context_mut(),
         reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
     );
-    crate::native_hooks::from_raw(match step {
+    match step {
         TtbStep::Failed(error, work) => {
             storage.cleanup();
             bump_reds(
@@ -215,7 +215,7 @@ pub(crate) extern "C" fn term_to_iovec_1(
         TtbStep::Done(value, bump) => {
             storage.cleanup();
             bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
-            crate::native_hooks::raw(value)
+            value
         }
         TtbStep::Yield => {
             let state = export_ttb_context(
@@ -225,9 +225,9 @@ pub(crate) extern "C" fn term_to_iovec_1(
                 Term::atom(atoms::UNDEFINED),
                 TTB_BIF_INDEXES[2],
             );
-            bif_trap_export(p, term_to_binary_trap_export(), &[state]).tagged_word()
+            bif_trap_export(p, term_to_binary_trap_export(), &[state])
         }
-    })
+    }
 }
 
 /// `erlang:term_to_iovec/2`.
@@ -243,7 +243,7 @@ pub(crate) extern "C" fn term_to_iovec_2(
     let storage = match TtbContextStorage::initialize(&mut uninit, term, Some(opts), true) {
         Ok(storage) => storage,
         Err(error) => {
-            return crate::native_hooks::from_raw(bif_term_error(c_p, encode_error(error)));
+            return bif_term_error(c_p, encode_error(error));
         }
     };
     let reds = p.heap().abi.fcalls.max(0) as usize;
@@ -252,7 +252,7 @@ pub(crate) extern "C" fn term_to_iovec_2(
         storage.context_mut(),
         reds.saturating_mul(TERM_TO_BINARY_LOOP_FACTOR),
     );
-    crate::native_hooks::from_raw(match step {
+    match step {
         TtbStep::Failed(error, work) => {
             storage.cleanup();
             bump_reds(
@@ -264,13 +264,13 @@ pub(crate) extern "C" fn term_to_iovec_2(
         TtbStep::Done(value, bump) => {
             storage.cleanup();
             bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
-            crate::native_hooks::raw(value)
+            value
         }
         TtbStep::Yield => {
             let state = export_ttb_context(p, storage.take(), term, opts, TTB_BIF_INDEXES[3]);
-            bif_trap_export(p, term_to_binary_trap_export(), &[state]).tagged_word()
+            bif_trap_export(p, term_to_binary_trap_export(), &[state])
         }
-    })
+    }
 }
 
 // Port of erts/emulator/beam/external.c (erts_term_to_binary_int, EXPORT_CONTEXT), OTP-29.1.1.
@@ -353,7 +353,6 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
                     _ => arinsal_term::exc::EXC_BADARG,
                 };
                 crate::natives::bif::bif_error_trapped(p, reg, trap_export, &args[..arity], freason)
-                    .tagged_word()
             }
             TtbStep::Done(value, bump) => {
                 bump_reds(p, i32::try_from(bump).unwrap_or(i32::MAX));
@@ -365,9 +364,8 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
                         crate::natives::bif::bif_return_trap_export(),
                         &[value, undefined],
                     )
-                    .tagged_word()
                 } else {
-                    crate::native_hooks::raw(value)
+                    value
                 }
             }
             TtbStep::Yield => {
@@ -375,11 +373,11 @@ pub(crate) extern "C" fn term_to_binary_trap_1(
                     .magic_owner()
                     .expect("the TTB context has a magic reference");
                 let state = return_ttb_state(p, context, term, opts, bif_ix);
-                bif_trap_export(p, term_to_binary_trap_export(), &[state]).tagged_word()
+                bif_trap_export(p, term_to_binary_trap_export(), &[state])
             }
         }
     });
-    crate::native_hooks::from_raw(result.unwrap_or_else(|| bif_badarg(c_p).tagged_word()))
+    result.unwrap_or_else(|| bif_badarg(c_p))
 }
 
 /// `erts_debug:get_internal_state({term_to_binary, Term, Opts})`: the `term_to_binary/2` engine
@@ -422,7 +420,7 @@ pub(crate) extern "C" fn external_size_1(
     reg: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(external_size(c_p, reg, i, 1))
+    external_size(c_p, reg, i, 1)
 }
 
 /// `erlang:external_size/2`.
@@ -432,13 +430,13 @@ pub(crate) extern "C" fn external_size_2(
     reg: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(external_size(c_p, reg, i, 2))
+    external_size(c_p, reg, i, 2)
 }
 
 /// `erts_encode_ext_size[_2]` with an unbounded budget, then `make_small` or `uint_to_big`.
 // Port of erts/emulator/beam/external.c (external_size_1, external_size_2,
 // erts_encode_ext_size_2), OTP-29.1.1.
-fn external_size(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr, arity: usize) -> u64 {
+fn external_size(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr, arity: usize) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
     let result = (|| {
@@ -447,7 +445,7 @@ fn external_size(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr, arity
         Ok(TermBuilder::new(p.heap_mut()).int_from_u64(size))
     })();
     match result {
-        Ok(value) => crate::native_hooks::raw(value),
+        Ok(value) => value,
         Err(error) => bif_term_error(c_p, error),
     }
 }
@@ -488,7 +486,7 @@ pub(crate) extern "C" fn binary_to_term_1(
     reg: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(binary_to_term_start::<1>(c_p, reg, i))
+    binary_to_term_start::<1>(c_p, reg, i)
 }
 
 /// `erlang:binary_to_term/2`.
@@ -498,7 +496,7 @@ pub(crate) extern "C" fn binary_to_term_2(
     reg: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(binary_to_term_start::<2>(c_p, reg, i))
+    binary_to_term_start::<2>(c_p, reg, i)
 }
 
 /// The BADARG of `binary_to_term_N` / `binary_to_term_int` with the reductions done so far
@@ -511,7 +509,7 @@ fn b2t_error(
     error: TermError,
     consumed: i64,
     trapped_bif: Option<&'static arinsal_term::ExportEntry>,
-) -> u64 {
+) -> Term {
     bump_reds(
         p,
         (consumed / B2T_BYTES_PER_REDUCTION).clamp(0, i64::from(i32::MAX)) as i32,
@@ -521,7 +519,7 @@ fn b2t_error(
             TermError::SystemLimit => arinsal_term::exc::EXC_SYSTEM_LIMIT,
             _ => arinsal_term::exc::EXC_BADARG,
         };
-        return crate::natives::bif::bif_error_trapped(p, reg, bif, args, freason).tagged_word();
+        return crate::natives::bif::bif_error_trapped(p, reg, bif, args, freason);
     }
     crate::bif_table::set_bif_arg(reg, 0, args[0]);
     if args.len() > 1 {
@@ -531,7 +529,7 @@ fn b2t_error(
         .get(1)
         .is_some_and(|options| super::external_dec::decode_options_badopt(Some(*options)))
     {
-        return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)).tagged_word();
+        return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
     }
     bif_term_error(c_p, error)
 }
@@ -542,7 +540,7 @@ fn binary_to_term_start<const ARITY: usize>(
     c_p: *mut ProcessHeader,
     reg: *mut Term,
     i: ErtsCodePtr,
-) -> u64 {
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<ARITY>(reg);
     let bif_number = match ARITY {
@@ -566,16 +564,14 @@ pub(crate) extern "C" fn binary_to_term_trap_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(
-        mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {
-            let ctx = holder.0.as_mut()?;
-            b2t_init_reds(p, ctx);
-            let exit = b2t_run(p, ctx);
-            Some(b2t_exit_exported(c_p, reg, i, p, holder, exit, false))
-        })
-        .flatten()
-        .unwrap_or_else(|| bif_badarg(c_p).tagged_word()),
-    )
+    mref.with_magic_payload_mut::<B2tHolder, _>(|holder| {
+        let ctx = holder.0.as_mut()?;
+        b2t_init_reds(p, ctx);
+        let exit = b2t_run(p, ctx);
+        Some(b2t_exit_exported(c_p, reg, i, p, holder, exit, false))
+    })
+    .flatten()
+    .unwrap_or_else(|| bif_badarg(c_p))
 }
 
 /// `initial_reds = ERTS_BIF_REDS_LEFT(p) * B2T_BYTES_PER_REDUCTION`, `ctx->reds = initial_reds`.
@@ -595,7 +591,7 @@ fn binary_to_term_int(
     i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     mut ctx: B2tContext,
-) -> u64 {
+) -> Term {
     b2t_init_reds(p, &mut ctx);
     let exit = b2t_run(p, &mut ctx);
     if let B2tExit::Done | B2tExit::Fail(_) = exit {
@@ -633,7 +629,7 @@ fn b2t_exit_exported(
     holder: &mut B2tHolder,
     exit: B2tExit,
     first_call: bool,
-) -> u64 {
+) -> Term {
     let ctx = holder.0.as_mut().expect("active binary_to_term context");
     if let B2tExit::Done | B2tExit::Fail(_) = exit {
         let result = b2t_finish(c_p, reg, p, ctx, exit, first_call);
@@ -647,7 +643,7 @@ fn b2t_exit_exported(
     }
     // Port of erts/emulator/beam/external.c:2138 (binary_to_term_int: BUMP_ALL_REDS), OTP-29.1.1.
     crate::natives::bif::bump_all_reds(p);
-    bif_trap_export(p, binary_to_term_trap_export(), &[mref]).tagged_word()
+    bif_trap_export(p, binary_to_term_trap_export(), &[mref])
 }
 
 /// `B2TDone` / `B2TDecodeFail` of `binary_to_term_int`: the result or the BADARG.
@@ -658,7 +654,7 @@ fn b2t_finish(
     ctx: &B2tContext,
     exit: B2tExit,
     first_call: bool,
-) -> u64 {
+) -> Term {
     match exit {
         B2tExit::Fail(error) => {
             if !first_call {
@@ -679,7 +675,7 @@ fn b2t_finish(
                 ((ctx.initial_reds - ctx.reds) / B2T_BYTES_PER_REDUCTION)
                     .clamp(0, i64::from(i32::MAX)) as i32,
             );
-            crate::native_hooks::raw(ctx.result)
+            ctx.result
         }
     }
 }
@@ -825,10 +821,10 @@ pub(crate) extern "C" fn erts_debug_dist_ext_to_term_2(
         return bif_badarg(c_p);
     }
     let mut factory = HeapReservation::new(p.heap_mut(), hsz as usize);
-    crate::native_hooks::from_raw(match erts_decode_dist_ext(&mut factory, &mut ede, true) {
-        Some(result) => crate::native_hooks::raw(result),
-        None => bif_badarg(c_p).tagged_word(),
-    })
+    match erts_decode_dist_ext(&mut factory, &mut ede, true) {
+        Some(result) => result,
+        None => bif_badarg(c_p),
+    }
 }
 
 arinsal_term::magic_payload!(

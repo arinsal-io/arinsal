@@ -740,7 +740,7 @@ int main(void) {
         .status_polled();
     if !matches!(compiled, Ok(status) if status.success()) {
         eprintln!("clang unavailable; skipping inherited port descriptor differential test");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         return;
     }
 

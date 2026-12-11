@@ -96,12 +96,7 @@ fn trace_port_session_receive(
         PortReceive::Commandv(ev) => {
             let words = 6 + ev.vsize as usize * (2 + REFC_BITS_SIZE);
             if words > LOCAL_HEAP_SIZE {
-                let block = AllocBlock::new(ErtsAlcType::TMP, words).unwrap_or_else(|_| {
-                    arinsal_alloc::typed::erts_alloc_enomem(
-                        ErtsAlcType::TMP,
-                        words * size_of::<u64>(),
-                    )
-                });
+                let block = AllocBlock::new(ErtsAlcType::TMP, words);
                 hp = orig_heap.insert(block).as_mut_ptr();
             }
             let mut arg = Term::NIL;
@@ -316,13 +311,13 @@ pub(super) fn with_tracer_options(
         arinsal_term::global_empty_tuple()
     } else {
         keys[0] = (len as u64) << 6;
-        crate::native_hooks::from_raw(keys.as_ptr() as u64 | 2)
+        arinsal_term::raw::make_boxed(keys.as_mut_ptr())
     };
     map[0] = MAP_HEADER_FLATMAP;
     map[1] = len as u64;
     map[2] = key_tuple.word();
     // The callback runs synchronously while the stack terms are live.
-    send(crate::native_hooks::from_raw(map.as_ptr() as u64 | 2));
+    send(arinsal_term::raw::make_boxed(map.as_mut_ptr()));
 }
 
 #[derive(Default)]
@@ -1052,7 +1047,9 @@ impl AtomicErtsTracer {
     /// `erts_atomic_read_nob`: the tracer word.
     #[inline]
     pub(crate) fn load(&self) -> Term {
-        crate::native_hooks::from_raw(self.0.load(Ordering::Relaxed))
+        // SAFETY: the atomic slot owns a tracer word. Readers hold the scheduler or lock
+        // protection required by the tracer's owner while inspecting the loaded term.
+        unsafe { Term::from_raw_bits(self.0.load(Ordering::Relaxed)) }
     }
 
     /// `erts_tracer_update(&field, tracer)`. The `swap` hands each replaced tracer to one
@@ -1064,7 +1061,8 @@ impl AtomicErtsTracer {
         // The copy is made first: `tracer` may be part of the tracer being replaced.
         let new = std::mem::ManuallyDrop::new(ErtsTracer::new(tracer));
         let old = self.0.swap(new.0.word(), Ordering::AcqRel);
-        drop(ErtsTracer(crate::native_hooks::from_raw(old)));
+        // SAFETY: the exchange hands the previous owned tracer term to this writer.
+        drop(ErtsTracer(unsafe { Term::from_raw_bits(old) }));
     }
 
     /// Replace the tracer `old` read by [`load`](Self::load) with nil and free it, unless
@@ -1174,11 +1172,7 @@ fn destroy_tracer_nif(data: *mut ()) {
 /// `erts_alloc` a block of `ty` and move `value` into it. `words` covers `T`.
 fn alloc_value<T>(ty: ErtsAlcType, words: usize, value: T) -> *mut T {
     assert!(words * size_of::<u64>() >= size_of::<T>() && align_of::<T>() <= align_of::<u64>());
-    let block = AllocBlock::new(ty, words)
-        .expect("erts_alloc: out of memory for tracing")
-        .into_raw()
-        .cast::<T>()
-        .as_ptr();
+    let block = AllocBlock::new(ty, words).into_raw().cast::<T>().as_ptr();
     // SAFETY: the fresh block is word aligned and large enough for one `T`.
     unsafe { block.write(value) };
     block.expose_provenance() as *mut T

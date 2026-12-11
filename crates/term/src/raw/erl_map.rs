@@ -11,6 +11,51 @@ use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use std::ops::{Deref, DerefMut};
 use std::{marker::PhantomData, mem::MaybeUninit};
 
+// Port of erts/emulator/beam/erl_map.c (hashmap_from_chunked_array), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn hxnode(nodes: &[HxNode], index: usize) -> &HxNode {
+    // SAFETY: the chunked builder follows skip counts between initialized runs. It reads
+    // the next run only during iterations for nodes before the final run.
+    unsafe { nodes.get_unchecked(index) }
+}
+
+// Port of erts/emulator/beam/erl_map.c (hxnodecmp), OTP-29.1.1.
+pub(crate) fn node_cmp_hash(a: *const HxNode, b: *const HxNode) -> i32 {
+    // SAFETY: qsort passes two initialized records from its live HxNode array.
+    let (a_hx, b_hx) = unsafe { ((*a).hx, (*b).hx) };
+    if a_hx < b_hx {
+        1
+    } else if a_hx == b_hx {
+        0
+    } else {
+        -1
+    }
+}
+
+// Port of erts/emulator/beam/erl_map.c (hxnodecmpkey), OTP-29.1.1.
+pub(crate) fn node_cmp_key(a: *const HxNode, b: *const HxNode) -> i32 {
+    // SAFETY: qsort passes two initialized leaf records from its live HxNode array.
+    let (a_val, b_val) = unsafe { ((*a).val, (*b).val) };
+    crate::cmp_exact(crate::hamt::leaf_key(a_val), crate::hamt::leaf_key(b_val)).signum() as i32
+}
+
+// Port of erts/emulator/beam/utils.c (erts_qsort_swap), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn swap_nodes(left: *mut HxNode, right: *mut HxNode) {
+    if left == right {
+        return;
+    }
+    let left = left.cast::<u64>();
+    let right = right.cast::<u64>();
+    for word in 0..size_of::<HxNode>() / size_of::<u64>() {
+        let left = left.wrapping_add(word);
+        let right = right.wrapping_add(word);
+        let value = super::load_at(right);
+        super::store_at(right, super::load_at(left));
+        super::store_at(left, value);
+    }
+}
+
 /// A boxed HAMT node. Heads carry the map size, bitmap nodes pack their occupied slots,
 /// and collision tuples have only leaf slots. Each leaf is a `Cons` with key and value.
 // Port of erts/emulator/beam/erl_map.h (HAMT_SUBTAG_*, MAP_HEADER_VAL), OTP-29.1.1.
@@ -203,6 +248,18 @@ pub(crate) fn hashmap_iterator_next(stack: &mut WStack<u64, 16>) -> Term {
     }
 }
 
+/// Count the leaves under a live boxed HAMT node.
+// Port of erts/emulator/beam/erl_map.c (hashmap_subtree_size), OTP-29.1.1.
+pub fn hashmap_subtree_size(node: Term) -> usize {
+    let mut stack = WStack::new();
+    hashmap_iterator_init(&mut stack, node);
+    let mut size = 0;
+    while !hashmap_iterator_next(&mut stack).is_non_value() {
+        size += 1;
+    }
+    size
+}
+
 /// Build a hashmap from leaf conses already committed to the caller's heap.
 ///
 /// # Safety
@@ -246,7 +303,7 @@ impl HxNodeArray {
         let words = size
             .checked_mul(Self::WORDS_PER_NODE)
             .expect("hxnode array size fits");
-        let block = AllocBlock::new(allocation_type, words).expect("erts_alloc hxnode array");
+        let block = AllocBlock::new(allocation_type, words);
         Self { block, len: 0 }
     }
 

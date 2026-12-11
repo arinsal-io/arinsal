@@ -92,7 +92,7 @@ pub fn assemble(lines: &[&str]) -> Option<Vec<Vec<u8>>> {
             ends[i] = usize::from_str_radix(addr, 16).expect("symbol address");
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     let mut start = 0;
     Some(
         ends.into_iter()

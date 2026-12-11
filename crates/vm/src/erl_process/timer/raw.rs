@@ -499,7 +499,6 @@ impl TimerPtr {
                 ErtsAlcType::LL_PTIMER,
                 size_of::<TwTimer>(),
             )
-            .expect("ERTS_ALC_T_LL_PTIMER allocation")
             .cast::<TwTimer>(),
         };
         // SAFETY: the block has the timer's size; it is initialized before its address is
@@ -517,7 +516,6 @@ impl TimerPtr {
             ErtsAlcType::HL_PTIMER,
             size_of::<HlTimer>(),
         )
-        .expect("ERTS_ALC_T_HL_PTIMER allocation")
         .cast::<HlTimer>();
         // SAFETY: as in `tw_timer_alloc`.
         unsafe { raw.write(HlTimer::new(ERTS_TMR_ROFLG_HLT, timeout_pos)) };
@@ -541,7 +539,6 @@ impl TimerPtr {
                     ErtsAlcType::BIF_TIMER,
                     bytes,
                 )
-                .expect("ERTS_ALC_T_BIF_TIMER allocation")
                 .cast::<BifEntry>(),
                 false,
             ),
@@ -1545,8 +1542,7 @@ impl BifTimerYieldState {
     const WORDS: usize = 3;
 
     pub(crate) fn new(bif_timers: *mut ErtsBifTimers, cursor: BifTimerYieldCursor) -> Self {
-        let mut block = AllocBlock::new(ErtsAlcType::BTM_YIELD_STATE, Self::WORDS)
-            .expect("erts_alloc ERTS_ALC_T_BTM_YIELD_STATE");
+        let mut block = AllocBlock::new(ErtsAlcType::BTM_YIELD_STATE, Self::WORDS);
         Self::write(&mut block, bif_timers, cursor);
         Self(block)
     }

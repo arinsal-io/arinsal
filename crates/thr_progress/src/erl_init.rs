@@ -75,9 +75,9 @@ pub fn erts_exit_vv_report(mode: ExitMode, slogan: &[u8]) {
     // erl_error of the caller's "<slogan>\n" format: erts_fprintf writes `\n` as `\r\n` on
     // this platform.
     let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(slogan);
-    let _ = stderr.write_all(b"\r\n");
-    let _ = stderr.flush();
+    drop(stderr.write_all(slogan));
+    drop(stderr.write_all(b"\r\n"));
+    drop(stderr.flush());
     drop(stderr);
     ERTS_EXIT_CODE.store(mode as u8, Ordering::Relaxed);
     let dump = match mode {
@@ -119,7 +119,7 @@ pub fn erts_thr_fatal_error(err: i32, what: &str) -> ! {
         erts_exit(ExitMode::Dump, &slogan)
     }
     let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{slogan}");
-    let _ = stderr.flush();
+    drop(writeln!(stderr, "{slogan}"));
+    drop(stderr.flush());
     std::process::abort()
 }

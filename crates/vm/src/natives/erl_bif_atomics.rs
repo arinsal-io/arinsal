@@ -71,7 +71,7 @@ pub(crate) extern "C" fn atomics_new_2(
         return bif_system_limit(c_p);
     };
     let mut heap = ProcessHeapHandle(p.heap_mut());
-    crate::native_hooks::from_raw(TermBuilder::new(&mut heap).magic_ref(owner).word())
+    TermBuilder::new(&mut heap).magic_ref(owner)
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_get_2), OTP-29.1.1.

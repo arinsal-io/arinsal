@@ -1154,15 +1154,9 @@ impl Port {
         state & (SFLG_EXITING | SFLG_CLOSING) == 0
     }
 
-    /// Port of io.c:3940 (erts_deliver_port_exit) and io.c:3653 (flush_port).
+    /// Port of io.c:3653 (flush_port).
     /// The driver can terminate the port recursively during the flush callback.
     pub fn flush_port(&self) {
-        // Keep process lookups invalid across the EXITING to CLOSING transition.
-        let _ = self
-            .f_state()
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                Some((state & !SFLG_EXITING) | SFLG_CLOSING)
-            });
         if let Some(flush) = self.f_driver().callbacks.flush {
             crate::drv::task::call1(flush, self.data());
         }

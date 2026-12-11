@@ -34,6 +34,13 @@ unsafe impl Send for ErtsSignalInQueue {}
 unsafe impl Send for RecvMarker {}
 
 impl RecvMarker {
+    /// `ERL_MESSAGE_TERM` of a linked receive marker during process inspection.
+    // Port of erts/emulator/beam/erl_message.h (ERL_MESSAGE_TERM) and break.c
+    // (print_process_info), OTP-29.1.1.
+    pub fn message_term(&self) -> crate::Term {
+        crate::Term(Sig::tag(NonNull::from(&self.header).cast()) as u64)
+    }
+
     /// Repair a successor receive marker's `prev_next` after unlinking a message.
     ///
     /// Contract (as every node accessor): `node` is a live node the caller, holding MAIN, has

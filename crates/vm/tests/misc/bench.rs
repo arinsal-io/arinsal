@@ -54,9 +54,8 @@ fn benchmark_kernels_match_otp_small_cases() {
             n.to_string()
         } else {
             let mut buffer = arinsal_float::FloatBuffer::uninit();
-            // SAFETY: EvalResult keeps the process heap alive while formatting.
             let bytes = arinsal_float::d2s_buffered(
-                unsafe { result.term.float_ref() }.unwrap().get(),
+                arinsal_term::raw::float_value(result.term).unwrap(),
                 &mut buffer,
             )
             .unwrap();
@@ -64,7 +63,7 @@ fn benchmark_kernels_match_otp_small_cases() {
         };
         assert_eq!(actual, expected, "{function}({n})");
     }
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -115,7 +114,7 @@ fn select_tables_match_otp() {
             .unwrap();
         assert_eq!(actual.term.to_string(), expected, "{function}({n})");
     }
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -168,5 +167,5 @@ fn continuations_survive_stack_collection() {
     let expected = String::from_utf8(otp.stdout).unwrap();
     assert_eq!(expected, "{500500,true}");
     assert_eq!(actual, expected);
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }

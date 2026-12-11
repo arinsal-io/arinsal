@@ -669,13 +669,7 @@ pub(crate) extern "C" fn make_fun_3(
 // Port of erts/emulator/beam/bif.c (self_0), OTP-29.1.1.
 pub(crate) extern "C" fn self_0(c_p: *mut ProcessHeader, _reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    arinsal_term::raw::term_from_bits(
-        p.heap()
-            .abi
-            .common
-            .id
-            .load(std::sync::atomic::Ordering::Relaxed),
-    )
+    p.process().id()
 }
 
 /// `group_leader/0`: `BIF_RET(BIF_P->group_leader)`.
@@ -950,12 +944,10 @@ fn process_flag(p: &mut crate::CP<'_>, flag: Term, value: Term) -> Term {
     if flag == Term::atom(atoms::MONITOR_NODES) {
         return crate::node_tables::erts_monitor_nodes(p, value, Term::NIL);
     }
-    // SAFETY: `flag` is a live term of the caller's heap (BIF_ARG_1).
-    if let Some(tuple) = unsafe { flag.tuple_ref() }
-        && tuple.len() == 2
-        && tuple.get(0) == Some(Term::atom(atoms::MONITOR_NODES))
+    if let Ok((name, options)) =
+        arinsal_term::raw::Tuple2::try_from(flag).map(arinsal_term::raw::Tuple2::pair)
+        && name == Term::atom(atoms::MONITOR_NODES)
     {
-        let options = tuple.get(1).expect("2-tuple");
         return crate::node_tables::erts_monitor_nodes(p, value, options);
     }
     let old = crate::natives::proc::process_flag_aux(p.as_ptr(), None, flag, value);
@@ -2523,7 +2515,7 @@ fn float_to_charbuf(
         Scientific,
     }
 
-    let value = crate::natives::raw::float_ref(&value)?;
+    let value = arinsal_term::raw::float_value(value)?;
     let mut decimals = SYS_DEFAULT_FLOAT_DECIMALS;
     let mut compact = false;
     let mut fmt_type = FmtType::Legacy;
@@ -2553,11 +2545,11 @@ fn float_to_charbuf(
         return None;
     }
     if fmt_type == FmtType::Fixed {
-        arinsal_float::sys_double_to_chars_fast(value.get(), buffer, decimals, compact)
+        arinsal_float::sys_double_to_chars_fast(value, buffer, decimals, compact)
     } else if fmt_type == FmtType::Short {
-        arinsal_float::d2s_buffered(value.get(), buffer)
+        arinsal_float::d2s_buffered(value, buffer)
     } else {
-        arinsal_float::sys_double_to_chars_ext(value.get(), buffer, decimals)
+        arinsal_float::sys_double_to_chars_ext(value, buffer, decimals)
     }
 }
 

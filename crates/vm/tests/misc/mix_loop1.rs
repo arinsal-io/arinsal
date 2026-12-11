@@ -101,7 +101,7 @@ fn os_env_pairs_match_otp() {
 #[test]
 fn code_path_autoload_matches_otp() {
     let dir = std::env::temp_dir().join(format!("mix_loop1_autoload_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("mix_loop1_autoload.erl");
     std::fs::write(
@@ -144,7 +144,7 @@ fn code_path_autoload_matches_otp() {
             break status;
         }
         if started.elapsed() > std::time::Duration::from_secs(40) {
-            let _ = child.kill();
+            drop(child.kill());
             panic!("arinsal autoload timed out");
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -153,5 +153,5 @@ fn code_path_autoload_matches_otp() {
     let actual = std::fs::read(dir.join("out")).expect("arinsal output");
     let expected = std::fs::read(&expected_out).expect("erl output");
     similar_asserts::assert_eq!(actual, expected);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

@@ -1043,6 +1043,7 @@ mod tests {
         let lines = global_lines(&dump, "bif_element_shared");
         let mut global = BeamGlobalAssembler::declare_labels(
             crate::common::process_offsets::ProcessOffsets::ERTS_X86_64,
+            false,
         );
         let label = global.label(GlobalLabels::BifElementShared);
         global.asm.bind(label);

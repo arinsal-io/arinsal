@@ -471,8 +471,8 @@ fn run(program: &Path, args: &[&str], dir: &Path) -> Run {
                 );
             }
             Ok(None) if started.elapsed() > Duration::from_secs(120) => {
-                let _ = child.kill();
-                let _ = child.wait_polled();
+                drop(child.kill());
+                drop(child.wait_polled());
                 panic!("{} timed out", program.display());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -574,7 +574,7 @@ fn probe_both_with(
     ];
     let expected = run(Path::new("erl"), &args, &dir);
     let actual = run(&arinsal, &args, &dir);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     Some((expected, actual))
 }
 

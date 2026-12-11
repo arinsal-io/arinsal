@@ -3,7 +3,7 @@
 pub(crate) mod mmap;
 pub(crate) mod mseg;
 
-use crate::alloc_util::{AllctrState, AllocError, CpoolStat};
+use crate::alloc_util::{AllctrState, CpoolStat};
 use crate::ddq::DdTail;
 use crate::instances::{ErtsThrAllocData, ThreadSpecificAllocators};
 use crate::typed::ErtsAllocatorFunctions;
@@ -15,6 +15,14 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 
 const WORD_BYTES: usize = std::mem::size_of::<usize>();
 const BIN_FLAG_WRITABLE: u64 = 1 << 2;
+
+/// Copies disjoint, live payload ranges while the allocator owns both for realloc.
+// Port of sys_memcpy in erl_alloc_util.c (mbc_realloc, realloc_thr_pref), OTP-29.1.1.
+pub(crate) fn copy_payload(source: usize, target: usize, len: usize) {
+    debug_assert!(source + len <= target || target + len <= source);
+    // SAFETY: Realloc owns both payload ranges for the copy, and they are disjoint.
+    unsafe { std::ptr::copy_nonoverlapping(source as *const u8, target as *mut u8, len) }
+}
 
 // Port of erts/emulator/beam/erl_alloc.c:100 (`lock_all_physical_memory`), OTP-29.1.1.
 static LOCK_ALL_PHYSICAL_MEMORY: AtomicBool = AtomicBool::new(false);
@@ -69,7 +77,6 @@ pub(crate) fn set_thr_alloc_data(data: &'static ErtsThrAllocData, ix: usize, han
         for aix in first_alloc_util..=ERTS_ALC_A_MAX {
             let allctr = if handler {
                 allocator_entry(aix)
-                    .ok()
                     .filter(|entry| entry.has_delayed_dealloc() && ix < entry.instance_count())
                     .map_or(0, |entry| entry.allctr(ix))
             } else {
@@ -269,14 +276,9 @@ pub(crate) fn allocator_functions(alloc_no: usize) -> &'static ErtsAllocatorFunc
 }
 
 // Port of erl_alloc.c (erts_allctr_thr_spec), OTP-29.1.1.
-pub(crate) fn allocator_entry(
-    alloc_no: usize,
-) -> Result<&'static ThreadSpecificAllocators, AllocError> {
+pub(crate) fn allocator_entry(alloc_no: usize) -> Option<&'static ThreadSpecificAllocators> {
     let tspec = allctr_thr_spec(alloc_no);
-    tspec
-        .enabled()
-        .then_some(tspec)
-        .ok_or(AllocError::InvalidAllocation)
+    tspec.enabled().then_some(tspec)
 }
 
 /// Read `tspec->allctr[ix]` beyond the erased allocator dispatch ABI.
@@ -360,6 +362,24 @@ pub(crate) struct Allctr {
 unsafe impl Sync for Allctr {}
 
 impl Allctr {
+    // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_start), OTP-29.1.1.
+    pub(crate) fn abort_main_carrier_start(&self, allocation_type: &str) -> ! {
+        if self.thread_safe {
+            let mutex = std::ptr::from_ref(&self.mutex)
+                .cast::<crate::ethread::EthrMutex>()
+                .cast_mut();
+            // SAFETY: ErtsMtx is transparent over EthrMutex. Startup owns this unlocked
+            // mutex, and the fatal exit prevents any subsequent use or drop of the mutex.
+            let result = unsafe { crate::ethread::ethr_mutex_destroy(mutex) };
+            if result != 0 {
+                crate::typed::allocator_abort("Failed to destroy allocator mutex at startup");
+            }
+        }
+        crate::typed::allocator_abort(&format!(
+            "Failed to create main carrier for {allocation_type}"
+        ))
+    }
+
     pub(crate) fn new(
         ix: usize,
         thread_safe: bool,
@@ -827,6 +847,23 @@ impl CarrierRef {
         // SAFETY: as in `bytes`; the allocator owns its carriers exclusively while it is
         // borrowed mutably, which the caller's `'a` borrow stands for.
         unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) }
+    }
+
+    /// `sys_memcpy` in `mbc_realloc`, erl_alloc_util.c, OTP-29.1.1.
+    pub(crate) fn copy_bytes(self, to: Self, source: usize, target: usize, len: usize) {
+        debug_assert!(
+            source >= self.start && source + len <= self.start + (self.read(self.start) & !7)
+        );
+        debug_assert!(target >= to.start && target + len <= to.start + (to.read(to.start) & !7));
+        copy_payload(source, target, len);
+    }
+
+    /// `sys_memmove` in `mbc_realloc`, erl_alloc_util.c, OTP-29.1.1.
+    pub(crate) fn move_bytes(self, source: usize, target: usize, len: usize) {
+        debug_assert!(target >= self.start && target < source);
+        debug_assert!(source + len <= self.start + (self.read(self.start) & !7));
+        // SAFETY: Realloc owns both payload ranges in this carrier. They can overlap.
+        unsafe { std::ptr::copy(source as *const u8, target as *mut u8, len) }
     }
 
     /// Stores `value` into the word at address `addr` of the carrier; see `load`.

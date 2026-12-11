@@ -276,10 +276,7 @@ impl super::beam_asm_global::BeamGlobalAssembler {
 
         // Port of `BeamModuleAssembler::codegen(char *, size_t)`: flatten, resolve
         // cross-section fixups, relocate to `buff`, then copy the complete image there.
-        ba.asm.write_logger();
-        let mut code = core::mem::take(&mut ba.asm.a)
-            .finish()
-            .expect("Could not resolve all labels");
+        let mut code = ba.asm.a.finish().expect("Could not resolve all labels");
         let size = code.code_size();
         debug_assert!(size <= buf.len(), "NIF call stub buffer too small");
         code.relocate(buf.as_mut_ptr() as u64)
@@ -433,19 +430,13 @@ impl BeamModuleAssembler {
     // (BeamModuleAssembler::emit), OTP-29.1.1.
     #[inline]
     pub fn emit(&mut self, specific_op: usize, args: &[ArgVal]) -> bool {
-        if self.asm.a.logger_text().is_some()
+        if self.asm.a.has_logger()
             && let Some((name, _)) = arinsal_beamops::specific_op(specific_op as u16)
         {
             self.asm.a.comment(name);
         }
         arinsal_beamops::beamasm_emit!(self, specific_op, args);
         true
-    }
-
-    /// The text the logger collected so far (`+JDdump`), taken: the module's listing up to
-    /// here. `None` without a logger.
-    pub fn take_logger_text(&mut self) -> Option<String> {
-        self.asm.a.take_logger_text()
     }
 
     /// A module assembler for `num_labels` BEAM labels, unnamed as when no assembly dump is
@@ -476,7 +467,7 @@ impl BeamModuleAssembler {
         // constructor and reads as a default `Label()` (`std::unordered_map::operator[]`).
         let mut raw_labels = StdUnorderedMap::default();
         raw_labels.reserve(num_labels as usize + 1);
-        if asm.a.logger_text().is_some() {
+        if asm.a.has_logger() {
             // The named labels of the file sorted on the label id (`std::qsort(entries, ...)`).
             let mut named = if beam.is_null() {
                 Vec::new()
@@ -1701,6 +1692,7 @@ mod tests {
         let output_path = output_path.to_str().unwrap();
         let ga = BeamGlobalAssembler::declare_labels(
             crate::common::process_offsets::ProcessOffsets::ERTS_X86_64,
+            false,
         );
         let mut module = BeamModuleAssembler::new_module_with_logger(
             &ga,

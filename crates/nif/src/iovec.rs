@@ -7,9 +7,9 @@
 //! shared block that every entry referencing it retains.
 use crate::ErlNifEnv;
 use crate::binref::{alloc_block, handle_clone, handle_free, owner_from_handle};
-use crate::raw::{binary_view, cons, copy_iovec_binary, deref_mut};
+use crate::raw::{cons, copy_binary_to_buffer, deref_mut};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf};
-use arinsal_term::raw::bitstring_br_val;
+use arinsal_term::raw::BinRef;
 use arinsal_term::{Term, TermBuilder, writable_finalize};
 use std::ffi::{c_int, c_void};
 
@@ -117,8 +117,7 @@ fn cell(list: Term) -> Option<(Term, Term)> {
 
 /// Size in bytes, start bit and whether erts references (rather than copies) the binary.
 fn describe(binary: Term) -> Option<(usize, usize, bool)> {
-    // SAFETY: `binary` is an argument of the running NIF call, whose heap stays live.
-    let view = binary_view(binary)?;
+    let view = BinRef::try_from(binary).ok()?;
     if view.bit_len() % 8 != 0 {
         return None;
     }
@@ -198,22 +197,21 @@ fn fill(env: *mut ErlNifEnv, slice: &Slice, iovec: &mut ErlNifIOVec) -> Option<(
         let (binary, tail) = cell(cursor)?;
         // ERTS_PIN_BITSTRING: a writable binary is shrunk in place, never reallocated.
         writable_finalize(binary);
-        let view = binary_view(binary)?;
+        let view = BinRef::try_from(binary).ok()?;
         let size = view.bit_len() / 8;
-        let start = view.start_bit();
         // marshal_iovec_binary: an aligned off-heap binary is named by `br->val` and its
         // bytes in place; any other is copied into the common buffer.
-        let (mut base, ref_bin) = if view.is_off_heap() && start % 8 == 0 {
+        let (mut base, ref_bin) = if let Some(bytes) = view.bytes()
+            && let Some(bin) = view.binary_ptr()
+        {
             // The term keeps `br->val` alive; this function takes no count of its own.
-            let ref_bin = bitstring_br_val(binary)?.as_ptr().cast::<c_void>();
-            let base = view.bytes().as_ptr().wrapping_add(start / 8).cast_mut();
-            (base, ref_bin)
+            (bytes.as_ptr().cast_mut(), bin.as_ptr().cast::<c_void>())
         } else {
             // erts leaves `copy_buffer` zeroed when `copied_size == 0`; an empty heap binary
             // then names that NULL buffer with size 0 and adds no entries.
             let (copy_bin, block) = copy.unwrap_or((std::ptr::null_mut(), std::ptr::null_mut()));
             let base = block.wrapping_add(copy_offset);
-            copy_iovec_binary(&view, base);
+            copy_binary_to_buffer(view, base);
             copy_offset += size;
             (base, copy_bin)
         };

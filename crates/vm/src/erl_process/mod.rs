@@ -1597,7 +1597,7 @@ impl Process {
 
     /// `p->common.id`: the tagged pid word in the task prefix.
     #[inline(always)]
-    pub(crate) fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> arinsal_term::Term {
         proc_ref::raw::common_id(self)
     }
 
@@ -1605,7 +1605,7 @@ impl Process {
     // Port of erts/emulator/beam/erl_ptab.h (ErtsPTabElementCommon.id), OTP-29.1.1.
     #[inline(always)]
     pub fn pid(&self) -> Pid {
-        Pid::from_internal(arinsal_term::raw::term_from_bits(self.id()))
+        Pid::from_internal(self.id())
     }
 
     /// `erts_proc_lock(p, ERTS_PROC_LOCK_MAIN)`: the fields MAIN protects are plain members
@@ -2055,7 +2055,7 @@ impl ErtsPTab {
         // The table's reference is the `refc` 1 that `erts_ptab_new_element` set; the creator
         // keeps `Process *` without a reference.
         let child = process.ptr();
-        let _ = process.into_raw();
+        std::mem::forget(process);
         Some(SpawnedProcess::new(child, main_lock))
     }
 
@@ -3273,7 +3273,6 @@ fn handle_reap_ports(esdp: &ErtsSchedulerData, aux_work: u32) -> u32 {
 /// once; work waiting for thread progress keeps its SSI flag but is not returned, so the
 /// caller sleeps until the progress wakeup its handler requested.
 // Port of erts/emulator/beam/erl_process.c:2665 (handle_aux_work), OTP-29.1.1.
-#[must_use]
 fn handle_aux_work(
     esdp: Option<&ErtsSchedulerData>,
     aux_work_data: &ErtsAuxWorkData,
@@ -5244,14 +5243,19 @@ impl Process {
     // Port of erts/emulator/beam/erl_process.h (erts_schedule_dirty_sys_execution), OTP-29.1.1.
     pub fn set_dirty_active_sys(&self) {
         let state = self.proc_state();
-        debug_assert_ne!(
-            state.load(Ordering::Acquire) & (psflg::RUNNING | psflg::RUNNING_SYS),
-            0
-        );
-        let _ = state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
-            (word & (psflg::DIRTY_ACTIVE_SYS | psflg::EXITING) == 0)
-                .then_some(word | psflg::DIRTY_ACTIVE_SYS)
-        });
+        let mut current = state.load(Ordering::Relaxed);
+        debug_assert_ne!(current & (psflg::RUNNING | psflg::RUNNING_SYS), 0);
+        while current & (psflg::DIRTY_ACTIVE_SYS | psflg::EXITING) == 0 {
+            match state.compare_exchange(
+                current,
+                current | psflg::DIRTY_ACTIVE_SYS,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Whether `ERTS_PXSFLG_MAYBE_SELF_SIGS` is set.
@@ -8456,7 +8460,7 @@ fn erts_schedule(
                         thr_progress::erts_thr_progress_leader_update(managed_thread);
                     }
                     if aux_work != 0 {
-                        let _ = handle_aux_work(
+                        handle_aux_work(
                             Some(esdp),
                             &esdp.aux_work_data,
                             &esdp.alcu_blockscan,
@@ -9171,8 +9175,7 @@ pub(super) fn worker_loop(esdp: &'static ErtsSchedulerData) {
     arinsal_alloc::erts_alloc_register_scheduler(
         arinsal_alloc::ThreadKind::Scheduler(id + 1),
         &esdp.aux_work_data.alloc_data,
-    )
-    .expect("scheduler owns its allocator instance");
+    );
     arinsal_alloc::mseg::erts_mseg_late_init();
     // Port of erts/emulator/beam/erl_process.c:8782 (sched_thread_func), OTP-29.1.1.
     esdp.aux_work_data
@@ -9756,7 +9759,7 @@ pub(super) fn dirty_scheduler_loop(esdp: &'static ErtsSchedulerData) {
     let _unmanaged = ssi::raw::register_unmanaged(esdp.ssi);
     sched_data_key::set_sched_data(esdp);
     // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_scheduler), OTP-29.1.1.
-    let _ = arinsal_alloc::erts_alloc_register_scheduler(
+    arinsal_alloc::erts_alloc_register_scheduler(
         match kind {
             DirtyKind::Cpu => arinsal_alloc::ThreadKind::DirtyCpu(no),
             DirtyKind::Io => arinsal_alloc::ThreadKind::DirtyIo(no),

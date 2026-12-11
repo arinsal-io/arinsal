@@ -70,8 +70,8 @@ fn run(program: &Path, dir: &Path, module: &str, function: &str) -> (bool, Strin
                 );
             }
             Ok(None) if started.elapsed() > Duration::from_secs(60) => {
-                let _ = child.kill();
-                let _ = child.wait_polled();
+                drop(child.kill());
+                drop(child.wait_polled());
                 panic!("{} timed out in {function}", program.display());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -95,7 +95,7 @@ fn compare(function: &str) {
     std::fs::write(dir.join(format!("{MODULE}.beam")), beam).unwrap();
     let (erl_ok, expected) = run(Path::new("erl"), &dir, MODULE, function);
     let (ok, actual) = run(&arinsal, &dir, MODULE, function);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     assert!(erl_ok, "erl failed in {function}: {expected}");
     assert!(ok, "arinsal failed in {function}: {actual}");
     similar_asserts::assert_eq!(expected, actual, "{function}");

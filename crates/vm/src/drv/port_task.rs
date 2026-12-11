@@ -882,16 +882,13 @@ impl Port {
             let _inq = self.sched_queues();
             self.sched_or(PTS_FLG_EXIT)
         };
-        let _ = self
-            .f_state()
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                Some(
-                    (state
-                        & !(crate::drv::SFLG_CONNECTED
-                            | crate::drv::SFLG_EXITING
-                            | crate::drv::SFLG_CLOSING))
-                        | crate::drv::SFLG_FREE,
-                )
+        self.f_state()
+            .update(Ordering::Release, Ordering::Relaxed, |state| {
+                (state
+                    & !(crate::drv::SFLG_CONNECTED
+                        | crate::drv::SFLG_EXITING
+                        | crate::drv::SFLG_CLOSING))
+                    | crate::drv::SFLG_FREE
             });
         flags & (PTS_FLG_IN_RUNQ | PTS_FLG_EXEC) == 0
     }

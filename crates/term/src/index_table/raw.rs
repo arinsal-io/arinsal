@@ -2,7 +2,7 @@
 
 use super::{Hash, HashFunctions, INDEX_PAGE_MASK, IndexEntry, IndexTable, WORD};
 use crate::raw::rwmtx_data::RwMtxData;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use std::sync::atomic::AtomicUsize;
 
 impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
@@ -30,8 +30,7 @@ impl<F: HashFunctions<Entry: IndexEntry>, H> IndexTable<F, H> {
 pub(crate) fn alloc_entry<T>(ty: ErtsAlcType, init: impl FnOnce() -> T) -> *mut T {
     const { assert!(std::mem::align_of::<T>() <= WORD) };
     let words = std::mem::size_of::<T>().div_ceil(WORD);
-    let block = AllocBlock::new(ty, words)
-        .unwrap_or_else(|_| erts_alloc_enomem(ty, std::mem::size_of::<T>()));
+    let block = AllocBlock::new(ty, words);
     let value = init();
     let ptr = block.into_raw().as_ptr().cast::<T>();
     // SAFETY: the allocation is sized and aligned for T and has yet to be published.

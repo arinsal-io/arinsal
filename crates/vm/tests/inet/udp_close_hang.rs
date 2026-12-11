@@ -53,7 +53,7 @@ fn concurrent_gen_udp_open_close_loops_finish() {
                 .zip(&finished)
                 .filter(|(_, status)| status.is_none())
                 .map(|(child, _)| {
-                    let _ = child.kill();
+                    drop(child.kill());
                     child.id()
                 })
                 .collect();

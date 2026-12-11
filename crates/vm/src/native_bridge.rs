@@ -170,21 +170,11 @@ pub(crate) fn next_catch(p: &mut crate::CP<'_>, reg: *mut u64) -> usize {
             let cp = arinsal_term::ErtsCodePtr::from_addr(return_address);
             if cp == beam_return_trace() || cp == beam_exception_trace() {
                 if cp == beam_exception_trace() {
-                    let mfa = crate::native_hooks::from_raw(
-                        crate::raw::beam_common_ffi::read_word(frame, 0),
-                    );
-                    let tracer = crate::native_hooks::from_raw(
-                        crate::raw::beam_common_ffi::read_word(frame, 1),
-                    );
-                    let session = crate::native_hooks::from_raw(
-                        crate::raw::beam_common_ffi::read_word(frame, 2),
-                    );
-                    let class = crate::native_hooks::from_raw(
-                        crate::raw::beam_common_ffi::read_word(reg, 3),
-                    );
-                    let reason = crate::native_hooks::from_raw(
-                        crate::raw::beam_common_ffi::read_word(reg, 1),
-                    );
+                    let mfa = crate::raw::beam_common_ffi::read_term(frame.cast(), 0);
+                    let tracer = crate::raw::beam_common_ffi::read_term(frame.cast(), 1);
+                    let session = crate::raw::beam_common_ffi::read_term(frame.cast(), 2);
+                    let class = crate::raw::beam_common_ffi::read_term(reg.cast(), 3);
+                    let reason = crate::raw::beam_common_ffi::read_term(reg.cast(), 1);
                     crate::trace::native_exception_event(p, mfa, tracer, session, class, reason);
                 } else {
                     crate::trace::release_return_frame(p);
@@ -193,8 +183,7 @@ pub(crate) fn next_catch(p: &mut crate::CP<'_>, reg: *mut u64) -> usize {
             } else if cp == beam_call_trace_return() {
                 ptr = frame.wrapping_add(BEAM_RETURN_CALL_ACC_TRACE_FRAME_SZ);
             } else if cp == beam_return_to_trace() {
-                let session =
-                    crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(frame, 0));
+                let session = crate::raw::beam_common_ffi::read_term(frame.cast(), 0);
                 have_return_to_trace |= crate::trace::mark_return_to_ref(p.process(), session);
                 ptr = frame.wrapping_add(BEAM_RETURN_TO_TRACE_FRAME_SZ);
             } else {

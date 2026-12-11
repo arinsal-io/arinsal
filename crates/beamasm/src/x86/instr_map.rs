@@ -930,6 +930,7 @@ mod tests {
 
         let mut ga = BeamGlobalAssembler::declare_labels(
             crate::common::process_offsets::ProcessOffsets::ERTS_X86_64,
+            false,
         );
         ga.emit_internal_hash_helper();
         let hash_expected = gnu_as(&hash_lines).expect("GNU binutils required for JIT dump tests");
@@ -952,6 +953,7 @@ mod tests {
             .collect();
         let mut ga = BeamGlobalAssembler::declare_labels(
             crate::common::process_offsets::ProcessOffsets::ERTS_X86_64,
+            false,
         );
         ga.emit_flatmap_get_element();
         let flatmap_expected =

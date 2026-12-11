@@ -4,12 +4,13 @@
 //! generators (:4047-5720), OTP-29.1.1. The program is the `UWord` stream of `MatchOps` and
 //! operands which `db_prog_match` reads with `switch (*pc++)`.
 
-use super::{cons, is_float_term, tuple_view, variable};
+use super::{cons, is_float_term, variable};
 use crate::db::EtsError;
 use crate::natives::{
     bif, erl_arith, erl_bif_binary, erl_bif_guard, erl_bif_op, erl_db_util, erl_map,
 };
 use arinsal_spec::erl_bif_table::Bif;
+use arinsal_term::raw::Tuple;
 use arinsal_term::{HeapAlloc, Term, TermBuilder, TermError, TermKind, VecHeap, global_atoms};
 
 /// `DCOMP_TABLE`: ETS and dets.
@@ -392,8 +393,8 @@ fn fail<T>() -> DmcResult<T> {
 
 /// Elements of a tuple term, empty for anything else.
 fn tuple_items(term: Term) -> Vec<Term> {
-    tuple_view(term)
-        .map(|view| view.iter().collect())
+    Tuple::try_from(term)
+        .map(|view| view.elements().collect())
         .unwrap_or_default()
 }
 

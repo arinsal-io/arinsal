@@ -310,6 +310,38 @@ fn remove_take_without_and_empty_map_sizes_vs_erl() {
 }
 
 #[test]
+fn hashmap_take_unrolls_a_grown_estack_vs_erl() {
+    common::init_test_runtime();
+    // OTP 29.1.1's internal hashes for these keys share the low five nibbles.
+    let removed = 1983;
+    let kept = 2949;
+    assert_eq!(
+        internal_hash(small(removed)) & 0xf_ffff,
+        internal_hash(small(kept)) & 0xf_ffff
+    );
+    let expected = erl(&format!(
+        "M=maps:from_list([{{K,K}} || K <- [{removed},{kept}|lists:seq(1,40)]]), \
+         {{V,R}}=maps:take({removed},M), \
+         io:put_chars(binary:encode_hex(term_to_binary({{V,maps:to_list(R),erts_debug:flat_size(R)}}))),halt()."
+    ));
+    let mut heap = VecHeap::new();
+    let pairs: Vec<_> = (1..=40)
+        .chain([removed, kept])
+        .map(|key| (small(key), small(key)))
+        .collect();
+    let map = from_list(&pairs, &mut heap);
+    let (value, result) = take(map, small(removed), &mut heap).unwrap().unwrap();
+    assert_eq!(
+        O::Tuple(vec![
+            arinsal_term::to_owned(value).unwrap(),
+            local_pairs(result),
+            O::Int(arinsal_term::flat_size(result) as i64),
+        ]),
+        expected
+    );
+}
+
+#[test]
 fn empty_map_literal_sharing_and_fill_vs_erl() {
     common::init_test_runtime();
     let expected = erl(

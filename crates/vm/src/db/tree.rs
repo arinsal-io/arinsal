@@ -9,32 +9,8 @@ use crate::db::dbterm::{
     tree_linkout, tree_put,
 };
 use crate::db::flxctr::FlxCtr;
-use smallvec::SmallVec;
 use std::cell::UnsafeCell;
 use std::sync::atomic::AtomicUsize;
-
-// Port of erl_db_tree_util.h (STACK_NEED): 90 entries on 64-bit, 50 on 32-bit.
-const TREE_STACK_NEED: usize = crate::db::dbterm::STACK_NEED;
-
-struct TreeStack<T> {
-    entries: SmallVec<[T; TREE_STACK_NEED]>,
-}
-
-impl<T> TreeStack<T> {
-    fn new() -> Self {
-        Self {
-            entries: SmallVec::new(),
-        }
-    }
-
-    fn push(&mut self, entry: T) {
-        self.entries.push(entry);
-    }
-
-    fn pop(&mut self) -> Option<T> {
-        self.entries.pop()
-    }
-}
 
 /// The root of an AVL tree of `TreeDbTerm` blocks (`DbTableTree.root`) with the item count and
 /// the static slot stack (`DbTableTree.static_stack`) the `ets:slot/2` walk keeps between calls.
@@ -375,26 +351,6 @@ impl Node {
                 None => return Some(node),
             }
         }
-    }
-
-    /// Visit each object in key order without materializing an object-reference vector.
-    // Port of erts/emulator/beam/erl_db_tree.c (traverse_forward), OTP-29.1.1.
-    pub(super) fn walk_each<F>(root: &Link, visit: &mut F) -> Result<(), EtsError>
-    where
-        F: FnMut(&StoredTerm) -> Result<(), EtsError>,
-    {
-        let mut pending = TreeStack::new();
-        let mut current = root.as_deref();
-        loop {
-            while let Some(node) = current {
-                pending.push(node);
-                current = node.prefix.left.as_deref();
-            }
-            let Some(node) = pending.pop() else { break };
-            visit(node)?;
-            current = node.prefix.right.as_deref();
-        }
-        Ok(())
     }
 
     /// Traverse a range with `DbTreeStack`, as `traverse_forward` and `traverse_backwards` do.
@@ -788,11 +744,17 @@ pub(super) fn db_put_dbterm_tree(
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_foreach_offheap_tree), OTP-29.1.1.
-pub(super) fn db_foreach_offheap_tree(tb: &TableReadGuard<'_>, func: &mut dyn FnMut(&StoredTerm)) {
-    let _ = Node::walk_each(tb.tree().link(), &mut |object| {
-        func(object);
-        Ok(())
-    });
+pub(super) fn db_foreach_offheap_tree(tb: &TableReadGuard<'_>, func: &mut dyn FnMut(usize)) {
+    db_foreach_offheap_tree_common(tb.tree().link(), func);
+}
+
+// Port of erts/emulator/beam/erl_db_tree.c (do_db_tree_foreach_offheap), OTP-29.1.1.
+pub(super) fn db_foreach_offheap_tree_common(root: &Link, func: &mut dyn FnMut(usize)) {
+    if let Some(node) = root.as_deref() {
+        db_foreach_offheap_tree_common(&node.prefix.left, func);
+        func(node.data.first_oh());
+        db_foreach_offheap_tree_common(&node.prefix.right, func);
+    }
 }
 
 // Port of erts/emulator/beam/erl_db_tree.c (db_free_table_continue_tree), OTP-29.1.1.
@@ -848,11 +810,17 @@ mod tests {
 
     fn keys(root: &Link) -> Vec<i64> {
         let mut keys = Vec::new();
-        Node::walk_each(root, &mut |object| {
-            keys.push(object.key(1).as_small().unwrap());
-            Ok(())
-        })
-        .unwrap();
+        let mut pending = Vec::new();
+        let mut current = root.as_deref();
+        loop {
+            while let Some(node) = current {
+                pending.push(node);
+                current = node.prefix.left.as_deref();
+            }
+            let Some(node) = pending.pop() else { break };
+            keys.push(node.key(1).as_small().unwrap());
+            current = node.prefix.right.as_deref();
+        }
         keys
     }
 

@@ -8,9 +8,11 @@ struct PidGuard(u32);
 
 impl Drop for PidGuard {
     fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-9", &self.0.to_string()])
-            .status();
+        drop(
+            Command::new("kill")
+                .args(["-9", &self.0.to_string()])
+                .status(),
+        );
     }
 }
 
@@ -143,7 +145,7 @@ fn parent_loss_exits_peer(executable: &str, label: &str, standard_io: bool) {
     );
     let status = parent.wait().expect("reap peer parent");
     assert!(!status.success(), "origin parent was not killed");
-    let _ = fs::remove_file(path);
+    drop(fs::remove_file(path));
 }
 
 #[test]
@@ -197,7 +199,7 @@ fn detached_sigterm_stops_node(executable: &str, label: &str) {
         wait_for_exit(pid, Duration::from_secs(8)),
         "detached node pid {pid} did not stop after SIGTERM"
     );
-    let _ = fs::remove_file(path);
+    drop(fs::remove_file(path));
 }
 
 #[test]

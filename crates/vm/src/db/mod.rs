@@ -99,8 +99,8 @@ pub mod flxctr;
 mod hash;
 mod hash_select;
 mod sched_tables;
-pub(crate) use sched_tables::erts_db_foreach_thr_prgr_offheap;
 pub use sched_tables::{EtsAllCursor, SchedulerTables};
+pub(crate) use sched_tables::{erts_db_foreach_table, erts_db_foreach_thr_prgr_offheap};
 pub mod match_spec;
 pub use hash_select::{Chunk, HASH_SELECT_ITERATIONS, HashScanEnd, IterSafety, SelectModify};
 pub mod raw;
@@ -125,14 +125,14 @@ pub use tree_select::{
 
 use crate::erl_time_sup;
 use arinsal_arith::{ArithError, big};
+use arinsal_term::raw::Tuple;
 use arinsal_term::{
-    Atom, HeapAlloc, HeapReservation, Identity, MagicBin, ProcessHeapHandle, Term, TermBuilder,
-    TermError, TermKind, VecHeap, atoms, cmp, cons_at, copy_term, exact_eq, global_atoms,
-    neg_bignum_prefix_at, pos_bignum_prefix_at, term_sequence, tuple2_at, tuple3_at,
+    Atom, HeapAlloc, HeapReservation, MagicBin, ProcessHeapHandle, Term, TermBuilder, TermError,
+    VecHeap, atoms, cmp, cons_at, copy_term, exact_eq, global_atoms, neg_bignum_prefix_at,
+    pos_bignum_prefix_at, tuple2_at, tuple3_at,
 };
 use raw::update_counter_record;
 use std::cell::{Cell, UnsafeCell};
-use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -581,8 +581,7 @@ impl StoredTerm {
     }
 
     fn tuple_element(&self, index: usize) -> Option<Term> {
-        // SAFETY: this object retains the heap containing its tuple.
-        unsafe { self.term().tuple_ref() }.and_then(|tuple| tuple.get(index))
+        Tuple::try_from(self.term()).ok()?.get(index)
     }
 
     // Port of erts/emulator/beam/erl_db_util.c (db_copy_element_from_ets), OTP-29.1.1.
@@ -711,8 +710,7 @@ impl StoredTerm {
 }
 
 fn key_of(object: Term, keypos: usize) -> Result<Term, EtsError> {
-    // SAFETY: the caller holds the source heap live throughout this call.
-    let tuple = unsafe { object.tuple_ref() }.ok_or(EtsError::BadArg)?;
+    let tuple = Tuple::try_from(object).map_err(|_| EtsError::BadArg)?;
     tuple.get(keypos - 1).ok_or(EtsError::BadArg)
 }
 
@@ -1915,7 +1913,7 @@ pub(crate) type DbSelectModify =
 pub(crate) type DbSelectModifyContinue =
     fn(&mut crate::CP<'_>, &mut TableGuard<'_>, Term, &mut IterSafety) -> Result<Term, EtsError>;
 /// `db_foreach_offheap(tb, func, arg)`: `func` with its `arg` is the closure.
-type DbForeachOffheap = fn(&TableReadGuard<'_>, &mut dyn FnMut(&StoredTerm));
+type DbForeachOffheap = fn(&TableReadGuard<'_>, &mut dyn FnMut(usize));
 /// `db_delete_all_objects(p, tb, reds, nitems_holder_wb)`.
 type DbDeleteAllObjects =
     fn(&mut TableWriteGuard<'_>, &mut isize, Option<(&mut ProcessHeapHandle<'_>, &mut Term)>);
@@ -2548,48 +2546,6 @@ impl Db {
     }
 }
 
-fn count_external_identities(
-    term: Term,
-    counts: &mut HashMap<(Atom, u32), usize>,
-    dists: &mut HashMap<usize, usize>,
-) {
-    let mut pending = vec![term];
-    while let Some(term) = pending.pop() {
-        match term.classify() {
-            TermKind::Pid | TermKind::Port | TermKind::Ref => match term.identity() {
-                Some(Identity::Pid { node, creation, .. })
-                | Some(Identity::Port { node, creation, .. })
-                | Some(Identity::Ref { node, creation, .. })
-                    if node != arinsal_term::atoms::NONAME =>
-                {
-                    *counts.entry((node, creation)).or_default() += 1;
-                }
-                // A magic reference to a dist entry (`ErtsIsDistEntryBinary`).
-                _ => {
-                    if let Some(dep) =
-                        term.with_magic_payload::<crate::node_tables::DistEntry, _>(|dep| {
-                            std::ptr::from_ref(dep) as usize
-                        })
-                    {
-                        *dists.entry(dep).or_default() += 1;
-                    }
-                }
-            },
-            TermKind::Tuple | TermKind::Record | TermKind::List => {
-                if let Some(elements) = term_sequence(term) {
-                    pending.extend(elements);
-                }
-            }
-            TermKind::Map => {
-                if let Some(pairs) = arinsal_term::record_map_pairs(term) {
-                    pending.extend(pairs.into_iter().flat_map(|(key, value)| [key, value]));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 /// `db_info_print(tb, vpdbip)`: the `=ets` header of one table, then `print_table`.
 // Port of erts/emulator/beam/erl_db.c (db_info_print), OTP-29.1.1.
 fn db_info_print(tb: &TableReadGuard<'_>, to: &mut impl std::io::Write, show: bool) {
@@ -2604,7 +2560,7 @@ fn db_info_print(tb: &TableReadGuard<'_>, to: &mut impl std::io::Write, show: bo
 /// `db_info(to, to_arg, show)`: every live table, for the break handler and the crash dump.
 // Port of erts/emulator/beam/erl_db.c (db_info), OTP-29.1.1.
 pub(crate) fn db_info(to: &mut impl std::io::Write, show: bool) {
-    sched_tables::erts_db_foreach_table(|tb| {
+    erts_db_foreach_table(true, |tb| {
         tb.with_blocked_view(|tb| db_info_print(tb, to, show));
     });
 }

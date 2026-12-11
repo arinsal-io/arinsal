@@ -1,10 +1,12 @@
 //! Term-oriented NIF entry points.
 // Port of erts/emulator/beam/erl_nif.c, OTP-29.1.1.
 use crate::raw::{
-    binary_view, cons, cstr, deref_mut, float_view, list_iter, slice, tuple_view,
-    write_empty_iolist_binary, write_inspected_binary,
+    cons, copy_binary_to_buffer, cstr, deref_mut, list_iter, slice, write_empty_iolist_binary,
+    write_inspected_binary,
 };
 use crate::{ErlNifBinary, ErlNifEnv, bits, put};
+use arinsal_term::erl_bits::bitstring_bit_len;
+use arinsal_term::raw::{BinRef, Tuple, float_value};
 use arinsal_term::{
     Term, TermBuilder, TermKind, cmp, copy_term, exact_eq, global_atoms, internal_salted_hash,
     make_hash2, size_object,
@@ -40,23 +42,6 @@ fn encode(text: &str, encoding: c_int) -> Option<Vec<u8>> {
         2 => Some(text.as_bytes().to_vec()),
         _ => None,
     }
-}
-fn binary_bytes(t: Term) -> Option<&'static [u8]> {
-    // SAFETY: the caller owns the term's live heap throughout this ABI call.
-    let view = binary_view(t)?;
-    if view.start_bit() % 8 != 0 || view.bit_len() % 8 != 0 {
-        return None;
-    }
-    // SAFETY: the returned slice is used only during the live callback.
-    Some(
-        // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-        unsafe {
-            std::slice::from_raw_parts(
-                view.bytes().as_ptr().add(view.start_bit() / 8),
-                view.bit_len() / 8,
-            )
-        },
-    )
 }
 /// `ERL_ONHEAP_BINARY_LIMIT` (erl_bits.h).
 const ERL_ONHEAP_BINARY_LIMIT: usize = 64;
@@ -107,7 +92,7 @@ pub extern "C" fn enif_is_binary(_: *mut ErlNifEnv, t: Term) -> c_int {
     // Port of erts/emulator/beam/erl_nif.c:1248-1251 (enif_is_binary), OTP-29.1.1:
     // `is_bitstring(term) && TAIL_BITS(bitstring_size(term)) == 0`. An unaligned
     // sub-binary whose size is a whole number of bytes is still a binary.
-    i32::from(binary_view(t).is_some_and(|view| view.bit_len().is_multiple_of(8)))
+    i32::from(bitstring_bit_len(t).is_some_and(|bits| bits.is_multiple_of(8)))
 }
 #[inline(never)]
 pub extern "C" fn enif_is_identical(a: Term, b: Term) -> c_int {
@@ -135,8 +120,7 @@ pub extern "C" fn enif_term_type(_: *mut ErlNifEnv, t: Term) -> c_int {
     match t.classify() {
         TermKind::Atom => 1,
         TermKind::Bitstring => 2,
-        // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-        TermKind::Number if t.as_small().is_none() && float_view(t).is_some() => 3,
+        TermKind::Number if t.as_small().is_none() && float_value(t).is_some() => 3,
         TermKind::Number => 5,
         TermKind::Fun => 4,
         TermKind::List | TermKind::Nil => 6,
@@ -195,12 +179,9 @@ pub extern "C" fn enif_get_uint(_: *mut ErlNifEnv, t: Term, out: *mut c_uint) ->
 }
 #[inline(never)]
 pub extern "C" fn enif_get_double(_: *mut ErlNifEnv, t: Term, out: *mut f64) -> c_int {
-    if let Some(n) =
-        // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-        float_view(t)
-    {
+    if let Some(n) = float_value(t) {
         if !out.is_null() {
-            put(out, n.get())
+            put(out, n)
         }
         1
     } else {
@@ -455,16 +436,14 @@ pub extern "C" fn enif_get_tuple(
     arity: *mut c_int,
     array: *mut *const Term,
 ) -> c_int {
-    // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-    let Some(v) = tuple_view(t) else {
+    let Ok(tuple) = Tuple::try_from(t) else {
         return 0;
     };
     if !arity.is_null() {
-        put(arity, v.len() as c_int)
+        put(arity, tuple.arity() as c_int)
     };
     if !array.is_null() {
-        // SAFETY: The NIF caller retains live term heaps and provides ABI-valid storage.
-        unsafe { *array = t.raw_ptr().add(1).cast() }
+        put(array, tuple.elements_ptr());
     };
     1
 }
@@ -726,23 +705,23 @@ pub extern "C" fn enif_inspect_binary(e: *mut ErlNifEnv, t: Term, out: *mut ErlN
     // shrunk in place and can no longer be reallocated, so the inspected view stays valid
     // while the term is copied.
     arinsal_term::writable_finalize(t);
-    let data = match binary_bytes(t) {
+    let Ok(view) = BinRef::try_from(t) else {
+        return 0;
+    };
+    if !view.bit_len().is_multiple_of(8) {
+        return 0;
+    }
+    let data = match view.bytes() {
         Some(data) => data,
         None => {
             // Port of erts/emulator/beam/erl_nif.c:1357-1371 (enif_inspect_binary): a binary
             // that does not start on a byte boundary is copied to an aligned buffer owned
             // by the environment.
-            // SAFETY: the caller owns the term's live heap throughout this ABI call.
-            let Some(view) = binary_view(t) else {
-                return 0;
-            };
-            if view.bit_len() % 8 != 0 || e.is_null() {
+            if e.is_null() {
                 return 0;
             }
             let bytes = env(e).alloc_tmp_obj(view.bit_len() / 8);
-            if arinsal_term::erl_bits::copy_binary_range(t, 0, bytes).is_err() {
-                return 0;
-            }
+            copy_binary_to_buffer(view, bytes.as_mut_ptr());
             &*bytes
         }
     };

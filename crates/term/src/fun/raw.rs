@@ -2,18 +2,6 @@
 
 use super::{ExportEntry, FUN, FunEntry, FunRef, Term};
 
-impl Term {
-    /// Borrow a fun entry and its captured variables.
-    ///
-    /// # Safety
-    /// The owning heap and process-lifetime code-table entry must remain live during the view.
-    // Port of erts/emulator/beam/erl_fun.h (ErlFunThing, is_local_fun, fun_num_free), OTP-29.1.1.
-    pub unsafe fn fun_ref<'a>(self) -> Option<FunRef<'a>> {
-        let h = self.header()?;
-        (h & 63 == FUN).then(|| fun_from_header(self, h))
-    }
-}
-
 // Port of erts/emulator/beam/erl_fun.h (ErlFunThing, is_local_fun, fun_num_free), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn fun_from_header<'h>(term: Term, header: u64) -> FunRef<'h> {

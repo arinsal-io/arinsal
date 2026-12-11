@@ -11,8 +11,8 @@ struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        drop(self.0.kill());
+        drop(self.0.wait());
     }
 }
 
@@ -26,17 +26,21 @@ impl Drop for PidGuard {
         if !self.active {
             return;
         }
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &self.pid.to_string()])
-            .status();
+        drop(
+            Command::new("/bin/kill")
+                .args(["-KILL", &self.pid.to_string()])
+                .status(),
+        );
     }
 }
 
 impl PidGuard {
     fn kill(&mut self) {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &self.pid.to_string()])
-            .status();
+        drop(
+            Command::new("/bin/kill")
+                .args(["-KILL", &self.pid.to_string()])
+                .status(),
+        );
         self.active = false;
     }
 
@@ -49,7 +53,7 @@ impl PidGuard {
 fn run_erl_and_to_erl_match_otp_with_cat() {
     let root = std::env::temp_dir().join(format!("erts_etc_pty_{}", std::process::id()));
     let pipe_name = root.join("session.pipe");
-    let _ = fs::remove_dir_all(&root);
+    drop(fs::remove_dir_all(&root));
     fs::create_dir_all(&root).unwrap();
     let reference = run_session(
         &otp_program("run_erl"),
@@ -69,14 +73,14 @@ fn run_erl_and_to_erl_match_otp_with_cat() {
     similar_asserts::assert_eq!(reference.to_status, arinsal.to_status);
     similar_asserts::assert_eq!(reference.logs, arinsal.logs);
     similar_asserts::assert_eq!(reference.status, arinsal.status);
-    let _ = fs::remove_dir_all(root);
+    drop(fs::remove_dir_all(root));
 }
 
 #[test]
 fn run_erl_log_rotation_matches_otp() {
     let root = std::env::temp_dir().join(format!("erts_etc_rotation_{}", std::process::id()));
     let pipe_directory = root.join("pipes");
-    let _ = fs::remove_dir_all(&root);
+    drop(fs::remove_dir_all(&root));
     fs::create_dir_all(&pipe_directory).unwrap();
     let pipe_name = PathBuf::from(format!("{}/", pipe_directory.display()));
     let reference = run_session_configured(
@@ -109,14 +113,14 @@ fn run_erl_log_rotation_matches_otp() {
     for (_, log) in reference.logs.iter().chain(arinsal.logs.iter()) {
         assert!(log.starts_with(b"\n=====\n===== LOGGING STARTED <time>\n=====\n"));
     }
-    let _ = fs::remove_dir_all(root);
+    drop(fs::remove_dir_all(root));
 }
 
 #[test]
 fn run_erl_daemon_mode_matches_otp_with_cat() {
     let root = std::env::temp_dir().join(format!("erts_etc_daemon_{}", std::process::id()));
     let pipe_name = root.join("session.pipe");
-    let _ = fs::remove_dir_all(&root);
+    drop(fs::remove_dir_all(&root));
     fs::create_dir_all(&root).unwrap();
     let reference = run_session_configured(
         &otp_program("run_erl"),
@@ -142,7 +146,7 @@ fn run_erl_daemon_mode_matches_otp_with_cat() {
     similar_asserts::assert_eq!(reference.to_status, arinsal.to_status);
     similar_asserts::assert_eq!(reference.logs, arinsal.logs);
     similar_asserts::assert_eq!(reference.status, arinsal.status);
-    let _ = fs::remove_dir_all(root);
+    drop(fs::remove_dir_all(root));
 }
 
 #[test]
@@ -315,9 +319,9 @@ fn run_session_configured(
     });
     if let Err(error) = input.write_all(b"hello\n") {
         drop(input);
-        let _ = to_child.0.wait();
+        drop(to_child.0.wait());
         let mut message = Vec::new();
-        let _ = stderr.read_to_end(&mut message);
+        drop(stderr.read_to_end(&mut message));
         panic!(
             "to_erl stdin closed early ({error}): {}",
             String::from_utf8_lossy(&message)
@@ -373,12 +377,14 @@ fn run_session_configured(
     }
     let run_status = launcher_status.unwrap_or_else(|| finish_child(&mut run_child.0).code());
     let to_status = finish_child(&mut to_child.0).code();
-    let _ = stdout_reader.join();
+    stdout_reader.join().expect("read to_erl stdout");
     while let Ok(chunk) = receiver.try_recv() {
         output.extend_from_slice(&chunk);
     }
     let mut to_stderr = Vec::new();
-    let _ = stderr.read_to_end(&mut to_stderr);
+    stderr
+        .read_to_end(&mut to_stderr)
+        .expect("read to_erl stderr");
     to_stderr = normalize_pipe_path(&to_stderr, actual_pipe_name.as_os_str().as_bytes());
     let mut logs = fs::read_dir(log_directory)
         .unwrap()
@@ -458,7 +464,7 @@ fn wait_for_cat_output(
                     .output()
                     .unwrap();
                 let mut message = Vec::new();
-                let _ = stderr.read_to_end(&mut message);
+                drop(stderr.read_to_end(&mut message));
                 panic!(
                     "to_erl output ended ({error}, status {status:?}; run_erl {run_status:?}; child tree {}): {}",
                     String::from_utf8_lossy(&process_tree.stdout),
@@ -547,7 +553,7 @@ fn finish_child(child: &mut Child) -> std::process::ExitStatus {
             return status;
         }
         if start.elapsed() >= Duration::from_secs(5) {
-            let _ = child.kill();
+            drop(child.kill());
             return child.wait().unwrap();
         }
         std::thread::sleep(Duration::from_millis(10));

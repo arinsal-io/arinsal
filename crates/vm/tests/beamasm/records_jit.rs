@@ -20,10 +20,11 @@ sealed() -> #hidden{a=2}.
 
 const PROBE: &str = r#"
 -module(rj_probe).
--export([many_registers/0, loop_gc/0, external_ops/0, errors/0, canonical/0, accessible/0]).
+-export([many_registers/0, loop_gc/0, boxed_operands_gc/0, external_ops/0, errors/0, canonical/0, accessible/0]).
 
 -record #big{f1=1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14=x,f15,f16}.
 -record #s{a, b=[1,2,3]}.
+-record #boxed{a, b, retained}.
 -record #loc{x=1, y=2}.
 -record #nodef{a, b=0}.
 
@@ -48,6 +49,21 @@ loop(N, Acc) ->
     S2 = S#s{b=[N|Acc]},
     #s{a=A,b=B} = S2,
     loop(N-1, [A+length(B)|lists:sublist(Acc, 5)]).
+
+boxed_operands_gc() ->
+    {Before, _, _} = erlang:statistics(garbage_collection),
+    Result = boxed_loop(4000, []),
+    {After, _, _} = erlang:statistics(garbage_collection),
+    {After > Before, Result}.
+
+boxed_loop(0, Acc) -> Acc;
+boxed_loop(N, Acc) ->
+    Y = {N, [N]},
+    X = id([N | Acc]),
+    R = #boxed{a=X, b=Y, retained={retained, N}},
+    R1 = (id(R))#boxed{a=Y, b=X},
+    #boxed{a={N, [N]}, b=[N | Acc], retained={retained, N}} = R1,
+    boxed_loop(N - 1, [N | lists:sublist(Acc, 6)]).
 
 external_ops() ->
     V = rj_def:vector(),
@@ -130,6 +146,11 @@ fn many_live_registers_create_update_and_extract() {
 #[test]
 fn record_updates_survive_collections() {
     compare("loop_gc");
+}
+
+#[test]
+fn record_operands_follow_boxed_values_moved_by_gc() {
+    compare("boxed_operands_gc");
 }
 
 #[test]

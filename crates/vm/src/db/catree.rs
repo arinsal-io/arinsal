@@ -11,7 +11,7 @@ use crate::db::dbterm::{
     put_dbterm_tree, split_tree, tree_linkout,
 };
 use crate::db::match_spec::cmp_partly_bound;
-use crate::db::tree::{InsertResult, Node, put_tree_term};
+use crate::db::tree::{InsertResult, Node, db_foreach_offheap_tree_common, put_tree_term};
 use crate::db::{
     DbUpdateHandle, DbUpdateU, NITEMS_COUNTER_ID, SavedKey, SelectModify, TableGuard,
     TableReadGuard, TreeModifyEnd, key_of,
@@ -1470,15 +1470,6 @@ fn db_copy_key_and_object_tree<H: HeapAlloc>(
     Ok(TermBuilder::new(ret).tuple2(key, list))
 }
 
-// Port of erts/emulator/beam/erl_db_tree.c (db_foreach_offheap_tree_common), OTP-29.1.1.
-fn foreach_avl_objects(link: &AvlLink, func: &mut dyn FnMut(&StoredTerm)) {
-    if let Some(node) = link.as_deref() {
-        foreach_avl_objects(&node.prefix.left, func);
-        func(&node.data);
-        foreach_avl_objects(&node.prefix.right, func);
-    }
-}
-
 // The `db_catree` entries of `tb->common.meth`; the CA tree locks its route and base nodes
 // itself, so a shared table lock is enough for every record operation.
 
@@ -1748,22 +1739,23 @@ pub(super) fn db_put_dbterm_catree(
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_foreach_offheap_catree), OTP-29.1.1.
-pub(super) fn db_foreach_offheap_catree(
-    tb: &TableReadGuard<'_>,
-    func: &mut dyn FnMut(&StoredTerm),
-) {
+pub(super) fn db_foreach_offheap_catree(tb: &TableReadGuard<'_>, func: &mut dyn FnMut(usize)) {
     let catree = tb.catree();
-    if catree.root.get().is_null() {
+    let root = catree.root.get();
+    if root.is_null() {
+        debug_assert_ne!(tb.common().status.get() & crate::db::DB_DELETE, 0);
         return;
     }
     let mut iter = CATreeRootIterator::init(catree, tb.common(), true);
     iter.find_first_root();
     loop {
-        foreach_avl_objects(iter.locked_root(), func);
+        db_foreach_offheap_tree_common(iter.locked_root(), func);
         if !iter.find_next_root(None) {
             break;
         }
     }
+    drop(iter);
+    raw::do_for_route_nodes(root, func);
 }
 
 // Port of erts/emulator/beam/erl_db_catree.c (db_free_table_continue_catree), OTP-29.1.1.

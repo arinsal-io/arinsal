@@ -1,30 +1,23 @@
 // Port of erts/emulator/beam/erl_process.h (ERTS_HEAP_ALLOC, ERTS_HEAP_REALLOC,
 // ERTS_HEAP_FREE) and erl_gc.c (copy_erlang_stack, resize_new_heap), OTP-29.1.1.
-use arinsal_alloc::typed::{
-    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
-};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free, erts_realloc};
 use std::ptr::NonNull;
 
 /// Allocate the process's uninitialized Eterms from the scheduler's typed allocator.
 #[inline]
 pub fn heap_alloc(allocation_type: ErtsAlcType, words: usize) -> *mut u64 {
     let bytes = words.checked_mul(size_of::<u64>()).expect("heap size fits");
-    erts_alloc_fnf(allocation_type, bytes)
-        .unwrap_or_else(|_| erts_alloc_enomem(allocation_type, bytes))
-        .cast()
-        .as_ptr()
+    erts_alloc(allocation_type, bytes).cast().as_ptr()
 }
 
-/// Resize the live young heap, whose size comes from `p->heap_sz`.
+/// Resize the live young heap.
 #[inline]
-pub fn heap_realloc(base: *mut u64, old_words: usize, new_words: usize) -> *mut u64 {
+pub fn heap_realloc(base: *mut u64, new_words: usize) -> *mut u64 {
     let base = NonNull::new(base).expect("resize_new_heap has a heap");
-    let old_bytes = old_words * size_of::<u64>();
     let new_bytes = new_words
         .checked_mul(size_of::<u64>())
         .expect("heap size fits");
-    erts_realloc(ErtsAlcType::HEAP, base.cast(), old_bytes, new_bytes)
-        .unwrap_or_else(|_| erts_realloc_enomem(ErtsAlcType::HEAP, new_bytes))
+    erts_realloc(ErtsAlcType::HEAP, base.cast(), new_bytes)
         .cast()
         .as_ptr()
 }

@@ -201,13 +201,7 @@ impl TableReadGuard<'_> {
             None
         };
         let mut runner = program.runner(Some(c_p.process()));
-        let self_ = crate::native_hooks::from_raw(
-            c_p.heap()
-                .abi
-                .common
-                .id
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let self_ = c_p.process().id();
         let true_atom = Term::atom(global_true());
         let (end, changed) = storage.match_traverse_write(
             from.unwrap_or(0),
@@ -340,13 +334,7 @@ impl TableReadGuard<'_> {
     ) -> Result<(HashScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
         let mut runner = program.runner(Some(c_p.process()));
-        let self_ = crate::native_hooks::from_raw(
-            c_p.heap()
-                .abi
-                .common
-                .id
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let self_ = c_p.process().id();
         let mut count = 0;
         let end = self.hash_scan(
             program,

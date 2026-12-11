@@ -764,8 +764,8 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
                 eq_only,
             ),
             TermKind::Record => {
-                let av = record_view(a).unwrap();
-                let bv = record_view(b).unwrap();
+                let av = record_view(&a).unwrap();
+                let bv = record_view(&b).unwrap();
                 let atoms = global_atoms();
                 let mut c = atoms.cmp_atoms(av.module(), bv.module());
                 if c == 0 {
@@ -805,8 +805,8 @@ pub fn cmp_compound(a: Term, b: Term, exact: bool, eq_only: bool) -> isize {
                 0
             }
             TermKind::Fun => {
-                let av = fun_view(a).unwrap();
-                let bv = fun_view(b).unwrap();
+                let av = fun_view(&a).unwrap();
+                let bv = fun_view(&b).unwrap();
                 match (av, bv) {
                     (
                         FunRef::Local {

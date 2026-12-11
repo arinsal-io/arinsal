@@ -21,7 +21,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        drop(fs::remove_dir_all(&self.0));
     }
 }
 
@@ -29,8 +29,8 @@ struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        drop(self.0.kill());
+        drop(self.0.wait());
     }
 }
 
@@ -427,7 +427,7 @@ fn erlc_compile_server_rpc_matches_otp() {
     let mut stdout = BufReader::new(server.0.stdout.take().unwrap());
     let mut readiness = String::new();
     stdout.read_line(&mut readiness).unwrap();
-    assert_eq!(readiness, "READY\n");
+    similar_asserts::assert_eq!(readiness, "READY\n");
 
     let preload_value = loopback_hostname.as_os_str();
     let config_value = configuration.as_os_str();
@@ -468,8 +468,10 @@ struct EpmdGuard {
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        let _ = Command::new(&self.binary)
-            .args(["-port", &self.port.to_string(), "-kill"])
-            .status();
+        drop(
+            Command::new(&self.binary)
+                .args(["-port", &self.port.to_string(), "-kill"])
+                .status(),
+        );
     }
 }

@@ -270,7 +270,7 @@ mod purge_free_tests {
             .success()
             .then(|| std::fs::read(dir.join("purge_free_mod.beam")).ok())
             .flatten();
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         bytes
     }
 

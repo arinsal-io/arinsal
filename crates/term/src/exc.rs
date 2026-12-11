@@ -71,6 +71,8 @@ pub const EXC_ERROR: u64 = EXC_PRIMARY | EXTAG_ERROR | EXF_LOG;
 pub const EXC_INTERNAL_ERROR: u64 = (2 << EXC_OFFSET) | EXC_ERROR | EXF_PANIC;
 /// Generic exit, reason in `fvalue`.
 pub const EXC_EXIT: u64 = EXC_PRIMARY | EXTAG_EXIT;
+/// Normal exit (`EXC_NORMAL` in erts/emulator/beam/error.h, OTP-29.1.1).
+pub const EXC_NORMAL: u64 = (1 << EXC_OFFSET) | EXC_EXIT;
 /// Generic nonlocal return, thrown term in `fvalue`.
 pub const EXC_THROWN: u64 = EXC_PRIMARY | EXTAG_THROWN | EXF_THROWN;
 /// Error with a given arglist term (`error/2`).

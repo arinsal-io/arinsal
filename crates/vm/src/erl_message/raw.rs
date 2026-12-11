@@ -130,15 +130,20 @@ impl super::Message {
     }
 
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (sync_suspend_reply), OTP-29.1.1.
-    pub(crate) fn sync_suspend_data(
-        node: &mut MessageNode,
-        result: impl FnOnce(bool) -> Option<Term>,
-    ) -> (Term, Pid) {
+    pub(crate) fn prepare_sync_suspend_reply(mut node: MessageNode) -> (MessageNode, Pid, bool) {
         debug_assert!(matches!(node.payload, Signal::SyncSuspend));
         // SAFETY: send_sync_suspend created this signal with an inline reply tuple and request
         // metadata, and the handler owns its node.
-        let (message, requester) = unsafe { node.sync_suspend_reply(result) };
-        (message, Pid::from_internal(requester))
+        let (message, requester, asynchronous) = unsafe { node.sync_suspend_request() };
+        node.clear_next();
+        let reply = crate::process::prepared_into_message(node, message);
+        (reply, Pid::from_internal(requester), asynchronous)
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (sync_suspend_reply), OTP-29.1.1.
+    pub(crate) fn patch_sync_suspend_reply(node: &mut MessageNode, result: Term) {
+        // SAFETY: both callers own the node returned by prepare_sync_suspend_reply.
+        unsafe { node.patch_sync_suspend_reply(result) };
     }
 }
 

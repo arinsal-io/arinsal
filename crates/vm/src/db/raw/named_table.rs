@@ -3,7 +3,7 @@
 use crate::db::db_alloc::ets_misc_mem_add;
 use crate::db::{DbTable, ErtsDbSpinCount, db_lock_free};
 use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 use arinsal_term::{Atom, Term};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use arinsal_thr_progress::ethread::{ErtsMtx, EthrMutexGuard};
@@ -96,8 +96,7 @@ pub fn init_db(schedulers: usize, db_spin_count: ErtsDbSpinCount) {
     META_NAME_TAB_MASK.store(mask, Ordering::Relaxed);
     let bucket_count = mask + 1;
     let bytes = bucket_count * size_of::<Bucket>();
-    let buckets = AllocBlock::new(ErtsAlcType::DB_TABLES, bytes / size_of::<u64>())
-        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_TABLES, bytes));
+    let buckets = AllocBlock::new(ErtsAlcType::DB_TABLES, bytes / size_of::<u64>());
     let base = buckets.into_raw().cast::<Bucket>().as_ptr();
     for index in 0..bucket_count {
         // SAFETY: DB_TABLES owns this entire array of aligned, as-yet uninitialized buckets.
@@ -310,8 +309,7 @@ fn meta_name_tab_capacity(size: u32) -> u32 {
 fn allocate_entries(size: u32) -> *mut Entries {
     let capacity = meta_name_tab_capacity(size);
     let bytes = allocation_size(capacity);
-    let allocation = AllocBlock::new(ErtsAlcType::DB_NTAB_ENT, bytes / size_of::<u64>())
-        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DB_NTAB_ENT, bytes));
+    let allocation = AllocBlock::new(ErtsAlcType::DB_NTAB_ENT, bytes / size_of::<u64>());
     let raw = allocation.into_raw().cast::<AllocatedEntries>().as_ptr();
     // SAFETY: this is a fresh allocation sized for this header followed by `capacity` slots.
     // The caller initializes the published prefix of the slots before publishing the vector.

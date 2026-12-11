@@ -9,6 +9,7 @@
 
 use arinsal_difftest::child::ChildExt as _;
 use arinsal_difftest::child::CommandExt as _;
+use similar_asserts::assert_eq;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -45,8 +46,8 @@ fn run(program: &std::path::Path, dir: &std::path::Path) -> String {
     let started = Instant::now();
     while child.try_wait().expect("wait").is_none() {
         if started.elapsed() > Duration::from_secs(120) {
-            let _ = child.kill();
-            let _ = child.wait_polled();
+            drop(child.kill());
+            drop(child.wait_polled());
             panic!("{} did not finish", program.display());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -79,7 +80,7 @@ fn memory_and_eheap_allocator_atom_indices_match_erl() {
     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/arinsal");
     assert!(bin.is_file(), "build target/release/arinsal first");
     let actual = run(&bin, &dir);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     assert!(
         expected.starts_with('['),
         "unexpected erl output: {expected}"

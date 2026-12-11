@@ -384,7 +384,7 @@ impl Hash {
 /// `erts_alloc(type, words * 8)` followed by `memzero`; returns the address. `erts_alloc` exits
 /// the emulator when memory is exhausted, as `expect` does here.
 pub fn alloc_zeroed(ty: ErtsAlcType, words: usize) -> usize {
-    let mut block = AllocBlock::new(ty, words).expect("erts_alloc: out of memory");
+    let mut block = AllocBlock::new(ty, words);
     block.as_mut_slice().fill(0);
     block.into_raw().as_ptr() as usize
 }

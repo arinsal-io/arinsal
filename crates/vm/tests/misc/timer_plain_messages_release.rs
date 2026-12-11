@@ -116,6 +116,6 @@ fn timer_bif_messages_match_erts_in_release_runtime() {
         ),
         "Arinsal release",
     );
-    let _ = fs::remove_dir_all(&dir);
+    drop(fs::remove_dir_all(&dir));
     similar_asserts::assert_eq!(expected.trim(), actual.trim());
 }

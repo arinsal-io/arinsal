@@ -268,10 +268,7 @@ pub(crate) extern "C" fn has_prepared_code_on_load_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let [prepared] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(match has_prepared_code_on_load(prepared) {
-        Some(value) => value.word(),
-        None => crate::natives::bif::bif_badarg(c_p).tagged_word(),
-    })
+    has_prepared_code_on_load(prepared).unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p))
 }
 
 /// `erts_internal:prepare_loading/2`.
@@ -283,7 +280,7 @@ pub(crate) extern "C" fn erts_internal_prepare_loading_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(prepare(p, &args).word())
+    prepare(p, &args)
 }
 
 /// `erlang:finish_loading/1`.
@@ -295,7 +292,7 @@ pub(crate) extern "C" fn finish_loading_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(finish(p, &args).word())
+    finish(p, &args)
 }
 
 /// `erlang:delete_module/1`.
@@ -307,7 +304,7 @@ pub(crate) extern "C" fn delete_module_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(delete_module_1_body(p, &args).word())
+    delete_module_1_body(p, &args)
 }
 
 /// `erts_internal:purge_module/2`.
@@ -319,7 +316,7 @@ pub(crate) extern "C" fn erts_internal_purge_module_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(purge_module_2_body(p, &args).word())
+    purge_module_2_body(p, &args)
 }
 
 /// `erts_internal:check_process_code/1`.
@@ -337,14 +334,11 @@ pub(crate) extern "C" fn erts_internal_check_process_code_1(
     let (heap, _, psd) = p.rootset_mut();
     let (references, reds) = check_process_code(heap, psd, &name);
     crate::natives::bif::bump_reds(p, reds);
-    crate::native_hooks::from_raw(
-        Term::atom(if references {
-            atoms::TRUE
-        } else {
-            atoms::FALSE
-        })
-        .word(),
-    )
+    Term::atom(if references {
+        atoms::TRUE
+    } else {
+        atoms::FALSE
+    })
 }
 
 /// `erts_internal:check_dirty_process_code/2`.
@@ -357,7 +351,7 @@ pub(crate) extern "C" fn erts_internal_check_dirty_process_code_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(check_dirty_process_code_2_body(p, &args).word())
+    check_dirty_process_code_2_body(p, &args)
 }
 
 /// `erlang:finish_after_on_load/2`.
@@ -369,7 +363,7 @@ pub(crate) extern "C" fn finish_after_on_load_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(finish_after_on_load_2_body(p, &args).word())
+    finish_after_on_load_2_body(p, &args)
 }
 
 /// `erts_internal:beamfile_chunk/2`.
@@ -381,7 +375,7 @@ pub(crate) extern "C" fn erts_internal_beamfile_chunk_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(beamfile_chunk(p, &args).word())
+    beamfile_chunk(p, &args)
 }
 
 /// `erts_internal:beamfile_module_md5/1`.
@@ -393,7 +387,7 @@ pub(crate) extern "C" fn erts_internal_beamfile_module_md5_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [binary] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(beamfile_module_md5(p, binary).word())
+    beamfile_module_md5(p, binary)
 }
 
 /// `code:get_debug_info/1`.
@@ -405,7 +399,7 @@ pub(crate) extern "C" fn code_get_debug_info_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [module] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(get_debug_info(p, module).word())
+    get_debug_info(p, module)
 }
 
 /// `erts_literal_area_collector:send_copy_request/3`.
@@ -417,7 +411,7 @@ pub(crate) extern "C" fn erts_literal_area_collector_send_copy_request_3(
     _i: ErtsCodePtr,
 ) -> Term {
     let args = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(send_copy_request(c_p.cast(), args).word())
+    send_copy_request(c_p.cast(), args)
 }
 
 /// `erts_literal_area_collector:release_area_switch/0`.
@@ -429,7 +423,7 @@ pub(crate) extern "C" fn erts_literal_area_collector_release_area_switch_0(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(release_area_switch(p).word())
+    release_area_switch(p)
 }
 
 fn has_prepared_code_on_load(term: Term) -> Option<Term> {
@@ -905,7 +899,6 @@ fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Term {
     let Some(items) = crate::code_ix::raw::code_header_debug_items(hdr) else {
         return Term::atom(atoms::NONE);
     };
-    let small = |word: u64| crate::native_hooks::from_raw(word).as_small();
     let mut alloc_size = 0usize;
     let active_items: Vec<_> = items
         .iter()
@@ -921,10 +914,14 @@ fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Term {
             while n != 0 {
                 let tp = n - 1;
                 alloc_size += 2;
-                if n > 1 && small(calls_terms[tp - 1]).is_some() {
+                if n > 1 && calls_terms[tp - 1].as_small().is_some() {
                     alloc_size += 3;
                     n -= 2;
-                } else if n > 2 && small(calls_terms[tp - 2]).is_some_and(|arity| arity <= 255) {
+                } else if n > 2
+                    && calls_terms[tp - 2]
+                        .as_small()
+                        .is_some_and(|arity| arity <= 255)
+                {
                     alloc_size += 4;
                     n -= 3;
                 } else {
@@ -959,13 +956,14 @@ fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Term {
         let mut var_list = Term::NIL;
         for pair in terms[..2 * num_vars].as_chunks::<2>().0.iter().rev() {
             // `loader_tag`: an X or Y register, else a live literal value.
-            let (tag, value) = match pair[1] & 0xF {
-                LOADER_X_REG => (am_x, Term::make_small((pair[1] >> 4) as i64)),
-                LOADER_Y_REG => (am_y, Term::make_small((pair[1] >> 4) as i64)),
-                _ => (am_value, crate::native_hooks::from_raw(pair[1])),
+            let loader_word = pair[1].word();
+            let (tag, value) = match loader_word & 0xF {
+                LOADER_X_REG => (am_x, Term::make_small((loader_word >> 4) as i64)),
+                LOADER_Y_REG => (am_y, Term::make_small((loader_word >> 4) as i64)),
+                _ => (am_value, pair[1]),
             };
             let tagged = builder.tuple2(tag, value);
-            let var = builder.tuple2(crate::native_hooks::from_raw(pair[0]), tagged);
+            let var = builder.tuple2(pair[0], tagged);
             var_list = builder.cons(var, var_list);
         }
         // The calls are read from the last term back: `[Arity + MAX_ARG + 1, Function]` is a
@@ -976,19 +974,23 @@ fn get_debug_info(p: &mut crate::CP<'_>, module: Term) -> Term {
         while n != 0 {
             let tp = n - 1;
             let call = if n > 1
-                && let Some(arity) = small(calls_terms[tp - 1])
+                && let Some(arity) = calls_terms[tp - 1].as_small()
             {
-                let func = crate::native_hooks::from_raw(calls_terms[tp]);
+                let func = calls_terms[tp];
                 n -= 2;
                 builder.tuple2(func, Term::make_small(arity - 256))
-            } else if n > 2 && small(calls_terms[tp - 2]).is_some_and(|arity| arity <= 255) {
-                let module = crate::native_hooks::from_raw(calls_terms[tp - 1]);
-                let func = crate::native_hooks::from_raw(calls_terms[tp]);
-                let arity = crate::native_hooks::from_raw(calls_terms[tp - 2]);
+            } else if n > 2
+                && calls_terms[tp - 2]
+                    .as_small()
+                    .is_some_and(|arity| arity <= 255)
+            {
+                let module = calls_terms[tp - 1];
+                let func = calls_terms[tp];
+                let arity = calls_terms[tp - 2];
                 n -= 3;
                 builder.tuple3(module, func, arity)
             } else {
-                let call = crate::native_hooks::from_raw(calls_terms[tp]);
+                let call = calls_terms[tp];
                 n -= 1;
                 call
             };
@@ -1589,7 +1591,7 @@ mod tests {
             expected,
             "beamfile BIF results"
         );
-        let _ = std::fs::remove_file(path);
+        drop(std::fs::remove_file(path));
     }
 
     #[test]

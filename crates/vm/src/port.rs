@@ -631,8 +631,11 @@ pub(crate) fn socket_cloexec(domain: i32, kind: i32, protocol: i32) -> std::io::
 /// `accept()` then `SET_CLOEXEC`.
 // Port of erts/emulator/drivers/common/inet_drv.c (`sock_accept`) and
 // erts/emulator/sys/unix/erl_child_setup.c (`SET_CLOEXEC`), OTP-29.1.1.
-pub(crate) fn accept_cloexec(fd: impl rustix::fd::AsFd) -> std::io::Result<OwnedFd> {
-    raw::accept_cloexec(fd)
+pub(crate) fn accept_cloexec(
+    fd: impl rustix::fd::AsFd,
+    address: &mut [u8],
+) -> std::io::Result<OwnedFd> {
+    raw::accept_cloexec(fd, address)
 }
 
 /// `socketpair()` with no close-on-exec, as `forker_start` creates the UDS.
@@ -1135,6 +1138,12 @@ pub(crate) fn erts_deliver_port_exit(
     }
     notify_links_monitors(handle, modified_reason, links, monitors, lt_monitors);
     if reason != Term::atom(arinsal_term::atoms::KILL) && drv.queue_size() != 0 {
+        // io.c:3941: keep the port invalid to process lookups through the transition.
+        handle
+            .f_state()
+            .update(Ordering::Release, Ordering::Relaxed, |state| {
+                (state & !crate::drv::SFLG_EXITING) | crate::drv::SFLG_CLOSING
+            });
         drv.flush_port();
     } else {
         terminate_port(handle);

@@ -75,8 +75,8 @@ fn with_timeout(
             return child.wait_with_output_polled().expect("read child output");
         }
         if started.elapsed() >= Duration::from_secs(120) {
-            let _ = child.kill();
-            let _ = child.wait_polled();
+            drop(child.kill());
+            drop(child.wait_polled());
             panic!("{} did not finish within 120 seconds", program.display());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -133,7 +133,7 @@ fn compare(function: &str) {
     std::fs::create_dir_all(&directory).expect("create temporary code path");
     std::fs::write(directory.join(format!("{MODULE}.beam")), beam).expect("write fixture BEAM");
     let actual = run_arinsal(&directory, function);
-    let _ = std::fs::remove_dir_all(&directory);
+    drop(std::fs::remove_dir_all(&directory));
 
     assert_eq!(expected, CallResult::Ok(OwnedTerm::Atom("ok".into())));
     assert_eq!(actual, "RESULT=ok", "{function} output from Arinsal");

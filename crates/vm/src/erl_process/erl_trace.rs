@@ -206,10 +206,10 @@ fn erts_queue_proc_messages<'a>(
         target.set_maybe_self_sigs();
     }
     let pending = if msgq.is_some() && sender.is_some() {
-        crate::erl_proc_sig_queue::with_pending_slot(esdp, |slot| slot.take_for(target.id()))
+        crate::erl_proc_sig_queue::with_pending_slot(esdp, |slot| slot.take_for(target.id().word()))
             .flatten()
     } else {
-        esdp.and_then(|esdp| esdp.pending_signal.take_for(target.id()))
+        esdp.and_then(|esdp| esdp.pending_signal.take_for(target.id().word()))
     };
     let mut messages = messages.take_run(num_msgs);
     if let Some(pending) = pending {

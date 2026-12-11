@@ -1,5 +1,5 @@
 use arinsal_term::MagicBin;
-use arinsal_term::raw::bitstring_br_val;
+use arinsal_term::raw::{BinRef, Cons, Tuple, bitstring_br_val};
 use arinsal_term::{
     ExportEntry, FunEntry, Node, ProcessHeap, S_REDZONE, S_RESERVED, Term, TermBuilder, VecHeap,
     binary_owner, copy_term, exact_eq, global_atoms, make_hash2, size_object, to_owned,
@@ -297,11 +297,9 @@ fn resource_binary_keeps_magic_binary_through_copy_and_gc() {
     drop(owner);
     drop(source);
     heap.collect(&mut roots, &mut [], 0);
-    // SAFETY: collection retained the external owner for the live root.
-    let view = unsafe { roots[0].binary_ref() }.unwrap();
-    let start = view.start_bit() / 8;
+    let view = BinRef::try_from(roots[0]).unwrap();
     assert_eq!(view.bit_len(), 24);
-    assert_eq!(&view.bytes()[start..start + 3], &[1, 2, 3]);
+    assert_eq!(view.bytes().unwrap(), &[1, 2, 3]);
     assert_eq!(count.load(Ordering::SeqCst), 0);
     heap.collect(&mut [], &mut [], 0);
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -320,10 +318,9 @@ fn deep_list_is_iterative() {
     heap.collect(&mut roots, &mut [], 64);
     let mut cursor = roots[0];
     let mut seen = 0;
-    // SAFETY: The collected heap remains live and stable during traversal.
-    while let Some((_, tail)) = unsafe { cursor.cons_ref() } {
+    while let Ok(cell) = Cons::try_from(cursor) {
         seen += 1;
-        cursor = tail;
+        cursor = cell.tail();
     }
     assert_eq!(seen, count);
     assert_eq!(cursor, Term::NIL);
@@ -339,8 +336,7 @@ fn sharing_and_stack_roots_survive() {
     assert!(heap.stack_set(0, parent));
     let mut roots = [parent];
     heap.collect(&mut roots, &mut [], 32);
-    // SAFETY: The collected heap remains live and stable during inspection.
-    let tuple = unsafe { roots[0].tuple_ref() }.unwrap();
+    let tuple = Tuple::try_from(roots[0]).unwrap();
     assert_eq!(tuple.get(0), tuple.get(1));
     assert_eq!(heap.stack_get(0), Some(roots[0]));
 }
@@ -368,8 +364,7 @@ fn reachable_fragment_is_merged() {
     };
     let mut roots = [fragment_term];
     heap.collect(&mut roots, &mut [], 0);
-    // SAFETY: The collected heap retains the rewritten cons cell.
-    let (head, tail) = unsafe { roots[0].cons_ref() }.unwrap();
+    let (head, tail) = Cons::try_from(roots[0]).unwrap().pair();
     assert_eq!(head.as_small(), Some(7));
     assert_eq!(tail, Term::NIL);
 }
@@ -387,8 +382,7 @@ fn heap_fragment_is_merged() {
     };
     let mut roots = [fragment_term];
     heap.collect(&mut roots, &mut [], 0);
-    // SAFETY: collection moved the cell into the new stable process heap.
-    let head = unsafe { roots[0].cons_ref() }.unwrap().0;
+    let head = Cons::try_from(roots[0]).unwrap().head();
     assert_eq!(head.as_small(), Some(11));
 }
 
@@ -427,8 +421,7 @@ fn collection_moves_fragment_terms_and_keeps_the_global_empty_tuple() {
     assert_eq!(heap.fragment_count(), 0);
     assert!(heap.owns_term(roots[0]));
     assert_eq!(roots[1], empty);
-    // SAFETY: the tuple now lives in the collected heap.
-    let elements = unsafe { roots[0].tuple_ref() }.unwrap();
+    let elements = Tuple::try_from(roots[0]).unwrap();
     assert_eq!(elements.get(0), Some(empty));
     assert_eq!(elements.get(1).unwrap().as_small(), Some(7));
 }
@@ -440,8 +433,7 @@ fn sparse_heap_shrinks_after_full_collection() {
     let mut roots = [TermBuilder::new(&mut heap).tuple(&[Term::small(1).unwrap()])];
     heap.collect(&mut roots, &mut [], 0);
     assert!(heap.capacity_words() < 10_000);
-    // SAFETY: the tuple is still live in the shrunken heap.
-    let element = unsafe { roots[0].tuple_ref() }.unwrap().get(0).unwrap();
+    let element = Tuple::try_from(roots[0]).unwrap().get(0).unwrap();
     assert_eq!(element.as_small(), Some(1));
 }
 
@@ -470,12 +462,11 @@ fn random_shared_graphs_survive_repeated_collections() {
         }
     }
     for root in roots {
-        // SAFETY: All roots point into the live, stable heap.
-        if let Some(tuple) = unsafe { root.tuple_ref() } {
+        if let Ok(tuple) = Tuple::try_from(root) {
             assert_eq!(tuple.get(0), tuple.get(1));
         }
-        // SAFETY: All roots point into the live, stable heap.
-        if let Some((head, tail)) = unsafe { root.cons_ref() } {
+        if let Ok(cell) = Cons::try_from(root) {
+            let (head, tail) = cell.pair();
             assert_eq!(head, tail);
         }
     }
@@ -526,19 +517,19 @@ fn writable_append_survives_collections_and_releases_dead_owners() {
         let block_size = if cfg!(miri) { 256 } else { 16_384 };
         let end = (block + 1) * block_size;
         assert!(writable_extend_private(roots[0], end * 8).unwrap());
-        // SAFETY: this process owns the active writer and no view is retained.
-        unsafe { writable_bytes_mut(roots[0]) }.unwrap()[block * block_size..end].fill(block as u8);
+        // SAFETY: heap owns the active writer and no view is retained.
+        unsafe { writable_bytes_mut(roots[0], &mut heap) }.unwrap()[block * block_size..end]
+            .fill(block as u8);
         heap.collect(&mut roots, &mut [], 0);
         assert_eq!(writable_capacity(roots[0]), Some(capacity));
     }
-    // SAFETY: the collected heap retains the writable owner and no append runs.
-    let view = unsafe { roots[0].binary_ref() }.unwrap();
+    let view = BinRef::try_from(roots[0]).unwrap();
     let block_size = if cfg!(miri) { 256 } else { 16_384 };
     assert_eq!(
         view.bit_len(),
         (if cfg!(miri) { 4 } else { 64 }) * block_size * 8
     );
-    for (block, chunk) in view.bytes().chunks(block_size).enumerate() {
+    for (block, chunk) in view.bytes().unwrap().chunks(block_size).enumerate() {
         assert!(chunk.iter().all(|&byte| byte == block as u8));
     }
     for _ in 0..3 {
@@ -817,8 +808,7 @@ fn promotion_closes_old_graph_without_young_references() {
     assert!(heap.old_generation_contains(roots[0]));
     assert!(heap.old_generation_is_closed());
     let old_parent = roots[0];
-    // SAFETY: The old heap remains allocated across minor collections.
-    let tuple = unsafe { roots[0].tuple_ref() }.unwrap();
+    let tuple = Tuple::try_from(roots[0]).unwrap();
     let old_leaf = tuple.get(0).unwrap();
     assert_eq!(tuple.get(1), Some(old_leaf));
     assert!(heap.old_generation_contains(old_leaf));
@@ -828,8 +818,7 @@ fn promotion_closes_old_graph_without_young_references() {
     assert_eq!(roots[0], old_parent);
     assert!(!heap.old_generation_contains(extra[0]));
     assert!(heap.old_generation_is_closed());
-    // SAFETY: Promotion preserved the complete old graph.
-    let tuple = unsafe { roots[0].tuple_ref() }.unwrap();
+    let tuple = Tuple::try_from(roots[0]).unwrap();
     assert!(heap.old_generation_contains(tuple.get(0).unwrap()));
 }
 
@@ -859,8 +848,7 @@ fn fullsweep_shrinks_heap_with_many_dead_objects() {
     }
     heap.collect(&mut roots, &mut [], 0);
     assert!(heap.capacity_words() < 1_000);
-    // SAFETY: The root was rewritten by the full sweep and remains live.
-    let tuple = unsafe { roots[0].tuple_ref() }.unwrap();
+    let tuple = Tuple::try_from(roots[0]).unwrap();
     assert_eq!(tuple.get(0).unwrap().as_small(), Some(7));
 }
 

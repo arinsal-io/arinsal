@@ -60,9 +60,7 @@ impl CP<'_> {
         // when `temp` drops, after the tracer message was copied, and stays readable: the
         // dead trace tuple on the tracee's heap fragment still points at it.
         let words = crate::natives::proc::process_gc_info_words(self.process(), 0, 0) + 3 + 2;
-        let Ok(mut temp) = arinsal_term::TemporaryTermBuffer::new(words) else {
-            return;
-        };
+        let mut temp = arinsal_term::TemporaryTermBuffer::new(words);
         let mut builder = TermBuilder::new(&mut temp);
         let msg = crate::natives::proc::build_process_gc_info(&mut builder, self.process(), 0, 0);
         let Some(size) = Term::small(size as i64) else {

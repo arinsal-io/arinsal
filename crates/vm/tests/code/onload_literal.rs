@@ -38,7 +38,7 @@ fn erl_eval(args: &[&str]) -> String {
 #[test]
 fn eval_scheduled_runs_on_load() {
     let dir = std::env::temp_dir().join(format!("arinsal-onload-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     let source = r#"-module(ol_sched).
 -on_load(init/0).
@@ -89,14 +89,14 @@ ping() -> persistent_term:get(ol_sched, not_loaded).
         .eval_scheduled("ol_sched", "ping", &[], 1)
         .expect("load_abs on_load");
     similar_asserts::assert_eq!(from_file.text(), "ran", "code:load_abs then eval_scheduled");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// `code:load_file` of a module with `-on_load` makes the module loaded and runs the callback.
 #[test]
 fn code_load_file_runs_on_load() {
     let dir = std::env::temp_dir().join(format!("arinsal-onload-file-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     compile(
         &dir,
@@ -136,7 +136,7 @@ ping() -> persistent_term:get(ol_file, not_loaded).
         "stderr {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// Purging a module whose literal area holds a refc binary returns that memory after
@@ -144,7 +144,7 @@ ping() -> persistent_term:get(ol_file, not_loaded).
 #[test]
 fn purged_literal_refc_binary_memory_returns() {
     let dir = std::env::temp_dir().join(format!("arinsal-litmem-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     // 96KB, above the suite's 64KB leak threshold and the refc-binary cutoff.
     let holder = compile(
@@ -219,5 +219,5 @@ wait_purger() ->
         delta < 64 * 1024,
         "binary memory grew by {delta} after purging refc literals (erl {expected_delta})"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

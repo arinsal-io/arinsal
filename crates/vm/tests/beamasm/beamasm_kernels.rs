@@ -74,5 +74,5 @@ fn beam_asm_kernels_match_erts() {
             "kernel {function}/{n}: Arinsal (interpreter) {interpreter_ns} ns/op; Arinsal (BeamAsm) {native_ns} ns/op; erts {erts_ns} ns/op"
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }

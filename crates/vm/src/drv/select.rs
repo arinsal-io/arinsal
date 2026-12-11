@@ -127,14 +127,13 @@ fn alloc_drv_select_data(fd: i32) -> DrvSelectData {
         ports: [Term::NIL; 2],
         iotasks: [ErtsIoTask::new(fd), ErtsIoTask::new(fd)],
     })
-    .expect("fixed-size driver select data state")
 }
 
 /// `alloc_nif_select_data`: `erts_alloc(ERTS_ALC_T_NIF_SEL_D_STATE, ...)`, freed by dropping the
 /// box (`free_nif_select_data`).
 // Port of erts/emulator/sys/common/erl_check_io.c (alloc_nif_select_data), OTP-29.1.1.
 fn alloc_nif_select_data() -> NifSelectData {
-    FixAllocBox::new_with(NifSel::default).expect("fixed-size NIF select data state")
+    FixAllocBox::new_with(NifSel::default)
 }
 
 /// `ErtsResource *` of `state->driver.stop.resource`: the non-null data pointer of the resource

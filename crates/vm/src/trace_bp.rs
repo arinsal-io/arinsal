@@ -249,7 +249,7 @@ struct BpCount {
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct TimemBucket {
-    pid: u64,
+    pid: Term,
     count: i64,
     accumulator: i64,
 }
@@ -257,7 +257,7 @@ struct TimemBucket {
 // Port of erts/emulator/beam/beam_bp.c (bp_hash_alloc), OTP-29.1.1.
 fn bp_hash_alloc(n: usize) -> TimemHash {
     let empty = TimemBucket {
-        pid: Term::NIL.word(),
+        pid: Term::NIL,
         count: 0,
         accumulator: 0,
     };
@@ -267,8 +267,8 @@ fn bp_hash_alloc(n: usize) -> TimemHash {
 impl TimemHash {
     /// `(pid >> _TAG_IMMED1_SIZE) % n`.
     #[inline(always)]
-    fn hval(pid: u64, n: usize) -> usize {
-        (pid >> 4) as usize % n
+    fn hval(pid: Term, n: usize) -> usize {
+        (pid.word() >> 4) as usize % n
     }
 
     // Port of erts/emulator/beam/beam_bp.c (bp_hash_rehash), OTP-29.1.1.
@@ -277,9 +277,9 @@ impl TimemHash {
         let mut dst = bp_hash_alloc(n);
         let buckets = dst.buckets_mut();
         for bucket in self.buckets() {
-            if bucket.pid != Term::NIL.word() {
+            if bucket.pid != Term::NIL {
                 let mut hval = Self::hval(bucket.pid, n);
-                while buckets[hval].pid != Term::NIL.word() {
+                while buckets[hval].pid != Term::NIL {
                     hval = (hval + 1) % n;
                 }
                 buckets[hval] = *bucket;
@@ -291,12 +291,12 @@ impl TimemHash {
 
     // Port of erts/emulator/beam/beam_bp.c (bp_hash_get), OTP-29.1.1.
     #[inline(always)]
-    fn bp_hash_get(&mut self, pid: u64) -> Option<&mut TimemBucket> {
+    fn bp_hash_get(&mut self, pid: Term) -> Option<&mut TimemBucket> {
         let buckets = self.buckets_mut();
         let n = buckets.len();
         let mut hval = Self::hval(pid, n);
         while buckets[hval].pid != pid {
-            if buckets[hval].pid == Term::NIL.word() {
+            if buckets[hval].pid == Term::NIL {
                 return None;
             }
             hval = (hval + 1) % n;
@@ -313,7 +313,7 @@ impl TimemHash {
         let buckets = self.buckets_mut();
         let n = buckets.len();
         let mut hval = Self::hval(sitem.pid, n);
-        while buckets[hval].pid != Term::NIL.word() {
+        while buckets[hval].pid != Term::NIL {
             hval = (hval + 1) % n;
         }
         buckets[hval] = sitem;
@@ -338,10 +338,9 @@ fn bp_hash_accum(hash: &mut Option<TimemHash>, sitem: TimemBucket) {
 fn timem_items(tot: Option<TimemHash>) -> TimemSnapshot {
     tot.iter()
         .flat_map(TimemHash::buckets)
-        .filter(|item| item.pid != Term::NIL.word())
+        .filter(|item| item.pid != Term::NIL)
         .map(|item| {
-            let pid = Pid::from_term(arinsal_term::raw::term_from_bits(item.pid))
-                .expect("a timem bucket holds a pid");
+            let pid = Pid::from_internal(item.pid);
             (pid, item.count, item.accumulator)
         })
         .collect()
@@ -1287,12 +1286,7 @@ pub(crate) fn erts_trace_call_acc(
     psd_ix: usize,
     bdt: TimemTrace<'_>,
 ) -> Option<usize> {
-    let pid = p
-        .heap()
-        .abi
-        .common
-        .id
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let pid = p.process().id();
     let six = raw::acquire_bp_sched_ix();
     let count = TimemBucket {
         pid,
@@ -1343,7 +1337,7 @@ pub(crate) fn erts_trace_call_acc(
 // Port of erts/emulator/beam/beam_bp.c (call_trace_add, erts_call_trace_return), OTP-29.1.1.
 #[inline(always)]
 fn call_trace_add(
-    pid: u64,
+    pid: Term,
     pbt: &mut ProcessBreakpointTrace,
     six: &raw::BpSchedIx<'_>,
     accum: i64,
@@ -1379,12 +1373,7 @@ pub(crate) fn call_trace_return(
     prev_info: Option<usize>,
 ) {
     use crate::proc_create::raw::{ERTS_PSD_CALL_MEMORY_BP, ERTS_PSD_CALL_TIME_BP};
-    let pid = p
-        .heap()
-        .abi
-        .common
-        .id
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let pid = p.process().id();
     let six = raw::acquire_bp_sched_ix();
     if bp_flags & BPF_TIME_TRACE_ACTIVE != 0
         && let Some(pbt) = find_pbt(p.psd_mut(), ERTS_PSD_CALL_TIME_BP, session)
@@ -1423,7 +1412,7 @@ pub(crate) fn schedule_time_break(psd: &mut Psd, pid: Pid, schedule: u32) {
         ERTS_BP_CALL_TIME_SCHEDULE_EXITING => {}
         ERTS_BP_CALL_TIME_SCHEDULE_OUT => {
             // When a process is scheduled out, add its delta to the previous breakpoint.
-            let pid = Term::from(pid).word();
+            let pid = Term::from(pid);
             let mut pbt =
                 crate::proc_create::raw::erts_psd_get_mut::<ProcessBreakpointTrace>(psd, psd_ix);
             while let Some(entry) = pbt {

@@ -1,6 +1,7 @@
 use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::{CallResult, RefErl};
 use arinsal_etf::OwnedTerm;
+use similar_asserts::assert_eq;
 
 const SOURCE: &str = r#"
 -module(debug_bifs_diff).
@@ -11,7 +12,7 @@ const SOURCE: &str = r#"
          internal_state_ets_and_magic_ref/0,
          internal_state_set_remaining/0,
          internal_state_get_ported/0, internal_state_get_ported_tuples/0,
-         internal_state_match_spec_node_references/0,
+         internal_state_match_spec_node_references/0, internal_state_ets_node_references/0,
          internal_state_set_ported/0, internal_state_multizero_timer/0,
          internal_state_fill_heap/0,
          internal_state_get_remaining_tuples/0,
@@ -253,6 +254,22 @@ internal_state_match_spec_node_references() ->
         erlang:system_flag(multi_scheduling, unblock_normal)
     end,
     {Refc, Shape, NormalBlocked, is_reference(MS), node(Ext)}.
+
+internal_state_ets_node_references() ->
+    erts_debug:set_internal_state(available_internal_state, true),
+    Name = <<"debug_bifs_ets@localhost">>,
+    Ext = binary_to_term(<<131, 88, 118, (byte_size(Name)):16, Name/binary,
+                           4711:32, 0:32, 1:32>>),
+    Hash = ets:new(debug_bifs_hash_refs, [named_table, set, compressed]),
+    Tree = ets:new(debug_bifs_tree_refs, [named_table, ordered_set]),
+    true = ets:insert(Hash, [{live_key, [9, Ext, Ext]}, {deleted_key, [Ext]}]),
+    true = ets:safe_fixtable(Hash, true),
+    true = ets:delete(Hash, deleted_key),
+    true = ets:insert(Tree, {key, fun() -> Ext end}),
+    {{node_references, Nodes}, _} = erts_debug:get_internal_state(node_and_dist_references),
+    Node = binary_to_atom(Name),
+    [Referrers] = [Refs || {{Nd, 1}, _, Refs} <- Nodes, Nd =:= Node],
+    lists:sort([{Id, Counts} || {{ets, Id}, Counts} <- Referrers]).
 
 internal_state_set_ported() ->
     %% The minor_gcs delta of a forced GC depends on the heap history of the calling process
@@ -678,6 +695,13 @@ fn internal_state_get_ported_tuples_match_otp() {
 fn internal_state_match_spec_node_references_match_otp() {
     let reference = RefErl::start().expect("reference Erlang runtime");
     let (expected, actual) = run(&reference, "internal_state_match_spec_node_references");
+    assert_reference(expected, actual);
+}
+
+#[test]
+fn internal_state_ets_node_references_match_otp() {
+    let reference = RefErl::start().expect("reference Erlang runtime");
+    let (expected, actual) = run(&reference, "internal_state_ets_node_references");
     assert_reference(expected, actual);
 }
 

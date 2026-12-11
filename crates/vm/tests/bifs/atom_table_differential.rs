@@ -52,8 +52,8 @@ fn run_at(program: &Path, args: &[&str], dir: Option<&Path>) -> (bool, String, S
             }
             Ok(None) if started.elapsed() > Duration::from_secs(90) => {
                 let pid = child.id();
-                let _ = Command::new("kill").arg(pid.to_string()).status_polled();
-                let _ = child.wait_polled();
+                drop(Command::new("kill").arg(pid.to_string()).status_polled());
+                drop(child.wait_polled());
                 panic!("{} timed out", program.display());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -121,7 +121,7 @@ fn atom_limit_encoding_and_order_match_erl() {
     let args = ["-noshell", "+t", "11000", "-eval", overflow];
     let (erl_ok, _, erl_err) = run_at(Path::new("erl"), &args, Some(&dir));
     let (ok, out, err) = run_at(&arinsal, &args, Some(&dir));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     assert!(!erl_ok, "erl should exit: {erl_err}");
     assert!(!ok, "arinsal should exit: {err}\n{out}");
     assert_eq!(err, erl_err);

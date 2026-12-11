@@ -137,7 +137,7 @@ fn native_modules_print_what_erl_prints() {
             "{module}: BeamAsm output differs from erl"
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn caught_bif_error_stacktrace_matches_otp() {
         String::from_utf8_lossy(&expected.stdout),
         "BeamAsm output differs from erl"
     );
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -172,5 +172,5 @@ fn generated_far_beam_fail_branch_matches_erl() {
         String::from_utf8_lossy(&expected.stdout),
         "BeamAsm output differs from erl"
     );
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }

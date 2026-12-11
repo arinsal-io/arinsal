@@ -9,6 +9,7 @@
 
 use arinsal_difftest::child::ChildExt as _;
 use arinsal_difftest::child::CommandExt as _;
+use similar_asserts::assert_eq;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -81,8 +82,8 @@ fn run_cli(dir: &std::path::Path) -> String {
     let started = Instant::now();
     while child.try_wait().expect("wait arinsal").is_none() {
         if started.elapsed() > Duration::from_secs(120) {
-            let _ = child.kill();
-            let _ = child.wait_polled();
+            drop(child.kill());
+            drop(child.wait_polled());
             panic!("sol_stale_x:run did not finish");
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -122,5 +123,5 @@ fn schedule_in_gc_roots_only_live_registers() {
     for _ in 0..3 {
         assert_eq!(run_cli(&dir), expected);
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

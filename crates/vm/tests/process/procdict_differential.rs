@@ -297,7 +297,7 @@ fn process_dictionary_bucket_order_matches_one_shot_otp() {
             mismatch.map(|at| &expected[at.saturating_sub(1000)..(at + 1000).min(expected.len())]),
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -317,7 +317,7 @@ fn process_dictionary_order_for_every_size_through_200_matches_otp() {
             assert_eq!(expected, actual, "{name}, {} keys", index + 1);
         }
     }
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn process_dictionary_keeps_retired_literal_through_gc() {
     let expected = timed_output(Path::new("erl"), &args);
     let actual = timed_output(&arinsal, &args);
     assert_eq!(expected, actual);
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]

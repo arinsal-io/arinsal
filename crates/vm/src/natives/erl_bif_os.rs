@@ -21,7 +21,7 @@ pub(crate) extern "C" fn env_0(c_p: *mut ProcessHeader, _reg: *mut Term, _i: Ert
         let pair = TermBuilder::new(&mut heap).tuple2(key, value);
         result = TermBuilder::new(&mut heap).cons(pair, result);
     }
-    crate::native_hooks::from_raw(crate::native_hooks::raw(result))
+    result
 }
 
 /// `os:getpid/0`: the OS process id as a character list of decimal digits.
@@ -35,8 +35,7 @@ pub(crate) extern "C" fn getpid_0(
     let mut buf = [0u8; 21];
     let len = sys_get_pid(&mut buf);
     let mut heap = crate::ProcessHeapHandle(p.heap_mut());
-    let term = TermBuilder::new(&mut heap).bytes_to_list(&buf[..len]);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(term))
+    TermBuilder::new(&mut heap).bytes_to_list(&buf[..len])
 }
 
 /// Decimal OS pid into `buf`, as `sys_get_pid`.
@@ -70,12 +69,10 @@ pub(crate) extern "C" fn getenv_1(
     else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(match env.get(&key) {
-        Some(value) => {
-            crate::native_hooks::raw(super::erl_unicode::convert_native_to_filename(p, value))
-        }
-        None => crate::native_hooks::raw(Term::atom(atoms::FALSE)),
-    })
+    match env.get(&key) {
+        Some(value) => super::erl_unicode::convert_native_to_filename(p, value),
+        None => Term::atom(atoms::FALSE),
+    }
 }
 
 /// `os:putenv/2`.
@@ -94,7 +91,7 @@ pub(crate) extern "C" fn putenv_2(
         return bif_badarg(c_p);
     };
     env.put(&key, &value);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
+    Term::atom(atoms::TRUE)
 }
 
 /// `os:unsetenv/1`.
@@ -111,7 +108,7 @@ pub(crate) extern "C" fn unsetenv_1(
         return bif_badarg(c_p);
     };
     env.unset(&key);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
+    Term::atom(atoms::TRUE)
 }
 
 /// `os:set_signal/2`.
@@ -128,11 +125,11 @@ pub(crate) extern "C" fn set_signal_2(
     {
         return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
     }
-    crate::native_hooks::from_raw(if crate::sys_signals::erts_set_signal(signal, action) {
-        Term::atom(atoms::OK).word()
+    if crate::sys_signals::erts_set_signal(signal, action) {
+        Term::atom(atoms::OK)
     } else {
-        bif_badarg(c_p).tagged_word()
-    })
+        bif_badarg(c_p)
+    }
 }
 
 #[cfg(test)]
@@ -157,8 +154,9 @@ mod tests {
         let mut chars = String::new();
         let mut cursor = term;
         while cursor != Term::NIL {
-            // SAFETY: `getpid_0` built this cons cell on `process.heap`.
-            let (head, tail) = unsafe { cursor.cons_ref() }.expect("pid charlist cons");
+            let (head, tail) = arinsal_term::raw::Cons::try_from(cursor)
+                .expect("pid charlist cons")
+                .pair();
             let code = head.as_small().expect("digit smallint") as u32;
             chars.push(char::from_u32(code).expect("digit char"));
             cursor = tail;

@@ -114,6 +114,12 @@ pub(crate) fn read_word(words: *const u64, index: usize) -> u64 {
     unsafe { words.add(index).read() }
 }
 
+/// Reads one Eterm slot from a live X register array or stack frame.
+pub(crate) fn read_term(terms: *const Term, index: usize) -> Term {
+    // SAFETY: callers select an initialized term slot in their live register array or frame.
+    unsafe { terms.add(index).read() }
+}
+
 /// Writes one caller-owned Eterm slot, returning false when the output is null.
 pub(crate) fn write_word(output: *mut u64, value: u64) -> bool {
     if output.is_null() {
@@ -217,26 +223,18 @@ pub(crate) fn code_mfa(info: u64) -> Option<(arinsal_term::Atom, arinsal_term::A
     let (module, function, arity) = unsafe {
         use std::sync::atomic::{AtomicU64, Ordering};
         (
-            AtomicU64::from_ptr((&raw mut (*mfa).module).cast()).load(Ordering::Relaxed),
+            arinsal_term::Term::from_raw_bits(
+                AtomicU64::from_ptr((&raw mut (*mfa).module).cast()).load(Ordering::Relaxed),
+            ),
             (*mfa).function,
             (*mfa).arity,
         )
     };
-    Some((
-        arinsal_term::raw::term_from_bits(module).as_atom()?,
-        function.as_atom()?,
-        arity as u32,
-    ))
+    Some((module.as_atom()?, function.as_atom()?, arity as u32))
 }
 
 /// The fun view of a term native code handed to the runtime; the process heap holding it is
 /// live for the whole runtime call.
-pub(crate) fn fun_ref(term: arinsal_term::Term) -> Option<arinsal_term::FunRef<'static>> {
-    // SAFETY: the term comes from a live process heap (registers, stack or message) that is
-    // not collected while the runtime function borrowing the view runs.
-    unsafe { term.fun_ref() }
-}
-
 #[cfg(test)]
 mod saved_register_abi_tests {
     use super::*;

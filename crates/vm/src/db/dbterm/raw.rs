@@ -33,7 +33,7 @@ pub(in crate::db) fn db_realloc_term(
     if !crate::db::ERTS_ETS_REALLOC_ALWAYS_MOVES.load(Ordering::Relaxed) {
         return match counters {
             Some(counters) => erts_db_realloc(ty, counters, old, old_sz, new_sz),
-            None => erts_db_realloc_nt(ty, old, old_sz, new_sz),
+            None => erts_db_realloc_nt(ty, old, new_sz),
         };
     }
     let ret = match counters {
@@ -606,7 +606,13 @@ impl StoredTerm {
         }
     }
 
-    // Port of erl_db_util.c (db_foreach_offheap), OTP-29.1.1.
+    /// The off-heap chain retained by this row while thread progress is blocked.
+    // Port of erts/emulator/beam/erl_db_util.h (DbTerm.first_oh), OTP-29.1.1.
+    pub(in crate::db) fn first_oh(&self) -> usize {
+        self.first_oh
+    }
+
+    // Port of erts/emulator/beam/erl_bif_info.c (erts_bld_bin_list), OTP-29.1.1.
     pub(in crate::db) fn for_each_binary(&self, visit: impl FnMut(usize, usize, usize)) {
         // SAFETY: the borrow keeps the row and the chain's binary references live.
         unsafe {

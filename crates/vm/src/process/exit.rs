@@ -457,17 +457,7 @@ impl crate::CP<'_> {
         // erl_system_process_otp ones) that terminates brings the node down.
         if self.heap().abi.static_flags & crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC != 0 {
             let mut slogan = b"System process ".to_vec();
-            arinsal_arith::printf_term::erts_printf_t(
-                &mut slogan,
-                arinsal_term::raw::term_from_bits(
-                    self.heap()
-                        .abi
-                        .common
-                        .id
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                ),
-                -1,
-            );
+            arinsal_arith::printf_term::erts_printf_t(&mut slogan, self.process().id(), -1);
             slogan.extend_from_slice(b" terminated: ");
             arinsal_arith::printf_term::erts_printf_t(&mut slogan, reason, -1);
             crate::natives::node::erts_exit_dump(&slogan);

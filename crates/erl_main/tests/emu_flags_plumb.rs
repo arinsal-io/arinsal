@@ -140,7 +140,7 @@ fn ignore_break_survives_terminal_signals() {
                 break status;
             }
             if std::time::Instant::now() > deadline {
-                let _ = child.kill();
+                drop(child.kill());
                 break child.wait().expect("wait");
             }
             std::thread::sleep(std::time::Duration::from_millis(50));

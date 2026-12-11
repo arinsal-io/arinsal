@@ -90,17 +90,13 @@ fn parse_bif_timer_options(
         ..TimerOptions::default()
     };
     for option in crate::signals::list(list)? {
-        // SAFETY: the option is a live term of the caller's heap (a BIF argument).
-        let tuple = unsafe { option.tuple_ref() }?;
-        if tuple.len() != 2 {
-            return None;
-        }
-        let value = match tuple.get(1)? {
+        let (name, value) = arinsal_term::raw::Tuple2::try_from(option).ok()?.pair();
+        let value = match value {
             value if value == Term::atom(atoms::TRUE) => true,
             value if value == Term::atom(atoms::FALSE) => false,
             _ => return None,
         };
-        match tuple.get(0)? {
+        match name {
             name if takes_async && name == Term::atom(atoms::ASYNC) => {
                 options.asynchronous = value;
             }

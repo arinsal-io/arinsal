@@ -336,7 +336,7 @@ fn code_server_ops_async_check_and_onload_match_erts() {
             break status;
         }
         if started.elapsed() > std::time::Duration::from_secs(40) {
-            let _ = child.kill();
+            drop(child.kill());
             panic!("arinsal code_server probe timed out");
         }
         std::thread::sleep(std::time::Duration::from_millis(50));

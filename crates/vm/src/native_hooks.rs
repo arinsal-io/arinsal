@@ -2,13 +2,7 @@
 // Ports of erts/emulator/beam/utils.c and beam_common.c, OTP-29.1.1.
 
 use arinsal_arith::ArithError;
-pub(crate) use arinsal_term::raw::term_from_bits as from_raw;
 use arinsal_term::{Term, cmp_compound, global_atoms};
-
-#[inline]
-pub(crate) fn raw(term: Term) -> u64 {
-    term.tagged_word()
-}
 
 /// Atom order. The shared fragment only calls this when both operands are atoms.
 // Port of erts/emulator/beam/erl_utils.h:193 (erts_cmp_atoms), OTP-29.1.1.
@@ -42,11 +36,6 @@ pub extern "C" fn ubif2mfa(function: *const core::ffi::c_void) -> *const arinsal
     std::process::abort()
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::Ubif2mfaFn = ubif2mfa;
-
-/// Fun view for native ABI terms already recovered via [`from_raw`].
-pub(crate) fn fun_view(term: Term) -> Option<arinsal_term::FunRef<'static>> {
-    crate::raw::beam_common_ffi::fun_ref(term)
-}
 
 pub(crate) fn integer_float(term: Term) -> Result<f64, ArithError> {
     // Port of erts/emulator/beam/big.c (big_to_double), OTP-29.1.1.

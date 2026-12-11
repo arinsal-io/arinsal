@@ -15,12 +15,10 @@ pub(crate) extern "C" fn register_2(
 ) -> Term {
     let [name, id] = crate::bif_table::bif_args::<2>(reg);
     let caller = crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(
-        match register::erts_register_name(caller.proc_ptr(), name, id) {
-            Ok(()) => Term::atom(atoms::TRUE).word(),
-            Err(cause) => bif_badarg_with_cause(c_p, Term::atom(cause)).tagged_word(),
-        },
-    )
+    match register::erts_register_name(caller.proc_ptr(), name, id) {
+        Ok(()) => Term::atom(atoms::TRUE),
+        Err(cause) => bif_badarg_with_cause(c_p, Term::atom(cause)),
+    }
 }
 
 /// `unregister/1` resolves the name and clears its endpoint's registration under the locks.
@@ -32,12 +30,12 @@ pub(crate) extern "C" fn unregister_1(
 ) -> Term {
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let caller = crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(match name.as_atom() {
+    match name.as_atom() {
         Some(name) if register::erts_unregister_name(Some(caller.process()), None, Some(name)) => {
-            Term::atom(atoms::TRUE).word()
+            Term::atom(atoms::TRUE)
         }
-        _ => bif_badarg(c_p).tagged_word(),
-    })
+        _ => bif_badarg(c_p),
+    }
 }
 
 /// `whereis/1` returns the registered identifier, or `undefined`.
@@ -52,12 +50,11 @@ pub(crate) extern "C" fn whereis_1(
         return bif_badarg(c_p);
     };
     let caller = crate::CP::bif_p(c_p);
-    let id = match register::erts_whereis_name_to_id(Some(caller.process()), name) {
+    match register::erts_whereis_name_to_id(Some(caller.process()), name) {
         Some(RegId::Proc(pid)) => Term::from(pid),
         Some(RegId::Port(id)) => id,
         None => Term::atom(atoms::UNDEFINED),
-    };
-    crate::native_hooks::from_raw(id.word())
+    }
 }
 
 /// `registered/0` builds its result from the table while holding the registry read lock.
@@ -67,5 +64,5 @@ pub(crate) extern "C" fn registered_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(register::registered(c_p).word())
+    register::registered(c_p)
 }

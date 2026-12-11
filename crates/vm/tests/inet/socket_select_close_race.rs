@@ -59,11 +59,11 @@ fn run_children(function: &str, cycles: u32) {
                 .zip(&finished)
                 .filter(|(_, status)| status.is_none())
                 .map(|(child, _)| {
-                    let _ = child.kill();
+                    drop(child.kill());
                     child.id()
                 })
                 .collect();
-            let _ = std::fs::remove_dir_all(&dir);
+            drop(std::fs::remove_dir_all(&dir));
             panic!("arinsal children {stuck:?} did not exit within {DEADLINE:?}");
         }
         for (child, status) in children.iter_mut().zip(finished.iter_mut()) {
@@ -73,7 +73,7 @@ fn run_children(function: &str, cycles: u32) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     for status in finished.into_iter().flatten() {
         assert!(status.success(), "arinsal exited with {status}");
     }

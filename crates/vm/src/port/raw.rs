@@ -159,10 +159,11 @@ pub(super) fn socket_cloexec(domain: i32, kind: i32, protocol: i32) -> io::Resul
 /// `accept()` then `SET_CLOEXEC`.
 // Port of erts/emulator/drivers/common/inet_drv.c (`sock_accept`) and
 // erts/emulator/sys/unix/erl_child_setup.c (`SET_CLOEXEC`), OTP-29.1.1.
-pub(super) fn accept_cloexec(fd: impl AsFd) -> io::Result<OwnedFd> {
+pub(super) fn accept_cloexec(fd: impl AsFd, address: &mut [u8]) -> io::Result<OwnedFd> {
     let listen = fd.as_fd().as_raw_fd();
-    // SAFETY: `listen` is a listening socket; a null address buffer is valid for accept(2).
-    let accepted = unsafe { libc::accept(listen, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let mut size = address.len() as libc::socklen_t;
+    // SAFETY: `listen` is a listening socket and `address` is writable for `size` bytes.
+    let accepted = unsafe { libc::accept(listen, address.as_mut_ptr().cast(), &mut size) };
     if accepted < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -363,8 +364,7 @@ pub(super) fn new_data_word(term: Term, hsize: usize) -> Result<u64, TermError> 
         .map_err(|_| TermError::BadArg)?;
     let layout = layout.pad_to_align();
     let allocation_words = layout.size() / std::mem::size_of::<u64>();
-    let mut allocation = AllocBlock::new(ErtsAlcType::PORT_DATA_HEAP, allocation_words)
-        .expect("port data heap allocation failed");
+    let mut allocation = AllocBlock::new(ErtsAlcType::PORT_DATA_HEAP, allocation_words);
     let base = allocation.as_mut_slice().as_mut_ptr().cast::<u8>();
     let block = base.cast::<PortDataBlock>();
     // SAFETY: the allocation is aligned and large enough for the header and `hsize` trailing words.

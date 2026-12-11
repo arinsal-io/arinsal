@@ -1,6 +1,6 @@
 //! Port of erts/emulator/beam/global.h (PSTACK) and utils.c (erl_grow_pstack), OTP-29.1.1.
 
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free, erts_realloc};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free, erts_realloc};
 use std::marker::PhantomData;
 use std::mem::{MaybeUninit, align_of, size_of};
 use std::ptr::NonNull;
@@ -160,11 +160,7 @@ impl<'a, T: Copy, const N: usize> PStack<'a, T, N> {
         saved.size.write(self.size);
         saved.alloc_type.write(self.alloc_type);
         if self.pstart == self.pdefault {
-            let block = erts_alloc_fnf(self.alloc_type, self.size).unwrap_or_else(|_| {
-                std::alloc::handle_alloc_error(
-                    std::alloc::Layout::array::<T>(N).expect("pstack layout fits"),
-                )
-            });
+            let block = erts_alloc(self.alloc_type, self.size);
             saved.pstart = block.as_ptr().cast::<T>();
             let used = (self.offs + size_of::<T>() as isize) as usize;
             // SAFETY: the initialized prefix fits in both arrays and they do not overlap.
@@ -210,25 +206,15 @@ impl<'a, T: Copy, const N: usize> PStack<'a, T, N> {
             (need_bytes / old_size + 2) * old_size
         };
         let block = if self.pstart == self.pdefault {
-            erts_alloc_fnf(self.alloc_type, new_size).inspect(|block| {
-                // SAFETY: PSTACK growth copies the old capacity, including uninitialized slots.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        self.pstart.cast::<u8>(),
-                        block.as_ptr(),
-                        old_size,
-                    );
-                }
-            })
+            let block = erts_alloc(self.alloc_type, new_size);
+            // SAFETY: PSTACK growth copies the old capacity, including uninitialized slots.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.pstart.cast::<u8>(), block.as_ptr(), old_size);
+            }
+            block
         } else {
             let start = NonNull::new(self.pstart.cast::<u8>()).expect("grown pstack");
-            erts_realloc(self.alloc_type, start, old_size, new_size)
-        };
-        let Ok(block) = block else {
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::from_size_align(new_size, align_of::<T>())
-                    .expect("pstack layout fits"),
-            )
+            erts_realloc(self.alloc_type, start, new_size)
         };
         self.pstart = block.as_ptr().cast::<T>();
         self.size = new_size;

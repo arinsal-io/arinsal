@@ -36,7 +36,7 @@ fn fun_tail_loop_is_preempted() {
             .eval_scheduled("sol_spin", "run", &[], 1)
             .map(|value| value.term)
             .map_err(|error| error.to_string());
-        let _ = sender.send(actual);
+        drop(sender.send(actual));
     });
     let actual = receiver
         .recv_timeout(std::time::Duration::from_secs(60))

@@ -517,12 +517,7 @@ mod tests {
             erts_bsl(process.native_header(), big, two),
             erts_bsr(process.native_header(), big, two),
             erts_unary_minus(process.native_header(), big),
-            arinsal_term::raw::term_from_bits(crate::beam_jit_common::beam_jit_int128_to_big(
-                process.native_header(),
-                0,
-                0,
-                1,
-            )),
+            crate::beam_jit_common::beam_jit_int128_to_big(process.native_header(), 0, 0, 1),
         ];
         similar_asserts::assert_eq!(process.heap.abi.htop, htop);
         assert!(process.heap.fragment_count() > fragments);

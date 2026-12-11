@@ -384,21 +384,22 @@ pub(crate) extern "C" fn erts_internal_open_port_2(
                     atoms::SYSTEM_LIMIT
                 }
             } else if err_type == -2 {
-                return crate::native_hooks::from_raw(
-                    crate::port::atom_dyn(&arinsal_drv::errno_id(err_num)).word(),
-                );
+                return crate::port::atom_dyn(&arinsal_drv::errno_id(err_num));
             } else {
                 atoms::EINVAL
             };
-            return crate::native_hooks::from_raw(Term::atom(res).word());
+            return Term::atom(res);
         }
     };
     let port_id = port.id();
     let owner = p.process().self_pid().expect("c_p has a pid");
     // This link should not already be present, but can potentially due to id wrapping.
-    let _ = p
+    if let Err(duplicate) = p
         .links_mut()
-        .lookup_insert(crate::proc_create::port_link(port_id));
+        .lookup_insert(crate::proc_create::port_link(port_id))
+    {
+        drop(duplicate);
+    }
     port.add_owner_link(owner);
     let res = if port.drv_ptr().flags() & crate::port::ERL_DRV_FLAG_USE_INIT_ACK != 0 {
         // Copied from erl_port_task.c.
@@ -416,7 +417,7 @@ pub(crate) extern "C" fn erts_internal_open_port_2(
     crate::trace::trace_proc(p.process(), atoms::LINK, &[port_id]);
     // `erts_port_release(port)`.
     drop(port);
-    crate::native_hooks::from_raw(res.word())
+    res
 }
 
 /// `erts_internal:port_command/3`.
@@ -428,7 +429,7 @@ pub(crate) extern "C" fn erts_internal_port_command_3(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(crate::port::port_command(p, args[0], args[1], &args).word())
+    crate::port::port_command(p, args[0], args[1], &args)
 }
 
 /// `erts_internal:port_call/3`.
@@ -442,9 +443,7 @@ pub(crate) extern "C" fn erts_internal_port_call_3(
     let [port, op, data] = crate::bif_table::bif_args::<3>(reg);
     let prt = crate::port::resolved_port_term(p.process(), port);
     let retval = crate::port::port_call(p, port, op, data);
-    crate::native_hooks::from_raw(
-        after_port_return(p, port, prt, retval, PortExiting::Exited).word(),
-    )
+    after_port_return(p, port, prt, retval, PortExiting::Exited)
 }
 
 /// `erts_internal:port_control/3`.
@@ -458,9 +457,7 @@ pub(crate) extern "C" fn erts_internal_port_control_3(
     let [port, op, data] = crate::bif_table::bif_args::<3>(reg);
     let prt = crate::port::resolved_port_term(p.process(), port);
     let retval = crate::port::port_control(p, port, op, data);
-    crate::native_hooks::from_raw(
-        after_port_return(p, port, prt, retval, PortExiting::Exited).word(),
-    )
+    after_port_return(p, port, prt, retval, PortExiting::Exited)
 }
 
 /// `erts_internal:port_close/1`.
@@ -475,9 +472,7 @@ pub(crate) extern "C" fn erts_internal_port_close_1(
     let prt = crate::port::resolved_port_term(p.process(), port);
     let caller = p.process().self_pid().expect("a port caller has a pid");
     let retval = crate::port::port_close(p, caller, port);
-    crate::native_hooks::from_raw(
-        after_port_return(p, port, prt, retval, PortExiting::Ignore).word(),
-    )
+    after_port_return(p, port, prt, retval, PortExiting::Ignore)
 }
 
 /// `erts_internal:port_connect/2`.
@@ -491,9 +486,7 @@ pub(crate) extern "C" fn erts_internal_port_connect_2(
     let [port, pid] = crate::bif_table::bif_args::<2>(reg);
     let prt = crate::port::resolved_port_term(p.process(), port);
     let retval = crate::port::connect(p, port, pid);
-    crate::native_hooks::from_raw(
-        after_port_return(p, port, prt, retval, PortExiting::Ignore).word(),
-    )
+    after_port_return(p, port, prt, retval, PortExiting::Ignore)
 }
 
 /// `erts_internal:port_info/1`.
@@ -507,9 +500,7 @@ pub(crate) extern "C" fn erts_internal_port_info_1(
     let [port] = crate::bif_table::bif_args::<1>(reg);
     let prt = crate::port::resolved_port_term(p.process(), port);
     let retval = port_info_reply(p, port, None, false);
-    crate::native_hooks::from_raw(
-        after_port_return(p, port, prt, retval, PortExiting::Ignore).word(),
-    )
+    after_port_return(p, port, prt, retval, PortExiting::Ignore)
 }
 
 /// `erts_internal:port_info/2`.
@@ -523,9 +514,7 @@ pub(crate) extern "C" fn erts_internal_port_info_2(
     let [port, item] = crate::bif_table::bif_args::<2>(reg);
     let prt = crate::port::resolved_port_term(p.process(), port);
     let retval = port_info_reply(p, port, Some(item), true);
-    crate::native_hooks::from_raw(
-        after_port_return(p, port, prt, retval, PortExiting::Ignore).word(),
-    )
+    after_port_return(p, port, prt, retval, PortExiting::Ignore)
 }
 
 fn port_info_reply(p: &mut crate::CP<'_>, port: Term, item: Option<Term>, info_2: bool) -> Term {
@@ -561,7 +550,7 @@ pub(crate) extern "C" fn port_set_data_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [port, data] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(crate::port::port_set_data(p, port, data).word())
+    crate::port::port_set_data(p, port, data)
 }
 
 /// `erlang:port_get_data/1`.
@@ -573,7 +562,7 @@ pub(crate) extern "C" fn port_get_data_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [port] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(crate::port::port_get_data(p, port).word())
+    crate::port::port_get_data(p, port)
 }
 
 /// `erlang:decode_packet/3`.
@@ -586,11 +575,9 @@ pub(crate) extern "C" fn decode_packet_3(
     let p = &mut crate::CP::bif_p(c_p);
     let [ty, data, opts] = crate::bif_table::bif_args::<3>(reg);
     let mut heap = ProcessHeapHandle(p.heap_mut());
-    crate::native_hooks::from_raw(match decode_packet_on(&mut heap, ty, data, opts) {
-        Ok(value) => crate::native_hooks::raw(value),
-        Err(DecodePacketError::Badopt) => {
-            bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)).tagged_word()
-        }
-        Err(DecodePacketError::Badarg) => bif_badarg(c_p).tagged_word(),
-    })
+    match decode_packet_on(&mut heap, ty, data, opts) {
+        Ok(value) => value,
+        Err(DecodePacketError::Badopt) => bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),
+        Err(DecodePacketError::Badarg) => bif_badarg(c_p),
+    }
 }

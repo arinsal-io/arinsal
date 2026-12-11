@@ -7,6 +7,7 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::enc::{Cond, Emitter, EncodeError, Gpr, VecReg};
+pub use arinsal_asmjit::Logger;
 
 /// Maximum byte interval between checks for code stubs.
 pub const STUB_CHECK_INTERVAL: usize = 4 << 10;
@@ -315,7 +316,7 @@ impl Literal {
 }
 
 /// AArch64 code builder. Offsets returned by [`label_offset`](Self::label_offset) are bytes.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CodeBuffer {
     emitter: Emitter,
     next_label: u32,
@@ -355,9 +356,8 @@ pub struct CodeBuffer {
     last_check: usize,
     /// The fixups a flush turns into veneers, kept between flushes.
     due_fixups: Vec<usize>,
-    /// The attached logger's text (asmjit `StringLogger` on the CodeHolder), when the listing
-    /// of the module is requested.
-    logger: Option<String>,
+    /// The logger attached to the CodeHolder.
+    logger: Option<Logger>,
     /// The names of named labels, filled only by [`Self::new_named_label`] (asmjit's label
     /// entry name).
     label_names: Vec<Option<String>>,
@@ -718,8 +718,8 @@ impl CodeBuffer {
             Some(name) => format!("{name}:\n"),
             None => format!("L{}:\n", label.0),
         };
-        if let Some(listing) = &mut self.logger {
-            listing.push_str(&line);
+        if let Some(logger) = &mut self.logger {
+            logger.log(&line);
         }
     }
 
@@ -861,9 +861,10 @@ impl CodeBuffer {
         debug_assert!(false, "Failed to encode instruction: {error}");
     }
 
-    /// Attaches an empty logger: `comment` lines are collected from here on.
-    pub fn enable_logger(&mut self) {
-        self.logger = Some(String::new());
+    /// Attach the logger to the CodeHolder.
+    // Port of erts/emulator/asmjit/core/codeholder.cpp (CodeHolder::set_logger), OTP-29.1.1.
+    pub fn set_logger(&mut self, logger: Option<Logger>) {
+        self.logger = logger;
     }
 
     /// `logger.file()`: whether a logger is attached.
@@ -876,21 +877,14 @@ impl CodeBuffer {
     // Port of erts/emulator/beam/jit/beam_jit_common.hpp:94-99 (BeamAssemblerCommon::comment),
     // OTP-29.1.1.
     pub fn comment(&mut self, text: &str) {
-        if let Some(listing) = &mut self.logger {
-            listing.push_str("# ");
-            listing.push_str(text);
-            listing.push('\n');
+        if let Some(logger) = &mut self.logger {
+            logger.log(&format!("# {text}\n"));
         }
     }
 
-    /// The text logged so far, taken; the logger stays attached. `None` without a logger.
-    pub fn take_logger_text(&mut self) -> Option<String> {
-        self.logger.as_mut().map(std::mem::take)
-    }
-
-    /// The text logged so far. `None` without a logger.
-    pub fn logger_text(&self) -> Option<&str> {
-        self.logger.as_deref()
+    /// Access the logger attached to the CodeHolder.
+    pub fn logger_mut(&mut self) -> Option<&mut Logger> {
+        self.logger.as_mut()
     }
 
     /// Emits a raw word.
@@ -1141,7 +1135,7 @@ impl CodeBuffer {
 
     /// Finalizes position-independent code in the buffer and returns its words.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:829-900, OTP-29.1.1
-    pub fn finish(self) -> Result<Vec<u32>, BufferError> {
+    pub fn finish(&mut self) -> Result<Vec<u32>, BufferError> {
         let (words, labels) = self.finish_with_labels()?;
         if !labels.relocations.is_empty() {
             return Err(BufferError::NeedsRelocation);
@@ -1150,14 +1144,14 @@ impl CodeBuffer {
     }
 
     /// Finalizes the buffer and returns both words and the label offset map.
-    pub fn finish_with_labels(self) -> Result<(Vec<u32>, LabelTable), BufferError> {
+    pub fn finish_with_labels(&mut self) -> Result<(Vec<u32>, LabelTable), BufferError> {
         let (words, labels, _) = self.finish_with_labels_and_relocations()?;
         Ok((words, labels))
     }
 
     /// Finalizes code and returns relocated literal payload offsets.
     pub fn finish_with_labels_and_relocations(
-        mut self,
+        &mut self,
     ) -> Result<(Vec<u32>, LabelTable, Vec<usize>), BufferError> {
         self.try_flush_pending_stubs(usize::MAX / 2)?;
         if let Some(fixup) = self.fixups.iter().find(|fixup| !fixup.resolved) {
@@ -1172,9 +1166,9 @@ impl CodeBuffer {
             return Err(BufferError::UnboundLabel(label));
         }
         Ok((
-            self.emitter.words,
-            self.labels,
-            self.literal_relocations
+            std::mem::take(&mut self.emitter.words),
+            std::mem::take(&mut self.labels),
+            std::mem::take(&mut self.literal_relocations)
                 .into_iter()
                 .map(|offset| offset.expect("relocated literal emitted"))
                 .collect(),
@@ -1252,13 +1246,13 @@ mod tests {
     #[test]
     fn the_listing_names_a_bound_named_label() {
         let mut buffer = CodeBuffer::new();
-        buffer.enable_logger();
+        buffer.set_logger(Some(Logger::String(String::new())));
         let named = buffer.new_named_label("foo/2");
         let unnamed = buffer.new_label();
         buffer.bind(named);
         buffer.bind(unnamed);
         similar_asserts::assert_eq!(
-            buffer.logger_text(),
+            buffer.logger_mut().and_then(|logger| logger.text()),
             Some(format!("foo/2:\nL{}:\n", unnamed.0).as_str())
         );
     }

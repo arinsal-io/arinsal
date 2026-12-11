@@ -266,8 +266,7 @@ impl SeqYieldState {
         let mut block = AllocBlock::new(
             ErtsAlcType::SEQ_YIELD_STATE,
             size_of::<DistSeqNodeYieldState>().div_ceil(size_of::<u64>()),
-        )
-        .expect("erts_alloc ERTS_ALC_T_SEQ_YIELD_STATE");
+        );
         // SAFETY: this block is exclusively owned, word-aligned, and large enough for the state.
         unsafe {
             block
@@ -327,8 +326,7 @@ impl CmlCleanup {
         let mut block = AllocBlock::new(
             ErtsAlcType::CML_CLEANUP,
             size_of::<ErtsConMonLnkSeqCleanup>().div_ceil(size_of::<u64>()),
-        )
-        .expect("erts_alloc ERTS_ALC_T_CML_CLEANUP");
+        );
         // SAFETY: the typed allocation is word-aligned, sized for the state and unique.
         unsafe {
             block

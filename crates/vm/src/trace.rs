@@ -2635,12 +2635,12 @@ fn native_trace_return(p: &mut crate::CP<'_>, mfa: u64, value: Term, tracer: Ter
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_return_to_trace(
     header: *mut ProcessHeader,
-    session_weak_id: u64,
+    session_weak_id: Term,
     continuation: *mut u64,
 ) {
     let p = &mut crate::CP::bif_p(header);
     let probe = p.proc_ptr();
-    let Some(weak_id) = frame_weak_id(crate::native_hooks::from_raw(session_weak_id)) else {
+    let Some(weak_id) = frame_weak_id(session_weak_id) else {
         return;
     };
     if probe.erts_trace_flags() & F_SENSITIVE != 0 {
@@ -2670,18 +2670,12 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitReturnToTraceFn =
 pub extern "C" fn erts_trace_return(
     header: *mut arinsal_beamasm::ProcessHeader,
     mfa: *mut arinsal_term::ErtsCodeMfa,
-    value: u64,
-    tracer: u64,
-    session_id: u64,
+    value: Term,
+    tracer: Term,
+    session_id: Term,
 ) {
     let p = &mut crate::CP::bif_p(header);
-    native_trace_return(
-        p,
-        mfa as usize as u64,
-        crate::native_hooks::from_raw(value),
-        crate::native_hooks::from_raw(tracer),
-        crate::native_hooks::from_raw(session_id),
-    );
+    native_trace_return(p, mfa as usize as u64, value, tracer, session_id);
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsTraceReturnFn = erts_trace_return;
 
@@ -2691,20 +2685,19 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsTraceReturnFn = erts_
 pub extern "C" fn erts_call_trace_return(
     header: *mut ProcessHeader,
     previous_info: *const core::ffi::c_void,
-    bp_flags: u64,
-    session_weak_id: u64,
+    bp_flags: Term,
+    session_weak_id: Term,
 ) {
     let p = &mut crate::CP::bif_p(header);
     // The frame holds `session->weak_id`; the session is the one of the tracee's ref for it.
-    let weak_id = frame_weak_id(crate::native_hooks::from_raw(session_weak_id))
-        .expect("a call acc frame holds a session weak id");
+    let weak_id = frame_weak_id(session_weak_id).expect("a call acc frame holds a session weak id");
     let session = raw::with_tracee_refs(p.process(), |refs| {
         get_tracer_ref_from_weak_id(refs, weak_id).map(|reference| reference.session)
     });
     let Some(session) = session else {
         return;
     };
-    let bp_flags = crate::native_hooks::from_raw(bp_flags)
+    let bp_flags = bp_flags
         .as_small()
         .expect("a call acc frame holds its breakpoint flags") as u32;
     // The fragment passes the `ErtsCodeInfo` of a CP word and null otherwise.

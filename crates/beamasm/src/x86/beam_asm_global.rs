@@ -503,8 +503,11 @@ impl BeamGlobalAssembler {
     /// other freely without any order dependencies; no fragment is emitted yet.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:39-46
     // (BeamGlobalAssembler::BeamGlobalAssembler, the `labelNames` loop), OTP-29.1.1.
-    pub fn declare_labels(offsets: ProcessOffsets) -> Self {
+    pub fn declare_labels(offsets: ProcessOffsets, dump: bool) -> Self {
         let mut asm = BeamAssembler::new();
+        if dump {
+            asm.set_logger_file("beam_asm_global.asm");
+        }
         let labels = GLOBAL_LABELS
             .iter()
             .map(|label| asm.a.new_named_label(format!("global::{}", label.name())))
@@ -644,10 +647,7 @@ impl BeamGlobalAssembler {
     /// Emits the global fragment table, optionally logging to `beam_asm_global.asm`.
     // Port of erts/emulator/beam/jit/x86/beam_asm_global.cpp:35-55, OTP-29.1.1.
     pub fn new_with_logger(offsets: ProcessOffsets, dump: bool) -> Self {
-        let mut ga = Self::declare_labels(offsets);
-        if dump {
-            ga.asm.set_logger_file("beam_asm_global.asm");
-        }
+        let mut ga = Self::declare_labels(offsets, dump);
         for label in &GLOBAL_LABELS[..GLOBAL_FRAGMENT_COUNT] {
             if let Some(emit) = Self::emit_ptr(*label) {
                 ga.asm.align_code(8);
@@ -1287,7 +1287,7 @@ mod tests {
         struct RestoreCurrentDir(std::path::PathBuf);
         impl Drop for RestoreCurrentDir {
             fn drop(&mut self) {
-                let _ = std::env::set_current_dir(&self.0);
+                std::env::set_current_dir(&self.0).expect("restore working directory");
             }
         }
 
@@ -1299,10 +1299,23 @@ mod tests {
         let _restore = RestoreCurrentDir(previous_dir);
 
         let mut ga = BeamGlobalAssembler::new_with_logger(ProcessOffsets::ERTS_X86_64, true);
-        ga.codegen();
         let dump = std::fs::read_to_string("beam_asm_global.asm").unwrap();
         assert!(dump.starts_with("    align 8\nglobal::apply_fun_shared:\n"));
         assert!(dump.contains("global::handle_element_error:"));
+
+        let moved = "beam_asm_global.open.asm";
+        std::fs::rename("beam_asm_global.asm", moved).unwrap();
+        ga.codegen();
+        assert!(!std::path::Path::new("beam_asm_global.asm").exists());
+        if cfg!(debug_assertions) {
+            let size = ga.asm.code_size().unwrap();
+            assert!(
+                std::fs::read_to_string(moved)
+                    .unwrap()
+                    .ends_with(&format!("; CODE_SIZE: {size}\n"))
+            );
+        }
+        std::fs::remove_file(moved).unwrap();
     }
 
     /// The schedule-out half of erts' `process_main` text, from `do_schedule_local` to the

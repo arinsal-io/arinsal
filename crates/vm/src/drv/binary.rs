@@ -67,9 +67,7 @@ pub fn realloc_binary(bin: *mut ErlDrvBinary, size: usize) -> *mut ErlDrvBinary 
     if bin.is_null() {
         return alloc_binary(size);
     }
-    let Ok(mut block) = BinaryBlock::borrow_from_view(view(bin)) else {
-        return std::ptr::null_mut();
-    };
+    let mut block = BinaryBlock::borrow_from_view(view(bin));
     if block.realloc_fnf(size).is_err() {
         return std::ptr::null_mut();
     }
@@ -81,7 +79,7 @@ pub fn free_binary(bin: *mut ErlDrvBinary) {
     if bin.is_null() {
         return;
     }
-    BinaryBlock::release_view(view(bin)).expect("driver binary has allocator metadata");
+    view(bin).release_count();
 }
 
 /// `driver_binary_get_refc`: `erts_refc_read`.
@@ -107,9 +105,7 @@ pub(crate) fn bytes_ptr(bin: *mut ErlDrvBinary) -> *mut u8 {
 /// Transfer the driver callback's binary reference to the port control result.
 // Port of erts/emulator/beam/io.c:4120 (write_port_control_result), OTP-29.1.1.
 pub(crate) fn take_binary(bin: *mut ErlDrvBinary) -> arinsal_alloc::raw::OwnedBinaryRef {
-    BinaryBlock::borrow_from_view(view(bin))
-        .expect("driver binary has allocator metadata")
-        .into_reference()
+    BinaryBlock::borrow_from_view(view(bin)).into_reference()
 }
 
 /// New driver binary holding `data`.

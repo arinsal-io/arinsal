@@ -6,6 +6,7 @@ pub(crate) use crate::db::TableReadGuard;
 use crate::db::{EtsError, Heir, TableWriteGuard};
 use crate::process::Message;
 use crate::{ERTS_PROC_LOCK_MAIN, ErtsSchedulerData, Pid};
+use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{ProcessHeap, Term, TermBuilder};
 
 static ETS_REVERSE_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
@@ -107,14 +108,7 @@ pub(crate) fn badarg_cause(heap: &mut ProcessHeap, cause: arinsal_term::Atom) ->
 /// `p->common.id`.
 #[inline(always)]
 pub(crate) fn c_p_id(process: &Process) -> Term {
-    crate::native_hooks::from_raw(
-        process
-            .heap
-            .abi
-            .common
-            .id
-            .load(std::sync::atomic::Ordering::Relaxed),
-    )
+    process.id()
 }
 
 /// `p->fvalue == EXI_ID`: the lookup in `db_get_table_aux` found no table.
@@ -123,8 +117,7 @@ pub(crate) fn fvalue_is_exi_id(heap: &ProcessHeap) -> bool {
 }
 
 pub(crate) fn list_next(term: Term) -> Option<(Term, Term)> {
-    // SAFETY: every caller keeps the source list on the active process heap while traversing it.
-    unsafe { term.cons_ref() }
+    Cons::try_from(term).ok().map(Cons::pair)
 }
 /// `tptr[1]` of an `ets_select` continuation tuple: the table id it continues.
 pub(crate) fn select_continuation_tid(continuation: Term) -> Option<Term> {
@@ -364,9 +357,8 @@ pub(crate) fn default_object(
 
 /// The elements of a tuple argument.
 pub(crate) fn tuple_items(term: Term) -> Option<smallvec::SmallVec<[Term; 8]>> {
-    // SAFETY: BIF arguments are rooted in the caller's process heap.
-    let tuple = unsafe { term.tuple_ref() }?;
-    Some(tuple.iter().collect())
+    let tuple = Tuple::try_from(term).ok()?;
+    Some(tuple.elements().collect())
 }
 
 /// `c_p->common.id`: the pid term the header already holds, compared with the table owner as
@@ -374,13 +366,8 @@ pub(crate) fn tuple_items(term: Term) -> Option<smallvec::SmallVec<[Term; 8]>> {
 // Port of erts/emulator/beam/erl_db.c (db_get_table_aux, handle_lacking_permission), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn direct_caller(process: &Process) -> Option<Term> {
-    let id = process
-        .heap
-        .abi
-        .common
-        .id
-        .load(std::sync::atomic::Ordering::Relaxed);
-    (id & 15 == 3).then(|| crate::native_hooks::from_raw(id))
+    let id = process.id();
+    id.is_pid().then_some(id)
 }
 
 // Port of erts/emulator/beam/erl_db.c (db_lock, LCK_WRITE_REC), OTP-29.1.1: ERTS_INLINE.

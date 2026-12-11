@@ -816,14 +816,7 @@ impl<'a> InfoSource<'a> {
 
     /// Read `rp->common.id` for the items that need a process identifier.
     fn pid(self, caller: &Process) -> Pid {
-        Pid::from_internal(arinsal_term::raw::term_from_bits(
-            self.read(caller)
-                .heap
-                .abi
-                .common
-                .id
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ))
+        Pid::from_internal(self.read(caller).id())
     }
 }
 
@@ -1713,7 +1706,7 @@ pub(crate) fn process_gc_info(
     extra_old_heap_size: usize,
 ) -> (TemporaryTermBuffer, Term) {
     let words = process_gc_info_words(process, extra_heap_size, extra_old_heap_size);
-    let mut heap = TemporaryTermBuffer::new(words).expect("erts_alloc ERTS_ALC_T_TMP");
+    let mut heap = TemporaryTermBuffer::new(words);
     let message = build_process_gc_info(
         &mut TermBuilder::new(&mut heap),
         process,
@@ -2523,7 +2516,7 @@ pub(crate) extern "C" fn processes_next_1(
 ) -> Term {
     let [cursor] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(processes_next(p, cursor).word())
+    processes_next(p, cursor)
 }
 
 fn processes_next(p: &mut crate::CP<'_>, cursor: Term) -> Term {

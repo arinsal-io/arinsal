@@ -7,7 +7,7 @@ use crate::module::ModuleInstance;
 use crate::natives::bif::{
     bif_error, erts_bif_prep_error, erts_bif_prep_yield_return, erts_bif_yield_ret,
 };
-use arinsal_term::{ErtsCodePtr, Term, TermBuilder, TermKind, atoms, exc, size_object};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms, exc, size_object};
 use std::collections::BTreeMap;
 
 use arinsal_beamasm::ProcessHeader;
@@ -18,8 +18,8 @@ mod raw;
 
 pub(crate) use raw::erts_init_debugger;
 
-fn undef_without_debugger(c_p: *mut ProcessHeader) -> Option<u64> {
-    (!crate::trace_bp::debugger_supported()).then(|| bif_error(c_p, exc::EXC_UNDEF).tagged_word())
+fn undef_without_debugger(c_p: *mut ProcessHeader) -> Option<Term> {
+    (!crate::trace_bp::debugger_supported()).then(|| bif_error(c_p, exc::EXC_UNDEF))
 }
 
 /// `erl_debugger:supported/0` reads the debugger build capability.
@@ -29,14 +29,11 @@ pub(crate) extern "C" fn erl_debugger_supported_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(
-        Term::atom(if crate::trace_bp::debugger_supported() {
-            arinsal_term::atoms::TRUE
-        } else {
-            arinsal_term::atoms::FALSE
-        })
-        .word(),
-    )
+    Term::atom(if crate::trace_bp::debugger_supported() {
+        arinsal_term::atoms::TRUE
+    } else {
+        arinsal_term::atoms::FALSE
+    })
 }
 
 /// `erl_debugger:instrumentations/0` returns the supported instrumentation flags.
@@ -47,10 +44,10 @@ pub(crate) extern "C" fn erl_debugger_instrumentations_0(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(instrumentation_map(p).word())
+    instrumentation_map(p)
 }
 
 /// `erl_debugger:toggle_instrumentations/1` validates and publishes debugger flags.
@@ -61,11 +58,11 @@ pub(crate) extern "C" fn erl_debugger_toggle_instrumentations_1(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let [toggles] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(toggle_instrumentations(p, toggles).word())
+    toggle_instrumentations(p, toggles)
 }
 
 /// `erl_debugger:register/1` records the debugger process for this node.
@@ -76,11 +73,11 @@ pub(crate) extern "C" fn erl_debugger_register_1(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(register(p, pid).word())
+    register(p, pid)
 }
 
 /// `erl_debugger:unregister/2` clears a matching debugger registration.
@@ -91,11 +88,11 @@ pub(crate) extern "C" fn erl_debugger_unregister_2(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let [pid, session] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(unregister(p, pid, session).word())
+    unregister(p, pid, session)
 }
 
 /// `erl_debugger:whereis/0` returns the registered debugger process.
@@ -106,9 +103,9 @@ pub(crate) extern "C" fn erl_debugger_whereis_0(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
-    crate::native_hooks::from_raw(whereis().word())
+    whereis()
 }
 
 /// `erl_debugger:breakpoint/3` changes one source line's breakpoint state.
@@ -119,11 +116,11 @@ pub(crate) extern "C" fn erl_debugger_breakpoint_3(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let p = &mut crate::CP::bif_p(c_p);
     let [module, line, enable] = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(breakpoint(p, module, line, enable).word())
+    breakpoint(p, module, line, enable)
 }
 
 /// `erl_debugger:breakpoints/1` reports all source breakpoints in a module.
@@ -134,11 +131,11 @@ pub(crate) extern "C" fn erl_debugger_breakpoints_1(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(breakpoints(p, module, None).word())
+    breakpoints(p, module, None)
 }
 
 /// `erl_debugger:breakpoints/3` reports source breakpoints in one function.
@@ -149,11 +146,11 @@ pub(crate) extern "C" fn erl_debugger_breakpoints_3(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let [module, function, arity] = crate::bif_table::bif_args::<3>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(breakpoints(p, module, Some((function, arity))).word())
+    breakpoints(p, module, Some((function, arity)))
 }
 
 /// `erl_debugger:stack_frames/2` inspects a suspended process stack.
@@ -164,11 +161,11 @@ pub(crate) extern "C" fn erl_debugger_stack_frames_2(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let [pid, max_size] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(stack_frames(p, pid, max_size).word())
+    stack_frames(p, pid, max_size)
 }
 
 /// `erl_debugger:peek_stack_frame_slot/4` reads one slot from a suspended frame.
@@ -179,11 +176,11 @@ pub(crate) extern "C" fn erl_debugger_peek_stack_frame_slot_4(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let [pid, frame, slot, max_size] = crate::bif_table::bif_args::<4>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(peek_stack_frame_slot(p, pid, frame, slot, max_size).word())
+    peek_stack_frame_slot(p, pid, frame, slot, max_size)
 }
 
 /// `erl_debugger:xregs_count/1` reports the live X register count of a suspended process.
@@ -194,11 +191,11 @@ pub(crate) extern "C" fn erl_debugger_xregs_count_1(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(xregs_count(p, pid).word())
+    xregs_count(p, pid)
 }
 
 /// `erl_debugger:peek_xreg/3` reads one X register from a suspended process.
@@ -209,11 +206,11 @@ pub(crate) extern "C" fn erl_debugger_peek_xreg_3(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let [pid, register, max_size] = crate::bif_table::bif_args::<3>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(peek_xreg(p, pid, register, max_size).word())
+    peek_xreg(p, pid, register, max_size)
 }
 
 /// `erts_internal:notify_breakpoint_hit/3` sends an event to the registered debugger.
@@ -224,11 +221,11 @@ pub(crate) extern "C" fn erts_internal_notify_breakpoint_hit_3(
     _i: ErtsCodePtr,
 ) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return crate::native_hooks::from_raw(result);
+        return result;
     }
     let p = &mut crate::CP::bif_p(c_p);
     let [mfa, line, resume] = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(notify_breakpoint_hit(p, mfa, line, resume).word())
+    notify_breakpoint_hit(p, mfa, line, resume)
 }
 
 /// `erts_debug:breakpoint/2` updates debug breakpoints over all loaded functions.
@@ -240,7 +237,7 @@ pub(crate) extern "C" fn erts_debug_breakpoint_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [pattern, enable] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(debug_breakpoint(p, pattern, enable).word())
+    debug_breakpoint(p, pattern, enable)
 }
 
 fn bool_term(value: bool) -> Term {
@@ -957,11 +954,7 @@ fn notify_breakpoint_hit(p: &mut crate::CP<'_>, mfa: Term, line: Term, resume: T
     if m.as_atom().is_none() || f.as_atom().is_none() || a.as_small().is_none() {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
-    if !matches!(resume.classify(), TermKind::Fun)
-        || crate::raw::beam_common_ffi::fun_ref(resume)
-            .is_none_or(|_| resume.fun_arity() != Some(0))
-        || line.as_small().is_none()
-    {
+    if resume.fun_arity() != Some(0) || line.as_small().is_none() {
         return erts_bif_prep_error(p, exc::EXC_BADARG);
     }
     let caller = p

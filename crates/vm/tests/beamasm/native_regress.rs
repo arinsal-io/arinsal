@@ -432,7 +432,7 @@ fn assert_native_matches(test: &str, module: &str, source: &str) {
     };
     let native = run_child();
     assert_eq!(native, expected, "BeamAsm result must match OTP");
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]

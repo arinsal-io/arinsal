@@ -622,8 +622,8 @@ mod tests {
         for item in [refc, unaligned, small, empty, refc] {
             list = builder.cons(item, list);
         }
-        let base =
-            arinsal_term::erl_bits::with_binary_bytes(refc, |view| view.bytes().as_ptr()).unwrap();
+        let view = arinsal_term::raw::BinRef::try_from(refc).unwrap();
+        let base = view.bytes().unwrap().as_ptr();
         let mut env = NifMessageEnv::new();
         with_iovec(env.env(), list, |iov, tail| {
             assert_eq!(tail, Term::NIL);

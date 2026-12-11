@@ -4,7 +4,7 @@
 //! `erts_map_from_ks_and_vs`), OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::Term;
+use arinsal_term::{Header, Term};
 
 /// Returns a pointer to the value stored under `key` in `map`.
 // Port of erts/emulator/beam/erl_map.c:186-217 (erts_maps_get), OTP-29.1.1.
@@ -71,7 +71,7 @@ pub(crate) fn bld_flatmap<const N: usize, H: arinsal_term::HeapAlloc + ?Sized>(
     mut pairs: [(Term, Term); N],
 ) -> Term {
     // Port of erts/emulator/beam/erl_map.h:185 (MAP_HEADER_FLATMAP), OTP-29.1.1.
-    const MAP_HEADER_FLATMAP: u64 = 0x12c;
+    const MAP_HEADER_FLATMAP: Header = Header::make_map_header(0, 1, 0);
     debug_assert!((1..=32).contains(&N));
     pairs.sort_by(|a, b| arinsal_term::flat_key_cmp(a.0, b.0).cmp(&0));
     debug_assert!(
@@ -85,7 +85,7 @@ pub(crate) fn bld_flatmap<const N: usize, H: arinsal_term::HeapAlloc + ?Sized>(
         block.write_term(key);
     }
     let key_tuple = block.term_at(0);
-    block.write_header(MAP_HEADER_FLATMAP);
+    block.write_header(MAP_HEADER_FLATMAP.bits());
     block.write_header(N as u64);
     block.write_term(key_tuple);
     for (_, value) in pairs {

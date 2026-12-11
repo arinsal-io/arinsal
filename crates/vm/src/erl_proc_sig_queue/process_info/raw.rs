@@ -2,7 +2,7 @@
 //! erts_proc_sig_send_process_info_request, destroy_process_info_sig), OTP-29.1.1.
 
 use crate::{Event, OwnedSignal, Pid};
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc, erts_free};
 use arinsal_term::message::{HeapFragment, SignalNode, sigtag};
 use arinsal_term::{Term, copy_struct, exact_eq, size_object};
 use std::mem::{MaybeUninit, offset_of, size_of};
@@ -46,8 +46,7 @@ impl ProcessInfoRequest {
         let len = items.len();
         let extra_sizes = extras.map(|extras| {
             assert_eq!(extras.len(), len);
-            let mut sizes = AllocBlock::new(ErtsAlcType::TMP, len)
-                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, len * WORD_BYTES));
+            let mut sizes = AllocBlock::new(ErtsAlcType::TMP, len);
             for (index, &extra) in extras.iter().enumerate() {
                 let size = if extra.is_pointer() {
                     size_object(extra) as u64
@@ -71,8 +70,7 @@ impl ProcessInfoRequest {
             } else {
                 size_of::<HeapFragment>() + extra_words * WORD_BYTES
             };
-        let block = erts_alloc_fnf(ErtsAlcType::SIG_DATA, bytes)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::SIG_DATA, bytes));
+        let block = erts_alloc(ErtsAlcType::SIG_DATA, bytes);
         let base = block.as_ptr();
         let item_ix = base.wrapping_add(items_offset).cast::<i32>();
         let item_extra = extras.map_or(null_mut(), |_| base.wrapping_add(extras_offset).cast());

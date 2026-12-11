@@ -30,7 +30,7 @@ fn compile_fixture() -> Option<(PathBuf, PathBuf)> {
             "OTP erlc unavailable or fixture compile failed; skipping: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let _ = fs::remove_dir_all(&temp);
+        drop(fs::remove_dir_all(&temp));
         return None;
     }
     Some((temp.clone(), temp.join("wide_bit_size.beam")))

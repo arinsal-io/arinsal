@@ -1,9 +1,17 @@
 //! Call tracing of exports with global breakpoints, of trapping BIFs and the session form of
 //! `system_monitor` behave like erts (differential against the reference `erl`).
 
-use arinsal_difftest::child::{CommandExt as _, timeout};
+use arinsal_difftest::child::{ChildExt as _, CommandExt as _, ReapedChild};
 use arinsal_difftest::{CallResult, RefErl, ScratchDir};
 use arinsal_etf::OwnedTerm;
+use rustix::process::{Pid, Signal, kill_process_group};
+use similar_asserts::assert_eq;
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 const SOURCE: &str = r#"
 -module(trace_compat_diff).
@@ -636,7 +644,7 @@ fn check(function: &str) {
         return;
     };
     let (expected, actual) = run(&reference, function);
-    similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "{function}");
+    assert_eq!(expected, CallResult::Ok(actual), "{function}");
 }
 
 #[test]
@@ -644,56 +652,106 @@ fn trace_control_bifs_resume_after_code_permission_handoff() {
     check("trace_control_yields");
 }
 
+struct TraceChild {
+    child: ReapedChild,
+    finished: bool,
+}
+
+impl Drop for TraceChild {
+    fn drop(&mut self) {
+        if !self.finished {
+            let group = Pid::from_raw(self.child.id() as i32).expect("child process group");
+            let _ = kill_process_group(group, Signal::KILL);
+            let _ = self.child.wait_polled();
+        }
+    }
+}
+
+fn trace_command_output(command: &mut Command, scratch: &Path) -> io::Result<Output> {
+    let stdout = scratch.join("stdout");
+    let stderr = scratch.join("stderr");
+    // Files let the runtime write freely while the reaper waits for its exit status.
+    let mut group = TraceChild {
+        child: command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(File::create(&stdout)?)
+            .stderr(File::create(&stderr)?)
+            .spawn_reaped()?,
+        finished: false,
+    };
+    let status = group.child.wait_timeout_polled(Duration::from_secs(60))?;
+    group.finished = status.is_some();
+    drop(group);
+    let stdout = fs::read(stdout)?;
+    let stderr = fs::read(stderr)?;
+    let status = status.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{command:?} timed out after 60s\n{}{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr),
+            ),
+        )
+    })?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[test]
 fn trace_self_toggle_and_flush_finish_under_send_contention() {
     let otp = arinsal_difftest::reference::otp_root().expect("OTP 29.1.1 is required");
     let code = ScratchDir::new("arinsal-trace-toggle-flush");
-    let vm_crate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let compiler = timeout()
-        .args(["-s", "KILL", "60"])
-        .arg(otp.join("bin/erlc"))
-        .arg("-o")
-        .arg(code.path())
-        .arg(vm_crate.join("tests/fixtures/trace_toggle_flush.erl"))
-        .output_polled()
-        .expect("run erlc");
+    let vm_crate = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let compiler = trace_command_output(
+        Command::new(otp.join("bin/erlc"))
+            .arg("-o")
+            .arg(code.path())
+            .arg(vm_crate.join("tests/fixtures/trace_toggle_flush.erl")),
+        code.path(),
+    )
+    .expect("run erlc");
     assert!(compiler.status.success(), "{compiler:?}");
 
     let arinsal = vm_crate.join("../../target/release/arinsal");
     assert!(arinsal.is_file(), "build target/release/arinsal first");
-    let time_args: &[&str] = if cfg!(target_os = "macos") {
-        &["-l"]
-    } else {
-        &["-f", "elapsed=%es maxrss=%M KiB"]
-    };
-    for runtime in [otp.join("bin/erl"), arinsal] {
-        // The sender's rate is unconstrained, so the bound must also cover a stalled VM.
-        let output = timeout()
-            .args(["-s", "KILL", "60", "bash", "-c"])
-            .arg("ulimit -c 0 && ulimit -v 8388608 && exec \"$@\"")
-            .arg("trace-toggle-flush")
-            .arg("/usr/bin/time")
-            .args(time_args)
-            .arg(&runtime)
-            .args(["+S", "6:6", "-noshell", "-noinput", "-pa"])
-            .arg(code.path())
-            .args([
-                "-eval",
-                "ok = trace_toggle_flush:run(), io:format(\"trace_toggle_flush_ok~n\"), halt().",
-            ])
-            .env("ARINSAL_OTP_ROOT", &otp)
-            .output_polled()
-            .expect("run bounded trace repro");
+    let run_fixture = |runtime: &Path| {
+        let output = trace_command_output(
+            Command::new("bash")
+                .args(["-c", "ulimit -c 0 && ulimit -v 8388608 && exec \"$@\"", "trace-toggle-flush"])
+                .arg(runtime)
+                .args(["+S", "6:6", "-noshell", "-noinput", "-pa"])
+                .arg(code.path())
+                .args([
+                    "-eval",
+                    "{ok, Count} = trace_toggle_flush:run(), io:format(\"trace_toggle_flush_ok ~B~n\", [Count]), halt().",
+                ])
+                .env("ARINSAL_OTP_ROOT", &otp),
+            code.path(),
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", runtime.display()));
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         eprintln!("{}\n{stdout}{stderr}", runtime.display());
         assert!(
-            output.status.success() && stdout.lines().any(|line| line == "trace_toggle_flush_ok"),
+            output.status.success(),
             "{} exited {}",
             runtime.display(),
             output.status,
         );
-    }
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("trace_toggle_flush_ok "))
+            .unwrap_or_else(|| panic!("{} did not report a message count", runtime.display()))
+            .to_owned()
+    };
+    let expected = run_fixture(&otp.join("bin/erl"));
+    assert_eq!(expected, "4096000");
+    assert_eq!(run_fixture(&arinsal), expected);
 }
 
 #[test]

@@ -3816,7 +3816,7 @@ pub(crate) extern "C" fn node_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(crate::natives::node::node_0_term()))
+    crate::natives::node::node_0_term()
 }
 
 /// `node/1`.
@@ -3829,10 +3829,10 @@ pub(crate) extern "C" fn node_1(
     let [term] = crate::bif_table::bif_args::<1>(reg);
     // Port of erts/emulator/beam/dist.c:6219-6225 (node_1): BIF_ERROR(BIF_P, BADARG) for a
     // term that is not a node container. `i_bif` calls this with no `c_p->current`.
-    crate::native_hooks::from_raw(match crate::natives::node::node(term) {
-        Some(name) => crate::native_hooks::raw(name),
-        None => crate::natives::bif::bif_badarg(c_p).tagged_word(),
-    })
+    match crate::natives::node::node(term) {
+        Some(name) => name,
+        None => crate::natives::bif::bif_badarg(c_p),
+    }
 }
 
 /// `erlang:dist_get_stat/1`.
@@ -3844,7 +3844,7 @@ pub(crate) extern "C" fn dist_get_stat_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(get_stat(p, handle).word())
+    get_stat(p, handle)
 }
 
 /// `erlang:dist_ctrl_get_opt/2`.
@@ -3856,7 +3856,7 @@ pub(crate) extern "C" fn dist_ctrl_get_opt_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, option] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(get_opt(p, handle, option).word())
+    get_opt(p, handle, option)
 }
 
 /// `erlang:dist_ctrl_set_opt/3`.
@@ -3868,7 +3868,7 @@ pub(crate) extern "C" fn dist_ctrl_set_opt_3(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, option, value] = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(set_opt(p, handle, option, value).word())
+    set_opt(p, handle, option, value)
 }
 
 /// `erts_internal:get_dflags/0`.
@@ -3879,7 +3879,7 @@ pub(crate) extern "C" fn erts_internal_get_dflags_0(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(get_dflags(p).word())
+    get_dflags(p)
 }
 
 /// `erts_internal:get_creation/0`.
@@ -3889,7 +3889,7 @@ pub(crate) extern "C" fn erts_internal_get_creation_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(get_creation().word())
+    get_creation()
 }
 
 /// `erts_internal:new_connection/1`.
@@ -3901,7 +3901,7 @@ pub(crate) extern "C" fn erts_internal_new_connection_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [node] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(new_connection(p, node).word())
+    new_connection(p, node)
 }
 
 /// `erts_internal:abort_pending_connection/2`.
@@ -3913,7 +3913,7 @@ pub(crate) extern "C" fn erts_internal_abort_pending_connection_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [node, dhandle] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(abort_pending_connection(p, node, dhandle).word())
+    abort_pending_connection(p, node, dhandle)
 }
 
 /// `erts_internal:create_dist_channel/3`.
@@ -3925,7 +3925,7 @@ pub(crate) extern "C" fn erts_internal_create_dist_channel_3(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(create_channel(p, &args).word())
+    create_channel(p, &args)
 }
 
 /// `net_kernel:dflag_unicode_io/1`.
@@ -3937,7 +3937,7 @@ pub(crate) extern "C" fn net_kernel_dflag_unicode_io_1(
 ) -> Term {
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     if pid.is_pid() {
-        return crate::native_hooks::from_raw(Term::atom(arinsal_term::atoms::TRUE).word());
+        return Term::atom(arinsal_term::atoms::TRUE);
     }
     if pid.classify() != TermKind::Pid {
         return crate::natives::bif::bif_badarg(c_p);
@@ -3946,17 +3946,14 @@ pub(crate) extern "C" fn net_kernel_dflag_unicode_io_1(
         return crate::natives::bif::bif_badarg(c_p);
     };
     if dep.is_this() {
-        return crate::native_hooks::from_raw(Term::atom(arinsal_term::atoms::TRUE).word());
+        return Term::atom(arinsal_term::atoms::TRUE);
     }
     let unicode_io = dep.rlock().dflags & node_tables::DFLAG_UNICODE_IO != 0;
-    crate::native_hooks::from_raw(
-        Term::atom(if unicode_io {
-            arinsal_term::atoms::TRUE
-        } else {
-            arinsal_term::atoms::FALSE
-        })
-        .word(),
-    )
+    Term::atom(if unicode_io {
+        arinsal_term::atoms::TRUE
+    } else {
+        arinsal_term::atoms::FALSE
+    })
 }
 
 /// `erlang:dist_ctrl_input_handler/2`.
@@ -3968,7 +3965,7 @@ pub(crate) extern "C" fn dist_ctrl_input_handler_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, handler] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(input_handler(p, handle, handler).word())
+    input_handler(p, handle, handler)
 }
 
 /// `erlang:dist_ctrl_get_data_notification/1`.
@@ -3980,7 +3977,7 @@ pub(crate) extern "C" fn dist_ctrl_get_data_notification_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(get_data_notification(p, handle).word())
+    get_data_notification(p, handle)
 }
 
 /// `print_suspended_on_de(to, to_arg, dep)`: the processes suspended on the entries of one

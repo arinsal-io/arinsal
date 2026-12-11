@@ -303,7 +303,7 @@ fn malformed_beam_load_diagnostics_match_erl() {
         let actual = crate::common::peer_eval(&[], &[&control], &expr);
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual), "case: {case}");
     }
-    let _ = std::fs::remove_file(path);
+    drop(std::fs::remove_file(path));
 }
 
 fn corrupt_beam(input: &[u8], case: &str) -> Vec<u8> {

@@ -102,7 +102,7 @@ fn limited_stacktraces_through_eval_apply_and_tail_calls_match_erl() {
     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/arinsal");
     assert!(bin.is_file(), "build target/release/arinsal first");
     let actual = run(&bin, &dir);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     assert!(
         expected.starts_with("[{0,"),
         "unexpected erl output: {expected}"

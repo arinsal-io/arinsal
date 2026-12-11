@@ -349,17 +349,15 @@ impl Ep {
 pub(crate) fn refc_payload(
     term: arinsal_term::Term,
 ) -> Option<(arinsal_alloc::raw::OwnedBinaryRef, usize)> {
-    let owner = arinsal_term::binary_owner(term)?;
+    let view = arinsal_term::raw::BinRef::try_from(term).ok()?;
+    let owner = view.retain_owner()?;
     if owner.is_writable() {
         return None;
     }
-    // SAFETY: the encoded term and its BinRef are live for the encode; the view does not
-    // escape this function.
-    let view = unsafe { term.binary_ref() }?;
-    if !view.is_off_heap() || !view.start_bit().is_multiple_of(8) {
+    if !view.start_bit().is_multiple_of(8) {
         return None;
     }
-    let base = view.bytes().as_ptr() as usize + view.start_bit() / 8;
+    let base = view.window().as_ptr() as usize + view.start_bit() / 8;
     Some((owner, base))
 }
 

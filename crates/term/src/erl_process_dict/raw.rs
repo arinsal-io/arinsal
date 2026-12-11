@@ -1,10 +1,7 @@
 //! Port of erts/emulator/beam/erl_process_dict.c and erl_process_dict.h, OTP-29.1.1.
 
 use crate::Term;
-use arinsal_alloc::typed::{
-    AllocBlock, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
-    erts_realloc_enomem,
-};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc, erts_free, erts_realloc};
 use std::ptr::NonNull;
 
 /// The fixed part of `ProcDict`. The first Eterm starts at `data`.
@@ -35,9 +32,7 @@ impl ProcDict {
     // Port of ensure_array_size (initial allocation) and pd_hash_put (initial fields).
     pub fn new(initial_size: u32, array_size: u32) -> Self {
         let bytes = Self::bytes(array_size);
-        let pointer = erts_alloc_fnf(ErtsAlcType::PROC_DICT, bytes)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PROC_DICT, bytes))
-            .cast::<ProcDictHeader>();
+        let pointer = erts_alloc(ErtsAlcType::PROC_DICT, bytes).cast::<ProcDictHeader>();
         let mut dict = Self(pointer);
         // SAFETY: this is a fresh aligned allocation of bytes covering the header and array.
         unsafe {
@@ -74,14 +69,7 @@ impl ProcDict {
     pub fn resize(&mut self, size: u32) {
         let old_size = self.header().array_size;
         let new_bytes = Self::bytes(size);
-        self.0 = erts_realloc(
-            ErtsAlcType::PROC_DICT,
-            self.0.cast(),
-            Self::bytes(old_size),
-            new_bytes,
-        )
-        .unwrap_or_else(|_| erts_realloc_enomem(ErtsAlcType::PROC_DICT, new_bytes))
-        .cast();
+        self.0 = erts_realloc(ErtsAlcType::PROC_DICT, self.0.cast(), new_bytes).cast();
         self.initialize_buckets(old_size, size);
         self.header_mut().array_size = size;
     }
@@ -182,8 +170,7 @@ pub fn set_cdr(cell: Term, next: Term) {
 
 // Port of erts_dictionary_copy's ERTS_ALC_T_TMP sizing array.
 pub fn copy_sizes(count: usize, mut sizes: impl Iterator<Item = usize>) -> AllocBlock {
-    let mut block = AllocBlock::new(ErtsAlcType::TMP, count)
-        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::TMP, count * size_of::<usize>()));
+    let mut block = AllocBlock::new(ErtsAlcType::TMP, count);
     let base = block.as_mut_ptr();
     for index in 0..count {
         let size = sizes.next().expect("dictionary tuple count");

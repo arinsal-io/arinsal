@@ -3,16 +3,15 @@
 //! reduction-bounded yielding, and hash-sorted bulk HAMT construction.
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 
-use super::{
-    LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, bits, boxed, cmp_flatmap_keys, term,
-};
+use super::{LIMIT, MAP, MAP_HEADER_FLATMAP, MapError, MapResult, boxed, cmp_flatmap_keys};
 use crate::raw::{
-    ConsCursor, HamtCursor, HashmapMergeFrame, merge_collision_node, produce, top_frame,
+    ConsCursor, HamtCursor, HashmapMergeFrame, flatmap_keys_tuple, flatmap_on_heap, map_size,
+    merge_collision_node, produce, produce_with_flatmaps, top_frame,
 };
 use arinsal_alloc::typed::ErtsAlcType;
-use arinsal_term::raw::HxNodeArray;
 use arinsal_term::raw::pstack::{PStack, SavedPStack};
-use arinsal_term::{HeapAlloc, Term, WStack, exact_eq};
+use arinsal_term::raw::{HashMapNode, HxNodeArray, hashmap_subtree_size};
+use arinsal_term::{HeapAlloc, Term, exact_eq};
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
@@ -30,103 +29,6 @@ fn heap_filler_header(words: usize) -> u64 {
     ((words as u64 - 1) << 6) | 0x08
 }
 
-/// The words of a live boxed object: header plus `len - 1` payload words.
-pub(crate) fn boxed_words<'a>(object: Term, len: usize) -> &'a [u64] {
-    // SAFETY: callers pass a live boxed object of at least `len` words; heap
-    // objects are not moved or freed while a BIF reads them.
-    unsafe { std::slice::from_raw_parts(object.raw_ptr(), len) }
-}
-
-/// Key and value of a HAMT leaf cons.
-pub(crate) fn leaf(cons: Term) -> (Term, Term) {
-    // SAFETY: HAMT leaves are live conses.
-    unsafe { cons.cons_ref() }.expect("HAMT leaf")
-}
-
-fn is_leaf(node: Term) -> bool {
-    bits(node) & 3 == 1
-}
-
-/// A HAMT node: its header and its words (children start after the head size).
-pub(crate) enum NodeView<'a> {
-    /// Bitmap or array node: child terms in slot order.
-    Bitmap(&'a [u64]),
-    /// Collision tuple of leaves in `CMP_TERM` order.
-    Collision(&'a [u64]),
-}
-
-/// Decode a HAMT head, bitmap node or collision tuple.
-///
-/// Port of erts/emulator/beam/erl_map.h:178-205 (HAMT headers), OTP-29.1.1.
-pub(crate) fn node_view<'a>(node: Term) -> NodeView<'a> {
-    let header = node.header().expect("HAMT node");
-    if header & 63 == MAP {
-        let bitmap = ((header >> 16) & 0xffff) as u32;
-        let (skip, count) = match (header >> 6) & 3 {
-            HEAD_ARRAY => (2, 16),
-            HEAD_BITMAP => (2, bitmap.count_ones() as usize),
-            NODE_BITMAP => (1, bitmap.count_ones() as usize),
-            _ => unreachable!("flatmap is not a HAMT node"),
-        };
-        NodeView::Bitmap(&boxed_words(node, skip + count)[skip..])
-    } else {
-        let arity = (header >> 6) as usize;
-        NodeView::Collision(&boxed_words(node, 1 + arity)[1..])
-    }
-}
-
-/// Size word of a HAMT head.
-fn hashmap_size(map: Term) -> usize {
-    boxed_words(map, 2)[1] as usize
-}
-
-/// Flatmap keys and values.
-pub(crate) fn flatmap_kv<'a>(map: Term) -> (&'a [u64], &'a [u64], Term) {
-    let n = boxed_words(map, 2)[1] as usize;
-    flatmap_kv_with_size(map, n)
-}
-
-/// Flatmap key and value words when the caller already has its checked size.
-#[inline(always)]
-pub(crate) fn flatmap_kv_with_size<'a>(map: Term, n: usize) -> (&'a [u64], &'a [u64], Term) {
-    let words = boxed_words(map, 3 + n);
-    let keys = term(words[2]);
-    (&boxed_words(keys, 1 + n)[1..], &words[3..], keys)
-}
-
-// Port of erts/emulator/beam/erl_map.c:1858-1865 (hashmap_subtree_size), OTP-29.1.1.
-// The iterator uses the index and node words from hashmap_iterator_init / hashmap_iterator_next.
-fn hashmap_subtree_size(node: Term) -> usize {
-    let mut stack = WStack::<u64, 16>::new();
-    stack.push(bits(Term::NON_VALUE));
-    stack.push(0);
-    stack.push(bits(node));
-    let mut size = 0;
-    loop {
-        let mut node = term(stack.pop().expect("subtree iterator end marker"));
-        if node.is_non_value() {
-            return size;
-        }
-        let mut index = stack.pop().expect("subtree iterator node index") as usize;
-        loop {
-            let children = match node_view(node) {
-                NodeView::Bitmap(children) | NodeView::Collision(children) => children,
-            };
-            let Some(&child) = children.get(index) else {
-                break;
-            };
-            stack.push((index + 1) as u64);
-            stack.push(bits(node));
-            node = term(child);
-            if is_leaf(node) {
-                size += 1;
-                break;
-            }
-            index = 0;
-        }
-    }
-}
-
 /// Build a flatmap from key/value arrays already in flatmap key order.
 pub(crate) fn flatmap_from_sorted<H: HeapAlloc + ?Sized>(
     ks: &[Term],
@@ -141,15 +43,15 @@ pub(crate) fn flatmap_from_sorted<H: HeapAlloc + ?Sized>(
     let (slice, ptr) = produce(heap, 4 + 2 * n);
     slice[0].write((n as u64) << 6);
     for (slot, key) in slice[1..=n].iter_mut().zip(ks) {
-        slot.write(bits(*key));
+        slot.write(key.tagged_word());
     }
     slice[1 + n].write(MAP_HEADER_FLATMAP);
     slice[2 + n].write(n as u64);
-    slice[3 + n].write(ptr as u64 | 2);
+    slice[3 + n].write(boxed(ptr).tagged_word());
     for (slot, value) in slice[4 + n..].iter_mut().zip(vs) {
-        slot.write(bits(*value));
+        slot.write(value.tagged_word());
     }
-    term(ptr.wrapping_add(1 + n) as u64 | 2)
+    boxed(ptr.wrapping_add(1 + n))
 }
 
 /// Build the flatmap produced when deleting a HAMT key shrinks it to flatmap size.
@@ -173,15 +75,15 @@ pub(crate) fn flatmap_from_hashmap_without<H: HeapAlloc + ?Sized>(
     let values_at = map_at + 3;
     block[map_at].write(MAP_HEADER_FLATMAP);
     block[map_at + 1].write(size as u64);
-    block[map_at + 2].write(ptr as u64 | 2);
+    block[map_at + 2].write(boxed(ptr).tagged_word());
 
     let mut written = 0;
     for (key, value) in arinsal_term::hashmap_pairs(map).expect("checked hashmap") {
         if exact_eq(key, removed_key) {
             continue;
         }
-        block[1 + written].write(bits(key));
-        block[values_at + written].write(bits(value));
+        block[1 + written].write(key.tagged_word());
+        block[values_at + written].write(value.tagged_word());
         written += 1;
     }
     assert_eq!(written, size, "deletion size matches hashmap iterator");
@@ -191,33 +93,54 @@ pub(crate) fn flatmap_from_hashmap_without<H: HeapAlloc + ?Sized>(
     result
 }
 
-/// Hash-sorted HAMT from unique (or later-wins) key/value arrays.
-fn hashmap_from_pairs<H: HeapAlloc + ?Sized>(
-    pairs: impl ExactSizeIterator<Item = (Term, Term)>,
+// Port of erts/emulator/beam/erl_map.c (erts_hashmap_from_ks_and_vs_extra, flatmap_merge,
+// map_merge_mixed), OTP-29.1.1.
+#[inline]
+pub(crate) fn hashmap_from_flatmap<H: HeapAlloc + ?Sized>(
+    map: Term,
+    size: usize,
+    extra: Option<(Term, Term)>,
     heap: &mut H,
 ) -> Term {
-    // Port of the leaf/hxnode loops in `erts_hashmap_from_ks_and_vs_extra`,
-    // `flatmap_merge`, and `map_merge_mixed`, erl_map.c:716-755 and :1387-1465,
-    // OTP-29.1.1.
-    // erts hashes each pair while it fills the heap leaf and hxnode array;
-    // do not stage a second Vec of `(hash, key, value)` tuples first.
-    let size = pairs.len();
-    let mut leaves = ConsCursor::halloc(heap, size);
-    let mut hxns = Vec::with_capacity(size);
+    let count = size + usize::from(extra.is_some());
+    let leaves = ConsCursor::halloc(heap, count);
+    let mut hxns = HxNodeArray::new(count, ErtsAlcType::TMP);
+    let view = flatmap_on_heap(map, heap);
+    fill_hxnodes(view.iter().chain(extra), leaves, &mut hxns);
+    hashmap_from_hxnodes(&mut hxns, heap)
+}
+
+// Port of erts/emulator/beam/erl_map.c (hxnode setup in flatmap_merge), OTP-29.1.1.
+fn fill_hxnodes(
+    pairs: impl Iterator<Item = (Term, Term)>,
+    mut leaves: ConsCursor,
+    hxns: &mut HxNodeArray,
+) {
     for (index, (key, value)) in pairs.enumerate() {
-        let leaf = leaves.cell(key, value);
-        hxns.push(arinsal_term::HxNode::new(key, leaf, index));
+        let hx = arinsal_term::hashmap_key_hash(key);
+        let val = leaves.cell(key, value);
+        hxns.push(arinsal_term::HxNode {
+            hx,
+            skip: 1,
+            i: index,
+            val,
+        });
     }
+}
+
+// Port of erts/emulator/beam/erl_map.c (hashmap_from_unsorted_array), OTP-29.1.1.
+fn hashmap_from_hxnodes<H: HeapAlloc + ?Sized>(
+    hxns: &mut [arinsal_term::HxNode],
+    heap: &mut H,
+) -> Term {
     let mut random = || arinsal_erts_process::sched_random::erts_sched_local_random(0);
-    arinsal_term::hashmap_from_unsorted_array_with_random(&mut hxns, false, heap, &mut random)
+    arinsal_term::hashmap_from_unsorted_array_with_random(hxns, false, heap, &mut random)
         .expect("duplicates accepted")
 }
 
 // Port of erts/emulator/beam/erl_map.c:1286-1423 (flatmap_merge), OTP-29.1.1.
 pub fn flatmap_merge<H: HeapAlloc + ?Sized>(map1: Term, map2: Term, heap: &mut H) -> Term {
-    let (ks1, vs1, keys1) = flatmap_kv(map1);
-    let (ks2, vs2, keys2) = flatmap_kv(map2);
-    let (n1, n2) = (ks1.len(), ks2.len());
+    let (n1, n2) = (map_size(map1), map_size(map2));
     if n1 == 0 {
         return map2;
     }
@@ -226,13 +149,16 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(map1: Term, map2: Term, heap: &mut H
     }
     let capacity = n1 + n2;
     let words_needed = 4 + 2 * capacity;
-    let (output, output_ptr) = produce(heap, words_needed);
+    let (output, output_ptr, [view1, view2]) =
+        produce_with_flatmaps(heap, words_needed, [map1, map2]);
+    let (ks1, vs1) = view1.terms();
+    let (ks2, vs2) = view2.terms();
     let values_start = 3;
     let keys_tuple_start = values_start + capacity;
     let keys_start = keys_tuple_start + 1;
     output[0].write(MAP_HEADER_FLATMAP);
     output[1].write(0);
-    output[2].write(bits(boxed(output_ptr.wrapping_add(keys_tuple_start))));
+    output[2].write(boxed(output_ptr.wrapping_add(keys_tuple_start)).tagged_word());
     output[keys_tuple_start].write(0);
     let (mut i1, mut i2, mut unused_size) = (0, 0, 0);
     {
@@ -244,41 +170,41 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(map1: Term, map2: Term, heap: &mut H
             let c = if ks1[i1] == ks2[i2] {
                 0
             } else {
-                cmp_flatmap_keys(term(ks1[i1]), term(ks2[i2]))
+                cmp_flatmap_keys(ks1[i1], ks2[i2])
             };
             match c.cmp(&0) {
                 Ordering::Equal => {
                     let (key_output, value_output) = outputs.next().expect("merge output capacity");
-                    key_output.write(ks2[i2]);
-                    value_output.write(vs2[i2]);
+                    key_output.write(ks2[i2].tagged_word());
+                    value_output.write(vs2[i2].tagged_word());
                     i1 += 1;
                     i2 += 1;
                     unused_size += 1;
                 }
                 Ordering::Less => {
                     let (key_output, value_output) = outputs.next().expect("merge output capacity");
-                    key_output.write(ks1[i1]);
-                    value_output.write(vs1[i1]);
+                    key_output.write(ks1[i1].tagged_word());
+                    value_output.write(vs1[i1].tagged_word());
                     i1 += 1;
                 }
                 Ordering::Greater => {
                     let (key_output, value_output) = outputs.next().expect("merge output capacity");
-                    key_output.write(ks2[i2]);
-                    value_output.write(vs2[i2]);
+                    key_output.write(ks2[i2].tagged_word());
+                    value_output.write(vs2[i2].tagged_word());
                     i2 += 1;
                 }
             }
         }
         while i1 < n1 {
             let (key_output, value_output) = outputs.next().expect("merge output capacity");
-            key_output.write(ks1[i1]);
-            value_output.write(vs1[i1]);
+            key_output.write(ks1[i1].tagged_word());
+            value_output.write(vs1[i1].tagged_word());
             i1 += 1;
         }
         while i2 < n2 {
             let (key_output, value_output) = outputs.next().expect("merge output capacity");
-            key_output.write(ks2[i2]);
-            value_output.write(vs2[i2]);
+            key_output.write(ks2[i2].tagged_word());
+            value_output.write(vs2[i2].tagged_word());
             i2 += 1;
         }
     }
@@ -288,13 +214,17 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(map1: Term, map2: Term, heap: &mut H
     if unused_size > 0 {
         if n == n2 {
             // Reuse all of map2; adopt map1's literal key tuple when map2's is not.
-            if n == n1 && keys1.is_literal() && !keys2.is_literal() {
-                map2.flatmap_replace_keys(keys1);
+            if n == n1 {
+                let keys1 = flatmap_keys_tuple(map1);
+                let keys2 = flatmap_keys_tuple(map2);
+                if keys1.is_literal() && !keys2.is_literal() {
+                    map2.flatmap_replace_keys(keys1);
+                }
             }
             heap.hrelease(output_ptr.wrapping_add(words_needed), output_ptr);
             return map2;
         } else if n == n1 {
-            output[2].write(bits(keys1));
+            output[2].write(flatmap_keys_tuple(map1).tagged_word());
             heap.hrelease(
                 output_ptr.wrapping_add(words_needed),
                 output_ptr.wrapping_add(values_start + n),
@@ -310,14 +240,7 @@ pub fn flatmap_merge<H: HeapAlloc + ?Sized>(map1: Term, map2: Term, heap: &mut H
     }
     let merged = boxed(output_ptr);
     if n > LIMIT {
-        let (ks, vs, _) = flatmap_kv(merged);
-        return hashmap_from_pairs(
-            ks.iter()
-                .copied()
-                .zip(vs.iter().copied())
-                .map(|(key, value)| (term(key), term(value))),
-            heap,
-        );
+        return hashmap_from_flatmap(merged, n, None, heap);
     }
     merged
 }
@@ -373,13 +296,12 @@ fn open_merge_node(
     collision_size: &mut usize,
     level: usize,
 ) {
-    const SUBTAG_MASK: u64 = 0xfc;
     const HEAD_ARRAY_SUBTAG: u64 = MAP | (HEAD_ARRAY << 6);
     const HEAD_BITMAP_SUBTAG: u64 = MAP | (HEAD_BITMAP << 6);
     const NODE_BITMAP_SUBTAG: u64 = MAP | (NODE_BITMAP << 6);
 
     let header = src.open_node(node);
-    match header & SUBTAG_MASK {
+    match header.map_subtag() {
         HEAD_ARRAY_SUBTAG => {
             debug_assert!(level < HAMT_MAX_LEVEL);
             src.advance();
@@ -387,15 +309,15 @@ fn open_merge_node(
         }
         HEAD_BITMAP_SUBTAG | NODE_BITMAP_SUBTAG => {
             debug_assert!(level < HAMT_MAX_LEVEL);
-            if header & SUBTAG_MASK == HEAD_BITMAP_SUBTAG {
+            if header.map_subtag() == HEAD_BITMAP_SUBTAG {
                 src.advance();
             }
-            bitmap.write(u32::from((header >> 16) as u16));
+            bitmap.write(u32::from(header.hamt_bitmap()));
         }
         _ => {
             debug_assert_eq!(level, HAMT_MAX_LEVEL);
-            debug_assert_eq!(header & 63, 0);
-            *collision_size = (header >> 6) as usize;
+            debug_assert_eq!(header.thing_subtag(), 0);
+            *collision_size = header.arityval();
             debug_assert!(*collision_size >= 2);
         }
     }
@@ -414,7 +336,7 @@ fn merge_recurse(
     sp.set_nodes(node_a, node_b);
 
     if node_a == node_b {
-        ctx.size -= if is_leaf(node_b) {
+        ctx.size -= if HashMapNode::leaf(node_b).is_some() {
             1
         } else {
             hashmap_subtree_size(node_b)
@@ -423,9 +345,9 @@ fn merge_recurse(
     }
 
     let level = ctx.lvl as usize;
-    if is_leaf(node_a) {
-        let key_a = leaf(node_a).0;
-        if is_leaf(node_b) && exact_eq(key_a, leaf(node_b).0) {
+    if let Some(leaf_a) = HashMapNode::leaf(node_a) {
+        let key_a = leaf_a.head();
+        if HashMapNode::leaf(node_b).is_some_and(|leaf_b| exact_eq(key_a, leaf_b.head())) {
             ctx.size -= 1;
             // Assume the values differ to avoid comparing possibly large subterms.
             sp.mix = 2;
@@ -441,8 +363,8 @@ fn merge_recurse(
         open_merge_node(&mut sp.src_a, node_a, &mut sp.abm, coll_sz_a, level);
     }
 
-    if is_leaf(node_b) {
-        let key_b = leaf(node_b).0;
+    if let Some(leaf_b) = HashMapNode::leaf(node_b) {
+        let key_b = leaf_b.head();
         if level < HAMT_MAX_LEVEL {
             let hash = arinsal_term::internal_hash(key_b) >> (4 * level);
             sp.bbm.write(1 << (hash & 0xf));
@@ -487,8 +409,8 @@ fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
     stack: &mut HashmapMergePStack<'_>,
     heap: &mut H,
 ) -> Option<Term> {
-    let root_a = bits(map_a);
-    let root_b = bits(map_b);
+    let root_a = map_a;
+    let root_b = map_b;
     let (mut coll_sz_a, mut coll_sz_b) = (0, 0);
     let mut loop_reds = *reds;
     let result = 'walk: {
@@ -504,7 +426,7 @@ fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
                 HamtCursor::from_root(src_a),
                 HamtCursor::from_root(src_b),
             ));
-            ctx.size = hashmap_size(map_a) + hashmap_size(map_b);
+            ctx.size = map_size(map_a) + map_size(map_b);
             ctx.lvl = 0;
             let res = merge_recurse(sp, ctx, &mut coll_sz_a, &mut coll_sz_b);
             if !res.is_non_value() {
@@ -535,12 +457,12 @@ fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
                             break 'scan merge_recurse(sp, ctx, &mut coll_sz_a, &mut coll_sz_b);
                         }
                         let child = sp.src_a.next();
-                        sp.append_child(bits(child));
+                        sp.append_child(child.tagged_word());
                         sp.mix |= 1;
                     } else {
                         debug_assert!(bbm & bit != 0);
                         let child = sp.src_b.next();
-                        sp.append_child(bits(child));
+                        sp.append_child(child.tagged_word());
                         sp.mix |= 2;
                     }
                 }
@@ -562,7 +484,7 @@ fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
                     let child_mix = sp.mix;
                     stack.pop();
                     sp = top_frame(stack);
-                    sp.append_child(bits(res));
+                    sp.append_child(res.tagged_word());
                     sp.mix |= child_mix;
                     if sp.pending() != 0 {
                         sp.src_a.advance();
@@ -597,7 +519,7 @@ fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
 
     *reds = loop_reds;
     if let Some(res) = result {
-        debug_assert_eq!(hashmap_size(res), ctx.size);
+        debug_assert_eq!(map_size(res), ctx.size);
         debug_assert_eq!(hashmap_subtree_size(res), ctx.size);
     } else {
         debug_assert!(coll_sz_a == 0 && coll_sz_b == 0);
@@ -610,12 +532,11 @@ fn hashmap_merge_walk<H: HeapAlloc + ?Sized>(
 /// `hashmap_merge` on the result and the tree.
 // Port of erts/emulator/beam/erl_map.c:1428-1465 (map_merge_mixed), OTP-29.1.1.
 pub fn map_merge_mixed_hashmap<H: HeapAlloc + ?Sized>(flat: Term, heap: &mut H) -> Option<Term> {
-    let (ks, vs, _) = flatmap_kv(flat);
-    if ks.is_empty() {
+    let size = map_size(flat);
+    if size == 0 {
         return None;
     }
-    let pairs = ks.iter().zip(vs).map(|(&k, &v)| (term(k), term(v)));
-    Some(hashmap_from_pairs(pairs, heap))
+    Some(hashmap_from_flatmap(flat, size, None, heap))
 }
 
 /// `maps:merge/2` without yielding; right values win. The library form of `maps_merge_2`
@@ -669,7 +590,12 @@ fn hashmap_from_validated_list<H: HeapAlloc + ?Sized>(
     pairs: impl ExactSizeIterator<Item = (Term, Term)>,
     heap: &mut H,
 ) -> Term {
-    let res = hashmap_from_pairs(pairs, heap);
+    let size = pairs.len();
+    let leaves = ConsCursor::halloc(heap, size);
+    let mut hxns = HxNodeArray::new(size, ErtsAlcType::MAP_TRAP);
+    fill_hxnodes(pairs, leaves, &mut hxns);
+    let res = hashmap_from_hxnodes(&mut hxns, heap);
+    drop(hxns);
     flatmap_if_small(res, heap)
 }
 
@@ -678,28 +604,28 @@ fn hashmap_from_validated_list<H: HeapAlloc + ?Sized>(
 /// Port of erts/emulator/beam/erl_map.c:555-588 (tail of hashmap_from_validated_list),
 /// OTP-29.1.1.
 pub fn flatmap_if_small<H: HeapAlloc + ?Sized>(res: Term, heap: &mut H) -> Term {
-    if hashmap_size(res) > LIMIT {
+    let size = map_size(res);
+    if size > LIMIT {
         return res;
     }
     // Port of erl_map.c:555-588 (`hashmap_from_validated_list`): write the
     // iterator entries into the final flatmap block, then sort key/value slots
     // in place with erts_validate_and_sort_flatmap (erl_map.c:3187-3212).
-    let size = hashmap_size(res);
     let words = 4 + 2 * size;
     let (block, ptr) = produce(heap, words);
     block[0].write((size as u64) << 6);
     let map_at = 1 + size;
     block[map_at].write(MAP_HEADER_FLATMAP);
     block[map_at + 1].write(size as u64);
-    block[map_at + 2].write(ptr as u64 | 2);
+    block[map_at + 2].write(boxed(ptr).tagged_word());
     let (before_values, values) = block.split_at_mut(4 + size);
     let keys = &mut before_values[1..1 + size];
     let values = &mut values[..size];
     let mut iter = arinsal_term::hashmap_pairs(res).expect("hashmap result");
     for (key, value) in keys.iter_mut().zip(values.iter_mut()) {
         let (next_key, next_value) = iter.next().expect("hashmap size matches iterator");
-        key.write(bits(next_key));
-        value.write(bits(next_value));
+        key.write(next_key.tagged_word());
+        value.write(next_value.tagged_word());
     }
     assert!(iter.next().is_none());
 

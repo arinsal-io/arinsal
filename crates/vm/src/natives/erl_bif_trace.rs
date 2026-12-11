@@ -93,14 +93,11 @@ pub(crate) extern "C" fn erts_trace_cleaner_check_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(
-        Term::atom(if crate::trace::trace_cleaner_check() {
-            atoms::TRUE
-        } else {
-            atoms::FALSE
-        })
-        .word(),
-    )
+    Term::atom(if crate::trace::trace_cleaner_check() {
+        atoms::TRUE
+    } else {
+        atoms::FALSE
+    })
 }
 
 /// `erts_trace_cleaner:send_trace_clean_signal/1`.
@@ -130,18 +127,14 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
             None,
         )
         .is_some();
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(if sent {
-            atoms::TRUE
-        } else {
-            atoms::FALSE
-        })));
+        return Term::atom(if sent { atoms::TRUE } else { atoms::FALSE });
     }
     if to.is_port() {
         // erl_bif_trace.c:665: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP).
         crate::port::erts_port().id2port_sflgs(to, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
             crate::trace::delete_unalive_port_refs(&port)
         });
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
+        return Term::atom(atoms::FALSE);
     }
     crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_BADARG)
 }
@@ -172,7 +165,7 @@ pub(crate) extern "C" fn erts_internal_trace_session_create_3(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [name, tracer, options] = bif_args::<3>(reg);
-    crate::native_hooks::from_raw(trace_session_create(p, name, tracer, options).word())
+    trace_session_create(p, name, tracer, options)
 }
 
 /// `erts_internal:trace_session_destroy/1`.
@@ -186,11 +179,11 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
     let p = &mut crate::CP::bif_p(c_p);
     let args = bif_args::<1>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return crate::native_hooks::from_raw(erts_bif_prep_yield(
+        return erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_SESSION_DESTROY_1),
             &args,
-        ));
+        );
     }
     let Some(session) = crate::trace::term_to_session(args[0], true) else {
         release_code_mod_permission();
@@ -198,11 +191,11 @@ pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
     };
     if !crate::trace::begin_destroy_session(session.get()) {
         release_code_mod_permission();
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
+        return Term::atom(atoms::FALSE);
     }
     let finish = prepare_clear_all_trace_pattern(session);
     start_smp_bp_finisher(p.proc_ptr(), finish);
-    crate::native_hooks::from_raw(erts_bif_yield_return(p, Term::atom(atoms::TRUE)))
+    crate::natives::bif::erts_bif_prep_yield_return(p, Term::atom(atoms::TRUE))
 }
 
 /// `erlang:trace_info/2`.
@@ -215,11 +208,11 @@ pub(crate) extern "C" fn trace_info_2(
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [spec, item] = bif_args::<2>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return crate::native_hooks::from_raw(erts_bif_prep_yield(
+        return erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERLANG_TRACE_INFO_2),
             &args,
-        ));
+        );
     }
     let session = default_session();
     let mut continued = false;
@@ -227,7 +220,7 @@ pub(crate) extern "C" fn trace_info_2(
     if !continued {
         release_code_mod_permission();
     }
-    crate::native_hooks::from_raw(result.word())
+    result
 }
 
 /// `erts_internal:trace_info/3`.
@@ -240,11 +233,11 @@ pub(crate) extern "C" fn erts_internal_trace_info_3(
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [session, spec, item] = bif_args::<3>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return crate::native_hooks::from_raw(erts_bif_prep_yield(
+        return erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_INFO_3),
             &args,
-        ));
+        );
     }
     let session = if session == Term::atom(atoms::ANY) {
         None
@@ -260,7 +253,7 @@ pub(crate) extern "C" fn erts_internal_trace_info_3(
     if !continued {
         release_code_mod_permission();
     }
-    crate::native_hooks::from_raw(result.word())
+    result
 }
 
 /// `erts_internal:trace/3` seizes code-modification permission or traps to this export.
@@ -273,16 +266,16 @@ pub(crate) extern "C" fn erts_internal_trace_3(
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [spec, how, flags] = bif_args::<3>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return crate::native_hooks::from_raw(erts_bif_prep_yield(
+        return erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_3),
             &args,
-        ));
+        );
     }
     let session = default_session();
     let result = trace(p, &session, spec, how, flags);
     release_code_mod_permission();
-    crate::native_hooks::from_raw(result.word())
+    result
 }
 
 /// `erts_internal:trace/4` resolves its session after acquiring code-modification permission.
@@ -295,11 +288,11 @@ pub(crate) extern "C" fn erts_internal_trace_4(
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [session, spec, how, flags] = bif_args::<4>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return crate::native_hooks::from_raw(erts_bif_prep_yield(
+        return erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_4),
             &args,
-        ));
+        );
     }
     let Some(session) = live_session(session) else {
         release_code_mod_permission();
@@ -307,7 +300,7 @@ pub(crate) extern "C" fn erts_internal_trace_4(
     };
     let result = trace(p, &session, spec, how, flags);
     release_code_mod_permission();
-    crate::native_hooks::from_raw(result.word())
+    result
 }
 
 /// `erts_internal:trace_pattern/3` seizes code-modification permission or traps to this export.
@@ -320,14 +313,14 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_3(
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [spec, pattern, flags] = bif_args::<3>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return crate::native_hooks::from_raw(erts_bif_prep_yield(
+        return erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_PATTERN_3),
             &args,
-        ));
+        );
     }
     let session = default_session();
-    crate::native_hooks::from_raw(trace_pattern(p, session, spec, pattern, flags).word())
+    trace_pattern(p, session, spec, pattern, flags)
 }
 
 /// `erts_internal:trace_pattern/4` releases permission on an invalid session.
@@ -340,18 +333,17 @@ pub(crate) extern "C" fn erts_internal_trace_pattern_4(
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [session, spec, pattern, flags] = bif_args::<4>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return crate::native_hooks::from_raw(erts_bif_prep_yield(
+        return erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_PATTERN_4),
             &args,
-        ));
+        );
     }
     let Some(session) = live_session(session) else {
         release_code_mod_permission();
         return bif_badarg_with_cause(c_p, Term::atom(atoms::SESSION));
     };
-    let result = trace_pattern(p, session, spec, pattern, flags);
-    crate::native_hooks::from_raw(result.word())
+    trace_pattern(p, session, spec, pattern, flags)
 }
 
 // Port of erts/emulator/beam/bif.h (ERTS_BIF_PREP_YIELD1..4), OTP-29.1.1.
@@ -359,20 +351,11 @@ fn erts_bif_prep_yield(
     p: &mut crate::CP<'_>,
     export: &'static arinsal_term::ExportEntry,
     args: &[Term],
-) -> u64 {
+) -> Term {
     crate::bif_traps::vbump_all_reds(p);
     let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
     erts_bif_prep_trap(p, reg, export, args);
-    arinsal_term::THE_NON_VALUE
-}
-
-// Port of erts/emulator/beam/bif.h (ERTS_BIF_YIELD_RETURN), OTP-29.1.1.
-fn erts_bif_yield_return(p: &mut crate::CP<'_>, value: Term) -> u64 {
-    erts_bif_prep_yield(
-        p,
-        crate::natives::bif::bif_return_trap_export(),
-        &[value, Term::atom(atoms::UNDEFINED)],
-    )
+    Term::NON_VALUE
 }
 
 /// `finish_bp` holds the write permission and the staged session through every barrier.
@@ -697,7 +680,7 @@ extern "C" fn bif_trace_info_finish_trap(
     })
     .expect("the private trap has its magic reference");
     release_code_mod_permission();
-    crate::native_hooks::from_raw(result.word())
+    result
 }
 
 /// `erlang:seq_trace/2`.
@@ -716,7 +699,7 @@ pub(crate) extern "C" fn seq_trace_2(
     if res.is_non_value() {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(res.word())
+    res
 }
 
 /// `erlang:seq_trace_info/1`.
@@ -728,7 +711,7 @@ pub(crate) extern "C" fn seq_trace_info_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [component] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(crate::seq_trace::info(p, component).word())
+    crate::seq_trace::info(p, component)
 }
 
 /// `erlang:seq_trace_print/1`.
@@ -740,7 +723,7 @@ pub(crate) extern "C" fn seq_trace_print_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [message] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(crate::seq_trace::print(p, None, message).word())
+    crate::seq_trace::print(p, None, message)
 }
 
 /// `erlang:seq_trace_print/2`.
@@ -752,7 +735,7 @@ pub(crate) extern "C" fn seq_trace_print_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [label, message] = bif_args::<2>(reg);
-    crate::native_hooks::from_raw(crate::seq_trace::print(p, Some(label), message).word())
+    crate::seq_trace::print(p, Some(label), message)
 }
 
 /// `erts_internal:system_monitor/1`.
@@ -767,7 +750,7 @@ pub(crate) extern "C" fn erts_internal_system_monitor_1(
     let Some(session) = system_monitor::resolve(session) else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(system_monitor::get(p, session.get()).word())
+    system_monitor::get(p, session.get())
 }
 
 /// `erts_internal:system_monitor/3`.
@@ -782,11 +765,10 @@ pub(crate) extern "C" fn erts_internal_system_monitor_3(
     let Some(session) = system_monitor::resolve(session) else {
         return bif_badarg(c_p);
     };
-    let result = crate::erts_proc_sched_data(p, |p, esdp| {
+    crate::erts_proc_sched_data(p, |p, esdp| {
         system_monitor::set(p, esdp, session.get(), receiver, list)
     })
-    .expect("system_monitor runs on a scheduler");
-    crate::native_hooks::from_raw(result.word())
+    .expect("system_monitor runs on a scheduler")
 }
 
 /// `erlang:system_profile/0`.
@@ -797,7 +779,7 @@ pub(crate) extern "C" fn system_profile_0(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(crate::natives::misc::profile_get(p).word())
+    crate::natives::misc::profile_get(p)
 }
 
 /// `erlang:system_profile/2`.
@@ -809,7 +791,7 @@ pub(crate) extern "C" fn system_profile_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = bif_args::<2>(reg);
-    crate::native_hooks::from_raw(crate::natives::misc::profile_set(p, &args).word())
+    crate::natives::misc::profile_set(p, &args)
 }
 
 /// `erlang:trace_delivered/1`.
@@ -821,13 +803,10 @@ pub(crate) extern "C" fn trace_delivered_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [target] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| {
-            crate::signals::trace_delivered(p, esdp, target)
-        })
-        .expect("trace_delivered runs on a scheduler")
-        .word(),
-    )
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        crate::signals::trace_delivered(p, esdp, target)
+    })
+    .expect("trace_delivered runs on a scheduler")
 }
 
 fn default_session() -> SessionRef {
@@ -1801,8 +1780,7 @@ fn trace_pattern(
     let result = stage_trace_pattern(p, &session, spec, pattern, flags);
     if let Some((matches, Some(finish))) = result {
         start_smp_bp_finisher(p.proc_ptr(), finish);
-        erts_bif_yield_return(p, matches);
-        return Term::NON_VALUE;
+        return crate::natives::bif::erts_bif_prep_yield_return(p, matches);
     }
     release_code_mod_permission();
     match result {

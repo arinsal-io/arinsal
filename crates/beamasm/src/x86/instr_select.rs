@@ -830,7 +830,7 @@ mod tests {
                         assembler.asm.bind(label);
                     }
                 }
-                let finalized = assembler.asm.a.clone().finish().unwrap();
+                let finalized = assembler.asm.a.finish().unwrap();
                 let expected = gnu_as(&expected_jump_lines(&block, fail, &table)).unwrap();
                 assert_eq!(
                     &finalized.code,

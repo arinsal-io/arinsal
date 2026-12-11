@@ -5,7 +5,9 @@ use arinsal_alloc::typed::{
     AllocBlock, BinaryBlock, ErtsAlcType, FixAllocArc, FixAllocRefCount, MONITOR_SIZE, configure,
     fix_bytes, is_binary_size_ok, nomem_slogan,
 };
+use arinsal_test_child::CommandExt;
 use similar_asserts::assert_eq;
+use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::Ordering;
 
 #[repr(C)]
@@ -65,8 +67,7 @@ fn new_with_builds_the_value_in_the_block_and_drops_it_once() {
     let boxed =
         arinsal_alloc::typed::FixAllocBox::<Counted, { ErtsAlcType::RECV_MARK_BLK.number() }>::new_with(
             || Counted([7; WORDS], counter),
-        )
-        .unwrap();
+        );
     similar_asserts::assert_eq!(boxed.0.iter().sum::<u64>(), 7 * WORDS as u64);
     similar_asserts::assert_eq!(drops.load(Ordering::Relaxed), 0);
     drop(boxed);
@@ -82,8 +83,7 @@ fn monitor_pair_uses_one_fixed_allocation_and_releases_after_last_owner() {
         references: std::sync::atomic::AtomicU32::new(0),
         drops: drops.clone(),
         _payload: [0; MONITOR_SIZE - 2 * std::mem::size_of::<usize>()],
-    })
-    .unwrap();
+    });
     similar_asserts::assert_eq!(
         fix_bytes(ErtsAlcType::MONITOR, 0),
         Some((MONITOR_SIZE, MONITOR_SIZE))
@@ -104,8 +104,7 @@ fn monitor_pair_uses_one_fixed_allocation_and_releases_after_last_owner() {
         references: std::sync::atomic::AtomicU32::new(0),
         drops: drops.clone(),
         _payload: [0; MONITOR_SIZE - 2 * std::mem::size_of::<usize>()],
-    })
-    .unwrap();
+    });
     similar_asserts::assert_eq!(next_origin.as_ptr(), next_target.as_ptr());
     FixAllocArc::release_pair(next_origin, next_target);
     similar_asserts::assert_eq!(drops.load(Ordering::Relaxed), 2);
@@ -114,12 +113,12 @@ fn monitor_pair_uses_one_fixed_allocation_and_releases_after_last_owner() {
 #[test]
 fn typed_block_views_survive_reallocation() {
     configure(1, 0);
-    let mut block = AllocBlock::new(ErtsAlcType::HEAP, 8).unwrap();
+    let mut block = AllocBlock::new(ErtsAlcType::HEAP, 8);
     assert_eq!(block.as_mut_ptr() as usize % std::mem::align_of::<u64>(), 0);
     block
         .as_mut_slice()
         .copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-    block.realloc(1024).unwrap();
+    block.realloc(1024);
     assert_eq!(&block.as_slice()[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
     assert_eq!(block.allocation_type(), ErtsAlcType::HEAP);
     assert_eq!(block.len(), 1024);
@@ -128,7 +127,7 @@ fn typed_block_views_survive_reallocation() {
 #[test]
 fn typed_block_can_be_dropped_on_another_thread() {
     configure(1, 0);
-    let block = AllocBlock::new(ErtsAlcType::HEAP_FRAG, 8).unwrap();
+    let block = AllocBlock::new(ErtsAlcType::HEAP_FRAG, 8);
     std::thread::spawn(move || drop(block)).join().unwrap();
 }
 
@@ -138,19 +137,75 @@ fn fixed_size_blocks_come_back_from_the_free_list() {
     use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_at, fix_free_at};
     let ix = arinsal_alloc::instances::thread_alloc_ix();
     let size = arinsal_alloc::typed::PROC_SIZE;
-    let (first, first_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap();
+    let (first, first_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size);
     fix_free_at(ix, ErtsAlcType::PROC, first);
-    let (second, second_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap();
+    let (second, second_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size);
     assert_eq!(first_ptr, second_ptr);
     let handle = std::thread::spawn(move || {
         let ix = arinsal_alloc::instances::thread_alloc_ix();
         fix_free_at(ix, ErtsAlcType::PROC, second);
     });
     handle.join().unwrap();
-    let (third, third_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap();
+    let (third, third_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size);
     assert_eq!(third_ptr, second_ptr);
     fix_free_at(ix, ErtsAlcType::PROC, third);
-    assert!(fix_alloc_at(ix, ErtsAlcType::HEAP, 8).is_err());
+}
+
+#[test]
+fn fix_alloc_with_a_nonfixed_type_aborts() {
+    const CHILD: &str = "ARINSAL_TEST_FIX_ALLOC_NONFIXED_TYPE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        configure(1, 0);
+        let ix = arinsal_alloc::instances::thread_alloc_ix();
+        arinsal_alloc::typed::fix_alloc_at(ix, ErtsAlcType::HEAP, 8);
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "typed::fix_alloc_with_a_nonfixed_type_aborts"])
+        .env(CHILD, "1")
+        .output_polled()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(libc::SIGABRT));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Expected a fixed-size allocator type"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn fatal_and_fnf_realloc_handle_impossible_sizes() {
+    use arinsal_alloc::typed::{erts_alloc, erts_free, erts_realloc, erts_realloc_fnf};
+
+    const CHILD: &str = "ARINSAL_TEST_FATAL_REALLOC_CHILD";
+    configure(1, 0);
+    let ty = ErtsAlcType::HEAP;
+    let block = erts_alloc(ty, 8);
+    if std::env::var_os(CHILD).is_some() {
+        erts_realloc(ty, block, usize::MAX);
+        return;
+    }
+
+    words(block.as_ptr().cast(), 1)[0] = 0x5a;
+    assert!(erts_realloc_fnf(ty, block, usize::MAX).is_err());
+    assert_eq!(words(block.as_ptr().cast(), 1)[0], 0x5a);
+    erts_free(ty, block);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "typed::fatal_and_fnf_realloc_handle_impossible_sizes",
+        ])
+        .env(CHILD, "1")
+        .output_polled()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&nomem_slogan(ty, usize::MAX, true)),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -164,7 +219,7 @@ fn thread_queue_element_type_uses_fix_alloc() {
     // erts_thr_q_init runs init_sl_element_alloc before any element is allocated.
     let bytes = 2 * std::mem::size_of::<usize>();
     assert!(arinsal_alloc::typed::init_thr_q_element_alloc(bytes, 1));
-    let block = arinsal_alloc::typed::thr_q_element_alloc(bytes).unwrap();
+    let block = arinsal_alloc::typed::thr_q_element_alloc(bytes);
     arinsal_alloc::typed::thr_q_element_free(block);
 }
 
@@ -182,7 +237,7 @@ fn periodic_nocpool_shrink_gives_back_blocks_above_the_new_limit() {
     let fix_ix = ErtsAlcType::PROC.fix_type_ix();
     let size = arinsal_alloc::typed::PROC_SIZE;
     let blocks: Vec<_> = (0..40)
-        .map(|_| fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap().0)
+        .map(|_| fix_alloc_at(ix, ErtsAlcType::PROC, size).0)
         .collect();
     for block in blocks {
         fix_free_at(ix, ErtsAlcType::PROC, block);
@@ -254,16 +309,40 @@ fn driver_binary_overlaps_orig_size() {
     );
 }
 
-/// `erts_bin_realloc_fnf` runs only at count one and moves `orig_size` alone.
 #[test]
-fn binary_realloc_needs_count_one_and_keeps_apparent_size() {
+fn binary_realloc_with_multiple_owners_aborts() {
+    const CHILD: &str = "ARINSAL_TEST_SHARED_BINARY_REALLOC_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        configure(1, 0);
+        let mut block = BinaryBlock::new(8, 0, 8);
+        let _other = block.clone();
+        assert_eq!(block.reference_count(), 2);
+        let _result = block.realloc_fnf(64);
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "typed::binary_realloc_with_multiple_owners_aborts",
+        ])
+        .env(CHILD, "1")
+        .output_polled()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(libc::SIGABRT));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Cannot reallocate a binary with multiple owners"),
+        "{stderr}"
+    );
+}
+
+/// `erts_bin_realloc_fnf` reallocates the payload and updates `orig_size` alone.
+#[test]
+fn binary_realloc_keeps_apparent_size() {
     configure(1, 0);
     let mut block = BinaryBlock::new(8, 0, 8);
-    let other = block.clone();
-    assert_eq!(block.reference_count(), 2);
-    assert!(block.realloc_fnf(64).is_err());
     assert_eq!(block.size(), 8);
-    drop(other);
     assert_eq!(block.reference_count(), 1);
     block.realloc_fnf(64).unwrap();
     assert_eq!(block.size(), 64);
@@ -330,16 +409,16 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
     );
 
     // Exercise every disabled allocator route through sys_alloc.
-    let mut blk = AllocBlock::new(ErtsAlcType::HEAP, 8).unwrap();
+    let mut blk = AllocBlock::new(ErtsAlcType::HEAP, 8);
     blk.as_mut_slice().fill(0xdead_beef);
-    blk.realloc(16).unwrap();
+    blk.realloc(16);
     similar_asserts::assert_eq!(blk.as_slice()[0], 0xdead_beef);
     drop(blk);
 
     const HEAP_BYTES: usize = size_of::<[u64; 8]>();
     let heap = erts_alloc_fnf(ErtsAlcType::HEAP, HEAP_BYTES).unwrap();
     words(heap.as_ptr().cast(), 8).fill(0xdead_beef);
-    let heap = erts_realloc(ErtsAlcType::HEAP, heap, HEAP_BYTES, size_of::<[u64; 16]>()).unwrap();
+    let heap = erts_realloc(ErtsAlcType::HEAP, heap, size_of::<[u64; 16]>());
     similar_asserts::assert_eq!(&*words(heap.as_ptr().cast(), 8), &[0xdead_beef; 8]);
     erts_free(ErtsAlcType::HEAP, heap);
 
@@ -349,11 +428,11 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
     similar_asserts::assert_eq!(bin.bytes()[0], 0x5a);
     drop(bin);
 
-    let (fix_handle, fix_ptr) = fix_alloc_at(0, ErtsAlcType::PROC, 128).unwrap();
+    let (fix_handle, fix_ptr) = fix_alloc_at(0, ErtsAlcType::PROC, 128);
     assert!(!fix_ptr.is_null());
     fix_free_at(0, ErtsAlcType::PROC, fix_handle);
 
-    let fix_payload = fix_alloc_payload_at(0, ErtsAlcType::MONITOR, MONITOR_SIZE).unwrap();
+    let fix_payload = fix_alloc_payload_at(0, ErtsAlcType::MONITOR, MONITOR_SIZE);
     assert!(!fix_payload.is_null());
     fix_free_payload_at(ErtsAlcType::MONITOR, fix_payload);
 
@@ -369,7 +448,7 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
     assert!(!nif.is_null());
     nif_free(nif);
 
-    let ets_ptr = ets_alloc_words(12).unwrap();
+    let ets_ptr = ets_alloc_words(12);
     assert!(!ets_ptr.is_null());
     erts_free(
         ErtsAlcType::DB_TERM,
@@ -377,13 +456,13 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
     );
 
     let std_ptr = erts_alloc_fnf(ErtsAlcType::ETHR_STD, 48).unwrap();
-    let std_ptr = erts_realloc(ErtsAlcType::ETHR_STD, std_ptr, 48, 128).unwrap();
+    let std_ptr = erts_realloc(ErtsAlcType::ETHR_STD, std_ptr, 128);
     erts_free(ErtsAlcType::ETHR_STD, std_ptr);
 
-    let msg = msg_alloc(64).unwrap();
+    let msg = msg_alloc(64);
     msg_free(msg);
 
-    let frag = heap_frag_alloc(64).unwrap();
+    let frag = heap_frag_alloc(64);
     heap_frag_free(frag);
 }
 
@@ -435,7 +514,7 @@ fn monitor_fix_list_uses_the_startup_payload_size() {
     run_on_scheduler(1, || {
         assert_eq!(thread_alloc_ix(), 1);
         let (_, used) = fix_bytes(ErtsAlcType::MONITOR, 1).unwrap();
-        let (_, payload) = fix_alloc_at(1, ErtsAlcType::MONITOR, MONITOR_SIZE).unwrap();
+        let (_, payload) = fix_alloc_at(1, ErtsAlcType::MONITOR, MONITOR_SIZE);
         let (allocated, now_used) = fix_bytes(ErtsAlcType::MONITOR, 1).unwrap();
         assert_eq!(now_used, used + MONITOR_SIZE);
         assert!(allocated >= now_used);
@@ -511,20 +590,18 @@ fn ets_and_driver_blocks_round_trip_without_prefix() {
         const LARGE_BYTES: usize = size_of::<[u64; 96 * 1024]>();
         let mut ets_ptrs = Vec::new();
         for i in 0..80_u64 {
-            let p = ets_alloc_words(8).unwrap();
+            let p = ets_alloc_words(8);
             for (w, word) in words(p, 8).iter_mut().enumerate() {
                 *word = i * 100 + w as u64;
             }
             ets_ptrs.push(NonNull::new(p.cast::<u8>()).unwrap());
         }
-        let grown =
-            erts_realloc(ErtsAlcType::DB_TERM, ets_ptrs[0], SMALL_BYTES, LARGE_BYTES).unwrap();
+        let grown = erts_realloc(ErtsAlcType::DB_TERM, ets_ptrs[0], LARGE_BYTES);
         ets_ptrs[0] = grown;
         for (w, word) in words(grown.as_ptr().cast(), 8).iter().enumerate() {
             assert_eq!(*word, w as u64);
         }
-        let shrunk =
-            erts_realloc(ErtsAlcType::DB_TERM, ets_ptrs[0], LARGE_BYTES, SMALL_BYTES).unwrap();
+        let shrunk = erts_realloc(ErtsAlcType::DB_TERM, ets_ptrs[0], SMALL_BYTES);
         ets_ptrs[0] = shrunk;
         for (w, word) in words(shrunk.as_ptr().cast(), 8).iter().enumerate() {
             assert_eq!(*word, w as u64);

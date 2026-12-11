@@ -323,11 +323,17 @@ fn get_file_data(env: *mut ErlNifEnv, opaque: Term) -> Option<Efile> {
     raw::get_file_data(env, opaque, efile_resource_type())
 }
 
+// Port of the erts_atomic32_cmpxchg_* operations used by prim_file_nif.c, OTP-29.1.1.
 fn cmpxchg(d: Efile, new: u32, expected: u32, success: Ordering) -> u32 {
+    let failure = if success == Ordering::Acquire {
+        Ordering::Acquire
+    } else {
+        Ordering::Relaxed
+    };
     match d
         .common
         .state
-        .compare_exchange(expected, new, success, Ordering::Acquire)
+        .compare_exchange(expected, new, success, failure)
     {
         Ok(previous) | Err(previous) => previous,
     }
@@ -423,10 +429,10 @@ extern "C" fn owner_death_callback(
                 // BUSY: schedule ourselves to be closed once the current operation
                 // finishes, retrying the [IDLE -> CLOSED] transition in case we narrowly
                 // passed the [BUSY -> IDLE] one.
-                let _ = d.common.state.compare_exchange(
-                    EFILE_STATE_BUSY,
+                cmpxchg(
+                    d,
                     EFILE_STATE_CLOSE_PENDING,
-                    Ordering::Relaxed,
+                    EFILE_STATE_BUSY,
                     Ordering::Relaxed,
                 );
             }

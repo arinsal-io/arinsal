@@ -14,6 +14,7 @@
 
 use arinsal_difftest::child::ChildExt as _;
 use arinsal_difftest::child::CommandExt as _;
+use similar_asserts::assert_eq;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -54,8 +55,8 @@ fn pending_select_close_loop_keeps_the_caller_intact_and_flat() {
             break status;
         }
         if started.elapsed() > deadline {
-            let _ = child.kill();
-            let _ = child.wait_polled();
+            drop(child.kill());
+            drop(child.wait_polled());
             panic!("the select/close loop did not finish within {deadline:?}");
         }
         std::thread::sleep(Duration::from_millis(100));

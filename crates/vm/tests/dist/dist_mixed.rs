@@ -84,11 +84,13 @@ fn stop_process_group(child: &mut ReapedChild) {
         return;
     }
     let pid = child.id();
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .status_polled();
-    let _ = child.kill();
-    let _ = child.wait_polled();
+    drop(
+        Command::new("/bin/kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status_polled(),
+    );
+    drop(child.kill());
+    drop(child.wait_polled());
 }
 
 /// Waits until the node prints `DM_READY`, which its -eval expression does once the
@@ -102,7 +104,7 @@ fn wait_node_ready(stdout: ChildStdout, what: &str) {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if line == "DM_READY" {
                 if let Some(tx) = ready.take() {
-                    let _ = tx.send(());
+                    let _delivery = tx.send(());
                 }
             } else {
                 eprintln!("{line}");
@@ -1542,7 +1544,7 @@ fn dist_mixed_process_controller_large_send() {
         None,
         &extra,
     );
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]

@@ -417,7 +417,7 @@ enum BranchWidth {
 }
 
 /// Mutable x86 code and data sections with label fixups and relocation records.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct CodeBuffer {
     code: Emitter,
     data: Vec<u8>,
@@ -893,19 +893,31 @@ impl CodeBuffer {
         debug_assert!(false, "Failed to encode instruction: {error}");
     }
 
-    /// Attaches a fresh AsmJit-format logger to this buffer's emitter.
+    /// Attach the CodeHolder's logger to its emitter.
+    // Port of erts/emulator/asmjit/core/codeholder.cpp (CodeHolder::set_logger), OTP-29.1.1.
+    pub fn set_logger(&mut self, logger: Option<crate::enc::Logger>) {
+        self.code.set_logger(logger);
+    }
+
+    /// Attach an empty AsmJit StringLogger to the emitter.
     pub fn enable_logger(&mut self) {
         self.code.enable_logger();
     }
 
-    /// Returns assembly text collected by the attached emitter logger.
+    /// Return the listing collected by the StringLogger.
     pub fn logger_text(&self) -> Option<&str> {
         self.code.logger_text()
     }
 
-    /// Takes assembly text collected so far and leaves the logger attached and empty.
-    pub fn take_logger_text(&mut self) -> Option<String> {
-        self.code.take_logger_text()
+    /// Whether a logger is attached to this CodeHolder.
+    #[inline]
+    pub fn has_logger(&self) -> bool {
+        self.code.has_logger()
+    }
+
+    /// Access the attached logger.
+    pub fn logger_mut(&mut self) -> Option<&mut crate::enc::Logger> {
+        self.code.logger_mut()
     }
 
     /// Emits a `# ...` line when this buffer has an attached logger.
@@ -1384,7 +1396,7 @@ impl CodeBuffer {
     /// Resolves cross-section references and returns both sections and relocation records.
     // Port of erts/emulator/asmjit/core/codeholder.cpp:826 (resolve_cross_section_fixups),
     // OTP-29.1.1.
-    pub fn finish(mut self) -> Result<FinalizedCode, BufferError> {
+    pub fn finish(&mut self) -> Result<FinalizedCode, BufferError> {
         let data_offset = self
             .code
             .len()
@@ -1446,14 +1458,17 @@ impl CodeBuffer {
             .ok_or(BufferError::LayoutOverflow)?
             & !7;
         Ok(FinalizedCode {
-            code: self.code.bytes,
-            data: self.data,
+            code: std::mem::take(&mut self.code.bytes),
+            data: std::mem::take(&mut self.data),
             data_offset,
             address_table_offset,
-            address_table: self.address_table,
+            address_table: std::mem::take(&mut self.address_table),
             address_table_slots: Vec::new(),
-            relocations: self.relocations,
-            labels: self.labels.into_iter().map(LabelState::location).collect(),
+            relocations: std::mem::take(&mut self.relocations),
+            labels: std::mem::take(&mut self.labels)
+                .into_iter()
+                .map(LabelState::location)
+                .collect(),
         })
     }
 

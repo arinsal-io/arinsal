@@ -4,6 +4,8 @@
 //! and erts/emulator/beam/jit/x86/beam_asm_global.cpp (`beamasm_metadata_insert("global", ...)`),
 //! OTP-29.1.1.
 
+#[cfg(target_os = "linux")]
+use similar_asserts::assert_eq;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +14,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("arinsal-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -24,7 +26,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 

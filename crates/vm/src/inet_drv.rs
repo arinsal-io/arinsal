@@ -1294,12 +1294,16 @@ fn accept_socket(
                 ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize)
             }
             Err(err) => ctl_error(err, rbuf, rsize),
-            Ok(fd) => {
-                let Ok(port2) = tcp_inet_copy(handle, inner, fd, caller) else {
+            Ok((fd, remote)) => {
+                let Ok(accepted) = tcp_inet_copy(handle, inner, fd, caller) else {
                     return ctl_error(INET_ERRNO_SYSTEM_LIMIT, rbuf, rsize);
                 };
+                let accepted = sock_of(accepted);
+                accepted.inet.remote = remote;
+                set_nonblock(accepted.inet.s.as_raw_fd());
+                accepted.inet.state = INET_STATE_CONNECTED;
                 let id = enq_async(handle, &mut inner.inet, REQ_ACCEPT as i32).unwrap_or_default();
-                async_ok_port(handle, &mut inner.inet, port2);
+                async_ok_port(handle, &mut inner.inet, accepted.inet.dport);
                 ctl_reply(INET_REP_OK, &id.to_be_bytes(), rbuf, rsize)
             }
         },
@@ -1336,24 +1340,27 @@ fn tcp_inet_process_exit(handle: Port, inner: &mut TcpDescriptor, monitor: &ErlD
     }
 }
 
-/// `sock_accept` on the listening socket, the accepted socket non-blocking.
-fn sock_accept(inner: &TcpDescriptor) -> Result<OwnedFd, i32> {
+/// Accept a socket and its peer address. The accepted port sets the socket mode.
+// Port of erts/emulator/drivers/common/inet_drv.c (sock_accept), OTP-29.1.1.
+fn sock_accept(inner: &TcpDescriptor) -> Result<(OwnedFd, InetAddress), i32> {
     if inner.inet.s.as_raw_fd() == -1 {
         return Err(libc::EBADF);
     }
-    match crate::port::accept_cloexec(&inner.inet.s) {
-        Ok(accepted) => {
-            set_nonblock(accepted.as_raw_fd());
-            Ok(accepted)
-        }
-        Err(error) => Err(error.raw_os_error().unwrap_or(libc::EIO)),
-    }
+    let mut remote = InetAddress::zeroed();
+    let accepted = crate::port::accept_cloexec(&inner.inet.s, &mut remote.0)
+        .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?;
+    Ok((accepted, remote))
 }
 
-/// A port for an accepted socket, owned by `owner`, with the listener's options; its id.
+/// Create a locked port for the accepted socket, owned by `owner`, with the listener's options.
 /// `Err` is `INET_ERRNO_SYSTEM_LIMIT` (`driver_create_port` failed; the socket closes).
 // Port of erts/emulator/drivers/common/inet_drv.c:11795 (tcp_inet_copy), OTP-29.1.1.
-fn tcp_inet_copy(handle: Port, inner: &TcpDescriptor, fd: OwnedFd, owner: Pid) -> Result<Term, ()> {
+fn tcp_inet_copy(
+    handle: Port,
+    inner: &TcpDescriptor,
+    fd: OwnedFd,
+    owner: Pid,
+) -> Result<DrvData, ()> {
     let desc = prep_tcp_inet_start(inner.inet.port);
     if desc.is_null() {
         return Err(());
@@ -1361,7 +1368,6 @@ fn tcp_inet_copy(handle: Port, inner: &TcpDescriptor, fd: OwnedFd, owner: Pid) -
     let copy_desc = sock_of(desc);
     copy_desc.inet.s = SockFd { fd: fd.as_raw_fd() };
     copy_desc.inet.event = libc::c_long::from(fd.as_raw_fd());
-    copy_desc.inet.state = INET_STATE_CONNECTED;
     copy_desc.inet.mode = inner.inet.mode;
     copy_desc.inet.exitf = inner.inet.exitf;
     copy_desc.inet.deliver = inner.inet.deliver;
@@ -1384,14 +1390,14 @@ fn tcp_inet_copy(handle: Port, inner: &TcpDescriptor, fd: OwnedFd, owner: Pid) -
         return Err(());
     };
     // The fd now belongs to the accepted port. Its individual lock is still on xports.
-    let _ = fd.into_raw_fd();
+    std::mem::forget(fd);
     let (mut q_low, mut q_high) = (0, 0);
     handle.busy_msgq_limits(Some(&mut q_low), Some(&mut q_high));
     port.busy_msgq_limits(Some(&mut q_low), Some(&mut q_high));
     let copy_desc = sock_of(desc);
     copy_desc.inet.port = port.handle();
     copy_desc.inet.dport = port.id();
-    Ok(port.id())
+    Ok(desc)
 }
 
 /// `INET_REQ_GETSTAT`: `put_int32` keeps the low 32 bits of each `unsigned long`.
@@ -3099,15 +3105,19 @@ fn tcp_inet_input(handle: Port, inner: &mut TcpDescriptor) -> i32 {
             crate::port::io::driver_cancel_timer(&handle);
             match s {
                 Err(err) => async_error(handle, &mut inner.inet, err),
-                Ok(fd) => {
+                Ok((fd, remote)) => {
                     let Some(caller) = inner.inet.async_op().map(|op| op.caller) else {
                         // No caller setup: the accepted socket closes with `fd`.
                         return async_error(handle, &mut inner.inet, libc::EINVAL);
                     };
-                    match tcp_inet_copy(handle, inner, fd, caller) {
-                        Ok(port2) => async_ok_port(handle, &mut inner.inet, port2),
-                        Err(()) => async_error_am(handle, &mut inner.inet, "system_limit"),
-                    }
+                    let Ok(accepted) = tcp_inet_copy(handle, inner, fd, caller) else {
+                        return async_error_am(handle, &mut inner.inet, "system_limit");
+                    };
+                    let accepted = sock_of(accepted);
+                    accepted.inet.remote = remote;
+                    set_nonblock(accepted.inet.s.as_raw_fd());
+                    accepted.inet.state = INET_STATE_CONNECTED;
+                    async_ok_port(handle, &mut inner.inet, accepted.inet.dport)
                 }
             }
         }
@@ -3136,12 +3146,16 @@ fn tcp_inet_input(handle: Port, inner: &mut TcpDescriptor) -> i32 {
                     Err(err) => {
                         return send_async_error(handle, op.id, op.caller, &errno_str(err));
                     }
-                    Ok(fd) => match tcp_inet_copy(handle, inner, fd, op.caller) {
-                        Ok(port2) => ret = send_async_ok_port(handle, op.id, op.caller, port2),
-                        Err(()) => {
+                    Ok((fd, remote)) => {
+                        let Ok(accepted) = tcp_inet_copy(handle, inner, fd, op.caller) else {
                             return send_async_error(handle, op.id, op.caller, "system_limit");
-                        }
-                    },
+                        };
+                        let accepted = sock_of(accepted);
+                        accepted.inet.remote = remote;
+                        set_nonblock(accepted.inet.s.as_raw_fd());
+                        accepted.inet.state = INET_STATE_CONNECTED;
+                        ret = send_async_ok_port(handle, op.id, op.caller, accepted.inet.dport);
+                    }
                 }
             }
             ret
@@ -3270,8 +3284,7 @@ fn unrecv_req(
     if !is_connected(&inner.inet) {
         return ctl_error(libc::ENOTCONN, rbuf, rsize);
     }
-    // erts ignores tcp_push_buffer's result here.
-    let _ = tcp_push_buffer(inner, data);
+    tcp_push_buffer(inner, data);
     if inner.inet.active != INET_PASSIVE {
         tcp_deliver(handle, inner, 0);
     }
@@ -3775,11 +3788,12 @@ fn tcp_expand_buffer(inner: &mut TcpDescriptor, len: usize) -> Result<(), ()> {
 
 /// Put `buf` back in front of the buffered input (`gen_tcp:unrecv/2`).
 // Port of erts/emulator/drivers/common/inet_drv.c:11672 (tcp_push_buffer), OTP-29.1.1.
-fn tcp_push_buffer(inner: &mut TcpDescriptor, buf: &[u8]) -> Result<(), ()> {
+fn tcp_push_buffer(inner: &mut TcpDescriptor, buf: &[u8]) -> i32 {
     let len = buf.len();
     match inner.i_buf.as_mut() {
         None => {
-            let mut bin = alloc_buffer(len).ok_or(())?;
+            let mut bin = alloc_buffer(len)
+                .unwrap_or_else(|| erts_alloc_enomem(ErtsAlcType::DRV_BINARY, len));
             bin.bytes_mut_unique().expect("a fresh driver binary")[..len].write_copy_of_slice(buf);
             inner.i_bufsz = len as i32;
             inner.i_ptr_start = bin.bytes_ptr();
@@ -3794,7 +3808,9 @@ fn tcp_push_buffer(inner: &mut TcpDescriptor, buf: &[u8]) -> Result<(), ()> {
                 bytes[sz_before - len..sz_before].write_copy_of_slice(buf);
                 inner.i_ptr_start = inner.i_ptr_start.wrapping_sub(len);
             } else {
-                let mut new = alloc_buffer(inner.i_bufsz as usize + len).ok_or(())?;
+                let size = inner.i_bufsz as usize + len;
+                let mut new = alloc_buffer(size)
+                    .unwrap_or_else(|| erts_alloc_enomem(ErtsAlcType::DRV_BINARY, size));
                 let bytes = new.bytes_mut_unique().expect("a fresh driver binary");
                 bytes[..len].write_copy_of_slice(buf);
                 bytes[len..len + sz_filled]
@@ -3809,7 +3825,7 @@ fn tcp_push_buffer(inner: &mut TcpDescriptor, buf: &[u8]) -> Result<(), ()> {
         }
     }
     inner.i_remain = 0;
-    Ok(())
+    0
 }
 
 /// Clear the current input buffer.

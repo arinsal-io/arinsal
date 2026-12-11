@@ -374,13 +374,15 @@ fn wake_poller(wakeup_state: &AtomicI32, interrupted: bool) -> bool {
 // Port of erts/emulator/sys/common/erl_poll.c (woke_up), OTP-29.1.1.
 fn woke_up(wakeup_state: &AtomicI32) {
     if wakeup_state.load(Ordering::Acquire) == ERTS_POLL_NOT_WOKEN {
-        let _ = wakeup_state.compare_exchange(
+        // An interrupt can win this transition and mark the poller woken first.
+        let _previous = wakeup_state.compare_exchange(
             ERTS_POLL_NOT_WOKEN,
             ERTS_POLL_WOKEN,
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
     }
+    debug_assert_ne!(wakeup_state.load(Ordering::Relaxed), ERTS_POLL_NOT_WOKEN);
 }
 
 // Port of erts/emulator/sys/common/erl_poll.c (static int max_fds), OTP-29.1.1: set once by
@@ -582,12 +584,12 @@ fn erts_poll_control_inner(
             ErtsPollOp::Mod => match raw::epoll_modify(&control.epoll, fd, data.u64(), flags) {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                    let _ = raw::epoll_delete(&control.epoll, fd);
+                    raw::epoll_delete(&control.epoll, fd);
                     Err(error)
                 }
             },
             ErtsPollOp::Del => {
-                let _ = raw::epoll_delete(&control.epoll, fd);
+                raw::epoll_delete(&control.epoll, fd);
                 Ok(())
             }
         }

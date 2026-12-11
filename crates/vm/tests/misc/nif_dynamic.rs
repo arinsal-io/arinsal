@@ -269,7 +269,7 @@ fn assert_crypto_same(erl: &RefErl, name: &str, body: &str) {
         reference(erl, name),
         "{name}:run/0"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 fn tracer_module_case(mode: &str, test_name: &str) {
@@ -374,7 +374,7 @@ fn tracer_module_case(mode: &str, test_name: &str) {
     let expected = reference(&erl, test_name);
     let actual = scheduled(&dir, test_name);
     similar_asserts::assert_eq!(actual, expected, "{test_name}:run/0");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -639,7 +639,7 @@ fn library_with_more_nifs_than_the_old_table_matches_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_wide", &module_src);
     assert_same_as_erl(&dir, &erl, "nifdyn_wide");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 // Port of erts/emulator/beam/erl_nif.c:4840-4942 (erts_load_nif allocates one ErtsNifBeamStub
@@ -659,7 +659,7 @@ fn library_with_more_nifs_than_the_stopgap_table_matches_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_wider_run", &runner);
     assert_same_as_erl(&dir, &erl, "nifdyn_wider_run");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 // Port of erts/emulator/beam/erl_nif.c:93-124 and 4825-4842 (each library is its own
@@ -698,7 +698,7 @@ fn several_nif_libraries_loaded_at_once_match_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_multi_run", &runner);
     assert_same_as_erl(&dir, &erl, "nifdyn_multi_run");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 // Port of erts/emulator/beam/erl_nif.c:5334-5373 (erts_unload_nif releases the stubs when the
@@ -759,7 +759,7 @@ fn nif_module_purge_and_load_again_matches_erts() {
     let _ = erl.call("code", "delete", &[OwnedTerm::Atom("nifdyn_cycle".into())]);
     let _ = erl.call("code", "purge", &[OwnedTerm::Atom("nifdyn_cycle".into())]);
     assert_same_as_erl(&dir, &erl, "nifdyn_cycle_run");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// A library for `nifdyn_upg` whose `who/0` returns `name` and `get/0` the integer its
@@ -981,7 +981,7 @@ fn nif_module_upgrade_matches_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_upg_run", &runner);
     assert_same_as_erl(&dir, &erl, "nifdyn_upg_run");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 // Port of erts/emulator/beam/erl_nif.c:4903-4940 (call_nif[1] of a dirty NIF is
@@ -1047,7 +1047,7 @@ fn dirty_nifs_of_a_wide_library_match_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_wide_dirty_run", &runner);
     assert_same_as_erl(&dir, &erl, "nifdyn_wide_dirty_run");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -1090,7 +1090,7 @@ fn load_nif_from_module_loaded_off_the_code_path_matches_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_offpath_run", &runner_src);
     assert_same(&dir, &erl, "nifdyn_offpath_run");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -1129,7 +1129,7 @@ fn load_nif_binds_any_function_of_a_module_without_nif_start_like_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_nostart", &module_src);
     assert_same(&dir, &erl, "nifdyn_nostart");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -1164,7 +1164,7 @@ fn load_nif_rejects_a_function_missing_from_nifs_like_erts() {
     );
     compile_beam(&erl, &dir, "nifdyn_undeclared", &module_src);
     assert_same(&dir, &erl, "nifdyn_undeclared");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 // Port of erts/emulator/beam/erl_nif.c:4896-4901,5022-5029 (erts_load_nif), OTP-29.1.1.
@@ -1435,7 +1435,7 @@ fn load_nif_errors_and_roundtrip_match_erts() {
     assert_same(&dir, &erl, "nifdyn_missing_fn");
     assert_same(&dir, &erl, "nifdyn_plain");
     assert_same(&dir, &erl, "nifdyn_veto");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -1667,7 +1667,7 @@ fn erl_tracer_enabled_and_trace_match_erts() {
         "#,
     );
     assert_same(&dir, &erl, "nifdyn_tracer");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// OTP's `tracer_SUITE` tracer NIF (`tracer_test.c` and `tracer_test.erl`).
@@ -1780,7 +1780,7 @@ fn tracer_module_return_trace_and_nif_reload_cycles_match_erts() {
         reference(&erl, "nifdyn_tracer_reload"),
         "nifdyn_tracer_reload:run/0"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 // Port of erts/emulator/beam/erl_trace.c:3017-3060 and :3150-3260 (load_tracer_nif and
@@ -1904,7 +1904,7 @@ fn tracer_reload_uses_new_nif_callbacks_like_erts() {
         reference(&erl, "nifdyn_tracer_pin_runner"),
         "tracer callbacks after NIF reload"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 fn byte_binary(bytes: &[u8]) -> String {
@@ -1946,7 +1946,7 @@ fn nif_api2_case(test_name: &str, body: &str) {
     );
     compile_beam(&erl, &dir, test_name, &source);
     assert_same(&dir, &erl, test_name);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -2056,7 +2056,7 @@ fn nif_api2_set_option_matches_erts() {
     );
     compile_beam(&erl, &dir, module, &source);
     assert_same(&dir, &erl, module);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -2165,7 +2165,7 @@ fn nif_api2_halt_callback_and_delay_match_erts() {
         ],
         "erl halt child",
     );
-    let _ = std::fs::remove_file(&marker);
+    drop(std::fs::remove_file(&marker));
     let arinsal = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/arinsal");
     let actual = run_child(
         arinsal.to_str().unwrap(),
@@ -2225,7 +2225,7 @@ fn nif_api2_halt_callback_and_delay_match_erts() {
         completed.sort_unstable();
         similar_asserts::assert_eq!(completed, ["cpu_done", "io_done"], "{label}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 fn halt_child(program: &str, args: &[&str], label: &str, marker: &Path) -> String {
@@ -2448,7 +2448,7 @@ fn nif_thread_send_whereis_and_self_match_erts() {
     );
     compile_beam(&erl, &dir, "nifthr", &source);
     assert_same(&dir, &erl, "nifthr");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 // Port of erts/emulator/beam/erl_term.h (erts_write_heap_filler) and beam_common.c
@@ -2496,5 +2496,5 @@ fn raise_stacktrace_block_tail_is_walkable_by_purge_scan() {
         scheduled_cli(&dir, "nifdyn_filler_run"),
         OwnedTerm::atom("ok")
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

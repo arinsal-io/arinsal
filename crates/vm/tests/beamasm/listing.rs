@@ -153,7 +153,7 @@ pub(crate) fn dump_listings(
 pub(crate) fn scratch_dir(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("listing-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).expect("create scratch dir");
     dir
 }
@@ -176,7 +176,7 @@ pub(crate) fn module_listing(
         .and_then(|()| std::fs::read(dir.join(format!("{module}.asm"))))
         // Atom and string comments may hold bytes that are not UTF-8.
         .map(|listing| String::from_utf8_lossy(&listing).into_owned());
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     result
 }
 
@@ -198,6 +198,6 @@ pub(crate) fn erlc(module: &str, source: &str, flags: &[&str]) -> Option<Vec<u8>
         String::from_utf8_lossy(&output.stderr)
     );
     let beam = std::fs::read(dir.join(format!("{module}.beam"))).ok();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     beam
 }

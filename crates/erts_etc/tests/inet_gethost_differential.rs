@@ -84,9 +84,9 @@ impl Drop for PortProcess {
     fn drop(&mut self) {
         drop(self.input.take());
         if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
+            drop(self.child.kill());
         }
-        let _ = self.child.wait();
+        drop(self.child.wait());
     }
 }
 

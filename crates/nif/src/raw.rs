@@ -13,19 +13,40 @@ use crate::{
     NifLibrary, NifMessageEnv,
 };
 use arinsal_alloc::ethread::ErtsMtx;
+use arinsal_alloc::raw::{BinaryView, OwnedBinaryRef};
+use arinsal_alloc::typed::BinaryBlock;
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
 use arinsal_drv::io::erts_driver_monitor_to_ref;
-use arinsal_term::raw::ERTS_REF_THING_SIZE;
 use arinsal_term::raw::magic_bin::MagicMonitor;
+use arinsal_term::raw::{BinRef, Cons, ERTS_REF_THING_SIZE};
 use arinsal_term::{
-    BinaryRef, FloatRef, ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder,
-    TupleRef, ZeroCountMagicBin,
+    ListIter, MagicBin, MagicDestructor, MagicPayload, Term, TermBuilder, ZeroCountMagicBin,
 };
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+
+/// `erts_refc_inc(&bin->intern.refc, 2)`: another count on the same Binary.
+// Port of erts/emulator/beam/erl_nif.c (enif_inspect_iovec), OTP-29.1.1.
+pub(crate) fn handle_clone(handle: *mut c_void) -> *mut c_void {
+    // SAFETY: the incoming handle's count keeps the Binary live through the increment.
+    let copy = unsafe { OwnedBinaryRef::inc_from_header(handle.cast()) };
+    crate::binref::handle_from_owner(copy)
+}
+
+/// `erts_bin_realloc_fnf`: resize the Binary, keeping the old one live on failure.
+// Port of erts/emulator/beam/erl_nif.c (enif_realloc_binary), OTP-29.1.1.
+pub(crate) fn realloc_block(bin: *mut c_void, len: usize) -> *mut c_void {
+    // SAFETY: the caller's ref_bin holds the live Binary for the duration of this call.
+    let view = unsafe { BinaryView::from_header(bin.cast()) };
+    let mut block = BinaryBlock::borrow_from_view(view);
+    if block.realloc_fnf(len).is_err() {
+        return ptr::null_mut();
+    }
+    block.into_raw().cast_mut().cast()
+}
 
 /// `struct enif_tmp_obj_t`: the header of a temporary object, which follows it.
 // Port of erts/emulator/beam/erl_nif.c (struct enif_tmp_obj_t), OTP-29.1.1.
@@ -1088,8 +1109,7 @@ pub(crate) fn slice<'a, T>(p: *const T, n: usize) -> &'a [T] {
 
 /// Head and tail of a list cell. The term's heap is live throughout the NIF call.
 pub(crate) fn cons(t: Term) -> Option<(Term, Term)> {
-    // SAFETY: the term's heap stays live and unmoved for the NIF call.
-    unsafe { t.cons_ref() }
+    Cons::try_from(t).ok().map(Cons::pair)
 }
 
 /// Iterator over the cells of a list term. The term's heap is live throughout the NIF call.
@@ -1098,52 +1118,22 @@ pub(crate) fn list_iter(t: Term) -> ListIter {
     unsafe { ListIter::new(t) }
 }
 
-/// View of a bitstring term. The term's heap is live throughout the NIF call.
-pub(crate) fn binary_view<'a>(t: Term) -> Option<BinaryRef<'a>> {
-    // SAFETY: the term's heap and owner stay live and unmoved for the NIF call.
-    unsafe { t.binary_ref() }
-}
-
-/// Copy an iovec entry into its byte-aligned slot in the fresh common Binary.
-// Port of erts/emulator/beam/erl_nif.c (marshal_iovec_binary), erl_bits.h
-// (copy_binary_to_buffer), and erl_bits.c (erts_copy_bits_fwd), OTP-29.1.1.
+/// Copy a binary into the byte-aligned NIF buffer reserved by the caller.
+// Port of erts/emulator/beam/erl_nif.c (enif_inspect_binary, marshal_iovec_binary),
+// OTP-29.1.1.
 #[inline]
-pub(crate) fn copy_iovec_binary(binary: &BinaryRef<'_>, destination: *mut u8) {
-    let size = binary.bit_len() / 8;
-    if size == 0 {
-        return;
-    }
-    let start = binary.start_bit();
-    let source = &binary.bytes()[start / 8..];
-    let shift = start % 8;
-    // SAFETY: fill's size pass reserved this many bytes at destination in the newly
-    // allocated common Binary. It does not overlap any input and can be uninitialized.
-    // The view holds size bytes starting at start, plus the last partial byte if shifted.
+pub(crate) fn copy_binary_to_buffer(binary: BinRef<'_>, destination: *mut u8) {
+    // SAFETY: the caller reserves bit_len / 8 whole bytes in a fresh, disjoint buffer.
+    // The view spans the source through the end bit, and an empty copy touches neither base.
     unsafe {
-        if shift == 0 {
-            std::ptr::copy_nonoverlapping(source.as_ptr(), destination, size);
-        } else {
-            let mut bits = source[0];
-            for (index, &next) in source[1..=size].iter().enumerate() {
-                destination
-                    .add(index)
-                    .write((bits << shift) | (next >> (8 - shift)));
-                bits = next;
-            }
-        }
+        arinsal_term::raw::copy_binary_to_buffer(
+            destination,
+            0,
+            binary.window(),
+            binary.start_bit(),
+            binary.bit_len(),
+        );
     }
-}
-
-/// View of a float term. The term's heap is live throughout the NIF call.
-pub(crate) fn float_view<'a>(t: Term) -> Option<FloatRef<'a>> {
-    // SAFETY: the term's heap stays live and unmoved for the NIF call.
-    unsafe { t.float_ref() }
-}
-
-/// View of a tuple term. The term's heap is live throughout the NIF call.
-pub(crate) fn tuple_view<'a>(t: Term) -> Option<TupleRef<'a>> {
-    // SAFETY: the term's heap stays live and unmoved for the NIF call.
-    unsafe { t.tuple_ref() }
 }
 
 /// The `size`/`data`/`ref_bin` fields `enif_inspect_binary` writes.

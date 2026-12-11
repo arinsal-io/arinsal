@@ -35,6 +35,36 @@ fn freeing_a_free_mbc_block_aborts() {
 }
 
 #[test]
+fn reallocating_a_free_mbc_block_aborts() {
+    const CHILD: &str = "ARINSAL_TEST_REALLOC_FREE_MBC_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        arinsal_alloc::typed::configure(1, 0);
+        let mut allocator = AllocUtil::new(Strategy::Aoff, AllocUtilOptions::default());
+        let _before = allocator.alloc(128).unwrap();
+        let block = allocator.alloc(128).unwrap();
+        let _after = allocator.alloc(128).unwrap();
+        allocator.free(block);
+        let _result = allocator.realloc(block, 256);
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "alloc_util::reallocating_a_free_mbc_block_aborts",
+        ])
+        .env(CHILD, "1")
+        .output_polled()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(libc::SIGABRT));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Invalid allocated MBC block header"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn bf_and_aobf_allocate_and_coalesce() {
     arinsal_alloc::typed::configure(1, 0);
     for s in [
@@ -60,7 +90,7 @@ fn bf_and_aobf_allocate_and_coalesce() {
         let y = a.alloc(128).unwrap();
         a.free(x);
         a.free(y);
-        a.validate().unwrap();
+        a.validate();
         assert_eq!(a.block_count(), 0);
     }
 }
@@ -85,7 +115,7 @@ fn sbc_threshold_uses_runtime_option() {
     let mut a = AllocUtil::new(Strategy::BestFit, o);
     let x = a.alloc(128).unwrap();
     assert_eq!(carriers(&a).0, 1);
-    a.validate().unwrap();
+    a.validate();
     a.free(x);
     assert_eq!(carriers(&a).0, 0);
 
@@ -114,7 +144,7 @@ fn sbc_realloc_obeys_shrink_move_threshold_and_updates_calls() {
     assert_eq!(allocator.info(false).calls.sys_realloc, 1);
     assert_eq!(allocator.info(false).sbcs.blocks_no(), 1);
     assert_eq!(allocator.info(false).mbcs.blocks_no(), 0);
-    allocator.validate().unwrap();
+    allocator.validate();
     allocator.free(resized);
 }
 #[test]
@@ -133,7 +163,7 @@ fn sbc_mseg_realloc_preserves_payload_and_accounts_resize() {
     allocator.read(resized, 0, &mut bytes).unwrap();
     assert_eq!(bytes, [0x5a, 0xa5]);
     assert_eq!(allocator.info(false).calls.mseg_realloc, 1);
-    allocator.validate().unwrap();
+    allocator.validate();
     allocator.free(resized);
 }
 #[test]
@@ -157,7 +187,7 @@ fn rmbcmt_controls_mbc_shrink_moves() {
     assert_ne!(smaller.id(), old_offset);
     assert_eq!(allocator.info(false).calls.alloc, 3);
     assert_eq!(allocator.info(false).calls.free, 1);
-    allocator.validate().unwrap();
+    allocator.validate();
 }
 #[test]
 fn mbc_main_carrier_uses_sys_alloc_then_mseg_limit_applies() {
@@ -172,7 +202,7 @@ fn mbc_main_carrier_uses_sys_alloc_then_mseg_limit_applies() {
     };
     let mut allocator = AllocUtil::new(Strategy::BestFit, options);
     // erts_alcu_start: the main carrier (CFLG_MAIN_CARRIER) exists before the first alloc.
-    allocator.initialize_main_carrier().unwrap();
+    allocator.initialize_main_carrier();
     let first = allocator.alloc(13_000).unwrap();
     similar_asserts::assert_eq!(carriers(&allocator).2, 1);
     let second = allocator.alloc(13_000).unwrap();
@@ -181,7 +211,7 @@ fn mbc_main_carrier_uses_sys_alloc_then_mseg_limit_applies() {
     similar_asserts::assert_eq!(carriers(&allocator).1, 1);
     similar_asserts::assert_eq!(carriers(&allocator).2, 2);
     assert!(allocator.info(false).calls.mseg_alloc >= 1);
-    allocator.validate().unwrap();
+    allocator.validate();
     allocator.free(first);
     allocator.free(second);
     allocator.free(third);
@@ -227,14 +257,14 @@ fn bestfit_uses_smallest_fit_and_aobf_breaks_ties_by_address() {
     let separator = address.alloc(16).unwrap();
     let higher = address.alloc(500).unwrap();
     let _guard = address.alloc(1000).unwrap();
-    let lower_address = address.allocation_ptr(lower).unwrap() as usize;
+    let lower_address = address.allocation_ptr(lower) as usize;
     address.free(lower);
     address.free(higher);
     let chosen = address.alloc(500).unwrap();
-    let chosen_address = address.allocation_ptr(chosen).unwrap() as usize;
+    let chosen_address = address.allocation_ptr(chosen) as usize;
     assert_eq!(chosen_address, lower_address);
     address.free(separator);
-    address.validate().unwrap();
+    address.validate();
 }
 
 #[test]
@@ -247,24 +277,21 @@ fn literal_allocator_returns_empty_carriers_to_the_reserved_range() {
         .options;
     let mut allocator =
         AllocUtil::new_for_type(Strategy::AddressOrderBestFit, options, "literal_alloc");
-    allocator.initialize_main_carrier().unwrap();
+    allocator.initialize_main_carrier();
 
     let first = allocator.alloc(600 * 1024).unwrap();
     let second = allocator.alloc(600 * 1024).unwrap();
-    let second_ptr = allocator.allocation_ptr(second).unwrap() as usize;
+    let second_ptr = allocator.allocation_ptr(second) as usize;
     assert!(second_ptr >= start && second_ptr < end);
     similar_asserts::assert_eq!(carriers(&allocator).0, 2);
 
     allocator.free(second);
     similar_asserts::assert_eq!(carriers(&allocator).0, 1);
     let reused = allocator.alloc(600 * 1024).unwrap();
-    similar_asserts::assert_eq!(
-        allocator.allocation_ptr(reused).unwrap() as usize,
-        second_ptr
-    );
+    similar_asserts::assert_eq!(allocator.allocation_ptr(reused) as usize, second_ptr);
     allocator.free(reused);
     allocator.free(first);
-    allocator.validate().unwrap();
+    allocator.validate();
     allocator.stop();
 }
 
@@ -291,7 +318,7 @@ fn afit_selects_the_largest_block_at_the_free_list_head() {
     let reused = allocator.alloc(512).unwrap();
     assert_eq!(reused.id() as usize, large_offset);
     assert_eq!(allocator.info(false).mbcs.carriers, 1);
-    allocator.validate().unwrap();
+    allocator.validate();
 }
 
 #[test]
@@ -319,7 +346,7 @@ fn goodfit_searches_the_requested_bucket_then_larger_buckets() {
         allocator.choose_free(400 + std::mem::size_of::<usize>()),
         Some(fitting_offset)
     );
-    allocator.validate().unwrap();
+    allocator.validate();
 }
 #[test]
 fn payload_bounds_and_realloc() {
@@ -331,7 +358,7 @@ fn payload_bounds_and_realloc() {
     let mut b = [0; 3];
     a.read(y, 0, &mut b).unwrap();
     assert_eq!(b, [1, 2, 3]);
-    a.validate().unwrap();
+    a.validate();
 }
 #[test]
 fn info_reports_mbc_sbc_and_per_instance_calls() {
@@ -345,7 +372,7 @@ fn info_reports_mbc_sbc_and_per_instance_calls() {
     };
     let mut allocator = AllocUtil::new(Strategy::BestFit, options);
     // erts_alcu_start: the main carrier (CFLG_MAIN_CARRIER) exists before the first alloc.
-    allocator.initialize_main_carrier().unwrap();
+    allocator.initialize_main_carrier();
     let mbc_block = allocator.alloc(32).unwrap();
     let sbc_block = allocator.alloc(512).unwrap();
     let info = allocator.info(false);
@@ -425,7 +452,7 @@ fn aoff_block_orders_follow_the_strategy() {
         let picked = allocator.alloc(90).unwrap();
         let expected = if best_fit_block { small } else { large };
         assert_eq!(picked.id(), expected.id(), "{strategy:?}");
-        allocator.validate().unwrap();
+        allocator.validate();
     }
 }
 
@@ -517,12 +544,7 @@ fn randomized_operations_preserve_allocator_invariants() {
                         live.push(Some(allocation));
                     }
                 }
-                prop_assert!(
-                    allocator.validate().is_ok(),
-                    "strategy={strategy:?}, op_index={operation_index}, op={op}, size={raw_size}, free_root={}, error={:?}",
-                    allocator.free_root.get(),
-                    allocator.validate().err(),
-                );
+                allocator.validate();
                 prop_assert_eq!(allocator.block_count(), live.iter().filter(|a| a.is_some()).count());
             }
         }
@@ -569,16 +591,13 @@ fn many_blocks_keep_tree_invariants_for_tree_strategies() {
                 allocator.free(live.swap_remove(index));
             }
             if step % 25 == 0 {
-                assert!(
-                    allocator.validate().is_ok(),
-                    "{strategy:?} invalid after step {step}"
-                );
+                allocator.validate();
             }
         }
         for allocation in live {
             allocator.free(allocation);
         }
-        assert!(allocator.validate().is_ok(), "{strategy:?} invalid at end");
+        allocator.validate();
     }
 }
 
@@ -726,7 +745,7 @@ fn otp_header_layout_matches_arm64_abi() {
         assert_eq!(erts_alcu_test(IS_MBC_FIRST_BLK, allctr, blk), 1);
         assert_eq!(erts_alcu_test(BLK_TO_MBC, blk, 0), crr);
         a.free(first);
-        a.validate().unwrap();
+        a.validate();
     }
     // SBC_HEADER_SIZE: UNIT_CEILING(offsetof(Carrier_t, cpool) + ABLK_HDR_SZ) - ABLK_HDR_SZ.
     let mut a = AllocUtil::new(
@@ -771,6 +790,6 @@ fn aoff_carrier_header_holds_block_root_and_order() {
         assert_ne!(erts_aoffalc_test(RBT_ROOT, allctr, 64), 0);
         a.free(first);
         a.free(second);
-        a.validate().unwrap();
+        a.validate();
     }
 }

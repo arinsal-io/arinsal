@@ -91,7 +91,7 @@ fn digests(program: &Path, files: &BTreeMap<String, PathBuf>) -> BTreeMap<String
         let ops = listing_ops(&String::from_utf8_lossy(&listing));
         digests.insert(name.clone(), listing_digest(&ops));
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     digests
 }
 
@@ -231,7 +231,7 @@ fn loaded_stdlib_map_patterns_have_no_has_map_fields_specific_op() {
             "{module} retains a has_map_fields op"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// Per function with an `i_func_info`: whether it is padded with `i_nif_padding`.
@@ -477,7 +477,7 @@ fn otp29_jit_specific_op_names_and_argument_types() {
             eprintln!("{module}: {} instructions as erts", ours.len());
         }
     }
-    let _ = std::fs::remove_dir_all(&ours);
-    let _ = std::fs::remove_dir_all(&theirs);
+    drop(std::fs::remove_dir_all(&ours));
+    drop(std::fs::remove_dir_all(&theirs));
     assert!(failures.is_empty(), "differ from erts: {failures:?}");
 }

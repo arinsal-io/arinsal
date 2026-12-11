@@ -103,7 +103,7 @@ fn no_line_info_module_compiles_fully_native_and_matches_otp() {
         .find_map(|line| line.strip_prefix("RESULT:"))
         .expect("child prints the scheduled result");
     assert_eq!(actual, expected);
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn native_try_end_keeps_success_value_for_fun_call() {
         .find_map(|line| line.strip_prefix("RESULT:"))
         .expect("child prints the try-end result");
     assert_eq!(actual, expected);
-    let _ = std::fs::remove_file(path);
+    drop(std::fs::remove_file(path));
 }
 
 #[test]
@@ -329,7 +329,7 @@ fn native_tail_export_transitions_preserve_cp_only_frames() {
         "child stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -426,7 +426,7 @@ fn native_tail_fun_returns_preserve_recursive_y_frames() {
         "child stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -638,7 +638,7 @@ fn native_boolean_bifs_keep_tagged_comparison_results() {
         "child stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -723,7 +723,7 @@ fn inet_udp_open_trace_matches_otp_with_native_open() {
         "native child stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -795,7 +795,7 @@ fn unaligned_binary_order_matches_otp() {
         "BeamAsm run did not return ok"
     );
     assert_eq!(emitted_function_count(&dir, MODULE), 3);
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -1402,7 +1402,7 @@ fn native_send_matches_otp_for_names_ports_and_tracing() {
         other => panic!("reference call failed: {other:?}"),
     };
     assert_eq!(native, expected, "BeamAsm send must match OTP");
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -1462,7 +1462,7 @@ fn native_node_instruction_matches_otp() {
     };
     let native = run_child();
     assert_eq!(native, expected, "BeamAsm node result must match OTP");
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -1525,7 +1525,7 @@ fn native_build_stacktrace_matches_otp() {
     };
     let native = run_child();
     assert_eq!(native, expected, "BeamAsm stacktrace must match OTP");
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -1595,7 +1595,7 @@ fn native_spawn_entry_catch_preserves_arguments_after_throw() {
         .expect("child prints the caught result")
         .to_owned();
     assert_eq!(actual, expected);
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -1666,7 +1666,7 @@ fn native_body_recursion_grows_a_minimum_heap_before_stack_collision() {
         .find_map(|line| line.strip_prefix("RESULT:"))
         .expect("child prints the native result");
     assert_eq!(actual, expected);
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }
 
 #[test]
@@ -1729,5 +1729,5 @@ fn native_large_bif_result_keeps_the_heap_redzone_before_a_fun_call() {
         .find_map(|line| line.strip_prefix("RESULT:"))
         .expect("child prints the large-BIF result");
     assert_eq!(actual, expected);
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }

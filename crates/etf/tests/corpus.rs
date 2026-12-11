@@ -1,4 +1,5 @@
 use arinsal_etf::{DecodeError, EncodeOptions, OwnedTerm, decode, decode_prefix, encode};
+use similar_asserts::assert_eq;
 use std::process::Command;
 
 fn next<'a>(bytes: &mut &'a [u8], n: usize) -> &'a [u8] {
@@ -84,7 +85,7 @@ fn malformed_never_panics() {
     ];
     for term in terms {
         for n in 0..=term.len() {
-            let _ = decode(&term[..n]);
+            drop(decode(&term[..n]));
         }
     }
     let mut seed = 1_u64;
@@ -97,7 +98,7 @@ fn malformed_never_panics() {
                 seed ^= seed << 17;
                 bytes.push(seed as u8);
             }
-            let _ = decode(&bytes);
+            drop(decode(&bytes));
         }
     }
 }

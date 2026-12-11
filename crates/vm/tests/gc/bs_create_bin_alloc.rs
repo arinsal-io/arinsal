@@ -106,7 +106,7 @@ fn bs_create_bin_helpers_reserve_the_alloc_words() {
         .env(CHILD, &path)
         .output_polled()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
         output.status.success(),

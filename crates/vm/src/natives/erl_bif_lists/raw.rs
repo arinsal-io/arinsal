@@ -524,11 +524,11 @@ pub(super) fn reverse_onheap_loop(
         // process young heap.
         unsafe {
             let head = pair.read();
-            let next = pair.add(1).read();
+            let next = pair.add(1).cast::<Term>().read();
             alloc_top.write(head);
             alloc_top.add(1).write(tail.tagged_word());
-            tail = crate::native_hooks::from_raw(alloc_top.wrapping_byte_add(1) as u64);
-            list = crate::native_hooks::from_raw(next);
+            tail = arinsal_term::raw::make_list(alloc_top);
+            list = next;
             alloc_top = alloc_top.add(2);
         }
     }
@@ -542,7 +542,7 @@ pub(super) fn reverse_lookahead_loop(mut lookahead: Term, mut cells_left: usize)
     while cells_left != 0 && (lookahead.tagged_word() & 2) == 0 {
         let pair = (lookahead.tagged_word() - 1) as *const u64;
         // SAFETY: `lookahead` is a live cons cell (`TAG_PRIMARY_LIST = 1`, bit 1 clear).
-        lookahead = crate::native_hooks::from_raw(unsafe { pair.add(1).read() });
+        lookahead = unsafe { pair.add(1).cast::<Term>().read() };
         cells_left -= 1;
     }
     (lookahead, cells_left)
@@ -568,11 +568,11 @@ pub(super) fn reverse_alloc_loop(
         // `[alloc_start, alloc_end)`, and `alloc_top < alloc_end` reserves two words.
         unsafe {
             let head = pair.read();
-            let next = pair.add(1).read();
+            let next = pair.add(1).cast::<Term>().read();
             alloc_top.write(head);
             alloc_top.add(1).write(tail.tagged_word());
-            tail = crate::native_hooks::from_raw(alloc_top.wrapping_byte_add(1) as u64);
-            list = crate::native_hooks::from_raw(next);
+            tail = arinsal_term::raw::make_list(alloc_top);
+            list = next;
             alloc_top = alloc_top.add(2);
         }
         debug_assert!(is_list(list) || list == Term::NIL);

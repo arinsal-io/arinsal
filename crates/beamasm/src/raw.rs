@@ -2,6 +2,8 @@
 //! `beam_jit_common.cpp`, and the ARM `instr_*.cpp` / `process_main.cpp` sources.
 //! Raw declarations used by AArch64 BeamAsm.
 
+use arinsal_term::Term;
+
 /// `erts_atomic32_t the_active_code_index` (code_ix.c).
 pub use arinsal_term::code_ix::the_active_code_index;
 
@@ -26,7 +28,7 @@ unsafe extern "C" {
     pub safe fn beam_jit_load_nif(
         c_p: *mut crate::ProcessHeader,
         instruction: usize,
-        registers: *mut u64,
+        registers: *mut Term,
     ) -> crate::common::beam_jit_common_hpp::BeamJitNifLoadRet;
 }
 const _: crate::common::beam_jit_common_hpp::BeamJitLoadNifFn = beam_jit_load_nif;
@@ -36,7 +38,7 @@ const _: crate::common::beam_jit_common_hpp::BeamJitLoadNifFn = beam_jit_load_ni
 unsafe extern "C" {
     /// `ErtsCodePtr get_on_load_address(Process *, Eterm)`: the module's on_load code, or
     /// null with `freason` BADARG.
-    pub safe fn get_on_load_address(c_p: *mut crate::ProcessHeader, module: u64) -> usize;
+    pub safe fn get_on_load_address(c_p: *mut crate::ProcessHeader, module: Term) -> usize;
 }
 const _: crate::common::beam_jit_common_hpp::GetOnLoadAddressFn = get_on_load_address;
 
@@ -46,12 +48,16 @@ const _: crate::common::beam_jit_common_hpp::GetOnLoadAddressFn = get_on_load_ad
 // names and C signatures, the same symbols the x86 backend links (x86/rt.rs).
 unsafe extern "C" {
     /// `Eterm erl_is_function(Process *p, Eterm term, Eterm arity)` (erl_bif_op.h).
-    pub safe fn erl_is_function(c_p: *mut crate::ProcessHeader, term: u64, arity: u64) -> u64;
+    pub safe fn erl_is_function(
+        c_p: *mut crate::ProcessHeader,
+        term: arinsal_term::Term,
+        arity: arinsal_term::Term,
+    ) -> arinsal_term::Term;
     /// `Eterm get_map_element(Eterm map, Eterm key)` (beam_common.h): the value, or
     /// THE_NON_VALUE.
-    pub safe fn get_map_element(map: u64, key: u64) -> u64;
+    pub safe fn get_map_element(map: Term, key: Term) -> Term;
     /// `Eterm get_map_element_hash(Eterm map, Eterm key, erts_ihash_t hx)` (beam_common.h).
-    pub safe fn get_map_element_hash(map: u64, key: u64, hash: u64) -> u64;
+    pub safe fn get_map_element_hash(map: Term, key: Term, hash: u64) -> Term;
     /// `const Export *apply(Process *p, Eterm *reg, ErtsCodePtr I, Uint flags)`
     /// (beam_common.h); the export address, or null after setting the process exception.
     pub safe fn apply(
@@ -101,7 +107,7 @@ const _: crate::common::beam_jit_common_hpp::ErtsHibernateFn = erts_hibernate;
 // `runtime_call<..., erts_do_exit_process>`, `erts_continue_exit_process`), OTP-29.1.1.
 unsafe extern "C" {
     /// `void erts_do_exit_process(Process *p, Eterm reason)` (erl_process.c).
-    pub safe fn erts_do_exit_process(c_p: *mut crate::ProcessHeader, reason: u64);
+    pub safe fn erts_do_exit_process(c_p: *mut crate::ProcessHeader, reason: Term);
     /// `void erts_continue_exit_process(Process *p)` (erl_process.c).
     pub safe fn erts_continue_exit_process(c_p: *mut crate::ProcessHeader);
 }
@@ -116,22 +122,22 @@ unsafe extern "C" {
     pub safe fn erts_trace_return(
         c_p: *mut crate::ProcessHeader,
         mfa: *mut arinsal_term::ErtsCodeMfa,
-        value: u64,
-        tracer: u64,
-        session_id: u64,
+        value: Term,
+        tracer: Term,
+        session_id: Term,
     );
     /// `void erts_call_trace_return(Process *, const ErtsCodeInfo *, Eterm, Eterm)`
     /// (beam_bp.c).
     pub safe fn erts_call_trace_return(
         c_p: *mut crate::ProcessHeader,
         prev_info: *const core::ffi::c_void,
-        bp_flags: u64,
-        session_id: u64,
+        bp_flags: Term,
+        session_id: Term,
     );
     /// `void beam_jit_return_to_trace(Process *, Eterm, Eterm *)` (beam_jit_common.cpp).
     pub safe fn beam_jit_return_to_trace(
         c_p: *mut crate::ProcessHeader,
-        session_id: u64,
+        session_id: Term,
         frame: *mut u64,
     );
 }
@@ -239,7 +245,7 @@ unsafe extern "C" {
         sign: u64,
         low: u64,
         high: u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
 }
 const _: crate::common::beam_jit_common_hpp::ErtsMixedPlusFn = erts_mixed_plus;
 const _: crate::common::beam_jit_common_hpp::ErtsMixedMinusFn = erts_mixed_minus;
@@ -261,31 +267,34 @@ const _: crate::common::beam_jit_common_hpp::BeamJitInt128ToBigFn = beam_jit_int
 // with the original runtime names and argument order.
 unsafe extern "C" {
     /// `ErlSubBits *erts_bs_start_match_3(Process *, Eterm)`.
-    pub safe fn erts_bs_start_match_3(c_p: *mut crate::ProcessHeader, value: u64) -> *mut u64;
+    pub safe fn erts_bs_start_match_3(
+        c_p: *mut crate::ProcessHeader,
+        value: arinsal_term::Term,
+    ) -> *mut u64;
     /// `Eterm erts_bs_get_integer_2(Process *, Uint, unsigned, ErlSubBits *)`.
     pub safe fn erts_bs_get_integer_2(
         c_p: *mut crate::ProcessHeader,
         num_bits: u64,
         flags: u32,
         sub_bits: *mut u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `Eterm erts_bs_get_binary_2(Process *, Uint, ErlSubBits *)`.
     pub safe fn erts_bs_get_binary_2(
         c_p: *mut crate::ProcessHeader,
         num_bits: u64,
         sub_bits: *mut u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `Eterm erts_bs_get_float_2(Process *, Uint, unsigned, ErlSubBits *)`.
     pub safe fn erts_bs_get_float_2(
         c_p: *mut crate::ProcessHeader,
         num_bits: u64,
         flags: u32,
         sub_bits: *mut u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `Eterm erts_bs_get_utf8(ErlSubBits *)`.
-    pub safe fn erts_bs_get_utf8(sub_bits: *mut u64) -> u64;
+    pub safe fn erts_bs_get_utf8(sub_bits: *mut u64) -> arinsal_term::Term;
     /// `Eterm erts_bs_get_utf16(ErlSubBits *, Uint)`.
-    pub safe fn erts_bs_get_utf16(sub_bits: *mut u64, flags: u64) -> u64;
+    pub safe fn erts_bs_get_utf16(sub_bits: *mut u64, flags: u64) -> arinsal_term::Term;
     /// `Eterm erts_build_sub_bitstring(Eterm **, Eterm, const BinRef *, const byte *, Uint, Uint)`.
     pub safe fn erts_build_sub_bitstring(
         hp: *mut *mut u64,
@@ -294,7 +303,7 @@ unsafe extern "C" {
         base: *const u8,
         offset: u64,
         size: u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `int erts_cmp_bits(const byte *, Uint, const byte *, Uint, Uint)`.
     pub safe fn erts_cmp_bits(
         a: *const u8,
@@ -306,21 +315,21 @@ unsafe extern "C" {
     /// `Eterm beam_jit_bs_get_integer(Process *, Eterm *, Eterm, Uint, Uint, Uint)`.
     pub safe fn beam_jit_bs_get_integer(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
-        context: u64,
+        reg: *mut arinsal_term::Term,
+        context: arinsal_term::Term,
         flags: u64,
         size: u64,
         live: u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `Eterm beam_jit_bs_init_bits(Process *, Eterm *, ErlBitsState *, Uint, Uint, unsigned)`.
     pub safe fn beam_jit_bs_init_bits(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
+        reg: *mut arinsal_term::Term,
         ebs: *mut u64,
         num_bits: u64,
         alloc: u64,
         live: u32,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `void beam_jit_bs_construct_fail_info(Process *, Uint, Eterm, Eterm)`.
     pub safe fn beam_jit_bs_construct_fail_info(
         c_p: *mut crate::ProcessHeader,
@@ -329,29 +338,40 @@ unsafe extern "C" {
         arg1: arinsal_term::Term,
     );
     /// `Sint beam_jit_bs_bit_size(Eterm)`; `-1` means the term is not a bitstring.
-    pub safe fn beam_jit_bs_bit_size(term: u64) -> i64;
+    pub safe fn beam_jit_bs_bit_size(term: arinsal_term::Term) -> i64;
     /// `Eterm erts_bs_append_checked(Process *, Eterm *, Uint, Uint, Uint, Uint)`.
     pub safe fn erts_bs_append_checked(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
+        reg: *mut arinsal_term::Term,
         live: u64,
         build_size_in_bits: u64,
         extra_words: u64,
         unit: u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `Eterm erts_bs_private_append_checked(ErlBitsState *, Process *, Eterm, Uint)`.
     pub safe fn erts_bs_private_append_checked(
         ebs: *mut u64,
         c_p: *mut crate::ProcessHeader,
-        bin: u64,
+        bin: arinsal_term::Term,
         extra_bits: u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `Eterm erts_bs_init_writable(Process *, Eterm)`.
-    pub safe fn erts_bs_init_writable(c_p: *mut crate::ProcessHeader, size: u64) -> u64;
+    pub safe fn erts_bs_init_writable(
+        c_p: *mut crate::ProcessHeader,
+        size: arinsal_term::Term,
+    ) -> arinsal_term::Term;
     /// `int erts_bs_put_integer_be(ErlBitsState *, Eterm, Uint)`.
-    pub safe fn erts_bs_put_integer_be(ebs: *mut u64, value: u64, num_bits: u64) -> i32;
+    pub safe fn erts_bs_put_integer_be(
+        ebs: *mut u64,
+        value: arinsal_term::Term,
+        num_bits: u64,
+    ) -> i32;
     /// `int erts_bs_put_integer_le(ErlBitsState *, Eterm, Uint)`.
-    pub safe fn erts_bs_put_integer_le(ebs: *mut u64, value: u64, num_bits: u64) -> i32;
+    pub safe fn erts_bs_put_integer_le(
+        ebs: *mut u64,
+        value: arinsal_term::Term,
+        num_bits: u64,
+    ) -> i32;
     /// `int erts_bs_put_binary(ErlBitsState *, Process *, Eterm, Uint)`.
     pub safe fn erts_bs_put_binary(
         ebs: *mut u64,
@@ -381,7 +401,7 @@ unsafe extern "C" {
         flags: i32,
     ) -> arinsal_term::Term;
     /// `int erts_bs_put_utf16(ErlBitsState *, Eterm, Uint)`.
-    pub safe fn erts_bs_put_utf16(ebs: *mut u64, value: u64, flags: u64) -> i32;
+    pub safe fn erts_bs_put_utf16(ebs: *mut u64, value: arinsal_term::Term, flags: u64) -> i32;
     /// `void erts_bs_put_string(ErlBitsState *, byte *, Uint)`.
     pub safe fn erts_bs_put_string(ebs: *mut u64, source: *const u8, num_bytes: u64);
 }
@@ -418,27 +438,27 @@ unsafe extern "C" {
     /// `Eterm erts_gc_new_map(Process *, Eterm *, Uint, Uint, const Eterm *)`.
     pub safe fn erts_gc_new_map(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
+        reg: *mut Term,
         live: u64,
         n: u64,
-        data: *const u64,
-    ) -> u64;
+        data: *const Term,
+    ) -> Term;
     /// `Eterm erts_gc_update_map_assoc(Process *, Eterm *, Uint, Uint, const Eterm *)`.
     pub safe fn erts_gc_update_map_assoc(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
+        reg: *mut Term,
         live: u64,
         n: u64,
-        data: *const u64,
-    ) -> u64;
+        data: *const Term,
+    ) -> Term;
     /// `Eterm erts_gc_update_map_exact(Process *, Eterm *, Uint, Uint, const Eterm *)`.
     pub safe fn erts_gc_update_map_exact(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
+        reg: *mut Term,
         live: u64,
         n: u64,
-        data: *const u64,
-    ) -> u64;
+        data: *const Term,
+    ) -> Term;
     /// `Uint beam_jit_get_map_elements(Eterm, Eterm *, Eterm *, Uint, Eterm *)`.
     pub safe fn beam_jit_get_map_elements(
         map: arinsal_term::Term,
@@ -477,52 +497,52 @@ unsafe extern "C" {
     /// `bool erl_get_record_elements(Process *, Eterm *, Eterm, Uint, const Eterm *)`.
     pub safe fn erl_get_record_elements(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
-        source: u64,
+        reg: *mut Term,
+        source: Term,
         count: usize,
-        elements: *const u64,
+        elements: *const Term,
     ) -> bool;
     /// `Eterm erl_create_local_native_record(Process *, Eterm *, Eterm, Uint, Uint, const Eterm *)`.
     pub safe fn erl_create_local_native_record(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
-        definition: u64,
-        live: u64,
+        reg: *mut Term,
+        definition: Term,
+        live: usize,
         count: usize,
-        elements: *const u64,
-    ) -> u64;
+        elements: *const Term,
+    ) -> Term;
     /// `Eterm erl_create_native_record(Process *, Eterm *, Eterm, Uint, Uint, const Eterm *)`.
     pub safe fn erl_create_native_record(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
-        definition_id: u64,
-        live: u64,
+        reg: *mut Term,
+        definition_id: Term,
+        live: usize,
         count: usize,
-        elements: *const u64,
-    ) -> u64;
+        elements: *const Term,
+    ) -> Term;
     /// `Eterm erl_update_native_record(Process *, Eterm *, Eterm, Uint, Uint, const Eterm *)`.
     pub safe fn erl_update_native_record(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
-        source: u64,
-        live: u64,
+        reg: *mut Term,
+        source: Term,
+        live: usize,
         count: usize,
-        elements: *const u64,
-    ) -> u64;
+        elements: *const Term,
+    ) -> Term;
     /// `Eterm erl_get_local_record_field(Process *, Eterm, Eterm, Eterm)`.
     pub safe fn erl_get_local_record_field(
         c_p: *mut crate::ProcessHeader,
-        source: u64,
-        definition_id: u64,
-        name: u64,
-    ) -> u64;
+        source: Term,
+        definition_id: Term,
+        name: Term,
+    ) -> Term;
     /// `Eterm erl_get_record_field(Process *, Eterm, Eterm, Eterm)`.
     pub safe fn erl_get_record_field(
         c_p: *mut crate::ProcessHeader,
-        source: u64,
-        definition_id: u64,
-        name: u64,
-    ) -> u64;
+        source: Term,
+        definition_id: Term,
+        name: Term,
+    ) -> Term;
 }
 const _: crate::common::beam_jit_common_hpp::ErlGetRecordElementsFn = erl_get_record_elements;
 const _: crate::common::beam_jit_common_hpp::ErlCreateLocalNativeRecordFn =
@@ -537,17 +557,20 @@ const _: crate::common::beam_jit_common_hpp::ErlGetRecordFieldFn = erl_get_recor
 // by address. The VM defines them with these erts names, the symbols x86 (x86/rt.rs) links.
 unsafe extern "C" {
     /// `Eterm erts_msgq_recv_marker_insert(Process *c_p)` (erl_proc_sig_queue.h).
-    pub safe fn erts_msgq_recv_marker_insert(c_p: *mut crate::ProcessHeader) -> u64;
+    pub safe fn erts_msgq_recv_marker_insert(c_p: *mut crate::ProcessHeader) -> arinsal_term::Term;
     /// `void erts_msgq_recv_marker_bind(Process *c_p, Eterm insert_id, Eterm bind_id)`.
     pub safe fn erts_msgq_recv_marker_bind(
         c_p: *mut crate::ProcessHeader,
-        insert_id: u64,
-        bind_id: u64,
+        insert_id: arinsal_term::Term,
+        bind_id: arinsal_term::Term,
     );
     /// `void erts_msgq_recv_marker_clear(Process *c_p, Eterm id)`.
-    pub safe fn erts_msgq_recv_marker_clear(c_p: *mut crate::ProcessHeader, id: u64);
+    pub safe fn erts_msgq_recv_marker_clear(c_p: *mut crate::ProcessHeader, id: arinsal_term::Term);
     /// `void erts_msgq_recv_marker_set_save(Process *c_p, Eterm id)`.
-    pub safe fn erts_msgq_recv_marker_set_save(c_p: *mut crate::ProcessHeader, id: u64);
+    pub safe fn erts_msgq_recv_marker_set_save(
+        c_p: *mut crate::ProcessHeader,
+        id: arinsal_term::Term,
+    );
     /// `void erts_msgq_set_save_next(Process *c_p)`.
     pub safe fn erts_msgq_set_save_next(c_p: *mut crate::ProcessHeader);
     /// `Sint32 beam_jit_remove_message(Process *c_p, Sint32 FCALLS, Eterm *HTOP, Eterm *E,
@@ -565,7 +588,7 @@ unsafe extern "C" {
     /// ErtsCodePtr next)`: `RET_next` 0, `RET_wait` 1, `RET_badarg` 2.
     pub safe fn beam_jit_wait_timeout(
         c_p: *mut crate::ProcessHeader,
-        timeout_value: u64,
+        timeout_value: Term,
         next: arinsal_term::ErtsCodePtr,
     ) -> i32;
     /// `void beam_jit_timeout(Process *c_p)` (beam_jit_common.hpp).
@@ -622,17 +645,17 @@ unsafe extern "C" {
     /// Eterm fun_thing, ErtsCodeIndex code_ix)`. `Export` crosses as an address.
     pub safe fn beam_jit_handle_unloaded_fun(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
+        reg: *mut Term,
         arity: i32,
-        fun_thing: u64,
+        fun_thing: Term,
         code_ix: u32,
     ) -> usize;
     /// `Eterm beam_jit_build_argument_list(Process *c_p, const Eterm *regs, int arity)`.
     pub safe fn beam_jit_build_argument_list(
         c_p: *mut crate::ProcessHeader,
-        regs: *const u64,
+        regs: *const Term,
         arity: i32,
-    ) -> u64;
+    ) -> Term;
 }
 const _: crate::common::beam_jit_common_hpp::BeamJitHandleUnloadedFunFn =
     beam_jit_handle_unloaded_fun;
@@ -653,7 +676,7 @@ unsafe extern "C" {
         bif_mfa: *const arinsal_term::ErtsCodeMfa,
     ) -> usize;
     /// `void erts_sanitize_freason(Process *c_p, Eterm exc)` (beam_common.h).
-    pub safe fn erts_sanitize_freason(c_p: *mut crate::ProcessHeader, exc: u64);
+    pub safe fn erts_sanitize_freason(c_p: *mut crate::ProcessHeader, exc: Term);
     /// `void save_calls(Process *p, const Export *)` (erl_trace.h), called by
     /// `dispatch_save_calls_export`. `Export` crosses as an address.
     pub safe fn save_calls(c_p: *mut crate::ProcessHeader, export: usize);
@@ -670,7 +693,7 @@ unsafe extern "C" {
     /// `int eq(Eterm, Eterm)` (utils.c): non-zero when the terms are exactly equal, called by
     /// `bif_is_eq_exact_shared`, `bif_is_ne_exact_shared` and the general path of
     /// `is_eq_exact` / `is_ne_exact`. A byte-test binary defines its own under this name.
-    pub safe fn eq(a: u64, b: u64) -> i32;
+    pub safe fn eq(a: arinsal_term::Term, b: arinsal_term::Term) -> i32;
     /// `int erts_cmp_atoms(Eterm, Eterm)` (erl_utils.h), called by `arith_compare_shared`.
     pub safe fn erts_cmp_atoms(a: arinsal_term::Term, b: arinsal_term::Term) -> i32;
     /// `Sint erts_cmp_compound(Eterm, Eterm, int exact, int eq_only)` (utils.c), called by
@@ -712,18 +735,18 @@ unsafe extern "C" {
     pub safe fn call_error_handler(
         c_p: *mut crate::ProcessHeader,
         mfa: *const arinsal_term::ErtsCodeMfa,
-        reg: *mut u64,
-        func: u64,
+        reg: *mut Term,
+        func: Term,
     ) -> usize;
     /// `Eterm beam_jit_call_nif(Process *c_p, ErtsCodePtr I, Eterm *reg, BeamJitNifF *fp,
     /// struct erl_module_nif *NifMod)`, called by `call_nif_shared`.
     pub safe fn beam_jit_call_nif(
         c_p: *mut crate::ProcessHeader,
         i: usize,
-        reg: *mut u64,
+        reg: *mut Term,
         fp: usize,
         nif_mod: usize,
-    ) -> u64;
+    ) -> Term;
     /// `Eterm beam_jit_call_bif(Process *c_p, Eterm *reg, ErtsCodePtr I, ErtsBifFunc vbf,
     /// Uint arity)`, called by `call_bif_shared`.
     pub safe fn beam_jit_call_bif(
@@ -735,7 +758,11 @@ unsafe extern "C" {
     ) -> arinsal_term::Term;
     /// `Eterm add_stacktrace(Process *c_p, Eterm Value, Eterm exc)`, called by
     /// `catch_end_shared`. A byte-test binary defines its own under this name.
-    pub safe fn add_stacktrace(c_p: *mut crate::ProcessHeader, value: u64, exception: u64) -> u64;
+    pub safe fn add_stacktrace(
+        c_p: *mut crate::ProcessHeader,
+        value: Term,
+        exception: Term,
+    ) -> Term;
     /// `ErtsCodePtr erts_call_nif_early(Process *c_p, const ErtsCodeInfo *ci)`, called by
     /// `call_nif_early`.
     pub safe fn erts_call_nif_early(
@@ -852,9 +879,16 @@ pub fn beam_catches_cons_nil(cp: usize, cdr: u32) -> u32 {
 #[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     /// `Eterm erts_pd_hash_get(Process *p, Eterm id)`.
-    pub safe fn erts_pd_hash_get(c_p: *mut crate::ProcessHeader, id: u64) -> u64;
+    pub safe fn erts_pd_hash_get(
+        c_p: *mut crate::ProcessHeader,
+        id: arinsal_term::Term,
+    ) -> arinsal_term::Term;
     /// `Eterm erts_pd_hash_get_with_hx(Process *p, erts_ihash_t hx, Eterm id)`.
-    pub safe fn erts_pd_hash_get_with_hx(c_p: *mut crate::ProcessHeader, hx: u64, id: u64) -> u64;
+    pub safe fn erts_pd_hash_get_with_hx(
+        c_p: *mut crate::ProcessHeader,
+        hx: u64,
+        id: arinsal_term::Term,
+    ) -> arinsal_term::Term;
     /// `int raw_raise(Eterm stacktrace, Eterm exc_class, Eterm value, Process *c_p)`.
     pub safe fn raw_raise(
         trace: arinsal_term::Term,
@@ -868,7 +902,7 @@ unsafe extern "C" {
         exc: arinsal_term::Term,
     ) -> arinsal_term::Term;
     /// `int big_to_double(Eterm x, double *resp)`.
-    pub safe fn big_to_double(x: u64, resp: *mut f64) -> i32;
+    pub safe fn big_to_double(x: arinsal_term::Term, resp: *mut f64) -> i32;
     /// `static void i_emit_nyi(char *msg)` (arm/beam_asm_module.cpp:433-435): halts the
     /// emulator with `NYI: <msg>`. erts defines it static around `erts_exit`, which belongs to
     /// the VM, so the VM defines it.

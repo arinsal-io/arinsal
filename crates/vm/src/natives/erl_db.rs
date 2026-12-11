@@ -18,6 +18,7 @@ use crate::proc_create::EtsInsert;
 use crate::{ErtsSchedulerData, Pid};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
+use arinsal_term::raw::{Cons, Tuple2};
 use arinsal_term::{ErtsCodePtr, MagicBin, Term, TermBuilder, TermKind, atoms};
 use std::sync::atomic::Ordering as AtomicOrdering;
 
@@ -1971,11 +1972,11 @@ pub(crate) extern "C" fn ets_info_1(
     let [arg1] = bif_args::<1>(reg);
     crate::erts_proc_sched_data(p, |p, esdp| {
         // After the trap of a decentralized table the argument is `{SnapshotResult, Table}`.
-        // SAFETY: the argument is in the caller's live process heap.
-        let (table, snapshot) = match unsafe { arg1.tuple_ref() } {
-            Some(pair) if pair.len() == 2 => {
-                match crate::raw::ets::snapshot_result_of(pair.get(0).unwrap()) {
-                    Some(counters) => (pair.get(1).unwrap(), Some(counters)),
+        let (table, snapshot) = match Tuple2::try_from(arg1) {
+            Ok(pair) => {
+                let (snapshot, table) = pair.pair();
+                match crate::raw::ets::snapshot_result_of(snapshot) {
+                    Some(counters) => (table, Some(counters)),
                     None => (arg1, None),
                 }
             }
@@ -2925,8 +2926,8 @@ pub(crate) extern "C" fn ets_reverse_3(
     let mut max_iter = REVERSE_CELLS;
     let mut list = a1;
     let mut result = a2;
-    // SAFETY: the lists are terms of the running process's live heap.
-    while let Some((head, tail)) = unsafe { list.cons_ref() } {
+    while let Ok(cell) = Cons::try_from(list) {
+        let (head, tail) = cell.pair();
         max_iter -= 1;
         if max_iter == 0 {
             crate::natives::bif::bump_all_reds(p);

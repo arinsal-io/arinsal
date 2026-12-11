@@ -3,13 +3,14 @@
 //! is now first on the code path.
 
 use arinsal_difftest::child::CommandExt as _;
+use similar_asserts::assert_eq;
 
 #[test]
 fn deleted_module_autoloads_replacement() {
     let root = std::env::temp_dir().join(format!("mix_loop3_reload_{}", std::process::id()));
     let first = root.join("v1");
     let second = root.join("v2");
-    let _ = std::fs::remove_dir_all(&root);
+    drop(std::fs::remove_dir_all(&root));
     std::fs::create_dir_all(&first).unwrap();
     std::fs::create_dir_all(&second).unwrap();
     let source =
@@ -80,7 +81,7 @@ fn deleted_module_autoloads_replacement() {
             break status;
         }
         if started.elapsed() > std::time::Duration::from_secs(40) {
-            let _ = child.kill();
+            drop(child.kill());
             panic!("arinsal reload timed out");
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -92,5 +93,5 @@ fn deleted_module_autoloads_replacement() {
         String::from_utf8_lossy(&actual),
         String::from_utf8_lossy(&expected)
     );
-    let _ = std::fs::remove_dir_all(&root);
+    drop(std::fs::remove_dir_all(&root));
 }

@@ -18,9 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arinsal_alloc::raw::{DRIVER_BINARY_OFFSET, erts_bin_release, header_of_driver_binary};
 use arinsal_alloc::typed::{BinaryBlock, ErtsAlcType, erts_alloc_fnf, erts_free};
-use arinsal_term::raw::{
-    Cons, PinnedBitstring, bif_arg_binary_ref, bitstring_br_val, erts_pin_bitstring,
-};
+use arinsal_term::erl_bits::bitstring_bit_len;
+use arinsal_term::raw::{BinRef, Cons, PinnedBitstring, bitstring_br_val, erts_pin_bitstring};
 use arinsal_term::{EStack, Term, TermKind};
 
 /// `ERTS_SMALL_IO_QUEUE`.
@@ -669,7 +668,7 @@ fn io_list_vec_count(
     p_in_clist: &mut bool,
     blimit: usize,
 ) -> bool {
-    let Some(view) = bif_arg_binary_ref(obj) else {
+    let Ok(view) = BinRef::try_from(obj) else {
         return false;
     };
     let bits = view.bit_len();
@@ -722,8 +721,7 @@ fn io_list_vec_count(
 /// Port of erts/emulator/beam/erl_io_queue.h:126 (`erts_ioq_iodata_vec_len`), OTP-29.1.1.
 #[inline]
 pub fn erts_ioq_iodata_vec_len(obj: Term, blimit: usize) -> Option<IodataVecLen> {
-    if obj.classify() == TermKind::Bitstring {
-        let view = bif_arg_binary_ref(obj)?;
+    if let Ok(view) = BinRef::try_from(obj) {
         let bits = view.bit_len();
         if (view.start_bit() & 7 == 0) && (bits & 7 == 0) {
             let size = bits >> 3;
@@ -1071,9 +1069,7 @@ pub enum IolistToBuf {
 
 /// Port of erts/emulator/beam/erl_iolist.c (`erts_iolist_size`), OTP-29.1.1.
 pub fn erts_iolist_size(mut obj: Term) -> Option<usize> {
-    if obj.classify() == TermKind::Bitstring {
-        let view = bif_arg_binary_ref(obj)?;
-        let bits = view.bit_len();
+    if let Some(bits) = bitstring_bit_len(obj) {
         return (bits & 7 == 0).then_some(bits >> 3);
     }
     let mut estack = EStack::<16>::new();
@@ -1087,8 +1083,7 @@ pub fn erts_iolist_size(mut obj: Term) -> Option<usize> {
                         return None;
                     }
                     total = total.checked_add(1)?;
-                } else if head.classify() == TermKind::Bitstring {
-                    let bits = bif_arg_binary_ref(head)?.bit_len();
+                } else if let Some(bits) = bitstring_bit_len(head) {
                     if bits & 7 != 0 {
                         return None;
                     }
@@ -1104,8 +1099,7 @@ pub fn erts_iolist_size(mut obj: Term) -> Option<usize> {
                 if let Ok(tail_cons) = Cons::try_from(tail) {
                     cons = tail_cons;
                     continue;
-                } else if tail.classify() == TermKind::Bitstring {
-                    let bits = bif_arg_binary_ref(tail)?.bit_len();
+                } else if let Some(bits) = bitstring_bit_len(tail) {
                     if bits & 7 != 0 {
                         return None;
                     }
@@ -1115,8 +1109,7 @@ pub fn erts_iolist_size(mut obj: Term) -> Option<usize> {
                 }
                 break;
             }
-        } else if obj.classify() == TermKind::Bitstring {
-            let bits = bif_arg_binary_ref(obj)?.bit_len();
+        } else if let Some(bits) = bitstring_bit_len(obj) {
             if bits & 7 != 0 {
                 return None;
             }

@@ -254,7 +254,7 @@ fn proc_safelock(
     b_need_locks: ErtsProcLocks,
 ) {
     let (p1, mut have_locks1, mut need_locks1, p2, mut have_locks2, mut need_locks2) = match a {
-        Some(a) if a.id() < b.id() => (
+        Some(a) if a.id().word() < b.id().word() => (
             a,
             a_have_locks,
             a_need_locks,
@@ -262,7 +262,7 @@ fn proc_safelock(
             b_have_locks,
             b_need_locks,
         ),
-        Some(a) if a.id() > b.id() => (
+        Some(a) if a.id().word() > b.id().word() => (
             b,
             b_have_locks,
             b_need_locks,

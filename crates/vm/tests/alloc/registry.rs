@@ -3,7 +3,7 @@
 // This binary links without the VM.
 
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, configure, instance_count};
-use arinsal_alloc::{ErtsThrAllocData, RegisterError, ThreadKind, erts_alloc_register_scheduler};
+use arinsal_alloc::{ErtsThrAllocData, ThreadKind, erts_alloc_register_scheduler, thread_alloc_ix};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::thread;
@@ -19,19 +19,18 @@ fn configured() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn instance_of_new_block() -> usize {
-    AllocBlock::new(ErtsAlcType::HEAP, 4).unwrap().instance()
+    AllocBlock::new(ErtsAlcType::HEAP, 4).instance()
 }
 
-fn on_thread(kind: Option<ThreadKind>) -> (Option<Result<usize, RegisterError>>, usize) {
+fn on_thread(kind: Option<ThreadKind>) -> thread::Result<(usize, usize)> {
     thread::spawn(move || {
-        let registered = kind.map(|kind| {
+        if let Some(kind) = kind {
             let data = Box::leak(Box::new(ErtsThrAllocData::new()));
-            erts_alloc_register_scheduler(kind, data)
-        });
-        (registered, instance_of_new_block())
+            erts_alloc_register_scheduler(kind, data);
+        }
+        (thread_alloc_ix(), instance_of_new_block())
     })
     .join()
-    .unwrap()
 }
 
 #[test]
@@ -48,22 +47,20 @@ fn instance_counts_follow_the_configuration() {
 fn scheduler_n_gets_instance_n_and_other_threads_get_zero() {
     let _serial = configured();
     similar_asserts::assert_eq!(instance_of_new_block(), 0);
-    similar_asserts::assert_eq!(on_thread(None).1, 0);
+    similar_asserts::assert_eq!(on_thread(None).unwrap(), (0, 0));
     for no in 1..=3 {
         similar_asserts::assert_eq!(
-            on_thread(Some(ThreadKind::Scheduler(no))),
-            (Some(Ok(no)), no)
+            on_thread(Some(ThreadKind::Scheduler(no))).unwrap(),
+            (no, no)
         );
     }
-    similar_asserts::assert_eq!(
-        on_thread(Some(ThreadKind::Scheduler(4))),
-        (Some(Err(RegisterError::InvalidNumber)), 0),
+    assert!(
+        on_thread(Some(ThreadKind::Scheduler(4))).is_err(),
         "the first dirty allocator instance cannot be registered by a normal scheduler"
     );
-    similar_asserts::assert_eq!(
-        on_thread(Some(ThreadKind::Scheduler(6))),
-        (Some(Err(RegisterError::InvalidNumber)), 0),
-        "a number past all instances leaves the thread unregistered"
+    assert!(
+        on_thread(Some(ThreadKind::Scheduler(6))).is_err(),
+        "a number past all instances violates the scheduler bound"
     );
 }
 
@@ -81,8 +78,8 @@ fn dirty_schedulers_map_onto_the_dirty_instances() {
     ];
     for (kind, instance) in expected {
         similar_asserts::assert_eq!(
-            on_thread(Some(kind)),
-            (Some(Ok(instance)), instance),
+            on_thread(Some(kind)).unwrap(),
+            (instance, instance),
             "{kind:?}"
         );
     }

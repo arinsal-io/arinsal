@@ -1,7 +1,6 @@
 //! Bitstring helpers of `erl_bits.c` that the encoders share.
 use crate::Term;
-use crate::raw::BinRef;
-use crate::{BinaryRef, raw};
+use crate::raw::{self, BinRef};
 
 /// The range does not fit the bitstring or the output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,16 +10,13 @@ pub struct BadRange;
 // Port of erts/emulator/beam/erl_bits.h (bitstring_size), OTP-29.1.1.
 #[inline]
 pub fn bitstring_bit_len(term: Term) -> Option<usize> {
-    BinRef::try_from(term).ok().map(BinRef::bit_len)
+    raw::bitstring_extent(term).map(|(_, size)| size)
 }
 
 /// Run a read-only operation while a bitstring's bytes remain borrowed.
 // Port of erts/emulator/beam/erl_bits.h (`ERTS_GET_BINARY_BYTES`), OTP-29.1.1.
-pub fn with_binary_bytes<R>(
-    term: Term,
-    body: impl for<'h> FnOnce(BinaryRef<'h>) -> R,
-) -> Option<R> {
-    Some(body(raw::bif_arg_binary_ref(term)?))
+pub fn with_binary_bytes<R>(term: Term, body: impl for<'h> FnOnce(BinRef<'h>) -> R) -> Option<R> {
+    Some(body(BinRef::try_from(term).ok()?))
 }
 
 /// Copy a byte-aligned binary's significant bytes.

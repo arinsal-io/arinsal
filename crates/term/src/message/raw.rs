@@ -6,13 +6,14 @@
 //! and erl_message.c (erts_try_alloc_message_on_heap, erts_cleanup_messages), OTP-29.1.1.
 
 use super::{
-    FragmentMut, HeapFragment, MessageData, NodeFragment, OwnedSignal, SignalNode, sigtag,
+    FragmentMut, HeapFragment, MessageData, MessageHeapBlock, NodeFragment, OwnedSignal,
+    SignalNode, sigtag,
 };
 use crate::heap::{ErlOffHeap, link_magic_thing, link_node_thing};
 use crate::monitor_link::Link;
 use crate::raw::{
-    load, message_fragment_alloc_size, message_fragment_mem, message_fragment_used_size,
-    message_fragment_words, store, term_from_bits,
+    message_fragment_alloc_size, message_fragment_mem, message_fragment_used_size,
+    message_fragment_words,
 };
 use crate::{HeapAlloc, MagicBin, Node, OwnedBinaryRef, ProcessHeap, Term};
 use std::cell::Cell;
@@ -21,6 +22,107 @@ use std::mem::{ManuallyDrop, size_of};
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[inline(always)]
+fn load(address: usize) -> u64 {
+    // SAFETY: signal and fragment decoders derive the address of an initialized field
+    // of the live node, message fragment or boxed term they are reading.
+    unsafe { (address as *const u64).read() }
+}
+
+#[inline(always)]
+fn store(address: usize, value: u64) {
+    // SAFETY: the message builders own their reserved words and signal mutations hold
+    // exclusive access to the field through the owning queue or detached signal.
+    unsafe { (address as *mut u64).write(value) }
+}
+
+impl MessageHeapBlock {
+    /// Preserve the partial reply at the next allocation word while auxiliary work yields.
+    // Port of erts/emulator/beam/erl_db.c (ets_all_reply), OTP-29.1.1.
+    pub fn store_yielded_term(&mut self, term: Term) {
+        let (mem, allocated) = self.fragment.head_bounds();
+        let used = self.len();
+        assert!(used < allocated);
+        store(mem.wrapping_add(used).addr(), term.word());
+    }
+
+    /// Read the partial reply before the next allocation overwrites its saved word.
+    pub fn yielded_term(&self) -> Term {
+        let (mem, allocated) = self.fragment.head_bounds();
+        let used = self.len();
+        assert!(used < allocated);
+        Term(load(mem.wrapping_add(used).addr()))
+    }
+}
+
+impl<T: SignalHost> OwnedSignal<T> {
+    /// Clear a local token or the distributed alternative-action fragment's token slot.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (clear_seq_token_altact_msg), OTP-29.1.1.
+    pub fn clear_altact_seq_token_of(node: NonNull<SignalNode<T>>) {
+        let tag = Self::tag_word(node);
+        if sigtag::is_local_altact(tag) {
+            clear_altact_seq_token(tag, crate::raw::node_from(node));
+        } else if sigtag::is_altact(tag)
+            && sigtag::ty(tag) == sigtag::TYPE_DIST
+            && sigtag::xtra(tag) & sigtag::ALTACT_TOKEN != 0
+        {
+            let ix = usize::from(sigtag::xtra(tag) & sigtag::ALTACT_ALIAS != 0);
+            store(
+                Self::dist_altact_mem(node) + ix * size_of::<Term>(),
+                Term::NIL.word(),
+            );
+        }
+    }
+
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_altact_msg),
+    // OTP-29.1.1.
+    pub(super) fn write_dist_altact_words(node: NonNull<SignalNode<T>>, words: &[Term]) {
+        let mem = Self::dist_altact_mem(node);
+        for (ix, word) in words.iter().enumerate() {
+            store(mem + ix * size_of::<Term>(), word.word());
+        }
+    }
+
+    /// Sender, alias and token of a live distributed alternative-action signal.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (get_altact_msg_data), OTP-29.1.1.
+    pub fn dist_altact_data_of(node: NonNull<SignalNode<T>>) -> (Term, Term, Term) {
+        let extra = sigtag::xtra(Self::tag_word(node));
+        let mut hp = Self::dist_altact_mem(node);
+        let mut next = |present: bool, absent: Term| {
+            if !present {
+                return absent;
+            }
+            let word = Term(load(hp));
+            hp += size_of::<Term>();
+            word
+        };
+        let sender = next(
+            extra & sigtag::ALTACT_PRIO != 0,
+            crate::raw::node_from(node),
+        );
+        let alias = next(extra & sigtag::ALTACT_ALIAS != 0, Term::NIL);
+        let token = next(extra & sigtag::ALTACT_TOKEN != 0, Term::NIL);
+        (sender, alias, token)
+    }
+}
+
+impl NodeFragment {
+    /// Cover the unused part of the allocated control area with a heap filler.
+    // Port of erts/emulator/beam/erl_term.h (erts_write_heap_filler), OTP-29.1.1.
+    pub fn write_heap_filler(&mut self, end: usize) {
+        let used = message_fragment_used_size(self.header.as_ptr());
+        if end > used {
+            let words = end - used;
+            let filler = self.fragment_mut().alloc_halloc(words);
+            crate::raw::write_heap_filler(filler, words);
+            // Fragment readers borrow these words as a Rust slice.
+            for index in 1..words {
+                store(filler.wrapping_add(index).addr(), 0);
+            }
+        }
+    }
+}
 
 /// What a signal value type provides to take ownership of a host-overlaid signal.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming,
@@ -370,7 +472,7 @@ impl HeapAlloc for MessageHeapBuilder<'_> {
         store(bin_ref.wrapping_add(2).addr(), ohp.first as u64);
         ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
-            let _ = owner.into_raw();
+            std::mem::forget(owner);
         }
         ohp.overhead = ohp.overhead.saturating_add(overhead_words);
     }
@@ -1009,7 +1111,7 @@ impl<T: SignalHost> OwnedSignal<T> {
         let token = Self::dist_spawn_reply_trailer(node)
             .as_ptr()
             .wrapping_add(1);
-        term_from_bits(load(token.addr()))
+        Term(load(token.addr()))
     }
 
     /// `clear_seq_token_spawn_reply` while the signal queue is locked.
@@ -1079,7 +1181,7 @@ impl ExitSignalData {
     /// The `u.link` member: `flags` in the low half, `connection_id` in the high half.
     pub fn link(normal_kills: bool, connection_id: Option<u32>) -> Term {
         let lost = connection_id.map_or(0, |id| u64::from(id) << 32 | Self::CONNECTION_LOST);
-        term_from_bits(lost | if normal_kills { Self::NORMAL_KILLS } else { 0 })
+        Term(lost | if normal_kills { Self::NORMAL_KILLS } else { 0 })
     }
 
     /// Connection whose failure generated the exit, when the flag is set.
@@ -1124,7 +1226,7 @@ impl FragmentMut<'_> {
         }
         let header = self.header.as_ptr();
         let tail = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
-        term_from_bits(load(tail.wrapping_add(ExitSignalData::WORDS).addr()))
+        Term(load(tail.wrapping_add(ExitSignalData::WORDS).addr()))
     }
 
     /// `clear_seq_token_gen_exit`: `datap->token = NIL` of a GEN_EXIT signal of `tag` that
@@ -1151,7 +1253,7 @@ impl FragmentMut<'_> {
         let header = self.header.as_ptr();
         let used = message_fragment_used_size(header);
         let tail = message_fragment_mem(header).wrapping_add(used);
-        let field = |index| term_from_bits(load(tail.wrapping_add(index).addr()));
+        let field = |index| Term(load(tail.wrapping_add(index).addr()));
         ExitSignalData {
             message: field(0),
             from: field(1),
@@ -1302,7 +1404,7 @@ impl HeapFragmentTerm {
         if crate::is_cp(word) {
             heap_fragment_term(std::ptr::with_exposed_provenance_mut(word as usize))
         } else {
-            term_from_bits(word)
+            Term(word)
         }
     }
 
@@ -1312,7 +1414,7 @@ impl HeapFragmentTerm {
     pub fn copy(&self) -> (Term, Option<NodeFragment>) {
         let word = self.0.load(Ordering::Relaxed);
         if !crate::is_cp(word) {
-            return (term_from_bits(word), None);
+            return (Term(word), None);
         }
         let src = heap_fragment_term(std::ptr::with_exposed_provenance_mut(word as usize));
         let words = crate::size_object(src);
@@ -1325,7 +1427,7 @@ impl HeapFragmentTerm {
     pub fn take(&self) -> (Term, Option<NodeFragment>) {
         let word = self.0.swap(Term::NIL.word(), Ordering::Relaxed);
         if !crate::is_cp(word) {
-            return (term_from_bits(word), None);
+            return (Term(word), None);
         }
         let header =
             NonNull::<HeapFragment>::new(std::ptr::with_exposed_provenance_mut(word as usize))
@@ -1504,10 +1606,8 @@ pub(super) fn resize_message_buffer(fragment: &mut super::NodeFragment, root: &m
     let block = arinsal_alloc::typed::erts_realloc(
         super::ErtsAlcType::HEAP_FRAG,
         fragment.memory,
-        header_bytes + allocated * word_bytes,
         header_bytes + used * word_bytes,
-    )
-    .expect("message fragment resize");
+    );
     fragment.memory = block;
     fragment.header = block.cast();
     // SAFETY: realloc preserved the initialized header and used words, with unique ownership.
@@ -1545,16 +1645,13 @@ impl<T: SignalHost> OwnedSignal<T> {
             return;
         }
         let old_start = message_fragment_mem(header.as_ptr()).addr();
-        let old_layout = super::message_node_layout(allocated);
         let layout = super::message_node_layout(used);
         let header_offset = super::ErtsMessageRef::HFRAG_OFFSET;
         let memory = arinsal_alloc::typed::erts_realloc(
             super::ErtsAlcType::MSG,
             self.node.cast(),
-            old_layout.size(),
             layout.size(),
-        )
-        .expect("message resize");
+        );
         self.node = memory.cast();
         let new_header = memory
             .as_ptr()
@@ -1622,7 +1719,7 @@ unsafe fn nif_select_data(header: NonNull<HeapFragment>) -> (Term, RawFd) {
     let used = message_fragment_used_size(header.as_ptr());
     let data = message_fragment_mem(header.as_ptr()).wrapping_add(used);
     // SAFETY: the prepared select's tail has both initialized words.
-    let message = term_from_bits(load(data.addr()));
+    let message = Term(load(data.addr()));
     let fd = load(data.wrapping_add(1).addr()) as RawFd;
     (message, fd)
 }
@@ -1664,8 +1761,8 @@ impl<T: SignalHost> OwnedSignal<T> {
         assert_eq!(super::sigtag::op(self.tag()), super::sigtag::OP_IS_ALIVE);
         let header = self.header().expect("is-alive request fragment").as_ptr();
         let data = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
-        let message = term_from_bits(load(data.addr()));
-        let requester = term_from_bits(load(data.wrapping_add(1).addr()));
+        let message = Term(load(data.addr()));
+        let requester = Term(load(data.wrapping_add(1).addr()));
         if alive {
             // SAFETY: this is the tuple reserved in and exclusively owned by this request.
             store(
@@ -1683,30 +1780,34 @@ impl<T: SignalHost> OwnedSignal<T> {
         requester
     }
 
-    /// Read the prepared reply and optionally patch its second tuple element.
+    /// Read the inline `ErtsSyncSuspendRequest`.
     ///
     /// # Safety
     ///
     /// The caller owns a node initialized by `FragmentMut::set_sync_suspend_data`, with its
     /// message containing a two-tuple in the fragment.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (sync_suspend_reply), OTP-29.1.1.
-    pub unsafe fn sync_suspend_reply(
-        &mut self,
-        result: impl FnOnce(bool) -> Option<Term>,
-    ) -> (Term, Term) {
+    pub unsafe fn sync_suspend_request(&self) -> (Term, Term, bool) {
         let header = self.header().expect("sync suspend fragment").as_ptr();
         let data = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
-        let message = term_from_bits(load(data.addr()));
-        let requester = term_from_bits(load(data.wrapping_add(1).addr()));
+        let message = Term(load(data.addr()));
+        let requester = Term(load(data.wrapping_add(1).addr()));
         let asynchronous = load(data.wrapping_add(2).addr()) != 0;
-        if let Some(reply) = result(asynchronous) {
-            // SAFETY: the exclusively owned fragment contains the prepared two-tuple.
-            store(
-                unsafe { message.raw_ptr() }.wrapping_add(2).addr(),
-                reply.word(),
-            );
-        }
-        (message, requester)
+        (message, requester, asynchronous)
+    }
+
+    /// Patch the result in the prepared sync suspend reply.
+    ///
+    /// # Safety
+    /// The node is the converted sync suspend signal and owns the reply tuple.
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c (sync_suspend_reply), OTP-29.1.1.
+    pub unsafe fn patch_sync_suspend_reply(&mut self, result: Term) {
+        let message = self.message_words().term;
+        // SAFETY: the exclusively owned fragment contains the prepared two-tuple.
+        store(
+            unsafe { message.raw_ptr() }.wrapping_add(2).addr(),
+            result.word(),
+        );
     }
 
     /// Read `ErtsNifSelectSignalData` from the prepared message's fragment.
@@ -1743,7 +1844,7 @@ pub fn clear_altact_seq_token(tag: usize, info: Term) {
     debug_assert!(crate::raw::Tuple::try_from(info).is_ok_and(|tuple| tuple.arity() >= ix));
     // Word `ix` of the boxed info tuple is its token element.
     let tuple = (info.word() as usize) & !7;
-    crate::raw::store(tuple + ix * std::mem::size_of::<u64>(), Term::NIL.word());
+    store(tuple + ix * std::mem::size_of::<u64>(), Term::NIL.word());
 }
 
 /// The heap fragment of a local `ERTS_SIG_Q_TYPE_HEAP_FRAG` alternative-action signal: its
@@ -1782,7 +1883,7 @@ pub(super) fn free_exit_dist_ext(header: NonNull<HeapFragment>, tag: usize) {
 pub(super) fn gen_exit_is_external(header: NonNull<HeapFragment>) -> bool {
     let header = header.as_ptr();
     let tail = message_fragment_mem(header).wrapping_add(message_fragment_used_size(header));
-    term_from_bits(load(tail.wrapping_add(2).addr())).is_non_value()
+    Term(load(tail.wrapping_add(2).addr())).is_non_value()
 }
 
 /// One-word owning slot for `esdp->pending_signal.sig` (`ErtsSignal *`), keeping the nullable

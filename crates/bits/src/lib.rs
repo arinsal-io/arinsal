@@ -6,7 +6,7 @@
 //!
 //! ```
 //! use arinsal_bits::{Segment, SegType, SegFlags, SegSize, SegmentValue, create_bin_size, create_bin};
-//! use arinsal_term::{Term, VecHeap};
+//! use arinsal_term::{Term, VecHeap, raw::BinRef};
 //! let mut heap = VecHeap::new();
 //! let segments = [Segment { ty: SegType::Integer, index: 1, unit: 1,
 //!     flags: SegFlags::default(), value: SegmentValue::Term(Term::small(42).unwrap()),
@@ -14,7 +14,7 @@
 //! let need = create_bin_size(&segments).unwrap();
 //! assert_eq!(need.bits, 8);
 //! let binary = create_bin(&segments, &mut heap).unwrap();
-//! assert_eq!(unsafe { binary.binary_ref() }.unwrap().bytes(), &[42]);
+//! assert_eq!(BinRef::try_from(binary).unwrap().bytes(), Some(&[42][..]));
 //! ```
 //!
 //! The VM creates match contexts with `erts_bs_start_match_3` on a process heap.
@@ -25,6 +25,7 @@
 //!
 
 use arinsal_arith::{ArithError, big};
+use arinsal_term::raw::BinRef;
 use arinsal_term::{
     HeapAlloc, Term, TermBuilder, TermError, is_match_context, is_writable_binary, match_position,
     set_match_position, writable_bytes_mut, writable_extend_private, writable_finalize,
@@ -221,15 +222,13 @@ fn grow_proc_binary_size(size: usize) -> Result<usize, BitsError> {
 /// on every append would be quadratic (`<<Acc::binary, Byte>>`).
 #[inline]
 fn with_binary<R>(term: Term, f: impl FnOnce(&[u8], usize, usize) -> R) -> Option<R> {
-    // SAFETY: the owner heap stays live for `f`. Callers do not append through
-    // this owner while the slice is borrowed, and the slice does not escape `f`.
-    let view = unsafe { term.binary_ref() }?;
-    Some(f(view.bytes(), view.start_bit(), view.bit_len()))
+    let view = BinRef::try_from(term).ok()?;
+    Some(f(view.window(), view.start_bit(), view.bit_len()))
 }
 
 /// Return the significant bit length of a binary or bitstring term.
 pub fn bit_size(term: Term) -> Option<usize> {
-    with_binary(term, |_, _, bits| bits)
+    arinsal_term::erl_bits::bitstring_bit_len(term)
 }
 
 fn source(segment: &Segment<'_>) -> Result<Term, BitsError> {
@@ -1239,8 +1238,9 @@ fn append_inner<H: HeapAlloc>(
         } else {
             fresh_append(source, prefix, total, heap, 1, true)?
         };
-    // SAFETY: output is the active unique writer and no source view is live.
-    let bytes = unsafe { writable_bytes_mut(output) }.ok_or(BitsError::BadArg { segment: 1 })?;
+    // SAFETY: output is heap's unique active writer and no source view is live.
+    let bytes =
+        unsafe { writable_bytes_mut(output, heap) }.ok_or(BitsError::BadArg { segment: 1 })?;
     copy_bits(bytes, prefix, suffix, 0, suffix_bits);
     Ok(output)
 }

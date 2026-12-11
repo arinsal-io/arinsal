@@ -863,10 +863,12 @@ impl crate::CP<'_> {
 // OTP-29.1.1: the outer queue is fetched (`erts_proc_sig_fetch`) before the marker is
 // inserted, with the scheduler data the process reaches through `c_p`.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_msgq_recv_marker_insert(header: *mut arinsal_beamasm::ProcessHeader) -> u64 {
+pub extern "C" fn erts_msgq_recv_marker_insert(
+    header: *mut arinsal_beamasm::ProcessHeader,
+) -> Term {
     let p = &mut crate::CP::bif_p(header);
     crate::proc_create::raw::fetch_signals(p);
-    crate::native_hooks::raw(p.reserve_receive_marker())
+    p.reserve_receive_marker()
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerInsertFn =
     erts_msgq_recv_marker_insert;
@@ -875,14 +877,11 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerInsertF
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_msgq_recv_marker_bind(
     header: *mut arinsal_beamasm::ProcessHeader,
-    marker: u64,
-    reference: u64,
+    marker: Term,
+    reference: Term,
 ) {
     let p = &mut crate::CP::bif_p(header);
-    p.bind_receive_marker(
-        crate::native_hooks::from_raw(marker),
-        crate::native_hooks::from_raw(reference),
-    );
+    p.bind_receive_marker(marker, reference);
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerBindFn =
     erts_msgq_recv_marker_bind;
@@ -891,10 +890,10 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerBindFn 
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_msgq_recv_marker_clear(
     header: *mut arinsal_beamasm::ProcessHeader,
-    reference: u64,
+    reference: Term,
 ) {
     let p = &mut crate::CP::bif_p(header);
-    p.clear_receive_marker(crate::native_hooks::from_raw(reference));
+    p.clear_receive_marker(reference);
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerClearFn =
     erts_msgq_recv_marker_clear;
@@ -903,10 +902,10 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerClearFn
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_msgq_recv_marker_set_save(
     header: *mut arinsal_beamasm::ProcessHeader,
-    reference: u64,
+    reference: Term,
 ) {
     let p = &mut crate::CP::bif_p(header);
-    p.use_receive_marker(crate::native_hooks::from_raw(reference));
+    p.use_receive_marker(reference);
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsMsgqRecvMarkerSetSaveFn =
     erts_msgq_recv_marker_set_save;

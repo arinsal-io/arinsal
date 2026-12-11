@@ -122,7 +122,7 @@ fn main() {
                     go[0..4].copy_from_slice(&GO.to_ne_bytes());
                     go[8..12].copy_from_slice(&os_pid.to_ne_bytes());
                     go[12..16].copy_from_slice(&errno.to_ne_bytes());
-                    let _ = raw::write_all(pipes[1], &go);
+                    drop(raw::write_all(pipes[1], &go));
                     raw::sigchld_block(false);
                     raw::close(pipes[0]);
                     raw::close(pipes[1]);
@@ -145,7 +145,8 @@ fn main() {
             frame[0..4].copy_from_slice(&SIGCHLD.to_ne_bytes());
             frame[8..16].copy_from_slice(&port_id.to_ne_bytes());
             frame[16..20].copy_from_slice(&status.to_ne_bytes());
-            let _ = raw::write_all(uds_fd, &frame);
+            // A shutdown peer is detected when the loop next reads the socket.
+            drop(raw::write_all(uds_fd, &frame));
         }
     }
 }
@@ -205,7 +206,7 @@ fn start_new_child(pipes: &[RawFd; 3]) -> ! {
         child_error();
     }
 
-    let _ = raw::chdir(&parsed.cwd);
+    drop(raw::chdir(&parsed.cwd));
     if let Some(wd) = &parsed.wd
         && let Err(error) = raw::chdir(wd)
     {

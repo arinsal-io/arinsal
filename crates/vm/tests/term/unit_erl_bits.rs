@@ -14,7 +14,7 @@ fn byte_helpers_copy_the_significant_range() {
     assert_eq!(copy_binary_range(binary, 1, &mut bytes), Ok(()));
     assert_eq!(bytes, [0x34, 0x56]);
     assert_eq!(
-        with_binary_bytes(binary, |view| view.bytes().to_vec()),
+        with_binary_bytes(binary, |view| view.bytes().unwrap().to_vec()),
         Some(vec![0x12, 0x34, 0x56])
     );
 }

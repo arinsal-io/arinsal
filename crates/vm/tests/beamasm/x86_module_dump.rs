@@ -755,8 +755,8 @@ fn boot_modules_match_erts_dump_function_by_function() {
         report.push_str("\n\n");
     }
     let dump_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
-    let _ = std::fs::create_dir_all(&dump_dir);
-    let _ = std::fs::write(dump_dir.join("dump_diff_ops.txt"), &report);
+    drop(std::fs::create_dir_all(&dump_dir));
+    drop(std::fs::write(dump_dir.join("dump_diff_ops.txt"), &report));
     // Ratchet while the port converges: every landing must keep at least this many boot
     // functions byte-equal to erts; raise it with each emitter fix until no function differs.
     if equal < MIN_EQUAL_FUNCTIONS {
@@ -830,7 +830,7 @@ fn extra_stdlib_modules_match_erts_dump_function_by_function() {
         diffs.len()
     );
     let dump_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
-    let _ = std::fs::create_dir_all(&dump_dir);
+    drop(std::fs::create_dir_all(&dump_dir));
     let mut report = format!("extra equal={equal}/{total}\n");
     for line in &counts {
         report.push_str(line);
@@ -840,6 +840,9 @@ fn extra_stdlib_modules_match_erts_dump_function_by_function() {
         report.push_str(line);
         report.push('\n');
     }
-    let _ = std::fs::write(dump_dir.join("dump_diff_extra.txt"), &report);
+    drop(std::fs::write(
+        dump_dir.join("dump_diff_extra.txt"),
+        &report,
+    ));
     assert!(diffs.is_empty(), "{report}\n{}", examples.join("\n"));
 }

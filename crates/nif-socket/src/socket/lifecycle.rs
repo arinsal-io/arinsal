@@ -161,7 +161,7 @@ fn essio_fin_close(env: Env, h: &Handle, st: &mut State) -> Term {
     demonitor_process(env, h, st.take_ctrl_mon());
     let sendfile_handle = st.take_sendfile_handle();
     if let Some(fd) = st.sock() {
-        let _ = raw::with_sock(fd, |s| s.set_nonblocking(false));
+        drop(raw::with_sock(fd, |s| s.set_nonblocking(false)));
     }
     let err = esock_close_socket(env, h, st, true);
     // erts then closes `descP->sendfileHandle`, which is INVALID_HANDLE by now: the handle

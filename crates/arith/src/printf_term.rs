@@ -406,7 +406,7 @@ fn print_term(out: &mut Vec<u8>, obj: Term, dcount: &mut i64) {
                 }
             }
             TermKind::Record => {
-                if let Some(record) = raw::record_view(obj) {
+                if let Some(record) = raw::record_view(&obj) {
                     out.push(b'#');
                     print_atom_name(out, record.module(), dcount);
                     if *dcount <= 0 {
@@ -549,7 +549,7 @@ fn print_bitstring(out: &mut Vec<u8>, obj: Term, dcount: &mut i64) -> bool {
 
 /// The `FUN_DEF` case. Returns whether the walk must stop.
 fn print_fun(out: &mut Vec<u8>, obj: Term, dcount: &mut i64) -> bool {
-    match raw::fun_view(obj) {
+    match raw::fun_view(&obj) {
         Some(FunRef::Local { entry, .. }) => {
             let module = global_atoms().text(entry.module).unwrap_or_default();
             out.extend_from_slice(b"#Fun<");

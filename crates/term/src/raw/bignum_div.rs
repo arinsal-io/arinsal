@@ -10,12 +10,12 @@ const BZ_DIV_QUOTIENT_THRESHOLD: usize = 64;
 
 #[inline(always)]
 fn load(ptr: *const u64, index: usize) -> u64 {
-    crate::heap::load(ptr.wrapping_add(index))
+    super::load_at(ptr.wrapping_add(index))
 }
 
 #[inline(always)]
 fn store(ptr: *mut u64, index: usize, value: u64) {
-    crate::heap::store(ptr.wrapping_add(index), value);
+    super::store_at(ptr.wrapping_add(index), value);
 }
 
 fn compare(x: *const u64, xl: usize, y: *const u64, yl: usize) -> std::cmp::Ordering {
@@ -536,8 +536,7 @@ fn divide_bz(
     let top = load(y, yl - 1);
     let shift = (DIGIT_BITS - 1) - (u64::BITS as usize - 1 - top.leading_zeros() as usize);
     let shift_total = (n - yl) * DIGIT_BITS + shift;
-    let mut y_norm = AllocBlock::new(ErtsAlcType::TMP, n + 2)
-        .expect("ERTS bignum division scratch allocation failed");
+    let mut y_norm = AllocBlock::new(ErtsAlcType::TMP, n + 2);
     let y_norm_ptr = y_norm.as_mut_ptr();
     let y_size = shift_digits(y, yl, shift_total as isize, y_norm_ptr).min(n);
     for index in y_size..n {
@@ -549,25 +548,21 @@ fn divide_bz(
     let k = padded_x.div_ceil(n);
     let target = (k + 1) * n;
     let x_norm_capacity = target + 4;
-    let mut x_norm = AllocBlock::new(ErtsAlcType::TMP, x_norm_capacity)
-        .expect("ERTS bignum division scratch allocation failed");
+    let mut x_norm = AllocBlock::new(ErtsAlcType::TMP, x_norm_capacity);
     let x_norm_ptr = x_norm.as_mut_ptr();
     for index in 0..x_norm_capacity {
         store(x_norm_ptr, index, 0);
     }
     shift_digits(x, xl, shift_total as isize, x_norm_ptr);
 
-    let mut q_buf = AllocBlock::new(ErtsAlcType::TMP, k * n + 1)
-        .expect("ERTS bignum division scratch allocation failed");
+    let mut q_buf = AllocBlock::new(ErtsAlcType::TMP, k * n + 1);
     let q_buf_ptr = q_buf.as_mut_ptr();
     for index in 0..k * n + 1 {
         store(q_buf_ptr, index, 0);
     }
-    let mut scratch = AllocBlock::new(ErtsAlcType::TMP, scratch_size_2n_1n(n))
-        .expect("ERTS bignum division scratch allocation failed");
+    let mut scratch = AllocBlock::new(ErtsAlcType::TMP, scratch_size_2n_1n(n));
     let scratch_ptr = scratch.as_mut_ptr();
-    let mut temp = AllocBlock::new(ErtsAlcType::TMP, 2 * n)
-        .expect("ERTS bignum division scratch allocation failed");
+    let mut temp = AllocBlock::new(ErtsAlcType::TMP, 2 * n);
     let temp_ptr = temp.as_mut_ptr();
     let remainder_slot = x_norm_ptr.wrapping_add(k * n);
 

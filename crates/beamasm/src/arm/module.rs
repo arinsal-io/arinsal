@@ -14,7 +14,7 @@ use std::path::Path;
 
 pub use crate::common::args::ArgVal;
 use arinsal_a64::{
-    buf::{CodeBuffer, Label},
+    buf::{CodeBuffer, Label, Logger},
     enc::{Cond, Emitter, Gpr},
     exec::CodeMemory,
 };
@@ -108,9 +108,6 @@ pub struct BeamModuleAssembler {
     rodata: Vec<(&'static str, Vec<u8>)>,
     /// Return address of the latest emitted native exception branch, as used by `emit_line`.
     pub(super) last_error_offset: usize,
-    /// `logger.file()`: the `+JDdump` listing path (`setLogger(<module>.asm)`); the text is
-    /// collected by the code buffer's logger and written at codegen.
-    logger: Option<std::path::PathBuf>,
     /// `functions`: the label of each function, in emission order, whose `ErtsCodeInfo`
     /// fills the code header's function table.
     functions: Vec<u32>,
@@ -233,11 +230,6 @@ pub fn beamasm_emit_call_nif(
         ArgVal::word(lib).r#as(),
         ArgVal::word(dirty_fptr).r#as(),
     );
-    // asmjit's logger has written the listing to its unbuffered file by `code.flatten()`.
-    let listing = ba.code.take_logger_text();
-    if let (Some(path), Some(listing)) = (&ba.logger, listing) {
-        let _ = std::fs::write(path, listing);
-    }
     // ERTS_ASSERT (beam_jit_common.cpp:92-93, BeamAssemblerCommon::codegen).
     let words = ba
         .code
@@ -491,7 +483,6 @@ impl BeamModuleAssembler {
             code_header: None,
             rodata: Vec::new(),
             last_error_offset: 0,
-            logger: None,
             functions: Vec::new(),
             current_label: None,
             on_load: None,
@@ -515,11 +506,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:198-215 (BeamAssemblerCommon::
     // setLogger), OTP-29.1.1.
     pub fn set_logger_file(&mut self, path: impl AsRef<Path>) {
-        let path = path.as_ref();
-        if std::fs::File::create(path).is_ok() {
-            self.logger = Some(path.to_owned());
-            self.code.enable_logger();
-        }
+        self.code.set_logger(Logger::file(path));
     }
 
     /// `logger.file()`: whether a listing is being written.
@@ -533,11 +520,6 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn comment(&mut self, text: &str) {
         self.code.comment(text);
-    }
-
-    /// The listing collected so far, taken. `None` without a logger.
-    pub fn take_logger_text(&mut self) -> Option<String> {
-        self.code.take_logger_text()
     }
 
     /// `beamasm_embed_bss(ba, label, size)`: `size` zeroed bytes in the `.rodata` section
@@ -1064,8 +1046,8 @@ impl BeamModuleAssembler {
             self.functions.len() <= num_functions,
             "more functions than the code header holds"
         );
-        let listing = self.code.take_logger_text();
-        let (mut words, labels, literal_relocations) = std::mem::take(&mut self.code)
+        let (mut words, labels, literal_relocations) = self
+            .code
             .finish_with_labels_and_relocations()
             // ERTS_ASSERT (beam_jit_common.cpp:92-93, BeamAssemblerCommon::codegen).
             .unwrap_or_else(|error| panic!("Could not flatten code: {error}"));
@@ -1135,8 +1117,11 @@ impl BeamModuleAssembler {
         {
             *chunk = word.to_le_bytes();
         }
-        if let (Some(path), Some(listing)) = (&self.logger, listing) {
-            let _ = std::fs::write(path, listing);
+        // BeamAssemblerCommon::codegen prints the size to its FileLogger in DEBUG builds.
+        if cfg!(debug_assertions)
+            && let Some(logger @ Logger::File(_)) = self.code.logger_mut()
+        {
+            logger.log(&format!("; CODE_SIZE: {total_bytes}\n"));
         }
         self.placed = Some(Placed {
             base: code_base,

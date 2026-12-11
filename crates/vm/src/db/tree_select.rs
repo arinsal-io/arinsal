@@ -223,13 +223,7 @@ impl TableReadGuard<'_> {
             _ => None,
         };
         let mut runner = program.runner(Some(c_p.process()));
-        let self_ = crate::native_hooks::from_raw(
-            c_p.heap()
-                .abi
-                .common
-                .id
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let self_ = c_p.process().id();
         let true_atom = Term::atom(global_true());
         let mut evaluate = |object: &StoredTerm| {
             object.with_term_for_filter(keypos, crate::db::TREE_DBTERM_OFFSET, |term, _| {
@@ -414,13 +408,7 @@ impl TableReadGuard<'_> {
     ) -> Result<(TreeScanEnd, usize), EtsError> {
         let true_atom = Term::atom(global_true());
         let mut runner = program.runner(Some(c_p.process()));
-        let self_ = crate::native_hooks::from_raw(
-            c_p.heap()
-                .abi
-                .common
-                .id
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let self_ = c_p.process().id();
         let mut count = 0;
         let end = self.tree_scan(program, true, after, TREE_SELECT_ITERATIONS, |object| {
             object.with_term_for_filter(self.keypos(), crate::db::TREE_DBTERM_OFFSET, |term, _| {

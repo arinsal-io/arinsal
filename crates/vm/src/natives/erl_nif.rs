@@ -1356,13 +1356,9 @@ pub(crate) extern "C" fn load_nif_2(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    if c_p.is_null() {
-        return crate::native_hooks::from_raw(0);
-    }
-    crate::native_hooks::from_raw(load_nif_error(
+    load_nif_error(
         c_p.cast(),
         "bad_lib",
         "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
     )
-    .word())
 }

@@ -10,7 +10,7 @@ use crate::alloc_util::{
     AllocUtil, AllocUtilOptions, Allocation, Strategy, erts_alcu_test, erts_aoffalc_test,
     erts_bfalc_test, erts_gfalc_test,
 };
-use crate::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
+use crate::typed::{ErtsAlcType, erts_alloc, erts_free, erts_realloc};
 
 /// `ERTS_ALC_TEST_ABORT`: `erts_exit(ERTS_ABORT_EXIT, "%s:%d: Internal error\n")`.
 fn alc_test_abort() -> ! {
@@ -20,8 +20,7 @@ fn alc_test_abort() -> ! {
 
 /// `erts_alloc(ERTS_ALC_T_TEST, size)`.
 fn test_alloc(size: usize) -> usize {
-    erts_alloc_fnf(ErtsAlcType::TEST, size)
-        .unwrap_or_else(|_| crate::typed::erts_alloc_enomem(ErtsAlcType::TEST, size))
+    erts_alloc(ErtsAlcType::TEST, size)
         .as_ptr()
         .expose_provenance()
 }
@@ -89,9 +88,7 @@ fn start_alc(argv: &[&str]) -> usize {
         None,
         storage,
     );
-    allocator
-        .initialize_main_carrier()
-        .unwrap_or_else(|_| alc_test_abort());
+    allocator.initialize_main_carrier();
     allocator.into_raw()
 }
 
@@ -235,12 +232,13 @@ pub fn erts_alc_test(op: usize, a1: usize, a2: usize, a3: usize) -> usize {
                 test_free(a1);
                 0
             }
-            0xf16 => crate::typed::erts_realloc_fnf(
-                ErtsAlcType::TEST,
-                std::ptr::with_exposed_provenance_mut(a1),
-                a2,
-            )
-            .expose_provenance(),
+            0xf16 => {
+                let ptr = std::ptr::NonNull::new(std::ptr::with_exposed_provenance_mut(a1))
+                    .unwrap_or_else(|| crate::typed::allocator_abort("Null test realloc payload"));
+                erts_realloc(ErtsAlcType::TEST, ptr, a2)
+                    .as_ptr()
+                    .expose_provenance()
+            }
             0xf17 => set_test_mbc_user_header(a1, a2, a3),
             // `GET_TEST_MBC_SIZE`: `erts_allctr_thr_spec[ERTS_ALC_A_TEST].allctr[0]`.
             0xf18 => crate::raw::allocator_entry(crate::allocator::ERTS_ALC_A_TEST)

@@ -134,7 +134,7 @@ pub fn erts_queue_proc_message<'p>(
     message.set_from(from);
     // erl_message.c (prepend_pending_sig_maybe): use the sender's bound normal scheduler.
     let pending = erts_proc_sched_data_addr(sender.scheduler_data().addr(), |esdp| {
-        esdp.pending_signal.take_for(receiver.id())
+        esdp.pending_signal.take_for(receiver.id().word())
     })
     .flatten();
     receiver.erts_queue_proc_message(receiver_locks, from, message, pending, msgq);

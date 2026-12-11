@@ -12,7 +12,7 @@ use crate::hamt::{
     node_bitmap_header,
 };
 use crate::raw::estack::{ErtsEStack, ErtsSavedEStack};
-use crate::raw::{Cons, HashMapNode, boxed_word};
+use crate::raw::{Cons, HashMapNode, boxed_word, hxnode, node_cmp_hash, node_cmp_key, swap_nodes};
 use crate::{HeapBlockBuilder, HeapFactory, ProcessHeap, Term, TermKind};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_erts_process::sched_random::erts_sched_local_random_hash_64_to_32_shift as random_hash_64_to_32;
@@ -58,27 +58,6 @@ enum SortKey {
     Key,
 }
 type NodeCompare = fn(*const HxNode, *const HxNode) -> i32;
-
-// Port of erts/emulator/beam/erl_map.c:1160-1186 (hxnodecmp), OTP-29.1.1.
-fn node_cmp_hash(a: *const HxNode, b: *const HxNode) -> i32 {
-    let a_hx = crate::raw::load(a as usize);
-    let b_hx = crate::raw::load(b as usize);
-    if a_hx < b_hx {
-        1
-    } else if a_hx == b_hx {
-        0
-    } else {
-        -1
-    }
-}
-
-// Port of erts/emulator/beam/erl_map.c:1160-1186 (hxnodecmpkey), OTP-29.1.1.
-fn node_cmp_key(a: *const HxNode, b: *const HxNode) -> i32 {
-    let a_val = Term(crate::raw::load(a.cast::<u64>().wrapping_add(3) as usize));
-    let b_val = Term(crate::raw::load(b.cast::<u64>().wrapping_add(3) as usize));
-    // `c > 0 ? 1 : (c < 0 ? -1 : 0)`: the Sint result narrowed to the qsort comparator's int.
-    crate::cmp_exact(leaf_key(a_val), leaf_key(b_val)).signum() as i32
-}
 
 /// One pending `erts_qsort_helper(base, n, seed)` call.
 #[derive(Clone, Copy)]
@@ -185,15 +164,15 @@ impl Qsort {
     // Port of erts/emulator/beam/utils.c:3495-3530 (erts_qsort_partion_array), OTP-29.1.1.
     fn partition_start(&self, nodes: &mut [HxNode], frame: Frame) -> Partition {
         let compare = self.compare as *const () as usize;
-        let base = nodes.as_ptr().wrapping_add(frame.base) as usize;
+        let base = nodes.as_mut_ptr().wrapping_add(frame.base);
         let pivot_index = (random_hash_64_to_32(
             u64::from(frame.seed)
                 .wrapping_add(compare as u64)
-                .wrapping_add(base as u64)
+                .wrapping_add(base.addr() as u64)
                 .wrapping_sub(frame.n as u64),
         ) as usize)
             % frame.n;
-        swap_nodes(nodes.as_mut_ptr(), frame.base, frame.base + pivot_index);
+        swap_nodes(base, base.wrapping_add(pivot_index));
         Partition {
             frame,
             second_part_start: frame.base + frame.n,
@@ -213,12 +192,14 @@ impl Qsort {
         nodes: &mut [HxNode],
         reds: &mut i64,
     ) -> Option<(usize, usize)> {
-        let base = p.frame.base;
-        let mut curr = p.curr;
-        let mut second_part_start = p.second_part_start;
-        let mut pivot_part_start = p.pivot_part_start;
-        let mut pivot_part_end = p.pivot_part_end;
-        let mut last_part_start = p.last_part_start;
+        let array = nodes.as_mut_ptr();
+        let base = array.wrapping_add(p.frame.base);
+        let mut curr = array.wrapping_add(p.curr);
+        let mut second_part_start = array.wrapping_add(p.second_part_start);
+        let mut pivot_part_start = array.wrapping_add(p.pivot_part_start);
+        let mut pivot_part_end = array.wrapping_add(p.pivot_part_end);
+        let mut last_part_start = array.wrapping_add(p.last_part_start);
+        let array_index = |ptr: *mut HxNode| (ptr.addr() - array.addr()) / size_of::<HxNode>();
         let mut remaining_reds = *reds;
         let mut phase = p.ph;
 
@@ -226,17 +207,17 @@ impl Qsort {
             loop {
                 if curr == second_part_start {
                     // Port of the successful fast path in utils.c:3521-3527.
-                    let start = second_part_start - 1;
-                    swap_nodes(nodes.as_mut_ptr(), base, start);
+                    let start = second_part_start.wrapping_sub(1);
+                    swap_nodes(base, start);
                     *reds = remaining_reds;
-                    return Some((start, second_part_start));
+                    return Some((array_index(start), array_index(second_part_start)));
                 }
                 if matches!(phase, PartPhase::FastTest) {
                     remaining_reds -= 1;
                     if remaining_reds <= 0 {
                         *reds = remaining_reds;
-                        p.curr = curr;
-                        p.second_part_start = second_part_start;
+                        p.curr = array_index(curr);
+                        p.second_part_start = array_index(second_part_start);
                         // YCF resumes after the consume check, before this comparison.
                         p.ph = PartPhase::FastCompare;
                         return None;
@@ -244,23 +225,19 @@ impl Qsort {
                 }
                 phase = PartPhase::FastTest;
 
-                // Port of the fast loop in utils.c:3511-3520. Keep the indices local
-                // until a yield, as the C function does across its reduction check.
-                let c = compare(
-                    nodes.as_ptr().wrapping_add(curr),
-                    nodes.as_ptr().wrapping_add(base),
-                );
+                // Port of the fast loop in utils.c:3511-3520.
+                let c = compare(curr, base);
                 if c < 0 {
-                    curr += 1;
+                    curr = curr.wrapping_add(1);
                 } else if c == 0 {
-                    pivot_part_start = curr - 1;
-                    pivot_part_end = curr + 1;
+                    pivot_part_start = curr.wrapping_sub(1);
+                    pivot_part_end = curr.wrapping_add(1);
                     last_part_start = second_part_start;
-                    swap_nodes(nodes.as_mut_ptr(), base, pivot_part_start);
+                    swap_nodes(base, pivot_part_start);
                     break;
                 } else {
-                    second_part_start -= 1;
-                    swap_nodes(nodes.as_mut_ptr(), curr, second_part_start);
+                    second_part_start = second_part_start.wrapping_sub(1);
+                    swap_nodes(curr, second_part_start);
                 }
             }
         }
@@ -268,17 +245,17 @@ impl Qsort {
         loop {
             if pivot_part_end == last_part_start {
                 *reds = remaining_reds;
-                return Some((pivot_part_start, pivot_part_end));
+                return Some((array_index(pivot_part_start), array_index(pivot_part_end)));
             }
             if !matches!(phase, PartPhase::SlowCompare) {
                 remaining_reds -= 1;
                 if remaining_reds <= 0 {
                     *reds = remaining_reds;
-                    p.curr = curr;
-                    p.second_part_start = second_part_start;
-                    p.pivot_part_start = pivot_part_start;
-                    p.pivot_part_end = pivot_part_end;
-                    p.last_part_start = last_part_start;
+                    p.curr = array_index(curr);
+                    p.second_part_start = array_index(second_part_start);
+                    p.pivot_part_start = array_index(pivot_part_start);
+                    p.pivot_part_end = array_index(pivot_part_end);
+                    p.last_part_start = array_index(last_part_start);
                     // YCF resumes after the consume check, before this comparison.
                     p.ph = PartPhase::SlowCompare;
                     return None;
@@ -287,19 +264,16 @@ impl Qsort {
             phase = PartPhase::SlowTest;
 
             // Port of the duplicate-pivot loop in utils.c:3555-3572.
-            let c = compare(
-                nodes.as_ptr().wrapping_add(pivot_part_end),
-                nodes.as_ptr().wrapping_add(pivot_part_end - 1),
-            );
+            let c = compare(pivot_part_end, pivot_part_end.wrapping_sub(1));
             if c == 0 {
-                pivot_part_end += 1;
+                pivot_part_end = pivot_part_end.wrapping_add(1);
             } else if c < 0 {
-                swap_nodes(nodes.as_mut_ptr(), pivot_part_start, pivot_part_end);
-                pivot_part_start += 1;
-                pivot_part_end += 1;
+                swap_nodes(pivot_part_start, pivot_part_end);
+                pivot_part_start = pivot_part_start.wrapping_add(1);
+                pivot_part_end = pivot_part_end.wrapping_add(1);
             } else {
-                last_part_start -= 1;
-                swap_nodes(nodes.as_mut_ptr(), pivot_part_end, last_part_start);
+                last_part_start = last_part_start.wrapping_sub(1);
+                swap_nodes(pivot_part_end, last_part_start);
             }
         }
     }
@@ -339,72 +313,57 @@ fn qsort_helper(nodes: &mut [HxNode], compare: NodeCompare, extra_seed: u32) {
 
 // Port of erts/emulator/beam/utils.c:3499-3587 (erts_qsort_partion_array), OTP-29.1.1.
 fn partition_array(nodes: &mut [HxNode], compare: NodeCompare, extra_seed: u32) -> (usize, usize) {
-    let base = nodes.as_ptr() as usize as u64;
+    let base = nodes.as_mut_ptr();
     let n = nodes.len();
+    let array_index = |ptr: *mut HxNode| (ptr.addr() - base.addr()) / size_of::<HxNode>();
     let compare_address = compare as *const () as usize as u64;
     let pivot_index = random_hash_64_to_32(
         u64::from(extra_seed)
             .wrapping_add(compare_address)
-            .wrapping_add(base)
+            .wrapping_add(base.addr() as u64)
             .wrapping_sub(n as u64),
     ) as usize
         % n;
-    swap_nodes(nodes.as_mut_ptr(), 0, pivot_index);
+    swap_nodes(base, base.wrapping_add(pivot_index));
 
-    let mut second_part_start = n;
-    let mut curr = 1;
+    let mut second_part_start = base.wrapping_add(n);
+    let mut curr = base.wrapping_add(1);
     while curr != second_part_start {
-        match compare(nodes.as_ptr().wrapping_add(curr), nodes.as_ptr()) {
-            value if value < 0 => curr += 1,
+        match compare(curr, base) {
+            value if value < 0 => curr = curr.wrapping_add(1),
             0 => {
-                let mut pivot_part_start = curr - 1;
-                let mut pivot_part_end = curr + 1;
+                let mut pivot_part_start = curr.wrapping_sub(1);
+                let mut pivot_part_end = curr.wrapping_add(1);
                 let mut last_part_start = second_part_start;
-                swap_nodes(nodes.as_mut_ptr(), 0, pivot_part_start);
+                swap_nodes(base, pivot_part_start);
                 while pivot_part_end != last_part_start {
-                    match compare(
-                        nodes.as_ptr().wrapping_add(pivot_part_end),
-                        nodes.as_ptr().wrapping_add(pivot_part_end - 1),
-                    ) {
-                        0 => pivot_part_end += 1,
+                    match compare(pivot_part_end, pivot_part_end.wrapping_sub(1)) {
+                        0 => pivot_part_end = pivot_part_end.wrapping_add(1),
                         value if value < 0 => {
-                            swap_nodes(nodes.as_mut_ptr(), pivot_part_start, pivot_part_end);
-                            pivot_part_start += 1;
-                            pivot_part_end += 1;
+                            swap_nodes(pivot_part_start, pivot_part_end);
+                            pivot_part_start = pivot_part_start.wrapping_add(1);
+                            pivot_part_end = pivot_part_end.wrapping_add(1);
                         }
                         _ => {
-                            last_part_start -= 1;
-                            swap_nodes(nodes.as_mut_ptr(), pivot_part_end, last_part_start);
+                            last_part_start = last_part_start.wrapping_sub(1);
+                            swap_nodes(pivot_part_end, last_part_start);
                         }
                     }
                 }
-                return (pivot_part_start, pivot_part_end);
+                return (array_index(pivot_part_start), array_index(pivot_part_end));
             }
             _ => {
-                second_part_start -= 1;
-                swap_nodes(nodes.as_mut_ptr(), curr, second_part_start);
+                second_part_start = second_part_start.wrapping_sub(1);
+                swap_nodes(curr, second_part_start);
             }
         }
     }
-    let pivot_part_start = second_part_start - 1;
-    swap_nodes(nodes.as_mut_ptr(), 0, pivot_part_start);
-    (pivot_part_start, second_part_start)
-}
-
-// Port of erts/emulator/beam/utils.c:3466-3484 (erts_qsort_swap), OTP-29.1.1.
-fn swap_nodes(base: *mut HxNode, i: usize, j: usize) {
-    if i == j {
-        return;
-    }
-    let base = base.cast::<u64>();
-    let words_per_node = std::mem::size_of::<HxNode>() / std::mem::size_of::<u64>();
-    for word in 0..words_per_node {
-        let left = base.wrapping_add(i * words_per_node + word) as usize;
-        let right = base.wrapping_add(j * words_per_node + word) as usize;
-        let value = crate::raw::load(left);
-        crate::raw::store(left, crate::raw::load(right));
-        crate::raw::store(right, value);
-    }
+    let pivot_part_start = second_part_start.wrapping_sub(1);
+    swap_nodes(base, pivot_part_start);
+    (
+        array_index(pivot_part_start),
+        array_index(second_part_start),
+    )
 }
 
 // Port of erts/emulator/beam/utils.c:3590-3618 (erts_qsort_insertion_sort), OTP-29.1.1.
@@ -412,25 +371,21 @@ fn insertion_sort(compare: NodeCompare, nodes: &mut [HxNode]) {
     if nodes.len() < 2 {
         return;
     }
-    let end = nodes.len() - 1;
-    let mut unsorted_start = 0;
+    let mut unsorted_start = nodes.as_mut_ptr();
+    let end = unsorted_start.wrapping_add(nodes.len() - 1);
     while unsorted_start < end {
         let mut smallest_so_far = unsorted_start;
-        let mut curr = smallest_so_far + 1;
+        let mut curr = smallest_so_far.wrapping_add(1);
         while curr <= end {
-            if compare(
-                nodes.as_ptr().wrapping_add(curr),
-                nodes.as_ptr().wrapping_add(smallest_so_far),
-            ) < 0
-            {
+            if compare(curr, smallest_so_far) < 0 {
                 smallest_so_far = curr;
             }
-            curr += 1;
+            curr = curr.wrapping_add(1);
         }
         if smallest_so_far != unsorted_start {
-            swap_nodes(nodes.as_mut_ptr(), unsorted_start, smallest_so_far);
+            swap_nodes(unsorted_start, smallest_so_far);
         }
-        unsorted_start += 1;
+        unsorted_start = unsorted_start.wrapping_add(1);
     }
 }
 
@@ -789,13 +744,6 @@ enum ChunkPhase {
     RootEnd,
 }
 
-// The index comes from the sorted HxNode run and its skip counts, as in hashmap_from_chunked_array.
-#[inline(always)]
-fn hxnode_word(hxns: &[HxNode], index: usize, word_offset: usize) -> u64 {
-    let node = hxns.as_ptr().wrapping_add(index) as usize;
-    crate::raw::load(node.wrapping_add(word_offset * std::mem::size_of::<u64>()))
-}
-
 /// `hashmap_from_chunked_array`: builds the trie bottom-up on an explicit stack.
 ///
 /// Port of erts/emulator/beam/erl_map.c:919-1158, OTP-29.1.1. A reserved node stays live if
@@ -912,13 +860,14 @@ impl Chunked {
             paid = false;
 
             let hdr = stack.pop();
-            ix += hxnode_word(hxns, ix, 1) as usize;
-            let skip = hxnode_word(hxns, ix, 1) as usize;
-            let vn = hxnode_word(hxns, ix + skip, 0);
+            ix += hxnode(hxns, ix).skip;
+            let node = hxnode(hxns, ix);
+            let skip = node.skip;
+            let vn = hxnode(hxns, ix + skip).hx;
             let dn = cdepth(v, vn);
             debug_assert!(v > vn);
             let mut hdr = hdr;
-            let mut res = Term(hxnode_word(hxns, ix, 3));
+            let mut res = node.val;
             if skip > 1 {
                 let wat = d.max(dn);
                 let mut dc = HAMT_MAX_LEVEL - 1;
@@ -1082,15 +1031,17 @@ impl Chunked {
                 C::Init => {
                     if self.n == 1 {
                         // Every key shares all HAMT_MAX_LEVEL hash slots.
-                        self.res = Term(hxnode_word(hxns, 0, 3));
-                        self.v = hxnode_word(hxns, 0, 0);
+                        let node = hxnode(hxns, 0);
+                        self.res = node.val;
+                        self.v = node.hx;
                         self.d = max_level - 1;
                         phase = C::OneTest;
                     } else {
                         self.ix = 0;
                         self.d = 0;
-                        self.vp = hxnode_word(hxns, 0, 0);
-                        self.v = hxnode_word(hxns, hxnode_word(hxns, 0, 1) as usize, 0);
+                        let first = hxnode(hxns, 0);
+                        self.vp = first.hx;
+                        self.v = hxnode(hxns, first.skip).hx;
                         debug_assert!(self.vp > self.v);
                         self.slot = maskval(self.vp, self.d);
                         phase = C::L1Test;
@@ -1132,8 +1083,9 @@ impl Chunked {
                     phase = C::L1Test;
                 }
                 C::AfterL1 => {
-                    self.res = Term(hxnode_word(hxns, self.ix, 3));
-                    if hxnode_word(hxns, self.ix, 1) > 1 {
+                    let node = hxnode(hxns, self.ix);
+                    self.res = node.val;
+                    if node.skip > 1 {
                         self.dc = max_level - 1;
                         phase = C::L2Test;
                     } else {
@@ -1291,9 +1243,10 @@ impl Chunked {
                 }
                 C::AfterElems => {
                     self.dn = cdepth(self.vp, self.v);
-                    self.ix += hxnode_word(hxns, self.ix, 1) as usize;
-                    self.res = Term(hxnode_word(hxns, self.ix, 3));
-                    if hxnode_word(hxns, self.ix, 1) > 1 {
+                    self.ix += hxnode(hxns, self.ix).skip;
+                    let node = hxnode(hxns, self.ix);
+                    self.res = node.val;
+                    if node.skip > 1 {
                         self.dc = max_level - 1;
                         phase = C::L8Test;
                     } else {

@@ -127,7 +127,7 @@ fn show(term: &OwnedTerm) -> String {
 #[test]
 fn library_api_matches_erl() {
     let dir = std::env::temp_dir().join(format!("arinsal-drv-lib-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     compile_driver(&dir, "lib_drv", &[]);
     compile_driver(
@@ -180,7 +180,7 @@ fn library_api_matches_erl() {
         Ok(result) => result.term,
         Err(error) => panic!("drv_lib:run/1 on Arinsal: {error}"),
     };
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     let (actual, expected) = (canonical(&actual), canonical(&expected));
     if actual != expected {
         let (OwnedTerm::Map(a), OwnedTerm::Map(e)) = (&actual, &expected) else {

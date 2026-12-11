@@ -80,29 +80,6 @@ fn is_byte(term: Term) -> bool {
         .is_some_and(|value| (0..=255).contains(&value))
 }
 
-/// Feed an aligned byte range directly, copying only a byte-aligned view with an unaligned base.
-fn binary_prefix(term: Term, count: usize, sum: &mut dyn FnMut(&[u8])) -> Result<(), WalkError> {
-    let direct = arinsal_term::erl_bits::with_binary_bytes(term, |view| {
-        if view.start_bit().is_multiple_of(8) {
-            let start = view.start_bit() / 8;
-            let end = start.saturating_add(count);
-            if let Some(bytes) = view.bytes().get(start..end) {
-                sum(bytes);
-                return true;
-            }
-        }
-        false
-    })
-    .unwrap_or(false);
-    if direct {
-        return Ok(());
-    }
-    let mut bytes = vec![0_u8; count];
-    arinsal_term::erl_bits::copy_binary_range(term, 0, &mut bytes).map_err(|_| WalkError(0))?;
-    sum(&bytes);
-    Ok(())
-}
-
 /// `do_chksum`: walk an iolist and return its unconsumed tail after at most `left` bytes.
 // Port of erts/emulator/beam/erl_bif_chksum.c (do_chksum), OTP-29.1.1.
 fn do_chksum(
@@ -115,21 +92,20 @@ fn do_chksum(
         return Ok((ioterm, 0));
     }
     if is_bitstring(ioterm) {
-        let bits = arinsal_term::erl_bits::bitstring_bit_len(ioterm).ok_or(WalkError(0))?;
-        if !bits.is_multiple_of(8) {
-            return Err(WalkError(0));
-        }
-        let mut size = bits / 8;
-        let mut rest = Term::NIL;
-        if size > left {
-            let mut heap = ProcessHeapHandle(p.heap_mut());
-            rest = TermBuilder::new(&mut heap)
-                .sub_binary(ioterm, left * 8, (size - left) * 8)
-                .expect("checksum split lies within the bitstring");
-            size = left;
-        }
-        binary_prefix(ioterm, size, sum)?;
-        return Ok((rest, size));
+        return arinsal_term::erl_bits::with_aligned_bytes(ioterm, |bytes| {
+            let mut size = bytes.len();
+            let mut rest = Term::NIL;
+            if size > left {
+                let mut heap = ProcessHeapHandle(p.heap_mut());
+                rest = TermBuilder::new(&mut heap)
+                    .sub_binary(ioterm, left * 8, (size - left) * 8)
+                    .expect("checksum split lies within the bitstring");
+                size = left;
+            }
+            sum(&bytes[..size]);
+            (rest, size)
+        })
+        .ok_or(WalkError(0));
     }
     if raw::cons_cell(ioterm).is_none() {
         return Err(WalkError(0));
@@ -320,18 +296,14 @@ fn zlib_2(p: &mut crate::CP<'_>, reg: *mut Term, adler: bool, bif_number: usize)
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_1), OTP-29.1.1.
 pub(crate) extern "C" fn crc32_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(
-        zlib_1(p, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word(),
-    )
+    zlib_1(p, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2)
 }
 
 /// `erlang:crc32/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_2), OTP-29.1.1.
 pub(crate) extern "C" fn crc32_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(
-        zlib_2(p, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word(),
-    )
+    zlib_2(p, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2)
 }
 
 /// `erlang:adler32/1`.
@@ -342,9 +314,7 @@ pub(crate) extern "C" fn adler32_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(
-        zlib_1(p, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word(),
-    )
+    zlib_1(p, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2)
 }
 
 /// `erlang:adler32/2`.
@@ -355,23 +325,21 @@ pub(crate) extern "C" fn adler32_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(
-        zlib_2(p, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word(),
-    )
+    zlib_2(p, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2)
 }
 
-fn combine(c_p: *mut ProcessHeader, reg: *mut Term, adler: bool) -> u64 {
+fn combine(c_p: *mut ProcessHeader, reg: *mut Term, adler: bool) -> Term {
     let [a, b, length] = crate::bif_table::bif_args::<3>(reg);
     let Some(a) = term_to_u32(a) else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
     let Some(b) = term_to_u32(b) else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
     let Some(length) = term_to_u32(length) else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
-    sum_term(combine_sum(adler, a, b, length)).word()
+    sum_term(combine_sum(adler, a, b, length))
 }
 
 /// `erlang:crc32_combine/3`.
@@ -381,7 +349,7 @@ pub(crate) extern "C" fn crc32_combine_3(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(combine(c_p, reg, false))
+    combine(c_p, reg, false)
 }
 
 /// `erlang:adler32_combine/3`.
@@ -391,7 +359,7 @@ pub(crate) extern "C" fn adler32_combine_3(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(combine(c_p, reg, true))
+    combine(c_p, reg, true)
 }
 
 /// `(4 * ERTS_BIF_REDS_LEFT(c_p)) & ~0x3f`: each reduction does one round of MD5 (4 bytes),
@@ -432,7 +400,7 @@ fn md5_run(p: &mut crate::CP<'_>, mut context: Md5State, data: Term) -> Term {
 pub(crate) extern "C" fn md5_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [data] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(md5_run(p, Md5State::new(), data).word())
+    md5_run(p, Md5State::new(), data)
 }
 
 /// `erlang:md5_trap/2`, the hidden trap target of `md5_1`, installed by `erts_init_trap_export`
@@ -449,7 +417,7 @@ pub(crate) extern "C" fn md5_trap_2(
     let Some(state) = md5_state_arg(context) else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(md5_run(p, state, data).word())
+    md5_run(p, state, data)
 }
 
 /// `erlang:md5_init/0`.
@@ -460,7 +428,7 @@ pub(crate) extern "C" fn md5_init_0(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(binary(p, &Md5State::new().bytes()).word())
+    binary(p, &Md5State::new().bytes())
 }
 
 /// `erlang:md5_update/2`.
@@ -472,7 +440,7 @@ pub(crate) extern "C" fn md5_update_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(md5_update(p, context, data).word())
+    md5_update(p, context, data)
 }
 
 fn md5_update(p: &mut crate::CP<'_>, context: Term, data: Term) -> Term {
@@ -519,7 +487,7 @@ pub(crate) extern "C" fn md5_final_1(
     let Some(state) = md5_state_arg(context) else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(binary(p, &state.final_digest()).word())
+    binary(p, &state.final_digest())
 }
 
 /// The 96-byte `erts_md5_state` copied between `md5_update/2` trap entries.

@@ -10,7 +10,8 @@ use arinsal_alloc::ethread::{
     ethr_tsd_get, ethr_tsd_key_create, ethr_tsd_set,
 };
 use arinsal_alloc::typed::{
-    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
+    ErtsAlcType, erts_alloc, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
+    erts_realloc_fnf,
 };
 use arinsal_thr_progress::InitOnceStatic;
 use std::cell::{Cell, UnsafeCell};
@@ -276,8 +277,7 @@ fn tid_key() -> libc::pthread_key_t {
 }
 
 fn tsd_alloc(size: usize) -> NonNull<u8> {
-    erts_alloc_fnf(ErtsAlcType::DRV_TSD, size)
-        .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DRV_TSD, size))
+    erts_alloc(ErtsAlcType::DRV_TSD, size)
 }
 
 // Port of erl_drv_thread.c (thread_exit_handler).
@@ -357,12 +357,7 @@ pub(super) fn tsd_key_create(name: *mut c_char, key: *mut ErlDrvTSDKey) -> c_int
                 USED_TSD_KEYS_LEN.store(len, Relaxed);
                 let old = NonNull::new(USED_TSD_KEYS.load(Relaxed)).expect("erl_drv_thr_init");
                 let entry = size_of::<AtomicPtr<c_char>>();
-                match erts_realloc(
-                    ErtsAlcType::DRV_TSD,
-                    old.cast(),
-                    entry * old_len as usize,
-                    entry * len as usize,
-                ) {
+                match erts_realloc_fnf(ErtsAlcType::DRV_TSD, old.cast(), entry * len as usize) {
                     Err(_) => next = -1,
                     Ok(new) => {
                         let new = new.cast::<AtomicPtr<c_char>>().as_ptr();
@@ -419,13 +414,7 @@ pub(super) fn tsd_set(dtid: ErlDrvTid, key: ErlDrvTSDKey, data: *mut c_void) {
         let (block, from) = match NonNull::new(tsd) {
             None => (tsd_alloc(entry * len as usize), 0),
             Some(old) => (
-                erts_realloc(
-                    ErtsAlcType::DRV_TSD,
-                    old.cast(),
-                    entry * old_len as usize,
-                    entry * len as usize,
-                )
-                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::DRV_TSD, entry * len as usize)),
+                erts_realloc(ErtsAlcType::DRV_TSD, old.cast(), entry * len as usize),
                 old_len,
             ),
         };

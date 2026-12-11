@@ -396,8 +396,7 @@ pub(crate) fn make_proxy_proc(previous: Option<ProcPtr>, process: ProcPtr, prio:
         None => {
             let size = Process::ALLOCATION_SIZE;
             let payload =
-                fix_alloc_payload_at(arinsal_alloc::thread_alloc_ix(), ErtsAlcType::PROC, size)
-                    .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PROC, size));
+                fix_alloc_payload_at(arinsal_alloc::thread_alloc_ix(), ErtsAlcType::PROC, size);
             let process = NonNull::new(payload.cast::<Process>()).expect("process allocation");
             let abi = ProcPtr { process }.native_abi_ptr();
             // SAFETY: this is a fresh, aligned Process allocation. The proxy uses only
@@ -413,7 +412,9 @@ pub(crate) fn make_proxy_proc(previous: Option<ProcPtr>, process: ProcPtr, prio:
     // are written directly without creating a reference to the partial Process.
     unsafe {
         let abi = proxy.native_abi_ptr();
-        (&raw mut (*abi).common.id).cast::<u64>().write(id);
+        (&raw mut (*abi).common.id)
+            .cast::<arinsal_term::Term>()
+            .write(id);
         let u = std::cell::UnsafeCell::raw_get(&raw const (*abi).u);
         (&raw mut (*u).real_proc).write(process.process.as_ptr().cast());
     }

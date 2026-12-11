@@ -150,7 +150,7 @@ pub(crate) extern "C" fn iolist_size_1(
         arg,
     };
     state.iolist.set_reds_left(p);
-    crate::native_hooks::from_raw(iolist_size_dispatch(p, reg, Term::NON_VALUE, &mut state))
+    iolist_size_dispatch(p, reg, Term::NON_VALUE, &mut state)
 }
 
 /// `erts_internal:iolist_size_continue/1`.
@@ -162,13 +162,11 @@ pub(crate) extern "C" fn iolist_size_continue_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(
-        mref.with_magic_payload_mut::<SizeHolder, _>(|holder| {
-            holder.iolist.set_reds_left(p);
-            iolist_size_dispatch(p, reg, mref, &mut holder.0)
-        })
-        .expect("iolist_size continuation owns its magic binary"),
-    )
+    mref.with_magic_payload_mut::<SizeHolder, _>(|holder| {
+        holder.iolist.set_reds_left(p);
+        iolist_size_dispatch(p, reg, mref, &mut holder.0)
+    })
+    .expect("iolist_size continuation owns its magic binary")
 }
 
 /// `iolist_size_accumulate`: add the bit count to the integer accumulator in bytes.
@@ -206,7 +204,7 @@ fn iolist_size_dispatch(
     reg: *mut Term,
     mut mref: Term,
     state: &mut SizeState,
-) -> u64 {
+) -> Term {
     let gc_disabled = !mref.is_non_value();
     let error = loop {
         match generic_iolist_size::<NO_VEC, 8>(&mut state.iolist, p) {
@@ -223,14 +221,14 @@ fn iolist_size_dispatch(
                 }
                 let x = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
                 erts_bif_prep_trap(p, x, iolist_size_continue_export(), &[mref]);
-                return arinsal_term::THE_NON_VALUE;
+                return Term::NON_VALUE;
             }
             IolistAction::Ok => {
                 if iolist_size_accumulate(p, state) {
                     if gc_disabled {
                         p.set_gc_enabled(true);
                     }
-                    return state.accumulator.tagged_word();
+                    return state.accumulator;
                 }
                 break arinsal_term::exc::EXC_SYSTEM_LIMIT;
             }
@@ -249,7 +247,7 @@ fn iolist_size_dispatch(
     let bif = crate::bif_table::trap_export(
         const { crate::bif_table::bif_index("erlang", "iolist_size", 1) },
     );
-    bif_error_trapped(p, reg, bif, &[state.arg], error).tagged_word()
+    bif_error_trapped(p, reg, bif, &[state.arg], error)
 }
 
 // ---- list_to_bitstring family ------------------------------------------------------------
@@ -261,13 +259,14 @@ pub(crate) extern "C" fn binary_list_to_bin_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(list_to_bitstring_bif(
+    let [arg] = crate::bif_table::bif_args::<1>(reg);
+    list_to_bitstring_bif(
         c_p,
         reg,
-        crate::bif_table::BIF_BINARY_LIST_TO_BIN_1,
+        arg,
+        crate::bif_table::trap_export(crate::bif_table::BIF_BINARY_LIST_TO_BIN_1),
         8,
-        false,
-    ))
+    )
 }
 
 /// `erlang:list_to_binary/1`.
@@ -277,13 +276,14 @@ pub(crate) extern "C" fn list_to_binary_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(list_to_bitstring_bif(
+    let [arg] = crate::bif_table::bif_args::<1>(reg);
+    list_to_bitstring_bif(
         c_p,
         reg,
-        crate::bif_table::BIF_ERLANG_LIST_TO_BINARY_1,
+        arg,
+        crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_LIST_TO_BINARY_1),
         8,
-        false,
-    ))
+    )
 }
 
 /// `erlang:iolist_to_binary/1`.
@@ -293,13 +293,20 @@ pub(crate) extern "C" fn iolist_to_binary_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(list_to_bitstring_bif(
+    let [arg] = crate::bif_table::bif_args::<1>(reg);
+    if let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(arg) {
+        if size % 8 == 0 {
+            return arg;
+        }
+        return crate::natives::bif::bif_badarg(c_p);
+    }
+    list_to_bitstring_bif(
         c_p,
         reg,
-        crate::bif_table::BIF_ERLANG_IOLIST_TO_BINARY_1,
+        arg,
+        crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_IOLIST_TO_BINARY_1),
         8,
-        true,
-    ))
+    )
 }
 
 /// `erlang:list_to_bitstring/1`.
@@ -309,52 +316,43 @@ pub(crate) extern "C" fn list_to_bitstring_1(
     reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(list_to_bitstring_bif(
+    let [arg] = crate::bif_table::bif_args::<1>(reg);
+    list_to_bitstring_bif(
         c_p,
         reg,
-        crate::bif_table::BIF_ERLANG_LIST_TO_BITSTRING_1,
+        arg,
+        crate::bif_table::trap_export(crate::bif_table::BIF_ERLANG_LIST_TO_BITSTRING_1),
         1,
-        false,
-    ))
+    )
 }
 
-/// `list_to_bitstring_bif`, with the `is_bitstring` head of `iolist_to_binary_1`.
-// Port of erts/emulator/beam/erl_iolist.c (list_to_bitstring_bif, iolist_to_binary_1),
-// OTP-29.1.1.
+// Port of erts/emulator/beam/erl_iolist.c (list_to_bitstring_bif), OTP-29.1.1.
 fn list_to_bitstring_bif(
     c_p: *mut ProcessHeader,
     reg: *mut Term,
-    bif_number: usize,
+    arg: Term,
+    bif: &'static arinsal_term::ExportEntry,
     unit: usize,
-    iolist_to_binary: bool,
-) -> u64 {
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let [arg] = crate::bif_table::bif_args::<1>(reg);
-    if iolist_to_binary && let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(arg) {
-        return if size % 8 == 0 {
-            crate::native_hooks::raw(arg)
-        } else {
-            crate::natives::bif::bif_badarg(c_p).tagged_word()
-        };
-    }
     let mut reds_left = p.heap().abi.fcalls;
     if reds_left < IOL2B_MIN_EXEC_REDS as i32 {
         if reds_left <= IOL2B_RESCHED_REDS as i32 {
             // ERTS_BIF_YIELD1(bif, c_p, arg): ERTS_VBUMP_ALL_REDS, then BIF_TRAP1 to itself.
             crate::bif_traps::vbump_all_reds(p);
             let x = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
-            erts_bif_prep_trap(p, x, crate::bif_table::trap_export(bif_number), &[arg]);
-            return arinsal_term::THE_NON_VALUE;
+            erts_bif_prep_trap(p, x, bif, &[arg]);
+            return Term::NON_VALUE;
         }
         // Allow a bit more reductions...
         reds_left = IOL2B_MIN_EXEC_REDS as i32;
     }
     if arg == Term::NIL {
         let mut heap = ProcessHeapHandle(p.heap_mut());
-        return crate::native_hooks::raw(TermBuilder::new(&mut heap).bitstring(&[], 0));
+        return TermBuilder::new(&mut heap).bitstring(&[], 0);
     }
     let Ok(cons) = Cons::try_from(arg) else {
-        return crate::natives::bif::bif_badarg(c_p).tagged_word();
+        return crate::natives::bif::bif_badarg(c_p);
     };
     // Check for the `[bitstring()]` case.
     let (head, tail) = cons.pair();
@@ -362,13 +360,13 @@ fn list_to_bitstring_bif(
         && tail == Term::NIL
         && size % unit == 0
     {
-        return crate::native_hooks::raw(head);
+        return head;
     }
     let mut state = L2bState {
         copy: CopyState::new(arg),
         result: Term::NIL,
         arg,
-        bif: crate::bif_table::trap_export(bif_number),
+        bif,
         iolist_to_buf_size: if unit == 8 {
             list_to_binary_size
         } else {
@@ -393,13 +391,11 @@ pub(crate) extern "C" fn list_to_bitstring_continue_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(
-        mref.with_magic_payload_mut::<L2bHolder, _>(|holder| {
-            holder.copy.iolist.set_reds_left(p);
-            list_to_bitstring_dispatch(p, reg, &mut holder.0, Some(mref))
-        })
-        .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p).tagged_word()),
-    )
+    mref.with_magic_payload_mut::<L2bHolder, _>(|holder| {
+        holder.copy.iolist.set_reds_left(p);
+        list_to_bitstring_dispatch(p, reg, &mut holder.0, Some(mref))
+    })
+    .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p))
 }
 
 // Port of erts/emulator/beam/erl_iolist.c:837 (list_to_binary_size), OTP-29.1.1.
@@ -455,14 +451,14 @@ fn list_to_bitstring_dispatch(
     reg: *mut Term,
     state: &mut L2bState,
     mref: Option<Term>,
-) -> u64 {
+) -> Term {
     let gc_disabled = mref.is_some();
     match list_to_bitstring_engine(state, p) {
         IolistAction::Ok => {
             if gc_disabled {
                 p.set_gc_enabled(true);
             }
-            crate::native_hooks::raw(state.result)
+            state.result
         }
         IolistAction::Yield => {
             let mref = match mref {
@@ -478,7 +474,7 @@ fn list_to_bitstring_dispatch(
             };
             let x = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
             erts_bif_prep_trap(p, x, list_to_bitstring_continue_export(), &[mref]);
-            arinsal_term::THE_NON_VALUE
+            Term::NON_VALUE
         }
         action => {
             let error = if action == IolistAction::Overflow {
@@ -489,7 +485,7 @@ fn list_to_bitstring_dispatch(
             if gc_disabled && gc_enable(p) {
                 crate::bif_traps::vbump_all_reds(p);
             }
-            bif_error_trapped(p, reg, state.bif, &[state.arg], error).tagged_word()
+            bif_error_trapped(p, reg, state.bif, &[state.arg], error)
         }
     }
 }
@@ -505,21 +501,21 @@ pub(crate) extern "C" fn iolist_to_iovec_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
-    let badarg = || crate::natives::bif::bif_badarg(c_p).tagged_word();
+    let badarg = || crate::natives::bif::bif_badarg(c_p);
     if arg == Term::NIL {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
+        return Term::NIL;
     }
     let Ok(cons) = Cons::try_from(arg) else {
         let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(arg) else {
-            return crate::native_hooks::from_raw(badarg());
+            return badarg();
         };
         if size % 8 != 0 {
-            return crate::native_hooks::from_raw(badarg());
+            return badarg();
         } else if size > 0 {
             let cell = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).list_from_iter([arg]);
-            return crate::native_hooks::from_raw(crate::native_hooks::raw(cell));
+            return cell;
         }
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
+        return Term::NIL;
     };
     // Check for the `[bitstring()]` case.
     let (head, tail) = cons.pair();
@@ -527,11 +523,11 @@ pub(crate) extern "C" fn iolist_to_iovec_1(
         && let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(head)
     {
         if size % 8 != 0 {
-            return crate::native_hooks::from_raw(badarg());
+            return badarg();
         } else if size > 0 {
-            return crate::native_hooks::from_raw(crate::native_hooks::raw(arg));
+            return arg;
         }
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
+        return Term::NIL;
     }
     let mut state = VecState {
         copy: CopyState::new(arg),
@@ -539,7 +535,7 @@ pub(crate) extern "C" fn iolist_to_iovec_1(
         arg,
     };
     state.copy.iolist.set_reds_left(p);
-    crate::native_hooks::from_raw(iolist_to_iovec_dispatch(p, reg, &mut state, None))
+    iolist_to_iovec_dispatch(p, reg, &mut state, None)
 }
 
 /// `erts_internal:iolist_to_iovec_continue/1`.
@@ -551,13 +547,11 @@ pub(crate) extern "C" fn iolist_to_iovec_continue_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(
-        mref.with_magic_payload_mut::<VecHolder, _>(|holder| {
-            holder.copy.iolist.set_reds_left(p);
-            iolist_to_iovec_dispatch(p, reg, &mut holder.0, Some(mref))
-        })
-        .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p).tagged_word()),
-    )
+    mref.with_magic_payload_mut::<VecHolder, _>(|holder| {
+        holder.copy.iolist.set_reds_left(p);
+        iolist_to_iovec_dispatch(p, reg, &mut holder.0, Some(mref))
+    })
+    .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p))
 }
 
 /// `iolist_to_iovec_engine`.
@@ -601,14 +595,14 @@ fn iolist_to_iovec_dispatch(
     reg: *mut Term,
     state: &mut VecState,
     mref: Option<Term>,
-) -> u64 {
+) -> Term {
     let gc_disabled = mref.is_some();
     match iolist_to_iovec_engine(state, p) {
         IolistAction::Ok => {
             if gc_disabled {
                 p.set_gc_enabled(true);
             }
-            crate::native_hooks::raw(state.result)
+            state.result
         }
         IolistAction::Yield => {
             let mref = match mref {
@@ -623,7 +617,7 @@ fn iolist_to_iovec_dispatch(
             };
             let x = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
             erts_bif_prep_trap(p, x, iolist_to_iovec_continue_export(), &[mref]);
-            arinsal_term::THE_NON_VALUE
+            Term::NON_VALUE
         }
         action => {
             let error = if action == IolistAction::Overflow {
@@ -641,7 +635,6 @@ fn iolist_to_iovec_dispatch(
                 &[state.arg],
                 error,
             )
-            .tagged_word()
         }
     }
 }

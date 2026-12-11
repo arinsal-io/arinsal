@@ -618,8 +618,7 @@ fn fun_layout_copy_and_conversion() {
     });
     let local = builder.local_fun(&entry, &[Term::small(42).unwrap()]);
     assert_eq!(size_object(local), 3);
-    // SAFETY: the owning heap is live and stable.
-    let fun_view = unsafe { local.fun_ref().unwrap() };
+    let fun_view = arinsal_term::raw::fun_view(&local).unwrap();
     assert!(matches!(fun_view, FunRef::Local { .. }));
     let mut dst = VecHeap::new();
     let copied = copy_term(local, &mut dst);
@@ -671,8 +670,7 @@ fn native_record_layout_order_hash_and_copy() {
         )
         .unwrap();
     assert!(first.is_record());
-    // SAFETY: both record instances and definitions remain on the live heap.
-    let view = unsafe { first.record_ref().unwrap() };
+    let view = arinsal_term::raw::record_view(&first).unwrap();
     assert_eq!(view.len(), 3);
     assert_eq!(view.key(0), Some(alpha));
     assert_eq!(view.key(1), Some(beta));
@@ -752,8 +750,7 @@ fn differential_atom_key_map_internal_hash() {
             (false_atom, Term::small(1).unwrap()),
         ])
         .unwrap();
-    // SAFETY: map and key tuple remain on the live heap.
-    let view = unsafe { map.flatmap_ref().unwrap() };
+    let view = arinsal_term::raw::MapRef::try_from(map).unwrap();
     assert_eq!(view.iter().next().unwrap().0, false_atom);
     assert_eq!(make_hash2(map) as u64, reference[0]);
     assert_eq!(phash(map, 1_u64 << 32), Some(reference[1]));

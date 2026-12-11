@@ -215,7 +215,7 @@ fn cli_help_non_pollable_registration_fires_once() {
             writable: false,
         },
         move |_, ready| {
-            let _ = tx.send(ready);
+            let _delivery = tx.send(ready);
         },
     )
     .unwrap();

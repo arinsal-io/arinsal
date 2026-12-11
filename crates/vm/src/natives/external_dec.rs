@@ -128,24 +128,21 @@ impl DecodeInput {
 
 // Port of erts/emulator/beam/erl_bits.h (erts_get_aligned_binary_bytes_extra), OTP-29.1.1.
 fn decode_input(term: Term) -> Result<DecodeInput, TermError> {
-    let view = arinsal_term::raw::bif_arg_binary_ref(term).ok_or(TermError::BadArg)?;
+    let view = arinsal_term::raw::BinRef::try_from(term).map_err(|_| TermError::BadArg)?;
     if !view.bit_len().is_multiple_of(8) {
         return Err(TermError::BadArg);
     }
     // `erts_get_aligned_binary_bytes_extra`: aligned bytes are used where they lie (heap binary,
     // refc binary or sub binary); only an unaligned sub binary is copied.
     let len = view.bit_len() / 8;
-    if view.start_bit().is_multiple_of(8) {
-        let offset = view.start_bit() / 8;
-        Ok(DecodeInput::Aligned(raw::AlignedInput::new(
-            &view.bytes()[offset..offset + len],
-        )))
+    if let Some(aligned) = view.bytes() {
+        Ok(DecodeInput::Aligned(raw::AlignedInput::new(aligned)))
     } else {
         let mut bytes = ExtTermData::alloc(len);
         arinsal_term::erl_bits::copy_binary_to_buffer(
             bytes.zeroed_bytes_mut(),
             0,
-            view.bytes(),
+            view.window(),
             view.start_bit(),
             view.bit_len(),
         )
@@ -324,7 +321,7 @@ impl B2tContext {
         let B2tPhase::Decode(dc, _) = &mut self.phase else {
             unreachable!();
         };
-        dc.next = WordPtr::from_word(&mut dc.res);
+        dc.next = WordPtr::from_ptr((&raw mut dc.res).cast());
         dc.factory = Some(HeapFactory::proc_prealloc_init(
             heap,
             self.heap_words.expect("completed heap size"),
@@ -360,7 +357,7 @@ impl B2tContext {
             return Ok(None);
         };
         let factory = dc.factory.as_mut().expect("completed decode factory");
-        let mut res = arinsal_term::raw::term_from_bits(dc.res);
+        let mut res = dc.res;
         if self.used {
             let used = if self.plain.is_some() {
                 self.used_prefix

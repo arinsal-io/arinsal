@@ -52,7 +52,7 @@ fn compile_driver(dir: &Path, name: &str) {
 #[test]
 fn port_run_queue_and_refc_match_erl() {
     let dir = std::env::temp_dir().join(format!("arinsal-port-runq-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).expect("test directory");
     compile_driver(&dir, "sched_drv");
     compile_driver(&dir, "io_drv");
@@ -72,5 +72,5 @@ fn port_run_queue_and_refc_match_erl() {
         crate::common::eval_once(Path::new("erl"), &flags, &dir, &expr).expect("erl port_runq");
     let actual = crate::common::peer_eval_dir(&flags, &dir, &expr);
     assert_eq!(expected, actual);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

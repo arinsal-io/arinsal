@@ -180,7 +180,7 @@ fn halt_exit_status_output_and_port_timeout_match_otp_29() {
         let expected = reference_eval(&dir, function);
         let actual = arinsal_boot(&dir, function, None);
         assert_output_matches(&expected, &actual, function);
-        let _ = fs::remove_dir_all(dir);
+        drop(fs::remove_dir_all(dir));
     }
 
     for function in ["flush_output", "no_flush"] {
@@ -188,7 +188,7 @@ fn halt_exit_status_output_and_port_timeout_match_otp_29() {
         let expected = reference_eval(&dir, function);
         let actual = arinsal_boot(&dir, function, None);
         assert_output_matches(&expected, &actual, function);
-        let _ = fs::remove_dir_all(dir);
+        drop(fs::remove_dir_all(dir));
     }
 }
 
@@ -197,7 +197,7 @@ fn halt_counts_ports_already_flushing_like_otp_29() {
     let dir = fixture();
     let expected = reference_eval(&dir, "closing_port_timeout");
     let actual = arinsal_boot(&dir, "closing_port_timeout", None);
-    let _ = fs::remove_dir_all(dir);
+    drop(fs::remove_dir_all(dir));
     assert_eq!(expected.status.code(), Some(255), "OTP flush timeout");
     assert_output_matches(&expected, &actual, "closing_port_timeout");
 }
@@ -225,7 +225,7 @@ fn halt_string_writes_slogan_and_crash_dump_like_otp_29() {
             .any(|line| line == b"Slogan: msg\n")
     );
     assert_crash_dump_matches(&expected_dump, &actual_dump);
-    let _ = fs::remove_dir_all(dir);
+    drop(fs::remove_dir_all(dir));
 }
 
 /// The sections erl_crash_dump.c writes that this runtime ports: the header, the scheduler
@@ -441,7 +441,7 @@ fn procs_report_and_process_dump_match_otp_29() {
                 "procs =port lines"
             );
         }
-        let _ = fs::remove_dir_all(dir);
+        drop(fs::remove_dir_all(dir));
     }
 }
 
@@ -488,7 +488,7 @@ fn crash_dump_memory_counts_signals_in_transit_like_otp_29() {
     let actual = run(env!("CARGO_BIN_EXE_arinsal"));
     assert_eq!(actual.status.code(), Some(1), "{actual:?}");
     assert_eq!(memory(&dumped_proc(&dump)), expected);
-    let _ = fs::remove_dir_all(dir);
+    drop(fs::remove_dir_all(dir));
 }
 
 /// A dump line with its addresses (runs of eight or more upper-case hex digits, `%p`'s `0x` +
@@ -568,7 +568,7 @@ fn crash_dump_deep_process_dump_matches_otp_29() {
     assert_eq!(actual.status.code(), Some(1), "{actual:?}");
     let actual_pid = fs::read_to_string(dump.with_extension("dump.pid")).unwrap();
     let actual_lines = dump_lines(&fs::read(&dump).unwrap());
-    let _ = fs::remove_dir_all(dir);
+    drop(fs::remove_dir_all(dir));
 
     // The four sections of the fixture process, in order, with the same lines.
     let proc_sections = |lines: &[String], pid: &str| {
@@ -687,7 +687,7 @@ fn halt_abort_signal_and_output_match_otp_29() {
     assert_eq!(actual.status.signal(), expected.status.signal());
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
-    let _ = fs::remove_dir_all(dir);
+    drop(fs::remove_dir_all(dir));
 }
 
 /// The `=allocator:<tag>` blocks of a crash dump in file order, each with the key of every
@@ -732,5 +732,5 @@ fn crash_dump_allocator_blocks_match_otp_29() {
     for ((tag, actual), (_, expected)) in actual.iter().zip(&expected) {
         assert_eq!(actual, expected, "{tag}");
     }
-    let _ = fs::remove_dir_all(dir);
+    drop(fs::remove_dir_all(dir));
 }

@@ -268,21 +268,14 @@ fn with_aligned_binary_bytes<T>(
     term: Term,
     f: impl FnOnce(&[u8]) -> Result<T, TermError>,
 ) -> Result<T, TermError> {
-    if term.classify() != TermKind::Bitstring {
-        return Err(TermError::BadArg);
-    }
     let mut f = Some(f);
     let aligned = with_binary_bytes(term, |view| {
         if !view.bit_len().is_multiple_of(8) {
             return Err(TermError::BadArg);
         }
-        if !view.start_bit().is_multiple_of(8) {
+        let Some(bytes) = view.bytes() else {
             return Ok(None);
-        }
-        let start = view.start_bit() / 8;
-        let len = view.bit_len() / 8;
-        let end = start.checked_add(len).ok_or(TermError::BadArg)?;
-        let bytes = view.bytes().get(start..end).ok_or(TermError::BadArg)?;
+        };
         let call = f.take().expect("callback called once");
         Ok(Some(call(bytes)?))
     })
@@ -975,25 +968,14 @@ impl Subject {
 
 // Port of erts/emulator/beam/erl_bif_re.c:1660-1687 (pin bitstring subjects), OTP-29.1.1.
 fn prepared_subject(term: Term) -> Result<Option<Subject>, TermError> {
-    if term.classify() != TermKind::Bitstring {
-        return Ok(None);
-    }
-    let owner = arinsal_term::binary_owner(term);
     Ok(with_binary_bytes(term, |view| {
-        if !view.start_bit().is_multiple_of(8) || !view.bit_len().is_multiple_of(8) {
-            return None;
-        }
-        let start = view.start_bit() / 8;
-        let len = view.bit_len() / 8;
-        let end = start.checked_add(len)?;
-        let bytes = view.bytes().get(start..end)?;
-        if view.is_off_heap()
-            && len > 64
-            && let Some(owner) = owner
+        let bytes = view.bytes()?;
+        if bytes.len() > 64
+            && let Some(owner) = view.retain_owner()
         {
             return Some(Subject::Binary {
                 data: bytes.as_ptr() as usize,
-                len,
+                len: bytes.len(),
                 _owner: owner,
             });
         }
@@ -1008,16 +990,7 @@ fn subject_byte_at(state: &RunState, subject: Option<Term>, index: usize) -> Opt
         return bytes.get(index).copied();
     }
     let subject = subject?;
-    with_binary_bytes(subject, |view| {
-        if !view.start_bit().is_multiple_of(8)
-            || !view.bit_len().is_multiple_of(8)
-            || index >= view.bit_len() / 8
-        {
-            return None;
-        }
-        view.bytes().get(view.start_bit() / 8 + index).copied()
-    })
-    .flatten()
+    with_binary_bytes(subject, |view| view.bytes()?.get(index).copied()).flatten()
 }
 
 /// A match that ran out of its loop budget, with everything needed to continue it.
@@ -1601,7 +1574,6 @@ fn build_exec_return<H: HeapAlloc + ?Sized>(
         return Ok(tag);
     }
     let can_reference = subject
-        .filter(|term| term.classify() == TermKind::Bitstring)
         .and_then(|term| {
             with_binary_bytes(term, |view| {
                 view.is_off_heap()
@@ -1745,17 +1717,11 @@ fn with_subject_range<T>(
     }
     let subject = subject.ok_or(TermError::BadArg)?;
     with_binary_bytes(subject, |view| {
-        if !view.start_bit().is_multiple_of(8)
-            || !view.bit_len().is_multiple_of(8)
-            || end > view.bit_len() / 8
-        {
-            return Err(TermError::BadArg);
-        }
-        let start = (view.start_bit() / 8)
-            .checked_add(start)
+        let bytes = view
+            .bytes()
+            .and_then(|bytes| bytes.get(start..end))
             .ok_or(TermError::BadArg)?;
-        let end = start.checked_add(length).ok_or(TermError::BadArg)?;
-        f(view.bytes().get(start..end).ok_or(TermError::BadArg)?)
+        f(bytes)
     })
     .ok_or(TermError::BadArg)?
 }

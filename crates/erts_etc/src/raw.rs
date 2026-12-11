@@ -465,8 +465,8 @@ impl ErlCallClient {
                     .unwrap_or(bytes.len());
                 use std::io::Write;
                 let mut stdout = std::io::stdout().lock();
-                let _ = stdout.write_all(&bytes[..output_length]);
-                let _ = stdout.flush();
+                drop(stdout.write_all(&bytes[..output_length]));
+                drop(stdout.flush());
                 reply.0.index = initial_index;
                 continue;
             }

@@ -317,7 +317,7 @@ fn atom_hvalue(atom: crate::Atom) -> u32 {
 
 /// `fun_val` of a live fun.
 #[inline(always)]
-fn fun_of<'a>(term: Term) -> crate::FunRef<'a> {
+fn fun_of(term: &Term) -> crate::FunRef<'_> {
     raw::fun_view(term).expect("a fun")
 }
 
@@ -619,7 +619,7 @@ fn make_hash2_helper<const CAN_TRAP: bool>(
                     tuple_elements!(Tuple::try_from(term).expect("a tuple"), i);
                 }
                 TrapLocation::Fun { num_free } => {
-                    let crate::FunRef::Local { free_vars, .. } = fun_of(term) else {
+                    let crate::FunRef::Local { free_vars, .. } = fun_of(&term) else {
                         unreachable!("a fun_subtag trap holds a local fun")
                     };
                     elements!(free_vars, num_free, Fun::num_free);
@@ -1129,7 +1129,7 @@ pub fn make_hash(mut term: Term) -> u32 {
                 hash = hash.wrapping_mul(if value < 0 { F4 } else { F3 });
             }
             Ok(Bitstring) => hash = hash_binary_bytes(term, hash),
-            Ok(Fun) => match fun_of(term) {
+            Ok(Fun) => match fun_of(&term) {
                 crate::FunRef::Local { entry, free_vars } => {
                     let num_free = free_vars.len();
                     hash = hash

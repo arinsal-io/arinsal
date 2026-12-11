@@ -89,7 +89,7 @@ fn dump_dir() -> Option<&'static PathBuf> {
         if dumped && dump_dir_ready(&private) && std::fs::rename(&private, &dir).is_ok() {
             return Some(dir);
         }
-        let _ = std::fs::remove_dir_all(&private);
+        drop(std::fs::remove_dir_all(&private));
         dump_dir_ready(&dir).then_some(dir)
     })
     .as_ref()
@@ -182,7 +182,7 @@ pub fn erts_beams(modules: &[&str]) -> Option<Vec<Vec<u8>>> {
             "skipping: erl could not retrieve boot module BEAM files ({})",
             String::from_utf8_lossy(&output.stderr)
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         return None;
     }
 
@@ -190,7 +190,7 @@ pub fn erts_beams(modules: &[&str]) -> Option<Vec<Vec<u8>>> {
         .iter()
         .map(|module| std::fs::read(dir.join(format!("{module}.beam"))).ok())
         .collect::<Option<Vec<_>>>();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     beams
 }
 
@@ -290,7 +290,7 @@ pub fn generated_misc_emitters_dump() -> Option<String> {
             )
         });
         let i_get = std::fs::read(dir.join("arinsal_port_i_get_fixture.asm")).ok()?;
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         Some(format!(
             "{}\n{}\n{}\n{}",
             String::from_utf8_lossy(&first),
@@ -663,7 +663,7 @@ fn assemble_sections(source: &str, sections: &[String]) -> Option<Vec<Vec<u8>>> 
         }
         bins.iter().map(|bin| std::fs::read(bin).ok()).collect()
     })();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     bytes
 }
 
@@ -1915,7 +1915,7 @@ pub fn erts_dump_of(modules: &[(&str, &str, &[&str])]) -> Option<Vec<String>> {
             Some(String::from_utf8_lossy(&bytes).into_owned())
         })
         .collect::<Option<Vec<_>>>();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     if !dumped || dumps.is_none() {
         eprintln!("skipping: erl +JDdump failed or is not available");
     }

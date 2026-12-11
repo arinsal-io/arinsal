@@ -597,7 +597,7 @@ impl BeamModuleAssembler {
         let bif_number = arinsal_beamops::erts_active_export_entry((m, f, a.get() as u32))
             .and_then(|e| usize::try_from(e.bif_number()).ok())
             .expect("call_bif_mfa of a function that is not a BIF");
-        if self.asm.a.logger_text().is_some() {
+        if self.asm.a.has_logger() {
             let atoms = arinsal_term::global_atoms();
             let text = |atom| atoms.text(atom).unwrap_or_default();
             let line = format!("HBIF: {}:{}/{}", text(m), text(f), a.get());
@@ -645,7 +645,7 @@ impl BeamModuleAssembler {
         self.asm
             .a
             .emit_rip_label(entry, |e| e.lea(ARG3, Mem::rip(0, 8)));
-        if self.asm.a.logger_text().is_some() {
+        if self.asm.a.has_logger() {
             let import = self.beam_file.import_entry(export);
             let atoms = arinsal_term::global_atoms();
             let module = atoms.text(import.module.as_atom().expect("import module atom"));

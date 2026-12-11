@@ -2,8 +2,7 @@
 
 use super::*;
 use arinsal_alloc::typed::{
-    AllocBlock, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
-    erts_realloc_enomem,
+    AllocBlock, ErtsAlcType, erts_alloc, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
 };
 use arinsal_term::Atom;
 use std::ffi::c_void;
@@ -109,8 +108,7 @@ impl DbCleanupState {
     pub(crate) fn new(state: DbCleanup) -> Self {
         const { assert!(std::mem::align_of::<DbCleanup>() <= std::mem::align_of::<u64>()) };
         let words = std::mem::size_of::<DbCleanup>().div_ceil(std::mem::size_of::<u64>());
-        let mut block = AllocBlock::new(ErtsAlcType::DB_PROC_CLEANUP, words)
-            .expect("erts_alloc ERTS_ALC_T_DB_PROC_CLEANUP");
+        let mut block = AllocBlock::new(ErtsAlcType::DB_PROC_CLEANUP, words);
         // SAFETY: the new word-aligned block is exclusively owned and sized for the state.
         unsafe { block.as_mut_ptr().cast::<DbCleanup>().write(state) };
         Self(block)
@@ -1797,7 +1795,7 @@ pub(crate) unsafe fn copy_out_registers(
     reg: *const u64,
 ) {
     if arity > *max_arg_reg {
-        *arg_reg = alloc_arg_reg(*arg_reg, def_arg_reg, *max_arg_reg, arity);
+        *arg_reg = alloc_arg_reg(*arg_reg, def_arg_reg, arity);
         *max_arg_reg = arity;
     }
     // SAFETY: growth provides `arity` slots and the scheduler owns the disjoint source.
@@ -1883,7 +1881,7 @@ pub(super) fn arg_reg_grow(
     let max = usize::from(*max_arg_reg);
     let inline = def_arg_reg.as_mut_ptr().cast::<u64>();
     let old = if max <= DEF_ARG_REG { inline } else { *arg_reg };
-    let new = alloc_arg_reg(old, inline, *max_arg_reg, arity).cast::<Term>();
+    let new = alloc_arg_reg(old, inline, arity).cast::<Term>();
     // SAFETY: the new block holds `arity` words. Reallocation preserves its old prefix.
     // An inline prefix still belongs to the process and must be copied for this caller.
     unsafe {
@@ -1900,15 +1898,14 @@ pub(super) fn arg_reg_grow(
 
 // Port of erts/emulator/beam/beam_common.c:320-327 (copy_out_registers), OTP-29.1.1.
 #[cold]
-fn alloc_arg_reg(arg_reg: *mut u64, def_arg_reg: *mut u64, old: u8, arity: u8) -> *mut u64 {
+fn alloc_arg_reg(arg_reg: *mut u64, def_arg_reg: *mut u64, arity: u8) -> *mut u64 {
     let ty = ErtsAlcType::ARG_REG;
     let size = usize::from(arity) * std::mem::size_of::<Term>();
     let block = if arg_reg == def_arg_reg {
-        erts_alloc_fnf(ty, size).unwrap_or_else(|_| erts_alloc_enomem(ty, size))
+        erts_alloc(ty, size)
     } else {
-        let old_size = usize::from(old) * std::mem::size_of::<Term>();
         let block = NonNull::new(arg_reg.cast()).expect("grown arg_reg has an allocation");
-        erts_realloc(ty, block, old_size, size).unwrap_or_else(|_| erts_realloc_enomem(ty, size))
+        erts_realloc(ty, block, size)
     };
     block.cast().as_ptr()
 }

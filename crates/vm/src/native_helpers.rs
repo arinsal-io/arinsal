@@ -9,15 +9,13 @@ use arinsal_term::Term;
 /// Resolves the on-load function in the process-visible active code tables.
 // Port of erts/emulator/beam/jit/x86/instr_bif.cpp:1136 (get_on_load_address), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module_raw: u64) -> usize {
+pub extern "C" fn get_on_load_address(header: *mut ProcessHeader, module: Term) -> usize {
     let p = &mut crate::CP::bif_p(header);
     let ix = crate::code_ix::erts_active_code_ix();
-    let address = crate::native_hooks::from_raw(module_raw)
-        .as_atom()
-        .and_then(|module| {
-            let instance = crate::module::erts_get_module(&module, ix)?.on_load()?;
-            instance.on_load_address()
-        });
+    let address = module.as_atom().and_then(|module| {
+        let instance = crate::module::erts_get_module(&module, ix)?.on_load()?;
+        instance.on_load_address()
+    });
     match address {
         Some(address) => address,
         None => {

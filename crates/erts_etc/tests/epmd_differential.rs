@@ -97,12 +97,14 @@ impl Drop for EpmdProcess {
             let _ = run_cli(&self.executable, self.port, &["-kill"]);
         }
         if self.child.try_wait().ok().flatten().is_none() {
-            let _ = Command::new("/bin/kill")
-                .args(["-TERM", &format!("-{}", self.child.id())])
-                .status();
-            let _ = self.child.kill();
+            drop(
+                Command::new("/bin/kill")
+                    .args(["-TERM", &format!("-{}", self.child.id())])
+                    .status(),
+            );
+            drop(self.child.kill());
         }
-        let _ = self.child.wait();
+        drop(self.child.wait());
     }
 }
 
@@ -151,7 +153,7 @@ fn wait_with_output_within(mut child: Child, limit: Duration) -> Output {
         thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut stream) = stream {
-                let _ = stream.read_to_end(&mut bytes);
+                stream.read_to_end(&mut bytes).expect("read child output");
             }
             bytes
         })
@@ -164,7 +166,7 @@ fn wait_with_output_within(mut child: Child, limit: Duration) -> Output {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            drop(child.kill());
             break child.wait().expect("wait for killed child");
         }
         thread::sleep(Duration::from_millis(10));
@@ -574,10 +576,12 @@ fn erl_registers_with_arinsal_epmd(arinsal: &Path, port: u16) {
         thread::sleep(Duration::from_millis(50));
     }
     if !registered {
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &format!("-{}", child.id())])
-            .status();
-        let _ = child.kill();
+        drop(
+            Command::new("/bin/kill")
+                .args(["-TERM", &format!("-{}", child.id())])
+                .status(),
+        );
+        drop(child.kill());
     }
     let output = wait_with_output_within(
         child,

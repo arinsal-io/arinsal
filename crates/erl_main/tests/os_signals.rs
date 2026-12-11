@@ -46,7 +46,7 @@ fn run(arinsal: bool, extra: &[&str], eval: &str, signal: &str) -> Outcome {
         .status()
         .expect("kill");
     let mut rest = String::new();
-    let _ = out.read_to_string(&mut rest);
+    out.read_to_string(&mut rest).expect("read emulator output");
     let status = child.wait().expect("wait");
     // Report headers carry a timestamp.
     let rest = rest
@@ -136,5 +136,5 @@ fn set_signal_handle_delivers_to_custom_handler() {
         assert_eq!(erl, ours, "{set}");
         assert!(erl.2.contains(&format!("event {set}")), "{set}: {}", erl.2);
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

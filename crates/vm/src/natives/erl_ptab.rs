@@ -229,16 +229,20 @@ arinsal_term::magic_payload!(TrapContext<PtabListBifData> => cleanup_ptab_list_b
 // Port of erts/emulator/beam/bif.c (processes_0), OTP-29.1.1.
 pub(crate) extern "C" fn processes_0(
     c_p: *mut ProcessHeader,
-    reg: *mut Term,
-    i: ErtsCodePtr,
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(ptab_list(c_p, reg, i, true))
+    erts_ptab_list(c_p, crate::erl_process::erts_proc())
 }
 
 /// `ports/0`.
 // Port of erts/emulator/beam/bif.c (ports_0), OTP-29.1.1.
-pub(crate) extern "C" fn ports_0(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(ptab_list(c_p, reg, i, false))
+pub(crate) extern "C" fn ports_0(
+    c_p: *mut ProcessHeader,
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    erts_ptab_list(c_p, crate::port::erts_port())
 }
 
 /// `erlang:ptab_list_continue/2`.
@@ -256,33 +260,29 @@ pub(crate) extern "C" fn ptab_list_continue_2(
         ptab_list_bif_engine(p, state, &mut accumulator, Some(&mut magic_ref), reds_left)
     });
     let Some(result) = result else {
-        return crate::native_hooks::from_raw(fail(c_p, TermError::BadArg));
+        return fail(c_p, TermError::BadArg);
     };
     set_bif_arg(reg, 0, accumulator);
     set_bif_arg(reg, 1, magic_ref);
     let done = match result {
         Ok(done) => done,
         Err(error) => {
-            return crate::native_hooks::from_raw(fail(c_p, error));
+            return fail(c_p, error);
         }
     };
     if done {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(accumulator));
+        return accumulator;
     }
 
     crate::bif_traps::vbump_all_reds(p);
     bif_trap_export(p, ptab_list_continue_export(), &[accumulator, magic_ref])
 }
 
-fn ptab_list(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr, processes: bool) -> u64 {
+// Port of erts/emulator/beam/erl_ptab.c (erts_ptab_list), OTP-29.1.1.
+fn erts_ptab_list(c_p: *mut ProcessHeader, ptab: &'static ErtsPTab) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let reds_left = p.heap().abi.fcalls.max(0) as u32;
 
-    let ptab = if processes {
-        crate::erl_process::erts_proc()
-    } else {
-        crate::port::erts_port()
-    };
     let state = MagicBin::with_erts_payload_size_and_refn(
         TrapContext::new(PtabListBifData::new(ptab)),
         ERTS_PTAB_LIST_STATE_SIZE,
@@ -298,14 +298,13 @@ fn ptab_list(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr, processes
         }
     };
     if done {
-        return crate::native_hooks::raw(accumulator);
+        return accumulator;
     }
 
     let magic_ref =
         TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(MagicBin::clone(&state));
     crate::bif_traps::vbump_all_reds(p);
-    set_bif_arg(reg, 0, accumulator);
-    bif_trap_export(p, ptab_list_continue_export(), &[accumulator, magic_ref]).tagged_word()
+    bif_trap_export(p, ptab_list_continue_export(), &[accumulator, magic_ref])
 }
 
 fn run_state(
@@ -437,9 +436,9 @@ fn build_ptab_result(
 
 #[cold]
 #[inline(never)]
-fn fail(c_p: *mut ProcessHeader, error: TermError) -> u64 {
+fn fail(c_p: *mut ProcessHeader, error: TermError) -> Term {
     match error {
-        TermError::SystemLimit => bif_system_limit(c_p).tagged_word(),
-        _ => bif_badarg(c_p).tagged_word(),
+        TermError::SystemLimit => bif_system_limit(c_p),
+        _ => bif_badarg(c_p),
     }
 }

@@ -88,7 +88,7 @@ fn smoke_driver_matches_erl() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("arinsal-drv-smoke-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     compile_driver(&dir, "smoke_drv", &[]);
     compile_driver(&dir, "smoke_v_drv", &["-DSMOKE_OUTPUTV"]);
@@ -138,7 +138,7 @@ fn smoke_driver_matches_erl() {
         Ok(result) => result.term,
         Err(error) => panic!("drv_smoke:run/1 on Arinsal: {error}"),
     };
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     let sorted = |term: &OwnedTerm| match term {
         OwnedTerm::Map(entries) => {
             let mut entries = entries.clone();

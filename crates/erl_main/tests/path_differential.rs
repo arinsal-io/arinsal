@@ -1,5 +1,6 @@
 //! erlexec puts the ERTS bindir at the front of PATH for the emulator and its children.
 
+use similar_asserts::assert_eq;
 use std::process::Command;
 
 const EXPR: &str = "io:format(\"~s~n~s~n\",[hd(string:split(os:getenv(\"PATH\"),\":\")),os:find_executable(\"erl\")]),halt().";
@@ -21,7 +22,7 @@ fn run(binary: &str, timeout: bool) -> String {
         .env("PATH", path)
         .output()
         .expect("run emulator");
-    let _ = std::fs::remove_dir_all(&decoy);
+    drop(std::fs::remove_dir_all(&decoy));
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 

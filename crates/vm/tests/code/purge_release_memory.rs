@@ -316,7 +316,7 @@ fn one_thousand_large_literal_purges_match_erts_memory_growth() {
         target_path.display()
     );
     let actual = crate::common::peer_eval_dir(&["+S", "1:1"], &peer_dir, &expr);
-    let _ = std::fs::remove_dir_all(&peer_dir);
+    drop(std::fs::remove_dir_all(&peer_dir));
     let OwnedTerm::Tuple(actual_runs) = &actual else {
         panic!("Arinsal purge memory probe returned {actual:?}");
     };
@@ -362,7 +362,7 @@ fn literal_binaries_held_by_processes_are_released_after_purge() {
         "{{ok, literals, Beam}} = compile:file(\"{}\", [binary]), Beam",
         source_path.display()
     ));
-    let _ = std::fs::remove_file(&source_path);
+    drop(std::fs::remove_file(&source_path));
     let target = match compiled.expect("compile large literal module") {
         OwnedTerm::Binary(ref binary) => binary.clone(),
         other => panic!("expected compiled BEAM binary, got {other:?}"),
@@ -398,7 +398,7 @@ fn literal_binaries_held_by_processes_are_released_after_purge() {
         target_path.display()
     );
     let actual = crate::common::peer_eval_dir(&[], &peer_dir, &expr);
-    let _ = std::fs::remove_dir_all(&peer_dir);
+    drop(std::fs::remove_dir_all(&peer_dir));
 
     let (expected_before, expected_after) = binary_pair(&expected);
     let (actual_before, actual_after) = binary_pair(&actual);
@@ -428,7 +428,7 @@ fn literal_yield_branch_matches_erts_purge_results_and_messages() {
         "{{ok, literals, Beam}} = compile:file(\"{}\", [binary]), Beam",
         source_path.display()
     ));
-    let _ = std::fs::remove_file(&source_path);
+    drop(std::fs::remove_file(&source_path));
     let target = match compiled.expect("compile large literal module") {
         OwnedTerm::Binary(ref binary) => binary.clone(),
         other => panic!("expected compiled BEAM binary, got {other:?}"),
@@ -465,6 +465,6 @@ fn literal_yield_branch_matches_erts_purge_results_and_messages() {
         target_path.display()
     );
     let actual = crate::common::peer_eval_dir(&["+S", "1:1"], &peer_dir, &expr);
-    let _ = std::fs::remove_dir_all(&peer_dir);
+    drop(std::fs::remove_dir_all(&peer_dir));
     similar_asserts::assert_eq!(actual, expected);
 }

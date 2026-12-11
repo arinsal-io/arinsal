@@ -364,14 +364,14 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                     }
                 }
                 TermKind::Bitstring => {
-                    let view = crate::raw::bif_arg_binary_ref(term).unwrap();
+                    let view = crate::raw::BinRef::try_from(term).expect("bitstring");
                     let mut bytes = vec![0_u8; view.bit_len().div_ceil(8)];
-                    if view.start_bit().is_multiple_of(8) && view.bit_len().is_multiple_of(8) {
-                        let first = view.start_bit() / 8;
-                        bytes.copy_from_slice(&view.bytes()[first..first + view.bit_len() / 8]);
+                    if let Some(aligned) = view.bytes() {
+                        bytes.copy_from_slice(aligned);
                     } else {
+                        let window = view.window();
                         for i in 0..view.bit_len() {
-                            let bit = (view.bytes()[(view.start_bit() + i) / 8]
+                            let bit = (window[(view.start_bit() + i) / 8]
                                 >> (7 - (view.start_bit() + i) % 8))
                                 & 1;
                             bytes[i / 8] |= bit << (7 - i % 8);
@@ -387,7 +387,7 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                     }
                 }
                 TermKind::Fun => {
-                    match crate::raw::fun_view(term).unwrap() {
+                    match crate::raw::fun_view(&term).unwrap() {
                         FunRef::Export { entry } => values.push(OwnedTerm::Export {
                             module: global_atoms()
                                 .text(entry.module())

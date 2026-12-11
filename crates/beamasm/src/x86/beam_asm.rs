@@ -10,9 +10,9 @@
 
 use crate::common::args::Type;
 use arinsal_x64::buf::{CodeBuffer, FinalizedCode, Label};
-use arinsal_x64::enc::{self, CondCode, Emitter, EncodeError, Gp, Mem};
+use arinsal_x64::enc::{self, CondCode, Emitter, EncodeError, Gp, Logger, Mem};
 use arinsal_x64::exec::CodeMemory;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::common::args::{ArgFRegister, ArgVal, ArgXRegister, ArgYRegister};
 use crate::{
@@ -355,7 +355,6 @@ pub struct BeamAssembler {
     code: Option<FinalizedCode>,
     /// `code.base_address()`: the executable address the code was relocated to.
     base_address: Option<usize>,
-    logger_file: Option<PathBuf>,
 }
 
 impl BeamAssembler {
@@ -374,20 +373,7 @@ impl BeamAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:198-215 (BeamAssemblerCommon logger),
     // OTP-29.1.1.
     pub fn set_logger_file(&mut self, path: impl AsRef<Path>) {
-        let path = path.as_ref();
-        if std::fs::File::create(path).is_ok() {
-            self.logger_file = Some(path.to_owned());
-            self.a.enable_logger();
-        }
-    }
-
-    /// Writes the listing collected so far to the logger's file. asmjit's logger writes
-    /// every line to the unbuffered file as it is emitted; the text is complete before
-    /// `code.flatten()`, which is where both codegens call this.
-    pub(crate) fn write_logger(&mut self) {
-        if let (Some(path), Some(text)) = (self.logger_file.as_ref(), self.a.take_logger_text()) {
-            let _ = std::fs::write(path, text);
-        }
+        self.a.set_logger(Logger::file(path));
     }
 
     /// Emits one asmjit instruction call into the active section.
@@ -403,12 +389,9 @@ impl BeamAssembler {
     // Port of erts/emulator/beam/jit/beam_jit_common.cpp:87-140 (BeamAssemblerCommon::codegen),
     // OTP-29.1.1.
     pub fn codegen(&mut self) -> CodeMemory {
-        self.write_logger();
         // `code.flatten()`, `code.resolve_cross_section_fixups()`; an unresolved label is
         // erts' `ERTS_ASSERT(err == kErrorOk && "Could not resolve all labels")`.
-        let mut code = std::mem::take(&mut self.a)
-            .finish()
-            .expect("Could not resolve all labels");
+        let mut code = self.a.finish().expect("Could not resolve all labels");
         // `allocator->alloc(out, code.code_size() + 16)`;
         // `ERTS_ASSERT(... && "Failed to allocate module code")`.
         let mut memory =
@@ -422,6 +405,12 @@ impl BeamAssembler {
             .expect("Failed to allocate module code");
         code.copy_flattened_data(writable)
             .expect("Failed to copy module code");
+        // BeamAssemblerCommon::codegen prints the size to its FileLogger in DEBUG builds.
+        if cfg!(debug_assertions)
+            && let Some(logger @ Logger::File(_)) = self.a.logger_mut()
+        {
+            logger.log(&format!("; CODE_SIZE: {}\n", code.code_size()));
+        }
         self.code = Some(code);
         self.base_address = Some(base);
         memory

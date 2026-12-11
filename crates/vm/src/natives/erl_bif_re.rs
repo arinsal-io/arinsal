@@ -54,14 +54,14 @@ fn re_ucompile_export() -> &'static arinsal_term::ExportEntry {
 // Port of erts/emulator/beam/erl_bif_re.c (re_run_2), OTP-29.1.1.
 pub(crate) extern "C" fn re_run_2(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr) -> Term {
     let [subject, pattern] = bif_args::<2>(reg);
-    crate::native_hooks::from_raw(run(c_p, i, "run", &[subject, pattern], None))
+    run(c_p, i, "run", &[subject, pattern], None)
 }
 
 /// `re:run/3`.
 // Port of erts/emulator/beam/erl_bif_re.c (re_run_3), OTP-29.1.1.
 pub(crate) extern "C" fn re_run_3(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr) -> Term {
     let [subject, pattern, options] = bif_args::<3>(reg);
-    crate::native_hooks::from_raw(run(c_p, i, "run", &[subject, pattern, options], None))
+    run(c_p, i, "run", &[subject, pattern, options], None)
 }
 
 /// `re:internal_run/4`.
@@ -72,13 +72,13 @@ pub(crate) extern "C" fn re_internal_run_4(
     i: ErtsCodePtr,
 ) -> Term {
     let [subject, pattern, options, first] = bif_args::<4>(reg);
-    crate::native_hooks::from_raw(run(
+    run(
         c_p,
         i,
         "internal_run",
         &[subject, pattern, options, first],
         None,
-    ))
+    )
 }
 
 /// `erlang:re_run_trap/3`.
@@ -89,13 +89,7 @@ pub(crate) extern "C" fn re_run_trap_3(
     i: ErtsCodePtr,
 ) -> Term {
     let [subject, pattern, restart] = bif_args::<3>(reg);
-    crate::native_hooks::from_raw(run(
-        c_p,
-        i,
-        "run",
-        &[subject, pattern, restart],
-        Some(restart),
-    ))
+    run(c_p, i, "run", &[subject, pattern, restart], Some(restart))
 }
 
 /// Runs the PCRE2 slice and reports its BIF result through the ordinary native ABI.
@@ -106,7 +100,7 @@ fn run(
     name: &str,
     args: &[Term],
     restart: Option<Term>,
-) -> u64 {
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let reds_initial = p.heap().abi.fcalls.clamp(1, CONTEXT_REDS);
     let loop_limit = arinsal_re::loop_limit_for_reductions(reds_initial);
@@ -115,9 +109,9 @@ fn run(
         let options = if restart.is_none() {
             match arinsal_re::parse_options_term(args.get(2).copied().unwrap_or(Term::NIL)) {
                 Ok(options) => Some(options),
-                Err(TermError::SystemLimit) => return bif_system_limit(c_p).tagged_word(),
+                Err(TermError::SystemLimit) => return bif_system_limit(c_p),
                 Err(_) => {
-                    return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)).tagged_word();
+                    return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
                 }
             }
         } else {
@@ -138,35 +132,31 @@ fn run(
                 (loops / arinsal_re::LOOP_FACTOR as u64).min(u64::from(u32::MAX)) as u32;
             crate::natives::bif::bump_reds(p, reductions.min(i32::MAX as u32) as i32);
             match progress {
-                arinsal_re::Progress::Done(value) => crate::native_hooks::raw(value),
+                arinsal_re::Progress::Done(value) => value,
                 arinsal_re::Progress::Yield(restart) => {
                     crate::bif_traps::vbump_all_reds(p);
                     bif_trap_export(p, re_run_trap_export(), &[args[0], args[1], restart])
-                        .tagged_word()
                 }
             }
         }
-        arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::Return(value)) => {
-            crate::native_hooks::raw(value)
-        }
+        arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::Return(value)) => value,
         arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::UnicodeTrap) => bif_trap_export(
             p,
             re_urun_export(),
             &[args[0], args[1], args.get(2).copied().unwrap_or(Term::NIL)],
-        )
-        .tagged_word(),
+        ),
         arinsal_re::RunDispatch::Global(arinsal_re::GlobalRun::Trap { pattern, options }) => {
-            bif_trap_export(p, re_grun_export(), &[args[0], pattern, options]).tagged_word()
+            bif_trap_export(p, re_grun_export(), &[args[0], pattern, options])
         }
     }
 }
 
 #[cold]
 #[inline(never)]
-fn term_error(c_p: *mut ProcessHeader, error: TermError) -> u64 {
+fn term_error(c_p: *mut ProcessHeader, error: TermError) -> Term {
     match error {
-        TermError::SystemLimit => bif_system_limit(c_p).tagged_word(),
-        _ => bif_badarg(c_p).tagged_word(),
+        TermError::SystemLimit => bif_system_limit(c_p),
+        _ => bif_badarg(c_p),
     }
 }
 
@@ -179,10 +169,10 @@ pub(crate) extern "C" fn re_version_0(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let mut heap = ProcessHeapHandle(p.heap_mut());
-    crate::native_hooks::from_raw(match arinsal_re::version(&mut heap) {
-        Ok(value) => crate::native_hooks::raw(value),
+    match arinsal_re::version(&mut heap) {
+        Ok(value) => value,
         Err(error) => term_error(c_p, error),
-    })
+    }
 }
 
 /// `re:compile/1`.
@@ -193,7 +183,7 @@ pub(crate) extern "C" fn re_compile_1(
     i: ErtsCodePtr,
 ) -> Term {
     let [pattern] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(compile(c_p, i, pattern, Term::NIL))
+    compile(c_p, i, pattern, Term::NIL)
 }
 
 /// `re:compile/2`.
@@ -204,7 +194,7 @@ pub(crate) extern "C" fn re_compile_2(
     i: ErtsCodePtr,
 ) -> Term {
     let [pattern, options] = bif_args::<2>(reg);
-    crate::native_hooks::from_raw(compile(c_p, i, pattern, options))
+    compile(c_p, i, pattern, options)
 }
 
 /// `re:inspect/2`.
@@ -217,10 +207,10 @@ pub(crate) extern "C" fn re_inspect_2(
     let p = &mut crate::CP::bif_p(c_p);
     let args = bif_args::<2>(reg);
     let mut heap = ProcessHeapHandle(p.heap_mut());
-    crate::native_hooks::from_raw(match arinsal_re::inspect(&mut heap, &args) {
-        Ok(value) => crate::native_hooks::raw(value),
+    match arinsal_re::inspect(&mut heap, &args) {
+        Ok(value) => value,
         Err(error) => term_error(c_p, error),
-    })
+    }
 }
 
 /// `re:import/1`.
@@ -233,28 +223,28 @@ pub(crate) extern "C" fn re_import_1(
     let p = &mut crate::CP::bif_p(c_p);
     let args = bif_args::<1>(reg);
     let mut heap = ProcessHeapHandle(p.heap_mut());
-    crate::native_hooks::from_raw(match arinsal_re::import(&mut heap, &args) {
-        Ok(value) => crate::native_hooks::raw(value),
+    match arinsal_re::import(&mut heap, &args) {
+        Ok(value) => value,
         Err(error) => term_error(c_p, error),
-    })
+    }
 }
 
-fn compile(c_p: *mut ProcessHeader, _i: ErtsCodePtr, pattern: Term, options: Term) -> u64 {
+fn compile(c_p: *mut ProcessHeader, _i: ErtsCodePtr, pattern: Term, options: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let parsed_options = match arinsal_re::parse_options_term(options) {
         Ok(parsed_options) => parsed_options,
-        Err(TermError::SystemLimit) => return bif_system_limit(c_p).tagged_word(),
-        Err(_) => return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)).tagged_word(),
+        Err(TermError::SystemLimit) => return bif_system_limit(c_p),
+        Err(_) => return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),
     };
     match arinsal_re::compile_traps_to_ucompile(pattern, &parsed_options) {
-        Ok(true) => bif_trap_export(p, re_ucompile_export(), &[pattern, options]).tagged_word(),
+        Ok(true) => bif_trap_export(p, re_ucompile_export(), &[pattern, options]),
         Ok(false) => {
             let mut heap = ProcessHeapHandle(p.heap_mut());
             match arinsal_re::compile(&mut heap, &[pattern, options], parsed_options) {
-                Ok(value) => crate::native_hooks::raw(value),
+                Ok(value) => value,
                 Err(error) => term_error(c_p, error),
             }
         }
-        Err(_) => bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)).tagged_word(),
+        Err(_) => bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT)),
     }
 }

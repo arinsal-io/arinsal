@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use crate::{ErtsMiscAuxWorkFunction, ErtsThrPrgrLaterOp, ProcRef};
 use arinsal_alloc::ethread::ErtsMtx;
 use arinsal_alloc::typed::{
-    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
+    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc,
 };
 
 use crate::beam_ranges::Range;
@@ -381,11 +381,9 @@ impl CodeRanges {
             let areas = &mut *self.dump_lit_areas.get();
             if dst.allocated > areas.num {
                 let num = dst.allocated * 2;
-                let old_bytes = areas.num * size_of::<usize>();
                 let bytes = num * size_of::<usize>();
                 let block = NonNull::new(areas.base.cast::<u8>()).expect("erts_init_ranges ran");
-                let block = erts_realloc(ErtsAlcType::CRASH_DUMP, block, old_bytes, bytes)
-                    .unwrap_or_else(|_| erts_realloc_enomem(ErtsAlcType::CRASH_DUMP, bytes));
+                let block = erts_realloc(ErtsAlcType::CRASH_DUMP, block, bytes);
                 *areas = DumpLitAreas {
                     base: block.cast().as_ptr(),
                     num,
@@ -842,12 +840,17 @@ pub(crate) fn code_header_debug_items(hdr: usize) -> Option<Vec<arinsal_beamops:
 
 /// `item->first[0..2 * num_vars + num_calls_terms]`: the terms of a debug item of
 /// [`code_header_debug_items`], read unaligned as the table.
-pub(crate) fn debug_item_terms(item: &arinsal_beamops::BeamDebugItem) -> Vec<u64> {
+pub(crate) fn debug_item_terms(item: &arinsal_beamops::BeamDebugItem) -> Vec<arinsal_term::Term> {
     let len = 2 * item.num_vars as usize + item.num_calls_terms as usize;
     // SAFETY: `first` points at the item's terms in the `debug` section of the image that
     // `finish_debug_table` filled, which lives as long as the image the item is in.
     (0..len)
-        .map(|i| unsafe { item.first.add(i).read_unaligned() })
+        .map(|i| unsafe {
+            item.first
+                .cast::<arinsal_term::Term>()
+                .add(i)
+                .read_unaligned()
+        })
         .collect()
 }
 
@@ -940,5 +943,10 @@ pub(crate) fn fname_term(
 ) -> arinsal_term::Term {
     // SAFETY: a valid location means lookup_loc initialized fname_ptr, and its LOC_FILE
     // is below the filename count of that same table.
-    crate::native_hooks::from_raw(unsafe { *fname_ptr.assume_init().add(file) })
+    unsafe {
+        *fname_ptr
+            .assume_init()
+            .cast::<arinsal_term::Term>()
+            .add(file)
+    }
 }

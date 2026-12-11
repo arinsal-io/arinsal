@@ -735,8 +735,8 @@ fn debug_on_oneshot_expected(beam: &[u8]) -> String {
     assert!(status.success(), "erl debug_on {status}");
     let expected = std::fs::read_to_string(&term_path)
         .unwrap_or_else(|error| panic!("debug_on term {}: {error}", term_path.display()));
-    let _ = std::fs::remove_file(&beam_path);
-    let _ = std::fs::remove_file(&term_path);
+    drop(std::fs::remove_file(&beam_path));
+    drop(std::fs::remove_file(&term_path));
     expected
 }
 

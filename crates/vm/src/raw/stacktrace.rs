@@ -32,7 +32,7 @@ impl StackTrace {
         if exc == Term::NIL {
             return None;
         }
-        let big = exception_word(exc, 1);
+        let big = exception_term(exc, 1).word();
         debug_assert_eq!(big & 3, 2);
         let ptr = big.wrapping_sub(2) as *mut StackTraceLayout;
         debug_assert!(matches!(load_word(ptr.cast(), 0) & 63, 0x08 | 0x0c));
@@ -162,20 +162,20 @@ impl StackTrace {
 /// Reads the argument term (or explicit trace list) from a saved exception.
 // Port of erts/emulator/beam/beam_common.c:1099-1106 (get_args_from_exc), OTP-29.1.1.
 pub(crate) fn get_args_from_exc(exc: Term) -> Term {
-    crate::native_hooks::from_raw(exception_word(exc, 2))
+    exception_term(exc, 2)
 }
 
 /// Reads error metadata from a saved exception.
 // Port of erts/emulator/beam/beam_common.c:1108-1115 (get_error_info_from_exc), OTP-29.1.1.
 pub(crate) fn get_error_info_from_exc(exc: Term) -> Term {
-    crate::native_hooks::from_raw(exception_word(exc, 3))
+    exception_term(exc, 3)
 }
 
-fn exception_word(exc: Term, index: usize) -> u64 {
+fn exception_term(exc: Term, index: usize) -> Term {
     debug_assert_eq!(exc.word() & 3, 2);
     let tuple = exc.word().wrapping_sub(2) as *const u64;
     debug_assert_eq!(load_word(tuple, 0), 3 << 6);
-    load_word(tuple, index)
+    crate::raw::beam_common_ffi::read_term(tuple.cast(), index)
 }
 
 /// Allocate a BIF error-info flatmap and its trailing key tuple in one HAlloc.
@@ -238,12 +238,12 @@ fn store_word(hp: *mut u64, index: usize, value: u64) {
 
 #[inline(always)]
 fn boxed_term(ptr: *mut u64) -> Term {
-    crate::native_hooks::from_raw((ptr as u64) | 0x02)
+    arinsal_term::raw::make_boxed(ptr)
 }
 
 #[inline(always)]
 fn list_term(ptr: *mut u64) -> Term {
-    crate::native_hooks::from_raw((ptr as u64) | 0x01)
+    arinsal_term::raw::make_list(ptr)
 }
 
 /// Validate and store the explicit trace used by `raise/3` in one HAlloc block.
@@ -347,7 +347,7 @@ pub(crate) fn raise_3_store(heap: &mut ProcessHeap, reason: u64, stacktrace: Ter
                 frame = boxed_term(hp).word();
                 hp = hp.wrapping_add(4);
             } else if arity == 3
-                && crate::native_hooks::from_raw(load_word(tuple, 1))
+                && crate::raw::beam_common_ffi::read_term(tuple.cast(), 1)
                     .as_atom()
                     .is_some()
             {

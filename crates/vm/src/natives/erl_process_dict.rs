@@ -2,7 +2,6 @@
 
 use crate::CP;
 use crate::Process;
-use crate::native_hooks::{from_raw, raw as term_word};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::{INVALID_HFRAG_PTR, cons_at, heap_only_alloc};
 use arinsal_term::{
@@ -31,26 +30,23 @@ const UNDEFINED: Term = Term::atom(arinsal_term::atoms::UNDEFINED);
 /// `erts_pd_hash_get`, also called by `i_get` without synchronizing HTOP.
 // Port of erl_process_dict.c (erts_pd_hash_get), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_pd_hash_get(c_p: *mut ProcessHeader, key: u64) -> u64 {
+pub extern "C" fn erts_pd_hash_get(c_p: *mut ProcessHeader, key: Term) -> Term {
     let c_p = crate::CP::bif_p(c_p);
-    term_word(pd_hash_get(c_p.process(), from_raw(key)))
+    pd_hash_get(c_p.process(), key)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsPdHashGetFn = erts_pd_hash_get;
 
 /// Dictionary lookup with the hash computed when loading the native instruction.
 // Port of erl_process_dict.c (erts_pd_hash_get_with_hx), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_pd_hash_get_with_hx(c_p: *mut ProcessHeader, hx: u64, key: u64) -> u64 {
+pub extern "C" fn erts_pd_hash_get_with_hx(c_p: *mut ProcessHeader, hx: u64, key: Term) -> Term {
     let c_p = crate::CP::bif_p(c_p);
-    let key = from_raw(key);
     debug_assert_eq!(make_hash(key), hx);
-    term_word(
-        c_p.process()
-            .dictionary()
-            .as_ref()
-            .and_then(|dictionary| dictionary.get_with_hash(key, hx))
-            .unwrap_or(UNDEFINED),
-    )
+    c_p.process()
+        .dictionary()
+        .as_ref()
+        .and_then(|dictionary| dictionary.get_with_hash(key, hx))
+        .unwrap_or(UNDEFINED)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsPdHashGetWithHxFn =
     erts_pd_hash_get_with_hx;
@@ -67,7 +63,7 @@ fn pd_hash_get(process: &Process, key: Term) -> Term {
 // Port of erl_process_dict.c (get_0), OTP-29.1.1.
 pub(crate) extern "C" fn get_0(c_p: *mut ProcessHeader, _reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let mut c_p = crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(term_word(pd_hash_get_all(&mut c_p, true)))
+    pd_hash_get_all(&mut c_p, true)
 }
 
 /// `get/1`.
@@ -75,7 +71,7 @@ pub(crate) extern "C" fn get_0(c_p: *mut ProcessHeader, _reg: *mut Term, _i: Ert
 pub(crate) extern "C" fn get_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let c_p = crate::CP::bif_p(c_p);
     let [key] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(term_word(pd_hash_get(c_p.process(), key)))
+    pd_hash_get(c_p.process(), key)
 }
 
 /// `get_keys/0`.
@@ -87,7 +83,7 @@ pub(crate) extern "C" fn get_keys_0(
 ) -> Term {
     let mut c_p = crate::CP::bif_p(c_p);
     let Some(dictionary) = c_p.process().dictionary() else {
-        return crate::native_hooks::from_raw(term_word(Term::NIL));
+        return Term::NIL;
     };
     let mut hp = c_p.heap_mut().alloc_halloc(2 * dictionary.num_elements());
     let mut result = Term::NIL;
@@ -95,7 +91,7 @@ pub(crate) extern "C" fn get_keys_0(
         result = cons_at(hp, pair(tuple).0, result);
         hp = hp.wrapping_add(2);
     }
-    crate::native_hooks::from_raw(term_word(result))
+    result
 }
 
 /// `get_keys/1`.
@@ -108,7 +104,7 @@ pub(crate) extern "C" fn get_keys_1(
     let mut c_p = crate::CP::bif_p(c_p);
     let [value] = crate::bif_table::bif_args::<1>(reg);
     let Some(dictionary) = c_p.process().dictionary() else {
-        return crate::native_hooks::from_raw(term_word(Term::NIL));
+        return Term::NIL;
     };
     let mut result = Term::NIL;
     for tuple in dictionary.tuples() {
@@ -117,7 +113,7 @@ pub(crate) extern "C" fn get_keys_1(
             result = cons_at(c_p.heap_mut().alloc_halloc(2), key, result);
         }
     }
-    crate::native_hooks::from_raw(term_word(result))
+    result
 }
 
 /// `put/2`.
@@ -125,7 +121,7 @@ pub(crate) extern "C" fn get_keys_1(
 pub(crate) extern "C" fn put_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let mut c_p = crate::CP::bif_p(c_p);
     let [key, value] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(term_word(pd_hash_put(&mut c_p, key, value)))
+    pd_hash_put(&mut c_p, key, value)
 }
 
 /// `erase/0`.
@@ -138,7 +134,7 @@ pub(crate) extern "C" fn erase_0(
     let mut c_p = crate::CP::bif_p(c_p);
     let result = pd_hash_get_all(&mut c_p, false);
     *c_p.dictionary_mut() = None;
-    crate::native_hooks::from_raw(term_word(result))
+    result
 }
 
 /// `erase/1`.
@@ -146,7 +142,7 @@ pub(crate) extern "C" fn erase_0(
 pub(crate) extern "C" fn erase_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let mut c_p = crate::CP::bif_p(c_p);
     let [key] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(term_word(pd_hash_erase(&mut c_p, key)))
+    pd_hash_erase(&mut c_p, key)
 }
 
 // Port of erl_process_dict.c (pd_hash_get_all), OTP-29.1.1.

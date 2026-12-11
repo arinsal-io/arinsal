@@ -51,7 +51,7 @@ pub(crate) fn erts_do_break_handling() {
         let saved = match ERL_SYS_INITIAL_TTY_MODE.get() {
             Some(initial) => {
                 let saved = tcgetattr(&stdin).ok();
-                let _ = tcsetattr(&stdin, OptionalActions::Now, initial);
+                let _status = tcsetattr(&stdin, OptionalActions::Now, initial);
                 saved
             }
             None => None,
@@ -59,7 +59,7 @@ pub(crate) fn erts_do_break_handling() {
         do_break();
         crate::erts_set_break_requested(false);
         if let Some(saved) = saved {
-            let _ = tcsetattr(&stdin, OptionalActions::Now, &saved);
+            let _status = tcsetattr(&stdin, OptionalActions::Now, &saved);
         }
     });
 }
@@ -75,7 +75,7 @@ pub(crate) fn replace_intr() {
     }
     if let Ok(mut mode) = tcgetattr(&stdin) {
         mode.special_codes[SpecialCodeIndex::VINTR] = 0;
-        let _ = tcsetattr(&stdin, OptionalActions::Now, &mode);
+        let _status = tcsetattr(&stdin, OptionalActions::Now, &mode);
     }
 }
 

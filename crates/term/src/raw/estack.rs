@@ -6,9 +6,7 @@
 //! default array and keeps `start/sp/end` pointers. `WStack` owns a movable default
 //! array and keeps offsets. Both spill to a block of the stack's allocation type.
 
-use arinsal_alloc::typed::{
-    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
-};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free, erts_realloc};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -244,11 +242,7 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
         if self.start == self.default {
             let used = (self.sp as usize - self.start as usize) / std::mem::size_of::<T>();
             let bytes = N * std::mem::size_of::<T>();
-            let block = erts_alloc_fnf(self.alloc_type, bytes).unwrap_or_else(|_| {
-                std::alloc::handle_alloc_error(
-                    std::alloc::Layout::array::<T>(N).expect("estack size fits"),
-                )
-            });
+            let block = erts_alloc(self.alloc_type, bytes);
             let start = block.as_ptr().cast::<T>();
             // SAFETY: the first `used` entries of the inline array are initialized and the
             // allocator returned a distinct block with room for all `N` entries.
@@ -279,17 +273,14 @@ impl<'a, T: Copy, const N: usize> ErtsEStack<'a, T, N> {
             (need / old_size + 2) * old_size
         };
         let used = (self.sp as usize - self.start as usize) / std::mem::size_of::<T>();
-        let old_bytes = old_size * std::mem::size_of::<T>();
         let new_bytes = new_size * std::mem::size_of::<T>();
         let start = if self.start != self.default {
             let old = NonNull::new(self.start.cast::<u8>()).expect("grown estack pointer");
-            erts_realloc(self.alloc_type, old, old_bytes, new_bytes)
-                .unwrap_or_else(|_| erts_realloc_enomem(self.alloc_type, new_bytes))
+            erts_realloc(self.alloc_type, old, new_bytes)
                 .as_ptr()
                 .cast::<T>()
         } else {
-            let block = erts_alloc_fnf(self.alloc_type, new_bytes)
-                .unwrap_or_else(|_| erts_alloc_enomem(self.alloc_type, new_bytes));
+            let block = erts_alloc(self.alloc_type, new_bytes);
             let start = block.as_ptr().cast::<T>();
             // SAFETY: the C grow helper copies the complete default array, including unused
             // words. `MaybeUninit<T>` permits copying those bytes without reading `T` values.
@@ -524,8 +515,7 @@ impl<'a, const N: usize> ErtsEQueue<'a, N> {
         let first_part = (self.end as usize - self.front as usize) / 8;
         let second_part = (self.back as usize - self.start as usize) / 8;
         let new_bytes = new_size * 8;
-        let new_ptr = erts_alloc_fnf(self.alloc_type, new_bytes)
-            .unwrap_or_else(|_| erts_alloc_enomem(self.alloc_type, new_bytes))
+        let new_ptr = erts_alloc(self.alloc_type, new_bytes)
             .as_ptr()
             .cast::<u64>();
         debug_assert!(self.back == self.front);
@@ -680,8 +670,9 @@ impl<T, const N: usize> WStack<T, N> {
         let entry = std::mem::size_of::<T>();
         let new_bytes = new_size.checked_mul(entry).expect("estack size fits");
         let block = match self.grown {
-            Some(start) => erts_realloc(self.alloc_type, start.cast(), self.end * entry, new_bytes),
-            None => erts_alloc_fnf(self.alloc_type, new_bytes).inspect(|block| {
+            Some(start) => erts_realloc(self.alloc_type, start.cast(), new_bytes),
+            None => {
+                let block = erts_alloc(self.alloc_type, new_bytes);
                 // SAFETY: the first `sp` default entries are initialized; the new block has
                 // room for `new_size >= sp` entries and does not overlap the default array.
                 unsafe {
@@ -691,12 +682,8 @@ impl<T, const N: usize> WStack<T, N> {
                         self.sp,
                     );
                 }
-            }),
-        };
-        let Ok(block) = block else {
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::array::<T>(new_size).expect("estack size fits"),
-            )
+                block
+            }
         };
         self.grown = Some(block.cast());
         self.end = new_size;

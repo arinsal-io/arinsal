@@ -6,9 +6,7 @@
 use super::flxctr::FlxCtr;
 use super::{ETS_MISC_MEM_SIZE, MEM_COUNTER_ID};
 use crate::erl_process::erts_schedule_thr_prgr_later_cleanup_op;
-use arinsal_alloc::typed::{
-    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
-};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free, erts_realloc};
 use arinsal_thr_progress::ErtsThrPrgrLaterOp;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
@@ -31,18 +29,17 @@ pub(in crate::db) fn erts_db_alloc(ty: ErtsAlcType, counters: &FlxCtr, size: usi
 /// `erts_db_alloc_nt(type, size)`: memory not associated with a table.
 #[inline(always)]
 pub(in crate::db) fn erts_db_alloc_nt(ty: ErtsAlcType, size: usize) -> NonNull<u8> {
-    erts_alloc_fnf(ty, size).unwrap_or_else(|_| erts_alloc_enomem(ty, size))
+    erts_alloc(ty, size)
 }
 
-/// `erts_db_realloc_nt(type, ptr, old_size, size)`: memory not associated with a table.
+/// `erts_db_realloc_nt(type, ptr, size)`: memory not associated with a table.
 #[inline(always)]
 pub(in crate::db) fn erts_db_realloc_nt(
     ty: ErtsAlcType,
     ptr: NonNull<u8>,
-    old_size: usize,
     size: usize,
 ) -> NonNull<u8> {
-    erts_realloc(ty, ptr, old_size, size).unwrap_or_else(|_| erts_realloc_enomem(ty, size))
+    erts_realloc(ty, ptr, size)
 }
 
 /// `erts_db_realloc(type, tab, ptr, old_size, size)`: `erts_realloc` plus the table memory
@@ -55,7 +52,7 @@ pub(in crate::db) fn erts_db_realloc(
     old_size: usize,
     size: usize,
 ) -> NonNull<u8> {
-    let block = erts_db_realloc_nt(ty, ptr, old_size, size);
+    let block = erts_db_realloc_nt(ty, ptr, size);
     erts_db_alc_mem_update(counters, old_size, size);
     block
 }

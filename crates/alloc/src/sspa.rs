@@ -2,7 +2,7 @@
 //!
 //! Port of `erl_sched_spec_pre_alloc.c` and `erl_sched_spec_pre_alloc.h`, OTP-29.1.1.
 
-use crate::instances::InstanceAllocation;
+use crate::typed::{ErtsAlcType, erts_alloc_permanent_cache_aligned};
 use arinsal_thr_progress::{current_value, has_reached_value, is_managed_thread, later_value};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -73,7 +73,6 @@ pub struct SspaPool {
     start: usize,
     /// `data->end` of the arena header: one past the last chunk.
     end: usize,
-    allocation: InstanceAllocation,
     chunk_size: usize,
     block_size: usize,
     block_count: usize,
@@ -105,13 +104,9 @@ impl SspaPool {
         )?;
         let prefix = align_up(std::mem::size_of::<SspaDataHeader>(), CACHE_LINE)?;
         let total = prefix.checked_add(chunk_size.checked_mul(threads)?)?;
-        let allocation_bytes = total.checked_add(CACHE_LINE - 1)?;
-        let (allocation, raw) = crate::typed::pre_alloc_data_alloc(allocation_bytes).ok()?;
-        let raw = raw.cast::<u8>() as usize;
-        let aligned = raw.checked_add(CACHE_LINE - 1)? & !(CACHE_LINE - 1);
-        let base = NonNull::new(aligned as *mut u8)?;
-        let start = aligned.checked_add(prefix)?;
-        let end = start.checked_add(chunk_size.checked_mul(threads)?)?;
+        let base = erts_alloc_permanent_cache_aligned(ErtsAlcType::PRE_ALLOC_DATA, total);
+        let start = base.as_ptr() as usize + prefix;
+        let end = base.as_ptr() as usize + total;
         // SAFETY: the aligned allocator payload includes the full permanent-data header.
         unsafe {
             std::ptr::write(
@@ -129,7 +124,6 @@ impl SspaPool {
         let pool = Self {
             start,
             end,
-            allocation,
             chunk_size,
             block_size,
             block_count,
@@ -460,12 +454,6 @@ impl SspaPool {
     unsafe fn header(&self, ix: usize) -> &ChunkHeader {
         let start = self.chunk_header_start(ix);
         &*(start as *const ChunkHeader)
-    }
-}
-
-impl Drop for SspaPool {
-    fn drop(&mut self) {
-        crate::typed::pre_alloc_data_free(self.allocation);
     }
 }
 

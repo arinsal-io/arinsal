@@ -221,14 +221,6 @@ pub(crate) fn erts_hibernate(p: &mut crate::CP<'_>, regs: &mut [Term], arity: us
     raw::set_process_flag(p, arinsal_term::pflags::F_HIBERNATE_SCHED, true);
 }
 
-fn term(raw: u64) -> Term {
-    crate::native_hooks::from_raw(raw)
-}
-
-fn raw(value: Term) -> u64 {
-    crate::native_hooks::raw(value)
-}
-
 pub(crate) fn set_map_error(p: &mut crate::CP<'_>, error: MapError) -> Term {
     match error {
         MapError::Badmap(map) => {
@@ -381,16 +373,16 @@ fn terminate_proc(p: &mut crate::CP<'_>, mut value: Term) {
 pub extern "C" fn call_error_handler_abi(
     c_p: *mut ProcessHeader,
     mfa: *const arinsal_term::ErtsCodeMfa,
-    reg: *mut u64,
-    func: u64,
+    reg: *mut Term,
+    func: Term,
 ) -> usize {
     let mfa_pointer = mfa;
     let Some(mfa) = crate::raw::beam_common_ffi::code_mfa(mfa_pointer as usize as u64) else {
         return 0;
     };
     let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
-    let Some(function) = term(func).as_atom() else {
+    let registers = crate::proc_create::raw::registers_at(reg.cast());
+    let Some(function) = func.as_atom() else {
         return 0;
     };
     call_error_handler_core(p, registers, mfa, mfa_pointer, function)
@@ -465,18 +457,18 @@ fn add_stacktrace_term(p: &mut crate::CP<'_>, value: Term, exception: Term) -> T
 
 /// Adds the symbolic stacktrace to an error value.
 #[unsafe(no_mangle)]
-pub extern "C" fn add_stacktrace(c_p: *mut ProcessHeader, value: u64, exception: u64) -> u64 {
+pub extern "C" fn add_stacktrace(c_p: *mut ProcessHeader, value: Term, exception: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    raw(add_stacktrace_term(p, term(value), term(exception)))
+    add_stacktrace_term(p, value, exception)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::AddStacktraceFn = add_stacktrace;
 
 /// Restores the primary exception bits from a saved stacktrace.
 // Port of erts/emulator/beam/beam_common.c:1089-1097 (erts_sanitize_freason), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_sanitize_freason(c_p: *mut ProcessHeader, exception: u64) {
+pub extern "C" fn erts_sanitize_freason(c_p: *mut ProcessHeader, exception: Term) {
     let exc = crate::raw::beam_common_ffi::exception_fields(c_p);
-    exc.freason = crate::stacktrace::raw_freason(term(exception))
+    exc.freason = crate::stacktrace::raw_freason(exception)
         .map(arinsal_term::exc::primary_exception)
         .unwrap_or(arinsal_beamasm::exc::EXC_ERROR);
 }
@@ -486,11 +478,10 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsSanitizeFreasonFn =
 /// Generic fallback lookup for non-immediate keys.
 // Port of erts/emulator/beam/beam_common.c:1775-1808 (get_map_element), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn get_map_element(map: u64, key: u64) -> u64 {
-    match arinsal_maps::get(term(map), term(key)) {
-        Ok(Some(value)) => raw(value),
-        Ok(None) | Err(MapError::Badmap(_)) => Term::NON_VALUE.tagged_word(),
-        Err(_) => Term::NON_VALUE.tagged_word(),
+pub extern "C" fn get_map_element(map: Term, key: Term) -> Term {
+    match arinsal_maps::get(map, key) {
+        Ok(Some(value)) => value,
+        Ok(None) | Err(_) => Term::NON_VALUE,
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::GetMapElementFn = get_map_element;
@@ -498,11 +489,10 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::GetMapElementFn = get_map
 /// Generic fallback lookup using a compiler supplied internal key hash.
 // Port of erts/emulator/beam/beam_common.c:1810-1861 (get_map_element_hash), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn get_map_element_hash(map: u64, key: u64, hash: u64) -> u64 {
-    match arinsal_maps::get_with_hash(term(map), term(key), hash) {
-        Ok(Some(value)) => raw(value),
-        Ok(None) | Err(MapError::Badmap(_)) => Term::NON_VALUE.tagged_word(),
-        Err(_) => Term::NON_VALUE.tagged_word(),
+pub extern "C" fn get_map_element_hash(map: Term, key: Term, hash: u64) -> Term {
+    match arinsal_maps::get_with_hash(map, key, hash) {
+        Ok(Some(value)) => value,
+        Ok(None) | Err(_) => Term::NON_VALUE,
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::GetMapElementHashFn = get_map_element_hash;
@@ -515,16 +505,16 @@ mod tests {
 
     #[test]
     fn map_runtime_symbol_signatures_match_otp() {
-        let _: extern "C" fn(*mut ProcessHeader, *mut u64, u64, u64, *const u64) -> u64 =
+        let _: extern "C" fn(*mut ProcessHeader, *mut Term, u64, u64, *const Term) -> Term =
             erts_gc_new_map;
-        let _: extern "C" fn(*mut ProcessHeader, *mut u64, u64, u64, *const u64) -> u64 =
+        let _: extern "C" fn(*mut ProcessHeader, *mut Term, Term, u64, *const Term) -> Term =
             erts_gc_new_small_map_lit;
-        let _: extern "C" fn(*mut ProcessHeader, *mut u64, u64, u64, *const u64) -> u64 =
+        let _: extern "C" fn(*mut ProcessHeader, *mut Term, u64, u64, *const Term) -> Term =
             erts_gc_update_map_assoc;
-        let _: extern "C" fn(*mut ProcessHeader, *mut u64, u64, u64, *const u64) -> u64 =
+        let _: extern "C" fn(*mut ProcessHeader, *mut Term, u64, u64, *const Term) -> Term =
             erts_gc_update_map_exact;
-        let _: extern "C" fn(u64, u64) -> u64 = get_map_element;
-        let _: extern "C" fn(u64, u64, u64) -> u64 = get_map_element_hash;
+        let _: extern "C" fn(Term, Term) -> Term = get_map_element;
+        let _: extern "C" fn(Term, Term, u64) -> Term = get_map_element_hash;
         let _: extern "C" fn(Term, Term) -> *const Term = erts_maps_get;
         let _: extern "C" fn(*mut ProcessHeader, Term, Term, Term) -> Term = erts_maps_put;
         let _: extern "C" fn(*mut ProcessHeader, Term, Term, Term, *mut Term) -> i32 =
@@ -538,11 +528,11 @@ mod tests {
         let _: extern "C" fn(
             *mut ProcessHeader,
             *const arinsal_term::ErtsCodeMfa,
-            *mut u64,
-            u64,
+            *mut Term,
+            Term,
         ) -> usize = call_error_handler_abi;
-        let _: extern "C" fn(*mut ProcessHeader, u64, u64) -> u64 = add_stacktrace;
-        let _: extern "C" fn(*mut ProcessHeader, u64) = erts_sanitize_freason;
+        let _: extern "C" fn(*mut ProcessHeader, Term, Term) -> Term = add_stacktrace;
+        let _: extern "C" fn(*mut ProcessHeader, Term) = erts_sanitize_freason;
     }
 
     #[test]
@@ -566,7 +556,7 @@ mod tests {
             &[(key_a, one), (key_b, two)],
             &mut crate::ProcessHeapHandle(&mut process.heap),
         );
-        let data = [raw(key_a), raw(one), raw(key_b), raw(two)];
+        let data = [key_a, one, key_b, two];
         let map = erts_gc_new_map(
             process.native_header(),
             registers.x_reg_array.as_mut_ptr().cast(),
@@ -574,27 +564,27 @@ mod tests {
             data.len() as u64,
             data.as_ptr(),
         );
-        let mut actual = vec![own(get_map_element(map, raw(key_b)))];
+        let mut actual = vec![own(get_map_element(map, key_b))];
 
         let keys =
             TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap)).tuple2(key_a, key_b);
-        let values = [raw(one), raw(two)];
+        let values = [one, two];
         let small_map = erts_gc_new_small_map_lit(
             process.native_header(),
             registers.x_reg_array.as_mut_ptr().cast(),
-            raw(keys),
+            keys,
             0,
             values.as_ptr(),
         );
-        actual.push(own(get_map_element(small_map, raw(key_b))));
+        actual.push(own(get_map_element(small_map, key_b)));
         actual.push(own(get_map_element_hash(
-            raw(base_map),
-            raw(key_b),
+            base_map,
+            key_b,
             arinsal_term::internal_hash(key_b),
         )));
 
-        registers.x_reg_array[0] = crate::native_hooks::from_raw(map);
-        let update_assoc = [raw(key_a), raw(three)];
+        registers.x_reg_array[0] = map;
+        let update_assoc = [key_a, three];
         let map = erts_gc_update_map_assoc(
             process.native_header(),
             registers.x_reg_array.as_mut_ptr().cast(),
@@ -602,10 +592,10 @@ mod tests {
             update_assoc.len() as u64,
             update_assoc.as_ptr(),
         );
-        actual.push(own(get_map_element(map, raw(key_a))));
+        actual.push(own(get_map_element(map, key_a)));
 
-        registers.x_reg_array[0] = crate::native_hooks::from_raw(map);
-        let update_exact = [raw(key_b), raw(four)];
+        registers.x_reg_array[0] = map;
+        let update_exact = [key_b, four];
         let map = erts_gc_update_map_exact(
             process.native_header(),
             registers.x_reg_array.as_mut_ptr().cast(),
@@ -613,22 +603,22 @@ mod tests {
             update_exact.len() as u64,
             update_exact.as_ptr(),
         );
-        actual.push(own(get_map_element(map, raw(key_b))));
+        actual.push(own(get_map_element(map, key_b)));
 
-        let map = erts_maps_put(process.native_header(), key_a, five, term(map));
-        actual.push(own(get_map_element(raw(map), raw(key_a))));
+        let map = erts_maps_put(process.native_header(), key_a, five, map);
+        actual.push(own(get_map_element(map, key_a)));
         let mut updated = Term::NON_VALUE;
         assert_eq!(
             erts_maps_update(process.native_header(), key_b, six, map, &mut updated,),
             1
         );
-        actual.push(own(get_map_element(raw(updated), raw(key_b))));
+        actual.push(own(get_map_element(updated, key_b)));
         actual.push(own(get_map_element_hash(
-            raw(updated),
-            raw(key_b),
+            updated,
+            key_b,
             arinsal_term::internal_hash(key_b),
         )));
-        let value_table = [raw(key_a), 3, arinsal_term::internal_hash(key_a)];
+        let value_table = [key_a.word(), 3, arinsal_term::internal_hash(key_a)];
         let mut stack = [Term::NON_VALUE; 8];
         assert_eq!(
             arinsal_maps::beam_jit_get_map_elements(
@@ -640,7 +630,7 @@ mod tests {
             ),
             1
         );
-        actual.push(own(registers.x_reg_array[0].tagged_word()));
+        actual.push(own(registers.x_reg_array[0]));
         assert_eq!(
             erts_maps_get(key_b, updated),
             arinsal_maps::get_ptr(updated, key_b).unwrap().unwrap()
@@ -710,29 +700,29 @@ mod tests {
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         let reg = registers.x_reg_array.as_mut_ptr().cast();
         let small = |value| Term::small(value).unwrap();
-        let data = [raw(small(100)), raw(small(0))];
+        let data = [small(100), small(0)];
         let map = erts_gc_new_map(process.native_header(), reg, 0, 2, data.as_ptr());
-        registers.x_reg_array[0] = term(map);
+        registers.x_reg_array[0] = map;
         assert_eq!(expected.len(), ops.len() + 1);
         for (round, snapshot) in expected.iter().enumerate() {
             if round > 0 {
                 let (exact, batch) = &ops[round - 1];
                 let data: Vec<_> = batch
                     .iter()
-                    .flat_map(|&(key, value)| [raw(small(key)), raw(small(value))])
+                    .flat_map(|&(key, value)| [small(key), small(value)])
                     .collect();
                 let update = if *exact {
                     erts_gc_update_map_exact
                 } else {
                     erts_gc_update_map_assoc
                 };
-                let result = term(update(
+                let result = update(
                     process.native_header(),
                     reg,
                     0,
                     data.len() as u64,
                     data.as_ptr(),
-                ));
+                );
                 if result.is_non_value() {
                     assert!(*exact);
                     assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
@@ -745,7 +735,7 @@ mod tests {
             let map = registers.x_reg_array[0];
             let entries = arinsal_maps::iter(map)
                 .unwrap()
-                .map(|(key, value)| Owned::tuple(vec![own(raw(key)), own(raw(value))]))
+                .map(|(key, value)| Owned::tuple(vec![own(key), own(value)]))
                 .collect();
             let words = arinsal_term::size_object(map);
             assert_eq!(
@@ -786,9 +776,9 @@ mod tests {
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         let reg = registers.x_reg_array.as_mut_ptr().cast();
         let small = |value| Term::small(value).unwrap();
-        let data = [1, 1, 2, 2, 3, 3].map(|value| raw(small(value)));
+        let data = [1, 1, 2, 2, 3, 3].map(small);
         let map = erts_gc_new_map(process.native_header(), reg, 0, 6, data.as_ptr());
-        registers.x_reg_array[0] = term(map);
+        registers.x_reg_array[0] = map;
         let words = process.heap.used_words();
         assert_eq!(
             erts_gc_update_map_assoc(process.native_header(), reg, 0, 6, data.as_ptr()),
@@ -800,31 +790,26 @@ mod tests {
         );
         assert_eq!(process.heap.used_words(), words);
 
-        let data = [1, 11, 2, 22, 3, 33].map(|value| raw(small(value)));
+        let data = [1, 11, 2, 22, 3, 33].map(small);
         let updated = erts_gc_update_map_exact(process.native_header(), reg, 0, 6, data.as_ptr());
         assert_eq!(process.heap.used_words(), words + 6);
-        assert_eq!(
-            term(updated).flatmap_keys_tuple(),
-            term(map).flatmap_keys_tuple()
-        );
+        assert_eq!(updated.flatmap_keys_tuple(), map.flatmap_keys_tuple());
 
-        let data = [1, 9, 4, 4].map(|value| raw(small(value)));
+        let data = [1, 9, 4, 4].map(small);
         let words = process.heap.used_words();
         let missing = erts_gc_update_map_exact(process.native_header(), reg, 0, 4, data.as_ptr());
-        assert_eq!(term(missing), Term::NON_VALUE);
+        assert_eq!(missing, Term::NON_VALUE);
         assert_eq!(process.heap.used_words(), words);
         assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
         let badkey = arinsal_etf::OwnedTerm::atom("badkey");
-        let missing = arinsal_etf::OwnedTerm::tuple(vec![
-            badkey.clone(),
-            own(raw(process.heap.abi.exc.fvalue)),
-        ]);
+        let missing =
+            arinsal_etf::OwnedTerm::tuple(vec![badkey.clone(), own(process.heap.abi.exc.fvalue)]);
 
         let empty = erts_gc_new_map(process.native_header(), reg, 0, 0, std::ptr::null());
         assert_eq!(process.heap.used_words(), words + 3);
-        registers.x_reg_array[0] = term(empty);
+        registers.x_reg_array[0] = empty;
         let float = TermBuilder::new(&mut crate::ProcessHeapHandle(&mut process.heap)).float(42.0);
-        let data = [small(42), small(2), float, small(1)].map(raw);
+        let data = [small(42), small(2), float, small(1)];
         let words = process.heap.used_words();
         let missing_empty = erts_gc_update_map_exact(
             process.native_header(),
@@ -833,11 +818,11 @@ mod tests {
             4,
             data.as_ptr(),
         );
-        assert_eq!(term(missing_empty), Term::NON_VALUE);
+        assert_eq!(missing_empty, Term::NON_VALUE);
         assert_eq!(process.heap.used_words(), words);
         assert_eq!(process.heap.abi.exc.freason, exc::EXC_BADKEY);
         let missing_empty =
-            arinsal_etf::OwnedTerm::tuple(vec![badkey, own(raw(process.heap.abi.exc.fvalue))]);
+            arinsal_etf::OwnedTerm::tuple(vec![badkey, own(process.heap.abi.exc.fvalue)]);
         assert_eq!(
             arinsal_etf::OwnedTerm::list(vec![own(updated), missing, missing_empty]),
             expected
@@ -853,7 +838,7 @@ mod tests {
         let mut process = crate::boot::test_empty_process();
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         let reg = registers.x_reg_array.as_mut_ptr().cast();
-        let small = |value| raw(Term::small(value).unwrap());
+        let small = |value| Term::small(value).unwrap();
         let data: Vec<_> = (1..=33)
             .flat_map(|i| [small(i), small(i)])
             .chain([small(1), small(99)])
@@ -868,17 +853,17 @@ mod tests {
             data.len() as u64,
             data.as_ptr(),
         );
-        assert!(term(map).is_hashmap_head());
+        assert!(map.is_hashmap_head());
         assert_eq!(process.heap.words_left(), 0);
         assert!(process.heap.fragment_words() > 0);
-        let actual = arinsal_maps::iter(term(map))
+        let actual = arinsal_maps::iter(map)
             .unwrap()
-            .map(|(key, value)| arinsal_etf::OwnedTerm::tuple(vec![own(raw(key)), own(raw(value))]))
+            .map(|(key, value)| arinsal_etf::OwnedTerm::tuple(vec![own(key), own(value)]))
             .collect();
         assert_eq!(arinsal_etf::OwnedTerm::list(actual), expected);
     }
 
-    fn own(bits: u64) -> arinsal_etf::OwnedTerm {
-        arinsal_term::to_owned(crate::native_hooks::from_raw(bits)).unwrap()
+    fn own(term: Term) -> arinsal_etf::OwnedTerm {
+        arinsal_term::to_owned(term).unwrap()
     }
 }

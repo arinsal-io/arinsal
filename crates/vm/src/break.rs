@@ -396,10 +396,9 @@ pub(crate) fn print_process_info(
                 erts_printf_buf(to, b"Message queue: [");
                 // `ERTS_SIG_IS_NON_MSG(mp)`: of the inner queue only its receive markers;
                 // `ERL_MESSAGE_TERM(mp)` of a signal is its tag word.
-                while let Some(tag) = msgq.tag_at(field) {
-                    let next = msgq.next_of(field).expect("a linked node");
-                    if msgq.marker_at(field).is_some() {
-                        print_t(to, crate::native_hooks::from_raw(tag as u64));
+                while let Some(next) = msgq.next_of(field) {
+                    if let Some(marker) = msgq.marker_at(field) {
+                        print_t(to, marker.message_term());
                         if msgq.tag_at(next).is_some() {
                             erts_printf_buf(to, b",");
                         }

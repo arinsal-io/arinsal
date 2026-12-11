@@ -116,8 +116,8 @@ struct Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait_polled();
+        drop(self.child.kill());
+        drop(self.child.wait_polled());
     }
 }
 
@@ -165,7 +165,7 @@ impl RefErl {
             return Ok(value);
         }
         let reference = Self::start()?;
-        let _ = SHARED.set(reference);
+        drop(SHARED.set(reference));
         Ok(SHARED.get().expect("initialized above"))
     }
     /// Exact installed OTP patch version.
@@ -394,27 +394,17 @@ fn ensure_server_beam(source: &Path, ebin: &Path) -> Result<(), Error> {
 
     // Each compiler writes a private result; rename publishes only a complete BEAM.
     let build_dir = BuildDir::create(ebin)?;
-    let mut compile = Command::new("erlc")
+    let compile = Command::new("erlc")
         .arg("-o")
         .arg(&build_dir.0)
         .arg(source)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn_reaped()?;
-    match compile.wait_polled() {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            let mut stderr = Vec::new();
-            if let Some(mut pipe) = compile.stderr.take() {
-                let _ = pipe.read_to_end(&mut stderr);
-            }
-            return Err(Error::Protocol(format!(
-                "erlc exited {:?}: {}",
-                status.code(),
-                String::from_utf8_lossy(&stderr)
-            )));
-        }
-        Err(error) => return Err(error.into()),
+        .output_polled()?;
+    if !compile.status.success() {
+        return Err(Error::Protocol(format!(
+            "erlc exited {:?}: {}",
+            compile.status.code(),
+            String::from_utf8_lossy(&compile.stderr)
+        )));
     }
 
     let compiled_beam = build_dir.0.join("difftest_server.beam");
@@ -457,7 +447,7 @@ impl BuildDir {
 
 impl Drop for BuildDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -562,14 +552,14 @@ fn spawn(ebin: &std::path::Path, erl_args: &[String]) -> Result<Process, Error> 
                     if let OwnedTerm::Int(id) = xs.remove(0)
                         && let Some(tx) = routing.lock().unwrap().remove(&(id as u64))
                     {
-                        let _ = tx.send(Ok(xs.remove(0)));
+                        drop(tx.send(Ok(xs.remove(0))));
                     }
                 }
                 _ => break,
             }
         }
         for (_, tx) in routing.lock().unwrap().drain() {
-            let _ = tx.send(Err("reference process exited".into()));
+            drop(tx.send(Err("reference process exited".into())));
         }
     });
     Ok(Process {

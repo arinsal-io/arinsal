@@ -758,11 +758,11 @@ fn build_utf8_return(
     state: &BuildState,
     rest_term: Term,
     encoding: Term,
-) -> u64 {
+) -> Term {
     let (pos, err, num_leftovers) = (state.pos, state.err, state.num_leftovers);
     let leftover = &state.leftover[..num_leftovers];
     let mut rest_term = rest_term;
-    let result = if !err && rest_term == Term::NIL && num_leftovers == 0 {
+    if !err && rest_term == Term::NIL && num_leftovers == 0 {
         raw::mk_utf8_result_bin(bin, pos)
     } else if !err && rest_term != Term::NIL {
         // Trap.
@@ -780,7 +780,7 @@ fn build_utf8_return(
             characters_to_utf8_trap_export(),
             &[bin, pos_term, rest_term, encoding],
         );
-        return arinsal_term::THE_NON_VALUE;
+        Term::NON_VALUE
     } else {
         let mut reason = Term::atom(atoms::ERROR);
         if err {
@@ -799,8 +799,7 @@ fn build_utf8_return(
         let hp = p.heap_mut().alloc_halloc(4);
         let bin = raw::mk_utf8_result_bin(bin, pos);
         arinsal_term::tuple3_at(hp, reason, bin, rest_term)
-    };
-    crate::native_hooks::raw(result)
+    }
 }
 
 /// `erts_new_binary_from_data`.
@@ -824,7 +823,7 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     } else {
         let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
         erts_bif_prep_trap(p, reg, characters_to_binary_int_export(), &[arg1, arg2]);
-        return crate::native_hooks::from_raw(arinsal_term::THE_NON_VALUE);
+        return Term::NON_VALUE;
     };
     let subject = match Cons::list_val(arg1) {
         Some(cell) if is_bitstring(cell.head()) && cell.tail() == Term::NIL => cell.head(),
@@ -841,7 +840,7 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
                 == Some(true))
     {
         cost_to_proc(p, simple_loops_to_common(cost_of_utf8_need));
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(subject));
+        return subject;
     }
     let need = need as usize;
     let (bin, address) =
@@ -855,7 +854,7 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     let mut state = BuildState::new(0, 0, left);
     let rest_term = raw::build_utf8(p, subject, address, need, &mut state, latin1);
     cost_to_proc(p, left - state.left);
-    crate::native_hooks::from_raw(build_utf8_return(p, bin, &state, rest_term, arg2))
+    build_utf8_return(p, bin, &state, rest_term, arg2)
 }
 
 /// `characters_to_utf8_trap/4`.
@@ -874,7 +873,7 @@ pub(crate) extern "C" fn characters_to_utf8_trap(
     let mut state = BuildState::new(pos, 0, left);
     let rest_term = raw::build_utf8(p, rest, address, need, &mut state, latin1);
     cost_to_proc(p, left - state.left);
-    crate::native_hooks::from_raw(build_utf8_return(p, bin, &state, rest_term, encoding))
+    build_utf8_return(p, bin, &state, rest_term, encoding)
 }
 
 // ---- unicode:characters_to_list/2 ---------------------------------------------------------
@@ -1064,7 +1063,7 @@ fn finalize_list_to_list(
     state: i32,
     left: i64,
     tail: Term,
-) -> u64 {
+) -> Term {
     let converted = if num_bytes_to_process == 0 {
         tail
     } else {
@@ -1091,21 +1090,19 @@ fn finalize_list_to_list(
                 p,
                 characters_to_list_trap_2_export(),
                 &[mref, rest, converted],
-            )
-            .tagged_word();
+            );
         }
         converted
     };
     // No more trapping: the temporary array is released (`free_restart`).
     drop(bytes);
-    let ret = if state == ERTS_UTF8_INCOMPLETE {
+    if state == ERTS_UTF8_INCOMPLETE {
         tuple3(p, atoms::INCOMPLETE, converted, rest)
     } else if state == ERTS_UTF8_ERROR {
         tuple3(p, atoms::ERROR, converted, rest)
     } else {
         converted
-    };
-    crate::native_hooks::raw(ret)
+    }
 }
 
 /// `build_list_return`.
@@ -1120,7 +1117,7 @@ fn build_list_return(
     rest_term: Term,
     latin1: Term,
     left: i64,
-) -> u64 {
+) -> Term {
     let left = if left <= 0 { 1 } else { left };
     let (pos, characters, err, num_leftovers) =
         (state.pos, state.characters, state.err, state.num_leftovers);
@@ -1186,8 +1183,7 @@ fn build_list_return(
             p,
             characters_to_list_trap_1_export(),
             &[mref, rest_term, latin1],
-        )
-        .tagged_word();
+        );
     }
     finalize_list_to_list(
         c_p,
@@ -1225,17 +1221,7 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
         if aligned_binary_size(arg1) < 0 {
             return bif_badarg(c_p);
         }
-        return crate::native_hooks::from_raw(do_bif_utf8_to_list(
-            c_p,
-            i,
-            p,
-            arg1,
-            0,
-            0,
-            0,
-            ERTS_UTF8_ANALYZE_MORE,
-            Term::NIL,
-        ));
+        return do_bif_utf8_to_list(c_p, i, p, arg1, 0, 0, 0, ERTS_UTF8_ANALYZE_MORE, Term::NIL);
     }
     let (need, cost_of_utf8_need) = utf8_need(arg1, latin1);
     if need < 0 {
@@ -1259,9 +1245,7 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
         latin1,
     );
     cost_to_proc(p, sleft - state.left);
-    crate::native_hooks::from_raw(build_list_return(
-        c_p, i, p, bytes, &state, rest_term, arg2, state.left,
-    ))
+    build_list_return(c_p, i, p, bytes, &state, rest_term, arg2, state.left)
 }
 
 /// `do_bif_utf8_to_list`: a plain UTF-8 binary is analyzed from its start while the result is
@@ -1278,10 +1262,9 @@ fn do_bif_utf8_to_list(
     mut num_resulting_chars: usize,
     mut state: i32,
     tail: Term,
-) -> u64 {
+) -> Term {
     let Some(bytes) = aligned_bytes(orig_bin) else {
-        let ret = tuple3(p, atoms::ERROR, Term::NIL, orig_bin);
-        return crate::native_hooks::raw(ret);
+        return tuple3(p, atoms::ERROR, Term::NIL, orig_bin);
     };
     let size = bytes.len();
     let mut left = allowed_iterations(p.process());
@@ -1300,8 +1283,7 @@ fn do_bif_utf8_to_list(
                 p,
                 characters_to_list_trap_3_export(),
                 &[orig_bin, epos, enumchar],
-            )
-            .tagged_word();
+            );
         }
     }
     // Everything is analyzed: build.
@@ -1330,8 +1312,7 @@ fn do_bif_utf8_to_list(
                 list,
             ]);
             bump_all_reds(p);
-            return bif_trap_export(p, characters_to_list_trap_4_export(), &[trap_tuple])
-                .tagged_word();
+            return bif_trap_export(p, characters_to_list_trap_4_export(), &[trap_tuple]);
         }
         list
     };
@@ -1345,21 +1326,19 @@ fn do_bif_utf8_to_list(
             .expect("HAlloc");
     }
     let error = |p: &mut crate::CP<'_>, converted: Term, rest: Term| {
-        let ret = tuple3(p, atoms::ERROR, converted, rest);
-        crate::native_hooks::raw(ret)
+        tuple3(p, atoms::ERROR, converted, rest)
     };
     if state == ERTS_UTF8_INCOMPLETE {
         let from = num_bytes_to_process + num_processed_bytes;
         if check_leftovers(&bytes[from..from + b_sz]) != 0 {
             return error(p, converted, rest);
         }
-        let ret = tuple3(p, atoms::INCOMPLETE, converted, rest);
-        return crate::native_hooks::raw(ret);
+        return tuple3(p, atoms::INCOMPLETE, converted, rest);
     }
     if state == ERTS_UTF8_ERROR {
         return error(p, converted, rest);
     }
-    crate::native_hooks::raw(converted)
+    converted
 }
 
 /// `characters_to_list_trap_1/3`.
@@ -1394,9 +1373,7 @@ pub(crate) extern "C" fn characters_to_list_trap_1(
         latin1,
     );
     cost_to_proc(p, sleft - state.left);
-    crate::native_hooks::from_raw(build_list_return(
-        c_p, i, p, bytes, &state, rest_term, encoding, state.left,
-    ))
+    build_list_return(c_p, i, p, bytes, &state, rest_term, encoding, state.left)
 }
 
 /// `characters_to_list_trap_2/3`.
@@ -1422,9 +1399,9 @@ pub(crate) extern "C" fn characters_to_list_trap_2(
         return bif_badarg(c_p);
     };
     let left = allowed_iterations(p.process());
-    crate::native_hooks::from_raw(finalize_list_to_list(
+    finalize_list_to_list(
         c_p, i, p, bytes, rest, processed, to_process, chars, state, left, tail,
-    ))
+    )
 }
 
 /// `characters_to_list_trap_3/3`: analyzing is still to be done.
@@ -1442,7 +1419,7 @@ pub(crate) extern "C" fn characters_to_list_trap_3(
     ) else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(do_bif_utf8_to_list(
+    do_bif_utf8_to_list(
         c_p,
         i,
         p,
@@ -1452,7 +1429,7 @@ pub(crate) extern "C" fn characters_to_list_trap_3(
         chars,
         ERTS_UTF8_ANALYZE_MORE,
         Term::NIL,
-    ))
+    )
 }
 
 /// `characters_to_list_trap_4/1`: analyzing is done and the building trapped.
@@ -1483,7 +1460,7 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
     else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(do_bif_utf8_to_list(
+    do_bif_utf8_to_list(
         c_p,
         i,
         p,
@@ -1493,7 +1470,7 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
         chars as usize,
         last_state as i32,
         tail,
-    ))
+    )
 }
 
 // ---- filename conversion --------------------------------------------------------------------
@@ -1630,8 +1607,7 @@ pub(crate) extern "C" fn prim_file_internal_name2native_1(
     };
     let mut data = data;
     data.push(0);
-    let result = binary(p, &data);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(result))
+    binary(p, &data)
 }
 
 /// `prim_file:internal_native2name/1`.
@@ -1647,17 +1623,16 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
         return bif_badarg(c_p);
     };
     if data.is_empty() {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
+        return Term::NIL;
     }
     let encoding = erts_get_native_filename_encoding();
     match encoding {
         ERL_FILENAME_LATIN1 => {
             let points: Vec<u32> = data.iter().map(|&b| u32::from(b)).collect();
-            let list = codepoint_list(p, &points);
-            return crate::native_hooks::from_raw(crate::native_hooks::raw(list));
+            return codepoint_list(p, &points);
         }
         ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => {}
-        _ => return crate::native_hooks::from_raw(crate::native_hooks::raw(name)),
+        _ => return name,
     }
     let Ok(text) = std::str::from_utf8(&data) else {
         let warn_type = match erts_get_filename_warning_type() {
@@ -1665,17 +1640,15 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
             ERL_FILENAME_WARNING_ERROR => atoms::ERROR,
             _ => atoms::WARNING,
         };
-        let result = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
+        return TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
             .tuple2(Term::atom(atoms::ERROR), Term::atom(warn_type));
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(result));
     };
     let points: Vec<u32> = if encoding == ERL_FILENAME_UTF8_MAC {
         super::erl_unicode_normalize::do_utf8_to_list_normalize(text.as_bytes())
     } else {
         text.chars().map(|c| c as u32).collect()
     };
-    let list = codepoint_list(p, &points);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(list))
+    codepoint_list(p, &points)
 }
 
 /// `prim_file:internal_normalize_utf8/1`.
@@ -1694,8 +1667,7 @@ pub(crate) extern "C" fn prim_file_internal_normalize_utf8_1(
         return bif_badarg(c_p);
     };
     let normalized = super::erl_unicode_normalize::do_utf8_to_list_normalize(text.as_bytes());
-    let list = codepoint_list(p, &normalized);
-    crate::native_hooks::from_raw(crate::native_hooks::raw(list))
+    codepoint_list(p, &normalized)
 }
 
 /// `prim_file:is_translatable/1`.
@@ -1716,11 +1688,11 @@ pub(crate) extern "C" fn prim_file_is_translatable_1(
             ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => std::str::from_utf8(&data).is_ok(),
             _ => false,
         };
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(if translatable {
+    Term::atom(if translatable {
         atoms::TRUE
     } else {
         atoms::FALSE
-    })))
+    })
 }
 
 /// `file:native_name_encoding/0`.
@@ -1730,13 +1702,11 @@ pub(crate) extern "C" fn file_native_name_encoding_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(
-        match erts_get_native_filename_encoding() {
-            ERL_FILENAME_LATIN1 => atoms::LATIN1,
-            ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => atoms::UTF8,
-            _ => atoms::UNDEFINED,
-        },
-    )))
+    Term::atom(match erts_get_native_filename_encoding() {
+        ERL_FILENAME_LATIN1 => atoms::LATIN1,
+        ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => atoms::UTF8,
+        _ => atoms::UNDEFINED,
+    })
 }
 
 /// `io:printable_range/0`: the `+pc` range.
@@ -1746,11 +1716,11 @@ pub(crate) extern "C" fn io_printable_range_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(
+    Term::atom(
         if erts_get_printable_characters() == ERL_PRINTABLE_CHARACTERS_UNICODE {
             atoms::UNICODE
         } else {
             atoms::LATIN1
         },
-    )))
+    )
 }

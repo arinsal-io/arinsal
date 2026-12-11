@@ -447,7 +447,7 @@ impl TimemTrace<'_> {
             if let Some(hash) = unsafe { &*cell.get() } {
                 hash.buckets()
                     .iter()
-                    .filter(|bucket| bucket.pid != Term::NIL.word())
+                    .filter(|bucket| bucket.pid != Term::NIL)
                     .for_each(|bucket| item(*bucket));
             }
         }

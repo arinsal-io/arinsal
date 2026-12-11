@@ -10,6 +10,10 @@ use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 
+#[allow(unsafe_code)]
+mod raw;
+use raw::initialize_chunk;
+
 const LITERAL_AREA_HEADER_WORDS: usize = size_of::<ErtsLiteralArea>() / size_of::<u64>();
 
 /// One stable chunk allocated inside the shared literal virtual range.
@@ -25,18 +29,6 @@ impl LiteralChunk {
 
     pub(crate) fn capacity(&self) -> usize {
         self.words
-    }
-
-    /// Zero the words `start..end` of the chunk. The chunk's memory is stable and owned by
-    /// its heap, so the writes take no lock (erts hands out `literal_alloc` blocks the same way).
-    pub(crate) fn initialize_words(&mut self, start: usize, end: usize) -> bool {
-        if start > end || end > self.words {
-            return false;
-        }
-        for index in start..end {
-            crate::heap::store(self.as_ptr().wrapping_add(index), 0);
-        }
-        true
     }
 }
 
@@ -67,13 +59,10 @@ impl LiteralAreaOwner {
     }
 
     pub(crate) fn from_chunk(chunk: LiteralChunk, words: usize, off_heap: usize) -> Self {
-        let end = chunk.as_ptr().wrapping_add(words) as u64;
+        let end = chunk.as_ptr().wrapping_add(words).addr();
         let mut area = Self(NonZeroUsize::new(chunk.base).unwrap());
         std::mem::forget(chunk);
-        crate::raw::store(
-            area.address() + std::mem::offset_of!(ErtsLiteralArea, end),
-            end,
-        );
+        area.set_end(end);
         area.set_off_heap(off_heap);
         area
     }
@@ -97,10 +86,6 @@ impl LiteralAreaOwner {
 
     pub(crate) fn from_raw(address: NonZeroUsize) -> Self {
         Self(address)
-    }
-
-    pub(crate) fn set_off_heap(&mut self, head: usize) {
-        crate::raw::store(self.address(), head as u64);
     }
 }
 
@@ -158,19 +143,6 @@ pub(crate) fn allocate_chunk(words: usize) -> Option<LiteralChunk> {
     let bytes = payload_words.checked_mul(std::mem::size_of::<u64>())?;
     let base = erts_alloc_fnf(ErtsAlcType::LITERAL, bytes).ok()?;
     Some(initialize_chunk(base, words, bytes))
-}
-
-fn initialize_chunk(base: NonNull<u8>, words: usize, bytes: usize) -> LiteralChunk {
-    let header = base.as_ptr().cast::<u64>();
-    crate::heap::store(header, 0);
-    crate::heap::store(
-        header.wrapping_add(1),
-        base.as_ptr().wrapping_add(bytes) as u64,
-    );
-    LiteralChunk {
-        base: base.as_ptr() as usize,
-        words,
-    }
 }
 
 /// The reserved literal range as `(start, end)`, or `(0, 0)` before any literal exists.

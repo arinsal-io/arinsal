@@ -11,7 +11,7 @@
 
 use crate::bif_traps::TrapContext;
 use crate::natives::bif::bump_reds;
-use crate::natives::bif::{bif_badarg, bif_trap_export, bif_yield};
+use crate::natives::bif::{bif_badarg, bif_trap_export, bif_yield, erts_bif_prep_yield_return};
 use crate::natives::erl_arith::is_integer;
 use crate::natives::erl_bif_lists::{bif_reds_left, create_trap_state};
 use arinsal_beamasm::ProcessHeader;
@@ -170,7 +170,7 @@ fn integer_to_binary_schedule<const N: usize>(
     i: ErtsCodePtr,
     bif_number: usize,
     bif: crate::bif_table::Bif,
-) -> u64 {
+) -> Term {
     let mfa = crate::bif_table::trap_export(bif_number).mfa();
     let entry = &crate::bif_table::BIF_TABLE[bif_number];
     crate::natives::bif::erts_schedule_bif(
@@ -184,7 +184,6 @@ fn integer_to_binary_schedule<const N: usize>(
         entry.name,
         N as i32,
     )
-    .tagged_word()
 }
 
 /// `erlang:integer_to_binary/1`.
@@ -200,15 +199,15 @@ pub(crate) extern "C" fn integer_to_binary_1(
     }
     let res = integer_to_binary(c_p, num, 10);
     if res.is_non_value() {
-        return crate::native_hooks::from_raw(integer_to_binary_schedule(
+        return integer_to_binary_schedule(
             c_p,
             [num],
             i,
             crate::bif_table::BIF_INTEGER_TO_BINARY_1,
             integer_to_binary_1,
-        ));
+        );
     }
-    crate::native_hooks::from_raw(res.word())
+    res
 }
 
 /// `erlang:integer_to_binary/2`.
@@ -227,15 +226,15 @@ pub(crate) extern "C" fn integer_to_binary_2(
     }
     let res = integer_to_binary(c_p, num, base as u32);
     if res.is_non_value() {
-        return crate::native_hooks::from_raw(integer_to_binary_schedule(
+        return integer_to_binary_schedule(
             c_p,
             [num, Term::make_small(base)],
             i,
             crate::bif_table::BIF_INTEGER_TO_BINARY_2,
             integer_to_binary_2,
-        ));
+        );
     }
-    crate::native_hooks::from_raw(res.word())
+    res
 }
 
 /// `erlang:binary_to_list/1`.
@@ -243,7 +242,7 @@ pub(crate) extern "C" fn integer_to_binary_2(
 pub(crate) extern "C" fn binary_to_list_1(
     c_p: *mut ProcessHeader,
     reg: *mut Term,
-    i: ErtsCodePtr,
+    _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
@@ -251,7 +250,7 @@ pub(crate) extern "C" fn binary_to_list_1(
         return bif_badarg(c_p);
     };
     if bits == 0 {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
+        return Term::NIL;
     }
     if bits % 8 != 0 {
         return bif_badarg(c_p);
@@ -264,18 +263,7 @@ pub(crate) extern "C" fn binary_to_list_1(
         return bif_yield(p, crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_1, &[bin]);
     }
     let hp = halloc(p, 2 * size);
-    crate::native_hooks::from_raw(binary_to_list(
-        c_p,
-        i,
-        p,
-        hp,
-        Term::NIL,
-        base,
-        size,
-        bitoffs,
-        reds_left,
-        one_chunk,
-    ))
+    binary_to_list(p, hp, Term::NIL, base, size, bitoffs, reds_left, one_chunk)
 }
 
 /// `erlang:binary_to_list/3`.
@@ -283,7 +271,7 @@ pub(crate) extern "C" fn binary_to_list_1(
 pub(crate) extern "C" fn binary_to_list_3(
     c_p: *mut ProcessHeader,
     reg: *mut Term,
-    i: ErtsCodePtr,
+    _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin, start_arg, stop_arg] = crate::bif_table::bif_args::<3>(reg);
@@ -301,7 +289,7 @@ pub(crate) extern "C" fn binary_to_list_3(
         return bif_badarg(c_p);
     }
     if size == 0 {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
+        return Term::NIL;
     }
     let (reds_left, one_chunk, yield_now) = one_chunk_of(p, size);
     if yield_now {
@@ -314,9 +302,7 @@ pub(crate) extern "C" fn binary_to_list_3(
     let extracted = stop - start + 1;
     let base = base.wrapping_add(offset / 8).wrapping_add(start - 1);
     let hp = halloc(p, 2 * extracted);
-    crate::native_hooks::from_raw(binary_to_list(
-        c_p,
-        i,
+    binary_to_list(
         p,
         hp,
         Term::NIL,
@@ -325,7 +311,7 @@ pub(crate) extern "C" fn binary_to_list_3(
         offset % 8,
         reds_left,
         one_chunk,
-    ))
+    )
 }
 
 /// `erlang:bitstring_to_list/1`.
@@ -333,7 +319,7 @@ pub(crate) extern "C" fn binary_to_list_3(
 pub(crate) extern "C" fn bitstring_to_list_1(
     c_p: *mut ProcessHeader,
     reg: *mut Term,
-    i: ErtsCodePtr,
+    _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
@@ -341,7 +327,7 @@ pub(crate) extern "C" fn bitstring_to_list_1(
         return bif_badarg(c_p);
     };
     if size == 0 {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
+        return Term::NIL;
     }
     // One cell per byte, plus one more for the trailing bits if any.
     let cells = size.div_ceil(8);
@@ -365,9 +351,7 @@ pub(crate) extern "C" fn bitstring_to_list_1(
         hp = hp.wrapping_add(2);
         (hp, tail)
     };
-    crate::native_hooks::from_raw(binary_to_list(
-        c_p,
-        i,
+    binary_to_list(
         p,
         hp,
         tail,
@@ -376,7 +360,7 @@ pub(crate) extern "C" fn bitstring_to_list_1(
         offset % 8,
         reds_left,
         one_chunk,
-    ))
+    )
 }
 
 /// `erlang:split_binary/2`.
@@ -414,12 +398,7 @@ pub(crate) extern "C" fn split_binary_2(
             (b.offset + split_at) as u64,
             (b.size - split_at) as u64,
         );
-        let tuple = tuple2_at(
-            hp,
-            arinsal_term::raw::term_from_bits(left),
-            arinsal_term::raw::term_from_bits(right),
-        );
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(tuple));
+        return tuple2_at(hp, left, right);
     }
     bif_badarg(c_p)
 }
@@ -429,8 +408,6 @@ pub(crate) extern "C" fn split_binary_2(
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn binary_to_list(
-    c_p: *mut ProcessHeader,
-    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     hp: *mut u64,
     tail: Term,
@@ -439,21 +416,17 @@ fn binary_to_list(
     bitoffs: usize,
     reds_left: usize,
     one_chunk: bool,
-) -> u64 {
+) -> Term {
     if one_chunk {
         bump_reds(p, b2l_bump_reds(size));
-        let res = erts_bin_bytes_to_list(tail, hp as usize, bytes as usize, size, bitoffs);
-        return crate::native_hooks::raw(res);
+        return erts_bin_bytes_to_list(tail, hp as usize, bytes as usize, size, bitoffs);
     }
-    binary_to_list_trapped(c_p, i, p, hp, tail, bytes, size, bitoffs, reds_left)
+    binary_to_list_trapped(p, hp, tail, bytes, size, bitoffs, reds_left)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 fn binary_to_list_trapped(
-    c_p: *mut ProcessHeader,
-    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     hp: *mut u64,
     tail: Term,
@@ -461,7 +434,7 @@ fn binary_to_list_trapped(
     size: usize,
     bitoffs: usize,
     reds_left: usize,
-) -> u64 {
+) -> Term {
     let sp = ErtsB2LState {
         res: tail,
         hp: hp as usize,
@@ -470,7 +443,10 @@ fn binary_to_list_trapped(
         bitoffs,
     };
     let mref = create_trap_state(p, sp, ERTS_B2L_STATE_SIZE);
-    binary_to_list_chunk(c_p, i, p, mref, reds_left, false)
+    mref.with_magic_payload_mut::<B2lHolder, _>(|holder| {
+        binary_to_list_chunk(p, mref, &mut holder.0, reds_left, false)
+    })
+    .expect("binary_to_list owns the magic reference it just allocated")
 }
 
 /// `erts_internal:binary_to_list_continue/1`.
@@ -478,63 +454,41 @@ fn binary_to_list_trapped(
 pub(crate) extern "C" fn binary_to_list_continue_1(
     c_p: *mut ProcessHeader,
     reg: *mut Term,
-    i: ErtsCodePtr,
+    _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
     let reds_left = bif_reds_left(p);
-    crate::native_hooks::from_raw(binary_to_list_chunk(c_p, i, p, mref, reds_left, true))
+    mref.with_magic_payload_mut::<B2lHolder, _>(|holder| {
+        binary_to_list_chunk(p, mref, &mut holder.0, reds_left, true)
+    })
+    .unwrap_or_else(|| bif_badarg(c_p))
 }
 
 /// `binary_to_list_chunk`: fill the next chunk from the end, then return the list or trap again.
 // Port of erts/emulator/beam/binary.c (binary_to_list_chunk), OTP-29.1.1.
 fn binary_to_list_chunk(
-    c_p: *mut ProcessHeader,
-    _i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     mref: Term,
+    sp: &mut ErtsB2LState,
     reds_left: usize,
     gc_disabled: bool,
-) -> u64 {
-    let mut size = reds_left
-        .saturating_add(1)
-        .saturating_mul(B2L_BYTES_PER_REDUCTION);
-    let stepped = mref.with_magic_payload_mut::<B2lHolder, _>(|holder| {
-        let sp = &mut holder.0;
-        if size > sp.size {
-            size = sp.size;
+) -> Term {
+    let size = ((reds_left + 1) * B2L_BYTES_PER_REDUCTION).min(sp.size);
+    let bytes = (sp.bytes as *const u8).wrapping_add(sp.size - size) as usize;
+    bump_reds(p, b2l_bump_reds(size));
+    sp.res = erts_bin_bytes_to_list(sp.res, sp.hp, bytes, size, sp.bitoffs);
+    sp.size -= size;
+    sp.hp = (sp.hp as *mut u64).wrapping_add(2 * size) as usize;
+    if sp.size > 0 {
+        if !gc_disabled {
+            p.set_gc_enabled(false);
         }
-        let bytes = (sp.bytes as *const u8).wrapping_add(sp.size - size) as usize;
-        bump_reds(p, b2l_bump_reds(size));
-        sp.res = erts_bin_bytes_to_list(sp.res, sp.hp, bytes, size, sp.bitoffs);
-        sp.size -= size;
-        sp.hp = (sp.hp as *mut u64).wrapping_add(2 * size) as usize;
-        sp.size == 0
-    });
-    match stepped {
-        Some(false) => {
-            if !gc_disabled {
-                p.set_gc_enabled(false);
-            }
-            bif_trap_export(p, binary_to_list_continue_export(), &[mref]).tagged_word()
-        }
-        Some(true) => {
-            let value = mref
-                .with_magic_payload_mut::<B2lHolder, _>(|holder| holder.0.res)
-                .unwrap_or(Term::NIL);
-            if gc_disabled && p.erts_set_gc_state_enable() {
-                crate::bif_traps::vbump_all_reds(p);
-                let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
-                return bif_trap_export(
-                    p,
-                    crate::natives::bif::bif_return_trap_export(),
-                    &[value, undefined],
-                )
-                .tagged_word();
-            }
-            crate::native_hooks::raw(value)
-        }
-        None => bif_badarg(c_p).tagged_word(),
+        bif_trap_export(p, binary_to_list_continue_export(), &[mref])
+    } else if gc_disabled && p.erts_set_gc_state_enable() {
+        erts_bif_prep_yield_return(p, sp.res)
+    } else {
+        sp.res
     }
 }
 

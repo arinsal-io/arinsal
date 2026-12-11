@@ -32,7 +32,7 @@ fn dump_dir() -> Option<PathBuf> {
         .status()
         .is_ok_and(|status| status.success());
     if !dumped || std::fs::rename(&private, &dir).is_err() {
-        let _ = std::fs::remove_dir_all(&private);
+        drop(std::fs::remove_dir_all(&private));
     }
     dir.join("binary.asm").exists().then_some(dir)
 }
@@ -383,7 +383,7 @@ fn create_bin_fixture() -> (Vec<u8>, String) {
     // AsmJit section annotations can contain non-UTF-8 bytes, as in the boot dumps.
     let dump = std::fs::read(dump.join("bs_create_bin_fixture.asm"))
         .expect("read OTP 29 bs_create_bin fixture dump");
-    let _ = std::fs::remove_dir_all(&root);
+    drop(std::fs::remove_dir_all(&root));
     (beam, String::from_utf8_lossy(&dump).into_owned())
 }
 

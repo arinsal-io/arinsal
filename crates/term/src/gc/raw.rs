@@ -1,7 +1,7 @@
 //! Port of erts/emulator/beam/erl_gc.c, OTP-29.1.1.
 
 use super::{MoveRange, classify_stack_word, offset_word, rebase_address};
-use crate::raw::{boxed_object_words, boxed_term_range};
+use crate::raw::{OffHeapHeader, boxed_object_words, boxed_term_range};
 use crate::{ErtsFrameLayout, Header, ProcessHeap, StackWord, Term, erts_frame_layout};
 use arinsal_alloc::{
     raw::{BinaryView, OwnedBinaryRef},
@@ -10,11 +10,112 @@ use arinsal_alloc::{
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+/// An `Eterm *` used by the collector to walk and relocate heap words.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(super) struct HeapAddr(*mut u64);
+
+impl HeapAddr {
+    #[inline(always)]
+    pub(super) fn from_ptr(ptr: *mut u64) -> Self {
+        Self(ptr)
+    }
+
+    #[inline(always)]
+    pub(super) fn from_addr(address: usize) -> Self {
+        Self(address as *mut u64)
+    }
+
+    #[inline(always)]
+    pub(super) fn addr(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn as_ptr(self) -> *mut u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(super) fn add(self, words: usize) -> Self {
+        Self(self.0.wrapping_add(words))
+    }
+
+    /// Read the initialized Eterm at the collector's cursor.
+    #[inline(always)]
+    pub(super) fn read(self) -> u64 {
+        // SAFETY: the trace cursor addresses a live, initialized word in the collected area.
+        unsafe { self.0.read() }
+    }
+
+    /// Write to the collector's destination or an original reference slot.
+    #[inline(always)]
+    pub(super) fn write(self, word: u64) {
+        // SAFETY: the collector has exclusive access to this destination or reference slot.
+        unsafe { self.0.write(word) }
+    }
+}
+
+/// The collector's `n_htop` or `old_htop` and the end of that destination range.
+#[derive(Clone, Copy)]
+pub(super) struct HeapTop {
+    pub(super) at: HeapAddr,
+    pub(super) end: HeapAddr,
+}
+
+// Port of erts/emulator/beam/erl_gc.h (move_cons), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn move_cons(source: HeapAddr, car: u64, top: &mut HeapTop, orig: HeapAddr) {
+    let destination = top.at;
+    debug_assert!(
+        destination.addr() <= top.end.addr() && top.end.addr() - destination.addr() >= 16
+    );
+    // SAFETY: the collector owns a live two-word cons, a disjoint two-word destination
+    // and a disjoint original reference slot (or a local dummy word).
+    unsafe {
+        *destination.0 = car;
+        *destination.0.add(1) = *source.0.add(1);
+        let moved = destination.addr().wrapping_add(1) as u64;
+        *orig.0 = moved;
+        *source.0 = crate::THE_NON_VALUE;
+        *source.0.add(1) = moved;
+    }
+    top.at = destination.add(2);
+}
+
+// Port of erts/emulator/beam/erl_gc.h (move_boxed), OTP-29.1.1.
+#[inline(always)]
+pub(super) fn move_boxed(
+    source: HeapAddr,
+    header: Header,
+    top: &mut HeapTop,
+    orig: HeapAddr,
+) -> HeapAddr {
+    let destination = top.at;
+    // SAFETY: the collector owns the initialized object described by `header`, a disjoint
+    // destination of its full size and a disjoint original reference slot or local dummy word.
+    unsafe {
+        let words = boxed_object_words(header, source.0);
+        debug_assert!(
+            destination.addr() <= top.end.addr()
+                && (top.end.addr() - destination.addr()) / 8 >= words
+        );
+        let moved = destination.addr().wrapping_add(2) as u64;
+        *orig.0 = moved;
+        *destination.0 = header.bits();
+        *source.0 = moved;
+        for offset in 1..words {
+            *destination.0.add(offset) = *source.0.add(offset);
+        }
+        top.at = destination.add(words);
+        source.add(words)
+    }
+}
+
 // Port of erts/emulator/beam/erl_gc.c (sweep_off_heap) and erl_binary.h (erts_bin_release),
 // OTP-29.1.1.
 pub(super) fn release_binary_ref(bin_ref: usize) {
-    let ptr = bin_ref as *const u64;
-    let header = crate::heap::load(ptr.wrapping_add(1)) as *const u64;
+    let header = OffHeapHeader::at(bin_ref).opaque() as *const u64;
     // SAFETY: the live BinRef retains the binary until its off-heap slot is released.
     let view = unsafe { BinaryView::from_header(header) };
     view.release_count();
@@ -24,20 +125,55 @@ pub(super) fn release_binary_ref(bin_ref: usize) {
 /// `leave_unused` percent; `br->val` names the reallocated binary.
 // Port of erts/emulator/beam/erl_gc.c (shrink_writable_binary), OTP-29.1.1.
 pub(super) fn shrink_writable_binary(br: usize, leave_unused: usize) {
-    let val = (br as *mut u64).wrapping_add(1);
-    let binary = crate::heap::load(val) as *const u64;
-    let orig_size = usize::try_from(crate::heap::load(binary.wrapping_add(3))).unwrap();
-    let mut new_size = usize::try_from(crate::heap::load(binary.wrapping_add(1))).unwrap();
+    let bin_ref = OffHeapHeader::at(br);
+    let binary = bin_ref.opaque() as *const u64;
+    let orig_size = bin_ref.bin_ref_capacity() as usize;
+    // SAFETY: this live BinRef retains the Binary and GC owns its writer.
+    let mut new_size = unsafe { binary.add(1).read() } as usize;
     debug_assert!(orig_size >= new_size);
     new_size += (new_size * leave_unused) / 100;
     // Allocators are 8-byte aligned: shrinking by less than 8 bytes has no real effect.
     if new_size + 8 < orig_size {
         // SAFETY: the collecting process holds the only reference to its writable Binary.
         let view = unsafe { BinaryView::from_header(binary) };
-        let mut allocation = BinaryBlock::borrow_from_view(view)
-            .expect("live writable Binary has allocator metadata");
+        let mut allocation = BinaryBlock::borrow_from_view(view);
         allocation.realloc(new_size);
-        crate::heap::store(val, allocation.header_ptr() as u64);
+        bin_ref.set_opaque(allocation.header_ptr() as u64);
+    }
+}
+
+/// Binary intern fields of a live refc Binary exclusively swept by the process.
+// Port of erts/emulator/beam/erl_gc.c (sweep_off_heap: br->val and intern fields).
+#[derive(Clone, Copy)]
+pub(super) struct SweptBinary(*mut u64);
+
+impl SweptBinary {
+    #[inline(always)]
+    pub(super) fn from_ref(bin_ref: OffHeapHeader) -> Self {
+        Self(bin_ref.opaque() as *mut u64)
+    }
+
+    #[inline(always)]
+    pub(super) fn flags(self) -> u64 {
+        // SAFETY: the swept BinRef retains this Binary, including its flags.
+        unsafe { self.0.read() }
+    }
+
+    #[inline(always)]
+    pub(super) fn clear_active_writer(self, flags: u64) {
+        // SAFETY: GC owns the only writer of these intern flags.
+        unsafe {
+            self.0
+                .write(flags & !crate::bits::BINARY_FLAG_ACTIVE_WRITER)
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn can_shrink(self) -> bool {
+        // SAFETY: the swept BinRef retains an initialized Binary with both size fields.
+        let (orig_size, used_size) =
+            unsafe { (self.0.add(3).read() as usize, self.0.add(1).read() as usize) };
+        orig_size - used_size >= 8
     }
 }
 
@@ -110,9 +246,10 @@ impl ProcessHeap {
 
 // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals, BIN_REF_SUBTAG), OTP-29.1.1.
 pub(super) fn retain_literal_bin_ref(node: usize) {
-    let header = crate::heap::load((node as *const u64).wrapping_add(1)) as *const u64;
+    let header = OffHeapHeader::at(node).opaque() as *const u64;
     debug_assert_eq!(
-        crate::heap::load(header)
+        // SAFETY: the published literal still retains this initialized Binary.
+        unsafe { header.read() }
             & (crate::bits::BINARY_FLAG_WRITABLE | crate::bits::BINARY_FLAG_ACTIVE_WRITER),
         0
     );

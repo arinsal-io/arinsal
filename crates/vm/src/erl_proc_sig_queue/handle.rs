@@ -105,29 +105,13 @@ impl crate::CP<'_> {
             if traced {
                 crate::trace::trace_receive(self.process(), from, term);
             }
-            let (heap, _, psd) = self.rootset_mut();
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                psd,
-                &mut heap.abi.sig_qs,
-                heap.abi
-                    .common
-                    .id
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            );
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
             (field, cnt)
         } else {
             self.sig_cont_mut()
                 .insert_converted_message(next, node, traced);
             if !traced {
-                let (heap, _, psd) = self.rootset_mut();
-                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                    psd,
-                    &mut heap.abi.sig_qs,
-                    heap.abi
-                        .common
-                        .id
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                );
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
             }
             (next, 0)
         }
@@ -152,15 +136,7 @@ impl crate::CP<'_> {
             self.sig_cont_mut()
                 .convert_prepared_sig_to_msg(signal, words, traced);
             if !traced {
-                let (heap, _, psd) = self.rootset_mut();
-                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                    psd,
-                    &mut heap.abi.sig_qs,
-                    heap.abi
-                        .common
-                        .id
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                );
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
             }
             (next, 0)
         }
@@ -196,15 +172,7 @@ impl crate::CP<'_> {
             let term = decoded.then(|| (MessageNode::message_words_of(msgp).term, from));
             if let Some((term, from)) = term {
                 self.sig_cont_mut().account_traced_message();
-                let (heap, _, psd) = self.rootset_mut();
-                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                    psd,
-                    &mut heap.abi.sig_qs,
-                    heap.abi
-                        .common
-                        .id
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                );
+                crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
                 crate::trace::trace_receive(self.process(), from, term);
                 *cursor = self.msgq().next_of(*cursor).expect("queued message");
                 cnt += 1;

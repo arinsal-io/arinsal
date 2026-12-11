@@ -15,3 +15,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+similar-asserts = "2"

@@ -361,12 +361,11 @@ unsafe fn erts_proc_sig_fetch__(
     // SAFETY: the caller holds both MAIN and MSGQ for this process. The monitor sees the
     // new private length before the in-queue state bits are published.
     unsafe {
-        let state = &(*c_p).heap.abi.state;
         if buffers {
             input.flush_buffers_locked(queue);
         }
         let (spliced, set) = if queue.is_empty() {
-            if state.load(Ordering::Relaxed) & psflg::SIG_IN_Q == 0 {
+            if (*c_p).heap.abi.state.load(Ordering::Relaxed) & psflg::SIG_IN_Q == 0 {
                 return;
             }
             (false, 0)
@@ -374,31 +373,12 @@ unsafe fn erts_proc_sig_fetch__(
             MessageQueue::new(&mut (*c_p).heap.abi.sig_qs).splice_fetched(queue, trace_flags)
         };
         if spliced {
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut *crate::Process::psd_at(c_p),
-                &mut (*c_p).heap.abi.sig_qs,
-                (*c_p)
-                    .heap
-                    .abi
-                    .common
-                    .id
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            );
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(&mut crate::CP::bif_p(
+                c_p.cast(),
+            ));
         }
-        let notify = input.publish_fetch(state, queue, buffers, set);
-        crate::erts_schedule_sched_sig_notify(
-            || {
-                Pid::from_internal(crate::native_hooks::from_raw(
-                    (*c_p)
-                        .heap
-                        .abi
-                        .common
-                        .id
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                ))
-            },
-            notify,
-        );
+        let notify = input.publish_fetch(&(*c_p).heap.abi.state, queue, buffers, set);
+        crate::erts_schedule_sched_sig_notify(|| (*c_p).pid(), notify);
     }
 }
 
@@ -438,14 +418,30 @@ pub(crate) fn erts_proc_sig_handle_pending_suspend(current: &mut CP<'_>) {
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:5480 (sync_suspend_reply), OTP-29.1.1.
 fn sync_suspend_reply(c_p: *mut Process, node: MessageNode, state: u32) {
     let c_p = crate::CP::bif_p(c_p.cast()).proc_ptr();
-    let (requester, reply) = crate::suspend::sync_reply_node(node, c_p.pid().into(), state);
-    // `rp = erts_proc_lookup(ssusp->requester)` (`erts_proc_lookup_inc_refc` on an unmanaged
-    // dirty scheduler: the lookup keeps thread progress delayed across the queue); without a
-    // receiver the reply is `erts_cleanup_messages`.
+    let (mut reply, requester, asynchronous) = Message::prepare_sync_suspend_reply(node);
     crate::erts_get_scheduler_data(|esdp| {
-        crate::erl_process::erts_proc_lookup(esdp, requester, |rp| {
-            crate::erts_queue_proc_message(esdp, c_p.process(), rp.proc_ref(), 0, reply, None);
-        });
+        let queue = |rp: &crate::ProcRef| {
+            if state & (psflg::EXITING | psflg::SUSPENDED) != psflg::SUSPENDED {
+                let result = if state & psflg::EXITING != 0 {
+                    if asynchronous { "exited" } else { "badarg" }
+                } else if asynchronous {
+                    "not_suspended"
+                } else {
+                    "internal_error"
+                };
+                Message::patch_sync_suspend_reply(&mut reply, crate::atom_cache::put(result));
+            }
+            crate::erts_queue_proc_message(esdp, c_p.process(), rp, 0, reply, None);
+        };
+        if arinsal_thr_progress::is_managed_thread() {
+            crate::erts_proc_lookup(esdp, requester, |rp| queue(rp.proc_ref()));
+        } else if let Some(rp) =
+            crate::erts_proc_lookup(esdp, requester, |rp| rp.proc_ref().clone())
+        {
+            // `erts_proc_lookup_inc_refc`: thread progress resumes before the queue operation.
+            queue(&rp);
+        }
+        // Without a receiver the closure drops the reply (`erts_cleanup_messages`).
     })
     .expect("signals are handled on a scheduler");
 }
@@ -488,16 +484,9 @@ pub(crate) unsafe fn handle_cont_signals(
             let Some((mut next, signal, tag)) = sig_cont(c_p).account_next_nm_sig() else {
                 break;
             };
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut *crate::Process::psd_at(c_p),
-                &mut (*c_p).heap.abi.sig_qs,
-                (*c_p)
-                    .heap
-                    .abi
-                    .common
-                    .id
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            );
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(&mut crate::CP::bif_p(
+                c_p.cast(),
+            ));
             let op = sigtag::op(tag);
             let cost = match op {
                 sigtag::OP_ADJ_MSGQ => {
@@ -831,14 +820,7 @@ pub(crate) unsafe fn handle_cont_signals(
                             }
                             if !traced {
                                 crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                                    &mut *crate::Process::psd_at(c_p),
-                                    &mut (*c_p).heap.abi.sig_qs,
-                                    (*c_p)
-                                        .heap
-                                        .abi
-                                        .common
-                                        .id
-                                        .load(std::sync::atomic::Ordering::Relaxed),
+                                    &mut crate::CP::bif_p(c_p.cast()),
                                 );
                             }
                             probe.erts_proc_notify_new_message(
@@ -867,14 +849,7 @@ pub(crate) unsafe fn handle_cont_signals(
                     );
                     if tracing.is_none() {
                         crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                            &mut *crate::Process::psd_at(c_p),
-                            &mut (*c_p).heap.abi.sig_qs,
-                            (*c_p)
-                                .heap
-                                .abi
-                                .common
-                                .id
-                                .load(std::sync::atomic::Ordering::Relaxed),
+                            &mut crate::CP::bif_p(c_p.cast()),
                         );
                     }
                     probe.erts_proc_notify_new_message(crate::process_lock::ERTS_PROC_LOCK_MAIN);
@@ -931,16 +906,9 @@ pub(crate) unsafe fn handle_cont_signals(
             }
         } else {
             sig_cont(c_p).account_message_run();
-            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                &mut *crate::Process::psd_at(c_p),
-                &mut (*c_p).heap.abi.sig_qs,
-                (*c_p)
-                    .heap
-                    .abi
-                    .common
-                    .id
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            );
+            crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(&mut crate::CP::bif_p(
+                c_p.cast(),
+            ));
         }
         let no_non_messages = sig_cont(c_p).finish_non_messages();
         sig_cont(c_p).splice_to_inner(tracing);

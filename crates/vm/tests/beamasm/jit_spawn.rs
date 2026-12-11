@@ -96,5 +96,5 @@ fn spawned_processes_start_in_native_code() {
         other => panic!("OTP call failed: {other:?}"),
     };
     similar_asserts::assert_eq!(field("RESULT:"), expected);
-    let _ = std::fs::remove_dir_all(dir);
+    drop(std::fs::remove_dir_all(dir));
 }

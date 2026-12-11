@@ -273,18 +273,13 @@ pub(super) fn epoll_modify(
 }
 
 /// Delete one descriptor from the Linux poll set.
+/// The descriptor may already have been removed when it closed.
 // Port of erts/emulator/sys/common/erl_poll.c (`concurrent_update_pollset`), OTP-29.1.1.
 #[cfg(target_os = "linux")]
-pub(super) fn epoll_delete(epoll: &OwnedFd, fd: RawFd) -> io::Result<()> {
+pub(super) fn epoll_delete(epoll: &OwnedFd, fd: RawFd) {
     // SAFETY: callers keep the registered descriptor alive through the poll registration.
     let source = unsafe { BorrowedFd::borrow_raw(fd) };
-    loop {
-        match rustix::event::epoll::delete(epoll.as_fd(), source) {
-            Ok(()) => return Ok(()),
-            Err(Errno::INTR) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+    while rustix::event::epoll::delete(epoll.as_fd(), source) == Err(Errno::INTR) {}
 }
 
 /// Apply the two filters used by ERTS for one kqueue descriptor.
@@ -367,7 +362,7 @@ pub(super) fn kqueue_update(
         Event::new(EventFilter::Write(fd), write_flags, write_user_data),
     ];
 
-    match kqueue_apply(queue, &changes, 0) {
+    match kqueue_apply(queue, &changes, &mut []) {
         Ok(()) => Ok(()),
         Err(_) if op == super::ErtsPollOp::Del => Ok(()),
         Err(error) => {
@@ -397,25 +392,17 @@ pub(super) fn kqueue_wait<'a>(
 fn kqueue_apply(
     queue: &rustix::fd::OwnedFd,
     changes: &[kqueue::Event],
-    result_capacity: usize,
+    results: &mut [MaybeUninit<kqueue::Event>],
 ) -> io::Result<()> {
-    let mut results = Vec::with_capacity(result_capacity);
     let timeout = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     loop {
         // SAFETY: changes contain descriptor IDs managed by check_io, and the result buffer has
-        // `result_capacity` writable slots. kqueue copies both lists during this nonblocking call.
-        // With no result slots this is erl_poll.c's `kevent(kp_fd, evts, len, NULL, 0, &ts)`;
-        // rustix's `spare_capacity` asserts a nonzero capacity, so pass the empty slice.
+        // writable slots. kqueue copies both lists during this nonblocking call.
         match unsafe {
-            kqueue::kevent_timespec(
-                queue.as_fd(),
-                changes,
-                results.spare_capacity_mut(),
-                Some(&timeout),
-            )
+            kqueue::kevent_timespec(queue.as_fd(), changes, &mut *results, Some(&timeout))
         } {
             Ok(_) => return Ok(()),
             Err(KqueueErrno::INTR) => continue,
@@ -442,7 +429,8 @@ fn kqueue_remove_after_error(queue: &rustix::fd::OwnedFd, fd: RawFd) {
             ptr::null_mut(),
         ),
     ];
-    let _ = kqueue_apply(queue, &changes, 2);
+    let mut receipts = [const { MaybeUninit::uninit() }; 2];
+    drop(kqueue_apply(queue, &changes, &mut receipts));
 }
 
 /// One descriptor's lazy-update state in the fallback set.

@@ -88,23 +88,23 @@ pub(crate) extern "C" fn ebif_plusplus_2(
     reg: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(append(c_p, reg, i, crate::bif_table::BIF_ERLANG_PLUSPLUS_2))
+    append(c_p, reg, i, crate::bif_table::BIF_ERLANG_PLUSPLUS_2)
 }
 
 /// `erlang:append/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_2), OTP-29.1.1.
 pub(crate) extern "C" fn append_2(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(append(c_p, reg, i, crate::bif_table::BIF_ERLANG_APPEND_2))
+    append(c_p, reg, i, crate::bif_table::BIF_ERLANG_APPEND_2)
 }
 
 /// `append` dispatch, stack context, trap resume, and `BIF_ERROR` handling.
 // Port of erts/emulator/beam/erl_bif_lists.c (append), OTP-29.1.1.
 #[inline(always)]
-fn append(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number: usize) -> u64 {
+fn append(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number: usize) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [lhs, rhs] = crate::bif_table::bif_args::<2>(reg);
     if lhs == Term::NIL {
-        return crate::native_hooks::raw(rhs);
+        return rhs;
     }
     if is_list(lhs) {
         // The context starts on the stack in the hope that the call does not trap.
@@ -120,9 +120,9 @@ fn append(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number: u
         return if result == 0 {
             append_trap(c_p, i, p, &context, bif_number)
         } else if result < 0 {
-            bif_badarg(c_p).tagged_word()
+            bif_badarg(c_p)
         } else {
-            crate::native_hooks::raw(context.result.get())
+            context.result.get()
         };
     }
     append_resume(c_p, reg, i, p, lhs, bif_number)
@@ -138,7 +138,7 @@ fn append_resume(
     p: &mut crate::CP<'_>,
     lhs: Term,
     bif_number: usize,
-) -> u64 {
+) -> Term {
     let resumed = lhs.with_magic_payload_mut::<TrapContext<AppendContext>, _>(|context| {
         let context = &mut context.0;
         let originals = (context.lhs_original, context.rhs_original);
@@ -146,24 +146,23 @@ fn append_resume(
         (result, originals, context.result.get())
     });
     let Some((result, (lhs_original, rhs_original), value)) = resumed else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
     match result {
         1 => {
             p.set_gc_enabled(true);
-            crate::native_hooks::raw(value)
+            value
         }
         0 => bif_trap_export(
             p,
             crate::bif_table::trap_export(bif_number),
             &[lhs, Term::NIL],
-        )
-        .tagged_word(),
+        ),
         _ => {
             p.set_gc_enabled(true);
             crate::bif_table::set_bif_arg(reg, 0, lhs_original);
             crate::bif_table::set_bif_arg(reg, 1, rhs_original);
-            bif_badarg(c_p).tagged_word()
+            bif_badarg(c_p)
         }
     }
 }
@@ -178,7 +177,7 @@ fn append_trap(
     p: &mut crate::CP<'_>,
     context: &AppendContext,
     bif_number: usize,
-) -> u64 {
+) -> Term {
     let state_mref = create_append_trap_state(p, context);
     p.set_gc_enabled(false);
     bif_trap_export(
@@ -186,7 +185,6 @@ fn append_trap(
         crate::bif_table::trap_export(bif_number),
         &[state_mref, Term::NIL],
     )
-    .tagged_word()
 }
 
 /// Copy `ErtsAppendContext` into the magic binary and rebase its self-referential result slot.
@@ -337,12 +335,7 @@ pub(crate) extern "C" fn ebif_minusminus_2(
     reg: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(subtract(
-        c_p,
-        reg,
-        i,
-        crate::bif_table::BIF_ERLANG_MINUSMINUS_2,
-    ))
+    subtract(c_p, reg, i, crate::bif_table::BIF_ERLANG_MINUSMINUS_2)
 }
 
 /// `erlang:subtract/2`.
@@ -352,12 +345,7 @@ pub(crate) extern "C" fn subtract_2(
     reg: *mut Term,
     i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(subtract(
-        c_p,
-        reg,
-        i,
-        crate::bif_table::BIF_ERLANG_SUBTRACT_2,
-    ))
+    subtract(c_p, reg, i, crate::bif_table::BIF_ERLANG_SUBTRACT_2)
 }
 
 const SUBTRACT_LHS_THRESHOLD: usize = 16;
@@ -702,7 +690,7 @@ fn subtract_term_eq(left: Term, right: Term) -> bool {
 /// `subtract` dispatch, stack context, trap and `BIF_ERROR` handling.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract, subtract_start), OTP-29.1.1.
 #[inline(always)]
-fn subtract(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number: usize) -> u64 {
+fn subtract(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number: usize) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [lhs, rhs] = crate::bif_table::bif_args::<2>(reg);
     if (is_list(lhs) || lhs == Term::NIL) && (is_list(rhs) || rhs == Term::NIL) {
@@ -724,9 +712,9 @@ fn subtract(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number:
         }
         subtract_ctx_dtor(&context);
         if res < 0 {
-            return bif_badarg(c_p).tagged_word();
+            return bif_badarg(c_p);
         }
-        return crate::native_hooks::raw(context.result.get());
+        return context.result.get();
     }
     subtract_resume(c_p, reg, i, p, lhs, bif_number)
 }
@@ -741,7 +729,7 @@ fn subtract_resume(
     p: &mut crate::CP<'_>,
     lhs: Term,
     bif_number: usize,
-) -> u64 {
+) -> Term {
     let resumed = lhs.with_magic_payload_mut::<TrapContext<SubtractContext>, _>(|payload| {
         let context = &payload.0;
         let res = subtract_continue(p, context);
@@ -749,23 +737,22 @@ fn subtract_resume(
         (res, originals, context.result.get())
     });
     let Some((res, (lhs_original, rhs_original), value)) = resumed else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
     if res == 0 {
         return bif_trap_export(
             p,
             crate::bif_table::trap_export(bif_number),
             &[lhs, Term::NIL],
-        )
-        .tagged_word();
+        );
     }
     p.set_gc_enabled(true);
     if res < 0 {
         crate::bif_table::set_bif_arg(reg, 0, lhs_original);
         crate::bif_table::set_bif_arg(reg, 1, rhs_original);
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     }
-    crate::native_hooks::raw(value)
+    value
 }
 
 /// `subtract_create_trap_state`, `erts_set_gc_state(p, 0)`, then `BIF_TRAP2`.
@@ -778,7 +765,7 @@ fn subtract_trap(
     p: &mut crate::CP<'_>,
     context: &SubtractContext,
     bif_number: usize,
-) -> u64 {
+) -> Term {
     let state_mref = subtract_create_trap_state(p, context);
     p.set_gc_enabled(false);
     bif_trap_export(
@@ -786,7 +773,6 @@ fn subtract_trap(
         crate::bif_table::trap_export(bif_number),
         &[state_mref, Term::NIL],
     )
-    .tagged_word()
 }
 
 /// `lists:member/2`.
@@ -799,7 +785,7 @@ pub(crate) extern "C" fn lists_member_2(
     let p = &mut crate::CP::bif_p(c_p);
     let [term, list] = crate::bif_table::bif_args::<2>(reg);
     if list == Term::NIL {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
+        return Term::atom(atoms::FALSE);
     }
     if !is_list(list) {
         return bif_badarg(c_p);
@@ -821,9 +807,7 @@ pub(crate) extern "C" fn lists_member_2(
         let item = cell.head();
         if item == term || (non_immed_key && exact_eq_after_word_mismatch(item, term)) {
             bump_reds(p, reds_left - max_iter / MEMBER_PER_RED);
-            return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(
-                atoms::TRUE,
-            )));
+            return Term::atom(atoms::TRUE);
         }
         list = cell.tail();
     }
@@ -831,7 +815,7 @@ pub(crate) extern "C" fn lists_member_2(
     if list != Term::NIL {
         return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)))
+    Term::atom(atoms::FALSE)
 }
 
 /// `lists:reverse/2`.
@@ -845,7 +829,7 @@ pub(crate) extern "C" fn lists_reverse_2(
     let [list, tail] = crate::bif_table::bif_args::<2>(reg);
     // Handle legal and illegal non-lists quickly.
     if list == Term::NIL {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(tail));
+        return tail;
     }
     if !is_list(list) {
         return bif_badarg(c_p);
@@ -857,17 +841,9 @@ pub(crate) extern "C" fn lists_reverse_2(
     let alloc_start = p.heap().abi.htop;
     let heap_limit = p.heap().heap_limit_addr() as *mut u64;
     if (heap_limit.addr().wrapping_sub(alloc_start.addr()) >> 3) > 8 {
-        return crate::native_hooks::from_raw(lists_reverse_onheap(
-            c_p,
-            i,
-            p,
-            alloc_start,
-            heap_limit,
-            list,
-            tail,
-        ));
+        return lists_reverse_onheap(c_p, i, p, alloc_start, heap_limit, list, tail);
     }
-    crate::native_hooks::from_raw(lists_reverse_alloc(c_p, i, p, list, tail))
+    lists_reverse_alloc(c_p, i, p, list, tail)
 }
 
 /// Reverse into `[HEAP_TOP, HEAP_LIMIT - 2)` for at most the cells the reductions allow.
@@ -881,7 +857,7 @@ fn lists_reverse_onheap(
     heap_limit: *mut u64,
     list: Term,
     tail: Term,
-) -> u64 {
+) -> Term {
     let max_cells = REVERSE_ONHEAP_PER_RED * bif_reds_left(p);
     debug_assert!(heap_limit >= alloc_start.wrapping_add(2));
     // Don't process more cells than we have reductions for.
@@ -893,7 +869,7 @@ fn lists_reverse_onheap(
     p.heap_mut().abi.htop = alloc_top;
     bump_reds(p, (cells / REVERSE_ONHEAP_PER_RED) as i32);
     if list == Term::NIL {
-        return crate::native_hooks::raw(tail);
+        return tail;
     }
     lists_reverse_onheap_rest(c_p, i, p, list, tail, max_cells - cells)
 }
@@ -908,9 +884,9 @@ fn lists_reverse_onheap_rest(
     list: Term,
     tail: Term,
     cells_left: usize,
-) -> u64 {
+) -> Term {
     if !is_list(list) {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     }
     if cells_left > REVERSE_ONHEAP_PER_RED {
         return lists_reverse_alloc(c_p, i, p, list, tail);
@@ -928,19 +904,19 @@ fn lists_reverse_alloc(
     p: &mut crate::CP<'_>,
     list: Term,
     tail: Term,
-) -> u64 {
+) -> Term {
     let max_cells = REVERSE_ALLOC_PER_RED * bif_reds_left(p);
     let (lookahead, cells_left) = reverse_lookahead_loop(list, max_cells);
     let cells = max_cells - cells_left;
     bump_reds(p, (cells / REVERSE_ALLOC_PER_RED) as i32);
     if lookahead != Term::NIL && !is_list(lookahead) {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     }
     let alloc_top = p.heap_mut().alloc_halloc(2 * cells);
     let alloc_end = alloc_top.wrapping_add(2 * cells);
     let (list, tail) = reverse_alloc_loop(alloc_top, alloc_end, list, tail);
     if list == Term::NIL {
-        return crate::native_hooks::raw(tail);
+        return tail;
     }
     debug_assert!(cells_left == 0 && (cells == 0 || is_list(tail)));
     lists_reverse_trap(c_p, i, list, tail)
@@ -949,14 +925,13 @@ fn lists_reverse_alloc(
 /// `BIF_TRAP2(&bif_trap_export[BIF_lists_reverse_2], c_p, list, tail)`.
 #[cold]
 #[inline(never)]
-fn lists_reverse_trap(c_p: *mut ProcessHeader, _i: ErtsCodePtr, list: Term, tail: Term) -> u64 {
+fn lists_reverse_trap(c_p: *mut ProcessHeader, _i: ErtsCodePtr, list: Term, tail: Term) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     bif_trap_export(
         p,
         crate::bif_table::trap_export(crate::bif_table::BIF_LISTS_REVERSE_2),
         &[list, tail],
     )
-    .tagged_word()
 }
 
 /// `lists:keymember/3`.
@@ -968,11 +943,11 @@ pub(crate) extern "C" fn lists_keymember_3(
 ) -> Term {
     let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
     let result = keyfind(c_p, crate::bif_table::BIF_LISTS_KEYMEMBER_3, key, pos, list);
-    crate::native_hooks::from_raw(if Tuple::try_from(result).is_ok() {
-        Term::atom(atoms::TRUE).tagged_word()
+    if Tuple::try_from(result).is_ok() {
+        Term::atom(atoms::TRUE)
     } else {
-        result.tagged_word()
-    })
+        result
+    }
 }
 
 /// `lists:keysearch/3`.
@@ -984,14 +959,12 @@ pub(crate) extern "C" fn lists_keysearch_3(
 ) -> Term {
     let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
     let result = keyfind(c_p, crate::bif_table::BIF_LISTS_KEYSEARCH_3, key, pos, list);
-    crate::native_hooks::from_raw(if Tuple::try_from(result).is_ok() {
+    if Tuple::try_from(result).is_ok() {
         let p = &mut crate::CP::bif_p(c_p);
-        p.heap_mut()
-            .halloc_tuple2(Term::atom(atoms::VALUE), result)
-            .tagged_word()
+        p.heap_mut().halloc_tuple2(Term::atom(atoms::VALUE), result)
     } else {
-        result.tagged_word()
-    })
+        result
+    }
 }
 
 /// `lists:keyfind/3`.
@@ -1002,9 +975,7 @@ pub(crate) extern "C" fn lists_keyfind_3(
     _i: ErtsCodePtr,
 ) -> Term {
     let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(
-        keyfind(c_p, crate::bif_table::BIF_LISTS_KEYFIND_3, key, pos, list).tagged_word(),
-    )
+    keyfind(c_p, crate::bif_table::BIF_LISTS_KEYFIND_3, key, pos, list)
 }
 
 // Port of erts/emulator/beam/erl_bif_lists.c:1302-1395 (keyfind), OTP-29.1.1.
@@ -1016,8 +987,7 @@ fn keyfind(
     mut list: Term,
 ) -> Term {
     let Some(pos) = pos_term.as_small().filter(|pos| *pos >= 1) else {
-        bif_badarg(c_p).tagged_word();
-        return Term::NON_VALUE;
+        return bif_badarg(c_p);
     };
     let index = pos as usize - 1;
     let mut remaining = KEYFIND_MAX_ITER;
@@ -1070,8 +1040,7 @@ fn keyfind(
         }
     }
     if list != Term::NIL {
-        bif_badarg(c_p).tagged_word();
-        return Term::NON_VALUE;
+        return bif_badarg(c_p);
     }
     Term::atom(atoms::FALSE)
 }

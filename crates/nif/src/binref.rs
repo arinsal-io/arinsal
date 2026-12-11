@@ -9,6 +9,8 @@ use arinsal_alloc::raw::OwnedBinaryRef;
 use arinsal_alloc::typed::BinaryBlock;
 use std::ffi::c_void;
 
+pub(crate) use crate::raw::{handle_clone, realloc_block};
+
 /// `orig_bytes` of a Binary: four header words in.
 const ORIG_BYTES_OFFSET: usize = 4 * 8;
 
@@ -31,15 +33,6 @@ pub(crate) unsafe fn owner_from_handle(handle: *mut c_void) -> OwnedBinaryRef {
     unsafe { OwnedBinaryRef::from_raw_held(handle.cast_const().cast()) }
 }
 
-/// `erts_refc_inc(&bin->intern.refc, 2)`: another count on the same Binary.
-pub(crate) fn handle_clone(handle: *mut c_void) -> *mut c_void {
-    // SAFETY: `handle` holds a count, so the header is live while it is borrowed here.
-    let held = unsafe { owner_from_handle(handle) };
-    let copy = held.clone();
-    let _ = held.into_raw();
-    handle_from_owner(copy)
-}
-
 /// `erts_bin_release`: drop the handle's count, freeing the Binary at zero. Null is ignored.
 pub(crate) fn handle_free(handle: *mut c_void) {
     if let Some(bp) = std::ptr::NonNull::new(handle.cast::<u64>()) {
@@ -54,20 +47,4 @@ pub(crate) fn alloc_block(len: usize) -> Option<(*mut c_void, *mut u8)> {
     let header = BinaryBlock::drv_alloc_fnf(len).ok()?.into_raw();
     let bin = header.cast_mut().cast::<c_void>();
     Some((bin, orig_bytes(bin)))
-}
-
-/// `erts_bin_realloc_fnf`: the Binary `bin` resized to `len` bytes, its bytes kept; null when
-/// the allocator cannot obtain the block (the old Binary is then unchanged).
-pub(crate) fn realloc_block(bin: *mut c_void, len: usize) -> *mut c_void {
-    // SAFETY: `bin` is the caller's live Binary with its single count.
-    let held = unsafe { owner_from_handle(bin) };
-    let Ok(mut block) = BinaryBlock::borrow_from_view(held.view()) else {
-        let _ = held.into_raw();
-        return std::ptr::null_mut();
-    };
-    let _ = held.into_raw();
-    if block.realloc_fnf(len).is_err() {
-        return std::ptr::null_mut();
-    }
-    block.into_raw().cast_mut().cast()
 }

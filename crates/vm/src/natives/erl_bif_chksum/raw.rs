@@ -1,14 +1,13 @@
 //! Port of erts/emulator/beam/erl_bif_chksum.c: raw term and zlib access for checksum BIFs.
 
 use arinsal_term::Term;
+use arinsal_term::raw::Cons;
 use arinsal_zlib_sys as z;
 
 /// `CAR` and `CDR` of a live process term.
 // Port of erts/emulator/beam/erl_term.h (CAR, CDR), OTP-29.1.1.
 pub(super) fn cons_cell(term: Term) -> Option<(Term, Term)> {
-    // SAFETY: checksum arguments and all list elements remain on the active process heap for the
-    // duration of the BIF call; the walker never stores a borrowed view past that call.
-    unsafe { term.cons_ref() }
+    Cons::try_from(term).ok().map(Cons::pair)
 }
 
 /// Feed the chunk through `adler32` / `crc32`, preserving zlib's running checksum.

@@ -970,21 +970,33 @@ impl BalanceInfo {
     // Port of erts/emulator/beam/erl_process.c:3810 (set_no_used_runqs), OTP-29.1.1.
     fn set_no_used_runqs(&self, used: usize) {
         let used = (used as u32 & NO_RUNQS_MASK) << NO_USED_RUNQS_SHIFT;
-        let _ = self
-            .no_runqs
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |counts| {
-                Some(used | (counts & NO_RUNQS_MASK))
-            });
+        let mut counts = self.no_runqs.load(Ordering::Relaxed);
+        loop {
+            let new = used | (counts & NO_RUNQS_MASK);
+            match self
+                .no_runqs
+                .compare_exchange(counts, new, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(current) => counts = current,
+            }
+        }
     }
 
     // Port of erts/emulator/beam/erl_process.c:3825 (set_no_active_runqs), OTP-29.1.1.
     fn set_no_active_runqs(&self, active: usize) {
         let active = active as u32 & NO_RUNQS_MASK;
-        let _ = self
-            .no_runqs
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |counts| {
-                (counts & NO_RUNQS_MASK != active).then_some((counts & !NO_RUNQS_MASK) | active)
-            });
+        let mut counts = self.no_runqs.load(Ordering::Relaxed);
+        while counts & NO_RUNQS_MASK != active {
+            let new = (counts & !NO_RUNQS_MASK) | active;
+            match self
+                .no_runqs
+                .compare_exchange(counts, new, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(current) => counts = current,
+            }
+        }
     }
 }
 

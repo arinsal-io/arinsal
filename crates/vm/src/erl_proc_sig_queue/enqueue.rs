@@ -97,7 +97,7 @@ pub(crate) fn proc_queue_signal(
         op,
         sigtag::op(signal.as_ref().expect("signal to enqueue").tag())
     );
-    debug_assert!(sender.is_none_or(|sender| sender.id() == from.word()));
+    debug_assert!(sender.is_none_or(|sender| sender.id() == from));
     // erl_proc_sig_queue.c:1082-1083: `esdp = erts_get_scheduler_data()`, then
     // `is_normal_sched`.
     sched_data_key::with_scheduler_data(|esdp| {

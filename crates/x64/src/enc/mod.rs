@@ -28,8 +28,8 @@ mod shift;
 mod sse;
 mod stack;
 
+pub use arinsal_asmjit::Logger;
 pub use cond::CondCode;
-pub use logger::Logger;
 pub use operand::*;
 
 use logger::Operand as LogOperand;
@@ -96,7 +96,7 @@ pub struct RipFixup {
 }
 
 /// Instruction bytes emitted so far.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Emitter {
     /// Encoded bytes.
     pub bytes: Vec<u8>,
@@ -133,17 +133,23 @@ impl Emitter {
     /// Attaches a fresh AsmJit-format logger to this emitter.
     // Port of `BaseEmitter::set_logger`, `erts/emulator/asmjit/core/emitter.h`, OTP-29.1.1.
     pub fn enable_logger(&mut self) {
-        self.logger = Some(Logger::default());
+        self.set_logger(Some(Logger::String(String::new())));
+    }
+
+    /// Attach the CodeHolder's logger to this emitter.
+    // Port of erts/emulator/asmjit/core/emitter.h (BaseEmitter::set_logger), OTP-29.1.1.
+    pub(crate) fn set_logger(&mut self, logger: Option<Logger>) {
+        self.logger = logger;
     }
 
     /// Returns text collected by the attached logger.
     pub fn logger_text(&self) -> Option<&str> {
-        self.logger.as_ref().map(Logger::text)
+        self.logger.as_ref().and_then(Logger::text)
     }
 
-    /// Takes the logger's complete text and leaves the logger attached and empty.
-    pub fn take_logger_text(&mut self) -> Option<String> {
-        self.logger.as_mut().map(Logger::take_text)
+    /// Access the logger installed by the CodeHolder.
+    pub(crate) fn logger_mut(&mut self) -> Option<&mut Logger> {
+        self.logger.as_mut()
     }
 
     /// Returns whether a text logger is attached to this emitter.
@@ -185,7 +191,7 @@ impl Emitter {
     #[inline(always)]
     pub fn comment(&mut self, comment: &str) {
         if let Some(logger) = &mut self.logger {
-            logger.comment(comment);
+            logger.log(&format!("# {comment}\n"));
         }
     }
 
@@ -193,7 +199,7 @@ impl Emitter {
     #[inline(never)]
     pub(crate) fn log_label(&mut self, id: u32) {
         if let Some(logger) = &mut self.logger {
-            logger.label(id);
+            logger.log(&format!("L{id}:\n"));
         }
     }
 
@@ -201,7 +207,7 @@ impl Emitter {
     #[inline(never)]
     pub(crate) fn log_named_label(&mut self, name: &str) {
         if let Some(logger) = &mut self.logger {
-            logger.named_label(name);
+            logger.log(&format!("{name}:\n"));
         }
     }
 
@@ -215,7 +221,11 @@ impl Emitter {
         name: Option<&str>,
     ) {
         if let Some(logger) = &mut self.logger {
-            logger.branch_label(prefix, mnemonic, label, name);
+            let line = match name {
+                Some(name) => format!("    {prefix}{mnemonic} {name}\n"),
+                None => format!("    {prefix}{mnemonic} L{label}\n"),
+            };
+            logger.log(&line);
         }
     }
 
@@ -223,15 +233,17 @@ impl Emitter {
     #[inline(never)]
     pub(crate) fn log_align(&mut self, alignment: usize) {
         if let Some(logger) = &mut self.logger {
-            logger.align(alignment);
+            logger.log(&format!("    align {alignment}\n"));
         }
     }
 
     #[cold]
     #[inline(never)]
     pub(crate) fn log_data(&mut self, directive: &str, data: &[u8]) {
-        if let Some(logger) = &mut self.logger {
-            logger.data(directive, data);
+        if let Some(logger) = &mut self.logger
+            && !data.is_empty()
+        {
+            logger.log(&logger::format_data(directive, data));
         }
     }
 
@@ -239,7 +251,7 @@ impl Emitter {
     #[inline(never)]
     pub(crate) fn log_data_expression(&mut self, directive: &str, expression: &str) {
         if let Some(logger) = &mut self.logger {
-            logger.data_expression(directive, expression);
+            logger.log(&format!(".{directive} {expression}\n"));
         }
     }
 
@@ -247,11 +259,11 @@ impl Emitter {
     #[inline(never)]
     pub(crate) fn log_data_label(&mut self, directive: &str, label: u32, name: Option<&str>) {
         if let Some(logger) = &mut self.logger {
-            if let Some(name) = name {
-                logger.data_expression(directive, name);
-            } else {
-                logger.data_expression(directive, &format!("L{label}"));
-            }
+            let line = match name {
+                Some(name) => format!(".{directive} {name}\n"),
+                None => format!(".{directive} L{label}\n"),
+            };
+            logger.log(&line);
         }
     }
 }
@@ -269,5 +281,5 @@ fn append_logged_instruction(
     let rex = operands.iter().any(
         |operand| matches!(operand, LogOperand::Gp(reg) if reg.kind == GpKind::B8Lo && reg.id >= 4),
     );
-    logger.instruction(prefix, mnemonic, operands, rex);
+    logger.log(&logger::format_instruction(prefix, mnemonic, operands, rex));
 }

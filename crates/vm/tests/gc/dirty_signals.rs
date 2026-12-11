@@ -425,7 +425,7 @@ fn signals_to_long_dirty_nifs_are_handled_while_they_run() {
         return;
     };
     let dir = std::env::temp_dir().join(format!("arinsal-dirtysig-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     let object = compile_so(&dir, module, NIF_SOURCE);
     let source = format!(
@@ -478,5 +478,5 @@ fn signals_to_long_dirty_nifs_are_handled_while_they_run() {
             );
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

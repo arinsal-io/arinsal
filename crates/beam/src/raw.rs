@@ -3,9 +3,7 @@
 //! the crate lives here; the tables hold an [`Entries`] next to their count and read it through
 //! the safe accessors below.
 
-use arinsal_alloc::typed::{
-    ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free, erts_realloc, erts_realloc_enomem,
-};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc, erts_free, erts_realloc};
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 
@@ -21,9 +19,7 @@ impl<T: Copy> Entries<T> {
     /// `erts_alloc(ERTS_ALC_T_PREPARED_CODE, count * sizeof(T))`, every entry set to `fill`.
     pub(crate) fn alloc(count: usize, fill: T) -> Self {
         let bytes = count.max(1) * size_of::<T>();
-        let block = erts_alloc_fnf(ErtsAlcType::PREPARED_CODE, bytes)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::PREPARED_CODE, bytes))
-            .cast::<T>();
+        let block = erts_alloc(ErtsAlcType::PREPARED_CODE, bytes).cast::<T>();
         debug_assert!(block.as_ptr().is_aligned());
         for index in 0..count {
             // SAFETY: `block` has room for `count` entries; `index < count`.
@@ -38,15 +34,8 @@ impl<T: Copy> Entries<T> {
             *self = Self::alloc(new, fill);
             return;
         };
-        let (old_bytes, new_bytes) = (old.max(1) * size_of::<T>(), new.max(1) * size_of::<T>());
-        let block = erts_realloc(
-            ErtsAlcType::PREPARED_CODE,
-            block.cast::<u8>(),
-            old_bytes,
-            new_bytes,
-        )
-        .unwrap_or_else(|_| erts_realloc_enomem(ErtsAlcType::PREPARED_CODE, new_bytes))
-        .cast::<T>();
+        let new_bytes = new.max(1) * size_of::<T>();
+        let block = erts_realloc(ErtsAlcType::PREPARED_CODE, block.cast(), new_bytes).cast::<T>();
         for index in old..new {
             // SAFETY: the block has room for `new` entries; `index < new`.
             unsafe { block.as_ptr().add(index).write(fill) };

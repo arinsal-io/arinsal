@@ -39,15 +39,8 @@ impl ProcessLink {
     pub(crate) fn pid(self) -> Option<crate::Pid> {
         // SAFETY: the scheduler retains the process block across the dirty shadow job, and the
         // process identifier is written before publication and never changes.
-        let word = unsafe {
-            (*self.as_ptr())
-                .heap
-                .abi
-                .common
-                .id
-                .load(std::sync::atomic::Ordering::Relaxed)
-        };
-        crate::Pid::from_term(crate::native_hooks::from_raw(word))
+        let id = unsafe { (*self.as_ptr()).id() };
+        crate::Pid::from_term(id)
     }
 }
 

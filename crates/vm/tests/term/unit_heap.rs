@@ -155,8 +155,10 @@ fn temporary_factory_grows_and_keeps_prior_terms_stable() {
     let values = (0..400).map(|value| Term::small(value).unwrap());
     let list = TermBuilder::new(&mut heap).list_from_iter(values);
 
-    // SAFETY: Both terms are allocated by `heap`, which remains alive through these reads.
-    let tuple_value = unsafe { first.tuple_ref().unwrap().get(0).unwrap() };
+    let tuple_value = arinsal_term::raw::Tuple::try_from(first)
+        .unwrap()
+        .get(0)
+        .unwrap();
     similar_asserts::assert_eq!(tuple_value, Term::small(17).unwrap());
     similar_asserts::assert_eq!(arinsal_term::term_sequence(list).unwrap().len(), 400);
 }
@@ -247,13 +249,13 @@ fn heap_realloc_preserves_words_and_can_shrink() {
         heap.abi.heap_sz = words;
         heap.abi.htop = base.wrapping_byte_add(used);
     };
-    let grown = heap_realloc(heap.abi.heap, heap.abi.heap_sz, 128);
+    let grown = heap_realloc(heap.abi.heap, 128);
     set_young_heap(&mut heap, grown, 128);
     similar_asserts::assert_eq!(heap.capacity_words(), 128);
     similar_asserts::assert_eq!(load(grown), 0x1111);
     similar_asserts::assert_eq!(load(grown.wrapping_add(3)), 0x2222);
     similar_asserts::assert_eq!(load(grown.wrapping_add(60)), 0x3333);
-    let shrunk = heap_realloc(heap.abi.heap, heap.abi.heap_sz, 32);
+    let shrunk = heap_realloc(heap.abi.heap, 32);
     set_young_heap(&mut heap, shrunk, 32);
     similar_asserts::assert_eq!(heap.capacity_words(), 32);
     similar_asserts::assert_eq!(load(shrunk), 0x1111);

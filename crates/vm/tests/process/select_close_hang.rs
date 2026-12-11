@@ -71,7 +71,7 @@ fn run_children(eval: &str, extra_args: &[&str], piped_stdio: bool, env: &[(&str
                 .zip(&finished)
                 .filter(|(_, status)| status.is_none())
                 .map(|(child, _)| {
-                    let _ = child.kill();
+                    drop(child.kill());
                     child.id()
                 })
                 .collect();
@@ -271,7 +271,7 @@ fn otp_include() -> PathBuf {
 #[test]
 fn nif_select_stop_loops_finish() {
     let dir = std::env::temp_dir().join(format!("arinsal-selclose-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("select_close_nif.c"), SELECT_NIF_C).unwrap();
     std::fs::write(dir.join("select_close_nif.erl"), SELECT_NIF_ERL).unwrap();
@@ -306,5 +306,5 @@ fn nif_select_stop_loops_finish() {
         false,
         &[("SELECT_CLOSE_NIF", &so)],
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

@@ -24,7 +24,11 @@ impl ScratchDir {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         // A recycled pid may find a leftover of a killed process: start from an empty directory.
-        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(error) = std::fs::remove_dir_all(&dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            panic!("clear {}: {error}", dir.display());
+        }
         std::fs::create_dir_all(&dir)
             .unwrap_or_else(|error| panic!("create {}: {error}", dir.display()));
         Self(dir)
@@ -58,7 +62,7 @@ impl AsRef<std::ffi::OsStr> for ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -102,11 +106,15 @@ fn link_into(src: &Path, dir: &Path, name: &str) {
         return;
     }
     let staged = dir.join(format!(".{name}.{}", std::process::id()));
-    let _ = std::fs::remove_file(&staged);
+    if let Err(error) = std::fs::remove_file(&staged)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        panic!("clear {}: {error}", staged.display());
+    }
     std::os::unix::fs::symlink(src, &staged)
         .unwrap_or_else(|error| panic!("link {} -> {}: {error}", staged.display(), src.display()));
     std::fs::rename(&staged, &dest).unwrap_or_else(|error| {
-        let _ = std::fs::remove_file(&staged);
+        drop(std::fs::remove_file(&staged));
         panic!("install {}: {error}", dest.display())
     });
 }

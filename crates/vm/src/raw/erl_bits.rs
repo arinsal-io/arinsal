@@ -92,7 +92,7 @@ fn write_segment(
     Ok(written)
 }
 
-fn integer_segment(value: u64, bits: u64, little: bool) -> Segment<'static> {
+fn integer_segment(value: Term, bits: u64, little: bool) -> Segment<'static> {
     Segment {
         ty: SegType::Integer,
         index: 1,
@@ -101,7 +101,7 @@ fn integer_segment(value: u64, bits: u64, little: bool) -> Segment<'static> {
             little,
             ..SegFlags::default()
         },
-        value: SegmentValue::Term(crate::native_hooks::from_raw(value)),
+        value: SegmentValue::Term(value),
         size: SegSize::Units(bits),
     }
 }
@@ -152,7 +152,7 @@ fn copy_binary_to_buffer(
 /// `erts_bs_put_integer_be`: write the integer and advance `ErlBitsState` on success.
 // Port of erts/emulator/beam/erl_bits.c:926-1030 (erts_bs_put_integer_be), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_bs_put_integer_be(ebs: *mut u64, value: u64, num_bits: u64) -> i32 {
+pub extern "C" fn erts_bs_put_integer_be(ebs: *mut u64, value: Term, num_bits: u64) -> i32 {
     with_state(ebs, |state| {
         write_segment(state, &integer_segment(value, num_bits, false))
             .is_ok()
@@ -166,7 +166,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutIntegerBeFn =
 /// `erts_bs_put_integer_le`: write the integer and advance `ErlBitsState` on success.
 // Port of erts/emulator/beam/erl_bits.c:1031-1156 (erts_bs_put_integer_le), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_bs_put_integer_le(ebs: *mut u64, value: u64, num_bits: u64) -> i32 {
+pub extern "C" fn erts_bs_put_integer_le(ebs: *mut u64, value: Term, num_bits: u64) -> i32 {
     with_state(ebs, |state| {
         write_segment(state, &integer_segment(value, num_bits, true))
             .is_ok()
@@ -180,7 +180,7 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutIntegerLeFn =
 /// `erts_bs_put_utf16`: encode one scalar in the current destination byte order.
 // Port of erts/emulator/beam/erl_bits.c:1222-1280 (erts_bs_put_utf16), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_bs_put_utf16(ebs: *mut u64, value: u64, flags: u64) -> i32 {
+pub extern "C" fn erts_bs_put_utf16(ebs: *mut u64, value: Term, flags: u64) -> i32 {
     let segment = Segment {
         ty: SegType::Utf16,
         index: 1,
@@ -189,7 +189,7 @@ pub extern "C" fn erts_bs_put_utf16(ebs: *mut u64, value: u64, flags: u64) -> i3
             little: flags & 2 != 0,
             ..SegFlags::default()
         },
-        value: SegmentValue::Term(crate::native_hooks::from_raw(value)),
+        value: SegmentValue::Term(value),
         size: SegSize::Units(0),
     };
     with_state(ebs, |state| write_segment(state, &segment).is_ok().into()).unwrap_or(0)
@@ -372,13 +372,13 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsPutStringFn = erts_
 /// `erts_bs_start_match_3` returns the untagged address of the new `ErlSubBits`.
 // Port of erts/emulator/beam/erl_bits.c:81-101 (erts_bs_start_match_3), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: u64) -> *mut u64 {
+pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: Term) -> *mut u64 {
     // SAFETY: MAIN covers htop. The JIT heap test reserved five words against the live E
     // and eHeapOnlyAlloc published HTOP in the process.
     let hp = unsafe { arinsal_term::raw::heap_only_alloc(&mut (*c_p).htop, 5) };
 
     // `bitstring_val` is the boxed pointer; the tag is not part of the address.
-    let bits = (value & !7) as *mut u64;
+    let bits = (value.word() & !7) as *mut u64;
     // SAFETY: BeamAsm supplies a live bitstring term.
     let header = unsafe { *bits };
     let (base, offset, size, orig) = if header == ERTS_SUB_BITS_HEADER {
@@ -405,7 +405,7 @@ pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: u64) -> 
                 *sb.add(2),
                 *sb.add(3),
                 if br.is_null() {
-                    value
+                    value.word()
                 } else {
                     br as u64 | (original_word & 7)
                 },
@@ -416,7 +416,7 @@ pub extern "C" fn erts_bs_start_match_3(c_p: *mut ProcessHeader, value: u64) -> 
         // SAFETY: the non-SUB_BITS boxed bitstring is an ErlHeapBits object.
         let size = unsafe { *bits.add(1) };
         // SAFETY: this is the data word following the ErlHeapBits header and size.
-        (unsafe { bits.add(2) as u64 }, 0, size, value)
+        (unsafe { bits.add(2) as u64 }, 0, size, value.word())
     };
 
     // Port of erl_sub_bits_init in erts/emulator/beam/erl_bits.h:490-506, OTP-29.1.1.
@@ -448,13 +448,13 @@ fn set_bs_append_error(p: &mut crate::CP<'_>, detail: &str, reason: &str) {
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_bs_append_checked(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    reg: *mut Term,
     live: u64,
     build_size_in_bits: u64,
     extra_words: u64,
     unit: u64,
-) -> u64 {
-    let registers = crate::proc_create::raw::registers_at(reg);
+) -> Term {
+    let registers = crate::proc_create::raw::registers_at(reg.cast());
     {
         let p = &mut crate::CP::bif_p(c_p);
         let ebs = &mut registers.erl_bits_state;
@@ -470,7 +470,7 @@ pub extern "C" fn erts_bs_append_checked(
             .filter(|header| header & ERTS_BITSTRING_HEADER_MASK == ERTS_HEAP_BITS_TAG)
         else {
             set_bs_append_error(p, "type", "badarg");
-            return 0;
+            return Term::NON_VALUE;
         };
 
         let writable = if header == ERTS_SUB_BITS_HEADER {
@@ -480,7 +480,7 @@ pub extern "C" fn erts_bs_append_checked(
                 let sub_bits = source.raw_ptr().cast_mut();
                 let flags = *sub_bits.add(1);
                 if flags & ERTS_SUB_BITS_FLAG_MASK == ERTS_SUB_BITS_FLAGS_WRITABLE {
-                    let original = crate::native_hooks::from_raw(*sub_bits.add(4));
+                    let original = *sub_bits.add(4).cast::<Term>();
                     let bin_ref = original.raw_ptr().cast_mut();
                     debug_assert_eq!(*bin_ref, ERTS_HEADER_BIN_REF);
                     let binary = *bin_ref.add(1) as *mut u64;
@@ -507,23 +507,23 @@ pub extern "C" fn erts_bs_append_checked(
                 })
             {
                 set_bs_append_error(p, "unit", "badarg");
-                return 0;
+                return Term::NON_VALUE;
             }
 
             if build_size_in_bits == 0 {
                 if p.heap_mut().reserve_native_halloc(0, extra_words).is_none() {
                     p.ensure_native_roots(extra_words, &mut x[..live + 1]);
                     if p.process().erts_c_p_state_exiting() {
-                        return crate::native_hooks::raw(Term::NON_VALUE);
+                        return Term::NON_VALUE;
                     }
                 }
                 *ebs = [0, 5];
-                return crate::native_hooks::raw(x[live]);
+                return x[live];
             }
 
             let Some(new_bits) = position.checked_add(build_size_in_bits) else {
                 set_bs_append_error(p, "size", "system_limit");
-                return 0;
+                return Term::NON_VALUE;
             };
             let new_len = new_bits.div_ceil(8);
 
@@ -550,8 +550,7 @@ pub extern "C" fn erts_bs_append_checked(
             if new_len > old_capacity {
                 // SAFETY: the BinRef retains the live Binary until reallocation.
                 let view = unsafe { BinaryView::from_header(binary) };
-                let mut allocation = BinaryBlock::borrow_from_view(view)
-                    .expect("live writable Binary has allocator metadata");
+                let mut allocation = BinaryBlock::borrow_from_view(view);
                 let new_size = grow_proc_bin_size(new_len);
                 allocation.realloc(new_size);
                 binary = allocation.header_ptr().cast_mut();
@@ -573,7 +572,7 @@ pub extern "C" fn erts_bs_append_checked(
                 None => {
                     p.ensure_native_roots(heap_need, &mut x[..live + 1]);
                     if p.process().erts_c_p_state_exiting() {
-                        return crate::native_hooks::raw(Term::NON_VALUE);
+                        return Term::NON_VALUE;
                     }
                     p.heap_mut()
                         .reserve_native_halloc(used_words, extra_words)
@@ -594,13 +593,13 @@ pub extern "C" fn erts_bs_append_checked(
                     p.add(3).write((new_bits + adjustment * 8) as u64);
                     p.add(4).write(owner.tagged_word());
                 }
-                crate::native_hooks::from_raw(p as u64 | ERTS_BOXED_TAG)
+                arinsal_term::raw::make_boxed(p)
             };
             arinsal_term::validate::check_heap_bits_if_active(
                 p.heap(),
                 "bs_append_checked writable exit",
             );
-            crate::native_hooks::raw(term)
+            term
         } else {
             let reservation = match p.heap_mut().reserve_native_halloc(8, extra_words) {
                 Some(reservation) => Some(reservation),
@@ -608,7 +607,7 @@ pub extern "C" fn erts_bs_append_checked(
                     let fresh_request = 8_usize.wrapping_add(extra_words);
                     p.ensure_native_roots(fresh_request, &mut x[..live + 1]);
                     if p.process().erts_c_p_state_exiting() {
-                        return crate::native_hooks::raw(Term::NON_VALUE);
+                        return Term::NON_VALUE;
                     }
                     None
                 }
@@ -620,10 +619,10 @@ pub extern "C" fn erts_bs_append_checked(
                     .unwrap_or(0);
                 if unit > 1 && !bits.is_multiple_of(unit) {
                     set_bs_append_error(p, "unit", "badarg");
-                    return 0;
+                    return Term::NON_VALUE;
                 }
                 *ebs = [0, 5];
-                return crate::native_hooks::raw(source);
+                return source;
             }
             let reservation = match reservation {
                 Some(reservation) => reservation,
@@ -641,7 +640,7 @@ pub extern "C" fn erts_bs_append_checked(
                 Ok((term, data_address, offset_bits)) => {
                     *ebs = [data_address as u64, offset_bits as u64];
                     charge_binary_reductions(p, offset_bits);
-                    crate::native_hooks::raw(term)
+                    term
                 }
                 Err(error) => {
                     let (detail, reason) = if error == arinsal_term::TermError::SystemLimit {
@@ -652,7 +651,7 @@ pub extern "C" fn erts_bs_append_checked(
                         ("type", "badarg")
                     };
                     set_bs_append_error(p, detail, reason);
-                    0
+                    Term::NON_VALUE
                 }
             }
         }
@@ -670,16 +669,16 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBsAppendCheckedFn =
 pub extern "C" fn erts_bs_private_append_checked(
     ebs: *mut u64,
     c_p: *mut ProcessHeader,
-    bin: u64,
+    bin: Term,
     extra_bits: u64,
-) -> u64 {
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     // SAFETY: BeamAsm `am_private_append` passes the live scheduler `ErlBitsState`, a
     // `HEADER_SUB_BITS` whose `orig` is a `HEADER_BIN_REF`, and that BinRef's `Binary`.
     // `sb->start == 0` and overflow are erts ASSERTs on BEAMASM; realloc and
     // `HeapFragOnlyAlloc` cannot fail back to this caller.
     unsafe {
-        let sb = (bin - ERTS_BOXED_TAG) as *mut u64;
+        let sb = (bin.word() - ERTS_BOXED_TAG) as *mut u64;
         debug_assert_eq!(sb.read(), ERTS_SUB_BITS_HEADER);
         let orig = sb.add(4).read();
         let br = (orig - ERTS_BOXED_TAG) as *mut u64;
@@ -694,7 +693,7 @@ pub extern "C" fn erts_bs_private_append_checked(
         let orig_size = header.add(3).read() as usize;
         let view = BinaryView::from_header(header);
         p.heap_mut().update_writable_binary_overhead_at(
-            crate::native_hooks::from_raw(bin),
+            bin,
             br as usize,
             old_position as usize,
             new_position as usize,
@@ -704,8 +703,7 @@ pub extern "C" fn erts_bs_private_append_checked(
             debug_assert_eq!(header.add(2).read(), 1);
             if orig_size < used_size {
                 let new_size = grow_proc_bin_size(used_size);
-                let mut allocation = BinaryBlock::borrow_from_view(view)
-                    .expect("live writable Binary has allocator metadata");
+                let mut allocation = BinaryBlock::borrow_from_view(view);
                 allocation.realloc(new_size);
                 header = allocation.header_ptr().cast_mut();
                 br.add(1).write(header as u64);
@@ -728,7 +726,7 @@ pub extern "C" fn erts_bs_private_append_checked(
                 )
                 .expect("HeapFragOnlyAlloc never fails");
             charge_binary_reductions(p, old_position as usize);
-            (term.tagged_word(), data_address as u64)
+            (term, data_address as u64)
         };
         debug_assert!({
             let flags = (current_bin as *const u8)
@@ -755,7 +753,7 @@ pub extern "C" fn erts_build_sub_bitstring(
     base: *const u8,
     offset: u64,
     size: u64,
-) -> u64 {
+) -> Term {
     let (offset, size) = (offset as usize, size as usize);
     // `hp` is the caller's heap-top pointer, not a Process pointer. `erts_build_sub_bitstring`
     // advances precisely this pointer and does not consult process state.
@@ -776,7 +774,7 @@ pub extern "C" fn erts_build_sub_bitstring(
                 copy_binary_to_buffer(destination, 0, source, offset, size);
             }
             hp.write(heap.add(words));
-            return Term::from_raw_bits(heap as u64 | ERTS_BOXED_TAG).tagged_word();
+            return Term::from_raw_bits(heap as u64 | ERTS_BOXED_TAG);
         }
     }
     // `ASSERT(br && ((br_flags & _TAG_PRIMARY_MASK) == TAG_PRIMARY_BOXED))`.
@@ -810,7 +808,7 @@ pub extern "C" fn erts_build_sub_bitstring(
         object.add(3).write(end as u64);
         object.add(4).write((br as u64) | br_flags);
         hp.write(heap.add(5));
-        Term::from_raw_bits(object as u64 | ERTS_BOXED_TAG).tagged_word()
+        Term::from_raw_bits(object as u64 | ERTS_BOXED_TAG)
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsBuildSubBitstringFn =
@@ -862,9 +860,8 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsCmpBitsFn = erts_cmp_
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:792-803
 // (beam_jit_bs_field_size_argument_error), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_bs_field_size_argument_error(c_p: *mut ProcessHeader, size: u64) {
+pub extern "C" fn beam_jit_bs_field_size_argument_error(c_p: *mut ProcessHeader, size: Term) {
     let p = &mut crate::CP::bif_p(c_p);
-    let size = crate::native_hooks::from_raw(size);
     let nonnegative_integer = size.as_small().is_some_and(|value| value >= 0)
         || (size.bignum_digit_count().is_some() && !size.is_negative_bignum());
     p.heap_mut().abi.exc.freason = if nonnegative_integer {
@@ -901,12 +898,12 @@ fn gc_test(p: &mut crate::CP<'_>, roots: &mut [Term], need: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_bs_init_bits(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    reg: *mut Term,
     ebs: *mut u64,
     num_bits: u64,
     alloc: u64,
     live: u32,
-) -> u64 {
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let bits = usize::try_from(num_bits).expect("bit count fits a machine word");
     let alloc = usize::try_from(alloc).expect("allocation fits a machine word");
@@ -917,7 +914,7 @@ pub extern "C" fn beam_jit_bs_init_bits(
     };
     let need = alloc + heap_words;
     with_state(ebs, |state| state[1] = 0).expect("BeamAsm supplies the scheduler's ErlBitsState");
-    let registers = crate::proc_create::raw::registers_at(reg);
+    let registers = crate::proc_create::raw::registers_at(reg.cast());
     let roots = &mut registers.x_reg_array[..live as usize];
     if bits <= ERTS_ON_HEAP_BITS_LIMIT {
         gc_test(p, roots, need);
@@ -928,15 +925,15 @@ pub extern "C" fn beam_jit_bs_init_bits(
     let (term, address) = TermBuilder::new(&mut heap).bitstring_with_address(bits);
     with_state(ebs, |state| state[0] = address as u64)
         .expect("BeamAsm supplies the scheduler's ErlBitsState");
-    crate::native_hooks::raw(term)
+    term
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitBsInitBitsFn = beam_jit_bs_init_bits;
 
 /// Returns a bitstring's size in bits or `-1` when the term is not a bitstring.
 // Port of erts/emulator/beam/jit/beam_jit_common.cpp:1011 (`beam_jit_bs_bit_size`), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn beam_jit_bs_bit_size(term: u64) -> i64 {
-    arinsal_bits::bit_size(crate::native_hooks::from_raw(term))
+pub extern "C" fn beam_jit_bs_bit_size(term: Term) -> i64 {
+    arinsal_bits::bit_size(term)
         .and_then(|bits| i64::try_from(bits).ok())
         .unwrap_or(-1)
 }

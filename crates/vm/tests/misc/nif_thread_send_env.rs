@@ -282,7 +282,7 @@ fn nif_resource_monitor_exit_and_demonitor_match_erts() {
     let expected = reference(&erl, "nif_rmon");
     similar_asserts::assert_eq!(expected, OwnedTerm::Atom("ok".to_owned()));
     similar_asserts::assert_eq!(scheduled(&dir, "nif_rmon"), expected);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -427,7 +427,7 @@ fn nif_thread_send_null_and_alloc_env_match_erts() {
     let expected = reference(&erl, "nifthr_env");
     let actual = scheduled(&dir, "nifthr_env");
     similar_asserts::assert_eq!(actual, expected, "nifthr_env:run/0");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 // Port of erts/emulator/beam/erl_nif.c:860-1093 (enif_send), OTP-29.1.1. A process-bound env
@@ -503,5 +503,5 @@ fn nif_send_copy_and_msg_env_reuse_match_erts() {
     let expected = reference(&erl, "nif_send_copy");
     let actual = scheduled(&dir, "nif_send_copy");
     similar_asserts::assert_eq!(actual, expected, "nif_send_copy:run/0");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

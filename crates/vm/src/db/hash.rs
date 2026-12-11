@@ -1453,16 +1453,6 @@ impl HashStorage {
         })
     }
 
-    pub(super) fn try_for_each_value<E>(
-        &self,
-        mut visit: impl FnMut(&StoredTerm) -> Result<(), E>,
-    ) -> Result<(), E> {
-        self.try_for_each_value_while(|object| {
-            visit(object)?;
-            Ok(true)
-        })
-    }
-
     /// The chain statistics of the active buckets.
     // Port of erts/emulator/beam/erl_db_hash.c (db_calc_stats_hash), OTP-29.1.1.
     pub(super) fn db_calc_stats_hash(&self) -> DbHashStats {
@@ -1508,31 +1498,6 @@ impl HashStorage {
             })
             .collect();
         (lengths, kept)
-    }
-
-    pub(super) fn try_for_each_value_while<E>(
-        &self,
-        mut visit: impl FnMut(&StoredTerm) -> Result<bool, E>,
-    ) -> Result<(), E> {
-        for slot in 0..self.nactive() {
-            let Some(keep_going) = self.with_bucket(slot, |bucket| {
-                for node in (HashIter {
-                    next: bucket.head.as_deref(),
-                }) {
-                    if !visit(node)? {
-                        return Ok::<_, E>(false);
-                    }
-                }
-                Ok(true)
-            }) else {
-                continue;
-            };
-            let keep_going = keep_going?;
-            if !keep_going {
-                break;
-            }
-        }
-        Ok(())
     }
 
     /// Return the first live key in OTP's bucket order.
@@ -2799,11 +2764,21 @@ pub(super) fn db_put_dbterm_hash(
 }
 
 // Port of erts/emulator/beam/erl_db_hash.c (db_foreach_offheap_hash), OTP-29.1.1.
-pub(super) fn db_foreach_offheap_hash(tb: &TableReadGuard<'_>, func: &mut dyn FnMut(&StoredTerm)) {
-    let _ = tb.hash().try_for_each_value(|object| {
-        func(object);
-        Ok::<_, ()>(())
-    });
+pub(super) fn db_foreach_offheap_hash(tb: &TableReadGuard<'_>, func: &mut dyn FnMut(usize)) {
+    let hash = tb.hash();
+    let nactive = hash.nactive();
+    let nslots = hash.nslots.load(Ordering::Relaxed);
+    if nactive > nslots {
+        debug_assert_eq!(tb.common().status.get() & crate::db::DB_PROTECTION, 0);
+    }
+    for slot in 0..nactive.min(nslots) {
+        let lock = hash.locks.read_thread_safe(slot);
+        let mut row = hash.segtab.bucket(slot, &lock).head.as_deref();
+        while let Some(node) = row {
+            func(node.data.first_oh());
+            row = node.prefix.next.as_deref();
+        }
+    }
 }
 
 // Port of erts/emulator/beam/erl_db_hash.c (db_free_table_continue_hash), OTP-29.1.1.

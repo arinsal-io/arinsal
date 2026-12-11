@@ -2,6 +2,7 @@
 //! the data there before `recv` or before the options are set, after a hand-off to another
 //! process, and when it then turns active (`gen_rpc` handshake shape). erl is the reference.
 
+use similar_asserts::assert_eq;
 use std::process::Command;
 
 const MODULE_A: &str = r#"-module(tcp_packet4_a).
@@ -101,5 +102,5 @@ fn packet4_passive_and_active_match_erl() {
         assert_eq!(actual, expected, "{name}");
         assert!(expected.lines().count() > 10, "{name} printed {expected:?}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

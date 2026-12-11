@@ -34,6 +34,12 @@ pub struct RecordRef<'a> {
     field_order: &'a [u64],
 }
 impl RecordRef<'_> {
+    /// Definition term stored in the `ErtsRecordInstance` header.
+    #[inline]
+    pub fn definition(&self) -> Term {
+        Term(self.words[1])
+    }
+
     /// Number of fields.
     pub fn len(&self) -> usize {
         self.words.len() - 2
@@ -157,7 +163,7 @@ fn sequence_into<C: Default + Extend<Term>>(term: Term) -> Option<C> {
             Some(values)
         }
         TermKind::Record => {
-            let record = record_view(term)?;
+            let record = record_view(&term)?;
             let mut values = C::default();
             values.extend([Term::atom(record.name())]);
             for index in 0..record.len() {

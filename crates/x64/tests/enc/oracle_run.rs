@@ -52,7 +52,7 @@ fn compile(args: &[&str], out: &Path) -> Result<(), String> {
         .output()
         .map_err(|e| format!("cannot run {}: {e}", cxx()))?;
     if !res.status.success() {
-        let _ = std::fs::remove_file(&tmp);
+        drop(std::fs::remove_file(&tmp));
         return Err(String::from_utf8_lossy(&res.stderr).into_owned());
     }
     std::fs::rename(&tmp, out).map_err(|e| e.to_string())
@@ -172,6 +172,6 @@ pub fn run(bin: &Path, lines: &[&str]) -> Vec<OracleResult> {
             _ => panic!("bad oracle line {l:?}"),
         })
         .collect();
-    assert_eq!(results.len(), lines.len(), "oracle answered every case");
+    similar_asserts::assert_eq!(results.len(), lines.len(), "oracle answered every case");
     results
 }

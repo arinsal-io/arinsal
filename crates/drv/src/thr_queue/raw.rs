@@ -415,12 +415,10 @@ pub(super) fn init_sl_element_alloc(schedulers: usize) {
 fn allocate_element(live: Live) -> *mut Element {
     let size = std::mem::size_of::<Element>();
     let payload = match live {
-        Live::Short => arinsal_alloc::typed::thr_q_element_alloc(size)
-            .expect("erts_thr_q element allocation succeeds"),
+        Live::Short => arinsal_alloc::typed::thr_q_element_alloc(size),
         Live::Undef | Live::Long => {
             let kind = arinsal_alloc::typed::ErtsAlcType::THR_Q_EL;
-            arinsal_alloc::typed::erts_alloc_fnf(kind, size)
-                .unwrap_or_else(|_| arinsal_alloc::typed::erts_alloc_enomem(kind, size))
+            arinsal_alloc::typed::erts_alloc(kind, size)
         }
     };
     let element = payload.cast::<Element>().as_ptr();

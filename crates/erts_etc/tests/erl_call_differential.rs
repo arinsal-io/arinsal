@@ -24,7 +24,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        drop(fs::remove_dir_all(&self.0));
     }
 }
 
@@ -40,8 +40,8 @@ impl ChildGuard {
                 return;
             }
             if Instant::now() >= deadline {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                drop(self.0.kill());
+                drop(self.0.wait());
                 panic!("reference node did not halt on stdin EOF");
             }
             thread::sleep(Duration::from_millis(10));
@@ -51,8 +51,8 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        drop(self.0.kill());
+        drop(self.0.wait());
     }
 }
 
@@ -122,7 +122,7 @@ impl ReferenceNode {
     fn start(epmd: &LoopbackEpmd, directory: &Path, suffix: &str) -> Self {
         let name = format!("erl_call_{suffix}_{}", std::process::id());
         let ready_file = std::env::temp_dir().join(format!("{name}.ready"));
-        let _ = fs::remove_file(&ready_file);
+        drop(fs::remove_file(&ready_file));
         let eval = format!(
             "file:write_file(\"{}\", <<\"ready\">>), Port=open_port({{fd,0,1}},[eof]), receive {{Port,eof}}->halt() end.",
             ready_file.display()
@@ -155,7 +155,7 @@ impl ReferenceNode {
             port: 0,
         };
         node.wait_ready(&ready_file, epmd);
-        let _ = fs::remove_file(&ready_file);
+        drop(fs::remove_file(&ready_file));
         let port = epmd_node_port(epmd, &node.name);
         Self { port, ..node }
     }

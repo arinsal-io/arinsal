@@ -176,13 +176,12 @@ pub(crate) struct DecTermMap {
 
 /// `B2TDecodeContext` (`ctx->u.dc`).
 // Port of erts/emulator/beam/external.c (B2TDecodeContext), OTP-29.1.1.
-#[derive(Default)]
 pub struct B2tDecodeContext {
     /// Byte offset at the saved cursor.
     pub ep: usize,
     /// `res`: the root word; `next` starts at its address, so the context must not move while
     /// a decode is in progress (it lives in the trap's magic binary, as in erts).
-    pub res: u64,
+    pub res: Term,
     /// Head of the work list threaded through the output slots (`NULL` when empty).
     pub next: WordPtr,
     /// Heap reservation suspended between slices.
@@ -191,6 +190,20 @@ pub struct B2tDecodeContext {
     pub(crate) remaining_bytes: usize,
     /// `map_array` saved across a yield (`PSTACK_SAVE`).
     pub(crate) map_array: SavedPStack<DecTermMap>,
+}
+
+impl Default for B2tDecodeContext {
+    fn default() -> Self {
+        Self {
+            ep: 0,
+            res: Term::NON_VALUE,
+            next: WordPtr::NULL,
+            factory: None,
+            remaining_n: 0,
+            remaining_bytes: 0,
+            map_array: SavedPStack::default(),
+        }
+    }
 }
 
 /// `flags` of `dec_term`: `ERTS_DIST_EXT_BTT_SAFE` and `ERTS_DIST_EXT_INTERNAL_NC`;
@@ -1387,7 +1400,7 @@ mod tests {
             factory: Some(HeapFactory::proc_prealloc_init(&mut heap, words)),
             ..B2tDecodeContext::default()
         };
-        dc.next = WordPtr::from_word(&mut dc.res);
+        dc.next = WordPtr::from_ptr((&raw mut dc.res).cast());
         let mut state = B2tState::Decode;
         let mut reds = 20;
         let mut flags = DecFlags {

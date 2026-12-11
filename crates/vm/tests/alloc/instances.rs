@@ -9,8 +9,7 @@ use arinsal_alloc::alloc_util::{
 use arinsal_alloc::instances::{InstanceAllocation, ThreadSpecificAllocators};
 use arinsal_alloc::typed::{ALLOCATOR_NAMES, ErtsAlcType};
 use arinsal_alloc::{
-    DdStatus, ErtsThrAllocData, RegisterError, ThreadKind, erts_alloc_register_scheduler,
-    thread_alloc_ix,
+    DdStatus, ErtsThrAllocData, ThreadKind, erts_alloc_register_scheduler, thread_alloc_ix,
 };
 use arinsal_vm::nif_test_support::{
     run_on_scheduler, start_test_schedulers, wait_for_thread_progress,
@@ -135,7 +134,7 @@ fn carrier_owner(payload: usize) -> (usize, usize) {
 }
 
 fn payload(allocators: &ThreadSpecificAllocators, handle: InstanceAllocation) -> usize {
-    allocators.allocation_ptr(handle).unwrap() as usize
+    allocators.allocation_ptr(handle) as usize
 }
 
 #[test]
@@ -432,21 +431,12 @@ fn unregistered_threads_use_instance_zero() {
 fn registered_scheduler_thread_gets_its_own_instance() {
     let allocators = four_instances();
     for no in [3, 1, 2] {
-        let (registered, ix, current, instance) = on_owner(&allocators, no, move |a| {
+        // erl_process.c registers every scheduler at start (erts_alloc_register_scheduler).
+        let (ix, current, instance) = on_owner(&allocators, no, |a| {
             let handle = a.alloc(24).unwrap();
             a.free(handle);
-            (
-                erts_alloc_register_scheduler(
-                    ThreadKind::Scheduler(no),
-                    Box::leak(Box::new(ErtsThrAllocData::new())),
-                ),
-                thread_alloc_ix(),
-                a.current_instance(),
-                handle.instance(),
-            )
+            (thread_alloc_ix(), a.current_instance(), handle.instance())
         });
-        // erl_process.c registers every scheduler at start (erts_alloc_register_scheduler).
-        assert_eq!(registered, Err(RegisterError::AlreadyRegistered));
         assert_eq!((ix, current, instance), (no, no, no));
     }
 }
@@ -473,22 +463,26 @@ fn scheduler_beyond_instance_count_falls_back_to_zero() {
 fn duplicate_scheduler_registration_is_rejected() {
     start();
     // A registered scheduler cannot register again.
-    let again = run_on_scheduler(2, || {
+    let again = thread::spawn(|| {
+        erts_alloc_register_scheduler(
+            ThreadKind::Scheduler(2),
+            Box::leak(Box::new(ErtsThrAllocData::new())),
+        );
         erts_alloc_register_scheduler(
             ThreadKind::Scheduler(3),
             Box::leak(Box::new(ErtsThrAllocData::new())),
-        )
-    });
-    assert_eq!(again, Err(RegisterError::AlreadyRegistered));
+        );
+    })
+    .join();
+    assert!(again.is_err(), "a scheduler cannot register twice");
     let zero = thread::spawn(|| {
         erts_alloc_register_scheduler(
             ThreadKind::Scheduler(0),
             Box::leak(Box::new(ErtsThrAllocData::new())),
-        )
+        );
     })
-    .join()
-    .unwrap();
-    assert_eq!(zero, Err(RegisterError::InvalidNumber));
+    .join();
+    assert!(zero.is_err(), "zero is not a normal scheduler number");
 }
 
 #[test]
@@ -504,7 +498,8 @@ fn dirty_threads_share_instance_zero() {
         let worker_allocators = Arc::clone(&allocators);
         thread::spawn(move || {
             let data = Box::leak(Box::new(ErtsThrAllocData::new()));
-            assert_eq!(erts_alloc_register_scheduler(kind, data), Ok(0));
+            erts_alloc_register_scheduler(kind, data);
+            assert_eq!(data.alc_ix(), 0);
             assert_eq!(thread_alloc_ix(), data.alc_ix());
             let handle = worker_allocators.alloc(24).unwrap();
             worker_allocators.free(handle);
@@ -634,7 +629,7 @@ fn passed_index_allocates_on_the_owner_and_queues_a_foreign_free() {
         similar_asserts::assert_eq!(ix, 1);
         let (handle, ptr) = a.alloc_with_ptr_at(ix, 64).unwrap();
         similar_asserts::assert_eq!(handle.instance(), 1);
-        similar_asserts::assert_eq!(ptr, a.allocation_ptr(handle).unwrap());
+        assert_eq!(ptr, a.allocation_ptr(handle));
         let (second, _) = a.alloc_with_ptr_at(ix, 64).unwrap();
         a.free_at(ix, second);
         // The owner's own free is immediate.
@@ -1247,7 +1242,7 @@ fn foreign_realloc_moves_block_to_calling_instance() {
     });
     let moved = on_owner(&allocators, 2, move |a| {
         let (moved, ptr) = a.realloc_with_ptr(handle, 256).unwrap();
-        assert_eq!(ptr, a.allocation_ptr(moved).unwrap());
+        assert_eq!(ptr, a.allocation_ptr(moved));
         let mut bytes = vec![0; 64];
         a.read(moved, 0, &mut bytes).unwrap();
         assert_eq!(bytes, expected);
@@ -1290,7 +1285,7 @@ fn read_write_allocation_ptr_do_not_wait_for_owner_instance() {
         worker_allocators.write(handle, 8, b"pointer only").unwrap();
         let mut bytes = [0; 12];
         worker_allocators.read(handle, 8, &mut bytes).unwrap();
-        let ptr = worker_allocators.allocation_ptr(handle).unwrap();
+        let ptr = worker_allocators.allocation_ptr(handle);
         tx.send((bytes, ptr as usize)).unwrap();
     });
     let (bytes, ptr) = rx

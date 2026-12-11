@@ -227,16 +227,10 @@ impl SearchKeyPtr {
                     .as_ptr();
                 key_size
             } else if key_size > (*self.0).size {
-                let old_bytes = sizeof_route_key((*self.0).size);
                 let old_ptr = NonNull::new_unchecked(self.0.cast::<u8>());
-                self.0 = erts_db_realloc_nt(
-                    ERTS_ALC_T_DB_TMP,
-                    old_ptr,
-                    old_bytes,
-                    sizeof_route_key(key_size),
-                )
-                .cast::<DbRouteKey>()
-                .as_ptr();
+                self.0 = erts_db_realloc_nt(ERTS_ALC_T_DB_TMP, old_ptr, sizeof_route_key(key_size))
+                    .cast::<DbRouteKey>()
+                    .as_ptr();
                 key_size
             } else {
                 (*self.0).size
@@ -744,6 +738,15 @@ fn do_free_route_node(vptr: *mut ()) {
         destroy_route_key(&raw mut (*route).key);
         std::ptr::drop_in_place(&raw mut (*route).lock);
         erts_free(ErtsAlcType::DB_TABLE, NonNull::new_unchecked(p.cast()));
+    }
+}
+
+// Port of erts/emulator/beam/erl_db_catree.c (do_for_route_nodes), OTP-29.1.1.
+pub(super) fn do_for_route_nodes(node: NodePtr, func: &mut dyn FnMut(usize)) {
+    if !is_base_node(node) {
+        do_for_route_nodes(get_left(node), func);
+        func(node.as_route().key.oh);
+        do_for_route_nodes(get_right(node), func);
     }
 }
 

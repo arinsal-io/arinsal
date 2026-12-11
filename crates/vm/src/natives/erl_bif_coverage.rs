@@ -217,7 +217,7 @@ pub(crate) extern "C" fn code_coverage_support_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
+    Term::atom(atoms::TRUE)
 }
 
 /// `code:set_coverage_mode/1`.
@@ -233,7 +233,7 @@ pub(crate) extern "C" fn code_set_coverage_mode_1(
     };
     let previous = crate::erl_init::erts_coverage_mode();
     crate::erl_init::set_erts_coverage_mode(next);
-    crate::native_hooks::from_raw(coverage_mode_atom(previous).word())
+    coverage_mode_atom(previous)
 }
 
 /// `code:get_coverage_mode/0`.
@@ -243,9 +243,7 @@ pub(crate) extern "C" fn code_get_coverage_mode_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(coverage_mode_atom(
-        crate::erl_init::erts_coverage_mode(),
-    )))
+    coverage_mode_atom(crate::erl_init::erts_coverage_mode())
 }
 
 /// `code:get_coverage_mode/1`.
@@ -259,9 +257,7 @@ pub(crate) extern "C" fn code_get_coverage_mode_1(
     let Some(hdr) = coverage_version(module) else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(
-        coverage_mode_atom(coverage_mode_from_hdr(hdr.coverage_mode())).word(),
-    )
+    coverage_mode_atom(coverage_mode_from_hdr(hdr.coverage_mode()))
 }
 
 /// `code:get_coverage/2`.
@@ -276,16 +272,15 @@ pub(crate) extern "C" fn code_get_coverage_2(
     let (Some(kind), Some(hdr)) = (kind.as_atom(), coverage_version(module)) else {
         return bif_badarg(c_p);
     };
-    let result = if kind == atoms::FUNCTION {
+    if kind == atoms::FUNCTION {
         get_function_coverage(p, hdr)
     } else if kind == atoms::LINE {
         get_line_coverage(p, hdr)
     } else if global_atoms().text(kind) == Some("cover_id_line") {
         get_cover_id_line(p, hdr)
     } else {
-        return bif_badarg(c_p);
-    };
-    crate::native_hooks::from_raw(result.word())
+        bif_badarg(c_p)
+    }
 }
 
 /// `code:reset_coverage/1`.
@@ -302,5 +297,5 @@ pub(crate) extern "C" fn code_reset_coverage_1(
     if !hdr.reset_coverage() {
         return bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(Term::atom(atoms::OK).word())
+    Term::atom(atoms::OK)
 }

@@ -12,7 +12,7 @@ use arinsal_term::NativeAbi;
 
 /// Keep the msgq lock of `guard` held after the guard ends.
 pub(super) fn keep_locked(guard: MsgqLock<'_>) {
-    let _ = guard.keep_locked();
+    std::mem::forget(guard);
 }
 
 /// Release a msgq lock kept by [`keep_locked`].

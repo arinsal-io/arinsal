@@ -71,9 +71,8 @@ fn main() {
                 .lookup(name, args.len())
                 .unwrap()
                 .call(&mut output_heap, &args);
-            // SAFETY: heap remains live and stable while printing the result.
-            let view = unsafe { result.binary_ref() }.unwrap();
-            let data = &view.bytes()[view.start_bit() / 8..][..view.bit_len() / 8];
+            let view = arinsal_term::raw::BinRef::try_from(result).unwrap();
+            let data = view.bytes().unwrap();
             if name == "strong_rand_bytes_nif" {
                 println!("{name}: len={}", data.len());
             } else {

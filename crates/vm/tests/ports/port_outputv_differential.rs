@@ -204,7 +204,7 @@ fn compile_driver(dir: &Path, name: &str, defines: &[&str]) {
 fn run_mode(tag: &str, erl_args: &[&str]) {
     let dir =
         std::env::temp_dir().join(format!("arinsal-port-outputv-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     compile_driver(&dir, "outputv_drv", &["-DOUTPUTV_MODE"]);
     compile_driver(&dir, "output_flat_drv", &[]);
@@ -233,7 +233,7 @@ fn run_mode(tag: &str, erl_args: &[&str]) {
 
     let expr = format!("port_outputv_diff:run({dir_str:?})");
     let actual = common::peer_eval_dir(erl_args, &dir, &expr);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 
     let sort_map = |term: &OwnedTerm| match term {
         OwnedTerm::Map(entries) => {

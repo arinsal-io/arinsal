@@ -546,7 +546,7 @@ pub(crate) fn get_used_allctr_cpool(
     pref: usize,
     user: usize,
     busy: &mut Option<CarrierRef>,
-) -> usize {
+) -> (usize, usize) {
     *busy = None;
     let used = get_used_allctr(user);
     let pref_word = crr_allctr_word(pref, CRR_ALCTR_FLG_IN_POOL) as usize;
@@ -569,7 +569,7 @@ pub(crate) fn get_used_allctr_cpool(
         }
         iallctr = act;
     }
-    iallctr & !CRR_ALCTR_FLG_MASK
+    (iallctr & !CRR_ALCTR_FLG_MASK, used.size)
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (dealloc_block), OTP-29.1.1.
@@ -1049,7 +1049,7 @@ impl AllctrState {
             return;
         }
         let mut busy = None;
-        let used = get_used_allctr_cpool(
+        let (used, _) = get_used_allctr_cpool(
             self.owner_address(),
             allocation.payload_address(),
             &mut busy,

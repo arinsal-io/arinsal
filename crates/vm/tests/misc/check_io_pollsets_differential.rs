@@ -18,7 +18,7 @@ fn compare(flags: &[&str], expr: &str) {
         return;
     };
     let actual = crate::common::eval_once(&cli, flags, &tmp, expr).expect("eval on arinsal");
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
     assert_eq!(actual, expected, "{flags:?}");
 }
 

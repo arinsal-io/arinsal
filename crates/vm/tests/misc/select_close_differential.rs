@@ -97,7 +97,7 @@ fn socket_select_close_cycle_matches_erl() {
             .expect("eval socket select/close on arinsal");
         assert_eq!(actual, expected, "+IOs {polling}");
     }
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
 }
 
 const NIF_CLOSE_C: &str = r#"
@@ -324,7 +324,7 @@ fn nif_select_stop_steal_and_fallback_matches_erl() {
         "../../tmp/selclose_nif_diff_{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
     std::fs::create_dir_all(&tmp).unwrap();
     let c_path = tmp.join("selclose_nif_diff.c");
     let erl_path = tmp.join("selclose_nif_diff.erl");
@@ -342,7 +342,7 @@ fn nif_select_stop_steal_and_fallback_matches_erl() {
             .expect("eval selclose_nif_diff on arinsal");
         assert_eq!(actual, expected, "+IOs {polling}");
     }
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
 }
 
 const DRV_STOP_USE_C: &str = r#"
@@ -444,7 +444,7 @@ fn driver_select_fallback_stop_use_matches_erl() {
         "../../tmp/selclose_drv_diff_{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
     std::fs::create_dir_all(&tmp).unwrap();
     let c_path = tmp.join("selclose_drv_diff.c");
     std::fs::write(&c_path, DRV_STOP_USE_C).unwrap();
@@ -475,5 +475,5 @@ fn driver_select_fallback_stop_use_matches_erl() {
     let actual = crate::common::eval_once(&cli, &flags, &tmp, &eval)
         .expect("eval driver_select STOP_USE on arinsal");
     assert_eq!(actual, expected);
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
 }

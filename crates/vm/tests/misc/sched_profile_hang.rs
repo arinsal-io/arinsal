@@ -119,8 +119,8 @@ fn monitor_demonitor_loop_with_msacc_does_not_hang() {
         }
         if started.elapsed() > LIMIT {
             // A hung child ignores SIGTERM like the hung runtime does: kill it by pid.
-            let _ = child.kill();
-            let _ = child.wait_polled();
+            drop(child.kill());
+            drop(child.wait_polled());
             break None;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -128,7 +128,7 @@ fn monitor_demonitor_loop_with_msacc_does_not_hang() {
     let progress = std::fs::read_to_string(dir.join("progress")).unwrap_or_default();
     let child_stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
     let child_stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     let status = status.unwrap_or_else(|| {
         panic!(
             "the monitor/demonitor loop with msacc did not finish: scheduler hang\nprogress:{progress}\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}"

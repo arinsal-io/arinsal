@@ -48,7 +48,7 @@ fn on<R: Send + 'static>(
 }
 
 fn payload(allocators: &ThreadSpecificAllocators, handle: InstanceAllocation) -> usize {
-    allocators.allocation_ptr(handle).unwrap() as usize
+    allocators.allocation_ptr(handle) as usize
 }
 
 /// The carrier of the live block at `payload`: `ABLK_TO_MBC(UMEM2BLK(payload))`.

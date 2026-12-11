@@ -33,18 +33,14 @@ pub(crate) extern "C" fn loaded_0(
         .filter(|entry| entry.curr().is_some() || entry.old().is_some());
     let count = modules.clone().count();
     if count == 0 {
-        return crate::native_hooks::from_raw(Term::NIL.word());
+        return Term::NIL;
     }
     let mut heap = crate::ProcessHeapHandle(process.heap_mut());
     let mut block = HeapReservation::new(&mut heap, count * 2);
     let mut builder = TermBuilder::new(&mut block);
-    crate::native_hooks::from_raw(
-        modules
-            .fold(Term::NIL, |list, module| {
-                builder.cons(Term::atom(module.module), list)
-            })
-            .word(),
-    )
+    modules.fold(Term::NIL, |list, module| {
+        builder.cons(Term::atom(module.module), list)
+    })
 }
 
 /// `erlang:pre_loaded/0`: the names of the preloaded modules (`sys_preloaded()`).
@@ -83,15 +79,9 @@ pub(crate) extern "C" fn pre_loaded_0(
     let mut heap = crate::ProcessHeapHandle(process.heap_mut());
     let mut block = HeapReservation::new(&mut heap, PRELOADED.len() * 2);
     let mut builder = TermBuilder::new(&mut block);
-    crate::native_hooks::from_raw(
-        PRELOADED
-            .into_iter()
-            .rev()
-            .fold(Term::NIL, |list, name| {
-                builder.cons(crate::atom_cache::put(name), list)
-            })
-            .word(),
-    )
+    PRELOADED.into_iter().rev().fold(Term::NIL, |list, name| {
+        builder.cons(crate::atom_cache::put(name), list)
+    })
 }
 
 /// `erlang:module_loaded/1`: the module table of the active code index.
@@ -107,9 +97,7 @@ pub(crate) extern "C" fn module_loaded_1(
     };
     let loaded = crate::module::erts_get_module(&atom, erts_active_code_ix())
         .is_some_and(|module| module.curr().is_some());
-    crate::native_hooks::from_raw(
-        Term::atom(if loaded { atoms::TRUE } else { atoms::FALSE }).word(),
-    )
+    Term::atom(if loaded { atoms::TRUE } else { atoms::FALSE })
 }
 
 /// `erlang:check_old_code/1`: whether the module has old code.
@@ -128,7 +116,7 @@ pub(crate) extern "C" fn check_old_code_1(
         let _old_code = crate::module::erts_rlock_old_code(code_ix);
         module.old().is_some()
     });
-    crate::native_hooks::from_raw(Term::atom(if old { atoms::TRUE } else { atoms::FALSE }).word())
+    Term::atom(if old { atoms::TRUE } else { atoms::FALSE })
 }
 
 /// Collect the active literal area and return the system task's reduction cost.

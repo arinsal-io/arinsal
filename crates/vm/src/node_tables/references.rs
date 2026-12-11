@@ -71,45 +71,6 @@ impl Referrer {
     }
 }
 
-/// One off-heap thing `insert_offheap` inserts, in chain order.
-enum Inserted {
-    Node((Atom, u32)),
-    Dist(usize),
-    /// A match program binary (its address) and the off-heap chains of its heaps.
-    MatchProg(usize, Vec<usize>),
-}
-
-impl Inserted {
-    /// The `switch (thing_subtag(u.hdr->thing_word))` of `insert_offheap`: `BIN_REF_SUBTAG`
-    /// needs nothing; a magic reference counts its dist entry, the off-heap chains of its match
-    /// program or the dist entry its send context holds; an external thing counts its node.
-    // Port of erts/emulator/beam/erl_node_tables.c (insert_offheap), OTP-29.1.1.
-    fn of(thing: OffHeapThing<'_>) -> Option<Self> {
-        match thing {
-            OffHeapThing::BinRef => None,
-            OffHeapThing::Magic(magic) => {
-                if let Some(dep) = magic.downcast_ref::<DistEntry>() {
-                    return Some(Self::Dist(std::ptr::from_ref(dep) as usize));
-                }
-                let mut chains = Vec::new();
-                if let Some(prog) =
-                    crate::db::match_spec::erts_match_prog_foreach_offheap(magic, |first| {
-                        chains.push(first)
-                    })
-                {
-                    return Some(Self::MatchProg(prog, chains));
-                }
-                // `if (ctx->deref_dep) insert_dist_entry(ctx->dep, ...)`.
-                magic
-                    .downcast_ref::<crate::bif_traps::TrapContext<crate::dist::ErtsDSigSendContext>>()
-                    .and_then(|ctx| ctx.dist_entry_addr())
-                    .map(Self::Dist)
-            }
-            OffHeapThing::External { sysname, creation } => Some(Self::Node((sysname, creation))),
-        }
-    }
-}
-
 /// `HEAP_REF` .. `SEQUENCE_REF`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RefType {
@@ -243,11 +204,9 @@ impl ReferenceTable {
     }
 
     /// `insert_offheap` of the off-heap list starting at `first`.
-    // erl_node_tables.c (insert_offheap).
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_offheap), OTP-29.1.1.
     fn insert_offheap(&mut self, first: usize, kind: RefType, id: &Referrer) {
-        let mut things = Vec::new();
-        erts_debug_foreach_off_heap(first, |thing| things.extend(Inserted::of(thing)));
-        self.insert_things(things, kind, id);
+        erts_debug_foreach_off_heap(first, |thing| self.insert_offheap_thing(thing, kind, id));
     }
 
     /// `insert_offheap(&oh, kind, id)` of a chain built in place rather than read from a heap.
@@ -257,30 +216,40 @@ impl ReferenceTable {
         kind: RefType,
         id: &Referrer,
     ) {
-        let things: Vec<Inserted> = chain.into_iter().filter_map(Inserted::of).collect();
-        self.insert_things(things, kind, id);
+        for thing in chain {
+            self.insert_offheap_thing(thing, kind, id);
+        }
     }
 
-    fn insert_things(&mut self, things: Vec<Inserted>, kind: RefType, id: &Referrer) {
-        for thing in things {
-            match thing {
-                Inserted::Node(node) => self.insert_node(node, kind, id, 1),
-                Inserted::Dist(dist) => self.insert_dist_entry(dist, kind, id, 0),
-                // `IsMatchProgBinary`: each binary once, its chains as `BIN_REF` with the
-                // binary's address as the id.
-                Inserted::MatchProg(prog, chains) => {
-                    if self.inserted_bins.contains(&prog) {
-                        continue;
-                    }
-                    let bin_id = Referrer::MatchSpec(
-                        Term::small(prog as i64).unwrap_or(Term::atom(atoms::UNDEFINED)),
-                    );
-                    for first in chains {
-                        self.insert_offheap(first, RefType::Bin, &bin_id);
-                    }
-                    self.inserted_bins.push(prog);
+    // Port of erts/emulator/beam/erl_node_tables.c (insert_offheap, header subtag switch),
+    // OTP-29.1.1.
+    fn insert_offheap_thing(&mut self, thing: OffHeapThing<'_>, kind: RefType, id: &Referrer) {
+        use crate::db::match_spec::{MatchProg, erts_match_prog_foreach_offheap};
+        match thing {
+            OffHeapThing::Magic(magic) => if let Some(dep) = magic.downcast_ref::<DistEntry>() {
+                self.insert_dist_entry(std::ptr::from_ref(dep) as usize, kind, id, 0);
+            } else if let Some(prog) = magic.downcast_ref::<MatchProg>() {
+                let binary = std::ptr::from_ref(magic) as usize;
+                if self.inserted_bins.contains(&binary) {
+                    return;
                 }
+                let bin_id = Referrer::MatchSpec(
+                    Term::small(binary as i64).expect("binary address fits in a small integer"),
+                );
+                erts_match_prog_foreach_offheap(prog, |first| {
+                    self.insert_offheap(first, RefType::Bin, &bin_id);
+                });
+                self.inserted_bins.push(binary);
+            } else if let Some(dep) = magic
+                .downcast_ref::<crate::bif_traps::TrapContext<crate::dist::ErtsDSigSendContext>>()
+                .and_then(|ctx| ctx.dist_entry_addr())
+            {
+                self.insert_dist_entry(dep, kind, id, 0);
+            },
+            OffHeapThing::External { sysname, creation } => {
+                self.insert_node((sysname, creation), kind, id, 1);
             }
+            OffHeapThing::BinRef => (),
         }
     }
 
@@ -615,23 +584,10 @@ fn setup_reference_table() -> ReferenceTable {
     }
     drop(dist_table);
 
-    let scheduler = crate::erl_process::erts_scheduler();
     // insert_ets_table.
-    scheduler.erts_db_foreach_scheduler(|data| {
-        data.ets_tables.foreach_table(|ets| {
-            let mut counts = std::collections::HashMap::new();
-            let mut dists = std::collections::HashMap::new();
-            ets.count_external_identities(&mut counts, &mut dists);
-            let id = Referrer::Ets(ets.reference_owner());
-            for (node, count) in counts {
-                table.insert_node(node, RefType::Ets, &id, count as u64);
-            }
-            for (dist, count) in dists {
-                for _ in 0..count {
-                    table.insert_dist_entry(dist, RefType::Ets, &id, 0);
-                }
-            }
-        });
+    crate::db::erts_db_foreach_table(false, |ets| {
+        let id = Referrer::Ets(ets.reference_owner());
+        ets.erts_db_foreach_offheap(|first| table.insert_offheap(first, RefType::Ets, &id));
     });
     // insert_ets_offheap_thr_prgr.
     let ets_system = Referrer::Tuple(atoms::SYSTEM, atoms::ETS);
@@ -639,7 +595,7 @@ fn setup_reference_table() -> ReferenceTable {
         table.insert_offheap(first, RefType::Ets, &ets_system);
     });
     // insert_bif_timer.
-    for (receiver, identities) in scheduler
+    for (receiver, identities) in crate::erl_process::erts_scheduler()
         .erts_debug_bif_timer_foreach(|receiver, message| (receiver, external_identities(message)))
     {
         let id = match receiver {

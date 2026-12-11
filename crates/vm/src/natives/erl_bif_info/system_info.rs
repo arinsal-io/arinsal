@@ -25,7 +25,7 @@ pub(crate) extern "C" fn system_info_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(system_info(p, selector).word())
+    system_info(p, selector)
 }
 
 /// The body of `system_info_1`: the `BIF_ARG_1 == am_*` / `ERTS_IS_ATOM_STR` chain in the C

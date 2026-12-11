@@ -107,13 +107,13 @@ fn scheduled_port_unlink_waits_for_reply_in_synchronous_mode() {
         let actual = crate::common::peer_eval_dir(&flags, &dir, &expr);
         assert_eq!(expected, actual, "+n {mode}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]
 fn port_tasks_match_erl() {
     let dir = std::env::temp_dir().join(format!("arinsal-port-tasks-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).unwrap();
     compile_driver(&dir, "sched_drv");
     compile_driver(&dir, "io_drv");
@@ -184,5 +184,5 @@ fn port_tasks_match_erl() {
         OwnedTerm::atom("true"),
         "port row executed should be nonzero"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

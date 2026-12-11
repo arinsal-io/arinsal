@@ -1,9 +1,8 @@
 //! Port of erts/emulator/beam/erl_db.c (scheduler table lists), OTP-29.1.1.
 
-use super::{DbTable, SharedTable, count_external_identities, raw};
+use super::{DbTable, SharedTable, raw};
 use arinsal_term::{Atom, HeapAlloc, Term, TermBuilder};
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -156,15 +155,15 @@ impl SchedulerTables {
         }
     }
 
-    /// Visit live tables on the owning scheduler, or while thread progress is blocked.
+    /// Visit tables on the owning scheduler, or while thread progress is blocked.
     // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_table), OTP-29.1.1.
-    pub fn foreach_table(&self, mut f: impl FnMut(&DbTable)) {
+    pub fn foreach_table(&self, alive_only: bool, mut f: impl FnMut(&DbTable)) {
         let Some(first) = self.first.read() else {
             return;
         };
         let mut table = first;
         loop {
-            if SharedTable::from_magic(table.common().btid.clone()).is_live() {
+            if !alive_only || is_table_alive(table) {
                 f(table);
             }
             table = table
@@ -197,6 +196,19 @@ impl SchedulerTables {
     }
 }
 
+// Port of erts/emulator/beam/erl_db.c (is_table_alive), OTP-29.1.1.
+fn is_table_alive(table: &DbTable) -> bool {
+    let referent = table
+        .common()
+        .btid
+        .downcast_ref::<super::TableReference>()
+        .expect("ETS tid indirection")
+        .table
+        .pointer();
+    debug_assert!(referent.is_none_or(|ptr| std::ptr::eq(ptr.as_ptr(), table)));
+    referent.is_some()
+}
+
 impl Drop for SchedulerTables {
     fn drop(&mut self) {
         self.shutdown();
@@ -215,40 +227,23 @@ impl DbTable {
         }
     }
 
-    /// Count the external pid, port, and reference terms (`counts`) and the dist entry magic
-    /// references (`dists`, by entry address) retained by this table's objects.
+    /// Visit the first entry of each off-heap chain this table owns. The caller blocks thread
+    /// progress across the table walk and its callback.
     // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_offheap), OTP-29.1.1.
-    pub(crate) fn count_external_identities(
-        &self,
-        counts: &mut HashMap<(Atom, u32), usize>,
-        dists: &mut HashMap<usize, usize>,
-    ) {
-        let table = self.read();
-        let keypos = table.keypos();
-        let offset = if self.is_tree_table() || self.is_catree_table() {
-            super::TREE_DBTERM_OFFSET
-        } else {
-            super::HASH_DBTERM_OFFSET
-        };
-        (self.common().meth.db_foreach_offheap)(&table, &mut |object| {
-            let _ = object.with_term_for_filter(keypos, offset, |term, _| {
-                count_external_identities(term, counts, dists);
-                Ok(())
-            });
-        });
+    pub(crate) fn erts_db_foreach_offheap(&self, mut func: impl FnMut(usize)) {
+        self.with_blocked_view(|table| (self.common().meth.db_foreach_offheap)(table, &mut func));
     }
 }
 
-/// `erts_db_foreach_table(func, arg, true)`: every live table of every normal scheduler's
-/// list, which may be walked only while every managed thread is blocked.
+/// Visit each normal scheduler's table list while every managed thread is blocked.
 // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_table), OTP-29.1.1.
-pub(crate) fn erts_db_foreach_table(mut f: impl FnMut(&DbTable)) {
+pub(crate) fn erts_db_foreach_table(alive_only: bool, mut f: impl FnMut(&DbTable)) {
     debug_assert!(
         arinsal_thr_progress::erts_thr_progress_is_blocking()
             || crate::erl_crash_dump::erts_is_crash_dumping()
     );
     for tables in crate::erl_process::raw::erts_sched_ets_tables() {
-        tables.foreach_table(&mut f);
+        tables.foreach_table(alive_only, &mut f);
     }
 }
 

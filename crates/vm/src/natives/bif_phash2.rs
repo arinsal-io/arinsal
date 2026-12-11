@@ -28,15 +28,9 @@ pub(crate) extern "C" fn phash2_1(
     let mut trap_state = Term::NON_VALUE;
     let hash = trapping_make_hash2(p, term, &mut trap_state);
     if trap_state == Term::NON_VALUE {
-        return crate::native_hooks::from_raw(
-            Term::make_small(i64::from(hash & ((1 << 27) - 1))).word(),
-        );
+        return Term::make_small(i64::from(hash & ((1 << 27) - 1)));
     }
-    crate::native_hooks::from_raw(trap(
-        p,
-        crate::bif_table::BIF_ERLANG_PHASH2_1,
-        &[trap_state],
-    ))
+    trap(p, crate::bif_table::BIF_ERLANG_PHASH2_1, &[trap_state])
 }
 
 /// `erlang:phash2/2`.
@@ -54,14 +48,14 @@ pub(crate) extern "C" fn phash2_2(
     let mut trap_state = Term::NON_VALUE;
     let hash = trapping_make_hash2(p, term, &mut trap_state);
     if trap_state != Term::NON_VALUE {
-        return crate::native_hooks::from_raw(trap(
+        return trap(
             p,
             crate::bif_table::BIF_ERLANG_PHASH2_2,
             &[trap_state, range_term],
-        ));
+        );
     }
     let value = if range == 0 { hash } else { hash % range };
-    crate::native_hooks::from_raw(Term::make_small(i64::from(value)).word())
+    Term::make_small(i64::from(value))
 }
 
 fn phash2_range_arg(term: Term) -> Option<u32> {
@@ -78,8 +72,8 @@ fn phash2_range_arg(term: Term) -> Option<u32> {
 // Port of erts/emulator/beam/bif.h:403-415 (BIF_TRAP1, BIF_TRAP2), OTP-29.1.1.
 #[cold]
 #[inline(never)]
-fn trap(p: &mut crate::CP<'_>, bif_number: usize, args: &[Term]) -> u64 {
+fn trap(p: &mut crate::CP<'_>, bif_number: usize, args: &[Term]) -> Term {
     let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
     super::bif::erts_bif_prep_trap(p, reg, crate::bif_table::trap_export(bif_number), args);
-    arinsal_term::THE_NON_VALUE
+    Term::NON_VALUE
 }

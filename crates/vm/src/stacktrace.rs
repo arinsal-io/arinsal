@@ -27,8 +27,7 @@ pub(crate) fn make_arglist(p: &mut crate::CP<'_>, registers: *const u64, arity: 
     let mut hp = p.heap_mut().alloc_halloc(arity * 2);
     let mut args = Term::NIL;
     for index in (0..arity).rev() {
-        let value =
-            crate::native_hooks::from_raw(crate::raw::beam_common_ffi::read_word(registers, index));
+        let value = crate::raw::beam_common_ffi::read_term(registers.cast(), index);
         args = cons_at(hp, value, args);
         hp = hp.wrapping_add(2);
     }

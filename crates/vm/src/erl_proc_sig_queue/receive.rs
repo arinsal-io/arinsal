@@ -185,15 +185,7 @@ impl crate::CP<'_> {
                 self.sig_cont_mut()
                     .convert_prepared_sig_to_msg(signal, words, traced);
                 if !traced {
-                    let (heap, _, psd) = self.rootset_mut();
-                    crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                        psd,
-                        &mut heap.abi.sig_qs,
-                        heap.abi
-                            .common
-                            .id
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                    );
+                    crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
                 }
             }
         } else {
@@ -251,15 +243,7 @@ impl crate::CP<'_> {
                     }
                 }
                 if !traced {
-                    let (heap, _, psd) = self.rootset_mut();
-                    crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(
-                        psd,
-                        &mut heap.abi.sig_qs,
-                        heap.abi
-                            .common
-                            .id
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                    );
+                    crate::natives::erts_debug::erts_chk_sys_mon_long_msgq_on(self);
                 }
             }
         }

@@ -1,10 +1,12 @@
 //! Port of erts/emulator/beam/beam_common.c (native map instructions), OTP-29.1.1.
 
-use super::{raw, set_map_error, term};
+use super::set_map_error;
 use crate::ProcessHeapHandle;
+use crate::raw::beam_common_ffi::read_term;
 use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
 use arinsal_maps::{MapError, erts_hashmap_insert, flatmap_key_cmp};
-use arinsal_term::{HeapFactory, Term, exact_eq, global_empty_tuple, raw::Tuple};
+use arinsal_term::raw::{Tuple, make_boxed};
+use arinsal_term::{HeapFactory, Term, exact_eq, global_empty_tuple};
 
 const MAP_SMALL_MAP_LIMIT: usize = 32;
 const MAP_HEADER_FLATMAP: u64 = 0x12c;
@@ -13,13 +15,12 @@ const POS_BIG_SUBTAG: u64 = 0x08;
 
 // Port of erts/emulator/beam/beam_common.c:1844-1860 (GET_TERM), OTP-29.1.1.
 #[inline(always)]
-fn get_term(data: *const u64, index: usize, reg: *const u64, stack: *const u64) -> u64 {
-    use crate::raw::beam_common_ffi::read_word;
-
-    let descriptor = read_word(data, index);
-    match descriptor & 0x0f {
-        0x03 => read_word(reg, (descriptor >> 4) as usize),
-        0x07 => read_word(stack, (descriptor >> 4) as usize),
+fn get_term(data: *const Term, index: usize, reg: *const Term, stack: *const u64) -> Term {
+    let descriptor = read_term(data, index);
+    let word = descriptor.word();
+    match word & 0x0f {
+        0x03 => read_term(reg, (word >> 4) as usize),
+        0x07 => read_term(stack.cast(), (word >> 4) as usize),
         _ => descriptor,
     }
 }
@@ -42,13 +43,13 @@ fn ensure_heap(
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_gc_new_map(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    reg: *mut Term,
     live: u64,
     n: u64,
-    data: *const u64,
-) -> u64 {
+    data: *const Term,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
+    let registers = crate::proc_create::raw::registers_at(reg.cast());
     new_map(p, registers, reg, live as usize, n as usize, data)
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcNewMapFn = erts_gc_new_map;
@@ -57,11 +58,11 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcNewMapFn = erts_gc_
 fn new_map(
     p: &mut crate::CP<'_>,
     registers: &mut SchedulerRegisters,
-    reg: *const u64,
+    reg: *const Term,
     live: usize,
     n: usize,
-    data: *const u64,
-) -> u64 {
+    data: *const Term,
+) -> Term {
     let pairs = n / 2;
     if pairs > MAP_SMALL_MAP_LIMIT {
         ensure_heap(p, registers, n, live);
@@ -71,7 +72,7 @@ fn new_map(
         // supplied n operands and valid register indexes. Each pair is now a leaf cons.
         let leaves = unsafe {
             for i in 0..n {
-                start.add(i).write(get_term(data, i, reg, stack));
+                start.add(i).write(get_term(data, i, reg, stack).word());
             }
             p.heap_mut().abi.htop = start.add(n);
             std::slice::from_raw_parts(start.cast::<[Term; 2]>(), pairs)
@@ -86,7 +87,7 @@ fn new_map(
         };
         factory.park(heap);
         factory.close(p.heap_mut());
-        return raw(map);
+        return map;
     }
 
     ensure_heap(p, registers, n + 4, live);
@@ -96,9 +97,9 @@ fn new_map(
     // Operand loads are from the live register file or the loader vector for this instruction.
     unsafe {
         let keys = if pairs == 0 {
-            raw(global_empty_tuple())
+            global_empty_tuple()
         } else {
-            let keys = thp as u64 | 2;
+            let keys = make_boxed(thp);
             thp.write((pairs as u64) << 6);
             thp = thp.add(1);
             keys
@@ -106,16 +107,16 @@ fn new_map(
         let mp = thp.add(pairs);
         mp.write(MAP_HEADER_FLATMAP);
         mp.add(1).write(pairs as u64);
-        mp.add(2).write(keys);
+        mp.add(2).write(keys.word());
         let mut mhp = mp.add(MAP_HEADER_FLATMAP_SZ);
         for i in 0..pairs {
-            thp.write(get_term(data, 2 * i, reg, stack));
+            thp.write(get_term(data, 2 * i, reg, stack).word());
             thp = thp.add(1);
-            mhp.write(get_term(data, 2 * i + 1, reg, stack));
+            mhp.write(get_term(data, 2 * i + 1, reg, stack).word());
             mhp = mhp.add(1);
         }
         p.heap_mut().abi.htop = mhp;
-        mp as u64 | 2
+        make_boxed(mp)
     }
 }
 
@@ -124,14 +125,14 @@ fn new_map(
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_gc_new_small_map_lit(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    keys_literal: u64,
+    reg: *mut Term,
+    keys_literal: Term,
     live: u64,
-    data: *const u64,
-) -> u64 {
+    data: *const Term,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
-    let n = Tuple::try_from(term(keys_literal))
+    let registers = crate::proc_create::raw::registers_at(reg.cast());
+    let n = Tuple::try_from(keys_literal)
         .expect("loader supplied a literal key tuple")
         .arity();
     ensure_heap(p, registers, n + 4, live as usize);
@@ -142,13 +143,13 @@ pub extern "C" fn erts_gc_new_small_map_lit(
     unsafe {
         mp.write(MAP_HEADER_FLATMAP);
         mp.add(1).write(n as u64);
-        mp.add(2).write(keys_literal);
+        mp.add(2).write(keys_literal.word());
         let mhp = mp.add(MAP_HEADER_FLATMAP_SZ);
         for i in 0..n {
-            mhp.add(i).write(get_term(data, i, reg, stack));
+            mhp.add(i).write(get_term(data, i, reg, stack).word());
         }
         p.heap_mut().abi.htop = mhp.add(n);
-        mp as u64 | 2
+        make_boxed(mp)
     }
 }
 
@@ -157,13 +158,13 @@ pub extern "C" fn erts_gc_new_small_map_lit(
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_gc_update_map_assoc(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    reg: *mut Term,
     live: u64,
     n: u64,
-    data: *const u64,
-) -> u64 {
+    data: *const Term,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
+    let registers = crate::proc_create::raw::registers_at(reg.cast());
     let live = live as usize;
     let n = n as usize;
     let num_updates = n / 2;
@@ -173,14 +174,13 @@ pub extern "C" fn erts_gc_update_map_assoc(
         let stack = p.heap().abi.stop;
         let mut heap = ProcessHeapHandle(p.heap_mut());
         for i in 0..num_updates {
-            let key = term(get_term(data, 2 * i, reg, stack));
-            let value = term(get_term(data, 2 * i + 1, reg, stack));
+            let key = get_term(data, 2 * i, reg, stack);
+            let value = get_term(data, 2 * i + 1, reg, stack);
             // SAFETY: the associative instruction receives a map. The branch and all
             // prior insertions select a live HAMT head.
-            map = unsafe { erts_hashmap_insert(map, key, value, false, &mut heap) }
-                .expect("associative hashmap insert accepts new keys");
+            map = unsafe { erts_hashmap_insert(map, key, value, false, &mut heap) };
         }
-        return raw(map);
+        return map;
     }
 
     // SAFETY: the flatmap tag establishes a live map and the size field is in word one.
@@ -201,14 +201,14 @@ pub extern "C" fn erts_gc_update_map_assoc(
     // cursors are committed, and the loader supplied a nonempty sorted update vector.
     unsafe {
         let old_mp = map.raw_ptr();
-        let res = mp as u64 | 2;
+        let res = make_boxed(mp);
         mp.write(MAP_HEADER_FLATMAP);
         let mut hp = mp.add(MAP_HEADER_FLATMAP_SZ);
         let tuple = hp.add(num_old + num_updates);
-        mp.add(2).write(tuple as u64 | 2);
+        mp.add(2).write(make_boxed(tuple).word());
         let mut kp = tuple.add(1);
         let mut old_vals = old_mp.add(MAP_HEADER_FLATMAP_SZ);
-        let mut old_keys = term(old_mp.add(2).read()).raw_ptr().add(1);
+        let mut old_keys = read_term(old_mp.cast(), 2).raw_ptr().add(1).cast::<Term>();
         let mut next = 0;
         let mut new_key = get_term(data, next, reg, stack);
         let mut left = num_updates;
@@ -219,10 +219,10 @@ pub extern "C" fn erts_gc_update_map_assoc(
             let order = if key == new_key {
                 0
             } else {
-                flatmap_key_cmp(term(key), term(new_key))
+                flatmap_key_cmp(key, new_key)
             };
             if order < 0 {
-                kp.write(key);
+                kp.write(key.word());
                 hp.write(old_vals.read());
                 kp = kp.add(1);
                 hp = hp.add(1);
@@ -231,15 +231,15 @@ pub extern "C" fn erts_gc_update_map_assoc(
                 num_old -= 1;
             } else {
                 let value = get_term(data, next + 1, reg, stack);
-                hp.write(value);
+                hp.write(value.word());
                 if order > 0 {
-                    kp.write(new_key);
+                    kp.write(new_key.word());
                     changed_keys = true;
                 } else {
-                    if old_vals.read() != value {
+                    if old_vals.read() != value.word() {
                         changed_values = true;
                     }
-                    kp.write(key);
+                    kp.write(key.word());
                     old_keys = old_keys.add(1);
                     old_vals = old_vals.add(1);
                     num_old -= 1;
@@ -259,13 +259,13 @@ pub extern "C" fn erts_gc_update_map_assoc(
         }
         if left > 0 {
             for i in 0..left {
-                kp.write(get_term(data, next + 2 * i, reg, stack));
-                hp.write(get_term(data, next + 2 * i + 1, reg, stack));
+                kp.write(get_term(data, next + 2 * i, reg, stack).word());
+                hp.write(get_term(data, next + 2 * i + 1, reg, stack).word());
                 kp = kp.add(1);
                 hp = hp.add(1);
             }
         } else if !changed_keys && !changed_values {
-            return raw(map);
+            return map;
         } else if !changed_keys {
             mp.add(1).write(old_mp.add(1).read());
             mp.add(2).write(old_mp.add(2).read());
@@ -277,7 +277,7 @@ pub extern "C" fn erts_gc_update_map_assoc(
             return res;
         } else {
             for i in 0..num_old {
-                kp.write(old_keys.add(i).read());
+                kp.write(old_keys.add(i).read().word());
                 hp.write(old_vals.add(i).read());
                 kp = kp.add(1);
                 hp = hp.add(1);
@@ -306,7 +306,7 @@ pub extern "C" fn erts_gc_update_map_assoc(
             );
             factory.park(heap);
             factory.close(p.heap_mut());
-            return raw(map);
+            return map;
         }
         res
     }
@@ -319,39 +319,39 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcUpdateMapAssocFn =
 #[unsafe(no_mangle)]
 pub extern "C" fn erts_gc_update_map_exact(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    reg: *mut Term,
     live: u64,
     n: u64,
-    data: *const u64,
-) -> u64 {
+    data: *const Term,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(reg);
+    let registers = crate::proc_create::raw::registers_at(reg.cast());
     let live = live as usize;
     let mut left = n as usize / 2;
     let mut map = registers.x_reg_array[live];
     if !map.is_flatmap() {
         if !map.is_hashmap_head() {
-            return set_map_error(p, MapError::Badmap(map)).tagged_word();
+            return set_map_error(p, MapError::Badmap(map));
         }
         let stack = p.heap().abi.stop;
         let mut heap = ProcessHeapHandle(p.heap_mut());
         for i in 0..left {
-            let key = term(get_term(data, 2 * i, reg, stack));
-            let value = term(get_term(data, 2 * i + 1, reg, stack));
+            let key = get_term(data, 2 * i, reg, stack);
+            let value = get_term(data, 2 * i + 1, reg, stack);
             // SAFETY: we checked the HAMT head tag, and a successful update preserves it.
-            match unsafe { erts_hashmap_insert(map, key, value, true, &mut heap) } {
-                Ok(updated) => map = updated,
-                Err(error) => return set_map_error(p, error).tagged_word(),
+            map = unsafe { erts_hashmap_insert(map, key, value, true, &mut heap) };
+            if map.is_non_value() {
+                return set_map_error(p, MapError::Badkey(key));
             }
         }
-        return raw(map);
+        return map;
     }
 
     // SAFETY: the flatmap tag establishes a live map and the size field is in word one.
     let num_old = unsafe { map.raw_ptr().add(1).read() as usize };
     if num_old == 0 {
-        let key = term(get_term(data, 0, reg, p.heap().abi.stop));
-        return set_map_error(p, MapError::Badkey(key)).tagged_word();
+        let key = get_term(data, 0, reg, p.heap().abi.stop);
+        return set_map_error(p, MapError::Badkey(key));
     }
     let need = num_old + MAP_HEADER_FLATMAP_SZ;
     if p.heap().words_left() < need {
@@ -365,42 +365,42 @@ pub extern "C" fn erts_gc_update_map_exact(
     // rooted the original map and live operands, and none of these writes can trigger GC.
     unsafe {
         let old_mp = map.raw_ptr();
-        let keys = old_mp.add(2).read();
-        let old_keys = term(keys).raw_ptr().add(1);
+        let keys = read_term(old_mp.cast(), 2);
+        let old_keys = keys.raw_ptr().add(1).cast::<Term>();
         let old_vals = old_mp.add(MAP_HEADER_FLATMAP_SZ);
         mp.write(MAP_HEADER_FLATMAP);
         mp.add(1).write(num_old as u64);
-        mp.add(2).write(keys);
+        mp.add(2).write(keys.word());
         let hp = mp.add(MAP_HEADER_FLATMAP_SZ);
         let mut next = 0;
-        let mut new_key = term(get_term(data, next, reg, stack));
+        let mut new_key = get_term(data, next, reg, stack);
         let mut changed = false;
         for i in 0..num_old {
             let old_value = old_vals.add(i).read();
-            if !exact_eq(term(old_keys.add(i).read()), new_key) {
+            if !exact_eq(old_keys.add(i).read(), new_key) {
                 hp.add(i).write(old_value);
             } else {
                 let value = get_term(data, next + 1, reg, stack);
-                hp.add(i).write(value);
-                if value != old_value {
+                hp.add(i).write(value.word());
+                if value.word() != old_value {
                     changed = true;
                 }
                 left -= 1;
                 if left == 0 {
                     if !changed {
-                        return raw(map);
+                        return map;
                     }
                     for j in i + 1..num_old {
                         hp.add(j).write(old_vals.add(j).read());
                     }
                     p.heap_mut().abi.htop = hp.add(num_old);
-                    return mp as u64 | 2;
+                    return make_boxed(mp);
                 }
                 next += 2;
-                new_key = term(get_term(data, next, reg, stack));
+                new_key = get_term(data, next, reg, stack);
             }
         }
-        set_map_error(p, MapError::Badkey(new_key)).tagged_word()
+        set_map_error(p, MapError::Badkey(new_key))
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsGcUpdateMapExactFn =

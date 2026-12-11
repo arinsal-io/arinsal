@@ -1,5 +1,8 @@
 //! Port of erts/emulator/beam/copy.c, OTP-29.1.1.
-use crate::heap::{ErlOffHeap, link_magic_thing, link_node_thing, load, store};
+use super::{OffHeapHeader, load_at as load, store_at as store};
+use crate::heap::{
+    ErlOffHeap, OffHeapKind, OffHeapThing, link_magic_thing, link_node_thing, off_heap_node_kind,
+};
 use crate::literal::LiteralAreas;
 use crate::raw::DEF_WSTACK_SIZE;
 use crate::raw::estack::{DEF_EQUEUE_SIZE, ErtsEQueue, ErtsEStack, InfoArray};
@@ -8,7 +11,7 @@ use crate::{
     Node, RECORD, REF, SUB_BITS, Term, size_object,
 };
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 
 /// Take a count on the Binary behind a BinRef and return its header, flags and overhead.
 ///
@@ -192,6 +195,32 @@ fn align_offheap(head: usize, temporary: &mut [u64; 3]) -> usize {
     temporary.as_ptr() as usize
 }
 
+/// Visit each off-heap entry, including entries in a compressed ETS row. The caller blocks
+/// thread progress so the list and the references it owns stay live during the walk.
+// Port of erts/emulator/beam/erl_node_tables.c (insert_offheap), OTP-29.1.1.
+pub fn erts_debug_foreach_off_heap(mut head: usize, mut visit: impl FnMut(OffHeapThing<'_>)) {
+    while head != 0 {
+        let mut temporary = [0; 3];
+        let aligned = align_offheap(head, &mut temporary);
+        let header = OffHeapHeader::at(aligned);
+        match off_heap_node_kind(aligned) {
+            OffHeapKind::Magic => {
+                let owner = ManuallyDrop::new(crate::MagicBin::thing_owner(header.opaque(), false));
+                visit(OffHeapThing::Magic(&owner));
+            }
+            OffHeapKind::Node => {
+                let referenced = ManuallyDrop::new(Node::from_raw(header.opaque()));
+                visit(OffHeapThing::External {
+                    sysname: referenced.sysname(),
+                    creation: referenced.creation(),
+                });
+            }
+            OffHeapKind::BinRef => visit(OffHeapThing::BinRef),
+        }
+        head = header.next();
+    }
+}
+
 /// Release a compressed DbTerm's off-heap chain, including unaligned list entries.
 ///
 /// # Safety
@@ -201,7 +230,7 @@ pub unsafe fn cleanup_off_heap_comp(mut head: usize) {
     while head != 0 {
         let mut temporary = [0; 3];
         let aligned = align_offheap(head, &mut temporary);
-        head = load((aligned as *const u64).wrapping_add(2)) as usize;
+        head = OffHeapHeader::at(aligned).next();
         crate::gc::release_off_heap_node(aligned);
     }
 }
@@ -401,10 +430,10 @@ pub unsafe fn copy_ets_element_into<H: HeapAlloc + ?Sized>(
     }
     let start = *hpp;
     let copy = if let Some((head, tail)) = immediate_head(root) {
-        crate::heap::store(start, head.0);
+        store(start, head.0);
         *hpp = start.wrapping_add(2);
         let tail = copy_struct_x(tail, hpp, size - 2, off_heap, None);
-        crate::heap::store(start.wrapping_add(1), tail.0);
+        store(start.wrapping_add(1), tail.0);
         Term::from_ptr(start, 1)
     } else {
         copy_struct_x(root, hpp, size, off_heap, None)

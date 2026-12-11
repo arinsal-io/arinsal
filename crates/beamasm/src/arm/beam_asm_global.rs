@@ -9,7 +9,7 @@
 //! but never bound and never referenced is harmless; a referenced one makes the build fail.
 
 use arinsal_a64::{
-    buf::{CodeBuffer, Label},
+    buf::{CodeBuffer, Label, Logger},
     enc::{Cond, Emitter, EncodeError, Gpr, Shift, Shifted},
     exec::{CodeMemory, ExecError},
 };
@@ -233,7 +233,14 @@ impl BeamGlobalAssembler {
     // BeamGlobalAssembler, the emit_* list and the codegen that follows), OTP-29.1.1.
     pub fn new(offsets: ProcessOffsets) -> Result<Self, ExecError> {
         let mut code = CodeBuffer::new();
-        let labels = GLOBAL_LABELS.iter().map(|_| code.new_label()).collect();
+        if arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed) {
+            // `BeamAssembler("beam_asm_global")` attaches the logger before declaring labels.
+            code.set_logger(Logger::file("beam_asm_global.asm"));
+        }
+        let labels = GLOBAL_LABELS
+            .iter()
+            .map(|label| code.new_named_label(format!("global::{}", label.erts_name())))
+            .collect();
         let mut ga = Self {
             code,
             labels,
@@ -287,7 +294,8 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp (BeamGlobalAssembler::
     // BeamGlobalAssembler, from `codegen`), OTP-29.1.1.
     fn codegen(&mut self) -> Result<(), ExecError> {
-        let (mut words, table) = std::mem::take(&mut self.code)
+        let (mut words, table) = self
+            .code
             .finish_with_labels()
             // ERTS_ASSERT (beam_jit_common.cpp:92-93, BeamAssemblerCommon::codegen).
             .unwrap_or_else(|error| panic!("Could not flatten code: {error}"));
@@ -300,6 +308,12 @@ impl BeamGlobalAssembler {
                 *chunk = word.to_le_bytes();
             }
         })?;
+        // BeamAssemblerCommon::codegen prints the size to its FileLogger in DEBUG builds.
+        if cfg!(debug_assertions)
+            && let Some(logger @ Logger::File(_)) = self.code.logger_mut()
+        {
+            logger.log(&format!("; CODE_SIZE: {size}\n"));
+        }
         self.ptrs = self
             .labels
             .iter()

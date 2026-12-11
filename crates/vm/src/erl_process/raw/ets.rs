@@ -12,16 +12,6 @@ impl Scheduler {
             .map(|esdp| esdp.registers.ets_tables.table_count())
             .sum()
     }
-
-    /// Visit normal schedulers to traverse their ETS lists with thread progress blocked.
-    // Port of erts/emulator/beam/erl_db.c (erts_db_foreach_table), OTP-29.1.1.
-    pub fn erts_db_foreach_scheduler(&self, mut f: impl FnMut(&crate::process::SchedulerData)) {
-        self.with_thread_progress_blocked(|| {
-            for esdp in erts_normal_schedulers() {
-                f(&esdp.registers);
-            }
-        });
-    }
 }
 
 /// `ERTS_SCHEDULER_IX(ix)->u.ets_tables` of every normal scheduler, in index order.

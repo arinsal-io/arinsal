@@ -1815,7 +1815,7 @@ impl<I: MonitorDataPart, O: MonitorDataPart, S> Monitor<I, O, S> {
         debug_assert!(target.view().is_target());
         debug_assert_eq!(node_to_main(origin.node), node_to_main(target.node));
         let origin = origin.into_node();
-        let _ = target.into_node();
+        std::mem::forget(target);
         raw::release_monitor::<I, O, S>(origin, 2);
     }
 }
@@ -3066,8 +3066,7 @@ impl Link {
                 kind | flags,
             ),
             unlinking: 0,
-        })
-        .expect("fixed-size link allocation");
+        });
         // The handle takes over the block; `Drop for Link` frees it.
         let main = NonNull::from(&*data);
         std::mem::forget(data);
@@ -3115,7 +3114,7 @@ impl Link {
     pub fn release_both(first: Self, second: Self) {
         debug_assert_eq!(node_to_main(first.node), node_to_main(second.node));
         let node = first.into_node();
-        let _ = second.into_node();
+        std::mem::forget(second);
         if node_flags(node) & node_flag::EXTENDED != 0 {
             elink_release(node, 2);
         } else {

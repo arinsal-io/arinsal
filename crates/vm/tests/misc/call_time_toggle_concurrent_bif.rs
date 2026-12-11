@@ -5,6 +5,7 @@
 use arinsal_difftest::RefErl;
 use arinsal_difftest::child::ChildExt as _;
 use arinsal_difftest::child::CommandExt as _;
+use similar_asserts::assert_eq;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -58,8 +59,8 @@ fn run_arinsal(directory: &Path) -> std::process::Output {
             return child.wait_with_output_polled().expect("read child output");
         }
         if started.elapsed() >= Duration::from_secs(120) {
-            let _ = child.kill();
-            let _ = child.wait_polled();
+            drop(child.kill());
+            drop(child.wait_polled());
             panic!("arinsal did not finish within 120 seconds");
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -76,7 +77,7 @@ fn toggling_a_bif_trace_pattern_while_other_schedulers_call_it_does_not_crash() 
     std::fs::create_dir_all(&directory).expect("create temporary code path");
     std::fs::write(directory.join(format!("{MODULE}.beam")), beam).expect("write fixture BEAM");
     let output = run_arinsal(&directory);
-    let _ = std::fs::remove_dir_all(&directory);
+    drop(std::fs::remove_dir_all(&directory));
     assert!(
         output.status.success(),
         "arinsal failed ({:?}): {}",

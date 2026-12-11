@@ -6,6 +6,7 @@
 
 use arinsal_difftest::child::ChildExt as _;
 use arinsal_difftest::child::CommandExt as _;
+use similar_asserts::assert_eq;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -25,8 +26,8 @@ fn run(program: &Path, dump: &Path, eval: &str) -> (bool, String) {
     let started = Instant::now();
     while child.try_wait().expect("wait").is_none() {
         if started.elapsed() > Duration::from_secs(120) {
-            let _ = child.kill();
-            let _ = child.wait_polled();
+            drop(child.kill());
+            drop(child.wait_polled());
             panic!("{} did not finish", program.display());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -49,7 +50,7 @@ fn both(eval: &str, f: impl Fn(&Path, &Path) -> String) {
     let arinsal = crate::common::arinsal_binary()
         .expect("arinsal binary not found; run `cargo build -p arinsal_erl_main`");
     let actual = f(&arinsal, &dir.join("arinsal.dump"));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     assert_eq!(actual, expected, "eval={eval}");
 }
 
@@ -128,5 +129,5 @@ fn failed_nif_init_taints_before_the_call_matches_erl() {
                 .join("\n")
         });
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }

@@ -19,7 +19,7 @@ use crate::erl_process::process_lock::{
 };
 use crate::monitor_link::node_type;
 use crate::proc_create::ProcessMonitor;
-use crate::process::{Message, MessageNode};
+use crate::process::Message;
 
 mod raw;
 pub(crate) use raw::{activate, release};
@@ -165,51 +165,20 @@ pub(crate) fn erts_proc_sig_send_sync_suspend(
         crate::erl_proc_sig_queue::elevate_sig_handling_prio(p.as_ptr(), target, None);
     } else {
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
-        let (_, reply) = prepare_sync_reply(
-            node.expect("rejected sync-suspend request"),
-            from,
-            |asynchronous| {
-                Some(Term::atom(if asynchronous {
-                    arinsal_term::atoms::BADARG
-                } else {
-                    arinsal_term::atoms::EXITED
-                }))
-            },
+        let (mut reply, _, asynchronous) =
+            Message::prepare_sync_suspend_reply(node.expect("rejected sync-suspend request"));
+        Message::patch_sync_suspend_reply(
+            &mut reply,
+            Term::atom(if asynchronous {
+                arinsal_term::atoms::BADARG
+            } else {
+                arinsal_term::atoms::EXITED
+            }),
         );
+        reply.set_from(from);
         p.proc_ptr()
             .erts_queue_proc_message(crate::ERTS_PROC_LOCK_MAIN, from, reply, None, None);
     }
-}
-
-/// Convert an already prepared sync request to its reply without moving its fragment.
-pub(crate) fn sync_reply_node(node: MessageNode, from: Term, state: u32) -> (Pid, MessageNode) {
-    prepare_sync_reply(node, from, |asynchronous| {
-        let atom = if state & psflg::EXITING != 0 {
-            if asynchronous { "exited" } else { "badarg" }
-        } else if state & psflg::SUSPENDED == 0 {
-            if asynchronous {
-                "not_suspended"
-            } else {
-                "internal_error"
-            }
-        } else {
-            return None;
-        };
-        Some(crate::atom_cache::put(atom))
-    })
-}
-
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:5480 (sync_suspend_reply), OTP-29.1.1.
-fn prepare_sync_reply(
-    mut node: MessageNode,
-    from: Term,
-    result: impl FnOnce(bool) -> Option<Term>,
-) -> (Pid, MessageNode) {
-    let (message, requester) = Message::sync_suspend_data(&mut node, result);
-    node.set_from(from);
-    let mut reply = crate::process::prepared_into_message(node, message);
-    reply.clear_next();
-    (requester, reply)
 }
 
 /// `resume_process_1` (erl_process.c:9181): drops one suspend of `target` this process holds.

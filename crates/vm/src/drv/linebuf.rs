@@ -2,7 +2,7 @@
 //! Port of erts/emulator/beam/io.c:176,3138-3300 (`LineBuf`, `allocate_linebuf`,
 //! `resize_linebuf`, `read_linebuf`, `flush_linebuf`) and `erl_port.h:86-93`, OTP-29.1.1.
 
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem, erts_realloc_enomem};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
 
 const MAIN: u8 = 0;
 const FULL: u8 = 1;
@@ -45,8 +45,7 @@ impl LineBuf {
         let ovsiz = bufsiz.min(LINEBUF_INITIAL);
         let bytes = LINEBUF_STRUCT_SIZE + ovsiz;
         let words = bytes.div_ceil(std::mem::size_of::<u64>());
-        let block = AllocBlock::new(ErtsAlcType::LINEBUF, words)
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::LINEBUF, bytes));
+        let block = AllocBlock::new(ErtsAlcType::LINEBUF, words);
         LineBuf {
             bufsiz,
             ovlen: 0,
@@ -67,9 +66,7 @@ impl LineBuf {
         let newsiz = self.ovsiz.saturating_mul(2).min(self.bufsiz);
         let bytes = LINEBUF_STRUCT_SIZE + newsiz;
         let words = bytes.div_ceil(std::mem::size_of::<u64>());
-        self.block
-            .realloc(words)
-            .unwrap_or_else(|_| erts_realloc_enomem(ErtsAlcType::LINEBUF, bytes));
+        self.block.realloc(words);
         self.ovsiz = newsiz;
     }
 

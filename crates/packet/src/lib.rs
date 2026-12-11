@@ -9,7 +9,7 @@ pub use parser::{
     UriType, packet_get_body, packet_get_length, packet_parse,
 };
 
-use arinsal_term::erl_bits::with_binary_bytes;
+use arinsal_term::erl_bits::with_aligned_bytes;
 use arinsal_term::erl_term::{for_each_list_term, tuple_pair};
 use arinsal_term::{HeapAlloc, Node, Term, TermBuilder, atoms, global_atoms};
 
@@ -306,24 +306,9 @@ pub fn decode_packet_on<H: HeapAlloc + ?Sized>(
     };
     let opts = options(opts, ty).ok_or(DecodePacketError::Badarg)?;
     let mut heap = Heap(heap);
-    with_binary_bytes(data, |view| {
-        if view.bit_len() % 8 != 0 {
-            return None;
-        }
-        // erts_get_aligned_binary_bytes: an unaligned argument is copied.
-        let (first, length) = (view.start_bit() / 8, view.bit_len() / 8);
-        let aligned_copy;
-        let aligned = if view.start_bit() % 8 == 0 {
-            &view.bytes()[first..first + length]
-        } else {
-            let mut bytes = vec![0_u8; length];
-            copy_bitstring_bytes(&mut bytes, view.bytes(), view.start_bit());
-            aligned_copy = bytes;
-            &aligned_copy[..]
-        };
-        Some(decode_aligned(&mut heap, ty, opts, data, aligned))
+    with_aligned_bytes(data, |aligned| {
+        decode_aligned(&mut heap, ty, opts, data, aligned)
     })
-    .ok_or(DecodePacketError::Badarg)?
     .ok_or(DecodePacketError::Badarg)
 }
 
@@ -380,16 +365,4 @@ fn decode_aligned<H: HeapAlloc + ?Sized>(
         .sub_binary_bif(orig, packet_sz * 8, (aligned.len() - packet_sz) * 8)
         .expect("HAlloc");
     TermBuilder::new(pca.heap).tuple3(Term::atom(atoms::OK), res, rest)
-}
-
-/// Copy `out.len()` whole bytes starting at bit `start_bit` of `source`.
-fn copy_bitstring_bytes(out: &mut [u8], source: &[u8], start_bit: usize) {
-    let (first, shift) = (start_bit / 8, start_bit % 8);
-    for (index, byte) in out.iter_mut().enumerate() {
-        let high = source[first + index] << shift;
-        let low = source
-            .get(first + index + 1)
-            .map_or(0, |next| next >> (8 - shift));
-        *byte = high | low;
-    }
 }

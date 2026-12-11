@@ -1,8 +1,64 @@
 //! In-place multiplication of the little-endian digits stored in boxed integers, and the
 //! conversions between bignum digits and doubles that term comparison and arithmetic share.
 
-use crate::heap::{load, store};
+// Port of erts/emulator/beam/big.c, OTP-29.1.1.
+use super::{load_at as load, store_at as store};
+use crate::{MAX_SMALL, NEG_BIG, POS_BIG, Term};
 use arinsal_alloc::typed::{AllocBlock, ErtsAlcType};
+
+// Port of erts/emulator/beam/big.c (big_norm), OTP-29.1.1.
+#[inline]
+pub(crate) fn small_from_digits(
+    digits: *const u64,
+    digit_count: usize,
+    negative: bool,
+) -> Option<Term> {
+    if digit_count != 1 {
+        return None;
+    }
+    let magnitude = load(digits);
+    let small_limit = MAX_SMALL as u64 + u64::from(negative);
+    if magnitude <= small_limit {
+        let value = if negative {
+            -(magnitude as i64)
+        } else {
+            magnitude as i64
+        };
+        Some(Term::make_small(value))
+    } else {
+        None
+    }
+}
+
+// Port of erts/emulator/beam/big.c (big_norm), OTP-29.1.1.
+pub(crate) fn normalized_integer_at(
+    header: *mut u64,
+    digits: *mut u64,
+    mut digit_count: usize,
+    negative: bool,
+) -> (Term, usize) {
+    while digit_count > 1 && load(digits.wrapping_add(digit_count - 1)) == 0 {
+        digit_count -= 1;
+    }
+    if let Some(small) = small_from_digits(digits, digit_count, negative) {
+        (small, 0)
+    } else {
+        (
+            finish_result(header, digit_count, negative),
+            digit_count + 1,
+        )
+    }
+}
+
+// Port of erts/emulator/beam/big.c (big_norm: header and make_big), OTP-29.1.1.
+#[inline(always)]
+pub(crate) fn finish_result(header: *mut u64, digits: usize, negative: bool) -> Term {
+    store(
+        header,
+        ((digits as u64) << 6) | if negative { NEG_BIG } else { POS_BIG },
+    );
+    Term::from_ptr(header, 2)
+}
 
 #[derive(Clone, Copy)]
 struct Digits {
@@ -432,8 +488,7 @@ fn i_mul_karatsuba(x: Digits, y: Digits, r: *mut u64) -> usize {
     low_y = low_y.subslice(0, low_y_len);
 
     let scratch_words = 4 * m + 1;
-    let mut scratch = AllocBlock::new(ErtsAlcType::TMP, scratch_words)
-        .expect("ERTS bignum scratch allocation failed");
+    let mut scratch = AllocBlock::new(ErtsAlcType::TMP, scratch_words);
     let scratch = scratch.as_mut_ptr();
     let z1 = scratch;
     let diff0 = scratch.wrapping_add(1);

@@ -110,7 +110,7 @@ pub(crate) fn erl_once(module: &str, source: &str, expr: &str) -> Option<arinsal
     } else {
         None
     };
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     result
 }
 
@@ -126,7 +126,7 @@ pub(crate) fn arinsal_once(module: &str, beam: &[u8], expr: &str) -> arinsal_etf
     std::fs::create_dir_all(&dir).expect("create one-shot code dir");
     std::fs::write(dir.join(format!("{module}.beam")), beam).expect("write beam");
     let result = eval_once(&cli, &[], &dir, expr);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     result.unwrap_or_else(|| panic!("arinsal one-shot failed for {expr}"))
 }
 
@@ -173,7 +173,7 @@ pub(crate) fn erl_beam(module: &str, source: &str) -> Option<Vec<u8>> {
     } else {
         None
     };
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     beam
 }
 
@@ -295,7 +295,7 @@ pub(crate) fn erl_peer_eval(
         std::fs::write(dir.join(format!("{module}.beam")), beam).ok()?;
     }
     let result = eval_once(std::path::Path::new("erl"), flags, &dir, expr);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     result
 }
 
@@ -319,7 +319,7 @@ pub(crate) fn peer_eval(flags: &[&str], beams: &[&[u8]], expr: &str) -> arinsal_
         std::fs::write(dir.join(format!("{module}.beam")), beam).expect("write beam");
     }
     let result = eval_once(&cli, flags, &dir, expr);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     result.unwrap_or_else(|| panic!("arinsal peer failed for {expr}"))
 }
 

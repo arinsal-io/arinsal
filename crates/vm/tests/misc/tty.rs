@@ -222,8 +222,8 @@ fn erl_term(stdin: &[u8], body: &str) -> OwnedTerm {
     child.stdin.take().unwrap().write_all(stdin).unwrap();
     let output = child.wait_with_output_polled().unwrap();
     let bytes = fs::read(&path).unwrap_or_default();
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_file("erl_crash.dump");
+    drop(fs::remove_file(&path));
+    drop(fs::remove_file("erl_crash.dump"));
     assert!(
         output.status.success(),
         "erl failed: {}\n{}",
@@ -243,7 +243,7 @@ fn erl_stdout(stdin: &[u8], body: &str) -> Vec<u8> {
         .unwrap();
     child.stdin.take().unwrap().write_all(stdin).unwrap();
     let output = child.wait_with_output_polled().unwrap();
-    let _ = fs::remove_file("erl_crash.dump");
+    drop(fs::remove_file("erl_crash.dump"));
     assert!(
         output.status.success(),
         "erl failed: {}",
@@ -338,14 +338,14 @@ fn isatty_on_pipes_matches_erl() {
         .stderr(Stdio::piped())
         .output_polled()
         .unwrap();
-    let _ = fs::remove_file("erl_crash.dump");
+    drop(fs::remove_file("erl_crash.dump"));
     assert!(
         output.status.success(),
         "isatty erl: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let expected = decode(&fs::read(&path).unwrap()).unwrap();
-    let _ = fs::remove_file(&path);
+    drop(fs::remove_file(&path));
     let (in_r, _in_w) = pipe();
     let (_out_r, out_w) = pipe();
     let (_err_r, err_w) = pipe();
@@ -528,14 +528,14 @@ fn termcap_wrappers_match_erl() {
         .stderr(Stdio::piped())
         .output_polled()
         .unwrap();
-    let _ = fs::remove_file("erl_crash.dump");
+    drop(fs::remove_file("erl_crash.dump"));
     assert!(
         output.status.success(),
         "termcap erl: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let expected = decode(&fs::read(&path).unwrap()).unwrap();
-    let _ = fs::remove_file(&path);
+    drop(fs::remove_file(&path));
     // SAFETY: this test holds STDIO and is the only one publishing TERM.
     unsafe { std::env::set_var("TERM", term) };
     let actual = scheduled("termcap");

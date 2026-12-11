@@ -84,11 +84,8 @@ pub(crate) extern "C" fn statistics_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| statistics(p, esdp, selector))
-            .expect("statistics runs on a scheduler")
-            .word(),
-    )
+    crate::erts_proc_sched_data(p, |p, esdp| statistics(p, esdp, selector))
+        .expect("statistics runs on a scheduler")
 }
 
 /// The `BIF_ARG_1 == am_*` chain of `statistics_1`, in the C order.
@@ -207,7 +204,7 @@ fn gather_histograms_helper(
         crate::natives::erl_alloc::alloc_info::ErtsIRefStorage,
     ) -> i64,
     allow_zero_width: bool,
-) -> u64 {
+) -> Term {
     // ERTS_ALC_A_MIN (sys_alloc) ..= ERTS_ALC_A_MAX (test_alloc).
     const ALL_ALLOCATORS: [&str; 12] = [
         "sys_alloc",
@@ -235,14 +232,14 @@ fn gather_histograms_helper(
         ],
     )) = crate::natives::raw::tuple_prefix::<6>(arg_tuple)
     else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
     let Some(&allocator) = alloc_term
         .as_atom()
         .and_then(|atom| global_atoms().text(atom))
         .and_then(|name| ALL_ALLOCATORS.iter().find(|&&candidate| candidate == name))
     else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
     let (Some(aux_id), Some(width), Some(start), Some(flags)) = (
         arinsal_arith::big::to_i64(aux_term),
@@ -250,15 +247,15 @@ fn gather_histograms_helper(
         arinsal_arith::big::to_i64(start_term),
         arinsal_arith::big::to_i64(flags_term),
     ) else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
     let no_aux = i64::from(arinsal_erts_process::ssi::erts_no_aux_work_threads());
     let min_width = if allow_zero_width { 0 } else { 1 };
     if aux_id < 0 || aux_id >= no_aux || !(min_width..=32).contains(&width) || start < 1 {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     }
     let Some(iref) = crate::natives::erl_alloc::alloc_info::ErtsIRefStorage::save(reference) else {
-        return bif_badarg(c_p).tagged_word();
+        return bif_badarg(c_p);
     };
     let msg_count = gather(
         allocator,
@@ -268,7 +265,7 @@ fn gather_histograms_helper(
         flags,
         iref,
     );
-    Term::make_small(msg_count).word()
+    Term::make_small(msg_count)
 }
 
 /// `erts_internal:gather_alloc_histograms/1` invokes the allocator histogram gather callback.
@@ -279,12 +276,12 @@ pub(crate) extern "C" fn erts_internal_gather_alloc_histograms_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let [request] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(gather_histograms_helper(
+    gather_histograms_helper(
         c_p,
         request,
         crate::natives::erts_debug::erts_alcu_gather_alloc_histograms,
         false,
-    ))
+    )
 }
 
 /// `erts_internal:gather_carrier_info/1` invokes the carrier info gather callback.
@@ -295,12 +292,12 @@ pub(crate) extern "C" fn erts_internal_gather_carrier_info_1(
     _i: ErtsCodePtr,
 ) -> Term {
     let [request] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(gather_histograms_helper(
+    gather_histograms_helper(
         c_p,
         request,
         crate::natives::erts_debug::erts_alcu_gather_carrier_info,
         true,
-    ))
+    )
 }
 
 /// `is_process_alive_trap`: `erts_export_put(am_erts_internal, am_is_process_alive, 1)`, the
@@ -404,9 +401,7 @@ pub(crate) extern "C" fn is_process_alive_1(
                 .id
                 .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(
-                atoms::TRUE,
-            )));
+            return Term::atom(atoms::TRUE);
         }
         // erts_proc_lookup_raw, then `rp->state`: an exiting process or one with signals in
         // its queue traps to `is_process_alive_trap`, which orders the answer after them.
@@ -417,7 +412,7 @@ pub(crate) extern "C" fn is_process_alive_1(
         let result = match found {
             None => atoms::FALSE,
             Some(true) => atoms::TRUE,
-            Some(false) => return crate::native_hooks::from_raw(alive_trap_return(p, arg)),
+            Some(false) => return alive_trap_return(p, arg),
         };
         // ERTS_PROC_HAS_INCOMING_SIGNALS(BIF_P): signals from the inspected process to us must
         // be handled before the answer.
@@ -431,17 +426,13 @@ pub(crate) extern "C" fn is_process_alive_1(
             & (crate::psflg::SIG_Q | crate::psflg::SIG_IN_Q)
             != 0;
         if incoming {
-            return crate::native_hooks::from_raw(handle_alive_signals_return(
-                p,
-                arg,
-                Term::atom(result),
-            ));
+            return handle_alive_signals_return(p, arg, Term::atom(result));
         }
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(result)));
+        return Term::atom(result);
     }
     // is_external_pid of this node's old incarnation: `am_false`.
     if is_this_node_external_pid(arg) {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
+        return Term::atom(atoms::FALSE);
     }
     bif_badarg(c_p)
 }
@@ -462,15 +453,15 @@ fn is_this_node_external_pid(term: Term) -> bool {
 #[cold]
 #[inline(never)]
 // Port of erts/emulator/beam/erl_bif_info.c (is_process_alive_trap), OTP-29.1.1.
-fn alive_trap_return(p: &mut crate::CP<'_>, pid: Term) -> u64 {
-    bif_trap_export(p, is_process_alive_trap_export(), &[pid]).tagged_word()
+fn alive_trap_return(p: &mut crate::CP<'_>, pid: Term) -> Term {
+    bif_trap_export(p, is_process_alive_trap_export(), &[pid])
 }
 
 #[cold]
 #[inline(never)]
 // Port of erts/emulator/beam/erl_bif_info.c (ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN), OTP-29.1.1.
-fn handle_alive_signals_return(p: &mut crate::CP<'_>, pid: Term, result: Term) -> u64 {
-    crate::natives::bif::handle_signals_from_return(p, pid, result).word()
+fn handle_alive_signals_return(p: &mut crate::CP<'_>, pid: Term, result: Term) -> Term {
+    crate::natives::bif::handle_signals_from_return(p, pid, result)
 }
 
 /// `process_info/2`.
@@ -482,9 +473,7 @@ pub(crate) extern "C" fn process_info_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [pid, item] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(
-        crate::natives::proc::process_info_call(p, pid, Some(item)).word(),
-    )
+    crate::natives::proc::process_info_call(p, pid, Some(item))
 }
 
 /// `fun_info/2`: `{What, Value}` for one item of a fun.
@@ -556,9 +545,7 @@ pub(crate) extern "C" fn fun_info_2(
                     arinsal_term::cons_at(hp, crate::natives::raw::fun_env_at(funp, index), list);
                 hp = hp.wrapping_add(2);
             }
-            return crate::native_hooks::from_raw(
-                arinsal_term::tuple2_at(hp, what, list).tagged_word(),
-            );
+            return arinsal_term::tuple2_at(hp, what, list);
         }
         KEY_REFC => {
             if local {
@@ -574,7 +561,7 @@ pub(crate) extern "C" fn fun_info_2(
         },
         _ => return crate::natives::bif::bif_badarg(c_p),
     };
-    crate::native_hooks::from_raw(p.heap_mut().halloc_tuple2(what, value).tagged_word())
+    p.heap_mut().halloc_tuple2(what, value)
 }
 
 /// `fun_info_mfa/1`: `{Module, Function, Arity}` of a fun.
@@ -603,9 +590,7 @@ pub(crate) extern "C" fn fun_info_mfa_1(
         (mfa.module, mfa.function)
     };
     let arity = Term::small(i64::from(crate::natives::raw::fun_arity_from(funp))).unwrap();
-    crate::native_hooks::from_raw(crate::native_hooks::raw(arinsal_term::tuple3_at(
-        hp, module, name, arity,
-    )))
+    arinsal_term::tuple3_at(hp, module, name, arity)
 }
 
 /// `process_info/1`: `process_info_bif` with `pi_1_keys_list`.
@@ -617,7 +602,7 @@ pub(crate) extern "C" fn process_info_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [pid] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(crate::natives::proc::process_info_call(p, pid, None).word())
+    crate::natives::proc::process_info_call(p, pid, None)
 }
 
 /// `erts_internal:is_process_alive/2`.
@@ -632,13 +617,10 @@ pub(crate) extern "C" fn erts_internal_is_process_alive_2(
     if Pid::from_term(pid).is_none() || reference.local_ref_numbers().is_none() {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| {
-            crate::signals::is_process_alive_2(p, esdp, pid, reference)
-        })
-        .expect("is_process_alive runs on a scheduler")
-        .word(),
-    )
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        crate::signals::is_process_alive_2(p, esdp, pid, reference)
+    })
+    .expect("is_process_alive runs on a scheduler")
 }
 
 /// `get_module_info/1`.
@@ -650,7 +632,7 @@ pub(crate) extern "C" fn get_module_info_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(crate::natives::code::module_info(p, &args).word())
+    crate::natives::code::module_info(p, &args)
 }
 
 /// `get_module_info/2`.
@@ -662,7 +644,7 @@ pub(crate) extern "C" fn get_module_info_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(crate::natives::code::module_info(p, &args).word())
+    crate::natives::code::module_info(p, &args)
 }
 
 /// `erts_internal:is_system_process/1`.
@@ -677,14 +659,10 @@ pub(crate) extern "C" fn erts_internal_is_system_process_1(
         let is_system = crate::erl_process::erts_scheduler_if_started()
             .and_then(|scheduler| scheduler.static_flags(pid))
             .is_some_and(|flags| flags & crate::proc_create::ERTS_STC_FLG_SYSTEM_PROC != 0);
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(if is_system {
-            atoms::TRUE
-        } else {
-            atoms::FALSE
-        })));
+        return Term::atom(if is_system { atoms::TRUE } else { atoms::FALSE });
     }
     if is_this_node_external_pid(target) {
-        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
+        return Term::atom(atoms::FALSE);
     }
     crate::natives::bif::bif_badarg(c_p)
 }
@@ -697,9 +675,7 @@ pub(crate) extern "C" fn erts_internal_process_display_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let [target, display] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(
-        crate::natives::proc::process_display_call(c_p.cast(), target, display).word(),
-    )
+    crate::natives::proc::process_display_call(c_p.cast(), target, display)
 }
 
 /// `erts_internal:system_check/1`.
@@ -714,7 +690,7 @@ pub(crate) extern "C" fn erts_internal_system_check_1(
     if selector != crate::atom_cache::put("schedulers") {
         return crate::natives::bif::bif_badarg(c_p);
     }
-    crate::native_hooks::from_raw(erts_system_check_request(p).word())
+    erts_system_check_request(p)
 }
 
 /// `erts_system_check_request`: one reply from each scheduler, then trap to
@@ -748,7 +724,7 @@ pub(crate) extern "C" fn erts_debug_lcnt_clear_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::ERROR)))
+    Term::atom(atoms::ERROR)
 }
 
 /// `erts_debug:lcnt_collect/0` without `ERTS_ENABLE_LOCK_COUNT`.
@@ -758,7 +734,7 @@ pub(crate) extern "C" fn erts_debug_lcnt_collect_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::ERROR)))
+    Term::atom(atoms::ERROR)
 }
 
 /// `erts_debug:lcnt_control/1` without `ERTS_ENABLE_LOCK_COUNT`.
@@ -788,9 +764,7 @@ pub(crate) extern "C" fn error_logger_warning_map_0(
     _reg: *mut Term,
     _i: ErtsCodePtr,
 ) -> Term {
-    crate::native_hooks::from_raw(crate::native_hooks::raw(
-        crate::utils::erts_error_logger_warnings(),
-    ))
+    crate::utils::erts_error_logger_warnings()
 }
 
 /// `erts_debug:get_internal_state/1`.
@@ -802,9 +776,7 @@ pub(crate) extern "C" fn erts_debug_get_internal_state_1(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(
-        crate::natives::erts_debug::internal_state_get(p, selector).word(),
-    )
+    crate::natives::erts_debug::internal_state_get(p, selector)
 }
 
 /// `erts_debug:set_internal_state/2`.
@@ -816,13 +788,10 @@ pub(crate) extern "C" fn erts_debug_set_internal_state_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [selector, value] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| {
-            crate::natives::erts_debug::internal_state_set(p, esdp, selector, value)
-        })
-        .expect("set_internal_state runs on a scheduler")
-        .word(),
-    )
+    crate::erts_proc_sched_data(p, |p, esdp| {
+        crate::natives::erts_debug::internal_state_set(p, esdp, selector, value)
+    })
+    .expect("set_internal_state runs on a scheduler")
 }
 
 #[cfg(test)]

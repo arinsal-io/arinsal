@@ -142,11 +142,14 @@ pub fn binary_span(term: Term) -> Option<BinarySpan> {
 /// Return a mutable slice of the active writer's reserved data.
 ///
 /// # Safety
-/// The caller owns the unique writer, keeps it alive and stable for the borrow, and has
-/// no concurrent or aliased access to its payload.
+/// `term` must be the unique active writer owned by `heap`. The caller must keep its
+/// payload stable and free of aliased access for the heap borrow.
 // Port of erts/emulator/beam/erl_bits.c (erts_bs_append_checked: EBS->erts_current_bin),
 // OTP-29.1.1.
-pub unsafe fn writable_bytes_mut<'a>(term: Term) -> Option<&'a mut [u8]> {
+pub unsafe fn writable_bytes_mut(
+    term: Term,
+    _heap: &mut (impl HeapAlloc + ?Sized),
+) -> Option<&mut [u8]> {
     if sub_bits_flags(term) != SUB_BITS_MUTABLE | SUB_BITS_VOLATILE {
         return None;
     }
@@ -205,8 +208,7 @@ fn resize_writable_binary(binary: BinaryView<'_>, new_len: usize) -> (*const u64
         .expect("live writable Binary has orig_size");
     binary.set_flags(BINARY_FLAG_ACTIVE_WRITER);
     if new_len > capacity {
-        let mut allocation = BinaryBlock::borrow_from_view(binary)
-            .expect("live writable Binary has allocator metadata");
+        let mut allocation = BinaryBlock::borrow_from_view(binary);
         allocation.realloc(grow_proc_binary_size(new_len));
         allocation.set_apparent_size(new_len);
         (allocation.header_ptr(), true)

@@ -1,22 +1,6 @@
 //! Borrowed typed views over stable heap words.
-//! Port of erts/emulator/beam/erl_term.h and erl_map.h, OTP-29.1.1.
+//! Port of erts/emulator/beam/erl_term.h, OTP-29.1.1.
 use crate::Term;
-
-/// Boxed float word, borrowed from a live heap.
-pub struct FloatRef<'a> {
-    pub(crate) word: &'a u64,
-}
-impl FloatRef<'_> {
-    /// Decode the exact IEEE 754 bit pattern.
-    #[inline]
-    pub fn get(&self) -> f64 {
-        f64::from_bits(*self.word)
-    }
-    /// Raw IEEE 754 bits.
-    pub fn bits(&self) -> u64 {
-        *self.word
-    }
-}
 
 /// Boxed bignum digits, least significant digit first.
 pub struct BigRef<'a> {
@@ -34,8 +18,6 @@ impl BigRef<'_> {
     }
 }
 
-/// Flatmap's key tuple and parallel value array.
-pub type FlatMapRef<'h> = crate::raw::MapRef<'h>;
 impl Term {
     /// Whether this pointer belongs to a loaded module's immutable literal area.
     pub fn is_literal(self) -> bool {

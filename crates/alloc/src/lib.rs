@@ -30,7 +30,7 @@ pub use alloc_util::{
 pub use arinsal_erts_process::erts_alloc_notify_delayed_dealloc as notify_owner;
 pub use ddq::DdStatus;
 pub use instances::{
-    ErtsThrAllocData, RegisterError, ThreadKind, erts_alloc_handle_delayed_dealloc,
+    ErtsThrAllocData, ThreadKind, erts_alloc_handle_delayed_dealloc,
     erts_alloc_register_delayed_dealloc_handler_thread, erts_alloc_register_scheduler,
     thread_alloc_ix,
 };

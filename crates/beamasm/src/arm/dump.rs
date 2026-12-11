@@ -164,13 +164,14 @@ impl TempDirectory {
 #[cfg(test)]
 impl Drop for TempDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        drop(fs::remove_dir_all(&self.path));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::parse_disassembly;
+    use similar_asserts::assert_eq;
 
     #[test]
     fn parses_llvm_arm64_disassembly_lines() {

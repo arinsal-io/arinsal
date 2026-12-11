@@ -14,7 +14,7 @@ use std::ptr::NonNull;
 use crate::heap::ErlOffHeap;
 use crate::{HeapAlloc, MagicBin, Node};
 use arinsal_alloc::raw::OwnedBinaryRef;
-use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc_enomem, erts_alloc_fnf, erts_free};
+use arinsal_alloc::typed::{AllocBlock, ErtsAlcType, erts_alloc, erts_free};
 
 /// erts `ErlHeapFragment`. The words follow the header in the same block.
 #[repr(C)]
@@ -86,8 +86,7 @@ impl HeapFrag {
             .0
             .pad_to_align();
         // `ERTS_HEAP_ALLOC` is `erts_alloc`: exhaustion is `erts_alloc_n_enomem`.
-        let block = arinsal_alloc::typed::heap_frag_alloc(layout.size())
-            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::HEAP_FRAG, layout.size()));
+        let block = arinsal_alloc::typed::heap_frag_alloc(layout.size());
         let frag = Self(block.cast::<ErlHeapFragment>());
         // `ERTS_INIT_HEAP_FRAG`: the fresh block is the caller's alone.
         frag.store(NEXT, 0);
@@ -108,8 +107,7 @@ impl HeapFrag {
             .checked_mul(size_of::<u64>())
             .and_then(|bytes| HEAP_FRAG_MEM_OFFSET.checked_add(bytes))
             .expect("temporary heap fragment allocation size fits");
-        let block = erts_alloc_fnf(alloc_type, bytes)
-            .unwrap_or_else(|_| erts_alloc_enomem(alloc_type, bytes));
+        let block = erts_alloc(alloc_type, bytes);
         let frag = Self(block.cast());
         frag.store(NEXT, 0);
         frag.store(OFF_HEAP_FIRST, 0);
@@ -236,7 +234,7 @@ impl<'a> TemporaryHeapFactory<'a> {
     // (driver_deliver_term), dist.c (erts_net_message) and external.c
     // (transcode_decode_ctl_msg), OTP-29.1.1.
     pub fn with_alloc_block(words: usize, alloc_type: ErtsAlcType) -> Self {
-        let mut buffer = AllocBlock::new(alloc_type, words).expect("erts_alloc of a factory block");
+        let mut buffer = AllocBlock::new(alloc_type, words);
         let hp = buffer.as_mut_ptr();
         Self::init(hp, words, alloc_type, Some(buffer))
     }
@@ -346,7 +344,7 @@ impl HeapAlloc for TemporaryHeapFactory<'_> {
     ) {
         // `factory->off_heap = &factory->off_heap_saved`: the fragments have none.
         let ohp = &mut self.off_heap_saved;
-        crate::heap::store(bin_ref.wrapping_add(2), ohp.first as u64);
+        super::OffHeapHeader::from_ptr(bin_ref).set_next(ohp.first);
         ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
             std::mem::forget(owner);
@@ -570,7 +568,7 @@ impl HeapAlloc for HeapFragsFactory {
         owner: Option<OwnedBinaryRef>,
     ) {
         let ohp = self.off_heap();
-        crate::heap::store(bin_ref.wrapping_add(2), ohp.first as u64);
+        super::OffHeapHeader::from_ptr(bin_ref).set_next(ohp.first);
         ohp.first = bin_ref.addr();
         if let Some(owner) = owner {
             std::mem::forget(owner);

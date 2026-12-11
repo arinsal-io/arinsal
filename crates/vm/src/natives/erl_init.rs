@@ -21,10 +21,8 @@ pub(crate) extern "C" fn erts_internal_spawn_system_process_3(
     let [module, function, args] = crate::bif_table::bif_args::<3>(reg);
     let mut so = ErlSpawnOpts::new();
     so.system_proc = true;
-    crate::native_hooks::from_raw(
-        match erl_create_process(p, module, function, args, &mut so) {
-            Ok(pid) => pid.word(),
-            Err(error) => bif_error(c_p, CreateError::into_freason(error)).tagged_word(),
-        },
-    )
+    match erl_create_process(p, module, function, args, &mut so) {
+        Ok(pid) => pid,
+        Err(error) => bif_error(c_p, CreateError::into_freason(error)),
+    }
 }

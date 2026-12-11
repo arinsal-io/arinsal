@@ -33,36 +33,26 @@ pub enum ThreadKind {
     DirtyIo(usize),
 }
 
-/// Why a thread could not be registered.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RegisterError {
-    /// The calling thread already registered.
-    AlreadyRegistered,
-    /// The scheduler number is outside its configured range.
-    InvalidNumber,
-}
-
 /// Register a scheduler thread and publish its populated scheduler-owned allocator data.
 // Port of erts/emulator/beam/erl_alloc.c (erts_alloc_register_scheduler), OTP-29.1.1.
-pub fn erts_alloc_register_scheduler(
-    kind: ThreadKind,
-    alloc_data: &'static ErtsThrAllocData,
-) -> Result<usize, RegisterError> {
-    if crate::raw::erts_get_thr_alloc_data().is_some() {
-        return Err(RegisterError::AlreadyRegistered);
-    }
+pub fn erts_alloc_register_scheduler(kind: ThreadKind, alloc_data: &'static ErtsThrAllocData) {
+    assert!(
+        crate::raw::erts_get_thr_alloc_data().is_none(),
+        "scheduler startup owns one allocator registration",
+    );
     let (schedulers, dirty) = crate::typed::configured();
-    let ix = match kind {
-        ThreadKind::Scheduler(0) | ThreadKind::DirtyCpu(0) | ThreadKind::DirtyIo(0) => {
-            return Err(RegisterError::InvalidNumber);
+    let (ix, normal_sched) = match kind {
+        ThreadKind::Scheduler(no) => {
+            assert!((1..=schedulers).contains(&no), "normal scheduler number");
+            (no, true)
         }
-        ThreadKind::Scheduler(no) if no <= schedulers => no,
-        ThreadKind::Scheduler(_) => return Err(RegisterError::InvalidNumber),
-        ThreadKind::DirtyCpu(_) | ThreadKind::DirtyIo(_) if dirty == 0 => 0,
-        ThreadKind::DirtyCpu(no) | ThreadKind::DirtyIo(no) => schedulers + (no - 1) % dirty + 1,
+        ThreadKind::DirtyCpu(_) | ThreadKind::DirtyIo(_) if dirty == 0 => (0, false),
+        ThreadKind::DirtyCpu(no) | ThreadKind::DirtyIo(no) => {
+            assert!(no > 0, "dirty scheduler number");
+            (schedulers + (no - 1) % dirty + 1, false)
+        }
     };
-    crate::raw::set_thr_alloc_data(alloc_data, ix, matches!(kind, ThreadKind::Scheduler(_)));
-    Ok(ix)
+    crate::raw::set_thr_alloc_data(alloc_data, ix, normal_sched);
 }
 
 /// Populate and publish the auxiliary thread's allocator data (`awdp->alloc_data`).
@@ -245,14 +235,6 @@ fn erts_alcu_check_delayed_dealloc(owner: usize, status: &mut DdStatus) {
     handle_delayed_dealloc::<true>(&mut allctr, OWNER_WORK_DD_LIMIT, Some(status));
 }
 
-/// `sys_memcpy(res, p, MIN(size, old_user_size))` of `realloc_thr_pref`.
-fn copy_payload(from: Allocation, to: Allocation, size: usize) {
-    let copy = size.min(from.size());
-    let source = WordView::new(from.payload_address() as *mut u64, copy.div_ceil(8));
-    let mut target = WordView::new(to.payload_address() as *mut u64, copy.div_ceil(8));
-    target.bytes_mut()[..copy].copy_from_slice(&source.bytes()[..copy]);
-}
-
 /// True when the calling thread registered as normal scheduler `instance`, the owner of that
 /// scheduler instance.
 fn owns_instance(instance: usize) -> bool {
@@ -289,10 +271,6 @@ impl InstanceAllocation {
 
     pub(crate) fn allocation_id(self) -> u64 {
         self.allocation.id()
-    }
-
-    pub(crate) fn payload_size(self) -> usize {
-        self.allocation.size()
     }
 }
 
@@ -438,9 +416,7 @@ impl ThreadSpecificAllocators {
             allocator.set_tspec(self.instance_count());
             // Port of erl_alloc_util.c (erts_alcu_start, ix != 0 || init->mmbc0).
             if ix != 0 || allocation_type != "ets_alloc" {
-                allocator
-                    .initialize_main_carrier()
-                    .expect("failed to create allocator main carrier");
+                allocator.initialize_main_carrier();
             }
         }
     }
@@ -658,17 +634,14 @@ impl ThreadSpecificAllocators {
     }
 
     /// `erts_realloc(type, ptr, size)`: resizes the block at `payload`, whose owning instance
-    /// comes from its carrier, so the caller keeps no handle. `old_size` is the size it was
-    /// asked for. The block moves when `size` does not fit in place, so the new address is
-    /// returned.
+    /// comes from its carrier, so the caller keeps no handle. Returns the new payload address.
     pub(crate) fn realloc_payload<const THR_PREF: bool, const MOVE: bool>(
         pref: usize,
         allocation_type: ErtsAlcType,
         payload: *mut u64,
-        old_size: usize,
         size: usize,
     ) -> Result<*mut u64, AllocError> {
-        let allocation = Allocation::from_payload(payload, old_size);
+        let allocation = Allocation::from_payload(payload, 0);
         Self::realloc_allocation::<THR_PREF>(pref, allocation_type, allocation, size, Some(MOVE))
             .map(|(_, ptr)| ptr)
     }
@@ -697,10 +670,10 @@ impl ThreadSpecificAllocators {
         let resized = loop {
             // Delayed frees can abandon the carrier. Resolve it after each pass.
             let mut busy = None;
-            let used = if THR_PREF {
+            let (used, old_size) = if THR_PREF {
                 get_used_allctr_cpool(pref, allocation.payload_address(), &mut busy)
             } else {
-                pref
+                (pref, 0)
             };
             if force_move || used != pref {
                 match state.alloc(size) {
@@ -713,13 +686,27 @@ impl ThreadSpecificAllocators {
                                 allocation_type,
                             );
                         }
+                        let old_size = if THR_PREF {
+                            old_size
+                        } else {
+                            state.allctr.allocation_payload_size(allocation)
+                        };
+                        let copy = size.min(old_size);
                         if used == pref {
-                            copy_payload(allocation, resized, size);
+                            crate::raw::copy_payload(
+                                allocation.payload_address(),
+                                resized.payload_address(),
+                                copy,
+                            );
                             do_erts_alcu_free(&mut state, allocation_type, allocation, &mut busy);
                             state.clear_busy_pool_carrier(busy);
                         } else {
                             drop(state);
-                            copy_payload(allocation, resized, size);
+                            crate::raw::copy_payload(
+                                allocation.payload_address(),
+                                resized.payload_address(),
+                                copy,
+                            );
                             Self::enqueue_dealloc(used, current, allocation_type, 0, allocation);
                         }
                         break resized;
@@ -830,7 +817,7 @@ impl ThreadSpecificAllocators {
     #[inline(always)]
     fn free_thr_pref(pref: usize, allocation_type: ErtsAlcType, allocation: Allocation) {
         let mut busy = None;
-        let used = get_used_allctr_cpool(pref, allocation.payload_address(), &mut busy);
+        let (used, _) = get_used_allctr_cpool(pref, allocation.payload_address(), &mut busy);
         if used != pref {
             let current = crate::raw::allctr(pref).ix;
             Self::enqueue_dealloc(used, current, allocation_type, 0, allocation);
@@ -872,8 +859,8 @@ impl ThreadSpecificAllocators {
     }
 
     /// Returns the payload address of a live block, without consulting any instance.
-    pub fn allocation_ptr(&self, handle: InstanceAllocation) -> Result<*mut u64, AllocError> {
-        Ok(handle.allocation.payload_address() as *mut u64)
+    pub fn allocation_ptr(&self, handle: InstanceAllocation) -> *mut u64 {
+        handle.allocation.payload_address() as *mut u64
     }
 
     /// Applies a dynamic `sbct` to every instance; true if any instance accepted it.
@@ -1243,7 +1230,7 @@ fn handle_delayed_fix_dealloc(
         .expect("live block header") as usize;
     if !is_sbc_blk_hdr(header) {
         let pref = allctr.owner_address();
-        let used = get_used_allctr_cpool(pref, allocation.payload_address(), &mut busy);
+        let (used, _) = get_used_allctr_cpool(pref, allocation.payload_address(), &mut busy);
         if used != pref {
             debug_assert!(busy.is_none());
             allctr.dec_free_calls();

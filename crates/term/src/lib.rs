@@ -5,8 +5,7 @@
 extern crate self as arinsal_term;
 
 mod atom;
-mod bignum;
-mod bignum_div;
+use raw::{bignum, bignum_div};
 mod bits;
 pub mod code_ix;
 pub mod dist_ext;
@@ -106,17 +105,17 @@ pub use hash::{
     phash2_range, trapping_make_hash2,
 };
 pub use heap::{
-    BinaryRef, CP_WORDS, ConsHeapChain, ConsListBuilder, DummyHeapFactory,
-    ERTS_STC_FLG_SHADOW_PROC, ErlOffHeap, ErtsFrameLayout, ErtsSignalPrivQueues, FrameLayout,
-    HAllocReservation, HeapAlloc, HeapBlockBuilder, HeapFactory, HeapFactoryBuilder,
-    HeapFactoryMark, HeapFragsFactory, HeapReservation, HeapReservationState, IovecSegment,
-    LiteralArea, LiteralFragments, MfaLocation, NO_FRAME_POINTER_SHIFT, NativeAbi, NifCallSaved,
-    OffHeapThing, ProcessHeap, S_REDZONE, S_RESERVED, StackWord, TemporaryHeap,
-    TemporaryHeapFactory, TemporaryTermBuffer, TermBuilder, Tuple3Chain, TupleBuilder, VecHeap,
-    erts_cp_size, erts_debug_foreach_off_heap, erts_extracted_bitstring_size, erts_frame_layout,
-    flat_key_cmp, heap_bits_size, make_tuple, map1_at, map2_at, map3_at, move_literal_entries,
-    native_record_literal_words, neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, psflg, pxsflg,
-    s_redzone, s_reserved, set_erts_frame_layout, tuple_in, tuple2_at, tuple3_at, tuple4_at,
+    CP_WORDS, ConsHeapChain, ConsListBuilder, DummyHeapFactory, ERTS_STC_FLG_SHADOW_PROC,
+    ErlOffHeap, ErtsFrameLayout, ErtsSignalPrivQueues, FrameLayout, HAllocReservation, HeapAlloc,
+    HeapBlockBuilder, HeapFactory, HeapFactoryBuilder, HeapFactoryMark, HeapFragsFactory,
+    HeapReservation, HeapReservationState, IovecSegment, LiteralArea, LiteralFragments,
+    MfaLocation, NO_FRAME_POINTER_SHIFT, NativeAbi, NifCallSaved, OffHeapThing, ProcessHeap,
+    S_REDZONE, S_RESERVED, StackWord, TemporaryHeap, TemporaryHeapFactory, TemporaryTermBuffer,
+    TermBuilder, Tuple3Chain, TupleBuilder, VecHeap, erts_cp_size, erts_debug_foreach_off_heap,
+    erts_extracted_bitstring_size, erts_frame_layout, flat_key_cmp, heap_bits_size, make_tuple,
+    map1_at, map2_at, map3_at, move_literal_entries, native_record_literal_words,
+    neg_bignum_prefix_at, pflags, pos_bignum_prefix_at, psflg, pxsflg, s_redzone, s_reserved,
+    set_erts_frame_layout, tuple_in, tuple2_at, tuple3_at, tuple4_at,
 };
 pub use identity::{Identity, RefKind};
 pub use index_table::{
@@ -163,7 +162,7 @@ pub use record_table::{
     put_record_definition,
 };
 pub use stack::{EStack, WStack};
-pub use views::{BigRef, FlatMapRef, FloatRef};
+pub use views::BigRef;
 
 use std::fmt;
 
@@ -176,6 +175,7 @@ pub struct Term(pub(crate) u64);
 // Port of erts/emulator/beam/erl_term.h (header field widths), OTP-29.1.1.
 const HEADER_ARITY_OFFS: u32 = 6;
 const HEADER_SUBTAG_MASK: u64 = 0x3c;
+const BITSTRING_TAG_MASK: u64 = 0x3b;
 const MAP_HEADER_TAG_SZ: u32 = 2;
 const MAP_HEADER_ARITY_SZ: u32 = 8;
 
@@ -229,6 +229,13 @@ impl Header {
         (self.0 >> HEADER_ARITY_OFFS) & 3
     }
 
+    /// Return the subtag and map type bits in their tagged positions.
+    // Port of erts/emulator/beam/erl_map.h (_HEADER_MAP_SUBTAG_MASK), OTP-29.1.1.
+    #[inline(always)]
+    pub const fn map_subtag(self) -> u64 {
+        self.0 & (HEADER_SUBTAG_MASK | (3 << HEADER_ARITY_OFFS))
+    }
+
     /// Decode the bitmap of occupied HAMT slots.
     // Port of erts/emulator/beam/erl_term.h (MAP_HEADER_VAL), OTP-29.1.1.
     #[inline(always)]
@@ -249,9 +256,10 @@ impl Header {
         ((self.0 >> 16) & 0xff) as usize
     }
 
+    /// Encode a map header's type, fixed arity, and bitmap.
     // Port of erts/emulator/beam/erl_map.h (MAKE_MAP_HEADER), OTP-29.1.1.
     #[inline(always)]
-    const fn make_map_header(kind: u64, arity: u64, bitmap: u16) -> Self {
+    pub const fn make_map_header(kind: u64, arity: u64, bitmap: u16) -> Self {
         let fields = (((bitmap as u64) << MAP_HEADER_ARITY_SZ | arity) << MAP_HEADER_TAG_SZ) | kind;
         Self((fields << HEADER_ARITY_OFFS) | MAP)
     }
@@ -610,6 +618,13 @@ impl Term {
     pub fn header(self) -> Option<u64> {
         raw::boxed_header(self)
     }
+    /// Test the boxed header for an Erlang bitstring.
+    // Port of erts/emulator/beam/erl_term.h (is_bitstring), OTP-29.1.1.
+    #[inline]
+    pub fn is_bitstring(self) -> bool {
+        self.header()
+            .is_some_and(|header| header & BITSTRING_TAG_MASK == HEAP_BITS)
+    }
     /// Return the number of 64-bit digits in a boxed bignum.
     #[inline]
     pub fn bignum_digit_count(self) -> Option<usize> {
@@ -631,8 +646,7 @@ impl Term {
         if header & 63 != FLOAT {
             return None;
         }
-        let data = (self.0 & !7) as *const u64;
-        Some(f64::from_bits(crate::heap::load(data.wrapping_add(1))))
+        Some(f64::from_bits(raw::boxed_word(self, 1)))
     }
     /// `is_internal_ref(x)`: a boxed ref thing (ordinary, pid or magic) of this node.
     // Port of erts/emulator/beam/erl_term.h (is_internal_ref), OTP-29.1.1.
@@ -665,42 +679,6 @@ impl Term {
     #[inline]
     pub(crate) fn from_ptr(ptr: *mut u64, tag: u64) -> Self {
         Self((ptr as u64).wrapping_add(tag))
-    }
-}
-
-/// A borrowed tuple element array.
-pub struct TupleRef<'a> {
-    pub(crate) elements: &'a [u64],
-}
-impl<'a> TupleRef<'a> {
-    /// The element words, for scans that borrow past this view.
-    #[inline]
-    pub fn words(&self) -> &'a [u64] {
-        self.elements
-    }
-}
-impl TupleRef<'_> {
-    /// Number of elements.
-    pub fn len(&self) -> usize {
-        self.elements.len()
-    }
-    /// Whether empty.
-    pub fn is_empty(&self) -> bool {
-        self.elements.is_empty()
-    }
-    /// Read an element.
-    #[inline]
-    pub fn get(&self, index: usize) -> Option<Term> {
-        self.elements.get(index).copied().map(Term)
-    }
-    /// Read a tuple element without copying the tuple's element array.
-    #[inline]
-    pub fn element(&self, index: usize) -> Option<Term> {
-        self.get(index)
-    }
-    /// Iterate elements in order.
-    pub fn iter(&self) -> impl Iterator<Item = Term> + '_ {
-        self.elements.iter().copied().map(Term)
     }
 }
 

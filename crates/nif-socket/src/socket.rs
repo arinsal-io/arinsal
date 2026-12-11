@@ -800,7 +800,7 @@ fn open_which_domain(sock: i32) -> Option<i32> {
 }
 /// `SET_NONBLOCKING`.
 fn set_nonblocking(sock: i32) {
-    let _ = raw::with_sock(sock, |s| s.set_nonblocking(true));
+    drop(raw::with_sock(sock, |s| s.set_nonblocking(true)));
 }
 /// The `enif_make_resource` + `enif_release_resource` step of the open functions.
 fn open_resource(env: Env, h: Sock) -> Term {

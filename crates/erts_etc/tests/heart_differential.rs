@@ -7,8 +7,8 @@ struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        drop(self.0.kill());
+        drop(self.0.wait());
     }
 }
 
@@ -162,8 +162,8 @@ fn run_crash_case(
     let remained_alive = emulator_status.is_none();
     let emulator_signal = emulator_status.and_then(|status| status.signal());
     if remained_alive {
-        let _ = emulator.0.kill();
-        let _ = emulator.0.wait();
+        drop(emulator.0.kill());
+        drop(emulator.0.wait());
     }
     (heart_status, remained_alive, emulator_signal)
 }

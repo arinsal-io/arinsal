@@ -441,6 +441,7 @@ mod tests {
         }
         let mut global = BeamGlobalAssembler::declare_labels(
             crate::common::process_offsets::ProcessOffsets::ERTS_X86_64,
+            false,
         );
         let label = global.label(GlobalLabels::CheckFloatError);
         global.asm.bind(label);

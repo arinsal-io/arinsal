@@ -25,9 +25,7 @@ pub(crate) fn pi_setup_grow(
     let item_words = (*size * size_of::<i32>()).div_ceil(size_of::<u64>());
 
     if *item_ix == def_item_ix {
-        let block = item_block.get_or_insert_with(|| {
-            AllocBlock::new(ErtsAlcType::TMP, item_words).expect("erts_alloc ERTS_ALC_T_TMP")
-        });
+        let block = item_block.get_or_insert_with(|| AllocBlock::new(ErtsAlcType::TMP, item_words));
         // SAFETY: `item_ix` addresses `default_size` live stack entries and the TMP block has
         // `item_words` words, enough for `size` selectors. The ranges do not overlap.
         unsafe {
@@ -38,17 +36,13 @@ pub(crate) fn pi_setup_grow(
         let block = item_block
             .as_mut()
             .expect("spilled item array has a TMP block");
-        block
-            .realloc(item_words)
-            .expect("erts_realloc ERTS_ALC_T_TMP");
+        block.realloc(item_words);
         *item_ix = block.as_mut_ptr().cast();
     }
 
     if !item_extra.is_null() {
         if *item_extra == def_item_extra {
-            let block = extra_block.get_or_insert_with(|| {
-                AllocBlock::new(ErtsAlcType::TMP, *size).expect("erts_alloc ERTS_ALC_T_TMP")
-            });
+            let block = extra_block.get_or_insert_with(|| AllocBlock::new(ErtsAlcType::TMP, *size));
             // SAFETY: the inline extra array has `default_size` initialized terms; the TMP block
             // has `size` term slots and the source and destination do not overlap.
             unsafe {
@@ -66,7 +60,7 @@ pub(crate) fn pi_setup_grow(
             let block = extra_block
                 .as_mut()
                 .expect("spilled extra array has a TMP block");
-            block.realloc(*size).expect("erts_realloc ERTS_ALC_T_TMP");
+            block.realloc(*size);
             *item_extra = block.as_mut_ptr().cast();
             // SAFETY: `ix..size` is the newly added or unused tail of the resized TMP array.
             unsafe {
@@ -88,9 +82,7 @@ pub(crate) fn pi_setup_init_extra(
     extra_block: &mut Option<AllocBlock>,
 ) {
     if size > default_size {
-        let block = extra_block.get_or_insert_with(|| {
-            AllocBlock::new(ErtsAlcType::TMP, size).expect("erts_alloc ERTS_ALC_T_TMP")
-        });
+        let block = extra_block.get_or_insert_with(|| AllocBlock::new(ErtsAlcType::TMP, size));
         *item_extra = block.as_mut_ptr().cast();
     } else {
         *item_extra = def_item_extra;

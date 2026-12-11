@@ -37,7 +37,7 @@ impl ShimDir {
 
 impl Drop for ShimDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -265,7 +265,7 @@ fn iex_shell_mix_project_starts_and_evaluates() {
     fn project(suffix: &str) -> PathBuf {
         let project =
             std::env::temp_dir().join(format!("iex-shell-mix-{}-{suffix}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&project);
+        drop(std::fs::remove_dir_all(&project));
         std::fs::create_dir_all(project.join("lib")).unwrap();
         std::fs::write(
             project.join("mix.exs"),

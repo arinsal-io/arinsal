@@ -76,7 +76,7 @@ pub(crate) fn set_blocking(fd: RawFd) {
     if let Some(fd) = borrow(fd)
         && let Ok(flags) = rustix::fs::fcntl_getfl(fd)
     {
-        let _ = rustix::fs::fcntl_setfl(fd, flags - rustix::fs::OFlags::NONBLOCK);
+        let _status = rustix::fs::fcntl_setfl(fd, flags - rustix::fs::OFlags::NONBLOCK);
     }
 }
 
@@ -88,7 +88,7 @@ pub(crate) fn set_nonblocking(fd: RawFd) {
     if let Some(fd) = borrow(fd)
         && let Ok(flags) = rustix::fs::fcntl_getfl(fd)
     {
-        let _ = rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK);
+        let _status = rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK);
     }
 }
 

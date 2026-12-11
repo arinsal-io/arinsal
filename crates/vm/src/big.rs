@@ -6,8 +6,8 @@
 /// it is too large for one.
 // Port of erts/emulator/beam/big.c (big_to_double), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn big_to_double(x: u64, resp: *mut f64) -> i32 {
-    match crate::native_hooks::integer_float(crate::native_hooks::from_raw(x)) {
+pub extern "C" fn big_to_double(x: arinsal_term::Term, resp: *mut f64) -> i32 {
+    match crate::native_hooks::integer_float(x) {
         Ok(value) => {
             crate::raw::jit_ffi::write_out(resp, value);
             0

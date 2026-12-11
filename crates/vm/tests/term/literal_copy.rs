@@ -1,5 +1,6 @@
 //! Literal-aware copying keeps literal-area references (copy.c litopt semantics).
 
+use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{
     LiteralArea, LiteralAreas, Term, TermBuilder, VecHeap, copy_shared, copy_term,
     copy_term_litopt, size_object, size_object_litopt, size_shared,
@@ -24,16 +25,11 @@ fn fixture(area: &mut LiteralArea, heap: &mut VecHeap) -> (Term, Term) {
 }
 
 fn element(tuple: Term, index: usize) -> Term {
-    // SAFETY: the fixtures only pass live tuples owned by a heap in scope.
-    unsafe { tuple.tuple_ref() }
-        .unwrap()
-        .get(index - 1)
-        .unwrap()
+    Tuple::try_from(tuple).unwrap().get(index - 1).unwrap()
 }
 
 fn cons(cell: Term) -> (Term, Term) {
-    // SAFETY: the fixtures only pass live cons cells owned by a heap in scope.
-    unsafe { cell.cons_ref() }.unwrap()
+    Cons::try_from(cell).unwrap().pair()
 }
 
 #[test]

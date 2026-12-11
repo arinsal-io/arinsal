@@ -5,11 +5,11 @@ use crate::erl_process::{
 };
 use crate::process_lock::ErtsProcLocks;
 use crate::process_lock::flags;
-use arinsal_alloc::typed::{ErtsAlcType, fix_alloc_payload_at, fix_free_payload_at};
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf_at, fix_free_payload_at};
 use arinsal_term::erl_hl_timer::{ErtsBifTimers, ErtsPausedBifTimers};
 use arinsal_term::erl_proc_sig_queue::{BufferArraySlot, ErtsSignalInQueue};
 use arinsal_term::ptab::{ErtsPTabElementCommon, INVALID_PID};
-use arinsal_term::{ErtsCodeMfa, NativeAbi};
+use arinsal_term::{ErtsCodeMfa, NativeAbi, Term};
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -533,8 +533,9 @@ impl ProcRef {
     ) -> Option<Self> {
         const { assert!(std::mem::align_of::<Process>() <= std::mem::align_of::<u64>()) };
         let ix = arinsal_alloc::thread_alloc_ix();
-        let payload = fix_alloc_payload_at(ix, ErtsAlcType::PROC, Process::ALLOCATION_SIZE).ok()?;
-        let process = NonNull::new(payload.cast::<Process>())?;
+        let process = erts_alloc_fnf_at(ix, ErtsAlcType::PROC, Process::ALLOCATION_SIZE)
+            .ok()?
+            .cast::<Process>();
         const { assert!(std::mem::offset_of!(Process, heap.abi.common) == 0) };
         // SAFETY: the block is a fresh allocation no other thread reads before the table
         // publishes it; `common` is at offset zero. `early_init_process_struct` runs after
@@ -562,7 +563,7 @@ impl ProcRef {
             })
         };
         if !inserted {
-            fix_free_payload_at(ErtsAlcType::PROC, payload);
+            fix_free_payload_at(ErtsAlcType::PROC, process.as_ptr().cast());
             return None;
         }
         Some(Self { process })
@@ -1094,11 +1095,11 @@ pub unsafe fn with_task_main_lock<R>(
 ///
 /// Port of erts/emulator/beam/erl_ptab.h (`ErtsPTabElementCommon.id`, read by
 /// erts_ptab_pix2intptr_* lookups without the process lock), OTP-29.1.1.
-pub(crate) fn common_id(process: &Process) -> u64 {
+pub(crate) fn common_id(process: &Process) -> Term {
     let id = std::ptr::from_ref(process)
         .cast::<u8>()
         .wrapping_add(crate::Process::COMMON_ID_OFFSET)
-        .cast::<u64>();
+        .cast::<Term>();
     // SAFETY: the task is the first member of the process struct (asserted above) and was
     // written before the process became reachable (a `Process` reference exists only for
     // a published or an initializing block); `early_init_process_struct` checked that the task's `u64`

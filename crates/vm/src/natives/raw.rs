@@ -42,14 +42,7 @@ pub(super) fn load_nif_heap<'a>(c_p: *mut crate::Process) -> &'a mut arinsal_ter
 // Port of erts/emulator/beam/erl_nif.c (execution_state, enif_self), OTP-29.1.1.
 pub(super) fn nif_process_id(c_p: *const crate::Process) -> Term {
     // SAFETY: the caller keeps the process alive and common.id is immutable.
-    crate::native_hooks::from_raw(unsafe {
-        (*c_p)
-            .heap
-            .abi
-            .common
-            .id
-            .load(std::sync::atomic::Ordering::Relaxed)
-    })
+    unsafe { (*c_p).id() }
 }
 
 // Port of erts/emulator/beam/erl_nif.c:1023 (enif_send, env->tracee), OTP-29.1.1.
@@ -102,7 +95,7 @@ pub(crate) fn cons(hp: *mut u64, car: Term, cdr: Term) -> Term {
         hp.write(car.tagged_word());
         hp.add(1).write(cdr.tagged_word());
     }
-    crate::native_hooks::from_raw(hp.wrapping_byte_add(1) as u64)
+    arinsal_term::raw::make_list(hp)
 }
 
 /// Read an Erlang term pointer passed through the NIF C ABI.
@@ -124,25 +117,12 @@ pub(crate) fn put_nif_term(out: *mut Term, value: Term) {
 
 /// Copy the first `N` terms and the arity of a live tuple.
 pub(crate) fn tuple_prefix<const N: usize>(term: Term) -> Option<(usize, [Term; N])> {
-    // SAFETY: callers pass a BIF argument rooted in the running process heap, which stays live
-    // and unmoved until the BIF returns.
-    let tuple = unsafe { term.tuple_ref() }?;
+    let tuple = arinsal_term::raw::Tuple::try_from(term).ok()?;
     let mut prefix = [Term::NIL; N];
-    for (index, slot) in prefix.iter_mut().enumerate() {
-        let Some(element) = tuple.get(index) else {
-            break;
-        };
+    for (slot, element) in prefix.iter_mut().zip(tuple.elements()) {
         *slot = element;
     }
-    Some((tuple.len(), prefix))
-}
-
-/// Check the float header before the caller reads the double.
-// Port of erts/emulator/beam/erl_term.h (is_float, GET_DOUBLE), OTP-29.1.1.
-#[inline]
-pub(crate) fn float_ref(term: &Term) -> Option<arinsal_term::FloatRef<'_>> {
-    // SAFETY: BIF arguments are rooted in the running process heap for the whole call.
-    unsafe { term.float_ref() }
+    Some((tuple.arity(), prefix))
 }
 
 /// Arity of a local or exported function term.
@@ -211,7 +191,7 @@ pub(crate) fn export_fun_entry(funp: *const u64) -> &'static arinsal_term::Expor
 #[inline(always)]
 pub(crate) fn fun_env_at(funp: *const u64, index: usize) -> Term {
     // SAFETY: `fun_num_free` gives the initialized environment size, and callers index below it.
-    crate::native_hooks::from_raw(unsafe { *funp.add(index + 2) })
+    unsafe { *funp.cast::<Term>().add(index + 2) }
 }
 
 /// The `ErtsCodeMFA` at `address`: inside the `ErtsCodeInfo` of loaded native code or of an
@@ -260,10 +240,10 @@ pub(crate) fn bset_proc_dirty_psflg(c_p: *mut crate::Process, flag: u32) {
             .add(crate::PROCESS_STATE_OFFSET)
             .cast::<std::sync::atomic::AtomicU32>()
     };
-    let _ = state.fetch_update(
-        std::sync::atomic::Ordering::AcqRel,
-        std::sync::atomic::Ordering::Acquire,
-        |word| Some((word & !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC)) | flag),
+    state.update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |word| (word & !(psflg::DIRTY_CPU_PROC | psflg::DIRTY_IO_PROC)) | flag,
     );
 }
 

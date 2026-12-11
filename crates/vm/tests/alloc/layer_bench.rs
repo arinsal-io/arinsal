@@ -147,7 +147,6 @@ fn alloc_block(background: bool) -> f64 {
             let bg: Vec<_> = (0..2000)
                 .map(|_| {
                     AllocBlock::new(ErtsAlcType::HEAP_FRAG, 2 + (rng.next() % 20) as usize * 2)
-                        .unwrap()
                 })
                 .collect();
             for (index, block) in bg.into_iter().enumerate() {
@@ -162,10 +161,10 @@ fn alloc_block(background: bool) -> f64 {
         let started = Instant::now();
         for _ in 0..cycles {
             for _ in 0..26 {
-                live.push(
-                    AllocBlock::new(ErtsAlcType::HEAP_FRAG, 1 + (rng.next() % 12) as usize)
-                        .unwrap(),
-                );
+                live.push(AllocBlock::new(
+                    ErtsAlcType::HEAP_FRAG,
+                    1 + (rng.next() % 12) as usize,
+                ));
             }
             live.clear();
         }
@@ -180,7 +179,6 @@ fn alloc_block_at(background: bool) -> f64 {
             let bg: Vec<_> = (0..2000)
                 .map(|_| {
                     AllocBlock::new(ErtsAlcType::HEAP_FRAG, 2 + (rng.next() % 20) as usize * 2)
-                        .unwrap()
                 })
                 .collect();
             for (index, block) in bg.into_iter().enumerate() {
@@ -196,10 +194,11 @@ fn alloc_block_at(background: bool) -> f64 {
         let started = Instant::now();
         for _ in 0..cycles {
             for _ in 0..26 {
-                live.push(
-                    AllocBlock::new_at(ix, ErtsAlcType::HEAP_FRAG, 1 + (rng.next() % 12) as usize)
-                        .unwrap(),
-                );
+                live.push(AllocBlock::new_at(
+                    ix,
+                    ErtsAlcType::HEAP_FRAG,
+                    1 + (rng.next() % 12) as usize,
+                ));
             }
             for block in live.drain(..) {
                 block.release_at(ix);
@@ -254,10 +253,8 @@ fn layer_bench() {
     arinsal_alloc::typed::configure(3, 0);
     std::thread::spawn(|| {
         let data = Box::leak(Box::new(ErtsThrAllocData::new()));
-        assert_eq!(
-            erts_alloc_register_scheduler(ThreadKind::Scheduler(1), data),
-            Ok(1)
-        );
+        erts_alloc_register_scheduler(ThreadKind::Scheduler(1), data);
+        assert_eq!(data.alc_ix(), 1);
         for background in [false, true] {
             eprintln!("background fragmentation: {background}");
             eprintln!(
@@ -297,10 +294,8 @@ fn pair160() {
     arinsal_alloc::typed::configure(3, 0);
     std::thread::spawn(|| {
         let data = Box::leak(Box::new(ErtsThrAllocData::new()));
-        assert_eq!(
-            erts_alloc_register_scheduler(ThreadKind::Scheduler(1), data),
-            Ok(1)
-        );
+        erts_alloc_register_scheduler(ThreadKind::Scheduler(1), data);
+        assert_eq!(data.alc_ix(), 1);
         let n: usize = std::env::var("PAIR_N")
             .ok()
             .and_then(|v| v.parse().ok())

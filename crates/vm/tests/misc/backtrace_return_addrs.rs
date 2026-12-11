@@ -6,6 +6,7 @@
 
 use arinsal_difftest::child::ChildExt as _;
 use arinsal_difftest::child::CommandExt as _;
+use similar_asserts::assert_eq;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -62,8 +63,8 @@ fn run_eval(program: &std::path::Path, dir: &std::path::Path, eval: &str) -> Str
     let started = Instant::now();
     while child.try_wait().expect("wait").is_none() {
         if started.elapsed() > Duration::from_secs(60) {
-            let _ = child.kill();
-            let _ = child.wait_polled();
+            drop(child.kill());
+            drop(child.wait_polled());
             panic!("{} did not finish", program.display());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -96,7 +97,7 @@ fn backtrace_return_addresses_match_erl() {
     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/arinsal");
     assert!(bin.is_file(), "build target/release/arinsal first");
     let actual = run(&bin, &dir);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     assert!(
         expected.contains("<terminate process normally>"),
         "unexpected erl output: {expected}"
@@ -146,7 +147,7 @@ fn backtrace_of_a_waiting_or_runnable_process_has_no_arity_lines() {
     let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/arinsal");
     assert!(bin.is_file(), "build target/release/arinsal first");
     let actual = run_eval(&bin, &dir, eval);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     assert_eq!(
         expected, "[{waiting,{0,0,true}},{runnable,{0,0,true}}]",
         "unexpected erl output"

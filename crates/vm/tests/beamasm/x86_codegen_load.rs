@@ -48,7 +48,7 @@ fn compile() -> Option<Vec<u8>> {
     };
     assert!(status.success(), "erlc failed");
     let beam = std::fs::read(dir.join("x86_first.beam")).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     Some(beam)
 }
 
@@ -96,7 +96,7 @@ fn compile_source_with_dependencies_and_flags(
     } else {
         return None;
     };
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     Some(beam)
 }
 

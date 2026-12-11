@@ -14,8 +14,8 @@ use arinsal_term::{ErtsCodePtr, Term, TermKind, atoms, cmp, exact_eq, loose_eq};
 
 /// `am_true` / `am_false`.
 #[inline(always)]
-fn boolean(value: bool) -> u64 {
-    crate::native_hooks::raw(Term::atom(if value { atoms::TRUE } else { atoms::FALSE }))
+fn boolean(value: bool) -> Term {
+    Term::atom(if value { atoms::TRUE } else { atoms::FALSE })
 }
 
 /// `true` / `false` of an atom argument, `None` for any other term.
@@ -30,40 +30,40 @@ fn bool_arg(term: Term) -> Option<bool> {
 
 /// A two-boolean operator: the result, or `BIF_ERROR(BIF_P, BADARG)`.
 #[inline(always)]
-fn boolean_op(c_p: *mut ProcessHeader, reg: *mut Term, op: fn(bool, bool) -> bool) -> u64 {
+fn boolean_op(c_p: *mut ProcessHeader, reg: *mut Term, op: fn(bool, bool) -> bool) -> Term {
     let [a, b] = bif_args::<2>(reg);
     match (bool_arg(a), bool_arg(b)) {
         (Some(x), Some(y)) => boolean(op(x, y)),
-        _ => bif_badarg(c_p).tagged_word(),
+        _ => bif_badarg(c_p),
     }
 }
 
 /// `erlang:'and'/2`.
 // Port of erts/emulator/beam/erl_bif_op.c (and_2), OTP-29.1.1.
 pub(crate) extern "C" fn and_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(boolean_op(c_p, reg, |a, b| a & b))
+    boolean_op(c_p, reg, |a, b| a & b)
 }
 
 /// `erlang:'or'/2`.
 // Port of erts/emulator/beam/erl_bif_op.c (or_2), OTP-29.1.1.
 pub(crate) extern "C" fn or_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(boolean_op(c_p, reg, |a, b| a | b))
+    boolean_op(c_p, reg, |a, b| a | b)
 }
 
 /// `erlang:'xor'/2`.
 // Port of erts/emulator/beam/erl_bif_op.c (xor_2), OTP-29.1.1.
 pub(crate) extern "C" fn xor_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
-    crate::native_hooks::from_raw(boolean_op(c_p, reg, |a, b| a ^ b))
+    boolean_op(c_p, reg, |a, b| a ^ b)
 }
 
 /// `erlang:'not'/1`.
 // Port of erts/emulator/beam/erl_bif_op.c (not_1), OTP-29.1.1.
 pub(crate) extern "C" fn not_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [a] = bif_args::<1>(reg);
-    crate::native_hooks::from_raw(match bool_arg(a) {
+    match bool_arg(a) {
         Some(value) => boolean(!value),
-        None => bif_badarg(c_p).tagged_word(),
-    })
+        None => bif_badarg(c_p),
+    }
 }
 
 /// A comparison BIF: `BIF_RET(CMP_xx(BIF_ARG_1, BIF_ARG_2) ? am_true : am_false)`.
@@ -77,7 +77,7 @@ macro_rules! comparison {
         ) -> Term {
             let [a, b] = bif_args::<2>(reg);
             let test: fn(Term, Term) -> bool = $test;
-            crate::native_hooks::from_raw(boolean(test(a, b)))
+            boolean(test(a, b))
         }
     };
 }
@@ -119,10 +119,7 @@ pub(crate) extern "C" fn is_function_2(
     _i: ErtsCodePtr,
 ) -> Term {
     let [function, arity] = bif_args::<2>(reg);
-    crate::native_hooks::from_raw(match function_arity_matches(function, arity) {
-        Some(value) => boolean(value),
-        None => bif_badarg(c_p).tagged_word(),
-    })
+    erl_is_function(c_p, function, arity)
 }
 
 /// `None` is `BADARG`: the arity is not a non-negative integer.
@@ -144,12 +141,10 @@ fn function_arity_matches(function: Term, arity: Term) -> Option<bool> {
 /// Dynamic function-arity type check used by x86 BeamAsm.
 // Port of erts/emulator/beam/erl_bif_op.c:237-265 (erl_is_function), OTP-29.1.1.
 #[unsafe(no_mangle)]
-pub extern "C" fn erl_is_function(c_p: *mut ProcessHeader, function: u64, arity: u64) -> u64 {
-    let function = crate::native_hooks::from_raw(function);
-    let arity = crate::native_hooks::from_raw(arity);
+pub extern "C" fn erl_is_function(c_p: *mut ProcessHeader, function: Term, arity: Term) -> Term {
     match function_arity_matches(function, arity) {
         Some(value) => boolean(value),
-        None => bif_badarg(c_p).tagged_word(),
+        None => bif_badarg(c_p),
     }
 }
 const _: arinsal_beamasm::common::beam_jit_common_hpp::ErlIsFunctionFn = erl_is_function;
@@ -169,7 +164,7 @@ macro_rules! type_test {
         ) -> Term {
             let [a] = bif_args::<1>(reg);
             let test: fn(Term) -> bool = $test;
-            crate::native_hooks::from_raw(boolean(test(a)))
+            boolean(test(a))
         }
     };
 }
@@ -212,8 +207,8 @@ type_test!(
 );
 type_test!(
     /// `erlang:is_binary/1`. Port of erl_bif_op.c (is_binary_1: a bitstring of whole bytes).
-    is_binary_1, |t| arinsal_term::raw::bif_arg_binary_ref(t)
-        .is_some_and(|bin| bin.bit_len().is_multiple_of(8))
+    is_binary_1, |t| arinsal_term::erl_bits::bitstring_bit_len(t)
+        .is_some_and(|bits| bits.is_multiple_of(8))
 );
 type_test!(
     /// `erlang:is_bitstring/1`. Port of erl_bif_op.c (is_bitstring_1).
@@ -254,13 +249,13 @@ pub(crate) extern "C" fn is_record_2(
         return bif_badarg(c_p);
     }
     if tagged_tuple_arity(term, tag).is_some() {
-        return crate::native_hooks::from_raw(boolean(true));
+        return boolean(true);
     }
     // A native record: `RECORD_DEF_P(RECORD_INST_P(BIF_ARG_1))->name == BIF_ARG_2`.
-    crate::native_hooks::from_raw(boolean(
+    boolean(
         term.record_snapshot()
             .is_some_and(|record| Term::atom(record.name) == tag),
-    ))
+    )
 }
 
 /// `erlang:is_record/3`.
@@ -277,14 +272,14 @@ pub(crate) extern "C" fn is_record_3(
     if size.as_atom().is_some() {
         // Port of erts/emulator/beam/erl_record.c (erl_is_native_record): the definition's
         // module is BIF_ARG_2 and its name BIF_ARG_3.
-        return crate::native_hooks::from_raw(boolean(term.record_snapshot().is_some_and(
-            |record| Term::atom(record.module) == tag && Term::atom(record.name) == size,
-        )));
+        return boolean(term.record_snapshot().is_some_and(|record| {
+            Term::atom(record.module) == tag && Term::atom(record.name) == size
+        }));
     }
-    crate::native_hooks::from_raw(match size.as_small() {
+    match size.as_small() {
         Some(size) => boolean(
             tagged_tuple_arity(term, tag).is_some_and(|arity| i64::try_from(arity) == Ok(size)),
         ),
-        None => bif_badarg(c_p).tagged_word(),
-    })
+        None => bif_badarg(c_p),
+    }
 }

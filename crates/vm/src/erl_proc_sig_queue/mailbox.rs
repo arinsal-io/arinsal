@@ -142,12 +142,12 @@ impl Process {
         let clear = psflg::SIG_IN_Q & !Self::queue_bits(queue);
         if set == 0 {
             // `erts_atomic32_read_band_acqb`.
-            p_state.fetch_and(!clear, Ordering::SeqCst);
+            p_state.fetch_and(!clear, Ordering::Acquire);
         } else {
             // `erts_atomic32_read_bset_acqb`: `SIG_Q` becomes visible in the same transition
             // that clears the signals moved out of the in-queue.
-            let _ = p_state.fetch_update(Ordering::SeqCst, Ordering::Relaxed, |word| {
-                Some(word & !clear | set)
+            p_state.update(Ordering::Acquire, Ordering::Relaxed, |word| {
+                word & !clear | set
             });
         }
         // Only the msgq lock holder installs or removes the array.
@@ -603,8 +603,8 @@ impl Process {
             p_state.fetch_and(!psflg::SIG_IN_Q, Ordering::Relaxed);
         } else {
             // `erts_atomic32_read_bset_nob(&proc->state, set_flags | clear_flags, set_flags)`.
-            let _ = p_state.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
-                Some(word & !psflg::SIG_IN_Q | set)
+            p_state.update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                word & !psflg::SIG_IN_Q | set
             });
         }
         SigNotify::default()

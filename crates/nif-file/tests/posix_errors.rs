@@ -51,7 +51,7 @@ struct RestoreCwds {
 
 impl Drop for RestoreCwds {
     fn drop(&mut self) {
-        let _ = env::set_current_dir(&self.own_cwd);
+        drop(env::set_current_dir(&self.own_cwd));
         let _ = self.reference.call(
             "prim_file",
             "set_cwd",

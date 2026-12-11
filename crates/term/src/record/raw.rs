@@ -2,21 +2,6 @@
 
 use super::{ARITY, RECORD, RecordRef, Term};
 
-impl Term {
-    /// Borrow a native record instance and definition.
-    ///
-    /// # Safety
-    /// Both the instance heap and its definition must remain live and unmoved.
-    // Port of erts/emulator/beam/erl_record.h (RECORD_INST_P, RECORD_DEF_P), OTP-29.1.1.
-    pub unsafe fn record_ref<'a>(self) -> Option<RecordRef<'a>> {
-        let header = self.header()?;
-        if header & 63 != RECORD {
-            return None;
-        }
-        Some(record_from_header(self, header))
-    }
-}
-
 // Port of erts/emulator/beam/erl_record.h (RECORD_INST_P, RECORD_DEF_P), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn record_from_header<'h>(term: Term, header: u64) -> RecordRef<'h> {

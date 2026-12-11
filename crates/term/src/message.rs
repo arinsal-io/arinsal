@@ -22,11 +22,11 @@ pub use raw::{
     init_inline_message_fragment, into_message_buffer,
 };
 
-use crate::heap::{ErlOffHeap, HeapAlloc, link_magic_thing, link_node_thing, store};
+use crate::heap::{ErlOffHeap, HeapAlloc, link_magic_thing, link_node_thing};
 pub use crate::raw::heap_frag::ErlHeapFragment as HeapFragment;
 use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::{Node, Term};
-use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem};
+use arinsal_alloc::typed::ErtsAlcType;
 use std::num::NonZeroUsize;
 
 /// The tag word of a signal node (`ErtsSignalCommon.tag`) and its parts.
@@ -452,23 +452,6 @@ impl MessageHeapBlock {
         self.fragment.words()
     }
 
-    /// Preserve the partial reply at the next allocation word while auxiliary work yields.
-    // Port of erts/emulator/beam/erl_db.c (ets_all_reply), OTP-29.1.1.
-    pub fn store_yielded_term(&mut self, term: Term) {
-        let (mem, allocated) = self.fragment.head_bounds();
-        let used = self.len();
-        assert!(used < allocated);
-        store(mem.wrapping_add(used), term.0);
-    }
-
-    /// Read the partial reply before the next allocation overwrites its saved word.
-    pub fn yielded_term(&self) -> Term {
-        let (mem, allocated) = self.fragment.head_bounds();
-        let used = self.len();
-        assert!(used < allocated);
-        Term(crate::raw::load(mem.wrapping_add(used) as usize))
-    }
-
     /// Shrink a completed message buffer, updating pointers if the fragment moves.
     // Port of erts/emulator/beam/erl_message.c (erts_resize_message_buffer), OTP-29.1.1.
     pub fn resize_to_used(&mut self, root: &mut Term) {
@@ -608,10 +591,10 @@ impl HeapAlloc for InlineHeapAlloc<'_> {
         owner: Option<arinsal_alloc::raw::OwnedBinaryRef>,
     ) {
         debug_assert!(!writable, "inline heap storage has only ErlOffHeap");
-        store(bin_ref.wrapping_add(2), self.owners.0.0.first as u64);
+        crate::raw::OffHeapHeader::from_ptr(bin_ref).set_next(self.owners.0.0.first);
         self.owners.0.0.first = bin_ref as usize;
         if let Some(owner) = owner {
-            let _ = owner.into_raw();
+            std::mem::forget(owner);
         }
         self.owners.0.0.overhead = self.owners.0.0.overhead.saturating_add(overhead_words);
     }
@@ -729,12 +712,9 @@ impl<T: SignalHost> OwnedSignal<T> {
     fn alloc_node(layout: Layout, message_ref: bool) -> NonNull<SignalNode<T>> {
         let size = layout.size();
         let block = if message_ref && T::MESSAGE_REF {
-            arinsal_alloc::typed::msg_ref_alloc(size)
-                .map(|block| block.as_non_null())
-                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::MSG_REF, size))
+            arinsal_alloc::typed::msg_ref_alloc(size).as_non_null()
         } else {
             arinsal_alloc::typed::msg_alloc(size)
-                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::MSG, size))
         };
         block.cast::<SignalNode<T>>()
     }
@@ -1080,7 +1060,7 @@ impl<T: SignalHost> OwnedSignal<T> {
     /// Terminate a detached node's link before reusing it as a one-node message.
     #[inline]
     pub fn clear_next(&mut self) {
-        store(self.node.as_ptr().cast::<u64>(), 0);
+        ErtsMessageRef::store_next(ErtsMessageRef::next_field(self.node.cast()), None);
     }
 
     /// Set the tag word of a node not yet queued, keeping its inline-fragment bit: the kind of
@@ -1170,28 +1150,6 @@ impl<T: SignalHost> OwnedSignal<T> {
         crate::raw::node_from_mut(node)
     }
 
-    /// `clear_seq_token_altact_msg` of a local alternative-action signal: the token element
-    /// of its info tuple (`ERL_MESSAGE_FROM`) becomes `NIL`. A signal of another kind is left
-    /// alone.
-    ///
-    /// Contract: as [`OwnedSignal::from_mut_of`]; the info tuple is writable by the caller.
-    pub fn clear_altact_seq_token_of(node: NonNull<SignalNode<T>>) {
-        let tag = Self::tag_word(node);
-        if sigtag::is_local_altact(tag) {
-            clear_altact_seq_token(tag, crate::raw::node_from(node));
-        } else if sigtag::is_altact(tag)
-            && sigtag::ty(tag) == sigtag::TYPE_DIST
-            && sigtag::xtra(tag) & sigtag::ALTACT_TOKEN != 0
-        {
-            // erts indexes the token word past the alias only, as written there.
-            let ix = usize::from(sigtag::xtra(tag) & sigtag::ALTACT_ALIAS != 0);
-            crate::raw::store(
-                Self::dist_altact_mem(node) + ix * std::mem::size_of::<u64>(),
-                Term::NIL.word(),
-            );
-        }
-    }
-
     /// The heap fragment of a local `ERTS_SIG_Q_TYPE_HEAP_FRAG` alternative-action signal,
     /// named by the last two elements of its info tuple (`ERL_MESSAGE_FROM`), which lives in
     /// that fragment; the signal is converted into a message that takes it as `data.heap_frag`.
@@ -1206,15 +1164,6 @@ impl<T: SignalHost> OwnedSignal<T> {
             "a heap-fragment alternative-action signal"
         );
         raw::altact_heap_frag(crate::raw::node_from(node))
-    }
-
-    /// The words of a distributed alternative-action signal at `hfrag.mem[0]`: the sender (with
-    /// `ERTS_SIG_ALTACT_SIG_X_PRIO`), the alias and the token, as `tag` says.
-    fn write_dist_altact_words(block: NonNull<SignalNode<T>>, words: &[Term]) {
-        let mem = Self::dist_altact_mem(block);
-        for (ix, word) in words.iter().enumerate() {
-            crate::raw::store(mem + ix * std::mem::size_of::<u64>(), word.word());
-        }
     }
 
     /// The `ERTS_SIG_Q_TYPE_DIST_FRAG` alternative-action signal of `tag` from `node`
@@ -1387,33 +1336,6 @@ impl<T: SignalHost> OwnedSignal<T> {
     fn dist_altact_mem(node: NonNull<SignalNode<T>>) -> usize {
         debug_assert!(sigtag::is_dist_altact(Self::tag_word(node)));
         crate::raw::message_fragment_mem(Self::dist_altact_header(node)) as usize
-    }
-
-    /// `get_altact_msg_data` of a distributed alternative-action signal: the sender (the
-    /// sending pid with `ERTS_SIG_ALTACT_SIG_X_PRIO`, else the node name in
-    /// `ERL_MESSAGE_FROM`), the alias (`NIL` without `ERTS_SIG_ALTACT_SIG_X_ALIAS`) and the
-    /// token (`NIL` without `ERTS_SIG_ALTACT_SIG_X_TOKEN`), read from `hfrag.mem`.
-    ///
-    /// Contract: `node` is a live distributed alternative-action signal node.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (get_altact_msg_data), OTP-29.1.1.
-    pub fn dist_altact_data_of(node: NonNull<SignalNode<T>>) -> (Term, Term, Term) {
-        let extra = sigtag::xtra(Self::tag_word(node));
-        let mut hp = Self::dist_altact_mem(node);
-        let mut next = |present: bool, absent: Term| {
-            if !present {
-                return absent;
-            }
-            let word = Term(crate::raw::load(hp));
-            hp += std::mem::size_of::<u64>();
-            word
-        };
-        let sender = next(
-            extra & sigtag::ALTACT_PRIO != 0,
-            crate::raw::node_from(node),
-        );
-        let alias = next(extra & sigtag::ALTACT_ALIAS != 0, Term::NIL);
-        let token = next(extra & sigtag::ALTACT_TOKEN != 0, Term::NIL);
-        (sender, alias, token)
     }
 
     /// [`OwnedSignal::from_of`] with the value of the node, mutably: the `m[2]` root and the
@@ -1592,7 +1514,7 @@ pub(crate) type ErtsMessagePtr = NonNull<SignalNode<()>>;
 /// `mp->next`.
 #[inline(always)]
 fn erts_msg_next(mp: ErtsMessagePtr) -> Option<ErtsMessagePtr> {
-    NonNull::new(crate::raw::load(mp.as_ptr() as usize) as usize as *mut SignalNode<()>)
+    ErtsMessageRef::load_next(ErtsMessageRef::next_field(mp.cast())).map(NonNull::cast)
 }
 
 /// `ERTS_SIG_IS_MSG(mp)`: `ERL_MESSAGE_FROM` and `data`/`m[0]`/`m[1]` of a message.
@@ -2026,24 +1948,6 @@ impl NodeFragment {
         raw::resize_message_buffer(self, root);
     }
 
-    /// Cover the unused part of the allocated control area with a heap filler.
-    // Port of erts/emulator/beam/erl_term.h (erts_write_heap_filler), OTP-29.1.1.
-    pub fn write_heap_filler(&mut self, end: usize) {
-        let used = crate::raw::message_fragment_used_size(self.header.as_ptr());
-        if end > used {
-            let words = end - used;
-            let filler = self.fragment_mut().alloc_halloc(words);
-            crate::raw::store(
-                filler as usize,
-                (((words - 1) as u64) << 6) | crate::POS_BIG,
-            );
-            // Fragment readers borrow these words as a Rust slice.
-            for index in 1..words {
-                crate::raw::store(filler.wrapping_add(index) as usize, 0);
-            }
-        }
-    }
-
     pub(crate) fn into_mbuf(self) -> MbufList {
         assert!(self.is_message_buffer());
         let head = self.header.as_ptr();
@@ -2178,10 +2082,10 @@ impl HeapAlloc for FragmentMut<'_> {
     ) {
         let owners = &mut self.fragment().off_heap;
         let head = &mut owners.first;
-        crate::heap::store(bin_ref.wrapping_add(2), *head as u64);
+        crate::raw::OffHeapHeader::from_ptr(bin_ref).set_next(*head);
         *head = bin_ref as usize;
         if let Some(owner) = owner {
-            let _ = owner.into_raw();
+            std::mem::forget(owner);
         }
         owners.overhead = owners.overhead.saturating_add(overhead_words);
     }

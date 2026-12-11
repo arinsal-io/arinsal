@@ -526,8 +526,7 @@ impl<H: NodeHandle> MonLnkTreeYieldState<H> {
             ErtsAlcType::ML_YIELD_STATE,
             std::mem::size_of::<super::TreeDeleteYieldState<H>>()
                 .div_ceil(std::mem::size_of::<u64>()),
-        )
-        .expect("erts_alloc ERTS_ALC_T_ML_YIELD_STATE");
+        );
         // SAFETY: the new word-aligned block is exclusively owned and sized for the cursor.
         unsafe {
             block

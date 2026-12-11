@@ -34,16 +34,13 @@ pub(crate) extern "C" fn make_ref_0(
     _i: ErtsCodePtr,
 ) -> Term {
     let mut p = crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(
-        Term::local_ref_with_process_heap(p.heap_mut(), |heap| {
-            let mut ref_n = [0; 3];
-            crate::ProcSchedData::from_heap(heap)
-                .erts_proc_sched_data(|esdp| esdp.erts_sched_make_ref_in_array(&mut ref_n))
-                .expect("make_ref_0 runs on a scheduler");
-            ref_n
-        })
-        .word(),
-    )
+    Term::local_ref_with_process_heap(p.heap_mut(), |heap| {
+        let mut ref_n = [0; 3];
+        crate::ProcSchedData::from_heap(heap)
+            .erts_proc_sched_data(|esdp| esdp.erts_sched_make_ref_in_array(&mut ref_n))
+            .expect("make_ref_0 runs on a scheduler");
+        ref_n
+    })
 }
 
 /// `erts_make_ref(c_p)`: a new ordinary reference on `c_p`'s heap, its numbers made by the
@@ -117,7 +114,7 @@ pub(crate) extern "C" fn unique_integer_0(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(unique_integer_bif(p, false).word())
+    unique_integer_bif(p, false)
 }
 
 /// `erlang:unique_integer/1`.
@@ -131,9 +128,9 @@ pub(crate) extern "C" fn unique_integer_1(
     let Some((positive, monotonic)) = option_flags(bif_args::<1>(reg)[0]) else {
         return bif_badarg(c_p);
     };
-    crate::native_hooks::from_raw(if monotonic {
-        unique_monotonic_integer_bif(p, positive).word()
+    if monotonic {
+        unique_monotonic_integer_bif(p, positive)
     } else {
-        unique_integer_bif(p, positive).word()
-    })
+        unique_integer_bif(p, positive)
+    }
 }

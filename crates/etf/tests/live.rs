@@ -2,6 +2,7 @@
 use arinsal_etf::{EncodeOptions, OwnedTerm, decode, encode};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use similar_asserts::assert_eq;
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -124,6 +125,6 @@ fn live_port_proptest() {
     assert_eq!(count.get(), 10_000);
     drop(stdin);
     drop(stdout);
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child.kill());
+    drop(child.wait());
 }

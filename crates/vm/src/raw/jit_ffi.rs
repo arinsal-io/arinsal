@@ -21,7 +21,10 @@ pub(crate) fn c_str_lossy(msg: *const core::ffi::c_char) -> String {
 }
 
 /// The first `len` words of an X register array (`const Eterm *regs`).
-pub(crate) fn reg_words<'a>(regs: *const u64, len: usize) -> &'a [u64] {
+pub(crate) fn reg_terms<'a>(
+    regs: *const arinsal_term::Term,
+    len: usize,
+) -> &'a [arinsal_term::Term] {
     // SAFETY: the fragment passes its register array; its first `len` words are live X
     // registers that stay unchanged for the duration of the call.
     unsafe { std::slice::from_raw_parts(regs, len) }

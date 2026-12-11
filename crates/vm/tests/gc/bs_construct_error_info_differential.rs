@@ -83,7 +83,7 @@ fn bit_sized_binary_construct_errors_match_otp() {
             .unwrap_or_else(|| panic!("missing child result: {stdout}"));
         similar_asserts::assert_eq!(format!("{expected:?}"), actual, "bits={bits}");
     }
-    let _ = std::fs::remove_dir_all(directory);
+    drop(std::fs::remove_dir_all(directory));
 }
 
 #[test]
@@ -143,5 +143,5 @@ fn binary_construct_with_three_hundred_segments_matches_otp() {
         .find_map(|line| line.strip_prefix("RESULT:"))
         .unwrap_or_else(|| panic!("missing child result: {stdout}"));
     similar_asserts::assert_eq!(format!("{expected:?}"), actual);
-    let _ = std::fs::remove_dir_all(directory);
+    drop(std::fs::remove_dir_all(directory));
 }

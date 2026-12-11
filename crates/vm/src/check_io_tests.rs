@@ -20,7 +20,7 @@ mod tests {
                 writable: false,
             },
             move |_, event| {
-                let _ = tx.send(event);
+                let _delivery = tx.send(event);
             },
         )
         .unwrap();
@@ -42,7 +42,7 @@ mod tests {
                 writable: false,
             },
             move |_, event| {
-                let _ = tx.send(event);
+                let _delivery = tx.send(event);
             },
         )
         .unwrap();
@@ -66,7 +66,7 @@ mod tests {
                 writable: false,
             },
             move |_, event| {
-                let _ = tx.send(event);
+                let _delivery = tx.send(event);
             },
         )
         .unwrap();
@@ -90,7 +90,7 @@ mod tests {
                 writable: false,
             },
             move |_, ready| {
-                let _ = read_tx.send(ready.readable);
+                let _delivery = read_tx.send(ready.readable);
             },
         )
         .unwrap();
@@ -101,7 +101,7 @@ mod tests {
                 writable: true,
             },
             move |_, ready| {
-                let _ = write_tx.send(ready.writable);
+                let _delivery = write_tx.send(ready.writable);
             },
         )
         .unwrap();
@@ -126,7 +126,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let _registration = register(fd, readable, move |_, _| {
             let tx = tx.clone();
-            let _ = tx.send(());
+            let _delivery = tx.send(());
         })
         .unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());

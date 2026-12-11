@@ -1,5 +1,6 @@
 use super::common;
 use arinsal_maps::{MapError, from_pairs, get, iter, merge, put, remove, size, update};
+use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{LiteralArea, Term, VecHeap};
 use arinsal_test_child::CommandExt;
 use similar_asserts::assert_eq;
@@ -274,8 +275,7 @@ fn differential_aliases_survive_existing_key_replacement() {
         let fun_capture = old;
         let first = put(old, small(1), small(7), &mut heap).unwrap();
         let second = put(first, small(n), small(9), &mut heap).unwrap();
-        // SAFETY: the tuple alias remains in the live VecHeap.
-        let tuple_map = unsafe { tuple_alias.tuple_ref().unwrap().get(0).unwrap() };
+        let tuple_map = Tuple::try_from(tuple_alias).unwrap().get(0).unwrap();
         let actual = O::tuple(
             [
                 get(old, small(1)).unwrap().unwrap(),
@@ -498,20 +498,18 @@ fn iterator_protocol() {
         let map = from_pairs(&pairs(n), &mut heap);
         for ordered in [false, true] {
             let mut cursor = iterator_term(map, ordered, &mut heap).unwrap();
-            // SAFETY: iterator and map live in heap throughout the loop.
-            let (path, tail) = unsafe { cursor.cons_ref().unwrap() };
+            let (path, tail) = Cons::try_from(cursor).unwrap().pair();
             assert_eq!(tail, map);
             if !ordered {
                 assert_eq!(path.as_small(), Some(0));
             }
             let mut observed = Vec::new();
             loop {
-                let next = next_term(cursor, &mut heap).unwrap();
+                let next = next_term(cursor, &mut heap, &mut 64).unwrap();
                 if next.classify() == arinsal_term::TermKind::Atom {
                     break;
                 }
-                // SAFETY: next_term returns a live three-element tuple.
-                let tuple = unsafe { next.tuple_ref().unwrap() };
+                let tuple = Tuple::try_from(next).unwrap();
                 observed.push(tuple.get(0).unwrap().as_small().unwrap());
                 cursor = tuple.get(2).unwrap();
             }
@@ -527,12 +525,11 @@ fn iterator_protocol() {
         let mut cursor = iterator_term_reversed(map, &mut heap).unwrap();
         let mut reversed = Vec::new();
         loop {
-            let next = next_term(cursor, &mut heap).unwrap();
+            let next = next_term(cursor, &mut heap, &mut 64).unwrap();
             if next.classify() == arinsal_term::TermKind::Atom {
                 break;
             }
-            // SAFETY: next_term returns a live three-element tuple.
-            let tuple = unsafe { next.tuple_ref().unwrap() };
+            let tuple = Tuple::try_from(next).unwrap();
             reversed.push(tuple.get(0).unwrap().as_small().unwrap());
             cursor = tuple.get(2).unwrap();
         }
@@ -738,8 +735,8 @@ fn differential_flat_iterator_term_shape() {
     let map = from_pairs(&[(small(1), small(10)), (small(2), small(20))], &mut heap);
     let native = iterator_term(map, false, &mut heap).unwrap();
     let ordered = iterator_term(map, true, &mut heap).unwrap();
-    let native_next = next_term(native, &mut heap).unwrap();
-    let ordered_next = next_term(ordered, &mut heap).unwrap();
+    let native_next = next_term(native, &mut heap, &mut 4_000).unwrap();
+    let ordered_next = next_term(ordered, &mut heap, &mut 4_000).unwrap();
     let actual = arinsal_etf::OwnedTerm::tuple(
         [native, native_next, ordered, ordered_next]
             .into_iter()

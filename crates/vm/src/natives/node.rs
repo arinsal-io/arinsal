@@ -16,7 +16,7 @@ use arinsal_term::exc::EXC_NOTALIVE;
 pub(crate) extern "C" fn halt_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [code, options] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(halt(p, code, options).word())
+    halt(p, code, options)
 }
 
 /// `erlang:nodes/0`: `nodes(visible)`.
@@ -27,7 +27,7 @@ pub(crate) extern "C" fn nodes_0(
     _i: ErtsCodePtr,
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(nodes(p, Term::atom(arinsal_term::atoms::VISIBLE), None).word())
+    nodes(p, Term::atom(arinsal_term::atoms::VISIBLE), None)
 }
 
 /// `erlang:nodes/2`.
@@ -35,7 +35,7 @@ pub(crate) extern "C" fn nodes_0(
 pub(crate) extern "C" fn nodes_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [types, options] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(nodes(p, types, Some(options)).word())
+    nodes(p, types, Some(options))
 }
 
 fn setnode(
@@ -379,7 +379,7 @@ pub(crate) fn node_0_term() -> Term {
 pub(crate) extern "C" fn nodes_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [types] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::from_raw(nodes(p, types, None).word())
+    nodes(p, types, None)
 }
 
 /// `erlang:setnode/2`.
@@ -391,11 +391,8 @@ pub(crate) extern "C" fn setnode_2(
 ) -> Term {
     let [name, creation] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::native_hooks::from_raw(
-        crate::erts_proc_sched_data(p, |p, esdp| setnode(p, esdp, name, creation))
-            .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
-            .word(),
-    )
+    crate::erts_proc_sched_data(p, |p, esdp| setnode(p, esdp, name, creation))
+        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
 }
 
 /// `erlang:monitor_node/2`.
@@ -407,7 +404,7 @@ pub(crate) extern "C" fn monitor_node_2(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [node, flag] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::from_raw(monitor_node(p, node, flag, Term::NIL).word())
+    monitor_node(p, node, flag, Term::NIL)
 }
 
 /// `erlang:monitor_node/3`.
@@ -419,7 +416,7 @@ pub(crate) extern "C" fn monitor_node_3(
 ) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [node, flag, options] = crate::bif_table::bif_args::<3>(reg);
-    crate::native_hooks::from_raw(monitor_node(p, node, flag, options).word())
+    monitor_node(p, node, flag, options)
 }
 
 fn halt(p: &mut crate::CP<'_>, code: Term, options: Term) -> Term {
