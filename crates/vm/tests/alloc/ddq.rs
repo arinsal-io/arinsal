@@ -96,7 +96,7 @@ fn a_node_stays_queued_until_progress_passes() {
         // This scheduler confirms no progress while it runs this job, so no pass can free it.
         for _ in 0..5 {
             let mut status = DdStatus::default();
-            allocators.handle_owner_work(1, &mut status).unwrap();
+            allocators.handle_owner_work(1, &mut status);
             assert!(status.need_thr_progress);
             let earliest = status.earliest_thr_progress.unwrap();
             assert!(!arinsal_thr_progress::has_reached_value(earliest));

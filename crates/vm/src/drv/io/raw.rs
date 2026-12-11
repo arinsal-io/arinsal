@@ -311,15 +311,13 @@ pub unsafe extern "C" fn driver_dl_open(path: *mut c_char) -> *mut c_void {
     let mut list = maybe_lock_driver_list();
     // SAFETY: the driver supplies a live, NUL-terminated path.
     let path = unsafe { CStr::from_ptr(path) };
-    let result = match dl_open(&mut list, path.to_bytes()) {
-        Ok(handle) => handle as *mut c_void,
-        Err(code) => {
-            set_ddll_error(key, error, code);
-            ptr::null_mut()
-        }
-    };
+    let mut handle = 0;
+    let code = dl_open(&mut list, path.to_bytes(), &mut handle);
+    if code != super::super::ERL_DE_NO_ERROR {
+        set_ddll_error(key, error, code);
+    }
     maybe_unlock_driver_list(list);
-    result
+    handle as *mut c_void
 }
 
 /// Look up a symbol, storing a failure through the lock-status key.
@@ -335,15 +333,13 @@ pub unsafe extern "C" fn driver_dl_sym(handle: *mut c_void, name: *mut c_char) -
     let mut list = maybe_lock_driver_list();
     // SAFETY: the driver supplies a live, NUL-terminated symbol name.
     let name = unsafe { CStr::from_ptr(name) };
-    let result = match dl_sym(&mut list, handle as usize, name) {
-        Ok(symbol) => symbol,
-        Err(code) => {
-            set_ddll_error(key, error, code);
-            ptr::null_mut()
-        }
-    };
+    let mut symbol = ptr::null_mut();
+    let code = dl_sym(&mut list, handle as usize, name, &mut symbol);
+    if code != super::super::ERL_DE_NO_ERROR {
+        set_ddll_error(key, error, code);
+    }
     maybe_unlock_driver_list(list);
-    result
+    symbol
 }
 
 /// Close the library.

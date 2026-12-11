@@ -7,7 +7,7 @@ use arinsal_difftest::{CallResult, RefErl};
 
 const SOURCE: &str = r#"
 -module(exit_lm_diff).
--export([tuple_reason/0, atom_reason/0, queued_after_exit/0]).
+-export([tuple_reason/0, atom_reason/0, queued_after_exit/0, rejected_pending_monitors/0]).
 
 tuple_reason() -> run({reason, lists:seq(1, 10)}).
 
@@ -22,6 +22,20 @@ queued_after_exit() ->
     Down = receive {'DOWN', Ref, process, Victim, DownReason} -> DownReason end,
     Exit = receive {'EXIT', Victim, ExitReason} -> ExitReason end,
     {Down, Exit}.
+
+rejected_pending_monitors() ->
+    First = dead_process(),
+    Second = dead_process(),
+    FirstRef = monitor(process, First),
+    SecondRef = monitor(process, Second),
+    true = exit(Second, kill),
+    receive {'DOWN', FirstRef, process, First, noproc} -> ok end,
+    receive {'DOWN', SecondRef, process, Second, noproc} -> ok end,
+    {is_process_alive(First), process_info(Second)}.
+
+dead_process() ->
+    {Pid, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, Pid, normal} -> Pid end.
 
 run(Reason) ->
     N = 3000,
@@ -101,4 +115,9 @@ fn exit_with_many_links_and_monitors_atom_reason() {
 #[test]
 fn exit_handles_queued_monitor_and_link_with_noproc() {
     compare("queued_after_exit", &["+S", "1"], 1);
+}
+
+#[test]
+fn rejected_pending_monitors_match_otp() {
+    compare("rejected_pending_monitors", &["+S", "1"], 1);
 }

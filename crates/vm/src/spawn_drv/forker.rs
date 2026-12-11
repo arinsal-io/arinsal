@@ -15,7 +15,6 @@ use crate::drv::{DrvData, DrvPortPtr, ErlDrvEntry, Port, SELECT_READ, SELECT_USE
 use std::ffi::{c_char, c_uint, c_void};
 
 use super::sys;
-use crate::VmError;
 use crate::child_setup::{FORKER_FRAME_LEN, SigChld};
 
 // Port of erts/emulator/sys/unix/sys_drivers.c (forker_port), OTP-29.1.1.
@@ -46,14 +45,42 @@ static FIRST_CALL: AtomicBool = AtomicBool::new(true);
 
 /// Port of sys_drivers.c:170 (erl_sys_late_init): open the forker port, `forker_start`
 /// starting `erl_child_setup`. The node's first port, so its id is zero.
-pub(crate) fn open_forker() -> Result<(), VmError> {
+pub(crate) fn erl_sys_late_init() {
     // Ignore - we'll handle the write failure.
     crate::sys_signals::erl_sys_late_init_sigpipe();
-    crate::port::open_sys_driver_port(crate::drv::io::forker_driver(), "forker")
-        .map_err(|error| VmError::Load(format!("cannot start erl_child_setup: {error}")))?;
+    let mut opts = super::SysDriverOpts {
+        ifd: 0,
+        ofd: 0,
+        packet_bytes: 0,
+        use_stdio: true,
+        redir_stderr: false,
+        read_write: 0,
+        exit_status: false,
+        hide_window: false,
+        overlapped_io: false,
+        envir: crate::erl_osenv::ErlOsEnv::new(),
+        argv: None,
+        wd: None,
+        spawn_type: super::ERTS_SPAWN_ANY,
+        parallelism: crate::port::ERTS_PORT_PARALLELISM.load(Ordering::Relaxed),
+        high_watermark: 8192,
+        low_watermark: 8192 / 2,
+        high_msgq_watermark: 0,
+        low_msgq_watermark: 0,
+        port_watermarks_set: false,
+        msgq_watermarks_set: false,
+    };
+    let port = crate::port::erts_open_driver(
+        crate::drv::io::forker_driver(),
+        crate::Pid::from_data(0),
+        b"forker".to_vec(),
+        &mut opts,
+    )
+    .expect("the built-in forker port opens during startup");
+    // erts_mtx_unlock(port->lock).
+    drop(port);
     // Need to be called after forker has been started.
     crate::sys_signals::erts_sys_unix_later_init();
-    Ok(())
 }
 
 /// `erl_drv_port_control(forker_port, ERTS_FORKER_DRV_CONTROL_MAGIC_NUMBER, proto)` of
@@ -99,10 +126,7 @@ fn forker_sigchld(port_id: Option<arinsal_term::Term>, error: i32) {
 // The driver data is the port itself (`return (ErlDrvData)port_num`).
 extern "C" fn forker_start(port: DrvPortPtr, _name: *mut c_char, _opts: *mut c_void) -> DrvData {
     FORKER_PORT.init(crate::drv::drvport2port(port).id());
-    let fd = match crate::child_setup::start() {
-        Ok(fd) => fd.into_raw_fd(),
-        Err(_) => return crate::drv::ERL_DRV_ERROR_GENERAL,
-    };
+    let fd = crate::child_setup::start().into_raw_fd();
     FORKER_FD.store(fd, Ordering::Relaxed);
     sys::set_nonblocking(fd);
     port

@@ -7,6 +7,7 @@
 use arinsal_difftest::child::ChildExt as _;
 use arinsal_difftest::child::CommandExt as _;
 use arinsal_difftest::child::ReapedChild;
+use similar_asserts::assert_eq;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -86,6 +87,29 @@ fn halt_boots() {
     let (output, stdout, stderr) = run(&["-noshell", "-eval", "halt()."], "");
     assert_clean_boot("halt", &output, &stdout, &stderr);
     assert_eq!(stdout, "");
+}
+
+#[test]
+fn forker_boot_errors_match_otp() {
+    let oversized = "/".repeat(libc::PATH_MAX as usize);
+    for bindir in ["", "relative", oversized.as_str()] {
+        let args = [
+            "+S1:1", "-noshell", "-env", "BINDIR", bindir, "-eval", "halt().",
+        ];
+        let mut reference = arinsal_difftest::child::timeout();
+        let expected = reference
+            .args(["60", "erl"])
+            .args(args)
+            .output_polled()
+            .expect("run reference erl");
+        let (actual, _, _) = run(&args, "");
+        assert_eq!(expected.status.code(), Some(1));
+        assert_eq!(actual.status, expected.status);
+        assert_eq!(
+            String::from_utf8_lossy(&actual.stderr),
+            String::from_utf8_lossy(&expected.stderr)
+        );
+    }
 }
 
 #[test]

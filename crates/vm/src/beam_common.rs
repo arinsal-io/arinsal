@@ -25,11 +25,8 @@ pub(crate) fn erts_proc_sched_x_reg_array<'a>(c_p: &Process) -> &'a mut [Term] {
 /// `esdp->registers->x_reg_array.d`: the X register array of scheduler `esdp`, normal or dirty.
 // Port of erts/emulator/beam/erl_process.h (ErtsSchedulerData.registers), OTP-29.1.1.
 pub(crate) fn erts_sched_x_reg_array<'a>(esdp: &crate::ErtsSchedulerData) -> &'a mut [Term] {
-    let registers = crate::erts_sched_registers(esdp).registers_addr.get();
-    &mut crate::proc_create::raw::registers_at(arinsal_beamasm::SchedulerRegisters::reg_ptr(
-        registers as *mut arinsal_beamasm::SchedulerRegisters,
-    ))
-    .x_reg_array[..]
+    let (reg, _) = crate::erts_sched_registers(esdp).x_reg_array_ptr();
+    &mut crate::proc_create::raw::registers_at(reg.cast()).x_reg_array[..]
 }
 
 /// A tail apply of `error`, `exit` or `throw` pushes the calling function's continuation

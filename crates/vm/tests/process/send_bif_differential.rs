@@ -161,6 +161,46 @@ fn send_bifs_match_otp() {
 }
 
 #[test]
+fn list_round_trip_with_references_matches_otp() {
+    let otp = arinsal_difftest::reference::otp_root().expect("OTP root");
+    let erl = otp.join("bin/erl");
+    let arinsal = crate::common::arinsal_binary().expect("Arinsal CLI");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let expr = r#"begin
+        process_flag(scheduler, 1),
+        RoundTrip = fun(Mode) ->
+            process_flag(message_queue_data, Mode),
+            Peer = spawn_opt(fun Echo() ->
+                receive
+                    {From, Ref, List} ->
+                        From ! {Ref, make_ref(), List},
+                        Echo();
+                    stop -> ok
+                end
+            end, [{message_queue_data, Mode}, {scheduler, 2}]),
+            Pairs = [begin
+                Ref = make_ref(),
+                Payload = lists:seq(1, 100),
+                Peer ! {self(), Ref, Payload},
+                receive
+                    {Ref, Other, Payload} when is_reference(Other) -> [Ref, Other]
+                after 5000 -> exit(list_round_trip_timeout)
+                end
+            end || _ <- lists:seq(1, 300)],
+            Peer ! stop,
+            Refs = lists:append(Pairs),
+            {Mode, length(Refs), length(lists:usort(Refs))}
+        end,
+        [RoundTrip(on_heap), RoundTrip(off_heap)]
+    end"#;
+    let flags = ["+S", "2"];
+    let expected = crate::common::eval_once(&erl, &flags, dir, expr).expect("OTP list round trip");
+    let actual =
+        crate::common::eval_once(&arinsal, &flags, dir, expr).expect("Arinsal list round trip");
+    similar_asserts::assert_eq!(expected, actual);
+}
+
+#[test]
 fn port_send_modes_match_otp() {
     let otp = arinsal_difftest::reference::otp_root().expect("OTP root");
     let erl = otp.join("bin/erl");

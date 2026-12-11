@@ -257,19 +257,6 @@ pub(crate) fn erts_commit_staging_code_ix() {
     crate::trace::erts_tracer_nif_clear();
 }
 
-/// The code index a process runs native code with: `ERTS_SAVE_CALLS_CODE_IX` while it saves
-/// calls, otherwise a plain read of `the_active_code_index`.
-// Port of erts/emulator/beam/jit/arm/process_main.cpp:236-247 and
-// jit/x86/process_main.cpp:289-300, OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn process_code_ix(saves_calls: bool) -> usize {
-    if saves_calls {
-        ERTS_SAVE_CALLS_CODE_IX
-    } else {
-        erts_active_code_ix()
-    }
-}
-
 /// An open staging area (`erts_start_staging_code_ix` .. `erts_end_staging_code_ix`) holding
 /// the code modification permission. [`Staging::end`] ends it for a later commit; dropping it
 /// without that aborts it (`erts_abort_staging_code_ix`). Nothing commits implicitly.
@@ -366,16 +353,6 @@ mod tests {
         assert_eq!((erts_active_code_ix(), erts_staging_code_ix()), (1, 2));
         erts_commit_staging_code_ix();
         assert_eq!((erts_active_code_ix(), erts_staging_code_ix()), (2, 0));
-        assert_eq!(process_code_ix(false), 2);
-        assert_eq!(process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
-    }
-
-    #[test]
-    fn save_calls_overrides_the_active_index_the_way_process_main_does() {
-        private_indexes();
-        erts_commit_staging_code_ix();
-        similar_asserts::assert_eq!(process_code_ix(false), erts_active_code_ix());
-        similar_asserts::assert_eq!(process_code_ix(true), ERTS_SAVE_CALLS_CODE_IX);
     }
 
     /// Initialize the process-wide code and module indexes in this nextest process.

@@ -8,5 +8,4 @@
 pub mod buf;
 pub mod enc;
 #[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
 pub mod exec;

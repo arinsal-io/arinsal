@@ -402,7 +402,7 @@ fn notify_proc(
                 builder.tuple5(kind, reference, Term::atom(atoms::DRIVER), name, tag)
             },
             |node, locks| {
-                let _ = scheduler.erts_queue_message(receiver, locks, node);
+                scheduler.erts_queue_message(receiver, locks, node);
             },
         );
     });

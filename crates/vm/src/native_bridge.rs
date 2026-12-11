@@ -236,15 +236,6 @@ pub(crate) fn mfa_names(mfa: &arinsal_term::ErtsCodeMfa) -> (&'static str, &'sta
     (text(mfa.module), text(mfa.function), mfa.arity)
 }
 
-/// erts_schedule schedule-in: the process resumes at `c_p->i` with `c_p->arity` live
-/// registers; the generated process_main does the `jmp c_p->i`.
-// Port of erts/emulator/beam/jit/x86/process_main.cpp:265-312 (schedule_next after
-// erts_schedule: copy_in_registers, REDS_IN, `jmp c_p->i`), OTP-29.1.1.
-pub(crate) fn native_schedule_in(registers: &mut SchedulerRegisters) {
-    registers.extra_tmp[1] = 0;
-    registers.entry_return = 0;
-}
-
 /// Install a SIGSEGV dump when `ARINSAL_CRASH_DUMP=1`.
 ///
 /// The dump records the faulting native function and whether the tuple in x25

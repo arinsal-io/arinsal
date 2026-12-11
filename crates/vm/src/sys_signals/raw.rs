@@ -543,12 +543,15 @@ unsafe extern "C" fn try_catch_copy_words(
 
 /// `ERTS_SYS_TRY_CATCH(EXPR, CATCH)` around the stack reads of a suspended scheduler's
 /// process: SIGSEGV is routed to `erts_sys_sigsegv_handler`, the words at `src` are copied
-/// into `dst`, and the previous SIGSEGV disposition is put back. Returns how many words were
-/// copied; fewer than `dst.len()` means the read faulted and the catch branch ran. As in erts
-/// the signal mask is not restored by the longjmp, so SIGSEGV stays blocked in this thread.
+/// into `dst`, and the previous SIGSEGV disposition is put back. A fault returns the count of
+/// words copied before the catch. As in erts the signal mask is not restored by the longjmp,
+/// so SIGSEGV stays blocked in this thread.
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (ERTS_SYS_TRY_CATCH), OTP-29.1.1.
 #[cfg(not(target_vendor = "apple"))]
-pub(crate) fn erts_sys_try_catch_read_words(src: usize, dst: &mut [u64]) -> usize {
+pub(crate) fn erts_sys_try_catch_read_words(
+    src: usize,
+    dst: &mut [u64],
+) -> Result<(), (super::ErtsSysCaught, usize)> {
     let prev_handler = sys_signal(
         libc::SIGSEGV,
         erts_sys_sigsegv_handler as *const () as libc::sighandler_t,
@@ -567,18 +570,25 @@ pub(crate) fn erts_sys_try_catch_read_words(src: usize, dst: &mut [u64]) -> usiz
         );
     }
     sys_signal_restore(libc::SIGSEGV, &prev_handler);
-    copied
+    if copied == dst.len() {
+        Ok(())
+    } else {
+        Err((super::ErtsSysCaught::Sigsegv, copied))
+    }
 }
 
 /// Without `ERTS_HAVE_TRY_CATCH` (Darwin) the stack is read unguarded: erts prints the
 /// scheduler blocks only after every scheduler blocked, so the stack is stable.
 #[cfg(target_vendor = "apple")]
-pub(crate) fn erts_sys_try_catch_read_words(src: usize, dst: &mut [u64]) -> usize {
+pub(crate) fn erts_sys_try_catch_read_words(
+    src: usize,
+    dst: &mut [u64],
+) -> Result<(), (super::ErtsSysCaught, usize)> {
     // SAFETY: the caller passes a range of STACK_TOP..STACK_START of a process whose
     // scheduler is blocked in erts_thr_progress_fatal_error_wait, so the stack is mapped and
     // does not move.
     unsafe { std::ptr::copy_nonoverlapping(src as *const u64, dst.as_mut_ptr(), dst.len()) };
-    dst.len()
+    Ok(())
 }
 
 /// Test fixture: `words` laid out to end exactly at a page mapped `PROT_NONE`. Returns the

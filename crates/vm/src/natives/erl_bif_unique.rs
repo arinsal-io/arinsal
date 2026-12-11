@@ -18,7 +18,7 @@ pub(crate) fn erts_sched_make_ref_in_buffer(
     esdp: &crate::ErtsSchedulerData,
     c_p: &mut crate::CP<'_>,
 ) -> Term {
-    Term::local_ref_with_process_heap(c_p.heap_mut(), || {
+    Term::local_ref_with_process_heap(c_p.heap_mut(), |_| {
         let mut ref_n = [0; 3];
         esdp.erts_sched_make_ref_in_array(&mut ref_n);
         ref_n
@@ -29,10 +29,15 @@ pub(crate) fn erts_sched_make_ref_in_buffer(
 // Port of erts/emulator/beam/erl_bif_unique.c:822 (make_ref_0) and
 // erl_bif_unique.h (erts_sched_make_ref_in_buffer), OTP-29.1.1.
 pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
-    let p = &mut crate::CP::bif_p(c_p);
-    crate::erts_proc_sched_data(p, |p, esdp| erts_sched_make_ref_in_buffer(esdp, p))
-        .expect("make_ref_0 runs on a scheduler")
-        .word()
+    let mut p = crate::CP::bif_p(c_p);
+    Term::local_ref_with_process_heap(p.heap_mut(), |heap| {
+        let mut ref_n = [0; 3];
+        crate::ProcSchedData::from_heap(heap)
+            .erts_proc_sched_data(|esdp| esdp.erts_sched_make_ref_in_array(&mut ref_n))
+            .expect("make_ref_0 runs on a scheduler");
+        ref_n
+    })
+    .word()
 }
 
 /// `erts_make_ref(c_p)`: a new ordinary reference on `c_p`'s heap, its numbers made by the
@@ -40,7 +45,7 @@ pub(crate) extern "C" fn make_ref_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i:
 // Port of erts/emulator/beam/erl_bif_unique.c:134-147 (erts_make_ref), OTP-29.1.1.
 #[inline]
 pub(crate) fn erts_make_ref(c_p: &mut crate::CP<'_>) -> Term {
-    Term::local_ref_with_process_heap(c_p.heap_mut(), || {
+    Term::local_ref_with_process_heap(c_p.heap_mut(), |_| {
         let mut ref_n = [0; 3];
         crate::unique::erts_make_ref_in_array(&mut ref_n);
         ref_n

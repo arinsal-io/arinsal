@@ -53,6 +53,21 @@ impl MessageHeapBuilder<'_> {
         build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
     ) -> R {
         let hp = heap.alloc_halloc(words);
+        // SAFETY: HAlloc reserved the entire builder block on this heap.
+        unsafe { Self::with_process_heap_at(heap, hp, words, build) }
+    }
+
+    /// Build in a block reserved by `erts_try_alloc_message_on_heap`.
+    ///
+    /// # Safety
+    /// `hp` must be the start of the newest `words`-word reservation on `heap`.
+    // Port of erts/emulator/beam/erl_message.c:622 (erts_try_alloc_message_on_heap), OTP-29.1.1.
+    pub unsafe fn with_process_heap_at<R>(
+        heap: &mut ProcessHeap,
+        hp: *mut u64,
+        words: usize,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+    ) -> R {
         let end = hp.wrapping_add(words);
         let mut builder = MessageHeapBuilder {
             hp,
@@ -66,14 +81,18 @@ impl MessageHeapBuilder<'_> {
     }
 
     /// Build a factory message on MAIN, including HAllocX if its estimate is exhausted.
+    ///
+    /// # Safety
+    /// `hp` must be the start of the newest `words`-word reservation on the young heap.
     // Port of erts/emulator/beam/erl_message.c:1221,1376 (erts_factory_message_create,
     // erts_reserve_heap__, FACTORY_HALLOC), OTP-29.1.1.
-    pub fn with_process_factory<R>(
+    pub unsafe fn with_process_factory<R>(
         heap: &mut ProcessHeap,
+        hp: *mut u64,
         words: usize,
-        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
-    ) -> R {
-        let hp = heap.alloc_halloc(words);
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<R>,
+    ) -> Option<R> {
+        let mark = heap.factory_mark_at(hp);
         let mut builder = MessageHeapBuilder {
             hp,
             end: hp.wrapping_add(words),
@@ -81,7 +100,11 @@ impl MessageHeapBuilder<'_> {
         };
         let result = build(&mut builder);
         let (end, hp) = (builder.end, builder.hp);
-        heap.hrelease(end, hp);
+        if result.is_some() {
+            heap.hrelease(end, hp);
+        } else {
+            heap.factory_undo(mark);
+        }
         result
     }
 

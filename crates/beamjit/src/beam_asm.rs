@@ -18,11 +18,8 @@ use arinsal_term::{Atom, Term};
 #[derive(Debug, thiserror::Error)]
 pub enum CompileError {
     /// BEAM parser error.
-    #[error("BEAM parse failed: {0}")]
-    Parse(String),
-    /// Module assembler failed while finalizing code.
-    #[error("module assembly failed: {0}")]
-    Assemble(String),
+    #[error("BEAM parse failed: {0:?}")]
+    Parse(arinsal_beamops::BeamFileReadError),
     /// Coverage traversal or file loading failed.
     #[error("I/O at {0}: {1}")]
     Io(String, String),

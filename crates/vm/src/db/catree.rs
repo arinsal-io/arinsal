@@ -1551,11 +1551,11 @@ pub(super) fn db_put_catree(
 
 /// `db_print` of `db_catree`: `db_print_tree_common` for the root of every base node.
 // Port of erts/emulator/beam/erl_db_catree.c (db_print_catree), OTP-29.1.1.
-pub(super) fn db_print_catree(out: &mut Vec<u8>, show: bool, tb: &TableReadGuard<'_>) {
+pub(super) fn db_print_catree(to: &mut dyn std::io::Write, show: bool, tb: &TableReadGuard<'_>) {
     let mut iter = CATreeRootIterator::init(tb.catree(), tb.common(), true);
     iter.find_first_root();
     loop {
-        crate::db::tree::db_print_tree_common(out, show, tb);
+        crate::db::tree::db_print_tree_common(to, show, tb);
         if !iter.find_next_root(None) {
             break;
         }

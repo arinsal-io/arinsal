@@ -222,7 +222,7 @@ fn queue_port_sched_op_reply(
         REPLY_WORDS + words,
         |heap| build(heap).map(|value| wrap_port_reply(heap, reference, value)),
         |node, locks| {
-            let _ = scheduler.erts_queue_message(receiver, locks, node);
+            scheduler.erts_queue_message(receiver, locks, node);
         },
     )
 }
@@ -966,7 +966,7 @@ fn port_sig_info(port: Option<Port>, _state: u32, op: SigOp, data: &ProcSigData)
             })
         });
         Message::factory_trim_and_close(&mut node);
-        let _ = scheduler.erts_queue_message(receiver, 0, node);
+        scheduler.erts_queue_message(receiver, 0, node);
     });
     REDS_INFO
 }
@@ -1461,14 +1461,11 @@ fn port_sig_monitor(port: Option<Port>, state: u32, op: SigOp, data: &ProcSigDat
         port.lt_monitors()
             .with(port, |monitors| monitors.insert(target));
     } else {
-        let caller = Pid::from_internal(target.view().other());
-        let _ = crate::erts_proc_sig_send_from(
+        crate::process::erts_proc_sig_send_monitor_down(
+            None,
             *port_id,
-            caller,
-            crate::Signal::MonitorDownHalf {
-                half: target,
-                reason: Term::atom(atoms::NOPROC),
-            },
+            target,
+            Term::atom(atoms::NOPROC),
         );
     }
     REDS_MONITOR

@@ -79,11 +79,14 @@ const TAG_IMMED2_MASK: u64 = 0x3f;
 const TAG_IMMED2_ATOM: u64 = 0x0b;
 const NIL: u64 = 0x3b;
 
-// Port of erts/emulator/beam/jit/beam_jit_args.hpp:26-420 (ArgVal and the typed views
-// ArgRegister, ArgXRegister, ArgYRegister, ArgSmall, ArgWord, ArgLabel, ...), OTP-29.1.1.
-// The typed views' constructors are the `ArgVal` constructors of their kind; their `get()`
-// is the `as_*` accessor of that kind.
 impl ArgVal {
+    /// Copies this operand into a view, checking its kind in debug builds.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:156 (ArgVal::as), OTP-29.1.1.
+    #[inline(always)]
+    pub fn r#as<T: From<Self>>(self) -> T {
+        T::from(self)
+    }
+
     /// `ArgVal(t, value)`.
     #[inline(always)]
     pub const fn new(ty: Type, val: u64) -> ArgVal {
@@ -303,8 +306,7 @@ impl ArgVal {
     // Port of erts/emulator/beam/jit/beam_jit_args.hpp:380-390 (ArgSmall::getSigned),
     // OTP-29.1.1.
     pub const fn get_signed(self) -> i64 {
-        debug_assert!(self.is_small());
-        (self.val as i64) >> TAG_IMMED1_SIZE
+        ArgSmall::from_arg(self).get_signed()
     }
 
     /// `ArgLabel::get`.
@@ -361,6 +363,159 @@ impl ArgVal {
     }
 }
 
+macro_rules! arg_view {
+    ($(#[$meta:meta])* $name:ident, $check:ident, $output:ty, $arg:ident => $value:expr) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+        pub struct $name(ArgVal);
+
+        impl $name {
+            #[inline(always)]
+            const fn from_arg(arg: ArgVal) -> Self {
+                debug_assert!(arg.$check());
+                Self(arg)
+            }
+
+            /// Returns this operand's value.
+            #[inline(always)]
+            pub const fn get(self) -> $output {
+                let $arg = self.0;
+                $value
+            }
+        }
+
+        impl From<ArgVal> for $name {
+            #[inline(always)]
+            fn from(arg: ArgVal) -> Self {
+                Self::from_arg(arg)
+            }
+        }
+
+        impl From<$name> for ArgVal {
+            #[inline(always)]
+            fn from(arg: $name) -> Self {
+                arg.0
+            }
+        }
+    };
+}
+
+// Port of erts/emulator/beam/jit/beam_jit_args.hpp:240-269, OTP-29.1.1.
+/// A literal, immediate, or register that supplies a BEAM value.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ArgSource(ArgVal);
+
+impl From<ArgVal> for ArgSource {
+    #[inline(always)]
+    fn from(arg: ArgVal) -> Self {
+        debug_assert!(arg.is_source());
+        Self(arg)
+    }
+}
+
+impl From<ArgSource> for ArgVal {
+    #[inline(always)]
+    fn from(arg: ArgSource) -> Self {
+        arg.0
+    }
+}
+
+/// An X, Y, or floating-point register operand, with its packed type index.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ArgRegister(ArgSource);
+
+impl From<ArgVal> for ArgRegister {
+    #[inline(always)]
+    fn from(arg: ArgVal) -> Self {
+        debug_assert!(arg.is_register());
+        Self(ArgSource::from(arg))
+    }
+}
+
+impl From<ArgRegister> for ArgVal {
+    #[inline(always)]
+    fn from(arg: ArgRegister) -> Self {
+        arg.0.into()
+    }
+}
+
+arg_view!(
+    /// An X register operand, with its packed type index.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:271-288, OTP-29.1.1.
+    ArgXRegister, is_x_register, u32, arg => arg.val as u32 & REG_MASK
+);
+arg_view!(
+    /// A Y register operand, with its packed type index.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:290-307, OTP-29.1.1.
+    ArgYRegister, is_y_register, u32, arg => arg.val as u32 & REG_MASK
+);
+arg_view!(
+    /// A BEAM label operand, including the zero failure-label sentinel.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:195-204, OTP-29.1.1.
+    ArgLabel, is_label, u32, arg => arg.val as u32
+);
+arg_view!(
+    /// A literal operand, whose table index can be negative.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:343-352, OTP-29.1.1.
+    ArgLiteral, is_literal, i64, arg => arg.val as i64
+);
+arg_view!(
+    /// An untagged machine word.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:217-238, OTP-29.1.1.
+    ArgWord, is_word, u64, arg => arg.val
+);
+arg_view!(
+    /// A tagged atom immediate.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:354-363, OTP-29.1.1.
+    ArgAtom, is_atom, u64, arg => arg.val
+);
+arg_view!(
+    /// A tagged small-integer immediate.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:380-399, OTP-29.1.1.
+    ArgSmall, is_small, u64, arg => arg.val
+);
+
+impl ArgXRegister {
+    /// Constructs an X register operand from its index.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:271-277, OTP-29.1.1.
+    pub const fn new(index: u32) -> Self {
+        Self(ArgVal::xreg(index))
+    }
+}
+
+impl ArgYRegister {
+    /// Constructs a Y register operand from its index.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:290-296, OTP-29.1.1.
+    pub const fn new(index: u32) -> Self {
+        Self(ArgVal::yreg(index))
+    }
+}
+
+impl ArgLabel {
+    /// Constructs a label operand from a BeamLabel number.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:195-204, OTP-29.1.1.
+    pub const fn new(label: u32) -> Self {
+        Self(ArgVal::label(label))
+    }
+}
+
+impl ArgSmall {
+    /// Returns the untagged signed value.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:386-390, OTP-29.1.1.
+    pub const fn get_signed(self) -> i64 {
+        (self.get() as i64) >> TAG_IMMED1_SIZE
+    }
+
+    /// Returns the untagged unsigned value.
+    // Port of erts/emulator/beam/jit/beam_jit_args.hpp:392-394, OTP-29.1.1.
+    pub const fn get_unsigned(self) -> u64 {
+        self.get() >> TAG_IMMED1_SIZE
+    }
+}
+
 /// How two register operands lie in memory (`ArgVal::Relation`).
 // Port of erts/emulator/beam/jit/beam_jit_args.hpp:142 (ArgVal::Relation), OTP-29.1.1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -386,5 +541,38 @@ pub fn memory_relation(lhs: ArgVal, rhs: ArgVal) -> Relation {
         Relation::ReverseConsecutive
     } else {
         Relation::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn operand_views_preserve_the_beam_argument() {
+        let x = ArgVal::typed_x(7, 42);
+        let y = ArgVal::typed_y(19, 63);
+        assert_eq!(x.r#as::<ArgXRegister>().0, x);
+        assert_eq!(y.r#as::<ArgYRegister>().0, y);
+        assert_eq!(x.r#as::<ArgXRegister>().get(), 7);
+        assert_eq!(y.r#as::<ArgYRegister>().get(), 19);
+        assert_eq!(ArgVal::label(8).r#as::<ArgLabel>().get(), 8);
+        assert_eq!(ArgVal::literal(-2).r#as::<ArgLiteral>().get(), -2);
+        assert_eq!(ArgVal::word(u64::MAX).r#as::<ArgWord>().get(), u64::MAX);
+        assert_eq!(ArgVal::immed(0x4b).r#as::<ArgAtom>().get(), 0x4b);
+
+        let term = (-39i64 as u64) << TAG_IMMED1_SIZE | TAG_IMMED1_SMALL;
+        let small = ArgVal::immed(term).r#as::<ArgSmall>();
+        assert_eq!(small.get(), term);
+        assert_eq!(small.get_signed(), -39);
+        assert_eq!(small.get_unsigned(), term >> TAG_IMMED1_SIZE);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "arg.is_small()")]
+    fn operand_view_checks_the_immediate_tag() {
+        let _ = ArgVal::immed(NIL).r#as::<ArgSmall>();
     }
 }

@@ -1,9 +1,10 @@
 //! Process configuration and introspection BIFs.
 //! Port of erts/emulator/beam/erl_bif_info.c and erl_process.c, OTP-29.1.1.
 
+use crate::erl_printf::{erts_print, erts_printf_buf, erts_println};
 use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_yield_ret};
 use crate::process::ErtsSchedulerData;
-use crate::{Pid, Priority, Process, Signal};
+use crate::{Pid, Priority, Process};
 use arinsal_term::{
     HeapAlloc, HeapFactory, HeapFactoryBuilder, TemporaryTermBuffer, Term, TermBuilder, TermError,
     TermKind,
@@ -1452,7 +1453,10 @@ fn process_info_item_backtrace(
     p: &mut crate::CP<'_>,
     reserve: usize,
 ) -> Term {
-    let text = backtrace_text(p);
+    // erl_bif_info.c (process_info_aux, ERTS_PI_IX_BACKTRACE): erts_stack_dump into a
+    // temporary dsbuf.
+    let mut text = Vec::new();
+    erts_stack_dump(&mut text, p.process());
     let words = if text.len() <= 64 {
         2 + text.len().div_ceil(8)
     } else {
@@ -1883,8 +1887,8 @@ pub(crate) fn print_function_from_pc(text: &mut impl std::io::Write, pc: usize) 
             -1,
         );
         let offset = pc as isize - std::ptr::from_ref(mfa) as isize;
-        let _ = text.write_all(&buf);
-        let _ = write!(text, "/{} + {offset}", mfa.arity);
+        erts_printf_buf(text, &buf);
+        erts_print!(text, "/{} + {offset}", mfa.arity);
     } else {
         let description = match arinsal_term::ErtsCodePtr::from_addr(pc) {
             cp if cp.is_null() => "invalid",
@@ -1896,21 +1900,8 @@ pub(crate) fn print_function_from_pc(text: &mut impl std::io::Write, pc: usize) 
             cp if cp == crate::beam_jit_main::beam_i_line_breakpoint_cleanup() => "<breakpoint>",
             _ => "unknown function",
         };
-        let _ = text.write_all(description.as_bytes());
+        erts_printf_buf(text, description.as_bytes());
     }
-}
-
-/// The text of `process_info(Pid, backtrace)`: program counter and the stack, innermost first.
-// Port of erts/emulator/beam/erl_process.c:14896 (erts_stack_dump), :14911
-// (erts_program_counter_info), :14970 (stack_element_dump), OTP-29.1.1.
-fn backtrace_text(p: &mut crate::CP<'_>) -> Vec<u8> {
-    if p.process()
-        .self_pid()
-        .is_some_and(|pid| crate::trace::is_sensitive(p.process(), pid))
-    {
-        return Vec::new();
-    }
-    backtrace_with(p.process())
 }
 
 /// `erts_stack_dump(to, to_arg, p)`: nothing for a sensitive process, else the program
@@ -1920,7 +1911,15 @@ pub(crate) fn erts_stack_dump(to: &mut impl std::io::Write, process: &Process) {
     if crate::trace::is_sensitive(process, process.pid()) {
         return;
     }
-    let _ = to.write_all(&backtrace_with(process));
+    erts_program_counter_info(to, process);
+    let base = process.heap.heap_cursor().1 as usize;
+    let mut yreg = 0;
+    for index in 0..process.heap.stack_words() {
+        if let Some(word) = process.stack_get(index) {
+            let slot = base.wrapping_add(index * 8);
+            yreg = stack_element_dump(to, slot, word, yreg);
+        }
+    }
 }
 
 /// `erts_program_counter_info(to, to_arg, p)`: `p->i` and its function, then the arity and,
@@ -1931,73 +1930,51 @@ pub(crate) fn erts_program_counter_info(to: &mut impl std::io::Write, process: &
     use std::sync::atomic::Ordering;
 
     let pc = process.heap.abi.i.addr();
-    let _ = write!(to, "Program counter: {pc:#018x} (");
+    erts_print!(to, "Program counter: {pc:#018x} (");
     print_function_from_pc(to, pc);
-    let _ = to.write_all(b")\n");
+    erts_print!(to, ")\n");
     let state = process.proc_state().load(Ordering::Acquire);
     if state & (psflg::RUNNING | psflg::RUNNING_SYS | psflg::GC) == 0 {
-        let _ = writeln!(to, "arity = {}", process.heap.abi.arity);
+        erts_println!(to, "arity = {}", process.heap.abi.arity);
         if !crate::erl_crash_dump::erts_is_crash_dumping() {
             for &arg in process.arg_reg() {
                 let mut text = b"   ".to_vec();
                 arinsal_arith::printf_term::erts_printf_t(&mut text, arg, i32::MAX);
                 text.push(b'\n');
-                let _ = to.write_all(&text);
+                erts_printf_buf(to, &text);
             }
         }
     }
 }
 
-/// Format the stack dump from its live heap and code fields.
-// Port of erts/emulator/beam/erl_process.c (erts_stack_dump), OTP-29.1.1.
-pub(crate) fn backtrace_with(process: &Process) -> Vec<u8> {
-    use std::io::Write as _;
-
-    let mut text: Vec<u8> = Vec::new();
-
-    // erl_process.c:14911 (erts_program_counter_info). The export-trap entry set by
-    // bif.h:322 (ERTS_BIF_PREP_TRAP) and the dirty wrapper set by erl_nfunc_sched.c
-    // (erts_nfunc_schedule) both lie outside the loaded module code ranges.
-    erts_program_counter_info(&mut text, process);
-    let base = process.heap.heap_cursor().1 as usize;
-    let mut yreg = 0usize;
-    for index in 0..process.heap.stack_words() {
-        let Some(word) = process.stack_get(index) else {
-            continue;
-        };
-        let raw = word.tagged_word() as usize;
-        let native_return = arinsal_term::is_cp(raw as u64);
-        // Port of erts/emulator/beam/erl_process.c:14938-14953
-        // (erts_internal_fun_description_from_pc), OTP-29.1.1: `beam_normal_exit` is the
-        // return address of a process's first call.
-        let normal_exit = raw == crate::beam_jit_main::beam_normal_exit().addr();
-        // A trace frame's return address is a CP of no function
-        // (erts_internal_fun_description_from_pc).
-        let trace_frame = crate::trace::TraceFrameKind::of(raw).is_some();
-        if native_return || normal_exit || trace_frame {
-            let slot = base.wrapping_add(index * 8);
-            let _ = write!(text, "\n{slot:#018x} Return addr {raw:#018x} (");
-            print_function_from_pc(&mut text, raw);
-            text.extend_from_slice(b")\n");
-            yreg = 0;
-            continue;
-        }
-        let _ = write!(text, "{:<8} ", format!("y({yreg})"));
-        yreg += 1;
-        if word.classify() == TermKind::Catch {
-            // Port of erts/emulator/beam/erl_process.c:14992-14995 (stack_element_dump), OTP-29.1.1:
-            // the catch's handler pc and its function.
-            let pc = crate::stacktrace::native_catch_address(word).unwrap_or(0);
-            let _ = write!(text, "Catch {pc:#018x} (");
-            print_function_from_pc(&mut text, pc);
-            text.extend_from_slice(b")\n");
-        } else {
-            // stack_element_dump: `%T\n` with the default print budget.
-            text.extend(crate::erl_printf::printf_t(word, -1));
-            text.push(b'\n');
-        }
+/// `stack_element_dump(to, to_arg, sp, yreg)` of the word `word` at `slot`.
+// Port of erts/emulator/beam/erl_process.c (stack_element_dump), OTP-29.1.1.
+fn stack_element_dump(to: &mut impl std::io::Write, slot: usize, word: Term, yreg: usize) -> usize {
+    let raw = word.tagged_word() as usize;
+    let native_return = arinsal_term::is_cp(raw as u64);
+    // `beam_normal_exit` is the return address of a process's first call.
+    let normal_exit = raw == crate::beam_jit_main::beam_normal_exit().addr();
+    let trace_frame = crate::trace::TraceFrameKind::of(raw).is_some();
+    if native_return || normal_exit || trace_frame {
+        erts_print!(to, "\n{slot:#018x} ");
+        erts_print!(to, "Return addr {raw:#018x} (");
+        print_function_from_pc(to, raw);
+        erts_print!(to, ")\n");
+        return 0;
     }
-    text
+
+    erts_print!(to, "{:<8} ", format!("y({yreg})"));
+    if word.classify() == TermKind::Catch {
+        let pc = crate::stacktrace::native_catch_address(word).unwrap_or(0);
+        erts_print!(to, "Catch {pc:#018x} (");
+        print_function_from_pc(to, pc);
+        erts_print!(to, ")\n");
+    } else {
+        let mut text = crate::erl_printf::printf_t(word, -1);
+        text.push(b'\n');
+        erts_printf_buf(to, &text);
+    }
+    yreg + 1
 }
 
 fn current_stacktrace(
@@ -2149,31 +2126,51 @@ pub(crate) fn process_info_call(p: &mut crate::CP<'_>, target: Term, item: Optio
     let reference = crate::natives::erl_bif_unique::erts_make_ref(p);
     crate::proc_create::raw::fetch_signals(p);
     p.msgq_set_save_end();
-    let requester = p.process().self_pid().expect("running process");
-    let signal = process_info_raw::with_pi_args(item_ix, item_extra, len, |items, extras| {
-        Signal::ProcessInfo(crate::ProcessInfoRequest::new(
-            requester,
+    let enqueued = process_info_raw::with_pi_args(item_ix, item_extra, len, |items, extras| {
+        erts_proc_sig_send_process_info_request(
+            p,
+            pid,
             reference,
             items,
             extras,
             flags | ERTS_PI_FLAG_REQUEST_FOR_OTHER,
             reserve_size,
-        ))
+        )
     });
-    match crate::erts_proc_sig_send_signal(p.process(), pid, signal) {
-        Ok(()) => {
-            crate::signals::elevate_sig_handling_prio(p.as_ptr(), pid, None);
-            erts_bif_prep_trap_ret(p, crate::natives::bif::await_result_export(), &[reference])
-        }
-        Err(error) => {
-            p.msgq_set_save_first();
-            match error.error() {
-                crate::Error::NoProcess => Term::atom(arinsal_term::atoms::UNDEFINED),
-                crate::Error::Capacity => {
-                    erts_bif_prep_error(p, arinsal_term::exc::EXC_SYSTEM_LIMIT)
-                }
-            }
-        }
+    if enqueued {
+        erts_bif_prep_trap_ret(p, crate::natives::bif::await_result_export(), &[reference])
+    } else {
+        p.msgq_set_save_first();
+        Term::atom(arinsal_term::atoms::UNDEFINED)
+    }
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_process_info_request),
+// OTP-29.1.1.
+fn erts_proc_sig_send_process_info_request(
+    p: &mut crate::CP<'_>,
+    to: Pid,
+    reference: Term,
+    items: &[i32],
+    extras: Option<&[Term]>,
+    flags: i32,
+    reserve_size: usize,
+) -> bool {
+    let from = p.pid();
+    let signal =
+        crate::ProcessInfoRequest::new(from, reference, items, extras, flags, reserve_size);
+    if crate::proc_queue_signal(
+        Some(p.process()),
+        from.into(),
+        to,
+        &mut Some(signal.into_signal()),
+        false,
+        arinsal_term::message::sigtag::OP_PROCESS_INFO,
+    ) {
+        crate::signals::elevate_sig_handling_prio(p.as_ptr(), to, None);
+        true
+    } else {
+        false
     }
 }
 
@@ -2214,7 +2211,7 @@ pub(crate) fn handle_process_info(
         let message = node.message_words_mut();
         message.term = reply;
         message.data = Some(arinsal_term::message::MessageData::heap_frag(fragment));
-        let _ = crate::erts_queue_proc_message(esdp, p.process(), recipient.proc_ref(), 0, node);
+        crate::erts_queue_proc_message(esdp, p.process(), recipient.proc_ref(), 0, node);
     });
     reds.min(i32::MAX / 8) * 4 + 8
 }
@@ -2364,34 +2361,20 @@ fn exec_process_flag_3(
 // (`erts_internal_suspend_process_2`), OTP-29.1.1.
 pub(crate) fn suspend_process(p: &mut crate::CP<'_>, target: Term, options: Term) -> Term {
     let caller = p.process().self_pid().expect("suspend_process has a pid");
-    let (result, requested) = suspend_core(p, caller, target, options);
-    if let Some(target_pid) = requested {
-        // Port of erts/emulator/beam/erl_proc_sig_queue.c:3192-3233
-        // (`erts_proc_sig_send_sync_suspend`), OTP-29.1.1: prioritize the target after queuing
-        // the synchronous or tagged suspend reply request.
-        crate::signals::elevate_sig_handling_prio(p.as_ptr(), target_pid, None);
-    }
-    result
+    suspend_core(p, caller, target, options)
 }
 
-/// The body of `erts_internal_suspend_process_2` for the running process `me`. The pid is set
-/// when a reply request was queued, which asks for the target's signal handling priority to be
-/// raised.
-fn suspend_core(
-    p: &mut crate::CP<'_>,
-    me: Pid,
-    target: Term,
-    options: Term,
-) -> (Term, Option<Pid>) {
+// Port of erts/emulator/beam/erl_process.c (erts_internal_suspend_process_2), OTP-29.1.1.
+fn suspend_core(p: &mut crate::CP<'_>, me: Pid, target: Term, options: Term) -> Term {
     use arinsal_term::atoms;
     if Pid::from_term(target) == Some(me) {
-        return (Term::atom(atoms::BADARG), None);
+        return Term::atom(atoms::BADARG);
     }
     let Some(target_pid) = Pid::from_term(target) else {
-        return (Term::atom(atoms::BADARG), None);
+        return Term::atom(atoms::BADARG);
     };
     let parsed = match parse_suspend_options(options) {
-        None => return (Term::atom(atoms::BADOPT), None),
+        None => return Term::atom(atoms::BADOPT),
         Some(parsed) => parsed,
     };
     let outcome = match crate::suspend::suspend_remote(
@@ -2401,7 +2384,7 @@ fn suspend_core(
         parsed.unless_suspending,
         parsed.asynchronous,
     ) {
-        Err(()) => return (Term::atom(atoms::SYSTEM_LIMIT), None),
+        Err(()) => return Term::atom(atoms::SYSTEM_LIMIT),
         Ok(outcome) => outcome,
     };
     // Port of erts/emulator/beam/erl_process.c:9061-9163, OTP-29.1.1: a synchronous suspend on a
@@ -2420,21 +2403,18 @@ fn suspend_core(
     } else {
         None
     };
-    let mut requested = None;
     if let Some(tag) = reference.or(parsed.tag) {
-        let default = if reference.is_some() {
+        let reply = if reference.is_some() {
             result
         } else {
-            Term::atom(atoms::SUSPENDED)
+            Term::NON_VALUE
         };
-        if crate::suspend::send_sync_suspend(p, me, target_pid, tag, default, reference.is_none()) {
-            requested = Some(target_pid);
-        }
+        crate::suspend::erts_proc_sig_send_sync_suspend(p, target_pid, tag, reply);
     }
     if outcome.noproc && !parsed.asynchronous {
-        return (Term::atom(atoms::BADARG), requested);
+        return Term::atom(atoms::BADARG);
     }
-    (reference.unwrap_or(result), requested)
+    reference.unwrap_or(result)
 }
 
 struct SuspendOptions {
@@ -2685,13 +2665,13 @@ process_info_looper(Parent) ->
         let mut process = crate::boot::test_empty_process();
         let me = crate::Pid::new(1, 0);
         let self_pid = me.to_term().expect("self pid");
-        let (self_bad, _) =
+        let self_bad =
             super::suspend_core(&mut process.c_p(), me, self_pid, arinsal_term::Term::NIL);
         similar_asserts::assert_eq!(
             self_bad,
             arinsal_term::Term::atom(arinsal_term::atoms::BADARG)
         );
-        let (not_pid, _) = super::suspend_core(
+        let not_pid = super::suspend_core(
             &mut process.c_p(),
             me,
             arinsal_term::Term::atom(arinsal_term::atoms::TRUE),

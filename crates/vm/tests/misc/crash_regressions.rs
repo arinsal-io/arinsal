@@ -133,3 +133,162 @@ fn system_process_exit_crash_dump_matches_otp() {
     let arinsal = crate::common::arinsal_binary().expect("build arinsal first");
     assert_eq!(exit_slogan(&arinsal), exit_slogan(Path::new("erl")));
 }
+
+#[test]
+fn crash_dump_byte_limit_matches_otp() {
+    fn limited_dump(program: &Path) -> Vec<u8> {
+        let scratch = ScratchDir::new("crash-dump-byte-limit");
+        let dump = scratch.path().join("erl_crash.dump");
+        let output = arinsal_difftest::child::timeout()
+            .arg("60")
+            .arg(program)
+            .args([
+                "+S",
+                "1",
+                "-noshell",
+                "-eval",
+                "erlang:halt(\"diagnostic layering differential probe\").",
+            ])
+            .env("ERL_CRASH_DUMP", &dump)
+            .env("ERL_CRASH_DUMP_SECONDS", "-1")
+            .env("ERL_CRASH_DUMP_BYTES", "64")
+            .output_polled()
+            .expect("run limited crash dump probe");
+        assert_eq!(output.status.code(), Some(1), "{program:?}");
+
+        let dump = std::fs::read(dump).expect("read limited dump");
+        let marker = b"\n=abort:CRASH DUMP SIZE LIMIT REACHED\n";
+        assert_eq!(dump.len(), 64 + marker.len(), "{program:?}");
+        assert_eq!(&dump[64..], marker, "{program:?}");
+        let mut lines = dump.splitn(3, |&byte| byte == b'\n');
+        assert_eq!(lines.next(), Some(b"=erl_crash_dump:0.5".as_slice()));
+        assert_eq!(lines.next().unwrap().len(), 24, "ctime output");
+        lines.next().unwrap().to_vec()
+    }
+
+    let arinsal = crate::common::arinsal_binary().expect("build arinsal first");
+    assert_eq!(limited_dump(&arinsal), limited_dump(Path::new("erl")));
+}
+
+#[test]
+fn break_info_reports_match_otp() {
+    fn reports(program: &Path) -> Vec<u8> {
+        let output = arinsal_difftest::child::timeout()
+            .arg("60")
+            .arg(program)
+            .args([
+                "+S",
+                "1",
+                "-noshell",
+                "-eval",
+                r#"
+                true = register(print_info_probe, self()),
+                Port = open_port({spawn_executable, "/bin/cat"}, [binary]),
+                true = register(print_info_probe_port, Port),
+                Procs = erlang:system_info(procs),
+                {_,_} = binary:match(Procs, <<"\nName: print_info_probe\n">>),
+                {_,_} = binary:match(Procs, <<"\nRegistered as: print_info_probe_port\n">>),
+                true = port_close(Port),
+                Loaded = erlang:system_info(loaded),
+                [<<"Current code: ", Current/binary>>, <<"Old code: 0">> | _] =
+                    binary:split(Loaded, <<10>>, [global]),
+                true = binary_to_integer(Current) > 0,
+                <<"=node:'nonode@nohost'\n=no_distribution\n">> = erlang:system_info(dist),
+                Info = erlang:system_info(info),
+                Sections = [Line || <<"=", _/binary>> = Line <-
+                                        binary:split(Info, <<10>>, [global])],
+                [<<"=memory">> | _] = Sections,
+                true = lists:member(<<"=allocator:sys_alloc">>, Sections),
+                io:put_chars(lists:join(10, Sections)),
+                halt().
+                "#,
+            ])
+            .output_polled()
+            .expect("run break info probe");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{program:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    let arinsal = crate::common::arinsal_binary().expect("build arinsal first");
+    assert_eq!(reports(&arinsal), reports(Path::new("erl")));
+}
+
+/// erl_crash_dump.c (erl_crash_dump_v): with ERTS_HAVE_TRY_CATCH every scheduler block is
+/// printed under ERTS_SYS_TRY_CATCH right after "Calling Thread", and a fault prints
+/// `** crashed **` after the block's last field, `Current Process Limited Stack Trace:`, before
+/// the next section. The layout of the scheduler and run queue sections (field names, stack
+/// trace functions, section order) up to `=memory` must match OTP's, and no catch fired.
+#[test]
+fn crash_dump_scheduler_blocks_match_otp() {
+    fn scheduler_sections(program: &Path) -> Vec<String> {
+        let scratch = ScratchDir::new("crash-dump-scheduler-blocks");
+        let dump = scratch.path().join("erl_crash.dump");
+        let output = arinsal_difftest::child::timeout()
+            .arg("60")
+            .arg(program)
+            .args([
+                "+S",
+                "1",
+                "+SDcpu",
+                "1",
+                "+SDio",
+                "1",
+                "-noshell",
+                "-eval",
+                "erlang:halt(\"scheduler block probe\").",
+            ])
+            .env("ERL_CRASH_DUMP", &dump)
+            .env("ERL_CRASH_DUMP_SECONDS", "-1")
+            .output_polled()
+            .expect("run scheduler block probe");
+        assert_eq!(output.status.code(), Some(1), "{program:?}");
+        let dump =
+            String::from_utf8_lossy(&std::fs::read(dump).expect("read crash dump")).into_owned();
+        let lines: Vec<&str> = dump
+            .lines()
+            .skip_while(|line| !line.starts_with("Calling Thread: "))
+            .take_while(|line| *line != "=memory")
+            .collect();
+        assert!(!lines.contains(&"** crashed **"), "{program:?}: {lines:#?}");
+        // The current process's stack trace closes its scheduler block.
+        let trace = lines
+            .iter()
+            .position(|line| *line == "Current Process Limited Stack Trace:")
+            .unwrap_or_else(|| panic!("{program:?}: no stack trace: {lines:#?}"));
+        let next = trace
+            + 1
+            + lines[trace + 1..]
+                .iter()
+                .position(|line| !line.starts_with("0x"))
+                .expect("a section follows the scheduler block");
+        assert!(lines[next].starts_with('='), "{program:?}: {}", lines[next]);
+        // Values (flags, lengths, addresses) differ between runs; field names, section
+        // headers and the functions of the stack trace do not.
+        lines
+            .iter()
+            .map(|line| {
+                if line.starts_with('=') {
+                    (*line).to_owned()
+                } else if line.starts_with("0x") {
+                    let function = line.find(" (").map_or("", |at| &line[at..]);
+                    format!("<sp>:SReturn addr <cp>{function}")
+                } else {
+                    line.split_once(':')
+                        .map_or(*line, |(field, _)| field)
+                        .to_owned()
+                }
+            })
+            .collect()
+    }
+
+    let arinsal = crate::common::arinsal_binary().expect("build arinsal first");
+    assert_eq!(
+        scheduler_sections(&arinsal),
+        scheduler_sections(Path::new("erl"))
+    );
+}

@@ -7,12 +7,15 @@
 //!
 //! Port of `erts/emulator/drivers/common/inet_drv.c` (`tcp_inet_ctl`,
 //! `tcp_inet_command`, `tcp_message`, `tcp_closed_message`), OTP-29.1.1.
+#![deny(unsafe_code)]
 
+use self::raw::{
+    BUFFER_STACK_KEY, DrvBinary, InetAsyncTmo, InetDescPtr, sendfile_chunk, set_nonblock,
+    sock_sendv, write_control,
+};
+pub(crate) use self::raw::{alloc_buffer, release_buffer};
 use crate::Pid;
 use crate::drv::{DrvData, DrvPortPtr, ErlDrvEntry, ErlDrvMonitor, ErlIOVec, Port, layout};
-use crate::inet_drv_raw::write_control;
-use crate::inet_drv_raw::{BUFFER_STACK_KEY, DrvBinary, InetAsyncTmo, InetDescPtr};
-pub(crate) use crate::inet_drv_raw::{alloc_buffer, release_buffer};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem};
 use arinsal_packet::{
     HttpAtom, PacketCallbacks, PacketHttpUri, PacketOptions, PacketState, PacketType, UriType,
@@ -30,6 +33,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::atomic::Ordering;
 
 mod inet_ctl;
+#[allow(unsafe_code)]
+pub(crate) mod raw;
 pub(crate) use inet_ctl::{
     INET_ADDRESS_SIZE, INET_AF_UNSPEC, InetAddress, inet_ctl, inet_get_address, inet_set_faddress,
 };
@@ -320,7 +325,7 @@ pub(crate) static INET_DRIVER_ENTRY: ErlDrvEntry = ErlDrvEntry {
 
 // Port of erts/emulator/drivers/common/inet_drv.c:4597-4689 (inet_init), OTP-29.1.1.
 fn inet_init() -> i32 {
-    let n = crate::inet_drv_raw::sysconf_iov_max();
+    let n = raw::sysconf_iov_max();
     IOV_MAX.init(if n > 0 { n as usize } else { 16 });
     let mut key = -1;
     if arinsal_drv::erl_drv_thread::erl_drv_tsd_key_create(
@@ -471,45 +476,6 @@ mod entry {
             .expect("process_exit passes its monitor")
             .id();
         super::tcp_inet_process_exit(port, sock, monitor);
-    }
-}
-
-// g_inet_udp
-pub(crate) fn set_nonblock(fd: RawFd) {
-    // SAFETY: fcntl only changes flags on a descriptor this driver owns.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-    }
-}
-
-// g_inet_udp
-pub(crate) fn zeroed<T>() -> T {
-    // SAFETY: callers use this for C structs whose all-zero bit pattern is valid.
-    unsafe { std::mem::zeroed() }
-}
-
-// g_inet_udp
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn set_nosigpipe(_fd: RawFd) {
-    // Linux has no SO_NOSIGPIPE; erts ignores SIGPIPE process-wide and sends with MSG_NOSIGNAL.
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn set_nosigpipe(fd: RawFd) {
-    let one = 1i32;
-    // SAFETY: the descriptor is a socket this driver just created.
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            (&one as *const i32).cast(),
-            std::mem::size_of::<i32>() as libc::socklen_t,
-        );
     }
 }
 
@@ -763,7 +729,7 @@ fn tcp_send(handle: Port, inner: &mut TcpDescriptor, ptr: &[u8]) -> i32 {
         inner.inet.flags |= INET_IGNORE_WRITE;
         0
     } else if inner.tcp_add_flags & TCP_ADDF_DELAY_SEND != 0 {
-        crate::inet_drv_raw::sock_send(fd, &buf[..0]);
+        raw::sock_send(fd, &buf[..0]);
         0
     } else {
         let iov = [
@@ -1056,7 +1022,6 @@ pub(crate) fn inet_ctl_open(
         Err(error) => return ctl_error(error, rbuf, rsize),
     };
     set_nonblock(fd.as_raw_fd());
-    set_nosigpipe(fd.as_raw_fd());
     desc.s = SockFd::new(fd);
     desc.event = libc::c_long::from(desc.s.as_raw_fd());
     desc.state = INET_STATE_OPEN;
@@ -1079,8 +1044,8 @@ pub(crate) fn inet_ctl_fdopen(
 ) -> isize {
     if bound {
         // Check that it is a socket and that the socket is bound.
-        let mut name: libc::sockaddr_storage = zeroed();
-        let rc = crate::inet_drv_raw::sock_name(s, &mut name);
+        let mut name = raw::zero_sockaddr_storage();
+        let rc = raw::sock_name(s, &mut name);
         if rc < 0 {
             return ctl_error(last_errno(), rbuf, rsize);
         }
@@ -1097,12 +1062,11 @@ pub(crate) fn inet_ctl_fdopen(
         return ctl_error(last_errno(), rbuf, rsize);
     }
     set_nonblock(s);
-    set_nosigpipe(s);
     desc.state = INET_STATE_OPEN;
     if ty == libc::SOCK_STREAM {
         // Check if connected.
-        let mut name: libc::sockaddr_storage = zeroed();
-        let rc = crate::inet_drv_raw::sock_peer(s, &mut name);
+        let mut name = raw::zero_sockaddr_storage();
+        let rc = raw::sock_peer(s, &mut name);
         if rc == 0 {
             desc.state = INET_STATE_CONNECTED;
         }
@@ -1162,8 +1126,7 @@ fn listen_socket(
     let backlog = i16::from_be_bytes([data[0], data[1]]) as i32;
     // `desc->inet.s`: an open descriptor has its socket.
     let fd = inner.inet.s.as_raw_fd();
-    // SAFETY: fd is the socket this descriptor owns.
-    let rc = unsafe { libc::listen(fd, backlog) };
+    let rc = raw::sock_listen(fd, backlog);
     if rc < 0 {
         return ctl_error(last_errno(), rbuf, rsize);
     }
@@ -1198,7 +1161,7 @@ fn connect_socket(
         Err(xerror) => return ctl_xerror(xerror, rbuf, rsize),
     };
     let fd = inner.inet.s.as_raw_fd();
-    let rc = crate::inet_drv_raw::sock_connect(fd, &inner.inet.remote, len);
+    let rc = raw::sock_connect(fd, &inner.inet.remote, len);
     if rc == 0 {
         inner.inet.state = INET_STATE_CONNECTED;
         if inner.inet.active != INET_PASSIVE {
@@ -1377,7 +1340,6 @@ fn sock_accept(inner: &TcpDescriptor) -> Result<OwnedFd, i32> {
     match crate::port::accept_cloexec(&inner.inet.s) {
         Ok(accepted) => {
             set_nonblock(accepted.as_raw_fd());
-            set_nosigpipe(accepted.as_raw_fd());
             Ok(accepted)
         }
         Err(error) => Err(error.raw_os_error().unwrap_or(libc::EIO)),
@@ -1611,7 +1573,7 @@ fn get_ifconf(s: RawFd) -> Result<(*mut u8, usize), i32> {
         erts_alloc_enomem(ErtsAlcType::DRV, buflen);
     }
     loop {
-        match crate::inet_drv_raw::sock_ifconf(s, buf, buflen) {
+        match raw::sock_ifconf(s, buf, buflen) {
             Err(res) => {
                 if res != libc::EINVAL || ifc_len != 0 {
                     crate::drv::binary::free(buf.cast());
@@ -1718,8 +1680,7 @@ fn shutdown_sock(
         return ctl_reply_ok(rbuf, rsize);
     }
     let fd = inner.inet.s.as_raw_fd();
-    // SAFETY: fd is the connected socket this driver owns.
-    let rc = unsafe { libc::shutdown(fd, how) };
+    let rc = raw::sock_shutdown(fd, how);
     if rc < 0 {
         if how != libc::SHUT_RD {
             inner.tcp_add_flags |= TCP_ADDF_SHUTDOWN_WR_DONE;
@@ -1738,8 +1699,7 @@ fn tcp_shutdown_async(handle: Port, inner: &mut TcpDescriptor) {
         libc::SHUT_RDWR
     };
     let fd = inner.inet.s.as_raw_fd();
-    // SAFETY: fd is the connected socket this driver owns.
-    if unsafe { libc::shutdown(fd, how) } < 0 {
+    if raw::sock_shutdown(fd, how) < 0 {
         tcp_shutdown_error(handle, inner, last_errno());
     } else {
         inner.tcp_add_flags |= TCP_ADDF_SHUTDOWN_WR_DONE;
@@ -1790,16 +1750,6 @@ pub(crate) fn inet_input_count(desc: &mut InetDescriptor, len: usize) {
     let dvi = desc.recv_dvi;
     desc.recv_dvi = dvi + ((len as f64 - avg) - dvi) / n as f64;
     desc.recv_cnt = n;
-}
-
-/// `sock_sendv`: one `writev` of `iov`. Port of erts/emulator/drivers/common/inet_drv.c:649-650, OTP-29.1.1.
-///
-/// Every `iovec` must point into memory that stays alive and unmodified for the call.
-fn sock_sendv(fd: RawFd, iov: &[libc::iovec]) -> isize {
-    // SAFETY: fd is a socket this driver owns; the callers build `iov` from borrowed
-    // slices (the send header and payload, or segments held by `sendq`) that outlive
-    // this call and are only read by `writev`.
-    unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as libc::c_int) }
 }
 
 /// `MAX_VSIZE`: the most entries one `sock_sendv` passes.
@@ -1927,9 +1877,7 @@ fn tcp_inet_sendfile(port: Port, inner: &mut TcpDescriptor) -> i32 {
                     panic!("ioq empty when sendfile.ioq_skip > 0");
                 };
                 let bytes_to_send = sf.ioq_skip.min(head.len());
-                // SAFETY: s is the connected socket this driver owns and head holds at
-                // least bytes_to_send initialized bytes.
-                unsafe { libc::send(s, head.as_ptr().cast(), bytes_to_send, 0) }
+                raw::sock_send(s, &head[..bytes_to_send])
             });
             if n >= 0 {
                 sf.ioq_skip -= n as usize;
@@ -1984,47 +1932,6 @@ fn tcp_inet_sendfile(port: Port, inner: &mut TcpDescriptor) -> i32 {
             tcp_send_error(port, inner, err)
         }
     }
-}
-
-/// One sendfile(2) call: `(bytes, errno)`, with bytes `-1` on error.
-///
-/// Port of erts/emulator/drivers/common/inet_drv.c:14123-14125 (Linux), OTP-29.1.1.
-#[cfg(target_os = "linux")]
-fn sendfile_chunk(s: RawFd, file: RawFd, offset: u64, bytes_to_send: u64) -> (i64, i32) {
-    let mut offset = offset as libc::off_t;
-    // SAFETY: s is the connected socket, file the dup'ed descriptor this socket owns,
-    // and offset a live local.
-    let n = unsafe { libc::sendfile(s, file, &mut offset, bytes_to_send as usize) };
-    let err = if n < 0 { last_errno() } else { 0 };
-    (n as i64, err)
-}
-
-/// One sendfile(2) call: `(bytes, errno)`, with bytes `-1` on error.
-///
-/// Port of erts/emulator/drivers/common/inet_drv.c:14126-14153 (`__DARWIN__`), OTP-29.1.1.
-#[cfg(target_os = "macos")]
-fn sendfile_chunk(s: RawFd, file: RawFd, offset: u64, bytes_to_send: u64) -> (i64, i32) {
-    let mut bytes_sent = bytes_to_send as libc::off_t;
-    // SAFETY: file is the dup'ed descriptor this socket owns, s the connected socket,
-    // bytes_sent a live local, and no header/trailer vector is passed.
-    let error = unsafe {
-        libc::sendfile(
-            file,
-            s,
-            offset as libc::off_t,
-            &mut bytes_sent,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    let err = if error < 0 { last_errno() } else { 0 };
-    let mut n = bytes_sent as i64;
-    // EAGAIN/EINTR report partial success by setting bytes_sent, so error handling is
-    // skipped if nonzero, and EOF handling if zero.
-    if error < 0 && ((err != libc::EAGAIN && err != libc::EINTR) || bytes_sent == 0) {
-        n = -1;
-    }
-    (n, err)
 }
 
 /// Port of erts/emulator/drivers/common/inet_drv.c:13987-14046 (tcp_sendfile_completed),
@@ -2099,7 +2006,7 @@ impl AsRawFd for SockFd {
 
 impl AsFd for SockFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        crate::inet_drv_raw::sock_borrow(&self.fd)
+        raw::sock_borrow(&self.fd)
     }
 }
 
@@ -2108,7 +2015,7 @@ impl AsFd for SockFd {
 // Port of erts/emulator/drivers/common/inet_drv.c:10862 (inet_emergency_close), OTP-29.1.1.
 pub(crate) fn inet_emergency_close(desc: &InetDescriptor) {
     if desc.s.as_raw_fd() != -1 {
-        crate::inet_drv_raw::sock_close(desc.s.as_raw_fd());
+        raw::sock_close(desc.s.as_raw_fd());
     }
 }
 
@@ -2116,7 +2023,7 @@ pub(crate) fn inet_emergency_close(desc: &InetDescriptor) {
 /// ignored by this driver): close it.
 // Port of erts/emulator/drivers/common/inet_drv.c:4625 (inet_stop_select), OTP-29.1.1.
 pub(crate) fn inet_stop_select(event: RawFd) {
-    crate::inet_drv_raw::sock_close(event);
+    raw::sock_close(event);
 }
 
 /// `desc->mode`.
@@ -2420,8 +2327,7 @@ fn prep_tcp_inet_start(port: DrvPortPtr) -> DrvData {
 pub(crate) fn sock_getopt_int(fd: RawFd, level: i32, name: i32) -> Option<i32> {
     let mut val = 0i32;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    let rc =
-        crate::inet_drv_raw::sock_getopt(fd, level, name, (&mut val as *mut i32).cast(), &mut len);
+    let rc = raw::sock_getopt(fd, level, name, (&mut val as *mut i32).cast(), &mut len);
     (rc == 0).then_some(val)
 }
 
@@ -2443,7 +2349,7 @@ pub(crate) fn inet_setopt(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        crate::inet_drv_raw::sock_setopt(fd, proto, ty, arg, arg_sz) == 0 || !propagate
+        raw::sock_setopt(fd, proto, ty, arg, arg_sz) == 0 || !propagate
     }
 }
 
@@ -2476,7 +2382,7 @@ fn setopt_prio_tos_trick(
 ) -> bool {
     let mut prio = 0i32;
     let mut prio_sz = std::mem::size_of::<i32>() as libc::socklen_t;
-    let res_prio = crate::inet_drv_raw::sock_getopt(
+    let res_prio = raw::sock_getopt(
         fd,
         libc::SOL_SOCKET,
         libc::SO_PRIORITY,
@@ -2485,17 +2391,17 @@ fn setopt_prio_tos_trick(
     );
     let mut tos = 0i32;
     let mut tos_sz = std::mem::size_of::<i32>() as libc::socklen_t;
-    let res_tos = crate::inet_drv_raw::sock_getopt(
+    let res_tos = raw::sock_getopt(
         fd,
         libc::IPPROTO_IP,
         libc::IP_TOS,
         (&mut tos as *mut i32).cast(),
         &mut tos_sz,
     );
-    let mut res = crate::inet_drv_raw::sock_setopt(fd, proto, ty, arg, arg_sz);
+    let mut res = raw::sock_setopt(fd, proto, ty, arg, arg_sz);
     if res == 0 && ty != libc::SO_PRIORITY {
         if ty != libc::IP_TOS && res_tos == 0 {
-            let restored = crate::inet_drv_raw::sock_setopt(
+            let restored = raw::sock_setopt(
                 fd,
                 libc::IPPROTO_IP,
                 libc::IP_TOS,
@@ -2507,7 +2413,7 @@ fn setopt_prio_tos_trick(
             }
         }
         if res == 0 && res_prio == 0 {
-            let restored = crate::inet_drv_raw::sock_setopt(
+            let restored = raw::sock_setopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_PRIORITY,
@@ -2547,24 +2453,24 @@ pub(crate) fn open_inet_socket(
 #[cfg(target_os = "linux")]
 fn open_socket_in_netns(domain: i32, ty: i32, proto: i32, path: &[u8]) -> Result<OwnedFd, i32> {
     // Port of inet_drv.c:5133-5199 (`inet_ctl_open` `HAVE_SETNS`), OTP-29.1.1.
-    let current_ns = crate::inet_drv_raw::open_rdonly(b"/proc/self/ns/net")?;
-    let new_ns = match crate::inet_drv_raw::open_rdonly(path) {
+    let current_ns = raw::open_rdonly(b"/proc/self/ns/net")?;
+    let new_ns = match raw::open_rdonly(path) {
         Ok(fd) => fd,
         Err(save_errno) => {
-            crate::inet_drv_raw::close_eintr(current_ns);
+            raw::close_eintr(current_ns);
             return Err(save_errno);
         }
     };
-    if crate::inet_drv_raw::setns(new_ns, libc::CLONE_NEWNET) != 0 {
+    if raw::setns(new_ns, libc::CLONE_NEWNET) != 0 {
         let save_errno = last_errno();
-        crate::inet_drv_raw::close_eintr(new_ns);
-        crate::inet_drv_raw::close_eintr(current_ns);
+        raw::close_eintr(new_ns);
+        raw::close_eintr(current_ns);
         return Err(save_errno);
     }
-    crate::inet_drv_raw::close_eintr(new_ns);
+    raw::close_eintr(new_ns);
 
     let opened = crate::port::socket_cloexec(domain, ty, proto);
-    if crate::inet_drv_raw::setns(current_ns, libc::CLONE_NEWNET) != 0 {
+    if raw::setns(current_ns, libc::CLONE_NEWNET) != 0 {
         let save_errno = if opened.is_ok() {
             last_errno()
         } else {
@@ -2575,12 +2481,12 @@ fn open_socket_in_netns(domain: i32, ty: i32, proto: i32, path: &[u8]) -> Result
                 .unwrap_or(libc::EIO)
         };
         if let Ok(fd) = opened {
-            crate::inet_drv_raw::close_eintr(fd.into_raw_fd());
+            raw::close_eintr(fd.into_raw_fd());
         }
-        crate::inet_drv_raw::close_eintr(current_ns);
+        raw::close_eintr(current_ns);
         return Err(save_errno);
     }
-    crate::inet_drv_raw::close_eintr(current_ns);
+    raw::close_eintr(current_ns);
     opened.map_err(io_errno)
 }
 
@@ -2604,8 +2510,8 @@ pub(crate) fn ctl_reply(rep: u8, data: &[u8], rbuf: &mut *mut c_char, rsize: usi
             erts_alloc_enomem(ErtsAlcType::DRV, len);
         }
     }
-    crate::inet_drv_raw::write_control(*rbuf, 0, &[rep]);
-    crate::inet_drv_raw::write_control(*rbuf, 1, data);
+    write_control(*rbuf, 0, &[rep]);
+    write_control(*rbuf, 1, data);
     len as isize
 }
 
@@ -4288,16 +4194,13 @@ fn poll_connect(port: Port, inner: &mut TcpDescriptor) {
     let fd = inner.inet.s.as_raw_fd();
     let mut err = 0i32;
     let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
-    // SAFETY: fd is the connecting socket this driver owns.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            (&mut err as *mut i32).cast(),
-            &mut len,
-        )
-    };
+    let rc = raw::sock_getopt(
+        fd,
+        libc::SOL_SOCKET,
+        libc::SO_ERROR,
+        (&mut err as *mut i32).cast(),
+        &mut len,
+    );
     // Port of inet_drv.c:14275: any `SO_ERROR` or a failed getsockopt is connect failure.
     if rc < 0 || err != 0 {
         // Restore state.

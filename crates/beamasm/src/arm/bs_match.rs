@@ -4,7 +4,7 @@
 
 use super::beam_asm::{NUM_REGISTER_BACKED_XREGS, TMP1, is_register_backed};
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::Type;
+use crate::common::args::{ArgLabel, Type};
 use crate::common::process;
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::rt::addr;
@@ -136,7 +136,7 @@ impl BeamModuleAssembler {
             &[Gpr::x(21), Gpr::x(10), Gpr::x(9), CTX],
         );
         if fail != 0 {
-            let fail = self.label(fail);
+            let fail = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.cbz(Gpr::x(0), fail);
         }
         self.store_register(dst, Gpr::x(0))
@@ -151,7 +151,7 @@ impl BeamModuleAssembler {
         let src_reg = self.source_reg_into(src, Gpr::x(8));
         self.code.emit(|e| e.mov_reg(Gpr::x(8), src_reg));
         if fail != 0 {
-            let fail_label = self.label(fail);
+            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.tbnz(Gpr::x(8), 0, fail_label);
         }
         self.code.emit(|e| {
@@ -163,7 +163,7 @@ impl BeamModuleAssembler {
         });
         self.code.b_cond(Cond::Eq, hit);
         if fail != 0 {
-            let fail_label = self.label(fail);
+            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.emit(|e| {
                 e.and_imm(Gpr::x(9), Gpr::x(10), 0x38)?;
                 e.cmp_imm(Gpr::x(9), 0x20, false)
@@ -259,7 +259,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:360-369, OTP-29.1.1.
     pub fn emit_bs_test_unit(&mut self, ctx: ArgVal, unit: u32, fail: u32) {
         let context = self.source_reg(ctx);
-        let label = self.label(fail);
+        let label = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.emit(|e| {
             e.ldur(ARG3, context, 14)?;
             e.ldur(ARG4, context, 22)?;
@@ -276,7 +276,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp (emit_i_bs_skip_bits2), OTP-29.1.1.
     pub fn emit_i_bs_skip_bits2(&mut self, ctx: ArgVal, bits: ArgVal, fail: ArgVal, unit: ArgVal) {
         let (fail, unit) = (fail.val as u32, unit.val as u32);
-        let label = self.label(fail);
+        let label = self.resolve_beam_label(ArgLabel::new(fail));
         if !self.emit_bs_field_size(bits, unit, label) {
             return;
         }
@@ -372,7 +372,7 @@ impl BeamModuleAssembler {
         unit: u32,
         dst: ArgVal,
     ) {
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         if !self.emit_bs_field_size(bits, unit, fail_label) {
             return;
         }
@@ -410,7 +410,7 @@ impl BeamModuleAssembler {
             flags &= !BSF_NATIVE;
             flags |= BSF_LITTLE;
         }
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         if !self.emit_bs_field_size(size, unit, fail) {
             return;
         }
@@ -510,7 +510,7 @@ impl BeamModuleAssembler {
         dst: ArgVal,
     ) {
         let (fail, live, unit) = (fail.val as u32, live.val as u32, unit.val as u32);
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         if !self.emit_bs_field_size(bits, unit, fail_label) {
             return;
         }
@@ -539,7 +539,7 @@ impl BeamModuleAssembler {
         dst: ArgVal,
     ) {
         let (fail, live, unit) = (fail.val as u32, live.val as u32, unit.val as u32);
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         let context = self.source_reg(ctx);
         self.code.emit(|e| {
             e.and_imm(CTX, context, !7)?;
@@ -582,7 +582,7 @@ impl BeamModuleAssembler {
         string: ArgVal,
     ) {
         let (fail, bits) = (fail.val as u32, bits.val);
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         let context = self.source_reg(ctx);
         self.code.emit(|e| {
             e.and_imm(TMP5, context, !7)?;
@@ -732,7 +732,7 @@ impl BeamModuleAssembler {
             e.sub_imm(Gpr::x(12), Gpr::x(12), 32, false)?;
             e.str_uoff(Gpr::x(12), Gpr::x(10), 16)
         });
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.b(fail);
         self.code.bind(next);
     }
@@ -755,7 +755,7 @@ impl BeamModuleAssembler {
         dst: ArgVal,
     ) {
         let (fail, live, flags) = (fail.val as u32, live.val as u32, flags.val as u32);
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         self.emit_gc_test_preserve(FLOAT_SIZE_OBJECT, live, ctx);
         if !self.emit_bs_field_size(bits, flags >> 3, fail_label) {
             return;
@@ -785,7 +785,7 @@ impl BeamModuleAssembler {
             crate::Update::NONE,
             &[CTX],
         );
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.cbz(Gpr::x(0), fail);
         if let Some(dst) = dst {
             self.store_register(dst, Gpr::x(0));
@@ -803,7 +803,7 @@ impl BeamModuleAssembler {
             crate::Update::NONE,
             &[CTX, flags],
         );
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.cbz(Gpr::x(0), fail);
         if let Some(dst) = dst {
             self.store_register(dst, Gpr::x(0));

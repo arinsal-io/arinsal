@@ -8,7 +8,7 @@ use arinsal_term::raw::estack::ErtsEStack;
 use arinsal_term::raw::pstack::PStack;
 use arinsal_term::raw::{DEF_WSTACK_SIZE, WStackDefault, WordStack};
 use arinsal_term::{ExitMode, erts_exit};
-use arinsal_term::{HeapAlloc, MAX_SMALL, Term, atoms, exact_eq, internal_hash};
+use arinsal_term::{Header, HeapAlloc, MAX_SMALL, Term, atoms, exact_eq, internal_hash};
 use std::mem::MaybeUninit;
 
 /// Insert in a HAMT already selected by the caller's map-header check.
@@ -35,12 +35,8 @@ const HAMT_HEAD_ARRAY_SZ: usize = 18;
 /// `MAP_HEADER_HAMT_HEAD_ARRAY`.
 const MAP_HEADER_HAMT_HEAD_ARRAY: u64 = header(2, 0xffff);
 
-/// `MAP_HEADER_VAL`.
-const fn map_header_val(hdr: u64) -> u32 {
-    ((hdr >> 16) & 0xffff) as u32
-}
 /// `hashmap_bitcount`.
-const fn hashmap_bitcount(word: u32) -> u32 {
+const fn hashmap_bitcount(word: u16) -> u32 {
     word.count_ones()
 }
 /// `erts_exit(ERTS_ERROR_EXIT, "bad primary tag %p\r\n", node)`.
@@ -50,8 +46,9 @@ fn bad_primary_tag(node: u64) -> ! {
     erts_exit(ExitMode::Abort, &format!("bad primary tag {node:#x}\r\n"))
 }
 /// `hashmap_index`.
-const fn hashmap_index(hx: u64) -> u32 {
-    (hx & 0xf) as u32
+#[inline(always)]
+fn hashmap_index(hx: u64) -> u32 {
+    u32::try_from(hx & 0xf).unwrap()
 }
 
 /// `Map#{Key => Value}` / `Map#{Key := Value}` on a HAMT.
@@ -149,9 +146,9 @@ fn erts_hashmap_insert_down(
                                 node = term(*ptr.add(ix as usize + 2));
                             }
                             HAMT_SUBTAG_NODE_BITMAP => {
-                                let hval = map_header_val(hdr);
+                                let hval = Header::from_bits(hdr).hamt_bitmap();
                                 let ix = hashmap_index(hx);
-                                let bp = 1_u32 << ix;
+                                let bp = 1_u16 << ix;
                                 let (slot, n) = if hval == 0xffff {
                                     (ix, 16)
                                 } else {
@@ -172,9 +169,9 @@ fn erts_hashmap_insert_down(
                                 size += 1 + n as usize;
                             }
                             HAMT_SUBTAG_HEAD_BITMAP => {
-                                let hval = map_header_val(hdr);
+                                let hval = Header::from_bits(hdr).hamt_bitmap();
                                 let ix = hashmap_index(hx);
-                                let bp = 1_u32 << ix;
+                                let bp = 1_u16 << ix;
                                 let slot = hashmap_bitcount(hval & (bp - 1));
                                 let n = hashmap_bitcount(hval);
                                 sp.push4(u64::from(n), u64::from(bp), u64::from(slot), bits(node));
@@ -195,7 +192,7 @@ fn erts_hashmap_insert_down(
                             }
                             _ => {
                                 // collision node: is_arity_value(hdr)
-                                let n = (hdr >> 6) as usize;
+                                let n = Header::from_bits(hdr).arityval();
                                 let mut slot = 0;
                                 while slot < n {
                                     let kv = term(*ptr.add(1 + slot)).raw_ptr();
@@ -305,9 +302,9 @@ fn erts_hashmap_insert_up(
                         }
                         continue;
                     }
-                    let ix = sp.pop() as u32;
-                    let cix = sp.pop() as u32;
-                    *hp = header(1, ((1_u32 << ix) | (1_u32 << cix)) as u16);
+                    let ix = sp.pop();
+                    let cix = sp.pop();
+                    *hp = header(1, (1_u16 << ix) | (1_u16 << cix));
                     hp = hp.add(1);
                     if ix < cix {
                         *hp = bits(res);
@@ -330,7 +327,7 @@ fn erts_hashmap_insert_up(
                     let nhp = hp;
                     match hdr & HEADER_MAP_SUBTAG_MASK {
                         HAMT_SUBTAG_HEAD_ARRAY => {
-                            let slot = sp.pop() as usize;
+                            let slot = usize::try_from(sp.pop()).unwrap();
                             let mut n = HAMT_HEAD_ARRAY_SZ - 2;
                             *hp = MAP_HEADER_HAMT_HEAD_ARRAY;
                             hp = hp.add(1);
@@ -349,11 +346,11 @@ fn erts_hashmap_insert_up(
                         }
                         HAMT_SUBTAG_NODE_BITMAP | HAMT_SUBTAG_HEAD_BITMAP => {
                             let is_head = hdr & HEADER_MAP_SUBTAG_MASK == HAMT_SUBTAG_HEAD_BITMAP;
-                            let mut slot = sp.pop() as u32;
-                            let bp = sp.pop() as u32;
-                            let mut n = sp.pop() as u32;
-                            let hval = map_header_val(hdr);
-                            *hp = header(if is_head { 3 } else { 1 }, (hval | bp) as u16);
+                            let mut slot = usize::try_from(sp.pop()).unwrap();
+                            let bp = u16::try_from(sp.pop()).unwrap();
+                            let mut n = usize::try_from(sp.pop()).unwrap();
+                            let hval = Header::from_bits(hdr).hamt_bitmap();
+                            *hp = header(if is_head { 3 } else { 1 }, hval | bp);
                             hp = hp.add(1);
                             ptr = ptr.add(1);
                             if is_head {
@@ -387,9 +384,9 @@ fn erts_hashmap_insert_up(
                         }
                         _ => {
                             // collision node: is_arity_value(hdr)
-                            let mut n = (hdr >> 6) as usize;
+                            let mut n = Header::from_bits(hdr).arityval();
                             let is_insert = sp.pop() != 0;
-                            let slot = sp.pop() as usize;
+                            let slot = usize::try_from(sp.pop()).unwrap();
                             n += usize::from(is_insert);
                             *hp = (n as u64) << 6;
                             hp = hp.add(1);
@@ -491,7 +488,7 @@ fn read_word(words: *const u64, index: usize) -> u64 {
 fn put_term_reg(value: u64, descriptor: u64, reg: *mut u64, stack: *mut u64) {
     const LOADER_X_REG: u64 = 0x3;
     const LOADER_Y_REG: u64 = 0x7;
-    let index = (descriptor >> 4) as usize;
+    let index = usize::try_from(descriptor >> 4).unwrap();
     // SAFETY: the loader encodes the destination as an in-bounds X or Y register.
     unsafe {
         match descriptor & 0xf {
@@ -520,7 +517,7 @@ pub fn update<H: HeapAlloc + ?Sized>(
     // slot without collecting, so the source and destination stay live and disjoint.
     unsafe {
         let mp = map.raw_ptr();
-        let n = *mp.add(1) as usize;
+        let n = usize::try_from(*mp.add(1)).unwrap();
         if n == 0 {
             return Err(MapError::Badkey(key));
         }
@@ -588,7 +585,7 @@ pub(crate) fn flatmap_get_ptr(map: Term, key: Term) -> Option<*const u64> {
     // allocated until the owning process performs a moving collection.
     unsafe {
         let ptr = map.raw_ptr();
-        let n = *ptr.add(1) as usize;
+        let n = usize::try_from(*ptr.add(1)).unwrap();
         if n == 0 {
             return None;
         }
@@ -622,8 +619,8 @@ pub(crate) fn hashmap_get_ptr(map: Term, key: Term, mut hash: u64) -> Option<*co
         let mut node_ptr = ptr.add(1);
         let mut node_header = ptr.read();
         loop {
-            let bitmap = ((node_header >> 16) & 0xffff) as u16;
-            let mut index = (hash & 0xf) as usize;
+            let bitmap = Header::from_bits(node_header).hamt_bitmap();
+            let mut index = usize::try_from(hash & 0xf).unwrap();
             if bitmap != u16::MAX {
                 let bit = 1_u16 << index;
                 if bitmap & bit == 0 {
@@ -641,7 +638,7 @@ pub(crate) fn hashmap_get_ptr(map: Term, key: Term, mut hash: u64) -> Option<*co
             node_ptr = child.raw_ptr();
             node_header = *node_ptr;
             if node_header & 63 == 0 {
-                let arity = (node_header >> 6) as usize;
+                let arity = Header::from_bits(node_header).arityval();
                 for index in 0..arity {
                     let pair = term(*node_ptr.add(index + 1)).raw_ptr();
                     if exact_eq(term(*pair), key) {
@@ -882,7 +879,7 @@ impl HashmapMergeFrame {
         use crate::merge::{HALLOC_EXTRA, HEAD_ARRAY, HEAD_BITMAP, NODE_BITMAP};
 
         let (abm, bbm) = self.bitmaps();
-        let bitmap = (abm | bbm) as u16;
+        let bitmap = u16::try_from(abm | bbm).unwrap();
         // SAFETY: merge_nodes initializes ix and appends exactly ix children in bitmap order.
         // HAllocX reserves a disjoint destination with room for its header, optional size,
         // and all ix children, without moving the process heap.
@@ -1027,7 +1024,7 @@ impl ConsCursor {
 }
 
 /// Port of erts/emulator/beam/erl_map.h:96 (MAP_SMALL_MAP_LIMIT), OTP-29.1.1.
-const MAP_SMALL_MAP_LIMIT: usize = 32;
+const MAP_SMALL_MAP_LIMIT: i32 = 32;
 /// Port of erts/emulator/beam/erl_map.c:3631 (PATH_ELEM_SIZE), OTP-29.1.1.
 const PATH_ELEM_SIZE: u32 = 4;
 /// Port of erts/emulator/beam/erl_map.c:3634 (PATH_ELEMS_PER_DIGIT), OTP-29.1.1.
@@ -1056,11 +1053,11 @@ unsafe fn hashmap_node_size_non_bitmap(hdr: u64, nodep: &mut *const u64) -> usiz
         HAMT_SUBTAG_HEAD_BITMAP => {
             // SAFETY: a live HAMT bitmap head stores its size word before its bitmap children.
             *nodep = unsafe { nodep.add(1) };
-            ((hdr >> 16) as u16).count_ones() as usize
+            Header::from_bits(hdr).hamt_bitmap().count_ones() as usize
         }
         _ => {
             debug_assert_eq!(hdr & 0x3f, 0);
-            (hdr >> 6) as usize
+            Header::from_bits(hdr).arityval()
         }
     }
 }
@@ -1071,7 +1068,7 @@ unsafe fn hashmap_node_size_non_bitmap(hdr: u64, nodep: &mut *const u64) -> usiz
 #[inline(always)]
 unsafe fn hashmap_node_size(hdr: u64, nodep: &mut *const u64) -> usize {
     if hdr & HEADER_MAP_SUBTAG_MASK == HAMT_SUBTAG_NODE_BITMAP {
-        ((hdr >> 16) as u16).count_ones() as usize
+        Header::from_bits(hdr).hamt_bitmap().count_ones() as usize
     } else {
         // SAFETY: `hdr` is a live HAMT head or collision tuple header.
         unsafe { hashmap_node_size_non_bitmap(hdr, nodep) }
@@ -1102,9 +1099,9 @@ fn map_next_ordered<H: HeapAlloc + ?Sized>(
     mut path: Term,
     map: Term,
 ) -> Option<Term> {
-    let orig_elems = (*fcalls / ORDERED_ITER_FACTOR).max(1) as usize;
+    let orig_elems = (*fcalls / ORDERED_ITER_FACTOR).max(1);
     let mut elems = orig_elems;
-    let needed = 4 * elems + 2;
+    let needed = usize::try_from(4 * elems + 2).unwrap();
     let mut hp = heap.alloc_halloc(needed);
     // SAFETY: `HAlloc` reserved `4 * elems + 2` contiguous writable words. Every key lookup
     // reads from the still-live input map and list without collecting.
@@ -1144,7 +1141,7 @@ fn map_next_ordered<H: HeapAlloc + ?Sized>(
         } else if path == Term::NIL {
             heap.hrelease(hp_end, hp);
             *patch_ptr = bits(NONE);
-            *fcalls = (*fcalls - ORDERED_ITER_FACTOR * (orig_elems - elems) as i32).max(0);
+            *fcalls = (*fcalls - ORDERED_ITER_FACTOR * (orig_elems - elems)).max(0);
             Some(term(result))
         } else {
             *patch_ptr = bits(NONE);
@@ -1166,10 +1163,10 @@ unsafe fn map_next_flat<H: HeapAlloc + ?Sized>(
 ) -> Option<Term> {
     // SAFETY: `mp` is a live flatmap; `HAlloc` does not move the source flatmap or key tuple.
     unsafe {
-        let mut n = *mp.add(1) as usize;
+        let mut n = usize::try_from(*mp.add(1)).unwrap();
         let path_bits = bits(path);
         // `!is_small(BIF_ARG_1) || n < unsigned_val(BIF_ARG_1)`
-        if path_bits & 0xf != 0xf || (path_bits >> 4) as usize > n {
+        if path_bits & 0xf != 0xf || path_bits >> 4 > n as u64 {
             return None;
         }
         if n == 0 {
@@ -1224,8 +1221,9 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
     // pointers into `map` stay valid across the traversal and output writes stay inside the
     // reserved blocks.
     unsafe {
-        let map_size = *mp.add(1) as usize;
-        let mut elems = ((*fcalls / 4).max(1) as usize).min(map_size);
+        let map_size = *mp.add(1);
+        let budget = (*fcalls / 4).max(1);
+        let mut elems = i32::try_from((budget as u64).min(map_size)).unwrap();
 
         let mut curr_path: u64;
         let mut path_length: usize = 0;
@@ -1242,7 +1240,7 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
             if hdr & 0x3f != POS_BIG_SUBTAG {
                 return None;
             }
-            let arity = (hdr >> 6) as usize;
+            let arity = Header::from_bits(hdr).arityval();
             path_length = arity - 1;
             curr_path = *big.add(1);
             path_rest = big.add(2);
@@ -1265,7 +1263,7 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
             ptr = ptr.add(1);
             sz = hashmap_node_size(hdr, &mut ptr);
 
-            let elem = (curr_path & 0xf) as usize;
+            let elem = usize::try_from(curr_path & 0xf).unwrap();
             idx = if LIST_MODE {
                 sz.wrapping_sub(1).wrapping_sub(elem)
             } else {
@@ -1303,8 +1301,9 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
         }
 
         let words_per_elem: usize = if LIST_MODE { 5 } else { 4 };
-        let mut hp = heap.alloc_halloc(words_per_elem * elems);
-        let mut hp_end = hp.add(words_per_elem * elems);
+        let needed = words_per_elem * usize::try_from(elems).unwrap();
+        let mut hp = heap.alloc_halloc(needed);
+        let mut hp_end = hp.add(needed);
         let orig_elems = elems;
 
         let mut res: u64 = if LIST_MODE { bits(acc) } else { 0 };
@@ -1313,13 +1312,16 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
         // Traverse the HAMT and emit at most `elems` pairs.
         loop {
             if LIST_MODE {
-                if elems < sz && idx == sz - 1 && (*((node - 2) as *const u64) & 0x3f == 0) {
-                    elems = sz;
-                    (hp, hp_end) = regrow_collision_block(heap, hp_end, hp, 5 * elems);
+                if usize::try_from(elems).unwrap() < sz
+                    && idx == sz - 1
+                    && (*((node - 2) as *const u64) & 0x3f == 0)
+                {
+                    elems = i32::try_from(sz).unwrap();
+                    (hp, hp_end) = regrow_collision_block(heap, hp_end, hp, 5 * sz);
                 }
 
                 if idx < sz {
-                    let limit = (idx + 1).min(elems);
+                    let limit = i32::try_from(idx + 1).unwrap().min(elems);
                     let mut p = ptr.add(idx);
                     let mut rem = limit;
                     while rem != 0 {
@@ -1342,7 +1344,7 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
                     }
                     let done = limit - rem;
                     elems -= done;
-                    idx = idx.wrapping_sub(done);
+                    idx = idx.wrapping_sub(usize::try_from(done).unwrap());
                 }
 
                 if elems == 0 {
@@ -1351,8 +1353,8 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
                     } else {
                         while !stack.is_empty() {
                             let p_ptr = stack.pop_word();
-                            let p_sz = stack.pop_word() as usize;
-                            let p_idx = stack.pop_word() as usize;
+                            let p_sz = usize::try_from(stack.pop_word()).unwrap();
+                            let p_idx = usize::try_from(stack.pop_word()).unwrap();
                             let p_node = stack.pop_word();
                             if p_idx < p_sz {
                                 stack.push4(
@@ -1376,20 +1378,23 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
                     idx = sz - 1;
                 } else if !stack.is_empty() {
                     ptr = stack.pop_word() as *const u64;
-                    sz = stack.pop_word() as usize;
-                    idx = stack.pop_word() as usize;
+                    sz = usize::try_from(stack.pop_word()).unwrap();
+                    idx = usize::try_from(stack.pop_word()).unwrap();
                     node = stack.pop_word();
                 } else {
                     break;
                 }
             } else {
-                if elems < sz && idx == 0 && (*((node - 2) as *const u64) & 0x3f == 0) {
-                    elems = sz;
-                    (hp, hp_end) = regrow_collision_block(heap, hp_end, hp, 4 * elems);
+                if usize::try_from(elems).unwrap() < sz
+                    && idx == 0
+                    && (*((node - 2) as *const u64) & 0x3f == 0)
+                {
+                    elems = i32::try_from(sz).unwrap();
+                    (hp, hp_end) = regrow_collision_block(heap, hp_end, hp, 4 * sz);
                 }
 
                 if idx < sz {
-                    let limit = (sz - idx).min(elems);
+                    let limit = i32::try_from(sz - idx).unwrap().min(elems);
                     let mut p = ptr.add(idx);
                     let mut rem = limit;
                     while rem != 0 {
@@ -1411,7 +1416,7 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
                     }
                     let done = limit - rem;
                     elems -= done;
-                    idx += done;
+                    idx += usize::try_from(done).unwrap();
                 }
 
                 if elems == 0 {
@@ -1420,8 +1425,8 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
                     } else {
                         while !stack.is_empty() {
                             let p_ptr = stack.pop_word();
-                            let p_sz = stack.pop_word() as usize;
-                            let p_idx = stack.pop_word() as usize;
+                            let p_sz = usize::try_from(stack.pop_word()).unwrap();
+                            let p_idx = usize::try_from(stack.pop_word()).unwrap();
                             let p_node = stack.pop_word();
                             if p_idx < p_sz {
                                 stack.push4(p_node, (p_idx + 1) as u64, p_sz as u64, p_ptr);
@@ -1440,8 +1445,8 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
                     idx = 0;
                 } else if !stack.is_empty() {
                     ptr = stack.pop_word() as *const u64;
-                    sz = stack.pop_word() as usize;
-                    idx = stack.pop_word() as usize;
+                    sz = usize::try_from(stack.pop_word()).unwrap();
+                    idx = usize::try_from(stack.pop_word()).unwrap();
                     node = stack.pop_word();
                 } else {
                     break;
@@ -1465,12 +1470,12 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
 
             while !stack.is_empty() {
                 let _p_ptr = stack.pop_word();
-                let p_sz = stack.pop_word() as usize;
+                let p_sz = usize::try_from(stack.pop_word()).unwrap();
                 let path_elem = if LIST_MODE {
-                    let p_idx = (stack.pop_word() as usize).wrapping_add(1);
+                    let p_idx = usize::try_from(stack.pop_word()).unwrap().wrapping_add(1);
                     p_sz - 1 - p_idx
                 } else {
-                    (stack.pop_word() as usize).wrapping_sub(1)
+                    usize::try_from(stack.pop_word()).unwrap().wrapping_sub(1)
                 };
                 let _p_node = stack.pop_word();
 
@@ -1518,7 +1523,7 @@ unsafe fn map_next_hamt<const LIST_MODE: bool, H: HeapAlloc + ?Sized>(
             heap.hrelease(hp_end, hp);
         }
 
-        *fcalls -= 4 * (orig_elems as i32).wrapping_sub(elems as i32);
+        *fcalls -= 4 * (orig_elems - elems);
         Some(term(res))
     }
 }

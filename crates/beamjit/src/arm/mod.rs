@@ -8,7 +8,8 @@
 
 use crate::beam_asm::{CompileError, debug_line_out_of_range, failed_to_emit};
 pub use arinsal_a64::exec::{
-    CodeMemory, beamasm_flush_icache, beamasm_seal_module, beamasm_unseal_module, write_code,
+    CodeMemory, beamasm_flush_icache, beamasm_purge_module, beamasm_seal_module,
+    beamasm_unseal_module, write_code,
 };
 use arinsal_beam as beam;
 use arinsal_beamasm::{
@@ -50,11 +51,10 @@ pub fn beam_load_prepare_emit(
     logger_file: Option<&str>,
     line_breakpoints: bool,
     erts_coverage_mode: CoverageMode,
-) -> Result<(), CompileError> {
+) -> Result<(), LoadCodeError> {
     let ba = beamasm_new_assembler(ga, stp, logger_file);
     crate::raw::set_ba(stp, ba);
-    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)?;
-    Ok(())
+    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)
 }
 
 /// `beamfile_read` and `beam_load_prepare_emit` of a module, then `load_code` and the
@@ -70,8 +70,7 @@ pub fn compile_module(
     // `erts_alloc_loader_state`: the state is a block of its own, so `stp->beam` keeps the
     // address the assembler's `beam` holds.
     let mut stp = Box::new(beamops::LoaderState::new());
-    beamops::beamfile_read(beam_bytes, &mut stp.beam)
-        .map_err(|error| CompileError::Parse(format!("{error:?}")))?;
+    beamops::beamfile_read(beam_bytes, &mut stp.beam).map_err(CompileError::Parse)?;
     beam_load_prepare_emit(ga, &mut stp, None, false, CoverageMode::None)?;
     crate::load_code(&mut stp, beam_bytes)?;
     let strings = stp.strings(beam_bytes);

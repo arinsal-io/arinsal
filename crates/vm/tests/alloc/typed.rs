@@ -139,17 +139,17 @@ fn fixed_size_blocks_come_back_from_the_free_list() {
     let ix = arinsal_alloc::instances::thread_alloc_ix();
     let size = arinsal_alloc::typed::PROC_SIZE;
     let (first, first_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap();
-    fix_free_at(ix, ErtsAlcType::PROC, first).unwrap();
+    fix_free_at(ix, ErtsAlcType::PROC, first);
     let (second, second_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap();
     assert_eq!(first_ptr, second_ptr);
     let handle = std::thread::spawn(move || {
         let ix = arinsal_alloc::instances::thread_alloc_ix();
-        fix_free_at(ix, ErtsAlcType::PROC, second).unwrap();
+        fix_free_at(ix, ErtsAlcType::PROC, second);
     });
     handle.join().unwrap();
     let (third, third_ptr) = fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap();
     assert_eq!(third_ptr, second_ptr);
-    fix_free_at(ix, ErtsAlcType::PROC, third).unwrap();
+    fix_free_at(ix, ErtsAlcType::PROC, third);
     assert!(fix_alloc_at(ix, ErtsAlcType::HEAP, 8).is_err());
 }
 
@@ -185,7 +185,7 @@ fn periodic_nocpool_shrink_gives_back_blocks_above_the_new_limit() {
         .map(|_| fix_alloc_at(ix, ErtsAlcType::PROC, size).unwrap().0)
         .collect();
     for block in blocks {
-        fix_free_at(ix, ErtsAlcType::PROC, block).unwrap();
+        fix_free_at(ix, ErtsAlcType::PROC, block);
     }
     // The first free equals the previous peak and is released. The next interval has
     // no live blocks, so lowering the limit releases 30 cached blocks per pass.
@@ -351,11 +351,11 @@ fn erts_alloc_init_mea_min_routes_disabled_allocators_to_sys_alloc() {
 
     let (fix_handle, fix_ptr) = fix_alloc_at(0, ErtsAlcType::PROC, 128).unwrap();
     assert!(!fix_ptr.is_null());
-    fix_free_at(0, ErtsAlcType::PROC, fix_handle).unwrap();
+    fix_free_at(0, ErtsAlcType::PROC, fix_handle);
 
     let fix_payload = fix_alloc_payload_at(0, ErtsAlcType::MONITOR, MONITOR_SIZE).unwrap();
     assert!(!fix_payload.is_null());
-    fix_free_payload_at(ErtsAlcType::MONITOR, fix_payload).unwrap();
+    fix_free_payload_at(ErtsAlcType::MONITOR, fix_payload);
 
     let drv = driver_alloc(32);
     assert!(!drv.is_null());
@@ -439,7 +439,7 @@ fn monitor_fix_list_uses_the_startup_payload_size() {
         let (allocated, now_used) = fix_bytes(ErtsAlcType::MONITOR, 1).unwrap();
         assert_eq!(now_used, used + MONITOR_SIZE);
         assert!(allocated >= now_used);
-        fix_free_payload_at(ErtsAlcType::MONITOR, payload).unwrap();
+        fix_free_payload_at(ErtsAlcType::MONITOR, payload);
         assert_eq!(fix_bytes(ErtsAlcType::MONITOR, 1).unwrap().1, used);
     });
     for allocation_type in [
@@ -486,8 +486,7 @@ fn erts_free_of_a_fixed_size_type_returns_the_block_to_its_list() {
         let mut status = DdStatus::default();
         allocator_for(MIND)
             .unwrap()
-            .handle_owner_work(1, &mut status)
-            .unwrap();
+            .handle_owner_work(1, &mut status);
         assert!(status.need_thr_progress);
         assert_eq!(mindirection_used_on_1(), used);
         (address, used)

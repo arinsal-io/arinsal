@@ -16,7 +16,7 @@ use super::{
 };
 use crate::monitor_link::{MonLnkDistPtr, Monitor, node_flag, node_type};
 use crate::proc_create::{DistOrigin, ProcessMonitor};
-use crate::{Pid, Signal, plain_event_node};
+use crate::{Pid, Signal};
 use arinsal_term::{Term, global_atoms};
 
 /// The local process a `DOP_MONITOR_P` names, and the name it was named by: an internal
@@ -62,20 +62,9 @@ pub(super) fn incoming_monitor(
             ProcessMonitor::release_both(origin, target);
             return Some(());
         }
-        let signal = Signal::Monitor { half: target };
-        let target = match crate::proc_queue_signal(
-            None,
-            remote,
-            pid,
-            plain_event_node(signal),
-            false,
-            arinsal_term::message::sigtag::OP_MONITOR,
-        ) {
+        let target = match crate::erts_proc_sig_send_monitor(None, remote, pid, target) {
             Ok(()) => return Some(()),
-            Err(error) => match error.into_parts().1.into_value().payload {
-                Signal::Monitor { half } => half,
-                _ => unreachable!("a rejected monitor send returns its monitor half"),
-            },
+            Err(target) => target,
         };
         // Failed to send to the local process: take the origin half back out of the
         // connection (`erts_monitor_dist_delete(&mdp->origin)`) and release it.
@@ -108,43 +97,39 @@ pub(super) fn incoming_demonitor(
     reference: Term,
 ) -> Option<()> {
     if let Some(pid) = watched.as_pid_data() {
-        let payload = Signal::DistDemonitor(Term::NON_VALUE);
-        let words = arinsal_term::size_object(reference);
-        let mut node = crate::plain_event_node_with_fragment(payload, words);
-        let reference = arinsal_term::copy_struct(
-            reference,
-            &mut node.heap_fragment().expect("distributed demonitor heap"),
-            words,
-        );
-        node.payload = Signal::DistDemonitor(reference);
-        let _ = crate::proc_queue_signal(
-            None,
-            remote,
-            Pid::from_data(pid),
-            node,
-            false,
-            arinsal_term::message::sigtag::OP_DEMONITOR,
-        );
+        erts_proc_sig_send_dist_demonitor(remote, Pid::from_data(pid), reference);
     } else if super::ctl_external_pid(watched).is_some() && super::ctl_is_this_node(watched) {
         // Old incarnation; ignore it.
     } else if watched.as_atom().is_some() {
         if let Some(origin) = mld.name_monitor_remove::<_, _, _>(reference) {
             let origin: ProcessMonitor = origin;
-            let to = Pid::from_internal(origin.view().other());
-            let payload = Signal::DemonitorOrigin(origin);
-            let _ = crate::proc_queue_signal(
-                None,
-                remote,
-                to,
-                plain_event_node(payload),
-                false,
-                arinsal_term::message::sigtag::OP_DEMONITOR,
-            );
+            crate::signals::erts_proc_sig_send_demonitor(None, remote, false, origin);
         }
     } else {
         return None;
     }
     Some(())
+}
+
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_demonitor), OTP-29.1.1.
+fn erts_proc_sig_send_dist_demonitor(remote: Term, to: Pid, reference: Term) {
+    let payload = Signal::DistDemonitor(Term::NON_VALUE);
+    let words = arinsal_term::size_object(reference);
+    let mut node = crate::plain_event_node_with_fragment(payload, words);
+    let reference = arinsal_term::copy_struct(
+        reference,
+        &mut node.heap_fragment().expect("distributed demonitor heap"),
+        words,
+    );
+    node.payload = Signal::DistDemonitor(reference);
+    crate::proc_queue_signal(
+        None,
+        remote,
+        to,
+        &mut Some(node),
+        false,
+        arinsal_term::message::sigtag::OP_DEMONITOR,
+    );
 }
 
 /// `DFLAG_DIST_MONITOR | DFLAG_DIST_MONITOR_NAME` (dist.h).
@@ -341,16 +326,8 @@ pub(super) fn monitor_connection_down(monitor: ProcessMonitor) -> isize {
     if monitor.view().is_target() {
         send_monitor_down_noconnection(monitor);
     } else {
-        let to = Pid::from_internal(monitor.view().other());
         let from = monitor.view().watcher();
-        let _ = crate::proc_queue_signal(
-            None,
-            from,
-            to,
-            crate::proc_create::ProcessMonitorData::origin_demonitor_signal(monitor),
-            false,
-            arinsal_term::message::sigtag::OP_DEMONITOR,
-        );
+        crate::signals::erts_proc_sig_send_demonitor(None, from, false, monitor);
     }
     super::ERTS_MON_LNK_FIRE_REDS
 }
@@ -376,15 +353,11 @@ pub(super) fn dist_pend_spawn_exit_connection_down(
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down with
 // am_noconnection), OTP-29.1.1.
 pub(crate) fn send_monitor_down_noconnection(half: ProcessMonitor) {
-    let view = half.view();
-    let watcher = Pid::from_internal(view.other());
-    let _ = crate::erts_proc_sig_send_from(
-        view.target(),
-        watcher,
-        Signal::MonitorDownHalf {
-            half,
-            reason: Term::atom(arinsal_term::atoms::NOCONNECTION),
-        },
+    crate::process::erts_proc_sig_send_monitor_down(
+        None,
+        half.view().target(),
+        half,
+        Term::atom(arinsal_term::atoms::NOCONNECTION),
     );
 }
 

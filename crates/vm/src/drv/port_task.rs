@@ -16,10 +16,10 @@ use crate::drv::{CALLBACK_VREDS, CONTEXT_REDS, Port, REDS_EXECUTE};
 use crate::erl_process::sched_data_key::erts_proc_sched_data_addr;
 use crate::port::drv_sig::ProcSigData;
 
-mod intrusive;
+#[allow(unsafe_code)]
 pub(crate) mod raw;
-use intrusive::{BusyCallerTablePtr, TaskQueue};
 pub use raw::ErtsPortTaskHandle;
+use raw::intrusive::{BusyCallerTablePtr, TaskQueue};
 use raw::{
     ErtsPortTaskType, ErtsPortTaskTypeData, HandleListPtr, TaskPtr, port_task_alloc,
     port_task_alloc_p2p_sig_data, port_task_build_outputv, port_task_free,
@@ -1003,21 +1003,10 @@ fn busy_wait_move_to_busy_queue(port: Port, local: &mut PortTaskLocal, task: Tas
 // Port of erts/emulator/beam/erl_port_task.c:376 (check_sig_dep_move_to_busy_queue): the
 // task follows the caller's last task in the busy queue. `false` when the caller has none.
 fn check_sig_dep_move_to_busy_queue(local: &mut PortTaskLocal, task: TaskPtr) -> bool {
-    let caller = task.caller();
-    let Some(previous) = local
-        .table
-        .as_ref()
-        .and_then(|table| table.last_task(caller))
-    else {
-        return false;
-    };
     local
         .table
         .as_mut()
-        .expect("busy caller table")
-        .add(caller, task);
-    local.busy.insert_after(previous, task);
-    true
+        .is_some_and(|table| table.insert_dependent(task.caller(), task, &mut local.busy))
 }
 
 // Port of erts/emulator/beam/erl_port_task.c:423 (no_sig_dep_move_from_busyq), OTP-29.1.1.

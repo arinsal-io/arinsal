@@ -60,7 +60,7 @@ fn alcu_free(allctr: usize, ptr: usize) {
     }
     crate::raw::with_allctr_ts(allctr, |state| {
         let block = Allocation::from_payload(std::ptr::with_exposed_provenance_mut(ptr), 0);
-        state.free(block).unwrap_or_else(|_| alc_test_abort());
+        state.free(block);
     });
 }
 

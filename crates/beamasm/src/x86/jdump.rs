@@ -1328,7 +1328,11 @@ pub fn matches_with_global_jumps_at(
         unbound,
         code_offset,
     };
-    Some(compare_dump_group(&[comparison]).pop()??.is_none())
+    match compare_dump_group(&[comparison]).pop()? {
+        DumpMismatch::Match => Some(true),
+        DumpMismatch::Mismatch(_) => Some(false),
+        DumpMismatch::AssemblyFailed => None,
+    }
 }
 
 /// One comparison against a function from the erts assembler dump.
@@ -1357,8 +1361,19 @@ impl DumpComparison<'_> {
     }
 }
 
-/// First unmasked byte that differs for each input. A result of `Some(None)` is a match.
-pub fn first_dump_mismatches(comparisons: &[DumpComparison<'_>]) -> Vec<Option<Option<usize>>> {
+/// Outcome of comparing generated code with the erts assembler dump.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DumpMismatch {
+    /// The unmasked bytes agree.
+    Match,
+    /// The first unmasked byte that differs, or the end of the shorter sequence.
+    Mismatch(usize),
+    /// GNU as did not yield usable bytes for the comparison.
+    AssemblyFailed,
+}
+
+/// Compare each input and identify its first unmasked difference.
+pub fn first_dump_mismatches(comparisons: &[DumpComparison<'_>]) -> Vec<DumpMismatch> {
     // Bound the size of the object containing the variants and their alignment prefixes.
     comparisons
         .chunks(32)
@@ -1542,7 +1557,7 @@ fn dump_variants(
     (variants, external_label)
 }
 
-fn compare_dump_group(comparisons: &[DumpComparison<'_>]) -> Vec<Option<Option<usize>>> {
+fn compare_dump_group(comparisons: &[DumpComparison<'_>]) -> Vec<DumpMismatch> {
     let mut variants = Vec::with_capacity(comparisons.len() * MASK_VARIANTS);
     let external_labels: Vec<bool> = comparisons
         .iter()
@@ -1553,30 +1568,37 @@ fn compare_dump_group(comparisons: &[DumpComparison<'_>]) -> Vec<Option<Option<u
         })
         .collect();
     let Some(assembled) = assemble_variants(variants) else {
-        return vec![None; comparisons.len()];
+        return vec![DumpMismatch::AssemblyFailed; comparisons.len()];
     };
     comparisons
         .iter()
         .zip(external_labels)
         .zip(assembled.as_chunks::<MASK_VARIANTS>().0)
         .map(|((comparison, external_label), variants)| {
-            let primary = variant_mismatch(comparison, variants)?;
-            if primary.is_none() {
-                return Some(None);
+            let primary = variant_mismatch(comparison, variants);
+            if !matches!(primary, DumpMismatch::Mismatch(_)) {
+                return primary;
             }
             let mismatch_at = |all_near, short_external| {
                 let (inputs, _) = dump_variants(comparison, all_near, short_external);
-                variant_mismatch(comparison, &assemble_variants(inputs)?)
+                let Some(variants) = assemble_variants(inputs) else {
+                    return DumpMismatch::AssemblyFailed;
+                };
+                variant_mismatch(comparison, &variants)
             };
-            if (!comparison.unbound.is_empty() || external_label)
-                && mismatch_at(true, false)?.is_none()
-            {
-                return Some(None);
+            if !comparison.unbound.is_empty() || external_label {
+                let near = mismatch_at(true, false);
+                if !matches!(near, DumpMismatch::Mismatch(_)) {
+                    return near;
+                }
             }
-            if external_label && mismatch_at(false, true)?.is_none() {
-                return Some(None);
+            if external_label {
+                let short = mismatch_at(false, true);
+                if !matches!(short, DumpMismatch::Mismatch(_)) {
+                    return short;
+                }
             }
-            Some(primary)
+            primary
         })
         .collect()
 }
@@ -1586,18 +1608,19 @@ fn assemble_variants(mut variants: Vec<Vec<String>>) -> Option<Vec<Vec<u8>>> {
     gnu_as_variants(&variants)
 }
 
-fn variant_mismatch(
-    comparison: &DumpComparison<'_>,
-    variants: &[Vec<u8>],
-) -> Option<Option<usize>> {
+fn variant_mismatch(comparison: &DumpComparison<'_>, variants: &[Vec<u8>]) -> DumpMismatch {
     let code_offset = comparison.assembly_offset();
     let mut variants = variants.iter().map(|bytes| bytes.get(code_offset..));
-    let baseline = variants.next()??;
+    let Some(Some(baseline)) = variants.next() else {
+        return DumpMismatch::AssemblyFailed;
+    };
     let mut varying_bits = vec![0; baseline.len()];
     for bytes in variants {
-        let bytes = bytes?;
+        let Some(bytes) = bytes else {
+            return DumpMismatch::AssemblyFailed;
+        };
         if bytes.len() != baseline.len() {
-            return Some(Some(0));
+            return DumpMismatch::Mismatch(0);
         }
         for (mask, (base, byte)) in varying_bits.iter_mut().zip(baseline.iter().zip(bytes)) {
             *mask |= base ^ byte;
@@ -1607,10 +1630,14 @@ fn variant_mismatch(
     let n = ours.len().min(baseline.len());
     for index in 0..n {
         if (ours[index] ^ baseline[index]) & !varying_bits[index] != 0 {
-            return Some(Some(index));
+            return DumpMismatch::Mismatch(index);
         }
     }
-    Some((ours.len() != baseline.len()).then_some(n))
+    if ours.len() != baseline.len() {
+        DumpMismatch::Mismatch(n)
+    } else {
+        DumpMismatch::Match
+    }
 }
 
 /// True when any `.asm` in the erts dump directory contains a `[rbx±disp]` operand.
@@ -1677,7 +1704,7 @@ fn scheduler_register_displacements_match_erts_dump() {
     encode(assembler, |e| {
         e.mov_rm(
             arinsal_x64::enc::RAX,
-            crate::x86::beam_asm::get_x_ref(1026, 8),
+            crate::x86::beam_asm::get_x_ref_at(1026, 8),
         )
     })
     .unwrap();
@@ -1981,7 +2008,7 @@ mod tests {
         });
         similar_asserts::assert_eq!(
             first_dump_mismatches(&comparisons),
-            [Some(None), Some(Some(0))]
+            [DumpMismatch::Match, DumpMismatch::Mismatch(0)]
         );
     }
 

@@ -150,6 +150,16 @@ pub(super) fn with<R>(f: impl for<'a> FnOnce(Option<&'a ErtsSchedulerData>) -> R
 pub struct ProcSchedData(Cell<*const ErtsSchedulerData>);
 
 impl ProcSchedData {
+    /// `p->scheduler_data` in the same process header as HTOP and STOP.
+    // Port of erts/emulator/beam/erl_process.h:2595 (erts_proc_sched_data), OTP-29.1.1.
+    #[inline(always)]
+    pub(crate) fn from_heap(heap: &arinsal_term::ProcessHeap) -> &Self {
+        let field = &heap.abi.scheduler_data;
+        // SAFETY: ProcSchedData is transparent over the Cell for this pointer-sized field.
+        // The returned view borrows the same live process header.
+        unsafe { &*std::ptr::from_ref(field).cast() }
+    }
+
     pub(super) const fn null() -> Self {
         Self(Cell::new(std::ptr::null()))
     }

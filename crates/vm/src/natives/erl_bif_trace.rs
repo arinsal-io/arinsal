@@ -1289,13 +1289,12 @@ fn trace_info_pid(
         (trace_flags, tracer) = crate::trace::new_port_tracing(session_key);
     } else if pid_spec.is_port() {
         if session.is_some() {
-            let Some(enabled) = crate::trace::port_tracer_ref(session_key, pid_spec) else {
+            let Some((flags, port_tracer)) = crate::trace::port_tracer_ref(session_key, pid_spec)
+            else {
                 return Term::atom(atoms::UNDEFINED);
             };
-            if let Some((flags, port_tracer)) = enabled {
-                trace_flags = flags;
-                tracer = port_tracer;
-            }
+            trace_flags = flags;
+            tracer = port_tracer;
         } else {
             let mut heap = arinsal_term::ProcessHeapHandle(p.heap_mut());
             let list = crate::port::erts_port().id2port_sflgs(

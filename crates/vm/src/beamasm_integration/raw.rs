@@ -11,12 +11,11 @@ pub(super) fn bind_lambda_literal(literal: u64, entry: &arinsal_term::FunEntry) 
 }
 
 /// The span `beam_load_finish_emit` left in `stp->executable_region`, taken back by its
-/// executable address to patch it (`beam_load_finalize_code`) or to free it
-/// (`beamasm_purge_module`).
+/// executable address to patch it (`beam_load_finalize_code`).
 pub(super) fn code_memory_from_region(executable_region: usize) -> arinsal_beamjit::CodeMemory {
     // SAFETY: `executable_region` came from `CodeMemory::into_raw` in `beam_load_finish_emit`,
     // and its one owner (the loader state, then the module instance) takes it back here only
-    // to give it up again (`into_raw`) or to free it once, in purge or the loader's dtor.
+    // to give it up again (`into_raw`).
     unsafe { arinsal_beamjit::CodeMemory::from_raw(executable_region as *const u8) }
         .expect("executable_region of beam_load_finish_emit")
 }
@@ -57,12 +56,15 @@ pub(crate) fn read_code_u8(address: usize) -> u8 {
 /// (`jit_allocator->release(executable_region)`).
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:581-586 (beamasm_purge_module),
 // OTP-29.1.1.
-pub(crate) fn beamasm_purge_module(
-    executable_region: usize,
-    _writable_region: usize,
-    _size: usize,
-) {
-    drop(code_memory_from_region(executable_region));
+pub(crate) fn beamasm_purge_module(executable_region: usize, writable_region: usize, size: usize) {
+    // SAFETY: the loader destructor or code purge owns this live span and has excluded readers.
+    unsafe {
+        arinsal_beamjit::beamasm_purge_module(
+            executable_region as *const u8,
+            writable_region as *mut u8,
+            size,
+        );
+    }
 }
 
 /// Zero `len` bytes of the coverage table the JIT counts into.

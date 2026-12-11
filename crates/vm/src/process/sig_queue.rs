@@ -620,27 +620,24 @@ impl crate::CP<'_> {
         );
         // `proc_queue_signal(NULL, id, ..)`: the flush is queued as sent by `id` (a pid or a
         // port), which selects the outer-queue buffer slot.
-        let (from_id, force_flush, slot) = match flags {
-            ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL => (
-                Term::from(
-                    self.process()
-                        .self_pid()
-                        .expect("a running process has a pid"),
-                ),
-                true,
+        if matches!(
+            flags,
+            ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL | ERTS_PROC_SIG_FLUSH_FLG_FROM_ID
+        ) {
+            let to = self.pid();
+            let force_flush = flags == ERTS_PROC_SIG_FLUSH_FLG_FROM_ALL;
+            let from = if force_flush { to.into() } else { from };
+            if !crate::proc_queue_signal(
                 None,
-            ),
-            ERTS_PROC_SIG_FLUSH_FLG_FROM_ID => (from, false, None),
-            _ => {
-                self.set_gc_enabled(false);
-                crate::proc_create::raw::fetch_signals(self);
-                self.heap_mut().abi.sig_qs.flags |= crate::receive::FS_FLUSHING_SIGS;
-                return;
+                from,
+                to,
+                &mut Some(crate::plain_event_node(Signal::Flush)),
+                force_flush,
+                sigtag::OP_FLUSH,
+            ) {
+                crate::natives::node::erts_exit_dump("Failed to send flush signal to ourselves");
             }
-        };
-        self.process()
-            .queue_self_flush(from_id, force_flush, slot)
-            .expect("Failed to send flush signal to ourselves");
+        }
         self.set_gc_enabled(false);
         crate::proc_create::raw::fetch_signals(self);
         self.heap_mut().abi.sig_qs.flags |= crate::receive::FS_FLUSHING_SIGS;
@@ -784,11 +781,11 @@ impl Process {
                 crate::proc_create::OriginMonitor,
                 Event,
             >(sender.into());
-            let _ = crate::erts_proc_sig_send_signal_node(
-                p.process(),
+            crate::process::erts_proc_sig_send_unlink_ack(
+                Some(p.process()),
+                sender.into(),
                 Pid::from_internal(from),
                 ack,
-                sigtag::OP_UNLINK_ACK,
             );
         } else {
             crate::port::unlink_ack(p, sender, operation);
@@ -895,27 +892,27 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
     } else {
         Term::atom(arinsal_term::atoms::OK)
     };
-    let sent =
-        crate::erts_proc_sig_send_signal_node(&sender, to, rpc.into_signal(), sigtag::OP_RPC);
-    match sent {
-        Ok(()) => {
-            crate::signals::elevate_sig_handling_prio(c_p, to, prio);
-            Ok(res)
+    let mut node = Some(rpc.into_signal());
+    if crate::proc_queue_signal(
+        Some(&sender),
+        sender.pid().into(),
+        to,
+        &mut node,
+        false,
+        sigtag::OP_RPC,
+    ) {
+        crate::signals::elevate_sig_handling_prio(c_p, to, prio);
+        Ok(res)
+    } else {
+        let Signal::Rpc(mut rpc) = node.expect("rejected RPC").into_value().payload else {
+            unreachable!("the rejected signal was an RPC");
+        };
+        let arg = rpc.take_arg();
+        drop(rpc);
+        if reply {
+            raw::restore_rpc_save(c_p);
         }
-        Err(error) if error.error() == crate::Error::NoProcess => {
-            let (_, Signal::Rpc(mut rpc)) = error.into_parts() else {
-                unreachable!("the failed signal was an RPC");
-            };
-            let arg = rpc.take_arg();
-            drop(rpc);
-            if reply {
-                raw::restore_rpc_save(c_p);
-            }
-            Err(arg)
-        }
-        Err(error) => {
-            panic!("erts_proc_sig_send_rpc_request has no failure except NoProcess: {error}")
-        }
+        Err(arg)
     }
 }
 
@@ -949,24 +946,28 @@ fn handle_rpc(
                         }
                         msg
                     });
-                let _ = crate::erts_queue_proc_message(esdp, &sender, rp.proc_ref(), 0, msg);
+                crate::erts_queue_proc_message(esdp, &sender, rp.proc_ref(), 0, msg);
             });
         });
     }
     reds * SIG_REDS_CNT_FACTOR
 }
 
-/// `erts_proc_sig_new_unlink_id` for a process sender: `c_p->uniq++`, skipping 0.
+/// `erts_proc_sig_new_unlink_id` uses `c_p->uniq` for process senders and the monotonic
+/// counter for port senders. Zero is reserved for an unlink that did not queue.
 // Port of erts/emulator/beam/erl_proc_sig_queue.h (erts_proc_sig_new_unlink_id), OTP-29.1.1.
 #[inline]
-pub(crate) fn erts_proc_sig_new_unlink_id(uniq: &mut i64) -> u64 {
-    let mut id = *uniq as u64;
-    *uniq = uniq.wrapping_add(1);
-    if id == 0 {
-        id = *uniq as u64;
+pub(crate) fn erts_proc_sig_new_unlink_id(mut uniq: Option<&mut i64>) -> u64 {
+    let mut next = || {
+        let Some(uniq) = uniq.as_deref_mut() else {
+            return crate::unique::raw_get_unique_monotonic_integer();
+        };
+        let id = *uniq as u64;
         *uniq = uniq.wrapping_add(1);
-    }
-    id
+        id
+    };
+    let id = next();
+    if id == 0 { next() } else { id }
 }
 
 /// `send_gen_exit_signal`: allocate one combined `ErtsMessage` block with the copied token,
@@ -1147,7 +1148,7 @@ fn send_gen_exit_signal(
         arinsal_term::TermKind::Pid | arinsal_term::TermKind::Port
     );
     let op = arinsal_term::message::sigtag::op(node.tag());
-    let _ = crate::proc_queue_signal(sender_ref, order_by, pid, node, force_flush, op);
+    crate::proc_queue_signal(sender_ref, order_by, pid, &mut Some(node), force_flush, op);
 }
 
 /// Send an `ERTS_SIG_Q_OP_EXIT` signal from `from` to `to` (internal pid or alias ref).
@@ -1368,6 +1369,30 @@ pub(crate) fn erts_proc_sig_send_dist_monitor_down(
     );
 }
 
+/// Send an immediate DOWN in the target half of the monitor.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down,
+// send_using_monitor_struct), OTP-29.1.1.
+pub(crate) fn send_monitor_down_signal(
+    sender: Option<&Process>,
+    from: Term,
+    to: Pid,
+    target: crate::proc_create::ProcessMonitor,
+    reason: Term,
+) {
+    let node = crate::proc_create::ProcessMonitorData::half_down_signal(target, reason);
+    crate::proc_queue_signal(
+        sender,
+        from,
+        to,
+        &mut Some(node),
+        !matches!(
+            from.classify(),
+            arinsal_term::TermKind::Pid | arinsal_term::TermKind::Port
+        ),
+        sigtag::OP_MONITOR_DOWN,
+    );
+}
+
 /// Send a local `ERTS_SIG_Q_OP_MONITOR_DOWN` signal: immediate reasons (and suspend monitors)
 /// reuse the target half directly; boxed reasons allocate one combined `GEN_EXIT` block and
 /// release the target half.
@@ -1387,16 +1412,8 @@ pub(crate) fn erts_proc_sig_send_monitor_down(
         } else {
             reason
         };
-        let signal = crate::proc_create::ProcessMonitorData::half_down_signal(target, reason);
         let sender_ref = sender.as_deref().map(|c_p| c_p.process());
-        let _ = crate::proc_queue_signal(
-            sender_ref,
-            from,
-            to,
-            signal,
-            false,
-            arinsal_term::message::sigtag::OP_MONITOR_DOWN,
-        );
+        send_monitor_down_signal(sender_ref, from, to, target, reason);
         return;
     }
     let monitor = target.view();

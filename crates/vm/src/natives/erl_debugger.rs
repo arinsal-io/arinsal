@@ -1021,7 +1021,7 @@ fn erts_send_debugger_event(p: &mut crate::CP<'_>, event: Term) -> bool {
             // erts_send_debugger_event sets ERL_MESSAGE_TOKEN(mp) = am_undefined.
             node.message_words_mut()
                 .set_token(Term::atom(atoms::UNDEFINED));
-            let _ = scheduler.erts_queue_message(&debugger_proc, locks, node);
+            scheduler.erts_queue_message(&debugger_proc, locks, node);
         },
     );
     true

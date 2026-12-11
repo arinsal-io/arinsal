@@ -73,7 +73,7 @@ unsafe fn reply_system_check(arg: *mut c_void) {
             REF_WORDS,
             |hp| store_nc(request.reference, hp),
             |node, locks| {
-                let _ = crate::erts_queue_message(esdp, &request.proc, locks, node);
+                crate::erts_queue_message(esdp, &request.proc, locks, node);
             },
         );
     })

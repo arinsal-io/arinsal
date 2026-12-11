@@ -13,9 +13,7 @@
 // The `op_*` constants keep the names beam_makeops generates.
 #![allow(non_upper_case_globals)]
 
-use crate::beam_asm::{
-    CompileError, beam_load_massage_op, debug_line_out_of_range, failed_to_emit,
-};
+use crate::beam_asm::{beam_load_massage_op, debug_line_out_of_range, failed_to_emit};
 use arinsal_beamasm::beam_asm::{FrameLayout, set_erts_frame_layout};
 use arinsal_beamasm::beam_asm_global::{BeamGlobalAssembler, ProcessOffsets};
 use arinsal_beamasm::beam_asm_module::{BeamCodeHeader, BeamModuleAssembler};
@@ -29,8 +27,8 @@ use arinsal_beamops::beam_opcodes::{
 };
 use arinsal_beamops::{self as beamops, BeamOpArg};
 pub use arinsal_x64::exec::{
-    CodeMemory, beamasm_flush_icache, beamasm_seal_module, beamasm_unseal_module, pick_allocator,
-    write_code,
+    CodeMemory, beamasm_flush_icache, beamasm_purge_module, beamasm_seal_module,
+    beamasm_unseal_module, pick_allocator, write_code,
 };
 
 /// erts' process-wide JIT state after `beamasm_init`: the global assembler `bga`, whose
@@ -293,11 +291,10 @@ pub fn beam_load_prepare_emit(
     logger_file: Option<&str>,
     line_breakpoints: bool,
     erts_coverage_mode: CoverageMode,
-) -> Result<(), CompileError> {
+) -> Result<(), LoadCodeError> {
     let ba = beamasm_new_assembler(jit, stp, logger_file);
     crate::raw::set_ba(stp, ba);
-    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)?;
-    Ok(())
+    stp.prepare_code_tables(line_breakpoints, erts_coverage_mode)
 }
 
 /// `stp->load_hdr` of a prepared `stp`.

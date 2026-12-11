@@ -209,7 +209,7 @@ impl CP<'_> {
     /// reduction check (`i_test_yield`, a light BIF entry, a call).
     // Port of erts/emulator/beam/erl_gc.c:780-792 (garbage_collect), 688-715
     // (check_for_possibly_long_gc) and 500-603 (delay_garbage_collection), OTP-29.1.1.
-    fn delay_for_dirty_gc(&mut self, size: usize, need: usize, fcalls: i32) -> Option<u32> {
+    fn delay_for_dirty_gc(&mut self, size: usize, need: usize, fcalls: i32) -> Option<i32> {
         // A dirty scheduler collects in place.
         if crate::current_scheduler_type().is_dirty() {
             return None;
@@ -293,19 +293,20 @@ impl CP<'_> {
     /// Delay collection, satisfying any allocation and returning its reduction cost.
     // Port of erts/emulator/beam/erl_gc.c:500-602 (delay_garbage_collection),
     // OTP-29.1.1.
-    fn delay_garbage_collection(&mut self, need: usize, fcalls: i32) -> u32 {
+    fn delay_garbage_collection(&mut self, need: usize, fcalls: i32) -> i32 {
         if need != 0 {
             self.delay_heap_collection(need);
         } else if !self.heap().has_flag(F_DIRTY_MAJOR_GC | F_DIRTY_MINOR_GC) {
             return 1;
         }
         self.heap_mut().set_force_gc(true);
-        let reds_left = fcalls.max(0);
+        // ERTS_REDS_LEFT is FCALLS directly under BeamAsm.
+        let reds_left = fcalls;
         if reds_left > ABANDON_HEAP_COST {
             self.process()
                 .add_sched_virtual_reds((reds_left - ABANDON_HEAP_COST) as u32);
         }
-        reds_left as u32
+        reds_left
     }
 }
 

@@ -4,26 +4,48 @@ use super::*;
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2629-2670 (erts_proc_sig_send_unlink),
 // OTP-29.1.1.
-pub(crate) fn erts_proc_sig_send_unlink(sender: &crate::Process, uniq: &mut i64, to: Pid) -> u64 {
+pub(crate) fn erts_proc_sig_send_unlink(
+    sender: Option<(&crate::Process, &mut i64)>,
+    from: Term,
+    to: Pid,
+) -> u64 {
+    let (process, uniq) = sender.map_or((None, None), |(p, uniq)| (Some(p), Some(uniq)));
     let id = super::erts_proc_sig_new_unlink_id(uniq);
-    let op = crate::monitor_link::UnlinkOp::new(sender.pid().into(), id)
+    let op = crate::monitor_link::UnlinkOp::new(from, id)
         .into_signal::<crate::proc_create::MonitorInfo, crate::proc_create::OriginMonitor, Event>(
-        false,
-    );
-    if crate::erts_proc_sig_send_signal_node(
-        sender,
+            false,
+        );
+    if crate::proc_queue_signal(
+        process,
+        from,
         to,
-        op,
+        &mut Some(op),
+        false,
         arinsal_term::message::sigtag::OP_UNLINK,
-    )
-    .is_ok()
-    {
+    ) {
         id
     } else {
         0
     }
 }
 
+/// Send a prepared unlink acknowledgement, destroying it if the receiver is gone.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_unlink_ack), OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_unlink_ack(
+    sender: Option<&crate::Process>,
+    from: Term,
+    to: Pid,
+    ack: MessageNode,
+) {
+    crate::proc_queue_signal(
+        sender,
+        from,
+        to,
+        &mut Some(ack),
+        false,
+        arinsal_term::message::sigtag::OP_UNLINK_ACK,
+    );
+}
 // Uncaught errors leave `{Reason, Stack}` so links and monitors match erts.
 // boot_loop2: OTP sends that pair; other raised classes send the reason alone.
 impl Process {

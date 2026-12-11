@@ -1,10 +1,12 @@
 //! Module loading and code index management.
 //! Port of erts/emulator/beam/beam_load.c, OTP-29.1.1.
 
-use super::*;
+use crate::Vm;
 use crate::code_ix::erts_active_code_ix;
 use crate::module::{erts_put_module, module_table_sz};
+use arinsal_beam::BeamFile;
 use arinsal_beamops::PLEASE_RECOMPILE;
+use arinsal_term::{Term, atoms};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod raw;
@@ -25,17 +27,15 @@ pub(crate) fn erts_alloc_loader_state() -> arinsal_term::MagicBin {
 
 /// Failure while preparing BEAM code before staging.
 pub(crate) enum PrepareLoadingError {
-    /// `BeamLoadError` of `erts_prepare_loading`, already reported at its site.
-    Load(arinsal_beamops::LoadCodeError),
-    Compile(arinsal_beamjit::CompileError),
+    /// `am_badfile` after the loader reports the cause.
+    BadFile,
 }
 
 impl PrepareLoadingError {
-    /// Converts a host loader failure to the VM's module-load error.
-    pub(crate) fn into_vm_error(self) -> VmError {
+    /// The reason atom returned by `erts_prepare_loading`.
+    pub(crate) fn reason(self) -> Term {
         match self {
-            Self::Load(error) => VmError::Load(error.text),
-            Self::Compile(error) => VmError::Load(error.to_string()),
+            Self::BadFile => Term::atom(atoms::BADFILE),
         }
     }
 }
@@ -118,7 +118,8 @@ fn beamfile_read_error(
         E::CorruptDebugTable => (176, "corrupt BEAM debug information table"),
         E::CorruptRecordTable => (178, "corrupt record table"),
     };
-    PrepareLoadingError::Load(stp.beam_load_error(line, text))
+    stp.beam_load_report_error(line, text);
+    PrepareLoadingError::BadFile
 }
 
 // VM load implementation.
@@ -173,7 +174,8 @@ pub(crate) fn erts_prepare_loading(
         let mut text = b"module name in object code is ".to_vec();
         text.extend(crate::erl_printf::printf_t(beam.module, -1));
         let text = String::from_utf8_lossy(&text).into_owned();
-        return Err(PrepareLoadingError::Load(state.beam_load_error(186, text)));
+        state.beam_load_report_error(186, &text);
+        return Err(PrepareLoadingError::BadFile);
     }
     let max_opcode = beam.code.max_opcode;
     if max_opcode as usize > arinsal_beamops::MAX_GENERIC_OPCODE {
@@ -184,16 +186,18 @@ pub(crate) fn erts_prepare_loading(
             env!("ARINSAL_OTP_RELEASE"),
             arinsal_beamops::MAX_GENERIC_OPCODE
         );
-        return Err(PrepareLoadingError::Load(state.beam_load_error(190, text)));
+        state.beam_load_report_error(190, &text);
+        return Err(PrepareLoadingError::BadFile);
     } else if max_opcode < arinsal_beamops::erts_tables::GENOP_SWAP_2 {
         // A file of OTP 22 or earlier: OTP 23 to 29 set the highest opcode to at least `swap`.
-        return Err(PrepareLoadingError::Load(state.beam_load_error(
+        state.beam_load_report_error(
             220,
             "This BEAM file was compiled for an old version of the runtime system.\n  To fix \
              this, please re-compile this module with Erlang/OTP 25 or later.\n",
-        )));
+        );
+        return Err(PrepareLoadingError::BadFile);
     }
-    crate::beam_load::load_code(state, bytes)
+    crate::beam_load::load_code(state, bytes).map_err(|_| PrepareLoadingError::BadFile)
 }
 
 /// Installs the code prepared in `stp` into the open staging code index, then frees what the

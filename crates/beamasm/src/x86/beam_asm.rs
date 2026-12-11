@@ -14,7 +14,7 @@ use arinsal_x64::enc::{self, CondCode, Emitter, EncodeError, Gp, Mem};
 use arinsal_x64::exec::CodeMemory;
 use std::path::{Path, PathBuf};
 
-use crate::common::args::{ArgVal, REG_MASK};
+use crate::common::args::{ArgVal, ArgXRegister, ArgYRegister, REG_MASK};
 use crate::{
     F_REG_ARRAY_DISP, ProcessHeader, RUNTIME_STACK_DISP, SchedulerRegisters, X_REG_ARRAY_OFFSET,
     scheduler_reg_disp, tmp_mem_disp,
@@ -123,6 +123,68 @@ pub const TAG_PRIMARY_BOXED: u8 = 0x2;
 // Port of erts/emulator/beam/erl_term.h:155, OTP-29.1.1.
 pub const THE_NON_VALUE: u64 = 0;
 
+/// The 64-bit value of an AsmJit immediate operand, before instruction encoding.
+// Port of erts/emulator/asmjit/core/operand.h:2421-2448, OTP-29.1.1.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct Imm(i64);
+
+impl Imm {
+    /// Returns the signed representation consumed by the encoder.
+    pub(crate) const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl From<u64> for Imm {
+    fn from(bits: u64) -> Self {
+        Self(i64::from_ne_bytes(bits.to_ne_bytes()))
+    }
+}
+
+impl From<arinsal_term::Term> for Imm {
+    fn from(term: arinsal_term::Term) -> Self {
+        Self::from(term.word())
+    }
+}
+
+impl TryFrom<Imm> for i32 {
+    type Error = core::num::TryFromIntError;
+
+    fn try_from(imm: Imm) -> Result<Self, Self::Error> {
+        Self::try_from(imm.get())
+    }
+}
+
+/// The signed displacement of an AsmJit memory operand with a base register.
+// Port of erts/emulator/asmjit/x86/x86operand.h:987-990 (ptr), OTP-29.1.1.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct Disp(i32);
+
+impl Disp {
+    /// Returns the byte displacement consumed by the encoder.
+    pub(crate) const fn get(self) -> i32 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for Disp {
+    type Error = core::num::TryFromIntError;
+
+    fn try_from(bytes: u64) -> Result<Self, Self::Error> {
+        i32::try_from(bytes).map(Self)
+    }
+}
+
+impl TryFrom<usize> for Disp {
+    type Error = core::num::TryFromIntError;
+
+    fn try_from(bytes: usize) -> Result<Self, Self::Error> {
+        i32::try_from(bytes).map(Self)
+    }
+}
+
 /// Selects process fields synchronized at a native/runtime boundary (erts `Update`).
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:655-667 (enum Update), OTP-29.1.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,14 +277,20 @@ pub const fn get_f_ref(index: u32, size: u8) -> Mem {
 
 /// `getXRef(index, size)`.
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:252-258 (getXRef), OTP-29.1.1.
-pub const fn get_x_ref(index: u32, size: u8) -> Mem {
+pub const fn get_x_ref(arg: ArgXRegister, size: u8) -> Mem {
+    get_x_ref_at(arg.get(), size)
+}
+
+/// Addresses a physical X slot, including OTP's extra GC/BIF slots beyond MAX_REG.
+// Port of erts/emulator/beam/jit/x86/beam_asm.hpp:252-258 (getXRef), OTP-29.1.1.
+pub(crate) const fn get_x_ref_at(index: u32, size: u8) -> Mem {
     Mem::base_disp(REGISTERS, x_ref_disp(index), size)
 }
 
 /// `getYRef(index, size)`.
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:260-268 (getYRef), OTP-29.1.1.
-pub const fn get_y_ref(index: u32, size: u8) -> Mem {
-    Mem::base_disp(E, y_ref_disp(index), size)
+pub const fn get_y_ref(arg: ArgYRegister, size: u8) -> Mem {
+    Mem::base_disp(E, y_ref_disp(arg.get()), size)
 }
 
 /// `getCARRef(Src, size)`: the head of the cons cell `src` points at.
@@ -249,20 +317,16 @@ pub const fn tmp_mem_d(index: u32) -> Mem {
     Mem::base_disp(REGISTERS, tmp_mem_q_disp(index), 4)
 }
 
-/// `getArgRef(arg, size)`: the memory of an X or Y register operand. erts' remaining case
-/// is the float register file, which [`ArgVal`] reaches through `getFRef` directly.
+/// `getArgRef(arg, size)`: the memory of a register operand.
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:561-570 (getArgRef), OTP-29.1.1.
-pub const fn get_arg_ref(arg: ArgVal, size: u8) -> Option<Mem> {
-    match arg {
-        ArgVal {
-            ty: Type::XReg,
-            val,
-        } => Some(get_x_ref(val as u32 & REG_MASK, size)),
-        ArgVal {
-            ty: Type::YReg,
-            val,
-        } => Some(get_y_ref(val as u32 & REG_MASK, size)),
-        _ => None,
+pub fn get_arg_ref(arg: ArgVal, size: u8) -> Mem {
+    match arg.ty {
+        Type::XReg => get_x_ref(arg.r#as::<ArgXRegister>(), size),
+        Type::YReg => get_y_ref(arg.r#as::<ArgYRegister>(), size),
+        _ => {
+            debug_assert!(arg.is_f_register());
+            get_f_ref(arg.val as u32 & REG_MASK, size)
+        }
     }
 }
 
@@ -1073,13 +1137,23 @@ mod tests {
         similar_asserts::assert_eq!(tmp_mem_q_disp(4), -24);
         similar_asserts::assert_eq!(y_ref_disp(3), 24);
         similar_asserts::assert_eq!(get_runtime_stack_ref(), Mem::base_disp(enc::RBX, -64, 8));
-        similar_asserts::assert_eq!(get_y_ref(2, 8), Mem::base_disp(enc::RSP, 16, 8));
+        similar_asserts::assert_eq!(
+            get_y_ref(ArgYRegister::new(2), 8),
+            Mem::base_disp(enc::RSP, 16, 8)
+        );
         similar_asserts::assert_eq!(get_car_ref(enc::RAX, 8).disp, -1);
         similar_asserts::assert_eq!(get_cdr_ref(enc::RAX, 8).disp, 7);
         similar_asserts::assert_eq!(emit_boxed_val(enc::RAX, 8, 8).disp, 6);
         similar_asserts::assert_eq!(tmp_mem_d(0).size, 4);
-        similar_asserts::assert_eq!(get_arg_ref(ArgVal::xreg(2), 8), Some(get_x_ref(2, 8)));
-        similar_asserts::assert_eq!(get_arg_ref(ArgVal::label(2), 8), None);
+        similar_asserts::assert_eq!(
+            get_arg_ref(ArgVal::typed_x(2, 17), 8),
+            get_x_ref(ArgXRegister::new(2), 8)
+        );
+        similar_asserts::assert_eq!(
+            get_arg_ref(ArgVal::typed_y(3, 19), 8),
+            get_y_ref(ArgYRegister::new(3), 8)
+        );
+        similar_asserts::assert_eq!(get_arg_ref(ArgVal::freg(8), 8), get_f_ref(8, 8));
     }
 
     // Expected bytes are the encodings of the instructions erts 29.1.1 emits for the same

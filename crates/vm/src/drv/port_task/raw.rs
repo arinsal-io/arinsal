@@ -27,6 +27,9 @@ use super::{PortTaskInQueue, STATE_SCHEDULED, SigCallback, SigOp};
 use crate::drv::{ERL_SMALL_IO_BIN_LIMIT, ErlDrvBinary, ErlIOVec, Port, SMALL_WRITE_VEC, binary};
 use crate::port::drv_sig::ProcSigData;
 
+pub(super) mod intrusive;
+pub(crate) use intrusive::init_busy_caller_table_alloc;
+
 /// `ErtsPortTaskType`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -624,6 +627,7 @@ pub(super) struct ErtsPortTask {
 /// A pointer to a live `ErtsPortTask`: a task stays live while it is in a queue, and after
 /// it left the queues until thread progress has run its free later op.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
 pub(super) struct TaskPtr(NonNull<ErtsPortTask>);
 
 // SAFETY: tasks move between scheduler threads in queues guarded by the port scheduler lock;
@@ -676,11 +680,12 @@ impl ErtsPortTask {
         );
     }
 
-    /// `task_caller`: the sender of a process to port signal, `ERTS_INVALID_PID` otherwise.
-    pub(super) fn caller(&self) -> u64 {
+    /// `task_caller`: the sender of a process to port signal.
+    // Port of erts/emulator/beam/erl_port_task.c (task_caller), OTP-29.1.1.
+    pub(super) fn caller(&self) -> crate::Pid {
         match &self.td {
-            ErtsPortTaskTypeData::Psig { data, .. } => data.caller,
-            _ => super::INVALID_CALLER,
+            ErtsPortTaskTypeData::Psig { data, .. } => crate::Pid::from_data(data.caller),
+            _ => unreachable!("caller of a non-process-signal port task"),
         }
     }
 

@@ -798,7 +798,7 @@ impl AllctrState {
     /// the owner word names the origin with IN_POOL set: the origin pools it in its
     /// `pooled_tree`, any other instance sends it home to be pooled there.
     #[inline(never)]
-    pub(super) fn abandon_carrier(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
+    pub(super) fn abandon_carrier(&mut self, crr: CarrierRef) {
         crr.max_size()
             .store(self.aoff_largest_fblk_in_mbc(crr), Ordering::Relaxed);
         let size = crr.size();
@@ -809,11 +809,9 @@ impl AllctrState {
             self.stat_blk_free_1(false, ix + crate::raw::ERTS_ALC_A_MIN, blocks, blocks_size);
         }
         self.carrier_removed(false, mseg, size);
-        // `remove_mbc` before `unlink_carrier` (erts: the reverse): the debug link checks of
-        // the carrier tree accept only nodes of listed carriers.
-        self.aoff_remove_mbc(crr);
         self.unlink_carrier(false, crr);
-        self.discard_free_blocks(crr)?;
+        self.aoff_remove_mbc(crr);
+        self.discard_free_blocks(crr);
         self.cpool_insert(crr);
         let iallctr = crr.allctr().load(Ordering::Relaxed);
         let orig = crr.orig_allctr();
@@ -831,7 +829,6 @@ impl AllctrState {
                 self.enqueue_homecoming(crr);
             }
         }
-        Ok(())
     }
 
     /// Port of enqueue_homecoming, erl_alloc_util.c, OTP-29.1.1: the carrier's
@@ -1034,22 +1031,22 @@ impl AllctrState {
         allocation_type: crate::typed::ErtsAlcType,
         flags: u32,
         fix: Option<&crate::instances::FixList>,
-    ) -> Result<bool, AllocError> {
+    ) {
         let header = WordView::new(allocation.id() as *mut u64, 1)
             .atomic_load(0, Ordering::Relaxed)
             .expect("live block header") as usize;
         if is_sbc_blk_hdr(header) {
-            self.free_block_for_type(allocation, allocation_type, &mut None)?;
+            self.free_block_for_type(allocation, allocation_type, &mut None);
             if self.cpool_enabled()
                 && let Some(fix) = fix
             {
                 account_fixed_dealloc(fix, flags);
             }
-            return Ok(true);
+            return;
         }
         if !self.cpool_enabled() {
-            self.free_block_for_type(allocation, allocation_type, &mut None)?;
-            return Ok(true);
+            self.free_block_for_type(allocation, allocation_type, &mut None);
+            return;
         }
         let mut busy = None;
         let used = get_used_allctr_cpool(
@@ -1061,9 +1058,9 @@ impl AllctrState {
             if let Some(fix) = fix {
                 account_fixed_dealloc(fix, flags);
             }
-            self.free_block_for_type(allocation, allocation_type, &mut busy)?;
+            self.free_block_for_type(allocation, allocation_type, &mut busy);
             self.clear_busy_pool_carrier(busy);
-            return Ok(true);
+            return;
         }
         // Carrier migrated; need to redirect block to new owner...
         debug_assert!(busy.is_none());
@@ -1076,7 +1073,6 @@ impl AllctrState {
         if tail.enqueue(payload, owner.wrapping_sub(self.instance_index())) {
             arinsal_erts_process::erts_alloc_notify_delayed_dealloc(owner);
         }
-        Ok(false)
     }
 
     /// Port of schedule_dealloc_carrier, erl_alloc_util.c, OTP-29.1.1: an empty multiblock

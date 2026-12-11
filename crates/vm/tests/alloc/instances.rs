@@ -105,7 +105,7 @@ fn owner_pass(allocators: &impl Allocators, instance: usize) -> (usize, DdStatus
     on_owner(allocators, instance, move |a| {
         let before = live_blocks(&a.info(instance, false));
         let mut status = DdStatus::default();
-        a.handle_owner_work(instance, &mut status).unwrap();
+        a.handle_owner_work(instance, &mut status);
         (before - live_blocks(&a.info(instance, false)), status)
     })
 }
@@ -161,7 +161,7 @@ fn instance_cycle_bench() {
                 live.push(allocators.alloc(8 + (next() % 12) as usize * 8).unwrap());
             }
             for handle in live.drain(..) {
-                allocators.free(handle).unwrap();
+                allocators.free(handle);
             }
         }
         let nanos = started.elapsed().as_nanos() as f64;
@@ -207,9 +207,9 @@ fn cross_thread_handle_bench() {
                 let started = std::time::Instant::now();
                 for handle in blocks {
                     if fixed {
-                        consumer.fix_free_at(2, 0, handle).unwrap();
+                        consumer.fix_free_at(2, 0, handle);
                     } else {
-                        consumer.free(handle).unwrap();
+                        consumer.free(handle);
                     }
                 }
                 started.elapsed()
@@ -234,7 +234,7 @@ fn same_thread_fix_cycle_bench() {
             let (handle, _) = allocators
                 .fix_alloc_with_ptr_at(1, 0, arinsal_alloc::typed::PROC_SIZE)
                 .unwrap();
-            allocators.fix_free_at(1, 0, handle).unwrap();
+            allocators.fix_free_at(1, 0, handle);
         }
         let cycles = 10_000_000usize;
         let started = std::time::Instant::now();
@@ -243,7 +243,7 @@ fn same_thread_fix_cycle_bench() {
                 .fix_alloc_with_ptr_at(1, 0, arinsal_alloc::typed::PROC_SIZE)
                 .unwrap();
             std::hint::black_box(payload);
-            allocators.fix_free_at(1, 0, handle).unwrap();
+            allocators.fix_free_at(1, 0, handle);
             std::hint::black_box(index);
         }
         let work = started.elapsed().as_secs_f64() * 1e9;
@@ -282,7 +282,7 @@ fn cross_thread_cycle_bench() {
         free_side += on_owner(&allocators, 2, move |consumer| {
             let started = std::time::Instant::now();
             for handle in blocks {
-                consumer.fix_free_at(2, 0, handle).unwrap();
+                consumer.fix_free_at(2, 0, handle);
             }
             started.elapsed()
         });
@@ -307,7 +307,7 @@ fn owner_instance_has_no_lock() {
     let held = allocators.mutex(2).lock();
     let instance = on_owner(&allocators, 2, |worker| {
         let handle = worker.alloc(100).unwrap();
-        worker.free(handle).unwrap();
+        worker.free(handle);
         handle.instance()
     });
     drop(held);
@@ -317,7 +317,7 @@ fn owner_instance_has_no_lock() {
     let (done, finished) = mpsc::channel();
     let shared = thread::spawn(move || {
         let handle = worker.alloc(100).unwrap();
-        worker.free(handle).unwrap();
+        worker.free(handle);
         done.send(handle.instance()).unwrap();
     });
     assert!(finished.recv_timeout(Duration::from_millis(50)).is_err());
@@ -367,13 +367,13 @@ fn foreign_frees_are_never_lost() {
                             }
                         }
                         for handle in foreign {
-                            a.free(handle).unwrap();
+                            a.free(handle);
                         }
                         for handle in kept {
-                            a.free(handle).unwrap();
+                            a.free(handle);
                         }
                         if round % 7 == 0 {
-                            a.handle_owner_work(own, &mut DdStatus::default()).unwrap();
+                            a.handle_owner_work(own, &mut DdStatus::default());
                         }
                         passed
                     });
@@ -385,7 +385,7 @@ fn foreign_frees_are_never_lost() {
                 let rest: Vec<_> = inbox.iter().collect();
                 on_owner(&allocators, own, move |a| {
                     for handle in rest {
-                        a.free(handle).unwrap();
+                        a.free(handle);
                     }
                 });
             })
@@ -418,7 +418,7 @@ fn unregistered_threads_use_instance_zero() {
         let worker_allocators = Arc::clone(&allocators);
         let handle = thread::spawn(move || {
             let handle = worker_allocators.alloc(24).unwrap();
-            worker_allocators.free(handle).unwrap();
+            worker_allocators.free(handle);
             handle.instance()
         })
         .join()
@@ -434,7 +434,7 @@ fn registered_scheduler_thread_gets_its_own_instance() {
     for no in [3, 1, 2] {
         let (registered, ix, current, instance) = on_owner(&allocators, no, move |a| {
             let handle = a.alloc(24).unwrap();
-            a.free(handle).unwrap();
+            a.free(handle);
             (
                 erts_alloc_register_scheduler(
                     ThreadKind::Scheduler(no),
@@ -463,7 +463,7 @@ fn scheduler_beyond_instance_count_falls_back_to_zero() {
     let worker_allocators = Arc::clone(&allocators);
     let (ix, instance) = run_on_scheduler(3, move || {
         let handle = worker_allocators.alloc(24).unwrap();
-        worker_allocators.free(handle).unwrap();
+        worker_allocators.free(handle);
         (thread_alloc_ix(), handle.instance())
     });
     assert_eq!((ix, instance), (3, 0));
@@ -507,7 +507,7 @@ fn dirty_threads_share_instance_zero() {
             assert_eq!(erts_alloc_register_scheduler(kind, data), Ok(0));
             assert_eq!(thread_alloc_ix(), data.alc_ix());
             let handle = worker_allocators.alloc(24).unwrap();
-            worker_allocators.free(handle).unwrap();
+            worker_allocators.free(handle);
             handle.instance()
         })
     })
@@ -575,7 +575,7 @@ fn fixed_size_frees_from_many_threads_all_reach_the_owner() {
                 let free = move |a: &ThreadSpecificAllocators| {
                     let ix = thread_alloc_ix();
                     for handle in blocks {
-                        a.fix_free_at(ix, 0, handle).unwrap();
+                        a.fix_free_at(ix, 0, handle);
                     }
                 };
                 if index < 2 {
@@ -593,8 +593,8 @@ fn fixed_size_frees_from_many_threads_all_reach_the_owner() {
     let mut rounds = 0;
     while on_owner(&allocators, 1, |a| a.fix_bytes(1, 0).1) != 0 {
         on_owner(&allocators, 1, |a| {
-            a.handle_owner_work(1, &mut DdStatus::default()).unwrap();
-            a.drain_deallocations(1).unwrap();
+            a.handle_owner_work(1, &mut DdStatus::default());
+            a.drain_deallocations(1);
         });
         wait_for_thread_progress();
         rounds += 1;
@@ -607,7 +607,7 @@ fn fixed_size_frees_from_many_threads_all_reach_the_owner() {
             "logical frees include blocks kept for reuse"
         );
         let before_shrink = a.fix_bytes(1, 0);
-        a.fix_shrink_at(1, 0).unwrap();
+        a.fix_shrink_at(1, 0);
         similar_asserts::assert_eq!(
             a.info(1, false).calls.free,
             (3 * per_thread) as u64,
@@ -636,7 +636,7 @@ fn passed_index_allocates_on_the_owner_and_queues_a_foreign_free() {
         similar_asserts::assert_eq!(handle.instance(), 1);
         similar_asserts::assert_eq!(ptr, a.allocation_ptr(handle).unwrap());
         let (second, _) = a.alloc_with_ptr_at(ix, 64).unwrap();
-        a.free_at(ix, second).unwrap();
+        a.free_at(ix, second);
         // The owner's own free is immediate.
         similar_asserts::assert_eq!(a.info(1, false).mbcs.blocks_no(), 1);
         (handle, ptr as usize)
@@ -644,7 +644,7 @@ fn passed_index_allocates_on_the_owner_and_queues_a_foreign_free() {
     assert_ne!(ptr, 0);
     on_owner(&allocators, 2, move |a| {
         similar_asserts::assert_eq!(thread_alloc_ix(), 2);
-        a.free_at(thread_alloc_ix(), handle).unwrap();
+        a.free_at(thread_alloc_ix(), handle);
     });
     // The foreign free is queued: the block stays live on the owner until it drains.
     similar_asserts::assert_eq!(info(&allocators, 1).mbcs.blocks_no(), 1);
@@ -669,7 +669,7 @@ fn cross_instance_free_is_delayed_until_owner_drains() {
     assert_eq!(owner, 0);
     let worker_allocators = Arc::clone(&allocators);
     let blocks = run_on_scheduler(1, move || {
-        worker_allocators.free(allocation).unwrap();
+        worker_allocators.free(allocation);
         worker_allocators.info(owner, false).mbcs.blocks_no()
     });
     assert_eq!(blocks, 1);
@@ -696,7 +696,7 @@ fn block_stats_lock_the_shared_instance() {
     let size = result_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     worker.join().unwrap();
     assert!(size >= 1000, "blocks size {size}");
-    allocators.free(live).unwrap();
+    allocators.free(live);
     similar_asserts::assert_eq!(allocators.info(0, false).mbcs.blocks_size(), 0);
     allocators.stop(0);
 }
@@ -712,14 +712,14 @@ fn dyn_sbct_applies_to_the_next_allocation_of_every_instance() {
     let info = allocators.info(0, false);
     assert_eq!(info.sbcs.blocks_no(), 1);
     assert_eq!(info.options.sbct, 8192);
-    allocators.free(before).unwrap();
-    allocators.free(after).unwrap();
+    allocators.free(before);
+    allocators.free(after);
     for ix in 1..=3 {
         on_owner(&allocators, ix, move |a| {
             let allocation = a.alloc(10_000).unwrap();
             let info = a.info(ix, false);
             similar_asserts::assert_eq!((info.options.sbct, info.sbcs.blocks_no()), (8192, 1));
-            a.free(allocation).unwrap();
+            a.free(allocation);
             a.stop(ix);
         });
     }
@@ -736,12 +736,12 @@ fn info_and_drain_for_scheduler_instance_run_on_the_owner() {
         handles
     });
     for handle in &handles[..2] {
-        allocators.free(*handle).unwrap();
+        allocators.free(*handle);
     }
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 2);
     on_owner(&allocators, 1, move |owner| {
         similar_asserts::assert_eq!(owner.info(1, false).mbcs.blocks_no(), 1);
-        owner.free(handles[2]).unwrap();
+        owner.free(handles[2]);
         owner.stop(1);
     });
 }
@@ -753,7 +753,7 @@ fn owner_work_drains_a_bounded_number_of_frees_and_asks_again() {
         (0..25).map(|_| a.alloc(24).unwrap()).collect::<Vec<_>>()
     });
     for handle in handles {
-        allocators.free(handle).unwrap();
+        allocators.free(handle);
     }
     similar_asserts::assert_eq!(info(&allocators, 1).mbcs.blocks_no(), 25);
     // ddq protocol: blocks become dequeueable once `unref_end` passes them, so the first
@@ -791,7 +791,7 @@ fn failed_thread_preferred_allocation_runs_a_second_delayed_free_pass() {
         (0..256).map(|_| a.alloc(24).unwrap()).collect::<Vec<_>>()
     });
     for handle in handles {
-        allocators.free(handle).unwrap();
+        allocators.free(handle);
     }
 
     // An owner-work pass makes queued nodes eligible once the producers have crossed a
@@ -801,7 +801,7 @@ fn failed_thread_preferred_allocation_runs_a_second_delayed_free_pass() {
     for _ in 0..8 {
         released = on_owner(&allocators, 1, |a| {
             let mut status = DdStatus::default();
-            a.handle_owner_work(1, &mut status).unwrap();
+            a.handle_owner_work(1, &mut status);
             if !status.more_work {
                 return None;
             }
@@ -828,8 +828,8 @@ fn sbc_threshold_uses_the_requested_bytes() {
     let at = allocators.alloc(sbct).unwrap();
     let info = allocators.info(0, false);
     similar_asserts::assert_eq!((info.mbcs.blocks_no(), info.sbcs.blocks_no()), (1, 1));
-    allocators.free(below).unwrap();
-    allocators.free(at).unwrap();
+    allocators.free(below);
+    allocators.free(at);
     allocators.stop(0);
 }
 
@@ -919,9 +919,9 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
         // the carrier still holding the live fixed-size block.
         blocks.sort_by_key(|block| carrier(block.1 as usize) != live_carrier);
         for (block, _) in blocks {
-            fixed.fix_free_at(1, fix_ix, block).unwrap();
+            fixed.fix_free_at(1, fix_ix, block);
         }
-        fixed.fix_shrink_at(1, 0).unwrap();
+        fixed.fix_shrink_at(1, 0);
         similar_asserts::assert_eq!(fixed.fix_info(1, fix_ix), (1, 1));
         similar_asserts::assert_eq!(fixed.info(1, false).mbcs_pool.unwrap().carriers, 1);
         live.0
@@ -943,9 +943,7 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
     });
     let live_payload = payload(fixed, live);
     similar_asserts::assert_eq!(carrier_owner(live_payload), (foreign_allctr, 0));
-    on_owner(&fixed, 1, move |fixed| {
-        fixed.fix_free_at(1, fix_ix, live).unwrap()
-    });
+    on_owner(&fixed, 1, move |fixed| fixed.fix_free_at(1, fix_ix, live));
     similar_asserts::assert_eq!(drain_on_owner(&foreign, 1), 1);
     // STAT_MBC_BLK_FREE takes the type's allocator number, not the freeing instance's.
     similar_asserts::assert_eq!(
@@ -960,7 +958,7 @@ fn foreign_fixed_block_is_charged_to_the_neighboring_fix_allocator() {
         (0, 1, 1)
     );
     similar_asserts::assert_eq!(on_owner(&fixed, 1, move |f| f.fix_info(1, fix_ix)), (0, 0));
-    on_owner(&foreign, 1, move |foreign| foreign.free(new_block).unwrap());
+    on_owner(&foreign, 1, move |foreign| foreign.free(new_block));
     drain_on_owner(&fixed, 1);
     on_owner(&foreign, 1, |foreign| foreign.stop(1));
 }
@@ -988,7 +986,7 @@ fn pooled_carrier(
         allocators.write(live, 0, b"carrier migration").unwrap();
         let triggers: Vec<_> = (0..100).map(|_| allocators.alloc(4096).unwrap()).collect();
         for trigger in triggers {
-            allocators.free(trigger).unwrap();
+            allocators.free(trigger);
         }
         (first, live)
     });
@@ -1032,9 +1030,9 @@ fn abandoned_carrier_migrates_and_its_header_names_the_owner() {
     wait_for_thread_progress();
     // Abandoned by another instance: back in the pool, and sent home.
     on_owner(&allocators, 2, move |a| {
-        a.free(next).unwrap();
+        a.free(next);
         for trigger in triggers {
-            a.free(trigger).unwrap();
+            a.free(trigger);
         }
         a.read(live, 0, &mut bytes).unwrap();
         similar_asserts::assert_eq!(&bytes, b"carrier migration");
@@ -1054,9 +1052,9 @@ fn abandoned_carrier_migrates_and_its_header_names_the_owner() {
     on_owner(&allocators, 1, move |home| {
         // The origin frees into its pooled carrier in place; the emptied carrier leaves
         // the pool.
-        home.free(live).unwrap();
+        home.free(live);
         similar_asserts::assert_eq!(home.info(1, false).mbcs_pool.unwrap().carriers, 0);
-        home.free(first).unwrap();
+        home.free(first);
     });
 }
 
@@ -1065,19 +1063,19 @@ fn foreign_free_of_pooled_block_is_queued_on_origin() {
     let allocators = pooling_allocators(3);
     let (first, live) = pooled_carrier(&allocators);
     // A foreign free does not wait for the origin.
-    on_owner(&allocators, 2, move |a| a.free(live).unwrap());
+    on_owner(&allocators, 2, move |a| a.free(live));
     let pool = info(&allocators, 1).mbcs_pool.unwrap();
     similar_asserts::assert_eq!((pool.carriers, pool.blocks_no()), (1, 1));
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 1);
     assert_eq!(pooled_carriers(&allocators, 1), 0);
-    on_owner(&allocators, 1, move |home| home.free(first).unwrap());
+    on_owner(&allocators, 1, move |home| home.free(first));
 }
 
 #[test]
 fn foreign_free_does_not_fetch_the_pooled_carrier() {
     let allocators = pooling_allocators(3);
     let (first, live) = pooled_carrier(&allocators);
-    on_owner(&allocators, 2, move |a| a.free(live).unwrap());
+    on_owner(&allocators, 2, move |a| a.free(live));
     assert_eq!(pooled_carriers(&allocators, 1), 1);
     assert_eq!(
         on_owner(&allocators, 2, |a| a
@@ -1088,7 +1086,7 @@ fn foreign_free_does_not_fetch_the_pooled_carrier() {
         0
     );
     drain_on_owner(&allocators, 1);
-    on_owner(&allocators, 1, move |home| home.free(first).unwrap());
+    on_owner(&allocators, 1, move |home| home.free(first));
 }
 
 #[test]
@@ -1100,9 +1098,9 @@ fn homecoming_goes_through_the_origin_queue() {
     wait_for_thread_progress();
     // Sending a carrier home does not wait for the origin.
     on_owner(&allocators, 2, move |a| {
-        a.free(next).unwrap();
+        a.free(next);
         for trigger in triggers {
-            a.free(trigger).unwrap();
+            a.free(trigger);
         }
     });
     similar_asserts::assert_eq!(pooled_carriers(&allocators, 1), 1);
@@ -1113,13 +1111,13 @@ fn homecoming_goes_through_the_origin_queue() {
             CRR_ALCTR_FLG_IN_POOL | CRR_ALCTR_FLG_HOMECOMING
         )
     );
-    on_owner(&allocators, 2, move |a| a.free(live).unwrap());
+    on_owner(&allocators, 2, move |a| a.free(live));
     // The homecoming carrier and `live` both wait in the origin's queue.
     let pool = info(&allocators, 1).mbcs_pool.unwrap();
     similar_asserts::assert_eq!((pool.carriers, pool.blocks_no()), (1, 1));
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 1);
     similar_asserts::assert_eq!(pooled_carriers(&allocators, 1), 0);
-    on_owner(&allocators, 1, move |home| home.free(first).unwrap());
+    on_owner(&allocators, 1, move |home| home.free(first));
 }
 
 #[test]
@@ -1129,9 +1127,9 @@ fn homecoming_notifies_the_origin_owner() {
     let (next, triggers) = fetch_on_two(&allocators);
     wait_for_thread_progress();
     on_owner(&allocators, 2, move |a| {
-        a.free(next).unwrap();
+        a.free(next);
         for trigger in triggers {
-            a.free(trigger).unwrap();
+            a.free(trigger);
         }
     });
     // The homecoming carrier waits in the origin's queue, named by its owner word; the
@@ -1148,8 +1146,8 @@ fn homecoming_notifies_the_origin_owner() {
     similar_asserts::assert_eq!(pooled_carriers(&allocators, 1), 1);
     drain_on_owner(&allocators, 1);
     on_owner(&allocators, 1, move |home| {
-        home.free(live).unwrap();
-        home.free(first).unwrap();
+        home.free(live);
+        home.free(first);
     });
 }
 
@@ -1162,10 +1160,10 @@ fn last_block_of_a_carrier_abandoned_again_goes_to_the_origin() {
     wait_for_thread_progress();
     on_owner(&allocators, 2, move |a| {
         for trigger in triggers {
-            a.free(trigger).unwrap();
+            a.free(trigger);
         }
         // Instance 2 owns the carrier; freeing `live` abandons it again and sends it home.
-        a.free(live).unwrap();
+        a.free(live);
     });
     similar_asserts::assert_eq!(
         carrier_owner(next_payload),
@@ -1175,25 +1173,25 @@ fn last_block_of_a_carrier_abandoned_again_goes_to_the_origin() {
         )
     );
     // Its last block now belongs to the origin, which gets it through its queue.
-    on_owner(&allocators, 2, move |a| a.free(next).unwrap());
+    on_owner(&allocators, 2, move |a| a.free(next));
     similar_asserts::assert_eq!(info(&allocators, 1).mbcs_pool.unwrap().blocks_no(), 1);
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 1);
     similar_asserts::assert_eq!(pooled_carriers(&allocators, 1), 0);
-    on_owner(&allocators, 1, move |home| home.free(first).unwrap());
+    on_owner(&allocators, 1, move |home| home.free(first));
 }
 
 #[test]
 fn block_queued_on_origin_is_redirected_when_the_carrier_moved_on() {
     let allocators = pooling_allocators(4);
     let (first, live) = pooled_carrier(&allocators);
-    on_owner(&allocators, 2, move |a| a.free(live).unwrap());
+    on_owner(&allocators, 2, move |a| a.free(live));
     let next = on_owner(&allocators, 3, |a| a.alloc(1_500_000).unwrap());
     assert_eq!(pooled_carriers(&allocators, 1), 0);
     // The origin redirects the block to instance 3, which owns its carrier now.
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 0);
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 3), 1);
-    on_owner(&allocators, 3, move |a| a.free(next).unwrap());
-    on_owner(&allocators, 1, move |home| home.free(first).unwrap());
+    on_owner(&allocators, 3, move |a| a.free(next));
+    on_owner(&allocators, 1, move |home| home.free(first));
 }
 
 /// Every place that takes an instance lock, with the reason the caller owns the instance.
@@ -1260,7 +1258,7 @@ fn foreign_realloc_moves_block_to_calling_instance() {
     assert_eq!(info(&allocators, 1).mbcs.blocks_no(), 1);
     similar_asserts::assert_eq!(drain_on_owner(&allocators, 1), 1);
     assert_eq!(info(&allocators, 1).mbcs.blocks_no(), 0);
-    on_owner(&allocators, 2, move |a| a.free(moved).unwrap());
+    on_owner(&allocators, 2, move |a| a.free(moved));
 }
 
 #[test]
@@ -1270,7 +1268,7 @@ fn same_instance_realloc_stays_on_the_owner() {
         let handle = a.alloc(64).unwrap();
         let grown = a.realloc(handle, 256).unwrap();
         let blocks = a.info(1, false).mbcs.blocks_no();
-        a.free(grown).unwrap();
+        a.free(grown);
         (grown.instance(), blocks)
     });
     assert_eq!(instance, 1);
@@ -1306,5 +1304,5 @@ fn read_write_allocation_ptr_do_not_wait_for_owner_instance() {
         allocators.write(handle, 30, b"abc"),
         Err(AllocError::OutOfBounds)
     ));
-    allocators.free(handle).unwrap();
+    allocators.free(handle);
 }

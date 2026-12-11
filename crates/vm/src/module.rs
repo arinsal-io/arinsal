@@ -333,23 +333,6 @@ impl ModuleInstance {
         self.unsealed.store(1, Ordering::Relaxed);
     }
 
-    /// Seals a previously unsealed module: flushes the instruction cache over its code and
-    /// restores the page permissions. The caller sets up the code barrier.
-    // Port of erts/emulator/beam/module.c:229-247 (erts_seal_module), OTP-29.1.1.
-    pub(crate) fn erts_seal_module(&self) {
-        debug_assert_eq!(self.unsealed.load(Ordering::Relaxed), 1);
-        arinsal_beamjit::beamasm_flush_icache(
-            self.executable_region() as *const u8,
-            self.code_length(),
-        );
-        arinsal_beamjit::beamasm_seal_module(
-            self.executable_region() as *const u8,
-            self.writable_region() as *mut u8,
-            self.code_length(),
-        );
-        self.unsealed.store(0, Ordering::Relaxed);
-    }
-
     /// `erts_writable_code_ptr(modi, ptr)`: the writable view of the executable address `ptr`
     /// of this unsealed module's code.
     // Port of erts/emulator/beam/module.c:177-201 (erts_writable_code_ptr), OTP-29.1.1.

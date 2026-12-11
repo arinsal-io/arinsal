@@ -4,6 +4,7 @@
 
 use crate::drv::{DrvPortPtr, ErlDrvEntry};
 
+#[allow(unsafe_code)]
 pub(super) mod raw;
 
 /// `ram_file_driver_entry`, listed from `driver_tab` by `erts_init_io`.

@@ -89,7 +89,6 @@ pub use process::{
 pub use trace::raw::SessionPointer as TraceSessionPointer;
 pub use trace::raw::SessionRef as TraceSessionRef;
 mod inet_drv;
-mod inet_drv_raw;
 // g_inet_udp
 mod inet_udp;
 pub(crate) mod node_tables;
@@ -121,8 +120,7 @@ pub fn ensure_nif_exports() {
 }
 mod stacktrace;
 
-use arinsal_beam::BeamFile;
-use arinsal_beamasm::{ProcessHeader, SchedulerRegisters};
+use arinsal_beamasm::ProcessHeader;
 // vm_binparse2
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{ProcessHeap, Term};
@@ -198,20 +196,17 @@ mod boot_loop1_shared_tests {
     }
 }
 
-/// A VM limitation or module loading failure.
+/// A VM limitation.
 #[derive(Debug)]
 pub enum VmError {
     /// Instruction or external service not implemented yet.
     Unsupported(String),
-    /// Invalid or missing module.
-    Load(String),
 }
 
 impl std::fmt::Display for VmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported(s) => write!(f, "unsupported: {s}"),
-            Self::Load(s) => write!(f, "{s}"),
         }
     }
 }

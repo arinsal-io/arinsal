@@ -7,6 +7,7 @@
 use super::beam_asm::SUPER_TMP;
 use crate::beam_asm_global::GlobalLabels;
 use crate::bs_match::emit_bs_runtime_call;
+use crate::common::args::ArgLabel;
 use crate::common::bs::{Action, SMALL_BITS, beam_jit_bsm_init, heap_bits_size, opt_bsm_segments};
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::rt::addr;
@@ -590,7 +591,7 @@ impl BeamModuleAssembler {
         let mut position_is_valid = false;
         let mut small_tag_valid = false;
         let mut offset_in_bitdata: u64 = 0;
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
 
         for seg in segments {
             match seg.action {

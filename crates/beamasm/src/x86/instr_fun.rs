@@ -9,7 +9,7 @@ use super::beam_asm::register::{
 };
 use super::beam_asm::{
     BeamAssembler, CpuFeature, Distance, Update, emit_boxed_val, get_arg_ref, get_car_ref,
-    get_cdr_ref, get_x_ref, process, process_ref, tmp_mem_q,
+    get_cdr_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::{BeamModuleAssembler, arg_label, arg_word};
@@ -108,8 +108,8 @@ impl BeamGlobalAssembler {
         a.runtime_call(addr(beam_jit_build_argument_list as *const ()));
         a.emit_leave_runtime(Update::HEAP_ALLOC);
         a.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1));
-        a.emit(|e| e.mov_mr(get_x_ref(1, 8), RET));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG1));
+        a.emit(|e| e.mov_mr(get_x_ref_at(1, 8), RET));
 
         let bytes_needed = (3 + arinsal_term::s_reserved()) * 8;
         let after_gc = a.new_label();
@@ -120,8 +120,8 @@ impl BeamGlobalAssembler {
         a.aligned_call_label(garbage_collect);
         a.bind(after_gc);
 
-        a.emit(|e| e.mov_rm(ARG1, get_x_ref(0, 8)));
-        a.emit(|e| e.mov_rm(ARG2, get_x_ref(1, 8)));
+        a.emit(|e| e.mov_rm(ARG1, get_x_ref_at(0, 8)));
+        a.emit(|e| e.mov_rm(ARG2, get_x_ref_at(1, 8)));
         a.emit(|e| e.mov_mi(qword_ptr(HTOP, 0), 2 << 6));
         a.emit(|e| e.mov_mr(qword_ptr(HTOP, 8), ARG1));
         a.emit(|e| e.mov_mr(qword_ptr(HTOP, 16), ARG2));
@@ -157,10 +157,10 @@ impl BeamGlobalAssembler {
 
         self.asm.emit_enter_frame();
         self.asm.mov_imm(ARG3, 0);
-        self.asm.emit(|e| e.mov_rm(ARG4, get_x_ref(0, 8)));
-        self.asm.emit(|e| e.mov_rm(ARG5, get_x_ref(1, 8)));
+        self.asm.emit(|e| e.mov_rm(ARG4, get_x_ref_at(0, 8)));
+        self.asm.emit(|e| e.mov_rm(ARG5, get_x_ref_at(1, 8)));
 
-        let mut x_register = get_x_ref(0, 8);
+        let mut x_register = get_x_ref_at(0, 8);
         x_register.index = Some(ARG3);
         x_register.shift = 3;
 
@@ -185,8 +185,8 @@ impl BeamGlobalAssembler {
         self.asm.mov_imm(RET, EXC_BADARG);
 
         self.asm.bind(raise_error);
-        self.asm.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG4));
-        self.asm.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG5));
+        self.asm.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG4));
+        self.asm.emit(|e| e.mov_mr(get_x_ref_at(1, 8), ARG5));
         self.asm
             .emit(|e| e.mov_mr(process_ref(process::FREASON, 8), RET));
         self.asm
@@ -232,7 +232,7 @@ impl BeamModuleAssembler {
         debug_assert!(num_free > 0);
         self.asm.emit_copy_words(
             emit_boxed_val(fun_thing, FUN_ENV_OFFSET, 8),
-            get_x_ref(effective_arity, 8),
+            get_x_ref_at(effective_arity, 8),
             num_free,
             RET,
         );
@@ -271,7 +271,7 @@ impl BeamModuleAssembler {
             let next = env.get(index + 1).copied().unwrap_or(ArgVal::immed(0x3b));
             match memory_relation(env[index], next) {
                 Relation::Consecutive => {
-                    let source = get_arg_ref(env[index], 16).expect("lambda environment register");
+                    let source = get_arg_ref(env[index], 16);
                     let destination = xmmword_ptr(HTOP, FUN_ENV_OFFSET + (index as i32 * 8));
                     self.preserve_cache(&[], &[], |m| {
                         m.asm.vmovups_xm(Xmm(0), source);
@@ -283,7 +283,7 @@ impl BeamModuleAssembler {
                 }
                 Relation::ReverseConsecutive if BeamAssembler::has_cpu_feature(CpuFeature::Avx) => {
                     let source_arg = env[index + 1];
-                    let source = get_arg_ref(source_arg, 16).expect("lambda environment register");
+                    let source = get_arg_ref(source_arg, 16);
                     let destination = xmmword_ptr(HTOP, FUN_ENV_OFFSET + (index as i32 * 8));
                     self.preserve_cache(&[], &[], |m| {
                         m.asm.emit(|e| e.vpermilpd_xmi(Xmm(0), source, 1));

@@ -2,6 +2,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod raw;
+pub(crate) use raw::set_errno;
+
 /// Bytes charged to `sys_misc_mem_sz` by the Unix system drivers.
 pub(crate) static SYS_MISC_MEM_SZ: AtomicUsize = AtomicUsize::new(0);
 

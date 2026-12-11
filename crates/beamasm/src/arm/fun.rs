@@ -1,7 +1,7 @@
 //! Closure allocation, lambda entry trampolines, and fun calls.
 //! Port of erts/emulator/beam/jit/arm/instr_fun.cpp, OTP-29.1.1.
 
-use crate::common::args::Type;
+use crate::common::args::{ArgLabel, Type};
 use arinsal_a64::enc::{Cond, Gpr};
 
 use arinsal_a64::exec::ExecError;
@@ -191,7 +191,7 @@ impl BeamModuleAssembler {
                 }
             }
         }
-        let label = self.label(target);
+        let label = self.resolve_beam_label(ArgLabel::new(target));
         self.code.b(label);
         self.code.mark_unreachable();
     }

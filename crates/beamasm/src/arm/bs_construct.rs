@@ -4,6 +4,7 @@ use super::beam_asm::{ERL_BITS_STATE_REF, TMP1, load_x_reg_array, tmp_mem_ref};
 use super::bs_match::emit_bs_runtime_call;
 use crate::Update;
 use crate::beam_asm_global::GlobalLabels;
+use crate::common::args::ArgLabel;
 use crate::common::bs::{
     BscAction, BscInfo, BscReason, BscSegment, BscValue, ERL_ONHEAP_BITS_LIMIT, SMALL_BITS,
     beam_jit_bsc_combine_segments, beam_jit_bsc_init, update_bsc_reason_info,
@@ -172,7 +173,7 @@ impl BeamModuleAssembler {
         let error = if !need_error_handler {
             None
         } else if fail != 0 {
-            Some(self.label(fail))
+            Some(self.resolve_beam_label(ArgLabel::new(fail)))
         } else {
             let error = self.code.new_label();
             let past_error = self.code.new_label();

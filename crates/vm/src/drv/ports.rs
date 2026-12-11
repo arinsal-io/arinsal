@@ -6,6 +6,7 @@
 //! run queue executes it between processes (erl_process.c:9977, schedule).
 
 /// Intrusive port-list operations under the scheduler's run-queue lock.
+#[allow(unsafe_code)]
 pub mod raw;
 
 use std::sync::atomic::{AtomicPtr, Ordering};

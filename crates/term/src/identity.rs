@@ -1,5 +1,16 @@
-//! Node and external identity layouts.
+//! Port of erts/emulator/beam/erl_term.h and erl_bif_unique.h for term identities.
 use crate::{Atom, EXTERNAL_PID, EXTERNAL_PORT, EXTERNAL_REF, REF, Term, TermError, atoms};
+
+/// Reference classification used by erts_get_pid_of_ref.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefKind {
+    /// The term is not a reference.
+    NotRef,
+    /// The reference carries no local creator PID.
+    NonPidRef,
+    /// The encoded local creator PID.
+    PidRef(u64),
+}
 
 /// Process identifier, port, or ordinary reference decoded from a tagged term.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,19 +41,34 @@ impl Term {
 
     /// Creator PID data stored in this local PID reference, if it is one.
     pub fn local_pid_ref_pid_data(self) -> Option<u64> {
-        self.local_pid_ref_pid_word()?
-            .and_then(|word| Term(word).as_pid_data())
+        match self.ref_kind() {
+            RefKind::PidRef(word) => Term(word).as_pid_data(),
+            _ => None,
+        }
     }
 
-    /// Encoded creator PID word for a local PID reference; ordinary refs return `None` inside
-    /// the outer option, while non-reference terms return no outer value.
-    pub fn local_pid_ref_pid_word(self) -> Option<Option<u64>> {
-        self.local_ref_parts().map(|(_, pid_word)| pid_word)
+    /// Classify a reference and read its creator PID word if present.
+    // Port of erts/emulator/beam/erl_bif_unique.h (erts_get_pid_of_ref), OTP-29.1.1.
+    pub fn ref_kind(self) -> RefKind {
+        match self.header() {
+            Some(crate::PID_REF_THING_HEADER) => RefKind::PidRef(crate::raw::boxed_word(self, 3)),
+            Some(header) if matches!(header & 63, REF | EXTERNAL_REF) => RefKind::NonPidRef,
+            _ => RefKind::NotRef,
+        }
     }
 
     /// Numbers of a local ordinary reference without allocating, as `identity` reads them.
     pub fn local_ref_numbers(self) -> Option<[u32; 3]> {
-        self.local_ref_parts().map(|(numbers, _)| numbers)
+        let header = self.header()?;
+        if header & 63 != REF {
+            return None;
+        }
+        let one = crate::raw::boxed_word(self, 1);
+        if crate::is_magic_ref_thing_with_hdr(header, one) {
+            return None;
+        }
+        let two = crate::raw::boxed_word(self, 2);
+        Some([(one >> 32) as u32, two as u32, (two >> 32) as u32])
     }
 
     /// Ref numbers of an internal reference, ordinary or magic, read in place.
@@ -59,30 +85,6 @@ impl Term {
             return self.magic_ref_numbers().unwrap();
         }
         [(one >> 32) as u32, two as u32, (two >> 32) as u32]
-    }
-
-    fn local_ref_parts(self) -> Option<([u32; 3], Option<u64>)> {
-        let header = self.header()?;
-        if header & 63 != REF {
-            return None;
-        }
-        // SAFETY: ordinary and magic refs have three words; PID refs have four as identified
-        // by their distinct header.
-        let (one, two, pid_word) = unsafe {
-            let p = self.raw_ptr();
-            (
-                *p.add(1),
-                *p.add(2),
-                (header == crate::PID_REF_THING_HEADER).then(|| *p.add(3)),
-            )
-        };
-        if crate::is_magic_ref_thing_with_hdr(header, one) {
-            return None;
-        }
-        Some((
-            [(one >> 32) as u32, two as u32, (two >> 32) as u32],
-            pid_word,
-        ))
     }
 
     /// Numbers of a local magic reference, read through its magic binary like
@@ -122,7 +124,7 @@ impl Term {
                     .or_else(|| self.magic_ref_numbers())?
                     .into_iter()
                     .collect::<smallvec::SmallVec<[u32; 5]>>();
-                if let Some(Some(pid_word)) = self.local_pid_ref_pid_word() {
+                if let RefKind::PidRef(pid_word) = self.ref_kind() {
                     ids.push(pid_word as u32);
                     ids.push((pid_word >> 32) as u32);
                 }

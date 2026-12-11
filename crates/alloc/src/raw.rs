@@ -256,12 +256,16 @@ pub(crate) fn init_allctrs(entries: [Option<ErtsAllocatorFunctions>; ERTS_ALC_A_
 
 // Port of erl_alloc.h (erts_alloc_fnf, erts_realloc, erts_free), OTP-29.1.1.
 #[inline(always)]
-pub(crate) fn allocator_functions(
-    alloc_no: usize,
-) -> Result<&'static ErtsAllocatorFunctions, AllocError> {
-    ERTS_ALLCTRS.get()[alloc_no]
-        .as_ref()
-        .ok_or(AllocError::InvalidAllocation)
+pub(crate) fn allocator_functions(alloc_no: usize) -> &'static ErtsAllocatorFunctions {
+    ERTS_ALLCTRS
+        .get()
+        .get(alloc_no)
+        .and_then(Option::as_ref)
+        .unwrap_or_else(|| {
+            crate::typed::allocator_abort(&format!(
+                "erts_alloc: Unknown allocator type: {alloc_no}"
+            ))
+        })
 }
 
 // Port of erl_alloc.c (erts_allctr_thr_spec), OTP-29.1.1.

@@ -117,7 +117,7 @@ pub use heap::{
     s_redzone, s_reserved, set_erts_frame_layout, tuple_in, tuple2_at, tuple3_at, tuple4_at,
     write_heap_bitstring,
 };
-pub use identity::Identity;
+pub use identity::{Identity, RefKind};
 pub use index_table::{
     Hash, HashBucket, HashEntry, HashFunctions, HashValue, IndexEntry, IndexSlot, IndexTable,
 };
@@ -169,6 +169,90 @@ use std::fmt;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Term(pub(crate) u64);
 
+// Port of erts/emulator/beam/erl_term.h (header field widths), OTP-29.1.1.
+const HEADER_ARITY_OFFS: u32 = 6;
+const HEADER_SUBTAG_MASK: u64 = 0x3c;
+const MAP_HEADER_TAG_SZ: u32 = 2;
+const MAP_HEADER_ARITY_SZ: u32 = 8;
+
+/// One heap header word with the layout defined by `erl_term.h`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Header(u64);
+
+impl Header {
+    /// Interpret a word already identified as a header.
+    #[inline(always)]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// Return the header word for heap storage.
+    #[inline(always)]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Decode the arity of a tuple header.
+    // Port of erts/emulator/beam/erl_term.h (arityval), OTP-29.1.1.
+    #[inline(always)]
+    pub const fn arityval(self) -> usize {
+        (self.0 >> HEADER_ARITY_OFFS) as usize
+    }
+
+    /// Return the four-bit header subtag in its tagged position.
+    // Port of erts/emulator/beam/erl_term.h (thing_subtag), OTP-29.1.1.
+    #[inline(always)]
+    pub const fn thing_subtag(self) -> u64 {
+        self.0 & HEADER_SUBTAG_MASK
+    }
+
+    /// Decode the fixed payload size, in words.
+    // Port of erts/emulator/beam/erl_term.h (header_arity), OTP-29.1.1.
+    #[inline(always)]
+    pub const fn header_arity(self) -> usize {
+        match self.thing_subtag() {
+            MAP => ((self.0 >> (HEADER_ARITY_OFFS + MAP_HEADER_TAG_SZ)) & 0xff) as usize,
+            FUN => 1, // ERL_FUN_SIZE - 1: the entry pointer.
+            _ => self.arityval(),
+        }
+    }
+
+    /// Decode the two-bit map header type.
+    // Port of erts/emulator/beam/erl_term.h (MAP_HEADER_TYPE), OTP-29.1.1.
+    #[inline(always)]
+    pub const fn map_kind(self) -> u64 {
+        (self.0 >> HEADER_ARITY_OFFS) & 3
+    }
+
+    /// Decode the bitmap of occupied HAMT slots.
+    // Port of erts/emulator/beam/erl_term.h (MAP_HEADER_VAL), OTP-29.1.1.
+    #[inline(always)]
+    pub const fn hamt_bitmap(self) -> u16 {
+        (self.0 >> (HEADER_ARITY_OFFS + MAP_HEADER_TAG_SZ + MAP_HEADER_ARITY_SZ)) as u16
+    }
+
+    // Port of erts/emulator/beam/erl_term.h (is_hashmap_header), OTP-29.1.1.
+    #[inline(always)]
+    const fn is_hashmap_head(self) -> bool {
+        const HEAD_BIT: u64 = MAP_HEADER_TAG_HAMT_HEAD_ARRAY << HEADER_ARITY_OFFS;
+        self.0 & (HEADER_SUBTAG_MASK | HEAD_BIT) == MAP | HEAD_BIT
+    }
+
+    // Port of erts/emulator/beam/erl_fun.h (fun_num_free), OTP-29.1.1.
+    #[inline(always)]
+    const fn fun_num_free(self) -> usize {
+        ((self.0 >> 16) & 0xff) as usize
+    }
+
+    // Port of erts/emulator/beam/erl_map.h (MAKE_MAP_HEADER), OTP-29.1.1.
+    #[inline(always)]
+    const fn make_map_header(kind: u64, arity: u64, bitmap: u16) -> Self {
+        let fields = (((bitmap as u64) << MAP_HEADER_ARITY_SZ | arity) << MAP_HEADER_TAG_SZ) | kind;
+        Self((fields << HEADER_ARITY_OFFS) | MAP)
+    }
+}
+
 /// A BIF's failure return: no term has this word (erts `THE_NON_VALUE`, erl_term.h).
 pub const THE_NON_VALUE: u64 = 0;
 
@@ -191,9 +275,15 @@ pub(crate) const HEAP_BITS: u64 = 0x20;
 pub(crate) const SUB_BITS: u64 = 0x24;
 pub(crate) const BIN_REF: u64 = 0x28;
 pub(crate) const MAP: u64 = 0x2c;
+// Port of erts/emulator/beam/erl_term.h (MAP_HEADER_TAG_*), OTP-29.1.1.
+const MAP_HEADER_TAG_FLATMAP_HEAD: u64 = 0;
+const MAP_HEADER_TAG_HAMT_NODE_BITMAP: u64 = 1;
+const MAP_HEADER_TAG_HAMT_HEAD_ARRAY: u64 = 2;
+const MAP_HEADER_TAG_HAMT_HEAD_BITMAP: u64 = 3;
 /// Flatmap header: map subtag, type 0, arity field 1 (`0x12c`).
 // Port of erts/emulator/beam/erl_map.h:185 (MAP_HEADER_FLATMAP), OTP-29.1.1.
-pub(crate) const MAP_HEADER_FLATMAP: u64 = MAP | (1 << 8);
+pub(crate) const MAP_HEADER_FLATMAP: u64 =
+    Header::make_map_header(MAP_HEADER_TAG_FLATMAP_HEAD, 1, 0).bits();
 pub(crate) const EXTERNAL_PID: u64 = 0x30;
 pub(crate) const EXTERNAL_PORT: u64 = 0x34;
 pub(crate) const EXTERNAL_REF: u64 = 0x38;
@@ -471,7 +561,8 @@ impl Term {
     // Port of erts/emulator/beam/erl_term.h:1305-1307 (is_hashmap), OTP-29.1.1.
     #[inline]
     pub fn is_hashmap_head(self) -> bool {
-        self.header().is_some_and(|h| h & 0xbc == MAP | 0x80)
+        self.header()
+            .is_some_and(|header| Header::from_bits(header).is_hashmap_head())
     }
     /// Whether this has a map header, including internal bitmap nodes.
     // Port of erts/emulator/beam/erl_term.h:1316-1317 (is_map), OTP-29.1.1.
@@ -671,5 +762,40 @@ impl fmt::Debug for Term {
 impl fmt::Display for Term {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use similar_asserts::assert_eq;
+
+    #[test]
+    fn header_arity_uses_the_layout_for_each_subtag() {
+        let tuple = Header::from_bits(0x140);
+        assert_eq!(tuple.thing_subtag(), ARITY);
+        assert_eq!(tuple.arityval(), 5);
+        assert_eq!(tuple.header_arity(), 5);
+
+        let fun = Header::from_bits(0x00a5_0714);
+        assert_eq!(fun.thing_subtag(), FUN);
+        assert_eq!(fun.header_arity(), 1);
+        assert_eq!(fun.fun_num_free(), 0xa5);
+
+        let bitmap = 0x8021;
+        let node = hamt::node_bitmap_header(bitmap);
+        let head = hamt::head_bitmap_header(bitmap);
+        assert_eq!(node.bits(), 0x8021_006c);
+        assert_eq!(head.bits(), 0x8021_01ec);
+        assert_eq!(node.thing_subtag(), MAP);
+        assert_eq!(node.map_kind(), MAP_HEADER_TAG_HAMT_NODE_BITMAP);
+        assert_eq!(head.map_kind(), MAP_HEADER_TAG_HAMT_HEAD_BITMAP);
+        assert_eq!(node.header_arity(), 0);
+        assert_eq!(head.header_arity(), 1);
+        assert_eq!(head.hamt_bitmap(), 0x8021);
+        assert!(!Header::from_bits(0x80).is_hashmap_head());
+        assert!(!node.is_hashmap_head());
+        assert!(head.is_hashmap_head());
+        assert!(hamt::HEAD_ARRAY_HEADER.is_hashmap_head());
     }
 }

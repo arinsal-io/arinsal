@@ -130,8 +130,6 @@ impl BeamGlobalAssembler {
         // schedule_next. erts' ERTS_MSACC_EXTENDED_STATES cache update is not part of the
         // default build, so it is not emitted.
         {
-            let not_nif = a.new_label();
-            let not_bif = a.new_label();
             let schedule = a.new_label();
             let skip_long_schedule = a.new_label();
             // ARG3 contains reds_used at this point.
@@ -201,19 +199,12 @@ impl BeamGlobalAssembler {
 
             // Returning from a dirty nif/bif call: continue in dispatch_nif or dispatch_bif
             // (process_main.cpp:307-312).
-            a.emit(|e| e.mov_rm(ARG3, process_ref(process::I, 8)));
-            a.emit(|e| e.cmp_mi(qword_ptr(ARG3, 0), arinsal_term::OP_CALL_NIF_WWW as i64));
-            a.short_jcc(CondCode::NE, not_nif);
-            a.a.emit_rip_label(dispatch_nif, |e| e.lea(ARG3, Mem::rip(0, 8)));
-            a.short_jmp(not_bif);
-            a.bind(not_nif);
-            a.emit(|e| e.cmp_mi(qword_ptr(ARG3, 0), arinsal_term::OP_CALL_BIF_W as i64));
-            a.short_jcc(CondCode::NE, not_bif);
-            a.a.emit_rip_label(dispatch_bif, |e| e.lea(ARG3, Mem::rip(0, 8)));
-            a.bind(not_bif);
-            // A scheduler re-entry can target a BIF continuation, whose result is in RET.
-            a.emit(|e| e.mov_rm(RET, qword_ptr(REGISTERS, 0)));
-            a.emit(|e| e.jmp_r(ARG3));
+            a.emit(|e| e.mov_rm(RET, process_ref(process::I, 8)));
+            a.emit(|e| e.cmp_mi(qword_ptr(RET, 0), arinsal_term::OP_CALL_NIF_WWW as i64));
+            a.jcc(CondCode::E, dispatch_nif);
+            a.emit(|e| e.cmp_mi(qword_ptr(RET, 0), arinsal_term::OP_CALL_BIF_W as i64));
+            a.jcc(CondCode::E, dispatch_bif);
+            a.emit(|e| e.jmp_r(RET));
         }
 
         // Processes may jump to the exported entry points below, executing on the Erlang

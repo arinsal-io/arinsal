@@ -29,6 +29,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[allow(unsafe_code)]
 mod raw;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

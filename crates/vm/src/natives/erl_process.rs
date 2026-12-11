@@ -733,7 +733,7 @@ pub(crate) extern "C" fn resume_process_1(c_p: *mut ProcessHeader, reg: *mut u64
     let Some(target_pid) = Pid::from_term(target).filter(|pid| *pid != me) else {
         return bif_badarg(c_p);
     };
-    match crate::suspend::resume_remote(p, me, target_pid) {
+    match crate::suspend::resume_remote(p, target_pid) {
         None => bif_badarg(c_p),
         Some(()) => Term::atom(atoms::TRUE).word(),
     }

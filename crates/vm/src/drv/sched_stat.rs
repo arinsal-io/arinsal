@@ -1,5 +1,6 @@
 // Port of erts/emulator/beam/erl_process.c (erts_sched_stat, erts_sched_stat_modify,
 // erts_sched_stat_term), OTP-29.1.1.
+#[allow(unsafe_code)]
 mod raw;
 
 use std::sync::atomic::{AtomicBool, Ordering};

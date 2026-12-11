@@ -1,6 +1,4 @@
-//! Port of erts/emulator/beam/jit/x86/instr_common.cpp, OTP-29.1.1: the move, trim and jump
-//! instructions of box I1 so far. Every `emit_*` here is one erts `BeamModuleAssembler::emit_*`,
-//! and the global fragments `raise_shared` and `catch_end_shared`.
+//! Port of erts/emulator/beam/jit/x86/instr_common.cpp, OTP-29.1.1.
 
 use crate::common::args::Type;
 use arinsal_x64::enc::{self, Xmm};
@@ -12,11 +10,11 @@ use super::beam_asm::register::{
     ARG1, ARG1D, ARG2, ARG2D, ARG3, ARG3D, ARG4, ARG5, ARG5D, C_P, E, HTOP, RET, RETB, RETD,
 };
 use super::beam_asm::{
-    BeamAssembler, CpuFeature, Distance, TAG_PRIMARY_BOXED, TAG_PRIMARY_LIST, TAG_PRIMARY_MASK,
-    emit_boxed_val, get_arg_ref, get_car_ref, get_cdr_ref, get_y_ref, process, process_ref,
-    tmp_mem_q,
+    BeamAssembler, CpuFeature, Disp, Distance, Imm, TAG_PRIMARY_BOXED, TAG_PRIMARY_LIST,
+    TAG_PRIMARY_MASK, emit_boxed_val, get_arg_ref, get_car_ref, get_cdr_ref, get_y_ref, process,
+    process_ref, tmp_mem_q,
 };
-use super::beam_asm::{Update, get_x_ref};
+use super::beam_asm::{Update, get_x_ref_at};
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::{BeamModuleAssembler, Patch, PatchCatch, arg_label, arg_word};
 use super::rt::addr;
@@ -25,7 +23,9 @@ pub use super::rt::{
     erts_continue_exit_process, erts_do_exit_process, erts_pd_hash_get, erts_pd_hash_get_with_hx,
     erts_sanitize_freason, perf_counter_address, raw_raise,
 };
-use crate::common::args::ArgVal;
+use crate::common::args::{
+    ArgAtom, ArgLabel, ArgRegister, ArgSmall, ArgSource, ArgVal, ArgWord, ArgYRegister,
+};
 use crate::common::args::{Relation, memory_relation};
 use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use arinsal_term::TermKind;
@@ -131,7 +131,7 @@ fn emit_vucomisd_xx(m: &mut BeamAssembler, lhs: arinsal_x64::enc::Xmm, rhs: arin
 }
 
 fn arg_ref(arg: ArgVal, size: u8) -> Mem {
-    get_arg_ref(arg, size).expect("BEAM register operand")
+    get_arg_ref(arg, size)
 }
 
 fn immediate_word(arg: ArgVal) -> i64 {
@@ -147,41 +147,36 @@ fn immediate_word(arg: ArgVal) -> i64 {
 impl BeamModuleAssembler {
     /// `i_move Src Dst`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:654-661 (emit_i_move), OTP-29.1.1.
-    pub fn emit_i_move(&mut self, src: ArgVal, dst: ArgVal) {
+    pub fn emit_i_move(&mut self, src: ArgSource, dst: ArgRegister) {
         let spill = self.alloc_temp_reg();
-        self.mov_arg(dst, src, spill)
+        self.mov_arg(dst.into(), src.into(), spill)
     }
 
     /// `init_yregs Size Ys`: stores NIL in every listed Y register, using `stosq` for runs
     /// of consecutive ones.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:569-648 (emit_init_yregs),
     // OTP-29.1.1.
-    pub fn emit_init_yregs(&mut self, size: ArgVal, args: &[ArgVal]) {
-        const NIL: u64 = 0x3b;
-        let ys = args
-            .iter()
-            .map(|arg| match arg.reg() {
-                Some(y) if arg.is_y_register() => y,
-                _ => unreachable!("init_yregs takes Y registers"),
-            })
-            .collect::<Vec<u32>>();
-        debug_assert!(arg_word(size) == ys.len() as u64, "init_yregs size");
-        let ys = ys.as_slice();
-        if let [y] = ys {
-            return self.mov_arg_word(ArgVal::yreg(*y), NIL, ARG1);
+    pub fn emit_init_yregs(&mut self, size: ArgWord, args: &[ArgVal]) {
+        let count = usize::try_from(size.get()).expect("init_yregs count fits usize");
+        debug_assert_eq!(count, args.len());
+        if count == 1 {
+            return self.mov_arg_word(args[0], Term::NIL.word(), ARG1);
         }
         let mut i = 0;
         let mut y_ptr: i64 = -1;
-        self.asm.mov_imm(enc::RAX, NIL);
-        while i < ys.len() {
-            let first_y = ys[i];
+        self.asm.mov_imm(enc::RAX, Term::NIL.word());
+        while i < count {
+            let first = args[i].r#as::<ArgYRegister>();
+            let first_y = first.get();
             let mut slots = 1;
-            while i + slots < ys.len() && first_y + slots as u32 == ys[i + slots] {
+            while i + slots < count
+                && first_y as usize + slots == args[i + slots].r#as::<ArgYRegister>().get() as usize
+            {
                 slots += 1;
             }
             let a = &mut self.asm;
             if slots == 1 {
-                a.emit(|e| e.mov_mr(get_y_ref(first_y, 8), enc::RAX));
+                a.emit(|e| e.mov_mr(get_y_ref(first, 8), enc::RAX));
             } else {
                 if first_y == 0 {
                     // With NATIVE_ERLANG_STACK, `mov` is two bytes shorter than `lea`.
@@ -189,7 +184,7 @@ impl BeamModuleAssembler {
                     y_ptr = 0;
                 } else if y_ptr < 0 {
                     y_ptr = i64::from(first_y);
-                    a.emit(|e| e.lea(enc::RDI, get_y_ref(first_y, 8)));
+                    a.emit(|e| e.lea(enc::RDI, get_y_ref(first, 8)));
                 } else {
                     let offset = (i64::from(first_y) - y_ptr) * 8;
                     a.emit(|e| e.add_ri(enc::RDI, offset));
@@ -212,8 +207,15 @@ impl BeamModuleAssembler {
     /// `move_two_words Src1 Dst1 Src2 Dst2`: two adjacent words to adjacent destinations.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:663-707 (emit_move_two_words),
     // OTP-29.1.1.
-    pub fn emit_move_two_words(&mut self, src1: ArgVal, dst1: ArgVal, src2: ArgVal, dst2: ArgVal) {
-        let reg = |arg| get_arg_ref(arg, 8).expect("BEAM register operand");
+    pub fn emit_move_two_words(
+        &mut self,
+        src1: ArgSource,
+        dst1: ArgRegister,
+        src2: ArgSource,
+        dst2: ArgRegister,
+    ) {
+        let (src1, dst1, src2, dst2) = (src1.into(), dst1.into(), src2.into(), dst2.into());
+        let reg = |arg| get_arg_ref(arg, 8);
         let src_ptr = reg(src1).with_size(16);
         debug_assert!(
             memory_relation(src1, src2) == Relation::Consecutive,
@@ -247,14 +249,15 @@ impl BeamModuleAssembler {
                     self.mov_arg_from_reg(dst2, ARG2)
                 }
             }
-            Relation::None => unreachable!("move_two_words destinations not adjacent"),
+            Relation::None => debug_assert!(false, "move_two_words destinations not adjacent"),
         }
     }
 
     /// `swap R1 R2`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:709-748 (emit_swap), OTP-29.1.1.
-    pub fn emit_swap(&mut self, r1: ArgVal, r2: ArgVal) {
-        let reg = |arg| get_arg_ref(arg, 8).expect("BEAM register operand");
+    pub fn emit_swap(&mut self, r1: ArgRegister, r2: ArgRegister) {
+        let (r1, r2) = (r1.into(), r2.into());
+        let reg = |arg| get_arg_ref(arg, 8);
         let (m1, m2) = (reg(r1), reg(r2));
         let relation = if BeamAssembler::has_cpu_feature(CpuFeature::Avx) {
             memory_relation(r1, r2)
@@ -282,32 +285,37 @@ impl BeamModuleAssembler {
 
     /// `i_trim Words`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:650-652 (emit_i_trim), OTP-29.1.1.
-    pub fn emit_i_trim(&mut self, words: ArgVal) {
-        let words = arg_word(words) as u32;
+    pub fn emit_i_trim(&mut self, words: ArgWord) {
         self.trim_preserve_cache(words)
     }
 
     /// `self Dst`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:914-924 (emit_self), OTP-29.1.1.
-    pub fn emit_self(&mut self, dst: ArgVal) {
+    pub fn emit_self(&mut self, dst: ArgRegister) {
         let reg = self.alloc_temp_reg();
         self.preserve_cache(&[reg], &[], |m| {
             m.asm
                 .emit(|e| e.mov_rm(reg, process_ref(process::SELF_PID, 8)));
         });
-        self.mov_arg_from_reg(dst, reg)
+        self.mov_arg_from_reg(dst.into(), reg)
     }
 
     /// `jump Fail`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1140-1142 (emit_jump), OTP-29.1.1.
-    pub fn emit_jump(&mut self, fail: ArgVal) {
-        let label = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_jump(&mut self, fail: ArgLabel) {
+        let label = self.resolve_beam_label(fail);
         self.asm.jmp(label);
     }
 
     /// `get_list Src Hd Tl`, with the boxed source pointer already in `src`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:303-352 (emit_get_list), OTP-29.1.1.
-    pub fn emit_get_list_from_reg(&mut self, src: arinsal_x64::enc::Gp, hd: ArgVal, tl: ArgVal) {
+    fn emit_get_list_from_reg(
+        &mut self,
+        src: arinsal_x64::enc::Gp,
+        hd: ArgRegister,
+        tl: ArgRegister,
+    ) {
+        let (hd, tl) = (hd.into(), tl.into());
         let boxed_ptr = self.asm.emit_ptr_val(src, src);
         let hd_ref = arg_ref(hd, 8);
         let tl_ref = arg_ref(tl, 8);
@@ -347,27 +355,27 @@ impl BeamModuleAssembler {
 
     /// `get_list Src Hd Tl`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:354-359 (emit_get_list), OTP-29.1.1.
-    pub fn emit_get_list(&mut self, src: ArgVal, hd: ArgVal, tl: ArgVal) {
-        self.mov_arg_to_reg(ARG1, src);
+    pub fn emit_get_list(&mut self, src: ArgRegister, hd: ArgRegister, tl: ArgRegister) {
+        self.mov_arg_to_reg(ARG1, src.into());
         self.emit_get_list_from_reg(ARG1, hd, tl)
     }
 
     /// `get_hd Src Hd`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:361-370 (emit_get_hd), OTP-29.1.1.
-    pub fn emit_get_hd(&mut self, src: ArgVal, hd: ArgVal) {
-        self.mov_arg_to_reg(ARG1, src);
+    pub fn emit_get_hd(&mut self, src: ArgRegister, hd: ArgRegister) {
+        self.mov_arg_to_reg(ARG1, src.into());
         let boxed_ptr = self.asm.emit_ptr_val(ARG1, ARG1);
         self.mov_preserve_cache_load(ARG2, get_car_ref(boxed_ptr, 8));
-        self.mov_arg_from_reg(hd, ARG2)
+        self.mov_arg_from_reg(hd.into(), ARG2)
     }
 
     /// `get_tl Src Tl`.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:372-381 (emit_get_tl), OTP-29.1.1.
-    pub fn emit_get_tl(&mut self, src: ArgVal, tl: ArgVal) {
-        self.mov_arg_to_reg(ARG1, src);
+    pub fn emit_get_tl(&mut self, src: ArgRegister, tl: ArgRegister) {
+        self.mov_arg_to_reg(ARG1, src.into());
         let boxed_ptr = self.asm.emit_ptr_val(ARG1, ARG1);
         self.mov_preserve_cache_load(ARG2, get_cdr_ref(boxed_ptr, 8));
-        self.mov_arg_from_reg(tl, ARG2)
+        self.mov_arg_from_reg(tl.into(), ARG2)
     }
 
     /// Fused `is_nonempty_list` followed by `get_list` on the same source.
@@ -375,13 +383,13 @@ impl BeamModuleAssembler {
     // (emit_is_nonempty_list_get_list), OTP-29.1.1.
     pub fn emit_is_nonempty_list_get_list(
         &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        hd: ArgVal,
-        tl: ArgVal,
+        fail: ArgLabel,
+        src: ArgRegister,
+        hd: ArgRegister,
+        tl: ArgRegister,
     ) {
-        self.mov_arg_to_reg(RET, src);
-        let fail = self.resolve_beam_label(arg_label(fail));
+        self.mov_arg_to_reg(RET, src.into());
+        let fail = self.resolve_beam_label(fail);
         self.emit_is_cons(fail, RET, Distance::Long);
         self.emit_get_list_from_reg(RET, hd, tl)
     }
@@ -389,46 +397,63 @@ impl BeamModuleAssembler {
     /// Fused `is_nonempty_list` followed by `get_hd` on the same source.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:393-404
     // (emit_is_nonempty_list_get_hd), OTP-29.1.1.
-    pub fn emit_is_nonempty_list_get_hd(&mut self, fail: ArgVal, src: ArgVal, hd: ArgVal) {
-        self.mov_arg_to_reg(RET, src);
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_nonempty_list_get_hd(
+        &mut self,
+        fail: ArgLabel,
+        src: ArgRegister,
+        hd: ArgRegister,
+    ) {
+        self.mov_arg_to_reg(RET, src.into());
+        let fail = self.resolve_beam_label(fail);
         self.emit_is_cons(fail, RET, Distance::Long);
         let ptr = self.asm.emit_ptr_val(RET, RET);
         self.mov_preserve_cache_load(ARG2, get_car_ref(ptr, 8));
-        self.mov_arg_from_reg(hd, ARG2)
+        self.mov_arg_from_reg(hd.into(), ARG2)
     }
 
     /// Fused `is_nonempty_list` followed by `get_tl` on the same source.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:406-417
     // (emit_is_nonempty_list_get_tl), OTP-29.1.1.
-    pub fn emit_is_nonempty_list_get_tl(&mut self, fail: ArgVal, src: ArgVal, tl: ArgVal) {
-        self.mov_arg_to_reg(RET, src);
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_nonempty_list_get_tl(
+        &mut self,
+        fail: ArgLabel,
+        src: ArgRegister,
+        tl: ArgRegister,
+    ) {
+        self.mov_arg_to_reg(RET, src.into());
+        let fail = self.resolve_beam_label(fail);
         self.emit_is_cons(fail, RET, Distance::Long);
         let ptr = self.asm.emit_ptr_val(RET, RET);
         self.mov_preserve_cache_load(ARG2, get_cdr_ref(ptr, 8));
-        self.mov_arg_from_reg(tl, ARG2)
+        self.mov_arg_from_reg(tl.into(), ARG2)
     }
 
     /// Loads a tuple source into ARG2 and removes its boxed pointer tag.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:450-454 (emit_load_tuple_ptr),
     // OTP-29.1.1.
-    pub fn emit_load_tuple_ptr(&mut self, term: ArgVal) {
-        self.mov_arg_to_reg(ARG2, term);
+    pub fn emit_load_tuple_ptr(&mut self, term: ArgSource) {
+        self.mov_arg_to_reg(ARG2, term.into());
         self.asm.emit_ptr_val(ARG2, ARG2);
     }
 
     /// Fetches one tuple element from the tuple pointer already in ARG2.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:480-495
     // (emit_i_get_tuple_element), OTP-29.1.1.
-    pub fn emit_i_get_tuple_element(&mut self, _src: ArgVal, element: ArgVal, dst: ArgVal) {
-        let element = arg_word(element) as i32;
+    pub fn emit_i_get_tuple_element(
+        &mut self,
+        _src: ArgSource,
+        element: ArgWord,
+        dst: ArgRegister,
+    ) {
+        let element = Disp::try_from(element.get())
+            .expect("tuple element displacement")
+            .get();
         let tmp_reg = self.alloc_temp_reg();
         self.preserve_cache(&[tmp_reg], &[], |m| {
             m.asm
                 .emit(|e| e.mov_rm(tmp_reg, emit_boxed_val(ARG2, element, 8)));
         });
-        self.mov_arg_from_reg(dst, tmp_reg)
+        self.mov_arg_from_reg(dst.into(), tmp_reg)
     }
 
     /// Fetches one tuple element and swaps it with the other destination.
@@ -436,12 +461,15 @@ impl BeamModuleAssembler {
     // (emit_get_tuple_element_swap), OTP-29.1.1.
     pub fn emit_get_tuple_element_swap(
         &mut self,
-        _src: ArgVal,
-        element: ArgVal,
-        dst: ArgVal,
-        other_dst: ArgVal,
+        _src: ArgSource,
+        element: ArgWord,
+        dst: ArgRegister,
+        other_dst: ArgRegister,
     ) {
-        let element = arg_word(element) as i32;
+        let element = Disp::try_from(element.get())
+            .expect("tuple element displacement")
+            .get();
+        let other_dst = other_dst.into();
         self.preserve_cache(&[ARG1, ARG3], &[], |m| {
             m.mov_arg_to_reg(ARG1, other_dst);
             {
@@ -449,7 +477,7 @@ impl BeamModuleAssembler {
                     .emit(|e| e.mov_rm(ARG3, emit_boxed_val(ARG2, element, 8)));
             }
         });
-        self.mov_arg_from_reg(dst, ARG1);
+        self.mov_arg_from_reg(dst.into(), ARG1);
         self.mov_arg_from_reg(other_dst, ARG3)
     }
 
@@ -458,12 +486,15 @@ impl BeamModuleAssembler {
     // (emit_get_two_tuple_elements), OTP-29.1.1.
     pub fn emit_get_two_tuple_elements(
         &mut self,
-        _src: ArgVal,
-        element: ArgVal,
-        dst1: ArgVal,
-        dst2: ArgVal,
+        _src: ArgSource,
+        element: ArgWord,
+        dst1: ArgRegister,
+        dst2: ArgRegister,
     ) {
-        let element = arg_word(element) as i32;
+        let element = Disp::try_from(element.get())
+            .expect("tuple element displacement")
+            .get();
+        let (dst1, dst2) = (dst1.into(), dst2.into());
         let element_ptr = emit_boxed_val(ARG2, element, 16);
         match memory_relation(dst1, dst2) {
             Relation::Consecutive => {
@@ -501,7 +532,8 @@ impl BeamModuleAssembler {
 
     /// Writes a cons cell at HTOP and leaves its tagged pointer in ARG2.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:763-801 (emit_put_cons), OTP-29.1.1.
-    pub fn emit_put_cons(&mut self, hd: ArgVal, tl: ArgVal) {
+    pub fn emit_put_cons(&mut self, hd: ArgSource, tl: ArgSource) {
+        let (hd, tl) = (hd.into(), tl.into());
         match memory_relation(hd, tl) {
             Relation::Consecutive => {
                 let src_ptr = arg_ref(hd, 16);
@@ -536,21 +568,19 @@ impl BeamModuleAssembler {
 
     /// Writes the arity word and fields of a tuple at HTOP, then stores its tagged pointer.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:825-912 (emit_put_tuple2), OTP-29.1.1.
-    pub fn emit_put_tuple2(&mut self, dst: ArgVal, arity_word: ArgVal, args: &[ArgVal]) {
-        let arity_word = arg_word(arity_word);
+    pub fn emit_put_tuple2(&mut self, dst: ArgRegister, arity_word: ArgWord, args: &[ArgVal]) {
         debug_assert!(
-            arity_word >> 6 == args.len() as u64,
+            arity_word.get() >> 6 == args.len() as u64,
             "tuple arity and fields disagree"
         );
         let arity_dst = Mem::base_disp(HTOP, 0, 8);
-        self.preserve_cache(&[], &[arity_dst], |m| {
-            m.asm.emit(|e| e.mov_mi(arity_dst, arity_word as i64));
-        });
+        self.mov_arg_to_mem(arity_dst, arity_word.into(), ARG1);
 
         let mut index = 0;
-        let mut repeated_value = Some(ArgVal::word(0));
+        let mut repeated_value = ArgVal::word(0);
         while index < args.len() {
-            let dst_ptr = Mem::base_disp(HTOP, ((index + 1) * 8) as i32, 8);
+            let offset = Disp::try_from((index + 1) * 8).expect("tuple field displacement");
+            let dst_ptr = Mem::base_disp(HTOP, offset.get(), 8);
             if index + 1 == args.len() {
                 self.mov_arg_to_mem(dst_ptr, args[index], ARG1);
                 index += 1;
@@ -584,7 +614,7 @@ impl BeamModuleAssembler {
                     index += 1;
                 }
                 Relation::None => {
-                    if repeated_value == Some(args[index]) {
+                    if repeated_value == args[index] {
                         self.mov_preserve_cache_store(dst_ptr, RET);
                         index += 1;
                         continue;
@@ -596,10 +626,12 @@ impl BeamModuleAssembler {
                     if end - index < 2 {
                         self.mov_arg_to_mem(dst_ptr, args[index], ARG1);
                     } else {
-                        repeated_value = Some(args[index]);
-                        self.mov_arg_to_reg(RET, args[index]);
+                        repeated_value = args[index];
+                        self.mov_arg_to_reg(RET, repeated_value);
                         while index < end {
-                            let element_dst = Mem::base_disp(HTOP, ((index + 1) * 8) as i32, 8);
+                            let offset =
+                                Disp::try_from((index + 1) * 8).expect("tuple field displacement");
+                            let element_dst = Mem::base_disp(HTOP, offset.get(), 8);
                             self.preserve_cache(&[], &[], |m| {
                                 m.asm.emit(|e| e.mov_mr(element_dst, RET));
                             });
@@ -612,7 +644,7 @@ impl BeamModuleAssembler {
             }
         }
 
-        let tuple_size = args.len() + 1;
+        let tuple_size = Imm::from((args.len() as u64 + 1) * 8);
         let tmp_reg = self.alloc_temp_reg();
         self.preserve_cache(&[HTOP, tmp_reg], &[], |m| {
             m.asm.emit(|e| {
@@ -622,10 +654,10 @@ impl BeamModuleAssembler {
                 )
             });
             {
-                m.asm.emit(|e| e.add_ri(HTOP, (tuple_size * 8) as i64));
+                m.asm.emit(|e| e.add_ri(HTOP, tuple_size.get()));
             }
         });
-        self.mov_arg_from_reg(dst, tmp_reg)
+        self.mov_arg_from_reg(dst.into(), tmp_reg)
     }
 
     /// `emit_is_boxed(Fail, Src, Arg, dist)` after specializing for compiler type information.
@@ -646,9 +678,9 @@ impl BeamModuleAssembler {
     /// Tests whether an X or Y register contains a nonempty list cell.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1130-1138
     // (emit_is_nonempty_list), OTP-29.1.1.
-    pub fn emit_is_nonempty_list(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        let list_ptr = arg_ref(src, 1);
+    pub fn emit_is_nonempty_list(&mut self, fail: ArgLabel, src: ArgRegister) {
+        let list_ptr = arg_ref(src.into(), 1);
+        let fail = self.resolve_beam_label(fail);
         self.preserve_cache(&[], &[], |m| {
             m.asm.emit(|e| {
                 e.test_mi(
@@ -666,8 +698,9 @@ impl BeamModuleAssembler {
 
     /// Tests whether Src is an atom.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1144-1161 (emit_is_atom), OTP-29.1.1.
-    pub fn emit_is_atom(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_atom(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         self.mov_arg_to_reg(RET, src);
         if self.always_one_of(src, type_id::ATOM | type_id::ALWAYS_BOXED) {
             self.preserve_cache(&[], &[], |m| {
@@ -687,9 +720,9 @@ impl BeamModuleAssembler {
     /// Tests whether Src is the `true` or `false` atom.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1163-1175 (emit_is_boolean),
     // OTP-29.1.1.
-    pub fn emit_is_boolean(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        self.mov_arg_to_reg(ARG1, src);
+    pub fn emit_is_boolean(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        self.mov_arg_to_reg(ARG1, src.into());
         self.asm
             .emit(|e| e.and_ri(ARG1, !(AM_TRUE & !TAG_IMMED2_MASK)));
         self.asm.emit(|e| e.cmp_ri(ARG1, AM_FALSE));
@@ -699,8 +732,9 @@ impl BeamModuleAssembler {
     /// Tests whether Src is any bitstring.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1177-1198
     // (emit_is_bitstring), OTP-29.1.1.
-    pub fn emit_is_bitstring(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_bitstring(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         self.mov_arg_to_reg(ARG1, src);
         self.emit_is_boxed_source(fail, src, ARG1, Distance::Long);
         if self.masked_types(src, type_id::MAYBE_BOXED) == type_id::BITSTRING {
@@ -721,8 +755,9 @@ impl BeamModuleAssembler {
     /// Tests whether Src is a byte-aligned binary.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1200-1261 (emit_is_binary),
     // OTP-29.1.1.
-    pub fn emit_is_binary(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_binary(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         let not_sub_bits = self.asm.new_label();
         self.mov_arg_to_reg(ARG1, src);
         self.emit_is_boxed_source(fail, src, ARG1, Distance::Long);
@@ -763,8 +798,9 @@ impl BeamModuleAssembler {
 
     /// Tests whether Src is a float.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1263-1278 (emit_is_float), OTP-29.1.1.
-    pub fn emit_is_float(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_float(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         self.mov_arg_to_reg(ARG1, src);
         self.emit_is_boxed_source(fail, src, ARG1, Distance::Long);
         if self.masked_types(src, type_id::MAYBE_BOXED) == type_id::FLOAT {
@@ -783,8 +819,9 @@ impl BeamModuleAssembler {
     /// Tests whether Src is a function.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1280-1296 (emit_is_function),
     // OTP-29.1.1.
-    pub fn emit_is_function(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_function(&mut self, fail: ArgLabel, src: ArgRegister) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         self.mov_arg_to_reg(RET, src);
         self.emit_is_boxed_source(fail, src, RET, Distance::Long);
         if self.masked_types(src, type_id::MAYBE_BOXED) == type_id::FUN {
@@ -803,8 +840,9 @@ impl BeamModuleAssembler {
     /// Tests whether Src is a small or boxed integer.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1342-1396 (emit_is_integer),
     // OTP-29.1.1.
-    pub fn emit_is_integer(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_integer(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         if self.always_immediate(src) {
             self.mov_arg_to_reg(RET, src);
             return self.preserve_cache(&[RET], &[], |m| {
@@ -848,10 +886,10 @@ impl BeamModuleAssembler {
 
     /// Tests whether Src is nil or a cons cell.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1398-1410 (emit_is_list), OTP-29.1.1.
-    pub fn emit_is_list(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_list(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
         let next = self.asm.new_label();
-        self.mov_arg_to_reg(RET, src);
+        self.mov_arg_to_reg(RET, src.into());
         self.preserve_cache(&[], &[], |m| {
             m.asm.emit(|e| e.cmp_ri(RET, NIL));
             {
@@ -864,8 +902,9 @@ impl BeamModuleAssembler {
 
     /// Tests whether Src is a map.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1412-1433 (emit_is_map), OTP-29.1.1.
-    pub fn emit_is_map(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_map(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         self.mov_arg_to_reg(ARG1, src);
         self.emit_is_boxed_source(fail, src, ARG1, Distance::Long);
         if self.masked_types(src, type_id::MAYBE_BOXED) == type_id::MAP {
@@ -885,9 +924,9 @@ impl BeamModuleAssembler {
 
     /// Tests whether an X or Y register contains nil.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1435-1441 (emit_is_nil), OTP-29.1.1.
-    pub fn emit_is_nil(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        let src = arg_ref(src, 1);
+    pub fn emit_is_nil(&mut self, fail: ArgLabel, src: ArgRegister) {
+        let fail = self.resolve_beam_label(fail);
+        let src = arg_ref(src.into(), 1);
         self.preserve_cache(&[], &[], |m| {
             m.asm.emit(|e| e.cmp_mi(src, NIL));
             {
@@ -899,45 +938,39 @@ impl BeamModuleAssembler {
     /// Tests whether Src is an integer or float.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1443-1479 (emit_is_number),
     // OTP-29.1.1.
-    pub fn emit_is_number(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_number(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         let next = self.asm.new_label();
         self.mov_arg_to_reg(ARG1, src);
         if self.always_one_of(src, type_id::INTEGER | type_id::ALWAYS_BOXED) {
             self.emit_is_boxed_source(next, src, ARG1, Distance::Long);
         } else {
-            self.preserve_cache(&[RET], &[], |m| {
-                m.asm.emit(|e| e.mov_rr(RETD, ARG1D));
-                m.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK));
-                m.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL));
-                {
-                    m.asm.short_jcc(CondCode::E, next);
-                }
-            });
+            self.asm.emit(|e| e.mov_rr(RETD, ARG1D));
+            self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK));
+            self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_SMALL));
+            self.asm.short_jcc(CondCode::E, next);
             self.emit_is_boxed_source(fail, src, RET, Distance::Long);
         }
         if self.masked_types(src, type_id::MAYBE_BOXED) != type_id::NUMBER {
             let boxed_ptr = self.asm.emit_ptr_val(ARG1, ARG1);
-            self.preserve_cache(&[ARG1], &[], |m| {
-                m.asm
-                    .emit(|e| e.mov_rm(ARG1, emit_boxed_val(boxed_ptr, 0, 8)));
-                m.asm.emit(|e| e.mov_rr(RETD, ARG1D));
-                m.asm.emit(|e| e.and_ri(RETB, BIG_TAG_MASK));
-                m.asm.emit(|e| e.cmp_ri(RETB, TAG_HEADER_POS_BIG));
-                m.asm.short_jcc(CondCode::E, next);
-                m.asm.emit(|e| e.cmp_ri(ARG1D, TAG_HEADER_FLOAT));
-                {
-                    m.asm.jcc(CondCode::NE, fail);
-                }
-            });
+            self.asm
+                .emit(|e| e.mov_rm(ARG1, emit_boxed_val(boxed_ptr, 0, 8)));
+            self.asm.emit(|e| e.mov_rr(RETD, ARG1D));
+            self.asm.emit(|e| e.and_ri(RETB, BIG_TAG_MASK));
+            self.asm.emit(|e| e.cmp_ri(RETB, TAG_HEADER_POS_BIG));
+            self.asm.short_jcc(CondCode::E, next);
+            self.asm.emit(|e| e.cmp_ri(ARG1D, TAG_HEADER_FLOAT));
+            self.asm.jcc(CondCode::NE, fail);
         }
         self.asm.bind(next);
     }
 
     /// Tests whether Src is a local or external pid.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1481-1519 (emit_is_pid), OTP-29.1.1.
-    pub fn emit_is_pid(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_pid(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         let next = self.asm.new_label();
         self.mov_arg_to_reg(ARG1, src);
         if self.always_one_of(src, type_id::PID | type_id::ALWAYS_BOXED) {
@@ -970,34 +1003,27 @@ impl BeamModuleAssembler {
 
     /// Tests whether Src is an external port.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1521-1551 (emit_is_port), OTP-29.1.1.
-    pub fn emit_is_port(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_port(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         let next = self.asm.new_label();
         self.mov_arg_to_reg(ARG1, src);
         if self.always_one_of(src, type_id::PORT | type_id::ALWAYS_BOXED) {
             self.emit_is_boxed_source(next, src, ARG1, Distance::Long);
         } else {
-            self.preserve_cache(&[RET], &[], |m| {
-                m.asm.emit(|e| e.mov_rr(RETD, ARG1D));
-                m.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK));
-                m.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_PORT));
-                {
-                    m.asm.short_jcc(CondCode::E, next);
-                }
-            });
+            self.asm.emit(|e| e.mov_rr(RETD, ARG1D));
+            self.asm.emit(|e| e.and_ri(RETB, TAG_IMMED1_MASK));
+            self.asm.emit(|e| e.cmp_ri(RETB, TAG_IMMED1_PORT));
+            self.asm.short_jcc(CondCode::E, next);
             self.emit_is_boxed_source(fail, src, RET, Distance::Long);
         }
         if self.masked_types(src, type_id::MAYBE_BOXED) != type_id::PORT {
             let boxed_ptr = self.asm.emit_ptr_val(ARG1, ARG1);
-            self.preserve_cache(&[RET], &[], |m| {
-                m.asm
-                    .emit(|e| e.mov_rm(RETD, emit_boxed_val(boxed_ptr, 0, 4)));
-                m.asm.emit(|e| e.and_ri(RETB, TAG_HEADER_MASK));
-                m.asm.emit(|e| e.cmp_ri(RETB, TAG_HEADER_EXTERNAL_PORT));
-                {
-                    m.asm.jcc(CondCode::NE, fail);
-                }
-            });
+            self.asm
+                .emit(|e| e.mov_rm(RETD, emit_boxed_val(boxed_ptr, 0, 4)));
+            self.asm.emit(|e| e.and_ri(RETB, TAG_HEADER_MASK));
+            self.asm.emit(|e| e.cmp_ri(RETB, TAG_HEADER_EXTERNAL_PORT));
+            self.asm.jcc(CondCode::NE, fail);
         }
         self.asm.bind(next);
     }
@@ -1005,14 +1031,15 @@ impl BeamModuleAssembler {
     /// Tests whether Src is a local or external reference.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1553-1578
     // (emit_is_reference), OTP-29.1.1.
-    pub fn emit_is_reference(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_is_reference(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         self.mov_arg_to_reg(ARG1, src);
         self.emit_is_boxed_source(fail, src, ARG1, Distance::Long);
         if self.masked_types(src, type_id::MAYBE_BOXED) != type_id::REFERENCE {
             let next = self.asm.new_label();
-            let boxed_ptr = self.asm.emit_ptr_val(ARG1, ARG1);
             self.preserve_cache(&[RET], &[], |m| {
+                let boxed_ptr = m.asm.emit_ptr_val(ARG1, ARG1);
                 m.asm
                     .emit(|e| e.mov_rm(RETD, emit_boxed_val(boxed_ptr, 0, 4)));
                 m.asm.emit(|e| e.and_ri(RETB, TAG_HEADER_MASK));
@@ -1032,31 +1059,24 @@ impl BeamModuleAssembler {
     // (emit_i_is_tagged_tuple), OTP-29.1.1.
     pub fn emit_i_is_tagged_tuple(
         &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        arity_word: ArgVal,
-        tag_word: ArgVal,
+        fail: ArgLabel,
+        src: ArgSource,
+        arity_word: ArgWord,
+        tag_word: ArgAtom,
     ) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        let arity_word = arg_word(arity_word) as i64;
-        // `const ArgAtom &Tag`: the tagged atom word, an immediate operand.
-        let ArgVal {
-            ty: Type::Immediate,
-            val: tag_word,
-        } = tag_word
-        else {
-            unreachable!("tuple tag atom");
-        };
-        let tag_word = tag_word as i64;
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
+        let arity_word = Imm::from(arity_word.get());
+        let tag_word = Imm::from(tag_word.get());
         self.mov_arg_to_reg(ARG2, src);
         self.emit_is_boxed_source(fail, src, ARG2, Distance::Long);
         let boxed_ptr = self.asm.emit_ptr_val(ARG2, ARG2);
         self.preserve_cache(&[], &[], |m| {
             m.asm
-                .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 4), arity_word));
+                .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 4), arity_word.get()));
             m.asm.jcc(CondCode::NE, fail);
             m.asm
-                .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 8, 8), tag_word));
+                .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 8, 8), tag_word.get()));
             {
                 m.asm.jcc(CondCode::NE, fail);
             }
@@ -1068,24 +1088,17 @@ impl BeamModuleAssembler {
     // (emit_i_is_tagged_tuple_ff), OTP-29.1.1.
     pub fn emit_i_is_tagged_tuple_ff(
         &mut self,
-        not_tuple: ArgVal,
-        not_record: ArgVal,
-        src: ArgVal,
-        arity_word: ArgVal,
-        tag_word: ArgVal,
+        not_tuple: ArgLabel,
+        not_record: ArgLabel,
+        src: ArgSource,
+        arity_word: ArgWord,
+        tag_word: ArgAtom,
     ) {
-        let not_tuple = self.resolve_beam_label(arg_label(not_tuple));
-        let not_record = self.resolve_beam_label(arg_label(not_record));
-        let arity_word = arg_word(arity_word) as i64;
-        // `const ArgAtom &Tag`: the tagged atom word, an immediate operand.
-        let ArgVal {
-            ty: Type::Immediate,
-            val: tag_word,
-        } = tag_word
-        else {
-            unreachable!("tuple tag atom");
-        };
-        let tag_word = tag_word as i64;
+        let not_tuple = self.resolve_beam_label(not_tuple);
+        let not_record = self.resolve_beam_label(not_record);
+        let src = src.into();
+        let arity_word = Imm::from(arity_word.get());
+        let tag_word = Imm::from(tag_word.get());
         self.mov_arg_to_reg(ARG2, src);
         self.emit_is_boxed_source(not_tuple, src, ARG2, Distance::Long);
         let boxed_ptr = self.asm.emit_ptr_val(ARG2, ARG2);
@@ -1093,24 +1106,26 @@ impl BeamModuleAssembler {
             .emit(|e| e.mov_rm(ARG1, emit_boxed_val(boxed_ptr, 0, 8)));
         self.asm.emit(|e| e.test_ri(ARG1.r8(), TAG_HEADER_MASK));
         self.asm.jcc(CondCode::NE, not_tuple);
-        self.asm.emit(|e| e.cmp_ri(ARG1D, arity_word));
+        self.asm.emit(|e| e.cmp_ri(ARG1D, arity_word.get()));
         self.asm.jcc(CondCode::NE, not_record);
         self.asm
-            .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 8, 8), tag_word));
+            .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 8, 8), tag_word.get()));
         self.asm.jcc(CondCode::NE, not_record);
     }
 
     /// Tests tuple boxedness and leaves its untagged pointer in ARG2.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1625-1653 (emit_i_is_tuple),
     // OTP-29.1.1.
-    pub fn emit_i_is_tuple(&mut self, fail: ArgVal, src: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
+    pub fn emit_i_is_tuple(&mut self, fail: ArgLabel, src: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
         self.mov_arg_to_reg(ARG2, src);
         if self.masked_types(src, type_id::MAYBE_BOXED) == type_id::TUPLE {
             self.asm.emit_ptr_val(ARG2, ARG2);
             self.preserve_cache(&[], &[], |m| {
-                m.asm
-                    .emit_test(ARG2, super::beam_asm::TAG_PRIMARY_MASK - TAG_PRIMARY_BOXED);
+                m.asm.emit(|e| {
+                    e.test_ri(ARG2.r8(), i64::from(TAG_PRIMARY_MASK - TAG_PRIMARY_BOXED))
+                });
             });
         } else {
             self.emit_is_boxed_source(fail, src, ARG2, Distance::Long);
@@ -1128,15 +1143,21 @@ impl BeamModuleAssembler {
     /// Tests tuple boxedness and arity, leaving its untagged pointer in ARG2.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1655-1670
     // (emit_i_is_tuple_of_arity), OTP-29.1.1.
-    pub fn emit_i_is_tuple_of_arity(&mut self, fail: ArgVal, src: ArgVal, arity_word: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        let arity_word = arg_word(arity_word) as i64;
+    pub fn emit_i_is_tuple_of_arity(
+        &mut self,
+        fail: ArgLabel,
+        src: ArgSource,
+        arity_word: ArgWord,
+    ) {
+        let fail = self.resolve_beam_label(fail);
+        let src = src.into();
+        let arity_word = Imm::from(arity_word.get());
         self.mov_arg_to_reg(ARG2, src);
         self.emit_is_boxed_source(fail, src, ARG2, Distance::Long);
         let boxed_ptr = self.asm.emit_ptr_val(ARG2, ARG2);
         self.preserve_cache(&[], &[], |m| {
             m.asm
-                .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 4), arity_word));
+                .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 4), arity_word.get()));
             {
                 m.asm.jcc(CondCode::NE, fail);
             }
@@ -1148,21 +1169,22 @@ impl BeamModuleAssembler {
     // (emit_i_is_tuple_of_arity_ff), OTP-29.1.1.
     pub fn emit_i_is_tuple_of_arity_ff(
         &mut self,
-        not_tuple: ArgVal,
-        bad_arity: ArgVal,
-        src: ArgVal,
-        arity_word: ArgVal,
+        not_tuple: ArgLabel,
+        bad_arity: ArgLabel,
+        src: ArgSource,
+        arity_word: ArgWord,
     ) {
-        let not_tuple = self.resolve_beam_label(arg_label(not_tuple));
-        let bad_arity = self.resolve_beam_label(arg_label(bad_arity));
-        let arity_word = arg_word(arity_word) as i64;
+        let not_tuple = self.resolve_beam_label(not_tuple);
+        let bad_arity = self.resolve_beam_label(bad_arity);
+        let src = src.into();
+        let arity_word = Imm::from(arity_word.get());
         self.mov_arg_to_reg(ARG2, src);
         let boxed_ptr = self.asm.emit_ptr_val(ARG2, ARG2);
         if self.masked_types(src, type_id::MAYBE_BOXED) == type_id::TUPLE {
             self.emit_is_boxed(not_tuple, ARG2, Distance::Long);
             self.preserve_cache(&[], &[], |m| {
                 m.asm
-                    .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 4), arity_word));
+                    .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 4), arity_word.get()));
                 {
                     m.asm.jcc(CondCode::NE, bad_arity);
                 }
@@ -1174,7 +1196,7 @@ impl BeamModuleAssembler {
                     .emit(|e| e.mov_rm(RETD, emit_boxed_val(boxed_ptr, 0, 4)));
                 m.asm.emit(|e| e.test_ri(RETB, TAG_HEADER_MASK));
                 m.asm.jcc(CondCode::NE, not_tuple);
-                m.asm.emit(|e| e.cmp_ri(RETD, arity_word));
+                m.asm.emit(|e| e.cmp_ri(RETD, arity_word.get()));
                 {
                     m.asm.jcc(CondCode::NE, bad_arity);
                 }
@@ -1185,14 +1207,14 @@ impl BeamModuleAssembler {
     /// Tests the tuple arity at the tuple pointer left in ARG2.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1708-1720
     // (emit_i_test_arity), OTP-29.1.1.
-    pub fn emit_i_test_arity(&mut self, fail: ArgVal, src: ArgVal, arity_word: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        let arity_word = arg_word(arity_word) as i64;
-        self.mov_arg_to_reg(ARG2, src);
+    pub fn emit_i_test_arity(&mut self, fail: ArgLabel, src: ArgSource, arity_word: ArgWord) {
+        let fail = self.resolve_beam_label(fail);
+        let arity_word = Imm::from(arity_word.get());
+        self.mov_arg_to_reg(ARG2, src.into());
         let boxed_ptr = self.asm.emit_ptr_val(ARG2, ARG2);
         self.preserve_cache(&[], &[], |m| {
             m.asm
-                .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 4), arity_word));
+                .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 4), arity_word.get()));
             {
                 m.asm.jcc(CondCode::NE, fail);
             }
@@ -1491,52 +1513,53 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3021-3083 (emit_catch_end_shared),
     // OTP-29.1.1.
     pub(crate) fn emit_catch_end_shared(&mut self) {
-        let throw = Term::atom(atoms::THROW).word() as i64;
-        let error = Term::atom(atoms::ERROR).word() as i64;
-        let exit = Term::atom(atoms::EXIT_2).word() as i64;
+        let throw = Imm::from(Term::atom(atoms::THROW));
+        let error = Imm::from(Term::atom(atoms::ERROR));
+        let exit = Imm::from(Term::atom(atoms::EXIT_2));
         let garbage_collect = self.label(GlobalLabels::GarbageCollect);
         let a = &mut self.asm;
         let (not_throw, not_error, after_gc) = (a.new_label(), a.new_label(), a.new_label());
         a.emit_enter_frame();
         // Load thrown value / reason into ARG2 for add_stacktrace.
-        a.emit(|e| e.mov_rm(ARG2, get_x_ref(1, 8)));
-        a.emit(|e| e.cmp_mi(get_x_ref(3, 8), throw));
+        a.emit(|e| e.mov_rm(ARG2, get_x_ref_at(1, 8)));
+        a.emit(|e| e.cmp_mi(get_x_ref_at(3, 8), throw.get()));
         a.short_jcc(CondCode::NE, not_throw);
         // Thrown value, return it in x0.
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG2));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG2));
         a.emit_leave_frame();
         a.emit(|e| e.ret());
 
         a.bind(not_throw);
-        a.emit(|e| e.cmp_mi(get_x_ref(3, 8), error));
+        a.emit(|e| e.cmp_mi(get_x_ref_at(3, 8), error.get()));
         a.jcc(CondCode::NE, not_error);
         // This is an error, attach a stacktrace to the reason.
         a.emit_enter_runtime(Update::HEAP_ALLOC);
         a.emit(|e| e.mov_rr(ARG1, C_P));
-        a.emit(|e| e.mov_rm(ARG3, get_x_ref(2, 8)));
+        a.emit(|e| e.mov_rm(ARG3, get_x_ref_at(2, 8)));
         a.runtime_call(addr(add_stacktrace as *const ()));
         a.emit_leave_runtime(Update::HEAP_ALLOC);
         // not_error assumes stacktrace/reason is in ARG2.
         a.emit(|e| e.mov_rr(ARG2, RET));
 
         a.bind(not_error);
-        let bytes_needed = ((3 + arinsal_term::s_reserved()) * 8) as i32;
-        a.emit(|e| e.lea(ARG3, qword_ptr(HTOP, bytes_needed)));
+        let bytes_needed = Disp::try_from((3 + arinsal_term::s_reserved()) * 8)
+            .expect("catch tuple heap displacement");
+        a.emit(|e| e.lea(ARG3, qword_ptr(HTOP, bytes_needed.get())));
         a.emit(|e| e.cmp_rr(ARG3, E));
         a.short_jcc(CondCode::BE, after_gc);
         // Preserve stacktrace / reason.
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG2));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG2));
         a.mov_imm(ARG4, 1);
         a.aligned_call_label(garbage_collect);
-        a.emit(|e| e.mov_rm(ARG2, get_x_ref(0, 8)));
+        a.emit(|e| e.mov_rm(ARG2, get_x_ref_at(0, 8)));
         a.bind(after_gc);
         // make_arityval(2).
         a.emit(|e| e.mov_mi(qword_ptr(HTOP, 0), 2 << 6));
-        a.emit(|e| e.mov_mi(qword_ptr(HTOP, 8), exit));
+        a.emit(|e| e.mov_mi(qword_ptr(HTOP, 8), exit.get()));
         a.emit(|e| e.mov_mr(qword_ptr(HTOP, 16), ARG2));
         a.emit(|e| e.lea(RET, qword_ptr(HTOP, 2)));
         a.emit(|e| e.add_ri(HTOP, 24));
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
         a.emit_leave_frame();
         a.emit(|e| e.ret());
     }
@@ -1568,7 +1591,7 @@ impl BeamModuleAssembler {
             self.asm.fragment_call_abs(garbage_collect);
             self.mov_arg_to_reg(preserve_reg, preserve);
         } else {
-            let slot = get_x_ref(live as u32, 8);
+            let slot = get_x_ref_at(live as u32, 8);
             self.asm.emit(|e| e.mov_mr(slot, preserve_reg));
             self.asm.mov_imm(ARG4, live + 1);
             self.asm.fragment_call_abs(garbage_collect);
@@ -2045,7 +2068,7 @@ mod tests {
                     continue;
                 };
                 blocks.push(block);
-                actual.push(emitted(|m| m.emit_i_move(src, dst)));
+                actual.push(emitted(|m| m.emit_i_move(src.r#as(), dst.r#as())));
                 moves += 1;
             }
             for block in op_blocks(dump, "i_trim_t") {
@@ -2057,7 +2080,9 @@ mod tests {
                     .unwrap()
                     / 8;
                 blocks.push(block);
-                actual.push(emitted(|m| m.emit_i_trim(ArgVal::word(u64::from(words)))));
+                actual.push(emitted(|m| {
+                    m.emit_i_trim(ArgVal::word(u64::from(words)).r#as())
+                }));
                 trims += 1;
             }
             let expected = gnu_as_variants(&blocks).expect("assemble OTP move and trim blocks");
@@ -2105,7 +2130,7 @@ mod tests {
                 let Some(expected) = gnu_as(&ours) else {
                     return;
                 };
-                assert_eq!(emitted(|m| m.emit_self(dst)), expected, "{block:?}");
+                assert_eq!(emitted(|m| m.emit_self(dst.r#as())), expected, "{block:?}");
                 compared += 1;
             }
         }
@@ -2117,8 +2142,8 @@ mod tests {
     #[test]
     fn move_reuses_cached_register() {
         let bytes = emitted(|m| {
-            m.emit_i_move(ArgVal::xreg(1), ArgVal::yreg(0));
-            m.emit_i_move(ArgVal::yreg(0), ArgVal::xreg(2))
+            m.emit_i_move(ArgVal::xreg(1).r#as(), ArgVal::yreg(0).r#as());
+            m.emit_i_move(ArgVal::yreg(0).r#as(), ArgVal::xreg(2).r#as())
         });
         let expected = gnu_as(&[
             "mov r10, qword ptr [rbx+8]".into(),
@@ -2509,7 +2534,7 @@ mod tests {
             for _ in 0..FILLER {
                 m.asm.emit(|e| e.mov_rr(TMP1, TMP1));
             }
-            let label = m.resolve_beam_label(index as u32 + 1);
+            let label = m.resolve_beam_label(ArgVal::label(index as u32 + 1).r#as());
             m.asm.bind(label);
         }
         Some(m.asm.a.bytes(Section::Code).to_vec())
@@ -2792,7 +2817,7 @@ mod tests {
                 .collect();
             let args: Vec<ArgVal> = ys.iter().map(|y| ArgVal::yreg(*y)).collect();
             let size = ArgVal::word(args.len() as u64);
-            assert_matches(&block, emitted(|m| m.emit_init_yregs(size, &args)));
+            assert_matches(&block, emitted(|m| m.emit_init_yregs(size.r#as(), &args)));
             compared += 1;
         }
         assert!(compared > 50, "compared {compared}");
@@ -2836,9 +2861,23 @@ mod tests {
                 continue;
             };
             let ours = if load.starts_with("vpermilpd") {
-                emitted(|m| m.emit_move_two_words(src, next(dst), next(src), dst))
+                emitted(|m| {
+                    m.emit_move_two_words(
+                        src.r#as(),
+                        next(dst).r#as(),
+                        next(src).r#as(),
+                        dst.r#as(),
+                    )
+                })
             } else {
-                emitted(|m| m.emit_move_two_words(src, dst, next(src), next(dst)))
+                emitted(|m| {
+                    m.emit_move_two_words(
+                        src.r#as(),
+                        dst.r#as(),
+                        next(src).r#as(),
+                        next(dst).r#as(),
+                    )
+                })
             };
             assert_matches(&block, ours);
             compared += 1;
@@ -2858,7 +2897,7 @@ mod tests {
                 _ => None,
             };
             let Some((r1, r2)) = operands else { continue };
-            assert_matches(&block, emitted(|m| m.emit_swap(r1, r2)));
+            assert_matches(&block, emitted(|m| m.emit_swap(r1.r#as(), r2.r#as())));
             compared += 1;
         }
         assert!(compared > 100, "compared {compared}");
@@ -2870,32 +2909,34 @@ mod tests {
             let Some(dst) = stored_slots(block).first().copied() else {
                 unreachable!("head destination missing");
             };
-            m.emit_get_hd(src, dst)
+            m.emit_get_hd(src.r#as(), dst.r#as())
         });
         assert_source_op_matches("get_tl_Sd", |m, block, src| {
             let Some(dst) = stored_slots(block).first().copied() else {
                 unreachable!("tail destination missing");
             };
-            m.emit_get_tl(src, dst)
+            m.emit_get_tl(src.r#as(), dst.r#as())
         });
         assert_source_pair_op_matches("get_list_Sdd", |m, _, src, hd, tl| {
-            m.emit_get_list(src, hd, tl)
+            m.emit_get_list(src.r#as(), hd.r#as(), tl.r#as())
         });
-        assert_source_op_matches("load_tuple_ptr_s", |m, _, src| m.emit_load_tuple_ptr(src));
+        assert_source_op_matches("load_tuple_ptr_s", |m, _, src| {
+            m.emit_load_tuple_ptr(src.r#as())
+        });
         assert_source_pair_op_matches("is_nonempty_list_get_list_fSdd", |m, _, src, hd, tl| {
-            m.emit_is_nonempty_list_get_list(ArgVal::label(1), src, hd, tl)
+            m.emit_is_nonempty_list_get_list(ArgLabel::new(1), src.r#as(), hd.r#as(), tl.r#as())
         });
         assert_source_op_matches("is_nonempty_list_get_hd_fSd", |m, block, src| {
             let Some(dst) = stored_slots(block).first().copied() else {
                 unreachable!("head destination missing");
             };
-            m.emit_is_nonempty_list_get_hd(ArgVal::label(1), src, dst)
+            m.emit_is_nonempty_list_get_hd(ArgLabel::new(1), src.r#as(), dst.r#as())
         });
         assert_source_op_matches("is_nonempty_list_get_tl_fSd", |m, block, src| {
             let Some(dst) = stored_slots(block).first().copied() else {
                 unreachable!("tail destination missing");
             };
-            m.emit_is_nonempty_list_get_tl(ArgVal::label(1), src, dst)
+            m.emit_is_nonempty_list_get_tl(ArgLabel::new(1), src.r#as(), dst.r#as())
         });
 
         let Some(blocks) = dump_blocks("i_get_tuple_element_sPS") else {
@@ -2910,7 +2951,11 @@ mod tests {
                 return false;
             };
             assert_block_matches(block, |m| {
-                m.emit_i_get_tuple_element(ArgVal::xreg(0), ArgVal::word(offset as u64), dst)
+                m.emit_i_get_tuple_element(
+                    ArgVal::xreg(0).r#as(),
+                    ArgVal::word(offset as u64).r#as(),
+                    dst.r#as(),
+                )
             })
         });
         assert!(
@@ -2932,10 +2977,10 @@ mod tests {
             };
             assert_block_matches(block, |m| {
                 m.emit_get_tuple_element_swap(
-                    ArgVal::xreg(0),
-                    ArgVal::word(offset as u64),
-                    *dst,
-                    *other_dst,
+                    ArgVal::xreg(0).r#as(),
+                    ArgVal::word(offset as u64).r#as(),
+                    dst.r#as(),
+                    other_dst.r#as(),
                 )
             })
         });
@@ -2948,7 +2993,12 @@ mod tests {
             "get_two_tuple_elements_sPSS",
             |m, block, src, dst1, dst2| {
                 let offset = tuple_element_offset(block).expect("tuple field offset not found");
-                m.emit_get_two_tuple_elements(src, ArgVal::word(offset as u64), dst1, dst2)
+                m.emit_get_two_tuple_elements(
+                    src.r#as(),
+                    ArgVal::word(offset as u64).r#as(),
+                    dst1.r#as(),
+                    dst2.r#as(),
+                )
             },
         );
 
@@ -2960,7 +3010,7 @@ mod tests {
             let Some((hd, tl)) = put_cons_args(block) else {
                 return false;
             };
-            assert_block_matches(block, |m| m.emit_put_cons(hd, tl))
+            assert_block_matches(block, |m| m.emit_put_cons(hd.r#as(), tl.r#as()))
         });
         assert!(matched, "no byte-identical erts dump block for put_cons");
 
@@ -2973,7 +3023,7 @@ mod tests {
                 return false;
             };
             assert_block_matches(block, |m| {
-                m.emit_put_tuple2(dst, ArgVal::word(arity_word), &args)
+                m.emit_put_tuple2(dst.r#as(), ArgVal::word(arity_word).r#as(), &args)
             })
         });
         assert!(matched, "no byte-identical erts dump block for put_tuple2");
@@ -3222,7 +3272,11 @@ mod tests {
                 return false;
             };
             assert_block_matches(block, |m| {
-                m.emit_is_function2(ArgVal::label(1), src, ArgVal::immed(small.word()))
+                m.emit_is_function2(
+                    ArgLabel::new(1),
+                    src.r#as(),
+                    ArgVal::immed(small.word()).r#as(),
+                )
             })
         });
         assert!(
@@ -3242,7 +3296,9 @@ mod tests {
             }) else {
                 return false;
             };
-            assert_block_matches(block, |m| m.emit_append_cons(ArgVal::word(index), head))
+            assert_block_matches(block, |m| {
+                m.emit_append_cons(ArgVal::word(index).r#as(), head.r#as())
+            })
         });
         assert!(
             append_matched,
@@ -3259,7 +3315,9 @@ mod tests {
             let (Some(len), Some(dst)) = (len, dst) else {
                 return false;
             };
-            assert_block_matches(block, |m| m.emit_store_cons(ArgVal::word(len), dst))
+            assert_block_matches(block, |m| {
+                m.emit_store_cons(ArgVal::word(len).r#as(), dst.r#as())
+            })
         });
         assert!(
             store_matched,
@@ -3319,7 +3377,11 @@ mod tests {
         let set_tuple_blocks = full_op_blocks(&generated, "set_tuple_element");
         assert!(set_tuple_blocks.iter().any(|block| {
             assert_block_matches(block, |m| {
-                m.emit_set_tuple_element(ArgVal::xreg(0), ArgVal::xreg(1), ArgVal::word(16))
+                m.emit_set_tuple_element(
+                    ArgVal::xreg(0).r#as(),
+                    ArgVal::xreg(1).r#as(),
+                    ArgVal::word(16).r#as(),
+                )
             })
         }));
         let debug_line_blocks = full_op_blocks(&generated, "i_debug_line");
@@ -3390,58 +3452,58 @@ mod tests {
     #[test]
     fn no_c_type_test_emitters_match_erts_dumps() {
         assert_source_op_matches("is_nonempty_list_fS", |m, _, src| {
-            m.emit_is_nonempty_list(ArgVal::label(1), src)
+            m.emit_is_nonempty_list(ArgLabel::new(1), src.r#as())
         });
         assert_typed_source_op_matches("is_atom_fs", |m, _, fail, src| {
-            m.emit_is_atom(ArgVal::label(fail), src)
+            m.emit_is_atom(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_boolean_fs", |m, _, fail, src| {
-            m.emit_is_boolean(ArgVal::label(fail), src)
+            m.emit_is_boolean(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_bitstring_fs", |m, _, fail, src| {
-            m.emit_is_bitstring(ArgVal::label(fail), src)
+            m.emit_is_bitstring(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_binary_fs", |m, _, fail, src| {
-            m.emit_is_binary(ArgVal::label(fail), src)
+            m.emit_is_binary(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_float_fs", |m, _, fail, src| {
-            m.emit_is_float(ArgVal::label(fail), src)
+            m.emit_is_float(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_function_fS", |m, _, fail, src| {
-            m.emit_is_function(ArgVal::label(fail), src)
+            m.emit_is_function(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_integer_fs", |m, _, fail, src| {
-            m.emit_is_integer(ArgVal::label(fail), src)
+            m.emit_is_integer(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_list_fs", |m, _, fail, src| {
-            m.emit_is_list(ArgVal::label(fail), src)
+            m.emit_is_list(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_map_fs", |m, _, fail, src| {
-            m.emit_is_map(ArgVal::label(fail), src)
+            m.emit_is_map(ArgLabel::new(fail), src.r#as())
         });
         assert_source_op_matches("is_nil_fS", |m, _, src| {
-            m.emit_is_nil(ArgVal::label(1), src)
+            m.emit_is_nil(ArgLabel::new(1), src.r#as())
         });
         assert_typed_source_op_matches("is_number_fs", |m, _, fail, src| {
-            m.emit_is_number(ArgVal::label(fail), src)
+            m.emit_is_number(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_pid_fs", |m, _, fail, src| {
-            m.emit_is_pid(ArgVal::label(fail), src)
+            m.emit_is_pid(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_port_fs", |m, _, fail, src| {
-            m.emit_is_port(ArgVal::label(fail), src)
+            m.emit_is_port(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("is_reference_fs", |m, _, fail, src| {
-            m.emit_is_reference(ArgVal::label(fail), src)
+            m.emit_is_reference(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("i_is_tuple_fs", |m, _, fail, src| {
-            m.emit_i_is_tuple(ArgVal::label(fail), src)
+            m.emit_i_is_tuple(ArgLabel::new(fail), src.r#as())
         });
         assert_typed_source_op_matches("i_is_tuple_of_arity_fsA", |m, block, fail, src| {
             let Some(arity) = cmp_immediates(block).first().copied() else {
                 unreachable!("tuple arity missing");
             };
-            m.emit_i_is_tuple_of_arity(ArgVal::label(fail), src, ArgVal::word(arity))
+            m.emit_i_is_tuple_of_arity(ArgLabel::new(fail), src.r#as(), ArgVal::word(arity).r#as())
         });
         assert_typed_two_label_op_matches(
             "i_is_tuple_of_arity_ff_ffsA",
@@ -3450,10 +3512,10 @@ mod tests {
                     unreachable!("tuple arity missing");
                 };
                 m.emit_i_is_tuple_of_arity_ff(
-                    ArgVal::label(not_tuple),
-                    ArgVal::label(bad_arity),
-                    src,
-                    ArgVal::word(arity),
+                    ArgLabel::new(not_tuple),
+                    ArgLabel::new(bad_arity),
+                    src.r#as(),
+                    ArgVal::word(arity).r#as(),
                 )
             },
         );
@@ -3464,11 +3526,11 @@ mod tests {
                     unreachable!("tagged tuple values missing");
                 };
                 m.emit_i_is_tagged_tuple_ff(
-                    ArgVal::label(not_tuple),
-                    ArgVal::label(not_record),
-                    src,
-                    ArgVal::word(*arity),
-                    ArgVal::immed(*tag),
+                    ArgLabel::new(not_tuple),
+                    ArgLabel::new(not_record),
+                    src.r#as(),
+                    ArgVal::word(*arity).r#as(),
+                    ArgVal::immed(*tag).r#as(),
                 )
             },
         );
@@ -3478,17 +3540,17 @@ mod tests {
                 unreachable!("tagged tuple values missing");
             };
             m.emit_i_is_tagged_tuple(
-                ArgVal::label(fail),
-                src,
-                ArgVal::word(*arity),
-                ArgVal::immed(*tag),
+                ArgLabel::new(fail),
+                src.r#as(),
+                ArgVal::word(*arity).r#as(),
+                ArgVal::immed(*tag).r#as(),
             )
         });
         assert_typed_source_op_matches("i_test_arity_fsA", |m, block, fail, src| {
             let Some(arity) = cmp_immediates(block).first().copied() else {
                 unreachable!("tuple arity missing");
             };
-            m.emit_i_test_arity(ArgVal::label(fail), src, ArgVal::word(arity))
+            m.emit_i_test_arity(ArgLabel::new(fail), src.r#as(), ArgVal::word(arity).r#as())
         });
     }
 
@@ -3636,7 +3698,7 @@ mod tests {
         ];
         with_cached_x0.append(&mut build_stacktrace);
         assert_erts_block_matches(&with_cached_x0, |m| {
-            m.emit_i_move(ArgVal::yreg(0), ArgVal::xreg(0));
+            m.emit_i_move(ArgVal::yreg(0).r#as(), ArgVal::xreg(0).r#as());
             m.emit_build_stacktrace()
         });
 
@@ -3944,7 +4006,7 @@ impl BeamModuleAssembler {
         let next = self.asm.new_label();
         self.emit_try_end(catch_tag);
         self.asm
-            .emit(|e| e.cmp_mi(get_x_ref(0, 8), arinsal_term::THE_NON_VALUE as i64));
+            .emit(|e| e.cmp_mi(get_x_ref_at(0, 8), arinsal_term::THE_NON_VALUE as i64));
         self.asm.short_jcc(CondCode::NE, next);
         let fragment = self.ga_get(GlobalLabels::CatchEndShared);
         self.asm.fragment_call_abs(fragment);
@@ -3970,8 +4032,8 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:3110-3130 (emit_try_case), OTP-29.1.1.
     pub fn emit_try_case(&mut self, _catch_tag: ArgVal) {
         self.asm.emit(|e| e.dec_m(process_ref(process::CATCHES, 8)));
-        self.asm.emit(|e| e.mov_rm(RET, get_x_ref(3, 8)));
-        self.asm.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+        self.asm.emit(|e| e.mov_rm(RET, get_x_ref_at(3, 8)));
+        self.asm.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
     }
 
     /// Raises with the provided stacktrace and value through the shared fragment.
@@ -3996,7 +4058,7 @@ impl BeamModuleAssembler {
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm.runtime_call(addr(build_stacktrace as *const ()));
         self.asm.emit_leave_runtime(Update::HEAP_ALLOC);
-        self.asm.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+        self.asm.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
     }
 
     /// Re-raises X2's saved trace, X0's class, and X1's value.
@@ -4016,7 +4078,7 @@ impl BeamModuleAssembler {
         self.emit_raise_exception();
         self.asm.bind(next);
         self.mov_arg_to_mem(
-            get_x_ref(0, 8),
+            get_x_ref_at(0, 8),
             ArgVal::immed(Term::atom(atoms::BADARG).word()),
             ARG1,
         )
@@ -4027,7 +4089,7 @@ impl BeamModuleAssembler {
     pub fn emit_i_yield(&mut self) {
         let fragment = self.ga_get(GlobalLabels::DispatchReturn);
         self.mov_arg_to_mem(
-            get_x_ref(0, 8),
+            get_x_ref_at(0, 8),
             ArgVal::immed(Term::atom(atoms::TRUE).word()),
             ARG1,
         );
@@ -4128,69 +4190,78 @@ impl BeamModuleAssembler {
 
     /// Appends one cons cell at the requested heap index and returns its tagged pointer in ARG2.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:803-813 (emit_append_cons), OTP-29.1.1.
-    pub fn emit_append_cons(&mut self, index: ArgVal, head: ArgVal) {
-        let offset = arg_word(index)
-            .checked_mul(16)
-            .and_then(|n| i32::try_from(n).ok())
-            .expect("cons heap offset");
-        self.mov_arg_to_mem(qword_ptr(HTOP, offset), head, ARG1);
+    pub fn emit_append_cons(&mut self, index: ArgWord, head: ArgSource) {
+        let offset = Disp::try_from(index.get() * 16).expect("cons heap offset");
+        self.mov_arg_to_mem(qword_ptr(HTOP, offset.get()), head.into(), ARG1);
         self.preserve_cache(&[ARG2], &[], |m| {
-            m.asm.emit(|e| e.mov_mr(qword_ptr(HTOP, offset + 8), ARG2));
+            m.asm
+                .emit(|e| e.mov_mr(qword_ptr(HTOP, offset.get() + 8), ARG2));
             {
-                m.asm
-                    .emit(|e| e.lea(ARG2, qword_ptr(HTOP, offset + i32::from(TAG_PRIMARY_LIST))));
+                m.asm.emit(|e| {
+                    e.lea(
+                        ARG2,
+                        qword_ptr(HTOP, offset.get() + i32::from(TAG_PRIMARY_LIST)),
+                    )
+                });
             }
         })
     }
 
     /// Advances HTOP across a cons cell and stores the cell pointer.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:815-826 (emit_store_cons), OTP-29.1.1.
-    pub fn emit_store_cons(&mut self, len: ArgVal, dst: ArgVal) {
-        let bytes = arg_word(len)
-            .checked_mul(16)
-            .and_then(|n| i32::try_from(n).ok())
-            .expect("cons heap size");
+    pub fn emit_store_cons(&mut self, len: ArgWord, dst: ArgRegister) {
+        let bytes = Imm::from(len.get() * 16);
         self.preserve_cache(&[HTOP], &[], |m| {
-            m.asm.emit(|e| e.add_ri(HTOP, i64::from(bytes)));
+            m.asm.emit(|e| e.add_ri(HTOP, bytes.get()));
         });
-        self.mov_arg_from_reg(dst, ARG2)
+        self.mov_arg_from_reg(dst.into(), ARG2)
     }
 
     /// Writes one element into a tuple.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1116-1127 (emit_set_tuple_element), OTP-29.1.1.
-    pub fn emit_set_tuple_element(&mut self, element: ArgVal, tuple: ArgVal, offset: ArgVal) {
-        self.mov_arg_to_reg(ARG1, tuple);
+    pub fn emit_set_tuple_element(
+        &mut self,
+        element: ArgSource,
+        tuple: ArgRegister,
+        offset: ArgWord,
+    ) {
+        self.mov_arg_to_reg(ARG1, tuple.into());
         let boxed_ptr = self.asm.emit_ptr_val(ARG1, ARG1);
-        let offset = arg_word(offset) as i32;
-        self.mov_arg_to_mem(emit_boxed_val(boxed_ptr, offset, 8), element, ARG2)
+        let offset = Disp::try_from(offset.get()).expect("tuple element displacement");
+        self.mov_arg_to_mem(
+            emit_boxed_val(boxed_ptr, offset.get(), 8),
+            element.into(),
+            ARG2,
+        )
     }
 
     /// Checks a fun value against a literal arity or calls `erl_is_function/3` for a dynamic one.
     // Port of erts/emulator/beam/jit/x86/instr_common.cpp:1298-1330 (emit_is_function2), OTP-29.1.1.
-    pub fn emit_is_function2(&mut self, fail: ArgVal, src: ArgVal, arity: ArgVal) {
-        let fail = self.resolve_beam_label(arg_label(fail));
-        let Some(arity_value) = arity.small_signed() else {
+    pub fn emit_is_function2(&mut self, fail: ArgLabel, src: ArgSource, arity: ArgSource) {
+        let fail = self.resolve_beam_label(fail);
+        let (src, arity): (ArgVal, ArgVal) = (src.into(), arity.into());
+        if !arity.is_small() {
             self.mov_arg_to_reg(ARG2, src);
             self.mov_arg_to_reg(ARG3, arity);
             self.asm.emit_enter_runtime(Update::NONE);
             self.asm.emit(|e| e.mov_rr(ARG1, C_P));
             self.asm.runtime_call(addr(erl_is_function as *const ()));
             self.asm.emit_leave_runtime(Update::NONE);
-            self.asm.emit(|e| e.cmp_ri(RET, 0x4b));
-            return {
-                self.asm.jcc(CondCode::NE, fail);
-            };
-        };
-        if !(0..=255).contains(&arity_value) {
-            return {
-                self.asm.jmp(fail);
-            };
+            self.asm.emit(|e| e.cmp_ri(RET, AM_TRUE));
+            self.asm.jcc(CondCode::NE, fail);
+            return;
+        }
+        // OTP assigns the untagged value to C++ `unsigned` before testing MAX_ARG.
+        let arity = arity.r#as::<ArgSmall>().get_unsigned() as u32;
+        if arity > 255 {
+            self.asm.jmp(fail);
+            return;
         }
 
         self.mov_arg_to_reg(ARG1, src);
         self.emit_is_boxed_source(fail, src, ARG1, Distance::Long);
         let boxed_ptr = self.asm.emit_ptr_val(ARG1, ARG1);
-        let expected = FUN_SUBTAG | (arity_value << FUN_HEADER_ARITY_OFFS);
+        let expected = FUN_SUBTAG | (i64::from(arity) << FUN_HEADER_ARITY_OFFS);
         self.preserve_cache(&[], &[], |m| {
             m.asm
                 .emit(|e| e.cmp_mi(emit_boxed_val(boxed_ptr, 0, 2), expected));

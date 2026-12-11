@@ -156,7 +156,7 @@ impl Scheduler {
             let mut messages = ErtsSignalInQueue::new_unbound();
             messages.init();
             messages.push_back_node(message);
-            queue_trace_messages(sender, target, &mut messages, 1, Some(msgq), None);
+            erts_queue_proc_messages(sender, target, &mut messages, 1, Some(msgq), None);
             return;
         }
         // erl_nif.c (enif_send): `ERL_MESSAGE_TOKEN(mp) = am_undefined`.
@@ -194,7 +194,7 @@ pub(crate) fn schedule_flush_trace_messages(tracee: &Process, force_on_proc: boo
 }
 
 // Port of erts/emulator/beam/erl_message.c:528-560 (erts_queue_proc_message[s]), OTP-29.1.1.
-fn queue_trace_messages<'a>(
+fn erts_queue_proc_messages<'a>(
     sender: Option<Pid>,
     target: &'a crate::ProcRef,
     messages: &mut ErtsSignalInQueue,
@@ -221,33 +221,8 @@ fn queue_trace_messages<'a>(
         messages
     };
     let from = sender.map_or(Term::atom(arinsal_term::atoms::UNDEFINED), Term::from);
-    let nonmsg = messages.has_non_messages();
-    // `receiver_locks`: enif_send's MSGQ stays held through the notify and is released at its
-    // `done:` label (erl_nif.c:1082-1086), after queue_messages returned.
-    let receiver_locks = if msgq.is_some() {
-        super::ERTS_PROC_LOCK_MSGQ
-    } else {
-        0
-    };
-    match target.queue_messages(target.proc_state(), from, messages, num_msgs, msgq.as_mut()) {
-        Some(state) if nonmsg => target.erts_proc_notify_new_sig(state, psflg::ACTIVE),
-        Some(_) => target.erts_proc_notify_new_message(receiver_locks),
-        None if nonmsg => {
-            // erl_message.c::queue_messages restores the prepended pending signal
-            // before cleaning up the messages to an exiting receiver.
-            let pending = messages
-                .pop_front_signal()
-                .expect("prepended pending signal");
-            let previous =
-                super::with_pending_slot(esdp, |slot| slot.replace(target.pid(), pending))
-                    .expect("a pending signal belongs to a normal scheduler");
-            debug_assert!(previous.is_none());
-            messages.erts_cleanup_messages::<crate::Event>();
-        }
-        // erl_message.c:425 (queue_messages): `erts_cleanup_messages(first)` of a run an
-        // exiting receiver drops.
-        None => messages.erts_cleanup_messages::<crate::Event>(),
-    }
+    // enif_send releases its MSGQ lock after queue_messages has notified the receiver.
+    target.queue_messages(from, messages, num_msgs, msgq.as_mut(), 0, esdp);
     drop(msgq);
 }
 
@@ -257,7 +232,7 @@ pub(crate) fn flush_trace_messages(tracee: &Process, esdp: Option<&ErtsScheduler
             if target.proc_state().load(Ordering::Relaxed) & psflg::EXITING != 0 {
                 return false;
             }
-            queue_trace_messages(Some(tracee.pid()), target, messages, num_msgs, None, esdp);
+            erts_queue_proc_messages(Some(tracee.pid()), target, messages, num_msgs, None, esdp);
             true
         };
         // erl_nif.c:776 (`rp = erts_proc_lookup(msgq->receiver)`): the flushing thread is a

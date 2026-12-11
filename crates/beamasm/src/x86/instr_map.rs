@@ -12,7 +12,7 @@ use super::beam_asm::register::{
 };
 use super::beam_asm::{
     BeamAssembler, CpuFeature, TAG_PRIMARY_LIST, TAG_PRIMARY_MASK, Update, emit_boxed_val,
-    get_arg_ref, get_car_ref, get_cdr_ref, get_x_ref, process, process_ref, tmp_mem_q,
+    get_arg_ref, get_car_ref, get_cdr_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::{BeamModuleAssembler, arg_label, arg_word};
@@ -399,12 +399,12 @@ impl BeamModuleAssembler {
             let second = data[i + 1];
             match memory_relation(first, second) {
                 Relation::Consecutive => {
-                    let src = get_arg_ref(first, 16).expect("consecutive map source registers");
+                    let src = get_arg_ref(first, 16);
                     self.asm.vmovups_xm(enc::Xmm(0), src);
                     self.asm.vmovups_mx(dst0.with_size(16), enc::Xmm(0));
                 }
                 Relation::ReverseConsecutive if BeamAssembler::has_cpu_feature(CpuFeature::Avx) => {
-                    let src = get_arg_ref(second, 16).expect("reversed map source registers");
+                    let src = get_arg_ref(second, 16);
                     self.asm.emit(|e| e.vpermilpd_xmi(enc::Xmm(0), src, 1));
                     self.asm.vmovups_mx(dst0.with_size(16), enc::Xmm(0));
                 }
@@ -614,7 +614,7 @@ impl BeamModuleAssembler {
             let fragment = self.ga_get(GlobalLabels::UpdateMapSingleAssocShared);
             self.safe_fragment_call(fragment);
         } else {
-            self.mov_arg_to_mem(get_x_ref(live as u32, 8), src, ARG1);
+            self.mov_arg_to_mem(get_x_ref_at(live as u32, 8), src, ARG1);
             self.asm.mov_imm(ARG3, live);
             self.asm.mov_imm(ARG4, args.len() as u64);
             self.embed_vararg_rodata(args, ARG5, super::beam_asm::erts_cp_size() as u32);
@@ -639,18 +639,18 @@ impl BeamModuleAssembler {
         assert_eq!(arg_word(size), args.len() as u64);
         let fail = arg_label(fail);
         let live = arg_word(live);
-        if args.len() == 2 && fail == 0 {
+        if args.len() == 2 && fail.get() == 0 {
             self.mov_arg_to_reg(ARG2, args[0]);
             self.mov_arg_to_reg(ARG3, args[1]);
             self.mov_arg_to_reg(ARG4, src);
             let fragment = self.ga_get(GlobalLabels::UpdateMapSingleExactBodyShared);
             self.asm.fragment_call_abs(fragment);
         } else {
-            self.mov_arg_to_mem(get_x_ref(live as u32, 8), src, ARG1);
+            self.mov_arg_to_mem(get_x_ref_at(live as u32, 8), src, ARG1);
             self.asm.mov_imm(ARG3, live);
             self.asm.mov_imm(ARG4, args.len() as u64);
             self.embed_vararg_rodata(args, ARG5, super::beam_asm::erts_cp_size() as u32);
-            if fail != 0 {
+            if fail.get() != 0 {
                 let fragment = self.ga_get(GlobalLabels::UpdateMapExactGuardShared);
                 self.asm.fragment_call_abs(fragment);
                 let fail = self.resolve_beam_label(fail);
@@ -669,6 +669,7 @@ impl BeamModuleAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::args::ArgLabel;
     use crate::x86::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS};
     use crate::x86::jdump::{
         erts_boot_atom_word, erts_dump, erts_to_arinsal, gnu_as, matches_with_global_jumps,
@@ -1068,7 +1069,7 @@ mod tests {
             .find_map(|line| line.strip_prefix("short jl "))
             .expect("backward failure label in logger_olp:flush/2");
         let mut module = BeamModuleAssembler::new(2);
-        let fail = module.resolve_beam_label(1);
+        let fail = module.resolve_beam_label(ArgLabel::new(1));
         module.asm.bind(fail);
         let context_start = module.asm.a.offset();
         // The failure target is the start of flush/2's 40-byte function info. The 24-byte
@@ -1136,7 +1137,7 @@ mod tests {
         module.mov_arg_to_reg(TMP1, key);
         let start = module.asm.a.offset();
         module.emit_i_get_map_element(ArgVal::label(1), ArgVal::xreg(0), key, ArgVal::xreg(1));
-        let fail = module.resolve_beam_label(1);
+        let fail = module.resolve_beam_label(ArgLabel::new(1));
         module.asm.bind(fail);
         let code = module.asm.a.bytes(Section::Code)[start..].to_vec();
         let mut expected = module_code_lines(&get_block);
@@ -1169,7 +1170,7 @@ mod tests {
             ArgVal::word(immediate_internal_hash(connection_id)),
             ArgVal::xreg(2),
         );
-        let fail = module.resolve_beam_label(1);
+        let fail = module.resolve_beam_label(ArgLabel::new(1));
         module.asm.bind(fail);
         let code = module.asm.a.bytes(Section::Code)[start..].to_vec();
         let mut expected = module_code_lines(&hash_block);

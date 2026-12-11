@@ -283,14 +283,36 @@ pub(crate) fn erts_proc_sig_send_cla_request(sender: &crate::Process, to: Pid, r
     };
     cla.request_id = request_id;
     node.set_from(requester.into());
-    if let Err(error) = crate::erts_proc_sig_send_signal_node(sender, to, node, sigtag::OP_ADJ_MSGQ)
-    {
+    let mut node = Some(node);
+    if !crate::proc_queue_signal(
+        Some(sender),
+        requester.into(),
+        to,
+        &mut node,
+        false,
+        sigtag::OP_ADJ_MSGQ,
+    ) {
         send_cla_reply(
             requester,
-            error.into_node(),
+            node.expect("rejected CLA request"),
             Term::atom(arinsal_term::atoms::OK),
         );
     }
+}
+
+/// Ask the receiver to move its messages off heap.
+// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_move_msgq_off_heap),
+// OTP-29.1.1.
+pub(crate) fn erts_proc_sig_send_move_msgq_off_heap(to: Pid) {
+    let node = crate::process::Message::signal_node(to.into(), Signal::MoveMsgqOffHeap(None));
+    crate::proc_queue_signal(
+        None,
+        Term::atom(arinsal_term::atoms::SYSTEM),
+        to,
+        &mut Some(node),
+        false,
+        arinsal_term::message::sigtag::OP_ADJ_MSGQ,
+    );
 }
 
 /// The CLA signal becomes the reply `{copy_literals, ReqId, Result}` to its requester: the

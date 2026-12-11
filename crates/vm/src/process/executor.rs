@@ -13,11 +13,6 @@ pub struct SchedulerData {
     /// `esdp->registers`: the scheduler's X and F register file, which `copy_in_registers`
     /// loads the scheduled process's live registers into.
     pub(super) registers: super::registers::RegisterBlock,
-    /// `esdp->registers` as the running slice's native code and the C helpers it calls reach
-    /// it: the address of the file the slice borrowed from [`Self::registers`], zero while no
-    /// slice runs. An address derived from the slice's own borrow, as erts' `reg` is the
-    /// pointer process_main hands down.
-    pub(crate) registers_addr: std::cell::Cell<usize>,
     /// `esdp->dirty_shadow_process` of a dirty scheduler (`None` on a normal one, and while a
     /// dirty job runs on it).
     pub(crate) dirty_shadow_process: std::cell::Cell<Option<crate::EmptyProcess>>,
@@ -54,7 +49,6 @@ impl SchedulerData {
     fn with_registers(registers: super::registers::RegisterBlock) -> Self {
         Self {
             registers,
-            registers_addr: std::cell::Cell::new(0),
             dirty_shadow_process: std::cell::Cell::new(None),
             ets_tables: crate::db::SchedulerTables::default(),
             ets_all: std::cell::RefCell::default(),
@@ -69,12 +63,9 @@ impl SchedulerData {
 // esdp->registers->x_reg_array.d`, then `erts_call_dirty_bif(esdp, c_p, I, reg)`), OTP-29.1.1.
 pub(crate) fn erts_dirty_sched_x_reg_array<R>(f: impl FnOnce(&mut [Term]) -> R) -> R {
     crate::erts_get_scheduler_data(|esdp| {
-        let data = crate::erts_sched_registers(esdp);
-        data.registers.with(|reg| {
-            data.registers_addr
-                .set(std::ptr::from_mut(&mut *reg) as usize);
-            f(&mut reg.x_reg_array[..])
-        })
+        crate::erts_sched_registers(esdp)
+            .registers
+            .with(|reg| f(&mut reg.x_reg_array[..]))
     })
     .expect("a dirty call runs on a dirty scheduler")
 }

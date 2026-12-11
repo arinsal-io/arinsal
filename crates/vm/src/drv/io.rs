@@ -2,6 +2,7 @@
 //! The driver list, the static drivers of `erts_init_io` and the dynamic handles defined
 //! in global.h.
 
+#[allow(unsafe_code)]
 mod raw;
 
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};

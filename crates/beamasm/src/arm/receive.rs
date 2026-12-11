@@ -4,6 +4,7 @@
 //! called by address (`runtime_call`), the shared fragments through the global assembler.
 
 use crate::beam_asm_global::GlobalLabels;
+use crate::common::args::ArgLabel;
 use arinsal_a64::enc::{Cond, Gpr};
 
 use crate::arm::rt::{self, addr};
@@ -71,7 +72,7 @@ impl BeamModuleAssembler {
         let entry = self.code.new_label();
         self.code.bind(entry);
         self.code.adr(Gpr::x(0), entry);
-        let wait = self.label(wait.val as u32);
+        let wait = self.resolve_beam_label(wait.r#as());
         self.code.adr(Gpr::x(1), wait);
         self.fragment_call(self.ga(GlobalLabels::ILoopRecShared))
     }
@@ -101,7 +102,7 @@ impl BeamModuleAssembler {
             crate::Update::NONE,
         );
         self.code.emit(|e| e.sub_imm(FCALLS, FCALLS, 1, false));
-        let dest = self.label(dest.val as u32);
+        let dest = self.resolve_beam_label(dest.r#as());
         self.code.b(dest);
         self.code.mark_unreachable();
     }
@@ -127,7 +128,7 @@ impl BeamModuleAssembler {
     // The process-wide fragment records the wait for the scheduler; the process then leaves
     // native code as a yield that resumes at `dest` (the `loop_rec` label of the receive).
     fn emit_wait(&mut self, shared: usize, dest: u32) {
-        let dest = self.label(dest);
+        let dest = self.resolve_beam_label(ArgLabel::new(dest));
         self.code.adr(Gpr::x(0), dest);
         self.fragment_call(shared)
     }

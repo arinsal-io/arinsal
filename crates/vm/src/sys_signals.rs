@@ -329,7 +329,10 @@ pub(crate) fn erl_sys_init_smp_sig_suspend() {
 /// and the rest of the expression was skipped.
 // Port of erts/emulator/sys/unix/erl_unix_sys.h (ERTS_SYS_TRY_CATCH), OTP-29.1.1.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ErtsSysCaught;
+pub(crate) enum ErtsSysCaught {
+    #[cfg(not(target_vendor = "apple"))]
+    Sigsegv,
+}
 
 #[cfg(test)]
 pub(crate) use raw::words_before_unreadable_page;

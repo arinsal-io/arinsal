@@ -1105,11 +1105,11 @@ pub(crate) fn send_nodes_mon_msgs(
             key,
             message,
         };
-        let _ = crate::proc_queue_signal(
+        crate::proc_queue_signal(
             None,
             from,
             pid,
-            msg_node,
+            &mut Some(msg_node),
             true,
             arinsal_term::message::sigtag::OP_PERSISTENT_MON_MSG,
         );

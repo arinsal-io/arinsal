@@ -1,15 +1,13 @@
 //! Port of erts/emulator/sys/common/erl_check_io.c (erts_io_handle_nif_select), OTP-29.1.1.
 //! Port of erts/emulator/beam/erl_message.c (change_off_heap_msgq), OTP-29.1.1.
 
-use super::{MessageNode, erts_try_alloc_message_on_heap_fields};
+use super::{MessageHeapBuilder, MessageNode, erts_try_alloc_message_on_heap_fields};
 use crate::Process;
-use crate::proc_create::raw::ErtsPSD;
 use crate::{ErtsThrPrgrLaterOp, Pid, ProcRef, Signal, psflg};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
-use arinsal_term::{ProcessHeap, Term};
+use arinsal_term::{LiteralAreas, ProcessHeap, Term};
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicPtr;
 
 /// The receiver's young heap that `erts_alloc_message_heap_state` reserved a message on, with
 /// the MAIN lock the call took (`*plp |= ERTS_PROC_LOCK_MAIN`). The caller copies the message
@@ -17,21 +15,65 @@ use std::sync::atomic::AtomicPtr;
 /// of `erts_send_message`).
 pub(in crate::process) struct OnHeap<'p> {
     c_p: *mut Process,
+    hp: *mut u64,
     _main: Option<crate::MainLock<'p>>,
 }
 
 impl OnHeap<'_> {
-    /// `HEAP_TOP(pp)` and `pp`'s PSD, for the copy and `erts_adjust_memory_break`.
     #[inline(always)]
-    pub(in crate::process) fn heap_psd(&mut self) -> (&mut ProcessHeap, &mut AtomicPtr<ErtsPSD>) {
+    fn heap(&mut self) -> &mut ProcessHeap {
         // SAFETY: MAIN is held, by this value or by the sender when it is the receiver, for as
-        // long as `self` is mutably borrowed; the heap and the PSD slot are disjoint fields.
-        unsafe {
-            (
-                &mut (*self.c_p).heap,
-                &mut *crate::Process::psd_at(self.c_p),
-            )
-        }
+        // long as `self` is mutably borrowed.
+        unsafe { &mut (*self.c_p).heap }
+    }
+
+    /// Copy the message and sequential-trace token at the cursor returned by heap allocation.
+    // Port of erts/emulator/beam/erl_message.c:815-821,857-863 (erts_send_message), OTP-29.1.1.
+    pub(in crate::process) fn copy_message(
+        &mut self,
+        message: &mut MessageNode,
+        value: Term,
+        words: usize,
+        token: Term,
+        token_words: usize,
+        literals: &LiteralAreas,
+    ) {
+        let mut hp = self.hp;
+        let heap = self.heap();
+        // SAFETY: the caller measured both live terms, and allocation reserved their total
+        // size on the receiver's young heap under MAIN.
+        let (value, token) = unsafe {
+            let value =
+                arinsal_term::raw::copy_struct_litopt_at(value, words, &mut hp, heap, literals);
+            let token = arinsal_term::raw::copy_struct_at(token, token_words, &mut hp, heap);
+            (value, token)
+        };
+        let message = message.message_words_mut();
+        message.term = value;
+        message.set_token(token);
+    }
+
+    /// Build in the reserved block and release unused words.
+    pub(in crate::process) fn build<R>(
+        &mut self,
+        words: usize,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
+    ) -> R {
+        let hp = self.hp;
+        // SAFETY: allocation advanced the young heap top by words, and MAIN is still held.
+        unsafe { MessageHeapBuilder::with_process_heap_at(self.heap(), hp, words, build) }
+    }
+
+    /// Initialize the message factory from the reserved block and undo it on failure.
+    // Port of erts/emulator/beam/erl_message.c:1248-1277 (erts_factory_message_create), OTP-29.1.1.
+    pub(in crate::process) fn build_factory<R>(
+        &mut self,
+        words: usize,
+        build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<R>,
+    ) -> Option<R> {
+        let hp = self.hp;
+        // SAFETY: allocation advanced the young heap top by words, and MAIN is still held.
+        unsafe { MessageHeapBuilder::with_process_factory(self.heap(), hp, words, build) }
     }
 }
 
@@ -47,28 +89,36 @@ pub(in crate::process) fn erts_alloc_message_heap_state<'p>(
     current: Option<*mut Process>,
     state: &mut u32,
     words: usize,
-) -> Option<OnHeap<'p>> {
+) -> Option<(OnHeap<'p>, MessageNode)> {
     if *state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) != 0 {
         return None;
     }
-    let mut on_heap = match current {
-        Some(c_p) => OnHeap { c_p, _main: None },
+    let (c_p, main) = match current {
+        Some(c_p) => (c_p, None),
         None => {
             let main = receiver.try_lock_main()?;
             *state = receiver
                 .proc_state()
                 .load(std::sync::atomic::Ordering::Relaxed);
-            OnHeap {
-                c_p: receiver.ptr().task_ptr(),
-                _main: Some(main),
-            }
+            (receiver.ptr().task_ptr(), Some(main))
         }
+    };
+    let mut on_heap = OnHeap {
+        c_p,
+        hp: std::ptr::null_mut(),
+        _main: main,
     };
     // `in_message_fragment` after `erts_proc_unlock(pp, ERTS_PROC_LOCK_MAIN)`: dropping
     // `on_heap` releases a MAIN this call took.
-    let (heap, _) = on_heap.heap_psd();
-    erts_try_alloc_message_on_heap_fields(heap, *state & !psflg::OFF_HEAP_MSGQ, words)
-        .then_some(on_heap)
+    let heap = on_heap.heap();
+    if !erts_try_alloc_message_on_heap_fields(heap, *state & !psflg::OFF_HEAP_MSGQ, words) {
+        return None;
+    }
+    let hp = arinsal_term::raw::heap_only_alloc(&mut heap.abi.htop, words);
+    let message = crate::erts_alloc_message(0);
+    crate::trace_bp::adjust_memory_break(&mut heap.abi.psd, -(words as i64));
+    on_heap.hp = hp;
+    Some((on_heap, message))
 }
 
 impl super::Message {
@@ -124,11 +174,7 @@ fn change_off_heap_msgq(data: *mut ()) {
     let data = NonNull::new(data.cast::<ErtsChangeOffHeapMessageQueue>()).expect("later op data");
     // SAFETY: only the scheduled operation uses this allocation, which its caller initialized.
     let pid = Pid::from_term(unsafe { data.as_ref().pid }).expect("internal pid");
-    let _ = crate::erts_proc_sig_send_from(
-        Term::atom(arinsal_term::atoms::SYSTEM),
-        pid,
-        Signal::MoveMsgqOffHeap(None),
-    );
+    crate::process::sig_queue::adj_msgq::erts_proc_sig_send_move_msgq_off_heap(pid);
     erts_free(ErtsAlcType::MSGQ_CHNG, data.cast());
 }
 

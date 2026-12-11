@@ -238,8 +238,8 @@ pub fn internal_salted_hash(term: Term, salt: u64) -> u64 {
                 TermKind::Map => {
                     // Port of the map branch in make_internal_hash,
                     // erts/emulator/beam/erl_term_hashing.c:1899-1979, OTP-29.1.1.
-                    let header = term.header().unwrap();
-                    let kind = (header >> 6) & 3;
+                    let header = crate::Header::from_bits(term.header().unwrap());
+                    let kind = header.map_kind();
                     if kind == 2 || kind == 3 {
                         state.alpha(if kind == 2 { 9 } else { 10 });
                         state.beta(crate::hamt::len(term) as u64);

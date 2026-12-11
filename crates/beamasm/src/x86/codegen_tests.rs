@@ -15,6 +15,7 @@ use super::jdump::{
     TEST_FUNCTION_POINTER, erts_dump_of, erts_to_arinsal, full_dump_blocks, gnu_as,
     matches_with_global_jumps, matches_with_global_jumps_at, module_code_lines,
 };
+use crate::common::args::ArgLabel;
 use crate::common::args::ArgVal;
 
 fn atom_word(name: &str) -> u64 {
@@ -318,8 +319,11 @@ fn patches_reach_the_generated_code() {
     let file = crate::common::raw::TestBeamFile::from_file(file);
     let mut m =
         BeamModuleAssembler::new_module_with_logger(&ga, 3, 1, None, file.beam_file_ref(), None);
-    assert_eq!(m.lambda_trampoline(0), m.resolve_beam_label(2));
-    assert!(m.lambda_trampoline(1) != m.resolve_beam_label(2));
+    assert_eq!(
+        m.lambda_trampoline(0),
+        m.resolve_beam_label(ArgLabel::new(2))
+    );
+    assert!(m.lambda_trampoline(1) != m.resolve_beam_label(ArgLabel::new(2)));
     m.emit_i_func_label(ArgVal::label(1));
     m.emit_i_func_info(
         ArgVal::word(1),

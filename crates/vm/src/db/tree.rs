@@ -564,16 +564,19 @@ pub(super) fn db_put_tree(
 
 /// One tree root of `db_print`: without `TREE_DEBUG` erts prints the object count only.
 // Port of erts/emulator/beam/erl_db_tree.c (db_print_tree_common), OTP-29.1.1.
-pub(super) fn db_print_tree_common(out: &mut Vec<u8>, _show: bool, tb: &TableReadGuard<'_>) {
-    use std::io::Write;
+pub(super) fn db_print_tree_common(
+    to: &mut dyn std::io::Write,
+    _show: bool,
+    tb: &TableReadGuard<'_>,
+) {
     let elements = tb.counters().read_approx(NITEMS_COUNTER_ID);
-    let _ = writeln!(out, "Ordered set (AVL tree), Elements: {}", elements as i32);
+    crate::erl_printf::erts_println!(to, "Ordered set (AVL tree), Elements: {}", elements as i32);
 }
 
 /// `db_print` of `db_tree`.
 // Port of erts/emulator/beam/erl_db_tree.c (db_print_tree), OTP-29.1.1.
-pub(super) fn db_print_tree(out: &mut Vec<u8>, show: bool, tb: &TableReadGuard<'_>) {
-    db_print_tree_common(out, show, tb);
+pub(super) fn db_print_tree(to: &mut dyn std::io::Write, show: bool, tb: &TableReadGuard<'_>) {
+    db_print_tree_common(to, show, tb);
 }
 
 /// `db_lookup_dbterm` of `db_tree`: the update slot in the root under the table write lock.

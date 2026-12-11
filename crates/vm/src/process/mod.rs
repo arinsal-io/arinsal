@@ -2,7 +2,6 @@
 
 use crate::{Config, Event, Pid, Scheduler, Signal};
 use crate::{Process, Vm, VmError};
-use arinsal_beamasm::SchedulerRegisters;
 
 /// erts' `Process *c_p`: the running VM process, with whole-struct provenance.
 // Port of erts/emulator/beam/erl_process.h (`Process *c_p`), OTP-29.1.1.
@@ -21,7 +20,7 @@ mod gc_roots;
 #[cfg(test)]
 mod layout_tests;
 mod links;
-pub(crate) use links::erts_proc_sig_send_unlink;
+pub(crate) use links::{erts_proc_sig_send_unlink, erts_proc_sig_send_unlink_ack};
 pub(crate) mod max_heap;
 mod message;
 mod message_queue;

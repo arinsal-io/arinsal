@@ -120,15 +120,6 @@ pub(crate) fn schedule_in(
         esdp.erts_proc_reductions_executed(psflg::usr_prio(state) as usize, reds as u32, actual);
     }
     raw::receive_timeout_schedule_in(c_p, state);
-    // Port of erts/emulator/beam/erl_process.c:10440-10470 (erts_schedule: `return p` to
-    // process_main) and jit/x86/process_main.cpp:265-312 (`jmp c_p->i`), OTP-29.1.1:
-    // the generated process_main jumps to `c_p->i` next, so the resume is set up here;
-    // on a dirty scheduler `erts_execute_dirty_system_task` runs the job.
-    if !dirty {
-        crate::erts_sched_registers(esdp).registers.with(|reg| {
-            super::executor_run::schedule_in_native(esdp, reg, crate::proc_create::raw::psd(c_p))
-        });
-    }
     true
 }
 

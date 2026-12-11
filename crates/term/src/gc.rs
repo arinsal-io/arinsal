@@ -7,14 +7,14 @@
 //! sweep copies both heaps into a new young heap. Stack frame pointers into the
 //! current stack block are rebased; code pointers and CATCH words remain intact.
 
-use crate::hamt::{boxed_object_words, boxed_term_range};
+use crate::hamt::{boxed_object_words, boxed_term_range, child_range};
 use crate::message::{erts_foreach_sig_privqs, erts_heap_altact_from_mut, erts_msg_mut};
 use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::raw::heap_words::{heap_alloc, heap_free, heap_realloc, move_stack};
 use crate::raw::{copy_words, load, store};
 use crate::{
-    ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, FUN, HEAP_BITS, HeapAlloc, MAP, MagicBin, Node,
-    ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout, s_reserved,
+    ARITY, ErtsFrameLayout, ErtsSignalPrivQueues, HEAP_BITS, Header, HeapAlloc, MAP, MagicBin,
+    Node, ProcessHeap, RECORD, SUB_BITS, StackWord, Term, erts_frame_layout, s_reserved,
 };
 use arinsal_alloc::typed::ErtsAlcType;
 use std::sync::atomic::Ordering;
@@ -153,15 +153,15 @@ pub struct GcStats {
     /// Time spent in collection, in nanoseconds.
     pub nanoseconds: u64,
     /// Reductions erts charges the process for the collection (`gc_cost`).
-    pub reductions: u32,
+    pub reductions: i32,
 }
 
 /// Reductions charged for a collection that moved `moved_live_words` live words and, when the
 /// young heap was resized, `resize_moved_words` more.
 // Port of erts/emulator/beam/erl_gc.c, gc_cost, OTP-29.1.1.
-pub fn gc_cost(moved_live_words: usize, resize_moved_words: usize) -> u32 {
+pub fn gc_cost(moved_live_words: usize, resize_moved_words: usize) -> i32 {
     let reds = moved_live_words / 10 + resize_moved_words / 100;
-    u32::try_from(reds.clamp(1, i32::MAX as usize)).unwrap_or(i32::MAX as u32)
+    i32::try_from(reds.max(1)).unwrap_or(i32::MAX)
 }
 
 /// Heap allocator that places every object in the process's message-buffer fragments.
@@ -255,13 +255,13 @@ fn move_cons(source: usize, car: u64, top: &mut HeapTop) -> u64 {
 
 // Port of erts/emulator/beam/erl_gc.h:63-95 (move_boxed), OTP-29.1.1.
 #[inline(always)]
-fn move_boxed(source: usize, header: u64, top: &mut HeapTop) -> (u64, usize) {
+fn move_boxed(source: usize, header: Header, top: &mut HeapTop) -> (u64, usize) {
     let words = crate::raw::boxed_words(header, source);
     let destination = top.at;
     debug_assert!(destination <= top.end && (top.end - destination) / 8 >= words);
     // `make_boxed(htop) = (Uint)htop + TAG_PRIMARY_BOXED` (erl_term.h:199).
     let moved = destination.wrapping_add(2) as u64;
-    store(destination, header);
+    store(destination, header.bits());
     store(source, moved);
     // `while (nelts--) *htop++ = *ptr++;`: objects are a few words, copied inline.
     let mut at = 8;
@@ -273,20 +273,10 @@ fn move_boxed(source: usize, header: u64, top: &mut HeapTop) -> (u64, usize) {
     (moved, words)
 }
 
-// Port of erts/emulator/beam/erl_term.h:310-313 (thing_arityval), OTP-29.1.1.
-#[inline(always)]
-fn thing_arityval(header: u64) -> usize {
-    match header & 63 {
-        MAP => ((header >> 8) & 255) as usize,
-        FUN => 1,
-        _ => (header >> 6) as usize,
-    }
-}
-
 // Port of erts/emulator/beam/erl_bits.h:522-539 (erl_sub_bits_update_moved), OTP-29.1.1.
 #[inline(always)]
 fn sub_bits_update_moved(sub_bits: usize, orig: u64) {
-    let ptr = (orig & !7) as usize;
+    let ptr = usize::try_from(orig & !7).unwrap();
     if load(ptr) & 63 == HEAP_BITS {
         store(sub_bits + 8, (ptr + 16) as u64 | (load(sub_bits + 8) & 3));
     }
@@ -298,7 +288,7 @@ fn sub_bits_update_moved(sub_bits: usize, orig: u64) {
 pub(crate) fn release_off_heap_chain(mut head: usize) {
     while head != 0 {
         let ptr = head as *const u64;
-        let next = crate::heap::load(ptr.wrapping_add(2)) as usize;
+        let next = usize::try_from(crate::heap::load(ptr.wrapping_add(2))).unwrap();
         release_off_heap_node(head);
         head = next;
     }
@@ -455,7 +445,7 @@ impl Copier<'_> {
         n_htop: &mut HeapTop,
         old_htop: &mut HeapTop,
     ) -> Option<u64> {
-        let address = (gval - 1) as usize;
+        let address = usize::try_from(gval - 1).unwrap();
         let car = load(address);
         if car == crate::THE_NON_VALUE {
             Some(load(address + 8))
@@ -477,15 +467,15 @@ impl Copier<'_> {
         n_htop: &mut HeapTop,
         old_htop: &mut HeapTop,
     ) -> Option<u64> {
-        let address = (gval - 2) as usize;
+        let address = usize::try_from(gval - 2).unwrap();
         let header = load(address);
         if header & 3 != 0 {
             Some(header)
         } else if MATURE && self.mature.contains(address) {
-            Some(move_boxed(address, header, old_htop).0)
+            Some(move_boxed(address, Header::from_bits(header), old_htop).0)
         } else if self.in_young_gen(address) {
             let top = if INTO_OLD { old_htop } else { n_htop };
-            Some(move_boxed(address, header, top).0)
+            Some(move_boxed(address, Header::from_bits(header), top).0)
         } else {
             None
         }
@@ -503,7 +493,7 @@ impl Copier<'_> {
             debug_assert!(at < end);
             let val = load(at);
             if val & 3 == 0 {
-                let (_, object_words) = move_boxed(at, val, &mut n_htop);
+                let (_, object_words) = move_boxed(at, Header::from_bits(val), &mut n_htop);
                 at += object_words * 8;
             } else {
                 move_cons(at, val, &mut n_htop);
@@ -527,7 +517,7 @@ impl Copier<'_> {
             // matching erts's switch lowering, with IMMED1 (0b11) and LIST (0b01) on bit 0 = 1.
             if gval & 1 != 0 {
                 if gval & 2 == 0 {
-                    let address = (gval - 1) as usize;
+                    let address = usize::try_from(gval - 1).unwrap();
                     let car = load(address);
                     if car == crate::THE_NON_VALUE {
                         store(n_hp, load(address + 8));
@@ -541,15 +531,18 @@ impl Copier<'_> {
                     self.verify_swept_term(Term(load(n_hp)));
                 }
             } else if gval & 2 != 0 {
-                let address = (gval - 2) as usize;
+                let address = usize::try_from(gval - 2).unwrap();
                 let header = load(address);
                 if header & 3 != 0 {
                     store(n_hp, header);
                 } else if MATURE && self.mature.contains(address) {
-                    store(n_hp, move_boxed(address, header, &mut old_htop).0);
+                    store(
+                        n_hp,
+                        move_boxed(address, Header::from_bits(header), &mut old_htop).0,
+                    );
                 } else if self.in_young_gen(address) {
                     let top = if INTO_OLD { &mut old_htop } else { &mut n_htop };
-                    store(n_hp, move_boxed(address, header, top).0);
+                    store(n_hp, move_boxed(address, Header::from_bits(header), top).0);
                 }
                 #[cfg(debug_assertions)]
                 self.verify_swept_term(Term(load(n_hp)));
@@ -565,7 +558,7 @@ impl Copier<'_> {
                     #[cfg(debug_assertions)]
                     self.verify_swept_term(Term(load(n_hp + 32)));
                 }
-                n_hp += thing_arityval(gval) * 8;
+                n_hp += Header::from_bits(gval).header_arity() * 8;
             }
             n_hp += 8;
         }
@@ -624,13 +617,13 @@ impl Copier<'_> {
         // walk links through `prev` as erts does; both heads are only accessed through these.
         let first = (&raw mut to.abi.off_heap.first).cast::<u64>();
         let mut prev = first;
-        let mut ptr = load(first) as usize;
+        let mut ptr = usize::try_from(load(first)).unwrap();
         // The first part of the list resides on the (old) new heap: keep if moved, else deref.
         while ptr != 0 {
             let thing = load(ptr as *const u64);
             if thing & 3 == 2 {
                 debug_assert!(!oheap.contains(ptr));
-                ptr = (thing & !3) as usize;
+                ptr = usize::try_from(thing & !3).unwrap();
                 store(prev, ptr as u64);
                 let overhead = off_heap_node_overhead_words(ptr);
                 if oheap.contains(ptr) {
@@ -639,14 +632,14 @@ impl Copier<'_> {
                     bin_vheap += overhead;
                 }
                 prev = (ptr as *mut u64).wrapping_add(2);
-                ptr = load(prev) as usize;
+                ptr = usize::try_from(load(prev)).unwrap();
             } else if oheap.contains(ptr) {
                 // The rest of the list resides on the old heap and needs no attention
                 // during a minor gc.
                 break;
             } else {
                 release_off_heap_node(ptr);
-                ptr = load((ptr as *const u64).wrapping_add(2)) as usize;
+                ptr = usize::try_from(load((ptr as *const u64).wrapping_add(2))).unwrap();
                 store(prev, ptr as u64);
             }
         }
@@ -659,14 +652,14 @@ impl Copier<'_> {
         let mut shrink_unresolved_end = 0usize;
         let wrt_bins = (&raw mut to.abi.wrt_bins).cast::<u64>();
         let mut prev = wrt_bins;
-        let mut br = load(wrt_bins) as usize;
+        let mut br = usize::try_from(load(wrt_bins)).unwrap();
         while br != 0 {
             let refc_binary = load((br as *const u64).wrapping_add(1)) as *mut u64;
             let thing = load(br as *const u64);
             let on_old_heap;
             if thing & 3 == 2 {
                 debug_assert!(!oheap.contains(br));
-                br = (thing & !3) as usize;
+                br = usize::try_from(thing & !3).unwrap();
                 store(prev, br as u64);
                 let overhead = off_heap_node_overhead_words(br);
                 on_old_heap = oheap.contains(br);
@@ -679,7 +672,7 @@ impl Copier<'_> {
                 on_old_heap = oheap.contains(br);
                 if !on_old_heap {
                     release_off_heap_node(br);
-                    br = load((br as *const u64).wrapping_add(2)) as usize;
+                    br = usize::try_from(load((br as *const u64).wrapping_add(2))).unwrap();
                     store(prev, br as u64);
                     continue;
                 }
@@ -698,8 +691,8 @@ impl Copier<'_> {
                         shrink_unresolved_end = br;
                     }
                 } else {
-                    let orig_size = load(refc_binary.wrapping_add(3)) as usize;
-                    let used_size = load(refc_binary.wrapping_add(1)) as usize;
+                    let orig_size = usize::try_from(load(refc_binary.wrapping_add(3))).unwrap();
+                    let used_size = usize::try_from(load(refc_binary.wrapping_add(1))).unwrap();
                     // Allocators are 8-byte aligned: shrinking by less has no real effect.
                     if orig_size - used_size >= 8 {
                         if shrink_unresolved_end != 0 {
@@ -714,7 +707,7 @@ impl Copier<'_> {
                     }
                 }
                 prev = (br as *mut u64).wrapping_add(2);
-                br = load(prev) as usize;
+                br = usize::try_from(load(prev)).unwrap();
             } else {
                 // Emasculated: move to the regular off-heap list.
                 let next = load((br as *const u64).wrapping_add(2));
@@ -729,7 +722,7 @@ impl Copier<'_> {
                         insert_old_here = br_next;
                     }
                 }
-                br = next as usize;
+                br = usize::try_from(next).unwrap();
                 store(prev, next);
             }
         }
@@ -745,10 +738,10 @@ impl Copier<'_> {
             } else {
                 0
             };
-            let mut br = load(wrt_bins) as usize;
+            let mut br = usize::try_from(load(wrt_bins)).unwrap();
             while br != shrink_unresolved_end {
                 shrink_writable_binary(br, leave_unused);
-                br = load((br as *const u64).wrapping_add(2)) as usize;
+                br = usize::try_from(load((br as *const u64).wrapping_add(2))).unwrap();
             }
         }
 
@@ -778,8 +771,8 @@ const ERTS_INACT_WR_PB_LEAVE_PERCENTAGE: usize = 10;
 fn shrink_writable_binary(br: usize, leave_unused: usize) {
     let val = (br as *mut u64).wrapping_add(1);
     let binary = crate::heap::load(val) as *const u64;
-    let orig_size = crate::heap::load(binary.wrapping_add(3)) as usize;
-    let mut new_size = crate::heap::load(binary.wrapping_add(1)) as usize;
+    let orig_size = usize::try_from(crate::heap::load(binary.wrapping_add(3))).unwrap();
+    let mut new_size = usize::try_from(crate::heap::load(binary.wrapping_add(1))).unwrap();
     debug_assert!(orig_size >= new_size);
     new_size += (new_size * leave_unused) / 100;
     // Allocators are 8-byte aligned: shrinking by less than 8 bytes has no real effect.
@@ -897,12 +890,12 @@ impl ProcessHeap {
             let mut node = self.abi.off_heap.first;
             while node != 0 {
                 last = node;
-                node = load(node + 16) as usize;
+                node = usize::try_from(load(node + 16)).unwrap();
             }
             while literal_off_heap != 0 {
                 let header = load(literal_off_heap);
                 if header & 3 != 0 {
-                    let moved = (header & !7) as usize;
+                    let moved = usize::try_from(header & !7).unwrap();
                     retain_literal_off_heap_node(moved);
                     if last == 0 {
                         self.abi.off_heap.first = moved;
@@ -911,7 +904,7 @@ impl ProcessHeap {
                     }
                     last = moved;
                 }
-                literal_off_heap = load(literal_off_heap + 16) as usize;
+                literal_off_heap = usize::try_from(load(literal_off_heap + 16)).unwrap();
             }
             if last != 0 {
                 store(last + 16, 0);
@@ -1082,10 +1075,14 @@ impl ProcessHeap {
                         (
                             word,
                             Some(*base.add(index + 4)),
-                            Some(boxed_object_words(word, base.add(index))),
+                            Some(boxed_object_words(Header::from_bits(word), base.add(index))),
                         )
                     } else if kind != ARITY && kind != RECORD {
-                        (word, None, Some(boxed_object_words(word, base.add(index))))
+                        (
+                            word,
+                            None,
+                            Some(boxed_object_words(Header::from_bits(word), base.add(index))),
+                        )
                     } else {
                         (word, None, None)
                     }
@@ -1133,7 +1130,7 @@ impl ProcessHeap {
         if !term.is_pointer() {
             return false;
         }
-        let address = (term.bits() & !7) as usize;
+        let address = usize::try_from(term.bits() & !7).unwrap();
         self.in_young_or_old_heap(address) || self.in_heap_frag_area(address)
     }
 
@@ -1181,11 +1178,12 @@ impl ProcessHeap {
         }
         let start = self.abi.abandoned_heap as usize;
         let used = if self.has_flag(crate::pflags::F_ABANDONED_HEAP_USE) {
-            load(start + (self.abi.heap_sz - 1) * size_of::<u64>()) as usize
+            usize::try_from(load(start + (self.abi.heap_sz - 1) * size_of::<u64>())).unwrap()
         } else {
             self.abi.heap_sz
         };
-        let high_water = (load(self.abi.hend as usize) as usize - start) / size_of::<u64>();
+        let high_water = usize::try_from(load(self.abi.hend as usize)).unwrap();
+        let high_water = (high_water - start) / size_of::<u64>();
         Some(AbandonedHeap {
             start,
             used,
@@ -1242,14 +1240,13 @@ impl ProcessHeap {
             for i in 0..stack {
                 let slot_addr = stack_move.old_start + i * 8;
                 let val = load(slot_addr);
-                let val = if crate::is_cp(val)
-                    && slot_addr < val as usize
-                    && (val as usize) < stack_move.old_end
-                {
-                    rebase_address(val as usize, stack_move) as u64
-                } else {
-                    val
-                };
+                let address = usize::try_from(val).unwrap();
+                let val =
+                    if crate::is_cp(val) && slot_addr < address && address < stack_move.old_end {
+                        rebase_address(address, stack_move) as u64
+                    } else {
+                        val
+                    };
                 store(stack_move.new_start + i * 8, val);
             }
             self.abi
@@ -1402,7 +1399,7 @@ impl ProcessHeap {
         if !term.is_pointer() {
             return false;
         }
-        let address = (term.0 & !7) as usize;
+        let address = usize::try_from(term.0 & !7).unwrap();
         self.abi.old_heap as usize <= address && address < self.abi.old_htop as usize
     }
 
@@ -1420,11 +1417,12 @@ impl ProcessHeap {
             } else {
                 // SAFETY: A header begins a complete boxed object.
                 unsafe {
-                    let words = boxed_object_words(first, ptr);
-                    let first_child = if first & 63 == MAP {
-                        if (first >> 6) & 3 == 1 { 1 } else { 2 }
+                    let header = Header::from_bits(first);
+                    let words = boxed_object_words(header, ptr);
+                    let first_child = if header.thing_subtag() == MAP {
+                        child_range(header, words).start
                     } else {
-                        boxed_term_range(first, ptr).start
+                        boxed_term_range(header, ptr).start
                     };
                     (first_child, words)
                 }
@@ -1433,7 +1431,7 @@ impl ProcessHeap {
                 // SAFETY: The range selects initialized tagged term fields.
                 let word = unsafe { *ptr.add(offset) };
                 if word & 3 == 1 || word & 3 == 2 {
-                    let address = (word & !7) as usize;
+                    let address = usize::try_from(word & !7).unwrap();
                     if address >= young_start && address < young_end
                         || self.in_heap_frag_area(address)
                     {
@@ -1788,21 +1786,21 @@ impl ProcessHeap {
                 for i in 0..stack {
                     let slot_addr = stack_move.old_start + i * 8;
                     let val = load(slot_addr);
-                    let val = if crate::is_cp(val)
-                        && slot_addr < val as usize
-                        && (val as usize) < stack_move.old_end
-                    {
-                        rebase_address(val as usize, stack_move) as u64
-                    } else {
-                        val
-                    };
+                    let address = usize::try_from(val).unwrap();
+                    let val =
+                        if crate::is_cp(val) && slot_addr < address && address < stack_move.old_end
+                        {
+                            rebase_address(address, stack_move) as u64
+                        } else {
+                            val
+                        };
                     store(stack_move.new_start + i * 8, val);
                 }
                 self.abi
                     .set_frame_pointer(offset_frame_pointer(self.abi.frame_pointer(), stack_move));
             }
             self.abi.stop = to_stop;
-            let promoted = ((copier.old_htop.at - tenured_from) / 8) as u64;
+            let promoted = (copier.old_htop.at - tenured_from) / 8;
             (to_htop, promoted)
         };
         self.abi.abandoned_heap = std::ptr::null_mut();
@@ -1830,7 +1828,7 @@ impl ProcessHeap {
         // erts resize_new_heap offsets the on-heap queue with the rest of the root set.
         let adjusted = self.adjust_young_heap(major, min_free, roots, extra);
         // erl_gc.c:1506/1952: `size_after` includes the moved message data.
-        let copied = (self.htop_index() + self.abi.mbuf_sz) as u64;
+        let copied = self.htop_index() + self.abi.mbuf_sz;
         #[cfg(debug_assertions)]
         {
             self.verify_stack_words();
@@ -1844,16 +1842,18 @@ impl ProcessHeap {
             collections: 1,
             minor_collections: u64::from(!major),
             major_collections: u64::from(major),
-            words_copied: copied,
-            words_promoted: promoted,
-            words_reclaimed: size_before.saturating_sub((copied + promoted) as usize) as u64,
-            nanoseconds: start.map_or(0, |start| start.elapsed().as_nanos() as u64),
+            words_copied: copied as u64,
+            words_promoted: promoted as u64,
+            words_reclaimed: size_before.saturating_sub(copied + promoted) as u64,
+            nanoseconds: start.map_or(0, |start| {
+                u64::try_from(start.elapsed().as_nanos()).unwrap()
+            }),
             // Port of erl_gc.c (`minor_collection`, `major_collection`) `gc_cost(size_after,
             // adjust_size)`, OTP-29.1.1: a minor collection counts what it tenured as well,
             // and a resized heap adds its used words.
             reductions: gc_cost(
-                copied as usize + if major { 0 } else { promoted as usize },
-                if adjusted { copied as usize } else { 0 },
+                copied + if major { 0 } else { promoted },
+                if adjusted { copied } else { 0 },
             ),
         };
         crate::validate::check_heap_bits_if_active(self, "after collection");
@@ -2154,8 +2154,9 @@ impl ProcessHeap {
             if val & 3 != 0 || matches!(val & 63, ARITY | RECORD) {
                 continue;
             }
-            let mut raw = thing_arityval(val);
-            if val & 63 == SUB_BITS {
+            let header = Header::from_bits(val);
+            let mut raw = header.header_arity();
+            if header.thing_subtag() == SUB_BITS {
                 raw -= 1; // The final word (orig) is a term slot.
             }
             copy_words(block.as_ptr().wrapping_add(i) as usize, hp + 8, raw);
@@ -2273,7 +2274,7 @@ impl ProcessHeap {
                     fp >= stack_start && fp < stack_end && crate::is_cp(fp as u64),
                     "frame pointer {fp:#x} outside live stack [{stack_start:#x}, {stack_end:#x})"
                 );
-                let next_fp = load(fp) as usize;
+                let next_fp = usize::try_from(load(fp)).unwrap();
                 assert!(
                     next_fp == 0 || (next_fp > fp && next_fp < stack_end),
                     "saved frame pointer {next_fp:#x} at {fp:#x} breaks FP_RA chain"
@@ -2304,7 +2305,7 @@ impl ProcessHeap {
 
 // Port of erts/emulator/beam/erl_gc.c (erts_garbage_collect_literals, root loop), OTP-29.1.1.
 fn evacuate_literal(word: u64, source: Area, top: &mut HeapTop) -> Option<u64> {
-    let address = (word & !7) as usize;
+    let address = usize::try_from(word & !7).unwrap();
     match word & 3 {
         1 => {
             let car = load(address);
@@ -2323,7 +2324,7 @@ fn evacuate_literal(word: u64, source: Area, top: &mut HeapTop) -> Option<u64> {
             } else {
                 source
                     .contains(address)
-                    .then(|| move_boxed(address, header, top).0)
+                    .then(|| move_boxed(address, Header::from_bits(header), top).0)
             }
         }
         _ => None,
@@ -2347,7 +2348,7 @@ fn sweep_literals(mut slot: usize, heap_end: Option<usize>, source: Area, top: &
                     store(slot + 32, moved);
                     sub_bits_update_moved(slot, moved);
                 }
-                slot += thing_arityval(word) * size_of::<u64>();
+                slot += Header::from_bits(word).header_arity() * size_of::<u64>();
             }
             _ => {}
         }
@@ -2373,7 +2374,7 @@ fn retain_literal_off_heap_node(node: usize) {
 // Port of erts/emulator/beam/erl_gc.h:101-119 (`follow_moved`), OTP-29.1.1.
 fn follow_moved_term(term: Term) -> Term {
     let word = term.word();
-    let pointer = (word & !7) as usize;
+    let pointer = usize::try_from(word & !7).unwrap();
     match word & 3 {
         1 if crate::raw::load(pointer) == Term::NON_VALUE.word() => {
             Term(crate::raw::load(pointer + 8))
@@ -2403,7 +2404,8 @@ fn follow_moved_objects(base: *mut u64, words: usize) {
             }
             3 => index += 1,
             _ => {
-                index += match word & 63 {
+                let header = Header::from_bits(word);
+                index += match header.thing_subtag() {
                     ARITY | RECORD => 1,
                     SUB_BITS => {
                         let orig = slot as usize + 32;
@@ -2412,9 +2414,9 @@ fn follow_moved_objects(base: *mut u64, words: usize) {
                             store(orig, moved);
                             sub_bits_update_moved(slot as usize, moved);
                         }
-                        1 + thing_arityval(word)
+                        1 + header.header_arity()
                     }
-                    _ => 1 + thing_arityval(word),
+                    _ => 1 + header.header_arity(),
                 }
             }
         }
@@ -2438,7 +2440,7 @@ fn move_one_frag(mut source: usize, words: usize, top: &mut HeapTop, off_heap: &
         let header = load(source);
         if header & 3 == 0 {
             let dest = top.at;
-            let (_, words) = move_boxed(source, header, top);
+            let (_, words) = move_boxed(source, Header::from_bits(header), top);
             if message_off_heap_header(header, dest) {
                 store(dest + 16, *off_heap as u64);
                 *off_heap = dest;
@@ -2669,7 +2671,7 @@ fn offset_word(word: u64, range: MoveRange) -> Option<u64> {
     if tag != 1 && tag != 2 {
         return None;
     }
-    let address = (word & !7) as usize;
+    let address = usize::try_from(word & !7).unwrap();
     if address >= range.old_start && address < range.old_end {
         let updated = range.new_start + (address - range.old_start);
         Some((updated as u64) | (word & 7))
@@ -2681,7 +2683,7 @@ fn offset_word(word: u64, range: MoveRange) -> Option<u64> {
 // Port of erts/emulator/beam/erl_gc.c:3366-3400 (offset_stack), OTP-29.1.1.
 #[inline]
 fn classify_stack_word(word: u64, stack_range: MoveRange) -> StackWord {
-    let address = word as usize;
+    let address = usize::try_from(word).unwrap();
     if crate::is_cp(word) && address >= stack_range.old_start && address < stack_range.old_end {
         return StackWord::FramePtr(address);
     }
@@ -2718,15 +2720,15 @@ pub fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
             3 => {}
             0 => {
                 if val & (63 & !crate::SHARED_SUBTAG) != ARITY && val & 63 != RECORD {
-                    let arity = thing_arityval(val);
+                    let arity = Header::from_bits(val).header_arity();
                     if message_off_heap_header(val, hp) {
                         let next = load(hp + 16);
-                        if area.contains(next as usize) {
+                        if area.contains(usize::try_from(next).unwrap()) {
                             store(hp + 16, next.wrapping_add(offs));
                         }
                     } else if val & 63 == SUB_BITS {
                         let orig = load(hp + 32);
-                        if area.contains((orig & !7) as usize) {
+                        if area.contains(usize::try_from(orig & !7).unwrap()) {
                             let moved = orig.wrapping_add(offs);
                             store(hp + 32, moved);
                             sub_bits_update_moved(hp, moved);
@@ -2737,7 +2739,7 @@ pub fn offset_heap(base: *mut u64, mut words: usize, range: MoveRange) {
                 }
             }
             _ => {
-                if area.contains((val & !7) as usize) {
+                if area.contains(usize::try_from(val & !7).unwrap()) {
                     store(hp, val.wrapping_add(offs));
                 }
             }
@@ -2872,6 +2874,7 @@ fn next_vheap_size(used: u64, current: u64, minimum: u64) -> u64 {
     let mut size = current;
     if used / 3 > size / 4 {
         loop {
+            // do_next_vheap_size assigns the floating-point product to Uint64, dropping its fraction.
             let grown = ((size as f64) * 1.618) as u64;
             if grown < size {
                 break;

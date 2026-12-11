@@ -99,9 +99,8 @@ impl BeamModuleAssembler {
 
         let (fail, fail_is_label) = match fail {
             ArgVal {
-                ty: Type::Label,
-                val: index,
-            } => (self.resolve_beam_label(index as u32), true),
+                ty: Type::Label, ..
+            } => (self.resolve_beam_label(fail.r#as()), true),
             ArgVal {
                 ty: Type::Immediate,
                 val: value,
@@ -138,9 +137,8 @@ impl BeamModuleAssembler {
 
         let fail_label = match fail {
             ArgVal {
-                ty: Type::Label,
-                val: index,
-            } => Some(self.resolve_beam_label(index as u32)),
+                ty: Type::Label, ..
+            } => Some(self.resolve_beam_label(fail.r#as())),
             ArgVal {
                 ty: Type::Immediate,
                 val: value,
@@ -310,22 +308,14 @@ impl BeamModuleAssembler {
     }
 
     fn resolve_arg_label(&self, value: ArgVal) -> Label {
-        let ArgVal {
-            ty: Type::Label,
-            val: index,
-        } = value
-        else {
-            unreachable!("select destination must be a label");
-        };
-        self.resolve_beam_label(index as u32)
+        self.resolve_beam_label(value.r#as())
     }
 
     fn resolve_optional_fail(&self, fail: ArgVal) -> Option<Label> {
         match fail {
             ArgVal {
-                ty: Type::Label,
-                val: index,
-            } => Some(self.resolve_beam_label(index as u32)),
+                ty: Type::Label, ..
+            } => Some(self.resolve_beam_label(fail.r#as())),
             ArgVal {
                 ty: Type::Immediate,
                 val: value,
@@ -500,7 +490,7 @@ mod tests {
             assembler.asm.emit(|e| e.nop());
         }
         for index in target_ids {
-            let label = assembler.resolve_beam_label(*index);
+            let label = assembler.resolve_beam_label(ArgVal::label(*index).r#as());
             assembler.asm.bind(label);
         }
         assembler.asm.a.bytes(Section::Code).to_vec()
@@ -892,7 +882,7 @@ mod tests {
                 bound.insert(fail);
                 bound.extend(target_ids.iter().copied());
                 for target in bound {
-                    let label = assembler.resolve_beam_label(target);
+                    let label = assembler.resolve_beam_label(ArgVal::label(target).r#as());
                     if assembler.asm.a.label_location(label).is_none() {
                         assembler.asm.bind(label);
                     }
@@ -918,7 +908,7 @@ mod tests {
                     .collect();
                 let expected_targets: Vec<_> = target_ids
                     .iter()
-                    .map(|target| assembler.resolve_beam_label(*target))
+                    .map(|target| assembler.resolve_beam_label(ArgVal::label(*target).r#as()))
                     .collect();
                 assert_eq!(relocation_targets, expected_targets);
                 compared += 1;

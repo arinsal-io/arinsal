@@ -97,15 +97,10 @@ const _: arinsal_term::raw::ErtsFunEntryGetOrMakeStubFn = erts_fun_entry_get_or_
 pub(crate) fn erts_dump_fun_entries(to: &mut impl std::io::Write) {
     let code_ix = crate::code_ix::erts_active_code_ix();
     for fe in table().objects(code_ix) {
-        let mut text = b"=fun\nModule: ".to_vec();
-        arinsal_arith::printf_term::erts_printf_t(
-            &mut text,
-            arinsal_term::Term::atom(fe.module),
-            -1,
-        );
-        let _ = to.write_all(&text);
+        crate::erl_printf::erts_printf_buf(to, b"=fun\nModule: ");
+        crate::erl_printf::erts_print_term(to, arinsal_term::Term::atom(fe.module), -1);
         // `%d` of the `int`-typed fields.
-        let _ = writeln!(
+        crate::erl_printf::erts_println!(
             to,
             "\nUniq: {}\nIndex: {}\nAddress: {:#018x}\nRefc: 1",
             fe.old_uniq as i32,

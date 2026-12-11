@@ -3,7 +3,7 @@
 
 use super::beam_asm::{NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP};
 use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
-use crate::common::args::Type;
+use crate::common::args::{ArgLabel, Type};
 use arinsal_a64::{
     buf::{CodeBuffer, Label},
     enc::{Cond, Gpr, Shift, Shifted, VecReg},
@@ -376,7 +376,7 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.mov_reg(Gpr::x(0), map));
         let key = self.source_reg_into(key, Gpr::x(17));
         self.code.emit(|e| e.mov_reg(Gpr::x(1), key));
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         if key_is_immediate {
             return self.emit_get_element_fragment_call(
                 self.ga(GlobalLabels::IGetMapElementShared),
@@ -400,7 +400,7 @@ impl BeamModuleAssembler {
         dst: ArgVal,
     ) {
         let fail = fail.val as u32;
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         // erts calls the shared fragment only for an immediate key (`Key.isImmed()`); any
         // other constant goes straight to the runtime lookup.
         if self.constant_word(key).is_some_and(|word| word & 3 == 3) {
@@ -522,7 +522,7 @@ impl BeamModuleAssembler {
                 self.code.bind(loop_label);
                 self.code
                     .emit(|e| e.subs_imm(Gpr::x(10), Gpr::x(10), 1, false));
-                let fail_label = self.label(fail);
+                let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
                 self.code.b_cond(Cond::Eq, fail_label);
                 self.code
                     .emit(|e| e.ldr_regoff(Gpr::x(12), Gpr::x(11), Gpr::x(10), 3));
@@ -554,9 +554,9 @@ impl BeamModuleAssembler {
         emit_leave_runtime(&mut self.code, 6, Update::X_REGS);
         self.code
             .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32));
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.cbz(ARG1, fail_label);
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.cbz(Gpr::x(0), fail_label);
         if can_inline {
             self.code.bind(done);
@@ -691,7 +691,7 @@ impl BeamModuleAssembler {
         });
         if fail != 0 {
             self.fragment_call(self.ga(GlobalLabels::UpdateMapExactGuardShared));
-            let fail_label = self.label(fail);
+            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.cbz(ARG1, fail_label);
         } else {
             self.fragment_call(self.ga(GlobalLabels::UpdateMapExactBodyShared));
@@ -721,7 +721,7 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.and_imm(Gpr::x(8), value, !0x40));
         self.code.emit(|e| e.cmp_imm(Gpr::x(8), ATOM_TAG, false));
         if fail != 0 {
-            let fail_label = self.label(fail);
+            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.b_cond(Cond::Ne, fail_label);
         } else {
             let badarg = self.code.new_label();
@@ -783,11 +783,11 @@ impl BeamModuleAssembler {
             self.code.bind(done);
             return;
         }
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.b_cond(Cond::Ne, fail_label);
         self.code.emit(|e| e.and_imm(Gpr::x(10), Gpr::x(9), !0x40));
         self.code.emit(|e| e.cmp_imm(Gpr::x(10), ATOM_TAG, false));
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.b_cond(Cond::Ne, fail_label);
         let shifted = arinsal_a64::enc::Shifted {
             reg: Gpr::x(9),

@@ -5,6 +5,8 @@
 
 use std::io::Write;
 
+use crate::erl_printf::{erts_print, erts_printf_buf, erts_println, erts_putc};
+
 /// `info(to, to_arg)`: general system information.
 // Port of erts/emulator/beam/break.c (info), OTP-29.1.1.
 pub(crate) fn info(to: &mut impl Write) {
@@ -23,9 +25,9 @@ pub(crate) fn info(to: &mut impl Write) {
 /// `erts_memory(&to, to_arg, NULL, THE_NON_VALUE)`: the `=memory` section, every kind.
 // Port of erts/emulator/beam/erl_alloc.c (erts_memory, the print_to_p branch), OTP-29.1.1.
 fn erts_memory(to: &mut impl Write) {
-    let _ = to.write_all(b"=memory\n");
+    erts_printf_buf(to, b"=memory\n");
     for (name, bytes) in crate::natives::erl_alloc::memory_values() {
-        let _ = writeln!(to, "{name}: {bytes}");
+        erts_println!(to, "{name}: {bytes}");
     }
 }
 
@@ -60,8 +62,8 @@ pub(crate) fn loaded(to: &mut impl Write) {
         cur += code_size(modp.curr());
         old += code_size(modp.old());
     }
-    let _ = writeln!(to, "Current code: {cur}");
-    let _ = writeln!(to, "Old code: {old}");
+    erts_println!(to, "Current code: {cur}");
+    erts_println!(to, "Old code: {old}");
 
     // "Print one line per module."
     for modp in crate::module::modules(code_ix) {
@@ -71,23 +73,23 @@ pub(crate) fn loaded(to: &mut impl Write) {
         let name = crate::erl_printf::printf_t(arinsal_term::Term::atom(modp.module), -1);
         if !crash_dumping {
             // "Interactive dump; keep it brief."
-            let _ = to.write_all(&name);
-            let _ = write!(to, " {}", code_size(modp.curr()));
+            erts_printf_buf(to, &name);
+            erts_print!(to, " {}", code_size(modp.curr()));
             if code_length(modp.old()) != 0 {
-                let _ = write!(to, " ({} old)", code_size(modp.old()));
+                erts_print!(to, " ({} old)", code_size(modp.old()));
             }
-            let _ = to.write_all(b"\n");
+            erts_printf_buf(to, b"\n");
         } else {
             // "To crash dump; make it parseable."
-            let _ = to.write_all(b"=mod:");
-            let _ = to.write_all(&name);
-            let _ = to.write_all(b"\n");
-            let _ = writeln!(to, "Current size: {}", code_size(modp.curr()));
+            erts_printf_buf(to, b"=mod:");
+            erts_printf_buf(to, &name);
+            erts_printf_buf(to, b"\n");
+            erts_println!(to, "Current size: {}", code_size(modp.curr()));
             if let Some(curr) = modp.curr().filter(|curr| curr.code_hdr() != 0) {
                 dump_code_attributes(to, curr.code_hdr(), "Current");
             }
             if let Some(old) = modp.old().filter(|old| old.code_length() != 0) {
-                let _ = writeln!(to, "Old size: {}", code_size(Some(old)));
+                erts_println!(to, "Old size: {}", code_size(Some(old)));
                 dump_code_attributes(to, old.code_hdr(), "Old");
             }
         }
@@ -98,11 +100,11 @@ pub(crate) fn loaded(to: &mut impl Write) {
 fn dump_code_attributes(to: &mut impl Write, code_hdr: usize, which: &str) {
     let chunks = crate::code_ix::raw::code_header_chunks(code_hdr);
     if let Some((attr, _)) = chunks.attr {
-        let _ = write!(to, "{which} attributes: ");
+        erts_print!(to, "{which} attributes: ");
         dump_attributes(to, attr);
     }
     if let Some((compile, _)) = chunks.compile {
-        let _ = write!(to, "{which} compilation info: ");
+        erts_print!(to, "{which} compilation info: ");
         dump_attributes(to, compile);
     }
 }
@@ -111,7 +113,7 @@ fn dump_code_attributes(to: &mut impl Write, code_hdr: usize, which: &str) {
 // Port of erts/emulator/beam/break.c (dump_attributes), OTP-29.1.1.
 fn dump_attributes(to: &mut impl Write, bytes: &[u8]) {
     erts_print_base64(to, bytes);
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(to, b"\n");
 }
 
 /// `erts_print_base64(to, to_arg, src, size)`: standard base64 with `=` padding.
@@ -119,34 +121,38 @@ fn dump_attributes(to: &mut impl Write, bytes: &[u8]) {
 pub(crate) fn erts_print_base64(to: &mut impl Write, src: &[u8]) {
     const BASE64_CHARS: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(src.len().div_ceil(3) * 4);
     let (chunks, remainder) = src.as_chunks::<3>();
     for src in chunks {
-        out.push(BASE64_CHARS[usize::from(src[0] >> 2)]);
-        out.push(BASE64_CHARS[usize::from(((src[0] & 0x03) << 4) | (src[1] >> 4))]);
-        out.push(BASE64_CHARS[usize::from(((src[1] & 0x0f) << 2) | (src[2] >> 6))]);
-        out.push(BASE64_CHARS[usize::from(src[2] & 0x3f)]);
+        erts_putc(to, BASE64_CHARS[usize::from(src[0] >> 2)]);
+        erts_putc(
+            to,
+            BASE64_CHARS[usize::from(((src[0] & 0x03) << 4) | (src[1] >> 4))],
+        );
+        erts_putc(
+            to,
+            BASE64_CHARS[usize::from(((src[1] & 0x0f) << 2) | (src[2] >> 6))],
+        );
+        erts_putc(to, BASE64_CHARS[usize::from(src[2] & 0x3f)]);
     }
     match *remainder {
         [a] => {
-            out.push(BASE64_CHARS[usize::from(a >> 2)]);
-            out.push(BASE64_CHARS[usize::from((a & 0x03) << 4)]);
-            out.extend_from_slice(b"==");
+            erts_putc(to, BASE64_CHARS[usize::from(a >> 2)]);
+            erts_putc(to, BASE64_CHARS[usize::from((a & 0x03) << 4)]);
+            erts_printf_buf(to, b"==");
         }
         [a, b] => {
-            out.push(BASE64_CHARS[usize::from(a >> 2)]);
-            out.push(BASE64_CHARS[usize::from(((a & 0x03) << 4) | (b >> 4))]);
-            out.push(BASE64_CHARS[usize::from((b & 0x0f) << 2)]);
-            out.push(b'=');
+            erts_putc(to, BASE64_CHARS[usize::from(a >> 2)]);
+            erts_putc(to, BASE64_CHARS[usize::from(((a & 0x03) << 4) | (b >> 4))]);
+            erts_putc(to, BASE64_CHARS[usize::from((b & 0x0f) << 2)]);
+            erts_putc(to, b'=');
         }
         _ => {}
     }
-    let _ = to.write_all(&out);
 }
 
 /// `%T` with the default print budget of `erts_print`.
 fn print_t(to: &mut (impl Write + ?Sized), term: arinsal_term::Term) {
-    let _ = to.write_all(&crate::erl_printf::printf_t(term, -1));
+    erts_printf_buf(to, &crate::erl_printf::printf_t(term, -1));
 }
 
 /// `port_info(to, to_arg)`: every port of the port table.
@@ -241,18 +247,18 @@ fn doit_print_monitor(
         return;
     }
     let prefix = context.prefix();
-    let _ = to.write_all(prefix.as_bytes());
+    erts_printf_buf(to, prefix.as_bytes());
     if mon.is_target() {
         if kind != MONITOR_RESOURCE {
-            let _ = to.write_all(b"{from,");
+            erts_printf_buf(to, b"{from,");
             print_t(to, mon.other());
         } else {
             let (module, name) = arinsal_nif::monitored_resource_type(mon);
-            let _ = to.write_all(b"{from,{");
+            erts_printf_buf(to, b"{from,{");
             print_t(to, module);
-            let _ = to.write_all(b",");
+            erts_printf_buf(to, b",");
             print_t(to, name);
-            let _ = to.write_all(b"}");
+            erts_printf_buf(to, b"}");
         }
     } else if let Some(name) = mon.port_name() {
         // `ERTS_ML_FLG_NAME`: `{to,{Name,Node},Ref}`.
@@ -261,18 +267,18 @@ fn doit_print_monitor(
         } else {
             crate::atom_cache::put(crate::node_tables::this_node().0)
         };
-        let _ = to.write_all(b"{to,{");
+        erts_printf_buf(to, b"{to,{");
         print_t(to, arinsal_term::Term::atom(name));
-        let _ = to.write_all(b",");
+        erts_printf_buf(to, b",");
         print_t(to, node);
-        let _ = to.write_all(b"}");
+        erts_printf_buf(to, b"}");
     } else {
-        let _ = to.write_all(b"{to,");
+        erts_printf_buf(to, b"{to,");
         print_t(to, mon.other());
     }
-    let _ = to.write_all(b",");
+    erts_printf_buf(to, b",");
     print_t(to, mon.reference_term());
-    let _ = to.write_all(b"}");
+    erts_printf_buf(to, b"}");
 }
 
 /// `print_process_info(to, to_arg, p, orig_locks)`: the `=proc` section of one process.
@@ -291,12 +297,12 @@ pub(crate) fn print_process_info(
     let process = p.process();
 
     // "display the PID"
-    let _ = to.write_all(b"=proc:");
+    erts_printf_buf(to, b"=proc:");
     print_t(to, arinsal_term::Term::from(process.pid()));
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(to, b"\n");
 
     // "Display the state"
-    let _ = to.write_all(b"State: ");
+    erts_printf_buf(to, b"State: ");
     let state = process.proc_state().load(Ordering::Acquire);
     crate::erl_process_dump::erts_dump_process_state(to, state);
     let (garbing, running) = if state & psflg::GC != 0 {
@@ -329,34 +335,37 @@ pub(crate) fn print_process_info(
 
     // "If the process is registered as a global process, display the registered name"
     if !exiting && let Some(name) = process.registered_atom() {
-        let _ = to.write_all(b"Name: ");
+        erts_printf_buf(to, b"Name: ");
         print_t(to, arinsal_term::Term::atom(name));
-        let _ = to.write_all(b"\n");
+        erts_printf_buf(to, b"\n");
     }
 
     // "Display the initial function name"
     let print_mfa = |to: &mut dyn Write, module: u64, function: u64, arity: usize| {
         print_t(to, crate::native_hooks::from_raw(module));
-        let _ = to.write_all(b":");
+        erts_printf_buf(to, b":");
         print_t(to, crate::native_hooks::from_raw(function));
-        let _ = writeln!(to, "/{arity}");
+        erts_println!(to, "/{arity}");
     };
     let initial = process.initial_mfa();
-    let _ = to.write_all(b"Spawned as: ");
+    erts_printf_buf(to, b"Spawned as: ");
     print_mfa(to, initial.module, initial.function, initial.arity);
 
     let current = process.heap.abi.current as usize;
     if current != 0 {
         let current = crate::natives::raw::code_mfa(current);
-        let _ = to.write_all(if running {
-            b"Last scheduled in for: ".as_slice()
-        } else {
-            b"Current call: ".as_slice()
-        });
+        erts_printf_buf(
+            to,
+            if running {
+                b"Last scheduled in for: ".as_slice()
+            } else {
+                b"Current call: ".as_slice()
+            },
+        );
         print_mfa(to, current.module, current.function, current.arity);
     }
 
-    let _ = to.write_all(b"Spawned by: ");
+    erts_printf_buf(to, b"Spawned by: ");
     let parent = process.heap.abi.parent;
     print_t(
         to,
@@ -366,7 +375,7 @@ pub(crate) fn print_process_info(
             parent
         },
     );
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(to, b"\n");
 
     let len = if locks & ERTS_PROC_LOCK_MAIN != 0 {
         p.with_main_held(|c_p| {
@@ -376,7 +385,7 @@ pub(crate) fn print_process_info(
     } else {
         process.heap.abi.sig_qs.mq_len
     };
-    let _ = writeln!(to, "Message queue length: {len}");
+    erts_println!(to, "Message queue length: {len}");
 
     // "display the message queue only if there is anything in it and we can do it safely"
     if !crash_dumping && !garbing && locks & ERTS_PROC_LOCK_MAIN != 0 {
@@ -384,7 +393,7 @@ pub(crate) fn print_process_info(
             let mut msgq = c_p.msgq();
             let mut field = msgq.first_field();
             if msgq.tag_at(field).is_some() {
-                let _ = to.write_all(b"Message queue: [");
+                erts_printf_buf(to, b"Message queue: [");
                 // `ERTS_SIG_IS_NON_MSG(mp)`: of the inner queue only its receive markers;
                 // `ERL_MESSAGE_TERM(mp)` of a signal is its tag word.
                 while let Some(tag) = msgq.tag_at(field) {
@@ -392,49 +401,49 @@ pub(crate) fn print_process_info(
                     if msgq.marker_at(field).is_some() {
                         print_t(to, crate::native_hooks::from_raw(tag as u64));
                         if msgq.tag_at(next).is_some() {
-                            let _ = to.write_all(b",");
+                            erts_printf_buf(to, b",");
                         }
                     }
                     field = next;
                 }
-                let _ = to.write_all(b"]\n");
+                erts_printf_buf(to, b"]\n");
             }
         });
     }
 
-    let _ = writeln!(
+    erts_println!(
         to,
         "Number of heap fragments: {}",
         process.heap.fragment_count()
     );
-    let _ = writeln!(to, "Heap fragment data: {}", process.heap.abi.mbuf_sz);
+    erts_println!(to, "Heap fragment data: {}", process.heap.abi.mbuf_sz);
 
     if let Some(calls) = crate::trace::saved_calls(process) {
-        let _ = to.write_all(b"Last calls:");
+        erts_printf_buf(to, b"Last calls:");
         for call in calls {
-            let _ = to.write_all(b" ");
+            erts_printf_buf(to, b" ");
             match call {
                 crate::trace::SavedCall::Send => {
-                    let _ = to.write_all(b"send\n");
+                    erts_printf_buf(to, b"send\n");
                 }
                 crate::trace::SavedCall::Receive => {
-                    let _ = to.write_all(b"'receive'\n");
+                    erts_printf_buf(to, b"'receive'\n");
                 }
                 crate::trace::SavedCall::Timeout => {
-                    let _ = to.write_all(b"timeout\n");
+                    erts_printf_buf(to, b"timeout\n");
                 }
                 crate::trace::SavedCall::Export(export) => {
                     if let Some((module, function, arity)) = crate::trace::saved_export_mfa(export)
                     {
                         print_t(to, arinsal_term::Term::atom(module));
-                        let _ = to.write_all(b":");
+                        erts_printf_buf(to, b":");
                         print_t(to, arinsal_term::Term::atom(function));
-                        let _ = writeln!(to, "/{arity}");
+                        erts_println!(to, "/{arity}");
                     }
                 }
             }
         }
-        let _ = to.write_all(b"\n");
+        erts_printf_buf(to, b"\n");
     }
 
     // "display the links only if there are any"
@@ -444,9 +453,9 @@ pub(crate) fn print_process_info(
             || !process.lt_monitors().is_empty())
     {
         let mut context = PrintMonitorContext { is_first: true };
-        let _ = to.write_all(b"Link list: [");
+        erts_printf_buf(to, b"Link list: [");
         for link in process.links().iter() {
-            let _ = to.write_all(context.prefix().as_bytes());
+            erts_printf_buf(to, context.prefix().as_bytes());
             print_t(to, link.other());
         }
         for mon in process.monitors().iter() {
@@ -455,7 +464,7 @@ pub(crate) fn print_process_info(
         for mon in process.lt_monitors().iter() {
             doit_print_monitor(to, mon, &mut context);
         }
-        let _ = to.write_all(b"]\n");
+        erts_printf_buf(to, b"]\n");
     }
 
     // "and the dictionary"
@@ -463,15 +472,15 @@ pub(crate) fn print_process_info(
         && !garbing
         && let Some(dictionary) = process.dictionary()
     {
-        let _ = to.write_all(b"Dictionary: ");
+        erts_printf_buf(to, b"Dictionary: ");
         erts_dictionary_dump(to, dictionary);
-        let _ = to.write_all(b"\n");
+        erts_printf_buf(to, b"\n");
     }
 
     // "print the number of reductions etc"
     let heap = &process.heap.abi;
-    let _ = writeln!(to, "Reductions: {}", heap.reds);
-    let _ = writeln!(to, "Stack+heap: {}", heap.heap_sz);
+    erts_println!(to, "Reductions: {}", heap.reds);
+    erts_println!(to, "Stack+heap: {}", heap.heap_sz);
     let old_words = |end: *mut u64, start: *mut u64| {
         if heap.old_heap.is_null() {
             0
@@ -479,35 +488,35 @@ pub(crate) fn print_process_info(
             (end as usize - start as usize) / 8
         }
     };
-    let _ = writeln!(to, "OldHeap: {}", old_words(heap.old_hend, heap.old_heap));
-    let _ = writeln!(
+    erts_println!(to, "OldHeap: {}", old_words(heap.old_hend, heap.old_heap));
+    erts_println!(
         to,
         "Heap unused: {}",
         (heap.hend as usize - heap.htop as usize) / 8
     );
-    let _ = writeln!(
+    erts_println!(
         to,
         "OldHeap unused: {}",
         old_words(heap.old_hend, heap.old_htop)
     );
-    let _ = writeln!(to, "BinVHeap: {}", heap.off_heap.overhead);
-    let _ = writeln!(to, "OldBinVHeap: {}", heap.bin_old_vheap);
-    let _ = writeln!(
+    erts_println!(to, "BinVHeap: {}", heap.off_heap.overhead);
+    erts_println!(to, "OldBinVHeap: {}", heap.bin_old_vheap);
+    erts_println!(
         to,
         "BinVHeap unused: {}",
         heap.bin_vheap_sz.wrapping_sub(heap.off_heap.overhead)
     );
     if heap.bin_old_vheap_sz >= heap.bin_old_vheap {
-        let _ = writeln!(
+        erts_println!(
             to,
             "OldBinVHeap unused: {}",
             heap.bin_old_vheap_sz - heap.bin_old_vheap
         );
     } else {
-        let _ = to.write_all(b"OldBinVHeap unused: overflow\n");
+        erts_printf_buf(to, b"OldBinVHeap unused: overflow\n");
     }
     let memory = p.with_main_held(|c_p| crate::erl_process_dump::erts_process_memory(c_p, true));
-    let _ = writeln!(to, "Memory: {memory}");
+    erts_println!(to, "Memory: {memory}");
 
     if garbing {
         print_garb_info(to, process);
@@ -516,14 +525,14 @@ pub(crate) fn print_process_info(
     if crash_dumping {
         crate::natives::proc::erts_program_counter_info(to, process);
     } else {
-        let _ = to.write_all(b"Stack dump:\n");
+        erts_printf_buf(to, b"Stack dump:\n");
         if !garbing {
             crate::natives::proc::erts_stack_dump(to, process);
         }
     }
 
     // "Display all states"
-    let _ = to.write_all(b"Internal State: ");
+    erts_printf_buf(to, b"Internal State: ");
     crate::erl_process_dump::erts_dump_extended_process_state(to, state);
 
     drop(main_guard);
@@ -538,25 +547,25 @@ fn print_garb_info(to: &mut impl Write, p: &crate::Process) {
     }
     let abi = &p.heap.abi;
     // `%bpX`: the pointer as upper-case hex without a prefix.
-    let _ = writeln!(to, "New heap start: {:X}", abi.heap as usize);
-    let _ = writeln!(to, "New heap top: {:X}", abi.htop as usize);
-    let _ = writeln!(to, "Stack top: {:X}", abi.stop as usize);
-    let _ = writeln!(to, "Stack end: {:X}", abi.hend as usize);
-    let _ = writeln!(to, "Old heap start: {:X}", abi.old_heap as usize);
-    let _ = writeln!(to, "Old heap top: {:X}", abi.old_htop as usize);
-    let _ = writeln!(to, "Old heap end: {:X}", abi.old_hend as usize);
+    erts_println!(to, "New heap start: {:X}", abi.heap as usize);
+    erts_println!(to, "New heap top: {:X}", abi.htop as usize);
+    erts_println!(to, "Stack top: {:X}", abi.stop as usize);
+    erts_println!(to, "Stack end: {:X}", abi.hend as usize);
+    erts_println!(to, "Old heap start: {:X}", abi.old_heap as usize);
+    erts_println!(to, "Old heap top: {:X}", abi.old_htop as usize);
+    erts_println!(to, "Old heap end: {:X}", abi.old_hend as usize);
 }
 
 /// `erts_dictionary_dump(to, to_arg, pd)` of a non-DEBUG build: the dictionary tuples in
 /// bucket order as one list.
 // Port of erts/emulator/beam/erl_process_dict.c (erts_dictionary_dump), OTP-29.1.1.
 fn erts_dictionary_dump(to: &mut impl Write, pd: &crate::natives::erl_process_dict::ProcDict) {
-    let _ = to.write_all(b"[");
+    erts_printf_buf(to, b"[");
     for (written, tuple) in pd.tuples().enumerate() {
         if written != 0 {
-            let _ = to.write_all(b",");
+            erts_printf_buf(to, b",");
         }
         print_t(to, tuple);
     }
-    let _ = to.write_all(b"]");
+    erts_printf_buf(to, b"]");
 }

@@ -1319,7 +1319,7 @@ fn bif_timer_timeout(esdp: &crate::ErtsSchedulerData, service: &TimerService, in
                 0,
             );
             node.set_from(Term::atom(atoms::CLOCK_SERVICE));
-            let _ = crate::erts_queue_message(esdp, process, 0, node);
+            crate::erts_queue_message(esdp, process, 0, node);
             if index.unlink_bif_timer(process) {
                 index.get().pre_dec_refc();
             }
@@ -1525,12 +1525,12 @@ impl TimerService {
                     .with_receiver_proc(|p| Term::from(p.pid()))
                     .expect("an active BIF timer has a receiver"),
             };
-            let mut text = b"=timer:".to_vec();
-            arinsal_arith::printf_term::erts_printf_t(&mut text, receiver, -1);
-            text.extend_from_slice(b"\nMessage: ");
-            arinsal_arith::printf_term::erts_printf_t(&mut text, tmr.btm().get_ref().message(), -1);
-            let _ = to.write_all(&text);
-            let _ = writeln!(to, "\nTime left: {left}");
+            use crate::erl_printf::{erts_print_term, erts_printf_buf, erts_println};
+            erts_printf_buf(to, b"=timer:");
+            erts_print_term(to, receiver, -1);
+            erts_printf_buf(to, b"\nMessage: ");
+            erts_print_term(to, tmr.btm().get_ref().message(), -1);
+            erts_println!(to, "\nTime left: {left}");
         });
     }
 

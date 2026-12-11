@@ -64,7 +64,7 @@ fn fits_i32(value: i64) -> bool {
 /// `ArgLabel` of an arithmetic instruction: label 0 means no fail label (body context).
 fn beam_label(m: &BeamModuleAssembler, fail: ArgVal) -> Option<Label> {
     let index = arg_label(fail);
-    if index == 0 {
+    if index.get() == 0 {
         None
     } else {
         Some(m.resolve_beam_label(index))
@@ -139,9 +139,9 @@ impl BeamGlobalAssembler {
         self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
         self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(1, 8), ARG2));
         self.asm.mov_imm(ARG4, mfa_address(mfa));
         self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
@@ -166,9 +166,9 @@ impl BeamGlobalAssembler {
         self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
         self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(1, 8), ARG2));
         self.asm.mov_imm(ARG4, mfa_address(&PLUS_MFA));
         self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
@@ -207,9 +207,9 @@ impl BeamGlobalAssembler {
         self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
         self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(1, 8), ARG2));
         self.asm.mov_imm(ARG4, mfa_address(&MINUS_MFA));
         self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
@@ -246,7 +246,7 @@ impl BeamGlobalAssembler {
         self.asm.bind(error);
         self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(0, 8), ARG1));
         self.asm.mov_imm(ARG4, mfa_address(&UNARY_MINUS_MFA));
         self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
@@ -368,9 +368,9 @@ impl BeamGlobalAssembler {
         self.asm
             .emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARITH as i64));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG4));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(1, 8), ARG4));
         self.asm.emit(|e| e.mov_rr(ARG4, ARG5));
         self.asm.jmp(self.label(GlobalLabels::RaiseException));
 
@@ -378,9 +378,9 @@ impl BeamGlobalAssembler {
         self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
         self.asm.emit(|e| e.mov_rm(ARG2, tmp_mem_q(1)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(1, 8), ARG2));
         self.asm.emit(|e| e.mov_rm(ARG4, tmp_mem_q(2)));
         self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
@@ -454,9 +454,9 @@ impl BeamGlobalAssembler {
         self.asm.mov_imm(ARG4, mfa_address(&TIMES_MFA));
         self.asm.bind(do_error);
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(0, 8), ARG1));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(1, 8), ARG2));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(1, 8), ARG2));
         self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
 
@@ -994,7 +994,7 @@ impl BeamGlobalAssembler {
         self.asm.bind(error);
         self.asm.emit(|e| e.mov_rm(ARG1, tmp_mem_q(0)));
         self.asm
-            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref(0, 8), ARG1));
+            .emit(|e| e.mov_mr(crate::x86::beam_asm::get_x_ref_at(0, 8), ARG1));
         self.asm.mov_imm(ARG4, mfa_address(&BNOT_MFA));
         self.asm.jmp(self.label(GlobalLabels::RaiseException));
     }
@@ -1181,7 +1181,7 @@ impl BeamModuleAssembler {
 
         self.asm.bind(mixed);
         let fail_index = arg_label(fail);
-        let guard = fail_index != 0;
+        let guard = fail_index.get() != 0;
         let fragment = match (guard, increment_zero) {
             (true, true) => GlobalLabels::MulGuardShared,
             (true, false) => GlobalLabels::MulAddGuardShared,
@@ -1696,7 +1696,7 @@ mod tests {
         emit(&mut assembler);
         let body_len = assembler.asm.a.offset();
         for index in 1..4 {
-            let label = assembler.resolve_beam_label(index);
+            let label = assembler.resolve_beam_label(ArgVal::label(index).r#as());
             assembler.asm.bind(label);
         }
         for (index, _) in crate::x86::beam_asm_global::GLOBAL_LABELS
@@ -2045,7 +2045,7 @@ mod tests {
         assert!(module_block_matches_after(
             &block,
             None,
-            |assembler| { assembler.load_cached(RET, crate::x86::beam_asm::get_x_ref(0, 8),) },
+            |assembler| { assembler.load_cached(RET, crate::x86::beam_asm::get_x_ref_at(0, 8),) },
             |assembler| {
                 let src = assembler.typed_arg(
                     ArgVal::xreg(0),
@@ -2198,7 +2198,7 @@ mod tests {
         assert!(module_block_matches_after(
             &block,
             Some(&REM_MFA),
-            |assembler| assembler.load_cached(ARG1, crate::x86::beam_asm::get_x_ref(0, 8)),
+            |assembler| assembler.load_cached(ARG1, crate::x86::beam_asm::get_x_ref_at(0, 8)),
             |assembler| {
                 let lhs = assembler.typed_arg(
                     ArgVal::xreg(0),
@@ -2270,7 +2270,7 @@ mod tests {
         assert!(module_block_matches_after(
             &block,
             None,
-            |assembler| assembler.load_cached(RET, crate::x86::beam_asm::get_x_ref(0, 8)),
+            |assembler| assembler.load_cached(RET, crate::x86::beam_asm::get_x_ref_at(0, 8)),
             |assembler| {
                 let lhs = assembler.typed_arg(
                     ArgVal::xreg(0),

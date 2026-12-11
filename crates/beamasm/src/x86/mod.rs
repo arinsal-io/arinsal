@@ -29,6 +29,5 @@ pub mod jdump;
 pub mod process_main;
 #[allow(unsafe_code)]
 mod raw;
-#[allow(unsafe_code)]
 pub mod rt;
 pub use beam_asm::*;

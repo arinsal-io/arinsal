@@ -14,6 +14,7 @@ use super::balance::{
 use super::run_queue::ErtsRunQueue;
 use super::ssi;
 use crate::ErtsSchedulerData;
+use crate::erl_printf::{erts_print, erts_printf_buf, erts_println};
 use crate::sys_signals::ErtsSysCaught;
 use arinsal_erts_process::SchedulerType;
 
@@ -47,8 +48,7 @@ const ERTS_AUX_WORK_FLAG_DESCR: [&str; 17] = [
 /// `ERTS_RUNQ_FLG_MAX`: `ERTS_RUNQ_FLG_BASE2 + 12`.
 const ERTS_RUNQ_FLG_MAX: u32 = FLG_OUT_OF_WORK.trailing_zeros() + 12;
 
-/// `erts_print_scheduler_info(to, to_arg, esdp)`. A fault reading the current process's stack
-/// is returned for the crash dump's `ERTS_SYS_TRY_CATCH`.
+/// `erts_print_scheduler_info(to, to_arg, esdp)`.
 // Port of erts/emulator/beam/erl_process.c (erts_print_scheduler_info), OTP-29.1.1.
 pub(crate) fn erts_print_scheduler_info(
     to: &mut impl Write,
@@ -57,13 +57,13 @@ pub(crate) fn erts_print_scheduler_info(
     let no_schedulers = super::erts_no_schedulers();
     match esdp.sched_type {
         SchedulerType::Normal => {
-            let _ = writeln!(to, "=scheduler:{}", esdp.no());
+            erts_println!(to, "=scheduler:{}", esdp.no());
         }
         SchedulerType::DirtyCpu => {
-            let _ = writeln!(to, "=dirty_cpu_scheduler:{}", esdp.dirty_no + no_schedulers);
+            erts_println!(to, "=dirty_cpu_scheduler:{}", esdp.dirty_no + no_schedulers);
         }
         SchedulerType::DirtyIo => {
-            let _ = writeln!(
+            erts_println!(
                 to,
                 "=dirty_io_scheduler:{}",
                 esdp.dirty_no + no_schedulers + super::erts_dirty_cpu_schedulers().len()
@@ -73,65 +73,65 @@ pub(crate) fn erts_print_scheduler_info(
 
     // erts_atomic32_read_dirty(&esdp->ssi->flags)
     let mut flg = esdp.ssi.flags.load(Ordering::Relaxed);
-    let _ = to.write_all(b"Scheduler Sleep Info Flags: ");
+    erts_printf_buf(to, b"Scheduler Sleep Info Flags: ");
     let mut i = 0;
     while i < ERTS_SSI_FLGS_MAX && flg != 0 {
         let chk = 1u32 << i;
         if flg & chk != 0 {
             match chk {
                 ssi::ERTS_SSI_FLG_SLEEPING => {
-                    let _ = to.write_all(b"SLEEPING");
+                    erts_printf_buf(to, b"SLEEPING");
                 }
                 ssi::ERTS_SSI_FLG_POLL_SLEEPING => {
-                    let _ = to.write_all(b"POLL_SLEEPING");
+                    erts_printf_buf(to, b"POLL_SLEEPING");
                 }
                 ssi::ERTS_SSI_FLG_TSE_SLEEPING => {
-                    let _ = to.write_all(b"TSE_SLEEPING");
+                    erts_printf_buf(to, b"TSE_SLEEPING");
                 }
                 ssi::ERTS_SSI_FLG_WAITING => {
-                    let _ = to.write_all(b"WAITING");
+                    erts_printf_buf(to, b"WAITING");
                 }
                 ssi::ERTS_SSI_FLG_SUSPENDED => {
-                    let _ = to.write_all(b"SUSPENDED");
+                    erts_printf_buf(to, b"SUSPENDED");
                 }
                 ssi::ERTS_SSI_FLG_MSB_EXEC => {
-                    let _ = to.write_all(b"MSB_EXEC");
+                    erts_printf_buf(to, b"MSB_EXEC");
                 }
                 _ => {
-                    let _ = write!(to, "UNKNOWN({})", flg as i32);
+                    erts_print!(to, "UNKNOWN({})", flg as i32);
                 }
             }
             if flg > chk {
-                let _ = to.write_all(b" | ");
+                erts_printf_buf(to, b" | ");
             }
             flg -= chk;
         }
         i += 1;
     }
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(to, b"\n");
 
     let mut flg = esdp.ssi.aux_work.load(Ordering::Relaxed);
-    let _ = to.write_all(b"Scheduler Sleep Info Aux Work: ");
+    erts_printf_buf(to, b"Scheduler Sleep Info Aux Work: ");
     let mut i = 0;
     while i < ERTS_AUX_WORK_FLAG_DESCR.len() && flg != 0 {
         let chk = 1u32 << i;
         if flg & chk != 0 {
-            let _ = to.write_all(ERTS_AUX_WORK_FLAG_DESCR[i].as_bytes());
+            erts_printf_buf(to, ERTS_AUX_WORK_FLAG_DESCR[i].as_bytes());
             if flg > chk {
-                let _ = to.write_all(b" | ");
+                erts_printf_buf(to, b" | ");
             }
             flg -= chk;
         }
         i += 1;
     }
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(to, b"\n");
 
     if esdp.sched_type == SchedulerType::Normal {
-        let _ = to.write_all(b"Current Port: ");
+        erts_printf_buf(to, b"Current Port: ");
         if let Some(id) = super::raw::current_port_id(esdp) {
-            let _ = to.write_all(&crate::erl_printf::printf_t(id, -1));
+            erts_printf_buf(to, &crate::erl_printf::printf_t(id, -1));
         }
-        let _ = to.write_all(b"\n");
+        erts_printf_buf(to, b"\n");
 
         erts_print_run_queue_info(to, esdp.run_queue);
     }
@@ -145,20 +145,20 @@ pub(crate) fn erts_print_scheduler_info(
 pub(crate) fn erts_print_run_queue_info(to: &mut impl Write, run_queue: &ErtsRunQueue) {
     const PRIO_NAMES: [&str; PROC_PRIO_LEVELS] = ["Max ", "High ", "Normal ", "Low "];
     for (i, name) in PRIO_NAMES.iter().enumerate() {
-        let _ = writeln!(
+        erts_println!(
             to,
             "Run Queue {name}Length: {}",
             run_queue.procs.prio_info[i].len.load(Ordering::Relaxed)
         );
     }
-    let _ = writeln!(
+    erts_println!(
         to,
         "Run Queue Port Length: {}",
         run_queue.ports.info.len.load(Ordering::Relaxed)
     );
 
     let mut flg = run_queue.flags.load(Ordering::Relaxed);
-    let _ = to.write_all(b"Run Queue Flags: ");
+    erts_printf_buf(to, b"Run Queue Flags: ");
     let emigrate_shft = PRIO_LEVELS as u32;
     let evacuate_shft = IMMIGRATE_SHFT + PRIO_LEVELS as u32;
     let mut i = 0;
@@ -196,20 +196,20 @@ pub(crate) fn erts_print_run_queue_info(to: &mut impl Write, run_queue: &ErtsRun
             };
             match text {
                 Some((prefix, name)) => {
-                    let _ = write!(to, "{prefix}{name}");
+                    erts_print!(to, "{prefix}{name}");
                 }
                 None => {
-                    let _ = write!(to, "UNKNOWN({})", flg as i32);
+                    erts_print!(to, "UNKNOWN({})", flg as i32);
                 }
             }
             if flg > chk {
-                let _ = to.write_all(b" | ");
+                erts_printf_buf(to, b" | ");
             }
             flg -= chk;
         }
         i += 1;
     }
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(to, b"\n");
 }
 
 /// `print_current_process_info(to, to_arg, esdp)`.
@@ -218,34 +218,34 @@ fn print_current_process_info(
     to: &mut impl Write,
     esdp: &ErtsSchedulerData,
 ) -> Result<(), ErtsSysCaught> {
-    let _ = to.write_all(b"Current Process: ");
+    erts_printf_buf(to, b"Current Process: ");
     let current = esdp.current_process();
     let Some(p) = current.as_ref().map(super::ProcPtr::process).filter(|p| {
         // !ERTS_IS_PROC_SENSITIVE(p)
         !crate::trace::is_sensitive(p, p.pid())
     }) else {
-        let _ = to.write_all(b"\n");
+        erts_printf_buf(to, b"\n");
         return Ok(());
     };
     let flg = p.proc_state().load(Ordering::Relaxed);
-    let _ = to.write_all(&crate::erl_printf::printf_t(
-        arinsal_term::Term::from(p.pid()),
-        -1,
-    ));
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(
+        to,
+        &crate::erl_printf::printf_t(arinsal_term::Term::from(p.pid()), -1),
+    );
+    erts_printf_buf(to, b"\n");
 
-    let _ = to.write_all(b"Current Process State: ");
+    erts_printf_buf(to, b"Current Process State: ");
     crate::erl_process_dump::erts_dump_process_state(to, flg);
 
-    let _ = to.write_all(b"Current Process Internal State: ");
+    erts_printf_buf(to, b"Current Process Internal State: ");
     crate::erl_process_dump::erts_dump_extended_process_state(to, flg);
 
     let pc = p.heap.abi.i.addr();
-    let _ = write!(to, "Current Process Program counter: {pc:#018x} (");
+    erts_print!(to, "Current Process Program counter: {pc:#018x} (");
     crate::natives::proc::print_function_from_pc(to, pc);
-    let _ = to.write_all(b")\n");
+    erts_printf_buf(to, b")\n");
 
-    let _ = to.write_all(b"Current Process Limited Stack Trace:\n");
+    erts_printf_buf(to, b"Current Process Limited Stack Trace:\n");
     crate::erl_process_dump::erts_limited_stack_trace(to, p)
 }
 

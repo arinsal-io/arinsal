@@ -2,7 +2,11 @@
 // Port of erts/emulator/beam/erl_map.c, OTP-29.1.1.
 use crate::raw::{hashmap_iterator_init, hashmap_iterator_next};
 use crate::stack::WStack;
-use crate::{HeapAlloc, MAP, Term, TermKind, internal_hash};
+use crate::{
+    Header, HeapAlloc, MAP, MAP_HEADER_TAG_FLATMAP_HEAD, MAP_HEADER_TAG_HAMT_HEAD_ARRAY,
+    MAP_HEADER_TAG_HAMT_HEAD_BITMAP, MAP_HEADER_TAG_HAMT_NODE_BITMAP, Term, TermKind,
+    internal_hash,
+};
 use arinsal_alloc::typed::ErtsAlcType;
 use smallvec::SmallVec;
 use std::mem::MaybeUninit;
@@ -22,36 +26,25 @@ use std::mem::MaybeUninit;
 /// must be retained separately when the GC copies these raw words.
 ///
 /// # Safety
-/// `ptr` must address a live boxed object with its complete payload initialized.
+/// `ptr` must address the live boxed object described by `header`, with its
+/// complete payload initialized.
+// Port of erts/emulator/beam/erl_gc.h (move_boxed), OTP-29.1.1.
 #[inline(always)]
-pub unsafe fn boxed_object_words(header: u64, ptr: *const u64) -> usize {
-    // Port of erts/emulator/beam/erl_map.c:198-237, OTP-29.1.1.
-    match header & 63 {
-        MAP => match (header >> 6) & 3 {
-            0 => {
+pub unsafe fn boxed_object_words(header: Header, ptr: *const u64) -> usize {
+    let mut payload = header.header_arity();
+    match header.thing_subtag() {
+        MAP => {
+            if header.map_kind() == MAP_HEADER_TAG_FLATMAP_HEAD {
                 // SAFETY: a live flatmap has its size in word 1.
-                3 + unsafe { *ptr.add(1) } as usize
+                payload += unsafe { *ptr.add(1) } as usize + 1;
+            } else {
+                payload += header.hamt_bitmap().count_ones() as usize;
             }
-            1 => 1 + ((header >> 16) as u16).count_ones() as usize,
-            2 => 18,
-            3 => 2 + ((header >> 16) as u16).count_ones() as usize,
-            _ => unreachable!(),
-        },
-        crate::FUN => 2 + ((header >> 16) & 255) as usize,
-        crate::ARITY
-        | crate::POS_BIG
-        | crate::NEG_BIG
-        | crate::REF
-        | crate::FLOAT
-        | crate::RECORD
-        | crate::HEAP_BITS
-        | crate::SUB_BITS
-        | crate::BIN_REF
-        | crate::EXTERNAL_PID
-        | crate::EXTERNAL_PORT
-        | crate::EXTERNAL_REF => 1 + (header >> 6) as usize,
-        other => panic!("invalid boxed subtag {other:#x}"),
+        }
+        crate::FUN => payload += header.fun_num_free(),
+        _ => {}
     }
+    1 + payload
 }
 
 /// Range of tagged term words in a boxed object. All other words are raw.
@@ -59,11 +52,11 @@ pub unsafe fn boxed_object_words(header: u64, ptr: *const u64) -> usize {
 /// children, while collision tuples use the ordinary tuple layout.
 ///
 /// # Safety
-/// `ptr` must address a live, completely initialized boxed object.
-pub(crate) unsafe fn boxed_term_range(header: u64, ptr: *const u64) -> std::ops::Range<usize> {
+/// `ptr` must address the live, completely initialized boxed object described by `header`.
+pub(crate) unsafe fn boxed_term_range(header: Header, ptr: *const u64) -> std::ops::Range<usize> {
     // SAFETY: The caller provides a live, initialized boxed object.
     let words = unsafe { boxed_object_words(header, ptr) };
-    match header & 63 {
+    match header.thing_subtag() {
         crate::ARITY | crate::RECORD => 1..words,
         MAP => child_range(header, words),
         crate::FUN => 2..words,
@@ -88,12 +81,12 @@ pub(crate) fn len(map: Term) -> usize {
 }
 
 /// Term-bearing child slots in a map node (excluding the flatmap key tuple).
-pub(crate) fn child_range(header: u64, words: usize) -> std::ops::Range<usize> {
-    // Port of erts/emulator/beam/erl_map.c:238-267, OTP-29.1.1.
-    match (header >> 6) & 3 {
-        0 | 2 | 3 => 2..words,
-        1 => 1..words,
-        _ => unreachable!(),
+// Port of erts/emulator/beam/erl_map.h (is_hashmap_header_node), OTP-29.1.1.
+pub(crate) fn child_range(header: Header, words: usize) -> std::ops::Range<usize> {
+    if header.map_kind() == MAP_HEADER_TAG_HAMT_NODE_BITMAP {
+        1..words
+    } else {
+        2..words
     }
 }
 
@@ -201,13 +194,14 @@ pub fn flatmap_keys(map: Term) -> Option<Vec<Term>> {
 
 // Port of erts/emulator/beam/erl_map.h:178-220 (HAMT headers, HAMT_MAX_LEVEL), OTP-29.1.1.
 pub(crate) const HAMT_MAX_LEVEL: usize = 16;
-pub(crate) const fn node_bitmap_header(bitmap: u64) -> u64 {
-    MAP | (1 << 6) | (bitmap << 16)
+pub(crate) const fn node_bitmap_header(bitmap: u64) -> Header {
+    Header::make_map_header(MAP_HEADER_TAG_HAMT_NODE_BITMAP, 0, bitmap as u16)
 }
-pub(crate) const fn head_bitmap_header(bitmap: u64) -> u64 {
-    MAP | (3 << 6) | (1 << 8) | (bitmap << 16)
+pub(crate) const fn head_bitmap_header(bitmap: u64) -> Header {
+    Header::make_map_header(MAP_HEADER_TAG_HAMT_HEAD_BITMAP, 1, bitmap as u16)
 }
-pub(crate) const HEAD_ARRAY_HEADER: u64 = MAP | (2 << 6) | (1 << 8) | (0xffff << 16);
+pub(crate) const HEAD_ARRAY_HEADER: Header =
+    Header::make_map_header(MAP_HEADER_TAG_HAMT_HEAD_ARRAY, 1, u16::MAX);
 
 /// Temporary hash/leaf record of the bulk HAMT constructors.
 ///
@@ -444,7 +438,7 @@ pub fn hashmap_from_unsorted_array_with_random<H: HeapAlloc + ?Sized>(
     let slot = hxns[0].hx >> ((HAMT_MAX_LEVEL - 1) * 4);
     Some(produce_words(
         heap,
-        &[head_bitmap_header(1 << slot), 1, hxns[0].val.bits()],
+        &[head_bitmap_header(1 << slot).bits(), 1, hxns[0].val.bits()],
         0,
     ))
 }
@@ -498,7 +492,7 @@ fn collision_chain<H: HeapAlloc + ?Sized>(
     while dc > stop {
         res = produce_words(
             heap,
-            &[node_bitmap_header(1 << maskval(v, dc)), res.bits()],
+            &[node_bitmap_header(1 << maskval(v, dc)).bits(), res.bits()],
             HALLOC_EXTRA,
         );
         dc -= 1;
@@ -543,7 +537,11 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
         let slot = maskval(v, 0);
         return produce_words(
             heap,
-            &[head_bitmap_header(1 << slot), size as u64, res.bits()],
+            &[
+                head_bitmap_header(1 << slot).bits(),
+                size as u64,
+                res.bits(),
+            ],
             0,
         );
     }
@@ -591,7 +589,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
             while dn != d {
                 hdr |= 1 << maskval(v, d);
                 let sz = (hdr as u16).count_ones() as usize;
-                res = stack_node(&[node_bitmap_header(hdr)], res, sz, &mut stack, heap);
+                res = stack_node(&[node_bitmap_header(hdr).bits()], res, sz, &mut stack, heap);
                 hdr = stack.pop().expect("HAMT build stack");
                 d -= 1;
             }
@@ -613,7 +611,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     while dn > 0 {
         hdr |= 1 << maskval(v, dn);
         let sz = (hdr as u16).count_ones() as usize;
-        res = stack_node(&[node_bitmap_header(hdr)], res, sz, &mut stack, heap);
+        res = stack_node(&[node_bitmap_header(hdr).bits()], res, sz, &mut stack, heap);
         hdr = stack.pop().expect("HAMT build stack");
         dn -= 1;
     }
@@ -624,7 +622,7 @@ fn hashmap_from_chunked_array<H: HeapAlloc + ?Sized>(
     } else {
         head_bitmap_header(hdr)
     };
-    let root = stack_node(&[header, size as u64], res, sz, &mut stack, heap);
+    let root = stack_node(&[header.bits(), size as u64], res, sz, &mut stack, heap);
     debug_assert!(stack.is_empty());
     root
 }

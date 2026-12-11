@@ -339,6 +339,14 @@ pub struct Heir {
     pub started_interval: u64,
 }
 
+/// The heir option parsed by `ets_setopts_2`.
+// Port of erts/emulator/beam/erl_db.c (ets_setopts_2: do_update_heir, heir, heir_data), OTP-29.1.1.
+pub(crate) enum HeirUpdate {
+    Unchanged,
+    Clear,
+    Set { pid: crate::Pid, data: Term },
+}
+
 /// Validated table creation options.
 #[derive(Clone, Copy, Debug)]
 pub struct TableOptions {
@@ -924,7 +932,7 @@ impl TableReadGuard<'_> {
     pub fn heir(&self) -> Option<Heir> {
         let common = self.common();
         let pid = common.heir.get();
-        if pid.is_non_value() {
+        if pid == Term::atom(arinsal_term::atoms::NONE) {
             return None;
         }
         let data = self.heir_data().term();
@@ -1222,29 +1230,28 @@ impl TableReadGuard<'_> {
 
     /// The table header, the backend's `db_print` and the table information.
     // Port of erts/emulator/beam/erl_db.c (print_table), OTP-29.1.1.
-    fn print_table(&self, common: &DbTableCommon, out: &mut Vec<u8>, show: bool) {
-        use std::io::Write;
-        let print = arinsal_arith::printf_term::erts_printf_t;
+    fn print_table(&self, common: &DbTableCommon, to: &mut dyn std::io::Write, show: bool) {
+        use crate::erl_printf::{erts_print_term, erts_printf_buf, erts_println};
         let mut hf = VecHeap::new();
         let tid = if self.db_table().is_named() {
             Term::atom(common.the_name())
         } else {
             common.tid_term(&mut hf)
         };
-        out.extend_from_slice(b"Table: ");
-        print(out, tid, -1);
-        out.extend_from_slice(b"\nName: ");
-        print(out, Term::atom(common.the_name()), -1);
-        out.push(b'\n');
-        (common.meth.db_print)(out, show, self);
+        erts_printf_buf(to, b"Table: ");
+        erts_print_term(to, tid, -1);
+        erts_printf_buf(to, b"\nName: ");
+        erts_print_term(to, Term::atom(common.the_name()), -1);
+        erts_printf_buf(to, b"\n");
+        (common.meth.db_print)(to, show, self);
         let counters = self.counters();
-        let _ = writeln!(
-            out,
+        erts_println!(
+            to,
             "Objects: {}",
             counters.read_approx(NITEMS_COUNTER_ID) as i32
         );
         let memory = counters.read_approx(MEM_COUNTER_ID) as usize;
-        let _ = writeln!(out, "Words: {}", memory.div_ceil(size_of::<u64>()));
+        erts_println!(to, "Words: {}", memory.div_ceil(size_of::<u64>()));
         for (label, item) in [
             ("Type", atoms::TYPE),
             ("Protection", atoms::PROTECTION),
@@ -1252,11 +1259,12 @@ impl TableReadGuard<'_> {
             ("Write Concurrency", atoms::WRITE_CONCURRENCY),
             ("Read Concurrency", atoms::READ_CONCURRENCY),
         ] {
-            let _ = write!(out, "{label}: ");
+            erts_printf_buf(to, label.as_bytes());
+            erts_printf_buf(to, b": ");
             if let Ok(value) = self.info_item(common, item, &mut hf) {
-                print(out, value, -1);
+                erts_print_term(to, value, -1);
             }
-            out.push(b'\n');
+            erts_printf_buf(to, b"\n");
         }
     }
 
@@ -1546,33 +1554,31 @@ impl TableWriteGuard<'_> {
     /// Replace the table access and heir settings used by `ets:setopts/2`.
     ///
     /// Port of erts/emulator/beam/erl_db.c (`ets_setopts_2`), OTP-29.1.1.
-    pub fn set_access_options(
-        &mut self,
-        protection: Option<Protection>,
-        heir: Option<Option<Heir>>,
-    ) -> Result<(), EtsError> {
-        let common = self.common();
-        if let Some(heir) = heir {
-            let data = heir
-                .filter(|heir| heir.transfer)
-                .map_or(Term::NON_VALUE, |heir| heir.data);
-            // `free_heir_data` then `set_heir`, which allocates the wrapped data with
-            // `erts_db_alloc(ERTS_ALC_T_DB_HEIR_DATA, tb, ..)`.
-            let data = dbterm::HeirData::new(self.counters(), data);
-            common.heir_data.replace(data).free(self.counters());
-            common
-                .heir
-                .set(heir.map_or(Term::NON_VALUE, |heir| heir.pid));
-            common
-                .heir_started_interval
-                .set(heir.map_or(0, |heir| heir.started_interval));
+    pub(crate) fn set_access_options(&mut self, protection: Option<Protection>, heir: HeirUpdate) {
+        match heir {
+            HeirUpdate::Unchanged => {}
+            HeirUpdate::Clear => self.free_heir_data(),
+            HeirUpdate::Set { pid, data } => {
+                self.free_heir_data();
+                // erl_db.c (set_heir): record the live process interval before copying its gift.
+                if let Some(interval) =
+                    crate::erl_process::erts_scheduler().heir_started_interval(pid)
+                {
+                    let common = self.common();
+                    common.heir.set(pid.into());
+                    common.heir_started_interval.set(interval);
+                    common
+                        .heir_data
+                        .set(dbterm::HeirData::new(self.counters(), data));
+                }
+            }
         }
         if let Some(protection) = protection {
+            let common = self.common();
             common
                 .status
                 .set((common.status.get() & !DB_PROTECTION) | protection.status_bits());
         }
-        Ok(())
     }
 }
 
@@ -1615,7 +1621,9 @@ impl TableWriteGuard<'_> {
             .heir_data
             .replace(immediate)
             .free(self.counters());
-        self.common().heir.set(Term::NON_VALUE);
+        self.common()
+            .heir
+            .set(Term::atom(arinsal_term::atoms::NONE));
     }
 }
 
@@ -1826,7 +1834,7 @@ pub(crate) struct DbTableMethod {
     pub(crate) db_select_chunk: DbSelectChunk,
     /// Print the backend part of `ets:info(T, data)` and of `db_info`; `show` adds the
     /// objects.
-    pub(in crate::db) db_print: fn(&mut Vec<u8>, bool, &TableReadGuard<'_>),
+    pub(in crate::db) db_print: fn(&mut dyn std::io::Write, bool, &TableReadGuard<'_>),
     pub(crate) db_select: DbSelect,
     pub(crate) db_select_delete: DbSelectModify,
     /// Resume a trapped select or the continuation of a page; a trap continuation's
@@ -2313,7 +2321,11 @@ impl DbTable {
             is_thread_safe: Cell::new(status & DB_FINE_LOCKED == 0),
             r#type: status,
             owner: Cell::new(creation.owner),
-            heir: Cell::new(creation.heir.map_or(Term::NON_VALUE, |heir| heir.pid)),
+            heir: Cell::new(
+                creation
+                    .heir
+                    .map_or(Term::atom(arinsal_term::atoms::NONE), |heir| heir.pid),
+            ),
             heir_data: Cell::new(heir_data),
             heir_started_interval: Cell::new(creation.heir.map_or(0, |heir| heir.started_interval)),
             the_name: std::sync::atomic::AtomicU64::new(Term::atom(creation.name).tagged_word()),
@@ -2586,17 +2598,12 @@ fn count_external_identities(
 /// `db_info_print(tb, vpdbip)`: the `=ets` header of one table, then `print_table`.
 // Port of erts/emulator/beam/erl_db.c (db_info_print), OTP-29.1.1.
 fn db_info_print(tb: &TableReadGuard<'_>, to: &mut impl std::io::Write, show: bool) {
-    use std::io::Write as _;
-    let mut out = b"=ets:".to_vec();
-    arinsal_arith::printf_term::erts_printf_t(&mut out, tb.owner(), -1);
+    use crate::erl_printf::{erts_print_term, erts_printf_buf, erts_println};
+    erts_printf_buf(to, b"=ets:");
+    erts_print_term(to, tb.owner(), -1);
     // `"Slot: %bpu\n", (Uint) tb`: the table's address.
-    let _ = writeln!(
-        out,
-        "\nSlot: {}",
-        std::ptr::from_ref(tb.db_table()) as usize
-    );
-    tb.print_table(tb.common(), &mut out, show);
-    let _ = to.write_all(&out);
+    erts_println!(to, "\nSlot: {}", std::ptr::from_ref(tb.db_table()) as usize);
+    tb.print_table(tb.common(), to, show);
 }
 
 /// `db_info(to, to_arg, show)`: every live table, for the break handler and the crash dump.

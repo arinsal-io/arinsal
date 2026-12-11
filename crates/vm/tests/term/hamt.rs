@@ -1,7 +1,7 @@
 use arinsal_etf::OwnedTerm;
 use arinsal_term::{
-    Term, TermBuilder, TermKind, VecHeap, boxed_object_words, build_hamt_from_unique, copy_term,
-    exact_eq, from_owned, internal_hash, size_object, to_owned,
+    Header, Term, TermBuilder, TermKind, VecHeap, boxed_object_words, build_hamt_from_unique,
+    copy_term, exact_eq, from_owned, internal_hash, size_object, to_owned,
 };
 #[cfg(not(miri))]
 use arinsal_term::{cmp, loose_eq, make_hash2, phash};
@@ -47,7 +47,7 @@ fn node_shapes(map: Term) -> Vec<(u64, Vec<u8>)> {
         // SAFETY: the map or collision tuple is live for this call.
         let ptr = unsafe { node.raw_ptr() };
         // SAFETY: the header and all node payload words are initialized.
-        let words = unsafe { boxed_object_words(header, ptr) };
+        let words = unsafe { boxed_object_words(Header::from_bits(header), ptr) };
         let start = if node.classify() == TermKind::Tuple || (header >> 6) & 3 == 1 {
             1
         } else {
@@ -480,21 +480,24 @@ fn gc_boxed_word_counts_cover_all_subtags() {
         object[0] = header;
         object[1] = 3; // SubBits flags live in the base pointer, not the header.
         // SAFETY: all four synthetic words are initialized and in bounds.
-        let actual = unsafe { boxed_object_words(header, object.as_ptr()) };
+        let actual = unsafe { boxed_object_words(Header::from_bits(header), object.as_ptr()) };
         similar_asserts::assert_eq!(actual, words as usize);
     }
-    let header = 0x14 | (7 << 16);
-    object[0] = header;
+    let header = Header::from_bits(0x14 | (7 << 16));
+    object[0] = header.bits();
     // SAFETY: the synthetic fun header has seven in-bounds capture slots.
     similar_asserts::assert_eq!(unsafe { boxed_object_words(header, object.as_ptr()) }, 9);
+    let header = Header::from_bits(0x12c);
+    object[0] = header.bits();
     object[1] = 11;
     similar_asserts::assert_eq!(object[1], 11);
     // SAFETY: the synthetic flatmap declares eleven in-bounds values.
     // MAP_HEADER_FLATMAP is 0x12c (arity field 1); type 0 still reads the size word.
-    similar_asserts::assert_eq!(unsafe { boxed_object_words(0x12c, object.as_ptr()) }, 14);
-    let bitmap = 0b1010_0000_0000_0101_u64;
-    for (kind, words) in [(1, 5), (2, 18), (3, 6)] {
-        let header = 0x2c | (kind << 6) | (bitmap << 16);
+    similar_asserts::assert_eq!(unsafe { boxed_object_words(header, object.as_ptr()) }, 14);
+    // erl_map.h MAKE_MAP_HEADER stores size arity 1 on heads and a full bitmap on array heads.
+    for (bits, words) in [(0xa005_006c, 5), (0xffff_01ac, 18), (0xa005_01ec, 6)] {
+        let header = Header::from_bits(bits);
+        object[0] = header.bits();
         // SAFETY: the synthetic HAMT node declares at most eighteen words.
         let actual = unsafe { boxed_object_words(header, object.as_ptr()) };
         similar_asserts::assert_eq!(actual, words);

@@ -329,6 +329,23 @@ pub unsafe fn copy_struct_at<H: HeapAlloc + ?Sized>(
     copy_struct_x(root, hpp, size, off_heap, None)
 }
 
+/// `copy_struct_litopt(obj, sz, &hp, off_heap, litopt)` at a reserved destination.
+///
+/// # Safety
+/// `*hpp` must address `size` writable words independent of the live source. The size must
+/// come from `size_object_litopt(root, literals)`.
+// Port of erts/emulator/beam/copy.c:647 (copy_struct_x), OTP-29.1.1.
+#[inline]
+pub unsafe fn copy_struct_litopt_at<H: HeapAlloc + ?Sized>(
+    root: Term,
+    size: usize,
+    hpp: &mut *mut u64,
+    off_heap: &mut H,
+    literals: &LiteralAreas,
+) -> Term {
+    copy_struct_x(root, hpp, size, off_heap, Some(literals))
+}
+
 /// Copy a sized ETS field at the destination cursor, keeping its root at the front.
 ///
 /// # Safety
@@ -1236,9 +1253,10 @@ pub unsafe fn copy_shared_calculate(obj: Term, info: &mut ShCopy) -> usize {
                                     }
                                 }
                                 MAP => {
-                                    let words = crate::boxed_object_words(hdr, ptr);
+                                    let header = crate::Header::from_bits(hdr);
+                                    let words = crate::boxed_object_words(header, ptr);
                                     sum += words;
-                                    for index in crate::hamt::child_range(hdr, words) {
+                                    for index in crate::hamt::child_range(header, words) {
                                         let child = *ptr.add(index);
                                         if !is_const(child) {
                                             queue.put(child);
@@ -1446,8 +1464,9 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                 hp = hp.add(2 + num_free);
                             }
                             MAP => {
-                                let words = crate::boxed_object_words(hdr, ptr);
-                                let children = crate::hamt::child_range(hdr, words);
+                                let header = crate::Header::from_bits(hdr);
+                                let words = crate::boxed_object_words(header, ptr);
+                                let children = crate::hamt::child_range(header, words);
                                 *resp = (hp as u64) | 2;
                                 *hp = hdr;
                                 // The flatmap size or the HAMT head's total size.
@@ -1543,8 +1562,9 @@ pub unsafe fn copy_shared_perform<H: HeapAlloc + ?Sized>(
                                 hscan = hscan.add(2);
                             }
                             MAP => {
-                                let words = crate::boxed_object_words(word, hscan);
-                                let children = crate::hamt::child_range(word, words);
+                                let header = crate::Header::from_bits(word);
+                                let words = crate::boxed_object_words(header, hscan);
+                                let children = crate::hamt::child_range(header, words);
                                 remaining = children.len();
                                 hscan = hscan.add(children.start);
                             }
@@ -1682,9 +1702,10 @@ pub fn size_shared(obj: Term) -> usize {
                                 }
                             }
                             MAP => {
-                                let words = crate::boxed_object_words(hdr, ptr);
+                                let header = crate::Header::from_bits(hdr);
+                                let words = crate::boxed_object_words(header, ptr);
                                 sum += words;
-                                for index in crate::hamt::child_range(hdr, words) {
+                                for index in crate::hamt::child_range(header, words) {
                                     let child = *ptr.add(index);
                                     if !is_const(child) {
                                         queue.put(child);
@@ -1782,12 +1803,13 @@ pub fn size_shared(obj: Term) -> usize {
                                 }
                             }
                             MAP => {
-                                let words = crate::boxed_object_words(hdr, ptr);
+                                let header = crate::Header::from_bits(hdr);
+                                let words = crate::boxed_object_words(header, ptr);
                                 // copy.c:607 adds a HAMT node's words again in this pass.
                                 if (hdr >> 6) & 3 != 0 {
                                     sum += words;
                                 }
-                                for index in crate::hamt::child_range(hdr, words) {
+                                for index in crate::hamt::child_range(header, words) {
                                     let child = *ptr.add(index);
                                     if !is_const(child) {
                                         queue.put_unchecked(child);

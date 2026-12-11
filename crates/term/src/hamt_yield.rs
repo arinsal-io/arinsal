@@ -861,7 +861,7 @@ impl Chunked {
             heap,
             HALLOC_EXTRA,
             &[
-                node_bitmap_header(1 << maskval(level_hash, depth)),
+                node_bitmap_header(1 << maskval(level_hash, depth)).bits(),
                 res.bits(),
             ],
         )
@@ -989,7 +989,7 @@ impl Chunked {
                     hdr |= 1 << slot;
                     let mut sz = (hdr as u16).count_ones() as usize;
                     let mut builder = factory.produce_boxed_words(heap, sz + 1, HALLOC_EXTRA);
-                    builder.write_words(&[node_bitmap_header(hdr), res.bits()]);
+                    builder.write_words(&[node_bitmap_header(hdr).bits(), res.bits()]);
                     sz -= 1;
                     if sz != 0 && remaining_reds > LOOP_DEPTH_3 {
                         let count = sz.min(((remaining_reds - 1) / LOOP_DEPTH_3) as usize);
@@ -1105,7 +1105,7 @@ impl Chunked {
                         heap,
                         0,
                         &[
-                            head_bitmap_header(1 << slot),
+                            head_bitmap_header(1 << slot).bits(),
                             self.size as u64,
                             self.res.bits(),
                         ],
@@ -1235,7 +1235,7 @@ impl Chunked {
                     self.hdr |= 1 << self.slot;
                     self.sz = (self.hdr as u16).count_ones() as usize;
                     let mut builder = factory.produce_boxed_words(heap, self.sz + 1, HALLOC_EXTRA);
-                    builder.write_words(&[node_bitmap_header(self.hdr), self.res.bits()]);
+                    builder.write_words(&[node_bitmap_header(self.hdr).bits(), self.res.bits()]);
                     self.pending = Some(builder);
                     self.sz -= 1;
                     phase = C::L7Test;
@@ -1325,7 +1325,7 @@ impl Chunked {
                     self.hdr |= 1 << self.slot;
                     self.sz = (self.hdr as u16).count_ones() as usize;
                     let mut builder = factory.produce_boxed_words(heap, self.sz + 1, HALLOC_EXTRA);
-                    builder.write_words(&[node_bitmap_header(self.hdr), self.res.bits()]);
+                    builder.write_words(&[node_bitmap_header(self.hdr).bits(), self.res.bits()]);
                     self.pending = Some(builder);
                     self.sz -= 1;
                     phase = C::L10Test;
@@ -1376,15 +1376,12 @@ impl Chunked {
                     self.hdr |= 1 << self.slot;
                     self.sz = (self.hdr as u16).count_ones() as usize;
                     let mut builder = factory.produce_boxed_words(heap, self.sz + 2, 0);
-                    builder.write_words(&[
-                        if self.hdr == 0xffff {
-                            HEAD_ARRAY_HEADER
-                        } else {
-                            head_bitmap_header(self.hdr)
-                        },
-                        self.size as u64,
-                        self.res.bits(),
-                    ]);
+                    let header = if self.hdr == 0xffff {
+                        HEAD_ARRAY_HEADER
+                    } else {
+                        head_bitmap_header(self.hdr)
+                    };
+                    builder.write_words(&[header.bits(), self.size as u64, self.res.bits()]);
                     self.pending = Some(builder);
                     self.sz -= 1;
                     phase = C::L11Test;
@@ -1502,7 +1499,11 @@ impl HashmapBuild {
                             &mut self.factory,
                             heap,
                             0,
-                            &[head_bitmap_header(1 << slot), 1, self.hxns[0].val.bits()],
+                            &[
+                                head_bitmap_header(1 << slot).bits(),
+                                1,
+                                self.hxns[0].val.bits(),
+                            ],
                         );
                     }
                 },
@@ -1535,11 +1536,11 @@ impl MapNodeChildren {
     /// Start iterating the children of a HAMT node or collision tuple.
     // Port of erts/emulator/beam/external.c:3411-3424 (ENC_HASHMAP_NODE), OTP-29.1.1.
     pub fn new(node: Term) -> Option<Self> {
-        let header = node.header()?;
+        let header = crate::Header::from_bits(node.header()?);
         if !matches!(node.classify(), TermKind::Map | TermKind::Tuple) {
             return None;
         }
-        let front = if header & 63 == crate::MAP {
+        let front = if header.thing_subtag() == crate::MAP {
             child_range(header, 0).start
         } else {
             1
@@ -1551,7 +1552,7 @@ impl MapNodeChildren {
             node,
             front,
             back,
-            head: header & 0x80 != 0,
+            head: header.is_hashmap_head(),
         })
     }
 

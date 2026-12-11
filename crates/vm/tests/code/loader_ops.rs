@@ -171,6 +171,10 @@ run() ->
     <<Header:Info/binary, Pre:10/binary, _, Ops/binary>> = Rest,
     Code = <<Info:32, Header/binary, Pre/binary, 0, Ops/binary>>,
     {ok, Bad} = beam_lib:build_module([{K, if K =:= "Code" -> Code; true -> V end} || {K, V} <- Chunks]),
+    BadMetadata = [begin
+        {ok, Object} = beam_lib:build_module([{Chunk, <<0>>} | lists:keydelete(Chunk, 1, Chunks)]),
+        Object
+    end || Chunk <- ["Attr", "CInf"]],
     ok = logger:add_handler(load_error_probe, load_error_probe, #{config => #{to => self()}}),
     %% The default handler would print the reports into the caller's output.
     Default = [L || {ok, #{level := L}} <- [logger:get_handler_config(default)]],
@@ -178,7 +182,8 @@ run() ->
     %% The reference node runs with `-kernel logger_level emergency`.
     #{level := Primary} = logger:get_primary_config(),
     ok = logger:set_primary_config(level, error),
-    Results = [erlang:prepare_loading(lem, Bad), erlang:prepare_loading(other_name, Beam)],
+    Results = [erlang:prepare_loading(lem, Bad), erlang:prepare_loading(other_name, Beam) |
+               [erlang:prepare_loading(lem, Object) || Object <- BadMetadata]],
     Reports = [receive {report, R} -> R after 5000 -> timeout end || _ <- Results],
     ok = logger:remove_handler(load_error_probe),
     ok = logger:set_primary_config(level, Primary),

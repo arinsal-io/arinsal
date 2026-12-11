@@ -149,13 +149,19 @@ binary_info() ->
 setopts_heir() ->
   Parent = self(),
   Child = spawn(fun() ->
-    T = ets:new(setopts_heir_bifs, [set, public]),
-    true = ets:setopts(T, {heir, Parent, gift}),
+    T = ets:new(setopts_heir_bifs, [set, public, {heir, Parent, {old, gift}}]),
+    true = ets:setopts(T, {protection, protected}),
+    Parent = ets:info(T, heir),
+    true = ets:setopts(T, {heir, none}),
+    none = ets:info(T, heir),
+    true = ets:setopts(T, {heir, Parent}),
+    Parent = ets:info(T, heir),
+    true = ets:setopts(T, {heir, Parent, {new, gift}}),
     ets:insert(T, {key, value}),
     Parent ! {table, T}
   end),
   receive {table, T} ->
-    receive {'ETS-TRANSFER', T, Child, gift} -> ets:info(T, owner) =:= self()
+    receive {'ETS-TRANSFER', T, Child, {new, gift}} -> ets:info(T, owner) =:= self()
     after 1000 -> timeout end
   after 1000 -> {timeout, Child} end.
 

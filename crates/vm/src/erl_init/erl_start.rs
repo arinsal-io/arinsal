@@ -83,7 +83,7 @@ pub fn erl_start(
     let (mut vm, init, boot_argv) = erl_start_init(argv, pre, initial_env)?;
 
     let erts_ebin = root.join(concat!("lib/erts-", env!("ARINSAL_ERTS_VERSION"), "/ebin"));
-    crate::boot::load_preloaded(&erts_ebin)?;
+    crate::boot::load_preloaded(&erts_ebin);
     arinsal_thr_progress::erl_init::erts_set_initialized();
     let init_pid = crate::boot::erl_first_process_otp_init(&mut vm, &init, &boot_argv)?;
     arinsal_term::ptab::set_erts_init_process_id(init_pid.into());

@@ -51,7 +51,7 @@ fn alloc_util_alone(background: bool) -> f64 {
                 })
                 .collect();
             for allocation in bg.iter().step_by(2) {
-                allocator.free(*allocation).unwrap();
+                allocator.free(*allocation);
             }
         }
         let mut live = Vec::with_capacity(32);
@@ -61,7 +61,7 @@ fn alloc_util_alone(background: bool) -> f64 {
                 live.push(allocator.alloc(8 + (rng.next() % 12) as usize * 8).unwrap());
             }
             for allocation in live.drain(..) {
-                allocator.free(allocation).unwrap();
+                allocator.free(allocation);
             }
         }
         per_pair(started, cycles)
@@ -82,7 +82,7 @@ fn instance_layer(background: bool) -> f64 {
                 })
                 .collect();
             for allocation in bg.iter().step_by(2) {
-                allocators.free(*allocation).unwrap();
+                allocators.free(*allocation);
             }
         }
         let mut live = Vec::with_capacity(32);
@@ -96,7 +96,7 @@ fn instance_layer(background: bool) -> f64 {
                 );
             }
             for handle in live.drain(..) {
-                allocators.free(handle).unwrap();
+                allocators.free(handle);
             }
         }
         per_pair(started, cycles)
@@ -117,7 +117,7 @@ fn instance_layer_at(background: bool) -> f64 {
                 })
                 .collect();
             for allocation in bg.iter().step_by(2) {
-                allocators.free(*allocation).unwrap();
+                allocators.free(*allocation);
             }
         }
         let ix = arinsal_alloc::thread_alloc_ix();
@@ -133,7 +133,7 @@ fn instance_layer_at(background: bool) -> f64 {
                 );
             }
             for handle in live.drain(..) {
-                allocators.free_at(ix, handle).unwrap();
+                allocators.free_at(ix, handle);
             }
         }
         per_pair(started, cycles)
@@ -225,7 +225,7 @@ fn alloc_util_split(background: bool) -> (f64, f64) {
                 })
                 .collect();
             for allocation in bg.iter().step_by(2) {
-                allocator.free(*allocation).unwrap();
+                allocator.free(*allocation);
             }
         }
         let mut live = Vec::with_capacity(32);
@@ -238,7 +238,7 @@ fn alloc_util_split(background: bool) -> (f64, f64) {
             alloc_ns += started.elapsed().as_nanos();
             let started = Instant::now();
             for allocation in live.drain(..) {
-                allocator.free(allocation).unwrap();
+                allocator.free(allocation);
             }
             free_ns += started.elapsed().as_nanos();
         }
@@ -320,7 +320,7 @@ fn pair160() {
         if std::env::var_os("PAIR_ONLY_DRIVER").is_none() {
             let util = best(Box::new(move || {
                 let a = allocator.alloc(160).unwrap();
-                allocator.free(a).unwrap();
+                allocator.free(a);
             }));
             eprintln!("AllocUtil alloc+free         {util:6.2} ns");
         }
@@ -329,7 +329,7 @@ fn pair160() {
         let inst = best(Box::new(move || {
             let (h, p) = allocators.alloc_with_ptr_at(1, 160).unwrap();
             std::hint::black_box(p);
-            allocators.free_at(1, h).unwrap();
+            allocators.free_at(1, h);
         }));
         eprintln!("instance layer alloc+free    {inst:6.2} ns");
         let driver = best(Box::new(|| {

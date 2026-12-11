@@ -370,7 +370,7 @@ impl crate::CP<'_> {
         }
     }
 
-    fn ensure_objv_cost(&mut self, words: usize, objv: &mut [Term]) -> u32 {
+    fn ensure_objv_cost(&mut self, words: usize, objv: &mut [Term]) -> i32 {
         let allocation_words = words + arinsal_term::S_RESERVED;
         // Port of erts/emulator/beam/erl_gc.h:132-139 (ERTS_IS_GC_DESIRED), OTP-29.1.1.
         if self.heap().free_words() >= allocation_words && !self.heap().bin_vheap_gc_due() {

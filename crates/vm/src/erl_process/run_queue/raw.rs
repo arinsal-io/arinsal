@@ -426,7 +426,7 @@ pub(crate) fn make_proxy_proc(previous: Option<ProcPtr>, process: ProcPtr, prio:
 pub(crate) fn free_proxy_proc(proxy: ProcPtr) {
     drop(proxy.proxy_real_proc().adopt_proxy_refc());
     debug_assert_ne!(proxy.runq_state(Ordering::Relaxed) & psflg::PROXY, 0);
-    let _ = fix_free_payload_at(ErtsAlcType::PROC, proxy.process.as_ptr().cast());
+    fix_free_payload_at(ErtsAlcType::PROC, proxy.process.as_ptr().cast());
 }
 
 impl ProcPtr {

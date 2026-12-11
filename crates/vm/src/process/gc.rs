@@ -48,8 +48,8 @@ impl CP<'_> {
     /// Charge `cost` reductions for a collection against FCALLS, which stops at zero.
     // Port of erts/emulator/beam/bif.h (BUMP_REDS) as used by erl_gc.c
     // (`erts_gc_after_bif_call_lhf`, `erts_garbage_collect`), OTP-29.1.1.
-    pub(crate) fn bump_gc_reds(&mut self, cost: u32) {
-        crate::natives::bif::bump_reds(self, cost.min(i32::MAX as u32) as i32);
+    pub(crate) fn bump_gc_reds(&mut self, cost: i32) {
+        crate::natives::bif::bump_reds(self, cost);
     }
 
     /// Emit a `garbage_collection` trace event with the GC info list and `{wordsize, Size}`.
@@ -140,7 +140,7 @@ impl CP<'_> {
             fcalls,
             0,
         );
-        (stats.reductions as i32).min(fcalls)
+        stats.reductions.min(fcalls)
     }
 
     /// `erts_garbage_collect(p, need, objv, nobj)`: collect (or delay the collection) so

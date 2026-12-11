@@ -6,7 +6,7 @@
 //! `used_size` and then the words (`mem`). All `unsafe` for heap fragment headers lives here;
 //! the rest of the crate holds a [`HeapFrag`] and calls its safe accessors.
 
-use std::alloc::{Layout, handle_alloc_error};
+use std::alloc::Layout;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
@@ -85,9 +85,9 @@ impl HeapFrag {
             .expect("heap fragment size fits")
             .0
             .pad_to_align();
-        let Ok(block) = arinsal_alloc::typed::heap_frag_alloc(layout.size()) else {
-            handle_alloc_error(layout)
-        };
+        // `ERTS_HEAP_ALLOC` is `erts_alloc`: exhaustion is `erts_alloc_n_enomem`.
+        let block = arinsal_alloc::typed::heap_frag_alloc(layout.size())
+            .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::HEAP_FRAG, layout.size()));
         let frag = Self(block.cast::<ErlHeapFragment>());
         // `ERTS_INIT_HEAP_FRAG`: the fresh block is the caller's alone.
         frag.store(NEXT, 0);

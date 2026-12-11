@@ -265,7 +265,7 @@ impl BeamModuleAssembler {
         self.asm.emit_leave_runtime(Update::HEAP_ALLOC);
 
         let fail_label = arg_label(fail);
-        if fail_label != 0 {
+        if fail_label.get() != 0 {
             let fail = self.resolve_beam_label(fail_label);
             self.asm.emit_test_the_non_value(RET);
             self.asm.jcc(CondCode::E, fail);

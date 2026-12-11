@@ -97,7 +97,7 @@ fn close_pipes(ifd: [RawFd; 2], ofd: [RawFd; 2]) {
 
 /// `errno = err; return ERL_DRV_ERROR_ERRNO;`.
 fn error_errno(err: i32) -> DrvData {
-    sys::set_errno(err);
+    crate::sys_unix::set_errno(err);
     crate::drv::ERL_DRV_ERROR_ERRNO
 }
 
@@ -943,4 +943,4 @@ pub(crate) mod forker;
 mod raw;
 mod sys;
 
-pub(crate) use forker::{open_forker, request_start};
+pub(crate) use forker::{erl_sys_late_init, request_start};

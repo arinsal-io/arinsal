@@ -666,10 +666,6 @@ fn same_trace_session(reference: &TracerRef, session: &ErtsTraceSession) -> bool
     reference.session.same(session)
 }
 
-fn trace_session_alive(reference: &TracerRefSnapshot) -> bool {
-    reference.session.is_alive()
-}
-
 fn trace_ref_session(session: &ErtsTraceSession) -> raw::SessionPointer {
     raw::SessionPointer::from_ref(session)
 }
@@ -699,7 +695,7 @@ pub(crate) fn finish_destroy_session(session: &raw::SessionRef) {
     let notify = global_atoms().intern("notify").expect("trace cleaner atom");
     let mut message = crate::erts_alloc_message_term(Term::atom(notify));
     message.set_from(Term::atom(arinsal_term::atoms::SYSTEM));
-    let _ = crate::erl_process::erts_scheduler().erts_queue_message(cleaner, 0, message);
+    crate::erl_process::erts_scheduler().erts_queue_message(cleaner, 0, message);
 }
 
 /// Release the previous cleaner round, then take the sessions that finished breakpoint clearing.
@@ -727,7 +723,7 @@ pub(crate) fn handle_trace_clean_rpc(
     let pid = Term::from(p.pid());
     crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
         let message = crate::erts_alloc_message_term(pid);
-        let _ = crate::erts_queue_proc_message(esdp, p.process(), cleaner, 0, message);
+        crate::erts_queue_proc_message(esdp, p.process(), cleaner, 0, message);
     });
     *reds.expect("trace-clean RPC counts reductions") = 0;
     Term::NIL
@@ -1022,31 +1018,33 @@ pub(crate) fn port_closed(handle: &crate::port::Port) {
     });
 }
 
-/// `trace_info_pid` of a port in a session: `None` when the port lookup fails, else the
-/// flags and tracer of its enabled ref (`get_tracer_ref` +
-/// `erts_is_tracer_ref_proc_enabled`, which deletes a ref whose tracer is gone).
+/// Flags and tracer for an existing port, defaulting to zero and NIL for an inactive session.
 // Port of erts/emulator/beam/erl_bif_trace.c (trace_info_pid, `is_internal_port(pid_spec)`:
 // erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP)), OTP-29.1.1.
-pub(crate) fn port_tracer_ref(session: u64, port: Term) -> Option<Option<(u64, ErtsTracer)>> {
+pub(crate) fn port_tracer_ref(session: u64, port: Term) -> Option<(u64, ErtsTracer)> {
     crate::port::erts_port().id2port_sflgs(port, crate::drv::SFLGS_INVALID_LOOKUP, |handle| {
-        let found = port_handle_tracee_refs(&handle)
-            .into_iter()
-            .find(|tracer_ref| trace_ref_session_key(tracer_ref) == session)?;
-        if trace_session_alive(&found)
-            && call_enabled_tracer(
-                found.tracer.word(),
-                None,
-                ErtsTracerOpt::Enabled,
-                Term::atom(atoms::TRACE_STATUS),
-                port,
-            ) == Term::atom(atoms::TRACE)
-        {
-            return Some((found.flags, found.tracer));
-        }
-        change_port_tracer_refs(&handle, |refs| {
-            refs.retain(|tracer_ref| tracer_ref.session.key() != session);
+        let found = handle.tracee().with(handle, |refs| {
+            refs.iter()
+                .find(|reference| reference.session.key() == session)
+                .and_then(snapshot_tracee_ref)
         });
-        None
+        let Some(found) = found else {
+            return (0, ErtsTracer::nil());
+        };
+        match is_tracer_ref_enabled(
+            (found.session.is_alive(), found.tracer.word()),
+            port,
+            None,
+            ErtsTracerOpt::Enabled,
+            atoms::TRACE_STATUS,
+        ) {
+            Some(true) => return (found.flags, found.tracer),
+            None if may_remove_tracer_ref() => change_port_tracer_refs(&handle, |refs| {
+                refs.retain(|tracer_ref| tracer_ref.session.key() != session);
+            }),
+            _ => {}
+        }
+        (0, ErtsTracer::nil())
     })
 }
 
@@ -2481,18 +2479,15 @@ pub(crate) fn trace_receive(receiver: &Process, from: Term, msg: Term) {
                 continue;
             }
             let mut scratch = VecHeap::new();
-            let extra = match &te.match_spec {
-                None => None,
+            let pam_result = match &te.match_spec {
+                None => Term::atom(atoms::TRUE),
                 Some(spec) => {
-                    let Some(extra) =
-                        run_event_match(None, id, spec, &[node, sender, msg], &mut scratch)
-                    else {
-                        continue;
-                    };
-                    if reference.flags() & SILENT != 0 {
+                    let result =
+                        run_event_match(None, id, spec, &[node, sender, msg], &mut scratch);
+                    if result == Term::atom(atoms::FALSE) || reference.flags() & SILENT != 0 {
                         continue;
                     }
-                    extra
+                    result
                 }
             };
             let tracer = reference.tracer.word();
@@ -2516,7 +2511,7 @@ pub(crate) fn trace_receive(receiver: &Process, from: Term, msg: Term) {
                     Term::atom(atoms::RECEIVE),
                     msg,
                     None,
-                    extra.unwrap_or(Term::atom(atoms::TRUE)),
+                    pam_result,
                 );
             }
         }
@@ -2542,8 +2537,8 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
             return false;
         }
         let mut scratch = VecHeap::new();
-        let extra = match &te.match_spec {
-            None => None,
+        let pam_result = match &te.match_spec {
+            None => Term::atom(atoms::TRUE),
             Some(spec) => {
                 let result = run_event_match(
                     Some(&mut crate::CP::bif_p(c_p.cast())),
@@ -2552,13 +2547,10 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
                     &[to, msg],
                     &mut scratch,
                 );
-                let Some(message) = result else {
-                    return false;
-                };
-                if reference.flags() & SILENT != 0 {
+                if result == Term::atom(atoms::FALSE) || reference.flags() & SILENT != 0 {
                     return false;
                 }
-                message
+                result
             }
         };
         let missing = if let Some(pid) = Pid::from_term(to) {
@@ -2594,7 +2586,7 @@ pub(crate) fn trace_send(c_p: *mut Process, to: Term, msg: Term) {
                     Term::atom(what),
                     msg,
                     Some(to),
-                    extra.unwrap_or(Term::atom(atoms::TRUE)),
+                    pam_result,
                 );
                 false
             }
@@ -2615,17 +2607,17 @@ fn run_event_match(
     program: &crate::db::match_spec::MatchProgram,
     arguments: &[Term],
     scratch: &mut VecHeap,
-) -> Option<Option<Term>> {
+) -> Term {
     // The result is `false` when nothing matched or `{message,false}`, `true` when there is no
     // message payload, else the payload (erts_match_set_run_trace).
     // `ERTS_PAM_TMP_RESULT`: the payload leaves the pseudo process by a copy.
-    let result = program
+    program
         .run_trace_temporary(c_p, self_, arguments, |result| {
             Ok(result.map(|result| copy_term(result, scratch)))
         })
-        .ok()??;
-    (result != Term::atom(arinsal_term::atoms::FALSE))
-        .then_some((result != Term::atom(arinsal_term::atoms::TRUE)).then_some(result))
+        .ok()
+        .flatten()
+        .unwrap_or(Term::atom(atoms::FALSE))
 }
 
 /// Report `{what, msg}` of a collection of `c_p`.

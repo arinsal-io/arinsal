@@ -188,8 +188,20 @@ impl Vm {
         off_heap_msgq: bool,
     ) -> Result<Pid, VmError> {
         let arity = args.len();
-        let (module_atom, function_atom, _) = mfa_atoms(module, function, arity)
-            .ok_or_else(|| VmError::Load(format!("{module}:{function}/{arity} name")))?;
+        let module_atom = crate::atom_cache::put(module)
+            .as_atom()
+            .expect("builtin system module name");
+        let function_atom = crate::atom_cache::put(function)
+            .as_atom()
+            .expect("builtin system function name");
+        // erl_init.c:339-344 (erl_spawn_system_process) requires a loaded export before spawn.
+        let mfa = crate::export::export_template((module_atom, function_atom, arity as u32));
+        if crate::export::find_function(&mfa, crate::code_ix::erts_active_code_ix()).is_none() {
+            arinsal_term::erts_exit(
+                arinsal_term::ExitMode::Error,
+                &format!("No function {module}:{function}/{arity}"),
+            );
+        }
         // erl_create_process: `arg_size = size_object_litopt(args)`, the initial heap allocated
         // once at `erts_next_heap_size(arg_size + S_RESERVED)`, then the argument list copied
         // into it.
@@ -404,7 +416,9 @@ pub(crate) fn erts_init_scheduling(
         config.dirty_cpu_schedulers as u32,
         config.dirty_io_schedulers as u32,
     );
-    Scheduler::init_scheduling(config, online, dirty_cpu_online)
+    let scheduler = Scheduler::init_scheduling(config, online, dirty_cpu_online);
+    crate::drv::port_task::raw::init_busy_caller_table_alloc(workers);
+    scheduler
 }
 
 /// Starts the scheduler threads once the first process and the system processes exist.
@@ -412,15 +426,4 @@ pub(crate) fn erts_init_scheduling(
 pub(crate) fn erts_start_schedulers() -> Result<(), VmError> {
     crate::erl_process::try_erts_scheduler()?.erts_start_schedulers();
     Ok(())
-}
-
-/// `p->u.initial` for a system or spawned MFA given by name (atoms, as erts keeps them).
-fn mfa_atoms(
-    module: &str,
-    function: &str,
-    arity: usize,
-) -> Option<(arinsal_term::Atom, arinsal_term::Atom, usize)> {
-    let module = crate::atom_cache::put(module).as_atom()?;
-    let function = crate::atom_cache::put(function).as_atom()?;
-    Some((module, function, arity))
 }

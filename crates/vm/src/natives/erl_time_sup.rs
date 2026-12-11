@@ -84,11 +84,11 @@ fn send_time_offset_changed_notifications(new_offset: erl_time_sup::ErtsMonotoni
             key,
             message,
         };
-        let _ = crate::proc_queue_signal(
+        crate::proc_queue_signal(
             None,
             from,
             info.pid,
-            node,
+            &mut Some(node),
             false,
             arinsal_term::message::sigtag::OP_PERSISTENT_MON_MSG,
         );

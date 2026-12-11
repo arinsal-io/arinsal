@@ -324,11 +324,12 @@ pub(crate) fn erts_allocated_areas(p: &mut crate::CP<'_>) -> Term {
 // Port of erts/emulator/beam/erl_alloc.c (erts_allocated_areas, the print_to_p branch),
 // OTP-29.1.1.
 pub(crate) fn erts_allocated_areas_print(to: &mut impl std::io::Write) {
-    let _ = to.write_all(b"=allocated_areas\n");
+    use crate::erl_printf::{erts_printf_buf, erts_println};
+    erts_printf_buf(to, b"=allocated_areas\n");
     for (name, len, values) in allocated_area_values() {
-        let _ = match len {
-            1 => writeln!(to, "{name}: {}", values[0]),
-            _ => writeln!(to, "{name}: {} {}", values[0], values[1]),
+        match len {
+            1 => erts_println!(to, "{name}: {}", values[0]),
+            _ => erts_println!(to, "{name}: {} {}", values[0], values[1]),
         };
     }
 }

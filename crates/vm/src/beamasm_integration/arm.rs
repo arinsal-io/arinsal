@@ -18,6 +18,7 @@ static BGA: InitOnceStatic<BeamGlobalAssembler> = InitOnceStatic::new();
 /// are published as erts' `beam_*` globals.
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:243-397 (beamasm_init), OTP-29.1.1.
 pub(crate) fn beamasm_init() {
+    arinsal_a64::exec::init_cache_info();
     // Port of erts/emulator/beam/jit/beam_jit_main.cpp:198-242,313 (pick_allocator):
     // +JMsingle true, or any +JPperf mode, forces single-mapped RWX memory.
     use crate::beam_jit_main::{BEAMASM_PERF_ENABLED, ERTS_JIT_PERF_SUPPORT, ERTS_JIT_SINGLE_MAP};
@@ -468,7 +469,7 @@ pub(crate) fn compile(
     state: &mut arinsal_beamops::LoaderState,
     input: &[u8],
     line_breakpoints: bool,
-) -> Result<(), arinsal_beamjit::CompileError> {
+) -> Result<(), arinsal_beamops::LoadCodeError> {
     let ga = bga();
     let module_name = global_atoms()
         .text(state.beam.module_atom())
@@ -540,21 +541,25 @@ pub(crate) fn compile(
     let dynamics = (0..beam.dynamic_literals.count() as i64).map(|i| !i);
     let rodata = |label| arinsal_beamjit::beamasm_get_rodata(ba, label).expect("embedded section");
     // Port of erts/emulator/beam/jit/asm_load.c:1081-1117: the chunks and their decoded sizes.
-    let decoded_size = |chunk: &[u8], name: &str| {
+    let decoded_size = |chunk: &[u8], line, text| {
         if chunk.is_empty() {
             Ok(0)
         } else {
             arinsal_external::external_dec_size::erts_decode_ext_size(chunk)
                 .map(|(size, _)| size as u64)
-                .ok_or_else(|| {
-                    arinsal_beamjit::CompileError::Assemble(format!(
-                        "bad external term representation of {name}"
-                    ))
-                })
+                .ok_or_else(|| state.beam_load_error(line, text))
         }
     };
-    let attr_size_on_heap = decoded_size(attributes, "module attributes")?;
-    let compile_size_on_heap = decoded_size(compile_info, "compilation information")?;
+    let attr_size_on_heap = decoded_size(
+        attributes,
+        1088,
+        "bad external term representation of module attributes",
+    )?;
+    let compile_size_on_heap = decoded_size(
+        compile_info,
+        1105,
+        "bad external term representation of compilation information",
+    )?;
     let mut header_words = vec![
         (
             core::mem::offset_of!(BeamCodeHeader, literal_area),

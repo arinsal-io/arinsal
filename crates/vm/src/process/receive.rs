@@ -91,7 +91,12 @@ impl crate::CP<'_> {
         match flags & node_flag::TYPE_MASK {
             node_type::MONITOR_PROC => {
                 let c_p = self.process();
-                crate::signals::erts_proc_sig_send_demonitor(c_p, origin);
+                crate::signals::erts_proc_sig_send_demonitor(
+                    Some(c_p),
+                    c_p.pid().into(),
+                    false,
+                    origin,
+                );
             }
             node_type::MONITOR_PORT => {
                 let port = origin.view().other();

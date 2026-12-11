@@ -621,9 +621,9 @@ fn prepare(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
     }) else {
         return erts_bif_prep_error(p, EXC_BADARG);
     };
-    // The loader reported a `BeamLoadError*` at its site (`beam_load_report_error`).
-    let Ok(magic) = prepared else {
-        return make_tuple(p, &[Term::atom(atoms::ERROR), Term::atom(atoms::BADFILE)]);
+    let magic = match prepared {
+        Ok(magic) => magic,
+        Err(error) => return make_tuple(p, &[Term::atom(atoms::ERROR), error.reason()]),
     };
     // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_prepare_loading_2),
     // OTP-29.1.1: `HAlloc(BIF_P, ERTS_MAGIC_REF_THING_SIZE)` takes a heap fragment when the
@@ -1391,7 +1391,7 @@ fn wakeup_literal_area_collector() {
         .expect("the system collector");
     let message = crate::erts_alloc_message_term(Term::atom(atoms::COPY_LITERALS));
     crate::erts_get_scheduler_data(|esdp| {
-        let _ = crate::erts_queue_system_message(esdp, collector, message);
+        crate::erts_queue_system_message(esdp, collector, message);
     })
     .expect("the collector wakeup runs on a scheduler");
 }
@@ -1406,7 +1406,7 @@ pub(crate) fn notify_release_literals(c_p: Option<&Process>) {
     match c_p {
         None => {
             crate::erts_get_scheduler_data(|esdp| {
-                let _ = crate::erts_queue_system_message(esdp, collector, message);
+                crate::erts_queue_system_message(esdp, collector, message);
             })
             .expect("erts_queue_release_literals(NULL) runs on a scheduler");
         }
@@ -1417,7 +1417,7 @@ pub(crate) fn notify_release_literals(c_p: Option<&Process>) {
                 } else {
                     0
                 };
-                let _ = crate::erts_queue_proc_message(esdp, c_p, collector, locks, message);
+                crate::erts_queue_proc_message(esdp, c_p, collector, locks, message);
             })
             .expect("erts_queue_release_literals(c_p) runs on a scheduler");
         }

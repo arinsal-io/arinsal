@@ -10,12 +10,17 @@
 //! reference operation steps back to the header to use the one atomic count.
 
 use std::ffi::{c_char, c_void};
+use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering;
 
-use arinsal_alloc::raw::{BinaryView, DRIVER_BINARY_OFFSET, header_of_driver_binary};
+use arinsal_alloc::raw::DRIVER_BINARY_OFFSET;
 use arinsal_alloc::typed::BinaryBlock;
 
 use crate::drv::layout;
+
+#[allow(unsafe_code)]
+mod raw;
+pub(crate) use raw::view;
 
 /// Public `ErlDrvBinary` header; `orig_bytes` follows `orig_size`.
 #[repr(C)]
@@ -47,14 +52,6 @@ pub(crate) fn driver_binary(header: *const u64) -> *mut ErlDrvBinary {
 /// `ErlDrvBinary` whose `orig_bytes` is the payload.
 pub(crate) fn of_refc(bin: &arinsal_term::RefcBinary) -> *mut ErlDrvBinary {
     bin.as_ptr().wrapping_sub(DATA_OFFSET).cast_mut().cast()
-}
-
-/// `ErlDrvBinary2Binary`: the header and its allocation, bounded by `orig_size`.
-pub(crate) fn view<'a>(bin: *mut ErlDrvBinary) -> BinaryView<'a> {
-    let header = header_of_driver_binary(bin.cast::<u8>());
-    // SAFETY: every ErlDrvBinary the ABI hands out lies DRIVER_BINARY_OFFSET bytes into a live
-    // Binary allocation; orig_size bounds its payload.
-    unsafe { BinaryView::from_header(header) }
 }
 
 /// Port of erts/emulator/beam/io.c (driver_alloc_binary), OTP-29.1.1.
@@ -119,8 +116,8 @@ pub(crate) fn take_binary(bin: *mut ErlDrvBinary) -> arinsal_alloc::raw::OwnedBi
 pub(crate) fn from_bytes(data: &[u8]) -> *mut ErlDrvBinary {
     let bin = alloc_binary(data.len());
     if !bin.is_null() {
-        // SAFETY: the binary has room for data.len() bytes and does not overlap `data`.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), bytes_ptr(bin), data.len()) };
+        let payload = bytes_ptr(bin).cast::<MaybeUninit<u8>>();
+        crate::drv::mem::slice_mut(payload, data.len()).write_copy_of_slice(data);
     }
     bin
 }
@@ -143,6 +140,7 @@ pub fn free(ptr: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arinsal_alloc::raw::header_of_driver_binary;
     use arinsal_alloc::typed::BIN_FLAG_DRV;
     use similar_asserts::assert_eq;
 
@@ -161,8 +159,7 @@ mod tests {
         let v = view(bin);
         assert_eq!(v.flags(), Some(BIN_FLAG_DRV));
         assert_eq!(v.capacity(), Some(5));
-        // SAFETY: `bin` is a live driver binary.
-        assert_eq!(unsafe { (*bin).orig_size }, 5);
+        assert_eq!(crate::drv::mem::deref(bin).unwrap().orig_size, 5);
         assert_eq!(bytes_ptr(bin).cast_const(), v.bytes_ptr());
         assert_eq!(get_refc(bin), 1);
         assert_eq!(inc_refc(bin), 2);
@@ -183,8 +180,7 @@ mod tests {
         crate::drv::mem::slice_mut(bytes_ptr(bin), 3).copy_from_slice(b"abc");
         let bin = realloc_binary(bin, 4096);
         assert!(!bin.is_null());
-        // SAFETY: `bin` is a live driver binary.
-        assert_eq!(unsafe { (*bin).orig_size }, 4096);
+        assert_eq!(crate::drv::mem::deref(bin).unwrap().orig_size, 4096);
         assert_eq!(view(bin).capacity(), Some(4096));
         assert_eq!(crate::drv::mem::slice(bytes_ptr(bin), 3), b"abc");
         assert_eq!(get_refc(bin), 1);

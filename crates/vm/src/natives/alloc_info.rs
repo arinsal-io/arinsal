@@ -9,6 +9,7 @@
 
 use super::{bld_char_list, sint_words, uint_words};
 use crate::ProcRef;
+use crate::erl_printf::{erts_print, erts_println};
 use crate::natives::bif::erts_bif_prep_error;
 use arinsal_alloc::ALLOCATOR_NAMES;
 use arinsal_alloc::alloc_util::{
@@ -63,9 +64,10 @@ impl ErtsIRefStorage {
             return Some(Self::Magic(owner));
         }
         let ids = reference.local_ref_numbers()?;
-        match reference.local_pid_ref_pid_word()? {
-            Some(pid_word) => Some(Self::PidRef(ids, pid_word)),
-            None => Some(Self::Ordinary(ids)),
+        match reference.ref_kind() {
+            arinsal_term::RefKind::PidRef(pid_word) => Some(Self::PidRef(ids, pid_word)),
+            arinsal_term::RefKind::NonPidRef => Some(Self::Ordinary(ids)),
+            arinsal_term::RefKind::NotRef => None,
         }
     }
 
@@ -162,8 +164,7 @@ fn send_alloc_info_reply(request: &ErtsAllocInfoReq) {
             builder.tuple3(reference, ix_term, ai_list)
         },
         |node, locks| {
-            let _ =
-                crate::erl_process::erts_scheduler().erts_queue_message(&request.proc, locks, node);
+            crate::erl_process::erts_scheduler().erts_queue_message(&request.proc, locks, node);
         },
     );
 }
@@ -586,10 +587,12 @@ pub(super) fn erts_alcu_au_info_options<H: HeapAlloc + ?Sized>(
     b: Option<&mut Bld<'_, '_, H>>,
 ) -> Term {
     if let Some(to) = print_to {
-        let _ = write!(
+        erts_print!(
             to,
             "option mmc: {}\noption ycs: {}\noption sac: {}\n",
-            alcu.mmc, alcu.ycs, alcu.sac
+            alcu.mmc,
+            alcu.ycs,
+            alcu.sac
         );
     }
     let Some(b) = b else { return Term::NIL };
@@ -611,11 +614,11 @@ pub(super) fn erts_mmap_info_options<H: HeapAlloc + ?Sized>(
     b: Option<&mut Bld<'_, '_, H>>,
 ) -> Term {
     if let Some(to) = print_to {
-        let _ = writeln!(to, "{prefix}scs: {}", options.scs);
+        erts_println!(to, "{prefix}scs: {}", options.scs);
         if options.supercarrier {
-            let _ = writeln!(to, "{prefix}sco: {}", options.sco);
-            let _ = writeln!(to, "{prefix}scrpm: {}", options.scrpm);
-            let _ = writeln!(to, "{prefix}scrfsd: {}", options.scrfsd);
+            erts_println!(to, "{prefix}sco: {}", options.sco);
+            erts_println!(to, "{prefix}scrpm: {}", options.scrpm);
+            erts_println!(to, "{prefix}scrfsd: {}", options.scrfsd);
         }
     }
     let Some(b) = b else { return Term::NIL };
@@ -674,21 +677,21 @@ fn erts_mmap_info<H: HeapAlloc + ?Sized>(
             let prefix = "supercarrier ";
             let s = &emis.sizes;
             let g = &emis.segs;
-            let _ = writeln!(to, "{prefix}total size: {}", s[0]);
-            let _ = writeln!(to, "{prefix}total sa size: {}", s[1]);
-            let _ = writeln!(to, "{prefix}total sua size: {}", s[2]);
-            let _ = writeln!(to, "{prefix}used size: {}", s[3]);
-            let _ = writeln!(to, "{prefix}used sa size: {}", s[4]);
-            let _ = writeln!(to, "{prefix}used sua size: {}", s[5]);
-            let _ = writeln!(to, "{prefix}used free segs: {}", g[0]);
-            let _ = writeln!(to, "{prefix}max free segs: {}", g[1]);
-            let _ = writeln!(to, "{prefix}allocated free segs: {}", g[2]);
-            let _ = writeln!(to, "{prefix}reserved free segs: {}", g[3]);
-            let _ = writeln!(to, "{prefix}sa free segs: {}", g[4]);
-            let _ = writeln!(to, "{prefix}sua free segs: {}", g[5]);
+            erts_println!(to, "{prefix}total size: {}", s[0]);
+            erts_println!(to, "{prefix}total sa size: {}", s[1]);
+            erts_println!(to, "{prefix}total sua size: {}", s[2]);
+            erts_println!(to, "{prefix}used size: {}", s[3]);
+            erts_println!(to, "{prefix}used sa size: {}", s[4]);
+            erts_println!(to, "{prefix}used sua size: {}", s[5]);
+            erts_println!(to, "{prefix}used free segs: {}", g[0]);
+            erts_println!(to, "{prefix}max free segs: {}", g[1]);
+            erts_println!(to, "{prefix}allocated free segs: {}", g[2]);
+            erts_println!(to, "{prefix}reserved free segs: {}", g[3]);
+            erts_println!(to, "{prefix}sa free segs: {}", g[4]);
+            erts_println!(to, "{prefix}sua free segs: {}", g[5]);
         }
         if !no_os_mmap {
-            let _ = writeln!(to, "os mmap size used: {}", emis.os_used);
+            erts_println!(to, "os mmap size used: {}", emis.os_used);
         }
     }
 
@@ -731,9 +734,9 @@ pub(super) fn erts_mseg_info_options<H: HeapAlloc + ?Sized>(
     b: Option<&mut Bld<'_, '_, H>>,
 ) -> Term {
     if let Some(to) = print_to {
-        let _ = writeln!(to, "{prefix}amcbf: {}", config.absolute_bad_fit);
-        let _ = writeln!(to, "{prefix}rmcbf: {}", config.relative_bad_fit);
-        let _ = writeln!(to, "{prefix}mcs: {}", config.max_cache_size);
+        erts_println!(to, "{prefix}amcbf: {}", config.absolute_bad_fit);
+        erts_println!(to, "{prefix}rmcbf: {}", config.relative_bad_fit);
+        erts_println!(to, "{prefix}mcs: {}", config.max_cache_size);
     }
     let Some(b) = b else { return Term::NIL };
     let mut res = Term::NIL;
@@ -761,7 +764,7 @@ fn erts_mseg_info<H: HeapAlloc + ?Sized>(
     if !only_sz {
         // info_version
         if let Some(to) = print_to.as_deref_mut() {
-            let _ = writeln!(to, "version: {}", info.version);
+            erts_println!(to, "version: {}", info.version);
         }
         if let Some(b) = b.as_deref_mut() {
             values[0] = b.string(info.version);
@@ -778,7 +781,7 @@ fn erts_mseg_info<H: HeapAlloc + ?Sized>(
     let mut mk_values = [Term::NIL; 3];
     if !only_sz {
         if let Some(to) = print_to.as_deref_mut() {
-            let _ = writeln!(to, "memory kind: all memory");
+            erts_println!(to, "memory kind: all memory");
         }
         if let Some(b) = b.as_deref_mut() {
             mk_values[0] = b.string("all memory");
@@ -788,19 +791,23 @@ fn erts_mseg_info<H: HeapAlloc + ?Sized>(
     let st = &info.status;
     if let Some(to) = print_to.as_deref_mut() {
         if !only_sz {
-            let _ = writeln!(to, "cached_segments: {}", st.cached_segments);
-            let _ = writeln!(to, "cache_hits: {}", st.cache_hits);
-            let _ = writeln!(
+            erts_println!(to, "cached_segments: {}", st.cached_segments);
+            erts_println!(to, "cache_hits: {}", st.cache_hits);
+            erts_println!(
                 to,
                 "segments: {} {} {}",
-                st.segments_current, st.segments_max, st.segments_max_ever
+                st.segments_current,
+                st.segments_max,
+                st.segments_max_ever
             );
-            let _ = writeln!(to, "segments_watermark: {}", st.segments_watermark);
+            erts_println!(to, "segments_watermark: {}", st.segments_watermark);
         }
-        let _ = writeln!(
+        erts_println!(
             to,
             "segments_size: {} {} {}",
-            st.size_current, st.size_max, st.size_max_ever
+            st.size_current,
+            st.size_max,
+            st.size_max_ever
         );
     }
     let mut status = Term::NIL;
@@ -845,9 +852,9 @@ fn erts_mseg_info<H: HeapAlloc + ?Sized>(
     if let Some(to) = print_to {
         for (name, cc) in entries {
             if cc.giga == 0 {
-                let _ = writeln!(to, "mseg_{name} calls: {}", cc.count);
+                erts_println!(to, "mseg_{name} calls: {}", cc.count);
             } else {
-                let _ = writeln!(to, "mseg_{name} calls: {}{:09}", cc.giga, cc.count);
+                erts_println!(to, "mseg_{name} calls: {}{:09}", cc.giga, cc.count);
             }
         }
     }
@@ -894,7 +901,7 @@ pub(super) fn info_options<H: HeapAlloc + ?Sized>(
     let Some(opts) = opts else {
         // `!allctr`.
         if let Some(to) = print_to {
-            let _ = writeln!(to, "option e: false");
+            erts_println!(to, "option e: false");
         }
         let Some(b) = b else { return Term::NIL };
         let mut res = Term::NIL;
@@ -912,7 +919,7 @@ pub(super) fn info_options<H: HeapAlloc + ?Sized>(
         } else {
             "false".to_owned()
         };
-        let _ = write!(
+        erts_print!(
             to,
             "option e: true\noption t: {topt}\noption ramv: {}\noption atags: {}\n\
              option sbct: {}\noption asbcst: {}\noption rsbcst: {}\noption rsbcmt: {}\n\
@@ -939,9 +946,9 @@ pub(super) fn info_options<H: HeapAlloc + ?Sized>(
         );
         // (*allctr->info_options)(allctr, "option ", ...).
         if let Some(mbsd) = opts.mbsd {
-            let _ = writeln!(to, "option mbsd: {mbsd}");
+            erts_println!(to, "option mbsd: {mbsd}");
         }
-        let _ = writeln!(to, "option as: {}", opts.strategy.as_name());
+        erts_println!(to, "option as: {}", opts.strategy.as_name());
     }
     let Some(b) = b else { return Term::NIL };
     let mut res = Term::NIL;
@@ -995,7 +1002,7 @@ fn erts_alcu_info<H: HeapAlloc + ?Sized>(
 ) -> Term {
     let (strategy_version, util_version) = info.version;
     if let Some(to) = print_to.as_deref_mut() {
-        let _ = writeln!(to, "versions: {strategy_version} {util_version}");
+        erts_println!(to, "versions: {strategy_version} {util_version}");
     }
     let sett = info_options(
         Some(&info.options),
@@ -1112,7 +1119,7 @@ fn sz_info_fix<H: HeapAlloc + ?Sized>(
     let mut res = Term::NIL;
     for &(name, alloced, used) in fix.entries.iter().rev() {
         if let Some(to) = print_to.as_deref_mut() {
-            let _ = writeln!(to, "{label}: {name} {alloced} {used}");
+            erts_println!(to, "{label}: {name} {alloced} {used}");
         }
         if let Some(b) = b.as_deref_mut() {
             let (a, u) = (b.uint(alloced as u64), b.uint(used as u64));
@@ -1133,35 +1140,43 @@ fn info_carriers<H: HeapAlloc + ?Sized>(
     if let Some(to) = print_to {
         for (ix, name) in alloc_nos() {
             let bs = &cs.blocks[ix];
-            let _ = writeln!(
+            erts_println!(
                 to,
                 "{prefix}blocks[{name}] count: {} {} {}",
-                bs.curr.no, bs.max.no, bs.max_ever.no
+                bs.curr.no,
+                bs.max.no,
+                bs.max_ever.no
             );
-            let _ = writeln!(
+            erts_println!(
                 to,
                 "{prefix}blocks[{name}] size: {} {} {}",
-                bs.curr.size, bs.max.size, bs.max_ever.size
+                bs.curr.size,
+                bs.max.size,
+                bs.max_ever.size
             );
         }
-        let _ = writeln!(
+        erts_println!(
             to,
             "{prefix}carriers: {} {} {}",
-            cs.carriers, cs.carriers_max, cs.carriers_max_ever
+            cs.carriers,
+            cs.carriers_max,
+            cs.carriers_max_ever
         );
-        let _ = writeln!(to, "{prefix}mseg carriers: {}", cs.mseg_alloc_carriers);
-        let _ = writeln!(to, "{prefix}sys_alloc carriers: {}", cs.sys_alloc_carriers);
-        let _ = writeln!(
+        erts_println!(to, "{prefix}mseg carriers: {}", cs.mseg_alloc_carriers);
+        erts_println!(to, "{prefix}sys_alloc carriers: {}", cs.sys_alloc_carriers);
+        erts_println!(
             to,
             "{prefix}carriers size: {} {} {}",
-            cs.carriers_size, cs.carriers_size_max, cs.carriers_size_max_ever
+            cs.carriers_size,
+            cs.carriers_size_max,
+            cs.carriers_size_max_ever
         );
-        let _ = writeln!(
+        erts_println!(
             to,
             "{prefix}mseg carriers size: {}",
             cs.mseg_alloc_carriers_size
         );
-        let _ = writeln!(
+        erts_println!(
             to,
             "{prefix}sys_alloc carriers size: {}",
             cs.sys_alloc_carriers_size
@@ -1225,16 +1240,20 @@ fn sz_info_carriers<H: HeapAlloc + ?Sized>(
     if let Some(to) = print_to {
         for (ix, name) in alloc_nos() {
             let bs = &cs.blocks[ix];
-            let _ = writeln!(
+            erts_println!(
                 to,
                 "{prefix}blocks[{name}] size: {} {} {}",
-                bs.curr.size, bs.max.size, bs.max_ever.size
+                bs.curr.size,
+                bs.max.size,
+                bs.max_ever.size
             );
         }
-        let _ = writeln!(
+        erts_println!(
             to,
             "{prefix}carriers size: {} {} {}",
-            cs.carriers_size, cs.carriers_size_max, cs.carriers_size_max_ever
+            cs.carriers_size,
+            cs.carriers_size_max,
+            cs.carriers_size_max_ever
         );
     }
     let Some(b) = b else { return Term::NIL };
@@ -1277,15 +1296,15 @@ fn info_calls<H: HeapAlloc + ?Sized>(
         .strip_suffix("alloc")
         .expect("alloc_util allocator name ends in alloc");
     if let Some(to) = print_to {
-        let _ = writeln!(to, "{prefix}alloc calls: {}", cc_raw(calls.alloc));
-        let _ = writeln!(to, "{prefix}free calls: {}", cc_raw(calls.free));
-        let _ = writeln!(to, "{prefix}realloc calls: {}", cc_raw(calls.realloc));
-        let _ = writeln!(to, "mseg_alloc calls: {}", cc_raw(calls.mseg_alloc));
-        let _ = writeln!(to, "mseg_dealloc calls: {}", cc_raw(calls.mseg_dealloc));
-        let _ = writeln!(to, "mseg_realloc calls: {}", cc_raw(calls.mseg_realloc));
-        let _ = writeln!(to, "sys_alloc calls: {}", cc_raw(calls.sys_alloc));
-        let _ = writeln!(to, "sys_free calls: {}", cc_raw(calls.sys_free));
-        let _ = writeln!(to, "sys_realloc calls: {}", cc_raw(calls.sys_realloc));
+        erts_println!(to, "{prefix}alloc calls: {}", cc_raw(calls.alloc));
+        erts_println!(to, "{prefix}free calls: {}", cc_raw(calls.free));
+        erts_println!(to, "{prefix}realloc calls: {}", cc_raw(calls.realloc));
+        erts_println!(to, "mseg_alloc calls: {}", cc_raw(calls.mseg_alloc));
+        erts_println!(to, "mseg_dealloc calls: {}", cc_raw(calls.mseg_dealloc));
+        erts_println!(to, "mseg_realloc calls: {}", cc_raw(calls.mseg_realloc));
+        erts_println!(to, "sys_alloc calls: {}", cc_raw(calls.sys_alloc));
+        erts_println!(to, "sys_free calls: {}", cc_raw(calls.sys_free));
+        erts_println!(to, "sys_realloc calls: {}", cc_raw(calls.sys_realloc));
     }
     let Some(b) = b else { return Term::NIL };
     let mut res = Term::NIL;
@@ -1321,14 +1340,14 @@ fn info_cpool<H: HeapAlloc + ?Sized>(
     if let Some(to) = print_to {
         for (ix, name) in alloc_nos() {
             if !sz_only {
-                let _ = writeln!(to, "{prefix}blocks[{name}] count: {}", pool.blocks[ix]);
+                erts_println!(to, "{prefix}blocks[{name}] count: {}", pool.blocks[ix]);
             }
-            let _ = writeln!(to, "{prefix}blocks[{name}] size: {}", pool.blocks_size[ix]);
+            erts_println!(to, "{prefix}blocks[{name}] size: {}", pool.blocks_size[ix]);
         }
         if !sz_only {
-            let _ = writeln!(to, "{prefix}carriers: {}", pool.carriers);
+            erts_println!(to, "{prefix}carriers: {}", pool.carriers);
         }
-        let _ = writeln!(to, "{prefix}carriers size: {}", pool.carriers_size);
+        erts_println!(to, "{prefix}carriers size: {}", pool.carriers_size);
     }
     let Some(b) = b else { return Term::NIL };
     let mut res = Term::NIL;
@@ -1391,7 +1410,7 @@ pub(crate) fn erts_allocator_info(to: &mut dyn Write) {
     for name in std::iter::once("sys_alloc").chain(ALLOCATOR_NAMES) {
         let ai = arinsal_alloc::typed::allocator_info_entry(name).expect("allocator number");
         if ai.thr_spec == 0 {
-            let _ = writeln!(to, "=allocator:{name}");
+            erts_println!(to, "=allocator:{name}");
             let info = (ai.enabled != 0 && ai.alloc_util != 0)
                 .then(|| arinsal_alloc::typed::allocator_info(name, 0, false))
                 .flatten();
@@ -1403,14 +1422,14 @@ pub(crate) fn erts_allocator_info(to: &mut dyn Write) {
             let Some(info) = arinsal_alloc::typed::allocator_info(name, ix, false) else {
                 continue;
             };
-            let _ = writeln!(to, "=allocator:{name}[{ix}]");
+            erts_println!(to, "=allocator:{name}[{ix}]");
             print_allocator(to, name, &ai, Some(info));
         }
     }
 
     // HAVE_ERTS_MSEG
     for i in 0..=crate::erl_process::erts_no_schedulers() {
-        let _ = writeln!(to, "=allocator:mseg_alloc[{i}]");
+        erts_println!(to, "=allocator:mseg_alloc[{i}]");
         let info = arinsal_alloc::mseg::erts_mseg_info(i, false);
         erts_mseg_info(&info, Some(&mut *to), false, no_b.as_deref_mut());
     }
@@ -1418,19 +1437,19 @@ pub(crate) fn erts_allocator_info(to: &mut dyn Write) {
         ("default_mmap", &arinsal_alloc::mmap::ERTS_DFLT_MMAPPER),
         ("literal_mmap", &arinsal_alloc::mmap::ERTS_LITERAL_MMAPPER),
     ] {
-        let _ = writeln!(to, "=allocator:erts_mmap.{name}");
+        erts_println!(to, "=allocator:erts_mmap.{name}");
         let mut emis = arinsal_alloc::mmap::ErtsMmapInfoStruct::default();
         arinsal_alloc::mmap::erts_mmap_info(mm, &mut emis);
         erts_mmap_info(mm, Some(&mut *to), no_b.as_deref_mut(), &emis);
     }
 
-    let _ = writeln!(to, "=allocator:alloc_util");
+    erts_println!(to, "=allocator:alloc_util");
     erts_alcu_au_info_options(
         &arinsal_alloc::alloc_util::erts_alcu_au_info_options(),
         Some(&mut *to),
         no_b,
     );
-    let _ = writeln!(to, "=allocator:instr");
+    erts_println!(to, "=allocator:instr");
 }
 
 /// The body of one `=allocator:` block of `erts_allocator_info`.
@@ -1442,7 +1461,7 @@ fn print_allocator(
     info: Option<AllocatorInfo>,
 ) {
     if ai.enabled == 0 {
-        let _ = writeln!(to, "option e: false");
+        erts_println!(to, "option e: false");
         return;
     }
     match info {
@@ -1456,13 +1475,13 @@ fn print_allocator(
         None => {
             // ERTS_ALC_A_SYSTEM.
             let sas = arinsal_alloc::sys_alloc_stat();
-            let _ = writeln!(to, "option e: true");
-            let _ = writeln!(to, "option m: libc");
+            erts_println!(to, "option e: true");
+            erts_println!(to, "option m: libc");
             if sas.trim_threshold >= 0 {
-                let _ = writeln!(to, "option tt: {}", sas.trim_threshold);
+                erts_println!(to, "option tt: {}", sas.trim_threshold);
             }
             if sas.top_pad >= 0 {
-                let _ = writeln!(to, "option tp: {}", sas.top_pad);
+                erts_println!(to, "option tp: {}", sas.top_pad);
             }
         }
     }

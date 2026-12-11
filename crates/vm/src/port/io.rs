@@ -105,10 +105,10 @@ pub(crate) fn deliver_data(
                 fragment.build_message_heap(build)
             });
             trace_port_send(*port, owner, node.message_words().term, true);
-            let _ = scheduler.erts_queue_message(receiver, 0, node);
+            scheduler.erts_queue_message(receiver, 0, node);
         } else {
             Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
-                let _ = scheduler.erts_queue_message(receiver, locks, node);
+                scheduler.erts_queue_message(receiver, locks, node);
             });
         }
     });
@@ -201,10 +201,10 @@ pub(crate) fn deliver_vec(
                 fragment.build_message_heap(build)
             });
             trace_port_send(*port, owner, node.message_words().term, true);
-            let _ = scheduler.erts_queue_message(receiver, 0, node);
+            scheduler.erts_queue_message(receiver, 0, node);
         } else {
             Message::alloc_message_heap(receiver, None, port_term, need, build, |node, locks| {
-                let _ = scheduler.erts_queue_message(receiver, locks, node);
+                scheduler.erts_queue_message(receiver, locks, node);
             });
         }
     });
@@ -247,7 +247,7 @@ pub(crate) fn deliver_term(
                 if trace_send {
                     trace_port_send(*port, target, node.message_words().term, true);
                 }
-                let _ = scheduler.erts_queue_message(receiver, locks, node);
+                scheduler.erts_queue_message(receiver, locks, node);
             },
         );
         if built { 1 } else { -1 }
@@ -340,13 +340,10 @@ pub(crate) fn monitor_process(port: &crate::drv::Port, pid: u64, monitor: u64) -
             None,
         );
         // DRV_MONITOR_LOCK_PDL orders a racing erts_fire_port_monitor after the insert.
-        let sent = crate::erts_proc_sig_send_from(
-            port.id(),
-            target,
-            crate::Signal::Monitor { half: target_half },
-        );
-        if sent.is_err() {
-            // erts_monitor_release_both
+        if let Err(target_half) =
+            crate::erts_proc_sig_send_monitor(None, port.id(), target, target_half)
+        {
+            crate::proc_create::ProcessMonitor::release_both(origin, target_half);
             return false;
         }
         monitors.insert(origin);
@@ -364,9 +361,7 @@ pub(crate) fn demonitor_process(port: &crate::drv::Port, monitor: u64) -> bool {
         let Some(origin) = monitors.remove(reference.term()) else {
             return false;
         };
-        let pid = Pid::from_internal(origin.view().other());
-        let _ =
-            crate::erts_proc_sig_send_from(port.id(), pid, crate::Signal::DemonitorOrigin(origin));
+        crate::signals::erts_proc_sig_send_demonitor(None, port.id(), false, origin);
         true
     })
 }
@@ -583,7 +578,7 @@ fn reply_io_bytes(
                 builder.tuple4(reference, sched, ein, eout)
             },
             |node, locks| {
-                let _ = crate::erts_queue_message(esdp, receiver, locks, node);
+                crate::erts_queue_message(esdp, receiver, locks, node);
             },
         );
     });

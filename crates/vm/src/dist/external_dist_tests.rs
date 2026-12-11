@@ -123,15 +123,17 @@ fn fragmented_dist_payload_is_joined_after_control_decode() {
     let mut external = edep(&mut ede_data, &[], Some(&*dep));
     let words = usize::try_from(erts_decode_dist_ext_size(&mut external, false, false)).unwrap();
     let mut sequences = crate::dist::raw::DistSeqTree::default();
-    assert!(sequences.start(words, &external).unwrap().is_none());
+    use crate::dist::raw::DistFragment;
+    assert!(matches!(
+        sequences.start(words, &external),
+        DistFragment::Pending
+    ));
     drop(dep);
     assert!(crate::node_tables::find_dist_entry(sysname).is_some());
     let mut continuation = ErtsDistExternalData::new(&[13, 14, 15], None);
     continuation.seq_id = 9;
-    let crate::dist::DistInput::Fragmented { mut external, .. } = sequences
-        .finish_fragment(&continuation, true)
-        .unwrap()
-        .unwrap()
+    let DistFragment::Complete { mut external, .. } =
+        sequences.finish_fragment(&continuation, true)
     else {
         panic!("fragmented input");
     };
@@ -164,17 +166,26 @@ fn three_fragments_join_in_data_order() {
     let mut external = edep(&mut ede_data, &[], Some(&*dep));
     let words = usize::try_from(erts_decode_dist_ext_size(&mut external, false, false)).unwrap();
     let mut sequences = crate::dist::raw::DistSeqTree::default();
-    assert!(sequences.start(words, &external).unwrap().is_none());
+    use crate::dist::raw::DistFragment;
+    assert!(matches!(
+        sequences.start(words, &external),
+        DistFragment::Pending
+    ));
     drop(dep);
     let mut second = ErtsDistExternalData::new(&[3, 4], None);
     (second.seq_id, second.frag_id) = (4, 2);
     let mut third = ErtsDistExternalData::new(&[5, 6], None);
     third.seq_id = 4;
     // The last fragment before the second: `seq->cnt != ede.data->frag_id`.
-    assert!(sequences.finish_fragment(&third, true).is_none());
-    assert!(sequences.finish_fragment(&second, true).unwrap().is_none());
-    let crate::dist::DistInput::Fragmented { mut external, .. } =
-        sequences.finish_fragment(&third, true).unwrap().unwrap()
+    assert!(matches!(
+        sequences.finish_fragment(&third, true),
+        DistFragment::DataError
+    ));
+    assert!(matches!(
+        sequences.finish_fragment(&second, true),
+        DistFragment::Pending
+    ));
+    let DistFragment::Complete { mut external, .. } = sequences.finish_fragment(&third, true)
     else {
         panic!("fragmented input");
     };

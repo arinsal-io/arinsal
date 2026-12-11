@@ -335,14 +335,12 @@ pub fn to_owned(root: Term) -> Result<OwnedTerm, TermError> {
                             creation: ref_creation,
                             ids,
                         } => {
-                            let (node, creation) = if term
-                                .local_pid_ref_pid_word()
-                                .is_some_and(|pid_word| pid_word.is_some())
-                            {
-                                crate::node_table::this_node()
-                            } else {
-                                (ref_node, ref_creation)
-                            };
+                            let (node, creation) =
+                                if matches!(term.ref_kind(), crate::RefKind::PidRef(_)) {
+                                    crate::node_table::this_node()
+                                } else {
+                                    (ref_node, ref_creation)
+                                };
                             values.push(OwnedTerm::Ref {
                                 node: global_atoms()
                                     .text(node)

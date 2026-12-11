@@ -28,9 +28,9 @@ use std::sync::OnceLock;
 use arinsal_beamasm::beam_asm_module::BeamModuleAssembler;
 use arinsal_beamasm::common::args::ArgVal;
 use arinsal_beamasm::jdump::{
-    DumpComparison, DumpFunction, TEST_FUNCTION_POINTER, asmjit_align_nop_bytes, dump_functions,
-    erts_boot_atom_names, erts_dump, erts_dump_boot_args, erts_to_arinsal, first_dump_mismatches,
-    gnu_as, parse_align_directive,
+    DumpComparison, DumpFunction, DumpMismatch, TEST_FUNCTION_POINTER, asmjit_align_nop_bytes,
+    dump_functions, erts_boot_atom_names, erts_dump, erts_dump_boot_args, erts_to_arinsal,
+    first_dump_mismatches, gnu_as, parse_align_directive,
 };
 use arinsal_term::{Term, global_atoms};
 
@@ -336,11 +336,11 @@ fn first_differing_op(dump_ops: &[(String, Vec<String>)], ours: &[OpSpan]) -> Op
 fn first_byte_difference(
     dump_ops: &[(String, Vec<String>)],
     ours: &[OpSpan],
-    result: Option<Option<usize>>,
+    result: DumpMismatch,
 ) -> Option<FirstDiff> {
     match result {
-        Some(None) => None,
-        Some(Some(offset)) => {
+        DumpMismatch::Match => None,
+        DumpMismatch::Mismatch(offset) => {
             let at = ours.first().map_or(0, |span| span.code.start) + offset;
             for (index, (dump_op, span)) in dump_ops.iter().zip(ours).enumerate() {
                 if at < span.code.end {
@@ -360,7 +360,7 @@ fn first_byte_difference(
                 offset: Some(offset),
             })
         }
-        None => Some(FirstDiff {
+        DumpMismatch::AssemblyFailed => Some(FirstDiff {
             op: "gnu as failed".into(),
             index: 0,
             offset: None,

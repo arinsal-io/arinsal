@@ -31,15 +31,11 @@ pub(crate) fn set_process_fvalue(c_p: *mut Process, value: Term) {
 /// Print the live process's stack with its minor locks held.
 // Port of erts/emulator/beam/erl_bif_info.c:4116 (process_display), OTP-29.1.1.
 pub(crate) fn stack_dump_stderr(c_p: *mut Process) {
-    use std::io::Write as _;
     let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
     process.with_minor_locks(|| {
-        if process.erts_trace_flags() & crate::trace::F_SENSITIVE != 0 {
-            return;
-        }
+        // `erts_stack_dump(ERTS_PRINT_STDERR, NULL, c_p)`.
         // SAFETY: MAIN covers the process and the callback holds the minor locks.
-        let text = unsafe { crate::natives::proc::backtrace_with(&*c_p) };
-        let _ = std::io::stderr().lock().write_all(&text);
+        crate::natives::proc::erts_stack_dump(&mut std::io::stderr().lock(), unsafe { &*c_p });
     });
 }
 
@@ -699,13 +695,6 @@ pub(crate) fn is_gc_desired(c_p: &crate::process::CP<'_>) -> bool {
     unsafe { arinsal_term::raw::is_gc_desired_internal(p, (*p).htop, (*p).stop, 0) }
 }
 
-/// `p->psd` for the process whose MAIN lock process_main holds.
-// Port of erts/emulator/beam/erl_process.h (erts_psd_get), OTP-29.1.1.
-#[inline(always)]
-pub(crate) fn psd<'a>(c_p: &'a crate::process::CP<'_>) -> &'a AtomicPtr<ErtsPSD> {
-    c_p.process().psd()
-}
-
 /// Publish or clear the process's GC state while its MAIN lock is held.
 // Port of erts/emulator/beam/erl_gc.c:718-748 (set_proc_state_gc), OTP-29.1.1.
 pub(crate) fn set_proc_state_gc(c_p: *mut Process, collecting: bool) {
@@ -994,7 +983,7 @@ pub(crate) fn queue_dist_spawn_messages_locked(
     debug_assert!(process.lc_owns(
         crate::process_lock::ERTS_PROC_LOCK_MAIN | crate::process_lock::ERTS_PROC_LOCK_MSGQ
     ));
-    // SAFETY: the creator holds MAIN and MSGQ (from `adopt_init_locks`) and `sig_inq_buffers`
+    // SAFETY: the creator holds MAIN and MSGQ (from `erts_proc_lock_init`) and `sig_inq_buffers`
     // is NULL, so this thread has exclusive access to `sig_inq` and the private `sig_qs` queues.
     unsafe {
         let queue = &mut *process.sig_inq_cell().get();
@@ -1110,7 +1099,7 @@ pub(crate) fn scheduler_gc_proc(c_p: *mut Process, reds_left: i32) -> i32 {
     let live = unsafe { usize::from((*c_p).heap.abi.arity) };
     fetch_outer_queue_for_gc(c_p);
     let reductions = garbage_collect_arg_reg(c_p, live, &mut [], 0, reds_left, 0).reductions;
-    (reductions as i32).min(reds_left)
+    reductions.min(reds_left)
 }
 
 /// Fetch private queue roots and collect using a switched-out process's saved registers.

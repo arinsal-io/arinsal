@@ -58,21 +58,6 @@ pub(crate) fn getcwd() -> Result<Vec<u8>, i32> {
         .map_err(|errno| errno.raw_os_error())
 }
 
-/// `errno = err`: what `start` leaves for `ERL_DRV_ERROR_ERRNO` (io.c reads it right after).
-pub(crate) fn set_errno(err: i32) {
-    // SAFETY: the errno location is this thread's own errno variable.
-    unsafe {
-        #[cfg(target_os = "linux")]
-        {
-            *libc::__errno_location() = err;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            *libc::__error() = err;
-        }
-    }
-}
-
 /// `writev(fd, iov, vsize)` over the segments of an `ErlIOVec` (at most `N`).
 pub(crate) fn writev_iov<const N: usize>(fd: RawFd, iov: &[libc::iovec]) -> Result<usize, i32> {
     let fd = borrow(fd).ok_or(libc::EBADF)?;

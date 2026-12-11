@@ -3,7 +3,7 @@
 // `inet_ctl_open`, and binary buffer management), OTP-29.1.1.
 
 use arinsal_drv::erl_drv_thread::{ErlDrvTSDKey, erl_drv_tsd_get, erl_drv_tsd_set};
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::drv::{ErlDrvBinary, binary, mem};
-use crate::inet_drv::{InetDescriptor, MultiTimerData, TcpDescriptor};
+use crate::inet_drv::{InetDescriptor, MultiTimerData, TcpDescriptor, last_errno};
 use crate::inet_udp::UdpDescriptor;
 
 /// Copy a payload into a reserved range of a control buffer, which may be uninitialized.
@@ -26,6 +26,82 @@ pub(crate) fn write_control(dst: *mut c_char, offset: usize, bytes: &[u8]) {
 pub(crate) fn sysconf_iov_max() -> libc::c_long {
     // SAFETY: sysconf only reads a system limit.
     unsafe { libc::sysconf(libc::_SC_IOV_MAX) }
+}
+
+/// Set the socket nonblocking.
+// Port of erts/emulator/beam/sys.h (SET_NONBLOCKING), OTP-29.1.1.
+pub(super) fn set_nonblock(fd: RawFd) {
+    // SAFETY: fcntl only changes flags on a descriptor this driver owns.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+}
+
+/// Empty socket address storage for getsockname or getpeername.
+// Port of erts/emulator/drivers/common/inet_drv.c (inet_ctl_fdopen), OTP-29.1.1.
+pub(super) fn zero_sockaddr_storage() -> libc::sockaddr_storage {
+    // SAFETY: all fields of sockaddr_storage accept zero.
+    unsafe { std::mem::zeroed() }
+}
+
+/// `sock_listen(s, backlog)` on Unix.
+// Port of erts/emulator/drivers/common/inet_drv.c:634, OTP-29.1.1.
+pub(super) fn sock_listen(s: RawFd, backlog: i32) -> i32 {
+    // SAFETY: s is the live socket owned by this descriptor under the port lock.
+    unsafe { libc::listen(s, backlog) }
+}
+
+/// `sock_shutdown(s, how)` on Unix.
+// Port of erts/emulator/drivers/common/inet_drv.c:655, OTP-29.1.1.
+pub(super) fn sock_shutdown(s: RawFd, how: i32) -> i32 {
+    // SAFETY: s is the live socket owned by this descriptor under the port lock.
+    unsafe { libc::shutdown(s, how) }
+}
+
+/// `sock_sendv` reads each iovec before returning.
+// Port of erts/emulator/drivers/common/inet_drv.c:649-650, OTP-29.1.1.
+pub(super) fn sock_sendv(fd: RawFd, iov: &[libc::iovec]) -> isize {
+    // SAFETY: the iovec entries borrow the send header, payload or queue segments for the
+    // duration of the writev. The port lock keeps the socket and queue live.
+    unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as libc::c_int) }
+}
+
+/// One sendfile(2) call, returning the bytes sent and errno.
+// Port of erts/emulator/drivers/common/inet_drv.c:14123-14125 (tcp_inet_sendfile), OTP-29.1.1.
+#[cfg(target_os = "linux")]
+pub(super) fn sendfile_chunk(s: RawFd, file: RawFd, offset: u64, bytes_to_send: u64) -> (i64, i32) {
+    let mut offset = offset as libc::off_t;
+    // SAFETY: the port owns both descriptors during the call, and offset is a writable local.
+    let n = unsafe { libc::sendfile(s, file, &mut offset, bytes_to_send as usize) };
+    let err = if n < 0 { last_errno() } else { 0 };
+    (n as i64, err)
+}
+
+/// One sendfile(2) call, returning the bytes sent and errno.
+// Port of erts/emulator/drivers/common/inet_drv.c:14126-14153 (tcp_inet_sendfile), OTP-29.1.1.
+#[cfg(target_os = "macos")]
+pub(super) fn sendfile_chunk(s: RawFd, file: RawFd, offset: u64, bytes_to_send: u64) -> (i64, i32) {
+    let mut bytes_sent = bytes_to_send as libc::off_t;
+    // SAFETY: the port owns both descriptors during the call, bytes_sent is a writable local,
+    // and no header or trailer vector is passed.
+    let error = unsafe {
+        libc::sendfile(
+            file,
+            s,
+            offset as libc::off_t,
+            &mut bytes_sent,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let err = if error < 0 { last_errno() } else { 0 };
+    let mut n = bytes_sent as i64;
+    // EAGAIN/EINTR may leave bytes_sent reporting partial success.
+    if error < 0 && ((err != libc::EAGAIN && err != libc::EINTR) || bytes_sent == 0) {
+        n = -1;
+    }
+    (n, err)
 }
 
 /// A pending async request holds its timeout value until it enters the multi-accept queue.
@@ -311,8 +387,7 @@ pub(crate) fn sock_hostname(buf: &mut [u8]) -> i32 {
 }
 
 /// The `cmsghdr` at `off` of a control buffer, `None` past its end (`CMSG_FIRSTHDR` /
-/// `NXT_CMSG_HDR` walking a buffer the kernel filled). Only `inet_fill_pktoptions` (`IP_PKTOPTIONS`, Linux) walks one.
-#[cfg(target_os = "linux")]
+/// `NXT_CMSG_HDR` walking a buffer the kernel filled).
 pub(crate) fn cmsg_hdr(control: &[u8], off: usize) -> Option<libc::cmsghdr> {
     let end = off.checked_add(std::mem::size_of::<libc::cmsghdr>())?;
     if end > control.len() {
@@ -370,6 +445,34 @@ pub(crate) fn sock_peer_addr(
 pub(crate) fn sock_send(s: RawFd, buf: &[u8]) -> isize {
     // SAFETY: `buf` is a readable slice; `s` is the descriptor's socket (or -1: EBADF).
     unsafe { libc::send(s, buf.as_ptr().cast(), buf.len(), 0) }
+}
+
+/// Unix `sock_recv` into the packet receive buffer.
+// Port of erts/emulator/drivers/common/inet_drv.c (packet_inet_input), OTP-29.1.1.
+pub(crate) fn sock_recv(s: RawFd, data: *mut c_void, len: usize) -> isize {
+    // SAFETY: the datagram descriptor owns len writable bytes at data for the call.
+    unsafe { libc::recv(s, data, len, 0) }
+}
+
+/// Unix `sock_recvmsg` into the packet receive, address, and ancillary buffers.
+// Port of erts/emulator/drivers/common/inet_drv.c (packet_inet_input), OTP-29.1.1.
+pub(crate) fn sock_recvmsg(s: RawFd, msg: &mut libc::msghdr) -> isize {
+    // SAFETY: the caller keeps the address, iovec, packet, and control storage live and
+    // writable for the lengths in msg.
+    unsafe { libc::recvmsg(s, msg, 0) }
+}
+
+/// Unix `sock_recvfrom` into the packet receive buffer and source address.
+// Port of erts/emulator/drivers/common/inet_drv.c (packet_inet_input), OTP-29.1.1.
+pub(crate) fn sock_recvfrom(
+    s: RawFd,
+    data: *mut c_void,
+    len: usize,
+    name: *mut libc::sockaddr,
+    name_len: &mut libc::socklen_t,
+) -> isize {
+    // SAFETY: data and name point to separate, live writable buffers of len and *name_len.
+    unsafe { libc::recvfrom(s, data, len, 0, name, name_len) }
 }
 
 /// `sock_sendto(s, buf, len, 0, &other.sa, sz)`: sendto(2).

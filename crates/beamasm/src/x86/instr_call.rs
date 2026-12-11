@@ -467,7 +467,7 @@ pub(crate) mod differential_tests {
         rewrite: TargetRewrite,
     ) -> (String, Label) {
         let label = match rewrite.target {
-            Target::Beam(index) => module.resolve_beam_label(index),
+            Target::Beam(index) => module.resolve_beam_label(ArgVal::label(index).r#as()),
             Target::Fragment(fragment) => {
                 let address = module.ga_get(fragment);
                 module.resolve_fragment(address)

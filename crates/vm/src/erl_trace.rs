@@ -6,12 +6,11 @@
 //! thread delivers them in order. `SYS_MSG_TYPE_PROC_MSG` is sent by `erts_send_sys_msg_proc`.
 
 use crate::Pid;
-use crate::erl_printf::printf_t;
+use crate::erl_printf::{printf_t, write_f_add_cr};
 use crate::process::Message;
 use crate::trace::ErtsTracer;
 use arinsal_term::raw::{Cons, Tuple};
 use arinsal_term::{Term, atoms};
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod raw;
@@ -460,7 +459,8 @@ fn disp_failure(smqp: &SysMsgQ, receiver: Term) {
             arinsal_thr_progress::erts_thr_progress_unblock();
         }
         SysMsgType::Errlgr => {
-            // erts_fprintf(stderr, ...) of an erl node ends the line with CR LF.
+            // erts_fprintf(stderr, ...): sys.c sets erts_printf_add_cr_to_stderr, so the
+            // stream callback is write_f_add_cr.
             const NO_LOGGER: &str = "(no logger present)";
             let msg = smqp.term;
             let tag_and_args = (|| {
@@ -481,14 +481,14 @@ fn disp_failure(smqp: &SysMsgQ, receiver: Term) {
                     line.extend(printf_t(tag, -1));
                     line.extend_from_slice(b": ");
                     line.extend(printf_t(first, -1));
-                    line.extend_from_slice(b"\r\n");
-                    let _ = std::io::stderr().write_all(&line);
+                    line.push(b'\n');
+                    write_f_add_cr(&mut std::io::stderr().lock(), &line);
                 }
                 None => {
                     let mut line = format!("{NO_LOGGER} unexpected logger message: ").into_bytes();
                     line.extend(printf_t(msg, -1));
-                    line.extend_from_slice(b"\r\n");
-                    let _ = std::io::stderr().write_all(&line);
+                    line.push(b'\n');
+                    write_f_add_cr(&mut std::io::stderr().lock(), &line);
                 }
             }
         }

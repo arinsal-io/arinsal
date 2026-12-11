@@ -16,12 +16,12 @@ use arinsal_x64::enc::{CondCode, Gp, Mem, MemBase};
 use super::beam_asm::register::{
     ARG1, ARG2, ARG3, ARG4, ARG5, ARG6, C_P, E, HTOP, REGISTERS, RET, TMP1, TMP2,
 };
-use super::beam_asm::{BeamAssembler, Distance, Update, get_arg_ref, get_y_ref, tmp_mem_q};
+use super::beam_asm::{BeamAssembler, Distance, Imm, Update, get_arg_ref, get_y_ref, tmp_mem_q};
 use super::beam_asm_global::{BeamGlobalAssembler, GLOBAL_LABELS, GlobalLabels};
 use super::raw;
 pub use super::rt::{addr, beam_catches_cons, beam_catches_cons_nil, i_emit_nyi};
 use crate::common::BeamFileRef;
-use crate::common::args::{ArgVal, REG_MASK};
+use crate::common::args::{ArgLabel, ArgLiteral, ArgVal, ArgWord, ArgXRegister, ArgYRegister};
 use crate::common::beam_asm_h::{
     BEAM_ASM_FUNC_PROLOGUE_SIZE, BEAM_NATIVE_MIN_FUNC_SZ, ERTS_ASM_BP_FLAG_BP,
     ERTS_ASM_BP_FLAG_BP_NIF_CALL_NIF_EARLY, ERTS_ASM_BP_FLAG_CALL_NIF_EARLY, ERTS_ASM_BP_FLAG_NONE,
@@ -179,7 +179,7 @@ impl super::beam_asm_global::BeamGlobalAssembler {
         a.emit(|e| e.mov_rm(ARG2, saved_pc));
         a.emit(|e| e.mov_rm(ARG3, saved_live));
         a.load_x_reg_array(ARG4);
-        a.emit(|e| e.lea(ARG5, get_y_ref(0, 8)));
+        a.emit(|e| e.lea(ARG5, get_y_ref(ArgYRegister::new(0), 8)));
         a.emit_enter_runtime(Update::NONE);
         a.runtime_call(raw::line_breakpoint_prepare());
         a.emit_leave_runtime(Update::NONE);
@@ -195,7 +195,7 @@ impl super::beam_asm_global::BeamGlobalAssembler {
 
         a.bind(cleanup);
         a.load_x_reg_array(ARG1);
-        a.emit(|e| e.lea(ARG2, get_y_ref(0, 8)));
+        a.emit(|e| e.lea(ARG2, get_y_ref(ArgYRegister::new(0), 8)));
         a.emit_enter_runtime(Update::NONE);
         a.runtime_call(raw::line_breakpoint_cleanup());
         a.emit_leave_runtime(Update::NONE);
@@ -295,8 +295,8 @@ impl super::beam_asm_global::BeamGlobalAssembler {
 pub struct BeamModuleAssembler {
     /// The `BeamAssembler` base.
     pub asm: BeamAssembler,
-    /// `rawLabels`: the asmjit label of every BEAM label `1..num_labels`, indexed by `label - 1`.
-    raw_labels: Vec<Label>,
+    /// `rawLabels`: assembler labels keyed by BEAM label number.
+    raw_labels: StdUnorderedMap<u32, Label>,
     /// `imports[index].patches`.
     pub imports: StdUnorderedMap<u32, Vec<Patch>>,
     /// `lambdas[index].patches` and `lambdas[index].trampoline`.
@@ -409,17 +409,13 @@ impl CacheMem<Gp> for Mem {
 /// as [`ArgVal::word`].
 // Port of erts/emulator/beam/jit/beam_jit_args.hpp (ArgWord), OTP-29.1.1.
 pub fn arg_word(arg: ArgVal) -> u64 {
-    // `ArgVal::as<ArgWord>()`: `ASSERT(isWord())`.
-    debug_assert!(arg.ty == Type::Word, "word operand");
-    arg.val
+    arg.r#as::<ArgWord>().get()
 }
 
-/// `ArgLabel::get()`.
+/// `ArgVal::as<ArgLabel>()`.
 // Port of erts/emulator/beam/jit/beam_jit_args.hpp (ArgLabel), OTP-29.1.1.
-pub fn arg_label(arg: ArgVal) -> u32 {
-    // `ArgVal::as<ArgLabel>()`: `ASSERT(isLabel())`.
-    debug_assert!(arg.ty == Type::Label, "label operand");
-    arg.val as u32
+pub fn arg_label(arg: ArgVal) -> ArgLabel {
+    arg.r#as()
 }
 
 /// asmjit `Support::is_int_n<32>`.
@@ -476,8 +472,8 @@ impl BeamModuleAssembler {
         };
         // `rawLabels` is indexed by the BEAM label; `rawLabels[0]` is never created by the
         // constructor and reads as a default `Label()` (`std::unordered_map::operator[]`).
-        let mut raw_labels = Vec::with_capacity(num_labels.max(1) as usize);
-        raw_labels.push(Label::default());
+        let mut raw_labels = StdUnorderedMap::default();
+        raw_labels.reserve(num_labels as usize + 1);
         if asm.a.logger_text().is_some() {
             // The named labels of the file sorted on the label id (`std::qsort(entries, ...)`).
             let mut named = if beam.is_null() {
@@ -492,11 +488,11 @@ impl BeamModuleAssembler {
                     Some((_, name)) => name,
                     None => format!("label_{i}"),
                 };
-                raw_labels.push(asm.a.new_named_label(name));
+                raw_labels.insert(i, asm.a.new_named_label(name));
             }
         } else {
-            for _ in 1..num_labels {
-                raw_labels.push(asm.new_label());
+            for i in 1..num_labels {
+                raw_labels.insert(i, asm.new_label());
             }
         }
         let mut lambdas = StdUnorderedMap::default();
@@ -505,7 +501,7 @@ impl BeamModuleAssembler {
                 let trampoline = if lambda.num_free > 0 {
                     asm.new_label()
                 } else {
-                    raw_labels[lambda.label as usize]
+                    raw_labels[&(lambda.label as u32)]
                 };
                 lambdas.insert(
                     index as u32,
@@ -757,13 +753,15 @@ impl BeamModuleAssembler {
     /// `trim_preserve_cache(Words)`: drops `words` from the frame, renumbering cached Y slots.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1193-1202 (trim_preserve_cache),
     // OTP-29.1.1.
-    pub fn trim_preserve_cache(&mut self, words: u32) {
+    pub fn trim_preserve_cache(&mut self, words: ArgWord) {
+        let words = words.get();
         if words > 0 {
-            assert!(words <= 1023);
+            debug_assert!(words <= 1023);
             self.preserve_cache(&[], &[], |m| {
                 let bytes = words * 8;
-                m.asm.emit(|e| e.add_ri(E, i64::from(bytes)));
-                m.reg_cache.trim_yregs(bytes);
+                m.asm.emit(|e| e.add_ri(E, Imm::from(bytes).get()));
+                m.reg_cache
+                    .trim_yregs(u32::try_from(bytes).expect("Y slot offset fits u32"));
             });
         }
     }
@@ -878,52 +876,40 @@ impl BeamModuleAssembler {
             self.asm.bind(label);
             for arg in args {
                 self.asm.a.align(8);
-                match *arg {
-                    ArgVal {
-                        ty: Type::XReg,
-                        val,
-                    } => {
+                match arg.ty {
+                    Type::XReg => {
+                        let index = arg.r#as::<ArgXRegister>().get();
+                        self.asm
+                            .a
+                            .embed_u64((u64::from(index) << LOADER_TAG_SIZE) | LOADER_X_REG);
+                    }
+                    Type::YReg => {
+                        let index = arg.r#as::<ArgYRegister>().get();
                         self.asm.a.embed_u64(
-                            (u64::from(val as u32 & REG_MASK) << LOADER_TAG_SIZE) | LOADER_X_REG,
+                            (u64::from(index + y_offset) << LOADER_TAG_SIZE) | LOADER_Y_REG,
                         );
                     }
-                    ArgVal {
-                        ty: Type::YReg,
-                        val,
-                    } => {
-                        self.asm.a.embed_u64(
-                            (u64::from((val as u32 & REG_MASK) + y_offset) << LOADER_TAG_SIZE)
-                                | LOADER_Y_REG,
-                        );
-                    }
-                    ArgVal {
-                        ty: Type::Literal,
-                        val: index,
-                    } => {
+                    Type::Literal => {
                         // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:124
                         // (embed_vararg_rodata), OTP-29.1.1.
-                        let patches = self.literals.entry(index as i64).or_default();
+                        let patches = self
+                            .literals
+                            .entry(arg.r#as::<ArgLiteral>().get())
+                            .or_default();
                         Self::make_word_patch(&mut self.asm, patches);
                     }
-                    ArgVal {
-                        ty: Type::Label,
-                        val: beam_label,
-                    } => {
-                        let target = self.resolve_beam_label(beam_label as u32);
+                    Type::Label => {
+                        let target = self.resolve_beam_label(arg.r#as());
                         self.asm.a.embed_label(target);
                     }
-                    ArgVal {
-                        ty: Type::Immediate,
-                        val: word,
+                    Type::Immediate => {
+                        self.asm.a.embed_u64(arg.val);
                     }
-                    | ArgVal {
-                        ty: Type::Word,
-                        val: word,
-                    } => {
-                        self.asm.a.embed_u64(word);
+                    Type::Word => {
+                        self.asm.a.embed_u64(arg.r#as::<ArgWord>().get());
                     }
                     // `ERTS_ASSERT(!"error")`.
-                    arg => unreachable!("vararg rodata operand {arg:?}"),
+                    _ => unreachable!("vararg rodata operand {arg:?}"),
                 }
             }
         }
@@ -960,7 +946,7 @@ impl BeamModuleAssembler {
     }
 
     fn arg_ref(arg: ArgVal) -> Mem {
-        get_arg_ref(arg, 8).expect("BEAM register operand")
+        get_arg_ref(arg, 8)
     }
 
     /// `mov_arg(Gp to, ArgVal from, spill)`; may clear flags.
@@ -992,26 +978,27 @@ impl BeamModuleAssembler {
                 Self::make_move_patch(&mut m.asm, to, &mut lambda.patches, 0)
             }),
             ArgVal {
-                ty: Type::Literal,
-                val: index,
+                ty: Type::Literal, ..
             } => self.preserve_cache(&[to], &[], |m| {
-                let patches = m.literals.entry(index as i64).or_default();
+                let patches = m
+                    .literals
+                    .entry(from.r#as::<ArgLiteral>().get())
+                    .or_default();
                 Self::make_move_patch(&mut m.asm, to, patches, 0)
             }),
-            ArgVal { ty: Type::XReg, .. } | ArgVal { ty: Type::YReg, .. } => {
+            ArgVal {
+                ty: Type::XReg | Type::YReg | Type::FReg,
+                ..
+            } => {
                 let mem = Self::arg_ref(from);
                 self.load_cached(to, mem)
             }
-            ArgVal {
-                ty: Type::Word,
-                val: value,
-            } => self.preserve_cache(&[to], &[], |m| {
-                m.asm.mov_imm(to, value);
+            ArgVal { ty: Type::Word, .. } => self.preserve_cache(&[to], &[], |m| {
+                m.asm.mov_imm(to, from.r#as::<ArgWord>().get());
             }),
             ArgVal {
                 ty: Type::Label, ..
             }
-            | ArgVal { ty: Type::FReg, .. }
             | ArgVal {
                 ty: Type::Catch, ..
             } => debug_assert!(false, "mov_arg with incompatible type"),
@@ -1023,20 +1010,21 @@ impl BeamModuleAssembler {
     pub fn mov_arg_to_mem(&mut self, to: Mem, from: ArgVal, spill: Gp) {
         match from {
             ArgVal {
-                ty: Type::Immediate,
+                ty: Type::Immediate | Type::Word,
                 val: value,
-            } if is_int32(value as i64) => self.preserve_cache(&[], &[to], |m| {
-                m.asm.emit(|e| e.mov_mi(to, value as i64));
-            }),
-            ArgVal {
-                ty: Type::Immediate,
-                val: value,
-            } => self.preserve_cache(&[spill], &[to], |m| {
-                m.asm.emit(|e| e.mov_ri(spill, value as i64));
-                {
-                    m.asm.emit(|e| e.mov_mr(to, spill));
+            } => {
+                let imm = Imm::from(value);
+                if let Ok(value) = i32::try_from(imm) {
+                    self.preserve_cache(&[], &[to], |m| {
+                        m.asm.emit(|e| e.mov_mi(to, i64::from(value)));
+                    });
+                } else {
+                    self.preserve_cache(&[spill], &[to], |m| {
+                        m.asm.emit(|e| e.mov_ri(spill, imm.get()));
+                        m.asm.emit(|e| e.mov_mr(to, spill));
+                    });
                 }
-            }),
+            }
             _ => {
                 self.mov_arg_to_reg(spill, from);
                 {
@@ -1065,11 +1053,12 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1776-1788 (mov_arg), OTP-29.1.1.
     pub fn mov_arg_word(&mut self, to: ArgVal, from: u64, spill: Gp) {
         let mem = Self::arg_ref(to);
+        let imm = Imm::from(from);
         self.preserve_cache(&[spill], &[mem], |m| {
-            if is_int32(from as i64) {
-                m.asm.emit(|e| e.mov_mi(mem, from as i64));
+            if let Ok(value) = i32::try_from(imm) {
+                m.asm.emit(|e| e.mov_mi(mem, i64::from(value)));
             } else {
-                m.asm.emit(|e| e.mov_ri(spill, from as i64));
+                m.asm.emit(|e| e.mov_ri(spill, imm.get()));
                 m.mov_arg_from_reg(to, spill)
             }
         })
@@ -1078,10 +1067,7 @@ impl BeamModuleAssembler {
     /// `mov_arg(ArgRegister to, ArgVal from, spill)`.
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1790-1806 (mov_arg), OTP-29.1.1.
     pub fn mov_arg(&mut self, to: ArgVal, from: ArgVal, spill: Gp) {
-        if !matches!(
-            from,
-            ArgVal { ty: Type::XReg, .. } | ArgVal { ty: Type::YReg, .. }
-        ) {
+        if !from.is_register() {
             let mem = Self::arg_ref(to);
             return self.mov_arg_to_mem(mem, from, ARG1);
         }
@@ -1187,10 +1173,10 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:1529-1531 (resolve_beam_label),
     // OTP-29.1.1.
     #[inline(always)]
-    pub fn resolve_beam_label(&self, label: u32) -> Label {
+    pub fn resolve_beam_label(&self, label: ArgLabel) -> Label {
         // `std::unordered_map::at` throws (and aborts) on a label the constructor did not
         // create.
-        self.raw_labels[label as usize]
+        self.raw_labels[&label.get()]
     }
 
     /// `make_move_patch(to, patches, offset)`: a `mov to, imm64` whose 8-byte payload is
@@ -1262,7 +1248,7 @@ impl BeamModuleAssembler {
             .functions
             .last()
             .expect("i_nif_padding outside a function");
-        let entry = self.resolve_beam_label(last + 1);
+        let entry = *self.raw_labels.entry(last + 1).or_default();
         let prev_func_start = self
             .asm
             .a
@@ -1363,11 +1349,10 @@ impl BeamModuleAssembler {
     pub fn emit_label(&mut self, label: ArgVal) {
         // `rawLabels[Label.get()]`: a label the constructor did not create reads as a default
         // `Label()`, and binding it goes to the error handler.
-        let label = self
+        let label = *self
             .raw_labels
-            .get(arg_label(label) as usize)
-            .copied()
-            .unwrap_or_default();
+            .entry(label.r#as::<ArgLabel>().get())
+            .or_default();
         self.current_label = Some(label);
         self.asm.bind(label);
         self.reg_cache.invalidate_all();
@@ -1515,7 +1500,8 @@ impl BeamModuleAssembler {
     /// `getCode(BeamLabel)`: the executable address of a BEAM label after codegen.
     // Port of erts/emulator/beam/jit/x86/beam_asm_module.cpp:73-76 (getCode), OTP-29.1.1.
     pub fn get_code(&self, label: u32) -> Option<usize> {
-        self.asm.get_code(self.resolve_beam_label(label))
+        self.asm
+            .get_code(self.resolve_beam_label(ArgLabel::new(label)))
     }
 
     /// `getCodeHeader()`.
@@ -1705,9 +1691,14 @@ mod tests {
     #[test]
     fn labels_cover_beam_labels() {
         let m = BeamModuleAssembler::new(5);
-        assert_eq!(m.resolve_beam_label(0), Label::default());
-        assert_ne!(m.resolve_beam_label(4), Label::default());
-        assert_eq!(m.raw_labels.len(), 5);
+        assert_ne!(m.resolve_beam_label(ArgLabel::new(4)), Label::default());
+        assert_eq!(m.raw_labels.len(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "no entry found for key")]
+    fn resolve_beam_label_rejects_zero() {
+        BeamModuleAssembler::new(5).resolve_beam_label(ArgLabel::new(0));
     }
 
     #[test]
@@ -1729,7 +1720,7 @@ mod tests {
             BeamFileRef::default(),
             Some(output_path),
         );
-        let label = module.resolve_beam_label(1);
+        let label = module.resolve_beam_label(ArgLabel::new(1));
         module.asm.bind(label);
         module.asm.emit(|e| e.ret());
         module.asm.codegen();
@@ -1779,7 +1770,7 @@ mod tests {
             ARG1,
             1,
         );
-        let label = m.resolve_beam_label(2);
+        let label = m.resolve_beam_label(ArgLabel::new(2));
         m.asm.bind(label);
         m.safe_fragment_call(0x5000);
         m.emit_dispatch_table();

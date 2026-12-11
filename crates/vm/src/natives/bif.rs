@@ -473,7 +473,7 @@ fn monitor_process(
             crate::signals::monitor_tag(tag),
         );
         p.monitors_mut().insert(origin);
-        match crate::erts_proc_sig_send_monitor(p.process(), pid, target_half) {
+        match crate::erts_proc_sig_send_monitor(Some(p.process()), me.into(), pid, target_half) {
             Ok(()) => {
                 if add_oflags & crate::monitor_link::node_flag::PRIO_ML != 0 {
                     // bif.c monitor `done:` (add_oflags & ERTS_ML_FLG_PRIO_ML).
@@ -481,7 +481,7 @@ fn monitor_process(
                 }
             }
             Err(half) => {
-                crate::signals::send_noproc_down_half(p, me, pid, half);
+                crate::signals::send_noproc_down_half(p, pid, half);
             }
         }
     } else {
@@ -594,7 +594,14 @@ fn erts_demonitor(p: &mut crate::CP<'_>, reference: Term) -> Result<(Demonitor, 
         }
         node_type::MONITOR_DIST_PORT => drop(mon),
         // The origin half itself is the demonitor signal (erts_proc_sig_send_demonitor).
-        node_type::MONITOR_PROC => crate::signals::erts_proc_sig_send_demonitor(p.process(), mon),
+        node_type::MONITOR_PROC => {
+            crate::signals::erts_proc_sig_send_demonitor(
+                Some(p.process()),
+                p.pid().into(),
+                false,
+                mon,
+            );
+        }
         node_type::MONITOR_DIST_PROC => {
             return Ok((crate::dist::demonitor_dist_proc(p, mon), false));
         }
@@ -1760,7 +1767,11 @@ fn unlink_local_pid(p: &mut crate::CP<'_>, pid: Pid) -> u64 {
         if node.view().unlinking() != 0 {
             return false;
         }
-        let id = crate::process::erts_proc_sig_send_unlink(sender, &mut heap.abi.uniq, pid);
+        let id = crate::process::erts_proc_sig_send_unlink(
+            Some((sender, &mut heap.abi.uniq)),
+            sender.pid().into(),
+            pid,
+        );
         // `unlink_clear_prio` precedes either update to the link tree.
         if node.view().is_priority() {
             node.set_priority(false);
@@ -3035,7 +3046,7 @@ pub(crate) extern "C" fn erts_internal_group_leader_3(
         return bif_badarg(c_p);
     }
     crate::erts_proc_sched_data(p, |p, esdp| {
-        crate::signals::erts_proc_sig_send_group_leader(p, esdp, pid, leader, reference);
+        crate::signals::erts_proc_sig_send_group_leader(Some((p, esdp)), pid, leader, reference);
     })
     .expect("group_leader runs on a scheduler");
     Term::atom(atoms::OK).word()

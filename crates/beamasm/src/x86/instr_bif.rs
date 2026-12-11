@@ -13,7 +13,7 @@ use super::beam_asm::register::{
     RET,
 };
 use super::beam_asm::{
-    ERTS_SAVE_CALLS_CODE_IX, Update, get_arg_ref, get_x_ref, process, process_ref, tmp_mem_q,
+    ERTS_SAVE_CALLS_CODE_IX, Update, get_arg_ref, get_x_ref_at, process, process_ref, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::{BeamModuleAssembler, arg_label};
@@ -111,7 +111,7 @@ impl BeamGlobalAssembler {
         a.emit(|e| e.mov_rm(ARG2, tmp_mem_q(0)));
         for index in 0..3u32 {
             a.emit(|e| e.mov_rm(ARG1, qword_ptr(ARG2, (index * 8) as i32)));
-            a.emit(|e| e.mov_mr(get_x_ref(index, 8), ARG1));
+            a.emit(|e| e.mov_mr(get_x_ref_at(index, 8), ARG1));
         }
         a.emit(|e| e.mov_rm(ARG1, tmp_mem_q(1)));
         a.runtime_call(addr(ubif2mfa as *const ()));
@@ -169,7 +169,7 @@ impl BeamGlobalAssembler {
                 Mem::base_index(super::beam_asm::register::REGISTERS, ARG2, 3, 16, 8),
             )
         });
-        self.asm.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1));
+        self.asm.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG1));
         self.asm.mov_imm(ARG4, mfa_address(&LENGTH_MFA));
         self.asm.jmp(raise);
     }
@@ -205,7 +205,7 @@ impl BeamGlobalAssembler {
         a.emit_leave_runtime(spec);
         a.emit_test_the_non_value(RET);
         a.short_jcc(CondCode::E, check_trap);
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
         a.emit_leave_frame();
         #[cfg(not(target_os = "openbsd"))]
         {
@@ -502,7 +502,7 @@ impl BeamGlobalAssembler {
                 let error = a.new_label();
                 a.emit_test_the_non_value(RET);
                 a.short_jcc(CondCode::E, trap);
-                a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+                a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
                 a.emit_leave_frame();
                 a.emit(|e| e.ret());
 
@@ -668,7 +668,7 @@ impl BeamModuleAssembler {
         self.asm.emit_enter_runtime(Update::NONE);
         self.asm
             .emit(|e| e.mov_rr(ARG1, super::beam_asm::register::C_P));
-        self.asm.emit(|e| e.mov_rm(ARG2, get_x_ref(0, 8)));
+        self.asm.emit(|e| e.mov_rm(ARG2, get_x_ref_at(0, 8)));
         self.asm
             .runtime_call(addr(get_on_load_address as *const ()));
         self.asm.emit_leave_runtime(Update::NONE);
@@ -718,7 +718,7 @@ impl BeamModuleAssembler {
             contiguous = memory_relation(pair[0], pair[1]) == Relation::Consecutive;
         }
         if contiguous {
-            let first = get_arg_ref(args[0], 8).expect("BIF register argument");
+            let first = get_arg_ref(args[0], 8);
             self.asm.emit(|e| e.lea(ARG2, first));
         } else {
             self.asm.emit(|e| e.lea(ARG2, tmp_mem_q(2)));
@@ -765,7 +765,7 @@ impl BeamModuleAssembler {
     fn emit_i_bif(&mut self, args: &[ArgVal], fail: ArgVal, bif: ArgVal, dst: ArgVal) {
         self.emit_setup_guard_bif(args, bif);
         let fail_label = arg_label(fail);
-        if fail_label != 0 {
+        if fail_label.get() != 0 {
             let fragment = self.ga_get(GlobalLabels::IBifGuardShared);
             self.safe_fragment_call(fragment);
             let target = self.resolve_beam_label(fail_label);
@@ -802,12 +802,12 @@ impl BeamModuleAssembler {
     pub fn emit_i_length_setup(&mut self, fail: ArgVal, live: ArgVal, src: ArgVal) {
         let live = live.as_word().expect("length live count") as u32;
         assert!(live <= MAX_REG);
-        let state = get_x_ref(live, 8);
+        let state = get_x_ref_at(live, 8);
         self.mov_arg_to_mem(state, src, ARG1);
         self.asm
-            .emit(|e| e.mov_mi(get_x_ref(live + 1, 8), small(0)));
-        if arg_label(fail) == 0 {
-            self.mov_arg_to_mem(get_x_ref(live + 2, 8), src, ARG1);
+            .emit(|e| e.mov_mi(get_x_ref_at(live + 1, 8), small(0)));
+        if arg_label(fail).get() == 0 {
+            self.mov_arg_to_mem(get_x_ref_at(live + 2, 8), src, ARG1);
         }
     }
 
@@ -822,7 +822,7 @@ impl BeamModuleAssembler {
             .a
             .emit_rip_label(entry, |e| e.lea(ARG3, Mem::rip(0, 8)));
         let fail_label = arg_label(fail);
-        if fail_label != 0 {
+        if fail_label.get() != 0 {
             let fragment = self.ga_get(GlobalLabels::ILengthGuardShared);
             self.safe_fragment_call(fragment);
             let target = self.resolve_beam_label(fail_label);

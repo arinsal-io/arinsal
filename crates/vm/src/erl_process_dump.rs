@@ -10,6 +10,8 @@ mod heap_dump;
 mod literals;
 mod raw;
 
+use crate::erl_printf::{erts_print, erts_printf_buf, erts_println};
+
 /// `erts_process_memory(p, include_sigs_in_transit)`: bytes of the process structure, its
 /// links and monitors (unless it is exiting), its heaps, its message queue, a grown `arg_reg`,
 /// its PSD, its saved calls buffer and its dictionary. Without `include_sigs_in_transit` only
@@ -104,9 +106,9 @@ fn stack_trace_dump(to: &mut impl std::io::Write, sp: usize, x: u64) {
     let raw = x as usize;
     if stack_word_is_cp(raw) {
         // `%p` is the zero-padded pointer; `0x%X` prints the CP as an `unsigned int`.
-        let _ = write!(to, "{sp:#018x}:SReturn addr 0x{:X} (", raw as u32);
+        erts_print!(to, "{sp:#018x}:SReturn addr 0x{:X} (", raw as u32);
         crate::natives::proc::print_function_from_pc(to, raw);
-        let _ = to.write_all(b")\n");
+        erts_printf_buf(to, b")\n");
     }
 }
 
@@ -121,21 +123,21 @@ fn stack_trace_dump_range(
 ) -> Result<(), crate::sys_signals::ErtsSysCaught> {
     let mut buf = [0u64; 512];
     let buf = &mut buf[..words];
-    let read = crate::sys_signals::erts_sys_try_catch_read_words(from, buf);
+    let result = crate::sys_signals::erts_sys_try_catch_read_words(from, buf);
+    let read = match result {
+        Ok(()) => words,
+        Err((_, read)) => read,
+    };
     for (i, &x) in buf[..read].iter().enumerate() {
         stack_trace_dump(to, from + i * WORD, x);
     }
-    if read < words {
-        return Err(crate::sys_signals::ErtsSysCaught);
-    }
-    Ok(())
+    result.map_err(|(caught, _)| caught)
 }
 
 const WORD: usize = std::mem::size_of::<u64>();
 
 /// `erts_limited_stack_trace(to, to_arg, p)`: the return addresses of a short stack, or of
-/// its 256 innermost and 256 outermost words. A fault while reading the stack is returned
-/// for the crash dump's `ERTS_SYS_TRY_CATCH` to print `** crashed **`.
+/// its 256 innermost and 256 outermost words.
 // Port of erts/emulator/beam/erl_process_dump.c (erts_limited_stack_trace), OTP-29.1.1.
 pub(crate) fn erts_limited_stack_trace(
     to: &mut impl std::io::Write,
@@ -163,7 +165,7 @@ fn limited_stack_trace(
         if erts_sys_is_area_readable(stack_top, stack_start) {
             stack_trace_dump_range(to, stack_top, words)?;
         } else {
-            let _ = writeln!(
+            erts_println!(
                 to,
                 "Could not read from stack memory: {stack_top:#018x} - {stack_start:#018x}"
             );
@@ -175,20 +177,20 @@ fn limited_stack_trace(
             stack_trace_dump_range(to, stack_top, 256)?;
             sp = stack_top + 256 * WORD;
         } else {
-            let _ = writeln!(
+            erts_println!(
                 to,
                 "Could not read from stack memory: {stack_top:#018x} - {:#018x}",
                 stack_top + 256 * WORD
             );
         }
 
-        let _ = writeln!(to, "{sp:#018x}: skipping {} frames", (words - 512) as i32);
+        erts_println!(to, "{sp:#018x}: skipping {} frames", (words - 512) as i32);
 
         let from = stack_start - 256 * WORD;
         if erts_sys_is_area_readable(from, stack_start) {
             stack_trace_dump_range(to, from, 256)?;
         } else {
-            let _ = writeln!(
+            erts_println!(
                 to,
                 "Could not read from stack memory: {from:#018x} - {stack_start:#018x}"
             );
@@ -220,7 +222,7 @@ pub(crate) fn erts_dump_process_state(to: &mut impl std::io::Write, psflg: u32) 
     } else {
         "Undefined"
     };
-    let _ = writeln!(to, "{s}");
+    erts_println!(to, "{s}");
 }
 
 /// `erts_dump_extended_process_state(to, to_arg, psflg)`: the priorities and every flag of a
@@ -230,13 +232,13 @@ pub(crate) fn erts_dump_process_state(to: &mut impl std::io::Write, psflg: u32) 
 pub(crate) fn erts_dump_extended_process_state(to: &mut impl std::io::Write, psflg: u32) {
     use crate::psflg as f;
     const PRIO: [&str; 4] = ["MAX", "HIGH", "NORMAL", "LOW"];
-    let _ = write!(to, "ACT_PRIO_{} | ", PRIO[f::act_prio(psflg) as usize]);
-    let _ = write!(to, "USR_PRIO_{} | ", PRIO[f::usr_prio(psflg) as usize]);
-    let _ = write!(to, "PRQ_PRIO_{}", PRIO[f::prq_prio(psflg) as usize]);
+    erts_print!(to, "ACT_PRIO_{} | ", PRIO[f::act_prio(psflg) as usize]);
+    erts_print!(to, "USR_PRIO_{} | ", PRIO[f::usr_prio(psflg) as usize]);
+    erts_print!(to, "PRQ_PRIO_{}", PRIO[f::prq_prio(psflg) as usize]);
 
     let mut psflg = psflg & !(f::ACT_PRIO_MASK | f::USR_PRIO_MASK | f::PRQ_PRIO_MASK);
     if psflg != 0 {
-        let _ = to.write_all(b" | ");
+        erts_printf_buf(to, b" | ");
     }
     const NAMES: [(u32, &str); 25] = [
         (f::IN_PRQ_MAX, "IN_PRQ_MAX"),
@@ -272,20 +274,20 @@ pub(crate) fn erts_dump_extended_process_state(to: &mut impl std::io::Write, psf
         if psflg & chk != 0 {
             match NAMES.iter().find(|(bit, _)| *bit == chk) {
                 Some((_, name)) => {
-                    let _ = to.write_all(name.as_bytes());
+                    erts_printf_buf(to, name.as_bytes());
                 }
                 None => {
-                    let _ = write!(to, "UNKNOWN({})", chk as i32);
+                    erts_print!(to, "UNKNOWN({})", chk as i32);
                 }
             }
             if psflg > chk {
-                let _ = to.write_all(b" | ");
+                erts_printf_buf(to, b" | ");
             }
             psflg -= chk;
         }
         i += 1;
     }
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(to, b"\n");
 }
 
 use erl_term::*;
@@ -355,9 +357,9 @@ impl DeepDump {
         }
         let pid = crate::erl_printf::printf_t(arinsal_term::Term::from(process.pid()), -1);
         let section = |to: &mut dyn std::io::Write, tag: &[u8]| {
-            let _ = to.write_all(tag);
-            let _ = to.write_all(&pid);
-            let _ = to.write_all(b"\n");
+            erts_printf_buf(to, tag);
+            erts_printf_buf(to, &pid);
+            erts_printf_buf(to, b"\n");
         };
         p.with_main_held(|c_p| {
             // `!(p->sig_qs.flags & FS_FLUSHING_SIGS) || ERTS_IS_CRASH_DUMPING`: always true
@@ -435,9 +437,9 @@ fn dump_msg(to: &mut impl std::io::Write, mp: SigNode) {
     } else {
         dump_dist_ext(to, words.dist_ext_mut().map(|edep| &**edep));
     }
-    let _ = to.write_all(b":");
+    erts_printf_buf(to, b":");
     dump_element(to, words.token.word());
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(to, b"\n");
 }
 
 /// `dump_dist_ext(to, to_arg, edep)`: the atom cache translations, then the external data
@@ -449,14 +451,14 @@ fn dump_dist_ext(
 ) {
     use arinsal_term::dist_ext::{ERTS_DIST_EXT_ATOM_TRANS_TAB, ERTS_DIST_EXT_DFLAG_HDR};
     let Some(edep) = edep else {
-        let _ = to.write_all(b"D0:E0:");
+        erts_printf_buf(to, b"D0:E0:");
         return;
     };
     if edep.flags() & ERTS_DIST_EXT_ATOM_TRANS_TAB == 0 {
-        let _ = to.write_all(b"D0:");
+        erts_printf_buf(to, b"D0:");
     } else {
         let atoms = edep.attab.atoms();
-        let _ = write!(to, "D{:X}:", atoms.len());
+        erts_print!(to, "D{:X}:", atoms.len());
         for &atom in atoms {
             dump_element(to, arinsal_term::Term::atom(atom).word());
         }
@@ -465,7 +467,7 @@ fn dump_dist_ext(
     let mut e = data[0].ext();
     let dflag_hdr = edep.flags() & ERTS_DIST_EXT_DFLAG_HDR != 0;
     let sz = e.len() + usize::from(dflag_hdr);
-    let _ = write!(to, "E{sz:X}:");
+    erts_print!(to, "E{sz:X}:");
     if dflag_hdr {
         let mut sbuf = [VERSION_MAGIC; 3];
         let n = 1 + e.len().min(2);
@@ -484,25 +486,25 @@ fn dump_dist_ext(
 // Port of erts/emulator/beam/erl_process_dump.c (dump_element), OTP-29.1.1.
 fn dump_element(to: &mut impl std::io::Write, x: u64) {
     if is_list(x) {
-        let _ = write!(to, "H{:X}", x - 1);
+        erts_print!(to, "H{:X}", x - 1);
     } else if is_boxed(x) {
-        let _ = write!(to, "H{:X}", x - 2);
+        erts_print!(to, "H{:X}", x - 2);
     } else if is_immed(x) {
         let t = raw::term(x);
         if let Some(atom) = t.as_atom() {
             let name = arinsal_term::global_atoms().text(atom).unwrap_or_default();
-            let _ = write!(to, "A{:X}:", name.len());
-            let _ = to.write_all(name.as_bytes());
+            erts_print!(to, "A{:X}:", name.len());
+            erts_printf_buf(to, name.as_bytes());
         } else if t.as_small().is_some() {
-            let _ = to.write_all(b"I");
-            let _ = to.write_all(&crate::erl_printf::printf_t(t, -1));
+            erts_printf_buf(to, b"I");
+            erts_printf_buf(to, &crate::erl_printf::printf_t(t, -1));
         } else if t.is_pid() {
-            let _ = to.write_all(b"P");
-            let _ = to.write_all(&crate::erl_printf::printf_t(t, -1));
+            erts_printf_buf(to, b"P");
+            erts_printf_buf(to, &crate::erl_printf::printf_t(t, -1));
         } else if t.is_port() {
             dump_port(to, x);
         } else if t == arinsal_term::Term::NIL {
-            let _ = to.write_all(b"N");
+            erts_printf_buf(to, b"N");
         }
     }
 }
@@ -523,14 +525,14 @@ fn dump_port(to: &mut impl std::io::Write, x: u64) {
             _ => unreachable!("dump_port of a non-port"),
         },
     };
-    let _ = write!(to, "p<{channel}.{number}>");
+    erts_print!(to, "p<{channel}.{number}>");
 }
 
 /// `dump_element_nl(to, to_arg, x)`.
 // Port of erts/emulator/beam/erl_process_dump.c (dump_element_nl), OTP-29.1.1.
 fn dump_element_nl(to: &mut impl std::io::Write, x: u64) {
     dump_element(to, x);
-    let _ = to.write_all(b"\n");
+    erts_printf_buf(to, b"\n");
 }
 
 /// `stack_element_dump(to, to_arg, sp, yreg)`: a return address, a catch, or a `y` register.
@@ -539,25 +541,25 @@ fn stack_element_dump(to: &mut impl std::io::Write, sp: usize, mut yreg: usize) 
     let x = raw::word(sp);
     let cp = stack_word_is_cp(x as usize);
     if cp {
-        let _ = write!(to, "{sp:#018x}:");
+        erts_print!(to, "{sp:#018x}:");
     } else {
-        let _ = write!(to, "y{yreg}:");
+        erts_print!(to, "y{yreg}:");
         yreg += 1;
     }
     if cp {
         // `0x%X` prints the CP as an `unsigned int`.
-        let _ = write!(to, "SReturn addr 0x{:X} (", x as u32);
+        erts_print!(to, "SReturn addr 0x{:X} (", x as u32);
         crate::natives::proc::print_function_from_pc(to, x as usize);
-        let _ = to.write_all(b")\n");
+        erts_printf_buf(to, b")\n");
         yreg = 0;
     } else if crate::beam_catches::is_catch(x) {
         let pc = crate::beam_catches::catch_pc(x);
-        let _ = write!(to, "SCatch 0x{:X} (", pc as u32);
+        erts_print!(to, "SCatch 0x{:X} (", pc as u32);
         crate::natives::proc::print_function_from_pc(to, pc);
-        let _ = to.write_all(b")\n");
+        erts_printf_buf(to, b")\n");
     } else {
         dump_element(to, x);
-        let _ = to.write_all(b"\n");
+        erts_printf_buf(to, b"\n");
     }
     yreg
 }
@@ -565,7 +567,9 @@ fn stack_element_dump(to: &mut impl std::io::Write, sp: usize, mut yreg: usize) 
 #[cfg(test)]
 mod tests {
     use super::{WORD, limited_stack_trace};
-    use crate::sys_signals::{ErtsSysCaught, words_before_unreadable_page};
+    #[cfg(not(target_vendor = "apple"))]
+    use crate::sys_signals::ErtsSysCaught;
+    use crate::sys_signals::words_before_unreadable_page;
 
     /// Word `i` of the fake stack: a CP (4-aligned, outside any code range) every tenth word,
     /// else a small integer.
@@ -623,11 +627,14 @@ mod tests {
         assert!(out.is_empty());
 
         // Long: words 0..25 pass the readability check, the read of 0..256 faults at 100.
-        let mut out = Vec::new();
-        assert_eq!(
-            limited_stack_trace(&mut out, top, top + 600 * WORD),
-            Err(ErtsSysCaught)
-        );
-        assert_eq!(String::from_utf8(out).unwrap(), cp_lines(top, 0..100));
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let mut out = Vec::new();
+            assert_eq!(
+                limited_stack_trace(&mut out, top, top + 600 * WORD),
+                Err(ErtsSysCaught::Sigsegv)
+            );
+            assert_eq!(String::from_utf8(out).unwrap(), cp_lines(top, 0..100));
+        }
     }
 }

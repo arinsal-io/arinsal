@@ -1,6 +1,7 @@
 //! Definition of C-ABI exports with a single `#[unsafe(no_mangle)]` site.
 //!
 //! The emulator link exports these unmangled symbols for the dynamic loader.
+// Port of erts/emulator/beam/io.c and erl_drv_thread.c, OTP-29.1.1.
 
 macro_rules! export {
     (

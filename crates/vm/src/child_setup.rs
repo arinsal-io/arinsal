@@ -4,10 +4,10 @@
 //! `erl_child_setup`: the process that forks every OS port child, and the frames the forker
 //! port and the spawn ports exchange with it.
 
+use arinsal_term::{ExitMode, erts_exit};
 use rustix::fd::{AsRawFd, OwnedFd, RawFd};
-use std::ffi::{CString, OsString};
+use std::ffi::CString;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 const START: u32 = 0;
 const GO: u32 = 2;
@@ -116,41 +116,47 @@ pub(crate) fn ack_frame() -> [u8; FRAME_LEN] {
 /// Start `erl_child_setup` with a unix domain socket to it (forker_start): the parent's end
 /// of the socket.
 // Port of erts/emulator/sys/unix/sys_drivers.c (`forker_start`), OTP-29.1.1.
-pub(crate) fn start() -> io::Result<OwnedFd> {
-    let bindir = crate::erl_osenv::get(b"BINDIR").filter(|value| !value.is_empty());
-    let Some(bindir) = bindir else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Environment variable BINDIR is not set",
-        ));
+pub(crate) fn start() -> OwnedFd {
+    let Some(mut bindir) = crate::erl_osenv::get(b"BINDIR") else {
+        eprintln!("Environment variable BINDIR is not set\r");
+        crate::erts_exit(1);
     };
-    if bindir.first() != Some(&b'/') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Environment variable BINDIR does not contain an absolute path",
-        ));
+    if bindir.len() >= libc::PATH_MAX as usize {
+        eprintln!("Value of environment variable BINDIR is too large\r");
+        crate::erts_exit(1);
     }
-    let mut path = OsString::from_vec(bindir);
-    path.push("/");
-    path.push("erl_child_setup");
-    let executable = CString::new(path.as_bytes()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "erl_child_setup path contains NUL",
-        )
-    })?;
+    if bindir.first() != Some(&b'/') {
+        eprintln!("Environment variable BINDIR does not contain an absolute path\r");
+        crate::erts_exit(1);
+    }
+    bindir.extend_from_slice(b"/erl_child_setup");
+    let executable = CString::new(bindir).expect("OS environment values have no embedded NUL");
     let max_files = CString::new(crate::erl_poll::erts_poll_max_fds().to_string())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "max_files contains NUL"))?;
+        .expect("a decimal descriptor limit has no NUL");
     // forker_start: socketpair(AF_UNIX, SOCK_STREAM, 0, fds) — no cloexec before fork.
-    let (parent_fd, helper_fd) = crate::port::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0)?;
-    crate::port::forker_fork_exec(&executable, helper_fd.as_raw_fd(), &max_files)?;
+    let (parent_fd, helper_fd) = crate::port::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0)
+        .unwrap_or_else(|error| {
+            let errno = error.raw_os_error().expect("socketpair returns errno");
+            erts_exit(
+                ExitMode::Abort,
+                &format!("Could not open unix domain socket in spawn_init: {errno}"),
+            )
+        });
+    crate::port::forker_fork_exec(&executable, helper_fd.as_raw_fd(), &max_files);
     // Parent: close(fds[1]).
     drop(helper_fd);
-    if crate::port::stdio_is_tty() {
-        crate::port::write_tty_mode(parent_fd.as_raw_fd())?;
+    if crate::port::stdio_is_tty()
+        && let Err(error) = crate::port::write_tty_mode(parent_fd.as_raw_fd())
+    {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            eprintln!("erl_child_setup closed\r");
+            crate::erts_exit(0);
+        }
+        let errno = error.raw_os_error().expect("tty mode write returns errno");
+        erts_exit(
+            ExitMode::Abort,
+            &format!("Could not write tty mode to domain socket in spawn_init: {errno}"),
+        );
     }
-    // Parent end after fork. erts forker_start does not SET_CLOEXEC on forker_fd;
-    // later execs of this OS process must not inherit it.
-    crate::port::set_cloexec(parent_fd.as_raw_fd())?;
-    Ok(parent_fd)
+    parent_fd
 }

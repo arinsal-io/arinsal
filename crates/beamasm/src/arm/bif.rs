@@ -400,7 +400,7 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.mov_const(Gpr::x(3), bif.val));
         if fail.val != 0 {
             self.fragment_call(self.ga(GlobalLabels::IBifGuardShared));
-            let label = self.label(fail.val as u32);
+            let label = self.resolve_beam_label(fail.r#as());
             self.code.cbz(Gpr::x(0), label);
         } else {
             self.fragment_call(self.ga(GlobalLabels::IBifBodyShared));

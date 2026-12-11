@@ -18,7 +18,7 @@ use crate::erl_process::process_lock::{
     erts_try_lock_sig_free_proc, suspend_process,
 };
 use crate::monitor_link::node_type;
-use crate::proc_create::{ProcessMonitor, ProcessMonitorData};
+use crate::proc_create::ProcessMonitor;
 use crate::process::{Message, MessageNode};
 
 mod raw;
@@ -107,14 +107,7 @@ pub(crate) fn suspend_remote(
             });
         }
         let half = target_half.take().expect("new suspend target half");
-        match crate::proc_queue_signal(
-            None,
-            origin.into(),
-            target,
-            ProcessMonitorData::target_monitor_signal(half),
-            false,
-            arinsal_term::message::sigtag::OP_MONITOR,
-        ) {
+        match crate::erts_proc_sig_send_monitor(Some(p.process()), origin.into(), target, half) {
             Ok(()) => {
                 return Ok(SuspendOutcome {
                     changed: true,
@@ -122,10 +115,7 @@ pub(crate) fn suspend_remote(
                     noproc: false,
                 });
             }
-            Err(error) => {
-                let Signal::Monitor { half } = error.into_parts().1.into_value().payload else {
-                    unreachable!("rejected suspend monitor signal")
-                };
+            Err(half) => {
                 target_half = Some(half);
             }
         }
@@ -144,44 +134,50 @@ pub(crate) fn suspend_remote(
 
 /// `erts_proc_sig_send_sync_suspend` (erl_proc_sig_queue.c:3192): queues the reply request behind
 /// the suspend. A target that is gone is answered here, on the requester itself.
-pub(crate) fn send_sync_suspend(
+pub(crate) fn erts_proc_sig_send_sync_suspend(
     p: &mut crate::CP<'_>,
-    me: Pid,
     target: Pid,
     tag: Term,
     reply: Term,
-    asynchronous: bool,
-) -> bool {
+) {
+    let me = p.pid();
+    let asynchronous = reply.is_non_value();
+    let reply = if asynchronous {
+        Term::atom(arinsal_term::atoms::SUSPENDED)
+    } else {
+        reply
+    };
     let tag_words = size_object(tag);
     let mut node = crate::plain_event_node_with_fragment(Signal::SyncSuspend, 3 + tag_words + 3);
     let mut heap = node.heap_fragment().expect("sync suspend fragment");
     let tag = arinsal_term::copy_struct(tag, &mut heap, tag_words);
     let message = TermBuilder::new(&mut heap).tuple2(tag, reply);
     heap.set_sync_suspend_data(message, me.into(), asynchronous);
-    match crate::proc_queue_signal(
-        None,
+    let mut node = Some(node);
+    if crate::proc_queue_signal(
+        Some(p.process()),
         me.into(),
         target,
-        node,
+        &mut node,
         false,
         arinsal_term::message::sigtag::OP_SYNC_SUSPEND,
     ) {
-        Ok(()) => true,
-        Err(error) => {
-            let (_, reply) = prepare_sync_reply(
-                error.into_parts().1,
-                Term::atom(arinsal_term::atoms::SYSTEM),
-                |asynchronous| {
-                    Some(Term::atom(if asynchronous {
-                        arinsal_term::atoms::BADARG
-                    } else {
-                        arinsal_term::atoms::EXITED
-                    }))
-                },
-            );
-            let _ = p.proc_ptr().send_self_node(reply);
-            false
-        }
+        crate::signals::elevate_sig_handling_prio(p.as_ptr(), target, None);
+    } else {
+        let from = Term::atom(arinsal_term::atoms::SYSTEM);
+        let (_, reply) = prepare_sync_reply(
+            node.expect("rejected sync-suspend request"),
+            from,
+            |asynchronous| {
+                Some(Term::atom(if asynchronous {
+                    arinsal_term::atoms::BADARG
+                } else {
+                    arinsal_term::atoms::EXITED
+                }))
+            },
+        );
+        p.proc_ptr()
+            .erts_queue_proc_message(crate::ERTS_PROC_LOCK_MAIN, from, reply, None);
     }
 }
 
@@ -218,7 +214,7 @@ fn prepare_sync_reply(
 
 /// `resume_process_1` (erl_process.c:9181): drops one suspend of `target` this process holds.
 /// `None` when this process holds none.
-pub(crate) fn resume_remote(p: &mut crate::CP<'_>, me: Pid, target: Pid) -> Option<()> {
+pub(crate) fn resume_remote(p: &mut crate::CP<'_>, target: Pid) -> Option<()> {
     let monitor = p.process().monitors().suspend_lookup(target.into())?;
     let state = monitor.suspend_state().fetch_sub(1, Ordering::Release) - 1;
     if state & COUNT_MASK == 0 {
@@ -226,13 +222,11 @@ pub(crate) fn resume_remote(p: &mut crate::CP<'_>, me: Pid, target: Pid) -> Opti
             .monitors_mut()
             .remove_suspend(target.into())
             .expect("retiring suspend origin half");
-        let _ = crate::proc_queue_signal(
-            None,
-            me.into(),
-            target,
-            ProcessMonitorData::origin_demonitor_signal(origin),
+        crate::signals::erts_proc_sig_send_demonitor(
+            Some(p.process()),
+            p.pid().into(),
             false,
-            arinsal_term::message::sigtag::OP_DEMONITOR,
+            origin,
         );
     }
     Some(())

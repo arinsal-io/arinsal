@@ -340,7 +340,7 @@ pub fn check_heap_bits_if_active(heap: &ProcessHeap, context: &str) {
             let words = if word & 63 == crate::ARITY || word & 63 == crate::RECORD {
                 1 + (word >> 6) as usize
             } else {
-                crate::raw::boxed_words(word, at)
+                crate::raw::boxed_words(crate::Header::from_bits(word), at)
             };
             if word & 63 == crate::SUB_BITS {
                 let orig = crate::raw::load(at + 32);

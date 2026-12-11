@@ -186,11 +186,7 @@ pub(super) fn socketpair(domain: i32, kind: i32, protocol: i32) -> io::Result<(O
 
 /// `fork`, then in the child `dup2` the UDS onto fd 3, `setsid`, `execv`.
 // Port of erts/emulator/sys/unix/sys_drivers.c (`forker_start`), OTP-29.1.1.
-pub(super) fn forker_fork_exec(
-    executable: &CStr,
-    helper_fd: RawFd,
-    max_files: &CStr,
-) -> io::Result<()> {
+pub(super) fn forker_fork_exec(executable: &CStr, helper_fd: RawFd, max_files: &CStr) {
     let argv0 = c"erl_child_setup";
     // forker_start holds the CPU topology read lock around fork when called by a bound
     // scheduler; the child restores the inherited affinity before replacing its image.
@@ -198,11 +194,6 @@ pub(super) fn forker_fork_exec(
     // SAFETY: forker_start forks from the emulator; the child uses only async-signal-safe
     // calls (scheduler unbind, dup2, setsid, execv, _exit) before the image is replaced.
     let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        let error = io::Error::last_os_error();
-        crate::erts_sched_bind_atfork_parent(binding);
-        return Err(error);
-    }
     if pid == 0 {
         crate::erts_sched_bind_atfork_child(&binding);
         // SAFETY: this is the forked child; only async-signal-safe calls until execv/_exit.
@@ -218,7 +209,6 @@ pub(super) fn forker_fork_exec(
         }
     }
     crate::erts_sched_bind_atfork_parent(binding);
-    Ok(())
 }
 
 /// `isatty(0) && isatty(1)` of forker_start's tty-mode write.

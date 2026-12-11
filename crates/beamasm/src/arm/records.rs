@@ -2,7 +2,7 @@
 //!
 //! Port of erts/emulator/beam/jit/arm/instr_records.cpp, OTP-29.1.1.
 
-use crate::common::args::Type;
+use crate::common::args::{ArgLabel, Type};
 use arinsal_a64::enc::{Cond, Gpr};
 
 use crate::rt::addr;
@@ -47,7 +47,7 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_is_any_native_record(&mut self, fail: ArgVal, src: ArgVal) {
         let source = self.source_reg(src);
-        let fail = self.label(fail.val as u32);
+        let fail = self.resolve_beam_label(fail.r#as());
         self.code.emit(|e| {
             e.and_imm(TMP, source, 7)?;
             e.cmp_imm(TMP, TAG_BOXED, false)
@@ -79,7 +79,7 @@ impl BeamModuleAssembler {
         let module = self.source_reg(module);
         self.code
             .emit(|e| e.cmp_reg(TMP2, module, arinsal_a64::enc::Shift::Lsl, 0));
-        let fail = self.label(fail.val as u32);
+        let fail = self.resolve_beam_label(fail.r#as());
         self.code.b_cond(Cond::Ne, fail);
         let name = self.source_reg(name);
         self.code
@@ -100,7 +100,7 @@ impl BeamModuleAssembler {
         self.code.emit(|e| e.ldr_uoff(TMP, TMP, 8));
         self.code.emit(|e| e.and_imm(TMP, TMP, !7));
         self.code.emit(|e| e.mov_reg(TMP3, TMP));
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         if external {
             // The true atom has bit 6 set, as in OTP's am_false/am_true assertion.
             self.code.emit(|e| e.ldr_uoff(TMP2, TMP3, 40));
@@ -154,7 +154,7 @@ impl BeamModuleAssembler {
         };
         self.emit_record_call(target, 6, Update::HEAP_ALLOC, Update::HEAP_ALLOC);
         if fail != 0 {
-            let fail = self.label(fail);
+            let fail = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.cbz(ARG1, fail);
         } else {
             self.emit_raise_if_not_value();
@@ -228,7 +228,7 @@ impl BeamModuleAssembler {
             Update::STACK.union(Update::X_REGS),
             Update::X_REGS,
         );
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.tbz(Gpr::w(0), 0, fail);
     }
 

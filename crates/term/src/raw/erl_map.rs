@@ -24,8 +24,8 @@ pub(crate) fn hashmap_iterator_next(stack: &mut WStack<u64, 16>) -> Term {
             // determines its child range, and index is tested before a child is loaded.
             unsafe {
                 let base = node.raw_ptr();
-                let header = base.read();
-                let start = if header & 63 == crate::MAP {
+                let header = crate::Header::from_bits(base.read());
+                let start = if header.thing_subtag() == crate::MAP {
                     crate::hamt::child_range(header, 0).start
                 } else {
                     1

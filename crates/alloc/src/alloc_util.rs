@@ -12,6 +12,7 @@ use crate::raw::{
     CarrierRef, NODE_WORDS, NodeRef, WordView, erts_sys_aligned_alloc, erts_sys_aligned_free,
     erts_sys_aligned_realloc, erts_sys_alloc, erts_sys_free, erts_sys_realloc, page_size,
 };
+use crate::typed::allocator_abort;
 use std::cell::Cell;
 use std::collections::HashSet as StdHashSet;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -656,9 +657,14 @@ pub(crate) fn get_used_allctr(user: usize) -> UsedBlock {
     let (crr, blk_sz) = if is_sbc_blk_hdr(bhdr) {
         (blk_to_sbc(blk), bhdr & SBC_BLK_SZ_MASK)
     } else {
-        debug_assert_eq!(bhdr & FREE, 0, "live MBC block must not have FREE set");
+        if bhdr & FREE != 0 {
+            allocator_abort("Invalid allocated MBC block header");
+        }
         (ablk_to_mbc(blk, bhdr), bhdr & MBC_ABLK_SZ_MASK)
     };
+    if blk_sz < BLOCK_HEADER {
+        allocator_abort("Invalid allocated block size");
+    }
     // `erts_atomic_read_ddrb`: a matching pool claim acquires the carrier before changing it.
     let iallctr = WordView::new(crr as *mut u64, CARRIER_ALLCTR_WORD + 1)
         .atomic_load(CARRIER_ALLCTR_WORD, Ordering::Relaxed)
@@ -1850,8 +1856,8 @@ impl AllocUtil {
 
     /// Frees a live allocation and coalesces neighboring free blocks.
     #[inline]
-    pub fn free(&mut self, allocation: Allocation) -> Result<(), AllocError> {
-        self.state_mut().free(allocation)
+    pub fn free(&mut self, allocation: Allocation) {
+        self.state_mut().free(allocation);
     }
 
     /// Resizes a live allocation.
@@ -2319,9 +2325,9 @@ impl AllctrState {
     /// Port of `erts_alcu_free` and `dealloc_block`, `erl_alloc_util.c`, OTP-29.1.1: the carrier
     /// comes from the block header (`IS_SBC_BLK`, `BLK_TO_SBC`, `ABLK_TO_MBC`).
     #[inline]
-    pub fn free(&mut self, allocation: Allocation) -> Result<(), AllocError> {
+    pub fn free(&mut self, allocation: Allocation) {
         self.inc_free_calls();
-        self.free_block(allocation, &mut None)
+        self.free_block(allocation, &mut None);
     }
 
     // Port of erl_alloc_util.c (do_erts_alcu_free, handle_delayed_dealloc,
@@ -2344,12 +2350,8 @@ impl AllctrState {
     /// `busy_pcrr_pp`, erl_alloc_util.c, OTP-29.1.1. Logical free callers account
     /// for the call before choosing whether to recycle, release, or redirect it.
     #[inline]
-    pub(crate) fn free_block(
-        &mut self,
-        allocation: Allocation,
-        busy: &mut Option<CarrierRef>,
-    ) -> Result<(), AllocError> {
-        self.free_block_for_ix(allocation, self.alloc_no(), busy)
+    pub(crate) fn free_block(&mut self, allocation: Allocation, busy: &mut Option<CarrierRef>) {
+        self.free_block_for_ix(allocation, self.alloc_no(), busy);
     }
 
     /// Physical release with explicit `allocation_type` so `STAT_MBC_BLK_FREE` decrements
@@ -2361,14 +2363,14 @@ impl AllctrState {
         allocation: Allocation,
         allocation_type: crate::typed::ErtsAlcType,
         busy: &mut Option<CarrierRef>,
-    ) -> Result<(), AllocError> {
+    ) {
         // `ERTS_ALC_T2A(type)`; the typeless free API passes `ErtsAlcType::UNDEF`, a `sys_alloc`
         // type, and frees a block of the instance's own allocator.
         let free_alloc_no = match allocation_type.allocator() {
             crate::raw::ERTS_ALC_A_SYSTEM => self.alloc_no(),
             alloc_no => alloc_no,
         };
-        self.free_block_for_ix(allocation, free_alloc_no, busy)
+        self.free_block_for_ix(allocation, free_alloc_no, busy);
     }
 
     #[inline]
@@ -2377,23 +2379,24 @@ impl AllctrState {
         allocation: Allocation,
         free_alloc_no: usize,
         busy: &mut Option<CarrierRef>,
-    ) -> Result<(), AllocError> {
+    ) {
         let blk = allocation.id as usize;
         let header = WordView::new(blk as *mut u64, 1)
             .read_word(0)
-            .ok_or(AllocError::InvalidAllocation)? as usize;
+            .expect("one block header word") as usize;
         if is_sbc_blk_hdr(header) {
-            return self.free_sbc(self.crr(blk_to_sbc(blk)), blk);
+            self.free_sbc(self.crr(blk_to_sbc(blk)), blk);
+            return;
         }
         let size = header & MBC_ABLK_SZ_MASK;
         if header & FREE != 0 || size == 0 {
-            return Err(AllocError::InvalidAllocation);
+            allocator_abort("Invalid allocated MBC block header");
         }
         let crr = self.crr(ablk_to_mbc(blk, header));
         debug_assert!(blk >= crr.start() + self.mbc_header_size() && crr.holds(blk));
         let busy_carrier = busy.is_some();
         self.stat_cpool_mbc_blk_free(crr, free_alloc_no, busy_carrier, size);
-        self.mbc_free(crr, blk, free_alloc_no, busy_carrier.then_some(busy))
+        self.mbc_free(crr, blk, free_alloc_no, busy_carrier.then_some(busy));
     }
 
     /// Port of stat_cpool_mbc_blk_free, erl_alloc_util.c, OTP-29.1.1: a block of a BUSY pooled
@@ -2424,13 +2427,18 @@ impl AllctrState {
         blk: usize,
         free_alloc_no: usize,
         busy: Option<&mut Option<CarrierRef>>,
-    ) -> Result<(), AllocError> {
+    ) {
         let header = crr.load(blk);
         let mut start = blk;
         let mut size = header & MBC_ABLK_SZ_MASK;
+        let discard = cfg!(debug_assertions) || busy.as_ref().is_some_and(|busy| busy.is_some());
+        let mut discard_region = discard.then(|| self.mem_discard_start(blk, size));
         self.cpool_free_op();
         // Port of STAT_MBC_BLK_FREE, erl_alloc_util.c:739-750, OTP-29.1.1.
         crr.stat_blk_free(free_alloc_no, size);
+        let mut discard_region = discard_region
+            .as_mut()
+            .filter(|_| crr.blocks_size() <= crr.discard_limit());
         let mut last = header & LAST;
         if header & PREV_FREE != 0 {
             let footer = crr.load(blk - WORD);
@@ -2439,6 +2447,9 @@ impl AllctrState {
             (self.unlink_free_block)(self, prev);
             let prev_header = crr.load(prev);
             debug_assert_ne!(prev_header & FREE, 0);
+            if let Some(region) = discard_region.as_deref_mut() {
+                self.mem_discard_coalesce(prev, footer, region);
+            }
             start = prev;
             size += footer;
             crr.store(start, (prev_header & !MBC_FBLK_SZ_MASK) | size);
@@ -2454,6 +2465,9 @@ impl AllctrState {
                 (self.unlink_free_block)(self, next);
                 let next_header = crr.load(next);
                 let next_size = next_header & MBC_FBLK_SZ_MASK;
+                if let Some(region) = discard_region.as_deref_mut() {
+                    self.mem_discard_coalesce(next, next_size, region);
+                }
                 size += next_size;
                 crr.store(start, (crr.load(start) & !MBC_FBLK_SZ_MASK) | size);
                 last = next_header & LAST;
@@ -2476,14 +2490,16 @@ impl AllctrState {
             && crr.start() != self.main_carrier
         {
             self.destroy_mbc(crr, busy);
-            return Ok(());
+            return;
         }
         self.link_free_in(crr, start, size);
+        if let Some(region) = discard_region {
+            region.finish();
+        }
         if busy.as_ref().is_some_and(|busy| busy.is_some()) {
             self.update_pooled_tree(crr, size);
-            Ok(())
         } else {
-            self.check_abandon_carrier(crr)
+            self.check_abandon_carrier(crr);
         }
     }
 
@@ -2509,16 +2525,16 @@ impl AllctrState {
     /// Frees the block of a single-block carrier, which destroys the carrier.
     #[cold]
     #[inline(never)]
-    fn free_sbc(&mut self, crr: CarrierRef, blk: usize) -> Result<(), AllocError> {
+    fn free_sbc(&mut self, crr: CarrierRef, blk: usize) {
         if blk != crr.start() + SBC_HEADER {
-            return Err(AllocError::InvalidAllocation);
+            allocator_abort("Invalid allocated SBC block address");
         }
         let size = crr.load(blk) & SBC_BLK_SZ_MASK;
         if size == 0 {
-            return Err(AllocError::InvalidAllocation);
+            allocator_abort("Invalid allocated SBC block size");
         }
         self.block_removed(true, size);
-        self.remove_carrier(crr)
+        self.remove_carrier(crr);
     }
 
     /// Returns the stable payload address while `allocation` remains allocated.
@@ -3023,25 +3039,6 @@ impl AllctrState {
         Ok((crr, block))
     }
 
-    /// Blocks of one carrier in address order, walked through their headers.
-    fn carrier_blocks(&self, crr: CarrierRef) -> Result<Vec<Block>, AllocError> {
-        let end = crr.start() + crr.size();
-        let mut blocks = Vec::new();
-        let mut pos = crr.first_blk(self.mbc_header_size());
-        loop {
-            let block = self.blk_in(crr, pos)?;
-            if block.size == 0 || pos + block.size > end {
-                return Err(AllocError::Corrupt);
-            }
-            let last = block.last;
-            pos += block.size;
-            blocks.push(block);
-            if last {
-                return Ok(blocks);
-            }
-        }
-    }
-
     /// Copies `len` payload bytes from the block `from` of carrier `from_crr` to the block `to`
     /// of carrier `to_crr`; the ranges may overlap inside one carrier (`sys_memmove`).
     fn copy_payload(
@@ -3075,15 +3072,14 @@ impl AllctrState {
 
     /// Port of check_abandon_carrier, erl_alloc_util.c, OTP-29.1.1: decided from counters only.
     #[inline(always)]
-    fn check_abandon_carrier(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
+    fn check_abandon_carrier(&mut self, crr: CarrierRef) {
         if self.disable_abandon != 0 {
-            return Ok(());
+            return;
         }
         let abandon = self.abandon_decision(crr);
         if abandon {
-            self.abandon_carrier(crr)?;
+            self.abandon_carrier(crr);
         }
-        Ok(())
     }
 
     /// Port of `alloc_block`, erl_alloc_util.c, OTP-29.1.1: carrier allocation starts with
@@ -3117,29 +3113,81 @@ impl AllctrState {
         }
     }
 
-    /// Port of carrier_mem_discard_free_blocks, erl_alloc_util.c, OTP-29.1.1: whole pages of the
-    /// free blocks after their tree node go back to the OS.
-    fn discard_free_blocks(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
-        if self.options.acful == 0 || crr.blocks_size() > crr.discard_limit() {
-            return Ok(());
+    // Port of erl_alloc_util.c (carrier_mem_discard_free_blocks), OTP-29.1.1.
+    fn discard_free_blocks(&self, crr: CarrierRef) {
+        if crr.blocks_size() > crr.discard_limit() {
+            return;
         }
-        let blocks = self.carrier_blocks(crr)?;
+        let mut block = self.rightmost_free_block(crr.aoff_root().get());
+        for _ in 0..100 {
+            if block == 0 {
+                break;
+            }
+            let header = crr.load(block);
+            debug_assert_ne!(header & FREE, 0);
+            self.mem_discard_start(block, header & MBC_FBLK_SZ_MASK)
+                .finish();
+            block = self.aoff_next_fblk_in_mbc(block);
+        }
+    }
+
+    // Port of erl_ao_firstfit_alloc.c (aoff_first_fblk_in_mbc, aoff_next_fblk_in_mbc), OTP-29.1.1.
+    fn rightmost_free_block(&self, mut block: usize) -> usize {
+        while block != 0 {
+            let right = self.tn::<true>(block).right();
+            if right == 0 {
+                break;
+            }
+            block = right;
+        }
+        block
+    }
+
+    // Port of erl_ao_firstfit_alloc.c (aoff_next_fblk_in_mbc), OTP-29.1.1.
+    fn aoff_next_fblk_in_mbc(&self, mut block: usize) -> usize {
+        let node = self.tn::<true>(block);
+        if node.left() != 0 {
+            return self.rightmost_free_block(node.left());
+        }
+        let mut parent = node.parent();
+        while parent != 0 {
+            let node = self.tn::<true>(parent);
+            if node.right() == block {
+                return parent;
+            }
+            debug_assert_eq!(node.left(), block);
+            block = parent;
+            parent = node.parent();
+        }
+        0
+    }
+
+    // Port of erl_alloc_util.c (mem_discard_start), OTP-29.1.1.
+    fn mem_discard_start(&self, block: usize, size: usize) -> MemDiscardRegion {
+        let minimum = min_block_size(self.strategy);
+        debug_assert!(size >= minimum);
+        MemDiscardRegion {
+            start: block + minimum,
+            size: size.saturating_sub(minimum + FOOTER),
+        }
+    }
+
+    // Port of erl_alloc_util.c (mem_discard_coalesce), OTP-29.1.1.
+    fn mem_discard_coalesce(&self, neighbor: usize, size: usize, region: &mut MemDiscardRegion) {
         let page = page_size();
-        for block in blocks.iter().filter(|block| !block.allocated) {
-            // Free-list links (header, carrier and tree words) stay intact: only whole pages after them go.
-            let payload = block.offset + BF_NODE_SIZE;
-            let end = block.offset + block.size - FOOTER;
-            let discard_start = payload.div_ceil(page) * page;
-            let discard_end = end / page * page;
-            if discard_end > discard_start {
-                crate::raw::mmap::erts_mem_discard(
-                    discard_start,
-                    discard_end - discard_start,
-                    ERTS_MADVISE_DISCARD_ADVICE.load(Ordering::Relaxed),
-                );
+        if region.start >= neighbor {
+            let start_page = (region.start - page) & !(page - 1);
+            if start_page >= neighbor + min_block_size(self.strategy) {
+                region.size += region.start - start_page - FOOTER;
+                region.start = start_page;
+            }
+        } else {
+            let end = region.start + region.size;
+            let end_page = (end + page) & !(page - 1);
+            if end_page < neighbor + size - FOOTER {
+                region.size += end_page - end;
             }
         }
-        Ok(())
     }
 
     /// Port of STAT_MBC_CPOOL_FETCH, erl_alloc_util.c, OTP-29.1.1: a fetched carrier and its
@@ -3236,7 +3284,7 @@ impl AllctrState {
                     size.min(old_block_size - BLOCK_HEADER),
                 );
                 self.block_removed(true, old_block_size);
-                self.remove_carrier(crr)?;
+                self.remove_carrier(crr);
                 return Ok(Allocation {
                     id: new_blk as u64,
                     size,
@@ -3282,7 +3330,7 @@ impl AllctrState {
         );
         let busy_carrier = busy.is_some();
         self.stat_cpool_mbc_blk_free(crr, self.alloc_no(), busy_carrier, old_block_size);
-        self.mbc_free(crr, blk, self.alloc_no(), busy_carrier.then_some(busy))?;
+        self.mbc_free(crr, blk, self.alloc_no(), busy_carrier.then_some(busy));
         Ok(Allocation {
             id: new_blk as u64,
             size,
@@ -3319,7 +3367,7 @@ impl AllctrState {
                 size.min(old_block_size - BLOCK_HEADER),
             );
             self.stat_cpool_mbc_blk_free(crr, self.alloc_no(), true, old_block_size);
-            self.mbc_free(crr, blk, self.alloc_no(), Some(busy))?;
+            self.mbc_free(crr, blk, self.alloc_no(), Some(busy));
             return Ok(new_blk);
         }
         let get_block_size = block_size;
@@ -3365,7 +3413,7 @@ impl AllctrState {
                             size.min(old_block_size - BLOCK_HEADER),
                         );
                         self.block_removed(false, old_block_size);
-                        self.mbc_free(crr, blk, self.alloc_no(), None)?;
+                        self.mbc_free(crr, blk, self.alloc_no(), None);
                         return Ok(new_blk);
                     }
                     return self.mbc_realloc_into_previous(
@@ -3421,7 +3469,7 @@ impl AllctrState {
             self.block_resized(false, old_block_size, block_size);
             self.cpool_realloc_op();
             crr.stat_blk_resize(self.alloc_no(), old_block_size, block_size);
-            self.check_abandon_carrier(crr)?;
+            self.check_abandon_carrier(crr);
             return Ok(blk);
         }
 
@@ -3498,7 +3546,7 @@ impl AllctrState {
                 size.min(old_block_size - BLOCK_HEADER),
             );
             self.block_removed(false, old_block_size);
-            self.mbc_free(crr, blk, self.alloc_no(), None)?;
+            self.mbc_free(crr, blk, self.alloc_no(), None);
             return Ok(new_blk);
         }
 
@@ -3517,7 +3565,7 @@ impl AllctrState {
                 size.min(old_block_size - BLOCK_HEADER),
             );
             self.block_removed(false, old_block_size);
-            self.mbc_free(crr, blk, self.alloc_no(), None)?;
+            self.mbc_free(crr, blk, self.alloc_no(), None);
             return Ok(new_blk);
         }
 
@@ -5490,11 +5538,10 @@ impl AllctrState {
     ///
     /// Port of destroy_carrier, erl_alloc_util.c, OTP-29.1.1: `unlink_carrier`, `remove_mbc`,
     /// the carrier statistics, then the mapping goes back.
-    fn remove_carrier(&mut self, crr: CarrierRef) -> Result<(), AllocError> {
+    fn remove_carrier(&mut self, crr: CarrierRef) {
         let (sbc, mseg, size) = (crr.is_sbc(), crr.is_mseg(), crr.size());
         self.carrier_removed(sbc, mseg, size);
         self.unlink_and_release_carrier(crr);
-        Ok(())
     }
 
     /// Unlinks and releases a carrier whose counters have already been updated.
@@ -5588,8 +5635,7 @@ impl AllctrState {
         );
         while self.sbc_list.first != 0 {
             let crr = Self::crr_unlinked(self.sbc_list.first);
-            self.free_sbc(crr, crr.start() + SBC_HEADER)
-                .expect("standalone SBC has a live block");
+            self.free_sbc(crr, crr.start() + SBC_HEADER);
         }
         while self.mbc_list.first != 0 {
             let crr = Self::crr_unlinked(self.mbc_list.first);
@@ -5598,7 +5644,31 @@ impl AllctrState {
     }
 }
 
-/// Allocation failure with no unsafe or unchecked pointer API.
+// Port of erts/emulator/beam/erl_alloc_util.c (ErtsMemDiscardRegion), OTP-29.1.1.
+struct MemDiscardRegion {
+    start: usize,
+    size: usize,
+}
+
+impl MemDiscardRegion {
+    // Port of erts/emulator/beam/erl_alloc_util.c (mem_discard_finish), OTP-29.1.1.
+    fn finish(&self) {
+        let page = page_size();
+        if self.size > page {
+            let align_offset = page - (self.start & (page - 1));
+            let size = (self.size - align_offset) & !(page - 1);
+            if size != 0 {
+                crate::raw::mmap::erts_mem_discard(
+                    self.start + align_offset,
+                    size,
+                    ERTS_MADVISE_DISCARD_ADVICE.load(Ordering::Relaxed),
+                );
+            }
+        }
+    }
+}
+
+/// Failure reported by fallible allocation or allocator inspection.
 #[derive(Debug)]
 pub enum AllocError {
     NoSpace,

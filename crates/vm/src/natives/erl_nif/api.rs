@@ -99,12 +99,12 @@ pub extern "C" fn enif_send(
                 match sender {
                     Some(sender) => {
                         crate::erts_get_scheduler_data(|esdp| {
-                            let _ = crate::erts_queue_proc_message(esdp, sender, rp, locks, mp);
+                            crate::erts_queue_proc_message(esdp, sender, rp, locks, mp);
                         });
                     }
                     None => {
                         mp.set_from(undefined);
-                        let _ = scheduler.erts_queue_message(rp, locks, mp);
+                        scheduler.erts_queue_message(rp, locks, mp);
                     }
                 }
             };

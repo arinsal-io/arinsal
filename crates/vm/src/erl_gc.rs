@@ -124,7 +124,7 @@ fn reply_gc_info(
         words,
         |heap| build_gc_info_reply(heap, request.reference, esdp.no(), collections, reclaimed),
         |node, locks| {
-            let _ = crate::erts_queue_message(esdp, receiver, locks, node);
+            crate::erts_queue_message(esdp, receiver, locks, node);
         },
     );
 }

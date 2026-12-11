@@ -8,7 +8,7 @@ use crate::alloc_util::{
 };
 use crate::ddq::{DdStatus, node_info, set_node_info};
 use crate::raw::WordView;
-use crate::typed::ErtsAlcType;
+use crate::typed::{ErtsAlcType, allocator_abort};
 use arinsal_erts_process::aux_work_tmo::erts_set_aux_work_timeout;
 pub use arinsal_erts_process::erl_alloc::ErtsThrAllocData;
 use arinsal_erts_process::erts_alloc_notify_delayed_dealloc;
@@ -91,7 +91,7 @@ pub fn erts_alloc_handle_delayed_dealloc(thr_alloc_data: &ErtsThrAllocData) -> D
     let mut status = DdStatus::default();
     for allctr in thr_alloc_data.deallctr() {
         if allctr != 0 {
-            let _ = erts_alcu_check_delayed_dealloc(allctr, &mut status);
+            erts_alcu_check_delayed_dealloc(allctr, &mut status);
         }
     }
     status
@@ -234,16 +234,15 @@ fn has_delayed(allctr: &AllctrState) -> bool {
 
 /// Port of `ERTS_ALCU_HANDLE_DD_IN_OP` in erl_alloc_util.c:2318, OTP-29.1.1.
 #[inline(always)]
-fn drain_delayed(allctr: &mut AllctrState) -> Result<bool, AllocError> {
-    handle_delayed_dealloc::<true>(allctr, DD_OPS_LIM_LOW, None).map(|(_, handled)| handled)
+fn drain_delayed(allctr: &mut AllctrState) -> bool {
+    handle_delayed_dealloc::<true>(allctr, DD_OPS_LIM_LOW, None)
 }
 
 /// Port of `erts_alcu_check_delayed_dealloc` in erl_alloc_util.c:2303, OTP-29.1.1.
 #[inline(never)]
-fn erts_alcu_check_delayed_dealloc(owner: usize, status: &mut DdStatus) -> Result<(), AllocError> {
+fn erts_alcu_check_delayed_dealloc(owner: usize, status: &mut DdStatus) {
     let mut allctr = lock_allctr(owner);
-    handle_delayed_dealloc::<true>(&mut allctr, OWNER_WORK_DD_LIMIT, Some(status))?;
-    Ok(())
+    handle_delayed_dealloc::<true>(&mut allctr, OWNER_WORK_DD_LIMIT, Some(status));
 }
 
 /// `sys_memcpy(res, p, MIN(size, old_user_size))` of `realloc_thr_pref`.
@@ -602,12 +601,12 @@ impl ThreadSpecificAllocators {
     ) -> Result<*mut u64, AllocError> {
         let mut allctr = lock_allctr(owner);
         if THR_PREF {
-            drain_delayed(&mut allctr)?;
+            drain_delayed(&mut allctr);
         }
         let mut result = do_erts_alcu_alloc(&mut allctr, allocation_type, fix_ix, size);
         if THR_PREF
             && matches!(result, Err(AllocError::NoSpace | AllocError::Overflow))
-            && drain_delayed(&mut allctr)?
+            && drain_delayed(&mut allctr)
         {
             result = do_erts_alcu_alloc(&mut allctr, allocation_type, fix_ix, size);
         }
@@ -686,7 +685,7 @@ impl ThreadSpecificAllocators {
         let mut state = lock_allctr(pref);
         let current = state.instance_index();
         if THR_PREF {
-            drain_delayed(&mut state)?;
+            drain_delayed(&mut state);
         }
         // `force_move`: `allctr->ramv` selects `erts_alcu_realloc_mv_*` (erl_alloc.c,
         // set_au_allocator), which always moves the block.
@@ -716,14 +715,8 @@ impl ThreadSpecificAllocators {
                         }
                         if used == pref {
                             copy_payload(allocation, resized, size);
-                            let result = do_erts_alcu_free(
-                                &mut state,
-                                allocation_type,
-                                allocation,
-                                &mut busy,
-                            );
+                            do_erts_alcu_free(&mut state, allocation_type, allocation, &mut busy);
                             state.clear_busy_pool_carrier(busy);
-                            result?;
                         } else {
                             drop(state);
                             copy_payload(allocation, resized, size);
@@ -740,7 +733,7 @@ impl ThreadSpecificAllocators {
             if THR_PREF
                 && matches!(result, Err(AllocError::NoSpace | AllocError::Overflow))
                 && !retried
-                && drain_delayed(&mut state)?
+                && drain_delayed(&mut state)
             {
                 retried = true;
                 continue;
@@ -769,8 +762,8 @@ impl ThreadSpecificAllocators {
     /// Frees a block. Temporary allocations must be freed on their allocating instance.
     /// A thread-preferred allocator queues a foreign block for its owner.
     #[inline]
-    pub fn free(&self, handle: InstanceAllocation) -> Result<(), AllocError> {
-        self.free_at(thread_alloc_ix(), handle)
+    pub fn free(&self, handle: InstanceAllocation) {
+        self.free_at(thread_alloc_ix(), handle);
     }
 
     /// `erts_free(type, ptr)`: frees the block at `payload`, so the caller keeps no handle.
@@ -783,12 +776,12 @@ impl ThreadSpecificAllocators {
         pref: usize,
         allocation_type: ErtsAlcType,
         payload: *mut u64,
-    ) -> Result<(), AllocError> {
+    ) {
         let allocation = Allocation::from_payload(payload, 0);
         if THR_PREF {
-            Self::free_thr_pref(pref, allocation_type, allocation)
+            Self::free_thr_pref(pref, allocation_type, allocation);
         } else {
-            Self::free_thr_spec(pref, allocation_type, allocation)
+            Self::free_thr_spec(pref, allocation_type, allocation);
         }
     }
 
@@ -797,8 +790,8 @@ impl ThreadSpecificAllocators {
     ///
     /// `ix` must be the index of the calling thread; a debug build rejects any other value.
     #[inline]
-    pub fn free_at(&self, ix: usize, handle: InstanceAllocation) -> Result<(), AllocError> {
-        self.free_at_for(ix, ErtsAlcType::UNDEF, handle)
+    pub fn free_at(&self, ix: usize, handle: InstanceAllocation) {
+        self.free_at_for(ix, ErtsAlcType::UNDEF, handle);
     }
 
     #[inline]
@@ -807,27 +800,25 @@ impl ThreadSpecificAllocators {
         ix: usize,
         allocation_type: ErtsAlcType,
         handle: InstanceAllocation,
-    ) -> Result<(), AllocError> {
+    ) {
         let instance = self.instance_for(ix);
         let pref = self.allctr(instance);
         if !self.has_delayed_dealloc() {
-            assert_eq!(instance, handle.instance, "temporary allocation owner");
-            Self::free_thr_spec(pref, allocation_type, handle.allocation)
+            if instance != handle.instance {
+                allocator_abort("Invalid temporary allocation owner");
+            }
+            Self::free_thr_spec(pref, allocation_type, handle.allocation);
         } else {
-            Self::free_thr_pref(pref, allocation_type, handle.allocation)
+            Self::free_thr_pref(pref, allocation_type, handle.allocation);
         }
     }
 
     // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_free_ts, erts_alcu_free_thr_spec),
     // OTP-29.1.1. Both already know the instance that owns the block.
     #[inline]
-    fn free_thr_spec(
-        owner: usize,
-        allocation_type: ErtsAlcType,
-        allocation: Allocation,
-    ) -> Result<(), AllocError> {
+    fn free_thr_spec(owner: usize, allocation_type: ErtsAlcType, allocation: Allocation) {
         let mut state = lock_allctr(owner);
-        do_erts_alcu_free(&mut state, allocation_type, allocation, &mut None)
+        do_erts_alcu_free(&mut state, allocation_type, allocation, &mut None);
     }
 
     /// Frees `allocation` from the thread with allocator index `ix`: the owner frees it at once
@@ -837,24 +828,19 @@ impl ThreadSpecificAllocators {
     /// Port of erl_alloc_util.c:6216 (erts_alcu_free_thr_pref) with `get_used_allctr` and, for
     /// a fixed-size type, `fix_cpool_free`, OTP-29.1.1.
     #[inline(always)]
-    fn free_thr_pref(
-        pref: usize,
-        allocation_type: ErtsAlcType,
-        allocation: Allocation,
-    ) -> Result<(), AllocError> {
+    fn free_thr_pref(pref: usize, allocation_type: ErtsAlcType, allocation: Allocation) {
         let mut busy = None;
         let used = get_used_allctr_cpool(pref, allocation.payload_address(), &mut busy);
         if used != pref {
             let current = crate::raw::allctr(pref).ix;
             Self::enqueue_dealloc(used, current, allocation_type, 0, allocation);
-            return Ok(());
+            return;
         }
         // ERTS_ALC_TS_PREF_LOCK_IF_USED: only the preferred allocator can need a mutex.
         // Carrier pooling is enabled only on the scheduler-owned, unlocked instances.
         let mut state = lock_allctr(pref);
-        do_erts_alcu_free(&mut state, allocation_type, allocation, &mut busy)?;
+        do_erts_alcu_free(&mut state, allocation_type, allocation, &mut busy);
         state.clear_busy_pool_carrier(busy);
-        Ok(())
     }
 
     /// Writes bytes into the payload of a live block.
@@ -905,19 +891,17 @@ impl ThreadSpecificAllocators {
     /// Processes the delayed-free queue for one instance, on its owner.
     ///
     /// Port of `erts_alcu_check_delayed_dealloc` run by the owning scheduler, OTP-29.1.1.
-    pub fn drain_deallocations(&self, instance: usize) -> Result<usize, AllocError> {
+    pub fn drain_deallocations(&self, instance: usize) {
         assert!(!self.lock_free(instance) || owns_instance(instance));
         let mut state = self.lock_instance(instance);
-        let mut count = 0;
         let tail = state.dd_tail();
         loop {
             let mut status = DdStatus::default();
-            count += handle_delayed_dealloc::<false>(&mut state, 0, Some(&mut status))?.0;
+            handle_delayed_dealloc::<false>(&mut state, 0, Some(&mut status));
             if !tail.pending(&state.ddq_head) || !state.ddq_head.can_advance(tail) {
                 break;
             }
         }
-        Ok(count)
     }
 
     /// Runs one unbounded delayed-deallocation pass and reports the follow-up work it needs.
@@ -925,12 +909,12 @@ impl ThreadSpecificAllocators {
     /// Port of `erts_alcu_check_delayed_dealloc` and `handle_delayed_dealloc` in
     /// erl_alloc_util.c, OTP-29.1.1. The caller must re-arm owner work after thread progress when
     /// `need_thr_progress` is set, using the reported pending epoch when available.
-    pub fn flush_deallocations(&self, instance: usize) -> Result<DdStatus, AllocError> {
+    pub fn flush_deallocations(&self, instance: usize) -> DdStatus {
         assert!(!self.lock_free(instance) || owns_instance(instance));
         let mut state = self.lock_instance(instance);
         let mut status = DdStatus::default();
-        handle_delayed_dealloc::<false>(&mut state, 0, Some(&mut status))?;
-        Ok(status)
+        handle_delayed_dealloc::<false>(&mut state, 0, Some(&mut status));
+        status
     }
 
     /// Runs up to [`OWNER_WORK_DD_LIMIT`] delayed frees for `instance`. The result tells whether frees remain behind the
@@ -939,15 +923,11 @@ impl ThreadSpecificAllocators {
     /// Port of `erts_alcu_check_delayed_dealloc` (erl_alloc_util.c:2303), OTP-29.1.1: the owner
     /// calls this from its aux work and keeps the flag set while queued frees remain. A thread
     /// that does not own a scheduler instance does nothing.
-    pub fn handle_owner_work(
-        &self,
-        instance: usize,
-        status: &mut DdStatus,
-    ) -> Result<(), AllocError> {
+    pub fn handle_owner_work(&self, instance: usize, status: &mut DdStatus) {
         if self.lock_free(instance) && thread_alloc_ix() != instance {
-            return Ok(());
+            return;
         }
-        erts_alcu_check_delayed_dealloc(self.allctr(instance), status)
+        erts_alcu_check_delayed_dealloc(self.allctr(instance), status);
     }
 
     /// Stops a standalone instance after the owner has drained delayed deallocations.
@@ -990,28 +970,23 @@ impl ThreadSpecificAllocators {
     ///
     /// Port of erts/emulator/beam/erl_alloc_util.c (fix_cpool_free through
     /// erts_alcu_free_thr_pref and handle_delayed_dealloc), OTP-29.1.1.
-    pub fn fix_free_at(
-        &self,
-        ix: usize,
-        fix_ix: usize,
-        handle: InstanceAllocation,
-    ) -> Result<(), AllocError> {
+    pub fn fix_free_at(&self, ix: usize, fix_ix: usize, handle: InstanceAllocation) {
         Self::free_thr_pref(
             self.allctr(self.instance_for(ix)),
             ErtsAlcType::from_fix_type_ix(fix_ix),
             handle.allocation,
-        )
+        );
     }
 
     /// One shrink pass over the free lists of the calling thread's instance (allocator index
     /// `ix`), run from the owner's aux work with its fix alloc aux work flags `flgs` (0 flushes
     /// the lists); returns the aux work flags that can continue at once.
     // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_fix_alloc_shrink), OTP-29.1.1.
-    pub fn fix_shrink_at(&self, ix: usize, flgs: u32) -> Result<u32, AllocError> {
+    pub fn fix_shrink_at(&self, ix: usize, flgs: u32) -> u32 {
         Self::fix_shrink(self.allctr(self.instance_for(ix)), flgs)
     }
 
-    pub(crate) fn fix_shrink(owner: usize, flgs: u32) -> Result<u32, AllocError> {
+    pub(crate) fn fix_shrink(owner: usize, flgs: u32) -> u32 {
         let mut state = lock_allctr(owner);
         erts_alcu_fix_alloc_shrink(&mut state, flgs)
     }
@@ -1147,8 +1122,8 @@ impl ThreadSpecificAllocators {
     }
 }
 
-/// Handles up to `ops_limit` queue entries (when `USE_LIMIT`) of `allctr`; returns the number
-/// of blocks freed and updates `status` with follow-up aux work.
+/// Handles up to `ops_limit` queue entries (when `USE_LIMIT`) of `allctr`, reports whether it
+/// handled any entries, and updates `status` with follow-up aux work.
 ///
 /// Port of `handle_delayed_dealloc` (erl_alloc_util.c:2074, OTP-29.1.1): a block is freed here, or
 /// redirected to the instance that owns its carrier now; a homecoming marker takes the carrier
@@ -1158,9 +1133,8 @@ fn handle_delayed_dealloc<const USE_LIMIT: bool>(
     allctr: &mut AllctrState,
     ops_limit: usize,
     mut status: Option<&mut DdStatus>,
-) -> Result<(usize, bool), AllocError> {
+) -> bool {
     let tail = allctr.dd_tail();
-    let mut freed = 0;
     let mut handled = false;
     let mut need_thr_prgr = false;
     let mut need_mr_wrk = false;
@@ -1204,12 +1178,11 @@ fn handle_delayed_dealloc<const USE_LIMIT: bool>(
         let flags = flags | DEALLOC_FLG_REDIRECTED;
         let allocation = Allocation::from_payload(node as *mut u64, 0);
         allctr.inc_free_calls();
-        let released = if allocation_type.fix_type_ix() == NOT_FIX {
-            allctr.dealloc_block(allocation, allocation_type, flags, None)?
+        if allocation_type.fix_type_ix() == NOT_FIX {
+            allctr.dealloc_block(allocation, allocation_type, flags, None);
         } else {
-            handle_delayed_fix_dealloc(allctr, allocation_type, flags, allocation)?
-        };
-        freed += usize::from(released);
+            handle_delayed_fix_dealloc(allctr, allocation_type, flags, allocation);
+        }
     }
     if let Some(status) = status.as_deref_mut()
         && !(need_thr_prgr || need_mr_wrk)
@@ -1222,7 +1195,7 @@ fn handle_delayed_dealloc<const USE_LIMIT: bool>(
     if allctr.cpool_enabled() {
         allctr.check_pending_dealloc_carrier(status);
     }
-    Ok((freed, handled))
+    handled
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (do_erts_alcu_alloc), OTP-29.1.1.
@@ -1243,7 +1216,7 @@ fn do_erts_alcu_alloc(
             .alloc_block(size)
             .map(|blk| (blk + BLOCK_HEADER) as *mut u64);
     }
-    let fix = fix.get(fix_ix).ok_or(AllocError::InvalidAllocation)?;
+    let fix = allctr_fix(allctr.owner_address(), fix_ix);
     debug_assert_eq!(fix.type_size.get(), size, "{allocation_type:?} block size");
     if allctr.cpool_enabled() {
         fix_cpool_alloc(allctr, fix_ix, fix, size)
@@ -1258,11 +1231,11 @@ fn handle_delayed_fix_dealloc(
     allocation_type: ErtsAlcType,
     flags: u32,
     allocation: Allocation,
-) -> Result<bool, AllocError> {
+) {
     let fix_ix = allocation_type.fix_type_ix();
     if !allctr.cpool_enabled() {
-        fix_nocpool_free(allctr, fix_ix, allocation)?;
-        return Ok(true);
+        fix_nocpool_free(allctr, fix_ix, allocation);
+        return;
     }
     let mut busy = None;
     let header = WordView::new(allocation.id() as *mut u64, 1)
@@ -1281,12 +1254,11 @@ fn handle_delayed_fix_dealloc(
                 flags,
                 allocation,
             );
-            return Ok(false);
+            return;
         }
     }
-    let result = fix_cpool_free(allctr, fix_ix, flags, allocation, &mut busy);
+    fix_cpool_free(allctr, fix_ix, flags, allocation, &mut busy);
     allctr.clear_busy_pool_carrier(busy);
-    result.map(|()| true)
 }
 
 /// `allctr->fix` of a `fix_alloc` instance, with the `type_size` of `erts_alloc_init`; no fix
@@ -1309,10 +1281,10 @@ pub(crate) fn fix_lists(allocator: &str) -> Box<[FixList]> {
 
 /// `allctr->fix[fix_ix]` of the instance `allctr`.
 #[inline(always)]
-fn allctr_fix(allctr: &AllctrState, fix_ix: usize) -> Result<&'static FixList, AllocError> {
-    crate::raw::allctr_fix(allctr.owner_address())
+fn allctr_fix(owner: usize, fix_ix: usize) -> &'static FixList {
+    crate::raw::allctr_fix(owner)
         .get(fix_ix)
-        .ok_or(AllocError::InvalidAllocation)
+        .unwrap_or_else(|| allocator_abort("Invalid fixed-size allocation type"))
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (do_erts_alcu_free), OTP-29.1.1.
@@ -1322,15 +1294,15 @@ fn do_erts_alcu_free(
     allocation_type: ErtsAlcType,
     allocation: Allocation,
     busy: &mut Option<crate::raw::CarrierRef>,
-) -> Result<(), AllocError> {
+) {
     let fix_ix = allocation_type.fix_type_ix();
     allctr.inc_free_calls();
     if fix_ix == NOT_FIX {
-        allctr.free_block_for_type(allocation, allocation_type, busy)
+        allctr.free_block_for_type(allocation, allocation_type, busy);
     } else if allctr.cpool_enabled() {
-        fix_cpool_free(allctr, fix_ix, 0, allocation, busy)
+        fix_cpool_free(allctr, fix_ix, 0, allocation, busy);
     } else {
-        fix_nocpool_free(allctr, fix_ix, allocation)
+        fix_nocpool_free(allctr, fix_ix, allocation);
     }
 }
 
@@ -1346,7 +1318,7 @@ fn fix_cpool_alloc(
         fix.list_watermark
             .set(fix.list_watermark.get().min(fix.list_size.get()));
         fix.used.add(1);
-        fix_cpool_check_shrink(allctr, fix_ix, fix, None)?;
+        fix_cpool_check_shrink(allctr, fix_ix, fix, None);
         return Ok(payload as *mut u64);
     }
     let blk = allctr.alloc_block(size)?;
@@ -1367,7 +1339,7 @@ fn fix_nocpool_alloc(
         if fix.allocated.get() > fix.list_limit.get()
             && let Some(block) = fix_list_pop(fix)
         {
-            allctr.free_block(block, &mut None)?;
+            allctr.free_block(block, &mut None);
             fix.allocated.sub(1);
         }
         return Ok(payload as *mut u64);
@@ -1394,22 +1366,21 @@ fn fix_cpool_free(
     flags: u32,
     allocation: Allocation,
     busy: &mut Option<crate::raw::CarrierRef>,
-) -> Result<(), AllocError> {
+) {
     // If this isn't a fix allocator, update the fix list of the neighboring fix_alloc instance
     // to keep the statistics consistent.
-    let own = crate::raw::allctr_fix(allctr.owner_address());
-    let local = !own.is_empty();
-    let fix = if local {
-        own.get(fix_ix).ok_or(AllocError::InvalidAllocation)?
+    let owner = allctr.owner_address();
+    let local = !crate::raw::allctr_fix(owner).is_empty();
+    let fix_owner = if local {
+        owner
     } else {
-        let tspec = crate::typed::allocator_for(crate::typed::ErtsAlcType::PROC)?;
+        let tspec = crate::raw::allctr_thr_spec(crate::allocator::ERTS_ALC_A_FIXED_SIZE);
         let fix_allctr = tspec.allctr(thread_alloc_ix());
         debug_assert!(!crate::raw::allctr_thread_safe(fix_allctr));
         debug_assert!(crate::raw::allctr_cpool_enabled(fix_allctr));
-        crate::raw::allctr_fix(fix_allctr)
-            .get(fix_ix)
-            .ok_or(AllocError::InvalidAllocation)?
+        fix_allctr
     };
+    let fix = allctr_fix(fix_owner, fix_ix);
     if flags & FIX_SHRINK == 0 {
         fix.used.sub(1);
     }
@@ -1420,34 +1391,30 @@ fn fix_cpool_free(
     {
         fix_list_push(fix, allocation);
         sched_fix_shrink(allctr, true);
-        return Ok(());
+        return;
     }
-    allctr.free_block_for_type(allocation, ErtsAlcType::from_fix_type_ix(fix_ix), busy)?;
+    allctr.free_block_for_type(allocation, ErtsAlcType::from_fix_type_ix(fix_ix), busy);
     fix.allocated.sub(1);
-    fix_cpool_check_shrink(allctr, fix_ix, fix, Some(busy))
+    fix_cpool_check_shrink(allctr, fix_ix, fix, Some(busy));
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (fix_nocpool_free), OTP-29.1.1.
 #[inline]
-fn fix_nocpool_free(
-    allctr: &mut AllctrState,
-    fix_ix: usize,
-    mut allocation: Allocation,
-) -> Result<(), AllocError> {
-    let fix = allctr_fix(allctr, fix_ix)?;
+fn fix_nocpool_free(allctr: &mut AllctrState, fix_ix: usize, mut allocation: Allocation) {
+    let fix = allctr_fix(allctr.owner_address(), fix_ix);
     fix.used.sub(1);
     if fix.allocated.get() < fix.list_limit.get() && fix.list_size.get() < FIX_MAX_LIST_SIZE {
         fix_list_push(fix, allocation);
         sched_fix_shrink(allctr, true);
-        return Ok(());
+        return;
     }
     fix.allocated.sub(1);
     if fix.list.get() != 0 && fix.allocated.get() > fix.list_limit.get() {
-        allctr.free_block(allocation, &mut None)?;
+        allctr.free_block(allocation, &mut None);
         allocation = fix_list_pop(fix).expect("nonempty fix list");
         fix.allocated.sub(1);
     }
-    allctr.free_block(allocation, &mut None)
+    allctr.free_block(allocation, &mut None);
 }
 
 /// Give one listed block back to its carrier while a shrink is pending.
@@ -1459,13 +1426,13 @@ fn fix_cpool_check_shrink(
     fix_ix: usize,
     fix: &FixList,
     busy: Option<&mut Option<crate::raw::CarrierRef>>,
-) -> Result<(), AllocError> {
+) {
     if fix.list_limit.get() == 0 {
-        return Ok(());
+        return;
     }
     if fix.list_size.get() == 0 {
         fix.list_limit.set(0);
-        return Ok(());
+        return;
     }
     if let Some(busy) = busy {
         allctr.clear_busy_pool_carrier(busy.take());
@@ -1479,8 +1446,7 @@ fn fix_cpool_check_shrink(
         ErtsAlcType::from_fix_type_ix(fix_ix),
         FIX_SHRINK,
         Some(fix),
-    )?;
-    Ok(())
+    );
 }
 
 /// Links a fixed-size block through the first payload word, as `fix_cpool_free` does.
@@ -1535,7 +1501,7 @@ fn sched_fix_shrink(allctr: &mut AllctrState, on: bool) {
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (erts_alcu_fix_alloc_shrink), OTP-29.1.1.
-fn erts_alcu_fix_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> Result<u32, AllocError> {
+fn erts_alcu_fix_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> u32 {
     if allctr.cpool_enabled() {
         fix_cpool_alloc_shrink(allctr, flgs)
     } else {
@@ -1544,7 +1510,7 @@ fn erts_alcu_fix_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> Result<u32
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (fix_cpool_alloc_shrink), OTP-29.1.1.
-fn fix_cpool_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> Result<u32, AllocError> {
+fn fix_cpool_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> u32 {
     let mut all_empty = true;
     let mut res = 0;
     let flush = flgs == 0;
@@ -1574,7 +1540,7 @@ fn fix_cpool_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> Result<u32, Al
                 ErtsAlcType::from_fix_type_ix(fix_ix),
                 FIX_SHRINK,
                 Some(fix),
-            )?;
+            );
         }
         fix.list_watermark
             .set(fix.list_watermark.get().min(fix.list_size.get()));
@@ -1588,11 +1554,11 @@ fn fix_cpool_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> Result<u32, Al
     if all_empty {
         sched_fix_shrink(allctr, false);
     }
-    Ok(res)
+    res
 }
 
 // Port of erts/emulator/beam/erl_alloc_util.c (fix_nocpool_alloc_shrink), OTP-29.1.1.
-fn fix_nocpool_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> Result<u32, AllocError> {
+fn fix_nocpool_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> u32 {
     let mut all_empty = true;
     let mut res = 0;
     let flush = flgs == 0;
@@ -1618,7 +1584,7 @@ fn fix_nocpool_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> Result<u32, 
             let Some(allocation) = fix_list_pop(fix) else {
                 break;
             };
-            allctr.dealloc_block(allocation, ErtsAlcType::from_fix_type_ix(fix_ix), 0, None)?;
+            allctr.dealloc_block(allocation, ErtsAlcType::from_fix_type_ix(fix_ix), 0, None);
             fix.allocated.sub(1);
         }
         if fix.list_size.get() != 0 {
@@ -1631,7 +1597,7 @@ fn fix_nocpool_alloc_shrink(allctr: &mut AllctrState, flgs: u32) -> Result<u32, 
     if all_empty {
         sched_fix_shrink(allctr, false);
     }
-    Ok(res)
+    res
 }
 
 impl ThreadSpecificAllocators {

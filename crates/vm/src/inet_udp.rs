@@ -12,17 +12,18 @@
 //! `sctp_inet` is not registered. On macOS erts has no SCTP driver, so
 //! `open_port({spawn_driver, "sctp_inet"}, …)` is `badarg` and `prim_inet`
 //! turns that into `{error, eprotonosupport}`.
+#![deny(unsafe_code)]
 
 use crate::Pid;
 use crate::drv::{DrvData, ErlDrvEntry, Port};
+use crate::inet_drv::raw::{self, DrvBinary, InetDescPtr};
 use crate::inet_drv::{
     self, AF_INET_CODE, AF_INET6_CODE, AF_LOCAL_CODE, INET_ADDRESS_SIZE, INET_AF_UNSPEC,
     INET_MULTI, INET_PASSIVE, INET_PROTO_DEFAULT, INET_PROTO_UDP, INET_REP_ERROR, INET_REP_OK,
     INFINITY, InetAddress, OPT_TCLASS, OPT_TOS, OPT_TTL, REQ_CLOSE, REQ_CONNECT, REQ_FDOPEN,
     REQ_LISTEN, REQ_OPEN, ctl_error, ctl_reply, ctl_reply_ok, ctl_xerror, errno_str,
-    inet_get_address, inet_set_faddress, init_caller, last_errno, sock_select, zeroed,
+    inet_get_address, inet_set_faddress, init_caller, last_errno, sock_select,
 };
-use crate::inet_drv_raw::{DrvBinary, InetDescPtr};
 use arinsal_term::Term;
 use std::borrow::Cow;
 use std::ffi::c_char;
@@ -318,7 +319,7 @@ fn disassociate(fd: RawFd) {
     // sys_memzero(&disassoc_sa); disassoc_sa.sa_family = AF_UNSPEC (0).
     let disassoc_sa = InetAddress::zeroed();
     let disassoc_sa_size = std::mem::offset_of!(libc::sockaddr, sa_data);
-    crate::inet_drv_raw::sock_connect(fd, &disassoc_sa, disassoc_sa_size);
+    raw::sock_connect(fd, &disassoc_sa, disassoc_sa_size);
 }
 
 fn connect_socket(
@@ -353,7 +354,7 @@ fn connect_socket(
     if inet_drv::is_connected(&inner.inet) {
         disassociate(fd);
     }
-    if crate::inet_drv_raw::sock_connect(fd, &inner.inet.remote, len) < 0 {
+    if raw::sock_connect(fd, &inner.inet.remote, len) < 0 {
         let err = last_errno();
         disassociate(fd);
         inner.inet.state &= !inet_drv::INET_F_ACTIVE;
@@ -421,8 +422,8 @@ fn send_command(inner: &mut UdpDescriptor, buf: &[u8]) -> Option<Cow<'static, st
         // Empty ancillary data: "ptr" is the user data.
         inet_drv::inet_output_count(desc, ptr.len());
         match other {
-            None => crate::inet_drv_raw::sock_send(s, ptr),
-            Some((other, sz)) => crate::inet_drv_raw::sock_sendto(s, ptr, other, sz),
+            None => raw::sock_send(s, ptr),
+            Some((other, sz)) => raw::sock_sendto(s, ptr, other, sz),
         }
     } else {
         let mut ancd = AncillaryData([0; SIZEOF_ANCILLARY_DATA]);
@@ -433,8 +434,8 @@ fn send_command(inner: &mut UdpDescriptor, buf: &[u8]) -> Option<Cow<'static, st
         inet_drv::inet_output_count(desc, ptr.len());
         let control = &ancd.0[..controllen];
         match other {
-            None => crate::inet_drv_raw::sock_sendmsg(s, None, control, ptr),
-            Some(name) => crate::inet_drv_raw::sock_sendmsg(s, Some(name), control, ptr),
+            None => raw::sock_sendmsg(s, None, control, ptr),
+            Some(name) => raw::sock_sendmsg(s, Some(name), control, ptr),
         }
     };
     if code < 0 {
@@ -515,7 +516,7 @@ fn packet_inet_input(handle: Port, inner: &mut UdpDescriptor) -> i32 {
     let bufsz = inner.inet.bufsz.max(0) as usize;
     while packet_count > 0 {
         packet_count -= 1;
-        let mut other: InetAddress = zeroed();
+        let mut other = InetAddress::zeroed();
         let mut len = INET_ADDRESS_SIZE;
         debug_assert!(inner.i_buf.is_none());
         inner.i_bufsz = (bufsz + len) as i32;
@@ -536,26 +537,23 @@ fn packet_inet_input(handle: Port, inner: &mut UdpDescriptor) -> i32 {
                 iov_base: data,
                 iov_len: bufsz,
             };
-            let mut mhdr: libc::msghdr = zeroed();
-            mhdr.msg_name = (&mut other as *mut InetAddress).cast();
-            mhdr.msg_namelen = len as libc::socklen_t;
-            mhdr.msg_iov = &mut iov;
-            mhdr.msg_iovlen = 1;
-            mhdr.msg_control = ancd.0.as_mut_ptr().cast();
-            mhdr.msg_controllen = ancd.0.len() as _;
+            let mut mhdr = libc::msghdr {
+                msg_name: (&mut other as *mut InetAddress).cast(),
+                msg_namelen: len as libc::socklen_t,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: ancd.0.as_mut_ptr().cast(),
+                msg_controllen: ancd.0.len() as _,
+                msg_flags: 0,
+            };
             let mut alen = len as libc::socklen_t;
             let name: *mut libc::sockaddr = (&mut other as *mut InetAddress).cast();
-            // SAFETY: fd is the datagram socket this driver owns; `data` and the iovec cover
-            // the `bufsz` bytes of `i_buf` past the reserved address room, and `other`,
-            // `alen`, `mhdr` and `ancd` outlive the call.
-            let n = unsafe {
-                if connected {
-                    libc::recv(fd, data, bufsz, 0)
-                } else if want_cmsg {
-                    libc::recvmsg(fd, &mut mhdr, 0)
-                } else {
-                    libc::recvfrom(fd, data, bufsz, 0, name, &mut alen)
-                }
+            let n = if connected {
+                raw::sock_recv(fd, data, bufsz)
+            } else if want_cmsg {
+                raw::sock_recvmsg(fd, &mut mhdr)
+            } else {
+                raw::sock_recvfrom(fd, data, bufsz, name, &mut alen)
             };
             if connected {
                 other = inner.inet.remote;
@@ -831,10 +829,8 @@ fn udp_parse_ancillary_data(spec: &mut inet_drv::Spec<'_>, control: &[u8]) {
     let mut n = 0;
     let mut off = 0;
     let hdr_len = std::mem::size_of::<libc::cmsghdr>();
-    while off + hdr_len <= control.len() {
-        // SAFETY: off is within control and cmsghdr is a plain integer struct.
-        let hdr: libc::cmsghdr =
-            unsafe { std::ptr::read_unaligned(control[off..].as_ptr().cast()) };
+    while let Some(hdr) = raw::cmsg_hdr(control, off) {
+        #[allow(clippy::unnecessary_cast)] // cmsg_len is u32 on macOS, usize on Linux.
         let total = hdr.cmsg_len as usize;
         if total < hdr_len || off + total > control.len() {
             break;

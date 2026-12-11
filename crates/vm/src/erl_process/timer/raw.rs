@@ -1217,16 +1217,16 @@ fn scheduled_timer_destroy(data: *mut ()) {
             let freed = NonNull::new(raw.cast::<u8>()).is_some_and(bif_timer_pre_free);
             debug_assert!(freed, "a pre-allocated timer is a bif_timer_pre block");
         } else {
-            let _ = fix_free_payload_at(ErtsAlcType::BIF_TIMER, raw.cast());
+            fix_free_payload_at(ErtsAlcType::BIF_TIMER, raw.cast());
         }
     } else {
         if hlt {
-            let _ = fix_free_payload_at(ErtsAlcType::HL_PTIMER, data.cast());
+            fix_free_payload_at(ErtsAlcType::HL_PTIMER, data.cast());
         } else {
             let cix = crate::erts_get_scheduler_id() as isize - 1;
             let block = timer.0.cast();
             if !TW_TIMER_PRE.get().free(cix, block) {
-                let _ = fix_free_payload_at(ErtsAlcType::LL_PTIMER, data.cast());
+                fix_free_payload_at(ErtsAlcType::LL_PTIMER, data.cast());
             }
         }
     }

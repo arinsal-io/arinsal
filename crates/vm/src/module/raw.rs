@@ -15,6 +15,26 @@ use crate::code_ix::ERTS_NUM_CODE_IX;
 const MODULE_SIZE: i32 = 50;
 const MODULE_LIMIT: i32 = 64 * 1024;
 
+impl ModuleInstance {
+    /// Seals a previously unsealed module after flushing its instruction cache.
+    /// The caller sets up the code barrier.
+    // Port of erts/emulator/beam/module.c:229-247 (erts_seal_module), OTP-29.1.1.
+    pub(crate) fn erts_seal_module(&self) {
+        debug_assert_eq!(self.unsealed.load(Ordering::Relaxed), 1);
+        let address = self.executable_region() as *const u8;
+        let size = self.code_length();
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the module's executable region is live. The caller arranges the code barrier.
+        unsafe {
+            arinsal_beamjit::beamasm_flush_icache(address, size);
+        }
+        #[cfg(target_arch = "x86_64")]
+        arinsal_beamjit::beamasm_flush_icache(address, size);
+        arinsal_beamjit::beamasm_seal_module(address, self.writable_region() as *mut u8, size);
+        self.unsealed.store(0, Ordering::Relaxed);
+    }
+}
+
 impl HashEntry for Module {}
 
 impl IndexEntry for Module {

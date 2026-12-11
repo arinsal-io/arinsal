@@ -304,7 +304,7 @@ fn create_channel(p: &mut crate::CP<'_>, args: &[Term]) -> Term {
                 flags,
                 creation,
                 caller,
-                &net_kernel,
+                net_kernel,
             ) {
                 // dist.c:5316-5318.
                 crate::port::erts_port().lookup_raw(port_id, |port| {
@@ -384,10 +384,10 @@ fn setup_connection_epiloge_rwunlock(
     flags: u64,
     creation: u32,
     setup_pid: Pid,
-    net_kernel: &crate::ProcRef,
+    net_kernel: crate::ProcRef,
 ) -> bool {
     // Notify net_kernel about the new dist controller...
-    if !notify_dist_ctrlr(c_p, net_kernel, ctrlr, node, setup_pid) {
+    if !notify_dist_ctrlr(net_kernel, ctrlr, node, setup_pid) {
         return false;
     }
     entry.rest.creation = creation;
@@ -415,7 +415,7 @@ fn setup_connection_epiloge_rwunlock(
             crate::erts_proc_lookup(esdp, handler, |rp| {
                 let message =
                     crate::erts_alloc_message_term(Term::atom(arinsal_term::atoms::DIST_DATA));
-                let _ = crate::erts_queue_system_message(esdp, rp.proc_ref(), message);
+                crate::erts_queue_system_message(esdp, rp.proc_ref(), message);
             });
         });
     }
@@ -486,7 +486,7 @@ fn setup_connection_distctrl(
         scdcp.dflags,
         scdcp.creation,
         scdcp.setup_pid,
-        &scdcp.net_kernel,
+        scdcp.net_kernel,
     );
     if !connected {
         crate::proc_create::raw::set_process_dist_entry(c_p, None);
@@ -504,37 +504,43 @@ fn setup_connection_distctrl(
     dhandle
 }
 
-/// The `{dist_ctrlr, Ctrlr, Node, SetupPid}` message to net_kernel; `false` when net_kernel is
-/// exiting (`success = 0` of `setup_connection_epiloge_rwunlock`).
+/// Notify the live net_kernel and release the lookup reference before connecting the entry.
 // Port of erts/emulator/beam/dist.c:5385 (setup_connection_epiloge_rwunlock), OTP-29.1.1.
-fn notify_dist_ctrlr(
-    c_p: *mut Process,
-    net_kernel: &crate::ProcRef,
-    ctrlr: Term,
-    node: Term,
-    setup_pid: Pid,
-) -> bool {
-    // erts builds the notification for net_kernel (erts_alloc_message_heap(net_kernel)), not
-    // on c_p's heap: this also runs as an rpc while c_p is dirty.
-    let mut heap = arinsal_term::message::MessageHeapBlock::with_words(
-        5 + arinsal_term::size_object(ctrlr) + arinsal_term::size_object(node),
+fn notify_dist_ctrlr(net_kernel: crate::ProcRef, ctrlr: Term, node: Term, setup_pid: Pid) -> bool {
+    let mut msgq = net_kernel.erts_proc_lock_msgq();
+    if net_kernel.proc_state().load(Ordering::Relaxed) & crate::psflg::EXITING != 0
+        || crate::proc_create::raw::erts_psd_get_ptr(
+            net_kernel.psd(),
+            crate::proc_create::raw::ERTS_PSD_DIST_ENTRY,
+        )
+        .addr()
+            != arinsal_term::this_node_dist_entry_addr()
+    {
+        return false;
+    }
+
+    let from = Term::atom(arinsal_term::atoms::SYSTEM);
+    Message::alloc_message_heap(
+        &net_kernel,
+        None,
+        from,
+        5,
+        |heap| {
+            TermBuilder::new(heap).tuple4(
+                Term::atom(arinsal_term::atoms::DIST_CTRLR),
+                ctrlr,
+                node,
+                setup_pid.into(),
+            )
+        },
+        |message, locks| {
+            let mut messages = crate::sig_queue::ErtsSignalInQueue::new_unbound();
+            messages.init();
+            messages.push_back_node(message);
+            net_kernel.queue_messages(from, &mut messages, 1, Some(&mut msgq), locks, None);
+        },
     );
-    let ctrlr = arinsal_term::copy_term(ctrlr, &mut heap);
-    let node = arinsal_term::copy_term(node, &mut heap);
-    let msg = TermBuilder::new(&mut heap)
-        .tuple(&[
-            Term::atom(arinsal_term::atoms::DIST_CTRLR),
-            ctrlr,
-            node,
-            setup_pid
-                .to_term()
-                .expect("a distribution setup pid is representable"),
-        ])
-        .expect("the dist_ctrlr tuple fits its message heap");
-    crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-        crate::erts_queue_system_message(esdp, net_kernel, Message::from_heap_block(msg, heap))
-    })
-    .is_ok()
+    true
 }
 
 // Port of erts/emulator/beam/dist.c (dist_ctrl_get_data_1), OTP-29.1.1.
@@ -751,57 +757,67 @@ fn net_message_bytes(
     use arinsal_external::external_dist::{
         ErtsPrepDistExt, erts_decode_dist_ext_size, erts_prepare_dist_ext,
     };
+    use raw::DistFragment;
     let mut ede_data = ErtsDistExternalData::zeroed();
-    let input = match erts_prepare_dist_ext(&mut ede_data, bytes, bin, dep, connection_id) {
+    let (fragment, mld) = match erts_prepare_dist_ext(&mut ede_data, bytes, bin, dep, connection_id)
+    {
         // Connection not alive; ignore signal.
         ErtsPrepDistExt::Closed => return,
-        ErtsPrepDistExt::Failed => None,
+        ErtsPrepDistExt::Failed => (DistFragment::DataError, None),
         ErtsPrepDistExt::Success(mut ede) => {
-            let mld = ede.mld().expect("ede.mld of a pending or connected entry");
+            let mld = ede.mld();
             match usize::try_from(erts_decode_dist_ext_size(&mut ede, true, false)) {
-                Err(_) => None,
+                Err(_) => (DistFragment::DataError, mld),
                 // A non-fragmented message.
                 Ok(ctl_len) if ede.data().seq_id == 0 => {
-                    Some(Some((DistInput::Stack(ctl_len, ede), mld)))
+                    return erts_net_message(
+                        dep,
+                        connection_id,
+                        DistInput::Stack(ctl_len, ede),
+                        mld.expect("ede.mld of a pending or connected entry"),
+                    );
                 }
                 Ok(ctl_len) => {
                     let entry = dep.rlock();
-                    if entry.state != node_tables::ConnState::Connected
+                    let fragment = if entry.state != node_tables::ConnState::Connected
                         || dep.connection_id() != ede.connection_id
                     {
-                        None
+                        DistFragment::DataError
                     } else {
                         entry
                             .rest
                             .sequences
                             .with(|sequences| sequences.start(ctl_len, &ede))
-                            .map(|input| input.map(|input| (input, mld)))
-                    }
+                    };
+                    (fragment, mld)
                 }
             }
         }
         ErtsPrepDistExt::FragCont(ede) => {
-            let mld = ede.mld().expect("ede.mld of a pending or connected entry");
+            let mld = ede.mld();
             let entry = dep.rlock();
-            if entry.state != node_tables::ConnState::Connected
+            let fragment = if entry.state != node_tables::ConnState::Connected
                 || dep.connection_id() != ede.connection_id
             {
-                None
+                DistFragment::DataError
             } else {
                 entry
                     .rest
                     .sequences
                     .with(|sequences| sequences.finish_fragment(ede.data(), true))
-                    .map(|input| input.map(|input| (input, mld)))
-            }
+            };
+            (fragment, mld)
         }
     };
-    match input {
-        Some(Some((packet, mld))) => erts_net_message(dep, connection_id, packet, mld),
-        // A fragment of a signal still being reassembled.
-        Some(None) => {}
-        // dist.c erts_net_message `data_error`: erts_kill_dist_connection.
-        None => erts_kill_dist_connection(dep, connection_id),
+    match fragment {
+        DistFragment::Complete { ctl_len, external } => erts_net_message(
+            dep,
+            connection_id,
+            DistInput::Fragmented { ctl_len, external },
+            mld.expect("ede.mld of a pending or connected entry"),
+        ),
+        DistFragment::Pending => {}
+        DistFragment::DataError => erts_kill_dist_connection(dep, connection_id),
     }
 }
 
@@ -988,15 +1004,7 @@ fn dispatch_dist_control(
                 return None;
             }
             if let Some(to) = ctl_internal_pid(to) {
-                let (node, _) = crate::erts_sig_group_leader(from, Term::NIL, Term::NIL);
-                let _ = crate::proc_queue_signal(
-                    None,
-                    Term::NIL,
-                    to,
-                    node,
-                    false,
-                    arinsal_term::message::sigtag::OP_GROUP_LEADER,
-                );
+                crate::signals::erts_proc_sig_send_group_leader(None, to, from, Term::NIL);
             }
         }
         // DOP_UNLINK_ID {35, Id, From, To}, DOP_UNLINK_ID_ACK {36, Id, From, To}
@@ -1352,7 +1360,14 @@ fn erts_proc_sig_send_dist_altact_msg(
             arinsal_external::external_dist::erts_make_dist_ext_copy(&edep),
         ),
     };
-    let _ = crate::proc_queue_signal(None, from, pid, signal, false, sigtag::OP_ALTACT_MSG);
+    crate::proc_queue_signal(
+        None,
+        from,
+        pid,
+        &mut Some(signal),
+        false,
+        sigtag::OP_ALTACT_MSG,
+    );
 }
 
 /// The key of a reference with numbers `ids` (in ETF order).
@@ -1874,9 +1889,13 @@ const _: arinsal_external::ErtsKillDistConnectionFn = erts_kill_dist_connection;
 
 /// `info_dist_entry(to, arg, dep, visible, connected)`: one entry of `distribution_info`.
 // Port of erts/emulator/beam/dist.c (info_dist_entry), OTP-29.1.1.
-fn info_dist_entry(to: &mut Vec<u8>, dep: &node_tables::DistEntry, visible: bool, connected: bool) {
-    use crate::erl_printf::printf_t;
-    use std::io::Write as _;
+fn info_dist_entry(
+    to: &mut impl std::io::Write,
+    dep: &node_tables::DistEntry,
+    visible: bool,
+    connected: bool,
+) -> libc::c_int {
+    use crate::erl_printf::{erts_printf_buf, erts_println, printf_t};
     let header = if visible && connected {
         "=visible_node:"
     } else if connected {
@@ -1885,73 +1904,77 @@ fn info_dist_entry(to: &mut Vec<u8>, dep: &node_tables::DistEntry, visible: bool
         "=not_connected:"
     };
     // dist_entry_channel_no(dep): atom_val(dep->sysname).
-    let _ = writeln!(to, "{header}{}", dep.sysname.0);
+    erts_println!(to, "{header}{}", dep.sysname.0);
     let sysname = printf_t(Term::atom(dep.sysname), -1);
     let cid = dep.cid();
     if connected && cid == Term::NIL {
-        to.extend_from_slice(b"Error: Not connected node still registered as connected:");
-        to.extend(sysname);
-        to.push(b'\n');
-        return;
+        erts_printf_buf(
+            to,
+            b"Error: Not connected node still registered as connected:",
+        );
+        erts_printf_buf(to, &sysname);
+        erts_printf_buf(to, b"\n");
+        return 0;
     }
     if !connected && cid != Term::NIL {
-        to.extend_from_slice(b"Error: Connected node not registered as connected:");
-        to.extend(sysname);
-        to.push(b'\n');
-        return;
+        erts_printf_buf(to, b"Error: Connected node not registered as connected:");
+        erts_printf_buf(to, &sysname);
+        erts_printf_buf(to, b"\n");
+        return 0;
     }
-    to.extend_from_slice(b"Name: ");
-    to.extend(&sysname);
-    to.push(b'\n');
+    erts_printf_buf(to, b"Name: ");
+    erts_printf_buf(to, &sysname);
+    erts_printf_buf(to, b"\n");
     // erts reads `dep->mld` with no lock.
     let mld = dep.rw_unlocked().mld.as_deref();
     if !connected && cid == Term::NIL {
         if mld.is_some() {
-            to.extend_from_slice(b"Error: Got links/monitors to not connected node:");
-            to.extend(sysname);
-            to.push(b'\n');
+            erts_printf_buf(to, b"Error: Got links/monitors to not connected node:");
+            erts_printf_buf(to, &sysname);
+            erts_printf_buf(to, b"\n");
         }
-        return;
+        return 0;
     }
-    to.extend_from_slice(b"Controller: ");
-    to.extend(printf_t(cid, -1));
-    to.push(b'\n');
+    erts_printf_buf(to, b"Controller: ");
+    erts_printf_buf(to, &printf_t(cid, -1));
+    erts_printf_buf(to, b"\n");
     erts_print_node_info(to, dep.sysname);
     if let Some(mld) = mld {
         print_monitor_info(to, mld);
         print_link_info(to, mld);
     }
+    0
 }
 
 /// `print_monitor_info(to, arg, dep)`: `doit_print_monitor_info` on each monitor half the
 /// connection holds.
 // Port of erts/emulator/beam/dist.c (print_monitor_info, doit_print_monitor_info), OTP-29.1.1.
-fn print_monitor_info(to: &mut Vec<u8>, mld: &MonLnkDist) {
-    use crate::erl_printf::printf_t;
+fn print_monitor_info(to: &mut impl std::io::Write, mld: &MonLnkDist) {
+    use crate::erl_printf::{erts_printf_buf, printf_t};
     use crate::proc_create::{MonitorInfo, OriginMonitor};
     mld.monitors_foreach::<MonitorInfo, OriginMonitor, ()>(|mon| {
         if !mon.is_target() {
-            to.extend_from_slice(b"Remotely monitored by: ");
-            to.extend(printf_t(mon.other(), -1));
-            to.push(b' ');
-            to.extend(printf_t(mon.watcher(), -1));
-            to.push(b'\n');
+            erts_printf_buf(to, b"Remotely monitored by: ");
+            erts_printf_buf(to, &printf_t(mon.other(), -1));
+            erts_printf_buf(to, b" ");
+            erts_printf_buf(to, &printf_t(mon.watcher(), -1));
+            erts_printf_buf(to, b"\n");
         } else {
-            to.extend_from_slice(b"Remote monitoring: ");
-            to.extend(printf_t(mon.other(), -1));
-            to.push(b' ');
+            erts_printf_buf(to, b"Remote monitoring: ");
+            erts_printf_buf(to, &printf_t(mon.other(), -1));
+            erts_printf_buf(to, b" ");
             match mon.port_name() {
                 Some(name) => {
-                    to.push(b'{');
-                    to.extend(printf_t(Term::atom(name), -1));
-                    to.extend_from_slice(b", ");
+                    erts_printf_buf(to, b"{");
+                    erts_printf_buf(to, &printf_t(Term::atom(name), -1));
+                    erts_printf_buf(to, b", ");
                     let nodename = arinsal_term::Atom(mon.dist().nodename());
-                    to.extend(printf_t(Term::atom(nodename), -1));
-                    to.extend_from_slice(b"}\n");
+                    erts_printf_buf(to, &printf_t(Term::atom(nodename), -1));
+                    erts_printf_buf(to, b"}\n");
                 }
                 None => {
-                    to.extend(printf_t(mon.target(), -1));
-                    to.push(b'\n');
+                    erts_printf_buf(to, &printf_t(mon.target(), -1));
+                    erts_printf_buf(to, b"\n");
                 }
             }
         }
@@ -1961,72 +1984,73 @@ fn print_monitor_info(to: &mut Vec<u8>, mld: &MonLnkDist) {
 /// `print_link_info(to, arg, dep)`: `doit_print_link_info` on each link half the connection
 /// holds.
 // Port of erts/emulator/beam/dist.c (print_link_info, doit_print_link_info), OTP-29.1.1.
-fn print_link_info(to: &mut Vec<u8>, mld: &MonLnkDist) {
-    use crate::erl_printf::printf_t;
+fn print_link_info(to: &mut impl std::io::Write, mld: &MonLnkDist) {
+    use crate::erl_printf::{erts_printf_buf, printf_t};
     mld.links_foreach(|lnk| {
-        to.extend_from_slice(b"Remote link: ");
-        to.extend(printf_t(lnk.other_half_item(), -1));
-        to.push(b' ');
-        to.extend(printf_t(lnk.other(), -1));
-        to.push(b'\n');
+        erts_printf_buf(to, b"Remote link: ");
+        erts_printf_buf(to, &printf_t(lnk.other_half_item(), -1));
+        erts_printf_buf(to, b" ");
+        erts_printf_buf(to, &printf_t(lnk.other(), -1));
+        erts_printf_buf(to, b"\n");
     });
 }
 
 /// `erts_print_node_info(to, arg, sysname, NULL, NULL)`: the creations of the node table
 /// entries named `sysname`.
 // Port of erts/emulator/beam/erl_node_tables.c (erts_print_node_info, print_node), OTP-29.1.1.
-fn erts_print_node_info(to: &mut Vec<u8>, sysname: arinsal_term::Atom) {
-    use std::io::Write as _;
+fn erts_print_node_info(to: &mut impl std::io::Write, sysname: arinsal_term::Atom) {
+    use crate::erl_printf::{erts_print, erts_printf_buf};
     let mut no_sysname = 0;
     for (name, creation) in arinsal_term::node_table_entries() {
         if name == sysname {
             if no_sysname == 0 {
-                to.extend_from_slice(b"Creation:");
+                erts_printf_buf(to, b"Creation:");
             }
-            let _ = write!(to, " {creation}");
+            erts_print!(to, " {creation}");
             no_sysname += 1;
         }
     }
     if no_sysname != 0 {
-        to.push(b'\n');
+        erts_printf_buf(to, b"\n");
     }
 }
 
 /// `distribution_info(to, arg)`: `erlang:system_info(dist)`, the connected, pending and
 /// not-connected entries walked on the dist table lists.
 // Port of erts/emulator/beam/dist.c (distribution_info), OTP-29.1.1.
-pub(crate) fn distribution_info() -> Vec<u8> {
+pub(crate) fn distribution_info(to: &mut impl std::io::Write) -> libc::c_int {
+    use crate::erl_printf::{erts_printf_buf, printf_t};
     use node_tables::DeList;
-    let mut to = b"=node:".to_vec();
-    let (this, _) = arinsal_term::this_node();
-    to.extend(crate::erl_printf::printf_t(Term::atom(this), -1));
-    to.push(b'\n');
-    if this == arinsal_term::atoms::NONAME {
-        to.extend_from_slice(b"=no_distribution\n");
-        return to;
-    }
     let this_dep = node_tables::erts_this_dist_entry();
+    let (this, _) = arinsal_term::this_node();
+    erts_printf_buf(to, b"=node:");
+    erts_printf_buf(to, &printf_t(Term::atom(this), -1));
+    erts_printf_buf(to, b"\n");
+    if this == arinsal_term::atoms::NONAME {
+        erts_printf_buf(to, b"=no_distribution\n");
+        return 0;
+    }
     // erts walks the lists with no lock: the crash dump and `system_info(dist)` both run with
     // every other managed thread blocked.
     let table = node_tables::erts_dist_table_read(false);
     table.walk(DeList::Visible, |dep| {
-        info_dist_entry(&mut to, dep, true, true)
+        info_dist_entry(to, dep, true, true);
     });
     table.walk(DeList::Hidden, |dep| {
-        info_dist_entry(&mut to, dep, false, true)
+        info_dist_entry(to, dep, false, true);
     });
     table.walk(DeList::Pending, |dep| {
-        info_dist_entry(&mut to, dep, false, false)
+        info_dist_entry(to, dep, false, false);
     });
     table.walk(DeList::NotConnected, |dep| {
         if !this_dep
             .as_ref()
             .is_some_and(|this| std::ptr::eq(&**this, dep))
         {
-            info_dist_entry(&mut to, dep, false, false);
+            info_dist_entry(to, dep, false, false);
         }
     });
-    to
+    0
 }
 
 /// `kill_dist_ctrl_proc`: a `kill` exit signal from the init process (`erts_init_process_id`)
@@ -2099,7 +2123,7 @@ fn dist_spawn_reply(
     if remote_child.is_none() && result.as_atom().is_none() {
         return None;
     }
-    let (link, uninserted) = if remote_child.is_some() && flags & DIST_SPAWN_FLAG_LINK != 0 {
+    let (mut link, uninserted) = if remote_child.is_some() && flags & DIST_SPAWN_FLAG_LINK != 0 {
         let (proc_half, dist_half) = crate::monitor_link::Link::create_external(
             crate::monitor_link::node_type::LINK_DIST_PROC,
             parent.into(),
@@ -2110,36 +2134,31 @@ fn dist_spawn_reply(
         (None, None)
     };
 
-    match erts_proc_sig_send_dist_spawn_reply(
+    if erts_proc_sig_send_dist_spawn_reply(
         Term::atom(dep.sysname),
         parent,
         reference,
         result,
-        link,
+        &mut link,
         token,
     ) {
-        Ok(()) => {
+        if let Some(dist_half) = uninserted {
+            elink::queue_link_exit_noconnection(&dist_half, &mld);
+        }
+    } else {
+        if remote_child.is_some() && flags & DIST_SPAWN_FLAG_MONITOR != 0 {
+            spawn_reply_demonitor(mld, parent, result, reference);
+        }
+        if let Some(link) = link {
             if let Some(dist_half) = uninserted {
-                elink::queue_link_exit_noconnection(&dist_half, &mld);
+                crate::monitor_link::Link::release_both(link, dist_half);
+            } else {
+                let deleted = link.dist_delete_other();
+                link.release_external(deleted);
             }
         }
-        Err(signal) => {
-            let link = MessageNode::take_dist_spawn_reply_link_of(signal.raw_header().cast());
-            drop(signal);
-            if remote_child.is_some() && flags & DIST_SPAWN_FLAG_MONITOR != 0 {
-                spawn_reply_demonitor(mld, parent, result, reference);
-            }
-            if let Some(link) = link {
-                if let Some(dist_half) = uninserted {
-                    crate::monitor_link::Link::release_both(link, dist_half);
-                } else {
-                    let deleted = link.dist_delete_other();
-                    link.release_external(deleted);
-                }
-            }
-            if flags & DIST_SPAWN_FLAG_LINK != 0 {
-                dist_pend_spawn_exit_save_child_result(result, reference, mld);
-            }
+        if flags & DIST_SPAWN_FLAG_LINK != 0 {
+            dist_pend_spawn_exit_save_child_result(result, reference, mld);
         }
     }
     Some(())
@@ -2152,10 +2171,16 @@ fn erts_proc_sig_send_dist_spawn_reply(
     parent: Pid,
     reference: Term,
     result: Term,
-    link: Option<crate::monitor_link::Link>,
+    link: &mut Option<crate::monitor_link::Link>,
     token: Term,
-) -> Result<(), MessageNode> {
-    let node = MessageNode::new_dist_spawn_reply(from, reference, result, link, token);
+) -> bool {
+    let mut node = Some(MessageNode::new_dist_spawn_reply(
+        from,
+        reference,
+        result,
+        link.take(),
+        token,
+    ));
     // Ordered against signals from the spawned process; a failed spawn is ordered from the
     // spawn service (erl_proc_sig_queue.c:3337-3352).
     let ordered_from = if result.as_atom().is_some() {
@@ -2164,15 +2189,20 @@ fn erts_proc_sig_send_dist_spawn_reply(
         result
     };
     let force_flush = result == Term::atom(arinsal_term::atoms::NOCONNECTION);
-    crate::proc_queue_signal(
+    if crate::proc_queue_signal(
         None,
         ordered_from,
         parent,
-        node,
+        &mut node,
         force_flush,
         arinsal_term::message::sigtag::OP_DIST_SPAWN_REPLY,
-    )
-    .map_err(|error| error.into_parts().1)
+    ) {
+        true
+    } else {
+        let node = node.expect("rejected dist spawn reply");
+        *link = MessageNode::take_dist_spawn_reply_link_of(node.raw_header().cast());
+        false
+    }
 }
 
 /// Send the exit for an abandoned spawn-link over the pending monitor's connection.
@@ -2229,12 +2259,12 @@ fn transcode_spawn_notsup(dep: &node_tables::DistEntry, ctl: &[u8]) {
     };
     let notsup = atom_term("notsup");
     let token = tuple.get(6).unwrap_or(Term::NIL);
-    let _ = erts_proc_sig_send_dist_spawn_reply(
+    erts_proc_sig_send_dist_spawn_reply(
         Term::atom(dep.sysname),
         parent,
         reference,
         notsup,
-        None,
+        &mut None,
         token,
     );
 }

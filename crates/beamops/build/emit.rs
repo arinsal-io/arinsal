@@ -172,8 +172,10 @@ impl Makeops {
     pub fn emit_beamasm_glue(&self) -> String {
         let mut cases = String::new();
         for (number, def) in self.opc_order().into_iter().enumerate() {
-            let mut call: Vec<String> =
-                (0..def.args.len()).map(|i| format!("$args[{i}]")).collect();
+            // C++ converts each fixed operand to the type of the emitter parameter.
+            let mut call: Vec<String> = (0..def.args.len())
+                .map(|i| format!("$args[{i}].r#as()"))
+                .collect();
             if def.varargs {
                 call.push(format!("&$args[{}..]", def.args.len()));
             }

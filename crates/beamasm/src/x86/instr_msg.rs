@@ -8,7 +8,7 @@ use super::beam_asm::register::{
     ARG1, ARG2, ARG2D, ARG3, ARG4, ARG5, C_P, E, FCALLS, HTOP, RET, RETD,
 };
 use super::beam_asm::{
-    THE_NON_VALUE, Update, get_x_ref, process, process_ref, tmp_mem_d, tmp_mem_q,
+    THE_NON_VALUE, Update, get_x_ref_at, process, process_ref, tmp_mem_d, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::{BeamModuleAssembler, arg_label};
@@ -299,7 +299,7 @@ impl BeamGlobalAssembler {
 
         a.bind(done);
         a.emit(|e| e.mov_rm(ARG1, qword_ptr(ARG1, message_term)));
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG1));
         a.emit_leave_frame();
         a.emit(|e| e.ret());
     }

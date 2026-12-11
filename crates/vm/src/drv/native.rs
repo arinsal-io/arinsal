@@ -201,12 +201,7 @@ impl Port {
             if iov.is_empty() {
                 return Ok(0);
             }
-            let count = iov.len().min(max_vsize);
-            // SAFETY: `iov` holds `count` live `struct iovec`-shaped elements, each naming a
-            // Binary the queue holds a count on.
-            let n = unsafe {
-                libc::writev(fd, iov.as_ptr().cast::<libc::iovec>(), count as libc::c_int)
-            };
+            let n = mem::writev(fd, &iov[..iov.len().min(max_vsize)]);
             if n < 0 {
                 Err(std::io::Error::last_os_error())
             } else {

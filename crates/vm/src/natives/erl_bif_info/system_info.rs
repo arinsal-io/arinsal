@@ -161,7 +161,7 @@ pub(crate) fn system_info(p: &mut crate::CP<'_>, arg1: Term) -> Term {
             } else if arg1 == am(atoms::LOADED) {
                 crate::r#break::loaded(&mut dump);
             } else {
-                dump = crate::dist::distribution_info();
+                crate::dist::distribution_info(&mut dump);
             }
         });
         info_dsbuf(p, &dump)
@@ -175,7 +175,12 @@ pub(crate) fn system_info(p: &mut crate::CP<'_>, arg1: Term) -> Term {
     } else if is_str("dist_ctrl") {
         dist_ctrl_info(p)
     } else if arg1 == am(atoms::SYSTEM_VERSION) {
-        string(&mut hp(p), &erts_print_system_version())
+        let mut dsbuf = Vec::new();
+        erts_print_system_version(&mut dsbuf);
+        string(
+            &mut hp(p),
+            std::str::from_utf8(&dsbuf).expect("system version is UTF-8"),
+        )
     } else if arg1 == am(atoms::SYSTEM_ARCHITECTURE) {
         // erts/emulator/utils/make_version:74 (ERLANG_ARCHITECTURE).
         string(&mut hp(p), env!("ARINSAL_SYSTEM_ARCHITECTURE"))
@@ -268,14 +273,7 @@ pub(crate) fn system_info(p: &mut crate::CP<'_>, arg1: Term) -> Term {
     } else if is_str("scheduler_bind_type") {
         crate::natives::erl_cpu_topology::erts_bound_schedulers_term()
     } else if is_str("scheduler_bindings") {
-        let bindings =
-            crate::erts_proc_sched_data_ref(p.process(), crate::erts_get_schedulers_binds)
-                .expect("system_info runs on a scheduler");
-        let values = bindings
-            .into_iter()
-            .map(|cpu| cpu.map_or_else(|| atom("unbound"), |cpu| Term::make_small(cpu as i64)))
-            .collect::<Vec<_>>();
-        crate::utils::tuple(p, &values)
+        crate::natives::erl_cpu_topology::erts_get_schedulers_binds(p)
     } else if is_str("constant_pool_support") {
         am(atoms::TRUE)
     } else if is_str("schedulers") || is_str("schedulers_total") {
@@ -581,14 +579,15 @@ fn all_schedulers_state(p: &mut crate::CP<'_>) -> Term {
 /// `erts_print_system_version(to, arg, c_p)`: the `system_version` line, shared by
 /// `erlang:system_info(system_version)` and the crash dump header.
 // Port of erts/emulator/beam/erl_bif_info.c:492 (erts_print_system_version), OTP-29.1.1.
-pub(crate) fn erts_print_system_version() -> String {
+pub(crate) fn erts_print_system_version(to: &mut impl std::io::Write) -> libc::c_int {
     let [
         [total, online, _],
         [dirty_cpu, dirty_online, _],
         [dirty_io, _, _],
     ] = crate::erts_schedulers_state();
     let async_threads = crate::drv::erts_async_max_threads();
-    format!(
+    crate::erl_printf::erts_print!(
+        to,
         "Erlang/OTP {} [erts-{}] [arinsal {}] [{}-bit] [smp:{total}:{online}] [ds:{dirty_cpu}:{dirty_online}:{dirty_io}] [async-threads:{async_threads}] [{jit}]\n",
         env!("ARINSAL_OTP_RELEASE"),
         env!("ARINSAL_ERTS_VERSION"),

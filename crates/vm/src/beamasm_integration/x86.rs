@@ -362,12 +362,10 @@ pub(crate) fn compile(
     state: &mut arinsal_beamops::LoaderState,
     input: &[u8],
     line_breakpoints: bool,
-) -> Result<(), arinsal_beamjit::CompileError> {
+) -> Result<(), arinsal_beamops::LoadCodeError> {
     let module_name = global_atoms()
         .text(state.beam.module_atom())
         .unwrap_or_default();
-    let fail =
-        |error: String| arinsal_beamjit::CompileError::Assemble(format!("{module_name}: {error}"));
     let asm_dump = arinsal_beamops::ERTS_JIT_ASM_DUMP.load(std::sync::atomic::Ordering::Relaxed);
     let asm_path = asm_dump.then(|| format!("{module_name}.asm"));
     arinsal_beamjit::beam_load_prepare_emit(
@@ -376,8 +374,7 @@ pub(crate) fn compile(
         asm_path.as_deref(),
         line_breakpoints,
         crate::erl_init::erts_coverage_mode(),
-    )
-    .map_err(|error| fail(error.to_string()))?;
+    )?;
     arinsal_beamjit::load_code(state, input)?;
     let beam = &state.beam;
     // Port of erts/emulator/beam/jit/asm_load.c:947-973 (beamasm_embed_bss "line"): before the
@@ -483,8 +480,9 @@ pub(crate) fn compile(
         let Some((size_on_heap, _)) =
             arinsal_external::external_dec_size::erts_decode_ext_size(attributes)
         else {
-            return Err(fail(
-                "bad external term representation of module attributes".to_owned(),
+            return Err(state.beam_load_error(
+                1088,
+                "bad external term representation of module attributes",
             ));
         };
         header_words.extend([
@@ -506,8 +504,9 @@ pub(crate) fn compile(
         let Some((size_on_heap, _)) =
             arinsal_external::external_dec_size::erts_decode_ext_size(compile_info)
         else {
-            return Err(fail(
-                "bad external term representation of compilation information".to_owned(),
+            return Err(state.beam_load_error(
+                1105,
+                "bad external term representation of compilation information",
             ));
         };
         header_words.extend([

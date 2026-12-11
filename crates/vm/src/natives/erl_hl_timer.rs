@@ -370,7 +370,7 @@ fn send_sync_info(
             arinsal_term::TermBuilder::new(hp).tuple2(reference, result)
         },
         |mp, locks| {
-            let _ = crate::erts_queue_message(esdp, proc, locks, mp);
+            crate::erts_queue_message(esdp, proc, locks, mp);
         },
     );
 }
@@ -404,7 +404,7 @@ fn send_async_info(
             arinsal_term::TermBuilder::new(hp).tuple3(tag, reference, result)
         },
         |mp, locks| {
-            let _ = crate::erts_queue_message(esdp, proc, locks, mp);
+            crate::erts_queue_message(esdp, proc, locks, mp);
         },
     );
 }

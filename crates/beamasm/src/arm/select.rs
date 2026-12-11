@@ -1,6 +1,6 @@
 //! Inline BeamAsm select instructions and indexed branch tables.
 
-use crate::common::args::Type;
+use crate::common::args::{ArgLabel, Type};
 use arinsal_a64::{
     buf::Label,
     enc::{Cond, Gpr, Shift},
@@ -69,7 +69,7 @@ impl BeamModuleAssembler {
     }
 
     fn branch_cond(&mut self, cond: Cond, id: u32) {
-        let target = self.label(id);
+        let target = self.resolve_beam_label(ArgLabel::new(id));
         self.code.b_cond(cond, target);
     }
 
@@ -79,7 +79,7 @@ impl BeamModuleAssembler {
                 ty: Type::Label,
                 val: id,
             } => {
-                let target = self.label(id as u32);
+                let target = self.resolve_beam_label(ArgLabel::new(id as u32));
                 self.code.b(target);
             }
             _ => {
@@ -120,7 +120,7 @@ impl BeamModuleAssembler {
                 ty: Type::Label,
                 val: id,
             } => {
-                let label = self.label(id as u32);
+                let label = self.resolve_beam_label(ArgLabel::new(id as u32));
                 (Some(label), label)
             }
             _ => {
@@ -396,7 +396,7 @@ impl BeamModuleAssembler {
             ArgVal {
                 ty: Type::Label,
                 val: id,
-            } => self.label(id as u32),
+            } => self.resolve_beam_label(ArgLabel::new(id as u32)),
             _ if self.is_nil(fail) => self.code.new_label(),
             _ => unreachable!("select fail must be label or nil"),
         }
@@ -549,7 +549,7 @@ impl BeamModuleAssembler {
                 else {
                     unreachable!("jump table destinations must be labels")
                 };
-                let label = self.label((*id) as u32);
+                let label = self.resolve_beam_label(ArgLabel::new(*id as u32));
                 let word = self.rodata_words.len();
                 self.rodata_words.push(0);
                 self.rodata_label_patches.push((word, label));
@@ -573,7 +573,7 @@ impl BeamModuleAssembler {
             else {
                 unreachable!("jump table destinations must be labels")
             };
-            let label = self.label((*id) as u32);
+            let label = self.resolve_beam_label(ArgLabel::new(*id as u32));
             let site = self.code.offset();
             self.code.data_u64(0);
             self.code_label_patches.push((site, label));

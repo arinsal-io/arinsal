@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::drv::mem;
 
+#[allow(unsafe_code)]
 mod raw;
 
 pub(crate) use raw::{

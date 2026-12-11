@@ -139,19 +139,20 @@ impl CpuGroupsMap {
     }
 
     /// Resolve a scheduler's group from its logical CPU or its unbound scheduler number.
-    pub(crate) fn lookup(&self, no: usize, logical: Option<usize>) -> Option<usize> {
+    // Port of erts/emulator/beam/erl_cpu_topology.c (cpu_groups_lookup), OTP-29.1.1.
+    pub(crate) fn lookup(&self, no: usize, logical: i32) -> Option<usize> {
         if self.groups == 0 {
             return None;
         }
-        let Some(logical) = logical else {
+        if logical < 0 {
             return Some((no - 1) % self.groups);
-        };
+        }
         let size = self.array.len();
-        let start = logical % size;
+        let start = logical as usize % size;
         let mut ix = start;
         loop {
             let (cpu, group) = self.array[ix];
-            if cpu == logical as i32 {
+            if cpu == logical {
                 return Some(group as usize);
             }
             ix = (ix + 1) % size;
@@ -219,12 +220,21 @@ pub(super) fn reader_groups_map(p: &mut crate::CP<'_>) -> Term {
 }
 
 /// `ErtsCpuRelation` of `scheduler2cpu_map`: the CPU a scheduler should bind to and the one
-/// it is bound to, `None` for unbound (`-1`).
+/// it is bound to, with `-1` for unbound.
 // Port of erts/emulator/beam/erl_cpu_topology.c (scheduler2cpu_map), OTP-29.1.1.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) struct ErtsCpuRelation {
-    pub(crate) bind_id: Option<usize>,
-    pub(crate) bound_id: Option<usize>,
+    pub(crate) bind_id: i32,
+    pub(crate) bound_id: i32,
+}
+
+impl Default for ErtsCpuRelation {
+    fn default() -> Self {
+        Self {
+            bind_id: -1,
+            bound_id: -1,
+        }
+    }
 }
 
 /// The static state of erl_cpu_topology.c that `cpuinfo_rwmtx` protects.
@@ -459,8 +469,28 @@ pub(crate) fn erts_init_cpu_topology(scheduler: &crate::Scheduler) -> Result<(),
 fn write_schedulers_bind_change(data: &mut CpuTopologyData, bindings: &[Option<usize>]) {
     debug_assert_eq!(bindings.len(), data.scheduler2cpu_map.len());
     for (relation, &bind_id) in data.scheduler2cpu_map.iter_mut().zip(bindings) {
-        relation.bind_id = bind_id;
+        relation.bind_id = bind_id.map_or(-1, |cpu| cpu as i32);
     }
+}
+
+/// CPU assignments in scheduler order, read under `cpuinfo_rwmtx`.
+// Port of erts/emulator/beam/erl_cpu_topology.c (erts_get_schedulers_binds), OTP-29.1.1.
+pub(crate) fn erts_get_schedulers_binds(p: &mut crate::CP<'_>) -> Term {
+    let unbound = Term::atom(global_atoms().intern("unbound").expect("unbound atom"));
+    let schedulers = crate::erts_no_schedulers();
+    let mut heap = ProcessHeapHandle(p.heap_mut());
+    let mut block = HeapReservation::new(&mut heap, schedulers + 1);
+    let data = read_topology();
+    let bindings = data.scheduler2cpu_map.iter().map(|relation| {
+        if relation.bound_id >= 0 {
+            Term::make_small(i64::from(relation.bound_id))
+        } else {
+            unbound
+        }
+    });
+    TermBuilder::new(&mut block)
+        .tuple_iter(schedulers, bindings)
+        .expect("one binding per normal scheduler")
 }
 
 /// `erts_bound_schedulers_term`: the atom of the current `cpu_bind_order`.

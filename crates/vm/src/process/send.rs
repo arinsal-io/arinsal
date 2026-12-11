@@ -15,39 +15,6 @@ struct CountedSend {
     literals: arinsal_term::LiteralAreas,
 }
 
-/// Copy the message and token into the space reserved on the receiver's young heap.
-// Port of erts/emulator/beam/erl_message.c:621 (`erts_try_alloc_message_on_heap`), OTP-29.1.1.
-fn message_on_receiver_heap(
-    heap: &mut ProcessHeap,
-    psd: &mut std::sync::atomic::AtomicPtr<crate::proc_create::raw::ErtsPSD>,
-    value: Term,
-    words: usize,
-    token: Term,
-    token_words: usize,
-    literals: &arinsal_term::LiteralAreas,
-) -> MessageNode {
-    let mut heap = arinsal_term::HeapReservation::new(heap, words + token_words);
-    let mut mp = crate::erts_alloc_message(0);
-    crate::trace_bp::adjust_memory_break(psd, -((words + token_words) as i64));
-    let term = if words == 0 {
-        value
-    } else {
-        arinsal_term::copy_struct_litopt(value, &mut heap, words, literals)
-    };
-    // erl_message.c (erts_send_message): `ERL_MESSAGE_TOKEN(mp) = token`, the token tuple
-    // copied by `copy_struct(stoken, seq_trace_size, &hp, ohp)`.
-    let token = if token_words == 0 {
-        token
-    } else {
-        arinsal_term::copy_struct(token, &mut heap, token_words)
-    };
-    drop(heap);
-    let message = mp.message_words_mut();
-    message.term = term;
-    message.set_token(token);
-    mp
-}
-
 /// The message copy of `enif_send` without a `msg_env`: size the term once, then
 /// `erts_alloc_message_heap` on the receiver and `copy_struct_litopt`. With `try_heap` (`c_p`
 /// outside an `erl_tracer` NIF) the receiver's young heap is tried first and `queue` runs
@@ -72,11 +39,10 @@ pub(crate) fn erts_enif_send_copy(
     let undefined = Term::atom(arinsal_term::atoms::UNDEFINED);
     let mut state = rp.proc_state().load(std::sync::atomic::Ordering::Relaxed);
     if try_heap
-        && let Some(mut on_heap) =
+        && let Some((mut on_heap, mut node)) =
             super::message::erts_alloc_message_heap_state(rp, current, &mut state, words)
     {
-        let (heap, psd) = on_heap.heap_psd();
-        let node = message_on_receiver_heap(heap, psd, msg, words, undefined, 0, &literals);
+        on_heap.copy_message(&mut node, msg, words, undefined, 0, &literals);
         queue(node, true);
         drop(on_heap);
         return words;
@@ -198,28 +164,26 @@ impl crate::CP<'_> {
                         sigtag::make_tag(sigtag::OP_ALTACT_MSG, ty, extra),
                         info,
                     );
-                    let _ = crate::erts_proc_sig_send_signal_node(
-                        process.process(),
+                    crate::proc_queue_signal(
+                        Some(process.process()),
+                        from,
                         pid,
-                        node,
+                        &mut Some(node),
+                        false,
                         sigtag::OP_ALTACT_MSG,
                     );
                 };
                 let mut state = receiver.state();
                 let off_heap = state & crate::psflg::OFF_HEAP_MSGQ != 0;
-                if let Some(mut on_heap) = super::message::erts_alloc_message_heap_state(
+                if let Some((mut on_heap, mut node)) = super::message::erts_alloc_message_heap_state(
                     receiver.proc_ref(),
                     current,
                     &mut state,
                     hsz + 2,
                 ) {
-                    let (heap, psd) = on_heap.heap_psd();
-                    let mut heap = arinsal_term::HeapReservation::new(heap, hsz + 2);
-                    let mut node = crate::erts_alloc_message(0);
-                    crate::trace_bp::adjust_memory_break(psd, -((hsz + 2) as i64));
-                    node.message_words_mut().term =
-                        altact_info(&mut heap, from, counted, alias, token, None);
-                    drop(heap);
+                    node.message_words_mut().term = on_heap.build(hsz + 2, |heap| {
+                        altact_info(heap, from, counted, alias, token, None)
+                    });
                     queue(node, sigtag::TYPE_HEAP);
                     drop(on_heap);
                     process.bump_send_reds(hsz);
@@ -310,23 +274,14 @@ impl crate::CP<'_> {
             } else {
                 None
             };
-            if let Some(mut on_heap) = super::message::erts_alloc_message_heap_state(
+            if let Some((mut on_heap, mut node)) = super::message::erts_alloc_message_heap_state(
                 receiver.proc_ref(),
                 current,
                 &mut state,
                 words + token_words,
             ) {
-                let (heap, psd) = on_heap.heap_psd();
-                let node = message_on_receiver_heap(
-                    heap,
-                    psd,
-                    value,
-                    words,
-                    token,
-                    token_words,
-                    &literals,
-                );
-                let _ = crate::erts_queue_proc_message(
+                on_heap.copy_message(&mut node, value, words, token, token_words, &literals);
+                crate::erts_queue_proc_message(
                     esdp,
                     me,
                     receiver.proc_ref(),
@@ -334,8 +289,8 @@ impl crate::CP<'_> {
                     node,
                 );
                 // bif.c (do_send): erts_proc_unlock(rp, rp_locks) after erts_send_message.
-                drop(on_heap);
                 self.bump_send_reds(words);
+                drop(on_heap);
                 return;
             }
             let receiver_off_heap = state & crate::psflg::OFF_HEAP_MSGQ != 0;
@@ -369,8 +324,7 @@ impl crate::CP<'_> {
             };
             (node, words)
         };
-        let _ =
-            crate::erts_queue_proc_message(esdp, me, receiver.proc_ref(), receiver_locks, envelope);
+        crate::erts_queue_proc_message(esdp, me, receiver.proc_ref(), receiver_locks, envelope);
         self.bump_send_reds(words);
     }
 

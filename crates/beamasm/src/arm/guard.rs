@@ -1,7 +1,7 @@
 //! AArch64 emitters for Erlang guard tests, comparisons, and guard BIFs.
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp and instr_guard_bifs.cpp, OTP-29.1.1.
 
-use crate::common::args::Type;
+use crate::common::args::{ArgLabel, Type};
 use arinsal_a64::{
     buf::Label,
     enc::{Cond, Gpr, Shifted},
@@ -154,7 +154,7 @@ impl BeamModuleAssembler {
         third: Option<ArgVal>,
         fail: u32,
     ) {
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         let src = if matches!(op, InlineType::NonemptyList | InlineType::Nil) {
             self.load_source_any(source, Gpr::x(8), &[])
         } else {
@@ -543,8 +543,8 @@ impl BeamModuleAssembler {
     fn is_tuple_of_arity(&mut self, src: ArgVal, arity: ArgVal, not_tuple: u32, bad_arity: u32) {
         let source = src;
         let header = arity_header(arity);
-        let not_tuple = self.label(not_tuple);
-        let bad_arity = self.label(bad_arity);
+        let not_tuple = self.resolve_beam_label(ArgLabel::new(not_tuple));
+        let bad_arity = self.resolve_beam_label(ArgLabel::new(bad_arity));
         let value = self.source_reg_into(source, Gpr::x(11));
         self.emit_boxed_check(source, value, not_tuple);
         self.code.emit(|e| e.and_imm(Gpr::x(0), value, !7));
@@ -589,8 +589,8 @@ impl BeamModuleAssembler {
     ) {
         let source = src;
         let src_reg = self.source_reg_into(source, Gpr::x(11));
-        let not_tuple = self.label(not_tuple.val as u32);
-        let not_record = self.label(not_record.val as u32);
+        let not_tuple = self.resolve_beam_label(not_tuple.r#as());
+        let not_record = self.resolve_beam_label(not_record.r#as());
         let header = arity_header(arity);
         self.emit_boxed_check(source, src_reg, not_tuple);
         self.code.emit(|e| e.and_imm(Gpr::x(0), src_reg, !7));
@@ -691,7 +691,7 @@ impl BeamModuleAssembler {
             &[Gpr::x(8), Gpr::x(9)],
         );
         self.code.emit(|e| e.cmp_imm(Gpr::x(0), 0x4b, false));
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         self.code.b_cond(Cond::Ne, fail);
     }
 
@@ -744,7 +744,7 @@ impl BeamModuleAssembler {
         self.code
             .emit(|e| e.cmp_reg(Gpr::x(11), Gpr::x(12), arinsal_a64::enc::Shift::Lsl, 0));
         let done = self.code.new_label();
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         // Same word: `=:=` holds and `=/=` fails.
         self.code
             .b_cond(Cond::Eq, if fail_on_equal { fail_label } else { done });
@@ -804,7 +804,7 @@ impl BeamModuleAssembler {
         fail: u32,
         fail_on_equal: bool,
     ) {
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         let mismatch = if fail_on_equal {
             self.code.new_label()
         } else {
@@ -940,7 +940,7 @@ impl BeamModuleAssembler {
         fail_on_equal: bool,
     ) {
         let left = self.source_reg_into(lhs, Gpr::x(0));
-        let fail = self.label(fail);
+        let fail = self.resolve_beam_label(ArgLabel::new(fail));
         self.preserve_cache(&[], |this| {
             this.cmp_arg(left, rhs);
             this.code
@@ -1348,7 +1348,7 @@ impl BeamModuleAssembler {
             // `handle_map_size_error` with the argument in XREG0.
             let good = self.code.new_label();
             let bad = if fail != 0 {
-                self.label(fail)
+                self.resolve_beam_label(ArgLabel::new(fail))
             } else {
                 self.code.new_label()
             };
@@ -1457,7 +1457,7 @@ impl BeamModuleAssembler {
             self.code.emit(|e| e.mov_reg(Gpr::x(1), key_reg));
         }
         let good_key = self.code.new_label();
-        let fail_label = (fail != 0).then(|| self.label(fail));
+        let fail_label = (fail != 0).then(|| self.resolve_beam_label(ArgLabel::new(fail)));
         if self.exact_type(map, type_id::MAP) {
             self.comment("skipped test for map for known map argument");
         } else {
@@ -1619,7 +1619,7 @@ impl BeamModuleAssembler {
         let next = self.code.new_label();
         let external = self.code.new_label();
         let fail_label = if fail != 0 {
-            self.label(fail)
+            self.resolve_beam_label(ArgLabel::new(fail))
         } else {
             self.code.new_label()
         };
@@ -1717,7 +1717,7 @@ impl BeamModuleAssembler {
         self.code.adr(Gpr::x(2), entry);
         if fail != 0 {
             self.fragment_call(guard_shared);
-            let fail_label = self.label(fail);
+            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.cbz(Gpr::x(0), fail_label);
         } else {
             self.fragment_call(body_shared);

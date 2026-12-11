@@ -500,32 +500,32 @@ pub(super) struct DbHashStats {
 
 /// `db_print` of `db_hash`: the chain statistics and, with `show`, every bucket.
 // Port of erts/emulator/beam/erl_db_hash.c (db_print_hash), OTP-29.1.1.
-pub(super) fn db_print_hash(out: &mut Vec<u8>, show: bool, tb: &TableReadGuard<'_>) {
-    use std::io::Write;
+pub(super) fn db_print_hash(to: &mut dyn std::io::Write, show: bool, tb: &TableReadGuard<'_>) {
+    use crate::erl_printf::{erts_print, erts_print_term, erts_printf_buf, erts_println};
     let storage = tb.hash();
-    let _ = writeln!(out, "Buckets: {}", storage.nactive());
+    erts_println!(to, "Buckets: {}", storage.nactive());
     let stats = storage.db_calc_stats_hash();
-    let _ = writeln!(
-        out,
+    erts_println!(
+        to,
         "Chain Length Avg: {:.6}",
         f64::from(stats.avg_chain_len)
     );
-    let _ = writeln!(out, "Chain Length Max: {}", stats.max_chain_len);
-    let _ = writeln!(out, "Chain Length Min: {}", stats.min_chain_len);
-    let _ = writeln!(
-        out,
+    erts_println!(to, "Chain Length Max: {}", stats.max_chain_len);
+    erts_println!(to, "Chain Length Min: {}", stats.min_chain_len);
+    erts_println!(
+        to,
         "Chain Length Std Dev: {:.6}",
         f64::from(stats.std_dev_chain_len)
     );
-    let _ = writeln!(
-        out,
+    erts_println!(
+        to,
         "Chain Length Expected Std Dev: {:.6}",
         f64::from(stats.std_dev_expected)
     );
     if tb.is_fixed() {
-        let _ = writeln!(out, "Fixed: {}", stats.kept_items);
+        erts_println!(to, "Fixed: {}", stats.kept_items);
     } else {
-        let _ = writeln!(out, "Fixed: false");
+        erts_println!(to, "Fixed: false");
     }
     if !show {
         return;
@@ -538,24 +538,24 @@ pub(super) fn db_print_hash(out: &mut Vec<u8>, show: bool, tb: &TableReadGuard<'
             if list.is_none() {
                 return;
             }
-            let _ = write!(out, "{slot}: [");
+            erts_print!(to, "{slot}: [");
             while let Some(node) = list {
                 if node.prefix.pseudo_deleted() {
-                    out.push(b'*');
+                    erts_printf_buf(to, b"*");
                 }
                 if compressed {
-                    out.extend_from_slice(b"key=");
-                    arinsal_arith::printf_term::erts_printf_t(out, node.key(keypos), -1);
+                    erts_printf_buf(to, b"key=");
+                    erts_print_term(to, node.key(keypos), -1);
                 } else {
                     let obj = crate::db::raw::hash_table::uncompressed_dbterm_tuple(node);
-                    arinsal_arith::printf_term::erts_printf_t(out, obj, -1);
+                    erts_print_term(to, obj, -1);
                 }
                 list = node.prefix.next.as_deref();
                 if list.is_some() {
-                    out.push(b',');
+                    erts_printf_buf(to, b",");
                 }
             }
-            out.extend_from_slice(b"]\n");
+            erts_printf_buf(to, b"]\n");
         });
     }
 }

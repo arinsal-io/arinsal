@@ -3,11 +3,57 @@
 //! Port of erts/emulator/beam/io.c, erl_trace.c (`am_commandv`), inet_drv.c
 //! (`init_caller_iov`, `tcp_sendv`), and dist.c (`dist_port_commandv`), OTP-29.1.1.
 
-use std::ffi::c_int;
+use std::ffi::{CStr, c_char, c_int};
 use std::ptr;
 
 use crate::drv::{ErlDrvBinary, ErlIOVec, SMALL_WRITE_VEC, SysIOVec, binary};
 use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_fnf, erts_free};
+
+/// `len` elements at `ptr`; NULL or zero length is empty.
+pub(crate) fn slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if ptr.is_null() || len == 0 {
+        return &[];
+    }
+    // SAFETY: the driver passes len initialized elements that stay readable for the call.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+/// `len` writable elements at `ptr`; NULL or zero length is empty.
+pub(crate) fn slice_mut<'a, T>(ptr: *mut T, len: usize) -> &'a mut [T] {
+    if ptr.is_null() || len == 0 {
+        return &mut [];
+    }
+    // SAFETY: the driver lends len initialized writable elements exclusively for the call.
+    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+}
+
+/// Shared view of the value at `ptr`, `None` for NULL.
+pub(crate) fn deref<'a, T>(ptr: *const T) -> Option<&'a T> {
+    // SAFETY: the driver passes NULL or a valid, initialized T for the call.
+    unsafe { ptr.as_ref() }
+}
+
+/// Exclusive view of the value at `ptr`, `None` for NULL.
+pub(crate) fn deref_mut<'a, T>(ptr: *mut T) -> Option<&'a mut T> {
+    // SAFETY: the driver passes NULL or exclusively lends an initialized T for the call.
+    unsafe { ptr.as_mut() }
+}
+
+/// NUL-terminated string at `ptr`, `None` for NULL.
+pub(crate) fn cstr<'a>(ptr: *const c_char) -> Option<&'a CStr> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the driver passes a NUL-terminated string for the call.
+    Some(unsafe { CStr::from_ptr(ptr) })
+}
+
+/// Write the supplied queue segments while their binary references remain live.
+// Port of erts/emulator/sys/unix/sys_drivers.c (ready_output), OTP-29.1.1.
+pub(crate) fn writev(fd: i32, iov: &[SysIOVec]) -> isize {
+    // SAFETY: SysIOVec has the libc iovec layout and the locked queue owns each segment.
+    unsafe { libc::writev(fd, iov.as_ptr().cast(), iov.len() as c_int) }
+}
 
 /// Non-empty byte segments of an `ErlIOVec` in order (`0..ev.vsize`).
 // Port of erts/emulator/beam/erl_trace.c:2171 (trace_port_receive am_commandv), OTP-29.1.1.
@@ -21,7 +67,7 @@ pub(crate) fn iovec_segments(ev: &ErlIOVec) -> impl Iterator<Item = &[u8]> {
     };
     iov.iter()
         .filter(|entry| entry.iov_len > 0)
-        .map(|entry| super::slice(entry.iov_base.cast(), entry.iov_len))
+        .map(|entry| slice(entry.iov_base.cast(), entry.iov_len))
 }
 
 /// Copy the next `len` bytes of `ev`'s segments into the writable allocation at `buf` and advance the segments

@@ -2,7 +2,7 @@
 
 use super::beam_asm::NUM_REGISTER_BACKED_XREGS;
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::Type;
+use crate::common::args::{ArgLabel, Type};
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::rt::addr;
 use crate::types::{BeamModuleAssemblerCommon, type_id};
@@ -195,7 +195,7 @@ impl BeamModuleAssembler {
             update,
         );
         if let Some(fail) = self.arith_fail_label(fail) {
-            let fail = self.label(fail);
+            let fail = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.cbz(ARG1, fail);
         } else {
             self.code.cbnz(ARG1, next);
@@ -459,7 +459,7 @@ impl BeamModuleAssembler {
     ) {
         if let Some(fail) = self.arith_fail_label(fail) {
             self.emit_runtime_hook(function, &[lhs, rhs], 6, ARITH_UPDATE);
-            let fail = self.label(fail);
+            let fail = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.cbz(ARG1, fail);
         } else {
             crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE);
@@ -1021,7 +1021,7 @@ impl BeamModuleAssembler {
         if let Some(fail) = self.arith_fail_label(fail) {
             let guard = self.ga(GlobalLabels::IntDivRemGuardShared);
             self.fragment_call(guard);
-            let fail = self.label(fail);
+            let fail = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.b_cond(Cond::Eq, fail);
         } else {
             let body = self.ga(GlobalLabels::IntDivRemBodyShared);
@@ -1293,7 +1293,7 @@ impl BeamModuleAssembler {
             };
             self.fragment_call(fragment);
             if let Some(fail) = fail {
-                let fail = self.label(fail);
+                let fail = self.resolve_beam_label(ArgLabel::new(fail));
                 self.code.cbz(ARG1, fail);
             }
             if sometimes_small {
@@ -1447,7 +1447,7 @@ impl BeamModuleAssembler {
                     6,
                     ARITH_UPDATE,
                 );
-                let fail = self.label(fail);
+                let fail = self.resolve_beam_label(ArgLabel::new(fail));
                 self.code.cbz(ARG1, fail);
                 return;
             }
@@ -1469,7 +1469,7 @@ impl BeamModuleAssembler {
         self.fragment_call(fragment);
         crate::emit_leave_runtime(&mut self.code, 6, ARITH_UPDATE);
         if let Some(fail) = fail {
-            let fail = self.label(fail);
+            let fail = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.cbz(ARG1, fail);
         }
     }

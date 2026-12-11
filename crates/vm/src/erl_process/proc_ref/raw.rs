@@ -230,9 +230,7 @@ impl Process {
     /// `p->scheduler_data`.
     #[inline(always)]
     pub(crate) fn scheduler_data(&self) -> &crate::ProcSchedData {
-        // SAFETY: erts_schedule writes the word on the thread running the process, which the
-        // readers are; the cell makes the shared view sound.
-        unsafe { &*Self::scheduler_data_at(self) }
+        crate::ProcSchedData::from_heap(&self.heap)
     }
 
     /// Release the links and monitors of a process that never reached the exit path, which
@@ -511,8 +509,8 @@ impl ProcRef {
     /// Allocate the process struct and enter it into `ptab`: `erts_ptab_new_element` runs the
     /// early initialization (identifier, state, run queue, every process lock held by the
     /// caller), sets the table's reference and publishes the struct. Every other field is
-    /// still unwritten: the caller sets them through the [`ProcessBlock`], then
-    /// [`Self::adopt_init_locks`]. `None` when there is no block or the table is full.
+    /// still unwritten: the caller sets them through the [`ProcessBlock`]. `None` when there
+    /// is no block or the table is full.
     // Port of erts/emulator/beam/erl_process.c (alloc_process), OTP-29.1.1.
     // erl_process.c:12172 (early_init_process_struct: `erts_proc_lock_init(proc); /* All
     // locks locked */`) and :12535 (erl_create_process: "All proc locks are locked by this
@@ -541,10 +539,19 @@ impl ProcRef {
                     state,
                     run_queue,
                 );
+                // Port of erts/emulator/beam/erl_process_lock.c (erts_proc_lock_init,
+                // erts_proc_lc_trylock), OTP-29.1.1. The creator owns all locks before a
+                // process-table reader can queue a waiter.
+                #[cfg(debug_assertions)]
+                for bit in 0..=flags::ERTS_PROC_LOCK_MAX_BIT {
+                    crate::erl_lock_check::erts_lc_lock(
+                        crate::erl_lock_check::ErtsLcLock::process(1 << bit, id),
+                    );
+                }
             })
         };
         if !inserted {
-            let _ = fix_free_payload_at(ErtsAlcType::PROC, payload);
+            fix_free_payload_at(ErtsAlcType::PROC, payload);
             return None;
         }
         Some(Self { process })
@@ -807,7 +814,7 @@ pub(super) fn erts_free_proc(reference: &mut ProcRef) {
     }
     // `erts_free(ERTS_ALC_T_PROC, p)`: delete_process released everything the process owned,
     // so the struct is freed as it is.
-    let _ = fix_free_payload_at(ErtsAlcType::PROC, process.cast::<u64>());
+    fix_free_payload_at(ErtsAlcType::PROC, process.cast::<u64>());
 }
 
 impl Process {
@@ -1254,30 +1261,7 @@ impl Process {
         ErtsProcLockGuard::lock(self.native_abi())
     }
 
-    /// Take over the locks `erts_proc_lock_init` left held by this, the creating thread: MAIN
-    /// as a guard, the minor bits (`ERTS_PROC_LOCKS_ALL_MINOR`) held without one until
-    /// [`Self::unlock_creator_locks`] releases them (`ErtsProcLocks locks` of
-    /// erl_create_process).
-    // Port of erts/emulator/beam/erl_process_lock.c:1031-1049 (erts_proc_lock_init: all locks
-    // locked, `erts_proc_lc_trylock(p, ERTS_PROC_LOCKS_ALL, 1)`) and erl_process.c:12454
-    // (erl_create_process: `locks = ERTS_PROC_LOCKS_ALL`), OTP-29.1.1.
-    pub(crate) fn adopt_init_locks(&self) -> MainLock<'_> {
-        let p = self.native_abi();
-        debug_assert_eq!(
-            p.lock.flags_read(),
-            crate::process_lock::ERTS_PROC_LOCKS_ALL
-        );
-        #[cfg(debug_assertions)]
-        for bit in (0..ErtsProcLocks::BITS).map(|bit| 1 << bit) {
-            if crate::process_lock::ERTS_PROC_LOCKS_ALL_MINOR & bit != 0 {
-                lc_record_lock(p, bit);
-            }
-        }
-        MainLock::locked(p)
-    }
-
-    /// `erts_proc_unlock(p, locks)` of minor bits the creator holds without a guard since
-    /// [`Self::adopt_init_locks`].
+    /// `erts_proc_unlock(p, locks)` of minor bits the creator has held since `erts_proc_lock_init`.
     // Port of erts/emulator/beam/erl_process.c:12814, 12882, 12895, 13006 and 13059
     // (erl_create_process: `erts_proc_unlock(p, ...)` of the minor locks), OTP-29.1.1.
     pub(crate) fn unlock_creator_locks(&self, locks: ErtsProcLocks) {
@@ -1569,7 +1553,7 @@ impl<'p, const BIT: ErtsProcLocks> ErtsProcLockGuard<'p, BIT> {
         }
     }
 
-    /// Borrow the lock bit acquired by a lookup that returned a locked `Process *`.
+    /// Guard a process lock this thread already holds.
     pub(crate) fn from_held(p: &'p NativeAbi) -> Self {
         #[cfg(debug_assertions)]
         assert!(lc_is_owned(p, BIT));

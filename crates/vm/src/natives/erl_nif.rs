@@ -1328,24 +1328,17 @@ fn send_resource_monitor(
     monitor: arinsal_nif::ResourceMonitor,
 ) -> Result<(), arinsal_nif::ResourceMonitor> {
     // The target half is the signal node, sent with a NULL sender and `am_system`.
-    crate::erts_proc_sig_send_from(
-        Term::atom(arinsal_term::atoms::SYSTEM),
-        pid,
-        crate::Signal::Monitor { half: monitor },
-    )
-    .map_err(|error| crate::proc_create::ProcessMonitorData::take_signal_half(error.into_node()))
+    crate::erts_proc_sig_send_monitor(None, Term::atom(arinsal_term::atoms::SYSTEM), pid, monitor)
 }
 
 // erl_nif.c: erts_proc_sig_send_demonitor for a resource monitor.
 #[unsafe(no_mangle)]
 pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(origin: arinsal_nif::ResourceMonitor) {
-    let Some(pid) = Pid::from_term(origin.view().other()) else {
-        return;
-    };
-    let _ = crate::erts_proc_sig_send_from(
+    crate::signals::erts_proc_sig_send_demonitor(
+        None,
         Term::atom(arinsal_term::atoms::SYSTEM),
-        pid,
-        crate::Signal::DemonitorOrigin(origin),
+        true,
+        origin,
     );
 }
 const _: arinsal_nif::ErtsProcSigSendDemonitorFn = erts_proc_sig_send_demonitor;

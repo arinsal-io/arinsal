@@ -222,9 +222,9 @@ pub(super) fn incoming_unlink(
     } else {
         arinsal_term::message::sigtag::OP_UNLINK
     };
-    if let Err(error) =
-        crate::proc_queue_signal(None, remote, to, plain_event_node(signal), false, sig_op)
-        && let Signal::DistUnlink(op) = error.into_parts().1.into_value().payload
+    let mut node = Some(plain_event_node(signal));
+    if !crate::proc_queue_signal(None, remote, to, &mut node, false, sig_op)
+        && let Signal::DistUnlink(op) = node.expect("rejected dist unlink").into_value().payload
     {
         reply_dist_unlink_ack(&op);
     }
@@ -495,7 +495,7 @@ pub(super) fn unlink_external(
         let connection_id = link.view().external_dist().map(|dist| dist.connection_id);
         // Port of erts/emulator/beam/bif.c:1320 (unlink_1, erts_proc_sig_new_unlink_id),
         // OTP-29.1.1.
-        let id = crate::process::erts_proc_sig_new_unlink_id(&mut p.heap_mut().abi.uniq);
+        let id = crate::process::erts_proc_sig_new_unlink_id(Some(&mut p.heap_mut().abi.uniq));
         p.links_mut()
             .get_external_mut(target)
             .expect("external link checked under MAIN")

@@ -52,15 +52,11 @@ pub(crate) const fn x_ref(index: u32) -> u32 {
     sched_ref(crate::X_REG_ARRAY_OFFSET) + index * 8
 }
 
-/// `TMP_MEM{index+1}q`. Indexes 0..5 are erts `TMP_MEM`; 5..8 are `extra_tmp`.
+/// `TMP_MEM{index+1}q`.
 // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:194-203 (TMP_MEM1q..TMP_MEM5q), OTP-29.1.1.
 pub(crate) const fn tmp_mem_ref(index: usize) -> u32 {
-    let offset = match index {
-        0..=4 => std::mem::offset_of!(crate::SchedulerRegisters, tmp_mem) + index * 8,
-        5..=7 => std::mem::offset_of!(crate::SchedulerRegisters, extra_tmp) + (index - 5) * 8,
-        _ => panic!("TMP_MEM index out of range"),
-    };
-    sched_ref(offset)
+    assert!(index < crate::ERTS_TEMP_MEM_SIZE);
+    sched_ref(std::mem::offset_of!(crate::SchedulerRegisters, tmp_mem) + index * 8)
 }
 
 /// `aux_regs.d.erl_bits_state` from x19.

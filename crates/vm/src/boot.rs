@@ -2,7 +2,8 @@
 //! Port of erts/emulator/beam/erl_init.c, OTP-29.1.1.
 
 use crate::{Vm, VmError};
-use arinsal_term::{Term, TermBuilder, VecHeap, global_atoms};
+use arinsal_term::{AtomEncoding, Term, TermBuilder, VecHeap, global_atoms};
+use arinsal_thr_progress::erl_init::{ExitMode, erts_exit};
 use std::path::Path;
 
 pub use crate::natives::erl_cpu_topology::{
@@ -45,8 +46,8 @@ pub(crate) fn erl_first_process_otp_init(
         builder.list_from_iter(args)
     };
     let init = global_atoms()
-        .intern(modname)
-        .map_err(|error| VmError::Load(format!("cannot intern {modname}: {error:?}")))?;
+        .put(modname.as_bytes(), AtomEncoding::Latin1, true)
+        .expect("a truncated Latin-1 boot module name");
     vm.erl_first_process_otp(Term::atom(init), boot_list)
 }
 
@@ -93,26 +94,39 @@ fn ethr_std_alloc(size: usize) -> *mut std::ffi::c_void {
 // Port of erts/emulator/beam/erl_init.c:508 (load_preloaded) and erl_start's
 // `erts_end_staging_code_ix(); erts_commit_staging_code_ix();`, OTP-29.1.1: modules load in
 // the generated preload.c order, each name interned first.
-pub(crate) fn load_preloaded(erts_ebin: &Path) -> Result<(), VmError> {
+pub(crate) fn load_preloaded(erts_ebin: &Path) {
     let staging = crate::code_ix::erts_start_staging_code_ix(PRELOADED.len());
     for module in PRELOADED {
         let path = erts_ebin.join(format!("{module}.beam"));
         let name = global_atoms()
-            .intern(module)
-            .map_err(|error| VmError::Load(format!("cannot intern {module}: {error:?}")))?;
-        let bytes = std::fs::read(&path).map_err(|e| VmError::Load(e.to_string()))?;
+            .put(module.as_bytes(), AtomEncoding::Latin1, true)
+            .expect("a builtin preload module name");
+        let bytes = std::fs::read(&path).unwrap_or_else(|_| {
+            erts_exit(
+                ExitMode::Error,
+                &format!("Failed to find preloaded code for module {module}"),
+            )
+        });
         let bytes = preload_strip(&bytes);
         // Port of erts/emulator/beam/beam_load.c:103-122 (erts_preload_module), OTP-29.1.1.
         let magic = crate::load::erts_alloc_loader_state();
         let stp = magic
             .downcast_ref::<crate::load::LoaderState>()
             .expect("allocated loader state");
-        crate::load::erts_prepare_loading(stp, Term::NIL, name, &bytes)
-            .map_err(crate::load::PrepareLoadingError::into_vm_error)?;
+        if let Err(error) = crate::load::erts_prepare_loading(stp, Term::NIL, name, &bytes) {
+            drop(magic);
+            let reason = crate::erl_printf::printf_t(error.reason(), -1);
+            erts_exit(
+                ExitMode::Error,
+                &format!(
+                    "Failed loading preloaded module {module} ({})",
+                    String::from_utf8_lossy(&reason)
+                ),
+            );
+        }
         crate::load::erts_finish_loading(&staging, stp);
     }
     staging.end().commit();
-    Ok(())
 }
 
 /// The beam a preloaded module is compiled into: only the chunks the loader needs, in chunk-id
@@ -193,9 +207,8 @@ pub(crate) fn erl_init_global_literals() {
 
 /// Intern the atoms that erts' C initialisation creates after the static atom
 /// table and before the preloaded modules load, in `erl_init()` call order.
-pub(crate) fn erl_init_atoms() -> Result<(), VmError> {
-    arinsal_term::intern_erl_init_atoms()
-        .map_err(|error| VmError::Load(format!("cannot intern erl_init atom: {error:?}")))
+pub(crate) fn erl_init_atoms() {
+    arinsal_term::intern_erl_init_atoms().expect("builtin erl_init atom names");
 }
 
 /// Directory containing this build's `erl_child_setup` (forker_start's `$BINDIR`).

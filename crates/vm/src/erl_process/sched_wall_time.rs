@@ -53,7 +53,7 @@ fn reply_sched_wall_time(esdp: &crate::ErtsSchedulerData, request: &ErtsSchedWal
         (esdp.no() == request.req_sched).then(|| request.proc.ptr().as_non_null().as_ptr());
     let from = Term::atom(arinsal_term::atoms::SYSTEM);
     let queue = |node, locks| {
-        let _ = crate::erts_queue_message(esdp, &request.proc, locks, node);
+        crate::erts_queue_message(esdp, &request.proc, locks, node);
     };
 
     if request.set {

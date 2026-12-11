@@ -4,7 +4,7 @@
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::Type;
+use crate::common::args::{ArgLabel, Type};
 use arinsal_a64::{
     buf::Label,
     enc::{Cond, Gpr, Shift, Shifted},
@@ -175,7 +175,7 @@ impl BeamModuleAssembler {
 
     fn emit_loose_equality(&mut self, lhs: ArgVal, rhs: ArgVal, fail: u32, fail_on_equal: bool) {
         let next = self.code.new_label();
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         let (x, y) = self.load_two_sources(lhs, ARG1, rhs, ARG2);
         self.cmp_regs(x, y);
         self.code
@@ -194,7 +194,7 @@ impl BeamModuleAssembler {
     /// Emits `is_lt`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_lt), OTP-29.1.1.
     pub(crate) fn emit_is_lt_shared(&mut self, lhs: ArgVal, rhs: ArgVal, fail: u32) {
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         let (l, r) = self.load_two_sources(lhs, ARG1, rhs, ARG2);
         let integer = type_id::INTEGER;
         let int_or_boxed = type_id::INTEGER | type_id::ALWAYS_BOXED;
@@ -313,7 +313,7 @@ impl BeamModuleAssembler {
     /// Emits `is_ge`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_ge), OTP-29.1.1.
     pub(crate) fn emit_is_ge_shared(&mut self, lhs: ArgVal, rhs: ArgVal, fail: u32) {
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         if self.always_small(lhs) && rhs.is_small() && rhs.is_immed() {
             let l = self.source_reg_into(lhs, ARG1);
             self.cmp_arg(l, rhs);
@@ -401,7 +401,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_is_int_ge),
     // OTP-29.1.1.
     pub(crate) fn emit_is_int_ge_shared(&mut self, src: ArgVal, min: ArgVal, fail: u32) {
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         let source = self.source_reg_into(src, ARG1);
         let small = self.code.new_label();
         let next = self.code.new_label();
@@ -458,7 +458,7 @@ impl BeamModuleAssembler {
         else {
             unreachable!("range bounds must be immediates")
         };
-        let fail_label = self.label(fail);
+        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         let source = self.source_reg_into(src, ARG1);
         self.preserve_cache(&[TMP1], |this| {
             this.sub_signed(TMP1, source, min as i64);
@@ -529,7 +529,7 @@ impl BeamModuleAssembler {
             self.code.bind(fail_label);
             if can_fail {
                 if fail != 0 {
-                    let target = self.label(fail);
+                    let target = self.resolve_beam_label(ArgLabel::new(fail));
                     self.code.b(target);
                 } else {
                     self.mov_var(ARG1, p);
@@ -554,7 +554,7 @@ impl BeamModuleAssembler {
                 self.cmp_signed(TMP2, (position << 6) as i64);
             } else {
                 if fail != 0 {
-                    let fail_label = self.label(fail);
+                    let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
                     self.emit_is_boxed(fail_label, tuple_reg);
                 } else {
                     self.emit_is_boxed(local_fail, tuple_reg);
@@ -567,7 +567,7 @@ impl BeamModuleAssembler {
                 });
             }
             if fail != 0 {
-                let fail_label = self.label(fail);
+                let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
                 self.code.b_cond(Cond::Cc, fail_label);
                 self.code.bind(local_fail);
             } else {
@@ -631,7 +631,7 @@ impl BeamModuleAssembler {
         self.mov_var(ARG2, t);
         if fail != 0 {
             self.fragment_call(self.ga(GlobalLabels::BifElementGuardShared));
-            let fail_label = self.label(fail);
+            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.cbz(ARG1, fail_label);
         } else {
             self.fragment_call(self.ga(GlobalLabels::BifElementBodyShared));

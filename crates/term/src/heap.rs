@@ -2128,10 +2128,6 @@ pub enum ErtsFrameLayout {
 static ERTS_FRAME_LAYOUT: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(ErtsFrameLayout::Ra as u8);
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-static ERTS_REDZONE_BYTES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(S_REDZONE * 8);
-
 /// Returns the active Erlang stack frame layout (`erts_frame_layout`).
 // Port of erts/emulator/beam/erl_vm.h:80-86, OTP-29.1.1.
 #[inline(always)]
@@ -2155,11 +2151,6 @@ pub fn set_erts_frame_layout(layout: ErtsFrameLayout) {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
         ERTS_FRAME_LAYOUT.store(layout as u8, std::sync::atomic::Ordering::Relaxed);
-        let redzone_bytes = match layout {
-            ErtsFrameLayout::Ra => S_REDZONE * 8,
-            ErtsFrameLayout::FpRa => (S_REDZONE * 2) * 8,
-        };
-        ERTS_REDZONE_BYTES.store(redzone_bytes, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {
@@ -2191,14 +2182,7 @@ pub fn erts_cp_size() -> usize {
 // Port of erts/emulator/beam/erl_process.h:997-999 (HEAP_LIMIT), OTP-29.1.1.
 #[inline(always)]
 pub(crate) fn s_redzone_bytes() -> usize {
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    {
-        ERTS_REDZONE_BYTES.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-    {
-        S_REDZONE * 8
-    }
+    s_redzone() * std::mem::size_of::<u64>()
 }
 
 /// Runtime stack redzone (`S_REDZONE = CP_SIZE * 3`), accounting for `erts_frame_layout`.
@@ -2440,9 +2424,15 @@ impl ProcessHeap {
     // Port of erts/emulator/beam/erl_message.c (erts_factory_proc_init / erts_factory_proc_prealloc_init:
     // `original_htop`, `off_heap_saved`, `heap_frags_saved`, `heap_frags_saved_used`), OTP-29.1.1.
     pub fn factory_mark(&mut self) -> HeapFactoryMark {
+        self.factory_mark_at(self.abi.htop)
+    }
+
+    // Port of erts/emulator/beam/erl_message.c:1254 (erts_factory_message_create:
+    // original_htop = hp), OTP-29.1.1.
+    pub(crate) fn factory_mark_at(&mut self, hp: *mut u64) -> HeapFactoryMark {
         let saved = self.abi.mbuf.head();
         HeapFactoryMark {
-            htop: self.htop_index(),
+            htop: hp.addr().wrapping_sub(self.abi.heap.addr()) >> 3,
             heap_frags_saved: self.abi.mbuf.as_ptr() as usize,
             heap_frags_saved_used: saved.map_or(0, |bp| bp.used_size()),
             off_heap_first: self.abi.off_heap.first,
@@ -6360,7 +6350,7 @@ impl Term {
     #[inline]
     pub fn local_ref_with_process_heap(
         heap: &mut ProcessHeap,
-        ids: impl FnOnce() -> [u32; 3],
+        ids: impl FnOnce(&ProcessHeap) -> [u32; 3],
     ) -> Self {
         crate::raw::local_ref_with_process_heap(heap, ids)
     }

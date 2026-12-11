@@ -195,7 +195,12 @@ impl Process {
         // We are watching someone else.
         match kind {
             node_type::MONITOR_SUSPEND | node_type::MONITOR_PROC => {
-                crate::signals::erts_proc_sig_send_demonitor(p.process(), mon);
+                crate::signals::erts_proc_sig_send_demonitor(
+                    Some(p.process()),
+                    p.pid().into(),
+                    false,
+                    mon,
+                );
             }
             node_type::MONITOR_TIME_OFFSET => {
                 crate::natives::erl_time_sup::erts_demonitor_time_offset(mon);

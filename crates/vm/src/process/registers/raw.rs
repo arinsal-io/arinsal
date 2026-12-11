@@ -55,9 +55,16 @@ impl RegisterBlock {
     // `erts_alloc_permanent_cache_aligned(ERTS_ALC_T_BEAM_REGISTER, ...)` for a scheduler that
     // is not ERTS_SCHED_NORMAL), OTP-29.1.1.
     pub(crate) fn permanent() -> Self {
-        Self(std::cell::Cell::new(Box::into_raw(
-            Box::<SchedulerRegisters>::default(),
-        )))
+        use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_permanent_cache_aligned};
+        let block = erts_alloc_permanent_cache_aligned(
+            ErtsAlcType::BEAM_REGISTER,
+            std::mem::size_of::<SchedulerRegisters>(),
+        )
+        .cast::<SchedulerRegisters>();
+        // SAFETY: the allocator returned exclusive, writable storage of the size and
+        // alignment of SchedulerRegisters. It is not published until initialization completes.
+        unsafe { block.as_ptr().write(SchedulerRegisters::default()) };
+        Self(std::cell::Cell::new(block.as_ptr()))
     }
 
     /// `process_main(esdp)` of the normal scheduler owning this block: the generated loop

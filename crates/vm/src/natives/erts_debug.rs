@@ -1107,7 +1107,7 @@ fn gather_ahist_send(
         let unscanned_term = builder.int_from_u64(data.unscanned_size as u64);
         builder.tuple3(task_ref, unscanned_term, finish.result_list)
     };
-    let _ = crate::erl_process::erts_scheduler().erts_queue_system_message(
+    crate::erl_process::erts_scheduler().erts_queue_system_message(
         proc,
         Message::from_message_buffer(result_tuple, finish.frag),
     );
@@ -1240,7 +1240,7 @@ fn gather_cinfo_send(
         let task_ref = iref.make_ref(&mut builder);
         builder.tuple2(task_ref, finish.result_list)
     };
-    let _ = crate::erl_process::erts_scheduler().erts_queue_system_message(
+    crate::erl_process::erts_scheduler().erts_queue_system_message(
         proc,
         Message::from_message_buffer(result_tuple, finish.frag),
     );
@@ -2506,17 +2506,20 @@ pub(crate) fn internal_state_set(
             ) else {
                 return erts_bif_prep_error(p, EXC_BADARG);
             };
-            if !crate::process::process_alive(pid) {
-                return Term::atom(atoms::FALSE);
-            }
+            let from = p.pid().into();
+            let signal = crate::process::Message::signal_node(
+                from,
+                crate::Signal::ProcSigBlock(milliseconds),
+            );
             return Term::atom(
-                if crate::erts_proc_sig_send_signal(
-                    p.process(),
+                if crate::proc_queue_signal(
+                    Some(p.process()),
+                    from,
                     pid,
-                    crate::Signal::ProcSigBlock(milliseconds),
-                )
-                .is_ok()
-                {
+                    &mut Some(signal),
+                    false,
+                    arinsal_term::message::sigtag::OP_RPC,
+                ) {
                     atoms::TRUE
                 } else {
                     atoms::FALSE

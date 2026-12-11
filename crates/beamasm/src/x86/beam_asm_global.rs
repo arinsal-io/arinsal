@@ -17,7 +17,7 @@ use arinsal_x64::enc::qword_ptr;
 use arinsal_x64::enc::CondCode;
 
 use super::beam_asm::register::{ARG1, ARG2, ARG2D, ARG3, ARG4, C_P, RET};
-use super::beam_asm::{BeamAssembler, Update, get_x_ref, process, process_ref};
+use super::beam_asm::{BeamAssembler, Update, get_x_ref_at, process, process_ref};
 use super::rt::addr;
 pub use super::rt::{call_error_handler, erts_garbage_collect_nobump, handle_error};
 pub use crate::common::process_offsets::ProcessOffsets;
@@ -897,8 +897,8 @@ impl BeamGlobalAssembler {
     // (emit_handle_element_error), OTP-29.1.1.
     fn emit_handle_element_error(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1));
-        a.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG2));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG1));
+        a.emit(|e| e.mov_mr(get_x_ref_at(1, 8), ARG2));
         a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARG as i64));
         a.emit(|e| e.mov_ri(ARG4, mfa_address(&ELEMENT_MFA) as i64));
         self.jmp_later_fragment(GlobalLabels::RaiseException);
@@ -908,7 +908,7 @@ impl BeamGlobalAssembler {
     // OTP-29.1.1.
     fn emit_handle_hd_error(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
         a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARG as i64));
         a.emit(|e| e.mov_ri(ARG4, mfa_address(&HD_MFA) as i64));
         self.jmp_later_fragment(GlobalLabels::RaiseException);
@@ -918,8 +918,8 @@ impl BeamGlobalAssembler {
     // (emit_handle_map_get_badkey), OTP-29.1.1.
     fn emit_handle_map_get_badkey(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG2));
-        a.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG1));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG2));
+        a.emit(|e| e.mov_mr(get_x_ref_at(1, 8), ARG1));
         a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADKEY as i64));
         a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), ARG2));
         a.emit(|e| e.mov_ri(ARG4, mfa_address(&MAP_GET_BADKEY_MFA) as i64));
@@ -930,8 +930,8 @@ impl BeamGlobalAssembler {
     // (emit_handle_map_get_badmap), OTP-29.1.1.
     fn emit_handle_map_get_badmap(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG2));
-        a.emit(|e| e.mov_mr(get_x_ref(1, 8), ARG1));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG2));
+        a.emit(|e| e.mov_mr(get_x_ref_at(1, 8), ARG1));
         a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADMAP as i64));
         a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), ARG1));
         a.emit(|e| e.mov_ri(ARG4, mfa_address(&MAP_GET_BADMAP_MFA) as i64));
@@ -942,7 +942,7 @@ impl BeamGlobalAssembler {
     // (emit_handle_map_size_error), OTP-29.1.1.
     fn emit_handle_map_size_error(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
         a.emit(|e| e.mov_mr(process_ref(process::FVALUE, 8), RET));
         a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADMAP as i64));
         a.emit(|e| e.mov_ri(ARG4, mfa_address(&MAP_SIZE_MFA) as i64));
@@ -953,7 +953,7 @@ impl BeamGlobalAssembler {
     // OTP-29.1.1.
     fn emit_handle_node_error(&mut self) {
         let a = &mut self.asm;
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), ARG1));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), ARG1));
         a.emit(|e| e.mov_mi(process_ref(process::FREASON, 8), EXC_BADARG as i64));
         a.emit(|e| e.mov_ri(ARG4, mfa_address(&NODE_MFA) as i64));
         self.jmp_later_fragment(GlobalLabels::RaiseException);
@@ -1347,9 +1347,8 @@ mod tests {
         })
     }
 
-    // process_main against erts' text: the prologue (with Arinsal's register file size, see
-    // Step E in `x86::process_main`) and the schedule-out half; the three entry points bound
-    // where erts binds them.
+    // Compare the register-file prologue, schedule-out and final process dispatch with
+    // jit/x86/process_main.cpp (emit_process_main), OTP-29.1.1.
     #[test]
     fn process_main_matches_erts_dump() {
         let Some(dump) = crate::x86::jdump::erts_dump("beam_asm_global") else {
@@ -1357,14 +1356,9 @@ mod tests {
             return;
         };
         let main = fragment_lines(&dump, "process_main");
-        let size = core::mem::size_of::<crate::SchedulerRegisters>() + 64;
         let prologue = main[..4]
             .iter()
-            .map(|l| {
-                crate::x86::jdump::erts_to_arinsal(l)
-                    .replace("16592", &size.to_string())
-                    .replace("rsp+64", &format!("rsp+{}", crate::X_REG_ARRAY_OFFSET))
-            })
+            .map(|line| crate::x86::jdump::erts_to_arinsal(line))
             .collect::<Vec<_>>();
         let (Some(prologue), Some(zeros), Some(ones)) = (
             crate::x86::jdump::gnu_as(&prologue),
@@ -1389,6 +1383,24 @@ mod tests {
             zeros,
             ours
         );
+        let dispatch = main
+            .iter()
+            .rposition(|line| *line == "mov rax, qword ptr [r13+248]")
+            .unwrap();
+        let dispatch_text = |fill: u8| {
+            main[dispatch..]
+                .iter()
+                .map(|line| match *line {
+                    "jz global::dispatch_nif" | "jz global::dispatch_bif" => format!(
+                        ".byte 0x0f, 0x84, {fill:#04x}, {fill:#04x}, {fill:#04x}, {fill:#04x}"
+                    ),
+                    line => crate::x86::jdump::erts_to_arinsal(line),
+                })
+                .collect::<Vec<_>>()
+        };
+        let zeros = crate::x86::jdump::gnu_as(&dispatch_text(0)).unwrap();
+        let ones = crate::x86::jdump::gnu_as(&dispatch_text(0xff)).unwrap();
+        assert!(find_masked(ours, &zeros, &ones).is_some());
         let main = ga.asm.a.label_location(ga.label(GlobalLabels::ProcessMain));
         for (entry, name) in [
             (GlobalLabels::ContextSwitch, "context_switch"),

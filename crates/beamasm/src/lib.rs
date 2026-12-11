@@ -77,7 +77,7 @@ const X_REG_ARRAY_ALIGN: usize = {
 /// registers take short negative displacements ([`scheduler_reg_disp`]). Runtime helpers
 /// get `reg` (`x_reg_array`) on both and reach the struct with [`SchedulerRegisters::from_reg`].
 // Port of erts/emulator/beam/erl_process.h:626-685 (ErtsSchedulerRegisters), OTP-29.1.1.
-#[repr(C, align(64))]
+#[repr(C)]
 pub struct SchedulerRegisters {
     /// `aux_regs.d.runtime_stack[1]`: on x86-64 the Erlang stack is the native stack, so native
     /// code switches `rsp` back to the runtime (scheduler thread) stack held here before every
@@ -111,21 +111,6 @@ pub struct SchedulerRegisters {
     /// `start_time`: monotonic start of the slice `check_monitor_long_schedule` times.
     // Port of erts/emulator/beam/erl_process.h:671, OTP-29.1.1.
     pub start_time: u64,
-    /// Code index loaded into `active_code_ix` (x24 / r12) on every entry into native code:
-    /// the node's active code index, or `ERTS_SAVE_CALLS_CODE_IX` for a process saving calls.
-    /// After the erts layout so every erts displacement stays identical.
-    // Port of erts/emulator/beam/jit/arm/process_main.cpp:236-247, OTP-29.1.1.
-    pub active_code_ix: u64,
-    /// Return address the next native entry starts with in `x30`; zero means the exit
-    /// bridge. The entry trampoline consumes it.
-    // Port of erts/emulator/beam/jit/arm/instr_call.cpp:256-261 (emit_i_apply_only), OTP-29.1.1:
-    // a call entered from the scheduler gets its caller's continuation in LR, like any other
-    // call, so the callee's frame holds that one CP.
-    pub entry_return: u64,
-    /// Native-bridge scratch erts does not have (former `tmp_mem[5..8]`). After the erts
-    /// layout: the five `TMP_MEM` words stay at erts' displacements, and these three are
-    /// reached through [`tmp_mem_disp`] / ARM `tmp_mem_ref` for indexes 5..=7.
-    pub extra_tmp: [u64; 3],
 }
 
 /// Offset of `x_reg_array` (`getXRef(0)` on arm64, the x86-64 `registers` base).
@@ -138,13 +123,9 @@ pub const fn scheduler_reg_disp(offset: usize) -> i32 {
 }
 
 /// Displacement of `tmp_mem[index]` from the x86-64 `registers` base.
-/// Indexes 0..5 are erts `TMP_MEM`; 5..8 are [`SchedulerRegisters::extra_tmp`].
 pub const fn tmp_mem_disp(index: usize) -> i32 {
-    let offset = match index {
-        0..=4 => std::mem::offset_of!(SchedulerRegisters, tmp_mem) + index * 8,
-        5..=7 => std::mem::offset_of!(SchedulerRegisters, extra_tmp) + (index - 5) * 8,
-        _ => panic!("TMP_MEM index out of range"),
-    };
+    assert!(index < ERTS_TEMP_MEM_SIZE);
+    let offset = std::mem::offset_of!(SchedulerRegisters, tmp_mem) + index * 8;
     scheduler_reg_disp(offset)
 }
 
@@ -163,12 +144,6 @@ pub const START_TIME_I_DISP: i32 =
 /// Displacement of `start_time` from the x86-64 `registers` base.
 pub const START_TIME_DISP: i32 =
     scheduler_reg_disp(std::mem::offset_of!(SchedulerRegisters, start_time));
-/// Displacement of `active_code_ix`, read by the native entry trampoline.
-pub const ACTIVE_CODE_IX_DISP: i32 =
-    scheduler_reg_disp(std::mem::offset_of!(SchedulerRegisters, active_code_ix));
-/// Displacement of `entry_return`, read by the native entry trampoline.
-pub const ENTRY_RETURN_DISP: i32 =
-    scheduler_reg_disp(std::mem::offset_of!(SchedulerRegisters, entry_return));
 
 // Port of erts/emulator/beam/jit/x86/beam_asm.hpp:236-239 (getSchedulerRegRef), OTP-29.1.1:
 // the whole aux_regs field is addressable with an 8-bit displacement from the register base.
@@ -215,9 +190,6 @@ impl Default for SchedulerRegisters {
             f_reg_array: [0.0; 1024],
             start_time_i: 0,
             start_time: 0,
-            active_code_ix: 0,
-            entry_return: 0,
-            extra_tmp: [0; 3],
         }
     }
 }
@@ -269,6 +241,7 @@ const _: () = {
     assert!(core::mem::offset_of!(SchedulerRegisters, erl_bits_state) == 48);
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time_i) == 16512);
     assert!(core::mem::offset_of!(SchedulerRegisters, start_time) == 16520);
+    assert!(core::mem::size_of::<SchedulerRegisters>() == 16528);
 };
 
 #[cfg(test)]

@@ -6,14 +6,14 @@ use arinsal_term::{ErtsCodeMfa, Term, atoms};
 use arinsal_x64::enc::{CondCode, Mem, qword_ptr};
 
 use super::beam_asm::register::{ARG1, ARG2, ARG3, ARG4, ARG5, C_P, E, RET};
-use super::beam_asm::{Update, get_x_ref, get_y_ref, process, process_ref};
+use super::beam_asm::{Update, get_x_ref_at, get_y_ref, process, process_ref};
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::BeamModuleAssembler;
 use super::rt::{
     addr, beam_jit_return_to_trace, erts_call_trace_return, erts_generic_breakpoint,
     erts_hibernate, return_trace,
 };
-use crate::common::args::ArgVal;
+use crate::common::args::{ArgVal, ArgYRegister};
 use crate::common::beam_asm_h::ErtsCodeInfo;
 
 const BEAM_RETURN_TRACE_FRAME_SZ: u32 = 3;
@@ -126,10 +126,13 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_trace.cpp:182-201 (emit_return_trace),
     // OTP-29.1.1.
     pub fn emit_return_trace(&mut self) {
-        self.asm.emit(|e| e.mov_rm(ARG2, get_y_ref(0, 8)));
-        self.asm.emit(|e| e.mov_rm(ARG3, get_x_ref(0, 8)));
-        self.asm.emit(|e| e.mov_rm(ARG4, get_y_ref(1, 8)));
-        self.asm.emit(|e| e.mov_rm(ARG5, get_y_ref(2, 8)));
+        self.asm
+            .emit(|e| e.mov_rm(ARG2, get_y_ref(ArgYRegister::new(0), 8)));
+        self.asm.emit(|e| e.mov_rm(ARG3, get_x_ref_at(0, 8)));
+        self.asm
+            .emit(|e| e.mov_rm(ARG4, get_y_ref(ArgYRegister::new(1), 8)));
+        self.asm
+            .emit(|e| e.mov_rm(ARG5, get_y_ref(ArgYRegister::new(2), 8)));
         self.asm.emit_enter_runtime(Update::HEAP_ALLOC);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm.runtime_call(addr(return_trace as *const ()));
@@ -142,7 +145,8 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/x86/instr_trace.cpp:203-227 (emit_i_call_trace_return),
     // OTP-29.1.1.
     pub fn emit_i_call_trace_return(&mut self) {
-        self.asm.emit(|e| e.mov_rm(ARG2, get_y_ref(0, 8)));
+        self.asm
+            .emit(|e| e.mov_rm(ARG2, get_y_ref(ArgYRegister::new(0), 8)));
         self.asm.mov_imm(ARG4, 0);
         self.asm.emit(|e| e.test_ri(ARG2, CP_MASK));
         self.asm.emit(|e| {
@@ -152,8 +156,10 @@ impl BeamModuleAssembler {
             )
         });
         self.asm.emit(|e| e.cmovcc_rr(CondCode::NE, ARG2, ARG4));
-        self.asm.emit(|e| e.mov_rm(ARG3, get_y_ref(1, 8)));
-        self.asm.emit(|e| e.mov_rm(ARG4, get_y_ref(2, 8)));
+        self.asm
+            .emit(|e| e.mov_rm(ARG3, get_y_ref(ArgYRegister::new(1), 8)));
+        self.asm
+            .emit(|e| e.mov_rm(ARG4, get_y_ref(ArgYRegister::new(2), 8)));
         self.asm.emit_enter_runtime(Update::HEAP_ALLOC);
         self.asm.emit(|e| e.mov_rr(ARG1, C_P));
         self.asm
@@ -171,7 +177,8 @@ impl BeamModuleAssembler {
         let frame_size = BEAM_RETURN_TO_TRACE_FRAME_SZ;
         #[cfg(target_os = "openbsd")]
         let frame_size = BEAM_RETURN_TO_TRACE_FRAME_SZ + 1;
-        self.asm.emit(|e| e.mov_rm(ARG2, get_y_ref(0, 8)));
+        self.asm
+            .emit(|e| e.mov_rm(ARG2, get_y_ref(ArgYRegister::new(0), 8)));
         self.asm
             .emit(|e| e.lea(ARG3, qword_ptr(E, (frame_size * 8) as i32)));
         let spec = Update::REDUCTIONS.union(Update::HEAP_ALLOC);
@@ -198,7 +205,7 @@ impl BeamModuleAssembler {
         self.asm
             .emit(|e| e.and_mi(process_ref(process::FLAGS, 4), !F_HIBERNATE_SCHED));
         self.asm
-            .emit(|e| e.mov_mi(get_x_ref(0, 8), Term::atom(atoms::OK).word() as i64));
+            .emit(|e| e.mov_mi(get_x_ref_at(0, 8), Term::atom(atoms::OK).word() as i64));
         let dispatch_return = self.ga_get(GlobalLabels::DispatchReturn);
         #[cfg(not(target_os = "openbsd"))]
         {

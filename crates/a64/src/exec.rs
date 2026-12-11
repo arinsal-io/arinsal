@@ -6,20 +6,16 @@
 use core::fmt;
 use std::sync::Mutex;
 
+#[allow(unsafe_code)]
 mod raw;
+use raw::get_page_size;
+pub use raw::{beamasm_flush_icache, beamasm_purge_module, init_cache_info, write_code};
 
 const JIT_BLOCK_SIZE: usize = DEFAULT_CAPACITY;
 
 struct JitAllocator {
     blocks: Vec<Option<CodeMemory>>,
     single_mapped: bool,
-}
-
-unsafe extern "C" {
-    #[cfg(target_os = "macos")]
-    fn sys_icache_invalidate(start: *mut libc::c_void, len: libc::size_t);
-    #[cfg(not(target_os = "macos"))]
-    fn __clear_cache(start: *mut libc::c_void, end: *mut libc::c_void);
 }
 
 /// Alignment in bytes for each allocated code block (AArch64 16-byte alignment).
@@ -148,12 +144,6 @@ pub struct CodeMemory {
     free_ranges: Vec<CodeBlock>,
 }
 
-// SAFETY: Moving the handle preserves its stable mapping; shared-region access is serialized by its mutex.
-unsafe impl Send for CodeMemory {}
-
-// SAFETY: Shared metadata is immutable, and the backing mapping is never unmapped while a handle exists.
-unsafe impl Sync for CodeMemory {}
-
 impl CodeMemory {
     /// Reserves a code span of at least `capacity` bytes from the process JIT allocator.
     ///
@@ -233,31 +223,7 @@ impl CodeMemory {
         let page_size = get_page_size();
         let mapped_size = (capacity + (page_size - 1)) & !(page_size - 1);
 
-        #[cfg(target_os = "macos")]
-        // SAFETY: mmap is called with a valid anonymous MAP_JIT configuration and checked result.
-        let ptr = unsafe {
-            // Port of erts/emulator/beam/jit/beam_jit_main.cpp:188-196, OTP-29.1.1
-            let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-            let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT;
-            // SAFETY: mmap is called with valid flags, MAP_ANON (-1 fd, 0 offset).
-            let p = libc::mmap(core::ptr::null_mut(), mapped_size, prot, flags, -1, 0);
-            if p == libc::MAP_FAILED {
-                return Err(ExecError::MmapFailed(std::io::Error::last_os_error()));
-            }
-            p.cast::<u8>()
-        };
-
-        #[cfg(target_os = "macos")]
-        let rw = ptr;
-        #[cfg(target_os = "macos")]
-        debug_assert!(single_mapped);
-
-        #[cfg(not(target_os = "macos"))]
-        let (ptr, rw) = if single_mapped {
-            linux_single_mapping(mapped_size)?
-        } else {
-            linux_dual_mapping(mapped_size)?
-        };
+        let (ptr, rw) = raw::map_memory(mapped_size, single_mapped)?;
 
         Ok(Self {
             ptr,
@@ -348,51 +314,6 @@ impl CodeMemory {
         }
     }
 
-    /// Modifies code memory in the range `[offset, offset + len)` using closure `f`.
-    ///
-    /// On macOS, this toggles per-thread JIT write permissions via `pthread_jit_write_protect_np(0)`
-    /// and `(1)`. On Linux, the bytes are written through the writable alias of the dual mapping;
-    /// the executable view keeps `PROT_READ | PROT_EXEC` throughout. Once written, the instruction
-    /// cache for the executable range is flushed.
-    pub fn write<R>(
-        &mut self,
-        offset: usize,
-        len: usize,
-        f: impl FnOnce(&mut [u8]) -> R,
-    ) -> Result<R, ExecError> {
-        let end = offset
-            .checked_add(len)
-            .ok_or(ExecError::InvalidSize("write range overflow"))?;
-
-        if end > self.capacity {
-            return Err(ExecError::OutOfBounds {
-                offset,
-                len,
-                capacity: self.capacity,
-            });
-        }
-
-        if len == 0 {
-            return Ok(f(&mut []));
-        }
-
-        #[cfg(target_os = "macos")]
-        let guard = JitWriteGuard::enter();
-
-        // SAFETY: offset and len are strictly within self.capacity, and `rw` is the writable view
-        // of the code (the RW alias on Linux; the MAP_JIT region, write-enabled for this thread
-        // by the guard, on macOS).
-        let slice = unsafe { core::slice::from_raw_parts_mut(self.rw.add(offset), len) };
-        let result = f(slice);
-
-        // Ensure permissions are restored to RX before icache flush.
-        #[cfg(target_os = "macos")]
-        drop(guard);
-
-        self.flush(offset, len)?;
-        Ok(result)
-    }
-
     /// Modifies the registered block starting at `offset` using closure `f`.
     pub fn write_block<R>(
         &mut self,
@@ -410,29 +331,6 @@ impl CodeMemory {
         self.write(offset, bytes.len(), |dest| {
             dest.copy_from_slice(bytes);
         })
-    }
-
-    /// Flushes the instruction cache for the range `[offset, offset + len)`.
-    pub fn flush(&self, offset: usize, len: usize) -> Result<(), ExecError> {
-        let end = offset
-            .checked_add(len)
-            .ok_or(ExecError::InvalidSize("flush range overflow"))?;
-
-        if end > self.capacity {
-            return Err(ExecError::OutOfBounds {
-                offset,
-                len,
-                capacity: self.capacity,
-            });
-        }
-
-        if len == 0 {
-            return Ok(());
-        }
-
-        // SAFETY: self.ptr.add(offset) with length len is within mapped bounds.
-        flush_icache(self.ptr.wrapping_add(offset), len);
-        Ok(())
     }
 
     /// Flushes the instruction cache for all used code memory.
@@ -532,44 +430,6 @@ impl CodeMemory {
         (span.ptr, span.rw)
     }
 
-    /// Takes back the span [`CodeMemory::into_raw`] gave up, by its executable address, as
-    /// `beamasm_purge_module` and the module instance find it (`JitAllocator::query`).
-    ///
-    /// # Safety
-    /// `ptr` came from [`CodeMemory::into_raw`] and is taken back once.
-    // Port of erts/emulator/asmjit/core/jitallocator.cpp:1128-1160 (JitAllocator::query),
-    // OTP-29.1.1.
-    pub unsafe fn from_raw(ptr: *const u8) -> Result<Self, ExecError> {
-        let pool = raw::allocator();
-        let allocator = pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (index, region) = allocator
-            .blocks
-            .iter()
-            .enumerate()
-            .find_map(|(index, region)| {
-                let region = region.as_ref()?;
-                let start = region.ptr as usize;
-                (start..start + region.capacity)
-                    .contains(&(ptr as usize))
-                    .then_some((index, region))
-            })
-            .ok_or(ExecError::BlockNotFound(ptr as usize))?;
-        let offset = ptr as usize - region.ptr as usize;
-        let size = region
-            .block_size(offset)
-            .ok_or(ExecError::BlockNotFound(ptr as usize))?;
-        let rw = region.rw.wrapping_add(offset);
-        Ok(Self::from_shared(
-            pool,
-            index,
-            CodeBlock { offset, size },
-            ptr.cast_mut(),
-            rw,
-        ))
-    }
-
     /// Returns a raw pointer to code memory at `offset`.
     ///
     /// # Panics
@@ -593,80 +453,58 @@ pub struct Entry<'a, F> {
     _signature: core::marker::PhantomData<F>,
 }
 
-impl<F: Copy> Entry<'_, F> {
-    /// Materializes the native function pointer for immediate use.
-    ///
-    /// The caller must select the ABI represented by `F` to match the emitted code.
-    pub fn get(&self) -> F {
-        // SAFETY: The entry is within an allocated mapped block; lifetime remains tied to memory.
-        unsafe {
-            let ptr = self.memory.ptr_at(self.offset);
-            core::mem::transmute_copy(&ptr)
-        }
-    }
-}
-
 impl Drop for CodeMemory {
     fn drop(&mut self) {
         if let Some(backing) = &self.backing {
             let mut allocator = backing
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let blocks = &mut allocator.blocks;
-            if let Some(region) = blocks[self.backing_index].as_mut() {
-                region.release(self.base_offset, self.capacity);
-            }
-            let empty_count = blocks
-                .iter()
-                .filter(|region| region.as_ref().is_some_and(|region| region.used == 0))
-                .count();
-            if empty_count > 1 && blocks[self.backing_index].is_some() {
-                blocks[self.backing_index] = None;
-            }
+            allocator.release_span(self.backing_index, self.base_offset, self.capacity);
         } else if !self.ptr.is_null() {
-            // SAFETY: self.ptr (and its RW alias self.rw, when distinct) were returned by mmap with
-            // capacity self.capacity and have not been unmapped.
-            // Port of asmjit `VirtMem::release_dual_mapping` (virtmem.cpp), OTP-29.1.1.
-            unsafe {
-                libc::munmap(self.ptr.cast(), self.capacity);
-                if self.rw != self.ptr {
-                    libc::munmap(self.rw.cast(), self.capacity);
-                }
-            }
+            self.unmap();
         }
     }
 }
 
-/// `VirtMem::protect_jit_memory`: this thread's access to the `MAP_JIT` region, read+write
-/// (`kReadWrite`) or read+execute (`kReadExecute`).
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:430-448 (protect_jit_memory in
-// beamasm_unseal_module / beamasm_seal_module), OTP-29.1.1.
-#[cfg(target_os = "macos")]
-fn protect_jit_memory(read_execute: bool) {
-    // SAFETY: only toggles the calling thread's MAP_JIT access mode.
-    unsafe {
-        libc::pthread_jit_write_protect_np(i32::from(read_execute));
+impl JitAllocator {
+    // Port of erts/emulator/asmjit/core/jitallocator.cpp (JitAllocator::query), OTP-29.1.1.
+    fn query(&self, rx: *const u8) -> Result<(usize, CodeBlock, *mut u8), ExecError> {
+        let (index, region) = self
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(index, region)| {
+                let region = region.as_ref()?;
+                let start = region.ptr as usize;
+                (start..start + region.capacity)
+                    .contains(&(rx as usize))
+                    .then_some((index, region))
+            })
+            .ok_or(ExecError::BlockNotFound(rx as usize))?;
+        let offset = rx as usize - region.ptr as usize;
+        let size = region
+            .block_size(offset)
+            .ok_or(ExecError::BlockNotFound(rx as usize))?;
+        Ok((
+            index,
+            CodeBlock { offset, size },
+            region.rw.wrapping_add(offset),
+        ))
     }
-}
 
-/// RAII guard toggling per-thread JIT write permissions on macOS.
-#[cfg(target_os = "macos")]
-struct JitWriteGuard;
-
-#[cfg(target_os = "macos")]
-impl JitWriteGuard {
-    // Port of erts/emulator/beam/jit/beam_jit_common.cpp:128, OTP-29.1.1
-    fn enter() -> Self {
-        protect_jit_memory(false);
-        Self
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for JitWriteGuard {
-    // Port of erts/emulator/beam/jit/beam_jit_main.cpp:447, OTP-29.1.1
-    fn drop(&mut self) {
-        protect_jit_memory(true);
+    // Port of erts/emulator/asmjit/core/jitallocator.cpp (JitAllocator::release), OTP-29.1.1.
+    fn release_span(&mut self, index: usize, offset: usize, size: usize) {
+        if let Some(region) = self.blocks[index].as_mut() {
+            region.release(offset, size);
+        }
+        let empty_count = self
+            .blocks
+            .iter()
+            .filter(|region| region.as_ref().is_some_and(|region| region.used == 0))
+            .count();
+        if empty_count > 1 && self.blocks[index].is_some() {
+            self.blocks[index] = None;
+        }
     }
 }
 
@@ -704,100 +542,6 @@ fn create_allocator(single_mapped: bool) -> Result<(JitAllocator, bool), ExecErr
     ))
 }
 
-/// One single-mapped anonymous RWX region of `size` bytes.
-// Port of asmjit `VirtMem::alloc` / `map_memory` (erts/emulator/asmjit/core/virtmem.cpp:857-905),
-// selected by erts/emulator/beam/jit/beam_jit_main.cpp:226-229 when `kUseDualMapping` is cleared.
-#[cfg(not(target_os = "macos"))]
-fn linux_single_mapping(size: usize) -> Result<(*mut u8, *mut u8), ExecError> {
-    // SAFETY: anonymous private RWX mapping requested with a page-aligned nonzero size.
-    unsafe {
-        let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        let p = libc::mmap(core::ptr::null_mut(), size, prot, flags, -1, 0);
-        if p == libc::MAP_FAILED {
-            return Err(ExecError::MmapFailed(std::io::Error::last_os_error()));
-        }
-        let ptr = p.cast::<u8>();
-        Ok((ptr, ptr))
-    }
-}
-
-/// The executable and writable views of one shared memory object of `size` bytes.
-// Port of asmjit `VirtMem::alloc_dual_mapping` / `alloc_dual_mapping_using_file` and
-// `AnonymousMemory::open` (erts/emulator/asmjit/core/virtmem.cpp), as selected by
-// erts/emulator/beam/jit/beam_jit_main.cpp (`JitAllocatorOptions::kUseDualMapping`), OTP-29.1.1.
-#[cfg(not(target_os = "macos"))]
-fn linux_dual_mapping(size: usize) -> Result<(*mut u8, *mut u8), ExecError> {
-    // SAFETY: memfd_create/ftruncate/mmap/close are called with a valid name, descriptor and
-    // size; every result is checked, and partial results are released on failure.
-    unsafe {
-        let name = c"vmem".as_ptr();
-        // MFD_EXEC (Linux 6.3+) marks the object executable under vm.memfd_noexec; older
-        // kernels reject the unknown flag with EINVAL (asmjit `get_mfd_exec_flag`).
-        let mut fd = libc::memfd_create(name, libc::MFD_CLOEXEC | libc::MFD_EXEC);
-        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
-            fd = libc::memfd_create(name, libc::MFD_CLOEXEC);
-        }
-        if fd < 0 {
-            return Err(ExecError::MmapFailed(std::io::Error::last_os_error()));
-        }
-        let mapped = (|| {
-            if libc::ftruncate(fd, size as libc::off_t) != 0 {
-                return Err(ExecError::MmapFailed(std::io::Error::last_os_error()));
-            }
-            let map = |prot| {
-                let p = libc::mmap(core::ptr::null_mut(), size, prot, libc::MAP_SHARED, fd, 0);
-                if p == libc::MAP_FAILED {
-                    Err(ExecError::MmapFailed(std::io::Error::last_os_error()))
-                } else {
-                    Ok(p.cast::<u8>())
-                }
-            };
-            let rx = map(libc::PROT_READ | libc::PROT_EXEC)?;
-            match map(libc::PROT_READ | libc::PROT_WRITE) {
-                Ok(rw) => Ok((rx, rw)),
-                Err(error) => {
-                    libc::munmap(rx.cast(), size);
-                    Err(error)
-                }
-            }
-        })();
-        // The mappings keep the memory object alive.
-        libc::close(fd);
-        mapped
-    }
-}
-
-/// Flushes the CPU instruction cache for the memory range `[ptr, ptr + len)`.
-#[cfg(target_os = "macos")]
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:459-460, OTP-29.1.1
-fn flush_icache(ptr: *mut u8, len: usize) {
-    // SAFETY: sys_icache_invalidate invalidates instruction cache across all cores on Apple Silicon.
-    unsafe {
-        sys_icache_invalidate(ptr.cast(), len);
-    }
-}
-
-/// Flushes the CPU instruction cache for the memory range `[ptr, ptr + len)`.
-#[cfg(not(target_os = "macos"))]
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:461-485, OTP-29.1.1
-fn flush_icache(ptr: *mut u8, len: usize) {
-    // On Linux / non-macOS systems, clear cache using libgcc / compiler-rt builtin __clear_cache.
-    // SAFETY: __clear_cache clears instruction cache for range [start, end).
-    unsafe {
-        let start = ptr.cast::<libc::c_void>();
-        let end = ptr.add(len).cast::<libc::c_void>();
-        __clear_cache(start, end);
-    }
-}
-
-/// Retrieves the system virtual memory page size in bytes.
-fn get_page_size() -> usize {
-    // SAFETY: sysconf(_SC_PAGESIZE) is safe to invoke on POSIX systems.
-    let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if sz > 0 { sz as usize } else { 4096 }
-}
-
 /// `beamasm_unseal_module`: the module's code becomes writable for this thread
 /// (`VirtMem::protect_jit_memory(kReadWrite)`; the `MAP_JIT` write toggle on macOS, nothing
 /// with the dual mapping of Linux).
@@ -808,7 +552,7 @@ pub fn beamasm_unseal_module(
     _size: usize,
 ) {
     #[cfg(target_os = "macos")]
-    protect_jit_memory(false);
+    raw::protect_jit_memory(false);
 }
 
 /// `beamasm_seal_module`: the module's code goes back to read+execute for this thread
@@ -816,32 +560,5 @@ pub fn beamasm_unseal_module(
 // Port of erts/emulator/beam/jit/beam_jit_main.cpp:440-448 (beamasm_seal_module), OTP-29.1.1.
 pub fn beamasm_seal_module(_executable_region: *const u8, _writable_region: *mut u8, _size: usize) {
     #[cfg(target_os = "macos")]
-    protect_jit_memory(true);
-}
-
-/// `beamasm_flush_icache(address, size)`: the instruction cache of the code written through
-/// the writable view is invalidated before the module is sealed.
-// Port of erts/emulator/beam/jit/beam_jit_main.cpp:450-485 (beamasm_flush_icache), OTP-29.1.1.
-pub fn beamasm_flush_icache(address: *const u8, size: usize) {
-    if size != 0 {
-        flush_icache(address.cast_mut(), size);
-    }
-}
-
-/// `sys_memcpy(erts_writable_code_ptr(inst, rx), bytes)`: a write to loaded code through the
-/// writable view `rw` of the executable address `rx`, without a lock, as erts does. The module
-/// is unsealed ([`beamasm_unseal_module`]) around the write, and its icache is flushed when it
-/// is sealed again.
-///
-/// # Safety
-/// `rx` and `rw` are the two views of the same `bytes.len()` bytes of a live span (see
-/// [`CodeMemory::into_raw`]) of an unsealed module, and no other thread writes the range
-/// meanwhile: the caller holds the code modification permission or the code load permission,
-/// as erts requires of every writer of loaded code.
-// Port of erts/emulator/beam/module.c:177-201 (erts_writable_code_ptr), OTP-29.1.1.
-pub unsafe fn write_code(rx: *const u8, rw: *mut u8, bytes: &[u8]) {
-    let _ = rx;
-    // SAFETY: the caller passes the writable view of `bytes.len()` live bytes of an unsealed
-    // module and excludes concurrent writers.
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), rw, bytes.len()) };
+    raw::protect_jit_memory(true);
 }

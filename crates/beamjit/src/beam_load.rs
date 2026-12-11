@@ -3,16 +3,15 @@
 //! selects the specific instruction and hands it directly to `beam_load_emit_op` of the JIT
 //! (jit/asm_load.c), which emits it into `stp->ba`.
 
-use crate::beam_asm::CompileError;
 use arinsal_beamops::{LoadCode, LoadCodeError, LoaderState, TeResult};
 
 /// `load_code(stp)`: the code of the module of `stp` (read from `input` by `beamfile_read`,
 /// prepared by `beam_load_prepare_emit`) emitted into `stp->ba`, one specific instruction at a
 /// time as the transformation engine produces them.
 // Port of erts/emulator/beam/beam_load.c:417-680 (load_code), OTP-29.1.1.
-pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), CompileError> {
+pub fn load_code(stp: &mut LoaderState, input: &[u8]) -> Result<(), LoadCodeError> {
     let mut lc = LoadCode::new(stp, input);
-    let result = (|| -> Result<(), CompileError> {
+    let result = (|| -> Result<(), LoadCodeError> {
         'get_next_instr: loop {
             lc.get_next_instr(stp)?;
             'do_transform: loop {

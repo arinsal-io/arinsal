@@ -55,7 +55,7 @@ fn fail_label(m: &BeamModuleAssembler, fail: ArgVal) -> Option<Label> {
     if index == 0 {
         None
     } else {
-        Some(m.resolve_beam_label(index as u32))
+        Some(m.resolve_beam_label(fail.r#as()))
     }
 }
 
@@ -77,7 +77,7 @@ fn emit_is_not_boxed_source(
 }
 
 fn arg_ref(arg: ArgVal) -> Mem {
-    get_arg_ref(arg, 8).expect("BEAM register operand")
+    get_arg_ref(arg, 8)
 }
 
 impl BeamGlobalAssembler {
@@ -317,27 +317,19 @@ impl BeamModuleAssembler {
     pub fn emit_bif_is_ge(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
         let both_small = self.always_small(lhs) && self.always_small(rhs);
         if both_small {
-            if let (
-                Some(lhs_ref),
-                ArgVal {
-                    ty: Type::Immediate,
-                    val: value,
-                },
-            ) = (get_arg_ref(lhs, 8), rhs)
+            if lhs.is_register()
+                && let Some(value) = rhs.as_immed()
                 && (value as i64 as i32) as i64 == value as i64
             {
+                let lhs_ref = get_arg_ref(lhs, 8);
                 self.asm.emit(|e| e.cmp_mi(lhs_ref, value as i64));
                 return self.emit_cond_to_bool(CondCode::L, dst);
             }
-            if let (
-                Some(rhs_ref),
-                ArgVal {
-                    ty: Type::Immediate,
-                    val: value,
-                },
-            ) = (get_arg_ref(rhs, 8), lhs)
+            if rhs.is_register()
+                && let Some(value) = lhs.as_immed()
                 && (value as i64 as i32) as i64 == value as i64
             {
+                let rhs_ref = get_arg_ref(rhs, 8);
                 self.asm.emit(|e| e.cmp_mi(rhs_ref, value as i64));
                 return self.emit_cond_to_bool(CondCode::G, dst);
             }

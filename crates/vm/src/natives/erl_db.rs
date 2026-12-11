@@ -9,8 +9,8 @@ use crate::bif_table::bif_args;
 use crate::db::IterSafety;
 use crate::db::match_spec::{MatchDialect, MatchProgram};
 use crate::db::{
-    DB_INFO, DB_READ, DB_WRITE, DbTable, EtsError, Heir, InsertListInfo, Protection, TableOptions,
-    TableType, TableWriteGuard, Tid, WriteConcurrency,
+    DB_INFO, DB_READ, DB_WRITE, DbTable, EtsError, Heir, HeirUpdate, InsertListInfo, Protection,
+    TableOptions, TableType, TableWriteGuard, Tid, WriteConcurrency,
 };
 use crate::erl_time_sup;
 use crate::natives::ets;
@@ -1820,7 +1820,7 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
         options
     };
     let mut protection = None;
-    let mut heir = None;
+    let mut heir = HeirUpdate::Unchanged;
     let cret: Result<(), EtsError> = 'parse: {
         while let Some((option, rest)) = ets::list_next(tail) {
             tail = rest;
@@ -1844,16 +1844,19 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
                     _ => break 'parse Err(EtsError::BadArg),
                 });
             } else if name == atoms::HEIR {
-                if heir.is_some() {
+                if !matches!(heir, HeirUpdate::Unchanged) {
                     break 'parse Err(EtsError::BadArg);
                 }
                 if tuple.arity() == 2 && value.as_atom() == Some(atoms::NONE) {
-                    heir = Some(None);
+                    heir = HeirUpdate::Clear;
                 } else if (2..=3).contains(&tuple.arity()) {
                     let Some(pid) = crate::Pid::from_term(value) else {
                         break 'parse Err(EtsError::BadArg);
                     };
-                    heir = Some(Some((pid, value, tuple.get(2))));
+                    heir = HeirUpdate::Set {
+                        pid,
+                        data: tuple.get(2).unwrap_or(Term::NON_VALUE),
+                    };
                 } else {
                     break 'parse Err(EtsError::BadArg);
                 }
@@ -1864,19 +1867,8 @@ pub(crate) extern "C" fn ets_setopts_2(c_p: *mut ProcessHeader, reg: *mut u64, _
         if tail != Term::NIL || ets::direct_caller(p.process()) != Some(tb.owner()) {
             break 'parse Err(EtsError::BadArg);
         }
-        let heir = heir.map(|heir| {
-            heir.and_then(|(pid, pid_term, data)| {
-                crate::erl_process::erts_scheduler()
-                    .heir_started_interval(pid)
-                    .map(|started_interval| Heir {
-                        pid: pid_term,
-                        data: data.unwrap_or(Term::atom(atoms::UNDEFINED)),
-                        transfer: data.is_some(),
-                        started_interval,
-                    })
-            })
-        });
-        tb.write_guard().set_access_options(protection, heir)
+        tb.write_guard().set_access_options(protection, heir);
+        Ok(())
     };
     db_unlock(tb);
     db_switch_cret(c_p, reg, cret.map(|()| Term::atom(atoms::TRUE)), BIF_IX)
@@ -2545,7 +2537,7 @@ fn ets_all_reply(
         .expect("ETS all reply tuple fits the message fragment");
     heap.resize_to_used(&mut reply);
     let recipient = request.take_recipient(esdp.no() - 1);
-    let _ = crate::erts_queue_system_message(
+    crate::erts_queue_system_message(
         esdp,
         &recipient,
         crate::process::Message::from_heap_block(reply, heap),

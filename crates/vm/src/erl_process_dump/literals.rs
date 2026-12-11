@@ -6,6 +6,7 @@ use super::erl_bits::erts_get_bitstring_ref;
 use super::erl_term::*;
 use super::heap_dump::{dump_externally, dump_float, dump_heap_bitstring, hashmap_print_head};
 use super::{DeepDump, dump_element, dump_element_nl, raw};
+use crate::erl_printf::{erts_print, erts_printf_buf};
 
 impl DeepDump {
     /// `init_literal_areas()`: the literal areas of the current and old code of every
@@ -68,7 +69,7 @@ impl DeepDump {
     /// dumped term reached, and every persistent term area.
     // Port of erts/emulator/beam/erl_process_dump.c (dump_literals), OTP-29.1.1.
     pub(super) fn dump_literals(&mut self, to: &mut impl std::io::Write) {
-        let _ = to.write_all(b"=literals\n");
+        erts_printf_buf(to, b"=literals\n");
         let mut area = arinsal_term::global_literal_iterate_area(None);
         while let Some((start, end)) = area {
             self.dump_module_literals(to, start, end);
@@ -89,12 +90,12 @@ impl DeepDump {
     /// `dump_persistent_terms(to, to_arg)`: `Key|Value` of every persistent term.
     // Port of erts/emulator/beam/erl_process_dump.c (dump_persistent_terms), OTP-29.1.1.
     pub(super) fn dump_persistent_terms(&self, to: &mut impl std::io::Write) {
-        let _ = to.write_all(b"=persistent_terms\n");
+        erts_printf_buf(to, b"=persistent_terms\n");
         for &area in self.persistent_areas.iter() {
             // `make_tuple(ap->start)`: the `{Key, Value}` tuple heads the area.
             let tuple = area + 2 * W;
             dump_element(to, raw::word(tuple + W));
-            let _ = to.write_all(b"|");
+            erts_printf_buf(to, b"|");
             dump_element_nl(to, raw::word(tuple + 2 * W));
         }
     }
@@ -114,23 +115,23 @@ impl DeepDump {
             let size = if w & 3 == 0 {
                 // TAG_PRIMARY_HEADER
                 let term = htop as u64 | 2;
-                let _ = write!(to, "{htop:X}:");
+                erts_print!(to, "{htop:X}:");
                 if w & TAG_HEADER_MASK == 0 {
                     let arity = (w >> HEADER_ARITY_OFFS) as usize;
-                    let _ = write!(to, "t{arity:X}:");
+                    erts_print!(to, "t{arity:X}:");
                     for i in 1..=arity {
                         dump_element(to, raw::word(htop + i * W));
                         if i < arity {
-                            let _ = to.write_all(b",");
+                            erts_printf_buf(to, b",");
                         }
                     }
-                    let _ = to.write_all(b"\n");
+                    erts_printf_buf(to, b"\n");
                 } else if w == HEADER_FLONUM {
                     dump_float(to, raw::word(htop + W));
                 } else if w & (TAG_HEADER_MASK - BIG_SIGN_BIT) == TAG_HEADER_POS_BIG {
-                    let _ = to.write_all(b"B");
-                    let _ = to.write_all(&crate::erl_printf::printf_t(raw::term(term), -1));
-                    let _ = to.write_all(b"\n");
+                    erts_printf_buf(to, b"B");
+                    erts_printf_buf(to, &crate::erl_printf::printf_t(raw::term(term), -1));
+                    erts_printf_buf(to, b"\n");
                 } else if w & BITSTRING_TAG_MASK == TAG_HEADER_HEAP_BITS {
                     let bits = erts_get_bitstring_ref(term);
                     match bits.br {
@@ -143,30 +144,30 @@ impl DeepDump {
                     if is_flatmap_header(w) {
                         let map_size = raw::word(htop + W) as usize;
                         let values = htop + 3 * W;
-                        let _ = write!(to, "Mf{map_size:X}:");
+                        erts_print!(to, "Mf{map_size:X}:");
                         dump_element(to, raw::word(htop + 2 * W));
-                        let _ = to.write_all(b":");
+                        erts_printf_buf(to, b":");
                         for i in 0..map_size {
                             dump_element(to, raw::word(values + i * W));
                             if i + 1 < map_size {
-                                let _ = to.write_all(b",");
+                                erts_printf_buf(to, b",");
                             }
                         }
-                        let _ = to.write_all(b"\n");
+                        erts_printf_buf(to, b"\n");
                     } else {
                         let (nodes, sz) = hashmap_print_head(to, htop, w);
                         for i in 0..sz {
                             dump_element(to, raw::word(nodes + i * W));
                             if i + 1 < sz {
-                                let _ = to.write_all(b",");
+                                erts_printf_buf(to, b",");
                             }
                         }
-                        let _ = to.write_all(b"\n");
+                        erts_printf_buf(to, b"\n");
                     }
                 } else {
                     // "Dump everything else in the external format".
                     dump_externally(to, term);
-                    let _ = to.write_all(b"\n");
+                    erts_printf_buf(to, b"\n");
                 }
 
                 let mut sz = 1 + header_arity(w);
@@ -183,11 +184,11 @@ impl DeepDump {
                 }
                 sz
             } else {
-                let _ = write!(to, "{htop:X}:l");
+                erts_print!(to, "{htop:X}:l");
                 dump_element(to, raw::word(htop));
-                let _ = to.write_all(b"|");
+                erts_printf_buf(to, b"|");
                 dump_element(to, raw::word(htop + W));
-                let _ = to.write_all(b"\n");
+                erts_printf_buf(to, b"\n");
                 2
             };
             htop += size * W;

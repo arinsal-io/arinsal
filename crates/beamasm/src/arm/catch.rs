@@ -52,7 +52,6 @@ impl BeamModuleAssembler {
             unreachable!("catch tag destination must be a Y register")
         };
         let offset = slot.checked_mul(8).expect("catch Y offset overflow");
-        let code_label = self.label(handler.val as u32);
 
         // Port of erts/emulator/beam/jit/arm/instr_common.cpp:2855-2862, OTP-29.1.1.
         self.code.emit(|e| {
@@ -61,7 +60,7 @@ impl BeamModuleAssembler {
             e.str_uoff(TMP, C_P, process::CATCHES as u32)
         });
         let patch_offset = self.code.offset();
-        self.add_catch_patch(patch_offset, code_label);
+        self.add_catch_patch(patch_offset, handler);
         self.code.emit(|e| {
             e.movz(Gpr::w(9), u16::MAX, 0)?;
             e.movk(Gpr::w(9), u16::MAX, 16)?;

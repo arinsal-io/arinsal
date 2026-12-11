@@ -14,6 +14,7 @@ use arinsal_alloc::{ALLOCATOR_COUNT, AM_SYSTEM_ATOM_INDEX, DdStatus};
 use arinsal_vm::nif_test_support::{
     run_on_scheduler, start_test_schedulers, wait_for_thread_progress,
 };
+use similar_asserts::assert_eq;
 use std::sync::Arc;
 
 /// Normal schedulers of the test runtime (`+S 3`): scheduler `n` owns instance `n`.
@@ -74,7 +75,7 @@ fn carrier_frees(info: &AllocatorInfo) -> u64 {
 fn owner_pass(allocators: &Arc<ThreadSpecificAllocators>, ix: usize) -> DdStatus {
     on(allocators, ix, move |a| {
         let mut status = DdStatus::default();
-        a.handle_owner_work(ix, &mut status).unwrap();
+        a.handle_owner_work(ix, &mut status);
         status
     })
 }
@@ -103,7 +104,7 @@ fn call_counters_are_reported_as_erts_giga_pairs() {
         let before = a.info(1, false).calls;
         let blocks: Vec<_> = (0..1001).map(|_| a.alloc(64).unwrap()).collect();
         for block in blocks {
-            a.free(block).unwrap();
+            a.free(block);
         }
         let after = a.info(1, false).calls;
         (before, after)
@@ -180,7 +181,7 @@ fn abandon_decision_from_counters_pools_and_fetches_carriers() {
                 let at = (next() as usize) % live.len();
                 let victim = live.swap_remove(at);
                 let before = pooled(&a.info(1, false));
-                a.free(victim).unwrap();
+                a.free(victim);
                 let after = pooled(&a.info(1, false));
                 if after == before {
                     plain_frees += 1;
@@ -191,7 +192,7 @@ fn abandon_decision_from_counters_pools_and_fetches_carriers() {
         }
         let fetches = a.info(1, false).mbcs_pool.unwrap().fetch;
         for allocation in live {
-            a.free(allocation).unwrap();
+            a.free(allocation);
         }
         (abandoned, plain_frees, fetches, pooled(&a.info(1, false)))
     });
@@ -218,7 +219,7 @@ fn abandon_check_bench() {
         let mut kept = Vec::new();
         for (index, allocation) in blocks.into_iter().enumerate() {
             if index % 4 == 1 && carrier_of(payload(a, allocation)) != main {
-                a.free(allocation).unwrap();
+                a.free(allocation);
             } else {
                 kept.push(allocation);
             }
@@ -234,7 +235,7 @@ fn abandon_check_bench() {
         let started = std::time::Instant::now();
         for _ in 0..cycles {
             let allocation = a.alloc(100).unwrap();
-            a.free(allocation).unwrap();
+            a.free(allocation);
         }
         let nanos = started.elapsed().as_nanos() as f64;
         let info = a.info(1, false);
@@ -246,7 +247,7 @@ fn abandon_check_bench() {
     );
     on(&allocators, 1, move |a| {
         for block in blocks {
-            a.free(block).unwrap();
+            a.free(block);
         }
     });
 }
@@ -271,7 +272,7 @@ fn abandon_second_carrier(allocators: &Arc<ThreadSpecificAllocators>) -> Vec<Ins
     on(allocators, 1, |a| {
         let mut blocks: Vec<_> = (0..150).map(|_| a.alloc(4096).unwrap()).collect();
         while pooled(&a.info(1, false)) == 0 {
-            a.free(blocks.pop().unwrap()).unwrap();
+            a.free(blocks.pop().unwrap());
         }
         blocks
     })
@@ -308,11 +309,11 @@ fn ablk_to_mbc_recovers_carrier_across_multi_unit_mbc_and_sbc() {
         let crr = erts_alcu_test(0x00d, 0, blk);
         similar_asserts::assert_eq!(crr_owner(crr), (one, 0));
         assert!(erts_alcu_test(0x001, blk, 0) >= 300 * 1024);
-        a.free(sbc).unwrap();
+        a.free(sbc);
         // Free from the end until the second carrier is abandoned into the pool.
         let mut blocks = blocks;
         while pooled(&a.info(1, false)) == 0 {
-            a.free(blocks.pop().unwrap()).unwrap();
+            a.free(blocks.pop().unwrap());
         }
         blocks
     });
@@ -343,12 +344,12 @@ fn ablk_to_mbc_recovers_carrier_across_multi_unit_mbc_and_sbc() {
     // `crr->allctr` names origin 1 with IN_POOL and HOMECOMING.
     wait_for_thread_progress();
     let last_filler = on(&allocators, 2, move |a| {
-        a.free(big).unwrap();
-        a.free(occupy).unwrap();
+        a.free(big);
+        a.free(occupy);
         let mut fillers = fillers;
         let last = fillers.pop().unwrap();
         for filler in fillers {
-            a.free(filler).unwrap();
+            a.free(filler);
         }
         last
     });
@@ -362,10 +363,10 @@ fn ablk_to_mbc_recovers_carrier_across_multi_unit_mbc_and_sbc() {
     similar_asserts::assert_eq!(crr_owner(survivor_crr), (one, CRR_ALCTR_FLG_IN_POOL));
     // The origin frees its blocks in place: the emptied carrier leaves the pool.
     let left = on(&allocators, 1, move |a| {
-        a.free(survivor).unwrap();
-        a.free(last_filler).unwrap();
+        a.free(survivor);
+        a.free(last_filler);
         for block in blocks {
-            a.free(block).unwrap();
+            a.free(block);
         }
         pooled(&a.info(1, false))
     });
@@ -385,7 +386,7 @@ fn emptied_pooled_carrier_waits_on_dc_list_for_thread_progress() {
     let (calls, status) = on(&allocators, 1, move |a| {
         let calls = carrier_frees(&a.info(1, false));
         for block in in_pool {
-            a.free(block).unwrap();
+            a.free(block);
         }
         let info = a.info(1, false);
         similar_asserts::assert_eq!(pooled(&info), 0);
@@ -393,10 +394,10 @@ fn emptied_pooled_carrier_waits_on_dc_list_for_thread_progress() {
         // A miss in the free blocks takes it back from dc_list.
         let big = a.alloc(200 * 1024).unwrap();
         similar_asserts::assert_eq!(carrier_of(payload(a, big)), carrier);
-        a.free(big).unwrap();
+        a.free(big);
         similar_asserts::assert_eq!(carrier_frees(&a.info(1, false)), calls);
         let mut status = DdStatus::default();
-        a.handle_owner_work(1, &mut status).unwrap();
+        a.handle_owner_work(1, &mut status);
         (calls, status)
     });
     // The pending carrier asks for thread progress before it is released.
@@ -413,7 +414,7 @@ fn emptied_pooled_carrier_waits_on_dc_list_for_thread_progress() {
     );
     on(&allocators, 1, move |a| {
         for block in home {
-            a.free(block).unwrap();
+            a.free(block);
         }
     });
 }
@@ -439,11 +440,11 @@ fn carrier_emptied_by_another_instance_is_sent_home_and_released() {
         let big = a.alloc(100 * 1024).unwrap();
         similar_asserts::assert_eq!(carrier_of(payload(a, big)), carrier);
         let fetches = a.info(2, false).mbcs_pool.unwrap().fetch;
-        a.free(big).unwrap();
+        a.free(big);
         for block in in_pool {
-            a.free(block).unwrap();
+            a.free(block);
         }
-        a.free(occupy).unwrap();
+        a.free(occupy);
         fetches
     });
     similar_asserts::assert_eq!(fetches, 1);
@@ -461,7 +462,7 @@ fn carrier_emptied_by_another_instance_is_sent_home_and_released() {
     );
     on(&allocators, 1, move |a| {
         for block in home {
-            a.free(block).unwrap();
+            a.free(block);
         }
     });
 }
@@ -563,8 +564,8 @@ fn set_alloc_tag_and_scan_match_erts() {
     assert!(scanned.iter().any(|&(_, _, _, size)| size >= 8192));
 
     on_static(allocators, move |a| {
-        a.free(small).unwrap();
-        a.free(sbc).unwrap();
+        a.free(small);
+        a.free(sbc);
     });
     let mut scan = BlockscanState::dispatch(allocators, 1).unwrap();
     let mut after_free = 0;
@@ -624,7 +625,7 @@ fn blockscan_yielding_cursor_survives_interleaved_alloc_free_and_abort() {
                 if sbc_ticks == 1 {
                     let freed = sbc_blocks.remove(0);
                     extra_sbc = Some(on_instance_zero(allocators, |a| {
-                        a.free(freed).unwrap();
+                        a.free(freed);
                         a.alloc(8192).unwrap()
                     }));
                 }
@@ -657,7 +658,7 @@ fn blockscan_yielding_cursor_survives_interleaved_alloc_free_and_abort() {
 
     on_instance_zero(allocators, |a| {
         for block in mbc_blocks.into_iter().chain(sbc_blocks).chain(extra_sbc) {
-            a.free(block).unwrap();
+            a.free(block);
         }
         similar_asserts::assert_eq!(
             a.info(0, false).mbcs.blocks_no() + a.info(0, false).sbcs.blocks_no(),
@@ -706,7 +707,7 @@ fn blockscan_carrier_info_reports_mbc_sbc_free_hist_and_yielding_abort() {
         let mut kept = Vec::new();
         for (i, block) in blocks.into_iter().enumerate() {
             if i % 2 == 0 {
-                a.free(block).unwrap();
+                a.free(block);
             } else {
                 kept.push(block);
             }
@@ -772,7 +773,7 @@ fn blockscan_carrier_info_reports_mbc_sbc_free_hist_and_yielding_abort() {
 
     on_instance_zero(allocators, |a| {
         for block in sbc_blocks.into_iter().chain(kept) {
-            a.free(block).unwrap();
+            a.free(block);
         }
         similar_asserts::assert_eq!(
             a.info(0, false).mbcs.blocks_no() + a.info(0, false).sbcs.blocks_no(),
@@ -806,7 +807,7 @@ fn carrier_pool_test_ops_insert_find_and_delete_a_carrier() {
         steps.push(erts_alcu_test(0x023, one, 0));
         erts_alcu_test(0x01d, one, crr);
         for block in blocks {
-            a.free(block).unwrap();
+            a.free(block);
         }
         steps
     });

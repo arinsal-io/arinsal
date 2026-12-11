@@ -225,17 +225,11 @@ impl Message {
             0
         };
         let mut state = receiver.proc_state().load(Ordering::Relaxed);
-        if let Some(mut on_heap) =
+        if let Some((mut on_heap, mut mp)) =
             erts_alloc_message_heap_state(receiver, current, &mut state, words)
         {
-            let (heap, psd) = on_heap.heap_psd();
-            let mp = MessageHeapBuilder::with_process_heap(heap, words, |hp| {
-                let mut mp = crate::erts_alloc_message(0);
-                crate::trace_bp::adjust_memory_break(psd, -(words as i64));
-                mp.message_words_mut().term = build(hp);
-                mp.set_from(from);
-                mp
-            });
+            mp.message_words_mut().term = on_heap.build(words, build);
+            mp.set_from(from);
             queue(mp, crate::ERTS_PROC_LOCK_MAIN);
             drop(on_heap);
             return;
@@ -266,22 +260,14 @@ impl Message {
             receiver.proc_state().load(Ordering::Relaxed)
         });
         if let Some(receiver) = receiver
-            && let Some(mut on_heap) =
+            && let Some((mut on_heap, mut mp)) =
                 erts_alloc_message_heap_state(receiver, None, &mut state, words)
         {
-            let (heap, psd) = on_heap.heap_psd();
-            let mark = heap.factory_mark();
-            let mp = MessageHeapBuilder::with_process_factory(heap, words, |hp| {
-                let mut mp = crate::erts_alloc_message(0);
-                crate::trace_bp::adjust_memory_break(psd, -(words as i64));
-                mp.message_words_mut().term = build(hp)?;
-                mp.set_from(from);
-                Some(mp)
-            });
-            let Some(mp) = mp else {
-                heap.factory_undo(mark);
+            let Some(term) = on_heap.build_factory(words, build) else {
                 return false;
             };
+            mp.message_words_mut().term = term;
+            mp.set_from(from);
             queue(mp, crate::ERTS_PROC_LOCK_MAIN);
             drop(on_heap);
             return true;
@@ -494,11 +480,8 @@ pub(crate) fn erts_try_alloc_message_on_heap(c_p: &Process, state: u32, sz: usiz
 }
 
 /// Test the available space and GC state of a MAIN-locked recipient's heap.
-fn erts_try_alloc_message_on_heap_fields(
-    heap: &arinsal_term::ProcessHeap,
-    state: u32,
-    sz: usize,
-) -> bool {
+// Port of erts/emulator/beam/erl_message.c:638-641 (erts_try_alloc_message_on_heap), OTP-29.1.1.
+fn erts_try_alloc_message_on_heap_fields(heap: &ProcessHeap, state: u32, sz: usize) -> bool {
     use crate::psflg;
     state & (psflg::OFF_HEAP_MSGQ | psflg::VOLATILE_HEAP) == 0
         && heap.gc_enabled()

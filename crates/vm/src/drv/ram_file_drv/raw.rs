@@ -4,8 +4,10 @@ use std::ffi::c_char;
 use std::ptr;
 
 use crate::drv::{
-    DrvData, DrvPortPtr, binary, exports::driver_output2, exports_lib::driver_output_binary, mem,
+    DrvData, DrvPortPtr, ERL_DRV_ERROR_ERRNO, binary, exports::driver_output2,
+    exports_lib::driver_output_binary, mem,
 };
+use arinsal_alloc::typed::ErtsAlcType;
 
 use super::{
     RAM_FILE_GET, RAM_FILE_PREAD, RAM_FILE_READ, RAM_FILE_RESP_DATA, RamFile, command_file,
@@ -19,19 +21,26 @@ pub(crate) extern "C" fn rfile_start(
     _command: *mut c_char,
     _opts: *mut std::ffi::c_void,
 ) -> DrvData {
-    mem::new_handle(RamFile {
-        port,
-        flags: 0,
-        buffer: Vec::new(),
-        position: 0,
-        end: 0,
-    })
-    .cast()
+    let data = mem::drv_data_alloc(
+        ErtsAlcType::DRV,
+        RamFile {
+            port,
+            flags: 0,
+            buffer: Vec::new(),
+            position: 0,
+            end: 0,
+        },
+    );
+    if data.is_null() {
+        crate::sys_unix::set_errno(libc::ENOMEM);
+        return ERL_DRV_ERROR_ERRNO;
+    }
+    data
 }
 
 // Port of ram_file_drv.c (rfile_stop): release the file and its backing buffer.
 pub(crate) extern "C" fn rfile_stop(data: DrvData) {
-    mem::free_handle(data.cast::<RamFile>());
+    mem::drv_data_free::<RamFile>(ErtsAlcType::DRV, data);
 }
 
 // Port of ram_file_drv.c (rfile_command): the driver lock serializes access to drv_data.

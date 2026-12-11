@@ -5,7 +5,7 @@ use super::beam_asm::{
     NUM_REGISTER_BACKED_XREGS, NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP, TMP1, is_register_backed,
 };
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::Type;
+use crate::common::args::{ArgLabel, ArgLiteral, ArgWord, ArgXRegister, ArgYRegister, Type};
 pub use crate::common::beam_code::BeamCodeHeader;
 use crate::common::types::{ArgType, BeamModuleAssemblerCommon, StdUnorderedMap};
 use crate::common::{args::REG_MASK, process};
@@ -125,9 +125,8 @@ pub struct BeamModuleAssembler {
     /// `ga`: the address of every global fragment (`ga->get_<fragment>()`), indexed by
     /// [`GlobalLabels`].
     ga: Vec<Option<usize>>,
-    /// `rawLabels`: the assembler label of every BEAM label `1..num_labels`, indexed by the
-    /// label; slot 0 is never created by the constructor and stays a default `Label()`.
-    raw_labels: Vec<Label>,
+    /// `rawLabels`: assembler labels keyed by BEAM label number.
+    raw_labels: StdUnorderedMap<u32, Label>,
     /// Arity of the function being emitted: the live X registers at its `i_test_yield`.
     function_arity: u8,
     /// Whether this host can execute AArch64 Large System Extension atomics.
@@ -186,6 +185,13 @@ struct Placed {
     literal_relocations: Vec<usize>,
     /// Byte offset from the base of each named `.rodata` section, by label.
     sections: Vec<(&'static str, usize)>,
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "no entry found for key")]
+fn resolve_beam_label_rejects_a_missing_key() {
+    BeamModuleAssembler::blank().resolve_beam_label(ArgLabel::new(1));
 }
 
 /// One entry of the module's dispatch table: a thunk that jumps to a process-wide fragment.
@@ -341,9 +347,8 @@ impl BeamModuleAssembler {
                 val: word,
             } => Some(word),
             ArgVal {
-                ty: Type::Literal,
-                val: index,
-            } => Some(self.beamfile_get_literal(index as i64)),
+                ty: Type::Literal, ..
+            } => Some(self.beamfile_get_literal(value.r#as::<ArgLiteral>().get())),
             _ => None,
         }
     }
@@ -366,37 +371,22 @@ impl BeamModuleAssembler {
         }
         let mut words = Vec::with_capacity(args.len());
         for arg in args {
-            words.push(match *arg {
-                ArgVal {
-                    ty: Type::XReg,
-                    val,
-                } => Word::Value(
-                    ((val & u64::from(crate::common::args::REG_MASK)) << LOADER_TAG_SIZE)
-                        | LOADER_X_REG,
+            words.push(match arg.ty {
+                Type::XReg => Word::Value(
+                    (u64::from(arg.r#as::<ArgXRegister>().get()) << LOADER_TAG_SIZE) | LOADER_X_REG,
                 ),
-                ArgVal {
-                    ty: Type::YReg,
-                    val,
-                } => Word::Value(
-                    ((val & u64::from(crate::common::args::REG_MASK)) << LOADER_TAG_SIZE)
-                        | LOADER_Y_REG,
+                Type::YReg => Word::Value(
+                    (u64::from(arg.r#as::<ArgYRegister>().get()) << LOADER_TAG_SIZE) | LOADER_Y_REG,
                 ),
-                ArgVal {
-                    ty: Type::Literal,
-                    val: index,
-                } => Word::Literal(index as i64),
-                ArgVal {
-                    ty: Type::Label,
-                    val: id,
-                } => Word::Label(self.label(id as u32)),
-                ArgVal {
-                    ty: Type::Immediate,
-                    val: word,
-                }
-                | ArgVal {
-                    ty: Type::Word,
-                    val: word,
-                } => Word::Value(word),
+                Type::Literal => Word::Literal(arg.r#as::<ArgLiteral>().get()),
+                Type::Label => Word::Label(
+                    *self
+                        .raw_labels
+                        .entry(arg.r#as::<ArgLabel>().get())
+                        .or_default(),
+                ),
+                Type::Immediate => Word::Value(arg.val),
+                Type::Word => Word::Value(arg.r#as::<ArgWord>().get()),
                 _ => unreachable!("vararg rodata operand"),
             });
         }
@@ -509,7 +499,7 @@ impl BeamModuleAssembler {
         if let Some(path) = logger_file {
             this.set_logger_file(path);
         }
-        this.raw_labels.reserve(num_labels as usize);
+        this.raw_labels.reserve(num_labels as usize + 1);
         if this.has_logger() {
             // The named labels of the file sorted on the label id (`std::qsort(entries, ...)`).
             let mut named = if beam.is_null() {
@@ -526,15 +516,15 @@ impl BeamModuleAssembler {
                 };
                 let label = this.code.new_named_label(name);
                 this.code.mark_beam_label(label);
-                this.raw_labels.push(label);
+                this.raw_labels.insert(i, label);
             }
         } else {
             // `rawLabels.emplace(i, a.new_label())`; every BEAM label is a veneer target
             // (`resolve_beam_label`).
-            for _ in 1..num_labels {
+            for i in 1..num_labels {
                 let label = this.code.new_label();
                 this.code.mark_beam_label(label);
-                this.raw_labels.push(label);
+                this.raw_labels.insert(i, label);
             }
         }
         if !beam.is_null() {
@@ -544,7 +534,7 @@ impl BeamModuleAssembler {
                 let trampoline = if lambda.num_free > 0 {
                     this.code.new_label()
                 } else {
-                    this.raw_labels[lambda.label as usize]
+                    this.raw_labels[&(lambda.label as u32)]
                 };
                 this.lambdas.entry(index as u32).or_default().trampoline = trampoline;
             }
@@ -570,7 +560,7 @@ impl BeamModuleAssembler {
             ga: Vec::new(),
             code_label_patches: Vec::new(),
             reg_cache: crate::regcache::RegCache::new(SCHEDULER_REGS, E),
-            raw_labels: vec![Label::default()],
+            raw_labels: StdUnorderedMap::default(),
             function_arity: 0,
             coverage_lse: has_lse_at_runtime(),
             catch_patches: Vec::new(),
@@ -697,14 +687,11 @@ impl BeamModuleAssembler {
         self.code.offset()
     }
 
-    /// `rawLabels[id]`: a label the constructor did not create reads as a default `Label()`,
-    /// whose use goes to the error handler.
+    /// `rawLabels.at(Lbl.get())` before the code buffer resolves branch reach.
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:650-661, OTP-29.1.1.
     #[inline]
-    pub(super) fn label(&self, id: u32) -> Label {
-        self.raw_labels
-            .get(id as usize)
-            .copied()
-            .unwrap_or_default()
+    pub(super) fn resolve_beam_label(&self, label: ArgLabel) -> Label {
+        self.raw_labels[&label.get()]
     }
 
     /// `lambdas[id].trampoline`.
@@ -712,7 +699,10 @@ impl BeamModuleAssembler {
         self.lambdas[&id].trampoline
     }
 
-    pub(super) fn add_catch_patch(&mut self, offset: usize, handler: Label) {
+    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:959-961, OTP-29.1.1.
+    pub(super) fn add_catch_patch(&mut self, offset: usize, handler: ArgVal) {
+        debug_assert!(handler.is_catch());
+        let handler = *self.raw_labels.entry(handler.val as u32).or_default();
         self.catch_patches.push((offset, handler));
     }
 
@@ -739,8 +729,8 @@ impl BeamModuleAssembler {
     /// Binds a BEAM label at the current offset.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:541-548 (emit_label), OTP-29.1.1.
     pub fn emit_label(&mut self, label: ArgVal) {
-        let id = label.val as u32;
-        let label = self.label(id);
+        let id = label.r#as::<ArgLabel>().get();
+        let label = *self.raw_labels.entry(id).or_default();
         self.code.bind(label);
         self.current_label = id;
     }
@@ -758,14 +748,14 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:550-554 (emit_aligned_label),
     // OTP-29.1.1.
     pub fn emit_aligned_label(&mut self, label: ArgVal, alignment: ArgVal) {
-        self.align_code(alignment.val as usize);
-        self.emit_i_entry_label(label.val as u32)
+        self.align_code(alignment.r#as::<ArgWord>().get() as usize);
+        self.emit_i_entry_label(label.r#as::<ArgLabel>().get())
     }
 
     /// Binds the aligned entry label without changing the owning function label.
     // Port of erts/emulator/beam/jit/arm/ops.tab:925-936, OTP-29.1.1.
     pub fn emit_i_entry_label(&mut self, id: u32) {
-        let label = self.label(id);
+        let label = *self.raw_labels.entry(id).or_default();
         self.code.bind(label);
         self.current_label = id;
         self.entry_label = Some(label);
@@ -1013,7 +1003,7 @@ impl BeamModuleAssembler {
     /// Emits a direct local call with an Erlang continuation on the stack.
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:71-74, OTP-29.1.1
     pub fn call(&mut self, target: u32) {
-        let target_label = self.label(target);
+        let target_label = self.resolve_beam_label(ArgLabel::new(target));
         self.code.bl(target_label);
     }
 
@@ -1067,7 +1057,7 @@ impl BeamModuleAssembler {
     // `a.b(resolve_beam_label(CallTarget, disp128MB)); mark_unreachable();` of
     // instr_call.cpp:95-96,108-109 (emit_move_call_last).
     fn branch_to_label(&mut self, target: u32) {
-        let target = self.label(target);
+        let target = self.resolve_beam_label(ArgLabel::new(target));
         self.code.b(target);
         self.code.mark_unreachable();
     }
@@ -1243,7 +1233,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp:118-123, OTP-29.1.1
     pub fn call_only(&mut self, target: u32) {
         self.emit_leave_frame();
-        let target = self.label(target);
+        let target = self.resolve_beam_label(ArgLabel::new(target));
         self.code.b(target);
         self.code.mark_unreachable();
     }
@@ -1251,7 +1241,7 @@ impl BeamModuleAssembler {
     /// Emits an unconditional local branch without changing frame or reduction state.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1127-1129, OTP-29.1.1
     pub fn jump(&mut self, target: u32) {
-        let target = self.label(target);
+        let target = self.resolve_beam_label(ArgLabel::new(target));
         self.code.b(target);
         self.code.mark_unreachable();
     }
@@ -1266,14 +1256,14 @@ impl BeamModuleAssembler {
             unreachable!("CBZ requires X register")
         };
         debug_assert!(index < 6, "X register index must be below 6");
-        let label = self.label(target);
+        let label = self.resolve_beam_label(ArgLabel::new(target));
         self.code.cbz(XREGS[index as usize], label);
     }
 
     /// Branches to a module label when the supplied hardware register is zero.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1127-1129, OTP-29.1.1.
     pub fn branch_if_zero_register(&mut self, reg: Gpr, target: u32) {
-        let label = self.label(target);
+        let label = self.resolve_beam_label(ArgLabel::new(target));
         self.code.cbz(reg, label);
     }
 
@@ -1282,7 +1272,7 @@ impl BeamModuleAssembler {
     /// Comparison guards use x10 for their predicate so their X-register
     /// operands remain available on the failure edge.
     pub fn branch_if_guard_false(&mut self, target: u32) {
-        let label = self.label(target);
+        let label = self.resolve_beam_label(ArgLabel::new(target));
         self.code.cbz(Gpr::x(10), label);
     }
 
@@ -1950,10 +1940,9 @@ impl BeamModuleAssembler {
                 scratch
             }
             ArgVal {
-                ty: Type::Label,
-                val: id,
+                ty: Type::Label, ..
             } => {
-                let label = self.label(id as u32);
+                let label = self.resolve_beam_label(src.r#as());
                 self.code.adr(scratch, label);
                 scratch
             }
@@ -1970,7 +1959,7 @@ impl BeamModuleAssembler {
     /// `fail` is a label.
     pub(super) fn emit_guard_fail(&mut self, fail: u32, mfa: usize) {
         if fail != 0 {
-            let label = self.label(fail);
+            let label = self.resolve_beam_label(ArgLabel::new(fail));
             self.code.b(label);
             return;
         }
@@ -2373,7 +2362,7 @@ impl BeamModuleAssembler {
     /// `getCode(BeamLabel)`: the executable address of a BEAM label after codegen.
     // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:74-77 (getCode), OTP-29.1.1.
     pub fn get_code(&self, label: u32) -> Option<usize> {
-        let label = *self.raw_labels.get(label as usize)?;
+        let label = *self.raw_labels.get(&label)?;
         let placed = self.placed.as_ref()?;
         Some(placed.base + *placed.labels.get(&label)?)
     }

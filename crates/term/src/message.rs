@@ -24,7 +24,7 @@ use crate::heap::{ErlOffHeap, HeapAlloc, link_magic_thing, link_node_thing, stor
 pub use crate::raw::heap_frag::ErlHeapFragment as HeapFragment;
 use crate::raw::heap_frag::{HeapFrag, MbufList};
 use crate::{Node, Term};
-use arinsal_alloc::typed::ErtsAlcType;
+use arinsal_alloc::typed::{ErtsAlcType, erts_alloc_enomem};
 use std::num::NonZeroUsize;
 
 /// The tag word of a signal node (`ErtsSignalCommon.tag`) and its parts.
@@ -744,16 +744,19 @@ impl<T: SignalHost> OwnedSignal<T> {
     }
 
     /// One block for a node: a `MSG_REF` block from the message reference pool for a message
-    /// without a fragment (`message_ref_alloc`), else an `ERTS_ALC_T_MSG` block.
+    /// without a fragment (`message_ref_alloc`), else an `ERTS_ALC_T_MSG` block. Exhaustion
+    /// ends the node as `erts_alloc` does (`erts_alloc_n_enomem` of the block's type).
+    // Port of erts/emulator/beam/erl_alloc.h (erts_alloc), OTP-29.1.1.
     #[inline(always)]
     fn alloc_node(layout: Layout, message_ref: bool) -> NonNull<SignalNode<T>> {
+        let size = layout.size();
         let block = if message_ref && T::MESSAGE_REF {
-            arinsal_alloc::typed::msg_ref_alloc(layout.size()).map(|block| block.as_non_null())
+            arinsal_alloc::typed::msg_ref_alloc(size)
+                .map(|block| block.as_non_null())
+                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::MSG_REF, size))
         } else {
-            arinsal_alloc::typed::msg_alloc(layout.size())
-        };
-        let Ok(block) = block else {
-            std::alloc::handle_alloc_error(layout)
+            arinsal_alloc::typed::msg_alloc(size)
+                .unwrap_or_else(|_| erts_alloc_enomem(ErtsAlcType::MSG, size))
         };
         block.cast::<SignalNode<T>>()
     }

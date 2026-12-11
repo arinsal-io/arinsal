@@ -17,7 +17,7 @@ use super::beam_asm::register::{
 };
 use super::beam_asm::{
     BeamAssembler, CpuFeature, Distance, TAG_PRIMARY_BOXED, Update, emit_boxed_val,
-    get_scheduler_reg_ref, get_x_ref, process, tmp_mem_q,
+    get_scheduler_reg_ref, get_x_ref_at, process, tmp_mem_q,
 };
 use super::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
 use super::beam_asm_module::{BeamModuleAssembler, arg_label, arg_word};
@@ -32,7 +32,7 @@ pub use super::rt::{
     erts_bs_put_integer_le, erts_bs_put_string, erts_bs_put_utf16, erts_bs_start_match_3,
     erts_build_sub_bitstring, erts_cmp_bits,
 };
-use crate::common::args::ArgVal;
+use crate::common::args::{ArgLabel, ArgVal};
 use crate::common::bs::{
     Action, BUILD_SUB_BITSTRING_HEAP_NEED, BscAction, BscInfo, BscReason, BscValue,
     ERL_ONHEAP_BITS_LIMIT, ERL_SUB_BITS_SIZE, SMALL_BITS, beam_jit_bsc_combine_segments,
@@ -122,7 +122,7 @@ fn boxed(src: Gp, offset: i32) -> Mem {
 }
 
 impl BeamModuleAssembler {
-    fn beam_label(&self, label: u32) -> Label {
+    fn beam_label(&self, label: ArgLabel) -> Label {
         self.resolve_beam_label(label)
     }
 
@@ -225,7 +225,7 @@ impl BeamModuleAssembler {
         let fail = arg_label(fail);
         let next = self.asm.new_label();
         self.mov_arg_to_reg(ARG2, src);
-        if fail != 0 {
+        if fail.get() != 0 {
             let fail = self.beam_label(fail);
             self.emit_is_boxed_source(fail, src, ARG2, Distance::Long);
         }
@@ -245,7 +245,7 @@ impl BeamModuleAssembler {
 
         // RETd holds the thing word and the flag bits that differ; a bitstring has all bits
         // within the bitstring mask zero.
-        if fail != 0 {
+        if fail.get() != 0 {
             let fail = self.beam_label(fail);
             self.asm
                 .emit(|e| e.and_ri(RETD, BITSTRING_TAG_MASK & !TAG_PRIMARY_MASK));
@@ -492,7 +492,7 @@ impl BeamModuleAssembler {
 
     /// Skips the bits in RET.
     // Port of erts/emulator/beam/jit/x86/instr_bs.cpp:471-481 (emit_bs_skip_bits), OTP-29.1.1.
-    fn emit_bs_skip_bits(&mut self, fail: u32, ctx: ArgVal) {
+    fn emit_bs_skip_bits(&mut self, fail: ArgLabel, ctx: ArgVal) {
         self.mov_arg_to_reg(ARG1, ctx);
         self.asm
             .emit(|e| e.add_rm(RET, boxed(ARG1, SUB_BITS_START)));
@@ -522,7 +522,7 @@ impl BeamModuleAssembler {
         &mut self,
         heap_need: u64,
         ctx: ArgVal,
-        fail: u32,
+        fail: ArgLabel,
         live: u64,
         size: ArgVal,
         unit: u64,
@@ -642,7 +642,7 @@ impl BeamModuleAssembler {
 
     /// Matches one UTF-8 code point: the code point as a small in RET, ZF set on failure.
     // Port of erts/emulator/beam/jit/x86/instr_bs.cpp:907-983 (emit_bs_get_utf8), OTP-29.1.1.
-    fn emit_bs_get_utf8(&mut self, ctx_arg: ArgVal, fail: u32) {
+    fn emit_bs_get_utf8(&mut self, ctx_arg: ArgVal, fail: ArgLabel) {
         let ctx = ARG1;
         let bin_position = ARG2;
         let bin_base = ARG3;
@@ -731,7 +731,7 @@ impl BeamModuleAssembler {
 
     // Port of erts/emulator/beam/jit/x86/instr_bs.cpp:997-1012 (emit_bs_get_utf16),
     // OTP-29.1.1.
-    fn emit_bs_get_utf16(&mut self, ctx: ArgVal, fail: u32, flags: u64) {
+    fn emit_bs_get_utf16(&mut self, ctx: ArgVal, fail: ArgLabel, flags: u64) {
         self.mov_arg_to_reg(ARG1, ctx);
         let a = &mut self.asm;
         a.emit_enter_runtime(Update::NONE);
@@ -796,7 +796,7 @@ impl BeamModuleAssembler {
         self.mov_arg_to_reg(ARG1, ms);
         self.asm.emit(|e| e.sub_mi(boxed(ARG1, SUB_BITS_START), 32));
         debug_assert!(
-            !(fail == 0),
+            !(fail.get() == 0),
             "i_bs_validate_unicode_retract without a fail label"
         );
         let fail = self.beam_label(fail);
@@ -813,9 +813,9 @@ impl BeamModuleAssembler {
         let a = &mut self.asm;
         a.emit_enter_runtime(spec);
         a.emit(|e| e.mov_rr(ARG1, C_P));
-        a.emit(|e| e.mov_rm(ARG2, get_x_ref(0, 8)));
+        a.emit(|e| e.mov_rm(ARG2, get_x_ref_at(0, 8)));
         a.runtime_call(addr(erts_bs_init_writable as *const ()));
-        a.emit(|e| e.mov_mr(get_x_ref(0, 8), RET));
+        a.emit(|e| e.mov_mr(get_x_ref_at(0, 8), RET));
         a.emit_leave_runtime(spec)
     }
 
@@ -1628,7 +1628,7 @@ impl BeamModuleAssembler {
             if let Some(size_reg) = size_reg {
                 self.asm.emit(|e| e.mov_rm(size_reg, tmp_mem_q(4)));
             }
-            if fail != 0 {
+            if fail.get() != 0 {
                 let fail = self.resolve_beam_label(fail);
                 self.asm.jmp(fail);
             } else {
@@ -1656,7 +1656,7 @@ impl BeamModuleAssembler {
                 self.mov_arg_to_reg(ARG1, seg.src);
 
                 if !self.exact_type(seg.src, type_id::BITSTRING) {
-                    if fail == 0 {
+                    if fail.get() == 0 {
                         self.asm.mov_imm(
                             ARG4,
                             update_bsc_reason_info(
@@ -1702,7 +1702,7 @@ impl BeamModuleAssembler {
                 if self.always_small(seg.size) && self.get_clamped_range(seg.size).0 >= 0 {
                     can_fail = false;
                 }
-                if can_fail && fail == 0 {
+                if can_fail && fail.get() == 0 {
                     self.asm.mov_imm(
                         ARG4,
                         update_bsc_reason_info(
@@ -1729,7 +1729,7 @@ impl BeamModuleAssembler {
                     self.asm.jcc(CondCode::S, error);
                 }
                 if seg.unit != 1 {
-                    if fail == 0 {
+                    if fail.get() == 0 {
                         self.asm.mov_imm(
                             ARG4,
                             update_bsc_reason_info(
@@ -1748,7 +1748,7 @@ impl BeamModuleAssembler {
             } else if seg.type_ == atom_arg(atoms::UTF8) {
                 let next = self.asm.new_label();
                 self.mov_arg_to_reg(ARG1, seg.src);
-                if fail == 0 {
+                if fail.get() == 0 {
                     self.asm.mov_imm(
                         ARG4,
                         update_bsc_reason_info(
@@ -1808,7 +1808,7 @@ impl BeamModuleAssembler {
             } else if seg.type_ == atom_arg(atoms::UTF32) {
                 let next = self.asm.new_label();
                 self.mov_arg_to_reg(ARG1, seg.src);
-                if fail == 0 {
+                if fail.get() == 0 {
                     self.asm.mov_imm(
                         ARG4,
                         update_bsc_reason_info(
@@ -1869,7 +1869,7 @@ impl BeamModuleAssembler {
             } else {
                 self.asm.emit_test_the_non_value(RET);
                 self.asm.short_jcc(CondCode::NE, all_good);
-                if fail == 0 {
+                if fail.get() == 0 {
                     self.mov_arg_to_reg(ARG1, append_source);
                     self.asm.mov_imm(
                         ARG4,
@@ -1988,7 +1988,7 @@ impl BeamModuleAssembler {
                     )
                 };
                 if can_fail {
-                    if fail == 0 {
+                    if fail.get() == 0 {
                         self.asm.mov_imm(ARG4, error_info);
                     }
                     self.asm.emit(|e| e.test_rr(RETD, RETD));
@@ -2012,7 +2012,7 @@ impl BeamModuleAssembler {
                 self.asm.emit(|e| e.mov_rr(ARG2, C_P));
                 self.asm.load_erl_bits_state(ARG1);
                 self.asm.runtime_call(addr(erts_bs_put_float as *const ()));
-                if fail == 0 {
+                if fail.get() == 0 {
                     self.asm.mov_imm(
                         ARG4,
                         update_bsc_reason_info(
@@ -2065,7 +2065,7 @@ impl BeamModuleAssembler {
                                 self.asm.short_jmp(accumulate);
                             } else {
                                 self.asm.short_jcc(CondCode::NE, accumulate);
-                                if fail == 0 {
+                                if fail.get() == 0 {
                                     self.asm.mov_imm(
                                         ARG4,
                                         update_bsc_reason_info(
@@ -2251,7 +2251,7 @@ impl BeamModuleAssembler {
                                     .runtime_call(addr(erts_bs_put_integer_be as *const ()));
                             }
                             if !self.exact_type(seg.src, type_id::INTEGER) {
-                                if fail == 0 {
+                                if fail.get() == 0 {
                                     self.mov_arg_to_reg(ARG1, seg.src);
                                     self.asm.mov_imm(
                                         ARG4,
@@ -2288,7 +2288,7 @@ impl BeamModuleAssembler {
                 self.asm.emit(|e| e.mov_ri(ARG3, seg.flags as i64));
                 self.asm.load_erl_bits_state(ARG1);
                 self.asm.runtime_call(addr(erts_bs_put_utf16 as *const ()));
-                if fail == 0 {
+                if fail.get() == 0 {
                     self.mov_arg_to_reg(ARG1, seg.src);
                     self.asm.mov_imm(
                         ARG4,
@@ -2314,7 +2314,7 @@ impl BeamModuleAssembler {
                     self.asm
                         .runtime_call(addr(erts_bs_put_integer_be as *const ()));
                 }
-                if fail == 0 {
+                if fail.get() == 0 {
                     self.mov_arg_to_reg(ARG1, seg.src);
                     self.asm.mov_imm(
                         ARG4,
@@ -3869,7 +3869,7 @@ zero_large() -> <<0:1024>>.
             let mut m = BeamModuleAssembler::with_fragment_addresses(4096, fragment_addresses());
             m.asm.a.embed(&[0x90; 3][..pad]);
             if let Some((reg, slot)) = warm {
-                m.load_cached(reg, super::super::beam_asm::get_arg_ref(slot, 8).unwrap());
+                m.load_cached(reg, super::super::beam_asm::get_arg_ref(slot, 8));
             }
             let start = m.asm.a.offset();
             emit(&mut m);

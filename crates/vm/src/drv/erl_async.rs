@@ -8,6 +8,7 @@
 //! work (`erts_check_async_ready`) looks the port up and runs `ready_async` with the port locked
 //! (`call_async_ready`, io.c `async_ready`); a port that is gone gets `async_free` instead.
 
+#[allow(unsafe_code)]
 mod raw;
 
 use std::ffi::{CString, c_long, c_uint, c_void};

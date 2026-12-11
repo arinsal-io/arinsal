@@ -16,26 +16,6 @@ pub(crate) fn erts_execute_dirty_system_task(c_p: &mut CP<'_>, esdp: &ErtsSchedu
     crate::signals::execute_dirty_sys_tasks(c_p.as_ptr(), esdp);
 }
 
-/// `schedule_next` after `erts_schedule` returned, up to `jmp c_p->i`.
-// Port of erts/emulator/beam/jit/arm/process_main.cpp:223-267 (schedule_next:
-// copy_in_registers, REDS_IN, code index, `br c_p->i`), OTP-29.1.1.
-#[inline(always)]
-pub(super) fn schedule_in_native(
-    esdp: &ErtsSchedulerData,
-    reg: &mut SchedulerRegisters,
-    psd: &std::sync::atomic::AtomicPtr<crate::erl_process_psd::ErtsPSD>,
-) {
-    let data = crate::erts_sched_registers(esdp);
-    // `esdp->registers` of this scheduler: the VM paths the slice runs reach `reg` here.
-    data.registers_addr
-        .set(std::ptr::from_mut(&mut *reg) as usize);
-    // Port of jit/arm/process_main.cpp:236-247 and jit/x86/process_main.cpp:289-300,
-    // OTP-29.1.1: resolve once per schedule_next. x86 generated process_main then loads the
-    // same value into `active_code_ix` (r12) from `erts_psd_get` / `the_active_code_index`.
-    reg.active_code_ix = crate::code_ix::process_code_ix(crate::trace::saves_calls(psd)) as u64;
-    crate::native_bridge::native_schedule_in(reg);
-}
-
 /// The `ERTS_PSFLG_RUNNING_SYS` part of a normal scheduler's `erts_schedule` schedule-in,
 /// Signal handling and system tasks debit the local schedule-in budget before the
 /// `RUNNING_SYS` to `RUNNING` transition and the GC check. Returns false for the branches
