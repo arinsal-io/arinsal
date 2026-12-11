@@ -87,12 +87,12 @@ macro_rules! unary_bifs {
             )]
             pub(crate) extern "C" fn $rust_name(
                 c_p: *mut ProcessHeader,
-                reg: *mut u64,
-                _i: u64,
-            ) -> u64 {
+                reg: *mut Term,
+                _i: arinsal_term::ErtsCodePtr,
+            ) -> Term {
                 let p = &mut crate::CP::bif_p(c_p);
                 let [argument] = crate::bif_table::bif_args::<1>(reg);
-                math_call_1(p, $function, argument).word()
+                math_call_1(p, $function, argument)
             }
         )+
     };
@@ -130,12 +130,12 @@ macro_rules! unary_errno_bifs {
             )]
             pub(crate) extern "C" fn $rust_name(
                 c_p: *mut ProcessHeader,
-                reg: *mut u64,
-                _i: u64,
-            ) -> u64 {
+                reg: *mut Term,
+                _i: arinsal_term::ErtsCodePtr,
+            ) -> Term {
                 let p = &mut crate::CP::bif_p(c_p);
                 let [argument] = crate::bif_table::bif_args::<1>(reg);
-                math_call_errno_1(p, $function, argument).word()
+                math_call_errno_1(p, $function, argument)
             }
         )+
     };
@@ -156,12 +156,12 @@ macro_rules! binary_bifs {
             )]
             pub(crate) extern "C" fn $rust_name(
                 c_p: *mut ProcessHeader,
-                reg: *mut u64,
-                _i: u64,
-            ) -> u64 {
+                reg: *mut Term,
+                _i: arinsal_term::ErtsCodePtr,
+            ) -> Term {
                 let p = &mut crate::CP::bif_p(c_p);
                 let [first, second] = crate::bif_table::bif_args::<2>(reg);
-                math_call_2(p, $function, first, second).word()
+                math_call_2(p, $function, first, second)
             }
         )+
     };
@@ -176,18 +176,18 @@ binary_bifs! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arinsal_term::ProcessHeapHandle;
+    use arinsal_term::{ErtsCodePtr, ProcessHeapHandle};
 
-    type UnaryBif = extern "C" fn(*mut ProcessHeader, *mut u64, u64) -> u64;
+    type UnaryBif = crate::bif_table::Bif;
 
-    fn call_unary(function: UnaryBif, value: f64) -> u64 {
+    fn call_unary(function: UnaryBif, value: f64) -> Term {
         let mut process = crate::boot::test_empty_process();
         let argument = TermBuilder::new(&mut ProcessHeapHandle(&mut process.heap)).float(value);
-        let mut regs = [crate::native_hooks::raw(argument)];
+        let mut regs = [argument];
         function(
             std::ptr::from_mut::<crate::Process>(&mut process).cast(),
             regs.as_mut_ptr(),
-            0,
+            ErtsCodePtr::NULL,
         )
     }
 
@@ -201,9 +201,9 @@ mod tests {
             (cos_1 as UnaryBif, f64::NAN),
             (sin_1 as UnaryBif, f64::NAN),
         ] {
-            assert_eq!(
+            similar_asserts::assert_eq!(
                 call_unary(function, value),
-                arinsal_term::THE_NON_VALUE,
+                Term::NON_VALUE,
                 "math of {value:?} must be BADARITH / THE_NON_VALUE"
             );
         }

@@ -68,7 +68,7 @@ pub(crate) fn erts_process_memory(p: &mut crate::CP<'_>, include_sigs_in_transit
             {
                 sigs += crate::process::erts_proc_sig_signal_size(mp);
             } else {
-                sigs += crate::erl_process::sig_queue::erts_msg_attached_data_size(mp) * word;
+                sigs += crate::erl_proc_sig_queue::queues::erts_msg_attached_data_size(mp) * word;
             }
         });
         size += sigs;

@@ -7,7 +7,7 @@ use super::bif::{bif_badarg, bif_error, bif_system_limit, erts_bif_prep_error};
 use crate::utils::{sint_words, uint_words};
 use arinsal_arith::big::{term_to_uword, to_i64, to_u64};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{HeapAlloc, HeapReservation, ProcessHeapHandle};
+use arinsal_term::{ErtsCodePtr, HeapAlloc, HeapReservation, ProcessHeapHandle};
 use arinsal_term::{Term, TermBuilder, atoms, exc, map2_at};
 use raw::{
     ATOMICS_PER_CACHE_LINE, AtomicsRef, CountersRef, ERTS_ATOMIC64_SIZE, atomics_per_counter,
@@ -48,26 +48,30 @@ fn get_incr(term: Term) -> Option<i64> {
 
 /// `erts_internal:atomics_new/2`.
 // Port of erts/emulator/beam/erl_bif_atomics.c (erts_internal_atomics_new_2), OTP-29.1.1.
-pub(crate) extern "C" fn atomics_new_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn atomics_new_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [count, opts] = crate::bif_table::bif_args::<2>(reg);
     let count = match term_to_uword(count) {
-        Ok(0) => return bif_badarg(c_p),
+        Ok(0) => return crate::native_hooks::from_raw(bif_badarg(c_p)),
         Ok(count) => count,
-        Err(freason) => return bif_error(c_p, freason),
+        Err(freason) => return crate::native_hooks::from_raw(bif_error(c_p, freason)),
     };
     let opts = match term_to_uword(opts) {
         Ok(opts) => opts,
-        Err(freason) => return bif_error(c_p, freason),
+        Err(freason) => return crate::native_hooks::from_raw(bif_error(c_p, freason)),
     };
     let Some(owner) = usize::try_from(count)
         .ok()
         .and_then(|count| raw::new_atomics_ref(opts & OPT_SIGNED != 0, count))
     else {
-        return bif_system_limit(c_p);
+        return crate::native_hooks::from_raw(bif_system_limit(c_p));
     };
     let mut heap = ProcessHeapHandle(p.heap_mut());
-    TermBuilder::new(&mut heap).magic_ref(owner).word()
+    crate::native_hooks::from_raw(TermBuilder::new(&mut heap).magic_ref(owner).word())
 }
 
 // Port of erts/emulator/beam/erl_bif_atomics.c (atomics_get_2), OTP-29.1.1.
@@ -439,10 +443,14 @@ macro_rules! native_bif {
     ($name:ident, $body:ident, $arity:literal) => {
         /// Native BIF body.
         // Port of erts/emulator/beam/erl_bif_atomics.c / erl_bif_counters.c, OTP-29.1.1.
-        pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+        pub(crate) extern "C" fn $name(
+            c_p: *mut ProcessHeader,
+            reg: *mut Term,
+            _i: arinsal_term::ErtsCodePtr,
+        ) -> Term {
             let p = &mut crate::CP::bif_p(c_p);
             let x = crate::bif_table::bif_args::<$arity>(reg);
-            $body(p, &x).word()
+            $body(p, &x)
         }
     };
 }

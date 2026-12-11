@@ -155,7 +155,7 @@ pub struct BeamModuleAssembler {
     /// fills the code header's function table.
     functions: Vec<u32>,
     /// `current_label`: the BEAM label bound last.
-    current_label: Option<Label>,
+    pub(super) current_label: Option<Label>,
     /// `on_load`: the entry label of the `-on_load` function.
     on_load: Option<Label>,
     /// `code_end`: bound by `int_code_end` at the end of the last function.
@@ -1934,39 +1934,6 @@ impl BeamModuleAssembler {
         }
     }
 
-    /// Calls a C runtime hook with the process pointer in x0 and published BeamAsm state.
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:459-601, OTP-29.1.1
-    /// Leaves the current instruction through `fail`, or raises `error:badarg` when there is
-    /// no failure label.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_raise_badarg / fail label), OTP-29.1.1.
-    /// `mfa` is the guard BIF the raise names (`emit_raise_exception(&mfa)`); it is unused when
-    /// `fail` is a label.
-    pub(super) fn emit_guard_fail(&mut self, fail: u32, mfa: usize) {
-        if fail != 0 {
-            let label = self.resolve_beam_label(ArgLabel::new(fail));
-            self.code.b(label);
-            return;
-        }
-        let badarg = arinsal_term::Term::atom(
-            arinsal_term::global_atoms()
-                .intern("badarg")
-                .expect("badarg atom"),
-        )
-        .tagged_word();
-        self.code.emit(|e| {
-            e.mov_const(Gpr::x(9), crate::exc::EXC_BADARG)?;
-            e.str_uoff(Gpr::x(9), C_P, process::FREASON as u32)?;
-            e.mov_const(Gpr::x(9), badarg)?;
-            e.str_uoff(Gpr::x(9), C_P, process::FVALUE as u32)
-        });
-        self.branch_error_with_mfa(mfa)
-    }
-
-    /// The label of the shared slow-path fragment calling `helper` with operation `op`
-    /// (ARG2 = left, ARG3 = right, result in ARG1, pending exception flag in x9), created on
-    /// first use and emitted by `finalize`.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:114-143 (emit_plus_body_shared and
-    // the other *_body_shared fragments), OTP-29.1.1
     /// `init_destination`: the cached register of an X destination, otherwise `scratch`.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1479-1491, OTP-29.1.1.
     pub(super) fn init_destination(&self, dst: ArgVal, scratch: Gpr) -> Gpr {
@@ -2685,8 +2652,7 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:378-388 (emit_i_get_tuple_element),
     // OTP-29.1.1.
     pub fn emit_i_get_tuple_element(&mut self, src: ArgSource, element: ArgWord, dst: ArgRegister) {
-        let element = u32::try_from(element.get()).expect("tuple offset fits u32");
-        self.emit_get_tuple_element(src.into(), element, dst.into())
+        self.emit_get_tuple_element(src, element, dst)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp (emit_i_get), OTP-29.1.1.

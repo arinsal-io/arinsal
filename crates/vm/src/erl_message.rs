@@ -1,13 +1,22 @@
 //! Port of erts/emulator/beam/erl_message.c and erl_message.h, OTP-29.1.1.
 
-use super::*;
+use crate::process::*;
+use crate::{Event, OwnedSignal, Process, Signal};
 use arinsal_term::message::{FragmentMut, MessageHeapBuilder};
+use arinsal_term::{ProcessHeap, Term, TermBuilder, size_object};
+use std::sync::atomic::Ordering;
 
+mod queue;
 mod raw;
-pub(super) use raw::erts_alloc_message_heap_state;
-pub(super) use raw::exit_signal_data;
+mod send;
+pub use queue::{
+    erts_proc_trylock_main, erts_queue_message, erts_queue_proc_message, erts_queue_system_message,
+    erts_send_message,
+};
+pub(crate) use raw::erts_alloc_message_heap_state;
+pub(crate) use raw::exit_signal_data;
 pub(crate) use raw::nif_select_signal_data;
-pub(super) use raw::schedule_msgq_off_heap;
+pub(crate) use raw::schedule_msgq_off_heap;
 
 /// The message type of the signal queues. A message has no value: it is `data`,
 /// `ERL_MESSAGE_TERM` and `ERL_MESSAGE_TOKEN`, the words 1-3 of its node
@@ -37,7 +46,7 @@ pub(crate) fn copy_struct_own_heap<const N: usize>(
 }
 
 /// The one word of [`MessageWords::data`].
-pub(super) use arinsal_term::message::{MessageData, MessageWords};
+pub(crate) use arinsal_term::message::{MessageData, MessageWords};
 
 impl Message {
     /// `erts_alloc_message(0, NULL)` then `mp->data.heap_frag = new_message_buffer(sz)` and
@@ -499,10 +508,7 @@ pub(crate) fn erts_queue_dist_message(
 /// `THE_NON_VALUE` with the term. `false` for a payload that does not decode (the connection
 /// is killed and the caller removes the message).
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist), OTP-29.1.1.
-pub(crate) fn erts_proc_sig_decode_dist(
-    msgp: super::message_queue::MessageNodePtr,
-    _force_off_heap: bool,
-) -> bool {
+pub(crate) fn erts_proc_sig_decode_dist(msgp: MessageNodePtr, _force_off_heap: bool) -> bool {
     let Some(edep) = MessageNode::message_words_mut_of(msgp).dist_ext_mut() else {
         return false;
     };
@@ -556,7 +562,7 @@ fn decode_dist_ext_buffer<R>(
 /// `xsigd->reason` and `xsigd->message`; the buffer is chained after the inline fragment.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_decode_dist, non-message
 // signal), OTP-29.1.1.
-pub(super) fn erts_proc_sig_decode_dist_exit(
+pub(crate) fn erts_proc_sig_decode_dist_exit(
     tag: usize,
     mut fragment: arinsal_term::message::FragmentMut<'_>,
 ) -> bool {
@@ -589,4 +595,33 @@ pub(super) fn erts_proc_sig_decode_dist_exit(
     };
     fragment.set_decoded_exit(tag, message, msg, hfrag);
     true
+}
+
+/// A message node (`ErtsMessage *`).
+pub type MessageNode = OwnedSignal<Event>;
+
+/// `erts_alloc_message(sz, &hp)`: a message node with `ERL_MESSAGE_TERM = NIL`; with `sz`
+/// words its data is `ERTS_MSG_COMBINED_HFRAG` and the term is built in the node's own
+/// fragment ([`OwnedSignal::heap_fragment`]), else it is a message reference with
+/// `data.attached = NULL`, which may get a `data.heap_frag` of its own.
+// Port of erts/emulator/beam/erl_message.h (erts_alloc_message), OTP-29.1.1.
+#[inline]
+pub fn erts_alloc_message(sz: usize) -> MessageNode {
+    OwnedSignal::new_message(
+        arinsal_term::message::MessageWords {
+            data: (sz != 0).then(arinsal_term::message::MessageData::combined),
+            term: arinsal_term::Term::NIL,
+            token: arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED),
+        },
+        sz,
+    )
+}
+
+/// `erts_alloc_message(0, NULL)` with `ERL_MESSAGE_TERM(mp) = term`: the node of an
+/// immediate or literal message.
+#[inline]
+pub fn erts_alloc_message_term(term: arinsal_term::Term) -> MessageNode {
+    let mut mp = erts_alloc_message(0);
+    mp.message_words_mut().term = term;
+    mp
 }

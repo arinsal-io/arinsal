@@ -31,11 +31,11 @@ fn guard_arithmetic_emits_fail_label_handling() {
         let mut asm = BeamModuleAssembler::with_code_header(ga(), 4, 0, beam_with_types(&[]), None);
         let start = asm.code_offset();
         asm.emit_i_plus(
-            ArgVal::label(fail),
-            ArgVal::word(2),
-            ArgVal::xreg(0),
-            ArgVal::xreg(1),
-            ArgVal::xreg(1),
+            ArgVal::label(fail).r#as(),
+            ArgVal::word(2).r#as(),
+            ArgVal::xreg(0).r#as(),
+            ArgVal::xreg(1).r#as(),
+            ArgVal::xreg(1).r#as(),
         );
         asm.code_offset() - start
     };

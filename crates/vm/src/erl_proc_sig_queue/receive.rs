@@ -1,8 +1,10 @@
-//! Port of erts/emulator/beam/erl_proc_sig_queue.c and erl_message.c, OTP-29.1.1.
+//! Port of erts/emulator/beam/erl_proc_sig_queue.c, OTP-29.1.1.
 
-use super::*;
-use crate::psflg;
+use crate::Process;
+use crate::process::*;
 use arinsal_term::ErtsSignalPrivQueues as SigQs;
+use arinsal_term::Term;
+use std::sync::atomic::Ordering;
 
 mod raw;
 
@@ -39,7 +41,7 @@ impl crate::CP<'_> {
     /// Build the message of a converted signal and link it at the signal position.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3804 (convert_to_msg) and
     // insert_prepared_prio_msg_attached, OTP-29.1.1.
-    pub(super) fn push_converted_message(
+    pub(crate) fn push_converted_message(
         &mut self,
         next: SaveField,
         from: Term,
@@ -59,7 +61,7 @@ impl crate::CP<'_> {
     /// priority item is deleted once the message is in the queue).
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_alias_message, ERTS_ALIAS_ONCE),
     // OTP-29.1.1.
-    pub(super) fn alias_message_accepted(&mut self, alias: Term) -> Option<(bool, bool)> {
+    pub(crate) fn alias_message_accepted(&mut self, alias: Term) -> Option<(bool, bool)> {
         use crate::monitor_link::{node_flag, node_type};
 
         if alias == Term::NIL {
@@ -91,7 +93,7 @@ impl crate::CP<'_> {
         match flags & node_flag::TYPE_MASK {
             node_type::MONITOR_PROC => {
                 let c_p = self.process();
-                crate::signals::erts_proc_sig_send_demonitor(
+                crate::erl_proc_sig_queue::erts_proc_sig_send_demonitor(
                     Some(c_p),
                     c_p.pid().into(),
                     false,
@@ -115,7 +117,7 @@ impl crate::CP<'_> {
 
     /// Resolve the alias and turn the queued alternative-action signal into a message.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:6020-6220 (handle_altact_msg), OTP-29.1.1.
-    pub(super) fn handle_altact_msg(
+    pub(crate) fn handle_altact_msg(
         &mut self,
         signal: MessageNodePtr,
         next: SaveField,
@@ -289,7 +291,7 @@ impl Process {
     /// Stretch the limit by up to 100 reductions, to at most `abs_lim`, when `receive` has no
     /// message to inspect and handling more signals may make one available.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:7181-7250 (stretch_limit), OTP-29.1.1.
-    pub(super) fn stretch_limit(
+    pub(crate) fn stretch_limit(
         entries: &mut MessageQueue<'_>,
         abs_lim: i32,
         limit: &mut i32,
@@ -327,7 +329,7 @@ impl Process {
     /// reply-once deactivation.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:4632-4660 (handle_exit_signal),
     // OTP-29.1.1.
-    pub(super) fn alias_exit_accepted(&self, alias: Term) -> Option<bool> {
+    pub(crate) fn alias_exit_accepted(&self, alias: Term) -> Option<bool> {
         use crate::monitor_link::node_flag;
 
         let flags = self.monitors().get(alias)?.flags();
@@ -348,42 +350,5 @@ impl Process {
             token: Term::NIL,
         });
         drop(sig);
-    }
-}
-
-impl crate::CP<'_> {
-    // Port of erts/emulator/beam/erl_message.c (erts_change_message_queue_management),
-    // OTP-29.1.1.
-    pub(crate) fn erts_change_message_queue_management(&mut self, new_state: Term) -> Term {
-        let old = self.process().message_queue_data().to_term();
-        if old == new_state {
-            return old;
-        }
-        match new_state.as_atom() {
-            Some(arinsal_term::atoms::OFF_HEAP) => {
-                let me = self
-                    .process()
-                    .self_pid()
-                    .expect("process changing its message queue");
-                let abi = &mut self.heap_mut().abi;
-                let flags = &mut abi.sig_qs.flags;
-                *flags = (*flags & !SigQs::FS_ON_HEAP_MSGQ) | SigQs::FS_OFF_HEAP_MSGQ;
-                if *flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG == 0 {
-                    abi.state.fetch_or(psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
-                    abi.sig_qs.flags |= SigQs::FS_OFF_HEAP_MSGQ_CHNG;
-                    super::message::schedule_msgq_off_heap(me);
-                }
-            }
-            Some(arinsal_term::atoms::ON_HEAP) => {
-                self.set_on_heap_msgq();
-                let abi = &mut self.heap_mut().abi;
-                if abi.sig_qs.flags & SigQs::FS_OFF_HEAP_MSGQ_CHNG == 0 {
-                    abi.state
-                        .fetch_and(!psflg::OFF_HEAP_MSGQ, Ordering::Relaxed);
-                }
-            }
-            _ => return Term::NON_VALUE,
-        }
-        old
     }
 }

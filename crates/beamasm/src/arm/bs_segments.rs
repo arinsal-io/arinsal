@@ -666,7 +666,11 @@ impl BeamModuleAssembler {
                     self.code.b_cond(Cond::Ne, fail_label);
                 }
                 Action::TestHeap => {
-                    self.emit_gc_test(0, seg.size as u32, seg.live.unwrap_or(0));
+                    self.emit_gc_test(
+                        crate::common::args::ArgWord::new(0),
+                        crate::common::args::ArgWord::new(seg.size),
+                        crate::common::args::ArgWord::new(u64::from(seg.live.unwrap_or(0))),
+                    );
                     position_is_valid = false;
                     small_tag_valid = false;
                 }

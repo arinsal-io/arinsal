@@ -5,6 +5,7 @@
 //! (ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN), OTP-29.1.1.
 
 use arinsal_beamasm::ProcessHeader;
+use arinsal_term::ErtsCodePtr;
 use arinsal_term::Term;
 use std::sync::atomic::Ordering;
 
@@ -186,9 +187,9 @@ pub(crate) fn await_exit_trap_export() -> &'static arinsal_term::ExportEntry {
 // Port of erts/emulator/beam/bif.c:1699-1715 (`erts_internal_await_exit_trap`), OTP-29.1.1.
 pub(crate) extern "C" fn await_exit_trap_0(
     c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let mut reds = p.heap().abi.fcalls;
     let max_reds = reds;
@@ -196,12 +197,12 @@ pub(crate) extern "C" fn await_exit_trap_0(
     crate::proc_create::raw::handle_incoming(p.as_ptr(), &mut state, &mut reds, max_reds, true);
     crate::natives::bif::bump_reds(p, reds.max(0));
     if state & crate::psflg::EXITING != 0 {
-        return p.erts_bif_exited().word();
+        return crate::native_hooks::from_raw(p.erts_bif_exited().word());
     }
     crate::bif_traps::vbump_all_reds(p);
     let regs = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
     crate::natives::bif::erts_bif_prep_trap(p, regs, await_exit_trap_export(), &[]);
-    arinsal_term::THE_NON_VALUE
+    crate::native_hooks::from_raw(arinsal_term::THE_NON_VALUE)
 }
 
 pub(crate) fn system_flag_scheduler_wall_time_export() -> &'static arinsal_term::ExportEntry {
@@ -220,11 +221,11 @@ pub(crate) fn await_microstate_modifications_export() -> &'static arinsal_term::
 // Port of erts/emulator/beam/bif.c:5431-5450 (bif_return_trap), OTP-29.1.1.
 pub(crate) extern "C" fn bif_return_trap_2(
     _c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [value, tag] = crate::bif_table::bif_args::<2>(reg);
-    bif_return_trap(value, tag).word()
+    crate::native_hooks::from_raw(bif_return_trap(value, tag).word())
 }
 
 fn bif_return_trap(value: Term, tag: Term) -> Term {
@@ -251,13 +252,15 @@ fn bif_return_trap(value: Term, tag: Term) -> Term {
 // OTP-29.1.1.
 pub(crate) extern "C" fn bif_handle_signals_return_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [from, value] = crate::bif_table::bif_args::<2>(reg);
-    crate::CP::bif_p(c_p)
-        .bif_handle_signals_return(from, value)
-        .word()
+    crate::native_hooks::from_raw(
+        crate::CP::bif_p(c_p)
+            .bif_handle_signals_return(from, value)
+            .word(),
+    )
 }
 
 /// `ERTS_BIF_HANDLE_SIGNALS_FROM_RETURN`: `BIF_TRAP2` to `bif_handle_signals_return/2`.

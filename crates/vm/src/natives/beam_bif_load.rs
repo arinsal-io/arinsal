@@ -7,21 +7,25 @@
 use crate::code_ix::erts_active_code_ix;
 use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{HeapReservation, Term, TermBuilder, atoms};
+use arinsal_term::{ErtsCodePtr, HeapReservation, Term, TermBuilder, atoms};
 
 /// `call_on_load_function/1` is lowered to `i_call_on_load_function` by BEAMASM.
 // Port of erts/emulator/beam/beam_bif_load.c:793-800, OTP-29.1.1.
 pub(crate) extern "C" fn call_on_load_function_1(
     c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    bif_badarg(c_p)
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(bif_badarg(c_p))
 }
 
 /// `erlang:loaded/0`: every module with current or old code, consed in `module_code(i)` order.
 // Port of erts/emulator/beam/beam_bif_load.c (loaded_0), OTP-29.1.1.
-pub(crate) extern "C" fn loaded_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn loaded_0(
+    c_p: *mut ProcessHeader,
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let mut process = crate::CP::bif_p(c_p);
     let code_ix = erts_active_code_ix();
     let modules = (0..crate::module::module_code_size(code_ix))
@@ -29,22 +33,28 @@ pub(crate) extern "C" fn loaded_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u
         .filter(|entry| entry.curr().is_some() || entry.old().is_some());
     let count = modules.clone().count();
     if count == 0 {
-        return Term::NIL.word();
+        return crate::native_hooks::from_raw(Term::NIL.word());
     }
     let mut heap = crate::ProcessHeapHandle(process.heap_mut());
     let mut block = HeapReservation::new(&mut heap, count * 2);
     let mut builder = TermBuilder::new(&mut block);
-    modules
-        .fold(Term::NIL, |list, module| {
-            builder.cons(Term::atom(module.module), list)
-        })
-        .word()
+    crate::native_hooks::from_raw(
+        modules
+            .fold(Term::NIL, |list, module| {
+                builder.cons(Term::atom(module.module), list)
+            })
+            .word(),
+    )
 }
 
 /// `erlang:pre_loaded/0`: the names of the preloaded modules (`sys_preloaded()`).
 // Port of erts/emulator/beam/erl_init.c (erts_preloaded) called from bif.c (pre_loaded_0),
 // OTP-29.1.1.
-pub(crate) extern "C" fn pre_loaded_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn pre_loaded_0(
+    c_p: *mut ProcessHeader,
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let mut process = crate::CP::bif_p(c_p);
     const PRELOADED: [&str; 22] = [
         "persistent_term",
@@ -73,40 +83,52 @@ pub(crate) extern "C" fn pre_loaded_0(c_p: *mut ProcessHeader, _reg: *mut u64, _
     let mut heap = crate::ProcessHeapHandle(process.heap_mut());
     let mut block = HeapReservation::new(&mut heap, PRELOADED.len() * 2);
     let mut builder = TermBuilder::new(&mut block);
-    PRELOADED
-        .into_iter()
-        .rev()
-        .fold(Term::NIL, |list, name| {
-            builder.cons(crate::atom_cache::put(name), list)
-        })
-        .word()
+    crate::native_hooks::from_raw(
+        PRELOADED
+            .into_iter()
+            .rev()
+            .fold(Term::NIL, |list, name| {
+                builder.cons(crate::atom_cache::put(name), list)
+            })
+            .word(),
+    )
 }
 
 /// `erlang:module_loaded/1`: the module table of the active code index.
 // Port of erts/emulator/beam/beam_bif_load.c (module_loaded_1), OTP-29.1.1.
-pub(crate) extern "C" fn module_loaded_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn module_loaded_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(atom) = module.as_atom() else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let loaded = crate::module::erts_get_module(&atom, erts_active_code_ix())
         .is_some_and(|module| module.curr().is_some());
-    Term::atom(if loaded { atoms::TRUE } else { atoms::FALSE }).word()
+    crate::native_hooks::from_raw(
+        Term::atom(if loaded { atoms::TRUE } else { atoms::FALSE }).word(),
+    )
 }
 
 /// `erlang:check_old_code/1`: whether the module has old code.
 // Port of erts/emulator/beam/beam_bif_load.c (check_old_code_1), OTP-29.1.1.
-pub(crate) extern "C" fn check_old_code_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn check_old_code_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(atom) = module.as_atom() else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let code_ix = erts_active_code_ix();
     let old = crate::module::erts_get_module(&atom, code_ix).is_some_and(|module| {
         let _old_code = crate::module::erts_rlock_old_code(code_ix);
         module.old().is_some()
     });
-    Term::atom(if old { atoms::TRUE } else { atoms::FALSE }).word()
+    crate::native_hooks::from_raw(Term::atom(if old { atoms::TRUE } else { atoms::FALSE }).word())
 }
 
 /// Collect the active literal area and return the system task's reduction cost.

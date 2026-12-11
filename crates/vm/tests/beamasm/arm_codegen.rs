@@ -159,15 +159,18 @@ fn jit_float_instructions_box_results_and_raise_arithmetic_errors() {
     let module = "arm_float";
     let source = r#"
 -module(arm_float).
--export([run/0, add/2, divide/2, multiply/2, negate/1]).
-add(A,B) -> A+B.
+-export([run/0, add/2, subtract/2, divide/2, multiply/2, negate/1]).
+add(A,B) when is_float(A), is_float(B) -> A+B.
+subtract(A,B) when is_float(A), is_float(B) -> A-B.
 divide(A,B) -> A/B.
 multiply(A,B) when is_float(A), is_float(B) -> A*B.
 negate(A) when is_float(A) -> -A.
 error_result(F) -> try F() catch error:R -> R end.
 run() ->
-    {add(1.25,2.5), divide(42,1), divide(1 bsl 80, 1), negate(7.25),
+    {add(1.25,2.5), subtract(1.25,2.5), divide(42,1), divide(1 bsl 80, 1),
+     divide(-(1 bsl 80), 1), negate(7.25),
      error_result(fun() -> divide(bad, 1) end),
+     error_result(fun() -> divide(1 bsl 1024, 1) end),
      error_result(fun() -> divide(1.0, 0.0) end),
      error_result(fun() -> multiply(1.0e308, 1.0e308) end)}.
 "#;
@@ -183,9 +186,12 @@ run() ->
             &[],
             Tuple(vec![
                 Float(3.75),
+                Float(-1.25),
                 Float(42.0),
                 Float((1u128 << 80) as f64),
+                Float(-((1u128 << 80) as f64)),
                 Float(-7.25),
+                badarith.clone(),
                 badarith.clone(),
                 badarith.clone(),
                 badarith,

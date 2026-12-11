@@ -16,8 +16,8 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_maps::{HashmapMergeContext, MAP_MERGE_LOOP_FACTOR, MapError};
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::{
-    HeapReservation, MAX_SMALL, MagicBin, MapNodeChildren, Term, TermBuilder, TermKind, WStack,
-    atoms, hashmap_node_children,
+    ErtsCodePtr, HeapReservation, MAX_SMALL, MagicBin, MapNodeChildren, Term, TermBuilder,
+    TermKind, WStack, atoms, hashmap_node_children,
 };
 
 #[path = "erl_map/raw.rs"]
@@ -59,65 +59,109 @@ type ProjectionState = TrapContext<Option<MapProjectionWalk>>;
 
 /// `maps:from_list/1`.
 // Port of erts/emulator/beam/erl_map.c (maps_from_list_1), OTP-29.1.1.
-pub(crate) extern "C" fn maps_from_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_build(c_p, reg, i, crate::bif_table::BIF_MAPS_FROM_LIST_1, false)
+pub(crate) extern "C" fn maps_from_list_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(maps_build(
+        c_p,
+        reg,
+        i,
+        crate::bif_table::BIF_MAPS_FROM_LIST_1,
+        false,
+    ))
 }
 
 /// `maps:from_keys/2`.
 // Port of erts/emulator/beam/erl_map.c (maps_from_keys_2), OTP-29.1.1.
-pub(crate) extern "C" fn maps_from_keys_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_build(c_p, reg, i, crate::bif_table::BIF_MAPS_FROM_KEYS_2, true)
+pub(crate) extern "C" fn maps_from_keys_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(maps_build(
+        c_p,
+        reg,
+        i,
+        crate::bif_table::BIF_MAPS_FROM_KEYS_2,
+        true,
+    ))
 }
 
 /// `maps:keys/1`.
 // Port of erts/emulator/beam/erl_map.c (maps_keys_1), OTP-29.1.1.
-pub(crate) extern "C" fn maps_keys_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_projection(c_p, reg, i, true)
+pub(crate) extern "C" fn maps_keys_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(maps_projection(c_p, reg, i, true))
 }
 
 /// `maps:values/1`.
 // Port of erts/emulator/beam/erl_map.c (maps_values_1), OTP-29.1.1.
-pub(crate) extern "C" fn maps_values_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    maps_projection(c_p, reg, i, false)
+pub(crate) extern "C" fn maps_values_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(maps_projection(c_p, reg, i, false))
 }
 
 /// `map_size/1`.
 // Port of erts/emulator/beam/erl_map.c (map_size_1), OTP-29.1.1.
-pub(crate) extern "C" fn map_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn map_size_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [map] = crate::bif_table::bif_args::<1>(reg);
-    match arinsal_maps::size(map) {
+    crate::native_hooks::from_raw(match arinsal_maps::size(map) {
         // A map's size is far below the small integer limit.
         Ok(size) => Term::small(size as i64).map_or(0, crate::native_hooks::raw),
         Err(_) => bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map),
-    }
+    })
 }
 
 /// `map_get/2`.
 // Port of erts/emulator/beam/erl_map.c (map_get_2), OTP-29.1.1.
-pub(crate) extern "C" fn map_get_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn map_get_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [key, map] = crate::bif_table::bif_args::<2>(reg);
     if map.is_flatmap() || map.is_hashmap() {
         if let Ok(Some(value)) = arinsal_maps::get(map, key) {
-            return crate::native_hooks::raw(value);
+            return crate::native_hooks::from_raw(crate::native_hooks::raw(value));
         }
-        return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADKEY, key);
+        return crate::native_hooks::from_raw(bif_error_fvalue(
+            c_p,
+            arinsal_term::exc::EXC_BADKEY,
+            key,
+        ));
     }
-    bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map)
+    crate::native_hooks::from_raw(bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map))
 }
 
 /// `is_map_key/2`.
 // Port of erts/emulator/beam/erl_map.c (is_map_key_2), OTP-29.1.1.
-pub(crate) extern "C" fn is_map_key_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn is_map_key_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [key, map] = crate::bif_table::bif_args::<2>(reg);
     if map.is_flatmap() || map.is_hashmap() {
         let found = matches!(arinsal_maps::get(map, key), Ok(Some(_)));
-        return crate::native_hooks::raw(Term::atom(if found {
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(if found {
             atoms::TRUE
         } else {
             atoms::FALSE
-        }));
+        })));
     }
-    bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map)
+    crate::native_hooks::from_raw(bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map))
 }
 
 /// `const long reds = iterations_per_red * ERTS_BIF_REDS_LEFT(p)`.
@@ -231,8 +275,8 @@ fn map_error(c_p: *mut ProcessHeader, error: MapError) -> u64 {
 #[inline(never)]
 fn ycf_trap(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
     bif_number: usize,
     arity: usize,
     state_mref: Term,
@@ -267,8 +311,8 @@ fn create_state_mref<T: arinsal_term::MagicPayload>(
 #[inline(always)]
 fn maps_build(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
+    reg: *mut Term,
+    i: ErtsCodePtr,
     bif_number: usize,
     from_keys: bool,
 ) -> u64 {
@@ -341,8 +385,8 @@ fn maps_build(
 #[inline(never)]
 fn build_first_trap(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
+    reg: *mut Term,
+    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     bif_number: usize,
     arity: usize,
@@ -358,7 +402,7 @@ fn build_first_trap(
 // Port of erts/emulator/beam/utils.c (erts_ycf_trap_driver) and erl_map.c (maps_keys_1_helper,
 // maps_values_1_helper, hashmap_keys, hashmap_values), OTP-29.1.1.
 #[inline(always)]
-fn maps_projection(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, keys: bool) -> u64 {
+fn maps_projection(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, keys: bool) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [map] = crate::bif_table::bif_args::<1>(reg);
     let init = ycf_reds(p, PROJECTION_ITERATIONS_PER_RED);
@@ -391,8 +435,8 @@ fn maps_projection(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, keys: bool) -
 #[inline(never)]
 fn projection_hashmap(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
+    reg: *mut Term,
+    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     keys: bool,
     map: Term,
@@ -436,8 +480,8 @@ fn projection_hashmap(
 #[inline(never)]
 fn projection_resume(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
+    reg: *mut Term,
+    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     keys: bool,
     state_mref: Term,
@@ -501,37 +545,55 @@ fn bif_error_fvalue(c_p: *mut ProcessHeader, freason: u64, value: Term) -> u64 {
 /// `maps:merge/2`.
 // Port of erts/emulator/beam/erl_map.c (maps_merge_2, flatmap_merge, map_merge_mixed),
 // OTP-29.1.1.
-pub(crate) extern "C" fn maps_merge_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn maps_merge_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [map_a, map_b] = crate::bif_table::bif_args::<2>(reg);
     if map_a == map_b {
         // Merging upon itself always returns itself.
         if map_a.is_map() {
-            return crate::native_hooks::raw(map_a);
+            return crate::native_hooks::from_raw(crate::native_hooks::raw(map_a));
         }
-        return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map_a);
+        return crate::native_hooks::from_raw(bif_error_fvalue(
+            c_p,
+            arinsal_term::exc::EXC_BADMAP,
+            map_a,
+        ));
     }
     if map_a.is_flatmap() {
         if map_b.is_flatmap() {
             let mut heap = ProcessHeapHandle(p.heap_mut());
-            return crate::native_hooks::raw(arinsal_maps::flatmap_merge(map_a, map_b, &mut heap));
+            return crate::native_hooks::from_raw(crate::native_hooks::raw(
+                arinsal_maps::flatmap_merge(map_a, map_b, &mut heap),
+            ));
         }
         if map_b.is_hashmap_head() {
             // Will always become a tree.
-            return map_merge_mixed(p, map_a, map_b, false);
+            return crate::native_hooks::from_raw(map_merge_mixed(p, map_a, map_b, false));
         }
-        return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map_b);
+        return crate::native_hooks::from_raw(bif_error_fvalue(
+            c_p,
+            arinsal_term::exc::EXC_BADMAP,
+            map_b,
+        ));
     }
     if map_a.is_hashmap_head() {
         if map_b.is_hashmap_head() {
-            return hashmap_merge(p, [map_a, map_b], false, None);
+            return crate::native_hooks::from_raw(hashmap_merge(p, [map_a, map_b], false, None));
         }
         if map_b.is_flatmap() {
-            return map_merge_mixed(p, map_b, map_a, true);
+            return crate::native_hooks::from_raw(map_merge_mixed(p, map_b, map_a, true));
         }
-        return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map_b);
+        return crate::native_hooks::from_raw(bif_error_fvalue(
+            c_p,
+            arinsal_term::exc::EXC_BADMAP,
+            map_b,
+        ));
     }
-    bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map_a)
+    crate::native_hooks::from_raw(bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map_a))
 }
 
 /// Convert the flatmap to a HAMT, then `hashmap_merge`.
@@ -549,15 +611,21 @@ fn map_merge_mixed(p: &mut crate::CP<'_>, flat: Term, tree: Term, swap_args: boo
 
 /// `maps:merge_trap/1`, `hashmap_merge_trap_export`.
 // Port of erts/emulator/beam/erl_map.c (maps_merge_trap_1), OTP-29.1.1.
-pub(crate) extern "C" fn maps_merge_trap_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn maps_merge_trap_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [state_mref] = crate::bif_table::bif_args::<1>(reg);
     // `erts_magic_ref2bin(BIF_ARG_1)`: only `hashmap_merge` traps here, with its own state.
-    state_mref
-        .with_magic_payload_mut::<MergeState, _>(|state| {
-            hashmap_merge(p, [Term::NIL; 2], false, Some(&mut state.0))
-        })
-        .unwrap_or_else(|| bif_badarg(c_p))
+    crate::native_hooks::from_raw(
+        state_mref
+            .with_magic_payload_mut::<MergeState, _>(|state| {
+                hashmap_merge(p, [Term::NIL; 2], false, Some(&mut state.0))
+            })
+            .unwrap_or_else(|| bif_badarg(c_p)),
+    )
 }
 
 /// `hashmap_merge`: runs the merge for `MAP_MERGE_LOOP_FACTOR * ERTS_BIF_REDS_LEFT(p)` loop
@@ -623,13 +691,21 @@ fn hashmap_merge(
 
 /// `maps:find/2`.
 // Port of erts/emulator/beam/erl_map.c (maps_find_2), OTP-29.1.1.
-pub(crate) extern "C" fn maps_find_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn maps_find_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [key, map] = crate::bif_table::bif_args::<2>(reg);
     if !(map.is_flatmap() || map.is_hashmap()) {
-        return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map);
+        return crate::native_hooks::from_raw(bif_error_fvalue(
+            c_p,
+            arinsal_term::exc::EXC_BADMAP,
+            map,
+        ));
     }
-    match arinsal_maps::get(map, key) {
+    crate::native_hooks::from_raw(match arinsal_maps::get(map, key) {
         Ok(Some(value)) => {
             let mut heap = ProcessHeapHandle(p.heap_mut());
             crate::native_hooks::raw(
@@ -638,35 +714,47 @@ pub(crate) extern "C" fn maps_find_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
         }
         Ok(None) => crate::native_hooks::raw(Term::atom(atoms::ERROR)),
         Err(_) => bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map),
-    }
+    })
 }
 
 /// `maps:get/2`.
 // Port of erts/emulator/beam/erl_map.c (maps_get_2), OTP-29.1.1.
-pub(crate) extern "C" fn maps_get_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn maps_get_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [key, map] = crate::bif_table::bif_args::<2>(reg);
     if map.is_flatmap() || map.is_hashmap() {
         if let Ok(Some(value)) = arinsal_maps::get(map, key) {
-            return crate::native_hooks::raw(value);
+            return crate::native_hooks::from_raw(crate::native_hooks::raw(value));
         }
-        return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADKEY, key);
+        return crate::native_hooks::from_raw(bif_error_fvalue(
+            c_p,
+            arinsal_term::exc::EXC_BADKEY,
+            key,
+        ));
     }
-    bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map)
+    crate::native_hooks::from_raw(bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map))
 }
 
 /// `maps:is_key/2`.
 // Port of erts/emulator/beam/erl_map.c (maps_is_key_2), OTP-29.1.1.
-pub(crate) extern "C" fn maps_is_key_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn maps_is_key_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [key, map] = crate::bif_table::bif_args::<2>(reg);
     if map.is_flatmap() || map.is_hashmap() {
         let found = matches!(arinsal_maps::get(map, key), Ok(Some(_)));
-        return crate::native_hooks::raw(Term::atom(if found {
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(if found {
             atoms::TRUE
         } else {
             atoms::FALSE
-        }));
+        })));
     }
-    bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map)
+    crate::native_hooks::from_raw(bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, map))
 }
 
 /// The failure of a map operation as `BIF_ERROR` with the BIF's frame: `{badmap, Map}` or
@@ -686,53 +774,72 @@ fn map_failure(c_p: *mut ProcessHeader, error: arinsal_maps::MapError) -> u64 {
 
 /// `maps:put/3`.
 // Port of erts/emulator/beam/erl_map.c (maps_put_3, erts_maps_put), OTP-29.1.1.
-pub(crate) extern "C" fn maps_put_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn maps_put_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [key, value, map] = crate::bif_table::bif_args::<3>(reg);
     let result = {
         let mut heap = ProcessHeapHandle(p.heap_mut());
         arinsal_maps::put(map, key, value, &mut heap)
     };
-    match result {
+    crate::native_hooks::from_raw(match result {
         Ok(res) => crate::native_hooks::raw(res),
         Err(error) => map_failure(c_p, error),
-    }
+    })
 }
 
 /// `maps:update/3`.
 // Port of erts/emulator/beam/erl_map.c (maps_update_3, erts_maps_update), OTP-29.1.1.
-pub(crate) extern "C" fn maps_update_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn maps_update_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [key, value, map] = crate::bif_table::bif_args::<3>(reg);
     if let Err(error) = arinsal_maps::checked_map(map) {
-        return map_failure(c_p, error);
+        return crate::native_hooks::from_raw(map_failure(c_p, error));
     }
     let mut result = 0;
-    if crate::erl_map::erts_maps_update(c_p, key.word(), value.word(), map.word(), &mut result) != 0
-    {
-        result
-    } else {
-        map_failure(c_p, MapError::Badkey(key))
-    }
+    crate::native_hooks::from_raw(
+        if crate::erl_map::erts_maps_update(c_p, key.word(), value.word(), map.word(), &mut result)
+            != 0
+        {
+            result
+        } else {
+            map_failure(c_p, MapError::Badkey(key))
+        },
+    )
 }
 
 /// `maps:remove/2`.
 // Port of erts/emulator/beam/erl_map.c (maps_remove_2, erts_maps_remove), OTP-29.1.1.
-pub(crate) extern "C" fn maps_remove_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn maps_remove_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [key, map] = crate::bif_table::bif_args::<2>(reg);
     let result = {
         let mut heap = ProcessHeapHandle(p.heap_mut());
         arinsal_maps::remove(map, key, &mut heap)
     };
-    match result {
+    crate::native_hooks::from_raw(match result {
         Ok(res) => crate::native_hooks::raw(res),
         Err(error) => map_failure(c_p, error),
-    }
+    })
 }
 
 /// `maps:take/2`.
 // Port of erts/emulator/beam/erl_map.c (maps_take_2), OTP-29.1.1.
-pub(crate) extern "C" fn maps_take_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn maps_take_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [key, map] = crate::bif_table::bif_args::<2>(reg);
     let mut heap = ProcessHeapHandle(p.heap_mut());
@@ -741,29 +848,29 @@ pub(crate) extern "C" fn maps_take_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
         let mut builder = TermBuilder::new(&mut heap);
         taken.map(|(value, rest)| builder.tuple2(value, rest))
     });
-    match result {
+    crate::native_hooks::from_raw(match result {
         Ok(Some(res)) => crate::native_hooks::raw(res),
         Ok(None) => crate::native_hooks::raw(Term::atom(atoms::ERROR)),
         Err(error) => map_failure(c_p, error),
-    }
+    })
 }
 
 /// `erts_debug:map_info/1`.
 // Port of erts/emulator/beam/erl_map.c (erts_debug_map_info_1, hashmap_info), OTP-29.1.1.
 pub(crate) extern "C" fn erts_debug_map_info_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [node] = crate::bif_table::bif_args::<1>(reg);
-    if node.is_hashmap() {
+    crate::native_hooks::from_raw(if node.is_hashmap() {
         crate::native_hooks::raw(hashmap_info(p, node))
     } else if node.is_flatmap() {
         bif_badarg(c_p)
     } else {
         bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, node)
-    }
+    })
 }
 
 /// Port of erts/emulator/beam/erl_map.c:3464 (hashmap_info), OTP-29.1.1.
@@ -889,11 +996,11 @@ fn hashmap_info(p: &mut crate::CP<'_>, node: Term) -> Term {
 // Port of erts/emulator/beam/erl_map.c (erts_internal_map_to_tuple_keys_1), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_map_to_tuple_keys_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [value] = crate::bif_table::bif_args::<1>(reg);
-    if value.is_flatmap() {
+    crate::native_hooks::from_raw(if value.is_flatmap() {
         match value.flatmap_keys_tuple() {
             Some(keys) => crate::native_hooks::raw(keys),
             None => bif_badarg(c_p),
@@ -902,18 +1009,18 @@ pub(crate) extern "C" fn erts_internal_map_to_tuple_keys_1(
         bif_badarg(c_p)
     } else {
         bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, value)
-    }
+    })
 }
 
 /// `erts_internal:term_type/1`.
 // Port of erts/emulator/beam/erl_map.c (erts_internal_term_type_1), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_term_type_1(
     _c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [value] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::raw(term_type(value))
+    crate::native_hooks::from_raw(crate::native_hooks::raw(term_type(value)))
 }
 
 fn term_type(value: Term) -> Term {
@@ -975,16 +1082,20 @@ fn term_type(value: Term) -> Term {
 // Port of erts/emulator/beam/erl_map.c (erts_internal_map_hashmap_children_1), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_map_hashmap_children_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [value] = crate::bif_table::bif_args::<1>(reg);
     if value.classify() != TermKind::Map {
-        return bif_error_fvalue(c_p, arinsal_term::exc::EXC_BADMAP, value);
+        return crate::native_hooks::from_raw(bif_error_fvalue(
+            c_p,
+            arinsal_term::exc::EXC_BADMAP,
+            value,
+        ));
     }
     let Some(children) = hashmap_node_children(value) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let mut heap = ProcessHeapHandle(p.heap_mut());
     let mut builder = TermBuilder::new(&mut heap);
@@ -992,26 +1103,28 @@ pub(crate) extern "C" fn erts_internal_map_hashmap_children_1(
     for child in children {
         result = builder.cons(child, result);
     }
-    crate::native_hooks::raw(result)
+    crate::native_hooks::from_raw(crate::native_hooks::raw(result))
 }
 
 /// `erts_internal:map_next/3`.
 // Port of erts/emulator/beam/erl_map.c (erts_internal_map_next_3), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_map_next_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
     let mut fcalls = p.heap().abi.fcalls;
-    match arinsal_maps::erts_internal_map_next_3(p.heap_mut(), &mut fcalls, args) {
-        Some(value) => {
-            p.heap_mut().abi.fcalls = fcalls;
-            crate::native_hooks::raw(value)
-        }
-        None => bif_badarg(c_p),
-    }
+    crate::native_hooks::from_raw(
+        match arinsal_maps::erts_internal_map_next_3(p.heap_mut(), &mut fcalls, args) {
+            Some(value) => {
+                p.heap_mut().abi.fcalls = fcalls;
+                crate::native_hooks::raw(value)
+            }
+            None => bif_badarg(c_p),
+        },
+    )
 }
 
 arinsal_term::magic_payload!(

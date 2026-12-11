@@ -16,7 +16,9 @@ use arinsal_external::dist::{
 };
 use arinsal_term::dist_ext::{ErtsDistExternal, ErtsDistExternalData};
 use arinsal_term::raw::Tuple;
-use arinsal_term::{Atom, TemporaryHeapFactory, Term, TermBuilder, TermKind, global_atoms};
+use arinsal_term::{
+    Atom, ErtsCodePtr, TemporaryHeapFactory, Term, TermBuilder, TermKind, global_atoms,
+};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -1006,7 +1008,12 @@ fn dispatch_dist_control(
                 return None;
             }
             if let Some(to) = ctl_internal_pid(to) {
-                crate::signals::erts_proc_sig_send_group_leader(None, to, from, Term::NIL);
+                crate::erl_proc_sig_queue::erts_proc_sig_send_group_leader(
+                    None,
+                    to,
+                    from,
+                    Term::NIL,
+                );
             }
         }
         // DOP_UNLINK_ID {35, Id, From, To}, DOP_UNLINK_ID_ACK {36, Id, From, To}
@@ -3780,172 +3787,174 @@ fn badarg(p: &mut crate::CP<'_>) -> Term {
 // Port of erts/emulator/beam/dist.c (node_0), OTP-29.1.1.
 pub(crate) extern "C" fn node_0(
     _c_p: *mut arinsal_beamasm::ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    crate::native_hooks::raw(crate::natives::node::node_0_term())
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(crate::native_hooks::raw(crate::natives::node::node_0_term()))
 }
 
 /// `node/1`.
 // Port of erts/emulator/beam/dist.c (node_1), OTP-29.1.1.
 pub(crate) extern "C" fn node_1(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [term] = crate::bif_table::bif_args::<1>(reg);
     // Port of erts/emulator/beam/dist.c:6219-6225 (node_1): BIF_ERROR(BIF_P, BADARG) for a
     // term that is not a node container. `i_bif` calls this with no `c_p->current`.
-    match crate::natives::node::node(term) {
+    crate::native_hooks::from_raw(match crate::natives::node::node(term) {
         Some(name) => crate::native_hooks::raw(name),
         None => crate::natives::bif::bif_badarg(c_p),
-    }
+    })
 }
 
 /// `erlang:dist_get_stat/1`.
 // Port of erts/emulator/beam/dist.c:4489 (dist_get_stat_1), OTP-29.1.1.
 pub(crate) extern "C" fn dist_get_stat_1(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle] = crate::bif_table::bif_args::<1>(reg);
-    get_stat(p, handle).word()
+    crate::native_hooks::from_raw(get_stat(p, handle).word())
 }
 
 /// `erlang:dist_ctrl_get_opt/2`.
 // Port of erts/emulator/beam/dist.c:4452 (dist_ctrl_get_opt_2), OTP-29.1.1.
 pub(crate) extern "C" fn dist_ctrl_get_opt_2(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, option] = crate::bif_table::bif_args::<2>(reg);
-    get_opt(p, handle, option).word()
+    crate::native_hooks::from_raw(get_opt(p, handle, option).word())
 }
 
 /// `erlang:dist_ctrl_set_opt/3`.
 // Port of erts/emulator/beam/dist.c:4408 (dist_ctrl_set_opt_3), OTP-29.1.1.
 pub(crate) extern "C" fn dist_ctrl_set_opt_3(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, option, value] = crate::bif_table::bif_args::<3>(reg);
-    set_opt(p, handle, option, value).word()
+    crate::native_hooks::from_raw(set_opt(p, handle, option, value).word())
 }
 
 /// `erts_internal:get_dflags/0`.
 // Port of erts/emulator/beam/dist.c:5543 (erts_internal_get_dflags_0), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_get_dflags_0(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    get_dflags(p).word()
+    crate::native_hooks::from_raw(get_dflags(p).word())
 }
 
 /// `erts_internal:get_creation/0`.
 // Port of erts/emulator/beam/dist.c:5571 (erts_internal_get_creation_0), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_get_creation_0(
     _c_p: *mut arinsal_beamasm::ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    get_creation().word()
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(get_creation().word())
 }
 
 /// `erts_internal:new_connection/1`.
 // Port of erts/emulator/beam/dist.c:5588 (erts_internal_new_connection_1), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_new_connection_1(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [node] = crate::bif_table::bif_args::<1>(reg);
-    new_connection(p, node).word()
+    crate::native_hooks::from_raw(new_connection(p, node).word())
 }
 
 /// `erts_internal:abort_pending_connection/2`.
 // Port of erts/emulator/beam/dist.c:5693 (erts_internal_abort_pending_connection_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_abort_pending_connection_2(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [node, dhandle] = crate::bif_table::bif_args::<2>(reg);
-    abort_pending_connection(p, node, dhandle).word()
+    crate::native_hooks::from_raw(abort_pending_connection(p, node, dhandle).word())
 }
 
 /// `erts_internal:create_dist_channel/3`.
 // Port of erts/emulator/beam/dist.c:5127 (erts_internal_create_dist_channel_3), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_create_dist_channel_3(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<3>(reg);
-    create_channel(p, &args).word()
+    crate::native_hooks::from_raw(create_channel(p, &args).word())
 }
 
 /// `net_kernel:dflag_unicode_io/1`.
 // Port of erts/emulator/beam/dist.c:6670 (net_kernel_dflag_unicode_io_1), OTP-29.1.1.
 pub(crate) extern "C" fn net_kernel_dflag_unicode_io_1(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     if pid.is_pid() {
-        return Term::atom(arinsal_term::atoms::TRUE).word();
+        return crate::native_hooks::from_raw(Term::atom(arinsal_term::atoms::TRUE).word());
     }
     if pid.classify() != TermKind::Pid {
-        return crate::natives::bif::bif_badarg(c_p);
+        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
     }
     let Some(dep) = node_tables::external_dist_entry(pid) else {
-        return crate::natives::bif::bif_badarg(c_p);
+        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
     };
     if dep.is_this() {
-        return Term::atom(arinsal_term::atoms::TRUE).word();
+        return crate::native_hooks::from_raw(Term::atom(arinsal_term::atoms::TRUE).word());
     }
     let unicode_io = dep.rlock().dflags & node_tables::DFLAG_UNICODE_IO != 0;
-    Term::atom(if unicode_io {
-        arinsal_term::atoms::TRUE
-    } else {
-        arinsal_term::atoms::FALSE
-    })
-    .word()
+    crate::native_hooks::from_raw(
+        Term::atom(if unicode_io {
+            arinsal_term::atoms::TRUE
+        } else {
+            arinsal_term::atoms::FALSE
+        })
+        .word(),
+    )
 }
 
 /// `erlang:dist_ctrl_input_handler/2`.
 // Port of erts/emulator/beam/dist.c:4532 (dist_ctrl_input_handler_2), OTP-29.1.1.
 pub(crate) extern "C" fn dist_ctrl_input_handler_2(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, handler] = crate::bif_table::bif_args::<2>(reg);
-    input_handler(p, handle, handler).word()
+    crate::native_hooks::from_raw(input_handler(p, handle, handler).word())
 }
 
 /// `erlang:dist_ctrl_get_data_notification/1`.
 // Port of erts/emulator/beam/dist.c:4272 (dist_ctrl_get_data_notification_1), OTP-29.1.1.
 pub(crate) extern "C" fn dist_ctrl_get_data_notification_1(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle] = crate::bif_table::bif_args::<1>(reg);
-    get_data_notification(p, handle).word()
+    crate::native_hooks::from_raw(get_data_notification(p, handle).word())
 }
 
 /// `print_suspended_on_de(to, to_arg, dep)`: the processes suspended on the entries of one

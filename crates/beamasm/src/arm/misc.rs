@@ -3,6 +3,7 @@
 use arinsal_a64::enc::Gpr;
 
 use super::beam_asm::{SUPER_TMP, TMP1};
+use crate::common::args::ArgWord;
 use crate::module::{ArgVal, BeamModuleAssembler};
 use crate::rt::{addr, apply, fixed_apply};
 use crate::{Update, emit_enter_runtime, emit_leave_runtime};
@@ -88,14 +89,16 @@ impl BeamModuleAssembler {
     /// `i_apply_fun`: `apply/2` with the fun and the argument list in X0, X1.
     // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:330-333 (emit_i_apply_fun), OTP-29.1.1.
     pub fn emit_i_apply_fun(&mut self) {
-        emit_apply_fun(self, false)
+        self.fragment_call(self.ga(crate::beam_asm_global::GlobalLabels::ApplyFunShared));
+        let target = self.emit_call_fun(false, false);
+        self.code.emit(|e| e.blr(target));
     }
 
     /// `i_apply_fun_last Deallocate`.
     // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:335-338 (emit_i_apply_fun_last),
     // OTP-29.1.1.
-    pub fn emit_i_apply_fun_last(&mut self, deallocate: ArgVal) {
-        self.deallocate(deallocate.val as u32);
+    pub fn emit_i_apply_fun_last(&mut self, deallocate: ArgWord) {
+        self.emit_deallocate(deallocate);
         self.emit_i_apply_fun_only()
     }
 
@@ -103,7 +106,10 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:340-344 (emit_i_apply_fun_only),
     // OTP-29.1.1.
     pub fn emit_i_apply_fun_only(&mut self) {
-        emit_apply_fun(self, true)
+        self.fragment_call(self.ga(crate::beam_asm_global::GlobalLabels::ApplyFunShared));
+        self.emit_leave_frame();
+        let target = self.emit_call_fun(false, false);
+        self.code.emit(|e| e.br(target));
     }
 
     /// `apply(c_p, reg, I, 0)` on X0..X2; a null Export* raises with `apply3_mfa` at the
@@ -186,25 +192,4 @@ impl BeamModuleAssembler {
         // instr_call.cpp:261,315 (emit_i_apply_only, emit_apply_last).
         self.code.mark_unreachable();
     }
-}
-
-// Port of erts/emulator/beam/jit/arm/instr_fun.cpp:330-344 (emit_i_apply_fun,
-// emit_i_apply_fun_only), OTP-29.1.1: the shared fragment unpacks the argument list into the
-// X registers and leaves the arity in x2 and the fun in x4 for `call_fun`. A malformed or too
-// long list raises with erlang:apply/2 as the current MFA.
-fn emit_apply_fun(asm: &mut BeamModuleAssembler, tail: bool) {
-    let apply_fun_shared = asm.ga(crate::beam_asm_global::GlobalLabels::ApplyFunShared);
-    let unpacked = asm.code.new_label();
-    asm.fragment_call(apply_fun_shared);
-    asm.code.cbz(Gpr::x(0), unpacked);
-    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:300-316 (emit_apply_fun_shared,
-    // `raise_error`: `ARG4 = &apply_mfa`), OTP-29.1.1.
-    static APPLY2_MFA: crate::bif::ErtsCodeMfa = crate::bif::ErtsCodeMfa {
-        module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
-        function: arinsal_term::Term::atom(arinsal_term::atoms::APPLY).word(),
-        arity: 2,
-    };
-    asm.branch_error_with_mfa(std::ptr::from_ref(&APPLY2_MFA) as usize);
-    asm.code.bind(unpacked);
-    asm.emit_dynamic_fun_call(tail, 0);
 }

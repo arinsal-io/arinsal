@@ -51,7 +51,7 @@ impl BeamModuleAssembler {
         })
     }
 
-    fn mov_var(&mut self, dst: Gpr, src: Gpr) {
+    pub(super) fn mov_var(&mut self, dst: Gpr, src: Gpr) {
         if dst != src {
             self.code.emit(|e| e.mov_reg(dst, src));
         }
@@ -103,7 +103,7 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub(crate) fn emit_bif_min_max(&mut self, cc: Cond, lhs: ArgVal, rhs: ArgVal, dst: ArgVal) {
         let (l, r) = self.load_two_sources(lhs, ARG1, rhs, ARG2);
-        let out = self.guard_destination(dst);
+        let out = self.pair_destination(dst, ARG1);
         let both_small = self.always_small(lhs) && self.always_small(rhs);
         let need_generic = !both_small;
         let generic = self.code.new_label();
@@ -165,8 +165,8 @@ impl BeamModuleAssembler {
             (l, r)
         };
         self.code.bind(next);
-        self.code.emit(|e| e.csel(out, r, l, cc));
-        self.store_guard_result(dst, out)
+        self.code.emit(|e| e.csel(out.reg, r, l, cc));
+        self.flush_var(out);
     }
 
     /// Emits `is_eq` (`==`).
@@ -478,16 +478,34 @@ impl BeamModuleAssembler {
     }
 
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp (sub), OTP-29.1.1.
-    fn sub_signed(&mut self, dst: Gpr, src: Gpr, value: i64) {
-        if (0..=4095).contains(&value) {
-            self.code.emit(|e| e.sub_imm(dst, src, value as u16, false));
-        } else if (-4095..0).contains(&value) {
-            self.code
-                .emit(|e| e.add_imm(dst, src, (-value) as u16, false));
+    pub(super) fn sub_signed(&mut self, dst: Gpr, mut src: Gpr, value: i64) {
+        let magnitude = value.unsigned_abs();
+        if magnitude == 0 && dst != src {
+            self.code.emit(|e| e.mov_reg(dst, src));
+        } else if magnitude < (1 << 24) {
+            let low = (magnitude & 0xfff) as u16;
+            let high = (magnitude >> 12) as u16;
+            let emit = if value < 0 {
+                arinsal_a64::enc::Emitter::add_imm
+            } else {
+                arinsal_a64::enc::Emitter::sub_imm
+            };
+            if low != 0 {
+                self.code.emit(|e| emit(e, dst, src, low, false));
+                src = dst;
+            }
+            if high != 0 {
+                self.code.emit(|e| emit(e, dst, src, high, true));
+            }
         } else {
-            self.mov_value(SUPER_TMP, value as u64);
-            self.code
-                .emit(|e| e.sub_reg(dst, src, SUPER_TMP, Shift::Lsl, 0));
+            self.code.emit(|e| {
+                e.mov_const(SUPER_TMP, magnitude)?;
+                if value < 0 {
+                    e.add_reg(dst, src, SUPER_TMP, Shift::Lsl, 0)
+                } else {
+                    e.sub_reg(dst, src, SUPER_TMP, Shift::Lsl, 0)
+                }
+            });
         }
     }
 
@@ -510,8 +528,8 @@ impl BeamModuleAssembler {
             && let Ok(literal_tuple) =
                 Tuple::try_from(term_from_bits(self.beamfile_get_literal(index as i64)))
         {
-            let (p, t) = self.load_two_sources(pos, ARG1, tuple, ARG2);
-            let output = self.guard_destination(destination);
+            let (p, t) = self.load_two_sources(pos, Gpr::x(2), tuple, Gpr::x(3));
+            let output = self.pair_destination(destination, ARG1);
             let fail_label = self.code.new_label();
             let next = self.code.new_label();
             let (min, max) = self.get_clamped_range(pos);
@@ -530,7 +548,7 @@ impl BeamModuleAssembler {
                 self.code.b_cond(Cond::Cs, fail_label);
             }
             self.code
-                .emit(|e| e.ldr_regoff(output, TMP1, Gpr::x(10), 3));
+                .emit(|e| e.ldr_regoff(output.reg, TMP1, Gpr::x(10), 3));
             if can_fail {
                 self.code.b(next);
             }
@@ -546,7 +564,7 @@ impl BeamModuleAssembler {
                 }
             }
             self.code.bind(next);
-            return self.store_guard_result(destination, output);
+            return self.flush_var(output);
         }
         let max_arity = (1_i64 << 58) - 1;
         let const_position =
@@ -554,7 +572,7 @@ impl BeamModuleAssembler {
         if const_position {
             let position = pos.get_signed() as u64;
             let tuple_reg = self.source_reg_into(tuple, ARG2);
-            let output = self.guard_destination(destination);
+            let output = self.pair_destination(destination, ARG1);
             let local_fail = self.code.new_label();
             let good = self.code.new_label();
             if self.exact_type(tuple, type_id::TUPLE) {
@@ -563,9 +581,9 @@ impl BeamModuleAssembler {
             } else {
                 if fail != 0 {
                     let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-                    self.emit_is_boxed(fail_label, tuple_reg);
+                    self.emit_is_boxed_arg(fail_label, tuple, tuple_reg);
                 } else {
-                    self.emit_is_boxed(local_fail, tuple_reg);
+                    self.emit_is_boxed_arg(local_fail, tuple, tuple_reg);
                 }
                 self.code.emit(|e| {
                     e.ldur(TMP2, tuple_reg, -2)?;
@@ -588,18 +606,19 @@ impl BeamModuleAssembler {
             }
             let offset = (position << 3) as i64 - 2;
             if (-256..256).contains(&offset) {
-                self.code.emit(|e| e.ldur(output, tuple_reg, offset as i16));
+                self.code
+                    .emit(|e| e.ldur(output.reg, tuple_reg, offset as i16));
             } else {
                 self.code.emit(|e| {
                     e.mov_const(SUPER_TMP, offset as u64)?;
-                    e.ldr_regoff(output, tuple_reg, SUPER_TMP, 0)
+                    e.ldr_regoff(output.reg, tuple_reg, SUPER_TMP, 0)
                 });
             }
-            return self.store_guard_result(destination, output);
+            return self.flush_var(output);
         }
         if self.exact_type(tuple, type_id::TUPLE) && fail == 0 {
             let (p, t) = self.load_two_sources(pos, ARG1, tuple, ARG2);
-            let output = self.guard_destination(destination);
+            let output = self.pair_destination(destination, ARG1);
             let bad = self.code.new_label();
             let good = self.code.new_label();
             self.code.emit(|e| {
@@ -625,18 +644,17 @@ impl BeamModuleAssembler {
             });
             self.code.b_cond(Cond::Ls, good);
             self.code.bind(bad);
-            self.mov_var(ARG1, p);
+            self.mov_arg_to_reg(ARG1, pos);
             self.mov_var(ARG2, t);
             self.fragment_call(self.ga(GlobalLabels::HandleElementErrorShared));
             self.code.bind(good);
             self.code
-                .emit(|e| e.ldr_regoff(output, TMP1, Gpr::x(10), 3));
-            return self.store_guard_result(destination, output);
+                .emit(|e| e.ldr_regoff(output.reg, TMP1, Gpr::x(10), 3));
+            return self.flush_var(output);
         }
         // Too much code to inline: call a helper fragment.
-        let (p, t) = self.load_two_sources(pos, ARG1, tuple, ARG2);
-        self.mov_var(ARG1, p);
-        self.mov_var(ARG2, t);
+        self.mov_arg_to_reg(ARG1, pos);
+        self.mov_arg_to_reg(ARG2, tuple);
         if fail != 0 {
             self.fragment_call(self.ga(GlobalLabels::BifElementGuardShared));
             let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
@@ -644,6 +662,8 @@ impl BeamModuleAssembler {
         } else {
             self.fragment_call(self.ga(GlobalLabels::BifElementBodyShared));
         }
-        self.store_guard_result(destination, ARG1)
+        let dst = self.pair_destination(destination, ARG1);
+        self.mov_var(dst.reg, ARG1);
+        self.flush_var(dst);
     }
 }

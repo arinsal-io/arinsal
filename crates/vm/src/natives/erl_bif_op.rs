@@ -10,7 +10,7 @@
 use crate::bif_table::bif_args;
 use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Term, TermKind, atoms, cmp, exact_eq, loose_eq};
+use arinsal_term::{ErtsCodePtr, Term, TermKind, atoms, cmp, exact_eq, loose_eq};
 
 /// `am_true` / `am_false`.
 #[inline(always)]
@@ -30,7 +30,7 @@ fn bool_arg(term: Term) -> Option<bool> {
 
 /// A two-boolean operator: the result, or `BIF_ERROR(BIF_P, BADARG)`.
 #[inline(always)]
-fn boolean_op(c_p: *mut ProcessHeader, reg: *mut u64, op: fn(bool, bool) -> bool) -> u64 {
+fn boolean_op(c_p: *mut ProcessHeader, reg: *mut Term, op: fn(bool, bool) -> bool) -> u64 {
     let [a, b] = bif_args::<2>(reg);
     match (bool_arg(a), bool_arg(b)) {
         (Some(x), Some(y)) => boolean(op(x, y)),
@@ -40,40 +40,44 @@ fn boolean_op(c_p: *mut ProcessHeader, reg: *mut u64, op: fn(bool, bool) -> bool
 
 /// `erlang:'and'/2`.
 // Port of erts/emulator/beam/erl_bif_op.c (and_2), OTP-29.1.1.
-pub(crate) extern "C" fn and_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    boolean_op(c_p, reg, |a, b| a & b)
+pub(crate) extern "C" fn and_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(boolean_op(c_p, reg, |a, b| a & b))
 }
 
 /// `erlang:'or'/2`.
 // Port of erts/emulator/beam/erl_bif_op.c (or_2), OTP-29.1.1.
-pub(crate) extern "C" fn or_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    boolean_op(c_p, reg, |a, b| a | b)
+pub(crate) extern "C" fn or_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(boolean_op(c_p, reg, |a, b| a | b))
 }
 
 /// `erlang:'xor'/2`.
 // Port of erts/emulator/beam/erl_bif_op.c (xor_2), OTP-29.1.1.
-pub(crate) extern "C" fn xor_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    boolean_op(c_p, reg, |a, b| a ^ b)
+pub(crate) extern "C" fn xor_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(boolean_op(c_p, reg, |a, b| a ^ b))
 }
 
 /// `erlang:'not'/1`.
 // Port of erts/emulator/beam/erl_bif_op.c (not_1), OTP-29.1.1.
-pub(crate) extern "C" fn not_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn not_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [a] = bif_args::<1>(reg);
-    match bool_arg(a) {
+    crate::native_hooks::from_raw(match bool_arg(a) {
         Some(value) => boolean(!value),
         None => bif_badarg(c_p),
-    }
+    })
 }
 
 /// A comparison BIF: `BIF_RET(CMP_xx(BIF_ARG_1, BIF_ARG_2) ? am_true : am_false)`.
 macro_rules! comparison {
     ($(#[$doc:meta])* $name:ident, $test:expr) => {
         $(#[$doc])*
-        pub(crate) extern "C" fn $name(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+        pub(crate) extern "C" fn $name(
+            _c_p: *mut ProcessHeader,
+            reg: *mut Term,
+            _i: arinsal_term::ErtsCodePtr,
+        ) -> Term {
             let [a, b] = bif_args::<2>(reg);
             let test: fn(Term, Term) -> bool = $test;
-            boolean(test(a, b))
+            crate::native_hooks::from_raw(boolean(test(a, b)))
         }
     };
 }
@@ -109,12 +113,16 @@ comparison!(
 
 /// `erlang:is_function/2`.
 // Port of erts/emulator/beam/erl_bif_op.c (is_function_2, erl_is_function), OTP-29.1.1.
-pub(crate) extern "C" fn is_function_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn is_function_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [function, arity] = bif_args::<2>(reg);
-    match function_arity_matches(function, arity) {
+    crate::native_hooks::from_raw(match function_arity_matches(function, arity) {
         Some(value) => boolean(value),
         None => bif_badarg(c_p),
-    }
+    })
 }
 
 /// `None` is `BADARG`: the arity is not a non-negative integer.
@@ -154,10 +162,14 @@ comparison!(
 macro_rules! type_test {
     ($(#[$doc:meta])* $name:ident, $test:expr) => {
         $(#[$doc])*
-        pub(crate) extern "C" fn $name(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+        pub(crate) extern "C" fn $name(
+            _c_p: *mut ProcessHeader,
+            reg: *mut Term,
+            _i: arinsal_term::ErtsCodePtr,
+        ) -> Term {
             let [a] = bif_args::<1>(reg);
             let test: fn(Term) -> bool = $test;
-            boolean(test(a))
+            crate::native_hooks::from_raw(boolean(test(a)))
         }
     };
 }
@@ -232,39 +244,47 @@ fn tagged_tuple_arity(term: Term, tag: Term) -> Option<usize> {
 
 /// `erlang:is_record/2`.
 // Port of erts/emulator/beam/erl_bif_op.c (is_record_2), OTP-29.1.1.
-pub(crate) extern "C" fn is_record_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn is_record_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [term, tag] = bif_args::<2>(reg);
     if tag.as_atom().is_none() {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     if tagged_tuple_arity(term, tag).is_some() {
-        return boolean(true);
+        return crate::native_hooks::from_raw(boolean(true));
     }
     // A native record: `RECORD_DEF_P(RECORD_INST_P(BIF_ARG_1))->name == BIF_ARG_2`.
-    boolean(
+    crate::native_hooks::from_raw(boolean(
         term.record_snapshot()
             .is_some_and(|record| Term::atom(record.name) == tag),
-    )
+    ))
 }
 
 /// `erlang:is_record/3`.
 // Port of erts/emulator/beam/erl_bif_op.c (is_record_3), OTP-29.1.1.
-pub(crate) extern "C" fn is_record_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn is_record_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [term, tag, size] = bif_args::<3>(reg);
     if tag.as_atom().is_none() {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     if size.as_atom().is_some() {
         // Port of erts/emulator/beam/erl_record.c (erl_is_native_record): the definition's
         // module is BIF_ARG_2 and its name BIF_ARG_3.
-        return boolean(term.record_snapshot().is_some_and(|record| {
-            Term::atom(record.module) == tag && Term::atom(record.name) == size
-        }));
+        return crate::native_hooks::from_raw(boolean(term.record_snapshot().is_some_and(
+            |record| Term::atom(record.module) == tag && Term::atom(record.name) == size,
+        )));
     }
-    match size.as_small() {
+    crate::native_hooks::from_raw(match size.as_small() {
         Some(size) => boolean(
             tagged_tuple_arity(term, tag).is_some_and(|arity| i64::try_from(arity) == Ok(size)),
         ),
         None => bif_badarg(c_p),
-    }
+    })
 }

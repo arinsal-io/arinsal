@@ -190,7 +190,7 @@ impl BeamGlobalAssembler {
     pub(super) fn emit_catch_end_shared(&mut self) -> Result<(), ExecError> {
         use arinsal_term::{Term, atoms};
 
-        self.bind(GlobalLabels::CatchEndShared)?;
+        self.bind(GlobalLabels::CatchEndShared);
         let garbage_collect = self.label(GlobalLabels::GarbageCollect);
         let code = &mut self.code;
         let not_throw = code.new_label();
@@ -425,16 +425,13 @@ fn emit_i_length_guard_shared(code: &mut CodeBuffer, context_switch: arinsal_a64
     code.emit(|e| e.ret(Gpr::x(30)));
 }
 
-// erts calls the arithmetic runtime with `Update::eReductions` alone because erl_arith.c
-// allocates with `HeapFragOnlyAlloc`. The arinsal_arith bodies behind erl_arith.rs may still
-// build on the process heap, so the calls also publish and reload HTOP and E (as I_BIF_UPDATE).
-const ARITH_UPDATE: Update = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
+const ARITH_UPDATE: Update = Update::REDUCTIONS;
 const ARG5: Gpr = Gpr::x(4);
 const TMP3: Gpr = Gpr::x(10);
 const TMP4: Gpr = Gpr::x(11);
-// erts TMP_MEM3q and TMP_MEM4q (`tmp_mem[2]`, `tmp_mem[3]`); see `emit_int_div_rem_generic`.
 const TMP_MEM3: u32 = crate::arm::beam_asm::tmp_mem_ref(2);
 const TMP_MEM4: u32 = crate::arm::beam_asm::tmp_mem_ref(3);
+const TMP_MEM5: u32 = crate::arm::beam_asm::tmp_mem_ref(4);
 const MAKE_SMALL_0: u64 = 0xf;
 const SMALL_BITS: u8 = 60;
 
@@ -502,7 +499,9 @@ fn emit_arith_fragments(
         (rt(crate::rt::erts_bsr as *const ()), &ERLANG_BSR_MFA),
     ]) {
         code.bind(*label);
-        emit_binary_body_shared(code, f, mfa, raise_exception);
+        enter_runtime_frame(code);
+        code.emit(|e| e.stp(ARG2, ARG3, SCHEDULER_REGS, TMP_MEM1 as i16));
+        emit_binary_body_runtime_call(code, f, mfa, raise_exception);
     }
     code.bind(labels[15]);
     emit_unary_body_shared(
@@ -519,17 +518,27 @@ fn emit_arith_fragments(
 /// ARG2 = LHS, ARG3 = RHS; the module code has executed `emit_enter_runtime`. The result is
 /// returned in ARG1; an error raises from `mfa` with the operands in X0/X1.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:114-143 (emit_plus_body_shared),
-// :303-332 (emit_minus_body_shared) and :1137-1164 (emit_bitwise_fallback_body), OTP-29.1.1.
+// :303-332 (emit_minus_body_shared), OTP-29.1.1.
 fn emit_binary_body_shared(
     code: &mut CodeBuffer,
     function: usize,
     mfa: &'static crate::bif::ErtsCodeMfa,
     raise_exception: arinsal_a64::buf::Label,
 ) {
-    let error = code.new_label();
     // Save original arguments for the error path.
     code.emit(|e| e.stp(ARG2, ARG3, SCHEDULER_REGS, TMP_MEM1 as i16));
     enter_runtime_frame(code);
+    emit_binary_body_runtime_call(code, function, mfa, raise_exception);
+}
+
+// Port of erts/emulator/beam/jit/arm/instr_arith.cpp:127,316,1147, OTP-29.1.1.
+fn emit_binary_body_runtime_call(
+    code: &mut CodeBuffer,
+    function: usize,
+    mfa: &'static crate::bif::ErtsCodeMfa,
+    raise_exception: arinsal_a64::buf::Label,
+) {
+    let error = code.new_label();
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
         runtime_call(e, function)
@@ -539,7 +548,7 @@ fn emit_binary_body_shared(
     code.emit(|e| e.ret(Gpr::x(30)));
     code.bind(error);
     // emit_enter_runtime() was done in the module code.
-    emit_leave_runtime(code, 0, ARITH_UPDATE);
+    emit_leave_runtime(code, 0, Update::NONE);
     // Place the original arguments in X registers.
     code.emit(|e| {
         e.ldp(XREG0, XREG1, SCHEDULER_REGS, TMP_MEM1 as i16)?;
@@ -560,14 +569,18 @@ fn emit_unary_body_shared(
     raise_exception: arinsal_a64::buf::Label,
 ) {
     let error = code.new_label();
-    enter_runtime_frame(code);
-    code.emit(|e| {
-        if undo_inversion {
+    if undo_inversion {
+        enter_runtime_frame(code);
+        code.emit(|e| {
             // Undo the speculative inversion in module code.
             e.eor_imm(ARG2, ARG1, !15u64)?;
-        }
-        // Save the original argument for the error path.
-        e.str_uoff(ARG2, SCHEDULER_REGS, TMP_MEM1)?;
+            e.str_uoff(ARG2, SCHEDULER_REGS, TMP_MEM1)
+        });
+    } else {
+        code.emit(|e| e.str_uoff(ARG2, SCHEDULER_REGS, TMP_MEM1));
+        enter_runtime_frame(code);
+    }
+    code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
         runtime_call(e, function)
     });
@@ -575,7 +588,7 @@ fn emit_unary_body_shared(
     code.cbz(ARG1, error);
     code.emit(|e| e.ret(Gpr::x(30)));
     code.bind(error);
-    emit_leave_runtime(code, 0, ARITH_UPDATE);
+    emit_leave_runtime(code, 0, Update::NONE);
     code.emit(|e| {
         e.ldr_uoff(XREG0, SCHEDULER_REGS, TMP_MEM1)?;
         e.mov_const(ARG4, mfa_address(mfa))
@@ -634,8 +647,7 @@ fn emit_mul_add_body_shared(code: &mut CodeBuffer, raise_exception: arinsal_a64:
 
     code.bind(error);
     code.emit(|e| {
-        e.ldr_uoff(XREG0, SCHEDULER_REGS, TMP_MEM3)?;
-        e.ldr_uoff(XREG1, SCHEDULER_REGS, TMP_MEM4)?;
+        e.ldp(XREG0, XREG1, SCHEDULER_REGS, TMP_MEM3 as i16)?;
         e.mov_const(ARG4, mfa_address(&crate::bif::ERLANG_PLUS_MFA))
     });
     // The product is a value: the addition failed.
@@ -695,9 +707,9 @@ fn emit_int128_to_big_shared(code: &mut CodeBuffer) {
     });
     code.bind(positive);
     enter_runtime_frame(code);
-    emit_enter_runtime(code, 6, ARITH_UPDATE);
+    emit_enter_runtime(code, 6, Update::NONE);
     code.emit(|e| runtime_call(e, addr(rt::beam_jit_int128_to_big as *const ())));
-    emit_leave_runtime(code, 6, ARITH_UPDATE);
+    emit_leave_runtime(code, 6, Update::NONE);
     leave_runtime_frame(code);
     code.emit(|e| e.ret(Gpr::x(30)));
 }
@@ -768,25 +780,21 @@ fn emit_int_div_rem_small(
 }
 
 /// `erts_int_div_rem(c_p, ARG2, ARG3, &q, &r)`; leaves `tst` of its result in the flags (Z set
-/// on error) and the quotient and remainder in ARG1/ARG2. The two result words are TMP_MEM4q
-/// and TMP_MEM3q here (erts: TMP_MEM4q/TMP_MEM5q); `erts_int_div_rem` writes them only on
-/// success, so the body fragment's saved MFA in TMP_MEM3q survives an error.
+/// on error) and the quotient and remainder in ARG1/ARG2.
 // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:777-797 and :841-857, OTP-29.1.1.
 fn emit_int_div_rem_generic(code: &mut CodeBuffer) {
     use arinsal_a64::enc::Shift;
     code.emit(|e| {
         e.mov_reg(ARG1, C_P)?;
         crate::arm::beam_asm::lea_sched_ref(e, ARG4, TMP_MEM4)?;
-        crate::arm::beam_asm::lea_sched_ref(e, ARG5, TMP_MEM3)?;
+        crate::arm::beam_asm::lea_sched_ref(e, ARG5, TMP_MEM5)?;
         runtime_call(e, addr(rt::erts_int_div_rem as *const ()))
     });
     emit_leave_runtime(code, 6, ARITH_UPDATE);
     leave_runtime_frame(code);
     code.emit(|e| {
-        // The result is a C `int`: only w0 is defined.
-        e.tst_reg(Gpr::w(0), Gpr::w(0), Shift::Lsl, 0)?;
-        e.ldr_uoff(ARG1, SCHEDULER_REGS, TMP_MEM4)?;
-        e.ldr_uoff(ARG2, SCHEDULER_REGS, TMP_MEM3)
+        e.tst_reg(ARG1, ARG1, Shift::Lsl, 0)?;
+        e.ldp(ARG1, ARG2, SCHEDULER_REGS, TMP_MEM4 as i16)
     });
 }
 

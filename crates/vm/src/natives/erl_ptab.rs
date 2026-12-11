@@ -12,7 +12,7 @@ use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{MagicBin, Term, TermBuilder, TermError};
+use arinsal_term::{ErtsCodePtr, MagicBin, Term, TermBuilder, TermError};
 use std::sync::atomic::Ordering;
 
 static PTAB_LIST_CONTINUE_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
@@ -227,23 +227,27 @@ arinsal_term::magic_payload!(TrapContext<PtabListBifData> => cleanup_ptab_list_b
 
 /// `processes/0`.
 // Port of erts/emulator/beam/bif.c (processes_0), OTP-29.1.1.
-pub(crate) extern "C" fn processes_0(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    ptab_list(c_p, reg, i, true)
+pub(crate) extern "C" fn processes_0(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(ptab_list(c_p, reg, i, true))
 }
 
 /// `ports/0`.
 // Port of erts/emulator/beam/bif.c (ports_0), OTP-29.1.1.
-pub(crate) extern "C" fn ports_0(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    ptab_list(c_p, reg, i, false)
+pub(crate) extern "C" fn ports_0(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(ptab_list(c_p, reg, i, false))
 }
 
 /// `erlang:ptab_list_continue/2`.
 // Port of erts/emulator/beam/erl_ptab.c (ptab_list_continue), OTP-29.1.1.
 pub(crate) extern "C" fn ptab_list_continue_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [mut accumulator, mut magic_ref] = bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
     let reds_left = p.heap().abi.fcalls.max(0) as u32;
@@ -252,25 +256,29 @@ pub(crate) extern "C" fn ptab_list_continue_2(
         ptab_list_bif_engine(p, state, &mut accumulator, Some(&mut magic_ref), reds_left)
     });
     let Some(result) = result else {
-        return fail(c_p, TermError::BadArg);
+        return crate::native_hooks::from_raw(fail(c_p, TermError::BadArg));
     };
     set_bif_arg(reg, 0, accumulator);
     set_bif_arg(reg, 1, magic_ref);
     let done = match result {
         Ok(done) => done,
         Err(error) => {
-            return fail(c_p, error);
+            return crate::native_hooks::from_raw(fail(c_p, error));
         }
     };
     if done {
-        return crate::native_hooks::raw(accumulator);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(accumulator));
     }
 
     crate::bif_traps::vbump_all_reds(p);
-    bif_trap_export(p, ptab_list_continue_export(), &[accumulator, magic_ref])
+    crate::native_hooks::from_raw(bif_trap_export(
+        p,
+        ptab_list_continue_export(),
+        &[accumulator, magic_ref],
+    ))
 }
 
-fn ptab_list(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64, processes: bool) -> u64 {
+fn ptab_list(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr, processes: bool) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let reds_left = p.heap().abi.fcalls.max(0) as u32;
 

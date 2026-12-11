@@ -69,10 +69,10 @@ fn swap_of_adjacent_y_registers_is_one_ldp_and_one_stp() {
 fn get_two_tuple_elements_is_one_ldp_from_the_tuple_pointer() {
     assert_size(4, |asm| {
         asm.emit_get_two_tuple_elements(
-            ArgVal::xreg(0),
-            ArgVal::word(8),
-            ArgVal::xreg(1),
-            ArgVal::xreg(2),
+            ArgVal::xreg(0).into(),
+            ArgVal::word(8).into(),
+            ArgVal::xreg(1).into(),
+            ArgVal::xreg(2).into(),
         )
     });
 }
@@ -81,10 +81,10 @@ fn get_two_tuple_elements_is_one_ldp_from_the_tuple_pointer() {
 fn get_tuple_element_swap_is_a_move_and_a_load() {
     assert_size(8, |asm| {
         asm.emit_get_tuple_element_swap(
-            ArgVal::xreg(0),
-            ArgVal::word(16),
-            ArgVal::xreg(1),
-            ArgVal::xreg(2),
+            ArgVal::xreg(0).into(),
+            ArgVal::word(16).into(),
+            ArgVal::xreg(1).into(),
+            ArgVal::xreg(2).into(),
         )
     });
 }
@@ -153,10 +153,10 @@ fn init_yregs_of_four_slots_is_one_vector_pair_store() {
 fn put_list_deallocate_reads_y0_with_a_post_index_load() {
     assert_size(12, |asm| {
         asm.emit_put_list_deallocate(
-            ArgVal::yreg(0),
-            ArgVal::xreg(1),
-            ArgVal::xreg(2),
-            ArgVal::word(1),
+            ArgVal::yreg(0).into(),
+            ArgVal::xreg(1).into(),
+            ArgVal::xreg(2).into(),
+            ArgVal::word(1).into(),
         )
     });
 }

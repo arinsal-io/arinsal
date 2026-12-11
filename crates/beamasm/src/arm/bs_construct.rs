@@ -543,7 +543,11 @@ impl BeamModuleAssembler {
                 let data_words = num_bits.div_ceil(64);
                 let heap_words = 2 + data_words;
                 allocated_size = (data_words * 8) as i64;
-                self.emit_gc_test(0, alloc + heap_words as u32, live);
+                self.emit_gc_test(
+                    crate::common::args::ArgWord::new(0),
+                    crate::common::args::ArgWord::new(u64::from(alloc) + heap_words),
+                    crate::common::args::ArgWord::new(u64::from(live)),
+                );
                 self.code.emit(|e| {
                     e.mov_const(TMP1, HEAP_BITS_HEADER_ZERO + data_words * 64)?;
                     e.mov_const(TMP2, num_bits)?;

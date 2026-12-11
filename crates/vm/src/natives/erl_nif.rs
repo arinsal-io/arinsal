@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use crate::{MsaccState, Pid, SchedulerType, erts_msacc_push_and_set_state};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Term, TermBuilder, TermKind};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, TermKind};
 use arinsal_thr_progress::ethread::{
     ErtsTse, erts_tse_fetch, erts_tse_reset, erts_tse_set, erts_tse_wait, tse_load, tse_store,
 };
@@ -1283,7 +1283,7 @@ fn send_resource_monitor(
 // erl_nif.c: erts_proc_sig_send_demonitor for a resource monitor.
 #[unsafe(no_mangle)]
 pub(crate) extern "Rust" fn erts_proc_sig_send_demonitor(origin: arinsal_nif::ResourceMonitor) {
-    crate::signals::erts_proc_sig_send_demonitor(
+    crate::erl_proc_sig_queue::erts_proc_sig_send_demonitor(
         None,
         Term::atom(arinsal_term::atoms::SYSTEM),
         true,
@@ -1353,14 +1353,18 @@ pub(super) fn port_command(from: Term, port: Term, data: Term) -> bool {
 
 /// `erlang:load_nif/2` rejects calls through apply; the instruction path is `i_load_nif`.
 // Port of erts/emulator/beam/erl_nif.c (load_nif_2), OTP-29.1.1.
-pub(crate) extern "C" fn load_nif_2(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn load_nif_2(
+    c_p: *mut ProcessHeader,
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if c_p.is_null() {
-        return 0;
+        return crate::native_hooks::from_raw(0);
     }
-    load_nif_error(
+    crate::native_hooks::from_raw(load_nif_error(
         c_p.cast(),
         "bad_lib",
         "load_nif/2 must be explicitly called from the NIF module. It cannot be called through apply/3.",
     )
-    .word()
+    .word())
 }

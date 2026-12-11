@@ -191,10 +191,10 @@ pub(super) fn guard_entry(word: u64) -> Bif {
 /// being `psp`, and returns its term (`THE_NON_VALUE` for `BIF_ERROR`).
 // Port of erts/emulator/beam/erl_db_util.c (db_prog_match matchCall0..3), OTP-29.1.1.
 #[inline(always)]
-pub(super) fn call_bif(bif: Bif, build_proc: &mut ProcessHeap, bif_args: *mut u64) -> Term {
+pub(super) fn call_bif(bif: Bif, build_proc: &mut ProcessHeap, bif_args: *mut Term) -> Term {
     // `Process.heap` is its first field and `ProcessHeap.abi` the `ProcessHeader` BIFs take.
     let c_p = std::ptr::from_mut(build_proc).cast::<arinsal_term::NativeAbi>();
-    crate::native_hooks::from_raw(bif(c_p, bif_args, 0))
+    bif(c_p, bif_args, arinsal_term::ErtsCodePtr::NULL)
 }
 
 /// `ERTS_DEFAULT_MS_HEAP_SIZE`: words of the run heap embedded in the pseudo process.

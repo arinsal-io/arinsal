@@ -49,28 +49,28 @@ impl BeamGlobalAssembler {
             call_bif_shared: self.label(GlobalLabels::CallBifShared),
             dispatch_bif: self.label(GlobalLabels::DispatchBif),
         };
-        self.bind(GlobalLabels::ExportTrampoline)?;
+        self.bind(GlobalLabels::ExportTrampoline);
         emit_export_fragment(&mut self.code, nif.call_bif_shared, raise_exception);
-        self.bind(GlobalLabels::CallLightBifShared)?;
+        self.bind(GlobalLabels::CallLightBifShared);
         emit_call_light_bif_shared(&mut self.code, context_switch, raise_exception_shared);
         // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp:176-229
         // (emit_i_breakpoint_trampoline_shared), OTP-29.1.1: the trampoline only calls this
         // fragment; it passes (c_p, identity, site) and a trap return to the helper. That is the
         // helper ABI, not ARG3/ARG4 of call_light_bif_shared.
-        self.bind(GlobalLabels::IBreakpointTrampolineShared)?;
+        self.bind(GlobalLabels::IBreakpointTrampolineShared);
         emit_breakpoint_shared(&mut self.code, raise_exception_shared, nif.call_nif_early);
-        self.bind(GlobalLabels::ILineBreakpointTrampolineShared)?;
+        self.bind(GlobalLabels::ILineBreakpointTrampolineShared);
         let line_breakpoint_cleanup = self.label(GlobalLabels::ILineBreakpointCleanup);
         emit_line_breakpoint_shared(&mut self.code, garbage_collect, line_breakpoint_cleanup);
-        self.bind(GlobalLabels::SaveCallsExport)?;
+        self.bind(GlobalLabels::SaveCallsExport);
         emit_save_calls_export_fragment(&mut self.code);
-        self.bind(GlobalLabels::ApplyFunShared)?;
-        emit_apply_fun_fragment(&mut self.code);
-        self.bind(GlobalLabels::UnloadedFun)?;
-        self.emit_unloaded_fun()?;
-        self.bind(GlobalLabels::HandleCallFunError)?;
-        self.emit_handle_call_fun_error()?;
-        self.bind(GlobalLabels::SaveCallsFun)?;
+        self.bind(GlobalLabels::ApplyFunShared);
+        emit_apply_fun_fragment(&mut self.code, raise_exception);
+        self.bind(GlobalLabels::UnloadedFun);
+        self.emit_unloaded_fun();
+        self.bind(GlobalLabels::HandleCallFunError);
+        self.emit_handle_call_fun_error();
+        self.bind(GlobalLabels::SaveCallsFun);
         emit_save_calls_fun_fragment(&mut self.code);
         emit_nif_fragments(
             &mut self.code,
@@ -81,21 +81,21 @@ impl BeamGlobalAssembler {
                 raise_exception_shared,
             },
         );
-        self.bind(GlobalLabels::BifIsEqExactShared)?;
+        self.bind(GlobalLabels::BifIsEqExactShared);
         emit_bif_is_eq_exact_shared(&mut self.code);
-        self.bind(GlobalLabels::BifIsNeExactShared)?;
+        self.bind(GlobalLabels::BifIsNeExactShared);
         emit_bif_is_ne_exact_shared(&mut self.code);
-        self.bind(GlobalLabels::IsEqExactListShared)?;
+        self.bind(GlobalLabels::IsEqExactListShared);
         emit_is_eq_exact_list_shared(&mut self.code);
-        self.bind(GlobalLabels::ArithCompareShared)?;
+        self.bind(GlobalLabels::ArithCompareShared);
         emit_arith_compare_shared(&mut self.code);
-        self.bind(GlobalLabels::BifElementBodyShared)?;
+        self.bind(GlobalLabels::BifElementBodyShared);
         emit_bif_element_body_shared(&mut self.code, raise_exception);
-        self.bind(GlobalLabels::BifElementGuardShared)?;
+        self.bind(GlobalLabels::BifElementGuardShared);
         emit_bif_element_guard_shared(&mut self.code);
-        self.bind(GlobalLabels::HandleElementErrorShared)?;
+        self.bind(GlobalLabels::HandleElementErrorShared);
         emit_handle_element_error_shared(&mut self.code, raise_exception);
-        self.bind(GlobalLabels::BifExportTrap)?;
+        self.bind(GlobalLabels::BifExportTrap);
         emit_bif_export_trap(&mut self.code);
         Ok(())
     }
@@ -321,7 +321,11 @@ const XREG1: Gpr = Gpr::x(26);
 
 // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:52-57 (BeamGlobalAssembler::
 // emit_raise_badarg), OTP-29.1.1: `freason = BADARG`, ARG4 = the MFA, `b raise_exception`.
-fn emit_raise_badarg(code: &mut CodeBuffer, raise_exception: Label, mfa: &'static ErtsCodeMfa) {
+pub(super) fn emit_raise_badarg(
+    code: &mut CodeBuffer,
+    raise_exception: Label,
+    mfa: &'static ErtsCodeMfa,
+) {
     code.emit(|e| {
         e.mov_const(TMP1, arinsal_term::exc::EXC_BADARG)?;
         e.str_uoff(TMP1, Gpr::x(21), process::FREASON as u32)?;
@@ -486,74 +490,65 @@ fn emit_framed_call(code: &mut CodeBuffer, target: usize, zero_extra: bool) {
     });
 }
 
-// Port of erts/emulator/beam/jit/arm/instr_fun.cpp:253-328 (emit_apply_fun_shared), OTP-29.1.1:
-// the fun (X0) goes to x3 and the arity to x2 for `call_fun`; x0 is zero once every argument is
-// in the X registers. A malformed list or one with too many elements sets BADARG or
-// SYSTEM_LIMIT and returns nonzero with X0 and X1 untouched; the caller raises with
-// `apply_mfa` (erlang:apply/2) as erts' `raise_error` label does.
-fn emit_apply_fun_fragment(code: &mut CodeBuffer) {
+// Port of erts/emulator/beam/jit/arm/instr_fun.cpp:253, OTP-29.1.1 (emit_apply_fun_shared).
+fn emit_apply_fun_fragment(code: &mut CodeBuffer, raise_exception: Label) {
+    const ARG3: Gpr = Gpr::x(2);
+    const ARG4: Gpr = Gpr::x(3);
+    const ARG5: Gpr = Gpr::x(4);
+    static APPLY_MFA: ErtsCodeMfa = ErtsCodeMfa {
+        module: arinsal_term::Term::atom(arinsal_term::atoms::ERLANG).word(),
+        function: arinsal_term::Term::atom(arinsal_term::atoms::APPLY).word(),
+        arity: 2,
+    };
+
     let unpack_next = code.new_label();
     let malformed_list = code.new_label();
+    let raise_error = code.new_label();
     let finished = code.new_label();
     code.emit(|e| {
-        e.mov_reg(Gpr::x(2), Gpr::xzr())?;
-        e.mov_reg(Gpr::x(3), Gpr::x(25))?;
-        e.mov_reg(Gpr::x(5), Gpr::x(26))
+        e.mov_reg(ARG3, Gpr::xzr())?;
+        e.mov_reg(ARG4, Gpr::x(25))?;
+        e.mov_reg(ARG5, Gpr::x(26))
     });
     // No X register is live: the arguments are written straight to the X register array.
     emit_enter_runtime(code, 0, Update::X_REGS);
     code.emit(|e| {
-        e.mov_reg(Gpr::x(9), Gpr::x(5))?;
-        crate::arm::beam_asm::load_x_reg_array(e, Gpr::x(10))
+        e.mov_reg(TMP1, ARG5)?;
+        crate::arm::beam_asm::load_x_reg_array(e, TMP2)
     });
     code.bind(unpack_next);
-    code.emit(|e| e.cmp_imm(Gpr::x(9), 0x3b, false));
+    code.emit(|e| e.cmp_imm(TMP1, 0x3b, false));
     code.b_cond(Cond::Eq, finished);
     // _TAG_PRIMARY_MASK - TAG_PRIMARY_LIST == 1 << 1: anything but a cons has bit 1 set.
-    code.tbnz(Gpr::x(9), 1, malformed_list);
+    code.tbnz(TMP1, 1, malformed_list);
     code.emit(|e| {
-        e.sub_imm(Gpr::x(9), Gpr::x(9), 1, false)?;
-        e.ldp(Gpr::x(11), Gpr::x(9), Gpr::x(9), 0)?;
-        e.str_post(Gpr::x(11), Gpr::x(10), 8)?;
-        e.add_imm(Gpr::x(2), Gpr::x(2), 1, false)?;
-        e.cmp_imm(Gpr::x(2), APPLY_MAX_ARGS, false)
+        e.sub_imm(TMP1, TMP1, 1, false)?;
+        e.ldp(TMP3, TMP1, TMP1, 0)?;
+        e.str_post(TMP3, TMP2, 8)?;
+        e.add_imm(ARG3, ARG3, 1, false)?;
+        e.cmp_imm(ARG3, APPLY_MAX_ARGS, false)
     });
     code.b_cond(Cond::Cc, unpack_next);
-    // Too many arguments: SYSTEM_LIMIT; anything but a proper list: BADARG. X0 and X1 (the
-    // fun and the list) stay in their cached registers for the raise.
-    let raise_error = code.new_label();
-    let system_limit = (
-        crate::exc::EXC_SYSTEM_LIMIT,
-        arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM_LIMIT).word(),
-    );
-    let badarg = (
-        crate::exc::EXC_BADARG,
-        arinsal_term::Term::atom(arinsal_term::atoms::BADARG).word(),
-    );
-    code.emit(|e| {
-        e.mov_const(Gpr::x(9), system_limit.0)?;
-        e.mov_const(Gpr::x(10), system_limit.1)
-    });
+    code.emit(|e| e.mov_const(TMP1, crate::exc::EXC_SYSTEM_LIMIT));
     code.b(raise_error);
     code.bind(malformed_list);
-    code.emit(|e| {
-        e.mov_const(Gpr::x(9), badarg.0)?;
-        e.mov_const(Gpr::x(10), badarg.1)
-    });
+    code.emit(|e| e.mov_const(TMP1, crate::exc::EXC_BADARG));
     code.bind(raise_error);
     emit_leave_runtime(code, 0, Update::X_REGS);
     code.emit(|e| {
-        e.str_uoff(Gpr::x(9), Gpr::x(21), process::FREASON as u32)?;
-        e.str_uoff(Gpr::x(10), Gpr::x(21), process::FVALUE as u32)?;
-        e.mov_const(Gpr::x(0), 1)?;
-        e.ret(Gpr::x(30))
+        e.mov_reg(Gpr::x(25), ARG4)?;
+        e.mov_reg(Gpr::x(26), ARG5)?;
+        e.str_uoff(TMP1, Gpr::x(21), process::FREASON as u32)?;
+        e.mov_const(ARG4, std::ptr::from_ref(&APPLY_MFA) as u64)
     });
+    code.b(raise_exception);
     code.bind(finished);
-    emit_leave_runtime(code, 6, Update::X_REGS);
     code.emit(|e| {
-        e.mov_reg(Gpr::x(0), Gpr::xzr())?;
-        e.ret(Gpr::x(30))
+        e.lsl_imm(ARG3, ARG3, 8)?;
+        e.add_imm(ARG3, ARG3, 0x14, false)
     });
+    emit_leave_runtime(code, 6, Update::X_REGS);
+    code.emit(|e| e.ret(Gpr::x(30)));
 }
 
 // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:164-210, OTP-29.1.1.

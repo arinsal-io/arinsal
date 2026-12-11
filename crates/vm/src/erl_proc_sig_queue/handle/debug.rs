@@ -120,7 +120,7 @@ fn debug_foreach_sig(sig: MessageNodePtr, visitor: &mut impl SigVisitor) {
 // Port of erts/emulator/beam/erl_node_tables.c (insert_process: `msg_list[] =
 // {proc->msg_frag}`), OTP-29.1.1.
 pub(crate) fn erts_debug_foreach_msg_frag(process: &Process, mut f: impl FnMut(MessageNodePtr)) {
-    super::super::message_queue::msg_frag_nodes(&process.heap).for_each(&mut f);
+    crate::process::msg_frag_nodes(&process.heap).for_each(&mut f);
 }
 
 /// `insert_message(msg, type, proc)`: the references of one message, to `visitor`.

@@ -13,7 +13,7 @@ use std::ptr::NonNull;
 /// the MAIN lock the call took (`*plp |= ERTS_PROC_LOCK_MAIN`). The caller copies the message
 /// and queues it under that lock; dropping this releases it (`erts_proc_unlock` in the caller
 /// of `erts_send_message`).
-pub(in crate::process) struct OnHeap<'p> {
+pub(crate) struct OnHeap<'p> {
     c_p: *mut Process,
     hp: *mut u64,
     _main: Option<crate::MainLock<'p>>,
@@ -29,7 +29,7 @@ impl OnHeap<'_> {
 
     /// Copy the message and sequential-trace token at the cursor returned by heap allocation.
     // Port of erts/emulator/beam/erl_message.c:815-821,857-863 (erts_send_message), OTP-29.1.1.
-    pub(in crate::process) fn copy_message(
+    pub(crate) fn copy_message(
         &mut self,
         message: &mut MessageNode,
         value: Term,
@@ -54,7 +54,7 @@ impl OnHeap<'_> {
     }
 
     /// Build in the reserved block and release unused words.
-    pub(in crate::process) fn build<R>(
+    pub(crate) fn build<R>(
         &mut self,
         words: usize,
         build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> R,
@@ -66,7 +66,7 @@ impl OnHeap<'_> {
 
     /// Initialize the message factory from the reserved block and undo it on failure.
     // Port of erts/emulator/beam/erl_message.c:1248-1277 (erts_factory_message_create), OTP-29.1.1.
-    pub(in crate::process) fn build_factory<R>(
+    pub(crate) fn build_factory<R>(
         &mut self,
         words: usize,
         build: impl FnOnce(&mut MessageHeapBuilder<'_>) -> Option<R>,
@@ -84,7 +84,7 @@ impl OnHeap<'_> {
 // Port of erts/emulator/beam/erl_process.h:2879 (erts_alloc_message_heap_state) and
 // erl_message.c:622 (erts_try_alloc_message_on_heap), OTP-29.1.1.
 #[inline]
-pub(in crate::process) fn erts_alloc_message_heap_state<'p>(
+pub(crate) fn erts_alloc_message_heap_state<'p>(
     receiver: &'p ProcRef,
     current: Option<*mut Process>,
     state: &mut u32,
@@ -149,7 +149,7 @@ struct ErtsChangeOffHeapMessageQueue {
     lop: ErtsThrPrgrLaterOp,
 }
 
-pub(in crate::process) fn schedule_msgq_off_heap(pid: Pid) {
+pub(crate) fn schedule_msgq_off_heap(pid: Pid) {
     let data = erts_alloc_fnf(
         ErtsAlcType::MSGQ_CHNG,
         size_of::<ErtsChangeOffHeapMessageQueue>(),
@@ -174,7 +174,7 @@ fn change_off_heap_msgq(data: *mut ()) {
     let data = NonNull::new(data.cast::<ErtsChangeOffHeapMessageQueue>()).expect("later op data");
     // SAFETY: only the scheduled operation uses this allocation, which its caller initialized.
     let pid = Pid::from_term(unsafe { data.as_ref().pid }).expect("internal pid");
-    crate::process::sig_queue::adj_msgq::erts_proc_sig_send_move_msgq_off_heap(pid);
+    crate::erl_proc_sig_queue::handle::adj_msgq::erts_proc_sig_send_move_msgq_off_heap(pid);
     erts_free(ErtsAlcType::MSGQ_CHNG, data.cast());
 }
 
@@ -188,7 +188,7 @@ pub(crate) fn nif_select_signal_data(node: &MessageNode) -> (Term, RawFd) {
 
 /// Read the fragment tail of a prepared GEN_EXIT.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (get_exit_signal_data), OTP-29.1.1.
-pub(in crate::process) fn exit_signal_data(
+pub(crate) fn exit_signal_data(
     fragment: &arinsal_term::message::FragmentMut<'_>,
 ) -> arinsal_term::message::ExitSignalData {
     // SAFETY: GEN_EXIT is published only after constructing ErtsExitSignalData in the tail.

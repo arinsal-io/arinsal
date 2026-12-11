@@ -7,7 +7,7 @@
 //! signature drift fails the build instead of linking a wrong C ABI.
 
 /// `ErtsBifFunc` (bif.h): the C entry of a BIF.
-pub type ErtsBifFunc = extern "C" fn(*mut crate::ProcessHeader, *mut u64, u64) -> u64;
+pub type ErtsBifFunc = arinsal_spec::erl_bif_table::Bif;
 
 /// `enum beam_jit_nif_load_ret`.
 // Port of erts/emulator/beam/jit/beam_jit_common.hpp:517, OTP-29.1.1.
@@ -55,8 +55,13 @@ pub type BeamJitBsPutBinaryAllFn = extern "C" fn(*mut u64, *mut crate::ProcessHe
 pub type BeamJitBuildArgumentListFn =
     extern "C" fn(*mut crate::ProcessHeader, *const u64, i32) -> u64;
 /// `Eterm beam_jit_call_bif(Process *c_p, Eterm *reg, ErtsCodePtr I, ErtsBifFunc vbf, Uint arity)`.
-pub type BeamJitCallBifFn =
-    extern "C" fn(*mut crate::ProcessHeader, *mut u64, usize, ErtsBifFunc, usize) -> u64;
+pub type BeamJitCallBifFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    *mut arinsal_term::Term,
+    arinsal_term::ErtsCodePtr,
+    ErtsBifFunc,
+    usize,
+) -> arinsal_term::Term;
 /// `Eterm beam_jit_call_nif(Process *c_p, ErtsCodePtr I, Eterm *reg, BeamJitNifF *fp, struct erl_module_nif *NifMod)`.
 pub type BeamJitCallNifFn =
     extern "C" fn(*mut crate::ProcessHeader, usize, *mut u64, usize, usize) -> u64;
@@ -201,8 +206,13 @@ pub type ErtsDoExitProcessFn = extern "C" fn(*mut crate::ProcessHeader, u64);
 pub type ErtsGarbageCollectNobumpFn =
     extern "C" fn(*mut crate::ProcessHeader, usize, *mut u64, i32, i32) -> i32;
 /// `Eterm erts_gc_after_bif_call_lhf(Process *p, ErlHeapFragment *live_hf_end, Eterm result, Eterm *regs, Uint arity)`.
-pub type ErtsGcAfterBifCallLhfFn =
-    extern "C" fn(*mut crate::ProcessHeader, usize, u64, *mut u64, u64) -> u64;
+pub type ErtsGcAfterBifCallLhfFn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    usize,
+    arinsal_term::Term,
+    *mut arinsal_term::Term,
+    u64,
+) -> arinsal_term::Term;
 /// `Eterm erts_gc_new_map(Process *, Eterm *, Uint, Uint, const Eterm *)`.
 pub type ErtsGcNewMapFn =
     extern "C" fn(*mut crate::ProcessHeader, *mut u64, u64, u64, *const u64) -> u64;
@@ -307,6 +317,10 @@ pub type RawRaiseFn = extern "C" fn(u64, u64, u64, *mut crate::ProcessHeader) ->
 /// `void save_calls(Process *p, const Export *)`.
 pub type SaveCallsFn = extern "C" fn(*mut crate::ProcessHeader, usize);
 /// `Eterm send_2(Process *, Eterm *, ErtsCodePtr)` (bif.h, the `send/2` BIF entry).
-pub type Send2Fn = extern "C" fn(*mut crate::ProcessHeader, *mut u64, u64) -> u64;
+pub type Send2Fn = extern "C" fn(
+    *mut crate::ProcessHeader,
+    *mut arinsal_term::Term,
+    arinsal_term::ErtsCodePtr,
+) -> arinsal_term::Term;
 /// `ErtsCodeMFA *ubif2mfa(void *uf)`.
 pub type Ubif2mfaFn = extern "C" fn(*const core::ffi::c_void) -> *const arinsal_term::ErtsCodeMfa;

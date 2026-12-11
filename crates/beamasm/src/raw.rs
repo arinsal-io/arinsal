@@ -653,10 +653,10 @@ unsafe extern "C" {
     pub safe fn erts_gc_after_bif_call_lhf(
         c_p: *mut crate::ProcessHeader,
         live_hf_end: usize,
-        result: u64,
-        regs: *mut u64,
+        result: arinsal_term::Term,
+        regs: *mut arinsal_term::Term,
         arity: u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `const Export *call_error_handler(Process *p, const ErtsCodeMFA *mfa, Eterm *reg,
     /// Eterm func)`, called by the export trampoline's `error_handler` path and `debug_bp`.
     pub safe fn call_error_handler(
@@ -678,11 +678,11 @@ unsafe extern "C" {
     /// Uint arity)`, called by `call_bif_shared`.
     pub safe fn beam_jit_call_bif(
         c_p: *mut crate::ProcessHeader,
-        reg: *mut u64,
-        i: usize,
+        reg: *mut arinsal_term::Term,
+        i: arinsal_term::ErtsCodePtr,
         vbf: crate::common::beam_jit_common_hpp::ErtsBifFunc,
         arity: usize,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `Eterm add_stacktrace(Process *c_p, Eterm Value, Eterm exc)`, called by
     /// `catch_end_shared`. A byte-test binary defines its own under this name.
     pub safe fn add_stacktrace(c_p: *mut crate::ProcessHeader, value: u64, exception: u64) -> u64;

@@ -11,7 +11,7 @@ use crate::erl_arith::FragmentOnlyHeap;
 use crate::natives::bif::{bif_badarg, bif_system_limit, bif_trap_export};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::Cons;
-use arinsal_term::{Term, TermBuilder, TermKind, atoms};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, TermKind, atoms};
 
 static ERLANG_LENGTH_TRAP_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
@@ -31,22 +31,26 @@ fn erlang_length_trap_export() -> &'static arinsal_term::ExportEntry {
 
 /// `erlang:length/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (length_1), OTP-29.1.1.
-pub(crate) extern "C" fn length_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn length_1(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     // args[0] = BIF_ARG_1; args[1] = make_small(0); args[2] = BIF_ARG_1 (kept for the error).
     let [list] = crate::bif_table::bif_args::<1>(reg);
-    length_run(c_p, reg, i, p, list, 0, list)
+    crate::native_hooks::from_raw(length_run(c_p, reg, i, p, list, 0, list))
 }
 
 /// `erlang:length/3`, the hidden trap target of `length_1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (erlang_length_trap), OTP-29.1.1.
-pub(crate) extern "C" fn erlang_length_trap(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn erlang_length_trap(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [list, acc, original] = crate::bif_table::bif_args::<3>(reg);
     let Some(acc) = acc.as_small().and_then(|acc| usize::try_from(acc).ok()) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    length_run(c_p, reg, i, p, list, acc, original)
+    crate::native_hooks::from_raw(length_run(c_p, reg, i, p, list, acc, original))
 }
 
 /// The common result of erts_trapping_length_1 before the caller packages its trap or error.
@@ -101,8 +105,8 @@ fn trapping_length(p: &mut crate::CP<'_>, args: &mut [Term]) -> LengthOutcome {
 /// with the original argument.
 fn length_run(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     list: Term,
     acc: usize,
@@ -133,7 +137,12 @@ fn length_run(
 
 /// `ERTS_BIF_ERROR_TRAPPED1` naming `length/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (erlang_length_trap), OTP-29.1.1.
-fn length_error_trapped(p: &mut crate::CP<'_>, reg: *mut u64, original: Term, freason: u64) -> u64 {
+fn length_error_trapped(
+    p: &mut crate::CP<'_>,
+    reg: *mut Term,
+    original: Term,
+    freason: u64,
+) -> u64 {
     let bif =
         crate::bif_table::trap_export(const { crate::bif_table::bif_index("erlang", "length", 1) });
     crate::natives::bif::bif_error_trapped(p, reg, bif, &[original], freason)
@@ -165,23 +174,23 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::ErtsTrappingLength1Fn =
 
 /// `erlang:min/2`.
 // Port of erts/emulator/beam/erl_bif_guard.c (min_2), OTP-29.1.1.
-pub(crate) extern "C" fn min_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn min_2(_c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [a, b] = crate::bif_table::bif_args::<2>(reg);
     let min = if arinsal_term::cmp(a, b) > 0 { b } else { a };
-    crate::native_hooks::raw(min)
+    crate::native_hooks::from_raw(crate::native_hooks::raw(min))
 }
 
 /// `erlang:max/2`.
 // Port of erts/emulator/beam/erl_bif_guard.c (max_2), OTP-29.1.1.
-pub(crate) extern "C" fn max_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn max_2(_c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [a, b] = crate::bif_table::bif_args::<2>(reg);
     let max = if arinsal_term::cmp(a, b) < 0 { b } else { a };
-    crate::native_hooks::raw(max)
+    crate::native_hooks::from_raw(crate::native_hooks::raw(max))
 }
 
 /// `size/1`: tuple arity or the byte size of a bitstring.
 // Port of erts/emulator/beam/erl_bif_guard.c (size_1), OTP-29.1.1.
-pub(crate) extern "C" fn size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn size_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let size = match term.classify() {
@@ -194,31 +203,37 @@ pub(crate) extern "C" fn size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64)
         _ => None,
     };
     let Some(size) = size else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let mut heap = FragmentOnlyHeap(p.heap_mut());
-    crate::native_hooks::raw(TermBuilder::new(&mut heap).int_from_u64(size as u64))
+    crate::native_hooks::from_raw(crate::native_hooks::raw(
+        TermBuilder::new(&mut heap).int_from_u64(size as u64),
+    ))
 }
 
 /// `is_integer/3`: integer bounds are validated before the subject is examined.
 // Port of erts/emulator/beam/erl_bif_guard.c (is_integer_3), OTP-29.1.1.
-pub(crate) extern "C" fn is_integer_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn is_integer_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [term, lower, upper] = crate::bif_table::bif_args::<3>(reg);
     let is_integer = |t: Term| t.as_small().is_some() || t.is_big();
     if !is_integer(lower) || !is_integer(upper) {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     if !is_integer(term) {
-        return crate::native_hooks::raw(Term::atom(atoms::FALSE));
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
     }
     // `CMP_LE` on both bounds: erts_cmp reads the integers where they are.
-    crate::native_hooks::raw(Term::atom(
+    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(
         if arinsal_term::cmp(lower, term) <= 0 && arinsal_term::cmp(term, upper) <= 0 {
             atoms::TRUE
         } else {
             atoms::FALSE
         },
-    ))
+    )))
 }
 
 /// A one-argument number BIF of erl_bif_guard.c: the result on a heap fragment, or
@@ -226,7 +241,7 @@ pub(crate) extern "C" fn is_integer_3(c_p: *mut ProcessHeader, reg: *mut u64, _i
 #[inline(always)]
 fn number_bif(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    reg: *mut Term,
     body: fn(Term, &mut dyn arinsal_term::HeapAlloc) -> arinsal_arith::ArithResult,
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
@@ -240,55 +255,71 @@ fn number_bif(
 
 /// `erlang:abs/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (abs_1), OTP-29.1.1.
-pub(crate) extern "C" fn abs_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    number_bif(c_p, reg, |a, heap| arinsal_arith::abs(a, heap))
+pub(crate) extern "C" fn abs_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(number_bif(c_p, reg, |a, heap| arinsal_arith::abs(a, heap)))
 }
 
 /// `erlang:float/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (float_1), OTP-29.1.1.
-pub(crate) extern "C" fn float_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    number_bif(c_p, reg, |a, heap| arinsal_arith::to_float(a, heap))
+pub(crate) extern "C" fn float_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(number_bif(c_p, reg, |a, heap| {
+        arinsal_arith::to_float(a, heap)
+    }))
 }
 
 /// `erlang:trunc/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (trunc_1), OTP-29.1.1.
-pub(crate) extern "C" fn trunc_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    number_bif(c_p, reg, |a, heap| arinsal_arith::trunc(a, heap))
+pub(crate) extern "C" fn trunc_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(number_bif(c_p, reg, |a, heap| {
+        arinsal_arith::trunc(a, heap)
+    }))
 }
 
 /// `erlang:round/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (round_1), OTP-29.1.1.
-pub(crate) extern "C" fn round_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    number_bif(c_p, reg, |a, heap| arinsal_arith::round(a, heap))
+pub(crate) extern "C" fn round_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(number_bif(c_p, reg, |a, heap| {
+        arinsal_arith::round(a, heap)
+    }))
 }
 
 /// `erlang:ceil/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (ceil_1), OTP-29.1.1.
-pub(crate) extern "C" fn ceil_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    number_bif(c_p, reg, |a, heap| arinsal_arith::ceil(a, heap))
+pub(crate) extern "C" fn ceil_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(number_bif(c_p, reg, |a, heap| arinsal_arith::ceil(a, heap)))
 }
 
 /// `erlang:floor/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (floor_1), OTP-29.1.1.
-pub(crate) extern "C" fn floor_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    number_bif(c_p, reg, |a, heap| arinsal_arith::floor(a, heap))
+pub(crate) extern "C" fn floor_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(number_bif(c_p, reg, |a, heap| {
+        arinsal_arith::floor(a, heap)
+    }))
 }
 
 /// `erlang:byte_size/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (byte_size_1), OTP-29.1.1.
-pub(crate) extern "C" fn byte_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    bitstring_size(c_p, reg, |bits| bits.div_ceil(8))
+pub(crate) extern "C" fn byte_size_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(bitstring_size(c_p, reg, |bits| bits.div_ceil(8)))
 }
 
 /// `erlang:bit_size/1`.
 // Port of erts/emulator/beam/erl_bif_guard.c (bit_size_1), OTP-29.1.1.
-pub(crate) extern "C" fn bit_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    bitstring_size(c_p, reg, |bits| bits)
+pub(crate) extern "C" fn bit_size_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(bitstring_size(c_p, reg, |bits| bits))
 }
 
 fn bitstring_size(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    reg: *mut Term,
     size: impl FnOnce(usize) -> usize,
 ) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);

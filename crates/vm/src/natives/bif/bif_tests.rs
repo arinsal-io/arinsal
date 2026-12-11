@@ -88,24 +88,23 @@ fn garbage_collect_result_matches_otp() {
         let expected = reference.call("erts_internal", "garbage_collect", &[OwnedTerm::atom(mode)]);
         let mut process = crate::boot::test_empty_process();
         let term = Term::atom(global_atoms().intern(mode).unwrap());
-        let mut regs = [crate::native_hooks::raw(term)];
-        let raw = erts_internal_garbage_collect_1(
+        let mut regs = [term];
+        let actual = erts_internal_garbage_collect_1(
             std::ptr::from_mut::<crate::Process>(&mut process).cast(),
             regs.as_mut_ptr(),
-            0,
+            arinsal_term::ErtsCodePtr::NULL,
         );
-        let actual = crate::native_hooks::from_raw(raw);
         assert_eq!(expected, CallResult::Ok(to_owned(actual).unwrap()));
     }
     let mut process = crate::boot::test_empty_process();
     let term = Term::atom(global_atoms().intern("other").unwrap());
-    let mut regs = [crate::native_hooks::raw(term)];
-    let raw = erts_internal_garbage_collect_1(
+    let mut regs = [term];
+    let result = erts_internal_garbage_collect_1(
         std::ptr::from_mut::<crate::Process>(&mut process).cast(),
         regs.as_mut_ptr(),
-        0,
+        arinsal_term::ErtsCodePtr::NULL,
     );
-    assert_eq!(raw, arinsal_term::THE_NON_VALUE);
+    assert_eq!(result, Term::NON_VALUE);
     assert_eq!(process.heap.abi.exc.freason, arinsal_term::exc::EXC_BADARG);
 }
 
@@ -125,19 +124,16 @@ fn display_string_empty_matches_otp() {
     assert!(reference.status.success());
     let mut process = crate::boot::test_empty_process();
     let mut regs = [
-        crate::native_hooks::raw(Term::atom(global_atoms().intern("stderr").unwrap())),
-        crate::native_hooks::raw(Term::NIL),
+        Term::atom(global_atoms().intern("stderr").unwrap()),
+        Term::NIL,
     ];
     let actual = display_string_2(
         std::ptr::from_mut::<crate::Process>(&mut process).cast(),
         regs.as_mut_ptr(),
-        0,
+        arinsal_term::ErtsCodePtr::NULL,
     );
     similar_asserts::assert_eq!(reference.stdout, b"true\n");
-    similar_asserts::assert_eq!(
-        crate::native_hooks::from_raw(actual),
-        Term::atom(arinsal_term::atoms::TRUE)
-    );
+    similar_asserts::assert_eq!(actual, Term::atom(arinsal_term::atoms::TRUE));
 }
 
 #[test]

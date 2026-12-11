@@ -14,14 +14,8 @@ pub(crate) use self::raw::{MESSAGE_TERM_OFFSET, msg_frag_nodes};
 /// Priority messages lead, up to the end marker in `ERTS_PSD_PRIO_Q_INFO`.
 pub(crate) type MessageQueue<'a> = crate::MessageQueueList<'a, Event>;
 
-/// A message in the message queue: the signal node it arrived in, relinked from the middle
-/// queue without a copy (erl_proc_sig_queue.c, erts_proc_sig_handle_incoming moves message
-/// signals onto the message queue as they are), or a node allocated for a message the process
-/// built itself.
 /// A `next` field of the message queue.
 pub(crate) type SaveField = crate::NextField;
-
-pub(crate) type MessageNode = crate::OwnedSignal<Event>;
 
 /// A message or signal still linked in one of the process queues (`ErtsMessage *`).
 pub(crate) type MessageNodePtr = std::ptr::NonNull<arinsal_term::message::SignalNode<Event>>;

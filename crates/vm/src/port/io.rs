@@ -361,7 +361,7 @@ pub(crate) fn demonitor_process(port: &crate::drv::Port, monitor: u64) -> bool {
         let Some(origin) = monitors.remove(reference.term()) else {
             return false;
         };
-        crate::signals::erts_proc_sig_send_demonitor(None, port.id(), false, origin);
+        crate::erl_proc_sig_queue::erts_proc_sig_send_demonitor(None, port.id(), false, origin);
         true
     })
 }

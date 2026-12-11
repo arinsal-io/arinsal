@@ -152,8 +152,20 @@ global_labels! {
     BifIsEqExactShared = "bif_is_eq_exact_shared",
     BifIsNeExactShared = "bif_is_ne_exact_shared",
     IsEqExactListShared = "is_eq_exact_list_shared",
+    IsEqExactShallowBoxedShared = "is_eq_exact_shallow_boxed_shared",
     ArithCompareShared = "arith_compare_shared",
+    IsInRangeShared = "is_in_range_shared",
+    IsGeLtShared = "is_ge_lt_shared",
+    BifBitSizeBody = "bif_bit_size_body",
+    BifByteSizeBody = "bif_byte_size_body",
+    BifTupleSizeBody = "bif_tuple_size_body",
+    BifTupleSizeGuard = "bif_tuple_size_guard",
+    HandleHdError = "handle_hd_error",
+    HandleTlError = "handle_tl_error",
+    HandleNodeError = "handle_node_error",
     BifElementBodyShared = "bif_element_body_shared",
+    CheckFloatError = "check_float_error",
+    FconvShared = "fconv_shared",
     BifElementGuardShared = "bif_element_guard_shared",
     HandleElementErrorShared = "handle_element_error_shared",
     BifExportTrap = "bif_export_trap",
@@ -165,6 +177,9 @@ global_labels! {
     UpdateMapAssocShared = "update_map_assoc_shared",
     UpdateMapExactGuardShared = "update_map_exact_guard_shared",
     UpdateMapExactBodyShared = "update_map_exact_body_shared",
+    HandleAndError = "handle_and_error",
+    HandleNotError = "handle_not_error",
+    HandleOrError = "handle_or_error",
     // Declared for the `process_main` slices, which bind them.
     ProcessExit = "process_exit",
     ProcessMain = "process_main",
@@ -237,10 +252,17 @@ impl BeamGlobalAssembler {
         ga.emit_dispatch_return()?;
         ga.emit_i_test_yield_shared()?;
         ga.emit_raise_fragments()?;
+        ga.emit_check_float_error();
+        ga.emit_fconv_shared();
+        ga.emit_is_in_range_shared();
+        ga.emit_is_ge_lt_shared();
+        ga.emit_is_eq_exact_shallow_boxed_shared();
+        ga.emit_guard_size_fragments();
+        ga.emit_guard_error_fragments();
         ga.emit_catch_end_shared()?;
         ga.emit_receive_fragments()?;
         ga.emit_dispatch_fragments()?;
-        ga.emit_map_fragments()?;
+        ga.emit_map_fragments();
         ga.emit_process_main()?;
         ga.emit_process_exit()?;
         ga.codegen()?;
@@ -253,10 +275,10 @@ impl BeamGlobalAssembler {
     }
 
     /// Binds `labels[label]` at the current offset.
-    pub(super) fn bind(&mut self, label: GlobalLabels) -> Result<(), ExecError> {
+    // Port of erts/emulator/beam/jit/arm/beam_asm_global.cpp:35, OTP-29.1.1.
+    pub(super) fn bind(&mut self, label: GlobalLabels) {
         let label = self.label(label);
         self.code.bind(label);
-        Ok(())
     }
 
     /// Places the emitted code in executable memory and publishes `ptrs`.
@@ -589,7 +611,7 @@ impl BeamGlobalAssembler {
     // (BeamGlobalAssembler::emit_process_exit), OTP-29.1.1.
     fn emit_process_exit(&mut self) -> Result<(), ExecError> {
         let do_schedule = self.label(GlobalLabels::DoSchedule);
-        self.bind(GlobalLabels::ProcessExit)?;
+        self.bind(GlobalLabels::ProcessExit);
         let update = Update::HEAP_ALLOC.union(Update::REDUCTIONS);
         emit_enter_runtime(&mut self.code, 6, update);
         self.code.emit(|e| {
@@ -615,7 +637,7 @@ impl BeamGlobalAssembler {
     fn emit_garbage_collect(&mut self) -> Result<(), ExecError> {
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         let state = self.offsets.state;
-        self.bind(GlobalLabels::GarbageCollect)?;
+        self.bind(GlobalLabels::GarbageCollect);
         let code = &mut self.code;
         code.emit(|e| {
             // emit_enter_runtime_frame.
@@ -659,7 +681,7 @@ impl BeamGlobalAssembler {
     fn emit_bs_init_bits_shared(&mut self) -> Result<(), ExecError> {
         let do_schedule = self.label(GlobalLabels::DoSchedule);
         let state = self.offsets.state;
-        self.bind(GlobalLabels::BsInitBitsShared)?;
+        self.bind(GlobalLabels::BsInitBitsShared);
         let code = &mut self.code;
         code.emit(|e| {
             e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
@@ -698,7 +720,7 @@ impl BeamGlobalAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_call.cpp (emit_dispatch_return), OTP-29.1.1.
     fn emit_dispatch_return(&mut self) -> Result<(), ExecError> {
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
-        self.bind(GlobalLabels::DispatchReturn)?;
+        self.bind(GlobalLabels::DispatchReturn);
         self.code.emit(|e| {
             // `context_switch_simplified` receives the resume PC in ARG3.
             e.mov_reg(ARG3, Gpr::x(30))?;
@@ -715,7 +737,7 @@ impl BeamGlobalAssembler {
     // OTP-29.1.1.
     fn emit_i_test_yield_shared(&mut self) -> Result<(), ExecError> {
         let context_switch = self.label(GlobalLabels::ContextSwitchSimplified);
-        self.bind(GlobalLabels::ITestYieldShared)?;
+        self.bind(GlobalLabels::ITestYieldShared);
         self.code.emit(|e| {
             e.sub_imm(ARG2, ARG3, CODE_MFA_BYTES, false)?;
             e.add_imm(ARG3, ARG3, test_yield_return_offset() as u16, false)?;
@@ -741,7 +763,7 @@ impl BeamGlobalAssembler {
         const TAG_PTR_MASK: u64 = 3;
         let tmp1 = Gpr::x(8);
         let (arg4, arg5, arg6) = (Gpr::x(3), Gpr::x(4), Gpr::x(5));
-        self.bind(GlobalLabels::BsGetTailShared)?;
+        self.bind(GlobalLabels::BsGetTailShared);
         self.code.emit(|e| {
             e.and_imm(tmp1, ARG1, !7)?;
             e.ldr_uoff(arg4, tmp1, ERL_SUB_BITS_BASE_FLAGS)?;
@@ -771,7 +793,7 @@ impl BeamGlobalAssembler {
     // TMP1 addresses the current byte, ARG3 holds its occupied bit count, ARG4
     // holds the field width, and ARG8 holds the bytes in little-endian order.
     fn emit_store_unaligned(&mut self) -> Result<(), ExecError> {
-        self.bind(GlobalLabels::StoreUnaligned)?;
+        self.bind(GlobalLabels::StoreUnaligned);
         let write_next = self.code.new_label();
         let done = self.code.new_label();
         let left_bit_offset = Gpr::x(2);
@@ -824,7 +846,7 @@ impl BeamGlobalAssembler {
     }
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1002-1019, OTP-29.1.1.
     fn emit_bs_create_bin_error_shared(&mut self) -> Result<(), ExecError> {
-        self.bind(GlobalLabels::BsCreateBinErrorShared)?;
+        self.bind(GlobalLabels::BsCreateBinErrorShared);
         let raise = self.label(GlobalLabels::RaiseExceptionShared);
         self.code.emit(|e| e.mov_reg(Gpr::x(25), Gpr::x(30)));
         emit_enter_runtime(&mut self.code, 0, Update::HEAP_ALLOC);
@@ -848,7 +870,7 @@ impl BeamGlobalAssembler {
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1024-1058, OTP-29.1.1.
     fn emit_get_sint64_shared(&mut self) -> Result<(), ExecError> {
-        self.bind(GlobalLabels::GetSint64Shared)?;
+        self.bind(GlobalLabels::GetSint64Shared);
         let success = self.code.new_label();
         let not_bignum = self.code.new_label();
         let tmp1 = crate::arm::beam_asm::TMP1;
@@ -899,7 +921,7 @@ impl BeamGlobalAssembler {
 
     // Port of erts/emulator/beam/jit/arm/instr_bs.cpp:1220-1263, OTP-29.1.1.
     fn emit_construct_utf8_shared(&mut self) -> Result<(), ExecError> {
-        self.bind(GlobalLabels::ConstructUtf8Shared)?;
+        self.bind(GlobalLabels::ConstructUtf8Shared);
         let more = self.code.new_label();
         let four = self.code.new_label();
         let tmp1 = crate::arm::beam_asm::TMP1;
@@ -1030,7 +1052,7 @@ mod tests {
         assembler.emit_process_main().unwrap();
         assembler.emit_process_exit().unwrap();
         for label in [GlobalLabels::DispatchNif, GlobalLabels::DispatchBif] {
-            assembler.bind(label).unwrap();
+            assembler.bind(label);
             assembler.code.emit(|e| e.ret(Gpr::x(30)));
         }
 

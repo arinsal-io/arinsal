@@ -86,8 +86,7 @@ impl BeamFileRef {
     }
 
     /// Whether the loader installed the default type table.
-    // Port of erts/emulator/beam/jit/x86/instr_fun.cpp:425-426, OTP-29.1.1.
-    #[cfg(target_arch = "x86_64")]
+    // Port of erts/emulator/beam/jit/arm/instr_fun.cpp:414, OTP-29.1.1.
     pub(crate) fn types_fallback(&self) -> bool {
         self.file().types.fallback != 0
     }
@@ -104,7 +103,11 @@ impl BeamFileRef {
 // Port of erts/emulator/beam/bif.c (send_2), OTP-29.1.1.
 unsafe extern "C" {
     /// `send_2`, the BIF `emit_send` calls through its trap export.
-    safe fn send_2(c_p: *mut crate::ProcessHeader, reg: *mut u64, i: u64) -> u64;
+    safe fn send_2(
+        c_p: *mut crate::ProcessHeader,
+        reg: *mut arinsal_term::Term,
+        i: arinsal_term::ErtsCodePtr,
+    ) -> arinsal_term::Term;
 }
 const _: crate::common::beam_jit_common_hpp::Send2Fn = send_2;
 

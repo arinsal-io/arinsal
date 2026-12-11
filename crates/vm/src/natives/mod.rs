@@ -36,7 +36,6 @@ pub(crate) mod erl_iolist;
 pub(crate) mod erl_iolist_generic;
 pub(crate) mod erl_map;
 pub(crate) mod erl_nif;
-pub(crate) mod erl_proc_sig_queue;
 pub(crate) mod erl_time_sup;
 // Port of erts/emulator/beam/erl_math.c, OTP-29.1.1.
 pub(crate) mod erl_math;

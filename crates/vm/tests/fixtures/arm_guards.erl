@@ -74,6 +74,29 @@ arithmetic(A,B) ->
 
 typed(A) when is_integer(A), A >= 0, A < 20 -> {A*8,A*3+5}.
 
+inclusive(X) when X >= -769, X =< 17000 -> in;
+inclusive(_) -> out.
+strict_lower(X) when X >= -769, X > 17000 -> in;
+strict_lower(_) -> out.
+integer_range(X) when is_integer(X), X >= -769, X =< 17000 -> in;
+integer_range(_) -> out.
+exact_guard(X) when X =:= [a] -> single;
+exact_guard(X) when X =:= [a,b] -> list;
+exact_guard(X) when X =:= {a,b,c} -> tuple;
+exact_guard(X) when X =:= 1 bsl 80 -> big;
+exact_guard(X) when X =/= <<>>, X =/= #{} -> other;
+exact_guard(_) -> empty.
+
+guard_arith(A,B) when A+B > 5, A-B > 0, A*B > 0, A div B > 0,
+                      A rem B >= 0, A band B >= 0, A bor B > 0,
+                      A bxor B >= 0, A bsl B > 0, A bsr B >= 0 -> pass;
+guard_arith(_,_) -> fail.
+live_plus(A,B,C,D,E,F) -> {A+B,A,B,C,D,E,F}.
+bad_guard_bifs(X) ->
+    [error_result(F) || F <- [fun() -> hd(X) end, fun() -> tl(X) end,
+                             fun() -> node(X) end, fun() -> tuple_size(X) end,
+                             fun() -> bit_size(X) end, fun() -> byte_size(X) end]].
+
 cursor(<<A:3, 0:1, Rest/bitstring>>) when bit_size(Rest) rem 2 =:= 0 -> {first,A,Rest};
 cursor(<<A:5, Rest/bitstring>>) -> {second,A,Rest};
 cursor(_) -> short.
@@ -95,4 +118,12 @@ run() ->
      [boolean(A,B) || A <- [true,false], B <- [true,false]],
      error_result(fun() -> boolean(false, bad) end),
      {guards(7,3), guards(bad,3), arithmetic(7,3), arithmetic(-7,3), arithmetic(7,-3), typed(4)},
+     [{inclusive(X), strict_lower(X), integer_range(X)}
+      || X <- [-1 bsl 80, -770, -769.5, -769, -769.0, 0, 17000, 17000.0,
+               17000.5, 17001, 1 bsl 80, atom, {}, [1], <<>>]],
+     [exact_guard(X) || X <- [[a],[a,b],[a|b],{a,b,c},{a,b},1 bsl 80,
+                             (1 bsl 80) + 1,#{},<<>>,atom]],
+     [guard_arith(A,B) || {A,B} <- [{7,3}, {1 bsl 80,3}, {7,0}, {7,bad}, {bad,3}]],
+     live_plus(1 bsl 80, 5, third, fourth, fifth, sixth),
+     arithmetic(1 bsl 80, 7), bad_guard_bifs(bad),
      [cursor(E) || E <- [<<1:3,0:1,2:2>>, <<1:3,1:1,5:4>>, <<0:1>>]]}.

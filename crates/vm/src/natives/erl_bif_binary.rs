@@ -12,7 +12,9 @@ use crate::natives::erl_bif_lists::bif_reds_left;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{Cons, Tuple};
-use arinsal_term::{HeapAlloc, HeapFactory, MagicBin, Term, TermBuilder, atoms, tuple2_at};
+use arinsal_term::{
+    ErtsCodePtr, HeapAlloc, HeapFactory, MagicBin, Term, TermBuilder, atoms, tuple2_at,
+};
 
 mod raw;
 use raw::{AhoCorasick, BoyerMoore, NodePtr};
@@ -773,17 +775,17 @@ fn do_binary_match_compile(argument: Term) -> Option<(Term, MagicBin)> {
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_compile_pattern_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_compile_pattern_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     let Some((tag, bin)) = do_binary_match_compile(arg) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let ret = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).magic_ref(bin);
     let hp = p.heap_mut().alloc_halloc(3);
-    crate::native_hooks::raw(tuple2_at(hp, tag, ret))
+    crate::native_hooks::from_raw(crate::native_hooks::raw(tuple2_at(hp, tag, ret)))
 }
 
 /// `BF_FLAG_GLOBAL`.
@@ -1216,30 +1218,52 @@ fn binary_match(c_p: *mut ProcessHeader, arg1: Term, arg2: Term, arg3: Term, fla
 
 /// `binary:match/2`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_match_2), OTP-29.1.1.
-pub(crate) extern "C" fn binary_match_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_match_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
-    binary_match(c_p, arg1, arg2, Term::NON_VALUE, 0)
+    crate::native_hooks::from_raw(binary_match(c_p, arg1, arg2, Term::NON_VALUE, 0))
 }
 
 /// `binary:match/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_match_3), OTP-29.1.1.
-pub(crate) extern "C" fn binary_match_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_match_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [arg1, arg2, arg3] = crate::bif_table::bif_args::<3>(reg);
-    binary_match(c_p, arg1, arg2, arg3, 0)
+    crate::native_hooks::from_raw(binary_match(c_p, arg1, arg2, arg3, 0))
 }
 
 /// `binary:matches/2`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_matches_2), OTP-29.1.1.
-pub(crate) extern "C" fn binary_matches_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_matches_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
-    binary_match(c_p, arg1, arg2, Term::NON_VALUE, BF_FLAG_GLOBAL)
+    crate::native_hooks::from_raw(binary_match(
+        c_p,
+        arg1,
+        arg2,
+        Term::NON_VALUE,
+        BF_FLAG_GLOBAL,
+    ))
 }
 
 /// `binary:matches/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_matches_3), OTP-29.1.1.
-pub(crate) extern "C" fn binary_matches_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_matches_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [arg1, arg2, arg3] = crate::bif_table::bif_args::<3>(reg);
-    binary_match(c_p, arg1, arg2, arg3, BF_FLAG_GLOBAL)
+    crate::native_hooks::from_raw(binary_match(c_p, arg1, arg2, arg3, BF_FLAG_GLOBAL))
 }
 
 /// `binary_split`.
@@ -1270,16 +1294,24 @@ fn binary_split(c_p: *mut ProcessHeader, arg1: Term, arg2: Term, arg3: Term) -> 
 
 /// `binary:split/2`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_split_2), OTP-29.1.1.
-pub(crate) extern "C" fn binary_split_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_split_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
-    binary_split(c_p, arg1, arg2, Term::NON_VALUE)
+    crate::native_hooks::from_raw(binary_split(c_p, arg1, arg2, Term::NON_VALUE))
 }
 
 /// `binary:split/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_split_3), OTP-29.1.1.
-pub(crate) extern "C" fn binary_split_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_split_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [arg1, arg2, arg3] = crate::bif_table::bif_args::<3>(reg);
-    binary_split(c_p, arg1, arg2, arg3)
+    crate::native_hooks::from_raw(binary_split(c_p, arg1, arg2, arg3))
 }
 
 /// `do_match_not_found_result`.
@@ -1614,7 +1646,11 @@ fn do_split_global_result(
 
 /// `erlang:binary_find_trap/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_find_trap), OTP-29.1.1.
-pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_find_trap(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg1, arg2, arg3] = crate::bif_table::bif_args::<3>(reg);
     let mut result = Term::NON_VALUE;
@@ -1622,13 +1658,13 @@ pub(crate) extern "C" fn binary_find_trap(c_p: *mut ProcessHeader, reg: *mut u64
         std::ptr::from_ref(raw::magic_ref(arg3).expect("erts_magic_ref2bin(BIF_ARG_3)")) as usize;
     let mut ctx = raw::bf_context_data(arg2);
     let runres = do_binary_find(p, arg1, &mut ctx, pat_bin, Some(arg2), &mut result);
-    if runres == BFReturn::Ok {
+    crate::native_hooks::from_raw(if runres == BFReturn::Ok {
         debug_assert!(result != Term::NON_VALUE);
         crate::native_hooks::raw(result)
     } else {
         debug_assert!(result == Term::NON_VALUE);
         bif_trap_export(p, binary_find_trap_export(), &[arg1, arg2, arg3])
-    }
+    })
 }
 
 /// `BUILD_SUB_BITSTRING_HEAP_NEED`: `MAX(ERL_SUB_BITS_SIZE, heap_bits_size(ERL_ONHEAP_BITS_LIMIT))`.
@@ -1681,7 +1717,11 @@ fn erts_make_integer(x: usize, p: &mut crate::CP<'_>) -> Term {
 
 /// `binary:first/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_first_1), OTP-29.1.1.
-pub(crate) extern "C" fn binary_first_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_first_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     if let Some((base, offset, size)) = arinsal_term::raw::erts_get_bitstring(bin)
         && size % 8 == 0
@@ -1689,14 +1729,20 @@ pub(crate) extern "C" fn binary_first_1(c_p: *mut ProcessHeader, reg: *mut u64, 
     {
         let mut first_byte = [0u8];
         copy_binary_to_buffer(&mut first_byte, 0, base, offset, 8);
-        return crate::native_hooks::raw(Term::make_small(i64::from(first_byte[0])));
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::make_small(
+            i64::from(first_byte[0]),
+        )));
     }
-    bif_badarg(c_p)
+    crate::native_hooks::from_raw(bif_badarg(c_p))
 }
 
 /// `binary:last/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_last_1), OTP-29.1.1.
-pub(crate) extern "C" fn binary_last_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_last_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     if let Some((base, offset, size)) = arinsal_term::raw::erts_get_bitstring(bin)
         && size % 8 == 0
@@ -1704,14 +1750,20 @@ pub(crate) extern "C" fn binary_last_1(c_p: *mut ProcessHeader, reg: *mut u64, _
     {
         let mut last_byte = [0u8];
         copy_binary_to_buffer(&mut last_byte, 0, base, offset + size - 8, 8);
-        return crate::native_hooks::raw(Term::make_small(i64::from(last_byte[0])));
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::make_small(
+            i64::from(last_byte[0]),
+        )));
     }
-    bif_badarg(c_p)
+    crate::native_hooks::from_raw(bif_badarg(c_p))
 }
 
 /// `binary:at/2`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_at_2), OTP-29.1.1.
-pub(crate) extern "C" fn binary_at_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_at_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [bin, index] = crate::bif_table::bif_args::<2>(reg);
     if let Some((base, offset, size)) = arinsal_term::raw::erts_get_bitstring(bin)
         && let Some(index) = term_to_uint(index)
@@ -1721,30 +1773,32 @@ pub(crate) extern "C" fn binary_at_2(c_p: *mut ProcessHeader, reg: *mut u64, _i:
         if size % 8 == 0 && index < size && (size - index) >= 8 {
             let mut indexed_byte = [0u8];
             copy_binary_to_buffer(&mut indexed_byte, 0, base, offset + index, 8);
-            return crate::native_hooks::raw(Term::make_small(i64::from(indexed_byte[0])));
+            return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::make_small(
+                i64::from(indexed_byte[0]),
+            )));
         }
     }
-    bif_badarg(c_p)
+    crate::native_hooks::from_raw(bif_badarg(c_p))
 }
 
 /// `binary:referenced_byte_size/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_referenced_byte_size_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_referenced_byte_size_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Some(b) = arinsal_term::raw::erts_get_bitstring_ref(bin) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let size = if !b.br.is_null() {
         arinsal_term::raw::erts_bin_ref_orig_size(b.br)
     } else {
         b.size / 8
     };
-    crate::native_hooks::raw(erts_make_integer(size, p))
+    crate::native_hooks::from_raw(crate::native_hooks::raw(erts_make_integer(size, p)))
 }
 
 /// `COMMON_LOOP_FACTOR`.
@@ -1902,7 +1956,7 @@ fn start_longest_common(c_p: *mut ProcessHeader, list: Term, suffix: bool) -> u6
 
 /// `binary_longest_common_trap`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_longest_common_trap), OTP-29.1.1.
-fn binary_longest_common_trap(c_p: *mut ProcessHeader, suffix: bool, reg: *mut u64) -> u64 {
+fn binary_longest_common_trap(c_p: *mut ProcessHeader, suffix: bool, reg: *mut Term) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [binaries, index, size, position] = crate::bif_table::bif_args::<4>(reg);
     let binary_index = index.as_small().expect("small binary index") as usize;
@@ -1915,42 +1969,42 @@ fn binary_longest_common_trap(c_p: *mut ProcessHeader, suffix: bool, reg: *mut u
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_longest_prefix_trap), OTP-29.1.1.
 pub(crate) extern "C" fn binary_longest_prefix_trap(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    binary_longest_common_trap(c_p, false, reg)
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(binary_longest_common_trap(c_p, false, reg))
 }
 
 /// `erlang:binary_longest_suffix_trap/4`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_longest_suffix_trap), OTP-29.1.1.
 pub(crate) extern "C" fn binary_longest_suffix_trap(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    binary_longest_common_trap(c_p, true, reg)
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(binary_longest_common_trap(c_p, true, reg))
 }
 
 /// `binary:longest_common_prefix/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_longest_common_prefix_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_longest_common_prefix_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [list] = crate::bif_table::bif_args::<1>(reg);
-    start_longest_common(c_p, list, false)
+    crate::native_hooks::from_raw(start_longest_common(c_p, list, false))
 }
 
 /// `binary:longest_common_suffix/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_longest_common_suffix_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_longest_common_suffix_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [list] = crate::bif_table::bif_args::<1>(reg);
-    start_longest_common(c_p, list, true)
+    crate::native_hooks::from_raw(start_longest_common(c_p, list, true))
 }
 
 /// `get_need`: the bytes `u` needs, at least one.
@@ -2113,44 +2167,52 @@ fn do_decode_unsigned(c_p: *mut ProcessHeader, uns: Term, endianess: Term) -> u6
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_encode_unsigned_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_encode_unsigned_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [uns] = crate::bif_table::bif_args::<1>(reg);
-    do_encode_unsigned(c_p, uns, Term::atom(arinsal_term::atoms::BIG))
+    crate::native_hooks::from_raw(do_encode_unsigned(
+        c_p,
+        uns,
+        Term::atom(arinsal_term::atoms::BIG),
+    ))
 }
 
 /// `binary:encode_unsigned/2`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_encode_unsigned_2), OTP-29.1.1.
 pub(crate) extern "C" fn binary_encode_unsigned_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [uns, endianess] = crate::bif_table::bif_args::<2>(reg);
-    do_encode_unsigned(c_p, uns, endianess)
+    crate::native_hooks::from_raw(do_encode_unsigned(c_p, uns, endianess))
 }
 
 /// `binary:decode_unsigned/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_decode_unsigned_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_decode_unsigned_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [uns] = crate::bif_table::bif_args::<1>(reg);
-    do_decode_unsigned(c_p, uns, Term::atom(arinsal_term::atoms::BIG))
+    crate::native_hooks::from_raw(do_decode_unsigned(
+        c_p,
+        uns,
+        Term::atom(arinsal_term::atoms::BIG),
+    ))
 }
 
 /// `binary:decode_unsigned/2`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_decode_unsigned_2), OTP-29.1.1.
 pub(crate) extern "C" fn binary_decode_unsigned_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [uns, endianess] = crate::bif_table::bif_args::<2>(reg);
-    do_decode_unsigned(c_p, uns, endianess)
+    crate::native_hooks::from_raw(do_decode_unsigned(c_p, uns, endianess))
 }
 
 /// `CopyBinState`.
@@ -2235,21 +2297,33 @@ fn do_binary_copy(c_p: *mut ProcessHeader, bin: Term, en: Term) -> u64 {
 
 /// `binary:copy/1`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_copy_1), OTP-29.1.1.
-pub(crate) extern "C" fn binary_copy_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_copy_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [bin] = crate::bif_table::bif_args::<1>(reg);
-    do_binary_copy(c_p, bin, Term::make_small(1))
+    crate::native_hooks::from_raw(do_binary_copy(c_p, bin, Term::make_small(1)))
 }
 
 /// `binary:copy/2`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_copy_2), OTP-29.1.1.
-pub(crate) extern "C" fn binary_copy_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_copy_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [bin, en] = crate::bif_table::bif_args::<2>(reg);
-    do_binary_copy(c_p, bin, en)
+    crate::native_hooks::from_raw(do_binary_copy(c_p, bin, en))
 }
 
 /// `erlang:binary_copy_trap/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_copy_trap), OTP-29.1.1.
-pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_copy_trap(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin, result, copied] = crate::bif_table::bif_args::<3>(reg);
     let (source_bytes, source_offset, source_size) =
@@ -2279,11 +2353,15 @@ pub(crate) extern "C" fn binary_copy_trap(c_p: *mut ProcessHeader, reg: *mut u64
     if cbs.copied_bits == cbs.target_size {
         let bits_copied = cbs.copied_bits - initial_target_offset;
         bump_reds(p, (bits_copied / BITSTRING_COPY_LOOP_FACTOR) as i32);
-        return crate::native_hooks::raw(result);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(result));
     }
     crate::bif_traps::vbump_all_reds(p);
     let copied = erts_make_integer(cbs.copied_bits, p);
-    bif_trap_export(p, binary_copy_trap_export(), &[bin, result, copied])
+    crate::native_hooks::from_raw(bif_trap_export(
+        p,
+        binary_copy_trap_export(),
+        &[bin, result, copied],
+    ))
 }
 
 /// `erts_binary_part`.
@@ -2339,19 +2417,27 @@ pub(crate) fn erts_binary_part(
 
 /// `binary:part/3`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_binary_part_3), OTP-29.1.1.
-pub(crate) extern "C" fn binary_part_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_part_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [bin, pos, len] = crate::bif_table::bif_args::<3>(reg);
-    erts_binary_part(c_p, bin, pos, len)
+    crate::native_hooks::from_raw(erts_binary_part(c_p, bin, pos, len))
 }
 
 /// `binary:part/2`.
 // Port of erts/emulator/beam/erl_bif_binary.c (binary_binary_part_2), OTP-29.1.1.
-pub(crate) extern "C" fn binary_part_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn binary_part_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [bin, range] = crate::bif_table::bif_args::<2>(reg);
-    match arinsal_term::erl_term::tuple_pair(range) {
+    crate::native_hooks::from_raw(match arinsal_term::erl_term::tuple_pair(range) {
         Some((pos, len)) => erts_binary_part(c_p, bin, pos, len),
         None => bif_badarg(c_p),
-    }
+    })
 }
 
 #[cfg(test)]

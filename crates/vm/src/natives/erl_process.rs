@@ -20,7 +20,7 @@ use crate::process::{MaxHeap, Message};
 use crate::{Pid, Priority};
 use arinsal_alloc::typed::ErtsAlcType;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Atom, TemporaryHeapFactory, Term, TermBuilder, atoms};
+use arinsal_term::{Atom, ErtsCodePtr, TemporaryHeapFactory, Term, TermBuilder, atoms};
 use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering;
 
@@ -696,29 +696,33 @@ fn create_child(
 // Port of erts/emulator/beam/erl_process.c:9013 (erts_internal_suspend_process_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_suspend_process_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [pid, options] = crate::bif_table::bif_args::<2>(reg);
-    crate::natives::proc::suspend_process(p, pid, options).word()
+    crate::native_hooks::from_raw(crate::natives::proc::suspend_process(p, pid, options).word())
 }
 
 /// `erlang:resume_process/1`.
 // Port of erts/emulator/beam/erl_process.c:9181 (resume_process_1), OTP-29.1.1.
-pub(crate) extern "C" fn resume_process_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn resume_process_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [target] = crate::bif_table::bif_args::<1>(reg);
     let Some(me) = p.process().self_pid() else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let Some(target_pid) = Pid::from_term(target).filter(|pid| *pid != me) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    match crate::suspend::resume_remote(p, target_pid) {
+    crate::native_hooks::from_raw(match crate::suspend::resume_remote(p, target_pid) {
         None => bif_badarg(c_p),
         Some(()) => Term::atom(atoms::TRUE).word(),
-    }
+    })
 }
 
 /// `erts_internal:is_process_executing_dirty/1`.
@@ -726,54 +730,58 @@ pub(crate) extern "C" fn resume_process_1(c_p: *mut ProcessHeader, reg: *mut u64
 // OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_is_process_executing_dirty_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let Some(pid) = Pid::from_term(pid) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let dirty = crate::erts_proc_sched_data(p, |_, esdp| {
         crate::erts_internal_is_process_executing_dirty_1(esdp, pid)
     })
     .expect("dirty execution query runs on a scheduler");
-    Term::atom(if dirty { atoms::TRUE } else { atoms::FALSE }).word()
+    crate::native_hooks::from_raw(Term::atom(if dirty { atoms::TRUE } else { atoms::FALSE }).word())
 }
 
 /// `erts_internal:no_aux_work_threads/0`.
 // Port of erts/emulator/beam/erl_process.c:9234 (erts_internal_no_aux_work_threads_0), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_no_aux_work_threads_0(
     _c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     // Port of erts/emulator/beam/erl_process.c:9234-9236: `BIF_RET(make_small(erts_no_aux_work_threads))`.
     let n = i64::from(arinsal_erts_process::ssi::erts_no_aux_work_threads());
-    Term::make_small(n).word()
+    crate::native_hooks::from_raw(Term::make_small(n).word())
 }
 
 /// `erts_internal:request_system_task/3`.
 // Port of erts/emulator/beam/erl_process.c:11309 (request_system_task), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_request_system_task_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [target, priority, operation] = crate::bif_table::bif_args::<3>(reg);
     let requester = crate::CP::bif_p(c_p.cast()).proc_ptr().pid().into();
-    request_system_task(c_p.cast(), requester, target, priority, operation).word()
+    crate::native_hooks::from_raw(
+        request_system_task(c_p.cast(), requester, target, priority, operation).word(),
+    )
 }
 
 /// `erts_internal:request_system_task/4`.
 // Port of erts/emulator/beam/erl_process.c:11309 (request_system_task), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_request_system_task_4(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [requester, target, priority, operation] = crate::bif_table::bif_args::<4>(reg);
-    request_system_task(c_p.cast(), requester, target, priority, operation).word()
+    crate::native_hooks::from_raw(
+        request_system_task(c_p.cast(), requester, target, priority, operation).word(),
+    )
 }
 
 /// Queue one `ErtsProcSysTask` request and send its result to `requester`.

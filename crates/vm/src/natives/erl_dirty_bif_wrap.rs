@@ -6,6 +6,8 @@
 
 use crate::SchedulerType;
 use arinsal_beamasm::ProcessHeader;
+use arinsal_term::ErtsCodePtr;
+use arinsal_term::Term;
 
 use crate::bif_table::{
     BIF_DISPLAY_STRING_2, BIF_ERTS_DEBUG_DIRTY_CPU_2, BIF_ERTS_DEBUG_DIRTY_IO_2,
@@ -21,8 +23,8 @@ use crate::natives::erts_debug::{erts_debug_dirty_cpu_2, erts_debug_dirty_io_2};
 
 fn wrap(
     c_p: *mut ProcessHeader,
-    regs: *mut u64,
-    i: u64,
+    regs: *mut Term,
+    i: ErtsCodePtr,
     bif_number: usize,
     dbf: Bif,
     sched_type: SchedulerType,
@@ -34,100 +36,100 @@ fn wrap(
 /// OTP-29.1.1.
 pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_dirty_cpu_2(
     c_p: *mut ProcessHeader,
-    regs: *mut u64,
-    i: u64,
-) -> u64 {
-    wrap(
+    regs: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_DIRTY_CPU_2,
         erts_debug_dirty_cpu_2,
         SchedulerType::DirtyCpu,
-    )
+    ))
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c (`schedule_dirty_io_erts_debug_dirty_io_2`),
 /// OTP-29.1.1.
 pub(crate) extern "C" fn schedule_dirty_io_erts_debug_dirty_io_2(
     c_p: *mut ProcessHeader,
-    regs: *mut u64,
-    i: u64,
-) -> u64 {
-    wrap(
+    regs: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_DIRTY_IO_2,
         erts_debug_dirty_io_2,
         SchedulerType::DirtyIo,
-    )
+    ))
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c
 /// (`schedule_dirty_cpu_erts_debug_lcnt_control_2`), OTP-29.1.1.
 pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_lcnt_control_2(
     c_p: *mut ProcessHeader,
-    regs: *mut u64,
-    i: u64,
-) -> u64 {
-    wrap(
+    regs: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_LCNT_CONTROL_2,
         erts_debug_lcnt_control_2,
         SchedulerType::DirtyCpu,
-    )
+    ))
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c
 /// (`schedule_dirty_cpu_erts_debug_lcnt_collect_0`), OTP-29.1.1.
 pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_lcnt_collect_0(
     c_p: *mut ProcessHeader,
-    regs: *mut u64,
-    i: u64,
-) -> u64 {
-    wrap(
+    regs: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_LCNT_COLLECT_0,
         erts_debug_lcnt_collect_0,
         SchedulerType::DirtyCpu,
-    )
+    ))
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c
 /// (`schedule_dirty_cpu_erts_debug_lcnt_clear_0`), OTP-29.1.1.
 pub(crate) extern "C" fn schedule_dirty_cpu_erts_debug_lcnt_clear_0(
     c_p: *mut ProcessHeader,
-    regs: *mut u64,
-    i: u64,
-) -> u64 {
-    wrap(
+    regs: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(wrap(
         c_p,
         regs,
         i,
         BIF_ERTS_DEBUG_LCNT_CLEAR_0,
         erts_debug_lcnt_clear_0,
         SchedulerType::DirtyCpu,
-    )
+    ))
 }
 
 /// Port of erts/emulator/beam/erl_dirty_bif_wrap.c (`schedule_dirty_cpu_display_string_2`),
 /// OTP-29.1.1.
 pub(crate) extern "C" fn schedule_dirty_cpu_display_string_2(
     c_p: *mut ProcessHeader,
-    regs: *mut u64,
-    i: u64,
-) -> u64 {
-    wrap(
+    regs: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(wrap(
         c_p,
         regs,
         i,
         BIF_DISPLAY_STRING_2,
         display_string_2,
         SchedulerType::DirtyCpu,
-    )
+    ))
 }

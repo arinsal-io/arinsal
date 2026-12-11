@@ -1,10 +1,13 @@
 //! Inline list, tuple, and heap allocation emitters.
 //! Port of erts/emulator/beam/jit/arm/instr_common.cpp, OTP-29.1.1.
 
-use crate::common::args::{ArgXRegister, Type};
+use crate::common::args::{ArgAtom, ArgRegister, ArgSource, ArgWord, ArgXRegister, ArgYRegister};
+use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use arinsal_a64::enc::{Cond, Gpr, VecReg};
 
 use super::beam_asm::SUPER_TMP;
+use super::raise_frag::{enter_runtime_frame, leave_runtime_frame};
+use crate::beam_asm_global::runtime_call;
 use crate::{
     ProcessHeader,
     module::{ArgVal, BeamModuleAssembler},
@@ -37,9 +40,10 @@ const MAX_LIVE_X_REGS: u32 = 1027;
 impl BeamModuleAssembler {
     /// Builds a cons cell in the young heap and writes its tagged list pointer.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:707-722, OTP-29.1.1
-    pub fn emit_put_list(&mut self, head: ArgVal, tail: ArgVal, dst: ArgVal) {
-        let (head_reg, tail_reg) = self.load_two_sources(head, SCRATCH[0], tail, SCRATCH[1]);
-        let dst = self.pair_destination(dst, SCRATCH[2]);
+    pub fn emit_put_list(&mut self, head: ArgSource, tail: ArgSource, dst: ArgRegister) {
+        let (head_reg, tail_reg) =
+            self.load_two_sources(head.into(), SCRATCH[0], tail.into(), SCRATCH[1]);
+        let dst = self.pair_destination(dst.into(), SCRATCH[2]);
         self.preserve_cache(&[], |this| {
             this.code.emit(|e| {
                 e.stp_post(head_reg, tail_reg, HTOP, 16)?;
@@ -55,27 +59,21 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_put_list_deallocate(
         &mut self,
-        head: ArgVal,
-        tail: ArgVal,
-        dst: ArgVal,
-        deallocate: ArgVal,
+        head: ArgSource,
+        tail: ArgSource,
+        dst: ArgRegister,
+        deallocate: ArgWord,
     ) {
-        let words = deallocate.val as u32;
+        let (head, tail) = (ArgVal::from(head), ArgVal::from(tail));
+        let words = deallocate.get() as u32;
         let mut dealloc = i64::from(words) * 8;
-        let dst = self.pair_destination(dst, SCRATCH[2]);
+        let dst = self.pair_destination(dst.into(), SCRATCH[2]);
         let fits = dealloc > 0 && dealloc < 256;
         let mut regs = None;
         if fits
-            && let (
-                ArgVal {
-                    ty: Type::YReg,
-                    val: 0,
-                },
-                false,
-            ) = (
-                head.untyped(),
-                matches!(tail, ArgVal { ty: Type::YReg, .. }),
-            )
+            && head.is_y_register()
+            && !tail.is_y_register()
+            && head.r#as::<ArgYRegister>().get() == 0
         {
             self.code
                 .emit(|e| e.ldr_post(SCRATCH[0], E, dealloc as i16));
@@ -83,16 +81,9 @@ impl BeamModuleAssembler {
             regs = Some((SCRATCH[0], tail_reg));
             dealloc = 0;
         } else if fits
-            && let (
-                false,
-                ArgVal {
-                    ty: Type::YReg,
-                    val: 0,
-                },
-            ) = (
-                matches!(head, ArgVal { ty: Type::YReg, .. }),
-                tail.untyped(),
-            )
+            && !head.is_y_register()
+            && tail.is_y_register()
+            && tail.r#as::<ArgYRegister>().get() == 0
         {
             self.code
                 .emit(|e| e.ldr_post(SCRATCH[1], E, dealloc as i16));
@@ -110,16 +101,22 @@ impl BeamModuleAssembler {
         });
         self.flush_var(dst);
         if dealloc > 0 {
-            self.deallocate(words);
+            self.add(E, E, deallocate.get() * 8);
         }
     }
 
     /// Builds two cons cells at once, the second one with the first as its tail.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:775-792 (emit_put_list2), OTP-29.1.1.
-    pub fn emit_put_list2(&mut self, head1: ArgVal, head2: ArgVal, tail: ArgVal, dst: ArgVal) {
-        let (hd1, hd2) = self.load_two_sources(head1, SCRATCH[0], head2, SCRATCH[1]);
-        let tl = self.source_reg_into(tail, SCRATCH[2]);
-        let dst = self.pair_destination(dst, SCRATCH[3]);
+    pub fn emit_put_list2(
+        &mut self,
+        head1: ArgSource,
+        head2: ArgSource,
+        tail: ArgSource,
+        dst: ArgRegister,
+    ) {
+        let (hd1, hd2) = self.load_two_sources(head1.into(), SCRATCH[0], head2.into(), SCRATCH[1]);
+        let tl = self.source_reg_into(tail.into(), SCRATCH[2]);
+        let dst = self.pair_destination(dst.into(), SCRATCH[3]);
         self.code.emit(|e| {
             e.stp_post(hd1, tl, HTOP, 16)?;
             e.sub_imm(dst.reg, HTOP, 15, false)?;
@@ -132,76 +129,57 @@ impl BeamModuleAssembler {
     /// Builds a tuple whose elements are supplied in source order.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:794-872 (emit_put_tuple2),
     // OTP-29.1.1. `Arity` is `make_arityval(elements.len())`.
-    pub fn emit_put_tuple2(&mut self, dst: ArgVal, _arity: ArgVal, elements: &[ArgVal]) {
-        let arity = u64::try_from(elements.len()).expect("tuple arity overflow");
-        // The header word, then the elements: `data` of the C version without the copy.
-        let header = ArgVal::immed(arity << 6);
-        let data = |index: usize| {
-            if index == 0 {
-                header
-            } else {
-                elements[index - 1]
-            }
-        };
-        let size = elements.len() + 1;
-        let mut value: Option<ArgVal> = None;
-        let mut index = 0;
-        while index + 1 < size {
-            if index % 128 == 0 {
+    pub fn emit_put_tuple2(&mut self, dst: ArgRegister, arity: ArgWord, elements: &[ArgVal]) {
+        debug_assert_eq!(arity.get() >> 6, elements.len() as u64);
+        let mut data = Vec::with_capacity(elements.len() + 1);
+        data.push(arity.into());
+        data.extend_from_slice(elements);
+        let mut value = ArgVal::word(0);
+        let (pairs, remainder) = data.as_chunks::<2>();
+        for (pair_index, &[first, second]) in pairs.iter().enumerate() {
+            if pair_index % 64 == 0 {
                 self.check_pending_stubs();
             }
-            let (first, second) = (data(index), data(index + 1));
-            let is_register = |arg: ArgVal| {
-                matches!(
-                    arg,
-                    ArgVal { ty: Type::XReg, .. } | ArgVal { ty: Type::YReg, .. }
-                )
-            };
-            let (left, right) = if !is_register(first) && first == second {
-                if value != Some(first) {
-                    value = Some(first);
+            let (left, right) = if !first.is_register() && first == second {
+                if value != first {
+                    value = first;
                     self.mov_arg_to_reg(SCRATCH[0], first);
                 }
                 (SCRATCH[0], SCRATCH[0])
-            } else if value == Some(first) {
+            } else if value == first {
                 let second = self.source_reg_into(second, SCRATCH[2]);
                 (SCRATCH[0], second)
-            } else if value == Some(second) {
+            } else if value == second {
                 let first = self.source_reg_into(first, SCRATCH[1]);
                 (first, SCRATCH[0])
             } else {
                 self.load_two_sources(first, SCRATCH[1], second, SCRATCH[2])
             };
             self.code.emit(|e| e.stp_post(left, right, HTOP, 16));
-            index += 2;
         }
-        if index < size {
-            if value == Some(data(index)) {
+        if let [last] = remainder {
+            if value == *last {
                 self.code.emit(|e| e.str_post(SCRATCH[0], HTOP, 8));
             } else {
-                let last = self.source_reg_into(data(index), Gpr::x(17));
+                let last = self.source_reg_into(*last, SUPER_TMP);
                 self.code.emit(|e| e.str_post(last, HTOP, 8));
             }
         }
-        let bytes = size.checked_mul(8).expect("tuple allocation overflow");
-        let tag_offset = u64::try_from(bytes)
-            .ok()
-            .and_then(|bytes| bytes.checked_sub(TAG_BOXED))
-            .expect("tuple allocation overflow");
-        let ptr = self.pair_destination(dst, SCRATCH[0]);
-        self.emit_pointer_offset(ptr.reg, HTOP, tag_offset, true);
+        let tag_offset = data.len() as u64 * 8 - TAG_BOXED;
+        let ptr = self.pair_destination(dst.into(), SCRATCH[0]);
+        self.sub(ptr.reg, HTOP, tag_offset);
         self.flush_var(ptr)
     }
 
     /// Loads a list head and tail, matching OTP's identical-destination rule.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:274-297, OTP-29.1.1
-    pub fn emit_get_list(&mut self, src: ArgVal, head: ArgVal, tail: ArgVal) {
-        let list = self.load_source_any(src, SCRATCH[0], &[]);
+    pub fn emit_get_list(&mut self, src: ArgRegister, head: ArgRegister, tail: ArgRegister) {
+        let list = self.load_source_any(src.into(), SCRATCH[0], &[]);
         self.preserve_cache(&[SCRATCH[0]], |this| {
             this.code.emit(|e| e.and_imm(SCRATCH[0], list, !7));
         });
-        let hd = self.pair_destination(head, SCRATCH[1]);
-        let tl = self.pair_destination(tail, SCRATCH[2]);
+        let hd = self.pair_destination(head.into(), SCRATCH[1]);
+        let tl = self.pair_destination(tail.into(), SCRATCH[2]);
         if hd.reg == tl.reg {
             self.code.emit(|e| e.ldr_uoff(tl.reg, SCRATCH[0], 8));
             self.flush_var(tl)
@@ -215,20 +193,20 @@ impl BeamModuleAssembler {
 
     /// Loads the head word from a cons cell.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:299-307, OTP-29.1.1
-    pub fn emit_get_hd(&mut self, src: ArgVal, dst: ArgVal) {
+    pub fn emit_get_hd(&mut self, src: ArgRegister, dst: ArgRegister) {
         self.emit_list_field(src, dst, -1)
     }
 
     /// Loads the tail word from a cons cell.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:309-317, OTP-29.1.1
-    pub fn emit_get_tl(&mut self, src: ArgVal, dst: ArgVal) {
+    pub fn emit_get_tl(&mut self, src: ArgRegister, dst: ArgRegister) {
         self.emit_list_field(src, dst, 7)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:299-317, OTP-29.1.1.
-    fn emit_list_field(&mut self, src: ArgVal, dst: ArgVal, offset: i16) {
-        let list = self.load_source_any(src, SCRATCH[0], &[]);
-        let out = self.pair_destination(dst, SCRATCH[1]);
+    fn emit_list_field(&mut self, src: ArgRegister, dst: ArgRegister, offset: i16) {
+        let list = self.load_source_any(src.into(), SCRATCH[0], &[]);
+        let out = self.pair_destination(dst.into(), SCRATCH[1]);
         self.code.emit(|e| e.ldur(out.reg, list, offset));
         self.flush_var(out)
     }
@@ -236,8 +214,8 @@ impl BeamModuleAssembler {
     /// Loads an untagged tuple data pointer into ARG1 without clobbering `src`.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:351-355 (emit_load_tuple_ptr),
     // OTP-29.1.1.
-    pub fn emit_load_tuple_ptr(&mut self, src: ArgVal) {
-        let tuple = self.load_source_any(src, SCRATCH[0], &[]);
+    pub fn emit_load_tuple_ptr(&mut self, src: ArgSource) {
+        let tuple = self.load_source_any(src.into(), SCRATCH[0], &[]);
         // OTP stores the untagged pointer in ARG1 (x0) and keeps the tagged term
         // in the source register. Overwriting X with an untagged pointer corrupts
         // later term uses (e.g. returning State after `inet_exit_port/3`).
@@ -248,8 +226,10 @@ impl BeamModuleAssembler {
 
     /// Loads a tuple word at its byte offset from the tuple header.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:378-389, OTP-29.1.1
-    pub fn emit_get_tuple_element(&mut self, _src: ArgVal, element: u32, dst: ArgVal) {
-        self.emit_tuple_element_load(Gpr::x(0), element, dst)
+    pub fn emit_get_tuple_element(&mut self, _src: ArgSource, element: ArgWord, dst: ArgRegister) {
+        let dst = self.pair_destination(dst.into(), SCRATCH[0]);
+        self.safe_ldr(dst.reg, Gpr::x(0), element.get());
+        self.flush_var(dst)
     }
 
     /// Loads a tuple word into `other_dst` after moving `other_dst` into `dst`: the fused form of
@@ -258,13 +238,15 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_get_tuple_element_swap(
         &mut self,
-        _src: ArgVal,
-        element: ArgVal,
-        dst: ArgVal,
-        other_dst: ArgVal,
+        _src: ArgSource,
+        element: ArgWord,
+        dst: ArgRegister,
+        other_dst: ArgRegister,
     ) {
-        self.move_(other_dst, dst);
-        self.emit_tuple_element_load(Gpr::x(0), element.val as u32, other_dst)
+        self.move_(other_dst.into(), dst.into());
+        let dst = self.pair_destination(other_dst.into(), SCRATCH[0]);
+        self.safe_ldr(dst.reg, Gpr::x(0), element.get());
+        self.flush_var(dst)
     }
 
     /// Loads two consecutive tuple words from the untagged tuple pointer in ARG1 with one `ldp`.
@@ -272,63 +254,47 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_get_two_tuple_elements(
         &mut self,
-        _src: ArgVal,
-        element: ArgVal,
-        dst1: ArgVal,
-        dst2: ArgVal,
+        _src: ArgSource,
+        element: ArgWord,
+        dst1: ArgRegister,
+        dst2: ArgRegister,
     ) {
-        let first = self.pair_destination(dst1, Gpr::x(9));
-        let second = self.pair_destination(dst2, Gpr::x(10));
-        self.safe_ldp(first.reg, second.reg, Gpr::x(0), element.val as u32);
+        let first = self.pair_destination(dst1.into(), SCRATCH[0]);
+        let second = self.pair_destination(dst2.into(), SCRATCH[1]);
+        self.safe_ldp(first.reg, second.reg, Gpr::x(0), element.get() as u32);
         self.flush_vars(first, second)
     }
 
-    /// Loads a tuple word at its byte offset from an untagged tuple pointer.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:378-389, OTP-29.1.1
-    pub fn emit_i_get_tuple_element2(&mut self, tuple_ptr: ArgVal, element: u32, dst: ArgVal) {
-        let ptr = self.source_reg(tuple_ptr);
-        self.emit_tuple_element_load(ptr, element, dst)
-    }
-
-    fn emit_tuple_element_load(&mut self, ptr: Gpr, element: u32, dst: ArgVal) {
-        let out = self.destination_reg(dst);
-        if element <= 8 * 0xfff {
-            self.code.emit(|e| e.ldr_uoff(out, ptr, element));
-        } else {
-            // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:760-783 (add) and 1830-1841
-            // (safe_ldr), OTP-29.1.1. Large tuple offsets use the same split as add().
-            self.code.emit(|e| {
-                if element < (1 << 24) {
-                    let low = element & 0xfff;
-                    let high = element & 0xfff000;
-                    let mut base = ptr;
-                    if low != 0 {
-                        e.add_imm(SUPER_TMP, base, low as u16, false)?;
-                        base = SUPER_TMP;
-                    }
-                    if high != 0 {
-                        e.add_imm(SUPER_TMP, base, (high >> 12) as u16, true)?;
-                    }
-                } else {
-                    e.mov_const(SUPER_TMP, u64::from(element))?;
-                    e.add_reg(SUPER_TMP, ptr, SUPER_TMP, arinsal_a64::enc::Shift::Lsl, 0)?;
-                }
-                e.ldr_uoff(out, SUPER_TMP, 0)
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1828, OTP-29.1.1 (safe_ldr).
+    fn safe_ldr(&mut self, dst: Gpr, base: Gpr, offset: u64) {
+        if offset <= 8 * 0xfff {
+            self.preserve_cache(&[dst], |this| {
+                this.code.emit(|e| e.ldr_uoff(dst, base, offset as u32));
             });
+        } else {
+            self.add(SUPER_TMP, base, offset);
+            self.code.emit(|e| e.ldr_uoff(dst, SUPER_TMP, 0));
         }
-        self.store_arg(dst, out)
     }
 
     /// Replaces a tuple word at its byte offset for legacy OTP bytecode.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:1105-1119 (emit_set_tuple_element),
     // OTP-29.1.1.
-    pub fn emit_set_tuple_element(&mut self, element: ArgVal, tuple: ArgVal, offset: ArgVal) {
-        let offset = offset.val as u32;
-        let tuple_reg = self.source_reg(tuple);
-        self.code.emit(|e| e.and_imm(SCRATCH[0], tuple_reg, !7));
-        let value = self.source_reg_into(element, Gpr::x(17));
-        let byte_offset = i16::try_from(offset).expect("tuple offset exceeds immediate range");
-        self.code.emit(|e| e.stur(value, SCRATCH[0], byte_offset));
+    pub fn emit_set_tuple_element(
+        &mut self,
+        element: ArgSource,
+        tuple: ArgRegister,
+        offset: ArgWord,
+    ) {
+        let tuple = self.source_reg_into(tuple.into(), SCRATCH[0]);
+        let value = self.source_reg_into(element.into(), SCRATCH[1]);
+        let byte_offset = offset.get() as i64 - TAG_BOXED as i64;
+        if (-256..256).contains(&byte_offset) {
+            self.code.emit(|e| e.stur(value, tuple, byte_offset as i16));
+        } else {
+            self.add(SUPER_TMP, tuple, byte_offset as u64);
+            self.code.emit(|e| e.stur(value, SUPER_TMP, 0));
+        }
     }
 
     /// Copies `count` words from `from` to `to`, advancing both: 32 bytes per `ldp`/`stp` of
@@ -385,30 +351,30 @@ impl BeamModuleAssembler {
     // OTP-29.1.1.
     pub fn emit_update_record(
         &mut self,
-        hint: ArgVal,
-        tuple_size: ArgVal,
-        src: ArgVal,
-        dst: ArgVal,
-        _update_count: ArgVal,
+        hint: ArgAtom,
+        tuple_size: ArgWord,
+        src: ArgSource,
+        dst: ArgRegister,
+        update_count: ArgWord,
         updates: &[ArgVal],
     ) {
-        let reuse = hint.val == arinsal_term::Term::atom(arinsal_term::atoms::REUSE).word();
-        let updates = record_updates(updates);
-        let size_on_heap = tuple_size.val as usize + 1;
-        let tmp1 = SCRATCH[2];
-        let tmp2 = SCRATCH[3];
-        let tmp3 = SCRATCH[4];
+        let reuse = hint.get() == arinsal_term::Term::atom(arinsal_term::atoms::REUSE).word();
+        let size_on_heap = tuple_size.get() as usize + 1;
+        debug_assert_eq!(update_count.get() as usize, updates.len());
+        debug_assert!(updates.len().is_multiple_of(2));
+        debug_assert!(size_on_heap > 2);
+        let updates = updates.as_chunks::<2>().0;
+        let [tmp1, tmp2, tmp3, ..] = SCRATCH;
         let next = self.code.new_label();
 
-        let destination = self.pair_destination(dst, SCRATCH[5]);
-        let source = self.source_reg_into(src, SCRATCH[1]);
-        let untagged_src = SCRATCH[0];
+        let destination = self.pair_destination(dst.into(), Gpr::x(0));
+        let source = self.source_reg_into(src.into(), Gpr::x(1));
+        let untagged_src = Gpr::x(2);
         self.code.emit(|e| e.and_imm(untagged_src, source, !7));
 
         if reuse && updates.len() == 1 {
-            let (index, value) = updates[0];
-            let offset = index.checked_mul(8).expect("tuple offset overflow");
-            self.code.emit(|e| e.ldr_uoff(tmp1, untagged_src, offset));
+            let [index, value] = updates[0];
+            self.safe_ldr(tmp1, untagged_src, index.r#as::<ArgWord>().get() * 8);
             self.cmp_arg(tmp1, value);
             if destination.reg != source {
                 self.code
@@ -420,13 +386,14 @@ impl BeamModuleAssembler {
         let mut copy_index = 0usize;
         let mut i = 0;
         while i < updates.len() {
-            let (next_index, next_value) = updates[i];
-            let next_index = next_index as usize;
+            let [index, next_value] = updates[i];
+            let next_index = index.r#as::<ArgWord>().get() as usize;
+            debug_assert!(next_index > 0 && next_index >= copy_index);
             let odd_copy = (next_index - copy_index) & 1 == 1;
             self.emit_copy_words_increment(untagged_src, HTOP, (next_index - copy_index) & !1);
 
-            if let Some(&(adjacent_index, adjacent_value)) = updates.get(i + 1)
-                && adjacent_index as usize == next_index + 1
+            if let Some(&[adjacent_index, adjacent_value]) = updates.get(i + 1)
+                && adjacent_index.r#as::<ArgWord>().get() as usize == next_index + 1
             {
                 let (first, second) = self.load_two_sources(next_value, tmp1, adjacent_value, tmp2);
                 if odd_copy {
@@ -464,7 +431,7 @@ impl BeamModuleAssembler {
 
         self.emit_copy_words_increment(untagged_src, HTOP, size_on_heap - copy_index);
         let bytes = size_on_heap as u64 * 8;
-        self.emit_pointer_offset(destination.reg, HTOP, bytes - TAG_BOXED, true);
+        self.sub(destination.reg, HTOP, bytes - TAG_BOXED);
         self.code.bind(next);
         self.flush_var(destination)
     }
@@ -474,72 +441,78 @@ impl BeamModuleAssembler {
     // (emit_update_record_in_place), OTP-29.1.1.
     pub fn emit_update_record_in_place(
         &mut self,
-        tuple_size: ArgVal,
-        src: ArgVal,
-        dst: ArgVal,
-        _update_count: ArgVal,
+        tuple_size: ArgWord,
+        src: ArgSource,
+        dst: ArgRegister,
+        update_count: ArgWord,
         updates: &[ArgVal],
     ) {
-        let arity = tuple_size.val as u32;
-        let updates = &record_updates(updates);
+        let size_on_heap = tuple_size.get() as usize + 1;
+        debug_assert_eq!(update_count.get() as usize, updates.len());
+        debug_assert!(updates.len().is_multiple_of(2));
+        debug_assert!(size_on_heap > 2);
+        let updates = updates.as_chunks::<2>().0;
+        let destination = self.pair_destination(dst.into(), Gpr::x(0));
+        let src = self.source_reg_into(src.into(), Gpr::x(1));
+        let untagged_src = Gpr::x(2);
+        self.code.emit(|e| e.and_imm(untagged_src, src, !7));
 
-        let tuple = self.source_reg(src);
-        self.code.emit(|e| e.and_imm(SCRATCH[0], tuple, !7));
-
-        // Immediate values cannot retain aliases into another tuple, so OTP
-        // may update those tuples directly. Register and stack values need the
-        // high-water check because they may point into the heap.
-        let all_safe = updates.iter().all(|(_, value)| {
-            matches!(
-                value,
-                ArgVal {
-                    ty: Type::Immediate,
-                    ..
-                } | ArgVal {
-                    ty: Type::Literal,
-                    ..
+        let mut all_safe = true;
+        let mut maybe_immediate = None;
+        for &[_, value] in updates {
+            if !(self.always_immediate(value) || value.is_literal()) {
+                all_safe = false;
+                if maybe_immediate.is_none() && self.always_one_of(value, type_id::MAYBE_IMMEDIATE)
+                {
+                    maybe_immediate = Some(value);
+                } else {
+                    maybe_immediate = None;
+                    break;
                 }
-            )
-        });
-        if !all_safe && !updates.is_empty() {
+            }
+        }
+        if !all_safe {
             let update = self.code.new_label();
-            let copy = self.code.new_label();
-            let words = arity.checked_add(1).expect("tuple allocation overflow");
-            let bytes = u64::from(words)
-                .checked_mul(8)
-                .expect("tuple allocation overflow");
+            if let Some(value) = maybe_immediate {
+                let value = self.source_reg_into(value, Gpr::x(4));
+                self.code.tbnz(value, 0, update);
+            }
             self.code.emit(|e| {
                 e.ldr_uoff(
-                    SCRATCH[4],
+                    Gpr::x(3),
                     C_P,
                     std::mem::offset_of!(ProcessHeader, high_water) as u32,
                 )?;
-                e.cmp_reg(SCRATCH[0], HTOP, arinsal_a64::enc::Shift::Lsl, 0)
+                e.cmp_reg(untagged_src, HTOP, arinsal_a64::enc::Shift::Lsl, 0)?;
+                e.ccmp_reg(untagged_src, Gpr::x(3), 0, Cond::Cc)
             });
-            // Only a tuple built since the last collection (high_water <= src < HTOP) may be
-            // mutated; anything else (older generation, fragments) is copied first.
-            self.code.b_cond(Cond::Cs, copy);
-            self.code
-                .emit(|e| e.cmp_reg(SCRATCH[0], SCRATCH[4], arinsal_a64::enc::Shift::Lsl, 0));
             self.code.b_cond(Cond::Cs, update);
-            self.code.bind(copy);
-            self.emit_copy_words_increment(SCRATCH[0], HTOP, words as usize);
-            self.emit_pointer_offset(SCRATCH[0], HTOP, bytes, true);
+            self.emit_copy_words_increment(untagged_src, HTOP, size_on_heap);
+            self.sub(untagged_src, HTOP, size_on_heap as u64 * 8);
             self.code.bind(update);
         }
 
-        for (index, value) in updates {
-            let value = self.source_reg(*value);
-            self.code.emit(|e| e.mov_reg(SCRATCH[2], value));
-            let offset = u64::from(*index)
-                .checked_mul(8)
-                .expect("tuple offset overflow");
-            self.emit_pointer_offset(SCRATCH[1], SCRATCH[0], offset, false);
-            self.code.emit(|e| e.str_uoff(SCRATCH[2], SCRATCH[1], 0));
+        let [tmp1, tmp2, ..] = SCRATCH;
+        let mut i = 0;
+        while i < updates.len() {
+            let [index, value] = updates[i];
+            let index = index.r#as::<ArgWord>().get();
+            let offset = index * 8;
+            if let Some(&[adjacent_index, adjacent_value]) = updates.get(i + 1)
+                && adjacent_index.r#as::<ArgWord>().get() == index + 1
+            {
+                let (first, second) = self.load_two_sources(value, tmp1, adjacent_value, tmp2);
+                self.safe_stp(first, second, untagged_src, offset as u32);
+                i += 2;
+                continue;
+            }
+            let value = self.source_reg_into(value, tmp1);
+            self.safe_str(value, untagged_src, offset);
+            i += 1;
         }
         self.code
-            .emit(|e| e.add_imm(SCRATCH[4], SCRATCH[0], TAG_BOXED as u16, false));
-        self.store_arg(dst, SCRATCH[4])
+            .emit(|e| e.add_imm(destination.reg, untagged_src, TAG_BOXED as u16, false));
+        self.flush_var(destination)
     }
 
     /// `os:perf_counter/0` as an instruction: calls the performance counter `clock` directly
@@ -547,14 +520,13 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:3126-3164 (emit_i_perf_counter),
     // OTP-29.1.1.
     pub fn emit_i_perf_counter(&mut self) {
-        let clock =
-            crate::rt::addr(arinsal_erts_process::sys_time::erts_sys_perf_counter as *const ());
+        let clock = arinsal_erts_process::sys_time::perf_counter_callback();
         let next = self.code.new_label();
         let small = self.code.new_label();
-        // No X register is live after a call, and the clock touches no process state.
-        crate::emit_enter_runtime(&mut self.code, 0, crate::Update::NONE);
-        self.fragment_call(clock);
-        crate::emit_leave_runtime(&mut self.code, 0, crate::Update::NONE);
+        enter_runtime_frame(&mut self.code);
+        self.code
+            .emit(|e| runtime_call(e, crate::rt::addr(clock as *const ())));
+        leave_runtime_frame(&mut self.code);
         self.code.emit(|e| {
             // A small has SMALL_BITS (60) bits: the top five bits must all be equal.
             e.asr_imm(SCRATCH[0], Gpr::x(0), 59)?;
@@ -566,7 +538,7 @@ impl BeamModuleAssembler {
         // X register live.
         self.code.emit(|e| e.mov_reg(XREGS[0], Gpr::x(0)));
         // ERTS_MAX_UINT64_HEAP_SIZE: a header and one digit.
-        self.emit_gc_test(0, 2, 0);
+        self.emit_gc_test(ArgWord::new(0), ArgWord::new(2), ArgWord::new(0));
         self.code.emit(|e| {
             // make_pos_bignum_header(1)
             e.mov_const(SCRATCH[0], (1 << 6) | 0x08)?;
@@ -585,46 +557,39 @@ impl BeamModuleAssembler {
     /// Checks available heap space and calls `garbage_collect` on the slow path.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:231-234 (emit_test_heap),
     // OTP-29.1.1.
-    pub fn emit_test_heap(&mut self, nh: ArgVal, live: ArgVal) {
-        self.emit_gc_test(0, nh.val as u32, live.val as u32)
+    pub fn emit_test_heap(&mut self, nh: ArgWord, live: ArgWord) {
+        self.emit_gc_test(ArgWord::new(0), nh, live)
     }
 
     /// Checks heap space, allocates heap words inline, and reserves stack words.
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:206-218 (emit_allocate_heap),
     // OTP-29.1.1.
-    pub fn emit_allocate_heap(&mut self, need_stack: ArgVal, need_heap: ArgVal, live: ArgVal) {
-        let stack_words = need_stack.val as u32;
-        self.emit_gc_test(stack_words, need_heap.val as u32, live.val as u32);
+    pub fn emit_allocate_heap(&mut self, need_stack: ArgWord, need_heap: ArgWord, live: ArgWord) {
+        let stack_words = need_stack.get();
+        debug_assert!(stack_words <= 1024);
+        self.emit_gc_test(need_stack, need_heap, live);
         if stack_words != 0 {
-            let bytes = stack_words
-                .checked_mul(8)
-                .expect("stack allocation overflow");
-            self.emit_pointer_offset(E, E, u64::from(bytes), true);
+            self.sub(E, E, stack_words * 8);
         }
     }
 
     /// `emit_gc_test(Stack, Heap, Live)`: calls `garbage_collect` unless `Stack + Heap` words
     /// (and `S_RESERVED`) fit between `HTOP` and `E`.
-    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:90-120 (emit_gc_test), OTP-29.1.1.
-    pub(crate) fn emit_gc_test(&mut self, stack_words: u32, heap_words: u32, live: u32) {
-        debug_assert!(
-            live < MAX_LIVE_X_REGS,
-            "live X count exceeds OTP register allocation"
-        );
-        let requested_words = stack_words
-            .checked_add(heap_words)
-            .expect("heap check size overflow");
-        let need = requested_words
-            .checked_add(RESERVED_WORDS)
-            .expect("heap check size overflow");
-        let bytes = need.checked_mul(8).expect("heap check size overflow");
+    // Port of erts/emulator/beam/jit/arm/instr_common.cpp:137, OTP-29.1.1.
+    pub(crate) fn emit_gc_test(
+        &mut self,
+        stack_words: ArgWord,
+        heap_words: ArgWord,
+        live: ArgWord,
+    ) {
+        let bytes = (stack_words.get() + heap_words.get() + u64::from(RESERVED_WORDS)) * 8;
         let done = self.code.new_label();
         // ARG3 = HTOP + bytes needed; ARG4 = live (instr_common.cpp:150-157, emit_gc_test).
-        self.emit_pointer_offset(Gpr::x(2), HTOP, u64::from(bytes), false);
+        self.add(Gpr::x(2), HTOP, bytes);
         self.code
             .emit(|e| e.cmp_reg(Gpr::x(2), E, arinsal_a64::enc::Shift::Lsl, 0));
         self.code.b_cond(Cond::Ls, done);
-        self.code.emit(|e| e.mov_const(Gpr::x(3), u64::from(live)));
+        self.code.emit(|e| e.mov_const(Gpr::x(3), live.get()));
         self.gc_fragment_call();
         self.code.bind(done);
     }
@@ -633,30 +598,32 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_common.cpp:90-135, OTP-29.1.1.
     pub(super) fn emit_gc_test_preserve(
         &mut self,
-        need: u32,
-        live: u32,
-        preserve: ArgVal,
+        need: ArgWord,
+        live: ArgWord,
+        preserve: ArgSource,
         preserve_reg: Gpr,
     ) {
         const ARG3: Gpr = Gpr::x(2);
         const ARG4: Gpr = Gpr::x(3);
         let after_gc_check = self.code.new_label();
-        let bytes = (u64::from(need) + u64::from(RESERVED_WORDS)) * 8;
+        let bytes = (need.get() + u64::from(RESERVED_WORDS)) * 8;
         self.add(ARG3, HTOP, bytes);
         self.code
             .emit(|e| e.cmp_reg(ARG3, E, arinsal_a64::enc::Shift::Lsl, 0));
         self.code.b_cond(Cond::Ls, after_gc_check);
 
-        debug_assert!(live < MAX_LIVE_X_REGS);
+        let live = live.get();
+        let preserve = ArgVal::from(preserve);
+        debug_assert!(live < u64::from(MAX_LIVE_X_REGS));
         // A preserved term that is not live is parked in `X[live]` so the collector moves it.
-        if preserve.is_x_register() && preserve.r#as::<ArgXRegister>().get() >= live {
-            let parked = ArgVal::xreg(live);
+        if preserve.is_x_register() && u64::from(preserve.r#as::<ArgXRegister>().get()) >= live {
+            let parked = ArgXRegister::new(live as u32).into();
             self.mov_reg_to_arg(parked, preserve_reg);
-            self.mov_value(ARG4, u64::from(live) + 1);
+            self.mov_value(ARG4, live + 1);
             self.gc_fragment_call();
             self.mov_arg_to_reg(preserve_reg, parked);
         } else {
-            self.mov_value(ARG4, u64::from(live));
+            self.mov_value(ARG4, live);
             self.gc_fragment_call();
             self.mov_arg_to_reg(preserve_reg, preserve);
         }
@@ -664,63 +631,44 @@ impl BeamModuleAssembler {
     }
 
     pub(super) fn emit_stack_check(&mut self, stack_words: u32, live: u32) {
-        self.emit_gc_test(stack_words, 0, live)
+        self.emit_gc_test(
+            ArgWord::new(u64::from(stack_words)),
+            ArgWord::new(0),
+            ArgWord::new(u64::from(live)),
+        )
     }
 
-    fn destination_reg(&self, dst: ArgVal) -> Gpr {
-        match dst {
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } if i < 6 => XREGS[i as usize],
-            _ => SCRATCH[5],
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1784, OTP-29.1.1 (safe_str).
+    fn safe_str(&mut self, src: Gpr, base: Gpr, offset: u64) {
+        if offset <= 8 * 0xfff {
+            self.code.emit(|e| e.str_uoff(src, base, offset as u32));
+        } else {
+            self.add(SUPER_TMP, base, offset);
+            self.code.emit(|e| e.str_uoff(src, SUPER_TMP, 0));
         }
     }
 
-    fn emit_pointer_offset(&mut self, dst: Gpr, base: Gpr, bytes: u64, subtract: bool) {
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:738, OTP-29.1.1 (sub).
+    fn sub(&mut self, dst: Gpr, mut base: Gpr, bytes: u64) {
         if bytes == 0 {
-            self.code.emit(|e| e.mov_reg(dst, base));
-        } else if bytes <= 4095 {
-            let imm = bytes as u16;
-            self.code.emit(|e| {
-                if subtract {
-                    e.sub_imm(dst, base, imm, false)
-                } else {
-                    e.add_imm(dst, base, imm, false)
-                }
-            });
-        } else if bytes.is_multiple_of(4096) && bytes / 4096 <= 4095 {
-            let imm = (bytes / 4096) as u16;
-            self.code.emit(|e| {
-                if subtract {
-                    e.sub_imm(dst, base, imm, true)
-                } else {
-                    e.add_imm(dst, base, imm, true)
-                }
-            });
+            if dst != base {
+                self.code.emit(|e| e.mov_reg(dst, base));
+            }
+        } else if bytes < (1 << 24) {
+            let low = (bytes & 0xfff) as u16;
+            let high = (bytes >> 12) as u16;
+            if low != 0 {
+                self.code.emit(|e| e.sub_imm(dst, base, low, false));
+                base = dst;
+            }
+            if high != 0 {
+                self.code.emit(|e| e.sub_imm(dst, base, high, true));
+            }
         } else {
             self.code.emit(|e| {
-                e.mov_const(SCRATCH[1], bytes)?;
-                if subtract {
-                    e.sub_reg(dst, base, SCRATCH[1], arinsal_a64::enc::Shift::Lsl, 0)
-                } else {
-                    e.add_reg(dst, base, SCRATCH[1], arinsal_a64::enc::Shift::Lsl, 0)
-                }
+                e.mov_const(SUPER_TMP, bytes)?;
+                e.sub_reg(dst, base, SUPER_TMP, arinsal_a64::enc::Shift::Lsl, 0)
             });
         }
     }
-
-    fn store_arg(&mut self, dst: ArgVal, src: Gpr) {
-        self.store_operand(dst, src)
-    }
-}
-
-/// The `Index Value` pairs of `update_record`: each index an untagged word (`ArgWord`).
-fn record_updates(pairs: &[ArgVal]) -> Vec<(u32, ArgVal)> {
-    pairs
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[index, value]| (index.val as u32, value))
-        .collect()
 }

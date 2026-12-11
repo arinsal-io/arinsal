@@ -7,7 +7,7 @@
 use crate::erl_init::{BIN_VH_MIN_SIZE, ERTS_MAX_GEN_GCS, H_MAX_FLAGS, H_MAX_SIZE, H_MIN_SIZE};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::exc::EXC_BADARG;
-use arinsal_term::{Term, atoms, erts_is_atom_utf8_bytes};
+use arinsal_term::{ErtsCodePtr, Term, atoms, erts_is_atom_utf8_bytes};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::trap::{
@@ -28,12 +28,18 @@ static SCHED_WALL_TIME: AtomicI32 = AtomicI32::new(0);
 /// `erlang:system_flag/2`; the scheduler-data items reach `esdp` through
 /// `erts_proc_sched_data(c_p)`.
 // Port of erts/emulator/beam/bif.c:4972 (system_flag_2), OTP-29.1.1.
-pub(crate) extern "C" fn system_flag_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn system_flag_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let args = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::erts_proc_sched_data(p, |p, esdp| system_flag(p, esdp, &args))
-        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
-        .word()
+    crate::native_hooks::from_raw(
+        crate::erts_proc_sched_data(p, |p, esdp| system_flag(p, esdp, &args))
+            .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
+            .word(),
+    )
 }
 
 /// `erts_internal:scheduler_wall_time/1`: any term other than `true` disables accounting;
@@ -41,27 +47,29 @@ pub(crate) extern "C" fn system_flag_2(c_p: *mut ProcessHeader, reg: *mut u64, _
 // Port of erts/emulator/beam/bif.c:5306 (erts_internal_scheduler_wall_time_1), OTP-29.1.1.
 pub(crate) extern "C" fn scheduler_wall_time_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [enable] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
     let new = enable == Term::atom(atoms::TRUE);
     let old = SCHED_WALL_TIME.swap(i32::from(new), Ordering::Relaxed);
-    crate::erts_proc_sched_data(p, |p, esdp| {
-        let reference = crate::erts_sched_wall_time_request(p, esdp, true, new, false, false);
-        debug_assert!(!reference.is_non_value());
-        erts_bif_prep_trap_ret(
-            p,
-            await_sched_wall_time_modifications_export(),
-            &[
-                reference,
-                Term::atom(if old != 0 { atoms::TRUE } else { atoms::FALSE }),
-            ],
-        )
-    })
-    .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
-    .word()
+    crate::native_hooks::from_raw(
+        crate::erts_proc_sched_data(p, |p, esdp| {
+            let reference = crate::erts_sched_wall_time_request(p, esdp, true, new, false, false);
+            debug_assert!(!reference.is_non_value());
+            erts_bif_prep_trap_ret(
+                p,
+                await_sched_wall_time_modifications_export(),
+                &[
+                    reference,
+                    Term::atom(if old != 0 { atoms::TRUE } else { atoms::FALSE }),
+                ],
+            )
+        })
+        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
+        .word(),
+    )
 }
 
 fn system_flag(p: &mut crate::CP<'_>, esdp: &crate::ErtsSchedulerData, args: &[Term]) -> Term {

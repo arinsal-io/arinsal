@@ -2097,6 +2097,11 @@ impl Emitter {
     pub fn fmov_d(&mut self, rd: VecReg, rn: VecReg) -> Result<(), EncodeError> {
         self.fp_rr(rd, rn, 0x1e60_4000)
     }
+    /// MOV Dd, Dn, using the AdvSIMD ORR alias emitted by asmjit.
+    // Port of erts/emulator/asmjit/arm/a64assembler.cpp:4196–4217, OTP-29.1.1.
+    pub fn mov_d(&mut self, rd: VecReg, rn: VecReg) -> Result<(), EncodeError> {
+        self.fp_rr(rd, rn, 0x0ea0_1c00 | (u32::from(rn.0) << 16))
+    }
     /// FABS Dd, Dn.
     // Port of erts/emulator/beam/jit/arm/instr_float.cpp:36, OTP-29.1.1.
     pub fn fabs(&mut self, rd: VecReg, rn: VecReg) -> Result<(), EncodeError> {

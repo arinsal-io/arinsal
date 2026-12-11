@@ -11,17 +11,21 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::erl_term::{tuple_arity, tuple_element};
 use arinsal_term::exc::EXC_BADARG;
 use arinsal_term::{
-    HeapAlloc, HeapReservation, ProcessHeapHandle, Term, TermBuilder, atoms,
+    ErtsCodePtr, HeapAlloc, HeapReservation, ProcessHeapHandle, Term, TermBuilder, atoms,
     erts_is_atom_utf8_bytes, global_atoms,
 };
 use std::sync::atomic::Ordering::Relaxed;
 
 /// `system_info/1`.
 // Port of erts/emulator/beam/erl_bif_info.c:2773 (system_info_1), OTP-29.1.1.
-pub(crate) extern "C" fn system_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn system_info_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [selector] = crate::bif_table::bif_args::<1>(reg);
-    system_info(p, selector).word()
+    crate::native_hooks::from_raw(system_info(p, selector).word())
 }
 
 /// The body of `system_info_1`: the `BIF_ARG_1 == am_*` / `ERTS_IS_ATOM_STR` chain in the C

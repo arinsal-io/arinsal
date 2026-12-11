@@ -24,11 +24,15 @@ use arinsal_term::{Term, TermKind, atoms, exc};
 macro_rules! timer_bif {
     ($name:ident, $arity:literal, $body:expr) => {
         #[doc = concat!("`", stringify!($name), "`.")]
-        pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+        pub(crate) extern "C" fn $name(
+            c_p: *mut ProcessHeader,
+            reg: *mut Term,
+            _i: arinsal_term::ErtsCodePtr,
+        ) -> Term {
             let p = &mut crate::CP::bif_p(c_p);
             let args = crate::bif_table::bif_args::<$arity>(reg);
             let body: fn(&mut crate::CP<'_>, &[Term]) -> Term = $body;
-            body(p, &args).word()
+            body(p, &args)
         }
     };
 }

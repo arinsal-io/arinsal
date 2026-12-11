@@ -24,7 +24,7 @@ impl Process {
                     left_reds -= 4;
                     let input = &*probe;
                     let mut queue = input.lock_msgq();
-                    super::super::sig_queue::raw::erts_proc_sig_fetch(
+                    crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_fetch(
                         c_p,
                         input,
                         probe.trace_flags_word(),

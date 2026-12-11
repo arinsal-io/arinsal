@@ -1,22 +1,21 @@
 //! Port of erts/emulator/beam/jit/arm/instr_arith.cpp, OTP-29.1.1.
 
-use super::beam_asm::NUM_REGISTER_BACKED_XREGS;
 use crate::beam_asm_global::GlobalLabels;
-use crate::common::args::{ArgLabel, Type};
+use crate::common::args::{ArgLabel, ArgRegister, ArgSmall, ArgSource, ArgWord};
 use crate::module::{ArgVal, BeamModuleAssembler};
-use crate::rt::addr;
+use crate::rt::{self, addr};
 use crate::types::{BeamModuleAssemblerCommon, type_id};
 use arinsal_a64::buf::Label;
 use arinsal_a64::enc::{Cond, Gpr, Shift, Shifted, is_logical_immediate};
 
-// erts publishes only `Update::eReductions` around the arithmetic runtime (erl_arith.c uses
-// `HeapFragOnlyAlloc`); see `raise_frag::ARITH_UPDATE` for why HTOP and E are published too.
-const ARITH_UPDATE: crate::Update = crate::Update::HEAP_ALLOC.union(crate::Update::REDUCTIONS);
+// The arithmetic runtime allocates in heap fragments and can charge reductions.
+const ARITH_UPDATE: crate::Update = crate::Update::REDUCTIONS;
 
 const ARG1: Gpr = Gpr::x(0);
 const ARG2: Gpr = Gpr::x(1);
 const ARG3: Gpr = Gpr::x(2);
 const ARG4: Gpr = Gpr::x(3);
+const ARG5: Gpr = Gpr::x(4);
 const TMP1: Gpr = Gpr::x(8);
 const TMP: Gpr = Gpr::x(9);
 
@@ -27,26 +26,6 @@ const TAG_IMMED1_SMALL: u16 = 0xf;
 const TAG_IMMED1_SMALL_U64: u64 = 0xf;
 const M_TMP3: Gpr = Gpr::x(10);
 const M_TMP4: Gpr = Gpr::x(11);
-
-/// Base and byte offset of an operand that lives in memory (not a cached X register).
-fn mem_operand(arg: ArgVal) -> Option<(Gpr, i64)> {
-    match arg.untyped() {
-        ArgVal {
-            ty: Type::XReg,
-            val: index,
-        } if (NUM_REGISTER_BACKED_XREGS..1024).contains(&(index as u32)) => Some((
-            Gpr::x(19),
-            i64::from(crate::arm::beam_asm::x_ref(index as u32)),
-        )),
-        ArgVal {
-            ty: Type::YReg,
-            val: index,
-        } => (index as u32)
-            .checked_mul(8)
-            .map(|offset| (Gpr::x(20), i64::from(offset))),
-        _ => None,
-    }
-}
 
 /// Untagged small factor and its shift (`ctz`) when it is a positive power of two.
 fn small_factor(src: ArgVal) -> (i64, i32) {
@@ -63,64 +42,67 @@ fn small_factor(src: ArgVal) -> (i64, i32) {
 
 impl BeamModuleAssembler {
     /// Emits `i_plus`.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:145-244 (emit_i_plus), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:145, OTP-29.1.1.
     pub fn emit_i_plus(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        self.emit_add_sub(true, lhs, rhs, dst, fail)
+        self.emit_add_sub(true, lhs.into(), rhs.into(), dst.into(), fail, live)
     }
 
     /// Emits `i_minus`.
-    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:334-456 (emit_i_minus), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:334, OTP-29.1.1.
     pub fn emit_i_minus(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        self.emit_add_sub(false, lhs, rhs, dst, fail)
+        self.emit_add_sub(false, lhs.into(), rhs.into(), dst.into(), fail, live)
     }
 
     /// Emits `i_mul_add`: `Dst = Src1 * Src2 + Src4`, with `Src3` used for the sum type check.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:542-731 (emit_i_mul_add), OTP-29.1.1.
     pub fn emit_i_mul_add(
         &mut self,
-        fail: ArgVal,
-        src1: ArgVal,
-        src2: ArgVal,
-        src3: ArgVal,
-        src4: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        src1: ArgSource,
+        src2: ArgSource,
+        src3: ArgSource,
+        src4: ArgSource,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        self.emit_mul_add(src1, src2, src3, src4, dst, fail)
+        self.emit_mul_add(
+            src1.into(),
+            src2.into(),
+            src3.into(),
+            src4.into(),
+            dst.into(),
+            fail,
+        )
     }
 
     /// Emits `i_int_div`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1076 (emit_i_int_div), OTP-29.1.1.
     pub fn emit_i_int_div(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        quotient: ArgVal,
+        fail: ArgLabel,
+        _live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        quotient: ArgRegister,
     ) {
-        let fail = fail.val as u32;
         self.emit_div_rem(
-            lhs,
-            rhs,
-            quotient,
-            ArgVal::xreg(0),
+            lhs.into(),
+            rhs.into(),
+            quotient.into(),
+            ArgVal::yreg(0),
             fail,
             true,
             false,
@@ -132,20 +114,19 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1055-1065 (emit_i_div_rem), OTP-29.1.1.
     pub fn emit_i_div_rem(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        quotient: ArgVal,
-        remainder: ArgVal,
+        fail: ArgLabel,
+        _live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        quotient: ArgRegister,
+        remainder: ArgRegister,
     ) {
-        let fail = fail.val as u32;
         let need_div = quotient != remainder;
         self.emit_div_rem(
-            lhs,
-            rhs,
-            quotient,
-            remainder,
+            lhs.into(),
+            rhs.into(),
+            quotient.into(),
+            remainder.into(),
             fail,
             need_div,
             true,
@@ -157,20 +138,19 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1053 (emit_i_rem_div), OTP-29.1.1.
     pub fn emit_i_rem_div(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        remainder: ArgVal,
-        quotient: ArgVal,
+        fail: ArgLabel,
+        _live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        remainder: ArgRegister,
+        quotient: ArgRegister,
     ) {
-        let fail = fail.val as u32;
         let need_rem = quotient != remainder;
         self.emit_div_rem(
-            lhs,
-            rhs,
-            quotient,
-            remainder,
+            lhs.into(),
+            rhs.into(),
+            quotient.into(),
+            remainder.into(),
             fail,
             true,
             need_rem,
@@ -182,57 +162,53 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1089-1125 (emit_i_m_div), OTP-29.1.1.
     pub fn emit_i_m_div(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
+        let lhs = lhs.into();
+        let rhs = rhs.into();
         let next = self.code.new_label();
         let (left, right) = self.load_sources(lhs, rhs);
-        let update = crate::Update::HEAP_ALLOC;
+        self.mov_if_needed(ARG2, left);
+        self.mov_if_needed(ARG3, right);
         self.emit_runtime_hook(
-            addr(crate::rt::erts_mixed_div as *const ()),
-            &[left, right],
-            6,
-            update,
+            addr(rt::erts_mixed_div as *const ()),
+            &[],
+            live.get() as usize,
+            crate::Update::NONE,
         );
-        if let Some(fail) = self.arith_fail_label(fail) {
-            let fail = self.resolve_beam_label(ArgLabel::new(fail));
-            self.code.cbz(ARG1, fail);
+        self.code.emit(|e| e.cmp_imm(ARG1, 0, false));
+        if fail.get() != 0 {
+            let fail = self.resolve_beam_label(fail);
+            self.code.b_cond(Cond::Eq, fail);
         } else {
-            self.code.cbnz(ARG1, next);
-            // mov_arg(XREG0, LHS); mov_arg(XREG1, RHS), through scratch registers so that
-            // an operand already in X0 or X1 is read before either is written.
-            self.load_operand(lhs, TMP1);
-            self.load_operand(rhs, TMP);
-            self.code.emit(|e| {
-                e.mov_reg(Gpr::x(25), TMP1)?;
-                e.mov_reg(Gpr::x(26), TMP)
-            });
+            self.code.b_cond(Cond::Ne, next);
+            self.mov_arg_to_reg(Gpr::x(25), lhs);
+            self.mov_arg_to_reg(Gpr::x(26), rhs);
             self.branch_error_with_mfa(std::ptr::from_ref(&crate::bif::ERLANG_DIV_2_MFA) as usize);
         }
         self.code.bind(next);
-        self.store_result(dst, ARG1)
+        self.store_result(dst.into(), ARG1)
     }
 
     /// Emits `i_rem`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1043-1088 (emit_i_rem), OTP-29.1.1.
     pub fn emit_i_rem(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        remainder: ArgVal,
+        fail: ArgLabel,
+        _live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        remainder: ArgRegister,
     ) {
-        let fail = fail.val as u32;
         self.emit_div_rem(
-            lhs,
-            rhs,
-            ArgVal::xreg(0),
-            remainder,
+            lhs.into(),
+            rhs.into(),
+            ArgVal::yreg(0),
+            remainder.into(),
             fail,
             false,
             true,
@@ -244,77 +220,73 @@ impl BeamModuleAssembler {
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1172-1249 (emit_i_band), OTP-29.1.1.
     pub fn emit_i_band(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        self.emit_band(lhs, rhs, dst, fail)
+        self.emit_band(lhs.into(), rhs.into(), dst.into(), fail, live)
     }
 
     /// Emits `i_bor`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1268-1323 (emit_i_bor), OTP-29.1.1.
     pub fn emit_i_bor(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        self.emit_bor(lhs, rhs, dst, fail)
+        self.emit_bor(lhs.into(), rhs.into(), dst.into(), fail, live)
     }
 
     /// Emits `i_bxor`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1343-1388 (emit_i_bxor), OTP-29.1.1.
     pub fn emit_i_bxor(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        self.emit_bxor(lhs, rhs, dst, fail)
+        self.emit_bxor(lhs.into(), rhs.into(), dst.into(), fail, live)
     }
 
     /// Emits `i_bsl`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1628-1771 (emit_i_bsl), OTP-29.1.1.
     pub fn emit_i_bsl(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        self.emit_bsl(lhs, rhs, dst, fail)
+        self.emit_bsl(lhs.into(), rhs.into(), dst.into(), fail, live)
     }
 
     /// Emits `i_bsr`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1507-1608 (emit_i_bsr), OTP-29.1.1.
     pub fn emit_i_bsr(
         &mut self,
-        fail: ArgVal,
-        _live: ArgVal,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        live: ArgWord,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        self.emit_bsr(lhs, rhs, dst, fail)
+        self.emit_bsr(lhs.into(), rhs.into(), dst.into(), fail, live)
     }
 
     /// Emits `i_bnot`: the small result and the runtime result meet in `ARG1`, which is stored
     /// once after the join.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1456-1490 (emit_i_bnot), OTP-29.1.1.
-    pub fn emit_i_bnot(&mut self, fail: ArgVal, live: ArgVal, src: ArgVal, dst: ArgVal) {
-        let live = live.val as usize;
+    pub fn emit_i_bnot(&mut self, fail: ArgLabel, live: ArgWord, src: ArgSource, dst: ArgRegister) {
+        let (src, dst) = (src.into(), dst.into());
+        let live = live.get() as usize;
         let next = self.code.new_label();
         let src_reg = self.source_reg_into(src, TMP);
         let dst_var = self.pair_destination(dst, ARG1);
@@ -330,7 +302,7 @@ impl BeamModuleAssembler {
             });
             self.code.b_cond(Cond::Eq, next);
         }
-        let fail = self.arith_fail_label(fail.val as u32);
+        let fail = (fail.get() != 0).then_some(fail);
         let fragment = if fail.is_some() {
             self.ga(GlobalLabels::BnotGuardShared)
         } else {
@@ -340,7 +312,7 @@ impl BeamModuleAssembler {
         self.fragment_call(fragment);
         crate::emit_leave_runtime(&mut self.code, live, ARITH_UPDATE);
         if let Some(fail) = fail {
-            let fail = self.resolve_beam_label(ArgLabel::new(fail));
+            let fail = self.resolve_beam_label(fail);
             self.code.cbz(ARG1, fail);
         }
         self.code.bind(next);
@@ -351,8 +323,15 @@ impl BeamModuleAssembler {
     /// Emits `i_unary_minus`: the small result and the runtime result meet in `ARG1`, which is
     /// stored once after the join.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:246-292 (emit_i_unary_minus), OTP-29.1.1.
-    pub fn emit_i_unary_minus(&mut self, fail: ArgVal, live: ArgVal, src: ArgVal, dst: ArgVal) {
-        let live = live.val as usize;
+    pub fn emit_i_unary_minus(
+        &mut self,
+        fail: ArgLabel,
+        live: ArgWord,
+        src: ArgSource,
+        dst: ArgRegister,
+    ) {
+        let (src, dst) = (src.into(), dst.into());
+        let live = live.get() as usize;
         let src_reg = self.source_reg_into(src, ARG2);
         let zero = ArgVal::immed(TAG_IMMED1_SMALL_U64);
         let is_small_result = self.is_diff_small_if_args_are_small(zero, src);
@@ -376,14 +355,14 @@ impl BeamModuleAssembler {
         });
         self.code.b_cond(Cond::Eq, next);
         self.mov_if_needed(ARG2, src_reg);
-        if let Some(fail) = self.arith_fail_label(fail.val as u32) {
+        if fail.get() != 0 {
             self.emit_runtime_hook(
                 addr(crate::rt::erts_unary_minus as *const ()),
-                &[ARG2],
+                &[],
                 live,
                 ARITH_UPDATE,
             );
-            let fail = self.resolve_beam_label(ArgLabel::new(fail));
+            let fail = self.resolve_beam_label(fail);
             self.code.cbz(ARG1, fail);
         } else {
             let body = self.ga(GlobalLabels::UnaryMinusBodyShared);
@@ -398,30 +377,7 @@ impl BeamModuleAssembler {
     /// `load_sources(LHS, ARG2, RHS, ARG3)`, pairing adjacent memory operands with `ldp`.
     // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1586-1606, OTP-29.1.1.
     fn load_sources(&mut self, lhs: ArgVal, rhs: ArgVal) -> (Gpr, Gpr) {
-        self.load_pair(lhs, ARG2, rhs, ARG3)
-    }
-
-    /// Loads two operands, using `ldp` when they occupy adjacent X-array or Y slots.
-    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1586-1606 (load_sources) and
-    // :1862-1895 (safe_ldp), OTP-29.1.1.
-    fn load_pair(&mut self, src1: ArgVal, tmp1: Gpr, src2: ArgVal, tmp2: Gpr) -> (Gpr, Gpr) {
-        if tmp1 != tmp2
-            && let (Some((base1, off1)), Some((base2, off2))) =
-                (mem_operand(src1), mem_operand(src2))
-            && base1 == base2
-        {
-            if off1 + 8 == off2 {
-                self.safe_ldp(tmp1, tmp2, base1, off1 as u32);
-                return (tmp1, tmp2);
-            }
-            if off2 + 8 == off1 {
-                self.safe_ldp(tmp2, tmp1, base2, off2 as u32);
-                return (tmp1, tmp2);
-            }
-        }
-        let left = self.source_reg_into(src1, tmp1);
-        let right = self.source_reg_into(src2, tmp2);
-        (left, right)
+        self.load_two_sources(lhs, ARG2, rhs, ARG3)
     }
 
     /// `emit_is_boxed(next, reg)`: branches when bit 0 is set, i.e. the value is not boxed.
@@ -512,12 +468,6 @@ impl BeamModuleAssembler {
         }
     }
 
-    /// `Fail.get() != 0`: the label a guard instruction branches to instead of raising.
-    fn arith_fail_label(&self, fail: u32) -> Option<u32> {
-        (fail != 0).then_some(fail)
-    }
-
-    /// An installed global fragment address, or an error when the VM installed none.
     /// The slow path of a binary arithmetic instruction: with a failure label the runtime
     /// function is called inline and THE_NON_VALUE branches to the label; otherwise the body
     /// fragment raises from the instruction's BIF. The result is in ARG1.
@@ -528,29 +478,39 @@ impl BeamModuleAssembler {
         &mut self,
         lhs: Gpr,
         rhs: Gpr,
-        fail: u32,
+        fail: ArgLabel,
+        live: ArgWord,
         function: usize,
         body: usize,
     ) {
-        if let Some(fail) = self.arith_fail_label(fail) {
-            self.emit_runtime_hook(function, &[lhs, rhs], 6, ARITH_UPDATE);
-            let fail = self.resolve_beam_label(ArgLabel::new(fail));
+        self.mov_if_needed(ARG2, lhs);
+        self.mov_if_needed(ARG3, rhs);
+        let live = live.get() as usize;
+        if fail.get() != 0 {
+            self.emit_runtime_hook(function, &[], live, ARITH_UPDATE);
+            let fail = self.resolve_beam_label(fail);
             self.code.cbz(ARG1, fail);
         } else {
-            crate::emit_enter_runtime(&mut self.code, 6, ARITH_UPDATE);
-            self.mov_if_needed(ARG2, lhs);
-            self.mov_if_needed(ARG3, rhs);
+            crate::emit_enter_runtime(&mut self.code, live, ARITH_UPDATE);
             self.fragment_call(body);
-            crate::emit_leave_runtime(&mut self.code, 6, ARITH_UPDATE);
+            crate::emit_leave_runtime(&mut self.code, live, ARITH_UPDATE);
         }
     }
 
     /// `i_plus` / `i_minus`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:145-213 (emit_i_plus) and
     // :334-401 (emit_i_minus), OTP-29.1.1
-    fn emit_add_sub(&mut self, add: bool, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: u32) {
+    fn emit_add_sub(
+        &mut self,
+        add: bool,
+        lhs: ArgVal,
+        rhs: ArgVal,
+        dst: ArgVal,
+        fail: ArgLabel,
+        live: ArgWord,
+    ) {
         let (l, r) = (lhs, rhs);
-        let rhs_is_arm_literal = r.is_small() && r.val <= 4095;
+        let rhs_is_arm_literal = r.is_small() && r.r#as::<ArgSmall>().get() <= 4095;
         let is_small_result = if add {
             self.is_sum_small_if_args_are_small(l, r)
         } else {
@@ -560,8 +520,8 @@ impl BeamModuleAssembler {
         if self.always_small(l) && self.always_small(r) && is_small_result {
             let d = self.init_destination(dst, ARG1);
             if rhs_is_arm_literal {
-                let left = self.source_reg_into(l, ARG2);
-                let cleared_tag = (r.val & !15) as u16;
+                let left = self.load_source_any(l, TMP1, &[]);
+                let cleared_tag = (r.r#as::<ArgSmall>().get() & !15) as u16;
                 self.code.emit(|e| {
                     if add {
                         e.add_imm(d, left, cleared_tag, false)
@@ -588,7 +548,7 @@ impl BeamModuleAssembler {
         if r.is_literal() {
             // One operand is never small.
         } else if rhs_is_arm_literal {
-            let cleared_tag = (r.val & !15) as u16;
+            let cleared_tag = (r.r#as::<ArgSmall>().get() & !15) as u16;
             self.code.emit(|e| {
                 if add {
                     e.adds_imm(ARG1, left, cleared_tag, false)
@@ -618,21 +578,24 @@ impl BeamModuleAssembler {
                 self.ga(GlobalLabels::MinusBodyShared),
             )
         };
-        self.emit_binary_fallback(left, right, fail, function, body);
+        self.emit_binary_fallback(left, right, fail, live, function, body);
         self.code.bind(next);
         self.store_result(dst, ARG1)
     }
 
     /// `i_band`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1172-1249, OTP-29.1.1
-    fn emit_band(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: u32) {
+    fn emit_band(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: ArgLabel, live: ArgWord) {
         let (l, r) = (lhs, rhs);
-        if self.always_small(l) && r.is_small() && is_logical_immediate(r.val, 64) {
-            // TAG & TAG = TAG, so the result needs no tagging.
-            let left = self.source_reg_into(l, ARG2);
-            let d = self.init_destination(dst, ARG1);
-            self.code.emit(|e| e.and_imm(d, left, r.val));
-            return self.store_result(dst, d);
+        if self.always_small(l) && r.is_small() {
+            let mask = r.r#as::<ArgSmall>().get();
+            if is_logical_immediate(mask, 64) {
+                // TAG & TAG = TAG, so the result needs no tagging.
+                let left = self.load_source_any(l, TMP1, &[]);
+                let d = self.init_destination(dst, ARG1);
+                self.code.emit(|e| e.and_imm(d, left, mask));
+                return self.store_result(dst, d);
+            }
         }
         let (left, right) = self.load_sources(l, r);
         let d = self.init_destination(dst, ARG1);
@@ -680,6 +643,7 @@ impl BeamModuleAssembler {
             left,
             right,
             fail,
+            live,
             addr(crate::rt::erts_band as *const ()),
             self.ga(GlobalLabels::BandBodyShared),
         );
@@ -689,12 +653,12 @@ impl BeamModuleAssembler {
 
     /// `i_bor`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1268-1335, OTP-29.1.1
-    fn emit_bor(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: u32) {
+    fn emit_bor(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: ArgLabel, live: ArgWord) {
         let (l, r) = (lhs, rhs);
         if self.always_small(l) && r.is_small() {
-            let cleared = r.val & !15;
+            let cleared = r.r#as::<ArgSmall>().get() & !15;
             if is_logical_immediate(cleared, 64) {
-                let left = self.source_reg_into(l, ARG2);
+                let left = self.load_source_any(l, TMP1, &[]);
                 let d = self.init_destination(dst, ARG1);
                 self.code.emit(|e| e.orr_imm(d, left, cleared));
                 return self.store_result(dst, d);
@@ -734,6 +698,7 @@ impl BeamModuleAssembler {
             left,
             right,
             fail,
+            live,
             addr(crate::rt::erts_bor as *const ()),
             self.ga(GlobalLabels::BorBodyShared),
         );
@@ -743,7 +708,7 @@ impl BeamModuleAssembler {
 
     /// `i_bxor`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1343-1399, OTP-29.1.1
-    fn emit_bxor(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: u32) {
+    fn emit_bxor(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: ArgLabel, live: ArgWord) {
         let (l, r) = (lhs, rhs);
         let (left, right) = self.load_sources(l, r);
         let d = self.init_destination(dst, ARG1);
@@ -781,6 +746,7 @@ impl BeamModuleAssembler {
             left,
             right,
             fail,
+            live,
             addr(crate::rt::erts_bxor as *const ()),
             self.ga(GlobalLabels::BxorBodyShared),
         );
@@ -790,7 +756,7 @@ impl BeamModuleAssembler {
 
     /// `i_bsr`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1507-1599, OTP-29.1.1
-    fn emit_bsr(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: u32) {
+    fn emit_bsr(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: ArgLabel, live: ArgWord) {
         let (l, r) = (lhs, rhs);
         let generic = self.code.new_label();
         let next = self.code.new_label();
@@ -863,11 +829,13 @@ impl BeamModuleAssembler {
 
         self.code.bind(generic);
         if need_generic {
-            let right = self.source_reg_into(r, ARG3);
+            self.mov_if_needed(ARG2, left);
+            self.mov_arg_to_reg(ARG3, r);
             self.emit_binary_fallback(
-                left,
-                right,
+                ARG2,
+                ARG3,
                 fail,
+                live,
                 addr(crate::rt::erts_bsr as *const ()),
                 self.ga(GlobalLabels::BsrBodyShared),
             );
@@ -879,14 +847,14 @@ impl BeamModuleAssembler {
 
     /// `i_bsl`.
     // Port of erts/emulator/beam/jit/arm/instr_arith.cpp:1628-1771, OTP-29.1.1
-    fn emit_bsl(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: u32) {
+    fn emit_bsl(&mut self, lhs: ArgVal, rhs: ArgVal, dst: ArgVal, fail: ArgLabel, live: ArgWord) {
         let (l, r) = (lhs, rhs);
         let d = self.init_destination(dst, ARG1);
 
         if self.is_bsl_small(l, r) {
             // Operands and result are always small.
             if r.is_small() {
-                let left = self.source_reg_into(l, ARG2);
+                let left = self.load_source_any(l, TMP1, &[]);
                 let count = r.get_signed() as u8;
                 self.code.emit(|e| {
                     e.and_imm(TMP1, left, !15u64)?;
@@ -919,7 +887,7 @@ impl BeamModuleAssembler {
 
         if inline_shift {
             // The shift limit is the number of leading sign bits not counting the sign bit.
-            let limit_reg = Gpr::x(10);
+            let limit_reg = ARG4;
             let limit_imm;
             if l.is_register() {
                 // The topmost tag bit must equal the inverted sign bit so that the tag bits
@@ -949,7 +917,7 @@ impl BeamModuleAssembler {
                     self.code.b_cond(Cond::Ne, generic);
                 }
             } else {
-                let mut value = self.constant_word(l).unwrap_or(0);
+                let mut value = l.r#as::<ArgSmall>().get();
                 if (value as i64) < 0 {
                     value ^= !15u64;
                 }
@@ -961,7 +929,7 @@ impl BeamModuleAssembler {
                 limit_imm = Some((zeroes - 1) as u16);
             }
 
-            let count_reg = Gpr::x(11);
+            let count_reg = ARG5;
             let mut count_imm = None;
             if r.is_register() {
                 // Negate the tag bits and rotate them out so the comparison fails for
@@ -993,6 +961,7 @@ impl BeamModuleAssembler {
                 }
                 e.orr_imm(d, TMP1, 15)
             });
+            self.store_result(dst, d);
             self.code.b(next);
         }
 
@@ -1001,12 +970,12 @@ impl BeamModuleAssembler {
             left,
             right,
             fail,
+            live,
             addr(crate::rt::erts_bsl as *const ()),
             self.ga(GlobalLabels::BslBodyShared),
         );
-        self.mov_if_needed(d, ARG1);
+        self.store_result_via(dst, d, ARG1);
         self.code.bind(next);
-        self.store_result(dst, d)
     }
 
     /// `i_int_div`, `i_rem`, `i_div_rem` and `i_rem_div`.
@@ -1019,7 +988,7 @@ impl BeamModuleAssembler {
         rhs: ArgVal,
         quotient_dst: ArgVal,
         remainder_dst: ArgVal,
-        fail: u32,
+        fail: ArgLabel,
         need_div: bool,
         need_rem: bool,
         bif_mfa: &'static crate::bif::ErtsCodeMfa,
@@ -1032,16 +1001,8 @@ impl BeamModuleAssembler {
 
         if self.always_small(l) && divisor != 0 {
             let left = self.source_reg_into(l, ARG3);
-            let quotient = if need_div {
-                self.init_destination(quotient_dst, ARG1)
-            } else {
-                ARG1
-            };
-            let remainder = if need_rem {
-                self.init_destination(remainder_dst, ARG2)
-            } else {
-                ARG2
-            };
+            let quotient = self.init_destination(quotient_dst, ARG1);
+            let remainder = self.init_destination(remainder_dst, ARG2);
             self.emit_div_rem_literal(
                 divisor, l, left, quotient, remainder, None, need_div, need_rem,
             );
@@ -1088,15 +1049,15 @@ impl BeamModuleAssembler {
         &mut self,
         lhs: Gpr,
         rhs: Gpr,
-        fail: u32,
+        fail: ArgLabel,
         bif_mfa: &'static crate::bif::ErtsCodeMfa,
     ) {
         self.mov_if_needed(ARG2, lhs);
         self.mov_if_needed(ARG3, rhs);
-        if let Some(fail) = self.arith_fail_label(fail) {
+        if fail.get() != 0 {
             let guard = self.ga(GlobalLabels::IntDivRemGuardShared);
             self.fragment_call(guard);
-            let fail = self.resolve_beam_label(ArgLabel::new(fail));
+            let fail = self.resolve_beam_label(fail);
             self.code.b_cond(Cond::Eq, fail);
         } else {
             let body = self.ga(GlobalLabels::IntDivRemBodyShared);
@@ -1135,17 +1096,17 @@ impl BeamModuleAssembler {
         if divisor > 0 && (divisor & (divisor - 1)) == 0 {
             let mut original_dividend = dividend_reg;
             let shift = divisor.trailing_zeros() as u8;
-            if need_div && need_rem && quotient == dividend_reg {
-                original_dividend = Gpr::x(12);
-                self.code
-                    .emit(|e| e.mov_reg(original_dividend, dividend_reg));
-            }
             if need_div && small_dividend {
                 self.code.emit(|e| e.mov_const(small_tag, 15));
             }
             if self.get_clamped_range(dividend).0 >= 0 {
                 // Positive dividend.
                 if need_div {
+                    if need_rem && quotient == dividend_reg {
+                        original_dividend = Gpr::x(12);
+                        self.code
+                            .emit(|e| e.mov_reg(original_dividend, dividend_reg));
+                    }
                     self.code.emit(|e| {
                         e.orr_reg(
                             quotient,
@@ -1170,13 +1131,18 @@ impl BeamModuleAssembler {
                     self.code
                         .emit(|e| e.add_reg(biased, dividend_reg, dividend_reg, Shift::Lsr, 63));
                 } else {
-                    self.add_constant(TMP1, dividend_reg, ((divisor - 1) as u64) << 4);
+                    self.sub_signed(TMP1, dividend_reg, -((divisor - 1) << 4));
                     self.code.emit(|e| {
                         e.cmp_imm(dividend_reg, 0, false)?;
                         e.csel(biased, TMP1, dividend_reg, Cond::Lt)
                     });
                 }
                 if need_div {
+                    if need_rem && quotient == dividend_reg {
+                        original_dividend = Gpr::x(12);
+                        self.code
+                            .emit(|e| e.mov_reg(original_dividend, dividend_reg));
+                    }
                     self.code.emit(|e| {
                         e.orr_reg(
                             quotient,
@@ -1235,22 +1201,6 @@ impl BeamModuleAssembler {
         }
     }
 
-    /// `add(to, src, val)`: an immediate add, through a scratch register when it does not encode.
-    // Port of erts/emulator/beam/jit/arm/beam_asm_module.cpp (BeamAssembler::add), OTP-29.1.1
-    fn add_constant(&mut self, to: Gpr, src: Gpr, value: u64) {
-        self.code.emit(|e| {
-            if value <= 4095 {
-                e.add_imm(to, src, value as u16, false)
-            } else if value & 0xfff == 0 && value >> 12 <= 4095 {
-                e.add_imm(to, src, (value >> 12) as u16, true)
-            } else {
-                let scratch = Gpr::x(11);
-                e.mov_const(scratch, value)?;
-                e.add_reg(to, src, scratch, Shift::Lsl, 0)
-            }
-        });
-    }
-
     /// `mov_var(to, from)`.
     fn mov_if_needed(&mut self, to: Gpr, from: Gpr) {
         if to != from {
@@ -1274,7 +1224,7 @@ impl BeamModuleAssembler {
         src3: ArgVal,
         src4: ArgVal,
         dst: ArgVal,
-        fail: u32,
+        fail: ArgLabel,
     ) {
         let is_product_small = self.is_product_small_if_args_are_small(src1, src2);
         let is_sum_small = self.is_sum_small_if_args_are_small(src3, src4);
@@ -1289,7 +1239,7 @@ impl BeamModuleAssembler {
             && is_sum_small
         {
             let destination = self.init_destination(dst, ARG1);
-            let (left, increment) = self.load_pair(src1, ARG2, src4, ARG3);
+            let (left, increment) = self.load_sources(src1, src4);
             self.code.emit(|e| e.and_imm(TMP1, left, !15u64));
             if left_shift > 0 {
                 self.code.emit(|e| {
@@ -1306,7 +1256,7 @@ impl BeamModuleAssembler {
 
         let small = self.code.new_label();
         let store_result = self.code.new_label();
-        let (left, right) = self.load_pair(src1, ARG2, src2, ARG3);
+        let (left, right) = self.load_sources(src1, src2);
         let increment = if is_increment_zero {
             Gpr::xzr()
         } else {
@@ -1359,7 +1309,7 @@ impl BeamModuleAssembler {
             if !is_increment_zero {
                 self.mov_if_needed(ARG4, increment);
             }
-            let fail = self.arith_fail_label(fail);
+            let fail = (fail.get() != 0).then_some(fail);
             let fragment = match (fail.is_some(), is_increment_zero) {
                 (true, true) => self.ga(GlobalLabels::MulGuardShared),
                 (true, false) => self.ga(GlobalLabels::MulAddGuardShared),
@@ -1368,7 +1318,7 @@ impl BeamModuleAssembler {
             };
             self.fragment_call(fragment);
             if let Some(fail) = fail {
-                let fail = self.resolve_beam_label(ArgLabel::new(fail));
+                let fail = self.resolve_beam_label(fail);
                 self.code.cbz(ARG1, fail);
             }
             if sometimes_small {

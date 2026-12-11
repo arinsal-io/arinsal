@@ -95,12 +95,12 @@ pub(crate) fn is_body(f: usize) -> bool {
     f != 0
 }
 
+use crate::erl_proc_sig_queue::bif as erl_proc_sig_queue;
 use crate::natives::{
     beam_debug, bif_phash2, binary, erl_arith, erl_bif_atomics, erl_bif_binary, erl_bif_chksum,
     erl_bif_coverage, erl_bif_ddll, erl_bif_guard, erl_bif_info, erl_bif_lists, erl_bif_op,
     erl_bif_re, erl_bif_unique, erl_db, erl_hl_timer, erl_iolist, erl_map, erl_math,
-    erl_proc_sig_queue, erl_process_dict, erl_ptab, erl_record, erl_time_sup, erl_unicode,
-    external, register,
+    erl_process_dict, erl_ptab, erl_record, erl_time_sup, erl_unicode, external, register,
 };
 
 // Rust symbols for the implementations declared in bif.tab. The generator resolves these
@@ -1549,7 +1549,7 @@ mod tests {
 
     #[test]
     fn dirty_process_handle_signals_has_a_direct_bif_table_body() {
-        let expected = bif!(crate::natives::erl_proc_sig_queue::dirty_process_handle_signals_1);
+        let expected = bif!(crate::erl_proc_sig_queue::bif::dirty_process_handle_signals_1);
         similar_asserts::assert_eq!(
             arinsal_spec::bif_lookup("erts_internal", "dirty_process_handle_signals", 1)
                 .map(|bif| bif_function(i32::from(bif.index)))

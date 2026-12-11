@@ -42,17 +42,17 @@ pub(crate) mod balance;
 mod debug_wait_raw;
 pub mod erl_process_psd;
 pub mod erl_time_sup;
-mod erl_trace;
+pub(crate) mod erl_trace;
 mod msacc_request_raw;
 mod sched_wall_time;
+pub(crate) use crate::erl_proc_sig_queue::mailbox;
+pub use arinsal_term::monitor_link;
 use erl_trace::TraceMessageQueues;
 pub use erl_trace::{
     ErtsTracee, ErtsTracerRef, F_SENSITIVE, F_TRACE_RECEIVE, F_TRACE_SOL, F_TRACE_SOL1, TraceInfo,
     TracerRefSnapshot,
 };
 pub(crate) use sched_wall_time::erts_sched_wall_time_request;
-pub(crate) mod mailbox;
-pub use arinsal_term::monitor_link;
 pub(crate) mod proc_ref;
 pub(crate) mod process_lock;
 pub use process_lock::{
@@ -66,7 +66,8 @@ pub mod raw;
 pub(crate) mod run_queue;
 pub(crate) mod sched_data_key;
 pub(crate) mod sched_info;
-pub(crate) mod sig_queue;
+use crate::erl_proc_sig_queue;
+pub(crate) use crate::erl_proc_sig_queue::queues as sig_queue;
 use arinsal_drv::thr_queue;
 pub(crate) use arinsal_thr_progress as thr_progress;
 pub use sig_queue::group_leader::{GroupLeaderRequest, GroupLeaderSender, erts_sig_group_leader};
@@ -90,11 +91,26 @@ pub(crate) use arinsal_erts_process::{ErtsAuxWorkData, msacc, ssi};
 pub use arinsal_erts_process::{MSACC_STATE_COUNT, MsaccState, sys_time, unique};
 
 pub use crate::drv::{AsyncReadyClean, erts_msacc_init_thread, sched_stat};
+pub use crate::erl_message::{
+    MessageNode, erts_alloc_message, erts_alloc_message_term, erts_proc_trylock_main,
+    erts_queue_message, erts_queue_proc_message, erts_queue_system_message, erts_send_message,
+};
 pub use arinsal_term::NativeAbi;
 pub use arinsal_term::erl_process_sys_task::{
     DirtySysTasks, ERTS_MAX_PROC_SYS_TASK_ARGS, ErtsProcSysTask, ErtsProcSysTaskQs, HIGH_BIT,
     LOW_BIT, MAX_BIT, NORMAL_BIT, SysTask, SysTaskQsRef,
 };
+pub use erl_proc_sig_queue::handle::raw::ProcSigRpc;
+pub(crate) use erl_proc_sig_queue::proc_queue_signal;
+pub use erl_proc_sig_queue::{
+    DistUnlinkOp, Event, LiteralAreaCopyRequest, ProcessInfoRequest, Signal,
+    erts_internal_dirty_process_handle_signals_1, erts_proc_notify_new_message,
+    erts_proc_sig_send_link, erts_proc_sig_send_monitor, erts_proc_sig_send_nif_select,
+    erts_schedule_sched_sig_notify, plain_event_node, plain_event_node_with_fragment,
+    signal_event_node_with_fragment,
+};
+use erl_proc_sig_queue::{erts_proc_sig_send_pending, send_pending_signal_to};
+pub(crate) use mailbox::signal_buffer_slot;
 pub use mailbox::{InSignal, SigNotify, psflg, pxsflg};
 pub use msacc::{
     MsAccAction, MsAccSnapshot, MsAccStateGuard, erts_msacc_enabled, erts_msacc_push_and_set_state,
@@ -123,7 +139,7 @@ use crate::Process;
 use crate::erl_ptab::ErtsPTab;
 use arinsal_alloc::ethread::{ETHR_THR_NAME_MAX, ErtsTid, EthrThrOpts, ethr_thr_create};
 use arinsal_term::ptab::PtabIdRing;
-use arinsal_term::{Term, atoms, message::sigtag};
+use arinsal_term::{Term, atoms};
 use arinsal_thr_progress::ethread::{
     erts_tse_fetch, erts_tse_prepare_timed, erts_tse_return, erts_tse_wait,
 };
@@ -639,8 +655,8 @@ pub struct SysTaskRefused {
 
 /// What `active_sys_enqueue` returns: the state word it ended with (`n`) and, when the process
 /// refused the change, the failing bits and the task it did not link.
-struct SysEnqueued {
-    state: u32,
+pub(crate) struct SysEnqueued {
+    pub(crate) state: u32,
     refused: Option<(u32, Option<SysTask>)>,
 }
 
@@ -989,12 +1005,6 @@ impl fmt::Debug for Pid {
     }
 }
 
-pub(crate) fn signal_buffer_slot(from: arinsal_term::Term) -> usize {
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10284 (`erts_internal_hash(from)`),
-    // OTP-29.1.1.
-    arinsal_term::internal_hash(from) as usize
-}
-
 impl From<Pid> for arinsal_term::Term {
     #[inline]
     fn from(pid: Pid) -> Self {
@@ -1114,293 +1124,12 @@ impl Priority {
     }
 }
 
-/// Control signals delivered in the same stream as messages.
-pub enum Signal {
-    /// Link half queued as the signal itself, as `erts_proc_sig_send_link` does. The half
-    /// the receiver keeps carries no option flags: `link/2` options (`priority`) apply to the
-    /// linker's own half only (bif.c link_opt: `rlnk = erts_link_internal_create(.., c_p)`).
-    Link,
-    /// Apply trace flags ahead of the link signal that carries the same ordered update.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (sig_enqueue_trace,
-    // ERTS_SIG_Q_OP_TRACE_CHANGE_STATE), OTP-29.1.1.
-    TraceChangeState(erl_trace::TraceInfo),
-    /// Unlink request carrying its acknowledgement id.
-    Unlink { from: arinsal_term::Term, id: u64 },
-    /// A remote process unlinks the receiver (`DOP_UNLINK_ID`).
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_unlink,
-    // ERTS_SIG_Q_OP_UNLINK with ERTS_SIG_Q_TYPE_DIST_LINK), OTP-29.1.1.
-    DistUnlink(Box<DistUnlinkOp>),
-    /// A remote process acknowledges the receiver's unlink (`DOP_UNLINK_ID_ACK`).
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_unlink_ack,
-    // ERTS_SIG_Q_OP_UNLINK_ACK with ERTS_SIG_Q_TYPE_DIST_LINK), OTP-29.1.1.
-    DistUnlinkAck(Box<DistUnlinkOp>),
-    /// `process_info/1,2` request for another process: the receiver answers `{Ref, Info}` to
-    /// the sender. The request owns its signal header and trailing selectors.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_PROCESS_INFO), OTP-29.1.1.
-    ProcessInfo(ProcessInfoRequest),
-    /// `erts_internal:group_leader/3` request: the receiver sets its group leader and answers
-    /// `{Ref, true}` to the sender.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_GROUP_LEADER), OTP-29.1.1.
-    GroupLeader(GroupLeaderRequest),
-    /// `ErtsPersistMonMsg` attached to an `ERTS_MON_TYPE_NODES` or `ERTS_MON_TYPE_TIME_OFFSET`
-    /// signal.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_persistent_monitor_msg).
-    PersistentMonitorMessage {
-        kind: u32,
-        key: arinsal_term::Term,
-        message: arinsal_term::Term,
-    },
-    /// `erts_proc_sig_send_rpc_request`: the receiver runs `func(arg)` and answers
-    /// `{Ref, Result}` to the sender when a reply was asked for.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (ERTS_SIG_Q_OP_RPC), OTP-29.1.1.
-    Rpc(ProcSigRpc),
-    /// Acknowledgement for the link protocol's unlink operation.
-    UnlinkAckSignal { from: arinsal_term::Term, id: u64 },
-    /// Monitor request carrying its target half as the signal node.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor), OTP-29.1.1.
-    Monitor {
-        half: crate::proc_create::ProcessMonitor,
-    },
-    /// The prepared reply and request data are in the signal's inline heap fragment.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_sync_suspend), OTP-29.1.1.
-    SyncSuspend,
-    /// An immediate DOWN carried by the target half of the monitor.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_monitor_down), OTP-29.1.1.
-    MonitorDownHalf {
-        half: crate::proc_create::ProcessMonitor,
-        reason: arinsal_term::Term,
-    },
-    /// A remote process demonitors the receiver (`DOP_DEMONITOR_P`): the reference of the
-    /// target half in the receiver's monitor tree.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_dist_demonitor,
-    // ERTS_SIG_Q_TYPE_DIST_PROC_DEMONITOR), OTP-29.1.1.
-    DistDemonitor(arinsal_term::Term),
-    /// Demonitor request carrying its origin half, as erts queues the `ErtsMonitor` node.
-    DemonitorOrigin(crate::proc_create::ProcessMonitor),
-    /// Ask a process to copy terms from a retiring literal area.
-    /// Boxed: the request is rare and would otherwise widen every queued event.
-    LiteralAreaCopy(Box<LiteralAreaCopyRequest>),
-    /// `ERTS_SIG_Q_OP_ADJ_MSGQ / ERTS_SIG_Q_TYPE_OFF_HEAP` and its yield markers.
-    MoveMsgqOffHeap(Option<YieldAdjMsgQOwner>),
-    /// Execute the process-signal blocking callback on the target process.
-    ProcSigBlock(i64),
-    /// A prepared NIF select message with `ErtsNifSelectSignalData` in its fragment.
-    NifSelect,
-    /// `ERTS_SIG_Q_OP_FLUSH`: a non-message marker the process inserts in its own outer
-    /// queue so `handle_incoming` stops once every signal that preceded it is handled.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:3533-3538 (`ERTS_SIG_Q_OP_FLUSH`),
-    // OTP-29.1.1.
-    Flush,
-}
-
-/// The fields of [`Signal::DistUnlink`] and [`Signal::DistUnlinkAck`] (`ErtsSigDistUnlinkOp`).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DistUnlinkOp {
-    /// `nodename`: the node the operation arrived from.
-    pub nodename: u32,
-    /// `connection_id` of the connection it arrived on.
-    pub connection_id: u32,
-    /// `local`.
-    pub local: Pid,
-    /// `remote`.
-    pub remote: arinsal_term::raw::InlineExternalPid,
-    /// `id`.
-    pub id: u64,
-}
-
-pub use crate::process::sig_queue::raw::ProcSigRpc;
-
-#[path = "process_info/raw.rs"]
-mod process_info_raw;
-pub use process_info_raw::ProcessInfoRequest;
-
-/// The fields of [`Signal::LiteralAreaCopy`] (`ErtsCLAData`), kept after the words of the
-/// signal's combined heap fragment, which holds the request id.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (ErtsCLAData,
-// erts_proc_sig_send_cla_request), OTP-29.1.1.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LiteralAreaCopyRequest {
-    /// `ErtsCLAData.request_id`, in the signal's heap fragment.
-    pub request_id: arinsal_term::Term,
-    /// `ErtsCLAData.requester`.
-    pub requester: Pid,
-    /// `ErtsCLAData.yield`, allocated only after a normal signal-handler yield.
-    pub yield_data: Option<YieldAdjMsgQOwner>,
-}
-
-/// The value of one signal node: the signal its tag names, with the data erts keeps in the
-/// signal's specific structure (`ErtsSigDistProcDemonitor`, `ErtsCLAData`, ...). A message
-/// node has no value: it is built in its node after [`erts_alloc_message`]. The sender
-/// (`Eterm from` of the erts signal or message: a pid, a port id, `am_system` or
-/// `am_undefined`, erl_message.c erts_queue_message) and the kind (`ErtsSignalCommon.tag`)
-/// are in the node header, not here.
-pub struct Event {
-    /// The typed control signal.
-    pub payload: Signal,
-}
-
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_incoming), OTP-29.1.1.
-impl monitor_link::HalfSignal<crate::proc_create::MonitorInfo, crate::proc_create::OriginMonitor>
-    for Event
-{
-    fn from_half(half: crate::proc_create::ProcessMonitor, down: bool) -> Self {
-        let signal = if down {
-            let reason = half.view().other();
-            Signal::MonitorDownHalf { half, reason }
-        } else if half.view().is_target() {
-            Signal::Monitor { half }
-        } else {
-            Signal::DemonitorOrigin(half)
-        };
-        Self { payload: signal }
-    }
-
-    fn from_link_signal(header: std::ptr::NonNull<u8>) -> Self {
-        let link = monitor_link::Link::from_signal_header(header);
-        if link.view().kind() == monitor_link::node_type::LINK_DIST_PROC {
-            let deleted = link.dist_delete_other();
-            link.release_external(deleted);
-        }
-        Self {
-            payload: Signal::Link,
-        }
-    }
-
-    fn from_unlink_signal(from: arinsal_term::Term, id: u64, ack: bool) -> Self {
-        let signal = if ack {
-            Signal::UnlinkAckSignal { from, id }
-        } else {
-            Signal::Unlink { from, id }
-        };
-        Self { payload: signal }
-    }
-}
-
-impl Signal {
-    /// The tag word of the signal node that carries this signal (`ERTS_PROC_SIG_MAKE_TAG`).
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_PROC_SIG_MAKE_TAG), OTP-29.1.1.
-    #[inline]
-    pub fn signal_tag(&self) -> usize {
-        let (op, ty) = self.op_type();
-        arinsal_term::message::sigtag::make_tag(op, ty, 0)
-    }
-
-    /// `(ERTS_SIG_Q_OP_*, ERTS_SIG_Q_TYPE_*)` of this signal.
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_SIG_Q_OP_*, ERTS_SIG_Q_TYPE_*),
-    // OTP-29.1.1. Signals with no erts counterpart (`Alias`, `Unalias`, `ProcSigBlock`) take the
-    // closest operation.
-    pub fn op_type(&self) -> (u32, u32) {
-        use arinsal_term::message::sigtag::*;
-        match self {
-            Self::Link => (OP_LINK, TYPE_LNK_PROC),
-            Self::TraceChangeState(_) => (OP_TRACE_CHANGE_STATE, TYPE_ADJUST_TRACE_INFO),
-            Self::Unlink { from, .. } => (
-                OP_UNLINK,
-                if from.is_port() {
-                    TYPE_LNK_PORT
-                } else {
-                    TYPE_LNK_PROC
-                },
-            ),
-            Self::DistUnlink(_) => (OP_UNLINK, TYPE_DIST_LINK),
-            Self::UnlinkAckSignal { from, .. } => (
-                OP_UNLINK_ACK,
-                if from.is_port() {
-                    TYPE_LNK_PORT
-                } else {
-                    TYPE_LNK_PROC
-                },
-            ),
-            Self::DistUnlinkAck(_) => (OP_UNLINK_ACK, TYPE_DIST_LINK),
-            Self::Rpc(_) | Self::ProcSigBlock(_) => (OP_RPC, TYPE_UNDEFINED),
-            Self::ProcessInfo(_) => (OP_PROCESS_INFO, TYPE_UNDEFINED),
-            Self::GroupLeader(_) => (OP_GROUP_LEADER, TYPE_UNDEFINED),
-            Self::PersistentMonitorMessage { kind, .. } => (OP_PERSISTENT_MON_MSG, *kind),
-            // erl_proc_sig_queue.c (erts_proc_sig_send_monitor, erts_proc_sig_send_demonitor,
-            // erts_proc_sig_send_monitor_down): the signal type is the monitor's own
-            // `ERTS_ML_GET_TYPE(mon)`, so only an ERTS_MON_TYPE_PROC monitor can be held as
-            // esdp->pending_signal.
-            Self::Monitor { half } => (OP_MONITOR, half.view().kind()),
-            Self::DemonitorOrigin(half) => (OP_DEMONITOR, half.view().kind()),
-            Self::DistDemonitor(_) => (OP_DEMONITOR, TYPE_DIST_PROC_DEMONITOR),
-            Self::MonitorDownHalf { half, .. } => (OP_MONITOR_DOWN, half.view().kind()),
-            Self::SyncSuspend => (OP_SYNC_SUSPEND, TYPE_UNDEFINED),
-            Self::LiteralAreaCopy(_) => (OP_ADJ_MSGQ, TYPE_CLA),
-            Self::MoveMsgqOffHeap(_) => (OP_ADJ_MSGQ, TYPE_OFF_HEAP),
-            Self::NifSelect => (OP_NIF_SELECT, TYPE_UNDEFINED),
-            Self::Flush => (OP_FLUSH, TYPE_UNDEFINED),
-        }
-    }
-}
-
 /// The `ErtsTracerRef` list of a process (`p->common.tracee`).
 pub type ErtsTracerRefs = ErtsTracee<crate::trace::ErtsTracer, crate::TraceSessionPointer>;
 
 /// An owning snapshot of a task's `ErtsTracerRef` list.
 pub type ErtsTracerRefOwners =
     Vec<TracerRefSnapshot<crate::trace::ErtsTracer, crate::TraceSessionRef>>;
-
-/// The ordinary node of `signal`, with an inline heap fragment of `words`
-/// (`erts_alloc_message(sz, &hp)` of a signal of its tag).
-pub fn plain_event_node_with_fragment(signal: Signal, words: usize) -> OwnedSignal<Event> {
-    OwnedSignal::with_heap_fragment(signal.signal_tag(), Event { payload: signal }, words)
-}
-
-/// A message node (`ErtsMessage *`) of message type `M`.
-pub type MessageNode = OwnedSignal<Event>;
-
-/// `erts_alloc_message(sz, &hp)`: a message node with `ERL_MESSAGE_TERM = NIL`; with `sz`
-/// words its data is `ERTS_MSG_COMBINED_HFRAG` and the term is built in the node's own
-/// fragment ([`OwnedSignal::heap_fragment`]), else it is a message reference with
-/// `data.attached = NULL`, which may get a `data.heap_frag` of its own.
-// Port of erts/emulator/beam/erl_message.h (erts_alloc_message), OTP-29.1.1.
-#[inline]
-pub fn erts_alloc_message(sz: usize) -> MessageNode {
-    OwnedSignal::new_message(
-        arinsal_term::message::MessageWords {
-            data: (sz != 0).then(arinsal_term::message::MessageData::combined),
-            term: arinsal_term::Term::NIL,
-            token: arinsal_term::Term::atom(arinsal_term::atoms::UNDEFINED),
-        },
-        sz,
-    )
-}
-
-/// `erts_alloc_message(0, NULL)` with `ERL_MESSAGE_TERM(mp) = term`: the node of an
-/// immediate or literal message.
-#[inline]
-pub fn erts_alloc_message_term(term: arinsal_term::Term) -> MessageNode {
-    let mut mp = erts_alloc_message(0);
-    mp.message_words_mut().term = term;
-    mp
-}
-
-/// The signal node of tag `tag` whose value is `signal`, with an inline heap fragment of
-/// `words`: a prepared signal builds its message there.
-pub fn signal_event_node_with_fragment(
-    tag: usize,
-    signal: Signal,
-    words: usize,
-) -> OwnedSignal<Event> {
-    OwnedSignal::with_heap_fragment(tag, Event { payload: signal }, words)
-}
-
-/// The ordinary (allocated, value-carrying) node of `signal`.
-pub fn plain_event_node(signal: Signal) -> OwnedSignal<Event> {
-    plain_event_node_with_fragment(signal, 0)
-}
-
-// Port of erts/emulator/beam/erl_proc_sig_queue.h (ERTS_SIG_IS_MSG: messages, including
-// timer timeouts, versus non-message signals), OTP-29.1.1.
-impl InSignal for Event {
-    fn tag(&self) -> usize {
-        self.payload.signal_tag()
-    }
-
-    fn into_node(self) -> OwnedSignal<Self> {
-        plain_event_node(self.payload)
-    }
-}
 
 /// Dirty scheduler class a process is scheduled out to (`ERTS_PSFLG_DIRTY_CPU_PROC` /
 /// `ERTS_PSFLG_DIRTY_IO_PROC` in `p->state`).
@@ -1523,25 +1252,6 @@ pub fn erts_sched_bind_atfork_parent(binding: AtForkBinding) {
     let _ = binding;
 }
 
-/// Run `f` on the pending signal slot of the normal scheduler running the caller: `esdp` when
-/// the caller has it (`is_normal_sched`), else the calling thread's (`erts_get_scheduler_data()`,
-/// then `is_normal_sched`). `None` off a normal scheduler, which holds no pending signal.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1081-1082 (proc_queue_signal: `esdp =
-// erts_get_scheduler_data(); is_normal_sched = ...`), OTP-29.1.1.
-#[inline(always)]
-fn with_pending_slot<R>(
-    esdp: Option<&ErtsSchedulerData>,
-    f: impl FnOnce(&PendingSlot) -> R,
-) -> Option<R> {
-    match esdp {
-        Some(esdp) => esdp.as_normal().map(|esdp| f(&esdp.pending_signal)),
-        None => sched_data_key::erts_get_scheduler_data(|esdp| {
-            esdp.as_normal().map(|esdp| f(&esdp.pending_signal))
-        })
-        .flatten(),
-    }
-}
-
 /// `esdp->pending_signal`: the held process monitor signal (`ErtsSignal *`) and its target's
 /// tagged id word (`Eterm`). `to` is [`Self::NO_TARGET`] exactly while `sig` is empty, so the
 /// check every send makes is one load.
@@ -1570,7 +1280,7 @@ impl PendingSlot {
 
     /// Take the held signal and its target (`sig = NULL; to = THE_NON_VALUE`).
     #[inline(always)]
-    fn take(&self) -> Option<(Pid, OwnedSignal<Event>)> {
+    pub(crate) fn take(&self) -> Option<(Pid, OwnedSignal<Event>)> {
         let to = self.to.replace(Self::NO_TARGET);
         if to == Self::NO_TARGET {
             return None;
@@ -1581,7 +1291,7 @@ impl PendingSlot {
     /// Take the held signal when it is for `to` (`esdp->pending_signal.to != receiver->common.id`).
     // Port of erts/emulator/beam/erl_message.c:469-476 (prepend_pending_sig_maybe), OTP-29.1.1.
     #[inline(always)]
-    fn take_for(&self, to: u64) -> Option<OwnedSignal<Event>> {
+    pub(crate) fn take_for(&self, to: u64) -> Option<OwnedSignal<Event>> {
         if self.to.get() != to {
             return None;
         }
@@ -1591,7 +1301,11 @@ impl PendingSlot {
 
     /// Hold `sig` for `to`, returning the signal it replaces with its target.
     #[inline(always)]
-    fn replace(&self, to: Pid, sig: OwnedSignal<Event>) -> Option<(Pid, OwnedSignal<Event>)> {
+    pub(crate) fn replace(
+        &self,
+        to: Pid,
+        sig: OwnedSignal<Event>,
+    ) -> Option<(Pid, OwnedSignal<Event>)> {
         let previous = self.to.replace(to.word());
         let sig = self.sig.replace(sig)?;
         Some((Pid::from_pixdata(previous >> 4), sig))
@@ -1899,7 +1613,7 @@ impl Process {
 
     /// `p->common.id`: the tagged pid word in the task prefix.
     #[inline(always)]
-    fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         proc_ref::raw::common_id(self)
     }
 
@@ -2035,7 +1749,7 @@ impl Process {
 
     /// `ERTS_PXSFLG_MAYBE_SELF_SIGS`: this process may have signals outstanding to itself.
     // Port of erts/emulator/beam/erl_process.h:1404-1406, OTP-29.1.1.
-    fn set_maybe_self_sigs(&self) {
+    pub(crate) fn set_maybe_self_sigs(&self) {
         self.proc_xstate()
             .fetch_or(pxsflg::MAYBE_SELF_SIGS, Ordering::Relaxed);
     }
@@ -2448,7 +2162,7 @@ impl ErtsPTab {
     }
 
     // Port of erts/emulator/beam/erl_process_lock.c (erts_proc_lookup_raw_inc_refc), OTP-29.1.1.
-    fn lookup_raw_inc_refc(&self, pid: Pid) -> Option<ProcRef> {
+    pub(crate) fn lookup_raw_inc_refc(&self, pid: Pid) -> Option<ProcRef> {
         let _dhndl = erts_thr_progress_unmanaged_delay();
         self.erts_proc_lookup_raw(pid, ProcRef::clone)
     }
@@ -2582,14 +2296,14 @@ impl ContendedRunQueues {
 ///
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c:84-86
 /// (`erts_dirty_process_signal_handler`, `_high`, `_max`), OTP-29.1.1.
-struct DirtySignalHandlers {
+pub(crate) struct DirtySignalHandlers {
     normal: ProcRef,
     high: ProcRef,
     max: ProcRef,
 }
 
 impl DirtySignalHandlers {
-    fn for_priority(&self, priority: Priority) -> &ProcRef {
+    pub(crate) fn for_priority(&self, priority: Priority) -> &ProcRef {
         match priority {
             Priority::Max => &self.max,
             Priority::High => &self.high,
@@ -3262,30 +2976,15 @@ fn in_dirty_state(process: &Process) -> bool {
 }
 
 /// `ERTS_PROC_IN_DIRTY_STATE(state)` of a state word the caller already read.
-fn in_dirty_state_word(state: u32) -> bool {
+pub(crate) fn in_dirty_state_word(state: u32) -> bool {
     state & (psflg::DIRTY_WORK | psflg::DIRTY_RUNNING) != 0
         && state & (psflg::DIRTY_RUNNING_SYS | psflg::RUNNING_SYS | psflg::RUNNING) == 0
 }
 
 /// Port of erts/emulator/beam/erl_process.h:1378 (`ERTS_PROC_NEED_DIRTY_SIG_HANDLING`),
 /// OTP-29.1.1: unhandled signals and a dirty state.
-fn need_dirty_sig_handling(state: u32) -> bool {
+pub(crate) fn need_dirty_sig_handling(state: u32) -> bool {
     state & (psflg::SIG_Q | psflg::SIG_IN_Q) != 0 && in_dirty_state_word(state)
-}
-
-/// Send the target pid to the dirty sys process for its priority.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:979 (notify_dirty_signal_handler), OTP-29.1.1.
-fn notify_dirty_signal_handler(pid: Pid, state: u32, priority: Option<Priority>) {
-    debug_assert_ne!(state & (psflg::DIRTY_WORK | psflg::DIRTY_RUNNING), 0);
-    let Some(handlers) = raw::dirty_signal_handlers() else {
-        return;
-    };
-    let priority = priority.unwrap_or_else(|| Priority::from_index(psflg::usr_prio(state) as u8));
-    let handler = handlers.for_priority(priority);
-    let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
-    let mut message = erts_alloc_message_term(pid.into());
-    message.set_from(from);
-    handler.erts_queue_proc_message(0, from, message, None);
 }
 
 impl ProcRef {
@@ -3309,30 +3008,6 @@ impl ProcRef {
         self.queue_messages(from, &mut chain, 1, Some(&mut msgq), 0, None);
         drop(msgq);
         true
-    }
-}
-
-impl Process {
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c:1039
-    // (erts_ensure_dirty_proc_signals_handled), OTP-29.1.1.
-    fn erts_ensure_dirty_proc_signals_handled(
-        &self,
-        state: u32,
-        priority: Option<Priority>,
-        locks: ErtsProcLocks,
-    ) {
-        let pid = self.pid();
-        if locks & process_lock::ERTS_PROC_LOCKS_ALL_MINOR == 0 {
-            notify_dirty_signal_handler(pid, state, priority);
-        } else {
-            let tid = sched_data_key::erts_get_scheduler_id().max(1);
-            misc_aux_work::schedule_owned(tid, move || {
-                delayed_notify_dirty_signal_handler(ErtsDirtySignalHandlerNotification {
-                    pid,
-                    priority,
-                });
-            });
-        }
     }
 }
 
@@ -4145,7 +3820,7 @@ impl ProcRef {
     // erts_schedule_process), OTP-29.1.1. Out of line as erts_schedule_process is; the
     // state change and add2runq are inline in it.
     #[inline(never)]
-    fn schedule_process(&self, in_state: Option<u32>, locks: ErtsProcLocks) -> bool {
+    pub(crate) fn schedule_process(&self, in_state: Option<u32>, locks: ErtsProcLocks) -> bool {
         let profiled = crate::natives::misc::profile_runnable_procs();
         let status = (profiled && locks & ERTS_PROC_LOCK_STATUS == 0).then(|| self.lock_status());
         let change = self.run_state().wake(in_state);
@@ -4745,165 +4420,12 @@ fn sched_active(no: u32, rq: &run_queue::ErtsRunQueue) {
 }
 
 impl ProcRef {
-    /// Append to the receiver's outer queue or a sender buffer, then notify the receiver.
-    /// Local process messages can carry the sender scheduler's pending monitor ahead of them.
-    // Port of erts/emulator/beam/erl_message.c (erts_queue_proc_message,
-    // prepend_pending_sig_maybe, queue_messages), OTP-29.1.1.
-    pub(crate) fn erts_queue_proc_message(
-        &self,
-        locks: ErtsProcLocks,
-        from: arinsal_term::Term,
-        mut signal: OwnedSignal<Event>,
-        pending: Option<OwnedSignal<Event>>,
-    ) {
-        debug_assert_eq!(from, signal.from());
-        // erl_message.c:463 (prepend_pending_sig_maybe): the monitor and message share one
-        // append. An altact message is a non-message signal on this queue.
-        let num_msgs = usize::from(!mailbox::non_message_signal(&signal));
-        let (first, last) = match pending {
-            Some(held) => (held, Some(signal)),
-            None => (signal, None),
-        };
-        let nonmsg = num_msgs == 0 || last.is_some();
-        match self.push_routed_chain(
-            self.proc_state(),
-            || signal_buffer_slot(from),
-            first,
-            last,
-            num_msgs,
-            false,
-        ) {
-            Ok(state) => {
-                if nonmsg {
-                    let enable = if num_msgs != 0 { psflg::ACTIVE } else { 0 };
-                    self.erts_proc_notify_new_sig(state, enable);
-                } else {
-                    self.erts_proc_notify_new_message(locks);
-                }
-            }
-            Err((mut first, Some(message))) => {
-                // erl_message.c:420-427: restore the pending signal, then clean up the message.
-                first.clear_next();
-                self.restore_pending_message_signal(None, first);
-                drop(message);
-            }
-            // OwnedSignal drops the attached data and message node (erts_cleanup_messages).
-            Err((message, None)) => drop(message),
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_message.c:420-427 (queue_messages), OTP-29.1.1.
-    fn restore_pending_message_signal(
-        &self,
-        esdp: Option<&ErtsSchedulerData>,
-        signal: OwnedSignal<Event>,
-    ) {
-        let previous = with_pending_slot(esdp, |slot| slot.replace(self.pid(), signal))
-            .expect("a pending signal belongs to a normal scheduler");
-        debug_assert!(previous.is_none());
-    }
-}
-
-/// `erts_send_message` / `erts_queue_message` by receiver pid: the receiver is found
-/// without a reference count (`erts_proc_lookup_raw`) and the message node is queued by
-/// the queue function. `Err(NoProcess)` means the pid lookup failed.
-// Port of erts/emulator/beam/erl_message.c (erts_send_message, erts_queue_message),
-// OTP-29.1.1: a normal scheduler (`esdp` is Some: `!ERTS_SCHEDULER_IS_DIRTY(esdp)`, as in
-// do_send) looks up without a delay; any other caller takes
-// `erts_thr_progress_unmanaged_delay()`, which is a no-op on a managed thread.
-pub(crate) fn erts_queue_message_pid(
-    to: Pid,
-    signal: OwnedSignal<Event>,
-    esdp: Option<&ErtsSchedulerData>,
-) -> Result<(), Error> {
-    let mut signal = Some(signal);
-    let queue = |process: &ProcRef| {
-        let mut signal = signal.take().expect("message is queued once");
-        let from = signal.from();
-        if from.word() == process.id() {
-            process.set_maybe_self_sigs();
-        }
-        let pending = esdp.and_then(|esdp| esdp.pending_signal.take_for(process.id()));
-        process.erts_queue_proc_message(0, from, signal, pending);
-    };
-    let queued = if esdp.is_some() {
-        erts_proc().erts_proc_lookup_raw(to, queue)
-    } else {
-        let _dhndl = erts_thr_progress_unmanaged_delay();
-        erts_proc().erts_proc_lookup_raw(to, queue)
-    };
-    queued.ok_or(Error::NoProcess)
-}
-
-impl ProcRef {
-    /// Append one linked run of messages, possibly preceded by the sender's pending monitor.
-    // Port of erts/emulator/beam/erl_message.c (erts_queue_proc_messages, queue_messages),
-    // OTP-29.1.1.
-    pub(crate) fn queue_messages<'p>(
-        &'p self,
-        from: Term,
-        messages: &mut ErtsSignalInQueue,
-        num_msgs: usize,
-        msgq: Option<&mut MsgqLock<'p>>,
-        receiver_locks: ErtsProcLocks,
-        esdp: Option<&ErtsSchedulerData>,
-    ) {
-        let pending = messages.has_non_messages();
-        let locks = receiver_locks
-            | if msgq.is_some() {
-                ERTS_PROC_LOCK_MSGQ
-            } else {
-                0
-            };
-        match self.enqueue_signal_run(self.proc_state(), from, messages, num_msgs, msgq) {
-            Some((state, buffered)) if pending || (!buffered && num_msgs > 1) => {
-                self.erts_proc_notify_new_sig(state, psflg::ACTIVE);
-            }
-            Some(_) => self.erts_proc_notify_new_message(locks),
-            None => {
-                if pending {
-                    let signal = messages
-                        .pop_front_signal()
-                        .expect("prepended pending signal");
-                    self.restore_pending_message_signal(esdp, signal);
-                }
-                messages.erts_cleanup_messages::<Event>();
-            }
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2063 (erts_proc_notify_new_sig), OTP-29.1.1.
-    #[inline]
-    fn erts_proc_notify_new_sig(&self, mut state: u32, enable: u32) {
-        if state & (psflg::EXITING | psflg::ACTIVE_SYS) == 0 || !state & enable != 0 {
-            state = self
-                .active_sys_enqueue(None, enable, Some(state), psflg::FREE)
-                .state;
-        }
-        if in_dirty_state_word(state) {
-            self.erts_ensure_dirty_proc_signals_handled(state, None, 0);
-        }
-    }
-
-    // Port of erts/emulator/beam/erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message),
-    // OTP-29.1.1. MSGQ orders the state load after a receiver that cleared ACTIVE to wait.
-    #[inline]
-    pub(crate) fn erts_proc_notify_new_message(&self, locks: ErtsProcLocks) {
-        let state = self.proc_state().load(Ordering::Relaxed);
-        if state & psflg::ACTIVE == 0 {
-            self.schedule_process(Some(state), locks);
-        }
-        if need_dirty_sig_handling(state) {
-            self.erts_ensure_dirty_proc_signals_handled(state, None, locks);
-        }
-    }
-
     /// `active_sys_enqueue(p, sys_task, task_prio, enable_flags, state, &fail_state)`: mark the
     /// process as having system work, link `sys_task` into its `sys_task_qs` under
     /// `ERTS_PROC_LOCK_STATUS` and hand the run queue entry the change decided to `add2runq`.
     /// `sys_task` is the task with its priority; the actual priority is elevated to it.
     // Port of erts/emulator/beam/erl_process.c:7028-7158 (active_sys_enqueue), OTP-29.1.1.
-    fn active_sys_enqueue(
+    pub(crate) fn active_sys_enqueue(
         &self,
         sys_task: Option<(Priority, SysTask)>,
         enable_flags: u32,
@@ -5298,7 +4820,7 @@ pub struct ErtsSchedulerData {
     pub nif_select_fds: [Cell<std::os::fd::RawFd>; 5],
     /// `esdp->pending_signal`: held process monitor on a normal scheduler.
     // Port of erts/emulator/beam/erl_process.h:729-735 (`ErtsSchedulerData_.pending_signal`), OTP-29.1.1.
-    pending_signal: PendingSlot,
+    pub(crate) pending_signal: PendingSlot,
     /// `esdp->reductions`: cumulative reductions charged to the scheduler.
     pub reductions: AtomicU64,
     /// `esdp->rand_state`: the scheduler's local random state.
@@ -5750,23 +5272,6 @@ impl Process {
         });
     }
 
-    /// Send a message directly to this process's own outer queue.
-    // Port of erts/emulator/beam/erl_message.c (erts_send_message), OTP-29.1.1.
-    pub fn send_self(&self, mut msg: MessageNode) -> Result<(), Error> {
-        msg.set_from(self.pid().into());
-        self.send_self_node(msg)
-    }
-
-    /// Send an already allocated message node to this process's own outer queue.
-    // Port of erts/emulator/beam/erl_message.c (erts_queue_proc_message), OTP-29.1.1.
-    pub fn send_self_node(&self, signal: OwnedSignal<Event>) -> Result<(), Error> {
-        let pid = self.pid();
-        self.set_maybe_self_sigs();
-        self.push_routed_node(self.proc_state(), || signal_buffer_slot(pid.into()), signal)
-            .map_err(|_| Error::NoProcess)?;
-        Ok(())
-    }
-
     /// Whether `ERTS_PXSFLG_MAYBE_SELF_SIGS` is set.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_queue_signal), OTP-29.1.1.
     pub fn maybe_self_sigs(&self) -> bool {
@@ -5977,75 +5482,6 @@ impl ErtsSchedulerData {
         let mut op = Some(op);
         erts_thr_progress_block_during(self, &mut || op.take().expect("operation runs once")());
     }
-}
-
-/// Publish the held monitor only when it is for `to`, so the signal to `to` goes after it.
-/// `to` is the receiver's tagged id word (`receiver->common.id`).
-#[inline(always)]
-fn send_pending_signal_to(to: u64) {
-    erts_get_scheduler_data(|esdp| {
-        if let Some(normal) = esdp.as_normal()
-            && let Some(sig) = normal.pending_signal.take_for(to)
-        {
-            let from = crate::process::Message::monitor_signal_origin(&sig);
-            send_held_monitor(None, from, Pid::from_pixdata(to >> 4), sig);
-        }
-    });
-}
-
-/// Send a held process monitor now: `proc_queue_signal` of the monitor itself, from its
-/// sender (`c_p->common.id`, the node's sender). The monitor BIF has already returned, so a
-/// dead target must bounce DOWN (erl_proc_sig_queue.c:1131-1135 and
-/// erts_proc_sig_send_pending, `erts_proc_sig_send_monitor_down(.., am_noproc)`).
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_queue_signal, erts_proc_sig_send_pending),
-// OTP-29.1.1.
-#[inline(never)]
-fn send_held_monitor(
-    sender: Option<&Process>,
-    from: arinsal_term::Term,
-    to: Pid,
-    sig: OwnedSignal<Event>,
-) {
-    let Some(process) = erts_proc().erts_proc_lookup_raw(to, |proc| proc.ptr()) else {
-        bounce_rejected_monitor(sender, from, sig);
-        return;
-    };
-    let mut sig = Some(sig);
-    if !queue_signal_first_last_done(
-        process,
-        sender,
-        from,
-        &mut sig,
-        None,
-        false,
-        sigtag::OP_MONITOR,
-    ) {
-        bounce_rejected_monitor(None, to.into(), sig.expect("rejected monitor"));
-    }
-}
-
-/// Bounce `am_noproc` directly using the held monitor's target half (zero allocation), matching
-/// `erts_proc_sig_send_monitor_down(sender, from, (ErtsMonitor*)pend_sig, am_noproc)`.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1140,1153,1235,2814
-// (proc_queue_signal, erts_proc_sig_send_monitor_down), OTP-29.1.1.
-#[cold]
-#[inline(never)]
-fn bounce_rejected_monitor(
-    sender: Option<&Process>,
-    from: arinsal_term::Term,
-    held: OwnedSignal<Event>,
-) {
-    // Only an ERTS_MON_TYPE_PROC monitor is held (proc_queue_signal), and its origin is the
-    // process that sent it (erts_proc_sig_send_monitor_down(sender, from, ..)).
-    let half = crate::proc_create::ProcessMonitorData::take_signal_half(held);
-    let watcher = Pid::from_internal(half.view().other());
-    crate::process::send_monitor_down_signal(
-        sender,
-        from,
-        watcher,
-        half,
-        arinsal_term::Term::atom(arinsal_term::atoms::NOPROC),
-    );
 }
 
 /// Run `later_func(later_data)` on this normal scheduler once thread progress passed the
@@ -6631,42 +6067,6 @@ pub fn erts_proc_priority(_esdp: &ErtsSchedulerData, pid: Pid) -> Option<Priorit
     let process = erts_proc().lookup(pid)?;
     Some(process.user_priority())
 }
-/// Handle pending signals for a process running on a dirty scheduler.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:8893
-// (`erts_internal_dirty_process_handle_signals_1`), OTP-29.1.1: the main process lock is
-// taken with a try-lock.
-pub fn erts_internal_dirty_process_handle_signals_1(
-    pid: Pid,
-    handle: impl FnOnce(&mut CP<'_>, u32) -> bool,
-) -> DirtySignals {
-    erts_proc()
-        .erts_proc_lookup_raw(pid, |process| {
-            let state = process.proc_state().load(Ordering::Acquire);
-            if !in_dirty_state_word(state) {
-                return DirtySignals::Normal;
-            }
-            if state & (psflg::SIG_Q | psflg::SIG_IN_Q) == 0 {
-                return DirtySignals::Idle;
-            }
-            let cell = process.try_lock_main();
-            let state = process.proc_state().load(Ordering::SeqCst);
-            if state & psflg::FREE != 0 {
-                return DirtySignals::NoProc;
-            }
-            if !need_dirty_sig_handling(state) {
-                return DirtySignals::Normal;
-            }
-            let Some(mut cell) = cell else {
-                return DirtySignals::More;
-            };
-            if handle(&mut CP::new(process, &mut cell), state) {
-                DirtySignals::Handled
-            } else {
-                DirtySignals::More
-            }
-        })
-        .unwrap_or(DirtySignals::NoProc)
-}
 /// Begin VM halt and publish the normal scheduler aux-work flags.
 // Port of erts/emulator/beam/erl_process.c (`erts_halt`), OTP-29.1.1.
 pub fn erts_halt(_esdp: &ErtsSchedulerData, code: i32, timeout: Option<(u64, TimerCallback)>) {
@@ -6841,66 +6241,6 @@ pub fn erts_schedule_spawned(spawned: SpawnedProcess) {
     let process = spawned.unlock();
     process.schedule_process(None, 0);
 }
-/// `ErtsSchedSignalNotify`: what a fetch that lost a race with a sender-buffer insert asks
-/// `sched_sig_notify` to do for process `pid`.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1312-1316 (ErtsSchedSignalNotify), OTP-29.1.1.
-struct ErtsSchedSignalNotify {
-    pid: Pid,
-    msig: bool,
-    nmsig: bool,
-}
-
-/// The tail of `erts_proc_sig_fetch__`: when the fetch set an in-queue bit again on a process
-/// missing the matching active flag, schedule `sched_sig_notify` as misc aux work, since the
-/// locks the fetcher holds are unknown there. `pid` is read only then.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1494-1508 (erts_proc_sig_fetch__), OTP-29.1.1.
-#[inline(always)]
-pub fn erts_schedule_sched_sig_notify(pid: impl FnOnce() -> Pid, notify: SigNotify) {
-    if !notify.any() {
-        return;
-    }
-    // `esdp && esdp->type == ERTS_SCHED_NORMAL ? (int) esdp->no : 1`.
-    let tid = match sched_data_key::erts_get_scheduler_id() {
-        0 => 1,
-        no => no,
-    };
-    let ssnp = ErtsSchedSignalNotify {
-        pid: pid(),
-        msig: notify.msig,
-        nmsig: notify.nmsig,
-    };
-    misc_aux_work::schedule_owned(tid, move || sched_sig_notify(ssnp));
-}
-
-/// `sched_sig_notify`: notify the process unless the flags it was asked about are handled or
-/// another thread set the active flag meanwhile.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1528-1564 (sched_sig_notify), OTP-29.1.1.
-fn sched_sig_notify(ssnp: ErtsSchedSignalNotify) {
-    sched_data_key::erts_get_scheduler_data(|esdp| {
-        erts_proc_lookup_raw(esdp, ssnp.pid, |proc| {
-            let state = proc.process.proc_state().load(Ordering::Acquire);
-            let mut nmsig = ssnp.nmsig;
-            let mut msig = ssnp.msig;
-            if nmsig
-                && (state & (psflg::SIG_Q | psflg::NMSG_SIG_IN_Q) == 0
-                    || state & psflg::ACTIVE_SYS != 0)
-            {
-                // Either already handled or someone else set the active-sys flag.
-                nmsig = false;
-            }
-            if msig && state & psflg::ACTIVE != 0 {
-                // Someone else set the active flag.
-                msig = false;
-            }
-            if nmsig {
-                let enable = if msig { psflg::ACTIVE } else { 0 };
-                proc.process.erts_proc_notify_new_sig(state, enable);
-            } else if msig {
-                proc.process.erts_proc_notify_new_message(0);
-            }
-        })
-    });
-}
 
 /// The `Process *` that `erts_proc_lookup_raw` returns: no reference count is taken, so it
 /// is valid only inside the lookup (the managed thread passes no progress point meanwhile).
@@ -7020,365 +6360,6 @@ pub fn schedule_generic_sys_task(
     schedule_generic_sys_task_inner(pid, priority, new)
 }
 
-/// Notify a receiver with the process locks already held by the caller.
-// Port of erts/emulator/beam/erl_proc_sig_queue.h:2080 (erts_proc_notify_new_message), OTP-29.1.1.
-pub fn erts_proc_notify_new_message(process: &ProcRef, locks: ErtsProcLocks) {
-    process.erts_proc_notify_new_message(locks);
-}
-
-/// Deferred notification when a held minor lock prevents sending to the dirty signal handler.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1009 (ErtsDirtySignalHandlerNotification),
-// OTP-29.1.1.
-struct ErtsDirtySignalHandlerNotification {
-    pid: Pid,
-    priority: Option<Priority>,
-}
-
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1016 (delayed_notify_dirty_signal_handler),
-// OTP-29.1.1.
-fn delayed_notify_dirty_signal_handler(notification: ErtsDirtySignalHandlerNotification) {
-    sched_data_key::erts_get_scheduler_data(|esdp| {
-        erts_proc_lookup(esdp, notification.pid, |proc| {
-            let state = proc.process.proc_state().load(Ordering::Acquire);
-            if need_dirty_sig_handling(state) {
-                notify_dirty_signal_handler(notification.pid, state, notification.priority);
-            }
-        });
-    });
-}
-
-/// Queue a port or system message on the receiver the caller found.
-// Port of erts/emulator/beam/erl_message.c (erts_queue_message), OTP-29.1.1.
-pub fn erts_queue_message(
-    _esdp: &ErtsSchedulerData,
-    receiver: &ProcRef,
-    receiver_locks: ErtsProcLocks,
-    mut message: OwnedSignal<Event>,
-) {
-    receiver.erts_queue_proc_message(receiver_locks, message.from(), message, None);
-}
-
-/// Queue a system message on a process already retained by the auxiliary request.
-// Port of erts/emulator/beam/erl_message.c (erts_queue_message), OTP-29.1.1.
-pub fn erts_queue_system_message(
-    esdp: &ErtsSchedulerData,
-    process: &ProcRef,
-    mut message: MessageNode,
-) {
-    message.set_from(arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM));
-    erts_queue_message(esdp, process, 0, message);
-}
-
-/// Queue a local process message on the receiver the caller found.
-// Port of erts/emulator/beam/erl_message.c (erts_queue_proc_message), OTP-29.1.1.
-pub fn erts_queue_proc_message(
-    _esdp: &ErtsSchedulerData,
-    sender: &Process,
-    receiver: &ProcRef,
-    receiver_locks: ErtsProcLocks,
-    mut message: MessageNode,
-) {
-    if std::ptr::eq(sender, &**receiver) {
-        sender.set_maybe_self_sigs();
-    }
-    let from = sender.pid().into();
-    message.set_from(from);
-    // erl_message.c (prepend_pending_sig_maybe): use the sender's bound normal scheduler.
-    let pending = erts_proc_sched_data_addr(sender.scheduler_data().addr(), |esdp| {
-        esdp.pending_signal.take_for(receiver.id())
-    })
-    .flatten();
-    receiver.erts_queue_proc_message(receiver_locks, from, message, pending);
-}
-
-/// Attempt `ERTS_PROC_LOCK_MAIN` on a retained process and read its state under the lock.
-// Port of erts/emulator/beam/erl_message.c:662-666 (erts_try_alloc_message_on_heap), OTP-29.1.1.
-pub fn erts_proc_trylock_main<R>(
-    process: &ProcRef,
-    body: impl FnOnce(&mut CP<'_>, u32) -> R,
-) -> Option<R> {
-    let mut cell = process.try_lock_main()?;
-    let state = process.proc_state().load(Ordering::Relaxed);
-    Some(body(&mut CP::new(process, &mut cell), state))
-}
-/// `erts_send_message` of `msg` from `from` to `to` by a thread with scheduler data `esdp`.
-// Port of erts/emulator/beam/erl_message.c (erts_send_message -> erts_queue_proc_message),
-// OTP-29.1.1.
-pub fn erts_send_message(
-    esdp: &ErtsSchedulerData,
-    from: impl Into<arinsal_term::Term>,
-    to: Pid,
-    mut msg: MessageNode,
-) -> Result<(), Error> {
-    msg.set_from(from.into());
-    erts_queue_message_pid(to, msg, esdp.as_normal())
-}
-
-/// Queue a monitor target half directly (`erts_proc_sig_send_monitor`), returning the target
-/// half untouched when the receiver is gone.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:2954 (erts_proc_sig_send_monitor), OTP-29.1.1.
-#[inline]
-pub fn erts_proc_sig_send_monitor(
-    sender: Option<&Process>,
-    from: arinsal_term::Term,
-    to: Pid,
-    target: crate::proc_create::ProcessMonitor,
-) -> Result<(), crate::proc_create::ProcessMonitor> {
-    let mut node = Some(crate::proc_create::ProcessMonitorData::target_monitor_signal(target));
-    if proc_queue_signal(sender, from, to, &mut node, false, sigtag::OP_MONITOR) {
-        Ok(())
-    } else {
-        Err(crate::proc_create::ProcessMonitorData::take_signal_half(
-            node.expect("rejected monitor"),
-        ))
-    }
-}
-
-/// Queue a prepared NIF select message as `OP_NIF_SELECT`. A dead recipient leaves ownership
-/// of the node with the caller.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:2619 (erts_proc_sig_send_nif_select),
-// OTP-29.1.1.
-pub fn erts_proc_sig_send_nif_select(
-    to: Pid,
-    node: OwnedSignal<Event>,
-) -> Result<(), OwnedSignal<Event>> {
-    debug_assert_eq!(sigtag::op(node.tag()), sigtag::OP_NIF_SELECT);
-    let mut node = Some(node);
-    let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
-    if proc_queue_signal(None, from, to, &mut node, false, sigtag::OP_NIF_SELECT) {
-        Ok(())
-    } else {
-        Err(node.expect("rejected select signal"))
-    }
-}
-
-/// Send the link half as its signal, returning that half if the process has gone.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_send_link), OTP-29.1.1.
-pub fn erts_proc_sig_send_link(
-    sender: Option<&Process>,
-    from: arinsal_term::Term,
-    to: Pid,
-    node: OwnedSignal<Event>,
-) -> Result<(), OwnedSignal<Event>> {
-    debug_assert_eq!(sigtag::OP_LINK, sigtag::op(node.tag()));
-    let mut node = Some(node);
-    if proc_queue_signal(sender, from, to, &mut node, false, sigtag::OP_LINK) {
-        Ok(())
-    } else {
-        Err(node.expect("rejected link"))
-    }
-}
-
-/// Send a signal via the current scheduler data and the receiver's process table slot.
-/// On success the queue takes the node. On failure it remains owned by the sender.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1076 (proc_queue_signal), OTP-29.1.1.
-pub(crate) fn proc_queue_signal(
-    sender: Option<&Process>,
-    from: arinsal_term::Term,
-    to: Pid,
-    signal: &mut Option<OwnedSignal<Event>>,
-    force_flush: bool,
-    op: u32,
-) -> bool {
-    // Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_queue_signal:
-    // `ASSERT(ERTS_SIG_IS_NON_MSG(sig))`), OTP-29.1.1: messages go through
-    // erts_queue_proc_message.
-    debug_assert!(signal.as_ref().is_some_and(mailbox::non_message_signal));
-    debug_assert_eq!(
-        op,
-        sigtag::op(signal.as_ref().expect("signal to enqueue").tag())
-    );
-    debug_assert!(sender.is_none_or(|sender| sender.id() == from.word()));
-    // erl_proc_sig_queue.c:1082-1083: `esdp = erts_get_scheduler_data()`, then
-    // `is_normal_sched`.
-    sched_data_key::with_scheduler_data(|esdp| {
-        let normal = esdp.and_then(ErtsSchedulerData::as_normal);
-        if let Some(normal_esdp) = normal {
-            // erl_proc_sig_queue.c:1104-1145: a normal scheduler holds a process monitor
-            // in esdp->pending_signal; a second monitor swaps and sends the previous one.
-            if op == sigtag::OP_MONITOR
-                && sigtag::ty(signal.as_ref().expect("monitor to enqueue").tag())
-                    == sigtag::TYPE_MON_PROC
-            {
-                let Some((previous_to, previous)) = normal_esdp
-                    .pending_signal
-                    .replace(to, signal.take().expect("monitor to hold"))
-                else {
-                    return true;
-                };
-                let mut previous = Some(previous);
-                if !queue_signal_inner(
-                    Some(normal_esdp),
-                    sender,
-                    from,
-                    previous_to,
-                    &mut previous,
-                    None,
-                    false,
-                    sigtag::OP_MONITOR,
-                ) {
-                    bounce_rejected_monitor(sender, from, previous.expect("rejected monitor"));
-                }
-                return true;
-            }
-            // erl_proc_sig_queue.c:1146-1166: a subsequent signal to the same target carries
-            // the held monitor ahead of it.
-            let pending = normal_esdp.pending_signal.take_for(to.word());
-            return queue_signal_inner(
-                Some(normal_esdp),
-                sender,
-                from,
-                to,
-                signal,
-                pending,
-                force_flush,
-                op,
-            );
-        }
-        queue_signal_inner(None, sender, from, to, signal, None, force_flush, op)
-    })
-}
-
-#[cold]
-#[inline(never)]
-fn lookup_raw_unmanaged(to: Pid) -> Option<ProcRef> {
-    erts_proc().lookup_raw_inc_refc(to)
-}
-
-#[cold]
-#[inline(never)]
-fn queue_traced_link(
-    sender: &Process,
-    from: arinsal_term::Term,
-    process: &ProcPtr,
-    signal: &mut Option<OwnedSignal<Event>>,
-    pending: Option<OwnedSignal<Event>>,
-) -> bool {
-    let mut run = ErtsSignalInQueue::new_unbound();
-    run.init();
-    run.push_back_node(signal.take().expect("link to trace"));
-    erl_trace::sig_enqueue_trace(sender, &mut run);
-    let has_pending = pending.is_some();
-    if let Some(pending) = pending {
-        run.prepend_non_message(pending);
-    }
-    if let Some((state, _)) =
-        process.enqueue_signal_run(process.proc_state(), from, &mut run, 0, None)
-    {
-        process.erts_proc_notify_new_sig(state, 0);
-        return true;
-    }
-    let held = has_pending.then(|| run.pop_front_signal().expect("pending monitor"));
-    while let Some(node) = run.pop_front_signal() {
-        if run.is_empty() {
-            if let Some(held) = held {
-                bounce_rejected_monitor(Some(sender), from, held);
-            }
-            *signal = Some(node);
-            return false;
-        }
-    }
-    unreachable!("rejected signal run ends at the link")
-}
-
-/// Look up the receiver and enqueue the signal with any monitor held for the same receiver.
-/// A failed lookup answers the held monitor with `noproc` and leaves the signal with its owner.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_queue_signal, from `rp =
-// erts_proc_lookup_raw(pid)` / `first_last_done`), OTP-29.1.1.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn queue_signal_inner(
-    esdp: Option<&ErtsSchedulerData>,
-    sender: Option<&Process>,
-    from: arinsal_term::Term,
-    to: Pid,
-    signal: &mut Option<OwnedSignal<Event>>,
-    pending: Option<OwnedSignal<Event>>,
-    force_flush: bool,
-    op: u32,
-) -> bool {
-    // erl_proc_sig_queue.c:1181 and erl_process.h (erts_proc_lookup_raw): a normal
-    // scheduler keeps the target alive through its thread-progress interval. Other
-    // callers hold the counted result of erts_proc_lookup_raw_inc_refc.
-    let retained;
-    let process = if esdp.is_some() {
-        erts_proc().erts_proc_lookup_raw(to, |proc| proc.ptr())
-    } else {
-        retained = lookup_raw_unmanaged(to);
-        retained.as_ref().map(ProcRef::ptr)
-    };
-    let Some(process) = process else {
-        if let Some(held) = pending {
-            bounce_rejected_monitor(sender, from, held);
-        }
-        return false;
-    };
-    queue_signal_first_last_done(process, sender, from, signal, pending, force_flush, op)
-}
-
-// Port of erts/emulator/beam/erl_proc_sig_queue.c (proc_queue_signal, first_last_done), OTP-29.1.1.
-#[inline(always)]
-fn queue_signal_first_last_done(
-    process: ProcPtr,
-    sender: Option<&Process>,
-    from: arinsal_term::Term,
-    signal: &mut Option<OwnedSignal<Event>>,
-    pending: Option<OwnedSignal<Event>>,
-    force_flush: bool,
-    op: u32,
-) -> bool {
-    // erl_proc_sig_queue.c:1190-1205 (proc_queue_signal): mark a self signal, then enqueue
-    // first..last as one run, including any process monitor held for this receiver.
-    if sender.is_some_and(|sender| std::ptr::eq(sender, &**process)) {
-        process.set_maybe_self_sigs();
-    }
-    if op == sigtag::OP_LINK
-        && let Some(sender) = sender
-        && sender.erts_trace_flags() & (erl_trace::F_TRACE_SOL | erl_trace::F_TRACE_SOL1) != 0
-    {
-        return queue_traced_link(sender, from, &process, signal, pending);
-    }
-    let node = signal.take().expect("signal to enqueue");
-    let (first, last) = match pending {
-        Some(held) => (held, Some(node)),
-        None => (node, None),
-    };
-    match process.push_routed_chain(
-        process.proc_state(),
-        || signal_buffer_slot(from),
-        first,
-        last,
-        0,
-        force_flush,
-    ) {
-        Ok(state) => {
-            process.erts_proc_notify_new_sig(state, 0);
-            true
-        }
-        // erl_proc_sig_queue.c:1221-1241: FREE rejects the original signal and the held
-        // monitor is answered with noproc.
-        Err((first, None)) => {
-            *signal = Some(first);
-            false
-        }
-        Err((first, Some(last))) => {
-            bounce_rejected_monitor(sender, from, first);
-            *signal = Some(last);
-            false
-        }
-    }
-}
-/// Send the current process's pending monitor before scheduling it out.
-// Port of erts/emulator/beam/erl_proc_sig_queue.c:1254 (erts_proc_sig_send_pending), OTP-29.1.1.
-fn erts_proc_sig_send_pending(c_p: &Process, esdp: &ErtsSchedulerData) {
-    let normal = esdp
-        .as_normal()
-        .expect("only a normal scheduler holds a pending monitor");
-    let (to, sig) = normal.pending_signal.take().expect("pending monitor");
-    let from = c_p.pid().into();
-    debug_assert_eq!(from, crate::process::Message::monitor_signal_origin(&sig));
-    send_held_monitor(Some(c_p), from, to, sig);
-}
 // Port of erts/emulator/beam/erl_process.c (last_reductions, last_exact_reductions), OTP-29.1.1.
 static LAST_REDUCTIONS: AtomicU64 = AtomicU64::new(0);
 static LAST_EXACT_REDUCTIONS: AtomicU64 = AtomicU64::new(0);
@@ -7914,56 +6895,6 @@ impl Scheduler {
         let pid = spawned.pid;
         self.schedule_spawned(spawned);
         Some(pid)
-    }
-    /// Queue a message from one logical sender.
-    pub fn send(
-        &self,
-        from: impl Into<arinsal_term::Term>,
-        to: Pid,
-        mut msg: MessageNode,
-    ) -> Result<(), Error> {
-        msg.set_from(from.into());
-        erts_queue_message_pid(to, msg, None)
-    }
-
-    /// Queue a system reply to a process retained by a scheduler or an auxiliary thread.
-    // Port of erts/emulator/beam/erl_message.c (erts_queue_message), OTP-29.1.1.
-    pub fn erts_queue_system_message(&self, process: &ProcRef, mut message: MessageNode) {
-        let from = arinsal_term::Term::atom(arinsal_term::atoms::SYSTEM);
-        message.set_from(from);
-        process.erts_queue_proc_message(0, from, message, None);
-    }
-
-    /// [`Self::send`] of a message node the sender allocated.
-    pub fn send_node(&self, to: Pid, signal: OwnedSignal<Event>) -> Result<(), Error> {
-        erts_queue_message_pid(to, signal, None)
-    }
-
-    /// Queue a message from a port or system sender on the process its lookup found.
-    // Port of erts/emulator/beam/erl_message.c (erts_queue_message), OTP-29.1.1.
-    pub fn erts_queue_message(
-        &self,
-        receiver: &ProcRef,
-        receiver_locks: ErtsProcLocks,
-        mut message: OwnedSignal<Event>,
-    ) {
-        receiver.erts_queue_proc_message(receiver_locks, message.from(), message, None);
-    }
-
-    /// Queue an external message. The ordering term is valid only during the enqueue.
-    // Port of erts/emulator/beam/erl_message.c (erts_queue_dist_message), OTP-29.1.1.
-    pub fn erts_queue_dist_message(
-        &self,
-        process: &ProcRef,
-        from: arinsal_term::Term,
-        message: OwnedSignal<Event>,
-    ) {
-        if process
-            .push_dist_message(process.proc_state(), from, message)
-            .is_some()
-        {
-            process.erts_proc_notify_new_message(0);
-        }
     }
     /// Queue an ordered block of messages from one logical sender and notify the receiver
     /// after the block is published.
@@ -9092,7 +8023,7 @@ fn run_slice(
         }
         None => virtual_reds + 1,
     };
-    crate::process::sig_queue::raw::erts_proc_sig_handle_pending_suspend(&mut CP::new(
+    crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_handle_pending_suspend(&mut CP::new(
         process, &mut cell,
     ));
     (cell.keep_locked(), calls)
@@ -10913,35 +9844,5 @@ impl CP<'_> {
         setup(self);
         erts_proc_unlock(lock, minor);
         p.add2runq(&change);
-    }
-}
-
-impl crate::CP<'_> {
-    /// Remove sender buffers and publish the private on-heap mode with MSGQ held.
-    // Port of erts/emulator/beam/erl_message.c (erts_change_message_queue_management),
-    // OTP-29.1.1.
-    pub(crate) fn set_on_heap_msgq(&mut self) {
-        use arinsal_term::ErtsSignalPrivQueues as SigQs;
-        // `erts_proc_lock(c_p, ERTS_PROC_LOCK_MSGQ)`: kept past its guard while the fields it
-        // protects are borrowed from `c_p` mutably, then resumed and released.
-        let p = self.proc_ptr();
-        let msgq = crate::MsgqLock::lock(p.native_abi()).keep_locked();
-        let arinsal_term::NativeAbi {
-            sig_inq,
-            sig_inq_buffers,
-            sig_inq_contention_counter,
-            sig_qs,
-            ..
-        } = &mut self.heap_mut().abi;
-        crate::mailbox::erts_proc_sig_queue_flush_and_deinstall_buffers(
-            sig_inq_buffers,
-            sig_inq_contention_counter,
-            sig_inq.get_mut(),
-        );
-        // The flags change while MSGQ is held, so no buffer holds messages while
-        // FS_ON_HEAP_MSGQ is set and MSGQ is held.
-        let flags = &mut sig_qs.flags;
-        *flags = (*flags & !SigQs::FS_OFF_HEAP_MSGQ) | SigQs::FS_ON_HEAP_MSGQ;
-        drop(crate::MsgqLock::resume(p.native_abi(), msgq));
     }
 }

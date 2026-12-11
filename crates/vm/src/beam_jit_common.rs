@@ -5,7 +5,7 @@
 
 use crate::proc_create::raw::beam_jit_wait_locked;
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::Term;
+use arinsal_term::{ErtsCodePtr, Term};
 
 /// `ErtsBifFunc`: a BIF body called with `(Process *, Eterm *, ErtsCodePtr)`.
 pub type ErtsBifFunc = crate::bif_table::Bif;
@@ -20,14 +20,14 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitGetMapElementsFn =
 #[unsafe(no_mangle)]
 pub extern "C" fn beam_jit_call_bif(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    instruction: usize,
+    reg: *mut Term,
+    instruction: ErtsCodePtr,
     vbf: ErtsBifFunc,
     arity: usize,
-) -> u64 {
+) -> Term {
     let live_hf_end = crate::raw::gc_ffi::mbuf(c_p);
 
-    let result = vbf(c_p, reg, instruction as u64);
+    let result = vbf(c_p, reg, instruction);
 
     if crate::raw::gc_ffi::gc_after_bif_desired(c_p) {
         return crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(
@@ -390,10 +390,11 @@ pub extern "C" fn beam_jit_call_nif(
         return crate::raw::gc_ffi::erts_gc_after_bif_call_lhf(
             c_p,
             live_hf_end,
-            result,
-            reg,
+            value,
+            reg.cast(),
             arity as u64,
-        );
+        )
+        .tagged_word();
     }
     result
 }
@@ -485,14 +486,19 @@ const _: arinsal_beamasm::common::beam_jit_common_hpp::BeamJitInt128ToBigFn =
 
 #[cfg(test)]
 mod tests {
+    use super::{ErtsCodePtr, Term};
     use arinsal_beamasm::ProcessHeader as P;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static BIF_INSTRUCTION: AtomicU64 = AtomicU64::new(0);
+    static BIF_INSTRUCTION: AtomicUsize = AtomicUsize::new(0);
 
-    extern "C" fn return_first_argument(_c_p: *mut P, reg: *mut u64, instruction: u64) -> u64 {
-        BIF_INSTRUCTION.store(instruction, Ordering::Relaxed);
-        crate::native_hooks::raw(crate::bif_table::bif_args::<1>(reg)[0])
+    extern "C" fn return_first_argument(
+        _c_p: *mut P,
+        reg: *mut Term,
+        instruction: ErtsCodePtr,
+    ) -> Term {
+        BIF_INSTRUCTION.store(instruction.addr(), Ordering::Relaxed);
+        crate::bif_table::bif_args::<1>(reg)[0]
     }
 
     #[test]
@@ -508,21 +514,18 @@ mod tests {
         let mut registers = arinsal_beamasm::SchedulerRegisters::default();
         registers.x_reg_array[0] = value;
         process.heap.set_force_gc(true);
-        let instruction = 0x1234_5678;
+        let instruction = ErtsCodePtr::from_addr(0x1234_5678);
 
         let result = super::beam_jit_call_bif(
             process.native_header(),
-            registers.x_reg_array.as_mut_ptr().cast(),
+            registers.x_reg_array.as_mut_ptr(),
             instruction,
             return_first_argument,
             1,
         );
 
-        similar_asserts::assert_eq!(BIF_INSTRUCTION.load(Ordering::Relaxed), instruction as u64);
-        similar_asserts::assert_eq!(
-            crate::native_hooks::from_raw(result).classify(),
-            arinsal_term::TermKind::Tuple
-        );
+        similar_asserts::assert_eq!(BIF_INSTRUCTION.load(Ordering::Relaxed), instruction.addr());
+        similar_asserts::assert_eq!(result.classify(), arinsal_term::TermKind::Tuple);
         // erl_gc.c:934 (garbage_collect): `FLAGS(p) &= ~F_FORCE_GC` once it collected.
         assert!(!process.heap.force_gc());
     }

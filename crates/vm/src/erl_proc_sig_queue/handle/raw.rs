@@ -72,7 +72,7 @@ impl ProcSigRpc {
         }
     }
 
-    pub(in crate::process) fn into_signal(self) -> MessageNode {
+    pub(crate) fn into_signal(self) -> MessageNode {
         let header = self.0.cast();
         std::mem::forget(self);
         MessageNode::host_node(
@@ -209,14 +209,14 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 sigtag::OP_ADJ_MSGQ => {
                     match sigtag::ty(tag) {
                         sigtag::TYPE_CLA => {
-                            crate::process::sig_queue::adj_msgq::handle_cla_exiting(
+                            crate::erl_proc_sig_queue::handle::adj_msgq::handle_cla_exiting(
                                 &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
                                 process.pid(),
                                 signal,
                             )
                         }
                         sigtag::TYPE_OFF_HEAP => {
-                            crate::process::sig_queue::adj_msgq::handle_move_msgq_off_heap_exiting(
+                            crate::erl_proc_sig_queue::handle::adj_msgq::handle_move_msgq_off_heap_exiting(
                                 &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
                                 signal,
                             )
@@ -236,7 +236,7 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                     continue;
                 }
                 sigtag::OP_IS_ALIVE => {
-                    crate::signals::alive_response(esdp, signal, false);
+                    crate::erl_proc_sig_queue::alive_response(esdp, signal, false);
                     continue;
                 }
                 sigtag::OP_DIST_SPAWN_REPLY => {
@@ -301,10 +301,10 @@ pub(crate) unsafe fn erts_proc_sig_handle_exit(
                 }
                 Signal::DistUnlink(op) => crate::dist::reply_dist_unlink_ack(&op),
                 Signal::ProcessInfo(request) => {
-                    crate::signals::reply_request_failure(esdp, &process, &request);
+                    crate::erl_proc_sig_queue::reply_request_failure(esdp, &process, &request);
                 }
                 Signal::GroupLeader(request) => {
-                    crate::signals::handle_group_leader(
+                    crate::erl_proc_sig_queue::handle_group_leader(
                         &mut crate::CP::bif_p(c_p.cast()),
                         esdp,
                         request,
@@ -516,15 +516,17 @@ pub(crate) unsafe fn handle_cont_signals(
                         (limit - cnt).max(min_adj_limit)
                     };
                     let adj_cnt = match sigtag::ty(tag) {
-                        sigtag::TYPE_CLA => crate::process::sig_queue::adj_msgq::handle_cla(
-                            &mut crate::CP::bif_p(c_p.cast()),
-                            next,
-                            signal,
-                            adj_limit,
-                            &mut delayed,
-                        ),
+                        sigtag::TYPE_CLA => {
+                            crate::erl_proc_sig_queue::handle::adj_msgq::handle_cla(
+                                &mut crate::CP::bif_p(c_p.cast()),
+                                next,
+                                signal,
+                                adj_limit,
+                                &mut delayed,
+                            )
+                        }
                         sigtag::TYPE_OFF_HEAP => {
-                            crate::process::sig_queue::adj_msgq::handle_move_msgq_off_heap(
+                            crate::erl_proc_sig_queue::handle::adj_msgq::handle_move_msgq_off_heap(
                                 &mut MessageQueue::new(&mut (*c_p).heap.abi.sig_qs),
                                 &(*c_p).heap.abi.state,
                                 next,
@@ -738,7 +740,7 @@ pub(crate) unsafe fn handle_cont_signals(
                 sigtag::OP_IS_ALIVE => {
                     let node = sig_cont(c_p).remove_nm_sig(signal, None);
                     crate::proc_create::raw::with_proc_sched_data(c_p, |esdp| {
-                        crate::signals::alive_response(esdp, node, true);
+                        crate::erl_proc_sig_queue::alive_response(esdp, node, true);
                     });
                     0
                 }
@@ -811,7 +813,7 @@ pub(crate) unsafe fn handle_cont_signals(
                                 let copy = |heap: &mut arinsal_term::message::FragmentMut<'_>| {
                                     arinsal_term::copy_struct(term, heap, words)
                                 };
-                                let node = if super::super::erts_try_alloc_message_on_heap(
+                                let node = if crate::erl_message::erts_try_alloc_message_on_heap(
                                     &*c_p, state, words,
                                 ) {
                                     let mut heap =

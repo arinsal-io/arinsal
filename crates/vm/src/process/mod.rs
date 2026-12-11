@@ -1,6 +1,6 @@
 //! Scheduler adapter and message envelopes for BEAM processes.
 
-use crate::{Config, Event, Pid, Scheduler, Signal};
+use crate::{Config, Event, Pid, Scheduler};
 use crate::{Process, Vm};
 
 /// erts' `Process *c_p`: the running VM process, with whole-struct provenance.
@@ -9,7 +9,7 @@ pub(crate) type CP<'a> = crate::CP<'a>;
 /// erts' `ErtsSchedulerData *esdp` of the VM: monomorphic over the VM process, as erts' is.
 // Port of erts/emulator/beam/erl_process.h:687 (struct ErtsSchedulerData_), OTP-29.1.1.
 pub(crate) type ErtsSchedulerData = crate::ErtsSchedulerData;
-use arinsal_term::{Atom, ProcessHeap, Term, TermBuilder, size_object};
+use arinsal_term::{ProcessHeap, Term, TermBuilder, size_object};
 use std::sync::atomic::Ordering;
 
 mod executor;
@@ -19,18 +19,18 @@ mod gc;
 mod gc_roots;
 #[cfg(test)]
 mod layout_tests;
-mod links;
+use crate::erl_proc_sig_queue::links;
 pub(crate) use links::{erts_proc_sig_send_unlink, erts_proc_sig_send_unlink_ack};
 pub(crate) mod max_heap;
-mod message;
+use crate::erl_message as message;
 mod message_queue;
-mod receive;
+use crate::erl_proc_sig_queue::receive;
 mod registers;
 mod runtime;
 pub(crate) mod schedule;
 mod send;
 pub(crate) use self::send::erts_enif_send_copy;
-pub(crate) mod sig_queue;
+use crate::erl_proc_sig_queue::handle as sig_queue;
 pub(crate) use sig_queue::{
     FlushSignals, RpcArg, erts_proc_sig_new_unlink_id, erts_proc_sig_send_rpc_request,
     erts_proc_sig_send_rpc_request_prio,

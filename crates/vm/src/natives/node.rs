@@ -5,7 +5,7 @@
 use crate::ErtsSchedulerData;
 use crate::natives::bif::{badarg_ext, erts_bif_prep_error, erts_bif_prep_trap_ret};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{Term, TermBuilder, atoms, exc, global_atoms, pflags};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms, exc, global_atoms, pflags};
 
 use crate::node_tables::{self, DeList};
 
@@ -13,25 +13,29 @@ use arinsal_term::exc::EXC_NOTALIVE;
 
 /// `erlang:halt/2`.
 // Port of erts/emulator/beam/bif.c:4309 (halt_2), OTP-29.1.1.
-pub(crate) extern "C" fn halt_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn halt_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [code, options] = crate::bif_table::bif_args::<2>(reg);
-    halt(p, code, options).word()
+    crate::native_hooks::from_raw(halt(p, code, options).word())
 }
 
 /// `erlang:nodes/0`: `nodes(visible)`.
 // Port of erts/emulator/beam/dist.c:6240 (nodes_0), OTP-29.1.1.
-pub(crate) extern "C" fn nodes_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn nodes_0(
+    c_p: *mut ProcessHeader,
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    nodes(p, Term::atom(arinsal_term::atoms::VISIBLE), None).word()
+    crate::native_hooks::from_raw(nodes(p, Term::atom(arinsal_term::atoms::VISIBLE), None).word())
 }
 
 /// `erlang:nodes/2`.
 // Port of erts/emulator/beam/dist.c (nodes_2), OTP-29.1.1.
-pub(crate) extern "C" fn nodes_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn nodes_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [types, options] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    nodes(p, types, Some(options)).word()
+    crate::native_hooks::from_raw(nodes(p, types, Some(options)).word())
 }
 
 fn setnode(
@@ -372,36 +376,50 @@ pub(crate) fn node_0_term() -> Term {
 
 /// `erlang:nodes/1`.
 // Port of erts/emulator/beam/dist.c:6245 (nodes_1), OTP-29.1.1.
-pub(crate) extern "C" fn nodes_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn nodes_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [types] = crate::bif_table::bif_args::<1>(reg);
-    nodes(p, types, None).word()
+    crate::native_hooks::from_raw(nodes(p, types, None).word())
 }
 
 /// `erlang:setnode/2`.
 // Port of erts/emulator/beam/dist.c:4978 (setnode_2), OTP-29.1.1.
-pub(crate) extern "C" fn setnode_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn setnode_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [name, creation] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    crate::erts_proc_sched_data(p, |p, esdp| setnode(p, esdp, name, creation))
-        .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
-        .word()
+    crate::native_hooks::from_raw(
+        crate::erts_proc_sched_data(p, |p, esdp| setnode(p, esdp, name, creation))
+            .expect("a BIF runs on a scheduler (erts_proc_sched_data asserts esdp)")
+            .word(),
+    )
 }
 
 /// `erlang:monitor_node/2`.
 // Port of erts/emulator/beam/dist.c:6665 (monitor_node_2), OTP-29.1.1.
-pub(crate) extern "C" fn monitor_node_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn monitor_node_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [node, flag] = crate::bif_table::bif_args::<2>(reg);
-    monitor_node(p, node, flag, Term::NIL).word()
+    crate::native_hooks::from_raw(monitor_node(p, node, flag, Term::NIL).word())
 }
 
 /// `erlang:monitor_node/3`.
 // Port of erts/emulator/beam/dist.c:6657 (monitor_node_3), OTP-29.1.1.
-pub(crate) extern "C" fn monitor_node_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn monitor_node_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [node, flag, options] = crate::bif_table::bif_args::<3>(reg);
-    monitor_node(p, node, flag, options).word()
+    crate::native_hooks::from_raw(monitor_node(p, node, flag, options).word())
 }
 
 fn halt(p: &mut crate::CP<'_>, code: Term, options: Term) -> Term {
@@ -644,13 +662,13 @@ caught(F) -> try F() of V -> {ok, V} catch error:R -> {error, R} end.
         };
         let expected = reference.call("erlang", "nodes", &[]);
         let mut process = crate::boot::test_empty_process();
-        let raw = super::nodes_0(
+        let result = super::nodes_0(
             std::ptr::from_mut::<crate::Process>(&mut process).cast(),
             std::ptr::null_mut(),
-            0,
+            arinsal_term::ErtsCodePtr::NULL,
         );
-        assert_ne!(raw, arinsal_term::THE_NON_VALUE);
-        let actual = arinsal_term::to_owned(crate::native_hooks::from_raw(raw)).unwrap();
+        assert_ne!(result, arinsal_term::Term::NON_VALUE);
+        let actual = arinsal_term::to_owned(result).unwrap();
         similar_asserts::assert_eq!(expected, CallResult::Ok(actual));
     }
 }

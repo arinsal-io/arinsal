@@ -630,14 +630,14 @@ impl ProcPtr {
 }
 
 impl<'a> CP<'a> {
-    /// `BIF_P`: the `c_p` native code passes to every BIF and runtime helper, the running
-    /// process whose main lock its scheduler holds for the call.
+    /// `BIF_P`: the process header in `ErtsBifFunc`, held live by the running scheduler's
+    /// MAIN lock or by its exclusive ownership of the dirty shadow or match pseudo process.
     // Port of erts/emulator/beam/bif.h:35 (BIF_P) and jit/arm/beam_asm.hpp
     // (emit_enter_runtime), OTP-29.1.1.
     #[inline(always)]
-    pub(crate) fn bif_p(c_p: *mut arinsal_beamasm::ProcessHeader) -> Self {
-        // SAFETY: native code passes the live, MAIN-locked process of the running scheduler,
-        // never null; `ProcessHeader` is at offset zero of the process.
+    pub(crate) fn bif_p(c_p: *mut arinsal_term::NativeAbi) -> Self {
+        // SAFETY: the caller passes a non-null header at offset zero of a live process.
+        // The scheduler holds MAIN or owns the private process for the duration of the call.
         let process = unsafe { NonNull::new_unchecked(c_p.cast()) };
         Self {
             p: ProcPtr { process },

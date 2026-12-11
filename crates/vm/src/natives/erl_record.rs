@@ -10,8 +10,8 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{Cons, Tuple, Tuple2, cons_at, proper_list_len};
 use arinsal_term::{
-    Atom, HeapAlloc, HeapReservation, Term, TermBuilder, TermKind, atoms, find_record_definition,
-    map1_at, record_map_pairs, tuple2_at,
+    Atom, ErtsCodePtr, HeapAlloc, HeapReservation, Term, TermBuilder, TermKind, atoms,
+    find_record_definition, map1_at, record_map_pairs, tuple2_at,
 };
 
 enum Fail {
@@ -57,16 +57,28 @@ pub(crate) fn field_id(p: &mut crate::CP<'_>, module: Atom, name: Atom, key: Ter
 
 /// `records:create/4`.
 // Port of erts/emulator/beam/erl_record.c (records_create_4), OTP-29.1.1.
-pub(crate) extern "C" fn records_create_4(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn records_create_4(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [module, name, fs, opts] = crate::bif_table::bif_args::<4>(reg);
     let (Some(module_atom), Some(name_atom)) = (module.as_atom(), name.as_atom()) else {
-        return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, name);
+        return crate::native_hooks::from_raw(bif_error_value(
+            c_p,
+            arinsal_term::exc::EXC_BADRECORD,
+            name,
+        ));
     };
     let Ok(options) = arinsal_maps::checked_map(opts) else {
-        return bif_error_value(c_p, arinsal_term::exc::EXC_BADMAP, opts);
+        return crate::native_hooks::from_raw(bif_error_value(
+            c_p,
+            arinsal_term::exc::EXC_BADMAP,
+            opts,
+        ));
     };
-    ret(c_p, create(p, module_atom, name_atom, fs, options))
+    crate::native_hooks::from_raw(ret(c_p, create(p, module_atom, name_atom, fs, options)))
 }
 
 // Port of erts/emulator/beam/erl_record.c (records_create_4), OTP-29.1.1.
@@ -110,10 +122,14 @@ fn create(
 
 /// `records:update/4`.
 // Port of erts/emulator/beam/erl_record.c (records_update_4), OTP-29.1.1.
-pub(crate) extern "C" fn records_update_4(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn records_update_4(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<4>(reg);
-    ret(c_p, update(p, &args))
+    crate::native_hooks::from_raw(ret(c_p, update(p, &args)))
 }
 
 fn update(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Result<Term, Fail> {
@@ -167,105 +183,119 @@ fn update(p: &mut crate::CP<'_>, args: &[Term; 4]) -> Result<Term, Fail> {
 
 /// `records:get/2`.
 // Port of erts/emulator/beam/erl_record.c (records_get_2), OTP-29.1.1.
-pub(crate) extern "C" fn records_get_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn records_get_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [key, record] = crate::bif_table::bif_args::<2>(reg);
     let Some(key_atom) = key.as_atom() else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let Some(record) = record.record_snapshot() else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let sorted_index = record
         .fields
         .iter()
         .filter(|field| field.0 < key_atom.0)
         .count();
-    if record.fields.contains(&key_atom) {
+    crate::native_hooks::from_raw(if record.fields.contains(&key_atom) {
         crate::native_hooks::raw(record.values[sorted_index])
     } else {
         bif_badarg(c_p)
-    }
+    })
 }
 
 /// `records:get_module/1`.
 // Port of erts/emulator/beam/erl_record.c (records_get_module_1), OTP-29.1.1.
 pub(crate) extern "C" fn records_get_module_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [record] = crate::bif_table::bif_args::<1>(reg);
-    match record.record_snapshot() {
+    crate::native_hooks::from_raw(match record.record_snapshot() {
         Some(record) => crate::native_hooks::raw(Term::atom(record.module)),
         None => bif_badarg(c_p),
-    }
+    })
 }
 
 /// `records:get_name/1`.
 // Port of erts/emulator/beam/erl_record.c (records_get_name_1), OTP-29.1.1.
 pub(crate) extern "C" fn records_get_name_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [record] = crate::bif_table::bif_args::<1>(reg);
-    match record.record_snapshot() {
+    crate::native_hooks::from_raw(match record.record_snapshot() {
         Some(record) => crate::native_hooks::raw(Term::atom(record.name)),
         None => bif_badarg(c_p),
-    }
+    })
 }
 
 /// `records:get_field_names/1`.
 // Port of erts/emulator/beam/erl_record.c (records_get_field_names_1), OTP-29.1.1.
 pub(crate) extern "C" fn records_get_field_names_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [record] = crate::bif_table::bif_args::<1>(reg);
     let Some(snapshot) = record.record_snapshot() else {
-        return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, record);
+        return crate::native_hooks::from_raw(bif_error_value(
+            c_p,
+            arinsal_term::exc::EXC_BADRECORD,
+            record,
+        ));
     };
     let hp = p.heap_mut().alloc_halloc(2 * snapshot.fields.len());
     let mut list = Term::NIL;
     for (index, key) in snapshot.fields.into_iter().rev().enumerate() {
         list = cons_at(hp.wrapping_add(2 * index), Term::atom(key), list);
     }
-    crate::native_hooks::raw(list)
+    crate::native_hooks::from_raw(crate::native_hooks::raw(list))
 }
 
 /// `records:is_exported/1`.
 // Port of erts/emulator/beam/erl_record.c (records_is_exported_1), OTP-29.1.1.
 pub(crate) extern "C" fn records_is_exported_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [record] = crate::bif_table::bif_args::<1>(reg);
     let Some(snapshot) = record.record_snapshot() else {
-        return bif_error_value(c_p, arinsal_term::exc::EXC_BADRECORD, record);
+        return crate::native_hooks::from_raw(bif_error_value(
+            c_p,
+            arinsal_term::exc::EXC_BADRECORD,
+            record,
+        ));
     };
-    crate::native_hooks::raw(Term::atom(if snapshot.is_exported {
-        atoms::TRUE
-    } else {
-        atoms::FALSE
-    }))
+    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(
+        if snapshot.is_exported {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        },
+    )))
 }
 
 /// `records:get_definition/2`.
 // Port of erts/emulator/beam/erl_record.c (records_get_definition_2), OTP-29.1.1.
 pub(crate) extern "C" fn records_get_definition_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [module, name] = crate::bif_table::bif_args::<2>(reg);
     let (Some(module), Some(name)) = (module.as_atom(), name.as_atom()) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    ret(c_p, definition(p, module, name))
+    crate::native_hooks::from_raw(ret(c_p, definition(p, module, name)))
 }
 
 // Port of erts/emulator/beam/erl_record.c (records_get_definition_2), OTP-29.1.1.

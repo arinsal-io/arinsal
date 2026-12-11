@@ -44,12 +44,12 @@ pub(crate) fn is_gc_desired_at(p: *const ProcessHeader, htop: *const u64, e: *co
 pub(crate) extern "C" fn erts_gc_after_bif_call_lhf(
     c_p: *mut ProcessHeader,
     live_hf_end: usize,
-    result: u64,
-    regs: *mut u64,
+    result: arinsal_term::Term,
+    regs: *mut arinsal_term::Term,
     arity: u64,
-) -> u64 {
+) -> arinsal_term::Term {
     let p = &mut crate::CP::bif_p(c_p);
-    let registers = crate::proc_create::raw::registers_at(regs);
+    let registers = crate::proc_create::raw::registers_at(regs.cast());
     crate::erl_gc::erts_gc_after_bif_call_lhf(
         p,
         live_hf_end,

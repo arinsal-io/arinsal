@@ -593,7 +593,7 @@ fn notify_links_monitors(
     }
     handle.with_drv_monitor_pdl(|| {
         for origin in origins {
-            crate::signals::erts_proc_sig_send_demonitor(None, id, false, origin);
+            crate::erl_proc_sig_queue::erts_proc_sig_send_demonitor(None, id, false, origin);
         }
         for target in targets {
             crate::process::erts_proc_sig_send_monitor_down(None, id, target, reason);

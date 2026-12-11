@@ -27,9 +27,10 @@ pub(super) fn list_to_tuple_body(
 #[inline(always)]
 pub(super) fn setelement_body(
     heap: &mut ProcessHeap,
-    reg: *const u64,
+    reg: *const arinsal_term::Term,
     on_badarg: impl FnOnce() -> u64,
 ) -> u64 {
+    let reg = reg.cast::<u64>();
     // SAFETY: `reg` points to the 3 live BIF argument words (`BIF_ALIST_3`), which are valid
     // Erlang terms (never header words, so `word & 1 == 0` iff boxed per `erl_term.h:203`).
     // When boxed with an arityval header (`header & 63 == 0`), `ptr = tuple - 2` points to

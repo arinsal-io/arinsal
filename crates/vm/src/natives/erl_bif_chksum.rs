@@ -10,7 +10,7 @@ use super::bif::{bif_badarg, erts_bif_prep_trap};
 use super::erl_bif_lists::bif_reds_left;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, TermKind, exc};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, TermKind, exc};
 
 mod raw;
 
@@ -302,12 +302,12 @@ fn zlib_sum(p: &mut crate::CP<'_>, adler: bool, seed: u32, data: Term, bif_numbe
     res_sum
 }
 
-fn zlib_1(p: &mut crate::CP<'_>, reg: *mut u64, adler: bool, bif_number: usize) -> Term {
+fn zlib_1(p: &mut crate::CP<'_>, reg: *mut Term, adler: bool, bif_number: usize) -> Term {
     let [data] = crate::bif_table::bif_args::<1>(reg);
     zlib_sum(p, adler, zlib_initial(adler), data, bif_number)
 }
 
-fn zlib_2(p: &mut crate::CP<'_>, reg: *mut u64, adler: bool, bif_number: usize) -> Term {
+fn zlib_2(p: &mut crate::CP<'_>, reg: *mut Term, adler: bool, bif_number: usize) -> Term {
     let [seed, data] = crate::bif_table::bif_args::<2>(reg);
     let Some(seed) = term_to_u32(seed) else {
         p.heap_mut().abi.exc.freason = exc::EXC_BADARG;
@@ -318,33 +318,49 @@ fn zlib_2(p: &mut crate::CP<'_>, reg: *mut u64, adler: bool, bif_number: usize) 
 
 /// `erlang:crc32/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_1), OTP-29.1.1.
-pub(crate) extern "C" fn crc32_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn crc32_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    zlib_1(p, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word()
+    crate::native_hooks::from_raw(
+        zlib_1(p, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word(),
+    )
 }
 
 /// `erlang:crc32/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_2), OTP-29.1.1.
-pub(crate) extern "C" fn crc32_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn crc32_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    zlib_2(p, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word()
+    crate::native_hooks::from_raw(
+        zlib_2(p, reg, false, crate::bif_table::BIF_ERLANG_CRC32_2).word(),
+    )
 }
 
 /// `erlang:adler32/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (adler32_1), OTP-29.1.1.
-pub(crate) extern "C" fn adler32_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn adler32_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    zlib_1(p, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word()
+    crate::native_hooks::from_raw(
+        zlib_1(p, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word(),
+    )
 }
 
 /// `erlang:adler32/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (adler32_2), OTP-29.1.1.
-pub(crate) extern "C" fn adler32_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn adler32_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    zlib_2(p, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word()
+    crate::native_hooks::from_raw(
+        zlib_2(p, reg, true, crate::bif_table::BIF_ERLANG_ADLER32_2).word(),
+    )
 }
 
-fn combine(c_p: *mut ProcessHeader, reg: *mut u64, adler: bool) -> u64 {
+fn combine(c_p: *mut ProcessHeader, reg: *mut Term, adler: bool) -> u64 {
     let [a, b, length] = crate::bif_table::bif_args::<3>(reg);
     let Some(a) = term_to_u32(a) else {
         return bif_badarg(c_p);
@@ -360,14 +376,22 @@ fn combine(c_p: *mut ProcessHeader, reg: *mut u64, adler: bool) -> u64 {
 
 /// `erlang:crc32_combine/3`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (crc32_combine_3), OTP-29.1.1.
-pub(crate) extern "C" fn crc32_combine_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    combine(c_p, reg, false)
+pub(crate) extern "C" fn crc32_combine_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(combine(c_p, reg, false))
 }
 
 /// `erlang:adler32_combine/3`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (adler32_combine_3), OTP-29.1.1.
-pub(crate) extern "C" fn adler32_combine_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    combine(c_p, reg, true)
+pub(crate) extern "C" fn adler32_combine_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(combine(c_p, reg, true))
 }
 
 /// `(4 * ERTS_BIF_REDS_LEFT(c_p)) & ~0x3f`: each reduction does one round of MD5 (4 bytes),
@@ -405,38 +429,50 @@ fn md5_run(p: &mut crate::CP<'_>, mut context: Md5State, data: Term) -> Term {
 
 /// `erlang:md5/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_1), OTP-29.1.1.
-pub(crate) extern "C" fn md5_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn md5_1(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [data] = crate::bif_table::bif_args::<1>(reg);
-    md5_run(p, Md5State::new(), data).word()
+    crate::native_hooks::from_raw(md5_run(p, Md5State::new(), data).word())
 }
 
 /// `erlang:md5_trap/2`, the hidden trap target of `md5_1`, installed by `erts_init_trap_export`
 /// (`chksum_md5_2_exp`). The context is always a binary of `sizeof(erts_md5_state)` bytes because
 /// only `md5_1` and this function trap to it.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_2), OTP-29.1.1.
-pub(crate) extern "C" fn md5_trap_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn md5_trap_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
     let Some(state) = md5_state_arg(context) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    md5_run(p, state, data).word()
+    crate::native_hooks::from_raw(md5_run(p, state, data).word())
 }
 
 /// `erlang:md5_init/0`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_init_0), OTP-29.1.1.
-pub(crate) extern "C" fn md5_init_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn md5_init_0(
+    c_p: *mut ProcessHeader,
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    binary(p, &Md5State::new().bytes()).word()
+    crate::native_hooks::from_raw(binary(p, &Md5State::new().bytes()).word())
 }
 
 /// `erlang:md5_update/2`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_update_2), OTP-29.1.1.
-pub(crate) extern "C" fn md5_update_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn md5_update_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [context, data] = crate::bif_table::bif_args::<2>(reg);
-    md5_update(p, context, data).word()
+    crate::native_hooks::from_raw(md5_update(p, context, data).word())
 }
 
 fn md5_update(p: &mut crate::CP<'_>, context: Term, data: Term) -> Term {
@@ -473,13 +509,17 @@ fn md5_update(p: &mut crate::CP<'_>, context: Term, data: Term) -> Term {
 
 /// `erlang:md5_final/1`.
 // Port of erts/emulator/beam/erl_bif_chksum.c (md5_final_1), OTP-29.1.1.
-pub(crate) extern "C" fn md5_final_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn md5_final_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [context] = crate::bif_table::bif_args::<1>(reg);
     let Some(state) = md5_state_arg(context) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    binary(p, &state.final_digest()).word()
+    crate::native_hooks::from_raw(binary(p, &state.final_digest()).word())
 }
 
 /// The 96-byte `erts_md5_state` copied between `md5_update/2` trap entries.

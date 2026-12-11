@@ -10,7 +10,9 @@ use crate::natives::bif::{erts_bif_prep_trap, erts_bif_prep_yield_return};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::erl_term::tuple_pair;
 use arinsal_term::raw::{Cons, Tuple, cons_at, proper_list_len, term_from_bits};
-use arinsal_term::{ExportEntry, HeapAlloc, ProcessHeapHandle, Term, TermBuilder, atoms};
+use arinsal_term::{
+    ErtsCodePtr, ExportEntry, HeapAlloc, ProcessHeapHandle, Term, TermBuilder, atoms,
+};
 
 static SPAWN_REQUEST_YIELD_EXPORT: crate::export::ExportStatic = crate::export::ExportStatic::new();
 
@@ -34,36 +36,36 @@ fn spawn_request_yield_export() -> &'static ExportEntry {
 // Port of erts/emulator/beam/dist.c:4559-4653 (dist_ctrl_get_data_1), OTP-29.1.1.
 pub(crate) extern "C" fn dist_ctrl_get_data_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle] = crate::bif_table::bif_args::<1>(reg);
-    crate::dist::get_data(p, handle).word()
+    crate::native_hooks::from_raw(crate::dist::get_data(p, handle).word())
 }
 
 /// `erlang:dist_ctrl_put_data/2` decodes and delivers a packet from the controller.
 // Port of erts/emulator/beam/dist.c:4333-4557 (dist_ctrl_put_data_2), OTP-29.1.1.
 pub(crate) extern "C" fn dist_ctrl_put_data_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [handle, data] = crate::bif_table::bif_args::<2>(reg);
-    crate::dist::put_data(p, handle, data).word()
+    crate::native_hooks::from_raw(crate::dist::put_data(p, handle, data).word())
 }
 
 /// `erts_internal:dist_spawn_request/4` validates options and sends the remote spawn request.
 // Port of erts/emulator/beam/dist.c:5827-6213 (erts_internal_dist_spawn_request_4), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_dist_spawn_request_4(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<4>(reg);
-    dist_spawn_request(p, &args).word()
+    crate::native_hooks::from_raw(dist_spawn_request(p, &args).word())
 }
 
 // Port of erts/emulator/beam/dist.c:5827-6213 (erts_internal_dist_spawn_request_4) and
@@ -448,7 +450,11 @@ fn dsig_send_spawn_request_ctl(
 }
 
 // Port of erts/emulator/beam/dist.c:5762 (spawn_request_yield_3), OTP-29.1.1.
-extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+extern "C" fn spawn_request_yield_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [state, result, tag] = crate::bif_table::bif_args::<3>(reg);
     let outcome = state
@@ -456,7 +462,7 @@ extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             crate::dist::dsend_continue(p, &mut ctx.0)
         })
         .expect("distributed spawn continuation carries its send context");
-    match outcome {
+    crate::native_hooks::from_raw(match outcome {
         DsigSendRes::Ok => {
             p.set_gc_enabled(true);
             result.word()
@@ -479,7 +485,7 @@ extern "C" fn spawn_request_yield_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: 
             send_spawn_error(p, tag, reference, Term::atom(atoms::SYSTEM_LIMIT), false);
             result.word()
         }
-    }
+    })
 }
 
 // Port of erts/emulator/beam/dist.c (spawn_request_yield_3 and

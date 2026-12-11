@@ -10,7 +10,8 @@ use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::{Cons, SubtractUnion, Tuple};
 use arinsal_term::{
-    MagicBin, MagicRef, Term, TermBuilder, atoms, exact_eq_after_word_mismatch, loose_eq,
+    ErtsCodePtr, MagicBin, MagicRef, Term, TermBuilder, atoms, exact_eq_after_word_mismatch,
+    loose_eq,
 };
 use std::cell::Cell;
 
@@ -82,20 +83,24 @@ const _: () = assert!(std::mem::size_of::<AppendContext>() == ERTS_APPEND_CONTEX
 
 /// `erlang:'++'/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (ebif_plusplus_2), OTP-29.1.1.
-pub(crate) extern "C" fn ebif_plusplus_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    append(c_p, reg, i, crate::bif_table::BIF_ERLANG_PLUSPLUS_2)
+pub(crate) extern "C" fn ebif_plusplus_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(append(c_p, reg, i, crate::bif_table::BIF_ERLANG_PLUSPLUS_2))
 }
 
 /// `erlang:append/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (append_2), OTP-29.1.1.
-pub(crate) extern "C" fn append_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    append(c_p, reg, i, crate::bif_table::BIF_ERLANG_APPEND_2)
+pub(crate) extern "C" fn append_2(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr) -> Term {
+    crate::native_hooks::from_raw(append(c_p, reg, i, crate::bif_table::BIF_ERLANG_APPEND_2))
 }
 
 /// `append` dispatch, stack context, trap resume, and `BIF_ERROR` handling.
 // Port of erts/emulator/beam/erl_bif_lists.c (append), OTP-29.1.1.
 #[inline(always)]
-fn append(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> u64 {
+fn append(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number: usize) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [lhs, rhs] = crate::bif_table::bif_args::<2>(reg);
     if lhs == Term::NIL {
@@ -128,8 +133,8 @@ fn append(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> 
 #[inline(never)]
 fn append_resume(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     lhs: Term,
     bif_number: usize,
@@ -168,7 +173,7 @@ fn append_resume(
 #[inline(never)]
 fn append_trap(
     _c_p: *mut ProcessHeader,
-    _i: u64,
+    _i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     context: &AppendContext,
     bif_number: usize,
@@ -325,14 +330,32 @@ fn lists_append_alloc(p: &mut crate::CP<'_>, context: &AppendContext) -> i32 {
 
 /// `erlang:'--'/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (ebif_minusminus_2), OTP-29.1.1.
-pub(crate) extern "C" fn ebif_minusminus_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    subtract(c_p, reg, i, crate::bif_table::BIF_ERLANG_MINUSMINUS_2)
+pub(crate) extern "C" fn ebif_minusminus_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(subtract(
+        c_p,
+        reg,
+        i,
+        crate::bif_table::BIF_ERLANG_MINUSMINUS_2,
+    ))
 }
 
 /// `erlang:subtract/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract_2), OTP-29.1.1.
-pub(crate) extern "C" fn subtract_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
-    subtract(c_p, reg, i, crate::bif_table::BIF_ERLANG_SUBTRACT_2)
+pub(crate) extern "C" fn subtract_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(subtract(
+        c_p,
+        reg,
+        i,
+        crate::bif_table::BIF_ERLANG_SUBTRACT_2,
+    ))
 }
 
 const SUBTRACT_LHS_THRESHOLD: usize = 16;
@@ -677,7 +700,7 @@ fn subtract_term_eq(left: Term, right: Term) -> bool {
 /// `subtract` dispatch, stack context, trap and `BIF_ERROR` handling.
 // Port of erts/emulator/beam/erl_bif_lists.c (subtract, subtract_start), OTP-29.1.1.
 #[inline(always)]
-fn subtract(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -> u64 {
+fn subtract(c_p: *mut ProcessHeader, reg: *mut Term, i: ErtsCodePtr, bif_number: usize) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     let [lhs, rhs] = crate::bif_table::bif_args::<2>(reg);
     if (is_list(lhs) || lhs == Term::NIL) && (is_list(rhs) || rhs == Term::NIL) {
@@ -711,8 +734,8 @@ fn subtract(c_p: *mut ProcessHeader, reg: *mut u64, i: u64, bif_number: usize) -
 #[inline(never)]
 fn subtract_resume(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     lhs: Term,
     bif_number: usize,
@@ -748,7 +771,7 @@ fn subtract_resume(
 #[inline(never)]
 fn subtract_trap(
     _c_p: *mut ProcessHeader,
-    _i: u64,
+    _i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     context: &SubtractContext,
     bif_number: usize,
@@ -764,14 +787,18 @@ fn subtract_trap(
 
 /// `lists:member/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_member_2), OTP-29.1.1.
-pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn lists_member_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [term, list] = crate::bif_table::bif_args::<2>(reg);
     if list == Term::NIL {
-        return crate::native_hooks::raw(Term::atom(atoms::FALSE));
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
     }
     if !is_list(list) {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     let reds_left = p.heap().abi.fcalls;
     let non_immed_key = !term.is_immed();
@@ -781,37 +808,43 @@ pub(crate) extern "C" fn lists_member_2(c_p: *mut ProcessHeader, reg: *mut u64, 
         max_iter -= 1;
         if max_iter < 0 {
             bump_all_reds(p);
-            return bif_trap_export(
+            return crate::native_hooks::from_raw(bif_trap_export(
                 p,
                 crate::bif_table::trap_export(crate::bif_table::BIF_LISTS_MEMBER_2),
                 &[term, list],
-            );
+            ));
         }
         let item = cell.head();
         if item == term || (non_immed_key && exact_eq_after_word_mismatch(item, term)) {
             bump_reds(p, reds_left - max_iter / MEMBER_PER_RED);
-            return crate::native_hooks::raw(Term::atom(atoms::TRUE));
+            return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(
+                atoms::TRUE,
+            )));
         }
         list = cell.tail();
     }
     bump_reds(p, reds_left - max_iter / MEMBER_PER_RED);
     if list != Term::NIL {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
-    crate::native_hooks::raw(Term::atom(atoms::FALSE))
+    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)))
 }
 
 /// `lists:reverse/2`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_reverse_2), OTP-29.1.1.
-pub(crate) extern "C" fn lists_reverse_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn lists_reverse_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [list, tail] = crate::bif_table::bif_args::<2>(reg);
     // Handle legal and illegal non-lists quickly.
     if list == Term::NIL {
-        return crate::native_hooks::raw(tail);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(tail));
     }
     if !is_list(list) {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     // Build the reversal on the unused part of the heap if possible, falling back to
     // lists_reverse_alloc when it runs out. Compute `HEAP_LIMIT` once for both the
@@ -820,9 +853,17 @@ pub(crate) extern "C" fn lists_reverse_2(c_p: *mut ProcessHeader, reg: *mut u64,
     let alloc_start = p.heap().abi.htop;
     let heap_limit = p.heap().heap_limit_addr() as *mut u64;
     if (heap_limit.addr().wrapping_sub(alloc_start.addr()) >> 3) > 8 {
-        return lists_reverse_onheap(c_p, i, p, alloc_start, heap_limit, list, tail);
+        return crate::native_hooks::from_raw(lists_reverse_onheap(
+            c_p,
+            i,
+            p,
+            alloc_start,
+            heap_limit,
+            list,
+            tail,
+        ));
     }
-    lists_reverse_alloc(c_p, i, p, list, tail)
+    crate::native_hooks::from_raw(lists_reverse_alloc(c_p, i, p, list, tail))
 }
 
 /// Reverse into `[HEAP_TOP, HEAP_LIMIT - 2)` for at most the cells the reductions allow.
@@ -830,7 +871,7 @@ pub(crate) extern "C" fn lists_reverse_2(c_p: *mut ProcessHeader, reg: *mut u64,
 #[inline(always)]
 fn lists_reverse_onheap(
     c_p: *mut ProcessHeader,
-    i: u64,
+    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     alloc_start: *mut u64,
     heap_limit: *mut u64,
@@ -858,7 +899,7 @@ fn lists_reverse_onheap(
 #[inline(never)]
 fn lists_reverse_onheap_rest(
     c_p: *mut ProcessHeader,
-    i: u64,
+    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     list: Term,
     tail: Term,
@@ -879,7 +920,7 @@ fn lists_reverse_onheap_rest(
 #[inline(never)]
 fn lists_reverse_alloc(
     c_p: *mut ProcessHeader,
-    i: u64,
+    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     list: Term,
     tail: Term,
@@ -904,7 +945,7 @@ fn lists_reverse_alloc(
 /// `BIF_TRAP2(&bif_trap_export[BIF_lists_reverse_2], c_p, list, tail)`.
 #[cold]
 #[inline(never)]
-fn lists_reverse_trap(c_p: *mut ProcessHeader, _i: u64, list: Term, tail: Term) -> u64 {
+fn lists_reverse_trap(c_p: *mut ProcessHeader, _i: ErtsCodePtr, list: Term, tail: Term) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     bif_trap_export(
         p,
@@ -915,36 +956,50 @@ fn lists_reverse_trap(c_p: *mut ProcessHeader, _i: u64, list: Term, tail: Term) 
 
 /// `lists:keymember/3`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_keymember_3), OTP-29.1.1.
-pub(crate) extern "C" fn lists_keymember_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn lists_keymember_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
     let result = keyfind(c_p, crate::bif_table::BIF_LISTS_KEYMEMBER_3, key, pos, list);
-    if Tuple::try_from(result).is_ok() {
+    crate::native_hooks::from_raw(if Tuple::try_from(result).is_ok() {
         Term::atom(atoms::TRUE).tagged_word()
     } else {
         result.tagged_word()
-    }
+    })
 }
 
 /// `lists:keysearch/3`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_keysearch_3), OTP-29.1.1.
-pub(crate) extern "C" fn lists_keysearch_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn lists_keysearch_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
     let result = keyfind(c_p, crate::bif_table::BIF_LISTS_KEYSEARCH_3, key, pos, list);
-    if Tuple::try_from(result).is_ok() {
+    crate::native_hooks::from_raw(if Tuple::try_from(result).is_ok() {
         let p = &mut crate::CP::bif_p(c_p);
         p.heap_mut()
             .halloc_tuple2(Term::atom(atoms::VALUE), result)
             .tagged_word()
     } else {
         result.tagged_word()
-    }
+    })
 }
 
 /// `lists:keyfind/3`.
 // Port of erts/emulator/beam/erl_bif_lists.c (lists_keyfind_3), OTP-29.1.1.
-pub(crate) extern "C" fn lists_keyfind_3(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn lists_keyfind_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [key, pos, list] = crate::bif_table::bif_args::<3>(reg);
-    keyfind(c_p, crate::bif_table::BIF_LISTS_KEYFIND_3, key, pos, list).tagged_word()
+    crate::native_hooks::from_raw(
+        keyfind(c_p, crate::bif_table::BIF_LISTS_KEYFIND_3, key, pos, list).tagged_word(),
+    )
 }
 
 // Port of erts/emulator/beam/erl_bif_lists.c:1302-1395 (keyfind), OTP-29.1.1.

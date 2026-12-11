@@ -7,7 +7,7 @@ use arinsal_arith::big;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::Cons;
-use arinsal_term::{Term, atoms};
+use arinsal_term::{ErtsCodePtr, Term, atoms};
 
 fn arith_freason(error: arinsal_arith::ArithError) -> u64 {
     match error {
@@ -51,10 +51,14 @@ macro_rules! arithmetic_bif {
     ($name:ident, $function:literal, $arity:literal, $operation:literal, $source:literal) => {
         #[doc = concat!("`erlang:", $function, "/", stringify!($arity), "`.")]
         #[doc = concat!("Port of erts/emulator/beam/erl_arith.c (", $source, "), OTP-29.1.1.")]
-        pub(crate) extern "C" fn $name(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+        pub(crate) extern "C" fn $name(
+            c_p: *mut ProcessHeader,
+            reg: *mut Term,
+            _i: arinsal_term::ErtsCodePtr,
+        ) -> Term {
             let p = &mut crate::CP::bif_p(c_p);
             let args = crate::bif_table::bif_args::<$arity>(reg);
-            run_arith(p, $operation, &args).word()
+            run_arith(p, $operation, &args)
         }
     };
 }
@@ -75,9 +79,13 @@ arithmetic_bif!(plus_1, "+", 1, "+1", "splus_1");
 
 /// `erlang:'*'/2`.
 // Port of erts/emulator/beam/erl_arith.c:117-120 (stimes_2), OTP-29.1.1.
-pub(crate) extern "C" fn mul_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn mul_2(c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [x, y] = crate::bif_table::bif_args::<2>(reg);
-    crate::erl_arith::erts_mixed_times(c_p, x.tagged_word(), y.tagged_word())
+    crate::native_hooks::from_raw(crate::erl_arith::erts_mixed_times(
+        c_p,
+        x.tagged_word(),
+        y.tagged_word(),
+    ))
 }
 
 /// `is_integer(x)`: a small or a bignum.
@@ -95,8 +103,8 @@ pub(crate) fn is_integer(x: Term) -> bool {
 #[inline(always)]
 fn integer_to_list<const N: usize>(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
+    reg: *mut Term,
+    i: ErtsCodePtr,
     num: Term,
     base: usize,
     bif_number: usize,
@@ -122,8 +130,8 @@ fn integer_to_list<const N: usize>(
 #[inline(never)]
 fn integer_to_list_big<const N: usize>(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
+    reg: *mut Term,
+    i: ErtsCodePtr,
     num: Term,
     base: usize,
     bif_number: usize,
@@ -168,12 +176,16 @@ fn integer_to_list_big<const N: usize>(
 
 /// `erlang:integer_to_list/1`.
 // Port of erts/emulator/beam/bif.c:3313-3339 (integer_to_list_1), OTP-29.1.1.
-pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn integer_to_list_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let [num] = crate::bif_table::bif_args::<1>(reg);
     if !is_integer(num) {
-        return super::bif::bif_badarg(c_p);
+        return crate::native_hooks::from_raw(super::bif::bif_badarg(c_p));
     }
-    integer_to_list::<1>(
+    crate::native_hooks::from_raw(integer_to_list::<1>(
         c_p,
         reg,
         i,
@@ -181,20 +193,24 @@ pub(crate) extern "C" fn integer_to_list_1(c_p: *mut ProcessHeader, reg: *mut u6
         10,
         crate::bif_table::BIF_INTEGER_TO_LIST_1,
         integer_to_list_1,
-    )
+    ))
 }
 
 /// `erlang:integer_to_list/2`.
 // Port of erts/emulator/beam/bif.c:3341-3375 (integer_to_list_2), OTP-29.1.1.
-pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn integer_to_list_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
     let Some(base) = base.as_small().filter(|_| is_integer(num)) else {
-        return super::bif::bif_badarg(c_p);
+        return crate::native_hooks::from_raw(super::bif::bif_badarg(c_p));
     };
     if !(2..=36).contains(&base) {
-        return super::bif::bif_badarg(c_p);
+        return crate::native_hooks::from_raw(super::bif::bif_badarg(c_p));
     }
-    integer_to_list::<2>(
+    crate::native_hooks::from_raw(integer_to_list::<2>(
         c_p,
         reg,
         i,
@@ -202,26 +218,30 @@ pub(crate) extern "C" fn integer_to_list_2(c_p: *mut ProcessHeader, reg: *mut u6
         base as usize,
         crate::bif_table::BIF_INTEGER_TO_LIST_2,
         integer_to_list_2,
-    )
+    ))
 }
 
 /// `erts_internal:list_to_integer/2`.
 // Port of erts/emulator/beam/big.c:4258 (erts_internal_list_to_integer_2), OTP-29.1.1.
-pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn list_to_integer_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mut list, base] = crate::bif_table::bif_args::<2>(reg);
     if list == Term::NIL {
-        return Term::atom(atoms::NO_INTEGER).word();
+        return crate::native_hooks::from_raw(Term::atom(atoms::NO_INTEGER).word());
     }
     let Ok(first) = Cons::try_from(list) else {
-        return Term::atom(atoms::NOT_A_LIST).word();
+        return crate::native_hooks::from_raw(Term::atom(atoms::NOT_A_LIST).word());
     };
     let Some(base) = base.as_small() else {
-        return Term::atom(atoms::BADARG).word();
+        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
     };
     let base = base as usize;
     if !(2..=36).contains(&base) {
-        return Term::atom(atoms::BADARG).word();
+        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
     }
 
     let (head, tail) = first.pair();
@@ -240,9 +260,11 @@ pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u6
         if ch != b'0' {
             if !big::c2int_is_valid_char(ch, base) {
                 if zeros == 0 {
-                    return Term::atom(atoms::NO_INTEGER).word();
+                    return crate::native_hooks::from_raw(Term::atom(atoms::NO_INTEGER).word());
                 }
-                return p.heap_mut().halloc_tuple2(Term::make_small(0), list).word();
+                return crate::native_hooks::from_raw(
+                    p.heap_mut().halloc_tuple2(Term::make_small(0), list).word(),
+                );
             }
             break;
         }
@@ -251,9 +273,11 @@ pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u6
     }
     let Ok(mut cons) = Cons::try_from(list) else {
         if zeros == 0 {
-            return Term::atom(atoms::NO_INTEGER).word();
+            return crate::native_hooks::from_raw(Term::atom(atoms::NO_INTEGER).word());
         }
-        return p.heap_mut().halloc_tuple2(Term::make_small(0), list).word();
+        return crate::native_hooks::from_raw(
+            p.heap_mut().halloc_tuple2(Term::make_small(0), list).word(),
+        );
     };
 
     let limit = big::digits_per_small(base);
@@ -277,34 +301,38 @@ pub(crate) extern "C" fn list_to_integer_2(c_p: *mut ProcessHeader, reg: *mut u6
         cons = next;
     }
     if digits == 0 {
-        return Term::atom(atoms::NO_INTEGER).word();
+        return crate::native_hooks::from_raw(Term::atom(atoms::NO_INTEGER).word());
     }
 
     if digits > limit {
-        return Term::atom(atoms::BIG).word();
+        return crate::native_hooks::from_raw(Term::atom(atoms::BIG).word());
     }
 
     let value = value as i64;
     let integer = Term::make_small(if negative { -value } else { value });
-    p.heap_mut().halloc_tuple2(integer, list).word()
+    crate::native_hooks::from_raw(p.heap_mut().halloc_tuple2(integer, list).word())
 }
 
 /// `erts_internal:binary_to_integer/2`.
 // Port of erts/emulator/beam/big.c:4231 (erts_internal_binary_to_integer_2), OTP-29.1.1.
 pub(crate) extern "C" fn binary_to_integer_2(
     _c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [input, base] = crate::bif_table::bif_args::<2>(reg);
     let Some(base) = base.as_small() else {
-        return Term::atom(atoms::BADARG).word();
+        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
     };
     let base = base as usize;
     if !(2..=36).contains(&base) {
-        return Term::atom(atoms::BADARG).word();
+        return crate::native_hooks::from_raw(Term::atom(atoms::BADARG).word());
     }
-    arinsal_term::erl_bits::with_aligned_bytes(input, |bytes| big::chars_to_integer(bytes, base))
+    crate::native_hooks::from_raw(
+        arinsal_term::erl_bits::with_aligned_bytes(input, |bytes| {
+            big::chars_to_integer(bytes, base)
+        })
         .unwrap_or(Term::atom(atoms::BADARG))
-        .word()
+        .word(),
+    )
 }

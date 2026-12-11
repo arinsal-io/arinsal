@@ -162,7 +162,7 @@ pub(crate) fn erts_proc_sig_send_sync_suspend(
         false,
         arinsal_term::message::sigtag::OP_SYNC_SUSPEND,
     ) {
-        crate::signals::elevate_sig_handling_prio(p.as_ptr(), target, None);
+        crate::erl_proc_sig_queue::elevate_sig_handling_prio(p.as_ptr(), target, None);
     } else {
         let from = Term::atom(arinsal_term::atoms::SYSTEM);
         let (_, reply) = prepare_sync_reply(
@@ -222,7 +222,7 @@ pub(crate) fn resume_remote(p: &mut crate::CP<'_>, target: Pid) -> Option<()> {
             .monitors_mut()
             .remove_suspend(target.into())
             .expect("retiring suspend origin half");
-        crate::signals::erts_proc_sig_send_demonitor(
+        crate::erl_proc_sig_queue::erts_proc_sig_send_demonitor(
             Some(p.process()),
             p.pid().into(),
             false,

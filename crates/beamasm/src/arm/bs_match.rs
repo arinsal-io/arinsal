@@ -140,7 +140,12 @@ impl BeamModuleAssembler {
             });
             self.code.b_cond(Cond::Ne, fail_label);
         }
-        self.emit_gc_test_preserve(ERL_SUB_BITS_SIZE, live, src, ARG2);
+        self.emit_gc_test_preserve(
+            crate::common::args::ArgWord::new(u64::from(ERL_SUB_BITS_SIZE)),
+            crate::common::args::ArgWord::new(u64::from(live)),
+            src.r#as(),
+            ARG2,
+        );
         emit_bs_runtime_call(
             self,
             addr(crate::raw::erts_bs_start_match_3 as *const ()),
@@ -480,7 +485,12 @@ impl BeamModuleAssembler {
         self.code
             .emit(|e| e.str_uoff(FIELD_BITS, Gpr::x(19), tmp_mem));
         self.mov_arg_to_reg(ARG4, ctx);
-        self.emit_gc_test_preserve(heap_need, live, ctx, ARG4);
+        self.emit_gc_test_preserve(
+            crate::common::args::ArgWord::new(u64::from(heap_need)),
+            crate::common::args::ArgWord::new(u64::from(live)),
+            ctx.r#as(),
+            ARG4,
+        );
         self.code.emit(|e| {
             e.and_imm(ARG3, ARG4, !7)?;
             e.ldr_uoff(ARG2, Gpr::x(19), tmp_mem)
@@ -523,7 +533,12 @@ impl BeamModuleAssembler {
             self.code.b_cond(Cond::Ne, fail_label);
         }
         self.mov_arg_to_reg(ARG1, ctx);
-        self.emit_gc_test_preserve(BUILD_SUB_BITSTRING_HEAP_NEED, live, ctx, ARG1);
+        self.emit_gc_test_preserve(
+            crate::common::args::ArgWord::new(u64::from(BUILD_SUB_BITSTRING_HEAP_NEED)),
+            crate::common::args::ArgWord::new(u64::from(live)),
+            ctx.r#as(),
+            ARG1,
+        );
         self.code.emit(|e| {
             e.and_imm(CTX, ARG1, !7)?;
             e.ldp(ARG3, ARG4, CTX, 16)?;
@@ -588,7 +603,12 @@ impl BeamModuleAssembler {
     pub fn emit_bs_get_tail(&mut self, ctx: ArgVal, dst: ArgVal, live: ArgVal) {
         let live = live.val as u32;
         self.mov_arg_to_reg(ARG1, ctx);
-        self.emit_gc_test_preserve(BUILD_SUB_BITSTRING_HEAP_NEED, live, ctx, ARG1);
+        self.emit_gc_test_preserve(
+            crate::common::args::ArgWord::new(u64::from(BUILD_SUB_BITSTRING_HEAP_NEED)),
+            crate::common::args::ArgWord::new(u64::from(live)),
+            ctx.r#as(),
+            ARG1,
+        );
         self.fragment_call(self.ga(GlobalLabels::BsGetTailShared));
         self.store_register(dst, ARG1)
     }
@@ -723,7 +743,12 @@ impl BeamModuleAssembler {
         let (fail, live, flags) = (fail.val as u32, live.val as u32, flags.val as u32);
         let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
         self.mov_arg_to_reg(ARG4, ctx);
-        self.emit_gc_test_preserve(FLOAT_SIZE_OBJECT, live, ctx, ARG4);
+        self.emit_gc_test_preserve(
+            crate::common::args::ArgWord::new(u64::from(FLOAT_SIZE_OBJECT)),
+            crate::common::args::ArgWord::new(u64::from(live)),
+            ctx.r#as(),
+            ARG4,
+        );
         if !self.emit_bs_field_size(bits, flags >> 3, fail_label) {
             return;
         }

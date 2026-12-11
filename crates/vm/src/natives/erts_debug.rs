@@ -19,7 +19,8 @@ use crate::{Pid, SchedulerType};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ErtsSignalPrivQueues;
 use arinsal_term::{
-    HeapReservation, ProcessHeap, ProcessHeapHandle, Term, TermBuilder, atoms, copy_term,
+    ErtsCodePtr, HeapReservation, ProcessHeap, ProcessHeapHandle, Term, TermBuilder, atoms,
+    copy_term,
     exc::{EXC_BADARG, EXC_SYSTEM_LIMIT, EXC_UNDEF},
     global_atoms,
 };
@@ -545,17 +546,23 @@ fn dirty_test_error(c_p: *mut ProcessHeader, reason: &'static str) -> u64 {
 
 /// erts_debug:dirty/3 executes on a normal scheduler.
 // Port of erts/emulator/beam/beam_debug.c:1190 (erts_debug_dirty_3), OTP-29.1.1.
-pub(crate) extern "C" fn erts_debug_dirty_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn erts_debug_dirty_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let [kind, arg1, arg2] = crate::bif_table::bif_args::<3>(reg);
     let mfa = crate::bif_table::trap_export(crate::bif_table::BIF_ERTS_DEBUG_DIRTY_3).mfa();
     let (sched_type, bif, function): (_, crate::bif_table::Bif, _) = match arg_name(kind) {
-        Some("normal") => return dirty_test(c_p, "normal", arg1, arg2, i),
+        Some("normal") => {
+            return crate::native_hooks::from_raw(dirty_test(c_p, "normal", arg1, arg2, i));
+        }
         Some("dirty_cpu") => (SchedulerType::DirtyCpu, erts_debug_dirty_cpu_2, "dirty_cpu"),
         Some("dirty_io") => (SchedulerType::DirtyIo, erts_debug_dirty_io_2, "dirty_io"),
-        _ => return crate::natives::bif::bif_badarg(c_p),
+        _ => return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p)),
     };
     let argv = [arg1, arg2];
-    crate::natives::bif::erts_schedule_bif(
+    crate::native_hooks::from_raw(crate::natives::bif::erts_schedule_bif(
         c_p,
         argv.as_ptr(),
         i,
@@ -565,34 +572,40 @@ pub(crate) extern "C" fn erts_debug_dirty_3(c_p: *mut ProcessHeader, reg: *mut u
         crate::atom_cache::put("erts_debug"),
         crate::atom_cache::put(function),
         2,
-    )
+    ))
 }
 
 /// `erts_debug:dirty_cpu/2`.
 // Port of erts/emulator/beam/beam_debug.c:1371 (erts_debug_dirty_cpu_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_debug_dirty_cpu_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
-    dirty_test(c_p, "dirty_cpu", arg1, arg2, i)
+    crate::native_hooks::from_raw(dirty_test(c_p, "dirty_cpu", arg1, arg2, i))
 }
 
 /// `erts_debug:dirty_io/2`.
 // Port of erts/emulator/beam/beam_debug.c:1377 (erts_debug_dirty_io_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_debug_dirty_io_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
-    dirty_test(c_p, "dirty_io", arg1, arg2, i)
+    crate::native_hooks::from_raw(dirty_test(c_p, "dirty_io", arg1, arg2, i))
 }
 
 /// Port of erts/emulator/beam/beam_debug.c:1230 (dirty_test), OTP-29.1.1. `c_p` is the process
 /// on a normal scheduler, the dirty shadow process on a dirty one.
-fn dirty_test(c_p: *mut ProcessHeader, kind: &'static str, arg1: Term, arg2: Term, i: u64) -> u64 {
+fn dirty_test(
+    c_p: *mut ProcessHeader,
+    kind: &'static str,
+    arg1: Term,
+    arg2: Term,
+    i: ErtsCodePtr,
+) -> u64 {
     let p = &mut crate::CP::bif_p(c_p);
     if arg_name(arg1) == Some("reschedule") {
         // Reschedule operation after decrement of two until we reach zero. Switch between
@@ -673,24 +686,28 @@ fn dirty_test(c_p: *mut ProcessHeader, kind: &'static str, arg1: Term, arg2: Ter
 
 /// `erts_debug:flat_size/1`.
 // Port of erts/emulator/beam/beam_debug.c (erts_debug_flat_size_1), OTP-29.1.1.
-pub(crate) extern "C" fn flat_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn flat_size_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
-    crate::native_hooks::raw(
+    crate::native_hooks::from_raw(crate::native_hooks::raw(
         TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
             .int_from_u64(arinsal_term::flat_size(term) as u64),
-    )
+    ))
 }
 
 /// `erts_debug:same/2`.
 // Port of erts/emulator/beam/beam_debug.c (erts_debug_same_2), OTP-29.1.1.
-pub(crate) extern "C" fn same_2(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn same_2(_c_p: *mut ProcessHeader, reg: *mut Term, _i: ErtsCodePtr) -> Term {
     let [left, right] = crate::bif_table::bif_args::<2>(reg);
-    crate::native_hooks::raw(Term::atom(if left == right {
+    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(if left == right {
         arinsal_term::atoms::TRUE
     } else {
         arinsal_term::atoms::FALSE
-    }))
+    })))
 }
 
 /// Schedule a yielding allocation-histogram scan (`erts_alcu_gather_alloc_histograms`).

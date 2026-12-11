@@ -4,7 +4,7 @@
 use crate::{ErtsSchedulerData, ProcRef};
 use crate::{Process, process::Message};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{HeapAlloc, MAX_SMALL, THE_NON_VALUE, Term, TermBuilder, atoms, exc};
+use arinsal_term::{HeapAlloc, MAX_SMALL, Term, TermBuilder, atoms, exc};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod raw;
@@ -153,10 +153,10 @@ fn build_gc_info_reply(
 pub(crate) fn erts_gc_after_bif_call_lhf(
     p: &mut crate::CP<'_>,
     live_hf_end: usize,
-    result: u64,
+    result: Term,
     regs: &mut [Term],
     arity: usize,
-) -> u64 {
+) -> Term {
     let live_hf_end = if p.heap().abi.mbuf.is_empty() {
         arinsal_term::raw::INVALID_HFRAG_PTR
     } else {
@@ -167,12 +167,12 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
     // on the first trap.
     let gc_disabled = !p.heap().gc_enabled();
     if p.process().hibernate_sched() || gc_disabled {
-        if gc_disabled && result == THE_NON_VALUE && p.heap().abi.exc.freason == exc::TRAP {
+        if gc_disabled && result == Term::NON_VALUE && p.heap().abi.exc.freason == exc::TRAP {
             p.heap_mut().save_live_frags_mark(live_hf_end);
         }
         return result;
     }
-    let (stats, result) = if result == THE_NON_VALUE {
+    let (stats, result) = if result == Term::NON_VALUE {
         let live = if p.heap().abi.exc.freason == exc::TRAP {
             usize::from(p.heap().abi.arity)
         } else {
@@ -180,15 +180,15 @@ pub(crate) fn erts_gc_after_bif_call_lhf(
         };
         (
             p.collect_heap_roots_objv(live_hf_end, &mut regs[..live], &mut [], 0),
-            THE_NON_VALUE,
+            Term::NON_VALUE,
         )
     } else {
-        let mut val = [crate::native_hooks::from_raw(result)];
+        let mut val = [result];
         let stats = p.collect_heap_roots_objv(live_hf_end, &mut [], &mut val, 0);
         let result = if p.process().erts_c_p_state_exiting() {
-            THE_NON_VALUE
+            Term::NON_VALUE
         } else {
-            crate::native_hooks::raw(val[0])
+            val[0]
         };
         (stats, result)
     };
@@ -234,7 +234,7 @@ mod tests {
             .heap
             .set_flag(arinsal_term::pflags::F_DELAY_GC, true);
         process.heap.abi.fcalls = 37;
-        let result = Term::atom(atoms::OK).tagged_word();
+        let result = Term::atom(atoms::OK);
         similar_asserts::assert_eq!(
             erts_gc_after_bif_call_lhf(&mut process.c_p(), 0, result, &mut [], 0),
             result

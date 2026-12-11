@@ -46,9 +46,11 @@ mod erl_init;
 #[cfg(debug_assertions)]
 mod erl_lock_check;
 mod erl_map;
+mod erl_message;
 mod erl_nfunc_sched;
 mod erl_osenv;
 mod erl_printf;
+mod erl_proc_sig_queue;
 #[doc(hidden)]
 pub mod erl_process;
 mod erl_sys_common_misc;

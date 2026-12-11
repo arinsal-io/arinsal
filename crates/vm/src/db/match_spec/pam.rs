@@ -395,7 +395,7 @@ fn run_program(
                 }
                 dmc::MATCH_CALL0 => {
                     let bif = super::raw::guard_entry(operand!());
-                    let mut bif_args = [0u64; 3];
+                    let mut bif_args = [Term::NON_VALUE; 3];
                     let value = bif_result!(super::raw::call_bif(
                         bif,
                         build_proc!(),
@@ -408,16 +408,16 @@ fn run_program(
                     let value = bif_result!(super::raw::call_bif(
                         bif,
                         build_proc!(),
-                        esp.wrapping_sub(1)
+                        esp.wrapping_sub(1).cast()
                     ));
                     *top_esp!() = value;
                 }
                 dmc::MATCH_CALL2 => {
                     let bif = super::raw::guard_entry(operand!());
                     let mut bif_args = [
-                        super::raw::bif_arg_at(esp.wrapping_sub(1)).word(),
-                        super::raw::bif_arg_at(esp.wrapping_sub(2)).word(),
-                        0,
+                        super::raw::bif_arg_at(esp.wrapping_sub(1)),
+                        super::raw::bif_arg_at(esp.wrapping_sub(2)),
+                        Term::NON_VALUE,
                     ];
                     let value = bif_result!(super::raw::call_bif(
                         bif,
@@ -430,9 +430,9 @@ fn run_program(
                 dmc::MATCH_CALL3 => {
                     let bif = super::raw::guard_entry(operand!());
                     let mut bif_args = [
-                        super::raw::bif_arg_at(esp.wrapping_sub(1)).word(),
-                        super::raw::bif_arg_at(esp.wrapping_sub(2)).word(),
-                        super::raw::bif_arg_at(esp.wrapping_sub(3)).word(),
+                        super::raw::bif_arg_at(esp.wrapping_sub(1)),
+                        super::raw::bif_arg_at(esp.wrapping_sub(2)),
+                        super::raw::bif_arg_at(esp.wrapping_sub(3)),
                     ];
                     let value = bif_result!(super::raw::call_bif(
                         bif,

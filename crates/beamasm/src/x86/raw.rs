@@ -76,10 +76,10 @@ unsafe extern "C" {
     pub safe fn erts_gc_after_bif_call_lhf(
         c_p: *mut crate::ProcessHeader,
         live_hf_end: usize,
-        result: u64,
-        regs: *mut u64,
+        result: arinsal_term::Term,
+        regs: *mut arinsal_term::Term,
         arity: u64,
-    ) -> u64;
+    ) -> arinsal_term::Term;
 }
 const _: crate::common::beam_jit_common_hpp::ErtsGcAfterBifCallLhfFn = erts_gc_after_bif_call_lhf;
 
@@ -384,11 +384,11 @@ unsafe extern "C" {
     /// `Eterm beam_jit_call_bif(Process *, Eterm *, ErtsCodePtr, ErtsBifFunc, Uint)`.
     pub safe fn beam_jit_call_bif(
         c_p: *mut crate::ProcessHeader,
-        registers: *mut u64,
-        instruction: usize,
+        registers: *mut arinsal_term::Term,
+        instruction: arinsal_term::ErtsCodePtr,
         function: crate::common::beam_jit_common_hpp::ErtsBifFunc,
         arity: usize,
-    ) -> u64;
+    ) -> arinsal_term::Term;
     /// `Eterm beam_jit_call_nif(Process *, ErtsCodePtr, Eterm *, BeamJitNifF *, erl_module_nif *)`.
     pub safe fn beam_jit_call_nif(
         c_p: *mut crate::ProcessHeader,

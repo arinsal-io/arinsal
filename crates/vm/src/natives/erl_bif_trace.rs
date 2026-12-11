@@ -22,7 +22,9 @@ use crate::trace_bp::{self, BpFunction, BreakOp, TimemSnapshot};
 use crate::{Pid, ProcRef};
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::Cons;
-use arinsal_term::{Atom, ErtsCodeMfa, HeapAlloc, MagicBin, Term, TermBuilder, TermKind, atoms};
+use arinsal_term::{
+    Atom, ErtsCodeMfa, ErtsCodePtr, HeapAlloc, MagicBin, Term, TermBuilder, TermKind, atoms,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "erl_bif_trace/raw.rs"]
@@ -88,15 +90,17 @@ pub(crate) static ERTS_TRACE_CLEANER: crate::erl_process::ProcStatic =
 // Port of erts/emulator/beam/erl_bif_trace.c:605 (erts_trace_cleaner_check_0), OTP-29.1.1.
 pub(crate) extern "C" fn erts_trace_cleaner_check_0(
     _c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    Term::atom(if crate::trace::trace_cleaner_check() {
-        atoms::TRUE
-    } else {
-        atoms::FALSE
-    })
-    .word()
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(
+        Term::atom(if crate::trace::trace_cleaner_check() {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        })
+        .word(),
+    )
 }
 
 /// `erts_trace_cleaner:send_trace_clean_signal/1`.
@@ -104,9 +108,9 @@ pub(crate) extern "C" fn erts_trace_cleaner_check_0(
 // (erts_trace_cleaner_send_trace_clean_signal_1), OTP-29.1.1.
 pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [to] = bif_args::<1>(reg);
     let pid = crate::CP::bif_p(c_p.cast()).proc_ptr().pid();
     if ERTS_TRACE_CLEANER
@@ -115,7 +119,10 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
         .pid()
         != pid
     {
-        return crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_NOTSUP);
+        return crate::native_hooks::from_raw(crate::natives::bif::bif_error(
+            c_p,
+            arinsal_term::exc::EXC_NOTSUP,
+        ));
     }
     if let Some(pid) = Pid::from_term(to) {
         let sent = crate::process::erts_proc_sig_send_rpc_request(
@@ -126,16 +133,23 @@ pub(crate) extern "C" fn erts_trace_cleaner_send_trace_clean_signal_1(
             None,
         )
         .is_some();
-        return crate::native_hooks::raw(Term::atom(if sent { atoms::TRUE } else { atoms::FALSE }));
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(if sent {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        })));
     }
     if to.is_port() {
         // erl_bif_trace.c:665: erts_id2port_sflgs(.., ERTS_PORT_SFLGS_INVALID_LOOKUP).
         crate::port::erts_port().id2port_sflgs(to, crate::drv::SFLGS_INVALID_LOOKUP, |port| {
             crate::trace::delete_unalive_port_refs(&port)
         });
-        return crate::native_hooks::raw(Term::atom(atoms::FALSE));
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
     }
-    crate::natives::bif::bif_error(c_p, arinsal_term::exc::EXC_BADARG)
+    crate::native_hooks::from_raw(crate::natives::bif::bif_error(
+        c_p,
+        arinsal_term::exc::EXC_BADARG,
+    ))
 }
 
 /// `BIF_ERROR(BIF_P, BADARG)` of a BIF helper: `THE_NON_VALUE` with `freason = BADARG`.
@@ -159,12 +173,12 @@ fn make_tuple(p: &mut crate::CP<'_>, values: &[Term]) -> Term {
 // OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_trace_session_create_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [name, tracer, options] = bif_args::<3>(reg);
-    trace_session_create(p, name, tracer, options).word()
+    crate::native_hooks::from_raw(trace_session_create(p, name, tracer, options).word())
 }
 
 /// `erts_internal:trace_session_destroy/1`.
@@ -172,42 +186,49 @@ pub(crate) extern "C" fn erts_internal_trace_session_create_3(
 // OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_trace_session_destroy_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = bif_args::<1>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return erts_bif_prep_yield(
+        return crate::native_hooks::from_raw(erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_SESSION_DESTROY_1),
             &args,
-        );
+        ));
     }
     let Some(session) = crate::trace::term_to_session(args[0], true) else {
         release_code_mod_permission();
-        return bif_badarg_with_cause(c_p, Term::atom(atoms::BADOPT));
+        return crate::native_hooks::from_raw(bif_badarg_with_cause(
+            c_p,
+            Term::atom(atoms::BADOPT),
+        ));
     };
     if !crate::trace::begin_destroy_session(session.get()) {
         release_code_mod_permission();
-        return crate::native_hooks::raw(Term::atom(atoms::FALSE));
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::FALSE)));
     }
     let finish = prepare_clear_all_trace_pattern(session);
     start_smp_bp_finisher(p.proc_ptr(), finish);
-    erts_bif_yield_return(p, Term::atom(atoms::TRUE))
+    crate::native_hooks::from_raw(erts_bif_yield_return(p, Term::atom(atoms::TRUE)))
 }
 
 /// `erlang:trace_info/2`.
 // Port of erts/emulator/beam/erl_bif_trace.c:1386 (trace_info_2), OTP-29.1.1.
-pub(crate) extern "C" fn trace_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn trace_info_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [spec, item] = bif_args::<2>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return erts_bif_prep_yield(
+        return crate::native_hooks::from_raw(erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERLANG_TRACE_INFO_2),
             &args,
-        );
+        ));
     }
     let session = default_session();
     let mut continued = false;
@@ -215,31 +236,34 @@ pub(crate) extern "C" fn trace_info_2(c_p: *mut ProcessHeader, reg: *mut u64, _i
     if !continued {
         release_code_mod_permission();
     }
-    result.word()
+    crate::native_hooks::from_raw(result.word())
 }
 
 /// `erts_internal:trace_info/3`.
 // Port of erts/emulator/beam/erl_bif_trace.c:1407 (erts_internal_trace_info_3), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_trace_info_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [session, spec, item] = bif_args::<3>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return erts_bif_prep_yield(
+        return crate::native_hooks::from_raw(erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_INFO_3),
             &args,
-        );
+        ));
     }
     let session = if session == Term::atom(atoms::ANY) {
         None
     } else {
         let Some(session) = live_session(session) else {
             release_code_mod_permission();
-            return bif_badarg_with_cause(c_p, Term::atom(atoms::SESSION));
+            return crate::native_hooks::from_raw(bif_badarg_with_cause(
+                c_p,
+                Term::atom(atoms::SESSION),
+            ));
         };
         Some(session)
     };
@@ -248,98 +272,104 @@ pub(crate) extern "C" fn erts_internal_trace_info_3(
     if !continued {
         release_code_mod_permission();
     }
-    result.word()
+    crate::native_hooks::from_raw(result.word())
 }
 
 /// `erts_internal:trace/3` seizes code-modification permission or traps to this export.
 // Port of erts/emulator/beam/erl_bif_trace.c:889-896 (erts_internal_trace_3), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_trace_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [spec, how, flags] = bif_args::<3>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return erts_bif_prep_yield(
+        return crate::native_hooks::from_raw(erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_3),
             &args,
-        );
+        ));
     }
     let session = default_session();
     let result = trace(p, &session, spec, how, flags);
     release_code_mod_permission();
-    result.word()
+    crate::native_hooks::from_raw(result.word())
 }
 
 /// `erts_internal:trace/4` resolves its session after acquiring code-modification permission.
 // Port of erts/emulator/beam/erl_bif_trace.c:899-918 (erts_internal_trace_4), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_trace_4(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [session, spec, how, flags] = bif_args::<4>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return erts_bif_prep_yield(
+        return crate::native_hooks::from_raw(erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_4),
             &args,
-        );
+        ));
     }
     let Some(session) = live_session(session) else {
         release_code_mod_permission();
-        return bif_badarg_with_cause(c_p, Term::atom(atoms::SESSION));
+        return crate::native_hooks::from_raw(bif_badarg_with_cause(
+            c_p,
+            Term::atom(atoms::SESSION),
+        ));
     };
     let result = trace(p, &session, spec, how, flags);
     release_code_mod_permission();
-    result.word()
+    crate::native_hooks::from_raw(result.word())
 }
 
 /// `erts_internal:trace_pattern/3` seizes code-modification permission or traps to this export.
 // Port of erts/emulator/beam/erl_bif_trace.c:303-311 (erts_internal_trace_pattern_3), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_trace_pattern_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [spec, pattern, flags] = bif_args::<3>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return erts_bif_prep_yield(
+        return crate::native_hooks::from_raw(erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_PATTERN_3),
             &args,
-        );
+        ));
     }
     let session = default_session();
-    trace_pattern(p, session, spec, pattern, flags).word()
+    crate::native_hooks::from_raw(trace_pattern(p, session, spec, pattern, flags).word())
 }
 
 /// `erts_internal:trace_pattern/4` releases permission on an invalid session.
 // Port of erts/emulator/beam/erl_bif_trace.c:315-331 (erts_internal_trace_pattern_4), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_trace_pattern_4(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args @ [session, spec, pattern, flags] = bif_args::<4>(reg);
     if !try_seize_code_mod_permission(p.proc_ptr()) {
-        return erts_bif_prep_yield(
+        return crate::native_hooks::from_raw(erts_bif_prep_yield(
             p,
             bif_table::trap_export(bif_table::BIF_ERTS_INTERNAL_TRACE_PATTERN_4),
             &args,
-        );
+        ));
     }
     let Some(session) = live_session(session) else {
         release_code_mod_permission();
-        return bif_badarg_with_cause(c_p, Term::atom(atoms::SESSION));
+        return crate::native_hooks::from_raw(bif_badarg_with_cause(
+            c_p,
+            Term::atom(atoms::SESSION),
+        ));
     };
     let result = trace_pattern(p, session, spec, pattern, flags);
-    result.word()
+    crate::native_hooks::from_raw(result.word())
 }
 
 // Port of erts/emulator/beam/bif.h (ERTS_BIF_PREP_YIELD1..4), OTP-29.1.1.
@@ -656,7 +686,11 @@ fn trace_info_finisher(_data: *mut ()) {
 }
 
 // Port of erts/emulator/beam/erl_bif_trace.c:2103 (bif_trace_info_finish_trap), OTP-29.1.1.
-extern "C" fn bif_trace_info_finish_trap(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+extern "C" fn bif_trace_info_finish_trap(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = bif_args::<1>(reg);
     let state = TRACE_INFO_STATE
@@ -681,107 +715,137 @@ extern "C" fn bif_trace_info_finish_trap(c_p: *mut ProcessHeader, reg: *mut u64,
     })
     .expect("the private trap has its magic reference");
     release_code_mod_permission();
-    result.word()
+    crate::native_hooks::from_raw(result.word())
 }
 
 /// `erlang:seq_trace/2`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3025 (seq_trace_2), OTP-29.1.1.
-pub(crate) extern "C" fn seq_trace_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn seq_trace_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [component, value] = bif_args::<2>(reg);
     let Some(pid) = p.process().self_pid() else {
-        return crate::natives::bif::bif_badarg(c_p);
+        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
     };
     let res = crate::seq_trace::erts_seq_trace(p, pid, (component, value), true);
     if res.is_non_value() {
-        return crate::natives::bif::bif_badarg(c_p);
+        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
     }
-    res.word()
+    crate::native_hooks::from_raw(res.word())
 }
 
 /// `erlang:seq_trace_info/1`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3216 (seq_trace_info_1), OTP-29.1.1.
-pub(crate) extern "C" fn seq_trace_info_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn seq_trace_info_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [component] = bif_args::<1>(reg);
-    crate::seq_trace::info(p, component).word()
+    crate::native_hooks::from_raw(crate::seq_trace::info(p, component).word())
 }
 
 /// `erlang:seq_trace_print/1`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3229 (seq_trace_print_1), OTP-29.1.1.
-pub(crate) extern "C" fn seq_trace_print_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn seq_trace_print_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [message] = bif_args::<1>(reg);
-    crate::seq_trace::print(p, None, message).word()
+    crate::native_hooks::from_raw(crate::seq_trace::print(p, None, message).word())
 }
 
 /// `erlang:seq_trace_print/2`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3248 (seq_trace_print_2), OTP-29.1.1.
-pub(crate) extern "C" fn seq_trace_print_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn seq_trace_print_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [label, message] = bif_args::<2>(reg);
-    crate::seq_trace::print(p, Some(label), message).word()
+    crate::native_hooks::from_raw(crate::seq_trace::print(p, Some(label), message).word())
 }
 
 /// `erts_internal:system_monitor/1`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3384 (erts_internal_system_monitor_1), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_system_monitor_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [session] = bif_args::<1>(reg);
     let Some(session) = system_monitor::resolve(session) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    system_monitor::get(p, session.get()).word()
+    crate::native_hooks::from_raw(system_monitor::get(p, session.get()).word())
 }
 
 /// `erts_internal:system_monitor/3`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3405 (erts_internal_system_monitor_3), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_system_monitor_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [session, receiver, list] = bif_args::<3>(reg);
     let Some(session) = system_monitor::resolve(session) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let result = crate::erts_proc_sched_data(p, |p, esdp| {
         system_monitor::set(p, esdp, session.get(), receiver, list)
     })
     .expect("system_monitor runs on a scheduler");
-    result.word()
+    crate::native_hooks::from_raw(result.word())
 }
 
 /// `erlang:system_profile/0`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3757 (system_profile_0), OTP-29.1.1.
-pub(crate) extern "C" fn system_profile_0(c_p: *mut ProcessHeader, _reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn system_profile_0(
+    c_p: *mut ProcessHeader,
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    crate::natives::misc::profile_get(p).word()
+    crate::native_hooks::from_raw(crate::natives::misc::profile_get(p).word())
 }
 
 /// `erlang:system_profile/2`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3762 (system_profile_2), OTP-29.1.1.
-pub(crate) extern "C" fn system_profile_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn system_profile_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = bif_args::<2>(reg);
-    crate::natives::misc::profile_set(p, &args).word()
+    crate::native_hooks::from_raw(crate::natives::misc::profile_set(p, &args).word())
 }
 
 /// `erlang:trace_delivered/1`.
 // Port of erts/emulator/beam/erl_bif_trace.c:3900 (trace_delivered_1), OTP-29.1.1.
-pub(crate) extern "C" fn trace_delivered_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn trace_delivered_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [target] = bif_args::<1>(reg);
-    crate::erts_proc_sched_data(p, |p, esdp| {
-        crate::signals::trace_delivered(p, esdp, target)
-    })
-    .expect("trace_delivered runs on a scheduler")
-    .word()
+    crate::native_hooks::from_raw(
+        crate::erts_proc_sched_data(p, |p, esdp| {
+            crate::signals::trace_delivered(p, esdp, target)
+        })
+        .expect("trace_delivered runs on a scheduler")
+        .word(),
+    )
 }
 
 fn default_session() -> SessionRef {

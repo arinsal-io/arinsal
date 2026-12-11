@@ -5,29 +5,41 @@
 
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::raw::Cons;
-use arinsal_term::{Term, TermBuilder, global_atoms};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, global_atoms};
 use std::io::Write;
 
 /// `erlang:display/1`.
 // Port of erts/emulator/beam/bif.c:4144 (display_1), OTP-29.1.1.
-pub(crate) extern "C" fn display_1(_c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn display_1(
+    _c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [term] = crate::bif_table::bif_args::<1>(reg);
-    display(term).word()
+    crate::native_hooks::from_raw(display(term).word())
 }
 
 /// `erlang:display_string/2`: every failure is `BIF_ERROR(BIF_P, BADARG)`.
 // Port of erts/emulator/beam/bif.c:4192 (display_string_2), OTP-29.1.1.
-pub(crate) extern "C" fn display_string_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn display_string_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let args = crate::bif_table::bif_args::<2>(reg);
-    match display_string(&args) {
+    crate::native_hooks::from_raw(match display_string(&args) {
         Ok(()) => crate::native_hooks::raw(Term::atom(arinsal_term::atoms::TRUE)),
         Err(()) => crate::natives::bif::bif_badarg(c_p),
-    }
+    })
 }
 
 /// `erts_internal:term_to_string/2`.
 // Port of erts/emulator/beam/bif.c:4156 (erts_internal_term_to_string_2), OTP-29.1.1.
-pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn term_to_string_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [term, precision] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
     let limit = if precision == Term::atom(arinsal_term::atoms::UNDEFINED) {
@@ -38,12 +50,14 @@ pub(crate) extern "C" fn term_to_string_2(c_p: *mut ProcessHeader, reg: *mut u64
     {
         limit as i32
     } else {
-        return crate::natives::bif::bif_badarg(c_p);
+        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
     };
     let rendered = crate::erl_printf::printf_t(term, limit);
-    TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
-        .bytes_to_list(&rendered)
-        .word()
+    crate::native_hooks::from_raw(
+        TermBuilder::new(&mut arinsal_term::ProcessHeapHandle(p.heap_mut()))
+            .bytes_to_list(&rendered)
+            .word(),
+    )
 }
 
 // Port of erts/emulator/beam/bif.c:4144 (display_1) and :4156

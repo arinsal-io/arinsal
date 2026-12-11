@@ -179,7 +179,7 @@ pub(crate) fn erts_psd_get_ptr(process_psd: &AtomicPtr<ErtsPSD>, ix: usize) -> *
 #[path = "system_monitor/raw.rs"]
 pub(crate) mod msgq_low;
 
-type PendingSuspend = crate::process::sig_queue::PendingSuspend;
+type PendingSuspend = crate::erl_proc_sig_queue::handle::PendingSuspend;
 use crate::erl_process_psd::ERTS_PSD_PENDING_SUSPEND;
 
 pub(crate) fn pending_suspend(psd: &mut AtomicPtr<ErtsPSD>) -> Option<&mut PendingSuspend> {
@@ -905,7 +905,7 @@ pub(crate) fn execute_process_fetch_signals(process: &crate::erl_process::proc_r
     {
         // SAFETY: MAIN and MSGQ are held for the whole fetch.
         unsafe {
-            crate::process::sig_queue::raw::erts_proc_sig_fetch(
+            crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_fetch(
                 c_p.as_ptr(),
                 process,
                 trace_flags,
@@ -944,7 +944,9 @@ pub(crate) fn handle_incoming(
     }
     // SAFETY: the caller holds MAIN and the prologue retains no borrows of its fields.
     unsafe {
-        crate::process::sig_queue::raw::handle_cont_signals(c_p, state, reds, limit, max_reds)
+        crate::erl_proc_sig_queue::handle::raw::handle_cont_signals(
+            c_p, state, reds, limit, max_reds,
+        )
     }
 }
 
@@ -957,7 +959,7 @@ pub(crate) fn fetch_signals(c_p: &mut crate::CP<'_>) {
     let mut msgq = input.lock_msgq();
     // SAFETY: the caller holds MAIN for c_p, which keeps the private queues live.
     unsafe {
-        crate::process::sig_queue::raw::erts_proc_sig_fetch(
+        crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_fetch(
             c_p.as_ptr(),
             input,
             process.trace_flags_word(),
@@ -989,7 +991,7 @@ pub(crate) fn queue_dist_spawn_messages_locked(
         let queue = &mut *process.sig_inq_cell().get();
         queue.push_back_node(dist_msg);
         queue.push_back_node(init_msg);
-        crate::process::sig_queue::raw::erts_proc_sig_fetch(
+        crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_fetch(
             child.as_ptr(),
             process,
             process.trace_flags_word(),
@@ -1016,7 +1018,7 @@ fn fetch_hibernate_messages(c_p: *mut Process, queue: &mut crate::ErtsSignalInQu
     let process = crate::CP::bif_p(c_p.cast()).proc_ptr();
     // SAFETY: MAIN covers the private queue. The caller holds MSGQ and STATUS.
     unsafe {
-        crate::process::sig_queue::raw::erts_proc_sig_fetch(
+        crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_fetch(
             c_p,
             &process,
             process.trace_flags_word(),
@@ -1067,7 +1069,7 @@ pub(crate) fn fetch_exit_signals(c_p: &mut crate::CP<'_>) {
             input.sig_inq_contention_counter(),
             queue,
         );
-        crate::process::sig_queue::raw::erts_proc_sig_fetch(
+        crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_fetch(
             c_p.as_ptr(),
             input,
             process.trace_flags_word(),
@@ -1610,8 +1612,9 @@ unsafe fn continue_exit(
         // erl_process.c:14589 (ERTS_CONTINUE_EXIT_HANDLE_PROC_SIG).
         if state.phase == ExitPhase::HandleProcSig {
             let mut r = reds;
-            if !crate::process::sig_queue::raw::erts_proc_sig_handle_exit(c_p, esdp, &mut r, pectxt)
-            {
+            if !crate::erl_proc_sig_queue::handle::raw::erts_proc_sig_handle_exit(
+                c_p, esdp, &mut r, pectxt,
+            ) {
                 return false;
             }
             reds -= r;

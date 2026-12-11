@@ -10,7 +10,7 @@ use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_beamops::CoverageMode;
 use arinsal_term::ProcessHeapHandle;
-use arinsal_term::{Term, TermBuilder, atoms, exc, global_atoms};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms, exc, global_atoms};
 
 /// `MAX_SMALL` used by coverage counters.
 const COVERAGE_MAX_SMALL: u64 = arinsal_term::MAX_SMALL as u64;
@@ -214,63 +214,67 @@ fn function_row(
 // Port of erts/emulator/beam/erl_bif_coverage.c (code_coverage_support_0), OTP-29.1.1.
 pub(crate) extern "C" fn code_coverage_support_0(
     _c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    crate::native_hooks::raw(Term::atom(atoms::TRUE))
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(atoms::TRUE)))
 }
 
 /// `code:set_coverage_mode/1`.
 // Port of erts/emulator/beam/erl_bif_coverage.c (code_set_coverage_mode_1), OTP-29.1.1.
 pub(crate) extern "C" fn code_set_coverage_mode_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [mode] = crate::bif_table::bif_args::<1>(reg);
     let Some(next) = coverage_mode_from(mode) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let previous = crate::erl_init::erts_coverage_mode();
     crate::erl_init::set_erts_coverage_mode(next);
-    coverage_mode_atom(previous).word()
+    crate::native_hooks::from_raw(coverage_mode_atom(previous).word())
 }
 
 /// `code:get_coverage_mode/0`.
 // Port of erts/emulator/beam/erl_bif_coverage.c (code_get_coverage_mode_0), OTP-29.1.1.
 pub(crate) extern "C" fn code_get_coverage_mode_0(
     _c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    crate::native_hooks::raw(coverage_mode_atom(crate::erl_init::erts_coverage_mode()))
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(crate::native_hooks::raw(coverage_mode_atom(
+        crate::erl_init::erts_coverage_mode(),
+    )))
 }
 
 /// `code:get_coverage_mode/1`.
 // Port of erts/emulator/beam/erl_bif_coverage.c (code_get_coverage_mode_1), OTP-29.1.1.
 pub(crate) extern "C" fn code_get_coverage_mode_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(hdr) = coverage_version(module) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    coverage_mode_atom(coverage_mode_from_hdr(hdr.coverage_mode())).word()
+    crate::native_hooks::from_raw(
+        coverage_mode_atom(coverage_mode_from_hdr(hdr.coverage_mode())).word(),
+    )
 }
 
 /// `code:get_coverage/2`.
 // Port of erts/emulator/beam/erl_bif_coverage.c (code_get_coverage_2), OTP-29.1.1.
 pub(crate) extern "C" fn code_get_coverage_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [kind, module] = crate::bif_table::bif_args::<2>(reg);
     let (Some(kind), Some(hdr)) = (kind.as_atom(), coverage_version(module)) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let result = if kind == atoms::FUNCTION {
         get_function_coverage(p, hdr)
@@ -279,24 +283,24 @@ pub(crate) extern "C" fn code_get_coverage_2(
     } else if global_atoms().text(kind) == Some("cover_id_line") {
         get_cover_id_line(p, hdr)
     } else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    result.word()
+    crate::native_hooks::from_raw(result.word())
 }
 
 /// `code:reset_coverage/1`.
 // Port of erts/emulator/beam/erl_bif_coverage.c (code_reset_coverage_1), OTP-29.1.1.
 pub(crate) extern "C" fn code_reset_coverage_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(hdr) = coverage_version(module) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     if !hdr.reset_coverage() {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
-    Term::atom(atoms::OK).word()
+    crate::native_hooks::from_raw(Term::atom(atoms::OK).word())
 }

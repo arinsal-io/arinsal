@@ -131,7 +131,7 @@ pub(crate) fn erts_get_scheduler_data_ref() -> Option<&'static ErtsSchedulerData
 
 /// Bind the optional scheduler data returned by `erts_get_scheduler_data()` to a call.
 #[inline]
-pub(super) fn with_scheduler_data<R>(
+pub(crate) fn with_scheduler_data<R>(
     f: impl for<'a> FnOnce(Option<&'a ErtsSchedulerData>) -> R,
 ) -> R {
     raw::with(f)

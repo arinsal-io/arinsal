@@ -1,14 +1,17 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c, OTP-29.1.1.
 
-use super::*;
+use crate::process::*;
+use crate::{Event, Pid, Process, Signal};
 use arinsal_term::message::sigtag;
+use arinsal_term::{Term, TermBuilder, size_object};
+use std::sync::atomic::Ordering;
 
 pub(crate) mod adj_msgq;
 pub(crate) mod debug;
 pub(crate) mod raw;
 
 /// Port of erts/emulator/beam/erl_proc_sig_queue.c:52 (ERTS_SIG_REDS_CNT_FACTOR), OTP-29.1.1.
-pub(super) const SIG_REDS_CNT_FACTOR: i32 = 4;
+pub(crate) const SIG_REDS_CNT_FACTOR: i32 = 4;
 
 /// Port of erts/emulator/beam/erl_proc_sig_queue.h:284 (ERTS_SIG_HANDLE_REDS_MAX_PREFERED),
 /// OTP-29.1.1.
@@ -57,7 +60,7 @@ pub(crate) fn clear_seq_trace_token(node: MessageNodePtr) {
 /// of its `ErtsSeqTokenExitSignalData`, `NIL` without one.
 // Port of erts/emulator/beam/erl_proc_sig_queue.c (handle_exit_signal,
 // convert_prepared_sig_to_msg_attached), OTP-29.1.1.
-pub(super) fn gen_exit_message_words(
+pub(crate) fn gen_exit_message_words(
     signal: MessageNodePtr,
     tag: usize,
     msg: Term,
@@ -88,7 +91,7 @@ impl crate::CP<'_> {
     /// at the priority queue's end marker and trace it there.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:3804-3890 (convert_to_msg) and
     // insert_prepared_prio_msg_attached, OTP-29.1.1.
-    pub(super) fn convert_prepared_signal(
+    pub(crate) fn convert_prepared_signal(
         &mut self,
         next: SaveField,
         mut node: MessageNode,
@@ -133,7 +136,7 @@ impl crate::CP<'_> {
     /// Restore the prepared message at its queue position or insert it in the priority queue.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (convert_prepared_sig_to_msg,
     // insert_prepared_prio_msg), OTP-29.1.1.
-    pub(super) fn convert_prepared_exit_signal(
+    pub(crate) fn convert_prepared_exit_signal(
         &mut self,
         next: SaveField,
         signal: MessageNodePtr,
@@ -186,7 +189,7 @@ impl crate::CP<'_> {
                 .expect("the private-queue cursor names a message");
             let decoded = if MessageNode::message_words_of(msgp).is_external() {
                 cnt += 50;
-                super::message::erts_proc_sig_decode_dist(msgp, false)
+                crate::erl_message::erts_proc_sig_decode_dist(msgp, false)
             } else {
                 true
             };
@@ -258,7 +261,7 @@ impl crate::CP<'_> {
             }
             crate::Signal::GroupLeader(request) => {
                 // Port of erts/emulator/beam/erl_proc_sig_queue.c:6778 (ERTS_SIG_Q_OP_GROUP_LEADER).
-                crate::signals::handle_group_leader(self, esdp, request);
+                crate::erl_proc_sig_queue::handle_group_leader(self, esdp, request);
                 1
             }
             crate::Signal::PersistentMonitorMessage { .. } => {
@@ -474,7 +477,7 @@ impl crate::CP<'_> {
         use arinsal_term::message::sigtag;
         let op = sigtag::op(tag);
         let extra = sigtag::xtra(tag);
-        let data = super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
+        let data = crate::erl_message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
         let from = data.from;
         let mut prio = false;
         let mut prio_link_removed = false;
@@ -532,13 +535,14 @@ impl crate::CP<'_> {
         let mut message = data.message;
         if !ignore && reason.is_non_value() {
             // This GEN_EXIT was received from another node, decode the exit reason.
-            let decoded = super::message::erts_proc_sig_decode_dist_exit(
+            let decoded = crate::erl_message::erts_proc_sig_decode_dist_exit(
                 tag,
                 MessageNode::gen_exit_fragment_of(signal),
             );
             if decoded {
-                let data =
-                    super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
+                let data = crate::erl_message::exit_signal_data(
+                    &MessageNode::gen_exit_fragment_of(signal),
+                );
                 (reason, message) = (data.reason, data.message);
             } else {
                 // Bad distribution message; remove it from queue...
@@ -769,7 +773,7 @@ impl crate::CP<'_> {
 impl Process {
     /// Send the received unlink operation back from a running or exiting process.
     // Port of erl_proc_sig_queue.c (ERTS_SIG_Q_OP_UNLINK), OTP-29.1.1.
-    pub(super) fn reply_unlink(
+    pub(crate) fn reply_unlink(
         p: &mut crate::CP<'_>,
         from: Term,
         operation: crate::monitor_link::UnlinkOp,
@@ -901,7 +905,7 @@ pub(crate) fn erts_proc_sig_send_rpc_request_prio(
         false,
         sigtag::OP_RPC,
     ) {
-        crate::signals::elevate_sig_handling_prio(c_p, to, prio);
+        crate::erl_proc_sig_queue::elevate_sig_handling_prio(c_p, to, prio);
         Ok(res)
     } else {
         let Signal::Rpc(mut rpc) = node.expect("rejected RPC").into_value().payload else {
@@ -1543,7 +1547,9 @@ pub(crate) fn erts_proc_sig_signal_size(
             _ => header,
         }),
         sigtag::OP_RPC => match value {
-            Some(Signal::Rpc(_)) | None => crate::process::sig_queue::raw::ProcSigRpc::SIGNAL_BYTES,
+            Some(Signal::Rpc(_)) | None => {
+                crate::erl_proc_sig_queue::handle::raw::ProcSigRpc::SIGNAL_BYTES
+            }
             Some(_) => node_and_frags(),
         },
         _ => unreachable!("unknown signal op {op}"),

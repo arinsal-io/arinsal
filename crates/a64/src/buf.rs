@@ -6,7 +6,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::enc::{Cond, Emitter, EncodeError, Gpr};
+use crate::enc::{Cond, Emitter, EncodeError, Gpr, VecReg};
 
 /// Maximum byte interval between checks for code stubs.
 pub const STUB_CHECK_INTERVAL: usize = 4 << 10;
@@ -215,19 +215,27 @@ enum BranchKind {
     Tbnz(Gpr, u8),
     Adr(Gpr),
     Literal(Gpr),
+    FloatLiteral(VecReg),
 }
 
 impl BranchKind {
     fn reach(self) -> i64 {
         match self {
             Self::Tbz(..) | Self::Tbnz(..) => TB_RANGE,
-            Self::Cond(..) | Self::Cbz(..) | Self::Cbnz(..) | Self::Literal(..) => COND_RANGE,
+            Self::Cond(..)
+            | Self::Cbz(..)
+            | Self::Cbnz(..)
+            | Self::Literal(_)
+            | Self::FloatLiteral(_) => COND_RANGE,
             Self::B | Self::Bl => BRANCH_RANGE,
             Self::Adr(..) => 1 << 20,
         }
     }
     fn is_control(self) -> bool {
-        !matches!(self, Self::Adr(_) | Self::Literal(_))
+        !matches!(
+            self,
+            Self::Adr(_) | Self::Literal(_) | Self::FloatLiteral(_)
+        )
     }
 }
 
@@ -490,7 +498,9 @@ impl CodeBuffer {
                     BranchReach::Disp1MB
                 }
                 BranchKind::B | BranchKind::Bl => BranchReach::Disp128MB,
-                BranchKind::Adr(..) | BranchKind::Literal(..) => unreachable!(),
+                BranchKind::Adr(_) | BranchKind::Literal(_) | BranchKind::FloatLiteral(_) => {
+                    unreachable!()
+                }
             };
             self.resolve_beam_label(label, reach)
         } else {
@@ -517,6 +527,7 @@ impl CodeBuffer {
             BranchKind::Tbnz(r, b) => e.tbnz(r, b, 0)?,
             BranchKind::Adr(r) => e.adr(r, 0)?,
             BranchKind::Literal(r) => e.ldr_literal(r, 0)?,
+            BranchKind::FloatLiteral(r) => e.ldr_d_literal(r, 0)?,
         }
         if let Some(&target) = self.labels.get(&label) {
             if kind.is_control() && !branch_fits(kind, site, target) {
@@ -772,6 +783,14 @@ impl CodeBuffer {
     /// `report_error` with erts' error handler installed).
     pub fn adr(&mut self, reg: Gpr, label: Label) {
         if let Err(error) = self.try_adr(reg, label) {
+            self.handle_error(error);
+        }
+    }
+
+    /// Loads a D register from an inline constant bound to `label`.
+    // Port of erts/emulator/beam/jit/arm/instr_float.cpp:37 (emit_check_float_error), OTP-29.1.1.
+    pub fn ldr_d_label(&mut self, reg: VecReg, label: Label) {
+        if let Err(error) = self.emit_branch_raw(label, BranchKind::FloatLiteral(reg)) {
             self.handle_error(error);
         }
     }
@@ -1090,7 +1109,8 @@ impl CodeBuffer {
             BranchKind::Cond(_)
             | BranchKind::Cbz(_)
             | BranchKind::Cbnz(_)
-            | BranchKind::Literal(_) => signed_fit(delta / 4, 19)
+            | BranchKind::Literal(_)
+            | BranchKind::FloatLiteral(_) => signed_fit(delta / 4, 19)
                 .then_some((word & !(0x7ffff << 5)) | (((delta / 4) as u32 & 0x7ffff) << 5)),
             BranchKind::Tbz(..) | BranchKind::Tbnz(..) => signed_fit(delta / 4, 14)
                 .then_some((word & !(0x3fff << 5)) | (((delta / 4) as u32 & 0x3fff) << 5)),
@@ -1206,7 +1226,7 @@ fn branch_fits(kind: BranchKind, site: usize, target: usize) -> bool {
                 BranchKind::B | BranchKind::Bl => 26,
                 BranchKind::Cond(_) | BranchKind::Cbz(_) | BranchKind::Cbnz(_) => 19,
                 BranchKind::Tbz(..) | BranchKind::Tbnz(..) => 14,
-                BranchKind::Adr(_) | BranchKind::Literal(_) => 19,
+                BranchKind::Adr(_) | BranchKind::Literal(_) | BranchKind::FloatLiteral(_) => 19,
             },
         )
 }
@@ -1214,6 +1234,20 @@ fn branch_fits(kind: BranchKind, site: usize, target: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_a_float_literal_label() {
+        let mut buffer = CodeBuffer::new();
+        let value = buffer.new_label();
+        buffer.ldr_d_label(VecReg(31), value);
+        buffer.emit(|e| e.mov_d(VecReg(8), VecReg(0)));
+        buffer.bind(value);
+        buffer.data_u64(f64::MAX.to_bits());
+        similar_asserts::assert_eq!(
+            buffer.finish().unwrap(),
+            [0x5c00_005f, 0x0ea0_1c08, 0xffff_ffff, 0x7fef_ffff]
+        );
+    }
 
     #[test]
     fn the_listing_names_a_bound_named_label() {

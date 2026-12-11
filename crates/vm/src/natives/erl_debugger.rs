@@ -7,7 +7,7 @@ use crate::module::ModuleInstance;
 use crate::natives::bif::{
     bif_error, erts_bif_prep_error, erts_bif_prep_yield_return, erts_bif_yield_ret,
 };
-use arinsal_term::{Term, TermBuilder, TermKind, atoms, exc, size_object};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, TermKind, atoms, exc, size_object};
 use std::collections::BTreeMap;
 
 use arinsal_beamasm::ProcessHeader;
@@ -26,219 +26,221 @@ fn undef_without_debugger(c_p: *mut ProcessHeader) -> Option<u64> {
 // Port of erts/emulator/beam/erl_debugger.c:63-67, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_supported_0(
     _c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    Term::atom(if crate::trace_bp::debugger_supported() {
-        arinsal_term::atoms::TRUE
-    } else {
-        arinsal_term::atoms::FALSE
-    })
-    .word()
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(
+        Term::atom(if crate::trace_bp::debugger_supported() {
+            arinsal_term::atoms::TRUE
+        } else {
+            arinsal_term::atoms::FALSE
+        })
+        .word(),
+    )
 }
 
 /// `erl_debugger:instrumentations/0` returns the supported instrumentation flags.
 // Port of erts/emulator/beam/erl_debugger.c:69-99, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_instrumentations_0(
     c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let p = &mut crate::CP::bif_p(c_p);
-    instrumentation_map(p).word()
+    crate::native_hooks::from_raw(instrumentation_map(p).word())
 }
 
 /// `erl_debugger:toggle_instrumentations/1` validates and publishes debugger flags.
 // Port of erts/emulator/beam/erl_debugger.c:70-112, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_toggle_instrumentations_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let [toggles] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    toggle_instrumentations(p, toggles).word()
+    crate::native_hooks::from_raw(toggle_instrumentations(p, toggles).word())
 }
 
 /// `erl_debugger:register/1` records the debugger process for this node.
 // Port of erts/emulator/beam/erl_debugger.c:126-160, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_register_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    register(p, pid).word()
+    crate::native_hooks::from_raw(register(p, pid).word())
 }
 
 /// `erl_debugger:unregister/2` clears a matching debugger registration.
 // Port of erts/emulator/beam/erl_debugger.c:163-188, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_unregister_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let [pid, session] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    unregister(p, pid, session).word()
+    crate::native_hooks::from_raw(unregister(p, pid, session).word())
 }
 
 /// `erl_debugger:whereis/0` returns the registered debugger process.
 // Port of erts/emulator/beam/erl_debugger.c:191-204, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_whereis_0(
     c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
-    whereis().word()
+    crate::native_hooks::from_raw(whereis().word())
 }
 
 /// `erl_debugger:breakpoint/3` changes one source line's breakpoint state.
 // Port of erts/emulator/beam/erl_debugger.c:318-403, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_breakpoint_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let p = &mut crate::CP::bif_p(c_p);
     let [module, line, enable] = crate::bif_table::bif_args::<3>(reg);
-    breakpoint(p, module, line, enable).word()
+    crate::native_hooks::from_raw(breakpoint(p, module, line, enable).word())
 }
 
 /// `erl_debugger:breakpoints/1` reports all source breakpoints in a module.
 // Port of erts/emulator/beam/erl_debugger.c:447-555, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_breakpoints_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    breakpoints(p, module, None).word()
+    crate::native_hooks::from_raw(breakpoints(p, module, None).word())
 }
 
 /// `erl_debugger:breakpoints/3` reports source breakpoints in one function.
 // Port of erts/emulator/beam/erl_debugger.c:508-555, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_breakpoints_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let [module, function, arity] = crate::bif_table::bif_args::<3>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    breakpoints(p, module, Some((function, arity))).word()
+    crate::native_hooks::from_raw(breakpoints(p, module, Some((function, arity))).word())
 }
 
 /// `erl_debugger:stack_frames/2` inspects a suspended process stack.
 // Port of erts/emulator/beam/erl_debugger.c:625-714, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_stack_frames_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let [pid, max_size] = crate::bif_table::bif_args::<2>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    stack_frames(p, pid, max_size).word()
+    crate::native_hooks::from_raw(stack_frames(p, pid, max_size).word())
 }
 
 /// `erl_debugger:peek_stack_frame_slot/4` reads one slot from a suspended frame.
 // Port of erts/emulator/beam/erl_debugger.c:716-804, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_peek_stack_frame_slot_4(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let [pid, frame, slot, max_size] = crate::bif_table::bif_args::<4>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    peek_stack_frame_slot(p, pid, frame, slot, max_size).word()
+    crate::native_hooks::from_raw(peek_stack_frame_slot(p, pid, frame, slot, max_size).word())
 }
 
 /// `erl_debugger:xregs_count/1` reports the live X register count of a suspended process.
 // Port of erts/emulator/beam/erl_debugger.c:807-831, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_xregs_count_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let [pid] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    xregs_count(p, pid).word()
+    crate::native_hooks::from_raw(xregs_count(p, pid).word())
 }
 
 /// `erl_debugger:peek_xreg/3` reads one X register from a suspended process.
 // Port of erts/emulator/beam/erl_debugger.c:833-900, OTP-29.1.1.
 pub(crate) extern "C" fn erl_debugger_peek_xreg_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let [pid, register, max_size] = crate::bif_table::bif_args::<3>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    peek_xreg(p, pid, register, max_size).word()
+    crate::native_hooks::from_raw(peek_xreg(p, pid, register, max_size).word())
 }
 
 /// `erts_internal:notify_breakpoint_hit/3` sends an event to the registered debugger.
 // Port of erts/emulator/beam/erl_debugger.c:418-444, OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_notify_breakpoint_hit_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     if let Some(result) = undef_without_debugger(c_p) {
-        return result;
+        return crate::native_hooks::from_raw(result);
     }
     let p = &mut crate::CP::bif_p(c_p);
     let [mfa, line, resume] = crate::bif_table::bif_args::<3>(reg);
-    notify_breakpoint_hit(p, mfa, line, resume).word()
+    crate::native_hooks::from_raw(notify_breakpoint_hit(p, mfa, line, resume).word())
 }
 
 /// `erts_debug:breakpoint/2` updates debug breakpoints over all loaded functions.
 // Port of erts/emulator/beam/beam_debug.c:269-335, OTP-29.1.1.
 pub(crate) extern "C" fn erts_debug_breakpoint_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [pattern, enable] = crate::bif_table::bif_args::<2>(reg);
-    debug_breakpoint(p, pattern, enable).word()
+    crate::native_hooks::from_raw(debug_breakpoint(p, pattern, enable).word())
 }
 
 fn bool_term(value: bool) -> Term {

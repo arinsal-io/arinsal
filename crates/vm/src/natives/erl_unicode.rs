@@ -23,7 +23,7 @@ use arinsal_term::ProcessHeapHandle;
 use arinsal_term::erl_bits::with_aligned_bytes;
 use arinsal_term::raw::estack::ErtsEStack;
 use arinsal_term::raw::{BinRef, Cons, bitstring_extent, cons_at};
-use arinsal_term::{Term, TermBuilder, atoms};
+use arinsal_term::{ErtsCodePtr, Term, TermBuilder, atoms};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -812,9 +812,9 @@ fn binary(p: &mut crate::CP<'_>, bytes: &[u8]) -> Term {
 // Port of erts/emulator/beam/erl_unicode.c (unicode_characters_to_binary_2), OTP-29.1.1.
 pub(crate) extern "C" fn unicode_characters_to_binary_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
     let latin1 = if arg2 == Term::atom(atoms::LATIN1) {
@@ -824,7 +824,7 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     } else {
         let reg = crate::beam_common::erts_proc_sched_x_reg_array(p.process());
         erts_bif_prep_trap(p, reg, characters_to_binary_int_export(), &[arg1, arg2]);
-        return arinsal_term::THE_NON_VALUE;
+        return crate::native_hooks::from_raw(arinsal_term::THE_NON_VALUE);
     };
     let subject = match Cons::list_val(arg1) {
         Some(cell) if is_bitstring(cell.head()) && cell.tail() == Term::NIL => cell.head(),
@@ -832,7 +832,7 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     };
     let (need, cost_of_utf8_need) = utf8_need(subject, latin1);
     if need < 0 {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     if is_bitstring(subject)
         && aligned_binary_size(subject) == need
@@ -841,7 +841,7 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
                 == Some(true))
     {
         cost_to_proc(p, simple_loops_to_common(cost_of_utf8_need));
-        return crate::native_hooks::raw(subject);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(subject));
     }
     let need = need as usize;
     let (bin, address) =
@@ -855,16 +855,16 @@ pub(crate) extern "C" fn unicode_characters_to_binary_2(
     let mut state = BuildState::new(0, 0, left);
     let rest_term = raw::build_utf8(p, subject, address, need, &mut state, latin1);
     cost_to_proc(p, left - state.left);
-    build_utf8_return(p, bin, &state, rest_term, arg2)
+    crate::native_hooks::from_raw(build_utf8_return(p, bin, &state, rest_term, arg2))
 }
 
 /// `characters_to_utf8_trap/4`.
 // Port of erts/emulator/beam/erl_unicode.c (characters_to_utf8_trap), OTP-29.1.1.
 pub(crate) extern "C" fn characters_to_utf8_trap(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin, pos_term, rest, encoding] = crate::bif_table::bif_args::<4>(reg);
     let pos = crate::natives::erl_bif_binary::term_to_uint(pos_term).expect("trap byte offset");
@@ -874,7 +874,7 @@ pub(crate) extern "C" fn characters_to_utf8_trap(
     let mut state = BuildState::new(pos, 0, left);
     let rest_term = raw::build_utf8(p, rest, address, need, &mut state, latin1);
     cost_to_proc(p, left - state.left);
-    build_utf8_return(p, bin, &state, rest_term, encoding)
+    crate::native_hooks::from_raw(build_utf8_return(p, bin, &state, rest_term, encoding))
 }
 
 // ---- unicode:characters_to_list/2 ---------------------------------------------------------
@@ -1054,7 +1054,7 @@ fn make_integer(p: &mut crate::CP<'_>, value: usize) -> Term {
 #[allow(clippy::too_many_arguments)]
 fn finalize_list_to_list(
     _c_p: *mut ProcessHeader,
-    _i: u64,
+    _i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     bytes: Vec<u8>,
     rest: Term,
@@ -1112,7 +1112,7 @@ fn finalize_list_to_list(
 #[allow(clippy::too_many_arguments)]
 fn build_list_return(
     c_p: *mut ProcessHeader,
-    i: u64,
+    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     bytes: Vec<u8>,
     state: &BuildState,
@@ -1206,9 +1206,9 @@ fn build_list_return(
 // Port of erts/emulator/beam/erl_unicode.c (unicode_characters_to_list_2), OTP-29.1.1.
 pub(crate) extern "C" fn unicode_characters_to_list_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg1, arg2] = crate::bif_table::bif_args::<2>(reg);
     let latin1 = if arg2 == Term::atom(atoms::LATIN1) {
@@ -1216,18 +1216,32 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
     } else if arg2 == Term::atom(atoms::UNICODE) || arg2 == Term::atom(atoms::UTF8) {
         false
     } else {
-        return bif_trap_export(p, characters_to_list_int_export(), &[arg1, arg2]);
+        return crate::native_hooks::from_raw(bif_trap_export(
+            p,
+            characters_to_list_int_export(),
+            &[arg1, arg2],
+        ));
     };
     if is_bitstring(arg1) && !latin1 {
         // Optimized behaviour for this case: `utf8_to_list`.
         if aligned_binary_size(arg1) < 0 {
-            return bif_badarg(c_p);
+            return crate::native_hooks::from_raw(bif_badarg(c_p));
         }
-        return do_bif_utf8_to_list(c_p, i, p, arg1, 0, 0, 0, ERTS_UTF8_ANALYZE_MORE, Term::NIL);
+        return crate::native_hooks::from_raw(do_bif_utf8_to_list(
+            c_p,
+            i,
+            p,
+            arg1,
+            0,
+            0,
+            0,
+            ERTS_UTF8_ANALYZE_MORE,
+            Term::NIL,
+        ));
     }
     let (need, cost_of_utf8_need) = utf8_need(arg1, latin1);
     if need < 0 {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     let mut bytes = vec![0u8; need as usize];
     cost_to_proc(p, simple_loops_to_common(cost_of_utf8_need));
@@ -1247,7 +1261,9 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
         latin1,
     );
     cost_to_proc(p, sleft - state.left);
-    build_list_return(c_p, i, p, bytes, &state, rest_term, arg2, state.left)
+    crate::native_hooks::from_raw(build_list_return(
+        c_p, i, p, bytes, &state, rest_term, arg2, state.left,
+    ))
 }
 
 /// `do_bif_utf8_to_list`: a plain UTF-8 binary is analyzed from its start while the result is
@@ -1256,7 +1272,7 @@ pub(crate) extern "C" fn unicode_characters_to_list_2(
 #[allow(clippy::too_many_arguments)]
 fn do_bif_utf8_to_list(
     _c_p: *mut ProcessHeader,
-    _i: u64,
+    _i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     orig_bin: Term,
     num_processed_bytes: usize,
@@ -1350,9 +1366,9 @@ fn do_bif_utf8_to_list(
 // Port of erts/emulator/beam/erl_unicode.c (characters_to_list_trap_1), OTP-29.1.1.
 pub(crate) extern "C" fn characters_to_list_trap_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref, rest, encoding] = crate::bif_table::bif_args::<3>(reg);
     let latin1 = encoding == Term::atom(atoms::LATIN1);
@@ -1365,7 +1381,7 @@ pub(crate) extern "C" fn characters_to_list_trap_1(
         ))
     });
     let Some(Some((mut bytes, pos, characters))) = taken else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let sleft = allowed_iterations(p.process());
     let mut state = BuildState::new(pos, characters, sleft);
@@ -1378,16 +1394,18 @@ pub(crate) extern "C" fn characters_to_list_trap_1(
         latin1,
     );
     cost_to_proc(p, sleft - state.left);
-    build_list_return(c_p, i, p, bytes, &state, rest_term, encoding, state.left)
+    crate::native_hooks::from_raw(build_list_return(
+        c_p, i, p, bytes, &state, rest_term, encoding, state.left,
+    ))
 }
 
 /// `characters_to_list_trap_2/3`.
 // Port of erts/emulator/beam/erl_unicode.c (characters_to_list_trap_2), OTP-29.1.1.
 pub(crate) extern "C" fn characters_to_list_trap_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref, rest, tail] = crate::bif_table::bif_args::<3>(reg);
     let taken = mref.with_magic_payload_mut::<RestartHolder, _>(|holder| {
@@ -1401,30 +1419,30 @@ pub(crate) extern "C" fn characters_to_list_trap_2(
         ))
     });
     let Some(Some((bytes, processed, to_process, chars, state))) = taken else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let left = allowed_iterations(p.process());
-    finalize_list_to_list(
+    crate::native_hooks::from_raw(finalize_list_to_list(
         c_p, i, p, bytes, rest, processed, to_process, chars, state, left, tail,
-    )
+    ))
 }
 
 /// `characters_to_list_trap_3/3`: analyzing is still to be done.
 // Port of erts/emulator/beam/erl_unicode.c (characters_to_list_trap_3), OTP-29.1.1.
 pub(crate) extern "C" fn characters_to_list_trap_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin, analyzed, chars] = crate::bif_table::bif_args::<3>(reg);
     let (Some(analyzed), Some(chars)) = (
         analyzed.as_small().and_then(|n| usize::try_from(n).ok()),
         chars.as_small().and_then(|n| usize::try_from(n).ok()),
     ) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    do_bif_utf8_to_list(
+    crate::native_hooks::from_raw(do_bif_utf8_to_list(
         c_p,
         i,
         p,
@@ -1434,16 +1452,16 @@ pub(crate) extern "C" fn characters_to_list_trap_3(
         chars,
         ERTS_UTF8_ANALYZE_MORE,
         Term::NIL,
-    )
+    ))
 }
 
 /// `characters_to_list_trap_4/1`: analyzing is done and the building trapped.
 // Port of erts/emulator/beam/erl_unicode.c (characters_to_list_trap_4), OTP-29.1.1.
 pub(crate) extern "C" fn characters_to_list_trap_4(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [state_tuple] = crate::bif_table::bif_args::<1>(reg);
     let element = |index: usize| arinsal_term::erl_term::tuple_element(state_tuple, index);
@@ -1463,9 +1481,9 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
         element(5),
     )
     else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
-    do_bif_utf8_to_list(
+    crate::native_hooks::from_raw(do_bif_utf8_to_list(
         c_p,
         i,
         p,
@@ -1475,7 +1493,7 @@ pub(crate) extern "C" fn characters_to_list_trap_4(
         chars as usize,
         last_state as i32,
         tail,
-    )
+    ))
 }
 
 // ---- filename conversion --------------------------------------------------------------------
@@ -1594,52 +1612,52 @@ fn codepoint_list(p: &mut crate::CP<'_>, points: &[u32]) -> Term {
 // Port of erts/emulator/beam/erl_unicode.c (prim_file_internal_name2native_1), OTP-29.1.1.
 pub(crate) extern "C" fn prim_file_internal_name2native_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let data = if is_bitstring(name) {
         match aligned_bytes(name) {
             Some(bytes) if !bytes.contains(&0) => bytes.into_owned(),
-            _ => return bif_badarg(c_p),
+            _ => return crate::native_hooks::from_raw(bif_badarg(c_p)),
         }
     } else {
         match filename_list_bytes(name, erts_get_native_filename_encoding()) {
             Some(bytes) => bytes,
-            None => return bif_badarg(c_p),
+            None => return crate::native_hooks::from_raw(bif_badarg(c_p)),
         }
     };
     let mut data = data;
     data.push(0);
     let result = binary(p, &data);
-    crate::native_hooks::raw(result)
+    crate::native_hooks::from_raw(crate::native_hooks::raw(result))
 }
 
 /// `prim_file:internal_native2name/1`.
 // Port of erts/emulator/beam/erl_unicode.c (prim_file_internal_native2name_1), OTP-29.1.1.
 pub(crate) extern "C" fn prim_file_internal_native2name_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     if data.is_empty() {
-        return crate::native_hooks::raw(Term::NIL);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     }
     let encoding = erts_get_native_filename_encoding();
     match encoding {
         ERL_FILENAME_LATIN1 => {
             let points: Vec<u32> = data.iter().map(|&b| u32::from(b)).collect();
             let list = codepoint_list(p, &points);
-            return crate::native_hooks::raw(list);
+            return crate::native_hooks::from_raw(crate::native_hooks::raw(list));
         }
         ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => {}
-        _ => return crate::native_hooks::raw(name),
+        _ => return crate::native_hooks::from_raw(crate::native_hooks::raw(name)),
     }
     let Ok(text) = std::str::from_utf8(&data) else {
         let warn_type = match erts_get_filename_warning_type() {
@@ -1649,7 +1667,7 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
         };
         let result = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut()))
             .tuple2(Term::atom(atoms::ERROR), Term::atom(warn_type));
-        return crate::native_hooks::raw(result);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(result));
     };
     let points: Vec<u32> = if encoding == ERL_FILENAME_UTF8_MAC {
         super::erl_unicode_normalize::do_utf8_to_list_normalize(text.as_bytes())
@@ -1657,39 +1675,39 @@ pub(crate) extern "C" fn prim_file_internal_native2name_1(
         text.chars().map(|c| c as u32).collect()
     };
     let list = codepoint_list(p, &points);
-    crate::native_hooks::raw(list)
+    crate::native_hooks::from_raw(crate::native_hooks::raw(list))
 }
 
 /// `prim_file:internal_normalize_utf8/1`.
 // Port of erts/emulator/beam/erl_unicode.c (prim_file_internal_normalize_utf8_1), OTP-29.1.1.
 pub(crate) extern "C" fn prim_file_internal_normalize_utf8_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let Ok(text) = std::str::from_utf8(&data) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let normalized = super::erl_unicode_normalize::do_utf8_to_list_normalize(text.as_bytes());
     let list = codepoint_list(p, &normalized);
-    crate::native_hooks::raw(list)
+    crate::native_hooks::from_raw(crate::native_hooks::raw(list))
 }
 
 /// `prim_file:is_translatable/1`.
 // Port of erts/emulator/beam/erl_unicode.c (prim_file_is_translatable_1), OTP-29.1.1.
 pub(crate) extern "C" fn prim_file_is_translatable_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [name] = crate::bif_table::bif_args::<1>(reg);
     let Some(data) = aligned_bytes(name) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let translatable = data.is_empty()
         || match erts_get_native_filename_encoding() {
@@ -1698,39 +1716,41 @@ pub(crate) extern "C" fn prim_file_is_translatable_1(
             ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => std::str::from_utf8(&data).is_ok(),
             _ => false,
         };
-    crate::native_hooks::raw(Term::atom(if translatable {
+    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(if translatable {
         atoms::TRUE
     } else {
         atoms::FALSE
-    }))
+    })))
 }
 
 /// `file:native_name_encoding/0`.
 // Port of erts/emulator/beam/erl_unicode.c (file_native_name_encoding_0), OTP-29.1.1.
 pub(crate) extern "C" fn file_native_name_encoding_0(
     _c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    crate::native_hooks::raw(Term::atom(match erts_get_native_filename_encoding() {
-        ERL_FILENAME_LATIN1 => atoms::LATIN1,
-        ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => atoms::UTF8,
-        _ => atoms::UNDEFINED,
-    }))
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(
+        match erts_get_native_filename_encoding() {
+            ERL_FILENAME_LATIN1 => atoms::LATIN1,
+            ERL_FILENAME_UTF8 | ERL_FILENAME_UTF8_MAC => atoms::UTF8,
+            _ => atoms::UNDEFINED,
+        },
+    )))
 }
 
 /// `io:printable_range/0`: the `+pc` range.
 // Port of erts/emulator/beam/erl_unicode.c (io_printable_range_0), OTP-29.1.1.
 pub(crate) extern "C" fn io_printable_range_0(
     _c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    crate::native_hooks::raw(Term::atom(
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(crate::native_hooks::raw(Term::atom(
         if erts_get_printable_characters() == ERL_PRINTABLE_CHARACTERS_UNICODE {
             atoms::UNICODE
         } else {
             atoms::LATIN1
         },
-    ))
+    )))
 }

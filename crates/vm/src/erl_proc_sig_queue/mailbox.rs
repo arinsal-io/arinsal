@@ -806,6 +806,12 @@ fn schedule_sigq_buffer_array_refc_dec(args: thr_progress_raw::LaterOpArgs) {
     }
 }
 
+pub(crate) fn signal_buffer_slot(from: arinsal_term::Term) -> usize {
+    // Port of erts/emulator/beam/erl_proc_sig_queue.c:10284 (`erts_internal_hash(from)`),
+    // OTP-29.1.1.
+    arinsal_term::internal_hash(from) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

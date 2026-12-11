@@ -6,8 +6,8 @@ use crate::natives::bif::{erts_bif_prep_error, erts_bif_prep_trap_ret, erts_bif_
 use crate::process::ErtsSchedulerData;
 use crate::{Pid, Priority, Process};
 use arinsal_term::{
-    HeapAlloc, HeapFactory, HeapFactoryBuilder, TemporaryTermBuffer, Term, TermBuilder, TermError,
-    TermKind,
+    ErtsCodePtr, HeapAlloc, HeapFactory, HeapFactoryBuilder, TemporaryTermBuffer, Term,
+    TermBuilder, TermError, TermKind,
 };
 use std::mem::MaybeUninit;
 
@@ -2160,7 +2160,7 @@ fn erts_proc_sig_send_process_info_request(
         false,
         arinsal_term::message::sigtag::OP_PROCESS_INFO,
     ) {
-        crate::signals::elevate_sig_handling_prio(p.as_ptr(), to, None);
+        crate::erl_proc_sig_queue::elevate_sig_handling_prio(p.as_ptr(), to, None);
         true
     } else {
         false
@@ -2538,12 +2538,12 @@ fn suspending_term(factory: &mut HeapFactory, p: &mut crate::CP<'_>, reserve: &m
 // exiting processes do not invalidate a scan that is already in progress.
 pub(crate) extern "C" fn processes_next_1(
     c_p: *mut arinsal_beamasm::ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [cursor] = crate::bif_table::bif_args::<1>(reg);
     let p = &mut crate::CP::bif_p(c_p);
-    processes_next(p, cursor).word()
+    crate::native_hooks::from_raw(processes_next(p, cursor).word())
 }
 
 fn processes_next(p: &mut crate::CP<'_>, cursor: Term) -> Term {

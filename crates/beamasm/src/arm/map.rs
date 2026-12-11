@@ -1,39 +1,28 @@
 //! Map construction, lookup, update, and boolean emitters.
 //! Port of erts/emulator/beam/jit/arm/instr_map.cpp and instr_guard_bifs.cpp, OTP-29.1.1.
 
-use super::beam_asm::{NUM_REGISTER_BACKED_XREGS_U64, SUPER_TMP};
-use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels};
+use super::beam_asm::{SUPER_TMP, is_register_backed};
+use super::raise_frag::{enter_runtime_frame, leave_runtime_frame};
+use crate::beam_asm_global::{BeamGlobalAssembler, GlobalLabels, runtime_call};
 use crate::bif::{AND_MFA, NOT_MFA, OR_MFA};
-use crate::common::args::{ArgLabel, Type};
+use crate::common::args::{
+    ArgConstant, ArgLabel, ArgLiteral, ArgRegister, ArgSource, ArgWord, ArgXRegister,
+};
+use crate::common::types::{BeamModuleAssemblerCommon, type_id};
 use arinsal_a64::{
     buf::{CodeBuffer, Label},
     enc::{Cond, Gpr, Shift, Shifted, VecReg},
-    exec::ExecError,
 };
 
-use crate::common::process;
 use crate::rt::addr;
 use crate::{
     Update, emit_enter_runtime, emit_leave_runtime,
     module::{ArgVal, BeamModuleAssembler},
 };
 
-const X: [Gpr; 6] = [
-    Gpr::x(25),
-    Gpr::x(26),
-    Gpr::x(27),
-    Gpr::x(28),
-    logical_xreg(15),
-    logical_xreg(16),
-];
 const E: Gpr = Gpr::x(20);
 const HTOP: Gpr = Gpr::x(23);
 const ATOM_TAG: u16 = 0x0b;
-
-// These entries map logical XREG4/5 to their caller-saved hardware registers.
-const fn logical_xreg(index: u8) -> Gpr {
-    Gpr::x(index)
-}
 
 /// The `hashmap_make_hash` the loader passes to `i_get_map_element_hash` for an
 /// immediate key; other literal keys are hashed by the runtime lookup.
@@ -54,48 +43,53 @@ impl BeamGlobalAssembler {
     /// failure label) raises through `labels[raise_exception]`.
     // Port of erts/emulator/beam/jit/arm/instr_map.cpp:228-243, 316-361, 493-509, 540-583,
     // 604-683, OTP-29.1.1.
-    pub(super) fn emit_map_fragments(&mut self) -> Result<(), ExecError> {
+    pub(super) fn emit_map_fragments(&mut self) {
         let raise_exception = self.label(GlobalLabels::RaiseException);
         let vector_update = Update::HEAP_ALLOC
             .union(Update::X_REGS)
             .union(Update::REDUCTIONS);
-        self.bind(GlobalLabels::NewMapShared)?;
+        self.bind(GlobalLabels::NewMapShared);
         emit_vector_map_shared(
             &mut self.code,
             addr(crate::rt::erts_gc_new_map as *const ()),
             vector_update,
             None,
         );
-        self.bind(GlobalLabels::IGetMapElementShared)?;
+        self.bind(GlobalLabels::IGetMapElementShared);
         emit_i_get_map_element_shared(&mut self.code);
-        self.bind(GlobalLabels::IGetMapElementHashShared)?;
+        self.bind(GlobalLabels::IGetMapElementHashShared);
         emit_i_get_map_element_hash_shared(&mut self.code);
-        self.bind(GlobalLabels::UpdateMapSingleExactBodyShared)?;
+        self.bind(GlobalLabels::UpdateMapSingleExactBodyShared);
         emit_update_map_single_exact_body_shared(&mut self.code, raise_exception);
-        self.bind(GlobalLabels::UpdateMapSingleAssocShared)?;
+        self.bind(GlobalLabels::UpdateMapSingleAssocShared);
         emit_update_map_single_assoc_shared(&mut self.code);
-        self.bind(GlobalLabels::UpdateMapAssocShared)?;
+        self.bind(GlobalLabels::UpdateMapAssocShared);
         emit_vector_map_shared(
             &mut self.code,
             addr(crate::rt::erts_gc_update_map_assoc as *const ()),
             vector_update,
             None,
         );
-        self.bind(GlobalLabels::UpdateMapExactGuardShared)?;
+        self.bind(GlobalLabels::UpdateMapExactGuardShared);
         emit_vector_map_shared(
             &mut self.code,
             addr(crate::rt::erts_gc_update_map_exact as *const ()),
             vector_update,
             None,
         );
-        self.bind(GlobalLabels::UpdateMapExactBodyShared)?;
+        self.bind(GlobalLabels::UpdateMapExactBodyShared);
         emit_vector_map_shared(
             &mut self.code,
             addr(crate::rt::erts_gc_update_map_exact as *const ()),
             vector_update,
             Some(raise_exception),
         );
-        Ok(())
+        self.bind(GlobalLabels::HandleAndError);
+        super::dispatch::emit_raise_badarg(&mut self.code, raise_exception, &AND_MFA);
+        self.bind(GlobalLabels::HandleNotError);
+        super::dispatch::emit_raise_badarg(&mut self.code, raise_exception, &NOT_MFA);
+        self.bind(GlobalLabels::HandleOrError);
+        super::dispatch::emit_raise_badarg(&mut self.code, raise_exception, &OR_MFA);
     }
 
     /// Entry of `new_map_shared`: live X count in X2, number of key/value terms in X3, the
@@ -188,25 +182,18 @@ fn emit_i_get_map_element_shared(code: &mut CodeBuffer) {
     code.bind(generic);
     // `runtime_call<get_map_element>`: ARG1 = map, ARG2 = key; it cannot fail and returns the
     // value or THE_NON_VALUE.
-    code.emit(|e| {
-        e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
-        e.mov_reg(Gpr::x(29), Gpr::sp())
-    });
+    enter_runtime_frame(code);
     emit_enter_runtime(code, 6, Update::NONE);
-    code.emit(|e| {
-        e.mov_const(Gpr::x(17), crate::rt::get_map_element as *const () as u64)?;
-        e.blr(Gpr::x(17))
-    });
+    code.emit(|e| runtime_call(e, addr(crate::rt::get_map_element as *const ())));
     emit_leave_runtime(code, 6, Update::NONE);
     code.emit(|e| {
         e.cmp_imm(ARG1, 0, false)?;
         // Invert ZF: it must be set when the result is a value.
         e.cset(TMP1, Cond::Eq)?;
-        e.tst_reg(TMP1, TMP1, Shift::Lsl, 0)?;
-        e.mov_reg(Gpr::sp(), Gpr::x(29))?;
-        e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)?;
-        e.ret(Gpr::x(30))
+        e.tst_reg(TMP1, TMP1, Shift::Lsl, 0)
     });
+    leave_runtime_frame(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 
     code.bind(hashmap);
     emit_internal_hash_helper(code);
@@ -363,100 +350,63 @@ fn emit_flatmap_get_element(code: &mut CodeBuffer) {
 
 impl BeamModuleAssembler {
     /// Emits one flatmap or HAMT lookup and branches to `fail` when absent.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_i_get_map_element), OTP-29.1.1.
-    pub fn emit_i_get_map_element(&mut self, fail: ArgVal, src: ArgVal, key: ArgVal, dst: ArgVal) {
-        let fail = fail.val as u32;
-        // erts' `maybe_one_of<BeamTypeId::MaybeImmediate>(Key)`: only a boxed literal is
-        // known not to be an immediate. Any other key goes through the shared fragment.
-        let key_is_immediate = self.constant_word(key).is_none_or(|word| word & 3 == 3);
-        let map = self.source_reg(src);
-        self.code.emit(|e| e.mov_reg(Gpr::x(0), map));
-        let key = self.source_reg_into(key, Gpr::x(17));
-        self.code.emit(|e| e.mov_reg(Gpr::x(1), key));
-        let fail = self.resolve_beam_label(ArgLabel::new(fail));
-        if key_is_immediate {
-            return self.emit_get_element_fragment_call(
-                self.ga(GlobalLabels::IGetMapElementShared),
-                fail,
-                dst,
-            );
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:362, OTP-29.1.1.
+    pub fn emit_i_get_map_element(
+        &mut self,
+        fail: ArgLabel,
+        src: ArgRegister,
+        key: ArgRegister,
+        dst: ArgRegister,
+    ) {
+        let key = ArgVal::from(key);
+        let (map, key_reg) = self.load_two_sources(src.into(), ARG1, key, ARG2);
+        self.code.emit(|e| {
+            if map != ARG1 {
+                e.mov_reg(ARG1, map)?;
+            }
+            if key_reg != ARG2 {
+                e.mov_reg(ARG2, key_reg)?;
+            }
+            Ok(())
+        });
+        let fail = self.resolve_beam_label(fail);
+        if self.maybe_one_of(key, type_id::MAYBE_IMMEDIATE) {
+            self.fragment_call(self.ga(GlobalLabels::IGetMapElementShared));
+            self.code.b_cond(Cond::Ne, fail);
+        } else {
+            self.emit_get_map_element_call(addr(crate::rt::get_map_element as *const ()));
+            self.code.cbz(ARG1, fail);
         }
-        self.emit_get_map_element_call(addr(crate::rt::get_map_element as *const ()));
-        self.code.cbz(Gpr::x(0), fail);
-        self.store_map_result(dst, Gpr::x(0))
+        if !is_scratch_x(dst.into()) {
+            self.mov_reg_to_arg(dst.into(), ARG1);
+        }
     }
 
     /// Emits lookup using a precomputed key hash, as generated map code does.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_i_get_map_element_hash), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:511, OTP-29.1.1.
     pub fn emit_i_get_map_element_hash(
         &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        key: ArgVal,
-        hash: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        src: ArgRegister,
+        key: ArgConstant,
+        hash: ArgWord,
+        dst: ArgRegister,
     ) {
-        let fail = fail.val as u32;
-        let fail = self.resolve_beam_label(ArgLabel::new(fail));
-        // erts calls the shared fragment only for an immediate key (`Key.isImmed()`); any
-        // other constant goes straight to the runtime lookup.
-        if self.constant_word(key).is_some_and(|word| word & 3 == 3) {
-            for (arg, value) in [(Gpr::x(0), src), (Gpr::x(1), key)] {
-                let reg = self.source_reg(value);
-                self.code.emit(|e| e.mov_reg(arg, reg));
-            }
-            match hash.as_word() {
-                Some(value) => {
-                    // ArgWord constants wider than 32 bits are embedded in OTP's module
-                    // literal area and loaded with LDR literal.
-                    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1528-1554,
-                    // OTP-29.1.1.
-                    self.code.ldr_literal(Gpr::x(2), value);
-                }
-                None => {
-                    let reg = self.source_reg(hash);
-                    self.code.emit(|e| e.mov_reg(Gpr::x(2), reg));
-                }
-            }
-            return self.emit_get_element_fragment_call(
-                self.ga(GlobalLabels::IGetMapElementHashShared),
-                fail,
-                dst,
-            );
-        }
-        for (arg, value) in [(Gpr::x(0), src), (Gpr::x(1), key), (Gpr::x(2), hash)] {
-            let reg = self.source_reg(value);
-            self.code.emit(|e| e.mov_reg(arg, reg));
-        }
-        self.emit_get_map_element_call(addr(crate::rt::get_map_element_hash as *const ()));
-        self.code.cbz(Gpr::x(0), fail);
-        self.store_map_result(dst, Gpr::x(0))
-    }
-
-    /// `fragment_call` of a shared lookup fragment (map in X0, key in X1): ZF set and the
-    /// value in X0 on success, otherwise branch to `fail`.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:379-389 and 531-541, OTP-29.1.1.
-    fn emit_get_element_fragment_call(&mut self, fragment: usize, fail: Label, dst: ArgVal) {
-        self.fragment_call(fragment);
-        self.code.b_cond(Cond::Ne, fail);
-        // Port of erts/emulator/beam/jit/arm/instr_map.cpp:384-389, OTP-29.1.1.
-        // The scratch destination is used by `has_map_fields` only to test key presence.
-        if is_scratch_x(dst) {
+        let key = ArgVal::from(key);
+        self.mov_arg_to_reg(ARG1, src.into());
+        self.mov_arg_to_reg(ARG2, key);
+        self.mov_arg_to_reg(ARG3, hash.into());
+        let fail = self.resolve_beam_label(fail);
+        if key.is_immed() {
+            self.fragment_call(self.ga(GlobalLabels::IGetMapElementHashShared));
+            self.code.b_cond(Cond::Ne, fail);
         } else {
-            self.store_map_result(dst, Gpr::x(0))
+            self.emit_get_map_element_call(addr(crate::rt::get_map_element_hash as *const ()));
+            self.code.cbz(ARG1, fail);
         }
-    }
-
-    /// Emits the generic runtime lookup for a boxed-only key.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:813-822,891-913,
-    // OTP-29.1.1 (`runtime_call<get_map_element>`).
-    pub(crate) fn emit_map_get_runtime(&mut self, key: Gpr, map: Gpr) {
-        self.code.emit(|e| {
-            e.mov_reg(Gpr::x(17), key)?;
-            e.mov_reg(Gpr::x(0), map)?;
-            e.mov_reg(Gpr::x(1), Gpr::x(17))
-        });
-        self.emit_get_map_element_call(addr(crate::rt::get_map_element as *const ()))
+        if !is_scratch_x(dst.into()) {
+            self.mov_reg_to_arg(dst.into(), ARG1);
+        }
     }
 
     /// `emit_enter_runtime(); runtime_call<get_map_element[_hash]>(); emit_leave_runtime()`
@@ -466,69 +416,54 @@ impl BeamModuleAssembler {
     // instr_guard_bifs.cpp:813-822,906-913, OTP-29.1.1.
     pub(crate) fn emit_get_map_element_call(&mut self, target: usize) {
         emit_enter_runtime(&mut self.code, 6, Update::NONE);
-        self.code.emit(|e| {
-            e.mov_const(Gpr::x(17), target as u64)?;
-            e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
-            e.blr(Gpr::x(17))
-        });
+        self.code.emit(|e| runtime_call(e, target));
         emit_leave_runtime(&mut self.code, 6, Update::NONE);
-        self.code
-            .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32));
     }
 
     /// Emits multi-key lookup; the operands are flattened `{key, dst, hash}` triplets.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_i_get_map_elements), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:391, OTP-29.1.1.
     pub fn emit_i_get_map_elements(
         &mut self,
-        fail: ArgVal,
-        src: ArgVal,
-        size: ArgVal,
+        fail: ArgLabel,
+        src: ArgSource,
+        size: ArgWord,
         args: &[ArgVal],
     ) {
-        debug_assert_eq!(size.val as usize, args.len());
-        let fail = fail.val as u32;
-        debug_assert!(
-            !(!args.len().is_multiple_of(3)),
-            "map get operands must be triplets"
-        );
-        let map = self.source_reg(src);
-        // Port of erts/emulator/beam/jit/arm/instr_map.cpp:391-490, OTP-29.1.1.
-        let can_inline = args.len() < 24
-            && args
-                .iter()
-                .step_by(3)
-                .all(|&arg| self.constant_word(arg).is_some_and(|word| word & 3 == 3));
+        debug_assert_eq!(size.get() as usize, args.len());
+        debug_assert!(args.len().is_multiple_of(3));
+        let can_inline = args.len() < 24 && args.iter().step_by(3).all(|arg| arg.is_immed());
         let generic = self.code.new_label();
         let done = self.code.new_label();
-        self.code.emit(|e| e.mov_reg(ARG1, map));
+        let fail = self.resolve_beam_label(fail);
+        self.mov_arg_to_reg(ARG1, src.into());
         if can_inline {
-            self.code.emit(|e| e.and_imm(Gpr::x(8), map, !7));
-            self.code
-                .emit(|e| e.ldp(Gpr::x(9), Gpr::x(10), Gpr::x(8), 0));
-            self.code.emit(|e| e.and_imm(Gpr::x(9), Gpr::x(9), 0xc0));
-            self.code.emit(|e| e.cmp_imm(Gpr::x(9), 0, false));
+            self.code.emit(|e| {
+                e.and_imm(TMP1, ARG1, !7)?;
+                e.ldp(TMP2, TMP3, TMP1, 0)?;
+                e.and_imm(TMP2, TMP2, HEADER_MAP_SUBTAG_MASK)?;
+                e.cmp_imm(TMP2, HAMT_SUBTAG_HEAD_FLATMAP, false)
+            });
             self.code.b_cond(Cond::Ne, generic);
-            self.code
-                .emit(|e| e.add_imm(Gpr::x(10), Gpr::x(10), 1, false));
+            self.check_pending_stubs();
             // The pre-index load leaves x8 at the `keys` field, which the value loads then
             // index with the bumped size.
-            self.code.emit(|e| e.ldr_pre(Gpr::x(11), Gpr::x(8), 16));
-            self.code.emit(|e| e.and_imm(Gpr::x(11), Gpr::x(11), !7));
+            self.code.emit(|e| {
+                e.add_imm(TMP3, TMP3, 1, false)?;
+                e.ldr_pre(TMP2, TMP1, 16)?;
+                e.and_imm(TMP2, TMP2, !7)
+            });
             for triple in args.as_chunks::<3>().0.iter().rev() {
                 let loop_label = self.code.new_label();
                 self.code.bind(loop_label);
-                self.code
-                    .emit(|e| e.subs_imm(Gpr::x(10), Gpr::x(10), 1, false));
-                let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-                self.code.b_cond(Cond::Eq, fail_label);
-                self.code
-                    .emit(|e| e.ldr_regoff(Gpr::x(12), Gpr::x(11), Gpr::x(10), 3));
-                let key = self.source_reg(triple[0]);
-                self.code
-                    .emit(|e| e.cmp_reg(Gpr::x(12), key, Shift::Lsl, 0));
+                self.code.emit(|e| e.subs_imm(TMP3, TMP3, 1, false));
+                self.code.b_cond(Cond::Eq, fail);
+                self.code.emit(|e| e.ldr_regoff(TMP4, TMP2, TMP3, 3));
+                self.cmp_arg(TMP4, triple[0]);
                 self.code.b_cond(Cond::Ne, loop_label);
                 if !is_scratch_x(triple[1]) {
-                    self.emit_flatmap_value_to_destination(triple[1], Gpr::x(8), Gpr::x(10));
+                    let dst = self.pair_destination(triple[1], SUPER_TMP);
+                    self.code.emit(|e| e.ldr_regoff(dst.reg, TMP1, TMP3, 3));
+                    self.flush_var(dst);
                 }
             }
             self.code.b(done);
@@ -541,317 +476,272 @@ impl BeamModuleAssembler {
         self.code.emit(|e| {
             e.mov_const(ARG4, count)?;
             crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
-            e.mov_const(
-                Gpr::x(17),
-                crate::rt::beam_jit_get_map_elements as *const () as u64,
-            )?;
-            e.str_uoff(Gpr::x(30), Gpr::x(21), process::I as u32)?;
-            e.blr(Gpr::x(17))
+            runtime_call(e, addr(crate::rt::beam_jit_get_map_elements as *const ()))
         });
         emit_leave_runtime(&mut self.code, 6, Update::X_REGS);
-        self.code
-            .emit(|e| e.ldr_uoff(Gpr::x(30), Gpr::x(21), process::I as u32));
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        self.code.cbz(ARG1, fail_label);
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        self.code.cbz(Gpr::x(0), fail_label);
-        if can_inline {
-            self.code.bind(done);
-        }
+        self.code.cbz(ARG1, fail);
+        self.code.bind(done);
     }
 
     /// Emits a small literal flatmap in OTP's header, size, keys, values layout.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_i_new_small_map_lit), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:258, OTP-29.1.1.
     pub fn emit_i_new_small_map_lit(
         &mut self,
-        dst: ArgVal,
-        live: ArgVal,
-        keys: ArgVal,
-        size: ArgVal,
+        dst: ArgRegister,
+        live: ArgWord,
+        keys: ArgLiteral,
+        size: ArgWord,
         values: &[ArgVal],
     ) {
-        debug_assert_eq!(size.val as usize, values.len());
-        // `emit_gc_test(ArgWord(0), ArgWord(args.size() + MAP_HEADER_FLATMAP_SZ + 1), Live)`.
-        self.emit_gc_test(0, values.len() as u32 + 3, live.val as u32);
-        let count = u64::try_from(values.len()).expect("map size overflow");
-        let words = count.checked_add(3).expect("map allocation overflow");
-        // Arity field 1, type 0. The flatmap test masks with 0xfc, so this word
-        // still compares equal to HAMT_SUBTAG_HEAD_FLATMAP.
-        self.code
-            .emit(|e| e.mov_const(Gpr::x(8), MAP_HEADER_FLATMAP));
-        self.code.emit(|e| e.str_post(Gpr::x(8), HTOP, 8));
-        self.code.emit(|e| e.mov_const(Gpr::x(8), count));
-        self.code.emit(|e| e.str_post(Gpr::x(8), HTOP, 8));
-        let keys = self.source_reg(keys);
-        self.code.emit(|e| e.str_post(keys, HTOP, 8));
-        for value in values {
-            let value = self.source_reg_into(*value, Gpr::x(17));
+        debug_assert_eq!(size.get() as usize, values.len());
+        let dst = ArgVal::from(dst);
+        self.emit_gc_test(ArgWord::new(0), ArgWord::new(values.len() as u64 + 3), live);
+        let mut data = Vec::with_capacity(values.len() + 3);
+        data.extend([ArgVal::word(MAP_HEADER_FLATMAP), size.into(), keys.into()]);
+        data.extend_from_slice(values);
+
+        let dst_is_src = values.contains(&dst);
+        if dst_is_src {
+            self.code.emit(|e| e.add_imm(TMP1, HTOP, 2, false));
+        } else {
+            let ptr = self.pair_destination(dst, TMP1);
+            self.code.emit(|e| e.add_imm(ptr.reg, HTOP, 2, false));
+            self.flush_var(ptr);
+        }
+
+        let (pairs, remainder) = data.as_chunks::<2>();
+        for (pair_index, &[first, second]) in pairs.iter().enumerate() {
+            if pair_index % 64 == 0 {
+                self.check_pending_stubs();
+            }
+            let (first, second) = self.load_two_sources(first, TMP2, second, TMP3);
+            self.code.emit(|e| e.stp_post(first, second, HTOP, 16));
+        }
+        if let [value] = remainder {
+            let value = self.source_reg_into(*value, SUPER_TMP);
             self.code.emit(|e| e.str_post(value, HTOP, 8));
         }
-        self.code
-            .emit(|e| e.sub_imm(Gpr::x(8), HTOP, (words * 8 - 2) as u16, false));
-        self.store_map_result(dst, Gpr::x(8))
+        if dst_is_src {
+            self.mov_reg_to_arg(dst, TMP1);
+        }
     }
 
     /// Emits construction through the runtime map allocation helper.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_new_map), OTP-29.1.1.
-    pub fn emit_new_map(&mut self, dst: ArgVal, live: ArgVal, size: ArgVal, args: &[ArgVal]) {
-        debug_assert_eq!(size.val as usize, args.len());
-        let live = live.val as u32;
-        debug_assert!(
-            !(!args.len().is_multiple_of(2)),
-            "new map operands must be key/value pairs"
-        );
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:245, OTP-29.1.1.
+    pub fn emit_new_map(
+        &mut self,
+        dst: ArgRegister,
+        live: ArgWord,
+        _size: ArgWord,
+        args: &[ArgVal],
+    ) {
         self.embed_vararg_rodata(args, ARG5);
-        self.code.emit(|e| {
-            e.mov_const(ARG3, u64::from(live))?;
-            e.mov_const(ARG4, args.len() as u64)
-        });
+        self.mov_arg_to_reg(ARG3, live.into());
+        self.code.emit(|e| e.mov_const(ARG4, args.len() as u64));
         self.fragment_call(self.ga(GlobalLabels::NewMapShared));
-        self.store_map_result(dst, ARG1)
+        self.mov_reg_to_arg(dst.into(), ARG1)
     }
 
     /// Emits associative map update through the runtime helper.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_update_map_assoc), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:576, OTP-29.1.1.
     pub fn emit_update_map_assoc(
         &mut self,
-        src: ArgVal,
-        dst: ArgVal,
-        live: ArgVal,
-        size: ArgVal,
+        src: ArgSource,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
         updates: &[ArgVal],
     ) {
-        debug_assert_eq!(size.val as usize, updates.len());
-        let live = live.val as u32;
-        debug_assert!(
-            !(!updates.len().is_multiple_of(2)),
-            "map update operands must be key/value pairs"
-        );
-        if updates.len() == 2 {
-            for (target, value) in [
-                (Gpr::x(1), updates[0]),
-                (Gpr::x(2), updates[1]),
-                (Gpr::x(3), src),
-            ] {
-                let reg = self.source_reg(value);
-                self.code.emit(|e| e.mov_reg(target, reg));
-            }
+        debug_assert_eq!(size.get() as usize, updates.len());
+        if let [key, value] = updates {
+            self.emit_load_args(key.r#as(), ARG2, value.r#as(), ARG3, src, ARG4);
             self.fragment_call(self.ga(GlobalLabels::UpdateMapSingleAssocShared));
-            return self.store_map_result(dst, Gpr::x(0));
+        } else {
+            let source = self.source_reg_into(src.into(), TMP1);
+            self.embed_vararg_rodata(updates, ARG5);
+            self.mov_reg_to_arg(ArgXRegister::new(live.get() as u32).into(), source);
+            self.mov_arg_to_reg(ARG3, live.into());
+            self.code.emit(|e| e.mov_const(ARG4, updates.len() as u64));
+            self.fragment_call(self.ga(GlobalLabels::UpdateMapAssocShared));
         }
-        let source = self.source_reg_into(src, TMP1);
-        self.embed_vararg_rodata(updates, ARG5);
-        self.store_map_result(ArgVal::xreg(live), source);
-        self.code.emit(|e| {
-            e.mov_const(ARG3, u64::from(live))?;
-            e.mov_const(ARG4, updates.len() as u64)
-        });
-        self.fragment_call(self.ga(GlobalLabels::UpdateMapAssocShared));
-        self.store_map_result(dst, ARG1)
+        self.mov_reg_to_arg(dst.into(), ARG1)
     }
 
     /// Emits exact map update and routes missing keys to `fail` when supplied.
-    // Port of erts/emulator/beam/jit/arm/instr_map.cpp (emit_update_map_exact), OTP-29.1.1.
+    // Port of erts/emulator/beam/jit/arm/instr_map.cpp:687, OTP-29.1.1.
     pub fn emit_update_map_exact(
         &mut self,
-        src: ArgVal,
-        fail: ArgVal,
-        dst: ArgVal,
-        live: ArgVal,
-        size: ArgVal,
+        src: ArgSource,
+        fail: ArgLabel,
+        dst: ArgRegister,
+        live: ArgWord,
+        size: ArgWord,
         updates: &[ArgVal],
     ) {
-        debug_assert_eq!(size.val as usize, updates.len());
-        let (fail, live) = (fail.val as u32, live.val as u32);
-        debug_assert!(
-            !(!updates.len().is_multiple_of(2)),
-            "map update operands must be key/value pairs"
-        );
-        if updates.len() == 2 && fail == 0 {
-            for (target, value) in [
-                (Gpr::x(1), updates[0]),
-                (Gpr::x(2), updates[1]),
-                (Gpr::x(3), src),
-            ] {
-                let reg = self.source_reg(value);
-                self.code.emit(|e| e.mov_reg(target, reg));
-            }
+        debug_assert_eq!(size.get() as usize, updates.len());
+        if let [key, value] = updates
+            && fail.get() == 0
+        {
+            self.emit_load_args(key.r#as(), ARG2, value.r#as(), ARG3, src, ARG4);
             self.fragment_call(self.ga(GlobalLabels::UpdateMapSingleExactBodyShared));
-            return self.store_map_result(dst, Gpr::x(0));
-        }
-        let source = self.source_reg_into(src, ARG4);
-        self.embed_vararg_rodata(updates, ARG5);
-        self.store_map_result(ArgVal::xreg(live), source);
-        self.code.emit(|e| {
-            e.mov_const(ARG3, u64::from(live))?;
-            e.mov_const(ARG4, updates.len() as u64)
-        });
-        if fail != 0 {
-            self.fragment_call(self.ga(GlobalLabels::UpdateMapExactGuardShared));
-            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-            self.code.cbz(ARG1, fail_label);
         } else {
-            self.fragment_call(self.ga(GlobalLabels::UpdateMapExactBodyShared));
+            let source = self.source_reg_into(src.into(), ARG4);
+            self.embed_vararg_rodata(updates, ARG5);
+            self.mov_reg_to_arg(ArgXRegister::new(live.get() as u32).into(), source);
+            self.mov_arg_to_reg(ARG3, live.into());
+            self.code.emit(|e| e.mov_const(ARG4, updates.len() as u64));
+            if fail.get() != 0 {
+                self.fragment_call(self.ga(GlobalLabels::UpdateMapExactGuardShared));
+                let fail_label = self.resolve_beam_label(fail);
+                self.code.cbz(ARG1, fail_label);
+            } else {
+                self.fragment_call(self.ga(GlobalLabels::UpdateMapExactBodyShared));
+            }
         }
-        self.store_map_result(dst, ARG1)
+        self.mov_reg_to_arg(dst.into(), ARG1)
+    }
+
+    // Port of erts/emulator/beam/jit/arm/beam_asm.hpp:1618, OTP-29.1.1 (emit_load_args).
+    fn emit_load_args(
+        &mut self,
+        src1: ArgSource,
+        dst1: Gpr,
+        src2: ArgSource,
+        dst2: Gpr,
+        src3: ArgSource,
+        dst3: Gpr,
+    ) {
+        let (src1, src2, src3) = (ArgVal::from(src1), ArgVal::from(src2), ArgVal::from(src3));
+        let (first, second, third) = if is_register_backed(src1) || !src1.is_register() {
+            let first = self.source_reg_into(src1, dst1);
+            let (second, third) = self.load_two_sources(src2, dst2, src3, dst3);
+            (first, second, third)
+        } else if is_register_backed(src2) || !src2.is_register() {
+            let (first, third) = self.load_two_sources(src1, dst1, src3, dst3);
+            let second = self.source_reg_into(src2, dst2);
+            (first, second, third)
+        } else {
+            let (first, second) = self.load_two_sources(src1, dst1, src2, dst2);
+            let third = self.source_reg_into(src3, dst3);
+            (first, second, third)
+        };
+        for (src, dst) in [(first, dst1), (second, dst2), (third, dst3)] {
+            if src != dst {
+                self.code.emit(|e| e.mov_reg(dst, src));
+            }
+        }
     }
 
     /// Emits Erlang's strict boolean `and/2` BIF.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_and), OTP-29.1.1.
-    pub fn emit_bif_and(&mut self, fail: ArgVal, src1: ArgVal, src2: ArgVal, dst: ArgVal) {
-        let fail = fail.val as u32;
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:294, OTP-29.1.1.
+    pub fn emit_bif_and(
+        &mut self,
+        fail: ArgLabel,
+        src1: ArgSource,
+        src2: ArgSource,
+        dst: ArgRegister,
+    ) {
         self.emit_boolean_binary(fail, src1, src2, dst, false)
     }
 
     /// Emits Erlang's strict boolean `or/2` BIF.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_or), OTP-29.1.1.
-    pub fn emit_bif_or(&mut self, fail: ArgVal, src1: ArgVal, src2: ArgVal, dst: ArgVal) {
-        let fail = fail.val as u32;
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:1215, OTP-29.1.1.
+    pub fn emit_bif_or(
+        &mut self,
+        fail: ArgLabel,
+        src1: ArgSource,
+        src2: ArgSource,
+        dst: ArgRegister,
+    ) {
         self.emit_boolean_binary(fail, src1, src2, dst, true)
     }
 
     /// Emits Erlang's strict boolean `not/1` BIF.
-    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp (emit_bif_not), OTP-29.1.1.
-    pub fn emit_bif_not(&mut self, fail: ArgVal, src: ArgVal, dst: ArgVal) {
-        let fail = fail.val as u32;
-        let value = self.source_reg(src);
-        self.code.emit(|e| e.and_imm(Gpr::x(8), value, !0x40));
-        self.code.emit(|e| e.cmp_imm(Gpr::x(8), ATOM_TAG, false));
-        if fail != 0 {
-            let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-            self.code.b_cond(Cond::Ne, fail_label);
+    // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:1177, OTP-29.1.1.
+    pub fn emit_bif_not(&mut self, fail: ArgLabel, src: ArgRegister, dst: ArgRegister) {
+        let next = self.code.new_label();
+        let src = self.source_reg_into(src.into(), TMP1);
+        let dst = self.pair_destination(dst.into(), TMP2);
+        self.code.emit(|e| {
+            e.and_imm(TMP3, src, !0x40)?;
+            e.cmp_imm(TMP3, ATOM_TAG, false)
+        });
+        if fail.get() == 0 {
+            self.code.b_cond(Cond::Eq, next);
+            self.mov_reg_to_arg(ArgXRegister::new(0).into(), src);
+            self.fragment_call(self.ga(GlobalLabels::HandleNotError));
         } else {
-            let badarg = self.code.new_label();
-            let done = self.code.new_label();
-            self.code.b_cond(Cond::Ne, badarg);
-            self.code.emit(|e| e.eor_imm(Gpr::x(9), value, 0x40));
-            self.store_map_result(dst, Gpr::x(9));
-            self.code.b(done);
-            self.code.bind(badarg);
-            // `mov_var(XREG0, src); fragment_call(ga->get_handle_not_error())`.
-            self.emit_raise_badarg(&NOT_MFA, &[value]);
-            self.code.bind(done);
-            return;
+            let fail = self.resolve_beam_label(fail);
+            self.code.b_cond(Cond::Ne, fail);
         }
-        self.code.emit(|e| e.eor_imm(Gpr::x(9), value, 0x40));
-        self.store_map_result(dst, Gpr::x(9))
+        self.code.bind(next);
+        self.code.emit(|e| e.eor_imm(dst.reg, src, 0x40));
+        self.flush_var(dst)
     }
 
     // Port of erts/emulator/beam/jit/arm/instr_guard_bifs.cpp:294-340,1215-1250, OTP-29.1.1.
     fn emit_boolean_binary(
         &mut self,
-        fail: u32,
-        lhs: ArgVal,
-        rhs: ArgVal,
-        dst: ArgVal,
+        fail: ArgLabel,
+        lhs: ArgSource,
+        rhs: ArgSource,
+        dst: ArgRegister,
         is_or: bool,
     ) {
-        let left = self.source_reg(lhs);
-        self.code.emit(|e| e.mov_reg(Gpr::x(8), left));
-        let right = self.source_reg_into(rhs, Gpr::x(17));
-        self.code.emit(|e| e.mov_reg(Gpr::x(9), right));
-        self.code.emit(|e| e.and_imm(Gpr::x(10), Gpr::x(8), !0x40));
-        self.code.emit(|e| e.cmp_imm(Gpr::x(10), ATOM_TAG, false));
-        if fail == 0 {
-            let badarg = self.code.new_label();
-            let done = self.code.new_label();
-            self.code.b_cond(Cond::Ne, badarg);
-            self.code.emit(|e| e.and_imm(Gpr::x(10), Gpr::x(9), !0x40));
-            self.code.emit(|e| e.cmp_imm(Gpr::x(10), ATOM_TAG, false));
-            self.code.b_cond(Cond::Ne, badarg);
-            let shifted = arinsal_a64::enc::Shifted {
-                reg: Gpr::x(9),
-                shift: arinsal_a64::enc::Shift::Lsl,
-                amount: 0,
-            };
-            self.code.emit(|e| {
-                if is_or {
-                    e.orr_reg(Gpr::x(11), Gpr::x(8), shifted)
-                } else {
-                    e.and_reg(Gpr::x(11), Gpr::x(8), shifted)
-                }
-            });
-            self.store_map_result(dst, Gpr::x(11));
-            self.code.b(done);
-            self.code.bind(badarg);
-            // `mov_var(XREG0, src1); mov_var(XREG1, src2); fragment_call(handle_and/or_error)`.
-            let mfa = if is_or { &OR_MFA } else { &AND_MFA };
-            self.emit_raise_badarg(mfa, &[Gpr::x(8), Gpr::x(9)]);
-            self.code.bind(done);
-            return;
-        }
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        self.code.b_cond(Cond::Ne, fail_label);
-        self.code.emit(|e| e.and_imm(Gpr::x(10), Gpr::x(9), !0x40));
-        self.code.emit(|e| e.cmp_imm(Gpr::x(10), ATOM_TAG, false));
-        let fail_label = self.resolve_beam_label(ArgLabel::new(fail));
-        self.code.b_cond(Cond::Ne, fail_label);
-        let shifted = arinsal_a64::enc::Shifted {
-            reg: Gpr::x(9),
-            shift: arinsal_a64::enc::Shift::Lsl,
+        let next = self.code.new_label();
+        let (lhs, rhs) = (ArgVal::from(lhs), ArgVal::from(rhs));
+        let (left, right) = self.load_two_sources(lhs, TMP1, rhs, TMP2);
+        let dst = self.pair_destination(dst.into(), TMP3);
+        let right = Shifted {
+            reg: right,
+            shift: Shift::Lsl,
             amount: 0,
         };
+
+        if self.exact_type(lhs, type_id::ATOM) && self.exact_type(rhs, type_id::ATOM) {
+            self.code.emit(|e| {
+                e.orr_reg(TMP3, left, right)?;
+                e.tst_imm(TMP3, !0x7f)
+            });
+        } else {
+            self.code.emit(|e| {
+                e.and_imm(TMP3, left, !0x40)?;
+                e.and_imm(TMP4, right.reg, !0x40)?;
+                e.cmp_imm(TMP3, ATOM_TAG, false)?;
+                e.ccmp_reg(TMP3, TMP4, 0, Cond::Eq)
+            });
+        }
+
+        if fail.get() != 0 {
+            let fail = self.resolve_beam_label(fail);
+            self.code.b_cond(Cond::Ne, fail);
+        } else {
+            self.code.b_cond(Cond::Eq, next);
+            self.mov_reg_to_arg(ArgXRegister::new(0).into(), left);
+            self.mov_reg_to_arg(ArgXRegister::new(1).into(), right.reg);
+            let error = if is_or {
+                GlobalLabels::HandleOrError
+            } else {
+                GlobalLabels::HandleAndError
+            };
+            self.fragment_call(self.ga(error));
+        }
+
+        self.code.bind(next);
         self.code.emit(|e| {
             if is_or {
-                e.orr_reg(Gpr::x(11), Gpr::x(8), shifted)
+                e.orr_reg(dst.reg, left, right)
             } else {
-                e.and_reg(Gpr::x(11), Gpr::x(8), shifted)
+                e.and_reg(dst.reg, left, right)
             }
         });
-        self.store_map_result(dst, Gpr::x(11))
-    }
-
-    // Port of `mov_arg(Dst, a64::Mem(TMP1, TMP3, a64::lsl(3)))` in
-    // erts/emulator/beam/jit/arm/instr_map.cpp:459, OTP-29.1.1. A cached X destination can
-    // load straight from the flatmap values; memory-backed destinations need a scratch word.
-    fn emit_flatmap_value_to_destination(&mut self, dst: ArgVal, values: Gpr, index: Gpr) {
-        if let ArgVal {
-            ty: Type::XReg,
-            val: register @ 0..NUM_REGISTER_BACKED_XREGS_U64,
-        } = dst
-        {
-            let destination = X[register as usize];
-            self.code
-                .emit(|e| e.ldr_regoff(destination, values, index, 3));
-            return;
-        }
-        self.code
-            .emit(|e| e.ldr_regoff(SUPER_TMP, values, index, 3));
-        self.store_map_result(dst, SUPER_TMP)
-    }
-
-    pub(crate) fn store_map_result(&mut self, dst: ArgVal, src: Gpr) {
-        match dst {
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } if i < 6 => self.code.emit(|e| e.mov_reg(X[i as usize], src)),
-            ArgVal {
-                ty: Type::YReg,
-                val: i,
-            } => self.code.emit(|e| e.str_uoff(src, E, (i * 8) as u32)),
-            ArgVal {
-                ty: Type::XReg,
-                val: i,
-            } => self
-                .code
-                .emit(|e| e.str_uoff(src, Gpr::x(19), crate::arm::beam_asm::x_ref(i as u32))),
-            _ => {
-                unreachable!("map destination must be X or Y register")
-            }
-        }
+        self.flush_var(dst)
     }
 }
 
 /// OTP's `SCRATCH_X_REG` (X1023): a destination whose value is not wanted.
 fn is_scratch_x(dst: ArgVal) -> bool {
-    matches!(
-        dst,
-        ArgVal {
-            ty: Type::XReg,
-            val: 1023
-        }
-    )
+    dst.is_x_register() && dst.r#as::<ArgXRegister>().get() == 1023
 }
 
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:650-683
@@ -863,19 +753,15 @@ fn emit_update_map_single_exact_body_shared(code: &mut CodeBuffer, raise_excepti
     let freason = std::mem::offset_of!(crate::ProcessHeader, exc.freason) as u32;
 
     code.emit(|e| e.str_uoff(Gpr::x(1), Gpr::x(19), tmp_mem2));
-    code.emit(|e| {
-        e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
-        e.mov_reg(Gpr::x(29), Gpr::sp())
-    });
+    enter_runtime_frame(code);
     emit_enter_runtime(code, 6, Update::HEAP_ALLOC);
     code.emit(|e| {
         e.mov_reg(ARG1, Gpr::x(21))?;
         e.add_imm(ARG5, Gpr::x(19), tmp_mem1 as u16, false)?;
-        e.mov_const(Gpr::x(17), crate::rt::erts_maps_update as *const () as u64)?;
-        e.blr(Gpr::x(17))
+        runtime_call(e, addr(crate::rt::erts_maps_update as *const ()))
     });
     emit_leave_runtime(code, 6, Update::HEAP_ALLOC);
-    code.emit(|e| e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16));
+    leave_runtime_frame(code);
     code.cbz(Gpr::w(0), error);
     code.emit(|e| e.ldr_uoff(Gpr::x(0), Gpr::x(19), tmp_mem1));
     code.emit(|e| e.ret(Gpr::x(30)));
@@ -901,19 +787,15 @@ fn emit_vector_map_shared(
     update: Update,
     raise_exception: Option<Label>,
 ) {
-    code.emit(|e| {
-        e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
-        e.mov_reg(Gpr::x(29), Gpr::sp())
-    });
+    enter_runtime_frame(code);
     emit_enter_runtime(code, 6, update);
     code.emit(|e| {
         e.mov_reg(ARG1, Gpr::x(21))?;
         crate::arm::beam_asm::load_x_reg_array(e, ARG2)?;
-        e.mov_const(Gpr::x(17), runtime as u64)?;
-        e.blr(Gpr::x(17))
+        runtime_call(e, runtime)
     });
     emit_leave_runtime(code, 6, update);
-    code.emit(|e| e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16));
+    leave_runtime_frame(code);
     let Some(raise_exception) = raise_exception else {
         code.emit(|e| e.ret(Gpr::x(30)));
         return;
@@ -928,21 +810,15 @@ fn emit_vector_map_shared(
 // Port of erts/emulator/beam/jit/arm/instr_map.cpp:561-577
 // (emit_update_map_single_assoc_shared), OTP-29.1.1. ARG2 = key, ARG3 = value, ARG4 = map.
 fn emit_update_map_single_assoc_shared(code: &mut CodeBuffer) {
-    code.emit(|e| {
-        e.stp_pre(Gpr::x(29), Gpr::x(30), Gpr::sp(), -16)?;
-        e.mov_reg(Gpr::x(29), Gpr::sp())
-    });
+    enter_runtime_frame(code);
     emit_enter_runtime(code, 6, Update::HEAP_ALLOC);
     code.emit(|e| {
         e.mov_reg(ARG1, Gpr::x(21))?;
-        e.mov_const(Gpr::x(17), crate::rt::erts_maps_put as *const () as u64)?;
-        e.blr(Gpr::x(17))
+        runtime_call(e, addr(crate::rt::erts_maps_put as *const ()))
     });
     emit_leave_runtime(code, 6, Update::HEAP_ALLOC);
-    code.emit(|e| {
-        e.ldp_post(Gpr::x(29), Gpr::x(30), Gpr::sp(), 16)?;
-        e.ret(Gpr::x(30))
-    });
+    leave_runtime_frame(code);
+    code.emit(|e| e.ret(Gpr::x(30)));
 }
 
 /// `mov_imm(ARG4, 0); a.b(labels[raise_exception])`.

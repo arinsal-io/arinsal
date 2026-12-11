@@ -1,6 +1,11 @@
 //! Port of erts/emulator/beam/erl_proc_sig_queue.c and erl_monitor_link.c, OTP-29.1.1.
 
-use super::*;
+use super::handle::erts_proc_sig_new_unlink_id;
+use crate::erl_message;
+use crate::process::*;
+use crate::{Event, Pid, Process, Signal};
+use arinsal_term::{Atom, Term, TermBuilder, size_object};
+use std::sync::atomic::Ordering;
 
 // Port of erts/emulator/beam/erl_proc_sig_queue.c:2629-2670 (erts_proc_sig_send_unlink),
 // OTP-29.1.1.
@@ -10,7 +15,7 @@ pub(crate) fn erts_proc_sig_send_unlink(
     to: Pid,
 ) -> u64 {
     let (process, uniq) = sender.map_or((None, None), |(p, uniq)| (Some(p), Some(uniq)));
-    let id = super::erts_proc_sig_new_unlink_id(uniq);
+    let id = erts_proc_sig_new_unlink_id(uniq);
     let op = crate::monitor_link::UnlinkOp::new(from, id)
         .into_signal::<crate::proc_create::MonitorInfo, crate::proc_create::OriginMonitor, Event>(
             false,
@@ -53,7 +58,7 @@ impl Process {
     /// erts_proc_sig_handle_incoming, ERTS_SIG_Q_OP_MONITOR): a remote origin's half goes into
     /// the monitor tree; a local origin, including a resource, goes into the local-target list.
     #[inline]
-    pub(super) fn insert_target_process_monitor_half(
+    pub(crate) fn insert_target_process_monitor_half(
         monitors: &mut crate::proc_create::MonitorTree,
         lt_monitors: &mut crate::proc_create::TargetMonitorList,
         target: crate::proc_create::ProcessMonitor,
@@ -70,7 +75,7 @@ impl Process {
     /// ERTS_SIG_Q_OP_DEMONITOR): both are released.
     /// Returns the signal handling cost, including the resource acknowledgement when applicable.
     #[inline]
-    pub(super) fn remove_demonitored_target_half(
+    pub(crate) fn remove_demonitored_target_half(
         monitors: &mut crate::proc_create::MonitorTree,
         lt_monitors: &mut crate::proc_create::TargetMonitorList,
         origin: crate::proc_create::ProcessMonitor,
@@ -109,7 +114,7 @@ impl crate::CP<'_> {
     /// Convert an immediate DOWN using the live origin in the same monitor allocation.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c (erts_proc_sig_handle_incoming,
     // ERTS_SIG_Q_OP_MONITOR_DOWN), OTP-29.1.1.
-    pub(super) fn handle_monitor_down_half(
+    pub(crate) fn handle_monitor_down_half(
         &mut self,
         next: SaveField,
         target: crate::proc_create::ProcessMonitor,
@@ -137,7 +142,7 @@ impl crate::CP<'_> {
         };
         let (cost, priority) = self.convert_to_down_message(next, sender, origin, reason, traced);
         let origin = self.monitors_mut().remove_down_origin(&target);
-        crate::signals::finish_origin_monitor_down(self, &origin);
+        crate::erl_proc_sig_queue::finish_origin_monitor_down(self, &origin);
         if priority {
             self.prio_item_deleted(crate::receive::PrioItemType::Monitor);
         }
@@ -163,23 +168,22 @@ impl crate::CP<'_> {
         let mut messages = crate::ErtsSignalInQueue::new_unbound();
         messages.init();
         for _ in 0..count {
-            let message =
-                if super::message::erts_try_alloc_message_on_heap(self.process(), state, 3) {
-                    let mut message = crate::erts_alloc_message(0);
-                    crate::trace_bp::adjust_memory_break(self.psd_mut(), -3);
-                    let mut heap = arinsal_term::HeapReservation::new(self.heap_mut(), 3);
-                    message.message_words_mut().term =
-                        TermBuilder::new(&mut heap).tuple2(nodedown, node);
-                    message.set_from(from);
-                    message
-                } else {
-                    Message::alloc_message_fragment(
-                        from,
-                        3,
-                        state & crate::psflg::OFF_HEAP_MSGQ != 0,
-                        |heap| TermBuilder::new(heap).tuple2(nodedown, node),
-                    )
-                };
+            let message = if erl_message::erts_try_alloc_message_on_heap(self.process(), state, 3) {
+                let mut message = crate::erts_alloc_message(0);
+                crate::trace_bp::adjust_memory_break(self.psd_mut(), -3);
+                let mut heap = arinsal_term::HeapReservation::new(self.heap_mut(), 3);
+                message.message_words_mut().term =
+                    TermBuilder::new(&mut heap).tuple2(nodedown, node);
+                message.set_from(from);
+                message
+            } else {
+                Message::alloc_message_fragment(
+                    from,
+                    3,
+                    state & crate::psflg::OFF_HEAP_MSGQ != 0,
+                    |heap| TermBuilder::new(heap).tuple2(nodedown, node),
+                )
+            };
             messages.prepend_message_node(message);
         }
         if count != 0 {
@@ -197,7 +201,7 @@ impl crate::CP<'_> {
     /// consuming the monitor.
     // Port of erts/emulator/beam/erl_proc_sig_queue.c:5170-5202 (`handle_persistent_mon_msg`,
     // `ERTS_MON_TYPE_TIME_OFFSET`), OTP-29.1.1.
-    pub(super) fn handle_persistent_time_offset_msg(
+    pub(crate) fn handle_persistent_time_offset_msg(
         &mut self,
         next: SaveField,
         signal: MessageNodePtr,
@@ -242,7 +246,7 @@ impl crate::CP<'_> {
 
     /// Queues a DOWN message the sender built, if the origin monitor is still active.
     /// Port of erts/emulator/beam/erl_proc_sig_queue.c:6355 (ERTS_SIG_Q_OP_MONITOR_DOWN).
-    pub(super) fn convert_prepared_down_message(
+    pub(crate) fn convert_prepared_down_message(
         &mut self,
         next: SaveField,
         signal: MessageNodePtr,
@@ -251,10 +255,10 @@ impl crate::CP<'_> {
         // erl_proc_sig_queue.c:6381-6386: a reason received from another node is decoded
         // before the monitor lookup; a failed decode just removes the signal.
         let tag = MessageNode::tag_of(signal);
-        let decoded = !super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal))
+        let decoded = !erl_message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal))
             .reason
             .is_non_value()
-            || super::message::erts_proc_sig_decode_dist_exit(
+            || erl_message::erts_proc_sig_decode_dist_exit(
                 tag,
                 MessageNode::gen_exit_fragment_of(signal),
             );
@@ -262,7 +266,7 @@ impl crate::CP<'_> {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
             return 0;
         }
-        let data = super::message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
+        let data = erl_message::exit_signal_data(&MessageNode::gen_exit_fragment_of(signal));
         let reference = data.reference;
         let Some(origin) = self.process().monitors().get(reference) else {
             drop(self.sig_cont_mut().remove_nm_sig(signal, None));
@@ -311,7 +315,7 @@ impl crate::CP<'_> {
             .monitors_mut()
             .remove(reference)
             .expect("the origin remains active under MAIN");
-        crate::signals::finish_origin_monitor_down(self, &origin);
+        crate::erl_proc_sig_queue::finish_origin_monitor_down(self, &origin);
         if origin.view().dist_target().is_some() {
             crate::dist::release_origin(origin);
         }
@@ -379,7 +383,7 @@ impl crate::CP<'_> {
                 arinsal_term::nc_heap_size(other)
             } + arinsal_term::nc_heap_size(reference);
         let (tag, buffer) = origin.info().take_down_tag();
-        let node = if super::message::erts_try_alloc_message_on_heap(self.process(), state, hsz) {
+        let node = if erl_message::erts_try_alloc_message_on_heap(self.process(), state, hsz) {
             if let Some(buffer) = buffer {
                 // Port of erl_proc_sig_queue.c:3934 (save_heap_frag_eterm), OTP-29.1.1.
                 self.heap_mut().link_message_buffer(buffer);
@@ -413,7 +417,7 @@ impl crate::CP<'_> {
                     let message = node.message_words_mut();
                     let fragment = message.take_heap_frag().expect("DOWN message fragment");
                     buffer.fragment_mut().attach_message_buffer(fragment);
-                    message.data = Some(super::MessageData::heap_frag(buffer));
+                    message.data = Some(MessageData::heap_frag(buffer));
                 }
             }
             node

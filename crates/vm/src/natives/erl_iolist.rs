@@ -18,7 +18,7 @@ use crate::natives::erl_iolist_generic::{
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::raw::Cons;
-use arinsal_term::{MagicBin, Term, TermBuilder};
+use arinsal_term::{ErtsCodePtr, MagicBin, Term, TermBuilder};
 
 static IOLIST_SIZE_CONTINUE_EXPORT: crate::export::ExportStatic =
     crate::export::ExportStatic::new();
@@ -137,7 +137,11 @@ pub(crate) fn create_holder<T: arinsal_term::MagicPayload>(
 
 /// `erlang:iolist_size/1`.
 // Port of erts/emulator/beam/erl_iolist.c (iolist_size_1), OTP-29.1.1.
-pub(crate) extern "C" fn iolist_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn iolist_size_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     let mut state = SizeState {
@@ -146,23 +150,25 @@ pub(crate) extern "C" fn iolist_size_1(c_p: *mut ProcessHeader, reg: *mut u64, _
         arg,
     };
     state.iolist.set_reds_left(p);
-    iolist_size_dispatch(p, reg, Term::NON_VALUE, &mut state)
+    crate::native_hooks::from_raw(iolist_size_dispatch(p, reg, Term::NON_VALUE, &mut state))
 }
 
 /// `erts_internal:iolist_size_continue/1`.
 // Port of erts/emulator/beam/erl_iolist.c (iolist_size_continue), OTP-29.1.1.
 pub(crate) extern "C" fn iolist_size_continue_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    mref.with_magic_payload_mut::<SizeHolder, _>(|holder| {
-        holder.iolist.set_reds_left(p);
-        iolist_size_dispatch(p, reg, mref, &mut holder.0)
-    })
-    .expect("iolist_size continuation owns its magic binary")
+    crate::native_hooks::from_raw(
+        mref.with_magic_payload_mut::<SizeHolder, _>(|holder| {
+            holder.iolist.set_reds_left(p);
+            iolist_size_dispatch(p, reg, mref, &mut holder.0)
+        })
+        .expect("iolist_size continuation owns its magic binary"),
+    )
 }
 
 /// `iolist_size_accumulate`: add the bit count to the integer accumulator in bytes.
@@ -197,7 +203,7 @@ fn iolist_size_accumulate(p: &mut crate::CP<'_>, state: &mut SizeState) -> bool 
 // Port of erts/emulator/beam/erl_iolist.c (iolist_size_dispatch), OTP-29.1.1.
 fn iolist_size_dispatch(
     p: &mut crate::CP<'_>,
-    reg: *mut u64,
+    reg: *mut Term,
     mut mref: Term,
     state: &mut SizeState,
 ) -> u64 {
@@ -252,60 +258,64 @@ fn iolist_size_dispatch(
 // Port of erts/emulator/beam/erl_iolist.c (binary_list_to_bin_1), OTP-29.1.1.
 pub(crate) extern "C" fn binary_list_to_bin_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    list_to_bitstring_bif(
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(list_to_bitstring_bif(
         c_p,
         reg,
         crate::bif_table::BIF_BINARY_LIST_TO_BIN_1,
         8,
         false,
-    )
+    ))
 }
 
 /// `erlang:list_to_binary/1`.
 // Port of erts/emulator/beam/erl_iolist.c (list_to_binary_1), OTP-29.1.1.
-pub(crate) extern "C" fn list_to_binary_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
-    list_to_bitstring_bif(
+pub(crate) extern "C" fn list_to_binary_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(list_to_bitstring_bif(
         c_p,
         reg,
         crate::bif_table::BIF_ERLANG_LIST_TO_BINARY_1,
         8,
         false,
-    )
+    ))
 }
 
 /// `erlang:iolist_to_binary/1`.
 // Port of erts/emulator/beam/erl_iolist.c (iolist_to_binary_1), OTP-29.1.1.
 pub(crate) extern "C" fn iolist_to_binary_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    list_to_bitstring_bif(
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(list_to_bitstring_bif(
         c_p,
         reg,
         crate::bif_table::BIF_ERLANG_IOLIST_TO_BINARY_1,
         8,
         true,
-    )
+    ))
 }
 
 /// `erlang:list_to_bitstring/1`.
 // Port of erts/emulator/beam/erl_iolist.c (list_to_bitstring_1), OTP-29.1.1.
 pub(crate) extern "C" fn list_to_bitstring_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
-    list_to_bitstring_bif(
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
+    crate::native_hooks::from_raw(list_to_bitstring_bif(
         c_p,
         reg,
         crate::bif_table::BIF_ERLANG_LIST_TO_BITSTRING_1,
         1,
         false,
-    )
+    ))
 }
 
 /// `list_to_bitstring_bif`, with the `is_bitstring` head of `iolist_to_binary_1`.
@@ -313,7 +323,7 @@ pub(crate) extern "C" fn list_to_bitstring_1(
 // OTP-29.1.1.
 fn list_to_bitstring_bif(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
+    reg: *mut Term,
     bif_number: usize,
     unit: usize,
     iolist_to_binary: bool,
@@ -378,16 +388,18 @@ fn list_to_bitstring_bif(
 // Port of erts/emulator/beam/erl_iolist.c (list_to_bitstring_continue), OTP-29.1.1.
 pub(crate) extern "C" fn list_to_bitstring_continue_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    mref.with_magic_payload_mut::<L2bHolder, _>(|holder| {
-        holder.copy.iolist.set_reds_left(p);
-        list_to_bitstring_dispatch(p, reg, &mut holder.0, Some(mref))
-    })
-    .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p))
+    crate::native_hooks::from_raw(
+        mref.with_magic_payload_mut::<L2bHolder, _>(|holder| {
+            holder.copy.iolist.set_reds_left(p);
+            list_to_bitstring_dispatch(p, reg, &mut holder.0, Some(mref))
+        })
+        .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p)),
+    )
 }
 
 // Port of erts/emulator/beam/erl_iolist.c:837 (list_to_binary_size), OTP-29.1.1.
@@ -440,7 +452,7 @@ fn list_to_bitstring_engine(sp: &mut L2bState, p: &mut crate::CP<'_>) -> IolistA
 // Port of erts/emulator/beam/erl_iolist.c (list_to_bitstring_dispatch), OTP-29.1.1.
 fn list_to_bitstring_dispatch(
     p: &mut crate::CP<'_>,
-    reg: *mut u64,
+    reg: *mut Term,
     state: &mut L2bState,
     mref: Option<Term>,
 ) -> u64 {
@@ -486,24 +498,28 @@ fn list_to_bitstring_dispatch(
 
 /// `erlang:iolist_to_iovec/1`.
 // Port of erts/emulator/beam/erl_iolist.c (iolist_to_iovec_1), OTP-29.1.1.
-pub(crate) extern "C" fn iolist_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn iolist_to_iovec_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [arg] = crate::bif_table::bif_args::<1>(reg);
     let badarg = || crate::natives::bif::bif_badarg(c_p);
     if arg == Term::NIL {
-        return crate::native_hooks::raw(Term::NIL);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     }
     let Ok(cons) = Cons::try_from(arg) else {
         let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(arg) else {
-            return badarg();
+            return crate::native_hooks::from_raw(badarg());
         };
         if size % 8 != 0 {
-            return badarg();
+            return crate::native_hooks::from_raw(badarg());
         } else if size > 0 {
             let cell = TermBuilder::new(&mut ProcessHeapHandle(p.heap_mut())).list_from_iter([arg]);
-            return crate::native_hooks::raw(cell);
+            return crate::native_hooks::from_raw(crate::native_hooks::raw(cell));
         }
-        return crate::native_hooks::raw(Term::NIL);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     };
     // Check for the `[bitstring()]` case.
     let (head, tail) = cons.pair();
@@ -511,11 +527,11 @@ pub(crate) extern "C" fn iolist_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u6
         && let Some((_, _, size)) = arinsal_term::raw::erts_get_bitstring(head)
     {
         if size % 8 != 0 {
-            return badarg();
+            return crate::native_hooks::from_raw(badarg());
         } else if size > 0 {
-            return crate::native_hooks::raw(arg);
+            return crate::native_hooks::from_raw(crate::native_hooks::raw(arg));
         }
-        return crate::native_hooks::raw(Term::NIL);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     }
     let mut state = VecState {
         copy: CopyState::new(arg),
@@ -523,23 +539,25 @@ pub(crate) extern "C" fn iolist_to_iovec_1(c_p: *mut ProcessHeader, reg: *mut u6
         arg,
     };
     state.copy.iolist.set_reds_left(p);
-    iolist_to_iovec_dispatch(p, reg, &mut state, None)
+    crate::native_hooks::from_raw(iolist_to_iovec_dispatch(p, reg, &mut state, None))
 }
 
 /// `erts_internal:iolist_to_iovec_continue/1`.
 // Port of erts/emulator/beam/erl_iolist.c (iolist_to_iovec_continue), OTP-29.1.1.
 pub(crate) extern "C" fn iolist_to_iovec_continue_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
-    mref.with_magic_payload_mut::<VecHolder, _>(|holder| {
-        holder.copy.iolist.set_reds_left(p);
-        iolist_to_iovec_dispatch(p, reg, &mut holder.0, Some(mref))
-    })
-    .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p))
+    crate::native_hooks::from_raw(
+        mref.with_magic_payload_mut::<VecHolder, _>(|holder| {
+            holder.copy.iolist.set_reds_left(p);
+            iolist_to_iovec_dispatch(p, reg, &mut holder.0, Some(mref))
+        })
+        .unwrap_or_else(|| crate::natives::bif::bif_badarg(c_p)),
+    )
 }
 
 /// `iolist_to_iovec_engine`.
@@ -580,7 +598,7 @@ fn iolist_to_iovec_engine(state: &mut VecState, p: &mut crate::CP<'_>) -> Iolist
 // Port of erts/emulator/beam/erl_iolist.c (iolist_to_iovec_dispatch), OTP-29.1.1.
 fn iolist_to_iovec_dispatch(
     p: &mut crate::CP<'_>,
-    reg: *mut u64,
+    reg: *mut Term,
     state: &mut VecState,
     mref: Option<Term>,
 ) -> u64 {

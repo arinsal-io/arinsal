@@ -103,7 +103,7 @@ pub(super) fn incoming_demonitor(
     } else if watched.as_atom().is_some() {
         if let Some(origin) = mld.name_monitor_remove::<_, _, _>(reference) {
             let origin: ProcessMonitor = origin;
-            crate::signals::erts_proc_sig_send_demonitor(None, remote, false, origin);
+            crate::erl_proc_sig_queue::erts_proc_sig_send_demonitor(None, remote, false, origin);
         }
     } else {
         return None;
@@ -327,7 +327,7 @@ pub(super) fn monitor_connection_down(monitor: ProcessMonitor) -> isize {
         send_monitor_down_noconnection(monitor);
     } else {
         let from = monitor.view().watcher();
-        crate::signals::erts_proc_sig_send_demonitor(None, from, false, monitor);
+        crate::erl_proc_sig_queue::erts_proc_sig_send_demonitor(None, from, false, monitor);
     }
     super::ERTS_MON_LNK_FIRE_REDS
 }

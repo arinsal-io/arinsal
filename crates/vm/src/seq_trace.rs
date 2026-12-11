@@ -251,7 +251,7 @@ pub(crate) fn clear_all(esdp: &crate::ErtsSchedulerData) {
             abi.seq_trace_lastcnt = 0;
         },
         |p: &mut crate::CP<'_>| p.erts_proc_sig_clear_seq_trace_tokens(),
-        crate::process::sig_queue::clear_seq_trace_token,
+        crate::erl_proc_sig_queue::handle::clear_seq_trace_token,
     );
 }
 

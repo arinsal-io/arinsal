@@ -23,7 +23,7 @@ use crate::psflg;
 use arinsal_beamasm::ProcessHeader;
 use arinsal_term::ProcessHeapHandle;
 use arinsal_term::exc::{EXC_BADARG, EXC_NOTSUP, EXC_SYSTEM_LIMIT};
-use arinsal_term::{Atom, HeapReservation, Term, TermBuilder, atoms, global_atoms};
+use arinsal_term::{Atom, ErtsCodePtr, HeapReservation, Term, TermBuilder, atoms, global_atoms};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 // Port of erts/emulator/beam/beam_bif_load.c (sys_proc_outstanding_req_limit), OTP-29.1.1.
@@ -264,77 +264,87 @@ use raw::PurgeState;
 // Port of erts/emulator/beam/beam_bif_load.c (has_prepared_code_on_load_1), OTP-29.1.1.
 pub(crate) extern "C" fn has_prepared_code_on_load_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [prepared] = crate::bif_table::bif_args::<1>(reg);
-    match has_prepared_code_on_load(prepared) {
+    crate::native_hooks::from_raw(match has_prepared_code_on_load(prepared) {
         Some(value) => value.word(),
         None => crate::natives::bif::bif_badarg(c_p),
-    }
+    })
 }
 
 /// `erts_internal:prepare_loading/2`.
 // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_prepare_loading_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_prepare_loading_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    prepare(p, &args).word()
+    crate::native_hooks::from_raw(prepare(p, &args).word())
 }
 
 /// `erlang:finish_loading/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (finish_loading_1), OTP-29.1.1.
-pub(crate) extern "C" fn finish_loading_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn finish_loading_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    finish(p, &args).word()
+    crate::native_hooks::from_raw(finish(p, &args).word())
 }
 
 /// `erlang:delete_module/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (delete_module_1), OTP-29.1.1.
-pub(crate) extern "C" fn delete_module_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn delete_module_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<1>(reg);
-    delete_module_1_body(p, &args).word()
+    crate::native_hooks::from_raw(delete_module_1_body(p, &args).word())
 }
 
 /// `erts_internal:purge_module/2`.
 // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_purge_module_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_purge_module_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    purge_module_2_body(p, &args).word()
+    crate::native_hooks::from_raw(purge_module_2_body(p, &args).word())
 }
 
 /// `erts_internal:check_process_code/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_check_process_code_1), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_check_process_code_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [module] = crate::bif_table::bif_args::<1>(reg);
     let Some(name) = module_name(module) else {
-        return crate::natives::bif::bif_badarg(c_p);
+        return crate::native_hooks::from_raw(crate::natives::bif::bif_badarg(c_p));
     };
     let (heap, _, psd) = p.rootset_mut();
     let (references, reds) = check_process_code(heap, psd, &name);
     crate::natives::bif::bump_reds(p, reds);
-    Term::atom(if references {
-        atoms::TRUE
-    } else {
-        atoms::FALSE
-    })
-    .word()
+    crate::native_hooks::from_raw(
+        Term::atom(if references {
+            atoms::TRUE
+        } else {
+            atoms::FALSE
+        })
+        .word(),
+    )
 }
 
 /// `erts_internal:check_dirty_process_code/2`.
@@ -342,60 +352,60 @@ pub(crate) extern "C" fn erts_internal_check_process_code_1(
 // OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_check_dirty_process_code_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    check_dirty_process_code_2_body(p, &args).word()
+    crate::native_hooks::from_raw(check_dirty_process_code_2_body(p, &args).word())
 }
 
 /// `erlang:finish_after_on_load/2`.
 // Port of erts/emulator/beam/beam_bif_load.c (finish_after_on_load_2), OTP-29.1.1.
 pub(crate) extern "C" fn finish_after_on_load_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    finish_after_on_load_2_body(p, &args).word()
+    crate::native_hooks::from_raw(finish_after_on_load_2_body(p, &args).word())
 }
 
 /// `erts_internal:beamfile_chunk/2`.
 // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_beamfile_chunk_2), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_beamfile_chunk_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let args = crate::bif_table::bif_args::<2>(reg);
-    beamfile_chunk(p, &args).word()
+    crate::native_hooks::from_raw(beamfile_chunk(p, &args).word())
 }
 
 /// `erts_internal:beamfile_module_md5/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (erts_internal_beamfile_module_md5_1), OTP-29.1.1.
 pub(crate) extern "C" fn erts_internal_beamfile_module_md5_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [binary] = crate::bif_table::bif_args::<1>(reg);
-    beamfile_module_md5(p, binary).word()
+    crate::native_hooks::from_raw(beamfile_module_md5(p, binary).word())
 }
 
 /// `code:get_debug_info/1`.
 // Port of erts/emulator/beam/beam_bif_load.c (code_get_debug_info_1), OTP-29.1.1.
 pub(crate) extern "C" fn code_get_debug_info_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [module] = crate::bif_table::bif_args::<1>(reg);
-    get_debug_info(p, module).word()
+    crate::native_hooks::from_raw(get_debug_info(p, module).word())
 }
 
 /// `erts_literal_area_collector:send_copy_request/3`.
@@ -403,11 +413,11 @@ pub(crate) extern "C" fn code_get_debug_info_1(
 // (erts_literal_area_collector_send_copy_request_3), OTP-29.1.1.
 pub(crate) extern "C" fn erts_literal_area_collector_send_copy_request_3(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let args = crate::bif_table::bif_args::<3>(reg);
-    send_copy_request(c_p.cast(), args).word()
+    crate::native_hooks::from_raw(send_copy_request(c_p.cast(), args).word())
 }
 
 /// `erts_literal_area_collector:release_area_switch/0`.
@@ -415,11 +425,11 @@ pub(crate) extern "C" fn erts_literal_area_collector_send_copy_request_3(
 // (erts_literal_area_collector_release_area_switch_0), OTP-29.1.1.
 pub(crate) extern "C" fn erts_literal_area_collector_release_area_switch_0(
     c_p: *mut ProcessHeader,
-    _reg: *mut u64,
-    _i: u64,
-) -> u64 {
+    _reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
-    release_area_switch(p).word()
+    crate::native_hooks::from_raw(release_area_switch(p).word())
 }
 
 fn has_prepared_code_on_load(term: Term) -> Option<Term> {
@@ -1449,7 +1459,7 @@ fn send_copy_request(c_p: *mut Process, [to, area, how]: [Term; 3]) -> Term {
     raw::with_proc_sched_data(c_p, |esdp| {
         let how = how.as_atom();
         if how == Some(atoms::INIT) {
-            crate::process::sig_queue::adj_msgq::erts_proc_sig_send_cla_request(
+            crate::erl_proc_sig_queue::handle::adj_msgq::erts_proc_sig_send_cla_request(
                 p.process(),
                 target,
                 req_id,

@@ -33,8 +33,8 @@ fn typed_atom_exact_compare_only_emits_a_compare_and_branch() {
         BeamModuleAssembler::with_code_header(ga(), 4, 0, beam_with_types(&[type_id::ATOM]), None);
     let start = asm.code_offset();
     let atom = ArgVal::typed_x(0, 1);
-    asm.emit_is_eq_exact(ArgVal::label(2), atom, ArgVal::xreg(1));
-    asm.emit_is_ne_exact(ArgVal::label(2), atom, ArgVal::xreg(1));
+    asm.emit_is_eq_exact(ArgVal::label(2).r#as(), atom.r#as(), ArgVal::xreg(1).r#as());
+    asm.emit_is_ne_exact(ArgVal::label(2).r#as(), atom.r#as(), ArgVal::xreg(1).r#as());
     assert_eq!(asm.code_offset() - start, 16);
 }
 
@@ -47,8 +47,16 @@ fn exact_comparisons_against_small_and_atom_immediates_are_inline() {
     ] {
         let before = asm.code_offset();
         let right = ArgVal::immed(term.tagged_word());
-        asm.emit_is_eq_exact(ArgVal::label(2), ArgVal::xreg(0), right);
-        asm.emit_is_ne_exact(ArgVal::label(2), ArgVal::xreg(0), right);
+        asm.emit_is_eq_exact(
+            ArgVal::label(2).r#as(),
+            ArgVal::xreg(0).r#as(),
+            right.r#as(),
+        );
+        asm.emit_is_ne_exact(
+            ArgVal::label(2).r#as(),
+            ArgVal::xreg(0).r#as(),
+            right.r#as(),
+        );
         assert_eq!(asm.code_offset() - before, 16);
     }
 }

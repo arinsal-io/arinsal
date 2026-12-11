@@ -4,6 +4,7 @@
 
 use crate::natives::bif::bif_badarg;
 use arinsal_beamasm::ProcessHeader;
+use arinsal_term::ErtsCodePtr;
 use arinsal_term::Term;
 
 #[inline(never)]
@@ -17,36 +18,50 @@ fn trapping_make_hash2(p: &mut crate::CP<'_>, term: Term, trap_state: &mut Term)
 
 /// `erlang:phash2/1`.
 // Port of erts/emulator/beam/bif.c (phash2_1), OTP-29.1.1.
-pub(crate) extern "C" fn phash2_1(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn phash2_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [term] = crate::bif_table::bif_args::<1>(reg);
     let mut trap_state = Term::NON_VALUE;
     let hash = trapping_make_hash2(p, term, &mut trap_state);
     if trap_state == Term::NON_VALUE {
-        return Term::make_small(i64::from(hash & ((1 << 27) - 1))).word();
+        return crate::native_hooks::from_raw(
+            Term::make_small(i64::from(hash & ((1 << 27) - 1))).word(),
+        );
     }
-    trap(p, crate::bif_table::BIF_ERLANG_PHASH2_1, &[trap_state])
+    crate::native_hooks::from_raw(trap(
+        p,
+        crate::bif_table::BIF_ERLANG_PHASH2_1,
+        &[trap_state],
+    ))
 }
 
 /// `erlang:phash2/2`.
 // Port of erts/emulator/beam/bif.c (phash2_2), OTP-29.1.1.
-pub(crate) extern "C" fn phash2_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn phash2_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let [term, range_term] = crate::bif_table::bif_args::<2>(reg);
     let Some(range) = phash2_range_arg(range_term) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let p = &mut crate::CP::bif_p(c_p);
     let mut trap_state = Term::NON_VALUE;
     let hash = trapping_make_hash2(p, term, &mut trap_state);
     if trap_state != Term::NON_VALUE {
-        return trap(
+        return crate::native_hooks::from_raw(trap(
             p,
             crate::bif_table::BIF_ERLANG_PHASH2_2,
             &[trap_state, range_term],
-        );
+        ));
     }
     let value = if range == 0 { hash } else { hash % range };
-    Term::make_small(i64::from(value)).word()
+    crate::native_hooks::from_raw(Term::make_small(i64::from(value)).word())
 }
 
 fn phash2_range_arg(term: Term) -> Option<u32> {

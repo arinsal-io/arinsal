@@ -108,7 +108,7 @@ pub(super) fn init_dirty_signal_handlers(handlers: DirtySignalHandlers) {
     ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS.init(Some(handlers));
 }
 
-pub(super) fn dirty_signal_handlers() -> Option<&'static DirtySignalHandlers> {
+pub(crate) fn dirty_signal_handlers() -> Option<&'static DirtySignalHandlers> {
     ERTS_DIRTY_PROCESS_SIGNAL_HANDLERS.get().as_ref()
 }
 

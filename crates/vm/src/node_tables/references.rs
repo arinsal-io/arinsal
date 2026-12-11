@@ -335,7 +335,7 @@ impl ReferenceTable {
         kind: RefType,
         proc: &Referrer,
     ) {
-        use crate::process::sig_queue::debug::SigVisitor;
+        use crate::erl_proc_sig_queue::handle::debug::SigVisitor;
         SignalVisitor {
             table: self,
             kind,
@@ -354,14 +354,14 @@ impl ReferenceTable {
         }
         // Insert msg buffers.
         let mut msgs = Vec::new();
-        crate::process::sig_queue::debug::erts_debug_foreach_msg_frag(process, |msg| {
+        crate::erl_proc_sig_queue::handle::debug::erts_debug_foreach_msg_frag(process, |msg| {
             msgs.push(msg)
         });
         for msg in msgs {
             self.insert_message(msg, RefType::Heap, &id);
         }
         // Insert signal queue.
-        crate::process::sig_queue::debug::erts_proc_sig_debug_foreach_sig(
+        crate::erl_proc_sig_queue::handle::debug::erts_proc_sig_debug_foreach_sig(
             process,
             &mut SignalVisitor {
                 table: self,
@@ -404,10 +404,10 @@ struct SignalVisitor<'a> {
     id: &'a Referrer,
 }
 
-impl crate::process::sig_queue::debug::SigVisitor for SignalVisitor<'_> {
+impl crate::erl_proc_sig_queue::handle::debug::SigVisitor for SignalVisitor<'_> {
     // erl_node_tables.c (insert_sig_msg).
     fn msg(&mut self, msg: crate::process::MessageNodePtr) {
-        crate::process::sig_queue::debug::debug_foreach_message_ref(msg, self);
+        crate::erl_proc_sig_queue::handle::debug::debug_foreach_message_ref(msg, self);
     }
 
     // erl_node_tables.c (insert_sig_offheap).
@@ -689,7 +689,7 @@ fn local_atom(name: &str) -> Atom {
 /// `erts_proc_sig_debug_foreach_sig`; the message, off-heap and external callbacks are no-ops.
 struct ClearVisitor;
 
-impl crate::process::sig_queue::debug::SigVisitor for ClearVisitor {
+impl crate::erl_proc_sig_queue::handle::debug::SigVisitor for ClearVisitor {
     fn monitor(&mut self, monitor: crate::proc_create::ProcessMonitorRef<'_>) {
         monitor.clear_dbg_visited();
     }
@@ -701,7 +701,10 @@ impl crate::process::sig_queue::debug::SigVisitor for ClearVisitor {
 
 // Port of erts/emulator/beam/erl_node_tables.c (clear_process), OTP-29.1.1.
 fn clear_process(process: &crate::Process) {
-    crate::process::sig_queue::debug::erts_proc_sig_debug_foreach_sig(process, &mut ClearVisitor);
+    crate::erl_proc_sig_queue::handle::debug::erts_proc_sig_debug_foreach_sig(
+        process,
+        &mut ClearVisitor,
+    );
     // Clear monitors and links...
     crate::proc_create::raw::erts_debug_proc_monitor_link_foreach(
         process,

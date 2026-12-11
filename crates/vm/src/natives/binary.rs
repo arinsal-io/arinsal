@@ -15,7 +15,7 @@ use crate::natives::bif::{bif_badarg, bif_trap_export, bif_yield};
 use crate::natives::erl_arith::is_integer;
 use crate::natives::erl_bif_lists::{bif_reds_left, create_trap_state};
 use arinsal_beamasm::ProcessHeader;
-use arinsal_term::{ProcessHeapHandle, TermBuilder};
+use arinsal_term::{ErtsCodePtr, ProcessHeapHandle, TermBuilder};
 use arinsal_term::{
     Term, cons_at, erts_bin_bytes_to_list, erts_extracted_bitstring_size, heap_bits_size, tuple2_at,
 };
@@ -167,7 +167,7 @@ fn integer_to_binary_big(c_p: *mut ProcessHeader, num: Term, base: usize) -> Ter
 fn integer_to_binary_schedule<const N: usize>(
     c_p: *mut ProcessHeader,
     args: [Term; N],
-    i: u64,
+    i: ErtsCodePtr,
     bif_number: usize,
     bif: crate::bif_table::Bif,
 ) -> u64 {
@@ -190,76 +190,84 @@ fn integer_to_binary_schedule<const N: usize>(
 // Port of erts/emulator/beam/binary.c:119-145 (integer_to_binary_1), OTP-29.1.1.
 pub(crate) extern "C" fn integer_to_binary_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let [num] = crate::bif_table::bif_args::<1>(reg);
     if !is_integer(num) {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     let res = integer_to_binary(c_p, num, 10);
     if res.is_non_value() {
-        return integer_to_binary_schedule(
+        return crate::native_hooks::from_raw(integer_to_binary_schedule(
             c_p,
             [num],
             i,
             crate::bif_table::BIF_INTEGER_TO_BINARY_1,
             integer_to_binary_1,
-        );
+        ));
     }
-    res.word()
+    crate::native_hooks::from_raw(res.word())
 }
 
 /// `erlang:integer_to_binary/2`.
 // Port of erts/emulator/beam/binary.c:147-184 (integer_to_binary_2), OTP-29.1.1.
 pub(crate) extern "C" fn integer_to_binary_2(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let [num, base] = crate::bif_table::bif_args::<2>(reg);
     let Some(base) = base.as_small().filter(|_| is_integer(num)) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     if !(2..=36).contains(&base) {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     let res = integer_to_binary(c_p, num, base as u32);
     if res.is_non_value() {
-        return integer_to_binary_schedule(
+        return crate::native_hooks::from_raw(integer_to_binary_schedule(
             c_p,
             [num, Term::make_small(base)],
             i,
             crate::bif_table::BIF_INTEGER_TO_BINARY_2,
             integer_to_binary_2,
-        );
+        ));
     }
-    res.word()
+    crate::native_hooks::from_raw(res.word())
 }
 
 /// `erlang:binary_to_list/1`.
 // Port of erts/emulator/beam/binary.c (binary_to_list_1), OTP-29.1.1.
-pub(crate) extern "C" fn binary_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn binary_to_list_1(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Some((base, offset, bits)) = arinsal_term::raw::erts_get_bitstring(bin) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     if bits == 0 {
-        return crate::native_hooks::raw(Term::NIL);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     }
     if bits % 8 != 0 {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     let base = base.wrapping_add(offset / 8);
     let bitoffs = offset % 8;
     let size = bits / 8;
     let (reds_left, one_chunk, yield_now) = one_chunk_of(p, size);
     if yield_now {
-        return bif_yield(p, crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_1, &[bin]);
+        return crate::native_hooks::from_raw(bif_yield(
+            p,
+            crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_1,
+            &[bin],
+        ));
     }
     let hp = halloc(p, 2 * size);
-    binary_to_list(
+    crate::native_hooks::from_raw(binary_to_list(
         c_p,
         i,
         p,
@@ -270,42 +278,46 @@ pub(crate) extern "C" fn binary_to_list_1(c_p: *mut ProcessHeader, reg: *mut u64
         bitoffs,
         reds_left,
         one_chunk,
-    )
+    ))
 }
 
 /// `erlang:binary_to_list/3`.
 // Port of erts/emulator/beam/binary.c (binary_to_list_3), OTP-29.1.1.
-pub(crate) extern "C" fn binary_to_list_3(c_p: *mut ProcessHeader, reg: *mut u64, i: u64) -> u64 {
+pub(crate) extern "C" fn binary_to_list_3(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin, start_arg, stop_arg] = crate::bif_table::bif_args::<3>(reg);
     let Some((base, offset, bits)) = arinsal_term::raw::erts_get_bitstring(bin) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     let (Some(start), Some(stop)) = (term_to_uint(start_arg), term_to_uint(stop_arg)) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     if bits % 8 != 0 {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     let size = bits / 8;
     if start < 1 || start > size || stop < 1 || stop > size || stop < start {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     }
     if size == 0 {
-        return crate::native_hooks::raw(Term::NIL);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     }
     let (reds_left, one_chunk, yield_now) = one_chunk_of(p, size);
     if yield_now {
-        return bif_yield(
+        return crate::native_hooks::from_raw(bif_yield(
             p,
             crate::bif_table::BIF_ERLANG_BINARY_TO_LIST_3,
             &[bin, start_arg, stop_arg],
-        );
+        ));
     }
     let extracted = stop - start + 1;
     let base = base.wrapping_add(offset / 8).wrapping_add(start - 1);
     let hp = halloc(p, 2 * extracted);
-    binary_to_list(
+    crate::native_hooks::from_raw(binary_to_list(
         c_p,
         i,
         p,
@@ -316,29 +328,33 @@ pub(crate) extern "C" fn binary_to_list_3(c_p: *mut ProcessHeader, reg: *mut u64
         offset % 8,
         reds_left,
         one_chunk,
-    )
+    ))
 }
 
 /// `erlang:bitstring_to_list/1`.
 // Port of erts/emulator/beam/binary.c (bitstring_to_list_1), OTP-29.1.1.
 pub(crate) extern "C" fn bitstring_to_list_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin] = crate::bif_table::bif_args::<1>(reg);
     let Some((bytes, offset, size)) = arinsal_term::raw::erts_get_bitstring(bin) else {
-        return bif_badarg(c_p);
+        return crate::native_hooks::from_raw(bif_badarg(c_p));
     };
     if size == 0 {
-        return crate::native_hooks::raw(Term::NIL);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(Term::NIL));
     }
     // One cell per byte, plus one more for the trailing bits if any.
     let cells = size.div_ceil(8);
     let (reds_left, one_chunk, yield_now) = one_chunk_of(p, cells);
     if yield_now {
-        return bif_yield(p, crate::bif_table::BIF_ERLANG_BITSTRING_TO_LIST_1, &[bin]);
+        return crate::native_hooks::from_raw(bif_yield(
+            p,
+            crate::bif_table::BIF_ERLANG_BITSTRING_TO_LIST_1,
+            &[bin],
+        ));
     }
     let last_size = size % 8;
     let (hp, tail) = if last_size == 0 {
@@ -356,7 +372,7 @@ pub(crate) extern "C" fn bitstring_to_list_1(
         hp = hp.wrapping_add(2);
         (hp, tail)
     };
-    binary_to_list(
+    crate::native_hooks::from_raw(binary_to_list(
         c_p,
         i,
         p,
@@ -367,12 +383,16 @@ pub(crate) extern "C" fn bitstring_to_list_1(
         offset % 8,
         reds_left,
         one_chunk,
-    )
+    ))
 }
 
 /// `erlang:split_binary/2`.
 // Port of erts/emulator/beam/binary.c (split_binary_2), OTP-29.1.1.
-pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, _i: u64) -> u64 {
+pub(crate) extern "C" fn split_binary_2(
+    c_p: *mut ProcessHeader,
+    reg: *mut Term,
+    _i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [bin, at] = crate::bif_table::bif_args::<2>(reg);
     if let (Some(b), Some(split_at)) = (
@@ -406,9 +426,9 @@ pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, 
             arinsal_term::raw::term_from_bits(left),
             arinsal_term::raw::term_from_bits(right),
         );
-        return crate::native_hooks::raw(tuple);
+        return crate::native_hooks::from_raw(crate::native_hooks::raw(tuple));
     }
-    bif_badarg(c_p)
+    crate::native_hooks::from_raw(bif_badarg(c_p))
 }
 
 /// `binary_to_list`: the whole list in one chunk, or the first chunk of a trapped fill.
@@ -417,7 +437,7 @@ pub(crate) extern "C" fn split_binary_2(c_p: *mut ProcessHeader, reg: *mut u64, 
 #[inline(always)]
 fn binary_to_list(
     c_p: *mut ProcessHeader,
-    i: u64,
+    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     hp: *mut u64,
     tail: Term,
@@ -440,7 +460,7 @@ fn binary_to_list(
 #[inline(never)]
 fn binary_to_list_trapped(
     c_p: *mut ProcessHeader,
-    i: u64,
+    i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     hp: *mut u64,
     tail: Term,
@@ -464,20 +484,20 @@ fn binary_to_list_trapped(
 // Port of erts/emulator/beam/binary.c (binary_to_list_continue), OTP-29.1.1.
 pub(crate) extern "C" fn binary_to_list_continue_1(
     c_p: *mut ProcessHeader,
-    reg: *mut u64,
-    i: u64,
-) -> u64 {
+    reg: *mut Term,
+    i: ErtsCodePtr,
+) -> Term {
     let p = &mut crate::CP::bif_p(c_p);
     let [mref] = crate::bif_table::bif_args::<1>(reg);
     let reds_left = bif_reds_left(p);
-    binary_to_list_chunk(c_p, i, p, mref, reds_left, true)
+    crate::native_hooks::from_raw(binary_to_list_chunk(c_p, i, p, mref, reds_left, true))
 }
 
 /// `binary_to_list_chunk`: fill the next chunk from the end, then return the list or trap again.
 // Port of erts/emulator/beam/binary.c (binary_to_list_chunk), OTP-29.1.1.
 fn binary_to_list_chunk(
     c_p: *mut ProcessHeader,
-    _i: u64,
+    _i: ErtsCodePtr,
     p: &mut crate::CP<'_>,
     mref: Term,
     reds_left: usize,
